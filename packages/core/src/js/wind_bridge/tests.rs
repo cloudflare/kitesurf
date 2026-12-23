@@ -521,3 +521,37 @@ fn a_write_reaches_the_host_before_its_object_is_freed() {
     let flushed = host.backend().flushed.borrow().clone();
     assert_eq!(flushed, Some((2, vec![1.0, 3.5])));
 }
+
+#[test]
+fn reused_caches_see_a_property_changed_while_parked() {
+    let mut host = WindBridgeHost::new(FakeBackend {
+        leaseable: true,
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let atom = vm.intern("x");
+    let handle = HostHandle::new(6);
+    host.backend().value.set(1.0);
+    assert_eq!(
+        host.host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
+            .unwrap(),
+        Value::from_i32(1)
+    );
+    host.v8_exit(&mut vm).unwrap();
+    let caches = host.into_caches();
+
+    let mut host = WindBridgeHost::with_caches(
+        FakeBackend {
+            leaseable: true,
+            ..FakeBackend::default()
+        },
+        caches,
+    );
+    host.backend().value.set(2.0);
+    assert_eq!(
+        host.host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
+            .unwrap(),
+        Value::from_i32(2)
+    );
+    assert_eq!(host.backend().gets.get(), 1);
+}

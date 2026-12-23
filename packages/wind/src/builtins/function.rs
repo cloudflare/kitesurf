@@ -18,7 +18,7 @@ use crate::host::{HostHooks, PropDesc};
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, StringId, UpvalId, Value};
-use crate::vm::{NativeFn, Vm, array_from_values, encode_ext, get_property, object_with};
+use crate::vm::{NativeFn, Vm, bound_function, closure_payload, encode_ext, get_property, object_with};
 
 mod instance_of;
 pub(crate) use instance_of::instance_of_operator;
@@ -30,13 +30,16 @@ use super::install::evaluate_script_source;
 use super::object::{
     CLOSURE_META_FLAG, add_method, define_data, is_callable, own_entry, set_function_meta,
 };
-use super::{R, arg, array_get, array_len, ctor, err, make_array, sval, to_bool, to_text, with_roots};
+use super::{R, arg, array_get, array_len, ctor, err, sval, to_bool, to_text, with_roots};
 
 const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 const META_FLAGS: PropertyFlags = PropertyFlags::CONFIGURABLE;
 const SOURCE_SLOT: &str = "\0ksFunctionSource";
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 const BOUND_CHUNK_FLAG: u16 = 1 << 15;
+/// The target, the receiver and the helper. The bound arguments follow, each in
+/// a cell of its own, so that a call can copy them into its registers.
+pub(crate) const BOUND_CELLS: usize = 3;
 
 fn source_slot_atom(vm: &mut Vm) -> Atom {
     let raw = vm.atoms.intern(SOURCE_SLOT);
@@ -275,32 +278,29 @@ fn function_apply(
     vm.call_value(this, this_arg, &list, host)
 }
 
+/// Runs for `new` and for targets that cannot be called. Every other call goes to the target
+/// at once. The running frame is that of the bound function.
 fn bound_call_trampoline(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let target = arg(args, 0);
-    let bound_this = arg(args, 1);
-    let bound_args = arg(args, 2);
-    let bound_fn = arg(args, 3);
-    let new_target = arg(args, 4);
-    let call_args = arg(args, 5);
-    let mut combined = Vec::new();
-    for value in [bound_args, call_args] {
-        if let Some(id) = value.as_object() {
-            let len = array_len(vm, id);
-            for index in 0..len {
-                combined.push(array_get(vm, id, index));
-            }
-        }
+    let closure = vm.frames.last().map(|frame| frame.closure);
+    let Some((bound, closure)) = closure.and_then(|id| Some((bound_function(vm, id)?, id))) else {
+        return Err(err(ErrorKind::InternalError, "bound function is missing"));
+    };
+    let new_target = arg(args, 0);
+    let mut combined = bound.args;
+    if let Some(id) = arg(args, 1).as_object() {
+        combined.extend((0..array_len(vm, id)).map(|index| array_get(vm, id, index)));
     }
+    let target = bound.target;
     if new_target.is_undefined() {
-        let this_arg = coerce_this_argument(vm, host, target, bound_this)?;
+        let this_arg = coerce_this_argument(vm, host, target, bound.this)?;
         return vm.call_value(target, this_arg, &combined, host);
     }
-    let effective = if new_target.to_bits() == bound_fn.to_bits() {
+    let effective = if new_target.as_object() == Some(closure) {
         target
     } else {
         new_target
@@ -309,40 +309,26 @@ fn bound_call_trampoline(
 }
 
 fn bound_chunk(vm: &mut Vm) -> ChunkId {
+    let captured = UpvalueDesc {
+        is_local: false,
+        index: 0,
+    };
     let mut body = ChunkBody {
         flags: ChunkFlags(BOUND_CHUNK_FLAG),
-        max_regs: 10,
-        upvalues: vec![
-            UpvalueDesc {
-                is_local: false,
-                index: 0
-            };
-            5
-        ],
+        max_regs: 4,
+        upvalues: vec![captured; BOUND_CELLS],
         ..ChunkBody::default()
     };
     body.code
-        .extend_from_slice(&encode_ext(ExtOp::CreateArguments, 7, 0));
-    body.code.push(encode_abx(Opcode::GetUpval, 0, 3));
-    body.code.push(encode_abx(Opcode::GetUpval, 2, 0));
-    body.code.push(encode_abx(Opcode::GetUpval, 3, 1));
-    body.code.push(encode_abx(Opcode::GetUpval, 4, 2));
-    body.code.push(encode_abx(Opcode::GetUpval, 5, 4));
+        .extend_from_slice(&encode_ext(ExtOp::CreateArguments, 3, 0));
     body.code
-        .extend_from_slice(&encode_ext(ExtOp::GetNewTarget, 6, 0));
+        .extend_from_slice(&encode_ext(ExtOp::GetNewTarget, 2, 0));
     body.code
         .push(encode_abx(Opcode::LoadPrim, 1, PrimKind::Undefined as u16));
-    body.code.push(encode_abc(Opcode::Call, 0, 6, 0));
+    body.code.push(encode_abx(Opcode::GetUpval, 0, 2));
+    body.code.push(encode_abc(Opcode::Call, 0, 2, 0));
     body.code.push(encode_abx(Opcode::Return, 0, 0));
     vm.register_chunk(body)
-}
-
-/// A captured value of a bound function. Those that are the same for all of them stay in the
-/// cells of the template.
-#[derive(Clone, Copy)]
-enum Captured {
-    Own(Value),
-    Shared(UpvalId),
 }
 
 /// Every bound function runs the same code with other captured values. One that nobody can
@@ -351,84 +337,75 @@ fn install_bound_template(vm: &mut Vm) -> R<Value> {
     let name = vm.atoms.intern("boundCall");
     let helper = vm.register_native(name, bound_call_trampoline);
     let chunk = bound_chunk(vm);
-    let unset = Captured::Own(Value::UNDEFINED);
     let template = with_roots(vm, |vm| {
-        let no_args = Captured::Own(make_array(vm, &[])?);
-        let captured = [unset, unset, no_args, Captured::Own(helper)];
-        let meta = [Value::from_i32(0), Value::from_string(StringId::EMPTY)];
-        Ok(alloc_bound_closure(vm, chunk, captured, meta, None))
+        vm.root_temp(helper);
+        let mut header = ObjHeader::new(ObjectKind::Closure);
+        header.flags |= CLOSURE_META_FLAG;
+        let object = vm.rooted_alloc_object(SlabClass::Class1, header);
+        let upvalues = [Value::UNDEFINED, Value::UNDEFINED, helper]
+            .map(|value| closed_cell(vm, value))
+            .to_vec();
+        set_bound_data(vm, object, chunk, upvalues);
+        Ok(Value::from_object(object))
     })?;
     vm.native_objects.push(template);
     Ok(template)
 }
 
-struct BoundParts {
-    chunk: ChunkId,
-    no_args: UpvalId,
-    helper: UpvalId,
+fn closed_cell(vm: &mut Vm, value: Value) -> UpvalId {
+    vm.heap.alloc_upvalue(UpvalueCell { value, open: false })
 }
 
-fn bound_parts(vm: &Vm) -> R<BoundParts> {
-    let parts = vm.intrinsics.bound_template.and_then(|template| {
-        let header = vm.heap.header(template);
-        let data = vm.heap.closures.get_raw(header.payload as u32)?;
-        Some(BoundParts {
-            chunk: data.chunk?,
-            no_args: *data.upvalues.get(2)?,
-            helper: *data.upvalues.get(3)?,
-        })
-    });
-    parts.ok_or_else(|| {
-        err(
-            ErrorKind::InternalError,
-            "Function.prototype.bind is not installed",
-        )
-    })
-}
-
-/// Creates a bound function with its `length` and `name`, which `meta` holds in this order. A
-/// collection would free cells that no closure has yet, so they follow the object.
-fn alloc_bound_closure(
-    vm: &mut Vm,
-    chunk: ChunkId,
-    captured: [Captured; 4],
-    meta: [Value; 2],
-    proto: Option<ObjectId>,
-) -> Value {
-    let base = vm.enter_roots();
-    for value in meta {
-        vm.root_temp(value);
-    }
-    for value in &captured {
-        if let Captured::Own(value) = value {
-            vm.root_temp(*value);
-        }
-    }
-    let mut header = ObjHeader::new(ObjectKind::Closure);
-    header.proto = proto;
-    header.flags |= FLAG_CALLABLE | CLOSURE_META_FLAG;
-    let [length, name] = meta;
-    let properties = [(Atom::LENGTH, length), (Atom::NAME, name)];
-    let object = object_with(vm, SlabClass::Class2, header, META_FLAGS, properties);
-    let bound = Value::from_object(object);
-    let mut upvalues = Vec::with_capacity(captured.len() + 1);
-    for value in captured.into_iter().chain([Captured::Own(bound)]) {
-        upvalues.push(match value {
-            Captured::Own(value) => vm.heap.alloc_upvalue(UpvalueCell { value, open: false }),
-            Captured::Shared(cell) => cell,
-        });
-    }
+fn set_bound_data(vm: &mut Vm, object: ObjectId, chunk: ChunkId, upvalues: Vec<UpvalId>) {
     let index = vm.heap.alloc_closure(ClosureData {
         chunk: Some(chunk),
         env: None,
         upvalues,
         home: None,
     });
-    let mut patched = vm.heap.header(object);
-    patched.payload = u64::from(index);
-    vm.heap.set_header(object, &patched);
-    vm.exit_roots(base);
-    bound
+    vm.heap
+        .set_payload(object, closure_payload(index, Some(chunk)));
+}
+
+/// Creates a bound function. Without `meta`, its `length` and `name` follow from the target
+/// when somebody asks for them. The caller has rooted all that is given here.
+fn alloc_bound_closure(
+    vm: &mut Vm,
+    (target, this): (Value, Value),
+    args: &[Value],
+    meta: Option<[Value; 2]>,
+    proto: Option<ObjectId>,
+) -> R<Value> {
+    let template = vm.intrinsics.bound_template.and_then(|template| {
+        let header = vm.heap.header(template);
+        let data = vm.heap.closures.get_raw(header.payload as u32)?;
+        Some((data.chunk?, *data.upvalues.get(2)?))
+    });
+    let (chunk, helper) = template.ok_or_else(|| {
+        let message = "Function.prototype.bind is not installed";
+        err(ErrorKind::InternalError, message)
+    })?;
+    let mut header = ObjHeader::new(ObjectKind::Closure);
+    header.proto = proto;
+    header.flags |= FLAG_CALLABLE;
+    let object = match meta {
+        None => vm.rooted_alloc_object(SlabClass::Class1, header),
+        Some([length, name]) => {
+            header.flags |= CLOSURE_META_FLAG;
+            let properties = [(Atom::LENGTH, length), (Atom::NAME, name)];
+            object_with(vm, SlabClass::Class1, header, META_FLAGS, properties)
+        }
+    };
+    // Nothing can collect from here on, as a collection would free cells without a closure.
+    let mut upvalues = vm.heap.spare_lists.take(BOUND_CELLS + args.len());
+    upvalues.push(closed_cell(vm, target));
+    upvalues.push(closed_cell(vm, this));
+    upvalues.push(helper);
+    for &value in args {
+        upvalues.push(closed_cell(vm, value));
+    }
+    set_bound_data(vm, object, chunk, upvalues);
+    Ok(Value::from_object(object))
 }
 
 fn to_integer_or_infinity(number: f64) -> f64 {
@@ -482,21 +459,25 @@ fn target_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<St
     Ok(value.as_string().unwrap_or(StringId::EMPTY))
 }
 
-/// The length and name of a closure that has no properties yet. Reading them the usual way
-/// would create them all, and a function is often bound right after it was created.
-fn untouched_meta(vm: &Vm, target: Value) -> Option<(f64, Atom)> {
-    let header = vm.heap.header(target.as_object()?);
+/// Whether `length` and `name` of a function still follow from its code. A function is often
+/// bound right after it was created, and then neither it nor the result needs any.
+fn has_initial_meta(vm: &Vm, target: Value) -> bool {
+    let Some(id) = target.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
     let untouched = header.kind == ObjectKind::Closure
         && header.flags & CLOSURE_META_FLAG == 0
         && header.shape == ShapeId::EMPTY;
-    let chunk = closure_chunk(vm, target).filter(|_| untouched)?;
-    let body = vm.chunks.get(chunk)?.as_resident()?;
-    Some((f64::from(body.length), body.name))
+    let chunk = closure_chunk(vm, target).filter(|_| untouched);
+    chunk
+        .and_then(|chunk| vm.chunks.get(chunk)?.as_resident())
+        .is_some_and(|body| body.flags.0 & BOUND_CHUNK_FLAG == 0)
 }
 
 /// Returns `name` with the prefix of bound functions. Both parts are strings that already
 /// exist, and joining them copies neither.
-fn bound_name(vm: &mut Vm, name: StringId) -> Value {
+pub(crate) fn bound_name(vm: &mut Vm, name: StringId) -> Value {
     vm.root_temp(Value::from_string(name));
     let prefix = vm.atoms.intern("bound ");
     let prefix = crate::vm::atom_key_value(vm, prefix).as_string();
@@ -513,18 +494,11 @@ pub(crate) fn bind_native(vm: &mut Vm, target: Value, bound_this: Value, length:
     with_roots(vm, |vm| {
         vm.root_temp(target);
         vm.root_temp(bound_this);
-        let parts = bound_parts(vm)?;
-        let captured = [
-            Captured::Own(target),
-            Captured::Own(bound_this),
-            Captured::Shared(parts.no_args),
-            Captured::Shared(parts.helper),
-        ];
         let meta = [
             Value::from_number(f64::from(length)),
             Value::from_string(StringId::EMPTY),
         ];
-        let bound = alloc_bound_closure(vm, parts.chunk, captured, meta, proto);
+        let bound = alloc_bound_closure(vm, (target, bound_this), &[], Some(meta), proto)?;
         if let Some(id) = bound.as_object() {
             let mut header = vm.heap.header(id);
             header.flags =
@@ -556,37 +530,30 @@ fn function_bind(
         if let Some(proto) = proto {
             vm.root_temp(Value::from_object(proto));
         }
-        let (length, name) = match untouched_meta(vm, this) {
-            Some((length, name)) if name.is_string() => {
-                let name = crate::vm::atom_key_value(vm, name).as_string();
-                (length, name.unwrap_or(StringId::EMPTY))
-            }
-            Some((length, _)) => (length, StringId::EMPTY),
-            None => {
-                let length = target_length(vm, host, this)?;
-                (length, target_name(vm, host, this)?)
-            }
-        };
-        let name = bound_name(vm, name);
-        vm.root_temp(name);
         let bound_args = args.get(1..).unwrap_or(&[]);
-        let remaining = length - bound_args.len() as f64;
-        let length = Value::from_number(if remaining > 0.0 { remaining } else { 0.0 });
-        let parts = bound_parts(vm)?;
-        let bound_args = if bound_args.is_empty() {
-            Captured::Shared(parts.no_args)
+        let meta = if has_initial_meta(vm, this) {
+            None
         } else {
-            Captured::Own(array_from_values(vm, bound_args))
+            Some(meta_for_bound(vm, host, this, bound_args.len())?)
         };
-        let captured = [
-            Captured::Own(this),
-            Captured::Own(arg(args, 0)),
-            bound_args,
-            Captured::Shared(parts.helper),
-        ];
-        let meta = [length, name];
-        Ok(alloc_bound_closure(vm, parts.chunk, captured, meta, proto))
+        alloc_bound_closure(vm, (this, arg(args, 0)), bound_args, meta, proto)
     })
+}
+
+/// Reads what a page may have changed, so this cannot wait. The caller opened a root frame.
+#[inline(never)]
+fn meta_for_bound(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    count: usize,
+) -> R<[Value; 2]> {
+    let remaining = target_length(vm, host, target)? - count as f64;
+    let name = target_name(vm, host, target)?;
+    let name = bound_name(vm, name);
+    vm.root_temp(name);
+    let length = Value::from_number(if remaining > 0.0 { remaining } else { 0.0 });
+    Ok([length, name])
 }
 
 fn function_to_string(
@@ -706,7 +673,7 @@ pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let Some(function_id) = function_value.as_object() else {
             return Ok(());
         };
-        let prototype_atom = vm.atoms.intern("prototype");
+        let prototype_atom = crate::atom::Atom::PROTOTYPE;
         let _ = define_data(
             vm,
             function_id,
@@ -714,8 +681,8 @@ pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
             proto_value,
             PropertyFlags::NONE,
         );
-        let length_atom = vm.atoms.intern("length");
-        let name_atom = vm.atoms.intern("name");
+        let length_atom = crate::atom::Atom::LENGTH;
+        let name_atom = crate::atom::Atom::NAME;
         let _ = crate::builtins::reflect::object_delete(vm, &mut host, function_value, name_atom);
         let _ = crate::builtins::reflect::object_delete(vm, &mut host, function_value, length_atom);
         let _ = define_data(vm, function_id, length_atom, Value::from_i32(1), META_FLAGS);
@@ -731,7 +698,7 @@ pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         );
         let empty = sval(vm, "");
         let _ = define_data(vm, function_proto, name_atom, empty, META_FLAGS);
-        let ctor_atom = vm.atoms.intern("constructor");
+        let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
         let _ = define_data(vm, function_proto, ctor_atom, function_value, METHOD_FLAGS);
         add_method(vm, proto_value, "call", function_call, 1);
         add_method(vm, proto_value, "apply", function_apply, 2);
@@ -753,14 +720,14 @@ pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let thrower = if let Some(binding) = vm.global_binding(thrower_key) {
             binding.value
         } else {
-            let callee_atom = vm.atoms.intern("callee");
+            let callee_atom = crate::atom::Atom::CALLEE;
             let value = vm.register_native(callee_atom, throw_restricted_property);
             if let Some(thrower_id) = value.as_object() {
                 let mut header = vm.heap.header(thrower_id);
                 header.flags = (header.flags & !FLAG_CTOR) | FLAG_NON_CONSTRUCTIBLE;
                 vm.heap.set_header(thrower_id, &header);
-                let name_atom = vm.atoms.intern("name");
-                let length_atom = vm.atoms.intern("length");
+                let name_atom = crate::atom::Atom::NAME;
+                let length_atom = crate::atom::Atom::LENGTH;
                 let empty_name = sval(vm, "");
                 vm.root_temp(empty_name);
                 let _ = define_data(

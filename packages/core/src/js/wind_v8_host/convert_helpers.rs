@@ -3,23 +3,12 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use js_sys::{Array, Reflect};
-use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen::JsValue;
 use wind::host::HostHandle;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
 use super::super::handles::{SharedRef, V8_ERROR_NAMES, VmSwap};
-
-pub(super) fn js_has_surrogates(value: &JsValue) -> bool {
-    let regexp = js_sys::RegExp::new(r"[\uD800-\uDFFF]", "");
-    let Ok(test) = Reflect::get(&regexp, &JsValue::from_str("test")) else {
-        return true;
-    };
-    let Ok(test) = test.dyn_into::<js_sys::Function>() else {
-        return true;
-    };
-    Reflect::apply(&test, &regexp, &Array::of1(value)).map_or(true, |found| found.is_truthy())
-}
 
 pub(super) fn attach_host_proto(vm: &mut Vm, shared: &SharedRef, value: &JsValue, id: ObjectId) {
     let proto = {
@@ -71,6 +60,12 @@ pub(crate) fn host_object_for_slot(
     wrapper
 }
 
+// Places in the list of intrinsics that `V8IntrinsicSnapshot::capture` makes.
+const ERROR_SUBCLASS_CTORS: usize = 10;
+const OBJECT_CTOR: usize = 17;
+const ARRAY_CTOR: usize = 18;
+const ERROR_CTOR: usize = 19;
+
 /// The constructor of V8 for one of Wind's, while the page has not replaced the global of that
 /// name. `Function` stays Wind's own, because it compiles code.
 pub(super) fn shared_constructor(vm: &Vm, shared: &SharedRef, value: Value) -> Option<JsValue> {
@@ -80,16 +75,14 @@ pub(super) fn shared_constructor(vm: &Vm, shared: &SharedRef, value: Value) -> O
     if binding.value.to_bits() != value.to_bits() {
         return None;
     }
-    let state = shared.borrow();
-    match vm.atoms.resolve(name)? {
-        "Array" => Some(state.v8_array_ctor.clone()),
-        "Object" => Some(state.v8_object_ctor.clone()),
-        "Error" => Some(state.v8_error_ctor.clone()),
-        name => {
-            let index = V8_ERROR_NAMES.iter().position(|known| *known == name)?;
-            state.v8_error_ctors.get(index).cloned()
-        }
-    }
+    let name = vm.atoms.resolve(name)?;
+    let index = match name {
+        "Object" => OBJECT_CTOR,
+        "Array" => ARRAY_CTOR,
+        "Error" => ERROR_CTOR,
+        name => ERROR_SUBCLASS_CTORS + V8_ERROR_NAMES.iter().position(|known| *known == name)?,
+    };
+    shared.borrow().v8_classes.intrinsic_value(index).cloned()
 }
 
 /// Copies an array of plain values, or of `depth` levels of such arrays, for a constructor that

@@ -4,7 +4,8 @@
 
 //! Checks that let the interpreter loop finish common operations without a slow call.
 
-use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
+use crate::builtins::array_ops::push_dense;
+use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
 use super::{MAX_DENSE_ARRAY_LEN, Vm, ops};
@@ -25,24 +26,48 @@ pub(super) fn overwrite_array_element(
     if shape != ShapeId::DENSE_ARRAY || header_word & checked != u64::from(FLAG_EXTENSIBLE) {
         return None;
     }
-    let position = index as usize;
-    match &mut *vm
-        .heap
-        .elements
-        .get_mut_same_bytes(ElementsId::from_raw(elements)?)?
-    {
-        ElementsKind::PackedF64(data) => *data.get_mut(position)? = value.as_f64()?,
-        ElementsKind::PackedI32(data) => *data.get_mut(position)? = value.as_i32()?,
-        ElementsKind::PackedValues(data) => {
-            let slot = data.get_mut(position)?;
-            if slot.is_empty() {
-                return None;
-            }
-            *slot = value;
-        }
-        _ => return None,
-    }
+    let elements = ElementsId::from_raw(elements)?;
+    vm.heap.elements.overwrite(elements, index, value)?;
     Some(true)
+}
+
+/// Filling an array by index appends all the time. The slow path would turn each index into a
+/// name first, to search the prototypes for it.
+#[inline(never)]
+pub(super) fn append_array_element(
+    vm: &mut Vm,
+    id: ObjectId,
+    index: u32,
+    value: Value,
+) -> Option<bool> {
+    let added = append(vm, id, Some(index), |kind| kind.set(index, value));
+    added
+        .map(|_| true)
+        .or_else(|| fill_array_element(vm, id, index, value))
+}
+
+/// Writes an element below the length of an array, also where there is a hole, as filling
+/// `new Array(n)` does. Only for a hole can an index of a prototype matter.
+fn fill_array_element(vm: &mut Vm, id: ObjectId, index: u32, value: Value) -> Option<bool> {
+    let header = vm.heap.header(id);
+    let elements = header.elements?;
+    if !is_plain_array(header) || index >= vm.heap.elements.len(elements) {
+        return None;
+    }
+    let current = vm.heap.elements.get_elem(elements, index);
+    let exists = current.is_some_and(|value| !value.is_empty());
+    if !exists && !super::ic::inherits_no_index_at(vm, header.proto, index) {
+        return None;
+    }
+    Some(vm.heap.elements.set_elem(elements, index, value))
+}
+
+/// Does what `push` does with one value, and returns the new length. Everything that is not a
+/// plain array, or that a prototype could interfere with, is left to the function itself.
+pub(super) fn push_array_element(vm: &mut Vm, id: ObjectId, value: Value) -> Option<u32> {
+    append(vm, id, None, |kind| {
+        push_dense(kind, &[value]);
+    })
 }
 
 /// Writes an element of an object that has no other properties, as maps with numbers for keys do.
@@ -61,43 +86,68 @@ pub(super) fn set_lone_element(
     }
     let current = vm.heap.elements.get_elem(elements, index);
     let exists = current.is_some_and(|value| !value.is_empty());
-    if !exists && !super::ic::inherits_no_index(vm, header.proto) {
+    if !exists && !super::ic::inherits_no_index_at(vm, header.proto, index) {
         return None;
     }
     Some(vm.heap.elements.set_elem(elements, index, value))
 }
 
-/// Filling an array by index appends all the time. The slow path would turn each index into a
-/// name first, to search the prototypes for it.
-#[inline(never)]
-pub(super) fn append_array_element(
+/// Runs `add` on the elements if a value can be added at the end without any other effect, and
+/// returns the new length. A caller that has an index in mind names it as `expected`.
+#[inline(always)]
+fn append(
     vm: &mut Vm,
     id: ObjectId,
-    index: u32,
-    value: Value,
-) -> Option<bool> {
+    expected: Option<u32>,
+    add: impl FnOnce(&mut ElementsKind),
+) -> Option<u32> {
     let header = vm.heap.header(id);
-    let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO;
     let elements = header.elements?;
-    if header.shape != ShapeId::DENSE_ARRAY
-        || header.flags & checked != FLAG_EXTENSIBLE
-        || index >= MAX_DENSE_ARRAY_LEN
-        || vm.heap.elements.len(elements) != index
-        || !super::ic::inherits_no_index(vm, header.proto)
+    let length = vm.heap.elements.len(elements);
+    if !is_plain_array(header)
+        || length >= MAX_DENSE_ARRAY_LEN
+        || expected.is_some_and(|index| index != length)
+        || !super::ic::inherits_no_index_at(vm, header.proto, length)
     {
         return None;
     }
-    let mut kind = vm.heap.elements.get_mut(elements)?;
+    let mut kind = vm.heap.elements.get_mut_at(elements, length)?;
     if matches!(*kind, ElementsKind::Sparse(_)) {
         return None;
     }
-    kind.set(index, value);
-    Some(true)
+    add(&mut kind);
+    Some(length + 1)
+}
+
+/// Removes the last element as `pop` does. The prototypes decide what a hole reads as, so that
+/// is left to the function itself, like an array that is empty or protected.
+pub(super) fn pop_array_element(vm: &mut Vm, id: ObjectId) -> Option<Value> {
+    let header = vm.heap.header(id);
+    if !is_plain_array(header) {
+        return None;
+    }
+    let mut kind = vm.heap.elements.get_mut_to_pop(header.elements?)?;
+    match &mut *kind {
+        ElementsKind::PackedI32(data) => data.pop().map(Value::from_i32),
+        ElementsKind::PackedF64(data) => data.pop().map(Value::from_f64),
+        ElementsKind::PackedValues(data) if !data.last()?.is_empty() => data.pop(),
+        _ => None,
+    }
+}
+
+/// Whether elements can come and go without any other effect. Freezing and sealing also make
+/// an array inextensible, and a protected `length` gives it another shape.
+#[inline(always)]
+fn is_plain_array(header: ObjHeader) -> bool {
+    let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO;
+    header.kind == ObjectKind::Array
+        && header.shape == ShapeId::DENSE_ARRAY
+        && header.flags & checked == FLAG_EXTENSIBLE
 }
 
 /// Scanners read text one character at a time. Every ASCII character has a permanent string,
 /// so such a read only looks it up, and the rest takes the full path.
-#[inline(never)]
+#[inline(always)]
 pub(super) fn string_char(vm: &Vm, text: Value, key: Value) -> Option<Value> {
     let id = text.as_string()?;
     let index = super::ic::element_value_to_index(vm, key)?;

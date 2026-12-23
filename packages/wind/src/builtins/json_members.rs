@@ -5,12 +5,20 @@
 //! Object members for the direct JSON serializer, in the order property enumeration uses:
 //! integer keys ascending, then names in insertion order.
 
-use super::{Ctx, Serializer, is_callable, write_json_key};
+use std::rc::Rc;
+
+use rustc_hash::FxHashMap;
+
+use super::{Ctx, Serializer, is_callable, write_json_key, write_utf16_json};
 use crate::atom::Atom;
 use crate::error::JsError;
 use crate::heap::{ElementsKind, Heap, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
+
+/// The quoted keys and slots of the objects with one shape, or `None` when a key is an integer.
+type Layout = Option<Rc<[(Box<str>, u16)]>>;
+pub(super) type Layouts = FxHashMap<ShapeId, Layout>;
 
 impl Serializer<'_> {
     pub(super) fn write_plain_object(
@@ -22,6 +30,23 @@ impl Serializer<'_> {
     ) -> Result<(), JsError> {
         self.out.push('{');
         let mut first = true;
+        if header.elements.is_none()
+            && header.shape != ShapeId::DICT
+            && let Some(layout) = self.layout(header.shape, ctx)
+        {
+            for (key, offset) in layout.iter() {
+                let value = read_plain_property(ctx.heap, id, header, *offset);
+                self.write_quoted_entry(key, value, ctx, depth, &mut first)?;
+            }
+            if !first {
+                self.newline_indent(depth);
+            }
+            self.out.push('}');
+            return Ok(());
+        }
+        if header.kind == ObjectKind::BoxedString {
+            self.write_characters(id, ctx, depth, &mut first);
+        }
         let named = named_members(ctx.heap, id, header);
         for (index, value) in indexed_members(ctx, header, &named) {
             self.write_entry(&index.to_string(), value, ctx, depth, &mut first)?;
@@ -40,7 +65,35 @@ impl Serializer<'_> {
         Ok(())
     }
 
+    fn layout(&mut self, shape: ShapeId, ctx: &Ctx<'_>) -> Layout {
+        let build = || {
+            let mut layout = Vec::new();
+            for (atom, offset) in named_slots(ctx.heap, shape) {
+                let Some(key) = ctx.atoms.resolve(atom) else {
+                    continue;
+                };
+                if array_index(key).is_some() {
+                    return None;
+                }
+                layout.push((quoted_key(key), offset));
+            }
+            Some(layout.into())
+        };
+        self.layouts.entry(shape).or_insert_with(build).clone()
+    }
+
     fn write_entry(
+        &mut self,
+        key: &str,
+        value: Value,
+        ctx: &Ctx<'_>,
+        depth: usize,
+        first: &mut bool,
+    ) -> Result<(), JsError> {
+        self.write_quoted_entry(&quoted_key(key), value, ctx, depth, first)
+    }
+
+    fn write_quoted_entry(
         &mut self,
         key: &str,
         value: Value,
@@ -56,15 +109,29 @@ impl Serializer<'_> {
         {
             return Ok(());
         }
+        self.write_quoted_key(key, depth, first);
+        self.write_value(value, ctx, depth + 1)?;
+        Ok(())
+    }
+
+    fn write_quoted_key(&mut self, key: &str, depth: usize, first: &mut bool) {
         self.write_member_separator(*first, depth);
         *first = false;
-        write_json_key(&mut self.out, key);
-        self.out.push(':');
+        self.out.push_str(key);
         if !self.gap.is_empty() {
             self.out.push(' ');
         }
-        self.write_value(value, ctx, depth + 1)?;
-        Ok(())
+    }
+
+    /// The characters of a boxed string become properties when something lists them. Nothing
+    /// can be stored here, because this only reads the heap.
+    fn write_characters(&mut self, id: ObjectId, ctx: &Ctx<'_>, depth: usize, first: &mut bool) {
+        let text = ctx.heap.get_inline(id, 0).and_then(Value::as_string);
+        let units = text.map_or_else(Vec::new, |text| ctx.heap.strings.code_units(text));
+        for (index, &unit) in units.iter().enumerate() {
+            self.write_quoted_key(&quoted_key(&index.to_string()), depth, first);
+            write_utf16_json(&mut self.out, &[unit]);
+        }
     }
 }
 
@@ -113,49 +180,61 @@ fn indexed_members(
     members
 }
 
+fn is_written(flags: PropertyFlags) -> bool {
+    flags.contains(PropertyFlags::ENUMERABLE) && !flags.is_accessor()
+}
+
+fn quoted_key(key: &str) -> Box<str> {
+    let mut quoted = String::with_capacity(key.len() + 3);
+    write_json_key(&mut quoted, key);
+    quoted.push(':');
+    quoted.into()
+}
+
 fn named_members(heap: &Heap, id: ObjectId, header: &ObjHeader) -> Vec<(Atom, Value)> {
-    let written =
-        |flags: PropertyFlags| flags.contains(PropertyFlags::ENUMERABLE) && !flags.is_accessor();
-    let mut members = Vec::new();
     if header.shape == ShapeId::DICT {
         let dict = heap
             .dict_of(header)
             .and_then(|dict| heap.dicts.get_raw(dict.raw()));
-        if let Some(dict) = dict {
-            let entries = dict.iter().filter(|entry| written(entry.flags));
-            members.extend(entries.map(|entry| (entry.atom, entry.value)));
-        }
-        return members;
+        return dict.map_or_else(Vec::new, |dict| {
+            let entries = dict.iter().filter(|entry| is_written(entry.flags));
+            entries.map(|entry| (entry.atom, entry.value)).collect()
+        });
     }
-    let mut cursor = header.shape;
-    while cursor.is_dynamic() {
-        let Some(shape) = heap.shapes.shape(cursor) else {
-            break;
-        };
+    named_slots(heap, header.shape)
+        .into_iter()
+        .map(|(atom, offset)| (atom, read_plain_property(heap, id, header, offset)))
+        .collect()
+}
+
+fn named_slots(heap: &Heap, shape: ShapeId) -> Vec<(Atom, u16)> {
+    let mut slots = Vec::new();
+    let mut cursor = shape;
+    while cursor.is_dynamic()
+        && let Some(shape) = heap.shapes.shape(cursor)
+    {
         let slot = shape.last_slot();
-        if written(slot.flags) {
-            let value = read_plain_property(heap, id, header, slot.offset);
-            members.push((shape.last_atom(), value));
+        if is_written(slot.flags) {
+            slots.push((shape.last_atom(), slot.offset));
         }
         cursor = shape.parent().unwrap_or(ShapeId::EMPTY);
     }
-    members.reverse();
-    members
+    slots.reverse();
+    slots
 }
 
-fn read_plain_property(heap: &Heap, id: ObjectId, header: &ObjHeader, offset: u16) -> Value {
+pub(crate) fn read_plain_property(
+    heap: &Heap,
+    id: ObjectId,
+    header: &ObjHeader,
+    offset: u16,
+) -> Value {
     if offset < u16::from(header.inline_cap) {
         let inline = heap.get_inline(id, offset as u8);
         return inline.unwrap_or(Value::UNDEFINED);
     }
-    let Some(overflow) = heap.overflow_of(header) else {
-        return Value::UNDEFINED;
-    };
-    let index = usize::from(offset) - usize::from(header.inline_cap);
-    heap.overflows
-        .get_raw(overflow.raw())
-        .and_then(|values| values.get(index).copied())
-        .unwrap_or(Value::UNDEFINED)
+    let index = u32::from(offset) - u32::from(header.inline_cap);
+    heap.outside_value(id, index).unwrap_or(Value::UNDEFINED)
 }
 
 #[cfg(test)]

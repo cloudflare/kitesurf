@@ -5,11 +5,16 @@
 //! Built-in iterators, advanced without a call of `next` and without a result object. A loop
 //! over an array has no iterator at all: it keeps a position where others keep an object.
 
+use super::resume::Step;
 use super::*;
 use crate::builtins::object::own_entry;
 use crate::builtins::{array, collections};
 use crate::compiler::bytecode::ExtOp;
 use crate::realm::IteratorIds;
+use crate::vm::ic;
+
+#[cfg(test)]
+mod tests;
 
 /// Registers of an iterator instruction. `iter` holds the iterator or a position, the next one
 /// its `next` method or the array, and the one after that whether it is done.
@@ -17,6 +22,28 @@ use crate::realm::IteratorIds;
 pub(crate) struct BuiltinIter {
     pub value: usize,
     pub iter: usize,
+}
+
+/// What became of an iterator instruction. The code after it does the same work with calls,
+/// and `Skip` jumps over that because everything is done.
+pub(crate) enum Advanced {
+    Skip,
+    Call,
+    /// A generator runs in the top frame. It completes the instruction when it yields, so the
+    /// loop must not touch the registers any more.
+    Pushed,
+    Unhandled,
+}
+
+impl BuiltinIter {
+    /// Stores the result of one step. A loop without an item has ended, and it must not close
+    /// the iterator then.
+    pub(super) fn store(self, vm: &mut Vm, item: Option<Value>) {
+        write(vm, self.value, item.unwrap_or(Value::UNDEFINED));
+        if item.is_none() {
+            write(vm, self.iter + 2, Value::TRUE);
+        }
+    }
 }
 
 fn read(vm: &Vm, slot: usize) -> Value {
@@ -29,19 +56,21 @@ fn write(vm: &mut Vm, slot: usize, value: Value) {
     }
 }
 
-/// Runs one of the iterator instructions. The code after it does the same work with calls, and
-/// runs when this returns false.
+/// Runs one of the iterator instructions. They take two words, and a generator that runs in
+/// between continues after both.
 pub(crate) fn run_builtin(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     op: ExtOp,
     regs: BuiltinIter,
-) -> Result<bool, JsError> {
-    match op {
-        ExtOp::IterOpen => Ok(open(vm, regs)),
-        ExtOp::IterStep => step(vm, host, regs),
-        _ => skip_close(vm, host, regs),
-    }
+    instr_pc: u32,
+) -> Result<Advanced, JsError> {
+    let done = match op {
+        ExtOp::IterOpen => open(vm, regs),
+        ExtOp::IterStep => return step(vm, host, regs, instr_pc + 2),
+        _ => skip_close(vm, host, regs)?,
+    };
+    Ok(if done { Advanced::Skip } else { Advanced::Call })
 }
 
 fn open(vm: &mut Vm, regs: BuiltinIter) -> bool {
@@ -52,13 +81,68 @@ fn open(vm: &mut Vm, regs: BuiltinIter) -> bool {
         write(vm, regs.iter + 1, source);
         return true;
     }
-    false
+    let Some(next) = resume::iterates_itself(vm, source) else {
+        return false;
+    };
+    write(vm, regs.iter, source);
+    write(vm, regs.iter + 1, next);
+    true
 }
+
+/// When loops over arrays were last checked, for which prototype, and whether everything they
+/// use was still the original. Any change of a prototype moves the epoch, which ends this.
+pub(crate) type KnownIteration = Option<(u64, ObjectId, bool)>;
 
 /// Whether nothing has changed how `id` iterates: a page may replace the method that creates
 /// the iterator, on the array or its prototype, or the `next` method of all array iterators.
-pub(super) fn is_plain_array(vm: &Vm, id: ObjectId) -> bool {
+pub(super) fn is_plain_array(vm: &mut Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
+    header.kind == ObjectKind::Array
+        && header.proto == vm.intrinsics.array_proto
+        && own_entry(vm, id, iterator_atom()).is_none()
+        && (is_intact(vm) || creates_iterators(vm))
+}
+
+/// Whether leaving a loop over an array early calls nothing. Array iterators inherit no
+/// `return` method unless a page adds one.
+fn has_no_return(vm: &mut Vm) -> bool {
+    is_intact(vm) || inherits_no_return(vm)
+}
+
+/// Whether both of these are true. Short patterns such as `[key, value]` ask three times for each
+/// pair, and looking everything up again took longer than reading the values.
+#[inline]
+fn is_intact(vm: &mut Vm) -> bool {
+    let epoch = vm.heap.shapes.global_proto_epoch();
+    match vm.array_iteration {
+        Some((seen, proto, intact))
+            if seen == epoch && Some(proto) == vm.intrinsics.array_proto =>
+        {
+            intact
+        }
+        _ => check(vm),
+    }
+}
+
+#[inline(never)]
+fn check(vm: &mut Vm) -> bool {
+    let (Some(arrays), Some(iterators)) = (
+        vm.intrinsics.array_proto,
+        vm.intrinsics.array_iterator.proto,
+    ) else {
+        return false;
+    };
+    let intact = creates_iterators(vm) && inherits_no_return(vm);
+    if intact {
+        ic::watch(vm, arrays, Some(arrays));
+        ic::watch(vm, iterators, None);
+    }
+    let epoch = vm.heap.shapes.global_proto_epoch();
+    vm.array_iteration = Some((epoch, arrays, intact));
+    intact
+}
+
+fn creates_iterators(vm: &Vm) -> bool {
     let Some(array_proto) = vm.intrinsics.array_proto else {
         return false;
     };
@@ -70,16 +154,11 @@ pub(super) fn is_plain_array(vm: &Vm, id: ObjectId) -> bool {
         })
     };
     let IteratorIds { proto, next } = vm.intrinsics.array_iterator;
-    header.kind == ObjectKind::Array
-        && header.proto == Some(array_proto)
-        && own_entry(vm, id, iterator_atom()).is_none()
-        && holds(array_proto, iterator_atom(), vm.intrinsics.array_values)
+    holds(array_proto, iterator_atom(), vm.intrinsics.array_values)
         && proto.is_some_and(|proto| holds(proto, Atom::NEXT, next))
 }
 
-/// Whether leaving a loop over an array early calls nothing. Array iterators inherit no
-/// `return` method unless a page adds one.
-fn has_no_return(vm: &Vm) -> bool {
+fn inherits_no_return(vm: &Vm) -> bool {
     let mut current = vm.intrinsics.array_iterator.proto;
     while let Some(id) = current {
         let header = vm.heap.header(id);
@@ -91,23 +170,32 @@ fn has_no_return(vm: &Vm) -> bool {
     true
 }
 
-fn step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, regs: BuiltinIter) -> Result<bool, JsError> {
+fn step(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    regs: BuiltinIter,
+    resume_pc: u32,
+) -> Result<Advanced, JsError> {
     let (iterator, next) = (read(vm, regs.iter), read(vm, regs.iter + 1));
     // An iterator from a page is always an object, so only a loop over an array has a number.
     let item = if let Some(position) = iterator.as_i32() {
         write(vm, regs.iter, Value::from_i32(position.saturating_add(1)));
         array_item(vm, host, next, position)?
+    } else if let Some(generator) = resume::original(vm, iterator, next) {
+        match resume::step_loop(vm, host, generator, resume_pc)? {
+            Step::Item(item) => item,
+            Step::Running => return Ok(Advanced::Pushed),
+            Step::Call => return Ok(Advanced::Call),
+            Step::Unhandled => return Ok(Advanced::Unhandled),
+        }
     } else {
         let Some(item) = advance_builtin(vm, host, iterator, next)? else {
-            return Ok(false);
+            return Ok(Advanced::Call);
         };
         item
     };
-    write(vm, regs.value, item.unwrap_or(Value::UNDEFINED));
-    if item.is_none() {
-        write(vm, regs.iter + 2, Value::TRUE);
-    }
-    Ok(true)
+    regs.store(vm, item);
+    Ok(Advanced::Skip)
 }
 
 /// Returns the next item of a built-in iterator, which is `None` at its end. The outer `None`
@@ -125,12 +213,17 @@ pub(crate) fn advance_builtin(
         id if id == intrinsics.array_iterator.next => array::iterator_step(vm, host, iterator)?,
         id if id == intrinsics.map_iterator.next => collections::map_iterator_step(vm, iterator)?,
         id if id == intrinsics.set_iterator.next => collections::set_iterator_step(vm, iterator)?,
-        Some(_) => return Ok(None),
+        Some(_) => {
+            let Some(generator) = resume::original(vm, iterator, next) else {
+                return Ok(None);
+            };
+            return resume::advance(vm, host, generator);
+        }
     };
     Ok(Some(item))
 }
 
-fn array_item(
+pub(super) fn array_item(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     array: Value,

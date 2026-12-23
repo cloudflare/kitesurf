@@ -5,6 +5,7 @@
 //! Lua-style open and closed upvalues with stack-slot indirection.
 
 use crate::atom::Atom;
+use crate::builtins::function::BOUND_CELLS;
 use crate::builtins::object::{CLOSURE_META_FLAG, own_entry};
 use crate::compiler::bytecode::{
     ChunkBody, ChunkFlags, ExtOp, UpvalueDesc, WIDE_SLOT_BASE, decode_a, decode_bx,
@@ -15,12 +16,10 @@ use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, UpvalId, Value};
 
 use super::Vm;
-use super::property_cold::closure_has_prototype;
+use super::call::closure_payload;
+use super::property_cold::{atom_index, closure_has_prototype};
 
 const CLOSED_SLOT: u32 = u32::MAX;
-/// The word of an object that `ObjHeader::payload` is stored in. Writing only that word saves
-/// decoding and encoding the header of a new closure once more.
-const PAYLOAD_WORD: u32 = 2;
 
 /// One open upvalue cell pointing at a live register slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,12 +227,18 @@ fn close(vm: &mut Vm, entry: OpenUpvalue) {
 /// Closes open upvalues at or above `frame_base`, keeping their register offsets.
 pub(crate) fn suspend_upvalues(vm: &mut Vm, frame_base: u32) -> Vec<(u16, UpvalId)> {
     let mut saved = Vec::new();
+    suspend_into(vm, frame_base, &mut saved);
+    saved
+}
+
+/// Like `suspend_upvalues`, for a generator that has a list from its last suspension. It
+/// suspends once per value, and each time would allocate another one.
+pub(crate) fn suspend_into(vm: &mut Vm, frame_base: u32, saved: &mut Vec<(u16, UpvalId)>) {
     close_upvalues_where(vm, frame_base, |entry| {
         let offset = (entry.slot - frame_base).min(u32::from(u16::MAX)) as u16;
         saved.push((offset, entry.upval));
         true
     });
-    saved
 }
 
 /// Copies closed upvalue values back into registers and re-opens them.
@@ -257,8 +262,9 @@ pub(crate) fn resume_upvalues(vm: &mut Vm, frame_base: u32, saved: &[(u16, Upval
 
 /// Runs an instruction that is only about captured variables. Loops and callbacks need them so
 /// often that the way through `exec_ext` shows. Returns `false` when it has to go there.
-#[inline(never)]
-pub(super) fn run_in_loop(vm: &mut Vm, reg_base: usize, word: u32, payload: u32) -> bool {
+#[inline]
+pub(super) fn run_in_loop(vm: &mut Vm, word: u32, payload: u32) -> bool {
+    let reg_base = vm.top_reg_base();
     let reg = decode_bx(word) as u8;
     if decode_a(word) == ExtOp::CloseUpvals as u8 {
         close_scope_upvalues(vm, reg_base as u32, reg, payload);
@@ -326,7 +332,7 @@ pub(crate) fn create_closure(
         home,
     });
     vm.heap
-        .set_word(object.raw(), PAYLOAD_WORD, u64::from(index));
+        .set_payload(object, closure_payload(index, Some(chunk)));
     Ok(object)
 }
 
@@ -388,10 +394,12 @@ fn resident_body(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))
 }
 
-/// Creates a closure's own `length`, `name` and `prototype` once something observes one of
-/// them. Most closures are only called, so creating one must not pay for the properties.
+/// Creates a closure's own `length`, `name` and `prototype` once something observes one of them,
+/// or the characters of a boxed string. Most of these objects are never asked for any.
 pub(crate) fn materialize_closure_meta(vm: &mut Vm, id: ObjectId) {
-    materialize_named_closure(vm, id, None);
+    if !materialize_named_closure(vm, id, None) {
+        crate::builtins::boxed_string::store_characters(vm, id);
+    }
 }
 
 /// Gives a function the name of its binding. Creating the pair with it keeps the closure on
@@ -416,21 +424,19 @@ fn materialize_named_closure(vm: &mut Vm, id: ObjectId, name: Option<Value>) -> 
     }
     header.flags |= CLOSURE_META_FLAG;
     vm.heap.set_header(id, &header);
-    let (length, own_name) = vm
-        .heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)
-        .and_then(|chunk| resident_body(vm, chunk).ok())
-        .map_or((0, Atom::INVALID), |body| (body.length, body.name));
+    let initial = InitialMeta::of(vm, header);
     let base = vm.enter_roots();
     vm.root_temp(Value::from_object(id));
     let flags = PropertyFlags::CONFIGURABLE;
-    let length = Value::from_i32(i32::from(length));
+    let length = Value::from_i32(initial.length);
     define_closure_meta(vm, id, Atom::LENGTH, length, flags);
     let name = name.unwrap_or_else(|| {
-        let text = vm.atoms.resolve(own_name).unwrap_or("");
-        Value::from_string(vm.heap.strings.intern_name(text))
+        let text = vm.atoms.resolve(initial.name).unwrap_or("");
+        let name = vm.heap.strings.intern_name(text);
+        if initial.bound {
+            return crate::builtins::function::bound_name(vm, name);
+        }
+        Value::from_string(name)
     });
     vm.root_temp(name);
     define_closure_meta(vm, id, Atom::NAME, name, flags);
@@ -439,6 +445,69 @@ fn materialize_named_closure(vm: &mut Vm, id: ObjectId, name: Option<Value>) -> 
     }
     vm.exit_roots(base);
     true
+}
+
+/// What `length` and `name` start with. A bound function without them was made while its target
+/// had none either, so they follow from the code of the target, which nothing can change.
+struct InitialMeta {
+    length: i32,
+    name: Atom,
+    bound: bool,
+}
+
+impl InitialMeta {
+    fn of(vm: &Vm, header: ObjHeader) -> Self {
+        let mut found = Self {
+            length: 0,
+            name: Atom::INVALID,
+            bound: false,
+        };
+        let Some(mut code) = closure_code(vm, header) else {
+            return found;
+        };
+        let mut given = 0;
+        if code.bound {
+            found.bound = true;
+            given = code.cells.len().saturating_sub(BOUND_CELLS) as i32;
+            let target = code.cells.first().map(|&cell| read_cell(vm, cell));
+            let target = target.and_then(Value::as_object);
+            let Some(next) = target.and_then(|id| closure_code(vm, vm.heap.header(id))) else {
+                return found;
+            };
+            code = next;
+        }
+        found.length = (i32::from(code.length) - given).max(0);
+        found.name = code.name;
+        found
+    }
+}
+
+struct ClosureCode<'a> {
+    cells: &'a [UpvalId],
+    length: u16,
+    name: Atom,
+    bound: bool,
+}
+
+fn closure_code(vm: &Vm, header: ObjHeader) -> Option<ClosureCode<'_>> {
+    let data = vm.heap.closures.get_raw(header.payload as u32)?;
+    let chunk = vm.chunks.get(data.chunk?)?;
+    let flags = chunk.flags()?;
+    Some(ClosureCode {
+        cells: &data.upvalues,
+        length: chunk.length(),
+        name: chunk.property_name(),
+        bound: flags.has(ChunkFlags::BOUND),
+    })
+}
+
+/// The `length` of a function that has no properties yet. Libraries read it to find out how many
+/// arguments a function takes, and need no `name` and no `prototype` for that.
+pub(super) fn unasked_length(vm: &Vm, header: ObjHeader) -> Option<Value> {
+    let unasked = header.kind == ObjectKind::Closure
+        && header.flags & CLOSURE_META_FLAG == 0
+        && header.shape == ShapeId::EMPTY;
+    unasked.then(|| Value::from_i32(InitialMeta::of(vm, header).length))
 }
 
 fn define_closure_meta(vm: &mut Vm, id: ObjectId, atom: Atom, value: Value, flags: PropertyFlags) {
@@ -463,19 +532,24 @@ pub(crate) fn observe_closure_meta(
     header: ObjHeader,
     atom: Atom,
 ) -> ObjHeader {
-    if !creates_on_first_use(header, atom) {
+    if !creates_on_first_use(vm, header, atom) {
         return header;
     }
     materialize_closure_meta(vm, id);
     vm.heap.header(id)
 }
 
-/// Until something looks for one of these names, the closure only seems to lack it. An answer
+/// Until something looks for one of these names, the object only seems to lack it. An answer
 /// cached for its shape would then come from a prototype instead.
-pub(super) fn creates_on_first_use(header: ObjHeader, atom: Atom) -> bool {
-    header.kind == ObjectKind::Closure
-        && header.flags & CLOSURE_META_FLAG == 0
-        && matches!(atom, Atom::LENGTH | Atom::NAME | Atom::PROTOTYPE)
+pub(super) fn creates_on_first_use(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
+    match header.kind {
+        ObjectKind::Closure => {
+            header.flags & CLOSURE_META_FLAG == 0
+                && matches!(atom, Atom::LENGTH | Atom::NAME | Atom::PROTOTYPE)
+        }
+        ObjectKind::BoxedString => atom_index(vm, atom).is_some(),
+        _ => false,
+    }
 }
 
 fn define_plain_property(

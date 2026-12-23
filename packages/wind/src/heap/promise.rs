@@ -7,8 +7,6 @@
 
 use std::collections::VecDeque;
 
-use smallvec::SmallVec;
-
 use super::arena::BufferBytes;
 use crate::value::{ObjectId, Value};
 
@@ -20,11 +18,28 @@ pub enum PromiseState {
     Rejected,
 }
 
+/// Reactions of a pending promise, oldest first. Nearly every promise gets exactly one, which
+/// then needs neither a list nor room for it in the promises that have none.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum Reactions {
+    #[default]
+    None,
+    One(Reaction),
+    Many(Vec<Reaction>),
+}
+
+/// A promise has either reactions or a result, so they share their room. It also means that a
+/// settled promise cannot keep alive what its reactions referred to.
+#[derive(Clone, Debug)]
+pub(crate) enum Phase {
+    Pending(Reactions),
+    Fulfilled(Value),
+    Rejected(Value),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PromiseData {
-    pub state: PromiseState,
-    pub result: Value,
-    pub(crate) reactions: SmallVec<[Reaction; 1]>,
+    pub(crate) phase: Phase,
     /// Set by the first reaction, after which a rejection is no longer unhandled.
     /// It stays set when that reaction has run, because the outcome was observed.
     pub(crate) handled: bool,
@@ -42,16 +57,18 @@ pub struct PromiseData {
 pub(crate) enum ReactionTarget {
     Nothing,
     Promise(ObjectId),
-    Functions { resolve: Value, reject: Value },
+    Functions { resolve: ObjectId, reject: ObjectId },
 }
 
+/// Ids instead of values keep this at 20 bytes. A burst of promises has one of these in each
+/// of them and another in the queue, so every byte here counts twice.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Reaction {
-    /// Handlers are `undefined` where the page passed nothing callable.
+    /// A handler is missing where the page passed nothing callable.
     /// The value or reason then goes to the target unchanged.
     Handlers {
-        on_fulfilled: Value,
-        on_rejected: Value,
+        on_fulfilled: Option<ObjectId>,
+        on_rejected: Option<ObjectId>,
         target: ReactionTarget,
     },
     /// Another promise was resolved with this one and takes over its outcome.
@@ -64,7 +81,12 @@ pub(crate) enum Reaction {
         generator: ObjectId,
         stage: AsyncStage,
     },
+    /// A combinator such as `all` waits for this promise. Page code sees the functions for an
+    /// element only in a `then` of its own, so the original one needs none.
+    Element { combinator: ObjectId, index: u32 },
 }
+
+const _: () = assert!(size_of::<Reaction>() == 20);
 
 /// What an async generator does with the outcome it waits for.
 /// `Return` and `Drain` both await the operand of `return`, with and without a body to tell.
@@ -104,7 +126,10 @@ pub(crate) struct AsyncRequest {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AsyncQueue {
     pub(crate) state: AsyncState,
-    pub(crate) requests: VecDeque<AsyncRequest>,
+    /// Loops ask for one value at a time, so most generators never need the list.
+    /// It is only in use while this is.
+    first: Option<AsyncRequest>,
+    rest: VecDeque<AsyncRequest>,
 }
 
 impl Completion {
@@ -116,11 +141,28 @@ impl Completion {
 
 impl AsyncQueue {
     pub(super) fn bytes(&self) -> usize {
-        size_of::<Self>() + self.requests.capacity() * size_of::<AsyncRequest>()
+        size_of::<Self>() + self.rest.capacity() * size_of::<AsyncRequest>()
+    }
+
+    pub(crate) fn first(&self) -> Option<AsyncRequest> {
+        self.first
+    }
+
+    pub(crate) fn push(&mut self, request: AsyncRequest) {
+        if self.first.is_none() {
+            self.first = Some(request);
+        } else {
+            self.rest.push_back(request);
+        }
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<AsyncRequest> {
+        let next = self.rest.pop_front();
+        core::mem::replace(&mut self.first, next)
     }
 
     pub(crate) fn visit(&self, visit: &mut dyn FnMut(Value)) {
-        for request in &self.requests {
+        for request in self.first.iter().chain(&self.rest) {
             visit(request.completion.value());
             visit(Value::from_object(request.promise));
         }
@@ -128,13 +170,21 @@ impl AsyncQueue {
 }
 
 impl ReactionTarget {
+    /// Takes functions that the caller has checked to be callable, which makes them objects.
+    pub(crate) fn functions(resolve: Value, reject: Value) -> Self {
+        match (resolve.as_object(), reject.as_object()) {
+            (Some(resolve), Some(reject)) => Self::Functions { resolve, reject },
+            _ => Self::Nothing,
+        }
+    }
+
     fn visit(self, visit: &mut dyn FnMut(Value)) {
         match self {
             Self::Nothing => {}
             Self::Promise(promise) => visit(Value::from_object(promise)),
             Self::Functions { resolve, reject } => {
-                visit(resolve);
-                visit(reject);
+                visit(Value::from_object(resolve));
+                visit(Value::from_object(reject));
             }
         }
     }
@@ -148,8 +198,9 @@ impl Reaction {
                 on_rejected,
                 target,
             } => {
-                visit(on_fulfilled);
-                visit(on_rejected);
+                for handler in on_fulfilled.into_iter().chain(on_rejected) {
+                    visit(Value::from_object(handler));
+                }
                 target.visit(visit);
             }
             Self::Adopt(promise) => visit(Value::from_object(promise)),
@@ -158,16 +209,40 @@ impl Reaction {
                 visit(Value::from_object(promise));
             }
             Self::AsyncGenerator { generator, .. } => visit(Value::from_object(generator)),
+            Self::Element { combinator, .. } => visit(Value::from_object(combinator)),
         }
+    }
+}
+
+impl Reactions {
+    pub(crate) fn push(&mut self, reaction: Reaction) {
+        match self {
+            Self::None => *self = Self::One(reaction),
+            Self::One(first) => *self = Self::Many(vec![*first, reaction]),
+            Self::Many(list) => list.push(reaction),
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[Reaction] {
+        match self {
+            Self::None => &[],
+            Self::One(reaction) => core::slice::from_ref(reaction),
+            Self::Many(list) => list,
+        }
+    }
+}
+
+impl Default for Phase {
+    fn default() -> Self {
+        Self::Pending(Reactions::None)
     }
 }
 
 impl BufferBytes for PromiseData {
     fn buffer_bytes(&self) -> usize {
-        if self.reactions.spilled() {
-            self.reactions.capacity() * size_of::<Reaction>()
-        } else {
-            0
+        match &self.phase {
+            Phase::Pending(Reactions::Many(list)) => list.capacity() * size_of::<Reaction>(),
+            _ => 0,
         }
     }
 }
@@ -175,10 +250,23 @@ impl BufferBytes for PromiseData {
 impl BufferBytes for NativeSlots {}
 
 impl PromiseData {
+    /// The state and result that embedders see. A pending promise has the result `undefined`.
+    pub(crate) fn outcome(&self) -> (PromiseState, Value) {
+        match self.phase {
+            Phase::Pending(_) => (PromiseState::Pending, Value::UNDEFINED),
+            Phase::Fulfilled(value) => (PromiseState::Fulfilled, value),
+            Phase::Rejected(reason) => (PromiseState::Rejected, reason),
+        }
+    }
+
     pub(crate) fn visit(&self, visit: &mut dyn FnMut(Value)) {
-        visit(self.result);
-        for reaction in &self.reactions {
-            reaction.visit(visit);
+        match &self.phase {
+            Phase::Fulfilled(result) | Phase::Rejected(result) => visit(*result),
+            Phase::Pending(reactions) => {
+                for reaction in reactions.as_slice() {
+                    reaction.visit(visit);
+                }
+            }
         }
     }
 }
@@ -271,5 +359,57 @@ impl NativeSlots {
                 target.visit(visit);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(raw: u32) -> ObjectId {
+        ObjectId::from_raw(raw).expect("id")
+    }
+
+    #[test]
+    fn reactions_keep_their_order_and_only_a_list_counts_as_a_buffer() {
+        let mut promise = PromiseData::default();
+        for count in 0..5 {
+            let Phase::Pending(reactions) = &promise.phase else {
+                panic!("pending");
+            };
+            let expected: Vec<Reaction> = (1..=count).map(|raw| Reaction::Adopt(id(raw))).collect();
+            assert_eq!(reactions.as_slice(), expected);
+            assert_eq!(promise.buffer_bytes() > 0, count > 1, "{count}");
+            if let Phase::Pending(reactions) = &mut promise.phase {
+                reactions.push(Reaction::Adopt(id(count + 1)));
+            }
+        }
+        promise.phase = Phase::Fulfilled(Value::TRUE);
+        assert_eq!(promise.buffer_bytes(), 0);
+    }
+
+    #[test]
+    fn an_async_queue_answers_the_oldest_request_first() {
+        let request = |raw| AsyncRequest {
+            completion: Completion::Normal(Value::from_i32(raw as i32)),
+            promise: id(raw),
+        };
+        let mut queue = AsyncQueue::default();
+        let alone = queue.bytes();
+        queue.push(request(1));
+        assert_eq!((queue.first(), queue.bytes()), (Some(request(1)), alone));
+        queue.push(request(2));
+        queue.push(request(3));
+        assert!(queue.bytes() > alone);
+        assert_eq!(queue.pop(), Some(request(1)));
+        queue.push(request(4));
+        let mut seen = Vec::new();
+        queue.visit(&mut |value| seen.push(value));
+        assert_eq!(seen.len(), 6);
+        for raw in 2..=4 {
+            assert_eq!(queue.first(), Some(request(raw)));
+            assert_eq!(queue.pop(), Some(request(raw)));
+        }
+        assert_eq!((queue.first(), queue.pop()), (None, None));
     }
 }

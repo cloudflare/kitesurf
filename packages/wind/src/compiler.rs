@@ -4,8 +4,10 @@
 
 //! Bytecode compiler pipeline: scope analysis, destination-driven emission, verifier, and swap.
 
+mod buffers;
 pub mod bytecode;
 
+pub(crate) mod case_table;
 mod class;
 pub(crate) use class::private_atom;
 mod const_fold;
@@ -18,6 +20,7 @@ pub mod lazy;
 mod lazy_free;
 pub mod lazy_store;
 mod lazy_snapshot;
+mod local_facts;
 mod module;
 mod operand_order;
 mod pattern;
@@ -61,6 +64,58 @@ fn target_delta(f: &emit::FuncCtx, fixup: &emit::Fixup) -> CResult<i64> {
     Ok(label_pos(f, fixup.label)? as i64 - (fixup.pc as i64 + 1))
 }
 
+/// Jumps to follow before a chain of them is left alone. Nested statements rarely end in more
+/// than two or three, and a loop without a body jumps in a circle.
+const MAX_HOPS: usize = 4;
+
+/// Lets each jump to another jump go where that one goes. Iterator instructions stay as they are,
+/// because only the jumps of the interpreter loop count a round when they go back.
+fn thread_jumps(f: &mut emit::FuncCtx) {
+    // A generator finds the end of its parameters by the jumps over their default values, which
+    // must not lead into its body.
+    let resumes = f.flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC) != 0;
+    if !crate::tuning::LOOP_AT_END || resumes {
+        return;
+    }
+    for index in 0..f.fixups.len() {
+        let fixup = f.fixups[index];
+        let op = f.code.get(fixup.pc).map(|&word| bytecode::decode_op(word));
+        if op.is_none_or(|op| op == bytecode::Opcode::Ext) {
+            continue;
+        }
+        let distance =
+            |label| label_pos(f, label).map_or(i64::MAX, |at| at as i64 - fixup.pc as i64);
+        // These two do not count the rounds of a loop, so they have to leave that to the jump they
+        // lead to. A test for a text at the end of a loop body leads to one that goes back.
+        let only_ahead = matches!(fixup.kind, emit::FixupKind::Case)
+            || op == Some(bytecode::Opcode::CmpConstJmp);
+        let mut label = fixup.label;
+        for _ in 0..MAX_HOPS {
+            let next = jump_behind(f, label);
+            let Some(next) = next.filter(|&next| !only_ahead || distance(next) > 0) else {
+                break;
+            };
+            label = next;
+        }
+        // A short comparison would need a longer form to jump further.
+        let short = matches!(fixup.kind, emit::FixupKind::Fused { .. });
+        if !short || distance(label).unsigned_abs() <= i8::MAX as u64 / 2 {
+            f.fixups[index].label = label;
+        }
+    }
+}
+
+/// Returns the target of the plain jump that `label` marks.
+/// The fixups are in the order of the code, since each is noted as its jump is emitted.
+fn jump_behind(f: &emit::FuncCtx, label: usize) -> Option<usize> {
+    let at = f.labels.get(label).copied().flatten()?;
+    if bytecode::decode_op(*f.code.get(at)?) != bytecode::Opcode::Jmp {
+        return None;
+    }
+    let index = f.fixups.binary_search_by_key(&at, |fixup| fixup.pc).ok()?;
+    Some(f.fixups[index].label)
+}
+
 struct PendingExpansion {
     old_pc: usize,
     replacement: u32,
@@ -70,23 +125,18 @@ struct PendingExpansion {
     new_pc: usize,
 }
 
-fn expansion_words(f: &mut emit::FuncCtx, kind: emit::FixupKind) -> (u32, u32, emit::FixupKind) {
+fn expansion_words(kind: emit::FixupKind) -> (u32, u32, emit::FixupKind) {
     match kind {
         emit::FixupKind::Fused { op, a, b } => {
-            let cmp = match op {
-                bytecode::Opcode::LtJmpFalse => bytecode::Opcode::Lt,
-                bytecode::Opcode::LeJmpFalse => bytecode::Opcode::Le,
-                bytecode::Opcode::EqJmpFalse => bytecode::Opcode::StrictEq,
-                _ => bytecode::Opcode::Lt,
+            let test = match op {
+                bytecode::Opcode::LeJmpFalse => bytecode::CompareTest::Le,
+                bytecode::Opcode::EqJmpFalse => bytecode::CompareTest::StrictEq,
+                _ => bytecode::CompareTest::Lt,
             };
-            f.used_scratch = true;
             (
-                bytecode::encode_abc(cmp, 255, a, b),
-                bytecode::encode_abx(bytecode::Opcode::JmpIfFalse, 255, 0),
-                emit::FixupKind::Rel16 {
-                    op: bytecode::Opcode::JmpIfFalse,
-                    a: 255,
-                },
+                bytecode::encode_abc(bytecode::Opcode::CmpJmp, a, b, 0),
+                test.payload(false),
+                emit::FixupKind::ExtRel24,
             )
         }
         emit::FixupKind::Rel16 { op, a } => {
@@ -106,6 +156,16 @@ fn expansion_words(f: &mut emit::FuncCtx, kind: emit::FixupKind) -> (u32, u32, e
 }
 
 fn expand_unfit_pass(f: &mut emit::FuncCtx, fused: bool) -> CResult<bool> {
+    // Most functions are too short for any jump to be out of reach, and looking at each jump to
+    // find that out would show up when a page loads code.
+    let reach = if fused {
+        i8::MAX as usize
+    } else {
+        i16::MAX as usize
+    };
+    if f.code.len() <= reach {
+        return Ok(false);
+    }
     let old_fixups = std::mem::take(&mut f.fixups);
     let mut expansions: Vec<PendingExpansion> = Vec::new();
     let mut expansion_of: Vec<Option<usize>> = vec![None; old_fixups.len()];
@@ -127,7 +187,7 @@ fn expand_unfit_pass(f: &mut emit::FuncCtx, fused: bool) -> CResult<bool> {
         if fits {
             continue;
         }
-        let (replacement, inserted, kind) = expansion_words(f, fixup.kind);
+        let (replacement, inserted, kind) = expansion_words(fixup.kind);
         expansion_of[index] = Some(expansions.len());
         expansions.push(PendingExpansion {
             old_pc: fixup.pc,
@@ -157,9 +217,11 @@ fn expand_unfit_pass(f: &mut emit::FuncCtx, fused: bool) -> CResult<bool> {
         }
         let expanded = if next < order.len() && expansions[order[next]].old_pc == pc {
             let index = order[next];
+            // The inserted word is either the second one of an instruction or a jump of its own.
+            let jumps_itself = !matches!(expansions[index].kind, emit::FixupKind::ExtRel24);
+            expansions[index].new_pc = new_code.len() + usize::from(jumps_itself);
             new_code.push(expansions[index].replacement);
             new_spans.push(span);
-            expansions[index].new_pc = new_code.len();
             new_code.push(expansions[index].inserted);
             new_spans.push(span);
             next += 1;
@@ -202,10 +264,11 @@ fn expand_unfit_pass(f: &mut emit::FuncCtx, fused: bool) -> CResult<bool> {
 }
 
 pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> CResult<()> {
+    thread_jumps(f);
     while expand_unfit_pass(f, true)? {}
     while expand_unfit_pass(f, false)? {}
-    let fixups = std::mem::take(&mut f.fixups);
-    for fixup in fixups {
+    for index in 0..f.fixups.len() {
+        let fixup = f.fixups[index];
         let target = label_pos(f, fixup.label)? as i64;
         let delta = target - (fixup.pc as i64 + 1);
         match fixup.kind {
@@ -227,7 +290,7 @@ pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> CResult<()> {
                 }
                 f.code[fixup.pc] = bytecode::encode_abx(op, a, delta as i16 as u16);
             }
-            emit::FixupKind::Rel24 => {
+            emit::FixupKind::Rel24 | emit::FixupKind::Case => {
                 if !(-(1 << 23)..=(1 << 23) - 1).contains(&delta) {
                     return Err(PError::new(
                         crate::error::ErrorKind::InternalError,

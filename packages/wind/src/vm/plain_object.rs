@@ -14,8 +14,9 @@ use crate::value::{ObjectId, ShapeId, Value};
 
 use super::Vm;
 use super::call_cold::{is_private_atom, private_raw_atom};
-use super::property::{add_property, own_private, read_own_slot, write_own_slot};
-use super::property_cold::atom_index;
+use super::ic::place;
+use super::property::{add_property, close_gap, own_private, read_own_slot, write_own_slot};
+use super::property_cold::{atom_index, convert_to_dict};
 
 #[cfg(test)]
 mod tests;
@@ -68,7 +69,7 @@ pub(crate) fn read(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Option<Value>> {
 
 /// Whether `target` has a property of its own called `key`, or `None` when it is not plain or
 /// the key needs a conversion.
-pub(crate) fn has_own(vm: &Vm, target: Value, key: Value) -> Option<bool> {
+pub(crate) fn has_own(vm: &mut Vm, target: Value, key: Value) -> Option<bool> {
     let id = target.as_object()?;
     if vm.global_object == Some(id) {
         return None;
@@ -77,9 +78,7 @@ pub(crate) fn has_own(vm: &Vm, target: Value, key: Value) -> Option<bool> {
     let atom = if let Some(symbol) = key.as_symbol() {
         Some(Atom::from_symbol(symbol))
     } else {
-        let mut buffer = [0; 40];
-        let text = vm.heap.strings.short_ascii(key.as_string()?, &mut buffer)?;
-        vm.atoms.find(text)
+        super::ops::find_string_atom(vm, key.as_string()?)
     };
     let Some(atom) = atom else {
         // No object has a name that was never stored, but an element has no stored name.
@@ -117,7 +116,7 @@ pub(crate) fn assign(vm: &mut Vm, id: ObjectId, atom: Atom, value: Value) -> boo
 
 /// Writes an own property if it accepts that, and tells whether it did. Returns `None` when
 /// the object has no property called `atom`.
-fn overwrite(
+pub(super) fn overwrite(
     vm: &mut Vm,
     id: ObjectId,
     header: ObjHeader,
@@ -125,15 +124,17 @@ fn overwrite(
     value: Value,
 ) -> Option<bool> {
     let written = if header.shape == ShapeId::DICT {
-        let mut dict = vm.heap.dicts.get_raw_mut_same_bytes(header.aux)?;
-        let entry = dict.get_mut(atom)?;
+        let dicts = &mut vm.heap.dicts;
+        let place = dicts.get_raw(header.aux)?.position(atom)?;
+        let mut dict = dicts.get_raw_mut_storing_at(header.aux, place, value)?;
+        let entry = dict.entry_mut(place)?;
         let writable = accepts_writes(entry.flags);
         if writable {
             entry.value = value;
         }
         writable
     } else {
-        let slot = vm.heap.shapes.lookup(header.shape, atom)?;
+        let slot = place(vm, header.shape, atom)?;
         accepts_writes(slot.flags) && write_own_slot(vm, id, slot.offset, value).is_ok()
     };
     if written && header.flags & FLAG_IS_PROTO != 0 {
@@ -159,14 +160,28 @@ fn adds_freely(vm: &Vm, start: Option<ObjectId>, atom: Atom) -> bool {
     true
 }
 
-/// Deletes a property of an object without a shape and tells whether it is gone. Returns
-/// `None` for other objects.
-pub(crate) fn delete(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<bool> {
-    let header = vm.heap.header(id);
-    if header.shape != ShapeId::DICT || !holds_by_name(vm, header, atom) {
+/// Deletes a property and tells whether it is gone. Returns `None` when the object is not plain.
+/// A name from the source may lead to a new shape. Computed ones can be too many for that.
+pub(crate) fn delete(vm: &mut Vm, id: ObjectId, atom: Atom, from_source: bool) -> Option<bool> {
+    let mut header = vm.heap.header(id);
+    if !holds_by_name(vm, header, atom) {
         return None;
     }
     let configurable = |flags: PropertyFlags| flags.contains(PropertyFlags::CONFIGURABLE);
+    if header.shape != ShapeId::DICT {
+        let Some(slot) = place(vm, header.shape, atom) else {
+            return Some(true);
+        };
+        if !configurable(slot.flags) {
+            return Some(false);
+        }
+        if let Some(next) = vm.heap.shapes.without(header.shape, atom, from_source) {
+            close_gap(vm, id, slot.offset, next).ok()?;
+            return Some(true);
+        }
+        convert_to_dict(vm, id).ok()?;
+        header = vm.heap.header(id);
+    }
     let mut dict = vm.heap.dicts.get_raw_mut(header.aux)?;
     let removed = dict.remove_if(atom, configurable);
     drop(dict);
@@ -178,7 +193,7 @@ pub(crate) fn delete(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<bool> {
 
 /// Visits own properties from last to first until `visit` returns false, and tells whether it
 /// saw them all. Objects with elements and exotic objects have others, too.
-fn visit_own(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty) -> bool) -> bool {
+fn visit_own(vm: &Vm, id: ObjectId, visit: impl FnMut(NamedProperty) -> bool) -> bool {
     let header = vm.heap.header(id);
     let elements = header.elements.and_then(|raw| vm.heap.elements.get(raw));
     if header.kind != ObjectKind::Ordinary
@@ -188,6 +203,15 @@ fn visit_own(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty) -> bool
     {
         return false;
     }
+    visit_stored(vm, id, header, visit)
+}
+
+fn visit_stored(
+    vm: &Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    mut visit: impl FnMut(NamedProperty) -> bool,
+) -> bool {
     if header.shape == ShapeId::DICT {
         let dict = vm.heap.dicts.get_raw(header.aux);
         let mut entries = dict.into_iter().flat_map(|dict| dict.iter()).rev();
@@ -220,7 +244,7 @@ fn visit_own(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty) -> bool
 
 /// Visits the own properties with a string name from last to first. Returns false for an object
 /// that has elements, numeric names or internal slots, or whose keys something else decides.
-pub(crate) fn visit_plain(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty)) -> bool {
+fn visit_plain(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty)) -> bool {
     visit_own(vm, id, |property| {
         if property.name.is_symbol() {
             return private_raw_atom(property.name).is_none();
@@ -231,6 +255,30 @@ pub(crate) fn visit_plain(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProp
         visit(property);
         true
     })
+}
+
+/// Whether a shape or dictionary holds all names of this object. That includes arrays, except
+/// for their `length`, and says nothing about elements.
+pub(crate) fn stores_names(vm: &Vm, id: ObjectId, header: ObjHeader) -> bool {
+    matches!(header.kind, ObjectKind::Ordinary | ObjectKind::Array)
+        && header.shape != ShapeId::PROXY
+        && vm.global_object != Some(id)
+}
+
+/// Visits the string names of an object that stores them, from last to first, until `visit`
+/// returns false. The caller has to take care of elements and of names that are indices.
+pub(crate) fn visit_names(
+    vm: &Vm,
+    id: ObjectId,
+    mut visit: impl FnMut(NamedProperty) -> bool,
+) -> bool {
+    let header = vm.heap.header(id);
+    stores_names(vm, id, header)
+        && visit_stored(vm, id, header, |property| {
+            // Hidden slots are named by symbols too and are never keys. They must not end this, as
+            // `Array.prototype` has one and so has the prototype of every class with fields.
+            property.name.is_symbol() || visit(property)
+        })
 }
 
 /// Returns the enumerable own properties of `id` in order, or `None` when it is not plain.

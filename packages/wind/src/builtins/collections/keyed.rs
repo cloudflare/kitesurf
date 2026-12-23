@@ -52,7 +52,7 @@ pub(super) fn canonical_key(key: Value) -> Value {
     }
 }
 
-pub(super) fn lookup<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> Option<E> {
+pub(crate) fn lookup<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> Option<E> {
     let at = locate::<E>(&mut vm.heap, payload, key)?.at?;
     E::arena(&vm.heap).get_raw(payload)?.get(at)
 }
@@ -71,13 +71,15 @@ fn store<E: Entry>(vm: &mut Vm, payload: u32, entry: E) {
     }
     match at {
         Some(at) => {
-            let Some(mut table) = E::arena_mut(heap).get_raw_mut_same_bytes(payload) else {
+            let Some(mut table) = E::arena_mut(heap).get_raw_mut_at(payload, at) else {
                 return;
             };
             table.update(at, entry);
         }
         None => {
-            let Some(mut table) = E::arena_mut(heap).get_raw_mut(payload) else {
+            let table = E::arena(heap).get_raw(payload);
+            let end = table.map_or(0, |table| table.entries().len());
+            let Some(mut table) = E::arena_mut(heap).get_raw_mut_at(payload, end) else {
                 return;
             };
             table.push(entry, hash);
@@ -85,23 +87,25 @@ fn store<E: Entry>(vm: &mut Vm, payload: u32, entry: E) {
     }
 }
 
-pub(super) fn map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
+pub(crate) fn map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
     store(vm, payload, (canonical_key(key), value));
 }
 
-pub(super) fn set_add_value(vm: &mut Vm, payload: u32, value: Value) {
+pub(crate) fn set_add_value(vm: &mut Vm, payload: u32, value: Value) {
     store(vm, payload, canonical_key(value));
 }
 
 pub(super) fn remove<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
     let heap = &mut vm.heap;
-    if let Some(Place { at: Some(at), hash }) = locate::<E>(heap, payload, key)
-        && let Some(mut table) = E::arena_mut(heap).get_raw_mut(payload)
-    {
-        table.remove(at, hash);
-        return true;
+    let Some(Place { at: Some(at), hash }) = locate::<E>(heap, payload, key) else {
+        return false;
+    };
+    let arena = E::arena_mut(heap);
+    let table = arena.get_raw_mut_removing(payload);
+    if table.is_some_and(|mut table| table.remove(at, hash)) {
+        arena.note_write(payload);
     }
-    false
+    true
 }
 
 pub(super) fn clear<E: Entry>(vm: &mut Vm, payload: u32) {
@@ -117,6 +121,6 @@ pub(super) fn size<E: Entry>(vm: &Vm, payload: u32) -> usize {
 
 /// The cursor stays valid while script runs between two calls, because it names the next entry
 /// by its insertion number and not by a position that a compaction could move.
-pub(super) fn next_entry<E: Entry>(vm: &Vm, payload: u32, cursor: &mut u64) -> Option<E> {
+pub(crate) fn next_entry<E: Entry>(vm: &Vm, payload: u32, cursor: &mut u64) -> Option<E> {
     E::arena(&vm.heap).get_raw(payload)?.next_live(cursor)
 }

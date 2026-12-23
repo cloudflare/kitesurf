@@ -18,8 +18,14 @@ pub(crate) fn int_digits(value: i32, radix: u32, buffer: &mut [u8; INT_DIGITS]) 
     let mut rest = value.unsigned_abs();
     loop {
         start -= 1;
-        buffer[start] = digit_char((rest % radix) as u8);
-        rest /= radix;
+        // Nearly every number is written with ten digits, and a division by a constant is only
+        // a multiplication.
+        let (digit, next) = match radix {
+            10 => (rest % 10, rest / 10),
+            _ => (rest % radix, rest / radix),
+        };
+        buffer[start] = digit_char(digit as u8);
+        rest = next;
         if rest == 0 {
             break;
         }
@@ -46,8 +52,16 @@ pub(crate) fn short_fixed(
     // A value with a larger shift rounds to zero, and so it does with this one. Adding half of
     // the divisor rounds ties away from zero, as the larger of two candidates must win.
     let shift = shift.min(120);
-    let scaled = u128::from(mantissa) * u128::from(10u64.pow(digits));
-    let mut rest = u64::try_from((scaled + (1 << (shift - 1))) >> shift).ok()?;
+    let mut rest = if digits <= 3 {
+        // The 53 bits of the mantissa leave room for these, and Wasm has to call a function for
+        // everything with 128 bits.
+        let scaled = mantissa * 10u64.pow(digits);
+        let rounded = scaled + (1 << (shift.min(63) - 1));
+        if shift < 64 { rounded >> shift } else { 0 }
+    } else {
+        let scaled = u128::from(mantissa) * u128::from(10u64.pow(digits));
+        u64::try_from((scaled + (1 << (shift - 1))) >> shift).ok()?
+    };
     let mut start = buffer.len();
     let mut written = 0;
     while rest != 0 || written <= digits {
@@ -56,8 +70,16 @@ pub(crate) fn short_fixed(
             buffer[start] = b'.';
         }
         start -= 1;
-        buffer[start] = b'0' + (rest % 10) as u8;
-        rest /= 10;
+        // Dividing 32 bits by ten is a multiplication, and for 64 bits it is a real division.
+        let digit = if let Ok(small) = u32::try_from(rest) {
+            rest = u64::from(small / 10);
+            small % 10
+        } else {
+            let digit = rest % 10;
+            rest /= 10;
+            digit as u32
+        };
+        buffer[start] = b'0' + digit as u8;
         written += 1;
     }
     if value < 0.0 {

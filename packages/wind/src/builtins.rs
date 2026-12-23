@@ -9,8 +9,10 @@ pub mod array;
 pub mod array_ops;
 pub mod atomics;
 pub mod bigint;
+pub(crate) mod bigint_div;
 pub mod bigint_ops;
 pub mod bootstrap;
+pub(crate) mod boxed_string;
 pub mod collections;
 pub mod collections_ops;
 pub mod console;
@@ -252,7 +254,7 @@ fn elements_from_values(values: &[Value]) -> ElementsKind {
     ElementsKind::PackedValues(values.to_vec())
 }
 
-fn elements_from_owned(values: Vec<Value>) -> ElementsKind {
+pub(crate) fn elements_from_owned(values: Vec<Value>) -> ElementsKind {
     if values.is_empty() {
         return ElementsKind::Empty;
     }

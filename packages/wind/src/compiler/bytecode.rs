@@ -5,18 +5,33 @@
 //! Frozen fixed-width 32-bit register bytecode ISA, chunks, and inline caches.
 
 mod known_error;
+mod arena;
+pub use arena::{ChunkArena, ChunkMark};
+pub(crate) use arena::trim_list;
+mod constants;
 mod source_text;
+mod spans;
+pub use spans::SpanTable;
+pub(crate) use spans::Checkpoint;
 
 pub use known_error::KnownError;
 pub(crate) use known_error::{
     CALL_ITERATOR_METHOD, CHECK_ASYNC_ITERATOR, CHECK_ITERATOR, CHECK_STEP_RESULT,
 };
 
-use rustc_hash::FxHashMap;
-
 use crate::atom::Atom;
 use crate::error::Span;
-use crate::value::{ChunkId, ShapeId, Value};
+use crate::tuning;
+use crate::value::{ChunkId, Value};
+
+mod cache;
+mod entry;
+pub(crate) mod number;
+pub use cache::{IcKind, InlineCache, PicEntry, PicTable};
+pub(crate) use entry::{Entry, NO_RECEIVER, RETURN_UNDEFINED};
+mod operands;
+pub use operands::CompareTest;
+pub(crate) use operands::{ElemIndex, JUMP_WHEN_TRUE, WrapOperand};
 
 /// The 39 hot opcodes plus `Ext` (40 arms total) for the `run_u32` `br_table`.
 #[repr(u8)]
@@ -95,11 +110,42 @@ pub enum Opcode {
     /// more arguments than were kept free for it, the second when more than `apply` would see it.
     KeepArguments = 63,
     ApplyArguments = 64,
+    /// Move an element whose index is computed from a register and a constant, as in `a[i + 1]`,
+    /// `a[p >> 2]` and `a[i++]`. The second word is an `ElemIndex`.
+    GetElemAt = 65,
+    SetElemAt = 66,
+    /// `(b + c) | 0` or `(b + c) & 255`, also with `-` or a constant `c`. The second word is a
+    /// `WrapOperand`.
+    AddWrap = 67,
+    /// Finds the clause of a value among constant cases. The second word is the place of the hash
+    /// table in the constant pool, and a jump for each of its slots and one for a miss follow.
+    Switch = 68,
+    /// Like `CmpPrimJmp`, for a constant in the pool and only forward. The constant is never NaN
+    /// or -0, so the bits of the two values nearly always decide.
+    CmpConstJmp = 69,
+    /// Loads `undefined` or the marker of an uninitialized variable into a row of registers.
+    /// Functions declare several variables at once far more often than a single one.
+    LoadPrims = 70,
 }
+
+/// A number left out would cost every instruction of every program some time: decoding one then
+/// takes a branch and a load from a table, where the bytes otherwise are the numbers already.
+const _: () = {
+    let mut byte = 0;
+    while byte <= u8::MAX as usize {
+        let expected = if byte < Opcode::COUNT {
+            byte
+        } else {
+            Opcode::Invalid as usize
+        };
+        assert!(Opcode::from_u8(byte as u8) as usize == expected);
+        byte += 1;
+    }
+};
 
 impl Opcode {
     /// Total number of hot dispatch arms in `run_u32`.
-    pub const COUNT: usize = 65;
+    pub const COUNT: usize = 71;
 
     /// Decodes the opcode byte from a 32-bit instruction word.
     #[inline]
@@ -169,6 +215,12 @@ impl Opcode {
             62 => Self::SetGlobalSlot,
             63 => Self::KeepArguments,
             64 => Self::ApplyArguments,
+            65 => Self::GetElemAt,
+            66 => Self::SetElemAt,
+            67 => Self::AddWrap,
+            68 => Self::Switch,
+            69 => Self::CmpConstJmp,
+            70 => Self::LoadPrims,
             _ => Self::Invalid,
         }
     }
@@ -218,7 +270,7 @@ impl ExtOp {
             37 => Self::GetSuperProp,
             38 => Self::SetHomeObject,
             39 => Self::SuperConstruct,
-            40 => Self::GetFieldInit,
+            40 => Self::InitFields,
             43 => Self::CallSpread,
             44 => Self::ConstructSpread,
             45 => Self::CallDirectEval,
@@ -287,6 +339,11 @@ pub enum BinaryConstOp {
     /// `ToNumeric(left) - right` for `++`/`--`, which must not concatenate strings or mix
     /// BigInts like `+`; subtracting 0 is ToNumeric alone and keeps -0.
     NumericSub = 14,
+    Eq = 15,
+    NotEq = 16,
+    StrictNotEq = 17,
+    Gt = 18,
+    Ge = 19,
 }
 
 /// Header flag marking a `BinaryConst` whose constant is the left operand.
@@ -298,6 +355,9 @@ pub(crate) const DEFINE_OWN: u8 = 1 << 7;
 pub(crate) const DEFINE_SETTER: u8 = 1 << 6;
 
 pub(crate) const SCOPE_FROM_CLOSURE: u8 = 0xFE;
+/// Marks a `HasPrivateKey` that names a cache instead of the register with the key. It shares
+/// the cache with the accesses that usually follow such a check.
+pub(crate) const HAS_THROUGH_CACHE: u8 = 1;
 
 impl BinaryConstOp {
     /// Decodes a packed sub-opcode byte, rejecting unknown values.
@@ -319,6 +379,11 @@ impl BinaryConstOp {
             12 => Self::Lt,
             13 => Self::Le,
             14 => Self::NumericSub,
+            15 if tuning::COMPARISONS => Self::Eq,
+            16 if tuning::COMPARISONS => Self::NotEq,
+            17 if tuning::COMPARISONS => Self::StrictNotEq,
+            18 if tuning::COMPARISONS => Self::Gt,
+            19 if tuning::COMPARISONS => Self::Ge,
             _ => return None,
         })
     }
@@ -377,8 +442,9 @@ pub enum ExtOp {
     GetSuperProp = 37,
     SetHomeObject = 38,
     SuperConstruct = 39,
-    /// Reads the field initializer of the class whose constructor is running.
-    GetFieldInit = 40,
+    /// Runs the field initializer of the class whose constructor is running. It names no
+    /// register, as each may still hold an argument that the constructor has not looked at.
+    InitFields = 40,
     CallSpread = 43,
     ConstructSpread = 44,
     CallDirectEval = 45,
@@ -425,38 +491,12 @@ pub enum ExtOp {
     IterSkipClose = 84,
 }
 
-/// How `CmpJmp` and `CmpImmJmp` compare their operands.
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CompareTest {
-    StrictEq = 0,
-    LooseEq = 1,
-    Lt = 2,
-    Le = 3,
-    Gt = 4,
-    Ge = 5,
-}
-
-impl CompareTest {
-    /// Reads the comparison from the second word of an instruction.
-    #[inline(always)]
-    pub(crate) const fn from_payload(payload: u32) -> Option<Self> {
-        Some(match (payload >> 24) & 0x7F {
-            0 => Self::StrictEq,
-            1 => Self::LooseEq,
-            2 => Self::Lt,
-            3 => Self::Le,
-            4 => Self::Gt,
-            5 => Self::Ge,
-            _ => return None,
-        })
-    }
-}
-
-/// Set in the second word of a compare-and-jump instruction that jumps on a true result.
-pub(crate) const JUMP_WHEN_TRUE: u32 = 1 << 31;
 /// Operand of `CmpPrimJmp` that matches `undefined` and `null`, as `== null` does.
 pub(crate) const PRIM_NULLISH: u16 = 6;
+/// From here on the operand of `CmpPrimJmp` numbers a type in the order of `TYPE_NAMES`. Scripts
+/// ask for the type of a value to test it, and need no string for that.
+pub(crate) const PRIM_TYPE: u16 = 8;
+pub(crate) const PRIM_TYPE_LAST: u16 = PRIM_TYPE + 7;
 
 /// Immediate operand tags for `Opcode::LoadPrim`.
 #[repr(u16)]
@@ -542,124 +582,6 @@ pub const fn decode_sjx(word: u32) -> i32 {
     (word as i32) >> 8
 }
 
-/// Parameterized CacheIR-style IC entry kinds.
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum IcKind {
-    #[default]
-    Uninitialized = 0,
-    OwnInline = 1,
-    OwnOverflow = 2,
-    ProtoConst = 3,
-    TransitionInline = 4,
-    ArrayLength = 5,
-    StringLength = 6,
-    HostDirect = 7,
-    Polymorphic = 8,
-    Megamorphic = 9,
-    Dictionary = 10,
-    /// A name that a string never has itself, unlike `length` and its indices. Every string
-    /// shares one prototype, so the lookup needs nothing but the name.
-    StringMember = 11,
-    /// The object has or inherits an accessor. The site keeps no function, because the getter
-    /// and the setter share it, and either can be replaced while the shape stays the same.
-    Accessor = 12,
-    /// The `length` of a typed array, which is not among its properties. The shape only says
-    /// that nobody has given the object another one.
-    TypedLength = 13,
-    /// Adds a property that does not fit in the cell of its object. Constructors with many
-    /// fields do this for all but the first few.
-    TransitionOverflow = 14,
-}
-
-/// 16-byte power-of-2 inline cache slot (zero STLF stalls).
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct InlineCache {
-    pub atom: Atom,
-    pub shape: ShapeId,
-    pub slot_or_pic: u32,
-    pub aux: u32,
-}
-
-const _: () = assert!(core::mem::size_of::<InlineCache>() == 16);
-
-impl InlineCache {
-    /// Creates an uninitialized IC slot for `atom`.
-    #[inline]
-    pub const fn new(atom: Atom) -> Self {
-        Self {
-            atom,
-            shape: ShapeId::EMPTY,
-            slot_or_pic: 0,
-            aux: 0,
-        }
-    }
-
-    /// Returns the `IcKind` stored in the low byte of `aux`.
-    #[inline]
-    pub const fn kind(&self) -> IcKind {
-        match (self.aux & 0xFF) as u8 {
-            1 => IcKind::OwnInline,
-            2 => IcKind::OwnOverflow,
-            3 => IcKind::ProtoConst,
-            4 => IcKind::TransitionInline,
-            5 => IcKind::ArrayLength,
-            6 => IcKind::StringLength,
-            7 => IcKind::HostDirect,
-            8 => IcKind::Polymorphic,
-            9 => IcKind::Megamorphic,
-            10 => IcKind::Dictionary,
-            11 => IcKind::StringMember,
-            12 => IcKind::Accessor,
-            13 => IcKind::TypedLength,
-            14 => IcKind::TransitionOverflow,
-            _ => IcKind::Uninitialized,
-        }
-    }
-
-    /// Packs `kind` (low 8 bits) and `meta` (upper 24 bits) into `aux`.
-    #[inline]
-    pub const fn pack_aux(kind: IcKind, meta: u32) -> u32 {
-        (kind as u32) | (meta << 8)
-    }
-
-    /// Extracts the upper 24-bit metadata field from `aux`.
-    #[inline]
-    pub const fn aux_meta(&self) -> u32 {
-        self.aux >> 8
-    }
-}
-
-/// Single entry inside an 8-entry polymorphic inline cache bucket.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct PicEntry {
-    pub shape: ShapeId,
-    pub slot_or_target: u32,
-    pub aux: u32,
-}
-
-/// Fixed 8-entry polymorphic inline cache table.
-#[derive(Clone, Debug)]
-pub struct PicTable {
-    pub len: u8,
-    pub entries: [PicEntry; 8],
-}
-
-impl Default for PicTable {
-    fn default() -> Self {
-        Self {
-            len: 0,
-            entries: [PicEntry {
-                shape: ShapeId::EMPTY,
-                slot_or_target: 0,
-                aux: 0,
-            }; 8],
-        }
-    }
-}
-
 /// Upvalue capture descriptor resolved by scope analysis.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct UpvalueDesc {
@@ -693,6 +615,9 @@ impl ChunkFlags {
     pub const HAS_RUN: u16 = 1 << 8;
     /// Concise method or accessor: non-constructible and no own prototype.
     pub const METHOD: u16 = 1 << 9;
+    /// Made by `bind`, or the parameters of a generator. Neither is code that a call can run.
+    /// The two never meet, so they share the bit.
+    pub(crate) const BOUND: u16 = 1 << 15;
 
     /// Returns `true` when `flag` is set.
     #[inline]
@@ -705,6 +630,9 @@ impl ChunkFlags {
 #[derive(Clone, Debug)]
 pub struct ChunkBody {
     pub name: Atom,
+    /// The name that a function without one gets from where it is defined, as in `f = () => 1`.
+    /// Apart from `name`, which stack traces print and which can stand for `eval` code.
+    pub inferred_name: Atom,
     pub flags: ChunkFlags,
     pub param_count: u16,
     pub length: u16,
@@ -717,7 +645,7 @@ pub struct ChunkBody {
     pub upvalues: Vec<UpvalueDesc>,
     pub handlers: Vec<ExceptionHandler>,
     pub child_chunks: Vec<ChunkId>,
-    pub spans: Vec<Span>,
+    pub spans: SpanTable,
     pub source_span: Span,
     /// Where the text of the function is in its script. Empty for code that the engine adds.
     pub text_span: Span,
@@ -730,9 +658,56 @@ pub struct ChunkBody {
 
 impl ChunkBody {
     pub(crate) fn referenced_atoms(&self) -> impl Iterator<Item = Atom> + '_ {
-        core::iter::once(self.name)
+        [self.name, self.inferred_name]
+            .into_iter()
             .chain(self.atoms.iter().copied())
             .chain(self.ics.iter().map(|ic| ic.atom))
+    }
+
+    /// The entry in the lazy store that this stub stands for.
+    /// Once the function is compiled, nothing in the chunk refers to the entry.
+    pub(crate) fn lazy_id(&self) -> Option<u32> {
+        match self.code[..] {
+            [word, id, ..] if decode_op(word) == Opcode::CompileLazy => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Memory of the chunk and its lists. Its caches can grow while the code runs, so a
+    /// collection measures it again.
+    fn bytes(&self) -> usize {
+        fn list<T>(items: &Vec<T>) -> usize {
+            items.capacity() * core::mem::size_of::<T>()
+        }
+        core::mem::size_of::<Self>()
+            + list(&self.code)
+            + list(&self.consts)
+            + list(&self.atoms)
+            + list(&self.ics)
+            + list(&self.pics)
+            + list(&self.upvalues)
+            + list(&self.handlers)
+            + list(&self.child_chunks)
+            + self.spans.bytes()
+    }
+
+    /// What the property `name` of a function with this code starts with.
+    pub(crate) fn property_name(&self) -> Atom {
+        if self.name.is_invalid() {
+            self.inferred_name
+        } else {
+            self.name
+        }
+    }
+
+    /// Names an anonymous function. Doing that for every closure instead would give each of
+    /// them properties, and a `prototype`, that hardly anybody looks at.
+    pub(crate) fn infer_name(&mut self, name: Atom) -> bool {
+        let anonymous = self.property_name().is_invalid();
+        if anonymous {
+            self.inferred_name = name;
+        }
+        anonymous
     }
 }
 
@@ -740,6 +715,7 @@ impl Default for ChunkBody {
     fn default() -> Self {
         Self {
             name: Atom::INVALID,
+            inferred_name: Atom::INVALID,
             flags: ChunkFlags(0),
             param_count: 0,
             length: 0,
@@ -752,7 +728,7 @@ impl Default for ChunkBody {
             upvalues: Vec::new(),
             handlers: Vec::new(),
             child_chunks: Vec::new(),
-            spans: Vec::new(),
+            spans: SpanTable::default(),
             source_span: Span::default(),
             text_span: Span::default(),
             body_start: 0,
@@ -772,6 +748,21 @@ pub struct SwappedChunk {
     // reclaimer must see those IDs even when the store cannot restore the chunk yet.
     pub(crate) roots: Box<[Value]>,
     pub(crate) atoms: Box<[Atom]>,
+    pub(crate) children: Box<[ChunkId]>,
+    // What a closure reads before its name and length become own properties.
+    pub(crate) name: Atom,
+    pub(crate) inferred_name: Atom,
+    pub(crate) length: u16,
+    pub(crate) flags: u16,
+}
+
+impl SwappedChunk {
+    fn bytes(&self) -> usize {
+        core::mem::size_of::<Self>()
+            + core::mem::size_of_val(&*self.roots)
+            + core::mem::size_of_val(&*self.atoms)
+            + core::mem::size_of_val(&*self.children)
+    }
 }
 
 /// Resident or swapped storage state (illegal mixed states unrepresentable).
@@ -779,31 +770,50 @@ pub struct SwappedChunk {
 pub enum ChunkStorage {
     Resident(Box<ChunkBody>),
     Swapped(Box<SwappedChunk>),
+    /// Nothing could run the code any more. The name stays while a stack trace mentions the
+    /// chunk, and without a name the place in the table is free.
+    Freed(Atom),
 }
 
-/// Arena slot holding a compiled chunk and its active frame pin count.
+/// Arena slot holding a compiled chunk. The running frames are what protects one from eviction,
+/// because counting them here would add two writes to every call.
 #[derive(Clone, Debug)]
 pub struct Chunk {
-    pub active_frames: u32,
-    /// Whether a frame has checked that the code cannot run past its end. It is not part of the
-    /// body, so code that comes back from storage is checked again.
-    pub(crate) checked: bool,
-    pub source_url: Option<String>,
+    pub(crate) entry: Entry,
+    /// All functions of a script share it.
+    /// A bundle has tens of thousands of them.
+    pub source_url: Option<std::sync::Arc<str>>,
     /// The script and where the text of the function is in it. It stays when the body is
     /// stored away.
     pub text: Option<(std::sync::Arc<str>, Span)>,
+    pub(crate) prologue: Option<Prologue>,
+    /// Whether this is engine code that was compiled after code of the page.
+    is_late_builtin: bool,
     pub storage: ChunkStorage,
+}
+
+/// Where the body of a generator starts after the code for its parameters, and the chunk with
+/// only that code, which the first call creates.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Prologue {
+    pub(crate) end: u32,
+    pub(crate) chunk: Option<ChunkId>,
 }
 
 impl Chunk {
     /// Wraps a resident `ChunkBody`.
     pub fn resident(body: ChunkBody) -> Self {
+        Self::with_storage(ChunkStorage::Resident(Box::new(body)))
+    }
+
+    fn with_storage(storage: ChunkStorage) -> Self {
         Self {
-            active_frames: 0,
-            checked: false,
+            entry: Entry::default(),
             source_url: None,
             text: None,
-            storage: ChunkStorage::Resident(Box::new(body)),
+            prologue: None,
+            is_late_builtin: false,
+            storage,
         }
     }
 
@@ -812,7 +822,7 @@ impl Chunk {
     pub fn as_resident(&self) -> Option<&ChunkBody> {
         match &self.storage {
             ChunkStorage::Resident(body) => Some(body),
-            ChunkStorage::Swapped(_) => None,
+            ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => None,
         }
     }
 
@@ -821,211 +831,81 @@ impl Chunk {
     pub fn as_resident_mut(&mut self) -> Option<&mut ChunkBody> {
         match &mut self.storage {
             ChunkStorage::Resident(body) => Some(body),
-            ChunkStorage::Swapped(_) => None,
+            ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => None,
         }
     }
 
     /// Returns the compiled function name, also while the chunk is evicted.
-    /// `referenced_atoms` puts it first in the atoms an eviction keeps.
     pub(crate) fn name(&self) -> Atom {
         match &self.storage {
             ChunkStorage::Resident(body) => body.name,
-            ChunkStorage::Swapped(meta) => meta.atoms.first().copied().unwrap_or(Atom::INVALID),
-        }
-    }
-}
-
-/// Owned arena of compiled chunks indexed by 1-based `ChunkId`.
-#[derive(Clone, Debug, Default)]
-pub struct ChunkArena {
-    chunks: Vec<Chunk>,
-    builtin_len: usize,
-    fast_regs: FxHashMap<ChunkId, u16>,
-}
-
-impl ChunkArena {
-    /// Creates an empty chunk arena.
-    pub fn new() -> Self {
-        Self {
-            chunks: Vec::new(),
-            builtin_len: 0,
-            fast_regs: FxHashMap::default(),
+            ChunkStorage::Swapped(meta) => meta.name,
+            ChunkStorage::Freed(name) => *name,
         }
     }
 
-    /// Inserts a resident `ChunkBody` and returns its `ChunkId`.
-    pub fn push(&mut self, body: ChunkBody) -> ChunkId {
-        let id = ChunkId(
-            core::num::NonZeroU32::new((self.chunks.len() as u32) + 1)
-                .expect("chunk arena overflow"),
-        );
-        self.chunks.push(Chunk::resident(body));
-        id
-    }
-
-    /// Drops the chunks added since there were `len`.
-    pub(crate) fn truncate(&mut self, len: usize) {
-        self.chunks.truncate(len);
-        self.fast_regs.retain(|id, _| id.0.get() as usize <= len);
-    }
-
-    /// Marks every chunk compiled so far as engine code. Builtins written in JS
-    /// must not show their helper functions in the page's stack traces.
-    pub(crate) fn mark_builtins(&mut self) {
-        self.builtin_len = self.chunks.len();
-    }
-
-    pub(crate) fn is_builtin(&self, id: ChunkId) -> bool {
-        id.0.get() as usize <= self.builtin_len
-    }
-
-    /// Records the fast-register high-water mark used while compiling `id`.
-    pub(crate) fn set_fast_regs(&mut self, id: ChunkId, high: u16) {
-        self.fast_regs.insert(id, high);
-    }
-
-    /// Replaces a stub chunk in place with the newly compiled root popped from the end.
-    pub(crate) fn replace_lazy_chunk(&mut self, target: ChunkId, root: ChunkId) -> bool {
-        if target == root {
-            if let Some(body) = self.get_mut(target).and_then(|c| c.as_resident_mut()) {
-                body.flags.0 |= ChunkFlags::HAS_RUN;
-            }
-            return true;
-        }
-        let Some(last) = self.chunks.pop() else {
-            return false;
-        };
-        let Some(raw) = core::num::NonZeroU32::new(self.chunks.len() as u32 + 1) else {
-            self.chunks.push(last);
-            return false;
-        };
-        let last_id = ChunkId::new(raw);
-        if last_id != root {
-            self.chunks.push(last);
-            return false;
-        }
-        if let Some(value) = self.fast_regs.remove(&root) {
-            self.fast_regs.insert(target, value);
-        }
-        let mut storage = last.storage;
-        if let ChunkStorage::Resident(body) = &mut storage {
-            body.flags.0 |= ChunkFlags::HAS_RUN;
-        }
-        let Some(slot) = self.get_mut(target) else {
-            return false;
-        };
-        slot.storage = storage;
-        true
-    }
-
-    /// Assigns `url` to every chunk pushed at or after 0-based index `first`.
-    pub fn set_source_url(&mut self, first: usize, url: &str) {
-        for chunk in self.chunks.iter_mut().skip(first) {
-            chunk.source_url = Some(url.to_owned());
-        }
-    }
-
-    /// Returns the fast-register high-water mark for chunk `id`, when known.
-    pub(crate) fn fast_regs(&self, id: ChunkId) -> Option<u16> {
-        self.fast_regs.get(&id).copied()
-    }
-
-    /// Returns a shared reference to `id`.
-    #[inline]
-    pub fn get(&self, id: ChunkId) -> Option<&Chunk> {
-        self.chunks.get((id.0.get() - 1) as usize)
-    }
-
-    /// Returns a mutable reference to `id`.
-    #[inline]
-    pub fn get_mut(&mut self, id: ChunkId) -> Option<&mut Chunk> {
-        self.chunks.get_mut((id.0.get() - 1) as usize)
-    }
-
-    /// Returns the total number of chunks.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.chunks.len()
-    }
-
-    /// Returns `true` when empty.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
-    }
-
-    pub(crate) fn resident_mut(&mut self) -> impl Iterator<Item = &mut ChunkBody> {
-        self.chunks.iter_mut().filter_map(Chunk::as_resident_mut)
-    }
-
-    pub(crate) fn visit_constants(&self, visit: &mut impl FnMut(Value)) {
-        for chunk in &self.chunks {
-            let values: &[Value] = match &chunk.storage {
-                ChunkStorage::Resident(body) => &body.consts,
-                ChunkStorage::Swapped(meta) => &meta.roots,
-            };
-            for &value in values {
-                visit(value);
-            }
-        }
-    }
-
-    pub(crate) fn visit_atoms(&self, mut visit: impl FnMut(Atom)) {
-        for chunk in &self.chunks {
-            match &chunk.storage {
-                ChunkStorage::Resident(body) => body.referenced_atoms().for_each(&mut visit),
-                ChunkStorage::Swapped(meta) => meta.atoms.iter().copied().for_each(&mut visit),
-            }
-        }
-    }
-
-    /// Aggregates resident bytecode and metadata counters across all chunks.
-    pub fn code_stats(&self) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
-        let mut blocks_run = 0usize;
-        let mut source_bytes = 0usize;
-        let mut packed_bytes = 0usize;
-        let mut expanded_bytes = 0usize;
-        let mut ic_bytes = 0usize;
-        let mut source_map_bytes = 0usize;
-        let mut other_bytes = 0usize;
-        for chunk in &self.chunks {
-            let body = match &chunk.storage {
-                ChunkStorage::Resident(body) => body,
-                ChunkStorage::Swapped(meta) => {
-                    other_bytes += core::mem::size_of::<SwappedChunk>()
-                        + core::mem::size_of_val(&*meta.roots)
-                        + core::mem::size_of_val(&*meta.atoms);
-                    continue;
+    /// What the property `name` of a function with this code starts with, also while evicted.
+    pub(crate) fn property_name(&self) -> Atom {
+        match &self.storage {
+            ChunkStorage::Resident(body) => body.property_name(),
+            ChunkStorage::Swapped(meta) => {
+                if meta.name.is_invalid() {
+                    meta.inferred_name
+                } else {
+                    meta.name
                 }
-            };
-            let code_bytes = body.code.len() * core::mem::size_of::<u32>();
-            if body.flags.has(ChunkFlags::HAS_RUN) {
-                blocks_run += 1;
-                expanded_bytes += code_bytes;
-            } else {
-                packed_bytes += code_bytes;
             }
-            if body.source_span.end != u32::MAX {
-                source_bytes +=
-                    body.source_span.end.saturating_sub(body.source_span.start) as usize;
-            }
-            ic_bytes += body.ics.len() * core::mem::size_of::<InlineCache>();
-            source_map_bytes += body.spans.len() * core::mem::size_of::<Span>();
-            other_bytes += body.consts.len() * core::mem::size_of::<Value>()
-                + body.atoms.len() * core::mem::size_of::<Atom>()
-                + body.upvalues.len() * core::mem::size_of::<UpvalueDesc>()
-                + body.handlers.len() * core::mem::size_of::<ExceptionHandler>()
-                + body.child_chunks.len() * core::mem::size_of::<ChunkId>();
+            ChunkStorage::Freed(name) => *name,
         }
-        (
-            self.chunks.len(),
-            blocks_run,
-            source_bytes,
-            packed_bytes,
-            expanded_bytes,
-            ic_bytes,
-            source_map_bytes,
-            other_bytes,
-        )
+    }
+
+    /// Returns the parameter length of the code, also while the chunk is evicted.
+    pub(crate) fn length(&self) -> u16 {
+        match &self.storage {
+            ChunkStorage::Resident(body) => body.length,
+            ChunkStorage::Swapped(meta) => meta.length,
+            ChunkStorage::Freed(_) => 0,
+        }
+    }
+
+    /// Returns the flags of the code, or `None` when nothing of it is left.
+    pub(crate) fn flags(&self) -> Option<ChunkFlags> {
+        match &self.storage {
+            ChunkStorage::Resident(body) => Some(body.flags),
+            ChunkStorage::Swapped(meta) => Some(ChunkFlags(meta.flags)),
+            ChunkStorage::Freed(_) => None,
+        }
+    }
+
+    /// Values that live as long as the code. An evicted chunk still has them, because the
+    /// stored bytes only name them.
+    pub(crate) fn constants(&self) -> &[Value] {
+        match &self.storage {
+            ChunkStorage::Resident(body) => &body.consts,
+            ChunkStorage::Swapped(meta) => &meta.roots,
+            ChunkStorage::Freed(_) => &[],
+        }
+    }
+
+    /// The chunks that this one can start or create functions of. They do not know it in turn,
+    /// so a function outlives the script that created it.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = ChunkId> + '_ {
+        let children: &[ChunkId] = match &self.storage {
+            ChunkStorage::Resident(body) => &body.child_chunks,
+            ChunkStorage::Swapped(meta) => &meta.children,
+            ChunkStorage::Freed(_) => &[],
+        };
+        let prologue = self.prologue.and_then(|prologue| prologue.chunk);
+        children.iter().copied().chain(prologue)
+    }
+
+    /// Memory that goes away with the code, except for the text, which chunks share.
+    /// The place in the table is not part of it.
+    pub(crate) fn bytes(&self) -> usize {
+        match &self.storage {
+            ChunkStorage::Resident(body) => body.bytes(),
+            ChunkStorage::Swapped(meta) => meta.bytes(),
+            ChunkStorage::Freed(_) => 0,
+        }
     }
 }

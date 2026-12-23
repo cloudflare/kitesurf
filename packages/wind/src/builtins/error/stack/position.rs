@@ -56,7 +56,7 @@ pub(super) struct SourceTable {
     starts: Vec<u32>,
     /// The UTF-16 units before each block of bytes. ASCII has none, as its units are its bytes.
     units: Vec<u32>,
-    pub(super) own_url: Option<String>,
+    pub(super) own_url: Option<Arc<str>>,
 }
 
 impl SourceTables {
@@ -95,7 +95,7 @@ impl SourceTable {
             source: Arc::clone(source),
             starts: line_starts(source).collect(),
             units,
-            own_url: source_url_comment(source).map(str::to_owned),
+            own_url: source_url_comment(source).map(Arc::<str>::from),
         }
     }
 

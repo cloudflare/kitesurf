@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 
 use num_bigint::{BigInt, BigUint, Sign};
 
+use crate::builtins::bigint_div::{self, DivisionScratch};
 use crate::error::{ErrorKind, JsError};
 
 const MAX_BIGINT_BITS: u64 = 1_000_000_000;
@@ -64,19 +65,27 @@ pub fn mul(x: &BigInt, y: &BigInt) -> BigInt {
 }
 
 /// Divides two BigInts, truncating toward zero.
-pub fn div(x: &BigInt, y: &BigInt) -> Result<BigInt, JsError> {
+pub(crate) fn div(
+    scratch: &mut DivisionScratch,
+    x: &BigInt,
+    y: &BigInt,
+) -> Result<BigInt, JsError> {
     if y == &BigInt::ZERO {
         return Err(range_error("BigInt division by zero"));
     }
-    Ok(x / y)
+    Ok(bigint_div::div(scratch, x, y))
 }
 
 /// Returns the remainder of BigInt division.
-pub fn rem(x: &BigInt, y: &BigInt) -> Result<BigInt, JsError> {
+pub(crate) fn rem(
+    scratch: &mut DivisionScratch,
+    x: &BigInt,
+    y: &BigInt,
+) -> Result<BigInt, JsError> {
     if y == &BigInt::ZERO {
         return Err(range_error("BigInt division by zero"));
     }
-    Ok(x % y)
+    Ok(bigint_div::rem(scratch, x, y))
 }
 
 /// Computes `base ** exponent`; negative exponents throw a RangeError.
@@ -219,13 +228,11 @@ pub fn as_int_n(bits: u32, value: &BigInt) -> Result<BigInt, JsError> {
     if u64::from(bits) > MAX_BIGINT_BITS {
         return Err(range_error("Maximum BigInt size exceeded"));
     }
-    let modulus = BigInt::from(1u8) << bits;
-    let remainder = nonnegative_mod(value, &modulus);
-    let threshold = BigInt::from(1u8) << (bits - 1);
-    Ok(if remainder >= threshold {
-        remainder - modulus
+    let wrapped = low_bits(value, bits);
+    Ok(if wrapped.bit(u64::from(bits - 1)) {
+        BigInt::from(wrapped) - (BigInt::ONE << bits)
     } else {
-        remainder
+        BigInt::from(wrapped)
     })
 }
 
@@ -240,16 +247,21 @@ pub fn as_uint_n(bits: u32, value: &BigInt) -> Result<BigInt, JsError> {
     if u64::from(bits) > MAX_BIGINT_BITS {
         return Err(range_error("Maximum BigInt size exceeded"));
     }
-    let modulus = BigInt::from(1u8) << bits;
-    Ok(nonnegative_mod(value, &modulus))
+    Ok(BigInt::from(low_bits(value, bits)))
 }
 
-fn nonnegative_mod(value: &BigInt, modulus: &BigInt) -> BigInt {
-    let mut remainder = value % modulus;
-    if remainder.sign() == Sign::Minus {
-        remainder += modulus;
+/// The value modulo `2 ** bits`, without a division.
+fn low_bits(value: &BigInt, bits: u32) -> BigUint {
+    let words = bits.div_ceil(32) as usize;
+    let mut digits: Vec<u32> = value.magnitude().iter_u32_digits().take(words).collect();
+    if digits.len() == words && !bits.is_multiple_of(32) {
+        digits[words - 1] &= (1 << (bits % 32)) - 1;
     }
-    remainder
+    let low = BigUint::new(digits);
+    if value.sign() != Sign::Minus || low == BigUint::ZERO {
+        return low;
+    }
+    (BigUint::ONE << bits) - low
 }
 
 /// Parses a `StringToBigInt` literal, returning `None` on syntax errors.
@@ -416,21 +428,31 @@ mod tests {
 
     #[test]
     fn arithmetic_and_division_errors() {
+        let mut scratch = DivisionScratch::default();
         assert_eq!(add(&int("10000"), &int("1000")), int("11000"));
         assert_eq!(sub(&int("10000"), &int("1000")), int("9000"));
         assert_eq!(
             mul(&int("123456789"), &int("102030")),
             int("12596296181670")
         );
-        assert_eq!(div(&int("15001"), &int("50")).unwrap(), int("300"));
-        assert_eq!(div(&int("15001"), &int("-50")).unwrap(), int("-300"));
-        assert_eq!(rem(&int("-15007"), &int("10")).unwrap(), int("-7"));
         assert_eq!(
-            div(&int("1"), &int("0")).unwrap_err().kind,
+            div(&mut scratch, &int("15001"), &int("50")).unwrap(),
+            int("300")
+        );
+        assert_eq!(
+            div(&mut scratch, &int("15001"), &int("-50")).unwrap(),
+            int("-300")
+        );
+        assert_eq!(
+            rem(&mut scratch, &int("-15007"), &int("10")).unwrap(),
+            int("-7")
+        );
+        assert_eq!(
+            div(&mut scratch, &int("1"), &int("0")).unwrap_err().kind,
             ErrorKind::RangeError
         );
         assert_eq!(
-            rem(&int("1"), &int("0")).unwrap_err().kind,
+            rem(&mut scratch, &int("1"), &int("0")).unwrap_err().kind,
             ErrorKind::RangeError
         );
     }

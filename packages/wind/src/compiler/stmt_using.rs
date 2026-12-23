@@ -550,7 +550,7 @@ impl<'a> Compiler<'a> {
                 self.emit_jmp_if_true_label(resource.async_hint_reg, keep_result, span);
                 self.emit_undefined(result_reg, span);
                 self.bind_label(keep_result);
-                self.emit_ext(ExtOp::Await, result_reg as u16, result_reg as u32, span);
+                self.emit_await_op(result_reg, result_reg, span);
             } else {
                 self.emit_using_call(*resource, result_reg, span)?;
             }
@@ -675,8 +675,12 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn compile_return(&mut self, arg: ExprId, span: Span, ctx: &Ctx) -> R {
-        let mark = self.temp_mark();
         let finalized = ctx.finalizers.last().map(|frame| frame.value_reg);
+        if arg.is_none() && finalized.is_none() {
+            self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
         let reg = match finalized {
             Some(reg) => reg,
             None => self.alloc_temp(span)?,
@@ -696,7 +700,7 @@ impl<'a> Compiler<'a> {
         } else {
             self.compile_expr_to(arg, reg)?;
             if async_gen {
-                self.emit_ext(ExtOp::Await, u16::from(reg), u32::from(reg), span);
+                self.emit_await_op(reg, reg, span);
             }
         }
         self.free_temps(mark);

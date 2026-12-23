@@ -17,19 +17,21 @@ use wind::vm::{Vm, get_element, get_property, set_element};
 use super::backend::V8Host;
 use super::classes;
 use super::construct_result::result_to_v8;
-use super::handles::{SharedRef, V8_ERROR_NAMES, wind_error_intrinsic, with_active_vm};
+use super::glue::{V8Kind, object_id};
+use super::handles::{
+    SharedRef, V8_ARRAY_METHODS, V8_ERROR_NAMES, wind_error_intrinsic, with_active_vm,
+};
 use super::proxy_traps;
-use crate::js::wind_bridge::WindBridgeHost;
+use crate::js::wind_bridge::{BridgeCaches, WindBridgeHost, strings};
 
 #[path = "convert_helpers.rs"]
 mod helpers;
 
-use helpers::{attach_host_proto, js_has_surrogates, shared_constructor};
+use helpers::{attach_host_proto, shared_constructor};
 pub(super) use helpers::{copy_plain_list, host_object_for_slot};
 
 const MAX_DEPTH: u32 = 32;
 const UTF16_CHUNK_UNITS: usize = 8192;
-const FAST_JS_STRING_UNITS: u32 = 1024;
 
 pub(super) fn with_active_host<T>(
     shared: &SharedRef,
@@ -40,15 +42,38 @@ pub(super) fn with_active_host<T>(
     with_active_vm(shared, fallback, |vm| with_nested_host(vm, shared, run))
 }
 
+const MAX_SPARE_CACHES: usize = 4;
+
+/// Runs `run` on a host built from a parked cache set, then parks the caches again.
+pub(super) fn with_bridge_host<T>(
+    shared: &SharedRef,
+    vm: &mut Vm,
+    run: impl FnOnce(&mut Vm, &mut WindBridgeHost<V8Host>) -> T,
+) -> T {
+    let caches = {
+        let mut state = shared.borrow_mut();
+        state.spare_caches.pop()
+    }
+    .unwrap_or_else(BridgeCaches::new);
+    let mut host = WindBridgeHost::with_caches(V8Host::from_shared(shared.clone()), caches);
+    let result = run(vm, &mut host);
+    if host.v8_exit(vm).is_ok() {
+        let mut caches = host.into_caches();
+        caches.clear_parked();
+        let mut state = shared.borrow_mut();
+        if state.spare_caches.len() < MAX_SPARE_CACHES {
+            state.spare_caches.push(caches);
+        }
+    }
+    result
+}
+
 pub(super) fn with_nested_host<T>(
     vm: &mut Vm,
     shared: &SharedRef,
     run: impl FnOnce(&mut Vm, &mut WindBridgeHost<V8Host>) -> T,
 ) -> T {
-    let mut host = WindBridgeHost::new(V8Host::from_shared(shared.clone()));
-    let result = run(vm, &mut host);
-    let _ = host.v8_exit(vm);
-    result
+    with_bridge_host(shared, vm, run)
 }
 
 pub(crate) fn global_value(vm: &mut Vm, name: &str) -> Option<Value> {
@@ -164,6 +189,17 @@ fn well_known_symbol(raw: u32) -> Option<JsValue> {
     Some(symbol.into())
 }
 
+/// Starts the map from V8 symbols to Wind's with the ones that both engines define.
+pub(super) fn well_known_symbol_ids() -> js_sys::Map<JsValue, JsValue> {
+    let ids = js_sys::Map::new_typed();
+    for raw in 0..15u32 {
+        if let Some(symbol) = well_known_symbol(raw) {
+            ids.set(&symbol, &JsValue::from_f64(f64::from(raw)));
+        }
+    }
+    ids
+}
+
 fn fresh_v8_symbol(description: &str) -> JsValue {
     let ctor = Reflect::get(&super::global_this(), &JsValue::from_str("Symbol"))
         .ok()
@@ -199,22 +235,15 @@ fn wind_symbol_to_v8(vm: &mut Vm, shared: &SharedRef, id: SymbolId) -> JsValue {
 }
 
 fn v8_symbol_to_wind(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Value {
-    for raw in 0..15u32 {
-        if let Some(symbol) = well_known_symbol(raw) {
-            if Object::is(value, &symbol) {
-                return Value::from_symbol(SymbolId(raw));
-            }
-        }
+    let existing = shared.borrow().v8_sym_to_wind.get(value).as_f64();
+    if let Some(raw) = existing {
+        return Value::from_symbol(SymbolId(raw as u32));
     }
     if let Ok(sym) = value.clone().dyn_into::<js_sys::Symbol>() {
         if let Some(key) = js_sys::Symbol::key_for(&sym).as_string() {
             let id = wind::builtins::symbol::symbol_for_key(vm, &key);
             return Value::from_symbol(id);
         }
-    }
-    let existing = shared.borrow().v8_sym_to_wind.get(value).as_f64();
-    if let Some(raw) = existing {
-        return Value::from_symbol(SymbolId(raw as u32));
     }
     let id = vm.heap.alloc_symbol(None, false);
     vm.heap.pin_symbol(id);
@@ -291,76 +320,72 @@ pub(super) fn v8_intrinsic_proto(
     shared: &SharedRef,
     value: &JsValue,
 ) -> Option<Value> {
-    let state = shared.borrow();
-    if Object::is(value, &state.v8_object_proto) {
-        return Some(Value::from_object(vm.intrinsics.object_proto?));
-    }
-    if Object::is(value, &state.v8_array_proto) {
-        return Some(Value::from_object(vm.intrinsics.array_proto?));
-    }
-    if Object::is(value, &state.v8_function_proto) {
-        return Some(Value::from_object(vm.intrinsics.function_proto?));
-    }
-    if Object::is(value, &state.v8_error_proto) {
-        return Some(Value::from_object(vm.intrinsics.error_proto?));
-    }
-    for (index, name) in V8_ERROR_NAMES.iter().enumerate() {
-        if Object::is(value, &state.v8_error_protos[index]) {
-            return wind_error_intrinsic(vm, name).map(Value::from_object);
-        }
-        if Object::is(value, &state.v8_error_ctors[index]) {
-            drop(state);
-            return global_value(vm, name);
-        }
-    }
-    if Object::is(value, &state.v8_function_ctor) {
-        drop(state);
-        return global_value(vm, "Function");
-    }
-    if Object::is(value, &state.v8_object_ctor) {
-        drop(state);
-        return global_value(vm, "Object");
-    }
-    if Object::is(value, &state.v8_array_ctor) {
-        drop(state);
-        return global_value(vm, "Array");
-    }
-    if Object::is(value, &state.v8_json) {
-        drop(state);
-        return global_value(vm, "JSON");
-    }
-    if Object::is(value, &state.v8_math) {
-        drop(state);
-        return global_value(vm, "Math");
-    }
-    if Object::is(value, &state.v8_error_ctor) {
-        drop(state);
-        return global_value(vm, "Error");
-    }
-    let array_method = if Object::is(value, &state.v8_array_entries) {
-        Some("entries")
-    } else if Object::is(value, &state.v8_array_keys) {
-        Some("keys")
-    } else if Object::is(value, &state.v8_array_values) {
-        Some("values")
-    } else if Object::is(value, &state.v8_array_for_each) {
-        Some("forEach")
-    } else {
-        None
+    let position = shared.borrow().intrinsic_position(value)?;
+    intrinsic_to_wind(vm, shared, position)
+}
+
+/// Translates the V8 intrinsic at `position`, in the order of `V8IntrinsicSnapshot::capture`.
+fn intrinsic_to_wind(vm: &mut Vm, shared: &SharedRef, position: u32) -> Option<Value> {
+    let index = shared.borrow().v8_classes.intrinsic_index(position);
+    let Some(index) = index else {
+        return classes::class_at(vm, position);
     };
-    drop(state);
-    if let Some(name) = array_method {
-        let proto = Value::from_object(vm.intrinsics.array_proto?);
-        let atom = vm.atoms.intern(name);
-        return get_property(vm, &mut wind::DefaultHost, proto, atom).ok();
+    let proto = match index {
+        0 => vm.intrinsics.object_proto,
+        1 => vm.intrinsics.array_proto,
+        2 => vm.intrinsics.function_proto,
+        3 => vm.intrinsics.error_proto,
+        4..=9 => wind_error_intrinsic(vm, V8_ERROR_NAMES[index - 4]),
+        10..=15 => return global_value(vm, V8_ERROR_NAMES[index - 10]),
+        16..=19 => return global_value(vm, ["Function", "Object", "Array", "Error"][index - 16]),
+        24..=25 => return global_value(vm, ["JSON", "Math"][index - 24]),
+        _ => {
+            let method = vm.atoms.intern(V8_ARRAY_METHODS.get(index - 20)?);
+            let proto = Value::from_object(vm.intrinsics.array_proto?);
+            return get_property(vm, &mut DefaultHost, proto, method).ok();
+        }
+    };
+    proto.map(Value::from_object)
+}
+
+/// Returns the wrapper of a page object that crossed before.
+fn known_host_object(vm: &Vm, shared: &SharedRef, raw: u32) -> Option<Value> {
+    let state = shared.borrow();
+    state.entries.get(raw as usize)?.as_ref()?;
+    let id = state.wind_objs.get(&raw).copied()?;
+    let header = vm.heap.header(id);
+    let known = vm.heap.is_live(id)
+        && header.kind == wind::heap::ObjectKind::Host
+        && header.host_handle().raw() == raw
+        && (header.proto.is_some() || header.flags & wind::heap::FLAG_CALLABLE != 0);
+    known.then(|| Value::from_object(id))
+}
+
+fn v8_string_to_wind(vm: &mut Vm, value: &JsValue) -> Value {
+    let text = value.as_string().unwrap_or_default();
+    // UTF-8 cannot hold half of a surrogate pair, so the copy has this character instead.
+    if text.contains('\u{fffd}') {
+        let js: &js_sys::JsString = value.unchecked_ref();
+        let units: Vec<u16> = js.iter().collect();
+        return Value::from_string(strings::intern_units(vm, &units, &mut Vec::new()));
     }
-    classes::v8_class_to_wind(vm, shared, value)
+    Value::from_string(strings::intern_text(vm, &text))
 }
 
 pub(crate) fn v8_to_wind(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Value {
+    let kind = shared.borrow().classify(value);
+    v8_kind_to_wind(vm, shared, value, kind)
+}
+
+pub(super) fn v8_kind_to_wind(
+    vm: &mut Vm,
+    shared: &SharedRef,
+    value: &JsValue,
+    kind: V8Kind,
+) -> Value {
     super::handles::drain_pending_proxy_drops(vm, shared);
     let _guard = super::buffers::BinaryCrossing::enter(shared, false);
-    v8_to_wind_in(vm, &mut DefaultHost, shared, value, 0)
+    classified_to_wind(vm, &mut DefaultHost, shared, value, kind)
 }
 
 pub(super) fn v8_to_wind_in(
@@ -370,52 +395,38 @@ pub(super) fn v8_to_wind_in(
     value: &JsValue,
     _depth: u32,
 ) -> Value {
-    if value.is_undefined() {
-        return Value::UNDEFINED;
+    let kind = shared.borrow().classify(value);
+    classified_to_wind(vm, host, shared, value, kind)
+}
+
+fn classified_to_wind(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shared: &SharedRef,
+    value: &JsValue,
+    kind: V8Kind,
+) -> Value {
+    let known = match kind {
+        V8Kind::Undefined => return Value::UNDEFINED,
+        V8Kind::Null => return Value::NULL,
+        V8Kind::Bool(flag) => return if flag { Value::TRUE } else { Value::FALSE },
+        V8Kind::Number => return Value::from_number(value.as_f64().unwrap_or(f64::NAN)),
+        V8Kind::Text => return v8_string_to_wind(vm, value),
+        V8Kind::Symbol => return v8_symbol_to_wind(vm, shared, value),
+        V8Kind::BigInt => return v8_bigint_to_wind(vm, value),
+        V8Kind::Proxy(id) => shared.borrow().proxy_value(id),
+        V8Kind::Intrinsic(position) => intrinsic_to_wind(vm, shared, position),
+        V8Kind::Handle(raw) => known_host_object(vm, shared, raw),
+        V8Kind::Object | V8Kind::Function => None,
+    };
+    if let Some(known) = known {
+        return known;
     }
-    if value.is_null() {
-        return Value::NULL;
-    }
-    if let Some(flag) = value.as_bool() {
-        return if flag { Value::TRUE } else { Value::FALSE };
-    }
-    if let Some(number) = value.as_f64() {
-        return Value::from_number(number);
-    }
-    if value.is_string() {
-        let js: &js_sys::JsString = value.unchecked_ref();
-        if js.length() >= FAST_JS_STRING_UNITS && !js_has_surrogates(value) {
-            if let Some(text) = value.as_string() {
-                let mut scratch = Vec::new();
-                let id =
-                    crate::js::wind_bridge::strings::intern_utf8(vm, text.as_bytes(), &mut scratch);
-                return Value::from_string(id);
-            }
-        }
-        let units: Vec<u16> = js.iter().collect();
-        let mut scratch = Vec::new();
-        let id = crate::js::wind_bridge::strings::intern_units(vm, &units, &mut scratch);
-        return Value::from_string(id);
-    }
-    if value.is_symbol() {
-        return v8_symbol_to_wind(vm, shared, value);
-    }
-    if value.is_bigint() {
-        return v8_bigint_to_wind(vm, value);
-    }
-    if let Some(wind_value) = shared.borrow().proxy_wind_value(value) {
-        return wind_value;
-    }
-    if let Some(proto) = v8_intrinsic_proto(vm, shared, value) {
-        return proto;
-    }
-    if !value.is_function() {
-        if let Some(binary) = super::buffers::v8_binary_to_wind(vm, host, shared, value) {
-            return binary;
-        }
-    }
-    if value.is_function() {
+    if matches!(kind, V8Kind::Function) || value.is_function() {
         return host_object_value(vm, shared, value, true);
+    }
+    if let Some(binary) = super::buffers::v8_binary_to_wind(vm, host, shared, value) {
+        return binary;
     }
     host_object_value(vm, shared, value, false)
 }
@@ -642,9 +653,8 @@ fn ensure_proxy_handler(shared: &SharedRef) -> JsValue {
 }
 
 pub(super) fn proxy_value_for_target(shared: &SharedRef, target: &JsValue) -> Option<Value> {
-    let raw = shared.borrow().proxy_by_target.get(target);
-    let id = raw.as_f64()? as u32;
-    shared.borrow().proxy_value(id)
+    let state = shared.borrow();
+    state.proxy_value(object_id(&state.proxy_by_target, target)?)
 }
 
 pub(super) fn key_to_wind(

@@ -13,6 +13,7 @@ use crate::compiler::scope::{analyze_switch_lexicals, collect_block_lexicals};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
+use crate::value::Value;
 
 impl Compiler<'_> {
     /// Initializes block-scoped function bindings at block entry.
@@ -121,6 +122,17 @@ impl Compiler<'_> {
         result
     }
 
+    /// Whether every test is a constant, so that no test can change the value they compare with.
+    /// A test that is missing marks the default clause.
+    fn has_constant_cases(&mut self, cases: Range) -> bool {
+        let arena = self.arena;
+        arena.cases(cases).iter().all(|case| {
+            case.test.is_none()
+                || matches!(arena.expr(case.test).kind, ExprKind::String(_))
+                || self.const_expr_value(case.test).is_some()
+        })
+    }
+
     /// Compiles a switch statement with its shared case-clause lexical scope.
     pub(super) fn compile_switch_scoped(
         &mut self,
@@ -129,8 +141,18 @@ impl Compiler<'_> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
-        let disc = self.alloc_hidden_local(span)?;
-        self.compile_expr_to(discriminant, disc)?;
+        let local = match self.has_constant_cases(cases) {
+            true => self.try_direct_local(discriminant)?,
+            false => None,
+        };
+        let disc = match local {
+            Some(reg) => reg,
+            None => {
+                let reg = self.alloc_hidden_local(span)?;
+                self.compile_expr_to(discriminant, reg)?;
+                reg
+            }
+        };
         let arena = self.arena;
         let case_items: Vec<(ExprId, Range)> = arena
             .cases(cases)
@@ -171,20 +193,32 @@ impl Compiler<'_> {
                 default_label = Some(label);
             }
         }
-        for (index, (test, _)) in case_items.iter().enumerate() {
+        // Constants run no code, so a row of them can be tested at once. Any other test has to
+        // wait until all the cases above it have failed.
+        let mut constants: Vec<(Value, usize)> = Vec::new();
+        for (&(test, _), &label) in case_items.iter().zip(&labels) {
             if test.is_none() {
                 continue;
             }
+            if let Some(constant) = self.strict_constant(test)? {
+                constants.push((constant, label));
+                continue;
+            }
+            if !constants.is_empty() {
+                let next = self.new_label();
+                self.emit_constant_cases(disc, &constants, next, span);
+                self.bind_label(next);
+                constants.clear();
+            }
             let mark = self.temp_mark();
-            let tmp = self.alloc_temp(span)?;
-            self.compile_expr_to(*test, tmp)?;
-            let cmp = self.alloc_temp(span)?;
-            self.emit_abc(Opcode::StrictEq, cmp, disc, tmp, span);
-            self.emit_jmp_if_true_label(cmp, labels[index], span);
+            let value = self.operand_reg(test)?.0;
+            self.emit_register_test(CompareTest::StrictEq, (disc, value), label, true, span);
             self.free_temps(mark);
         }
-        let fallthrough_label = default_label.unwrap_or(end);
-        self.emit_jmp_label(fallthrough_label, span);
+        let otherwise = default_label.unwrap_or(end);
+        if self.emit_constant_cases(disc, &constants, otherwise, span) {
+            self.emit_jmp_label(otherwise, span);
+        }
         self.push_break_target(None, end, usize::MAX);
         let arena = self.arena;
         for (index, (_, consequent)) in case_items.iter().enumerate() {
@@ -198,5 +232,16 @@ impl Compiler<'_> {
         self.pop_break_target();
         self.bind_label(end);
         Ok(())
+    }
+
+    fn emit_constant_cases(
+        &mut self,
+        disc: u8,
+        cases: &[(Value, usize)],
+        miss: usize,
+        span: Span,
+    ) -> bool {
+        let strings = &mut self.heap.strings;
+        self.funcs[self.cur].emit_constant_cases(strings, disc, cases, miss, span)
     }
 }

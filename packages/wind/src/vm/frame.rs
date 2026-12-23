@@ -2,8 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Compact 24-byte call frames and the cold side table for rare frame state.
+//! Compact call frames and the cold side table for rare frame state.
 
+use crate::compiler::bytecode::WIDE_SLOT_BASE;
 use crate::error::JsError;
 use crate::value::{ChunkId, ObjectId, Value};
 
@@ -27,6 +28,29 @@ pub const FRAME_IS_GUARDED: u16 = 1 << 6;
 /// Constructs for `super(...)`, so the caller also gets the result as its `this`. The other
 /// callers of a constructor only want it in a register.
 pub const FRAME_IS_SUPER: u16 = 1 << 7;
+/// The instance of this constructor still tells how much room later ones need. Without the flag
+/// its return would look that up in the prototype every time, long after the answer is known.
+pub const FRAME_IS_SAMPLED: u16 = 1 << 8;
+/// A generator that runs for a loop, which has no use for a result object. The instruction
+/// the loop waits in says where the value goes.
+pub const FRAME_FEEDS_LOOP: u16 = 1 << 9;
+/// A generator that runs for the `yield*` of the generator in the frame below. What it yields
+/// goes past that one, and only what it returns stays there.
+pub const FRAME_IS_DELEGATE: u16 = 1 << 10;
+/// A generator that runs for a spread. Nothing happens there between two values, so it leaves
+/// them on the handle stack and goes on at once.
+pub const FRAME_COLLECTS: u16 = 1 << 11;
+/// Runs the trap of a proxy. Its return has to check the answer against the target first. The
+/// caller has that in its last registers, which `call::trap` adds to it for as long.
+pub const FRAME_IS_TRAP: u16 = 1 << 13;
+
+/// An async function. Its `await` ends the loop that runs it and leaves the frame in place, for
+/// the code that started the loop to put away.
+pub const FRAME_IS_ASYNC: u16 = 1 << 12;
+
+/// The function of a built-in that calls it once per element. When it returns, `call::rounds` goes
+/// on with the next one. Together with `FRAME_IS_INVOKE` the frame only stays for the next call.
+pub const FRAME_IS_ROUND: u16 = 1 << 14;
 
 /// Names no register, as a frame always has fewer. A setter returns to it, because assignments
 /// ignore what the setter returns.
@@ -67,7 +91,8 @@ impl Default for CallFrameCold {
     }
 }
 
-/// Fixed 24-byte register VM call frame.
+/// A running function. The last fields repeat what its chunk and its closure say, so that a
+/// return to it needs neither of them. They hold addresses, as pointers would not be `Sync`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CallFrame {
@@ -79,9 +104,17 @@ pub struct CallFrame {
     pub argc: u16,
     pub flags: u16,
     pub cold_idx: u16,
+    /// The end of its registers. Calls from Rust and accessors start there, and the garbage
+    /// collector looks no further, because old values stay above it.
+    pub reg_end: u32,
+    pub(crate) upvals_len: u32,
+    pub(crate) upvals: usize,
+    /// The address of the code, or zero for code that is not loaded or could run past its end.
+    /// Nothing evicts the code of a frame, and replacing a stub renews the frame that runs it.
+    pub(crate) body: usize,
 }
 
-const _: () = assert!(core::mem::size_of::<CallFrame>() == 24);
+const _: () = assert!(core::mem::size_of::<CallFrame>() == 32 + 2 * size_of::<usize>());
 
 impl CallFrame {
     /// Returns `true` when all bits of `flag` are set.
@@ -106,5 +139,19 @@ impl CallFrame {
     #[inline]
     pub const fn is_invoke(self) -> bool {
         self.has_flag(FRAME_IS_INVOKE)
+    }
+
+    /// Whether there are locals above the call window. A callee must not overwrite those, so
+    /// it cannot start in that window.
+    #[inline(always)]
+    pub(super) const fn is_wide(&self) -> bool {
+        self.reg_end - self.reg_base > WIDE_SLOT_BASE as u32
+    }
+
+    /// How deep the stack may be for a call to stay in the fast path. `limit` is
+    /// `Heap::call_limit`, or the maximum for callers that have looked at the heap already.
+    #[inline(always)]
+    pub(super) const fn call_depth(&self, limit: usize) -> usize {
+        if self.is_wide() { 0 } else { limit }
     }
 }

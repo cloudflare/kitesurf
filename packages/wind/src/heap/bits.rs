@@ -1,0 +1,140 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! A set of small numbers. The collector keeps one bit for every slot and every granule, which
+//! is under one percent of the heap.
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BitSet {
+    words: Vec<u64>,
+}
+
+impl BitSet {
+    pub(crate) fn with_len(len: usize) -> Self {
+        let mut set = Self::default();
+        set.resize(len);
+        set
+    }
+
+    pub(crate) fn resize(&mut self, len: usize) {
+        self.words.resize(len.div_ceil(64), 0);
+    }
+
+    /// The memory behind `len` goes back to the allocator.
+    /// Nothing in the set may be that high.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.words.truncate(len.div_ceil(64));
+        self.words.shrink_to_fit();
+    }
+
+    pub(crate) fn last(&self) -> Option<u32> {
+        let at = self.words.iter().rposition(|&word| word != 0)?;
+        Some(at as u32 * 64 + self.word(at).ilog2())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.words.capacity() * size_of::<u64>()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.words.fill(0);
+    }
+
+    /// Whatever is beyond the end is not in the set. New slots rely on that, because the set
+    /// only grows when a collection starts.
+    #[inline(always)]
+    pub(crate) fn word(&self, at: usize) -> u64 {
+        self.words.get(at).copied().unwrap_or(0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn contains(&self, index: u32) -> bool {
+        (self.word((index >> 6) as usize) >> (index & 63)) & 1 != 0
+    }
+
+    /// Returns whether `index` is new. Something beyond the end cannot be added, and is never
+    /// reported as new, so that a cycle of such values could not keep the collector busy.
+    #[inline(always)]
+    pub(crate) fn insert(&mut self, index: u32) -> bool {
+        let Some(word) = self.words.get_mut((index >> 6) as usize) else {
+            return false;
+        };
+        let bit = 1 << (index & 63);
+        let is_new = *word & bit == 0;
+        *word |= bit;
+        is_new
+    }
+
+    #[inline(always)]
+    pub(crate) fn remove(&mut self, index: u32) {
+        if let Some(word) = self.words.get_mut((index >> 6) as usize) {
+            *word &= !(1 << (index & 63));
+        }
+    }
+
+    /// Visits the numbers below `len` that are missing, from the highest down. A free list
+    /// that is filled in this order hands out the lowest first, so new values lie together.
+    pub(crate) fn each_absent(&self, len: usize, mut visit: impl FnMut(u32)) {
+        for at in (0..len.div_ceil(64)).rev() {
+            let mut absent = !self.word(at);
+            let rest = len - at * 64;
+            if rest < 64 {
+                absent &= (1 << rest) - 1;
+            }
+            while let Some(bit) = take_highest(&mut absent) {
+                visit(at as u32 * 64 + bit);
+            }
+        }
+    }
+}
+
+pub(crate) fn take_highest(word: &mut u64) -> Option<u32> {
+    let bit = word.checked_ilog2()?;
+    *word ^= 1 << bit;
+    Some(bit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_set_remembers_members_and_ignores_what_is_beyond_its_end() {
+        let mut set = BitSet::with_len(70);
+        assert!(set.insert(0) && set.insert(69));
+        assert!(!set.insert(69));
+        assert!(!set.insert(200) && !set.contains(200));
+        set.remove(0);
+        set.remove(200);
+        assert!(!set.contains(0) && set.contains(69));
+        set.resize(300);
+        assert!(set.contains(69) && set.insert(200));
+        assert_eq!(set.last(), Some(200));
+        set.remove(200);
+        assert_eq!(set.last(), Some(69));
+        set.truncate(70);
+        assert!(set.contains(69) && !set.insert(200));
+        assert_eq!(set.capacity_bytes(), 16);
+        set.clear();
+        assert!(!set.contains(69) && set.last().is_none());
+    }
+
+    #[test]
+    fn missing_numbers_come_from_the_highest_down() {
+        for len in [0, 1, 63, 64, 65, 130] {
+            let mut set = BitSet::with_len(len);
+            set.insert(1);
+            set.insert(64);
+            let mut absent = Vec::new();
+            set.each_absent(len, |index| absent.push(index));
+            let all = (0..len as u32).rev();
+            let expected: Vec<u32> = all.filter(|index| ![1, 64].contains(index)).collect();
+            assert_eq!(absent, expected, "{len}");
+        }
+        let mut absent = Vec::new();
+        BitSet::default().each_absent(3, |index| absent.push(index));
+        assert_eq!(absent, [2, 1, 0]);
+    }
+}

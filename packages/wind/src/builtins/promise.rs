@@ -15,7 +15,7 @@ mod statics;
 
 pub(crate) use functions::{call as call_stateful_function, module_url_resolver};
 pub use jobs::{Job, MicrotaskQueue, drain_microtasks, run_job};
-pub(crate) use reactions::{await_value, resolve_intrinsic};
+pub(crate) use reactions::{await_value, resolve_intrinsic, wait_for};
 pub(crate) use state::{new_promise, reject_promise, resolve_promise};
 
 use crate::atom::Atom;
@@ -205,6 +205,9 @@ mod tests;
 #[cfg(test)]
 #[path = "promise_await_tests.rs"]
 mod await_tests;
+
+#[cfg(test)]
+mod async_fn_tests;
 
 #[cfg(test)]
 mod collection_tests;

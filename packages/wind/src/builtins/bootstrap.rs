@@ -65,7 +65,9 @@ fn array_pop(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[V
     if len == 0 {
         return Ok(Value::UNDEFINED);
     }
-    let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements) else {
+    // Taking an entry out of a map can lower its capacity, as the place it was in may stay
+    // unusable. The other kinds of elements keep theirs.
+    let Some(mut kind) = vm.heap.elements.get_mut(elements) else {
         return Ok(Value::UNDEFINED);
     };
     if let ElementsKind::Sparse(map) = &mut *kind {
@@ -457,11 +459,13 @@ fn alloc_typed(
     kind: u8,
     proto: Option<ObjectId>,
 ) -> ObjectId {
+    let data = vm.heap.header(buffer).payload as u32;
     let raw = vm.heap.typed_arrays.alloc_raw(TypedArrayData {
         buffer: Some(buffer),
         byte_offset,
         length,
         kind,
+        data,
     });
     let mut header = ObjHeader::new(ObjectKind::TypedArray);
     header.proto = proto;

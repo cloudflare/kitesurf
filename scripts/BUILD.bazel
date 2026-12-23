@@ -122,6 +122,7 @@ js_library(
 js_library(
     name = "wasm_build_helpers",
     srcs = [
+        "bridge-glue.mjs",
         "get-patched-vendor-crates.mjs",
         "get-wasm-bindgen.mjs",
         "wasm-opt.mjs",
@@ -147,9 +148,35 @@ js_library(
 
 js_binary(
     name = "build_wasm",
-    data = [":wasm_build_helpers"],
+    data = [
+        ":wasm_build_helpers",
+        "//packages/dom-shim:minify",
+    ],
     entry_point = "build-wasm.mjs",
     visibility = ["//packages/core/pkg:__pkg__"],
+)
+
+# Bazel's Node has the exception handling that the core Wasm uses behind this flag.
+_CORE_WASM_NODE_OPTIONS = ["--experimental-wasm-exnref"]
+
+js_binary(
+    name = "realm_image",
+    entry_point = "realm-image.mjs",
+    node_options = _CORE_WASM_NODE_OPTIONS,
+    visibility = ["//packages/core/pkg:__pkg__"],
+)
+
+js_test(
+    name = "realm_image_test",
+    size = "medium",
+    data = [
+        "realm-image.mjs",
+        "//packages/core/pkg",
+        "//packages/core/pkg:wasm_pkg_unprepared",
+    ],
+    entry_point = "realm-image.test.mjs",
+    node_options = _CORE_WASM_NODE_OPTIONS,
+    visibility = ["//:__pkg__"],
 )
 
 js_binary(
@@ -469,6 +496,7 @@ node_test(
             "page-renderer-pdf-stream.test.mjs",
             "page-script-startup-input.test.mjs",
             "page-script-frame-bitmap-gate.test.mjs",
+            "realm-image.test.mjs",
             "wpt-compare.test.mjs",
         ],
     ),

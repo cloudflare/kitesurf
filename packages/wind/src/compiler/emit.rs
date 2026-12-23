@@ -11,6 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
+use crate::compiler::buffers::BufferPool;
 use crate::compiler::bytecode::*;
 use crate::compiler::const_fold::{eval_const_binary, eval_const_unary};
 use crate::compiler::scope::{Binding, BindingKind, ScopeFrame, UpvalueCache};
@@ -20,18 +21,29 @@ use crate::error::{ErrorKind, Span};
 use crate::heap::Heap;
 
 pub use crate::compiler::verify::verify_chunk;
-use crate::parser::ast::{AstArena, ExprId, ExprKind, PatKind, PropKey, StmtKind, StringPool, VarKind};
+use crate::parser::ast::{
+    AstArena, ExprId, ExprKind, PatKind, PropKey, Range, StmtKind, StringPool, VarKind,
+};
 use crate::value::{ChunkId, Value};
 
 mod scope_ops;
+mod shared;
+mod tables;
 
 const MAX_FOLD_DEPTH: u32 = 512;
 
-/// Max normal register index (255 is reserved for the compare fallback scratch).
+/// Registers that an instruction can name. The last index stays free, because some operands use
+/// it to say that there is no register.
 pub(crate) const MAX_LOCAL_REG: u16 = 255;
 
-/// Fast local limit leaving 191 registers below MAX_LOCAL_REG for expression temporaries.
-const MAX_FAST_LOCAL: u16 = 64;
+/// Locals with a register that every instruction can name. An expression that needs more than the
+/// remaining ones for temporaries has the source compiled again with the smaller limit.
+pub(crate) const MAX_FAST_LOCAL: u16 = if crate::tuning::MANY_LOCALS {
+    160
+} else {
+    SMALL_FAST_LOCAL
+};
+const SMALL_FAST_LOCAL: u16 = 64;
 
 /// One pending exception table entry resolved from labels at finalization.
 #[derive(Clone, Copy, Debug)]
@@ -46,10 +58,20 @@ pub(crate) struct PendingHandler {
 /// Jump fixup kinds patched after code layout stabilizes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FixupKind {
-    Fused { op: Opcode, a: u8, b: u8 },
-    Rel16 { op: Opcode, a: u8 },
+    Fused {
+        op: Opcode,
+        a: u8,
+        b: u8,
+    },
+    Rel16 {
+        op: Opcode,
+        a: u8,
+    },
     Rel24,
     ExtRel24,
+    /// A jump in the table of a `Switch`, which does not count the rounds of a loop. So it must not
+    /// take the place of one that goes back.
+    Case,
 }
 
 /// One label-relative jump site.
@@ -87,10 +109,9 @@ pub(crate) struct FuncCtx {
     pub wide_locals_next: u16,
     pub temp_live: u16,
     pub max_regs: u16,
-    pub max_fast_regs: u16,
     pub scopes: SmallVec<[ScopeFrame; 1]>,
     pub func_scope: usize,
-    pub used_scratch: bool,
+    pub locals: crate::compiler::local_facts::LocalFacts,
     pub name: Atom,
     pub flags: u16,
     pub param_count: u16,
@@ -98,6 +119,9 @@ pub(crate) struct FuncCtx {
     /// call needs it, or 0 when the function starts by making one.
     pub kept_arguments: u8,
     pub eval: crate::compiler::dynamic_scope::EvalState,
+    /// The statements of a function. Looking for them among all functions of a large bundle,
+    /// once for each function with a constant, would take longer than compiling it.
+    pub body: Range,
     pub source_span: Span,
     pub text_span: Span,
     /// The label of `ChunkBody::body_start`.
@@ -123,6 +147,9 @@ pub(crate) struct FuncCtx {
     pub this_initialized: bool,
     /// Set for a derived constructor whose first statement is a direct `super()` call.
     pub prove_this_initialized: bool,
+    /// Set when a counter is changed right before a jump. Few functions have such a loop, and
+    /// the others need no search for instructions to fuse.
+    pub steps_before_jump: bool,
 }
 
 const SMALL_MAP_LIMIT: usize = 8;
@@ -130,7 +157,6 @@ const SMALL_MAP_LIMIT: usize = 8;
 /// Generated data can have more property names than an instruction can address. They leave the
 /// end of the table to global variables, because only a property can be named by a register.
 const PROPERTY_ATOM_LIMIT: usize = 0xC000;
-const CODE_HINT: usize = 24;
 
 impl FuncCtx {
     pub(crate) fn new(parent: Option<usize>, strict: bool, is_arrow: bool, name: Atom) -> Self {
@@ -138,8 +164,8 @@ impl FuncCtx {
         Self {
             parent,
             strict,
-            code: Vec::with_capacity(CODE_HINT),
-            spans: Vec::with_capacity(CODE_HINT),
+            code: Vec::new(),
+            spans: Vec::new(),
             consts: Vec::new(),
             const_map: FxHashMap::default(),
             chunk_atoms: Vec::new(),
@@ -160,15 +186,15 @@ impl FuncCtx {
             wide_locals_next: WIDE_SLOT_BASE,
             temp_live: 0,
             max_regs: 1,
-            max_fast_regs: 1,
             scopes: SmallVec::new(),
             func_scope: 0,
-            used_scratch: false,
+            locals: Default::default(),
             name,
             flags: 0,
             param_count: 0,
             kept_arguments: 0,
             eval: Default::default(),
+            body: Range::EMPTY,
             source_span: Span::default(),
             text_span: Span::default(),
             body_label: None,
@@ -184,15 +210,18 @@ impl FuncCtx {
             checks_uninitialized_this: false,
             this_initialized: false,
             prove_this_initialized: false,
+            steps_before_jump: false,
         }
     }
 
+    /// Inserts a word in front of the instruction at `at`. Jumps to that instruction then run what
+    /// was inserted, too, such as those from the end of a loop body to its update.
     pub(crate) fn insert_word(&mut self, at: usize, word: u32, span: Span) {
         self.last_op = None;
         self.code.insert(at, word);
         self.spans.insert(at, span);
         for pos in self.labels.iter_mut().flatten() {
-            if *pos >= at {
+            if *pos > at {
                 *pos += 1;
             }
         }
@@ -221,6 +250,8 @@ pub(crate) struct Compiler<'a> {
     pub atom_push: Atom,
     pub const_atoms: FxHashSet<Atom>,
     scratch_jump: Vec<bool>,
+    pub(crate) buffers: BufferPool,
+    spare_tables: Vec<tables::Tables>,
     pub(crate) pending_instance_fields: Vec<(PropKey, ExprId)>,
     pub(crate) private_scopes: Vec<Vec<(Atom, Atom)>>,
     /// Set when this source needs more registers than exist. See `spill.rs`.
@@ -265,6 +296,8 @@ impl<'a> Compiler<'a> {
             atom_push,
             const_atoms: FxHashSet::default(),
             scratch_jump: Vec::new(),
+            buffers: BufferPool::default(),
+            spare_tables: Vec::new(),
             pending_instance_fields: Vec::new(),
             private_scopes: Vec::new(),
             spill,
@@ -299,6 +332,10 @@ impl<'a> Compiler<'a> {
     ) {
         let index = self.funcs.len();
         let mut ctx = FuncCtx::new(parent, strict, arrow, name);
+        self.buffers.lend(&mut ctx);
+        if let Some(tables) = self.spare_tables.pop() {
+            tables.lend(&mut ctx);
+        }
         if let Some(outer) = parent.filter(|_| arrow).map(|parent| &self.funcs[parent]) {
             ctx.class_init = outer.class_init;
             ctx.super_call = outer.super_call;
@@ -358,13 +395,30 @@ impl<'a> Compiler<'a> {
         self.emit(payload, span);
     }
 
+    /// Emits an `await` of the temporary `src`, which it may overwrite. The number of registers
+    /// in use tells a function what to keep while it waits, and zero stands for all of them.
+    pub(crate) fn emit_await_op(&mut self, dst: u8, src: u8, span: Span) {
+        let ctx = self.ctx();
+        // A hidden local that was taken while temporaries were live makes the sum reach too
+        // far, but no register above the highest one so far can have a value.
+        let count = (ctx.locals_next + ctx.temp_live).min(ctx.max_regs);
+        let has_wide = ctx.wide_locals_next > WIDE_SLOT_BASE;
+        let in_use = u8::try_from(count).ok().filter(|_| !has_wide);
+        let payload = u32::from(src) | (u32::from(in_use.unwrap_or(0)) << 8);
+        self.emit_ext(ExtOp::Await, u16::from(dst), payload, span);
+    }
+
     pub(crate) fn add_fixup(&mut self, pc: usize, label: usize, kind: FixupKind) {
         self.ctx_mut().fixups.push(Fixup { pc, label, kind });
     }
 
     /// Emits an unconditional 24-bit relative jump to `label`.
     pub(crate) fn emit_jmp_label(&mut self, label: usize, span: Span) {
-        let pc = self.ctx().code.len();
+        let f = self.ctx_mut();
+        let pc = f.code.len();
+        let previous = f.code.last().map(|&word| decode_op(word));
+        let is_step = matches!(previous, Some(Opcode::AddIntImm | Opcode::UpdateNumeric));
+        f.steps_before_jump |= is_step;
         self.emit_sjx(Opcode::Jmp, 0, span);
         self.add_fixup(pc, label, FixupKind::Rel24);
     }
@@ -439,9 +493,6 @@ impl<'a> Compiler<'a> {
         if high > f.max_regs {
             f.max_regs = high;
         }
-        if high > f.max_fast_regs {
-            f.max_fast_regs = high;
-        }
         let _ = span;
         Ok(base as u8)
     }
@@ -474,17 +525,17 @@ impl<'a> Compiler<'a> {
         if high > f.max_regs {
             f.max_regs = high;
         }
-        if high > f.max_fast_regs {
-            f.max_fast_regs = high;
-        }
         let _ = span;
         Ok(reg as u8)
     }
 
     /// Allocates a local register or a wide local slot past 255.
     pub(crate) fn alloc_local_slot(&mut self, span: Span) -> Result<(u8, Option<u16>), JsError> {
-        let fast = self.ctx().locals_next + self.ctx().temp_live < MAX_FAST_LOCAL;
-        if fast {
+        let limit = match self.spill {
+            true => SMALL_FAST_LOCAL,
+            false => MAX_FAST_LOCAL,
+        };
+        if self.ctx().locals_next + self.ctx().temp_live < limit {
             return Ok((self.alloc_hidden_local(span)?, None));
         }
         let f = self.ctx_mut();
@@ -503,10 +554,15 @@ impl<'a> Compiler<'a> {
         Ok((0, Some(slot)))
     }
 
-    /// Emits `GetWideLocal` copying wide slot `slot` into `dst`.
+    /// Copies wide slot `slot` into `dst`. The source of a `Mov` has 16 bits, so reading a wide
+    /// slot costs no more than reading a register.
     #[inline]
     pub(crate) fn emit_get_wide_local(&mut self, dst: u8, slot: u16, span: Span) {
-        self.emit_ext(ExtOp::GetWideLocal, u16::from(dst), u32::from(slot), span);
+        if crate::tuning::MANY_LOCALS {
+            self.emit_abx(Opcode::Mov, dst, slot, span);
+        } else {
+            self.emit_ext(ExtOp::GetWideLocal, u16::from(dst), u32::from(slot), span);
+        }
     }
 
     /// Emits `SetWideLocal` storing `src` into wide slot `slot`.
@@ -523,6 +579,19 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         self.emit_prim_local(PrimKind::Empty, reg, wide_slot, span)
+    }
+
+    /// Declares a `var` in code that has no parameters. Its register holds whatever an earlier
+    /// call left there, and code can read the variable before anything else writes it.
+    pub(crate) fn declare_undefined_var(
+        &mut self,
+        atom: Atom,
+        kind: BindingKind,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let (reg, wide) = self.alloc_local_slot(span)?;
+        self.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
+        self.emit_undefined_local(reg, wide, span)
     }
 
     pub(crate) fn emit_undefined_local(
@@ -542,7 +611,7 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let Some(slot) = wide_slot else {
-            self.emit_load_prim(prim, reg, span);
+            self.ctx_mut().emit_prim_run(prim, reg, span);
             return Ok(());
         };
         let mark = self.temp_mark();
@@ -582,32 +651,9 @@ impl<'a> Compiler<'a> {
 
     /// Allocates a constant pool slot, deduplicating by value bits.
     pub(crate) fn intern_const(&mut self, value: Value) -> Result<u32, JsError> {
-        let bits = value.to_bits();
-        let f = self.ctx_mut();
-        if f.consts.len() < SMALL_MAP_LIMIT {
-            if let Some(idx) = f.consts.iter().position(|v| v.to_bits() == bits) {
-                return Ok(idx as u32);
-            }
-        } else if let Some(&idx) = f.const_map.get(&bits) {
-            return Ok(idx);
-        }
-        if f.consts.len() >= u32::MAX as usize {
-            return Err(JsError::new(
-                ErrorKind::InternalError,
-                "constant pool overflow",
-            ));
-        }
-        let idx = f.consts.len() as u32;
-        if idx as usize == SMALL_MAP_LIMIT && f.const_map.is_empty() {
-            for (i, entry) in f.consts.iter().enumerate() {
-                f.const_map.insert(entry.to_bits(), i as u32);
-            }
-        }
-        f.consts.push(value);
-        if idx as usize >= SMALL_MAP_LIMIT {
-            f.const_map.insert(bits, idx);
-        }
-        Ok(idx)
+        self.ctx_mut()
+            .add_const(value)
+            .ok_or_else(|| JsError::new(ErrorKind::InternalError, "constant pool overflow"))
     }
 
     pub(crate) fn emit_const_value(
@@ -648,8 +694,7 @@ impl<'a> Compiler<'a> {
         units: &[u16],
         span: Span,
     ) -> Result<(), JsError> {
-        let id = self.heap.strings.intern_utf16(units);
-        let value = Value::from_string(id);
+        let value = self.string_const_value(units);
         self.emit_const_value(dst, value, span)
     }
 
@@ -704,7 +749,7 @@ impl<'a> Compiler<'a> {
             return self.emit_const_idx(dst, idx, span);
         }
         let text = self.atoms.resolve(atom).unwrap_or("");
-        let value = Value::from_string(self.heap.strings.intern_str(text));
+        let value = Value::from_string(self.heap.strings.intern_name(text));
         let idx = self.intern_const(value)?;
         self.ctx_mut().name_consts.insert(atom, idx);
         self.emit_const_idx(dst, idx, span)
@@ -723,8 +768,7 @@ impl<'a> Compiler<'a> {
 
     /// Returns a string constant value for dynamic property fallbacks.
     pub(crate) fn string_const_value(&mut self, units: &[u16]) -> Value {
-        let id = self.heap.strings.intern_utf16(units);
-        Value::from_string(id)
+        Value::from_string(self.heap.strings.literal(units))
     }
 
     /// Adds a scope frame and returns its index.
@@ -830,17 +874,8 @@ impl<'a> Compiler<'a> {
             return;
         }
         self.funcs[owner].const_scan_done = true;
-        let span = self.funcs[owner].source_span;
         let arena = self.arena;
-        let Some(body) = arena
-            .functions
-            .iter()
-            .find(|func| func.span == span)
-            .map(|func| func.body)
-        else {
-            return;
-        };
-        for &stmt_id in arena.stmt_items(body) {
+        for &stmt_id in arena.stmt_items(self.funcs[owner].body) {
             let (kind, decls) = match &arena.stmt(stmt_id).kind {
                 StmtKind::FunctionDecl { .. } | StmtKind::Empty => continue,
                 StmtKind::VarDecl { kind, decls } => (*kind, *decls),
@@ -944,11 +979,7 @@ impl<'a> Compiler<'a> {
             JsError::new(ErrorKind::InternalError, "missing active compiler frame")
         })?;
         crate::compiler::resolve_jumps(&mut f)?;
-        let max_regs = if f.used_scratch {
-            f.max_regs.max(256)
-        } else {
-            f.max_regs.max(1)
-        };
+        let max_regs = f.max_regs.max(1);
         let mut handlers = Vec::with_capacity(f.handlers_pending.len());
         for pending in &f.handlers_pending {
             let try_start = crate::compiler::label_pos(&f, pending.try_start)? as u32;
@@ -966,33 +997,45 @@ impl<'a> Compiler<'a> {
             Some(label) => crate::compiler::label_pos(&f, label)? as u32,
             None => 0,
         };
+        let finished = self.buffers.finish(&mut f);
         let mut body = ChunkBody {
             name: f.name,
+            inferred_name: Atom::INVALID,
             flags: ChunkFlags(f.flags),
             param_count: f.param_count,
             length: f.param_count,
             max_regs,
-            code: f.code,
+            code: finished.code,
             consts: f.consts,
             atoms: f.chunk_atoms,
-            ics: f.ics,
+            ics: finished.ics,
             pics: Vec::new(),
             upvalues: f.upvalues,
             handlers,
             child_chunks: f.child_chunks,
-            spans: f.spans,
+            spans: finished.spans,
             source_span: f.source_span,
             text_span: f.text_span,
             body_start,
             expected_slots: f.expected_slots,
             ctor_samples: f.ctor_samples,
         };
-        crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
+        if f.steps_before_jump {
+            crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
+        }
         verify_chunk_inner(&body)?;
-        let fast_regs = f.max_fast_regs;
+        let tables = tables::Tables {
+            const_map: f.const_map,
+            atom_map: f.atom_map,
+            upvalue_cache: f.upvalue_cache,
+            labels: f.labels,
+            fixups: f.fixups,
+            scopes: f.scopes,
+        };
+        if tables.is_worth_keeping() {
+            self.spare_tables.push(tables);
+        }
         self.cur = f.parent.unwrap_or(0);
-        let id = self.chunks.push(body);
-        self.chunks.set_fast_regs(id, fast_regs);
-        Ok(id)
+        Ok(self.chunks.push(body))
     }
 }

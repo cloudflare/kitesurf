@@ -372,15 +372,16 @@ fn root_exec_state(vm: &mut Vm) {
     }
 }
 #[rustfmt::skip]
-pub(crate) struct ExecState { frames: Vec<CallFrame>, cold: Vec<CallFrameCold>, regs: Vec<Value>, handles: Vec<Value>, open_upvals: Vec<OpenUpvalue>, open_top: u32, open_by: Vec<u32>, active: u32, pending_error: Option<JsError>, pending_throw: Option<Value> }
+pub(crate) struct ExecState { frames: Vec<CallFrame>, cold: Vec<CallFrameCold>, regs: Vec<Value>, handles: Vec<Value>, open_upvals: Vec<OpenUpvalue>, open_top: u32, open_by: Vec<u32>, pending_error: Option<JsError>, pending_throw: Option<Value> }
 #[rustfmt::skip]
 pub(crate) fn suspend_exec_state(vm: &mut Vm) -> ExecState {
+    vm.drop_unused_registers();
     root_exec_state(vm);
-    ExecState { frames: std::mem::take(&mut vm.frames), cold: std::mem::take(&mut vm.cold_frames), regs: std::mem::take(&mut vm.regs), handles: std::mem::take(&mut vm.handle_stack), open_upvals: std::mem::take(&mut vm.open_upvals), open_top: std::mem::replace(&mut vm.open_upvals_top, 0), open_by: std::mem::take(&mut vm.open_by_upval), active: std::mem::replace(&mut vm.active_frames, 0), pending_error: vm.pending_error.take(), pending_throw: vm.pending_throw.take() }
+    ExecState { frames: std::mem::take(&mut vm.frames), cold: std::mem::take(&mut vm.cold_frames), regs: std::mem::take(&mut vm.regs), handles: std::mem::take(&mut vm.handle_stack), open_upvals: std::mem::take(&mut vm.open_upvals), open_top: std::mem::replace(&mut vm.open_upvals_top, 0), open_by: std::mem::take(&mut vm.open_by_upval), pending_error: vm.pending_error.take(), pending_throw: vm.pending_throw.take() }
 }
 #[rustfmt::skip]
 pub(crate) fn resume_exec_state(vm: &mut Vm, saved: ExecState) {
-    vm.frames = saved.frames; vm.cold_frames = saved.cold; vm.regs = saved.regs; vm.handle_stack = saved.handles; vm.open_upvals = saved.open_upvals; vm.open_upvals_top = saved.open_top; vm.open_by_upval = saved.open_by; vm.active_frames = saved.active; vm.pending_error = saved.pending_error; vm.pending_throw = saved.pending_throw;
+    vm.frames = saved.frames; vm.cold_frames = saved.cold; vm.regs = saved.regs; vm.handle_stack = saved.handles; vm.open_upvals = saved.open_upvals; vm.open_upvals_top = saved.open_top; vm.open_by_upval = saved.open_by; vm.pending_error = saved.pending_error; vm.pending_throw = saved.pending_throw;
 }
 #[rustfmt::skip]
 fn install_fresh_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Intrinsics, JsError> {
@@ -653,7 +654,7 @@ pub(crate) fn eval_script_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, sourc
     let chunk = if vm.lazy_compilation_enabled() {
         vm.compile_script_deferred(source, None)?
     } else {
-        let first = vm.chunks.len();
+        let first = vm.chunks.mark();
         let program = parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
         let chunk = compile_script(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks, false)?;
         vm.attach_source(first, source);

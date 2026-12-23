@@ -7,110 +7,225 @@
 
 use smallvec::SmallVec;
 
-use crate::builtins::proxy::copy_elements;
+use crate::atom::Atom;
+use crate::builtins::function::BOUND_CELLS;
+use crate::builtins::proxy::stored_length;
+use crate::compiler::bytecode::Entry;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_CTOR, ObjectKind};
+use crate::heap::{ElementsKind, FLAG_CTOR, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, UpvalId, Value};
 
-use super::super::call_cold::BOUND_CHUNK_FLAG;
-use super::super::dispatch_cold::Pin;
 use super::super::frame::CallFrame;
+use super::super::iter::array_from_registers;
 use super::super::property::is_callable;
-use super::super::{CallOutcome, Vm, arguments};
-use super::{CallSite, body_of, call_ic, current_site, ensure_regs, fail_call, push_closure_fast};
+use super::super::indexed_ops::Ran;
+use super::super::{Vm, arguments, plain_object};
+use super::enter::push_call;
+use super::start::closure_parts;
+use super::{CallSite, call_known, current_site, fail_call, settle};
 
-type Args = SmallVec<[Value; 8]>;
+pub(crate) type Args = SmallVec<[Value; 8]>;
 
-/// Returns the function that a call of `callee` ends up calling. `apply` can be given itself
-/// and its own arguments, so this stops early and leaves the rest to the native functions.
-pub(super) fn resolve(vm: &mut Vm, callee: ObjectId, site: CallSite) -> (ObjectId, CallSite) {
-    let mut call = (callee, site);
-    for _ in 0..8 {
-        match forwarded(vm, call.0, call.1) {
-            Some(next) => call = next,
-            None => break,
-        }
-    }
-    #[cfg(test)]
-    if call.0 == callee && vm.heap.kind_of(callee) == ObjectKind::Closure {
-        crate::counters::count(crate::counters::Event::SlowCall);
-    }
-    call
+fn argument(vm: &Vm, site: CallSite, index: u8) -> Value {
+    let register = site.window() + 2 + usize::from(index);
+    let value = vm.regs.get(register).filter(|_| index < site.argc);
+    value.copied().unwrap_or_default()
 }
 
-/// Undoes one step. `None` means that `callee` has to be called as it is.
-fn forwarded(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId, CallSite)> {
-    let window = site.caller_base + usize::from(site.a);
-    let given = window + 2;
+/// Undoes one step of a call that goes through another function. `None` means that `callee` has to
+/// be called as it is. `call` is by far the most frequent, so the others stay out of its way.
+#[inline(always)]
+pub(super) fn forwarded(
+    vm: &mut Vm,
+    callee: ObjectId,
+    site: CallSite,
+) -> Option<(ObjectId, CallSite)> {
+    if Some(callee) != vm.intrinsics.function_call {
+        return forwarded_otherwise(vm, callee, site);
+    }
+    let this = argument(vm, site, 0);
+    let receiver = site.window() + 1;
+    let target = target_of(vm, *vm.regs.get(receiver)?)?;
+    vm.regs[receiver] = this;
+    let given = receiver + 1;
     let argc = usize::from(site.argc);
-    let arg = |index| {
-        let value = vm.regs.get(given + index).copied().filter(|_| index < argc);
-        value.unwrap_or(Value::UNDEFINED)
-    };
-    let (this, list) = (arg(0), arg(1));
-    if Some(callee) == vm.intrinsics.function_call {
-        let target = target_of(vm, *vm.regs.get(window + 1)?)?;
-        vm.regs[window + 1] = this;
-        if argc > 1 {
-            vm.regs.copy_within(given + 1..given + argc, given);
-        }
-        return Some(enter(vm, target, site, argc.saturating_sub(1)));
+    // Most calls pass one argument, and a bulk copy in Wasm leaves the compiled code even for a
+    // single value.
+    match argc {
+        0 | 1 => {}
+        2 => vm.regs[given] = vm.regs[given + 1],
+        _ => vm.regs.copy_within(given + 1..given + argc, given),
     }
+    Some(enter(vm, target, site, argc.saturating_sub(1)))
+}
+
+#[inline(never)]
+fn forwarded_otherwise(
+    vm: &mut Vm,
+    callee: ObjectId,
+    site: CallSite,
+) -> Option<(ObjectId, CallSite)> {
+    let window = site.window();
     if Some(callee) == vm.intrinsics.function_apply {
+        let (this, list) = (argument(vm, site, 0), argument(vm, site, 1));
         let target = target_of(vm, *vm.regs.get(window + 1)?)?;
-        let items: Args = if list.is_nullish() {
-            Args::new()
+        let count = if list.is_nullish() {
+            0
         } else {
-            copy_elements(vm, list)?
+            spread_list(vm, list, site)?
         };
-        make_room(vm, site, items.len())?;
         vm.regs[window + 1] = this;
-        vm.regs[given..given + items.len()].copy_from_slice(&items);
-        return Some(enter(vm, target, site, items.len()));
+        return Some(enter(vm, target, site, count));
     }
-    let bound = bound_function(vm, callee)?;
-    let target = target_of(vm, bound.target)?;
-    let count = bound.args.len();
-    make_room(vm, site, count + argc)?;
-    vm.regs.copy_within(given..given + argc, given + count);
-    vm.regs[given..given + count].copy_from_slice(&bound.args);
-    vm.regs[window + 1] = bound.this;
-    Some(enter(vm, target, site, count + argc))
+    if vm.heap.kind_of(callee) == ObjectKind::Proxy {
+        return through_proxy(vm, callee, site);
+    }
+    forward_bound(vm, callee, site)
+}
+
+/// Copies the elements of `list` into the registers of the arguments and returns their number.
+/// `None` leaves the registers as they are, because an index could be missing and inherited.
+#[inline(never)]
+fn spread_list(vm: &mut Vm, list: Value, site: CallSite) -> Option<usize> {
+    let id = list.as_object()?;
+    let header = vm.heap.header(id);
+    let length = stored_length(vm, id, header)?;
+    if length == 0 {
+        return Some(0);
+    }
+    make_room(vm, site, length)?;
+    let first = site.window() + 2;
+    let slots = vm.regs.get_mut(first..first + length)?;
+    match vm.heap.elements.get(header.elements?)? {
+        ElementsKind::PackedValues(items) => {
+            let items = items.get(..length)?;
+            // Looking for holes while copying also keeps the compiler from making this a bulk
+            // copy, which costs a call out of the compiled code even for a single value.
+            let given = [slots[0], list];
+            for (at, &item) in items.iter().enumerate() {
+                if item.is_empty() {
+                    slots
+                        .iter_mut()
+                        .zip(given)
+                        .for_each(|(slot, value)| *slot = value);
+                    return None;
+                }
+                slots[at] = item;
+            }
+        }
+        ElementsKind::PackedI32(items) => {
+            let items = items.get(..length)?;
+            slots
+                .iter_mut()
+                .zip(items)
+                .for_each(|(slot, &item)| *slot = Value::from_i32(item));
+        }
+        ElementsKind::PackedF64(items) => {
+            let items = items.get(..length)?;
+            slots
+                .iter_mut()
+                .zip(items)
+                .for_each(|(slot, &item)| *slot = Value::from_f64(item));
+        }
+        ElementsKind::Empty | ElementsKind::Sparse(_) => return None,
+    }
+    Some(length)
+}
+
+/// Most bound functions have a receiver and no arguments, so only two registers change.
+fn forward_bound(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId, CallSite)> {
+    let (index, chunk, _) = closure_parts(vm, callee)?;
+    vm.chunks.get_mut(chunk)?.enter(Entry::BINDS)?;
+    let cells = &vm.heap.closures.get_raw(index)?.upvalues;
+    let read = |at: usize| Some(vm.heap.upvalues.get_raw(cells.get(at)?.raw())?.value);
+    let (target, this) = (read(0)?, read(1)?);
+    let own = cells.len().checked_sub(BOUND_CELLS)?;
+    let target = target_of(vm, target)?;
+    if own > 0 {
+        insert_arguments(vm, index, site, own)?;
+    }
+    vm.regs[site.window() + 1] = this;
+    Some(enter(vm, target, site, own + usize::from(site.argc)))
+}
+
+/// Puts the arguments that `bind` was given in front of those of the call.
+fn insert_arguments(vm: &mut Vm, index: u32, site: CallSite, own: usize) -> Option<()> {
+    let given = site.window() + 2;
+    let argc = usize::from(site.argc);
+    make_room(vm, site, own + argc)?;
+    match argc {
+        0 => {}
+        1 => vm.regs[given + own] = vm.regs[given],
+        _ => vm.regs.copy_within(given..given + argc, given + own),
+    }
+    let cells = &vm.heap.closures.get_raw(index)?.upvalues;
+    for (at, cell) in cells.iter().skip(BOUND_CELLS).enumerate() {
+        vm.regs[given + at] = vm.heap.upvalues.get_raw(cell.raw())?.value;
+    }
+    Some(())
+}
+
+/// Undoes a call of a proxy. An `apply` trap gets the arguments in an array, and its result needs
+/// no check. Without the trap the call goes to the target as it is.
+#[inline(never)]
+fn through_proxy(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId, CallSite)> {
+    let raw = vm.heap.header(callee).payload as u32;
+    let data = *vm.heap.proxies.get_raw(raw).filter(|data| !data.revoked)?;
+    let target = target_of(vm, data.target)?;
+    let trap = plain_object::read(vm, data.handler.as_object()?, Atom::APPLY)?;
+    let argc = usize::from(site.argc);
+    let Some(trap) = trap.filter(|trap| !trap.is_nullish()) else {
+        return Some(enter(vm, target, site, argc));
+    };
+    let trap = target_of(vm, trap)?;
+    make_room(vm, site, 3)?;
+    let this = site.caller_base + usize::from(site.a) + 1;
+    let given = this + 1;
+    let list = array_from_registers(vm, given..given + argc);
+    let args = [data.target, vm.regs[this], list];
+    vm.regs[this] = data.handler;
+    vm.regs[given..given + args.len()].copy_from_slice(&args);
+    Some(enter(vm, trap, site, args.len()))
 }
 
 /// Runs `target.apply(this, arguments)` for a function that keeps its arguments in registers.
 /// `list` is the register for the `arguments` object, and stays undefined until a call needs it.
+#[inline(never)]
 pub(crate) fn apply_arguments(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    pin: &mut Pin,
     a: u8,
     list: u8,
     instr_pc: u32,
     resume_pc: u32,
-) -> CallOutcome {
+) -> Ran {
     let Some((site, frame)) = current_site(vm, a, 2, instr_pc, resume_pc) else {
-        return CallOutcome::Unhandled;
+        return Ran::Unhandled;
     };
     let base = site.caller_base;
     let list = base + usize::from(list);
     let mut argc = site.argc;
     if let Some((target, site)) = forwarded_registers(vm, frame, site, list) {
         argc = site.argc;
-        if push_closure_fast(vm, pin, target, base, a, argc, resume_pc).is_some() {
-            return CallOutcome::Pushed;
+        let limit = vm.heap.call_limit();
+        if push_call(vm, limit, target, site).is_some() {
+            return Ran::Caught;
         }
     } else {
         if vm.regs[list].is_undefined() {
             vm.regs[list] = match arguments::create(vm, host, base, frame, 0) {
                 Ok(object) => object,
-                Err(error) => return fail_call(vm, instr_pc, error),
+                Err(error) => {
+                    let outcome = fail_call(vm, instr_pc, error);
+                    return settle(vm, base + usize::from(a), outcome);
+                }
             };
         }
         vm.regs[base + usize::from(a) + 3] = vm.regs[list];
     }
-    call_ic(vm, host, a, argc, instr_pc, resume_pc)
+    let callee = vm.regs[base + usize::from(a)];
+    call_known(vm, host, callee, a, argc, instr_pc, resume_pc)
 }
 
 /// Undoes the `apply` like `forwarded`, but without a list to copy from. `None` leaves the
@@ -148,7 +263,7 @@ fn make_room(vm: &mut Vm, site: CallSite, argc: usize) -> Option<()> {
     if end > usize::from(u8::MAX) {
         return None;
     }
-    ensure_regs(vm, site.caller_base + end);
+    vm.claim_registers(site.caller_base + end);
     Some(())
 }
 
@@ -158,15 +273,16 @@ fn target_of(vm: &Vm, value: Value) -> Option<ObjectId> {
     let (kind, _, flags) = vm.heap.callee_words(id);
     let callable = match kind {
         ObjectKind::Closure => flags & FLAG_CTOR == 0,
+        ObjectKind::NativeFn => true,
         _ => is_callable(vm, value),
     };
     callable.then_some(id)
 }
 
-pub(super) struct BoundFunction {
-    pub(super) target: Value,
-    pub(super) this: Value,
-    pub(super) args: Args,
+pub(crate) struct BoundFunction {
+    pub(crate) target: Value,
+    pub(crate) this: Value,
+    pub(crate) args: Args,
 }
 
 /// Calls a bound function from native code. Kept apart from its caller, whose stack frame is
@@ -187,21 +303,19 @@ pub(super) fn invoke_bound(
 }
 
 /// Reads what `bind` stored in `callee`, or `None` when it is not a bound function.
-pub(super) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunction> {
-    let header = vm.heap.header(callee);
-    if header.kind != ObjectKind::Closure {
-        return None;
-    }
-    let data = vm.heap.closures.get_raw(header.payload as u32)?;
-    if body_of(vm, data.chunk?).ok()?.flags.0 & BOUND_CHUNK_FLAG == 0 {
-        return None;
-    }
-    let cell = |id: &UpvalId| Some(vm.heap.upvalues.get_raw(id.raw())?.value);
-    let [target, this, list] = [0, 1, 2].map(|index| data.upvalues.get(index).and_then(cell));
+pub(crate) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunction> {
+    let (index, chunk, _) = closure_parts(vm, callee)?;
+    vm.chunks.get_mut(chunk)?.enter(Entry::BINDS)?;
+    let cells = &vm.heap.closures.get_raw(index)?.upvalues;
+    let read = |cell: &UpvalId| Some(vm.heap.upvalues.get_raw(cell.raw())?.value);
     Some(BoundFunction {
-        target: target?,
-        this: this?,
-        args: copy_elements(vm, list?)?,
+        target: read(cells.first()?)?,
+        this: read(cells.get(1)?)?,
+        args: cells
+            .iter()
+            .skip(BOUND_CELLS)
+            .map(read)
+            .collect::<Option<_>>()?,
     })
 }
 
@@ -241,12 +355,19 @@ mod tests {
             ("strict.apply(5, [1, 2, 3])", "5,1,2,3"),
             ("strict.apply(5, [1.5, 2.5])", "5,1.5,2.5,2"),
             ("strict.apply(5, [, 2])", "5,,2,2"),
+            ("strict.apply(5, ['x', , 2])", "5,x,,3"),
+            ("strict.apply(5, ['x', {}, 'z'])", "5,x,[object Object],3"),
             ("strict.apply(5, { length: 2, 0: 'x' })", "5,x,,2"),
             (
                 "(function () { return strict.apply(this, arguments) }).call(5, 1, 2)",
                 "5,1,2,2",
             ),
             ("strict.call.call(strict, 5, 1)", "5,1,,1"),
+            ("strict.call.call.call(strict.call, strict, 5, 1)", "5,1,,1"),
+            (
+                "strict.call.call(...Array(12).fill(strict.call), strict, 5, 1)",
+                "5,1,,1",
+            ),
             ("strict.call.apply(strict, [5, 1, 2])", "5,1,2,2"),
             ("strict.apply.call(strict, 5, [1, 2])", "5,1,2,2"),
             ("Function.prototype.call.bind(strict)(5, 1)", "5,1,,1"),

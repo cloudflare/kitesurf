@@ -7,10 +7,14 @@
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
+use super::trim::trim_map;
 use crate::host::HostHandle;
 use crate::value::ObjectId;
 
 const ENTRY_BYTES: usize = 32;
+/// An embedder has a handle for every wrapper, the way back from it, and an entry in the map from
+/// its own objects. By its cell alone, three times as many dead wrappers would pile up.
+const WRAPPER_BYTES: usize = 64;
 
 /// Host handle, cached byte length, and view ids for an external ArrayBuffer.
 #[derive(Clone, Debug)]
@@ -34,12 +38,41 @@ pub(crate) struct ExternalBinary {
     buffers: FxHashMap<u32, ExternalBuffer>,
     views: FxHashMap<u32, ExternalView>,
     bytes: usize,
+    wrappers: usize,
+    code: usize,
 }
 
 impl ExternalBinary {
     #[inline(always)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// This is not part of `bytes`, because a heap with many wrappers should also have more room
+    /// for new ones before the next full collection.
+    #[inline(always)]
+    pub(crate) fn wrapper_bytes(&self) -> usize {
+        self.wrappers * WRAPPER_BYTES
+    }
+
+    pub(crate) fn add_wrapper(&mut self) {
+        self.wrappers += 1;
+    }
+
+    pub(crate) fn remove_wrapper(&mut self) {
+        self.wrappers = self.wrappers.saturating_sub(1);
+    }
+
+    pub(super) fn trim(&mut self) {
+        trim_map(&mut self.buffers);
+        trim_map(&mut self.views);
+    }
+
+    /// Compiled code counts like memory of the host. New code makes a collection due, but a page
+    /// with much of it gets no more room for garbage than others.
+    pub(crate) fn set_code_bytes(&mut self, code: usize) {
+        self.bytes = self.bytes - self.code + code;
+        self.code = code;
     }
 
     pub(crate) fn buffer(&self, slot: u32) -> Option<&ExternalBuffer> {
@@ -100,10 +133,10 @@ impl ExternalBinary {
         }
     }
 
-    pub(super) fn accounting_exact(&self) -> bool {
+    pub(super) fn recompute_bytes(&self) -> usize {
         let buffers = self.buffers.values();
         let lengths: usize = buffers.map(|buffer| buffer.len as usize).sum();
         let entries = self.buffers.len() + self.views.len();
-        self.bytes == lengths + entries * ENTRY_BYTES
+        self.code + lengths + entries * ENTRY_BYTES
     }
 }

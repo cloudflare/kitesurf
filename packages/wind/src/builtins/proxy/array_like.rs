@@ -44,7 +44,7 @@ pub(crate) fn copy_elements<L: FromIterator<Value>>(vm: &mut Vm, value: Value) -
     }
 }
 
-fn stored_length(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<usize> {
+pub(crate) fn stored_length(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<usize> {
     if header.kind == ObjectKind::Array {
         return Some(array_len(vm, id) as usize);
     }

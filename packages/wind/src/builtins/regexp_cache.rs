@@ -4,17 +4,20 @@
 
 //! ECMA-262 RegExp compilation, bounded LRU cache, and UTF-16-safe matching.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
 
+use rustc_hash::FxHashSet;
+
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{Heap, RegExpData};
+use crate::heap::{Heap, ObjHeader, ObjectKind, RegExpData, SlabClass};
 use crate::parser::RegExpFlags;
-use crate::shape::{DictObject, PropertyFlags};
+use crate::shape::PropertyFlags;
 use crate::string::TextView;
-use crate::value::{StringId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::Vm;
 
 mod decode;
@@ -376,30 +379,29 @@ pub(crate) fn last_index_atom(vm: &mut Vm) -> Atom {
         .get_or_insert_with(|| vm.atoms.intern("lastIndex"))
 }
 
-/// Builds the own-property dictionary for a new `RegExp` instance.
-pub(crate) fn new_regexp_dict(atom: Atom) -> DictObject {
-    let mut dict = DictObject::new();
-    dict.insert(
-        atom,
-        PropertyFlags::WRITABLE,
-        Value::from_i32(0),
-        Value::UNDEFINED,
-    );
-    dict
+/// The shape of a RegExp without other properties than `lastIndex`. A literal in a loop makes a
+/// new object every time, and a dictionary for each would take longer than a short match.
+pub(crate) fn regexp_shape(vm: &mut Vm) -> ShapeId {
+    if let Some(shape) = vm.heap.regexp_lookups.object_shape {
+        return shape;
+    }
+    let atom = last_index_atom(vm);
+    let shapes = &mut vm.heap.shapes;
+    let shape = shapes.transition(ShapeId::EMPTY, atom, PropertyFlags::WRITABLE);
+    vm.heap.regexp_lookups.object_shape = Some(shape);
+    shape
 }
 
-/// Allocates the data payload and `lastIndex` dictionary of a literal `RegExp`.
-pub(crate) fn alloc_regexp_literal(
-    vm: &mut Vm,
-    source: StringId,
-    flags: StringId,
-) -> Result<(u32, u64), JsError> {
-    let bits = parse_regexp_flags_from_heap(&vm.heap, flags)?;
-    let atom = last_index_atom(vm);
-    let aux = vm.heap.alloc_dict(new_regexp_dict(atom)).raw();
-    let data = RegExpData::new(source, flags, bits.0);
-    let index = vm.heap.regexps.alloc_raw(data);
-    Ok((aux, u64::from(index)))
+/// Creates a RegExp. The caller keeps the source and the flags alive until this returns, because
+/// nothing refers to them before the object exists.
+pub(crate) fn alloc_regexp(vm: &mut Vm, data: RegExpData, proto: Option<ObjectId>) -> ObjectId {
+    let mut header = ObjHeader::new(ObjectKind::RegExp);
+    header.shape = regexp_shape(vm);
+    header.proto = proto;
+    header.payload = u64::from(vm.heap.regexps.alloc_raw(data));
+    let id = vm.rooted_alloc_object(SlabClass::Class1, header);
+    vm.heap.set_inline_value(id, 0, Value::from_i32(0));
+    id
 }
 
 /// Returns the canonical flag string in `dgimsuvy` order.
@@ -633,6 +635,34 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn take_steps_spent() -> u64 {
     STEPS_SPENT.with(|spent| spent.replace(0))
+}
+
+thread_local! {
+    /// Literals without errors. The same code is often parsed again, when a function is called
+    /// for the first time or a script runs twice, and checking a pattern is slow.
+    static VALID_LITERALS: RefCell<FxHashSet<(Box<str>, u16)>> = RefCell::default();
+}
+
+const MAX_VALID_LITERALS: usize = 256;
+const MAX_REMEMBERED_BYTES: usize = 512;
+
+pub(crate) fn validate_literal(pattern: &str, flags: RegExpFlags) -> Result<(), JsError> {
+    let units = || pattern.encode_utf16().collect::<Vec<u16>>();
+    if pattern.len() > MAX_REMEMBERED_BYTES {
+        return validate_regexp(&units(), flags);
+    }
+    let key = (Box::from(pattern), flags.0);
+    if VALID_LITERALS.with_borrow(|known| known.contains(&key)) {
+        return Ok(());
+    }
+    validate_regexp(&units(), flags)?;
+    VALID_LITERALS.with_borrow_mut(|known| {
+        if known.len() >= MAX_VALID_LITERALS {
+            known.clear();
+        }
+        known.insert(key);
+    });
+    Ok(())
 }
 
 /// Validates a pattern and flags without optimizing or emitting the regex.

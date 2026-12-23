@@ -21,6 +21,9 @@ const SHORT_CONCAT: u32 = 12;
 /// copy more than `+` before one rope for each piece would be cheaper.
 const SHORT_TEMPLATE: usize = 256;
 
+/// Up to here, one byte after the other is faster than a bulk copy.
+const FEW: usize = 8;
+
 enum Units {
     Latin1(SmallVec<[u8; 64]>),
     Utf16(Vec<u16>),
@@ -41,6 +44,19 @@ impl Default for TextBuilder {
 }
 
 impl TextBuilder {
+    pub(crate) fn with_capacity(bytes: usize) -> Self {
+        Self {
+            units: Units::Latin1(SmallVec::with_capacity(bytes)),
+        }
+    }
+
+    pub(crate) fn try_reserve(&mut self, more: usize) -> bool {
+        match &mut self.units {
+            Units::Latin1(bytes) => bytes.try_reserve(more).is_ok(),
+            Units::Utf16(units) => units.try_reserve(more).is_ok(),
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         match &self.units {
             Units::Latin1(bytes) => bytes.len(),
@@ -62,9 +78,14 @@ impl TextBuilder {
             self.units = Units::Utf16(wide);
         }
         match (&mut self.units, text) {
-            // Separators and digits are single bytes, and a bulk copy in Wasm leaves the compiled
-            // code even for one byte.
+            // Separators, digits and most parts of a template are a few bytes, and a bulk copy in
+            // Wasm leaves the compiled code even for one.
             (Units::Latin1(out), Text::Latin1(&[byte])) => out.push(byte),
+            (Units::Latin1(out), Text::Latin1(bytes)) if bytes.len() <= FEW => {
+                for &byte in bytes {
+                    out.push(byte);
+                }
+            }
             (Units::Latin1(out), Text::Latin1(bytes)) => out.extend_from_slice(bytes),
             (Units::Utf16(out), Text::Latin1(bytes)) => {
                 out.extend(bytes.iter().map(|&byte| u16::from(byte)));
@@ -156,7 +177,7 @@ pub(super) fn latin1_kind(bytes: Vec<u8>) -> StringKind {
         return StringKind::Latin1(bytes.into_boxed_slice());
     }
     match String::from_utf8(bytes) {
-        Ok(text) => StringKind::Ascii(text.into_boxed_str()),
+        Ok(text) => StringKind::Ascii(text.into()),
         Err(error) => StringKind::Latin1(error.into_bytes().into_boxed_slice()),
     }
 }
@@ -248,6 +269,24 @@ impl StringArena {
             Some(bytes) => latin1_kind(bytes),
             None => super::kind_from_units(&self.code_units(id)),
         }
+    }
+
+    /// Code for `eval` is long and nearly all of it is ASCII, which is UTF-8 already.
+    /// Returns `None` for text that is stored as UTF-16.
+    pub(crate) fn latin1_to_utf8(&self, id: StringId) -> Option<String> {
+        let bytes = self.latin1_bytes(id)?;
+        let others = bytes.iter().filter(|byte| !byte.is_ascii()).count();
+        if others == 0 {
+            return String::from_utf8(bytes).ok();
+        }
+        let mut out = String::with_capacity(bytes.len() + others);
+        for part in bytes.chunks(64) {
+            match core::str::from_utf8(part) {
+                Ok(text) if part.is_ascii() => out.push_str(text),
+                _ => out.extend(part.iter().copied().map(char::from)),
+            }
+        }
+        Some(out)
     }
 
     /// Returns `None` for text that is stored as UTF-16.

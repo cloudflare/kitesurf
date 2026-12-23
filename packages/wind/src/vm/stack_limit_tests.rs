@@ -19,7 +19,7 @@ const CASES: &[(&str, &str)] = &[
     ),
     (
         "for-each",
-        r#"const f = () => { d++; [1].forEach(f); }; [1].forEach(f);"#,
+        r#"const l = [1]; const f = () => { d++; l.forEach(f); }; l.forEach(f);"#,
     ),
     (
         "map-for-each",
@@ -143,6 +143,12 @@ fn run_cases() {
     let mut realm = Realm::new_unshared().expect("realm");
     let mut host = DefaultHost;
     for &(name, body) in CASES {
+        // These two nest as deep as calls do. The gc_zeal build collects for each of the
+        // thousands of suspended generators, which takes minutes and tests nothing else.
+        let slow = matches!(name, "generator-next" | "yield-star");
+        if slow && cfg!(feature = "gc_zeal") {
+            continue;
+        }
         run_case(&mut realm, &mut host, name, body);
     }
     for &(name, body) in ASYNC_CASES {

@@ -49,7 +49,8 @@ pub(super) fn sort_defined_values(
         let this = Value::UNDEFINED;
         return with_callback(vm, host, comparator, this, |vm, host, comparator| {
             power_sort_values(values, |left, right| {
-                compare_sort(vm, host, comparator, left, right)
+                vm.charge_work(ELEMENT_ACCESS_WORK)?;
+                comparator.order(vm, host, left, right)
             })
         });
     }
@@ -109,30 +110,6 @@ fn compare_default_sort(
     })
 }
 
-#[inline]
-fn compare_sort(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    comparator: &Callback,
-    left: Value,
-    right: Value,
-) -> R<Ordering> {
-    vm.charge_work(ELEMENT_ACCESS_WORK)?;
-    let result = comparator.call(vm, host, [left, right])?;
-    if let Some(order) = result.as_i32() {
-        return Ok(order.cmp(&0));
-    }
-    let number = to_num(vm, host, result)?;
-    if number.is_nan() || number == 0.0 {
-        return Ok(Ordering::Equal);
-    }
-    Ok(if number < 0.0 {
-        Ordering::Less
-    } else {
-        Ordering::Greater
-    })
-}
-
 fn write_sorted_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -143,7 +120,9 @@ fn write_sorted_values(
 ) -> R<()> {
     let undefined_end = values.len() as u64 + undefined_count;
     if let Some(id) = target.as_object().filter(|&id| {
-        dense_mutable(vm, id) && !elements_have_holes(vm, id) && u64::from(array_len(vm, id)) == len
+        dense_mutable(vm, id)
+            && !super::generic::elements_have_holes(vm, id)
+            && u64::from(array_len(vm, id)) == len
     }) && let Ok(len32) = u32::try_from(len)
         && undefined_end == len
     {

@@ -443,6 +443,65 @@ fn array_from_reads_and_writes_like_the_generic_steps() {
     ]);
 }
 
+/// A comparison leaves its frame for the next one. That may not see anything of the last, and
+/// what runs in between or afterwards may not see the frame.
+#[test]
+fn comparisons_do_not_notice_each_other() {
+    check(&[
+        (
+            "let bad = 0;
+             const sorted = [5, 3, 1, 4, 2].sort((a, b, missing) => {
+                 let local; if (missing !== undefined || local !== undefined) bad++;
+                 missing = local = 1; return a - b;
+             });
+             sorted.join() + bad",
+            "1,2,3,4,50",
+        ),
+        (
+            "const seen = new Set;
+             function probe() { seen.add(probe.caller.name); return this.order }
+             function compare(a, b) { return { order: a - b, valueOf: probe } }
+             function outer() { return [3, 1, 2].sort(compare).join() }
+             outer() + [...seen].join()",
+            "1,2,3outer",
+        ),
+        (
+            "const kept = [];
+             const a = [3, 1, 2].sort((a, b) => { kept.push(() => a * 10 + b); return a - b });
+             a.join() + ' ' + kept.map((f) => f()).join()",
+            "1,2,3 13,23,21",
+        ),
+        (
+            "[4, 2, 3, 1].sort((a, b) => { try { return b } finally { return a - b } }).join()",
+            "1,2,3,4",
+        ),
+        (
+            "[4, 2, 3, 1].sort(function () { return arguments[0] - arguments[1] }).join()",
+            "1,2,3,4",
+        ),
+        (
+            "[[3, 1], [2, 5]].sort((a, b) => a.sort((x, y) => x - y)[0] - b.sort((x, y) => x - y)[0])
+                 .map((l) => l.join('')).join()",
+            "13,25",
+        ),
+        (
+            "const log = [];
+             for (const at of [1, 2, 5]) {
+                 let calls = 0;
+                 try { [5, 4, 3, 2, 1].sort((a, b) => { if (++calls === at) throw at; return a - b }) }
+                 catch (e) { log.push(e, calls) }
+             }
+             log.join() + [2, 1].map((v) => v).sort((a, b) => a - b).join()",
+            "1,1,2,2,5,51,2",
+        ),
+        (
+            "let calls = 0;
+             const a = [3, 1, 2].sort((a, b) => ++calls === 1 ? '-1' : a - b); a.join() + calls",
+            "1,2,33",
+        ),
+    ]);
+}
+
 fn collect(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -557,8 +616,10 @@ fn every_way_to_read_an_element_spends_the_same_fuel() {
         engine.eval_script(&source).expect(list);
         FUEL - engine.realm().vm.fuel
     };
-    assert_eq!(spent("[1, 2, 3, 4]"), 2);
-    assert_eq!(spent("{ length: 4, 0: 1, 1: 2, 2: 3, 3: 4 }"), 2);
+    // One step for each of the four calls. Another two are for asking whether the elements exist
+    // and for reading them.
+    assert_eq!(spent("[1, 2, 3, 4]"), 6);
+    assert_eq!(spent("{ length: 4, 0: 1, 1: 2, 2: 3, 3: 4 }"), 6);
 }
 
 fn explode(
@@ -581,8 +642,8 @@ fn a_panic_in_a_function_leaves_no_frames_behind() {
         assert!(outcome.is_err(), "{call}");
         let vm = &engine.realm().vm;
         assert!(vm.frames.is_empty() && vm.regs.is_empty(), "{call}");
-        let counts = (vm.active_frames, vm.native_depth, vm.stack_weight);
-        assert_eq!(counts, (0, 0, 0), "{call}");
+        let counts = (vm.native_depth, vm.stack_weight);
+        assert_eq!(counts, (0, 0), "{call}");
         let after = engine.eval_script("[1, 2].map((v) => v * 2).join()");
         assert_eq!(after.expect("recovers"), "2,4");
     }
@@ -615,7 +676,8 @@ fn evict(
     let closure = args[0].as_object().expect("closure");
     let payload = vm.heap.header(closure).payload as u32;
     let chunk = vm.heap.closures.get_raw(payload).expect("data").chunk;
-    let evicted = evict_chunk(&mut vm.chunks, chunk.expect("chunk"), &LostStore)?;
+    let chunk = chunk.expect("chunk");
+    let evicted = evict_chunk(&mut vm.chunks, &vm.frames, chunk, &LostStore)?;
     assert!(evicted, "no frame may keep the code between two calls");
     Ok(Value::UNDEFINED)
 }

@@ -164,7 +164,6 @@ fn jumps_within_range_do_not_expand() {
             .map_err(|e| e.into_inner().to_string())
             .expect("resolve fused");
         assert_eq!(f.code.len(), 3);
-        assert!(!f.used_scratch);
         assert_eq!(f.code[0], encode_abci(Opcode::LtJmpFalse, 3, 4, 1));
     });
     with_test_ctx(|compiler| {
@@ -769,4 +768,23 @@ fn a_full_name_table_keeps_room_for_global_names_and_then_fails() {
         assert_eq!(error.kind, ErrorKind::InternalError);
         assert_eq!(error.message, "chunk atom table overflow");
     });
+}
+
+#[test]
+fn a_function_after_a_large_one_starts_with_empty_tables() {
+    let writes: String = (0..40)
+        .map(|index| format!("o.p{index} = 'text {index}'; o[{index}.5] = {index};"))
+        .collect();
+    let source = format!(
+        "function large(o) {{
+            next: for (let i = 0; i < 3; i++) {{
+                const read = () => i;
+                try {{ {writes} if (i) continue next; }} catch (e) {{ return read() + e }}
+            }}
+            return o;
+        }}
+        function small(o) {{ return o.p39 + o.other + [1.25, 'text'].length }}
+        small(large({{ other: '!' }}))"
+    );
+    assert_eq!(run_deep_source(source), "text 39!2");
 }

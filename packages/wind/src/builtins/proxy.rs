@@ -11,7 +11,7 @@ use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::call_text::not_constructible;
-use crate::vm::plain_object::allows_any_answer;
+use crate::vm::plain_object;
 use crate::vm::{Vm, ops, unwrap_proxy};
 use super::reflect::{
     atom_key, bool_value, complete_descriptor, desc_is_accessor, desc_is_data, desc_is_generic,
@@ -25,8 +25,9 @@ use super::{
     sval, to_bool, to_num, with_roots,
 };
 mod array_like;
-use array_like::MAX_ITEMS;
-pub(crate) use array_like::copy_elements;
+pub(crate) mod checks;
+use array_like::{MAX_ITEMS, copy_elements};
+pub(crate) use array_like::stored_length;
 const DF: &str = "enumerable,configurable,value,writable,get,set";
 const CTOR_FLAGS: u16 = FLAG_CTOR | FLAG_NON_CONSTRUCTIBLE;
 fn type_error(message: &str) -> JsError {
@@ -310,7 +311,7 @@ pub(crate) fn create_list_from_array_like(
         return Ok(list);
     }
     const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
-    let length_atom = vm.atoms.intern("length");
+    let length_atom = Atom::LENGTH;
     let length_value = object_get(vm, host, value, length_atom, value)?;
     let number = to_num(vm, host, length_value)?;
     let length = if number.is_nan() {
@@ -356,19 +357,39 @@ fn get_trap(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     handler: Value,
-    name: &str,
+    atom: Atom,
 ) -> R<Option<Value>> {
-    let atom = vm.atoms.intern(name);
     let value = object_get(vm, host, handler, atom, handler)?;
     if value.is_nullish() {
         return Ok(None);
     }
     if !is_callable_value(vm, value) {
+        let name = vm.atoms.resolve(atom).unwrap_or("");
         return Err(type_error(&format!(
             "proxy handler trap {name} is not a function"
         )));
     }
     Ok(Some(value))
+}
+/// Whether a definition on `receiver` goes straight to `target`. It does for a proxy that only
+/// watches reads and assignments, whose `set` trap mostly ends with `Reflect.set`.
+pub(crate) fn defines_on(vm: &Vm, receiver: Value, target: ObjectId) -> bool {
+    let proxy = receiver.as_object().map(|id| vm.heap.kind_payload_of(id));
+    let Some((ObjectKind::Proxy, raw)) = proxy else {
+        return false;
+    };
+    let data = vm.heap.proxies.get_raw(raw).filter(|data| !data.revoked);
+    let Some((data, handler)) = data.and_then(|data| Some((data, data.handler.as_object()?)))
+    else {
+        return false;
+    };
+    let has_no_trap = |atom| {
+        let trap = plain_object::read(vm, handler, atom);
+        trap.is_some_and(|trap| trap.is_none_or(Value::is_nullish))
+    };
+    data.target.as_object() == Some(target)
+        && has_no_trap(Atom::GET_OWN_PROPERTY_DESCRIPTOR)
+        && has_no_trap(Atom::DEFINE_PROPERTY)
 }
 fn target_has_call(vm: &Vm, target: Value) -> bool {
     match target.as_object() {
@@ -431,9 +452,9 @@ fn reset_fn_meta(vm: &mut Vm, value: Value, name: &str, length: u32, non_ctor: b
         return Ok(());
     };
     let raw = ensure_dict(vm, id)?;
-    let name_atom = vm.atoms.intern("name");
-    let length_atom = vm.atoms.intern("length");
-    let proto_atom = vm.atoms.intern("prototype");
+    let name_atom = Atom::NAME;
+    let length_atom = Atom::LENGTH;
+    let proto_atom = Atom::PROTOTYPE;
     let name_value = sval(vm, name);
     {
         let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) else {
@@ -525,7 +546,7 @@ pub fn proxy_apply(
         if !is_callable_value(vm, data.target) {
             return Err(type_error("proxy target is not callable"));
         }
-        let Some(trap) = get_trap(vm, host, data.handler, "apply")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::APPLY)? else {
             return call_function(vm, host, data.target, this_value, args);
         };
         vm.root_temp(trap);
@@ -553,7 +574,7 @@ pub fn proxy_construct(
         if !is_constructor_value(vm, data.target) {
             return Err(not_constructible(vm, Value::from_object(id)));
         }
-        let Some(trap) = get_trap(vm, host, data.handler, "construct")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::CONSTRUCT)? else {
             return construct_function(vm, host, data.target, args, new_target);
         };
         vm.root_temp(trap);
@@ -580,7 +601,7 @@ pub fn proxy_get(
         vm.root_temp(Value::from_object(id));
         vm.root_temp(receiver);
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "get")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::GET)? else {
             return object_get(vm, host, data.target, atom, receiver);
         };
         vm.root_temp(trap);
@@ -588,35 +609,7 @@ pub fn proxy_get(
         vm.root_temp(key);
         let trap_args = [data.target, key, receiver];
         let result = call_trap(vm, host, trap, data.handler, &trap_args)?;
-        vm.root_temp(result);
-        if !allows_any_answer(vm, data.target, atom)
-            && let Some(target_desc) = object_get_own_descriptor(vm, host, data.target, atom)?
-            && !target_desc.configurable.unwrap_or(false)
-        {
-            let violated = if desc_is_accessor(&target_desc) {
-                target_desc.get.unwrap_or(Value::UNDEFINED).is_undefined() && !result.is_undefined()
-            } else {
-                !target_desc.writable.unwrap_or(true)
-                    && !same_value(vm, result, target_desc.value.unwrap_or(Value::UNDEFINED))
-            };
-            if violated {
-                let key_name = key_text(vm, atom);
-                let message = if desc_is_accessor(&target_desc) {
-                    format!(
-                        "'get' on proxy: property {key_name} is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined' (got {})",
-                        quoted_value(vm, result)
-                    )
-                } else {
-                    let expected = target_desc.value.unwrap_or(Value::UNDEFINED);
-                    format!(
-                        "'get' on proxy: property {key_name} is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected {} but got {})",
-                        quoted_value(vm, expected),
-                        quoted_value(vm, result)
-                    )
-                };
-                return Err(type_error(&message));
-            }
-        }
+        checks::get(vm, host, data.target, atom, result)?;
         Ok(result)
     })
 }
@@ -634,7 +627,7 @@ pub fn proxy_set(
         vm.root_temp(value);
         vm.root_temp(receiver);
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "set")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::SET)? else {
             return object_set(vm, host, data.target, atom, value, receiver);
         };
         vm.root_temp(trap);
@@ -646,30 +639,7 @@ pub fn proxy_set(
         if !to_bool(vm, result) {
             return Ok(false);
         }
-        if !allows_any_answer(vm, data.target, atom)
-            && let Some(target_desc) = object_get_own_descriptor(vm, host, data.target, atom)?
-            && !target_desc.configurable.unwrap_or(false)
-        {
-            let violated = if desc_is_accessor(&target_desc) {
-                target_desc.set.unwrap_or(Value::UNDEFINED).is_undefined()
-            } else {
-                !target_desc.writable.unwrap_or(true)
-                    && !same_value(vm, value, target_desc.value.unwrap_or(Value::UNDEFINED))
-            };
-            if violated {
-                let key_name = key_text(vm, atom);
-                let message = if desc_is_accessor(&target_desc) {
-                    format!(
-                        "'set' on proxy: trap returned truish for property {key_name} which exists in the proxy target as a non-configurable and non-writable accessor property without a setter"
-                    )
-                } else {
-                    format!(
-                        "'set' on proxy: trap returned truish for property {key_name} which exists in the proxy target as a non-configurable and non-writable data property with a different value"
-                    )
-                };
-                return Err(type_error(&message));
-            }
-        }
+        checks::set(vm, host, data.target, atom, value)?;
         Ok(true)
     })
 }
@@ -678,7 +648,7 @@ pub fn proxy_has(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: 
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "has")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::HAS)? else {
             return object_has(vm, host, data.target, atom);
         };
         vm.root_temp(trap);
@@ -687,24 +657,8 @@ pub fn proxy_has(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: 
         let result = call_trap(vm, host, trap, data.handler, &[data.target, key])?;
         vm.root_temp(result);
         let present = to_bool(vm, result);
-        let target_desc = object_get_own_descriptor(vm, host, data.target, atom)?;
-        if !present {
-            if let Some(target_desc) = target_desc {
-                let key_name = key_text(vm, atom);
-                if !target_desc.configurable.unwrap_or(false) {
-                    return Err(type_error(&format!(
-                        "'has' on proxy: trap returned falsish for property {key_name} which exists in the proxy target as non-configurable"
-                    )));
-                }
-                if !object_is_extensible(vm, host, data.target)? {
-                    return Err(type_error(&format!(
-                        "'has' on proxy: trap returned falsish for property {key_name} but the proxy target is not extensible"
-                    )));
-                }
-            }
-            return Ok(false);
-        }
-        Ok(true)
+        checks::has(vm, host, data.target, atom, present)?;
+        Ok(present)
     })
 }
 /// Implements the `Proxy` `[[Delete]]` internal method and its trap.
@@ -717,7 +671,7 @@ pub fn proxy_delete_property(
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "deleteProperty")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::DELETE_PROPERTY)? else {
             return object_delete(vm, host, data.target, atom);
         };
         vm.root_temp(trap);
@@ -754,7 +708,7 @@ pub fn proxy_get_prototype_of(
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "getPrototypeOf")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::GET_PROTOTYPE_OF)? else {
             return object_get_proto(vm, host, data.target);
         };
         vm.root_temp(trap);
@@ -788,7 +742,7 @@ pub fn proxy_set_prototype_of(
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "setPrototypeOf")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::SET_PROTOTYPE_OF)? else {
             return object_set_proto(vm, host, data.target, proto);
         };
         vm.root_temp(trap);
@@ -814,7 +768,7 @@ pub fn proxy_is_extensible(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: Object
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "isExtensible")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::IS_EXTENSIBLE)? else {
             return object_is_extensible(vm, host, data.target);
         };
         vm.root_temp(trap);
@@ -839,7 +793,7 @@ pub fn proxy_prevent_extensions(
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "preventExtensions")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::PREVENT_EXTENSIONS)? else {
             return object_prevent_extensions(vm, host, data.target);
         };
         vm.root_temp(trap);
@@ -864,7 +818,8 @@ pub fn proxy_get_own_property_descriptor(
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "getOwnPropertyDescriptor")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::GET_OWN_PROPERTY_DESCRIPTOR)?
+        else {
             return object_get_own_descriptor(vm, host, data.target, atom);
         };
         vm.root_temp(trap);
@@ -937,7 +892,7 @@ pub fn proxy_define_own_property(
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "defineProperty")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::DEFINE_PROPERTY)? else {
             return object_define_own(vm, host, data.target, atom, desc);
         };
         vm.root_temp(trap);
@@ -1001,7 +956,7 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, "ownKeys")? else {
+        let Some(trap) = get_trap(vm, host, data.handler, Atom::OWN_KEYS)? else {
             return object_own_keys(vm, host, data.target);
         };
         vm.root_temp(trap);

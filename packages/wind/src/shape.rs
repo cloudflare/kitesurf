@@ -12,7 +12,7 @@ use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::value::{ObjectId, ShapeId, SymbolId, Value};
+use crate::value::{ObjectId, ShapeId, SymbolId};
 
 mod dict;
 pub use dict::{DictEntry, DictObject};
@@ -50,10 +50,28 @@ impl ShapeId {
 pub const MAX_SHAPE_PROPS: u16 = 64;
 /// The same limit for names in the source, which are few. A computed key can take any number
 /// of values, and the shape made for each of them would never be freed.
-const MAX_NAMED_SHAPE_PROPS: u16 = 512;
+pub(crate) const MAX_NAMED_SHAPE_PROPS: u16 = 512;
 /// Number of properties from which a new computed key suggests a map. Sharing a shape is then
 /// unlikely, and named writes to a few properties still want one.
 const MAX_COMPUTED_SHAPE_PROPS: u16 = 16;
+/// How many computed keys may each lead from one shape to a new one. More of them are the keys
+/// of a map, even if it never holds many at once, and their shapes would pile up for ever.
+const MAX_COMPUTED_BRANCHES: u16 = 128;
+/// How many properties an object may have to get `atom` as a computed key and keep its shape.
+/// Programs make few symbols, so one says nothing about a map.
+fn computed_limit(atom: Atom) -> u16 {
+    if atom.is_symbol() {
+        MAX_SHAPE_PROPS
+    } else {
+        MAX_COMPUTED_SHAPE_PROPS
+    }
+}
+/// How many shapes `delete` may create. A page that deletes the same few names needs hardly any,
+/// and one that keeps finding new combinations gets dictionaries from then on.
+const MAX_SHAPES_FOR_DELETES: u16 = 512;
+/// How many properties `delete` moves up at most to close the gap. An object with more of them
+/// becomes a dictionary.
+const MAX_MOVED: usize = 16;
 /// Property count above which a shape lazily caches its lookup map.
 pub const MAX_FAST_LOOKUP_PROPS: u16 = 8;
 /// Property count above which a shape caches a flat lookup slice.
@@ -181,6 +199,7 @@ pub struct Shape {
     atom: Atom,
     slot: PropSlot,
     prop_count: u16,
+    computed_branches: u16,
     transitions: Transitions,
     lookup: Option<Box<ShapeLookup>>,
 }
@@ -195,6 +214,7 @@ impl Shape {
                 flags: PropertyFlags::NONE,
             },
             prop_count: 0,
+            computed_branches: 0,
             transitions: Transitions::None,
             lookup: None,
         }
@@ -235,6 +255,7 @@ pub struct ShapeTable {
     symbols: HashSet<SymbolId, FxBuildHasher>,
     proto_epochs: [u32; PROTO_EPOCH_BUCKETS],
     global_proto_epoch: u64,
+    shapes_for_deletes: u16,
 }
 
 /// The symbol a property is named by, if the collector could free it.
@@ -262,6 +283,7 @@ impl ShapeTable {
             symbols: HashSet::default(),
             proto_epochs: [0; PROTO_EPOCH_BUCKETS],
             global_proto_epoch: 0,
+            shapes_for_deletes: MAX_SHAPES_FOR_DELETES,
         }
     }
 
@@ -283,9 +305,9 @@ impl ShapeTable {
         self.shapes.len() <= ShapeId::FIRST_DYNAMIC as usize
     }
 
-    /// The symbols that name a property in any shape, as roots for the collector.
-    pub(crate) fn symbols(&self) -> impl Iterator<Item = Value> + '_ {
-        self.symbols.iter().copied().map(Value::from_symbol)
+    /// Whether `id` names a property in any shape, which makes it a root for the collector.
+    pub(crate) fn names_symbol(&self, id: SymbolId) -> bool {
+        self.symbols.contains(&id)
     }
 
     /// Visits every atom referenced by the shape tree.
@@ -416,8 +438,13 @@ impl ShapeTable {
 
     /// Lets `transition` add a name from the source to a shape that is past the usual limit.
     pub(crate) fn prepare_named(&mut self, parent: ShapeId, atom: Atom) {
+        self.prepare_with(parent, atom, PropertyFlags::DEFAULT);
+    }
+
+    /// The same for a name that gets other attributes.
+    /// Those of private members are not the usual ones.
+    pub(crate) fn prepare_with(&mut self, parent: ShapeId, atom: Atom, flags: PropertyFlags) {
         let count = self.shape(parent).map_or(0, |shape| shape.prop_count);
-        let flags = PropertyFlags::DEFAULT;
         if (MAX_SHAPE_PROPS..MAX_NAMED_SHAPE_PROPS).contains(&count)
             && self.lookup(parent, atom).is_none()
             && self.find_transition(parent, atom, flags).is_none()
@@ -430,11 +457,76 @@ impl ShapeTable {
     /// does when it is small, and when another object took the same way before.
     pub(crate) fn expects_computed(&self, shape: ShapeId, atom: Atom) -> bool {
         self.shape(shape)
-            .is_none_or(|data| data.prop_count < MAX_COMPUTED_SHAPE_PROPS)
+            .is_none_or(|data| data.prop_count < computed_limit(atom))
             || self.lookup(shape, atom).is_some()
             || self
                 .find_transition(shape, atom, PropertyFlags::DEFAULT)
                 .is_some()
+    }
+
+    /// Like `transition` for a computed key that `parent` does not have. It returns `DICT` for an
+    /// object that seems to be a map, so that not every key of it gets a shape.
+    pub(crate) fn transition_computed(&mut self, parent: ShapeId, atom: Atom) -> ShapeId {
+        let flags = PropertyFlags::DEFAULT;
+        if let Some(next) = self.find_transition(parent, atom, flags) {
+            return next;
+        }
+        if parent != ShapeId::EMPTY && !parent.is_dynamic() {
+            return ShapeId::DICT;
+        }
+        match self.shapes.get_mut(parent.0 as usize) {
+            Some(shape)
+                if shape.prop_count < computed_limit(atom)
+                    && shape.computed_branches < MAX_COMPUTED_BRANCHES =>
+            {
+                shape.computed_branches += 1;
+                let offset = shape.prop_count;
+                self.add_transition(parent, offset, atom, flags)
+            }
+            _ => ShapeId::DICT,
+        }
+    }
+
+    /// Returns the shape with all names of `shape` except `atom`, where the later ones have moved
+    /// up by one slot. Without one, or if it may not be created, the object needs a dictionary.
+    pub(crate) fn without(
+        &mut self,
+        shape: ShapeId,
+        atom: Atom,
+        may_create: bool,
+    ) -> Option<ShapeId> {
+        let mut later = SmallVec::<[(Atom, PropertyFlags); MAX_MOVED]>::new();
+        let mut cursor = shape;
+        let (parent, removed) = loop {
+            let data = self.shape(cursor)?;
+            let parent = data.parent?;
+            if data.atom == atom {
+                break (parent, data.slot.flags);
+            }
+            if later.len() == MAX_MOVED {
+                return None;
+            }
+            later.push((data.atom, data.slot.flags));
+            cursor = parent;
+        };
+        let mut next = parent;
+        for &(atom, flags) in later.iter().rev() {
+            next = match self.find_transition(next, atom, flags) {
+                Some(known) => known,
+                None if may_create && self.shapes_for_deletes > 0 => {
+                    self.shapes_for_deletes -= 1;
+                    self.transition(next, atom, flags)
+                }
+                None => return None,
+            };
+        }
+        if next == ShapeId::DICT {
+            return None;
+        }
+        if removed.invalidates_prototype_ic() {
+            self.bump_all_proto_epochs();
+        }
+        Some(next)
     }
 
     fn add_transition(
@@ -457,12 +549,15 @@ impl ShapeTable {
             atom,
             slot,
             prop_count,
+            computed_branches: 0,
             transitions: Transitions::None,
             lookup,
         });
         self.record_transition(parent, atom, flags, id);
         self.symbols.extend(collectable_symbol(atom));
-        if flags.invalidates_prototype_ic() {
+        // Nothing inherits a private member, so no cached read depends on one.
+        // Classes would otherwise empty all caches when their first instance appears.
+        if flags.invalidates_prototype_ic() && !crate::vm::is_private_atom(atom) {
             self.bump_all_proto_epochs();
         }
         id
@@ -715,6 +810,29 @@ mod tests {
     }
 
     #[test]
+    fn symbol_computed_keys_keep_shapes_past_the_string_limit() {
+        let mut table = ShapeTable::new();
+        let flags = PropertyFlags::DEFAULT;
+        let mut parent = ShapeId::EMPTY;
+        for index in 0..20u32 {
+            parent = table.transition(parent, atom(index), flags);
+        }
+        let symbol = Atom::from_symbol(SymbolId(100));
+        assert!(table.expects_computed(parent, symbol));
+        let with_symbol = table.transition_computed(parent, symbol);
+        assert!(with_symbol.is_dynamic());
+        let string = atom(100);
+        assert!(!table.expects_computed(parent, string));
+        assert_eq!(table.transition_computed(parent, string), ShapeId::DICT);
+        for index in 0..MAX_COMPUTED_BRANCHES - 1 {
+            let name = Atom::from_symbol(SymbolId(200 + u32::from(index)));
+            assert!(table.transition_computed(parent, name).is_dynamic());
+        }
+        let last = Atom::from_symbol(SymbolId(200 + u32::from(MAX_COMPUTED_BRANCHES - 1)));
+        assert_eq!(table.transition_computed(parent, last), ShapeId::DICT);
+    }
+
+    #[test]
     fn property_limit_falls_back_to_dict_and_reserved_shapes_stay_sentinel() {
         let mut table = ShapeTable::new();
         let flags = PropertyFlags::DEFAULT;
@@ -752,6 +870,13 @@ mod tests {
         assert_eq!(table.delete_property(ab, atom(1)), ShapeId::DICT);
         assert_eq!(table.delete_property(a, atom(1)), ShapeId::EMPTY);
         assert_eq!(table.delete_property(ab, atom(9)), ab);
+        assert_eq!(table.without(ab, atom(9), true), None);
+        assert_eq!(table.without(ab, atom(2), false), Some(a));
+        assert_eq!(table.without(ab, atom(1), false), None);
+        let b = table.without(ab, atom(1), true).expect("a new shape");
+        assert_eq!(table.without(ab, atom(1), false), Some(b));
+        assert_eq!(table.lookup(b, atom(2)).map(|slot| slot.offset), Some(0));
+        assert_eq!(table.lookup(b, atom(1)), None);
         assert_eq!(
             table.delete_property(ShapeId::EMPTY, atom(1)),
             ShapeId::DICT

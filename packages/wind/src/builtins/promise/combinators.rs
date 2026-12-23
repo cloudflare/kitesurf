@@ -234,20 +234,69 @@ pub(super) fn settle_element(
     count_down(vm, host, combinator)
 }
 
+/// Does for a promise of the engine what the element functions do for any other. Page code
+/// cannot tell the difference, because it never gets to see the functions.
+pub(super) fn finish_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    combinator: ObjectId,
+    index: u32,
+    outcome: Result<Value, Value>,
+) {
+    let Some(NativeSlots::Combinator { kind, target, .. }) = functions::slots(vm, combinator)
+    else {
+        return;
+    };
+    let result = match (kind, outcome) {
+        (CombinatorKind::All, Err(reason)) => protocol::reject_target(vm, host, target, reason),
+        (CombinatorKind::Any, Ok(value)) => protocol::resolve_target(vm, host, target, value),
+        (CombinatorKind::All, Ok(value)) | (CombinatorKind::Any, Err(value)) => {
+            settle_element(vm, host, combinator, index, ElementOutcome::Value, value)
+        }
+        (CombinatorKind::AllSettled, Ok(value)) => settle_element(
+            vm,
+            host,
+            combinator,
+            index,
+            ElementOutcome::Fulfilled,
+            value,
+        ),
+        (CombinatorKind::AllSettled, Err(reason)) => settle_element(
+            vm,
+            host,
+            combinator,
+            index,
+            ElementOutcome::Rejected,
+            reason,
+        ),
+    };
+    // A reaction without a target drops the error of its handler, and so does this one. The
+    // value behind the error would otherwise look like that of the next one.
+    if result.is_err() {
+        vm.clear_pending_thrown();
+    }
+}
+
+/// Adds a place for the result of the next element.
+/// From here on the combinator waits for one more.
+fn add_place(vm: &mut Vm, combinator: ObjectId) -> u32 {
+    let Some(NativeSlots::Combinator {
+        values, remaining, ..
+    }) = functions::slots(vm, combinator)
+    else {
+        return 0;
+    };
+    set_remaining(vm, combinator, remaining + 1);
+    append(vm, values, Value::EMPTY)
+}
+
 /// Adds a place for the next element and creates the two functions its promise gets.
 /// Both stay rooted in the frame of the caller.
 fn element_functions(vm: &mut Vm, combination: &Combination) -> (Value, Value) {
     let Some((combinator, kind)) = combination.record else {
         return (combination.resolve, combination.reject);
     };
-    let Some(NativeSlots::Combinator {
-        values, remaining, ..
-    }) = functions::slots(vm, combinator)
-    else {
-        return (combination.resolve, combination.reject);
-    };
-    set_remaining(vm, combinator, remaining + 1);
-    let index = append(vm, values, Value::EMPTY);
+    let index = add_place(vm, combinator);
     let mut element = |outcome| {
         let slots = NativeSlots::Element {
             combinator,
@@ -289,19 +338,25 @@ fn add_item(
             vm.call_value(resolve_method, ctor, &[item], host)?
         };
         vm.root_temp(promise);
-        let (on_fulfilled, on_rejected) = element_functions(vm, combination);
         if is_plain
             && let Some(id) = promise.as_object()
             && protocol::plain_then(vm, id).is_some()
         {
-            let reaction = Reaction::Handlers {
-                on_fulfilled,
-                on_rejected,
-                target: ReactionTarget::Nothing,
+            let reaction = match combination.record {
+                Some((combinator, _)) => Reaction::Element {
+                    combinator,
+                    index: add_place(vm, combinator),
+                },
+                None => Reaction::Handlers {
+                    on_fulfilled: combination.resolve.as_object(),
+                    on_rejected: combination.reject.as_object(),
+                    target: ReactionTarget::Nothing,
+                },
             };
             state::react_to(vm, host, id, reaction);
             return Ok(());
         }
+        let (on_fulfilled, on_rejected) = element_functions(vm, combination);
         protocol::invoke_then(vm, host, promise, &[on_fulfilled, on_rejected])?;
         Ok(())
     })
@@ -407,7 +462,7 @@ fn combine(
         vm.root_temp(items);
         let capability = protocol::new_capability(vm, host, ctor)?;
         let (resolve, reject) = protocol::capability_functions(vm, &capability);
-        let target = ReactionTarget::Functions { resolve, reject };
+        let target = ReactionTarget::functions(resolve, reject);
         let outcome = (|| -> Result<(), Value> {
             let resolve_method =
                 resolve_method(vm, host, ctor).map_err(|error| caught_value(vm, &error))?;

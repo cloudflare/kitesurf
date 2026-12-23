@@ -114,7 +114,8 @@ export function makeStyleDeclaration(
       return keys;
     },
     getOwnPropertyDescriptor(t, prop) {
-      if (ownsProp(t, prop) || !handler.getOwnPropertyDescriptor) {
+      // The members are on the prototype, so no CSS property has to be computed for them.
+      if (isMember(t, prop) || !handler.getOwnPropertyDescriptor) {
         return Reflect.getOwnPropertyDescriptor(t, prop);
       }
       return handler.getOwnPropertyDescriptor(t, prop);

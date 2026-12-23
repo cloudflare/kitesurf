@@ -21,6 +21,20 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
+        self.ctx_mut().locals.open_handlers += 1;
+        let result = self.compile_try_parts(block, handler, finalizer, span, ctx);
+        self.ctx_mut().locals.open_handlers -= 1;
+        result
+    }
+
+    fn compile_try_parts(
+        &mut self,
+        block: StmtId,
+        handler: Option<&CatchClause>,
+        finalizer: StmtId,
+        span: Span,
+        ctx: &mut Ctx,
+    ) -> Result<(), JsError> {
         let try_locals = self.ctx().locals_next;
         let try_wide = self.ctx().wide_locals_next;
         let capture_base = self.ctx().capture_events;

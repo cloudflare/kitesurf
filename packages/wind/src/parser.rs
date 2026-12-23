@@ -22,6 +22,8 @@ pub use import_scripts::import_scripts_literals;
 
 use crate::atom::{Atom, AtomTable};
 use crate::error::{JsError, Span};
+use crate::string::StringArena;
+use crate::value::StringId;
 use lazy_state::LazyRefs;
 use lexer::{Kw, Lexer, LexerState, Punct, Token, TokenKind};
 use rustc_hash::FxHashSet;
@@ -49,8 +51,17 @@ fn has_lone_surrogate(units: &[u16]) -> bool {
     false
 }
 
+/// Returns the parser input for a string, and whether it has placeholders for lone surrogates.
+/// Going through UTF-16 for all strings would take as long as reading the tokens.
+pub(crate) fn string_source(strings: &StringArena, id: StringId) -> (String, bool) {
+    match strings.latin1_to_utf8(id) {
+        Some(text) => (text, false),
+        None => parser_source(&strings.code_units(id)),
+    }
+}
+
 /// Converts UTF-16 source units into parser input, mapping lone surrogates only when present.
-pub(crate) fn parser_source(units: &[u16]) -> (String, bool) {
+fn parser_source(units: &[u16]) -> (String, bool) {
     if !has_lone_surrogate(units) {
         return (String::from_utf16_lossy(units), false);
     }
@@ -216,6 +227,9 @@ pub(crate) struct Parser<'a> {
     pub(crate) has_dynamic: bool,
     pub(crate) has_with: bool,
     pub(crate) has_private: bool,
+    /// Set by syntax that may be an error depending on what comes later or on what is around it:
+    /// private names, `{ a = 1 }` and `__proto__`. See `validate_program`.
+    pub(crate) check_expressions: bool,
 }
 
 /// Parses a script with the given initial strictness.
@@ -363,7 +377,7 @@ fn parse_function_body_inner(
         is_module: false,
         strict: parser.strict,
     };
-    pattern::validate_program(&program, parser.atoms, &[])?;
+    pattern::validate_program(&program, parser.atoms, &[], parser.check_expressions)?;
     Ok(program)
 }
 
@@ -429,11 +443,24 @@ impl<'a> Parser<'a> {
             has_dynamic: false,
             has_with: false,
             has_private: false,
+            check_expressions: false,
         })
     }
 
     fn parse_script_program(&mut self) -> PResult<Program> {
         let (stmts, _) = self.parse_statement_list(false)?;
+        let single_expr = match stmts.as_slice() {
+            [stmt] => match self.arena.stmt(*stmt).kind {
+                StmtKind::Expr { expr } => Some(expr),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(expr) = single_expr
+            && self.source.len() < crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE
+        {
+            self.mark_immediate_callee(expr);
+        }
         let body = self.arena.append_stmts(&stmts);
         let program = Program {
             arena: std::mem::take(&mut self.arena),
@@ -442,7 +469,8 @@ impl<'a> Parser<'a> {
             is_module: false,
             strict: self.strict,
         };
-        pattern::validate_program(&program, self.atoms, &self.eval_privates)?;
+        let (privates, check) = (&self.eval_privates, self.check_expressions);
+        pattern::validate_program(&program, self.atoms, privates, check)?;
         Ok(program)
     }
 
@@ -456,7 +484,7 @@ impl<'a> Parser<'a> {
             is_module: true,
             strict: true,
         };
-        pattern::validate_program(&program, self.atoms, &[])?;
+        pattern::validate_program(&program, self.atoms, &[], self.check_expressions)?;
         Ok(program)
     }
 
@@ -545,7 +573,7 @@ impl<'a> Parser<'a> {
         self.ctx.in_switch = 0;
     }
 
-    pub(crate) fn restore_scope(&mut self, saved: SavedContext) -> Vec<Atom> {
+    pub(crate) fn restore_scope(&mut self, saved: SavedContext) -> Range {
         // Direct eval in an arrow can name `arguments` and `new.target`, which resolve outside
         // the arrow; the enclosing function must store both so the arrow can capture them.
         let inner_mentions_arguments = self.mentions_arguments || self.has_direct_eval;

@@ -127,7 +127,7 @@ fn all_four_classes_allocate_fixed_stride_cells() {
 }
 
 #[test]
-fn freed_cells_are_reused_and_non_zeal_slots_are_not_live() {
+fn freed_cells_are_reused_and_not_live() {
     let mut heap = Heap::new();
     let id = {
         let mut scope = RootScope::new(&mut heap);
@@ -140,34 +140,23 @@ fn freed_cells_are_reused_and_non_zeal_slots_are_not_live() {
     };
     let live_before = heap.live_bytes();
     assert!(heap.is_live(id));
-    assert!(heap.release_object(id, false));
+    let mut hooks = crate::host::NoopHostHooks;
+    let stats = crate::gc::collect(&mut heap, &[], &mut hooks);
+    assert_eq!(stats.objects_freed, 1);
     assert!(!heap.is_live(id));
     assert_eq!(heap.kind_of(id), ObjectKind::Free);
     assert_eq!(heap.live_bytes(), live_before - 64);
     assert_eq!(heap.inline_cap(id), 4);
-    assert!(!heap.release_object(id, false));
+    if cfg!(feature = "gc_zeal") {
+        assert_eq!(heap.get_inline(id, 0), Some(Value::DEAD_POISON));
+    }
+    let stats = crate::gc::collect(&mut heap, &[], &mut hooks);
+    assert_eq!(stats.objects_freed, 0);
     let mut scope = RootScope::new(&mut heap);
     let raw = scope
         .heap_mut()
         .alloc_object(SlabClass::Class2, ObjHeader::new(ObjectKind::Ordinary));
     assert_eq!(raw, id);
-}
-
-#[test]
-fn gc_zeal_free_poisons_inline_slots() {
-    let mut heap = Heap::new();
-    let id = {
-        let mut scope = RootScope::new(&mut heap);
-        let raw = scope
-            .heap_mut()
-            .alloc_object(SlabClass::Class2, ObjHeader::new(ObjectKind::Ordinary));
-        let id = scope.root_obj(raw);
-        assert!(scope.heap_mut().set_inline(id, 0, Value::from_i32(5)));
-        id
-    };
-    assert!(heap.release_object(id, true));
-    assert_eq!(heap.get_inline(id, 0), Some(Value::DEAD_POISON));
-    assert_eq!(heap.kind_of(id), ObjectKind::Free);
 }
 
 #[test]
@@ -267,11 +256,8 @@ fn arena_symbols_bigints_and_helpers_roundtrip() {
     };
     let dict_id = heap.alloc_dict(dict);
     assert_eq!(heap.dicts.get_raw(dict_id.raw()).map(|d| d.len()), Some(1));
-    let overflow = heap.alloc_overflow(vec![Value::from_i32(1), Value::from_i32(2)]);
-    assert_eq!(
-        heap.overflows.get_raw(overflow.raw()).map(Vec::len),
-        Some(2)
-    );
+    let overflow = heap.alloc_overflow(&[Value::from_i32(1), Value::from_i32(2)]);
+    assert_eq!(overflow.room(), 4);
     let elements = heap.alloc_elements(ElementsKind::PackedI32(vec![3]));
     assert_eq!(
         heap.elements.get_elem(elements, 0),
@@ -337,7 +323,6 @@ fn buffer_accounting_stays_exact_through_random_mutations() {
     let buffer = heap
         .array_buffers
         .alloc_id(crate::heap::ArrayBufferData::default());
-    let overflow = heap.alloc_overflow(Vec::new());
     for step in 0..400 {
         match next() % 6 {
             0 => {
@@ -371,12 +356,11 @@ fn buffer_accounting_stays_exact_through_random_mutations() {
                 }
             }
             _ => {
-                if let Some(mut v) = heap.overflows.get_raw_mut(overflow.raw()) {
-                    v.resize(next() % 64, Value::UNDEFINED);
-                }
+                let count = next() % 64;
+                assert!(heap.reserve_outside(id, count).is_some());
             }
         }
-        assert!(heap.accounting_exact(), "step {step}");
+        assert_eq!(heap.miscounted(), [], "step {step}");
     }
 }
 
@@ -392,7 +376,7 @@ fn same_bytes_borrow_updates_values_and_keeps_accounting_exact() {
     if let Some(mut d) = heap.dicts.get_raw_mut_same_bytes(dict.raw()) {
         d.insert(atom, flags, Value::from_i32(2), Value::UNDEFINED);
     }
-    assert!(heap.accounting_exact());
+    assert_eq!(heap.miscounted(), []);
     assert_eq!(
         heap.dicts
             .get_raw(dict.raw())
@@ -422,26 +406,374 @@ fn element_buffers_count_toward_live_bytes_and_collect() {
     let with_elements = heap.live_bytes();
     assert!(with_elements >= 1000 * core::mem::size_of::<Value>());
     let stats = crate::gc::collect(&mut heap, &[Value::from_object(id)], &mut hooks);
-    assert!(heap.accounting_exact());
+    assert_eq!(heap.miscounted(), []);
     assert_eq!(stats.live_bytes, with_elements);
     let empty = crate::gc::collect(&mut heap, &[], &mut hooks);
     assert_eq!(empty.live_bytes, 0);
 }
 
 #[test]
-fn a_sweep_frees_what_is_not_kept_and_reuses_the_slots() {
+fn a_sweep_frees_what_was_not_reached_and_reuses_the_slots() {
     let mut arena: Arena<Vec<Value>> = Arena::new();
     let slots: Vec<u32> = (0..4)
         .map(|count| arena.alloc_raw(vec![Value::TRUE; count]))
         .collect();
     arena.free_raw(slots[1]);
+    arena.begin_collection(true, |_, _| {});
+    assert_eq!(arena.settle(slots[2]).map(Vec::len), Some(2));
+    assert_eq!(arena.settle(slots[2]), None);
+    assert_eq!(arena.settle(slots[1]), None);
     let mut freed = Vec::new();
-    let count = arena.sweep(|raw| raw == slots[2], |values| freed.push(values.len()));
-    assert_eq!((count, freed), (2, vec![0, 3]));
+    let count = arena.sweep(true, |values| freed.push(values.len()));
+    assert_eq!((count, freed), (2, vec![3, 0]));
     assert_eq!(arena.live_len(), 1);
     assert_eq!(arena.get_raw(slots[2]).map(Vec::len), Some(2));
     assert!(arena.accounting_exact());
-    assert_eq!(arena.alloc_raw(Vec::new()), slots[3]);
+    assert_eq!(arena.alloc_raw(Vec::new()), slots[0]);
+}
+
+#[test]
+fn an_arena_gives_back_the_slots_behind_the_last_live_one() {
+    let mut arena: Arena<Vec<Value>> = Arena::new();
+    let slots: Vec<u32> = (0..10_000).map(|_| arena.alloc_raw(Vec::new())).collect();
+    let peak = arena.capacity_bytes();
+    let kept = [slots[1], slots[4], slots[6]];
+    let collect = |arena: &mut Arena<Vec<Value>>| {
+        arena.begin_collection(true, |_, _| {});
+        assert!(kept.iter().all(|&slot| arena.settle(slot).is_some()));
+        arena.sweep(true, drop);
+        arena.trim(true);
+    };
+    collect(&mut arena);
+    assert!(arena.capacity_bytes() < 1000 && peak > 200_000, "{peak}");
+    assert_eq!((arena.live_len(), arena.slots_len()), (3, slots[6] + 1));
+    assert!(kept.iter().all(|&slot| arena.get_raw(slot).is_some()));
+    assert_eq!(arena.held_bytes(), 3 * size_of::<Option<Vec<Value>>>());
+    let young: Vec<u32> = (0..6).map(|_| arena.alloc_raw(Vec::new())).collect();
+    assert_eq!(young, [slots[0], slots[2], slots[3], slots[5], 8, 9]);
+    arena.begin_collection(false, |_, _| panic!("nothing was written to"));
+    assert!(arena.settle(young[5]).is_some() && arena.settle(kept[0]).is_none());
+    assert_eq!((arena.sweep(false, drop), arena.live_len()), (5, 4));
+    assert!(arena.accounting_exact());
+    // An arena of which more than a quarter is in use stays as it is.
+    // Making it smaller would only mean to let it grow again.
+    for _ in 0..10_000 {
+        arena.alloc_raw(Vec::new());
+    }
+    let len = arena.slots_len();
+    arena.trim(true);
+    assert_eq!(arena.slots_len(), len);
+}
+
+/// A page that does the same again needs the same room again. Giving it back in between would
+/// make every list grow anew, and each step of that leaves a hole in Wasm memory.
+#[test]
+fn room_that_was_in_use_since_the_last_full_collection_stays() {
+    let mut arena: Arena<Vec<Value>> = Arena::new();
+    let collect = |arena: &mut Arena<Vec<Value>>, full: bool| {
+        arena.begin_collection(full, |_, _| {});
+        arena.sweep(full, drop);
+        if full {
+            arena.trim(false);
+        }
+        arena.capacity_bytes()
+    };
+    let burst = |arena: &mut Arena<Vec<Value>>| {
+        for _ in 0..10_000 {
+            arena.alloc_raw(Vec::new());
+        }
+    };
+    burst(&mut arena);
+    let peak = collect(&mut arena, true);
+    assert!(peak > 200_000, "{peak}");
+    for young in 0..3 {
+        burst(&mut arena);
+        for _ in 0..young {
+            collect(&mut arena, false);
+        }
+        assert_eq!(collect(&mut arena, true), peak);
+    }
+    assert!(collect(&mut arena, true) < 1000);
+}
+
+#[test]
+fn a_heap_only_shrinks_at_once_when_the_embedder_asks() {
+    for asked in [false, true] {
+        let mut heap = Heap::new();
+        let hooks = &mut crate::host::NoopHostHooks;
+        for _ in 0..1500 {
+            let id = heap.alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary));
+            heap.roots.push(Value::from_object(id));
+        }
+        let peak = heap.capacity_bytes();
+        heap.roots.truncate(10);
+        if asked {
+            crate::gc::collect(&mut heap, &[], hooks);
+        } else {
+            crate::gc::collect_due(&mut heap, &[], hooks);
+            assert!(heap.capacity_bytes() >= peak, "{peak}");
+            crate::gc::collect_due(&mut heap, &[], hooks);
+        }
+        assert!(heap.capacity_bytes() * 3 < peak, "{asked} {peak}");
+        assert_eq!(heap.object_count(), 10);
+    }
+}
+
+#[test]
+fn a_heap_gives_back_the_pages_behind_the_last_live_object() {
+    let mut heap = Heap::new();
+    let hooks = &mut crate::host::NoopHostHooks;
+    let alloc = |heap: &mut Heap, count: i32| {
+        for index in 0..count {
+            let id = heap.alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary));
+            heap.roots.push(Value::from_object(id));
+            assert!(heap.set_inline(id, 0, Value::from_i32(index)));
+        }
+    };
+    let read = |heap: &Heap, at: usize| {
+        let id = heap.roots.values()[at].as_object().expect("object");
+        heap.get_inline(id, 0).and_then(Value::as_i32)
+    };
+    alloc(&mut heap, 1200);
+    let last = heap.roots.values()[1199].as_object().expect("object");
+    let peak = heap.capacity_bytes();
+    heap.roots.truncate(10);
+    crate::gc::collect(&mut heap, &[], hooks);
+    let trimmed = heap.capacity_bytes();
+    assert!(trimmed * 3 < peak, "{peak} then {trimmed}");
+    assert!(!heap.is_live(last));
+    assert_eq!(heap.kind_of(last), ObjectKind::Free);
+    assert_eq!((read(&heap, 0), read(&heap, 9)), (Some(0), Some(9)));
+    alloc(&mut heap, 1200);
+    assert_eq!((read(&heap, 9), read(&heap, 1209)), (Some(9), Some(1199)));
+    heap.roots.truncate(1000);
+    // The stress build has collected in between, so the dropped objects are old by now.
+    // A young collection would keep them.
+    let stats = if cfg!(feature = "gc_zeal") {
+        crate::gc::collect(&mut heap, &[], hooks)
+    } else {
+        crate::gc::collect_young(&mut heap, &[], hooks)
+    };
+    assert_eq!(stats.objects_live, 1000);
+    assert_eq!(read(&heap, 999), Some(989));
+    assert_eq!(heap.miscounted(), []);
+}
+
+#[test]
+fn a_young_sweep_only_looks_at_slots_that_were_handed_out() {
+    let mut arena: Arena<Vec<Value>> = Arena::new();
+    let slots: Vec<u32> = (0..6).map(|_| arena.alloc_raw(Vec::new())).collect();
+    arena.begin_collection(true, |_, _| {});
+    for &slot in &slots[..3] {
+        arena.settle(slot);
+    }
+    assert_eq!(arena.sweep(true, drop), 3);
+    assert_eq!(arena.candidates(false).count(), 0);
+    let young: Vec<u32> = (0..5).map(|_| arena.alloc_raw(vec![Value::TRUE])).collect();
+    assert_eq!(young, [slots[3], slots[4], slots[5], 7, 8]);
+    let mut candidates: Vec<u32> = arena.candidates(false).collect();
+    candidates.sort_unstable();
+    assert_eq!(candidates, young);
+    arena.begin_collection(false, |_, _| panic!("nothing was written to"));
+    assert_eq!(arena.settle(slots[0]), None);
+    assert!(arena.settle(young[1]).is_some() && arena.settle(young[4]).is_some());
+    assert_eq!(arena.sweep(false, drop), 3);
+    assert_eq!(arena.live_len(), 5);
+    assert!(arena.accounting_exact());
+    let reused: Vec<u32> = (0..4).map(|_| arena.alloc_raw(Vec::new())).collect();
+    assert_eq!(reused, [7, slots[3], slots[5], 9]);
+}
+
+#[test]
+fn an_arena_reports_the_parts_of_a_large_value_that_were_written_to() {
+    let mut arena: Arena<ElementsKind> = Arena::new();
+    let list = |len: usize| ElementsKind::PackedValues(vec![Value::NULL; len]);
+    let [large, small] = [2000, 100].map(|len| arena.alloc_raw(list(len)));
+    let numbers = arena.alloc_raw(ElementsKind::PackedI32(vec![0; 2000]));
+    let collect = |arena: &mut Arena<ElementsKind>| {
+        let (mut parts, mut whole) = (Vec::new(), Vec::new());
+        arena.revisit_parts(|_, range| parts.push(range.start));
+        arena.begin_collection(false, |raw, _| whole.push(raw));
+        for raw in [large, small, numbers] {
+            arena.settle(raw);
+        }
+        arena.sweep(false, drop);
+        (parts, whole)
+    };
+    collect(&mut arena);
+    assert_eq!(collect(&mut arena), (vec![], vec![]));
+    for at in [1999, 5, 2000, 6] {
+        assert!(arena.get_raw_mut_at(large, at).is_some());
+    }
+    assert!(arena.get_raw_mut_at(small, 5).is_some());
+    assert!(arena.get_raw_mut_at(numbers, 5).is_some());
+    assert_eq!(collect(&mut arena), (vec![0, 1920], vec![small, numbers]));
+    // A number needs no report, and one about the whole value makes those about parts pointless.
+    // The place of a value that was freed can belong to another one by now.
+    assert!(
+        arena
+            .get_raw_mut_storing_at(large, 5, Value::TRUE)
+            .is_some()
+    );
+    assert_eq!(collect(&mut arena), (vec![], vec![]));
+    assert!(arena.get_raw_mut_at(large, 5).is_some());
+    assert!(arena.get_raw_mut(large).is_some());
+    assert_eq!(collect(&mut arena), (vec![], vec![large]));
+    assert!(arena.get_raw_mut_at(large, 5).is_some());
+    arena.free_raw(large);
+    assert_eq!(arena.alloc_raw(list(2000)), large);
+    assert_eq!(collect(&mut arena), (vec![], vec![]));
+    for round in 0..3 {
+        for at in 0..2000 {
+            assert!(arena.get_raw_mut_at(large, at * 640 % 2000).is_some());
+        }
+        let (parts, whole) = collect(&mut arena);
+        assert_eq!((parts.len(), whole), (0, vec![large]), "{round}");
+    }
+}
+
+#[test]
+fn an_arena_reports_each_old_slot_that_was_written_to_once() {
+    let mut arena: Arena<Vec<Value>> = Arena::new();
+    let slots: Vec<u32> = (0..5).map(|_| arena.alloc_raw(vec![Value::NULL])).collect();
+    let revisited = |arena: &mut Arena<Vec<Value>>| {
+        let mut raws = Vec::new();
+        arena.begin_collection(false, |raw, _| raws.push(raw));
+        raws
+    };
+    arena.get_raw_mut(slots[0]).expect("young slot").clear();
+    assert!(revisited(&mut arena).is_empty());
+    for &slot in &slots {
+        arena.settle(slot);
+    }
+    let object = Value::from_object(ObjectId::from_raw(1024).expect("id"));
+    arena.get_raw_mut(slots[1]).expect("slot").push(Value::TRUE);
+    arena.get_raw_mut(slots[1]).expect("slot").push(Value::TRUE);
+    arena.get_raw_mut_same_bytes(slots[2]).expect("slot")[0] = Value::TRUE;
+    arena
+        .get_raw_mut_storing(slots[3], Value::TRUE)
+        .expect("slot")[0] = Value::TRUE;
+    arena.get_raw_mut_storing(slots[4], object).expect("slot")[0] = object;
+    assert_eq!(revisited(&mut arena), [slots[1], slots[2], slots[4]]);
+    assert!(revisited(&mut arena).is_empty());
+    arena.get_raw_mut(slots[1]).expect("slot").clear();
+    arena.free_raw(slots[1]);
+    assert!(revisited(&mut arena).is_empty());
+    arena.revise(slots[2], Vec::clear);
+    assert!(revisited(&mut arena).is_empty());
+}
+
+#[test]
+fn a_copied_arena_counts_its_own_buffers_and_knows_what_is_old() {
+    let mut arena: Arena<Vec<Value>> = Arena::new();
+    let mut roomy = Vec::with_capacity(64);
+    roomy.push(Value::NULL);
+    let old = arena.alloc_raw(roomy);
+    let written = arena.alloc_raw(vec![Value::NULL]);
+    arena.begin_collection(true, |_, _| {});
+    arena.settle(old);
+    arena.settle(written);
+    arena.sweep(true, drop);
+    arena.get_raw_mut(written).expect("slot")[0] = Value::TRUE;
+    let young = arena.alloc_raw(Vec::new());
+    let mut copy = arena.clone();
+    assert!(arena.accounting_exact() && copy.accounting_exact());
+    assert!(copy.buffer_bytes() < arena.buffer_bytes());
+    let mut revisited = Vec::new();
+    copy.begin_collection(false, |raw, _| revisited.push(raw));
+    assert_eq!(revisited, [written]);
+    assert_eq!(copy.settle(old), None);
+    assert_eq!(copy.sweep(false, drop), 1);
+    assert!(copy.get_raw(young).is_none() && copy.get_raw(old).is_some());
+    copy.free_raw(old);
+    copy.free_raw(written);
+    assert_eq!((copy.buffer_bytes(), copy.live_len()), (0, 0));
+}
+
+/// Cells and the buffers of their properties are in pages of the same size. How much the memory
+/// for all of them grows at once makes no difference.
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn every_new_page_asks_the_next_call_to_look_at_the_heap() {
+    let mut heap = Heap::new();
+    let mut looks = |cells: bool, bytes: usize, size: usize| {
+        let mut count = 0;
+        for _ in 0..(4 << 20) / bytes {
+            heap.strings.call_limit = 1;
+            if cells {
+                heap.alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+            } else {
+                heap.alloc_overflow(&vec![Value::NULL; size]);
+            }
+            count += usize::from(heap.call_limit() == 0);
+        }
+        count
+    };
+    assert_eq!(looks(true, 32, 0), 256);
+    assert_eq!(looks(false, 4096, 512), 256);
+}
+
+#[test]
+fn growing_a_heap_copies_little_of_it_and_never_adds_much_at_once() {
+    const MB: usize = 1024 * 1024 / GRANULE_BYTES;
+    let page = PAGE_GRANULES as usize;
+    // Megabytes of cells, how often they moved on the way there and how many were copied.
+    // The last one took 31 moves and 602 MiB when a large heap grew in steps of 2 MiB.
+    for (goal, moves, copied) in [(2, 7, 2), (16, 10, 16), (48, 12, 64), (49, 13, 112)] {
+        let (mut len, mut times, mut sum) = (page, 0, 0);
+        while len < goal * MB {
+            let added = growth(len, page);
+            assert!(added >= page && added <= 16 * MB, "{len}");
+            times += 1;
+            sum += len;
+            len += added;
+        }
+        assert_eq!((times, sum.div_ceil(MB)), (moves, copied), "{goal}");
+    }
+    assert_eq!(growth(0, page), page);
+}
+
+#[test]
+fn numbers_in_an_old_array_do_not_concern_the_collector() {
+    let mut arena = ElementsArena::new();
+    let ints = arena.alloc(ElementsKind::PackedI32(vec![1, 2]));
+    let floats = arena.alloc(ElementsKind::PackedF64(vec![0.5]));
+    let mixed = arena.alloc(ElementsKind::PackedValues(vec![Value::NULL, Value::EMPTY]));
+    let sparse = arena.alloc(ElementsKind::Sparse(SparseElements::with_len(4)));
+    let all = [ints, floats, mixed, sparse];
+    arena.slots.begin_collection(true, |_, _| {});
+    for id in all {
+        arena.slots.settle(id.raw());
+    }
+    let one = Value::from_i32(1);
+    let text = Value::from_string(StringId(200));
+    assert_eq!(arena.overwrite(ints, 1, one), Some(()));
+    assert_eq!(arena.overwrite(ints, 1, text), None);
+    assert_eq!(arena.overwrite(ints, 2, one), None);
+    assert_eq!(arena.overwrite(floats, 0, one), Some(()));
+    assert_eq!(arena.overwrite(mixed, 0, one), Some(()));
+    assert_eq!(arena.overwrite(mixed, 1, one), None);
+    assert_eq!(arena.overwrite(sparse, 0, one), None);
+    assert!(all.iter().all(|id| arena.slots.is_clean(id.raw())));
+    assert_eq!(arena.overwrite(mixed, 0, text), Some(()));
+    assert!(!arena.slots.is_clean(mixed.raw()));
+    assert_eq!(arena.get_elem(floats, 0), Some(Value::from_f64(1.0)));
+}
+
+#[test]
+fn a_copy_counts_the_room_that_its_own_buffers_have() {
+    let mut arena: Arena<Vec<Value>> = Arena::new();
+    let mut roomy = Vec::with_capacity(64);
+    roomy.push(Value::TRUE);
+    let slot = arena.alloc_raw(roomy);
+    let mut copy = arena.clone();
+    assert!(arena.accounting_exact() && copy.accounting_exact());
+    copy.free_raw(slot);
+    assert_eq!(copy.buffer_bytes(), 0);
+    let built = crate::Realm::new_unshared().expect("built realm");
+    assert_eq!(built.vm.heap.miscounted(), []);
+    let copied = crate::Realm::new().expect("copied realm");
+    assert_eq!(copied.vm.heap.miscounted(), []);
 }
 
 #[test]
@@ -463,5 +795,5 @@ fn closures_reuse_the_lists_of_dead_ones() {
     let reused = heap.spare_lists.take(3);
     assert!(reused.is_empty());
     assert_eq!(reused.as_ptr(), list);
-    assert!(heap.accounting_exact());
+    assert_eq!(heap.miscounted(), []);
 }

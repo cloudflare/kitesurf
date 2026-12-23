@@ -67,3 +67,18 @@ test("a Proxy around a function stays callable on the window", async ({ page }) 
     "function,opened,opened,opened,5,object,a,b|c|d",
   );
 }, 60_000);
+
+test("V8 receives its own constructors for those of Wind", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><script>
+      const own = { Object, Array, Error, TypeError, URIError };
+      window.isOwn = (name, value) => own[name] === value;
+    </script>`,
+  );
+  const results = await page.evaluate(`[
+    isOwn("Object", Object), isOwn("Array", Array), isOwn("Error", Error),
+    isOwn("TypeError", TypeError), isOwn("URIError", URIError), isOwn("Array", Object),
+  ]`);
+  expect(results).toEqual([true, true, true, true, true, false]);
+}, 60_000);

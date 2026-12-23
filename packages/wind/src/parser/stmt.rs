@@ -17,6 +17,10 @@ use crate::atom::Atom;
 use crate::parser::PError as JsError;
 use crate::error::Span;
 
+/// The start, test and body of each `if` in a row of `else if`. Nearly all have only one, and
+/// a vector would allocate for it.
+type IfChain = SmallVec<[(u32, ExprId, StmtId); 1]>;
+
 /// Statement position context for declaration restrictions.
 #[derive(Clone, Copy)]
 struct StmtPos {
@@ -261,6 +265,12 @@ impl Parser<'_> {
                 return self.parse_var_statement(VarKind::Let);
             }
         }
+        // Reading the second token twice is slow, and most statements have one of these next.
+        // It rules out a label and an async function.
+        let after = self.lexer.bytes.get(self.lexer.pos as usize);
+        if matches!(after, Some(b'.' | b'(' | b'=' | b'[' | b',' | b';' | b'+')) {
+            return self.parse_expression_statement();
+        }
         let next = self.peek()?;
         if matches!(next.kind, TokenKind::Keyword(Kw::Function))
             && !next.line_terminator_before
@@ -313,7 +323,7 @@ impl Parser<'_> {
 
     fn parse_if_statement(&mut self) -> Result<StmtId, JsError> {
         let mut start = self.expect_kw(Kw::If)?.start;
-        let mut chain: Vec<(u32, ExprId, StmtId)> = Vec::new();
+        let mut chain: IfChain = SmallVec::new();
         loop {
             self.expect_punct(Punct::LParen)?;
             let test = self.parse_expression()?;
@@ -333,7 +343,7 @@ impl Parser<'_> {
         }
     }
 
-    fn build_if_chain(&mut self, chain: Vec<(u32, ExprId, StmtId)>, alternate: StmtId) -> StmtId {
+    fn build_if_chain(&mut self, chain: IfChain, alternate: StmtId) -> StmtId {
         let mut acc = alternate;
         for (start, test, consequent) in chain.into_iter().rev() {
             let end = if acc.is_none() {

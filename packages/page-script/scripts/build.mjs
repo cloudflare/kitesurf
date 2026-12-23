@@ -8,6 +8,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { esbuildTwinGuard } from "../../../scripts/declaration-twin-guard.mjs";
+import { dropRedundantNames, minifyBundle } from "../../dom-shim/scripts/minify.mjs";
 import { CAPTURED_BUILTINS } from "../../../scripts/captured-builtins.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -187,8 +188,7 @@ async function run() {
       "./__ks_user_classic_async.js",
       "./__ks_wasm_registry.js",
     ],
-    banner: { js: CAPTURED_BUILTINS + memprofBanner() },
-    minify: true,
+    banner: { js: memprofBanner() },
     keepNames: true,
     sourcemap: false,
     logLevel: "warning",
@@ -201,7 +201,9 @@ async function run() {
     throw new Error(`esbuild reported ${result.errors.length} error(s); aborting`);
   }
 
-  const bundled = await readFile(BUNDLE_OUT, "utf8");
+  const bundled =
+    CAPTURED_BUILTINS + minifyBundle(dropRedundantNames(await readFile(BUNDLE_OUT, "utf8")));
+  await writeFile(BUNDLE_OUT, bundled);
 
   // Publish the shared singleton separately for PageScript and the DOM shim.
   const internalStateResult = await build({

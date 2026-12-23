@@ -5,137 +5,112 @@
 //! Slim 40-arm `u32` register bytecode interpreter.
 
 use crate::compiler::bytecode::{
-    BINARY_CONST_LEFT, BinaryConstOp, CompareTest, ExtOp, IcKind, JUMP_WHEN_TRUE, Opcode, PrimKind,
-    decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
+    BINARY_CONST_LEFT, BinaryConstOp, CompareTest, ExtOp, JUMP_WHEN_TRUE, NO_RECEIVER, Opcode,
+    PrimKind, RETURN_UNDEFINED, decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op,
+    decode_sbx, decode_sjx, number,
 };
+use crate::compiler::case_table::case_hash;
 use crate::host::HostHooks;
-use crate::value::{ChunkId, ObjectId, Value};
+use crate::value::{ObjectId, Value};
 
 use super::dispatch_cold::{
-    BackwardOutcome, CompareVerdict, Pin, backward_slow, binary_const_slow, compare_fast,
-    compare_op, compare_verdict, ext_ordered_opcode, ext_strict_not_eq, fast_add,
-    fast_binary_const, fast_bit_imm, fast_bit_op, fast_get_elem, fast_mul, fast_mul_imm,
-    fast_read_upval, fast_return, fast_set_elem, fast_sub, fast_write_upval, mod_op,
-    own_inline_get, strict_eq_fast,
+    BackEdges, BackwardOutcome, CompareVerdict, Pin, Resume, backward_slow, compare_fast,
+    ext_ordered_opcode, ext_strict_not_eq, fast_add, fast_binary_const, fast_bit_imm, fast_bit_op,
+    fast_get_elem, fast_mul, fast_mul_imm, fast_read_upval, fast_set_elem, fast_sub,
+    fast_write_upval, mod_numbers, strict_eq_fast,
 };
-use super::compare_jumps::{compare_slow, compare_values, is_prim};
+use super::call::fast_return;
+use super::compare_jumps::{
+    compare_slow, compare_values, equals_constant, find_clause, is_prim, load_prims, second_word,
+    word_after,
+};
 use super::fast_ops::loose_eq_fast;
-use super::ic::{fast_get_other, fast_set_prop};
-use super::{CallOutcome, OpResult, ReturnOutcome, RunStep, Vm};
+use super::ic::{fast_get_other, fast_set_prop, is_own, view_own};
+use super::indexed_ops::{
+    Ran, add_wrap_rest, fast_add_wrap, fast_get_at, fast_set_at, get_at_rest, set_at_rest,
+};
+use super::packed::{self, Packed};
+use super::{ReturnOutcome, RunStep, Vm};
 
-macro_rules! reload_top {
-    ($vm:expr, $pin:expr, $pc:expr, $chunk:expr, $base:expr) => {
-        if !$pin.reload_after_exception($vm, &mut $chunk, &mut $pc, &mut $base) {
-            return RunStep::Return(Value::UNDEFINED);
+/// Ends the loop. If something was thrown, the VM holds it, and otherwise the code is damaged.
+const ENDED: Option<RunStep> = Some(RunStep::Return(Value::UNDEFINED));
+
+/// Runs a helper and follows the registers if it moved them. That is rare, and comparing two
+/// addresses takes half as many loads as finding the registers through the frame every time.
+macro_rules! with_registers {
+    ($vm:expr, $pin:expr, $result:expr) => {{
+        let before = $vm.regs.as_ptr();
+        let result = $result;
+        if $vm.regs.as_ptr() != before {
+            $pin.regs = Pin::registers($vm);
         }
-    };
+        result
+    }};
 }
 
 macro_rules! apply_op_result {
-    ($vm:expr, $pin:expr, $result:expr, $pc:expr, $chunk:expr, $base:expr, $dest:expr) => {
-        match $result {
-            OpResult::Value(value) => {
-                $pin.reload_regs($vm);
-                $pin.reload_cells($vm);
-                let index = $base + usize::from($dest);
-                if index < $vm.regs.len() {
-                    $pin.set_reg(index, value);
-                }
-            }
-            OpResult::Caught => reload_top!($vm, $pin, $pc, $chunk, $base),
-            OpResult::Unhandled => return RunStep::Return(Value::UNDEFINED),
+    ($vm:expr, $pin:expr, $result:expr, $dest:expr) => {{
+        let packed: Packed = with_registers!($vm, $pin, $result);
+        if packed.is_value() {
+            $pin.set_reg(usize::from($dest), packed.value());
+        } else {
+            return if packed.is_caught() { None } else { ENDED };
         }
-    };
+    }};
 }
 
 macro_rules! apply_void_result {
-    ($vm:expr, $pin:expr, $result:expr, $pc:expr, $chunk:expr, $base:expr) => {
-        match $result {
-            OpResult::Value(_) => {
-                $pin.reload_regs($vm);
-                $pin.reload_cells($vm);
-            }
-            OpResult::Caught => reload_top!($vm, $pin, $pc, $chunk, $base),
-            OpResult::Unhandled => return RunStep::Return(Value::UNDEFINED),
+    ($vm:expr, $pin:expr, $result:expr) => {{
+        let packed: Packed = with_registers!($vm, $pin, $result);
+        if !packed.is_value() {
+            return if packed.is_caught() { None } else { ENDED };
         }
-    };
+    }};
 }
 
-macro_rules! apply_call_result {
-    ($vm:expr, $pin:expr, $result:expr, $pc:expr, $chunk:expr, $base:expr, $dest:expr) => {
-        match $result {
-            CallOutcome::Pushed => {
-                if !$pin.reload_chunk_into($vm, &mut $chunk, &mut $pc, &mut $base) {
-                    exception::fetch_error($vm, $chunk, $pc);
-                    return RunStep::Return(Value::UNDEFINED);
-                }
-            }
-            CallOutcome::Value(value) => {
-                $pin.reload_regs($vm);
-                $pin.reload_cells($vm);
-                let index = $base + usize::from($dest);
-                if index < $vm.regs.len() {
-                    $pin.set_reg(index, value);
-                }
-            }
-            CallOutcome::Caught => reload_top!($vm, $pin, $pc, $chunk, $base),
-            CallOutcome::Unhandled => return RunStep::Return(Value::UNDEFINED),
+/// For helpers that have stored their result themselves, so that how they ended is all that they
+/// have to tell.
+macro_rules! apply_ran {
+    ($vm:expr, $pin:expr, $ran:expr) => {
+        match with_registers!($vm, $pin, $ran) {
+            Ran::Done => {}
+            Ran::Caught => return None,
+            Ran::Unhandled => return ENDED,
         }
     };
 }
 
 macro_rules! backward_jump {
-    ($vm:expr, $host:expr, $pin:expr, $ipc:expr, $target:expr, $pc:expr, $chunk:expr, $base:expr,
-     $back_edges:expr, $threshold:expr) => {{
+    ($vm:expr, $host:expr, $pin:expr, $ipc:expr, $target:expr, $pc:expr, $rounds:expr,
+     $back_edges:expr) => {{
         let target = $target;
-        if $vm.fuel != u64::MAX
-            || ($back_edges & 3 == 0 && $vm.heap.live_bytes() >= $vm.heap.gc_threshold())
-            || $back_edges.wrapping_add(1) >= $threshold
-        {
-            match backward_slow(
-                $vm,
-                $host,
-                $ipc,
-                target,
-                &mut $pc,
-                &mut $back_edges,
-                $threshold,
-            ) {
-                BackwardOutcome::Continue => {
-                    $pin.reload_cells($vm);
-                }
-                BackwardOutcome::Caught => {
-                    reload_top!($vm, $pin, $pc, $chunk, $base);
-                    continue;
-                }
-                BackwardOutcome::Yield => return RunStep::TierUpYield,
-                BackwardOutcome::Return => return RunStep::Return(Value::UNDEFINED),
-            }
-        } else {
-            $back_edges = $back_edges.wrapping_add(1);
+        *$rounds = $rounds.wrapping_sub(1);
+        // Pages always run with a step budget, so this must not leave the loop to count it. The
+        // rest, which includes adding up the size of the heap, can wait for a few rounds.
+        if *$rounds != 0 && $vm.fuel > 1 {
+            $vm.fuel -= u64::from($vm.fuel != u64::MAX);
             $pc = target;
+        } else {
+            let (ipc, to) = ($pin.index($ipc), $pin.index(target));
+            let outcome = backward_slow($vm, $host, ipc, to, *$rounds, $back_edges);
+            *$rounds = $back_edges.left;
+            match outcome {
+                BackwardOutcome::Continue => $pc = target,
+                BackwardOutcome::Caught => return None,
+                BackwardOutcome::Yield => return Some(RunStep::TierUpYield),
+                BackwardOutcome::Return => return ENDED,
+            }
         }
     }};
 }
 
 macro_rules! jump_delta {
-    ($vm:expr, $host:expr, $pin:expr, $ipc:expr, $delta:expr, $pc:expr, $chunk:expr, $base:expr,
-     $back_edges:expr, $threshold:expr) => {{
-        let delta = $delta;
-        let target = ($pc as i32).wrapping_add(delta) as u32;
+    ($vm:expr, $host:expr, $pin:expr, $ipc:expr, $delta:expr, $pc:expr, $rounds:expr,
+     $back_edges:expr) => {{
+        let delta: i32 = $delta;
+        let target = $pc.wrapping_offset(delta as isize);
         if delta < 0 {
-            backward_jump!(
-                $vm,
-                $host,
-                $pin,
-                $ipc,
-                target,
-                $pc,
-                $chunk,
-                $base,
-                $back_edges,
-                $threshold
-            );
+            backward_jump!($vm, $host, $pin, $ipc, target, $pc, $rounds, $back_edges);
         } else {
             $pc = target;
         }
@@ -143,58 +118,61 @@ macro_rules! jump_delta {
 }
 
 use super::cold_ops;
-use super::exception;
-
-impl Pin {
-    #[inline(always)]
-    fn reload_chunk_into(
-        &mut self,
-        vm: &mut Vm,
-        chunk: &mut ChunkId,
-        pc: &mut u32,
-        base: &mut usize,
-    ) -> bool {
-        let Some(frame) = vm.frames.last().copied() else {
-            return false;
-        };
-        *pc = frame.pc;
-        *chunk = frame.chunk;
-        *base = frame.reg_base as usize;
-        let ok = self.reload_chunk(vm, frame.chunk);
-        self.reload_regs(vm);
-        self.reload_cells(vm);
-        self.reload_closure(vm, frame.closure);
-        ok
-    }
-}
 
 macro_rules! bit_arm {
-    ($op:ident, $vm:expr, $host:expr, $pin:expr, $word:expr, $reg_base:expr, $ipc:expr,
-     $pc:expr, $chunk:expr) => {{
+    ($op:ident, $vm:expr, $host:expr, $pin:expr, $word:expr, $ipc:expr, $pc:expr) => {{
         let a = decode_a($word);
-        let left = $pin.reg($reg_base + usize::from(decode_b($word)));
-        let right = $pin.reg($reg_base + usize::from(decode_c($word)));
+        let left = $pin.reg(usize::from(decode_b($word)));
+        let right = $pin.reg(usize::from(decode_c($word)));
         if let Some(value) = fast_bit_op(Opcode::$op, left, right) {
-            $pin.set_reg($reg_base + usize::from(a), value);
+            $pin.set_reg(usize::from(a), value);
         } else {
-            let result = super::ops::bitwise_slow($vm, $host, Opcode::$op, left, right, $ipc);
-            apply_op_result!($vm, $pin, result, $pc, $chunk, $reg_base, a);
+            let ipc = $pin.index($ipc);
+            apply_op_result!(
+                $vm,
+                $pin,
+                packed::bitwise_slow($vm, $host, Opcode::$op, left, right, ipc),
+                a
+            );
         }
     }};
 }
 
 macro_rules! bit_imm {
-    ($op:ident, $vm:expr, $h:expr, $pin:expr, $word:expr, $reg_base:expr, $ipc:expr,
-     $pc:expr, $chunk:expr) => {{
+    ($op:ident, $vm:expr, $host:expr, $pin:expr, $word:expr, $ipc:expr, $pc:expr) => {{
         let a = decode_a($word);
-        let left = $pin.reg($reg_base + usize::from(decode_b($word)));
+        let left = $pin.reg(usize::from(decode_b($word)));
         let imm = i32::from(decode_c($word));
         if let Some(value) = fast_bit_imm(Opcode::$op, left, imm) {
-            $pin.set_reg($reg_base + usize::from(a), value);
+            $pin.set_reg(usize::from(a), value);
         } else {
-            let imm_val = Value::from_i32(imm);
-            let result = super::ops::bitwise_slow($vm, $h, Opcode::$op, left, imm_val, $ipc);
-            apply_op_result!($vm, $pin, result, $pc, $chunk, $reg_base, a);
+            let ipc = $pin.index($ipc);
+            let right = Value::from_i32(imm);
+            apply_op_result!(
+                $vm,
+                $pin,
+                packed::bitwise_slow($vm, $host, Opcode::$op, left, right, ipc),
+                a
+            );
+        }
+    }};
+}
+
+macro_rules! ordered_arm {
+    ($op:ident, $vm:expr, $host:expr, $pin:expr, $word:expr, $ipc:expr, $pc:expr) => {{
+        let a = decode_a($word);
+        let left = $pin.reg(usize::from(decode_b($word)));
+        let right = $pin.reg(usize::from(decode_c($word)));
+        if let Some(result) = compare_fast(Opcode::$op, left, right) {
+            $pin.set_reg(usize::from(a), bool_value(result));
+        } else {
+            let ipc = $pin.index($ipc);
+            apply_op_result!(
+                $vm,
+                $pin,
+                packed::cold_compare($vm, $host, Opcode::$op, left, right, ipc),
+                a
+            );
         }
     }};
 }
@@ -213,131 +191,173 @@ impl Vm {
     /// Runs bytecode from the top frame until return, exception, or tier-up.
     #[inline(never)]
     pub(crate) fn run_u32(&mut self, host: &mut dyn HostHooks<Vm>) -> RunStep {
-        if self.frames.is_empty() {
-            return RunStep::Return(Value::UNDEFINED);
+        let mut back_edges = BackEdges::new(self.tier_up.threshold);
+        let mut rounds = back_edges.left;
+        loop {
+            if let Some(step) = self.run_frames(host, &mut rounds, &mut back_edges) {
+                return step;
+            }
         }
-        let top = self.frames[self.frames.len() - 1];
-        let mut chunk_id = top.chunk;
-        let mut reg_base = top.reg_base as usize;
-        let mut pc = top.pc;
-        let tier_threshold = self.tier_up.threshold;
-        let mut back_edges: u32 = 0;
-        let Some(mut pin) = Pin::new(self, chunk_id) else {
-            exception::fetch_error(self, chunk_id, pc);
-            return RunStep::Return(Value::UNDEFINED);
+    }
+
+    /// The loop itself, which follows plain calls and returns on its own. `None` means that some
+    /// helper has changed the frames, and that the loop has to start over in the top one.
+    #[inline(always)]
+    fn run_frames(
+        &mut self,
+        host: &mut dyn HostHooks<Vm>,
+        rounds: &mut u32,
+        back_edges: &mut BackEdges,
+    ) -> Option<RunStep> {
+        // These are all that the loop keeps from one instruction to the next. They have to stay in
+        // Wasm locals, so nothing that is not certainly inlined may get the address of one.
+        let Some(Resume { mut pin, mut pc }) = Resume::top(self) else {
+            return ENDED;
         };
 
         loop {
             let ipc = pc;
             // SAFETY: verify_chunk bounds every jump target and instruction
-            // stream inside code, reload_chunk checks a terminal Return, and
+            // stream inside code, Entry::of checks a terminal Return, and
             // the active frame pins the chunk so code stays resident.
-            let word = unsafe { *pin.code.add(ipc as usize) };
-            pc = ipc + 1;
-            let op = decode_op(word);
-            match op {
-                Opcode::Mov => {
-                    let a = decode_a(word);
-                    let source = usize::from(decode_bx(word));
-                    let value = pin.reg(reg_base + source);
-                    pin.set_reg(reg_base + usize::from(a), value);
+            let word = unsafe { *ipc };
+            pc = ipc.wrapping_add(1);
+            match word as u8 {
+                number::Mov => {
+                    // Moves often come in rows, so the next one runs without a new dispatch.
+                    let mut word = word;
+                    loop {
+                        let value = pin.reg(usize::from(decode_bx(word)));
+                        pin.set_reg(usize::from(decode_a(word)), value);
+                        // SAFETY: a move is never the last instruction, so `pc` is inside code.
+                        word = unsafe { *pc };
+                        if word as u8 != number::Mov {
+                            break;
+                        }
+                        pc = pc.wrapping_add(1);
+                    }
                 }
-                Opcode::LoadConst => {
+                number::LoadConst => {
                     let a = decode_a(word);
-                    let value = pin.const_at(decode_bx(word));
-                    pin.set_reg(reg_base + usize::from(a), value);
+                    let value = pin.const_at(usize::from(decode_bx(word)));
+                    pin.set_reg(usize::from(a), value);
                 }
-                Opcode::LoadSmi => {
+                number::LoadSmi => {
                     let a = decode_a(word);
                     let value = Value::from_i32(i32::from(decode_bx(word) as i16));
-                    pin.set_reg(reg_base + usize::from(a), value);
+                    pin.set_reg(usize::from(a), value);
                 }
-                Opcode::LoadPrim => {
+                number::LoadPrim => {
                     let a = decode_a(word);
                     let value = match decode_bx(word) {
                         1 => Value::NULL,
-                        5 => pin.reg(reg_base),
+                        5 => pin.reg(0),
                         2 => Value::FALSE,
                         3 => Value::TRUE,
                         4 => Value::EMPTY,
                         _ => Value::UNDEFINED,
                     };
-                    pin.set_reg(reg_base + usize::from(a), value);
+                    pin.set_reg(usize::from(a), value);
                 }
-                Opcode::BitAnd => {
-                    bit_arm!(BitAnd, self, host, pin, word, reg_base, ipc, pc, chunk_id);
+                number::BitAnd => {
+                    bit_arm!(BitAnd, self, host, pin, word, ipc, pc);
                 }
-                Opcode::BitOr => {
-                    bit_arm!(BitOr, self, host, pin, word, reg_base, ipc, pc, chunk_id);
+                number::BitOr => {
+                    bit_arm!(BitOr, self, host, pin, word, ipc, pc);
                 }
-                Opcode::BitXor => {
-                    bit_arm!(BitXor, self, host, pin, word, reg_base, ipc, pc, chunk_id);
+                number::BitXor => {
+                    bit_arm!(BitXor, self, host, pin, word, ipc, pc);
                 }
-                Opcode::Shl => {
-                    bit_arm!(Shl, self, host, pin, word, reg_base, ipc, pc, chunk_id);
+                number::Shl => {
+                    bit_arm!(Shl, self, host, pin, word, ipc, pc);
                 }
-                Opcode::Shr => {
-                    bit_arm!(Shr, self, host, pin, word, reg_base, ipc, pc, chunk_id);
+                number::Shr => {
+                    bit_arm!(Shr, self, host, pin, word, ipc, pc);
                 }
-                Opcode::Ushr => {
-                    bit_arm!(Ushr, self, host, pin, word, reg_base, ipc, pc, chunk_id);
+                number::Ushr => {
+                    bit_arm!(Ushr, self, host, pin, word, ipc, pc);
                 }
-                Opcode::Add => {
+                number::Add => {
                     let a = decode_a(word);
-                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
+                    let left = pin.reg(usize::from(decode_b(word)));
+                    let right = pin.reg(usize::from(decode_c(word)));
                     if let Some(value) = fast_add(left, right) {
-                        pin.set_reg(reg_base + usize::from(a), value);
+                        pin.set_reg(usize::from(a), value);
                     } else {
-                        let result = super::ops::add_slow(self, host, left, right, ipc);
-                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                        apply_op_result!(
+                            self,
+                            pin,
+                            packed::add_slow(self, host, left, right, pin.index(ipc)),
+                            a
+                        );
                     }
                 }
-                Opcode::Sub => {
+                number::Sub => {
                     let a = decode_a(word);
-                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
+                    let left = pin.reg(usize::from(decode_b(word)));
+                    let right = pin.reg(usize::from(decode_c(word)));
                     if let Some(value) = fast_sub(left, right) {
-                        pin.set_reg(reg_base + usize::from(a), value);
+                        pin.set_reg(usize::from(a), value);
                     } else {
-                        let result = super::ops::sub_slow(self, host, left, right, ipc);
-                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                        apply_op_result!(
+                            self,
+                            pin,
+                            packed::sub_slow(self, host, left, right, pin.index(ipc)),
+                            a
+                        );
                     }
                 }
-                Opcode::Mul => {
+                number::Mul => {
                     let a = decode_a(word);
-                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
+                    let left = pin.reg(usize::from(decode_b(word)));
+                    let right = pin.reg(usize::from(decode_c(word)));
                     if let Some(value) = fast_mul(left, right) {
-                        pin.set_reg(reg_base + usize::from(a), value);
+                        pin.set_reg(usize::from(a), value);
                     } else {
-                        let result = super::ops::mul_slow(self, host, left, right, ipc);
-                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                        apply_op_result!(
+                            self,
+                            pin,
+                            packed::mul_slow(self, host, left, right, pin.index(ipc)),
+                            a
+                        );
                     }
                 }
-                Opcode::Div => {
+                number::Div => {
                     let a = decode_a(word);
-                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
+                    let left = pin.reg(usize::from(decode_b(word)));
+                    let right = pin.reg(usize::from(decode_c(word)));
                     if left.is_number() && right.is_number() {
                         let quotient =
                             left.as_f64().unwrap_or(f64::NAN) / right.as_f64().unwrap_or(f64::NAN);
-                        pin.set_reg(reg_base + usize::from(a), Value::from_number(quotient));
+                        pin.set_reg(usize::from(a), Value::from_number(quotient));
                     } else {
-                        let result = super::ops::div_slow(self, host, left, right, ipc);
-                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                        apply_op_result!(
+                            self,
+                            pin,
+                            packed::div_slow(self, host, left, right, pin.index(ipc)),
+                            a
+                        );
                     }
                 }
-                Opcode::Mod => {
+                number::Mod => {
                     let a = decode_a(word);
-                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
-                    let result = mod_op(self, host, left, right, ipc);
-                    apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                    let left = pin.reg(usize::from(decode_b(word)));
+                    let right = pin.reg(usize::from(decode_c(word)));
+                    let value = mod_numbers(left, right);
+                    if value.is_empty() {
+                        apply_op_result!(
+                            self,
+                            pin,
+                            packed::mod_slow(self, host, left, right, pin.index(ipc)),
+                            a
+                        );
+                    } else {
+                        pin.set_reg(usize::from(a), value);
+                    }
                 }
-                Opcode::AddIntImm | Opcode::UpdateNumeric => {
+                number::AddIntImm | number::UpdateNumeric => {
                     let a = decode_a(word);
-                    let source = pin.reg(reg_base + usize::from(decode_b(word)));
+                    let source = pin.reg(usize::from(decode_b(word)));
                     let imm = i32::from(decode_imm8(word));
                     if source.is_i32() {
                         let x = source.as_i32_unchecked();
@@ -345,16 +365,27 @@ impl Vm {
                             Some(sum) => Value::from_i32(sum),
                             None => Value::from_f64((i64::from(x) + i64::from(imm)) as f64),
                         };
-                        pin.set_reg(reg_base + usize::from(a), value);
+                        pin.set_reg(usize::from(a), value);
                     } else {
-                        let result = super::ops::add_imm_slow(self, host, op, source, imm, ipc);
-                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                        apply_op_result!(
+                            self,
+                            pin,
+                            packed::add_imm_slow(
+                                self,
+                                host,
+                                decode_op(word),
+                                source,
+                                imm,
+                                pin.index(ipc)
+                            ),
+                            a
+                        );
                     }
                 }
 
-                Opcode::Neg => {
+                number::Neg => {
                     let a = decode_a(word);
-                    let source = pin.reg(reg_base + usize::from(decode_bx(word)));
+                    let source = pin.reg(usize::from(decode_bx(word)));
                     if source.is_i32() {
                         let value = source.as_i32_unchecked();
                         let result = if value == i32::MIN {
@@ -364,396 +395,428 @@ impl Vm {
                         } else {
                             Value::from_i32(-value)
                         };
-                        pin.set_reg(reg_base + usize::from(a), result);
+                        pin.set_reg(usize::from(a), result);
                     } else if source.is_f64() {
                         let result = Value::from_f64(-source.as_f64_unchecked());
-                        pin.set_reg(reg_base + usize::from(a), result);
+                        pin.set_reg(usize::from(a), result);
                     } else {
-                        let result = super::ops::neg_slow(self, host, source, ipc);
-                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                        apply_op_result!(
+                            self,
+                            pin,
+                            packed::neg_slow(self, host, source, pin.index(ipc)),
+                            a
+                        );
                     }
                 }
-                Opcode::Not => {
+                number::Not => {
                     let a = decode_a(word);
-                    let source = pin.reg(reg_base + usize::from(decode_bx(word)));
+                    let source = pin.reg(usize::from(decode_bx(word)));
                     let value = bool_value(!super::ops::to_boolean(self, source));
-                    pin.set_reg(reg_base + usize::from(a), value);
+                    pin.set_reg(usize::from(a), value);
                 }
-                Opcode::StrictEq => {
+                number::StrictEq => {
                     let a = decode_a(word);
-                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
+                    let left = pin.reg(usize::from(decode_b(word)));
+                    let right = pin.reg(usize::from(decode_c(word)));
                     let equal = match strict_eq_fast(left, right) {
                         Some(equal) => equal,
                         None => super::ops::strict_eq_value(self, left, right),
                     };
-                    pin.set_reg(reg_base + usize::from(a), bool_value(equal));
+                    pin.set_reg(usize::from(a), bool_value(equal));
                 }
-                Opcode::Lt => {
-                    let a = decode_a(word);
-                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
-                    let result = compare_op(self, host, Opcode::Lt, left, right, ipc);
-                    apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                number::Lt => {
+                    ordered_arm!(Lt, self, host, pin, word, ipc, pc);
                 }
-                Opcode::Le => {
-                    let a = decode_a(word);
-                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
-                    let result = compare_op(self, host, Opcode::Le, left, right, ipc);
-                    apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                number::Le => {
+                    ordered_arm!(Le, self, host, pin, word, ipc, pc);
                 }
-                Opcode::Jmp => {
-                    jump_delta!(
-                        self,
-                        host,
-                        pin,
-                        ipc,
-                        decode_sjx(word),
-                        pc,
-                        chunk_id,
-                        reg_base,
-                        back_edges,
-                        tier_threshold
-                    );
+                number::Jmp => {
+                    let delta = decode_sjx(word);
+                    jump_delta!(self, host, pin, ipc, delta, pc, rounds, back_edges);
                 }
-                Opcode::JmpIfFalse => {
-                    let value = pin.reg(reg_base + usize::from(decode_a(word)));
+                number::JmpIfFalse => {
+                    let value = pin.reg(usize::from(decode_a(word)));
                     if !super::ops::to_boolean(self, value) {
-                        jump_delta!(
-                            self,
-                            host,
-                            pin,
-                            ipc,
-                            i32::from(decode_sbx(word)),
-                            pc,
-                            chunk_id,
-                            reg_base,
-                            back_edges,
-                            tier_threshold
-                        );
+                        let delta = i32::from(decode_sbx(word));
+                        jump_delta!(self, host, pin, ipc, delta, pc, rounds, back_edges);
                     }
                 }
-                Opcode::JmpIfTrue => {
-                    let value = pin.reg(reg_base + usize::from(decode_a(word)));
+                number::JmpIfTrue => {
+                    let value = pin.reg(usize::from(decode_a(word)));
                     if super::ops::to_boolean(self, value) {
-                        jump_delta!(
-                            self,
-                            host,
-                            pin,
-                            ipc,
-                            i32::from(decode_sbx(word)),
-                            pc,
-                            chunk_id,
-                            reg_base,
-                            back_edges,
-                            tier_threshold
-                        );
+                        let delta = i32::from(decode_sbx(word));
+                        jump_delta!(self, host, pin, ipc, delta, pc, rounds, back_edges);
                     }
                 }
-                Opcode::LtJmpFalse => {
-                    fused_cmp_arm!(
-                        self,
-                        host,
-                        pin,
-                        Opcode::Lt,
-                        word,
-                        ipc,
-                        pc,
-                        chunk_id,
-                        reg_base,
-                        back_edges,
-                        tier_threshold
-                    );
+                number::LtJmpFalse => {
+                    let test = CompareTest::Lt;
+                    fused_cmp_arm!(self, host, pin, test, word, ipc, pc, rounds, back_edges);
                 }
-                Opcode::LeJmpFalse => {
-                    fused_cmp_arm!(
-                        self,
-                        host,
-                        pin,
-                        Opcode::Le,
-                        word,
-                        ipc,
-                        pc,
-                        chunk_id,
-                        reg_base,
-                        back_edges,
-                        tier_threshold
-                    );
+                number::LeJmpFalse => {
+                    let test = CompareTest::Le;
+                    fused_cmp_arm!(self, host, pin, test, word, ipc, pc, rounds, back_edges);
                 }
-                Opcode::EqJmpFalse => {
+                number::EqJmpFalse => {
                     let a = decode_a(word);
-                    let left = pin.reg(reg_base + usize::from(a));
-                    let right = pin.reg(reg_base + usize::from(decode_b(word)));
+                    let left = pin.reg(usize::from(a));
+                    let right = pin.reg(usize::from(decode_b(word)));
                     let equal = match strict_eq_fast(left, right) {
                         Some(equal) => equal,
                         None => super::ops::strict_eq_value(self, left, right),
                     };
                     if !equal {
-                        jump_delta!(
+                        let delta = i32::from(decode_imm8(word));
+                        jump_delta!(self, host, pin, ipc, delta, pc, rounds, back_edges);
+                    }
+                }
+                number::GetPropIc => {
+                    let a = decode_a(word);
+                    let c = decode_c(word);
+                    let obj = pin.reg(usize::from(decode_b(word)));
+                    let cache = pin.ic_at(c);
+                    if is_own(cache.aux) {
+                        let view = pin.raw(self);
+                        if let Some(id) = obj.as_object()
+                            && let Some(value) = view_own(self, view, cache, id)
+                        {
+                            pin.set_reg(usize::from(a), value);
+                            continue;
+                        }
+                    } else {
+                        let view = pin.raw(self);
+                        if let Some(value) = fast_get_other(self, view, cache, obj) {
+                            pin.set_reg(usize::from(a), value);
+                            continue;
+                        }
+                    }
+                    apply_op_result!(
+                        self,
+                        pin,
+                        packed::read_prop_ic(self, host, word, obj, pin.index(ipc)),
+                        a
+                    );
+                }
+                number::SetPropIc | number::DefinePropIc => {
+                    let a = decode_a(word);
+                    let c = decode_c(word);
+                    let target = pin.reg(usize::from(a));
+                    let value = pin.reg(usize::from(decode_b(word)));
+                    let cache = pin.ic_at(c);
+                    let view = pin.raw(self);
+                    let defines = word as u8 == number::DefinePropIc;
+                    if fast_set_prop(self, view, cache, target, value, defines) {
+                        continue;
+                    }
+                    apply_void_result!(
+                        self,
+                        pin,
+                        packed::set_prop_ic(self, host, word, target, value, pin.index(ipc))
+                    );
+                }
+                number::GetElem | number::GetElemRef => {
+                    let a = decode_a(word);
+                    let obj = pin.reg(usize::from(decode_b(word)));
+                    let c = usize::from(decode_c(word));
+                    let key = pin.reg(c);
+                    if let Some(value) = fast_get_elem(self, obj, key) {
+                        pin.set_reg(usize::from(a), value);
+                    } else {
+                        // Most other keys are the names of plain properties. Those reads need
+                        // nothing from memory but the property, and cannot move the registers.
+                        let value = super::ic::get_elem_by_name(self, obj, key);
+                        if !value.is_empty() {
+                            pin.set_reg(usize::from(a), value);
+                            continue;
+                        }
+                        let slot = self.top_reg_base() + c;
+                        let dest = (word as u8 == number::GetElemRef).then_some(slot);
+                        apply_op_result!(
                             self,
-                            host,
                             pin,
-                            ipc,
-                            i32::from(decode_imm8(word)),
-                            pc,
-                            chunk_id,
-                            reg_base,
-                            back_edges,
-                            tier_threshold
+                            packed::get_elem_slow(self, host, obj, key, dest, pin.index(ipc)),
+                            a
                         );
                     }
                 }
-                Opcode::GetPropIc => {
+                number::SetElem => {
                     let a = decode_a(word);
-                    let c = decode_c(word);
-                    let obj = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let cache = pin.ic_at(c);
-                    if cache.aux & 0xFF == IcKind::OwnInline as u32 {
-                        if let Some(id) = obj.as_object()
-                            && let Some(value) = own_inline_get(&pin, cache, id)
-                        {
-                            pin.set_reg(reg_base + usize::from(a), value);
-                            continue;
-                        }
-                    } else if let Some(value) = fast_get_other(self, pin.raw(), cache, obj) {
-                        pin.set_reg(reg_base + usize::from(a), value);
-                        continue;
-                    }
-                    let result = super::ic::read_prop_ic(self, host, chunk_id, word, obj, ipc);
-                    apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
-                }
-                Opcode::SetPropIc | Opcode::DefinePropIc => {
-                    let a = decode_a(word);
-                    let c = decode_c(word);
-                    let target = pin.reg(reg_base + usize::from(a));
-                    let value = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let cache = pin.ic_at(c);
-                    if fast_set_prop(self, &pin, cache, target, value, op == Opcode::DefinePropIc) {
-                        continue;
-                    }
-                    let result =
-                        super::ic::set_prop_ic(self, host, chunk_id, word, target, value, ipc);
-                    apply_void_result!(self, pin, result, pc, chunk_id, reg_base);
-                }
-                Opcode::GetElem | Opcode::GetElemRef => {
-                    let a = decode_a(word);
-                    let obj = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let slot = reg_base + usize::from(decode_c(word));
-                    let key = pin.reg(slot);
-                    if let Some(value) = fast_get_elem(&pin, self, obj, key) {
-                        pin.set_reg(reg_base + usize::from(a), value);
-                    } else {
-                        let dest = (op == Opcode::GetElemRef).then_some(slot);
-                        let result = super::ic::get_elem_slow(self, host, obj, key, dest, ipc);
-                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                    let target = pin.reg(usize::from(a));
+                    let key = pin.reg(usize::from(decode_b(word)));
+                    let value = pin.reg(usize::from(decode_c(word)));
+                    let stored = fast_set_elem(self, target, key, value) == Some(true)
+                        || super::ic::set_elem_by_name(self, target, key, value);
+                    if !stored {
+                        apply_void_result!(
+                            self,
+                            pin,
+                            packed::set_elem_slow(self, host, target, key, value, pin.index(ipc))
+                        );
                     }
                 }
-                Opcode::SetElem => {
-                    let a = decode_a(word);
-                    let target = pin.reg(reg_base + usize::from(a));
-                    let key = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let value = pin.reg(reg_base + usize::from(decode_c(word)));
-                    if fast_set_elem(&pin, self, target, key, value) != Some(true) {
-                        let result = super::ic::set_elem_slow(self, host, target, key, value, ipc);
-                        apply_void_result!(self, pin, result, pc, chunk_id, reg_base);
+                number::GetElemAt => {
+                    let index = second_word(ipc);
+                    pc = ipc.wrapping_add(2);
+                    if !fast_get_at(self, pin, word, index) {
+                        apply_ran!(
+                            self,
+                            pin,
+                            get_at_rest(self, word, index, pin.index(ipc), host)
+                        );
                     }
                 }
-                Opcode::GetGlobalSlot => {
+                number::SetElemAt => {
+                    let index = second_word(ipc);
+                    pc = ipc.wrapping_add(2);
+                    if !fast_set_at(self, pin, word, index) {
+                        apply_ran!(
+                            self,
+                            pin,
+                            set_at_rest(self, word, index, pin.index(ipc), host)
+                        );
+                    }
+                }
+                number::AddWrap => {
+                    let operand = second_word(ipc);
+                    pc = ipc.wrapping_add(2);
+                    if !fast_add_wrap(pin, word, operand) {
+                        apply_ran!(
+                            self,
+                            pin,
+                            add_wrap_rest(self, word, operand, pin.index(ipc), host)
+                        );
+                    }
+                }
+                number::GetGlobalSlot => {
                     let a = decode_a(word);
                     let value = self.global_at(decode_bx(word));
                     if !value.is_empty() {
-                        pin.set_reg(reg_base + usize::from(a), value);
+                        pin.set_reg(usize::from(a), value);
                         continue;
                     }
-                    let result = cold_ops::read_global(self, host, word, ipc);
-                    apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                    apply_op_result!(
+                        self,
+                        pin,
+                        packed::read_global(self, host, word, pin.index(ipc)),
+                        a
+                    );
                 }
-                Opcode::GetGlobalIc => {
+                number::GetGlobalIc => {
                     let a = decode_a(word);
-                    let result = cold_ops::read_global(self, host, word, ipc);
-                    apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                    apply_op_result!(
+                        self,
+                        pin,
+                        packed::read_global(self, host, word, pin.index(ipc)),
+                        a
+                    );
                 }
-                Opcode::SetGlobalSlot => {
+                number::SetGlobalSlot => {
                     let a = decode_a(word);
-                    let value = pin.reg(reg_base + usize::from(a));
-                    pc = ipc + 2;
+                    let value = pin.reg(usize::from(a));
+                    pc = ipc.wrapping_add(2);
                     if !self.set_global_at(decode_bx(word), value) {
-                        let name = pin.second_word(ipc) as u16;
-                        let result = cold_ops::write_global(self, host, a, name, ipc);
-                        apply_void_result!(self, pin, result, pc, chunk_id, reg_base);
+                        let name = second_word(ipc) as u16;
+                        apply_void_result!(
+                            self,
+                            pin,
+                            packed::write_global(self, host, a, name, pin.index(ipc))
+                        );
                     }
                 }
-                Opcode::GetUpval => {
+                number::GetUpval => {
                     let a = decode_a(word);
                     let index = usize::from(decode_bx(word));
-                    match fast_read_upval(&pin, self, index) {
-                        Some(value) => pin.set_reg(reg_base + usize::from(a), value),
-                        None => {
-                            let frame_index = self.frames.len() - 1;
-                            match super::upvalue::read_upval(self, frame_index, index) {
-                                Some(value) => {
-                                    pin.set_reg(reg_base + usize::from(a), value);
-                                }
-                                None => {
-                                    let result = exception::upvalue_error(self, ipc);
-                                    apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
-                                }
-                            }
-                        }
+                    if let Some(value) = fast_read_upval(pin, self, index) {
+                        pin.set_reg(usize::from(a), value);
+                    } else {
+                        apply_op_result!(
+                            self,
+                            pin,
+                            packed::read_upval_slow(self, index, pin.index(ipc)),
+                            a
+                        );
                     }
                 }
-                Opcode::SetUpval => {
-                    let a = decode_a(word);
+                number::SetUpval => {
                     let index = usize::from(decode_bx(word));
-                    let value = pin.reg(reg_base + usize::from(a));
-                    if !fast_write_upval(&pin, self, index, value) {
-                        let frame_index = self.frames.len() - 1;
-                        if !super::upvalue::write_upval(self, frame_index, index, value) {
-                            let result = exception::upvalue_error(self, ipc);
-                            apply_void_result!(self, pin, result, pc, chunk_id, reg_base);
-                        }
+                    let value = pin.reg(usize::from(decode_a(word)));
+                    if !fast_write_upval(pin, self, index, value) {
+                        apply_void_result!(
+                            self,
+                            pin,
+                            packed::write_upval_slow(self, index, value, pin.index(ipc))
+                        );
                     }
                 }
-                Opcode::Call => {
+                number::Call => {
                     let a = decode_a(word);
                     let argc = decode_b(word);
-                    let callee = pin.reg(reg_base + usize::from(a));
+                    if decode_c(word) == NO_RECEIVER {
+                        pin.set_reg(usize::from(a) + 1, Value::UNDEFINED);
+                    }
+                    let callee = pin.reg(usize::from(a));
+                    let next = pin.index(pc);
                     if let Some(callee_id) = callee.as_object()
-                        && let Some((chunk, new_base)) = super::call::push_closure_fast(
-                            self, &mut pin, callee_id, reg_base, a, argc, pc,
-                        )
+                        && let Some(callee) =
+                            super::call::push_closure_fast(self, callee_id, a, argc, next)
                     {
-                        chunk_id = chunk;
-                        reg_base = new_base;
-                        pc = 0;
+                        pin = callee.pin;
+                        pc = callee.pc;
                         continue;
                     }
-                    let result = if callee.is_object() {
-                        super::call::call_known(self, host, callee, a, argc, ipc, pc)
-                    } else {
-                        super::call::call_ic(self, host, a, argc, ipc, pc)
-                    };
-                    apply_call_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                    apply_ran!(
+                        self,
+                        pin,
+                        super::call::call_known(self, host, callee, a, argc, pin.index(ipc), next)
+                    );
                 }
-                Opcode::CallMethodIc => {
+                number::CallMethodIc => {
                     let a = decode_a(word);
                     let argc = decode_b(word);
                     let c = decode_c(word);
-                    let receiver = pin.reg(reg_base + usize::from(a) + 1);
+                    let receiver = pin.reg(usize::from(a) + 1);
                     let cache = pin.ic_at(c);
-                    let callee = super::ic::fast_get_other(self, pin.raw(), cache, receiver);
+                    let view = pin.raw(self);
+                    let next = pin.index(pc);
+                    let callee = fast_get_other(self, view, cache, receiver);
                     let Some(callee) = callee else {
-                        let result = super::call::call_method_ic(
+                        apply_ran!(
                             self,
-                            host,
-                            a,
-                            argc,
-                            usize::from(c),
-                            ipc,
-                            pc,
+                            pin,
+                            super::call::call_method_ic(
+                                self,
+                                host,
+                                a,
+                                argc,
+                                usize::from(c),
+                                pin.index(ipc),
+                                next,
+                            )
                         );
-                        apply_call_result!(self, pin, result, pc, chunk_id, reg_base, a);
                         continue;
                     };
                     if let Some(callee_id) = callee.as_object()
-                        && let Some((chunk, new_base)) = super::call::push_closure_fast(
-                            self, &mut pin, callee_id, reg_base, a, argc, pc,
-                        )
+                        && let Some(callee) =
+                            super::call::push_closure_fast(self, callee_id, a, argc, next)
                     {
-                        chunk_id = chunk;
-                        reg_base = new_base;
-                        pc = 0;
+                        pin = callee.pin;
+                        pc = callee.pc;
                         continue;
                     }
-                    pin.set_reg(reg_base + usize::from(a), callee);
-                    let result = super::call::call_known(self, host, callee, a, argc, ipc, pc);
-                    apply_call_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                    pin.set_reg(usize::from(a), callee);
+                    apply_ran!(
+                        self,
+                        pin,
+                        super::call::call_known(self, host, callee, a, argc, pin.index(ipc), next)
+                    );
                 }
-                Opcode::KeepArguments => {
+                number::KeepArguments => {
                     let a = decode_a(word);
-                    let result = super::arguments::keep(self, host, decode_b(word), ipc);
-                    apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                    apply_op_result!(
+                        self,
+                        pin,
+                        packed::keep(self, host, decode_b(word), pin.index(ipc)),
+                        a
+                    );
                 }
-                Opcode::ApplyArguments => {
+                number::ApplyArguments => {
                     let (a, list) = (decode_a(word), decode_b(word));
-                    let result =
-                        super::call::apply_arguments(self, host, &mut pin, a, list, ipc, pc);
-                    apply_call_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                    let next = pin.index(pc);
+                    apply_ran!(
+                        self,
+                        pin,
+                        super::call::apply_arguments(self, host, a, list, pin.index(ipc), next)
+                    );
                 }
-                Opcode::Construct => {
+                number::Construct => {
                     let a = decode_a(word);
                     let argc = decode_b(word);
-                    let callee = pin.reg(reg_base + usize::from(a));
+                    let callee = pin.reg(usize::from(a));
+                    let next = pin.index(pc);
                     if let Some(callee_id) = callee.as_object()
-                        && let Some((chunk, new_base)) = super::call::push_construct_fast(
-                            self, &mut pin, callee_id, reg_base, a, argc, pc,
-                        )
+                        && super::call::push_construct_fast(self, callee_id, a, argc, next)
                     {
-                        chunk_id = chunk;
-                        reg_base = new_base;
-                        pc = 0;
+                        return None;
+                    }
+                    apply_ran!(
+                        self,
+                        pin,
+                        super::call::construct_ic(self, host, a, argc, pin.index(ipc), next)
+                    );
+                }
+                number::Return => {
+                    let a = decode_a(word);
+                    let value = if decode_bx(word) == RETURN_UNDEFINED {
+                        Value::UNDEFINED
+                    } else {
+                        pin.reg(usize::from(a))
+                    };
+                    if let Some(caller) = fast_return(self, value) {
+                        pin = caller.pin;
+                        pc = caller.pc;
                         continue;
                     }
-                    let result = super::call::construct_ic(self, host, a, argc, ipc, pc);
-                    apply_call_result!(self, pin, result, pc, chunk_id, reg_base, a);
-                }
-                Opcode::Return => {
-                    let a = decode_a(word);
-                    let value = pin.reg(reg_base + usize::from(a));
-                    if fast_return(self, &mut pin, value, &mut pc, &mut chunk_id, &mut reg_base) {
-                        continue;
+                    if super::call::finish_invoked(self) {
+                        return Some(RunStep::Return(value));
                     }
-                    match super::call::return_value(self, value, ipc) {
-                        ReturnOutcome::Finished(value) => return RunStep::Return(value),
-                        ReturnOutcome::Invoked(value) => return RunStep::Return(value),
-                        ReturnOutcome::Resumed => {
-                            reload_top!(self, pin, pc, chunk_id, reg_base);
-                        }
+                    match super::call::return_value(self, host, value) {
+                        ReturnOutcome::Finished(value) => return Some(RunStep::Return(value)),
+                        ReturnOutcome::Invoked(value) => return Some(RunStep::Return(value)),
+                        ReturnOutcome::Resumed => return None,
+                        ReturnOutcome::Yield => return Some(RunStep::TierUpYield),
                     }
                 }
-                Opcode::NewObject => {
+                number::NewObject => {
+                    // An allocation can collect garbage, but only calls make room for registers. So
+                    // these are still where they were, and there is no need to look.
+                    let object = super::new_object(self, decode_bx(word));
+                    pin.set_reg(usize::from(decode_a(word)), object);
+                }
+                number::BitAndImm => {
+                    bit_imm!(BitAnd, self, host, pin, word, ipc, pc);
+                }
+                number::BitOrImm => {
+                    bit_imm!(BitOr, self, host, pin, word, ipc, pc);
+                }
+                number::BitXorImm => {
+                    bit_imm!(BitXor, self, host, pin, word, ipc, pc);
+                }
+                number::ShlImm => {
+                    bit_imm!(Shl, self, host, pin, word, ipc, pc);
+                }
+                number::ShrImm => {
+                    bit_imm!(Shr, self, host, pin, word, ipc, pc);
+                }
+                number::UshrImm => {
+                    bit_imm!(Ushr, self, host, pin, word, ipc, pc);
+                }
+                number::MulImm => {
                     let a = decode_a(word);
-                    let result = super::new_object(self, decode_bx(word));
-                    apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
-                }
-                Opcode::BitAndImm => {
-                    bit_imm!(BitAnd, self, host, pin, word, reg_base, ipc, pc, chunk_id);
-                }
-                Opcode::BitOrImm => {
-                    bit_imm!(BitOr, self, host, pin, word, reg_base, ipc, pc, chunk_id);
-                }
-                Opcode::BitXorImm => {
-                    bit_imm!(BitXor, self, host, pin, word, reg_base, ipc, pc, chunk_id);
-                }
-                Opcode::ShlImm => {
-                    bit_imm!(Shl, self, host, pin, word, reg_base, ipc, pc, chunk_id);
-                }
-                Opcode::ShrImm => {
-                    bit_imm!(Shr, self, host, pin, word, reg_base, ipc, pc, chunk_id);
-                }
-                Opcode::UshrImm => {
-                    bit_imm!(Ushr, self, host, pin, word, reg_base, ipc, pc, chunk_id);
-                }
-                Opcode::MulImm => {
-                    let a = decode_a(word);
-                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
+                    let left = pin.reg(usize::from(decode_b(word)));
                     let imm = i32::from(decode_c(word));
                     if let Some(value) = fast_mul_imm(left, imm) {
-                        pin.set_reg(reg_base + usize::from(a), value);
+                        pin.set_reg(usize::from(a), value);
                     } else {
-                        let result =
-                            super::ops::mul_slow(self, host, left, Value::from_i32(imm), ipc);
-                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                        apply_op_result!(
+                            self,
+                            pin,
+                            packed::mul_slow(
+                                self,
+                                host,
+                                left,
+                                Value::from_i32(imm),
+                                pin.index(ipc),
+                            ),
+                            a
+                        );
                     }
                 }
-                Opcode::BinaryConst => {
+                number::BinaryConst => {
                     let a = decode_a(word);
                     let b = decode_b(word);
                     let sub = decode_c(word);
-                    let payload = pin.second_word(ipc);
-                    let constant = pin.const_at(payload as u16);
-                    let operand = pin.reg(reg_base + usize::from(b));
+                    let payload = second_word(ipc);
+                    let constant = pin.const_at(payload as usize);
+                    let operand = pin.reg(usize::from(b));
                     let (left, right) = if sub & BINARY_CONST_LEFT != 0 {
                         (constant, operand)
                     } else {
@@ -761,238 +824,180 @@ impl Vm {
                     };
                     let spec = BinaryConstOp::from_u8(sub & !BINARY_CONST_LEFT)
                         .unwrap_or(BinaryConstOp::Add);
-                    pc = ipc + 2;
+                    pc = ipc.wrapping_add(2);
                     if let Some(value) = fast_binary_const(spec, left, right) {
-                        pin.set_reg(reg_base + usize::from(a), value);
+                        pin.set_reg(usize::from(a), value);
                     } else {
-                        let result = binary_const_slow(self, host, spec, left, right, ipc);
-                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                        apply_op_result!(
+                            self,
+                            pin,
+                            packed::binary_const_slow(
+                                self,
+                                host,
+                                spec,
+                                left,
+                                right,
+                                pin.index(ipc)
+                            ),
+                            a
+                        );
                     }
                 }
-                Opcode::AddIntImmJmp | Opcode::UpdateNumericJmp => {
+                number::AddIntImmJmp | number::UpdateNumericJmp => {
                     let a = decode_a(word);
-                    let source = pin.reg(reg_base + usize::from(decode_b(word)));
+                    let source = pin.reg(usize::from(decode_b(word)));
                     let imm = i32::from(decode_imm8(word));
-                    let payload = pin.second_word(ipc);
+                    let payload = second_word(ipc);
                     let delta = super::sign_extend_24(payload) as i32;
-                    pc = ipc + 2;
-                    let mut did_jump = true;
+                    pc = ipc.wrapping_add(2);
                     if source.is_i32() {
                         let x = source.as_i32_unchecked();
                         let value = match x.checked_add(imm) {
                             Some(sum) => Value::from_i32(sum),
                             None => Value::from_f64((i64::from(x) + i64::from(imm)) as f64),
                         };
-                        pin.set_reg(reg_base + usize::from(a), value);
+                        pin.set_reg(usize::from(a), value);
                     } else {
-                        let result = super::ops::add_imm_slow(self, host, op, source, imm, ipc);
-                        match result {
-                            OpResult::Value(value) => {
-                                pin.reload_regs(self);
-                                pin.reload_cells(self);
-                                pin.set_reg(reg_base + usize::from(a), value);
-                            }
-                            OpResult::Caught => {
-                                reload_top!(self, pin, pc, chunk_id, reg_base);
-                                did_jump = false;
-                            }
-                            OpResult::Unhandled => return RunStep::Return(Value::UNDEFINED),
-                        }
-                    }
-                    if did_jump {
-                        jump_delta!(
+                        apply_op_result!(
                             self,
-                            host,
                             pin,
-                            ipc,
-                            delta,
-                            pc,
-                            chunk_id,
-                            reg_base,
-                            back_edges,
-                            tier_threshold
+                            packed::add_imm_slow(
+                                self,
+                                host,
+                                decode_op(word),
+                                source,
+                                imm,
+                                pin.index(ipc)
+                            ),
+                            a
                         );
                     }
+                    jump_delta!(self, host, pin, ipc, delta, pc, rounds, back_edges);
                 }
-                Opcode::LtJmpFalseImm => {
-                    imm_cmp_arm!(
-                        Opcode::Lt,
-                        self,
-                        host,
-                        pin,
-                        word,
-                        ipc,
-                        pc,
-                        chunk_id,
-                        reg_base,
-                        back_edges,
-                        tier_threshold
-                    );
+                number::LtJmpFalseImm => {
+                    let test = CompareTest::Lt;
+                    imm_cmp_arm!(self, host, pin, test, word, ipc, pc, rounds, back_edges);
                 }
-                Opcode::LeJmpFalseImm => {
-                    imm_cmp_arm!(
-                        Opcode::Le,
-                        self,
-                        host,
-                        pin,
-                        word,
-                        ipc,
-                        pc,
-                        chunk_id,
-                        reg_base,
-                        back_edges,
-                        tier_threshold
-                    );
+                number::LeJmpFalseImm => {
+                    let test = CompareTest::Le;
+                    imm_cmp_arm!(self, host, pin, test, word, ipc, pc, rounds, back_edges);
                 }
-                Opcode::EqJmpFalseImm => {
-                    let left = pin.reg(reg_base + usize::from(decode_a(word)));
+                number::EqJmpFalseImm => {
+                    let left = pin.reg(usize::from(decode_a(word)));
                     let imm = Value::from_i32(i32::from(decode_bx(word)));
-                    let payload = pin.second_word(ipc);
+                    let payload = second_word(ipc);
                     let delta = super::sign_extend_24(payload) as i32;
-                    pc = ipc + 2;
+                    pc = ipc.wrapping_add(2);
                     let equal = match strict_eq_fast(left, imm) {
                         Some(equal) => equal,
                         None => super::ops::strict_eq_value(self, left, imm),
                     };
                     if !equal {
-                        jump_delta!(
-                            self,
-                            host,
-                            pin,
-                            ipc,
-                            delta,
-                            pc,
-                            chunk_id,
-                            reg_base,
-                            back_edges,
-                            tier_threshold
-                        );
+                        jump_delta!(self, host, pin, ipc, delta, pc, rounds, back_edges);
                     }
                 }
-                Opcode::CmpJmp => {
-                    let right = pin.reg(reg_base + usize::from(decode_b(word)));
-                    test_jump_arm!(
-                        self,
-                        host,
-                        pin,
-                        right,
-                        word,
-                        ipc,
-                        pc,
-                        chunk_id,
-                        reg_base,
-                        back_edges,
-                        tier_threshold
-                    );
+                number::CmpJmp => {
+                    let right = pin.reg(usize::from(decode_b(word)));
+                    test_jump_arm!(self, host, pin, right, word, ipc, pc, rounds, back_edges);
                 }
-                Opcode::CmpImmJmp => {
+                number::CmpImmJmp => {
                     let right = Value::from_i32(i32::from(decode_bx(word)));
-                    test_jump_arm!(
-                        self,
-                        host,
-                        pin,
-                        right,
-                        word,
-                        ipc,
-                        pc,
-                        chunk_id,
-                        reg_base,
-                        back_edges,
-                        tier_threshold
-                    );
+                    test_jump_arm!(self, host, pin, right, word, ipc, pc, rounds, back_edges);
                 }
-                Opcode::CmpPrimJmp => {
-                    let left = pin.reg(reg_base + usize::from(decode_a(word)));
-                    let payload = pin.second_word(ipc);
-                    pc = ipc + 2;
-                    if is_prim(left, decode_bx(word)) == (payload & JUMP_WHEN_TRUE != 0) {
+                number::CmpPrimJmp => {
+                    let left = pin.reg(usize::from(decode_a(word)));
+                    let payload = second_word(ipc);
+                    pc = ipc.wrapping_add(2);
+                    if is_prim(self, left, decode_bx(word)) == (payload & JUMP_WHEN_TRUE != 0) {
                         let delta = super::sign_extend_24(payload) as i32;
-                        jump_delta!(
-                            self,
-                            host,
-                            pin,
-                            ipc,
-                            delta,
-                            pc,
-                            chunk_id,
-                            reg_base,
-                            back_edges,
-                            tier_threshold
-                        );
+                        jump_delta!(self, host, pin, ipc, delta, pc, rounds, back_edges);
                     }
                 }
-                Opcode::CompileLazy => {
-                    if !super::lazy::lazy_op(
-                        &mut pin,
-                        self,
-                        ipc,
-                        &mut chunk_id,
-                        &mut pc,
-                        &mut reg_base,
-                    ) {
-                        return RunStep::Return(Value::UNDEFINED);
+                number::CmpConstJmp => {
+                    let left = pin.reg(usize::from(decode_a(word)));
+                    let right = pin.const_at(usize::from(decode_bx(word)));
+                    let payload = second_word(ipc);
+                    pc = ipc.wrapping_add(2);
+                    let equal = left.to_bits() == right.to_bits()
+                        || ((left.is_string() || left.is_f64())
+                            && equals_constant(self, left, right));
+                    if equal == (payload & JUMP_WHEN_TRUE != 0) {
+                        pc = pc.wrapping_add((payload & !JUMP_WHEN_TRUE) as usize);
                     }
                 }
-                Opcode::Invalid => return RunStep::Return(Value::UNDEFINED),
-                Opcode::Ext => {
+                number::Switch => {
+                    let value = pin.reg(usize::from(decode_a(word)));
+                    let mask = u32::from(decode_bx(word));
+                    let first = second_word(ipc);
+                    let mut slot = case_hash(&self.heap.strings, value) & mask;
+                    if pin.const_at((first + slot) as usize).to_bits() != value.to_bits() {
+                        slot = find_clause(self, first, mask, value);
+                    }
+                    let distance = decode_sjx(word_after(ipc, 2 + slot));
+                    pc = ipc.wrapping_add(3 + slot as usize);
+                    pc = pc.wrapping_offset(distance as isize);
+                }
+                number::LoadPrims => load_prims(self, word),
+                number::CompileLazy => {
+                    let started = super::lazy::lazy_op(self, second_word(ipc), pin.index(ipc));
+                    return if started { None } else { ENDED };
+                }
+                number::Ext => {
                     let op_byte = decode_a(word);
-                    let payload = pin.second_word(ipc);
+                    let payload = second_word(ipc);
                     if op_byte == ExtOp::CheckTdz as u8 {
-                        let value = pin.reg(reg_base + usize::from(decode_bx(word) as u8));
+                        let value = pin.reg(usize::from(decode_bx(word) as u8));
                         if !value.is_empty() {
-                            pc = ipc + 2;
+                            pc = ipc.wrapping_add(2);
                             continue;
                         }
-                    } else if (op_byte == ExtOp::NewClosure as u8
-                        || op_byte == ExtOp::CloseUpvals as u8)
-                        && super::upvalue::run_in_loop(self, reg_base, word, payload)
+                    } else if super::loop_ops::runs_in_loop(op_byte)
+                        && super::loop_ops::run(self, word, payload)
                     {
-                        pc = ipc + 2;
-                        pin.reload_cells(self);
+                        pc = ipc.wrapping_add(2);
                         continue;
                     } else if let Some(result) = match op_byte {
                         op if op == ExtOp::Gt as u8 || op == ExtOp::Ge as u8 => {
-                            let left = pin.reg(reg_base + usize::from(payload as u8));
-                            let right = pin.reg(reg_base + usize::from((payload >> 8) as u8));
+                            let left = pin.reg(usize::from(payload as u8));
+                            let right = pin.reg(usize::from((payload >> 8) as u8));
                             compare_fast(ext_ordered_opcode(op), right, left)
                         }
                         op if op == ExtOp::StrictNotEq as u8 => {
-                            let left = pin.reg(reg_base + usize::from(payload as u8));
-                            let right = pin.reg(reg_base + usize::from((payload >> 8) as u8));
+                            let left = pin.reg(usize::from(payload as u8));
+                            let right = pin.reg(usize::from((payload >> 8) as u8));
                             Some(ext_strict_not_eq(self, left, right))
                         }
                         op if op == ExtOp::Eq as u8 || op == ExtOp::NotEq as u8 => {
-                            let left = pin.reg(reg_base + usize::from(payload as u8));
-                            let right = pin.reg(reg_base + usize::from((payload >> 8) as u8));
+                            let left = pin.reg(usize::from(payload as u8));
+                            let right = pin.reg(usize::from((payload >> 8) as u8));
                             loose_eq_fast(self, left, right)
                                 .map(|equal| equal == (op == ExtOp::Eq as u8))
                         }
                         op if op == ExtOp::InstanceOf as u8 => {
-                            let left = pin.reg(reg_base + usize::from(payload as u8));
-                            let right = pin.reg(reg_base + usize::from((payload >> 8) as u8));
+                            let left = pin.reg(usize::from(payload as u8));
+                            let right = pin.reg(usize::from((payload >> 8) as u8));
                             super::instance_of::instance_of_function(self, left, right)
                         }
                         _ => None,
                     } {
-                        pc = ipc + 2;
-                        pin.set_reg(
-                            reg_base + usize::from(decode_bx(word) as u8),
-                            bool_value(result),
-                        );
+                        pc = ipc.wrapping_add(2);
+                        pin.set_reg(usize::from(decode_bx(word) as u8), bool_value(result));
                         continue;
                     }
-                    let outcome = cold_ops::exec_ext(self, host, ipc, &mut pc, word, payload);
-                    match outcome {
-                        super::ExtOutcome::Continue => {
-                            pin.reload_regs(self);
-                            pin.reload_cells(self);
-                        }
-                        super::ExtOutcome::Pushed | super::ExtOutcome::Caught => {
-                            reload_top!(self, pin, pc, chunk_id, reg_base);
-                        }
-                        super::ExtOutcome::Unhandled => return RunStep::Return(Value::UNDEFINED),
+                    let at = pin.index(ipc);
+                    match with_registers!(
+                        self,
+                        pin,
+                        cold_ops::exec_ext(self, host, at, word, payload)
+                    ) {
+                        cold_ops::MOVED => return None,
+                        cold_ops::UNHANDLED => return ENDED,
+                        distance => pc = ipc.wrapping_offset(distance as isize),
                     }
                 }
+                // This is the default of the jump table, which also covers all higher numbers.
+                // `verify_chunk` lets none of them through.
+                _ => return ENDED,
             }
         }
     }

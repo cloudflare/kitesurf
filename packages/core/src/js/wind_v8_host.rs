@@ -15,6 +15,8 @@ mod realm;
 mod convert;
 #[path = "wind_v8_host/classes.rs"]
 mod classes;
+#[path = "wind_v8_host/glue.rs"]
+mod glue;
 #[path = "wind_v8_host/proxy_traps.rs"]
 mod proxy_traps;
 #[path = "wind_v8_host/backend.rs"]
@@ -42,6 +44,7 @@ pub(crate) use dom::{bind as fastpath_bind, mark_special as fastpath_mark_specia
 pub(crate) use dom::stats_json as fastpath_stats;
 pub(crate) use handles::snapshot_v8_intrinsics;
 pub(crate) use modules::spawn_import as import_module;
+pub(crate) use realm::prepare_realm;
 pub(crate) use runtime::{
     BridgeStats, bridge_ever_minted, bridge_stats, code_stats, cycle_collect, cycle_stats,
     error_to_js, eval_page, eval_sync, force_collect, is_bridged, release_frame_realm,

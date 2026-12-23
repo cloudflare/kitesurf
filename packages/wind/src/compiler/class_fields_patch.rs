@@ -4,36 +4,15 @@
 
 //! Constructor field-patch bytecode helpers for class field initialization.
 
-use crate::atom::Atom;
 use crate::compiler::bytecode::*;
-use crate::error::{ErrorKind, Span};
+use crate::error::Span;
 use crate::parser::PError as JsError;
-
-pub(super) fn push_chunk_atom(body: &mut ChunkBody, atom: Atom) -> Result<u16, JsError> {
-    if let Some(index) = body.atoms.iter().position(|&entry| entry == atom) {
-        return Ok(index as u16);
-    }
-    if body.atoms.len() >= u16::MAX as usize {
-        return Err(JsError::new(
-            ErrorKind::InternalError,
-            "class chunk table overflow",
-        ));
-    }
-    body.atoms.push(atom);
-    Ok((body.atoms.len() - 1) as u16)
-}
-
-pub(super) fn hidden_field_load(dst: u8, atom_idx: u16) -> [u32; 2] {
-    [
-        encode_abx(Opcode::Ext, ExtOp::GetFieldInit as u8, u16::from(dst)),
-        (atom_idx as u32) << 8,
-    ]
-}
 
 pub(super) fn prepend_code(body: &mut ChunkBody, prefix: &[u32], span: Span) {
     body.code.splice(0..0, prefix.iter().copied());
-    body.spans
-        .splice(0..0, core::iter::repeat_n(span, prefix.len()));
+    let mut spans = body.spans.unpack();
+    spans.splice(0..0, core::iter::repeat_n(span, prefix.len()));
+    body.spans = SpanTable::pack(&spans);
     let shift = prefix.len() as u32;
     for handler in &mut body.handlers {
         handler.try_start += shift;
@@ -57,7 +36,12 @@ pub(super) fn instruction_width(word: u32) -> usize {
         | Opcode::UpdateNumericJmp
         | Opcode::CmpJmp
         | Opcode::CmpImmJmp
-        | Opcode::CmpPrimJmp => 2,
+        | Opcode::GetElemAt
+        | Opcode::SetElemAt
+        | Opcode::AddWrap
+        | Opcode::CmpPrimJmp
+        | Opcode::CmpConstJmp
+        | Opcode::Switch => 2,
         _ => 1,
     }
 }
@@ -76,7 +60,8 @@ fn jump_target(old_code: &[u32], pc: usize, word: u32) -> Option<i64> {
         | Opcode::UpdateNumericJmp
         | Opcode::CmpJmp
         | Opcode::CmpImmJmp
-        | Opcode::CmpPrimJmp => Some(pc as i64 + 2 + sign_extend_24(old_code[pc + 1])),
+        | Opcode::CmpPrimJmp
+        | Opcode::CmpConstJmp => Some(pc as i64 + 2 + sign_extend_24(old_code[pc + 1])),
         Opcode::Ext => {
             let sub = decode_a(word);
             if (ExtOp::IterOpen as u8..=ExtOp::IterSkipClose as u8).contains(&sub)
@@ -102,7 +87,7 @@ pub(super) fn insert_fields_after_super(
     span: Span,
 ) -> Result<(), JsError> {
     let old_code = core::mem::take(&mut body.code);
-    let old_spans = core::mem::take(&mut body.spans);
+    let old_spans = body.spans.unpack();
     let old_len = old_code.len();
     let mut new_code: Vec<u32> = Vec::with_capacity(old_len + insert.len() * 2);
     let mut new_spans: Vec<Span> = Vec::with_capacity(old_len + insert.len() * 2);
@@ -167,7 +152,8 @@ pub(super) fn insert_fields_after_super(
             | Opcode::UpdateNumericJmp
             | Opcode::CmpJmp
             | Opcode::CmpImmJmp
-            | Opcode::CmpPrimJmp => {
+            | Opcode::CmpPrimJmp
+            | Opcode::CmpConstJmp => {
                 let delta = (target - (new_pc as i64 + 2)) as i32;
                 if new_pc + 1 < new_code.len() {
                     new_code[new_pc + 1] =
@@ -192,6 +178,6 @@ pub(super) fn insert_fields_after_super(
             .unwrap_or(handler.handler_pc);
     }
     body.code = new_code;
-    body.spans = new_spans;
+    body.spans = SpanTable::pack(&new_spans);
     Ok(())
 }

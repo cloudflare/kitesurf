@@ -112,6 +112,7 @@ pub(super) fn set_on_proto(
                 Inherited::Refused
             });
         }
+        let header = super::observe_closure_meta(vm, proto, header, atom);
         if header.kind == ObjectKind::TypedArray
             && is_integer_indexed(vm, proto)
             && let Some(index) = canonical_numeric_index(vm, atom)

@@ -691,85 +691,65 @@ fn naming_ops(source: &str) -> usize {
         .sum()
 }
 
+/// The names come with the code of the functions. No instruction defines one for every closure.
 #[test]
 fn single_pass_names_anonymous_functions_after_their_binding() {
     let mut failures = Vec::new();
-    for (source, expected, ops) in [
+    for (source, expected) in [
         (
             "let a = () => 1, b = x => x, c = function () {}; [a.name, b.name, c.name].join()",
             "a,b,c",
-            3,
         ),
         (
             "const a = (x) => { return x; }, b = function () {}; a.name + b.name",
             "ab",
-            2,
         ),
-        (
-            "var a = () => 1, b = function () {}; a.name + b.name",
-            "ab",
-            2,
-        ),
+        ("var a = () => 1, b = function () {}; a.name + b.name", "ab"),
         (
             "function t() { let a = () => 1; const b = function () {}; var c = x => x; \
                 return a.name + b.name + c.name; } t()",
             "abc",
-            3,
         ),
         (
             "function t(p) { var v = 1; var v = () => 2; p = function () {}; \
                 return v.name + p.name; } t()",
             "vp",
-            2,
         ),
         (
             "function t() { for (let f = () => 1; f; ) return f.name; } t()",
             "f",
-            1,
         ),
         (
             "function t() { let f = 0; const set = () => { f = () => 1; }; set(); \
                 return f.name + set.name; } t()",
             "fset",
-            2,
         ),
-        ("var f = 0; f = () => 1; f.name", "f", 1),
-        (
-            "undeclared = function () {}; undeclared.name",
-            "undeclared",
-            1,
-        ),
-        ("var a, b; a = b = () => 1; a.name + b.name", "bb", 1),
-        ("var f; (f = () => 1).name", "f", 1),
+        ("var f = 0; f = () => 1; f.name", "f"),
+        ("undeclared = function () {}; undeclared.name", "undeclared"),
+        ("var a, b; a = b = () => 1; a.name + b.name", "bb"),
+        ("var f; (f = () => 1).name", "f"),
         (
             "let a = (() => 1), b = ( ( function () {} ) ), c = /* c */ (x => x /* d */); \
                 a.name + b.name + c.name",
             "abc",
-            3,
         ),
-        (
-            "function t(p) { p = ((() => 1)); return p.name; } t()",
-            "p",
-            1,
-        ),
+        ("function t(p) { p = ((() => 1)); return p.name; } t()", "p"),
         (
             "var seen; Object.defineProperty(globalThis, 'g', \
                 { set: function (f) { seen = f.name; } }); g = () => 1; seen",
             "g",
-            1,
         ),
         (
             "let f = () => 1; let d = Object.getOwnPropertyDescriptor(f, 'name'); \
                 [d.value, d.writable, d.enumerable, d.configurable].join()",
             "f,false,false,true",
-            1,
         ),
-        ("let f = () => () => 1; f.name + f().name", "f", 1),
+        ("let f = () => () => 1; f.name + f().name", "f"),
     ] {
         let expected = Ok(format!("s{expected}"));
         let (single, ast) = (run_single(source), run_ast(source));
         let count = naming_ops(source);
-        if single.as_ref() != Some(&expected) || ast != expected || count != ops {
+        if single.as_ref() != Some(&expected) || ast != expected || count != 0 {
             failures.push(format!("{source}: {single:?}, ast {ast:?}, {count} ops"));
         }
     }

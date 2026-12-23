@@ -11,7 +11,7 @@ mod from;
 mod from_async;
 mod generic;
 mod iter_slots;
-mod join;
+pub(crate) mod join;
 mod ops;
 pub(crate) use ops::{iterator_at, iterator_step};
 mod sort_host;
@@ -45,26 +45,16 @@ use crate::vm::{
     Callback, ELEMENT_ACCESS_WORK, Vm, get_element, get_property, set_property, with_callback,
 };
 use from::{array_from, array_of};
+pub(crate) use generic::{makes_plain_arrays, present_at, value_at};
 use generic::{
     array_length_writable, charged_dense, construct_species, create_data_property_or_throw,
-    define_values, delete_at, dense_mutable, elements_have_holes, has_at, index_atom, is_callable,
-    present_at, proto_range_clear, put_at, species_info, to_object, value_at,
+    charged_dense_range, define_values, delete_at, dense_mutable, has_at, index_atom, is_callable,
+    proto_range_clear, put_at, shiftable, species_info, to_object,
 };
 
 const SYMBOL_CONCAT_SPREADABLE: SymbolId = SYMBOL_IS_CONCAT_SPREADABLE;
 const SYMBOL_ITERATOR: SymbolId = WELL_KNOWN_ITERATOR;
-pub(super) const ITER_PROTO_SLOT: &str = "\0ksArrayIterProto";
-pub(super) const ITER_TARGET_SLOT: &str = "\0ksArrayIterTarget";
-pub(super) const ITER_INDEX_SLOT: &str = "\0ksArrayIterIndex";
-pub(super) const ITER_KIND_SLOT: &str = "\0ksArrayIterKind";
-
-const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
-
 #[rustfmt::skip] pub(crate) fn create_array_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, kind: i32) -> R<Value> { ops::make_array_iterator(vm, host, this, kind) }
-pub(super) fn hidden_iter_atom(vm: &mut Vm, name: &str) -> Atom {
-    let raw = vm.atoms.intern(name);
-    Atom::from_symbol(SymbolId(raw.0 | PRIVATE_SYMBOL_BIT))
-}
 pub(super) const MAX_SAFE_LENGTH_U64: u64 = 9_007_199_254_740_991;
 const MAX_SAFE_LENGTH: u64 = MAX_SAFE_LENGTH_U64;
 const MAX_ARRAY_LENGTH: u64 = u32::MAX as u64;
@@ -94,7 +84,7 @@ pub fn install_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     intrinsics.array_values = crate::builtins::object::own_entry(vm, array_proto, values)
         .and_then(|entry| entry.value.as_object());
     vm.intrinsics.array_values = intrinsics.array_values;
-    let slot = hidden_iter_atom(vm, ITER_PROTO_SLOT);
+    let slot = Atom::ARRAY_ITER_PROTO;
     if let Some(entry) = crate::builtins::object::own_entry(vm, array_proto, slot)
         && let Some(proto) = entry.value.as_object()
     {
@@ -132,7 +122,7 @@ fn install_array(
         _ => ctor(vm, host, "Array", array_ctor, Some(array_proto)),
     };
     if let Some(ctor_id) = ctor_value.as_object() {
-        let prototype_atom = vm.atoms.intern("prototype");
+        let prototype_atom = crate::atom::Atom::PROTOTYPE;
         let _ = crate::builtins::object::define_data(
             vm,
             ctor_id,
@@ -148,7 +138,7 @@ fn install_array(
     from_async::install(vm, host, ctor_value);
 
     let proto_value = Value::from_object(array_proto);
-    let constructor_atom = vm.atoms.intern("constructor");
+    let constructor_atom = crate::atom::Atom::CONSTRUCTOR;
     let _ = crate::builtins::object::define_data(
         vm,
         array_proto,
@@ -690,7 +680,10 @@ fn array_push(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
                 .is_some_and(|total| total <= MAX_DENSE_ARRAY_LEN)
                 && proto_range_clear(vm, id, len, count32)
                 && let Some(elements) = ensure_elements(vm, id)
-                && let Some(mut kind) = vm.heap.elements.get_mut(elements)
+                && let Some(mut kind) = (match count32 {
+                    1 => vm.heap.elements.get_mut_at(elements, len),
+                    _ => vm.heap.elements.get_mut(elements),
+                })
                 && let Some(len) = array_ops::push_dense(&mut kind, args)
             {
                 return Ok(Value::from_number(f64::from(len)));
@@ -713,11 +706,15 @@ fn array_pop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Va
     let this = to_object(vm, host, this)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        if let Some(id) = this
-            .as_object()
-            .filter(|&id| dense_mutable(vm, id) && !elements_have_holes(vm, id))
+        // Only the last element matters. Looking for holes in all of them would make emptying an
+        // array quadratic.
+        if let Some(id) = this.as_object().filter(|&id| dense_mutable(vm, id))
             && let Some(elements) = vm.heap.elements_of(id)
-            && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
+            && vm.heap.elements.get(elements).is_some_and(|kind| {
+                let last = kind.len().checked_sub(1).and_then(|last| kind.get(last));
+                !matches!(kind, ElementsKind::Sparse(_)) && last.is_none_or(|item| !item.is_empty())
+            })
+            && let Some(mut kind) = vm.heap.elements.get_mut_to_pop(elements)
         {
             return Ok(array_ops::pop_dense(&mut kind).unwrap_or(Value::UNDEFINED));
         }
@@ -745,7 +742,7 @@ fn array_shift(
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let len = length_of(vm, host, this)?;
-        if let Some(id) = charged_dense(vm, this, len)?
+        if let Some(id) = shiftable(vm, this, len)?
             && let Some(elements) = vm.heap.elements_of(id)
             && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
         {
@@ -907,7 +904,7 @@ fn array_fill(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
         let end = normalize_index_u64(vm, host, arg(args, 2), len, len)?;
         if start < end
             && let (Ok(start32), Ok(end32)) = (u32::try_from(start), u32::try_from(end))
-            && let Some(id) = charged_dense(vm, this, end - start)?
+            && let Some(id) = charged_dense_range(vm, this, end - start, 0..0)?
             && proto_range_clear(vm, id, start32, end32 - start32)
             && let Some(elements) = vm.heap.elements_of(id)
             && let Some(mut kind) = vm.heap.elements.get_mut(elements)
@@ -939,11 +936,12 @@ fn array_copy_within(
         if count == 0 {
             return Ok(this);
         }
+        let touched = start.min(target)..start.max(target) + count;
         if let (Ok(start32), Ok(target32), Ok(count32)) = (
             u32::try_from(start),
             u32::try_from(target),
             u32::try_from(count),
-        ) && let Some(id) = charged_dense(vm, this, count)?
+        ) && let Some(id) = charged_dense_range(vm, this, count, touched)?
             && let Some(elements) = vm.heap.elements_of(id)
             && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
             && array_ops::copy_within_dense(&mut kind, start32, target32, count32)

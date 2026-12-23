@@ -8,6 +8,7 @@
 use crate::heap::{ObjHeader, ObjectKind, SlabClass};
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
+use crate::vm::frame::FRAME_IS_SAMPLED;
 
 /// Instances get the largest size until this many of them have shown what they need. The
 /// prototype keeps the record, because every instance leads to it, whoever constructs it.
@@ -39,18 +40,33 @@ fn keep_need(vm: &mut Vm, proto: ObjectId, mut header: ObjHeader, count: u32) {
     vm.heap.set_header(proto, &header);
 }
 
-pub(crate) fn class_for(vm: &Vm, proto: Option<ObjectId>) -> SlabClass {
+/// The size of a new instance, and the frame flag for a constructor whose instance still counts
+/// as a sample. Prototypes without a record never need any.
+fn class_for(vm: &Vm, proto: Option<ObjectId>) -> (SlabClass, u16) {
     match proto.and_then(|proto| record(vm, proto)) {
         Some((_, word)) if samples(word) >= SAMPLES => {
             let need = (word >> NEED_SHIFT) & 0xFF;
-            SlabClass::for_prop_count(need.max(1) as u16)
+            (SlabClass::for_prop_count(need.max(1) as u16), 0)
         }
-        _ => SlabClass::Class3,
+        Some(_) => (SlabClass::Class3, FRAME_IS_SAMPLED),
+        None => (SlabClass::Class3, 0),
     }
 }
 
-/// Called when a constructor returns, with the object it has initialized.
+/// Allocates what `new` hands to a constructor, together with the flag for its frame. The
+/// prototype must be reachable from something else.
 #[inline]
+pub(crate) fn create(vm: &mut Vm, proto: Option<ObjectId>) -> (Value, u16) {
+    let (class, sampled) = class_for(vm, proto);
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.shape = ShapeId::EMPTY;
+    header.proto = proto;
+    let id = vm.rooted_alloc_object(class, header);
+    (Value::from_object(id), sampled)
+}
+
+/// Called when a constructor with `FRAME_IS_SAMPLED` returns, with the object it has
+/// initialized.
 pub(crate) fn learn(vm: &mut Vm, instance: Value) {
     let proto = instance.as_object().and_then(|id| vm.heap.proto_of(id));
     if let Some(proto) = proto
@@ -94,6 +110,7 @@ pub(crate) fn outgrown(vm: &mut Vm, id: ObjectId, count: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use crate::Engine;
+    use crate::counters::{Event, total};
 
     fn room(engine: &mut Engine, source: &str) -> u8 {
         let source = format!("globalThis.probe = {source}; 0");
@@ -159,13 +176,14 @@ mod tests {
         let writes: String = (0..20).map(|i| format!("this.p{i} = {i};")).collect();
         let setup = format!("var Big = function () {{ {writes} }}; new Big; new Big; 0");
         engine.eval_script(&setup).expect("setup");
+        let before = total(Event::Buffer);
         assert_eq!(room(&mut engine, "new Big"), 8);
+        assert_eq!(total(Event::Buffer) - before, 1);
         let vm = &mut engine.realm_mut().vm;
         let atom = vm.atoms.intern("probe");
         let object = vm.global_binding(atom).expect("probe").value;
-        let outside = vm.heap.header(object.as_object().expect("object")).aux;
-        let values = vm.heap.overflows.get_raw(outside).expect("values");
-        assert_eq!((values.len(), values.capacity()), (12, 12));
+        let object = object.as_object().expect("object");
+        assert_eq!(vm.heap.outside_room(object), 16);
     }
 
     #[test]

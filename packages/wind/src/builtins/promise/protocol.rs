@@ -14,7 +14,7 @@ use crate::error::ErrorKind;
 use crate::heap::{NativeSlots, ObjectKind, ReactionTarget};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::{Vm, get_property, is_callable, value_is_constructor};
+use crate::vm::{Vm, get_property, is_callable, lookup_data, value_is_constructor};
 
 use super::{functions, reactions, state};
 
@@ -134,7 +134,7 @@ pub(super) fn new_capability(
     {
         vm.root_temp(resolve);
         vm.root_temp(reject);
-        let target = ReactionTarget::Functions { resolve, reject };
+        let target = ReactionTarget::functions(resolve, reject);
         return Ok(Capability { promise, target });
     }
     let message = "Promise capability resolve/reject is not callable";
@@ -147,7 +147,9 @@ pub(super) fn capability_functions(vm: &mut Vm, capability: &Capability) -> (Val
     match capability.target {
         ReactionTarget::Nothing => (Value::UNDEFINED, Value::UNDEFINED),
         ReactionTarget::Promise(promise) => state::resolving_functions(vm, promise),
-        ReactionTarget::Functions { resolve, reject } => (resolve, reject),
+        ReactionTarget::Functions { resolve, reject } => {
+            (Value::from_object(resolve), Value::from_object(reject))
+        }
     }
 }
 
@@ -161,6 +163,7 @@ pub(super) fn resolve_target(
         ReactionTarget::Nothing => {}
         ReactionTarget::Promise(promise) => state::resolve_promise(vm, host, promise, value),
         ReactionTarget::Functions { resolve, .. } => {
+            let resolve = Value::from_object(resolve);
             vm.call_value(resolve, Value::UNDEFINED, &[value], host)?;
         }
     }
@@ -177,6 +180,7 @@ pub(super) fn reject_target(
         ReactionTarget::Nothing => {}
         ReactionTarget::Promise(promise) => state::reject_promise(vm, host, promise, reason),
         ReactionTarget::Functions { reject, .. } => {
+            let reject = Value::from_object(reject);
             vm.call_value(reject, Value::UNDEFINED, &[reason], host)?;
         }
     }
@@ -210,7 +214,14 @@ fn get_shared(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, atom: At
     object_get(vm, host, holder, atom, target)
 }
 
+/// Most objects that settle a promise have no `then`, such as the results of an iterator. For
+/// their prototypes a cache knows that. It gives no answer where finding out runs other code.
 pub(super) fn get_then(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<Value> {
+    if let Some(id) = target.as_object()
+        && let Some(then) = lookup_data(vm, id, vm.atom_then)
+    {
+        return Ok(then);
+    }
     get_shared(vm, host, target, vm.atom_then)
 }
 

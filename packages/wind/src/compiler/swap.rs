@@ -9,9 +9,10 @@ use crate::compiler::bytecode::*;
 use crate::error::{ErrorKind, JsError};
 use crate::host::CodeStore;
 use crate::value::{ChunkId, Value};
+use crate::vm::CallFrame;
 
 const MAGIC: &[u8; 4] = b"KSJB";
-pub(crate) const SWAP_VERSION: u16 = 3;
+pub(crate) const SWAP_VERSION: u16 = 4;
 
 fn corrupt(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
@@ -109,6 +110,7 @@ impl<'a> Reader<'a> {
 
 fn write_body(body: &ChunkBody, w: &mut Writer) -> Result<(), JsError> {
     w.u32(body.name.0);
+    w.u32(body.inferred_name.0);
     w.u16(body.flags.0);
     w.u16(body.param_count);
     w.u16(body.length);
@@ -130,17 +132,26 @@ fn write_body(body: &ChunkBody, w: &mut Writer) -> Result<(), JsError> {
     for chunk in &body.child_chunks {
         w.u32(chunk.0.get());
     }
-    w.u32(body.spans.len() as u32);
-    for span in &body.spans {
-        w.u32(span.start);
-        w.u32(span.end);
-    }
+    write_spans(&body.spans, w);
     w.u32(body.source_span.start);
     w.u32(body.source_span.end);
     w.u32(body.body_start);
     w.u8(body.expected_slots);
     w.u8(body.ctor_samples);
     Ok(())
+}
+
+fn write_spans(spans: &SpanTable, w: &mut Writer) {
+    w.u32(spans.words);
+    w.u32(spans.origin);
+    w.u32(spans.runs.len() as u32);
+    w.out.extend_from_slice(&spans.runs);
+    w.u32(spans.index.len() as u32);
+    for checkpoint in &spans.index {
+        w.u32(checkpoint.word);
+        w.u32(checkpoint.byte);
+        w.u32(checkpoint.start);
+    }
 }
 
 fn write_atoms(atoms: &[Atom], w: &mut Writer) {
@@ -209,6 +220,7 @@ pub fn serialize_chunk(body: &ChunkBody) -> Vec<u8> {
 fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
     let mut r = Reader::new(body_bytes);
     let name = Atom(r.u32()?);
+    let inferred_name = Atom(r.u32()?);
     let flags = ChunkFlags(r.u16()?);
     let param_count = r.u16()?;
     let length = r.u16()?;
@@ -231,6 +243,7 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
     }
     Ok(ChunkBody {
         name,
+        inferred_name,
         flags,
         param_count,
         length,
@@ -352,13 +365,26 @@ fn read_children(r: &mut Reader<'_>) -> Result<Vec<ChunkId>, JsError> {
     Ok(out)
 }
 
-fn read_spans(r: &mut Reader<'_>) -> Result<Vec<crate::error::Span>, JsError> {
+fn read_spans(r: &mut Reader<'_>) -> Result<SpanTable, JsError> {
+    let words = r.u32()?;
+    let origin = r.u32()?;
     let len = r.len()?;
-    let mut out = Vec::with_capacity(len.min(65_536));
+    let runs = r.take(len)?.into();
+    let len = r.len()?;
+    let mut index = Vec::with_capacity(len.min(4096));
     for _ in 0..len {
-        out.push(crate::error::Span::new(r.u32()?, r.u32()?));
+        index.push(Checkpoint {
+            word: r.u32()?,
+            byte: r.u32()?,
+            start: r.u32()?,
+        });
     }
-    Ok(out)
+    Ok(SpanTable {
+        words,
+        origin,
+        runs,
+        index: index.into(),
+    })
 }
 
 /// Deserializes a chunk serialized by [`serialize_chunk`], validating CRC and bounds.
@@ -397,19 +423,22 @@ pub fn deserialize_chunk(bytes: &[u8]) -> Result<ChunkBody, JsError> {
     read_body(payload)
 }
 
-/// Evicts a resident chunk into `store` when idle and large enough.
+/// Evicts a resident chunk into `store` when it is large enough and none of `frames` runs it.
+/// Those hold addresses into its code, and they are the only record of what is running.
 pub fn evict_chunk(
     chunks: &mut ChunkArena,
+    frames: &[CallFrame],
     id: ChunkId,
     store: &dyn CodeStore,
 ) -> Result<bool, JsError> {
+    chunks.drop_unwanted(store);
     let Some(chunk) = chunks.get_mut(id) else {
         return Err(corrupt("unknown chunk id for eviction"));
     };
-    if chunk.active_frames > 0 {
+    if frames.iter().any(|frame| frame.chunk == id) {
         return Ok(false);
     }
-    let ChunkStorage::Resident(body) = &chunk.storage else {
+    let ChunkStorage::Resident(body) = &mut chunk.storage else {
         return Ok(false);
     };
     if body
@@ -419,6 +448,9 @@ pub fn evict_chunk(
     {
         return Ok(false);
     }
+    // A second evaluation of a class empties the caches of its private members, and it cannot
+    // reach the ones in a store.
+    body.ics.iter_mut().for_each(InlineCache::forget_private);
     let bytes = serialize_chunk(body);
     if bytes.len() < store.min_bytes() {
         return Ok(false);
@@ -439,6 +471,11 @@ pub fn evict_chunk(
             .filter(|v| v.is_gc_managed())
             .collect(),
         atoms: body.referenced_atoms().collect(),
+        children: body.child_chunks.as_slice().into(),
+        name: body.name,
+        inferred_name: body.inferred_name,
+        length: body.length,
+        flags: body.flags.0,
     }));
     Ok(true)
 }
@@ -449,12 +486,14 @@ pub fn restore_chunk(
     id: ChunkId,
     store: &dyn CodeStore,
 ) -> Result<(), JsError> {
+    chunks.drop_unwanted(store);
     let Some(chunk) = chunks.get_mut(id) else {
         return Err(corrupt("unknown chunk id for restore"));
     };
     let (key, byte_len, expected_crc) = match &chunk.storage {
         ChunkStorage::Resident(_) => return Ok(()),
         ChunkStorage::Swapped(meta) => (meta.key, meta.byte_len, meta.crc32),
+        ChunkStorage::Freed(_) => return Err(corrupt("the chunk was freed")),
     };
     let key32 = u32::try_from(key).map_err(|_| corrupt("swapped chunk key out of range"))?;
     let mut bytes = Vec::with_capacity(byte_len as usize);
@@ -466,7 +505,7 @@ pub fn restore_chunk(
     }
     let body = deserialize_chunk(&bytes)?;
     chunk.storage = ChunkStorage::Resident(Box::new(body));
-    chunk.checked = false;
+    chunk.entry = Entry::default();
     store.release(key32, byte_len as usize);
     Ok(())
 }

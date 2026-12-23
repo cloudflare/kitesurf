@@ -147,9 +147,6 @@ impl<'a> SinglePass<'a> {
         if high > f.max_regs {
             f.max_regs = high;
         }
-        if high > f.max_fast_regs {
-            f.max_fast_regs = high;
-        }
         Ok(base as u8)
     }
 
@@ -167,9 +164,6 @@ impl<'a> SinglePass<'a> {
         let high = reg + 1;
         if high > f.max_regs {
             f.max_regs = high;
-        }
-        if high > f.max_fast_regs {
-            f.max_fast_regs = high;
         }
         Ok(reg as u8)
     }
@@ -189,6 +183,15 @@ impl<'a> SinglePass<'a> {
         self.emit_load_prim(PrimKind::Undefined, dst, span);
     }
 
+    /// Initializes a declared variable. In a script the instruction before can be a store of the
+    /// completion value, which is removed if nothing uses it, so it must not grow there.
+    pub(super) fn emit_undefined_local(&mut self, reg: u8, span: Span) {
+        if self.is_root_frame() {
+            return self.emit_undefined(reg, span);
+        }
+        self.ctx_mut().emit_prim_run(PrimKind::Undefined, reg, span);
+    }
+
     pub(super) fn emit_bool(&mut self, value: bool, dst: u8, span: Span) {
         let prim = if value {
             PrimKind::True
@@ -199,29 +202,8 @@ impl<'a> SinglePass<'a> {
     }
 
     pub(super) fn intern_const(&mut self, value: Value) -> R<u16> {
-        let bits = value.to_bits();
-        let f = self.ctx_mut();
-        if f.consts.len() < 8 {
-            if let Some(idx) = f.consts.iter().position(|v| v.to_bits() == bits) {
-                return Ok(idx as u16);
-            }
-        } else if let Some(&idx) = f.const_map.get(&bits) {
-            return u16::try_from(idx).map_err(|_| ());
-        }
-        if f.consts.len() >= u16::MAX as usize {
-            return Err(());
-        }
-        let idx = f.consts.len() as u32;
-        if idx as usize == 8 && f.const_map.is_empty() {
-            for (i, entry) in f.consts.iter().enumerate() {
-                f.const_map.insert(entry.to_bits(), i as u32);
-            }
-        }
-        f.consts.push(value);
-        if idx as usize >= 8 {
-            f.const_map.insert(bits, idx);
-        }
-        Ok(idx as u16)
+        let index = self.ctx_mut().add_const(value).ok_or(())?;
+        u16::try_from(index).map_err(|_| ())
     }
 
     pub(super) fn emit_const_value(&mut self, dst: u8, value: Value, span: Span) -> R<()> {
@@ -243,19 +225,18 @@ impl<'a> SinglePass<'a> {
     }
 
     pub(super) fn emit_string_units(&mut self, dst: u8, units: &[u16], span: Span) -> R<()> {
-        let id = self.heap.strings.intern_utf16(units);
-        self.emit_const_value(dst, Value::from_string(id), span)
+        let value = self.string_const_value(units);
+        self.emit_const_value(dst, value, span)
     }
 
     pub(super) fn string_const_value(&mut self, units: &[u16]) -> Value {
-        let id = self.heap.strings.intern_utf16(units);
-        Value::from_string(id)
+        Value::from_string(self.heap.strings.literal(units))
     }
 
     pub(super) fn emit_atom_key_const(&mut self, atom: Atom, dst: u8, span: Span) -> R<()> {
         let text = self.atoms.resolve(atom).ok_or(())?;
         let mut units: SmallVec<[u16; 32]> = SmallVec::new();
-        units.extend(text.encode_utf16());
+        units.extend(crate::names::to_units(text));
         let value = self.string_const_value(&units);
         self.emit_const_value(dst, value, span)
     }
@@ -344,27 +325,34 @@ impl<'a> SinglePass<'a> {
     }
 
     pub(super) fn name_last_closure(&mut self, name: Atom) -> bool {
-        let Some(child) = self.last_closure_chunk else {
-            return false;
-        };
-        let Some(index) = child.0.get().checked_sub(self.base_chunk + 1) else {
-            return false;
-        };
-        let Some(body) = self.built.get_mut(index as usize) else {
+        let child = self.last_closure_chunk;
+        let Some(body) = child.and_then(|child| self.built_body(child)) else {
             return false;
         };
         body.name = name;
         true
     }
 
-    // The chunk cannot carry an inferred name: a page may pick "eval" or "script", which
-    // scope lookup takes for an eval frame, and stack traces would start to print it.
+    /// The code of a function in this script. Most of the time it is the one finished last.
+    /// Numbers cannot be turned into positions, because freed ones are used again.
+    fn built_body(&mut self, child: ChunkId) -> Option<&mut ChunkBody> {
+        let mut built = self.built.iter_mut().enumerate().rev();
+        let found = built.find(|&(index, _)| self.chunks.upcoming(index) == child);
+        found.map(|(_, body)| body)
+    }
+
     pub(super) fn emit_define_function_name(
         &mut self,
         value_reg: u8,
         name: Atom,
         span: Span,
     ) -> R<()> {
+        let child = self.ctx().last_closure(value_reg);
+        if let Some(body) = child.and_then(|child| self.built_body(child))
+            && body.infer_name(name)
+        {
+            return Ok(());
+        }
         let mark = self.temp_mark();
         let text = self.alloc_temp()?;
         self.emit_atom_key_const(name, text, span)?;

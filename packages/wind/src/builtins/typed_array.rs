@@ -447,7 +447,7 @@ fn install_ta_ctor(
         let mut header = vm.heap.header(ctor_object);
         header.proto = Some(ta_ctor);
         vm.heap.set_header(ctor_object, &header);
-        let proto_atom = vm.atoms.intern("prototype");
+        let proto_atom = crate::atom::Atom::PROTOTYPE;
         let _ = define_data(
             vm,
             ctor_object,
@@ -567,7 +567,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     tag_ctor(vm, ab_ctor_value, TAG_AB);
     set_prop(vm, &mut host, ab_value, "constructor", ab_ctor_value);
     if let Some(id) = ab_ctor_value.as_object() {
-        let atom = vm.atoms.intern("prototype");
+        let atom = crate::atom::Atom::PROTOTYPE;
         let _ = define_data(vm, id, atom, ab_value, PropertyFlags::NONE);
     }
     install_species_getter(vm, &mut host, ab_ctor_value, ab_species_getter);
@@ -591,7 +591,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     tag_ctor(vm, sab_ctor_value, TAG_SAB);
     set_prop(vm, &mut host, sab_value, "constructor", sab_ctor_value);
     if let Some(id) = sab_ctor_value.as_object() {
-        let atom = vm.atoms.intern("prototype");
+        let atom = crate::atom::Atom::PROTOTYPE;
         let _ = define_data(vm, id, atom, sab_value, PropertyFlags::NONE);
     }
     install_species_getter(vm, &mut host, sab_ctor_value, ab_species_getter);
@@ -672,9 +672,9 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         vm.exit_roots(base);
         return;
     };
-    let proto_atom = vm.atoms.intern("prototype");
+    let proto_atom = crate::atom::Atom::PROTOTYPE;
     let _ = define_data(vm, ta_ctor, proto_atom, ta_value, PropertyFlags::NONE);
-    let ctor_atom = vm.atoms.intern("constructor");
+    let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
     let _ = define_data(vm, ta_proto, ctor_atom, ta_ctor_value, METHOD_FLAGS);
     install_species_getter(vm, &mut host, ta_ctor_value, ta_species_getter);
     let _ = ta_ctor;

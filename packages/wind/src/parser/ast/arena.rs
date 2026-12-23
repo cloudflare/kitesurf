@@ -10,6 +10,7 @@ use super::{
     PatProp, PropAst, PropId, Range, Stmt, StmtId, StmtKind, StrId, SwitchCase, TemplatePart,
     VarDeclarator,
 };
+use crate::atom::Atom;
 use crate::error::Span;
 
 #[derive(Debug)]
@@ -31,6 +32,11 @@ impl StringPool {
             strs: vec![StrSpan { start: 0, len: 0 }],
             utf16: Vec::new(),
         }
+    }
+
+    fn reserve(&mut self, strs: usize, units: usize) {
+        self.strs.reserve(strs);
+        self.utf16.reserve(units);
     }
 
     fn mark(&self) -> (usize, usize) {
@@ -146,6 +152,7 @@ pub struct AstArena {
     pub import_spec_list: Vec<ImportSpecifier>,
     pub export_spec_list: Vec<ExportSpecifier>,
     pub import_attr_list: Vec<ImportAttrAst>,
+    pub name_list: Vec<Atom>,
     pub strings: StringPool,
 }
 
@@ -179,6 +186,7 @@ pub struct ArenaMark {
     import_spec_list: usize,
     export_spec_list: usize,
     import_attr_list: usize,
+    name_list: usize,
     strings: (usize, usize),
 }
 
@@ -219,30 +227,33 @@ impl AstArena {
             import_spec_list: Vec::new(),
             export_spec_list: Vec::new(),
             import_attr_list: Vec::new(),
+            name_list: Vec::new(),
             strings: StringPool::new(),
         }
     }
 
-    /// Creates an arena with modest capacities hinted from the source size.
+    /// Creates an arena that has room for most of the tree of minified code. For other code it
+    /// is too large, but memory that nothing writes to costs little until it is freed again.
     pub(crate) fn with_source_hint(source_len: usize) -> Self {
         let mut arena = Self::new();
         let hint = source_len.min(256 * 1024);
         if hint < 256 {
             return arena;
         }
-        arena.exprs.reserve(hint / 24);
-        arena.expr_list.reserve(hint / 128);
-        arena.stmts.reserve(hint / 64);
-        arena.stmt_list.reserve(hint / 80);
-        arena.pats.reserve(hint / 96);
-        arena.pat_list.reserve(hint / 160);
+        arena.exprs.reserve(hint / 5);
+        arena.expr_list.reserve(hint / 32);
+        arena.stmts.reserve(hint / 32);
+        arena.stmt_list.reserve(hint / 32);
+        arena.pats.reserve(hint / 48);
+        arena.pat_list.reserve(hint / 96);
         arena.functions.reserve(hint / 192);
         arena.classes.reserve(hint / 1024);
         arena.class_elem_list.reserve(hint / 384);
         arena.props.reserve(hint / 224);
         arena.prop_list.reserve(hint / 224);
-        arena.declarator_list.reserve(hint / 192);
+        arena.declarator_list.reserve(hint / 96);
         arena.array_elem_list.reserve(hint / 512);
+        arena.strings.reserve(hint / 96, hint / 8);
         arena
     }
 
@@ -270,6 +281,7 @@ impl AstArena {
             import_spec_list: self.import_spec_list.len(),
             export_spec_list: self.export_spec_list.len(),
             import_attr_list: self.import_attr_list.len(),
+            name_list: self.name_list.len(),
             strings: self.strings.mark(),
         }
     }
@@ -297,6 +309,7 @@ impl AstArena {
         self.import_spec_list.truncate(mark.import_spec_list);
         self.export_spec_list.truncate(mark.export_spec_list);
         self.import_attr_list.truncate(mark.import_attr_list);
+        self.name_list.truncate(mark.name_list);
         self.strings.rewind(mark.strings);
     }
 
@@ -461,6 +474,17 @@ impl AstArena {
         let start = range.start as usize;
         let end = start + range.len as usize;
         &self.import_attr_list[start..end]
+    }
+
+    #[inline]
+    pub fn names(&self, range: Range) -> &[Atom] {
+        let start = range.start as usize;
+        let end = start + range.len as usize;
+        &self.name_list[start..end]
+    }
+
+    pub(crate) fn append_names(&mut self, items: impl IntoIterator<Item = Atom>) -> Range {
+        append_owned(&mut self.name_list, items)
     }
 
     pub(crate) fn append_exprs(&mut self, items: &[ExprId]) -> Range {

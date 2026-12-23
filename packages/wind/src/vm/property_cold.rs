@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 //! Cold ordinary-object dictionary, definition, and key-enumeration helpers.
 use crate::atom::Atom;
-use crate::builtins::proxy;
+use crate::builtins::{boxed_string, proxy};
 use crate::error::JsError;
 use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_SEALED, ObjectKind, ObjHeader, SlabClass};
 use crate::host::{HostHooks, PropDesc};
@@ -57,8 +57,9 @@ fn dense_element(vm: &Vm, header: ObjHeader, atom: Atom) -> Option<Value> {
     let value = vm.heap.elements.get_elem(elements, index)?;
     (!value.is_empty()).then_some(value)
 }
-fn shape_chain_props(vm: &Vm, shape: ShapeId) -> Vec<(Atom, u16, PropertyFlags)> {
-    let mut entries = Vec::new();
+type ShapeProps = smallvec::SmallVec<[(Atom, u16, PropertyFlags); 16]>;
+fn shape_chain_props(vm: &Vm, shape: ShapeId) -> ShapeProps {
+    let mut entries = ShapeProps::new();
     let mut cursor = shape;
     while cursor.is_dynamic() {
         let Some(data) = vm.heap.shapes.shape(cursor) else {
@@ -141,16 +142,18 @@ pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> 
         return Ok(());
     }
     let props = shape_chain_props(vm, header.shape);
-    let mut dict = DictObject::with_capacity(props.len() + 1);
+    // An object that starts out as a dictionary would otherwise allocate for its first property
+    // and again for the second.
+    let mut dict = DictObject::with_capacity((props.len() + 1).max(4));
     for (atom, offset, flags) in props {
         let value = read_own_slot(vm, id, header, offset);
-        dict.insert(atom, flags, value, Value::UNDEFINED);
+        dict.append(atom, flags, value);
     }
-    if header.aux != 0 && header.shape.is_dynamic() {
-        vm.heap.overflows.free_raw(header.aux);
+    if let Some(buffer) = vm.heap.overflow_of(&header) {
+        vm.heap.free_overflow(buffer);
     }
     if header.kind == ObjectKind::Array {
-        let length_atom = vm.atoms.intern("length");
+        let length_atom = Atom::LENGTH;
         if !dict.contains_key(length_atom) {
             let len = header.elements.map_or(0, |e| vm.heap.elements.len(e));
             let val = Value::from_number(f64::from(len));
@@ -181,7 +184,7 @@ pub(crate) fn define_data_property(
     flags: PropertyFlags,
 ) -> Result<bool, JsError> {
     if super::call_cold::is_user_private(vm, atom) {
-        return super::call_cold::def_private(vm, id, atom, value, flags);
+        return super::private_members::def_private(vm, id, atom, value, flags);
     }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
@@ -236,7 +239,7 @@ pub(crate) fn define_accessor_property(
     setter: Value,
 ) -> Result<bool, JsError> {
     if super::call_cold::is_user_private(vm, atom) {
-        return super::call_cold::def_accessor(vm, id, atom, getter, setter);
+        return super::private_members::def_accessor(vm, id, atom, getter, setter);
     }
     let header = vm.heap.header(id);
     if header.shape != ShapeId::DICT {
@@ -413,6 +416,14 @@ pub(super) fn get_on_object(
         let value = proxy::proxy_get(vm, host, id, atom, recv)?;
         return Ok(Some((Some(value), None)));
     }
+    // Reading is the one thing that works without properties: scripts go through the characters
+    // of a boxed string, but hardly ever list or change them.
+    if header.kind == ObjectKind::BoxedString
+        && let Some(index) = atom_index(vm, atom)
+    {
+        let unit = boxed_string::character(vm, id, index);
+        return Ok(Some((unit, header.proto)));
+    }
     let header = super::observe_closure_meta(vm, id, header, atom);
     if header.kind == ObjectKind::TypedArray
         && is_integer_indexed(vm, id)
@@ -558,7 +569,7 @@ fn delete_dense_element(kind: &mut crate::heap::ElementsKind, index: u32) {
         *slot = Value::EMPTY;
     }
 }
-fn remove_dense_element(vm: &mut Vm, id: ObjectId, index: u32) -> Result<bool, JsError> {
+pub(super) fn remove_dense_element(vm: &mut Vm, id: ObjectId, index: u32) -> Result<bool, JsError> {
     let header = vm.heap.header(id);
     let Some(elements_id) = header.elements else {
         return Ok(true);
@@ -641,9 +652,12 @@ fn delete_own_key(
                 dict.remove(atom);
             }
         } else {
-            let mut next = header;
-            next.shape = new_shape;
-            vm.heap.set_header(id, &next);
+            // The place stays, and the collector reads all places. Without this the value would
+            // live for as long as the object does.
+            if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
+                write_own_slot(vm, id, slot.offset, Value::UNDEFINED)?;
+            }
+            vm.heap.set_shape(id, new_shape);
         }
     }
     bump_proto_if_needed(vm, id);
@@ -666,7 +680,7 @@ fn delete_property_raw(
     let Some(id) = value.as_object() else {
         return Ok(true);
     };
-    if let Some(deleted) = super::plain_object::delete(vm, id, atom) {
+    if let Some(deleted) = super::plain_object::delete(vm, id, atom, false) {
         return Ok(deleted);
     }
     let header = vm.heap.header(id);
@@ -710,6 +724,9 @@ pub(crate) fn delete_index(
     target: Value,
     key: Value,
 ) -> Result<bool, JsError> {
+    if super::keyed::delete(vm, target, key) {
+        return Ok(true);
+    }
     // The error needs the key as well, and a page must not see its conversion twice.
     let key = if key.is_object() && !target.is_nullish() {
         let atom = super::ops::value_to_atom(vm, host, key)?;
@@ -772,6 +789,8 @@ pub fn own_enumerable_keys(
         }
         return Ok(out);
     }
+    boxed_string::store_characters(vm, id);
+    let header = vm.heap.header(id);
     let mut keys: Vec<Value> = Vec::new();
     // Typed array elements live outside the element storage walked below, and an index past
     // a shrunken or detached buffer no longer names a property.
@@ -906,19 +925,6 @@ pub fn get_own_property_desc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: 
     if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) { let value = read_own_slot(vm, id, header, slot.offset); return Ok(Some(PropDesc::data(value, slot.flags.is_writable(), slot.flags.contains(PropertyFlags::ENUMERABLE), slot.flags.contains(PropertyFlags::CONFIGURABLE)))); }
     synthetic_own_desc(vm, host, id, header, atom)
 }
-/// Builds an iterator result object `{ value, done }`.
-pub(crate) fn make_iter_result(vm: &mut Vm, value: Value, done: bool) -> Result<Value, JsError> {
-    let base = vm.enter_roots();
-    vm.root_temp(value);
-    let mut header = ObjHeader::new(ObjectKind::Ordinary);
-    header.proto = vm.intrinsics.object_proto;
-    let done = if done { Value::TRUE } else { Value::FALSE };
-    let properties = [(Atom::VALUE, value), (Atom::DONE, done)];
-    let flags = PropertyFlags::DEFAULT;
-    let id = super::iter::object_with(vm, SlabClass::Class1, header, flags, properties);
-    vm.exit_roots(base);
-    Ok(Value::from_object(id))
-}
 /// Implements the `in` operator with dense elements and proxy support.
 pub(crate) fn has_property_full(
     vm: &mut Vm,
@@ -927,7 +933,7 @@ pub(crate) fn has_property_full(
     atom: Atom,
 ) -> Result<bool, JsError> {
     if super::call_cold::is_user_private(vm, atom) {
-        return super::call_cold::has_private(vm, value, atom);
+        return super::private_members::has_private(vm, value, atom);
     }
     let Some(mut current) = value.as_object() else {
         if value.is_string() && atom == Atom::LENGTH {

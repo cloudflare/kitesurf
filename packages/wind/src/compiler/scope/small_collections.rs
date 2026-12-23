@@ -54,6 +54,11 @@ impl UpvalueCache {
         }
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.list.clear();
+        self.index = None;
+    }
+
     pub(crate) fn from_pairs(pairs: Vec<(u32, u16)>) -> Self {
         let mut cache = UpvalueCache::default();
         for (id, value) in pairs {

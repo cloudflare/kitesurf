@@ -27,6 +27,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::atom::{Atom, AtomTable};
+use crate::compiler::buffers::BufferPool;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::FuncCtx;
 use crate::compiler::scope::{AtomSet, Binding, BindingKind, Resolved, ScopeFrame, UpvalueCache};
@@ -75,13 +76,13 @@ pub(super) struct SinglePass<'a> {
     pub heap: &'a mut Heap,
     pub atoms: &'a mut AtomTable,
     pub chunks: &'a mut ChunkArena,
-    base_chunk: u32,
     pub built: Vec<ChunkBody>,
     pub lex: Lexer<'a>,
     pub cur: Token,
     peeked: Option<Token>,
     ident_cache: IdentCache,
     scratch_jump: Vec<bool>,
+    buffers: BufferPool,
     pub funcs: Vec<FuncCtx>,
     pub cur_func: usize,
     pub next_binding_id: u32,
@@ -128,19 +129,18 @@ impl<'a> SinglePass<'a> {
         let mut ident_cache = IdentCache::new();
         let mut lex = Lexer::new(source);
         let cur = lex.lex(atoms, &mut ident_cache)?;
-        let base_chunk = chunks.len() as u32;
         let built_cap = (source.len() / 96).clamp(8, 4096);
         Ok(Self {
             heap,
             atoms,
             chunks,
-            base_chunk,
             built: Vec::with_capacity(built_cap),
             lex,
             cur,
             peeked: None,
             ident_cache,
             scratch_jump: Vec::new(),
+            buffers: BufferPool::default(),
             funcs: Vec::new(),
             cur_func: 0,
             next_binding_id: 1,
@@ -176,6 +176,7 @@ impl<'a> SinglePass<'a> {
         for body in self.built.drain(..) {
             self.chunks.push(body);
         }
+        self.heap.external.set_code_bytes(self.chunks.page_bytes());
         Ok(root)
     }
 
@@ -299,8 +300,8 @@ impl<'a> SinglePass<'a> {
         FuncCtx {
             parent,
             strict,
-            code: Vec::with_capacity(24),
-            spans: Vec::with_capacity(24),
+            code: Vec::new(),
+            spans: Vec::new(),
             consts: Vec::new(),
             const_map: FxHashMap::default(),
             chunk_atoms: Vec::new(),
@@ -321,15 +322,15 @@ impl<'a> SinglePass<'a> {
             wide_locals_next: WIDE_SLOT_BASE,
             temp_live: 0,
             max_regs: 1,
-            max_fast_regs: 1,
             scopes: SmallVec::new(),
             func_scope: 0,
-            used_scratch: false,
+            locals: Default::default(),
             name,
             flags: 0,
             param_count: 0,
             kept_arguments: 0,
             eval: Default::default(),
+            body: crate::parser::ast::Range::EMPTY,
             source_span: Span::default(),
             text_span: Span::default(),
             body_label: None,
@@ -345,12 +346,15 @@ impl<'a> SinglePass<'a> {
             checks_uninitialized_this: false,
             this_initialized: false,
             prove_this_initialized: false,
+            steps_before_jump: false,
         }
     }
 
     pub(super) fn push_func(&mut self, parent: Option<usize>, strict: bool, name: Atom) {
         let index = self.funcs.len();
-        self.funcs.push(Self::new_frame(parent, strict, name));
+        let mut frame = Self::new_frame(parent, strict, name);
+        self.buffers.lend(&mut frame);
+        self.funcs.push(frame);
         self.unresolved.push(Vec::new());
         self.dst_stack.push(self.pending_dst.take());
         self.fresh_stack.push(self.fresh_dst.take());
@@ -668,11 +672,7 @@ impl<'a> SinglePass<'a> {
 
     pub(super) fn finish_block_function(&mut self, parent: usize, terminated: bool) -> R<ChunkId> {
         if !terminated {
-            let mark = self.temp_mark();
-            let dst = self.alloc_temp()?;
-            self.emit_undefined(dst, Span::default());
-            self.emit_abx(Opcode::Return, dst, 0, Span::default());
-            self.free_temps(mark);
+            self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, Span::default());
         }
         self.finish_function(parent)
     }
@@ -684,32 +684,30 @@ impl<'a> SinglePass<'a> {
         self.pending_dst = self.dst_stack.pop().unwrap_or(None);
         self.fresh_dst = self.fresh_stack.pop().unwrap_or(None);
         crate::compiler::resolve_jumps(&mut f).map_err(|_| ())?;
-        let max_regs = if f.used_scratch {
-            f.max_regs.max(256)
-        } else {
-            f.max_regs.max(1)
-        };
+        let max_regs = f.max_regs.max(1);
         if f.source_span.end != u32::MAX {
             let end = self.cur_span().end;
             if end > f.source_span.end {
                 f.source_span.end = end;
             }
         }
+        let finished = self.buffers.finish(&mut f);
         let mut body = ChunkBody {
             name: f.name,
+            inferred_name: Atom::INVALID,
             flags: ChunkFlags(f.flags),
             param_count: f.param_count,
             length: f.param_count,
             max_regs,
-            code: f.code,
+            code: finished.code,
             consts: f.consts,
             atoms: f.chunk_atoms,
-            ics: f.ics,
+            ics: finished.ics,
             pics: Vec::new(),
             upvalues: f.upvalues,
             handlers: Vec::new(),
             child_chunks: f.child_chunks,
-            spans: f.spans,
+            spans: finished.spans,
             source_span: f.source_span,
             text_span: f.text_span,
             body_start: 0,
@@ -718,8 +716,7 @@ impl<'a> SinglePass<'a> {
         };
         super::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
         super::verify::verify_chunk_inner(&body).map_err(|_| ())?;
-        let raw = self.base_chunk + self.built.len() as u32 + 1;
-        let id = ChunkId::new(core::num::NonZeroU32::new(raw).ok_or(())?);
+        let id = self.chunks.upcoming(self.built.len());
         self.built.push(body);
         Ok(id)
     }

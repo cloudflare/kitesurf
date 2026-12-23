@@ -9,10 +9,11 @@ use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
 
-use super::Vm;
+use super::call::enter_field_init;
 use super::call_cold::{fail, rooted_construct};
+use super::cold_ops::error_outcome;
 use super::frame::{FRAME_HAS_COLD, FRAME_IS_CONSTRUCT};
-use super::{property, upvalue};
+use super::{ExtOutcome, Vm, property, upvalue};
 
 /// What an arrow with `super()` captured from its constructor, which may have returned by now.
 /// Without it, everything is in the frame of the constructor.
@@ -130,9 +131,28 @@ pub(crate) fn super_construct(
     }
     Ok(value)
 }
+
+/// Sets the fields of the object that the running constructor works on.
+pub(super) fn init_fields(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, instr_pc: u32) -> ExtOutcome {
+    let Some(frame) = vm.frames.last().copied() else {
+        return ExtOutcome::Unhandled;
+    };
+    let Some(init) = field_init(vm, frame.closure) else {
+        return ExtOutcome::Unhandled;
+    };
+    let object = vm.regs[frame.reg_base as usize];
+    if enter_field_init(vm, init, object, instr_pc) {
+        return ExtOutcome::Pushed;
+    }
+    match vm.call_value(init, object, &[], host) {
+        Ok(_) => ExtOutcome::Continue,
+        Err(error) => error_outcome(vm, instr_pc, error),
+    }
+}
+
 /// The function that sets the fields of instances of the class with this constructor. It belongs
 /// to that class alone: a subclass from another script has its own under the same name.
-pub(super) fn field_init(vm: &Vm, constructor: ObjectId) -> Option<Value> {
+fn field_init(vm: &Vm, constructor: ObjectId) -> Option<Value> {
     let home = upvalue::closure_home(vm, constructor)?;
     let name = crate::compiler::private_atom(Atom::FIELD_INIT);
     property::own_private(vm, home, name).map(|(_, value, _)| value)

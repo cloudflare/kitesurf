@@ -44,7 +44,7 @@ impl SinglePass<'_> {
             if !self.ctx().break_stack.is_empty() {
                 return Err(());
             }
-            self.emit_undefined(reg, span);
+            self.emit_undefined_local(reg, span);
             return Ok(());
         }
         if matches!(self.cur.kind, Tk::Keyword(Kw::Function)) {

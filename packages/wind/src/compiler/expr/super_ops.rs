@@ -8,6 +8,7 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::scope::{Binding, BindingKind, Resolved};
+use super::TargetUse;
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -74,6 +75,13 @@ impl<'a> Compiler<'a> {
         name: Atom,
         span: Span,
     ) -> Result<(), JsError> {
+        let child = self.ctx().last_closure(value_reg);
+        if let Some(chunk) = child.and_then(|child| self.chunks.get_mut(child))
+            && let Some(body) = chunk.as_resident_mut()
+            && body.infer_name(name)
+        {
+            return Ok(());
+        }
         let mark = self.temp_mark();
         let text = self.alloc_temp(span)?;
         self.emit_atom_key_const(name, text, span)?;
@@ -495,19 +503,19 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span, None)?;
+        let lv = self.prepare_lvalue(target, span, TargetUse::Unknown)?;
         let result = self.store_lvalue(&lv, value_reg, span);
         self.free_temps(mark);
         result
     }
 
-    /// Evaluates the parts of an assignment target. `value` is the only code that runs before
-    /// the store; without it, every part is copied in case something changes a local.
+    /// Evaluates the parts of an assignment target. `usage` tells which code runs before the
+    /// store, so that a part whose local cannot change until then needs no copy.
     pub(crate) fn prepare_lvalue(
         &mut self,
         target: ExprId,
         span: Span,
-        value: Option<ExprId>,
+        usage: TargetUse,
     ) -> Result<super::LValue, JsError> {
         let node = self.arena.expr(super::unwrap_paren(self.arena, target));
         match &node.kind {
@@ -532,19 +540,16 @@ impl<'a> Compiler<'a> {
                     MemberProp::Expr(key) => self.may_change_local(*object, key)?,
                     _ => false,
                 };
-                let direct = !key_changes_object && self.stays_until_store(*object, value)?;
+                let stays = match usage.value() {
+                    Some(value) => !self.may_change_local(*object, value)?,
+                    None => false,
+                };
+                let direct = !key_changes_object && stays;
                 let obj = match direct || immutable_object {
                     true => self.try_direct_local(*object)?,
                     false => None,
                 };
-                let obj = match obj {
-                    Some(reg) => reg,
-                    None => {
-                        let tmp = self.alloc_temp(span)?;
-                        self.compile_expr_to(*object, tmp)?;
-                        tmp
-                    }
-                };
+                let obj = self.reg_or_temp(obj, *object, span)?;
                 match property {
                     MemberProp::Ident(atom) => {
                         if let Some(slot) = self.ic_slot(*atom) {
@@ -560,31 +565,10 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     MemberProp::Private(atom) => Ok(super::LValue::Private { obj, atom: *atom }),
-                    MemberProp::Expr(key_expr) => {
-                        let direct = match self.stays_until_store(*key_expr, value)? {
-                            true => self.try_direct_local(*key_expr)?,
-                            false => None,
-                        };
-                        let key = match direct {
-                            Some(reg) => reg,
-                            None => {
-                                let key = self.alloc_temp(span)?;
-                                self.compile_expr_to(*key_expr, key)?;
-                                key
-                            }
-                        };
-                        Ok(super::LValue::Elem { obj, key })
-                    }
+                    MemberProp::Expr(key) => self.prepare_element(obj, *key, usage, span),
                 }
             }
             _ => Err(JsError::syntax("invalid assignment target", node.span)),
-        }
-    }
-
-    fn stays_until_store(&mut self, part: ExprId, value: Option<ExprId>) -> Result<bool, JsError> {
-        match value {
-            Some(value) => Ok(!self.may_change_local(part, value)?),
-            None => Ok(false),
         }
     }
 
@@ -727,6 +711,12 @@ impl<'a> Compiler<'a> {
             super::LValue::Elem { obj, key } => {
                 self.emit_abc(Opcode::GetElemRef, dst, *obj, *key, span);
             }
+            super::LValue::ElemAt { .. } => {
+                return Err(JsError::new(
+                    ErrorKind::InternalError,
+                    "computed index prepared for a write only",
+                ));
+            }
             super::LValue::Private { obj, atom } => {
                 self.emit_private_get(dst, *obj, *atom, span)?;
             }
@@ -792,6 +782,10 @@ impl<'a> Compiler<'a> {
             },
             super::LValue::Elem { obj, key } => {
                 self.emit_abc(Opcode::SetElem, *obj, *key, value, span);
+            }
+            super::LValue::ElemAt { obj, key, index } => {
+                self.emit_abc(Opcode::SetElemAt, *obj, *key, value, span);
+                self.emit(index.word(), span);
             }
             super::LValue::Private { obj, atom } => {
                 self.emit_private_set(*obj, *atom, value, span)?;

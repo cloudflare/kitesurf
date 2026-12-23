@@ -262,7 +262,8 @@ impl WindRuntime {
 
     pub fn evict_page_chunk(&mut self, id: ChunkId) -> Result<bool, JsError> {
         let store = &self.code_store;
-        evict_chunk(&mut self.page.vm_mut().chunks, id, store)
+        let vm = self.page.vm_mut();
+        evict_chunk(&mut vm.chunks, &vm.frames, id, store)
     }
 
     pub fn restore_page_chunk(&mut self, id: ChunkId) -> Result<(), JsError> {
@@ -294,7 +295,7 @@ impl WindRuntime {
                         let pics: usize = body.pics.iter().map(pic_size).sum();
                         let ics = body.ics.len() * std::mem::size_of::<InlineCache>() + pics;
                         ic_bytes += ics as u64;
-                        map_bytes += body.spans.len() as u64 * 8;
+                        map_bytes += body.spans.bytes() as u64;
                         let nested = body.upvalues.len() * std::mem::size_of::<UpvalueDesc>()
                             + body.handlers.len() * std::mem::size_of::<ExceptionHandler>();
                         let atoms = body.atoms.len() * std::mem::size_of::<Atom>();
@@ -304,6 +305,7 @@ impl WindRuntime {
                         exchanged += 1;
                         swapped_bytes += u64::from(swapped.byte_len);
                     }
+                    ChunkStorage::Freed(_) => blocks -= 1,
                 }
             }
         }

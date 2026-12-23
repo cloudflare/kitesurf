@@ -7,11 +7,10 @@
 #![forbid(unsafe_code)]
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::ChunkArena;
+use crate::compiler::bytecode::{ChunkArena, ChunkMark};
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as CError;
 use crate::parser::ast::{ExprKind, FnId, Program, StmtKind};
-use crate::value::ChunkId;
 
 /// Parent compiler scope snapshot recorded when a function body was deferred.
 #[derive(Clone, Debug)]
@@ -126,32 +125,31 @@ fn shift_span(span: Span, delta: i64) -> Result<Span, CError> {
     let start = i64::from(span.start) + delta;
     let end = i64::from(span.end) + delta;
     if !(0..=i64::from(u32::MAX)).contains(&start) || !(0..=i64::from(u32::MAX)).contains(&end) {
-        return Err(CError::new(
-            ErrorKind::InternalError,
-            "lazy span shift overflow",
-        ));
+        return Err(shift_overflow());
     }
     Ok(Span::new(start as u32, end as u32))
 }
 
+fn shift_overflow() -> CError {
+    CError::new(ErrorKind::InternalError, "lazy span shift overflow")
+}
+
 pub(crate) fn shift_chunk_spans(
     chunks: &mut ChunkArena,
-    first_id: usize,
+    mark: ChunkMark,
     delta: i64,
 ) -> Result<(), CError> {
-    for index in first_id..chunks.len() {
-        let raw = core::num::NonZeroU32::new(index as u32 + 1)
-            .ok_or_else(|| CError::new(ErrorKind::InternalError, "chunk id overflow"))?;
+    for id in chunks.since(mark).to_vec() {
         let body = chunks
-            .get_mut(ChunkId::new(raw))
+            .get_mut(id)
             .and_then(|chunk| chunk.as_resident_mut())
             .ok_or_else(|| CError::new(ErrorKind::InternalError, "missing lazy chunk"))?;
         body.source_span = shift_span(body.source_span, delta)?;
         if body.text_span.start != body.text_span.end {
             body.text_span = shift_span(body.text_span, delta)?;
         }
-        for span in &mut body.spans {
-            *span = shift_span(*span, delta)?;
+        if !body.spans.shift(delta) {
+            return Err(shift_overflow());
         }
     }
     Ok(())

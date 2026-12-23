@@ -7,13 +7,13 @@
 
 use crate::builtins::{R, arg, err, with_roots};
 use crate::error::ErrorKind;
-use crate::heap::{ObjectKind, PromiseState, Reaction, ReactionTarget};
+use crate::heap::{ObjectKind, Reaction, ReactionTarget};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, caught_value, get_property, is_callable, resume_async_fn, resume_async_generator};
 
 use super::jobs::{Job, enqueue};
-use super::{protocol, state};
+use super::{combinators, protocol, state};
 
 // Resolving with a host promise finds this `then` on the shared prototype, so it has to
 // subscribe through the host: only the host can read the state of its own promise.
@@ -35,13 +35,9 @@ fn host_promise_then(
         })
 }
 
-fn handler(vm: &Vm, args: &[Value], index: usize) -> Value {
+fn handler(vm: &Vm, args: &[Value], index: usize) -> Option<ObjectId> {
     let value = arg(args, index);
-    if is_callable(vm, value) {
-        value
-    } else {
-        Value::UNDEFINED
-    }
+    value.as_object().filter(|_| is_callable(vm, value))
 }
 
 pub(super) fn promise_then(
@@ -70,8 +66,22 @@ pub(super) fn promise_then(
     })
 }
 
-/// Subscribes an `await` to `value`. A value that nothing can observe settling needs no
-/// promise in between, only the turn that the `await` takes in the queue.
+/// Subscribes to `operand`, a promise that `resolve_intrinsic` returned or a primitive value.
+/// Nobody could observe the promise of a primitive, so that only takes its turn in the queue.
+pub(crate) fn wait_for(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    operand: Value,
+    reaction: Reaction,
+) {
+    match state::promise_id(vm, operand) {
+        Some(promise) => state::react_to(vm, host, promise, reaction),
+        None => enqueue(vm, host, Job::react(reaction, Ok(operand))),
+    }
+}
+
+/// Subscribes an `await` to `value`. An error comes from a `constructor` or `then` that the
+/// page defined, and then nothing waits.
 pub(crate) fn await_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -79,17 +89,14 @@ pub(crate) fn await_value(
     reaction: Reaction,
 ) -> R<()> {
     if !value.is_object() {
-        let job = Job::react(reaction, PromiseState::Fulfilled, value);
-        enqueue(vm, host, job);
+        wait_for(vm, host, value, reaction);
         return Ok(());
     }
     with_roots(vm, |vm| {
         vm.root_temp(value);
         reaction.visit(&mut |value| vm.root_temp(value));
-        let promise = resolve_intrinsic(vm, host, value)?;
-        if let Some(promise) = promise.as_object() {
-            state::react_to(vm, host, promise, reaction);
-        }
+        let operand = resolve_intrinsic(vm, host, value)?;
+        wait_for(vm, host, operand, reaction);
         Ok(())
     })
 }
@@ -143,11 +150,16 @@ pub(super) fn run(
                 Ok(value) => (on_fulfilled, value),
                 Err(reason) => (on_rejected, reason),
             };
-            if handler.is_undefined() {
+            let Some(handler) = handler else {
                 return finish(vm, host, target, outcome);
-            }
+            };
             let outcome = vm
-                .call_value(handler, Value::UNDEFINED, &[value], host)
+                .call_value(
+                    Value::from_object(handler),
+                    Value::UNDEFINED,
+                    &[value],
+                    host,
+                )
                 .map_err(|error| caught_value(vm, &error));
             finish(vm, host, target, outcome)
         }
@@ -166,6 +178,10 @@ pub(super) fn run(
             resume_async_generator(vm, host, generator, stage, outcome);
             Ok(())
         }
+        Reaction::Element { combinator, index } => {
+            combinators::finish_element(vm, host, combinator, index, outcome);
+            Ok(())
+        }
     }
 }
 
@@ -175,17 +191,14 @@ pub(super) fn call_then(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     promise: ObjectId,
-    thenable: Value,
-    then: Value,
-) -> R<()> {
-    if let Some(id) = thenable.as_object()
-        && protocol::plain_then(vm, id) == Some(then)
-    {
-        state::react_to(vm, host, id, Reaction::Adopt(promise));
-        return Ok(());
+    thenable: ObjectId,
+    then: ObjectId,
+) {
+    let [then, receiver] = [then, thenable].map(Value::from_object);
+    if protocol::plain_then(vm, thenable) == Some(then) {
+        return state::react_to(vm, host, thenable, Reaction::Adopt(promise));
     }
-    state::call_with_resolving_functions(vm, host, promise, then, thenable);
-    Ok(())
+    state::call_with_resolving_functions(vm, host, promise, then, receiver);
 }
 
 pub(super) fn promise_catch(
@@ -246,7 +259,7 @@ pub(super) fn react_for_prelude(
         let reaction = Reaction::Handlers {
             on_fulfilled: handler(vm, args, 1),
             on_rejected: handler(vm, args, 2),
-            target: ReactionTarget::Functions { resolve, reject },
+            target: ReactionTarget::functions(resolve, reject),
         };
         state::react_to(vm, host, promise, reaction);
         Ok(Value::UNDEFINED)

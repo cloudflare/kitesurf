@@ -144,6 +144,7 @@ pub(super) fn alloc_buffer_parts(
         bytes,
         detached: false,
     });
+    vm.heap.notice_buffers();
     let mut header = ObjHeader::new(ObjectKind::ArrayBuffer);
     header.proto = proto;
     header.payload = u64::from(raw);
@@ -212,11 +213,13 @@ pub(super) fn alloc_view_flags(
     proto: Option<ObjectId>,
     extra_flags: u16,
 ) -> ObjectId {
+    let data = vm.heap.header(buf).payload as u32;
     let raw = vm.heap.typed_arrays.alloc_raw(TypedArrayData {
         buffer: Some(buf),
         byte_offset,
         length,
         kind,
+        data,
     });
     let mut header = ObjHeader::new(ObjectKind::TypedArray);
     header.proto = proto;
@@ -321,7 +324,7 @@ pub(super) fn ctor_id(vm: &Vm, this: Value, expected: u64) -> R<ObjectId> {
 }
 /// Reads the `prototype` property of a constructor.
 pub(super) fn ctor_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor: ObjectId) -> R<ObjectId> {
-    let atom = vm.atoms.intern("prototype");
+    let atom = crate::atom::Atom::PROTOTYPE;
     let value = get_property(vm, host, Value::from_object(ctor), atom)?;
     value.as_object().ok_or(te("bad constructor prototype"))
 }
@@ -412,7 +415,7 @@ pub(super) fn require_ctor_context(
 
 pub(super) fn lock_ctor_prototype(vm: &mut Vm, ctor: Value, proto: ObjectId) {
     if let Some(id) = ctor.as_object() {
-        let atom = vm.atoms.intern("prototype");
+        let atom = crate::atom::Atom::PROTOTYPE;
         let _ = define_data(vm, id, atom, Value::from_object(proto), PropertyFlags::NONE);
     }
 }
@@ -657,6 +660,7 @@ pub(super) fn alloc_ta_filled(
             byte_offset: 0,
             length,
             kind: kind.code(),
+            data: vm.heap.header(buf).payload as u32,
         };
         let mut data = buffer_mut(vm, buf)?;
         for (index, &element) in elements.iter().enumerate() {

@@ -13,6 +13,7 @@ mod invalidation;
 mod missing;
 mod outside;
 mod receivers;
+mod wide;
 
 #[derive(Debug, PartialEq, Eq)]
 struct SlowPaths {
@@ -99,7 +100,8 @@ fn one_shape_with_many_prototypes_stays_fast() {
 #[test]
 fn builtins_stored_as_dictionaries_stay_fast() {
     assert_fast(
-        "var list = [1, 2], gone = { a: 1, b: 2, m() { return this.b } }; delete gone.a; \
+        "var list = [1, 2], gone = { get a() { return 1 }, b: 2, m() { return this.b } }; \
+         delete gone.a; \
          const named = function () { return 1 };",
         "Math.sqrt(4); Math.PI; list.indexOf(2); gone.b; gone.m(); gone.hasOwnProperty('b'); \
          named.call(null); named.prototype",
@@ -162,6 +164,21 @@ fn a_collection_does_not_cost_a_site_its_cache() {
     run(&mut engine, "spin(10)");
     assert_eq!(total(Event::ReadMiss), before);
     assert_eq!(pic_tables(&engine), tables);
+}
+
+/// `length` on an ordinary dictionary is an own data property, unlike the ones arrays and
+/// typed arrays take from their elements.
+#[test]
+fn dictionary_length_stays_on_the_fast_path() {
+    assert_fast(
+        "var d = {}; for (let i = 0; i < 20; i++) d['k' + i] = i; d.length = 3;",
+        "d.length; d.k0",
+    );
+    assert_fast("var a = [1, 2], s = 'abc';", "a.length; s.length");
+    assert_fast(
+        "var a = [1, 2], t = new Uint8Array(2);",
+        "a.length; t.length",
+    );
 }
 
 #[test]

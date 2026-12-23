@@ -14,8 +14,15 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
-use super::ic::{Found, answered_by_kind, cached_getter, cached_setter, describe, find, may_add};
-use super::call::{enter_getter, enter_setter};
+use super::ic::{
+    Entered, Found, answered_by_kind, cached_getter, describe, find, may_add, may_have_accessor,
+};
+use super::call::{
+    enter_get, enter_get_element, enter_getter, enter_set, enter_set_element, enter_setter,
+};
+use super::call_cold::is_private_atom;
+use super::private_ops::{self, PrivateSite};
+use super::dispatch::bool_value;
 use super::upvalue::creates_on_first_use;
 use super::{OpResult, Vm};
 use super::{exception, property};
@@ -24,12 +31,12 @@ const OVERFLOW_BIT: u32 = 1 << 31;
 const SLOT_MASK: u32 = !OVERFLOW_BIT;
 const PIC_CAPACITY: usize = 8;
 
-fn load_ic(vm: &Vm, chunk: ChunkId, index: usize) -> Option<InlineCache> {
+pub(super) fn load_ic(vm: &Vm, chunk: ChunkId, index: usize) -> Option<InlineCache> {
     let body = vm.chunks.get(chunk)?.as_resident()?;
     body.ics.get(index).copied()
 }
 
-fn store_ic(vm: &mut Vm, chunk: ChunkId, index: usize, cache: InlineCache) {
+pub(super) fn store_ic(vm: &mut Vm, chunk: ChunkId, index: usize, cache: InlineCache) {
     if let Some(body) = vm
         .chunks
         .get_mut(chunk)
@@ -110,7 +117,12 @@ fn same_case(existing: &PicEntry, entry: &PicEntry) -> bool {
     existing.shape == entry.shape && entry_kind(existing) == entry_kind(entry)
 }
 
-fn add_pic_entry(vm: &mut Vm, chunk: ChunkId, cache: InlineCache, entry: PicEntry) -> InlineCache {
+pub(super) fn add_pic_entry(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    cache: InlineCache,
+    entry: PicEntry,
+) -> InlineCache {
     let current = make_entry(cache.shape, cache.slot_or_pic, cache.aux);
     let single = match cache.kind() {
         // Starting over with a new table would leak one each time the site filled it again.
@@ -169,7 +181,7 @@ fn add_pic_entry(vm: &mut Vm, chunk: ChunkId, cache: InlineCache, entry: PicEntr
     next
 }
 
-fn describe_own_get(
+pub(super) fn describe_own_get(
     vm: &Vm,
     id: ObjectId,
     header: ObjHeader,
@@ -216,7 +228,8 @@ fn describe_get(
         return Some(make_entry(header.shape, 0, aux));
     }
     if header.shape == ShapeId::DICT {
-        if answered_by_kind(vm, atom) {
+        let by_kind = header.kind != ObjectKind::Ordinary || header.elements.is_some();
+        if is_private_atom(atom) || (by_kind && answered_by_kind(vm, atom)) {
             return None;
         }
         let kind = match find(vm, id, atom)? {
@@ -228,7 +241,7 @@ fn describe_get(
     if header.kind == ObjectKind::Proxy || property::shape_has_prop(vm, header.shape, atom) {
         return None;
     }
-    if creates_on_first_use(header, atom) {
+    if creates_on_first_use(vm, header, atom) {
         return None;
     }
     let (kind, holder, offset) = describe(vm, header.proto?, atom)?;
@@ -446,6 +459,21 @@ fn populate_set_ic(
         store_ic(vm, chunk, ic_index, next);
         return next;
     }
+    if header.shape == ShapeId::DICT
+        && vm.global_object != Some(id)
+        && let Some(entry) = property::own_private(vm, id, atom)
+        && !entry.0.is_accessor()
+        && entry.0.is_writable()
+    {
+        let next = InlineCache {
+            shape: ShapeId::DICT,
+            slot_or_pic: 0,
+            aux: pack_kind(IcKind::Dictionary),
+            ..cache
+        };
+        store_ic(vm, chunk, ic_index, next);
+        return next;
+    }
     cache
 }
 
@@ -456,21 +484,42 @@ pub(super) fn error_outcome(vm: &mut Vm, instr_pc: u32, error: JsError) -> OpRes
 #[allow(clippy::too_many_arguments)]
 /// Reads a property for `GetPropIc`. A getter may have become the top frame, and `Caught` lets
 /// the loop continue there.
+#[inline(always)]
 pub(crate) fn read_prop_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    chunk: ChunkId,
     word: u32,
     obj: Value,
     instr_pc: u32,
 ) -> OpResult {
+    super::call::store_pc(vm, instr_pc + 1);
+    // Getters can read each other without a single call, and setters can assign to each other. All
+    // that this needs is still in the registers of the instruction.
+    vm.safe_point(host);
+    let Some(chunk) = vm.top_frame().map(|frame| frame.chunk) else {
+        return OpResult::Unhandled;
+    };
     let ic_index = usize::from(decode_c(word));
-    if let Some(cache) = load_ic(vm, chunk, ic_index)
-        && enter_getter(vm, cache, obj, decode_a(word), instr_pc)
-    {
-        return OpResult::Caught;
+    let dest = decode_a(word);
+    let Some(cache) = load_ic(vm, chunk, ic_index) else {
+        return error_outcome(
+            vm,
+            instr_pc,
+            JsError::new(ErrorKind::InternalError, "inline cache index out of range"),
+        );
+    };
+    if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
+        return private_ops::read(vm, host, site, obj, Some(dest));
     }
-    get_prop_ic(vm, host, chunk, ic_index, obj, instr_pc)
+    let entered = if may_have_accessor(cache.aux) {
+        match enter_getter(vm, cache, obj, dest, instr_pc) {
+            Entered::Entered => return OpResult::Caught,
+            other => other,
+        }
+    } else {
+        Entered::Absent
+    };
+    get_prop_ic_with(vm, host, chunk, ic_index, cache, obj, instr_pc, entered)
 }
 
 pub(crate) fn get_prop_ic(
@@ -482,15 +531,38 @@ pub(crate) fn get_prop_ic(
     instr_pc: u32,
 ) -> OpResult {
     super::call::store_pc(vm, instr_pc + 1);
-    #[cfg(test)]
-    crate::counters::count(crate::counters::Event::ReadMiss);
-    let Some(cache) = load_ic(vm, chunk, ic_index) else {
+    let cache = load_ic(vm, chunk, ic_index);
+    if let Some(site) = cache.and_then(|c| PrivateSite::of(c, chunk, ic_index, instr_pc)) {
+        return private_ops::read(vm, host, site, obj, None);
+    }
+    let Some(cache) = cache else {
         return error_outcome(
             vm,
             instr_pc,
             JsError::new(ErrorKind::InternalError, "inline cache index out of range"),
         );
     };
+    let entered = if may_have_accessor(cache.aux) {
+        cached_getter(vm, cache, obj).map_or(Entered::Absent, Entered::Failed)
+    } else {
+        Entered::Absent
+    };
+    get_prop_ic_with(vm, host, chunk, ic_index, cache, obj, instr_pc, entered)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_prop_ic_with(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    chunk: ChunkId,
+    ic_index: usize,
+    cache: InlineCache,
+    obj: Value,
+    instr_pc: u32,
+    entered: Entered,
+) -> OpResult {
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::ReadMiss);
     if let Some(id) = obj.as_string()
         && cache.atom == Atom::LENGTH
     {
@@ -521,7 +593,17 @@ pub(crate) fn get_prop_ic(
                 Err(error) => exception::raise_error(vm, instr_pc, error),
             };
         }
-        if let Some(getter) = cached_getter(vm, cache, obj) {
+        if header.kind == ObjectKind::Proxy
+            && let Some(result) = enter_get(vm, obj, cache.atom, instr_pc)
+        {
+            return result;
+        }
+        if cache.atom == Atom::LENGTH
+            && let Some(length) = super::upvalue::unasked_length(vm, header)
+        {
+            return OpResult::Value(length);
+        }
+        if let Entered::Failed(getter) = entered {
             if !property::is_callable(vm, getter) {
                 return OpResult::Value(Value::UNDEFINED);
             }
@@ -555,6 +637,28 @@ pub(crate) fn get_prop_ic(
     }
 }
 
+/// Reads `object[key]` when that calls nothing, or a character of a string. `EMPTY` leaves the
+/// read to `get_elem_slow`. An `Option` or a result would go through memory.
+#[inline(never)]
+pub(super) fn get_elem_by_name(vm: &mut Vm, object: Value, key: Value) -> Value {
+    let found = match object.as_object() {
+        Some(id) => super::keyed::read(vm, id, key),
+        None => super::fast_ops::string_char(vm, object, key),
+    };
+    found.unwrap_or(Value::EMPTY)
+}
+
+/// Assigns `object[key] = value` when that calls nothing and is allowed. Otherwise it returns
+/// false and has changed nothing. A write to the global object also has to reach its binding.
+#[inline(never)]
+pub(super) fn set_elem_by_name(vm: &mut Vm, object: Value, key: Value, value: Value) -> bool {
+    let id = object
+        .as_object()
+        .filter(|&id| vm.global_object != Some(id));
+    id.is_some_and(|id| super::keyed::write(vm, id, key, value))
+}
+
+#[inline(never)]
 pub(crate) fn get_elem_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -564,11 +668,6 @@ pub(crate) fn get_elem_slow(
     instr_pc: u32,
 ) -> OpResult {
     super::call::store_pc(vm, instr_pc + 1);
-    // The main loop does not try this itself, as even an unused check there slows down code
-    // that only reads arrays.
-    if let Some(value) = super::fast_ops::string_char(vm, obj, key) {
-        return OpResult::Value(value);
-    }
     if let Some(slot) = key_slot
         && key.is_object()
         && !obj.is_nullish()
@@ -579,12 +678,63 @@ pub(crate) fn get_elem_slow(
         };
         vm.regs[slot] = key;
     }
-    match property::get_element(vm, host, obj, key) {
+    read_element(vm, host, obj, key, instr_pc)
+}
+
+/// Reads what `keyed::read` leaves alone: getters, exotic objects, primitives and keys that had to
+/// be converted. Plain objects never get here, so they do not pay for the check for a proxy.
+#[inline(never)]
+fn read_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    object: Value,
+    key: Value,
+    instr_pc: u32,
+) -> OpResult {
+    if is_proxy(vm, object) {
+        // Traps can use each other's proxies without a call, just like getters.
+        vm.safe_point(host);
+        if let Some(result) = enter_get_element(vm, object, key, instr_pc) {
+            return result;
+        }
+    }
+    match property::get_element(vm, host, object, key) {
         Ok(value) => OpResult::Value(value),
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }
 }
 
+fn is_proxy(vm: &Vm, object: Value) -> bool {
+    object
+        .as_object()
+        .is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Proxy)
+}
+
+/// The same for an assignment that `keyed::write` leaves alone. Those to arrays are among them,
+/// which grow or have holes.
+#[inline(never)]
+fn write_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    key: Value,
+    value: Value,
+    strict: bool,
+    instr_pc: u32,
+) -> OpResult {
+    if is_proxy(vm, target) {
+        vm.safe_point(host);
+        if let Some(result) = enter_set_element(vm, target, key, value, instr_pc) {
+            return result;
+        }
+    }
+    match property::set_element(vm, host, target, key, value, strict) {
+        Ok(_) => OpResult::Value(Value::TRUE),
+        Err(error) => exception::raise_error(vm, instr_pc, error),
+    }
+}
+
+#[inline(never)]
 pub(crate) fn set_elem_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -613,8 +763,47 @@ pub(crate) fn set_elem_slow(
             Err(error) => exception::raise_error(vm, instr_pc, error),
         };
     }
-    match property::set_element(vm, host, target, key, value, strict) {
-        Ok(_) => OpResult::Value(Value::TRUE),
+    write_element(vm, host, target, key, value, strict, instr_pc)
+}
+
+/// Assigns to an object of the embedder or to a proxy. The assignments to all other objects need
+/// none of this, and should not have to make room for it on the stack.
+#[inline(never)]
+fn set_elsewhere(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    (chunk, ic_index): (ChunkId, usize),
+    cache: InlineCache,
+    target: Value,
+    value: Value,
+    instr_pc: u32,
+) -> OpResult {
+    let strict = is_strict_frame(vm);
+    let header = target.as_object().map(|id| vm.heap.header(id));
+    let written = if let Some(header) = header.filter(|header| header.kind == ObjectKind::Host) {
+        if cache.kind() == IcKind::Uninitialized {
+            let mut next = cache;
+            next.shape = header.shape;
+            next.slot_or_pic = 0;
+            next.aux = pack_kind(IcKind::HostDirect);
+            store_ic(vm, chunk, ic_index, next);
+        }
+        let written = host.host_set_prop(vm, header.host_handle(), target, cache.atom, value);
+        match written {
+            Ok(false) if strict => Err(JsError::new(
+                ErrorKind::TypeError,
+                "cannot set property on host object",
+            )),
+            other => other,
+        }
+    } else {
+        if let Some(result) = enter_set(vm, target, cache.atom, value, instr_pc) {
+            return result;
+        }
+        property::set_property(vm, host, target, cache.atom, value, strict)
+    };
+    match written {
+        Ok(written) => OpResult::Value(bool_value(written)),
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }
 }
@@ -632,23 +821,27 @@ fn defines_in_place(vm: &Vm, target: Value, atom: crate::atom::Atom) -> bool {
         ObjectKind::Array => atom == Atom::LENGTH,
         _ => header.shape == ShapeId::PROXY || vm.global_object == Some(id),
     };
-    if special || !header.is_extensible() || creates_on_first_use(header, atom) {
+    if special || !header.is_extensible() || creates_on_first_use(vm, header, atom) {
         return false;
     }
     let existing = property::own_private(vm, id, atom);
     existing.is_none_or(|(flags, _, _)| flags == PropertyFlags::DEFAULT)
 }
 
+#[inline(always)]
 pub(crate) fn set_prop_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    chunk: ChunkId,
     word: u32,
     target: Value,
     value: Value,
     instr_pc: u32,
 ) -> OpResult {
     super::call::store_pc(vm, instr_pc + 1);
+    vm.safe_point(host);
+    let Some(chunk) = vm.top_frame().map(|frame| frame.chunk) else {
+        return OpResult::Unhandled;
+    };
     let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
         return error_outcome(
@@ -657,12 +850,23 @@ pub(crate) fn set_prop_ic(
             JsError::new(ErrorKind::InternalError, "inline cache index out of range"),
         );
     };
-    let strict = is_strict_frame(vm);
     let defines = decode_op(word) == Opcode::DefinePropIc;
-    // A definition replaces an accessor, but it can share its cache with an assignment.
-    if !defines && enter_setter(vm, cache, target, value, instr_pc) {
-        return OpResult::Caught;
+    if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
+        return match defines {
+            true => private_ops::define(vm, site, target, value),
+            false => private_ops::write(vm, host, site, target, value),
+        };
     }
+    let strict = is_strict_frame(vm);
+    // A definition replaces an accessor, but it can share its cache with an assignment.
+    let entered = if !defines && may_have_accessor(cache.aux) {
+        match enter_setter(vm, cache, target, value, instr_pc) {
+            Entered::Entered => return OpResult::Caught,
+            other => other,
+        }
+    } else {
+        Entered::Absent
+    };
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::WriteMiss);
     if defines && !defines_in_place(vm, target, cache.atom) {
@@ -675,27 +879,12 @@ pub(crate) fn set_prop_ic(
     }
     if let Some(id) = target.as_object() {
         let header = vm.heap.header(id);
-        if header.kind == ObjectKind::Host {
-            if cache.kind() == IcKind::Uninitialized {
-                let mut next = cache;
-                next.shape = header.shape;
-                next.slot_or_pic = 0;
-                next.aux = pack_kind(IcKind::HostDirect);
-                store_ic(vm, chunk, ic_index, next);
-            }
-            return match host.host_set_prop(vm, header.host_handle(), target, cache.atom, value) {
-                Ok(true) => OpResult::Value(Value::TRUE),
-                Ok(false) if strict => exception::raise_error(
-                    vm,
-                    instr_pc,
-                    JsError::new(ErrorKind::TypeError, "cannot set property on host object"),
-                ),
-                Ok(false) => OpResult::Value(Value::FALSE),
-                Err(error) => exception::raise_error(vm, instr_pc, error),
-            };
+        if matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy) {
+            let site = (chunk, ic_index);
+            return set_elsewhere(vm, host, site, cache, target, value, instr_pc);
         }
         if !defines
-            && let Some(setter) = cached_setter(vm, cache, target)
+            && let Entered::Failed(setter) = entered
             && property::is_callable(vm, setter)
         {
             return match vm.call_value(setter, target, &[value], host) {

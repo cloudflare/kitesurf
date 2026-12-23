@@ -92,13 +92,17 @@ pub(crate) fn compile_source(
     vm: &mut Vm,
     source: &str,
 ) -> Res<(ModuleStaticInfo, SourceChunks, Vec<ImmutableBinding>)> {
-    let first = vm.chunks.len();
+    let first = vm.chunks.mark();
     let program = parse_module_with_proposals(source, &mut vm.atoms, vm.proposals)?;
     let info = extract_module_info(&program, &mut vm.atoms)?;
     let immutable = collect_immutable(&program);
     let (link, body) =
         compile_linked_module(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks)?;
     vm.attach_source(first, source);
+    // The graph refers to both for as long as it lives, and modules that are linked later need
+    // the names that are in them.
+    vm.chunks.hold(link);
+    vm.chunks.hold(body);
     Ok((info, SourceChunks { link, body }, immutable))
 }
 
@@ -179,10 +183,10 @@ fn rewrite_body(
                     .atoms
                     .get(atom_index as usize)
                     .ok_or_else(|| internal("module atom index"))?;
-                let span = body.spans.get(pc).copied().unwrap_or_default();
                 let immutable_hit = immutable.iter().find(|entry| entry.atom == old);
                 let is_init = immutable_hit
-                    .is_some_and(|entry| entry.init_span.is_some_and(|init| init == span));
+                    .and_then(|entry| entry.init_span)
+                    .is_some_and(|init| body.spans.get(pc) == Some(init));
                 if immutable_hit.is_some() && !is_init && body.max_regs <= 254 {
                     let base = match scratch {
                         Some(base) => base,

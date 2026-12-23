@@ -9,7 +9,9 @@ use std::sync::Arc;
 use rustc_hash::FxHashSet;
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{ChunkArena, ChunkBody, ChunkFlags, Opcode, UpvalueDesc, encode_abx};
+use crate::compiler::bytecode::{
+    ChunkArena, ChunkBody, ChunkFlags, Opcode, UpvalueDesc, encode_abx, trim_list,
+};
 use crate::compiler::emit::Compiler;
 use crate::compiler::lazy::{LazyCompilerSnapshot, find_function_id, shift_chunk_spans, wrapper_offset};
 use crate::compiler::lazy_free::{SpecialAtoms, free_reference_atoms};
@@ -20,6 +22,18 @@ use crate::parser::PError;
 use crate::parser::ast::{FunctionKind, LazyBits};
 use crate::parser::parse_script_rules;
 use crate::value::ChunkId;
+
+/// Eval sources shorter than this compile eagerly. Deferred entries are not freed when a closure
+/// is collected, so a page that calls eval with many small sources would keep each source text.
+pub(crate) const MIN_LAZY_EVAL_SOURCE: usize = 4096;
+
+/// Lazy compilation settings for an eval source that may defer its functions.
+pub(crate) struct EvalLazy<'a> {
+    pub(crate) store: &'a mut Box<LazyStore>,
+    pub(crate) script: u32,
+    pub(crate) policy: LazyPolicy,
+    pub(crate) proposals: bool,
+}
 
 pub const FLAG_STRICT: u16 = ChunkFlags::STRICT;
 pub const FLAG_ARROW: u16 = ChunkFlags::ARROW;
@@ -207,6 +221,32 @@ impl LazyStore {
         }
     }
 
+    /// Drops a function that can never be called, because its stub was freed.
+    /// The text of the script goes with the last one.
+    pub(crate) fn forget(&mut self, id: u32) {
+        if let Some(entry) = self.take_entry(id) {
+            self.free_entry(id);
+            self.release_script(entry.script);
+        }
+    }
+
+    /// Gives back what a burst of late functions has left behind the last one that is alive. No
+    /// compilation is running then, so nothing has to be undone any more.
+    pub(crate) fn trim(&mut self) {
+        self.pending = Vec::new();
+        cut(&mut self.entries, &mut self.entry_free);
+        cut(&mut self.scripts, &mut self.script_free);
+    }
+
+    #[cfg(all(test, not(feature = "gc_zeal")))]
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        let ids =
+            self.entry_free.capacity() + self.script_free.capacity() + self.pending.capacity();
+        self.entries.capacity() * size_of::<Option<Box<LazyEntry>>>()
+            + self.scripts.capacity() * size_of::<Option<LazyScript>>()
+            + ids * size_of::<u32>()
+    }
+
     /// Restores a taken entry so a failed first call can retry.
     pub fn restore_entry(&mut self, id: u32, entry: Box<LazyEntry>) {
         if let Some(slot) = self.entries.get_mut(id as usize) {
@@ -270,6 +310,19 @@ impl LazyStore {
                 visit_snapshot_atoms(snapshot, visit);
             }
         }
+    }
+}
+
+fn cut<T>(slots: &mut Vec<Option<T>>, free: &mut Vec<u32>) {
+    let len = slots
+        .iter()
+        .rposition(Option::is_some)
+        .map_or(0, |at| at + 1);
+    if len < slots.len() {
+        slots.truncate(len);
+        free.retain(|&id| (id as usize) < len);
+        trim_list(slots);
+        trim_list(free);
     }
 }
 
@@ -357,7 +410,7 @@ pub(crate) fn compile_script_source(
     vm: &mut crate::vm::Vm,
     source: &str,
 ) -> Result<ChunkId, JsError> {
-    let first = vm.chunks.len();
+    let first = vm.chunks.mark();
     let program =
         crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
     let mut store = std::mem::take(&mut vm.lazy_store);
@@ -374,9 +427,12 @@ pub(crate) fn compile_script_source(
         script,
     );
     if result.is_ok() {
-        vm.chunks.set_source_text(first, &text);
+        vm.chunks.add_source(first, &text);
     }
     if result.is_err() {
+        // Stubs that stay behind would later free entries that belong to other functions.
+        // Those take over the numbers of the entries that go away here.
+        vm.chunks.truncate(first);
         store.undo_pending();
     }
     store.drop_empty_script(script);
@@ -439,7 +495,7 @@ pub(crate) fn compile_lazy_entry(
             "lazy source did not contain a function",
         )
     })?;
-    let first_id = chunks.len();
+    let first_id = chunks.mark();
     let policy = store.policy;
     let proposals = context.proposals;
     let result = crate::compiler::spill::compile_or_spill(
@@ -493,7 +549,8 @@ pub(crate) fn compile_lazy_entry(
     Ok(chunk_id)
 }
 
-/// Compiles the deferred function behind `lazy_id` into its stub chunk slot in place.
+/// Compiles the deferred function behind `lazy_id` into its stub chunk slot in place. A frame
+/// that runs the stub refers to code that is gone after that, so the caller has to renew it.
 pub(crate) fn compile_lazy_at(
     vm: &mut crate::vm::Vm,
     lazy_id: u32,
@@ -518,7 +575,7 @@ pub(crate) fn compile_lazy_at(
             .chunks
             .get(chunk_id)
             .and_then(|chunk| chunk.source_url.clone());
-        let first_new = vm.chunks.len();
+        let first_new = vm.chunks.mark();
         // A page can call a function that does not compile again and again.
         let undo = |vm: &mut crate::vm::Vm, store: &mut Box<LazyStore>, entry| {
             store.undo_pending();
@@ -540,18 +597,6 @@ pub(crate) fn compile_lazy_at(
                 return Err(error);
             }
         };
-        let max_regs = vm
-            .chunks
-            .get(root)
-            .and_then(|chunk| chunk.as_resident())
-            .map_or(1, |body| usize::from(body.max_regs).max(1));
-        let window = match crate::vm::lazy::lazy_frame_window(vm, max_regs) {
-            Ok(window) => window,
-            Err(error) => {
-                undo(vm, store, entry);
-                return Err(error);
-            }
-        };
         if !vm.chunks.replace_lazy_chunk(chunk_id, root) {
             undo(vm, store, entry);
             return Err(JsError::new(
@@ -559,7 +604,6 @@ pub(crate) fn compile_lazy_at(
                 "lazy chunk replacement failed",
             ));
         }
-        crate::vm::lazy::apply_lazy_frame_window(vm, window);
         vm.lazy_compiled = vm.lazy_compiled.wrapping_add(1);
         vm.lazy_compiled_bytes = vm.lazy_compiled_bytes.wrapping_add(u64::from(
             entry
@@ -568,7 +612,7 @@ pub(crate) fn compile_lazy_at(
                 .saturating_sub(entry.span.source_start),
         ));
         if let Some(url) = url {
-            vm.chunks.set_source_url(first_new, &url);
+            vm.chunks.set_source_url(first_new, url);
         }
         vm.chunks.set_source_text(first_new, &source);
         store.free_entry(lazy_id);
@@ -741,7 +785,7 @@ impl<'a> Compiler<'a> {
         let strict = func.strict || self.funcs[parent].strict;
         let bits = func.lazy;
         let params = func.params;
-        let refs = func.lazy_refs.clone();
+        let refs = self.arena.names(func.lazy_refs).to_vec();
         let func_kind = func.kind;
         let parse_flags = lazy_span_flags(func, strict);
         let free_refs = free_reference_atoms(
@@ -824,7 +868,9 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        self.funcs.pop();
+        if let Some(mut stub) = self.funcs.pop() {
+            self.buffers.take_back(&mut stub);
+        }
         self.cur = parent;
         result?;
         let mut snapshot = self.capture_lazy_snapshot(parent, &refs);

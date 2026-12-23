@@ -138,6 +138,7 @@ import {
   makeNamedNodeMap,
   scopedQuerySelector,
   scopedQuerySelectorAll,
+  scopedQueryElements,
 } from "./collections.js";
 import {
   KsEvent,
@@ -521,7 +522,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   setCloneSteps(runCloneSteps, runCloneStepsDeep);
   setParseFragmentInContext(parseFragmentInContext);
   setDocumentId(DOCUMENT_ID);
-  setScopedQueries(scopedQuerySelector, scopedQuerySelectorAll);
+  setScopedQueries(scopedQuerySelector, scopedQuerySelectorAll, scopedQueryElements);
 
   // Define modelContext and finalize DocumentImpl before `new DocumentImpl()` promotes its
   // prototype to a fast prototype map (redefining ~100 descriptors afterward hits O(N^2)).

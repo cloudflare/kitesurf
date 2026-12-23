@@ -10,11 +10,12 @@ use crate::compiler::bytecode::Opcode;
 use crate::builtins::symbol::SYMBOL_TO_PRIMITIVE;
 use crate::builtins::{bigint_ops, number_ops};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_CALLABLE, ObjectKind};
+use crate::heap::{FLAG_CALLABLE, Heap, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, StringId, Value};
 
 use super::{OpResult, Vm, exception, property};
+pub(crate) use super::string_key::{find_string_atom, string_to_atom};
 
 use num_bigint::BigInt;
 use std::cmp::Ordering;
@@ -109,12 +110,11 @@ fn to_primitive_object(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) ->
         return Err(type_error("Cannot convert object to primitive value"));
     }
     let order = if hint == PrimitiveHint::String {
-        ["toString", "valueOf"]
+        [Atom::TO_STRING, Atom::VALUE_OF]
     } else {
-        ["valueOf", "toString"]
+        [Atom::VALUE_OF, Atom::TO_STRING]
     };
-    for name in order {
-        let atom = vm.atoms.intern(name);
+    for atom in order {
         let method = property::get_property(vm, host, value, atom)?;
         if is_callable(vm, method) {
             let result = vm.call_value(method, value, &[], host)?;
@@ -126,9 +126,27 @@ fn to_primitive_object(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) ->
     Err(type_error("Cannot convert object to primitive value"))
 }
 
+/// Two BigInts are already primitive, so this returns them without running user code.
+#[inline]
+fn to_primitives(
+    vm: &mut Vm,
+    host: Host<'_>,
+    left: Value,
+    right: Value,
+    hint: Hint,
+    numeric: bool,
+) -> Res<Pair> {
+    if left.is_bigint() && right.is_bigint() {
+        return Ok((left, right));
+    }
+    convert_operands(vm, host, left, right, hint, numeric)
+}
+
 /// Converts both operands left to right. `right` is rooted first because the left's valueOf
 /// can overwrite the only register that still held it.
-fn to_primitives(
+#[cold]
+#[inline(never)]
+fn convert_operands(
     vm: &mut Vm,
     host: Host<'_>,
     left: Value,
@@ -185,12 +203,12 @@ pub(crate) fn to_number(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<f64> {
     Err(type_error("cannot convert an object value to a number"))
 }
 
-fn bigint_value(vm: &Vm, value: Value) -> Option<BigInt> {
-    value.as_bigint().and_then(|id| vm.heap.bigint(id).cloned())
+fn bigint_value(heap: &Heap, value: Value) -> Option<&BigInt> {
+    value.as_bigint().and_then(|id| heap.bigint(id))
 }
 
-fn bigint_pair(vm: &Vm, left: Value, right: Value) -> Option<(BigInt, BigInt)> {
-    Some((bigint_value(vm, left)?, bigint_value(vm, right)?))
+fn bigint_pair(heap: &Heap, left: Value, right: Value) -> Option<(&BigInt, &BigInt)> {
+    Some((bigint_value(heap, left)?, bigint_value(heap, right)?))
 }
 
 fn store_bigint(vm: &mut Vm, big: BigInt) -> Value {
@@ -251,6 +269,9 @@ pub(crate) fn to_property_key(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Va
 }
 
 pub(crate) fn value_to_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Atom> {
+    if let Some(id) = key.as_string() {
+        return Ok(string_to_atom(vm, id));
+    }
     let key = to_property_key(vm, host, key)?;
     if let Some(symbol) = key.as_symbol() {
         return Ok(Atom::from_symbol(symbol));
@@ -259,17 +280,6 @@ pub(crate) fn value_to_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Atom
         return Err(type_error("property key is not a string or symbol"));
     };
     Ok(string_to_atom(vm, id))
-}
-
-pub(crate) fn string_to_atom(vm: &mut Vm, id: StringId) -> Atom {
-    if let Some(text) = vm.heap.strings.ascii_text(id) {
-        return vm.atoms.intern_key(id, text);
-    }
-    let mut buffer = [0; 40];
-    if let Some(text) = vm.heap.strings.short_ascii(id, &mut buffer) {
-        return vm.atoms.intern(text);
-    }
-    vm.atoms.intern(&vm.heap.strings.name_text(id))
 }
 
 fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {
@@ -288,7 +298,7 @@ fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {
         return vm.heap.strings.same_text(a, b);
     }
     if left.is_bigint() && right.is_bigint() {
-        return bigint_value(vm, left) == bigint_value(vm, right);
+        return bigint_value(&vm.heap, left) == bigint_value(&vm.heap, right);
     }
     false
 }
@@ -301,17 +311,16 @@ fn bigint_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> Res<O
     } else {
         (right, left)
     };
-    let Some(big) = bigint_value(vm, big) else {
-        return Err(type_error("invalid BigInt operand"));
-    };
+    let invalid = || type_error("invalid BigInt operand");
     let order = if let Some(id) = other.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
-        let parsed = bigint_ops::from_str_ecma(&text);
-        parsed.map(|parsed| big.cmp(&parsed))
-    } else if let Some(other) = bigint_value(vm, other) {
-        Some(big.cmp(&other))
+        let big = bigint_value(&vm.heap, big).ok_or_else(invalid)?;
+        bigint_ops::from_str_ecma(&text).map(|parsed| big.cmp(&parsed))
+    } else if let Some(other) = bigint_value(&vm.heap, other) {
+        Some(bigint_value(&vm.heap, big).ok_or_else(invalid)?.cmp(other))
     } else {
-        bigint_ops::cmp_f64(&big, to_number(vm, host, other)?)
+        let number = to_number(vm, host, other)?;
+        bigint_ops::cmp_f64(bigint_value(&vm.heap, big).ok_or_else(invalid)?, number)
     };
     if left.is_bigint() {
         return Ok(order);
@@ -503,10 +512,11 @@ pub(crate) fn add_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         return text_result(vm, pc, text);
     }
     if left.is_bigint() || right.is_bigint() {
-        let Some((a, b)) = bigint_pair(vm, left, right) else {
+        let Some((a, b)) = bigint_pair(&vm.heap, left, right) else {
             return bigint_mix_error(vm, pc);
         };
-        return OpResult::Value(store_bigint(vm, a + b));
+        let result = a + b;
+        return OpResult::Value(store_bigint(vm, result));
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
@@ -521,10 +531,11 @@ pub(crate) fn sub_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
-        let Some((a, b)) = bigint_pair(vm, left, right) else {
+        let Some((a, b)) = bigint_pair(&vm.heap, left, right) else {
             return bigint_mix_error(vm, pc);
         };
-        return OpResult::Value(store_bigint(vm, a - b));
+        let result = a - b;
+        return OpResult::Value(store_bigint(vm, result));
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
@@ -533,6 +544,7 @@ pub(crate) fn sub_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
     OpResult::Value(Value::from_number(a - b))
 }
 
+#[inline(never)]
 pub(crate) fn add_imm_slow(
     vm: &mut Vm,
     host: Host<'_>,
@@ -584,10 +596,11 @@ pub(crate) fn mul_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
-        let Some((a, b)) = bigint_pair(vm, left, right) else {
+        let Some((a, b)) = bigint_pair(&vm.heap, left, right) else {
             return bigint_mix_error(vm, pc);
         };
-        return OpResult::Value(store_bigint(vm, a * b));
+        let result = a * b;
+        return OpResult::Value(store_bigint(vm, result));
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
@@ -602,10 +615,11 @@ pub(crate) fn div_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
-        let Some((a, b)) = bigint_pair(vm, left, right) else {
+        let Some((a, b)) = bigint_pair(&vm.heap, left, right) else {
             return bigint_mix_error(vm, pc);
         };
-        return bigint_result(vm, pc, bigint_ops::div(&a, &b));
+        let result = bigint_ops::div(&mut vm.bigint_scratch, a, b);
+        return bigint_result(vm, pc, result);
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
@@ -620,10 +634,11 @@ pub(crate) fn mod_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
-        let Some((a, b)) = bigint_pair(vm, left, right) else {
+        let Some((a, b)) = bigint_pair(&vm.heap, left, right) else {
             return bigint_mix_error(vm, pc);
         };
-        return bigint_result(vm, pc, bigint_ops::rem(&a, &b));
+        let result = bigint_ops::rem(&mut vm.bigint_scratch, a, b);
+        return bigint_result(vm, pc, result);
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
@@ -646,15 +661,15 @@ pub(crate) fn bitwise_slow(
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
-        let Some((a, b)) = bigint_pair(vm, left, right) else {
+        let Some((a, b)) = bigint_pair(&vm.heap, left, right) else {
             return bigint_mix_error(vm, pc);
         };
         let result = match op {
-            Opcode::BitAnd => Ok(bigint_ops::and(&a, &b)),
-            Opcode::BitOr => Ok(bigint_ops::or(&a, &b)),
-            Opcode::BitXor => Ok(bigint_ops::xor(&a, &b)),
-            Opcode::Shl => bigint_ops::shl(&a, &b),
-            Opcode::Shr => bigint_ops::shr(&a, &b),
+            Opcode::BitAnd => Ok(bigint_ops::and(a, b)),
+            Opcode::BitOr => Ok(bigint_ops::or(a, b)),
+            Opcode::BitXor => Ok(bigint_ops::xor(a, b)),
+            Opcode::Shl => bigint_ops::shl(a, b),
+            Opcode::Shr => bigint_ops::shr(a, b),
             _ => Err(type_error("unsigned shift is not supported for BigInt")),
         };
         return bigint_result(vm, pc, result);
@@ -681,6 +696,7 @@ pub(crate) fn bitwise_slow(
     OpResult::Value(Value::from_i32(result))
 }
 
+#[inline(never)]
 pub(crate) fn neg_slow(vm: &mut Vm, host: Host<'_>, value: Value, pc: u32) -> Op {
     let value = match primitive_arg(vm, host, value, PrimitiveHint::Number, pc) {
         Ok(value) => value,
@@ -706,10 +722,11 @@ pub(crate) fn pow_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
-        let Some((a, b)) = bigint_pair(vm, left, right) else {
+        let Some((a, b)) = bigint_pair(&vm.heap, left, right) else {
             return bigint_mix_error(vm, pc);
         };
-        return bigint_result(vm, pc, bigint_ops::pow(&a, &b));
+        let result = bigint_ops::pow(a, b);
+        return bigint_result(vm, pc, result);
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
@@ -855,17 +872,29 @@ pub(crate) fn new_regexp_object(
 }
 
 pub(crate) fn typeof_value(vm: &mut Vm, value: Value) -> Value {
-    if value.is_detectable_object()
-        && let Some(id) = value.as_object()
-    {
-        let header = vm.heap.header(id);
-        let callable = header.kind == ObjectKind::Closure
-            || header.kind == ObjectKind::NativeFn
-            || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0)
-            || (header.kind == ObjectKind::Proxy && header.flags & FLAG_CALLABLE != 0);
-        return type_name(vm, if callable { FUNCTION_TYPE } else { OBJECT_TYPE });
-    }
-    type_name(vm, type_index(value))
+    let index = type_of_value(vm, value);
+    type_name(vm, index)
+}
+
+/// Whether `typeof value` is `TYPE_NAMES[index]`. The interpreter loop calls this, as the answer
+/// for an object would be too much code there.
+#[inline(never)]
+pub(super) fn has_type(vm: &Vm, value: Value, index: u16) -> bool {
+    type_of_value(vm, value) == usize::from(index)
+}
+
+#[inline(always)]
+fn type_of_value(vm: &Vm, value: Value) -> usize {
+    let Some(id) = value.as_object().filter(|_| value.is_detectable_object()) else {
+        return type_index(value);
+    };
+    let (kind, _, flags) = vm.heap.callee_words(id);
+    let callable = match kind {
+        ObjectKind::Closure | ObjectKind::NativeFn => true,
+        ObjectKind::Host | ObjectKind::Proxy => flags & FLAG_CALLABLE != 0,
+        _ => false,
+    };
+    if callable { FUNCTION_TYPE } else { OBJECT_TYPE }
 }
 
 /// Scripts compare the type of a value far more often than they keep it, so every result is
@@ -874,8 +903,8 @@ fn type_name(vm: &mut Vm, index: usize) -> Value {
     if let Some(value) = vm.type_names[index] {
         return value;
     }
-    let text = TYPE_NAMES[index].as_bytes();
-    let value = Value::from_string(vm.heap.strings.intern_latin1(text));
+    let text: Vec<u16> = TYPE_NAMES[index].encode_utf16().collect();
+    let value = Value::from_string(vm.heap.strings.literal(&text));
     vm.type_names[index] = Some(value);
     value
 }

@@ -44,7 +44,7 @@ fn set_state(vm: &mut Vm, generator: ObjectId, state: AsyncState) {
 }
 
 fn first_completion(vm: &Vm, generator: ObjectId) -> Option<Completion> {
-    let request = queue(vm, generator)?.requests.front()?;
+    let request = queue(vm, generator)?.first()?;
     Some(request.completion)
 }
 
@@ -91,7 +91,7 @@ fn settle_request(
     outcome: Result<Value, Value>,
     done: bool,
 ) {
-    let request = update_queue(vm, generator, |queue| queue.requests.pop_front());
+    let request = update_queue(vm, generator, AsyncQueue::pop);
     let Some(AsyncRequest { promise, .. }) = request.flatten() else {
         return;
     };
@@ -234,7 +234,7 @@ fn add_request(
 ) {
     let completion = request.completion;
     let state = update_queue(vm, generator, |queue| {
-        queue.requests.push_back(request);
+        queue.push(request);
         queue.state
     });
     let Some(state) = state else {

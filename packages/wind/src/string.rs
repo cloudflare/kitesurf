@@ -4,6 +4,7 @@
 
 //! JavaScript strings: static ASCII, Latin-1, UTF-16, slices, ropes, and cached hashes.
 
+use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 
 use crate::error::{ErrorKind, JsError};
@@ -12,8 +13,12 @@ use crate::value::StringId;
 
 pub(crate) use build::TextBuilder;
 pub(crate) use text::Text;
+pub use ascii::AsciiText;
 
+mod ascii;
 mod build;
+mod key;
+mod literal;
 mod text;
 mod view;
 pub(crate) use view::TextView;
@@ -58,7 +63,7 @@ const STATIC_LATIN1: [u8; 128] = build_static_latin1();
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StringKind {
     /// ASCII code units stored as UTF-8 so regex can borrow a `&str`.
-    Ascii(Box<str>),
+    Ascii(AsciiText),
     /// Latin-1 code units stored one byte each (`0x00..=0xFF`).
     Latin1(Box<[u8]>),
     /// UTF-16 code units, preserving lone surrogates losslessly.
@@ -74,7 +79,6 @@ pub enum StringKind {
         left: StringId,
         right: StringId,
         len: u32,
-        is_utf16: bool,
     },
 }
 
@@ -100,13 +104,24 @@ impl StringKind {
 pub struct JsStringData {
     pub hash: u32,
     pub kind: StringKind,
-    /// `true` when every code unit is below `0x80`.
-    pub ascii: bool,
+    traits: key::Traits,
+}
+
+impl JsStringData {
+    /// The strings that this one is made of, which have to live as long as it does.
+    /// Flattening it lets go of them.
+    pub(crate) fn children(&self) -> [Option<StringId>; 2] {
+        match self.kind {
+            StringKind::Slice { parent, .. } => [Some(parent), None],
+            StringKind::Rope { left, right, .. } => [Some(left), Some(right)],
+            StringKind::Ascii(_) | StringKind::Latin1(_) | StringKind::Utf16(_) => [None; 2],
+        }
+    }
 }
 
 enum Pending {
     None,
-    Slice(StringId),
+    Slice,
     Rope(StringId, StringId),
 }
 
@@ -121,8 +136,13 @@ enum Piece {
 #[derive(Clone, Debug, Default)]
 pub struct StringArena {
     pub(crate) dynamic: Arena<JsStringData>,
-    live_bytes: usize,
     view: view::ViewCache,
+    /// The string of each literal by the hash of its text. It keeps no string alive, so an id
+    /// can be that of another string by now, and its text has to be compared.
+    literals: FxHashMap<u32, StringId>,
+    /// See `Heap::call_limit`. It is here because strings are created without the heap, and some
+    /// programs create nothing else.
+    pub(crate) call_limit: usize,
 }
 
 impl crate::heap::arena::BufferBytes for JsStringData {
@@ -140,7 +160,7 @@ impl StringArena {
     /// Returns total live payload bytes held by dynamic strings.
     #[inline(always)]
     pub fn live_bytes(&self) -> usize {
-        self.live_bytes
+        self.dynamic.buffer_bytes()
     }
 
     #[inline]
@@ -175,16 +195,22 @@ impl StringArena {
     }
 
     fn alloc_with_ascii(&mut self, kind: StringKind, ascii: bool) -> StringId {
+        self.alloc_with_traits(kind, key::Traits::new(ascii))
+    }
+
+    fn alloc_with_traits(&mut self, kind: StringKind, traits: key::Traits) -> StringId {
         let bytes = payload_bytes(&kind);
         let raw = self.dynamic.alloc_raw_with_bytes(
             JsStringData {
                 hash: 0,
                 kind,
-                ascii,
+                traits,
             },
             bytes,
         );
-        self.live_bytes += bytes;
+        if self.dynamic.has_grown() {
+            self.call_limit = 0;
+        }
         Self::id_from_raw(raw)
     }
 
@@ -204,7 +230,7 @@ impl StringArena {
         if !id.is_gc_managed() {
             return true;
         }
-        self.get(id).is_some_and(|data| data.ascii)
+        self.get(id).is_some_and(|data| data.traits.is_ascii())
     }
 
     /// Returns `true` when every code unit of `id` is below `0x80`.
@@ -241,11 +267,14 @@ impl StringArena {
         if !id.is_gc_managed() {
             return false;
         }
-        match self.get(id).map(|data| &data.kind) {
-            Some(StringKind::Utf16(_)) => true,
-            Some(StringKind::Slice { parent, .. }) => self.is_utf16(*parent),
-            Some(StringKind::Rope { is_utf16, .. }) => *is_utf16,
-            _ => false,
+        let Some(data) = self.get(id) else {
+            return false;
+        };
+        match &data.kind {
+            StringKind::Utf16(_) => true,
+            StringKind::Slice { parent, .. } => self.is_utf16(*parent),
+            StringKind::Rope { .. } => data.traits.is_wide(),
+            StringKind::Ascii(_) | StringKind::Latin1(_) => false,
         }
     }
 
@@ -256,6 +285,9 @@ impl StringArena {
         }
         if bytes.len() == 1 && bytes[0] < 128 {
             return StringId(u32::from(bytes[0]) + 1);
+        }
+        if let Some(text) = AsciiText::short(bytes) {
+            return self.alloc_with_ascii(StringKind::Ascii(text), true);
         }
         self.alloc_latin1(bytes.to_vec())
     }
@@ -284,7 +316,7 @@ impl StringArena {
             if bytes.len() == 1 {
                 return StringId(u32::from(bytes[0]) + 1);
             }
-            return self.alloc(StringKind::Ascii(text.to_owned().into_boxed_str()));
+            return self.alloc(StringKind::Ascii(text.into()));
         }
         if let Some(bytes) = latin1_from_str(text) {
             return self.intern_latin1(&bytes);
@@ -321,7 +353,7 @@ impl StringArena {
                     && parent_len > 64
                     && (clamped < 64 || (clamped as usize) * 16 < parent_len as usize);
                 if !small && !(start == 0 && clamped == parent_len) {
-                    let ascii = data.ascii;
+                    let ascii = data.traits.is_ascii();
                     let kind = StringKind::Slice {
                         parent,
                         start,
@@ -381,7 +413,7 @@ impl StringArena {
                     match kind {
                         StringKind::Ascii(text) => text
                             .get(begin..end)
-                            .map(|sliced| StringKind::Ascii(sliced.to_owned().into_boxed_str())),
+                            .map(|sliced| StringKind::Ascii(sliced.into())),
                         StringKind::Latin1(bytes) => bytes
                             .get(begin..end)
                             .map(|sliced| StringKind::Latin1(sliced.to_vec().into_boxed_slice())),
@@ -390,7 +422,7 @@ impl StringArena {
                 } else {
                     None
                 };
-                Some((parent_data.ascii, copied))
+                Some((parent_data.traits.is_ascii(), copied))
             }
         };
         if let Some((ascii, copied)) = flat {
@@ -436,7 +468,7 @@ impl StringArena {
             return StringId::EMPTY;
         };
         let root_len = data.kind.len();
-        let root_ascii = data.ascii;
+        let root_ascii = data.traits.is_ascii();
         let small = copy_small
             && !matches!(data.kind, StringKind::Utf16(_))
             && root_len > 64
@@ -453,7 +485,7 @@ impl StringArena {
             match &data.kind {
                 StringKind::Ascii(text) => text
                     .get(begin..end)
-                    .map(|sliced| StringKind::Ascii(sliced.to_owned().into_boxed_str())),
+                    .map(|sliced| StringKind::Ascii(sliced.into())),
                 StringKind::Latin1(bytes) => bytes
                     .get(begin..end)
                     .map(|sliced| StringKind::Latin1(sliced.to_vec().into_boxed_slice())),
@@ -506,15 +538,8 @@ impl StringArena {
     fn alloc_rope(&mut self, left: StringId, right: StringId, len: u32) -> StringId {
         let is_utf16 = self.is_utf16(left) || self.is_utf16(right);
         let ascii = self.is_ascii_root(left) && self.is_ascii_root(right);
-        self.alloc_with_ascii(
-            StringKind::Rope {
-                left,
-                right,
-                len,
-                is_utf16,
-            },
-            ascii,
-        )
+        let traits = key::Traits::new(ascii).with_wide(is_utf16);
+        self.alloc_with_traits(StringKind::Rope { left, right, len }, traits)
     }
 
     /// Creates a rope concatenating `left` and `right`.
@@ -551,7 +576,7 @@ impl StringArena {
 
     fn pending_of(&self, id: StringId) -> Pending {
         match self.get(id).map(|data| &data.kind) {
-            Some(StringKind::Slice { parent, .. }) => Pending::Slice(*parent),
+            Some(StringKind::Slice { .. }) => Pending::Slice,
             Some(StringKind::Rope { left, right, .. }) => Pending::Rope(*left, *right),
             _ => Pending::None,
         }
@@ -568,16 +593,12 @@ impl StringArena {
     }
 
     fn replace_kind(&mut self, id: StringId, kind: StringKind) {
-        let new_bytes = payload_bytes(&kind);
         let ascii = self.kind_ascii(&kind);
-        let mut old_bytes = 0usize;
         if let Some(mut data) = self.get_mut(id) {
-            old_bytes = payload_bytes(&data.kind);
             data.kind = kind;
             data.hash = 0;
-            data.ascii = ascii;
+            data.traits = data.traits.with_ascii(ascii);
         }
-        self.live_bytes = self.live_bytes.saturating_sub(old_bytes) + new_bytes;
     }
 
     pub(crate) fn code_unit_at(&self, id: StringId, index: u32) -> Option<u16> {
@@ -675,7 +696,7 @@ impl StringArena {
             };
             match &data.kind {
                 StringKind::Ascii(text) => {
-                    out.extend(text.bytes().map(u16::from));
+                    out.extend(text.as_bytes().iter().map(|&byte| u16::from(byte)));
                 }
                 StringKind::Latin1(bytes) => {
                     out.extend(bytes.iter().map(|&byte| u16::from(byte)));
@@ -780,31 +801,51 @@ impl StringArena {
         hash
     }
 
-    /// Returns the child string handles that must be traced by the GC.
+    #[cfg(test)]
     pub(crate) fn children(&self, id: StringId) -> [Option<StringId>; 2] {
-        match self.pending_of(id) {
-            Pending::None => [None, None],
-            Pending::Slice(parent) => [Some(parent), None],
-            Pending::Rope(left, right) => [Some(left), Some(right)],
+        self.get(id).map_or([None; 2], JsStringData::children)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn free_dynamic(&mut self, id: StringId) {
+        if let Some(raw) = Self::raw(id) {
+            self.dynamic.free_raw(raw);
+            self.view = view::ViewCache::default();
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn iter_dynamic(&self) -> impl Iterator<Item = (StringId, &JsStringData)> {
         self.dynamic
             .iter_live()
             .map(|(raw, data)| (Self::id_from_raw(raw), data))
     }
 
-    pub(crate) fn free_dynamic(&mut self, id: StringId) {
-        if let Some(raw) = Self::raw(id) {
-            let bytes = self
-                .dynamic
-                .get_raw(raw)
-                .map_or(0, |data| payload_bytes(&data.kind));
-            self.live_bytes = self.live_bytes.saturating_sub(bytes);
-            self.dynamic.free_raw_with_bytes(raw, bytes);
-            self.view.forget(id);
+    /// Returns the text of `id` when the running collection has not seen it yet. Its parts are
+    /// strings too, and have to be kept for as long as it refers to them.
+    #[inline]
+    pub(crate) fn settle(&mut self, id: StringId) -> Option<&JsStringData> {
+        self.dynamic.settle(Self::raw(id)?)
+    }
+
+    pub(crate) fn is_settled(&self, id: StringId) -> bool {
+        Self::raw(id).is_none_or(|raw| self.dynamic.is_clean(raw))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_old(&self, id: StringId) -> bool {
+        Self::raw(id).is_none_or(|raw| self.dynamic.is_old(raw))
+    }
+
+    pub(crate) fn sweep(&mut self, full: bool) -> usize {
+        let freed = self.dynamic.sweep(full, drop);
+        if full {
+            self.forget_freed_literals();
         }
+        if self.get(self.view.id()).is_none() {
+            self.view = view::ViewCache::default();
+        }
+        freed
     }
 }
 

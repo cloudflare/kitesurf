@@ -258,7 +258,7 @@ impl<'a> SinglePass<'a> {
         } else if kind == 2 {
             return Err(());
         } else if let Some(reg) = local_reg {
-            self.emit_undefined(reg, span);
+            self.emit_undefined_local(reg, span);
         } else {
             let mark = self.temp_mark();
             let tmp = self.alloc_temp()?;
@@ -514,7 +514,6 @@ impl<'a> SinglePass<'a> {
                 let f = &mut self.funcs[self.cur_func];
                 f.insert_word(update_start, 0, span);
                 f.insert_word(update_start, header, span);
-                f.labels[update_label] = Some(update_start);
             }
         }
         self.restore(after_body);
@@ -540,11 +539,7 @@ impl<'a> SinglePass<'a> {
             || self.at_eof()
             || self.cur.line_before
         {
-            let mark = self.temp_mark();
-            let dst = self.alloc_temp()?;
-            self.emit_undefined(dst, span);
-            self.emit_abx(Opcode::Return, dst, 0, span);
-            self.free_temps(mark);
+            self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
             self.expect_semicolon()?;
             return Ok(());
         }

@@ -354,7 +354,7 @@ fn math_random(
 }
 
 fn close_sum_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value) {
-    let return_atom = vm.atoms.intern("return");
+    let return_atom = crate::atom::Atom::RETURN;
     let method = match get_property(vm, host, iterator, return_atom) {
         Ok(method) => method,
         Err(_) => {
@@ -392,14 +392,14 @@ fn sum_precise_items(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -
             return Err(err(ErrorKind::TypeError, "iterator is not an object"));
         }
         vm.root_temp(iterator);
-        let next_atom = vm.atoms.intern("next");
+        let next_atom = crate::atom::Atom::NEXT;
         let next = get_property(vm, host, iterator, next_atom)?;
         if !is_callable(vm, next) {
             return Err(err(ErrorKind::TypeError, "iterator next is not callable"));
         }
         vm.root_temp(next);
-        let done_atom = vm.atoms.intern("done");
-        let value_atom = vm.atoms.intern("value");
+        let done_atom = crate::atom::Atom::DONE;
+        let value_atom = crate::atom::Atom::VALUE;
         let mut values = Vec::new();
         loop {
             let step_base = vm.enter_roots();

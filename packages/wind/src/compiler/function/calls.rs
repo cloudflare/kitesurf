@@ -13,6 +13,25 @@ use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
 impl<'a> Compiler<'a> {
+    /// Ends a function whose last statement does not. `prologue_end_pc` tells the end of a
+    /// generator from its parameters by the instruction before the return, so that one stays.
+    pub(super) fn emit_implicit_return(
+        &mut self,
+        is_generator: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if !is_generator {
+            self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let dst = self.alloc_temp(span)?;
+        self.emit_undefined(dst, span);
+        self.emit_abx(Opcode::Return, dst, 0, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
     pub(super) fn prepare_window_base(
         &mut self,
         dst: u8,
@@ -31,7 +50,6 @@ impl<'a> Compiler<'a> {
             let f = self.ctx_mut();
             f.temp_live += 1 + after;
             f.max_regs = f.max_regs.max(base + 1 + after);
-            f.max_fast_regs = f.max_fast_regs.max(base + 1 + after);
             let _ = span;
             return Ok(dst);
         }
@@ -149,16 +167,19 @@ impl<'a> Compiler<'a> {
             self.compile_expr_to(callee, base)?;
             let window = self.alloc_temps(1, span)?;
             debug_assert_eq!(window, base + 1);
-            self.emit_undefined(base + 1, span);
+            let direct_eval = self.is_direct_eval_callee(callee);
+            if direct_eval {
+                self.emit_undefined(base + 1, span);
+            }
             for (offset, &arg) in arg_ids.iter().enumerate() {
                 let reg = self.alloc_temp(span)?;
                 debug_assert_eq!(u16::from(reg), u16::from(base) + 2 + offset as u16);
                 self.compile_expr_to(arg, reg)?;
             }
-            if self.is_direct_eval_callee(callee) {
+            if direct_eval {
                 self.emit_direct_eval(base, argc as u8, false, span)?;
             } else {
-                self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
+                self.emit_abc(Opcode::Call, base, argc as u8, NO_RECEIVER, span);
             }
             Ok(())
         })();

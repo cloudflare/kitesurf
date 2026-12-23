@@ -4,14 +4,12 @@
 
 //! Deferred script compilation controls and first-call compilation helpers.
 
-use crate::compiler::lazy_store::{LazyMemStats, LazyPolicy};
-use crate::error::{ErrorKind, JsError};
-use crate::value::{ChunkId, Value};
+use crate::compiler::bytecode::ChunkMark;
+use crate::compiler::lazy_store::{LazyMemStats, LazyPolicy, compile_lazy_at};
+use crate::error::JsError;
+use crate::value::ChunkId;
 
-use super::dispatch_cold::Pin;
 use super::{OpResult, Vm, exception};
-
-const ERR_MAX_STACK: &str = "Maximum call stack size exceeded";
 
 impl Vm {
     /// Enables deferred function compilation for scripts compiled by this VM.
@@ -47,7 +45,7 @@ impl Vm {
         source: &str,
         url: Option<&str>,
     ) -> Result<ChunkId, JsError> {
-        let first = self.chunks.len();
+        let first = self.chunks.mark();
         let chunk = crate::compiler::lazy_store::compile_script_source(self, source)?;
         if let Some(url) = url {
             self.chunks.set_source_url(first, url);
@@ -69,10 +67,11 @@ impl Vm {
         self.lazy_store.mem_stats()
     }
 
-    /// Records `source` for the code compiled from `first` on.
-    pub fn attach_source(&mut self, first: usize, source: &str) {
-        self.chunks
-            .set_source_text(first, &std::sync::Arc::from(source));
+    /// Records `source` for the code compiled after `mark`.
+    pub fn attach_source(&mut self, mark: ChunkMark, source: &str) {
+        self.chunks.add_source(mark, &std::sync::Arc::from(source));
+        let bytes = self.chunks.page_bytes();
+        self.heap.external.set_code_bytes(bytes);
     }
 }
 
@@ -81,7 +80,7 @@ pub(crate) fn compile_script_chunk(vm: &mut Vm, source: &str) -> Result<ChunkId,
     if vm.lazy_enabled && !vm.installing_builtins {
         return crate::compiler::lazy_store::compile_script_source(vm, source);
     }
-    let first = vm.chunks.len();
+    let first = vm.chunks.mark();
     let chunk = if let Some(result) = crate::compiler::single_pass::try_compile_script_single_pass(
         source,
         &mut vm.heap,
@@ -106,112 +105,24 @@ pub(crate) fn compile_script_chunk(vm: &mut Vm, source: &str) -> Result<ChunkId,
     Ok(chunk)
 }
 
-/// Executes the `CompileLazy` instruction for `lazy_id`.
+/// Runs `CompileLazy`: compiles the function in place of its stub and starts it over. `false`
+/// ends the loop, with the error of a compilation that failed and that nothing catches.
 #[cold]
 #[inline(never)]
-pub(super) fn exec_lazy_compile(
-    vm: &mut Vm,
-    lazy_id: u32,
-    chunk_id: ChunkId,
-) -> Result<(), JsError> {
-    crate::compiler::lazy_store::compile_lazy_at(vm, lazy_id, chunk_id)
-}
-
-impl Pin {
-    #[cold]
-    #[inline(never)]
-    pub(super) fn reload_after_exception(
-        &mut self,
-        vm: &mut Vm,
-        chunk: &mut ChunkId,
-        pc: &mut u32,
-        base: &mut usize,
-    ) -> bool {
-        let Some(frame) = vm.frames.last().copied() else {
-            return false;
-        };
-        *pc = frame.pc;
-        *chunk = frame.chunk;
-        *base = frame.reg_base as usize;
-        if !self.reload_chunk(vm, frame.chunk) {
-            exception::fetch_error(vm, frame.chunk, frame.pc);
-            return false;
-        }
-        self.reload_regs(vm);
-        self.reload_cells(vm);
-        self.reload_closure(vm, frame.closure);
-        true
-    }
-}
-
-/// Compiles the deferred function for `CompileLazy` and reloads the dispatch state.
-pub(super) fn lazy_op(
-    pin: &mut Pin,
-    vm: &mut Vm,
-    ipc: u32,
-    chunk_id: &mut ChunkId,
-    pc: &mut u32,
-    reg_base: &mut usize,
-) -> bool {
-    // SAFETY: verify_chunk bounds the payload word of CompileLazy.
-    let lazy_id = unsafe { *pin.code.add(ipc as usize + 1) };
-    match exec_lazy_compile(vm, lazy_id, *chunk_id) {
+pub(super) fn lazy_op(vm: &mut Vm, lazy_id: u32, instr_pc: u32) -> bool {
+    let Some(chunk) = vm.top_frame().map(|frame| frame.chunk) else {
+        return false;
+    };
+    match compile_lazy_at(vm, lazy_id, chunk) {
         Ok(()) => {
-            if !pin.reload_chunk(vm, *chunk_id) {
-                exception::fetch_error(vm, *chunk_id, 0);
-                return false;
-            }
-            pin.reload_regs(vm);
-            pin.reload_cells(vm);
-            if let Some(frame) = vm.frames.last().copied() {
-                pin.reload_closure(vm, frame.closure);
-            }
-            *pc = 0;
+            super::call::restart_frame(vm);
             true
         }
-        Err(error) => match exception::raise_error(vm, ipc, error) {
-            OpResult::Caught => pin.reload_after_exception(vm, chunk_id, pc, reg_base),
-            _ => false,
-        },
+        Err(error) => matches!(
+            exception::raise_error(vm, instr_pc, error),
+            OpResult::Caught
+        ),
     }
-}
-
-/// Validates the active frame's register window growth to `max_regs`.
-pub(crate) fn lazy_frame_window(
-    vm: &Vm,
-    max_regs: usize,
-) -> Result<Option<(usize, usize, usize)>, JsError> {
-    let max_regs = max_regs.max(1);
-    let Some(frame) = vm.frames.last().copied() else {
-        return Ok(None);
-    };
-    let base = frame.reg_base as usize;
-    let end = base.checked_add(max_regs).ok_or_else(stack_error)?;
-    if end > u32::MAX as usize {
-        return Err(stack_error());
-    }
-    let first_free = base
-        .saturating_add(1)
-        .saturating_add(usize::from(frame.argc))
-        .min(end);
-    Ok(Some((base, end, first_free)))
-}
-
-/// Applies a validated register window, clearing parameter holes and temporaries.
-pub(crate) fn apply_lazy_frame_window(vm: &mut Vm, window: Option<(usize, usize, usize)>) {
-    let Some((_base, end, first_free)) = window else {
-        return;
-    };
-    if end > vm.regs.len() {
-        vm.regs.resize(end, Value::UNDEFINED);
-    }
-    if first_free < end {
-        vm.regs[first_free..end].fill(Value::UNDEFINED);
-    }
-}
-
-fn stack_error() -> JsError {
-    JsError::new(ErrorKind::RangeError, ERR_MAX_STACK)
 }
 
 #[cfg(test)]

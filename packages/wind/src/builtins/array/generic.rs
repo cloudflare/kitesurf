@@ -7,7 +7,8 @@
 
 use crate::atom::Atom;
 use crate::builtins::object::{Desc, KeyKind, define_data, define_own, element_value, own_entry};
-use crate::builtins::proxy;
+use crate::builtins::number::is_construct_call;
+use crate::builtins::{boxed_string, proxy};
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::{R, array_len, ensure_elements, err};
 use crate::error::ErrorKind;
@@ -54,10 +55,15 @@ pub(super) fn to_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value)
             "Cannot convert undefined or null to object",
         ));
     }
-    if value.is_object() {
-        return Ok(value);
+    let object = if value.is_object() {
+        value
+    } else {
+        crate::builtins::number::box_primitive(vm, host, value)?
+    };
+    if let Some(id) = object.as_object() {
+        boxed_string::store_characters(vm, id);
     }
-    crate::builtins::number::box_primitive(vm, host, value)
+    Ok(object)
 }
 
 fn is_proxy_header(header: ObjHeader) -> bool {
@@ -93,6 +99,9 @@ fn own_has_element(vm: &Vm, id: ObjectId, header: ObjHeader, index: u64) -> bool
     let Ok(index) = u32::try_from(index) else {
         return false;
     };
+    if boxed_string::has_character(vm, id, index) {
+        return true;
+    }
     header
         .elements
         .and_then(|elements| vm.heap.elements.get_elem(elements, index))
@@ -127,7 +136,7 @@ pub(super) fn has_at(
             return proxy::proxy_has(vm, host, id, atom);
         }
         if header.kind == ObjectKind::TypedArray {
-            let length_atom = vm.atoms.intern("length");
+            let length_atom = Atom::LENGTH;
             let value = get_property(vm, host, Value::from_object(id), length_atom)?;
             if let Some(length) = value.as_f64()
                 && (index as f64) < length
@@ -163,7 +172,7 @@ fn own_element(vm: &Vm, target: Value, index: u64) -> Option<Value> {
 /// Reads an element that `HasProperty` finds, and returns `None` for a hole. Both ways spend
 /// the same fuel, so the limit does not depend on how an array is stored.
 #[inline]
-pub(super) fn present_at(
+pub(crate) fn present_at(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
@@ -182,7 +191,7 @@ pub(super) fn present_at(
 /// Reads an element for a method that treats a hole as `undefined`. The object `{ length: n }`
 /// only tells `Array.from` how often to call its function, and has nothing to look up.
 #[inline]
-pub(super) fn value_at(
+pub(crate) fn value_at(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
@@ -249,7 +258,7 @@ fn proto_set_chain(
             return Ok(false);
         }
         if own_has_element(vm, proto, header, index) {
-            if header.flags & FLAG_FROZEN != 0 {
+            if header.flags & FLAG_FROZEN != 0 || header.kind == ObjectKind::BoxedString {
                 return Err(property_errors::read_only(vm, target, atom));
             }
             return Ok(false);
@@ -264,7 +273,7 @@ fn bump_dict_array_length(vm: &mut Vm, id: ObjectId, index: u64) {
     if header.kind != ObjectKind::Array || header.shape != ShapeId::DICT {
         return;
     }
-    let atom = vm.atoms.intern("length");
+    let atom = Atom::LENGTH;
     let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux) else {
         return;
     };
@@ -306,6 +315,11 @@ pub(super) fn dense_mutable(vm: &mut Vm, id: ObjectId) -> bool {
 
 /// Returns true when an array's elements storage contains a hole.
 pub(super) fn elements_have_holes(vm: &Vm, id: ObjectId) -> bool {
+    range_has_holes(vm, id, 0..u64::MAX)
+}
+
+/// Returns true when `range` contains a hole, or when the storage is sparse.
+fn range_has_holes(vm: &Vm, id: ObjectId, range: core::ops::Range<u64>) -> bool {
     let Some(kind) = vm
         .heap
         .elements_of(id)
@@ -315,7 +329,11 @@ pub(super) fn elements_have_holes(vm: &Vm, id: ObjectId) -> bool {
     };
     match kind {
         ElementsKind::Sparse(_) => true,
-        ElementsKind::PackedValues(data) => data.iter().any(|value| value.is_empty()),
+        ElementsKind::PackedValues(data) => {
+            let end = range.end.min(data.len() as u64) as usize;
+            let start = range.start.min(end as u64) as usize;
+            data[start..end].iter().any(|value| value.is_empty())
+        }
         _ => false,
     }
 }
@@ -323,14 +341,43 @@ pub(super) fn elements_have_holes(vm: &Vm, id: ObjectId) -> bool {
 /// Returns a mutable dense array without holes after charging the `units` its fast path does;
 /// the generic fallback is charged per element access instead.
 pub(super) fn charged_dense(vm: &mut Vm, target: Value, units: u64) -> R<Option<ObjectId>> {
+    charged_dense_range(vm, target, units, 0..u64::MAX)
+}
+
+/// Like `charged_dense`, for an operation that touches only the elements in `range`. Looking for
+/// holes in the others would make each small change to a long array linear.
+pub(super) fn charged_dense_range(
+    vm: &mut Vm,
+    target: Value,
+    units: u64,
+    range: core::ops::Range<u64>,
+) -> R<Option<ObjectId>> {
     let Some(id) = target.as_object() else {
         return Ok(None);
     };
-    if !dense_mutable(vm, id) || elements_have_holes(vm, id) {
+    if !dense_mutable(vm, id) || range_has_holes(vm, id, range) {
         return Ok(None);
     }
     vm.charge_work(units)?;
     Ok(Some(id))
+}
+
+/// An array whose elements can move down together. Holes move like values when no prototype has
+/// an element that would show through them.
+pub(super) fn shiftable(vm: &mut Vm, target: Value, len: u64) -> R<Option<ObjectId>> {
+    if let Some(id) = target.as_object()
+        && crate::vm::inherits_no_index(vm, vm.heap.header(id).proto)
+        && dense_mutable(vm, id)
+        && let Some(elements) = vm.heap.elements_of(id)
+        && !matches!(
+            vm.heap.elements.get(elements),
+            Some(ElementsKind::Sparse(_))
+        )
+    {
+        vm.charge_work(len)?;
+        return Ok(Some(id));
+    }
+    charged_dense(vm, target, len)
 }
 
 /// Returns true when no prototype in `target`'s chain has an own property at
@@ -358,8 +405,10 @@ fn proto_chain_clear(vm: &Vm, id: ObjectId) -> bool {
     let mut cursor = vm.heap.header(id).proto;
     while let Some(proto) = cursor {
         let header = vm.heap.header(proto);
-        if matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy)
-            || header.shape == ShapeId::PROXY
+        if matches!(
+            header.kind,
+            ObjectKind::Host | ObjectKind::Proxy | ObjectKind::BoxedString
+        ) || header.shape == ShapeId::PROXY
         {
             return false;
         }
@@ -635,12 +684,15 @@ pub(super) fn species_info(
     host: &mut dyn HostHooks<Vm>,
     original: Value,
 ) -> R<Species> {
+    if makes_plain_arrays(vm, original) {
+        return Ok(Species::Array);
+    }
     // A host array's constructor is another realm's %Array%, which the spec ignores.
     let target = super::proxy_target(vm, original)?;
     if !target.is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Array) {
         return Ok(Species::Array);
     }
-    let constructor_atom = vm.atoms.intern("constructor");
+    let constructor_atom = Atom::CONSTRUCTOR;
     let mut ctor = get_property(vm, host, original, constructor_atom)?;
     if crate::builtins::object::get_global(vm, "Array")
         .is_some_and(|array| array.to_bits() == ctor.to_bits())
@@ -667,6 +719,25 @@ fn is_foreign_array_constructor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value
     };
     let header = vm.heap.header(id);
     header.kind == ObjectKind::Host && host.host_is_array_constructor(vm, header.host_handle())
+}
+
+/// Whether `original` is an array that inherits its constructor, and that is still `Array`.
+/// Nearly every array is one, and finding that out takes a single lookup.
+pub(crate) fn makes_plain_arrays(vm: &Vm, original: Value) -> bool {
+    let Some(id) = original.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    let Some(proto) = vm.intrinsics.array_proto else {
+        return false;
+    };
+    if header.shape != ShapeId::DENSE_ARRAY || header.proto != Some(proto) {
+        return false;
+    }
+    let inherited = own_entry(vm, proto, Atom::CONSTRUCTOR);
+    inherited.is_some_and(|entry| {
+        !entry.flags.is_accessor() && is_construct_call(vm, entry.value, super::array_ctor)
+    })
 }
 
 /// Constructs the custom species object when [`Species::Constructor`] is used,

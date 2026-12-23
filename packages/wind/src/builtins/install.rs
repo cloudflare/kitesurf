@@ -27,8 +27,7 @@ pub(super) fn global_eval(
     let Some(string) = value.as_string() else {
         return Ok(value);
     };
-    let (source, decode_surrogates) =
-        crate::parser::parser_source(&vm.heap.strings.code_units(string));
+    let (source, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, string);
     crate::vm::cold_ops::indirect_eval(vm, host, &source, decode_surrogates)
 }
 
@@ -38,26 +37,49 @@ pub(super) fn evaluate_script_source(
     host: &mut dyn HostHooks<Vm>,
     source: &str,
 ) -> R<Value> {
-    let first = vm.chunks.len();
-    let chunk = if let Some(result) = crate::compiler::single_pass::try_compile_script_single_pass(
-        source,
-        &mut vm.heap,
-        &mut vm.atoms,
-        &mut vm.chunks,
-    ) {
-        result?
+    evaluate(vm, host, source, false)
+}
+
+fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bool) -> R<Value> {
+    vm.collect_if_due(host);
+    let first = vm.chunks.mark();
+    let lazy = !is_late
+        && vm.lazy_enabled
+        && !vm.installing_builtins
+        && source.len() >= crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE;
+    let chunk = if lazy {
+        crate::compiler::lazy_store::compile_script_source(vm, source)?
     } else {
-        let program =
-            crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
-        crate::compiler::compile_script(
-            &program,
-            &mut vm.heap,
-            &mut vm.atoms,
-            &mut vm.chunks,
-            false,
-        )?
+        let chunk = if let Some(result) =
+            crate::compiler::single_pass::try_compile_script_single_pass(
+                source,
+                &mut vm.heap,
+                &mut vm.atoms,
+                &mut vm.chunks,
+            ) {
+            result?
+        } else {
+            let program = crate::parser::parse_script_with_proposals(
+                source,
+                &mut vm.atoms,
+                false,
+                vm.proposals,
+            )?;
+            crate::compiler::compile_script(
+                &program,
+                &mut vm.heap,
+                &mut vm.atoms,
+                &mut vm.chunks,
+                false,
+            )?
+        };
+        vm.attach_source(first, source);
+        chunk
     };
-    vm.attach_source(first, source);
+    if is_late {
+        // The mark means nothing any more once the script runs.
+        vm.chunks.mark_late_builtins(first);
+    }
     with_roots(vm, |vm| {
         let closure = alloc_script_closure(vm, chunk);
         vm.root_temp(closure);
@@ -66,6 +88,16 @@ pub(super) fn evaluate_script_source(
             .map_or(Value::UNDEFINED, Value::from_object);
         vm.call_value(closure, this, &[], host)
     })
+}
+
+/// Compiles a builtin written in JS when a page first needs it. Page code may have run by then,
+/// so the source must take every intrinsic it uses from its caller.
+pub(super) fn evaluate_late_builtin(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: &str,
+) -> R<Value> {
+    evaluate(vm, host, source, true)
 }
 
 pub(crate) fn alloc_script_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
@@ -137,6 +169,7 @@ pub fn install_bootstrap_realm(
     let intrinsics = super::bootstrap::install(vm, host)?;
     let mut intrinsics = install_all(vm, host, intrinsics);
     crate::vm::install_host_classes(vm, host, &mut intrinsics);
+    crate::vm::mark_shortcuts(vm);
     vm.chunks.mark_builtins();
     vm.installing_builtins = false;
     Ok(intrinsics)
@@ -160,6 +193,9 @@ pub fn install_all(
     super::json::install_json_builtins(vm, &mut intrinsics);
     super::promise::install_promise_builtins(vm, &mut intrinsics);
     super::generator::install_iterator_builtins(vm);
+    intrinsics.generator = vm.intrinsics.generator;
+    intrinsics.iterator_self = vm.intrinsics.iterator_self;
+    intrinsics.iter_result_shape = Some(crate::vm::iter_result_shape(vm));
     super::collections::install_collections_builtins(vm);
     intrinsics.map_iterator = vm.intrinsics.map_iterator;
     intrinsics.set_iterator = vm.intrinsics.set_iterator;
@@ -173,6 +209,7 @@ pub fn install_all(
     super::regexp::install_regexp_builtins_core(vm);
     super::proxy::install_proxy_builtins(vm, host);
     super::reflect::install_reflect_builtins(vm, host);
+    super::generator::capture_iterator_helpers(vm, host).expect("iterator helper intrinsics");
     super::console::install_console_builtins(vm);
     sync_global_object_properties(vm);
     intrinsics

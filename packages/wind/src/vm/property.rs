@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 //! Ordinary object [[Get]], [[Set]], [[Has]], [[Delete]] and element operations.
 use crate::atom::Atom;
+use crate::builtins::boxed_string;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_EXTENSIBLE, ObjectKind, ObjHeader};
 use crate::host::HostHooks;
@@ -12,7 +13,7 @@ use super::Vm;
 mod array_set_length;
 mod spread;
 mod store;
-pub(crate) use store::{add_property, change_attributes, store_in_shape};
+pub(crate) use store::{add_computed, add_property, change_attributes, close_gap, store_in_shape};
 #[cfg(test)]
 mod assignment_tests;
 #[cfg(test)]
@@ -31,11 +32,15 @@ pub(crate) fn atom_key_value(vm: &mut Vm, atom: Atom) -> Value {
     if let Some(symbol) = atom.symbol_id() {
         return Value::from_symbol(symbol);
     }
+    if let Some(id) = atom.static_text() {
+        return Value::from_string(id);
+    }
     if let Some(&id) = vm.heap.key_strings.get(&atom) {
         return Value::from_string(id);
     }
     let text = vm.atoms.resolve(atom).unwrap_or("");
     let id = vm.heap.strings.intern_name(text);
+    vm.heap.strings.remember_key(id, atom);
     vm.heap.key_strings.insert(atom, id);
     Value::from_string(id)
 }
@@ -78,12 +83,8 @@ pub(crate) fn read_own_slot(vm: &Vm, id: ObjectId, header: ObjHeader, offset: u1
     if offset < u16::from(header.inline_cap) {
         return vm.heap.inline_value(id, offset as u8);
     }
-    let overflow = offset - u16::from(header.inline_cap);
-    vm.heap
-        .overflows
-        .get_raw(header.aux)
-        .and_then(|values| values.get(overflow as usize).copied())
-        .unwrap_or(Value::UNDEFINED)
+    let index = u32::from(offset) - u32::from(header.inline_cap);
+    vm.heap.outside_value(id, index).unwrap_or(Value::UNDEFINED)
 }
 pub(crate) use super::is_callable_inner as is_callable;
 /// Returns the numeric value when `atom` is a canonical numeric index string.
@@ -183,42 +184,31 @@ fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
         .lookup(header.shape, atom)
         .is_some_and(|slot| !slot.flags.is_accessor() && !slot.flags.is_writable())
 }
-/// Writes an own data property at `offset`, allocating an overflow buffer if needed.
+/// Writes an own data property at `offset` and makes room for it if there is none yet. That can
+/// move the cells, so whoever points at them has to look again.
 pub(crate) fn write_own_slot(
     vm: &mut Vm,
     id: ObjectId,
     offset: u16,
     value: Value,
 ) -> Result<(), JsError> {
-    let header = vm.heap.header(id);
-    if offset < u16::from(header.inline_cap) {
+    let inline_cap = u16::from(vm.heap.inline_cap(id));
+    let Some(index) = offset.checked_sub(inline_cap) else {
         vm.heap.set_inline_value(id, offset as u8, value);
         return Ok(());
+    };
+    let room = vm.heap.outside_room(id);
+    if usize::from(index) >= room {
+        let expected = match room {
+            0 => super::call::instance::outgrown(vm, id, offset + 1),
+            _ => offset + 1,
+        };
+        let count = usize::from(expected - inline_cap);
+        if vm.heap.reserve_outside(id, count).is_none() {
+            return Err(type_error("invalid property overflow buffer"));
+        }
     }
-    let overflow_index = (offset - u16::from(header.inline_cap)) as usize;
-    let mut header = header;
-    let vec_handle = if header.aux == 0 {
-        let expected = super::call::instance::outgrown(vm, id, offset + 1);
-        let room = expected.saturating_sub(u16::from(header.inline_cap));
-        let mut values = Vec::with_capacity(usize::from(room).max(overflow_index + 1));
-        values.resize(overflow_index + 1, Value::UNDEFINED);
-        let overflow = vm.heap.alloc_overflow(values);
-        header.aux = overflow.raw();
-        vm.heap.set_header(id, &header);
-        Some(overflow.raw())
-    } else {
-        Some(header.aux)
-    };
-    let Some(raw) = vec_handle else {
-        return Err(type_error("invalid property overflow buffer"));
-    };
-    let Some(mut values) = vm.heap.overflows.get_raw_mut(raw) else {
-        return Err(type_error("invalid property overflow buffer"));
-    };
-    if values.len() <= overflow_index {
-        values.resize(overflow_index + 1, Value::UNDEFINED);
-    }
-    values[overflow_index] = value;
+    vm.heap.set_outside_value(id, u32::from(index), value);
     Ok(())
 }
 pub(crate) fn bump_proto_if_needed(vm: &mut Vm, id: ObjectId) {
@@ -242,7 +232,7 @@ pub fn get_property(
         return Err(nullish_error(recv, property, false));
     }
     if super::call_cold::is_private_atom(atom) {
-        return super::call_cold::get_private(vm, host, recv, atom);
+        return super::private_members::get_private(vm, host, recv, atom);
     }
     let Some(id) = recv.as_object() else {
         return get_primitive_property(vm, host, recv, atom);
@@ -292,7 +282,7 @@ fn store_property(
         return Err(nullish_error(target, property, true));
     }
     if super::call_cold::is_private_atom(atom) {
-        return super::call_cold::set_private(vm, host, target, atom, value);
+        return super::private_members::set_private(vm, host, target, atom, value);
     }
     let Some(id) = target.as_object() else {
         return super::inherited_set::set_on_primitive(vm, host, target, atom, value, strict);
@@ -375,7 +365,7 @@ pub fn has_property(
     atom: Atom,
 ) -> Result<bool, JsError> {
     if super::call_cold::is_private_atom(atom) {
-        return super::call_cold::has_private(vm, value, atom);
+        return super::private_members::has_private(vm, value, atom);
     }
     let Some(mut current) = value.as_object() else {
         if value.is_string() && atom == Atom::LENGTH {
@@ -536,8 +526,7 @@ fn to_bigint_set(
     let result = (|| {
         let mut primitive = value;
         if primitive.is_object() {
-            for name in ["valueOf", "toString"] {
-                let atom = vm.atoms.intern(name);
+            for atom in [Atom::VALUE_OF, Atom::TO_STRING] {
                 let method = get_property(vm, host, primitive, atom)?;
                 if is_callable(vm, method) {
                     vm.root_temp(method);
@@ -654,6 +643,9 @@ fn get_index(
         if header.kind == ObjectKind::Host {
             return host.host_get_elem(vm, header.host_handle(), index);
         }
+        if let Some(value) = boxed_string::character(vm, id, index) {
+            return Ok(value);
+        }
         if header.kind == ObjectKind::TypedArray {
             if let Some(value) = typed_array_get_with_host(vm, host, id, index) {
                 return Ok(value);
@@ -750,6 +742,7 @@ fn set_ordinary_index(
     value: Value,
     strict: bool,
 ) -> Result<bool, JsError> {
+    boxed_string::store_characters(vm, id);
     let header = vm.heap.header(id);
     if super::arguments::write_mapped(vm, id, index, value) {
         return Ok(true);
@@ -768,12 +761,7 @@ fn set_ordinary_index(
             }
             return Ok(false);
         }
-        {
-            let Some(mut kind) = vm.heap.elements.get_mut(elements_id) else {
-                return Ok(true);
-            };
-            kind.set(index, value);
-        }
+        vm.heap.elements.set_elem(elements_id, index, value);
         bump_proto_if_needed(vm, id);
         return Ok(true);
     }
@@ -801,20 +789,24 @@ fn set_ordinary_index(
         }
         return Ok(false);
     }
-    if let Some(elements_id) = header.elements
-        && vm.heap.elements.set_elem(elements_id, index, value)
-    {
-        bump_proto_if_needed(vm, id);
-        return Ok(true);
-    }
-    let mut kind = crate::heap::ElementsKind::Empty;
-    kind.set(index, value);
-    let elements_id: ElementsId = vm.heap.alloc_elements(kind);
-    let mut next = header;
-    next.elements = Some(elements_id);
-    vm.heap.set_header(id, &next);
-    bump_proto_if_needed(vm, id);
+    store_element(vm, id, index, value);
     Ok(true)
+}
+/// Stores an element that the object may have, and that no named property stands for.
+pub(super) fn store_element(vm: &mut Vm, id: ObjectId, index: u32, value: Value) {
+    let header = vm.heap.header(id);
+    let stored = header
+        .elements
+        .is_some_and(|elements| vm.heap.elements.set_elem(elements, index, value));
+    if !stored {
+        let mut kind = crate::heap::ElementsKind::Empty;
+        kind.set(index, value);
+        let elements_id: ElementsId = vm.heap.alloc_elements(kind);
+        let mut next = header;
+        next.elements = Some(elements_id);
+        vm.heap.set_header(id, &next);
+    }
+    bump_proto_if_needed(vm, id);
 }
 /// Reads a `super` property starting at `start` with `recv` as the receiver.
 pub(crate) fn get_super_property(

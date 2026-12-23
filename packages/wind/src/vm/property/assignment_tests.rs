@@ -226,3 +226,15 @@ fn sparse_element_keys_visit_only_present_indices() {
         start.elapsed()
     );
 }
+
+#[test]
+fn a_function_on_the_prototype_chain_protects_its_name() {
+    let source = "(() => { const heir = Object.create(function f() {}); heir.name = 'x'; \
+        const failed = (() => { 'use strict'; \
+            try { Object.create(function g() {}).length = 1 } catch (e) { return e.name } })(); \
+        return [heir.name, heir.hasOwnProperty('name'), failed].join() })()";
+    assert_eq!(
+        crate::eval_fresh(source).expect("eval"),
+        "f,false,TypeError"
+    );
+}

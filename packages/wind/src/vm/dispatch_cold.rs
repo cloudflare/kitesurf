@@ -3,165 +3,129 @@
 // https://opensource.org/licenses/Apache-2.0
 //! Hot per-opcode element, typed-array, arithmetic, compare, and upvalue helpers.
 use crate::builtins::number_ops::to_int32;
-use crate::compiler::bytecode::{
-    BinaryConstOp, ChunkBody, ExtOp, InlineCache, Opcode, WIDE_SLOT_BASE, decode_a, decode_op,
-};
-use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjectKind};
+use crate::compiler::bytecode::{BinaryConstOp, ChunkBody, ExtOp, InlineCache, Opcode};
+use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjectKind, TypedArrayData};
+use crate::realm;
 use crate::host::HostHooks;
-use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
+use crate::value::{ElementsId, ShapeId, Value};
 use super::fast_ops::{append_array_element, overwrite_array_element, set_lone_element};
 use super::dispatch::{bool_value, cell_base};
-use super::frame::{
-    CallFrame, CallFrameCold, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR,
-    FRAME_IS_INVOKE, FRAME_IS_SUPER,
-};
+use super::frame::CallFrame;
 use super::ops::strict_eq_value;
-use super::{ops, OpResult, Vm};
+use super::{exception, ops, OpResult, Vm};
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 type Op = OpResult;
-/// Pinned slices for the active frame, refreshed after any helper that can
-/// resize registers, allocate cells, or change the active chunk.
+/// What the loop keeps of the running function. V8 has few registers, so anything that one read
+/// can find through `vm` or `body` is not here, and rare instructions ask the frame.
 #[derive(Clone, Copy)]
 pub(super) struct Pin {
-    pub(super) body: *const ChunkBody,
-    pub(super) code: *const u32,
-    ics: *const crate::compiler::bytecode::InlineCache,
-    regs: *mut Value,
-    pub(super) cells: *mut u64,
-    pub(super) upvals: *const crate::value::UpvalId,
-    pub(super) upvals_len: u32,
-    validated: u32,
-    /// The frame has locals above the call window, so a callee has to go past them.
-    pub(super) wide: bool,
+    body: *const ChunkBody,
+    /// The first register of the function. All of them move when a call makes room for more, so
+    /// this is taken again after anything that may have called a function.
+    pub(super) regs: *mut Value,
+    upvals: *const crate::value::UpvalId,
+    upvals_len: u32,
 }
-/// Whether the last instruction of `body` leaves it. The loop relies on that instead of
-/// comparing the position with the length for every instruction.
-pub(super) fn ends_safely(body: &ChunkBody) -> bool {
-    let code = &body.code;
-    let returns = code.last().is_some_and(|w| decode_op(*w) == Opcode::Return);
-    returns
-        || code.len() >= 2 && {
-            let header = code[code.len() - 2];
-            decode_op(header) == Opcode::Ext && decode_a(header) == ExtOp::Throw as u8
-        }
+/// A function and the instruction to continue with. What moves the loop returns one: a variable
+/// whose address leaves the loop is in memory, and then each instruction waits for the last one.
+#[derive(Clone, Copy)]
+pub(super) struct Resume {
+    pub(super) pin: Pin,
+    pub(super) pc: *const u32,
 }
-impl Pin {
+impl Resume {
+    /// Continues in `frame`, whose `body` must not be zero. The caller often has it at hand, and
+    /// reading it back from the stack of frames would only take longer.
     #[inline(always)]
-    fn point_at(&mut self, body: &ChunkBody) {
-        self.body = body as *const ChunkBody;
-        self.code = body.code.as_ptr();
-        self.ics = body.ics.as_ptr();
-        self.wide = body.max_regs > WIDE_SLOT_BASE;
-    }
-    /// Points the loop at a function that the call has already looked up.
-    #[inline(always)]
-    pub(super) fn enter(&mut self, body: &ChunkBody, upvalues: &[crate::value::UpvalId]) {
-        self.point_at(body);
-        self.upvals = upvalues.as_ptr();
-        self.upvals_len = upvalues.len() as u32;
-    }
-    #[inline]
-    pub(super) fn new(vm: &mut Vm, chunk: ChunkId) -> Option<Self> {
-        let mut pin = Self {
-            body: core::ptr::null(),
-            code: core::ptr::null(),
-            ics: core::ptr::null(),
-            regs: vm.regs.as_mut_ptr(),
-            cells: vm.heap.cells.as_mut_ptr() as *mut u64,
-            upvals: core::ptr::null(),
-            upvals_len: 0,
-            validated: 0,
-            wide: false,
+    pub(super) fn at(vm: &mut Vm, frame: &CallFrame) -> Self {
+        let pin = Pin {
+            body: core::ptr::with_exposed_provenance(frame.body),
+            regs: vm.regs.as_mut_ptr().wrapping_add(frame.reg_base as usize),
+            upvals: core::ptr::with_exposed_provenance(frame.upvals),
+            upvals_len: frame.upvals_len,
         };
-        if !pin.reload_chunk(vm, chunk) {
+        let pc = pin.address(frame.pc);
+        Self { pin, pc }
+    }
+    /// Continues in the top frame after anything but the fast paths has changed the frames: an
+    /// exception, an accessor, `super()` or a call that had to prepare something.
+    #[inline(always)]
+    pub(super) fn top(vm: &mut Vm) -> Option<Self> {
+        let frame = vm.frames.last().copied()?;
+        if frame.body == 0 {
+            super::exception::fetch_error(vm, frame.chunk, frame.pc);
             return None;
         }
-        if let Some(frame) = vm.frames.last() {
-            let closure = frame.closure;
-            pin.reload_closure(vm, closure);
-        }
-        Some(pin)
+        Some(Self::at(vm, &frame))
     }
-    #[inline]
-    pub(super) fn reload_closure(&mut self, vm: &Vm, closure: ObjectId) {
-        let base = cell_base(closure);
-        // SAFETY: the closure ObjectId comes from alloc_object cells, which
-        // never shrink; its payload word lies inside the cell.
-        let payload = unsafe { *self.cells.add((base + 2) as usize) } as u32;
-        if let Some(data) = vm.heap.closures.get_raw(payload) {
-            self.upvals = data.upvalues.as_ptr();
-            self.upvals_len = data.upvalues.len() as u32;
-        } else {
-            self.upvals = core::ptr::null();
-            self.upvals_len = 0;
-        }
+}
+impl Pin {
+    /// Finds the registers of the running function again. Its frame knows where they start, so
+    /// the loop does not have to.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn registers(vm: &mut Vm) -> *mut Value {
+        let base = vm.top_reg_base();
+        vm.regs.as_mut_ptr().wrapping_add(base)
     }
-    #[inline]
-    pub(super) fn reload_chunk(&mut self, vm: &Vm, chunk: ChunkId) -> bool {
-        let Some(entry) = vm.chunks.get(chunk) else {
-            return false;
-        };
-        let Some(body) = entry.as_resident() else {
-            return false;
-        };
-        let id = chunk.0.get();
-        if !entry.checked && self.validated != id {
-            if !ends_safely(body) {
-                return false;
-            }
-            self.validated = id;
-        }
-        self.point_at(body);
-        true
+    /// The address of an instruction. Frames and helpers know instructions by their numbers, and
+    /// the loop by their addresses, which spares it the start of the code.
+    #[inline(always)]
+    pub(super) fn address(self, index: u32) -> *const u32 {
+        self.body().code.as_ptr().wrapping_add(index as usize)
     }
-    /// Returns the resident body for a chunk pinned by an active frame.
-    #[inline]
-    fn pinned_chunk(vm: &Vm, chunk: ChunkId) -> Option<&ChunkBody> {
-        vm.chunks.get(chunk)?.as_resident()
-    }
-    #[inline]
-    pub(super) fn reload_regs(&mut self, vm: &mut Vm) {
-        self.regs = vm.regs.as_mut_ptr();
-    }
-    #[inline]
-    pub(super) fn reload_cells(&mut self, vm: &mut Vm) {
-        self.cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+    /// The number of the instruction at `pc`. Calls keep it in the frame, and helpers that can
+    /// throw look for a handler with it.
+    #[inline(always)]
+    pub(super) fn index(self, pc: *const u32) -> u32 {
+        let start = self.body().code.as_ptr().addr();
+        (pc.addr().wrapping_sub(start) / size_of::<u32>()) as u32
     }
     #[inline(always)]
-    pub(super) fn reg(&self, index: usize) -> Value {
+    pub(super) fn reg(self, index: usize) -> Value {
         // SAFETY: frame registers extend to reg_base + max_regs when pushed,
         // and verify_chunk bounds every operand below max_regs.
         unsafe { *self.regs.add(index) }
     }
     #[inline(always)]
-    pub(super) fn set_reg(&self, index: usize, value: Value) {
+    pub(super) fn set_reg(self, index: usize, value: Value) {
         // SAFETY: frame registers extend to reg_base + max_regs when pushed,
         // and verify_chunk bounds every operand below max_regs.
         unsafe { *self.regs.add(index) = value }
     }
     #[inline(always)]
-    pub(super) fn const_at(&self, index: u16) -> Value {
-        // SAFETY: the active frame pins the chunk body, so its consts slice
-        // stays resident; verify_chunk bounds every const index.
-        let body = unsafe { &*self.body };
-        unsafe { *body.consts.as_ptr().add(usize::from(index)) }
+    fn body<'a>(self) -> &'a ChunkBody {
+        // SAFETY: the address comes from an active frame. evict_chunk spares those, and
+        // lazy_op renews the frame of the stub it replaces, which is the only one of it.
+        unsafe { &*self.body }
     }
     #[inline(always)]
-    pub(super) fn raw(&self) -> super::ic::RawView {
-        // SAFETY: the active frame pins the chunk body so its pics pointer
-        // stays valid and current while no allocating helper runs.
-        let body = unsafe { &*self.body };
+    pub(super) fn const_at(self, index: usize) -> Value {
+        // SAFETY: verify_chunk bounds every const index, and the consts slice
+        // stays resident with the body.
+        unsafe { *self.body().consts.as_ptr().add(index) }
+    }
+    #[inline(always)]
+    pub(super) fn raw(self, vm: &mut Vm) -> super::ic::RawView {
         super::ic::RawView {
-            cells: self.cells,
-            pics: body.pics.as_ptr(),
+            cells: vm.heap.cells.as_mut_ptr() as *mut u64,
+            pics: self.body().pics.as_ptr(),
         }
     }
+    /// Refers to the cache where it is. A copy would go through memory, as some of the functions
+    /// that take one are not inlined.
     #[inline(always)]
-    pub(super) fn ic_at(&self, index: u8) -> InlineCache {
+    pub(super) fn ic_at<'a>(self, index: u8) -> &'a InlineCache {
         // SAFETY: the active frame pins the chunk body, whose IC storage stays
         // fixed while resident; verify_chunk bounds every IC index.
-        unsafe { *self.ics.add(usize::from(index)) }
+        unsafe { &*self.body().ics.as_ptr().add(usize::from(index)) }
     }
+}
+/// The cells of all objects. The loop does not keep their address: V8 would put it on the stack,
+/// and taking it from there costs as much as reading it from `vm`.
+#[inline(always)]
+fn cells(vm: &Vm) -> *const u64 {
+    vm.heap.cells.as_ptr() as *const u64
 }
 #[derive(Clone, Copy)]
 pub(super) enum CompareVerdict {
@@ -170,26 +134,8 @@ pub(super) enum CompareVerdict {
     Unhandled,
 }
 #[inline(always)]
-pub(super) fn own_inline_get(pin: &Pin, cache: InlineCache, id: ObjectId) -> Option<Value> {
-    let slot = cache.slot_or_pic & 0x7FFF;
-    let base = cell_base(id);
-    let word_index = base + 4 + slot;
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; the shape check and inline_cap bound the slot inside the cell.
-    unsafe {
-        let shape_word = *pin.cells.add(base as usize);
-        if (shape_word as u32) != cache.shape.0 {
-            return None;
-        }
-        let word3 = *pin.cells.add((base + 3) as usize);
-        if slot >= ((word3 >> 24) & 0xFF) as u32 {
-            return None;
-        }
-        Some(Value::from_bits(*pin.cells.add(word_index as usize)))
-    }
-}
-#[inline(always)]
-pub(super) fn fast_get_elem(pin: &Pin, vm: &Vm, obj: Value, key: Value) -> Option<Value> {
+pub(super) fn fast_get_elem(vm: &Vm, obj: Value, key: Value) -> Option<Value> {
+    let cells = cells(vm);
     let id = obj.as_object()?;
     let index = super::ic::element_value_to_index(vm, key)?;
     let base = cell_base(id);
@@ -197,15 +143,15 @@ pub(super) fn fast_get_elem(pin: &Pin, vm: &Vm, obj: Value, key: Value) -> Optio
     // shrink; header words lie inside the object's cell.
     let (word1, word3) = unsafe {
         (
-            *pin.cells.add((base + 1) as usize),
-            *pin.cells.add((base + 3) as usize),
+            *cells.add((base + 1) as usize),
+            *cells.add((base + 3) as usize),
         )
     };
     let kind = (word3 >> 16) & 0xFF;
     if kind == ObjectKind::TypedArray as u64 {
         // SAFETY: same object cell as above; payload word lies in the header.
-        let payload = unsafe { *pin.cells.add((base + 2) as usize) } as u32;
-        return typed_get_fast(pin, vm, payload, index);
+        let payload = unsafe { *cells.add((base + 2) as usize) } as u32;
+        return typed_get_fast(vm, payload, index);
     }
     let elements_raw = word1 as u32;
     if elements_raw == 0 || kind == ObjectKind::Host as u64 {
@@ -227,13 +173,8 @@ pub(super) fn fast_get_elem(pin: &Pin, vm: &Vm, obj: Value, key: Value) -> Optio
     if value.is_empty() { None } else { Some(value) }
 }
 #[inline(always)]
-pub(super) fn fast_set_elem(
-    pin: &Pin,
-    vm: &mut Vm,
-    target: Value,
-    key: Value,
-    value: Value,
-) -> Option<bool> {
+pub(super) fn fast_set_elem(vm: &mut Vm, target: Value, key: Value, value: Value) -> Option<bool> {
+    let cells = cells(vm);
     let id = target.as_object()?;
     let index = super::ic::element_value_to_index(vm, key)?;
     let base = cell_base(id);
@@ -241,15 +182,15 @@ pub(super) fn fast_set_elem(
     // shrink; header words lie inside the object's cell.
     let (word1, word3) = unsafe {
         (
-            *pin.cells.add((base + 1) as usize),
-            *pin.cells.add((base + 3) as usize),
+            *cells.add((base + 1) as usize),
+            *cells.add((base + 3) as usize),
         )
     };
     let kind = (word3 >> 16) & 0xFF;
     if kind == ObjectKind::TypedArray as u64 {
         // SAFETY: same object cell as above; payload word lies in the header.
-        let payload = unsafe { *pin.cells.add((base + 2) as usize) } as u32;
-        return typed_set_fast(pin, vm, payload, index, value);
+        let payload = unsafe { *cells.add((base + 2) as usize) } as u32;
+        return typed_set_fast(vm, payload, index, value);
     }
     let elements_raw = word1 as u32;
     if kind == ObjectKind::Array as u64 {
@@ -265,141 +206,115 @@ pub(super) fn fast_set_elem(
     }
     set_lone_element(vm, id, ElementsId::from_raw(elements_raw)?, index, value)
 }
+/// Where an element of `N` bytes should be. The length of a view can be out of date, so the
+/// buffer may have become too small for it.
 #[inline(always)]
-fn typed_get_fast(pin: &Pin, vm: &Vm, payload: u32, index: u32) -> Option<Value> {
-    let view = *vm.heap.typed_arrays.get_raw(payload)?;
-    let kind = view.kind;
-    if matches!(
-        kind,
-        crate::realm::TYPED_DATA_VIEW
-            | crate::realm::TYPED_FLOAT16
-            | crate::realm::TYPED_BIGINT64
-            | crate::realm::TYPED_BIGUINT64
-    ) {
+fn element_range<const N: usize>(view: &TypedArrayData, index: u32) -> core::ops::Range<usize> {
+    let start = view.byte_offset as usize + index as usize * N;
+    start..start + N
+}
+#[inline(always)]
+fn load_element<const N: usize>(
+    bytes: &[u8],
+    view: &TypedArrayData,
+    index: u32,
+) -> Option<[u8; N]> {
+    bytes.get(element_range::<N>(view, index))?.try_into().ok()
+}
+#[inline(always)]
+fn store_element<const N: usize>(
+    bytes: &mut [u8],
+    view: &TypedArrayData,
+    index: u32,
+    element: [u8; N],
+) -> Option<()> {
+    let target = bytes.get_mut(element_range::<N>(view, index))?;
+    target.copy_from_slice(&element);
+    Some(())
+}
+#[inline(always)]
+fn typed_get_fast(vm: &Vm, payload: u32, index: u32) -> Option<Value> {
+    let view = vm.heap.typed_arrays.get_raw(payload)?;
+    // The kinds after this one are half floats, BigInts and `DataView`. The general path reads
+    // those, and it also decides about a view whose buffer has no bytes here.
+    if view.kind > realm::TYPED_FLOAT64 {
         return None;
     }
     if index >= view.length {
         return Some(Value::UNDEFINED);
     }
-    let Some(buffer) = view.buffer else {
-        return Some(Value::UNDEFINED);
-    };
-    let bbase = cell_base(buffer);
-    // SAFETY: the buffer ObjectId comes from alloc_object cells, which never
-    // shrink; its header words lie inside the cell.
-    let (bpayload, bword3) = unsafe {
-        (
-            *pin.cells.add((bbase + 2) as usize) as u32,
-            *pin.cells.add((bbase + 3) as usize),
-        )
-    };
-    if (bword3 >> 16) & 0xFF != ObjectKind::ArrayBuffer as u64 {
-        return Some(Value::UNDEFINED);
-    }
-    let Some(data) = vm.heap.array_buffers.get_raw(bpayload) else {
-        return Some(Value::UNDEFINED);
-    };
-    let bytes = &data.bytes;
-    let offset = view.byte_offset as usize;
-    let value = if kind == crate::realm::TYPED_UINT8 || kind == crate::realm::TYPED_UINT8_CLAMPED {
-        Value::from_i32(i32::from(*bytes.get(offset + index as usize)?))
-    } else if crate::realm::typed_elem_size(kind) == 4 {
-        let start = offset + index as usize * 4;
-        let raw = u32::from_le_bytes(bytes.get(start..start + 4)?.try_into().ok()?);
-        if kind == crate::realm::TYPED_FLOAT32 {
-            Value::from_number(f64::from(f32::from_bits(raw)))
-        } else if kind == crate::realm::TYPED_INT32 || raw <= i32::MAX as u32 {
-            Value::from_i32(raw as i32)
-        } else {
-            Value::from_f64(f64::from(raw))
+    let bytes = vm.heap.array_buffers.get_raw(view.data)?.bytes.as_slice();
+    Some(match view.kind {
+        realm::TYPED_INT8 => {
+            let raw = i8::from_le_bytes(load_element(bytes, view, index)?);
+            Value::from_i32(i32::from(raw))
         }
-    } else if kind == crate::realm::TYPED_FLOAT64 {
-        let start = offset + index as usize * 8;
-        let bytes = bytes.get(start..start + 8)?.try_into().ok()?;
-        Value::from_f64(f64::from_le_bytes(bytes))
-    } else if kind == crate::realm::TYPED_INT8 {
-        Value::from_i32(i32::from(*bytes.get(offset + index as usize)? as i8))
-    } else if kind == crate::realm::TYPED_INT16 || kind == crate::realm::TYPED_UINT16 {
-        let start = offset + index as usize * 2;
-        let raw = u16::from_le_bytes(bytes.get(start..start + 2)?.try_into().ok()?);
-        Value::from_i32(if kind == crate::realm::TYPED_INT16 {
-            i32::from(raw as i16)
-        } else {
-            i32::from(raw)
-        })
-    } else {
-        return None;
-    };
-    Some(value)
+        realm::TYPED_UINT8 | realm::TYPED_UINT8_CLAMPED => {
+            let raw = u8::from_le_bytes(load_element(bytes, view, index)?);
+            Value::from_i32(i32::from(raw))
+        }
+        realm::TYPED_INT16 => {
+            let raw = i16::from_le_bytes(load_element(bytes, view, index)?);
+            Value::from_i32(i32::from(raw))
+        }
+        realm::TYPED_UINT16 => {
+            let raw = u16::from_le_bytes(load_element(bytes, view, index)?);
+            Value::from_i32(i32::from(raw))
+        }
+        realm::TYPED_INT32 => {
+            Value::from_i32(i32::from_le_bytes(load_element(bytes, view, index)?))
+        }
+        realm::TYPED_UINT32 => {
+            Value::from_u32(u32::from_le_bytes(load_element(bytes, view, index)?))
+        }
+        realm::TYPED_FLOAT32 => {
+            let raw = f32::from_le_bytes(load_element(bytes, view, index)?);
+            Value::from_number(f64::from(raw))
+        }
+        realm::TYPED_FLOAT64 => {
+            Value::from_f64(f64::from_le_bytes(load_element(bytes, view, index)?))
+        }
+        _ => return None,
+    })
 }
 #[inline(always)]
-fn typed_set_fast(pin: &Pin, vm: &mut Vm, payload: u32, index: u32, value: Value) -> Option<bool> {
+fn typed_set_fast(vm: &mut Vm, payload: u32, index: u32, value: Value) -> Option<bool> {
     let view = *vm.heap.typed_arrays.get_raw(payload)?;
-    let kind = view.kind;
-    if matches!(
-        kind,
-        crate::realm::TYPED_DATA_VIEW
-            | crate::realm::TYPED_FLOAT16
-            | crate::realm::TYPED_BIGINT64
-            | crate::realm::TYPED_BIGUINT64
-    ) {
+    let is_float = view.kind >= realm::TYPED_FLOAT32;
+    if view.kind > realm::TYPED_FLOAT64 || !(value.is_i32() || (is_float && value.is_f64())) {
         return None;
     }
-    let size = crate::realm::typed_elem_size(kind);
-    let is_float = kind == crate::realm::TYPED_FLOAT32 || kind == crate::realm::TYPED_FLOAT64;
-    if (!is_float && !value.is_i32()) || (!value.is_i32() && !value.is_f64()) {
-        return None;
-    }
-    let buffer = view.buffer?;
-    if crate::builtins::typed_array::view::buffer_is_immutable(vm, buffer) {
+    if crate::builtins::typed_array::view::buffer_is_immutable(vm, view.buffer?) {
         return Some(false);
     }
     if index >= view.length {
         return Some(true);
     }
-    let bbase = cell_base(buffer);
-    // SAFETY: the buffer ObjectId comes from alloc_object cells, which never
-    // shrink; its header words lie inside the cell.
-    let (bpayload, bword3) = unsafe {
-        (
-            *pin.cells.add((bbase + 2) as usize) as u32,
-            *pin.cells.add((bbase + 3) as usize),
-        )
-    };
-    if (bword3 >> 16) & 0xFF != ObjectKind::ArrayBuffer as u64 {
-        return Some(true);
-    }
-    let Some(mut data) = vm.heap.array_buffers.get_raw_mut(bpayload) else {
-        return Some(true);
-    };
+    let mut data = vm.heap.array_buffers.get_raw_mut_same_bytes(view.data)?;
+    let bytes = data.bytes.as_mut_slice();
     let int = value.as_i32().unwrap_or(0);
-    let start = view.byte_offset as usize + index as usize * size;
-    let dst = data.bytes.get_mut(start..start + size)?;
-    if kind == crate::realm::TYPED_UINT8 {
-        dst[0] = int as u8;
-    } else if kind == crate::realm::TYPED_INT32 {
-        dst.copy_from_slice(&int.to_le_bytes());
-    } else if kind == crate::realm::TYPED_UINT32 {
-        dst.copy_from_slice(&(int as u32).to_le_bytes());
-    } else if is_float {
-        let number = if value.is_i32() {
-            f64::from(int)
-        } else {
-            value.as_f64_unchecked()
-        };
-        if kind == crate::realm::TYPED_FLOAT32 {
-            dst.copy_from_slice(&(number as f32).to_le_bytes());
-        } else {
-            dst.copy_from_slice(&number.to_le_bytes());
+    match view.kind {
+        realm::TYPED_INT8 | realm::TYPED_UINT8 => {
+            store_element(bytes, &view, index, (int as u8).to_le_bytes())?;
         }
-    } else if kind == crate::realm::TYPED_UINT8_CLAMPED {
-        dst[0] = int.clamp(0, 255) as u8;
-    } else if kind == crate::realm::TYPED_INT8 {
-        dst[0] = int as u8;
-    } else if kind == crate::realm::TYPED_INT16 || kind == crate::realm::TYPED_UINT16 {
-        dst.copy_from_slice(&(int as u16).to_le_bytes());
-    } else {
-        return None;
+        realm::TYPED_UINT8_CLAMPED => {
+            store_element(bytes, &view, index, (int.clamp(0, 255) as u8).to_le_bytes())?;
+        }
+        realm::TYPED_INT16 | realm::TYPED_UINT16 => {
+            store_element(bytes, &view, index, (int as u16).to_le_bytes())?;
+        }
+        realm::TYPED_INT32 | realm::TYPED_UINT32 => {
+            store_element(bytes, &view, index, int.to_le_bytes())?;
+        }
+        realm::TYPED_FLOAT32 => {
+            let number = value.as_f64().unwrap_or(f64::NAN);
+            store_element(bytes, &view, index, (number as f32).to_le_bytes())?;
+        }
+        realm::TYPED_FLOAT64 => {
+            let number = value.as_f64().unwrap_or(f64::NAN);
+            store_element(bytes, &view, index, number.to_le_bytes())?;
+        }
+        _ => return None,
     }
     Some(true)
 }
@@ -544,7 +459,29 @@ pub(super) fn fast_binary_const(op: BinaryConstOp, left: Value, right: Value) ->
         BinaryConstOp::StrictEq => strict_eq_fast(left, right).map(bool_value),
         BinaryConstOp::Lt => compare_fast(Opcode::Lt, left, right).map(bool_value),
         BinaryConstOp::Le => compare_fast(Opcode::Le, left, right).map(bool_value),
+        _ => compare_constant(op, left, right).map(bool_value),
     }
+}
+/// The comparisons that the interpreter loop leaves out to stay small.
+/// All arguments and the result of this call fit in machine registers.
+#[inline(never)]
+fn compare_constant(op: BinaryConstOp, left: Value, right: Value) -> Option<bool> {
+    Some(match op {
+        BinaryConstOp::Gt => compare_fast(Opcode::Lt, right, left)?,
+        BinaryConstOp::Ge => compare_fast(Opcode::Le, right, left)?,
+        BinaryConstOp::StrictNotEq => !strict_eq_fast(left, right)?,
+        BinaryConstOp::Eq | BinaryConstOp::NotEq => {
+            let equal = if left.is_loosely_nullish() || right.is_loosely_nullish() {
+                left.is_loosely_nullish() && right.is_loosely_nullish()
+            } else if left.is_number() && right.is_number() {
+                left.as_f64() == right.as_f64()
+            } else {
+                return None;
+            };
+            equal == (op == BinaryConstOp::Eq)
+        }
+        _ => return None,
+    })
 }
 #[inline(never)]
 #[cold]
@@ -572,6 +509,15 @@ pub(super) fn binary_const_slow(
         BinaryConstOp::StrictEq => OpResult::Value(bool_value(strict_eq_value(vm, left, right))),
         BinaryConstOp::Lt => ops::lt_slow(vm, host, left, right, pc),
         BinaryConstOp::Le => ops::le_slow(vm, host, left, right, pc),
+        BinaryConstOp::Gt => ops::gt_slow(vm, host, left, right, pc),
+        BinaryConstOp::Ge => ops::ge_slow(vm, host, left, right, pc),
+        BinaryConstOp::StrictNotEq => {
+            OpResult::Value(bool_value(!strict_eq_value(vm, left, right)))
+        }
+        BinaryConstOp::Eq | BinaryConstOp::NotEq => match ops::loose_eq(vm, host, left, right) {
+            Ok(equal) => OpResult::Value(bool_value(equal == (op == BinaryConstOp::Eq))),
+            Err(error) => exception::raise_error(vm, pc, error),
+        },
     }
 }
 #[inline(always)]
@@ -607,8 +553,8 @@ pub(super) fn ext_strict_not_eq(vm: &Vm, left: Value, right: Value) -> bool {
     };
     !equal
 }
-#[inline]
-pub(super) fn fast_read_upval(pin: &Pin, vm: &Vm, index: usize) -> Option<Value> {
+#[inline(always)]
+pub(super) fn fast_read_upval(pin: Pin, vm: &Vm, index: usize) -> Option<Value> {
     if index >= pin.upvals_len as usize {
         return None;
     }
@@ -620,20 +566,28 @@ pub(super) fn fast_read_upval(pin: &Pin, vm: &Vm, index: usize) -> Option<Value>
         return Some(cell.value);
     }
     let slot = cell.value.as_i32_unchecked() as usize;
-    if slot >= vm.regs.len() {
-        return Some(Value::UNDEFINED);
-    }
-    Some(pin.reg(slot))
+    Some(vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED))
 }
-#[inline]
-pub(super) fn fast_write_upval(pin: &Pin, vm: &mut Vm, index: usize, value: Value) -> bool {
+/// Reads what `fast_read_upval` does not find. That is an error, unless the closure of the frame
+/// has more variables than the frame says.
+#[cold]
+#[inline(never)]
+pub(super) fn read_upval_slow(vm: &mut Vm, index: usize, pc: u32) -> Op {
+    let frame = vm.frames.len() - 1;
+    match super::upvalue::read_upval(vm, frame, index) {
+        Some(value) => OpResult::Value(value),
+        None => super::exception::upvalue_error(vm, pc),
+    }
+}
+#[inline(always)]
+pub(super) fn fast_write_upval(pin: Pin, vm: &mut Vm, index: usize, value: Value) -> bool {
     if index >= pin.upvals_len as usize {
         return false;
     }
     // SAFETY: `pin.upvals` points into the active frame's closure upvalue
     // vector, refreshed on every frame switch, and the index check bounds it.
     let raw = unsafe { (*pin.upvals.add(index)).raw() };
-    let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(raw) else {
+    let Some(mut cell) = vm.heap.upvalues.get_raw_mut_storing(raw, value) else {
         return false;
     };
     if !cell.open {
@@ -641,10 +595,20 @@ pub(super) fn fast_write_upval(pin: &Pin, vm: &mut Vm, index: usize, value: Valu
         return true;
     }
     let slot = cell.value.as_i32_unchecked() as usize;
-    if slot < vm.regs.len() {
-        pin.set_reg(slot, value);
+    if let Some(register) = vm.regs.get_mut(slot) {
+        *register = value;
     }
     true
+}
+#[cold]
+#[inline(never)]
+pub(super) fn write_upval_slow(vm: &mut Vm, index: usize, value: Value, pc: u32) -> Op {
+    let frame = vm.frames.len() - 1;
+    if super::upvalue::write_upval(vm, frame, index, value) {
+        OpResult::Value(value)
+    } else {
+        super::exception::upvalue_error(vm, pc)
+    }
 }
 #[inline(always)]
 pub(super) fn compare_fast(op: Opcode, left: Value, right: Value) -> Option<bool> {
@@ -660,16 +624,9 @@ pub(super) fn compare_fast(op: Opcode, left: Value, right: Value) -> Option<bool
     }
     None
 }
-#[inline(never)]
 #[cold]
-fn cold_compare(vm: &mut Vm, host: Host<'_>, op: Opcode, left: Value, right: Value, pc: u32) -> Op {
-    if op == Opcode::Lt {
-        ops::lt_slow(vm, host, left, right, pc)
-    } else {
-        ops::le_slow(vm, host, left, right, pc)
-    }
-}
-pub(super) fn compare_op(
+#[inline(never)]
+pub(super) fn cold_compare(
     vm: &mut Vm,
     host: Host<'_>,
     op: Opcode,
@@ -677,115 +634,11 @@ pub(super) fn compare_op(
     right: Value,
     pc: u32,
 ) -> Op {
-    match compare_fast(op, left, right) {
-        Some(value) => OpResult::Value(bool_value(value)),
-        None => cold_compare(vm, host, op, left, right, pc),
-    }
-}
-#[inline]
-pub(super) fn compare_verdict(
-    vm: &mut Vm,
-    host: Host<'_>,
-    op: Opcode,
-    left: Value,
-    right: Value,
-    pc: u32,
-) -> CompareVerdict {
-    if let Some(value) = compare_fast(op, left, right) {
-        return CompareVerdict::Bool(value);
-    }
-    match cold_compare(vm, host, op, left, right, pc) {
-        OpResult::Value(value) => CompareVerdict::Bool(ops::to_boolean(vm, value)),
-        OpResult::Caught => CompareVerdict::Caught,
-        OpResult::Unhandled => CompareVerdict::Unhandled,
-    }
-}
-#[inline(always)]
-pub(super) fn fast_return(
-    vm: &mut Vm,
-    pin: &mut Pin,
-    value: Value,
-    pc: &mut u32,
-    chunk_id: &mut ChunkId,
-    reg_base: &mut usize,
-) -> bool {
-    let frames_len = vm.frames.len();
-    if frames_len < 2 {
-        return false;
-    }
-    let frame = vm.frames[frames_len - 1];
-    if frame.flags & (FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR) != 0 {
-        return false;
-    }
-    if frame.has_cold() {
-        let Some(cold) = vm.cold_frames.get(frame.cold_idx as usize) else {
-            return false;
-        };
-        if cold.pending_completion.is_some() {
-            return false;
-        }
-    }
-    let mut value = value;
-    if frame.has_flag(FRAME_IS_CONSTRUCT) {
-        let instance = pin.reg(frame.reg_base as usize);
-        if !value.is_object() {
-            // A subclass may return nothing else than `undefined`, and only after `super()`.
-            // The slow path throws the errors for that.
-            let invalid = !value.is_undefined() || instance.is_empty();
-            if invalid && super::call::chunk_is_derived_ctor(vm, frame.chunk) {
-                return false;
-            }
-            value = instance;
-        }
-        super::call::instance::learn(vm, instance);
-    }
-    let caller: CallFrame = vm.frames[frames_len - 2];
-    let Some(caller_body) = Pin::pinned_chunk(vm, caller.chunk) else {
-        return false;
-    };
-    pin.point_at(caller_body);
-    let caller_has_upvals = !caller_body.upvalues.is_empty();
-    let top = (caller.reg_base as usize).saturating_add(usize::from(caller_body.max_regs));
-    if vm.open_upvals_top > frame.reg_base {
-        super::upvalue::close_upvalues(vm, frame.reg_base);
-    }
-    if let Some(entry) = vm.chunks.get_mut(frame.chunk) {
-        entry.active_frames = entry.active_frames.saturating_sub(1);
-    }
-    if frame.has_cold() {
-        let index = frame.cold_idx as usize;
-        if index + 1 == vm.cold_frames.len() {
-            vm.cold_frames.pop();
-        } else if let Some(cold) = vm.cold_frames.get_mut(index) {
-            *cold = CallFrameCold::new();
-        }
-    }
-    vm.frames.pop();
-    vm.active_frames = vm.active_frames.saturating_sub(1);
-    if vm.regs.len() < top {
-        vm.regs.resize(top, Value::UNDEFINED);
-        pin.reload_regs(vm);
+    if op == Opcode::Lt {
+        ops::lt_slow(vm, host, left, right, pc)
     } else {
-        vm.regs.truncate(top);
+        ops::le_slow(vm, host, left, right, pc)
     }
-    *pc = caller.pc;
-    *chunk_id = caller.chunk;
-    *reg_base = caller.reg_base as usize;
-    pin.reload_cells(vm);
-    if caller_has_upvals {
-        pin.reload_closure(vm, caller.closure);
-    } else {
-        pin.upvals = core::ptr::null();
-        pin.upvals_len = 0;
-    }
-    let dest = caller.reg_base as usize + usize::from(frame.ret_dst);
-    if dest < top {
-        pin.set_reg(dest, value);
-    }
-    if frame.has_flag(FRAME_IS_SUPER) {
-        pin.set_reg(caller.reg_base as usize, value);
-    }
-    true
 }
 #[inline(always)]
 pub(super) fn fast_mod_value(left: Value, right: Value) -> Option<Value> {
@@ -816,12 +669,46 @@ pub(super) fn fast_mod_value(left: Value, right: Value) -> Option<Value> {
     }
     None
 }
-pub(super) fn mod_op(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
-    if let Some(value) = fast_mod_value(left, right) {
-        return OpResult::Value(value);
-    }
-    ops::mod_slow(vm, host, left, right, pc)
+/// The remainder of two numbers, or `EMPTY` for anything else. This is a call from the loop, and
+/// an `Option` would come back through memory.
+#[inline(never)]
+pub(super) fn mod_numbers(left: Value, right: Value) -> Value {
+    fast_mod_value(left, right).unwrap_or(Value::EMPTY)
 }
+/// How many rounds of a loop pass between two looks at the size of the heap. More would let a loop
+/// that builds large strings go too far beyond the threshold.
+const BACK_EDGES_PER_CHECK: u32 = 8;
+
+/// The jumps back since the interpreter was entered. The loop itself only counts down what is
+/// `left` until the next check, as every value that it keeps competes for a register.
+pub(super) struct BackEdges {
+    pub(super) left: u32,
+    next_check: u32,
+    threshold: u32,
+}
+
+impl BackEdges {
+    /// The first one checks. A built-in can call a function with a short loop many times, and
+    /// each of these calls enters the interpreter anew.
+    pub(super) const fn new(threshold: u32) -> Self {
+        Self {
+            left: 1,
+            next_check: 1,
+            threshold,
+        }
+    }
+
+    /// Plans the next check, and returns how many jumps there were. Without a budget of steps
+    /// `left` is zero here, but the last steps of a budget are all checked.
+    pub(super) fn advance(&mut self, left: u32) -> u32 {
+        let count = self.next_check.wrapping_sub(left);
+        let next = count.wrapping_add(BACK_EDGES_PER_CHECK).min(self.threshold);
+        self.next_check = next;
+        self.left = next.wrapping_sub(count);
+        count
+    }
+}
+
 /// Outcome of a slow backward-jump fuel or tier-up check. After `Continue` the registers are
 /// where they were. `Caught` goes on where the top frame says, and looks all addresses up again.
 pub(super) enum BackwardOutcome {
@@ -834,7 +721,7 @@ pub(super) enum BackwardOutcome {
 /// has cached, which can call a setter of the page, and its frames need registers as well.
 fn collect_moves_registers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> bool {
     let before = vm.regs.as_ptr();
-    let _ = vm.collect_garbage(host);
+    let _ = vm.collect_due(host);
     vm.regs.as_ptr() != before
 }
 #[cold]
@@ -844,10 +731,10 @@ pub(super) fn backward_slow(
     host: &mut dyn HostHooks<Vm>,
     instr_pc: u32,
     target: u32,
-    pc: &mut u32,
-    back_edges: &mut u32,
-    threshold: u32,
+    left: u32,
+    back_edges: &mut BackEdges,
 ) -> BackwardOutcome {
+    let count = back_edges.advance(left);
     if vm.fuel != u64::MAX {
         vm.fuel = vm.fuel.saturating_sub(1);
         if vm.fuel == 0 {
@@ -859,8 +746,7 @@ pub(super) fn backward_slow(
     }
     let is_due = vm.heap.live_bytes() >= vm.heap.gc_threshold();
     let moved = is_due && collect_moves_registers(vm, host);
-    *back_edges = (*back_edges).wrapping_add(1);
-    let yields = *back_edges >= threshold;
+    let yields = count >= back_edges.threshold;
     if (yields || moved)
         && let Some(frame) = vm.frames.last_mut()
     {
@@ -874,6 +760,5 @@ pub(super) fn backward_slow(
     if moved {
         return BackwardOutcome::Caught;
     }
-    *pc = target;
     BackwardOutcome::Continue
 }

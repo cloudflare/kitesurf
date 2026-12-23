@@ -24,11 +24,11 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Inserts a `CloseUpvals` at `at` and points `label` at the inserted instruction.
+    /// Inserts a `CloseUpvals` at `at`.
+    /// Everything that jumps there runs it first.
     pub(crate) fn insert_close_upvals_at(
         &mut self,
         at: usize,
-        label: usize,
         start_reg: u8,
         wide_start: u16,
         span: Span,
@@ -37,9 +37,6 @@ impl<'a> Compiler<'a> {
         let f = self.ctx_mut();
         f.insert_word(at, u32::from(wide_start), span);
         f.insert_word(at, header, span);
-        if let Some(slot) = f.labels.get_mut(label) {
-            *slot = Some(at);
-        }
     }
 
     /// Emits `CloseUpvals` closing every slot at or above `(locals, wide)`.

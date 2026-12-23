@@ -8,13 +8,13 @@
 use crate::DefaultHost;
 use crate::compiler::bytecode::{Opcode, encode_abx};
 use crate::realm::Realm;
-use crate::value::{CANON_NAN, ChunkId, ObjectId, Value};
-use crate::vm::dispatch_cold::{Pin, fast_get_elem, fast_set_elem};
+use crate::value::{CANON_NAN, ObjectId, Value};
+use crate::vm::call::push_entry_frame;
+use crate::vm::dispatch_cold::{fast_get_elem, fast_set_elem};
 use crate::vm::property::{typed_array_get, typed_array_set_numeric};
 
 struct Fixture {
     realm: Realm,
-    chunk: ChunkId,
     floats: ObjectId,
     words: ObjectId,
 }
@@ -30,9 +30,9 @@ impl Fixture {
         let words = global("var words = new Uint32Array(floats.buffer); words");
         let code = vec![encode_abx(Opcode::Return, 0, 0)];
         let chunk = realm.vm.register_chunk(super::body(1, code));
+        push_entry_frame(&mut realm.vm, chunk, Value::UNDEFINED, &[]).expect("frame");
         Self {
             realm,
-            chunk,
             floats,
             words,
         }
@@ -40,16 +40,14 @@ impl Fixture {
 
     fn fast_get(&mut self, index: i32) -> Option<Value> {
         let vm = &mut self.realm.vm;
-        let pin = Pin::new(vm, self.chunk).expect("pin");
         let target = Value::from_object(self.floats);
-        fast_get_elem(&pin, vm, target, Value::from_i32(index))
+        fast_get_elem(vm, target, Value::from_i32(index))
     }
 
     fn fast_set(&mut self, index: i32, value: Value) -> Option<bool> {
         let vm = &mut self.realm.vm;
-        let pin = Pin::new(vm, self.chunk).expect("pin");
         let target = Value::from_object(self.floats);
-        fast_set_elem(&pin, vm, target, Value::from_i32(index), value)
+        fast_set_elem(vm, target, Value::from_i32(index), value)
     }
 
     fn slow_set(&mut self, target: ObjectId, index: f64, value: Value) {
@@ -293,5 +291,21 @@ fn float32_hot_loops_keep_conversion_order_and_view_bounds() {
           return [floats[0], floats[1], String(floats[2]), String(floats[-1]), guard].join();
         })()"#,
         "199.5,-200,undefined,undefined,true",
+    );
+}
+
+/// Every kind has its own way in the interpreter loop. The last value of each row is the byte
+/// behind the view, which a write past its end must not reach.
+#[test]
+fn every_kind_of_view_reads_what_it_stores() {
+    let source = "[Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array,
+            Uint32Array, Float32Array, Float64Array].map((View) => {
+        const a = new View(new ArrayBuffer(32), 8, 2);
+        a[0] = -1; a[1] = 300; a[2] = 7;
+        const end = 8 + 2 * View.BYTES_PER_ELEMENT;
+        return [a[0], a[1], a[2], new Uint8Array(a.buffer)[end]].join('/') }).join()";
+    assert_eq!(
+        crate::eval_fresh(source).expect("eval"),
+        "-1/44//0,255/44//0,0/255//0,-1/300//0,65535/300//0,-1/300//0,4294967295/300//0,-1/300//0,-1/300//0"
     );
 }

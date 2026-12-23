@@ -11,12 +11,11 @@ use smallvec::SmallVec;
 use super::*;
 use crate::builtins::array_ops::kind_from_values;
 use crate::error::{ErrorKind, JsError};
-use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ExtOp, Opcode, encode_abx};
+use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ExtOp, Opcode, Prologue, SpanTable, encode_abx};
 use crate::error::Span;
 use crate::shape::PropertyFlags;
 
 pub(super) const PROLOGUE_CHUNK_FLAG: u16 = 1 << 15;
-const PROLOGUE_CACHE_GLOBAL: &str = "__ksGeneratorPrologueCache";
 
 pub(crate) fn collect_window_values(vm: &Vm, base: usize, start: u8, count: u8) -> Vec<Value> {
     let mut values = Vec::with_capacity(usize::from(count));
@@ -71,7 +70,13 @@ fn flatten_iterator(
 ) -> Result<(), JsError> {
     vm.root_temp(iterator);
     vm.root_temp(next);
+    let generator = resume::original(vm, iterator, next);
     loop {
+        if let Some(generator) = generator
+            && resume::collect(vm, host, generator, out)?
+        {
+            return Ok(());
+        }
         let item = match builtin::advance_builtin(vm, host, iterator, next)? {
             Some(item) => item,
             None => {
@@ -89,7 +94,7 @@ fn flatten_iterator(
 
 /// The elements of a plain array that has them all. A missing one may be inherited, and an
 /// array without a shape can have some of them as properties.
-fn complete_elements(vm: &Vm, id: ObjectId) -> Option<&ElementsKind> {
+fn complete_elements(vm: &mut Vm, id: ObjectId) -> Option<&ElementsKind> {
     let header = vm.heap.header(id);
     if header.shape == ShapeId::DICT || !builtin::is_plain_array(vm, id) {
         return None;
@@ -104,7 +109,7 @@ fn complete_elements(vm: &Vm, id: ObjectId) -> Option<&ElementsKind> {
 
 /// The items of an array that iterates as it did before any page script ran, or `None` when
 /// reading the items could run page code.
-pub fn plain_array_items(vm: &Vm, value: Value) -> Option<Vec<Value>> {
+pub fn plain_array_items(vm: &mut Vm, value: Value) -> Option<Vec<Value>> {
     let mut items = Vec::new();
     complete_elements(vm, value.as_object()?)?.append_to(&mut items);
     Some(items)
@@ -240,6 +245,15 @@ pub(crate) fn new_array(vm: &mut Vm, kind: ElementsKind) -> Value {
     Value::from_object(object)
 }
 
+/// Joins the parts of a template that are all text or numbers and short, as most are.
+pub(crate) fn short_template(vm: &mut Vm, base: usize, start: u8, count: u8) -> Option<Value> {
+    let first = base + usize::from(start);
+    let parts = vm.regs.get(first..first + usize::from(count))?;
+    let text = vm.heap.strings.short_template(parts)?;
+    Some(Value::from_string(text))
+}
+
+/// Joins all other templates. The interpreter loop has tried `short_template` before this.
 pub(crate) fn template_concat_window(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -247,12 +261,6 @@ pub(crate) fn template_concat_window(
     start: u8,
     count: u8,
 ) -> Result<Value, JsError> {
-    let first = base + usize::from(start);
-    if let Some(parts) = vm.regs.get(first..first + usize::from(count))
-        && let Some(text) = vm.heap.strings.short_template(parts)
-    {
-        return Ok(Value::from_string(text));
-    }
     let values = collect_window_values(vm, base, start, count);
     let mut result: Option<StringId> = None;
     for value in values {
@@ -279,8 +287,15 @@ pub(crate) fn template_concat_window(
     Ok(value)
 }
 
-fn span_at(spans: &[Span], index: usize) -> Span {
-    spans.get(index).copied().unwrap_or_default()
+/// Where the body of a generator function starts, and the chunk for the code before it once a
+/// call has made that. `None` means that the code of the function is not in memory.
+pub(super) fn prologue_of(vm: &mut Vm, chunk: ChunkId) -> Option<Prologue> {
+    let entry = vm.chunks.get_mut(chunk)?;
+    if entry.prologue.is_none() {
+        let end = entry.as_resident()?.body_start;
+        entry.prologue = Some(Prologue { end, chunk: None });
+    }
+    entry.prologue
 }
 
 fn build_prologue_chunk(
@@ -299,15 +314,12 @@ fn build_prologue_chunk(
     code.push(encode_abx(Opcode::Ext, ExtOp::Yield as u8, 0));
     code.push(0);
     code.push(encode_abx(Opcode::Return, 0, 0));
-    let mut spans = Vec::with_capacity(end + 3);
-    for index in 0..end {
-        spans.push(span_at(&body.spans, index));
-    }
-    spans.push(body.source_span);
-    spans.push(body.source_span);
-    spans.push(body.source_span);
+    let mut spans = body.spans.unpack();
+    spans.resize(end, Span::default());
+    spans.resize(end + 3, body.source_span);
     let chunk = ChunkBody {
         name: body.name,
+        inferred_name: body.inferred_name,
         flags: ChunkFlags(body.flags.0 | PROLOGUE_CHUNK_FLAG),
         param_count: body.param_count,
         length: body.length,
@@ -320,7 +332,7 @@ fn build_prologue_chunk(
         upvalues: body.upvalues.clone(),
         handlers: body.handlers.clone(),
         child_chunks: body.child_chunks.clone(),
-        spans,
+        spans: SpanTable::pack(&spans),
         source_span: body.source_span,
         text_span: Span::default(),
         body_start: 0,
@@ -335,53 +347,24 @@ fn build_prologue_chunk(
     Ok(id)
 }
 
-fn chunk_id_from_value(value: Value) -> Option<ChunkId> {
-    let raw = u32::try_from(value.as_i32()?).ok()?;
-    core::num::NonZeroU32::new(raw).map(ChunkId::new)
-}
-
-/// Returns a cached chunk that executes only the generator parameter prologue.
-pub(super) fn cached_prologue_chunk(
+/// Returns the chunk that executes only the generator parameter prologue. It exists once per
+/// function, because calls would otherwise fill the memory with copies.
+pub(super) fn prologue_chunk(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
     original: ChunkId,
-    prefix_end: usize,
+    prologue: Prologue,
 ) -> Result<ChunkId, JsError> {
-    let key = i32::try_from(original.0.get())
-        .map_err(|_| JsError::new(ErrorKind::InternalError, "generator chunk id out of range"))?;
-    let atom = vm.atoms.intern(PROLOGUE_CACHE_GLOBAL);
-    let base = vm.enter_roots();
-    let cache = match vm.global_binding(atom).map(|binding| binding.value) {
-        Some(value) if value.is_object() => value,
-        _ => {
-            let created = array_from_values(vm, &[]);
-            vm.root_temp(created);
-            vm.declare_global(atom, created, true);
-            created
-        }
-    };
-    vm.root_temp(cache);
-    let outcome = (|| -> Result<ChunkId, JsError> {
-        let existing = property::get_element(vm, host, cache, Value::from_i32(key))?;
-        if let Some(id) = chunk_id_from_value(existing) {
-            return Ok(id);
-        }
-        let built = build_prologue_chunk(vm, original, prefix_end)?;
-        let built_key = i32::try_from(built.0.get()).map_err(|_| {
-            JsError::new(ErrorKind::InternalError, "prologue chunk id out of range")
-        })?;
-        property::set_element(
-            vm,
-            host,
-            cache,
-            Value::from_i32(key),
-            Value::from_i32(built_key),
-            false,
-        )?;
-        Ok(built)
-    })();
-    vm.exit_roots(base);
-    outcome
+    if let Some(chunk) = prologue.chunk {
+        return Ok(chunk);
+    }
+    let built = build_prologue_chunk(vm, original, prologue.end as usize)?;
+    if let Some(entry) = vm.chunks.get_mut(original) {
+        entry.prologue = Some(Prologue {
+            chunk: Some(built),
+            ..prologue
+        });
+    }
+    Ok(built)
 }
 
 /// Runs a generator parameter prologue to its marker yield or completion.
@@ -419,17 +402,8 @@ fn run_prologue_frame_inner(
 ) -> Result<(), JsError> {
     let frames_len = vm.frames.len();
     let handles_len = vm.handle_stack.len();
-    let (max_regs, strict) = vm
-        .chunks
-        .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .map_or((1, false), |body| {
-            (
-                usize::from(body.max_regs).max(1).max(args.len() + 1),
-                body.flags.has(ChunkFlags::STRICT),
-            )
-        });
-    crate::vm::call::push_invoke_frame(vm, closure, chunk, max_regs, strict, this, args)?;
+    crate::vm::call::push_invoke_frame(vm, closure, chunk, this, args)?;
+    vm.clear_leftovers(args.len());
     let cold_idx = vm.cold_frames.len() as u16;
     let mut cold = CallFrameCold::new();
     cold.dynamic_env = Some(gen_id);

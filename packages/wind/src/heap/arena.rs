@@ -2,13 +2,33 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! One-based slot arena with free-list reuse shared by all data arenas.
+//! One-based slot arena with free-list reuse shared by all data arenas. All mutable access goes
+//! through it, so it can tell the collector which old slots may refer to something young.
 
-use core::ops::{Deref, DerefMut};
+use core::ops::{Deref, DerefMut, Range};
+
+use super::bits::BitSet;
+use super::parts::Parts;
+use super::trim::MIN_TRIM_BYTES;
+use crate::value::Value;
+
+/// How much the buffers of an arena may gain before anything looks at the size of the heap. It is
+/// a fraction of what a small heap may gain between two collections.
+const UNNOTICED_BYTES: usize = 128 * 1024;
 
 /// Owned buffers held by a value stored in an arena slot.
 /// The collector adds this to the heap live bytes so garbage with large buffers triggers GC.
 pub trait BufferBytes {
+    /// `false` for plain data, whose writes do not concern the collector. Typed arrays are
+    /// written in the hottest loops there are.
+    const HOLDS_VALUES: bool = true;
+
+    /// How many entries there are, for a value whose references are all in one list. A write to a
+    /// large list only makes the collector read the part around it.
+    fn entries(&self) -> usize {
+        0
+    }
+
     /// Bytes of heap storage owned outside the slot itself.
     fn buffer_bytes(&self) -> usize {
         0
@@ -55,6 +75,17 @@ pub struct ArenaMutFixed<'a, T: BufferBytes> {
     before: usize,
 }
 
+impl<'a, T: BufferBytes> ArenaMutFixed<'a, T> {
+    #[inline(always)]
+    fn new(slot: &'a mut T) -> Self {
+        Self {
+            #[cfg(debug_assertions)]
+            before: slot.buffer_bytes(),
+            slot,
+        }
+    }
+}
+
 impl<T: BufferBytes> Deref for ArenaMutFixed<'_, T> {
     type Target = T;
 
@@ -80,12 +111,47 @@ impl<T: BufferBytes> Drop for ArenaMutFixed<'_, T> {
 }
 
 /// One-based slot arena for GC-managed data with free-list reuse.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Arena<T: BufferBytes> {
     slots: Vec<Option<T>>,
+    // The free slots, up to `unused`. The ones after that have been handed out since the last
+    // sweep, so a young sweep looks at those and at the slots from `swept_len` on.
     free: Vec<u32>,
-    live: usize,
+    unused: usize,
+    swept_len: usize,
+    // Slots that the last collection reached and that nobody has written to since. They refer
+    // to nothing young. While a collection runs, these are the slots that it has seen.
+    // A large one stays among them when it is known which parts of it were written to.
+    clean: BitSet,
+    written: Vec<u32>,
+    parts: Parts,
+    // The buffers of all live values and the slots they are in. A promise owns no buffer and its
+    // slot is twice as large as its cell, so without the slots a heap would look half empty.
     bytes: usize,
+    notice_at: usize, // what `bytes` has to reach for `has_grown`
+    // The most values there were at the start of a collection since the last full one.
+    needed: usize,
+}
+
+/// The copy of a buffer has no room to spare, so the total of the original is too high for it.
+/// Every realm starts as a copy of a snapshot, and its total would never become right again.
+impl<T: BufferBytes + Clone> Clone for Arena<T> {
+    fn clone(&self) -> Self {
+        let mut copy = Self {
+            slots: self.slots.clone(),
+            free: self.free.clone(),
+            unused: self.unused,
+            swept_len: self.swept_len,
+            clean: self.clean.clone(),
+            written: self.written.clone(),
+            parts: self.parts.clone(),
+            bytes: 0,
+            notice_at: 0,
+            needed: 0,
+        };
+        copy.bytes = copy.recompute_bytes() + copy.live_len() * Self::SLOT_BYTES;
+        copy
+    }
 }
 
 impl<T: BufferBytes> Default for Arena<T> {
@@ -95,13 +161,21 @@ impl<T: BufferBytes> Default for Arena<T> {
 }
 
 impl<T: BufferBytes> Arena<T> {
+    const SLOT_BYTES: usize = size_of::<Option<T>>();
+
     /// Creates an arena with reserved slot zero.
     pub fn new() -> Self {
         Self {
             slots: vec![None],
             free: Vec::new(),
-            live: 0,
+            unused: 0,
+            swept_len: 1,
+            clean: BitSet::default(),
+            written: Vec::new(),
+            parts: Parts::default(),
             bytes: 0,
+            notice_at: 0,
+            needed: 0,
         }
     }
 
@@ -115,16 +189,16 @@ impl<T: BufferBytes> Arena<T> {
     /// Allocates a slot when the caller already knows the value's buffer bytes.
     #[inline(always)]
     pub fn alloc_raw_with_bytes(&mut self, value: T, bytes: usize) -> u32 {
-        self.bytes += bytes;
-        if let Some(raw) = self.free.pop()
+        self.bytes += bytes + Self::SLOT_BYTES;
+        if let Some(last) = self.unused.checked_sub(1)
+            && let Some(&raw) = self.free.get(last)
             && let Some(slot) = self.slots.get_mut(raw as usize)
         {
+            self.unused = last;
             *slot = Some(value);
-            self.live += 1;
             return raw;
         }
         self.slots.push(Some(value));
-        self.live += 1;
         (self.slots.len() - 1) as u32
     }
 
@@ -140,9 +214,46 @@ impl<T: BufferBytes> Arena<T> {
         self.slots.get(raw as usize)?.as_ref()
     }
 
+    /// The caller has to call `note_write` itself when it stores something that the collector
+    /// has to know about.
+    #[inline(always)]
+    pub(super) fn slot_mut(&mut self, raw: u32) -> Option<&mut T> {
+        self.slots.get_mut(raw as usize)?.as_mut()
+    }
+
     /// Mutably borrows the live slot at `raw` and tracks its buffer bytes when the handle drops.
     #[inline]
     pub fn get_raw_mut(&mut self, raw: u32) -> Option<ArenaMut<'_, T>> {
+        self.note_write(raw);
+        self.get_raw_mut_removing(raw)
+    }
+
+    /// As `get_raw_mut`, for a change that adds references to the entry `at` only, which may be
+    /// the one behind the last. No other entry may move.
+    #[inline]
+    pub(crate) fn get_raw_mut_at(&mut self, raw: u32, at: usize) -> Option<ArenaMut<'_, T>> {
+        self.note_write_at(raw, at);
+        self.get_raw_mut_removing(raw)
+    }
+
+    /// As `get_raw_mut_at`, for a change that keeps the buffer bytes and stores only `value`.
+    #[inline(always)]
+    pub(crate) fn get_raw_mut_storing_at(
+        &mut self,
+        raw: u32,
+        at: usize,
+        value: Value,
+    ) -> Option<ArenaMutFixed<'_, T>> {
+        if value.is_gc_managed() {
+            self.note_write_at(raw, at);
+        }
+        self.slot_mut(raw).map(ArenaMutFixed::new)
+    }
+
+    /// For a change that adds no reference at all.
+    /// If entries move, the caller has to call `note_write` afterwards.
+    #[inline]
+    pub(crate) fn get_raw_mut_removing(&mut self, raw: u32) -> Option<ArenaMut<'_, T>> {
         let Self { slots, bytes, .. } = self;
         let slot = slots.get_mut(raw as usize)?.as_mut()?;
         let before = slot.buffer_bytes();
@@ -156,60 +267,220 @@ impl<T: BufferBytes> Arena<T> {
     /// Mutably borrows a live slot whose buffer bytes stay the same.
     #[inline(always)]
     pub fn get_raw_mut_same_bytes(&mut self, raw: u32) -> Option<ArenaMutFixed<'_, T>> {
-        let slot = self.slots.get_mut(raw as usize)?.as_mut()?;
-        #[cfg(debug_assertions)]
-        let before = slot.buffer_bytes();
-        Some(ArenaMutFixed {
-            slot,
-            #[cfg(debug_assertions)]
-            before,
-        })
+        self.note_write(raw);
+        self.slot_mut(raw).map(ArenaMutFixed::new)
     }
 
-    /// Frees the live slot at `raw` and returns its value.
+    /// Like `get_raw_mut_same_bytes`, for a change that adds no reference except `value`. What
+    /// loops store most are numbers, and those do not concern the collector.
+    #[inline(always)]
+    pub(crate) fn get_raw_mut_storing(
+        &mut self,
+        raw: u32,
+        value: Value,
+    ) -> Option<ArenaMutFixed<'_, T>> {
+        if value.is_gc_managed() {
+            self.note_write(raw);
+        }
+        self.slot_mut(raw).map(ArenaMutFixed::new)
+    }
+
+    /// Tells the next young collection to read an old slot again. Only the first write after a
+    /// collection has to, whatever it stores.
+    #[inline(always)]
+    pub(crate) fn note_write(&mut self, raw: u32) {
+        if T::HOLDS_VALUES && self.clean.contains(raw) {
+            self.record_write(raw);
+        }
+    }
+
+    /// As `note_write`, when nothing but the entry `at` is written. The check is the same, so this
+    /// costs a write to a young or small container nothing.
+    #[inline(always)]
+    pub(super) fn note_write_at(&mut self, raw: u32, at: usize) {
+        if T::HOLDS_VALUES && self.clean.contains(raw) {
+            self.record_write_at(raw, at);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_write_at(&mut self, raw: u32, at: usize) {
+        let entries = self.get_raw(raw).map_or(0, BufferBytes::entries);
+        if !self.parts.note(raw, at, entries) {
+            self.record_write(raw);
+        }
+    }
+
+    /// Passes on the parts that were written to since the last collection, and forgets them. This
+    /// has to come before `begin_collection`, which counts other values as clean again.
+    pub(super) fn revisit_parts(&mut self, mut revisit: impl FnMut(&T, Range<usize>)) {
+        for (raw, range) in self.parts.take() {
+            if self.clean.contains(raw)
+                && let Some(value) = self.get_raw(raw)
+            {
+                revisit(value, range);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn parts(&self) -> &Parts {
+        &self.parts
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_write(&mut self, raw: u32) {
+        self.clean.remove(raw);
+        self.written.push(raw);
+    }
+
+    /// Frees a slot that an object owns. Slots that several can share are left to `sweep`,
+    /// which is why this may forget what has been handed out since the last one.
     #[inline(always)]
     pub fn free_raw(&mut self, raw: u32) -> Option<T> {
-        let slot = self.slots.get_mut(raw as usize)?;
-        let value = slot.take()?;
-        self.finish_free(raw, value.buffer_bytes());
-        Some(value)
-    }
-
-    /// Frees the live slot at `raw` when the caller already knows its buffer bytes.
-    #[inline(always)]
-    pub fn free_raw_with_bytes(&mut self, raw: u32, bytes: usize) -> Option<T> {
-        let slot = self.slots.get_mut(raw as usize)?;
-        let value = slot.take()?;
-        self.finish_free(raw, bytes);
-        Some(value)
-    }
-
-    /// Frees every live slot that `keep` rejects, hands its value to `freed` and returns how
-    /// many there were. Short-lived values die by the thousands, so this is a single pass.
-    pub(crate) fn sweep(&mut self, keep: impl Fn(u32) -> bool, mut freed: impl FnMut(T)) -> usize {
-        let mut count = 0;
-        for (raw, slot) in self.slots.iter_mut().enumerate() {
-            let raw = raw as u32;
-            if slot.is_none() || keep(raw) {
-                continue;
-            }
-            let Some(value) = slot.take() else {
-                continue;
-            };
-            self.bytes = self.bytes.saturating_sub(value.buffer_bytes());
-            self.free.push(raw);
-            count += 1;
-            freed(value);
-        }
-        self.live = self.live.saturating_sub(count);
-        count
-    }
-
-    #[inline(always)]
-    fn finish_free(&mut self, raw: u32, bytes: usize) {
+        let value = self.slots.get_mut(raw as usize)?.take()?;
+        let bytes = value.buffer_bytes() + Self::SLOT_BYTES;
         self.bytes = self.bytes.saturating_sub(bytes);
-        self.live = self.live.saturating_sub(1);
+        self.clean.remove(raw);
+        self.free.truncate(self.unused);
         self.free.push(raw);
+        self.unused = self.free.len();
+        Some(value)
+    }
+
+    /// Prepares for a collection and passes on what was written since the last one. A slot can
+    /// have a new owner by now, but then it only refers to what was alive after that write.
+    pub(crate) fn begin_collection(&mut self, full: bool, mut revisit: impl FnMut(u32, &T)) {
+        self.needed = self.needed.max(self.live_len());
+        let written = core::mem::take(&mut self.written);
+        self.clean.resize(self.slots.len());
+        if full {
+            self.clean.clear();
+            return;
+        }
+        for raw in written {
+            if let Some(value) = self.settle(raw) {
+                revisit(raw, value);
+            }
+        }
+    }
+
+    /// Returns the value at `raw` when this collection has not seen it yet. A young collection
+    /// counts old values as seen, unless they were written to.
+    #[inline]
+    pub(crate) fn settle(&mut self, raw: u32) -> Option<&T> {
+        if self.clean.contains(raw) {
+            return None;
+        }
+        let value = self.slots.get(raw as usize)?.as_ref()?;
+        self.clean.insert(raw);
+        Some(value)
+    }
+
+    #[inline]
+    pub(crate) fn is_clean(&self, raw: u32) -> bool {
+        self.clean.contains(raw)
+    }
+
+    /// Changes a value for the collector, which does not add references that it has not seen.
+    /// Otherwise each collection would make the next one read all weak collections again.
+    pub(crate) fn revise<R>(&mut self, raw: u32, change: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let value = self.slots.get_mut(raw as usize)?.as_mut()?;
+        let before = value.buffer_bytes();
+        let result = change(value);
+        self.bytes = self.bytes.saturating_sub(before) + value.buffer_bytes();
+        Some(result)
+    }
+
+    /// The slots that a collection may have to free: all of them, or only those handed out
+    /// since the last sweep.
+    pub(crate) fn candidates(&self, full: bool) -> impl Iterator<Item = u32> + '_ {
+        let (reused, added) = if full {
+            (&[][..], 1)
+        } else {
+            (&self.free[self.unused..], self.swept_len)
+        };
+        let added = added as u32..self.slots_len();
+        reused.iter().copied().chain(added)
+    }
+
+    /// Frees the slots that the collection did not reach, hands their values to `freed` and
+    /// returns how many there were.
+    pub(crate) fn sweep(&mut self, full: bool, mut freed: impl FnMut(T)) -> usize {
+        let before = self.live_len();
+        let recent = self.free.split_off(self.unused);
+        if full {
+            self.free.clear();
+        }
+        let Self {
+            slots,
+            free,
+            clean,
+            bytes,
+            ..
+        } = self;
+        let len = slots.len();
+        let mut release = |raw: u32| {
+            if let Some(value) = slots.get_mut(raw as usize).and_then(Option::take) {
+                *bytes = bytes.saturating_sub(value.buffer_bytes() + Self::SLOT_BYTES);
+                freed(value);
+            }
+            free.push(raw);
+        };
+        if full {
+            clean.each_absent(len, |raw| {
+                if raw != 0 {
+                    release(raw);
+                }
+            });
+        } else {
+            let added = (self.swept_len as u32..len as u32).rev();
+            for raw in recent.into_iter().chain(added) {
+                if !clean.contains(raw) {
+                    release(raw);
+                }
+            }
+        }
+        self.unused = self.free.len();
+        self.swept_len = len;
+        before - self.live_len()
+    }
+
+    /// Gives back the slots behind the last live one when hardly any are in use. This also puts
+    /// the free ones in order, so that the next values fill the gaps at the front.
+    pub(super) fn trim(&mut self, at_once: bool) {
+        let mut needed = core::mem::take(&mut self.needed);
+        if at_once {
+            needed = self.live_len();
+        }
+        let capacity = self.slots.capacity();
+        let is_small = capacity * Self::SLOT_BYTES < MIN_TRIM_BYTES;
+        if is_small || (needed + 1) * 4 > capacity {
+            return;
+        }
+        let last = self.slots.iter().rposition(Option::is_some);
+        let len = last.unwrap_or(0) + 1;
+        self.slots.truncate(len);
+        self.slots.shrink_to_fit();
+        self.clean.truncate(len);
+        self.free = (1..len as u32)
+            .rev()
+            .filter(|&raw| self.get_raw(raw).is_none())
+            .collect();
+        self.unused = self.free.len();
+        self.swept_len = len;
+    }
+
+    /// The memory of the arena itself, whether anything is in it or not.
+    /// The buffers of its values are not part of it.
+    #[cfg(test)]
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.slots.capacity() * Self::SLOT_BYTES
+            + (self.free.capacity() + self.written.capacity()) * size_of::<u32>()
+            + self.clean.capacity_bytes()
+            + self.parts.capacity_bytes()
     }
 
     /// Returns the number of allocated slot entries including slot zero.
@@ -221,19 +492,42 @@ impl<T: BufferBytes> Arena<T> {
     /// Returns the number of live slots.
     #[inline]
     pub fn live_len(&self) -> usize {
-        self.live
+        self.slots.len() - 1 - self.unused
     }
 
     /// Returns `true` when no slots are live.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.live == 0
+        self.live_len() == 0
+    }
+
+    /// Returns what the live values take, with their slots.
+    #[inline(always)]
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.bytes
     }
 
     /// Returns the tracked buffer bytes of every live slot.
-    #[inline(always)]
     pub fn buffer_bytes(&self) -> usize {
-        self.bytes
+        let slots = self.live_len() * Self::SLOT_BYTES;
+        self.bytes.saturating_sub(slots)
+    }
+
+    /// Whether the buffers have gained a lot since this was last true. Garbage needs new slots, so
+    /// asking after each of those also finds what older buffers have gained.
+    #[inline(always)]
+    pub(crate) fn has_grown(&mut self) -> bool {
+        if self.bytes < self.notice_at {
+            return false;
+        }
+        self.expect_growth();
+        true
+    }
+
+    /// Starts over after a collection. The next one can be due long before the buffers are as
+    /// large again as they were before it.
+    pub(crate) fn expect_growth(&mut self) {
+        self.notice_at = self.bytes + UNNOTICED_BYTES;
     }
 
     /// Recomputes the buffer bytes by scanning live slots; used by the accounting check.
@@ -247,7 +541,7 @@ impl<T: BufferBytes> Arena<T> {
 
     /// Returns `true` when the tracked total equals the sum over live slots.
     pub fn accounting_exact(&self) -> bool {
-        self.recompute_bytes() == self.bytes
+        self.recompute_bytes() == self.buffer_bytes()
     }
 
     /// Iterates live slots with their raw indices.
@@ -258,16 +552,10 @@ impl<T: BufferBytes> Arena<T> {
             .filter_map(|(raw, slot)| slot.as_ref().map(|value| (raw as u32, value)))
     }
 
-    /// Runs `f` on every live slot and keeps the buffer total exact.
-    pub fn for_each_live_mut(&mut self, mut f: impl FnMut(u32, &mut T)) {
-        for (raw, slot) in self.slots.iter_mut().enumerate() {
-            let Some(value) = slot.as_mut() else {
-                continue;
-            };
-            let before = value.buffer_bytes();
-            f(raw as u32, value);
-            let after = value.buffer_bytes();
-            self.bytes = self.bytes.saturating_sub(before) + after;
-        }
+    /// Whether a young collection keeps `raw` without having to find a reference to it.
+    /// Written slots are rare, so looking through all of them is good enough for a check.
+    #[cfg(test)]
+    pub(crate) fn is_old(&self, raw: u32) -> bool {
+        self.clean.contains(raw) || self.written.contains(&raw)
     }
 }

@@ -119,6 +119,7 @@ impl Parser<'_> {
         match token.kind {
             TokenKind::PrivateIdent { has_escape } => {
                 self.has_private = true;
+                self.check_expressions = true;
                 self.bump()?;
                 let inner_span = Span::new(token.span.start + 1, token.span.end);
                 let atom = if has_escape {
@@ -193,7 +194,12 @@ impl Parser<'_> {
         {
             self.has_direct_eval = true;
         }
-        self.mark_immediate_callee(callee);
+        if self.mark_immediate_callee(callee) {
+            for offset in 0..args.len {
+                let arg = self.arena.expr_items(args)[offset as usize];
+                self.mark_immediate_callee(arg);
+            }
+        }
         let start = self.arena.expr(callee).span.start;
         let callee = self.method_callee(callee);
         self.arena.push_expr(

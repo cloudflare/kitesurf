@@ -5,21 +5,26 @@
 //! Functions that a built-in calls once per element. A typical one is so short that checking
 //! it before every call costs more than running it, so the built-in checks it once.
 
+use core::cmp::Ordering;
+
 use smallvec::SmallVec;
 
-use crate::compiler::bytecode::ChunkFlags;
-use crate::error::JsError;
-use crate::heap::{FLAG_CTOR, ObjectKind};
+use crate::builtins::to_num;
+use crate::compiler::bytecode::Entry;
+use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, Value};
 
-use super::super::call_cold::BOUND_CHUNK_FLAG;
-use super::super::dispatch_cold::ends_safely;
 use super::super::frame::{
-    FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE,
+    FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_GUARDED,
+    FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH,
 };
-use super::super::{Vm, VmRunGuard};
-use super::{body_of, forward, push_invoke_frame, unpin_chunk};
+use super::super::{NATIVE_WORK_PER_STEP, Vm, VmRunGuard};
+use super::start::{Place, find_plain, pass, push, rewind};
+use super::{
+    ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, pop_frame_for_unwind,
+    push_invoke_frame,
+};
 
 /// A function together with the receiver of all its calls. Built-ins get one from
 /// `with_callback`, whose guard covers every call that is made with it.
@@ -27,6 +32,7 @@ pub(crate) struct Callback {
     callee: Value,
     this: Value,
     direct: Option<Direct>,
+    callers: usize, // the number of frames below the ones that this pushes
 }
 
 /// A function whose calls need a frame and nothing else. Generators, async functions, classes,
@@ -34,9 +40,30 @@ pub(crate) struct Callback {
 struct Direct {
     closure: ObjectId,
     chunk: ChunkId,
-    strict: bool,
     this: Value,
     bound: SmallVec<[Value; 8]>,
+}
+
+/// What a function sees as `this`, if that is the same in every call. A sloppy function gets a
+/// new wrapper of a primitive receiver each time, and `call_value` already creates those.
+pub(super) fn constant_receiver(vm: &Vm, entry: Entry, this: Value) -> Option<Value> {
+    if !entry.has(Entry::CONVERTS_THIS) || this.is_object() {
+        return Some(this);
+    }
+    let global = vm
+        .global_object
+        .map_or(Value::UNDEFINED, Value::from_object);
+    this.is_nullish().then_some(global)
+}
+
+/// The error for a function that could be called before. The embedder may evict its code between
+/// two calls, as no frame keeps it then.
+#[cold]
+pub(super) fn missing_code(vm: &Vm, callee: Value) -> JsError {
+    let chunk = callee.as_object().and_then(|id| closure_chunk(vm, id));
+    chunk
+        .and_then(|chunk| body_of(vm, chunk).err())
+        .unwrap_or_else(|| JsError::new(ErrorKind::InternalError, ERR_NO_CHUNK))
 }
 
 impl Direct {
@@ -49,58 +76,66 @@ impl Direct {
             this = function.this;
             bound = function.args;
         }
-        let (kind, payload, header_flags) = vm.heap.callee_words(closure);
-        if kind != ObjectKind::Closure || header_flags & FLAG_CTOR != 0 {
-            return None;
-        }
-        let chunk = vm.heap.closures.get_raw(payload)?.chunk?;
-        let entry = vm.chunks.get_mut(chunk)?;
-        let body = entry.as_resident()?;
-        let flags = body.flags.0;
-        const OTHER: u16 = ChunkFlags::GENERATOR | ChunkFlags::ASYNC | BOUND_CHUNK_FLAG;
-        if flags & OTHER != 0 || !(entry.checked || ends_safely(body)) {
-            return None;
-        }
-        entry.checked = true;
-        if flags & (ChunkFlags::STRICT | ChunkFlags::ARROW) == 0 && !this.is_object() {
-            // A sloppy function gets a new wrapper of a primitive receiver in every call.
-            // That takes an allocation, which `call_value` already does.
-            if !this.is_nullish() {
-                return None;
-            }
-            this = vm
-                .global_object
-                .map_or(Value::UNDEFINED, Value::from_object);
-        }
+        let target = find_plain(vm, closure)?;
         Some(Self {
             closure,
-            chunk,
-            strict: flags & ChunkFlags::STRICT != 0,
-            this,
+            chunk: target.chunk,
+            this: constant_receiver(vm, target.entry, this)?,
             bound,
         })
     }
 
-    #[inline]
-    fn push(&self, vm: &mut Vm, args: &[Value]) -> Result<(), JsError> {
-        // The embedder may evict the code between two calls, as no frame keeps it then.
-        // Looking the size up again reports that before there is a frame to clean up.
-        let max_regs = usize::from(body_of(vm, self.chunk)?.max_regs);
-        let (closure, chunk, strict, this) = (self.closure, self.chunk, self.strict, self.this);
-        if self.bound.is_empty() {
-            return push_invoke_frame(vm, closure, chunk, max_regs, strict, this, args);
+    /// Pushes a frame, and looks the function up again for each. That also finds out about code
+    /// that is gone before there is a frame to clean up.
+    #[inline(always)]
+    fn push<const N: usize>(
+        &self,
+        vm: &mut Vm,
+        args: [Value; N],
+        purpose: u16,
+    ) -> Result<(), JsError> {
+        if vm.frames.len() >= MAX_CALL_DEPTH {
+            return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
         }
+        let Some(target) = find_plain(vm, self.closure) else {
+            return Err(missing_code(vm, Value::from_object(self.closure)));
+        };
+        let base = vm.register_top();
+        let place = Place {
+            flags: FRAME_IS_INVOKE | FRAME_IS_GUARDED | purpose,
+            ..Place::new(base, N)
+        };
+        push(vm, &target, place);
+        pass(vm, base, self.this, args);
+        Ok(())
+    }
+
+    /// Pushes a frame for bound arguments or a list of any length. Few functions get either, and
+    /// all others would have to make room for the copy.
+    #[inline(never)]
+    fn push_list(&self, vm: &mut Vm, args: &[Value]) -> Result<(), JsError> {
         let mut all = self.bound.clone();
         all.extend_from_slice(args);
-        push_invoke_frame(vm, closure, chunk, max_regs, strict, this, &all)
+        push_invoke_frame(vm, self.closure, self.chunk, self.this, &all)
     }
 }
 
 impl Callback {
-    /// Calls the function. The arguments need no roots, but whatever the caller still uses
-    /// afterwards does, because the function may drop the last reference to it.
+    /// Calls the function, for the same part of the budget as in `rounds`. Only what the caller
+    /// still uses afterwards needs a root, because the function may drop the last reference.
     #[inline]
     pub(crate) fn call<const N: usize>(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        args: [Value; N],
+    ) -> Result<Value, JsError> {
+        vm.charge_work(NATIVE_WORK_PER_STEP)?;
+        self.invoke(vm, host, args)
+    }
+
+    #[inline]
+    fn invoke<const N: usize>(
         &self,
         vm: &mut Vm,
         host: &mut dyn HostHooks<Vm>,
@@ -110,12 +145,95 @@ impl Callback {
             return vm.call_value(self.callee, self.this, &args, host);
         };
         vm.clear_pending_thrown();
-        let roots = vm.heap.roots.len();
-        direct.push(vm, &args)?;
-        let result = vm.run_top_frame(host);
-        vm.heap.roots.truncate(roots);
-        result
+        if direct.bound.is_empty() {
+            direct.push(vm, args, 0)?;
+        } else {
+            direct.push_list(vm, &args)?;
+        }
+        run(vm, host)
     }
+
+    /// Does the same for a replacer, which gets one argument for each group of its pattern. Most
+    /// have at most two groups, and with a fixed number of arguments no call needs a bulk copy.
+    pub(crate) fn call_all(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        args: &[Value],
+    ) -> Result<Value, JsError> {
+        match *args {
+            [text, at, input] => self.call(vm, host, [text, at, input]),
+            [text, one, at, input] => self.call(vm, host, [text, one, at, input]),
+            [text, one, two, at, input] => self.call(vm, host, [text, one, two, at, input]),
+            _ => self.call_long(vm, host, args),
+        }
+    }
+
+    #[inline(never)]
+    fn call_long(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        args: &[Value],
+    ) -> Result<Value, JsError> {
+        let Some(direct) = &self.direct else {
+            return vm.call_value(self.callee, self.this, args, host);
+        };
+        vm.clear_pending_thrown();
+        direct.push_list(vm, args)?;
+        run(vm, host)
+    }
+
+    /// Compares two values for a sort. Nothing else runs between two comparisons, so the frame
+    /// of one stays for the next, which then only has to replace the arguments.
+    #[inline(never)]
+    pub(crate) fn order(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        left: Value,
+        right: Value,
+    ) -> Result<Ordering, JsError> {
+        let args = [left, right];
+        let result = match &self.direct {
+            Some(direct) if direct.bound.is_empty() => {
+                if vm.frames.len() > self.callers {
+                    rewind(vm, args.len());
+                    pass(vm, vm.top_reg_base(), direct.this, args);
+                } else {
+                    direct.push(vm, args, FRAME_IS_ROUND)?;
+                }
+                run(vm, host)?
+            }
+            _ => self.invoke(vm, host, args)?,
+        };
+        if let Some(order) = result.as_i32() {
+            return Ok(order.cmp(&0));
+        }
+        if !result.is_number() {
+            // The conversion can run code of the page, which must not find the function on the
+            // stack after it has returned.
+            self.release(vm);
+        }
+        let number = to_num(vm, host, result)?;
+        Ok(number.partial_cmp(&0.0).unwrap_or(Ordering::Equal))
+    }
+
+    /// Removes the frame that `order` has kept. A frame whose code could not be run is still there
+    /// as well, and nothing else would remove it.
+    fn release(&self, vm: &mut Vm) {
+        while vm.frames.len() > self.callers {
+            pop_frame_for_unwind(vm);
+        }
+    }
+}
+
+#[inline(always)]
+fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+    let roots = vm.heap.roots.len();
+    let result = vm.run_top_frame(host);
+    vm.heap.roots.truncate(roots);
+    result
 }
 
 /// Protects all calls of a loop the way `call_value` protects a single one: a panic leaves no
@@ -142,22 +260,25 @@ pub(crate) fn with_callback<T>(
     this: Value,
     body: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, &Callback) -> Result<T, JsError>,
 ) -> Result<T, JsError> {
+    vm.clear_pending_thrown();
     let base = vm.enter_roots();
     vm.root_temp(callee);
     vm.root_temp(this);
     let direct = Direct::new(vm, callee, this).filter(|_| vm.enter_stack_guard(1));
     let entered = direct.is_some();
+    let callers = vm.frames.len();
     let callback = Callback {
         callee,
         this,
         direct,
+        callers,
     };
-    let frames = vm.frames.len();
     let mut guard = LoopGuard {
-        run: VmRunGuard::new(vm, frames),
+        run: VmRunGuard::new(vm, callers),
         entered,
     };
     let result = body(guard.run.vm, host, &callback);
+    callback.release(guard.run.vm);
     guard.run.armed = false;
     drop(guard);
     vm.exit_roots(base);
@@ -165,7 +286,7 @@ pub(crate) fn with_callback<T>(
 }
 
 /// Drops the frame of a function that Rust has called, unless its return needs more work. Such
-/// a frame starts after the registers of its caller, so cutting them there restores those.
+/// a frame starts after the registers of its caller, so nothing there has to be restored.
 #[inline]
 pub(crate) fn finish_invoked(vm: &mut Vm) -> bool {
     const OTHER: u16 = FRAME_IS_ENTRY | FRAME_IS_GENERATOR | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD;
@@ -173,14 +294,14 @@ pub(crate) fn finish_invoked(vm: &mut Vm) -> bool {
         return false;
     };
     if frame.flags & (OTHER | FRAME_IS_INVOKE) != FRAME_IS_INVOKE
-        || vm.frames.len() < 2
         || vm.open_upvals_top > frame.reg_base
     {
         return false;
     }
-    unpin_chunk(vm, frame.chunk);
-    vm.frames.pop();
-    vm.active_frames = vm.active_frames.saturating_sub(1);
-    vm.regs.truncate(frame.reg_base as usize);
+    // A sort goes on with the same frame, see `Callback::order`. Its next comparison only has to
+    // replace the arguments.
+    if !frame.has_flag(FRAME_IS_ROUND) {
+        vm.frames.pop();
+    }
     true
 }

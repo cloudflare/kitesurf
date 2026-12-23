@@ -8,13 +8,12 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, MAX_LOCAL_REG};
 use crate::compiler::expr::unwrap_paren;
+use crate::compiler::ic_slots::OWNED_IC_SLOT_LIMIT;
+use crate::compiler::private_names::PRIVATE_ACCESS;
 use crate::compiler::scope::BindingKind;
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
-
-/// Leaves slots for destructuring and class emitters, whose IC lookups have no uncached fallback.
-const OWNED_IC_SLOT_LIMIT: usize = 192;
 
 /// Temp registers kept free above an array literal window for nested elements.
 const ARRAY_WINDOW_HEADROOM: usize = 32;
@@ -276,7 +275,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(super) fn is_scratch_reg(&self, reg: u8) -> bool {
+    pub(crate) fn is_scratch_reg(&self, reg: u8) -> bool {
         u16::from(reg) >= self.ctx().locals_next
     }
 
@@ -537,9 +536,7 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let base = self.alloc_temps(2 + argc, span)?;
         self.compile_expr_to(object, base + 1)?;
-        let key = self.alloc_temp(span)?;
-        self.compile_expr_to(key_expr, key)?;
-        self.emit_abc(Opcode::GetElem, base, base + 1, key, span);
+        self.emit_element_of(base, (base + 1, key_expr), false, span, span)?;
         for (index, &arg) in arg_ids.iter().enumerate() {
             self.compile_expr_to(arg, base + 2 + index as u8)?;
         }
@@ -568,11 +565,18 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let base = self.alloc_temps(2 + argc, span)?;
         self.compile_expr_to(object, base + 1)?;
-        self.emit_private_get(base, base + 1, raw, span)?;
+        let slot = self.private_slot(raw, PRIVATE_ACCESS)?;
+        if slot.is_none() {
+            self.emit_private_get(base, base + 1, raw, span)?;
+        }
+        let slot = self.load_method_before(base, slot, arg_ids, span)?;
         for (index, &arg) in arg_ids.iter().enumerate() {
             self.compile_expr_to(arg, base + 2 + index as u8)?;
         }
-        self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
+        match slot {
+            Some(slot) => self.emit_abc(Opcode::CallMethodIc, base, argc as u8, slot, span),
+            None => self.emit_abc(Opcode::Call, base, argc as u8, 0, span),
+        }
         if base != dst {
             self.emit_mov(dst, base, span);
         }

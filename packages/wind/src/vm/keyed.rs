@@ -1,0 +1,281 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Properties under a key that the program has computed. An object that a page uses as a map gets
+//! here with every access, so this asks only what can matter for a plain object or an array.
+
+use super::Vm;
+use super::call_cold::is_private_atom;
+use super::ic::{element_value_to_index, place};
+use super::plain_object;
+use super::property::{add_computed, own_private, read_own_slot, store_element};
+use super::property_cold::remove_dense_element;
+use super::string_key::{enter_string, find_string_atom};
+use crate::atom::Atom;
+use crate::builtins::number_ops::{INT_DIGITS, int_digits};
+use crate::heap::{ObjHeader, ObjectKind};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
+
+#[cfg(test)]
+mod tests;
+
+/// A key that needs no conversion. Programs often ask for one that nothing has, so looking for
+/// it stores no name.
+#[derive(Clone, Copy)]
+struct Name {
+    /// `None` if no object ever had a property of this name.
+    atom: Option<Atom>,
+    kind: NameKind,
+}
+
+#[derive(Clone, Copy)]
+enum NameKind {
+    Index(u32),
+    Text(StringId),
+    Symbol,
+}
+
+enum Found {
+    Value(Value),
+    /// There is a property, but the general path has to compute what it is.
+    Computed,
+    Missing,
+}
+
+impl Name {
+    #[inline]
+    fn of(vm: &mut Vm, key: Value) -> Option<Self> {
+        if let Some(text) = key.as_string() {
+            return Some(Self {
+                atom: find_string_atom(vm, text),
+                kind: NameKind::Text(text),
+            });
+        }
+        if let Some(symbol) = key.as_symbol() {
+            let atom = Atom::from_symbol(symbol);
+            return (!is_private_atom(atom)).then_some(Self {
+                atom: Some(atom),
+                kind: NameKind::Symbol,
+            });
+        }
+        let index = element_value_to_index(vm, key)?;
+        let number = i32::try_from(index).ok()?;
+        let digits = &mut [0; INT_DIGITS];
+        Some(Self {
+            atom: vm.atoms.find_bytes(int_digits(number, 10, digits)),
+            kind: NameKind::Index(index),
+        })
+    }
+
+    /// The position of the element that this key names. Most objects have no elements, so nobody
+    /// needs to know it for them.
+    fn index(self, vm: &Vm) -> Option<u32> {
+        match self.kind {
+            NameKind::Index(index) => Some(index),
+            NameKind::Text(text) => text_index(vm, text),
+            NameKind::Symbol => None,
+        }
+    }
+}
+
+fn text_index(vm: &Vm, text: StringId) -> Option<u32> {
+    let strings = &vm.heap.strings;
+    if strings.len(text) > 10 {
+        return None;
+    }
+    strings.with_key_text(text, parse_index)
+}
+
+fn parse_index(text: &[u8]) -> Option<u32> {
+    let (&first, rest) = text.split_first()?;
+    if first == b'0' && !rest.is_empty() {
+        return None;
+    }
+    let index = text.iter().try_fold(0u32, |index, &byte| {
+        let digit = char::from(byte).to_digit(10)?;
+        index.checked_mul(10)?.checked_add(digit)
+    })?;
+    (index != u32::MAX).then_some(index)
+}
+
+fn is_plain(header: &ObjHeader) -> bool {
+    header.kind == ObjectKind::Ordinary && header.shape != ShapeId::PROXY
+}
+
+/// As long as nothing is written, an array is only special in its `length`, which `find_own`
+/// takes care of.
+fn is_readable(header: &ObjHeader) -> bool {
+    is_plain(header) || header.kind == ObjectKind::Array && header.shape != ShapeId::PROXY
+}
+
+/// Finds a property of an object or its prototypes. `None` means that one of them, or the key,
+/// follows rules of its own.
+#[inline]
+fn find(vm: &mut Vm, start: ObjectId, key: Value) -> Option<Found> {
+    let mut id = start;
+    let mut header = vm.heap.header(id);
+    if !is_readable(&header) {
+        return None;
+    }
+    let name = Name::of(vm, key)?;
+    loop {
+        if let Some(found) = find_own(vm, id, &header, name) {
+            return Some(found);
+        }
+        let Some(proto) = header.proto else {
+            return Some(Found::Missing);
+        };
+        id = proto;
+        header = vm.heap.header(id);
+        if !is_readable(&header) {
+            return None;
+        }
+    }
+}
+
+#[inline]
+fn find_own(vm: &mut Vm, id: ObjectId, header: &ObjHeader, name: Name) -> Option<Found> {
+    if let Some(elements) = header.elements
+        && let Some(index) = name.index(vm)
+        && let Some(value) = vm.heap.elements.get_elem(elements, index)
+        && !value.is_empty()
+    {
+        return Some(Found::Value(value));
+    }
+    let atom = name.atom?;
+    if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
+        return Some(Found::Computed);
+    }
+    let (flags, value) = if header.shape == ShapeId::DICT {
+        let entry = vm.heap.dicts.get_raw(header.aux)?.get(atom)?;
+        (entry.flags, entry.value)
+    } else {
+        let slot = place(vm, header.shape, atom)?;
+        (slot.flags, read_own_slot(vm, id, *header, slot.offset))
+    };
+    Some(if flags.is_accessor() || value.is_empty() {
+        Found::Computed
+    } else {
+        Found::Value(value)
+    })
+}
+
+/// Reads `object[key]`, or returns `None` with nothing changed. It is a part of its only caller,
+/// because the result would otherwise go through memory.
+#[inline(always)]
+pub(super) fn read(vm: &mut Vm, object: ObjectId, key: Value) -> Option<Value> {
+    match find(vm, object, key)? {
+        Found::Value(value) => Some(value),
+        Found::Missing => Some(Value::UNDEFINED),
+        Found::Computed => None,
+    }
+}
+
+#[inline(never)]
+pub(super) fn has(vm: &mut Vm, object: ObjectId, key: Value) -> Option<bool> {
+    Some(!matches!(find(vm, object, key)?, Found::Missing))
+}
+
+/// Assigns `object[key] = value` if that calls nothing and is allowed. Otherwise this returns
+/// false and has changed nothing. The caller has made sure that it is not the global object.
+#[inline(never)]
+pub(super) fn write(vm: &mut Vm, object: ObjectId, key: Value, value: Value) -> bool {
+    let header = vm.heap.header(object);
+    if !is_plain(&header) {
+        return false;
+    }
+    match key.as_string() {
+        Some(text) => write_named(vm, object, header, text, value),
+        None => write_element(vm, object, header, key, value),
+    }
+}
+
+fn write_named(vm: &mut Vm, id: ObjectId, header: ObjHeader, text: StringId, value: Value) -> bool {
+    if header.elements.is_some() && text_index(vm, text).is_some() {
+        return false;
+    }
+    let (atom, is_new) = enter_string(vm, text);
+    let name = Name {
+        atom: (!is_new).then_some(atom),
+        kind: NameKind::Text(text),
+    };
+    if !is_new && let Some(written) = plain_object::overwrite(vm, id, header, atom, value) {
+        return written;
+    }
+    header.is_extensible()
+        && accept_addition(vm, header.proto, name)
+        && add_computed(vm, id, header, atom, value).is_ok()
+}
+
+/// Stores an element. An index can also be the name of a property, and then the general path has
+/// to decide about it.
+fn write_element(vm: &mut Vm, id: ObjectId, header: ObjHeader, key: Value, value: Value) -> bool {
+    if !key.is_number() || !header.is_extensible() {
+        return false;
+    }
+    let Some(name) = Name::of(vm, key) else {
+        return false;
+    };
+    let NameKind::Index(index) = name.kind else {
+        return false;
+    };
+    if owns_name(vm, id, name) || !accept_addition(vm, header.proto, name) {
+        return false;
+    }
+    store_element(vm, id, index, value);
+    true
+}
+
+fn owns_name(vm: &Vm, id: ObjectId, name: Name) -> bool {
+    name.atom
+        .is_some_and(|atom| own_private(vm, id, atom).is_some())
+}
+
+/// Whether no object from `start` up has a say in adding `name` to one that inherits from it. A
+/// setter, a read-only value or an exotic object has, and elements can be frozen.
+fn accept_addition(vm: &Vm, start: Option<ObjectId>, name: Name) -> bool {
+    let mut current = start;
+    while let Some(id) = current {
+        let header = vm.heap.header(id);
+        if !is_plain(&header) || header.elements.is_some() && name.index(vm).is_some() {
+            return false;
+        }
+        let own = name.atom.and_then(|atom| own_private(vm, id, atom));
+        if let Some((flags, _, _)) = own {
+            return flags.is_writable() && !flags.is_accessor();
+        }
+        current = header.proto;
+    }
+    true
+}
+
+/// Deletes `target[key]`. False means that nothing has changed, and then the general path knows
+/// whether that is an error. The caller has made sure that this is not the global object.
+#[inline(never)]
+pub(super) fn delete(vm: &mut Vm, target: Value, key: Value) -> bool {
+    let plain = target
+        .as_object()
+        .map(|id| (id, vm.heap.header(id)))
+        .filter(|(_, header)| is_plain(header));
+    let Some((id, header)) = plain else {
+        return false;
+    };
+    let Some(name) = Name::of(vm, key) else {
+        return false;
+    };
+    if let Some(index) = header.elements.and_then(|_| name.index(vm)) {
+        return !owns_name(vm, id, name) && matches!(remove_dense_element(vm, id, index), Ok(true));
+    }
+    // No object has a property of a name that was never stored.
+    // So there is nothing to delete then.
+    name.atom
+        .is_none_or(|atom| plain_object::delete(vm, id, atom, false) == Some(true))
+}
+
+/// The same for a name in the source, of which there are few. Objects that lose one of those
+/// can share a new shape and stay fast to read.
+pub(super) fn delete_named(vm: &mut Vm, target: Value, atom: Atom) -> bool {
+    let id = target.as_object();
+    id.and_then(|id| plain_object::delete(vm, id, atom, true)) == Some(true)
+}

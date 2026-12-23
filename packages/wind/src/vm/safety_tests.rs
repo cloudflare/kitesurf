@@ -2,7 +2,54 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use crate::error::ErrorKind;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use crate::error::{ErrorKind, JsError};
+use crate::host::HostHooks;
+use crate::value::Value;
+use crate::vm::Vm;
+
+fn boom(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    panic!("boom");
+}
+
+fn survive(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let call = || vm.call_value(args[0], Value::UNDEFINED, &[], host);
+    let result = catch_unwind(AssertUnwindSafe(call));
+    Ok(Value::from_i32(i32::from(result.is_err())))
+}
+
+/// `small` runs in the registers that `big` uses for its call. When a panic goes no further than
+/// `small`, those of `big` that come after it still have to be there.
+#[test]
+fn a_caught_panic_leaves_all_callers_their_registers() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    for (name, function) in [
+        ("boom", boom as crate::vm::NativeFnPtr),
+        ("survive", survive),
+    ] {
+        let atom = vm.intern(name);
+        let function = vm.register_native(atom, function);
+        vm.declare_global(atom, function, true);
+    }
+    let items = "n,".repeat(40);
+    let source = format!(
+        "const small = () => survive(() => boom());
+         const big = (n) => {{ const caught = small(); return [caught, [{items}].length].join() }}; big(1)"
+    );
+    assert_eq!(engine.eval_script(&source).expect("script"), "1,40");
+}
 
 #[test]
 fn fused_compare_reloads_after_value_of_allocates() {

@@ -11,6 +11,7 @@ mod collator;
 use crate::atom::Atom;
 use crate::builtins::object::{define_data, set_function_meta};
 use crate::builtins::proxy::is_callable_value as is_callable;
+use crate::builtins::regexp::replace_text;
 use crate::builtins::symbol::{
     SYMBOL_MATCH, SYMBOL_MATCH_ALL, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPLIT,
 };
@@ -22,16 +23,13 @@ use crate::shape::PropertyFlags;
 use crate::value::{ShapeId, StringId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm};
 
-use super::replace::{Replacement, replace};
+use super::replace::{Replacement, replace, replace_first};
 use super::string_ops;
 use super::SYMBOL_ITERATOR;
 use crate::builtins::{
-    FALSE, R, TRUE, arg, err, fresh_object, global_fn, make_array_owned, method, set_prop, to_bool,
-    to_num, to_str, with_roots,
+    R, arg, err, fresh_object, global_fn, make_array_owned, method, to_bool, to_num, to_str,
+    with_roots,
 };
-
-const TARGET: &str = "\u{0}ksStringTarget";
-const INDEX: &str = "\u{0}ksStringIndex";
 
 const METHOD_FLAGS: PropertyFlags =
     PropertyFlags(PropertyFlags::WRITABLE.0 | PropertyFlags::CONFIGURABLE.0);
@@ -58,23 +56,6 @@ fn require_coercible(this: Value) -> R<Value> {
 fn fget(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, name: &str) -> R<Value> {
     let atom = vm.atoms.intern(name);
     crate::vm::get_property(vm, host, target, atom)
-}
-
-fn fset(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, t: Value, n: &str, v: Value) -> R<()> {
-    let atom = vm.atoms.intern(n);
-    crate::vm::set_property(vm, host, t, atom, v, false)?;
-    Ok(())
-}
-
-fn blank(vm: &mut Vm) -> Value {
-    let id = fresh_object(
-        vm,
-        ObjectKind::Ordinary,
-        SlabClass::Class3,
-        ShapeId::EMPTY,
-        vm.intrinsics.object_proto,
-    );
-    Value::from_object(id)
 }
 
 fn symbol_property(
@@ -210,23 +191,6 @@ fn s_search(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Valu
     })
 }
 
-fn iter_result(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, done: bool) -> R<Value> {
-    with_roots(vm, |vm| {
-        vm.root_temp(value);
-        let object = blank(vm);
-        vm.root_temp(object);
-        set_prop(vm, &mut *host, object, "value", value);
-        set_prop(
-            vm,
-            &mut *host,
-            object,
-            "done",
-            if done { TRUE } else { FALSE },
-        );
-        Ok(object)
-    })
-}
-
 fn define_symbol_method(
     vm: &mut Vm,
     id: crate::value::ObjectId,
@@ -267,9 +231,8 @@ fn to_index(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u32> {
 fn s_iter(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
     let receiver = require_coercible(this)?;
     let input = to_str(vm, host, receiver)?;
-    let slot_atom = vm.atoms.intern("__ks_string_iter_proto");
     let proto = vm
-        .global_binding(slot_atom)
+        .global_binding(Atom::STRING_ITER_PROTO)
         .map(|binding| binding.value)
         .and_then(Value::as_object)
         .ok_or_else(|| {
@@ -288,10 +251,9 @@ fn s_iter(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) 
         );
         let object = Value::from_object(id);
         vm.root_temp(object);
-        let target_atom = vm.atoms.intern(TARGET);
-        let _ = define_data(vm, id, target_atom, sv(input), PropertyFlags::WRITABLE);
-        let index_atom = vm.atoms.intern(INDEX);
-        let _ = define_data(vm, id, index_atom, vnum(0), PropertyFlags::WRITABLE);
+        let flags = PropertyFlags::WRITABLE;
+        let _ = define_data(vm, id, Atom::STRING_ITER_TARGET, sv(input), flags);
+        let _ = define_data(vm, id, Atom::STRING_ITER_INDEX, vnum(0), flags);
         Ok(object)
     })
 }
@@ -300,27 +262,25 @@ fn s_iter_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Val
     let Some(id) = this.as_object() else {
         return Err(terr("bad iterator receiver"));
     };
-    let target_atom = vm.atoms.intern(TARGET);
-    let target = crate::builtins::object::own_entry(vm, id, target_atom)
+    let target = crate::builtins::object::own_entry(vm, id, Atom::STRING_ITER_TARGET)
         .ok_or_else(|| terr("bad iterator receiver"))?
         .value;
     let input = target
         .as_string()
         .ok_or_else(|| terr("invalid String iterator"))?;
-    let index_atom = vm.atoms.intern(INDEX);
-    let index_value = crate::builtins::object::own_entry(vm, id, index_atom)
+    let index_value = crate::builtins::object::own_entry(vm, id, Atom::STRING_ITER_INDEX)
         .ok_or_else(|| terr("bad iterator receiver"))?
         .value;
     let index = to_index(vm, host, index_value)?;
     let Some((id, next)) = vm.heap.strings.next_code_point(input, index) else {
-        return iter_result(vm, host, Value::UNDEFINED, true);
+        return crate::vm::make_iter_result(vm, Value::UNDEFINED, true);
     };
     let piece = sv(id);
     with_roots(vm, |vm| {
         vm.root_temp(piece);
-        let h = &mut *host;
-        fset(vm, h, this, INDEX, vnum(next))?;
-        iter_result(vm, h, piece, false)
+        let index = Atom::STRING_ITER_INDEX;
+        crate::vm::set_property(vm, host, this, index, vnum(next), false)?;
+        crate::vm::make_iter_result(vm, piece, false)
     })
 }
 
@@ -401,6 +361,15 @@ fn do_replace(
         search.as_string(),
         replace_value.as_string(),
     ) {
+        let short = if all {
+            None
+        } else {
+            replace_first(&mut vm.heap.strings, [input, pattern, template])
+        };
+        if let Some((result, work)) = short {
+            vm.charge_work(work)?;
+            return Ok(sv(result));
+        }
         let replacement = Replacement::template(&mut vm.heap.strings, template);
         return replace(vm, host, input, pattern, &replacement, all).map(sv);
     }
@@ -409,6 +378,10 @@ fn do_replace(
         vm.root_temp(search);
         vm.root_temp(replace_value);
         if search.is_object() {
+            let texts = [receiver, replace_value];
+            if let Some(result) = replace_text(vm, &mut *host, search, texts, all) {
+                return result;
+            }
             if all && is_regexp(vm, &mut *host, search)? {
                 let flags = fget(vm, &mut *host, search, "flags")?;
                 if flags.is_nullish() {
@@ -529,7 +502,7 @@ pub(super) fn install_extra(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Va
         method(vm, host, proto, name, func);
     }
     sym_method(vm, proto, SYMBOL_ITERATOR, "[Symbol.iterator]", s_iter, 0);
-    let prototype_atom = vm.atoms.intern("prototype");
+    let prototype_atom = crate::atom::Atom::PROTOTYPE;
     let iterator_proto = crate::builtins::object::get_global(vm, "Iterator")
         .and_then(|value| crate::vm::get_property(vm, host, value, prototype_atom).ok())
         .and_then(Value::as_object);
@@ -553,7 +526,7 @@ pub(super) fn install_extra(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Va
         PropertyFlags::CONFIGURABLE,
     );
     if let Some(proto_id) = proto.as_object() {
-        let next_atom = vm.atoms.intern("next");
+        let next_atom = crate::atom::Atom::NEXT;
         let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
         let orig_fn =
             crate::builtins::object::own_entry(vm, proto_id, iter_atom).map(|entry| entry.value);
@@ -568,8 +541,7 @@ pub(super) fn install_extra(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Va
             vm.declare_global(atom, orig_next, true);
         }
     }
-    let slot_atom = vm.atoms.intern("__ks_string_iter_proto");
-    vm.declare_global(slot_atom, string_iter_proto_value, true);
+    vm.declare_global(Atom::STRING_ITER_PROTO, string_iter_proto_value, true);
     let _ = global_fn(vm, "encodeURI", g_encode_uri);
     let _ = global_fn(vm, "encodeURIComponent", g_encode_comp);
     let _ = global_fn(vm, "decodeURI", g_decode_uri);

@@ -2,22 +2,335 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Extended opcodes for runtime private-name keys.
+//! Private class members. Each evaluation of a class makes new keys for them, and an object keeps
+//! them in its shape under those keys, where the caches for properties can find them.
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::Vm;
-use super::call_cold::{self, PRIVATE_KEY_BIT, PRIVATE_SYMBOL_BIT, PrivateFailure, PrivateFault};
-use super::call_text::with_site;
+use super::call::{enter_private, store_pc};
+use super::call_cold::{PRIVATE_KEY_BIT, PRIVATE_SYMBOL_BIT, is_private_key};
 use super::cold_ops::{error_outcome, read_reg, set_dest};
-use super::property::{bump_proto_if_needed, find_private, is_callable, type_error, write_own_slot};
-use crate::atom::{Atom, AtomTable};
-use crate::builtins::describe::value_text;
-use crate::compiler::bytecode::ExtOp;
+use super::dispatch::bool_value;
+use super::ic_cold::{add_pic_entry, describe_own_get, load_ic, store_ic};
+use super::private_errors::{PrivateFailure, Verb, named};
+use super::private_members::{self as members, private_owner, private_setter};
+use super::property::{own_private, type_error};
+use super::{ExtOutcome, OpResult, exception, upvalue};
+use crate::atom::Atom;
+use crate::compiler::bytecode::{
+    ChunkArena, ChunkStorage, ExtOp, HAS_THROUGH_CACHE, IcKind, InlineCache, PicEntry,
+};
 use crate::error::{ErrorKind, JsError};
+use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::host::HostHooks;
-use crate::parser::ast::{BinaryOp, ExprKind, MemberProp};
 use crate::shape::PropertyFlags;
-use crate::value::{ShapeId, SymbolId, Value};
-use super::ExtOutcome;
+use crate::value::{ChunkId, ObjectId, ShapeId, SymbolId, Value};
+
+#[cfg(test)]
+mod tests;
+
+/// How often a class can be evaluated before its instances get dictionaries. Every evaluation
+/// makes new keys and with them new shapes, and a shape is never freed.
+const EVALUATIONS_WITH_SHAPES: u32 = 32;
+/// Set in the keys of all evaluations but the first. The methods of all evaluations share their
+/// code and its caches, so a shape would not tell which class an object belongs to.
+const REPEATED: u32 = 1 << 26;
+/// Set in keys that are only stored in dictionaries, and at the same time the first number that
+/// is too large for a key.
+const WITHOUT_SHAPE: u32 = 1 << 25;
+
+const FIELD: u8 = 0;
+const METHOD: u8 = 1;
+const GETTER: u8 = 2;
+const SETTER: u8 = 3;
+
+// The compiler has to name places in a way that the rest of the engine takes for private keys.
+// Nothing may ever find a property under such a name.
+const _: () = assert!(
+    InlineCache::PRIVATE_NAME & (PRIVATE_SYMBOL_BIT | PRIVATE_KEY_BIT)
+        == PRIVATE_SYMBOL_BIT | PRIVATE_KEY_BIT
+        && InlineCache::PRIVATE_NAME & (REPEATED | WITHOUT_SHAPE) == 0
+);
+
+#[derive(Clone, Copy)]
+struct Declared {
+    first: u32,
+    evaluations: u32,
+}
+
+/// The keys made so far, and which of them a cache must not rely on. Both tables grow with the
+/// amount of code and not with how often it runs.
+#[derive(Clone, Default)]
+pub(crate) struct PrivateNames {
+    last: u32,
+    declared: FxHashMap<(ChunkId, u32), Declared>,
+    /// Keys of first evaluations that were not the only one.
+    /// Nothing marks them, because objects already used them by then.
+    repeated: FxHashSet<u32>,
+    /// Whether any cache has been filled since all were emptied.
+    /// Most classes are evaluated once, and the others rarely have filled one so early.
+    cached: bool,
+}
+
+impl PrivateNames {
+    /// Has to follow every collection that freed code. The next class with the same number would
+    /// count as another evaluation of the old one, and no cache could rely on it.
+    pub(super) fn forget_freed_code(&mut self, chunks: &ChunkArena) {
+        self.declared.retain(|&(id, _), _| {
+            let chunk = chunks.get(id);
+            chunk.is_some_and(|chunk| !matches!(chunk.storage, ChunkStorage::Freed(_)))
+        });
+    }
+}
+
+/// An instruction that uses a private member through the cache at `index` of its code. `place`
+/// says which captured variable holds the key, and above that what the instruction does.
+#[derive(Clone, Copy)]
+pub(super) struct PrivateSite {
+    chunk: ChunkId,
+    index: usize,
+    cache: InlineCache,
+    place: u32,
+    instr_pc: u32,
+}
+
+impl PrivateSite {
+    /// Returns `None` for the cache of a public property. Every miss asks this, so it has to be
+    /// quick.
+    #[inline]
+    pub(super) fn of(
+        cache: InlineCache,
+        chunk: ChunkId,
+        index: usize,
+        instr_pc: u32,
+    ) -> Option<Self> {
+        let place = cache.private_place()?;
+        Some(Self {
+            chunk,
+            index,
+            cache,
+            place,
+            instr_pc,
+        })
+    }
+
+    fn key(self, vm: &Vm) -> Result<Atom, JsError> {
+        let variable = usize::from(self.place as u16);
+        let top = vm.frames.len().wrapping_sub(1);
+        key_atom(upvalue::read_upval(vm, top, variable).unwrap_or(Value::UNDEFINED))
+    }
+
+    fn keep(self, vm: &mut Vm, entry: PicEntry) {
+        let next = add_pic_entry(vm, self.chunk, self.cache, entry);
+        store_ic(vm, self.chunk, self.index, next);
+        vm.private_names.cached = true;
+    }
+
+    /// Lets the next read or write of an object like `id` find the member `key` by its shape.
+    /// Methods can be cached too, as a write looks at the attributes that are kept.
+    fn remember(self, vm: &mut Vm, id: ObjectId, key: Atom) {
+        if self.cache.kind() == IcKind::Megamorphic || !is_unique(vm, key) {
+            return;
+        }
+        let header = vm.heap.header(id);
+        if let Some((kind, slot, writable)) = describe_own_get(vm, id, header, key) {
+            let entry = PicEntry {
+                shape: header.shape,
+                slot_or_target: slot,
+                aux: InlineCache::pack_aux(kind, u32::from(writable)),
+            };
+            self.keep(vm, entry);
+        }
+    }
+
+    /// Lets the next object that looks like `before` get the member without a check. An object
+    /// that already has it has another shape, so it still gets an error.
+    fn remember_addition(self, vm: &mut Vm, before: ObjHeader, id: ObjectId, key: Atom) {
+        let after = vm.heap.header(id);
+        let from_shape = before.shape.is_dynamic()
+            || matches!(before.shape, ShapeId::EMPTY | ShapeId::DENSE_ARRAY);
+        if !from_shape
+            || !after.shape.is_dynamic()
+            || after.flags & FLAG_IS_PROTO != 0
+            || self.cache.kind() == IcKind::Megamorphic
+            || !is_unique(vm, key)
+        {
+            return;
+        }
+        let Some(slot) = vm.heap.shapes.lookup(after.shape, key) else {
+            return;
+        };
+        let kind = if slot.offset < u16::from(before.inline_cap) {
+            IcKind::TransitionInline
+        } else if after.kind == ObjectKind::Ordinary {
+            IcKind::TransitionOverflow
+        } else {
+            return;
+        };
+        let entry = PicEntry {
+            shape: before.shape,
+            slot_or_target: after.shape.0,
+            aux: InlineCache::pack_aux(kind, u32::from(slot.offset)),
+        };
+        self.keep(vm, entry);
+    }
+}
+
+/// Whether the class that made `key` was evaluated once, so that whoever runs its code uses the
+/// same key.
+fn is_unique(vm: &Vm, key: Atom) -> bool {
+    let Some(SymbolId(name)) = key.symbol_id() else {
+        return false;
+    };
+    let number = name & !(PRIVATE_SYMBOL_BIT | PRIVATE_KEY_BIT);
+    number & REPEATED == 0 && !vm.private_names.repeated.contains(&number)
+}
+
+/// Whether an object with the private member `key` should have a dictionary. The answer is the
+/// same for the second half of an accessor.
+pub(super) fn avoids_shapes(key: Atom) -> bool {
+    is_private_key(key) && key.0 & WITHOUT_SHAPE != 0
+}
+
+fn finish(
+    vm: &mut Vm,
+    site: PrivateSite,
+    verb: Verb,
+    target: Value,
+    result: Result<OpResult, PrivateFailure>,
+) -> OpResult {
+    result.unwrap_or_else(|failure| {
+        let error = named(vm, site.instr_pc, failure, verb, target);
+        exception::raise_error(vm, site.instr_pc, error)
+    })
+}
+
+/// Reads a private member that the cache of `site` does not know. With `dest`, a getter may have
+/// become the top frame, and `Caught` lets the loop continue there.
+pub(super) fn read(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    site: PrivateSite,
+    object: Value,
+    dest: Option<u8>,
+) -> OpResult {
+    store_pc(vm, site.instr_pc + 1);
+    let result = try_read(vm, host, site, object, dest);
+    finish(vm, site, Verb::Read, object, result)
+}
+
+fn try_read(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    site: PrivateSite,
+    object: Value,
+    dest: Option<u8>,
+) -> Result<OpResult, PrivateFailure> {
+    let key = site.key(vm)?;
+    let (owner, (flags, value, _)) = private_owner(vm, object, key)?;
+    if flags.is_accessor() {
+        if dest.is_some() && enter_private(vm, value, object, None, dest, site.instr_pc) {
+            return Ok(OpResult::Caught);
+        }
+        return members::read_private(vm, host, object, key).map(OpResult::Value);
+    }
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::ReadMiss);
+    if object.as_object() == Some(owner) {
+        site.remember(vm, owner, key);
+    }
+    Ok(OpResult::Value(value))
+}
+
+/// Writes a private member that the cache of `site` does not know. A setter may have become the
+/// top frame, like a getter in `read`.
+pub(super) fn write(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    site: PrivateSite,
+    target: Value,
+    value: Value,
+) -> OpResult {
+    store_pc(vm, site.instr_pc + 1);
+    let result = try_write(vm, host, site, target, value);
+    finish(vm, site, Verb::Write, target, result)
+}
+
+fn try_write(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    site: PrivateSite,
+    target: Value,
+    value: Value,
+) -> Result<OpResult, PrivateFailure> {
+    let key = site.key(vm)?;
+    let (owner, (flags, _, _)) = private_owner(vm, target, key)?;
+    if flags.is_accessor() {
+        let setter = private_setter(vm, owner, key);
+        if enter_private(vm, setter, target, Some(value), None, site.instr_pc) {
+            return Ok(OpResult::Caught);
+        }
+        members::assign_private(vm, host, target, key, value)?;
+        return Ok(OpResult::Value(Value::TRUE));
+    }
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::WriteMiss);
+    members::write_private(vm, owner, key, flags, value)?;
+    if target.as_object() == Some(owner) {
+        site.remember(vm, owner, key);
+    }
+    Ok(OpResult::Value(Value::TRUE))
+}
+
+/// Adds a private member to an object with a shape that the cache of `site` does not know.
+/// This runs no other code, because the function or value exists already.
+pub(super) fn define(vm: &mut Vm, site: PrivateSite, target: Value, value: Value) -> OpResult {
+    let result = try_define(vm, site, target, value);
+    result.unwrap_or_else(|error| exception::raise_error(vm, site.instr_pc, error))
+}
+
+fn try_define(
+    vm: &mut Vm,
+    site: PrivateSite,
+    target: Value,
+    value: Value,
+) -> Result<OpResult, JsError> {
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::WriteMiss);
+    let key = site.key(vm)?;
+    let id = target
+        .as_object()
+        .ok_or_else(|| type_error("not an object"))?;
+    let mode = ((site.place >> 16) as u8).wrapping_sub(1);
+    let before = vm.heap.header(id);
+    add_member(vm, id, key, value, mode)?;
+    if matches!(mode, FIELD | METHOD) {
+        site.remember_addition(vm, before, id, key);
+    }
+    Ok(OpResult::Value(Value::TRUE))
+}
+
+fn add_member(
+    vm: &mut Vm,
+    id: ObjectId,
+    key: Atom,
+    value: Value,
+    mode: u8,
+) -> Result<bool, JsError> {
+    let flags = match mode {
+        FIELD => PropertyFlags::WRITABLE,
+        METHOD => PropertyFlags::NONE,
+        GETTER => return members::def_accessor(vm, id, key, value, Value::UNDEFINED),
+        SETTER => return members::def_accessor(vm, id, key, Value::UNDEFINED, value),
+        _ => return Err(internal("invalid private member mode")),
+    };
+    if own_private(vm, id, key).is_some() {
+        let message = "Cannot initialize private member twice on the same object";
+        return Err(type_error(message));
+    }
+    members::def_private(vm, id, key, value, flags)
+}
 
 pub(super) fn exec(
     vm: &mut Vm,
@@ -28,360 +341,120 @@ pub(super) fn exec(
     instr_pc: u32,
     base: usize,
 ) -> ExtOutcome {
-    let dst = arg0 as u8;
-    let b0 = payload as u8;
-    let b1 = (payload >> 8) as u8;
-    let b2 = (payload >> 16) as u8;
-    let mode = (payload >> 24) as u8;
-    match op {
-        ExtOp::CreatePrivateKey => create_key(vm, dst, base, instr_pc),
-        ExtOp::GetPrivateKey => get_key(vm, host, dst, b0, b1, base, instr_pc),
-        ExtOp::SetPrivateKey => set_key(vm, host, b0, b1, b2, base, instr_pc),
-        ExtOp::HasPrivateKey => has_key(vm, dst, b0, b1, base, instr_pc),
-        ExtOp::DefinePrivateKey => define_key(vm, b0, b1, b2, mode, base, instr_pc),
-        _ => ExtOutcome::Unhandled,
-    }
-}
-
-fn key_atom(key: Value) -> Result<Atom, JsError> {
-    let n = key
-        .as_i32()
-        .filter(|&n| n >= 0)
-        .map(|n| n as u32)
-        .filter(|&n| n < PRIVATE_KEY_BIT)
-        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "invalid private key"))?;
-    Ok(Atom::from_symbol(SymbolId(
-        PRIVATE_SYMBOL_BIT | PRIVATE_KEY_BIT | n,
-    )))
-}
-
-fn create_key(vm: &mut Vm, dst: u8, base: usize, instr_pc: u32) -> ExtOutcome {
-    let n = vm.next_private_key;
-    if n >= PRIVATE_KEY_BIT {
-        let error = JsError::new(ErrorKind::InternalError, "private key space exhausted");
-        return error_outcome(vm, instr_pc, error);
-    }
-    vm.next_private_key = n + 1;
-    set_dest(vm, base + usize::from(dst), Value::from_i32(n as i32));
-    ExtOutcome::Continue
-}
-
-fn get_key(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    dst: u8,
-    obj: u8,
-    key: u8,
-    base: usize,
-    instr_pc: u32,
-) -> ExtOutcome {
-    let atom = match key_atom(read_reg(vm, base, key)) {
-        Ok(atom) => atom,
-        Err(error) => return error_outcome(vm, instr_pc, error),
-    };
-    let target = read_reg(vm, base, obj);
-    match get_private_split(vm, host, target, atom) {
-        Ok(value) => {
-            set_dest(vm, base + usize::from(dst), value);
-            ExtOutcome::Continue
-        }
-        Err(failure) => {
-            let error = named(vm, instr_pc, failure, Verb::Read, target);
-            error_outcome(vm, instr_pc, error)
-        }
-    }
-}
-
-fn set_key(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    obj: u8,
-    key: u8,
-    value_reg: u8,
-    base: usize,
-    instr_pc: u32,
-) -> ExtOutcome {
-    let atom = match key_atom(read_reg(vm, base, key)) {
-        Ok(atom) => atom,
-        Err(error) => return error_outcome(vm, instr_pc, error),
-    };
-    let target = read_reg(vm, base, obj);
-    let value = read_reg(vm, base, value_reg);
-    match set_private_split(vm, host, target, atom, value) {
-        Ok(_) => ExtOutcome::Continue,
-        Err(failure) => {
-            let error = named(vm, instr_pc, failure, Verb::Write, target);
-            error_outcome(vm, instr_pc, error)
-        }
-    }
-}
-
-fn has_key(vm: &mut Vm, dst: u8, obj: u8, key: u8, base: usize, instr_pc: u32) -> ExtOutcome {
-    let atom = match key_atom(read_reg(vm, base, key)) {
-        Ok(atom) => atom,
-        Err(error) => return error_outcome(vm, instr_pc, error),
-    };
-    let target = read_reg(vm, base, obj);
-    match has_private_split(vm, target, atom) {
-        Ok(result) => {
-            let value = if result { Value::TRUE } else { Value::FALSE };
-            set_dest(vm, base + usize::from(dst), value);
-            ExtOutcome::Continue
-        }
-        Err(failure) => {
-            let error = named(vm, instr_pc, failure, Verb::Has, target);
-            error_outcome(vm, instr_pc, error)
-        }
-    }
-}
-
-fn define_key(
-    vm: &mut Vm,
-    obj: u8,
-    key: u8,
-    value_reg: u8,
-    mode: u8,
-    base: usize,
-    instr_pc: u32,
-) -> ExtOutcome {
-    let atom = match key_atom(read_reg(vm, base, key)) {
-        Ok(atom) => atom,
-        Err(error) => return error_outcome(vm, instr_pc, error),
-    };
-    let target = read_reg(vm, base, obj);
-    let Some(id) = target.as_object() else {
-        return error_outcome(vm, instr_pc, super::property::type_error("not an object"));
-    };
-    let value = read_reg(vm, base, value_reg);
-    let result = match mode {
-        0 | 1 => {
-            if super::property::own_private(vm, id, atom).is_some() {
-                Err(super::property::type_error(
-                    "Cannot initialize private member twice on the same object",
-                ))
-            } else {
-                let flags = if mode == 0 {
-                    PropertyFlags::DEFAULT
-                } else {
-                    PropertyFlags::NONE
-                };
-                call_cold::def_private(vm, id, atom, value, flags)
-            }
-        }
-        2 => call_cold::def_accessor(vm, id, atom, value, Value::UNDEFINED),
-        3 => call_cold::def_accessor(vm, id, atom, Value::UNDEFINED, value),
-        _ => Err(JsError::new(
-            ErrorKind::InternalError,
-            "invalid private member mode",
-        )),
+    let result = match op {
+        ExtOp::CreatePrivateKey => create_key(vm, instr_pc).map(Some),
+        _ => with_key(vm, host, op, payload, base).map_err(|failure| {
+            let verb = match op {
+                ExtOp::SetPrivateKey => Verb::Write,
+                ExtOp::HasPrivateKey => Verb::Has,
+                _ => Verb::Read,
+            };
+            let target = read_reg(vm, base, payload as u8);
+            named(vm, instr_pc, failure, verb, target)
+        }),
     };
     match result {
-        Ok(_) => ExtOutcome::Continue,
+        Ok(value) => {
+            if let Some(value) = value {
+                set_dest(vm, base + usize::from(arg0 as u8), value);
+            }
+            ExtOutcome::Continue
+        }
         Err(error) => error_outcome(vm, instr_pc, error),
     }
 }
 
-enum Verb {
-    Read,
-    Write,
-    Has,
-}
-
-pub(super) fn get_private_member(
+fn with_key(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    recv: Value,
-    atom: Atom,
-) -> Result<Value, JsError> {
-    get_private_split(vm, host, recv, atom).map_err(|failure| present_failure(failure, Verb::Read))
-}
-
-fn get_private_split(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    recv: Value,
-    atom: Atom,
-) -> Result<Value, PrivateFailure> {
-    if call_cold::hidden_private(vm, atom) {
-        return super::property_cold::get_hidden_private(vm, host, recv, atom)
-            .map_err(PrivateFailure::Thrown);
+    op: ExtOp,
+    payload: u32,
+    base: usize,
+) -> Result<Option<Value>, PrivateFailure> {
+    let [object, key, value, mode] = payload.to_le_bytes();
+    let object = read_reg(vm, base, object);
+    if op == ExtOp::HasPrivateKey && mode == HAS_THROUGH_CACHE {
+        return has_through_cache(vm, object, usize::from(key)).map(Some);
     }
-    let (_, (flags, value, _)) = call_cold::private_owner(vm, recv, atom)?;
-    if flags.is_accessor() {
-        if !is_callable(vm, value) {
-            return Err(PrivateFailure::Fault(PrivateFault::NoGetter));
+    let key = key_atom(read_reg(vm, base, key))?;
+    let value = read_reg(vm, base, value);
+    match op {
+        ExtOp::GetPrivateKey => members::read_private(vm, host, object, key).map(Some),
+        ExtOp::HasPrivateKey => {
+            members::finds_private(vm, object, key).map(|found| Some(bool_value(found)))
         }
-        return vm
-            .call_value(value, recv, &[], host)
-            .map_err(PrivateFailure::Thrown);
-    }
-    Ok(value)
-}
-
-pub(super) fn set_private_member(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    atom: Atom,
-    value: Value,
-) -> Result<bool, JsError> {
-    set_private_split(vm, host, target, atom, value)
-        .map_err(|failure| present_failure(failure, Verb::Write))
-}
-
-fn set_private_split(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    atom: Atom,
-    value: Value,
-) -> Result<bool, PrivateFailure> {
-    let (owner, (flags, _, setter)) = call_cold::private_owner(vm, target, atom)?;
-    if flags.is_accessor() {
-        if !is_callable(vm, setter) {
-            return Err(PrivateFailure::Fault(PrivateFault::NoSetter));
+        ExtOp::SetPrivateKey => members::assign_private(vm, host, object, key, value).map(|_| None),
+        ExtOp::DefinePrivateKey => {
+            let id = object
+                .as_object()
+                .ok_or_else(|| type_error("not an object"))?;
+            add_member(vm, id, key, value, mode)?;
+            Ok(None)
         }
-        vm.call_value(setter, target, &[value], host)
-            .map_err(PrivateFailure::Thrown)?;
-        return Ok(true);
-    }
-    if !flags.is_writable() {
-        return Err(PrivateFailure::Fault(PrivateFault::NotWritable));
-    }
-    let header = vm.heap.header(owner);
-    if header.shape == ShapeId::DICT {
-        if let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux)
-            && let Some(slot) = dict.get_mut(atom)
-        {
-            slot.value = value;
-        }
-    } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
-        write_own_slot(vm, owner, slot.offset, value).map_err(PrivateFailure::Thrown)?;
-    }
-    bump_proto_if_needed(vm, owner);
-    Ok(true)
-}
-
-pub(super) fn has_private_member(vm: &Vm, value: Value, atom: Atom) -> Result<bool, JsError> {
-    has_private_split(vm, value, atom).map_err(|failure| present_failure(failure, Verb::Has))
-}
-
-fn has_private_split(vm: &Vm, value: Value, atom: Atom) -> Result<bool, PrivateFailure> {
-    let id = value
-        .as_object()
-        .ok_or(PrivateFailure::Fault(PrivateFault::NoBrand))?;
-    Ok(find_private(vm, id, atom).is_some())
-}
-
-fn present_failure(failure: PrivateFailure, verb: Verb) -> JsError {
-    match failure {
-        PrivateFailure::MissingSuper => super::known_error::missing_super(),
-        PrivateFailure::Thrown(error) => error,
-        PrivateFailure::Fault(fault) => type_error(present_fault_text(fault, verb)),
+        _ => Err(internal("not a private opcode").into()),
     }
 }
 
-fn present_fault_text(fault: PrivateFault, verb: Verb) -> &'static str {
-    match (verb, fault) {
-        (Verb::Read, PrivateFault::NoGetter) => "Cannot read private member which has no getter",
-        (Verb::Read, _) => {
-            "Cannot read private member from an object whose class did not declare it"
-        }
-        (Verb::Write, PrivateFault::NoSetter) => "Cannot write private member which has no setter",
-        (Verb::Write, PrivateFault::NotWritable) => "Cannot write to readonly private member",
-        (Verb::Write, _) => {
-            "Cannot write private member to an object whose class did not declare it"
-        }
-        (Verb::Has, _) => "private in",
-    }
+fn internal(message: &str) -> JsError {
+    JsError::new(ErrorKind::InternalError, message)
 }
 
-fn named(
-    vm: &mut Vm,
-    instr_pc: u32,
-    failure: PrivateFailure,
-    verb: Verb,
-    target: Value,
-) -> JsError {
-    let fault = match failure {
-        PrivateFailure::MissingSuper => return super::known_error::missing_super(),
-        PrivateFailure::Thrown(error) => return error,
-        PrivateFailure::Fault(fault) => fault,
+fn has_through_cache(vm: &mut Vm, object: Value, index: usize) -> Result<Value, PrivateFailure> {
+    let chunk = vm.frames.last().map(|frame| frame.chunk);
+    let site = chunk
+        .and_then(|chunk| PrivateSite::of(load_ic(vm, chunk, index)?, chunk, index, 0))
+        .ok_or_else(|| internal("missing private cache"))?;
+    let cache = site.cache;
+    let own = matches!(cache.kind(), IcKind::OwnInline | IcKind::OwnOverflow);
+    let id = object.as_object();
+    if own && id.is_some_and(|id| vm.heap.shape_of(id) == cache.shape) {
+        return Ok(Value::TRUE);
+    }
+    let key = site.key(vm)?;
+    let found = members::finds_private(vm, object, key)?;
+    if let Some(id) = id.filter(|_| found) {
+        site.remember(vm, id, key);
+    }
+    Ok(bool_value(found))
+}
+
+fn key_atom(key: Value) -> Result<Atom, JsError> {
+    let number = key.as_i32().and_then(|key| u32::try_from(key).ok());
+    let number = number
+        .filter(|&number| number < PRIVATE_KEY_BIT)
+        .ok_or_else(|| internal("invalid private key"))?;
+    let name = PRIVATE_SYMBOL_BIT | PRIVATE_KEY_BIT | number;
+    Ok(Atom::from_symbol(SymbolId(name)))
+}
+
+/// Makes the key of one private name for one evaluation of its class. From the second one on
+/// no cache can rely on the class of an object, so those that already do have to be emptied.
+fn create_key(vm: &mut Vm, instr_pc: u32) -> Result<Value, JsError> {
+    let chunk = vm.frames.last().map(|frame| frame.chunk);
+    let chunk = chunk.ok_or_else(|| internal("no class to make a private key for"))?;
+    let names = &mut vm.private_names;
+    let key = names.last + 1;
+    if key >= WITHOUT_SHAPE {
+        return Err(internal("private key space exhausted"));
+    }
+    names.last = key;
+    let unseen = Declared {
+        first: key,
+        evaluations: 0,
     };
-    if target.is_empty() {
-        return super::known_error::missing_super();
+    let declared = names.declared.entry((chunk, instr_pc)).or_insert(unseen);
+    declared.evaluations = declared.evaluations.saturating_add(1);
+    let Declared { first, evaluations } = *declared;
+    let repeats = evaluations == 2 && names.repeated.insert(first);
+    if repeats && core::mem::take(&mut names.cached) {
+        for body in vm.chunks.resident_mut() {
+            body.ics.iter_mut().for_each(InlineCache::forget_private);
+        }
     }
-    type_error(&fault_message(vm, instr_pc, fault, verb, target))
+    let marks = match evaluations {
+        1 => 0,
+        2..=EVALUATIONS_WITH_SHAPES => REPEATED,
+        _ => REPEATED | WITHOUT_SHAPE,
+    };
+    Ok(Value::from_i32((key | marks) as i32))
 }
-
-fn fault_message(
-    vm: &mut Vm,
-    instr_pc: u32,
-    fault: PrivateFault,
-    verb: Verb,
-    target: Value,
-) -> String {
-    let name = member_name(vm, instr_pc);
-    match (verb, fault, name) {
-        (Verb::Read, PrivateFault::NoBrand, Some(name)) => format!(
-            "Cannot read private member {name} from an object whose class did not declare it"
-        ),
-        (Verb::Write, PrivateFault::NoBrand, Some(name)) => format!(
-            "Cannot write private member {name} to an object whose class did not declare it"
-        ),
-        (Verb::Read, PrivateFault::NoGetter, Some(name)) => {
-            format!("'{name}' was defined without a getter")
-        }
-        (Verb::Write, PrivateFault::NoSetter, Some(name)) => {
-            format!("'{name}' was defined without a setter")
-        }
-        (Verb::Write, PrivateFault::NotWritable, Some(name)) => {
-            format!("Private method '{name}' is not writable")
-        }
-        (Verb::Has, PrivateFault::NoBrand, Some(name)) => format!(
-            "Cannot use 'in' operator to search for '{name}' in {}",
-            value_text(vm, target)
-        ),
-        (Verb::Has, PrivateFault::NoBrand, None) => format!(
-            "Cannot use 'in' operator to search for a private name in {}",
-            value_text(vm, target)
-        ),
-        (verb, fault, _) => present_fault_text(fault, verb).to_owned(),
-    }
-}
-
-fn member_name(vm: &mut Vm, instr_pc: u32) -> Option<String> {
-    with_site(vm, instr_pc, |site| {
-        let mut expr = site.expr;
-        loop {
-            expr = match site.arena.expr(expr).kind {
-                ExprKind::Paren { inner } => inner,
-                ExprKind::Call { callee, .. } => callee,
-                ExprKind::Assign { target, .. } => target,
-                ExprKind::Update { arg, .. } => arg,
-                ExprKind::Binary {
-                    op: BinaryOp::In,
-                    left,
-                    ..
-                } => left,
-                ExprKind::Member {
-                    property: MemberProp::Private(atom),
-                    ..
-                }
-                | ExprKind::PrivateName(atom) => {
-                    return Some(private_name_text(site.atoms, atom));
-                }
-                _ => return None,
-            };
-        }
-    })?
-}
-
-fn private_name_text(atoms: &AtomTable, atom: Atom) -> String {
-    let raw = atoms.resolve(atom).unwrap_or("");
-    format!("#{}", raw.trim_start_matches('#'))
-}
-
-#[cfg(test)]
-#[path = "private_ops_tests.rs"]
-mod tests;

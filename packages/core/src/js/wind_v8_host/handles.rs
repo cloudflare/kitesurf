@@ -6,6 +6,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 
 use js_sys::{Array, Function, Reflect};
@@ -17,6 +19,9 @@ use wind::vm::Vm;
 
 use super::buffers::{BinaryIntrinsics, BinaryState};
 use super::classes::V8Classes;
+use super::convert::name_to_v8;
+use super::glue::{ObjectIds, V8Kind, classify, object_id};
+use crate::js::wind_bridge::BridgeCaches;
 
 pub(crate) type SharedRef = Rc<RefCell<Shared>>;
 
@@ -80,14 +85,16 @@ pub(crate) struct Shared {
     pub global_handle: u32,
     pub entries: Vec<Option<HandleEntry>>,
     pub free: Vec<u32>,
-    pub objects: js_sys::WeakMap<JsValue, JsValue>,
+    pub objects: ObjectIds,
     keys: Vec<Rc<str>>,
+    /// V8's strings for the first keys. A page can use any number of keys, so this has a limit.
+    key_strings: Vec<Option<JsValue>>,
     key_ids: HashMap<Rc<str>, u32>,
     pub wind_objs: HashMap<u32, ObjectId>,
     pub(crate) binary: BinaryState,
     pub proxy_handles: Vec<Option<ProxyEntry>>,
-    pub proxy_by_target: js_sys::WeakMap<JsValue, JsValue>,
-    proxy_ids: js_sys::WeakMap<JsValue, JsValue>,
+    pub proxy_by_target: ObjectIds,
+    proxy_ids: ObjectIds,
     pub proxy_by_value: HashMap<u64, ProxySlot>,
     pub proxy_handler: Option<JsValue>,
     finalizer: Option<Finalizer>,
@@ -100,13 +107,6 @@ pub(crate) struct Shared {
     pub released_v8: u64,
     pub released_boa: u64,
     pending_proxy_drops: Vec<Value>,
-    pub v8_object_ctor: JsValue,
-    pub v8_array_ctor: JsValue,
-    pub v8_function_ctor: JsValue,
-    pub v8_json: JsValue,
-    pub v8_math: JsValue,
-    pub v8_error_ctor: JsValue,
-    pub v8_error_ctors: [JsValue; 6],
     pub v8_object_proto: JsValue,
     pub v8_array_proto: JsValue,
     pub v8_function_proto: JsValue,
@@ -116,18 +116,16 @@ pub(crate) struct Shared {
     pub v8_function_to_string: JsValue,
     pub v8_error_proto: JsValue,
     pub v8_error_protos: [JsValue; 6],
-    pub v8_array_entries: JsValue,
-    pub v8_array_keys: JsValue,
-    pub v8_array_values: JsValue,
-    pub v8_array_for_each: JsValue,
     pub v8_queue_microtask: JsValue,
     pub v8_url_search_params: JsValue,
     pub job_callback: JsValue,
     pub v8_classes: Rc<V8Classes>,
     pub v8_errors: Vec<(JsError, JsValue)>,
+    pub spare_caches: Vec<BridgeCaches>,
 }
 
 const V8_ERROR_LIMIT: usize = 16;
+const KEY_STRING_LIMIT: usize = 4096;
 
 /// V8 error subclass names in the index order of the snapshotted intrinsics.
 pub(crate) const V8_ERROR_NAMES: [&str; 6] = [
@@ -141,13 +139,6 @@ pub(crate) const V8_ERROR_NAMES: [&str; 6] = [
 
 #[derive(Clone)]
 struct V8IntrinsicSnapshot {
-    object_ctor: JsValue,
-    array_ctor: JsValue,
-    function_ctor: JsValue,
-    json: JsValue,
-    math: JsValue,
-    error_ctor: JsValue,
-    error_ctors: [JsValue; 6],
     object_proto: JsValue,
     array_proto: JsValue,
     function_proto: JsValue,
@@ -157,10 +148,6 @@ struct V8IntrinsicSnapshot {
     function_to_string: JsValue,
     error_proto: JsValue,
     error_protos: [JsValue; 6],
-    array_entries: JsValue,
-    array_keys: JsValue,
-    array_values: JsValue,
-    array_for_each: JsValue,
     queue_microtask: JsValue,
     url_search_params: JsValue,
     classes: Rc<V8Classes>,
@@ -189,7 +176,10 @@ pub(crate) fn wind_error_intrinsic(vm: &Vm, name: &str) -> Option<ObjectId> {
     }
 }
 
+pub(super) const V8_ARRAY_METHODS: [&str; 4] = ["entries", "keys", "values", "forEach"];
+
 impl V8IntrinsicSnapshot {
+    /// The order of `intrinsics` below is the one that `convert::intrinsic_to_wind` reads.
     fn capture() -> Self {
         let object_ctor = global_value("Object");
         let array_ctor = global_value("Array");
@@ -202,21 +192,20 @@ impl V8IntrinsicSnapshot {
         let function_proto = prop_of(&function_shim, "prototype");
         let function_ctor = prop_of(&function_proto, "constructor");
         let error_proto = prop_of(&error_ctor, "prototype");
-        let error_protos = std::array::from_fn(|i| prop_of(&error_ctors[i], "prototype"));
+        let error_protos: [JsValue; 6] =
+            std::array::from_fn(|i| prop_of(&error_ctors[i], "prototype"));
+        let array_methods = V8_ARRAY_METHODS.map(|name| prop_of(&array_proto, name));
+        let (json, math) = (global_value("JSON"), global_value("Math"));
+        let mut intrinsics = vec![&object_proto, &array_proto, &function_proto, &error_proto];
+        intrinsics.extend(&error_protos);
+        intrinsics.extend(&error_ctors);
+        intrinsics.extend([&function_ctor, &object_ctor, &array_ctor, &error_ctor]);
+        intrinsics.extend(&array_methods);
+        intrinsics.extend([&json, &math]);
+        let classes = Rc::new(V8Classes::capture(&intrinsics));
         Self {
-            array_entries: prop_of(&array_proto, "entries"),
-            array_keys: prop_of(&array_proto, "keys"),
-            array_values: prop_of(&array_proto, "values"),
-            array_for_each: prop_of(&array_proto, "forEach"),
             queue_microtask,
             url_search_params: global_value("URLSearchParams"),
-            object_ctor,
-            array_ctor,
-            function_ctor,
-            json: global_value("JSON"),
-            math: global_value("Math"),
-            error_ctor,
-            error_ctors,
             object_proto,
             array_proto,
             function_call: prop_of(&function_proto, "call"),
@@ -226,7 +215,7 @@ impl V8IntrinsicSnapshot {
             function_proto,
             error_proto,
             error_protos,
-            classes: Rc::new(V8Classes::capture()),
+            classes,
             binary: BinaryIntrinsics::capture(),
         }
     }
@@ -285,6 +274,7 @@ impl Shared {
             free: Vec::new(),
             objects: js_sys::WeakMap::new_typed(),
             keys: Vec::new(),
+            key_strings: Vec::new(),
             key_ids: HashMap::new(),
             wind_objs: HashMap::new(),
             binary: BinaryState::new(snap.binary),
@@ -295,7 +285,7 @@ impl Shared {
             proxy_handler: None,
             finalizer: None,
             wind_sym_to_v8: HashMap::new(),
-            v8_sym_to_wind: js_sys::Map::new_typed(),
+            v8_sym_to_wind: super::convert::well_known_symbol_ids(),
             method_receivers: HashMap::new(),
             methods: js_sys::WeakMap::new_typed(),
             v8_pins: 0,
@@ -303,13 +293,6 @@ impl Shared {
             released_v8: 0,
             released_boa: 0,
             pending_proxy_drops: Vec::new(),
-            v8_object_ctor: snap.object_ctor,
-            v8_array_ctor: snap.array_ctor,
-            v8_function_ctor: snap.function_ctor,
-            v8_json: snap.json,
-            v8_math: snap.math,
-            v8_error_ctor: snap.error_ctor,
-            v8_error_ctors: snap.error_ctors,
             v8_object_proto: snap.object_proto,
             v8_array_proto: snap.array_proto,
             v8_function_proto: snap.function_proto,
@@ -319,15 +302,12 @@ impl Shared {
             v8_function_to_string: snap.function_to_string,
             v8_error_proto: snap.error_proto,
             v8_error_protos: snap.error_protos,
-            v8_array_entries: snap.array_entries,
-            v8_array_keys: snap.array_keys,
-            v8_array_values: snap.array_values,
-            v8_array_for_each: snap.array_for_each,
             v8_queue_microtask: snap.queue_microtask,
             v8_url_search_params: snap.url_search_params,
             job_callback: JsValue::UNDEFINED,
             v8_classes: snap.classes,
             v8_errors: Vec::new(),
+            spare_caches: Vec::new(),
         }
     }
 
@@ -372,16 +352,12 @@ impl Shared {
 
     /// Returns the stable handle raw value wrapping `value`.
     pub(crate) fn intern(&mut self, value: &JsValue) -> u32 {
-        let object_like = value.is_object() || value.is_function();
-        if object_like {
-            let found = self.objects.get(value);
-            if let Some(raw) = found.as_f64() {
-                let raw = raw as u32;
-                if self.entries.get(raw as usize).is_some_and(Option::is_some) {
-                    return raw;
-                }
+        if let Some(raw) = object_id(&self.objects, value) {
+            if self.entries.get(raw as usize).is_some_and(Option::is_some) {
+                return raw;
             }
         }
+        let object_like = value.is_object() || value.is_function();
         let raw = self.pin(value);
         if object_like {
             self.objects.set(value, &JsValue::from_f64(f64::from(raw)));
@@ -469,6 +445,20 @@ impl Shared {
         self.keys.get(index).cloned()
     }
 
+    /// Returns V8's string for a key. V8 finds a property faster by a string that it has seen.
+    pub(super) fn key_string(&mut self, key_id: u32) -> Option<JsValue> {
+        let index = (key_id as usize).checked_sub(1)?;
+        let text = self.keys.get(index)?;
+        if index >= KEY_STRING_LIMIT {
+            return Some(name_to_v8(text));
+        }
+        if index >= self.key_strings.len() {
+            self.key_strings.resize(index + 1, None);
+        }
+        let string = self.key_strings[index].get_or_insert_with(|| name_to_v8(text));
+        Some(string.clone())
+    }
+
     pub(crate) fn fast_key(&self, key_id: u32) -> Option<Rc<str>> {
         let index = (key_id as usize).checked_sub(1)?;
         let key = self.keys.get(index)?;
@@ -495,8 +485,21 @@ impl Shared {
 
     /// Returns the Wind value behind a proxy object minted by this bridge.
     pub(crate) fn proxy_wind_value(&self, value: &JsValue) -> Option<Value> {
-        let id = self.proxy_ids.get(value).as_f64()? as u32;
-        self.proxy_value(id)
+        self.proxy_value(object_id(&self.proxy_ids, value)?)
+    }
+
+    pub(super) fn classify(&self, value: &JsValue) -> V8Kind {
+        classify(
+            &self.proxy_ids,
+            self.v8_classes.positions(),
+            &self.objects,
+            value,
+        )
+    }
+
+    /// Returns the position of a V8 intrinsic in `V8Classes`.
+    pub(super) fn intrinsic_position(&self, value: &JsValue) -> Option<u32> {
+        object_id(self.v8_classes.positions(), value)
     }
 
     /// Returns the Wind value stored behind a proxy id.
@@ -612,14 +615,37 @@ impl Default for Shared {
 
 struct ParkedVm {
     shared: SharedRef,
-    vm: Vm,
+    vm: VmSlot,
 }
 
-const PLACEHOLDER_VM_LIMIT: usize = 4;
+/// A realm's Vm while no Rust code runs on it.
+enum VmSlot {
+    Idle(Box<Vm>),
+    /// The Vm of code that is calling V8. Its `VmSwap` keeps the borrow and removes this entry.
+    Calling(NonNull<Vm>),
+}
+
+impl VmSlot {
+    fn get(&self) -> &Vm {
+        match self {
+            Self::Idle(vm) => vm,
+            // SAFETY: the `VmSwap` that made the pointer has the only borrow of the Vm and does
+            // not use it before it removes this slot, which has one owner at any time.
+            Self::Calling(vm) => unsafe { vm.as_ref() },
+        }
+    }
+
+    fn get_mut(&mut self) -> &mut Vm {
+        match self {
+            Self::Idle(vm) => vm,
+            // SAFETY: as in `get`.
+            Self::Calling(vm) => unsafe { vm.as_mut() },
+        }
+    }
+}
 
 thread_local! {
     static PARKED_VMS: RefCell<Vec<ParkedVm>> = const { RefCell::new(Vec::new()) };
-    static PLACEHOLDER_VMS: RefCell<Vec<Vm>> = const { RefCell::new(Vec::new()) };
     static CTX_REENTRY_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static CTX_REENTRY_MAX: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static CTX_UNCHAPERONED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -637,6 +663,10 @@ const DEFAULT_LOOP_FUEL: u64 = 50_000_000;
 
 /// Makes `vm` available to V8 callbacks for a realm's shared state.
 pub(crate) fn return_parked_vm(vm: Vm, shared: &SharedRef) {
+    park(VmSlot::Idle(Box::new(vm)), shared);
+}
+
+fn park(vm: VmSlot, shared: &SharedRef) {
     PARKED_VMS.with(|slot| {
         let mut stack = slot.borrow_mut();
         debug_assert!(
@@ -653,7 +683,7 @@ pub(crate) fn return_parked_vm(vm: Vm, shared: &SharedRef) {
 }
 
 /// Removes the parked Vm belonging to `shared`, if any.
-pub(crate) fn take_parked_vm(shared: &SharedRef) -> Option<Vm> {
+fn take_parked_vm(shared: &SharedRef) -> Option<VmSlot> {
     PARKED_VMS.with(|slot| {
         let mut stack = slot.borrow_mut();
         let index = stack
@@ -674,7 +704,7 @@ pub(crate) fn discard_parked_vm(shared: &SharedRef) {
 /// Owns a Vm borrowed from the parked slot and returns it on drop.
 pub(crate) struct VmLease {
     shared: SharedRef,
-    vm: Option<Vm>,
+    vm: Option<VmSlot>,
 }
 
 impl VmLease {
@@ -697,7 +727,7 @@ impl VmLease {
             cur
         });
         if prev == 0 {
-            vm.reset_fuel(DEFAULT_LOOP_FUEL);
+            vm.get_mut().reset_fuel(DEFAULT_LOOP_FUEL);
         }
         Some(Self {
             shared: shared.clone(),
@@ -706,11 +736,11 @@ impl VmLease {
     }
 
     pub(crate) fn vm(&mut self) -> &mut Vm {
-        self.vm.as_mut().expect("VmLease holds a Vm")
+        self.vm.as_mut().expect("VmLease holds a Vm").get_mut()
     }
 
     pub(crate) fn vm_ref(&self) -> &Vm {
-        self.vm.as_ref().expect("VmLease holds a Vm")
+        self.vm.as_ref().expect("VmLease holds a Vm").get()
     }
 }
 
@@ -718,7 +748,7 @@ impl Drop for VmLease {
     fn drop(&mut self) {
         if let Some(vm) = self.vm.take() {
             CTX_REENTRY_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
-            return_parked_vm(vm, &self.shared);
+            park(vm, &self.shared);
         }
     }
 }
@@ -736,9 +766,11 @@ pub(crate) fn crossing_error() -> JsError {
     )
 }
 
-/// Moves the live Vm into the parked slot for the duration of a V8 call.
+/// Lends the live Vm to the parked slot for the duration of a V8 call. The Vm itself stays in
+/// place, because it is several kilobytes and calls into V8 are frequent.
 pub(crate) struct VmSwap<'a> {
-    vm: &'a mut Vm,
+    vm: NonNull<Vm>,
+    borrow: PhantomData<&'a mut Vm>,
     shared: SharedRef,
     weight: u32,
 }
@@ -760,30 +792,22 @@ impl<'a> VmSwap<'a> {
 
     fn finish_enter(vm: &'a mut Vm, shared: SharedRef, weight: u32) -> Self {
         super::buffers::before_v8_entry(&shared);
-        let placeholder = PLACEHOLDER_VMS
-            .with(|slot| slot.borrow_mut().pop())
-            .unwrap_or_default();
-        let real = std::mem::replace(vm, placeholder);
-        return_parked_vm(real, &shared);
-        Self { vm, shared, weight }
+        let vm = NonNull::from(vm);
+        park(VmSlot::Calling(vm), &shared);
+        Self {
+            vm,
+            borrow: PhantomData,
+            shared,
+            weight,
+        }
     }
 }
 
 impl Drop for VmSwap<'_> {
     fn drop(&mut self) {
-        if let Some(real) = take_parked_vm(&self.shared) {
-            let placeholder = std::mem::replace(self.vm, real);
-            debug_assert!(placeholder.is_empty(), "VmSwap placeholder was mutated");
-            if placeholder.is_empty() {
-                PLACEHOLDER_VMS.with(|slot| {
-                    let mut stack = slot.borrow_mut();
-                    if stack.len() < PLACEHOLDER_VM_LIMIT {
-                        stack.push(placeholder);
-                    }
-                });
-            }
-            self.vm.leave_stack_guard(self.weight);
-        }
+        drop(take_parked_vm(&self.shared));
+        // SAFETY: the slot with the other pointer is gone, so the borrow is exclusive again.
+        unsafe { self.vm.as_mut() }.leave_stack_guard(self.weight);
         super::buffers::after_v8_call(&self.shared);
     }
 }

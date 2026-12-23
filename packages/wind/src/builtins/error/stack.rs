@@ -167,8 +167,8 @@ pub(crate) fn set_message(vm: &mut Vm, id: ObjectId, text: StringId) {
     }
 }
 
-/// Marks `id` as an error and keeps the running frames on it. Chunk ids are never reused and
-/// their names and URLs outlive eviction, so an error nobody inspects costs no text.
+/// Marks `id` as an error and keeps the running frames on it. The names and URLs of chunks that
+/// a trace mentions outlive their code, so an error nobody inspects costs no text.
 pub(crate) fn capture(vm: &mut Vm, id: ObjectId) {
     let mut header = vm.heap.header(id);
     header.flags |= FLAG_ERROR;
@@ -408,6 +408,9 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
         Some(&StackTraceData::Override(value)) => return Ok(value),
         None => return Ok(Value::UNDEFINED),
     };
+    // The hook below can run code of the page, and a collection may then free what the frames
+    // refer to, because nothing but the trace keeps that.
+    let rows: Vec<FrameInfo> = frame_infos(vm, &frames);
     let with_frames = name != "SuppressedError";
     let mut text = name;
     if !message.is_empty() {
@@ -417,7 +420,7 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
         text.push_str(&message);
     }
     if with_frames {
-        append_frames(vm, &frames, &mut text);
+        append_frames(&rows, &mut text);
     }
     let value = sval(vm, &text);
     if let Some(slot) = trace_slot(vm, id)
@@ -429,7 +432,7 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
     if vm.proposals {
         return Ok(value);
     }
-    let Some(result) = call_sites::prepare(vm, host, error, &frames)? else {
+    let Some(result) = call_sites::prepare(vm, host, error, rows)? else {
         return Ok(value);
     };
     store_override(vm, id, result);
@@ -466,7 +469,7 @@ fn header_part(
 /// One frame's name, URL, position and constructor mark, shared by stack text and call sites.
 struct FrameInfo {
     name: Option<String>,
-    url: Option<String>,
+    url: Option<std::sync::Arc<str>>,
     line: usize,
     column: usize,
     construct: bool,
@@ -501,8 +504,8 @@ fn frame_info(vm: &Vm, tables: &mut SourceTables, frame: &StackFrame) -> Option<
 }
 
 /// Writes the frames as V8 does, because pages and error reporters parse this text.
-fn append_frames(vm: &mut Vm, frames: &[StackFrame], text: &mut String) {
-    for frame in frame_infos(vm, frames) {
+fn append_frames(frames: &[FrameInfo], text: &mut String) {
+    for frame in frames {
         let url = frame.url.as_deref().unwrap_or("<anonymous>");
         text.push_str("\n    at ");
         if let Some(name) = &frame.name {
@@ -804,7 +807,7 @@ mod tests {
         let last = vm.chunks.len() as u32;
         for raw in last - 2..=last {
             let id = ChunkId(core::num::NonZeroU32::new(raw).expect("chunk"));
-            assert!(evict_chunk(&mut vm.chunks, id, &store).expect("evict"));
+            assert!(evict_chunk(&mut vm.chunks, &vm.frames, id, &store).expect("evict"));
         }
         vm.reclaim_atoms(0);
         vm.collect_garbage(&mut crate::DefaultHost);
@@ -814,6 +817,29 @@ mod tests {
         let vm = &mut engine.realm_mut().vm;
         vm.collect_garbage(&mut crate::DefaultHost);
         assert_eq!(names_only(&run(&mut engine, "saved.stack")), text);
+    }
+
+    /// The code is gone when the trace is read, and other code has its number by then. The hook
+    /// is found by a getter, so even that can happen in between.
+    #[test]
+    fn frames_name_the_right_place_after_their_code_was_freed() {
+        let mut engine = Engine::new().expect("engine");
+        run(
+            &mut engine,
+            "var saved, other; eval(`\n\n function gone() { saved = new Error('m') }; gone()`); 0",
+        );
+        let first = "saved.stack.split('\\n').slice(1, 3).join()";
+        let fill = "for (let i = 0; i < 50; i++) (0, eval)('(function other() {})()'); 0";
+        let collect = |engine: &mut Engine| {
+            let vm = &mut engine.realm_mut().vm;
+            vm.collect_garbage(&mut crate::DefaultHost).chunks_freed
+        };
+        assert!(collect(&mut engine) > 0);
+        run(&mut engine, fill);
+        collect(&mut engine);
+        let text = run(&mut engine, first);
+        let expected = "    at gone (<anonymous>:3:28),    at eval (<anonymous>:3:46)";
+        assert_eq!(text, expected);
     }
 
     #[test]

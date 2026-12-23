@@ -129,6 +129,17 @@ impl DictObject {
         self.entries.get_mut(position)
     }
 
+    /// Returns the entry that `position` has found.
+    #[inline]
+    pub(crate) fn entry_mut(&mut self, position: usize) -> Option<&mut DictEntry> {
+        self.entries.get_mut(position)
+    }
+
+    /// All entries by position. Removed ones hold no value.
+    pub(crate) fn slots(&self) -> &[DictEntry] {
+        &self.entries
+    }
+
     /// Writes a value without looking `atom` up, or returns false when `position` does not hold
     /// a plain writable property of that name.
     #[inline(always)]
@@ -190,6 +201,29 @@ impl DictObject {
             self.rebuild_index();
         }
         None
+    }
+
+    /// Adds a data property that is not there yet. The caller has just looked for it, so this does
+    /// not search again.
+    pub(crate) fn append(&mut self, atom: Atom, flags: PropertyFlags, value: Value) {
+        debug_assert!(!self.contains_key(atom));
+        let end = self.entries.len() as u32;
+        let is_indexed = self.is_indexed();
+        if is_indexed {
+            let entries = &self.entries;
+            self.index
+                .insert_unique(hash_atom(atom), end, |&position| hash_at(entries, position));
+        }
+        self.entries.push(DictEntry {
+            atom,
+            flags,
+            value,
+            setter: Value::UNDEFINED,
+        });
+        self.live += 1;
+        if !is_indexed && self.entries.len() > DICT_SCAN_MAX {
+            self.rebuild_index();
+        }
     }
 
     /// Returns where the entry of `atom` is. For a new name that is the end, where the caller
@@ -282,6 +316,10 @@ impl DictObject {
 }
 
 impl crate::heap::arena::BufferBytes for DictObject {
+    fn entries(&self) -> usize {
+        self.entries.len()
+    }
+
     #[inline(always)]
     fn buffer_bytes(&self) -> usize {
         self.entries.capacity() * core::mem::size_of::<DictEntry>()
@@ -383,6 +421,9 @@ mod tests {
                     let removed = dict.remove(atom(name));
                     assert_eq!(removed.map(|entry| entry.value), old);
                     expected.retain(|entry| entry.0 != name);
+                } else if known.is_none() && step % 2 == 0 {
+                    dict.append(atom(name), flags, Value::from_i32(step));
+                    expected.push((name, step));
                 } else {
                     let value = Value::from_i32(step);
                     let replaced = dict.insert(atom(name), flags, value, Value::UNDEFINED);

@@ -169,14 +169,14 @@ pub(crate) fn function_name(vm: &Vm, value: Value) -> Option<String> {
 }
 
 fn chunk_name(vm: &Vm, header: ObjHeader) -> Option<String> {
-    vm.heap
+    let name = vm
+        .heap
         .closures
         .get_raw(header.payload as u32)
         .and_then(|data| data.chunk)
         .and_then(|chunk| vm.chunks.get(chunk))
-        .and_then(|entry| entry.as_resident())
-        .and_then(|body| vm.atoms.resolve(body.name))
-        .map(str::to_owned)
+        .map(|chunk| chunk.name())?;
+    vm.atoms.resolve(name).map(str::to_owned)
 }
 
 fn native_name(vm: &Vm, header: ObjHeader) -> Option<String> {

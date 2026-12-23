@@ -1,0 +1,870 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Runs generators in the current interpreter loop. One step is often only a few instructions
+//! long, so a nested loop, a cold frame and a result object would each cost more than its work.
+
+use core::ops::ControlFlow;
+
+use super::builtin::array_item;
+use super::gen_impl::*;
+use super::*;
+use crate::compiler::bytecode::decode_bx;
+use crate::vm::call::{ERR_MAX_STACK, pop_frame_cleanup, push_generator, push_suspended};
+use crate::vm::frame::{FRAME_COLLECTS, FRAME_FEEDS_LOOP, FRAME_IS_DELEGATE};
+use crate::vm::frame::{MAX_CALL_DEPTH, NO_RESULT};
+use crate::vm::{
+    CallOutcome, NativeCallGuard, ReturnOutcome, VmRunGuard, exception, ic, sign_extend_24, upvalue,
+};
+
+/// What became of one step of a generator. `Item` has the value already, and without one the
+/// generator has ended.
+pub(super) enum Step {
+    /// The body runs in the top frame. It hands the value over by itself, so there is nothing
+    /// left to do for whoever asked for it.
+    Running,
+    Item(Option<Value>),
+    /// Only a call of `next` can take this step. Nothing of it has happened yet, so the page
+    /// cannot tell that there was an attempt.
+    Call,
+    Unhandled,
+}
+
+/// Who gets the values of a generator. The flags go to its frame, and `dest` is a register of
+/// the frame below.
+#[derive(Clone, Copy)]
+struct Consumer {
+    flags: u16,
+    dest: u16,
+}
+
+/// A loop gets the value where its instruction says, and has no use for a result object.
+const LOOP: Consumer = Consumer {
+    flags: FRAME_FEEDS_LOOP,
+    dest: NO_RESULT,
+};
+
+/// Where a suspended generator goes on, as its buffer has it. The registers stay there until
+/// the frame has room for them.
+#[derive(Clone, Copy)]
+struct Position {
+    closure: ObjectId,
+    payload: u32,
+    argc: u16,
+    pc: u32,
+}
+
+/// The iterator record of a `yield*`, and the register for what the iterator returns. For an
+/// array, `iterator` is a position and `next` the array, as in a loop over one.
+#[derive(Clone, Copy)]
+struct Delegate {
+    iterator: Value,
+    next: Value,
+    dest: u8,
+}
+
+/// Frames of this file have their generator in the register below their own. Those of the
+/// general path have it in a cold entry, which costs more to create than most steps.
+pub(super) fn runs_in_loop(frame: CallFrame) -> bool {
+    frame.flags & (FRAME_IS_GENERATOR | FRAME_HAS_COLD) == FRAME_IS_GENERATOR
+}
+
+fn payload_of(vm: &Vm, frame: CallFrame) -> u32 {
+    let below = (frame.reg_base as usize).wrapping_sub(1);
+    let owner = vm.regs.get(below).and_then(|value| value.as_object());
+    owner.map_or(0, |id| vm.heap.kind_payload_of(id).1)
+}
+
+fn set_register(vm: &mut Vm, frame: CallFrame, register: u16, value: Value) {
+    let slot = frame.reg_base as usize + usize::from(register);
+    if let Some(slot) = vm.regs.get_mut(slot) {
+        *slot = value;
+    }
+}
+
+/// The generator of an iterator record whose `next` is still the original method. Any other
+/// object can be in such a record too, and `begin` leaves those to the method.
+pub(super) fn original(vm: &Vm, iterator: Value, next: Value) -> Option<ObjectId> {
+    let next = next.as_object()?;
+    if Some(next) != vm.intrinsics.generator.next {
+        return None;
+    }
+    iterator.as_object()
+}
+
+/// The `next` method for a loop over `source`, when `source` is a generator and the loop would
+/// only get the same object back. A page can replace either method on any object in between.
+pub(super) fn iterates_itself(vm: &mut Vm, source: Value) -> Option<Value> {
+    let id = source.as_object()?;
+    if vm.heap.kind_of(id) != ObjectKind::Generator {
+        return None;
+    }
+    let method = ic::lookup(vm, id, iterator_atom())?;
+    let next = ic::lookup(vm, id, Atom::NEXT)?;
+    let unchanged = returns_receiver(vm, method, source) && original(vm, source, next).is_some();
+    unchanged.then_some(next)
+}
+
+/// Moves registers into a frame or out of it. Most functions have only a few. Slice methods copy
+/// them with `memory.copy`, a call out of the compiled code that costs more than the values do.
+#[inline(always)]
+pub(super) fn move_values(from: &mut [Value], to: &mut [Value]) {
+    for (from, to) in from.iter_mut().zip(to) {
+        *to = core::mem::take(from);
+    }
+}
+
+/// Gives a frame back the registers that its function saved, and clears those it did not. The
+/// saved ones are gone afterwards, which leaves the list as long as the next suspension needs it.
+#[inline(always)]
+pub(super) fn move_back(saved: &mut [Value], registers: &mut [Value]) {
+    let count = saved.len();
+    move_values(saved, registers);
+    if count < registers.len() {
+        clear_rest(registers, count);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn clear_rest(registers: &mut [Value], count: usize) {
+    registers[count..].fill(Value::UNDEFINED);
+}
+
+/// The generator of the loop whose iterator is in register `iter`, if it takes the usual steps. A
+/// loop over an array has a number there, so it finds out with one comparison.
+#[inline(always)]
+pub(crate) fn generator_of_loop(vm: &Vm, iter: usize) -> Option<ObjectId> {
+    let iterator = *vm.regs.get(iter)?;
+    if !iterator.is_object() {
+        return None;
+    }
+    original(vm, iterator, *vm.regs.get(iter + 1)?)
+}
+
+/// Takes the step of most generators: it starts or goes on after a `yield`, and no `yield*` waits.
+/// `None` leaves everything as it was, and then `step` looks at all that can be different.
+#[inline(always)]
+fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consumer) -> Option<()> {
+    let (kind, payload) = vm.heap.kind_payload_of(generator);
+    if kind != ObjectKind::Generator || vm.frames.len() >= MAX_CALL_DEPTH {
+        return None;
+    }
+    let data = vm.heap.generators.get_raw(payload)?;
+    let started = match data.state {
+        GeneratorState::SuspendedYield => true,
+        GeneratorState::SuspendedStart => false,
+        _ => return None,
+    };
+    let captured = !data.saved_upvalues.is_empty();
+    let &[closure, argc, pc, reg, _, _, _, delegates, initial, _, ..] = data.saved.as_slice()
+    else {
+        return None;
+    };
+    if data.queue.is_some() || delegates != Value::FALSE || initial != Value::FALSE {
+        return None;
+    }
+    let dest = reg.as_i32()? as u8;
+    let base = vm.register_top() + 1;
+    let place = Place {
+        pc: pc.as_i32()? as u32,
+        ret_dst: consumer.dest,
+        flags: FRAME_IS_GENERATOR | consumer.flags,
+        ..Place::new(base, usize::from(argc.as_i32()? as u16))
+    };
+    let frame = push_generator(vm, closure.as_object()?, place)?;
+    vm.regs[base - 1] = Value::from_object(generator);
+    if let Some(mut data) = vm.heap.generators.get_raw_mut_same_bytes(payload) {
+        let registers = &mut vm.regs[base..frame.reg_end as usize];
+        let saved = data.saved.get_mut(GEN_META..);
+        move_back(saved.unwrap_or_default(), registers);
+        data.state = GeneratorState::Executing;
+    }
+    if captured {
+        reopen_captured(vm, payload, base);
+    }
+    if started {
+        vm.regs[base + usize::from(dest)] = sent;
+    }
+    Some(())
+}
+
+/// Starts a step for the loop in the top frame, whose `IterStep` ends at `resume_pc`. False
+/// leaves the step to the instruction, which has done nothing yet.
+#[inline(never)]
+pub(crate) fn start_step(vm: &mut Vm, generator: ObjectId, resume_pc: u32) -> bool {
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.pc = resume_pc;
+    }
+    resume_plain(vm, generator, Value::UNDEFINED, LOOP).is_some()
+}
+
+/// Runs the `yield` of most generators: its value goes to a spread, a loop or a call right below,
+/// and no closure shares a variable. `None` leaves everything as it was, for `handle_yield`.
+#[inline(never)]
+pub(crate) fn yield_plain(
+    vm: &mut Vm,
+    source: usize,
+    reg: u16,
+    instr_pc: u32,
+) -> Option<ExtOutcome> {
+    let frame = vm.frames.last()?;
+    let (flags, dest, reg_base) = (frame.flags, frame.ret_dst, frame.reg_base);
+    if flags & (FRAME_IS_GENERATOR | FRAME_HAS_COLD) != FRAME_IS_GENERATOR {
+        return None;
+    }
+    let base = reg_base as usize;
+    let value = *vm.regs.get(source)?;
+    if flags & FRAME_COLLECTS != 0 {
+        // A spread never sends anything back, so its generator need not stop. The `yield` gives
+        // `undefined` at once.
+        *vm.regs.get_mut(base + usize::from(reg as u8))? = Value::UNDEFINED;
+        vm.handle_stack.push(value);
+        return Some(ExtOutcome::Continue);
+    }
+    if flags & (FRAME_IS_DELEGATE | FRAME_IS_INVOKE) != 0 || vm.open_upvals_top > reg_base {
+        return None;
+    }
+    let generator = vm.regs.get(base.wrapping_sub(1))?.as_object()?;
+    let payload = vm.heap.kind_payload_of(generator).1;
+    let mut data = vm.heap.generators.get_raw_mut_same_bytes(payload)?;
+    let (position, saved) = data.saved.split_first_chunk_mut::<GEN_META>()?;
+    if saved.is_empty() {
+        // `resume` cuts the registers off, and only `store` makes the list longer again.
+        // The next step can then come here.
+        return None;
+    }
+    move_values(vm.regs.get_mut(base..base + saved.len())?, saved);
+    position[META_PC..META_INITIAL].copy_from_slice(&[
+        Value::from_i32(instr_pc as i32 + 2),
+        Value::from_i32(i32::from(reg)),
+        Value::UNDEFINED,
+        Value::UNDEFINED,
+        Value::UNDEFINED,
+        Value::FALSE,
+    ]);
+    data.state = GeneratorState::SuspendedYield;
+    drop(data);
+    vm.frames.pop();
+    if flags & FRAME_FEEDS_LOOP != 0 {
+        feed(vm, Some(value));
+        return Some(ExtOutcome::Caught);
+    }
+    let result = gen_result(vm, value, false);
+    Some(settle(vm, dest, result))
+}
+
+/// Copies the registers of a generator to its frame. In a `yield*` it does not touch them, so the
+/// saved ones stay valid. One left out here would keep an old value alive until the next `store`.
+fn restore(registers: &mut [Value], saved: &[Value]) {
+    let count = saved.len().min(registers.len());
+    registers[..count].copy_from_slice(&saved[..count]);
+    registers[count..].fill(Value::UNDEFINED);
+}
+
+/// Makes room for a suspended generator above all registers that are in use, and moves it there.
+/// The generator itself gets the first register, which belongs to no function.
+fn enter(
+    vm: &mut Vm,
+    generator: ObjectId,
+    position: Position,
+    consumer: Consumer,
+) -> Option<usize> {
+    let base = vm.register_top() + 1;
+    let place = Place {
+        pc: position.pc,
+        ret_dst: consumer.dest,
+        flags: FRAME_IS_GENERATOR | consumer.flags,
+        ..Place::new(base, usize::from(position.argc))
+    };
+    let frame = push_suspended(vm, position.closure, place)?;
+    // Pushing the frame can cut or overwrite what is above the caller.
+    // So nothing gets its registers before that.
+    vm.regs[base - 1] = Value::from_object(generator);
+    let data = vm.heap.generators.get_raw(position.payload);
+    let saved = data.and_then(|data| data.saved.get(GEN_META..));
+    let registers = &mut vm.regs[base..frame.reg_end as usize];
+    restore(registers, saved.unwrap_or_default());
+    Some(base)
+}
+
+/// Makes a suspended generator the top frame. `None` leaves everything as it was. When the
+/// generator waits in a `yield*`, the result says for what, and that has to take the step.
+fn resume(
+    vm: &mut Vm,
+    generator: ObjectId,
+    sent: Value,
+    consumer: Consumer,
+) -> Option<Option<Delegate>> {
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::UnusualStep);
+    let payload = vm.heap.kind_payload_of(generator).1;
+    let data = vm.heap.generators.get_raw(payload)?;
+    let started = data.state == GeneratorState::SuspendedYield;
+    let captured = !data.saved_upvalues.is_empty();
+    let &[
+        closure,
+        argc,
+        pc,
+        reg,
+        _,
+        iterator,
+        next,
+        delegates,
+        initial,
+        ..,
+    ] = data.saved.as_slice()
+    else {
+        return None;
+    };
+    if initial.as_bool() == Some(true) {
+        return None;
+    }
+    let dest = reg.as_i32()? as u8;
+    let position = Position {
+        closure: closure.as_object()?,
+        payload,
+        argc: argc.as_i32()? as u16,
+        pc: pc.as_i32()? as u32,
+    };
+    let base = enter(vm, generator, position, consumer)?;
+    let delegate = (delegates.as_bool() == Some(true)).then_some(Delegate {
+        iterator,
+        next,
+        dest,
+    });
+    if let Some(mut data) = vm.heap.generators.get_raw_mut_same_bytes(payload) {
+        data.state = GeneratorState::Executing;
+        // Until its `yield*` ends, a generator does not touch its registers. So the copy
+        // stays valid, and the next value of the delegate needs no new one.
+        if delegate.is_none() {
+            data.saved.truncate(GEN_META);
+        }
+    }
+    if captured {
+        reopen_captured(vm, payload, base);
+    }
+    if started && delegate.is_none() {
+        vm.regs[base + usize::from(dest)] = sent;
+    }
+    Some(delegate)
+}
+
+#[inline(never)]
+pub(super) fn reopen_captured(vm: &mut Vm, payload: u32, base: usize) {
+    let data = vm.heap.generators.get_raw_mut(payload);
+    let list = data.map(|mut data| core::mem::take(&mut data.saved_upvalues));
+    let mut list = list.unwrap_or_default();
+    upvalue::resume_upvalues(vm, base as u32, &list);
+    list.clear();
+    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
+        data.saved_upvalues = list;
+    }
+}
+
+/// Closures that share variables with a suspended function use the cells. The copies of those in
+/// `saved`, from `first` on, would only keep values alive that a closure has replaced since.
+#[inline(never)]
+pub(super) fn close_captured(vm: &mut Vm, payload: u32, first: usize, reg_base: u32) {
+    let data = vm.heap.generators.get_raw_mut(payload);
+    let list = data.map(|mut data| core::mem::take(&mut data.saved_upvalues));
+    let mut list = list.unwrap_or_default();
+    upvalue::suspend_into(vm, reg_base, &mut list);
+    let Some(mut data) = vm.heap.generators.get_raw_mut(payload) else {
+        return;
+    };
+    for &(offset, _) in &list {
+        if let Some(copy) = data.saved.get_mut(first + usize::from(offset)) {
+            *copy = Value::UNDEFINED;
+        }
+    }
+    data.saved_upvalues = list;
+}
+
+/// Copies the registers of a running generator to its buffer, along with where it continues.
+/// These are fewer than its frame can own: `apply` adds some, which are free after the call.
+fn store(vm: &mut Vm, frame: CallFrame, pc: u32, reg: u16, delegate: Option<Delegate>) {
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::UnusualStep);
+    let base = frame.reg_base as usize;
+    let size = chunk_max_regs(vm, frame.chunk).max(usize::from(frame.argc) + 1);
+    let end = (base + size).min(vm.regs.len());
+    let payload = payload_of(vm, frame);
+    let Some(mut data) = vm.heap.generators.get_raw_mut(payload) else {
+        return;
+    };
+    let record = delegate.map(|delegate| (delegate.iterator, delegate.next));
+    let (iterator, next) = record.unwrap_or_default();
+    let saved = &mut data.saved;
+    saved.truncate(GEN_META);
+    if let Some(position) = saved.get_mut(META_PC..META_INITIAL) {
+        position.copy_from_slice(&[
+            Value::from_i32(pc as i32),
+            Value::from_i32(i32::from(reg)),
+            Value::UNDEFINED,
+            iterator,
+            next,
+            bool_value(delegate.is_some()),
+        ]);
+    }
+    saved.extend_from_slice(&vm.regs[base..end]);
+}
+
+/// Suspends the generator in the top frame and those that wait for it in a `yield*`. The
+/// result is the frame of the last one, which knows who asked for the value.
+fn park(vm: &mut Vm, mut frame: CallFrame) -> CallFrame {
+    loop {
+        let payload = payload_of(vm, frame);
+        if vm.open_upvals_top > frame.reg_base {
+            close_captured(vm, payload, GEN_META, frame.reg_base);
+        }
+        if let Some(mut data) = vm.heap.generators.get_raw_mut_same_bytes(payload) {
+            data.state = GeneratorState::SuspendedYield;
+        }
+        pop_frame_cleanup(vm, frame);
+        if !frame.has_flag(FRAME_IS_DELEGATE) {
+            return frame;
+        }
+        let Some(waiting) = vm.frames.last().copied() else {
+            return frame;
+        };
+        frame = waiting;
+    }
+}
+
+/// Hands a value, or what the generator returned, to whoever asked for it. Loops do not look
+/// at the returned value, so only a call gets that.
+fn deliver(vm: &mut Vm, frame: CallFrame, value: Value, done: bool) -> ExtOutcome {
+    if frame.is_invoke() {
+        if !done {
+            vm.handle_stack.push(value);
+        }
+        return ExtOutcome::Unhandled;
+    }
+    if frame.has_flag(FRAME_FEEDS_LOOP) {
+        feed(vm, (!done).then_some(value));
+        return ExtOutcome::Caught;
+    }
+    let result = gen_result(vm, value, done);
+    settle(vm, frame.ret_dst, result)
+}
+
+/// Completes the `IterStep` that the top frame waits in. The instruction itself names the
+/// registers and the jump, so the frame of the generator need not remember them.
+#[inline(always)]
+fn feed(vm: &mut Vm, item: Option<Value>) {
+    let Some(caller) = vm.frames.last_mut() else {
+        return;
+    };
+    let after = caller.pc as usize;
+    let body = vm
+        .chunks
+        .get(caller.chunk)
+        .and_then(|entry| entry.as_resident());
+    let words = body.and_then(|body| body.code.get(after.wrapping_sub(2)..after));
+    let Some(&[header, payload]) = words else {
+        return;
+    };
+    caller.pc = (i64::from(caller.pc) + sign_extend_24(payload)) as u32;
+    let registers = decode_bx(header);
+    let base = caller.reg_base as usize;
+    let regs = BuiltinIter {
+        value: base + usize::from(registers as u8),
+        iter: base + usize::from(registers >> 8),
+    };
+    regs.store(vm, item);
+}
+
+/// Completes the call that the top frame waits in. An error is thrown there too, as the frame
+/// of the generator is gone.
+fn settle(vm: &mut Vm, dest: u16, result: Result<Value, JsError>) -> ExtOutcome {
+    let Some(caller) = vm.frames.last().copied() else {
+        return ExtOutcome::Unhandled;
+    };
+    let error = match result {
+        Ok(value) => {
+            set_register(vm, caller, dest, value);
+            return ExtOutcome::Caught;
+        }
+        Err(error) => error,
+    };
+    match exception::raise_error(vm, caller.pc.saturating_sub(1), error) {
+        OpResult::Unhandled => ExtOutcome::Unhandled,
+        _ => ExtOutcome::Caught,
+    }
+}
+
+/// Runs `yield value` in a frame of this file when `yield_plain` cannot. A generator that runs
+/// for a spread never gets here.
+pub(super) fn yield_value(
+    vm: &mut Vm,
+    frame: CallFrame,
+    value: Value,
+    reg: u16,
+    instr_pc: u32,
+) -> ExtOutcome {
+    store(vm, frame, instr_pc + 2, reg, None);
+    let consumer = park(vm, frame);
+    deliver(vm, consumer, value, false)
+}
+
+/// Runs `yield* source` in a frame of this file. It stores the registers first, because the
+/// iterator may suspend this generator along with itself.
+pub(super) fn yield_from(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    frame: CallFrame,
+    source: Value,
+    reg: u16,
+    instr_pc: u32,
+) -> ExtOutcome {
+    let array = source
+        .as_object()
+        .is_some_and(|id| builtin::is_plain_array(vm, id));
+    let record = if array {
+        Ok((Value::from_i32(0), source))
+    } else {
+        iterator_from(vm, host, source, false)
+    };
+    let (iterator, next) = match record {
+        Ok(record) => record,
+        Err(error) => return raise_step_error(vm, instr_pc, error),
+    };
+    let delegate = Delegate {
+        iterator,
+        next,
+        dest: reg as u8,
+    };
+    store(vm, frame, instr_pc + 2, reg, Some(delegate));
+    if let Some(top) = vm.frames.last_mut() {
+        top.pc = instr_pc + 2;
+    }
+    let step = follow(vm, host, delegate, Value::UNDEFINED);
+    let Some(waiting) = vm.frames.last().copied() else {
+        return ExtOutcome::Unhandled;
+    };
+    match step {
+        Step::Running => ExtOutcome::Caught,
+        Step::Unhandled => ExtOutcome::Unhandled,
+        Step::Item(item) => {
+            let consumer = park(vm, waiting);
+            deliver(vm, consumer, item.unwrap_or_default(), false)
+        }
+        Step::Call => {
+            let consumer = park(vm, waiting);
+            hand_back(vm, host, consumer)
+        }
+    }
+}
+
+/// Leaves a step to the general path. All generators are suspended again right before they
+/// call the iterator of the page, so a call of `next` with `undefined` does the rest.
+fn hand_back(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, frame: CallFrame) -> ExtOutcome {
+    if frame.is_invoke() {
+        return ExtOutcome::Unhandled;
+    }
+    if frame.has_flag(FRAME_FEEDS_LOOP) {
+        return ExtOutcome::Caught;
+    }
+    let receiver = vm.top_reg_base() + usize::from(frame.ret_dst) + 1;
+    let generator = vm.regs.get(receiver).copied().unwrap_or_default();
+    let result = generator_method(vm, host, generator, &[], GenOp::Next);
+    settle(vm, frame.ret_dst, result)
+}
+
+fn begin(
+    vm: &mut Vm,
+    generator: ObjectId,
+    sent: Value,
+    consumer: Consumer,
+) -> Result<ControlFlow<Step, Delegate>, JsError> {
+    let (kind, payload) = vm.heap.kind_payload_of(generator);
+    let data = vm.heap.generators.get_raw(payload);
+    // An async generator is an object of the same kind. Its queue tells it apart, also once it
+    // has ended, and `next` of plain generators has to refuse it.
+    match data.filter(|data| kind == ObjectKind::Generator && data.queue.is_none()) {
+        Some(data) if data.state == GeneratorState::Completed => {
+            return Ok(ControlFlow::Break(Step::Item(None)));
+        }
+        Some(data) if data.state != GeneratorState::Executing => {}
+        // The method itself throws for a generator that runs already, and for other objects.
+        // Its errors have to be the same on both paths.
+        _ => return Ok(ControlFlow::Break(Step::Call)),
+    }
+    if vm.frames.len() >= MAX_CALL_DEPTH {
+        return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
+    }
+    Ok(match resume(vm, generator, sent, consumer) {
+        Some(Some(delegate)) => ControlFlow::Continue(delegate),
+        Some(None) => ControlFlow::Break(Step::Running),
+        None => ControlFlow::Break(Step::Call),
+    })
+}
+
+/// Takes a step of the iterator that the generator in the top frame waits for. After an item
+/// or `Call` that generator still waits, and the caller has to suspend it.
+fn follow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, mut delegate: Delegate, sent: Value) -> Step {
+    loop {
+        let Some(frame) = vm.frames.last().copied() else {
+            return Step::Unhandled;
+        };
+        let collects = frame.flags & FRAME_COLLECTS;
+        let consumer = Consumer {
+            flags: FRAME_IS_DELEGATE | collects,
+            dest: u16::from(delegate.dest),
+        };
+        let step = match original(vm, delegate.iterator, delegate.next) {
+            Some(inner) => begin(vm, inner, sent, consumer),
+            None => builtin_item(vm, host, frame, &mut delegate).map(ControlFlow::Break),
+        };
+        match step {
+            Ok(ControlFlow::Continue(inner)) => delegate = inner,
+            Ok(ControlFlow::Break(Step::Item(Some(value)))) if collects != 0 => {
+                vm.handle_stack.push(value);
+            }
+            Ok(ControlFlow::Break(Step::Item(None))) => {
+                set_register(vm, frame, consumer.dest, Value::UNDEFINED);
+                return Step::Running;
+            }
+            Ok(ControlFlow::Break(step)) => return step,
+            Err(error) => return throw_here(vm, frame, error),
+        }
+    }
+}
+
+fn throw_here(vm: &mut Vm, frame: CallFrame, error: JsError) -> Step {
+    match exception::raise_error(vm, frame.pc.saturating_sub(2), error) {
+        OpResult::Unhandled => Step::Unhandled,
+        _ => Step::Running,
+    }
+}
+
+fn builtin_item(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    frame: CallFrame,
+    delegate: &mut Delegate,
+) -> Result<Step, JsError> {
+    let Some(position) = delegate.iterator.as_i32() else {
+        let item = advance_builtin(vm, host, delegate.iterator, delegate.next)?;
+        return Ok(item.map_or(Step::Call, Step::Item));
+    };
+    delegate.iterator = Value::from_i32(position.saturating_add(1));
+    let payload = payload_of(vm, frame);
+    set_saved_slot(vm, payload, META_DELEGATE, delegate.iterator);
+    array_item(vm, host, delegate.next, position).map(Step::Item)
+}
+
+/// Gives the `yield*` over an array a real iterator. Whatever is not a plain step looks for
+/// methods on it, and a page may have added some to its prototype.
+pub(super) fn open_array_delegate(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    payload: u32,
+) -> Result<(), JsError> {
+    let data = vm.heap.generators.get_raw(payload);
+    let record = data.and_then(|data| data.saved.get(META_DELEGATE..=META_NEXT));
+    let Some(&[position, array]) = record else {
+        return Ok(());
+    };
+    let Some(position) = position.as_i32() else {
+        return Ok(());
+    };
+    let iterator = crate::builtins::array::iterator_at(vm, host, array, position)?;
+    let next = vm.intrinsics.array_iterator.next.map(Value::from_object);
+    set_saved_slot(vm, payload, META_DELEGATE, iterator);
+    set_saved_slot(vm, payload, META_NEXT, next.unwrap_or_default());
+    Ok(())
+}
+
+fn step(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    generator: ObjectId,
+    sent: Value,
+    consumer: Consumer,
+) -> Result<Step, JsError> {
+    let delegate = match begin(vm, generator, sent, consumer)? {
+        ControlFlow::Break(step) => return Ok(step),
+        ControlFlow::Continue(delegate) => delegate,
+    };
+    let step = follow(vm, host, delegate, sent);
+    if matches!(step, Step::Item(_) | Step::Call)
+        && let Some(waiting) = vm.frames.last().copied()
+    {
+        park(vm, waiting);
+    }
+    Ok(step)
+}
+
+/// Takes a step for the loop in the top frame, whose `IterStep` ends at `resume_pc`. Until it
+/// is complete, an error has to look for its handler from there.
+pub(super) fn step_loop(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    generator: ObjectId,
+    resume_pc: u32,
+) -> Result<Step, JsError> {
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.pc = resume_pc;
+    }
+    step(vm, host, generator, Value::UNDEFINED, LOOP)
+}
+
+/// Runs a call of the original `next`. `window` is the register with the method, before the
+/// receiver and the arguments. `None` leaves the call to the method.
+#[inline(never)]
+pub(crate) fn call_next(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    window: usize,
+    argc: u8,
+    resume_pc: u32,
+) -> Option<CallOutcome> {
+    let generator = vm.regs.get(window + 1)?.as_object()?;
+    let argument = vm.regs.get(window + 2).filter(|_| argc > 0);
+    let sent = argument.copied().unwrap_or_default();
+    let caller = vm.frames.last_mut()?;
+    caller.pc = resume_pc;
+    let dest = window.checked_sub(caller.reg_base as usize)? as u16;
+    let consumer = Consumer { flags: 0, dest };
+    if resume_plain(vm, generator, sent, consumer).is_some() {
+        return Some(CallOutcome::Pushed);
+    }
+    let result = match step(vm, host, generator, sent, consumer) {
+        Ok(Step::Running) => return Some(CallOutcome::Pushed),
+        Ok(Step::Call) => return None,
+        Ok(Step::Unhandled) => return Some(CallOutcome::Unhandled),
+        Ok(Step::Item(item)) => gen_result(vm, item.unwrap_or_default(), item.is_none()),
+        Err(error) => Err(error),
+    };
+    Some(match settle(vm, dest, result) {
+        ExtOutcome::Unhandled => CallOutcome::Unhandled,
+        _ => CallOutcome::Caught,
+    })
+}
+
+/// Ends the generator in the top frame with the value it returns, if the frame is of this file.
+/// `None` is for all others, whose return has nothing to do with this.
+pub(crate) fn finish_generator(vm: &mut Vm, value: Value) -> Option<ReturnOutcome> {
+    let top = vm.frames.last().copied();
+    let frame = top.filter(|frame| runs_in_loop(*frame))?;
+    if vm.open_upvals_top > frame.reg_base {
+        upvalue::close_upvalues(vm, frame.reg_base);
+    }
+    abandon_generator(vm, frame);
+    pop_frame_cleanup(vm, frame);
+    if frame.has_flag(FRAME_IS_DELEGATE)
+        && let Some(waiting) = vm.frames.last().copied()
+    {
+        set_register(vm, waiting, frame.ret_dst, value);
+        return Some(ReturnOutcome::Resumed);
+    }
+    Some(match deliver(vm, frame, value, true) {
+        ExtOutcome::Unhandled => ReturnOutcome::Invoked(value),
+        _ => ReturnOutcome::Resumed,
+    })
+}
+
+/// Ends the generator of a frame that is about to be removed for good. An error that leaves
+/// the body does this too, and later calls of `next` then find nothing to run.
+pub(crate) fn abandon_generator(vm: &mut Vm, frame: CallFrame) {
+    if runs_in_loop(frame) {
+        complete_generator(vm, payload_of(vm, frame));
+    }
+}
+
+/// Takes a step for native code. It gets the values from the handle stack, because a nested
+/// loop only returns something when its first frame ends.
+fn step_nested(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    generator: ObjectId,
+    flags: u16,
+) -> Result<Step, JsError> {
+    let Some(stack) = NativeCallGuard::enter(vm) else {
+        return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
+    };
+    VmRunGuard::run(stack.vm, |vm| {
+        vm.clear_pending_thrown();
+        let first = vm.handle_stack.len();
+        let consumer = Consumer {
+            flags: FRAME_IS_INVOKE | FRAME_IS_GUARDED | flags,
+            dest: 0,
+        };
+        let result = step(vm, host, generator, Value::UNDEFINED, consumer);
+        let failed = match &result {
+            Ok(Step::Running) => {
+                #[cfg(test)]
+                crate::counters::count(crate::counters::Event::NestedRun);
+                vm.run_top_frame(host).err()
+            }
+            Ok(Step::Unhandled) => Some(vm.take_failure(host)),
+            _ => None,
+        };
+        let Some(error) = failed else {
+            return result;
+        };
+        vm.handle_stack.truncate(first);
+        Err(error)
+    })
+}
+
+fn has_ended(vm: &Vm, generator: ObjectId) -> bool {
+    let payload = vm.heap.kind_payload_of(generator).1;
+    let data = vm.heap.generators.get_raw(payload);
+    data.is_some_and(|data| data.state == GeneratorState::Completed)
+}
+
+/// Takes a step for a built-in that runs code of the page between two values. The result is
+/// that of `advance_builtin`.
+pub(super) fn advance(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    generator: ObjectId,
+) -> Result<Option<Option<Value>>, JsError> {
+    let first = vm.handle_stack.len();
+    match step_nested(vm, host, generator, FRAME_FEEDS_LOOP)? {
+        Step::Item(item) => return Ok(Some(item)),
+        Step::Call | Step::Unhandled => return Ok(None),
+        Step::Running => {}
+    }
+    if vm.handle_stack.len() > first {
+        return Ok(Some(vm.handle_stack.pop()));
+    }
+    Ok(has_ended(vm, generator).then_some(None))
+}
+
+/// Appends all values that `generator` still yields, and roots them for the caller. False
+/// means that it waits for an iterator of the page, which has to be called for the next one.
+pub(super) fn collect(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    generator: ObjectId,
+    out: &mut Vec<Value>,
+) -> Result<bool, JsError> {
+    const KEPT: usize = 1024;
+    let first = vm.handle_stack.len();
+    let step = step_nested(vm, host, generator, FRAME_COLLECTS)?;
+    for index in first..vm.handle_stack.len() {
+        let value = vm.handle_stack[index];
+        vm.root_temp(value);
+        out.push(value);
+    }
+    vm.handle_stack.truncate(first);
+    if vm.handle_stack.capacity() > KEPT {
+        vm.handle_stack.shrink_to(KEPT);
+    }
+    // Only a generator that ran can be asked for its state. Any other object may be here with
+    // a borrowed `next`, and the call of that has to throw.
+    Ok(match step {
+        Step::Running => has_ended(vm, generator),
+        step => matches!(step, Step::Item(None)),
+    })
+}
+
+#[cfg(test)]
+mod frame_tests;
+#[cfg(test)]
+mod tests;

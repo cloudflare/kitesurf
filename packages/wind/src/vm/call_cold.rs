@@ -9,30 +9,26 @@ use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CTOR, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
-use crate::value::{ChunkId, ObjectId, ShapeId, Value};
+use crate::value::{ChunkId, ObjectId, Value};
 use super::call::{
-    ERR_MAX_STACK, body_of, caller_top, chunk_is_derived_ctor, closure_flags, fast_prototype,
-    is_default_derived_ctor, is_host_callable, pin_chunk, pop_frame_cleanup, restore_regs,
+    ERR_MAX_STACK, body_of, chunk_is_derived_ctor, closure_flags, fast_prototype, instance,
+    is_default_derived_ctor, is_host_callable, pop_frame_cleanup, push_from_rust,
 };
 use super::frame::{
-    CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED,
-    FRAME_IS_INVOKE, FRAME_IS_STRICT, FRAME_IS_SUPER, MAX_CALL_DEPTH, PendingCompletion,
+    CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_SAMPLED,
+    FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
 };
 use super::Vm;
-use super::property::{Entry, MISSING, find_private, own_private};
 use super::property_errors;
-use super::{OpResult, ReturnOutcome, exception, property, property_cold, upvalue};
+use super::{OpResult, ReturnOutcome, exception, property, upvalue};
 const NEW_TARGET_ATOM: &str = "\0ks_new_target";
 const FALLBACK_PROTO_ATOM: &str = "\0ks_new_target_fallback";
 const PROTOTYPE_READ_ATOM: &str = "\0ks_new_target_read";
 const PROTOTYPE_GETTER_ATOM: &str = "\0ks_new_target_getter";
 pub(crate) const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 pub(crate) const PRIVATE_KEY_BIT: u32 = 0x2000_0000;
-pub(crate) const BOUND_CHUNK_FLAG: u16 = 1 << 15;
+pub(crate) const BOUND_CHUNK_FLAG: u16 = ChunkFlags::BOUND;
 const CTOR_FLAGS: u16 = ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR;
-type Host<'a> = &'a mut dyn HostHooks<Vm>;
-type R<T> = Result<T, JsError>;
-type PF = PropertyFlags;
 pub(super) fn fail<T>(message: &str) -> Result<T, JsError> {
     Err(property::type_error(message))
 }
@@ -56,69 +52,6 @@ pub(super) fn hidden_private(vm: &Vm, atom: Atom) -> bool {
 }
 pub(crate) fn is_user_private(vm: &Vm, atom: Atom) -> bool {
     is_private_key(atom) || (private_raw_atom(atom).is_some() && !hidden_private(vm, atom))
-}
-pub(crate) enum PrivateFault {
-    NoBrand,
-    NoGetter,
-    NoSetter,
-    NotWritable,
-}
-pub(crate) enum PrivateFailure {
-    MissingSuper,
-    Fault(PrivateFault),
-    Thrown(JsError),
-}
-pub(super) fn private_owner(
-    vm: &Vm,
-    target: Value,
-    atom: Atom,
-) -> Result<(ObjectId, Entry), PrivateFailure> {
-    if target.is_empty() {
-        return Err(PrivateFailure::MissingSuper);
-    }
-    let id = target
-        .as_object()
-        .ok_or(PrivateFailure::Fault(PrivateFault::NoBrand))?;
-    let owner = find_private(vm, id, atom).ok_or(PrivateFailure::Fault(PrivateFault::NoBrand))?;
-    Ok((owner, own_private(vm, owner, atom).unwrap_or(MISSING)))
-}
-pub(crate) fn get_private(vm: &mut Vm, host: Host<'_>, recv: Value, atom: Atom) -> R<Value> {
-    super::private_ops::get_private_member(vm, host, recv, atom)
-}
-pub(crate) fn set_private(vm: &mut Vm, host: Host<'_>, t: Value, a: Atom, v: Value) -> R<bool> {
-    super::private_ops::set_private_member(vm, host, t, a, v)
-}
-pub(crate) fn has_private(vm: &Vm, value: Value, atom: Atom) -> R<bool> {
-    super::private_ops::has_private_member(vm, value, atom)
-}
-pub(crate) fn def_private(vm: &mut Vm, id: ObjectId, a: Atom, v: Value, f: PF) -> R<bool> {
-    if !vm.heap.header(id).is_extensible() {
-        return fail("Cannot add private member to a non-extensible object");
-    }
-    property_cold::private_dict_mut(vm, id)?.insert(a, f, v, Value::UNDEFINED);
-    property::bump_proto_if_needed(vm, id);
-    Ok(true)
-}
-pub(crate) fn def_accessor(vm: &mut Vm, id: ObjectId, a: Atom, g: Value, s: Value) -> R<bool> {
-    let pick = |new: Value, old: Value| if new.is_undefined() { old } else { new };
-    if let Some((flags, old_get, old_set)) = own_private(vm, id, a) {
-        if !flags.is_accessor() {
-            return fail("Cannot redefine private member as an accessor");
-        }
-        let twice = |new: Value, old: Value| !new.is_undefined() && !old.is_undefined();
-        if twice(g, old_get) || twice(s, old_set) {
-            return fail("Cannot initialize private member twice on the same object");
-        }
-        let (g, s) = (pick(g, old_get), pick(s, old_set));
-        property_cold::private_dict_mut(vm, id)?.insert(a, PropertyFlags::ACCESSOR, g, s);
-        return Ok(true);
-    }
-    if !vm.heap.header(id).is_extensible() {
-        return fail("Cannot add private member to a non-extensible object");
-    }
-    property_cold::private_dict_mut(vm, id)?.insert(a, PropertyFlags::ACCESSOR, g, s);
-    property::bump_proto_if_needed(vm, id);
-    Ok(true)
 }
 pub(crate) fn closure_is_constructor(vm: &Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
@@ -171,7 +104,6 @@ fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> Retu
     pop_frame_cleanup(vm, frame);
     let boundary = frame.is_entry() || frame.is_invoke();
     if let Some(caller) = vm.frames.last().copied() {
-        restore_regs(vm, caller_top(vm, caller));
         if boundary {
             vm.pending_error = Some(error);
             return ReturnOutcome::Finished(Value::UNDEFINED);
@@ -181,27 +113,20 @@ fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> Retu
         }
     } else {
         let _ = exception::raise_error(vm, 0, error);
-        vm.regs.clear();
     }
     ReturnOutcome::Finished(Value::UNDEFINED)
 }
 fn finish_return(vm: &mut Vm, frame_index: usize, frame: CallFrame, value: Value) -> ReturnOutcome {
     if !frame.is_entry() && !frame.is_invoke() {
         let caller = vm.frames[frame_index.saturating_sub(1)];
-        let dest = caller.reg_base as usize + usize::from(frame.ret_dst);
-        if dest < vm.regs.len() {
-            vm.regs[dest] = value;
+        if frame.ret_dst != NO_RESULT {
+            vm.regs[caller.reg_base as usize + usize::from(frame.ret_dst)] = value;
         }
         if frame.has_flag(FRAME_IS_SUPER) {
             vm.regs[caller.reg_base as usize] = value;
         }
     }
     pop_frame_cleanup(vm, frame);
-    if let Some(caller) = vm.frames.last().copied() {
-        restore_regs(vm, caller_top(vm, caller));
-    } else {
-        vm.regs.clear();
-    }
     if frame.is_entry() {
         ReturnOutcome::Finished(value)
     } else if frame.is_invoke() {
@@ -210,10 +135,25 @@ fn finish_return(vm: &mut Vm, frame_index: usize, frame: CallFrame, value: Value
         ReturnOutcome::Resumed
     }
 }
-pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> ReturnOutcome {
-    let _ = instr_pc;
-    if super::call::finish_invoked(vm) {
-        return ReturnOutcome::Invoked(value);
+/// Returns from frames that `fast_return` leaves alone. The interpreter loop is the only caller,
+/// so without the attribute the compiler could copy all of this into it.
+#[inline(never)]
+pub(crate) fn return_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> ReturnOutcome {
+    if let Some(outcome) = super::call::finish_round(vm, host, value) {
+        return outcome;
+    }
+    return_unusual(vm, value)
+}
+/// Ends generators, traps and whatever else has something to do before it returns. Callbacks return
+/// all the time and must not pay for the registers that this needs.
+#[inline(never)]
+fn return_unusual(vm: &mut Vm, mut value: Value) -> ReturnOutcome {
+    if let Some(outcome) = super::iter::finish_generator(vm, value) {
+        return outcome;
     }
     let pending = vm
         .frames
@@ -248,7 +188,15 @@ pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> Retu
             }
             value = instance;
         }
-        super::call::instance::learn(vm, instance);
+        if frame.has_flag(FRAME_IS_SAMPLED) {
+            instance::learn(vm, instance);
+        }
+    }
+    if frame.has_flag(FRAME_IS_TRAP) {
+        value = match super::call::finish_trap(vm, frame, value) {
+            Ok(answer) => answer,
+            Err(error) => return construct_return_error(vm, frame, error),
+        };
     }
     upvalue::close_upvalues(vm, frame.reg_base);
     finish_return(vm, frame_index, frame, value)
@@ -276,6 +224,7 @@ pub(crate) fn create_class(
     dest_reg: u8,
     child_index: u16,
     heritage_reg: u16,
+    instr_pc: u32,
 ) -> Result<(), JsError> {
     let ctor = upvalue::create_closure(
         vm,
@@ -284,6 +233,8 @@ pub(crate) fn create_class(
     )?;
     let ctor_value = Value::from_object(ctor);
     vm.root_temp(ctor_value);
+    // A constructor that the class does not have itself was compiled with the span of the class,
+    // and that is also the span of this instruction.
     let implicit = vm
         .heap
         .closures
@@ -294,7 +245,7 @@ pub(crate) fn create_class(
             vm.frames
                 .last()
                 .and_then(|f| body_of(vm, f.chunk).ok())
-                .is_some_and(|b| b.spans.contains(&span))
+                .is_some_and(|b| b.spans.get(instr_pc as usize) == Some(span))
         });
     let mut null_heritage = false;
     let parent = if heritage_reg == 0xFFFF {
@@ -685,18 +636,11 @@ fn construct_closure(
             "Maximum call stack size exceeded",
         ));
     }
-    let (max_regs, strict, derived) = {
-        let body = body_of(vm, chunk)?;
-        (
-            usize::from(body.max_regs).max(1),
-            body.flags.has(ChunkFlags::STRICT),
-            body.flags.has(ChunkFlags::DERIVED_CTOR),
-        )
-    };
-    let instance = if derived {
-        existing.unwrap_or(Value::EMPTY)
+    let derived = body_of(vm, chunk)?.flags.has(ChunkFlags::DERIVED_CTOR);
+    let (this, sampled) = if derived {
+        (existing.unwrap_or(Value::EMPTY), FRAME_IS_SAMPLED)
     } else if let Some(existing) = existing {
-        existing
+        (existing, FRAME_IS_SAMPLED)
     } else {
         let proto_atom = vm.atom_prototype;
         let resolved = if !dynamic_ctor && new_target.is_object() {
@@ -709,42 +653,14 @@ fn construct_closure(
             None
         };
         let proto = resolved.or_else(|| iterator_proto(vm, callee).or(vm.intrinsics.object_proto));
-        let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
-        instance_header.shape = ShapeId::EMPTY;
-        instance_header.proto = proto;
-        let class = super::call::instance::class_for(vm, proto);
-        let instance_id = vm.rooted_alloc_object(class, instance_header);
-        Value::from_object(instance_id)
+        instance::create(vm, proto)
     };
-    let base = vm.regs.len();
-    vm.regs
-        .resize(base + max_regs.max(args.len() + 1), Value::UNDEFINED);
-    vm.regs[base] = instance;
-    for (index, &arg) in args.iter().enumerate() {
-        if base + 1 + index < vm.regs.len() {
-            vm.regs[base + 1 + index] = arg;
-        }
+    let flags = FRAME_IS_INVOKE | FRAME_IS_CONSTRUCT | FRAME_IS_GUARDED | sampled;
+    push_from_rust(vm, chunk, callee, flags, this, args)?;
+    if new_target.as_object() != Some(callee) {
+        let index = exception::ensure_cold_frame(vm, vm.frames.len() - 1);
+        vm.cold_frames[usize::from(index)].new_target = new_target;
     }
-    let mut flags = FRAME_IS_INVOKE | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_GUARDED;
-    if strict {
-        flags |= FRAME_IS_STRICT;
-    }
-    let cold_idx = vm.cold_frames.len() as u16;
-    let mut cold = CallFrameCold::new();
-    cold.new_target = new_target;
-    vm.cold_frames.push(cold);
-    pin_chunk(vm, chunk);
-    vm.frames.push(CallFrame {
-        chunk,
-        closure: callee,
-        pc: 0,
-        reg_base: base as u32,
-        ret_dst: 0,
-        argc: args.len().min(u16::MAX as usize) as u16,
-        flags,
-        cold_idx,
-    });
-    vm.active_frames = vm.active_frames.saturating_add(1);
     vm.run_to_completion(host)
 }
 /// Pops the top frame after unwinding without delivering a value.
@@ -752,16 +668,14 @@ pub(crate) fn pop_frame_for_unwind(vm: &mut Vm) {
     let Some(frame) = vm.frames.last().copied() else {
         return;
     };
+    super::iter::abandon_generator(vm, frame);
+    if frame.has_flag(FRAME_IS_TRAP) {
+        super::call::drop_note(vm);
+    }
     if vm.open_upvals_top >= frame.reg_base {
         upvalue::close_upvalues(vm, frame.reg_base);
     }
     pop_frame_cleanup(vm, frame);
-    if let Some(caller) = vm.frames.last().copied() {
-        let top = caller_top(vm, caller);
-        restore_regs(vm, top);
-    } else {
-        vm.regs.clear();
-    }
 }
 /// Pops the top frame after a Rust panic caught by the unwind guard.
 pub(crate) fn pop_frame_after_panic(vm: &mut Vm) {

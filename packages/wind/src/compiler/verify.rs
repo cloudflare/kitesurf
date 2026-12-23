@@ -7,12 +7,16 @@
 use smallvec::SmallVec;
 
 use crate::compiler::bytecode::{
-    BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, IcKind, Opcode, PRIM_NULLISH,
-    PrimKind, SCOPE_FROM_CLOSURE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx,
-    decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
+    BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, HAS_THROUGH_CACHE, IcKind,
+    JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_TYPE, PRIM_TYPE_LAST, PrimKind, SCOPE_FROM_CLOSURE,
+    WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c, decode_imm8,
+    decode_op, decode_sbx, decode_sjx,
 };
+use crate::compiler::case_table::strict_key;
 use crate::error::{ErrorKind, JsError as CoreError};
 use crate::parser::PError as JsError;
+use crate::tuning;
+use crate::value::Value;
 
 pub(super) fn ext_op_from_byte(raw: u8) -> Option<ExtOp> {
     ExtOp::from_byte(raw)
@@ -31,6 +35,11 @@ pub(crate) fn instruction_words(word: u32) -> usize {
         | Opcode::CmpJmp
         | Opcode::CmpImmJmp
         | Opcode::CmpPrimJmp
+        | Opcode::GetElemAt
+        | Opcode::SetElemAt
+        | Opcode::AddWrap
+        | Opcode::CmpConstJmp
+        | Opcode::Switch
         | Opcode::SetGlobalSlot => 2,
         _ => 1,
     }
@@ -81,7 +90,8 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
             | Opcode::UpdateNumericJmp
             | Opcode::CmpJmp
             | Opcode::CmpImmJmp
-            | Opcode::CmpPrimJmp => {
+            | Opcode::CmpPrimJmp
+            | Opcode::CmpConstJmp => {
                 let payload = body.code.get(pc + 1).copied().unwrap_or(0);
                 let delta = i64::from((payload as i32) << 8 >> 8);
                 target = Some((pc as i64) + 2 + delta);
@@ -242,7 +252,7 @@ fn verify_ext(
     let b2 = ((payload >> 16) & 0xFF) as u8;
     let atom_idx = payload >> 8;
     match op {
-        ExtOp::Nop | ExtOp::Debugger => {}
+        ExtOp::Nop | ExtOp::Debugger | ExtOp::InitFields => {}
         ExtOp::PushScope => {
             check_reg(arg0 as u8, max)?;
             if b0 != 0xFF {
@@ -292,9 +302,11 @@ fn verify_ext(
         | ExtOp::TypeOf
         | ExtOp::ToObject
         | ExtOp::ToPropertyKey
-        | ExtOp::SetHomeObject
-        | ExtOp::Await => {
+        | ExtOp::SetHomeObject => {
             check_reg2(arg0 as u8, b0, max)?;
+        }
+        ExtOp::Await => {
+            check_reg3(arg0 as u8, b0, b1.saturating_sub(1), max)?;
         }
         ExtOp::Yield | ExtOp::YieldStar => {
             check_reg2(arg0 as u8, b0, max)?;
@@ -313,12 +325,16 @@ fn verify_ext(
             }
             check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
         }
-        ExtOp::DeleteProp | ExtOp::GetSuperProp | ExtOp::GetFieldInit => {
+        ExtOp::DeleteProp | ExtOp::GetSuperProp => {
             check_reg2(arg0 as u8, b0, max)?;
             check_index(atom_idx, body.atoms.len(), "atom")?;
         }
         ExtOp::CreatePrivateKey => {
             check_reg(arg0 as u8, max)?;
+        }
+        ExtOp::HasPrivateKey if (payload >> 24) as u8 == HAS_THROUGH_CACHE => {
+            check_reg2(arg0 as u8, b0, max)?;
+            check_index(u32::from(b1), body.ics.len(), "ic")?;
         }
         ExtOp::GetPrivateKey | ExtOp::HasPrivateKey => {
             check_reg3(arg0 as u8, b0, b1, max)?;
@@ -484,9 +500,15 @@ fn verify_instruction(
     let b = decode_b(word);
     let c = decode_c(word);
     match op {
-        Opcode::Mov | Opcode::KeepArguments => {
-            check_reg2(a, b, max)?;
+        Opcode::Mov => {
+            // The source may be a slot above the 256 that other operands can name, so all 16 bits
+            // count here.
+            check_reg(a, max)?;
+            if decode_bx(word) >= max {
+                return Err(invalid("copied register out of bounds"));
+            }
         }
+        Opcode::KeepArguments => check_reg2(a, b, max)?,
         Opcode::LoadConst => {
             check_reg(a, max)?;
             check_index(u32::from(decode_bx(word)), body.consts.len(), "const")?;
@@ -560,6 +582,18 @@ fn verify_instruction(
         Opcode::GetElem | Opcode::GetElemRef | Opcode::SetElem => {
             check_reg3(a, b, c, max)?;
         }
+        // Stored code can come from a build that has this instruction. The interpreter loop would
+        // end there without an error.
+        Opcode::AddWrap if !tuning::WRAPPED_SUMS => {
+            return Err(invalid("wrapped sums are switched off"));
+        }
+        Opcode::GetElemAt | Opcode::SetElemAt | Opcode::AddWrap => {
+            if pc + 1 >= body.code.len() {
+                return Err(invalid("truncated instruction with a computed operand"));
+            }
+            check_reg3(a, b, c, max)?;
+            return Ok(pc + 2);
+        }
         Opcode::GetGlobalIc => {
             check_reg(a, max)?;
             check_index(u32::from(decode_bx(word)), body.atoms.len(), "atom")?;
@@ -615,12 +649,38 @@ fn verify_instruction(
             if op == Opcode::CmpJmp {
                 check_reg(b, max)?;
             }
-            let prim = matches!(decode_bx(word), 0..=3 | PRIM_NULLISH);
+            let prim = matches!(decode_bx(word), 0..=3 | PRIM_NULLISH | PRIM_TYPE..=PRIM_TYPE_LAST);
             if CompareTest::from_payload(payload).is_none() || (op == Opcode::CmpPrimJmp && !prim) {
                 return Err(invalid("invalid comparison"));
             }
             jumps.push((pc, (pc as i64) + 2 + sign_extend_24(payload)));
             return Ok(pc + 2);
+        }
+        Opcode::CmpConstJmp => {
+            let Some(&payload) = body.code.get(pc + 1) else {
+                return Err(invalid("truncated compare-and-jump instruction"));
+            };
+            check_reg(a, max)?;
+            check_index(u32::from(decode_bx(word)), body.consts.len(), "const")?;
+            let constant = body.consts[usize::from(decode_bx(word))];
+            // The interpreter adds the distance as it is, so it cannot be negative.
+            // Nothing else fits into the word besides the wanted result.
+            if payload & !JUMP_WHEN_TRUE >= 1 << 23 || !is_strict_key(constant) {
+                return Err(invalid("invalid comparison"));
+            }
+            jumps.push((pc, (pc as i64) + 2 + sign_extend_24(payload)));
+            return Ok(pc + 2);
+        }
+        Opcode::Switch => {
+            check_reg(a, max)?;
+            verify_switch(body, pc, usize::from(decode_bx(word)) + 1)?;
+            return Ok(pc + 2);
+        }
+        Opcode::LoadPrims => {
+            check_window(a, u16::from(b), max)?;
+            if c != PrimKind::Undefined as u8 && c != PrimKind::Empty as u8 {
+                return Err(invalid("invalid PrimKind immediate"));
+            }
         }
         Opcode::AddIntImmJmp | Opcode::UpdateNumericJmp => {
             if pc + 1 >= body.code.len() {
@@ -647,6 +707,29 @@ fn verify_instruction(
         }
     }
     Ok(pc + 1)
+}
+
+/// The interpreter reads one of the constants and then one of the jumps without another check.
+/// The jumps are ordinary instructions, whose targets are checked like those of all others.
+fn verify_switch(body: &ChunkBody, pc: usize, slots: usize) -> Result<(), JsError> {
+    let cases = body.code.get(pc + 1).and_then(|&first| {
+        let first = first as usize;
+        body.consts.get(first..first.checked_add(slots)?)
+    });
+    let jumps = body.code.get(pc + 2..pc + 3 + slots);
+    if slots.is_power_of_two()
+        && cases.is_some_and(|cases| cases.iter().all(|&case| is_strict_key(case)))
+        && jumps.is_some_and(|jumps| jumps.iter().all(|&word| decode_op(word) == Opcode::Jmp))
+    {
+        return Ok(());
+    }
+    Err(invalid(format!("invalid switch table at pc {pc}")))
+}
+
+/// The interpreter takes equal bits for equal values, which is wrong for NaN. It also does not
+/// compare the integer 0 with a constant that has other bits, although -0 would be equal to it.
+fn is_strict_key(constant: Value) -> bool {
+    strict_key(constant) == Some(constant)
 }
 
 /// Verifies one compiled chunk's registers, indices, jumps, and handler ranges.
@@ -715,6 +798,9 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     for (index, ic) in body.ics.iter().enumerate() {
         if ic.kind() == IcKind::Polymorphic {
             check_index(ic.slot_or_pic, body.pics.len(), "pic")?;
+        }
+        if let Some(place) = ic.private_place() {
+            check_index(place & 0xFFFF, body.upvalues.len(), "upvalue")?;
         }
         if index >= 256 {
             return Err(invalid("inline cache table exceeds 8-bit index limit"));

@@ -7,7 +7,10 @@
 mod call;
 mod call_cold;
 pub(crate) mod call_text;
-pub(crate) use call::{Callback, fast_prototype, with_callback};
+mod collect;
+pub(crate) use call::{
+    Callback, bound_function, closure_payload, fast_prototype, mark_shortcuts, with_callback,
+};
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
 pub(crate) use call_cold::construct_value as construct_value_inner;
 pub(crate) use call_cold::context_new_target;
@@ -16,8 +19,11 @@ pub(crate) use call_cold::{is_private_atom, value_is_constructor};
 pub(crate) mod cold_ops;
 pub(crate) use cold_ops::define_on_window;
 pub(crate) use cold_ops::sync_global_definition;
+mod code;
 #[macro_use]
 mod compare_jumps;
+mod indexed_ops;
+mod packed;
 mod dispatch;
 mod dispatch_cold;
 pub(crate) mod eval_scope;
@@ -29,30 +35,39 @@ mod global_cache;
 pub use global_cache::GlobalBinding;
 mod host_class;
 mod ic;
+pub(crate) use ic::lookup as lookup_data;
 mod ic_cold;
 mod inherited_set;
 mod iter;
 pub(crate) mod known_error;
+mod name_lists;
 pub(crate) mod property_errors;
+mod keyed;
 pub use iter::plain_array_items;
 pub(crate) use iter::{GenOp, advance_builtin, generator_method, iterator_ids};
+pub(crate) use iter::{iter_result_shape, make_iter_result, remember_generators};
 pub(crate) use iter::{array_from_values, new_array, object_with};
 pub(crate) mod lazy;
+mod loop_ops;
 pub(crate) mod ops;
 pub(crate) mod plain_object;
 pub(crate) mod arguments;
+mod private_errors;
+mod private_members;
 mod private_ops;
 pub(crate) mod property;
 pub(crate) mod property_cold;
-pub(crate) use property_cold::make_iter_result;
 mod reclaim;
 mod reflect_api;
 mod stack_guard;
+mod string_key;
 mod super_construct;
 pub(crate) use stack_guard::NativeCallGuard;
 mod instance_of;
 mod upvalue;
 mod wide_ops;
+#[cfg(test)]
+mod loop_tests;
 #[cfg(test)]
 mod stack_limit_tests;
 // The gc_zeal build collects before every allocation, so a loop never finds a collection due
@@ -124,7 +139,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, encode_abx};
 use crate::error::JsError;
-use crate::gc::GcStats;
 use crate::heap::{ClosureData, Heap, ObjectKind, ObjHeader, SlabClass};
 use crate::host::{HostHandle, HostHooks};
 use crate::realm::Intrinsics;
@@ -168,14 +182,13 @@ pub(crate) fn sign_extend_24(value: u32) -> i64 {
     i64::from((raw << 8) >> 8)
 }
 
-pub(crate) fn new_object(vm: &mut Vm, bx: u16) -> OpResult {
+pub(crate) fn new_object(vm: &mut Vm, bx: u16) -> Value {
     let class = SlabClass::from_u8((bx >> 14) as u8).unwrap_or(SlabClass::Class0);
     let shape = ShapeId(u32::from(bx & 0x3FFF));
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = shape;
     header.proto = vm.intrinsics.object_proto;
-    let id = vm.rooted_alloc_object(class, header);
-    OpResult::Value(Value::from_object(id))
+    Value::from_object(vm.rooted_alloc_object(class, header))
 }
 
 /// Result of one `run_u32` invocation.
@@ -190,12 +203,14 @@ pub enum RunStep {
 #[derive(Clone, Copy, Debug)]
 pub struct TierUpState {
     pub threshold: u32,
+    pub(crate) rounds: u32, // calls by built-ins that run in the loop
 }
 
 impl Default for TierUpState {
     fn default() -> Self {
         Self {
             threshold: TIER_UP_BACK_EDGES,
+            rounds: 0,
         }
     }
 }
@@ -241,6 +256,9 @@ pub(crate) enum ReturnOutcome {
     Finished(Value),
     Invoked(Value),
     Resumed,
+    /// The top frame goes on, but in a new run of the interpreter. A built-in that calls a
+    /// function many times has no jump back that could see to this.
+    Yield,
 }
 
 /// Native function signature registered in the VM native table.
@@ -260,11 +278,14 @@ pub struct Vm {
     pub(crate) lazy_enabled: bool,
     pub(crate) lazy_compiled: u64,
     pub(crate) lazy_compiled_bytes: u64,
+    // Raw BigInt limbs for long division, not GC roots.
+    pub(crate) bigint_scratch: crate::builtins::bigint_div::DivisionScratch,
     pub intrinsics: Intrinsics,
     pub(crate) atom_prototype: Atom,
     pub(crate) atom_constructor: Atom,
     pub(crate) atom_then: Atom,
     pub(crate) intact_promise_protocol: Option<(u64, ObjectId)>,
+    pub(crate) array_iteration: iter::KnownIteration,
     pub regs: Vec<Value>,
     pub frames: Vec<CallFrame>,
     pub cold_frames: Vec<CallFrameCold>,
@@ -303,16 +324,16 @@ pub struct Vm {
     work_remainder: u64,
     regex_work_remainder: u64,
     pub tier_up: TierUpState,
-    pub active_frames: u32,
     pub(crate) native_depth: u32,
     pub(crate) stack_base: usize,
     pub(crate) stack_weight: u32,
     pub tier_up_yields: u32,
     pub(crate) iterators: Vec<Option<iter::IteratorState>>,
     pub(crate) proto_cache: ic::ProtoCache,
+    name_lists: name_lists::NameLists,
     constructor_shapes: instance_of::ConstructorShapes,
     pub(crate) type_names: [Option<Value>; ops::TYPE_NAMES.len()],
-    pub(crate) next_private_key: u32,
+    pub(crate) private_names: private_ops::PrivateNames,
     /// Whether proposal builtins and syntax are available in this realm.
     pub proposals: bool,
     /// Whether `Atomics.wait` may stop this thread. A window must not, but a worker may.
@@ -339,11 +360,13 @@ impl Vm {
             lazy_enabled: false,
             lazy_compiled: 0,
             lazy_compiled_bytes: 0,
+            bigint_scratch: crate::builtins::bigint_div::DivisionScratch::default(),
             intrinsics: Intrinsics::default(),
             atom_prototype: Atom::PROTOTYPE,
             atom_constructor: Atom::CONSTRUCTOR,
             atom_then: Atom::THEN,
             intact_promise_protocol: None,
+            array_iteration: None,
             regs: Vec::new(),
             frames: Vec::new(),
             cold_frames: Vec::new(),
@@ -374,16 +397,16 @@ impl Vm {
             work_remainder: 0,
             regex_work_remainder: 0,
             tier_up: TierUpState::default(),
-            active_frames: 0,
             native_depth: 0,
             stack_base: 0,
             stack_weight: 0,
             tier_up_yields: 0,
             iterators: Vec::new(),
             proto_cache: ic::ProtoCache::new(),
+            name_lists: name_lists::NameLists::new(),
             constructor_shapes: instance_of::ConstructorShapes::default(),
             type_names: [None; ops::TYPE_NAMES.len()],
-            next_private_key: 1,
+            private_names: private_ops::PrivateNames::default(),
             proposals: false,
             can_block: true,
         }
@@ -394,9 +417,12 @@ impl Vm {
         self.atoms.intern(name)
     }
 
-    /// Registers a compiled chunk and returns its id.
+    /// Registers a compiled chunk and returns its id. The caller can run it at any time, so it
+    /// is never freed.
     pub fn register_chunk(&mut self, body: ChunkBody) -> ChunkId {
-        self.chunks.push(body)
+        let id = self.chunks.push(body);
+        self.chunks.hold(id);
+        id
     }
 
     /// Registers a native function and returns its callable object value.
@@ -448,6 +474,7 @@ impl Vm {
             header.shape = ShapeId::HOST_OBJ;
         }
         let id = self.rooted_alloc_object(SlabClass::Class0, header);
+        self.heap.external.add_wrapper();
         Value::from_object(id)
     }
 
@@ -586,8 +613,15 @@ impl Vm {
         }
     }
 
+    /// All roots of a collection that does not look at code. Then every chunk counts as alive,
+    /// and so do its constants.
     fn visit_roots(&self, visit: &mut impl FnMut(Value)) {
-        for &value in &self.regs {
+        self.visit_data_roots(visit);
+        self.chunks.visit_constants(visit);
+    }
+
+    fn visit_data_roots(&self, visit: &mut impl FnMut(Value)) {
+        for &value in self.live_registers() {
             visit(value);
         }
         for frame in &self.frames {
@@ -672,7 +706,6 @@ impl Vm {
         {
             visit(Value::from_object(id));
         }
-        self.chunks.visit_constants(visit);
     }
 
     /// Collects all VM roots for an explicit GC pass.
@@ -682,14 +715,6 @@ impl Vm {
         );
         self.visit_roots(&mut |value| roots.push(value));
         roots
-    }
-
-    /// Runs a full mark-sweep collection rooted at VM state.
-    pub fn collect_garbage(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
-        host.before_gc(self);
-        self.source_tables.drop_unused();
-        let roots = self.collect_roots();
-        crate::gc::collect(&mut self.heap, &roots, host)
     }
 
     /// Looks up a global binding by atom.
@@ -755,7 +780,8 @@ impl Vm {
         source: &str,
         url: Option<&str>,
     ) -> Result<Value, JsError> {
-        let first = self.chunks.len();
+        self.collect_if_due(host);
+        let first = self.chunks.mark();
         let chunk = crate::vm::lazy::compile_script_chunk(self, source)?;
         if let Some(url) = url {
             self.chunks.set_source_url(first, url);
@@ -836,6 +862,7 @@ impl Vm {
     /// cleans up after a panic, because one guard can cover many calls.
     #[inline]
     fn run_top_frame(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+        self.safe_point(host);
         loop {
             let RunStep::Return(value) = self.run_u32(host) else {
                 continue;
@@ -957,18 +984,10 @@ impl Drop for VmRunGuard<'_> {
         while self.vm.frames.len() > self.frames_len {
             call::pop_frame_after_panic(self.vm);
         }
-        if let Some(caller) = self.vm.frames.last().copied() {
-            let top = call::caller_top(self.vm, caller);
-            if self.vm.regs.len() < top {
-                self.vm.regs.resize(top, Value::UNDEFINED);
-            } else {
-                self.vm.regs.truncate(top);
-            }
-        } else {
-            self.vm.regs.clear();
-        }
+        // A function further down can own more registers than the one that is on top now, which
+        // got its own in the middle of those.
+        self.vm.drop_unused_registers();
         self.vm.handle_stack.truncate(self.handle_len);
-        self.vm.active_frames = self.vm.frames.len() as u32;
         self.vm.clear_pending();
     }
 }
@@ -996,9 +1015,10 @@ impl Vm {
         let base = self.enter_roots();
         let id = self.heap.alloc_object(SlabClass::Class0, *header);
         self.heap.roots.push(Value::from_object(id));
+        let chunk = data.chunk;
         let index = self.heap.alloc_closure(data);
         let mut patched = self.heap.header(id);
-        patched.payload = u64::from(index);
+        patched.payload = call::closure_payload(index, chunk);
         self.heap.set_header(id, &patched);
         self.exit_roots(base);
         id

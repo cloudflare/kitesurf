@@ -15,14 +15,16 @@ use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
 use crate::parser::ast::*;
 
+mod early_reads;
 mod refscan;
 pub(crate) mod small_collections;
 
 pub(crate) use small_collections::{AtomSet, UpvalueCache};
 
+pub(crate) use early_reads::{TRACKED, early_reads};
 pub(crate) use refscan::{
-    analyze_for_decl_lexicals, analyze_lexicals, analyze_params, analyze_switch_lexicals,
-    expr_references_any, reads_class_name_early,
+    Visit, analyze_for_decl_lexicals, analyze_lexicals, analyze_params, analyze_switch_lexicals,
+    expr_references_any, reads_class_name_early, visit_expr, visit_function,
 };
 
 /// Bound name with its source span.

@@ -27,14 +27,16 @@ pub(super) fn compile_or_spill<T>(
     chunks: &mut ChunkArena,
     mut compile: impl FnMut(&mut Heap, &mut AtomTable, &mut ChunkArena, bool) -> Result<T, PError>,
 ) -> Result<T, PError> {
-    let start = chunks.len();
-    match compile(heap, atoms, chunks, false) {
+    let start = chunks.mark();
+    let result = match compile(heap, atoms, chunks, false) {
         Err(error) if error.is_register_limit() => {
             chunks.truncate(start);
             compile(heap, atoms, chunks, true)
         }
         result => result,
-    }
+    };
+    heap.external.set_code_bytes(chunks.page_bytes());
+    result
 }
 
 impl Compiler<'_> {
@@ -99,7 +101,6 @@ impl Compiler<'_> {
         }
         ctx.wide_locals_next = result_slot + 1;
         ctx.max_regs = ctx.max_regs.max(result_slot + 1);
-        ctx.max_fast_regs = ctx.max_fast_regs.max(end);
         let saved = (locals..end).map(|reg| reg as u8).zip(wide..);
         for (reg, slot) in saved.clone() {
             self.emit_set_wide_local(reg, slot, span);

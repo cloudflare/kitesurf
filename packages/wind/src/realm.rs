@@ -91,8 +91,17 @@ pub struct Intrinsics {
     pub data_view_proto: Option<ObjectId>,
     pub array_values: Option<ObjectId>,
     pub array_iterator: IteratorIds,
+    /// The shape of an array iterator that has only its three hidden fields.
+    pub array_iterator_shape: Option<crate::value::ShapeId>,
     pub map_iterator: IteratorIds,
     pub set_iterator: IteratorIds,
+    pub generator: IteratorIds,
+    /// `Iterator.prototype[Symbol.iterator]`, which only returns its receiver. Generators and
+    /// all other built-in iterators inherit it.
+    pub iterator_self: Option<ObjectId>,
+    /// The shape of the objects that the `next` methods of built-in iterators return. Shapes are
+    /// never freed, so this needs no root.
+    pub iter_result_shape: Option<ShapeId>,
     pub error_ctor: Option<ObjectId>,
     pub error_stack_getter: Option<ObjectId>,
     pub error_stack_setter: Option<ObjectId>,
@@ -265,6 +274,7 @@ fn apply_lazy_options(vm: &mut Vm, lazy: crate::compiler::lazy_store::LazyPolicy
 }
 
 fn shrink_snapshot(vm: &mut Vm) {
+    vm.regs = Vec::new();
     vm.heap.cells.shrink_to_fit();
     vm.heap.page_class.shrink_to_fit();
     vm.globals.shrink_to_fit();

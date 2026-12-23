@@ -6,158 +6,211 @@
 //! what it found, because a short function costs less than finding its parts again.
 
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
-use crate::compiler::bytecode::ChunkFlags;
-use crate::heap::{FLAG_CTOR, ObjHeader, ObjectKind};
-use crate::value::{ChunkId, ObjectId, ShapeId, Value};
+use crate::compiler::bytecode::Entry;
+use crate::heap::FLAG_CTOR;
+use crate::value::{ObjectId, Value};
 
 use super::super::Vm;
-use super::super::call_cold::BOUND_CHUNK_FLAG;
-use super::super::dispatch_cold::{Pin, ends_safely};
-use super::super::frame::{
-    CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_STRICT, MAX_CALL_DEPTH,
-};
-use super::{fast_prototype, instance, reserve_frame_regs};
+use super::super::dispatch_cold::Resume;
+use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT};
+use super::super::instance_of::constructor_prototype;
+use super::start::{Place, closure_parts, find, find_plain, push};
+use super::{CallSite, instance};
 
-/// Pushes a plain JS closure frame when the callee needs no cold state.
+/// Pushes a plain JS closure frame when the callee needs no cold state, and tells the loop where
+/// to continue. `None` leaves everything as it was.
 #[inline(always)]
 pub(crate) fn push_closure_fast(
     vm: &mut Vm,
-    pin: &mut Pin,
     callee: ObjectId,
-    caller_base: usize,
     a: u8,
     argc: u8,
     resume_pc: u32,
-) -> Option<(ChunkId, usize)> {
-    if pin.wide || vm.frames.len() >= MAX_CALL_DEPTH {
+) -> Option<Resume> {
+    let site = CallSite {
+        caller_base: vm.top_reg_base(),
+        a,
+        argc,
+        instr_pc: 0,
+        resume_pc,
+    };
+    let limit = vm.heap.call_limit();
+    let frame = push_call(vm, limit, callee, site)?;
+    Some(Resume::at(vm, &frame))
+}
+
+/// The same for callers outside the loop. `limit` is `Heap::call_limit` in the loop, and the real
+/// maximum after a safe point, which the loop may have left the call to.
+#[inline(always)]
+pub(super) fn push_call(
+    vm: &mut Vm,
+    limit: usize,
+    callee: ObjectId,
+    site: CallSite,
+) -> Option<CallFrame> {
+    if vm.frames.len() >= vm.top_frame()?.call_depth(limit) {
         return None;
     }
-    let (kind, payload, header_flags) = vm.heap.callee_words(callee);
-    if kind != ObjectKind::Closure || header_flags & FLAG_CTOR != 0 {
-        return None;
-    }
-    let closure = vm.heap.closures.get_raw(payload)?;
-    let chunk = closure.chunk?;
-    let entry = vm.chunks.get_mut(chunk)?;
-    let checked = entry.checked;
-    let body = entry.as_resident_mut()?;
-    let flags = body.flags.0;
-    const OTHER: u16 = ChunkFlags::GENERATOR | ChunkFlags::ASYNC | BOUND_CHUNK_FLAG;
-    if flags & OTHER != 0 || !(checked || ends_safely(body)) {
-        return None;
-    }
-    let new_base = caller_base + usize::from(a) + 1;
-    if flags & (ChunkFlags::STRICT | ChunkFlags::ARROW) == 0 {
-        let this = *vm.regs.get(new_base)?;
+    let target = find_plain(vm, callee)?;
+    let base = site.caller_base + usize::from(site.a) + 1;
+    if target.entry.has(Entry::CONVERTS_THIS) {
+        let this = vm.regs.get_mut(base)?;
         if this.is_nullish() {
-            vm.regs[new_base] = Value::from_object(vm.global_object?);
+            *this = Value::from_object(vm.global_object?);
         } else if !this.is_object() {
             return None;
         }
     }
-    let max_regs = usize::from(body.max_regs).max(1);
-    let first_free = new_base + 1 + usize::from(argc);
-    body.flags.0 |= ChunkFlags::HAS_RUN;
-    pin.enter(body, &closure.upvalues);
-    entry.checked = true;
-    entry.active_frames = entry.active_frames.saturating_add(1);
-    reserve_frame_regs(vm, new_base, max_regs, first_free);
-    pin.reload_regs(vm);
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = resume_pc;
+        caller.pc = site.resume_pc;
     }
-    let strict = flags & ChunkFlags::STRICT != 0;
-    vm.frames.push(CallFrame {
-        chunk,
-        closure: callee,
-        pc: 0,
-        reg_base: new_base as u32,
-        ret_dst: u16::from(a),
-        argc: u16::from(argc),
-        flags: if strict { FRAME_IS_STRICT } else { 0 },
-        cold_idx: u16::MAX,
-    });
-    vm.active_frames = vm.active_frames.saturating_add(1);
-    Some((chunk, new_base))
+    let place = Place {
+        ret_dst: u16::from(site.a),
+        ..Place::new(base, usize::from(site.argc))
+    };
+    Some(push(vm, &target, place))
 }
 
-/// Pushes a constructor frame with a fast prototype lookup and allocation.
-#[inline]
+/// Pushes a constructor frame with a fast prototype lookup and allocation. `false` leaves
+/// everything as it was, and otherwise the loop finds the frame on top.
+#[inline(never)]
 pub(crate) fn push_construct_fast(
     vm: &mut Vm,
-    pin: &mut Pin,
     callee: ObjectId,
-    caller_base: usize,
     a: u8,
     argc: u8,
     resume_pc: u32,
-) -> Option<(ChunkId, usize)> {
-    if pin.wide || vm.frames.len() >= MAX_CALL_DEPTH {
+) -> bool {
+    let site = CallSite {
+        caller_base: vm.top_reg_base(),
+        a,
+        argc,
+        instr_pc: 0,
+        resume_pc,
+    };
+    let limit = vm.heap.call_limit();
+    push_construct(vm, limit, callee, site).is_some()
+}
+
+/// Does for `new` what `push_call` does for a call.
+#[inline(always)]
+pub(super) fn push_construct(
+    vm: &mut Vm,
+    limit: usize,
+    callee: ObjectId,
+    site: CallSite,
+) -> Option<CallFrame> {
+    if vm.frames.len() >= vm.top_frame()?.call_depth(limit) {
         return None;
     }
-    let (kind, payload, header_flags) = vm.heap.callee_words(callee);
-    if kind != ObjectKind::Closure || header_flags & FLAG_NON_CONSTRUCTIBLE != 0 {
+    let (index, chunk, marks) = closure_parts(vm, callee)?;
+    if marks & FLAG_NON_CONSTRUCTIBLE != 0 {
         return None;
     }
-    const OTHER: u16 = ChunkFlags::ARROW
-        | ChunkFlags::GENERATOR
-        | ChunkFlags::ASYNC
-        | ChunkFlags::METHOD
-        | ChunkFlags::DERIVED_CTOR
-        | BOUND_CHUNK_FLAG;
-    let chunk = vm.heap.closures.get_raw(payload)?.chunk?;
-    let flags = vm.chunks.get(chunk)?.as_resident()?.flags.0;
-    // `closure_is_constructor` decides the same from the closure and its chunk. Both are
-    // already at hand here, and it would have to find them again.
-    let unmarked = flags & ChunkFlags::CONSTRUCTOR != 0 && header_flags & FLAG_CTOR == 0;
-    if flags & OTHER != 0 || unmarked {
-        return None;
+    let ways = if marks & FLAG_CTOR != 0 {
+        Entry::CONSTRUCTS | Entry::CONSTRUCTS_CLASS
+    } else {
+        Entry::CONSTRUCTS
+    };
+    let target = find(vm, callee, index, chunk, ways)?;
+    let proto = constructor_prototype(vm, callee)?.or(vm.intrinsics.object_proto);
+    let (this, sampled) = instance::create(vm, proto);
+    let base = site.window();
+    if let Some(register) = vm.regs.get_mut(base) {
+        *register = this;
     }
-    let proto = fast_prototype(vm, callee, vm.atom_prototype)?.or(vm.intrinsics.object_proto);
-    let closure = vm.heap.closures.get_raw(payload)?;
-    let entry = vm.chunks.get_mut(chunk)?;
-    let checked = entry.checked;
-    let body = entry.as_resident_mut()?;
-    if !(checked || ends_safely(body)) {
-        return None;
-    }
-    let new_base = caller_base + usize::from(a);
-    let max_regs = usize::from(body.max_regs).max(1);
-    let first_free = new_base + 1 + usize::from(argc);
-    body.flags.0 |= ChunkFlags::HAS_RUN;
-    pin.enter(body, &closure.upvalues);
-    entry.checked = true;
-    entry.active_frames = entry.active_frames.saturating_add(1);
-    reserve_frame_regs(vm, new_base, max_regs, first_free);
-    let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
-    instance_header.shape = ShapeId::EMPTY;
-    instance_header.proto = proto;
-    let class = instance::class_for(vm, proto);
-    let instance_id = vm.rooted_alloc_object(class, instance_header);
-    vm.regs[new_base] = Value::from_object(instance_id);
-    pin.reload_regs(vm);
-    pin.reload_cells(vm);
-    let cold_idx = vm.cold_frames.len() as u16;
-    let mut cold = CallFrameCold::new();
-    cold.new_target = Value::from_object(callee);
-    vm.cold_frames.push(cold);
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = resume_pc;
+        caller.pc = site.resume_pc;
     }
-    let mut frame_flags = FRAME_IS_CONSTRUCT | FRAME_HAS_COLD;
-    if flags & ChunkFlags::STRICT != 0 {
-        frame_flags |= FRAME_IS_STRICT;
+    let place = Place {
+        ret_dst: u16::from(site.a),
+        flags: FRAME_IS_CONSTRUCT | sampled,
+        ..Place::new(base, usize::from(site.argc))
+    };
+    Some(push(vm, &target, place))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::eval_fresh;
+
+    fn check(cases: &[(&str, &str)]) {
+        for (source, expected) in cases {
+            let actual = eval_fresh(source).unwrap_or_else(|error| error.to_string());
+            assert_eq!(actual, *expected, "{source}");
+        }
     }
-    vm.frames.push(CallFrame {
-        chunk,
-        closure: callee,
-        pc: 0,
-        reg_base: new_base as u32,
-        ret_dst: u16::from(a),
-        argc: u16::from(argc),
-        flags: frame_flags,
-        cold_idx,
-    });
-    vm.active_frames = vm.active_frames.saturating_add(1);
-    Some((chunk, new_base))
+
+    #[test]
+    fn a_call_without_a_receiver_passes_undefined() {
+        check(&[(
+            "const strict = function () { 'use strict'; return String(this) };
+             function sloppy() { return this === globalThis }
+             function* gen() { 'use strict'; yield String(this) }
+             const bound = strict.bind('b');
+             const proxy = new Proxy(strict, { apply: (f, self) => 'proxy' + self });
+             const names = [];
+             for (const f of [class {}, 5, undefined]) try { f() } catch (e) { names.push(e.name) }
+             const seen = [];
+             for (let i = 0; i < 3; i++) seen.push([strict(), strict(strict(1, 2), 3), sloppy(), gen().next().value, bound(), proxy()].join());
+             seen[2] + names.join('+')",
+            "undefined,undefined,true,undefined,b,proxyundefinedTypeError+TypeError+TypeError",
+        )]);
+    }
+
+    #[test]
+    fn a_primitive_receiver_is_wrapped_for_sloppy_functions_only() {
+        check(&[(
+            "Object.defineProperty(String.prototype, 'sloppy', { value() { return typeof this } });
+             Object.defineProperty(String.prototype, 'strict', { value() { 'use strict'; return typeof this } });
+             let r; for (let i = 0; i < 3; i++) r = ['a'.sloppy(), 'a'.strict()].join(); r",
+            "object,string",
+        )]);
+    }
+
+    /// What `new` reads from a function is remembered for all functions with the same
+    /// properties, which says nothing about the value of `prototype`.
+    #[test]
+    fn instances_follow_the_current_prototype() {
+        check(&[(
+            "function A() {} function B() {} const make = (F) => new F;
+             for (let i = 0; i < 3; i++) { make(A); make(B) }
+             const own = [make(A) instanceof A, make(B) instanceof B, make(A) instanceof B];
+             const old = make(A); A.prototype = { tag: 1 }; B.prototype = 5;
+             const plain = Object.getPrototypeOf(make(B)) === Object.prototype;
+             class C { constructor() { this.c = 1 } } const arrow = () => 0; let error;
+             for (const f of [arrow, arrow, Math.max, { m() {} }.m]) try { make(f); error = 'none' } catch (e) { error = e.name }
+             [...own, make(A).tag, old.tag, plain, make(C).c, make(C) instanceof C, error].map(String).join()",
+            "true,true,false,1,undefined,true,1,true,TypeError",
+        )]);
+    }
+
+    /// Wrapping a receiver and creating an instance both allocate. The arguments must be
+    /// somewhere the collector looks at that time, although they are about to move.
+    #[test]
+    fn functions_with_many_locals_keep_their_arguments_alive() {
+        let list: Vec<String> = (0..300).map(|n| format!("v{n} = {n}")).collect();
+        let source = format!(
+            "String.prototype.both = function (a, b) {{ return typeof this + this + a.v + b.v }};
+             function P(a, b) {{ this.sum = a.v + b.v }}
+             function wide() {{ let {}; const text = 'x'.both({{ v: 1 }}, {{ v: 2 }});
+                 return text + new P({{ v: 3 }}, {{ v: 4 }}).sum + new P(...[{{ v: v298 }}, {{ v: 1 }}]).sum + v299 }}
+             let r; for (let i = 0; i < 3; i++) r = wide(); r",
+            list.join(", ")
+        );
+        check(&[(&source, "objectx127299299")]);
+    }
+
+    #[test]
+    fn functions_with_many_locals_can_call_and_be_called() {
+        let names: Vec<String> = (0..300).map(|n| format!("v{n}")).collect();
+        let list = names.join(",");
+        let source = format!(
+            "function id(a, b) {{ let c; return [a, b, c].map(String).join('') }}
+             function wide(x) {{ let {list}; {} = x; const r = id(x); return r + id(1, v299) + v299 + String(v7) }}
+             let r; for (let i = 0; i < 3; i++) r = wide(i); r",
+            names[299]
+        );
+        check(&[(&source, "2undefinedundefined12undefined2undefined")]);
+    }
 }

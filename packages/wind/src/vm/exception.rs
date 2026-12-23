@@ -125,7 +125,7 @@ fn completion_value(vm: &mut Vm, completion: &PendingCompletion) -> Value {
     }
 }
 
-fn ensure_cold_frame(vm: &mut Vm, frame_index: usize) -> u16 {
+pub(super) fn ensure_cold_frame(vm: &mut Vm, frame_index: usize) -> u16 {
     let frame = vm.frames[frame_index];
     if frame.has_cold() {
         return frame.cold_idx;
@@ -174,11 +174,7 @@ pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, mut error: JsError) 
     if error.span.is_none() {
         error.span = vm.frames.last().and_then(|frame| {
             let chunk = vm.chunks.get(frame.chunk)?;
-            chunk
-                .as_resident()?
-                .spans
-                .get(instruction_pc as usize)
-                .copied()
+            chunk.as_resident()?.spans.get(instruction_pc as usize)
         });
     }
     super::call::store_pc(vm, instruction_pc + 1);
@@ -210,6 +206,31 @@ pub(crate) fn raise_throw(vm: &mut Vm, instruction_pc: u32, value: Value) -> OpR
     vm.pending_error = None;
     vm.pending_throw = Some(value);
     propagate(vm, instruction_pc)
+}
+
+/// Throws `value` to a `catch` in the running function. That needs no record of the exception,
+/// which only matters while it passes other frames. Returns `false` for everything else.
+#[inline(never)]
+pub(crate) fn throw_to_own_catch(vm: &mut Vm, instruction_pc: u32, value: Value) -> bool {
+    // A `finally` block ends by throwing `undefined`, to go on with what it interrupted.
+    if value.is_undefined() {
+        return false;
+    }
+    let Some(index) = vm.frames.len().checked_sub(1) else {
+        return false;
+    };
+    let chunk = vm.chunks.get(vm.frames[index].chunk);
+    let handler = chunk
+        .and_then(|chunk| chunk.as_resident())
+        .and_then(|body| find_handler(body, instruction_pc))
+        .filter(|handler| !handler.is_finally);
+    let Some(handler) = handler else {
+        return false;
+    };
+    vm.clear_pending();
+    bind_catch(vm, index, handler.catch_reg, value);
+    vm.frames[index].pc = handler.handler_pc;
+    true
 }
 
 /// Unwinds pending exception state to the nearest handler or invoke boundary.
@@ -401,6 +422,48 @@ mod tests {
     use crate::eval_fresh;
     use crate::host::{HostHandle, HostHooks};
     use crate::value::Value;
+
+    #[test]
+    fn a_function_can_catch_what_it_throws() {
+        let source = "const log = [];
+            function f(v) { try { throw v } catch (e) { log.push(e === v) } }
+            for (const v of [1, null, undefined, 'a', {}, NaN]) f(v);
+            function nested(v) {
+                try { try { throw v } finally { log.push('f') } } catch (e) { log.push(e) }
+                try { try { throw v } catch (e) { throw e + 1 } } catch (e) { log.push(e) }
+                try { for (const x of [v]) { throw x } } catch (e) { log.push(e) }
+                try { try { throw 1 } finally { throw 2 } } catch (e) { log.push(e) }
+            }
+            nested(5);
+            const outer = () => { throw 'out' };
+            try { outer() } catch (e) { log.push(e) }
+            const got = []; for (let i = 0; i < 3; i++) { try { throw i } catch (e) { got.push(() => e) } }
+            log.push(got.map((g) => g()).join('-')); log.join()";
+        assert_eq!(
+            eval_fresh(source).expect("eval"),
+            "true,true,true,true,true,false,f,5,6,5,2,out,0-1-2"
+        );
+    }
+
+    /// The instruction for those errors is the one that throws a value.
+    #[test]
+    fn a_function_can_catch_the_errors_of_its_own_code() {
+        let source = "const log = [];
+            const note = (e) => log.push(e instanceof Error ? e.name : typeof e);
+            function f(v) {
+                const c = 5;
+                try { c = 6 } catch (e) { note(e) }
+                try { var { a } = v } catch (e) { note(e) }
+                try { early; let early = 1 } catch (e) { note(e) }
+                try { for (const x of 7) ; } catch (e) { note(e) }
+            }
+            f(null); f(undefined); log.join()";
+        let errors = "TypeError,TypeError,ReferenceError,TypeError";
+        assert_eq!(
+            eval_fresh(source).expect("eval"),
+            format!("{errors},{errors}")
+        );
+    }
 
     struct HostErrorHost;
 

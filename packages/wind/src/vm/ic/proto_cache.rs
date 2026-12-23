@@ -6,17 +6,20 @@
 //! shape. All sites share this table, keyed by prototype and name, instead of growing their own.
 
 use crate::atom::Atom;
+use crate::builtins::number_ops::{INT_DIGITS, int_digits};
 use crate::compiler::bytecode::IcKind;
 use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::shape::PropSlot;
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::call_cold::private_raw_atom;
+use crate::vm::call_cold::is_private_atom;
 use crate::vm::property::{Entry as OwnEntry, own_private, read_own_slot};
 use crate::vm::property_cold::{atom_index, closure_has_prototype};
 use crate::vm::Vm;
 use crate::vm::upvalue::creates_on_first_use;
 
-const INDEX_BITS: u32 = 10;
+use super::answer;
+
+const INDEX_BITS: u32 = 12;
 const ENTRIES: usize = 1 << INDEX_BITS;
 const ACCESSORS: usize = ENTRIES / 4;
 const INDEX_CHAINS: usize = 4;
@@ -171,21 +174,62 @@ pub(crate) fn inherits_no_index(vm: &mut Vm, start: Option<ObjectId>) -> bool {
     let Some(start) = start else {
         return true;
     };
-    // Built-ins write elements without bumping an epoch, so those are looked at every time.
-    // Names that are indices always go through a definition, which does bump it.
+    !stores_indices(vm, start) && names_no_index(vm, start)
+}
+
+/// The same for one index. This has an answer also right after a collection or a change of any
+/// prototype, when reading all names again is not worth it yet, so appending never has to wait.
+pub(crate) fn inherits_no_index_at(vm: &mut Vm, start: Option<ObjectId>, index: u32) -> bool {
+    let Some(start) = start else {
+        return true;
+    };
+    !stores_indices(vm, start) && (names_no_index(vm, start) || !names_index(vm, start, index))
+}
+
+/// Built-ins write elements without bumping an epoch, so those are looked at every time.
+/// Names that are indices always go through a definition, which does bump it.
+#[inline]
+fn stores_indices(vm: &Vm, start: ObjectId) -> bool {
     let mut current = Some(start);
     while let Some(id) = current {
         let header = vm.heap.header(id);
-        let own = matches!(header.kind, ObjectKind::Arguments | ObjectKind::TypedArray)
-            || header
-                .elements
-                .is_some_and(|elements| vm.heap.elements.len(elements) > 0);
+        let own = matches!(
+            header.kind,
+            ObjectKind::Arguments | ObjectKind::TypedArray | ObjectKind::BoxedString
+        ) || header
+            .elements
+            .is_some_and(|elements| vm.heap.elements.len(elements) > 0);
         if own || computes_properties(header) {
-            return false;
+            return true;
         }
         current = header.proto;
     }
-    names_no_index(vm, start)
+    false
+}
+
+#[inline(never)]
+fn names_index(vm: &Vm, start: ObjectId, index: u32) -> bool {
+    let Ok(number) = i32::try_from(index) else {
+        return true;
+    };
+    let mut buffer = [0; INT_DIGITS];
+    let digits = int_digits(number, 10, &mut buffer);
+    let Ok(text) = core::str::from_utf8(digits) else {
+        return true;
+    };
+    // No object has a name that was never stored, and that is true of nearly every index.
+    // Storing it here would keep one more name for each length that an array ever had.
+    let Some(atom) = vm.atoms.find(text) else {
+        return false;
+    };
+    let mut current = Some(start);
+    while let Some(id) = current {
+        if own_private(vm, id, atom).is_some() {
+            return true;
+        }
+        current = vm.heap.proto_of(id);
+    }
+    false
 }
 
 fn names_no_index(vm: &mut Vm, start: ObjectId) -> bool {
@@ -268,18 +312,22 @@ pub(crate) fn place(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot>
     }
     let subject = subject(shape.0, atom);
     let index = index_of(shape.0, atom);
-    let known = vm.proto_cache.places[index];
-    if known.subject == subject {
-        return known.slot;
+    for way in [index, index ^ 1] {
+        let known = vm.proto_cache.places[way];
+        if known.subject == subject {
+            return known.slot;
+        }
     }
     let slot = vm.heap.shapes.lookup(shape, atom);
-    vm.proto_cache.places[index] = Place { subject, slot };
+    let places = &mut vm.proto_cache.places;
+    places[index ^ 1] = places[index];
+    places[index] = Place { subject, slot };
     slot
 }
 
 #[inline(never)]
 fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> bool {
-    if private_raw_atom(atom).is_some() {
+    if is_private_atom(atom) {
         return false;
     }
     let is_length = match vm.atoms.resolve(atom) {
@@ -300,7 +348,7 @@ fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> boo
         if computes_properties(header) || vm.global_object == Some(id) {
             return false;
         }
-        if creates_on_first_use(header, atom) {
+        if creates_on_first_use(vm, header, atom) {
             return false;
         }
         if is_length && header.kind != ObjectKind::Ordinary {
@@ -368,15 +416,25 @@ fn insert<T: Copy, const N: usize>(
 }
 
 /// Callers must already know that the receiver has no such property of its own, because the
-/// table only covers the chain from `start` upwards.
+/// table only covers the chain from `start` upwards. Returns `EMPTY` when it has no answer.
 #[inline(never)]
-pub(crate) fn inherited(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Value> {
-    if let Some(value) = probe(vm, &vm.proto_cache.entries, start, atom) {
-        return Some(value);
+pub(crate) fn inherited(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
+    probe_or_search(vm, start, atom)
+}
+
+#[inline(always)]
+fn probe_or_search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
+    match probe(vm, &vm.proto_cache.entries, start, atom) {
+        Some(value) => value,
+        None => search_value(vm, start, atom),
     }
-    match search(vm, start, atom)? {
-        Found::Data(value) => Some(value),
-        Found::Accessor(_) => None,
+}
+
+#[inline(never)]
+fn search_value(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
+    match search(vm, start, atom) {
+        Some(Found::Data(value)) => value,
+        _ => Value::EMPTY,
     }
 }
 
@@ -429,7 +487,7 @@ fn resolve(vm: &Vm, start: ObjectId, atom: Atom) -> Option<(Option<ObjectId>, Fo
 
 /// Writes to a marked object leave the fast path and bump its epoch, which is what makes the
 /// stored value safe. An unmarked object anywhere on the chain could change unnoticed.
-fn watch(vm: &mut Vm, start: ObjectId, owner: Option<ObjectId>) {
+pub(crate) fn watch(vm: &mut Vm, start: ObjectId, owner: Option<ObjectId>) {
     let mut current = Some(start);
     while let Some(id) = current {
         let mut header = vm.heap.header(id);
@@ -448,7 +506,7 @@ fn watch(vm: &mut Vm, start: ObjectId, owner: Option<ObjectId>) {
 /// Arrays, strings and typed arrays take these names from their elements, and share shapes
 /// with objects that inherit them. Private names resolve by brand, not by inheritance.
 pub(crate) fn answered_by_kind(vm: &Vm, atom: Atom) -> bool {
-    private_raw_atom(atom).is_some()
+    is_private_atom(atom)
         || vm.atoms.resolve(atom).is_some_and(|name| {
             matches!(name, "length" | "NaN" | "Infinity")
                 || name.starts_with(|first: char| first == '-' || first.is_ascii_digit())
@@ -485,7 +543,7 @@ fn own_property_again(vm: &mut Vm, id: ObjectId, header: ObjHeader, atom: Atom) 
 
 fn judge(vm: &Vm, header: ObjHeader, atom: Atom, own: Option<OwnEntry>) -> Own {
     let Some((flags, value, setter)) = own else {
-        return if creates_on_first_use(header, atom) {
+        return if creates_on_first_use(vm, header, atom) {
             Own::Other
         } else {
             Own::Missing
@@ -507,18 +565,37 @@ fn judge(vm: &Vm, header: ObjHeader, atom: Atom, own: Option<OwnEntry>) -> Own {
     })
 }
 
-/// Dictionaries all have the same shape, and a full site has no room for another one. In both
-/// cases the shape decides nothing, so the receiver itself is searched before its prototypes.
 #[inline(never)]
 pub(crate) fn lookup(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Value> {
+    answer(find_by_name(vm, id, atom))
+}
+
+/// Dictionaries all have the same shape, and a full site has no room for another one. In both
+/// cases the shape decides nothing, so the receiver itself is searched before its prototypes.
+#[inline(always)]
+pub(super) fn find_by_name(vm: &mut Vm, id: ObjectId, atom: Atom) -> Value {
     let header = vm.heap.header(id);
     if computes_properties(header) {
-        return None;
+        return Value::EMPTY;
     }
-    match own_property_again(vm, id, header, atom) {
-        Own::Found(Found::Data(value)) => Some(value),
-        Own::Found(Found::Accessor(_)) | Own::Other => None,
-        Own::Missing => inherited(vm, header.proto?, atom),
+    // Only functions have a say in what their own `prototype` is. For all other names the place
+    // of the property is the whole answer, and that is what most sites get here for.
+    let missing = if header.shape.is_dynamic() && atom != vm.atom_prototype {
+        match place(vm, header.shape, atom) {
+            Some(slot) if slot.flags.is_accessor() => return Value::EMPTY,
+            Some(slot) => return read_own_slot(vm, id, header, slot.offset),
+            None => !creates_on_first_use(vm, header, atom),
+        }
+    } else {
+        match own_property(vm, id, header, atom) {
+            Own::Found(Found::Data(value)) => return value,
+            Own::Found(Found::Accessor(_)) | Own::Other => false,
+            Own::Missing => true,
+        }
+    };
+    match header.proto {
+        Some(start) if missing => probe_or_search(vm, start, atom),
+        _ => Value::EMPTY,
     }
 }
 
@@ -540,10 +617,21 @@ pub(crate) fn find(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Found> {
 /// already rules out an own property, except where all shapes look alike to the site.
 pub(crate) fn accessor(vm: &mut Vm, id: ObjectId, atom: Atom, any_shape: bool) -> Option<Accessor> {
     let header = vm.heap.header(id);
-    if computes_properties(header) || creates_on_first_use(header, atom) {
+    if computes_properties(header) || creates_on_first_use(vm, header, atom) {
         return None;
     }
-    if any_shape || header.shape == ShapeId::DICT {
+    // An object with an accessor of its own is a dictionary. Its entry is all there is to know, and
+    // the general search takes longer than most getters. A function can hide its `prototype`.
+    if header.shape == ShapeId::DICT && atom != vm.atom_prototype {
+        let dict = vm.heap.dicts.get_raw(header.aux);
+        if let Some(entry) = dict.and_then(|dict| dict.get(atom)) {
+            let calls = entry.flags.is_accessor() && !entry.value.is_empty();
+            return calls.then_some(Accessor {
+                getter: entry.value,
+                setter: entry.setter,
+            });
+        }
+    } else if any_shape || header.shape == ShapeId::DICT {
         match own_property_again(vm, id, header, atom) {
             Own::Found(Found::Accessor(accessor)) => return Some(accessor),
             Own::Found(Found::Data(_)) | Own::Other => return None,
@@ -563,16 +651,16 @@ pub(crate) fn accessor(vm: &mut Vm, id: ObjectId, atom: Atom, any_shape: bool) -
     }
 }
 
-/// A site only remembers a slot in the cell of the first prototype. Anywhere else the shared
-/// table is faster than following the pointers there, and `NO_HOLDER` sends the site to it.
+/// A site only remembers a slot of the first prototype. Further up the shared table is faster
+/// than checking every shape on the way there, and `NO_HOLDER` sends the site to it.
 pub(crate) fn describe(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<(IcKind, ShapeId, u16)> {
     let header = vm.heap.header(start);
     if header.shape.is_dynamic()
         && atom != vm.atom_prototype
         && !answered_by_kind(vm, atom)
+        && vm.global_object != Some(start)
         && let Some(slot) = vm.heap.shapes.lookup(header.shape, atom)
         && !slot.flags.is_accessor()
-        && slot.offset < u16::from(header.inline_cap)
     {
         return Some((IcKind::ProtoConst, header.shape, slot.offset));
     }
@@ -583,8 +671,8 @@ pub(crate) fn describe(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<(IcKi
     Some((kind, NO_HOLDER, 0))
 }
 
-/// While the first prototype keeps the shape the site saw, the slot holds the current value,
-/// so this needs neither an epoch nor a mark that would slow writes to the prototype.
+/// The main loop does this itself for a site that has met one shape. It contains the code for
+/// sites with several shapes twice, and this would make both copies too large.
 #[inline(never)]
 pub(crate) fn from_prototype(
     vm: &mut Vm,
@@ -592,12 +680,10 @@ pub(crate) fn from_prototype(
     atom: Atom,
     holder: ShapeId,
     offset: u32,
-) -> Option<Value> {
-    if holder != NO_HOLDER
-        && vm.heap.shape_of(start) == holder
-        && let Some(value) = vm.heap.get_inline(start, offset as u8)
-    {
-        return Some(value);
+) -> Value {
+    let header = vm.heap.header(start);
+    if header.shape == holder {
+        return read_own_slot(vm, start, header, offset as u16);
     }
-    probe(vm, &vm.proto_cache.entries, start, atom).or_else(|| inherited(vm, start, atom))
+    probe_or_search(vm, start, atom)
 }

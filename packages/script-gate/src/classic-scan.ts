@@ -26,6 +26,36 @@ export interface TopLevelDeclScan {
 }
 
 type TopLevelKeyword = "var" | "let" | "const" | "function" | "class";
+type Quote = '"' | "'" | "`";
+
+// A page can bring megabytes of script. These jump over text in one native step where the scan
+// has nothing to look at.
+const WORD_RUN = /[\w$]+/y;
+const NESTED_RUN = /[^"'`/{}()[\]]+/y;
+const INITIALIZER_RUN = /[^"'`/{}()[\],;\n]+/y;
+const STRING_RUNS: Record<Quote, RegExp> = {
+  '"': /[^"\\]+/y,
+  "'": /[^'\\]+/y,
+  "`": /[^`\\]+/y,
+};
+const LINE_BREAK = /[\n\r\u2028\u2029]/;
+
+/** The index after the text that `run` matches at `start`, or `start` without a match. */
+function runEnd(run: RegExp, source: string, start: number): number {
+  run.lastIndex = start;
+  return run.test(source) ? run.lastIndex : start;
+}
+
+/** The index after the string that opened before `start`, or the end of an unclosed one. */
+function stringEnd(source: string, start: number, quote: Quote): number {
+  let position = start;
+  while (position < source.length) {
+    position = runEnd(STRING_RUNS[quote], source, position);
+    if (source[position] === quote) return position + 1;
+    if (source[position] === "\\") position += 2;
+  }
+  return position;
+}
 
 // This bounded scan recognizes common top-level declarations; it is not a JavaScript parser.
 export function extractTopLevelDecls(source: string): TopLevelDeclScan {
@@ -48,9 +78,6 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
   let parenDepth = 0;
   let bracketDepth = 0;
   let unreliable = false;
-  let stringDelimiter: "" | '"' | "'" | "`" = "";
-  let inLineComment = false;
-  let inBlockComment = false;
   const identifierPattern = /[a-zA-Z_$][\w$]*/y;
   const ASCII_LOWERCASE_START_CHAR_CODE = 0x61;
   const ASCII_LOWERCASE_END_CHAR_CODE = 0x7a;
@@ -209,21 +236,13 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
     let initializerBraceDepth = 0;
     let initializerParenDepth = 0;
     let initializerBracketDepth = 0;
-    let initializerStringDelimiter: "" | '"' | "'" | "`" = "";
     while (position < sourceLength) {
+      const nested = initializerBraceDepth + initializerParenDepth + initializerBracketDepth > 0;
+      position = runEnd(nested ? NESTED_RUN : INITIALIZER_RUN, source, position);
       const character = source[position];
-      if (initializerStringDelimiter) {
-        if (character === "\\") {
-          position += 2;
-          continue;
-        }
-        if (character === initializerStringDelimiter) initializerStringDelimiter = "";
-        position++;
-        continue;
-      }
+      if (character === undefined) break;
       if (character === '"' || character === "'" || character === "`") {
-        initializerStringDelimiter = character;
-        position++;
+        position = stringEnd(source, position + 1, character);
         continue;
       }
       if (character === "/" && source[position + 1] === "/") {
@@ -330,21 +349,11 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
     let parenDepth = 0;
     let bracketDepth = 0;
     let braceDepth = 0;
-    let delimiter: "" | '"' | "'" | "`" = "";
     while (position < sourceLength) {
+      position = runEnd(NESTED_RUN, source, position);
       const character = source[position];
-      if (delimiter) {
-        if (character === "\\") {
-          position += 2;
-          continue;
-        }
-        if (character === delimiter) delimiter = "";
-        position++;
-        continue;
-      }
       if (character === '"' || character === "'" || character === "`") {
-        delimiter = character;
-        position++;
+        position = stringEnd(source, position + 1, character);
         continue;
       }
       if (character === "/" && source[position + 1] === "/") {
@@ -483,41 +492,11 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
   }
 
   while (sourceOffset < sourceLength) {
+    // The bracket that closes a nested part is the previous token for what follows it.
+    if (!isAtTopLevel()) sourceOffset = runEnd(NESTED_RUN, source, sourceOffset);
     const currentChar = source[sourceOffset];
-    if (
-      currentChar === "\n" ||
-      currentChar === "\r" ||
-      currentChar === "\u2028" ||
-      currentChar === "\u2029"
-    ) {
-      if (!stringDelimiter) lineBreakAfterPreviousToken = true;
-    }
-    if (inLineComment) {
-      if (currentChar === "\n") inLineComment = false;
-      sourceOffset++;
-      continue;
-    }
-    if (inBlockComment) {
-      if (currentChar === "*" && source[sourceOffset + 1] === "/") {
-        inBlockComment = false;
-        sourceOffset += 2;
-        continue;
-      }
-      sourceOffset++;
-      continue;
-    }
-    if (stringDelimiter) {
-      if (currentChar === "\\") {
-        sourceOffset += 2;
-        continue;
-      }
-      if (currentChar === stringDelimiter) {
-        stringDelimiter = "";
-        noteToken("value", "");
-      }
-      sourceOffset++;
-      continue;
-    }
+    if (currentChar === undefined) break;
+    if (LINE_BREAK.test(currentChar)) lineBreakAfterPreviousToken = true;
     if (
       currentChar === " " ||
       currentChar === "\t" ||
@@ -528,18 +507,22 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
       continue;
     }
     if (currentChar === '"' || currentChar === "'" || currentChar === "`") {
-      stringDelimiter = currentChar;
-      sourceOffset++;
+      sourceOffset = stringEnd(source, sourceOffset + 1, currentChar);
+      noteToken("value", "");
       continue;
     }
     if (currentChar === "/" && source[sourceOffset + 1] === "/") {
-      inLineComment = true;
-      sourceOffset += 2;
+      const newlineIndex = source.indexOf("\n", sourceOffset);
+      sourceOffset = newlineIndex < 0 ? sourceLength : newlineIndex;
       continue;
     }
     if (currentChar === "/" && source[sourceOffset + 1] === "*") {
-      inBlockComment = true;
-      sourceOffset += 2;
+      const commentEnd = source.indexOf("*/", sourceOffset + 2);
+      if (commentEnd < 0) break;
+      if (LINE_BREAK.test(source.slice(sourceOffset, commentEnd))) {
+        lineBreakAfterPreviousToken = true;
+      }
+      sourceOffset = commentEnd + 2;
       continue;
     }
     if (currentChar === "/") {
@@ -605,16 +588,17 @@ export function extractTopLevelDecls(source: string): TopLevelDeclScan {
         }
       }
     }
-    if (isAtomStart(sourceOffset) && /[\w$]/.test(currentChar ?? "")) {
-      // A whole word or number at once, so a keyword inside an identifier is never seen.
-      let wordEnd = sourceOffset + 1;
-      while (wordEnd < sourceLength && /[\w$]/.test(source.charAt(wordEnd))) wordEnd++;
+    // A whole word or number at once, so a keyword inside an identifier is never seen.
+    const wordEnd = isAtomStart(sourceOffset)
+      ? runEnd(WORD_RUN, source, sourceOffset)
+      : sourceOffset;
+    if (wordEnd > sourceOffset) {
       const word = source.slice(sourceOffset, wordEnd);
       noteToken(/^\d/.test(word) ? "value" : "word", word);
       sourceOffset = wordEnd;
       continue;
     }
-    noteToken("punct", currentChar ?? "");
+    noteToken("punct", currentChar);
     sourceOffset++;
   }
   return {

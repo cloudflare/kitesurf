@@ -115,6 +115,13 @@ fn convert_f64_to_values(data: &[f64]) -> Vec<Value> {
 }
 
 impl super::arena::BufferBytes for ElementsKind {
+    fn entries(&self) -> usize {
+        match self {
+            Self::PackedValues(data) => data.len(),
+            _ => 0,
+        }
+    }
+
     #[inline(always)]
     fn buffer_bytes(&self) -> usize {
         match self {
@@ -368,29 +375,12 @@ impl ElementsKind {
             Self::Sparse(_) => false,
         }
     }
-
-    /// Calls `visit` for every GC-managed value stored in this elements kind.
-    pub(crate) fn for_each_value(&self, visit: &mut dyn FnMut(Value)) {
-        match self {
-            Self::PackedValues(values) => {
-                for &value in values {
-                    visit(value);
-                }
-            }
-            Self::Sparse(map) => {
-                for &value in map.values() {
-                    visit(value);
-                }
-            }
-            Self::Empty | Self::PackedI32(_) | Self::PackedF64(_) => {}
-        }
-    }
 }
 
 /// Arena of elements buffers indexed by one-based `ElementsId`.
 #[derive(Clone, Debug, Default)]
 pub struct ElementsArena {
-    slots: Arena<ElementsKind>,
+    pub(super) slots: Arena<ElementsKind>,
 }
 
 impl ElementsArena {
@@ -417,6 +407,39 @@ impl ElementsArena {
         self.slots.get_raw_mut(id.raw())
     }
 
+    /// As `get_mut`, for a change that stores nothing but the element at `index`, which may be
+    /// the one behind the last.
+    #[inline(always)]
+    pub(crate) fn get_mut_at(
+        &mut self,
+        id: ElementsId,
+        index: u32,
+    ) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
+        self.slots.get_raw_mut_at(id.raw(), index as usize)
+    }
+
+    /// As `get_mut_same_bytes`, for a change that stores nothing but `value` at `index`. It can
+    /// also fill a hole, which `overwrite` leaves to its caller.
+    #[inline(always)]
+    pub(crate) fn get_mut_storing_at(
+        &mut self,
+        id: ElementsId,
+        index: u32,
+        value: Value,
+    ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
+        self.slots
+            .get_raw_mut_storing_at(id.raw(), index as usize, value)
+    }
+
+    /// As `get_mut_same_bytes`, for a change that only takes the last element away.
+    #[inline(always)]
+    pub(crate) fn get_mut_to_pop(
+        &mut self,
+        id: ElementsId,
+    ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
+        self.slots.get_raw_mut_storing(id.raw(), Value::UNDEFINED)
+    }
+
     /// Mutably borrows the elements buffer at `id` without changing its buffer bytes.
     #[inline(always)]
     pub fn get_mut_same_bytes(
@@ -424,6 +447,29 @@ impl ElementsArena {
         id: ElementsId,
     ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
         self.slots.get_raw_mut_same_bytes(id.raw())
+    }
+
+    /// Overwrites an element that exists if `value` fits the representation. Numeric arrays hold
+    /// nothing for the collector, so loops over them must not pay for telling it.
+    #[inline(always)]
+    pub(crate) fn overwrite(&mut self, id: ElementsId, index: u32, value: Value) -> Option<()> {
+        let position = index as usize;
+        match self.slots.slot_mut(id.raw())? {
+            ElementsKind::PackedF64(data) => *data.get_mut(position)? = value.as_f64()?,
+            ElementsKind::PackedI32(data) => *data.get_mut(position)? = value.as_i32()?,
+            ElementsKind::PackedValues(data) => {
+                let slot = data.get_mut(position)?;
+                if slot.is_empty() {
+                    return None;
+                }
+                *slot = value;
+                if value.is_gc_managed() {
+                    self.slots.note_write_at(id.raw(), position);
+                }
+            }
+            ElementsKind::Empty | ElementsKind::Sparse(_) => return None,
+        }
+        Some(())
     }
 
     /// Frees the elements buffer at `id`.
@@ -443,9 +489,16 @@ impl ElementsArena {
         self.slots.buffer_bytes()
     }
 
-    /// Returns `true` when the tracked total equals the sum over live buffers.
-    pub fn accounting_exact(&self) -> bool {
-        self.slots.accounting_exact()
+    /// Returns what the live elements buffers take, with their slots.
+    #[inline(always)]
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.slots.held_bytes()
+    }
+
+    /// Recomputes the buffer bytes by scanning live buffers. The accounting check compares
+    /// them with the tracked total.
+    pub fn recompute_bytes(&self) -> usize {
+        self.slots.recompute_bytes()
     }
 
     /// Reads an element from the buffer at `id`.
@@ -457,7 +510,7 @@ impl ElementsArena {
     /// Writes an element into the buffer at `id`.
     #[inline(always)]
     pub fn set_elem(&mut self, id: ElementsId, index: u32, value: Value) -> bool {
-        let Some(mut kind) = self.get_mut(id) else {
+        let Some(mut kind) = self.get_mut_at(id, index) else {
             return false;
         };
         kind.set(index, value);

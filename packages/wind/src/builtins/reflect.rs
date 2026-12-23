@@ -88,12 +88,8 @@ fn read_slot(vm: &Vm, id: ObjectId, header: ObjHeader, offset: u16) -> Value {
             .get_inline(id, offset as u8)
             .unwrap_or(Value::UNDEFINED);
     }
-    let overflow = offset - u16::from(header.inline_cap);
-    vm.heap
-        .overflows
-        .get_raw(header.aux)
-        .and_then(|values| values.get(overflow as usize).copied())
-        .unwrap_or(Value::UNDEFINED)
+    let index = u32::from(offset) - u32::from(header.inline_cap);
+    vm.heap.outside_value(id, index).unwrap_or(Value::UNDEFINED)
 }
 pub(crate) fn shape_props(vm: &Vm, mut cursor: ShapeId) -> Vec<(Atom, u16, PropertyFlags)> {
     let mut entries = Vec::new();
@@ -119,8 +115,8 @@ pub(crate) fn ensure_dict(vm: &mut Vm, id: ObjectId) -> R<u32> {
         let value = read_slot(vm, id, header, offset);
         dict.insert(atom, flags, value, Value::UNDEFINED);
     }
-    if header.aux != 0 && header.shape.is_dynamic() {
-        vm.heap.overflows.free_raw(header.aux);
+    if let Some(buffer) = vm.heap.overflow_of(&header) {
+        vm.heap.free_overflow(buffer);
     }
     let raw = vm.heap.alloc_dict(dict);
     let mut next = header;
@@ -284,6 +280,9 @@ pub(crate) fn object_has(
     atom: Atom,
 ) -> R<bool> {
     let id = object_id(target)?;
+    if let Some(found) = crate::vm::plain_object::read(vm, id, atom) {
+        return Ok(found.is_some());
+    }
     let mut current = Some(id);
     while let Some(obj) = current {
         if is_proxy(vm, obj) {
@@ -476,6 +475,14 @@ pub(crate) fn object_set(
     if receiver.as_object() == Some(id) {
         return set_property(vm, host, target, atom, value, false);
     }
+    // An index belongs with the elements, where a definition puts it.
+    // Everything else ends up where an assignment to the target would put it.
+    if proxy::defines_on(vm, receiver, id)
+        && atom_index(vm, atom).is_none()
+        && crate::vm::plain_object::assign(vm, id, atom, value)
+    {
+        return Ok(true);
+    }
     with_roots(vm, |vm| {
         vm.root_temp(target);
         vm.root_temp(value);
@@ -587,7 +594,7 @@ pub(crate) fn object_own_keys(
     let (dense_len, listed) = own_indices(vm, id, header, typed_count);
     let mut strings: Vec<Atom> = Vec::new();
     if header.kind == ObjectKind::Array {
-        strings.push(vm.atoms.intern("length"));
+        strings.push(crate::atom::Atom::LENGTH);
     }
     let mut symbols: Vec<Atom> = Vec::new();
     let mut aliases: Vec<(u32, Atom)> = Vec::new();
