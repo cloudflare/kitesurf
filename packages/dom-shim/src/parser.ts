@@ -363,6 +363,21 @@ class ParsedElement {
   set className(v) {
     this.setAttribute("class", String(v));
   }
+  get rel(): string | undefined {
+    if (this.namespaceURI !== HTML_NS) return undefined;
+    if (
+      this.localName !== "link" &&
+      this.localName !== "a" &&
+      this.localName !== "area" &&
+      this.localName !== "form"
+    ) {
+      return undefined;
+    }
+    return this.getAttribute("rel") || "";
+  }
+  set rel(v: string | undefined) {
+    this.setAttribute("rel", String(v ?? ""));
+  }
   get dataset(): Record<string, string | undefined> {
     const element = this;
     return new Proxy(Object.create(null), {
