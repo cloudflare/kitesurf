@@ -376,7 +376,7 @@ impl<'a> RecordView<'a> {
             self.style(block.parent)
                 .map_or(style.direction, |style| style.direction)
         };
-        let used = resolve_in(style, basis, None, dir);
+        let used = resolve_in(style, basis, None, dir, None);
         let margins = style.margin.map(|value| value.resolve(Some(basis)));
         let (left, right) = if style.width.is_auto() && margins[1].is_some() && margins[3].is_some()
         {
