@@ -274,6 +274,7 @@ interface PdfPageSetup {
   marginRight: number;
   marginBottom: number;
   marginLeft: number;
+  laterPages?: number[];
 }
 
 function readPdfPx(value: unknown, fallback: number): number {
@@ -288,6 +289,9 @@ function readPdfSetup(opts: RenderPdfOpts): PdfPageSetup {
     marginRight: readPdfPx(opts.marginRight, DEFAULT_PDF_MARGIN_CSS_PX),
     marginBottom: readPdfPx(opts.marginBottom, DEFAULT_PDF_MARGIN_CSS_PX),
     marginLeft: readPdfPx(opts.marginLeft, DEFAULT_PDF_MARGIN_CSS_PX),
+    ...(Array.isArray(opts.laterPages)
+      ? { laterPages: opts.laterPages.map((value) => readPdfPx(value, 0)) }
+      : {}),
   };
 }
 
@@ -848,6 +852,7 @@ export class PageRenderer extends WorkerEntrypoint<RendererEnv> implements PageR
         setup.marginRight,
         setup.marginBottom,
         setup.marginLeft,
+        setup.laterPages && Uint32Array.from(setup.laterPages),
       );
 
       const input = new PdfSceneReader(reader);
@@ -917,6 +922,7 @@ export class PageRenderer extends WorkerEntrypoint<RendererEnv> implements PageR
           marginRight: setup.marginRight,
           marginBottom: setup.marginBottom,
           marginLeft: setup.marginLeft,
+          ...(setup.laterPages ? { laterPages: setup.laterPages } : {}),
         }),
       );
     } catch (error) {

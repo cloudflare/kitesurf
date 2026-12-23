@@ -1043,6 +1043,9 @@ fn line_is_outside<S: PaintSink>(
     if !sink.bounds_outside(line_rect) {
         return false;
     }
+    if sink.omits_lines_outside() {
+        return true;
+    }
     let mut geometry = line_rect;
     for item in items {
         match item {

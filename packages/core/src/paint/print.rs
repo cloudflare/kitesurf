@@ -10,18 +10,17 @@ use wasm_bindgen::prelude::*;
 use wave_dom::Damage;
 
 use crate::paint::pdf::{
-    compute_page_bands, evict_recorded_page_layouts, max_printed_height, record_doc_pdf_page,
-    PdfPageBuffer,
+    evict_recorded_page_layouts, max_printed_height, plan_pages, record_doc_pdf_page, PageSize,
+    PageSizes, PdfPageBuffer, PlannedPage,
 };
 use crate::paint::scene_record::RecordingScene;
-use crate::paint::scene_replay::content_box;
+use crate::paint::scene_replay::{content_box, later_page_boxes};
 use crate::wave_doc::WaveDoc;
 use crate::{emulated_color_scheme, DomHandle, LayoutMode};
 
 #[wasm_bindgen]
 pub struct PdfSceneStream {
-    bands: Vec<(f64, f64)>,
-    content_width: u32,
+    pages: Vec<PlannedPage>,
     next: usize,
     entry_print: bool,
     scene: std::panic::AssertUnwindSafe<RecordingScene>,
@@ -31,19 +30,19 @@ pub struct PdfSceneStream {
 impl PdfSceneStream {
     #[wasm_bindgen(getter, js_name = "pageCount")]
     pub fn page_count(&self) -> usize {
-        self.bands.len()
+        self.pages.len()
     }
 
     #[wasm_bindgen(js_name = "nextPage")]
     pub fn next_page(&mut self, dom: &DomHandle) -> Result<Vec<u8>, JsError> {
-        let Some(&band) = self.bands.get(self.next) else {
+        let Some(planned) = self.pages.get(self.next) else {
             dom.release_inline_keep_extent();
             dom.restore_print_media(self.entry_print);
             return Ok(Vec::new());
         };
-        let page = record_stream_page(dom, self.content_width, band, &mut self.scene.0)?;
+        let page = record_stream_page(dom, planned, &mut self.scene.0)?;
         self.next += 1;
-        if self.next >= self.bands.len() {
+        if self.next >= self.pages.len() {
             dom.release_inline_keep_extent();
             dom.restore_print_media(self.entry_print);
         }
@@ -55,8 +54,7 @@ impl PdfSceneStream {
 #[inline(never)]
 fn record_stream_page(
     dom: &DomHandle,
-    content_width: u32,
-    band: (f64, f64),
+    page: &PlannedPage,
     scene: &mut RecordingScene,
 ) -> Result<Vec<u8>, JsError> {
     let mut doc = dom
@@ -76,8 +74,7 @@ fn record_stream_page(
     let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         record_doc_pdf_page(
             &mut doc,
-            content_width,
-            band,
+            page,
             &mut fonts,
             &mut images,
             &mut seen_images,
@@ -115,7 +112,10 @@ fn viewport_matches(doc: &WaveDoc, content_w: u32, content_h: u32) -> bool {
 
 #[wasm_bindgen]
 impl DomHandle {
+    /// `later_pages` has the boxes of the even and of the odd pages after the first one, if they
+    /// differ from it.
     #[wasm_bindgen(js_name = "startPdfSceneStream")]
+    #[allow(clippy::too_many_arguments)]
     pub fn start_pdf_scene_stream(
         &self,
         width: u32,
@@ -124,6 +124,7 @@ impl DomHandle {
         margin_right: u32,
         margin_bottom: u32,
         margin_left: u32,
+        later_pages: Option<Vec<u32>>,
     ) -> Option<PdfSceneStream> {
         if self.layout_mode.get() == LayoutMode::Off {
             return None;
@@ -136,13 +137,27 @@ impl DomHandle {
             margin_bottom,
             margin_left,
         );
+        let later = later_pages.as_deref().and_then(later_page_boxes);
+        let sizes = PageSizes {
+            first: PageSize {
+                width: content_width,
+                height: content_height,
+            },
+            later: later.map(|boxes| {
+                boxes.map(|[width, height, top, right, bottom, left]| {
+                    let (_, _, width, height) =
+                        content_box(width, height, top, right, bottom, left);
+                    PageSize { width, height }
+                })
+            }),
+        };
         // Set before the layout pass it protects: the settle below ends with an eviction scan.
         let (entry_print, viewport_changed) = {
             let mut doc = self.doc.try_borrow_mut().ok()?;
             let entry_print = doc.dom.is_print_media();
             doc.dom.set_media_type(true);
             doc.layout
-                .set_inline_keep_extent(Some((0.0, max_printed_height(content_height) as f32)));
+                .set_inline_keep_extent(Some((0.0, max_printed_height(sizes.tallest()) as f32)));
             doc.layout.set_inline_eviction_enabled(false);
             let viewport_changed = !viewport_matches(&doc, content_width, content_height);
             if viewport_changed {
@@ -160,11 +175,10 @@ impl DomHandle {
         }
         self.resolve_until_images_settle();
         let mut doc = self.doc.try_borrow_mut().ok()?;
-        let bands = compute_page_bands(&mut doc, content_height);
+        let pages = plan_pages(&mut doc, &sizes);
         drop(doc);
         Some(PdfSceneStream {
-            bands,
-            content_width,
+            pages,
             next: 0,
             entry_print,
             scene: std::panic::AssertUnwindSafe(RecordingScene::for_pdf()),
@@ -299,6 +313,7 @@ impl DomHandle {
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
             let mut auto_changed = doc.layout.set_inline_keep_extent(None);
             auto_changed |= doc.layout.set_inline_eviction_enabled(true);
+            auto_changed |= doc.layout.set_page_width(None);
             if auto_changed {
                 doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
             }
@@ -382,13 +397,10 @@ impl DomHandle {
 }
 
 impl DomHandle {
+    /// The box of the first page. If `@page` rules with pseudo-classes exist, `laterPages` has
+    /// those of the even and of the odd pages after it.
     fn compute_page_box(&self) -> Result<String, String> {
-        use ::style::properties::PropertyDeclaration;
-        use ::style::stylesheets::Origin;
-        use ::style::values::generics::length::GenericMargin;
-        use ::style::values::generics::page::{GenericPageSize, PageOrientation, PageSizeOrientation};
-        use ::style::values::specified::length::{Length, LengthPercentage, NoCalcLength};
-        use ::style::values::specified::page::PaperSize;
+        use ::style::stylesheets::PagePseudoClassFlags as Flags;
 
         // @page descriptors live in the CascadeData, which only a resolve rebuilds, so a <style>
         // edit or media change since the last one is not visible until layout is flushed.
@@ -397,6 +409,40 @@ impl DomHandle {
             .doc
             .try_borrow()
             .map_err(|_| String::from("doc locked"))?;
+        let dom = &doc.dom;
+        let html = dom
+            .children(dom.root())
+            .into_iter()
+            .find(|&node| dom.element(node).is_some());
+        let is_ltr = html
+            .and_then(|html| dom.with_computed_style(html, |s| s.writing_mode.is_bidi_ltr()))
+            .unwrap_or(true);
+        let (odd, even) = if is_ltr {
+            (Flags::RIGHT, Flags::LEFT)
+        } else {
+            (Flags::LEFT, Flags::RIGHT)
+        };
+        let (mut json, has_selectors) = Self::page_box_of(&doc, Flags::FIRST | odd);
+        if has_selectors {
+            let (even, _) = Self::page_box_of(&doc, even);
+            let (odd, _) = Self::page_box_of(&doc, odd);
+            json.pop();
+            json.push_str(&format!(",\"laterPages\":[{even},{odd}]}}"));
+        }
+        Ok(json)
+    }
+
+    /// The box of a page with these pseudo-classes, and whether any rule selects pages by them.
+    fn page_box_of(
+        doc: &WaveDoc,
+        flags: ::style::stylesheets::PagePseudoClassFlags,
+    ) -> (String, bool) {
+        use ::style::properties::PropertyDeclaration;
+        use ::style::stylesheets::Origin;
+        use ::style::values::generics::length::GenericMargin;
+        use ::style::values::generics::page::{GenericPageSize, PageOrientation, PageSizeOrientation};
+        use ::style::values::specified::length::{Length, LengthPercentage, NoCalcLength};
+        use ::style::values::specified::page::PaperSize;
 
         fn px_to_pt(px: f32) -> f64 {
             px as f64 * 0.75
@@ -429,6 +475,7 @@ impl DomHandle {
         let mut had_size = false;
         let mut had_margin = false;
 
+        let mut has_selectors = false;
         let guard = doc.dom.shared_lock().read();
         {
             let mut apply_declaration = |decl: &PropertyDeclaration| match decl {
@@ -505,15 +552,21 @@ impl DomHandle {
                 let Some(rules) = extra_data.pages.rules.get(&empty_atom) else {
                     continue;
                 };
+                let mut matched = Vec::new();
                 for rule_data in rules.iter() {
                     let page_rule = rule_data.rule.read_with(&guard);
-                    if !page_rule.selectors.is_empty() {
-                        continue;
+                    has_selectors |= !page_rule.selectors.is_empty();
+                    if let Some(specificity) = page_rule.match_specificity(flags) {
+                        matched.push((specificity, page_rule.block.read_with(&guard)));
                     }
-                    let block = page_rule.block.read_with(&guard);
-                    for decl in block.declarations().iter() {
-                        apply_declaration(decl);
-                    }
+                }
+                matched.sort_by_key(|&(specificity, _)| specificity);
+                for is_important in [false, true] {
+                    matched
+                        .iter()
+                        .flat_map(|(_, block)| block.declaration_importance_iter())
+                        .filter(|(_, importance)| importance.important() == is_important)
+                        .for_each(|(decl, _)| apply_declaration(decl));
                 }
             }
         }
@@ -524,17 +577,19 @@ impl DomHandle {
             PageOrientation::RotateRight => "rotate-right",
         };
 
-        Ok(format!(
+        let side = |points: Option<f64>| points.map_or(String::from("null"), |pt| pt.to_string());
+        let json = format!(
             "{{\"hasSize\":{},\"hasMargin\":{},\"widthPt\":{},\"heightPt\":{},\"marginTopPt\":{},\"marginRightPt\":{},\"marginBottomPt\":{},\"marginLeftPt\":{},\"orientation\":\"{}\"}}",
             had_size,
             had_margin,
             width_pt.unwrap_or(0.0),
             height_pt.unwrap_or(0.0),
-            margin_top_pt.unwrap_or(0.0),
-            margin_right_pt.unwrap_or(0.0),
-            margin_bottom_pt.unwrap_or(0.0),
-            margin_left_pt.unwrap_or(0.0),
+            side(margin_top_pt),
+            side(margin_right_pt),
+            side(margin_bottom_pt),
+            side(margin_left_pt),
             orient_str,
-        ))
+        );
+        (json, has_selectors)
     }
 }

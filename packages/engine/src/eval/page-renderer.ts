@@ -586,6 +586,7 @@ export class PageRendererManager {
           marginRight: opts.marginRight,
           marginBottom: opts.marginBottom,
           marginLeft: opts.marginLeft,
+          ...(opts.laterPages ? { laterPages: opts.laterPages } : {}),
           scope: this.resourceScope(source),
           ...(opts.traced ? { traced: true } : {}),
           ...(traceParentId ? { tp: traceParentId } : {}),

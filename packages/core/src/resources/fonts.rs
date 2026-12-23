@@ -57,6 +57,7 @@ thread_local! {
     static WAVE_CJK_CHAINS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
     static WAVE_EMOJI_FAMILY: RefCell<Option<String>> = const { RefCell::new(None) };
     static WAVE_BASE_FAMILIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static WAVE_MONO_FAMILY: RefCell<Option<String>> = const { RefCell::new(None) };
     static WAVE_SYMBOL_FAMILIES: RefCell<[Vec<String>; 3]> =
         const { RefCell::new([Vec::new(), Vec::new(), Vec::new()]) };
     static WAVE_SCRIPT_FAMILIES: RefCell<HashMap<String, String>> =
@@ -138,6 +139,7 @@ fn reset_shared_wave_fonts() {
     WAVE_CJK_CHAINS.with(|cell| cell.borrow_mut().clear());
     WAVE_EMOJI_FAMILY.with(|cell| *cell.borrow_mut() = None);
     WAVE_BASE_FAMILIES.with(|cell| cell.borrow_mut().clear());
+    WAVE_MONO_FAMILY.with(|cell| *cell.borrow_mut() = None);
     WAVE_SYMBOL_FAMILIES.with(|cell| {
         for slot in cell.borrow_mut().iter_mut() {
             slot.clear();
@@ -359,7 +361,7 @@ fn wave_populate_ua_fonts(faces: UaFontBytes, profile: &UaFontProfile) {
         wave_set_generic(generic, family);
     }
     let mut base: Vec<String> = Vec::new();
-    for name in [&sans, &system, &serif, &mono] {
+    for name in [&sans, &system, &serif] {
         if !base
             .iter()
             .any(|existing| existing.eq_ignore_ascii_case(name))
@@ -368,6 +370,7 @@ fn wave_populate_ua_fonts(faces: UaFontBytes, profile: &UaFontProfile) {
         }
     }
     WAVE_BASE_FAMILIES.with(|cell| *cell.borrow_mut() = base);
+    WAVE_MONO_FAMILY.with(|cell| *cell.borrow_mut() = Some(mono));
     wave_rebuild_fallback_families();
 }
 
@@ -382,7 +385,6 @@ fn wave_rebuild_fallback_families() {
             families.push(name.to_string());
         }
     };
-    // The monospace face also has many symbols, so the symbol faces come first.
     WAVE_SYMBOL_FAMILIES.with(|cell| {
         for slot in cell.borrow().iter() {
             for name in slot {
@@ -412,6 +414,12 @@ fn wave_rebuild_fallback_families() {
             .copied()
             .find(|name| *name == "Kitesurf CJK SC")
         {
+            push(name);
+        }
+    });
+    // The monospace face also has symbols and fullwidth marks, but at the widths of its own grid.
+    WAVE_MONO_FAMILY.with(|cell| {
+        if let Some(name) = cell.borrow().as_deref() {
             push(name);
         }
     });
@@ -2716,6 +2724,27 @@ mod tests {
     }
 
     #[test]
+    fn fullwidth_marks_of_proportional_text_come_from_the_cjk_face() {
+        reset_shared_wave_fonts();
+        wave_populate_ua_fonts(profile_bytes(&NOTO_PROFILE), &NOTO_PROFILE);
+        assert!(register_cjk_font(&read_asset(
+            "NotoSansCJKsc-Regular.shaping.otf"
+        )));
+        with_wave_font_registry(|registry| {
+            let resolve = |families: &[&str], generic, ch| {
+                registry.resolve(families, generic, 400.0, WaveFontStyle::Normal, Some(ch))
+            };
+            let cjk = resolve(&["Kitesurf CJK SC"], WaveGenericFamily::Serif, '\u{FF5D}');
+            let mono = resolve(&["Noto Sans Mono"], WaveGenericFamily::Monospace, 'a');
+            assert!(cjk.is_some() && mono.is_some() && cjk != mono);
+            assert_eq!(resolve(&[], WaveGenericFamily::Serif, '\u{FF5D}'), cjk);
+            assert_eq!(resolve(&[], WaveGenericFamily::SansSerif, '\u{FF5B}'), cjk);
+            assert_eq!(resolve(&[], WaveGenericFamily::Monospace, 'a'), mono);
+        });
+        reset_shared_wave_fonts();
+    }
+
+    #[test]
     fn noto_profile_always_registers_noto_serif() {
         const { assert!(!NOTO_PROFILE.serif_on_demand) };
         let json: serde_json::Value =
@@ -3053,6 +3082,51 @@ mod tests {
                     Some('\u{1F600}')
                 )
                 .is_some());
+        });
+        reset_shared_wave_fonts();
+    }
+
+    #[test]
+    fn default_emoji_take_the_listed_face_then_the_emoji_face_then_symbols() {
+        use wave_text::fonts::FontFamilyRef;
+        reset_shared_wave_fonts();
+        wave_populate_ua_fonts(profile_bytes(&NOTO_PROFILE), &NOTO_PROFILE);
+        assert!(register_symbol_fonts(
+            NOTO_SANS_SYMBOLS_TEST_BYTES.to_vec(),
+            NOTO_SANS_SYMBOLS2_TEST_BYTES.to_vec()
+        ));
+        assert!(register_emoji_font(&read_asset(
+            "noto-color-emoji.shaping.otf"
+        )));
+        assert!(register_author_face(
+            "Own",
+            400.0,
+            "normal",
+            NOTO_SANS_SYMBOLS2_TEST_BYTES.to_vec()
+        ));
+        with_wave_font_registry(|registry| {
+            let sans = FontFamilyRef::Generic(WaveGenericFamily::SansSerif);
+            let own = FontFamilyRef::Named("Own");
+            let emoji = FontFamilyRef::Generic(WaveGenericFamily::Emoji);
+            let face = |families: &[FontFamilyRef<'_>], text: &str| {
+                registry
+                    .resolve_ordered_detailed_cluster(
+                        families,
+                        400.0,
+                        WaveFontStyle::Normal,
+                        100.0,
+                        text,
+                        Default::default(),
+                    )
+                    .expect("a face")
+                    .id
+            };
+            let color = face(&[emoji], "\u{231A}\u{FE0F}");
+            assert_eq!(face(&[sans], "\u{231A}"), color);
+            assert_ne!(face(&[sans], "\u{231A}\u{FE0E}"), color);
+            assert_ne!(face(&[own, sans], "\u{231A}"), color);
+            assert_eq!(face(&[own, sans], "\u{231A}\u{FE0F}"), color);
+            assert_ne!(face(&[sans], "\u{2194}"), color);
         });
         reset_shared_wave_fonts();
     }

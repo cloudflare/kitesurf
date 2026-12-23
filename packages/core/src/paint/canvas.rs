@@ -11,7 +11,8 @@ use wasm_bindgen::prelude::*;
 use wave_dom::Damage;
 
 use crate::DomHandle;
-use crate::paint::canvas2d::ResolvedImage;
+use crate::paint::canvas2d::{RasterImage, ResolvedImage};
+use crate::paint::canvas_svg::SvgSource;
 use crate::paint::scene_record::{image_hash_u64, mix64};
 use crate::wave_doc::CoreImageData;
 
@@ -150,12 +151,12 @@ impl DomHandle {
                     height,
                     rgba,
                     ..
-                } if !rgba.is_empty() => Some(ResolvedImage {
+                } if !rgba.is_empty() => Some(ResolvedImage::Raster(RasterImage {
                     width: *width,
                     height: *height,
                     bytes: rgba.clone(),
-                }),
-                _ => None,
+                })),
+                image => SvgSource::new(doc_cell, image).map(ResolvedImage::Svg),
             }
         };
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {

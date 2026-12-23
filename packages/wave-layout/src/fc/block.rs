@@ -10,7 +10,8 @@ use crate::context::{
     OofStaticPosition,
 };
 use crate::fc::block_flow::{FlowEnds, FlowStart, FlowState, FEW_CHILDREN};
-use crate::fc::inline_block_baseline::{baseline_source, BaselineSource};
+use crate::fc::inline_block_baseline::{baseline_source, hides_baselines, BaselineSource};
+use crate::fc::multicol::ColumnTrial;
 use crate::fc::waiting::{Waiting, MAX_WAITING};
 use crate::fc::{LayoutCtx, LayoutMark};
 use crate::fragment::{FragmentInit, FragmentPayload};
@@ -43,7 +44,7 @@ pub(crate) fn orthogonal_fit(ctx: &LayoutCtx<'_>, sizes: IntrinsicSizes, vertica
     sizes.max_content.min(room).max(sizes.min_content).max(0.0)
 }
 
-fn screen_extent(ctx: &LayoutCtx<'_>, vertical: bool) -> f32 {
+pub(crate) fn screen_extent(ctx: &LayoutCtx<'_>, vertical: bool) -> f32 {
     let screen = ctx.doc.map(|doc| doc.viewport());
     screen.map_or(f32::INFINITY, |size| if vertical { size.height } else { size.width })
 }
@@ -96,7 +97,7 @@ mod inner {
             let open_bottom = matches!(node.kind, BoxKind::Block | BoxKind::AnonymousBlock)
                 && edges.logical.border.block_end == 0.0
                 && edges.logical.padding.block_end == 0.0
-                && block_style.is_auto()
+                && block_style.is_auto_sizing()
                 && !establishes_bfc_ctx(ctx, box_id, style, style.is_multicol());
             if !open_bottom { break; }
             current = last_in_flow_child(boxes, box_id);
@@ -220,7 +221,10 @@ mod inner {
             let [start, end] = if dir == Direction::Rtl { [right, left] } else { [left, right] };
             let width = match beside {
                 BesideFloats::Line => start + end + max,
-                BesideFloats::Context => margins[0].max(start) + margins[1].max(end) + max,
+                BesideFloats::Context => {
+                    let negative = margins[0].min(0.0) + margins[1].min(0.0);
+                    margins[0].max(start) + margins[1].max(end) + negative + max
+                }
                 BesideFloats::Overlap => max + outer,
             };
             self.max = self.max.max(width);
@@ -247,10 +251,10 @@ mod inner {
     #[derive(Clone, Copy)]
     enum BesideFloats { Line, Context, Overlap }
 
-    fn beside_floats(kind: BoxKind, style: &BoxStyle) -> BesideFloats {
+    fn beside_floats(ctx: &LayoutCtx<'_>, box_id: BoxId, kind: BoxKind, style: &BoxStyle) -> BesideFloats {
         match kind {
             BoxKind::AnonymousBlock => BesideFloats::Line,
-            BoxKind::Block if !establishes_bfc(style, style.is_multicol()) => BesideFloats::Overlap,
+            BoxKind::Block if !establishes_bfc(style, style.is_multicol()) && !crate::fc::fieldset::is_fieldset(ctx, box_id) => BesideFloats::Overlap,
             _ => BesideFloats::Context,
         }
     }
@@ -347,7 +351,8 @@ mod inner {
                 {
                     ctx.reads_room = true;
                 }
-                let child_edges = resolve_edges(child_style, basis, mode, dir);
+                // Their percentages count from the width being measured, so they add nothing.
+                let child_edges = resolve_edges(child_style, 0.0, mode, dir);
                 let outer_pb = logical_inline_extent(&child_edges);
                 let margin = child_edges.logical.margin;
                 let margins = [margin.inline_start.unwrap_or(0.0), margin.inline_end.unwrap_or(0.0)];
@@ -368,11 +373,11 @@ mod inner {
                         intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb,
                     )
                 };
-                accum.add(child_style, margins, min, max, beside_floats(child_node.kind, child_style), dir);
+                accum.add(child_style, margins, min, max, beside_floats(ctx, child, child_node.kind, child_style), dir);
             }
         }
         let inline_style = if mode.is_vertical() { node_style.height } else { node_style.width };
-        if let (true, Some(ratio), Some(block)) = (inline_style.is_auto(), node_style.aspect_ratio, explicit_block) {
+        if let (true, Some(ratio), Some(block)) = (inline_style.is_auto_sizing(), node_style.aspect_ratio, explicit_block) {
             let border_box = ratio_border_box(node_style);
             let inline = ratio_inline_from_block(ratio, block, pb_inline, pb_block, mode.is_vertical(), border_box);
             (accum.min, accum.max) = (inline, inline);
@@ -421,24 +426,27 @@ mod inner {
         let mark = ctx.fragments.mark();
         let oof_mark = ctx.oof_candidates.len();
         ctx.ignored_column_fill = false;
-        ctx.column_trial = Some((box_id, f32::INFINITY));
+        let mut trial = ColumnTrial { box_id, height: f32::INFINITY, too_low: 0.0 };
+        ctx.column_trial = Some(trial);
         let mut fragment = layout_block_inner(ctx, box_id, space, exclusions, None).0;
         ctx.column_trial = None;
-        let mut tried = f32::INFINITY;
         for _ in 0..MAX_COLUMN_TRIALS {
             let height = match around_columns(ctx, fragment) {
                 height if height > 0.0 => height,
                 _ if std::mem::take(&mut ctx.ignored_column_fill) => f32::NEG_INFINITY,
                 _ => break,
             };
-            if (height - tried).abs() < 1.0 / 32.0 {
+            if (height - trial.height).abs() < 1.0 / 32.0 {
                 break;
             }
-            tried = height;
+            if height > trial.height {
+                trial.too_low = trial.too_low.max(trial.height);
+            }
+            trial.height = height;
             ctx.fragments.rollback(mark);
             ctx.oof_candidates.truncate(oof_mark);
             forget_layouts(ctx, box_id);
-            ctx.column_trial = Some((box_id, height));
+            ctx.column_trial = Some(trial);
             fragment = layout_block_inner(ctx, box_id, space, exclusions, None).0;
             ctx.column_trial = None;
         }
@@ -468,6 +476,8 @@ mod inner {
         let style = boxes.style_by_id(node.style_id);
         let content_sized = space.content_sized_box(box_id, style);
         let (style, space) = content_sized.as_deref().map_or((style, space), |own| (&own.0, &own.1));
+        let limited = ctx.own_limits(box_id, style, space);
+        let style = limited.as_deref().unwrap_or(style);
         let node_id = node.node_id;
         let is_root_box = ctx.boxes.root() == Some(box_id) || node.parent.is_none() || is_root_element_box(ctx, box_id, node_id);
         let ignore_table_internal = matches!(
@@ -503,6 +513,7 @@ mod inner {
         }
         let (padding, border) = (edges.padding, edges.border);
         let (pb_inline, pb_block) = (logical_inline_extent(&edges), logical_block_extent(&edges));
+        let block_sizing = cell_block_sizing(node.kind, style, space);
         let inline_style = if mode.is_vertical() { style.height } else { style.width };
         let block_style = if mode.is_vertical() { style.width } else { style.height };
         let min_inline_style = if mode.is_vertical() { style.min_height } else { style.min_width };
@@ -521,14 +532,14 @@ mod inner {
         } else {
             (AlignValue::Stretch, false)
         };
-        let inline_auto = matches!(inline_style, LengthPctAuto::Auto | LengthPctAuto::Stretch);
+        let inline_auto = inline_style.is_auto_sizing() || matches!(inline_style, LengthPctAuto::Stretch);
         let block_fit = inline_auto && if justify_block && !matches!(justify, AlignValue::Auto | AlignValue::Normal | AlignValue::Stretch) {
             true
         } else {
             fits_content(ctx, box_id, space)
         };
-        let width_intrinsic = matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. });
-        let intrinsic_inline = (width_intrinsic || (inline_style.is_auto() && space.orthogonal) || block_fit).then(|| ctx.measure_for_width(box_id, space, inline_style));
+        let width_intrinsic = inline_style.is_intrinsic_size();
+        let intrinsic_inline = (width_intrinsic || (inline_style.is_auto_sizing() && space.orthogonal) || block_fit).then(|| ctx.measure_for_width(box_id, space, inline_style));
         let (mut content_inline, mut margin_inline_start, mut margin_inline_end) = if let Some(used) = space.used_inline {
             (used.max(0.0), edges.logical.margin.inline_start.unwrap_or(0.0), edges.logical.margin.inline_end.unwrap_or(0.0))
         } else {
@@ -546,15 +557,17 @@ mod inner {
         let (min_h, max_h, mut explicit_content) = if let Some(used) = space.used_block {
             (0.0, f32::INFINITY, Some(used.max(0.0)))
         } else {
-            let sizing = cell_block_sizing(node.kind, style, space);
-            let min_h = block_bound(min_block_style, block_basis, stretch_basis, block_margins, space.stretch_collapses, pb_block, sizing).unwrap_or(0.0).max(0.0);
-            let max_h = block_bound(max_block_style, block_basis, stretch_basis, block_margins, space.stretch_collapses, pb_block, sizing).unwrap_or(f32::INFINITY).max(min_h);
+            let sizing = block_sizing;
+            let min_h = block_bound(min_block_style, block_basis, stretch_basis, block_margins, space.stretch_collapses, pb_block, sizing)
+                .unwrap_or_else(|| min_block_style.calc_size_auto_limit(0.0, pb_block, sizing, block_basis)).max(0.0);
+            let max_h = block_bound(max_block_style, block_basis, stretch_basis, block_margins, space.stretch_collapses, pb_block, sizing)
+                .unwrap_or_else(|| max_block_style.calc_size_auto_limit(f32::INFINITY, pb_block, sizing, block_basis)).max(min_h);
             // Limits on the height of a table cell do nothing.
             let (min_h, max_h) = if node.kind == BoxKind::TableCell { (0.0, f32::INFINITY) } else { (min_h, max_h) };
             let explicit = block_bound(block_style, block_basis, stretch_basis, block_margins, space.stretch_collapses, pb_block, sizing).map(|height| height.max(min_h).min(max_h));
             (min_h, max_h, explicit)
         };
-        let block_auto = block_style.is_auto()
+        let block_auto = block_style.is_auto_sizing()
             || (block_style == LengthPctAuto::Stretch && explicit_content.is_none());
         let elem_named = |name: &str| node_id.and_then(|id| ctx.doc.and_then(|d| d.element(id))).is_some_and(|el| &*el.local_name == name);
         let is_fieldset = elem_named("fieldset");
@@ -632,8 +645,8 @@ mod inner {
         // Percentages reach past every auto height, up to the space that the body fills.
         let quirks_body = (body_fill && space.used_block.is_none())
             .then(|| (space.available.block - margin_block_start_initial - margin_block_end_initial - pb_block).max(0.0));
-        let percent_content = explicit_content.filter(|_| space.grown_box != Some(box_id));
-        let child_pct_block = percent_basis(space, node.kind, percent_content.or(look_through), quirks_body);
+        let percent_content = if block_style.is_auto_basis_calc() { None } else { explicit_content.filter(|_| space.grown_box != Some(box_id)) };
+        let child_pct_block = if block_style.is_auto_basis_calc() { None } else { percent_basis(space, node.kind, percent_content.or(look_through), quirks_body) };
         let margin = logical_to_physical_margins(LogicalMargins {
             inline_start: Some(margin_inline_start), inline_end: Some(margin_inline_end),
             block_start: Some(margin_block_start_initial), block_end: Some(margin_block_end_initial),
@@ -710,11 +723,27 @@ mod inner {
         let own_padding = physical_edges_to_logical(edges_to_physical(padding), mode, box_dir);
         let content_block_origin = edges.logical.border.block_start + own_padding.block_start;
         let column_block = match ctx.column_trial {
-            Some((id, height)) if id == box_id => Some(height).filter(|height| height.is_finite()),
+            Some(trial) if trial.box_id == box_id => Some(trial.height).filter(|height| height.is_finite()),
             _ => explicit_content,
         };
+        let doc = ctx.doc;
+        let (mut ask_start, mut ask_end) = crate::fc::text_box::asks(style, space);
+        if crate::fc::text_box::ignores(ctx, box_id) {
+            ask_start = false;
+            ask_end = false;
+        }
+        let start_receiver = ask_start
+            .then(|| crate::fc::text_box::receiver(ctx.boxes, doc, box_id, false))
+            .flatten();
+        let end_receiver = ask_end
+            .then(|| crate::fc::text_box::receiver(ctx.boxes, doc, box_id, true))
+            .flatten();
         let mut walker = Walker {
             marker: ctx.line_marker(box_id),
+            trim_start: ask_start,
+            trim_end: ask_end,
+            start_receiver,
+            end_receiver,
             ctx, exclusions, space, content_inline: layout_inline, content_phys: provisional_phys,
             span_inline: multicol_spec.map(|_| content_inline).or(space.span_inline.filter(|_| !establishes && !style.is_fixed_cb())),
             definite_content_block: percent_content.or(look_through).or(html_fill_content), child_pct_block,
@@ -804,7 +833,7 @@ mod inner {
         } else {
             auto_content
         };
-        let ratio_auto_min = if min_block_style.is_auto() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_min } else { 0.0 };
+        let ratio_auto_min = if min_block_style.is_auto_sizing() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_min } else { 0.0 };
         let mut content_block = if block_auto {
             ratio_derived_block.map_or_else(
                 || explicit_content.unwrap_or(auto_min),
@@ -821,7 +850,7 @@ mod inner {
             (block, space.fragmentainer_offset.rem_euclid(block.max(1.0)))
         });
         let is_measured = multicol_spec.is_some() && style.column_fill() != ColumnFill::Balance
-            && ctx.column_trial.is_some_and(|(id, height)| id != box_id && height == f32::INFINITY);
+            && ctx.column_trial.is_some_and(|trial| trial.box_id != box_id && trial.height == f32::INFINITY);
         ctx.ignored_column_fill |= is_measured;
         let fill = if is_measured { ColumnFill::Balance } else { style.column_fill() };
         let multicol_height = multicol_spec.map(|spec| {
@@ -835,12 +864,13 @@ mod inner {
                 fill,
                 spec,
                 explicit_content.map(|height| (height - legend_inset).max(0.0)),
-                pending.sum(),
+                cursor - legend_inset + pending.sum(),
                 (min_h - legend_inset).max(0.0),
                 (max_h - legend_inset).max(0.0),
                 content_origin_x,
                 content_origin_y + legend_inset,
                 fragmentainer,
+                ctx.column_trial.filter(|trial| trial.box_id == box_id),
             );
             height + legend_inset
         });
@@ -857,6 +887,9 @@ mod inner {
                 let fill = (fill_basis - effective_margin_top - effective_margin_bottom - pb_block).max(0.0);
                 content_block = content_block.max(fill);
             }
+        }
+        if space.used_block.is_none() {
+            content_block = block_style.calc_size_auto(content_block, pb_block, block_sizing, block_basis);
         }
         content_block = content_block.max(min_h).min(max_h).max(0.0);
         let border_block = content_block + pb_block;
@@ -912,7 +945,7 @@ mod inner {
             border_rect.y += dy;
         }
         // Only now is the size known that these positions are converted with.
-        resolve_static_positions(&mut ctx.oof_candidates[oof_mark..], align_shift, border_phys, mode, style.direction);
+        resolve_static_positions(ctx.boxes, &mut ctx.oof_candidates[oof_mark..], align_shift, border_phys, mode, style.direction);
         let border_local = PhysicalRect { x: 0.0, y: 0.0, width: border_phys.width, height: border_phys.height };
         // A scroll container shows nothing outside of its box, wherever its content ends. What gets
         // out of it belongs to a containing block further up.
@@ -936,7 +969,7 @@ mod inner {
         }
         let is_resumable = !vertical && multicol_spec.is_none() && rendered_legend.is_none() && align_shift == 0.0
             && exclusions.is_empty();
-        if is_resumable {
+        if is_resumable && !ask_end {
             ctx.keep_flow(box_id, fragment_id, space, flow_ends);
         }
         ctx.last_block_is_solid = has_solid_child;
@@ -965,11 +998,14 @@ mod inner {
     }
 
     #[inline(never)]
-    fn resolve_static_positions(candidates: &mut [OofCandidate], align_shift: f32, border_phys: PhysicalSize, mode: WritingMode, direction: Direction) {
+    fn resolve_static_positions(boxes: &BoxTree, candidates: &mut [OofCandidate], align_shift: f32, border_phys: PhysicalSize, mode: WritingMode, direction: Direction) {
         for candidate in candidates.iter_mut().filter(|candidate| candidate.origin.is_none()) {
             let OofStaticPosition { x: inline, y: block, .. } = candidate.static_pos;
             let point = LogicalPoint { inline, block: block + align_shift };
             candidate.static_pos = OofStaticPosition::at_start(point, border_phys, mode, direction);
+            if let Some(style) = boxes.style(candidate.box_id) {
+                crate::fc::replaced_oof::align_static(&mut candidate.static_pos, style, mode);
+            }
         }
     }
 
@@ -988,6 +1024,10 @@ mod inner {
 
     struct Walker<'a, 'b> {
         marker: Option<BoxId>,
+        trim_start: bool,
+        trim_end: bool,
+        start_receiver: Option<BoxId>,
+        end_receiver: Option<BoxId>,
         ctx: &'a mut LayoutCtx<'b>, exclusions: &'a mut ExclusionSpace, space: &'a ConstraintSpace,
         content_inline: f32, content_phys: PhysicalSize, span_inline: Option<f32>, definite_content_block: Option<f32>, child_pct_block: Option<f32>,
         multicol_block: Option<f32>,
@@ -1090,6 +1130,35 @@ mod inner {
             }
             if matches!(style.float, FloatSide::Left | FloatSide::Right) { self.layout_float(child, style); return; }
             self.layout_in_flow(child, style, node.kind);
+            if self.start_receiver == Some(child) && node.kind == BoxKind::AnonymousBlock {
+                self.raise_leading_floats(child);
+            }
+        }
+
+        /// Move the floats before the first line up with that line when its start is trimmed. The
+        /// room they take from the lines stays where it was.
+        #[inline(never)]
+        fn raise_leading_floats(&mut self, holder: BoxId) {
+            let mut floats = Vec::new();
+            let mut trim = None;
+            for id in self.ctx.fragments.children(self.container_frag) {
+                let Some(fragment) = self.ctx.fragments.get(id) else { continue };
+                if fragment.box_id == holder {
+                    trim = crate::fc::text_box::start_trim_of(self.ctx, id, self.mode);
+                    break;
+                }
+                if fragment.is_float() { floats.push(id); }
+            }
+            let Some(trim) = trim.filter(|trim| *trim != 0.0) else { return };
+            let (dx, dy) = physical_shift(-trim, self.mode);
+            for id in floats {
+                let Some(margin) = self.ctx.fragments.get(id).map(|f| f.margin(self.ctx.fragments)) else { continue };
+                if let Some(fragment) = self.ctx.fragments.get_mut(id) {
+                    fragment.border_rect.x += dx;
+                    fragment.border_rect.y += dy;
+                }
+                self.include_child(id, margin, (0.0, 0.0));
+            }
         }
 
         #[inline(never)]
@@ -1134,6 +1203,8 @@ mod inner {
                     _ => 0.0,
                 };
                 inline_offset = self.logical_padding.inline_start + local_start + indent + align;
+            } else {
+                inline_offset += self.content_inline * crate::fc::replaced_oof::static_share(style);
             }
             // Logical until the size of this box is known.
             let static_pos = OofStaticPosition {
@@ -1178,11 +1249,17 @@ mod inner {
             space.used_inline = None;
             space.used_block = None;
             space.border_override = None;
+            space.empties_scrollers = false;
+            if self.space.empties_scrollers && self.pct_block_from_cell && child_style.writing_mode == self.mode && is_percent_scroller(child_style) {
+                space.used_block = Some(least_content_height(child_style));
+            }
             space.subgrid_cols = None;
             space.subgrid_rows = None;
             space.subgrid_gaps = None;
             space.fragmentainer_block_size = None;
             space.annotation_space = 0.0;
+            space.trim_start = false;
+            space.trim_end = false;
             // Columns are cut from one long strip, and vertical text runs sideways, so the block
             // position says nothing about how far down it shows. Keep all of it if the box is near.
             let is_moved = self.span_inline.is_some() || self.mode.is_vertical();
@@ -1244,15 +1321,26 @@ mod inner {
             let boxes = self.ctx.boxes;
             let Some(node) = boxes.get(child) else { return };
             let kind = node.kind;
+            let limited = self.ctx.has_keyword_limits(child, style).then(|| {
+                let space = self.child_space(style);
+                self.ctx.with_inline_limits(child, style, &space)
+            });
+            let style = limited.as_deref().unwrap_or(style);
             let edges = resolve_edges(style, self.content_inline, self.mode, self.dir);
             let margins = edges.logical.margin;
             let pb_inline = logical_inline_extent(&edges);
             let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
             let min_style = if self.mode.is_vertical() { style.min_height } else { style.min_width };
             let max_style = if self.mode.is_vertical() { style.max_height } else { style.max_width };
-            let min_w = bound_content(min_style, Some(self.content_inline), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
-            let max_w = bound_content(max_style, Some(self.content_inline), pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min_w);
-            let explicit = bound_content(inline_style, Some(self.content_inline), pb_inline, style.box_sizing);
+            let min_w = bound_auto(min_style, Some(self.content_inline), pb_inline, style.box_sizing, 0.0, Some(self.content_inline)).unwrap_or(0.0).max(0.0);
+            let max_w = bound_auto(max_style, Some(self.content_inline), pb_inline, style.box_sizing, f32::INFINITY, Some(self.content_inline)).unwrap_or(f32::INFINITY).max(min_w);
+            let available = (self.content_inline - margins.inline_start.unwrap_or(0.0) - margins.inline_end.unwrap_or(0.0) - pb_inline).max(0.0);
+            let explicit = inline_style.stretch_size(available, Some(self.content_inline))
+                .or_else(|| bound_content(inline_style, Some(self.content_inline), pb_inline, style.box_sizing));
+            if self.collapse_top_open {
+                // The margins since the last float move the ones before this one, too.
+                self.exclusions.move_open_floats(self.strut_before_child().sum());
+            }
             let mut space = self.child_space(style);
             // No float starts above an earlier one. Taken to be at the start of the block instead,
             // thousands of them would all count as near the screen and keep their lines.
@@ -1270,11 +1358,15 @@ mod inner {
                         let available = (self.content_inline - margins.inline_start.unwrap_or(0.0) - margins.inline_end.unwrap_or(0.0) - pb_inline).max(0.0);
                         let max_content = intrinsic.max_content.max(intrinsic.min_content);
                         let shrink = max_content.min(available).max(intrinsic.min_content);
-                        let size = match inline_style {
-                            LengthPctAuto::MinContent => intrinsic.min_content,
-                            LengthPctAuto::MaxContent => max_content,
-                            LengthPctAuto::CalcSize { .. } => inline_style.calc_size_basis(intrinsic.min_content, max_content, available, Some(self.content_inline)).unwrap_or(shrink),
-                            _ => shrink,
+                        let size = if inline_style.is_auto_basis_calc() {
+                            inline_style.calc_size_auto(shrink, pb_inline, style.box_sizing, Some(self.content_inline))
+                        } else {
+                            match inline_style {
+                                LengthPctAuto::MinContent => intrinsic.min_content,
+                                LengthPctAuto::MaxContent => max_content,
+                                LengthPctAuto::CalcSize { .. } => inline_style.calc_size_basis(intrinsic.min_content, max_content, available, Some(self.content_inline)).unwrap_or(shrink),
+                                _ => shrink,
+                            }
                         };
                         size.max(min_w).min(max_w).max(0.0)
                     }
@@ -1329,7 +1421,7 @@ mod inner {
             let outer_m = [margins.inline_start.unwrap_or(0.0), margins.inline_end.unwrap_or(0.0)];
             let cmin = intrinsic.min_content.max(0.0) + pb_inline;
             let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + pb_inline;
-            self.intrinsic.add(style, outer_m, cmin, cmax, beside_floats(kind, style), self.dir);
+            self.intrinsic.add(style, outer_m, cmin, cmax, beside_floats(self.ctx, child, kind, style), self.dir);
             self.include_child(fragment, physical_margin, (rel_x, rel_y));
         }
 
@@ -1372,12 +1464,20 @@ mod inner {
 
         /// Where a child goes on the inline axis, before it is laid out.
         fn child_inline_plan(&mut self, child: BoxId, style: &BoxStyle, space: &ConstraintSpace, edges: &ResolvedEdges) -> InlinePlan {
+            let limited = self.ctx.has_keyword_limits(child, style).then(|| self.ctx.with_inline_limits(child, style, space));
+            let style = limited.as_deref().unwrap_or(style);
             let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
-            let keyword = matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. });
+            let keyword = inline_style.is_intrinsic_size();
             let (justify, justify_safe) = block_justify(self.ctx, child, style);
             let fit = !matches!(justify, AlignValue::Auto | AlignValue::Normal | AlignValue::Stretch)
-                && matches!(inline_style, LengthPctAuto::Auto | LengthPctAuto::Stretch);
-            let intrinsic = (keyword || fit).then(|| measure_box(self.ctx, child, space));
+                && (inline_style.is_auto_sizing() || matches!(inline_style, LengthPctAuto::Stretch));
+            let intrinsic = (keyword || fit).then(|| {
+                if inline_style.is_auto_basis_calc() {
+                    self.ctx.measure_for_width(child, space, inline_style)
+                } else {
+                    measure_box(self.ctx, child, space)
+                }
+            });
             let mut plan = resolve_inline(style, space, edges, None, intrinsic, self.mode, justify, justify_safe);
             if matches!(justify, AlignValue::Auto | AlignValue::Normal | AlignValue::Stretch) {
                 align_in_parent(self.ctx, child, space, edges, logical_inline_extent(edges), &mut plan);
@@ -1489,7 +1589,7 @@ mod inner {
                 // A taller child only narrows its band, so equal bands need no height.
                 if band != self.exclusions.available_band(band_top, f32::INFINITY, self.own_band()) {
                     let full = (self.content_inline - margins).max(0.0);
-                    let block = self.probe_block_at(child, &space, full, inline_style.is_auto()).max(1.0);
+                    let block = self.probe_block_at(child, &space, full, inline_style.is_auto_sizing()).max(1.0);
                     band = self.exclusions.available_band(band_top, block, self.own_band());
                 }
                 let (band_start, band_end) = band;
@@ -1499,7 +1599,7 @@ mod inner {
                 space.available.inline = available;
                 space.fixed_inline = Some(available);
                 // An auto size fills the band; any other size still resolves against this block.
-                if inline_style.is_auto() {
+                if inline_style.is_auto_sizing() {
                     space.pct_inline = Some(available);
                 }
             }
@@ -1512,12 +1612,14 @@ mod inner {
                 }
             }
             if self.ctx.boxes.has_ruby() {
-                space.annotation_space = self.annotation_space_for(provisional_border_top, &edges, child_bfc);
+                space.annotation_space = self.annotation_space_for(style, provisional_border_top, &edges, child_bfc);
             }
             let mirrored = style.direction != self.dir && style.writing_mode == self.mode && !avoid_floats;
             if mirrored {
                 self.mirror_child_space(child, style, &mut space, &edges);
             }
+            space.trim_start = self.start_receiver == Some(child);
+            space.trim_end = self.end_receiver == Some(child);
             InFlowPlan { edges, space, top_strut, avoid_floats, child_bfc, floats_before, mirrored }
         }
 
@@ -1529,6 +1631,40 @@ mod inner {
             trial.fixed_inline = Some(inline);
             if auto_inline { trial.pct_inline = Some(inline); }
             self.ctx.probe(child, &trial).block_size(self.mode)
+        }
+
+        /// Lay out a box that is too tall for the band it got in the narrower one that is free
+        /// further down, at the same block position. `None` when its minimum width does not fit.
+        #[inline(never)]
+        fn layout_beside_floats(&mut self, child: BoxId, style: &BoxStyle, plan: &InFlowPlan, mark: LayoutMark, top: f32, mut block: f32) -> Option<((f32, f32, f32), FragmentId, IntrinsicSizes)> {
+            const TRIES: usize = 4;
+            let limited = self.ctx.has_keyword_limits(child, style).then(|| self.ctx.with_inline_limits(child, style, &plan.space));
+            let style = limited.as_deref().unwrap_or(style);
+            let margins = plan.edges.logical.margin;
+            let margins = (margins.inline_start.unwrap_or(0.0), margins.inline_end.unwrap_or(0.0));
+            let pb_inline = logical_inline_extent(&plan.edges);
+            let min_style = if self.mode.is_vertical() { style.min_height } else { style.min_width };
+            let min = bound_content(min_style, Some(self.content_inline), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0) + pb_inline;
+            let at = self.bfc_block_offset + top;
+            let (start, end) = self.exclusions.band_edges(at, f32::INFINITY, self.own_band());
+            if start > end { return None; }
+            let narrowest = self.margin_band(start, end, margins);
+            // Negative margins alone already make the box this wide, however little room is left.
+            let min = min.max(-(margins.0 + margins.1));
+            if narrowest.1 - narrowest.0 < min { return None; }
+            let mut found = None;
+            for left in (0..TRIES).rev() {
+                let needed = if left == 0 { f32::INFINITY } else { block.max(1.0) };
+                let (start, end) = self.exclusions.available_band(at, needed, self.own_band());
+                let (start, end) = self.margin_band(start, end, margins);
+                if matches!(found, Some(((_, s, e), _, _)) if (s, e) == (start, end)) { break; }
+                self.ctx.take_back(mark);
+                let (fragment, intrinsic) = self.layout_in_band(child, &plan.space, end - start + margins.0 + margins.1);
+                found = Some(((at, start, end), fragment, intrinsic));
+                let rect = self.ctx.fragments.get(fragment)?.border_rect;
+                block = if self.mode.is_vertical() { rect.width } else { rect.height };
+            }
+            found
         }
 
         #[inline(never)]
@@ -1551,7 +1687,8 @@ mod inner {
         /// border box to the previous sibling's, plus that sibling's last line gap. A border on
         /// the child, or a formatting context of its own, leaves only the padding. A first child
         /// adds the space above this block, unless a border or padding here lies between.
-        fn annotation_space_for(&self, border_top: f32, edges: &ResolvedEdges, child_bfc: bool) -> f32 {
+        fn annotation_space_for(&self, style: &BoxStyle, border_top: f32, edges: &ResolvedEdges, child_bfc: bool) -> f32 {
+            if style.writing_mode != self.mode { return 0.0; }
             let padding = edges.logical.padding.block_start;
             if child_bfc || edges.logical.border.block_start > 0.0 { return padding; }
             let before = match self.prev_border_bottom {
@@ -1672,16 +1809,24 @@ mod inner {
                     self.exclusions.move_open_floats(closed_strut.sum());
                     band = self.local_float_band(top_shift, child_inline, child_block, inline_margins);
                 }
-                let (band_y_bfc, local_start, local_end) = band;
-                if child_bfc {
-                    let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
-                    let band_available = local_end - local_start + inline_margins.0 + inline_margins.1;
-                    if inline_style.is_auto()
-                        && band_y_bfc > self.bfc_block_offset + search_top + FIT_SLACK
-                        && (band_available - child_inline).abs() > FIT_SLACK
-                    {
+                if child_bfc && inline_style.is_auto_sizing() && band.0 > self.bfc_block_offset + search_top + FIT_SLACK {
+                    let beside = if collapses || orthogonal || kind == BoxKind::Table {
+                        None
+                    } else {
+                        self.layout_beside_floats(child, style, plan, mark, search_top, child_block)
+                    };
+                    let band_available = band.2 - band.1 + inline_margins.0 + inline_margins.1;
+                    let relaid = if let Some((beside_band, fragment, intrinsic)) = beside {
+                        band = beside_band;
+                        Some((fragment, intrinsic))
+                    } else if (band_available - child_inline).abs() > FIT_SLACK {
                         self.ctx.take_back(mark);
-                        (fragment, intrinsic) = self.layout_in_band(child, &plan.space, band_available);
+                        Some(self.layout_in_band(child, &plan.space, band_available))
+                    } else {
+                        None
+                    };
+                    if let Some(relaid) = relaid {
+                        (fragment, intrinsic) = relaid;
                         if let Some(f) = self.ctx.fragments.get(fragment) {
                             margin = f.margin(self.ctx.fragments);
                             border_rect = f.border_rect;
@@ -1695,6 +1840,7 @@ mod inner {
                         };
                     }
                 }
+                let (band_y_bfc, local_start, local_end) = band;
                 placed_border_top = band_y_bfc - self.bfc_block_offset;
                 let used_start = margin_logical.inline_start.unwrap_or(0.0);
                 if let Some(specified) = start {
@@ -1743,7 +1889,7 @@ mod inner {
             }
             placed_border_top += self.marker_push(fragment, child_block, self_collapsing);
             if self.ctx.boxes.has_ruby() && self.exclusions.len() == *floats_before && self.ctx.has_only_inline_children(child) {
-                let wanted = self.annotation_space_for(placed_border_top, edges, child_bfc);
+                let wanted = self.annotation_space_for(style, placed_border_top, edges, child_bfc);
                 if (wanted - space.annotation_space).abs() > 1e-3 {
                     self.ctx.take_back(mark);
                     (fragment, intrinsic) = self.layout_with_annotation_space(child, space, wanted);
@@ -1778,6 +1924,8 @@ mod inner {
                     };
                     self.cursor = placed_border_top - start;
                 } else if self_collapsing {
+                    // The box has its place, so later margins do not move the floats in it.
+                    self.exclusions.settle(placing.sum());
                     self.pending = combined_pending;
                     if !used_strut {
                         append_end_margin(&mut self.pending, self.ctx.doc, child_node, margin_logical.block_end.unwrap_or(0.0));
@@ -1803,7 +1951,7 @@ mod inner {
             let outer_m = [margin_logical.inline_start.unwrap_or(0.0), margin_logical.inline_end.unwrap_or(0.0)];
             let cmin = intrinsic.min_content.max(0.0) + outer_pb;
             let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb;
-            self.intrinsic.add(style, outer_m, cmin, cmax, beside_floats(kind, style), self.dir);
+            self.intrinsic.add(style, outer_m, cmin, cmax, beside_floats(self.ctx, child, kind, style), self.dir);
         }
 
         /// How far a child moves so that the line of this item's marker, which shares the child's
@@ -1825,10 +1973,26 @@ mod inner {
             let Some(marker) = self.marker else { return };
             if self.collapse_top_open { self.collapsed_top.combine(std::mem::take(&mut self.pending)); }
             let margin = if self.collapse_bottom_allowed { 0.0 } else { self.pending.sum() };
-            self.cursor = self.cursor.max(self.ctx.marker_line_size(marker) - margin);
+            let mut size = self.ctx.marker_line_size(marker);
+            if self.trim_start || self.trim_end {
+                let boxes = self.ctx.boxes;
+                let style = boxes.get(marker).and_then(|node| node.parent)
+                    .and_then(|parent| boxes.style(parent));
+                if let Some(style) = style {
+                    let (start, end) = crate::fc::text_box::marker_line_trims(
+                        self.ctx, marker, style, self.trim_start, self.trim_end,
+                    );
+                    size -= start + end;
+                }
+            }
+            self.cursor = self.cursor.max(size - margin);
         }
 
         fn update_baselines(&mut self, fragment_id: FragmentId, block_offset: f32) {
+            let child = self.ctx.fragments.get(fragment_id).map(|f| f.box_id);
+            if child.is_some_and(|id| hides_baselines(self.ctx, id)) {
+                return;
+            }
             let source = baseline_source(self.ctx, fragment_id);
             let base = if self.mode.is_vertical() {
                 let probed = self.ctx.measure_fragment(fragment_id);
@@ -1838,7 +2002,14 @@ mod inner {
             } else {
                 self.ctx.fragments.get(fragment_id).and_then(|f| {
                     let (first, last, y) = (f.first_baseline(), f.last_baseline(), f.border_rect.y);
-                    Some((y + first.or(last)?, last.or(first).map(|value| y + value)))
+                    let first = first.or(last)?;
+                    let kind = self.ctx.boxes.get(f.box_id).map(|node| node.kind);
+                    // A line around the block meets the first line of a flex or grid container.
+                    let last = match kind {
+                        Some(BoxKind::Flex | BoxKind::Grid) => first,
+                        _ => last.unwrap_or(first),
+                    };
+                    Some((y + first, Some(y + last)))
                 })
             };
             if let Some((first, last)) = base {
@@ -1955,6 +2126,27 @@ mod inner {
         )
     }
 
+    /// Height of the content box that `min-height` asks for, without percentages.
+    fn least_content_height(style: &BoxStyle) -> f32 {
+        let least = style.min_height.resolve(None).unwrap_or(0.0);
+        let edges = match style.box_sizing {
+            BoxSizing::ContentBox => 0.0,
+            BoxSizing::BorderBox => {
+                let padding = style.padding.map(|value| value.resolve_or_zero(Some(0.0)).max(0.0));
+                padding[0] + padding[2] + style.border[0].max(0.0) + style.border[2].max(0.0)
+            }
+        };
+        (least - edges).max(0.0)
+    }
+
+    /// Whether a box scrolls and its height is a percentage of the block around it.
+    fn is_percent_scroller(style: &BoxStyle) -> bool {
+        let scrolls = |mode| matches!(mode, OverflowMode::Scroll | OverflowMode::Auto);
+        !style.writing_mode.is_vertical()
+            && style.height.has_percentage()
+            && (scrolls(style.overflow_x) || scrolls(style.overflow_y))
+    }
+
     fn overflow_establishes_bfc(mode: OverflowMode) -> bool {
         matches!(mode, OverflowMode::Hidden | OverflowMode::Scroll | OverflowMode::Auto)
     }
@@ -1987,7 +2179,7 @@ mod inner {
             effective.overflow_y = OverflowMode::Visible;
             return establishes_bfc(&effective, multicol);
         }
-        establishes_bfc(style, multicol)
+        establishes_bfc(style, multicol) || crate::fc::fieldset::is_fieldset(ctx, box_id)
     }
 
     fn clips_overflow_ctx(ctx: &LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle) -> bool {
@@ -2109,6 +2301,12 @@ mod inner {
 
     fn bound_content(value: LengthPctAuto, basis: Option<f32>, extra: f32, sizing: BoxSizing) -> Option<f32> {
         value.resolve(basis).map(|resolved| to_content_size(resolved, extra, sizing))
+    }
+
+    fn bound_auto(value: LengthPctAuto, basis: Option<f32>, extra: f32, sizing: BoxSizing, auto_content: f32, pct_basis: Option<f32>) -> Option<f32> {
+        bound_content(value, basis, extra, sizing).or_else(|| {
+            value.is_auto_basis_calc().then(|| value.calc_size_auto(auto_content, extra, sizing, pct_basis))
+        })
     }
 
     /// `stretch` fills the containing block; a collapsing margin counts as zero.
@@ -2243,30 +2441,35 @@ mod inner {
     fn resolve_inline(style: &BoxStyle, space: &ConstraintSpace, edges: &ResolvedEdges, forced: Option<f32>, intrinsic: Option<IntrinsicSizes>, mode: WritingMode, justify: AlignValue, justify_safe: bool) -> InlinePlan {
         let basis = inline_basis(space);
         let pb_inline = logical_inline_extent(edges);
-        let inline_style = match if mode.is_vertical() { style.height } else { style.width } {
-            LengthPctAuto::Stretch => LengthPctAuto::Auto,
-            value => value,
-        };
+        let inline_style = if mode.is_vertical() { style.height } else { style.width };
         let min_inline = if mode.is_vertical() { style.min_height } else { style.min_width };
         let max_inline = if mode.is_vertical() { style.max_height } else { style.max_width };
-        let min = bound_content(min_inline, Some(basis), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
-        let max = bound_content(max_inline, Some(basis), pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min);
+        let min = bound_auto(min_inline, Some(basis), pb_inline, style.box_sizing, 0.0, Some(basis)).unwrap_or(0.0).max(0.0);
+        let max = bound_auto(max_inline, Some(basis), pb_inline, style.box_sizing, f32::INFINITY, Some(basis)).unwrap_or(f32::INFINITY).max(min);
         let (start, end) = (edges.logical.margin.inline_start, edges.logical.margin.inline_end);
         if let Some(content) = forced {
             return InlinePlan { content: content.max(min).min(max).max(0.0), margin_inline_start: start.unwrap_or(0.0), margin_inline_end: end.unwrap_or(0.0) };
         }
-        let orthogonal_auto = inline_style.is_auto() && space.orthogonal;
-        let intrinsic_keyword = matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. }) || orthogonal_auto;
+        let orthogonal_auto = inline_style.is_auto_sizing() && space.orthogonal;
+        let intrinsic_keyword = inline_style.is_intrinsic_size() || orthogonal_auto;
         let Some(explicit) = bound_content(inline_style, Some(basis), pb_inline, style.box_sizing) else {
             let block_fit = !matches!(justify, AlignValue::Auto | AlignValue::Normal | AlignValue::Stretch);
             let available = (basis - start.unwrap_or(0.0) - end.unwrap_or(0.0) - pb_inline).max(0.0);
-            let content = match (inline_style, intrinsic) {
-                (LengthPctAuto::MinContent, Some(sizes)) => sizes.min_content,
-                (LengthPctAuto::MaxContent, Some(sizes)) => sizes.max_content,
-                (LengthPctAuto::FitContent, Some(sizes)) => sizes.max_content.min(available).max(sizes.min_content),
-                (LengthPctAuto::CalcSize { .. }, Some(sizes)) => inline_style.calc_size_basis(sizes.min_content, sizes.max_content, available, Some(basis)).unwrap_or(available),
-                (LengthPctAuto::Auto, Some(sizes)) => sizes.max_content.min(available).max(sizes.min_content),
-                _ => available,
+            let stretch = basis.is_finite().then(|| inline_style.stretch_size(available, Some(basis))).flatten();
+            let content = if let Some(size) = stretch {
+                size
+            } else if inline_style.is_auto_basis_calc() {
+                let auto = intrinsic.map_or(available, |sizes| sizes.max_content.min(available).max(sizes.min_content));
+                inline_style.calc_size_auto(auto, pb_inline, style.box_sizing, Some(basis))
+            } else {
+                match (inline_style, intrinsic) {
+                    (LengthPctAuto::MinContent, Some(sizes)) => sizes.min_content,
+                    (LengthPctAuto::MaxContent, Some(sizes)) => sizes.max_content,
+                    (LengthPctAuto::FitContent, Some(sizes)) => sizes.max_content.min(available).max(sizes.min_content),
+                    (LengthPctAuto::CalcSize { .. }, Some(sizes)) => inline_style.calc_size_basis(sizes.min_content, sizes.max_content, available, Some(basis)).unwrap_or(available),
+                    (LengthPctAuto::Auto | LengthPctAuto::Stretch, Some(sizes)) => sizes.max_content.min(available).max(sizes.min_content),
+                    _ => available,
+                }
             };
             let content = content.max(min).min(max).max(0.0);
             // A limit that narrows an `auto` size leaves room for `auto` margins.
@@ -2354,11 +2557,22 @@ mod inner {
         accum.min = accum.min.max(accum.spanning[0]);
         accum.max = accum.max.max(accum.spanning[1]);
         let available = basis.unwrap_or(accum.max.max(accum.min));
-        let calc_size = |value: LengthPctAuto| value
-            .calc_size_basis(accum.min, accum.max.max(accum.min), available, basis)
-            .map(|resolved| to_content_size(resolved, pb_inline, style.box_sizing));
+        let calc_size = |value: LengthPctAuto, auto_content: f32| {
+            if value.is_auto_basis_calc() {
+                Some(value.calc_size_auto(auto_content, pb_inline, style.box_sizing, basis))
+            } else {
+                value.calc_size_basis(accum.min, accum.max.max(accum.min), available, basis)
+                    .map(|resolved| to_content_size(resolved, pb_inline, style.box_sizing))
+            }
+        };
         let calc_bounds = if ignore_inline_style {
             None
+        } else if inline_style.is_auto_basis_calc() {
+            let max_content = accum.max.max(accum.min);
+            Some((
+                inline_style.calc_size_auto(accum.min, pb_inline, style.box_sizing, basis),
+                inline_style.calc_size_auto(max_content, pb_inline, style.box_sizing, basis),
+            ))
         } else {
             let max_content = accum.max.max(accum.min);
             let lo = inline_style.calc_size_basis(accum.min, accum.min, accum.min, basis);
@@ -2375,8 +2589,8 @@ mod inner {
             (None, Some(width)) => (width, width),
             (None, None) => (accum.min, accum.max.max(accum.min)),
         };
-        let min_w = if let Some(width) = calc_size(min_inline) { width.max(0.0) } else if min_inline.has_percentage() { 0.0 } else { bound_content(min_inline, basis, pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0) };
-        let max_w = (if let Some(width) = calc_size(max_inline) { width } else if max_inline.has_percentage() { f32::INFINITY } else { bound_content(max_inline, basis, pb_inline, style.box_sizing).unwrap_or(f32::INFINITY) }).max(min_w);
+        let min_w = if let Some(width) = calc_size(min_inline, 0.0) { width.max(0.0) } else if min_inline.has_percentage() { 0.0 } else { bound_content(min_inline, basis, pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0) };
+        let max_w = (if let Some(width) = calc_size(max_inline, f32::INFINITY) { width } else if max_inline.has_percentage() { f32::INFINITY } else { bound_content(max_inline, basis, pb_inline, style.box_sizing).unwrap_or(f32::INFINITY) }).max(min_w);
         min = min.max(min_w).min(max_w).max(0.0);
         max = max.max(min).max(min_w).min(max_w).max(min);
         IntrinsicSizes { min_content: min, max_content: max }

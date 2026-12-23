@@ -134,6 +134,25 @@ impl Document {
         self.element_neighbors(child)
     }
 
+    /// Restyle `parent` after all its children are detached in one pass.
+    pub(crate) fn restyle_for_emptied_parent(&mut self, parent: NodeId) {
+        self.forget_last_index(parent);
+        if let Some(rare) = self.rare_doc.as_deref_mut() {
+            rare.child_list_changes.remove(&parent);
+        }
+        let flags = self.selector_flags_of(parent);
+        if flags.is_empty() {
+            return;
+        }
+        if flags.contains(ElementSelectorFlags::HAS_EMPTY_SELECTOR) {
+            self.invalidate_relative_selector_ts_dependency(parent, TSStateForInvalidation::EMPTY);
+            self.apply_restyle_hint(parent, RestyleHint::restyle_subtree());
+        }
+        if flags.intersects(OWNER_FLAGS) {
+            self.apply_restyle_hint(parent, RestyleHint::RESTYLE_SELF);
+        }
+    }
+
     /// Restyle what depends on the children of `parent` being those that they are now. Siblings
     /// that match by their position wait for [`Self::settle_child_lists`].
     pub(crate) fn restyle_for_child_list_change(

@@ -542,6 +542,7 @@ impl DomHandle {
         let mut auto_changed = false;
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
             auto_changed = doc.layout.set_page_scroll(next.x, next.y);
+            doc.enqueue_visible_lazy_images();
             if auto_changed {
                 doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
             }
@@ -621,6 +622,7 @@ impl DomHandle {
             );
             let auto_changed = changed && doc.layout.recheck_auto_visibility();
             if changed {
+                doc.enqueue_visible_lazy_images();
                 doc.mark_damage(if auto_changed {
                     Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT
                 } else {
@@ -692,6 +694,7 @@ impl DomHandle {
                     },
                 );
                 let auto_changed = doc.layout.recheck_auto_visibility();
+                doc.enqueue_visible_lazy_images();
                 doc.mark_damage(if auto_changed {
                     Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT
                 } else {

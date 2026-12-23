@@ -6,6 +6,9 @@
 
 use std::collections::HashMap;
 
+mod page_cut;
+mod page_plan;
+
 use wave_dom::NodeId;
 use wave_layout::box_tree::BoxKind;
 use wave_layout::fragment::{Fragment, FragmentTree};
@@ -18,43 +21,15 @@ use crate::paint::render::root_scroll;
 use crate::paint::scene_record::{ImageInfo, RecordingScene};
 use crate::wave_doc::WaveDoc;
 
+use page_plan::lay_out_for_width;
+pub(crate) use page_plan::{plan_pages, PageSize, PageSizes, PlannedPage};
+
 const MAX_PAGES: u32 = 200;
 
 /// The document rows a print of pages `page_height` tall can reach: a band is
 /// at most a page tall, and there are at most [`MAX_PAGES`] of them.
 pub(crate) fn max_printed_height(page_height: u32) -> f64 {
     MAX_PAGES as f64 * page_height as f64
-}
-
-pub(crate) fn compute_page_bands(doc: &mut WaveDoc, height: u32) -> Vec<(f64, f64)> {
-    let node_ranges = collect_node_y_ranges(doc, max_printed_height(height) as f32);
-    let unbreakable = merge_break_intervals(&node_ranges);
-
-    let (forced_breaks, avoid_ranges) = collect_break_intents(doc);
-
-    let author_unbreakable = merge_break_intervals(&avoid_ranges);
-    let orphan_guards = merge_break_intervals(&collect_orphan_guards(doc));
-
-    let content_h = document_height(doc);
-    let page_height_f = height as f64;
-    let total_height = content_h.max(page_height_f);
-
-    let mut bands: Vec<(f64, f64)> = Vec::new();
-    let mut y_cur: f64 = 0.0;
-    while y_cur < total_height && (bands.len() as u32) < MAX_PAGES {
-        let y_next = select_band_end(
-            y_cur,
-            total_height,
-            page_height_f,
-            &forced_breaks,
-            &author_unbreakable,
-            &unbreakable,
-            &orphan_guards,
-        );
-        bands.push((y_cur, y_next));
-        y_cur = y_next;
-    }
-    bands
 }
 
 pub(crate) fn record_doc_pdf_scenes(
@@ -65,13 +40,17 @@ pub(crate) fn record_doc_pdf_scenes(
     images_ref: &mut HashMap<u64, ImageInfo>,
     seen_images: &mut Vec<u64>,
 ) -> Vec<u8> {
-    let bands = compute_page_bands(doc, content_h);
-    let total_pages = bands.len();
+    let first = PageSize {
+        width: content_w,
+        height: content_h,
+    };
+    let pages = plan_pages(doc, &PageSizes { first, later: None });
+    let total_pages = pages.len();
     let mut out: Vec<u8> = Vec::with_capacity(4);
     out.extend_from_slice(&(total_pages as u32).to_le_bytes());
     let mut scene = RecordingScene::for_pdf();
     let (mut page_bytes, mut pages_done) = (0usize, 0usize);
-    for (index, (y_top, y_bot)) in bands.into_iter().enumerate() {
+    for (index, page) in pages.iter().enumerate() {
         if pages_done > 0 {
             let remaining = total_pages - index;
             let average = page_bytes.checked_div(pages_done).unwrap_or(0);
@@ -85,8 +64,7 @@ pub(crate) fn record_doc_pdf_scenes(
         out.extend_from_slice(&0u32.to_le_bytes());
         record_doc_pdf_page(
             doc,
-            content_w,
-            (y_top, y_bot),
+            page,
             fonts_ref,
             images_ref,
             seen_images,
@@ -110,14 +88,16 @@ pub(crate) struct PdfPageBuffer<'a> {
 
 pub(crate) fn record_doc_pdf_page(
     doc: &mut WaveDoc,
-    content_w: u32,
-    (y_top, y_bot): (f64, f64),
+    page: &PlannedPage,
     fonts_ref: &mut HashMap<u64, (peniko::Blob<u8>, u32)>,
     images_ref: &mut HashMap<u64, ImageInfo>,
     seen_images: &mut Vec<u64>,
-    page: PdfPageBuffer<'_>,
+    buffer: PdfPageBuffer<'_>,
 ) {
-    let stripe_h = (y_bot - y_top).ceil().max(1.0) as u32;
+    let stripe_h = page.height().ceil().max(1.0) as u32;
+    let y_top = page.main.rows.0;
+    let shown_top = page.parts().map(|part| part.rows.0).fold(y_top, f64::min);
+    let shown_bottom = page.parts().map(|part| part.rows.1).fold(y_top, f64::max);
     // A page band moves the viewport scroll and the keep extent. Restore both before returning,
     // or the last band's scroll leaks into hit testing and geometry after the PDF stream ends.
     let entry_print = doc.dom.is_print_media();
@@ -125,7 +105,8 @@ pub(crate) fn record_doc_pdf_page(
     let entry_scroll = root_scroll(doc);
     doc.dom.set_media_type(true);
     doc.layout
-        .set_inline_keep_extent(Some((y_top as f32, y_bot as f32)));
+        .set_inline_keep_extent(Some((shown_top as f32, shown_bottom as f32)));
+    lay_out_for_width(doc, page.width);
     doc.layout.set_page_scroll(0.0, y_top as f32);
     {
         let WaveDoc {
@@ -133,21 +114,35 @@ pub(crate) fn record_doc_pdf_page(
         } = doc;
         layout.ensure_visible_inline_shaped(dom, text);
     }
-    let scene = page.scene;
+    let scene = buffer.scene;
     scene.reset_page();
     scene.set_render_region(y_top as u32, stripe_h);
-    let clip = PhysicalRect {
-        x: 0.0,
-        y: 0.0,
-        width: content_w as f32,
-        height: stripe_h as f32,
-    };
     // The replay paints the page's white background unless the caller omits it.
-    doc.paint_into_recording_scene(scene, clip, true);
-    scene.set_viewport(content_w, stripe_h, 0, y_top as u32);
+    if page.repeats_groups() {
+        for part in page.parts() {
+            doc.layout
+                .set_page_scroll(0.0, (part.rows.0 - part.place) as f32);
+            let clip = PhysicalRect {
+                x: part.columns.0,
+                y: part.place as f32,
+                width: part.columns.1 - part.columns.0,
+                height: (part.rows.1 - part.rows.0) as f32,
+            };
+            doc.paint_page_part(scene, clip);
+        }
+    } else {
+        let clip = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: page.width as f32,
+            height: page.height() as f32,
+        };
+        doc.paint_page(scene, clip);
+    }
+    scene.set_viewport(page.width, stripe_h, 0, y_top as u32);
     seen_images.extend(scene.image_hashes());
     crate::paint::render::cache_recorded_resources(scene, fonts_ref, images_ref);
-    scene.write_framed(page.out);
+    scene.write_framed(buffer.out);
     evict_recorded_page_layouts(doc);
     doc.layout.set_inline_keep_extent(entry_keep);
     doc.layout.set_page_scroll(entry_scroll.x, entry_scroll.y);

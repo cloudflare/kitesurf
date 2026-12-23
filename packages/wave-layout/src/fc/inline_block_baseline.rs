@@ -24,6 +24,12 @@ pub(super) fn is_table(ctx: &LayoutCtx<'_>, id: BoxId) -> bool {
     matches!(kind, Some(BoxKind::Table | BoxKind::AnonymousTableWrapper))
 }
 
+pub(super) fn hides_baselines(ctx: &LayoutCtx<'_>, id: BoxId) -> bool {
+    ctx.boxes
+        .style(id)
+        .is_some_and(|style| style.hides_baselines() || style.skips_contents())
+}
+
 fn scrolls(ctx: &LayoutCtx<'_>, id: BoxId) -> bool {
     let hides = |mode| !matches!(mode, OverflowMode::Visible | OverflowMode::Clip);
     let scrolls = |style: &BoxStyle| hides(style.overflow_x) || hides(style.overflow_y);
@@ -57,7 +63,7 @@ pub(super) fn inline_block_baseline(ctx: &LayoutCtx<'_>, mut fragment: FragmentI
                 style.float == FloatSide::None
                     && !matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
             });
-            if !in_flow || is_table(ctx, child.box_id) {
+            if !in_flow || is_table(ctx, child.box_id) || hides_baselines(ctx, child.box_id) {
                 continue;
             }
             let y = child.border_rect.y;

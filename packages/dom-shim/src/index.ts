@@ -13,6 +13,7 @@ import {
   ELEMENT_NODE,
   TEXT_NODE,
   COMMENT_NODE,
+  DOCUMENT_NODE,
   DOCTYPE_NODE,
   DOCUMENT_FRAGMENT_NODE,
   HTML_NS,
@@ -66,6 +67,7 @@ import {
   DocumentTypeNode,
   GenericNode,
   applyNodeInfo,
+  SHARED_TEXT_INFO,
 } from "./node-base.js";
 import {
   BRANDED_NODE,
@@ -316,6 +318,77 @@ const isFormOwnMember = (name: string): boolean => {
 const isArrayIndex = (name: string): boolean =>
   /^(?:0|[1-9]\d*)$/.test(name) && Number(name) < 4294967295;
 
+const NODE_IDENTITY_MISSING = -1;
+const NODE_IDENTITY_BUSY = -2;
+const NODE_IDENTITY_TEXT = -3;
+const NODE_IDENTITY_SHADOW_ROOT = -4;
+const NODE_IDENTITY_DOCUMENT = -5;
+
+const SHARED_SHADOW_ROOT_INFO: KsNodeIdentity = Object.freeze({
+  nodeType: DOCUMENT_FRAGMENT_NODE,
+  nodeName: "#document-fragment",
+  localName: "",
+  nodeValue: "",
+});
+const SHARED_DOCUMENT_INFO: KsNodeIdentity = Object.freeze({
+  nodeType: DOCUMENT_NODE,
+  nodeName: "#document",
+  localName: "",
+  nodeValue: "",
+});
+
+interface KnownTagEntry {
+  readonly info: KsNodeIdentity;
+  readonly cls: ReturnType<typeof resolveElementClass>;
+  readonly isNamedAccess: boolean;
+}
+
+let cachedTagTableSource = "";
+let cachedTagEntries: Array<KnownTagEntry | undefined> = [];
+
+function loadKnownTagEntries(table: string): Array<KnownTagEntry | undefined> {
+  if (table === cachedTagTableSource && cachedTagEntries.length > 0) return cachedTagEntries;
+  const sep = table.indexOf("|");
+  const htmlPart = sep < 0 ? table : table.slice(0, sep);
+  const svgPart = sep < 0 ? "" : table.slice(sep + 1);
+  const entries: Array<KnownTagEntry | undefined> = [undefined];
+  if (htmlPart.length > 0) {
+    for (const localName of htmlPart.split(",")) {
+      const info: KsNodeIdentity = Object.freeze({
+        nodeType: ELEMENT_NODE,
+        nodeName: localName.toUpperCase(),
+        localName,
+        nodeValue: "",
+      });
+      entries.push({
+        info,
+        cls: resolveElementClass(localName, HTML_NS),
+        isNamedAccess: localName === "form" || localName === "select",
+      });
+    }
+  }
+  if (svgPart.length > 0) {
+    for (const localName of svgPart.split(",")) {
+      const info: KsNodeIdentity = Object.freeze({
+        nodeType: ELEMENT_NODE,
+        nodeName: localName,
+        localName,
+        nodeValue: "",
+        namespaceURI: SVG_NS,
+      });
+      const markupNs = SHARED_SVG_TAGS.has(localName) ? HTML_NS : SVG_NS;
+      entries.push({
+        info,
+        cls: resolveElementClass(localName, markupNs),
+        isNamedAccess: false,
+      });
+    }
+  }
+  cachedTagTableSource = table;
+  cachedTagEntries = entries;
+  return entries;
+}
+
 const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocumentOpts) {
   initState(dom, opts.pageUrl, opts.initialCookieString, opts);
   installDetachedWrapperHooks(dom);
@@ -468,6 +541,55 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     return info.nodeType === ELEMENT_NODE ? sharedElementIdentity(info) : info;
   };
 
+  const knownTags =
+    typeof dom.nodeIdentityCode === "function" && typeof dom.identityTagTable === "function"
+      ? loadKnownTagEntries(dom.identityTagTable())
+      : null;
+
+  const wrapByIdentityCode = (nodeId: number): NodeBase | null | undefined => {
+    if (!knownTags) return undefined;
+    let code: number;
+    try {
+      code = dom.nodeIdentityCode(nodeId);
+    } catch {
+      return null;
+    }
+    if (code === NODE_IDENTITY_MISSING || code === NODE_IDENTITY_BUSY) return null;
+    if (code > 0) {
+      const entry = knownTags[code];
+      if (!entry) return undefined;
+      if (fragmentIds.size > 0 && fragmentIds.has(nodeId)) {
+        return new DocumentFragmentImpl(nodeId, entry.info);
+      }
+      const elemNsEntry = elemNs.size > 0 ? elemNs.get(nodeId) : undefined;
+      if (elemNsEntry) {
+        const Cls = resolveElementClass(entry.info.localName, elemNsEntry.ns);
+        const el = new Cls(nodeId, entry.info, InternalElementCtorToken);
+        return elemNsEntry.ns === HTML_NS && entry.isNamedAccess
+          ? makeNamedAccessProxy(el, entry.info.localName)
+          : el;
+      }
+      const el = new entry.cls(nodeId, entry.info, InternalElementCtorToken);
+      return entry.isNamedAccess ? makeNamedAccessProxy(el, entry.info.localName) : el;
+    }
+    if (code === NODE_IDENTITY_TEXT) {
+      let text: string;
+      try {
+        text = dom.textContent(nodeId);
+      } catch {
+        return null;
+      }
+      return new TextNode(nodeId, SHARED_TEXT_INFO, text);
+    }
+    if (code === NODE_IDENTITY_SHADOW_ROOT) {
+      return mintShadowRoot(nodeId, SHARED_SHADOW_ROOT_INFO);
+    }
+    if (code === NODE_IDENTITY_DOCUMENT) {
+      return new GenericNode(nodeId, SHARED_DOCUMENT_INFO);
+    }
+    return undefined;
+  };
+
   function nodeFor(nodeId: number, identity?: KsNodeIdentity): NodeBase | null {
     if (nodeId == null || nodeId < 0) return null;
     const cached = liveWrapper(nodeId);
@@ -480,6 +602,15 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       try {
         if (dom.parentId(nodeId) >= 0) return cached;
       } catch {}
+    }
+    if (!cached && identity === undefined && knownTags) {
+      const fast = wrapByIdentityCode(nodeId);
+      if (fast === null) return null;
+      if (fast !== undefined) {
+        fast._typeCheckSeq = ksState().mutationSeq | 0;
+        cache.set(nodeId, fast);
+        return fast;
+      }
     }
     const info = identity ?? readIdentity(nodeId);
     if (!info) {
@@ -502,10 +633,10 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     }
     let node;
     if (info.nodeType === ELEMENT_NODE) {
-      if (fragmentIds.has(nodeId)) {
+      if (fragmentIds.size > 0 && fragmentIds.has(nodeId)) {
         node = new DocumentFragmentImpl(nodeId, info);
       } else {
-        const elemNsEntry = elemNs.get(nodeId);
+        const elemNsEntry = elemNs.size > 0 ? elemNs.get(nodeId) : undefined;
         const isSvgMarkup = info.namespaceURI === SVG_NS && !SHARED_SVG_TAGS.has(info.localName);
         const markupNs = isSvgMarkup ? SVG_NS : HTML_NS;
         const elemNsValue = elemNsEntry ? elemNsEntry.ns : markupNs;

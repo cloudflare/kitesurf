@@ -19,6 +19,7 @@ import {
   nodeFor,
   activeElement,
   getRangeRects,
+  registerDocumentResetHook,
 } from "./state.js";
 import { KsEvent } from "./events/event.js";
 import { dispatchTrustedEvent } from "./events/dispatch.js";
@@ -102,6 +103,10 @@ const liveRanges = {
     }
   },
 };
+registerDocumentResetHook(() => {
+  liveRangeRefs.clear();
+  selectionRangeEntry = null;
+});
 
 function nodeLength(node: BoundaryNode | null | undefined): number {
   if (!node) return 0;

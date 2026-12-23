@@ -1110,6 +1110,166 @@ fn deep_blocks_inside_ruby_are_inline_level() {
 }
 
 #[test]
+fn an_annotation_leaves_at_most_its_font_size_beside_it() {
+    let style = "body{margin:0;font:20px/60px serif}i,b{display:inline-block;height:10px;width:20px}";
+    let page = Page::with_style(
+        style,
+        "<div><ruby><i style='width:200px'></i><rt style='font-size:10px'><b id=a></b> <b id=b></b></rt></ruby></div>\
+         <div><ruby><i style='width:200px'></i><rt style='font-size:10px'><b id=c></b><b id=d></b></rt></ruby></div>",
+    );
+    for (id, x) in [("#a", 10.0), ("#b", 170.0), ("#c", 80.0), ("#d", 100.0)] {
+        assert_close(page.rect(id)[0], x, 0.05, &format!("{id} x"));
+    }
+}
+
+#[test]
+fn a_space_between_boxes_counts_as_text_of_the_base() {
+    let style = "body{margin:0;font:20px/60px Ahem}i,b{display:inline-block;height:4px;width:20px}
+        div{display:flow-root}";
+    let note = "<rt><b></b></rt>";
+    let page = Page::with_ahem(
+        style,
+        &format!(
+            "<div><ruby><i></i> <i></i><rt id=a><b></b></rt></ruby></div>\
+             <div><ruby><i></i>X<i></i><rt id=b><b></b></rt></ruby></div>\
+             <div><ruby><i></i> <rt id=c><b></b></rt></ruby></div><div><ruby><i></i>{note}</ruby></div>"
+        ),
+    );
+    let (kept, text, collapsed) = (page.rect("#a")[1], page.rect("#b")[1], page.rect("#c")[1]);
+    assert_close(text - kept, 60.0, 0.05, "a kept space is as high as text");
+    assert_close(collapsed - text, 72.0, 0.05, "a collapsed space has no height");
+}
+
+#[test]
+fn an_annotation_uses_the_borders_and_margins_of_the_line_above() {
+    let style = "body{margin:0;font:20px/20px Ahem}div{display:flow-root}
+        rt{font-size:50px;line-height:50px}i{display:inline-block;width:20px}";
+    let cases = [
+        ("<i style='border-bottom:10px solid'>x</i>", 90.0),
+        ("<i style='margin-bottom:10px'>x</i>", 90.0),
+        ("<i style='border:3px solid;margin:4px 0;padding:5px 0'>x</i>", 100.0),
+        ("<i style='padding-bottom:10px'>x</i>", 100.0),
+        ("<i style='height:20px;margin-bottom:10px'></i>", 100.0),
+        ("<i style='height:30px;vertical-align:middle'></i>", 100.0),
+        ("<i style='height:30px;vertical-align:bottom'></i>", 100.0),
+    ];
+    for (above, height) in cases {
+        let page = Page::with_ahem(style, &format!("<div id=a>{above}<br><ruby>a<rt>b</rt></ruby></div>"));
+        assert_close(page.rect("#a")[3], height, 0.05, above);
+    }
+}
+
+#[test]
+fn an_abspos_box_follows_the_content_of_its_base() {
+    let style = "body{margin:0;font:20px/60px serif}i,b{display:inline-block;height:10px;width:20px}
+        .w{width:100px}u{position:absolute;width:10px;height:10px}div{display:flow-root}";
+    let note = "<rt><b class=w></b></rt>";
+    let page = Page::with_style(
+        style,
+        &format!(
+            "<div><i></i><ruby><u id=a></u>{note}</ruby></div>\
+             <div><i></i><ruby><i></i><u id=b></u>{note}</ruby></div>\
+             <div><i></i><ruby><u id=c></u><i></i>{note}</ruby></div>"
+        ),
+    );
+    for (id, x) in [("#a", 70.0), ("#b", 120.0), ("#c", 20.0)] {
+        assert_close(page.rect(id)[0], x, 0.05, &format!("{id} x"));
+    }
+}
+
+#[test]
+fn a_nested_column_is_spread_with_the_base_around_it() {
+    let style = "body{margin:0;font:20px/60px serif}i,b{display:inline-block;height:10px;width:20px}
+        rt>b{width:16px}rt>b.w{width:100px}";
+    let note = "<rt><b class=w></b></rt>";
+    let page = Page::with_style(
+        style,
+        &format!(
+            "<div><ruby><ruby id=an><i id=a1></i><rt id=at><b></b></rt></ruby><i id=a2></i>{note}</ruby></div>\
+             <div><ruby><i id=b1></i>a b<i id=b2></i>{note}</ruby></div>\
+             <div><ruby style='ruby-align:space-between'><i id=c1></i><i id=c2></i>{note}</ruby></div>"
+        ),
+    );
+    for (id, x, width) in [
+        ("#an", 0.0, 50.0),
+        ("#a1", 30.0, 20.0),
+        ("#at", 0.0, 20.0),
+        ("#a2", 50.0, 20.0),
+        ("#c1", 30.0, 20.0),
+        ("#c2", 50.0, 20.0),
+    ] {
+        let rect = page.rect(id);
+        assert_close(rect[0], x, 0.05, &format!("{id} x"));
+        assert_close(rect[2], width, 0.05, &format!("{id} width"));
+    }
+    let (start, end) = (page.rect("#b1")[0], 100.0 - page.rect("#b2")[0] - 20.0);
+    assert_close(start, end, 0.05, "space beside a base with one gap");
+}
+
+#[test]
+fn annotations_use_the_padding_and_the_next_line() {
+    let style = "body{margin:0;font:10px/60px Ahem}.c{display:flow-root}ruby{ruby-position:under}
+        i,b{display:inline-block;width:20px;height:20px}rt>b{height:50px}";
+    let ruby = "<ruby><i></i><rt><b></b></rt></ruby>";
+    let page = Page::with_ahem(
+        style,
+        &format!(
+            "<div class=c id=a>{ruby}<br><i id=a1></i></div>\
+             <div class=c id=b>{ruby}<br>X<i id=b1 style='height:0'></i></div>\
+             <div class=c id=p style='padding-bottom:5px'>{ruby}</div>"
+        ),
+    );
+    for (id, y, height) in [
+        ("#a", 0.0, 130.0),
+        ("#a1", 83.0, 20.0),
+        ("#b", 130.0, 120.0),
+        ("#b1", 223.0, 0.0),
+        ("#p", 250.0, 83.0),
+    ] {
+        let rect = page.rect(id);
+        assert_close(rect[1], y, 0.05, &format!("{id} y"));
+        assert_close(rect[3], height, 0.05, &format!("{id} height"));
+    }
+}
+
+#[test]
+fn lines_do_not_break_after_the_white_space_that_ends_a_ruby() {
+    let page = Page::with_style(
+        "body{margin:0;font:20px/20px monospace}rt{font:10px/10px monospace}div{width:40px}",
+        "<div><ruby id=r1>a<rt>x</rt> </ruby> <span id=s1>word</span></div>\
+         <div><ruby id=r2>a<rt>x</rt></ruby> <span id=s2>word</span></div>\
+         <div><ruby id=r3>a<rt>x</rt>b </ruby><span id=s3>word</span></div>\
+         <div><ruby id=r4>aaaa<rt id=t4>x</rt><rt id=t5>yyy</rt></ruby></div>",
+    );
+    let top = |id: &str| page.rect(id)[1];
+    assert_close(top("#s1"), top("#r1"), 0.5, "white space alone at the end of the ruby");
+    assert!(top("#s2") > top("#r2") + 10.0, "a space after the ruby is a break");
+    assert!(top("#s3") > top("#r3") + 10.0, "so is one after visible text in the ruby");
+    assert_close(top("#t5"), top("#t4"), 0.5, "an empty base after a letter stays beside it");
+}
+
+#[test]
+fn end_edge_of_a_ruby_does_not_wrap_its_content() {
+    let boxes = "<i></i><i></i><i></i>";
+    let page = Page::with_style(
+        "body{margin:0;font:10px/10px monospace}div{width:60px}ruby,span{padding-right:40px}\
+         i{display:inline-block;width:20px;height:10px}",
+        &format!(
+            "<div id=a><ruby id=r>{boxes}</ruby></div><div id=b><span id=s>{boxes}</span></div>\
+             <div id=c><b style=\"padding-right:9px\"><ruby id=n>{boxes}</ruby></b></div>"
+        ),
+    );
+    let one_line = page.rect("#a")[3];
+    assert_close(page.rect("#r")[2], 100.0, 0.05, "the ruby overflows the line");
+    assert_close(page.rect("#c")[3], one_line, 0.05, "so does a box that ends with it");
+    assert!(
+        page.rect("#b")[3] > one_line * 1.5,
+        "the end edge of any other box still wraps: {:?}",
+        page.rect("#b")
+    );
+}
+
+#[test]
 fn first_line_moves_annotations_under_the_base() {
     let style = "body{margin:0;font:20px/20px monospace}rt{font:10px/10px monospace}div::first-line{ruby-position:under}";
     let page = Page::with_style(

@@ -84,6 +84,54 @@ fn a_canvas_draws_the_picture_its_source_has_now() {
 }
 
 #[test]
+fn an_svg_is_drawn_with_the_pixels_of_the_canvas() {
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    let draw = |size: &str, ops: &str, points: [(i32, i32); 4]| {
+        let dom = DomHandle::new(
+            "<!doctype html><img src='/a.svg'><canvas></canvas>",
+            "https://page.test/",
+        );
+        dom.resolve_layout();
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' {size}><rect width='50%' height='100%' \
+             fill='red'/><rect x='50%' width='50%' height='100%' fill='blue'/></svg>"
+        );
+        assert!(dom.deliver_resource(1, svg.into_bytes()));
+        let img = dom.query_selector("img").unwrap() as u32;
+        let canvas = dom.query_selector("canvas").unwrap() as u32;
+        let ops = ops.replace("IMG", &format!(r#""o":"drawImage","s":"img","id":{img}"#));
+        dom.canvas_apply_ops(canvas, &format!(r#"[{{"o":"resize","a":[40,40]}},{ops}]"#));
+        points.map(|(x, y)| dom.canvas_get_image_data(canvas, x, y, 1, 1))
+    };
+    let own_size = "width='4' height='4'";
+    let small = draw(
+        own_size,
+        r#"{IMG,"a":[0,0]}"#,
+        [(1, 3), (2, 3), (4, 3), (1, 4)],
+    );
+    assert_eq!(small, [RED, BLUE, [0; 4], [0; 4]]);
+    let points = [(19, 39), (20, 39), (0, 0), (39, 0)];
+    let large = [RED, BLUE, RED, BLUE];
+    assert_eq!(draw(own_size, r#"{IMG,"a":[0,0,40,40]}"#, points), large);
+    assert_eq!(
+        draw(own_size, r#"{IMG,"a":[1,1,2,2,0,0,40,40]}"#, points),
+        large
+    );
+    let scaled = r#"{"o":"scale","a":[10,10]},{IMG,"a":[0,0]}"#;
+    assert_eq!(draw(own_size, scaled, points), large);
+    // Without a size of its own, the image takes that of the canvas.
+    let whole = r#"{IMG,"a":[0,0]}"#;
+    assert_eq!(draw("", whole, points), large);
+    let wide = draw(
+        "viewBox='0 0 40 20'",
+        whole,
+        [(19, 19), (20, 19), (0, 20), (39, 20)],
+    );
+    assert_eq!(wide, [RED, BLUE, [0; 4], [0; 4]]);
+}
+
+#[test]
 fn srcdoc_paints_inside_the_content_box_until_a_frame_bitmap_arrives() {
     let dom = DomHandle::new(
         r#"<!doctype html><style>body{margin:0;background:lime}iframe{display:block;border:2px solid black}</style>

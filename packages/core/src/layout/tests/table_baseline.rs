@@ -592,6 +592,35 @@ fn a_caption_does_not_supply_the_collapsed_border_style() {
     );
 }
 
+// CSS 2.1 §17.5.3: a row holds what its cells have above and below their shared baseline.
+#[test]
+fn a_row_grows_until_its_baseline_aligned_cells_fit() {
+    let row_height = |cells: &str| {
+        let dom = laid_out(&format!(
+            "<!doctype html><style>table {{ border-spacing: 0; font-size: 10px; line-height: 20px }} \
+             td {{ padding: 0; vertical-align: baseline }}</style>\
+             <table><tr id=row>{cells}</tr></table>"
+        ));
+        rect(&dom, "#row").3
+    };
+    let cases = [
+        ("<td style='padding-top:20px'>x<td style='padding-bottom:20px'>x", 60.0),
+        ("<td style='padding-top:20px'>x<td style='padding-bottom:20px;vertical-align:top'>x", 40.0),
+        ("<td style='padding-top:20px'>x<td style='padding-bottom:20px'>", 40.0),
+        ("<td>x<td style='height:40px'>", 40.0),
+        ("<td style='padding-top:20px'>x<td style='height:40px'>x", 40.0),
+    ];
+    for (cells, expected) in cases {
+        let got = row_height(cells);
+        assert!(close(got, expected), "{cells}: got {got}, expected {expected}");
+    }
+    let with_block = row_height("<td>x<td><div style='height:60px;width:9px'></div>");
+    assert!(
+        with_block > 61.0 && with_block < 80.0,
+        "the text hangs below the end of the block: {with_block}"
+    );
+}
+
 // Negative control: `vertical-align: top` cells are not baseline aligned, so their
 // padding still stacks their first lines apart.
 #[test]

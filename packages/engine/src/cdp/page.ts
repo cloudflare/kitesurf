@@ -279,6 +279,7 @@ const MIN_ACK_POLL_INTERVAL_MS = 2;
 const MAX_ACK_POLL_INTERVAL_MS = 8;
 const DEFAULT_PDF_PAPER_WIDTH_INCHES = 8.5;
 const DEFAULT_PDF_PAPER_HEIGHT_INCHES = 11;
+const DEFAULT_PDF_MARGIN_INCHES = 1 / 2.54;
 const MAX_PDF_MARGIN_INCHES = 50;
 const MAX_NAVIGATION_ERROR_SAMPLES = 3;
 const MAX_NAVIGATION_ERROR_PREVIEW_CHARS = 120;
@@ -747,17 +748,30 @@ function finitePdfNumber(value: unknown): number | undefined {
 }
 
 // PageScript JSON crosses an isolate boundary; narrow it before applying PDF settings.
+// Returns the layouts of the even and of the odd pages after the first one, if they differ.
 function applyPdfPageBoxJson(
   json: string,
   preferCSSPageSize: boolean,
   layout: PdfPageLayout,
-): void {
+): PdfPageLayout[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(json);
   } catch {
-    return;
+    return [];
   }
+  if (!isRecord(parsed)) return [];
+  const boxes: unknown[] = Array.isArray(parsed.laterPages) ? parsed.laterPages : [];
+  const later = boxes.map((box) => {
+    const laterLayout = { ...layout };
+    applyPdfPageBox(box, preferCSSPageSize, laterLayout);
+    return laterLayout;
+  });
+  applyPdfPageBox(parsed, preferCSSPageSize, layout);
+  return later;
+}
+
+function applyPdfPageBox(parsed: unknown, preferCSSPageSize: boolean, layout: PdfPageLayout): void {
   if (!isRecord(parsed) || Array.isArray(parsed)) return;
 
   const widthPt = finitePdfNumber(parsed.widthPt);
@@ -776,14 +790,15 @@ function applyPdfPageBoxJson(
     layout.cssPageSize = true;
   }
   if (parsed.hasMargin === true) {
-    const marginPx = (point: unknown): number => {
+    // A side that no page rule sets is null and keeps the margin of the request.
+    const marginPx = (point: unknown, requested: number): number => {
       const value = finitePdfNumber(point);
-      return value !== undefined && value > 0 ? value * ptToCssPx : 0;
+      return value === undefined ? requested : Math.max(0, Math.round(value * ptToCssPx));
     };
-    layout.marginTopPx = marginPx(parsed.marginTopPt);
-    layout.marginRightPx = marginPx(parsed.marginRightPt);
-    layout.marginBottomPx = marginPx(parsed.marginBottomPt);
-    layout.marginLeftPx = marginPx(parsed.marginLeftPt);
+    layout.marginTopPx = marginPx(parsed.marginTopPt, layout.marginTopPx);
+    layout.marginRightPx = marginPx(parsed.marginRightPt, layout.marginRightPx);
+    layout.marginBottomPx = marginPx(parsed.marginBottomPt, layout.marginBottomPx);
+    layout.marginLeftPx = marginPx(parsed.marginLeftPt, layout.marginLeftPx);
   }
 }
 
@@ -1063,6 +1078,7 @@ export const pageDomain = defineDomain("Page", {
       target.docCspReportOnly = null;
       target.docCharset = null;
       target.docContentType = null;
+      target.docDefaultStyle = null;
       target.crossOriginIsolated = false;
       // Scan every document, synthetic origin included: the scan is what puts its scripts
       // through the script gate and into the bundle.
@@ -1293,9 +1309,10 @@ export const pageDomain = defineDomain("Page", {
         const landscape = req.params?.landscape === true;
         const preferCSSPageSize = req.params?.preferCSSPageSize === true;
         const omitBackground = req.params?.omitBackground === true;
-        const readMarginIn = (v: unknown) =>
+        // Margins count in whole points, and the page is laid out in whole pixels.
+        const readMarginIn = (v: unknown = DEFAULT_PDF_MARGIN_INCHES) =>
           typeof v === "number" && Number.isFinite(v) && v > 0
-            ? Math.min(v, MAX_PDF_MARGIN_INCHES) * inchToPx
+            ? Math.round((Math.floor(Math.min(v, MAX_PDF_MARGIN_INCHES) * 72) * inchToPx) / 72)
             : 0;
         const printBackground = req.params?.printBackground === true;
         const pdfLayout: PdfPageLayout = {
@@ -1347,18 +1364,28 @@ export const pageDomain = defineDomain("Page", {
             clearTimerIfSet(pdfGraceTimer);
           }
         }
+        let laterLayouts: PdfPageLayout[] = [];
         // pageBoxJson flushes layout, so read it after the drain's font upgrade dirties it.
         try {
           const pbResp = await stubQueryDom(pdfPs, "pageBoxJson", {});
           if (pbResp?.ok && typeof pbResp.json === "string") {
-            applyPdfPageBoxJson(pbResp.json, preferCSSPageSize, pdfLayout);
+            laterLayouts = applyPdfPageBoxJson(pbResp.json, preferCSSPageSize, pdfLayout);
           }
         } catch {}
-        if (landscape && !pdfLayout.cssPageSize) {
-          const tmp = pdfLayout.width;
-          pdfLayout.width = pdfLayout.height;
-          pdfLayout.height = tmp;
+        for (const layout of [pdfLayout, ...laterLayouts]) {
+          if (!landscape || layout.cssPageSize) continue;
+          const tmp = layout.width;
+          layout.width = layout.height;
+          layout.height = tmp;
         }
+        const laterPages = laterLayouts.flatMap((layout) => [
+          layout.width,
+          layout.height,
+          layout.marginTopPx,
+          layout.marginRightPx,
+          layout.marginBottomPx,
+          layout.marginLeftPx,
+        ]);
         let bgSuppressed = false;
         if (!printBackground) {
           try {
@@ -1379,6 +1406,7 @@ export const pageDomain = defineDomain("Page", {
               marginRight: pdfLayout.marginRightPx,
               marginBottom: pdfLayout.marginBottomPx,
               marginLeft: pdfLayout.marginLeftPx,
+              ...(laterPages.length > 0 ? { laterPages } : {}),
             }),
           );
           if (viaRenderer.ok && viaRenderer.bytes && viaRenderer.bytes.length > 0) {
@@ -1777,6 +1805,7 @@ async function navigatePage(
   target.docReferrer = null;
   target.docCharset = null;
   target.docContentType = null;
+  target.docDefaultStyle = null;
   target.crossOriginIsolated = false;
   teardownOopifStubs(target, "parent navigate", ctx);
   ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "parent navigate");
@@ -2053,6 +2082,7 @@ async function navigatePage(
     target.docReferrerPolicy = resp.headers.get("referrer-policy");
     target.docCsp = resp.headers.get("content-security-policy");
     target.docCspReportOnly = resp.headers.get("content-security-policy-report-only");
+    target.docDefaultStyle = docKind === "html" ? resp.headers.get("default-style") : null;
     target.crossOriginIsolated = crossOriginIsolatedFromHeaders(resp.headers);
     recordNavigationHistory(target, finalUrl, req.params?.transitionType ?? "typed");
 
@@ -3172,6 +3202,7 @@ async function pushNavigateToPageScriptInner(
           expectIframeInstalls: owesIframeInstalls,
           ...(target.docCharset ? { charset: target.docCharset } : {}),
           ...(target.docContentType ? { contentType: target.docContentType } : {}),
+          ...(target.docDefaultStyle ? { defaultStyle: target.docDefaultStyle } : {}),
           ...((target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme) !== undefined
             ? { darkColorScheme: target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme }
             : {}),
@@ -6182,6 +6213,7 @@ async function loadChildFrame(
   };
   let html: string;
   let docBytes: number;
+  let defaultStyle: string | undefined;
   const srcdoc = frame.srcdoc;
   if (srcdoc !== null) {
     // srcdoc wins over src and has no network document; relative URLs use the embedder's base.
@@ -6281,6 +6313,7 @@ async function loadChildFrame(
     }
     // Read before the grandchildren below are discovered and fetched.
     frame.referrerPolicy = resp.headers.get("referrer-policy");
+    defaultStyle = resp.headers.get("default-style") ?? undefined;
     try {
       // Cap the read at what this navigation's child-document budget still admits.
       const read = await readCappedBytes(
@@ -6352,7 +6385,7 @@ async function loadChildFrame(
     return;
   }
   try {
-    frame.dom = createDom(html, docBaseUrl, false);
+    frame.dom = createDom(html, docBaseUrl, false, defaultStyle);
     budget.bytes += docBytes;
     frame.domBytes = docBytes;
     frame.domBudget = budget;

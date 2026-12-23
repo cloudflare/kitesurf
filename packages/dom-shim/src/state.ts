@@ -10,7 +10,6 @@ import type { HistoryHandling } from "@kitesurf/jsrpc-types/page-script";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
 import type { ShimWindow } from "./window.js";
 import type {
-  AttrCls as Attr,
   DOMTokenListCls,
   DocumentFragmentImpl,
   HtmlCollectionCls,
@@ -107,14 +106,29 @@ export interface AuthOffsetMetricsSnapshot {
   height: number;
 }
 
-export interface ListenerEntry {
-  listener: Function | { handleEvent?: unknown };
-  capture: boolean;
-  once: boolean;
-  passive: boolean;
-  internal?: boolean;
-  detachAbort?: () => void;
+export type ListenerCallback = Function | { handleEvent?: unknown };
+
+// Pack listener booleans, removal state, and IDL handler identity into one Smi so single-listener
+// targets stay small and dispatch checks removal in O(1).
+export const LISTENER_CAPTURE = 1;
+export const LISTENER_ONCE = 2;
+export const LISTENER_PASSIVE = 4;
+export const LISTENER_INTERNAL = 8;
+export const LISTENER_REMOVED = 16;
+export const LISTENER_HANDLER = 32;
+
+export class ListenerRecord {
+  type: string;
+  listener: ListenerCallback;
+  flags: number;
+  constructor(type: string, listener: ListenerCallback, flags: number) {
+    this.type = type;
+    this.listener = listener;
+    this.flags = flags;
+  }
 }
+
+export type TargetListenerStore = ListenerRecord | ListenerRecord[] | Map<string, ListenerRecord[]>;
 
 // How the page URL changes. "hash" pushed a session history entry and "hashReplace" replaced the
 // current one; "traverse" moved to another entry and comes with the distance.
@@ -312,7 +326,7 @@ export function setCookieString(s: string): void {
   cookieString = typeof s === "string" ? s : "";
 }
 
-export const listenerRegistry = new Map<string, Map<string, ListenerEntry[]>>();
+export const listenerRegistry = new Map<string, TargetListenerStore>();
 
 export const WINDOW_KEY = "window";
 
@@ -512,17 +526,31 @@ export function nodePeek(nodeId: number): NodeBase | null {
   return nodePeekFn ? nodePeekFn(nodeId) : null;
 }
 
-type MakeNodeList = <T extends NodeBase>(source: number | (() => T[])) => NodeListCls<T>;
+export type CollectionSeqKind =
+  | "mutation"
+  | "tree"
+  | "class"
+  | "name"
+  | "form"
+  | "select"
+  | "label";
+type MakeNodeList = <T extends NodeBase>(
+  source: number | (() => T[]),
+  owner?: object | null,
+  seqKind?: CollectionSeqKind,
+) => NodeListCls<T>;
 type MakeHtmlCollection = {
   (
     getList: () => Element[],
     protoCls?: undefined,
     extras?: Record<string | symbol, unknown>,
+    seqKind?: CollectionSeqKind,
   ): HtmlCollectionCls;
   <T extends HtmlCollectionCls>(
     getList: () => Element[],
     protoCls: { prototype: T },
     extras?: Record<string | symbol, unknown>,
+    seqKind?: CollectionSeqKind,
   ): T;
 };
 type AttrConstructor = typeof import("./collections.js").AttrCls;
@@ -533,9 +561,9 @@ type QualifiedNameFilter = typeof import("./collections.js").filterByQualifiedNa
 type StyleSheetStubFactory = typeof import("./collections.js").makeStyleSheetStub;
 let makeNodeListFn: MakeNodeList | null = null;
 let makeHtmlCollectionFn: MakeHtmlCollection | null = null;
-type MakeChildrenCollection = (parentId: number) => HtmlCollectionCls;
+type MakeChildrenCollection = (parentId: number, owner?: object | null) => HtmlCollectionCls;
 let makeChildrenCollectionFn: MakeChildrenCollection | null = null;
-type MakeTreeCollection = (getList: () => Element[]) => HtmlCollectionCls;
+type MakeTreeCollection = (getList: () => Element[], owner?: object | null) => HtmlCollectionCls;
 let makeTreeCollectionFn: MakeTreeCollection | null = null;
 type MakeDOMTokenList = (
   el: Element,
@@ -543,12 +571,7 @@ type MakeDOMTokenList = (
   supported?: ReadonlySet<string>,
 ) => DOMTokenListCls;
 let makeDOMTokenListFn: MakeDOMTokenList | null = null;
-type MakeNamedNodeMap = (
-  list: Attr[],
-  byName: Record<string, Attr>,
-  owner?: Element | null,
-  refresh?: (() => void) | null,
-) => NamedNodeMapCls;
+type MakeNamedNodeMap = (owner: Element) => NamedNodeMapCls;
 let makeNamedNodeMapFn: MakeNamedNodeMap | null = null;
 export function setMakeNodeList(fn: MakeNodeList): void {
   makeNodeListFn = fn;
@@ -570,32 +593,43 @@ export function setMakeNamedNodeMap(fn: MakeNamedNodeMap): void {
 }
 export function makeNodeList<T extends NodeBase = NodeBase>(
   source: number | (() => T[]),
+  owner?: object | null,
+  seqKind?: CollectionSeqKind,
 ): NodeListCls<T> {
-  return makeNodeListFn!(source);
+  return makeNodeListFn!(source, owner, seqKind);
 }
 export function makeHtmlCollection(
   getList: () => Element[],
   protoCls?: undefined,
   extras?: Record<string | symbol, unknown>,
+  seqKind?: CollectionSeqKind,
 ): HtmlCollectionCls;
 export function makeHtmlCollection<T extends HtmlCollectionCls>(
   getList: () => Element[],
   protoCls: { prototype: T },
   extras?: Record<string | symbol, unknown>,
+  seqKind?: CollectionSeqKind,
 ): T;
 export function makeHtmlCollection(
   getList: () => Element[],
   protoCls?: { prototype: HtmlCollectionCls },
   extras?: Record<string | symbol, unknown>,
+  seqKind?: CollectionSeqKind,
 ): HtmlCollectionCls {
-  if (protoCls === undefined) return makeHtmlCollectionFn!(getList, undefined, extras);
-  return makeHtmlCollectionFn!(getList, protoCls, extras);
+  if (protoCls === undefined) return makeHtmlCollectionFn!(getList, undefined, extras, seqKind);
+  return makeHtmlCollectionFn!(getList, protoCls, extras, seqKind);
 }
-export function makeChildrenCollection(parentId: number): HtmlCollectionCls {
-  return makeChildrenCollectionFn!(parentId);
+export function makeChildrenCollection(parentId: number, owner?: object | null): HtmlCollectionCls {
+  return makeChildrenCollectionFn!(parentId, owner);
 }
-export function makeTreeCollection(getList: () => Element[]): HtmlCollectionCls {
-  return makeTreeCollectionFn!(getList);
+export function makeTreeCollection(
+  getList: () => Element[],
+  owner?: object | null,
+): HtmlCollectionCls {
+  return makeTreeCollectionFn!(getList, owner);
+}
+export function makeClassCollection(getList: () => Element[]): HtmlCollectionCls {
+  return makeHtmlCollectionFn!(getList, undefined, undefined, "class");
 }
 export function makeDOMTokenList(
   el: Element,
@@ -604,13 +638,8 @@ export function makeDOMTokenList(
 ): DOMTokenListCls {
   return makeDOMTokenListFn!(el, attr, supported);
 }
-export function makeNamedNodeMap(
-  list: Attr[],
-  byName: Record<string, Attr>,
-  owner?: Element | null,
-  refresh?: (() => void) | null,
-): NamedNodeMapCls {
-  return makeNamedNodeMapFn!(list, byName, owner, refresh);
+export function makeNamedNodeMap(owner: Element): NamedNodeMapCls {
+  return makeNamedNodeMapFn!(owner);
 }
 
 function wired<T>(slot: T | null, name: string): T {

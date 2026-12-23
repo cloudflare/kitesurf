@@ -129,25 +129,12 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
     }
 
     fn background_image(&self, _node: NodeId, url: &str) -> Option<(u64, f32, f32)> {
-        match self.doc.image_cache.get(url)? {
-            CoreImageData::Raster {
-                hash,
-                width,
-                height,
-                ..
-            } => Some((*hash, *width as f32, *height as f32)),
-            CoreImageData::Svg {
-                hash,
-                natural_width,
-                natural_height,
-                aspect_ratio,
-                ..
-            } => {
-                let (width, height) =
-                    svg_background_intrinsic(*natural_width, *natural_height, *aspect_ratio);
-                Some((*hash, width, height))
-            }
-        }
+        background_image_entry(self.doc, url)
+    }
+
+    fn content_image(&self, box_id: BoxId) -> Option<(u64, f32, f32)> {
+        let url = self.doc.layout.boxes().content_image_url(box_id)?;
+        background_image_entry(self.doc, url)
     }
 
     fn background_image_work(&self, _node: NodeId, url: &str) -> Option<u64> {
@@ -206,6 +193,28 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
 
     fn pseudo_box(&self, box_id: BoxId) -> Option<PseudoSource> {
         self.doc.layout.boxes().pseudo_box(box_id)
+    }
+}
+
+fn background_image_entry(doc: &WaveDoc, url: &str) -> Option<(u64, f32, f32)> {
+    match doc.image_cache.get(url)? {
+        CoreImageData::Raster {
+            hash,
+            width,
+            height,
+            ..
+        } => Some((*hash, *width as f32, *height as f32)),
+        CoreImageData::Svg {
+            hash,
+            natural_width,
+            natural_height,
+            aspect_ratio,
+            ..
+        } => {
+            let (width, height) =
+                svg_background_intrinsic(*natural_width, *natural_height, *aspect_ratio);
+            Some((*hash, width, height))
+        }
     }
 }
 
@@ -359,6 +368,7 @@ pub(crate) struct WaveRecordingSink<'a> {
     /// The part of the scene that shows. Large SVGs are often only partly in it.
     /// It is `None` if that is not known.
     frame: Option<Rect>,
+    is_page_part: bool,
     /// How deep in the scene each open layer with a filter is. These can move what is drawn into
     /// the frame.
     filter_depths: Vec<u32>,
@@ -386,6 +396,7 @@ impl<'a> WaveRecordingSink<'a> {
             pattern_stack: Vec::new(),
             images_by_hash: FxHashMap::default(),
             frame: None,
+            is_page_part: false,
             filter_depths: Vec::new(),
             font_bounds: FxHashMap::default(),
         }
@@ -405,6 +416,21 @@ impl<'a> WaveRecordingSink<'a> {
         }
         let frame = Rect::new(0.0, 0.0, f64::from(clip.width), f64::from(clip.height));
         sink.frame = Some(frame.inflate(FRAME_MARGIN, FRAME_MARGIN));
+        sink
+    }
+
+    /// Create a sink for the part of the viewport in `clip`, which keeps its place in the scene. It
+    /// is smaller by half a layout unit, so that lines which only touch the part stay out of it.
+    pub(crate) fn for_page_part(
+        scene: &'a mut RecordingScene,
+        doc: &'a WaveDoc,
+        clip: PhysicalRect,
+    ) -> Self {
+        let mut sink = Self::new(scene, doc);
+        let (left, top) = (f64::from(clip.x), f64::from(clip.y));
+        let (right, bottom) = (left + f64::from(clip.width), top + f64::from(clip.height));
+        sink.frame = Some(Rect::new(left, top, right, bottom).inset(-1.0 / 128.0));
+        sink.is_page_part = true;
         sink
     }
 
@@ -861,7 +887,7 @@ impl<'a> WaveRecordingSink<'a> {
                 if self.is_outside(bounds, image_transform) {
                     return;
                 }
-                if self.doc.dims_only_images {
+                if self.doc.dims_only_images && !self.scene.raw_images {
                     // The renderer decodes it like the other images of the page, and keeps that
                     // for the next frames.
                     let (width, height) = (to_u32(size.width()), to_u32(size.height()));
@@ -1059,6 +1085,24 @@ impl<'a> WaveRecordingSink<'a> {
             .stroke(&style, affine, paint, brush_transform, &*bez, aa);
     }
 
+    /// Paint `image` in a box of `size` whose corner is the origin of `transform`.
+    pub(crate) fn paint_image_at(
+        &mut self,
+        transform: Affine,
+        size: (f64, f64),
+        image: &CoreImageData,
+    ) {
+        let rect = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: size.0 as f32,
+            height: size.1 as f32,
+        };
+        self.transforms.push(transform);
+        self.paint_image_data(rect, image);
+        self.transforms.pop();
+    }
+
     fn paint_image_data(&mut self, rect: PhysicalRect, image: &CoreImageData) {
         match image {
             CoreImageData::Raster {
@@ -1166,12 +1210,8 @@ impl<'a> WaveRecordingSink<'a> {
         };
         let window = gradient_window(stops, extend);
         let at = (f64::from(center[0]), f64::from(center[1]));
-        let mut gradient = Gradient::new_two_point_radial(
-            at,
-            radius * window.0.max(0.0),
-            at,
-            radius * window.1,
-        );
+        let mut gradient =
+            Gradient::new_two_point_radial(at, radius * window.0.max(0.0), at, radius * window.1);
         gradient.extend = extend;
         fill_gradient_stops(&mut gradient, stops, window);
         let brush_transform = elliptical.then(|| {
@@ -1715,6 +1755,10 @@ impl PaintSink for WaveRecordingSink<'_> {
 
     fn wants_text_run_hint(&self) -> bool {
         self.scene.wants_glyph_text()
+    }
+
+    fn omits_lines_outside(&self) -> bool {
+        self.is_page_part
     }
 
     fn begin_text_run_hint(&mut self, text: &str) {

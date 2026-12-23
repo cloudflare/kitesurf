@@ -397,15 +397,7 @@ fn can_note_questions(node: &BoxNode) -> bool {
 /// Whether the box is a block in the flow that is as wide as its container or its style says. Every
 /// other box can get a width from the text in it, without a note of its own.
 fn fills_its_container(node: &BoxNode, style: &BoxStyle) -> bool {
-    let is_outer = |width: LengthPctAuto| {
-        !matches!(
-            width,
-            LengthPctAuto::MinContent
-                | LengthPctAuto::MaxContent
-                | LengthPctAuto::FitContent
-                | LengthPctAuto::CalcSize { .. }
-        )
-    };
+    let is_outer = |width: LengthPctAuto| !width.is_intrinsic_size();
     let is_in_flow = style.float == FloatSide::None
         && matches!(
             style.position,
@@ -417,6 +409,7 @@ fn fills_its_container(node: &BoxNode, style: &BoxStyle) -> bool {
         && [style.width, style.min_width, style.max_width]
             .into_iter()
             .all(is_outer)
+        && !crate::fc::keyword_limits::has_block_limits(style)
         && is_stretched(style.justify_self)
 }
 

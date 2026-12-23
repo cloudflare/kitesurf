@@ -349,19 +349,26 @@ fn generated_styles(styles: &ElementStyles) -> [Option<&ServoArc<ComputedValues>
 /// Whether nothing was cascaded between the two, not even to an equal style. Whoever keeps
 /// something made from a style only has to look again if this is false.
 fn are_same_styles(old: &ElementStyles, new: &ElementStyles) -> bool {
+    let same =
+        |a: Option<&ServoArc<ComputedValues>>, b: Option<&ServoArc<ComputedValues>>| match (a, b) {
+            (Some(a), Some(b)) => ServoArc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+    if !same(old.get_primary(), new.get_primary()) {
+        return false;
+    }
+    if old.pseudos.is_empty() && new.pseudos.is_empty() {
+        return true;
+    }
     let (first_line, selection) = (&PseudoElement::FirstLine, &PseudoElement::Selection);
     generated_styles(old)
         .into_iter()
         .zip(generated_styles(new))
         .chain([
-            (old.get_primary(), new.get_primary()),
             (old.pseudos.get(first_line), new.pseudos.get(first_line)),
             (old.pseudos.get(selection), new.pseudos.get(selection)),
         ])
-        .all(|pair| match pair {
-            (Some(old), Some(new)) => ServoArc::ptr_eq(old, new),
-            (old, new) => old.is_none() && new.is_none(),
-        })
+        .all(|(a, b)| same(a, b))
 }
 
 /// Whether the element or one of its pseudo-elements has a fixed background, any of which
@@ -2125,6 +2132,8 @@ static NO_PAINTERS: NoPainters = NoPainters;
 struct RecalcStyle<'a> {
     shared: SharedStyleContext<'a>,
     tracks_markers: bool,
+    has_last_indexes: bool,
+    may_change_fixed_cb: std::sync::atomic::AtomicBool,
 }
 
 impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
@@ -2137,30 +2146,10 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let Some(element) = node.as_element() else {
             return;
         };
-        let (
-            old_styles,
-            had_style,
-            old_display,
-            old_position,
-            old_float,
-            old_fixed_bg,
-            old_first_line,
-        ) = match element.borrow_data() {
-            Some(data) => {
-                let old_styles = data.styles.clone();
-                let primary = old_styles.get_primary();
-                let had_style = primary.is_some();
-                let display = primary.map(|style| *style.get_box().get_display());
-                let position = primary.map(|style| *style.get_box().get_position());
-                let float = primary.map(|style| *style.get_box().get_float());
-                let fixed_bg = paints_fixed_background(&old_styles);
-                let first_line = old_styles.pseudos.get(&PseudoElement::FirstLine).cloned();
-                (
-                    old_styles, had_style, display, position, float, fixed_bg, first_line,
-                )
-            }
-            None => (Default::default(), false, None, None, None, false, None),
-        };
+        let old_styles = element
+            .borrow_data()
+            .map(|data| data.styles.clone())
+            .unwrap_or_default();
         // SAFETY: the single-threaded traversal owns exclusive access to each node.
         let mut data = unsafe { element.ensure_data() };
         #[cfg(test)]
@@ -2172,10 +2161,12 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let has_font_hint = data
             .hint
             .intersects(RestyleHint::RESTYLE_IF_AFFECTED_BY_WM_OR_ANCESTOR_FONT);
-        let nth_index = &mut context.thread_local.selector_caches.nth_index;
-        element
-            .doc()
-            .recall_last_index(element.node_id(), nth_index);
+        if self.has_last_indexes {
+            let nth_index = &mut context.thread_local.selector_caches.nth_index;
+            element
+                .doc()
+                .recall_last_index(element.node_id(), nth_index);
+        }
         crate::size_containers::begin_element();
         recalc_style_at(self, context, element, &mut data, note_child);
         let node_id = element.node_id();
@@ -2186,54 +2177,109 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
             LAST_INDEXES.with_borrow_mut(|indexes| indexes.push(last));
         }
         let bits = data.damage.bits();
+        let old_primary = old_styles.get_primary();
+        let had_style = old_primary.is_some();
         // A first style makes construct damage, which gives the element its box. A layout mark on
         // top of that would only make a later style pass walk every element.
         let layout_changed =
             had_style && (bits & !ServoRestyleDamage::RECALCULATE_OVERFLOW.bits()) != 0;
         let overflow_changed = !layout_changed && (bits & !ServoRestyleDamage::REPAINT.bits()) != 0;
         let primary = data.styles.get_primary();
-        let new_display = primary.map(|style| *style.get_box().get_display());
-        let new_position = primary.map(|style| *style.get_box().get_position());
-        let new_float = primary.map(|style| *style.get_box().get_float());
-        let new_fixed_bg = paints_fixed_background(&data.styles);
-        let new_first_line = data.styles.pseudos.get(&PseudoElement::FirstLine).cloned();
-        let first_line_changed =
-            first_line_style_changed(old_first_line.as_deref(), new_first_line.as_deref());
+        let no_pseudos = old_styles.pseudos.is_empty() && data.styles.pseudos.is_empty();
+        let (same_box, same_effects, same_bg, same_counters, same_pos) =
+            match (old_primary, primary) {
+                (Some(old), Some(new)) => (
+                    std::ptr::eq(old.get_box(), new.get_box()),
+                    std::ptr::eq(old.get_effects(), new.get_effects()),
+                    std::ptr::eq(old.get_background(), new.get_background()),
+                    std::ptr::eq(old.get_counters(), new.get_counters()),
+                    std::ptr::eq(old.get_position(), new.get_position()),
+                ),
+                _ => (false, false, false, false, false),
+            };
+        if had_style && (!same_box || !same_effects) {
+            self.may_change_fixed_cb
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let fixed_bg_changed = if had_style && no_pseudos && same_bg {
+            false
+        } else if !had_style {
+            paints_fixed_background(&data.styles)
+        } else {
+            paints_fixed_background(&old_styles) != paints_fixed_background(&data.styles)
+        };
+        let first_line_changed = if no_pseudos {
+            false
+        } else {
+            first_line_style_changed(
+                old_styles
+                    .pseudos
+                    .get(&PseudoElement::FirstLine)
+                    .map(|style| &**style),
+                data.styles
+                    .pseudos
+                    .get(&PseudoElement::FirstLine)
+                    .map(|style| &**style),
+            )
+        };
         let is_item = |style: Option<&ServoArc<ComputedValues>>| {
             style.is_some_and(|style| style.get_box().display.is_list_item())
         };
         let is_restyled_item = self.tracks_markers
             && (!had_style || data.is_restyle() || has_font_hint)
-            && (is_item(old_styles.get_primary()) || is_item(primary));
-        let counters_changed = match (old_styles.get_primary(), primary) {
-            (Some(old), Some(new)) => {
-                !old.content_equals(new)
-                    || !old.counter_reset_equals(new)
-                    || !old.counter_increment_equals(new)
-                    || !old.counter_set_equals(new)
+            && (is_item(old_primary) || is_item(primary));
+        let counters_changed = if same_counters {
+            false
+        } else {
+            match (old_primary, primary) {
+                (Some(old), Some(new)) => {
+                    !old.content_equals(new)
+                        || !old.counter_reset_equals(new)
+                        || !old.counter_increment_equals(new)
+                        || !old.counter_set_equals(new)
+                }
+                _ => false,
             }
-            _ => false,
         };
-        let old_generated = generated_styles(&old_styles);
-        let new_generated = generated_styles(&data.styles);
-        let pseudo_changed = old_generated
-            .iter()
-            .zip(&new_generated)
-            .any(|(old, new)| pseudo_style_needs_rebuild(*old, *new));
-        let construct_changed = old_display != new_display
-            || old_position != new_position
-            || old_float != new_float
-            || counters_changed
-            || pseudo_changed;
-        let fragment_changed = overflow_changed
-            && old_generated
+        let box_changed = if !had_style || same_box {
+            false
+        } else {
+            match (old_primary, primary) {
+                (Some(old), Some(new)) => {
+                    *old.get_box().get_display() != *new.get_box().get_display()
+                        || *old.get_box().get_position() != *new.get_box().get_position()
+                        || *old.get_box().get_float() != *new.get_box().get_float()
+                }
+                _ => true,
+            }
+        };
+        let pseudo_changed = if !had_style || no_pseudos {
+            false
+        } else {
+            generated_styles(&old_styles)
+                .iter()
+                .zip(&generated_styles(&data.styles))
+                .any(|(old, new)| pseudo_style_needs_rebuild(*old, *new))
+        };
+        let construct_changed = box_changed || counters_changed || pseudo_changed;
+        let fragment_changed = if !overflow_changed {
+            false
+        } else if no_pseudos {
+            match (old_primary, primary) {
+                (Some(old), Some(new)) if !same_box || !same_pos => {
+                    fragment_state_changed(old, new)
+                }
+                _ => false,
+            }
+        } else {
+            generated_styles(&old_styles)
                 .into_iter()
-                .chain([old_styles.get_primary()])
-                .zip(new_generated.into_iter().chain([primary]))
+                .chain([old_primary])
+                .zip(generated_styles(&data.styles).into_iter().chain([primary]))
                 .filter_map(|(old, new)| old.zip(new))
-                .any(|(old, new)| fragment_state_changed(old, new));
-        let paint_changed =
-            bits != 0 || !had_style || old_fixed_bg != new_fixed_bg || first_line_changed;
+                .any(|(old, new)| fragment_state_changed(old, new))
+        };
+        let paint_changed = bits != 0 || !had_style || fixed_bg_changed || first_line_changed;
         let is_restyled = !are_same_styles(&old_styles, &data.styles);
         data.clear_restyle_flags_and_damage();
         drop(data);
@@ -2259,7 +2305,7 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         if paint_changed {
             RESTYLE_PAINT_CHANGED.with(|flag| flag.set(true));
         }
-        if old_fixed_bg != new_fixed_bg {
+        if fixed_bg_changed {
             BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.set(true));
         }
         if is_restyled_item {
@@ -2366,12 +2412,26 @@ fn prepare_inline_styles(doc: &mut Document) {
 fn changed_fixed_cbs(doc: &Document, replaced: &[(NodeId, ElementStyles)]) -> Vec<NodeId> {
     let is_changed = |(node, old): &&(NodeId, ElementStyles)| {
         old.get_primary().is_some_and(|old| {
-            let is_cb = with_computed_style(doc, *node, establishes_fixed_cb);
-            establishes_fixed_cb(old) != is_cb.unwrap_or(false)
+            let is_cb = with_computed_style(doc, *node, |new| {
+                if std::ptr::eq(old.get_box(), new.get_box())
+                    && std::ptr::eq(old.get_effects(), new.get_effects())
+                {
+                    return None;
+                }
+                Some(establishes_fixed_cb(new))
+            });
+            match is_cb {
+                Some(None) => false,
+                Some(Some(new_cb)) => establishes_fixed_cb(old) != new_cb,
+                None => establishes_fixed_cb(old),
+            }
         })
     };
-    let changed = replaced.iter().filter(is_changed);
-    changed.map(|&(node, _)| node).collect()
+    replaced
+        .iter()
+        .filter(is_changed)
+        .map(|&(node, _)| node)
+        .collect()
 }
 
 /// Enable Stylo prefs Blitz set before the Wave cutover.
@@ -2604,6 +2664,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     };
     let empty_snapshots = SnapshotMap::new();
     let shared_snapshots = style_snapshots.as_deref().unwrap_or(&empty_snapshots);
+    let mut may_change_fixed_cb = false;
     if should_traverse {
         let root_id = root_id.expect("root id checked above");
         // All `&mut Document` mutations are complete; derive the shared pointer strictly
@@ -2643,12 +2704,18 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             shared,
             tracks_markers: doc_ref.has_marker_styles()
                 || doc_ref.may_have_pseudo_rules(&PseudoElement::Marker),
+            has_last_indexes: doc_ref
+                .rare_doc
+                .as_deref()
+                .is_some_and(|rare| !rare.last_indexes.is_empty()),
+            may_change_fixed_cb: std::sync::atomic::AtomicBool::new(false),
         };
         let token =
             <RecalcStyle<'_> as DomTraversal<WaveNode<'_>>>::pre_traverse(root, &recalc.shared);
         if token.should_traverse() {
             traverse_dom(&recalc, token, None);
         }
+        may_change_fixed_cb = recalc.may_change_fixed_cb.into_inner();
     }
     doc.finish_style_snapshots(style_snapshots);
     doc.note_last_indexes(LAST_INDEXES.take());
@@ -2665,7 +2732,11 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     }
     doc.note_restyled_markers(markers);
     let replaced = REPLACED_STYLES.take();
-    let fixed_cbs = changed_fixed_cbs(doc, &replaced);
+    let fixed_cbs = if may_change_fixed_cb {
+        changed_fixed_cbs(doc, &replaced)
+    } else {
+        Vec::new()
+    };
     doc.note_replaced_styles(replaced);
     let restyled = RESTYLED_LAYOUT_DIRTY.with(|dirty| std::mem::take(&mut *dirty.borrow_mut()));
     let had_restyled = !restyled.is_empty();
@@ -3170,9 +3241,11 @@ impl Document {
     /// Whether the page itself gives `node` a border or a background. A form control does not look
     /// native any more then, even where the values are the ones of the user agent style sheet.
     pub fn has_page_look(&self, node: NodeId) -> bool {
-        let Some(style) = computed_style(self, node) else {
-            return false;
-        };
+        computed_style(self, node).is_some_and(|style| self.style_has_page_look(&style))
+    }
+
+    /// Like `has_page_look`, for the computed style of a pseudo-element.
+    pub fn style_has_page_look(&self, style: &ComputedValues) -> bool {
         let guard = self.shared_lock.read();
         let rules = style.rules.as_ref().map(|rules| rules.self_and_ancestors());
         rules.into_iter().flatten().any(|rule| {

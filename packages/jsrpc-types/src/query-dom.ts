@@ -509,6 +509,8 @@ export interface QueryDomMethods {
       marginRight: number;
       marginBottom: number;
       marginLeft: number;
+      // As in RenderPdfOpts.
+      laterPages?: number[];
     };
     // Each page is a little-endian byte length followed by its scene; a zero length starts an
     // error frame carrying the message length and the message.

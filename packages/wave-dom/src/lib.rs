@@ -495,8 +495,14 @@ pub(crate) struct RareDocumentData {
     pub first_base_href: Option<NodeId>,
     pub style_elements: u32,
     pub connected_style_elements: u32,
+    pub iframe_elements: u32,
     pub disabled_container_attr_count: u32,
     pub dirty_controls: FxHashSet<NodeId>,
+    pub form_validity_dirty: bool,
+    pub form_invalid: FxHashSet<NodeId>,
+    /// Controls that match `:invalid` now, connected or not.
+    pub invalid_controls: FxHashSet<NodeId>,
+    pub has_datalist: bool,
     pub selectedcontent_elements: u32,
     pub has_has_selector: bool,
     pub has_sibling_selector: bool,
@@ -527,6 +533,7 @@ pub(crate) struct RareDocumentData {
     pub enabled_links: FxHashSet<NodeId>,
     pub preferred_sheet_set: Option<String>,
     pub marker_image_sizes: FxHashMap<String, NaturalSize>,
+    pub content_image_sizes: FxHashMap<String, NaturalSize>,
     pub marker_styles: FxHashMap<NodeId, ServoArc<style::properties::ComputedValues>>,
     pub restyled_markers: Vec<(NodeId, Damage)>,
     pub replaced_styles: Vec<(NodeId, style::data::ElementStyles)>,
@@ -572,8 +579,13 @@ impl Default for RareDocumentData {
             first_base_href: None,
             style_elements: 0,
             connected_style_elements: 0,
+            iframe_elements: 0,
             disabled_container_attr_count: 0,
             dirty_controls: FxHashSet::default(),
+            form_validity_dirty: false,
+            form_invalid: FxHashSet::default(),
+            invalid_controls: FxHashSet::default(),
+            has_datalist: false,
             selectedcontent_elements: 0,
             has_has_selector: false,
             has_sibling_selector: false,
@@ -603,6 +615,7 @@ impl Default for RareDocumentData {
             enabled_links: FxHashSet::default(),
             preferred_sheet_set: None,
             marker_image_sizes: FxHashMap::default(),
+            content_image_sizes: FxHashMap::default(),
             marker_styles: FxHashMap::default(),
             restyled_markers: Vec::new(),
             replaced_styles: Vec::new(),
@@ -1739,6 +1752,7 @@ impl Document {
         let is_base = ns.is_html() && local_name == local_name!("base");
         let is_style = ns.is_html() && local_name == local_name!("style");
         let is_selectedcontent = ns.is_html() && local_name == local_name!("selectedcontent");
+        let is_iframe = str::eq_ignore_ascii_case(&local_name, "iframe");
         let is_plain = !ns.is_html() || is_plain_state_tag(&local_name);
         let payload_idx = self
             .elements
@@ -1757,6 +1771,10 @@ impl Document {
         if is_selectedcontent {
             let rare = self.rare_doc_mut();
             rare.selectedcontent_elements = rare.selectedcontent_elements.saturating_add(1);
+        }
+        if is_iframe {
+            let rare = self.rare_doc_mut();
+            rare.iframe_elements = rare.iframe_elements.saturating_add(1);
         }
         if is_plain {
             if let Some(el) = self.element_mut(id) {
@@ -1927,6 +1945,17 @@ impl Document {
             .is_some_and(|rare| rare.template_owners.contains_key(&node))
     }
 
+    fn next_parent_or_host(&self, node: NodeId) -> Option<NodeId> {
+        let links = self.links(node)?;
+        if let Some(parent) = links.parent {
+            return Some(parent);
+        }
+        if links.kind == NodeKind::ShadowRoot {
+            return self.shadow_root_data(node).map(|data| data.host);
+        }
+        None
+    }
+
     fn next_ancestor_for_dirty(&self, node: NodeId) -> Option<NodeId> {
         if self.is_template_contents(node) {
             return None;
@@ -2018,6 +2047,29 @@ impl Document {
         self.mark_node_dirty(parent, true, is_host);
         self.set_node_flags(parent, NODE_LAYOUT_DESCENDANT_DIRTY);
         self.propagate_descendant_flags(parent, NODE_LAYOUT_DESCENDANT_DIRTY);
+        let may_affect_empty_siblings = self
+            .selector_flags_of(parent)
+            .contains(ElementSelectorFlags::HAS_EMPTY_SELECTOR)
+            && self.tree_has_sibling_selector(self.containing_shadow_root_for(parent));
+        if !may_affect_empty_siblings {
+            return;
+        }
+        let mut counting = 0u8;
+        let mut child = self.links(parent).and_then(|links| links.first_child());
+        while let Some(id) = child {
+            let Some(links) = self.links(id) else {
+                break;
+            };
+            child = links.next_sibling;
+            let counts = links.kind == NodeKind::Element
+                || (links.kind == NodeKind::Text
+                    && self.text(id).is_some_and(|text| !text.is_empty()));
+            counting += u8::from(counts);
+            if counting >= 2 {
+                return;
+            }
+        }
+        self.mark_sibling_subtrees_dirty(parent);
     }
 
     fn mark_style_subtree_dirty(&mut self, root: NodeId) {
@@ -2110,13 +2162,17 @@ impl Document {
                 self.mark_slot_style_path_dirty(slot);
             }
             self.mark_node_dirty(id, true, false);
-            if self.is_auto_dir_scope(id) {
-                self.mark_style_subtree_dirty(id);
-            }
             if tree == Some(id) {
                 tree = self.containing_shadow_root_for(id);
             }
-            if self.tree_has_sibling_selector(tree) {
+            let is_auto_dir = self.is_auto_dir_scope(id);
+            if is_auto_dir {
+                self.mark_style_subtree_dirty(id);
+            }
+            let descendant_state_owner = is_auto_dir
+                || self.is_html_tag(id, &local_name!("select"))
+                || self.is_html_tag(id, &local_name!("textarea"));
+            if descendant_state_owner && self.tree_has_sibling_selector(tree) {
                 self.mark_sibling_subtrees_dirty(id);
             }
             ancestor = self.next_ancestor_for_dirty(id);
@@ -2492,6 +2548,14 @@ impl Document {
     #[inline]
     pub fn has_shadow_roots(&self) -> bool {
         self.shadows.live_count() > 0
+    }
+
+    /// Whether an iframe element was ever created in this document.
+    #[inline]
+    pub fn has_iframe_elements(&self) -> bool {
+        self.rare_doc
+            .as_ref()
+            .is_some_and(|rare| rare.iframe_elements > 0)
     }
 
     pub(crate) fn has_selectedcontent_elements(&self) -> bool {
@@ -3182,6 +3246,7 @@ impl Document {
                 value,
             );
         }
+        self.note_form_validity_attr(node, &local, ns);
         if is_only_shown {
             self.follow_attributes(node);
             self.note_field_change(node);
@@ -3320,6 +3385,7 @@ impl Document {
         if !removed {
             return false;
         }
+        self.note_form_validity_attr(node, local, ns);
         if is_only_shown {
             self.follow_attributes(node);
             self.note_field_change(node);
@@ -3793,6 +3859,7 @@ impl Document {
     /// script has set one, and a script can still turn a password into plain text.
     fn follow_attributes(&mut self, node: NodeId) {
         self.rare_doc_mut().changed_fields.insert(node);
+        self.note_field_size(node);
         if self.form_control_state(node).is_none() {
             return;
         }
@@ -3846,6 +3913,7 @@ impl Document {
     /// else, and selectors only see a change such as that of `:placeholder-shown`.
     fn note_field_change(&mut self, node: NodeId) {
         self.rare_doc_mut().changed_fields.insert(node);
+        self.note_field_size(node);
         let old = self.element(node).map(|el| el.state());
         // With `dir=auto` the direction comes from the value.
         // Every edit can change that.
@@ -3859,6 +3927,18 @@ impl Document {
             self.mark_style_change_at(node);
         }
         self.damage.insert(Damage::STYLE);
+    }
+
+    /// With `field-sizing: content` another text gives the field another size.
+    fn note_field_size(&mut self, node: NodeId) {
+        use style::values::computed::FieldSizing;
+        let is_content = |cv: &style::properties::ComputedValues| {
+            cv.get_ui().field_sizing == FieldSizing::Content
+        };
+        if self.with_computed_style(node, is_content) == Some(true) {
+            self.mark_layout_dirty(node);
+            self.mark_damage(Damage::LAYOUT);
+        }
     }
 
     /// The controls that show something else since this was last asked. No dirty mark tells about
@@ -4115,6 +4195,7 @@ impl Document {
         if is_style {
             self.rare_doc_mut().unparsed_styles.insert(node);
         }
+        self.note_form_validity_attr(node, &local, ns);
         if is_contenteditable && is_html {
             self.handle_contenteditable_attr_change(node);
         }
@@ -4224,6 +4305,30 @@ impl Document {
     }
 
     /// Return the first connected element with the given `id` in tree order.
+    /// Whether any strict descendant of `parent` may carry an `id` attribute.
+    pub fn has_id_descendant(&self, parent: NodeId) -> bool {
+        let Some(rare) = self.rare_doc.as_deref() else {
+            return false;
+        };
+        // A template's contents fragment is detached from the template's parent chain.
+        if rare
+            .template_owners
+            .values()
+            .any(|&tpl| self.is_descendant_of(tpl, parent, false))
+        {
+            return true;
+        }
+        let count = rare.id_index.len();
+        if count == 0 {
+            return false;
+        }
+        if count > 64 {
+            return true;
+        }
+        rare.id_index
+            .any_node(|node| self.is_descendant_of(node, parent, false))
+    }
+
     pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
         if id.is_empty() {
             return None;
@@ -4588,12 +4693,151 @@ impl Document {
 
     pub(crate) fn flush_dirty_controls(&mut self) {
         let dirty: Vec<NodeId> = match self.rare_doc.as_mut() {
-            Some(rare) if !rare.dirty_controls.is_empty() => rare.dirty_controls.drain().collect(),
-            _ => return,
+            Some(rare) => rare.dirty_controls.drain().collect(),
+            None => Vec::new(),
         };
         for id in dirty {
             if self.links(id).is_some() {
                 self.refresh_control_owner(id);
+            }
+        }
+        self.refresh_form_validity();
+    }
+
+    fn form_validity_referenced(&self) -> bool {
+        self.rare_doc
+            .as_deref()
+            .is_some_and(|rare| !rare.invalid_controls.is_empty() || !rare.form_invalid.is_empty())
+    }
+
+    fn set_control_invalid(&mut self, node: NodeId, invalid: bool) -> bool {
+        if invalid {
+            self.rare_doc_mut().invalid_controls.insert(node)
+        } else {
+            self.rare_doc
+                .as_mut()
+                .is_some_and(|rare| rare.invalid_controls.remove(&node))
+        }
+    }
+
+    fn note_form_validity_attr(&mut self, node: NodeId, local: &LocalName, ns: NamespaceId) {
+        if ns != NamespaceId::None || !self.is_html_element(node) {
+            return;
+        }
+        let affects = local == &local_name!("form") || local == &local_name!("id");
+        if affects && self.form_validity_referenced() {
+            self.rare_doc_mut().form_validity_dirty = true;
+        }
+    }
+
+    fn note_form_validity_insert(
+        &mut self,
+        parent: NodeId,
+        old_parent: Option<NodeId>,
+        child: NodeId,
+    ) {
+        if self.element(child).is_some() && self.form_validity_referenced() {
+            self.rare_doc_mut().form_validity_dirty = true;
+        }
+        let datalist = self.is_html_tag(parent, &local_name!("datalist"))
+            || self.is_html_tag(child, &local_name!("datalist"))
+            || old_parent.is_some_and(|old| self.is_html_tag(old, &local_name!("datalist")));
+        if datalist {
+            self.rare_doc_mut().has_datalist = true;
+            self.refresh_descendant_states(child, false);
+        }
+    }
+
+    fn note_form_validity_remove(&mut self, child: NodeId) {
+        if self.element(child).is_some() && self.form_validity_referenced() {
+            self.rare_doc_mut().form_validity_dirty = true;
+        }
+    }
+
+    fn form_by_id_in_tree(&self, id: &str, root: NodeId) -> Option<NodeId> {
+        if id.is_empty() {
+            return None;
+        }
+        let mut best: Option<NodeId> = None;
+        self.for_each_fragment_node(FragmentKey::Id, id, |node| {
+            if self.is_html_tag(node, &local_name!("form"))
+                && self.is_in_document(node)
+                && self.containing_shadow_root_id(node).unwrap_or(self.root) == root
+                && best.is_none_or(|current| self.node_precedes(node, current))
+            {
+                best = Some(node);
+            }
+        });
+        best
+    }
+
+    pub fn refresh_form_validity(&mut self) {
+        let Some(rare) = self.rare_doc.as_deref() else {
+            return;
+        };
+        if !rare.form_validity_dirty {
+            return;
+        }
+        let controls: Vec<NodeId> = rare.invalid_controls.iter().copied().collect();
+        if let Some(rare) = self.rare_doc.as_deref_mut() {
+            rare.form_validity_dirty = false;
+        }
+        let mut seen: FxHashMap<NodeId, Option<NodeId>> = FxHashMap::default();
+        let mut invalid: FxHashSet<NodeId> = FxHashSet::default();
+        for control in controls {
+            let mut passed: Vec<NodeId> = Vec::new();
+            let mut inherited: Option<NodeId> = None;
+            let mut current = self.links(control).and_then(|links| links.parent);
+            while let Some(id) = current {
+                let Some(links) = self.links(id) else {
+                    break;
+                };
+                if links.kind == NodeKind::ShadowRoot {
+                    break;
+                }
+                #[cfg(test)]
+                FORM_VALIDITY_VISITED_ANCESTORS.with(|count| count.set(count.get() + 1));
+                if let Some(&form) = seen.get(&id) {
+                    inherited = form;
+                    break;
+                }
+                passed.push(id);
+                if self.is_html_tag(id, &local_name!("fieldset")) {
+                    invalid.insert(id);
+                }
+                current = links.parent;
+            }
+            let mut form = inherited;
+            for &id in passed.iter().rev() {
+                if self.is_html_tag(id, &local_name!("form")) {
+                    form = Some(id);
+                }
+                seen.insert(id, form);
+            }
+            let owner = match self.attr(control, &local_name!("form")) {
+                Some(id) if self.is_in_document(control) => {
+                    let root = self.containing_shadow_root_id(control).unwrap_or(self.root);
+                    self.form_by_id_in_tree(id, root)
+                }
+                Some(_) => None,
+                None => form,
+            };
+            if let Some(owner) = owner {
+                invalid.insert(owner);
+            }
+        }
+        let old = self
+            .rare_doc
+            .as_deref_mut()
+            .map(|rare| std::mem::take(&mut rare.form_invalid))
+            .unwrap_or_default();
+        let changed: Vec<NodeId> = old.symmetric_difference(&invalid).copied().collect();
+        if let Some(rare) = self.rare_doc.as_deref_mut() {
+            rare.form_invalid = invalid;
+        }
+        for node in changed {
+            if self.element(node).is_some() {
+                self.refresh_state_and_mark(node);
             }
         }
     }
@@ -5180,6 +5424,30 @@ impl Document {
         true
     }
 
+    /// Natural size of a `content: url()` image at `url`, `None` until it has loaded. Box
+    /// construction makes a replaced box for each loaded piece and none for the others.
+    pub fn content_image_size(&self, url: &str) -> Option<NaturalSize> {
+        self.rare_doc
+            .as_ref()?
+            .content_image_sizes
+            .get(url)
+            .copied()
+    }
+
+    /// Record a loaded `content: url()` image. Returns whether that is news, in which case
+    /// the damage rebuilds the boxes that the image belongs to.
+    pub fn set_content_image_size(&mut self, url: &str, size: NaturalSize) -> bool {
+        if self.content_image_size(url) == Some(size) {
+            return false;
+        }
+        self.rare_doc_mut()
+            .content_image_sizes
+            .insert(url.to_owned(), size);
+        self.mark_preserve_damage();
+        self.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        true
+    }
+
     /// Whether the stylesheet owned by `node` is disabled, `None` if it owns none. A changed
     /// `<style>` gets a new sheet with a state of its own, so that one is made first.
     pub fn stylesheet_disabled(&mut self, node: NodeId) -> Option<bool> {
@@ -5394,6 +5662,68 @@ impl Document {
         self.insert_parsed_stylesheet(node, entry, insert_at);
         self.restyle_for_new_sheet();
         true
+    }
+
+    /// Whether an HTML `<style>` element under `root` owns a stylesheet.
+    pub fn has_owned_style_under(&self, root: NodeId, include_root: bool) -> bool {
+        for entry in &self.author_stylesheets {
+            if let Some(owner) = entry.owner {
+                if is_style_element(self, owner) && self.is_descendant_of(owner, root, include_root)
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(rare) = self.rare_doc.as_deref() {
+            for &owner in &rare.pending_style_elements {
+                if is_style_element(self, owner) && self.is_descendant_of(owner, root, include_root)
+                {
+                    return true;
+                }
+            }
+        }
+        if self.has_shadow_roots() {
+            let owners = (0..self.shadows.len() as u32)
+                .filter_map(|index| self.shadows.get(index))
+                .flat_map(|data| data.sheet_owners.iter())
+                .filter_map(|(owner, _)| *owner);
+            for owner in owners {
+                if is_style_element(self, owner) && self.is_descendant_of(owner, root, include_root)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn has_owned_stylesheet_under(&self, root: NodeId, include_root: bool) -> bool {
+        for entry in &self.author_stylesheets {
+            if let Some(owner) = entry.owner {
+                if self.is_descendant_of(owner, root, include_root) {
+                    return true;
+                }
+            }
+        }
+        if let Some(rare) = self.rare_doc.as_deref() {
+            for &owner in &rare.pending_style_elements {
+                if self.is_descendant_of(owner, root, include_root) {
+                    return true;
+                }
+            }
+        }
+        if self.has_shadow_roots() {
+            let owners = (0..self.shadows.len() as u32)
+                .filter_map(|index| self.shadows.get(index))
+                .flat_map(|data| data.sheet_owners.iter())
+                .filter_map(|(owner, _)| *owner);
+            for owner in owners {
+                if self.is_descendant_of(owner, root, include_root) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Whether `node` has a stylesheet in the document or a shadow root, or gets one as soon as
@@ -5913,20 +6243,41 @@ impl Document {
     }
 
     fn remove_all_stylesheets_in_subtree(&mut self, root: NodeId) {
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            if self.owns_stylesheet(id) {
-                self.remove_stylesheet_for_node(id);
+        let mut owners = Vec::new();
+        for entry in &self.author_stylesheets {
+            if let Some(owner) = entry.owner {
+                if self.is_descendant_of(owner, root, true) {
+                    owners.push(owner);
+                }
             }
-            let mut child = self.links(id).and_then(|links| links.first_child());
-            while let Some(child_id) = child {
-                child = self.links(child_id).and_then(|links| links.next_sibling);
-                stack.push(child_id);
+        }
+        if let Some(rare) = self.rare_doc.as_deref() {
+            for &owner in &rare.pending_style_elements {
+                if self.is_descendant_of(owner, root, true) && !owners.contains(&owner) {
+                    owners.push(owner);
+                }
             }
+        }
+        if self.has_shadow_roots() {
+            let shadow_owners = (0..self.shadows.len() as u32)
+                .filter_map(|index| self.shadows.get(index))
+                .flat_map(|data| data.sheet_owners.iter())
+                .filter_map(|(owner, _)| *owner);
+            for owner in shadow_owners {
+                if self.is_descendant_of(owner, root, true) && !owners.contains(&owner) {
+                    owners.push(owner);
+                }
+            }
+        }
+        for owner in owners {
+            self.remove_stylesheet_for_node(owner);
         }
     }
 
     fn update_style_elements_in_subtree(&mut self, root: NodeId) {
+        if self.rare_doc.as_ref().map_or(0, |rare| rare.style_elements) == 0 {
+            return;
+        }
         if !is_style_element(self, root)
             && self
                 .links(root)
@@ -6020,6 +6371,7 @@ impl Document {
             self.mark_slots_dirty(old, child);
         }
         self.refresh_inserted_inherited_states(parent, child);
+        self.note_form_validity_insert(parent, old_parent, child);
         let skip_option_refresh = old_parent.is_none()
             && self.is_html_tag(parent, &local_name!("select"))
             && self.is_html_tag(child, &local_name!("option"))
@@ -6177,6 +6529,7 @@ impl Document {
         self.mark_slots_dirty(parent, child);
         self.adjust_connected_styles_on_insert(None, parent, child);
         self.refresh_inserted_inherited_states(parent, child);
+        self.note_form_validity_insert(parent, None, child);
         if self.element(child).is_some() {
             self.refresh_element_state(child);
         }
@@ -6217,6 +6570,7 @@ impl Document {
             self.mark_slots_dirty(old, child);
         }
         self.refresh_inserted_inherited_states(parent, child);
+        self.note_form_validity_insert(parent, old_parent, child);
         let skip_option_refresh = old_parent.is_none()
             && self.is_html_tag(parent, &local_name!("select"))
             && self.is_html_tag(child, &local_name!("option"))
@@ -6290,6 +6644,9 @@ impl Document {
             self.adjust_connected_styles_on_insert(None, parent, child);
             self.refresh_inserted_inherited_states(parent, child);
         }
+        if let Some(parent) = parent {
+            self.note_form_validity_insert(parent, None, child);
+        }
         if self.element(child).is_some() {
             self.refresh_element_state(child);
         }
@@ -6318,6 +6675,7 @@ impl Document {
         self.purge_slot_maps_for_subtree(node);
         self.remove_all_stylesheets_in_subtree(node);
         self.propagate_contenteditable(node, false);
+        self.note_form_validity_remove(node);
         if let Some(parent) = old_parent {
             self.mark_slots_dirty(parent, node);
         }
@@ -6334,6 +6692,86 @@ impl Document {
             self.mark_removal_damage(old_parent, place, emptied, removed_boxes);
         }
         self.sync_url_target_after_move(node);
+    }
+
+    fn can_bulk_detach_children(&self, parent: NodeId) -> bool {
+        if self.is_html_tag(parent, &local_name!("select"))
+            || self.is_html_tag(parent, &local_name!("optgroup"))
+            || self.is_html_tag(parent, &local_name!("textarea"))
+            || self.is_html_tag(parent, &local_name!("input"))
+            || self.is_html_tag(parent, &local_name!("style"))
+        {
+            return false;
+        }
+        if self.has_shadow_roots()
+            || !self.assigned_slot.is_empty()
+            || !self.slot_assignments.is_empty()
+            || self.style_snapshots.is_some()
+        {
+            return false;
+        }
+        if let Some(rare) = self.rare_doc.as_deref() {
+            if rare.has_has_selector
+                || rare.contenteditable_attr_count != 0
+                || rare.style_elements != 0
+                || !rare.url_fragment_names.is_empty()
+                || !rare.unparsed_styles.is_empty()
+                || rare
+                    .first_base_href
+                    .is_some_and(|b| self.is_descendant_of(b, parent, false))
+            {
+                return false;
+            }
+        }
+        !self.has_owned_stylesheet_under(parent, false)
+    }
+
+    /// Detach every child of `parent`, returning the detached direct children in order.
+    pub fn detach_all_children(&mut self, parent: NodeId) -> Vec<NodeId> {
+        let Some(first) = self.links(parent).and_then(|links| links.first_child()) else {
+            return Vec::new();
+        };
+        let second = self.links(first).and_then(|links| links.next_sibling);
+        if second.is_none() || !self.can_bulk_detach_children(parent) {
+            let mut detached = Vec::new();
+            while let Some(child) = self.links(parent).and_then(|links| links.first_child()) {
+                self.detach_node(child);
+                detached.push(child);
+            }
+            return detached;
+        }
+        let mut removed_boxes = false;
+        let mut cur = Some(first);
+        while let Some(child) = cur {
+            if self.node_makes_boxes(child) {
+                removed_boxes = true;
+                break;
+            }
+            cur = self.links(child).and_then(|links| links.next_sibling);
+        }
+        let mut detached = Vec::new();
+        if let Some(parent_links) = self.links_mut(parent) {
+            parent_links.set_first_child(None);
+        }
+        let mut cur = Some(first);
+        while let Some(child) = cur {
+            detached.push(child);
+            if let Some(links) = self.links_mut(child) {
+                cur = links.next_sibling;
+                links.parent = None;
+                links.prev_sibling_raw = None;
+                links.next_sibling = None;
+            } else {
+                break;
+            }
+        }
+        for &child in &detached {
+            self.mark_node_dirty(child, true, true);
+        }
+        self.mark_child_list_dirty(parent);
+        self.restyle_for_emptied_parent(parent);
+        self.note_child_change(parent, None, removed_boxes);
+        detached
     }
 
     /// Mark what `child` changes in its new parent. The content of a text field has no boxes, so
@@ -6393,6 +6831,7 @@ impl Document {
         self.subtract_connected_styles(node);
         self.detach_links(node);
         self.purge_slot_maps_for_subtree(node);
+        self.note_form_validity_remove(node);
         if let Some(parent) = old_parent {
             self.mark_slots_dirty(parent, node);
         }
@@ -6843,6 +7282,21 @@ impl Document {
         self.lazy_pseudo_style(node, pseudo, true)
     }
 
+    /// Whether the size of `node` follows from a pseudo-element whose style is not stored: the
+    /// button of a file input or the icon of a select.
+    pub fn has_unstored_part(&self, node: NodeId) -> bool {
+        let Some(el) = self.element(node).filter(|el| el.ns.is_html()) else {
+            return false;
+        };
+        if el.local_name == local_name!("select") {
+            use style::values::computed::Appearance;
+            let appearance = self.with_computed_style(node, |cv| cv.get_box().appearance);
+            return matches!(appearance, Some(Appearance::Base | Appearance::BaseSelect));
+        }
+        el.local_name == local_name!("input")
+            && input_type_matches(self.attr(node, &local_name!("type")), "file")
+    }
+
     /// Whether any rule may target `pseudo`, so that a pass over the document can ask once and
     /// skip an unused pseudo-element. Shadow trees bring rules of their own, so they count.
     pub fn may_have_pseudo_rules(&self, pseudo: &PseudoElement) -> bool {
@@ -7036,6 +7490,21 @@ impl Document {
     #[inline]
     pub fn is_in_document(&self, node: NodeId) -> bool {
         self.is_node_connected(node)
+    }
+
+    /// Whether `node` lies under `ancestor`, following shadow roots to their hosts.
+    pub fn is_descendant_of(&self, node: NodeId, ancestor: NodeId, include_self: bool) -> bool {
+        if include_self && node == ancestor {
+            return true;
+        }
+        let mut current = self.next_parent_or_host(node);
+        while let Some(id) = current {
+            if id == ancestor {
+                return true;
+            }
+            current = self.next_parent_or_host(id);
+        }
+        false
     }
 
     /// Return the light-DOM children of `node` in order.
@@ -7277,11 +7746,20 @@ impl Document {
                 self.set_attr(clone, local, attr_ns, prefix, &value);
             }
         }
-        if let Some(el) = self.element_mut(clone) {
+        let (is_control, invalid) = if let Some(el) = self.element_mut(clone) {
             el.set_inline_style(inline_style);
             let mut state = el.state();
             state.remove(ElementState::URLTARGET);
+            let is_control = el.ns.is_html()
+                && matches!(&*el.local_name, "input" | "select" | "textarea" | "button");
+            let invalid = state.contains(ElementState::INVALID);
             el.set_state(state);
+            (is_control, invalid)
+        } else {
+            (false, false)
+        };
+        if is_control && self.set_control_invalid(clone, invalid) {
+            self.rare_doc_mut().form_validity_dirty = true;
         }
         if let Some(is_value) = is_value {
             self.set_is_value(clone, &is_value);
@@ -7529,7 +8007,13 @@ impl Document {
             return false;
         };
         let old_state = el.state();
+        let is_control = el.ns.is_html()
+            && matches!(&*el.local_name, "input" | "select" | "textarea" | "button");
+        let invalid = new_state.contains(ElementState::INVALID);
         el.set_state(new_state);
+        if is_control && self.set_control_invalid(node, invalid) {
+            self.rare_doc_mut().form_validity_dirty = true;
+        }
         old_state != new_state
     }
 
@@ -7664,6 +8148,8 @@ impl Document {
                     if let Some(rare) = self.rare_doc.as_mut() {
                         rare.dynamic_state.remove(&node);
                         rare.dirty_controls.remove(&node);
+                        rare.form_invalid.remove(&node);
+                        rare.invalid_controls.remove(&node);
                         rare.linked_stylesheet_urls.remove(&node);
                         rare.enabled_links.remove(&node);
                         rare.marker_styles.remove(&node);
@@ -7869,7 +8355,6 @@ fn is_plain_state_tag(name: &LocalName) -> bool {
         || *name == local_name!("main")
         || *name == local_name!("aside")
         || *name == local_name!("label")
-        || *name == local_name!("form")
         || *name == local_name!("script")
         || *name == local_name!("meta")
         || *name == local_name!("link")
@@ -8158,6 +8643,20 @@ fn static_element_state(doc: &Document, node: NodeId, el: &ElementData) -> Eleme
     let readonly_attr = html
         && matches!(name, "input" | "textarea")
         && doc.attr(node, &local_name!("readonly")).is_some();
+    let barred = html
+        && matches!(name, "input" | "select" | "textarea" | "button")
+        && (disabled
+            || (matches!(name, "input" | "textarea") && readonly_attr)
+            || control_in_datalist(doc, node)
+            || (name == "input"
+                && ["hidden", "reset", "button", "image"]
+                    .iter()
+                    .any(|kind| input_type_matches(input_type, kind)))
+            || (name == "button"
+                && doc.attr(node, &local_name!("type")).is_some_and(|raw| {
+                    let raw = raw.trim();
+                    raw.eq_ignore_ascii_case("reset") || raw.eq_ignore_ascii_case("button")
+                })));
     let text_like = html && name == "input" && is_text_like_input_type(input_type);
     let editable = ((text_like || (html && name == "textarea")) && !disabled && !readonly_attr)
         || is_contenteditable(doc, node);
@@ -8166,40 +8665,51 @@ fn static_element_state(doc: &Document, node: NodeId, el: &ElementData) -> Eleme
     } else {
         state.insert(ElementState::READONLY);
     }
+    let mut value_empty = false;
     if html && matches!(name, "input" | "textarea") {
         let placeholder = doc.attr(node, &local_name!("placeholder")).unwrap_or("");
-        let value_empty = element_value_is_empty(doc, node, name);
+        value_empty = element_value_is_empty(doc, node, name);
         if !placeholder.is_empty() && value_empty {
             state.insert(ElementState::PLACEHOLDER_SHOWN);
         }
-        let required = state.contains(ElementState::REQUIRED);
-        let valid = if required {
-            if is_checkbox || is_radio {
-                checked
-            } else {
-                !value_empty
-            }
-        } else {
-            true
-        };
-        if valid {
-            state.insert(ElementState::VALID);
-        } else {
-            state.insert(ElementState::INVALID);
-        }
     }
-    if html && name == "select" {
-        let required = state.contains(ElementState::REQUIRED);
-        let has_selection = el
-            .rare
+    if html && matches!(name, "form" | "fieldset") {
+        let invalid = doc
+            .rare_doc
             .as_deref()
-            .is_some_and(|rare| rare.select_has_selection);
-        let valid = !required || has_selection;
-        if valid {
-            state.insert(ElementState::VALID);
+            .is_some_and(|rare| rare.form_invalid.contains(&node));
+        state.insert(if invalid {
+            ElementState::INVALID
         } else {
-            state.insert(ElementState::INVALID);
-        }
+            ElementState::VALID
+        });
+    } else if html && matches!(name, "input" | "textarea") && !barred {
+        let required = state.contains(ElementState::REQUIRED);
+        let is_submit = name == "input" && input_type_matches(input_type, "submit");
+        let missing = required
+            && !is_submit
+            && if is_checkbox || is_radio {
+                !checked
+            } else {
+                value_empty
+            };
+        let valid = !missing
+            && (name != "input" || is_submit || input_value_is_valid(doc, node, input_type));
+        state.insert(if valid {
+            ElementState::VALID
+        } else {
+            ElementState::INVALID
+        });
+    } else if html && name == "select" && !barred {
+        let required = state.contains(ElementState::REQUIRED);
+        let valid = !required || !select_value_missing(doc, node);
+        state.insert(if valid {
+            ElementState::VALID
+        } else {
+            ElementState::INVALID
+        });
+    } else if html && name == "button" && !barred {
+        state.insert(ElementState::VALID);
     }
     if html
         && matches!(name, "details" | "dialog")
@@ -8211,6 +8721,147 @@ fn static_element_state(doc: &Document, node: NodeId, el: &ElementData) -> Eleme
         state.insert(ElementState::UNVISITED);
     }
     state
+}
+
+fn select_value_missing(doc: &Document, select: NodeId) -> bool {
+    let has_selection = doc
+        .element(select)
+        .and_then(|el| el.rare.as_deref())
+        .is_some_and(|rare| rare.select_has_selection);
+    if !has_selection {
+        return true;
+    }
+    // A list that takes several options has no single selected one.
+    let Some(selected) = doc.select_selected_option(select) else {
+        return false;
+    };
+    let empty = match doc.attr(selected, &local_name!("value")) {
+        Some(value) => value.is_empty(),
+        None => flat_tree::text_content(doc, selected).trim().is_empty(),
+    };
+    if !empty
+        || doc.links(selected).and_then(|links| links.parent) != Some(select)
+        || doc.attr(select, &local_name!("multiple")).is_some()
+        || doc
+            .attr(select, &local_name!("size"))
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .is_some_and(|size| size > 1)
+    {
+        return false;
+    }
+    doc.collect_select_options(select)
+        .first()
+        .is_some_and(|&(first, ..)| first == selected)
+}
+
+fn control_in_datalist(doc: &Document, node: NodeId) -> bool {
+    if !doc
+        .rare_doc
+        .as_deref()
+        .is_some_and(|rare| rare.has_datalist)
+    {
+        return false;
+    }
+    let mut current = doc.links(node).and_then(|links| links.parent);
+    for _ in 0..256 {
+        let Some(id) = current else {
+            return false;
+        };
+        if doc.is_html_tag(id, &local_name!("datalist")) {
+            return true;
+        }
+        current = doc.links(id).and_then(|links| links.parent);
+    }
+    false
+}
+
+fn input_value_text<'a>(doc: &'a Document, node: NodeId) -> &'a str {
+    match doc.form_control_state(node) {
+        Some(FormControlState::TextInput {
+            value,
+            value_dirty: true,
+            ..
+        }) => value.as_str(),
+        _ => doc.attr(node, &local_name!("value")).unwrap_or(""),
+    }
+}
+
+fn parse_number_text(raw: &str) -> Option<f64> {
+    raw.trim().parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+fn strip_ascii_whitespace(value: &str) -> String {
+    value
+        .replace('\r', "")
+        .replace('\n', "")
+        .trim_matches(|ch| matches!(ch, '\t' | '\n' | '\x0C' | '\r' | ' '))
+        .to_owned()
+}
+
+fn is_valid_email(value: &str) -> bool {
+    let Some((local, domain)) = value.rsplit_once('@') else {
+        return false;
+    };
+    let local_ok = !local.is_empty()
+        && local
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "!#$%&'*+/=?^_`{|}~-.".contains(ch));
+    let domain_ok = !domain.is_empty()
+        && domain.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            (1..=63).contains(&bytes.len())
+                && bytes[0].is_ascii_alphanumeric()
+                && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+                && bytes
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        });
+    local_ok && domain_ok
+}
+
+fn input_numeric_valid(doc: &Document, node: NodeId) -> bool {
+    let live = match doc.form_control_state(node) {
+        Some(FormControlState::Range { value, .. }) => Some(*value),
+        _ => None,
+    };
+    let Some(value) = live.or_else(|| parse_number_text(input_value_text(doc, node))) else {
+        return true;
+    };
+    let attr = |name: &LocalName| doc.attr(node, name).and_then(parse_number_text);
+    !attr(&local_name!("min")).is_some_and(|min| value < min)
+        && !attr(&local_name!("max")).is_some_and(|max| value > max)
+}
+
+fn input_value_is_valid(doc: &Document, node: NodeId, input_type: Option<&str>) -> bool {
+    let Some(kind) = input_type.map(str::trim) else {
+        return true;
+    };
+    if kind.eq_ignore_ascii_case("number") || kind.eq_ignore_ascii_case("range") {
+        return input_numeric_valid(doc, node);
+    }
+    let is_email = kind.eq_ignore_ascii_case("email");
+    if !is_email && !kind.eq_ignore_ascii_case("url") {
+        return true;
+    }
+    let value = strip_ascii_whitespace(input_value_text(doc, node));
+    if value.is_empty() {
+        return true;
+    }
+    if !is_email {
+        return Url::parse(&value).is_ok();
+    }
+    if doc.attr(node, &local_name!("multiple")).is_none() {
+        return is_valid_email(&value);
+    }
+    value
+        .split(',')
+        .all(|part| is_valid_email(&strip_ascii_whitespace(part)))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORM_VALIDITY_VISITED_ANCESTORS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 impl Default for Document {
@@ -9577,6 +10228,212 @@ mod tests {
         assert!(!textarea_state.contains(ElementState::PLACEHOLDER_SHOWN));
     }
 
+    fn node_validity(doc: &Document, node: NodeId) -> (bool, bool) {
+        let matches = |selector: &str| {
+            crate::stylo_bridge::matches_selector(doc, node, selector).expect("selector")
+        };
+        (matches(":valid"), matches(":invalid"))
+    }
+
+    fn validity_flags(doc: &Document, id: &str) -> (bool, bool) {
+        node_validity(doc, doc.get_element_by_id(id).expect("element"))
+    }
+
+    fn assert_form_validity(doc: &Document, id: &str, fresh_html: &str, invalid: bool) {
+        let fresh = Document::from_html(fresh_html);
+        let got = validity_flags(doc, id);
+        assert_eq!(got, validity_flags(&fresh, id), "{fresh_html} #{id}");
+        assert_eq!(got, (!invalid, invalid), "{fresh_html} #{id}");
+    }
+
+    #[test]
+    fn form_and_fieldset_validity_follow_their_controls() {
+        let cases: &[(&str, &[(&str, bool)])] = &[
+            (
+                "<form id=f></form><fieldset id=s></fieldset>",
+                &[("f", false), ("s", false)],
+            ),
+            ("<form id=f><input></form>", &[("f", false)]),
+            ("<form id=f><input required></form>", &[("f", true)]),
+            (
+                "<form id=f><div><input required disabled></div></form>",
+                &[("f", false)],
+            ),
+            (
+                "<form id=f><fieldset id=s><input required></fieldset></form>",
+                &[("f", true), ("s", true)],
+            ),
+            (
+                "<form id=f><fieldset id=s disabled><input required></fieldset></form>",
+                &[("f", false), ("s", false)],
+            ),
+            ("<form id=f></form><input required form=f>", &[("f", true)]),
+            (
+                "<form id=f><input type=hidden required></form>",
+                &[("f", false)],
+            ),
+            (
+                "<form id=f><input type=number value=3 max=2></form>",
+                &[("f", true)],
+            ),
+            (
+                "<form id=f><select required><option value></select></form>",
+                &[("f", true)],
+            ),
+            (
+                "<form id=f><select multiple required><option value selected></select></form>",
+                &[("f", false)],
+            ),
+            (
+                "<form id=f><select required size=4><option value selected></select></form>",
+                &[("f", false)],
+            ),
+            (
+                "<form id=f><select required><option>a<option value selected></select></form>",
+                &[("f", false)],
+            ),
+            (
+                "<form id=f><select required><optgroup><option value></optgroup></select></form>",
+                &[("f", false)],
+            ),
+            (
+                "<form id=f><textarea required></textarea></form>",
+                &[("f", true)],
+            ),
+            (
+                "<form id=f><input readonly required></form>",
+                &[("f", false)],
+            ),
+            (
+                "<fieldset id=s><fieldset id=s2><input required></fieldset></fieldset>",
+                &[("s", true), ("s2", true)],
+            ),
+            (
+                "<form id=f><input type=email value=x></form>",
+                &[("f", true)],
+            ),
+        ];
+        for (html, expected) in cases {
+            let doc = Document::from_html(&format!("<!doctype html>{html}"));
+            for &(id, invalid) in *expected {
+                assert_eq!(
+                    validity_flags(&doc, id),
+                    (!invalid, invalid),
+                    "{html} #{id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn form_validity_follows_control_edits_like_a_fresh_parse() {
+        let mut doc = Document::from_html("<!doctype html><form id=f><input id=i required></form>");
+        let input = doc.get_element_by_id("i").expect("input");
+        assert!(doc.set_text_input_value(input, "x"));
+        doc.resolve_styles();
+        assert_form_validity(
+            &doc,
+            "f",
+            "<!doctype html><form id=f><input id=i required value=x></form>",
+            false,
+        );
+
+        let mut doc = Document::from_html("<!doctype html><form id=f><input id=i required></form>");
+        let input = doc.get_element_by_id("i").expect("input");
+        doc.remove_node(input);
+        doc.resolve_styles();
+        assert_form_validity(&doc, "f", "<!doctype html><form id=f></form>", false);
+
+        let mut doc = Document::from_html(
+            "<!doctype html><form id=a><input id=i required></form><form id=b></form>",
+        );
+        let input = doc.get_element_by_id("i").expect("input");
+        let second = doc.get_element_by_id("b").expect("second form");
+        assert!(doc.append_child(second, input));
+        doc.resolve_styles();
+        let fresh = "<!doctype html><form id=a></form><form id=b><input id=i required></form>";
+        assert_form_validity(&doc, "a", fresh, false);
+        assert_form_validity(&doc, "b", fresh, true);
+
+        let mut doc = Document::from_html(
+            "<!doctype html><form id=a><div id=d><input id=i required></div></form><form id=b></form>",
+        );
+        let div = doc.get_element_by_id("d").expect("div");
+        let second = doc.get_element_by_id("b").expect("second form");
+        assert!(doc.append_child(second, div));
+        doc.resolve_styles();
+        let fresh =
+            "<!doctype html><form id=a></form><form id=b><div id=d><input id=i required></div></form>";
+        assert_form_validity(&doc, "a", fresh, false);
+        assert_form_validity(&doc, "b", fresh, true);
+
+        let mut doc = Document::from_html("<!doctype html><form id=f><input id=i required></form>");
+        let form = doc.get_element_by_id("f").expect("form");
+        doc.detach_node(form);
+        doc.resolve_styles();
+        assert_eq!(node_validity(&doc, form), (false, true));
+
+        let mut doc = Document::from_html("<!doctype html><form id=f><input required></form>");
+        let form = doc.get_element_by_id("f").expect("form");
+        let clone = doc.deep_clone_node(form);
+        doc.resolve_styles();
+        assert_eq!(node_validity(&doc, clone), (false, true));
+
+        let mut doc =
+            Document::from_html("<!doctype html><form id=g></form><input id=i required form=f>");
+        let form = doc.get_element_by_id("g").expect("form");
+        assert!(doc.set_attr(form, LocalName::from("id"), NamespaceId::None, None, "f"));
+        doc.resolve_styles();
+        let fresh = "<!doctype html><form id=f></form><input id=i required form=f>";
+        assert_form_validity(&doc, "f", fresh, true);
+
+        let mut doc = Document::from_html(
+            "<!doctype html><form id=f><fieldset id=s><input id=i required></fieldset></form>",
+        );
+        let fieldset = doc.get_element_by_id("s").expect("fieldset");
+        assert!(doc.set_attr(
+            fieldset,
+            LocalName::from("disabled"),
+            NamespaceId::None,
+            None,
+            "",
+        ));
+        doc.resolve_styles();
+        let fresh =
+            "<!doctype html><form id=f><fieldset id=s disabled><input id=i required></fieldset></form>";
+        assert_form_validity(&doc, "f", fresh, false);
+        assert_form_validity(&doc, "s", fresh, false);
+        assert!(doc.remove_attr(fieldset, &LocalName::from("disabled"), NamespaceId::None));
+        doc.resolve_styles();
+        let fresh =
+            "<!doctype html><form id=f><fieldset id=s><input id=i required></fieldset></form>";
+        assert_form_validity(&doc, "f", fresh, true);
+        assert_form_validity(&doc, "s", fresh, true);
+    }
+
+    #[test]
+    fn form_validity_pass_visits_each_ancestor_once() {
+        let mut html = String::from("<!doctype html><body>");
+        for _ in 0..2_000 {
+            html.push_str("<div></div>");
+        }
+        html.push_str("<form><input required></form></body>");
+        let mut doc = Document::from_html(&html);
+        doc.resolve_styles();
+        let body = doc
+            .query_selector(doc.root(), "body")
+            .expect("selector")
+            .expect("body");
+        crate::FORM_VALIDITY_VISITED_ANCESTORS.with(|count| count.set(0));
+        for _ in 0..200 {
+            let div = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+            assert!(doc.append_child(body, div));
+            doc.refresh_form_validity();
+        }
+        let visited = crate::FORM_VALIDITY_VISITED_ANCESTORS.with(|count| count.get());
+        assert!(visited < 2_000, "visited {visited} ancestors");
+    }
+
     #[test]
     fn moving_slot_out_of_shadow_purges_assignments() {
         let mut doc = Document::new();
@@ -9938,6 +10795,8 @@ mod tests {
         let span = find(&doc, "t");
         assert_ne!(computed_color(&doc, span), red());
         let option = test_el(&mut doc, "option");
+        let label = doc.create_text("a");
+        doc.append_child(option, label);
         doc.append_child(select, option);
         doc.resolve_styles();
         assert_eq!(computed_color(&doc, span), red());

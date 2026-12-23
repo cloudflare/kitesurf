@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use style::properties::{ComputedValues, LonghandId};
 use style::selector_parser::PseudoElement;
-use style::values::computed::{Display as StyloDisplay, Image, Quotes};
+use style::values::computed::{Appearance, Display as StyloDisplay, Image, Quotes};
 use crate::counters::{
     format_marker, AuthorCounterStyles, CounterOp, CounterResolver, CounterStyleKind, MarkerStyle,
 };
@@ -29,15 +29,16 @@ use crate::box_tree::{
 };
 use crate::geometry::LogicalEdges;
 use crate::style_extract::{
-    extract_box_style, AlignValue, BorderCollapse, BoxStyle, ContentPiece, DisplayMode,
+    extract_box_style, AlignValue, BorderCollapse, BoxSizing, BoxStyle, ContentPiece, DisplayMode,
     FlexDirection, FloatSide, GridLine, GridTrackList, LengthPct, LengthPctAuto, ListStyleType,
-    PositionKind, TextAlign, TrackSize, VerticalAlign, FLAG_HAS_CONTAIN_CB,
+    OverflowMode, PositionKind, TextAlign, TrackSize, VerticalAlign, FLAG_HAS_CONTAIN_CB,
     FLAG_HAS_INLINE_SIZE_CONTAINMENT, FLAG_HAS_SIZE_CONTAINMENT, FLAG_SKIPS_CONTENTS,
 };
 use crate::BoxId;
 use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
 use style::values::specified::box_::DisplayInside;
 
+mod base_select;
 mod children;
 mod fieldset;
 mod first_letter;
@@ -133,7 +134,7 @@ struct Builder<'a> {
     tree: BoxTree,
     counter_styles: AuthorCounterStyles<'a>,
     display_override_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
-    alt_text_style_cache: FxHashMap<(StyleId, bool), StyleId>,
+    alt_text_style_cache: FxHashMap<(StyleId, AltBox), StyleId>,
     alt_icon_style_cache: FxHashMap<StyleId, StyleId>,
     saw_ruby_text: bool,
     anonymous_style_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
@@ -163,6 +164,12 @@ struct ElementCounterState {
     is_list_item: bool,
     is_contents: bool,
     ordinal: Option<i32>,
+}
+
+/// One evaluated piece of generated content: text to shape or an image URL.
+enum GeneratedContent {
+    Text(String),
+    Image(String),
 }
 
 impl<'a> Builder<'a> {
@@ -213,11 +220,21 @@ impl Builder<'_> {
         {
             return cached;
         }
-        let mut cloned = s.clone();
+        let id = self.inline_content_style(base);
+        self.display_override_cache
+            .insert((base, DisplayMode::Inline), id);
+        id
+    }
+
+    /// The style of an inline box that holds generated content: no edges, size, position or
+    /// content of its own, so only the inherited text properties remain.
+    fn inline_content_style(&mut self, base: StyleId) -> StyleId {
+        let mut cloned = self.tree.style_by_id(base).clone();
         cloned.display = DisplayMode::Inline;
         cloned.position = PositionKind::Static;
         cloned.float = FloatSide::None;
         cloned.vertical_align = VerticalAlign::Baseline;
+        cloned.text_box = cloned.text_box.without_trim();
         cloned.rare = None;
         cloned.margin = [LengthPctAuto::Px(0.0); 4];
         cloned.padding = [LengthPct::Px(0.0); 4];
@@ -237,10 +254,7 @@ impl Builder<'_> {
         cloned.grid_auto_flow_dense = false;
         cloned.grid_column = (GridLine::Auto, GridLine::Auto);
         cloned.grid_row = (GridLine::Auto, GridLine::Auto);
-        let id = self.tree.push_style(cloned);
-        self.display_override_cache
-            .insert((base, DisplayMode::Inline), id);
-        id
+        self.tree.push_style(cloned)
     }
 
     fn build_node(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
@@ -375,11 +389,15 @@ impl Builder<'_> {
         plain.display = DisplayMode::Inline;
         plain.position = PositionKind::Static;
         plain.float = FloatSide::None;
+        plain.text_box = plain.text_box.without_trim();
         self.tree.push_style(plain)
     }
 
     fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
         let doc = self.doc;
+        if doc.element(node).is_some_and(shows_no_children) {
+            return;
+        }
         let is_details = doc
             .element(node)
             .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("details"));
@@ -425,7 +443,7 @@ impl Builder<'_> {
         if optgroup {
             self.push_optgroup_label(node, style);
         }
-        if self.push_alt_text(node, style) {
+        if self.push_alt_text(node, style) || self.push_base_select(node, style, kind) {
             return;
         }
         for_each_flat_child(doc, node, |child| {
@@ -470,19 +488,21 @@ impl Builder<'_> {
     #[inline(never)]
     fn push_alt_text(&mut self, node: NodeId, style: StyleId) -> bool {
         let doc = self.doc;
-        let Some(el) = doc
-            .element(node)
-            .filter(|el| shows_alt_text(doc, node, el))
-        else {
+        let Some(el) = doc.element(node) else {
             return false;
         };
-        let Some(text) = image_alt_text(doc, node).map(str::to_owned) else {
+        let has_sizes = has_both_sizes(self.tree.style_by_id(style));
+        let is_sized_icon = has_sizes && shows_no_text(doc, node, el);
+        if !is_sized_icon && !shows_alt_text(doc, node, el) {
             return false;
-        };
+        }
+        let text = image_alt_text(doc, node).map(str::to_owned);
         if &*el.local_name == "input" {
-            self.push_image_input_label(text, style);
+            self.push_image_input_label(node, text.unwrap_or_default(), style);
             return true;
         }
+        let keeps_size = has_sizes && (is_sized_icon || lacks_alt_or_quirks(doc, node));
+        let mark = self.child_stack.len();
         let icon_style = self.alt_icon_style(style);
         let mut icon = BoxNode::new(BoxKind::Replaced, None, icon_style);
         icon.extra_idx = self.tree.push_meta(BoxMetadata {
@@ -495,16 +515,53 @@ impl Builder<'_> {
         });
         let icon = self.tree.alloc_box(icon);
         self.child_stack.push(icon);
-        let text_style = self.text_style_for(style);
-        let text = self.tree.alloc_synthetic_text(text, text_style);
-        self.child_stack.push(text);
+        if let Some(text) = text {
+            let text_style = self.text_style_for(style);
+            let text = self.tree.alloc_synthetic_text(text, text_style);
+            self.child_stack.push(text);
+        }
+        if keeps_size {
+            self.wrap_alt_text(mark, style);
+        }
         true
     }
 
-    /// The label of an image button without a picture has a fixed room of 8px on both sides.
-    fn push_image_input_label(&mut self, text: String, style: StyleId) {
+    /// Put the icon and the text in a clipped box as large as the image, with 2px sides. A height
+    /// from the ratio is none that a percentage can use, so the box is as high as its content.
+    fn wrap_alt_text(&mut self, mark: usize, style: StyleId) {
         let parent = self.tree.style_by_id(style);
-        let mut label = BoxStyle::inherited_for_anonymous(parent, DisplayMode::Inline);
+        let mut frame = filled_label_style(parent);
+        frame.display = DisplayMode::Block;
+        if parent.height.is_auto() {
+            frame.height = LengthPctAuto::Auto;
+        }
+        frame.padding = [LengthPct::Px(2.0); 4];
+        let frame = self.tree.push_style(frame);
+        let frame = self
+            .tree
+            .alloc_box(BoxNode::new(BoxKind::Block, None, frame));
+        for child in self.child_stack.drain(mark..) {
+            self.tree.append_child(frame, child);
+        }
+        self.child_stack.push(frame);
+    }
+
+    /// The label of an image button without a picture has a fixed room of 8px on both sides. With
+    /// a width and a height, a button without `alt` shows it in a clipped box as large as itself.
+    fn push_image_input_label(&mut self, node: NodeId, text: String, style: StyleId) {
+        let parent = self.tree.style_by_id(style);
+        let is_sized = matches!(
+            (parent.width, parent.height),
+            (LengthPctAuto::Px(_), LengthPctAuto::Px(_))
+        );
+        let no_alt = self.doc.attr(node, &local_name!("alt")).is_none();
+        let fills = is_sized && (no_alt || self.doc.is_quirks_mode());
+        let (kind, mut label) = if fills {
+            (BoxKind::InlineBlock, filled_label_style(parent))
+        } else {
+            let label = BoxStyle::inherited_for_anonymous(parent, DisplayMode::Inline);
+            (BoxKind::Inline, label)
+        };
         label.padding = [
             LengthPct::Px(0.0),
             LengthPct::Px(8.0),
@@ -516,7 +573,7 @@ impl Builder<'_> {
         let text = self.tree.alloc_synthetic_text(text, text_style);
         let label = self
             .tree
-            .alloc_box(BoxNode::new(BoxKind::Inline, None, label_style));
+            .alloc_box(BoxNode::new(kind, None, label_style));
         self.tree.append_child(label, text);
         self.child_stack.push(label);
     }
@@ -656,9 +713,9 @@ impl Builder<'_> {
             return;
         };
         let mut style = self.element_style(node, el);
-        if shows_alt_text(self.doc, node, el) {
-            let min_height = is_image_input(self.doc, node).then_some(16.0);
-            style = self.alt_text_style(style, min_height);
+        let alt = self.alt_box(node, el, style);
+        if let Some(alt) = alt {
+            style = self.alt_text_style(style, alt);
         }
         if self.legend == Some(node) {
             style = self.legend_style(style);
@@ -668,6 +725,11 @@ impl Builder<'_> {
         if let Some(rows) = rows {
             style = self.listbox_style(style, rows);
         }
+        let is_base_select = base_select::is_base_select(self.doc, node, el);
+        if is_base_select {
+            style = self.base_select_style(style);
+        }
+        let holds_boxes = rows.is_some() || is_base_select || alt == Some(AltBox::SizedIcon);
         let mut display = self.tree.style_by_id(style).display;
         if display == DisplayMode::None || is_unused_embed(self.doc, node, el) {
             return;
@@ -678,7 +740,7 @@ impl Builder<'_> {
         }
         self.saw_ruby_text |= display == DisplayMode::RubyText;
         if self.tree.style_by_id(style).content_image()
-            && box_kind_for_element(self.doc, node, el, display, rows.is_some())
+            && box_kind_for_element(self.doc, node, el, display, holds_boxes)
                 != Some(BoxKind::Replaced)
         {
             self.push_content_image(node, style);
@@ -695,8 +757,7 @@ impl Builder<'_> {
         let kind = if style_data.is_inline_list_item() && display != DisplayMode::InlineBlock {
             BoxKind::Inline
         } else {
-            let Some(kind) = box_kind_for_element(self.doc, node, el, display, rows.is_some())
-            else {
+            let Some(kind) = box_kind_for_element(self.doc, node, el, display, holds_boxes) else {
                 return;
             };
             kind
@@ -762,7 +823,9 @@ impl Builder<'_> {
     ) {
         let extra_idx = self.element_meta_idx(node, el, kind, style);
         let legend = self.rendered_legend(node, el);
+        let is_base_select = base_select::is_base_select(self.doc, node, el);
         let needs_full = is_list_item
+            || is_base_select
             || legend.is_some()
             || self.has_generated_pseudo(node)
             || self.first_letter.is_searching();
@@ -813,6 +876,9 @@ impl Builder<'_> {
         let mut box_node = BoxNode::new(kind, Some(node), style);
         box_node.extra_idx = extra_idx;
         let box_id = self.tree.alloc_box(box_node);
+        if is_base_select {
+            self.tree.note_form_control(box_id);
+        }
         let end = self.child_stack.len();
         for i in mark..end {
             let child = self.child_stack[i];
@@ -923,7 +989,7 @@ impl Builder<'_> {
                 == style::values::computed::ContentVisibility::Auto
             {
                 self.tree.record_auto_node(node);
-                let mut style = element_box_style(el, computed);
+                let mut style = element_box_style(self.doc, node, el, computed);
                 if self.tree.skips_auto(node) {
                     style.skip_auto_contents();
                     if let Some(size) = self.tree.auto_size(node) {
@@ -936,7 +1002,7 @@ impl Builder<'_> {
             if let Some(id) = self.tree.style_id_for_computed(key) {
                 return id;
             }
-            add_element_style(&mut self.tree, el, computed)
+            add_element_style(&mut self.tree, self.doc, node, el, computed)
         }) {
             return id;
         }
@@ -956,24 +1022,59 @@ impl Builder<'_> {
         id
     }
 
-    /// An inline image that shows text is an inline-block so its icon can float beside the text,
-    /// and its width and height attributes no longer size the box. The text is never in columns.
+    /// How an image without a picture takes its size. `None` when its style stays as it is.
+    fn alt_box(&self, node: NodeId, el: &ElementData, style: StyleId) -> Option<AltBox> {
+        let doc = self.doc;
+        let shows_text = shows_alt_text(doc, node, el);
+        if shows_text && is_image_input(doc, node) {
+            return Some(AltBox::Button);
+        }
+        if !shows_text && !shows_no_text(doc, node, el) {
+            return None;
+        }
+        let style = self.tree.style_by_id(style);
+        if !shows_text && doc.attr(node, &local_name!("alt")).is_some() {
+            return has_both_sizes(style).then_some(AltBox::SizedIcon);
+        }
+        let one_size = !style.width.is_auto() || !style.height.is_auto();
+        let keeps_size = lacks_alt_or_quirks(doc, node)
+            && (has_both_sizes(style) || one_size && doc.is_quirks_mode());
+        Some(match (keeps_size, shows_text) {
+            (true, true) => AltBox::SizedText,
+            (true, false) => AltBox::SizedIcon,
+            (false, true) => AltBox::Text,
+            (false, false) => AltBox::Icon,
+        })
+    }
+
+    /// An inline image with text or a size is an inline-block that holds its icon and the text.
+    /// Its width and height count only when it keeps its size. The text is never in columns.
     #[inline(never)]
-    fn alt_text_style(&mut self, base: StyleId, min_height: Option<f32>) -> StyleId {
-        if let Some(&cached) = self.alt_text_style_cache.get(&(base, min_height.is_some())) {
+    fn alt_text_style(&mut self, base: StyleId, alt: AltBox) -> StyleId {
+        if let Some(&cached) = self.alt_text_style_cache.get(&(base, alt)) {
             return cached;
         }
         let mut cloned = self.tree.style_by_id(base).clone();
         if cloned.display == DisplayMode::Inline {
-            cloned.display = DisplayMode::InlineBlock;
-            cloned.width = LengthPctAuto::Auto;
-            cloned.height = LengthPctAuto::Auto;
-            cloned.aspect_ratio = None;
-        }
-        if let Some(height) = min_height {
-            if cloned.min_height.is_auto() {
-                cloned.min_height = LengthPctAuto::Px(height);
+            if alt != AltBox::Icon {
+                cloned.display = DisplayMode::InlineBlock;
             }
+            if !matches!(alt, AltBox::SizedText | AltBox::SizedIcon) {
+                cloned.width = LengthPctAuto::Auto;
+                cloned.height = LengthPctAuto::Auto;
+                cloned.aspect_ratio = None;
+            }
+        }
+        if self.doc.is_quirks_mode() && !matches!(alt, AltBox::Text | AltBox::Icon) {
+            // In quirks mode an image with one size is a square.
+            if cloned.height.is_auto() {
+                cloned.height = cloned.width;
+            } else if cloned.width.is_auto() {
+                cloned.width = cloned.height;
+            }
+        }
+        if alt == AltBox::Button && cloned.min_height.is_auto() && cloned.height.is_auto() {
+            cloned.min_height = LengthPctAuto::Px(16.0);
         }
         if cloned.is_multicol() {
             if let Some(rare) = cloned.rare.as_mut().map(Arc::make_mut) {
@@ -983,7 +1084,7 @@ impl Builder<'_> {
             }
         }
         let id = self.tree.push_style(cloned);
-        self.alt_text_style_cache.insert((base, min_height.is_some()), id);
+        self.alt_text_style_cache.insert((base, alt), id);
         id
     }
 
@@ -1281,6 +1382,7 @@ impl Builder<'_> {
         }
         let mut cloned = self.tree.style_by_id(style_id).clone();
         cloned.display = DisplayMode::Inline;
+        cloned.text_box = cloned.text_box.without_trim();
         let sid = self.tree.push_style(cloned);
         if let Some(node) = self.tree.get_mut(child) {
             node.style_id = sid;
@@ -1595,24 +1697,30 @@ impl Builder<'_> {
         let content_tree = self
             .counter_styles
             .scope(node, Some(pseudo), LonghandId::Content);
-        let Some(content) = self.eval_content(&style, &quotes, content_tree) else {
+        let Some(runs) = self.eval_content_runs(&style, &quotes, content_tree) else {
             self.counters.exit_pseudo();
             return;
         };
+        let content_empty = runs.iter().all(|run| match run {
+            GeneratedContent::Text(text) => text.trim().is_empty(),
+            GeneratedContent::Image(_) => false,
+        });
+        let has_content = runs.iter().any(|run| match run {
+            GeneratedContent::Text(text) => !text.is_empty(),
+            GeneratedContent::Image(_) => true,
+        });
         let Some(kind) = kind else {
-            if !content.is_empty() {
+            if has_content {
                 let inherited = BoxStyle::inherited_for_anonymous(&style, DisplayMode::Inline);
                 let text_style = self.tree.push_style(inherited);
-                let text = self.tree.alloc_synthetic_text(content, text_style);
-                self.tree.set_pseudo_source(text, node, pseudo);
-                self.child_stack.push(text);
+                self.push_generated_runs_to_stack(&runs, text_style, node, pseudo);
                 self.abandon_letter_search();
             }
             self.counters.exit_pseudo();
             return;
         };
         let style_id = self.tree.push_style(style);
-        let scope = self.enter_generated_letter_scope(kind, style_id, &content);
+        let scope = self.enter_generated_letter_scope(kind, style_id, content_empty);
         let pseudo_box = self.tree.alloc_box(BoxNode::new(kind, None, style_id));
         self.tree.set_pseudo_source(pseudo_box, node, pseudo);
         if is_list_item {
@@ -1636,9 +1744,9 @@ impl Builder<'_> {
                 self.tree.append_child(pseudo_box, marker);
             }
         }
-        if !content.is_empty() {
+        if has_content {
             let text_style = self.text_style_for(style_id);
-            self.append_generated_text(pseudo_box, content, text_style, (node, pseudo));
+            self.append_generated_runs(pseudo_box, runs, text_style, style_id, (node, pseudo));
         }
         if kind == BoxKind::Inline
             && (self.tree.style_by_id(style_id).has_inline_edges()
@@ -1678,22 +1786,43 @@ impl Builder<'_> {
     /// The text of a `content` value, or `None` for `normal`. The names of counter styles in it are
     /// looked up from `scope`, the tree that declares the value.
     fn eval_content(&mut self, style: &BoxStyle, quotes: &Quotes, scope: NodeId) -> Option<String> {
-        let pieces = style.content_pieces();
-        if !pieces.is_empty() {
-            return Some(self.eval_pieces(pieces, quotes, scope));
+        let runs = self.eval_content_runs(style, quotes, scope)?;
+        let mut out = String::new();
+        for run in runs {
+            if let GeneratedContent::Text(text) = run {
+                out.push_str(&text);
+            }
         }
-        style.content_text().map(str::to_string)
+        Some(out)
     }
 
-    fn eval_pieces(&mut self, pieces: &[ContentPiece], quotes: &Quotes, scope: NodeId) -> String {
-        let mut out = String::new();
+    fn eval_content_runs(
+        &mut self,
+        style: &BoxStyle,
+        quotes: &Quotes,
+        scope: NodeId,
+    ) -> Option<Vec<GeneratedContent>> {
+        let pieces = style.content_pieces();
+        if pieces.is_empty() {
+            return style
+                .content_text()
+                .map(|text| vec![GeneratedContent::Text(text.to_string())]);
+        }
+        let mut runs = Vec::new();
+        let mut text = String::new();
         for piece in pieces {
             self.note_read(piece);
             match piece {
-                ContentPiece::String(value) => out.push_str(value),
+                ContentPiece::String(value) => text.push_str(value),
+                ContentPiece::Image(url) => {
+                    if !text.is_empty() {
+                        runs.push(GeneratedContent::Text(std::mem::take(&mut text)));
+                    }
+                    runs.push(GeneratedContent::Image(url.clone()));
+                }
                 ContentPiece::Counter { name, style } => {
                     let value = self.counters.value(name);
-                    out.push_str(&self.counter_styles.format(style, scope, value));
+                    text.push_str(&self.counter_styles.format(style, scope, value));
                 }
                 ContentPiece::Counters {
                     name,
@@ -1702,15 +1831,95 @@ impl Builder<'_> {
                 } => {
                     let styles = &mut self.counter_styles;
                     let format = |value| styles.format(style, scope, value);
-                    out.push_str(&self.counters.format_counters(name, separator, format));
+                    text.push_str(&self.counters.format_counters(name, separator, format));
                 }
-                ContentPiece::OpenQuote => self.push_quote(&mut out, true, quotes),
-                ContentPiece::CloseQuote => self.push_quote(&mut out, false, quotes),
+                ContentPiece::OpenQuote => self.push_quote(&mut text, true, quotes),
+                ContentPiece::CloseQuote => self.push_quote(&mut text, false, quotes),
                 ContentPiece::NoOpenQuote => self.quote_depth = self.quote_depth.saturating_add(1),
                 ContentPiece::NoCloseQuote => self.quote_depth = self.quote_depth.saturating_sub(1),
             }
         }
-        out
+        if !text.is_empty() || runs.is_empty() {
+            runs.push(GeneratedContent::Text(text));
+        }
+        Some(runs)
+    }
+
+    /// Put the generated runs on `pseudo_box` in order, with one replaced box per loaded image.
+    fn append_generated_runs(
+        &mut self,
+        pseudo_box: BoxId,
+        runs: Vec<GeneratedContent>,
+        text_style: StyleId,
+        base_style: StyleId,
+        source: (NodeId, PseudoElement),
+    ) {
+        for run in runs {
+            match run {
+                GeneratedContent::Text(text) => {
+                    if !text.is_empty() {
+                        self.append_generated_text(pseudo_box, text, text_style, source);
+                    }
+                }
+                GeneratedContent::Image(url) => {
+                    let style = self.inline_content_style(base_style);
+                    if let Some(image) = self.alloc_generated_image(&url, style) {
+                        self.tree.append_child(pseudo_box, image);
+                    }
+                    self.abandon_letter_search();
+                }
+            }
+        }
+    }
+
+    fn push_generated_runs_to_stack(
+        &mut self,
+        runs: &[GeneratedContent],
+        text_style: StyleId,
+        node: NodeId,
+        pseudo: PseudoElement,
+    ) {
+        let mut text = String::new();
+        for run in runs {
+            match run {
+                GeneratedContent::Text(value) => text.push_str(value),
+                GeneratedContent::Image(url) => {
+                    if !text.is_empty() {
+                        let id = self
+                            .tree
+                            .alloc_synthetic_text(std::mem::take(&mut text), text_style);
+                        self.tree.set_pseudo_source(id, node, pseudo);
+                        self.child_stack.push(id);
+                    }
+                    if let Some(image) = self.alloc_generated_image(url, text_style) {
+                        self.child_stack.push(image);
+                    }
+                }
+            }
+        }
+        if !text.is_empty() {
+            let id = self.tree.alloc_synthetic_text(text, text_style);
+            self.tree.set_pseudo_source(id, node, pseudo);
+            self.child_stack.push(id);
+        }
+    }
+
+    /// A replaced box for one loaded `content: url()` image, with its natural size.
+    fn alloc_generated_image(&mut self, url: &str, style: StyleId) -> Option<BoxId> {
+        let natural = self.doc.content_image_size(url)?;
+        let mut image = BoxNode::new(BoxKind::Replaced, None, style);
+        image.extra_idx = self.tree.push_meta(BoxMetadata {
+            natural_width: natural.width,
+            natural_height: natural.height,
+            aspect_ratio: natural.aspect_ratio,
+            has_natural_size: natural.width.is_some() && natural.height.is_some(),
+            col_span: 1,
+            row_span: 1,
+            ..BoxMetadata::default()
+        });
+        let id = self.tree.alloc_box(image);
+        self.tree.set_content_image_url(id, url.to_string());
+        Some(id)
     }
 
     /// Note what a piece of text depends on. Every quote changes how deep the next one is, and
@@ -1718,7 +1927,7 @@ impl Builder<'_> {
     fn note_read(&mut self, piece: &ContentPiece) {
         let counters = self.tree.counters_mut();
         match piece {
-            ContentPiece::String(_) => {}
+            ContentPiece::String(_) | ContentPiece::Image(_) => {}
             ContentPiece::Counter { name, .. } => {
                 counters.note_read(name);
                 self.reads_outside |= !self.counters.is_own(name);
@@ -2059,9 +2268,9 @@ fn box_kind_for_element(
     node: NodeId,
     el: &ElementData,
     display: DisplayMode,
-    listbox: bool,
+    holds_boxes: bool,
 ) -> Option<BoxKind> {
-    if !listbox && is_replaced_tag(el) {
+    if !holds_boxes && is_replaced_tag(el) {
         if shows_alt_text(doc, node, el) {
             return BoxKind::from_display(display);
         }
@@ -2071,6 +2280,21 @@ fn box_kind_for_element(
         return Some(BoxKind::Replaced);
     }
     BoxKind::from_display(display)
+}
+
+/// The box of an element with `display: inline`. Controls and fieldsets are never cut into lines.
+fn inline_display_of(el: &ElementData) -> DisplayMode {
+    match &*el.local_name {
+        "button" | "fieldset" | "meter" | "progress" => DisplayMode::InlineBlock,
+        "legend" => DisplayMode::Block,
+        _ => DisplayMode::Inline,
+    }
+}
+
+/// Whether the children of an element are only for browsers that do not know it.
+fn shows_no_children(el: &ElementData) -> bool {
+    el.ns.is_html()
+        && (el.local_name == local_name!("meter") || el.local_name == local_name!("progress"))
 }
 
 fn is_replaced_tag(el: &ElementData) -> bool {
@@ -2120,6 +2344,55 @@ fn shows_alt_text(doc: &Document, node: NodeId, el: &ElementData) -> bool {
     image_without_picture(doc, node, el) && image_alt_text(doc, node).is_some()
 }
 
+/// The kinds of box of an image without a picture.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AltBox {
+    /// An image button with its label.
+    Button,
+    /// The icon and the text, as large as they are.
+    Text,
+    /// The icon and the text in a box of the size the page gives.
+    SizedText,
+    /// The icon alone.
+    Icon,
+    /// The icon in a box of the size the page gives.
+    SizedIcon,
+}
+
+/// Whether an image without a picture has no text to show beside its icon.
+fn shows_no_text(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    &*el.local_name == "img"
+        && image_without_picture(doc, node, el)
+        && image_alt_text(doc, node).is_none()
+        && doc
+            .attr(node, &local_name!("src"))
+            .is_some_and(|src| !src.is_empty())
+}
+
+fn lacks_alt_or_quirks(doc: &Document, node: NodeId) -> bool {
+    doc.is_quirks_mode() || doc.attr(node, &local_name!("alt")).is_none()
+}
+
+/// Whether a style gives both sizes, one of them perhaps through a ratio.
+fn has_both_sizes(style: &BoxStyle) -> bool {
+    match (style.width.is_auto(), style.height.is_auto()) {
+        (false, false) => true,
+        (true, true) => false,
+        _ => style.aspect_ratio.is_some(),
+    }
+}
+
+/// A clipped box as large as the image around it.
+fn filled_label_style(parent: &BoxStyle) -> BoxStyle {
+    let mut label = BoxStyle::inherited_for_anonymous(parent, DisplayMode::InlineBlock);
+    label.box_sizing = BoxSizing::BorderBox;
+    label.width = LengthPctAuto::Percent(1.0);
+    label.height = LengthPctAuto::Percent(1.0);
+    label.overflow_x = OverflowMode::Hidden;
+    label.overflow_y = OverflowMode::Hidden;
+    label
+}
+
 fn is_image_input(doc: &Document, node: NodeId) -> bool {
     doc.attr(node, &LocalName::from("type"))
         .is_some_and(|kind| kind.eq_ignore_ascii_case("image"))
@@ -2158,6 +2431,14 @@ fn image_without_picture(doc: &Document, node: NodeId, el: &ElementData) -> bool
         Some(_) => false,
         None => no_source || src_empty,
     }
+}
+
+fn is_lazy_image(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    el.ns.is_html()
+        && &*el.local_name == "img"
+        && doc
+            .attr(node, &LocalName::from("loading"))
+            .is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
 }
 
 fn image_alt_text(doc: &Document, node: NodeId) -> Option<&str> {
@@ -2236,8 +2517,8 @@ fn listbox_row_height(base: &BoxStyle, fonts: Option<&FontRegistry>) -> f32 {
     line.max(base.font_size * 1.2) + 1.0
 }
 
-/// Date and time editors size their fields linearly in the control font size plus a fixed frame,
-/// and their inner field wrapper adds 2px of height. The picker icon is a little taller than 1em.
+/// About how wide date and time inputs are. Layout measures their text for the exact width.
+/// Their inner field wrapper adds 2px of height. The picker icon is a little taller than 1em.
 fn date_time_intrinsic(kind: &str, style: &BoxStyle, fonts: Option<&FontRegistry>) -> (f32, f32) {
     let (slope, offset) = match kind {
         "date" => (8.2, 10.0),
@@ -2250,12 +2531,6 @@ fn date_time_intrinsic(kind: &str, style: &BoxStyle, fonts: Option<&FontRegistry
     let line = style.line_height.unwrap_or(height);
     let height = line.max(style.font_size + 2.0) + 2.0;
     (slope * style.font_size + offset, height)
-}
-
-/// The file control's two labels and button frame scale with the control font size.
-fn file_input_intrinsic(style: &BoxStyle, fonts: Option<&FontRegistry>) -> (f32, f32) {
-    let (ascent, descent) = crate::fc::inline::file_line_metrics(fonts, style);
-    ((19.45 * style.font_size).ceil(), ascent + descent)
 }
 
 fn text_input_intrinsic(
@@ -2307,6 +2582,12 @@ fn populate_replaced_metadata(
     let has_natural_size = match el.replaced() {
         Some(ReplacedData::Image(image)) if image_no_picture || image.failed => {
             populate_image_without_picture(doc, node, meta);
+            true
+        }
+        Some(ReplacedData::Image(image)) if !image.loaded && is_lazy_image(doc, node, el) => {
+            meta.natural_width = Some(0.0);
+            meta.natural_height = Some(0.0);
+            meta.aspect_ratio = None;
             true
         }
         Some(ReplacedData::Image(image)) => {
@@ -2361,6 +2642,12 @@ fn populate_replaced_metadata(
             populate_image_without_picture(doc, node, meta);
             true
         }
+        None if is_lazy_image(doc, node, el) => {
+            meta.natural_width = Some(0.0);
+            meta.natural_height = Some(0.0);
+            meta.aspect_ratio = None;
+            true
+        }
         None => {
             apply_default_form_control(doc, node, el, meta, style, fonts);
             meta.is_form_control && meta.natural_width.is_some() && meta.natural_height.is_some()
@@ -2381,6 +2668,8 @@ fn populate_replaced_metadata(
         }
     }
     apply_svg_view_box(doc, node, el, meta);
+    meta.is_compressible = meta.is_form_control && is_compressible(doc, node, el);
+    meta.is_color_input = meta.is_form_control && is_color_input(doc, node, el);
     let ratio = if meta.is_form_control {
         None
     } else if (&*el.local_name == "object" && meta.aspect_ratio.is_none()) || image_no_picture {
@@ -2409,13 +2698,16 @@ fn apply_default_form_control(
         return;
     }
     let size = match (&*el.local_name, input_type.as_str()) {
-        ("input", "checkbox" | "radio") => CHECKBOX_SIZE,
+        ("input", "checkbox" | "radio") => checkable_size(doc, node),
         ("input", "range") => range_size(),
         ("input", "button" | "submit" | "reset" | "image") => BUTTON_SIZE,
         ("input", "date" | "time" | "week" | "month" | "datetime-local") => {
             date_time_intrinsic(input_type.as_str(), style, fonts)
         }
-        ("input", "file") => file_input_intrinsic(style, fonts),
+        ("input", "file") => {
+            let line = crate::fc::file_input::file_line(doc, node, fonts, style);
+            (line.width, line.above + line.below)
+        }
         ("input", "color") => COLOR_SIZE,
         ("input", _) => text_input_intrinsic(doc, node, style, fonts),
         ("textarea", _) => textarea_intrinsic(doc, node, style, fonts),
@@ -2437,10 +2729,60 @@ fn form_control_intrinsic(
     match state {
         FormControlState::TextInput { .. } => text_input_intrinsic(doc, node, style, fonts),
         FormControlState::TextArea { .. } => textarea_intrinsic(doc, node, style, fonts),
-        FormControlState::Checkbox { .. } | FormControlState::Radio { .. } => CHECKBOX_SIZE,
+        FormControlState::Checkbox { .. } | FormControlState::Radio { .. } => {
+            checkable_size(doc, node)
+        }
         FormControlState::Range { .. } => range_size(),
         FormControlState::Select { .. } => SELECT_SIZE,
         FormControlState::Button { .. } => BUTTON_SIZE,
+    }
+}
+
+/// Whether a percentage width can make a control narrower than its content. Buttons, check boxes
+/// and date fields keep the width of theirs.
+fn is_compressible(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    if &*el.local_name != "input" {
+        return matches!(&*el.local_name, "select" | "textarea");
+    }
+    let kind = doc.attr(node, &local_name!("type")).unwrap_or("");
+    !matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "checkbox"
+            | "radio"
+            | "button"
+            | "submit"
+            | "reset"
+            | "image"
+            | "date"
+            | "time"
+            | "week"
+            | "month"
+            | "datetime-local"
+    )
+}
+
+fn is_color_input(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    el.ns.is_html()
+        && el.local_name == local_name!("input")
+        && doc
+            .attr(node, &local_name!("type"))
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("color"))
+}
+
+fn is_checkable(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    el.ns.is_html()
+        && el.local_name == local_name!("input")
+        && doc.attr(node, &local_name!("type")).is_some_and(|kind| {
+            kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio")
+        })
+}
+
+/// Without its native look a checkbox or radio button is an empty box.
+fn checkable_size(doc: &Document, node: NodeId) -> (f32, f32) {
+    if crate::fc::inline::has_native_look(doc, node) {
+        CHECKBOX_SIZE
+    } else {
+        (0.0, 0.0)
     }
 }
 
@@ -2449,10 +2791,12 @@ fn range_size() -> (f32, f32) {
 }
 
 fn set_natural_dimensions(meta: &mut BoxMetadata, width: f32, height: f32) {
-    let valid = |value: f32| value.is_finite() && value > 0.0;
+    // A control can be empty. For other elements zero means that the size is not known.
+    let is_control = meta.is_form_control;
+    let valid = |value: f32| value.is_finite() && (value > 0.0 || (is_control && value == 0.0));
     meta.natural_width = valid(width).then_some(width);
     meta.natural_height = valid(height).then_some(height);
-    if valid(width) && valid(height) && !meta.is_form_control {
+    if valid(width) && valid(height) && !is_control {
         meta.aspect_ratio = Some(width / height);
     }
 }
@@ -2506,6 +2850,7 @@ pub(crate) fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> Styl
     cloned.position = PositionKind::Static;
     cloned.float = FloatSide::None;
     cloned.vertical_align = VerticalAlign::Baseline;
+    cloned.text_box = cloned.text_box.without_trim();
     cloned.rare = None;
     cloned.margin = [LengthPctAuto::Px(0.0); 4];
     cloned.padding = [LengthPct::Px(0.0); 4];
@@ -2524,8 +2869,14 @@ pub(crate) fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> Styl
 
 /// Kept out of the recursion over the elements, so deep trees use less stack.
 #[inline(never)]
-fn add_element_style(tree: &mut BoxTree, el: &ElementData, computed: &ComputedValues) -> StyleId {
-    let style = element_box_style(el, computed);
+fn add_element_style(
+    tree: &mut BoxTree,
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    computed: &ComputedValues,
+) -> StyleId {
+    let style = element_box_style(doc, node, el, computed);
     // Elements that were styled one at a time have equal styles at other addresses.
     let hash = style.hash64();
     let known = tree.find_style_with_hash(&style, hash);
@@ -2535,8 +2886,18 @@ fn add_element_style(tree: &mut BoxTree, el: &ElementData, computed: &ComputedVa
 }
 
 /// The box style of `el`, with what its element or display type changes in the computed style.
-fn element_box_style(el: &ElementData, computed: &ComputedValues) -> BoxStyle {
+fn element_box_style(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    computed: &ComputedValues,
+) -> BoxStyle {
     let mut style = extract_box_style(computed);
+    // The native look of a checkbox or radio button leaves no room for padding or a border.
+    if computed.get_box().appearance != Appearance::None && is_checkable(doc, node, el) {
+        style.padding = [LengthPct::Px(0.0); 4];
+        style.border = [0.0; 4];
+    }
     let display = *computed.get_box().get_display();
     if is_replaced_tag(el)
         && matches!(
@@ -2583,6 +2944,9 @@ fn element_box_style(el: &ElementData, computed: &ComputedValues) -> BoxStyle {
             _ => FlexDirection::Row,
         };
     }
+    if style.display == DisplayMode::Inline && el.ns.is_html() {
+        style.display = inline_display_of(el);
+    }
     // A button that is not a flex or grid container centres its content in the block axis.
     let flows = !matches!(
         style.display,
@@ -2601,7 +2965,7 @@ fn computed_style_id(tree: &mut BoxTree, doc: &Document, node: NodeId) -> Option
     doc.with_computed_style(node, |computed| {
         let key = computed as *const _ as usize;
         let style = match doc.element(node) {
-            Some(el) => element_box_style(el, computed),
+            Some(el) => element_box_style(doc, node, el, computed),
             None => extract_box_style(computed),
         };
         if let Some(existing) = tree.style_id_for_computed(key) {
@@ -2907,6 +3271,12 @@ pub fn form_control_metadata_changed(
         let Some(el) = doc.element(nid) else {
             continue;
         };
+        if node.kind != BoxKind::Replaced {
+            if base_select::has_old_label(tree, doc, id, nid) {
+                return true;
+            }
+            continue;
+        }
         let style = tree.style_by_id(node.style_id);
         let mut fresh = BoxMetadata {
             col_span: 1,
@@ -2920,6 +3290,8 @@ pub fn form_control_metadata_changed(
             || old.aspect_ratio != fresh.aspect_ratio
             || old.has_natural_size != fresh.has_natural_size
             || old.is_form_control != fresh.is_form_control
+            || old.is_compressible != fresh.is_compressible
+            || old.is_color_input != fresh.is_color_input
         {
             return true;
         }
@@ -3033,7 +3405,7 @@ pub fn sync_dirty_styles(
                     let sid = inline_text_style_id(tree, base_id);
                     updates.push((id, sid));
                 }
-            } else if dirty && holds_fieldset_content(tree, id) {
+            } else if dirty && (holds_fieldset_content(tree, id) || changes_select(doc, nid, kind)) {
                 return None;
             } else if dirty {
                 // Each piece of a split element has its own edges, and edges decide which pieces
@@ -3064,6 +3436,15 @@ pub fn sync_dirty_styles(
         }
     }
     Some(tree.restyle_boxes(updates))
+}
+
+/// Whether `node` is a select that has boxes inside or gets them. They follow from its style.
+fn changes_select(doc: &Document, node: NodeId, kind: BoxKind) -> bool {
+    let Some(el) = doc.element(node) else {
+        return false;
+    };
+    let is_select = el.ns.is_html() && el.local_name == local_name!("select");
+    is_select && (kind != BoxKind::Replaced || base_select::is_base_select(doc, node, el))
 }
 
 /// Whether the box and its anonymous content share one style, of a flex or grid fieldset.

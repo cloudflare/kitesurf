@@ -136,6 +136,23 @@ fn an_end_edge_after_a_space_does_not_start_a_line() {
     }
 }
 
+#[test]
+fn empty_boxes_at_a_break_stay_on_the_line_before_it() {
+    let end = [20.0, 0.0, 0.0, 10.0];
+    for (text, want) in [
+        ("XX <s></s>", vec![end]),
+        ("XX <s></s>X", vec![end]),
+        ("XX <u></u><s></s>X", vec![end]),
+        ("XX <s><u></u></s>X", vec![end]),
+        ("XX <s></s><u>X</u>", vec![end]),
+        ("XX <u><s></s>X</u>", vec![end]),
+        ("XX <u></u><s>X</s>", vec![[0.0, 10.0, 10.0, 10.0]]),
+    ] {
+        let html = format!("<div style='width:15px'>{text}</div>");
+        assert_eq!(line_rects(&html, "s"), want, "{text}");
+    }
+}
+
 /// The text of an inside marker is ordinary text: the line can break after it, and its last
 /// space hangs there.
 #[test]

@@ -4,13 +4,18 @@
 
 //! Ruby container layout: base and annotation containers on one line.
 
+mod align;
+
 use std::cell::Cell;
+
+use align::{align_fragment, align_with_oofs};
 
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace};
+use crate::fc::expansion::{gaps_in, OBJECT};
 use crate::fc::LayoutCtx;
-use crate::fragment::{FragmentTree, RubyExtents, FragmentGlyph, FragmentInit, FragmentPayload, LineBox, LineItem};
-use crate::geometry::{Direction, IntrinsicSizes, PhysicalRect, WritingMode};
+use crate::fragment::{RubyExtents, FragmentInit, FragmentPayload, LineBox, LineItem};
+use crate::geometry::{IntrinsicSizes, PhysicalRect, WritingMode};
 use crate::style_extract::{BoxStyle, RubyAlign, RubyOverhang};
 use crate::{BoxId, FragmentId};
 
@@ -190,22 +195,17 @@ pub(super) fn overhang(ctx: &mut LayoutCtx<'_>, column: BoxId, space: &Constrain
 }
 
 /// The number of places in a column's base that grow when its line is justified. A base under a
-/// wider annotation is spread already and keeps its size.
-pub(super) fn justified_gaps(ctx: &mut LayoutCtx<'_>, column: BoxId, space: &ConstraintSpace) -> usize {
+/// wider annotation is spread already, so it has none and keeps its size.
+pub(super) fn justified_gaps(ctx: &mut LayoutCtx<'_>, column: BoxId, space: &ConstraintSpace) -> Option<usize> {
     let _tab_guard = TabOriginGuard::new(space.tab_origin);
-    let Some((base, text)) = column_parts(ctx.boxes, column) else {
-        return 0;
-    };
-    let gaps = base_gaps(ctx, base, space);
-    if gaps == 0 {
-        return 0;
-    }
+    let (base, text) = column_parts(ctx.boxes, column)?;
     let (base_width, text_width) = natural_widths(ctx, base, text, space);
-    if base_width >= text_width { gaps } else { 0 }
+    (base_width >= text_width).then(|| base_gaps(ctx, base, space))
 }
 
-/// Stands for a box among the characters around it.
-const OBJECT: char = '\u{FFFC}';
+fn count_gaps(gaps: &[(bool, bool)]) -> usize {
+    gaps.iter().map(|&(before, after)| usize::from(before) + usize::from(after)).sum()
+}
 
 fn push_base_char(text: &mut Vec<char>, ch: char, collapses: bool, keeps_first_space: bool) {
     let is_space = collapses && matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c');
@@ -216,7 +216,7 @@ fn push_base_char(text: &mut Vec<char>, ch: char, collapses: bool, keeps_first_s
 }
 
 /// The number of places in a base's text that can take extra space.
-fn base_gaps(ctx: &LayoutCtx<'_>, base: BoxId, space: &ConstraintSpace) -> usize {
+fn base_gaps(ctx: &mut LayoutCtx<'_>, base: BoxId, space: &ConstraintSpace) -> usize {
     let mut text: Vec<char> = Vec::new();
     let mut stack = vec![base];
     while let Some(id) = stack.pop() {
@@ -232,6 +232,8 @@ fn base_gaps(ctx: &LayoutCtx<'_>, base: BoxId, space: &ConstraintSpace) -> usize
             let from = stack.len();
             stack.extend(ctx.boxes.children(id));
             stack[from..].reverse();
+        } else if let Some(base) = unspread_base(ctx, id, space) {
+            stack.push(base);
         } else {
             text.push(OBJECT);
         }
@@ -239,24 +241,18 @@ fn base_gaps(ctx: &LayoutCtx<'_>, base: BoxId, space: &ConstraintSpace) -> usize
     if space.ruby_ends_line && text.last() == Some(&' ') {
         text.pop();
     }
-    (0..text.len()).filter(|&index| takes_space(&text, index)).count()
+    count_gaps(&gaps_in(&text))
 }
 
-fn is_ideographic(ch: char) -> bool {
-    matches!(u32::from(ch), 0x2E80..=0x312F | 0x3190..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
-}
-
-/// Whether justification can add space after the character at `index`: after a space, and on
-/// both sides of an ideograph, but not at the end of the text.
-fn takes_space(text: &[char], index: usize) -> bool {
-    let Some(&next) = text.get(index + 1) else {
-        return false;
-    };
-    let ch = text[index];
-    if ch == OBJECT {
-        return false;
+/// The base of a nested column when its text takes part in the spacing of the text around it.
+/// Under a wider annotation it is spread already and counts as a box.
+fn unspread_base(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) -> Option<BoxId> {
+    if ctx.boxes.get(id)?.kind != BoxKind::Ruby {
+        return None;
     }
-    ch.is_whitespace() || is_ideographic(ch) || (is_ideographic(next) && !next.is_whitespace())
+    let (base, text) = column_parts(ctx.boxes, id)?;
+    let (base_width, text_width) = natural_widths(ctx, base, text, space);
+    (base_width >= text_width).then_some(base)
 }
 
 fn fragment_items(ctx: &LayoutCtx<'_>, frag: FragmentId) -> Vec<LineItem> {
@@ -364,8 +360,8 @@ fn content_em_box(ctx: &LayoutCtx<'_>, frag: FragmentId, sides: Sides) -> Option
     let mut found = false;
     for item in &items {
         match item {
-            LineItem::TextRun { font_id, font_size_px, .. } => {
-                if is_blank_run(ctx, item) {
+            LineItem::TextRun { font_id, font_size_px, width, .. } => {
+                if *width <= 0.0 && is_blank_run(ctx, item) {
                     continue;
                 }
                 let Some(font) = wave_text::fonts::FontId::from_index(*font_id) else {
@@ -423,265 +419,6 @@ fn is_blank_run(ctx: &LayoutCtx<'_>, item: &LineItem) -> bool {
         .is_some_and(|text| text.chars().all(char::is_whitespace))
 }
 
-/// Where the edges of an aligned line's content move to. The outer edges of the content take
-/// the space beside it, so the boxes there fill the whole line.
-struct StretchMarks {
-    points: Vec<(f32, f32)>,
-    offset: f32,
-    target: f32,
-}
-
-impl StretchMarks {
-    fn new(fragments: &FragmentTree, lines: &[Vec<LineItem>], glyphs: &[FragmentGlyph], gaps: &[Vec<bool>], (offset, per_glyph, per_gap): (f32, f32, f32), target: f32, vertical: bool) -> Self {
-        let mut points = Vec::new();
-        let mut added = 0.0f32;
-        for (item, gaps) in lines.iter().flatten().zip(gaps) {
-            match item {
-                LineItem::TextRun { x, y, glyph_start, glyph_len, .. } => {
-                    let mut pen = if vertical { *y } else { *x };
-                    points.push((pen, added));
-                    let start = (*glyph_start as usize).min(glyphs.len());
-                    let end = start.saturating_add(*glyph_len as usize).min(glyphs.len());
-                    for (index, glyph) in glyphs[start..end].iter().enumerate() {
-                        pen += glyph.advance;
-                        let gap = gaps.get(index).copied().unwrap_or(false);
-                        added += if per_glyph != 0.0 { per_glyph } else if gap { per_gap } else { 0.0 };
-                        points.push((pen, added));
-                    }
-                }
-                LineItem::AtomicBox { fragment_id, x, y } => {
-                    let size = fragments.get(*fragment_id).map_or(0.0, |f| if vertical { f.border_rect.height } else { f.border_rect.width });
-                    let start = if vertical { *y } else { *x };
-                    points.push((start, added));
-                    points.push((start + size, added));
-                }
-                LineItem::InlineBoxDecoration { .. } => {}
-            }
-        }
-        Self { points, offset, target }
-    }
-
-    /// Whether the content is a box without a width, so that every box around it fills the line.
-    fn is_flat(&self) -> bool {
-        matches!((self.points.first(), self.points.last()), (Some(first), Some(last)) if first.0 == last.0)
-    }
-
-    fn at(&self, x: f32, end: bool) -> f32 {
-        const SLACK: f32 = 0.01;
-        let first = self.points.first().map_or(0.0, |point| point.0);
-        let last = self.points.last().map_or(0.0, |point| point.0);
-        if !end && x <= first + SLACK {
-            return 0.0;
-        }
-        if end && x >= last - SLACK {
-            return self.target;
-        }
-        let index = self.points.partition_point(|point| point.0 <= x + SLACK);
-        x + self.offset + index.checked_sub(1).map_or(0.0, |index| self.points[index].1)
-    }
-}
-
-fn stretch_glyphs(glyphs: &mut [FragmentGlyph], per_glyph: f32, per_gap: f32, gaps: &[bool]) -> f32 {
-    let mut added = 0.0f32;
-    for (index, glyph) in glyphs.iter_mut().enumerate() {
-        let extra = if per_glyph != 0.0 {
-            per_glyph
-        } else if gaps.get(index).copied().unwrap_or(false) {
-            per_gap
-        } else {
-            0.0
-        };
-        glyph.advance += extra;
-        added += extra;
-    }
-    added
-}
-
-/// For each line item in order, which of its glyphs can take extra space after them.
-fn glyph_gaps(lines: &[Vec<LineItem>], texts: &[Vec<Option<String>>], glyphs: &[FragmentGlyph]) -> Vec<Vec<bool>> {
-    let mut chars = Vec::new();
-    let mut runs = Vec::new();
-    for (item, text) in lines.iter().flatten().zip(texts.iter().flatten()) {
-        let from = chars.len();
-        if let LineItem::TextRun { glyph_start, glyph_len, .. } = item {
-            let start = (*glyph_start as usize).min(glyphs.len());
-            let end = start.saturating_add(*glyph_len as usize).min(glyphs.len());
-            chars.extend(glyphs[start..end].iter().map(|glyph| {
-                text.as_deref()
-                    .and_then(|text| text.get(glyph.cluster as usize..))
-                    .and_then(|rest| rest.chars().next())
-                    .unwrap_or(OBJECT)
-            }));
-        }
-        runs.push((from, chars.len()));
-        if matches!(item, LineItem::AtomicBox { .. }) {
-            chars.push(OBJECT);
-        }
-    }
-    runs.into_iter()
-        .map(|(from, to)| (from..to).map(|index| takes_space(&chars, index)).collect())
-        .collect()
-}
-
-fn shift_along_line(ctx: &mut LayoutCtx<'_>, id: FragmentId, shift: f32, vertical: bool) {
-    if let Some(fragment) = ctx.fragments.get_mut(id) {
-        let rect = &mut fragment.border_rect;
-        *if vertical { &mut rect.y } else { &mut rect.x } += shift;
-    }
-}
-
-fn align_fragment(
-    ctx: &mut LayoutCtx<'_>,
-    frag: FragmentId,
-    target: f32,
-    natural: f32,
-    align: RubyAlign,
-    sides: Sides,
-) {
-    let vertical = sides.vertical;
-    let Some(fragment) = ctx.fragments.get(frag) else {
-        return;
-    };
-    let lines: Vec<LineBox> = ctx.fragments.lines_for(fragment).to_vec();
-    if lines.is_empty() {
-        return;
-    }
-    let line_items: Vec<Vec<LineItem>> = lines
-        .iter()
-        .map(|line| ctx.fragments.line_items(line).to_vec())
-        .collect();
-    let all_glyphs = ctx.fragments.glyphs().to_vec();
-    let texts: Vec<Vec<Option<String>>> = line_items
-        .iter()
-        .map(|items| {
-            items
-                .iter()
-                .map(|item| match item {
-                    LineItem::TextRun {
-                        node_id: Some(node),
-                        ..
-                    } => ctx.doc.and_then(|doc| doc.text(*node)).map(str::to_owned),
-                    _ => None,
-                })
-                .collect()
-        })
-        .collect();
-    let extra = (target - natural).max(0.0);
-    let total_glyphs: usize = line_items
-        .iter()
-        .flatten()
-        .map(|item| match item {
-            LineItem::TextRun { glyph_len, .. } => *glyph_len as usize,
-            _ => 0,
-        })
-        .sum();
-    let gaps = glyph_gaps(&line_items, &texts, &all_glyphs);
-    let whitespace_count = gaps.iter().flatten().filter(|&&gap| gap).count();
-    let box_id = ctx.fragments.get(frag).map(|fragment| fragment.box_id);
-    let rtl = box_id
-        .and_then(|box_id| ctx.boxes.style(box_id))
-        .is_some_and(|style| style.direction == Direction::Rtl);
-    let (mut offset, per_glyph, per_space) = match align {
-        RubyAlign::Start => (0.0, 0.0, 0.0),
-        RubyAlign::Center => (extra * 0.5, 0.0, 0.0),
-        RubyAlign::SpaceBetween => {
-            if whitespace_count > 0 {
-                (0.0, 0.0, extra / whitespace_count as f32)
-            } else if total_glyphs > 0 {
-                (0.0, extra / total_glyphs as f32, 0.0)
-            } else {
-                (extra * 0.5, 0.0, 0.0)
-            }
-        }
-        RubyAlign::SpaceAround => {
-            if whitespace_count > 0 {
-                let inner = extra / (whitespace_count as f32 + 1.0);
-                (inner * 0.5, 0.0, inner)
-            } else {
-                (extra * 0.5, 0.0, 0.0)
-            }
-        }
-    };
-    // The content of a right-to-left part starts at the inline end, so the space beside it
-    // moves it back toward the start instead of forward.
-    if rtl {
-        offset = match align {
-            RubyAlign::Start => 0.0,
-            RubyAlign::Center => -extra * 0.5,
-            RubyAlign::SpaceBetween if whitespace_count > 0 || total_glyphs > 0 => -extra,
-            RubyAlign::SpaceBetween => -extra * 0.5,
-            RubyAlign::SpaceAround if whitespace_count > 0 => {
-                let inner = extra / (whitespace_count as f32 + 1.0);
-                inner * 0.5 - extra
-            }
-            RubyAlign::SpaceAround => -extra * 0.5,
-        };
-    }
-    let marks = StretchMarks::new(ctx.fragments, &line_items, &all_glyphs, &gaps, (offset, per_glyph, per_space), target, vertical);
-    let mut runs = gaps.into_iter();
-    let mut new_items = Vec::new();
-    let mut new_lines = Vec::with_capacity(lines.len());
-    for (mut line, items) in lines.into_iter().zip(line_items) {
-        let start = new_items.len();
-        let mut cursor_extra = 0.0f32;
-        for mut item in items {
-            let gaps = runs.next().unwrap_or_default();
-            match &mut item {
-                LineItem::InlineBoxDecoration { rect, .. } => {
-                    let (pos, size) = if vertical { (&mut rect.y, &mut rect.height) } else { (&mut rect.x, &mut rect.width) };
-                    let start = marks.at(*pos, false);
-                    let end = if *size > 0.0 || marks.is_flat() { marks.at(*pos + *size, true) } else { start };
-                    *pos = start;
-                    *size = end - start;
-                }
-                LineItem::TextRun {
-                    x,
-                    y,
-                    width,
-                    glyph_start,
-                    glyph_len,
-                    ..
-                } => {
-                    *if vertical { y } else { x } += offset + cursor_extra;
-                    let glyph_from = *glyph_start as usize;
-                    let glyph_to = glyph_from
-                        .saturating_add(*glyph_len as usize)
-                        .min(all_glyphs.len());
-                    let mut glyphs = all_glyphs[glyph_from..glyph_to].to_vec();
-                    let added = stretch_glyphs(&mut glyphs, per_glyph, per_space, &gaps);
-                    *width += added;
-                    if added != 0.0 {
-                        let (new_start, new_len) = ctx.fragments.push_glyphs(&glyphs);
-                        *glyph_start = new_start;
-                        *glyph_len = new_len;
-                    }
-                    cursor_extra += added;
-                }
-                LineItem::AtomicBox { fragment_id, x, y } => {
-                    let shift = offset + cursor_extra;
-                    *if vertical { y } else { x } += shift;
-                    shift_along_line(ctx, *fragment_id, shift, vertical);
-                }
-            }
-            new_items.push(item);
-        }
-        line.item_start = u32::try_from(start).unwrap_or(u32::MAX);
-        line.item_len = u32::try_from(new_items.len() - start).unwrap_or(u32::MAX);
-        new_lines.push(line);
-    }
-    let (item_base, _) = ctx.fragments.push_line_items(&new_items);
-    for line in &mut new_lines {
-        line.item_start = line.item_start.saturating_add(item_base);
-    }
-    let (line_start, line_len) = ctx.fragments.push_lines(new_lines);
-    if let Some(fragment) = ctx.fragments.get_mut(frag) {
-        fragment.set_payload(FragmentPayload::LineRange {
-            start: line_start,
-            len: line_len,
-        });
-    }
-}
-
 /// Measure a ruby column. It never breaks, so both sizes are the wider of base and annotation.
 pub fn measure_ruby(
     ctx: &mut LayoutCtx<'_>,
@@ -700,6 +437,14 @@ pub fn measure_ruby(
     }
 }
 
+/// How a part of a column shares the space that is left in it.
+#[derive(Clone, Copy)]
+enum PartAlign {
+    Ruby(RubyAlign),
+    /// On a justified line, with space before the first and after the last character or not.
+    Justified((bool, bool)),
+}
+
 /// A laid out part of a column: its fragment, and its extent over and under its baseline.
 struct Part {
     fragment: FragmentId,
@@ -716,7 +461,10 @@ fn part_space(space: &ConstraintSpace, inline: f32) -> ConstraintSpace {
     space.used_block = None;
     space.definite_block = false;
     space.annotation_space = 0.0;
+    space.trim_start = false;
+    space.trim_end = false;
     space.ruby_extra = 0.0;
+    space.ruby_grows = (false, false);
     // The parts are placed by their glyphs, so far from the screen they keep them as well.
     space.keep_inline_band = (f32::NEG_INFINITY, f32::INFINITY);
     space.available.inline = inline;
@@ -725,11 +473,14 @@ fn part_space(space: &ConstraintSpace, inline: f32) -> ConstraintSpace {
     space
 }
 
-fn layout_base(ctx: &mut LayoutCtx<'_>, base: BoxId, width: f32, natural: f32, align: RubyAlign, sides: Sides, space: &ConstraintSpace, exclusions: &mut ExclusionSpace) -> Part {
+fn layout_base(ctx: &mut LayoutCtx<'_>, base: BoxId, width: f32, natural: f32, align: PartAlign, sides: Sides, space: &ConstraintSpace, exclusions: &mut ExclusionSpace) -> Part {
+    let first_oof = ctx.oof_candidates.len();
     let fragment = ctx.layout_child(base, &part_space(space, width), exclusions);
     let Some(em) = content_em_box(ctx, fragment, sides) else {
-        align_fragment(ctx, fragment, width, natural, align, sides);
-        return empty_base(ctx, base, fragment, width, align, sides);
+        align_with_oofs(ctx, fragment, (width, natural), align, f32::INFINITY, sides, first_oof);
+        let part = empty_base(ctx, base, fragment, width, align, sides);
+        move_oofs_to_line(ctx, &part, sides, first_oof);
+        return part;
     };
     let block = ctx.fragments.get(fragment).map_or(0.0, |f| sides.block(f.border_rect));
     let baseline = sides.baseline(ctx, fragment, block).unwrap_or(block);
@@ -740,9 +491,21 @@ fn layout_base(ctx: &mut LayoutCtx<'_>, base: BoxId, width: f32, natural: f32, a
         let font_box = base_font_box(ctx, base, sides);
         resize_part(ctx, fragment, font_box.0, font_box.0 + font_box.1, sides);
         part = Part { fragment, baseline: font_box.0, em: font_box, line, has_content: false };
+        move_oofs_to_line(ctx, &part, sides, first_oof);
     }
-    align_fragment(ctx, fragment, width, natural, align, sides);
+    align_with_oofs(ctx, fragment, (width, natural), align, f32::INFINITY, sides, first_oof);
     part
+}
+
+/// The box of a base without content is its font's box, but the out-of-flow boxes in it stay at
+/// the top of its line.
+fn move_oofs_to_line(ctx: &mut LayoutCtx<'_>, part: &Part, sides: Sides, first_oof: usize) {
+    if sides.vertical {
+        return;
+    }
+    for candidate in ctx.oof_candidates.iter_mut().skip(first_oof).filter(|candidate| candidate.origin == Some(part.fragment)) {
+        candidate.static_pos.y += part.em.0 - part.line.0;
+    }
 }
 
 fn base_font_box(ctx: &LayoutCtx<'_>, base: BoxId, sides: Sides) -> (f32, f32) {
@@ -750,7 +513,7 @@ fn base_font_box(ctx: &LayoutCtx<'_>, base: BoxId, sides: Sides) -> (f32, f32) {
 }
 
 /// A base without content: its box is its font's box, and its line is an empty line.
-fn empty_base(ctx: &mut LayoutCtx<'_>, base: BoxId, fragment: FragmentId, width: f32, align: RubyAlign, sides: Sides) -> Part {
+fn empty_base(ctx: &mut LayoutCtx<'_>, base: BoxId, fragment: FragmentId, width: f32, align: PartAlign, sides: Sides) -> Part {
     let line = ctx.boxes.style(base).map_or((0.0, 0.0), |style| {
         let metrics = crate::fc::inline::style_font_metrics(&ctx.text.fonts, style);
         let extents = crate::fc::inline::leading_extents(&metrics, style);
@@ -758,7 +521,7 @@ fn empty_base(ctx: &mut LayoutCtx<'_>, base: BoxId, fragment: FragmentId, width:
     });
     let em = base_font_box(ctx, base, sides);
     resize_part(ctx, fragment, em.0, em.0 + em.1, sides);
-    let inline = if align == RubyAlign::Start { 0.0 } else { width * 0.5 };
+    let inline = if matches!(align, PartAlign::Ruby(RubyAlign::Start)) { 0.0 } else { width * 0.5 };
     synthesize_empty_base_line(ctx, base, fragment, em, inline, sides);
     Part { fragment, baseline: em.0, em, line, has_content: false }
 }
@@ -775,7 +538,8 @@ fn layout_annotation(ctx: &mut LayoutCtx<'_>, text: BoxId, width: f32, natural: 
     let baseline = inner[0] + font_box.0;
     let block = baseline + font_box.1 + inner[2];
     resize_part(ctx, fragment, baseline, block, sides);
-    align_fragment(ctx, fragment, content, (natural - around).max(0.0), align, sides);
+    let edge_limit = ctx.boxes.style(text).map_or(0.0, |style| style.font_size);
+    align_fragment(ctx, fragment, (content, (natural - around).max(0.0)), PartAlign::Ruby(align), edge_limit, sides);
     // With space of its own in the block axis an annotation takes its whole font box.
     let has_space = [margin[0], margin[2], inner[0], inner[2]].iter().any(|&size| size != 0.0);
     let em = if has_space { font_box } else { em.unwrap_or((0.0, 0.0)) };
@@ -797,7 +561,7 @@ pub fn layout_ruby(
     let own = sides.split(crate::fc::inline::style_font_box(&ctx.text.fonts, style));
     let (base_natural, text_natural) = natural_widths(ctx, base, text, space);
     let width = base_natural.max(text_natural) + space.ruby_extra;
-    let base_align = if space.ruby_extra > 0.0 { RubyAlign::SpaceBetween } else { align };
+    let base_align = if space.ruby_extra > 0.0 { PartAlign::Justified(space.ruby_grows) } else { PartAlign::Ruby(align) };
     // The column already stands clear of the floats on its line.
     let floats = &mut ExclusionSpace::new();
     let base = layout_base(ctx, base, width, base_natural, base_align, sides, space, floats);
@@ -825,6 +589,7 @@ pub fn layout_ruby(
         note_distance: (note_baseline - baseline).abs(),
         has_base: base.has_content,
         is_under: under,
+        is_spread: base_natural < text_natural,
     });
     column
 }
@@ -862,7 +627,8 @@ pub(super) struct Levels {
     over: Level,
     under: Level,
     has_ruby: bool,
-    lowest_base: f32,
+    /// How far the bases with content reach over and under the baseline.
+    bases: (f32, f32),
     /// Ascent and descent of the line without the annotations.
     line: (f32, f32),
 }
@@ -875,7 +641,9 @@ impl Levels {
     pub(super) fn add(&mut self, column: &RubyExtents) {
         self.has_ruby = true;
         let (over, under) = if column.has_base { column.base } else { self.line };
-        self.lowest_base = self.lowest_base.max(under);
+        if column.has_base {
+            self.bases = (self.bases.0.max(over), self.bases.1.max(under));
+        }
         if column.is_under {
             self.under.add(column.has_base.then_some(under), column.note);
         } else {
@@ -892,8 +660,10 @@ impl Levels {
         (self.over.reach(self.line.0), self.under.reach(self.line.1))
     }
 
-    pub(super) fn lowest(&self) -> f32 {
-        self.lowest_base.max(self.under.reach(self.line.1))
+    /// What of that is not empty space: a base without content takes none.
+    pub(super) fn filled(&self) -> (f32, f32) {
+        let (over, under) = self.reach();
+        (self.bases.0.max(over), self.bases.1.max(under))
     }
 
     /// Move the annotation of `column` onto the baseline it shares with the others.

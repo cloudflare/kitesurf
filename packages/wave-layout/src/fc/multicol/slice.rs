@@ -44,6 +44,35 @@ pub(super) struct Breaks {
     margins: Vec<(f32, f32)>,
     /// Whether a multi-column box is among the content.
     pub(super) holds_columns: bool,
+    /// Where the content of boxes ends that have a border or padding after it.
+    content_ends: Vec<f32>,
+    /// Lines, which overflow a column that is too low for them instead of being cut.
+    lines: Vec<(f32, f32)>,
+    /// Boxes whose edges come back in each column, an outer box before those inside it.
+    clones: Vec<ClonedEdges>,
+}
+
+/// A box with `box-decoration-break: clone`, in flow coordinates.
+struct ClonedEdges {
+    top: f32,
+    bottom: f32,
+    /// Border and padding at the start and at the end.
+    start: f32,
+    end: f32,
+}
+
+impl ClonedEdges {
+    fn is_cut_at(&self, cut: f32) -> bool {
+        self.top < cut - EPS && self.bottom > cut + EPS
+    }
+}
+
+/// What fits in a column.
+struct Room {
+    /// Where the content starts, behind the edges that come back in every column.
+    first: f32,
+    /// The last place to cut at.
+    last: f32,
 }
 
 /// The lines of a box, which prefers to keep some of them together on both sides of a cut.
@@ -90,6 +119,8 @@ pub(super) struct Overflow(FxHashMap<FragmentId, f32>);
 struct Cut {
     rest: FragmentId,
     at: f32,
+    /// Where the content of the rest starts in it.
+    lead: f32,
     old_extent: f32,
     first_extent: f32,
 }
@@ -127,7 +158,7 @@ impl Cuts {
                 };
                 break;
             }
-            *place -= if is_reversed { 0.0 } else { cut.at };
+            *place -= if is_reversed { 0.0 } else { cut.at - cut.lead };
             piece = cut.rest;
         }
         (piece, point)
@@ -221,11 +252,53 @@ impl BlockAxis {
 }
 
 impl Breaks {
+    /// Block size of the edges that come back at the start of a column from `start`.
+    pub(super) fn lead(&self, start: f32) -> f32 {
+        let cut = self.clones.iter().filter(|clone| clone.is_cut_at(start));
+        cut.map(|clone| clone.start).sum()
+    }
+
+    /// Block size of the edges that come after the content of a column cut at `cut`.
+    pub(super) fn trail(&self, cut: f32) -> f32 {
+        let cut = self.clones.iter().filter(|clone| clone.is_cut_at(cut));
+        cut.map(|clone| clone.end).sum()
+    }
+
+    /// Room for content from `start` in a column of `height`, without the edges that come back in
+    /// it. Content behind such an edge gets at least one pixel, so that it can advance.
+    fn room(&self, start: f32, height: f32) -> Room {
+        let mut first = start;
+        let mut last = start - self.lead(start) + height;
+        for clone in &self.clones {
+            if !clone.is_cut_at(last) {
+                continue;
+            }
+            last -= clone.end;
+            let content_top = clone.top + clone.start;
+            if clone.top > first + EPS {
+                if last <= content_top + EPS {
+                    last = clone.top;
+                    break;
+                }
+                continue;
+            }
+            first = first.max(content_top);
+            if last < first + 1.0 {
+                let is_done = first + 1.0 >= clone.bottom - clone.end - EPS;
+                last = if is_done { clone.bottom } else { first + 1.0 };
+            }
+        }
+        Room { first, last }
+    }
+
     pub(super) fn is_forced(&self, y: f32) -> bool {
-        let next = self.forced.partition_point(|&forced| forced < y - EPS);
-        self.forced
-            .get(next)
-            .is_some_and(|&forced| forced <= y + EPS)
+        has_position(&self.forced, y)
+    }
+
+    /// Whether only the end border and padding of a box go to the next column. The pieces in
+    /// this column then end with the content.
+    pub(super) fn ends_content(&self, cut: f32) -> bool {
+        has_position(&self.content_ends, cut)
     }
 
     /// Where the next column starts after a cut at `cut`: behind the margin it falls into.
@@ -240,8 +313,7 @@ impl Breaks {
     }
 
     fn is_glued(&self, cut: f32) -> bool {
-        let next = self.glued.partition_point(|&y| y < cut - EPS);
-        self.glued.get(next).is_some_and(|&y| y <= cut + EPS)
+        has_position(&self.glued, cut)
     }
 
     /// Height of `count` columns that share out the content from `start` to `end` with no regard
@@ -268,15 +340,19 @@ impl Breaks {
     /// of them, or `None` when everything fits.
     pub(super) fn shortage(&self, mut start: f32, height: f32, count: usize) -> Option<f32> {
         let mut least: Option<f32> = None;
-        for _ in 0..count {
-            let end = start + height;
+        // With edges that come back, the columns that are too many count as well.
+        let columns = if self.clones.is_empty() { count } else { MAX_COLUMNS };
+        for _ in 0..columns {
+            let bottom = start - self.lead(start) + height;
+            let end = self.room(start, height).last;
             if end >= self.end - EPS {
                 break;
             }
             let cut = choose_cut(self, start, height).max(start + EPS);
             let next = self.bottoms.partition_point(|&bottom| bottom <= end + EPS);
-            if let Some(bottom) = self.bottoms.get(next).filter(|_| !self.is_forced(cut)) {
-                least = Some(least.map_or(bottom - end, |least| least.min(bottom - end)));
+            if let Some(&next) = self.bottoms.get(next).filter(|_| !self.is_forced(cut)) {
+                let more = next + self.trail(next) - bottom;
+                least = Some(least.map_or(more, |least| least.min(more)));
             }
             start = self.after_margin(cut.min(self.end));
         }
@@ -302,6 +378,11 @@ impl Breaks {
             self.margins.push((start, end));
         }
     }
+}
+
+fn has_position(sorted: &[f32], y: f32) -> bool {
+    let next = sorted.partition_point(|&position| position < y - EPS);
+    sorted.get(next).is_some_and(|&position| position <= y + EPS)
 }
 
 /// How a box takes part in the margins between its siblings.
@@ -356,8 +437,63 @@ pub(super) fn sort_breaks(breaks: &mut Breaks) {
     breaks.avoid_before.dedup_by(|a, b| (*a - *b).abs() < EPS);
     breaks.edges.sort_by(|a, b| a.0.total_cmp(&b.0));
     breaks.glued.sort_by(f32::total_cmp);
+    breaks.content_ends.sort_by(f32::total_cmp);
     breaks.bottoms.sort_by(f32::total_cmp);
     breaks.margins.sort_by(|a, b| a.0.total_cmp(&b.0));
+}
+
+/// Where the rows of a table are, in order, with the space around them left out.
+fn row_spans(
+    boxes: &BoxTree,
+    tree: &FragmentTree,
+    id: FragmentId,
+    top: f32,
+    axis: BlockAxis,
+    spans: &mut Vec<(f32, f32)>,
+) {
+    let Some(extent) = tree.get(id).map(|parent| axis.extent(parent.border_rect)) else {
+        return;
+    };
+    for child in tree.children(id) {
+        let Some(fragment) = tree.get(child) else {
+            continue;
+        };
+        let child_top = top + axis.child_offset(extent, fragment.border_rect);
+        match boxes.get(fragment.box_id).map(|node| node.kind) {
+            Some(BoxKind::TableRow) => {
+                spans.push((child_top, child_top + axis.extent(fragment.border_rect)));
+            }
+            Some(
+                BoxKind::TableRowGroup | BoxKind::TableHeaderGroup | BoxKind::TableFooterGroup,
+            ) => row_spans(boxes, tree, child, child_top, axis, spans),
+            _ => {}
+        }
+    }
+}
+
+/// The space above the first row of a table stays with that row. The space between rows and after
+/// the last one is dropped at a cut, like a margin. Returns the end of the last row.
+fn note_row_spacing(
+    boxes: &BoxTree,
+    tree: &FragmentTree,
+    id: FragmentId,
+    (top, bottom): (f32, f32),
+    axis: BlockAxis,
+    breaks: &mut Breaks,
+) -> Option<f32> {
+    let mut spans = Vec::new();
+    row_spans(boxes, tree, id, top, axis, &mut spans);
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (first, last) = (spans.first()?.0, spans.last()?.1);
+    if first > top + EPS {
+        breaks.edges.push((top, first));
+        breaks.avoid_before.push(first);
+    }
+    for pair in spans.windows(2) {
+        breaks.note_margin(Some(pair[0].1), pair[1].0);
+    }
+    breaks.note_margin(Some(last), bottom);
+    Some(last)
 }
 
 /// Collect break opportunities in block flow coordinates relative to `origin_flow`.
@@ -388,6 +524,56 @@ pub(super) fn collect_breaks(
             FlowPlace::OutOfFlow => {}
         }
     }
+}
+
+/// Collect the spacing between the rows of a table, which does not continue in the next column.
+/// Returns where the first row starts and the last one ends.
+fn note_rows(
+    boxes: &BoxTree,
+    tree: &FragmentTree,
+    table: FragmentId,
+    top: f32,
+    axis: BlockAxis,
+    breaks: &mut Breaks,
+) -> Option<(f32, f32)> {
+    // Cells count too: one that spans rows also covers the spacing between them.
+    let mut spans: Vec<(f32, f32)> = Vec::new();
+    let mut stack = vec![(table, top)];
+    while let Some((id, top)) = stack.pop() {
+        let Some(extent) = tree.get(id).map(|f| axis.extent(f.border_rect)) else {
+            continue;
+        };
+        for child in tree.children(id) {
+            let Some(fragment) = tree.get(child) else {
+                continue;
+            };
+            let Some(kind) = boxes.get(fragment.box_id).map(|node| node.kind) else {
+                continue;
+            };
+            let is_group = matches!(
+                kind,
+                BoxKind::TableRowGroup | BoxKind::TableHeaderGroup | BoxKind::TableFooterGroup
+            );
+            if !is_group && !matches!(kind, BoxKind::TableRow | BoxKind::TableCell) {
+                continue;
+            }
+            let child_top = top + axis.child_offset(extent, fragment.border_rect);
+            let child_extent = axis.extent(fragment.border_rect);
+            if !is_group && child_extent > EPS {
+                spans.push((child_top, child_top + child_extent));
+            }
+            if kind != BoxKind::TableCell {
+                stack.push((child, child_top));
+            }
+        }
+    }
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let &(first, mut last) = spans.first()?;
+    for &(start, end) in &spans {
+        breaks.note_margin(Some(last), start);
+        last = last.max(end);
+    }
+    Some((first, last))
 }
 
 fn visit_breaks(
@@ -427,11 +613,39 @@ fn visit_breaks(
         if block_start_bp > EPS {
             breaks.edges.push((top, top + block_start_bp));
         }
-        if block_end_bp > EPS {
-            breaks.edges.push((bottom - block_end_bp, bottom));
+        let rows = node
+            .filter(|node| node.kind == BoxKind::Table && mode.is_vertical() == axis.vertical)
+            .and_then(|_| note_rows(boxes, tree, id, top, axis, breaks));
+        if let Some((first, _)) = rows.filter(|&(first, _)| first > top + block_start_bp + EPS) {
+            breaks.avoid.push((top, first));
+            breaks.avoid_before.push(first);
+        }
+        let content_end = bottom - block_end_bp;
+        if let Some((_, last)) = rows.filter(|&(_, last)| content_end > last + EPS) {
+            // The spacing after the last row gives way when that makes room for the end edge.
+            breaks.margins.push((last, content_end));
+            breaks.margins.push((last + block_end_bp, bottom));
+            if block_end_bp > EPS {
+                breaks.edges.push((last, last + block_end_bp));
+                breaks.content_ends.push(last);
+            }
+        } else if block_end_bp > EPS {
+            breaks.edges.push((content_end, bottom));
+            if block_start_bp + block_end_bp < height - EPS {
+                breaks.content_ends.push(content_end);
+            }
         }
         if block_start_bp + block_end_bp > height - EPS && tree.children(id).next().is_none() {
             breaks.avoid.push((top, bottom));
+        }
+        let comes_back = style.is_some_and(|style| style.clones_decoration());
+        if comes_back && block_start_bp + block_end_bp > EPS {
+            breaks.clones.push(ClonedEdges {
+                top,
+                bottom,
+                start: block_start_bp,
+                end: block_end_bp,
+            });
         }
     }
     if fragment.is_float() {
@@ -447,6 +661,10 @@ fn visit_breaks(
                 .push((top - margin.block_start, margin_bottom));
         }
     }
+    let is_table = node.is_some_and(|n| n.kind == BoxKind::Table);
+    let last_row_end = (is_table && height > EPS && block_end_bp <= EPS)
+        .then(|| note_row_spacing(boxes, tree, id, (top, bottom), axis, breaks))
+        .flatten();
     let mut is_uncut = false;
     if let Some(style) = style {
         if style.break_after.is_forced_in_columns() {
@@ -472,6 +690,7 @@ fn visit_breaks(
     let bottoms_before = breaks.bottoms.len();
     // Start of the first and end of the last piece of content.
     let mut content: Option<(f32, f32)> = None;
+    let paragraphs_before = breaks.paragraphs.len();
     let mut tops = Vec::new();
     let mut lines_end = top;
     for line in tree.lines_for(fragment) {
@@ -481,6 +700,7 @@ fn visit_breaks(
             breaks.cuts.push(line_top);
             breaks.cuts.push(line_bottom);
             breaks.avoid.push((line_top, line_bottom));
+            breaks.lines.push((line_top, line_bottom));
             tops.push(line_top);
             lines_end = line_bottom;
             breaks.bottoms.push(line_bottom);
@@ -553,6 +773,10 @@ fn visit_breaks(
     if is_auto && tree.children(id).next().is_some() {
         breaks.note_margin(previous, bottom - block_end_bp);
     }
+    // Columns share out their own lines, for whatever height they get here.
+    if matches!(fragment.payload(), FragmentPayload::Columns(_)) {
+        breaks.paragraphs.truncate(paragraphs_before);
+    }
     if deepest > bottom + EPS {
         breaks.overflow.0.insert(id, deepest);
     }
@@ -564,6 +788,10 @@ fn visit_breaks(
         breaks.tallest = breaks.tallest.max(block_start_bp).max(block_end_bp);
         if content.is_some_and(|content| block_start_bp > EPS && content.0 <= content_top + EPS) {
             breaks.glued.push(content_top);
+            if node.is_some_and(|n| n.kind == BoxKind::TableCell) {
+                // The row moves on as a whole instead.
+                breaks.avoid_before.push(content_top);
+            }
         }
         if content.is_some_and(|content| block_end_bp > EPS && content.1 >= content_end - EPS) {
             breaks.glued.push(content_end);
@@ -571,7 +799,7 @@ fn visit_breaks(
         }
     }
     if height > EPS {
-        breaks.bottoms.push(bottom);
+        breaks.bottoms.push(last_row_end.unwrap_or(bottom));
     }
     deepest
 }
@@ -580,13 +808,7 @@ fn visit_breaks(
 const MAX_RANGE_SCANS: usize = 64;
 
 fn is_avoided(breaks: &Breaks, y: f32) -> bool {
-    let index = breaks
-        .avoid_before
-        .partition_point(|&position| position < y - EPS);
-    breaks
-        .avoid_before
-        .get(index)
-        .is_some_and(|&position| position <= y + EPS)
+    has_position(&breaks.avoid_before, y)
 }
 
 /// Last allowed cut between `start` and `avoided`. A cut inside an unbreakable range skips to the
@@ -627,7 +849,10 @@ pub(super) fn choose_cut(breaks: &Breaks, start: f32, height: f32) -> f32 {
     if start >= end - EPS {
         return end;
     }
-    let bottom = start + height;
+    let Room {
+        first,
+        last: bottom,
+    } = breaks.room(start, height);
     if let Some(forced) = breaks
         .forced
         .iter()
@@ -640,17 +865,23 @@ pub(super) fn choose_cut(breaks: &Breaks, start: f32, height: f32) -> f32 {
     if bottom >= end - EPS {
         return end;
     }
-    if let Some(&(_, b)) = breaks
+    let uncut = breaks
         .monolithic
         .iter()
-        .find(|&&(a, b)| a <= start + EPS && b > bottom + EPS)
-    {
-        return b.min(end);
+        .find(|&&(a, b)| a <= first + EPS && b > bottom + EPS);
+    // The line around an uncut box can end below it.
+    let line = breaks
+        .lines
+        .iter()
+        .find(|&&(a, b)| (a - first).abs() <= EPS && b > bottom + EPS);
+    let ends = uncut.into_iter().chain(line).map(|&(_, b)| b);
+    if let Some(tall) = ends.max_by(f32::total_cmp) {
+        return tall.min(end);
     }
     let mut before = bottom;
     for &(a, b) in &breaks.edges {
         if a < before - EPS && b > before + EPS {
-            if a <= start + EPS {
+            if a <= first + EPS {
                 before = before.max(b.min(end));
             } else {
                 before = before.min(a);
@@ -658,7 +889,7 @@ pub(super) fn choose_cut(breaks: &Breaks, start: f32, height: f32) -> f32 {
         }
     }
     for &(a, b) in breaks.avoid.iter().chain(breaks.monolithic.iter()) {
-        if a < before - EPS && b > before + EPS && a > start + EPS {
+        if a < before - EPS && b > before + EPS && a > first + EPS {
             before = before.min(a);
         }
     }
@@ -667,7 +898,7 @@ pub(super) fn choose_cut(breaks: &Breaks, start: f32, height: f32) -> f32 {
             let top = paragraph.tops[0];
             match paragraph.cut(start, before) {
                 Some(cut) => before = cut,
-                None if top > start + EPS => before = top,
+                None if top > first + EPS => before = top,
                 None => {}
             }
         }
@@ -702,7 +933,10 @@ pub(super) fn fill_strict(
 ) -> Option<(f32, usize)> {
     let mut count = 0usize;
     while start < breaks.end - EPS && count < max_columns {
-        let bottom = start + height;
+        let Room {
+            first,
+            last: bottom,
+        } = breaks.room(start, height);
         let mut cut = if let Some(forced) = breaks
             .forced
             .iter()
@@ -721,7 +955,7 @@ pub(super) fn fill_strict(
                 .filter(|&&(a, b)| a < candidate - EPS && b > candidate + EPS)
                 .min_by(|x, y| x.0.total_cmp(&y.0))
             {
-                if a <= start + EPS {
+                if a <= first + EPS {
                     return None;
                 }
                 candidate = candidate.min(a);
@@ -733,7 +967,7 @@ pub(super) fn fill_strict(
                 .filter(|&&(a, b)| a < candidate - EPS && b > candidate + EPS)
                 .min_by(|x, y| x.0.total_cmp(&y.0))
             {
-                if a <= start + EPS {
+                if a <= first + EPS {
                     return None;
                 }
                 candidate = candidate.min(a);
@@ -742,7 +976,7 @@ pub(super) fn fill_strict(
                 candidate = match paragraph.cut(start, candidate) {
                     _ if !paragraph.is_cut_at(candidate) => candidate,
                     Some(cut) => cut,
-                    None if paragraph.tops[0] > start + EPS => paragraph.tops[0],
+                    None if paragraph.tops[0] > first + EPS => paragraph.tops[0],
                     None => return None,
                 };
             }
@@ -870,6 +1104,72 @@ pub(super) struct ColumnCut {
     pub(super) flow: f32,
     pub(super) end: f32,
     pub(super) forced: bool,
+    /// Block size of the edges that come back at the start of the next column.
+    pub(super) lead: f32,
+}
+
+/// End a box with its column when only a margin or a table's spacing at its end runs past it.
+pub(super) fn end_with_column(
+    boxes: &BoxTree,
+    tree: &mut FragmentTree,
+    id: FragmentId,
+    top: f32,
+    cut: ColumnCut,
+    axis: BlockAxis,
+) {
+    let Some(fragment) = tree.get(id).copied() else {
+        return;
+    };
+    let extent = axis.extent(fragment.border_rect);
+    let bottom = top + extent;
+    let runs_past = bottom > cut.end + EPS && bottom <= cut.flow + EPS && top < cut.end - EPS;
+    if !runs_past
+        || flow_place(boxes, &fragment) == FlowPlace::OutOfFlow
+        || !tree.lines_for(&fragment).is_empty()
+    {
+        return;
+    }
+    let Some(node) = boxes.get(fragment.box_id) else {
+        return;
+    };
+    let style = boxes.style_by_id(node.style_id);
+    let is_auto = if axis.vertical {
+        style.width.is_auto() && style.min_width.is_auto()
+    } else {
+        style.height.is_auto() && style.min_height.is_auto()
+    };
+    let can_end = match node.kind {
+        BoxKind::Table => true,
+        BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::AnonymousTableWrapper => is_auto,
+        _ => false,
+    };
+    if !can_end {
+        return;
+    }
+    let children: Vec<FragmentId> = tree.children(id).collect();
+    let shorter = cut.end - top;
+    for child in children {
+        let Some(rect) = tree.get(child).map(|child| child.border_rect) else {
+            continue;
+        };
+        let child_top = top + axis.child_offset(extent, rect);
+        end_with_column(boxes, tree, child, child_top, cut, axis);
+        // Positions count from the left edge, which moves with lines from right to left.
+        if let Some(child) = tree.get_mut(child).filter(|_| axis.vertical && axis.reversed) {
+            child.border_rect.x += shorter - extent;
+        }
+    }
+    if let Some(fragment) = tree.get_mut(id) {
+        let rect = &mut fragment.border_rect;
+        if axis.vertical {
+            if axis.reversed {
+                rect.x += extent - shorter;
+            }
+            rect.width = shorter;
+        } else {
+            rect.height = shorter;
+        }
+    }
 }
 
 /// Whether the box holds content that starts at or after a forced break at `cut`.
@@ -1084,6 +1384,20 @@ pub(super) fn split_fragment(
     let dir = style.map_or(Direction::Ltr, |s| s.direction);
     let padding = fragment.padding(tree);
     let border = fragment.border(tree);
+    let logical_padding = padding.to_logical(mode, dir);
+    let logical_border = border.to_logical(mode, dir);
+    let start_edge = logical_padding.block_start + logical_border.block_start;
+    let end_edge = logical_padding.block_end + logical_border.block_end;
+    let comes_back =
+        cut_local < old_extent - EPS && style.is_some_and(|style| style.clones_decoration());
+    let (cloned_start, cloned_end) = if comes_back { (start_edge, end_edge) } else { (0.0, 0.0) };
+    // Where the box goes on, with the edges that come back before its content.
+    let rest_at = cut_local - cut.lead;
+    let inner_cut = ColumnCut {
+        end: cut.end - cloned_end,
+        lead: (cut.lead - cloned_start).max(0.0),
+        ..cut
+    };
     let lines: Vec<(LineBox, Vec<LineItem>)> = tree
         .lines_for(&fragment)
         .iter()
@@ -1113,10 +1427,11 @@ pub(super) fn split_fragment(
             && (child_top >= cut_flow - EPS
                 || continues_after(tree, child_id, child_top, cut_flow, axis));
         if child_bottom <= cut_flow + EPS && !at_break {
+            end_with_column(boxes, tree, child_id, child_top, inner_cut, axis);
             top_children.push(child_id);
         } else if child_top >= cut_flow - EPS {
             if let Some(child) = tree.get_mut(child_id) {
-                axis.shift_continuation(&mut child.border_rect, cut_local);
+                axis.shift_continuation(&mut child.border_rect, rest_at);
             }
             bottom_children.push(child_id);
         } else {
@@ -1127,11 +1442,11 @@ pub(super) fn split_fragment(
                 (overflow, made),
                 child_id,
                 child_top,
-                cut,
+                inner_cut,
                 axis,
             ) {
                 if let Some(child) = tree.get_mut(continuation) {
-                    axis.shift_continuation(&mut child.border_rect, cut_local);
+                    axis.shift_continuation(&mut child.border_rect, rest_at);
                 }
                 bottom_children.push(continuation);
             }
@@ -1152,21 +1467,20 @@ pub(super) fn split_fragment(
         let lo = min.resolve(None).unwrap_or(0.0);
         let hi = max.resolve(None).unwrap_or(f32::INFINITY);
         let value = height.resolve(None)?.clamp(lo, hi.max(lo)).max(0.0);
-        let logical_padding = padding.to_logical(mode, dir);
-        let logical_border = border.to_logical(mode, dir);
-        let extra = logical_padding.block_start
-            + logical_padding.block_end
-            + logical_border.block_start
-            + logical_border.block_end;
-        Some(if s.box_sizing == BoxSizing::BorderBox { value } else { value + extra })
+        Some(if s.box_sizing == BoxSizing::BorderBox {
+            value
+        } else {
+            value + start_edge + end_edge
+        })
     });
     let filled = (cut.end - frag_flow).max(0.0);
     let (top_extent, bottom_extent) = match (own_extent, goes_on) {
         (None, false) => (old_extent, 0.0),
-        (None, true) => (filled, old_extent - cut_local),
+        (None, true) => (filled, old_extent - rest_at),
         (Some(own), true) => {
             let own = own.min(old_extent);
-            (filled.min(own), (own - filled).max(0.0))
+            let rest = (own + cloned_end - filled).max(cloned_end) + cloned_start;
+            (filled.min(own), rest)
         }
         (Some(own), false) => (own.min(old_extent), 0.0),
     };
@@ -1181,7 +1495,7 @@ pub(super) fn split_fragment(
             }
         } else {
             PhysicalRect {
-                x: fragment.border_rect.x + cut_local,
+                x: fragment.border_rect.x + rest_at,
                 y: fragment.border_rect.y,
                 width: bottom_extent,
                 height: fragment.border_rect.height,
@@ -1190,7 +1504,7 @@ pub(super) fn split_fragment(
     } else {
         PhysicalRect {
             x: fragment.border_rect.x,
-            y: fragment.border_rect.y + cut_local,
+            y: fragment.border_rect.y + rest_at,
             width: fragment.border_rect.width,
             height: bottom_extent,
         }
@@ -1199,6 +1513,7 @@ pub(super) fn split_fragment(
     let made_cut = Cut {
         rest: bottom_id,
         at: cut_local,
+        lead: cut.lead,
         old_extent,
         first_extent: top_extent,
     };
@@ -1211,7 +1526,7 @@ pub(super) fn split_fragment(
     let (top_shift, bottom_shift) = if axis.vertical && axis.reversed {
         (top_extent - old_extent, 0.0)
     } else {
-        (0.0, -cut_local)
+        (0.0, -rest_at)
     };
     if top_shift != 0.0 {
         for &child in &top_children {

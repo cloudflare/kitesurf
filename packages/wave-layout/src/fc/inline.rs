@@ -10,13 +10,16 @@ pub mod first_line;
 #[rustfmt::skip]
 mod inner {
 mod ellipsis;
+mod justify;
 mod prepared;
 mod ruby_lines;
 mod spacing_trim;
+mod word_pieces;
 mod wrap_style;
 use ellipsis::{Cut, Room, Shown, ShownGlyphs};
 pub(crate) use prepared::PreparedInlines;
 use prepared::{prepare, ContentKey, SizeUse};
+use word_pieces::{Piece, WordPieces};
 use super::baseline::{Alignment, BaselineShift, BoxExtents, ParentMetrics};
 use super::floats::{FloatFrame, LineFloat};
 use super::first_line::{first_line_break_before, first_line_cutoff, first_line_marker, first_line_note_break, first_line_style_at, split_first_line_text, FirstLineRun};
@@ -66,7 +69,7 @@ fn new_inline_scratch() -> Box<InlineScratch> {
 }
 
 #[derive(Clone, Copy)]
-struct ActiveSpan { node: Option<NodeId>, generated_by: Option<BoxId>, min_x: f32, max_x: f32, opacity: f32, offset_x: f32, offset_y: f32, ascent: f32, descent: f32, base: BaselineShift, shift: f32, cut_start: bool, clone: bool, clone_start: f32, clone_end: f32, carried_start: f32, carried_end: f32, carried: bool, before: f32, plain: bool, counts_up: bool, union_ok: bool, top: f32, bottom: f32 }
+struct ActiveSpan { node: Option<NodeId>, generated_by: Option<BoxId>, min_x: f32, max_x: f32, opacity: f32, offset_x: f32, offset_y: f32, ascent: f32, descent: f32, base: BaselineShift, shift: f32, cut_start: bool, clone: bool, clone_start: f32, clone_end: f32, carried_start: f32, carried_end: f32, carried: bool, before: f32, plain: bool, counts_up: bool, has_margin: bool, union_ok: bool, top: f32, bottom: f32 }
 /// Containing block that a positioned inline element forms, grown as its lines are placed so a
 /// box anchored to it does not search the fragments of every other inline element.
 #[derive(Clone)]
@@ -136,7 +139,8 @@ pub struct InlineScratch {
     oof_phys: Vec<Option<f32>>,
     oof_before: Vec<Option<u8>>,
     visuals: Vec<VisualItem>,
-    extras: Vec<f32>,
+    /// Where the justified line at hand grows.
+    gaps: Vec<justify::Gap>,
     levels: Vec<u8>,
     order: Vec<usize>,
     line_items: Vec<LineItem>,
@@ -195,7 +199,7 @@ impl InlineScratch {
         self.oof_phys.clear();
         self.oof_before.clear();
         self.visuals.clear();
-        self.extras.clear();
+        self.gaps.clear();
         self.levels.clear();
         self.order.clear();
         self.line_items.clear();
@@ -293,10 +297,18 @@ pub(super) struct Edge {
     plain: bool,
     /// This element's border box joins its parent's rect on this line.
     counts_up: bool,
+    /// A box with a margin keeps its parent from reporting more than its own box.
+    has_margin: bool,
 }
 impl Edge {
     #[inline]
     fn is_line_left(self) -> bool { self.start != self.rtl }
+    /// Whether the line is as high as the strut of this box. In standards mode an inline box has a
+    /// strut even when only its children have text, in quirks mode it needs a border or padding.
+    #[inline]
+    fn has_strut(self, quirks: bool) -> bool {
+        if quirks { (self.width - self.margin).abs() > FIT_SLACK } else { self.start }
+    }
 }
 #[derive(Clone, Copy)]
 pub(super) struct RawText { pub(super) node_id: Option<NodeId>, pub(super) start: u32, pub(super) len: u32, pub(super) style_id: StyleId, pub(super) is_ascii: bool, pub(super) offset_x: f32, pub(super) offset_y: f32, pub(super) span_owner: Option<NodeId>, pub(super) base: BaselineShift, pub(super) first_line: Option<BoxId>, pub(super) symbol_marker: bool }
@@ -354,8 +366,9 @@ impl Part {
 pub(super) struct TextAtom { part_start: u32, part_len: u16, trailing_width: f32, trailing_space: f32, kept_space: f32, starts_space: bool, visible: bool, break_after: bool, is_cut: bool, mandatory: bool, forced_break: bool, conditional_hyphen: bool, clear: ClearSide, break_metrics: (f32, f32), newline: Option<(NodeId, u32)> }
 #[derive(Clone, Copy)]
 /// `saved` is how much narrower the box gets when it is measured at its least size. `over_end` is
-/// how far the annotation of a ruby column reaches over what follows.
-pub(super) struct Atomic { saved: f32, fragment: Option<FragmentId>, size: PhysicalSize, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, inline: f32, block: f32, margin_start: f32, margin_end: f32, margin_before: f32, margin_after: f32, baseline: f32, level: u8, pub(super) bidi_offset: u32, break_after: bool, valign: VerticalAlign, line_height: f32, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, parent: ParentMetrics, base: BaselineShift, ruby: Option<crate::fragment::RubyExtents>, over_end: f32 }
+/// how far the annotation of a ruby column reaches over what follows. `grows` tells whether the
+/// base of a ruby column takes part when its line is justified.
+pub(super) struct Atomic { saved: f32, fragment: Option<FragmentId>, size: PhysicalSize, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, inline: f32, block: f32, margin_start: f32, margin_end: f32, margin_before: f32, margin_after: f32, baseline: f32, level: u8, pub(super) bidi_offset: u32, break_after: bool, valign: VerticalAlign, line_height: f32, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, parent: ParentMetrics, base: BaselineShift, ruby: Option<crate::fragment::RubyExtents>, over_end: f32, grows: bool }
 #[derive(Clone, Copy)]
 pub(super) enum Item { Text(TextAtom), Edge(Edge), Pending(BoxId, Option<NodeId>, BaselineShift, u32, (f32, f32)), Atomic(Atomic), Oof(BoxId, bool, Option<NodeId>, (f32, f32)), OofBlock(BoxId, bool, Option<NodeId>, (f32, f32)), PendingFloat(BoxId, f32, f32), Float(u32) }
 
@@ -591,8 +604,12 @@ struct PlanInput<'a> {
     para_base: &'a [(u32, bool)],
     annotation_space: f32,
     track_ruby: bool,
+    /// Whether a line is as tall as its annotations, so that a column break never cuts them.
+    holds_annotations: bool,
     /// Items at which the lines have to end, by line, or none to fill each line.
     line_ends: &'a [usize],
+    trim_start: bool,
+    trim_end: bool,
 }
 struct LineRenderInput<'a> {
     plan: Plan,
@@ -636,7 +653,8 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
 
 fn style_reads_room(style: &BoxStyle) -> bool {
     let room = |value: LengthPctAuto| {
-        value.has_percentage() || matches!(value, LengthPctAuto::CalcSize { .. })
+        value.has_percentage()
+            || matches!(value, LengthPctAuto::Stretch | LengthPctAuto::CalcSize { .. })
     };
     style.writing_mode.is_vertical()
         || matches!(
@@ -794,11 +812,24 @@ pub fn measure_beside_floats(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Con
     }
     // A percentage of the size that is being measured counts as `auto`.
     let bound = |value: LengthPctAuto| if value.has_percentage() { None } else { bound_inline_height(value, space.pct_inline, pb_inline, sizing) };
-    let min_w = bound(min_inline_value).unwrap_or(0.0).max(0.0);
-    let max_w = bound(max_inline_value).unwrap_or(f32::INFINITY).max(min_w);
+    let auto_limit = |value: LengthPctAuto, auto_content: f32| {
+        if value.is_auto_basis_calc() {
+            Some(value.calc_size_auto(auto_content, pb_inline, sizing, space.pct_inline))
+        } else {
+            bound(value)
+        }
+    };
+    let min_w = auto_limit(min_inline_value, 0.0).unwrap_or(0.0).max(0.0);
+    let max_w = auto_limit(max_inline_value, f32::INFINITY).unwrap_or(f32::INFINITY).max(min_w);
     let to_content = |value: f32| match sizing { BoxSizing::BorderBox => (value.max(0.0) - pb_inline).max(0.0), BoxSizing::ContentBox => value.max(0.0) };
     let calc_bounds = (!space.ignore_preferred_inline && matches!(inline_value, LengthPctAuto::CalcSize { .. })).then(|| {
         let max_content = result.max_content.max(result.min_content);
+        if inline_value.is_auto_basis_calc() {
+            return Some((
+                inline_value.calc_size_auto(result.min_content, pb_inline, sizing, space.pct_inline),
+                inline_value.calc_size_auto(max_content, pb_inline, sizing, space.pct_inline),
+            ));
+        }
         let lo = inline_value.calc_size_basis(result.min_content, result.min_content, result.min_content, space.pct_inline)?;
         let hi = inline_value.calc_size_basis(result.min_content, max_content, max_content, space.pct_inline)?;
         Some((to_content(lo), to_content(hi)))
@@ -836,7 +867,7 @@ fn quirks_fill_block(
         return None;
     }
     let block_style = if vertical { style.width } else { style.height };
-    if !block_style.is_auto() {
+    if !block_style.is_auto_sizing() {
         return None;
     }
     let doc = ctx.doc?;
@@ -866,6 +897,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let base_style = boxes.style_by_id(root.style_id);
     let content_sized = space.content_sized_box(box_id, base_style);
     let (base_style, space) = content_sized.as_deref().map_or((base_style, space), |own| (&own.0, &own.1));
+    let limited = ctx.own_limits(box_id, base_style, space);
+    let base_style = limited.as_deref().unwrap_or(base_style);
     let (mode, direction) = root_effective_mode_dir(ctx, box_id, base_style);
     let effective_style;
     let style = if mode != base_style.writing_mode || direction != base_style.direction {
@@ -899,12 +932,12 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     }
     let (pb_inline, pb_block) = extents(raw_edges.logical);
     let inline_value = if vertical { style.height } else { style.width };
-    let inline_intrinsic = matches!(inline_value, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. });
+    let inline_intrinsic = inline_value.is_intrinsic_size();
     let shrink_inline = space.orthogonal
         || style.float != FloatSide::None
         || matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
         || crate::fc::block::fits_content(ctx, box_id, space);
-    let measured_inline = (inline_intrinsic || (shrink_inline && inline_value.is_auto()))
+    let measured_inline = (inline_intrinsic || (shrink_inline && inline_value.is_auto_sizing()))
         .then(|| ctx.measure_for_width(box_id, space, inline_value));
     let (mut inline, mut margin_a, mut margin_b) = if let Some(used) = space.used_inline {
         let m = style.margin.map(|v| v.resolve(Some(basis)));
@@ -914,15 +947,26 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     };
     let block_basis = if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { space.pct_block };
     let block_sizing = cell_block_sizing(root.kind, style, space);
-    let min_h = bound_inline_height(if vertical { style.min_width } else { style.min_height }, block_basis, pb_block, block_sizing).unwrap_or(0.0).max(0.0);
-    let max_h = bound_inline_height(if vertical { style.max_width } else { style.max_height }, block_basis, pb_block, block_sizing).unwrap_or(f32::INFINITY).max(min_h);
+    let height_limit = |value: LengthPctAuto, auto_content: f32| {
+        bound_inline_height(value, block_basis, pb_block, block_sizing)
+            .or_else(|| value.is_auto_basis_calc().then(|| value.calc_size_auto(auto_content, pb_block, block_sizing, block_basis)))
+    };
+    let (min_h_style, max_h_style) = if vertical { (style.min_width, style.max_width) } else { (style.min_height, style.max_height) };
+    let min_h = height_limit(min_h_style, 0.0).unwrap_or(0.0).max(0.0);
+    let max_h = height_limit(max_h_style, f32::INFINITY).unwrap_or(f32::INFINITY).max(min_h);
     // Limits on the height of a table cell do nothing.
     let (min_h, max_h) = if root.kind == BoxKind::TableCell { (0.0, f32::INFINITY) } else { (min_h, max_h) };
-    let inline_min = bound_inline_height(if vertical { style.min_height } else { style.min_width }, Some(basis), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
-    let inline_max = bound_inline_height(if vertical { style.max_height } else { style.max_width }, Some(basis), pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(inline_min);
+    let (min_inline_style, max_inline_style) = if vertical { (style.min_height, style.max_height) } else { (style.min_width, style.max_width) };
+    let inline_min = bound_inline_height(min_inline_style, Some(basis), pb_inline, style.box_sizing)
+        .or_else(|| min_inline_style.is_auto_basis_calc().then(|| min_inline_style.calc_size_auto(0.0, pb_inline, style.box_sizing, Some(basis)))).unwrap_or(0.0).max(0.0);
+    let inline_max = bound_inline_height(max_inline_style, Some(basis), pb_inline, style.box_sizing)
+        .or_else(|| max_inline_style.is_auto_basis_calc().then(|| max_inline_style.calc_size_auto(f32::INFINITY, pb_inline, style.box_sizing, Some(basis)))).unwrap_or(f32::INFINITY).max(inline_min);
     let inline_definite = space.used_inline.is_some() || inline_intrinsic || inline_value.resolve(Some(basis)).filter(|v| v.is_finite()).is_some();
     let grown = space.grown_box == Some(box_id);
     let mut definite_block = (!grown).then(|| root_definite_block(style, space, pb_block, mode, block_sizing)).flatten().map(|value| value.max(min_h).min(max_h).max(0.0));
+    if style.height.is_auto_basis_calc() {
+        definite_block = None;
+    }
     let mut ratio_derived_block = None;
     if let Some(ratio) = style.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0) {
         let border_box = ratio_border_box(style);
@@ -931,7 +975,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             let mut derived = ratio_inline_from_block(ratio, definite_block.unwrap_or(0.0), pb_inline, pb_block, vertical, border_box);
             let inline_overflow = if vertical { style.overflow_y } else { style.overflow_x };
             let inline_min_style = if vertical { style.min_height } else { style.min_width };
-            if inline_min_style.is_auto() && matches!(inline_overflow, OverflowMode::Visible | OverflowMode::Clip) {
+            if inline_min_style.is_auto_sizing() && matches!(inline_overflow, OverflowMode::Visible | OverflowMode::Clip) {
                 derived = derived.max(ctx.measure_intrinsic(box_id, space).min_content);
             }
             inline = derived.max(inline_min).min(inline_max).max(0.0);
@@ -979,8 +1023,10 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     } else {
         None
     };
-    child_space.pct_block = definite_block.or(quirks_block);
-    child_space.fixed_block = definite_block.or(quirks_block);
+    // The height of a cell ends at its children, and an anonymous block is not one of them.
+    let cell_block = space.pct_block.filter(|_| space.pct_block_from_cell && root.kind == BoxKind::AnonymousBlock);
+    child_space.pct_block = definite_block.or(cell_block).or(quirks_block);
+    child_space.fixed_block = child_space.pct_block;
     child_space.pct_block_from_cell = false;
     if !matches!(root.kind, BoxKind::TableCell | BoxKind::AnonymousBlock) {
         child_space.replaced_block = None;
@@ -1070,7 +1116,10 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                 para_base: &s.para_base,
                 annotation_space: 0.0,
                 track_ruby: false,
+                holds_annotations: false,
                 line_ends: &[],
+                trim_start: false,
+                trim_end: false,
             },
             &mut s.alignment,
             &mut s.floats,
@@ -1158,6 +1207,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             atom_space.replaced_block = None;
         }
         atom_space.annotation_space = 0.0;
+        atom_space.trim_start = false;
+        atom_space.trim_end = false;
         if let Some(ruby) = &ruby {
             atom_space.tab_origin = ruby.tab_origin;
             atom_space.ruby_keeps_space = ruby.ruby_keeps_space;
@@ -1183,6 +1234,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             atom.ruby = ctx.fragments.ruby_extents(fragment);
         }
         let probed = ctx.measure_fragment(fragment);
+        let contained = ctx.boxes.style(id).is_some_and(BoxStyle::hides_baselines);
         let first_baseline = probed.block_baseline(mode, false);
         let last_baseline = probed.block_baseline(mode, true);
         let under_margin_edge = block_baseline(mode, atom.block + atom.margin_after, -atom.margin_before);
@@ -1198,6 +1250,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                         .is_some_and(|el| &*el.local_name == "button")
                 })
         });
+        // Of the controls with layout containment, only buttons sit on their content box.
+        let is_control = is_control && !(contained && is_image_button(ctx, id));
         let block_end = phys_extent(atom.padding, atom.border, mode, style.direction).block_end;
         let content_bottom = atom.block - block_end;
         let empty_control = is_control && !is_replaced && kind == BoxKind::InlineBlock;
@@ -1214,7 +1268,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             } else {
                 let default = if empty_control { content_bottom } else { fallback };
                 let inside = match ctx.fragments.get(fragment) {
-                    Some(f) if f.baseline_in_children() => {
+                    Some(f) if !contained && f.baseline_in_children() => {
                         let own = last_baseline.filter(|_| is_control);
                         inline_block_baseline(ctx, fragment).or(own)
                     }
@@ -1257,6 +1311,13 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     });
     let exclusion_block_origin = if establishes_bfc { 0.0 } else { space.fragmentainer_offset + edges.logical.block_start };
     let exclusion_inline_origin = if establishes_bfc { 0.0 } else { space.bfc_inline_offset + edges.logical.inline_start };
+    let (mut trim_start, mut trim_end) = crate::fc::text_box::asks(style, space);
+    if crate::fc::text_box::ignores(ctx, box_id)
+        || crate::fc::text_box::placeholder_line(ctx.boxes, box_id)
+    {
+        trim_start = false;
+        trim_end = false;
+    }
     let plan_input = PlanInput {
         items: &s.items,
         parts_pool: &s.parts_pool,
@@ -1271,9 +1332,13 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         wrap: style.white_space.allows_wrap(),
         quirks: strut_quirks,
         para_base: &s.para_base,
-        annotation_space: space.annotation_space,
+        // The padding above the first line is free for its annotations wherever the box is.
+        annotation_space: space.annotation_space.max(edges.logical.block_start - edges.border_logical.block_start),
         track_ruby: ctx.boxes.has_ruby(),
+        holds_annotations: space.fragmentainer_block_size.is_some() || space.span_inline.is_some(),
         line_ends: &[],
+        trim_start,
+        trim_end,
     };
     let mut cleared_block = make_plans(
         plan_input,
@@ -1296,18 +1361,47 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     if clamp(&mut s.plans, style.line_clamp) {
         cleared_block = 0.0;
     }
-    let marker_block = make_room_for_marker(ctx, box_id, &mut s, style, strut_quirks);
-    let lines_extent = s.plans.iter().filter(|p| p.visible && !p.hidden).map(|p| p.block + p.height).fold(marker_block.max(cleared_block), f32::max);
+    let mut end_trim = 0.0;
+    if trim_end {
+        if let Some((index, plan)) = s.plans.iter().enumerate().rev()
+            .find(|(_, plan)| plan.visible && !plan.hidden)
+        {
+            let is_first = s.plans[..index].iter().all(|plan| !(plan.visible && !plan.hidden));
+            let holder = if is_first { first_line_style.as_ref().unwrap_or(style) } else { style };
+            end_trim = crate::fc::text_box::line_trim(
+                &ctx.text.fonts, holder, plan.ascent, plan.descent, false, true,
+            );
+        }
+    }
+    let mut marker_block = make_room_for_marker(ctx, box_id, &mut s, style, strut_quirks);
+    let marker_only = marker_block > 0.0;
+    if marker_only {
+        if let Some(marker) = ctx.line_marker(box_id) {
+            let (start, end) = crate::fc::text_box::marker_line_trims(
+                ctx, marker, style, trim_start, trim_end,
+            );
+            marker_block -= start + end;
+        }
+    }
+    let marker_block = if marker_only { marker_block } else { marker_block - end_trim };
+    let padding_end = edges.logical.block_end - edges.border_logical.block_end;
+    let raw_lines_end = lines_end(&s.plans, padding_end);
+    let cleared_block = if cleared_block > raw_lines_end + 1e-4 { cleared_block } else { 0.0 };
+    let lines_extent = (raw_lines_end - end_trim)
+        .max(marker_block)
+        .max(cleared_block);
     let auto_content = lines_extent.max(root_block_size(style, space, pb_block, mode, block_sizing));
-    let ratio_auto_min = if style.min_height.is_auto() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_content } else { 0.0 };
+    let ratio_auto_min = if style.min_height.is_auto_sizing() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_content } else { 0.0 };
     let auto_content = if establishes_bfc && !s.floats.is_empty() { auto_content.max(exclusions.max_float_block_end()) } else { auto_content };
-    let mut content_block = if style.height.is_auto() {
+    let calc_auto_height = |content: f32| style.height.calc_size_auto(content, pb_block, block_sizing, block_basis);
+    let mut content_block = if style.height.is_auto_sizing() {
         ratio_derived_block.map_or_else(
             || {
-                let content_block = space.used_block.map_or(auto_content.max(min_h).min(max_h).max(0.0), |used| used.max(0.0));
+                let auto = calc_auto_height(auto_content);
+                let content_block = space.used_block.map_or(auto.max(min_h).min(max_h).max(0.0), |used| used.max(0.0));
                 definite_block.map_or(content_block, |block| block.max(0.0))
             },
-            |derived| derived.max(ratio_auto_min).max(min_h).min(max_h).max(0.0),
+            |derived| calc_auto_height(derived.max(ratio_auto_min)).max(min_h).min(max_h).max(0.0),
         )
     } else {
         let content_block = space.used_block.map_or(auto_content.max(min_h).min(max_h).max(0.0), |used| used.max(0.0));
@@ -1315,7 +1409,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         // The height of a cell never cuts its content.
         if root.kind == BoxKind::TableCell && space.used_block.is_none() { content_block.max(lines_extent).min(max_h) } else { content_block }
     };
-    if style.has_size_containment() && style.height.is_auto() {
+    if style.has_size_containment() && style.height.is_auto_sizing() {
         content_block = style
             .contain_intrinsic_block(mode)
             .max(min_h)
@@ -1501,7 +1595,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let can_lose_lines = !needs_lines && space.keep_inline_band.0 > f32::NEG_INFINITY;
     if can_lose_lines {
         let ends = s.plans.iter().filter(|plan| plan.visible && !plan.hidden).map(|plan| plan.block + plan.height);
-        let content_end = edges.logical.block_start + ends.fold(0.0, f32::max);
+        let content_end = edges.logical.block_start + ends.fold(0.0, f32::max) - end_trim;
         let lines_end = if retain_lines { 0.0 } else { content_end };
         ctx.fragments.keep_evicted_layout(fragment, space, lines_end);
     }
@@ -1513,7 +1607,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     }
     if ctx.boxes.has_ruby() {
         if let Some(gap) = s.plans.iter().rev().find(|plan| plan.visible && !plan.hidden).map(|plan| plan.bottom_gap) {
-            ctx.fragments.set_inline_bottom_gap(fragment, gap);
+            ctx.fragments.set_inline_bottom_gap(fragment, gap.max(0.0));
         }
     }
     for node in s.seen_nodes.iter().copied() {
@@ -1586,7 +1680,7 @@ fn inline_is_plain(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, style: &BoxStyl
 /// Whether a direct inline child element's border box joins its parent's rect on a line: it is an
 /// element on the baseline that, outside quirks mode, shares its parent's font ascent and descent.
 fn child_counts_up(fonts: &wave_text::fonts::FontRegistry, node_id: Option<NodeId>, style: &BoxStyle, parent: Option<&BoxStyle>, quirks: bool) -> bool {
-    if node_id.is_none() || !matches!(style.vertical_align, VerticalAlign::Baseline) {
+    if node_id.is_none() || !matches!(style.vertical_align, VerticalAlign::Baseline) || style.has_margin() {
         return false;
     }
     let Some(parent) = parent else { return false };
@@ -1768,11 +1862,15 @@ fn collect_root(ctx: &mut LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, r
                         })
                     })
                 });
+                let trimmed = crate::fc::text_box::inline_box_metrics(&ctx.text.fonts, node_style);
                 let (edge_ascent, edge_descent) = if line_box_height {
                     (extents.over, extents.under)
+                } else if let Some((over, under)) = trimmed {
+                    (over, under)
                 } else {
                     (metrics.ascent, metrics.descent)
                 };
+                let edge_central = central && trimmed.is_none();
                 let edge = |start| Edge {
                     is_ruby: is_ruby(node.style_id),
                     generated_by,
@@ -1782,7 +1880,7 @@ fn collect_root(ctx: &mut LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, r
                     counts_up: child_counts_up(&ctx.text.fonts, node.node_id, node_style, node.parent.and_then(|parent| boxes.get(parent)).map(|parent| boxes.style_by_id(parent.style_id)), quirks),
                     cut_start: start && piece_cut_start,
                     cut_end: !start && piece_cut_end,
-                    ..inline_edge(node.node_id, node_style, basis, start, cur_x, cur_y, edge_ascent, edge_descent, central)
+                    ..inline_edge(node.node_id, node_style, basis, start, cur_x, cur_y, edge_ascent, edge_descent, edge_central)
                 };
                 let (start, end) = (edge(true), edge(false));
                 let (open, close) = inline_bidi_wrap(ctx.doc, node.node_id, node_style.direction);
@@ -2144,12 +2242,16 @@ fn collect_direct_dom(
                     let line_box_height = doc.element(nid).is_some_and(|el| {
                         el.ns.is_html() && &*el.local_name == "img"
                     });
+                    let trimmed = crate::fc::text_box::inline_box_metrics(&ctx.text.fonts, st);
                     let (edge_ascent, edge_descent) = if line_box_height {
                         (extents.over, extents.under)
+                    } else if let Some((over, under)) = trimmed {
+                        (over, under)
                     } else {
                         (metrics.ascent, metrics.descent)
                     };
-                    let edge = |start| Edge { extents, base, plain: inline_is_plain(ctx, Some(nid), st), counts_up: child_counts_up(&ctx.text.fonts, Some(nid), st, Some(style_by_id(boxes, &s.dom_styles, parent_style)), quirks), ..inline_edge(Some(nid), st, basis, start, cur_x, cur_y, edge_ascent, edge_descent, central) };
+                    let edge_central = central && trimmed.is_none();
+                    let edge = |start| Edge { extents, base, plain: inline_is_plain(ctx, Some(nid), st), counts_up: child_counts_up(&ctx.text.fonts, Some(nid), st, Some(style_by_id(boxes, &s.dom_styles, parent_style)), quirks), ..inline_edge(Some(nid), st, basis, start, cur_x, cur_y, edge_ascent, edge_descent, edge_central) };
                     (st.display, st.direction, rx, ry, base, edge(true), edge(false), skip)
                 };
                 if display == DisplayMode::None || doc.element(nid).is_some_and(|el| crate::box_builder::is_unused_embed(doc, nid, el)) { continue; }
@@ -2207,6 +2309,7 @@ fn dom_inline_text_style(boxes: &BoxTree, s: &mut InlineScratch, base_style: Sty
     cloned.position = PositionKind::Static;
     cloned.float = FloatSide::None;
     cloned.vertical_align = VerticalAlign::Baseline;
+    cloned.text_box = cloned.text_box.without_trim();
     cloned.rare = None;
     let id = s.push_dom_style(boxes, cloned);
     s.dom_text_styles.push((base_style, id));
@@ -2345,6 +2448,8 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
     let lang = markup5ever::LocalName::from("lang");
     let mut language_cache = None;
     let (mut carried, mut next_language) = (None, None);
+    let mut open_inset = 0.0f32;
+    let mut open_edges: Vec<f32> = Vec::new();
     for ri in 0..s.raw.len() {
         match s.raw[ri] {
             Raw::Text(text) => {
@@ -2377,7 +2482,8 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                     (next, language)
                 });
                 next_language = next.map(|(_, language)| language);
-                carried = shape_text(text, style, boxes, fonts, choices, shaper, s, advance_only, available, ja_zh_locale, language, boundary_break, carried, next);
+                let room = available.map(|a| (a - open_inset).max(0.0));
+                carried = shape_text(text, style, boxes, fonts, choices, shaper, s, advance_only, room, open_inset, ja_zh_locale, language, boundary_break, carried, next);
             }
             Raw::Bidi { start, len, style_id } => {
                 let is_vertical = style_by_id(boxes, &s.dom_styles, style_id).writing_mode.is_vertical();
@@ -2401,6 +2507,15 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                 }));
             }
             Raw::Edge(edge, start) => {
+                if !edge.is_ruby {
+                    if start {
+                        let total = edge.width + edge.other_width;
+                        open_edges.push(total);
+                        open_inset += total;
+                    } else if let Some(total) = open_edges.pop() {
+                        open_inset -= total;
+                    }
+                }
                 s.items.push(Item::Edge(edge));
                 if let Some(owner) = edge.node_id.filter(|_| start).and_then(|node| s.relative_owners.get_mut(&node)) {
                     (owner.offset_y, owner.base) = (edge.offset_y, edge.base);
@@ -2553,6 +2668,7 @@ fn shapes_alike(a: &BoxStyle, b: &BoxStyle) -> bool {
     let plain = |s: &BoxStyle| !(s.text_transform_uppercase() || s.text_transform_lowercase() || s.text_transform_capitalize());
     plain(a) && plain(b)
         && a.font_size.to_bits() == b.font_size.to_bits()
+        && a.font_style == b.font_style
         && a.letter_spacing.to_bits() == b.letter_spacing.to_bits()
         && a.word_spacing.to_bits() == b.word_spacing.to_bits()
         && (a.font_kerning, a.font_ligatures, a.writing_mode) == (b.font_kerning, b.font_ligatures, b.writing_mode)
@@ -2752,18 +2868,39 @@ fn ruby_break_after(s: &InlineScratch, mark: Option<RubyMark>, cfg: LineBreakCon
     let (Some(base), Some(rest)) = (s.collapsed_buf.get(mark.start as usize..end), s.collapsed_buf.get(end..)) else {
         return false;
     };
-    let Some(first) = base.chars().next_back() else {
+    let is_empty = |mark: RubyMark| mark.content == BaseContent::Nothing;
+    let first = if is_empty(mark) { Some(AFTER_EMPTY_BASE) } else { base.chars().next_back() };
+    let Some(first) = first else {
         return false;
     };
     let mut probe = String::with_capacity(16);
     probe.push(first);
-    probe.extend(rest.chars().filter(|&ch| !is_bidi_control_char(ch)).take(2));
+    let mut following = rest.char_indices().filter(|&(_, ch)| !is_bidi_control_char(ch)).take(2);
+    if let Some((at, ch)) = following.next() {
+        let next = u32::try_from(end + at).ok().and_then(|start| ruby_mark(s, start));
+        probe.push(if next.is_some_and(is_empty) { BEFORE_EMPTY_BASE } else { ch });
+    }
+    probe.extend(following.map(|(_, ch)| ch));
     let boundary = first.len_utf8();
     let mut breaks = Vec::new();
     line_break_opportunities_configured(&probe, probe.is_ascii(), cfg, &mut breaks);
     breaks
         .iter()
         .any(|b| b.byte_offset as usize == boundary && !b.mandatory && !b.soft_hyphen)
+}
+/// Stand-ins for a ruby base without content: a line breaks before it as before an opening mark,
+/// and never right after it.
+const BEFORE_EMPTY_BASE: char = '(';
+const AFTER_EMPTY_BASE: char = '\u{2060}';
+/// Whether the text at `ri` is all that a ruby holds after its last annotation.
+fn is_ruby_tail(raw: &[Raw], ri: usize) -> bool {
+    let ends_ruby = raw[ri + 1..]
+        .iter()
+        .take_while(|item| !takes_part_in_breaking(item))
+        .any(|item| matches!(item, Raw::Edge(edge, false) if edge.is_ruby));
+    let starts_ruby = |item: &&Raw| matches!(item, Raw::Edge(edge, true) if edge.is_ruby);
+    let before = raw[..ri].iter().rev().find(|item| takes_part_in_breaking(item) || starts_ruby(item));
+    ends_ruby && matches!(before, Some(Raw::Ruby(..) | Raw::Edge(..)))
 }
 /// A symbol marker inside the item is a box of its own, so the line may break after it. Its own
 /// style never wraps, so the content behind it says whether lines do.
@@ -2801,9 +2938,15 @@ fn boundary_break_after(raw: &[Raw], ri: usize, collapsed_buf: &str, cfg: LineBr
         collapsed_buf[ps..pe].chars().next_back()
     });
     if let Some(ch) = prev_ch { probe.push(ch); }
-    if let Some(ch) = last_ch { probe.push(ch); }
+    // White space alone at the end of a ruby breaks like a letter.
+    let is_tail = source.chars().all(|ch| ch == ' ') && is_ruby_tail(raw, ri);
+    if let Some(ch) = last_ch { probe.push(if is_tail { 'a' } else { ch }); }
     let boundary = probe.len();
-    for ch in next_source.chars().take(2) { probe.push(ch); }
+    if matches!(after, Some(Raw::Ruby(_, _, _, mark)) if mark.content == BaseContent::Nothing) {
+        probe.push(BEFORE_EMPTY_BASE);
+    } else {
+        probe.extend(next_source.chars().take(2));
+    }
     let mut probe_breaks = Vec::new();
     line_break_opportunities_configured(&probe, probe.is_ascii(), cfg, &mut probe_breaks);
     probe_breaks.iter().any(|b| b.byte_offset as usize == boundary && !b.mandatory && !b.soft_hyphen)
@@ -2851,6 +2994,7 @@ fn shape_text(
     s: &mut InlineScratch,
     advance_only: bool,
     available: Option<f32>,
+    open_inset: f32,
     ja_zh_locale: bool,
     language: Option<&str>,
     boundary_break: bool,
@@ -2926,7 +3070,6 @@ fn shape_text(
         // Kept spaces before a newline are part of the line, unless its word was cut.
         let mut hangs = !(is_kept && br.mandatory);
         let mut part_start = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
-        let shaped_glyphs_mark = shaped.glyphs.len();
         let shaped_runs_mark = shaped.runs.len();
         let mut trailing = 0.0;
         macro_rules! make_input {
@@ -2984,23 +3127,17 @@ fn shape_text(
         }
         let segment_chars = source[start..visible_end].chars().count();
         let total_advance: f32 = parts_pool[part_start as usize..].iter().map(|part| part.run.advance).sum();
-        // Spaces before a kept newline hang when they do not fit, so they neither split the word
-        // before them nor move to a line of their own.
-        let mut word_end = visible_end;
-        let mut hanging = 0.0f32;
-        if br.mandatory && style.white_space == WhiteSpaceMode::PreWrap && style.overflow_wrap != OverflowWrap::Normal {
-            word_end = start + trim_end_ws_len(&source[start..visible_end]);
-            let spaces = shaped.glyphs[shaped_glyphs_mark..].iter().filter(|glyph| glyph.cluster as usize >= word_end);
-            hanging = spaces.map(|glyph| if is_vertical { glyph.y_advance } else { glyph.x_advance }).sum();
-        }
-        let word_advance = total_advance - hanging;
+        // A collapsible space at the end of a line takes no advance, so the word before it is
+        // measured without that space.
+        let word_end = trim.max(start);
+        let word_advance = (total_advance - trailing).max(0.0);
         let split_overflow = match style.overflow_wrap {
             OverflowWrap::Anywhere => available.map_or(advance_only, |avail| word_advance > avail),
             OverflowWrap::BreakWord => available.is_some_and(|avail| word_advance > avail),
             OverflowWrap::Normal => false,
         };
         if style.overflow_wrap != OverflowWrap::Normal && segment_chars > 1 {
-            size_use.widest_word = size_use.widest_word.max(word_advance);
+            size_use.widest_word = size_use.widest_word.max(word_advance + open_inset);
             size_use.split |= split_overflow;
             if style.overflow_wrap == OverflowWrap::Anywhere && !split_overflow && style.white_space.allows_wrap() {
                 let clusters = Clusters::of(&parts_pool[part_start as usize..], &shaped.glyphs);
@@ -3011,36 +3148,43 @@ fn shape_text(
             && segment_chars > 1
             && !source[start..visible_end].chars().all(char::is_whitespace)
         {
+            let mut pieces = WordPieces::new(if advance_only { Vec::new() } else { parts_pool[part_start as usize..].to_vec() });
             parts_pool.truncate(part_start as usize);
-            shaped.glyphs.truncate(shaped_glyphs_mark);
             shaped.runs.truncate(shaped_runs_mark);
             let mut run_idx = 0usize;
             let boundaries = grapheme_boundaries(&source[start..word_end]);
-            for window in boundaries.windows(2) {
+            let last_piece = boundaries.len().saturating_sub(2);
+            for (piece_index, window) in boundaries.windows(2).enumerate() {
                 let char_start = start + window[0] as usize;
                 let char_end = start + window[1] as usize;
+                let attach_trailing = piece_index == last_piece && !br.mandatory;
+                let slice_end = if attach_trailing { visible_end } else { char_end };
                 let level = if let Some(level) = single_level {
                     level
                 } else {
                     run_level_at(bidi, &mut run_idx, char_start, source.len(), base_level)
                 };
                 let piece_start = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
-                let mut piece_trailing = 0.0;
-                if char_start < char_end {
+                let mut piece_trailing = 0.0f32;
+                let piece_trim = if attach_trailing { trim } else { slice_end };
+                if advance_only {
                     let mut input = make_input!(level);
-                    input.trim = char_end;
+                    input.trim = piece_trim;
                     input.trailing = &mut piece_trailing;
-                    shape_range_with_bidi(&mut input, char_start, char_end);
+                    shape_range_with_bidi(&mut input, char_start, slice_end);
+                } else {
+                    let piece = Piece { start: char_start, word_end: char_end, trim: piece_trim, end: slice_end };
+                    piece_trailing = pieces.push(piece, &shaped.glyphs, parts_pool);
                 }
-                let piece_len = u16::try_from(parts_pool.len() - piece_start as usize).unwrap_or(u16::MAX);
+                let piece_len = u16::try_from(parts_pool.len().saturating_sub(piece_start as usize)).unwrap_or(u16::MAX);
                 let visible = content(&source[char_start..char_end], style.white_space);
                 let breaks_after_word = !br.mandatory && (!is_sentinel || boundary_break);
                 items.push(Item::Text(TextAtom {
                     part_start: piece_start,
                     part_len: piece_len,
-                    trailing_width: if style.white_space == WhiteSpaceMode::BreakSpaces { 0.0 } else { piece_trailing },
-                    trailing_space: piece_trailing,
-                    kept_space: 0.0,
+                    trailing_width: if attach_trailing && hangs && style.white_space != WhiteSpaceMode::BreakSpaces { piece_trailing } else { 0.0 },
+                    trailing_space: if attach_trailing { piece_trailing } else { 0.0 },
+                    kept_space: if attach_trailing && is_kept { piece_trailing } else { 0.0 },
                     starts_space: source[char_start..char_end].chars().next().is_some_and(is_collapsible_space),
                     visible,
                     break_after: style.white_space.allows_wrap() && (char_end < word_end || breaks_after_word),
@@ -3622,9 +3766,9 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
 /// The size of an atomic inline in its container, whose own size may still be unknown.
 fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace, parent_mode: WritingMode, measuring: bool) -> Atomic {
     let boxes = ctx.boxes;
-    let Some(node) = boxes.get(id) else { return Atomic { saved: 0.0, fragment: None, size: PhysicalSize::default(), padding: PhysicalEdges::default(), border: PhysicalEdges::default(), margin: PhysicalEdges::default(), inline: 0.0, block: 0.0, margin_start: 0.0, margin_end: 0.0, margin_before: 0.0, margin_after: 0.0, baseline: 0.0, level: 0, bidi_offset: 0, break_after: true, valign: VerticalAlign::Baseline, line_height: 0.0, offset_x: 0.0, offset_y: 0.0, span_owner: None, parent: ParentMetrics::default(), base: BaselineShift::default(), ruby: None, over_end: 0.0 } };
+    let Some(node) = boxes.get(id) else { return Atomic { saved: 0.0, fragment: None, size: PhysicalSize::default(), padding: PhysicalEdges::default(), border: PhysicalEdges::default(), margin: PhysicalEdges::default(), inline: 0.0, block: 0.0, margin_start: 0.0, margin_end: 0.0, margin_before: 0.0, margin_after: 0.0, baseline: 0.0, level: 0, bidi_offset: 0, break_after: true, valign: VerticalAlign::Baseline, line_height: 0.0, offset_x: 0.0, offset_y: 0.0, span_owner: None, parent: ParentMetrics::default(), base: BaselineShift::default(), ruby: None, over_end: 0.0, grows: false } };
     let (style, kind) = (boxes.style_by_id(node.style_id), node.kind);
-    let meta = crate::fc::replaced_oof::control_metadata(ctx, node);
+    let meta = crate::fc::replaced_oof::control_metadata(ctx, node, space);
     let parent_style = node.parent.and_then(|parent| boxes.get(parent)).map(|parent| boxes.style_by_id(parent.style_id)).unwrap_or(style);
     let break_after = parent_style.white_space.allows_wrap();
     let parent = parent_metrics(&ctx.text.fonts, parent_style);
@@ -3634,6 +3778,11 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
         local_space = ConstraintSpace { pct_inline: None, available: LogicalSize { inline: f32::INFINITY, ..space.available }, ..space.clone() };
         &local_space
     } else { space };
+    let limited = ctx.has_keyword_limits(id, style).then(|| {
+        let room = ConstraintSpace { fixed_inline: None, ..space.clone() };
+        ctx.with_inline_limits(id, style, &room)
+    });
+    let style = limited.as_deref().unwrap_or(style);
     let percent_basis = if measuring { None } else { Some(space.pct_inline.unwrap_or(space.available.inline).max(0.0)) };
     let basis = percent_basis.unwrap_or(0.0);
     let mut least_inline = None;
@@ -3676,15 +3825,27 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
         } else {
             (style.height, style.min_height, style.max_height)
         };
-        let (inline_spec, inline_min, inline_max) = axis_spec(inline_value, inline_min_value, inline_max_value, percent_basis, pi, style.box_sizing);
-        let (block_spec, block_min, block_max) = axis_spec(block_value, block_min_value, block_max_value, block_basis, pb, style.box_sizing);
+        let (inline_spec, mut inline_min, mut inline_max) = axis_spec(inline_value, inline_min_value, inline_max_value, percent_basis, pi, style.box_sizing);
+        inline_min = inline_min.max(inline_min_value.calc_size_auto_limit(0.0, pi, style.box_sizing, percent_basis));
+        inline_max = inline_max.min(inline_max_value.calc_size_auto_limit(f32::INFINITY, pi, style.box_sizing, percent_basis));
+        let (block_spec, mut block_min, mut block_max) = axis_spec(block_value, block_min_value, block_max_value, block_basis, pb, style.box_sizing);
+        block_min = block_min.max(block_min_value.calc_size_auto_limit(0.0, pb, style.box_sizing, block_basis));
+        block_max = block_max.min(block_max_value.calc_size_auto_limit(f32::INFINITY, pb, style.box_sizing, block_basis));
         let inline_auto_or_intrinsic = inline_spec.is_none();
-        let inline_intrinsic = match inline_value {
-            LengthPctAuto::MinContent => Some(intrinsic.min_content),
-            LengthPctAuto::MaxContent => Some(intrinsic.max_content),
-            LengthPctAuto::FitContent => Some(shrink),
-            LengthPctAuto::CalcSize { .. } => inline_value.calc_size_basis(intrinsic.min_content, intrinsic.max_content, available, percent_basis),
-            _ => None,
+        let inline_intrinsic = if inline_value.has_stretch_basis() {
+            room.is_finite()
+                .then(|| inline_value.stretch_size(available, percent_basis))
+                .flatten()
+        } else if inline_value.is_auto_basis_calc() {
+            Some(inline_value.calc_size_auto(shrink, pi, style.box_sizing, percent_basis))
+        } else {
+            match inline_value {
+                LengthPctAuto::MinContent => Some(intrinsic.min_content),
+                LengthPctAuto::MaxContent => Some(intrinsic.max_content),
+                LengthPctAuto::FitContent => Some(shrink),
+                LengthPctAuto::CalcSize { .. } => inline_value.calc_size_basis(intrinsic.min_content, intrinsic.max_content, available, percent_basis),
+                _ => None,
+            }
         };
         if measuring && inline_auto_or_intrinsic && inline_intrinsic.is_none() && mode.is_vertical() == parent_mode.is_vertical() {
             least_inline = Some(intrinsic.min_content.max(inline_min).min(inline_max) + pi);
@@ -3699,9 +3860,9 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
                     inline = inline.min(max_inline).max(min_inline).max(inline_min).min(inline_max);
                 }
                 block = ratio_block_from_inline(ratio, inline, pi, pb, vertical, border_box).max(block_min).min(block_max);
-            } else if inline_value.is_auto() {
+            } else if inline_value.is_auto_sizing() {
                 let inline_overflow = if vertical { style.overflow_y } else { style.overflow_x };
-                let auto_min = if inline_min_value.is_auto() && matches!(inline_overflow, OverflowMode::Visible | OverflowMode::Clip) { intrinsic.min_content } else { 0.0 };
+                let auto_min = if inline_min_value.is_auto_sizing() && matches!(inline_overflow, OverflowMode::Visible | OverflowMode::Clip) { intrinsic.min_content } else { 0.0 };
                 inline = ratio_inline_from_block(ratio, block, pi, pb, vertical, border_box).max(auto_min).max(inline_min).min(inline_max);
             }
         }
@@ -3712,7 +3873,7 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
     let (ox, oy) = if parent_mode.is_vertical() { (ry, rx) } else { (rx, ry) };
     let baseline = logical.block + margin_logical.block_end;
     let saved = least_inline.map_or(0.0, |least| (logical.inline - least).max(0.0));
-    Atomic { saved, fragment: None, size, padding, border, margin, inline: logical.inline, block: logical.block, margin_start: margin_logical.inline_start, margin_end: margin_logical.inline_end, margin_before: margin_logical.block_start, margin_after: margin_logical.block_end, baseline, level: 0, bidi_offset: 0, break_after, valign: style.vertical_align, line_height, offset_x: ox, offset_y: oy, span_owner: None, parent, base: BaselineShift::default(), ruby: None, over_end: 0.0 }
+    Atomic { saved, fragment: None, size, padding, border, margin, inline: logical.inline, block: logical.block, margin_start: margin_logical.inline_start, margin_end: margin_logical.inline_end, margin_before: margin_logical.block_start, margin_after: margin_logical.block_end, baseline, level: 0, bidi_offset: 0, break_after, valign: style.vertical_align, line_height, offset_x: ox, offset_y: oy, span_owner: None, parent, base: BaselineShift::default(), ruby: None, over_end: 0.0, grows: false }
 }
 /// Widths of the glyph clusters of a word: the pieces it can break into.
 #[derive(Clone, Copy, Default)]
@@ -3765,7 +3926,8 @@ fn measure_items(items: &[Item], pool: &[Part], floats: &[IntrinsicSizes], break
             }
         }
         if (item.break_after(wrap) && !meets_ruby_edge(items, pool, index)) || item.mandatory() {
-            min = min.max((segment + (if first { indent } else { 0.0 }) - trailing - kept + clone_end.get(index + 1).copied().unwrap_or(0.0)).max(0.0));
+            let hyphen = item.hyphen_width(line, pool);
+            min = min.max((segment + hyphen + (if first { indent } else { 0.0 }) - trailing - kept + clone_end.get(index + 1).copied().unwrap_or(0.0)).max(0.0));
             (segment, kept) = (clone_start.get(index + 1).copied().unwrap_or(0.0), 0.0);
             if item.mandatory() {
                 max = max.max((line - trailing).max(0.0) + float_run);
@@ -3856,19 +4018,43 @@ fn needs_width(items: &[Item], pool: &[Part], from: usize) -> bool {
     false
 }
 
-/// Skip the end edges at a break: they stay on the line of the content they close.
+/// Skip the edges at a break up to the last end edge: they stay on the line of the content before
+/// them, and so do the empty boxes among them.
 fn after_end_edges(items: &[Item], pool: &[Part], from: usize) -> (usize, f32) {
-    let (mut index, mut width) = (from, 0.0);
-    for (at, item) in items.iter().enumerate().skip(from) {
-        match item {
-            Item::Edge(edge) if !edge.start => { width += edge.width; index = at + 1; }
-            // A float right after a break opportunity stays with the line before it.
-            Item::Float(_) => index = at + 1,
-            item if item.is_bidi_marker(pool) => {}
-            _ => break,
+    let gap = EdgeGap::after(items, pool, from);
+    (gap.last, gap.width)
+}
+/// The edges between the content before an item and the content after it.
+#[derive(Clone, Copy, Default)]
+struct EdgeGap {
+    /// The item behind the last end edge, where a line that breaks in this gap starts.
+    last: usize,
+    /// The item that ends the gap.
+    end: usize,
+    /// Width of the edges before `last`.
+    width: f32,
+}
+impl EdgeGap {
+    fn after(items: &[Item], pool: &[Part], from: usize) -> Self {
+        let (mut last, mut width, mut opened, mut has_opened) = (from, 0.0f32, 0.0f32, false);
+        for (at, item) in items.iter().enumerate().skip(from) {
+            match item {
+                Item::Edge(edge) if edge.start => {
+                    opened += edge.width;
+                    has_opened = true;
+                }
+                Item::Edge(edge) => {
+                    width += opened + edge.width;
+                    (last, opened, has_opened) = (at + 1, 0.0, false);
+                }
+                // A float right after a break opportunity stays with the line before it.
+                Item::Float(_) if !has_opened => last = at + 1,
+                item if item.is_bidi_marker(pool) => {}
+                _ => return Self { last, end: at, width },
+            }
         }
+        Self { last, end: items.len(), width }
     }
-    (index, width)
 }
 
 /// Widths of the clone edges open at each position between items: `start[p]` opens a line that
@@ -3915,7 +4101,6 @@ fn para_base_rtl(para_base: &[(u32, bool)], offset: u32) -> bool {
     para_base.get(index.saturating_sub(1)).is_some_and(|(_, rtl)| *rtl)
 }
 
-#[cfg_attr(hotpath_wasm, hotpath::measure)]
 /// The spaces at the end of a line, which can stand on both sides of an inline edge.
 #[derive(Default)]
 struct TailSpaces {
@@ -3943,12 +4128,25 @@ impl TailSpaces {
     }
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [LineFloat], exclusions: &mut ExclusionSpace, plans: &mut Vec<Plan>) -> f32 {
-    let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby, line_ends } = input;
+    let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby, holds_annotations, line_ends, trim_start, trim_end: _ } = input;
     plans.clear();
     let (clone_start, clone_end) = clone_edge_widths(items);
+    // From here on there are only the ends of boxes, floats and chances to break.
+    let closing_start = items
+        .iter()
+        .rposition(|item| {
+            !matches!(item, Item::Edge(edge) if !edge.start)
+                && !matches!(item, Item::Float(_))
+                && !item.is_bidi_marker(parts_pool)
+                && !item.is_break_chance()
+        })
+        .map_or(0, |at| at + 1);
     let is_break_spaces = style.white_space == WhiteSpaceMode::BreakSpaces;
-    let mut previous_gap = 0.0f32;
+    // The gap under the last line and the end of that line without the annotations under it.
+    let (mut previous_gap, mut previous_end) = (0.0f32, 0.0f32);
+    let mut held_below = 0.0f32;
     let within = (exclusion_inline_origin, exclusion_inline_origin + inline);
     let first_line_strut = first_line_style.map(|line| strut_line_height(line, fonts));
     let frame = FloatFrame { inline_origin: exclusion_inline_origin, block_origin, inline, direction: style.direction };
@@ -3973,12 +4171,15 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
         let (mut last_space_starts, mut last_space_nonhang) = (false, 0.0f32);
         let (mut first_content, mut reached) = (index, index);
         let (mut shown, mut wrapped, mut forced) = (false, false, false);
-        let (mut prev_break_after, mut after_box) = (false, false);
+        let (mut prev_break_after, mut after_box, mut after_ruby) = (false, false, false);
         let mut last_break: Option<(usize, f32, f32, f32, bool)> = None;
         // The last break that cuts no word, and whether the item before this one ends in a cut.
         let (mut last_whole_break, mut prev_is_cut) = (None, false);
         // The first start edge after a break moves to the next line with the content it opens.
         let mut open_edge: Option<(usize, f32, f32)> = None;
+        let mut gap = EdgeGap::default();
+        // The last break before the content at hand, and whether a box has opened after it.
+        let (mut content_break, mut has_opened) = (None, false);
         let strut_style = if count == 0 { first_line_style.unwrap_or(style) } else { style };
         let line_strut = if quirks && style.display != DisplayMode::ListItem {
             0.0
@@ -4029,9 +4230,12 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
                     break;
                 }
             }
-            // A space before an end edge hangs, so that edge never starts a line. It is only
-            // measured when nothing comes after it.
-            let hangs = tail > 0.0 && matches!(item, Item::Edge(edge) if !edge.start);
+            if matches!(item, Item::Edge(_)) && index >= gap.end {
+                gap = EdgeGap::after(items, parts_pool, index);
+            }
+            // A space before an end edge or an empty box hangs, so that edge never starts a line.
+            // It is only measured when nothing comes after it.
+            let hangs = tail > 0.0 && matches!(item, Item::Edge(_)) && index < gap.last;
             let trailing_break = if hangs || item.keeps_trailing(width) || item.is_break_chance() { tail } else { item.tail_after(width, tail) };
             if is_out_of_flow(item) && !out_of_flow.contains(&index) {
                 out_of_flow = index..items[index..].iter().position(|item| !is_out_of_flow(item)).map_or(items.len(), |run| index + run);
@@ -4040,24 +4244,32 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
             // overflows. So does an out-of-flow box with only a forced break or the end behind it.
             let ends_line = item.is_forced_break() || (after_box && (width > 0.0 || item.mandatory()) && width <= trailing_break)
                 || (is_out_of_flow(item) && items.get(out_of_flow.end).is_none_or(Item::is_forced_break));
+            // The end edges of a ruby, and of the boxes that end with it, stay beside its content.
+            let closes_ruby = matches!(item, Item::Edge(edge) if !edge.start && (edge.is_ruby || after_ruby));
+            after_ruby = match item {
+                Item::Atomic(atom) => atom.ruby.is_some(),
+                item if item.is_bidi_marker(parts_pool) => after_ruby,
+                _ => closes_ruby,
+            };
             let over = !ends_line
+                && !closes_ruby
                 && !item.is_break_chance()
                 && !(width == 0.0 && item.mandatory())
-                && !(hangs && after_end_edges(items, parts_pool, index).0 < items.len())
+                && !(hangs && gap.last < items.len())
                 && !(is_break_spaces && matches!(item, Item::Edge(_)))
                 && used + width - trailing_break.max(item.kept_space()) + clone_end.get(index + 1).copied().unwrap_or(0.0) > band_width - first_indent + FIT_SLACK;
             if shown && index > start && over {
                 let before_word = wrap_at_previous_break(last_whole_break, start, index).filter(|found| prev_is_cut && found.4);
-                if prev_break_after && before_word.is_none() {
-                    let end = || {
-                        let (after, close_width) = after_end_edges(items, parts_pool, index);
-                        (after, used + close_width, plan_height)
-                    };
-                    (index, used, plan_height) = open_edge.unwrap_or_else(end);
+                // An end edge that does not fit takes the content before it along.
+                let closes_content = matches!(item, Item::Edge(edge) if !edge.start) && !has_opened;
+                if prev_break_after && before_word.is_none() && !closes_content {
+                    let (at, at_used, at_height) = open_edge.unwrap_or((index, used, plan_height));
+                    let (after, close_width) = after_end_edges(items, parts_pool, at);
+                    (index, used, plan_height) = (after, at_used + close_width, at_height);
                     wrapped = true;
                     break;
                 }
-                if let Some((brk_index, brk_used, brk_tail, brk_height, brk_shown)) = before_word.or_else(|| wrap_at_previous_break(last_break, start, index)) {
+                if let Some((brk_index, brk_used, brk_tail, brk_height, brk_shown)) = before_word.or_else(|| wrap_at_previous_break(if closes_content { content_break } else { last_break }, start, index)) {
                     let (brk_index, close_width) = after_end_edges(items, parts_pool, brk_index);
                     index = brk_index;
                     used = brk_used + close_width;
@@ -4068,6 +4280,7 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
                     break;
                 }
             }
+            has_opened |= matches!(item, Item::Edge(edge) if edge.start);
             match item {
                 Item::Edge(edge) if edge.start && prev_break_after => { open_edge.get_or_insert((index, used, plan_height)); }
                 Item::Edge(_) => {}
@@ -4092,11 +4305,17 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
                     last_space_nonhang = Some(stays).filter(|_| last_space_starts).unwrap_or(0.0);
                 }
                 // After the last space only end edges may follow, and none of them starts a line.
-                let last = after_end_edges(items, parts_pool, index + 1).0;
-                let closes = tail > 0.0 && last > index + 1 && last == items.len();
+                let closes = tail > 0.0 && index + 1 < items.len() && index + 1 >= closing_start;
+                if !is_empty && !(item.trailing() > 0.0 && item.trailing() >= width) {
+                    (content_break, has_opened) = (last_break, false);
+                }
                 // An out-of-flow box leaves the break before it where it is.
                 if !matches!(item, Item::Oof(..) | Item::OofBlock(..)) {
-                    prev_break_after = item.break_after(wrap) && !closes;
+                    // A soft hyphen without room for its hyphen is only used when nothing else is.
+                    let lacks_room = last_break.is_some()
+                        && item.is_conditional_hyphen()
+                        && used + item.hyphen_width(first_indent + used, parts_pool) > band_width - first_indent + FIT_SLACK;
+                    prev_break_after = item.break_after(wrap) && !closes && !lacks_room;
                     prev_is_cut = item.is_cut();
                     let blank = item.trailing() > 0.0 && item.trailing() >= width;
                     after_box = matches!(item, Item::Atomic(_)) || (after_box && blank);
@@ -4130,17 +4349,42 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
         plan.ascent = ascent;
         plan.descent = descent;
         plan.own_extents = (ascent, descent);
+        let mut line_end = block + plan.height.max(FIT_SLACK);
         if track_ruby {
-            let space_before = if count == 0 { annotation_space } else { previous_gap };
-            let (over, under, gap) = ruby_line_extents(fonts, &items[plan.start..plan.end], parts_pool, style, ascent, descent, space_before);
+            alignment.place(ascent, descent);
+            let space_before = if count == 0 {
+                annotation_space
+            } else if previous_gap < 0.0 {
+                (previous_gap + block - previous_end).min(0.0)
+            } else {
+                previous_gap
+            };
+            let (over, under, gap) = ruby_line_extents(fonts, &items[plan.start..plan.end], parts_pool, alignment, style, (ascent, descent), space_before);
             plan.ascent = over;
             plan.descent = under;
             plan.height = (over + under).max(plan_height);
             plan.bottom_gap = gap;
-            previous_gap = gap;
+            // The next line starts here and makes room for the annotations with its own ascent.
+            let below = if holds_annotations { 0.0 } else { (-gap).max(0.0) };
+            line_end = block + (over + under - below).max(plan_height).max(FIT_SLACK);
+            if visible {
+                previous_gap = if holds_annotations { gap.max(0.0) } else { gap };
+                previous_end = line_end;
+                held_below = if holds_annotations { (-gap).max(0.0) } else { 0.0 };
+            }
+        }
+        if visible && count == 0 && trim_start {
+            let trim = crate::fc::text_box::line_trim(
+                fonts, strut_style, plan.ascent, plan.descent, true, true,
+            );
+            plan.block -= trim;
+            line_end -= trim;
+            if track_ruby && visible { previous_end -= trim; }
+            // Floats at the start of the line come before the first item of its plan.
+            raise_floats(&items[..plan.end], floats, trim);
         }
         plans.push(plan);
-        if visible { count += 1; block += plan.height.max(FIT_SLACK); }
+        if visible { count += 1; block = line_end; }
         if forced && index > 0 {
             if let Some((from, to)) = waiting.take() {
                 place_floats(&items[from..to], floats, frame, exclusions, block);
@@ -4151,41 +4395,55 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
     if let Some((from, to)) = waiting {
         place_floats(&items[from..to], floats, frame, exclusions, block);
     }
-    block
+    if block > previous_end { block } else { block - held_below }
 }
-/// Grow a line so its ruby annotations fit, and report the empty space below it. `ascent` and
-/// `descent` are those of the line without the annotations.
-fn ruby_line_extents(fonts: &wave_text::fonts::FontRegistry, items: &[Item], parts_pool: &[Part], style: &BoxStyle, ascent: f32, descent: f32, space_before: f32) -> (f32, f32, f32) {
-    let mut lowest = 0.0f32;
+/// Where the content of a block ends. The annotations after the last line may reach into the
+/// padding there.
+fn lines_end(plans: &[Plan], padding: f32) -> f32 {
+    let mut shown = plans.iter().rev().filter(|plan| plan.visible && !plan.hidden);
+    let Some(last) = shown.next() else { return 0.0 };
+    let in_padding = (-last.bottom_gap).clamp(0.0, padding.max(0.0));
+    shown.map(|plan| plan.block + plan.height).fold(last.block + last.height - in_padding, f32::max)
+}
+/// Grow a line so its ruby annotations fit, and report the empty space at its end, or how far its
+/// annotations reach past that end as a negative number. `ascent` and `descent` are those of the
+/// line without annotations. A negative `space_before` belongs to annotations of the line before.
+fn ruby_line_extents(fonts: &wave_text::fonts::FontRegistry, items: &[Item], parts_pool: &[Part], alignment: &Alignment, style: &BoxStyle, (ascent, descent): (f32, f32), space_before: f32) -> (f32, f32, f32) {
     let levels = ruby_levels(items, (ascent, descent));
+    let filled = if levels.has_ruby() { levels.filled() } else { (0.0, 0.0) };
+    let (mut highest, mut lowest) = (filled.0.max(0.0), filled.1.max(0.0));
     for item in items {
         match item {
             Item::Atomic(atom) => {
-                if atom.ruby.is_none() { lowest = lowest.max(atom.over_under(style.writing_mode).1); }
+                if atom.ruby.is_none() {
+                    let shift = alignment.resolve(atom.shift(style.writing_mode));
+                    let (over, under) = atom.filled(style.writing_mode);
+                    (highest, lowest) = (highest.max(over - shift), lowest.max(under + shift));
+                }
             }
             Item::Text(text) => {
                 for part in text.parts(parts_pool) {
                     if part.bidi_only || part.is_blank() { continue; }
                     if let Some(id) = FontId::from_index(part.run.font_id) {
-                        let (_, run_descent) = crate::fc::ruby::em_box(fonts, id, part.run.font_size_px, style.uses_central_baseline());
-                        lowest = lowest.max(run_descent);
+                        let (over, under) = crate::fc::ruby::em_box(fonts, id, part.run.font_size_px, style.uses_central_baseline());
+                        (highest, lowest) = (highest.max(over), lowest.max(under));
                     }
                 }
             }
             _ => {}
         }
     }
-    if !levels.has_ruby() {
-        return (ascent, descent, (descent - lowest).max(0.0));
-    }
-    let (over, under) = levels.reach();
-    lowest = lowest.max(levels.lowest());
-    // Only a horizontal line may put an annotation into the space above it.
-    let space_before = if style.writing_mode.is_vertical() { 0.0 } else { space_before };
-    let grow_top = (over - ascent - space_before).max(0.0);
-    let grow_bottom = (under - descent).max(0.0);
-    let gap = if grow_bottom > 0.0 { 0.0 } else { (descent - lowest).max(0.0) };
-    (ascent + grow_top, descent + grow_bottom, gap)
+    let starts_over = style.writing_mode.block_start_is_over();
+    let from_start = |(over, under): (f32, f32)| if starts_over { (over, under) } else { (under, over) };
+    let reach = if levels.has_ruby() { levels.reach() } else { (f32::NEG_INFINITY, f32::NEG_INFINITY) };
+    let (own, reach, filled) = (from_start((ascent, descent)), from_start(reach), from_start((highest, lowest)));
+    let pushed = -space_before - (own.0 - filled.0).max(0.0);
+    let grow_start = if space_before < 0.0 { pushed.max(reach.0 - own.0 - space_before) } else { reach.0 - own.0 - space_before };
+    let grow_start = grow_start.max(0.0);
+    let grow_end = (reach.1 - own.1).max(0.0);
+    let gap = if grow_end > 0.0 { -grow_end } else { (own.1 - filled.1).max(0.0) };
+    let (over, under) = from_start((own.0 + grow_start, own.1 + grow_end));
+    (over, under, gap)
 }
 fn align_annotations(ctx: &mut LayoutCtx<'_>, items: &[Item], mode: WritingMode, line: (f32, f32)) {
     let levels = ruby_levels(items, line);
@@ -4207,6 +4465,13 @@ fn place_floats(items: &[Item], floats: &mut [LineFloat], frame: FloatFrame, exc
         let Item::Float(index) = item else { continue };
         let Some(float) = floats.get_mut(*index as usize).filter(|float| !float.is_placed()) else { continue };
         float.place(frame, exclusions, block);
+    }
+}
+/// Draw the floats among `items` higher, with their line.
+fn raise_floats(items: &[Item], floats: &mut [LineFloat], amount: f32) {
+    for item in items {
+        let Item::Float(index) = item else { continue };
+        if let Some(float) = floats.get_mut(*index as usize) { float.raise(amount); }
     }
 }
 /// Take the floats among `items` off a line that broke before them, last one first. Returns
@@ -4250,9 +4515,9 @@ fn clear_after_forced_break(items: &[Item], index: usize, exclusions: &Exclusion
     if cleared > block { cleared } else { block }
 }
 /// Hide the lines after `limit`, and report whether there were any.
-fn clamp(plans: &mut Vec<Plan>, limit: Option<u32>) -> bool {
+fn clamp(plans: &mut Vec<Plan>, limit: Option<std::num::NonZeroU32>) -> bool {
     let Some(limit) = limit else { return false };
-    let limit = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
+    let limit = usize::try_from(limit.get()).unwrap_or(usize::MAX);
     if plans.iter().filter(|p| p.visible).count() <= limit { return false; }
     let end = plans.iter().enumerate().filter(|(_, p)| p.visible).nth(limit - 1).map_or(plans.len(), |(i, _)| i + 1);
     // The lines after the limit still lay out, so inner boxes keep their full box; only the
@@ -4437,7 +4702,12 @@ fn emit_line_items(
     let line_block_baseline = block_baseline(style.writing_mode, line_ascent, line_descent);
     s.line_items.clear();
     let trims = style.white_space.collapses_spaces();
-    build_visuals(&s.items, &s.parts_pool, plan, (line_align(style, plan), style.text_align_last == Some(TextAlign::Justify)), trims, &mut s.extras, &mut s.visuals);
+    s.gaps.clear();
+    if justify::is_justified(style, plan) { justify::find_gaps(s, plan); }
+    // The ruby columns took their part of the space when they were laid out.
+    let gap_count = s.gaps.iter().filter(|gap| gap.is_in_text()).count();
+    let share = if gap_count > 0 { justify::free_space(style, plan) / gap_count as f32 } else { 0.0 };
+    build_visuals(&s.items, &s.parts_pool, plan, (&s.gaps, share), trims, &mut s.visuals);
     let available = (plan.band.1 - plan.band.0 - plan.indent).max(0.0);
     let ellipsis_needed = (plan.truncated
         || (style.text_overflow_ellipsis() && plan.used - plan.trailing > available + FIT_SLACK))
@@ -4549,7 +4819,7 @@ fn emit_line_items(
     record_relative_fragments(s, ctx.boxes, &ctx.text.fonts, block, line_ascent, line_descent, container, style);
     apply_line_span_decorations(s, plan, block, line_ascent, line_descent, container, style, tail_ellipsis);
     if has_atomic_or_oof {
-        collect_line_oofs(s, plan, origin, block, line_height, edges, container, style.writing_mode, style.direction, trims);
+        collect_line_oofs(s, ctx.boxes, plan, origin, block, line_height, edges, container, style.writing_mode, style.direction, (trims, share));
     }
     if retain_lines { ctx.fragments.push_line_items(&s.line_items) } else { (0, 0) }
 }
@@ -4842,7 +5112,7 @@ fn push_span_up(spans: &mut [ActiveSpan], index: usize, span: &ActiveSpan, range
     if span.counts_up {
         parent.top = parent.top.min(range.0);
         parent.bottom = parent.bottom.max(range.1);
-    } else if span.node.is_some() {
+    } else if span.node.is_some() || span.has_margin {
         parent.union_ok = false;
     }
 }
@@ -4869,7 +5139,7 @@ fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, li
         match s.items.get(plan.start + index).copied() {
             Some(Item::Edge(edge)) if edge.start => {
                 absorb_span_extents(&mut s.active_spans, x0, x1);
-                let mut span = ActiveSpan { node: edge.node_id, generated_by: edge.generated_by, min_x: x0, max_x: x1, opacity: edge.opacity, offset_x: edge.offset_x, offset_y: edge.offset_y, ascent: edge.ascent, descent: edge.descent, base: edge.base, shift: s.alignment.resolve(edge.base), cut_start: edge.cut_start, clone: edge.clone, clone_start: edge.width, clone_end: edge.other_width, carried_start: 0.0, carried_end: 0.0, carried: false, before: 0.0, plain: edge.plain, counts_up: edge.counts_up, union_ok: true, top: 0.0, bottom: 0.0 };
+                let mut span = ActiveSpan { node: edge.node_id, generated_by: edge.generated_by, min_x: x0, max_x: x1, opacity: edge.opacity, offset_x: edge.offset_x, offset_y: edge.offset_y, ascent: edge.ascent, descent: edge.descent, base: edge.base, shift: s.alignment.resolve(edge.base), cut_start: edge.cut_start, clone: edge.clone, clone_start: edge.width, clone_end: edge.other_width, carried_start: 0.0, carried_end: 0.0, carried: false, before: 0.0, plain: edge.plain, counts_up: edge.counts_up, has_margin: edge.has_margin, union_ok: true, top: 0.0, bottom: 0.0 };
                 (span.top, span.bottom) = span_own_range(&span, block, line_ascent, line_descent, mode);
                 s.active_spans.push(span);
             }
@@ -4966,7 +5236,7 @@ fn emit_text_visual(
     let src = shown.map_or(src, |part| src.get(part.first..part.first + part.count).unwrap_or(src));
     let needs_mut = part.tab.is_some()
         || (entry.trim_trailing && part.trailing_len > 0)
-        || (entry.extra > 0.0 && part.trailing_len > 0)
+        || entry.extra > 0.0
         || shift != 0.0
         || part.offset_y != 0.0;
     let (glyph_start, glyph_len) = if !needs_mut {
@@ -4976,7 +5246,10 @@ fn emit_text_visual(
         s.glyph_tmp.extend_from_slice(src);
         if part.tab.is_some() { set_tab_advance(&mut s.glyph_tmp, entry.width, part.run.is_vertical); }
         if entry.trim_trailing && part.trailing_len > 0 { trim_glyphs(&mut s.glyph_tmp, part.trailing_start, part.trailing_len, part.run.is_vertical); }
-        if entry.extra > 0.0 && part.trailing_len > 0 { justify_glyphs(&mut s.glyph_tmp, part.trailing_start, part.trailing_len, entry.extra, part.run.is_vertical); }
+        if entry.extra > 0.0 {
+            let gaps = justify::range_of(&s.gaps, (item, Some(part_idx)));
+            justify::widen(&mut s.glyph_tmp, &s.gaps[gaps], &part.run, entry.extra);
+        }
         if part.offset_y != 0.0 {
             if part.run.is_vertical {
                 // Glyphs are turned a quarter clockwise, so their y axis points to the left.
@@ -5098,6 +5371,14 @@ impl Atomic {
             (self.block + self.margin_after - self.baseline, self.margin_before + self.baseline)
         }
     }
+    /// The part of the line that no annotation may use. It is as tall as the padding box, but it
+    /// starts where the margin box does, so an annotation of the next line may use the rest.
+    fn filled(&self, mode: WritingMode) -> (f32, f32) {
+        let border = if mode.is_vertical() { self.border.left + self.border.right } else { self.border.top + self.border.bottom };
+        let free = border + self.margin_before + self.margin_after;
+        let (over, under) = self.over_under(mode);
+        if mode.block_start_is_over() { (over, under - free) } else { (over - free, under) }
+    }
     // The line cursor moves from the physical left or top in every direction and writing mode, so
     // the margin it meets first depends on neither the box's bidi level nor its own direction.
     #[inline]
@@ -5132,7 +5413,7 @@ fn resolved_oof_level(before: Option<u8>, after: Option<u8>, base: u8) -> u8 {
     }
 }
 #[allow(clippy::too_many_arguments)]
-fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32, line_height: f32, edges: Edges, container: PhysicalSize, mode: WritingMode, dir: Direction, trims: bool) {
+fn collect_line_oofs(s: &mut InlineScratch, boxes: &BoxTree, plan: Plan, origin: f32, block: f32, line_height: f32, edges: Edges, container: PhysicalSize, mode: WritingMode, dir: Direction, (trims, share): (bool, f32)) {
     let count = plan.end.saturating_sub(plan.start);
     let has_oof = (plan.start..plan.end)
         .any(|i| matches!(s.items.get(i), Some(Item::Oof(..) | Item::OofBlock(..))));
@@ -5140,6 +5421,7 @@ fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32,
     let InlineScratch {
         items,
         parts_pool,
+        gaps,
         oofs,
         oof_levels,
         oof_widths,
@@ -5157,10 +5439,6 @@ fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32,
     oof_phys.reserve(count);
     oof_before.clear();
     oof_before.reserve(count);
-    // The space at the end of a line has no width, so a box behind it is where the text ends.
-    let last = (plan.start..plan.end).rev().find(|&i| {
-        !matches!(items[i], Item::Edge(_) | Item::Oof(..) | Item::OofBlock(..)) && !items[i].is_bidi_marker(parts_pool)
-    });
     let mut used = plan.indent;
     let mut before = None;
     for i in plan.start..plan.end {
@@ -5171,8 +5449,12 @@ fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32,
                 oof_before.push(before);
             }
             Some(item) => {
-                let hidden = if trims && last == Some(i) { item.trailing() } else { 0.0 };
-                let width = (item.width(used, parts_pool) - hidden).max(0.0);
+                // The space at the end of a line has no width, so a box behind it is where the text
+                // ends. Every other space is as wide as justification makes it.
+                let ends_line = trims && trailing_only_items(items, parts_pool, i + 1, plan.end);
+                let hidden = if ends_line { item.trailing() } else { 0.0 };
+                let extra = if share > 0.0 { share * justify::count_in_text(gaps, i) as f32 } else { 0.0 };
+                let width = (item.width(used, parts_pool) - hidden).max(0.0) + extra;
                 used += width;
                 oof_levels.push(line_item_level(&item, parts_pool, false).unwrap_or(base));
                 oof_widths.push(width);
@@ -5248,6 +5530,7 @@ fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32,
                 let rtl = oof_levels[vi] % 2 == 1;
                 pos.x_end = !mode.is_vertical() && rtl;
                 pos.y_end = mode.is_vertical() && rtl;
+                if let Some(own) = boxes.style(id) { crate::fc::replaced_oof::align_static(&mut pos, own, mode); }
                 let (dx, dy) = if mode.is_vertical() { (offset_y, offset_x) } else { (offset_x, offset_y) };
                 pos.x += dx;
                 pos.y += dy;
@@ -5261,6 +5544,7 @@ fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32,
                     mode,
                     dir,
                 );
+                if let Some(own) = boxes.style(id) { crate::fc::replaced_oof::align_static(&mut pos, own, mode); }
                 let (dx, dy) = if mode.is_vertical() { (offset_y, offset_x) } else { (offset_x, offset_y) };
                 pos.x += dx;
                 pos.y += dy;
@@ -5285,17 +5569,10 @@ fn trim_glyphs(glyphs: &mut [ShapedGlyph], start: u16, len: u16, vertical: bool)
     let e = s.saturating_add(len as usize).min(glyphs.len());
     for glyph in &mut glyphs[s..e] { if vertical { glyph.y_advance = 0.0; } else { glyph.x_advance = 0.0; } }
 }
-fn justify_glyphs(glyphs: &mut [ShapedGlyph], start: u16, len: u16, extra: f32, vertical: bool) {
-    if len == 0 { return; }
-    let each = extra / len as f32;
-    let s = (start as usize).min(glyphs.len());
-    let e = s.saturating_add(len as usize).min(glyphs.len());
-    for glyph in &mut glyphs[s..e] { if vertical { glyph.y_advance += each; } else { glyph.x_advance += each; } }
-}
 fn trailing_only_items(items: &[Item], pool: &[Part], mut index: usize, end: usize) -> bool {
     while index < end {
         match items.get(index) {
-            Some(Item::Edge(_) | Item::Oof(..) | Item::OofBlock(..)) => {}
+            Some(Item::Edge(_) | Item::Oof(..) | Item::OofBlock(..) | Item::PendingFloat(..) | Item::Float(_)) => {}
             Some(item) if item.is_bidi_marker(pool) || item.is_break_chance() => {}
             Some(item) if item.keeps_trailing(item.width(0.0, pool)) => {}
             _ => return false,
@@ -5305,26 +5582,9 @@ fn trailing_only_items(items: &[Item], pool: &[Part], mut index: usize, end: usi
     true
 }
 /// `trims`: spaces at the end of the line lose their width. Preserved ones keep it and hang.
-/// Whether the item ends in spaces that grow when the line is justified.
-fn is_justified_gap(items: &[Item], pool: &[Part], plan: Plan, i: usize) -> bool {
-    let gap = matches!(items.get(i), Some(Item::Text(text)) if text.trailing_width > 0.0 && text.break_after && text.parts(pool).iter().any(|part| part.trailing_len > 0));
-    gap && (i + 1 < plan.end || plan.trailing <= 0.0)
-}
-fn build_visuals(items: &[Item], pool: &[Part], plan: Plan, (align, justifies_last): (TextAlign, bool), trims: bool, extras: &mut Vec<f32>, out: &mut Vec<VisualItem>) {
+/// Each of the gaps in the text takes `share` when the line is justified.
+fn build_visuals(items: &[Item], pool: &[Part], plan: Plan, (gaps, share): (&[justify::Gap], f32), trims: bool, out: &mut Vec<VisualItem>) {
     out.clear();
-    let span = plan.end.saturating_sub(plan.start);
-    let do_justify = align == TextAlign::Justify && (plan.wrapped || justifies_last);
-    if do_justify {
-        extras.clear();
-        extras.resize(span, 0.0);
-        let gaps = (plan.start..plan.end).filter(|&i| is_justified_gap(items, pool, plan, i)).count();
-        if gaps > 0 {
-            let share = (plan.band.1 - plan.band.0 - plan.indent - (plan.used - plan.trailing).max(0.0)).max(0.0) / gaps as f32;
-            for i in plan.start..plan.end {
-                if is_justified_gap(items, pool, plan, i) { extras[i - plan.start] = share; }
-            }
-        }
-    }
     let mut logical = plan.indent;
     for i in plan.start..plan.end {
         match items.get(i) {
@@ -5334,10 +5594,11 @@ fn build_visuals(items: &[Item], pool: &[Part], plan: Plan, (align, justifies_la
                 if part.soft_hyphen && !(i + 1 == plan.end && (plan.end < items.len() || plan.wrapped)) { continue; }
                 let trim_trailing = trims && trailing_only_items(items, pool, i + 1, plan.end) && plan.trailing > 0.0 && part.trailing_width > 0.0;
                 let trimmed = if trim_trailing { part.trailing_width } else { 0.0 };
-                let extra = if !do_justify || part.trailing_len == 0 || trim_trailing { 0.0 } else { extras[i - plan.start] };
+                let extra = if share > 0.0 { justify::range_of(gaps, (i, Some(part_index))).len() as f32 * share } else { 0.0 };
                 let width = (part.width(logical) - trimmed).max(0.0) + extra;
                 out.push(VisualItem { level: part.level, width, extra, trim_trailing, item: Visual::Text(i, part_index) });
-                logical += width;
+                // A tab ends where it would without the space that justifies the line.
+                logical += width - extra;
                 }
             }
             Some(Item::Edge(edge)) => { out.push(VisualItem { level: edge.level, width: edge.width, extra: 0.0, trim_trailing: false, item: Visual::Edge(i) }); logical += edge.width; }
@@ -5378,20 +5639,6 @@ pub(crate) fn control_text_size(text: &mut wave_text::TextContext, style: &BoxSt
 
 const COLOR_SWATCH_INSET: f32 = 4.0;
 
-/// Ascent and descent of the line in a file input. Its label shares the baseline of the button,
-/// which uses the system font at the size of the input, inside a 3px frame.
-pub(crate) fn file_line_metrics(fonts: Option<&wave_text::fonts::FontRegistry>, style: &BoxStyle) -> (f32, f32) {
-    const FRAME: f32 = 3.0;
-    let size = style.font_size.max(0.0);
-    let gap = (0.033 * size).round();
-    let gap_above = (gap * 0.5).floor();
-    let button_ascent = FRAME + (0.905 * size).round() + gap_above;
-    let button_descent = FRAME + (0.212 * size).round() + gap - gap_above;
-    let (_, ascent, height) = text_field_metrics(fonts, style);
-    let lead = style.line_height.map_or(0.0, |line| (line - height) * 0.5);
-    ((ascent + lead).max(button_ascent), (height - ascent + lead).max(button_descent))
-}
-
 fn is_button_input(doc: &wave_dom::Document, node_id: NodeId) -> bool {
     let Some(el) = doc.element(node_id) else {
         return false;
@@ -5404,6 +5651,14 @@ fn is_button_input(doc: &wave_dom::Document, node_id: NodeId) -> bool {
         .unwrap_or("")
         .to_ascii_lowercase();
     matches!(kind.as_str(), "button" | "submit" | "reset")
+}
+
+fn is_image_button(ctx: &LayoutCtx<'_>, id: BoxId) -> bool {
+    let node = ctx.boxes.get(id).and_then(|node| node.node_id);
+    ctx.doc
+        .zip(node)
+        .and_then(|(doc, node)| doc.element(node))
+        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "input")
 }
 
 /// A checkbox, radio button or range input sits on its border box. Without its native look it sits
@@ -5432,6 +5687,9 @@ pub(crate) fn control_baseline(
 ) -> Option<f32> {
     let el = ctx.doc?.element(ctx.boxes.get(id)?.node_id?)?;
     if el.ns.is_html() && &*el.local_name == "textarea" && !style.writing_mode.is_vertical() {
+        if style.hides_baselines() {
+            return None;
+        }
         let (_, ascent, normal) = text_field_metrics(Some(&ctx.text.fonts), style);
         let lead = (style.line_height.unwrap_or(normal) - normal) * 0.5;
         return Some(content_top + lead + ascent);
@@ -5456,10 +5714,18 @@ fn text_input_baseline(
     let native = has_native_look(doc, node_id);
     if &*el.local_name == "select" {
         let is_list = crate::box_builder::listbox_rows(doc, node_id, el).is_some();
-        // A select with its native look ignores the line height.
-        let line = if native { None } else { style.line_height };
-        return (!is_list)
-            .then(|| control_line_baseline(Some(&ctx.text.fonts), style, content_top, content_height, line));
+        if is_list || style.hides_baselines() {
+            return None;
+        }
+        // The native look ignores the line height and leaves one pixel over and under the line.
+        let (ascent, descent) = style_font_box(&ctx.text.fonts, style);
+        let line = if native {
+            ascent + descent + 2.0
+        } else {
+            style.line_height.unwrap_or(ascent + descent)
+        };
+        let lead = ((content_height - line) * 0.5).max(0.0);
+        return Some(content_top + lead + ((line + ascent - descent) * 0.5).floor());
     }
     if &*el.local_name != "input" {
         return None;
@@ -5474,36 +5740,38 @@ fn text_input_baseline(
     if matches!(kind.as_str(), "checkbox" | "radio" | "range") {
         return native.then_some(content_top + content_height);
     }
+    // An image button that shows text is no replaced box. Others sit on their margin box.
+    if kind == "image" {
+        return None;
+    }
+    if style.hides_baselines() {
+        return is_button_input(doc, node_id).then_some(content_top + content_height);
+    }
     if kind == "color" {
         // The baseline is the bottom of the swatch, or its middle when it is small.
         let bottom = content_height - COLOR_SWATCH_INSET;
         return Some(content_top + bottom.max(content_height * 0.5 + 2.0));
     }
     if kind == "file" {
-        return Some(content_top + file_line_metrics(Some(&ctx.text.fonts), style).0);
-    }
-    if kind == "image" {
-        let (_, ascent, _, normal) = text_field_box(Some(&ctx.text.fonts), style);
-        return Some(content_top + ((content_height - normal) * 0.5).max(0.0) + ascent);
+        let line = crate::fc::file_input::file_line(doc, node_id, Some(&ctx.text.fonts), style);
+        return Some(content_top + line.above);
     }
     if native && is_button_input(doc, node_id) {
-        return Some(control_line_baseline(Some(&ctx.text.fonts), style, content_top, content_height, None));
+        return Some(control_line_baseline(Some(&ctx.text.fonts), style, content_top, content_height));
     }
     let (_, ascent, descent, _) = text_field_box(Some(&ctx.text.fonts), style);
     Some(content_top + (content_height + ascent - descent) * 0.5)
 }
 
-/// Baseline of a control's one line of text, from its border box top. A control without a line
-/// height keeps its font's line height, and a line taller than the box starts at the top.
+/// Baseline of a control's one line of text, from its border box top. The line has its font's line
+/// height, and starts at the top when it is taller than the box.
 fn control_line_baseline(
     fonts: Option<&wave_text::fonts::FontRegistry>,
     style: &BoxStyle,
     content_top: f32,
     content_height: f32,
-    line_height: Option<f32>,
 ) -> f32 {
-    let (_, ascent, descent, normal) = text_field_box(fonts, style);
-    let line = line_height.unwrap_or(normal);
+    let (_, ascent, descent, line) = text_field_box(fonts, style);
     let lead = ((content_height - line) * 0.5).max(0.0);
     content_top + lead + (line + ascent - descent) * 0.5
 }
@@ -5516,7 +5784,8 @@ pub(crate) fn text_field_metrics(
     (average, ascent, height)
 }
 
-fn text_field_box(
+/// Average advance, ascent, descent and normal line height of the font of a control.
+pub(crate) fn text_field_box(
     fonts: Option<&wave_text::fonts::FontRegistry>,
     style: &BoxStyle,
 ) -> (f32, f32, f32, f32) {
@@ -5537,7 +5806,7 @@ fn text_field_box(
     (average, ascent, descent, height)
 }
 
-fn resolve_style_font(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle, ch: Option<char>) -> Option<ResolvedFont> {
+pub(crate) fn resolve_style_font(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle, ch: Option<char>) -> Option<ResolvedFont> {
     let mut buf = [0u8; 4];
     let text: &str = match ch {
         Some(c) => &*c.encode_utf8(&mut buf),
@@ -5637,6 +5906,7 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
     if quirks && plan.start == plan.end { return (0.0, 0.0); }
     let central = strut_style.uses_central_baseline();
     let (base_ascent, base_descent, base_line_height) = if quirks { (0.0, 0.0, 0.0) } else { style_metrics(fonts, strut_style) };
+    let has_line_height = strut_style.line_height.is_some();
     let (base_ascent, base_descent) = if central {
         central_split(base_ascent, base_descent)
     } else {
@@ -5661,21 +5931,24 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
                 if quirks && !text.visible && !interior_ws { continue; }
                 for part in text.parts(pool) {
                     if part.bidi_only { continue; }
-                    if !quirks && part.base == BaselineShift::default() && part.line_height <= base_line_height + FIT_SLACK { continue; }
-                    if central {
-                        let (over, under) = central_split(part.ascent, part.descent);
-                        alignment.add(part.base, over, under);
+                    let (over, under) = if central {
+                        central_split(part.ascent, part.descent)
                     } else {
-                        alignment.add(part.base, part.ascent, part.descent);
-                    }
+                        (part.ascent, part.descent)
+                    };
+                    // A set line height covers every font. A normal one grows for each edge.
+                    let fits = part.line_height <= base_line_height + FIT_SLACK
+                        && (has_line_height
+                            || (over <= base_ascent + FIT_SLACK && under <= base_descent + FIT_SLACK));
+                    if !quirks && part.base == BaselineShift::default() && fits { continue; }
+                    alignment.add(part.base, over, under);
                 }
             }
             Item::Atomic(atom) => {
                 let (over, under) = atom.ruby.map_or_else(|| atom.over_under(style.writing_mode), |ruby| ruby.line);
                 alignment.add(atom.shift(style.writing_mode), over, under);
             }
-            // In standards mode an inline box has a strut, even when only its children have text.
-            Item::Edge(edge) if edge.start && !quirks => alignment.add(edge.base, edge.extents.over, edge.extents.under),
+            Item::Edge(edge) if edge.has_strut(quirks) => alignment.add(edge.base, edge.extents.over, edge.extents.under),
             _ => {}
         }
     }
@@ -5692,16 +5965,19 @@ fn line_align(style: &BoxStyle, plan: Plan) -> TextAlign {
     if matches!(style.display, DisplayMode::RubyBaseContainer | DisplayMode::RubyText) { return TextAlign::Start; }
     style.text_align_last.filter(|_| !plan.wrapped).unwrap_or(style.text_align)
 }
-fn align(style: &BoxStyle, plan: Plan) -> f32 {
-    // Kept spaces hang where a line wraps, and on a whole line when the trailing spaces of the
-    // first box overflow it and another box carries them on.
+/// Kept spaces hang where a line wraps, and on a whole line when the trailing spaces of the
+/// first box overflow it and another box carries them on.
+fn hanging_space(style: &BoxStyle, plan: Plan) -> f32 {
     let width = plan.band.1 - plan.band.0 - plan.indent;
     let hangs = plan.wrapped
         || (plan.tail_split
             && plan.used - plan.trailing <= width + FIT_SLACK
             && plan.tail_first_end > width + FIT_SLACK);
-    let trailing = if style.white_space == WhiteSpaceMode::PreWrap && !hangs { 0.0 } else { plan.trailing };
-    let used = ceil_to_layout_unit(plan.used - trailing).max(0.0);
+    if style.white_space == WhiteSpaceMode::PreWrap && !hangs { 0.0 } else { plan.trailing }
+}
+fn align(style: &BoxStyle, plan: Plan) -> f32 {
+    let width = plan.band.1 - plan.band.0 - plan.indent;
+    let used = ceil_to_layout_unit(plan.used - hanging_space(style, plan)).max(0.0);
     let free = (width - used).max(0.0);
     let rtl = plan.base_rtl;
     let vertical = style.writing_mode.is_vertical();
@@ -5782,21 +6058,38 @@ fn root_inline_plan(style: &BoxStyle, available: f32, basis: f32, pb: f32, cb_di
     let vertical = style.writing_mode.is_vertical();
     let (value, min, max) = if vertical { (style.height, style.min_height, style.max_height) } else { (style.width, style.min_width, style.max_width) };
     let resolve = |value: LengthPctAuto| value.resolve(Some(basis)).filter(|v| v.is_finite()).map(|v| if style.box_sizing == BoxSizing::BorderBox { (v - pb).max(0.0) } else { v.max(0.0) });
-    let min = resolve(min).unwrap_or(0.0);
-    let max = resolve(max).unwrap_or(f32::INFINITY).max(min);
+    let auto_limit = |value: LengthPctAuto, auto_content: f32| {
+        resolve(value).or_else(|| value.is_auto_basis_calc().then(|| value.calc_size_auto(auto_content, pb, style.box_sizing, Some(basis))))
+    };
+    let min = auto_limit(min, 0.0).unwrap_or(0.0);
+    let max = auto_limit(max, f32::INFINITY).unwrap_or(f32::INFINITY).max(min);
     let raw = style.margin.map(|v| v.resolve(Some(basis)).filter(|v| v.is_finite()));
     let (first_raw, second_raw) = if vertical { (raw[0], raw[2]) } else { (raw[3], raw[1]) };
     let available_content = (available - first_raw.unwrap_or(0.0) - second_raw.unwrap_or(0.0) - pb).max(0.0);
+    let stretch = available
+        .is_finite()
+        .then(|| value.stretch_size(available_content, Some(basis)))
+        .flatten();
     let content = match resolve(value) {
         Some(w) => w.max(min).min(max),
-        None => match (value, intrinsic) {
-            (LengthPctAuto::MinContent, Some(sizes)) => sizes.min_content.max(min).min(max),
-            (LengthPctAuto::MaxContent, Some(sizes)) => sizes.max_content.max(min).min(max),
-            (LengthPctAuto::FitContent, Some(sizes)) => sizes.max_content.min(available_content).max(sizes.min_content).max(min).min(max),
-            (LengthPctAuto::CalcSize { .. }, Some(sizes)) => value.calc_size_basis(sizes.min_content, sizes.max_content, available_content, Some(basis)).unwrap_or(available_content).max(min).min(max),
-            (_, Some(sizes)) if shrink => sizes.max_content.min(available_content).max(sizes.min_content).max(min).min(max),
-            _ => available_content.max(min).min(max),
-        },
+        None => {
+            let raw = if let Some(size) = stretch {
+                size
+            } else if value.is_auto_basis_calc() {
+                let auto = if shrink { intrinsic.map_or(available_content, |sizes| sizes.max_content.min(available_content).max(sizes.min_content)) } else { available_content };
+                value.calc_size_auto(auto, pb, style.box_sizing, Some(basis))
+            } else {
+                match (value, intrinsic) {
+                    (LengthPctAuto::MinContent, Some(sizes)) => sizes.min_content,
+                    (LengthPctAuto::MaxContent, Some(sizes)) => sizes.max_content,
+                    (LengthPctAuto::FitContent, Some(sizes)) => sizes.max_content.min(available_content).max(sizes.min_content),
+                    (LengthPctAuto::CalcSize { .. }, Some(sizes)) => value.calc_size_basis(sizes.min_content, sizes.max_content, available_content, Some(basis)).unwrap_or(available_content),
+                    (_, Some(sizes)) if shrink => sizes.max_content.min(available_content).max(sizes.min_content),
+                    _ => available_content,
+                }
+            };
+            raw.max(min).min(max)
+        }
     };
     let (first, second) = root_margins(style, available, basis, content, pb, cb_direction);
     (content, first, second)
@@ -5869,7 +6162,7 @@ fn inline_edge(node_id: Option<NodeId>, s: &BoxStyle, basis: f32, start: bool, o
     let pb_under = block_baseline(s.writing_mode, p.block_end + b.block_end, p.block_start + b.block_start);
     over += pb_over;
     under += pb_under;
-    Edge { node_id, is_ruby: false, generated_by: None, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, border: if start { b.inline_start } else { b.inline_end }, clone: s.clones_decoration(), other_width, extents: BoxExtents::default(), base: BaselineShift::default(), ascent: over, descent: under, cut_start: false, cut_end: false, plain: false, counts_up: false }
+    Edge { node_id, is_ruby: false, generated_by: None, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, border: if start { b.inline_start } else { b.inline_end }, clone: s.clones_decoration(), other_width, extents: BoxExtents::default(), base: BaselineShift::default(), ascent: over, descent: under, cut_start: false, cut_end: false, plain: false, counts_up: false, has_margin: s.has_margin() }
 }
 
 fn phys_extent(padding: PhysicalEdges, border: PhysicalEdges, mode: WritingMode, direction: Direction) -> LogicalEdges {
@@ -5955,7 +6248,7 @@ mod tests {
         assert!(output.len() >= 3); assert!((output[0].rect.width - 40.0).abs() < 1e-3); assert!((output[1].rect.width - 40.0).abs() < 1e-3); assert!((output[2].rect.width - 60.0).abs() < 1e-3);
     }
     #[test] fn line_clamp_truncates_four_lines_to_two() {
-        let mut tree = BoxTree::new(); let ws = WhiteSpaceMode::PreLine; let root = root(&mut tree, BoxStyle { font_size: 10.0, line_height: Some(12.0), line_clamp: Some(2), white_space: ws, ..BoxStyle::default() });
+        let mut tree = BoxTree::new(); let ws = WhiteSpaceMode::PreLine; let root = root(&mut tree, BoxStyle { font_size: 10.0, line_height: Some(12.0), line_clamp: std::num::NonZeroU32::new(2), white_space: ws, ..BoxStyle::default() });
         text(&mut tree, root, "one\ntwo\nthree\nfour", BoxStyle { font_size: 10.0, white_space: ws, ..BoxStyle::default() });
         let (frags, id) = run(&tree, root, 200.0, &mut ExclusionSpace::new());
         // The lines after the limit stay for the boxes in them, but do not make the box taller.
@@ -6885,8 +7178,8 @@ mod tests {
 }
 pub(crate) use inner::PreparedInlines;
 pub(crate) use inner::{
-    central_split, computed_unicode_bidi, control_baseline, control_text_size, file_line_metrics,
-    has_native_look, leading_extents, node_language, rounded_metrics, run_font_box, style_font_box,
-    style_font_metrics, style_metrics, text_field_metrics,
+    central_split, computed_unicode_bidi, control_baseline, control_text_size, has_native_look,
+    leading_extents, node_language, resolve_style_font, rounded_metrics, run_font_box,
+    style_font_box, style_font_metrics, style_metrics, text_field_box, text_field_metrics,
 };
 pub use inner::{layout_inline, measure_beside_floats, measure_inline, InlineScratch};

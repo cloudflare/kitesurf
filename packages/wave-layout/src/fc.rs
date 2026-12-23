@@ -7,13 +7,16 @@
 pub(crate) mod anchor;
 pub mod block;
 pub(crate) mod block_flow;
+mod expansion;
 pub mod fieldset;
+pub(crate) mod file_input;
 pub mod flex;
 pub mod fragmentation;
 pub(crate) mod given_height;
 pub mod grid;
 pub mod inline;
 mod inline_block_baseline;
+pub(crate) mod keyword_limits;
 pub(crate) mod measure_cache;
 pub mod multicol;
 mod probe;
@@ -22,6 +25,7 @@ pub(crate) mod replay;
 pub mod ruby;
 mod split_inline;
 pub mod table;
+pub(crate) mod text_box;
 pub(crate) mod waiting;
 
 use wave_dom::Document;
@@ -39,6 +43,7 @@ use crate::round_grid::LAYOUT_UNIT;
 use crate::style_extract::{BoxStyle, DisplayMode, ListStyleType, OverflowMode, PositionKind};
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 use measure_cache::Question;
+use multicol::ColumnTrial;
 
 const MAX_FLEX_SCRATCH_DEPTH: usize = 16;
 
@@ -49,7 +54,7 @@ const CELL_SIZES: u64 = 0x9e37_79b9_7f4a_7c15;
 const FREE_SIZES: u64 = 0xd1b5_4a32_d192_ed03;
 const FREE_CELL_SIZES: u64 = 0x94d0_49bb_1331_11eb;
 const SYMBOL_MARKER_GAP: f32 = 8.0; // A 7px marker padding plus one.
-const DISCLOSURE_MARKER_EM: f32 = 0.66;
+pub(crate) const DISCLOSURE_MARKER_EM: f32 = 0.66;
 pub(crate) const CACHE_FLAG_EVICTED: u32 = 1;
 pub(crate) const CACHE_FLAG_SHAPED: u32 = 2;
 pub(crate) const CACHE_FLAG_UNRESOLVED_OOF: u32 = 4;
@@ -97,8 +102,7 @@ pub struct LayoutCtx<'a> {
     flex_scratch_pool: Vec<flex::FlexScratch>,
     /// Anchor names of the box tree, built on the first anchor query of a pass.
     pub(crate) anchors: std::cell::OnceCell<anchor::AnchorMap>,
-    /// A multi-column box laid out again, and the column height its content is laid out for.
-    pub(crate) column_trial: Option<(BoxId, f32)>,
+    pub(crate) column_trial: Option<ColumnTrial>,
     /// Whether that layout balanced columns that ask to be filled one after the other.
     pub(crate) ignored_column_fill: bool,
     /// Columns of tables measured or laid out in this pass, by table and inputs.
@@ -293,6 +297,7 @@ impl<'a> LayoutCtx<'a> {
         let saved = self.reads_room;
         self.reads_room = false;
         let sizes = self.measure_intrinsic_uncached(box_id, space);
+        let sizes = self.limit_sizes(box_id, space, sizes);
         let read = self.reads_room;
         self.reads_room = saved || read;
         let key = if read { hash } else { free_hash };
@@ -508,6 +513,8 @@ impl<'a> LayoutCtx<'a> {
         if has_outside_list_marker {
             self.layout_outside_marker(box_id, frag_id, space);
         }
+        // The boxes placed since then have set it for themselves.
+        self.last_block_is_solid = block_solid;
         self.apply_style_flags(box_id, frag_id);
         let payload = self.fragments.get(frag_id).map(Fragment::payload);
         let is_columns = matches!(payload, Some(FragmentPayload::Columns(_)));
@@ -615,7 +622,8 @@ impl<'a> LayoutCtx<'a> {
         let establishes = self
             .boxes
             .get(box_id)
-            .is_some_and(|node| inline_establishes_bfc(self.boxes.style_by_id(node.style_id)));
+            .is_some_and(|node| inline_establishes_bfc(self.boxes.style_by_id(node.style_id)))
+            || fieldset::is_fieldset(self, box_id);
         if establishes {
             let mut local_exclusions = ExclusionSpace::new();
             let mut local_space = space.clone();

@@ -78,7 +78,7 @@ struct Fade {
 
 impl LayoutEngine {
     pub(crate) fn inputs(&self, doc: &Document, text: &TextContext) -> LayoutInputs {
-        let viewport = doc.viewport();
+        let viewport = self.page_viewport(doc);
         LayoutInputs {
             viewport: (viewport.width, viewport.height),
             is_quirky: doc.quirks_mode() == style::context::QuirksMode::Quirks,

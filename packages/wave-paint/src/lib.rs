@@ -26,7 +26,7 @@ use wave_dom::element::{FormControlState, ReplacedData};
 use wave_dom::{Document, NodeId};
 use wave_layout::box_tree::PseudoSource;
 use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree};
-use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
+use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 
 /// Premultiplied-independent 8-bit RGBA color.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -271,6 +271,11 @@ pub trait PaintResourceProvider {
         None
     }
 
+    /// Return `(image_hash, natural_width, natural_height)` for a `content: url()` box.
+    fn content_image(&self, _box_id: wave_layout::BoxId) -> Option<(u64, f32, f32)> {
+        None
+    }
+
     /// True when the font of `_cv` needs a synthetic oblique for the requested font style.
     /// Takes a style, not a node, because a pseudo-element can name its own fonts.
     fn synthetic_oblique(
@@ -462,6 +467,11 @@ pub trait PaintSink {
     /// Whether the sink writes the text of runs, as a PDF does. Finding it means collapsing the
     /// white space of a whole node, which no picture needs.
     fn wants_text_run_hint(&self) -> bool {
+        false
+    }
+    /// Whether a line outside the bounds is left out even if its glyphs may reach into them, as on
+    /// a printed page, where each line is on one page only.
+    fn omits_lines_outside(&self) -> bool {
         false
     }
     /// The text that the source offsets of the next run count in.
@@ -1639,7 +1649,9 @@ fn paint_fragment_entry<S: PaintSink>(
             }
         }
     }
-    if let Some(layer) = marker_image_layer(doc, frag, bounds, resources) {
+    let extra_layer = marker_image_layer(doc, frag, bounds, resources)
+        .or_else(|| content_image_layer(frag, bounds, resources));
+    if let Some(layer) = extra_layer {
         backgrounds_text::paint_backgrounds_bounded(
             sink,
             None,
@@ -1698,6 +1710,33 @@ fn marker_image_layer(
     let marker = doc.probe_pseudo_style(source.origin, source.pseudo);
     let current = style_extract::current_color(marker.as_deref().unwrap_or(&item));
     style_extract::extract_marker_image_layer(&item, source.origin, rect, &current, resources)
+}
+
+/// The picture of a `content: url()` box, which fills its own replaced box.
+fn content_image_layer(
+    frag: &Fragment,
+    rect: PhysicalRect,
+    resources: Option<&dyn PaintResourceProvider>,
+) -> Option<backgrounds_text::BackgroundLayer> {
+    let (image_hash, _, _) = resources?.content_image(frag.box_id)?;
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return None;
+    }
+    Some(backgrounds_text::BackgroundLayer::TiledImage {
+        image_hash,
+        tile_size: PhysicalSize {
+            width: rect.width,
+            height: rect.height,
+        },
+        tile_position: PhysicalPoint {
+            x: rect.x,
+            y: rect.y,
+        },
+        repeat_x: false,
+        repeat_y: false,
+        clip: Some(ClipShape::Rect(rect)),
+        work: None,
+    })
 }
 
 fn has_collapsed_table_ancestor(

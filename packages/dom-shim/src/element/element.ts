@@ -22,7 +22,7 @@ import {
   makeNamedNodeMap,
   createElementInternal,
   elementDocument,
-  makeHtmlCollection,
+  makeClassCollection,
   makeTreeCollection,
   makeChildrenCollection,
   elementFor,
@@ -40,6 +40,7 @@ import {
   pageUrl,
   activeElement,
   setActiveElement,
+  registerDocumentResetHook,
 } from "../state.js";
 import { parseUrlForNode } from "../text-encoding.js";
 import { recordOp, recordCdpMutation } from "../record.js";
@@ -118,7 +119,7 @@ import { validateAttrName, XML_NS, XMLNS_NS } from "../util/validation.js";
 import { normalizeScrollArgs } from "../util/scroll-args.js";
 import { bumpMutationSeq, markDamageNode } from "../mutations/seq.js";
 import {
-  mutationObserverCount,
+  wantsOldAttributeValues,
   recordAttributeMutation,
   hasChildListObserver,
   hasSubtreeObserver,
@@ -141,6 +142,7 @@ import {
   dropUnwrappedSubtrees,
   releaseAttr,
   stampOwnerDocument,
+  tryClearChildren,
 } from "../node-base.js";
 import type { DetachedDocument } from "../document.js";
 import type { HTMLFormElement } from "./forms/form.js";
@@ -159,12 +161,31 @@ import { ksInternals } from "../internals.js";
 
 const attributeStyleMaps = new WeakMap<object, StylePropertyMap>();
 const computedStyleMaps = new WeakMap<object, ReturnType<typeof makeComputedStyleMap>>();
-// Cap non-empty `_attrFlatCache` retention across large DOMs without pinning detached wrappers.
-const ATTR_FLAT_CACHE_LIMIT = 512;
+// Cap cached attribute arrays and invalidate via ring epoch so elements need no seq slot.
+const ATTR_FLAT_CACHE_LIMIT = 128;
 const attrFlatCacheRing: (WeakRef<Element> | null)[] = new Array<WeakRef<Element> | null>(
   ATTR_FLAT_CACHE_LIMIT,
 ).fill(null);
 let attrFlatCacheCursor = 0;
+let attrFlatCacheEpoch = -1;
+// Empty attribute lists share one array per epoch so they stay cached without
+// evicting non-empty entries from the ring or adding a per-element slot.
+let emptyAttrFlat: string[] = [];
+
+function clearAttrFlatCacheRing(): void {
+  for (let i = 0; i < ATTR_FLAT_CACHE_LIMIT; i++) {
+    const el = attrFlatCacheRing[i]?.deref();
+    if (el !== undefined) el._attrFlatCache = null;
+    attrFlatCacheRing[i] = null;
+  }
+  attrFlatCacheCursor = 0;
+}
+
+registerDocumentResetHook(() => {
+  clearAttrFlatCacheRing();
+  emptyAttrFlat = [];
+  attrFlatCacheEpoch = -1;
+});
 
 function rememberAttrFlatCache(el: Element): void {
   const prev = attrFlatCacheRing[attrFlatCacheCursor]?.deref();
@@ -173,14 +194,13 @@ function rememberAttrFlatCache(el: Element): void {
   attrFlatCacheCursor = (attrFlatCacheCursor + 1) % ATTR_FLAT_CACHE_LIMIT;
 }
 
-// Every read of `dataset` makes a new map, and pages read it once per write. All maps share one
-// handler, as a set of traps for each would be a dozen objects more.
-const datasetOwners = new WeakMap<object, Element>();
+// Weak refs keep dataset identity while held; expandos or prototype changes pin the map.
+const datasetCache = new WeakMap<object, WeakRef<Idl.DOMStringMap>>();
+const pinnedDatasets = new WeakMap<object, Idl.DOMStringMap>();
 
-function datasetOwner(backing: object): Element {
-  const owner = datasetOwners.get(backing);
-  if (!owner) throw new TypeError("Illegal invocation");
-  return owner;
+function defaultDatasetProto(): object {
+  const DSM = ksGlobal.DOMStringMap;
+  return DSM && DSM.prototype ? DSM.prototype : Object.prototype;
 }
 
 function dashToCamel(suffix: string): string | null {
@@ -190,15 +210,11 @@ function dashToCamel(suffix: string): string | null {
 
 function listDataAttrs(owner: Element): string[] {
   const names = new Set<string>();
-  try {
-    for (const a of owner.attributes || []) {
-      if (!a) continue;
-      const nm = a.name || a.nodeName;
-      if (typeof nm !== "string" || !nm.startsWith("data-")) continue;
-      const camel = dashToCamel(nm.slice(5));
-      if (camel !== null) names.add(camel);
-    }
-  } catch {}
+  for (const nm of owner._attrExposedNames()) {
+    if (!nm.startsWith("data-")) continue;
+    const camel = dashToCamel(nm.slice(5));
+    if (camel !== null) names.add(camel);
+  }
   return Array.from(names);
 }
 
@@ -208,52 +224,125 @@ function isInvalidDatasetName(name: string): boolean {
   return /-[a-z]/.test(name);
 }
 
-const datasetHandler: ProxyHandler<Record<string, string>> = {
-  get(t, prop, receiver) {
+function syncDatasetPin(owner: Element, target: Record<string, string>): void {
+  const needsPin =
+    Reflect.ownKeys(target).length > 0 || Object.getPrototypeOf(target) !== defaultDatasetProto();
+  if (!needsPin) {
+    pinnedDatasets.delete(owner);
+    return;
+  }
+  const proxy = datasetCache.get(owner)?.deref();
+  if (proxy) pinnedDatasets.set(owner, proxy);
+}
+
+class DatasetHandler implements ProxyHandler<Record<string, string>> {
+  readonly owner: Element;
+  constructor(owner: Element) {
+    this.owner = owner;
+  }
+  get(t: Record<string, string>, prop: string | symbol, receiver: unknown): unknown {
     if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
-      const v = datasetOwner(t).getAttribute("data-" + camelToDash(prop));
+      const v = this.owner.getAttribute("data-" + camelToDash(prop));
       if (v !== null) return v;
     }
     return Reflect.get(t, prop, receiver);
-  },
-  set(t, prop, value) {
-    if (typeof prop !== "string") return false;
+  }
+  set(
+    t: Record<string, string>,
+    prop: string | symbol,
+    value: unknown,
+    receiver: unknown,
+  ): boolean {
+    if (typeof prop !== "string") {
+      const ok = Reflect.set(t, prop, value, receiver);
+      if (ok) syncDatasetPin(this.owner, t);
+      return ok;
+    }
+    const proxy = datasetCache.get(this.owner)?.deref();
+    if (proxy !== undefined && receiver !== proxy) {
+      return Reflect.set(t, prop, value, receiver);
+    }
     if (isInvalidDatasetName(prop)) {
       throw new DOMException(
         "dataset name contains '-' followed by a lowercase ASCII letter",
         "SyntaxError",
       );
     }
-    datasetOwner(t).setAttribute("data-" + camelToDash(prop), String(value));
+    this.owner.setAttribute("data-" + camelToDash(prop), String(value));
     return true;
-  },
-  has(t, prop) {
+  }
+  defineProperty(
+    t: Record<string, string>,
+    prop: string | symbol,
+    descriptor: PropertyDescriptor,
+  ): boolean {
+    if (typeof prop !== "string") {
+      const ok = Reflect.defineProperty(t, prop, descriptor);
+      if (ok) syncDatasetPin(this.owner, t);
+      return ok;
+    }
+    // Accessors are rejected per spec; non-configurable would violate Proxy invariants on t.
+    if ("get" in descriptor || "set" in descriptor || descriptor.configurable === false) {
+      return false;
+    }
+    if (isInvalidDatasetName(prop)) {
+      throw new DOMException(
+        "dataset name contains '-' followed by a lowercase ASCII letter",
+        "SyntaxError",
+      );
+    }
+    this.owner.setAttribute("data-" + camelToDash(prop), String(descriptor.value));
+    return true;
+  }
+  setPrototypeOf(t: Record<string, string>, proto: object | null): boolean {
+    const ok = Reflect.setPrototypeOf(t, proto);
+    if (ok) syncDatasetPin(this.owner, t);
+    return ok;
+  }
+  preventExtensions(): boolean {
+    // Platform objects with named properties reject preventExtensions so ownKeys stays valid.
+    return false;
+  }
+  has(t: Record<string, string>, prop: string | symbol): boolean {
     if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
-      if (datasetOwner(t).hasAttribute("data-" + camelToDash(prop))) return true;
+      if (this.owner.hasAttribute("data-" + camelToDash(prop))) return true;
     }
     return Reflect.has(t, prop);
-  },
-  deleteProperty(t, prop) {
-    if (typeof prop !== "string") return false;
+  }
+  deleteProperty(t: Record<string, string>, prop: string | symbol): boolean {
+    if (typeof prop !== "string") {
+      const ok = Reflect.deleteProperty(t, prop);
+      if (ok) syncDatasetPin(this.owner, t);
+      return ok;
+    }
     if (isInvalidDatasetName(prop)) return true;
-    datasetOwner(t).removeAttribute("data-" + camelToDash(prop));
+    this.owner.removeAttribute("data-" + camelToDash(prop));
     return true;
-  },
-  ownKeys(t) {
-    return listDataAttrs(datasetOwner(t));
-  },
-  getOwnPropertyDescriptor(t, prop) {
-    if (typeof prop !== "string") return undefined;
-    const owner = datasetOwner(t);
-    if (!listDataAttrs(owner).includes(prop)) return undefined;
-    return {
-      value: owner.getAttribute("data-" + camelToDash(prop)),
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    };
-  },
-};
+  }
+  ownKeys(t: Record<string, string>): Array<string | symbol> {
+    const keys: Array<string | symbol> = listDataAttrs(this.owner);
+    const own = Reflect.ownKeys(t);
+    for (let i = 0; i < own.length; i++) keys.push(own[i]);
+    return keys;
+  }
+  getOwnPropertyDescriptor(
+    t: Record<string, string>,
+    prop: string | symbol,
+  ): PropertyDescriptor | undefined {
+    if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
+      const value = this.owner.getAttribute("data-" + camelToDash(prop));
+      if (value !== null) {
+        return {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        };
+      }
+    }
+    return Reflect.getOwnPropertyDescriptor(t, prop);
+  }
+}
 type PseudoElementStub = { readonly type: string; readonly element: Element };
 type OffsetMetrics = {
   parent?: unknown;
@@ -328,15 +417,33 @@ function getFormState(id: number) {
 
 function reflectedTokenList(
   el: Element,
-  cache: WeakMap<object, DOMTokenListCls>,
+  cache: WeakMap<object, WeakRef<DOMTokenListCls>>,
   attrName: string,
   supportedTokens?: ReadonlySet<string>,
-) {
-  const cached = cache.get(el);
-  if (cached) return cached;
-  const list = makeDOMTokenList(el, attrName, supportedTokens);
-  cache.set(el, list);
+): DOMTokenListCls {
+  let list = cache.get(el)?.deref();
+  if (!list) {
+    list = makeDOMTokenList(el, attrName, supportedTokens);
+    cache.set(el, new WeakRef(list));
+  }
   return list;
+}
+
+function syncCachedAttrValue(el: Element, key: string, value: string): void {
+  const attr = attrInstances.get(el)?.get(key);
+  if (!attr || attr._ownerElement !== el) return;
+  attr._value = value;
+  attr._nodeValue = value;
+  attr._textContent = value;
+}
+
+function releaseCachedAttr(el: Element, key: string): void {
+  const cache = attrInstances.get(el);
+  if (!cache) return;
+  const attr = cache.get(key);
+  if (attr) releaseAttr(attr);
+  cache.delete(key);
+  if (cache.size === 0) attrInstances.delete(el);
 }
 
 function syncCheckedFromAttrs(root: { _id: number }): void {
@@ -1084,7 +1191,6 @@ class Element extends NodeBase implements Idl.Element {
     return parsed.nodeType === ELEMENT_NODE;
   }
   declare _attrFlatCache: string[] | null;
-  declare _attrFlatCacheSeq: number;
   declare _typeCheckSeq: number;
   // Set on the documentElement wrapper once document.documentElement has
   // stamped the viewport-sized client and scroll getters on it.
@@ -1189,17 +1295,22 @@ class Element extends NodeBase implements Idl.Element {
 
   _attrFlat(): string[] {
     const curSeqEarly = ksState().attrSeq | 0;
-    if (this._attrFlatCache !== null && this._attrFlatCacheSeq === curSeqEarly) {
-      return this._attrFlatCache;
+    if (curSeqEarly !== attrFlatCacheEpoch) {
+      clearAttrFlatCacheRing();
+      emptyAttrFlat = [];
+      attrFlatCacheEpoch = curSeqEarly;
     }
-    this._attrFlatCache = null;
-    // attributeList, not nodeInfo: _info stays the identity record nodeFor shares between
-    // elements of one name, rather than a full per-element record.
+    const cached = this._attrFlatCache;
+    if (cached !== null) {
+      if (cached.length > 0 || cached === emptyAttrFlat) return cached;
+      this._attrFlatCache = null;
+    }
+    // attributeList, not nodeInfo: _info stays the identity record shared by elements of one name.
     try {
       const fresh = dom.attributeList(this._id);
-      const arr = fresh?.attributes ?? NO_ATTRIBUTES;
+      const raw = fresh?.attributes;
+      const arr = raw && raw.length > 0 ? raw : emptyAttrFlat;
       this._attrFlatCache = arr;
-      this._attrFlatCacheSeq = curSeqEarly;
       if (arr.length > 0) rememberAttrFlatCache(this);
       if (fresh) syncParsedAttributeNamespaces(this, fresh.attributeNamespaces);
       return arr;
@@ -1304,12 +1415,13 @@ class Element extends NodeBase implements Idl.Element {
         ? ksInternals.notifyCustomElementAttributeChanged
         : null;
     const oldValue =
-      mutationObserverCount() === 0 && !customAttributeHook ? null : this.getAttribute(finalName);
+      !wantsOldAttributeValues() && !customAttributeHook ? null : this.getAttribute(finalName);
     const needsResanitize = ksAttrNeedsResanitize(this, finalName);
     const oldInputType = needsResanitize && finalName === "type" ? inputTypeOf(this) : null;
     this._attrFlatCache = null;
     const strValue = String(value);
     recordExactAttribute(this, finalName, strValue);
+    syncCachedAttrValue(this, finalName, strValue);
     ensureDomAttrFns();
     if (domSetAttr) {
       // The old name has to be read before the write; the deferred path updates it in recordOp.
@@ -1405,17 +1517,10 @@ class Element extends NodeBase implements Idl.Element {
     forgetExactAttribute(this, lookup);
     const needsResanitize = ksAttrNeedsResanitize(this, lookup);
     const oldInputType = needsResanitize && lookup === "type" ? inputTypeOf(this) : null;
-    const cache = attrInstances.get(this);
-    if (cache) {
-      const attr = cache.get(wasmKey);
-      if (attr) {
-        releaseAttr(attr);
-        cache.delete(wasmKey);
-      }
-    }
+    releaseCachedAttr(this, wasmKey);
     const removingNs = nsMap && nsMap.get(wasmKey);
     const oldValue =
-      mutationObserverCount() === 0 && !customAttributeHook
+      !wantsOldAttributeValues() && !customAttributeHook
         ? null
         : (() => {
             const flat2 = this._attrFlat();
@@ -1601,6 +1706,7 @@ class Element extends NodeBase implements Idl.Element {
     this._attrFlatCache = null;
     const strValue = String(value);
     recordExactAttribute(this, qualifiedName, strValue);
+    syncCachedAttrValue(this, finalKey, strValue);
     ensureDomAttrFns();
     if (ns === XML_NS && finalKey === qualifiedName && domSetAttrNS) {
       // Keep the XML namespace on the wasm attribute. A literal HTML
@@ -1666,15 +1772,10 @@ class Element extends NodeBase implements Idl.Element {
         ? ksInternals.notifyCustomElementAttributeChanged
         : null;
     const nsMap = attrNs.get(this._id);
-    const cache = attrInstances.get(this);
     if (nsMap) {
       for (const [wasmKey, info] of nsMap) {
         if (info.ns !== ns || info.localName !== localName) continue;
-        const attr = cache?.get(wasmKey);
-        if (attr) {
-          releaseAttr(attr);
-          cache?.delete(wasmKey);
-        }
+        releaseCachedAttr(this, wasmKey);
         let oldValue: string | null = null;
         const flat = this._attrFlat();
         for (let i = 0; i < flat.length; i += 2) {
@@ -1704,11 +1805,7 @@ class Element extends NodeBase implements Idl.Element {
       const flat = this._attrFlat();
       for (let i = 0; i < flat.length; i += 2) {
         if (flat[i] !== localName || (nsMap && nsMap.has(localName))) continue;
-        const attr = cache?.get(localName);
-        if (attr) {
-          releaseAttr(attr);
-          cache?.delete(localName);
-        }
+        releaseCachedAttr(this, localName);
         const oldValue = flat[i + 1];
         this._attrFlatCache = null;
         forgetExactAttribute(this, localName);
@@ -1728,100 +1825,140 @@ class Element extends NodeBase implements Idl.Element {
     }
   }
 
-  _syncAttrEntries(list: AttrImpl[], byName: Record<string, AttrImpl>): void {
-    const flat = this._attrFlat();
-    const ownerElement = this;
-    list.length = 0;
-    for (const key in byName) delete byName[key];
-    const nsMap = attrNs.get(this._id);
+  _attrForEntry(
+    wasmKey: string,
+    value: string,
+    nsInfo?: { ns: string | null; prefix: string | null; localName: string; qname: string },
+  ): AttrImpl {
     let cache = attrInstances.get(this);
+    let attr = cache?.get(wasmKey);
+    if (attr) {
+      if (attr._value !== value) {
+        attr._value = value;
+        attr._nodeValue = value;
+        attr._textContent = value;
+      }
+      return attr;
+    }
+    const created: AttrImpl = Object.create(AttrCls.prototype);
+    if (nsInfo) {
+      created._name = nsInfo.qname || wasmKey;
+      created._namespaceURI = nsInfo.ns;
+      created._prefix = nsInfo.prefix;
+      created._localName = nsInfo.localName;
+    } else {
+      // setAttribute uses the whole name as the local name, even with a colon.
+      // https://dom.spec.whatwg.org/#dom-element-setattribute
+      created._name = wasmKey;
+      created._namespaceURI = null;
+      created._prefix = null;
+      created._localName = wasmKey;
+    }
+    created._ownerElement = this;
+    stampOwnerDocument(created, this.ownerDocument);
     if (!cache) {
       cache = new Map();
       attrInstances.set(this, cache);
     }
-    const seenNames = new Set();
-    for (let i = 0; i < flat.length; i += 2) {
-      const wasmKey = flat[i];
-      const value = flat[i + 1];
-      seenNames.add(wasmKey);
-      let namespaceURI: string | null = null;
-      let prefix: string | null = null;
-      let localName = wasmKey;
-      let exposedName = wasmKey;
-      const nsInfo = nsMap && nsMap.get(wasmKey);
-      if (nsInfo) {
-        namespaceURI = nsInfo.ns;
-        prefix = nsInfo.prefix;
-        localName = nsInfo.localName;
-        exposedName = nsInfo.qname || wasmKey;
-      } else {
-        // setAttribute uses the whole name as the local name, even with a colon.
-        // https://dom.spec.whatwg.org/#dom-element-setattribute
-        prefix = null;
-        localName = wasmKey;
-        exposedName = wasmKey;
-      }
-      let attr = cache.get(wasmKey);
-      if (!attr) {
-        const createdAttr: AttrImpl = Object.create(AttrCls.prototype);
-        createdAttr._name = exposedName;
-        createdAttr._namespaceURI = namespaceURI;
-        createdAttr._prefix = prefix;
-        createdAttr._localName = localName;
-        createdAttr._ownerElement = ownerElement;
-        stampOwnerDocument(createdAttr, ownerElement.ownerDocument);
-        cache.set(wasmKey, createdAttr);
-        attr = createdAttr;
-      }
-      attr._value = value;
-      attr._nodeValue = value;
-      attr._textContent = value;
-      list.push(attr);
-      if (!(exposedName in byName)) byName[exposedName] = attr;
-    }
-    for (const cachedName of Array.from(cache.keys())) {
-      if (!seenNames.has(cachedName)) {
-        const stale = cache.get(cachedName);
-        if (stale) releaseAttr(stale);
-        cache.delete(cachedName);
-      }
-    }
+    cache.set(wasmKey, created);
+    created._value = value;
+    created._nodeValue = value;
+    created._textContent = value;
+    return created;
   }
 
-  // The same object each time: a sanitizer that gets two takes the element for one whose member
-  // markup has shadowed, and drops it.
+  _attrCount(): number {
+    return this._attrFlat().length >>> 1;
+  }
+
+  _attrAt(index: number): AttrImpl | null {
+    const flat = this._attrFlat();
+    const pos = index * 2;
+    if (pos < 0 || pos >= flat.length) return null;
+    const wasmKey = flat[pos];
+    const nsMap = attrNs.size === 0 ? undefined : attrNs.get(this._id);
+    return this._attrForEntry(wasmKey, flat[pos + 1], nsMap?.get(wasmKey));
+  }
+
+  _attrByName(name: string): AttrImpl | null {
+    const flat = this._attrFlat();
+    const nsMap = attrNs.get(this._id);
+    for (let i = 0; i < flat.length; i += 2) {
+      const wasmKey = flat[i];
+      const nsInfo = nsMap?.get(wasmKey);
+      if ((nsInfo?.qname || wasmKey) === name) {
+        return this._attrForEntry(wasmKey, flat[i + 1], nsInfo);
+      }
+    }
+    return null;
+  }
+
+  _attrByNS(ns: string | null, localName: string): AttrImpl | null {
+    const flat = this._attrFlat();
+    const nsMap = attrNs.get(this._id);
+    for (let i = 0; i < flat.length; i += 2) {
+      const wasmKey = flat[i];
+      const nsInfo = nsMap?.get(wasmKey);
+      const aNs = nsInfo ? nsInfo.ns || null : null;
+      const aLocal = nsInfo ? nsInfo.localName : wasmKey;
+      if (aNs === ns && aLocal === localName) {
+        return this._attrForEntry(wasmKey, flat[i + 1], nsInfo);
+      }
+    }
+    return null;
+  }
+
+  _hasExposedAttr(name: string): boolean {
+    const flat = this._attrFlat();
+    const nsMap = attrNs.get(this._id);
+    for (let i = 0; i < flat.length; i += 2) {
+      const wasmKey = flat[i];
+      if ((nsMap?.get(wasmKey)?.qname || wasmKey) === name) return true;
+    }
+    return false;
+  }
+
+  _attrExposedNames(): string[] {
+    const flat = this._attrFlat();
+    const nsMap = attrNs.get(this._id);
+    const out: string[] = [];
+    for (let i = 0; i < flat.length; i += 2) {
+      const wasmKey = flat[i];
+      out.push(nsMap?.get(wasmKey)?.qname || wasmKey);
+    }
+    return out;
+  }
+
+  _attrSnapshot(): AttrImpl[] {
+    const flat = this._attrFlat();
+    const nsMap = attrNs.get(this._id);
+    const out: AttrImpl[] = [];
+    for (let i = 0; i < flat.length; i += 2) {
+      const wasmKey = flat[i];
+      out.push(this._attrForEntry(wasmKey, flat[i + 1], nsMap?.get(wasmKey)));
+    }
+    return out;
+  }
+
+  // The same object each time: a sanitizer that gets two treats the element as clobbered.
   get attributes() {
-    const known = attributesCache.get(this)?.deref();
-    if (known) return known;
-    const list: AttrImpl[] = [];
-    const byName: Record<string, AttrImpl> = Object.create(null);
-    let syncedSeq = -1;
-    const refresh = () => {
-      const seq = ksState().mutationSeq | 0;
-      if (seq === syncedSeq) return;
-      syncedSeq = seq;
-      this._syncAttrEntries(list, byName);
-    };
-    refresh();
-    const map = makeNamedNodeMap(list, byName, this, refresh);
-    attributesCache.set(this, new WeakRef(map));
-    return map;
+    let known = attributesCache.get(this)?.deref();
+    if (!known) {
+      known = makeNamedNodeMap(this);
+      attributesCache.set(this, new WeakRef(known));
+    }
+    return known;
   }
 
   getAttributeNode(name: string) {
-    const all = this.attributes;
-    if (!all) return null;
-    const named = typeof all.getNamedItem === "function" ? all.getNamedItem(String(name)) : null;
-    return named || null;
+    return this._attrByName(String(name));
   }
   getAttributeNodeNS(namespaceURI: string | null, localName: string) {
-    const all = this.attributes;
-    if (!all) return null;
-    const named =
-      typeof all.getNamedItemNS === "function"
-        ? all.getNamedItemNS(namespaceURI, String(localName))
-        : null;
-    return named || null;
+    const ns =
+      namespaceURI === null || namespaceURI === undefined || namespaceURI === ""
+        ? null
+        : String(namespaceURI);
+    return this._attrByNS(ns, String(localName));
   }
   setAttributeNode(attr: AttrImpl) {
     if (!attr || typeof attr !== "object") {
@@ -1854,7 +1991,19 @@ class Element extends NodeBase implements Idl.Element {
     }
     attr._ownerElement = this;
     stampOwnerDocument(attr, this.ownerDocument);
-    cache.set(attr.name, attr);
+    let cacheKey = attr.name;
+    if (ns) {
+      const nsMap = attrNs.get(this._id);
+      if (nsMap) {
+        for (const [k, info] of nsMap) {
+          if (info.ns === ns && info.localName === attr.localName) {
+            cacheKey = k;
+            break;
+          }
+        }
+      }
+    }
+    cache.set(cacheKey, attr);
     return previous;
   }
   setAttributeNodeNS(attr: AttrImpl) {
@@ -1920,6 +2069,10 @@ class Element extends NodeBase implements Idl.Element {
   }
   __setInnerHTML(htmlText: string, scriptingOff = inScriptlessDocument(this)): void {
     maybeScheduleSlotchange(this._id);
+    if (htmlText.length === 0 && !isTemplateElement(this._id) && tryClearChildren(this, false)) {
+      bumpMutationSeq(undefined, true);
+      return;
+    }
     const parse = { html: htmlText, ...(scriptingOff && { scriptingOff }) };
     // Keep old child wrappers for childList records that expose them in removedNodes.
     if (isTemplateElement(this._id)) {
@@ -2116,10 +2269,11 @@ class Element extends NodeBase implements Idl.Element {
   }
 
   get children() {
-    const cached = childrenCache.get(this);
-    if (cached) return cached;
-    const coll = makeChildrenCollection(this._id);
-    childrenCache.set(this, coll);
+    let coll = childrenCache.get(this)?.deref();
+    if (!coll) {
+      coll = makeChildrenCollection(this._id, this);
+      childrenCache.set(this, new WeakRef(coll));
+    }
     return coll;
   }
 
@@ -2188,9 +2342,9 @@ class Element extends NodeBase implements Idl.Element {
     const cls = String(name)
       .split(/[\t\n\f\r ]+/)
       .filter(Boolean);
-    if (cls.length === 0) return makeHtmlCollection(() => []);
+    if (cls.length === 0) return makeTreeCollection(() => []);
     const sel = cls.map((c) => "." + cssEscape(c)).join("");
-    return makeHtmlCollection(() => {
+    return makeClassCollection(() => {
       try {
         return Array.from<Element>(scopedQuerySelectorAll(id, sel));
       } catch {
@@ -2740,8 +2894,7 @@ class Element extends NodeBase implements Idl.Element {
   select(): void {}
   setSelectionRange(_start: number, _end: number, _dir?: string): void {}
 
-  // HTML, SVG and MathML elements expose dataset. Names with an ASCII uppercase
-  // letter after data- are not exposed.
+  // HTML, SVG and MathML elements expose dataset; names with uppercase after data- are skipped.
   // https://html.spec.whatwg.org/#concept-domstringmap-pairs
   get dataset(): Idl.DOMStringMap | undefined {
     const ns = this.namespaceURI;
@@ -2749,12 +2902,13 @@ class Element extends NodeBase implements Idl.Element {
       // Other namespaces share this wrapper but have no dataset property.
       return undefined;
     }
-    const DSM = ksGlobal.DOMStringMap;
-    const backing: Record<string, string> = Object.create(
-      DSM && DSM.prototype ? DSM.prototype : Object.prototype,
-    );
-    datasetOwners.set(backing, this);
-    return new Proxy(backing, datasetHandler);
+    let cached = datasetCache.get(this)?.deref();
+    if (!cached) {
+      const backing: Record<string, string> = Object.create(defaultDatasetProto());
+      cached = new Proxy(backing, new DatasetHandler(this));
+      datasetCache.set(this, new WeakRef(cached));
+    }
+    return cached;
   }
   // Fires blur, focusout, focus, then focusin. Boxless and skipped elements do not take focus,
   // except a display: contents element whose ancestors are rendered.

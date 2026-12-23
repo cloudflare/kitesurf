@@ -5,7 +5,7 @@
 // Records observed DOM mutations, validates observer options, and batches callback delivery.
 
 import type * as Idl from "../idl/types.generated.js";
-import { ksGlobal, dom, nodeFor } from "../state.js";
+import { ksGlobal, dom, nodeFor, registerDocumentResetHook } from "../state.js";
 import { hostIdToDoc, moPendingObservers, linkLoadFired, parsedHandle } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
 import { runAsOwnOperation } from "../custom-element-reactions.js";
@@ -23,16 +23,6 @@ export const queueEngineMicrotask: ((task: () => void) => void) | null =
   typeof queueMicrotask === "function" ? queueMicrotask.bind(globalThis) : null;
 
 type MutationKind = "attributes" | "characterData" | "childList";
-
-interface MutationRecordExtras {
-  addedNodes?: NodeBase[];
-  removedNodes?: NodeBase[];
-  previousSibling?: NodeBase | null;
-  nextSibling?: NodeBase | null;
-  attributeName?: string | null;
-  attributeNamespace?: string | null;
-  oldValue?: string | null;
-}
 
 interface NormalizedObserverOptions {
   attributes: boolean;
@@ -141,17 +131,29 @@ export class MutationRecord implements Idl.MutationRecord {
   readonly #attributeName: string | null;
   readonly #attributeNamespace: string | null;
   readonly #oldValue: string | null;
-  constructor(token: symbol, type: MutationKind, target: Idl.Node, extras: MutationRecordExtras) {
+  // eslint-disable-next-line max-params -- Positional fields avoid per-record extras objects.
+  constructor(
+    token: symbol,
+    type: MutationKind,
+    target: Idl.Node,
+    addedNodes: NodeBase[],
+    removedNodes: NodeBase[],
+    previousSibling: NodeBase | null,
+    nextSibling: NodeBase | null,
+    attributeName: string | null,
+    attributeNamespace: string | null,
+    oldValue: string | null,
+  ) {
     if (token !== RECORD_TOKEN) throw new TypeError("Illegal constructor");
     this.#type = type;
     this.#target = target;
-    this.#addedNodes = extras.addedNodes || [];
-    this.#removedNodes = extras.removedNodes || [];
-    this.#previousSibling = extras.previousSibling || null;
-    this.#nextSibling = extras.nextSibling || null;
-    this.#attributeName = extras.attributeName ?? null;
-    this.#attributeNamespace = extras.attributeNamespace ?? null;
-    this.#oldValue = extras.oldValue ?? null;
+    this.#addedNodes = addedNodes;
+    this.#removedNodes = removedNodes;
+    this.#previousSibling = previousSibling;
+    this.#nextSibling = nextSibling;
+    this.#attributeName = attributeName;
+    this.#attributeNamespace = attributeNamespace;
+    this.#oldValue = oldValue;
   }
   get type() {
     return this.#type;
@@ -182,12 +184,51 @@ export class MutationRecord implements Idl.MutationRecord {
   }
 }
 
+// eslint-disable-next-line max-params -- Positional fields avoid per-record extras objects.
 function makeRecord(
   type: MutationKind,
   target: Idl.Node,
-  extras: MutationRecordExtras,
+  addedNodes: NodeBase[],
+  removedNodes: NodeBase[],
+  previousSibling: NodeBase | null,
+  nextSibling: NodeBase | null,
+  attributeName: string | null,
+  attributeNamespace: string | null,
+  oldValue: string | null,
 ): MutationRecord {
-  return new MutationRecord(RECORD_TOKEN, type, target, extras);
+  return new MutationRecord(
+    RECORD_TOKEN,
+    type,
+    target,
+    addedNodes,
+    removedNodes,
+    previousSibling,
+    nextSibling,
+    attributeName,
+    attributeNamespace,
+    oldValue,
+  );
+}
+
+function makeChildListRecord(
+  target: Idl.Node,
+  addedNodes: NodeBase[],
+  removedNodes: NodeBase[],
+  previousSibling: NodeBase | null,
+  nextSibling: NodeBase | null,
+): MutationRecord {
+  return new MutationRecord(
+    RECORD_TOKEN,
+    "childList",
+    target,
+    addedNodes,
+    removedNodes,
+    previousSibling,
+    nextSibling,
+    null,
+    null,
+    null,
+  );
 }
 
 let moDeliveryScheduled = false;
@@ -223,6 +264,50 @@ function scheduleMoDelivery() {
 
 const mutationObservers: ObserverRegistration[] = [];
 
+let childListRegCount = 0;
+let attrRegCount = 0;
+let charDataRegCount = 0;
+let subtreeRegCount = 0;
+let attrOldValueCount = 0;
+const directChildListByTarget = new Map<number, ObserverRegistration[]>();
+let subtreeChildListRegs: ObserverRegistration[] = [];
+
+function syncObserverIndexes(): void {
+  childListRegCount = 0;
+  attrRegCount = 0;
+  charDataRegCount = 0;
+  subtreeRegCount = 0;
+  attrOldValueCount = 0;
+  directChildListByTarget.clear();
+  subtreeChildListRegs = [];
+  for (let i = 0; i < mutationObservers.length; i++) {
+    const entry = mutationObservers[i];
+    if (entry.targetId < 0) continue;
+    const opts = entry.options;
+    if (opts.subtree) subtreeRegCount++;
+    if (opts.attributes) {
+      attrRegCount++;
+      if (opts.attributeOldValue) attrOldValueCount++;
+    }
+    if (opts.characterData) charDataRegCount++;
+    if (opts.childList) {
+      childListRegCount++;
+      if (opts.subtree) {
+        subtreeChildListRegs.push(entry);
+      } else {
+        let list = directChildListByTarget.get(entry.targetId);
+        if (!list) {
+          list = [];
+          directChildListByTarget.set(entry.targetId, list);
+        }
+        list.push(entry);
+      }
+    }
+  }
+}
+
+registerDocumentResetHook(syncObserverIndexes);
+
 // A node of a parsed document has no page id, and its id there can be another node's here. No
 // change of such a document is recorded; adoption gives the node an id, and its observers with it.
 const NO_PAGE_NODE = -1;
@@ -245,12 +330,14 @@ export function releaseObservers(node: object, nodeId: number): void {
   if (own.length === 0) return;
   for (const entry of own) entry.targetId = NO_PAGE_NODE;
   parsedTargets.set(node, own);
+  syncObserverIndexes();
 }
 
 export function moveObservers(adopted: object, nodeId: number): void {
   if (mutationObservers.length === 0) return;
   for (const entry of parsedTargets.get(adopted) ?? []) entry.targetId = nodeId;
   parsedTargets.delete(adopted);
+  syncObserverIndexes();
 }
 const transientSourcesByTarget = new Map<number, Set<ObserverRegistration>>();
 const transientTargetsBySource = new Map<ObserverRegistration, Set<number>>();
@@ -301,7 +388,7 @@ export function mutationObserverCount(): number {
 // Whether a record of an attribute change can need the value before it. A style keeps no text, so
 // reading it for the other observers would serialize all declarations for every write.
 export function wantsOldAttributeValues(): boolean {
-  return mutationObservers.some(({ options }) => options.attributeOldValue);
+  return attrOldValueCount > 0;
 }
 
 function observerMatchesTarget(entry: ObserverRegistration, targetId: number): boolean {
@@ -322,7 +409,36 @@ function targetMatchesRegistration(
   }
 }
 
+export function hasAnyChildListObserver(): boolean {
+  return childListRegCount > 0 || transientSourcesByTarget.size > 0;
+}
+
+export function hasAnyAttributeObserver(): boolean {
+  return attrRegCount > 0 || transientSourcesByTarget.size > 0;
+}
+
+export function hasAnyCharacterDataObserver(): boolean {
+  return charDataRegCount > 0 || transientSourcesByTarget.size > 0;
+}
+
+export function hasAnySubtreeObserver(): boolean {
+  return subtreeRegCount > 0 || transientSourcesByTarget.size > 0;
+}
+
+export function hasSubtreeChildListObserver(): boolean {
+  return subtreeChildListRegs.length > 0 || transientSourcesByTarget.size > 0;
+}
+
+export function hasDirectChildListObserver(targetId: number): boolean {
+  return directChildListByTarget.has(targetId);
+}
+
+export function hasTransientObservers(): boolean {
+  return transientSourcesByTarget.size > 0;
+}
+
 export function hasChildListObserver(targetId: number): boolean {
+  if (!hasAnyChildListObserver()) return false;
   if (
     mutationObservers.some(
       (entry) => entry.options.childList && observerMatchesTarget(entry, targetId),
@@ -337,6 +453,7 @@ export function hasChildListObserver(targetId: number): boolean {
 }
 
 export function hasSubtreeObserver(targetId: number): boolean {
+  if (!hasAnySubtreeObserver()) return false;
   if (
     mutationObservers.some(
       (entry) => entry.options.subtree && observerMatchesTarget(entry, targetId),
@@ -394,14 +511,48 @@ function wantsMutation(
 // An observer can match several ancestor registrations; queue one record, keeping the old
 // value if any matching registration requests it, including a removed subtree's transient ones.
 // https://dom.spec.whatwg.org/#queue-a-mutation-record
+// eslint-disable-next-line max-params -- Positional fields avoid per-record extras objects.
 function queueMutationRecord(
   kind: MutationKind,
   target: NodeBase,
-  extras: MutationRecordExtras,
+  addedNodes: NodeBase[],
+  removedNodes: NodeBase[],
+  previousSibling: NodeBase | null,
+  nextSibling: NodeBase | null,
+  attributeName: string | null,
+  attributeNamespace: string | null,
+  oldValue: string | null,
 ): void {
   if (mutationObservers.length === 0) return;
   if (!target || typeof target._id !== "number") return;
   const targetId = target._id;
+  // A created document's children live under its host element, so the tree reports the host as
+  // the mutation target; the record must name the document the page passed to observe().
+  const recordTarget: Idl.Node =
+    hostIdToDoc.size > 0 ? (hostIdToDoc.get(targetId) ?? target) : target;
+  if (mutationObservers.length === 1 && transientSourcesByTarget.size === 0) {
+    const entry = mutationObservers[0];
+    if (!wantsMutation(entry.options, kind, attributeName)) return;
+    if (!observerMatchesTarget(entry, targetId)) return;
+    const wantsOldValue =
+      (kind === "attributes" && entry.options.attributeOldValue) ||
+      (kind === "characterData" && entry.options.characterDataOldValue);
+    const rec = makeRecord(
+      kind,
+      recordTarget,
+      addedNodes,
+      removedNodes,
+      previousSibling,
+      nextSibling,
+      attributeName,
+      attributeNamespace,
+      wantsOldValue ? oldValue : null,
+    );
+    queueObserverRecord(entry.observer, rec);
+    moPendingObservers.add(entry.observer);
+    scheduleMoDelivery();
+    return;
+  }
   const interested = new Map<MutationObserverImpl, boolean>();
   const consider = ({ observer, options }: ObserverRegistration): void => {
     const wantsOldValue =
@@ -410,7 +561,7 @@ function queueMutationRecord(
     interested.set(observer, interested.get(observer) === true || wantsOldValue);
   };
   const wants = ({ options }: ObserverRegistration): boolean =>
-    wantsMutation(options, kind, extras.attributeName);
+    wantsMutation(options, kind, attributeName);
   // The options come first: they rule out most observers, and the place in the tree takes a wasm
   // call for each one that is left.
   for (const entry of mutationObservers) {
@@ -419,15 +570,18 @@ function queueMutationRecord(
   forEachMatchingTransientSource(targetId, (source) => {
     if (wants(source)) consider(source);
   });
-  // A created document's children live under its host element, so the tree reports the host as
-  // the mutation target; the record must name the document the page passed to observe().
-  const recordTarget: Idl.Node = hostIdToDoc.get(targetId) ?? target;
   for (const [observer, wantsOldValue] of interested) {
-    const recExtras = { ...extras };
-    if ((kind === "attributes" || kind === "characterData") && !wantsOldValue) {
-      recExtras.oldValue = null;
-    }
-    const rec = makeRecord(kind, recordTarget, recExtras);
+    const rec = makeRecord(
+      kind,
+      recordTarget,
+      addedNodes,
+      removedNodes,
+      previousSibling,
+      nextSibling,
+      attributeName,
+      attributeNamespace,
+      wantsOldValue ? oldValue : null,
+    );
     queueObserverRecord(observer, rec);
     moPendingObservers.add(observer);
   }
@@ -440,14 +594,20 @@ export function recordAttributeMutation(
   attributeNamespace: string | null,
   oldValue: string | null,
 ): void {
-  if (mutationObservers.length === 0) return;
+  if (!hasAnyAttributeObserver()) return;
   const target = nodeFor ? nodeFor(elementId) : null;
   if (!target) return;
-  queueMutationRecord("attributes", target, {
+  queueMutationRecord(
+    "attributes",
+    target,
+    [],
+    [],
+    null,
+    null,
     attributeName,
     attributeNamespace,
     oldValue,
-  });
+  );
 }
 
 const suppressedChildListTargets = new WeakMap<object, number>();
@@ -463,6 +623,74 @@ export function suppressChildListMutations<T>(parent: object, fn: () => T): T {
   }
 }
 
+export type MatchedChildListObservers = MutationObserverImpl | MutationObserverImpl[] | null;
+
+export function matchChildListObservers(targetId: number): MatchedChildListObservers {
+  if (childListRegCount === 0) return null;
+  if (subtreeChildListRegs.length === 1 && directChildListByTarget.size === 0) {
+    const reg = subtreeChildListRegs[0];
+    return targetMatchesRegistration(targetId, reg.targetId, true) ? reg.observer : null;
+  }
+  if (subtreeChildListRegs.length === 0) {
+    const direct = directChildListByTarget.get(targetId);
+    if (!direct) return null;
+    if (direct.length === 1) return direct[0].observer;
+    const out: MutationObserverImpl[] = [];
+    for (let i = 0; i < direct.length; i++) {
+      const obs = direct[i].observer;
+      if (!out.includes(obs)) out.push(obs);
+    }
+    return out.length === 1 ? out[0] : out;
+  }
+  let single: MutationObserverImpl | null = null;
+  let many: MutationObserverImpl[] | null = null;
+  for (let i = 0; i < mutationObservers.length; i++) {
+    const entry = mutationObservers[i];
+    if (!entry.options.childList || entry.targetId < 0) continue;
+    if (!observerMatchesTarget(entry, targetId)) continue;
+    const obs = entry.observer;
+    if (many !== null) {
+      if (!many.includes(obs)) many.push(obs);
+    } else if (single === null) {
+      single = obs;
+    } else if (single !== obs) {
+      many = [single, obs];
+    }
+  }
+  return many ?? single;
+}
+
+export function deliverChildListMatched(
+  matched: MatchedChildListObservers,
+  target: NodeBase,
+  addedNodes: NodeBase[],
+  removedNodes: NodeBase[],
+  previousSibling: NodeBase | null,
+  nextSibling: NodeBase | null,
+): void {
+  if (matched === null || suppressedChildListTargets.has(target)) return;
+  const recordTarget: Idl.Node =
+    hostIdToDoc.size > 0 ? (hostIdToDoc.get(target._id) ?? target) : target;
+  if (!Array.isArray(matched)) {
+    queueObserverRecord(
+      matched,
+      makeChildListRecord(recordTarget, addedNodes, removedNodes, previousSibling, nextSibling),
+    );
+    moPendingObservers.add(matched);
+    scheduleMoDelivery();
+    return;
+  }
+  for (let i = 0; i < matched.length; i++) {
+    const obs = matched[i];
+    queueObserverRecord(
+      obs,
+      makeChildListRecord(recordTarget, addedNodes, removedNodes, previousSibling, nextSibling),
+    );
+    moPendingObservers.add(obs);
+  }
+  if (moPendingObservers.size > 0) scheduleMoDelivery();
+}
+
 export function recordChildListMutation(
   parent: NodeBase,
   addedNodes: NodeBase[],
@@ -471,14 +699,30 @@ export function recordChildListMutation(
   nextSibling: NodeBase | null,
 ): void {
   if (mutationObservers.length === 0) return;
-  if (!parent) return;
+  if (!parent || typeof parent._id !== "number") return;
   if (suppressedChildListTargets.has(parent)) return;
-  queueMutationRecord("childList", parent, {
+  if (transientSourcesByTarget.size === 0) {
+    deliverChildListMatched(
+      matchChildListObservers(parent._id),
+      parent,
+      addedNodes,
+      removedNodes,
+      previousSibling || null,
+      nextSibling || null,
+    );
+    return;
+  }
+  queueMutationRecord(
+    "childList",
+    parent,
     addedNodes,
     removedNodes,
-    previousSibling: previousSibling || null,
-    nextSibling: nextSibling || null,
-  });
+    previousSibling || null,
+    nextSibling || null,
+    null,
+    null,
+    null,
+  );
 }
 
 function notifyIframeInserts(insertedNode: LinkishNode, nested: LinkishNode[]): void {
@@ -742,9 +986,9 @@ export function notifySubtreeInserts(insertedNode: LinkishNode): void {
 }
 
 export function recordCharacterDataMutation(node: NodeBase, oldValue: string): void {
-  if (mutationObservers.length === 0) return;
+  if (!hasAnyCharacterDataObserver()) return;
   if (!node) return;
-  queueMutationRecord("characterData", node, { oldValue });
+  queueMutationRecord("characterData", node, [], [], null, null, null, null, oldValue);
 }
 
 function isObservable(value: unknown): value is { readonly _id: number } {
@@ -864,12 +1108,14 @@ export class MutationObserverImpl implements Idl.MutationObserver {
       if (e.observer === this && isSameTarget) {
         clearTransientSource(e);
         e.options = normalized;
+        syncObserverIndexes();
         return;
       }
     }
     const registration = { observer: this, targetId, options: normalized };
     mutationObservers.push(registration);
     parsed?.push(registration);
+    syncObserverIndexes();
   }
   disconnect() {
     clearTransientObservers(this);
@@ -880,6 +1126,7 @@ export class MutationObserverImpl implements Idl.MutationObserver {
     }
     this.#records = [];
     moPendingObservers.delete(this);
+    syncObserverIndexes();
   }
   takeRecords() {
     return takeQueuedRecords(this);

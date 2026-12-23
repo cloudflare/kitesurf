@@ -13,7 +13,11 @@ const STYLE: &str = "<!DOCTYPE html><style>body{margin:0;font:16px/20px sans-ser
 
 /// Lay out `html` and compare the elements with an id to `want`: `id: x y width height` lines.
 fn assert_boxes(html: &str, want: &str) {
-    let dom = DomHandle::new(&format!("{STYLE}{html}"), "https://example.com/");
+    assert_page(&format!("{STYLE}{html}"), want);
+}
+
+pub(super) fn assert_page(page: &str, want: &str) {
+    let dom = DomHandle::new(page, "https://example.com/");
     dom.set_viewport(800, 600);
     dom.resolve_layout();
     let mut wrong = Vec::new();
@@ -445,6 +449,61 @@ fn a_break_space_before_a_wbr_ends_the_line() {
 }
 
 #[test]
+fn a_space_and_a_wbr_at_the_end_of_a_box_do_not_start_a_line() {
+    assert_boxes(
+        "<style>body{font:16px/20px monospace}div{width:100px}</style>\
+         <div id=a>aaaaaaaaaa<span style='padding:0 3px'> <wbr></span></div>\
+         <div id=b>aaaaaaaaaaaaaaaa<span> <wbr></span></div>\
+         <div id=c>aaaaaaaaaa<span> <wbr></span>b</div>",
+        "a: 0 0 100 20
+         b: 0 20 100 20
+         c: 0 40 100 40",
+    );
+}
+
+// Measured line counts. Ten characters fit in 96px.
+#[test]
+fn a_soft_hyphen_breaks_only_where_its_hyphen_fits() {
+    assert_boxes(
+        "<style>body{font:16px/20px monospace}div{width:96px}</style>\
+         <div id=a>x aaaaaaaa&shy;bbb</div>\
+         <div id=b>aa&shy;aaaaaaaa&shy;bbb</div>\
+         <div id=c>x <u style='padding-left:4px'>aaaaaaa&shy;bbb</u></div>\
+         <div id=d>aaaaaaaaaa&shy;bbb</div>\
+         <div id=e>x aaaaaaa&shy;bbb</div>",
+        "a: 0 0 96 60
+         b: 0 60 96 60
+         c: 0 120 96 60
+         d: 0 180 96 40
+         e: 0 220 96 40",
+    );
+}
+
+#[test]
+fn the_min_content_size_has_room_for_a_hyphen() {
+    assert_boxes(
+        "<style>body{font:16px/20px monospace}div{width:min-content}</style>\
+         <div id=a>aaaa&shy;bb</div><div id=b>aaaa&shy;bbbbbb</div>",
+        "a: 0 0 48 40
+         b: 0 40 57.6 40",
+    );
+}
+
+// These are measured widths.
+#[test]
+fn a_cell_with_a_width_is_as_wide_as_the_box_in_it() {
+    assert_boxes(
+        "<style>table{border-spacing:0}td{padding:0;width:9px}i{display:inline-block;height:20px}</style>\
+         <table><tr><td id=a><i style='width:20px'></i></table>\
+         <table><tr><td id=b><i style='width:20px;margin:0 5px'></i></table>\
+         <table><tr><td id=c><i style='width:5px'></i></table>",
+        "a: 0 0 20 20
+         b: 0 20 30 20
+         c: 0 40 9 20",
+    );
+}
+
+#[test]
 fn boxes_behind_an_ellipsis_keep_their_places() {
     let html = format!(
         "{WIDE}<style>div{{overflow:hidden;text-overflow:ellipsis}}</style>\
@@ -767,6 +826,85 @@ fn a_positioned_cell_places_its_out_of_flow_box_at_its_final_size() {
 }
 
 #[test]
+fn an_inline_box_is_aligned_with_all_that_is_in_it_and_its_strut() {
+    assert_boxes(
+        "<style>div{font-size:0;width:30px}u{display:inline-block;width:20px;height:40px}\
+         u.s{width:5px;height:10px}</style>\
+         <div id=a><span style='vertical-align:middle'><u id=a1></u></span><u id=a2 class=s></u>\
+         </div>\
+         <div id=b><span style='vertical-align:middle'><u id=b1></u><u id=b2></u></span>\
+         <u id=b3 class=s></u></div>\
+         <div id=c><span style='vertical-align:top'><u id=c1></u><u id=c2></u></span>\
+         <u id=c3 class=s></u></div>\
+         <div id=d><span style='vertical-align:text-top'><u id=d1></u><u id=d2></u></span>\
+         <u id=d3 class=s></u></div>",
+        "a: 0 0 30 50
+         a1: 0 0 20 40
+         a2: 20 15 5 10
+         b: 0 50 30 100
+         b1: 0 50 20 40
+         b2: 0 100 20 40
+         b3: 20 115 5 10
+         c: 0 150 30 100
+         c1: 0 150 20 40
+         c2: 0 200 20 40
+         c3: 20 200 5 10
+         d: 0 250 30 120
+         d1: 0 260 20 40
+         d2: 0 320 20 40
+         d3: 20 310 5 10",
+    );
+}
+
+#[test]
+fn an_inline_box_has_a_strut_in_quirks_mode_with_inline_padding_or_border() {
+    assert_page(
+        "<style>body{margin:0;font:0/20px sans-serif}span{line-height:40px}\
+         u{display:inline-block;width:5px;height:10px}</style>\
+         <div id=a><span></span><u id=a1></u></div>\
+         <div id=b><span style='padding-left:3px'></span><u id=b1></u></div>\
+         <div id=c><span style='border-right:3px solid'></span><u id=c1></u></div>\
+         <div id=d><span style='margin:0 3px'></span><u id=d1></u></div>\
+         <div id=e><span style='padding:3px 0'></span><u id=e1></u></div>",
+        "a: 0 0 800 10
+         a1: 0 0 5 10
+         b: 0 10 800 40
+         b1: 3 20 5 10
+         c: 0 50 800 40
+         c1: 3 60 5 10
+         d: 0 90 800 10
+         d1: 6 90 5 10
+         e: 0 100 800 10
+         e1: 0 100 5 10",
+    );
+}
+
+#[test]
+fn checkboxes_have_no_padding_border_or_natural_size_of_their_own() {
+    assert_boxes(
+        "<style>div{display:flex;align-items:start;margin-bottom:2px}input{margin:0}\
+         .n{appearance:none}</style>\
+         <div><input id=a type=checkbox style='border:3px solid'>\
+         <input id=b type=radio style='padding:4px;border:3px solid;box-sizing:content-box'>\
+         <input id=c type=checkbox style='width:20px;height:20px;border:3px solid;padding:4px;\
+         box-sizing:content-box'></div>\
+         <div><input id=d class=n type=checkbox>\
+         <input id=e class=n type=radio style='padding:4px;border:3px solid'>\
+         <input id=f class=n type=checkbox style='width:20px;border:1px solid'>\
+         <input id=g class=n type=checkbox style='width:20px;height:20px;border:3px solid'></div>\
+         <div><input id=h type=range style='border:3px solid;padding:4px'></div>",
+        "a: 0 0 13 13
+         b: 13 0 13 13
+         c: 26 0 20 20
+         d: 0 22 0 0
+         e: 0 22 14 14
+         f: 14 22 20 2
+         g: 34 22 20 20
+         h: 0 44 143 30",
+    );
+}
+
+#[test]
 fn vertical_block_margin_stays_inside_across_writing_modes() {
     assert_boxes(
         "<div style='width:300px;height:100px'>\
@@ -789,5 +927,549 @@ fn vertical_block_margin_stays_inside_across_writing_modes() {
          cb: 10 200 20 30
          pc: 250 300 40 100
          cc: 270 300 20 30",
+    );
+}
+
+#[test]
+fn vertical_align_middle_centers_a_box_with_everything_in_it() {
+    // Quirks mode, so that the lines have no text box of their own.
+    let dom = DomHandle::new(
+        "<style>i{display:inline-block;width:20px;height:10px}span{vertical-align:middle}</style>\
+         <div><i id=a0></i><span><i id=a1></i></span></div>\
+         <div><i id=b0></i><span><span><span><i id=b1></i></span></span></span></div>\
+         <div><i id=c0></i><span><i id=c1 style='height:60px'></i></span></div>",
+        "https://example.com/",
+    );
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let y = |id: &str| {
+        let node = dom.query_selector(id).expect("query");
+        assert!(node > 0, "no element {id}");
+        dom.test_get_inline_aware_rect(node as u32).1
+    };
+    // How far the first box is below the centered one. Only half of the x-height depends on a font.
+    let once = y("#a0") - y("#a1");
+    let nested = y("#b0") - y("#b1");
+    let tall = y("#c0") - y("#c1");
+    assert!((nested - once).abs() < 0.05, "nested {nested}, once {once}");
+    assert!(
+        (tall - once - 25.0).abs() < 0.05,
+        "tall {tall}, once {once}"
+    );
+}
+
+#[test]
+fn a_parent_sizes_a_table_with_its_captions() {
+    assert_boxes(
+        "<style>table{border-spacing:0}td,caption{padding:0}b{width:20px}</style>\
+         <div style='display:flex;height:100px'><table id=a><caption><b></b></caption>\
+         <tr><td id=ac><b></b></table>\
+         </div><div style='display:flex;flex-direction:column;height:100px'><table id=b style='flex:1'><caption style='caption-side:bottom'><b></b></caption>\
+         <tr><td id=bc><b></b></table>\
+         </div><div style='display:grid;height:100px'><table id=c><caption><b></b></caption>\
+         <tr><td id=cc><b></b></table>\
+         </div><div style='display:flex;height:100px'><table id=d style='height:60px'><caption><b></b></caption>\
+         <tr><td id=dc><b></b></table>\
+         </div><div style='display:flex;height:100px;align-items:start'><table id=e><caption><b></b></caption>\
+         <tr><td id=ec><b></b></table>\
+         </div>",
+        "a: 0 0 20 100
+         ac: 0 20 20 80
+         b: 0 100 800 100
+         bc: 0 100 800 80
+         c: 0 200 800 100
+         cc: 0 220 800 80
+         d: 0 300 20 80
+         dc: 0 320 20 60
+         e: 0 400 20 40
+         ec: 0 420 20 20",
+    );
+}
+
+#[test]
+fn collapsed_borders_count_in_the_size_of_a_table() {
+    assert_boxes(
+        "<style>table{border-spacing:0}td,caption{padding:0}b{width:20px}</style>\
+         <style>table{border-collapse:collapse}td{border:10px solid}</style>\
+         <div style='display:flex;height:100px'><table id=a><tr><td id=ac><b></b></table>\
+         </div><div style='display:grid;height:100px;justify-items:start'><table id=b style='border:4px solid'><tr><td id=bc><b></b></table>\
+         </div><div id=c style='width:fit-content'><table><tr><td><b></b></table>\
+         </div><div style='float:left' id=d><table><tr><td><b></b></table>\
+         </div>",
+        "a: 0 0 40 100
+         ac: 5 5 30 90
+         b: 0 100 40 100
+         bc: 5 105 30 90
+         c: 0 200 40 40
+         d: 0 240 40 40",
+    );
+}
+
+#[test]
+fn a_maximum_width_never_makes_a_table_narrower_than_its_columns() {
+    assert_boxes(
+        "<style>table{border-spacing:0}td,caption{padding:0}b{width:20px}</style>\
+         <div style='display:flex;width:200px'><table id=a style='max-width:50px'><tr><td><b style='width:120px'></b></table>\
+         <div id=ar style='width:100px;height:20px'></div></div><div style='display:flex;width:200px'><table id=b style='max-width:50px'><tr><td><b></b></table>\
+         <div id=br style='width:100px;height:20px'></div></div>",
+        "a: 0 0 120 20
+         ar: 120 0 80 20
+         b: 0 20 20 20
+         br: 20 20 100 20",
+    );
+}
+
+#[test]
+fn the_height_of_a_cell_does_not_move_its_baseline() {
+    assert_boxes(
+        "<style>table{border-spacing:0}td,caption{padding:0}b{width:20px}</style>\
+         <style>td{vertical-align:baseline}</style>\
+         <table><tr><td id=a style='height:40px'><td><b id=ab style='height:10px'></b></table>\
+         <table><tr><td id=b style='height:40px'><b id=bb></b><td><b id=bc style='height:10px'></b></table>",
+        "a: 0 0 0 40
+         ab: 0 0 20 10
+         b: 0 40 20 40
+         bb: 0 40 20 20
+         bc: 20 50 20 10",
+    );
+}
+
+#[test]
+fn percentages_in_a_cell_refer_to_its_used_height_and_never_to_its_row() {
+    let html = "<style>table{border-spacing:0}td,caption{padding:0}b{width:20px}</style>\
+         <table><tr><td id=a style='height:100px'><b></b><div id=ai style='height:100%'></div></table>\
+         <table><tr><td id=b style='height:10px'><b></b><div id=bi style='height:100%'><b></b></div></table>\
+         <table style='height:60px'><tr><td id=c><div id=ci style='height:50%'><b style='height:40px'></b></div></table>\
+         <table><tr style='height:60px'><td id=d><div id=di style='height:50%'><b></b></div></table>";
+    let want = "a: 0 0 20 100
+         ai: 0 20 20 100
+         b: 0 100 20 40
+         bi: 0 120 20 40
+         c: 0 140 20 60
+         ci: 0 155 20 30
+         d: 0 200 20 60
+         di: 0 220 20 20";
+    assert_boxes(html, want);
+    // Quirks mode has the same rule.
+    let quirks = STYLE.trim_start_matches("<!DOCTYPE html>");
+    assert_page(&format!("{quirks}{html}"), want);
+}
+
+#[test]
+fn the_width_of_a_cell_counts_children_sized_from_its_height() {
+    assert_boxes(
+        "<style>table{border-spacing:0}td{padding:0;height:100px}.r{height:100%;aspect-ratio:1}</style>\
+         <table><tr><td id=a><div class=r></div></table>\
+         <table><tr><td id=b><div><div class=r></div></div></table>\
+         <table style='height:100px'><tr><td id=d style='height:auto'><div class=r></div></table>\
+         <table><tr><td id=e style='box-sizing:border-box;padding:5px'><div class=r></div></table>\
+         <table><tr><td id=f><div class=r style='height:50%'></div></table>\
+         <table><tr><td id=j><div class=r style='float:left'></div></table>",
+        "a: 0 0 100 100
+         b: 0 100 0 100
+         d: 0 200 0 100
+         e: 0 300 100 100
+         f: 0 400 50 100
+         j: 0 500 100 100",
+    );
+}
+
+#[test]
+fn a_table_item_grows_for_the_percentages_of_its_columns() {
+    let table = |style: &str, id: &str| {
+        format!(
+            "<div style='width:600px;{style}'><table id={id}><tr><td style='width:20%'><b></b>\
+             <td><b style='width:80px'></b></table></div>"
+        )
+    };
+    let html = [
+        table("display:flex;flex-direction:column;align-items:start", "a"),
+        table("display:grid;justify-items:start", "b"),
+        table("display:flex", "c"),
+        table("display:grid;grid-template-columns:max-content", "d"),
+        table(
+            "display:grid;justify-items:start;grid-template-columns:100px",
+            "e",
+        ),
+    ]
+    .concat();
+    assert_boxes(
+        &format!("<style>table{{border-spacing:0}}td{{padding:0}}b{{width:40px}}</style>{html}"),
+        "a: 0 0 200 20
+         b: 0 20 200 20
+         c: 0 40 120 20
+         d: 0 60 120 20
+         e: 0 80 120 20",
+    );
+}
+
+#[test]
+fn a_context_without_a_minimum_width_stays_beside_floats() {
+    let case = |second: &str, id: &str, style: &str| {
+        format!(
+            "<div class=c><div class=f></div><div class=f style='width:{second}'></div>\
+             <div id={id} style='display:flow-root;{style}'><i></i><i></i><i></i><i></i><i></i><i></i></div></div>"
+        )
+    };
+    let html = [
+        case("100px", "a", ""),
+        case("100px", "b", "min-width:1px"),
+        case("100px", "c", "margin-left:10px"),
+        case("80px", "d", ""),
+    ]
+    .concat();
+    assert_boxes(
+        &format!(
+            "<style>.c{{display:flow-root;width:100px}}.f{{float:left;width:50px;height:50px}}\
+             i{{display:inline-block;width:20px;height:20px;vertical-align:top}}</style>{html}"
+        ),
+        "a: 100 0 0 120
+         b: 0 220 100 40
+         c: 100 260 0 120
+         d: 80 380 20 120",
+    );
+}
+
+#[test]
+fn a_later_margin_moves_the_floats_before_the_next_one() {
+    assert_boxes(
+        "<style>.g{width:75px;height:9px;float:left}p{margin:16px 0}</style>\
+         <div style='width:150px'><div class=g id=a></div><div class=g id=b></div></div><p></p>\
+         <div style='width:150px'><div class=g id=c></div></div>",
+        "a: 0 16 75 9
+         b: 75 16 75 9
+         c: 0 25 75 9",
+    );
+}
+
+#[test]
+fn a_box_held_by_an_inline_box_moves_with_the_content_of_the_cell() {
+    let row = |align: &str, id: &str| {
+        format!(
+            "<table><tr><td style='vertical-align:{align}'><span><i></i><u id={id}></u></span>\
+             <td style='height:100px'></table>"
+        )
+    };
+    let dom = DomHandle::new(
+        &format!(
+            "{STYLE}<style>table{{border-spacing:0}}td{{padding:0;position:relative}}\
+             u{{position:absolute;left:0;top:0;width:10px;height:10px}}span{{position:relative}}\
+             </style>{}{}",
+            row("top", "a"),
+            row("middle", "b")
+        ),
+        "https://example.com/",
+    );
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let y = |id: &str| {
+        let node = dom.query_selector(id).expect("query");
+        dom.test_get_inline_aware_rect(node as u32).1
+    };
+    // The second row starts at 100 and its content is centered 40 lower.
+    let moved = y("#b") - y("#a");
+    assert!((moved - 140.0).abs() < 0.05, "moved {moved}");
+}
+
+#[test]
+fn collapsed_rows_and_columns_take_no_spacing() {
+    assert_boxes(
+        "<style>td{padding:0}td b{width:10px;height:10px}.h{visibility:collapse}</style>\
+         <table id=rows><tr><td><b></b><tr id=r1 class=h><td><b></b><td id=span rowspan=2><b></b>\
+         <tr id=r2><td><b></b></table>\
+         <table id=groups><tbody class=h id=g1><tr><td><b></b></tbody>\
+         <tbody id=g2><tr><td><b></b></tbody></table>\
+         <table id=cols><colgroup id=k1><col></colgroup><colgroup id=k2 class=h><col id=c2></colgroup>\
+         <colgroup id=k3><col></colgroup><tr><td><b></b><td><b></b><td><b></b></table>",
+        "rows: 0 0 26 26
+         r1: 2 12 22 0
+         span: 14 12 10 0
+         r2: 2 14 22 10
+         groups: 0 26 14 16
+         g1: 2 28 10 0
+         g2: 2 30 10 10
+         cols: 0 42 26 14
+         k1: 2 44 10 10
+         k2: 12 42 0 0
+         c2: 12 42 0 0
+         k3: 14 44 10 10",
+    );
+}
+
+#[test]
+fn a_replaced_flex_item_with_a_percentage_limit_keeps_its_size() {
+    assert_boxes(
+        "<style>canvas{display:block}section{display:flex;width:100px}\
+         section i{flex:none;width:30px}</style>\
+         <section><canvas id=a width=200 height=50 style='max-width:100%'></canvas><i></i></section>\
+         <section><canvas id=b width=200 height=50 style='max-width:100%;height:auto'></canvas>\
+         <i></i></section>\
+         <section><canvas id=c width=200 height=50 style='max-width:100%;min-width:0'></canvas>\
+         <i></i></section>\
+         <section><canvas id=d width=200 height=50 style='max-width:150px'></canvas><i></i></section>",
+        "a: 0 0 100 25
+         b: 0 25 100 25
+         c: 0 50 70 17.5
+         d: 0 67.5 150 37.5",
+    );
+}
+
+#[test]
+fn limits_can_name_the_size_of_the_content() {
+    assert_boxes(
+        "<style>.r{width:100px;font-size:0;line-height:10px}</style>\
+         <div class=r><div id=a style='min-width:max-content;width:10px'><i></i><i></i><i></i></div></div>\
+         <div class=r><div id=b style='max-width:min-content'><i></i><i></i><i></i></div></div>\
+         <div class=r><div id=c style='max-width:max-content;margin:0 auto'><i></i><i></i><i></i></div></div>\
+         <div class=r><div id=d style='max-width:fit-content;padding:0 5px'><i></i><i></i><i></i></div></div>\
+         <div class=r style='display:flex'><div id=e style='flex:1;max-width:max-content'>\
+         <i></i><i></i><i></i></div></div>\
+         <div class=r style='display:grid'><div id=f style='max-width:min-content'>\
+         <i></i><i></i><i></i></div></div>\
+         <div class=r><div id=g style='height:50px;max-height:max-content'><i></i></div></div>\
+         <div class=r><div id=h style='height:5px;min-height:min-content'><i></i></div></div>\
+         <div class=r style='position:relative;height:20px'><div id=j style='position:absolute;left:0;\
+         right:0;max-width:max-content;margin:auto'><i></i><i></i></div></div>",
+        "a: 0 0 60 10
+         b: 0 10 20 30
+         c: 20 40 60 10
+         d: 0 50 70 10
+         e: 0 60 60 10
+         f: 0 70 20 30
+         g: 0 100 100 10
+         h: 0 110 100 10
+         j: 30 120 40 10",
+    );
+}
+
+#[test]
+fn percentage_edges_add_nothing_to_a_width_from_the_content() {
+    assert_boxes(
+        "<style>section{width:200px;height:10px;font-size:0;line-height:10px}.f{float:left}</style>\
+         <section><div class=f id=a><div id=a1 style='margin-left:10%'><i></i></div></div></section>\
+         <section><div class=f id=b><div id=b1 style='padding-left:calc(10% + 6px)'><i></i></div></div>\
+         </section>\
+         <section><div id=c style='width:max-content'><div id=c1 style='padding-left:10%'><i></i></div>\
+         </div></section>",
+        "a: 0 0 20 10
+         a1: 2 0 18 10
+         b: 0 10 26 10
+         b1: 0 10 26 10
+         c: 0 20 20 10
+         c1: 0 20 20 10",
+    );
+}
+
+#[test]
+fn a_column_break_drops_the_spacing_between_rows() {
+    assert_boxes(
+        "<style>td{padding:0;font-size:0;line-height:20px}i{width:10px;height:20px}\
+         .k{columns:2;width:200px;column-gap:0;margin-bottom:10px}</style>\
+         <div class=k id=k5><table><tr id=a1><td><i></i><tr id=a2><td><i></i><tr id=a3><td><i></i>\
+         <tr id=a4><td><i></i><tr id=a5><td><i></i></table></div>\
+         <div class=k id=km><div style='height:40px'></div>\
+         <table id=m><tr id=m1><td><i></i><tr id=m2><td><i></i></table></div>\
+         <div class=k id=kf><table><tfoot><tr id=n4><td><i></i></tfoot><tr id=n1><td><i></i>\
+         <tr id=n2><td><i></i><tr id=n3><td><i></i></table></div>",
+        "k5: 0 0 200 64
+         a1: 2 2 10 20
+         a2: 2 24 10 20
+         a3: 102 0 10 20
+         a4: 102 22 10 20
+         a5: 102 44 10 20
+         km: 0 74 200 44
+         m: 100 74 14 44
+         m1: 102 76 10 20
+         m2: 102 98 10 20
+         kf: 0 128 200 45
+         n4: 102 150 10 20
+         n1: 2 130 10 20
+         n2: 2 152 10 20
+         n3: 102 128 10 20",
+    );
+}
+
+#[test]
+fn percentage_heights_in_a_cell_with_blocks_and_inline_content() {
+    assert_boxes(
+        "<style>table{border-spacing:0}td{padding:0;font-size:0;line-height:0}\
+         i{width:9px;height:100%;vertical-align:baseline}u{display:block;width:3px;height:7px}</style>\
+         <table id=a height=100><tr><td><u></u><i id=a2></i></table>\
+         <table id=b height=100><tr><td><u></u>\
+         <canvas id=b2 width=10 height=10 style='height:100%'></canvas></table>\
+         <table id=c><tr style='height:50px'><td><u></u><i id=c2></i></table>\
+         <table id=d><tr><td style='height:50px'><div id=d2 style='height:100%;width:4px'></div><u></u>\
+         </table>\
+         <table id=e><tr><td style='height:50px'><i id=e2><u style='height:70px'></u></i></table>\
+         <table id=f height=100><tr><td><div><u></u><i id=f2></i></div></table>",
+        "a: 0 0 9 100
+         a2: 0 7 9 100
+         b: 0 100 10 100
+         b2: 0 107 100 100
+         c: 0 200 9 50
+         c2: 0 228.5 9 0
+         d: 0 250 4 50
+         d2: 0 250 4 50
+         e: 0 300 9 70
+         e2: 0 300 9 70
+         f: 0 370 9 100
+         f2: 0 423.5 9 0",
+    );
+}
+
+#[test]
+fn self_alignment_holds_a_positioned_box_at_its_static_position() {
+    assert_boxes(
+        "<style>.p{position:relative;width:200px;height:100px;box-sizing:border-box}\
+         .a{position:absolute}.a u{display:block;width:40px;height:10px}</style>\
+         <div class=p><div class=a id=a0 style='left:0;align-self:center'><u></u></div></div>\
+         <div class=p><div class=a id=a1 style='left:10px;align-self:end'><u></u></div></div>\
+         <div class=p><div class=a id=a2 style='top:10px;justify-self:center'><u></u></div></div>\
+         <div class=p><div class=a id=a3 style='justify-self:end;margin:5px'><u></u></div></div>\
+         <div class=p><div class=a id=a4 style='justify-self:center;width:300px'><u></u></div></div>\
+         <div class=p style='padding:10px'><div class=a id=a5 style='justify-self:center'><u></u></div></div>\
+         <div class=p><div style='width:120px'><div class=a id=a6 style='justify-self:center'><u></u></div>\
+         </div></div>",
+        "a0: 0 -5 40 10
+         a1: 10 90 40 10
+         a2: 80 210 40 10
+         a3: 155 305 40 10
+         a4: -50 400 300 10
+         a5: 80 510 40 10
+         a6: 40 600 40 10",
+    );
+}
+
+#[test]
+fn unsafe_alignment_and_stretch_between_insets() {
+    assert_boxes(
+        "<style>.p{position:relative;width:200px;height:100px}td{padding:0}\
+         .a{position:absolute}.a u{display:block;width:40px;height:10px}</style>\
+         <div class=p><div class=a id=b0 style='left:10px;right:20px;justify-self:unsafe end;width:300px'>\
+         <u></u></div></div>\
+         <div class=p><div class=a id=b1 style='left:10px;right:20px;justify-self:end;width:300px'>\
+         <u></u></div></div>\
+         <div class=p><div class=a id=b2 style='top:10px;bottom:10px;align-self:unsafe center;height:150px'>\
+         <u></u></div></div>\
+         <div class=p><div class=a id=b3 style='min-height:stretch;top:10px;margin:5px'><u></u></div></div>\
+         <div class=p><div class=a id=b4 style='max-height:stretch;height:300px;top:20px'><u></u></div></div>\
+         <div class=p><table class=a id=t1 style='inset:0;place-self:stretch'><tr><td id=c1></table></div>\
+         <div class=p><table class=a id=t2 style='inset:10px;align-self:stretch'><tr><td id=c2></table></div>",
+        "b0: -120 0 300 10
+         b1: 0 100 300 10
+         b2: 0 175 40 150
+         b3: 5 315 40 80
+         b4: 0 420 40 80
+         t1: 0 500 200 100
+         c1: 2 502 196 96
+         t2: 10 610 4 80
+         c2: 12 612 0 76",
+    );
+}
+
+#[test]
+fn a_scroller_with_a_percentage_height_adds_nothing_to_its_row() {
+    assert_boxes(
+        "<style>td{padding:0}table{border-spacing:0;margin-bottom:10px}u{display:block;width:5px;height:150px}\
+         .s{height:100%;overflow:auto;width:9px}</style>\
+         <table id=a style='height:100px'><tr><td><div class=s id=a1><u></u></div></table>\
+         <table id=b style='height:100px'><tr><td><div style='height:7px'></div>\
+         <div class=s id=b1><u></u></div></table>\
+         <table id=c><tr><td><div class=s id=c1><u></u></div></table>\
+         <table id=d style='height:100px'><tr><td><div class=s id=d1 style='overflow:hidden'><u></u></div></table>\
+         <table id=e><tr><td style='height:50px'><div class=s id=e1><u></u></div></table>\
+         <table id=f style='height:100px'><tr><td><div class=s id=f1 style='height:50%'><u></u></div></table>",
+        "a: 0 0 9 100
+         a1: 0 0 9 100
+         b: 0 110 9 100
+         b1: 0 117 9 100
+         c: 0 220 9 150
+         c1: 0 220 9 150
+         d: 0 380 9 150
+         d1: 0 380 9 150
+         e: 0 540 9 50
+         e1: 0 540 9 50
+         f: 0 600 9 100
+         f1: 0 625 9 50",
+    );
+}
+
+#[test]
+fn a_positioned_box_follows_the_spaces_as_they_are_drawn() {
+    assert_boxes(
+        "<style>.w{position:relative;width:100px;margin-bottom:5px;font-size:0;line-height:20px;word-spacing:4px}\
+         u{position:absolute;width:5px;height:5px}.l{width:70px}s{float:left;width:10px;height:5px}\
+         .j{text-align:justify}</style>\
+         <div class=w style='text-align:center'><i></i> <u id=a></u><br><i></i></div>\
+         <div class=w><i></i> <u id=b></u><s></s></div>\
+         <div class='w j'><i></i> <i id=c1></i> <u id=c></u><i class=l></i></div>\
+         <div class='w j'><i></i> <u id=d></u><i></i> <i class=l></i></div>\
+         <div class='w j' style='direction:rtl'><i></i> <u id=e></u><i></i> <i class=l></i></div>\
+         <div class=w style='white-space:pre-wrap'><i></i> <u id=f></u><br><i></i></div>\
+         <div class=w><i></i> <u id=g></u><i></i></div>",
+        "a: 60 0 5 5
+         b: 30 45 5 5
+         c1: 80 70 20 10
+         c: 100 70 5 5
+         d: 80 115 5 5
+         e: 15 160 5 5
+         f: 24 205 5 5
+         g: 24 250 5 5",
+    );
+}
+
+#[test]
+fn a_fieldset_keeps_clear_of_floats() {
+    assert_boxes(
+        "<style>.w{width:100px;display:flow-root;margin-bottom:5px}.f{float:left;width:40px;height:30px}\
+         fieldset{border:2px solid;margin:0;padding:5px}u{display:block;height:7px}</style>\
+         <div class=w><div class=f></div><fieldset id=a><u style='width:3px'></u></fieldset></div>\
+         <div class=w><div class=f></div><fieldset id=b style='margin:0 2px'><u style='width:3px'></u></fieldset></div>\
+         <div class=w><div class=f></div><fieldset id=c><u style='width:70px'></u></fieldset></div>\
+         <div class=w><div class=f></div><div id=d><u></u></div></div>\
+         <div style='float:left'><div class=f></div><fieldset id=e><u style='width:30px'></u></fieldset></div>",
+        "a: 40 0 60 21
+         b: 40 35 58 21
+         c: 0 100 100 21
+         d: 0 126 100 7
+         e: 40 161 44 21",
+    );
+}
+
+#[test]
+fn vertical_items_fit_the_maximum_height_of_a_flex_row() {
+    assert_boxes(
+        "<style>.r{display:flex;width:200px;align-items:center;margin-bottom:5px;font-size:0;line-height:20px}\
+         .v{writing-mode:vertical-rl}i{width:20px;height:20px}.t{height:300px}</style>\
+         <div class=r id=a style='max-height:50px'><div class=v id=a1><i></i><i></i><i></i></div></div>\
+         <div class=r id=b style='height:50px'><div class=v id=b1><i></i><i></i><i></i></div></div>\
+         <div class=r id=c><div class=v id=c1><i></i><i></i><i></i></div></div>\
+         <div class=r id=d style='max-height:50px;padding:5px;box-sizing:border-box'>\
+         <div class=v id=d1><i></i><i></i><i></i></div></div>\
+         <div class=r id=e style='max-height:90px'><div class=v id=e1><i></i><i></i><i></i></div></div>\
+         <div class=r id=f style='max-height:1000px'><div class=v id=f1>\
+         <i class=t></i><i class=t></i><i class=t></i><i class=t></i></div></div>",
+        "a: 0 0 200 50
+         a1: 0 0 40 50
+         b1: 0 55 40 50
+         c1: 0 110 20 60
+         d: 0 175 200 50
+         d1: 5 180 40 40
+         e1: 0 230 20 60
+         f1: 0 295 40 600",
+    );
+}
+
+#[test]
+fn a_fit_content_function_is_no_width() {
+    assert_boxes(
+        "<div id=a style='width:fit-content(50px)'><i></i></div>\
+         <div id=b style='max-width:fit-content(50px)'><i></i></div>\
+         <div id=c style='min-width:fit-content(50px);width:20px'><i></i></div>\
+         <div id=d style='width:fit-content'><i></i></div>",
+        "a: 0 0 800 20
+         b: 0 20 800 20
+         c: 0 40 20 20
+         d: 0 60 20 20",
     );
 }

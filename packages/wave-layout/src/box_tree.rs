@@ -37,6 +37,8 @@ pub static DEFAULT_META: BoxMetadata = BoxMetadata {
     col_span: 1,
     row_span: 1,
     is_form_control: false,
+    is_compressible: false,
+    is_color_input: false,
     has_natural_size: false,
 };
 
@@ -170,6 +172,10 @@ pub struct BoxMetadata {
     pub col_span: u16,
     pub row_span: u16,
     pub is_form_control: bool,
+    /// A control that a percentage width can make narrower than its content.
+    pub is_compressible: bool,
+    /// A color input, whose own content has the least width of its inner wrapper.
+    pub is_color_input: bool,
     pub has_natural_size: bool,
 }
 
@@ -294,6 +300,7 @@ pub struct BoxTree {
     synthetic_texts: Vec<String>,
     text_slices: Vec<TextSlice>,
     pseudo_sources: FxHashMap<BoxId, PseudoSource>,
+    content_images: FxHashMap<BoxId, String>,
     first_line_boxes: FxHashMap<NodeId, BoxId>,
     synthetic_non_ascii: FxHashSet<char>,
     /// Anonymous blocks around the block children of an inline element, and that element.
@@ -331,6 +338,7 @@ impl BoxTree {
         self.synthetic_texts.clear();
         self.text_slices.clear();
         self.pseudo_sources.clear();
+        self.content_images.clear();
         self.first_line_boxes.clear();
         self.synthetic_non_ascii.clear();
         self.split_blocks.clear();
@@ -550,9 +558,8 @@ impl BoxTree {
     #[inline]
     pub fn alloc_box(&mut self, node: BoxNode) -> BoxId {
         let display = self.styles.get(node.style_id).map(|style| style.display);
-        self.has_ruby |= display.is_some_and(|display| {
-            display.is_ruby_part() || display == DisplayMode::BlockRuby
-        });
+        self.has_ruby |= display
+            .is_some_and(|display| display.is_ruby_part() || display == DisplayMode::BlockRuby);
         let is_control = node.kind == BoxKind::Replaced && self.meta_of(&node).is_form_control;
         let idx = self.boxes.alloc(node);
         let id = BoxId::from_index(idx).expect("box arena index must fit in BoxId");
@@ -560,6 +567,11 @@ impl BoxTree {
             self.form_controls.push(id);
         }
         id
+    }
+
+    /// Add a control that is no replaced box, so that a change of its state is noticed.
+    pub(crate) fn note_form_control(&mut self, id: BoxId) {
+        self.form_controls.push(id);
     }
 
     pub(crate) fn form_controls(&self) -> &[BoxId] {
@@ -647,6 +659,16 @@ impl BoxTree {
         self.pseudo_sources.insert(id, source);
     }
 
+    /// Record the image URL of a generated replaced box, which has no DOM node to find it by.
+    pub fn set_content_image_url(&mut self, id: BoxId, url: String) {
+        self.content_images.insert(id, url);
+    }
+
+    /// The image URL of the generated replaced box `id`, for paint.
+    pub fn content_image_url(&self, id: BoxId) -> Option<&str> {
+        self.content_images.get(&id).map(String::as_str)
+    }
+
     /// Allocate the box of a `::first-letter`, to which the caller appends the text box. Unlike
     /// `set_pseudo_source`, this takes a source that can inherit from another box than `origin`.
     pub fn alloc_first_letter(
@@ -708,10 +730,12 @@ impl BoxTree {
         if node.kind != BoxKind::Text || node.is_outside_marker() {
             return false;
         }
-        let marker = self
-            .pseudo_sources
-            .get(&id)
-            .is_some_and(|source| source.pseudo == PseudoElement::Marker);
+        let marker = self.pseudo_sources.get(&id).is_some_and(|source| {
+            matches!(
+                source.pseudo,
+                PseudoElement::Marker | PseudoElement::PickerIcon
+            )
+        });
         marker
             && matches!(
                 self.style_by_id(node.style_id).list_style_type,

@@ -96,10 +96,10 @@ const REUSES: &[Reuse] = &[
         is_reused: true,
     },
     Reuse {
-        name: "a float at a place that rounding can change",
+        name: "a float below lines of a fractional height",
         css: "i{float:left;width:9px;height:20px} p{line-height:11.3px}",
         body: "<p id='x'>one</p><div><i></i>text</div>",
-        is_reused: false,
+        is_reused: true,
     },
     Reuse {
         name: "a float that a later margin can still move",

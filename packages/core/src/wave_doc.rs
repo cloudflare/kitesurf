@@ -33,7 +33,7 @@ use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
 use wave_layout::restyle::RestyleEffect;
 use wave_layout::style_extract::{
-    extract_box_style, BoxStyle, ContentPiece, DisplayMode, FontFamilyEntry,
+    extract_box_style, BoxStyle, ContentPiece, DisplayMode, FontFamilyEntry, MAX_CONTENT_IMAGES,
 };
 use wave_layout::LayoutEngine;
 use wave_paint::{DisplayListBuilder, Rgba8};
@@ -57,6 +57,24 @@ const DEFAULT_BASE_URL: &str = "https://kitesurf.local/";
 const MAX_IMAGE_RGBA_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_IMAGE_DECODE_BYTES: u64 = MAX_IMAGE_RGBA_BYTES * 2;
 const DEFAULT_DECODE_MAX_DIM: u32 = 600;
+/// Margin beyond each viewport edge (in CSS pixels) within which `loading="lazy"` images load.
+pub(crate) const LAZY_IMAGE_MARGIN_PX: f32 = 1250.0;
+
+/// Whether a box in viewport coordinates lies within the lazy-loading margin of the viewport.
+pub(crate) fn rect_within_lazy_viewport(
+    rect: PhysicalRect,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> bool {
+    let left = rect.x;
+    let top = rect.y;
+    let right = rect.x + rect.width.max(0.0);
+    let bottom = rect.y + rect.height.max(0.0);
+    right >= -LAZY_IMAGE_MARGIN_PX
+        && left <= viewport_width + LAZY_IMAGE_MARGIN_PX
+        && bottom >= -LAZY_IMAGE_MARGIN_PX
+        && top <= viewport_height + LAZY_IMAGE_MARGIN_PX
+}
 
 /// Decoded image resource attached to an image node or background URL.
 #[derive(Clone)]
@@ -82,7 +100,7 @@ pub enum CoreImageData {
 }
 
 impl CoreImageData {
-    fn natural_size(&self) -> NaturalSize {
+    pub(crate) fn natural_size(&self) -> NaturalSize {
         match self {
             Self::Raster { width, height, .. } => NaturalSize {
                 width: Some(*width as f32),
@@ -217,6 +235,7 @@ fn resolve_document_url(base_url: &str) -> Url {
 pub struct DocumentStream {
     stream: wave_dom::parse::ParseStream,
     dark: bool,
+    default_style: Option<String>,
 }
 
 impl DocumentStream {
@@ -229,7 +248,16 @@ impl DocumentStream {
         };
         let stream =
             wave_dom::parse::ParseStream::new(resolve_document_url(base_url), viewport, scripting);
-        Self { stream, dark }
+        Self {
+            stream,
+            dark,
+            default_style: None,
+        }
+    }
+
+    /// Record the HTTP `Default-Style` response header for this document.
+    pub fn set_default_style(&mut self, value: &str) {
+        self.default_style = (!value.is_empty()).then(|| value.to_owned());
     }
 
     /// Feed the next bytes of the source, which may end inside a character.
@@ -245,7 +273,8 @@ impl DocumentStream {
         pending_redraw: Arc<AtomicBool>,
         dims_only_images: bool,
     ) -> WaveDoc {
-        let dom = self.stream.finish();
+        let mut dom = self.stream.finish();
+        dom.apply_initial_default_style(self.default_style.as_deref());
         let mut doc =
             WaveDoc::from_document_with(dom, fonts, net_provider, pending_redraw, dims_only_images);
         doc.dom.set_color_scheme(self.dark);
@@ -272,6 +301,10 @@ pub struct WaveDoc {
     /// The nodes that wait for each URL. `image_node_urls` has the URL of a node, so that none of
     /// the others is looked at when it goes.
     pub pending_images: FxHashMap<String, FxHashSet<NodeId>>,
+    /// `<img>` nodes with `loading="lazy"` waiting to come within the viewport margin.
+    deferred_lazy_images: FxHashSet<NodeId>,
+    /// A full-document pass loads deferred lazy images wherever they are.
+    force_lazy_images: bool,
     pub image_node_urls: FxHashMap<NodeId, Arc<str>>,
     /// How many image pixels make one CSS pixel; only nodes where it is not 1 are listed.
     image_densities: FxHashMap<NodeId, f64>,
@@ -284,6 +317,7 @@ pub struct WaveDoc {
     svg_changes: FxHashSet<NodeId>,
     pub(crate) svg_measurements: SvgMeasurements,
     marker_image_urls: FxHashSet<String>,
+    content_image_urls: FxHashSet<String>,
     pub requested_stylesheets: FxHashSet<String>,
     pub pending_redraw: Arc<AtomicBool>,
     pub last_resolve_layout_changed: bool,
@@ -534,6 +568,8 @@ impl WaveDoc {
             iframe_images: FxHashMap::default(),
             svgs: InlineSvgs::default(),
             pending_images: FxHashMap::default(),
+            deferred_lazy_images: FxHashSet::default(),
+            force_lazy_images: false,
             image_node_urls: FxHashMap::default(),
             image_densities: FxHashMap::default(),
             pending_background_images: FxHashSet::default(),
@@ -543,6 +579,7 @@ impl WaveDoc {
             svg_changes: FxHashSet::default(),
             svg_measurements: SvgMeasurements::default(),
             marker_image_urls: FxHashSet::default(),
+            content_image_urls: FxHashSet::default(),
             requested_stylesheets: FxHashSet::default(),
             pending_redraw: Arc::new(AtomicBool::new(false)),
             last_resolve_layout_changed: false,
@@ -683,7 +720,7 @@ impl WaveDoc {
 
     /// Detach `node` and drop resource state for its subtree.
     pub fn detach_node(&mut self, node: NodeId) {
-        let had_style = self.subtree_has_active_style_sheet(node);
+        let had_style = self.dom.has_owned_style_under(node, true);
         self.on_subtree_detached(node);
         self.dom.detach_node(node);
         if had_style {
@@ -691,30 +728,26 @@ impl WaveDoc {
         }
     }
 
+    /// Detach every child of `parent`, dropping their resource state first.
+    pub fn detach_all_children(&mut self, parent: NodeId) -> Vec<NodeId> {
+        let had_style = self.dom.has_owned_style_under(parent, false);
+        self.cleanup_detached_resources(parent, false);
+        let detached = self.dom.detach_all_children(parent);
+        if had_style {
+            self.flush_style_invalidations();
+        }
+        detached
+    }
+
     /// Remove and free `node`'s subtree, dropping its resource state first.
     pub fn remove_node(&mut self, node: NodeId) {
-        let had_style = self.subtree_has_active_style_sheet(node);
+        let had_style = self.dom.has_owned_style_under(node, true);
         self.on_subtree_detached(node);
         self.dom.remove_node(node);
         self.dom.release_scratch();
         if had_style {
             self.flush_style_invalidations();
         }
-    }
-
-    fn subtree_has_active_style_sheet(&self, root: NodeId) -> bool {
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            let is_style = self
-                .dom
-                .element(id)
-                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "style");
-            if is_style && self.dom.owns_stylesheet(id) {
-                return true;
-            }
-            stack.extend(self.child_nodes(id));
-        }
-        false
     }
 
     fn flush_style_invalidations(&mut self) {
@@ -774,6 +807,9 @@ impl WaveDoc {
         self.dom.set_color_scheme(dark);
         if old.width != width || old.height != height || old_dark != dark {
             self.refresh_responsive_images();
+        }
+        if old.width != width || old.height != height {
+            self.enqueue_visible_lazy_images();
         }
     }
 
@@ -956,6 +992,7 @@ impl WaveDoc {
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    #[allow(clippy::drop_non_drop)]
     fn resolve_style_and_svgs(&mut self, now: f64, update: SvgUpdate) -> bool {
         self.last_resolve_now = now;
         self.dom.settle_child_lists();
@@ -1013,46 +1050,69 @@ impl WaveDoc {
         let mut has_new_highlight = false;
         // Only the changed element itself is dirty. Those that match, follow or inherit from it
         // get new styles as well, and the oldest style of each is the one on screen.
-        let mut compared = FxHashSet::default();
+        let mut compared = FxHashSet::with_capacity_and_hasher(restyled.len(), Default::default());
         for (id, old_all) in &restyled {
             let id = *id;
             if !compared.insert(id) {
                 continue;
             }
+            let Some(el) = self.dom.element(id) else {
+                continue;
+            };
             // What an inline SVG holds has no boxes, and only shows in the snapshot of its root.
             // `svgs` has those that changed.
-            let svg = inline_svg_root(&self.dom, id);
-            if svg.is_some_and(|root| root != id) {
+            if el.ns.is_svg() && inline_svg_root(&self.dom, id).is_some_and(|root| root != id) {
                 continue;
             }
-            let Some(new_all) = element_styles(&self.dom, id) else {
-                continue;
-            };
+            let may_have_part = el.ns.is_html()
+                && (el.local_name == local_name!("select")
+                    || el.local_name == local_name!("input"));
+            let unstored_part = may_have_part && self.dom.has_unstored_part(id);
+            let data = el.stylo_data.borrow();
+            let new_all = &data.styles;
             let Some(new) = new_all.get_primary() else {
+                drop(data);
                 continue;
             };
-            has_new_highlight |= shows_selection && highlight_changed(old_all, &new_all);
-            let filter_reach = filter_reach(&new_all);
-            if filter_reach > 0.0 {
-                self.filter_reaches.insert(id, filter_reach);
-            } else if !self.filter_reaches.is_empty() {
-                self.filter_reaches.remove(&id);
+            let no_pseudos = old_all.pseudos.is_empty() && new_all.pseudos.is_empty();
+            let old_primary = old_all.get_primary();
+            if shows_selection && !no_pseudos {
+                has_new_highlight |= highlight_changed(old_all, new_all);
             }
-            let Some(old) = old_all.get_primary() else {
+            let effects_changed = !no_pseudos
+                || old_primary
+                    .is_none_or(|old| !std::ptr::eq(old.get_effects(), new.get_effects()));
+            if effects_changed {
+                let reach = filter_reach(new_all);
+                if reach > 0.0 {
+                    self.filter_reaches.insert(id, reach);
+                } else if !self.filter_reaches.is_empty() {
+                    self.filter_reaches.remove(&id);
+                }
+            }
+            let Some(old) = old_primary else {
+                drop(data);
                 has_untracked_mutation = true;
                 continue;
             };
-            let pseudo = BOX_PSEUDOS
-                .iter()
-                .chain([&PseudoElement::FirstLine])
-                .map(|pseudo| {
-                    let old = old_all.pseudos.get(pseudo).map(|style| &**style);
-                    let restyled = new_all.pseudos.get(pseudo).map(|style| &**style);
-                    pseudo_change(new, old, restyled)
-                })
-                .max()
-                .unwrap_or(PseudoChange::None);
-            if pseudo == PseudoChange::Layout {
+            let pseudo = if no_pseudos {
+                PseudoChange::None
+            } else {
+                BOX_PSEUDOS
+                    .iter()
+                    .chain([&PseudoElement::FirstLine])
+                    .map(|pseudo| {
+                        let old = old_all.pseudos.get(pseudo).map(|style| &**style);
+                        let restyled = new_all.pseudos.get(pseudo).map(|style| &**style);
+                        pseudo_change(new, old, restyled)
+                    })
+                    .max()
+                    .unwrap_or(PseudoChange::None)
+            };
+            // The button in a file input and the icon of a select have no stored style that could
+            // tell what changed, and the size of the control follows from them.
+            if pseudo == PseudoChange::Layout || unstored_part {
+                drop(data);
                 changed_nodes.push(id);
                 self.dom.mark_layout_dirty(id);
                 layout_style_changed = true;
@@ -1064,7 +1124,9 @@ impl WaveDoc {
                 ink_nodes.push(id);
             }
             paints_outside_boxes |= pseudo == PseudoChange::Far;
-            moves |= old.get_svg().clip_path != new.get_svg().clip_path;
+            if !std::ptr::eq(old.get_svg(), new.get_svg()) {
+                moves |= old.get_svg().clip_path != new.get_svg().clip_path;
+            }
             let RestyledLook {
                 change,
                 mut effect,
@@ -1073,6 +1135,7 @@ impl WaveDoc {
             if self.layout.is_resized_by_paint(id, old, new) {
                 effect = RestyleEffect::Layout;
             }
+            drop(data);
             match effect {
                 RestyleEffect::None => {}
                 RestyleEffect::Opacity => self.restyled.faded.push(id),
@@ -1258,6 +1321,7 @@ impl WaveDoc {
         if is_up_to_date {
             self.lay_out_fields();
             self.reveal_caret();
+            self.enqueue_visible_lazy_images();
             return;
         }
         for node in restyled.faded {
@@ -1272,6 +1336,7 @@ impl WaveDoc {
         self.seen_scroll = self.layout.scroll().clone();
         self.lay_out_fields();
         self.reveal_caret();
+        self.enqueue_visible_lazy_images();
     }
 
     /// Lay out what the user or a script put into text fields. Their boxes stay, so a letter costs
@@ -1369,6 +1434,7 @@ impl WaveDoc {
         });
         if old.width != width || old.height != height {
             self.refresh_responsive_images();
+            self.enqueue_visible_lazy_images();
         }
     }
 
@@ -1600,6 +1666,7 @@ impl WaveDoc {
             .select_image_source(node)
             .and_then(|source| Some((self.resolve_url(&source.url)?, source.density)));
         let Some((resolved, density)) = resolved else {
+            self.deferred_lazy_images.remove(&node);
             self.remove_pending_image_node(node);
             self.clear_image_for_node(node);
             return;
@@ -1612,6 +1679,7 @@ impl WaveDoc {
             .get(&resolved)
             .is_some_and(|waiting| waiting.contains(&node));
         if same_url && (already_loaded || already_pending) {
+            self.deferred_lazy_images.remove(&node);
             return;
         }
         self.remove_pending_image_node(node);
@@ -1621,10 +1689,19 @@ impl WaveDoc {
             self.image_densities.insert(node, density);
         }
         if let Some((url, cached)) = self.image_cache.get_key_value(&*resolved) {
+            self.deferred_lazy_images.remove(&node);
             let (url, cached) = (url.clone(), cached.clone());
             self.apply_image_to_node(&url, node, cached, 0);
             return;
         }
+        if !self.force_lazy_images && self.is_lazy_image(node) && !self.is_lazy_image_near_viewport(node) {
+            self.deferred_lazy_images.insert(node);
+            if self.image_node_urls.contains_key(&node) || self.images.contains_key(&node) {
+                self.clear_image_for_node(node);
+            }
+            return;
+        }
+        self.deferred_lazy_images.remove(&node);
         let pending_exists = self.pending_images.contains_key(&resolved)
             || self.pending_background_images.contains(&resolved)
             || self.pending_svg_images.contains(&resolved);
@@ -1638,6 +1715,62 @@ impl WaveDoc {
         self.set_image_placeholder(node, url);
         if !pending_exists {
             self.fetch_resource(resolved, "Image", Some(node), None);
+        }
+    }
+
+    fn is_lazy_image(&self, node: NodeId) -> bool {
+        self.dom
+            .attr(node, &local_name!("loading"))
+            .is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
+    }
+
+    fn is_lazy_image_near_viewport(&self, node: NodeId) -> bool {
+        let Some(rect) = wave_layout::query::bounding_client_rect(
+            self.layout.fragments(),
+            node,
+            self.layout.scroll(),
+        ) else {
+            return false;
+        };
+        let viewport = self.dom.viewport();
+        rect_within_lazy_viewport(rect, viewport.width.max(0.0), viewport.height.max(0.0))
+    }
+
+    /// Request every deferred `loading="lazy"` image, for a print or a full-document pass.
+    pub fn load_all_deferred_lazy_images(&mut self) {
+        if self.deferred_lazy_images.is_empty() {
+            return;
+        }
+        let candidates = in_id_order(self.deferred_lazy_images.iter().copied());
+        self.deferred_lazy_images.clear();
+        self.force_lazy_images = true;
+        for node in candidates {
+            if self.dom.is_in_document(node) {
+                self.load_image_for_node(node);
+            }
+        }
+        self.force_lazy_images = false;
+    }
+
+    /// Enqueue deferred `loading="lazy"` images that entered the viewport margin or lost `lazy`.
+    pub(crate) fn enqueue_visible_lazy_images(&mut self) {
+        if self.deferred_lazy_images.is_empty() {
+            return;
+        }
+        let candidates = in_id_order(self.deferred_lazy_images.iter().copied());
+        let mut ready = Vec::new();
+        for node in candidates {
+            if !self.dom.is_in_document(node) {
+                self.deferred_lazy_images.remove(&node);
+                continue;
+            }
+            if !self.is_lazy_image(node) || self.is_lazy_image_near_viewport(node) {
+                ready.push(node);
+            }
+        }
+        for node in ready {
+            self.deferred_lazy_images.remove(&node);
+            self.load_image_for_node(node);
         }
     }
 
@@ -2278,10 +2411,16 @@ impl WaveDoc {
         if update == SvgUpdate::None {
             // This flush clears the marks of `style_dirty`, while those of `mutated` stay until
             // the next layout.
-            let restyled = restyled.iter().map(|&(node, _)| node);
-            let changed = restyled.chain(style_dirty.iter().copied());
+            for &(node, _) in restyled {
+                if self.dom.element(node).is_some_and(|el| el.ns.is_svg())
+                    && inline_svg_root(&self.dom, node).is_some()
+                {
+                    self.svg_changes.insert(node);
+                }
+            }
             let in_svg = |node: &NodeId| inline_svg_root(&self.dom, *node).is_some();
-            self.svg_changes.extend(changed.filter(in_svg));
+            self.svg_changes
+                .extend(style_dirty.iter().copied().filter(in_svg));
             return SvgChanges::default();
         }
         let noted = std::mem::take(&mut self.svg_changes).into_iter();
@@ -2743,6 +2882,7 @@ impl WaveDoc {
     /// Scan initial link, image, and inline SVG nodes and queue their resources.
     pub fn scan_initial_resources(&mut self) {
         self.dom.refresh_base_url();
+        self.dom.apply_initial_default_style(None);
         let nodes = self.dom.iter_nodes().map(|(id, _)| id);
         let nodes: Vec<NodeId> = nodes.filter(|&id| may_load(&self.dom, id)).collect();
         count_visits(nodes.len());
@@ -2839,19 +2979,172 @@ impl WaveDoc {
 
     /// Remove resource state for a subtree leaving the document tree.
     pub fn on_subtree_detached(&mut self, root: NodeId) {
+        self.cleanup_detached_resources(root, true);
+    }
+
+    fn cleanup_detached_resources(&mut self, root: NodeId, include_root: bool) {
         self.note_svg_change(root);
-        let mut stack = vec![root];
+        let total = self.pending_link_stylesheets.len()
+            + self.loaded_stylesheets.len()
+            + self.loaded_stylesheet_media.len()
+            + self.images.len()
+            + self.deferred_lazy_images.len()
+            + self.image_node_urls.len()
+            + self.image_densities.len()
+            + self.canvas_images.len()
+            + self.filter_reaches.len()
+            + self.iframe_images.len()
+            + self.svgs.len()
+            + self.svg_measurements.len()
+            + self.svg_images.len();
+        if total == 0 {
+            return;
+        }
+        if total <= 32 {
+            let pending_links: Vec<NodeId> = self
+                .pending_link_stylesheets
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in pending_links {
+                self.take_pending_link(node);
+            }
+            let loaded_links: Vec<NodeId> = self
+                .loaded_stylesheets
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in loaded_links {
+                self.clear_loaded_link(node);
+            }
+            let loaded_media: Vec<NodeId> = self
+                .loaded_stylesheet_media
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in loaded_media {
+                self.clear_loaded_link(node);
+            }
+            let images: Vec<NodeId> = self
+                .images
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in images {
+                self.images.remove(&node);
+            }
+            let image_nodes: Vec<NodeId> = self
+                .image_node_urls
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in image_nodes {
+                self.remove_pending_image_node(node);
+                self.image_node_urls.remove(&node);
+                self.image_densities.remove(&node);
+            }
+            let deferred_lazy: Vec<NodeId> = self
+                .deferred_lazy_images
+                .iter()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in deferred_lazy {
+                self.deferred_lazy_images.remove(&node);
+            }
+            let densities: Vec<NodeId> = self
+                .image_densities
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in densities {
+                self.image_densities.remove(&node);
+            }
+            let canvases: Vec<NodeId> = self
+                .canvas_images
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in canvases {
+                self.canvas_images.remove(&node);
+            }
+            let filters: Vec<NodeId> = self
+                .filter_reaches
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in filters {
+                self.filter_reaches.remove(&node);
+            }
+            let iframes: Vec<NodeId> = self
+                .iframe_images
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in iframes {
+                self.iframe_images.remove(&node);
+            }
+            let svgs: Vec<NodeId> = self
+                .svgs
+                .keys()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in svgs {
+                self.svgs.leave(node);
+            }
+            let measured: Vec<NodeId> = self
+                .svg_measurements
+                .keys()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in measured {
+                self.svg_measurements.drop_svg(node);
+            }
+            if !self.svg_images.is_empty() {
+                let dom = &self.dom;
+                for image in self.svg_images.values_mut() {
+                    image
+                        .refs
+                        .retain(|(r, _)| !dom.is_descendant_of(*r, root, include_root));
+                }
+            }
+            return;
+        }
+        let mut stack = Vec::new();
+        if include_root {
+            stack.push(root);
+        }
+        let mut child = self.dom.links(root).and_then(|links| links.first_child());
+        while let Some(id) = child {
+            stack.push(id);
+            child = self.dom.links(id).and_then(|links| links.next_sibling);
+        }
+        let track_svg = !self.svg_images.is_empty();
         let mut detached = FxHashSet::default();
         while let Some(id) = stack.pop() {
-            let children = self.child_nodes(id);
-            stack.extend(children);
+            if track_svg {
+                detached.insert(id);
+            }
+            let mut child = self.dom.links(id).and_then(|links| links.first_child());
+            while let Some(child_id) = child {
+                child = self
+                    .dom
+                    .links(child_id)
+                    .and_then(|links| links.next_sibling);
+                stack.push(child_id);
+            }
             self.take_pending_link(id);
             self.clear_loaded_link(id);
-            detached.insert(id);
-        }
-        let mut holds_svg = false;
-        for &id in &detached {
-            holds_svg |= self.dom.element(id).is_some_and(|el| el.ns.is_svg());
+            self.deferred_lazy_images.remove(&id);
             self.remove_pending_image_node(id);
             self.images.remove(&id);
             self.image_node_urls.remove(&id);
@@ -2862,11 +3155,9 @@ impl WaveDoc {
             self.svgs.leave(id);
             self.svg_measurements.drop_svg(id);
         }
-        if holds_svg {
-            // The next flush drops the images without any. An SVG that moves is gone only until
-            // then, and must not load them again.
+        if track_svg {
             for image in self.svg_images.values_mut() {
-                image.refs.retain(|(root, _)| !detached.contains(root));
+                image.refs.retain(|(r, _)| !detached.contains(r));
             }
         }
     }
@@ -2908,6 +3199,8 @@ impl WaveDoc {
                     self.scan_img_node(id);
                 } else if html && &*name == "source" {
                     self.reload_picture_for_source(id);
+                } else if html && &*name == "meta" {
+                    self.dom.note_inserted_meta(id);
                 } else if html && &*name == "style" {
                     saw_style = true;
                 } else if svg && &*name == "svg" && is_inline_svg_root(&self.dom, id) {
@@ -2915,7 +3208,7 @@ impl WaveDoc {
                     self.request_svg_images(id);
                 }
             }
-            stack.extend(children.into_iter().map(|child| (child, in_svg)));
+            stack.extend(children.into_iter().rev().map(|child| (child, in_svg)));
         }
         if saw_non_latin {
             self.note_non_latin_text_write();
@@ -3039,34 +3332,67 @@ impl WaveDoc {
         true
     }
 
-    /// Request the images that new styles name. Returns whether a list marker gained its image:
-    /// that changes boxes, so it has to happen here, between the cascade and layout.
+    /// Request the images that new styles name. Returns whether a list marker or a `content`
+    /// image gained its size: that changes boxes, so it has to happen here, between the cascade
+    /// and layout.
+    #[allow(clippy::drop_non_drop)]
     fn discover_css_images(&mut self, restyled: &[(NodeId, ElementStyles)]) -> bool {
         let mut urls = Vec::new();
-        for &(id, _) in restyled {
-            let Some(styles) = element_styles(&self.dom, id) else {
+        let mut content_urls = Vec::new();
+        for (id, old_all) in restyled {
+            let Some(el) = self.dom.element(*id) else {
                 continue;
             };
-            collect_css_image_urls(&styles, &mut urls);
+            let data = el.stylo_data.borrow();
+            let styles = &data.styles;
+            let no_pseudos = old_all.pseudos.is_empty() && styles.pseudos.is_empty();
+            let same_images = no_pseudos
+                && old_all
+                    .get_primary()
+                    .zip(styles.get_primary())
+                    .is_some_and(|(old, new)| {
+                        std::ptr::eq(old.get_background(), new.get_background())
+                            && std::ptr::eq(old.get_border(), new.get_border())
+                            && std::ptr::eq(old.get_svg(), new.get_svg())
+                            && std::ptr::eq(old.get_list(), new.get_list())
+                            && std::ptr::eq(old.get_counters(), new.get_counters())
+                            && (std::ptr::eq(old.get_box(), new.get_box())
+                                || !new.get_box().display.is_list_item())
+                    });
+            if same_images {
+                drop(data);
+                continue;
+            }
+            collect_css_image_urls(styles, &mut urls);
+            collect_element_content_urls(styles, &mut content_urls);
             let marker = styles
                 .get_primary()
                 .and_then(|primary| marker_image_url(primary));
             if let Some(url) = marker.filter(|&url| !self.marker_image_urls.contains(url)) {
                 self.marker_image_urls.insert(url.to_string());
             }
+            drop(data);
+        }
+        for url in content_urls {
+            self.content_image_urls.insert(url);
         }
         for url in urls {
             self.request_image_url(&url);
         }
         // An image can arrive long after the style that names it, and restyles nothing then.
-        // Pages have few marker images, so asking for each of them costs less than a mark.
-        let mut markers_changed = false;
-        for url in &self.marker_image_urls {
+        // Pages have few marker and content images, so asking for each costs less than a mark.
+        let mut images_changed = false;
+        for url in &self.content_image_urls {
             if let Some(image) = self.image_cache.get(url.as_str()) {
-                markers_changed |= self.dom.set_marker_image_size(url, image.natural_size());
+                images_changed |= self.dom.set_content_image_size(url, image.natural_size());
             }
         }
-        markers_changed
+        for url in &self.marker_image_urls {
+            if let Some(image) = self.image_cache.get(url.as_str()) {
+                images_changed |= self.dom.set_marker_image_size(url, image.natural_size());
+            }
+        }
+        images_changed
     }
 
     fn scan_link_node(&mut self, node: NodeId) {
@@ -3277,6 +3603,33 @@ impl WaveDoc {
         clip: PhysicalRect,
         omit_bg: bool,
     ) {
+        self.paint_with(scene, clip, omit_bg, false);
+    }
+
+    /// Paint what the viewport shows in `clip` to the same place of `scene`, and nothing around it.
+    pub(crate) fn paint_page_part(&mut self, scene: &mut RecordingScene, clip: PhysicalRect) {
+        use anyrender::PaintScene as _;
+
+        let (left, top) = (f64::from(clip.x), f64::from(clip.y));
+        let (right, bottom) = (left + f64::from(clip.width), top + f64::from(clip.height));
+        let shape = kurbo::Rect::new(left, top, right, bottom);
+        scene.push_clip_layer(peniko::Fill::NonZero, kurbo::Affine::IDENTITY, &shape);
+        self.paint_page(scene, clip);
+        scene.pop_layer();
+    }
+
+    /// Paint a page that shows only the rows in `clip`, without the lines just outside them.
+    pub(crate) fn paint_page(&mut self, scene: &mut RecordingScene, clip: PhysicalRect) {
+        self.paint_with(scene, clip, true, true);
+    }
+
+    fn paint_with(
+        &mut self,
+        scene: &mut RecordingScene,
+        clip: PhysicalRect,
+        omit_bg: bool,
+        is_page_part: bool,
+    ) {
         self.layout.shape_visible_fields(&self.dom, &mut self.text);
         let viewport = self.dom.viewport();
         let root_scroll = self
@@ -3296,7 +3649,11 @@ impl WaveDoc {
         builder.set_omit_background(omit_bg);
         {
             let provider = WaveResourceProvider { doc: self };
-            let mut sink = WaveRecordingSink::for_frame(scene, self, clip);
+            let mut sink = if is_page_part {
+                WaveRecordingSink::for_page_part(scene, self, clip)
+            } else {
+                WaveRecordingSink::for_frame(scene, self, clip)
+            };
             builder.paint_document_with_resources(
                 &self.dom,
                 self.layout.fragments(),
@@ -3366,6 +3723,43 @@ fn collect_css_image_urls(styles: &ElementStyles, urls: &mut Vec<String>) {
         if let Some(styles) = styles.pseudos.get(&pseudo) {
             collect_background_urls(styles, urls);
         }
+    }
+    collect_element_content_urls(styles, urls);
+}
+
+/// The `content: url()` images of an element and its pseudo-elements.
+fn collect_element_content_urls(styles: &ElementStyles, urls: &mut Vec<String>) {
+    if let Some(primary) = styles.get_primary() {
+        collect_content_urls(primary, urls);
+    }
+    for pseudo in BOX_PSEUDOS {
+        if let Some(styles) = styles.pseudos.get(&pseudo) {
+            collect_content_urls(styles, urls);
+        }
+    }
+}
+
+fn collect_content_urls(styles: &ComputedValues, urls: &mut Vec<String>) {
+    let style::values::computed::Content::Items(items) = styles.get_content() else {
+        return;
+    };
+    let end = items.alt_start.min(items.items.len());
+    let mut images = 0usize;
+    for item in &items.items[..end] {
+        let style::values::computed::ContentItem::Image(image) = item else {
+            continue;
+        };
+        let style::values::generics::image::GenericImage::Url(url) = image else {
+            continue;
+        };
+        let Some(parsed) = url.url() else {
+            continue;
+        };
+        if images >= MAX_CONTENT_IMAGES {
+            break;
+        }
+        images += 1;
+        urls.push(parsed.as_str().to_string());
     }
 }
 
