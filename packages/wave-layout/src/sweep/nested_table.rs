@@ -104,7 +104,11 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
 
     fn at(&mut self, item: usize, inline: f32, block: Option<f32>) -> KernelSize {
         let space = self.leaf(item, inline);
-        let answer = self.items.answer(item, inline, block, &space, false);
+        let (_, padding, border, _) = self.edges(item);
+        let inset = padding[1] + padding[3] + border[1] + border[3];
+        let answer = self
+            .items
+            .answer(item, (inline - inset).max(0.0), block, &space, false);
         self.last[item] = Some(Question { inline, block });
         KernelSize {
             block: answer.size.block,
@@ -206,19 +210,24 @@ impl Adapter for Scratch {
         // Final placement of the cells and captions: the same question, now with its records.
         for (i, question) in self.last.iter().enumerate() {
             let Some(question) = question else { continue };
+            let (id, padding, border, force_content) = if i < parts.cells.len() {
+                let laid = &laid[i];
+                (
+                    laid.cell.box_id,
+                    laid.padding,
+                    laid.border,
+                    laid.force_content,
+                )
+            } else {
+                let s = items.children[i].style;
+                (
+                    parts.items[i],
+                    padding_edges(s, caption_basis),
+                    edges(s.border),
+                    true,
+                )
+            };
             let space = {
-                let (id, padding, border, force_content) = if i < parts.cells.len() {
-                    let laid = &laid[i];
-                    (laid.cell.box_id, laid.padding, laid.border, laid.force_content)
-                } else {
-                    let s = items.children[i].style;
-                    (
-                        parts.items[i],
-                        padding_edges(s, caption_basis),
-                        edges(s.border),
-                        true,
-                    )
-                };
                 let style = items.children[i].style;
                 let boxes = items.sweep.islands.layout.boxes;
                 let mut ctx = items.sweep.context();
@@ -233,7 +242,9 @@ impl Adapter for Scratch {
                 };
                 run.leaf_space(id, question.inline, padding, border, force_content)
             };
-            items.answer(i, question.inline, question.block, &space, true);
+            let inset = padding[1] + padding[3] + border[1] + border[3];
+            let content = (question.inline - inset).max(0.0);
+            items.answer(i, content, question.block, &space, true);
         }
         emit(items, &parts, &self.out, &laid);
         self.chosen = Some(self.out.inline_size);
@@ -345,17 +356,19 @@ fn emit(items: &mut Items<'_, '_, '_>, parts: &TableParts, out: &TableOut, laid:
             (table, PhysicalRect::default())
         };
         let shift_y = shifts.get(i).copied().unwrap_or(0.0);
+        let range = (live.end.block - live.start.block) as usize;
         if let Some(root) = sorted.blocks.get_mut(at) {
             root.parent = parent;
             root.x = rect.x - origin.x;
-            root.y = rect.y - origin.y + shift_y;
+            root.y = rect.y - origin.y;
             root.width = rect.width;
             root.height = rect.height;
             root.reach_bottom = root.reach_bottom.max(rect.height);
-            if shift_y != 0.0 {
-                for block in sorted.blocks[at + 1..].iter_mut() {
-                    block.y += shift_y;
-                }
+        }
+        if shift_y != 0.0 {
+            let end = (at + range).min(sorted.blocks.len());
+            for block in sorted.blocks[at + 1..end].iter_mut() {
+                block.y += shift_y;
             }
         }
         if kind == "cell" {
@@ -447,4 +460,3 @@ fn cell_shifts(
     }
     shifts
 }
-

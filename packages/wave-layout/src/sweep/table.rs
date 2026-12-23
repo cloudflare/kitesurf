@@ -933,13 +933,19 @@ pub(in crate::sweep) struct Ask {
 
 /// The question a table is asked in a parent's constraint space, as `layout_table` asks it.
 pub(in crate::sweep) fn ask(space: &ConstraintSpace, style: &BoxStyle, is_item: bool) -> Ask {
-    let available = space.fixed_inline.unwrap_or(space.available.inline).max(0.0);
+    let available = space
+        .fixed_inline
+        .unwrap_or(space.available.inline)
+        .max(0.0);
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
     let collapse = style.border_collapse == BorderCollapse::Collapse;
     let imposed = space
         .used_inline
         .filter(|_| {
-            matches!(style.width, LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }) || is_item
+            matches!(
+                style.width,
+                LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }
+            ) || is_item
         })
         .map(|used| {
             let edges = if collapse && is_item {
@@ -1078,11 +1084,7 @@ impl TableParts {
         })
     }
 
-    pub(in crate::sweep) fn input<'a>(
-        &'a self,
-        style: &'a BoxStyle,
-        ask: Ask,
-    ) -> TableInput<'a> {
+    pub(in crate::sweep) fn input<'a>(&'a self, style: &'a BoxStyle, ask: Ask) -> TableInput<'a> {
         TableInput {
             style,
             available: ask.available,

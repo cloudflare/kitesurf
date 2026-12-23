@@ -76,8 +76,20 @@ impl Stats {
             ",\"nested\":{},\"leaves\":{:?},\"flex\":{},\"items\":{},\"at\":{},\"intrinsic\":{},\
              \"liveAt\":{},\"hits\":{},\"reused\":{},\"layouts\":{},\"max\":{},\"twice\":{},\"more\":{},\
              \"grid\":{},\"liveIntrinsic\":{}",
-            self.handled, self.leaves, self.flex, self.items, self.at, self.intrinsic, self.live,
-            self.hits, self.reused, self.layouts, self.max, self.twice, self.more, self.grid,
+            self.handled,
+            self.leaves,
+            self.flex,
+            self.items,
+            self.at,
+            self.intrinsic,
+            self.live,
+            self.hits,
+            self.reused,
+            self.layouts,
+            self.max,
+            self.twice,
+            self.more,
+            self.grid,
             self.live_intrinsic
         )
     }

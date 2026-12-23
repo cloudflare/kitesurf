@@ -550,10 +550,7 @@ impl<'a> Sweep<'a, '_> {
         let own = &self.styles.get(style).style;
         if !matches!(
             own.display,
-            DisplayMode::Flex
-                | DisplayMode::Grid
-                | DisplayMode::Table
-                | DisplayMode::InlineTable
+            DisplayMode::Flex | DisplayMode::Grid | DisplayMode::Table | DisplayMode::InlineTable
         ) || self.has_floats()
         {
             return None;
