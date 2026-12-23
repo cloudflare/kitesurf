@@ -243,6 +243,7 @@ pub(super) struct Quick {
     shaped: ShapedBuffer,
     stack: Vec<Frame>,
     children: Vec<NodeId>,
+    alignment: Alignment,
     pub(super) quick_paragraphs: u32,
     pub(super) fallback_paragraphs: u32,
     pub(super) quick_bytes: u64,
@@ -266,6 +267,7 @@ impl Quick {
             shaped: ShapedBuffer::default(),
             stack: Vec::new(),
             children: Vec::new(),
+            alignment: Alignment::default(),
             quick_paragraphs: 0,
             fallback_paragraphs: 0,
             quick_bytes: 0,
@@ -726,6 +728,7 @@ fn collect_events(
     let (mut seen, mut prior_space) = (false, false);
     flow.clear();
     events.clear();
+    quick.alignment.clear();
     let mut stack = std::mem::take(&mut quick.stack);
     stack.clear();
     for &node in nodes.iter().rev() {
@@ -834,12 +837,15 @@ fn collect_events(
                                 parent.font_size,
                             )
                         };
-                        let child_base = base.child(valign, extents, || ParentMetrics {
-                            ascent: pa,
-                            descent: pd,
-                            x_height: px,
-                            font_size: ps,
-                        });
+                        let child_base =
+                            quick
+                                .alignment
+                                .child(base, valign, extents, || ParentMetrics {
+                                    ascent: pa,
+                                    descent: pd,
+                                    x_height: px,
+                                    font_size: ps,
+                                });
                         let style = boxes.style_by_id(style_id);
                         let skip_edges = &*el.local_name == "li" && !style.has_inline_edges();
                         if !skip_edges {
@@ -1160,6 +1166,7 @@ fn wrap_at_previous_break(
 }
 
 fn line_extents(
+    alignment: &mut Alignment,
     items: &[QItem],
     start: usize,
     end: usize,
@@ -1167,7 +1174,7 @@ fn line_extents(
     plan_height: f32,
 ) -> (f32, f32) {
     let (base_ascent, base_descent, base_line_height) = base;
-    let mut extents = LineExtents::new(Some((base_ascent, base_descent)));
+    alignment.start_line(Some((base_ascent, base_descent)));
     for item in items.get(start..end).unwrap_or(&[]) {
         match item.kind {
             Kind::Text => {
@@ -1176,19 +1183,20 @@ fn line_extents(
                 {
                     continue;
                 }
-                extents.add(item.base, item.over, item.under);
+                alignment.add(item.base, item.over, item.under);
             }
-            Kind::EdgeStart => extents.add(item.base, item.over, item.under),
+            Kind::EdgeStart => alignment.add(item.base, item.over, item.under),
             Kind::EdgeEnd => {}
         }
     }
-    let (ascent, descent) = extents.finish();
+    let (ascent, descent) = alignment.finish_line();
     let extra = (plan_height - (ascent + descent)).max(0.0) * 0.5;
     (ascent + extra, descent + extra)
 }
 
 /// Break the items into lines with the same additions, comparisons and tolerance as `make_plans`.
 fn break_lines(
+    alignment: &mut Alignment,
     items: &[QItem],
     inline: f32,
     indent: f32,
@@ -1273,7 +1281,7 @@ fn break_lines(
             index += 1;
         }
         if shown {
-            let (ascent, descent) = line_extents(items, start, index, base, plan_height);
+            let (ascent, descent) = line_extents(alignment, items, start, index, base, plan_height);
             let height = (ascent + descent).max(plan_height);
             if count == 0 {
                 lines.first = (block, ascent);
@@ -1363,6 +1371,7 @@ pub(super) fn find(
     };
     let strut_height = extents.line_height.max(0.0);
     let lines = break_lines(
+        &mut quick.alignment,
         &quick.items,
         inline,
         indent,

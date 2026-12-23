@@ -117,7 +117,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
 
     fn open_root(&mut self) {
         let doc = self.doc;
-        let mut child = doc.links(doc.root()).and_then(|links| links.first_child);
+        let mut child = doc.links(doc.root()).and_then(|links| links.first_child());
         while let Some(node) = child {
             if let Some(el) = doc.element(node) {
                 if let Some(style) = self.styles.of(el) {
@@ -143,7 +143,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
     }
 
     pub(super) fn first_child(&self, node: NodeId) -> Option<NodeId> {
-        self.doc.links(node)?.first_child
+        self.doc.links(node)?.first_child()
     }
 
     fn visit(&mut self, node: NodeId) {

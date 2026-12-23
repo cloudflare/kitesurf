@@ -285,7 +285,7 @@ impl Sweep<'_, '_> {
                     Role::None => {}
                     Role::Contents => {
                         run.obstacle = run.obstacle.or(Some(Reason::Lines));
-                        inside = links.first_child;
+                        inside = links.first_child();
                     }
                     Role::Inline => {
                         run.has_content = true;

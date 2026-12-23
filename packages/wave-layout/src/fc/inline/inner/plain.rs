@@ -175,6 +175,7 @@ impl<'t> LineFinder<'t> {
                 annotation_space: 0.0,
                 track_ruby: false,
             },
+            &mut s.alignment,
             &mut s.floats,
             &mut ExclusionSpace::new(),
             &mut s.plans,
