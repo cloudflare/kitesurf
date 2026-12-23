@@ -80,11 +80,17 @@ impl Sweep<'_, '_> {
             self.text_lines(index, &run, is_all);
             return;
         };
-        if self.depth != 0 {
-            self.refusal = Some(why);
-            return;
-        }
-        let old = if is_all {
+        let old = if self.depth != 0 {
+            let Some(old) = self.live_lines(index, run.first, is_all, why) else {
+                if run.has_float || why == Reason::Floated {
+                    self.refusal = Some(why);
+                } else {
+                    self.cut_for(index, why);
+                }
+                return;
+            };
+            old
+        } else if is_all {
             self.islands.block(container, why)
         } else {
             self.islands.run(container, run.first, why)
@@ -403,12 +409,19 @@ impl Sweep<'_, '_> {
 
     /// Leave the rest of a block to the old engine.
     pub(super) fn cut(&mut self, index: usize) {
+        self.cut_for(index, Reason::Cut);
+    }
+
+    pub(super) fn cut_for(&mut self, index: usize, why: Reason) {
         let node = self.state.frames[index].node;
-        if self.depth != 0 {
-            self.refusal = Some(Reason::Cut);
+        let old = if self.depth == 0 {
+            self.islands.block(node, why)
+        } else if let Some(old) = self.live_cut(index, why) {
+            old
+        } else {
+            self.refusal = Some(why);
             return;
-        }
-        let old = self.islands.block(node, Reason::Cut);
+        };
         let frame = &mut self.state.frames[index];
         frame.next = None;
         frame.old_height = Some(old.rect.height);
@@ -477,11 +490,14 @@ impl Sweep<'_, '_> {
         let (record, old) = if let Some(result) = self.flow_container(index, node, style) {
             result
         } else {
-            if self.depth != 0 {
-                self.refusal = Some(Reason::Block);
+            let old = if self.depth == 0 {
+                self.islands.block(node, Reason::Block)
+            } else if let Some(old) = self.live_block(index, node) {
+                old
+            } else {
+                self.cut_for(index, Reason::Block);
                 return;
-            }
-            let old = self.islands.block(node, Reason::Block);
+            };
             (self.push_island(index, node, &old), old)
         };
         let entry = self.styles.get(style);
@@ -503,7 +519,10 @@ impl Sweep<'_, '_> {
             through: old.through,
         };
         if ending.through.is_some() {
-            self.collapse(index, ending);
+            let placed = self.collapse(index, ending);
+            if let Some(record) = self.records.blocks.get_mut(record) {
+                record.y = (edge_top + placed) + shift;
+            }
             return;
         }
         let top = Top {

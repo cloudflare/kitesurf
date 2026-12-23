@@ -134,6 +134,7 @@ impl Sweep<'_, '_> {
             return Err("style");
         }
         let mark = self.records.mark();
+        let open = self.work.open.len();
         let saved = std::mem::replace(&mut self.state.frames, self.pool.pop().unwrap_or_default());
         self.depth += 1;
         let index = self.build_frame(node, style, used, parent, true);
@@ -149,6 +150,7 @@ impl Sweep<'_, '_> {
             }
         }
         self.depth -= 1;
+        self.work.open.truncate(open);
         self.state.frames.clear();
         self.pool
             .push(std::mem::replace(&mut self.state.frames, saved));
@@ -164,6 +166,7 @@ impl Sweep<'_, '_> {
 #[derive(Default)]
 pub(super) struct Work<'a> {
     levels: Vec<Level<'a>>,
+    open: Vec<live::Open>,
     fragments: FragmentTree,
     cache: LayoutCache,
     memo: FxHashMap<(BoxId, Given), Answer>,
@@ -484,7 +487,7 @@ impl<'a> Sweep<'a, '_> {
             return None;
         }
         let layout = self.islands.layout;
-        let id = layout.fragments.get(layout.fragment_of(node)?)?.box_id;
+        let id = layout.box_id(node)?;
         let parent = &self.state.frames[index];
         let used = resolve(own, parent.used.width, parent.used.height);
         let mut space = ConstraintSpace::for_viewport(

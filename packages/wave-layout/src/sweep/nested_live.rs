@@ -4,17 +4,145 @@
 
 //! Box metadata and live questions shared by the container adapters and probes.
 
-use super::{Answer, ItemSize, Items, Sweep};
+use wave_dom::NodeId;
+
+use super::{Answer, ItemSize, Items, Mark, Sweep};
 use crate::box_tree::{BoxKind, BoxNode, BoxTree};
-use crate::context::ConstraintSpace;
+use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::flex::helpers::is_oof;
 use crate::fc::LayoutCtx;
-use crate::geometry::WritingMode;
+use crate::geometry::{Direction, WritingMode};
 use crate::style_extract::BoxStyle;
+use crate::sweep::flow::{resolve, Strut};
 use crate::sweep::intrinsic;
-use crate::sweep::island::Island;
-use crate::sweep::record::{NO_BASELINE, RECORD_ANONYMOUS};
+use crate::sweep::island::{Island, Reason, REASONS};
+use crate::sweep::record::{NO_BASELINE, RECORD_ANONYMOUS, RECORD_ISLAND};
 use crate::BoxId;
+
+pub(super) struct Open {
+    start: Mark,
+    next_run: Option<BoxId>,
+}
+
+impl Sweep<'_, '_> {
+    pub(in crate::sweep) fn enter_leaf_scope(&mut self) {
+        self.work.open.push(Open {
+            start: self.records.mark(),
+            next_run: None,
+        });
+    }
+
+    pub(in crate::sweep) fn exit_leaf_scope(&mut self) {
+        self.work.open.pop();
+    }
+
+    // The box tree gives identity and sibling order only, never geometry from the final page.
+    fn run_box(&mut self, parent: BoxId, first: Option<NodeId>) -> Option<BoxId> {
+        let boxes = self.islands.layout.boxes;
+        let open = self.work.open.last_mut()?;
+        let mut next = open.next_run.or(boxes.get(parent)?.first_child);
+        while let Some(id) = next {
+            let node = boxes.get(id)?;
+            next = node.next_sibling;
+            if node.kind != BoxKind::AnonymousBlock {
+                continue;
+            }
+            let start = node.first_child.and_then(|child| boxes.get(child));
+            if start.is_some_and(|start| start.node_id == first) {
+                open.next_run = next;
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn flow_space(&self, index: usize, id: BoxId) -> Option<ConstraintSpace> {
+        let parent = &self.state.frames[index];
+        let width = parent.used.width;
+        let height = parent.used.height;
+        let style = self.islands.layout.boxes.style(id)?;
+        let used = resolve(style, width, height);
+        let top = parent
+            .open
+            .with(parent.pending)
+            .with(Strut::of(used.margin_top));
+        let mut space = ConstraintSpace::for_viewport(
+            width,
+            height.unwrap_or(self.doc.viewport().height),
+            WritingMode::HorizontalTb,
+            Direction::Ltr,
+            self.doc.is_quirks_mode(),
+        );
+        space.is_new_bfc = false;
+        space.pct_block = height;
+        space.fixed_block = None;
+        space.top_strut = top.into();
+        let y = parent.cursor + top.sum() - parent.open.sum();
+        space.fragmentainer_offset = parent.bfc_top + y;
+        space.bfc_inline_offset = used.margin_left;
+        Some(space)
+    }
+
+    fn live_flow(&mut self, index: usize, id: BoxId, why: Reason) -> Option<Island> {
+        let space = self.flow_space(index, id)?;
+        let mut ctx = self.context();
+        let mark = ctx.mark();
+        ctx.suppress_cache = true;
+        let fragment = ctx.layout_child(id, &space, &mut ExclusionSpace::new());
+        let result = Island::from_fragment(ctx.fragments, fragment);
+        ctx.take_back(mark);
+        drop(ctx);
+        let stats = &mut self.records.stats;
+        stats.live += 1;
+        *stats.leaves.entry(REASONS[why as usize].1).or_default() += 1;
+        result
+    }
+
+    pub(in crate::sweep) fn live_block(&mut self, index: usize, node: NodeId) -> Option<Island> {
+        let id = self.islands.layout.box_id(node)?;
+        let mut old = self.live_flow(index, id, Reason::Block)?;
+        let parent = &self.state.frames[index];
+        let style = self.islands.layout.boxes.style(id)?;
+        let used = resolve(style, parent.used.width, parent.used.height);
+        old.rect.x = parent.used.edge_left + used.margin_left + used.shift.0;
+        Some(old)
+    }
+
+    pub(in crate::sweep) fn live_lines(
+        &mut self,
+        index: usize,
+        first: Option<NodeId>,
+        all: bool,
+        why: Reason,
+    ) -> Option<Island> {
+        if matches!(why, Reason::Float | Reason::Floated) {
+            return None;
+        }
+        let node = self.state.frames[index].node;
+        let id = self.islands.layout.box_id(node)?;
+        if all {
+            self.live_flow(index.checked_sub(1)?, id, why)
+        } else {
+            let run = self.run_box(id, first)?;
+            self.live_flow(index, run, why)
+        }
+    }
+
+    pub(in crate::sweep) fn live_cut(&mut self, index: usize, why: Reason) -> Option<Island> {
+        let frame = &self.state.frames[index];
+        let id = self.islands.layout.box_id(frame.node)?;
+        let record = frame.record;
+        let old = self.live_flow(index.checked_sub(1)?, id, why)?;
+        let start = self.work.open.last()?.start;
+        self.records.rollback(start);
+        self.records.blocks.get_mut(record)?.flags |= RECORD_ISLAND;
+        let frame = &mut self.state.frames[index];
+        frame.first_baseline = old.first_baseline;
+        frame.last_baseline = old.last_baseline;
+        frame.reach = (0.0, old.rect.height);
+        Some(old)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::sweep) struct Child<'a> {

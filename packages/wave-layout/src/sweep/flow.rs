@@ -46,6 +46,16 @@ impl Strut {
     }
 }
 
+impl From<Strut> for MarginStrut {
+    fn from(strut: Strut) -> Self {
+        Self {
+            positive: strut.positive,
+            negative: strut.negative,
+            ..Self::default()
+        }
+    }
+}
+
 impl From<MarginStrut> for Strut {
     fn from(strut: MarginStrut) -> Self {
         Self {

@@ -181,6 +181,11 @@ impl<'a, 'r> Sweep<'a, 'r> {
         };
         match (role, style) {
             _ if has_pseudos => self.cut(top),
+            (Role::Block | Role::Island, _)
+                if self.depth != 0 && self.state.frames[top].has(FRAME_MARKER) =>
+            {
+                self.cut_for(top, Reason::Marker);
+            }
             (Role::Block, Some(style)) => {
                 let parent = self.styles.get(self.state.frames[top].style);
                 self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
@@ -332,6 +337,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
             old_height: None,
             flags,
         });
+        if self.depth != 0 {
+            self.enter_leaf_scope();
+        }
         depth as usize
     }
 
@@ -543,6 +551,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let Some(frame) = self.state.frames.pop() else {
             return;
         };
+        if self.depth != 0 {
+            self.exit_leaf_scope();
+        }
         let shift = frame.used.shift.1;
         let mut y = None;
         if let Some(parent) = index.checked_sub(1) {

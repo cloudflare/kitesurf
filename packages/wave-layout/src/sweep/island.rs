@@ -101,13 +101,25 @@ impl OldLayout<'_> {
         Some(offset)
     }
 
+    pub(super) fn box_id(&self, node: NodeId) -> Option<crate::BoxId> {
+        Some(self.fragments.get(self.fragment_of(node)?)?.box_id)
+    }
+
     fn island(&self, id: FragmentId) -> Option<Island> {
-        let fragment = self.fragments.get(id)?;
-        let margin = fragment.margin(self.fragments);
-        let all = self.fragments.collapsed_margin(id);
-        let before_end = self.fragments.collapsed_margin_before_end(id);
+        let mut island = Island::from_fragment(self.fragments, id)?;
+        island.rect = self.exact_rect(id)?;
+        Some(island)
+    }
+}
+
+impl Island {
+    pub(super) fn from_fragment(tree: &FragmentTree, id: FragmentId) -> Option<Self> {
+        let fragment = tree.get(id)?;
+        let margin = fragment.margin(tree);
+        let all = tree.collapsed_margin(id);
+        let before_end = tree.collapsed_margin_before_end(id);
         Some(Island {
-            rect: self.exact_rect(id)?,
+            rect: fragment.border_rect,
             margin_top: margin.top,
             margin_bottom: margin.bottom,
             through: (!all.is_empty()).then(|| (Strut::from(all), Strut::from(before_end))),
