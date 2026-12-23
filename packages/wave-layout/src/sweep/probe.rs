@@ -13,7 +13,9 @@ use wave_text::TextContext;
 
 use super::flow::Frame;
 use super::island::{Island, Islands, OldLayout};
-use super::record::{BlockRecord, Origin, ParagraphRecord, RECORD_ANONYMOUS, RECORD_ISLAND};
+use super::record::{
+    BlockRecord, Origin, ParagraphRecord, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_ISLAND,
+};
 use super::styles::Styles;
 use super::walk::{Records, State, Sweep};
 use crate::box_tree::BoxKind;
@@ -270,11 +272,32 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
             continue;
         }
         let id = old.fragment_of(block.node);
-        let exact = id.and_then(|id| old.exact_rect(id)).unwrap_or_default();
-        let old_rounded = id
+        let mut exact = id.and_then(|id| old.exact_rect(id)).unwrap_or_default();
+        let mut old_rounded = id
             .and_then(|id| old.fragments.get(id))
             .map(|fragment| fragment.border_rect)
             .unwrap_or_default();
+        if block.flags & RECORD_ATOMIC != 0 {
+            let parent = records
+                .blocks
+                .get(block.parent)
+                .and_then(|parent| old.fragment_of(parent.node));
+            let wrapper = id
+                .and_then(|id| old.fragments.get(id))
+                .and_then(|fragment| fragment.parent);
+            if let (Some(parent), Some(wrapper)) = (parent, wrapper) {
+                if wrapper != parent {
+                    if let Some(offset) = old.exact_offset_within(wrapper, parent) {
+                        exact.x = offset.0 + exact.x;
+                        exact.y = offset.1 + exact.y;
+                    }
+                    if let Some(offset) = old.fragments.offset_within(wrapper, parent) {
+                        old_rounded.x = offset.x + old_rounded.x;
+                        old_rounded.y = offset.y + old_rounded.y;
+                    }
+                }
+            }
+        }
         let rounded_same = bits(rounded) == bits(old_rounded);
         let island = block.flags & RECORD_ISLAND != 0;
         if island {

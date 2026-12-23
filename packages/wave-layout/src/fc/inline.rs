@@ -9,6 +9,7 @@ pub mod first_line;
 
 #[rustfmt::skip]
 mod inner {
+mod atomic;
 mod ellipsis;
 mod lines;
 mod plain;
@@ -19,6 +20,7 @@ mod spacing_trim;
 pub(super) mod widths;
 mod wrap_style;
 use ellipsis::{Cut, Room, Shown, ShownGlyphs};
+pub(crate) use atomic::AtomicLayout;
 pub(crate) use plain::{AtomicPos, AtomicSpec, LineFinder, Piece, Pieces};
 pub(crate) use prepared::PreparedInlines;
 use prepared::{prepare, ContentKey, SizeUse};
@@ -6935,7 +6937,7 @@ mod tests {
     }
 }
 }
-pub(crate) use inner::{AtomicPos, AtomicSpec, LineFinder, Piece, Pieces, PreparedInlines};
+pub(crate) use inner::{AtomicLayout, AtomicPos, AtomicSpec, LineFinder, Piece, Pieces, PreparedInlines};
 pub(crate) use inner::widths::Request as WidthsRequest;
 pub(crate) use inner::{
     central_split, computed_unicode_bidi, control_baseline, control_text_size, file_line_metrics,

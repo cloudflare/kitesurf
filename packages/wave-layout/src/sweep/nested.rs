@@ -4,6 +4,8 @@
 
 //! Complete a formatting context without moving the outer walk's cursor.
 
+#[path = "nested_atomic.rs"]
+mod atomic;
 #[path = "nested_flex.rs"]
 mod flex;
 #[path = "nested_grid.rs"]
@@ -25,14 +27,13 @@ pub(in crate::sweep) use self::stats::Stats;
 use super::{PositionedRecord, Records, Sweep, NO_BASELINE, NO_RECORD};
 use crate::box_tree::BoxKind;
 use crate::context::ConstraintSpace;
-use crate::fc::inline::AtomicSpec;
 use crate::fragment::{FragmentTree, LayoutCache};
-use crate::geometry::{PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
-use crate::style_extract::{BoxStyle, DisplayMode, OverflowMode};
+use crate::geometry::{PhysicalRect, WritingMode};
+use crate::style_extract::{BoxStyle, DisplayMode};
 use crate::sweep::flex::{ItemSize, Scratch};
 use crate::sweep::flow::{resolve, resolve_in, Used, FRAME_PLACED};
 use crate::sweep::island::{Island, Reason};
-use crate::sweep::record::{BlockRecord, ParagraphRecord, RECORD_ATOMIC, RECORD_DEAD};
+use crate::sweep::record::{BlockRecord, ParagraphRecord, RECORD_DEAD};
 use crate::sweep::styles::{inline_key, is_special, nested_key};
 use crate::BoxId;
 
@@ -75,137 +76,6 @@ impl Sweep<'_, '_> {
         let key = inline_key(self.doc.element(node), display);
         let old = self.islands.block(node, Reason::Atomic(key));
         self.outer(parent, node, &old);
-    }
-
-    /// Lay out one atomic inline box at the width its paragraph gives it.
-    pub(in crate::sweep) fn inline_atomic(
-        &mut self,
-        node: NodeId,
-        style_id: u32,
-        parent: u32,
-        inline: f32,
-        height_basis: Option<f32>,
-    ) -> Result<(u32, AtomicSpec), String> {
-        let style = self.styles.get(style_id).style.clone();
-        let mut space = ConstraintSpace::for_viewport(
-            self.doc.viewport().width,
-            self.doc.viewport().height,
-            WritingMode::HorizontalTb,
-            style.direction,
-            self.doc.is_quirks_mode(),
-        );
-        space.pct_inline = Some(inline);
-        space.available.inline = inline;
-        space.fixed_inline = Some(inline);
-        space.pct_block = height_basis;
-        space.fixed_block = None;
-        space.definite_block = false;
-        space.is_new_bfc = false;
-        let intrinsic = self.intrinsic_widths(node, &space);
-        let edges = crate::fc::block::resolve_edges(
-            &style,
-            inline,
-            WritingMode::HorizontalTb,
-            style.direction,
-        );
-        let pb_inline = crate::fc::block::logical_inline_extent(&edges);
-        let margin = edges.logical.margin;
-        let ms = margin.inline_start.unwrap_or(0.0);
-        let me = margin.inline_end.unwrap_or(0.0);
-        let min_w = crate::fc::block::bound_content(
-            style.min_width,
-            Some(inline),
-            pb_inline,
-            style.box_sizing,
-        )
-        .unwrap_or(0.0)
-        .max(0.0);
-        let max_w = crate::fc::block::bound_content(
-            style.max_width,
-            Some(inline),
-            pb_inline,
-            style.box_sizing,
-        )
-        .unwrap_or(f32::INFINITY)
-        .max(min_w);
-        let available = (inline - ms - me - pb_inline).max(0.0);
-        let max_content = intrinsic.max_content.max(intrinsic.min_content);
-        let shrink = intrinsic.min_content.max(max_content.min(available));
-        let explicit =
-            crate::fc::block::bound_content(style.width, Some(inline), pb_inline, style.box_sizing);
-        let content = if style.width.is_auto() {
-            shrink
-        } else {
-            explicit.unwrap_or(shrink)
-        };
-        let width = content.max(min_w).min(max_w).max(0.0);
-        let mut used = resolve_in(&style, inline, height_basis, style.direction);
-        used.width = width;
-        let record = self.nested(node, style_id, parent, used)?;
-        let root = self
-            .records
-            .blocks
-            .get(record)
-            .copied()
-            .ok_or("missing".to_string())?;
-        let margin_values = style.margin.map(|value| {
-            value
-                .resolve(Some(inline))
-                .filter(|value| value.is_finite())
-                .unwrap_or(0.0)
-        });
-        let margins = PhysicalEdges {
-            top: margin_values[0],
-            right: margin_values[1],
-            bottom: margin_values[2],
-            left: margin_values[3],
-        };
-        let clips = |mode| !matches!(mode, OverflowMode::Visible | OverflowMode::Clip);
-        let overflow_visible = !clips(style.overflow_x) && !clips(style.overflow_y);
-        let fallback = root.height + margins.bottom;
-        let baseline = if overflow_visible && !root.last_baseline.is_nan() {
-            root.last_baseline
-        } else if overflow_visible && !root.first_baseline.is_nan() {
-            root.first_baseline
-        } else {
-            fallback
-        };
-        if let Some(root) = self.records.blocks.get_mut(record) {
-            root.flags |= RECORD_ATOMIC;
-        }
-        Ok((
-            record,
-            AtomicSpec {
-                node,
-                size: PhysicalSize {
-                    width: root.width,
-                    height: root.height,
-                },
-                margins,
-                baseline,
-            },
-        ))
-    }
-
-    pub(in crate::sweep) fn inline_atomics(
-        &mut self,
-        list: &[(NodeId, u32)],
-        parent: u32,
-        inline: f32,
-        height_basis: Option<f32>,
-    ) -> Result<Vec<(u32, AtomicSpec)>, String> {
-        let mark = self.records.mark();
-        let mut out = Vec::with_capacity(list.len());
-        for &(node, style_id) in list {
-            match self.inline_atomic(node, style_id, parent, inline, height_basis) {
-                Ok(found) => out.push(found),
-                Err(reason) => {
-                    self.records.rollback(mark);
-                    return Err(reason);
-                }
-            }
-        }
-        Ok(out)
     }
 
     pub(in crate::sweep) fn outer(&mut self, parent: u32, node: NodeId, old: &Island) {

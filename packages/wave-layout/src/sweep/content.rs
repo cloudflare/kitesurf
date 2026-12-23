@@ -20,7 +20,9 @@ use super::styles::{block_key, inline_key, is_special, Role, Styles, STYLE_CLEAR
 use super::walk::{Sweep, Top};
 use crate::context::ConstraintSpace;
 use crate::fc::block::{bound_content, logical_inline_extent, resolve_edges};
-use crate::fc::inline::{computed_unicode_bidi, AtomicPos, AtomicSpec, Piece, Pieces};
+use crate::fc::inline::{
+    computed_unicode_bidi, AtomicLayout, AtomicPos, AtomicSpec, Piece, Pieces,
+};
 use crate::geometry::Direction;
 use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
 
@@ -350,13 +352,11 @@ impl Sweep<'_, '_> {
             frame.used.edge_left,
             frame.used.edges_x,
         );
-        let origin = if is_all {
-            (edge_left, edge_top)
-        } else {
-            (0.0, 0.0)
-        };
         let border_inline = if is_all { width + edges_x } else { width };
-        let specs: Vec<AtomicSpec> = atomics.iter().map(|&(_, spec)| spec).collect();
+        let mut specs = Vec::new();
+        if !atomics.is_empty() {
+            specs.extend(atomics.iter().map(|&(_, spec)| spec));
+        }
         let mut positions: Vec<AtomicPos> = Vec::new();
         let provisional = frame.bfc_top + frame.cursor + frame.pending.sum();
         let floats_end = self
@@ -408,10 +408,12 @@ impl Sweep<'_, '_> {
                     &self.nodes,
                     width,
                     Some((floats.space_mut(), inline_origin, block_origin)),
-                    &specs,
-                    origin,
-                    border_inline,
-                    &mut positions,
+                    (!atomics.is_empty()).then(|| AtomicLayout {
+                        specs: &specs,
+                        origin: (0.0, 0.0),
+                        border_inline,
+                        positions: &mut positions,
+                    }),
                 )
             } else {
                 self.finder.find(
@@ -422,10 +424,12 @@ impl Sweep<'_, '_> {
                     &self.nodes,
                     width,
                     None,
-                    &specs,
-                    origin,
-                    border_inline,
-                    &mut positions,
+                    (!atomics.is_empty()).then(|| AtomicLayout {
+                        specs: &specs,
+                        origin: (0.0, 0.0),
+                        border_inline,
+                        positions: &mut positions,
+                    }),
                 )
             }
         } else {
@@ -445,25 +449,23 @@ impl Sweep<'_, '_> {
             };
             lines
         };
-        for pos in &positions {
-            if let Some(&(record, _)) = atomics.iter().find(|(_, spec)| spec.node == pos.node) {
-                if let Some(block) = self.records.blocks.get_mut(record) {
-                    block.x = pos.x;
-                    block.y = pos.y;
-                }
-            }
-        }
         // A shrink-to-fit float can wrap differently at the reconstructed content width.
         if self.depth != 0 && lines.count > 1 && role == Role::Float {
             self.refusal = Some(Reason::Lines);
             return false;
         }
         if lines.height <= 0.0 {
+            if !positions.is_empty() {
+                self.place_atomics(atomics, &positions, edge_left, edge_top + placed_early.unwrap_or(0.0));
+            }
             return true;
         }
         let placed = placed_early.unwrap_or_else(|| self.place_lines(index));
-        let frame = &mut self.state.frames[index];
         let y = edge_top + placed;
+        if !positions.is_empty() {
+            self.place_atomics(atomics, &positions, edge_left, y);
+        }
+        let frame = &mut self.state.frames[index];
         // The old engine puts the lines between two blocks into a block of their own.
         let (origin, start) = if is_all { (0.0, y) } else { (y, 0.0) };
         let baseline = |(top, ascent): (f32, f32)| origin + ((start + top) + ascent);
@@ -482,6 +484,23 @@ impl Sweep<'_, '_> {
         });
         self.position_run(run, paragraph);
         true
+    }
+
+    fn place_atomics(
+        &mut self,
+        atomics: &[(u32, AtomicSpec)],
+        positions: &[AtomicPos],
+        left: f32,
+        top: f32,
+    ) {
+        for pos in positions {
+            if let Some(&(record, _)) = atomics.iter().find(|(_, spec)| spec.node == pos.node) {
+                if let Some(block) = self.records.blocks.get_mut(record) {
+                    block.x = left + pos.x;
+                    block.y = top + pos.y;
+                }
+            }
+        }
     }
 
     /// Lines close the top of their block. Returns where they start in the content box.
@@ -813,29 +832,22 @@ impl Sweep<'_, '_> {
         }
     }
 
-    fn float_size(
+    /// The content width of a box that its style sizes at the basis `basis`.
+    pub(super) fn content_width(
         &mut self,
         node: NodeId,
         style_id: u32,
-        parent_width: f32,
-        parent_height: Option<f32>,
-    ) -> (super::flow::Used, f32, f32, f32, f32, f32) {
-        let (pb_inline, ms, me, mb_start, mb_end, min_w, max_w, explicit, mode, dir) = {
+        basis: f32,
+        height_basis: Option<f32>,
+        pb_inline: f32,
+        ms: f32,
+        me: f32,
+    ) -> f32 {
+        let (min_w, max_w, explicit, mode, dir) = {
             let style = &self.styles.get(style_id).style;
-            let edges = resolve_edges(style, parent_width, style.writing_mode, style.direction);
-            let pb_inline = logical_inline_extent(&edges);
-            let margin = edges.logical.margin;
-            let (ms, me) = (
-                margin.inline_start.unwrap_or(0.0),
-                margin.inline_end.unwrap_or(0.0),
-            );
-            let (mb_start, mb_end) = (
-                margin.block_start.unwrap_or(0.0),
-                margin.block_end.unwrap_or(0.0),
-            );
             let min_w = bound_content(
                 style.min_width,
-                Some(parent_width),
+                Some(basis),
                 pb_inline,
                 style.box_sizing,
             )
@@ -843,29 +855,17 @@ impl Sweep<'_, '_> {
             .max(0.0);
             let max_w = bound_content(
                 style.max_width,
-                Some(parent_width),
+                Some(basis),
                 pb_inline,
                 style.box_sizing,
             )
             .unwrap_or(f32::INFINITY)
             .max(min_w);
-            let explicit =
-                bound_content(style.width, Some(parent_width), pb_inline, style.box_sizing);
-            (
-                pb_inline,
-                ms,
-                me,
-                mb_start,
-                mb_end,
-                min_w,
-                max_w,
-                explicit,
-                style.writing_mode,
-                style.direction,
-            )
+            let explicit = bound_content(style.width, Some(basis), pb_inline, style.box_sizing);
+            (min_w, max_w, explicit, style.writing_mode, style.direction)
         };
-        let content_width = match explicit {
-            Some(width) => width.max(min_w).min(max_w).max(0.0),
+        let content = match explicit {
+            Some(width) => width,
             None => {
                 let mut space = ConstraintSpace::for_viewport(
                     self.doc.viewport().width,
@@ -874,20 +874,44 @@ impl Sweep<'_, '_> {
                     dir,
                     self.doc.is_quirks_mode(),
                 );
-                space.available.inline = parent_width;
-                space.pct_inline = Some(parent_width);
-                space.fixed_inline = Some(parent_width);
-                space.pct_block = parent_height;
+                space.available.inline = basis;
+                space.pct_inline = Some(basis);
+                space.fixed_inline = Some(basis);
+                space.pct_block = height_basis;
                 space.fixed_block = None;
                 space.definite_block = false;
                 space.is_new_bfc = false;
                 let intrinsic = self.intrinsic_widths(node, &space);
-                let available = (parent_width - ms - me - pb_inline).max(0.0);
+                let available = (basis - ms - me - pb_inline).max(0.0);
                 let max_content = intrinsic.max_content.max(intrinsic.min_content);
-                let shrink = max_content.min(available).max(intrinsic.min_content);
-                shrink.max(min_w).min(max_w).max(0.0)
+                max_content.min(available).max(intrinsic.min_content)
             }
         };
+        content.max(min_w).min(max_w).max(0.0)
+    }
+
+    fn float_size(
+        &mut self,
+        node: NodeId,
+        style_id: u32,
+        parent_width: f32,
+        parent_height: Option<f32>,
+    ) -> (super::flow::Used, f32, f32, f32, f32, f32) {
+        let (pb_inline, ms, me, mb_start, mb_end) = {
+            let style = &self.styles.get(style_id).style;
+            let edges = resolve_edges(style, parent_width, style.writing_mode, style.direction);
+            let pb_inline = logical_inline_extent(&edges);
+            let margin = edges.logical.margin;
+            (
+                pb_inline,
+                margin.inline_start.unwrap_or(0.0),
+                margin.inline_end.unwrap_or(0.0),
+                margin.block_start.unwrap_or(0.0),
+                margin.block_end.unwrap_or(0.0),
+            )
+        };
+        let content_width =
+            self.content_width(node, style_id, parent_width, parent_height, pb_inline, ms, me);
         let style = &self.styles.get(style_id).style;
         let mut used = resolve(style, parent_width, parent_height);
         used.width = content_width;

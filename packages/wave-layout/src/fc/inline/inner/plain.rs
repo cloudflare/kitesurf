@@ -12,6 +12,8 @@ use super::*;
 use crate::fragment::{FragmentTree, LayoutCache};
 use std::fmt::Write as _;
 
+pub(crate) use super::atomic::AtomicLayout;
+
 /// Text that has no DOM node, inside `node`: before its content, or after it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Piece {
@@ -237,17 +239,14 @@ impl<'t> LineFinder<'t> {
         nodes: &[NodeId],
         inline: f32,
         exclusions: Option<(&mut crate::context::ExclusionSpace, f32, f32)>,
-        atomics: &[AtomicSpec],
-        edges: (f32, f32),
-        border_inline: f32,
-        positions: &mut Vec<AtomicPos>,
+        atomics: Option<AtomicLayout<'_>>,
     ) -> Lines {
         let (hits, misses) = (
             self.text.shaper.cache_hits(),
             self.text.shaper.cache_misses(),
         );
         let quirks = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
-        let quick = if exclusions.is_none() && atomics.is_empty() && !quirks {
+        let quick = if exclusions.is_none() && atomics.is_none() && !quirks {
             quick::find(
                 &mut self.quick,
                 self.text,
@@ -289,7 +288,8 @@ impl<'t> LineFinder<'t> {
                 .map(|&node| DomVisit::Enter(node, text_style, 0.0, 0.0, BaselineShift::default())),
         );
         let mode = WritingMode::HorizontalTb;
-        let mut is_atomic = |node: NodeId, _: &BoxStyle| atomics.iter().any(|a| a.node == node);
+        let specs: &[AtomicSpec] = atomics.as_ref().map_or(&[], |layout| layout.specs);
+        let mut is_atomic = |node: NodeId, _: &BoxStyle| specs.iter().any(|a| a.node == node);
         collect_direct_dom(
             &mut ctx,
             doc,
@@ -303,68 +303,14 @@ impl<'t> LineFinder<'t> {
         shape_items(
             &mut ctx,
             &mut s,
-            atomics.is_empty(),
+            specs.is_empty(),
             Some(inline),
             false,
             style.direction == Direction::Rtl,
         );
-        let mut atomic_nodes: Vec<(usize, NodeId)> = Vec::new();
-        for index in 0..s.items.len() {
-            let Item::Pending(_, owner, base, bidi_offset, (offset_x, offset_y)) = s.items[index]
-            else {
-                continue;
-            };
-            let Some(node) = owner else { continue };
-            let Some(spec) = atomics.iter().find(|a| a.node == node) else {
-                continue;
-            };
-            let Some(style_id) = resolve_dom_style(&mut ctx, &mut s, node) else {
-                continue;
-            };
-            let atom_style = style_by_id(ctx.boxes, &s.dom_styles, style_id).clone();
-            let parent_style = doc
-                .links(node)
-                .and_then(|links| links.parent)
-                .and_then(|parent| doc.with_computed_style(parent, extract_box_style));
-            let parent = parent_metrics(&ctx.text.fonts, parent_style.as_ref().unwrap_or(style));
-            let margin_logical = spec.margins.to_logical(mode, style.direction);
-            let line_height = atom_style
-                .line_height
-                .unwrap_or_else(|| style_metrics(&ctx.text.fonts, &atom_style).2);
-            let break_after = parent_style
-                .as_ref()
-                .unwrap_or(style)
-                .white_space
-                .allows_wrap();
-            s.items[index] = Item::Atomic(Atomic {
-                saved: 0.0,
-                fragment: None,
-                size: spec.size,
-                padding: padding(&atom_style, Some(inline)),
-                border: phys(atom_style.border),
-                margin: spec.margins,
-                inline: spec.size.width,
-                block: spec.size.height,
-                margin_start: margin_logical.inline_start,
-                margin_end: margin_logical.inline_end,
-                margin_before: margin_logical.block_start,
-                margin_after: margin_logical.block_end,
-                baseline: spec.baseline,
-                level: bidi_level_at(&s.para_bidi, bidi_offset),
-                bidi_offset,
-                break_after,
-                valign: atom_style.vertical_align,
-                line_height,
-                offset_x,
-                offset_y,
-                span_owner: None,
-                parent,
-                base,
-                ruby: None,
-                over_end: 0.0,
-            });
-            atomic_nodes.push((index, node));
-        }
+        let atomic_nodes = atomics.as_ref().map_or_else(Vec::new, |layout| {
+            atomic::make_atomics(&mut ctx, &mut s, doc, style, inline, layout.specs)
+        });
         let mut local_exclusions = None;
         let (space, exclusion_inline_origin, block_origin) = match exclusions {
             Some((space, inline_origin, block_origin)) => (space, inline_origin, block_origin),
@@ -414,139 +360,8 @@ impl<'t> LineFinder<'t> {
             }
             lines.count += 1;
         }
-        if !atomic_nodes.is_empty() {
-            positions.clear();
-            let container = PhysicalSize {
-                width: border_inline,
-                height: 0.0,
-            };
-            let trims = style.white_space.collapses_spaces();
-            for index in 0..s.plans.len() {
-                let plan = s.plans[index];
-                let (ascent, descent) = (plan.ascent, plan.descent);
-                if !s.alignment.groups().is_empty() {
-                    line_metrics(
-                        &ctx.text.fonts,
-                        &s.items,
-                        &s.parts_pool,
-                        &mut s.alignment,
-                        plan,
-                        style,
-                        style,
-                        plan.height,
-                        false,
-                    );
-                    s.alignment.place(ascent, descent);
-                }
-                build_visuals(
-                    &s.items,
-                    &s.parts_pool,
-                    plan,
-                    (
-                        line_align(style, plan),
-                        style.text_align_last == Some(TextAlign::Justify),
-                    ),
-                    trims,
-                    &mut s.extras,
-                    &mut s.visuals,
-                );
-                s.levels.clear();
-                s.levels.extend(s.visuals.iter().map(|entry| entry.level));
-                s.line_ranges.clear();
-                for visual in &s.visuals {
-                    match visual.item {
-                        Visual::Text(item, part_idx) => {
-                            if let Some(Item::Text(text)) = s.items.get(item) {
-                                let part = text.parts(&s.parts_pool)[part_idx];
-                                if part.bidi_only {
-                                    s.line_ranges.push((0, 0));
-                                } else {
-                                    let base = part.text_base as usize;
-                                    let start = base
-                                        .saturating_add(part.run.source_start as usize)
-                                        .min(s.collapsed_buf.len());
-                                    let end = base
-                                        .saturating_add(part.run.source_end as usize)
-                                        .min(s.collapsed_buf.len());
-                                    s.line_ranges.push((start, end.max(start)));
-                                }
-                            } else {
-                                s.line_ranges.push((0, 0));
-                            }
-                        }
-                        Visual::Atomic(item) => {
-                            let start = if let Some(Item::Atomic(atom)) = s.items.get(item) {
-                                atom.bidi_offset as usize
-                            } else {
-                                0
-                            };
-                            s.line_ranges
-                                .push((start, start + ATOMIC_PLACEHOLDER.len_utf8()));
-                        }
-                        Visual::Edge(_) => s.line_ranges.push((0, 0)),
-                    }
-                }
-                reset_trailing_line_ws_levels(
-                    &s.collapsed_buf,
-                    style.direction == Direction::Rtl,
-                    &s.line_ranges,
-                    &mut s.levels,
-                );
-                visual_reorder_levels_into(&s.levels, &mut s.order);
-                reorder_inline_edges_for_bidi(&s.items, &s.parts_pool, &s.visuals, &mut s.order);
-                if style.writing_mode == WritingMode::SidewaysLr {
-                    s.order.reverse();
-                }
-                let line_used =
-                    ceil_to_layout_unit(s.visuals.iter().map(|entry| entry.width).sum());
-                let container_inline = if style.writing_mode.is_vertical() {
-                    container.height
-                } else {
-                    container.width
-                };
-                let high_start = inline_start_is_high(style.writing_mode, style.direction);
-                let origin = edges.0 + plan.band.0 + plan.indent + align(style, plan);
-                let block = edges.1 + plan.block;
-                let mut cursor = if high_start {
-                    container_inline - origin - plan.start_pad - line_used
-                } else {
-                    origin + plan.start_pad
-                };
-                let line_block_baseline = block_baseline(style.writing_mode, ascent, descent);
-                for &visual_index in &s.order {
-                    let entry = s.visuals[visual_index];
-                    if let Visual::Atomic(item) = entry.item {
-                        if let Some(Item::Atomic(atom)) = s.items.get(item).copied() {
-                            let shift = s.alignment.resolve(atom.shift(style.writing_mode));
-                            let cursor_x =
-                                cursor + atom.cursor_margin(style.writing_mode) + atom.offset_x;
-                            let block_y = block
-                                + line_block_baseline
-                                + block_shift(style.writing_mode, shift)
-                                - atom.baseline
-                                + atom.offset_y;
-                            let rect = physical_inline_rect(
-                                cursor_x,
-                                block_y,
-                                atom.inline,
-                                atom.block,
-                                container,
-                                style.writing_mode,
-                                style.direction,
-                            );
-                            if let Some(&(_, node)) = atomic_nodes.iter().find(|&&(i, _)| i == item)
-                            {
-                                positions.push(AtomicPos {
-                                    node,
-                                    x: rect.x,
-                                    y: rect.y,
-                                });
-                            }
-                        }
-                    }
-                    cursor += entry.width;
-                }
-            }
+        if let Some(layout) = atomics {
+            atomic::place_atomics(&mut ctx, &mut s, style, layout, &atomic_nodes);
         }
         self.scratch = Some(s);
         lines
