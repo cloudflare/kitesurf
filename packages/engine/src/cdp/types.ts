@@ -337,6 +337,8 @@ export interface TargetState {
   pendingNavAbort?: AbortController | null;
   // Applied to subresource and child-frame requests for this document.
   docReferrerPolicy?: string | null;
+  // How long the server of the document in flight took to answer.
+  docResponseMs?: number;
   // The live document's URL and Referrer-Policy. A navigation in flight or one that failed
   // leaves them alone, where it has already overwritten url and docReferrerPolicy.
   committedDocument?: { url: string; referrerPolicy: string | null };

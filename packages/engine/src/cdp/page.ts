@@ -1809,7 +1809,13 @@ async function navigatePage(
             () => docOutbound.fetch(hopReq),
             { url: redactUrl(hopReq.url) },
           );
-          fetchP.catch(() => {});
+          const askedAt = Date.now();
+          fetchP.then(
+            () => {
+              target.docResponseMs = Date.now() - askedAt;
+            },
+            () => {},
+          );
           return Promise.race([fetchP, abortP]);
         },
       });
@@ -2321,11 +2327,20 @@ async function pushNavigateToPageScriptInner(
     };
     const SPECULATIVE_EARLY_CONCURRENCY = 16;
     const SPECULATIVE_EARLY_DEADLINE_MS = 1_000;
+    // A page waits for learned scripts until its own have arrived and this time has passed, and at
+    // least this many times as long as its document took to answer. The second part is for pages
+    // with only inline scripts: a script that takes a normal round trip still runs on V8 there. A
+    // later one runs as an inserted script, as it did when it was learned.
+    const LEARNED_EXTRA_WAIT_MS = 50;
+    const LEARNED_WAIT_PER_DOCUMENT = 2;
+    const documentMs = target.docResponseMs ?? 0;
+    target.docResponseMs = undefined;
     const MAX_SPECULATIVE_BAKE_CHARS = 4 * 1024 * 1024;
     const prefetchSpeculativeBatch = (
       urls: readonly string[],
       gate: typeof scriptGate,
       concurrency?: number,
+      until?: Promise<unknown>,
     ): Promise<ParentScriptDescriptor[]> =>
       urls.length === 0
         ? Promise.resolve<ParentScriptDescriptor[]>([])
@@ -2362,6 +2377,7 @@ async function pushNavigateToPageScriptInner(
                   }).then((fetched) => fetched[0] ?? d),
                 SPECULATIVE_EARLY_DEADLINE_MS,
                 concurrency,
+                until,
               ),
             ),
           ).catch((): ParentScriptDescriptor[] => []);
@@ -2383,8 +2399,26 @@ async function pushNavigateToPageScriptInner(
         onFetched: analyzeFetched,
       }),
     );
+    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    const hasModuleGraph =
+      gatedDescriptors.some((d) => d.kind === "module" && !d.blocked) ||
+      preloadSeeds.length > 0 ||
+      astroSeeds.length > 0;
+    // The walk of a module graph usually takes longer than that, and nothing here knows when it
+    // ends, so pages with modules keep the time limit of the prefetch alone.
+    const learnedWait = hasModuleGraph
+      ? undefined
+      : Promise.all([
+          prefetchClassic.catch(() => {}).then(() => sleep(LEARNED_EXTRA_WAIT_MS)),
+          sleep(LEARNED_WAIT_PER_DOCUMENT * documentMs),
+        ]);
     const earlySpeculativePrefetch = Promise.all([
-      prefetchSpeculativeBatch(learnedUrls, learnedGate, SPECULATIVE_EARLY_CONCURRENCY),
+      prefetchSpeculativeBatch(
+        learnedUrls,
+        learnedGate,
+        SPECULATIVE_EARLY_CONCURRENCY,
+        learnedWait,
+      ),
       prefetchSpeculativeBatch(preloadScriptUrls, scriptGate, SPECULATIVE_EARLY_CONCURRENCY),
     ]).then(([learned, preload]) => [...learned, ...preload]);
     const importMapsPromise = applyImportMapGate(docScan.importMaps, scriptGate, url);
@@ -2464,9 +2498,7 @@ async function pushNavigateToPageScriptInner(
     const overlapModuleWalk =
       docScan.importMaps.length === 0 &&
       (scriptGateIsNoop(scriptGate) || !hasExternalClassicNonce) &&
-      (gatedDescriptors.some((d) => d.kind === "module" && !d.blocked) ||
-        preloadSeeds.length > 0 ||
-        astroSeeds.length > 0);
+      hasModuleGraph;
     let insertedDigests: Map<string, string>;
     let walkResult: Awaited<ReturnType<typeof walkModuleGraph>>;
     if (overlapModuleWalk) {
