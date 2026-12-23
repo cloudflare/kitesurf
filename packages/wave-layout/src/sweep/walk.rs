@@ -696,11 +696,13 @@ fn band_position(
     let Some(floats) = space.as_ref() else {
         return ((parent.bfc_top + search) - parent.bfc_top, None);
     };
-    if floats.is_empty() {
-        return ((parent.bfc_top + search) - parent.bfc_top, None);
-    }
     let at = parent.bfc_top + search;
     let inline = band_inline(floats, top, at);
+    if floats.is_empty() {
+        // A child wider than the band, from negative inline margins, starts no higher than 0.
+        let (by, _, _) = floats.band_for_block(at, inline, top.height, top.margins);
+        return (by - parent.bfc_top, None);
+    }
     let (by, ls, le) = floats.band_for_block(at, inline, top.height, top.margins);
     if edge.is_open && !has_clearance && by > at {
         edge.combined = parent.pending;
