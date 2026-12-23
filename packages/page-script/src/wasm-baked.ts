@@ -8,6 +8,7 @@ import { bakedWasm, manifest, emptyModule } from "./__ks_wasm_registry.js";
 import type { BakedWasmModule } from "./__ks_wasm_registry.js";
 import { sha256HexSync } from "./sha256.ts";
 import { state } from "./state.ts";
+import { base64ToBytes as b64ToBytes, bytesToBase64 as bytesToB64 } from "./native-http.ts";
 
 const EMPTY_WASM = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 
@@ -22,19 +23,6 @@ interface DecodedEntry {
 // Entries keyed by size and both 16-byte edges, so a compile looks up its candidates instead of
 // scanning a manifest that can hold thousands of spec-test modules.
 let fingerprintIndex: Map<string, DecodedEntry[]> | null = null;
-
-function b64ToBytes(s: string): Uint8Array {
-  const bin = atob(s);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-function bytesToB64(bytes: Uint8Array): string {
-  let s = "";
-  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-  return btoa(s);
-}
 
 function fingerprintKey(size: number, head16: string, tail16: string): string {
   return size + ":" + head16 + ":" + tail16;

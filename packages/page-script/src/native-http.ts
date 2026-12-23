@@ -8,6 +8,16 @@
 
 import { ksGlobal } from "./state.ts";
 
+declare global {
+  interface Uint8ArrayConstructor {
+    fromBase64(value: string): Uint8Array<ArrayBuffer>;
+  }
+
+  interface Uint8Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> {
+    toBase64(): string;
+  }
+}
+
 // Captured before page scripts run; installRequestShim() replaces the public Request later.
 export const nativeApply = Reflect.apply;
 const nativeConstruct = Reflect.construct;
@@ -20,6 +30,7 @@ const nativeReflectGet = Reflect.get;
 const nativeObject = Object;
 const NativePromise: PromiseConstructor = ksGlobal.Promise;
 export const NativeUint8Array: Uint8ArrayConstructor = ksGlobal.Uint8Array;
+const nativeFromBase64 = NativeUint8Array.fromBase64;
 const typedArrayTagGetter = nativeGetOwnPropertyDescriptor(
   nativeGetPrototypeOf(NativeUint8Array.prototype),
   Symbol.toStringTag,
@@ -143,6 +154,7 @@ const nativeByobView = protoGetter(byobRequestProto, "view");
 const nativeByobRespond = protoMethod(byobRequestProto, "respond");
 const nativeUint8Set = protoMethod(NativeUint8Array.prototype, "set");
 const nativeUint8Subarray = protoMethod(NativeUint8Array.prototype, "subarray");
+const nativeToBase64 = protoMethod(NativeUint8Array.prototype, "toBase64");
 
 // A missing capture must fail closed: skipping a stamped header or a body read can change
 // authentication, policy, or which bytes the page observes.
@@ -169,6 +181,16 @@ export function mapSet<K, V>(map: Map<K, V>, key: K, value: V): void {
 
 export function mapDelete<K, V>(map: Map<K, V>, key: K): void {
   nativeApply(nativeMapDelete, map, [key]);
+}
+
+export function base64ToBytes(text: string): Uint8Array {
+  const fromBase64 = requireIntrinsic(nativeFromBase64, "Uint8Array.fromBase64");
+  return nativeApply(fromBase64, NativeUint8Array, [text]) as Uint8Array;
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  const toBase64 = requireIntrinsic(nativeToBase64, "Uint8Array.prototype.toBase64");
+  return nativeApply(toBase64, bytes, []) as string;
 }
 
 type HeadersArg = ConstructorParameters<typeof Headers>[0];

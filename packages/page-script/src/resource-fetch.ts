@@ -34,6 +34,7 @@ import {
   mapSet,
   nativeApply,
   NativeUint8Array,
+  base64ToBytes,
 } from "./native-http.ts";
 import { state } from "./state.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
@@ -84,8 +85,7 @@ export async function resolveFontUrlData(url: string): Promise<Uint8Array | null
       const meta = url.slice(DATA_URL_PREFIX_LENGTH, comma);
       const payload = url.slice(comma + 1);
       if (/;base64/i.test(meta)) {
-        const bin = atob(payload.replace(/\s+/g, ""));
-        return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+        return base64ToBytes(payload.replace(/\s+/g, ""));
       }
       const out: number[] = [];
       for (let i = 0; i < payload.length; i++) {
