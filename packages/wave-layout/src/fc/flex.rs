@@ -859,7 +859,8 @@ mod helpers {
             clamp_size((cfg.content_inline - cross_pb - margin_sum(cross_margin)).max(0.0), min_cross, max_cross)
         } else {
             let intrinsic = ctx.measure_for_width(child, &measure, cross_style);
-            let fit = intrinsic.max_content.max(0.0).min(cfg.content_inline.max(intrinsic.min_content.max(0.0)));
+            let widest = if is_table && cross_auto { crate::fc::table::widest_item(ctx, child, &measure) } else { intrinsic.max_content };
+            let fit = widest.max(0.0).min(cfg.content_inline.max(intrinsic.min_content.max(0.0)));
             let size = match cross_style {
                 LengthPctAuto::MinContent => intrinsic.min_content,
                 LengthPctAuto::MaxContent => intrinsic.max_content,

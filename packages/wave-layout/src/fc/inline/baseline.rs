@@ -39,6 +39,8 @@ enum Edge {
     TextTop(f32),
     /// The parent's descent.
     TextBottom(f32),
+    /// The middle of the group, at half of the parent's x-height above its baseline.
+    Middle(f32),
 }
 
 /// A box that is aligned by an edge, with everything in it that is aligned to its baseline. All of
@@ -100,6 +102,7 @@ impl Alignment {
             VerticalAlign::Bottom => Edge::Bottom,
             VerticalAlign::TextTop => Edge::TextTop(parent().ascent),
             VerticalAlign::TextBottom => Edge::TextBottom(parent().descent),
+            VerticalAlign::Middle => Edge::Middle(parent().x_height),
             _ => return base.child(valign, extents, parent),
         };
         self.open(edge, base)
@@ -186,6 +189,9 @@ impl Alignment {
                 Edge::TextBottom(descent) => {
                     self.add(parent.shifted(descent - under), over, under);
                 }
+                Edge::Middle(x_height) => {
+                    self.add(parent.shifted((over - under - x_height) * 0.5), over, under);
+                }
             }
         }
         fit(self.line, at_edges)
@@ -207,6 +213,7 @@ impl Alignment {
                 Edge::Bottom => at + descent - under,
                 Edge::TextTop(ascent) => self.resolve(parent) + over - ascent,
                 Edge::TextBottom(descent) => self.resolve(parent) + descent - under,
+                Edge::Middle(x_height) => self.resolve(parent) + (over - under - x_height) * 0.5,
             };
         }
     }

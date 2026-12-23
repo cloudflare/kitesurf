@@ -572,7 +572,22 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
                 let p = padding_edges(style, 0.0);
                 let b = cell_border(style, col, &cell);
                 let inset = if vertical { p[0] + p[2] + b[0] + b[2] } else { p[1] + p[3] + b[1] + b[3] };
-                let content = self.ctx.measure_cell(cell.box_id, self.space);
+                let content = match specified_px(style.height).filter(|_| !vertical && !style.writing_mode.is_vertical()) {
+                    // A child with a ratio gets its width from the height of the cell.
+                    Some(height) => {
+                        let inset = p[0] + p[2] + b[0] + b[2];
+                        let height = match cell_block_sizing(BoxKind::TableCell, style, self.space) {
+                            BoxSizing::BorderBox => height - inset,
+                            BoxSizing::ContentBox => height,
+                        };
+                        let mut space = self.space.clone();
+                        space.pct_block = Some(height.max(0.0));
+                        space.fixed_block = None;
+                        space.definite_block = false;
+                        self.ctx.measure_cell(cell.box_id, &space)
+                    }
+                    None => self.ctx.measure_cell(cell.box_id, self.space),
+                };
                 let (min_inline, max_inline, inline_style) = if vertical {
                     (style.min_height, style.max_height, style.height)
                 } else {
@@ -662,7 +677,19 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
     fn probe_leaf_height(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, force_content: bool) -> f32 {
         let mut child = self.leaf_space(id, width, p, b, force_content);
         child.abs_block_y = abs_y;
-        self.ctx.probe(id, &child).size.height
+        let style = style_of(self.boxes, id).filter(|s| !s.writing_mode.is_vertical());
+        let Some((style, own)) = style.and_then(|s| Some((s, specified_px(s.height)?.max(0.0)))) else {
+            return self.ctx.probe(id, &child).size.height;
+        };
+        // Percentages in the cell wait for its used height. Only images refer to its own one.
+        let inset = p[0] + p[2] + b[0] + b[2];
+        let own = match cell_block_sizing(BoxKind::TableCell, style, self.space) {
+            BoxSizing::BorderBox => own.max(inset),
+            BoxSizing::ContentBox => own + inset,
+        };
+        child.grown_box = Some(id);
+        child.replaced_block = Some(own - inset);
+        self.ctx.probe(id, &child).size.height.max(own)
     }
     /// Whether an anonymous cell is laid out from a copy with the table's writing mode.
     fn needs_normalize(&self, cell_id: BoxId) -> bool {
@@ -1077,8 +1104,17 @@ fn resolve_fixed_columns(slots: &[Option<FixedColumn>], grid_avail: f32) -> Vec<
     widths
 }
 /// Measure the table's content-box min-content and max-content inline sizes.
-#[rustfmt::skip]
 pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
+    let widen = percentages_widen(ctx.boxes, box_id);
+    measure_table_columns(ctx, box_id, space, widen)
+}
+/// The content width that a flex or grid item with an automatic width takes if it has the room.
+/// Percentages of columns count in it, but not in what the item asks of its container.
+pub(super) fn widest_item(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -> f32 {
+    measure_table_columns(ctx, box_id, space, true).max_content
+}
+#[rustfmt::skip]
+fn measure_table_columns(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace, widen: bool) -> IntrinsicSizes {
     ctx.reads_room = true;
     let boxes = ctx.boxes;
     let doc = ctx.doc;
@@ -1122,7 +1158,7 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
         (sum, sum)
     } else {
         let cols = run.columns(&st, collapsed.as_ref(), sx, table_id, fixed_layout);
-        let widest = if percentages_widen(boxes, box_id) { cols.max_sum() } else { cols.content_sum() };
+        let widest = if widen { cols.max_sum() } else { cols.content_sum() };
         (cols.min_sum() + spacing, widest + spacing)
     };
     let mut caption_min = 0.0f32;
@@ -1135,6 +1171,7 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
         caption_max = caption_max.max(m.max_content.max(0.0) + extra);
     }
     let caption_cap = if st.cells.is_empty() { caption_max } else { caption_min };
+    let floor = if fixed_layout { caption_min } else { min.max(caption_min) };
     min = min.max(caption_min);
     max = max.max(caption_cap);
     if let Some(raw) = explicit {
@@ -1144,10 +1181,21 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
     }
     let min_w = if table_style.min_width.has_percentage() { 0.0 } else { table_style.min_width.resolve(Some(basis)).filter(|v| v.is_finite()).map(to_content).unwrap_or(0.0).max(0.0) };
     let max_w = if table_style.max_width.has_percentage() { f32::INFINITY } else { table_style.max_width.resolve(Some(basis)).filter(|v| v.is_finite()).map(to_content).unwrap_or(f32::INFINITY).max(min_w) };
+    // No limit makes a table narrower than its columns.
+    let max_w = max_w.max(floor);
     min = min.max(min_w).min(max_w).max(min_w);
     max = max.max(min).min(max_w).max(min);
+    // The caller adds the borders of the style, which collapsed ones differ from.
+    let excess = if collapse { bp - style_edges(table_style, basis)[0] } else { 0.0 };
+    let (min, max) = ((min + excess).max(0.0), (max + excess).max(0.0));
     IntrinsicSizes { min_content: min, max_content: max.max(min) }
 }
+/// The inline and block sums of the borders and padding that a parent sees on a table.
+fn style_edges(style: &BoxStyle, basis: f32) -> [f32; 2] {
+    let (border, padding) = (edges(style.border), padding_edges(style, basis));
+    [(1, 3), (0, 2)].map(|(start, end)| border[start] + border[end] + padding[start] + padding[end])
+}
+
 #[rustfmt::skip]
 fn table_is_flex_or_grid_item(boxes: &BoxTree, box_id: BoxId) -> bool {
     let mut current = box_id;
@@ -1262,8 +1310,16 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         Some(used) => Some(used.max(0.0)),
         None => style.height.resolve(space.pct_block).filter(|v| v.is_finite()),
     };
+    // The parent took the borders of the style off, which collapsed ones differ from.
+    let imposed_edges = if collapse && is_item { style_edges(style, basis) } else { [bp, pb_block] };
+    // It sizes the box with its captions, unless it passes on a height that the table asked for.
+    let holds_captions = is_item && used_block.is_some_and(|used| {
+        let own = style.height.resolve(space.pct_block).map(|v| box_border_size(style, v.max(0.0), imposed_edges[1]));
+        let is = |limit: f32| (used.max(0.0) + imposed_edges[1] - limit).abs() < 0.01;
+        !own.is_some_and(is) && !is(max_h)
+    });
     let explicit_border_h = match used_block {
-        Some(used) => Some((used.max(0.0) + pb_block).max(min_h).min(max_h)),
+        Some(used) => Some((used.max(0.0) + imposed_edges[1]).max(min_h).min(max_h)),
         None => block_basis.map(|v| box_border_size(style, v.max(0.0), pb_block)).map(|v| v.max(min_h).min(max_h)),
     };
     let avail = space.fixed_inline.unwrap_or(space.available.inline).max(0.0);
@@ -1283,15 +1339,8 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let caption_cap = if st.cells.is_empty() { caption_max } else { caption_min };
     let min_b = ((if fixed_layout { 0.0 } else { grid_min }) + bp).max(caption_min);
     let max_b = (grid_max_probe + bp).max(caption_cap).max(min_b);
-    // The parent took the borders of the style off, which collapsed ones differ from.
-    let imposed_edges = if collapse && is_item {
-        let (own, own_padding) = (edges(style.border), padding_edges(style, basis));
-        own[1] + own[3] + own_padding[1] + own_padding[3]
-    } else {
-        bp
-    };
     let width = match imposed_width {
-        Some(used) => (used.max(0.0) + imposed_edges).max(min_b),
+        Some(used) => (used.max(0.0) + imposed_edges[0]).max(min_b),
         None => match style.width.resolve(Some(basis)) {
             Some(w) => box_border_size(style, w.max(0.0), bp).max(min_b),
             None => max_b.min(avail.max(min_b)).max(min_b),
@@ -1354,6 +1403,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let mut bottom_caps = run.plan_captions(&st.bottom_caps, border_box_width, (content_width, table_block));
     run.layout_captions(&mut bottom_caps, 0.0);
     let bottom_total = total(&bottom_caps);
+    let caption_part = if holds_captions { top_total + bottom_total } else { 0.0 };
+    let explicit_border_h = explicit_border_h.map(|height| (height - caption_part).max(0.0));
+    let table_block = explicit_border_h.map(|height| (height - pb_block).max(0.0));
     let grid_border_top = top_total;
     let grid_top = grid_border_top + top_inset;
     let grid_x = left + sx;
@@ -1602,8 +1654,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                         BoxSizing::ContentBox => v.max(0.0),
                     }
                 });
-                let is_set = has_own_block || !style.height.is_auto() && explicit_border_h.is_some();
-                let definite = is_set || (space.quirks_mode && row_definite.get(r).copied().unwrap_or(false));
+                let definite = has_own_block || !style.height.is_auto() && explicit_border_h.is_some();
                 let mut child = if vertical {
                     let p = laid[idx].padding;
                     let b = laid[idx].border;
@@ -1628,6 +1679,11 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                     run.ctx.fragments.set_visibility_hidden(frag, true);
                 }
                 laid[idx].frag = Some(frag);
+                if definite && !vertical && own_block.is_auto() {
+                    // Boxes with a percentage height can be lower than their content was.
+                    let height = run.ctx.fragments.get(frag).map_or(f32::INFINITY, |f| f.border_rect.height);
+                    laid[idx].natural = laid[idx].natural.min(height);
+                }
                 let target = rect(cr.x - row_origin.0, cr.y - row_origin.1, cr.width, cr.height);
                 place_fragment(run.ctx, frag, target, laid[idx].padding, laid[idx].border, [0.0; 4]);
                 let cell_style = style_of(boxes, cell.box_id);
@@ -1640,13 +1696,14 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 }
                 let va = style_of(boxes, cell.box_id).map_or(VerticalAlign::Baseline, |s| s.vertical_align);
                 if visible && baseline_aligned(va) {
+                    let content = cell_content_height(run.ctx, boxes, frag, laid[idx].natural - cell_pb, cell_mode);
                     let baseline = cell_baseline(
-                        run.ctx.fragments, frag, laid[idx].natural, laid[idx].padding, laid[idx].border,
+                        run.ctx.fragments, frag, content + cell_pb, laid[idx].padding, laid[idx].border,
                         cell_mode, cell_dir,
                     );
                     row_baseline = row_baseline.max(baseline);
                     let has_line = run.ctx.fragments.get(frag).and_then(|f| f.first_baseline()).is_some();
-                    has_baseline |= has_line || laid[idx].natural > cell_pb + 1e-4;
+                    has_baseline |= has_line || content > 1e-4;
                 }
                 run.ctx.fragments.append_child(row_frag.unwrap_or(grid_frag), frag);
                 if visible {
@@ -1671,11 +1728,12 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let cell_pb = cell_block_edges(laid[idx].padding, laid[idx].border, cell_mode, cell_dir);
                 let cell_content_h = (h - cell_pb).max(0.0);
                 let va = style_of(boxes, cell.box_id).map_or(VerticalAlign::Baseline, |s| s.vertical_align);
+                let content = cell_content_height(run.ctx, boxes, frag, laid[idx].natural - cell_pb, cell_mode);
                 let baseline = cell_baseline(
-                    run.ctx.fragments, frag, laid[idx].natural, laid[idx].padding, laid[idx].border,
+                    run.ctx.fragments, frag, content + cell_pb, laid[idx].padding, laid[idx].border,
                     cell_mode, cell_dir,
                 );
-                apply_cell_vertical_align(run.ctx, boxes, frag, va, cell_content_h, laid[idx].natural, cell_pb, row_baseline, baseline, cell_mode);
+                apply_cell_vertical_align(run.ctx, boxes, frag, va, cell_content_h, content, row_baseline, baseline, cell_mode);
             }
             let row_style = st.rows[r].0.and_then(|id| style_of(boxes, id));
             // A sticky row or group moves its own box, which carries the cells inside it.
@@ -2543,6 +2601,33 @@ fn baseline_aligned(va: VerticalAlign) -> bool {
     matches!(va, VerticalAlign::Baseline | VerticalAlign::Length(_) | VerticalAlign::Percent(_))
 }
 
+/// How high the content of a laid out cell is. `natural` is what the cell took before it got its
+/// place in the row, which counts all floats and also a height of its own.
+fn cell_content_height(
+    ctx: &Ctx<'_>,
+    boxes: &BoxTree,
+    frag: FragmentId,
+    natural: f32,
+    mode: WritingMode,
+) -> f32 {
+    let in_flow = in_flow_content_height(ctx, boxes, frag, mode);
+    let cell = ctx.fragments.get(frag);
+    let is_auto = cell
+        .and_then(|cell| style_of(boxes, cell.box_id))
+        .is_some_and(|style| {
+            if mode.is_vertical() {
+                style.width.is_auto()
+            } else {
+                style.height.is_auto()
+            }
+        });
+    if is_auto {
+        in_flow.max(natural)
+    } else {
+        in_flow
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_cell_vertical_align(
     ctx: &mut Ctx<'_>,
@@ -2550,35 +2635,11 @@ fn apply_cell_vertical_align(
     frag: FragmentId,
     va: VerticalAlign,
     content_h: f32,
-    natural: f32,
-    pb_block: f32,
+    used: f32,
     row_baseline: f32,
     cell_baseline: f32,
     mode: WritingMode,
 ) {
-    let used = match va {
-        VerticalAlign::Middle | VerticalAlign::Bottom => {
-            let in_flow = in_flow_content_height(ctx, boxes, frag, mode);
-            // Without a height of its own the cell was as high as its content, with all floats.
-            let style = ctx
-                .fragments
-                .get(frag)
-                .and_then(|cell| style_of(boxes, cell.box_id));
-            let is_auto = style.is_some_and(|style| {
-                if mode.is_vertical() {
-                    style.width.is_auto()
-                } else {
-                    style.height.is_auto()
-                }
-            });
-            if is_auto {
-                in_flow.max(natural - pb_block)
-            } else {
-                in_flow
-            }
-        }
-        _ => (natural - pb_block).max(0.0),
-    };
     let delta = match va {
         VerticalAlign::Baseline | VerticalAlign::Length(_) | VerticalAlign::Percent(_) => {
             row_baseline - cell_baseline
@@ -2592,6 +2653,13 @@ fn apply_cell_vertical_align(
         shift_cell_content(ctx, boxes, frag, delta, mode);
     }
 }
+/// Whether an inline box in the cell is the containing block of `id`. It moves with its line.
+fn is_held_by_inline(boxes: &BoxTree, cell: BoxId, id: BoxId) -> bool {
+    let parent_of = |id| boxes.get(id).and_then(|node| node.parent);
+    std::iter::successors(parent_of(id), |id| parent_of(*id))
+        .take_while(|id| *id != cell)
+        .any(|id| style_of(boxes, id).is_some_and(|s| s.position != PositionKind::Static))
+}
 /// Move the content of a cell. The box of the cell stays, and so does a positioned box in it that
 /// an inset places against that box.
 fn shift_cell_content(
@@ -2602,18 +2670,23 @@ fn shift_cell_content(
     mode: WritingMode,
 ) {
     let is_vertical = mode.is_vertical();
+    let cell = ctx.fragments.get(frag).map(|fragment| fragment.box_id);
     let is_pinned = |child: &FragmentId| {
-        let holder = ctx.fragments.get(*child);
-        let style = holder.and_then(|fragment| style_of(boxes, fragment.box_id));
-        style.is_some_and(|style| {
+        let Some(id) = ctx.fragments.get(*child).map(|fragment| fragment.box_id) else {
+            return false;
+        };
+        style_of(boxes, id).is_some_and(|style| {
             let [top, right, bottom, left] = style.inset;
             let (start, end) = if is_vertical {
                 (left, right)
             } else {
                 (top, bottom)
             };
+            let held = style.position == PositionKind::Absolute
+                && cell.is_some_and(|cell| is_held_by_inline(boxes, cell, id));
             matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
                 && !(start.is_auto() && end.is_auto())
+                && !held
         })
     };
     let pinned: Vec<_> = ctx

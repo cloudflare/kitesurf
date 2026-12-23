@@ -124,6 +124,8 @@ struct Contribution {
     floor_b: Option<f32>,
     /// Column size the item's inline baseline group needs. It widens the column, not the item.
     baseline_i: f32,
+    /// Width of a table with the percentages of its columns. It widens the item, not the column.
+    widest_i: Option<f32>,
 }
 #[derive(Clone)]
 struct Item {
@@ -2200,6 +2202,7 @@ fn contribution(
             floor_i: None,
             floor_b: None,
             baseline_i: 0.0,
+            widest_i: None,
             zero_min_b: None,
         };
     }
@@ -2365,7 +2368,13 @@ fn contribution(
         OverflowMode::Hidden | OverflowMode::Scroll | OverflowMode::Auto
     );
     let has_floor = |axis: Axis| scrolls || !axis_min(s, mode, axis).is_auto();
+    let widens = is_table(ctx, id) && inline_value.is_auto() && !orthogonal;
+    let widest_i = widens.then(|| {
+        let widest = crate::fc::table::widest_item(ctx, id, &measure_space);
+        widest.max(maxc) + edges_i
+    });
     Contribution {
+        widest_i,
         floor_i: (width_auto && has_floor(Axis::Columns)).then_some(min_i + edges_i),
         floor_b: (height_auto && has_floor(Axis::Rows)).then_some(min_b + edges_b),
         min_i: minc + edges_i,
@@ -5289,7 +5298,8 @@ fn collapse_auto_fit_names(names: &mut Vec<Vec<String>>, keep: &[bool]) {
 
 fn fit_content_inline(i: &Item, inset: f32, margins: [f32; 2], available: f32) -> f32 {
     let min_i = (i.contribution.min_i - inset - margins[0] - margins[1]).max(0.0);
-    let max_i = (i.contribution.max_i - inset - margins[0] - margins[1]).max(0.0);
+    let outer = i.contribution.widest_i.unwrap_or(i.contribution.max_i);
+    let max_i = (outer - inset - margins[0] - margins[1]).max(0.0);
     max_i.min(available.max(min_i))
 }
 fn auto_count(a: Option<f32>, b: Option<f32>) -> usize {

@@ -260,6 +260,19 @@ impl ExclusionSpace {
         block_size: f32,
         within: (f32, f32),
     ) -> (f32, f32) {
+        let to = within.1.max(within.0);
+        let (inline_start, inline_end) = self.band_edges(block_start, block_size, within);
+        let start = inline_start.min(to);
+        let end = inline_end.clamp(start, to);
+        (start, end)
+    }
+    /// The edges of that band. The end is before the start where floats of both sides overlap.
+    pub(crate) fn band_edges(
+        &self,
+        block_start: f32,
+        block_size: f32,
+        within: (f32, f32),
+    ) -> (f32, f32) {
         let (from, to) = (within.0, within.1.max(within.0));
         let band_end = block_start + block_size;
         let (mut inline_start, mut inline_end) = (from, to);
@@ -276,9 +289,7 @@ impl ExclusionSpace {
                 (FloatBandSide::Right, Some(axis)) => inline_start = inline_start.max(axis - start),
             }
         }
-        let start = inline_start.min(to);
-        let end = inline_end.clamp(start, to);
-        (start, end)
+        (inline_start, inline_end)
     }
     /// Find the first band of `within` at or below `min_block_start` that fits the box. One that is
     /// too wide for all of `within` goes below every float.
