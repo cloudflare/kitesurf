@@ -9,6 +9,8 @@
 mod carrier;
 mod format;
 mod load;
+#[doc(hidden)]
+pub mod measure;
 mod module;
 mod write;
 #[cfg(test)]

@@ -687,6 +687,35 @@ impl ModuleRuntime {
                 Ok(_) => {}
             }
         }
+        let id = self.link_import(vm, host.as_deref_mut(), loader, url, module_type)?;
+        {
+            let hooks = eval_hooks(
+                &mut *loader,
+                &self.deferred_helpers,
+                self.host_base,
+                intrinsics,
+                &self.graph,
+                &self.modules,
+                host,
+            );
+            let mut eval_host = EvalHost(vm, hooks, &self.modules, &mut self.pending_async);
+            // A synchronous evaluation failure is recorded in the graph by ModuleGraph::evaluate;
+            // poll_import returns it with its thrown value preserved.
+            let _ = self.graph.evaluate(id, &mut eval_host);
+        }
+        Ok(id)
+    }
+
+    /// Loads and links the graph of a module without evaluating it.
+    pub(crate) fn link_import<'h>(
+        &mut self,
+        vm: &mut Vm,
+        mut host: Option<&mut (dyn HostHooks<Vm> + 'h)>,
+        loader: &mut dyn ModuleSourceLoader,
+        url: &str,
+        module_type: Option<&str>,
+    ) -> Res<ModuleId> {
+        let intrinsics = vm.intrinsics;
         self.ensure_seed(vm);
         let seed = self.seed;
         let id = match self.graph.lookup_module(url, module_type) {
@@ -717,23 +746,8 @@ impl ModuleRuntime {
             self.graph.prefetch(id, &mut graph_loader)?;
         }
         self.graph.link(id)?;
-        self.process_reachable(vm, seed, id, host.as_deref_mut())?;
+        self.process_reachable(vm, seed, id, host)?;
         ensure_helpers(vm)?;
-        {
-            let hooks = eval_hooks(
-                &mut *loader,
-                &self.deferred_helpers,
-                self.host_base,
-                intrinsics,
-                &self.graph,
-                &self.modules,
-                host,
-            );
-            let mut eval_host = EvalHost(vm, hooks, &self.modules, &mut self.pending_async);
-            // A synchronous evaluation failure is recorded in the graph by ModuleGraph::evaluate;
-            // poll_import returns it with its thrown value preserved.
-            let _ = self.graph.evaluate(id, &mut eval_host);
-        }
         Ok(id)
     }
 

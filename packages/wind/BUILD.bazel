@@ -58,6 +58,7 @@ rust_library(
     ],
     visibility = [
         "//packages/core:__pkg__",
+        "//packages/stored-bench:__pkg__",
         "//packages/wind-bench:__pkg__",
     ],
     deps = all_crate_deps(normal = True),
