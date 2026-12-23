@@ -1540,21 +1540,6 @@ pub(super) fn collect_events(
     flow: &mut String,
     events: &mut Vec<Event>,
 ) -> Result<u64, u8> {
-    if walk.atomics.is_empty() {
-        collect_events_inner::<false>(quick, text, boxes, walk, flow, events)
-    } else {
-        collect_events_inner::<true>(quick, text, boxes, walk, flow, events)
-    }
-}
-
-fn collect_events_inner<const ATOMICS: bool>(
-    quick: &mut Quick,
-    text: &TextContext,
-    boxes: &mut BoxTree,
-    walk: &Walk<'_>,
-    flow: &mut String,
-    events: &mut Vec<Event>,
-) -> Result<u64, u8> {
     let Walk {
         doc,
         nodes,
@@ -1569,7 +1554,7 @@ fn collect_events_inner<const ATOMICS: bool>(
     let mut bytes = 0u64;
     let (mut seen, mut prior_space) = (false, false);
     let mut prev_punct = None;
-    let has_atomics = ATOMICS && !atomics.is_empty();
+    let has_atomics = !atomics.is_empty();
     let mut next_atomic = 0usize;
     flow.clear();
     events.clear();
@@ -2439,47 +2424,6 @@ fn break_lines(
     wrap: bool,
     break_word: bool,
     base: (f32, f32, f32),
-    floats: Option<FloatBand<'_>>,
-    atoms: Option<AtomicOut<'_, '_>>,
-) -> Lines {
-    if atoms.is_some() {
-        break_lines_inner::<true>(
-            alignment,
-            items,
-            inline,
-            indent,
-            strut_height,
-            wrap,
-            break_word,
-            base,
-            floats,
-            atoms,
-        )
-    } else {
-        break_lines_inner::<false>(
-            alignment,
-            items,
-            inline,
-            indent,
-            strut_height,
-            wrap,
-            break_word,
-            base,
-            floats,
-            None,
-        )
-    }
-}
-
-fn break_lines_inner<const ATOMICS: bool>(
-    alignment: &mut Alignment,
-    items: &[QItem],
-    inline: f32,
-    indent: f32,
-    strut_height: f32,
-    wrap: bool,
-    break_word: bool,
-    base: (f32, f32, f32),
     mut floats: Option<FloatBand<'_>>,
     mut atoms: Option<AtomicOut<'_, '_>>,
 ) -> Lines {
@@ -2601,9 +2545,7 @@ fn break_lines_inner<const ATOMICS: bool>(
                 _ => open_edge = None,
             }
             used += width;
-            if matches!(item.kind, Kind::Text | Kind::Break)
-                || (ATOMICS && item.kind == Kind::Atomic)
-            {
+            if matches!(item.kind, Kind::Text | Kind::Break | Kind::Atomic) {
                 plan_height = plan_height.max(item.line_height);
             }
             shown |= item.visible;
@@ -2618,7 +2560,7 @@ fn break_lines_inner<const ATOMICS: bool>(
                 if prev_break_after {
                     last_break = Some((index + 1, used, tail, plan_height, shown));
                 }
-            } else if ATOMICS && item.kind == Kind::Atomic {
+            } else if item.kind == Kind::Atomic {
                 content_break = last_break;
                 has_opened = false;
                 tail = item.trail_after(width, tail);
@@ -2641,22 +2583,20 @@ fn break_lines_inner<const ATOMICS: bool>(
             }
             lines.last = (block, ascent);
             count += 1;
-            if ATOMICS {
-                if let Some(out) = atoms.as_mut() {
-                    let mut cursor = out.origin.0 + band_start + first_indent;
-                    for item in items.get(start..index).unwrap_or(&[]) {
-                        if item.kind == Kind::Atomic {
-                            if let Some(info) = out.items.get(atomic_seen) {
-                                out.positions.push(crate::fc::inline::AtomicPos {
-                                    node: info.node,
-                                    x: cursor + info.margin_left,
-                                    y: out.origin.1 + block + ascent - info.baseline,
-                                });
-                            }
-                            atomic_seen += 1;
+            if let Some(out) = atoms.as_mut() {
+                let mut cursor = out.origin.0 + band_start + first_indent;
+                for item in items.get(start..index).unwrap_or(&[]) {
+                    if item.kind == Kind::Atomic {
+                        if let Some(info) = out.items.get(atomic_seen) {
+                            out.positions.push(crate::fc::inline::AtomicPos {
+                                node: info.node,
+                                x: cursor + info.margin_left,
+                                y: out.origin.1 + block + ascent - info.baseline,
+                            });
                         }
-                        cursor += item.width;
+                        atomic_seen += 1;
                     }
+                    cursor += item.width;
                 }
             }
             block += height.max(FIT_SLACK);
