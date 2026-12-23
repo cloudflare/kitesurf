@@ -65,11 +65,23 @@ pub(super) struct SweepStyle {
     pub(super) style: BoxStyle,
 }
 
+/// One remembered lookup, by the address of a computed style and its pseudo bits.
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    address: usize,
+    bits: u8,
+    id: u32,
+}
+
+const SLOTS: usize = 64;
+
 /// Styles by the address of their computed style. The document keeps those alive, and it cannot
 /// change while the table borrows it, so an address never gets another style.
 pub(super) struct Styles<'a> {
     doc: &'a Document,
     ids: FxHashMap<(usize, u8), u32>,
+    /// A direct-mapped cache in front of `ids`, since neighbouring elements mostly share a style.
+    slots: [Slot; SLOTS],
     list: Vec<SweepStyle>,
     /// Role of a `::before` or `::after` box, by the address of that pseudo's computed style.
     pseudo_roles: FxHashMap<usize, Option<Role>>,
@@ -84,6 +96,7 @@ impl<'a> Styles<'a> {
         Self {
             doc,
             ids: FxHashMap::default(),
+            slots: [Slot::default(); SLOTS],
             list: Vec::new(),
             pseudo_roles: FxHashMap::default(),
             generated: None,
@@ -158,7 +171,16 @@ impl<'a> Styles<'a> {
             }
         }
         let next = self.list.len() as u32;
-        let id = *self.ids.entry((key as usize, bits)).or_insert(next);
+        let address = key as usize;
+        let slot = (address.wrapping_mul(0x9E37_79B9) >> 2) & (SLOTS - 1);
+        let known = self.slots[slot];
+        let id = if known.address == address && known.bits == bits {
+            known.id
+        } else {
+            let id = *self.ids.entry((address, bits)).or_insert(next);
+            self.slots[slot] = Slot { address, bits, id };
+            id
+        };
         if id == next {
             let mut style = extract_box_style(computed);
             let flows = !matches!(
