@@ -201,19 +201,8 @@ fn leave_garbage(vm: &mut Vm, from: usize, to: usize) {
     }
 }
 
-/// Lets the function in the top frame start over with `argc` new arguments. It writes its other
-/// registers before it reads them, so whatever the last call left there can stay.
-#[inline(always)]
-pub(super) fn rewind(vm: &mut Vm, argc: usize) {
-    let Some(chunk) = vm.frames.last().map(|frame| frame.chunk) else {
-        return;
-    };
-    let entry = vm.chunks.get(chunk).map_or(Entry::default(), |it| it.entry);
-    rewind_known(vm, argc, entry.parameters());
-}
-
-/// Like `rewind`, when the caller already knows the parameter count of the top frame. That avoids
-/// indexing the chunk table on every round of an array loop.
+/// Lets the top frame start over with `argc` new arguments when its parameter count is known.
+/// That avoids indexing the chunk table on every round of an array loop.
 #[inline(always)]
 pub(super) fn rewind_known(vm: &mut Vm, argc: usize, params: usize) {
     let Some(frame) = vm.frames.last_mut() else {
