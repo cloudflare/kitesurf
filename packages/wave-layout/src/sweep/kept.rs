@@ -12,8 +12,12 @@ use super::walk::Records;
 
 /// The width part of a block record key, as `walk.rs` and `nested.rs` build it.
 const KEY_WIDTH: u64 = 0x9E37_79B9_7F4A_7C15;
-/// Old paragraphs to try from the cursor.
+/// Old paragraphs to try from the cursor before the table.
 const AHEAD: u32 = 8;
+/// Paragraphs in a chunk, as `Chunks` builds them.
+const PER_CHUNK: usize = 64 * 1024 / std::mem::size_of::<ParagraphRecord>();
+/// Marks a paragraph whose old record was already taken.
+const TAKEN: u32 = 1 << 31;
 
 /// A 32-bit hash of the block node, its style hash and whether the block is live.
 fn block_hash(node: NodeId, hash: u64, live: bool) -> u32 {
@@ -43,12 +47,16 @@ pub(super) struct Ask<'a> {
     pub(super) marks: Option<&'a Marks>,
 }
 
-/// The paragraphs of the last layout, with a cursor over them.
+/// The paragraphs of the last layout, with a cursor and a lazy index over their first nodes.
 #[derive(Debug, Default)]
 pub(super) struct Kept {
     records: Records,
     generation: u32,
     cursor: u32,
+    index: Vec<u32>,
+    mask: usize,
+    taken: Vec<u16>,
+    taken_total: u32,
     pub(super) asked: u32,
     pub(super) hits: u32,
     pub(super) miss: [u32; 10],
@@ -83,9 +91,14 @@ impl Kept {
         records.captions.clear();
         records.borders.clear();
         records.counter_pieces.clear();
+        self.taken.clear();
+        self.taken.resize(records.paragraphs.chunks_len(), 0);
         self.records = records;
         self.generation = generation;
         self.cursor = 0;
+        self.index.clear();
+        self.mask = 0;
+        self.taken_total = 0;
         self.asked = 0;
         self.hits = 0;
         self.miss = [0; 10];
@@ -94,23 +107,31 @@ impl Kept {
     /// The old paragraph that the new one at `ask` reproduces, if it is still the same.
     pub(super) fn paragraph(&mut self, ask: &Ask<'_>) -> Option<ParagraphRecord> {
         self.asked += 1;
+        let total = self.records.paragraphs.len();
         if ask.reason != 0 {
             self.miss[ask.reason as usize] += 1;
+            self.skip_cursor(total);
             return None;
         }
         if ask.generation != self.generation {
             self.miss[6] += 1;
+            self.skip_cursor(total);
             return None;
         }
-        let total = self.records.paragraphs.len();
+        if ask.marks.is_some_and(|marks| !marks.roots.is_empty()) {
+            self.miss[5] += 1;
+            self.skip_cursor(total);
+            return None;
+        }
         let mut failure = 0;
-        let mut record = None;
+        let mut failed_at = None;
+        let mut at = None;
         for step in 0..AHEAD {
-            let at = self.cursor.saturating_add(step);
-            if at >= total {
+            let index = self.cursor.saturating_add(step);
+            if index >= total {
                 break;
             }
-            let Some(old) = self.records.paragraphs.get(at) else {
+            let Some(old) = self.records.paragraphs.get(index) else {
                 continue;
             };
             if old.first != ask.first {
@@ -118,37 +139,76 @@ impl Kept {
             }
             let reason = self.check(old, ask);
             if reason == 0 {
-                self.cursor = at + 1;
-                self.hits += 1;
-                record = Some(*old);
+                at = Some(index);
                 break;
             }
             if failure == 0 {
                 failure = reason;
+                failed_at = Some(index);
             }
         }
-        if record.is_none() {
-            let from = self.cursor.saturating_add(AHEAD);
-            for at in from..total {
-                let Some(old) = self.records.paragraphs.get(at) else {
-                    continue;
-                };
-                if old.first != ask.first {
-                    continue;
+        let at = match at {
+            Some(at) => at,
+            None => match self.find(ask, total) {
+                Some(at) => at,
+                None => {
+                    if let Some(index) = failed_at {
+                        self.take(index, total);
+                    }
+                    self.miss[if failure == 0 { 7 } else { failure as usize }] += 1;
+                    self.finish_at_end(total);
+                    return None;
                 }
-                if self.check(old, ask) == 0 {
-                    self.cursor = at + 1;
-                    self.hits += 1;
-                    record = Some(*old);
-                    break;
-                }
-            }
-        }
-        if record.is_none() {
-            self.miss[if failure == 0 { 7 } else { failure as usize }] += 1;
-        }
-        self.records.paragraphs.release_before(self.cursor);
+            },
+        };
+        let record = self.records.paragraphs.get(at).copied();
+        self.cursor = at + 1;
+        self.hits += 1;
+        self.take(at, total);
+        self.finish_at_end(total);
         record
+    }
+
+    /// Consume the old paragraph at the cursor for a miss that needs no lookup.
+    fn skip_cursor(&mut self, total: u32) {
+        if self.cursor < total {
+            let at = self.cursor;
+            self.cursor = at + 1;
+            self.take(at, total);
+            self.finish_at_end(total);
+        }
+    }
+
+    /// Mark one old paragraph as taken and free its chunk once every paragraph in it was taken.
+    fn take(&mut self, at: u32, total: u32) {
+        let chunk = at as usize / PER_CHUNK;
+        let Some(slot) = self.records.paragraphs.get_mut(at) else {
+            return;
+        };
+        if slot.block & TAKEN != 0 {
+            return;
+        }
+        slot.block |= TAKEN;
+        let Some(count) = self.taken.get_mut(chunk) else {
+            return;
+        };
+        *count += 1;
+        self.taken_total += 1;
+        let len = PER_CHUNK.min((total as usize).saturating_sub(chunk * PER_CHUNK));
+        if *count as usize >= len {
+            self.records.paragraphs.free_chunk(chunk);
+        }
+    }
+
+    /// Free the chunks that are left when every old paragraph has been taken or the cursor ends.
+    fn finish_at_end(&mut self, total: u32) {
+        if self.taken_total < total && self.cursor < total {
+            return;
+        }
+        for chunk in 0..self.records.paragraphs.chunks_len() {
+            self.records.paragraphs.free_chunk(chunk);
+        }
+        self.index.clear();
     }
 
     fn check(&self, old: &ParagraphRecord, ask: &Ask<'_>) -> u8 {
@@ -168,14 +228,67 @@ impl Kept {
         if ask.float && lo != hi {
             return 3;
         }
-        if ask.marks.is_some_and(|marks| marks.any(old.block)) {
-            return 5;
-        }
         let want = block_hash(ask.block, ask.hash, true);
         if old.y.to_bits() != want {
             return 6;
         }
         0
+    }
+
+    /// The old paragraph with the same first node, from a table built on the first out-of-order ask.
+    fn find(&mut self, ask: &Ask<'_>, total: u32) -> Option<u32> {
+        if self.index.is_empty() {
+            self.build_index();
+        }
+        let mask = self.mask;
+        let mut slot = Self::home(ask.first, mask);
+        loop {
+            let entry = self.index[slot];
+            if entry == 0 {
+                return None;
+            }
+            let at = entry - 1;
+            let reason = self
+                .records
+                .paragraphs
+                .get(at)
+                .filter(|old| old.first == ask.first)
+                .map_or(9, |old| self.check(old, ask));
+            if reason == 0 {
+                return Some(at);
+            }
+            if reason != 9 {
+                self.take(at, total);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn build_index(&mut self) {
+        let total = self.records.paragraphs.len();
+        let slots = if total <= 8 || total.is_power_of_two() {
+            (total as usize * 2).max(16)
+        } else {
+            (total as usize).next_power_of_two()
+        };
+        self.mask = slots - 1;
+        self.index.clear();
+        self.index.resize(slots, 0);
+        for at in 0..total {
+            let Some(old) = self.records.paragraphs.get(at) else {
+                continue;
+            };
+            let mut slot = Self::home(old.first, self.mask);
+            while self.index[slot] != 0 {
+                slot = (slot + 1) & self.mask;
+            }
+            self.index[slot] = at + 1;
+        }
+    }
+
+    fn home(first: NodeId, mask: usize) -> usize {
+        let key = u64::from(first.raw());
+        ((key ^ (key >> 32)).wrapping_mul(KEY_WIDTH) as usize) & mask
     }
 }
 
