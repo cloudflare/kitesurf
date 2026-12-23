@@ -23,6 +23,29 @@ const STYLE_LOOKUP_UNSET = ["zIndex", "marginTop", "backgroundColor"];
 const EVENTS_ITEMS = 200;
 const DATASET_ITEMS = 1000;
 const LABEL_PAIRS = 64;
+const HTML_NS = "http://www.w3.org/1999/xhtml";
+const BY_ID_ITEMS = 1200;
+const BY_NAME_ITEMS = 1200;
+const BY_NAME_GROUPS = 12;
+const BY_TAG_GROUPS = 200;
+const BY_TAG_FIRST_ROOTS = 60;
+const CLICK_ROWS = 200;
+const CLICK_STRIDE = 10;
+const QUERY_GROUPS = 200;
+const QUERY_SELECTORS = [
+  "#qsec-0 > span",
+  "#qsec-100 > span",
+  "#qsec-199 > em",
+  ".a .b",
+  "div.item",
+  "a.item",
+];
+const SET_ATTR_ITEMS = 1000;
+const SET_ATTR_STRIDE = 10;
+const SET_TEXT_ITEMS = 1000;
+const SET_TEXT_SLICE = 150;
+const WALK_ROWS = 300;
+const WALK_CELLS = 5;
 
 function sharedHandler() {}
 
@@ -84,12 +107,32 @@ export function registerShimCases({ run, create, check }) {
     return shared;
   }
 
+  let active = null;
+  function clearActive() {
+    if (!active) return;
+    const prev = active;
+    active = null;
+    cleanupRoot(prev.state.stage, prev.state.root);
+  }
+
   function setupRoot(tag, attach) {
+    clearActive();
     const { document, stage, Event } = initShim();
     const root = document.createElement(tag);
     stage.appendChild(root);
     const state = { document, stage, root, calls: 0, Event };
     attach?.(state);
+    return state;
+  }
+
+  // Reuse large static trees across samples of one case to avoid setup GC noise; clear on switch.
+  function reuseRoot(name, tag, attach, reset) {
+    if (active?.name === name) {
+      reset?.(active.state);
+      return active.state;
+    }
+    const state = setupRoot(tag, attach);
+    active = { name, state };
     return state;
   }
 
@@ -607,6 +650,487 @@ export function registerShimCases({ run, create, check }) {
       },
     );
   }
+
+  run(
+    "shim.by-id",
+    (state) => {
+      state.calls += 1;
+      let sum = 0;
+      for (let i = 0; i < state.hitIds.length; i++) {
+        const hit = state.document.getElementById(state.hitIds[i]);
+        if (hit) sum += hit.tagName.length;
+        if (state.document.getElementById(state.missIds[i]) === null) sum += 1;
+      }
+      state.checksum = sum;
+      return sum;
+    },
+    {
+      setup() {
+        return reuseRoot("shim.by-id", "div", (state) => {
+          state.hitIds = [];
+          state.missIds = [];
+          for (let i = 0; i < BY_ID_ITEMS; i++) {
+            const el = state.document.createElement("div");
+            el.setAttribute("id", `bid-${i}`);
+            if (i === 0) state.first = el;
+            state.root.appendChild(el);
+            if (i % 2 === 0) {
+              state.hitIds.push(`bid-${i}`);
+              state.missIds.push(`bmiss-${i}`);
+            }
+          }
+        });
+      },
+      verify(state) {
+        check(state.checksum === (BY_ID_ITEMS / 2) * 4, "shim.by-id: checksum");
+        check(state.document.getElementById("bid-0") === state.first, "shim.by-id: hit");
+        check(state.document.getElementById("bmiss-0") === null, "shim.by-id: miss");
+      },
+      batch: 4,
+    },
+  );
+
+  run(
+    "shim.by-name",
+    (state) => {
+      const start = (state.calls++ & 1) * (BY_NAME_GROUPS / 2);
+      let sum = 0;
+      for (let k = start; k < start + BY_NAME_GROUPS / 2; k++) {
+        const list = state.document.getElementsByName(state.hitNames[k]);
+        const len = list.length;
+        sum += len + list[0].tagName.length + list[len - 1].tagName.length;
+      }
+      for (let k = 0; k < 2; k++) {
+        if (state.document.getElementsByName(state.missNames[k]).length === 0) sum += 1;
+      }
+      state.checksum = sum;
+      return sum;
+    },
+    {
+      setup() {
+        return reuseRoot("shim.by-name", "form", (state) => {
+          state.hitNames = [];
+          for (let k = 0; k < BY_NAME_GROUPS; k++) state.hitNames.push(`fld-${k}`);
+          state.missNames = ["absent-0", "absent-1"];
+          for (let i = 0; i < BY_NAME_ITEMS; i++) {
+            const inp = state.document.createElement("input");
+            inp.setAttribute("name", `fld-${i % BY_NAME_GROUPS}`);
+            state.root.appendChild(inp);
+          }
+        });
+      },
+      verify(state) {
+        const perGroup = BY_NAME_ITEMS / BY_NAME_GROUPS;
+        const expected = (BY_NAME_GROUPS / 2) * (perGroup + 10) + 2;
+        check(state.checksum === expected, "shim.by-name: checksum");
+        check(state.document.getElementsByName("fld-0").length === perGroup, "shim.by-name: hit");
+        check(state.document.getElementsByName("absent-0").length === 0, "shim.by-name: miss");
+      },
+      batch: 2,
+    },
+  );
+
+  run(
+    "shim.by-tag",
+    (state) => {
+      state.calls += 1;
+      let sum = 0;
+      for (const tag of ["div", "SPAN", "div"]) {
+        const list = state.root.getElementsByTagName(tag);
+        const len = list.length;
+        sum +=
+          len +
+          list[0].tagName.length +
+          list[len >> 1].tagName.length +
+          list[len - 1].tagName.length;
+      }
+      for (const tag of ["a", "p", "a"]) {
+        const list = state.root.getElementsByTagNameNS(HTML_NS, tag);
+        const len = list.length;
+        sum +=
+          len +
+          list[0].tagName.length +
+          list[len >> 1].tagName.length +
+          list[len - 1].tagName.length;
+      }
+      state.checksum = sum;
+      return sum;
+    },
+    {
+      setup() {
+        return reuseRoot("shim.by-tag", "div", (state) => {
+          for (let i = 0; i < BY_TAG_GROUPS; i++) {
+            const sec = state.document.createElement("section");
+            sec.appendChild(state.document.createElement("div"));
+            sec.appendChild(state.document.createElement("span"));
+            sec.appendChild(state.document.createElement("a"));
+            sec.appendChild(state.document.createElement("p"));
+            state.root.appendChild(sec);
+          }
+        });
+      },
+      verify(state) {
+        const expected = 6 * BY_TAG_GROUPS + 39;
+        check(state.checksum === expected, "shim.by-tag: checksum");
+        check(state.root.getElementsByTagName("SPAN").length === BY_TAG_GROUPS, "shim.by-tag: tag");
+        check(
+          state.root.getElementsByTagNameNS(HTML_NS, "a").length === BY_TAG_GROUPS,
+          "shim.by-tag: ns",
+        );
+      },
+      batch: 2,
+    },
+  );
+
+  run(
+    "shim.by-tag-first",
+    (state) => {
+      state.calls += 1;
+      let sum = 0;
+      for (let k = 0; k < 2; k++) {
+        if (state.probe.parentNode === state.root) state.root.removeChild(state.probe);
+        else state.root.appendChild(state.probe);
+        const list = state.root.getElementsByTagName("span");
+        const len = list.length;
+        sum += len + list[0].tagName.length + list[len - 1].tagName.length;
+      }
+      for (const r of state.smallRoots) {
+        const list = r.getElementsByTagName("span");
+        sum += list.length + list[0].tagName.length;
+      }
+      state.checksum = sum;
+      return sum;
+    },
+    {
+      setup() {
+        return reuseRoot("shim.by-tag-first", "div", (state) => {
+          state.smallRoots = [];
+          for (let i = 0; i < BY_TAG_FIRST_ROOTS; i++) {
+            const art = state.document.createElement("article");
+            for (let g = 0; g < 4; g++) {
+              art.appendChild(state.document.createElement("div"));
+              art.appendChild(state.document.createElement("span"));
+              art.appendChild(state.document.createElement("a"));
+              art.appendChild(state.document.createElement("p"));
+            }
+            state.root.appendChild(art);
+            state.smallRoots.push(art);
+          }
+          state.probe = state.document.createElement("span");
+        });
+      },
+      verify(state) {
+        const spans = BY_TAG_FIRST_ROOTS * 4;
+        const expected = spans + 1 + 8 + (spans + 8) + BY_TAG_FIRST_ROOTS * 8;
+        check(state.checksum === expected, "shim.by-tag-first: checksum");
+        check(state.probe.parentNode === null, "shim.by-tag-first: probe detached");
+      },
+      batch: 2,
+    },
+  );
+
+  run(
+    "shim.click",
+    (state) => {
+      state.calls += 1;
+      for (let i = 0; i < state.targets.length; i += CLICK_STRIDE) {
+        const cell = state.targets[i];
+        cell.click();
+        cell.dispatchEvent(new state.Event("ping", { bubbles: true }));
+      }
+      state.checksum = state.clicks + state.pings;
+      return state.checksum;
+    },
+    {
+      setup() {
+        return reuseRoot(
+          "shim.click",
+          "table",
+          (state) => {
+            const tbody = state.document.createElement("tbody");
+            state.root.appendChild(tbody);
+            state.targets = [];
+            state.clicks = 0;
+            state.pings = 0;
+            tbody.addEventListener("click", () => {
+              state.clicks += 1;
+            });
+            tbody.addEventListener("ping", () => {
+              state.pings += 1;
+            });
+            for (let i = 0; i < CLICK_ROWS; i++) {
+              const tr = state.document.createElement("tr");
+              const td1 = state.document.createElement("td");
+              const wrap = state.document.createElement("div");
+              const sp = state.document.createElement("span");
+              const btn = state.document.createElement("button");
+              sp.appendChild(btn);
+              wrap.appendChild(sp);
+              td1.appendChild(wrap);
+              tr.appendChild(td1);
+              tr.appendChild(state.document.createElement("td"));
+              tbody.appendChild(tr);
+              state.targets.push(btn);
+            }
+          },
+          (state) => {
+            state.calls = 0;
+            state.clicks = 0;
+            state.pings = 0;
+          },
+        );
+      },
+      verify(state) {
+        const perCall = CLICK_ROWS / CLICK_STRIDE;
+        check(state.clicks === state.calls * perCall, "shim.click: click count");
+        check(state.pings === state.calls * perCall, "shim.click: ping count");
+        check(state.checksum === state.clicks + state.pings, "shim.click: checksum");
+      },
+      batch: 2,
+    },
+  );
+
+  run(
+    "shim.query",
+    (state) => {
+      state.calls += 1;
+      let sum = 0;
+      for (const sel of QUERY_SELECTORS) {
+        const one = state.root.querySelector(sel);
+        if (one) sum += one.tagName.length;
+        const all = state.root.querySelectorAll(sel);
+        sum += all.length + all[0].tagName.length;
+      }
+      state.checksum = sum;
+      return sum;
+    },
+    {
+      setup() {
+        return reuseRoot("shim.query", "div", (state) => {
+          for (let i = 0; i < QUERY_GROUPS; i++) {
+            const sec = state.document.createElement("section");
+            sec.setAttribute("id", `qsec-${i}`);
+            sec.className = "a";
+            const sp = state.document.createElement("span");
+            sp.className = "b";
+            const dv = state.document.createElement("div");
+            dv.className = "item";
+            const p = state.document.createElement("p");
+            p.className = "b";
+            const a = state.document.createElement("a");
+            a.className = "item";
+            const em = state.document.createElement("em");
+            sec.appendChild(sp);
+            sec.appendChild(dv);
+            sec.appendChild(p);
+            sec.appendChild(a);
+            sec.appendChild(em);
+            state.root.appendChild(sec);
+          }
+        });
+      },
+      verify(state) {
+        const expected = 23 + (QUERY_GROUPS * 2 + 8) + (QUERY_GROUPS + 6) + (QUERY_GROUPS + 2);
+        check(state.checksum === expected, "shim.query: checksum");
+        check(
+          state.root.querySelectorAll(".a .b").length === QUERY_GROUPS * 2,
+          "shim.query: class",
+        );
+        check(state.root.querySelector("#qsec-199 > em")?.tagName === "EM", "shim.query: id");
+      },
+      batch: 2,
+    },
+  );
+
+  run(
+    "shim.set-attribute",
+    (state) => {
+      const phase = state.calls++ & 1;
+      const title = phase ? "alpha" : "beta";
+      const dataX = phase ? "1" : "2";
+      const cls = phase ? "box on" : "box off";
+      let sum = 0;
+      for (const entry of state.touched) {
+        const el = entry.el;
+        if (entry.unchanged) {
+          el.setAttribute("title", "keep");
+          el.setAttribute("data-x", "0");
+          el.setAttribute("class", "box");
+          el.setAttribute("id", entry.idSame);
+          sum += 1;
+        } else {
+          el.setAttribute("title", title);
+          el.setAttribute("data-x", dataX);
+          el.setAttribute("class", cls);
+          el.setAttribute("id", phase ? entry.idA : entry.idB);
+          sum += 2;
+        }
+      }
+      sum +=
+        state.elements[0].getAttribute("title").length +
+        state.elements[SET_ATTR_STRIDE].getAttribute("title").length;
+      state.checksum = sum;
+      return sum;
+    },
+    {
+      setup() {
+        return reuseRoot("shim.set-attribute", "div", (state) => {
+          state.elements = [];
+          state.touched = [];
+          for (let i = 0; i < SET_ATTR_ITEMS; i++) {
+            const el = state.document.createElement("div");
+            el.setAttribute("title", "keep");
+            el.setAttribute("data-x", "0");
+            el.setAttribute("class", "box");
+            el.setAttribute("id", `sa-${i}`);
+            state.root.appendChild(el);
+            state.elements.push(el);
+          }
+          for (let i = 0; i < SET_ATTR_ITEMS; i += SET_ATTR_STRIDE) {
+            state.touched.push({
+              el: state.elements[i],
+              unchanged: ((i / SET_ATTR_STRIDE) & 1) === 0,
+              idSame: `sa-${i}`,
+              idA: `sa-${i}-a`,
+              idB: `sa-${i}-b`,
+            });
+          }
+        });
+      },
+      verify(state) {
+        const phase = (state.calls - 1) & 1;
+        const same = state.elements[0];
+        const changed = state.elements[SET_ATTR_STRIDE];
+        check(same.getAttribute("title") === "keep", "shim.set-attribute: unchanged title");
+        check(same.getAttribute("data-x") === "0", "shim.set-attribute: unchanged data-x");
+        check(same.getAttribute("class") === "box", "shim.set-attribute: unchanged class");
+        check(same.getAttribute("id") === "sa-0", "shim.set-attribute: unchanged id");
+        check(
+          changed.getAttribute("title") === (phase ? "alpha" : "beta"),
+          "shim.set-attribute: title",
+        );
+        check(changed.getAttribute("data-x") === (phase ? "1" : "2"), "shim.set-attribute: data-x");
+        check(
+          changed.getAttribute("class") === (phase ? "box on" : "box off"),
+          "shim.set-attribute: class",
+        );
+        check(
+          changed.getAttribute("id") === `sa-${SET_ATTR_STRIDE}-${phase ? "a" : "b"}`,
+          "shim.set-attribute: id",
+        );
+        const touched = SET_ATTR_ITEMS / SET_ATTR_STRIDE;
+        const expected = (touched / 2) * 3 + 4 + (phase ? 5 : 4);
+        check(state.checksum === expected, "shim.set-attribute: checksum");
+      },
+      batch: 2,
+    },
+  );
+
+  run(
+    "shim.set-text",
+    (state) => {
+      const phase = state.calls++ & 1;
+      const a = phase ? "alpha" : "beta";
+      const b = phase ? "gamma" : "delta";
+      let sum = 0;
+      for (let i = 0; i < SET_TEXT_SLICE; i++) {
+        state.texts[i].nodeValue = a;
+        sum += a.length;
+      }
+      for (let i = SET_TEXT_SLICE; i < SET_TEXT_SLICE * 2; i++) {
+        state.texts[i].data = b;
+        sum += b.length;
+      }
+      for (let i = SET_TEXT_SLICE * 2; i < SET_TEXT_SLICE * 3; i++) {
+        state.texts[i].textContent = a;
+        sum += a.length;
+      }
+      let created = null;
+      for (let i = 0; i < SET_TEXT_SLICE; i++) {
+        created = state.document.createTextNode(b);
+        sum += created.data.length;
+      }
+      sum +=
+        state.texts[0].nodeValue.length +
+        state.texts[SET_TEXT_SLICE].data.length +
+        state.texts[SET_TEXT_SLICE * 2].textContent.length;
+      state.lastCreated = created;
+      state.checksum = sum;
+      return sum;
+    },
+    {
+      setup() {
+        return reuseRoot("shim.set-text", "div", (state) => {
+          state.texts = [];
+          for (let i = 0; i < SET_TEXT_ITEMS; i++) {
+            const el = state.document.createElement("span");
+            const text = state.document.createTextNode("init");
+            el.appendChild(text);
+            state.root.appendChild(el);
+            state.texts.push(text);
+          }
+        });
+      },
+      verify(state) {
+        const phase = (state.calls - 1) & 1;
+        const a = phase ? "alpha" : "beta";
+        const b = phase ? "gamma" : "delta";
+        check(state.texts[0].nodeValue === a, "shim.set-text: nodeValue");
+        check(state.texts[SET_TEXT_SLICE].data === b, "shim.set-text: data");
+        check(state.texts[SET_TEXT_SLICE * 2].textContent === a, "shim.set-text: textContent");
+        check(state.lastCreated.data === b, "shim.set-text: createTextNode");
+        const expected = SET_TEXT_SLICE * 2 * (a.length + b.length) + 2 * a.length + b.length;
+        check(state.checksum === expected, "shim.set-text: checksum");
+        sweepDetachedWrappers();
+      },
+      timing: { batch: 1 },
+      batch: 1,
+    },
+  );
+
+  run(
+    "shim.walk",
+    (state) => {
+      state.calls += 1;
+      let sum = 0;
+      for (let row = state.tbody.firstChild; row !== null; row = row.nextSibling) {
+        sum += 1;
+        let last = null;
+        for (let cell = row.firstChild; cell !== null; cell = cell.nextSibling) {
+          if (cell.parentNode === row) sum += 1;
+          last = cell;
+        }
+        for (let cell = last; cell !== null; cell = cell.previousSibling) {
+          sum += 1;
+        }
+      }
+      for (let row = state.tbody.lastChild; row !== null; row = row.previousSibling) {
+        if (row.parentNode === state.tbody) sum += 1;
+      }
+      state.checksum = sum;
+      return sum;
+    },
+    {
+      setup() {
+        return reuseRoot("shim.walk", "table", (state) => {
+          const tbody = state.document.createElement("tbody");
+          state.root.appendChild(tbody);
+          state.tbody = tbody;
+          for (let i = 0; i < WALK_ROWS; i++) {
+            const tr = state.document.createElement("tr");
+            for (let c = 0; c < WALK_CELLS; c++) {
+              tr.appendChild(state.document.createElement("td"));
+            }
+            tbody.appendChild(tr);
+          }
+        });
+      },
+      verify(state) {
+        check(state.checksum === WALK_ROWS * (2 + 2 * WALK_CELLS), "shim.walk: checksum");
+      },
+      batch: 4,
+    },
+  );
 
   run(
     "shim.bytes",
