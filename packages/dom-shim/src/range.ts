@@ -146,22 +146,8 @@ function isInclusiveDescendant(
   ancestor: BoundaryNode | null | undefined,
   node: BoundaryNode | null | undefined,
 ): boolean {
-  // A DetachedDocument has no _id; ParsedElement _ids live in a separate handle.
-  const ancestorId = ancestor && "_id" in ancestor ? ancestor._id : undefined;
-  const nodeId = node && "_id" in node ? node._id : undefined;
-  if (
-    ancestor !== node &&
-    typeof ancestorId === "number" &&
-    typeof nodeId === "number" &&
-    ancestorId >= 0 &&
-    nodeId >= 0 &&
-    !hasParsedHandle(ancestor) &&
-    !hasParsedHandle(node)
-  ) {
-    try {
-      return dom.isInclusiveAncestor(ancestorId, nodeId) === true;
-    } catch {}
-  }
+  // Walk DOM parentNode instead of wasm parentId: wasm links a ShadowRoot to
+  // its host, whereas Range tree containment must stop at shadow boundaries.
   let cur = node;
   while (cur) {
     if (cur === ancestor) return true;

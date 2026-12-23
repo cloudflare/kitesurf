@@ -25,6 +25,7 @@ import {
   makeHtmlCollection,
   makeChildrenCollection,
   elementFor,
+  nodeFor,
   isElementNode,
   isFragmentNode,
   isShadowRootNode,
@@ -148,6 +149,7 @@ import {
   ksPushInputText,
 } from "./forms/input-state.js";
 import { ksInternals } from "../internals.js";
+import { hasLiveRanges, rangeBeforeRemove } from "../range.js";
 
 const attributeStyleMaps = new WeakMap<object, StylePropertyMap>();
 const computedStyleMaps = new WeakMap<object, ReturnType<typeof makeComputedStyleMap>>();
@@ -1888,6 +1890,11 @@ class Element extends NodeBase implements Idl.Element {
           }
         }
       }
+      if (hasLiveRanges()) {
+        for (const childId of oldChildIds) {
+          rangeBeforeRemove(frag, 0, subtreeHasCachedWrapper(childId) ? nodeFor(childId) : null);
+        }
+      }
       recordOp({ kind: "setInnerHtml", node: frag._id, ...parse });
       if (!observed) dropUnwrappedSubtrees(oldChildIds);
       if (oldChildren) {
@@ -1908,6 +1915,11 @@ class Element extends NodeBase implements Idl.Element {
         if (observed || subtreeHasCachedWrapper(childId)) {
           registerTransientObservers(childId);
         }
+      }
+    }
+    if (hasLiveRanges()) {
+      for (const childId of oldChildIds) {
+        rangeBeforeRemove(this, 0, subtreeHasCachedWrapper(childId) ? nodeFor(childId) : null);
       }
     }
     recordOp({ kind: "setInnerHtml", node: this._id, ...parse });

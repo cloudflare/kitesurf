@@ -1239,6 +1239,11 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     const rawIds = Array.from(dom.childIds(this._id));
     const observed = hasChildListObserver(this._id);
     const transientlyObserved = hasSubtreeObserver(this._id);
+    if (hasLiveRanges()) {
+      for (const cid of rawIds) {
+        rangeBeforeRemove(this, 0, subtreeHasCachedWrapper(cid) ? nodeFor(cid) : null);
+      }
+    }
     for (const cid of rawIds) {
       removedIds.push(cid);
       // Preserve wrapped removed nodes when an observer needs them in the childList record.
@@ -1522,14 +1527,14 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       if (oldParent) {
         oldIndex = nodeIndexOf(child);
       }
+      if (oldParent && oldIndex >= 0) {
+        rangeBeforeRemove(oldParent, oldIndex, child);
+      }
       try {
         const curParent = dom.parentId(child._id);
         // Blitz corrupts its child list if appendChildNode receives an attached same-parent child.
         if (curParent === this._id) dom.removeNode(child._id);
       } catch {}
-      if (oldParent && oldIndex >= 0) {
-        rangeBeforeRemove(oldParent, oldIndex, child);
-      }
       dom.appendChildNode(this._id, child._id);
       bumpMutationSeq(undefined, true);
       {
