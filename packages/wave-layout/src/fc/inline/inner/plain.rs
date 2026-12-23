@@ -138,7 +138,9 @@ impl<'t> LineFinder<'t> {
                 container: para.container,
                 pieces: para.pieces,
                 buffer: para.buffer,
+                atomics: &[],
             },
+            None,
             None,
         );
         self.shaper_hits += self.text.shaper.cache_hits().saturating_sub(hits);
@@ -269,7 +271,7 @@ impl<'t> LineFinder<'t> {
         nodes: &[NodeId],
         inline: f32,
         mut exclusions: Option<(&mut crate::context::ExclusionSpace, f32, f32)>,
-        atomics: Option<AtomicLayout<'_>>,
+        mut atomics: Option<AtomicLayout<'_>>,
         positioned: &[NodeId],
         edges: (f32, f32, f32),
         oofs: &mut Vec<LineOof>,
@@ -282,7 +284,7 @@ impl<'t> LineFinder<'t> {
             self.text.shaper.cache_misses(),
         );
         let quirks = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
-        let quick = if atomics.is_none() && !quirks && positioned.is_empty() {
+        let quick = if !quirks && positioned.is_empty() {
             let floats = exclusions
                 .as_mut()
                 .map(|(space, origin, block)| quick::FloatBand {
@@ -290,6 +292,17 @@ impl<'t> LineFinder<'t> {
                     origin: *origin,
                     block_origin: *block,
                 });
+            let (specs, out) = match atomics.as_mut() {
+                Some(layout) => {
+                    let specs = layout.specs;
+                    let out = quick::Boxes {
+                        positions: &mut *layout.positions,
+                        origin: layout.origin,
+                    };
+                    (specs, Some(out))
+                }
+                None => (&[][..], None),
+            };
             quick::find(
                 &mut self.quick,
                 self.text,
@@ -301,11 +314,13 @@ impl<'t> LineFinder<'t> {
                     text_style,
                     nodes,
                     inline,
-                    container: None,
-                    pieces: &[],
-                    buffer: "",
+                    container,
+                    pieces,
+                    buffer,
+                    atomics: specs,
                 },
                 floats,
+                out,
             )
         } else {
             None
@@ -538,6 +553,7 @@ impl<'t> LineFinder<'t> {
                 container,
                 pieces,
                 buffer,
+                atomics: &[],
             },
             super::widths::Full {
                 scratch: &mut self.scratch,

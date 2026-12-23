@@ -12,8 +12,9 @@ use wave_text::fonts::{FontId, FontRegistry};
 use wave_text::shape::{ShapeContext, ShapeFeatures, ShapeRunOptions, ShapeRunParams};
 use wave_text::TextContext;
 
-use super::plain::{Lines, Piece};
-pub(super) use super::quick_boxes::FloatBand;
+use super::plain::{AtomicSpec, Lines, Piece};
+pub(super) use super::quick_boxes::{Boxes, FloatBand};
+use super::quick_boxes::{AtomicEvent, AtomicItem, AtomicOut};
 use super::spacing_trim::{punct_class, trimmed_mark, Punct, Trimmed};
 use super::*;
 use crate::style_extract::{LineBreakStrictnessMode, WordBreak};
@@ -30,6 +31,7 @@ pub(super) const R_BLOCK_STYLE: u8 = 0;
 pub(super) const R_INLINE_STYLE: u8 = 1;
 pub(super) const R_ELEMENT: u8 = 2;
 pub(super) const R_WORD_NONASCII: u8 = 3;
+pub(super) const R_ATOMIC: u8 = 4;
 pub(super) const R_BREAK: u8 = 5;
 pub(super) const R_OVERFLOW: u8 = 6;
 pub(super) const R_TAB: u8 = 7;
@@ -41,7 +43,7 @@ pub(super) const REASON_NAMES: [&str; REASON_COUNT] = [
     "inlineStyle",
     "element",
     "wordNonAscii",
-    "span",
+    "atomic",
     "break",
     "overflowWrap",
     "tab",
@@ -348,6 +350,8 @@ pub(super) enum Kind {
     EdgeEnd,
     /// A kept newline: no width, and it ends the line also when wrapping is off.
     Break,
+    /// An atomic inline box, one item with its own margins and baseline.
+    Atomic,
 }
 
 #[derive(Clone, Copy)]
@@ -439,6 +443,7 @@ pub(super) enum Event {
     },
     /// A <br>: it ends the line also when wrapping is off.
     Break,
+    Atomic(u32),
 }
 
 /// State that the quick path keeps across paragraphs of one sweep.
@@ -458,6 +463,8 @@ pub(super) struct Quick {
     punct_para: bool,
     rare_facts: RareFacts,
     has_punct: bool,
+    pub(super) atomics: Vec<AtomicItem>,
+    pub(super) atomic_events: Vec<AtomicEvent>,
     saved: Vec<QItem>,
     saved_map: FxHashMap<(usize, u64), (u32, u32)>,
     shaped: ShapedBuffer,
@@ -492,6 +499,8 @@ impl Quick {
             punct_para: false,
             rare_facts: RareFacts::default(),
             has_punct: false,
+            atomics: Vec::new(),
+            atomic_events: Vec::new(),
             saved: Vec::new(),
             saved_map: FxHashMap::default(),
             shaped: ShapedBuffer::default(),
@@ -1343,7 +1352,7 @@ fn text_event<'a>(flow: &'a str, events: &[Event], from: usize) -> Option<&'a st
                 let start = start as usize;
                 return flow.get(start..start + len as usize);
             }
-            Event::Break => return None,
+            Event::Break | Event::Atomic(_) => return None,
             _ => {}
         }
     }
@@ -1357,7 +1366,7 @@ fn prev_text_event<'a>(flow: &'a str, events: &[Event], before: usize) -> Option
                 let start = start as usize;
                 return flow.get(start..start + len as usize);
             }
-            Event::Break => return None,
+            Event::Break | Event::Atomic(_) => return None,
             _ => {}
         }
     }
@@ -1500,6 +1509,7 @@ pub(super) struct Para<'a> {
     pub(super) pieces: &'a [Piece],
     /// The caller's buffer that the pieces point into.
     pub(super) buffer: &'a str,
+    pub(super) atomics: &'a [AtomicSpec],
 }
 
 #[derive(Clone, Copy)]
@@ -1512,6 +1522,7 @@ pub(super) struct Walk<'a> {
     pub(super) container: Option<NodeId>,
     pub(super) pieces: &'a [Piece],
     pub(super) buffer: &'a str,
+    pub(super) atomics: &'a [AtomicSpec],
 }
 
 /// Walk the nodes and fill `flow` and `events`. Returns the text bytes that it read.
@@ -1532,6 +1543,7 @@ pub(super) fn collect_events(
         container,
         pieces,
         buffer,
+        atomics,
     } = *walk;
     let mut bytes = 0u64;
     let (mut seen, mut prior_space) = (false, false);
@@ -1540,6 +1552,7 @@ pub(super) fn collect_events(
     events.clear();
     quick.rare_para = false;
     quick.punct_para = false;
+    quick.atomic_events.clear();
     quick.alignment.clear();
     let mut stack = std::mem::take(&mut quick.stack);
     stack.clear();
@@ -1718,6 +1731,39 @@ pub(super) fn collect_events(
                         let Some(el) = doc.element(node) else {
                             continue;
                         };
+                        if let Some(spec) = atomics.iter().find(|spec| spec.node == node) {
+                            let Some((style_id, _)) = element_style(boxes, doc, node) else {
+                                quick.stack = stack;
+                                return Err(R_ELEMENT);
+                            };
+                            let style = boxes.style_by_id(style_id);
+                            if style.vertical_align != VerticalAlign::Baseline
+                                || style.position != crate::style_extract::PositionKind::Static
+                            {
+                                quick.stack = stack;
+                                return Err(R_ATOMIC);
+                            }
+                            let (width, over, under, line_height) =
+                                super::quick_boxes::atomic_metrics(spec);
+                            let break_after = quick.style_list[parent_qs as usize]
+                                .white_space
+                                .allows_wrap();
+                            quick.atomic_events.push(AtomicEvent {
+                                width,
+                                over,
+                                under,
+                                line_height,
+                                base,
+                                break_after,
+                                node,
+                                margin_left: spec.margins.left,
+                                baseline: spec.baseline,
+                            });
+                            events.push(Event::Atomic(quick.atomic_events.len() as u32 - 1));
+                            seen = true;
+                            prior_space = false;
+                            continue;
+                        }
                         if &*el.local_name == "br" {
                             let Some((style_id, _)) = element_style(boxes, doc, node) else {
                                 quick.stack = stack;
@@ -1897,6 +1943,7 @@ fn segment_events_inner<const RARE: bool>(
     if RARE {
         quick.has_punct = false;
     }
+    quick.atomics.clear();
     let mut opaque_between = false;
     let mut prev_text: Option<PrevText> = None;
     for (index, event) in events.iter().enumerate() {
@@ -1952,6 +1999,33 @@ fn segment_events_inner<const RARE: bool>(
             Event::Break => {
                 push_item(quick, newline_item());
                 opaque_between = true;
+            }
+            Event::Atomic(index) => {
+                let Some(atom) = quick.atomic_events.get(index as usize).copied() else {
+                    continue;
+                };
+                quick.atomics.push(AtomicItem {
+                    node: atom.node,
+                    margin_left: atom.margin_left,
+                    baseline: atom.baseline,
+                });
+                push_item(
+                    quick,
+                    QItem {
+                        kind: Kind::Atomic,
+                        width: atom.width,
+                        trailing: 0.0,
+                        kept_space: 0.0,
+                        visible: true,
+                        break_after: atom.break_after,
+                        base: atom.base,
+                        over: atom.over,
+                        under: atom.under,
+                        line_height: atom.line_height,
+                    },
+                );
+                opaque_between = true;
+                prev_text = None;
             }
             Event::Text {
                 start,
@@ -2303,7 +2377,7 @@ fn line_extents(
                 }
                 alignment.add(item.base, item.over, item.under);
             }
-            Kind::EdgeStart => alignment.add(item.base, item.over, item.under),
+            Kind::EdgeStart | Kind::Atomic => alignment.add(item.base, item.over, item.under),
             Kind::EdgeEnd | Kind::Break => {}
         }
     }
@@ -2344,6 +2418,7 @@ fn break_lines(
     break_word: bool,
     base: (f32, f32, f32),
     mut floats: Option<FloatBand<'_>>,
+    mut atoms: Option<AtomicOut<'_, '_>>,
 ) -> Lines {
     let mut lines = Lines {
         height: 0.0,
@@ -2359,9 +2434,11 @@ fn break_lines(
         .rposition(|item| item.kind != Kind::EdgeEnd)
         .map_or(0, |at| at + 1);
     let mut index = 0usize;
+    let mut atomic_seen = 0usize;
     while index < items.len() {
         let start = index;
         let mut band_width = inline;
+        let mut band_start = 0.0f32;
         if let Some(band) = floats.as_mut() {
             let at = band.block_origin + block;
             let step = strut_height.max(FIT_SLACK);
@@ -2382,6 +2459,7 @@ fn break_lines(
                     continue;
                 }
             }
+            band_start = free.0;
             band_width = free.1 - free.0;
         }
         let (mut used, mut tail) = (0.0f32, 0.0f32);
@@ -2457,10 +2535,10 @@ fn break_lines(
                     open_edge.get_or_insert((index, used, plan_height));
                 }
                 Kind::EdgeStart | Kind::EdgeEnd => {}
-                Kind::Text | Kind::Break => open_edge = None,
+                Kind::Text | Kind::Break | Kind::Atomic => open_edge = None,
             }
             used += width;
-            if matches!(item.kind, Kind::Text | Kind::Break) {
+            if matches!(item.kind, Kind::Text | Kind::Break | Kind::Atomic) {
                 plan_height = plan_height.max(item.line_height);
             }
             shown |= item.visible;
@@ -2472,6 +2550,15 @@ fn break_lines(
                 tail = item.trail_after(width, tail);
                 let closes = tail > 0.0 && index + 1 < items.len() && index + 1 >= closing_start;
                 prev_break_after = wrap && item.break_after && !closes;
+                if prev_break_after {
+                    last_break = Some((index + 1, used, tail, plan_height, shown));
+                }
+            } else if item.kind == Kind::Atomic {
+                content_break = last_break;
+                has_opened = false;
+                tail = item.trail_after(width, tail);
+                let closes = tail > 0.0 && index + 1 < items.len() && index + 1 >= closing_start;
+                prev_break_after = item.break_after && !closes;
                 if prev_break_after {
                     last_break = Some((index + 1, used, tail, plan_height, shown));
                 }
@@ -2489,6 +2576,22 @@ fn break_lines(
             }
             lines.last = (block, ascent);
             count += 1;
+            if let Some(out) = atoms.as_mut() {
+                let mut cursor = out.origin.0 + band_start + first_indent;
+                for item in items.get(start..index).unwrap_or(&[]) {
+                    if item.kind == Kind::Atomic {
+                        if let Some(info) = out.items.get(atomic_seen) {
+                            out.positions.push(crate::fc::inline::AtomicPos {
+                                node: info.node,
+                                x: cursor + info.margin_left,
+                                y: out.origin.1 + block + ascent - info.baseline,
+                            });
+                        }
+                        atomic_seen += 1;
+                    }
+                    cursor += item.width;
+                }
+            }
             block += height.max(FIT_SLACK);
         }
     }
@@ -2543,6 +2646,7 @@ pub(super) fn line_from_items(
         style.white_space.allows_wrap(),
         style.overflow_wrap != OverflowWrap::Normal,
         (extents.over, extents.under, extents.line_height),
+        None,
         None,
     )
 }
@@ -2622,6 +2726,7 @@ pub(super) fn saved_lines(
         style.overflow_wrap != OverflowWrap::Normal,
         (extents.over, extents.under, extents.line_height),
         None,
+        None,
     ))
 }
 
@@ -2632,6 +2737,7 @@ pub(super) fn find(
     boxes: &mut BoxTree,
     para: Para<'_>,
     floats: Option<FloatBand<'_>>,
+    out: Option<Boxes<'_>>,
 ) -> Option<Lines> {
     let Para {
         doc,
@@ -2643,10 +2749,44 @@ pub(super) fn find(
         container,
         pieces,
         buffer,
+        atomics,
     } = para;
     if doc.quirks_mode() != style::context::QuirksMode::NoQuirks {
         quick.fail(doc, nodes, R_QUIRKS);
         return None;
+    }
+    if !atomics.is_empty() {
+        let align_bad = !matches!(
+            style.text_align,
+            crate::style_extract::TextAlign::Start
+                | crate::style_extract::TextAlign::Left
+                | crate::style_extract::TextAlign::Justify
+        ) || matches!(
+            style.text_align_last,
+            Some(
+                crate::style_extract::TextAlign::Center
+                    | crate::style_extract::TextAlign::Right
+                    | crate::style_extract::TextAlign::End
+            )
+        );
+        let mut bad = align_bad;
+        for spec in atomics {
+            let Some((style_id, _)) = element_style(boxes, doc, spec.node) else {
+                bad = true;
+                break;
+            };
+            let own = boxes.style_by_id(style_id);
+            if own.vertical_align != VerticalAlign::Baseline
+                || own.position != crate::style_extract::PositionKind::Static
+            {
+                bad = true;
+                break;
+            }
+        }
+        if bad {
+            quick.fail(doc, nodes, R_ATOMIC);
+            return None;
+        }
     }
     let block_qs = match ensure_style(
         quick,
@@ -2726,6 +2866,7 @@ pub(super) fn find(
         container,
         pieces,
         buffer,
+        atomics,
     };
     let collected = collect_events(quick, text, boxes, &walk, &mut flow, &mut events);
     let bytes = match collected {
@@ -2765,6 +2906,11 @@ pub(super) fn find(
         )
     };
     let strut_height = extents.line_height.max(0.0);
+    let atoms = out.map(|out| AtomicOut {
+        items: &quick.atomics,
+        positions: out.positions,
+        origin: out.origin,
+    });
     let lines = break_lines(
         &mut quick.alignment,
         &quick.items,
@@ -2775,6 +2921,7 @@ pub(super) fn find(
         style.overflow_wrap != OverflowWrap::Normal,
         (extents.over, extents.under, extents.line_height),
         floats,
+        atoms,
     );
     Some(lines)
 }
@@ -2920,7 +3067,7 @@ fn join_after<'a>(
                 next = Some((style_id, qs, next_source));
                 break;
             }
-            Event::Break => return None,
+            Event::Break | Event::Atomic(_) => return None,
         }
     }
     let (next_style, next_qs, next_source) = next?;
