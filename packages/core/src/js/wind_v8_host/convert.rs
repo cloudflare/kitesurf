@@ -749,8 +749,9 @@ fn proxy_get_proto(shared: &SharedRef, target: &JsValue) -> JsValue {
         return JsValue::NULL;
     };
     with_active_host(shared, JsValue::NULL, |vm, host| {
-        let Some(proto) =
-            wind::builtins::reflect::object_get_proto(vm, host, value).ok().flatten()
+        let Some(proto) = wind::builtins::reflect::object_get_proto(vm, host, value)
+            .ok()
+            .flatten()
         else {
             return JsValue::NULL;
         };
