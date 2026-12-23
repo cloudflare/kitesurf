@@ -11,7 +11,9 @@ use crate::fragment::{
     ColumnInfo, Fragment, FragmentInit, FragmentPayload, FragmentTree, LineBox, LineItem,
 };
 use crate::geometry::{ceil_to_layout_unit, Direction, PhysicalEdges, PhysicalRect, WritingMode};
-use crate::style_extract::{BoxStyle, BreakValue, DisplayMode, OverflowMode, PositionKind};
+use crate::style_extract::{
+    BoxSizing, BoxStyle, BreakValue, DisplayMode, OverflowMode, PositionKind,
+};
 use crate::FragmentId;
 
 use super::{starts_column, EPS, MAX_COLUMNS};
@@ -281,10 +283,18 @@ impl Breaks {
         least
     }
 
+    /// End of the last piece of content from `start` to `end`, also of content that is taller than
+    /// the box around it.
+    pub(super) fn last_bottom(&self, start: f32, end: f32) -> Option<f32> {
+        let next = self.bottoms.partition_point(|&bottom| bottom <= end + EPS);
+        let bottom = *self.bottoms.get(next.checked_sub(1)?)?;
+        (bottom > start).then_some(bottom)
+    }
+
     /// A forced break before a box at `top`. It comes right after the box before, so that the
     /// margin of the box is at the top of its column.
     fn force_before(&mut self, previous: Option<f32>, top: f32) {
-        self.forced.push(previous.map_or(top, |end| end.min(top)));
+        self.forced.push(previous.unwrap_or(top));
     }
 
     fn note_margin(&mut self, start: Option<f32>, end: f32) {
@@ -393,7 +403,12 @@ fn visit_breaks(
     };
     let height = axis.extent(fragment.border_rect);
     let bottom = top + height;
-    breaks.holds_columns |= matches!(fragment.payload(), FragmentPayload::Columns(_));
+    if let FragmentPayload::Columns(index) = fragment.payload() {
+        breaks.holds_columns = true;
+        if tree.column_info(index).is_some_and(|info| info.starts_next_column) {
+            breaks.forced.push(top);
+        }
+    }
     breaks.end = breaks.end.max(bottom);
     if height > EPS {
         breaks.cuts.push(top);
@@ -938,6 +953,7 @@ fn columns_of_piece(
     }
     Some(ColumnInfo {
         used_columns: used.min(info.used_columns),
+        starts_next_column: false,
         ..info
     })
 }
@@ -956,13 +972,22 @@ pub(super) fn continue_box(
         .map(|node| boxes.style_by_id(node.style_id));
     let mode = style.map_or(WritingMode::HorizontalTb, |s| s.writing_mode);
     let dir = style.map_or(Direction::Ltr, |s| s.direction);
+    let clone = style.is_some_and(|s| s.clones_decoration());
+    let keep = |keep_start: bool, keep_end: bool| {
+        if clone {
+            (true, true)
+        } else {
+            (keep_start, keep_end)
+        }
+    };
     let padding = fragment.padding(tree);
     let border = fragment.border(tree);
     let margin = fragment.margin(tree);
+    let (next_start, next_end) = keep(false, true);
     let init = FragmentInit::new(fragment.box_id, fragment.node_id, rect)
-        .padding(slice_edges(padding, mode, dir, false, true))
-        .border(slice_edges(border, mode, dir, false, true))
-        .margin(slice_edges(margin, mode, dir, false, true))
+        .padding(slice_edges(padding, mode, dir, next_start, next_end))
+        .border(slice_edges(border, mode, dir, next_start, next_end))
+        .margin(slice_edges(margin, mode, dir, next_start, next_end))
         .baselines(fragment.first_baseline(), fragment.last_baseline())
         .z_index(fragment.z_index(tree))
         .stacking_context(fragment.is_stacking_context())
@@ -985,9 +1010,10 @@ pub(super) fn continue_box(
         tree.set_perspective_transform(next, Some(perspective.matrix), perspective.origin_pct);
     }
     tree.order_continuation(id, next);
-    tree.set_padding(id, slice_edges(padding, mode, dir, true, false));
-    tree.set_border(id, slice_edges(border, mode, dir, true, false));
-    tree.set_margin(id, slice_edges(margin, mode, dir, true, false));
+    let (first_start, first_end) = keep(true, false);
+    tree.set_padding(id, slice_edges(padding, mode, dir, first_start, first_end));
+    tree.set_border(id, slice_edges(border, mode, dir, first_start, first_end));
+    tree.set_margin(id, slice_edges(margin, mode, dir, first_start, first_end));
     Some(next)
 }
 
@@ -1114,15 +1140,35 @@ pub(super) fn split_fragment(
     // A box that goes on in the next column fills this one down to its end.
     let goes_on = cut_local < old_extent - EPS
         || (cut.forced && cut_local <= old_extent + EPS && !bottom_children.is_empty());
-    let has_height = style.is_some_and(|s| {
-        let height = if axis.vertical { s.width } else { s.height };
-        !height.is_auto() && !height.has_percentage()
+    let own_extent = style.and_then(|s| {
+        let (height, min, max) = if axis.vertical {
+            (s.width, s.min_width, s.max_width)
+        } else {
+            (s.height, s.min_height, s.max_height)
+        };
+        if height.is_auto() || height.has_percentage() {
+            return None;
+        }
+        let lo = min.resolve(None).unwrap_or(0.0);
+        let hi = max.resolve(None).unwrap_or(f32::INFINITY);
+        let value = height.resolve(None)?.clamp(lo, hi.max(lo)).max(0.0);
+        let logical_padding = padding.to_logical(mode, dir);
+        let logical_border = border.to_logical(mode, dir);
+        let extra = logical_padding.block_start
+            + logical_padding.block_end
+            + logical_border.block_start
+            + logical_border.block_end;
+        Some(if s.box_sizing == BoxSizing::BorderBox { value } else { value + extra })
     });
     let filled = (cut.end - frag_flow).max(0.0);
-    let (top_extent, bottom_extent) = match (goes_on, has_height) {
-        (false, _) => (old_extent, 0.0),
-        (true, true) => (filled.min(old_extent), (old_extent - filled).max(0.0)),
-        (true, false) => (filled, old_extent - cut_local),
+    let (top_extent, bottom_extent) = match (own_extent, goes_on) {
+        (None, false) => (old_extent, 0.0),
+        (None, true) => (filled, old_extent - cut_local),
+        (Some(own), true) => {
+            let own = own.min(old_extent);
+            (filled.min(own), (own - filled).max(0.0))
+        }
+        (Some(own), false) => (own.min(old_extent), 0.0),
     };
     let bottom_extent = bottom_extent.max(0.0);
     let bottom_rect = if axis.vertical {
