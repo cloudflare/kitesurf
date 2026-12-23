@@ -19,7 +19,7 @@ mod spacing_trim;
 mod widths;
 mod wrap_style;
 use ellipsis::{Cut, Room, Shown, ShownGlyphs};
-pub(crate) use plain::LineFinder;
+pub(crate) use plain::{LineFinder, Piece, Pieces};
 pub(crate) use prepared::PreparedInlines;
 use prepared::{prepare, ContentKey, SizeUse};
 use super::baseline::{Alignment, BaselineShift, BoxExtents, ParentMetrics};
@@ -6887,7 +6887,7 @@ mod tests {
     }
 }
 }
-pub(crate) use inner::{LineFinder, PreparedInlines};
+pub(crate) use inner::{LineFinder, Piece, Pieces, PreparedInlines};
 pub(crate) use inner::{
     central_split, computed_unicode_bidi, control_baseline, control_text_size, file_line_metrics,
     has_native_look, leading_extents, node_language, rounded_metrics, run_font_box,

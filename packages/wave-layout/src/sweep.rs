@@ -13,7 +13,7 @@ mod flex_probe;
 mod floats;
 mod floats_probe;
 mod flow;
-mod generated;
+pub(crate) mod generated;
 mod generated_probe;
 mod grid;
 mod grid_probe;

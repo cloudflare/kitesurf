@@ -10,7 +10,31 @@ use wave_text::TextContext;
 
 use super::*;
 use crate::fragment::{FragmentTree, LayoutCache};
+use crate::sweep::generated::{GeneratedText, Walker};
 use std::fmt::Write as _;
+
+/// Text that has no DOM node, inside `node`: before its content, or after it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Piece {
+    pub(crate) node: NodeId,
+    pub(crate) after: bool,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    /// Where the computed style of the text is, noted with `note_style`.
+    pub(crate) style: usize,
+}
+
+/// A paragraph that has generated text beside its nodes.
+pub(crate) struct Pieces<'a> {
+    pub(crate) doc: &'a Document,
+    pub(crate) style: &'a BoxStyle,
+    pub(crate) style_addr: usize,
+    pub(crate) text_style: StyleId,
+    pub(crate) nodes: &'a [NodeId],
+    pub(crate) inline: f32,
+    pub(crate) container: Option<NodeId>,
+    pub(crate) pieces: &'a [Piece],
+}
 
 /// The lines of one paragraph, from the top of its first line.
 #[derive(Clone, Copy, Debug)]
@@ -34,6 +58,7 @@ pub(crate) struct LineFinder<'t> {
     cache: LayoutCache,
     scratch: Option<Box<InlineScratch>>,
     quick: quick::Quick,
+    generated: Option<GeneratedText>,
     shaper_hits: u64,
     shaper_misses: u64,
 }
@@ -47,9 +72,63 @@ impl<'t> LineFinder<'t> {
             cache: LayoutCache::default(),
             scratch: None,
             quick: quick::Quick::new(),
+            generated: None,
             shaper_hits: 0,
             shaper_misses: 0,
         }
+    }
+
+    /// The generated text piece of `node`'s `::before` or `::after`, when the walker gave one
+    /// and the text is a plain inline box. Its style is noted for the lines.
+    pub(crate) fn piece(&mut self, doc: &Document, node: NodeId, before: bool) -> Option<Piece> {
+        let (piece, style) = {
+            let generated = self.generated.get_or_insert_with(|| Walker::all(doc));
+            let piece = generated.piece(node, before)?;
+            (piece, generated.style(piece.style).clone())
+        };
+        if style.display != DisplayMode::Inline {
+            return None;
+        }
+        self.note_style(piece.address, &style);
+        Some(Piece {
+            node,
+            after: !before,
+            start: piece.start,
+            end: piece.end,
+            style: piece.address,
+        })
+    }
+
+    /// The lines of a paragraph that has generated text, from the quick path only. `None` when
+    /// the quick path refuses it and the caller leaves the paragraph to the old engine.
+    pub(crate) fn find_pieces(&mut self, para: Pieces<'_>) -> Option<Lines> {
+        let (hits, misses) = (
+            self.text.shaper.cache_hits(),
+            self.text.shaper.cache_misses(),
+        );
+        let buffer = self
+            .generated
+            .as_ref()
+            .map_or("", |text| text.buffer.as_str());
+        let result = quick::find(
+            &mut self.quick,
+            self.text,
+            &mut self.boxes,
+            quick::Para {
+                doc: para.doc,
+                style: para.style,
+                style_addr: para.style_addr,
+                text_style: para.text_style,
+                nodes: para.nodes,
+                inline: para.inline,
+                container: para.container,
+                pieces: para.pieces,
+                buffer,
+            },
+        );
+        self.shaper_hits += self.text.shaper.cache_hits().saturating_sub(hits);
+        self.shaper_misses += self.text.shaper.cache_misses().saturating_sub(misses);
+        result
     }
 
     /// Quick path shares, word table size and fallback reasons as JSON fields.
@@ -183,6 +262,9 @@ impl<'t> LineFinder<'t> {
                 text_style,
                 nodes,
                 inline,
+                container: None,
+                pieces: &[],
+                buffer: "",
             },
         );
         self.shaper_hits += self.text.shaper.cache_hits().saturating_sub(hits);
@@ -286,6 +368,9 @@ impl<'t> LineFinder<'t> {
                 text_style,
                 nodes,
                 inline,
+                container: None,
+                pieces: &[],
+                buffer: "",
             },
             super::widths::Full {
                 scratch: &mut self.scratch,

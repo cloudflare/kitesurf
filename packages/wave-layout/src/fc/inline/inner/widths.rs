@@ -62,6 +62,7 @@ fn quick_widths(
         text_style,
         nodes,
         inline,
+        ..
     } = para;
     if let Err(reason) = quick::ensure_style(
         quick,
@@ -97,6 +98,9 @@ fn quick_widths(
         text_style,
         text_qs,
         inline,
+        container: None,
+        pieces: &[],
+        buffer: "",
     };
     let outcome = (|| -> Result<u64, u8> {
         let bytes = quick::collect_events(quick, text, boxes, &walk, &mut flow, &mut events)?;

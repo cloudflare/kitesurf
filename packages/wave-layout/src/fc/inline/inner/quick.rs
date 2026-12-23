@@ -12,7 +12,7 @@ use wave_text::fonts::{FontId, FontRegistry};
 use wave_text::shape::{ShapeContext, ShapeFeatures, ShapeRunOptions, ShapeRunParams};
 use wave_text::TextContext;
 
-use super::plain::Lines;
+use super::plain::{Lines, Piece};
 use super::*;
 use crate::style_extract::{LineBreakStrictnessMode, WordBreak};
 
@@ -269,6 +269,8 @@ pub(super) struct QItem {
 enum Frame {
     Enter(NodeId, StyleId, u32, BaselineShift),
     Exit(StyleId, u32, bool),
+    /// A generated text piece, by index in the caller's list, with its parent's base and style.
+    Piece(u32, BaselineShift, u32),
 }
 
 /// What the paragraph holds, in document order, before shaping.
@@ -896,6 +898,13 @@ fn push_item(quick: &mut Quick, item: QItem) {
     quick.items.push(item);
 }
 
+fn piece_index(pieces: &[Piece], node: NodeId, after: bool) -> Option<u32> {
+    pieces
+        .iter()
+        .position(|piece| piece.node == node && piece.after == after)
+        .map(|index| index as u32)
+}
+
 /// A kept newline: it has no width, ends the line also when wrapping is off, and makes a line
 /// even when that is empty. Like the full path's empty break item, it adds no metrics.
 fn newline_item() -> QItem {
@@ -921,6 +930,11 @@ pub(super) struct Para<'a> {
     pub(super) text_style: StyleId,
     pub(super) nodes: &'a [NodeId],
     pub(super) inline: f32,
+    /// The block whose `::before` and `::after` are in `pieces`.
+    pub(super) container: Option<NodeId>,
+    pub(super) pieces: &'a [Piece],
+    /// The caller's buffer that the pieces point into.
+    pub(super) buffer: &'a str,
 }
 
 #[derive(Clone, Copy)]
@@ -930,6 +944,9 @@ pub(super) struct Walk<'a> {
     pub(super) text_style: StyleId,
     pub(super) text_qs: u32,
     pub(super) inline: f32,
+    pub(super) container: Option<NodeId>,
+    pub(super) pieces: &'a [Piece],
+    pub(super) buffer: &'a str,
 }
 
 /// Walk the nodes and fill `flow` and `events`. Returns the text bytes that it read.
@@ -947,6 +964,9 @@ pub(super) fn collect_events(
         text_style,
         text_qs,
         inline,
+        container,
+        pieces,
+        buffer,
     } = *walk;
     let mut bytes = 0u64;
     let (mut seen, mut prior_space) = (false, false);
@@ -955,6 +975,16 @@ pub(super) fn collect_events(
     quick.alignment.clear();
     let mut stack = std::mem::take(&mut quick.stack);
     stack.clear();
+    // The block's own `::after` comes after every node, and its `::before` before every node.
+    for (index, piece) in pieces.iter().enumerate() {
+        if Some(piece.node) == container && piece.after {
+            stack.push(Frame::Piece(
+                index as u32,
+                BaselineShift::default(),
+                text_qs,
+            ));
+        }
+    }
     for &node in nodes.iter().rev() {
         stack.push(Frame::Enter(
             node,
@@ -962,6 +992,15 @@ pub(super) fn collect_events(
             text_qs,
             BaselineShift::default(),
         ));
+    }
+    for (index, piece) in pieces.iter().enumerate().rev() {
+        if Some(piece.node) == container && !piece.after {
+            stack.push(Frame::Piece(
+                index as u32,
+                BaselineShift::default(),
+                text_qs,
+            ));
+        }
     }
     while let Some(frame) = stack.pop() {
         match frame {
@@ -979,6 +1018,78 @@ pub(super) fn collect_events(
                 events.push(Event::EdgeEnd {
                     width: edge.width,
                     opaque: edge.width != 0.0 || edge.margin != 0.0,
+                });
+            }
+            Frame::Piece(index, base, parent_qs) => {
+                let Some(piece) = pieces.get(index as usize) else {
+                    continue;
+                };
+                let Some(style_id) = boxes.style_id_for_computed(piece.style) else {
+                    quick.stack = stack;
+                    return Err(R_ELEMENT);
+                };
+                let style_addr = piece.style;
+                let qs_index = ensure_style(
+                    quick,
+                    boxes,
+                    style_addr,
+                    |_| style_id,
+                    &text.fonts,
+                    R_INLINE_STYLE,
+                )?;
+                let (extents, valign) = {
+                    let qs = &quick.style_list[qs_index as usize];
+                    (qs.extents, boxes.style_by_id(style_id).vertical_align)
+                };
+                let (pa, pd, px, ps) = {
+                    let parent = &quick.style_list[parent_qs as usize];
+                    (
+                        parent.ascent,
+                        parent.descent,
+                        parent.x_height,
+                        parent.font_size,
+                    )
+                };
+                let child_base = quick
+                    .alignment
+                    .child(base, valign, extents, || ParentMetrics {
+                        ascent: pa,
+                        descent: pd,
+                        x_height: px,
+                        font_size: ps,
+                    });
+                let raw = buffer
+                    .get(piece.start as usize..piece.end as usize)
+                    .unwrap_or("");
+                bytes += raw.len() as u64;
+                if raw.is_empty() {
+                    continue;
+                }
+                if !simple_text(raw) {
+                    quick.stack = stack;
+                    return Err(R_WORD_NONASCII);
+                }
+                let trims = !seen || prior_space;
+                let start = flow.len();
+                let white_space = quick.style_list[qs_index as usize].white_space;
+                if !white_space.collapses_spaces() && raw.as_bytes().contains(&b'\t') {
+                    quick.stack = stack;
+                    return Err(R_TAB);
+                }
+                collapse_whitespace_into_ascii_flag(raw, white_space, trims, flow);
+                let len = flow.len() - start;
+                if len == 0 {
+                    continue;
+                }
+                let source = &flow[start..];
+                prior_space = source.ends_with(' ');
+                seen = true;
+                events.push(Event::Text {
+                    start: u32::try_from(start).unwrap_or(u32::MAX),
+                    len: u32::try_from(len).unwrap_or(u32::MAX),
+                    style_id,
+                    qs: qs_index,
+                    base: child_base,
                 });
             }
             Frame::Enter(node, parent_style, parent_qs, base) => {
@@ -1100,10 +1211,16 @@ pub(super) fn collect_events(
                             });
                         }
                         stack.push(Frame::Exit(style_id, qs_index, !skip_edges));
+                        if let Some(index) = piece_index(pieces, node, true) {
+                            stack.push(Frame::Piece(index, child_base, qs_index));
+                        }
                         quick.children.clear();
                         for_each_flat_child(doc, node, |child| quick.children.push(child));
                         for &child in quick.children.iter().rev() {
                             stack.push(Frame::Enter(child, style_id, qs_index, child_base));
+                        }
+                        if let Some(index) = piece_index(pieces, node, false) {
+                            stack.push(Frame::Piece(index, child_base, qs_index));
                         }
                     }
                     _ => {}
@@ -1650,6 +1767,9 @@ pub(super) fn find(
         text_style,
         nodes,
         inline,
+        container,
+        pieces,
+        buffer,
     } = para;
     let block_qs = match ensure_style(
         quick,
@@ -1688,6 +1808,9 @@ pub(super) fn find(
         text_style,
         text_qs,
         inline,
+        container,
+        pieces,
+        buffer,
     };
     let collected = collect_events(quick, text, boxes, &walk, &mut flow, &mut events);
     let bytes = match collected {

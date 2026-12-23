@@ -17,7 +17,7 @@ use super::island::{Island, Reason};
 use super::record::{BlockRecord, ParagraphRecord, PositionedRecord, RECORD_CUT, RECORD_ISLAND};
 use super::styles::{is_special, Role, Styles, STYLE_CLEARS};
 use super::walk::{Sweep, Top};
-use crate::fc::inline::computed_unicode_bidi;
+use crate::fc::inline::{computed_unicode_bidi, Piece, Pieces};
 use crate::style_extract::{DisplayMode, PositionKind};
 
 /// Lines between two blocks, or all that a block holds.
@@ -37,6 +37,8 @@ struct Run {
     obstacle: Option<Reason>,
     /// Out-of-flow boxes in the run, in document order.
     positioned: Vec<NodeId>,
+    /// Generated text pieces of the lines, in document order.
+    pieces: Vec<Piece>,
 }
 
 fn is_blank(text: &str, white_space: WhiteSpaceMode) -> bool {
@@ -82,10 +84,10 @@ impl Sweep<'_, '_> {
         } else {
             run.obstacle.or_else(|| self.line_obstacle(index))
         };
-        let Some(why) = why else {
-            self.text_lines(index, &run, is_all);
+        if why.is_none() && self.text_lines(index, &run, is_all, first) {
             return;
-        };
+        }
+        let why = why.unwrap_or(Reason::Generated);
         let old = if self.depth != 0 {
             let Some(old) = self.live_lines(index, run.first, is_all, why) else {
                 if run.has_float || why == Reason::Floated {
@@ -199,13 +201,22 @@ impl Sweep<'_, '_> {
         (context.floats_end > start - 1.0).then_some(Reason::Floated)
     }
 
-    /// Lines of text and inline elements only.
-    fn text_lines(&mut self, index: usize, run: &Run, is_all: bool) {
+    /// Take the generated text piece of `node`'s `::before` or `::after` for the lines.
+    fn add_piece(&mut self, node: NodeId, before: bool, pieces: &mut Vec<Piece>) -> bool {
+        let Some(piece) = self.finder.piece(self.doc, node, before) else {
+            return false;
+        };
+        pieces.push(piece);
+        true
+    }
+
+    /// Lines of text and inline elements only. False when the quick path refused the pieces.
+    fn text_lines(&mut self, index: usize, run: &Run, is_all: bool, first: Option<NodeId>) -> bool {
         let frame = &self.state.frames[index];
         let (container, style, width) = (frame.node, frame.style, frame.used.width);
         let edge_top = frame.used.edge_top;
         self.nodes.clear();
-        let mut next = run.first;
+        let mut next = run.first.or(first);
         while let Some(node) = next.filter(|_| next != run.next) {
             let mut is_oof = false;
             if let Some(el) = self.doc.element(node) {
@@ -222,21 +233,37 @@ impl Sweep<'_, '_> {
         let text = *entry
             .text
             .get_or_insert_with(|| self.finder.text_style(&entry.style));
-        let lines = self.finder.find(
-            self.doc,
-            &entry.style,
-            entry.address,
-            text,
-            &self.nodes,
-            width,
-        );
+        let lines = if run.pieces.is_empty() {
+            self.finder.find(
+                self.doc,
+                &entry.style,
+                entry.address,
+                text,
+                &self.nodes,
+                width,
+            )
+        } else {
+            let Some(lines) = self.finder.find_pieces(Pieces {
+                doc: self.doc,
+                style: &entry.style,
+                style_addr: entry.address,
+                text_style: text,
+                nodes: &self.nodes,
+                inline: width,
+                container: Some(container),
+                pieces: &run.pieces,
+            }) else {
+                return false;
+            };
+            lines
+        };
         // A shrink-to-fit float can wrap differently at the reconstructed content width.
         if self.depth != 0 && lines.count > 1 && entry.role == Role::Float {
             self.refusal = Some(Reason::Lines);
-            return;
+            return false;
         }
         if lines.height <= 0.0 {
-            return;
+            return true;
         }
         let placed = self.place_lines(index);
         let frame = &mut self.state.frames[index];
@@ -258,6 +285,7 @@ impl Sweep<'_, '_> {
             widths: lines.widths,
         });
         self.position_run(run, paragraph);
+        true
     }
 
     /// Lines close the top of their block. Returns where they start in the content box.
@@ -295,7 +323,11 @@ impl Sweep<'_, '_> {
             has_float: false,
             obstacle: is_generated.then_some(Reason::Generated),
             positioned: Vec::new(),
+            pieces: Vec::new(),
         };
+        if is_generated && self.add_piece(container, true, &mut run.pieces) {
+            run.obstacle = None;
+        }
         let mut is_found = is_generated;
         while let Some(node) = run.next {
             let Some(links) = self.doc.links(node) else {
@@ -348,7 +380,9 @@ impl Sweep<'_, '_> {
             let after = self.styles.pseudo(container, PseudoElement::After);
             if after == Some(Role::Inline) {
                 run.has_content = true;
-                run.obstacle = run.obstacle.or(Some(Reason::Generated));
+                if !self.add_piece(container, false, &mut run.pieces) {
+                    run.obstacle = run.obstacle.or(Some(Reason::Generated));
+                }
             }
         }
         run
@@ -356,7 +390,8 @@ impl Sweep<'_, '_> {
 
     /// Look for blocks and floats in an inline element.
     fn scan_inline(&mut self, root: NodeId, style: Option<u32>, run: &mut Run) {
-        run.obstacle = run.obstacle.or(self.inline_obstacle(root, style));
+        let obstacle = self.inline_obstacle(root, style, &mut run.pieces);
+        run.obstacle = run.obstacle.or(obstacle);
         if !looks_inside(self.styles, style) {
             self.inline_block(root, style);
             run.joins = true;
@@ -375,7 +410,8 @@ impl Sweep<'_, '_> {
                     }
                     Role::Inline => {
                         goes_inside = looks_inside(self.styles, style);
-                        run.obstacle = run.obstacle.or(self.inline_obstacle(node, style));
+                        let obstacle = self.inline_obstacle(node, style, &mut run.pieces);
+                        run.obstacle = run.obstacle.or(obstacle);
                         if !goes_inside {
                             self.inline_block(node, style);
                         }
@@ -399,14 +435,33 @@ impl Sweep<'_, '_> {
 
     /// Why the old engine has to lay out lines with this inline element. Without a reason, its
     /// style is noted for the lines.
-    fn inline_obstacle(&mut self, node: NodeId, style: Option<u32>) -> Option<Reason> {
+    fn inline_obstacle(
+        &mut self,
+        node: NodeId,
+        style: Option<u32>,
+        pieces: &mut Vec<Piece>,
+    ) -> Option<Reason> {
         let is_text = looks_inside(self.styles, style)
             && self.doc.element(node).is_some_and(|el| !is_special(el));
         let Some(style) = style.filter(|_| is_text) else {
             return Some(Reason::Atomic);
         };
         if self.has_pseudos(node) {
-            return Some(Reason::Generated);
+            let before = self.styles.pseudo(node, PseudoElement::Before);
+            let after = self.styles.pseudo(node, PseudoElement::After);
+            let ok_before = match before {
+                None => true,
+                Some(Role::Inline) => self.add_piece(node, true, pieces),
+                Some(_) => false,
+            };
+            let ok_after = match after {
+                None => true,
+                Some(Role::Inline) => self.add_piece(node, false, pieces),
+                Some(_) => false,
+            };
+            if !ok_before || !ok_after {
+                return Some(Reason::Generated);
+            }
         }
         let entry = self.styles.get(style);
         self.finder.note_style(entry.address, &entry.style);

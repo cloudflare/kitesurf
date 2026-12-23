@@ -6,12 +6,13 @@
 //! `enter` and `leave` in document order and evaluates counters and quotes into a buffer that
 //! the caller owns.
 
+use rustc_hash::FxHashMap;
 use style::properties::LonghandId;
 use style::selector_parser::PseudoElement;
 use style::values::computed::{Display as StyloDisplay, Quotes};
 use style::values::specified::box_::DisplayInside;
 use wave_dom::element::NamespaceId;
-use wave_dom::flat_tree::flat_parent;
+use wave_dom::flat_tree::{flat_parent, for_each_flat_child};
 use wave_dom::{Document, NaturalSize, NodeId};
 
 use crate::box_builder::ordinals::ListOrdinals;
@@ -642,6 +643,149 @@ impl<'a> Walker<'a> {
             ContentPiece::CloseQuote => push_quote(out, false, quotes, quote_depth),
             ContentPiece::NoOpenQuote => *quote_depth = quote_depth.saturating_add(1),
             ContentPiece::NoCloseQuote => *quote_depth = quote_depth.saturating_sub(1),
+        }
+    }
+}
+
+/// Generated text of one pseudo: its bytes in the buffer and the style of the walker.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PieceText {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    pub(crate) style: u32,
+    /// Where the computed style of the pseudo is.
+    pub(crate) address: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Entry {
+    before: Option<PieceText>,
+    after: Option<PieceText>,
+}
+
+/// The generated text of every pseudo in a document, in document order and in one buffer.
+pub(crate) struct GeneratedText {
+    pub(crate) buffer: String,
+    styles: Vec<BoxStyle>,
+    entries: FxHashMap<u32, Entry>,
+}
+
+impl GeneratedText {
+    pub(crate) fn piece(&self, node: NodeId, before: bool) -> Option<PieceText> {
+        let entry = self.entries.get(&node.raw())?;
+        if before {
+            entry.before
+        } else {
+            entry.after
+        }
+    }
+
+    pub(crate) fn style(&self, id: u32) -> &BoxStyle {
+        &self.styles[id as usize]
+    }
+}
+
+impl<'a> Walker<'a> {
+    /// Walk the whole document in document order and keep the text of every pseudo. Without a
+    /// rule for `::before` or `::after` there is nothing to take and the walk is skipped.
+    pub(crate) fn all(doc: &'a Document) -> GeneratedText {
+        let mut walker = Walker::new(doc);
+        let mut buffer = String::new();
+        let mut entries = FxHashMap::default();
+        let asks = |pseudo: PseudoElement| doc.may_have_pseudo_rules(&pseudo);
+        if asks(PseudoElement::Before) || asks(PseudoElement::After) {
+            walker.visit(doc.root(), 0, &mut buffer, &mut entries);
+        }
+        GeneratedText {
+            buffer,
+            styles: walker.styles,
+            entries,
+        }
+    }
+
+    fn visit(
+        &mut self,
+        node: NodeId,
+        depth: usize,
+        buffer: &mut String,
+        entries: &mut FxHashMap<u32, Entry>,
+    ) {
+        if depth > 512 {
+            return;
+        }
+        if self.doc.element(node).is_none() {
+            self.children(node, depth, buffer, entries);
+            return;
+        }
+        let flags = self.enter(node);
+        let display_none = self
+            .doc
+            .with_computed_style(node, |cv| {
+                matches!(*cv.get_box().get_display(), StyloDisplay::None)
+            })
+            .unwrap_or(false);
+        if display_none {
+            self.leave(node);
+            return;
+        }
+        if flags & HAS_BEFORE != 0 {
+            self.take_pseudo(node, PseudoElement::Before, buffer, entries);
+        }
+        let is_textarea = self
+            .doc
+            .element(node)
+            .is_some_and(|el| &*el.local_name == "textarea");
+        if !is_textarea {
+            self.children(node, depth, buffer, entries);
+        }
+        if flags & HAS_AFTER != 0 {
+            self.take_pseudo(node, PseudoElement::After, buffer, entries);
+        }
+        self.leave(node);
+    }
+
+    fn children(
+        &mut self,
+        node: NodeId,
+        depth: usize,
+        buffer: &mut String,
+        entries: &mut FxHashMap<u32, Entry>,
+    ) {
+        let mut kids = Vec::new();
+        for_each_flat_child(self.doc, node, |child| kids.push(child));
+        for child in kids {
+            self.visit(child, depth + 1, buffer, entries);
+        }
+    }
+
+    fn take_pseudo(
+        &mut self,
+        node: NodeId,
+        pseudo: PseudoElement,
+        buffer: &mut String,
+        entries: &mut FxHashMap<u32, Entry>,
+    ) {
+        let address = self
+            .doc
+            .probe_pseudo_style(node, pseudo)
+            .map(|cv| &*cv as *const _ as usize);
+        let Pseudo::Text { text, style } = self.pseudo(node, pseudo, buffer).content else {
+            return;
+        };
+        let Some(address) = address else {
+            return;
+        };
+        let piece = PieceText {
+            start: text.start,
+            end: text.end,
+            style,
+            address,
+        };
+        let entry = entries.entry(node.raw()).or_default();
+        if pseudo == PseudoElement::Before {
+            entry.before = Some(piece);
+        } else {
+            entry.after = Some(piece);
         }
     }
 }
