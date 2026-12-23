@@ -86,14 +86,30 @@ impl<'a> Styles<'a> {
         }
     }
 
-    /// The generated text piece of `node`'s `::before` or `::after`, and the style of its text.
-    pub(super) fn piece(&mut self, node: NodeId, before: bool) -> Option<(PieceText, BoxStyle)> {
+    /// The generated text piece of `node`'s `::before` or `::after`.
+    pub(super) fn piece(&mut self, node: NodeId, before: bool) -> Option<PieceText> {
+        let el = self.doc.element(node)?;
+        let pseudo = if before {
+            PseudoElement::Before
+        } else {
+            PseudoElement::After
+        };
+        let data = el.stylo_data.borrow();
+        let pseudos = &data.styles.pseudos;
+        if pseudos.is_empty() || pseudos.get(&pseudo).is_none() {
+            return None;
+        }
+        drop(data);
         let doc = self.doc;
         let generated = self
             .generated
             .get_or_insert_with(|| GeneratedText::new(doc));
-        let piece = generated.piece(node, before)?;
-        Some((piece, generated.style(piece.style).clone()))
+        generated.piece(node, before)
+    }
+
+    /// The style of a generated text piece.
+    pub(super) fn generated_style(&self, id: u32) -> Option<&BoxStyle> {
+        self.generated.as_ref().map(|generated| generated.style(id))
     }
 
     /// The caller's buffer that the generated text pieces point into.
@@ -181,7 +197,11 @@ impl<'a> Styles<'a> {
         if let Some(&role) = self.pseudo_roles.get(&(key as usize)) {
             return role;
         }
-        let style = extract_box_style(computed);
+        let doc = self.doc;
+        let generated = self
+            .generated
+            .get_or_insert_with(|| GeneratedText::new(doc));
+        let style = generated.style_of(computed);
         let is_shown = style.display != DisplayMode::None && !style.content_none();
         let role = is_shown.then(|| box_role(&style));
         self.pseudo_roles.insert(key as usize, role);
@@ -394,8 +414,16 @@ fn block_condition(style: &BoxStyle) -> Option<&'static str> {
 /// What the old engine settles after the content is laid out: limits that name the size of the
 /// content, and lines trimmed to their text.
 pub(super) fn late_key(style: &BoxStyle) -> Option<&'static str> {
-    let limits = [style.min_width, style.max_width, style.min_height, style.max_height];
-    if limits.into_iter().any(|limit| is_content_size(limit) || limit == LengthPctAuto::Stretch) {
+    let limits = [
+        style.min_width,
+        style.max_width,
+        style.min_height,
+        style.max_height,
+    ];
+    if limits
+        .into_iter()
+        .any(|limit| is_content_size(limit) || limit == LengthPctAuto::Stretch)
+    {
         return Some("keyword-limit");
     }
     (style.text_box.trim_start() || style.text_box.trim_end()).then_some("text-box-trim")

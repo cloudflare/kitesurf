@@ -289,10 +289,13 @@ impl Sweep<'_, '_> {
 
     /// Take the generated text piece of `node`'s `::before` or `::after` for the lines.
     fn add_piece(&mut self, node: NodeId, before: bool, pieces: &mut Vec<Piece>) -> bool {
-        let Some((piece, style)) = self.styles.piece(node, before) else {
+        let Some(piece) = self.styles.piece(node, before) else {
             return false;
         };
-        if style.display != DisplayMode::Inline {
+        let Some(text_style) = self.styles.generated_style(piece.style) else {
+            return false;
+        };
+        if text_style.display != DisplayMode::Inline {
             return false;
         }
         if piece.reads_counter {
@@ -304,7 +307,7 @@ impl Sweep<'_, '_> {
                 &self.styles.generated_buffer()[start..end],
             );
         }
-        self.finder.note_style(piece.address, &style);
+        self.finder.note_style(piece.address, text_style);
         pieces.push(Piece {
             node,
             after: !before,
@@ -610,14 +613,15 @@ impl Sweep<'_, '_> {
         }
         // As `has_inline_content` in the old engine: only an empty inline ::before is no content.
         run.joins = is_generated
-            && !self
-                .styles
-                .piece(container, true)
-                .is_some_and(|(piece, style)| {
-                    piece.start == piece.end
-                        && style.display == DisplayMode::Inline
-                        && !style.has_inline_edges()
-                });
+            && !self.styles.piece(container, true).is_some_and(|piece| {
+                piece.start == piece.end
+                    && self
+                        .styles
+                        .generated_style(piece.style)
+                        .is_some_and(|style| {
+                            style.display == DisplayMode::Inline && !style.has_inline_edges()
+                        })
+            });
         let mut is_found = is_generated;
         while let Some(node) = run.next {
             let Some(links) = self.doc.links(node) else {

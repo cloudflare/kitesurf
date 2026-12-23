@@ -37,6 +37,8 @@ pub(crate) const HAS_BEFORE: u8 = 1;
 pub(crate) const HAS_AFTER: u8 = 2;
 /// The element is a list item and has a marker.
 pub(crate) const HAS_MARKER: u8 = 4;
+/// The element is `display: none`, so it has no generated boxes or counters.
+pub(crate) const HAS_NONE: u8 = 8;
 
 /// Why the walker refused a generated item.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,6 +110,8 @@ pub(crate) struct PseudoOut {
     pub(crate) content: Pseudo,
     pub(crate) marker: Marker,
     pub(crate) reads_counter: bool,
+    /// Where the computed style of the pseudo is.
+    pub(crate) address: usize,
 }
 
 impl PseudoOut {
@@ -116,6 +120,7 @@ impl PseudoOut {
             content: Pseudo::Nothing,
             marker: Marker::Nothing,
             reads_counter: false,
+            address: 0,
         }
     }
 }
@@ -153,8 +158,12 @@ pub(crate) struct Walker<'a> {
     current_ordinal: i32,
     quote_depth: u32,
     styles: Vec<BoxStyle>,
+    /// The extracted style of each distinct pseudo computed style, by its address.
+    pseudo_styles: FxHashMap<usize, BoxStyle>,
     frames: Vec<SummaryFrame>,
     reads_counter: bool,
+    /// Whether `leave` builds the counter and quote summary of the subtree.
+    summaries: bool,
 }
 
 impl<'a> Walker<'a> {
@@ -168,8 +177,23 @@ impl<'a> Walker<'a> {
             current_ordinal: 0,
             quote_depth: 0,
             styles: Vec::new(),
+            pseudo_styles: FxHashMap::default(),
             frames: Vec::new(),
             reads_counter: false,
+            summaries: true,
+        }
+    }
+
+    /// The style of a pseudo element, extracted once per computed style.
+    fn style_of(&mut self, computed: &style::properties::ComputedValues) -> BoxStyle {
+        let address = computed as *const style::properties::ComputedValues as usize;
+        match self.pseudo_styles.get(&address) {
+            Some(style) => style.clone(),
+            None => {
+                let style = extract_box_style(computed);
+                self.pseudo_styles.insert(address, style.clone());
+                style
+            }
         }
     }
 
@@ -210,12 +234,14 @@ impl<'a> Walker<'a> {
 
     /// Enter an element in document order. The returned flags say what it can generate.
     pub(crate) fn enter(&mut self, node: NodeId) -> u8 {
-        self.frames.push(SummaryFrame {
-            counters: Vec::new(),
-            lists: Vec::new(),
-            quotes: self.quote_depth,
-            budget: self.budget,
-        });
+        if self.summaries {
+            self.frames.push(SummaryFrame {
+                counters: Vec::new(),
+                lists: Vec::new(),
+                quotes: self.quote_depth,
+                budget: self.budget,
+            });
+        }
         let Some(el) = self.doc.element(node) else {
             self.counters.enter_element(node, &[], false, false);
             return 0;
@@ -224,11 +250,13 @@ impl<'a> Walker<'a> {
             let data = el.stylo_data.borrow();
             let pseudos = &data.styles.pseudos;
             let mut flags = 0;
-            if pseudos.get(&PseudoElement::Before).is_some() {
-                flags |= HAS_BEFORE;
-            }
-            if pseudos.get(&PseudoElement::After).is_some() {
-                flags |= HAS_AFTER;
+            if !pseudos.is_empty() {
+                if pseudos.get(&PseudoElement::Before).is_some() {
+                    flags |= HAS_BEFORE;
+                }
+                if pseudos.get(&PseudoElement::After).is_some() {
+                    flags |= HAS_AFTER;
+                }
             }
             match data.styles.get_primary() {
                 None => (flags, None, false),
@@ -243,12 +271,10 @@ impl<'a> Walker<'a> {
             }
         };
         let Some(display) = display else {
-            self.counters.enter_element(node, &[], false, false);
             return flags;
         };
         if matches!(display, StyloDisplay::None) {
-            self.counters.enter_element(node, &[], false, false);
-            return 0;
+            return HAS_NONE;
         }
         let is_list_item = display.is_list_item();
         let is_contents = matches!(display, StyloDisplay::Contents);
@@ -352,6 +378,9 @@ impl<'a> Walker<'a> {
     pub(crate) fn leave(&mut self, node: NodeId) -> Summary {
         self.counters.exit_element(node);
         self.ordinals.exit(node);
+        if !self.summaries {
+            return Summary::default();
+        }
         let Some(frame) = self.frames.pop() else {
             return Summary::default();
         };
@@ -393,7 +422,8 @@ impl<'a> Walker<'a> {
         let Some(computed) = self.doc.probe_pseudo_style(node, pseudo) else {
             return PseudoOut::nothing();
         };
-        let style = extract_box_style(&computed);
+        let address = &*computed as *const style::properties::ComputedValues as usize;
+        let style = self.style_of(&computed);
         if style.display == DisplayMode::None || style.content_none() {
             return PseudoOut::nothing();
         }
@@ -422,6 +452,7 @@ impl<'a> Walker<'a> {
                 content: Pseudo::Refuse(Refusal::ContentImage),
                 marker: Marker::Nothing,
                 reads_counter: false,
+                address,
             };
         }
         let start = out.len();
@@ -457,6 +488,7 @@ impl<'a> Walker<'a> {
             content,
             marker,
             reads_counter,
+            address,
         }
     }
 
@@ -708,14 +740,21 @@ impl<'a> GeneratedText<'a> {
     pub(crate) fn new(doc: &'a Document) -> Self {
         let asks = |pseudo: PseudoElement| doc.may_have_pseudo_rules(&pseudo);
         let walks = asks(PseudoElement::Before) || asks(PseudoElement::After);
+        let mut walker = Walker::new(doc);
+        walker.summaries = false;
         Self {
-            walker: Walker::new(doc),
+            walker,
             buffer: String::new(),
             entries: FxHashMap::default(),
             open: Vec::new(),
             started: false,
             done: !walks,
         }
+    }
+
+    /// The style of a pseudo element, extracted once per computed style.
+    pub(super) fn style_of(&mut self, computed: &style::properties::ComputedValues) -> BoxStyle {
+        self.walker.style_of(computed)
     }
 
     /// The text piece of `node`'s `::before` or `::after`, walking up to it if needed.
@@ -816,17 +855,11 @@ impl<'a> GeneratedText<'a> {
             return;
         }
         let flags = self.walker.enter(node);
-        let display_none = doc
-            .with_computed_style(node, |cv| {
-                matches!(*cv.get_box().get_display(), StyloDisplay::None)
-            })
-            .unwrap_or(false);
         // Only nodes that can have a piece need a place in the table.
-        if display_none || flags & (HAS_BEFORE | HAS_AFTER) != 0 {
+        if flags & (HAS_BEFORE | HAS_AFTER) != 0 {
             self.entries.entry(node.raw()).or_default();
         }
-        if display_none {
-            self.walker.leave(node);
+        if flags & HAS_NONE != 0 {
             return;
         }
         if flags & HAS_BEFORE != 0 {
@@ -844,22 +877,15 @@ impl<'a> GeneratedText<'a> {
     }
 
     fn take_pseudo(&mut self, node: NodeId, pseudo: PseudoElement) {
-        let doc = self.walker.doc;
-        let address = doc
-            .probe_pseudo_style(node, pseudo)
-            .map(|cv| &*cv as *const _ as usize);
         let out = self.walker.pseudo(node, pseudo, &mut self.buffer);
         let Pseudo::Text { text, style } = out.content else {
-            return;
-        };
-        let Some(address) = address else {
             return;
         };
         let piece = PieceText {
             start: text.start,
             end: text.end,
             style,
-            address,
+            address: out.address,
             reads_counter: out.reads_counter,
         };
         let entry = self.entries.entry(node.raw()).or_default();
