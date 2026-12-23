@@ -11,7 +11,7 @@ use super::string_ops;
 use crate::builtins::{R, err, to_str, with_roots};
 use crate::error::ErrorKind;
 use crate::host::HostHooks;
-use crate::string::{MAX_STRING_UNITS, StringArena, Text, TextBuilder};
+use crate::string::{MAX_STRING_UNITS, SHORT_ASCII, StringArena, Text, TextBuilder};
 use crate::value::{StringId, Value};
 use crate::vm::Vm;
 
@@ -79,12 +79,9 @@ fn push_literal(pieces: &mut SmallVec<[Piece; 4]>, from: usize, end: usize) {
     }
 }
 
-/// Longer results leave the buffer that lies on the stack.
-const SHORT_RESULT: usize = 64;
-
-/// Replaces the first match when all texts are short and `$` has no part in it, which needs
-/// neither a list of matches nor a template. Also returns the work that this was.
-pub(super) fn replace_first(
+/// Replaces the first match for flat Latin-1 inputs with no `$` in the replacement.
+/// Short ASCII writes inline; longer outputs allocate exact length once and copy directly.
+pub(crate) fn replace_first(
     strings: &mut StringArena,
     [input_id, search, template]: [StringId; 3],
 ) -> Option<(StringId, u64)> {
@@ -92,19 +89,40 @@ pub(super) fn replace_first(
         Text::Latin1(bytes) => Some(bytes),
         Text::Utf16(_) => None,
     };
-    let (input, search, with) = (text(input_id)?, text(search)?, text(template)?);
-    if input.len() + with.len() > SHORT_RESULT || with.contains(&(DOLLAR as u8)) {
+    let (input, needle, with) = (text(input_id)?, text(search)?, text(template)?);
+    if with.contains(&(DOLLAR as u8)) {
         return None;
     }
-    let Some(at) = string_ops::find_bytes(input, search) else {
+    let Some(at) = string_ops::find_bytes(input, needle) else {
         return Some((input_id, input.len() as u64));
     };
-    let work = (input.len() + at + with.len()) as u64;
-    let mut out = TextBuilder::default();
-    for part in [&input[..at], with, &input[at + search.len()..]] {
-        out.push_text(Text::Latin1(part));
+    let tail = at + needle.len();
+    let out_len = input.len() - needle.len() + with.len();
+    if out_len > MAX_STRING_UNITS as usize {
+        return None;
     }
-    Some((out.finish(strings), work))
+    let work = (input.len() + at + with.len()) as u64;
+    if out_len == 0 {
+        return Some((StringId::EMPTY, work));
+    }
+    let both_ascii = strings.is_ascii(input_id) && strings.is_ascii(template);
+    if out_len <= SHORT_ASCII && both_ascii {
+        let mut buf = [0u8; SHORT_ASCII];
+        buf[..at].copy_from_slice(&input[..at]);
+        buf[at..at + with.len()].copy_from_slice(with);
+        buf[at + with.len()..out_len].copy_from_slice(&input[tail..]);
+        return Some((strings.alloc_short_ascii(buf, out_len as u8), work));
+    }
+    let mut out = Vec::with_capacity(out_len);
+    out.extend_from_slice(&input[..at]);
+    out.extend_from_slice(with);
+    out.extend_from_slice(&input[tail..]);
+    let result = if both_ascii && out_len > SHORT_ASCII {
+        strings.adopt_ascii(out)
+    } else {
+        strings.adopt_latin1(out)
+    };
+    Some((result, work))
 }
 
 struct Job {

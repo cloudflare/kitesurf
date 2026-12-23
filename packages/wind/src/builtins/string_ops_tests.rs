@@ -266,3 +266,33 @@ fn slicing_and_split_follow_ecmascript_rules() {
         vec!["a", "b", ""]
     );
 }
+
+#[test]
+fn split_flat_byte_matches_split_str_across_lengths_and_limits() {
+    let mut heap = Heap::new();
+    let comma = s(&mut heap, ",");
+    let long = "abcdefghij,".repeat(5);
+    for text in [
+        "",
+        "abc",
+        ",",
+        ",,,",
+        "a,b,c,d",
+        "0123456789ABCD,0123456789ABCDE,x",
+        "\u{e9},\u{e0},a,\u{e9}\u{e0}",
+        long.as_str(),
+    ] {
+        let id = s(&mut heap, text);
+        for lim in [0, 1, 2, 3, 10, usize::MAX] {
+            let fast: Vec<String> = split_flat_byte(&mut heap, id, b',', lim)
+                .iter()
+                .map(|&part| t(&heap, text_id(part)))
+                .collect();
+            assert_eq!(
+                fast,
+                st(&mut heap, id, Some(comma), lim),
+                "{text:?} lim={lim}"
+            );
+        }
+    }
+}

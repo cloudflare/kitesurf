@@ -8,7 +8,7 @@
 use core::ops::Range;
 
 /// The longest text that fits where a string has the links to its parts otherwise.
-pub(super) const SHORT: usize = 14;
+pub(crate) const SHORT: usize = 14;
 
 #[derive(Clone, Debug)]
 pub struct AsciiText(Storage);
@@ -37,6 +37,14 @@ impl AsciiText {
     pub(super) fn from_short_ascii(bytes: [u8; SHORT], len: u8) -> Self {
         debug_assert!(usize::from(len) <= SHORT && bytes[..usize::from(len)].is_ascii());
         Self(Storage::Short { len, bytes })
+    }
+
+    /// Wraps a heap `String` already known to exceed `SHORT`, skipping the inline-short copy.
+    /// Callers must pass ASCII text longer than `SHORT` so short strings stay inline.
+    #[inline]
+    pub(super) fn from_long_str(text: String) -> Self {
+        debug_assert!(text.len() > SHORT && text.is_ascii());
+        Self(Storage::Long(text.into_boxed_str()))
     }
 
     /// Copies ASCII bytes into inline storage without rescanning for high bits.

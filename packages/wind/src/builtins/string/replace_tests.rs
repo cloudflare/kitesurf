@@ -186,3 +186,58 @@ fn short_texts_are_replaced_like_long_ones() {
             + 'a-b-c'.replace('-', '+') + 'a-b'.replace('-', '$') + 'a-b'.replace('-', '$&$&')";
     assert_eq!(crate::eval_fresh(source).expect("eval"), "truea+b-ca$ba--b");
 }
+
+#[test]
+fn split_single_byte_fast_path_and_boundary_replace_and_case() {
+    cases(&[
+        (
+            "JSON.stringify('a,b,c,d'.split(','))",
+            "[\"a\",\"b\",\"c\",\"d\"]",
+        ),
+        ("JSON.stringify('a,b,c,d'.split(',', 0))", "[]"),
+        ("JSON.stringify('a,b,c,d'.split(',', 1))", "[\"a\"]"),
+        ("JSON.stringify('a,b,c,d'.split(',', 2))", "[\"a\",\"b\"]"),
+        ("JSON.stringify('a,b'.split(',', 2))", "[\"a\",\"b\"]"),
+        ("JSON.stringify('a,b'.split(',', 5))", "[\"a\",\"b\"]"),
+        ("JSON.stringify('a,b'.split(',', -1))", "[\"a\",\"b\"]"),
+        ("JSON.stringify('a,b'.split(',', null))", "[]"),
+        ("JSON.stringify('a,b'.split(',', 1.9))", "[\"a\"]"),
+        ("JSON.stringify(',,,'.split(',', 2))", "[\"\",\"\"]"),
+        ("JSON.stringify(''.split(',', 1))", "[\"\"]"),
+        ("JSON.stringify('abc'.split(',', 1))", "[\"abc\"]"),
+        (
+            "'0123456789ABCD,0123456789ABCDE,x'.split(',').join('|')",
+            "0123456789ABCD|0123456789ABCDE|x",
+        ),
+        ("'abcdefghij,'.repeat(5).split(',').length", "6"),
+        (
+            "'abcdefghij,'.repeat(5).split(',', 3).join('|')",
+            "abcdefghij|abcdefghij|abcdefghij",
+        ),
+        (
+            "'\\u00e9,\\u00e0,a,\\u00e9\\u00e0'.split(',').join('|')",
+            "\u{e9}|\u{e0}|a|\u{e9}\u{e0}",
+        ),
+        ("'a\\u00e9b\\u00e9'.split('\\u00e9').join('|')", "a|b|"),
+        (
+            "(() => { const b = '0123456789,abcdefghij,'.repeat(5).slice(11, 100), \
+             p = b.split(','); return [p.length, p[0], p[8], p.join(',') === b].join('|'); })()",
+            "9|abcdefghij|a|true",
+        ),
+        ("'0123456789AB-D'.replace('-', 'C')", "0123456789ABCD"),
+        ("'0123456789AB-DE'.replace('-', 'C')", "0123456789ABCDE"),
+        (
+            "'0123456789AB-DE'.replace('-', '\\u00e9')",
+            "0123456789AB\u{e9}DE",
+        ),
+        (
+            "'a'.replace('a', '') + '|' + 'ab'.replace('b', '') + '|' + '\\u00e9a'.replace('a', '')",
+            "|a|\u{e9}",
+        ),
+        (
+            "'a'.toLowerCase() + '|' + 'A'.toLowerCase() + '|' + '0123456789ABCD'.toLowerCase() \
+             + '|' + '0123456789ABCDE'.toLowerCase()",
+            "a|a|0123456789abcd|0123456789abcde",
+        ),
+    ]);
+}

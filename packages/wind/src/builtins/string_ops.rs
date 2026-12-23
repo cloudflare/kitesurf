@@ -12,7 +12,7 @@ use memchr::memmem;
 use smallvec::SmallVec;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::Heap;
-use crate::string::Text;
+use crate::string::{SHORT_ASCII, Text};
 use crate::value::{StringId, Value};
 
 type JsResult<T> = Result<T, JsError>;
@@ -408,16 +408,46 @@ pub fn trim_start(heap: &mut Heap, id: StringId) -> StringId {
 pub fn trim_end(heap: &mut Heap, id: StringId) -> StringId {
     trim_impl(heap, id, false, true)
 }
+/// Maps short ASCII text into a stack buffer in one pass without heap allocation.
+/// Returns `None` for non-ASCII or long text, and `Some(None)` when nothing changes.
+#[inline]
+pub(crate) fn case_ascii_short(
+    bytes: &[u8],
+    to_upper: bool,
+) -> Option<Option<([u8; SHORT_ASCII], u8)>> {
+    if bytes.len() > SHORT_ASCII {
+        return None;
+    }
+    let mut out = [0u8; SHORT_ASCII];
+    let mut changed = false;
+    let (lo, hi) = if to_upper { (b'a', b'z') } else { (b'A', b'Z') };
+    for (dst, &byte) in out.iter_mut().zip(bytes) {
+        if byte >= 0x80 {
+            return None;
+        }
+        let hit = (lo..=hi).contains(&byte);
+        *dst = if hit { byte ^ 0x20 } else { byte };
+        changed |= hit;
+    }
+    Some(changed.then_some((out, bytes.len() as u8)))
+}
+
 fn case_impl(heap: &mut Heap, id: StringId, to_upper: bool) -> StringId {
     let text = heap.strings.read(id);
-    if let Text::Latin1(bytes) = text
-        && let Some(changed) = ascii_case_scan(bytes, to_upper)
-    {
-        if !changed {
-            return id;
+    if let Text::Latin1(bytes) = text {
+        if let Some(mapped) = case_ascii_short(bytes, to_upper) {
+            return match mapped {
+                None => id,
+                Some((buf, len)) => heap.strings.alloc_short_ascii(buf, len),
+            };
         }
-        let mapped = ascii_case_map(bytes, to_upper);
-        return heap.strings.adopt_latin1(mapped);
+        if let Some(changed) = ascii_case_scan(bytes, to_upper) {
+            if !changed {
+                return id;
+            }
+            let mapped = ascii_case_map(bytes, to_upper);
+            return heap.strings.adopt_ascii(mapped);
+        }
     }
     let mapped = unicode_case(&text.units(), to_upper);
     heap.strings.intern_utf16(&mapped)
@@ -698,6 +728,115 @@ pub fn split_str(heap: &mut Heap, id: StringId, sep: Option<StringId>, limit: us
         parts.push(piece(heap, id, from, len - from));
     }
     parts
+}
+
+fn count_byte(hay: &[u8], needle: u8, max: usize) -> usize {
+    if hay.len() < SIMD_THRESHOLD {
+        let mut count = 0;
+        for &byte in hay {
+            count += usize::from(byte == needle);
+        }
+        return count.min(max);
+    }
+    let mut count = 0;
+    let mut from = 0;
+    while count < max {
+        let Some(at) = find_byte(&hay[from..], needle) else {
+            break;
+        };
+        count += 1;
+        from += at + 1;
+    }
+    count
+}
+
+#[inline]
+fn find_byte_fast(hay: &[u8], needle: u8) -> usize {
+    if hay.len() < SIMD_THRESHOLD {
+        for (index, &byte) in hay.iter().enumerate() {
+            if byte == needle {
+                return index;
+            }
+        }
+        return hay.len();
+    }
+    find_byte(hay, needle).unwrap_or(hay.len())
+}
+
+#[inline]
+fn push_flat_piece(
+    parts: &mut Vec<Value>,
+    pending: &mut SmallVec<[(usize, u32, u32); 16]>,
+    hay: &[u8],
+    start: usize,
+    end: usize,
+) {
+    let len = end - start;
+    if len == 0 {
+        parts.push(Value::from_string(StringId::EMPTY));
+    } else if len == 1 && hay[start] < 128 {
+        parts.push(Value::from_string(StringId(u32::from(hay[start]) + 1)));
+    } else {
+        pending.push((parts.len(), start as u32, len as u32));
+        parts.push(Value::UNDEFINED);
+    }
+}
+
+fn fill_split_pieces(
+    heap: &mut Heap,
+    id: StringId,
+    ascii: bool,
+    mut parts: Vec<Value>,
+    pending: &[(usize, u32, u32)],
+) -> Vec<Value> {
+    if pending.is_empty() {
+        return parts;
+    }
+    for &(slot, start, len) in pending {
+        let piece = if ascii && (len as usize) <= SHORT_ASCII {
+            let mut buf = [0u8; SHORT_ASCII];
+            if let Some(Text::Latin1(hay)) = heap.strings.text(id) {
+                let range = start as usize..(start + len) as usize;
+                buf[..len as usize].copy_from_slice(&hay[range]);
+            }
+            heap.strings.alloc_short_ascii(buf, len as u8)
+        } else {
+            heap.strings.slice(id, start, len)
+        };
+        parts[slot] = Value::from_string(piece);
+    }
+    parts
+}
+
+/// Splits flat Latin-1 `id` on one byte into an exact-sized `Vec<Value>` without `match_starts`.
+/// Empty and single ASCII pieces use static ids; short ASCII copies inline and longer views slice.
+pub fn split_flat_byte(heap: &mut Heap, id: StringId, needle: u8, limit: usize) -> Vec<Value> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut pending: SmallVec<[(usize, u32, u32); 16]> = SmallVec::new();
+    let (parts, ascii) = {
+        let Some(Text::Latin1(hay)) = heap.strings.text(id) else {
+            return Vec::new();
+        };
+        let ascii = heap.strings.is_ascii(id);
+        let total = count_byte(hay, needle, limit - 1) + 1;
+        let mut parts = Vec::with_capacity(total);
+        let mut start = 0usize;
+        while parts.len() + 1 < total {
+            let end = start + find_byte_fast(&hay[start..], needle);
+            push_flat_piece(&mut parts, &mut pending, hay, start, end);
+            start = end + 1;
+        }
+        let tail_end = if total == limit {
+            start + find_byte_fast(&hay[start..], needle)
+        } else {
+            hay.len()
+        };
+        push_flat_piece(&mut parts, &mut pending, hay, start, tail_end);
+        (parts, ascii)
+    };
+    fill_split_pieces(heap, id, ascii, parts, &pending)
 }
 
 #[cfg(test)]

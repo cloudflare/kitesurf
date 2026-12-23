@@ -349,6 +349,32 @@ impl StringArena {
         self.alloc_latin1(bytes)
     }
 
+    /// Stores an inline ASCII string without heap allocation or an `is_ascii` rescan.
+    /// Empty and single-byte inputs return static ids; callers guarantee `len <= SHORT`.
+    #[inline]
+    pub(crate) fn alloc_short_ascii(&mut self, bytes: [u8; SHORT], len: u8) -> StringId {
+        if len == 0 {
+            return StringId::EMPTY;
+        }
+        if len == 1 {
+            return StringId(u32::from(bytes[0]) + 1);
+        }
+        let text = AsciiText::from_short_ascii(bytes, len);
+        self.alloc_with_ascii(StringKind::Ascii(text), true)
+    }
+
+    /// Takes ownership of an ASCII `Vec<u8>` longer than `SHORT` without rescanning `is_ascii`.
+    /// Converts directly to `Storage::Long` so longer case-map and replace results avoid copies.
+    pub(crate) fn adopt_ascii(&mut self, bytes: Vec<u8>) -> StringId {
+        debug_assert!(bytes.len() > SHORT && bytes.is_ascii());
+        let kind = match String::from_utf8(bytes) {
+            Ok(text) => StringKind::Ascii(AsciiText::from_long_str(text)),
+            Err(error) => StringKind::Latin1(error.into_bytes().into_boxed_slice()),
+        };
+        let ascii = matches!(kind, StringKind::Ascii(_));
+        self.alloc_with_ascii(kind, ascii)
+    }
+
     pub(crate) fn unit_text(&mut self, unit: u16) -> StringId {
         match u8::try_from(unit) {
             Ok(byte) => self.intern_latin1(&[byte]),

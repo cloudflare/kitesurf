@@ -12,13 +12,13 @@ use crate::builtins::collections::{keyed, weak};
 use crate::builtins::object::{get_global, own_entry};
 use crate::builtins::typed_array::view::{buffer_info, buffer_is_immutable, view_parts};
 use crate::builtins::typed_array_ops::TypedArrayKind;
-use crate::builtins::{date_math, math_ops, number_ops};
+use crate::builtins::{date_math, math_ops, number_ops, string_ops};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{
     ElementsKind, FLAG_EXOTIC, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind,
 };
 use crate::host::HostHooks;
-use crate::string::StringKind;
+use crate::string::{StringKind, Text};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 
 use super::super::fast_ops::{pop_array_element, push_array_element};
@@ -77,6 +77,9 @@ impl Shortcut {
     const TO_FIXED: Self = Self(35);
     const DV_GET_F64: Self = Self(36);
     const DV_SET_F64: Self = Self(37);
+    const TO_LOWER_CASE: Self = Self(38);
+    const TO_UPPER_CASE: Self = Self(39);
+    const REPLACE: Self = Self(40);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -117,6 +120,9 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 15] = [
         &[
             ("charCodeAt", Shortcut::CHAR_CODE_AT),
             ("charAt", Shortcut::CHAR_AT),
+            ("toLowerCase", Shortcut::TO_LOWER_CASE),
+            ("toUpperCase", Shortcut::TO_UPPER_CASE),
+            ("replace", Shortcut::REPLACE),
         ],
     ),
     (
@@ -587,8 +593,35 @@ fn answer(
         Shortcut::TO_FIXED => to_fixed_short(vm, this, first),
         Shortcut::DV_GET_F64 => dv_get_f64(vm, operands),
         Shortcut::DV_SET_F64 => dv_set_f64(vm, site, operands),
+        Shortcut::TO_LOWER_CASE => string_case(vm, this, false),
+        Shortcut::TO_UPPER_CASE => string_case(vm, this, true),
+        Shortcut::REPLACE => string_replace(vm, this, first, second),
         _ => None,
     }
+}
+
+#[inline(never)]
+fn string_case(vm: &mut Vm, this: Value, to_upper: bool) -> Option<Value> {
+    let id = this.as_string()?;
+    let Text::Latin1(bytes) = vm.heap.strings.text(id)? else {
+        return None;
+    };
+    let mapped = string_ops::case_ascii_short(bytes, to_upper)?;
+    vm.charge_work(bytes.len() as u64).ok()?;
+    let result = match mapped {
+        None => id,
+        Some((buf, len)) => vm.heap.strings.alloc_short_ascii(buf, len),
+    };
+    Some(Value::from_string(result))
+}
+
+#[inline(never)]
+fn string_replace(vm: &mut Vm, this: Value, search: Value, with: Value) -> Option<Value> {
+    let ids = [this.as_string()?, search.as_string()?, with.as_string()?];
+    let (result, work) =
+        crate::builtins::string::replace::replace_first(&mut vm.heap.strings, ids)?;
+    vm.charge_work(work).ok()?;
+    Some(Value::from_string(result))
 }
 
 /// Returns the buffer, byte offset, and length of an ordinary in-bounds DataView. `None` leaves
