@@ -141,6 +141,19 @@ export class FakeDom {
     this.nodes[id].nodeValue = text;
     return true;
   }
+  setSelectLabel(_id: number, _text: string | null): boolean {
+    return true;
+  }
+  getElementById(id: string): number {
+    if (id === "") return -1;
+    return (
+      this.withShadowTrees(0).find((nodeId) => {
+        if (this.nodes[nodeId].nodeType !== ELEMENT_NODE) return false;
+        const at = this.attributeIndex(nodeId, "id");
+        return at >= 0 && this.nodes[nodeId].attributes[at + 1] === id;
+      }) ?? -1
+    );
+  }
   private attributeIndex(id: number, name: string): number {
     return this.nodes[id].attributes.findIndex((entry, i) => i % 2 === 0 && entry === name);
   }
@@ -210,6 +223,11 @@ export class FakeDom {
   elementChildIds(id: number): number[] {
     return this.childIds(id).filter((child) => this.nodes[child].nodeType === ELEMENT_NODE);
   }
+  firstElementChildId(id: number): number {
+    return (
+      this.nodes[id]?.children.find((child) => this.nodes[child].nodeType === ELEMENT_NODE) ?? -1
+    );
+  }
   childCount(id: number): number {
     return this.childIds(id).length;
   }
@@ -232,6 +250,15 @@ export class FakeDom {
     const index = this.childIndex(id);
     if (index < 0) return -1;
     return this.nodes[this.parentId(id)].children[index + (forward ? 1 : -1)] ?? -1;
+  }
+  adjacentElementSiblingId(id: number, forward: boolean): number {
+    const kids = this.nodes[this.parentId(id)]?.children ?? [];
+    const index = kids.indexOf(id);
+    if (index < 0) return -1;
+    for (let i = index + (forward ? 1 : -1); i >= 0 && i < kids.length; i += forward ? 1 : -1) {
+      if (this.nodes[kids[i]].nodeType === ELEMENT_NODE) return kids[i];
+    }
+    return -1;
   }
   isInclusiveAncestor(ancestor: number, id: number): boolean {
     let current = id;
@@ -310,13 +337,41 @@ export class FakeDom {
   insertedResourceDescendants(): number[] {
     return [];
   }
-  // The only selectors are a name and `*`. The shim's own queries need no more, and the core's
-  // selector matching has its tests there.
-  querySelectorAllInSubtree(root: number, name: string): number[] {
-    return this.descendantsOf(root).filter((id) => {
-      const { localName } = this.nodes[id];
-      return name === "*" ? localName !== "" : localName === name;
-    });
+  // Simple comma-separated selectors: optional tag, `.class` tokens, and `[attr]` presence.
+  querySelectorAllInSubtree(root: number, selector: string): number[] {
+    const selectors = selector
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    const matches = (id: number, part: string): boolean => {
+      const node = this.nodes[id];
+      if (node.nodeType !== ELEMENT_NODE) return false;
+      let rest = part;
+      const tag = /^[a-zA-Z][a-zA-Z0-9-]*|^\*/.exec(rest);
+      if (tag) {
+        if (tag[0] !== "*" && node.localName !== tag[0].toLowerCase()) return false;
+        rest = rest.slice(tag[0].length);
+      }
+      while (rest.length > 0) {
+        if (rest.startsWith(".")) {
+          const cls = /^\.([a-zA-Z0-9_-]+)/.exec(rest);
+          if (!cls) return false;
+          const at = this.attributeIndex(id, "class");
+          const classes = at < 0 ? [] : this.nodes[id].attributes[at + 1].split(/[\t\n\f\r ]+/);
+          if (!classes.includes(cls[1])) return false;
+          rest = rest.slice(cls[0].length);
+        } else if (rest.startsWith("[")) {
+          const attr = /^\[([a-zA-Z0-9_:-]+)\]/.exec(rest);
+          if (!attr) return false;
+          if (this.attributeIndex(id, attr[1].toLowerCase()) < 0) return false;
+          rest = rest.slice(attr[0].length);
+        } else {
+          return false;
+        }
+      }
+      return true;
+    };
+    return this.descendantsOf(root).filter((id) => selectors.some((part) => matches(id, part)));
   }
   querySelectorInSubtree(root: number, name: string): number {
     return this.querySelectorAllInSubtree(root, name)[0] ?? -1;
@@ -336,6 +391,9 @@ export class FakeDom {
   }
   createElement(name: string): number {
     return this.add(ELEMENT_NODE, name.toUpperCase(), name);
+  }
+  createElementNS(_ns: string, name: string): number {
+    return this.createElement(name);
   }
   createTextNode(text: string): number {
     return this.add(TEXT_NODE, "#text", "", text);
@@ -364,6 +422,62 @@ export class FakeDom {
     if (!this.nodes[id]) return false;
     this.detach(id);
     return true;
+  }
+  insertChildNode(
+    parent: number,
+    child: number,
+    reference: number,
+    wantContent: boolean,
+    checkDetached: boolean,
+  ): number {
+    const parentNode = this.nodes[parent];
+    const childNode = this.nodes[child];
+    if (!parentNode || !childNode) return -1;
+    if (
+      parentNode.nodeType !== ELEMENT_NODE &&
+      parentNode.nodeType !== DOCUMENT_NODE &&
+      this.shadowHostId(parent) < 0
+    ) {
+      return -1;
+    }
+    if (parent === child || this.isInclusiveAncestor(child, parent)) return -1;
+    let effectiveReference = reference;
+    if (reference >= 0) {
+      if (!this.nodes[reference]) return -1;
+      if (this.parentId(reference) !== parent) return -1;
+      if (reference === child) effectiveReference = this.adjacentSiblingId(child, true);
+    }
+    const oldParent = childNode.parent;
+    const wasMoved = oldParent >= 0;
+    const inDetachedParent =
+      checkDetached && oldParent >= 0 && !this.isInclusiveAncestor(0, oldParent);
+    this.detach(child);
+    const { children } = parentNode;
+    if (effectiveReference < 0) children.push(child);
+    else children.splice(children.indexOf(effectiveReference), 0, child);
+    childNode.parent = parent;
+    const content = wantContent ? this.subtreeContent(child, !wasMoved) : 0;
+    let flags = content;
+    if (wasMoved) flags |= 4;
+    if (inDetachedParent) flags |= 8;
+    const oldParentField = oldParent < 0 ? 0 : oldParent + 1;
+    return oldParentField * 16 + flags;
+  }
+  removeChildNode(
+    parent: number,
+    child: number,
+    wantContent: boolean,
+    checkDetached: boolean,
+  ): number {
+    if (!this.nodes[parent] || !this.nodes[child]) return -1;
+    if (this.parentId(child) !== parent) return -1;
+    const content = wantContent ? this.subtreeContent(child, false) : 0;
+    if ((content & 2) !== 0) return -1;
+    const inDetachedParent = checkDetached && !this.isInclusiveAncestor(0, parent);
+    this.detach(child);
+    let flags = content;
+    if (inDetachedParent) flags |= 8;
+    return flags;
   }
   dropNode(id: number): boolean {
     return this.removeNode(id);

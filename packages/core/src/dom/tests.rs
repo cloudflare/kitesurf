@@ -25,5 +25,6 @@ mod startup_scan;
 mod target_and_mixed_case;
 mod template_resources;
 mod text_selection;
+mod tree_mutations;
 mod xml;
 mod xml_document;

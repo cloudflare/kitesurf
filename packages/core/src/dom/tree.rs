@@ -70,7 +70,7 @@ pub(crate) fn adjacent_sibling(
 const HAS_NAMES: u32 = 1;
 /// A bit of `subtreeContent`: an element that loads or runs something when it enters the page, or
 /// has to be told that it left.
-const HAS_RESOURCES: u32 = 2;
+pub(crate) const HAS_RESOURCES: u32 = 2;
 
 fn is_html_template(doc: &Document, id: NodeId) -> bool {
     doc.element(id)
@@ -93,6 +93,48 @@ fn node_content(doc: &Document, id: NodeId) -> u32 {
     }
     if is_resource {
         content |= HAS_RESOURCES;
+    }
+    content
+}
+
+/// Subtree `HAS_NAMES` and `HAS_RESOURCES` bits for insertion and removal hooks.
+/// Leaves without either bit skip the document-connectivity walk.
+pub(crate) fn subtree_content_of(doc: &Document, root: NodeId, if_connected: bool) -> u32 {
+    let Some(links) = doc.links(root) else {
+        return 0;
+    };
+    let own = node_content(doc, root);
+    if links.first_child().is_none() && doc.attached_shadow_root_id(root).is_none() {
+        if own == 0 || !if_connected || (own & HAS_NAMES) == 0 {
+            return own;
+        }
+        return if doc.is_in_document(root) {
+            own
+        } else {
+            own & HAS_RESOURCES
+        };
+    }
+    if if_connected && !doc.is_in_document(root) {
+        return own & HAS_RESOURCES;
+    }
+    let mut content = own;
+    if content == HAS_NAMES | HAS_RESOURCES {
+        return content;
+    }
+    let mut stack = Vec::new();
+    if !is_html_template(doc, root) {
+        push_children_rev(doc, root, &mut stack);
+        stack.extend(doc.attached_shadow_root_id(root));
+    }
+    while let Some(id) = stack.pop() {
+        content |= node_content(doc, id);
+        if content == HAS_NAMES | HAS_RESOURCES {
+            break;
+        }
+        if !is_html_template(doc, id) {
+            push_children_rev(doc, id, &mut stack);
+            stack.extend(doc.attached_shadow_root_id(id));
+        }
     }
     content
 }
@@ -2519,25 +2561,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return 0,
         };
-        // Outside the page only the root itself is acted on. A tree built from its leaves up would
-        // otherwise be walked again for every level.
-        if if_connected && !doc.is_in_document(root) {
-            return node_content(&doc, root) & HAS_RESOURCES;
-        }
-        let mut content = 0;
-        let mut stack = Vec::new();
-        let mut current = Some(root);
-        while let Some(id) = current {
-            content |= node_content(&doc, id);
-            if content == HAS_NAMES | HAS_RESOURCES {
-                break;
-            }
-            if !is_html_template(&doc, id) {
-                push_children_rev(&doc, id, &mut stack);
-                stack.extend(doc.attached_shadow_root_id(id));
-            }
-            current = stack.pop();
-        }
+        let content = subtree_content_of(&doc, root, if_connected);
         drop(doc);
         content
     }

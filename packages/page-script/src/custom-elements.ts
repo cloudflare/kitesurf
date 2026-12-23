@@ -287,7 +287,7 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
       reactions.push(...formStateReaction(element, definition));
       // A form keeps its list of controls until something changes, and an upgrade adds a control
       // without a change to the tree.
-      if (definition.formAssociated) ksInternals.noteStyleChange?.();
+      if (definition.formAssociated) ksInternals.noteFormChange?.();
       queue(element, reactions);
     } catch (error) {
       console.warn("[kitesurf] custom element upgrade failed for " + definition.tagName, error);

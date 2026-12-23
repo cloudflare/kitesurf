@@ -23,7 +23,7 @@ import {
   isDisabledInFormContext,
   formListedDescendants,
 } from "./forms/listed.js";
-import { selectOptions, resyncSelectLabel } from "./forms/select-options.js";
+import { selectOptionAt, selectOptions, resyncSelectLabel } from "./forms/select-options.js";
 import { supportsSelection, selectionStateOf, installSelectionMixin } from "./forms/selection.js";
 import {
   isValidEmail,
@@ -230,6 +230,7 @@ export {
   inputValueMode,
   uncheckSiblingRadios,
   resolveFormOwner,
+  selectOptionAt,
   selectOptions,
   resyncSelectLabel,
   supportsSelection,

@@ -7,6 +7,8 @@ import type { Element } from "../src/element/index.js";
 import { buildDocument } from "../src/index.js";
 import { MutationObserverImpl } from "../src/mutations/observer.js";
 import { elementFor, liveDocument } from "../src/state.js";
+import type { HTMLFormElement } from "../src/element/forms/form.js";
+import type { HTMLOptionElement, HTMLSelectElement } from "../src/element/forms/select.js";
 import { FakeDom, FIRST_ID } from "./fake-dom.js";
 
 const LIST_ID = FIRST_ID;
@@ -23,9 +25,6 @@ class PageDom extends FakeDom {
   // there to the page of the running test.
   override setAttribute(id: number, name: string, value: string): boolean {
     return FakeDom.prototype.setAttribute.call(page, id, name, value);
-  }
-  querySelectorAllInSubtree(root: number, name: string): number[] {
-    return this.descendantsOf(root).filter((id) => this.nodes[id].localName === name);
   }
 }
 
@@ -85,8 +84,66 @@ const appendRows: Prepare = (list, size) => () => {
   for (let i = 0; i < size; i++) list.appendChild(make("li"));
 };
 
+const prepareGetByClass: Prepare = (list, size) => {
+  for (let i = 0; i < size; i++) list.children[i].className = "row";
+  return () => {
+    const rows = list.getElementsByClassName("row");
+    for (let i = 0; i < rows.length; i++) rows[i].setAttribute("title", "x");
+  };
+};
+
+const prepareFormElements: Prepare = (list, size) => {
+  const form = liveDocument().createElement("form") as HTMLFormElement;
+  list.append(form);
+  for (let i = 0; i < size; i++) form.append(liveDocument().createElement("input"));
+  return () => {
+    const els = form.elements;
+    for (let i = 0; i < els.length; i++) els[i].setAttribute("title", "x");
+  };
+};
+
+const prepareSelectOptions: Prepare = (list, size) => {
+  const select = liveDocument().createElement("select") as HTMLSelectElement;
+  list.append(select);
+  for (let i = 0; i < size; i++) {
+    const option = liveDocument().createElement("option") as HTMLOptionElement;
+    option.value = `v${i}`;
+    select.append(option);
+  }
+  return () => {
+    const options = select.options;
+    for (let i = 0; i < options.length; i++) options[i].setAttribute("title", "x");
+  };
+};
+
+const prepareSelectSelectedIndex: Prepare = (list, size) => {
+  const select = liveDocument().createElement("select") as HTMLSelectElement;
+  list.append(select);
+  for (let i = 0; i < size; i++) {
+    const option = liveDocument().createElement("option") as HTMLOptionElement;
+    option.value = `v${i}`;
+    select.append(option);
+  }
+  return () => {
+    select.selectedIndex = size - 1;
+  };
+};
+
+const prepareSelectValue: Prepare = (list, size) => {
+  const select = liveDocument().createElement("select") as HTMLSelectElement;
+  list.append(select);
+  for (let i = 0; i < size; i++) {
+    const option = liveDocument().createElement("option") as HTMLOptionElement;
+    option.value = `v${i}`;
+    select.append(option);
+  }
+  return () => {
+    select.value = `v${size - 1}`;
+  };
+};
+
 const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
-  ["creating and appending rows", 8, appendRows],
+  ["creating and appending rows", 2, appendRows],
   [
     "appending rows that an observer of the whole tree sees",
     14,
@@ -184,6 +241,11 @@ const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
       for (let i = 0; i < rows.length; i++) rows[i].setAttribute("title", "x");
     },
   ],
+  ["writing an attribute of every element of a class by its index", 4, prepareGetByClass],
+  ["writing an attribute of every form control by its index", 4, prepareFormElements],
+  ["writing an attribute of every select option by its index", 4, prepareSelectOptions],
+  ["setting selectedIndex on a long select", 4, prepareSelectSelectedIndex],
+  ["setting value on a long select", 4, prepareSelectValue],
   // The range lives until it is collected, and every later removal would have to look at it. So no
   // case may come after this one.
   [
@@ -209,12 +271,53 @@ function measure(prepare: Prepare, size: number): typeof cost {
   return cost;
 }
 
+function callsOf(run: () => void): number {
+  cost = { calls: 0, ids: 0 };
+  run();
+  return cost.calls;
+}
+
 it.each(cases)("%s costs each row the same in a longer list", (_name, callsPerRow, prepare) => {
   const small = measure(prepare, SMALL);
   const large = measure(prepare, LARGE);
   expect(large.calls).toBeLessThanOrEqual(callsPerRow * LARGE + 50);
   expect(large.calls).toBeLessThan(5 * small.calls + 50);
   expect(large.ids).toBeLessThan(5 * small.ids + 50);
+});
+
+function openSelect(size: number): { select: HTMLSelectElement; first: HTMLOptionElement } {
+  const list = openList(0);
+  const select = liveDocument().createElement("select") as HTMLSelectElement;
+  list.append(select);
+  let first: HTMLOptionElement | null = null;
+  for (let i = 0; i < size; i++) {
+    const option = liveDocument().createElement("option") as HTMLOptionElement;
+    option.value = `v${i}`;
+    select.append(option);
+    if (first === null) first = option;
+  }
+  if (first === null) throw new Error("the select has no option");
+  return { select, first };
+}
+
+const optionSteps: Array<
+  [name: string, run: (select: HTMLSelectElement, first: HTMLOptionElement) => unknown]
+> = [
+  ["select.item(0)", (select) => select.item(0)],
+  ["select.options.remove(0)", (select) => select.options.remove(0)],
+  ["select.options[0] = null", (select) => Reflect.set(select.options, "0", null)],
+  ["first option index", (_select, first) => first.index],
+];
+
+it.each(optionSteps)("%s costs the same in a longer option list", (_name, run) => {
+  const costs = [20, 2_000].map((size) => {
+    const { select, first } = openSelect(size);
+    cost = { calls: 0, ids: 0 };
+    run(select, first);
+    return cost;
+  });
+  expect(costs[1].calls).toBe(costs[0].calls);
+  expect(costs[1].ids).toBe(costs[0].ids);
 });
 
 const steps: Array<[name: string, run: (list: Element) => unknown]> = [
@@ -243,4 +346,84 @@ it.each(steps)("%s costs the same at any depth", (_name, run) => {
     return cost.calls;
   });
   expect(costs[1]).toBe(costs[0]);
+});
+
+it("creates nodes with a single core call", () => {
+  openList(1);
+  cost = { calls: 0, ids: 0 };
+  make("section");
+  expect(cost.calls).toBe(1);
+
+  make("li");
+  cost = { calls: 0, ids: 0 };
+  make("li");
+  expect(cost.calls).toBe(1);
+
+  cost = { calls: 0, ids: 0 };
+  const svg = liveDocument().createElementNS("http://www.w3.org/2000/svg", "linearGradient");
+  expect(cost.calls).toBe(1);
+  expect(svg.localName).toBe("linearGradient");
+  expect(svg.tagName).toBe("linearGradient");
+
+  cost = { calls: 0, ids: 0 };
+  liveDocument().createTextNode("x");
+  expect(cost.calls).toBe(1);
+
+  cost = { calls: 0, ids: 0 };
+  liveDocument().createComment("c");
+  expect(cost.calls).toBe(1);
+
+  cost = { calls: 0, ids: 0 };
+  liveDocument().createDocumentFragment();
+  expect(cost.calls).toBe(1);
+});
+
+it("creates, moves, and removes nodes with few core calls", () => {
+  let list = openList(4);
+  expect(
+    callsOf(() => {
+      const li = make("li");
+      list.appendChild(li);
+    }),
+  ).toBeLessThanOrEqual(2);
+
+  list = openList(4);
+  expect(
+    callsOf(() => {
+      const li = make("li");
+      const text = liveDocument().createTextNode("x");
+      li.appendChild(text);
+      list.appendChild(li);
+    }),
+  ).toBeLessThanOrEqual(4);
+
+  list = openList(4);
+  let rows = wrapRows(list);
+  expect(callsOf(() => list.appendChild(rows[0]))).toBeLessThanOrEqual(1);
+
+  list = openList(4);
+  rows = wrapRows(list);
+  const other = make("div");
+  list.appendChild(other);
+  expect(callsOf(() => other.appendChild(rows[0]))).toBeLessThanOrEqual(1);
+
+  list = openList(4);
+  rows = wrapRows(list);
+  expect(callsOf(() => list.insertBefore(rows[1], rows[0]))).toBeLessThanOrEqual(1);
+
+  list = openList(4);
+  rows = wrapRows(list);
+  const cross = make("div");
+  const anchor = make("span");
+  cross.appendChild(anchor);
+  list.appendChild(cross);
+  expect(callsOf(() => cross.insertBefore(rows[0], anchor))).toBeLessThanOrEqual(1);
+
+  list = openList(4);
+  rows = wrapRows(list);
+  expect(callsOf(() => list.removeChild(rows[0]))).toBeLessThanOrEqual(1);
+
+  list = openList(4);
+  rows = wrapRows(list);
+  expect(callsOf(() => rows[0].remove())).toBeLessThanOrEqual(2);
 });
