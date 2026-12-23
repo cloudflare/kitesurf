@@ -297,6 +297,8 @@ pub(super) struct Frame {
     /// The inline start of the content box in the formatting context.
     pub(super) bfc_inline: f32,
     pub(super) context: u32,
+    /// The floats of the context when this box began; its clearance ignores the ones after.
+    pub(super) float_start: usize,
     /// The place of the border box in the content box of the parent, and on the page.
     pub(super) placed_top: f32,
     pub(super) page_top: f32,

@@ -390,6 +390,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let top_edge_quirky = container || top_strut.is_some_and(|strut| strut.ignores_quirky);
         let walker_quirky = container || (!is_bfc && !used.has_top_edge && top_edge_quirky);
         let depth = self.state.frames.len() as u32;
+        let float_start = parent
+            .and_then(|parent| self.state.floats.get(parent.context as usize))
+            .and_then(|floats| floats.as_ref())
+            .map_or(0, |floats| floats.len());
         let (mut bfc_top, mut bfc_inline, mut open, mut context) =
             (0.0, 0.0, Strut::default(), depth);
         if let Some(parent) = parent.filter(|_| !is_bfc) {
@@ -456,6 +460,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             bfc_top,
             bfc_inline,
             context,
+            float_start,
             placed_top: 0.0,
             page_top,
             first_baseline: NO_BASELINE,
@@ -692,6 +697,7 @@ fn clear_position(
     top: Top,
     pre: f32,
     clears_open: bool,
+    limit: usize,
 ) -> (f32, bool) {
     let mut placed = pre;
     if top.clears {
@@ -699,8 +705,8 @@ fn clear_position(
         placed = space.map_or_else(
             || (parent.bfc_top + pre) - parent.bfc_top,
             |space| {
-                if space.clears_below(top.clear, clear_y) {
-                    space.clearance_of(top.clear, clear_y) - parent.bfc_top
+                if space.clears_below_before(top.clear, clear_y, limit) {
+                    space.clearance_of_before(top.clear, clear_y, limit) - parent.bfc_top
                 } else {
                     (parent.bfc_top + pre) - parent.bfc_top
                 }
@@ -709,6 +715,30 @@ fn clear_position(
     }
     let has_clearance = clears_open || placed > pre;
     (placed, has_clearance)
+}
+
+fn settle_top_edge(
+    parent: &Frame,
+    space: &mut Option<&mut Floats>,
+    top: Top,
+    edge: &TopEdge,
+    clears_open: bool,
+    limit: usize,
+) {
+    let top_margin = if clears_open {
+        parent.open.with(parent.pending)
+    } else {
+        edge.closed
+    };
+    let provisional = parent.cursor + top_margin.sum() - parent.open.sum();
+    let moved = top.clears
+        && space.as_deref().is_some_and(|space| {
+            space.clears_below_before(top.clear, parent.bfc_top + provisional, limit)
+        });
+    let margin = if moved { 0.0 } else { edge.closed.sum() };
+    if let Some(space) = space.as_deref_mut() {
+        space.settle(margin);
+    }
 }
 
 fn band_inline(floats: &Floats, top: Top, at: f32) -> f32 {
@@ -876,6 +906,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
             && top
                 .child
                 .is_some_and(|child| frames[child].used.has_top_edge);
+        let float_limit = top
+            .child
+            .map_or(usize::MAX, |child| frames[child].float_start);
         let parent = &mut frames[index];
         let mut pending = parent.pending;
         pending.append_start(self.doc, top.node, top.margin);
@@ -892,7 +925,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let clears_open = top.clears
             && space
                 .as_deref()
-                .is_some_and(|space| space.clears_open_of(top.clear));
+                .is_some_and(|space| space.clears_open_of_before(top.clear, float_limit));
         let before = parent.cursor + edge.combined.sum();
         let pre = if clears_open {
             parent.open.with(parent.pending).sum() - parent.open.sum()
@@ -902,23 +935,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
         open_moves(parent, &mut space, top, &edge, clears_open);
         // A block with a top edge settles the floats its margins leave open, as fc/block.rs does.
         if settles_top {
-            let top_margin = if clears_open {
-                parent.open.with(parent.pending)
-            } else {
-                edge.closed
-            };
-            let provisional = parent.cursor + top_margin.sum() - parent.open.sum();
-            let moved = top.clears
-                && space.as_deref().is_some_and(|space| {
-                    space.clears_below(top.clear, parent.bfc_top + provisional)
-                });
-            let margin = if moved { 0.0 } else { edge.closed.sum() };
-            if let Some(space) = space.as_deref_mut() {
-                space.settle(margin);
-            }
+            settle_top_edge(parent, &mut space, top, &edge, clears_open, float_limit);
         }
         let (mut placed, has_clearance) =
-            clear_position(parent, space.as_deref(), top, pre, clears_open);
+            clear_position(parent, space.as_deref(), top, pre, clears_open, float_limit);
         let mut band_placed = None;
         if top.is_bfc {
             let search = if edge.is_open && !has_clearance {

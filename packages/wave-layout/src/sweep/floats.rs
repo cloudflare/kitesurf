@@ -245,16 +245,26 @@ impl Floats {
     }
 
     pub fn clearance_of(&self, clear: ClearSide, y: f32) -> f32 {
+        self.clearance_of_before(clear, y, self.len())
+    }
+
+    /// Clearing against only the first `limit` floats, as `fc/block.rs` does at entry.
+    pub fn clearance_of_before(&self, clear: ClearSide, y: f32, limit: usize) -> f32 {
         let (clear_start, clear_end) = clear_flags(clear, self.direction);
         if !clear_start && !clear_end {
             return y;
         }
-        self.space.clearance_offset(clear_start, clear_end, y)
+        self.space
+            .clearance_offset_before(clear_start, clear_end, y, limit)
     }
 
     /// Whether clearing the sides reaches a float below `y`.
     pub fn clears_below(&self, clear: ClearSide, y: f32) -> bool {
-        self.clearance_of(clear, y) > y
+        self.clears_below_before(clear, y, self.len())
+    }
+
+    pub fn clears_below_before(&self, clear: ClearSide, y: f32, limit: usize) -> bool {
+        self.clearance_of_before(clear, y, limit) > y
     }
 
     /// Whether clearing the sides of `style` clears a float that a margin can still move.
@@ -263,8 +273,13 @@ impl Floats {
     }
 
     pub fn clears_open_of(&self, clear: ClearSide) -> bool {
+        self.clears_open_of_before(clear, self.len())
+    }
+
+    pub fn clears_open_of_before(&self, clear: ClearSide, limit: usize) -> bool {
         let (clear_start, clear_end) = clear_flags(clear, self.direction);
-        self.space.clears_open_float(clear_start, clear_end)
+        self.space
+            .clears_open_float_before(clear_start, clear_end, limit)
     }
 
     /// Fix the open floats in place now that `margin` is final. Returns whether any moved.
