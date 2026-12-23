@@ -279,6 +279,7 @@ const MIN_ACK_POLL_INTERVAL_MS = 2;
 const MAX_ACK_POLL_INTERVAL_MS = 8;
 const DEFAULT_PDF_PAPER_WIDTH_INCHES = 8.5;
 const DEFAULT_PDF_PAPER_HEIGHT_INCHES = 11;
+const DEFAULT_PDF_MARGIN_INCHES = 1 / 2.54;
 const MAX_PDF_MARGIN_INCHES = 50;
 const MAX_NAVIGATION_ERROR_SAMPLES = 3;
 const MAX_NAVIGATION_ERROR_PREVIEW_CHARS = 120;
@@ -789,14 +790,15 @@ function applyPdfPageBox(parsed: unknown, preferCSSPageSize: boolean, layout: Pd
     layout.cssPageSize = true;
   }
   if (parsed.hasMargin === true) {
-    const marginPx = (point: unknown): number => {
+    // A side that no page rule sets is null and keeps the margin of the request.
+    const marginPx = (point: unknown, requested: number): number => {
       const value = finitePdfNumber(point);
-      return value !== undefined && value > 0 ? value * ptToCssPx : 0;
+      return value === undefined ? requested : Math.max(0, Math.round(value * ptToCssPx));
     };
-    layout.marginTopPx = marginPx(parsed.marginTopPt);
-    layout.marginRightPx = marginPx(parsed.marginRightPt);
-    layout.marginBottomPx = marginPx(parsed.marginBottomPt);
-    layout.marginLeftPx = marginPx(parsed.marginLeftPt);
+    layout.marginTopPx = marginPx(parsed.marginTopPt, layout.marginTopPx);
+    layout.marginRightPx = marginPx(parsed.marginRightPt, layout.marginRightPx);
+    layout.marginBottomPx = marginPx(parsed.marginBottomPt, layout.marginBottomPx);
+    layout.marginLeftPx = marginPx(parsed.marginLeftPt, layout.marginLeftPx);
   }
 }
 
@@ -1306,9 +1308,10 @@ export const pageDomain = defineDomain("Page", {
         const landscape = req.params?.landscape === true;
         const preferCSSPageSize = req.params?.preferCSSPageSize === true;
         const omitBackground = req.params?.omitBackground === true;
-        const readMarginIn = (v: unknown) =>
+        // Margins count in whole points, and the page is laid out in whole pixels.
+        const readMarginIn = (v: unknown = DEFAULT_PDF_MARGIN_INCHES) =>
           typeof v === "number" && Number.isFinite(v) && v > 0
-            ? Math.min(v, MAX_PDF_MARGIN_INCHES) * inchToPx
+            ? Math.round((Math.floor(Math.min(v, MAX_PDF_MARGIN_INCHES) * 72) * inchToPx) / 72)
             : 0;
         const printBackground = req.params?.printBackground === true;
         const pdfLayout: PdfPageLayout = {
