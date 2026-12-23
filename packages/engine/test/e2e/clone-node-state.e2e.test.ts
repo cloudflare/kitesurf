@@ -351,3 +351,227 @@ test("cloning a mixed tree keeps control, dialog, comment, namespace, and handle
     siblingOnclick: "mark()",
   });
 });
+
+test("importing and cloning template contents keeps row and small structures", async ({ page }) => {
+  await setContent(page, `<!doctype html><body></body>`);
+  const result = await page.evaluate(() => {
+    const rowTpl = document.createElement("template");
+    rowTpl.innerHTML =
+      "<tr><td class='col-md-1'> </td><td class='col-md-4'><a> </a></td>" +
+      "<td class='col-md-1'><a><span class='glyphicon glyphicon-remove' aria-hidden='true'>" +
+      "</span></a></td><td class='col-md-6'></td></tr>";
+    const smallTpl = document.createElement("template");
+    smallTpl.innerHTML = "<div><span>a</span><b>b</b></div>";
+    const count = (node: Node): number => {
+      let total = 1;
+      for (const child of Array.from(node.childNodes)) total += count(child);
+      return total;
+    };
+    const shape = (frag: DocumentFragment) => ({
+      nodes: count(frag) - 1,
+      elements: Array.from(frag.querySelectorAll("*"), (el) => el.localName),
+      text: frag.textContent,
+    });
+    const importedRow = document.importNode(rowTpl.content, true);
+    const clonedRow = rowTpl.content.cloneNode(true) as DocumentFragment;
+    const importedSmall = document.importNode(smallTpl.content, true);
+    const clonedSmall = smallTpl.content.cloneNode(true) as DocumentFragment;
+    const out = {
+      row: { imported: shape(importedRow), cloned: shape(clonedRow) },
+      small: { imported: shape(importedSmall), cloned: shape(clonedSmall) },
+      rowOwner: importedRow.ownerDocument === document,
+      rowChildOwners: Array.from(importedRow.querySelectorAll("*")).every(
+        (el) => el.ownerDocument === document,
+      ),
+      smallOwner: importedSmall.ownerDocument === document,
+      smallChildOwners: Array.from(importedSmall.querySelectorAll("*")).every(
+        (el) => el.ownerDocument === document,
+      ),
+    };
+    document.body.append(importedRow, importedSmall);
+    return {
+      ...out,
+      appendedElements: Array.from(document.body.children, (el) => el.localName),
+    };
+  });
+  const row = {
+    nodes: 10,
+    elements: ["tr", "td", "td", "a", "td", "a", "span", "td"],
+    text: "  ",
+  };
+  const small = { nodes: 5, elements: ["div", "span", "b"], text: "ab" };
+  expect(result).toEqual({
+    row: { imported: row, cloned: row },
+    small: { imported: small, cloned: small },
+    rowOwner: true,
+    rowChildOwners: true,
+    smallOwner: true,
+    smallChildOwners: true,
+    appendedElements: ["tr", "div"],
+  });
+});
+
+test("importing XML and XHTML elements into an HTML document follows HTML tagName rules", async ({
+  page,
+}) => {
+  await setContent(page, `<!doctype html><body></body>`);
+  const result = await page.evaluate(() => {
+    const nullDoc = document.implementation.createDocument(null, "root");
+    const nullImported = document.importNode(nullDoc.createElement("Foo"), true) as Element;
+    const xhtmlDoc = document.implementation.createDocument("http://www.w3.org/1999/xhtml", "html");
+    const xhtmlImported = document.importNode(xhtmlDoc.createElement("Foo"), true) as Element;
+    const divImported = document.importNode(xhtmlDoc.createElement("div"), true) as Element;
+    const describe = (el: Element) => ({
+      tagName: el.tagName,
+      localName: el.localName,
+      namespaceURI: el.namespaceURI,
+      ownerDocument: el.ownerDocument === document,
+    });
+    return {
+      nullNs: describe(nullImported),
+      xhtml: describe(xhtmlImported),
+      xhtmlDiv: describe(divImported),
+    };
+  });
+  expect(result).toEqual({
+    nullNs: {
+      tagName: "Foo",
+      localName: "Foo",
+      namespaceURI: null,
+      ownerDocument: true,
+    },
+    xhtml: {
+      tagName: "FOO",
+      localName: "Foo",
+      namespaceURI: "http://www.w3.org/1999/xhtml",
+      ownerDocument: true,
+    },
+    xhtmlDiv: {
+      tagName: "DIV",
+      localName: "div",
+      namespaceURI: "http://www.w3.org/1999/xhtml",
+      ownerDocument: true,
+    },
+  });
+});
+
+test("imported template scripts run on insertion while imported executed scripts do not", async ({
+  page,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><body>
+      <script>window.__runs = { parsed: 0, template: 0 };</script>
+      <div id="parsed"><span>a</span><script>window.__runs.parsed++</script></div>
+    </body>`,
+  );
+  const result = await page.evaluate(() => {
+    const runs: { parsed: number; template: number } = Reflect.get(window, "__runs");
+    const tpl = document.createElement("template");
+    tpl.innerHTML = "<span>s</span><script>window.__runs.template++</script>";
+    const frag = document.importNode(tpl.content, true);
+    const beforeInsert = runs.template;
+    document.body.append(frag);
+    const afterInsert = runs.template;
+    const parsed = document.getElementById("parsed")!;
+    document.body.append(document.importNode(parsed, true));
+    return { beforeInsert, afterInsert, parsed: runs.parsed };
+  });
+  expect(result).toEqual({ beforeInsert: 0, afterInsert: 1, parsed: 1 });
+});
+
+test("importing template contents keeps controls, lone-surrogate comments, and attribute namespaces", async ({
+  page,
+}) => {
+  await setContent(page, `<!doctype html><body></body>`);
+  const result = await page.evaluate(() => {
+    const tpl = document.createElement("template");
+    const span = document.createElement("span");
+    span.setAttributeNS("urn:test", "p:name", "yes");
+    const textInput = document.createElement("input");
+    textInput.value = "typed";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = true;
+    checkbox.indeterminate = true;
+    const area = document.createElement("textarea");
+    area.value = "edited";
+    const comment = document.createComment("\uD800");
+    tpl.content.append(span, textInput, checkbox, area, comment);
+    const imported = document.importNode(tpl.content, true);
+    const copiedSpan = imported.querySelector("span")!;
+    const inputs = imported.querySelectorAll("input");
+    const copiedText = inputs[0] as HTMLInputElement;
+    const copiedCheckbox = inputs[1] as HTMLInputElement;
+    const copiedArea = imported.querySelector("textarea") as HTMLTextAreaElement;
+    const copiedComment = Array.from(imported.childNodes).find((node) => node.nodeType === 8);
+    return {
+      value: copiedText.value,
+      checked: [copiedCheckbox.checked, copiedCheckbox.indeterminate],
+      area: copiedArea.value,
+      comment: copiedComment?.nodeValue ?? null,
+      attrNs: copiedSpan.getAttributeNS("urn:test", "name"),
+    };
+  });
+  expect(result).toEqual({
+    value: "typed",
+    checked: [true, true],
+    area: "edited",
+    comment: "\uD800",
+    attrNs: "yes",
+  });
+});
+
+test("importing template content upgrades custom elements while importing or cloning templates stays inert", async ({
+  page,
+}) => {
+  await setContent(page, `<!doctype html><body></body>`);
+  const result = await page.evaluate(() => {
+    const log: string[] = [];
+    class XInert extends HTMLElement {
+      static get observedAttributes() {
+        return ["foo"];
+      }
+      constructor() {
+        super();
+        log.push("ctor");
+      }
+      attributeChangedCallback(name: string, oldValue: string | null, value: string) {
+        log.push("attr:" + name + ":" + oldValue + ":" + value);
+      }
+      connectedCallback() {
+        log.push("connected");
+      }
+    }
+    customElements.define("x-inert", XInert);
+    const t = document.createElement("template");
+    t.innerHTML = '<x-inert foo="1"></x-inert>';
+    const importedContent = document.importNode(t.content, true);
+    const contentUpgraded = importedContent.querySelector("x-inert") instanceof XInert;
+    const afterContent = log.slice();
+    log.length = 0;
+    const importedTemplate = document.importNode(t, true) as HTMLTemplateElement;
+    const templateUpgraded = importedTemplate.content.querySelector("x-inert") instanceof XInert;
+    const afterTemplate = log.slice();
+    log.length = 0;
+    const clonedContent = t.content.cloneNode(true) as DocumentFragment;
+    const cloneUpgraded = clonedContent.querySelector("x-inert") instanceof XInert;
+    const afterClone = log.slice();
+    return {
+      contentUpgraded,
+      afterContent,
+      templateUpgraded,
+      afterTemplate,
+      cloneUpgraded,
+      afterClone,
+    };
+  });
+  expect(result).toEqual({
+    contentUpgraded: true,
+    afterContent: ["ctor", "attr:foo:null:1"],
+    templateUpgraded: false,
+    afterTemplate: [],
+    cloneUpgraded: false,
+    afterClone: [],
+  });
+});

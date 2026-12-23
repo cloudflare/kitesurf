@@ -146,6 +146,7 @@ import {
   adoptSubtree,
   stampOwnerDocument,
   cloneWrapper,
+  cloneSubtreeNode,
   assertDocumentInsertAllowed,
   compareDocumentPosition,
   documentBaseURI,
@@ -157,6 +158,8 @@ import { __ks_documentImpl_location_get, __ks_documentImpl_location_set } from "
 import { ksInternals } from "./internals.js";
 import {
   deferReactions,
+  enterSuppressedCloneUpgrades,
+  leaveSuppressedCloneUpgrades,
   runAsOwnOperation,
   setIsValue,
   upgradeCopied,
@@ -196,6 +199,7 @@ function isShadowRootNode(node: unknown): boolean {
   if (!("_id" in node) || typeof node._id !== "number" || node._id < 0) {
     return false;
   }
+  if (fragmentIds.has(node._id)) return false;
   return dom.shadowHostId(node._id) >= 0;
 }
 
@@ -458,6 +462,23 @@ function wasmDoctypeChild(docId: number): DocumentTypeNode | null {
     if (child && child.nodeType === DOCTYPE_NODE) return child as DocumentTypeNode;
   }
   return null;
+}
+
+const PLAIN_HTML_LOCAL = /^[a-z][a-z0-9_-]*$/;
+
+// Trees with a custom element stay on the node-by-node path until clone-gaps upgrades clones;
+// pages without a definition skip the candidate walk entirely.
+function hasCustomElementCandidates(rootId: number): boolean {
+  if (typeof ksInternals.upgradeParsedCustomElements !== "function") return false;
+  const is = ksInternals.isCustomizedBuiltin ? "*" : "";
+  return dom.customElementCandidates(rootId, true, "", is).length > 0;
+}
+
+function importTemplateContents(doc: DocumentImpl, content: Element, clone: Element): void {
+  for (const child of Array.from(content.childNodes)) {
+    const childClone = doc.importNode(child, true);
+    if (childClone && "_id" in childClone) clone.content?.appendChild(childClone);
+  }
 }
 
 class DocumentImpl extends NodeBase implements Idl.Document {
@@ -724,7 +745,18 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     }
     const isDeep =
       typeof deep === "object" && deep !== null ? !Reflect.get(deep, "selfOnly") : Boolean(deep);
-    if (node.nodeType === ELEMENT_NODE) {
+    const nt = node.nodeType;
+    if (
+      isDeep &&
+      (nt === ELEMENT_NODE || nt === DOCUMENT_FRAGMENT_NODE) &&
+      typeof node._id === "number" &&
+      node._id >= 0 &&
+      nodeHandle(node) === dom &&
+      !hasCustomElementCandidates(node._id)
+    ) {
+      return cloneSubtreeNode(node, true);
+    }
+    if (nt === ELEMENT_NODE) {
       // An element clones through createElementNS, which records its
       // namespace and qualified name; only attribute names and values are
       // copied.
@@ -733,7 +765,10 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       const localName = el.localName || el._info?.localName || "";
       const prefix = el.prefix || null;
       const qname = prefix ? `${prefix}:${localName}` : localName;
-      const clone = this.createElementNS(ns, qname);
+      const clone =
+        ns === HTML_NS && !prefix && localName !== "script" && PLAIN_HTML_LOCAL.test(localName)
+          ? this.createElement(localName)
+          : this.createElementNS(ns, qname);
       try {
         copyImportedAttributes(el, clone);
       } catch {}
@@ -742,9 +777,13 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       // The content of a template is not among its children. Reading it first also takes it out of
       // them in a template that the parser made.
       const content = isDeep && ns === HTML_NS && localName === "template" ? el.content : undefined;
-      for (const child of content ? Array.from(content.childNodes) : []) {
-        const childClone = this.importNode(child, true);
-        if (childClone && "_id" in childClone) clone.content?.appendChild(childClone);
+      if (content) {
+        enterSuppressedCloneUpgrades();
+        try {
+          importTemplateContents(this, content, clone);
+        } finally {
+          leaveSuppressedCloneUpgrades();
+        }
       }
       if (isDeep && node.childNodes) {
         for (let i = 0; i < node.childNodes.length; i++) {

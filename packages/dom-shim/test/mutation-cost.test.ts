@@ -7,6 +7,7 @@ import type { Element } from "../src/element/index.js";
 import type * as Idl from "../src/idl/types.generated.js";
 import { buildDocument } from "../src/index.js";
 import { MutationObserverImpl } from "../src/mutations/observer.js";
+import { elemNs } from "../src/registries.js";
 import { elementFor, liveDocument } from "../src/state.js";
 import type { HTMLFormElement } from "../src/element/forms/form.js";
 import type { HTMLInputElement } from "../src/element/forms/input.js";
@@ -397,6 +398,89 @@ it("cloning a plain row template makes one wasm call even with comments and dirt
   expect(names.filter((name) => name === "parentId").length).toBe(0);
   expect(t1.nodeValue).toBe("1");
   expect(t2.nodeValue).toBe("a");
+});
+
+it("importing and cloning plain template contents makes one wasm call", () => {
+  const fake = new PageDom("<div></div>");
+  page = fake;
+  const names: string[] = [];
+  const methods: Record<string, unknown> = {};
+  for (const proto of [FakeDom.prototype, PageDom.prototype]) {
+    for (const name of Object.getOwnPropertyNames(proto)) {
+      const method: unknown = Reflect.get(fake, name);
+      if (name === "constructor" || typeof method !== "function") continue;
+      methods[name] = (...args: unknown[]): unknown => {
+        const result: unknown = Reflect.apply(method, fake, args);
+        names.push(name);
+        cost.calls++;
+        if (Array.isArray(result)) cost.ids += result.length;
+        return result;
+      };
+    }
+  }
+  // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- partial DomHandle fixture.
+  const handle = Object.create(methods) as unknown as Parameters<typeof buildDocument>[0];
+  buildDocument(handle, { pageUrl: "https://example.test/", initialCookieString: "" });
+  vi.stubGlobal("document", liveDocument());
+  const doc = liveDocument();
+
+  const rowTemplate = doc.createElement("template");
+  const rowContent = rowTemplate.content;
+  if (!rowContent) throw new Error("template has no content");
+  const row = doc.createElement("tr");
+  const td1 = doc.createElement("td");
+  td1.append(doc.createTextNode(" "));
+  const td2 = doc.createElement("td");
+  const a2 = doc.createElement("a");
+  a2.append(doc.createTextNode(" "));
+  td2.append(a2);
+  const td3 = doc.createElement("td");
+  const a3 = doc.createElement("a");
+  a3.append(doc.createElement("span"));
+  td3.append(a3);
+  row.append(td1, td2, td3, doc.createElement("td"));
+  rowContent.append(row);
+
+  const smallTemplate = doc.createElement("template");
+  const smallContent = smallTemplate.content;
+  if (!smallContent) throw new Error("template has no content");
+  const div = doc.createElement("div");
+  const span = doc.createElement("span");
+  span.textContent = "a";
+  const b = doc.createElement("b");
+  b.textContent = "b";
+  div.append(span, b);
+  smallContent.append(div);
+
+  const measure = (run: () => void): { calls: number; ids: number; names: string[] } => {
+    cost = { calls: 0, ids: 0 };
+    names.length = 0;
+    run();
+    return { calls: cost.calls, ids: cost.ids, names: [...names] };
+  };
+
+  const importedRow = measure(() => {
+    doc.importNode(rowContent, true);
+  });
+  expect(importedRow).toEqual({ calls: 1, ids: 0, names: ["cloneSubtree"] });
+  expect(elemNs.size).toBe(0);
+
+  const importedSmall = measure(() => {
+    doc.importNode(smallContent, true);
+  });
+  expect(importedSmall).toEqual({ calls: 1, ids: 0, names: ["cloneSubtree"] });
+  expect(elemNs.size).toBe(0);
+
+  const clonedRow = measure(() => {
+    rowContent.cloneNode(true);
+  });
+  expect(clonedRow).toEqual({ calls: 1, ids: 0, names: ["cloneSubtree"] });
+
+  const clonedSmall = measure(() => {
+    smallContent.cloneNode(true);
+  });
+  expect(clonedSmall).toEqual({ calls: 1, ids: 0, names: ["cloneSubtree"] });
+  expect(elemNs.size).toBe(0);
 });
 
 it("appends under an attributes observer keep the unobserved cost", () => {

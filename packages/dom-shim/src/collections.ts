@@ -93,7 +93,12 @@ import type {
 import type { HTMLElement } from "./element/html-element.js";
 import type { NodeBase, WrapperInfo } from "./node-base.js";
 import type { ParsedElement } from "./parser.js";
-import { cloneWrapper, dropUnwrappedSubtrees, stampOwnerDocument } from "./node-base.js";
+import {
+  cloneSubtreeNode,
+  cloneWrapper,
+  dropUnwrappedSubtrees,
+  stampOwnerDocument,
+} from "./node-base.js";
 import { makeStylePropertyMap } from "./css-typed-om.js";
 
 // Captured once so a page that replaces Object.create/Object.assign cannot change how the
@@ -565,13 +570,16 @@ class DocumentFragmentImpl extends Element implements Idl.DocumentFragment {
   get nodeName() {
     return "#document-fragment";
   }
-  cloneNode(deep?: boolean) {
+  cloneNode(deep?: boolean): DocumentFragmentImpl {
+    if (!deep) return createDocumentFragmentInternal();
+    if (this._id >= 0) {
+      const copy = cloneSubtreeNode(this, false);
+      if (copy instanceof DocumentFragmentImpl) return copy;
+    }
     const clone = createDocumentFragmentInternal();
-    if (deep) {
-      for (const child of Array.from(this.childNodes)) {
-        if (child && typeof child.cloneNode === "function") {
-          clone.appendChild(cloneWrapper(child, true));
-        }
+    for (const child of Array.from(this.childNodes)) {
+      if (child && typeof child.cloneNode === "function") {
+        clone.appendChild(cloneWrapper(child, true));
       }
     }
     return clone;
