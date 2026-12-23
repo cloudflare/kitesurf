@@ -205,6 +205,21 @@ ok ? "ok" : "fail";
 "#; assert_eq!(eval(source), "ok");
     }
     #[test]
+    fn proxy_descriptors_reconfigure_configurable_kinds() {
+        let source = r#"
+function throws(fn) { try { fn(); return false; } catch (e) { return true; } }
+var accessor = { configurable: true, enumerable: true, get: function() { return 1; }, set: function() { return true; } };
+var ok = Reflect.getOwnPropertyDescriptor(new Proxy({ a: 1 }, { getOwnPropertyDescriptor: function() { return accessor; } }), "a").get() === 1;
+ok = ok && Reflect.getOwnPropertyDescriptor(new Proxy([1], { getOwnPropertyDescriptor: function() { return accessor; } }), "0").get() === 1;
+var inner = new Proxy({ a: 1 }, { getOwnPropertyDescriptor: function() { return { value: 2, writable: true, enumerable: true, configurable: true }; } });
+ok = ok && Reflect.getOwnPropertyDescriptor(new Proxy(inner, { getOwnPropertyDescriptor: function() { return accessor; } }), "a").get() === 1;
+ok = ok && Reflect.getOwnPropertyDescriptor(new Proxy({ get a() { return 2; } }, { getOwnPropertyDescriptor: function() { return { value: 2, writable: true, enumerable: true, configurable: true }; } }), "a").value === 2;
+ok = ok && throws(function() { Reflect.getOwnPropertyDescriptor(new Proxy({ a: 1 }, { getOwnPropertyDescriptor: function() { return { value: 1, writable: false, configurable: false }; } }), "a"); });
+ok ? "ok" : "fail";
+"#;
+        assert_eq!(eval(source), "ok");
+    }
+    #[test]
     fn proxy_enforces_own_keys_invariants() {
         let source = r#"
 function throws(fn) { try { fn(); return false; } catch (e) { return true; } }

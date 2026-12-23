@@ -150,21 +150,18 @@ pub(crate) fn is_compatible_descriptor(
             return false;
         }
     }
-    if desc_is_generic(desc) {
+    if desc_is_generic(desc) || configurable {
         return true;
     }
     if desc_is_accessor(current) != desc_is_accessor(desc) {
         return false;
     }
     if desc_is_accessor(desc) {
-        if configurable {
-            return true;
-        }
         let get_ok = same_optional(vm, desc.get, current.get.unwrap_or(Value::UNDEFINED));
         let set_ok = same_optional(vm, desc.set, current.set.unwrap_or(Value::UNDEFINED));
         return get_ok && set_ok;
     }
-    if !configurable && !current.writable.unwrap_or(false) {
+    if !current.writable.unwrap_or(false) {
         if desc.writable == Some(true) {
             return false;
         }
