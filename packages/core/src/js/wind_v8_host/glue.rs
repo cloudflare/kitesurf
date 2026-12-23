@@ -147,7 +147,8 @@ pub(super) struct DescriptorFields {
 pub(super) fn descriptor(fields: &DescriptorFields) -> JsValue {
     let none = JsValue::UNDEFINED;
     // Each flag has one bit for its value and the next one for being there.
-    let flag = |value: Option<bool>, bit: u32| value.map_or(0, |on| (bit * 2) | (bit * u32::from(on)));
+    let flag =
+        |value: Option<bool>, bit: u32| value.map_or(0, |on| (bit * 2) | (bit * u32::from(on)));
     let bits = u32::from(fields.value.is_some())
         | (u32::from(fields.get.is_some()) * 2)
         | (u32::from(fields.set.is_some()) * 4)
