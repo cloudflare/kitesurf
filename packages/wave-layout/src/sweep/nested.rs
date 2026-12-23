@@ -606,13 +606,17 @@ impl Records {
             )?;
         }
         let range = item.start.positioned..item.end.positioned;
+        let blocks = item.start.block..item.end.block;
+        let paragraphs = item.start.paragraph..item.end.paragraph;
         for &pos in self.positioned.get(range)? {
             let mut pos = pos;
-            pos.block = shift(pos.block);
-            if pos.paragraph != NO_RECORD {
+            if blocks.contains(&pos.block) {
+                pos.block = shift(pos.block);
+            }
+            if pos.paragraph != NO_RECORD && paragraphs.contains(&pos.paragraph) {
                 pos.paragraph = paragraph_base + (pos.paragraph - item.start.paragraph);
             }
-            if pos.origin != NO_RECORD {
+            if pos.origin != NO_RECORD && blocks.contains(&pos.origin) {
                 pos.origin = shift(pos.origin);
             }
             sorted.positioned.push(pos);
