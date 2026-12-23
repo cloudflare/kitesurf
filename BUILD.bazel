@@ -201,6 +201,7 @@ test_suite(
         "//scripts:page_script_frame_bitmap_gate_test",
         "//scripts:page_script_pdf_stream_test",
         "//scripts:page_script_startup_input_test",
+        "//scripts:realm_image_test",
         "//scripts/hotpath:compare_test",
     ],
 )
