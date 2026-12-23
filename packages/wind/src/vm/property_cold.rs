@@ -161,13 +161,14 @@ pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> 
         }
     }
     let dict_id = vm.heap.alloc_dict(dict);
+    vm.heap.clear_inline_slots(id, header.inline_cap);
     let mut next = header;
     next.shape = ShapeId::DICT;
     next.aux = dict_id.raw();
     vm.heap.set_header(id, &next);
     Ok(())
 }
-fn ensure_dict(vm: &mut Vm, id: ObjectId) -> Result<u32, JsError> {
+pub(crate) fn ensure_dict(vm: &mut Vm, id: ObjectId) -> Result<u32, JsError> {
     let header = vm.heap.header(id);
     if header.shape != ShapeId::DICT {
         convert_to_dict(vm, id)?;

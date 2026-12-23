@@ -8,7 +8,7 @@ use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjHeader, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
-use crate::shape::{DictObject, PropertyFlags};
+use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{ELEMENT_ACCESS_WORK, Vm, delete_property, get_own_property_desc, set_property};
 
@@ -81,16 +81,7 @@ pub(crate) fn is_proxy(vm: &Vm, id: ObjectId) -> bool {
 fn atom_index(vm: &Vm, atom: Atom) -> Option<u32> {
     super::object::parse_index_string(vm.atoms.resolve(atom)?)
 }
-fn read_slot(vm: &Vm, id: ObjectId, header: ObjHeader, offset: u16) -> Value {
-    if offset < u16::from(header.inline_cap) {
-        return vm
-            .heap
-            .get_inline(id, offset as u8)
-            .unwrap_or(Value::UNDEFINED);
-    }
-    let index = u32::from(offset) - u32::from(header.inline_cap);
-    vm.heap.outside_value(id, index).unwrap_or(Value::UNDEFINED)
-}
+use crate::vm::property::read_own_slot as read_slot;
 pub(crate) fn shape_props(vm: &Vm, mut cursor: ShapeId) -> Vec<(Atom, u16, PropertyFlags)> {
     let mut entries = Vec::new();
     while cursor.is_dynamic() {
@@ -105,25 +96,7 @@ pub(crate) fn shape_props(vm: &Vm, mut cursor: ShapeId) -> Vec<(Atom, u16, Prope
     entries
 }
 pub(crate) fn ensure_dict(vm: &mut Vm, id: ObjectId) -> R<u32> {
-    let header = vm.heap.header(id);
-    if header.shape == ShapeId::DICT {
-        return Ok(header.aux);
-    }
-    let props = shape_props(vm, header.shape);
-    let mut dict = DictObject::with_capacity(props.len() + 1);
-    for (atom, offset, flags) in props {
-        let value = read_slot(vm, id, header, offset);
-        dict.insert(atom, flags, value, Value::UNDEFINED);
-    }
-    if let Some(buffer) = vm.heap.overflow_of(&header) {
-        vm.heap.free_overflow(buffer);
-    }
-    let raw = vm.heap.alloc_dict(dict);
-    let mut next = header;
-    next.shape = ShapeId::DICT;
-    next.aux = raw.raw();
-    vm.heap.set_header(id, &next);
-    Ok(raw.raw())
+    crate::vm::property_cold::ensure_dict(vm, id)
 }
 fn dense_element(vm: &Vm, header: ObjHeader, index: u32) -> Option<Value> {
     let elements = header.elements?;

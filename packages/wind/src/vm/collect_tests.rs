@@ -148,3 +148,41 @@ fn a_job_runs_when_the_registers_move_before_it() {
     assert_eq!(run(vm, host, "sum").as_i32(), Some(7260));
     assert!(host.calls > 2, "{}", host.calls);
 }
+
+#[test]
+fn convert_to_dict_does_not_retain_overwritten_inline_properties() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"var holder = JSON.parse('{"a":1,"b":2,"keep":3}');
+             holder.a = { tag: 1 };
+             holder.b = { tag: 2 };
+             holder.keep = { tag: 3 };
+             var refA = new WeakRef(holder.a);
+             var refB = new WeakRef(holder.b);
+             var refKeep = new WeakRef(holder.keep);
+             Object.defineProperty(holder, 'c', { get() { return 1; } });
+             delete holder.b;
+             holder.a = null;"#,
+        )
+        .expect("setup");
+    let vm = &mut engine.realm_mut().vm;
+    let holder_atom = vm.intern("holder");
+    let holder_id = vm
+        .global_binding(holder_atom)
+        .expect("holder")
+        .value
+        .as_object()
+        .expect("holder obj");
+    assert!(vm.heap.inline_cap(holder_id) >= 3);
+    assert_eq!(vm.heap.shape_of(holder_id), crate::value::ShapeId::DICT);
+    vm.collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script(
+                "String(refA.deref()) + '|' + String(refB.deref()) + '|' + refKeep.deref().tag"
+            )
+            .expect("after gc"),
+        "undefined|undefined|3"
+    );
+}

@@ -725,6 +725,15 @@ impl Heap {
         true
     }
 
+    /// Clears all inline property slots of `id` after converting it to dictionary mode.
+    pub(crate) fn clear_inline_slots(&mut self, id: ObjectId, inline_cap: u8) {
+        let first = id.raw() as usize + 2;
+        let end = first + usize::from(inline_cap) / 2;
+        if let Some(slice) = self.cells.get_mut(first..end) {
+            slice.fill([Value::UNDEFINED.0; 2]);
+        }
+    }
+
     pub(crate) fn class_of_granule(&self, granule: u32) -> Option<SlabClass> {
         if granule < PAGE_GRANULES || (granule as usize) >= self.cells.len() {
             return None;
