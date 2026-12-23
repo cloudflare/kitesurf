@@ -40,6 +40,7 @@ import {
   pageUrl,
   activeElement,
   setActiveElement,
+  registerDocumentResetHook,
 } from "../state.js";
 import { parseUrlForNode } from "../text-encoding.js";
 import { recordOp, recordCdpMutation } from "../record.js";
@@ -167,6 +168,9 @@ const attrFlatCacheRing: (WeakRef<Element> | null)[] = new Array<WeakRef<Element
 ).fill(null);
 let attrFlatCacheCursor = 0;
 let attrFlatCacheEpoch = -1;
+// Empty attribute lists share one array per epoch so they stay cached without
+// evicting non-empty entries from the ring or adding a per-element slot.
+let emptyAttrFlat: string[] = [];
 
 function clearAttrFlatCacheRing(): void {
   for (let i = 0; i < ATTR_FLAT_CACHE_LIMIT; i++) {
@@ -176,6 +180,12 @@ function clearAttrFlatCacheRing(): void {
   }
   attrFlatCacheCursor = 0;
 }
+
+registerDocumentResetHook(() => {
+  clearAttrFlatCacheRing();
+  emptyAttrFlat = [];
+  attrFlatCacheEpoch = -1;
+});
 
 function rememberAttrFlatCache(el: Element): void {
   const prev = attrFlatCacheRing[attrFlatCacheCursor]?.deref();
@@ -1287,17 +1297,21 @@ class Element extends NodeBase implements Idl.Element {
     const curSeqEarly = ksState().attrSeq | 0;
     if (curSeqEarly !== attrFlatCacheEpoch) {
       clearAttrFlatCacheRing();
+      emptyAttrFlat = [];
       attrFlatCacheEpoch = curSeqEarly;
     }
-    if (this._attrFlatCache !== null) {
-      return this._attrFlatCache;
+    const cached = this._attrFlatCache;
+    if (cached !== null) {
+      if (cached.length > 0 || cached === emptyAttrFlat) return cached;
+      this._attrFlatCache = null;
     }
     // attributeList, not nodeInfo: _info stays the identity record shared by elements of one name.
     try {
       const fresh = dom.attributeList(this._id);
-      const arr = fresh?.attributes ?? NO_ATTRIBUTES;
+      const raw = fresh?.attributes;
+      const arr = raw && raw.length > 0 ? raw : emptyAttrFlat;
       this._attrFlatCache = arr;
-      rememberAttrFlatCache(this);
+      if (arr.length > 0) rememberAttrFlatCache(this);
       if (fresh) syncParsedAttributeNamespaces(this, fresh.attributeNamespaces);
       return arr;
     } catch {
