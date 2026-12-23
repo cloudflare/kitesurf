@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use std::ops::Range;
+
 use smallvec::SmallVec;
 use wave_dom::NodeId;
 
@@ -10,7 +12,7 @@ use crate::field_text::FieldText;
 use crate::style_extract::BoxStyle;
 use crate::fragment::{DetailedGridInfo, FragmentGlyph, FragmentPayload, FragmentTree, LineItem};
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
-use crate::query::{self, ScrollState};
+use crate::query::{self, RunText, ScrollState};
 use crate::{BoxId, FragmentId, LayoutEngine};
 
 #[derive(Clone, Copy)]
@@ -292,6 +294,17 @@ impl<'a> LayoutView<'a> {
     #[inline]
     pub fn glyphs(self) -> &'a [FragmentGlyph] {
         self.fragments.glyphs()
+    }
+
+    /// How far a selected range of a text run reaches along the run.
+    #[inline]
+    pub fn span_in_run(
+        self,
+        text: &RunText<'_>,
+        item: &LineItem,
+        range: &Range<usize>,
+    ) -> Option<Range<f32>> {
+        text.span_in_run(self.fragments, item, range)
     }
 
     /// Where the text of a form field starts in its border box.

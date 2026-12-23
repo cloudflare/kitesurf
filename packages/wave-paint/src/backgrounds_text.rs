@@ -32,6 +32,7 @@ use wave_layout::geometry::{
     snap_to_pixel, Direction, LogicalEdges, PhysicalEdges, PhysicalPoint, PhysicalRect,
     PhysicalSize, WritingMode,
 };
+use wave_layout::view::LayoutView;
 use wave_layout::BoxId;
 
 /// Hard per-axis tile cap for repeating background images.
@@ -2489,7 +2490,8 @@ fn paint_text_run<S: PaintSink>(
         .windows(2)
         .all(|pair| pair[0].cluster <= pair[1].cluster);
     let reverse_source = rtl && ascending && source.len() > 1;
-    let selected = text.and_then(|text| text.selected_span(tree, item));
+    let view = LayoutView::for_paint(tree);
+    let selected = text.and_then(|text| text.selected_span(view, item));
     glyph_scratch.clear();
     glyph_scratch.reserve(source.len());
     let mut pen = 0.0;

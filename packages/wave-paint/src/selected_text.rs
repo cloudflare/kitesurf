@@ -11,8 +11,9 @@ use rustc_hash::FxHashSet;
 use style::selector_parser::PseudoElement;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
-use wave_layout::fragment::{FragmentTree, LineItem};
+use wave_layout::fragment::LineItem;
 use wave_layout::query::RunText;
+use wave_layout::view::LayoutView;
 
 use crate::style_extract::{absolute_to_rgba8, current_color, resolve_color};
 use crate::{PaintGlyph, Rgba8};
@@ -132,9 +133,9 @@ impl<'a> SourceText<'a> {
 
     /// How far the selected letters of a run reach along it, from its left or top.
     /// No letter of it has to be selected.
-    pub(crate) fn selected_span(&self, tree: &FragmentTree, item: &LineItem) -> Option<Range<f32>> {
+    pub(crate) fn selected_span(&self, view: LayoutView, item: &LineItem) -> Option<Range<f32>> {
         let selected = self.selected.as_ref()?;
-        self.text.as_ref()?.span_in_run(tree, item, selected)
+        view.span_in_run(self.text.as_ref()?, item, selected)
     }
 }
 
