@@ -3347,7 +3347,14 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
         let (pi, pb) = (logical.inline_start + logical.inline_end, logical.block_start + logical.block_end);
         let room = if measuring { f32::INFINITY } else { basis };
         let available = (room - margin_logical.inline_start - margin_logical.inline_end - pi).max(0.0);
-        let shrink = intrinsic.min_content.max(intrinsic.max_content.min(available)).max(0.0);
+        let shrink = if mode.is_vertical() != parent_mode.is_vertical() {
+            let margin = margin.to_logical(mode, style.direction);
+            let outer = pi + margin.inline_start + margin.inline_end;
+            let room = if measuring { None } else { space.pct_block.or(space.fixed_block) };
+            crate::fc::block::orthogonal_fit(ctx, intrinsic, vertical, room, outer)
+        } else {
+            intrinsic.min_content.max(intrinsic.max_content.min(available)).max(0.0)
+        };
         let (block_value, block_min_value, block_max_value) = if vertical {
             (style.width, style.min_width, style.max_width)
         } else {

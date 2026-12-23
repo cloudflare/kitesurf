@@ -37,6 +37,14 @@ pub(crate) use inner::{
     reproject_space, root_effective_mode_dir, solve_auto_margins,
 };
 
+/// How long the lines of a box on the other axis are. `room` is what its container has there.
+pub(crate) fn orthogonal_fit(ctx: &LayoutCtx<'_>, sizes: IntrinsicSizes, vertical: bool, room: Option<f32>, outer: f32) -> f32 {
+    let screen = ctx.doc.map(|doc| doc.viewport());
+    let screen = screen.map_or(f32::INFINITY, |size| if vertical { size.height } else { size.width });
+    let room = (room.unwrap_or(screen) - outer).max(0.0);
+    sizes.max_content.min(room).max(sizes.min_content).max(0.0)
+}
+
 #[rustfmt::skip]
 mod inner {
     use super::*;
@@ -705,7 +713,9 @@ mod inner {
             fieldset_limit: max_h,
             prev_border_bottom: None, prev_gap: 0.0,
         };
-        let legend_layout = rendered_legend.and_then(|legend| walker.lay_out_legend(legend, border[0], explicit_content, max_h));
+        let legend_border_block = if vertical { if mode.starts_right() { border[1] } else { border[3] } } else { border[0] };
+        let legend_inline_start = if vertical { border[0] + padding[0] } else { border[3] + padding[3] };
+        let legend_layout = rendered_legend.and_then(|legend| walker.lay_out_legend(legend, legend_border_block, explicit_content, max_h, mode));
         let flow_ends = walker.walk(box_id, flow_start.flatten());
         walker.finish_marker();
         let Walker { ctx, exclusions, mut cursor, pending, first_baseline, last_baseline, baseline_in_children, ink, max_x, max_y, min_x, min_y, intrinsic, mut has_solid_child, collapse_top_open, cleared_end, collapse_bottom_allowed, mut collapsed_top, parent_margin_bottom, prev_gap, .. } = walker;
@@ -714,7 +724,7 @@ mod inner {
         }
         let legend_inset = legend_layout.map_or(0.0, |legend| legend.inset);
         if let Some(legend) = legend_layout {
-            legend.place(ctx, border[0], border[3] + padding[3], content_inline, box_dir);
+            legend.place(ctx, legend_border_block, legend_inline_start, content_inline, box_dir, mode);
             ctx.fragments.append_child(fragment_id, legend.fragment);
             cursor += legend_inset;
             has_solid_child = true;
@@ -844,6 +854,15 @@ mod inner {
             let delta = content_block - provisional_block;
             if delta.abs() > 1e-4 {
                 shift_children(ctx, fragment_id, delta, 0.0);
+            }
+        }
+        if let Some(legend) = legend_layout.filter(|_| vertical) {
+            if let Some(fragment) = ctx.fragments.get_mut(legend.fragment) {
+                fragment.border_rect.x = if mode.starts_right() {
+                    (border_block - fragment.border_rect.width).max(0.0)
+                } else {
+                    0.0
+                };
             }
         }
         let align_shift = if multicol_spec.is_some() {
@@ -1042,16 +1061,18 @@ mod inner {
         }
 
         #[inline(never)]
-        fn lay_out_legend(&mut self, legend: BoxId, border_top: f32, explicit: Option<f32>, max_h: f32) -> Option<crate::fc::fieldset::Legend> {
+        fn lay_out_legend(&mut self, legend: BoxId, border_block: f32, explicit: Option<f32>, max_h: f32, mode: WritingMode) -> Option<crate::fc::fieldset::Legend> {
             let boxes = self.ctx.boxes;
             let mut space = self.child_space(boxes.style_by_id(boxes.get(legend)?.style_id));
             let available = self.span_inline.unwrap_or(self.content_inline);
             space.available.inline = available;
             space.pct_inline = Some(available);
             space.fixed_inline = Some(available);
-            let prepared = crate::fc::fieldset::prepare_legend(self.ctx, legend, &mut space, self.exclusions, available, border_top)?;
-            // The content starts below the legend and a set height includes both.
-            self.content_origin_y += prepared.inset;
+            let prepared = crate::fc::fieldset::prepare_legend(self.ctx, legend, &mut space, self.exclusions, available, border_block, mode)?;
+            // The content starts past the legend and a set size includes both.
+            let (dx, dy) = physical_shift(prepared.inset, mode);
+            self.content_origin_x += dx;
+            self.content_origin_y += dy;
             self.logical_padding.block_start += prepared.inset;
             self.fieldset_limit = max_h - prepared.inset;
             if let Some(height) = explicit {
@@ -1825,7 +1846,11 @@ mod inner {
 
     pub(crate) fn measure_orthogonal_block(ctx: &mut LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle, space: &ConstraintSpace) -> f32 {
         let intrinsic = ctx.measure_intrinsic(box_id, space);
-        let inline = intrinsic.max_content.max(intrinsic.min_content).max(0.0);
+        let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
+        let edges = resolve_edges(style, basis, style.writing_mode, style.direction);
+        let margin = edges.logical.margin;
+        let outer = logical_inline_extent(&edges) + margin.inline_start.unwrap_or(0.0) + margin.inline_end.unwrap_or(0.0);
+        let inline = orthogonal_fit(ctx, intrinsic, style.writing_mode.is_vertical(), space.pct_inline, outer);
         let mut cs = space.clone();
         cs.writing_mode = style.writing_mode;
         cs.direction = style.direction;

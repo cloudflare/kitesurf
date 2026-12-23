@@ -2,12 +2,12 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! The rendered `<legend>` of an HTML `<fieldset>`, which sits on the fieldset's top border.
+//! The rendered `<legend>` of an HTML `<fieldset>`, which sits on its block-start border.
 
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::LayoutCtx;
 use crate::box_tree::{BoxKind, BoxTree};
-use crate::geometry::{Direction, PhysicalEdges};
+use crate::geometry::{Direction, PhysicalEdges, WritingMode};
 use crate::style_extract::{FloatSide, PositionKind};
 use crate::{BoxId, FragmentId};
 
@@ -86,21 +86,28 @@ pub(crate) fn prepare_legend(
     space: &mut ConstraintSpace,
     exclusions: &mut ExclusionSpace,
     available: f32,
-    border_top: f32,
+    border_block: f32,
+    mode: WritingMode,
 ) -> Option<Legend> {
     if let Some(fit) = legend_fit_content(ctx, legend, space, available) {
         space.used_inline = Some(fit);
     }
     let fragment = ctx.layout_child(legend, space, exclusions);
     let fragment_ref = ctx.fragments.get(fragment)?;
-    let height = fragment_ref.border_rect.height;
+    let rect = fragment_ref.border_rect;
     let margin = fragment_ref.margin(ctx.fragments);
     let style = ctx.boxes.style(legend)?;
+    let (block_size, block_end_margin) = if mode.is_vertical() {
+        (rect.width, if mode.starts_right() { margin.left } else { margin.right })
+    } else {
+        (rect.height, margin.bottom)
+    };
+    let (inline_start, inline_end) = if mode.is_vertical() { (0usize, 2usize) } else { (3usize, 1usize) };
     Some(Legend {
         fragment,
-        inset: content_inset(border_top, height, margin.bottom),
+        inset: content_inset(border_block, block_size, block_end_margin),
         margin,
-        is_auto: [style.margin[3].is_auto(), style.margin[1].is_auto()],
+        is_auto: [style.margin[inline_start].is_auto(), style.margin[inline_end].is_auto()],
     })
 }
 
@@ -135,14 +142,15 @@ fn content_inset(border_top: f32, legend_height: f32, margin_bottom: f32) -> f32
 }
 
 impl Legend {
-    /// Put the legend at the top border, in the inline space from `content_left`.
+    /// Put the legend at the block-start border, in the inline space from `content_inline_start`.
     pub(crate) fn place(
         &self,
         ctx: &mut LayoutCtx<'_>,
-        border_top: f32,
-        content_left: f32,
-        content_width: f32,
+        border_block: f32,
+        content_inline_start: f32,
+        content_inline: f32,
         dir: Direction,
+        mode: WritingMode,
     ) {
         let align = ctx
             .fragments
@@ -153,7 +161,13 @@ impl Legend {
         let Some(legend) = ctx.fragments.get_mut(self.fragment) else {
             return;
         };
-        let free = content_width - legend.border_rect.width;
+        let vertical = mode.is_vertical();
+        let (legend_inline, start_margin, end_margin) = if vertical {
+            (legend.border_rect.height, self.margin.top, self.margin.bottom)
+        } else {
+            (legend.border_rect.width, self.margin.left, self.margin.right)
+        };
+        let free = content_inline - legend_inline;
         let offset = if is_align("center") {
             free * 0.5
         } else if is_align("right") {
@@ -161,12 +175,17 @@ impl Legend {
         } else {
             match (self.is_auto, dir) {
                 ([true, true], _) => free.max(0.0) * 0.5,
-                ([true, false], _) => free - self.margin.right,
-                ([false, false], Direction::Rtl) => free - self.margin.right,
-                _ => self.margin.left,
+                ([true, false], _) => free - end_margin,
+                ([false, false], Direction::Rtl) => free - end_margin,
+                _ => start_margin,
             }
         };
-        legend.border_rect.x = content_left + offset;
-        legend.border_rect.y = legend_top(border_top, legend.border_rect.height);
+        if vertical {
+            legend.border_rect.x = 0.0;
+            legend.border_rect.y = content_inline_start + offset;
+        } else {
+            legend.border_rect.x = content_inline_start + offset;
+            legend.border_rect.y = legend_top(border_block, legend.border_rect.height);
+        }
     }
 }

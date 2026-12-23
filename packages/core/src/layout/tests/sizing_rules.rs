@@ -403,3 +403,88 @@ fn boxes_behind_an_ellipsis_keep_their_places() {
          f: -20 40 40 20",
     );
 }
+
+#[test]
+fn an_orthogonal_box_wraps_at_the_container_height() {
+    assert_boxes(
+        "<div id=o1 style='display:flex;height:25px;width:200px;line-height:20px'>\
+         <div id=v1 style='writing-mode:vertical-rl'><i></i><wbr><i></i><wbr><i></i><wbr><i></i></div></div>\
+         <div id=o2 style='height:25px;width:200px;line-height:20px'>\
+         <div id=v2 style='float:left;writing-mode:vertical-rl'><i></i><wbr><i></i><wbr><i></i><wbr><i></i></div></div>\
+         <div id=o3 style='height:25px;width:200px;line-height:20px'>\
+         <div id=v3 style='display:inline-block;writing-mode:vertical-rl'>\
+         <i></i><wbr><i></i><wbr><i></i><wbr><i></i></div></div>",
+        "v1: 0 0 40 25
+         v2: 0 25 40 25
+         v3: 0 50 40 25",
+    );
+}
+
+#[test]
+fn a_vertical_fieldset_puts_its_legend_on_the_block_start_border() {
+    assert_boxes(
+        "<fieldset id=fs style='margin:0;padding:0;border:0;writing-mode:vertical-rl;\
+         width:100px;height:100px'>\
+         <legend id=lg style='width:20px;height:10px;padding:0;border:0'></legend>\
+         <b id=fc style='width:20px;height:20px'></b></fieldset>",
+        "fs: 0 0 100 100
+         lg: 80 0 20 10
+         fc: 60 0 20 20",
+    );
+}
+
+#[test]
+fn absolute_insets_keep_the_containing_block_start_side() {
+    assert_boxes(
+        "<div style='position:relative;writing-mode:vertical-rl;width:150px;height:200px'>\
+         <div id=ab1 style='position:absolute;width:20px;height:30px;left:0;right:0'></div></div>\
+         <div style='position:relative;writing-mode:vertical-rl;direction:rtl;width:150px;height:200px'>\
+         <div id=ab2 style='position:absolute;width:20px;height:30px;top:0;bottom:0'></div></div>",
+        "ab1: 130 0 20 30
+         ab2: 130 370 20 30",
+    );
+}
+
+#[test]
+fn an_absolute_box_uses_the_viewport_not_the_root_box_origin() {
+    assert_boxes(
+        "<style>html{writing-mode:vertical-rl}</style>\
+         <div id=wrap style='width:100px;height:200px'>\
+         <div id=ab style='position:absolute;top:5px;left:5px;width:20px;height:30px'></div></div>",
+        "wrap: 700 0 100 200
+         ab: 5 5 20 30",
+    );
+}
+
+#[test]
+fn a_collapsed_absolute_table_keeps_its_outer_border() {
+    assert_boxes(
+        "<div id=cb style='position:relative;width:300px'>\
+         <table id=tb style='position:absolute;left:0;top:0;border-collapse:collapse'>\
+         <tr><td id=tc style='border:1px solid;padding:0'><i></i></td></tr></table></div>",
+        "tb: 0 0 22 22
+         tc: 0.5 0.5 21 21",
+    );
+}
+
+#[test]
+fn baseline_alignment_in_a_column_flex_container() {
+    assert_boxes(
+        "<div id=c1 style='display:flex;flex-direction:column;width:200px;align-items:baseline'>\
+         <b id=a1 style='width:10px'></b><b id=b1 style='width:18px'></b></div>\
+         <div id=c2 style='display:flex;flex-direction:column;width:200px;align-items:last baseline'>\
+         <b id=a2 style='width:10px'></b><b id=b2 style='width:18px'></b></div>\
+         <div id=c3 style='display:flex;flex-direction:column;width:200px;direction:rtl;align-items:baseline'>\
+         <b id=a3 style='width:10px'></b><b id=b3 style='width:18px'></b></div>\
+         <div id=c4 style='display:flex;flex-direction:column;width:200px;direction:rtl;align-items:last baseline'>\
+         <b id=a4 style='width:10px'></b><b id=b4 style='width:18px'></b></div>",
+        "a1: 0 0 10 20
+         b1: 0 20 18 20
+         a2: 182 40 10 20
+         b2: 182 60 18 20
+         a3: 182 80 10 20
+         b3: 182 100 18 20
+         a4: 0 120 10 20
+         b4: 0 140 18 20",
+    );
+}

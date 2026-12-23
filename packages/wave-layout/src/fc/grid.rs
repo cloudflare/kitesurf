@@ -1925,12 +1925,18 @@ fn probe_orthogonal_item(
     block_available: f32,
     last: bool,
 ) -> (f32, Option<f32>) {
+    let intrinsic = ctx.measure_intrinsic(id, space);
+    let (p, b, m) = edges(s, Some(block_available));
+    let inset = logical(add(p, b), s.writing_mode, s.direction);
+    let margin = logical(m, s.writing_mode, s.direction);
+    let outer = inset.inline_start + inset.inline_end + margin.inline_start + margin.inline_end;
+    let inline = crate::fc::block::orthogonal_fit(ctx, intrinsic, s.writing_mode.is_vertical(), space.pct_block, outer);
     let mut cs = space.clone();
     cs.writing_mode = s.writing_mode;
     cs.direction = s.direction;
     cs.annotation_space = 0.0;
     cs.available = LogicalSize {
-        inline: ctx.measure_intrinsic(id, space).max_content.max(0.0),
+        inline,
         block: block_available,
     };
     cs.pct_inline = None;
