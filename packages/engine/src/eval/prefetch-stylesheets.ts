@@ -261,6 +261,10 @@ export class LinkTagScanner {
     return this.metaCspSeen;
   }
 
+  get isStopped(): boolean {
+    return this.stopped;
+  }
+
   stop(): void {
     this.stopped = true;
   }

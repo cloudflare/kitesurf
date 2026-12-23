@@ -2102,7 +2102,7 @@ async function navigatePage(
         return scanner;
       };
       const earlyScan = new EarlyDocumentScan(ct, (chunk) => {
-        if (!earlyStylesheetPrefetch) return;
+        if (!earlyStylesheetPrefetch || earlyLinkScanner?.isStopped) return;
         earlyTextDecoder ??= new TextDecoder("utf-8");
         const text = earlyTextDecoder.decode(chunk, { stream: true });
         if (text.length > 0) earlyScanner().push(text);
