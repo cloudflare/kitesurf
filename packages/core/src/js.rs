@@ -22,7 +22,6 @@ pub(crate) mod wind_dom_fastpath;
 pub(crate) mod wind_eval;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod wind_eval_exports;
-pub(crate) mod wind_import_scripts;
 pub(crate) mod wind_runtime;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod wind_v8_host;
