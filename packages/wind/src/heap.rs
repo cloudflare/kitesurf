@@ -319,7 +319,7 @@ pub struct Heap {
     pub(crate) written: Vec<ObjectId>,
     /// How many objects the running collection has made old. A full one marks all of them again,
     /// so the marks alone would not tell how many of the young ones survived.
-    became_old: i64,
+    pub(crate) became_old: i64,
     pub(crate) page_class: Vec<u8>,
     pub(crate) free_heads: [u32; 4],
     pub(crate) bump_next: [u32; 4],
@@ -512,21 +512,6 @@ impl Heap {
         }
         self.record_write(id);
         true
-    }
-
-    /// Marks `id` and returns its header, unless the collection has seen it already. The mark
-    /// comes first, because that is all most references need.
-    #[inline]
-    pub(crate) fn settle_object(&mut self, id: ObjectId) -> Option<ObjHeader> {
-        if self.marks.contains(id.raw()) {
-            return None;
-        }
-        let header = self.header(id);
-        if header.kind == ObjectKind::Free || !self.marks.insert(id.raw()) {
-            return None;
-        }
-        self.mark_clean(id);
-        Some(header)
     }
 
     /// Most objects that a full collection reaches have the flag already. Writing it again would
