@@ -1294,8 +1294,8 @@ function buildWindow(document: DocumentImpl) {
   });
 
   const pageDefinedGetters = new Set<string | symbol>();
-  // Prototype-inherited host globals deleted via `delete window.X` cannot be removed from
-  // globalThis's prototype, so track them here to suppress the globalThis fallback.
+  // Track globals deleted via `delete window.X` so the window Proxy stops falling back to
+  // globalThis without removing host or isolated-world globals from globalThis itself.
   const deletedFromWindow = new Set<string | symbol>();
   // These setters stand in for writable data members and assign the page global itself, so an
   // heir's write must not reach them: it lands on the heir, as a data member's would.
@@ -1457,7 +1457,6 @@ function buildWindow(document: DocumentImpl) {
       const ok = Reflect.deleteProperty(t, prop);
       if (!ok) return false;
       pageDefinedGetters.delete(prop);
-      if (globalDesc) Reflect.deleteProperty(ksGlobal, prop);
       if (prop in ksGlobal) deletedFromWindow.add(prop);
       return true;
     },
