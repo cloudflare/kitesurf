@@ -281,7 +281,7 @@ instead so the macro doesn't also run during binding generation.
 
 The [Wasm backend](../scripts/hotpath/wasm.rs) uses the
 hotpath 0.34 macros and workerd's local `performance.now()` clock. It
-buffers up to 4096 completed calls per isolate between memory reads.
+buffers up to 65536 completed calls per isolate between memory reads.
 The client drains samples on the existing post-load and post-screenshot
 memory requests and feeds a [patched collector](../scripts/hotpath/external-timing.patch).
 The run fails if the buffer overflows.

@@ -42,7 +42,7 @@ impl Samples {
             return Ok(key);
         }
         ensure!(
-            self.names.len() < 256 && name.len() <= 512,
+            self.names.len() < 1024 && name.len() <= 512,
             "too many or oversized Wasm labels"
         );
         let key: &'static str = Box::leak(name.to_owned().into_boxed_str());
