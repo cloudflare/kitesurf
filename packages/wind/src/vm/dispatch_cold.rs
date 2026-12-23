@@ -147,9 +147,13 @@ pub(super) enum CompareVerdict {
 }
 #[inline(always)]
 pub(super) fn fast_get_elem(vm: &Vm, obj: Value, key: Value) -> Option<Value> {
+    let index = super::ic::element_value_to_index(vm, key)?;
+    fast_get_elem_index(vm, obj, index)
+}
+#[inline(always)]
+pub(super) fn fast_get_elem_index(vm: &Vm, obj: Value, index: u32) -> Option<Value> {
     let cells = cells(vm);
     let id = obj.as_object()?;
-    let index = super::ic::element_value_to_index(vm, key)?;
     let base = cell_base(id);
     // SAFETY: ObjectId granules come from alloc_object cells, which never
     // shrink; header words lie inside the object's cell.
@@ -162,8 +166,8 @@ pub(super) fn fast_get_elem(vm: &Vm, obj: Value, key: Value) -> Option<Value> {
     let kind = (word3 >> 16) & 0xFF;
     if kind == ObjectKind::TypedArray as u64 {
         // SAFETY: same object cell as above; payload word lies in the header.
-        let payload = unsafe { *cells.add((base + 2) as usize) } as u32;
-        return typed_get_fast(vm, payload, index);
+        let payload = unsafe { *cells.add((base + 2) as usize) };
+        return typed_get_fast(vm, payload, (word3 >> 32) as u32, index);
     }
     let elements_raw = word1 as u32;
     if elements_raw == 0 || kind == ObjectKind::Host as u64 {
@@ -186,9 +190,18 @@ pub(super) fn fast_get_elem(vm: &Vm, obj: Value, key: Value) -> Option<Value> {
 }
 #[inline(always)]
 pub(super) fn fast_set_elem(vm: &mut Vm, target: Value, key: Value, value: Value) -> Option<bool> {
+    let index = super::ic::element_value_to_index(vm, key)?;
+    fast_set_elem_index(vm, target, index, value)
+}
+#[inline(always)]
+pub(super) fn fast_set_elem_index(
+    vm: &mut Vm,
+    target: Value,
+    index: u32,
+    value: Value,
+) -> Option<bool> {
     let cells = cells(vm);
     let id = target.as_object()?;
-    let index = super::ic::element_value_to_index(vm, key)?;
     let base = cell_base(id);
     // SAFETY: ObjectId granules come from alloc_object cells, which never
     // shrink; header words lie inside the object's cell.
@@ -201,8 +214,8 @@ pub(super) fn fast_set_elem(vm: &mut Vm, target: Value, key: Value, value: Value
     let kind = (word3 >> 16) & 0xFF;
     if kind == ObjectKind::TypedArray as u64 {
         // SAFETY: same object cell as above; payload word lies in the header.
-        let payload = unsafe { *cells.add((base + 2) as usize) } as u32;
-        return typed_set_fast(vm, payload, index, value);
+        let payload = unsafe { *cells.add((base + 2) as usize) };
+        return typed_set_fast(vm, payload, (word3 >> 32) as u32, index, value);
     }
     let elements_raw = word1 as u32;
     if kind == ObjectKind::Array as u64 {
@@ -245,7 +258,106 @@ fn store_element<const N: usize>(
     Some(())
 }
 #[inline(always)]
-fn typed_get_fast(vm: &Vm, payload: u32, index: u32) -> Option<Value> {
+fn load_chunk<const N: usize>(bytes: &[u8], index: u32) -> Option<[u8; N]> {
+    bytes.as_chunks::<N>().0.get(index as usize).copied()
+}
+
+#[inline(always)]
+fn store_chunk<const N: usize>(bytes: &mut [u8], index: u32, element: [u8; N]) -> Option<()> {
+    *bytes.as_chunks_mut::<N>().0.get_mut(index as usize)? = element;
+    Some(())
+}
+
+#[inline(always)]
+fn typed_get_fast(vm: &Vm, payload_word: u64, length: u32, index: u32) -> Option<Value> {
+    let fast = (payload_word >> 32) as u32;
+    if fast == 0 {
+        let value = typed_get_view(vm, payload_word as u32, index);
+        return (!value.is_empty()).then_some(value);
+    }
+    if index >= length {
+        return Some(Value::UNDEFINED);
+    }
+    let bytes = vm.heap.array_buffers.get_raw(fast >> 4)?.bytes.as_slice();
+    Some(match (fast & 0xF) as u8 {
+        realm::TYPED_INT8 => {
+            Value::from_i32(i32::from(i8::from_le_bytes(load_chunk(bytes, index)?)))
+        }
+        realm::TYPED_UINT8 | realm::TYPED_UINT8_CLAMPED => {
+            Value::from_i32(i32::from(u8::from_le_bytes(load_chunk(bytes, index)?)))
+        }
+        realm::TYPED_INT16 => {
+            Value::from_i32(i32::from(i16::from_le_bytes(load_chunk(bytes, index)?)))
+        }
+        realm::TYPED_UINT16 => {
+            Value::from_i32(i32::from(u16::from_le_bytes(load_chunk(bytes, index)?)))
+        }
+        realm::TYPED_INT32 => Value::from_i32(i32::from_le_bytes(load_chunk(bytes, index)?)),
+        realm::TYPED_UINT32 => Value::from_u32(u32::from_le_bytes(load_chunk(bytes, index)?)),
+        realm::TYPED_FLOAT32 => {
+            let raw = f32::from_le_bytes(load_chunk(bytes, index)?);
+            Value::from_number(f64::from(raw))
+        }
+        realm::TYPED_FLOAT64 => Value::from_f64(f64::from_le_bytes(load_chunk(bytes, index)?)),
+        _ => return None,
+    })
+}
+
+#[inline(always)]
+fn typed_set_fast(
+    vm: &mut Vm,
+    payload_word: u64,
+    length: u32,
+    index: u32,
+    value: Value,
+) -> Option<bool> {
+    let fast = (payload_word >> 32) as u32;
+    if fast == 0 {
+        return match typed_set_view(vm, payload_word as u32, index, value) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        };
+    }
+    let kind = (fast & 0xF) as u8;
+    let is_float = kind >= realm::TYPED_FLOAT32;
+    if !(value.is_i32() || (is_float && value.is_f64())) {
+        return None;
+    }
+    if index >= length {
+        return Some(true);
+    }
+    let mut data = vm.heap.array_buffers.get_raw_mut_same_bytes(fast >> 4)?;
+    let bytes = data.bytes.as_mut_slice();
+    let int = value.as_i32().unwrap_or(0);
+    match kind {
+        realm::TYPED_INT8 | realm::TYPED_UINT8 => {
+            store_chunk(bytes, index, (int as u8).to_le_bytes())?;
+        }
+        realm::TYPED_UINT8_CLAMPED => {
+            store_chunk(bytes, index, (int.clamp(0, 255) as u8).to_le_bytes())?;
+        }
+        realm::TYPED_INT16 | realm::TYPED_UINT16 => {
+            store_chunk(bytes, index, (int as u16).to_le_bytes())?;
+        }
+        realm::TYPED_INT32 | realm::TYPED_UINT32 => {
+            store_chunk(bytes, index, int.to_le_bytes())?;
+        }
+        realm::TYPED_FLOAT32 => {
+            let number = value.as_f64().unwrap_or(f64::NAN);
+            store_chunk(bytes, index, (number as f32).to_le_bytes())?;
+        }
+        realm::TYPED_FLOAT64 => {
+            let number = value.as_f64().unwrap_or(f64::NAN);
+            store_chunk(bytes, index, number.to_le_bytes())?;
+        }
+        _ => return None,
+    }
+    Some(true)
+}
+
+#[inline(always)]
+fn typed_get_view_inner(vm: &Vm, payload: u32, index: u32) -> Option<Value> {
     let view = vm.heap.typed_arrays.get_raw(payload)?;
     // The kinds after this one are half floats, BigInts and `DataView`. The general path reads
     // those, and it also decides about a view whose buffer has no bytes here.
@@ -289,8 +401,9 @@ fn typed_get_fast(vm: &Vm, payload: u32, index: u32) -> Option<Value> {
         _ => return None,
     })
 }
+
 #[inline(always)]
-fn typed_set_fast(vm: &mut Vm, payload: u32, index: u32, value: Value) -> Option<bool> {
+fn typed_set_view_inner(vm: &mut Vm, payload: u32, index: u32, value: Value) -> Option<bool> {
     let view = *vm.heap.typed_arrays.get_raw(payload)?;
     let is_float = view.kind >= realm::TYPED_FLOAT32;
     if view.kind > realm::TYPED_FLOAT64 || !(value.is_i32() || (is_float && value.is_f64())) {
@@ -329,6 +442,26 @@ fn typed_set_fast(vm: &mut Vm, payload: u32, index: u32, value: Value) -> Option
         _ => return None,
     }
     Some(true)
+}
+
+/// Handles non-zero offsets and non-plain views out of line with a single-word return
+/// so `run_u32` never allocates a shadow-stack sret slot for `Option<Value>`.
+#[cold]
+#[inline(never)]
+fn typed_get_view(vm: &Vm, payload: u32, index: u32) -> Value {
+    typed_get_view_inner(vm, payload, index).unwrap_or(Value::EMPTY)
+}
+
+/// Out-of-line write fallback for non-plain views; returning a single byte keeps the call
+/// cold and avoids an aggregate return in `run_u32`.
+#[cold]
+#[inline(never)]
+fn typed_set_view(vm: &mut Vm, payload: u32, index: u32, value: Value) -> u8 {
+    match typed_set_view_inner(vm, payload, index, value) {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    }
 }
 #[inline(always)]
 pub(super) fn fast_add(left: Value, right: Value) -> Option<Value> {

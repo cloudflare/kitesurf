@@ -573,7 +573,30 @@ impl Vm {
                         );
                     }
                 }
-                number::GetElemAt => {
+                number::GetGlobalSlot | number::GetElemAt => {
+                    // Global array reads dominate asm.js code; sharing this arm lets
+                    // GetGlobalSlot continue into GetElemAt without duplicating fast_get_at.
+                    let (mut ipc, mut word) = (ipc, word);
+                    if word as u8 == number::GetGlobalSlot {
+                        let a = decode_a(word);
+                        let value = self.global_at(decode_bx(word));
+                        if value.is_empty() {
+                            apply_op_result!(
+                                self,
+                                pin,
+                                packed::read_global(self, host, word, pin.index(ipc)),
+                                a
+                            );
+                            continue;
+                        }
+                        pin.set_reg(usize::from(a), value);
+                        let next = word_after(pc, 0);
+                        if next as u8 != number::GetElemAt {
+                            continue;
+                        }
+                        ipc = pc;
+                        word = next;
+                    }
                     let index = second_word(ipc);
                     pc = ipc.wrapping_add(2);
                     if !fast_get_at(self, pin, word, index) {
@@ -605,20 +628,6 @@ impl Vm {
                             add_wrap_rest(self, word, operand, pin.index(ipc), host)
                         );
                     }
-                }
-                number::GetGlobalSlot => {
-                    let a = decode_a(word);
-                    let value = self.global_at(decode_bx(word));
-                    if !value.is_empty() {
-                        pin.set_reg(usize::from(a), value);
-                        continue;
-                    }
-                    apply_op_result!(
-                        self,
-                        pin,
-                        packed::read_global(self, host, word, pin.index(ipc)),
-                        a
-                    );
                 }
                 number::GetGlobalIc => {
                     let a = decode_a(word);

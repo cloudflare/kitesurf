@@ -309,3 +309,88 @@ fn every_kind_of_view_reads_what_it_stores() {
         "-1/44//0,255/44//0,0/255//0,-1/300//0,65535/300//0,-1/300//0,4294967295/300//0,-1/300//0,-1/300//0"
     );
 }
+
+#[test]
+fn zero_offset_typed_arrays_cover_every_kind_subrange_detach_resizable_and_immutable() {
+    check(
+        r#"[Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array,
+            Uint32Array, Float32Array, Float64Array].map((View) => {
+            const a = new View(new ArrayBuffer(32), 0, 2);
+            a[0] = -1; a[1] = 300; a[2] = 7;
+            const end = 2 * View.BYTES_PER_ELEMENT;
+            return [a[0], a[1], a[2], new Uint8Array(a.buffer)[end]].join('/');
+        }).join()"#,
+        concat!(
+            "-1/44//0,255/44//0,0/255//0,-1/300//0,65535/300//0,-1/300//0,",
+            "4294967295/300//0,-1/300//0,-1/300//0"
+        ),
+    );
+    check(
+        r#"(() => {
+            const buf = new ArrayBuffer(16), ta = new Int32Array(buf);
+            ta[1] = 46;
+            for (let i = 0; i < 200; i++) ta[0] = i;
+            const before = ta[1];
+            buf.transfer();
+            let valueOfCalls = 0;
+            ta[0] = { valueOf() { valueOfCalls++; return 9; } };
+            const afterWrite = ta[0];
+            return [before, String(ta[0]), String(ta[1]), String(afterWrite), valueOfCalls].join();
+        })()"#,
+        "46,undefined,undefined,undefined,1",
+    );
+    check(
+        r#"(() => {
+            const buf = new ArrayBuffer(16, { maxByteLength: 32 }), rt = new Int32Array(buf);
+            rt[1] = 12;
+            for (let i = 0; i < 200; i++) rt[0] = 77;
+            const before = rt[0];
+            buf.resize(8);
+            const shrunk = rt[3];
+            buf.resize(32);
+            rt[3] = 88;
+            return [before, String(shrunk), rt[1], rt[3]].join();
+        })()"#,
+        "77,undefined,12,88",
+    );
+    let immutable = r#"(() => {
+        const buf = new ArrayBuffer(4);
+        new Int32Array(buf)[0] = 5;
+        const ta = new Int32Array(buf.transferToImmutable());
+        const read = ta[0];
+        let strictErr = '';
+        (function() { "use strict"; try { ta[0] = 7; } catch (e) { strictErr = e.name; } })();
+        return [read, strictErr, ta[0]].join();
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh_with_options(immutable, crate::RealmOptions::with_proposals())
+            .expect("eval"),
+        "5,TypeError,5",
+    );
+}
+
+#[test]
+fn externalizing_a_buffer_clears_its_views_fast_payload_tag() {
+    let mut fixture = Fixture::new();
+    let (floats, words) = (fixture.floats, fixture.words);
+    assert_ne!(fixture.realm.vm.heap.header(floats).payload >> 32, 0);
+    assert_ne!(fixture.realm.vm.heap.header(words).payload >> 32, 0);
+    let buf = {
+        let vm = &mut fixture.realm.vm;
+        let raw = vm.heap.header(floats).payload as u32;
+        vm.heap
+            .typed_arrays
+            .get_raw(raw)
+            .and_then(|view| view.buffer)
+            .expect("buffer")
+    };
+    crate::builtins::typed_array::view::externalize_buffer(
+        &mut fixture.realm.vm,
+        buf,
+        crate::host::HostHandle::new(1),
+        8,
+    );
+    assert_eq!(fixture.realm.vm.heap.header(floats).payload >> 32, 0);
+    assert_eq!(fixture.realm.vm.heap.header(words).payload >> 32, 0);
+    assert_eq!(fixture.fast_get(0), None);
+}
