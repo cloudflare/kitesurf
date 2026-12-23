@@ -196,11 +196,18 @@ impl Sweep<'_, '_> {
         let parent = self.state.frames[index];
         let layout = self.islands.layout;
         let owner = layout.boxes.get(layout.box_id(parent.node)?)?;
-        let id = match pseudo {
+        let mut id = match pseudo {
             PseudoElement::Before => owner.first_child?,
             PseudoElement::After => owner.last_child?,
             _ => return None,
         };
+        // A table pseudo sits in an anonymous wrapper that carries no source of its own.
+        if layout.boxes.pseudo_box(id).is_none() {
+            let box_node = layout.boxes.get(id)?;
+            if box_node.kind == BoxKind::AnonymousTableWrapper {
+                id = box_node.first_child?;
+            }
+        }
         let source = layout.boxes.pseudo_box(id)?;
         if source.origin != parent.node || source.pseudo != pseudo {
             return None;

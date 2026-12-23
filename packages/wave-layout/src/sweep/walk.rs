@@ -1268,7 +1268,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             self.cut(index, "endInline");
         }
         let is_generated = match has_end {
-            Some(Role::Block | Role::Island) if self.depth != 0 => {
+            Some(Role::Block | Role::Island) => {
                 self.state.frames[index].old_height.is_none()
                     && self.generated_block(index, PseudoElement::After).is_none()
             }
