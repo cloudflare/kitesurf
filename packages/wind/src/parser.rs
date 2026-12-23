@@ -381,6 +381,29 @@ fn parse_function_body_inner(
     Ok(program)
 }
 
+/// Parses `(function (<params>\n) {\n<body>\n})` for `new Function` in one pass.
+/// Checking the body braces rejects parameters or bodies that close the wrapper early.
+pub(crate) fn parse_dynamic_function(
+    source: &str,
+    atoms: &mut AtomTable,
+    proposals: bool,
+    expected_body_open: u32,
+) -> Result<Program, JsError> {
+    parse_dynamic_function_inner(source, atoms, proposals, expected_body_open)
+        .map_err(PError::into_inner)
+}
+fn parse_dynamic_function_inner(
+    source: &str,
+    atoms: &mut AtomTable,
+    proposals: bool,
+    expected_body_open: u32,
+) -> PResult<Program> {
+    let _nesting = crate::nesting::start();
+    let mut parser = Parser::new(source, atoms, false, false)?;
+    parser.proposals = proposals;
+    parser.parse_dynamic_function_program(expected_body_open)
+}
+
 impl<'a> Parser<'a> {
     pub(crate) fn new(
         source: &'a str,
@@ -471,6 +494,78 @@ impl<'a> Parser<'a> {
         };
         let (privates, check) = (&self.eval_privates, self.check_expressions);
         pattern::validate_program(&program, self.atoms, privates, check)?;
+        Ok(program)
+    }
+
+    fn parse_dynamic_function_program(&mut self, expected_body_open: u32) -> PResult<Program> {
+        let invalid = |span| PError::syntax("invalid function constructor source", span);
+        let open_paren = self.expect_punct(Punct::LParen)?;
+        let fn_start = self.expect_kw(Kw::Function)?.start;
+        let saved = self.enter_function_scope(ScopeEnter {
+            strict: false,
+            is_async: false,
+            is_generator: false,
+            is_arrow: false,
+            allow_super: false,
+            allow_super_call: false,
+            allow_return: true,
+        });
+        let params = self.parse_formal_parameters()?;
+        if !self.at_punct(Punct::LBrace) || self.cur.span.start != expected_body_open {
+            return Err(invalid(self.cur.span));
+        }
+        let (body_range, had_use_strict, body_span) = self.parse_function_body_block()?;
+        let expected_close = (self.source.len() - 1) as u32;
+        if body_span.end != expected_close {
+            return Err(invalid(body_span));
+        }
+        let final_strict = self.strict;
+        self.validate_params(&params, final_strict, false, had_use_strict)?;
+        let mentions_arguments = self.mentions_arguments;
+        let mentions_new_target = self.mentions_new_target;
+        let has_direct_eval = self.has_direct_eval;
+        let has_var = self.has_var;
+        let mut lazy = self.function_lazy_bits(true);
+        if self.source.len() < crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE {
+            lazy.set(LazyBits::IMMEDIATE);
+        }
+        let lazy_refs = self.restore_scope(saved);
+        let fn_span = Span::new(fn_start, body_span.end);
+        let func = self.arena.push_function(FunctionAst {
+            name: None,
+            params: params.range,
+            body: body_range,
+            expr_body: ExprId::NONE,
+            strict: final_strict,
+            is_async: false,
+            is_generator: false,
+            is_arrow: false,
+            kind: FunctionKind::Expression,
+            span: fn_span,
+            mentions_arguments,
+            mentions_new_target,
+            has_direct_eval,
+            has_var,
+            lazy,
+            lazy_refs,
+        });
+        let inner = self.arena.push_expr(ExprKind::Function(func), fn_span);
+        let close_paren = self.expect_punct(Punct::RParen)?;
+        if !self.at_eof() || close_paren.end != self.source.len() as u32 {
+            return Err(invalid(self.cur.span));
+        }
+        let expr_span = Span::new(open_paren.start, close_paren.end);
+        let expr = self.arena.push_expr(ExprKind::Paren { inner }, expr_span);
+        let stmt = self.arena.push_stmt(StmtKind::Expr { expr }, expr_span);
+        let body = self.arena.append_stmts(&[stmt]);
+        let program = Program {
+            arena: std::mem::take(&mut self.arena),
+            body,
+            module_body: Range::EMPTY,
+            is_module: false,
+            strict: false,
+        };
+        pattern::validate_program(&program, self.atoms, &[], self.check_expressions)?;
         Ok(program)
     }
 

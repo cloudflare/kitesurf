@@ -26,7 +26,7 @@ use instance_of::function_has_instance;
 #[cfg(test)]
 mod source_tests;
 
-use super::install::evaluate_script_source;
+use super::install::evaluate_parsed_script;
 use super::object::{
     CLOSURE_META_FLAG, add_method, define_data, is_callable, own_entry, set_function_meta,
 };
@@ -71,41 +71,25 @@ pub(crate) fn set_function_source(
         )
     });
 }
-fn is_function_expression(
-    program: &crate::parser::ast::Program,
-    mut expr: crate::parser::ast::ExprId,
-) -> bool {
-    loop {
-        match &program.arena.expr(expr).kind {
-            crate::parser::ast::ExprKind::Paren { inner } => expr = *inner,
-            crate::parser::ast::ExprKind::Function(_) => return true,
-            _ => return false,
-        }
-    }
-}
 
-fn validate_function_source(vm: &mut Vm, source: &str) -> R<()> {
-    let program =
-        crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
-    let invalid = || {
-        err(
-            ErrorKind::SyntaxError,
-            "invalid function constructor source",
+/// Marks a `new Function` closure so `toString` adds `anonymous` without duplicating source.
+/// Reading the chunk's recorded slice on demand avoids a second heap copy of the body text.
+fn mark_anonymous_source(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, func: Value) {
+    let Some(id) = func.as_object() else {
+        return;
+    };
+    let atom = source_slot_atom(vm);
+    let _ = with_roots(vm, |vm| {
+        vm.root_temp(func);
+        crate::vm::property_cold::define_data_property(
+            vm,
+            host,
+            id,
+            atom,
+            Value::TRUE,
+            PropertyFlags::NONE,
         )
-    };
-    let statements = program.statements();
-    if statements.len() != 1 {
-        return Err(invalid());
-    }
-    let crate::parser::ast::StmtKind::Expr { expr } = &program.arena.stmt(statements[0]).kind
-    else {
-        return Err(invalid());
-    };
-    if is_function_expression(&program, *expr) {
-        Ok(())
-    } else {
-        Err(invalid())
-    }
+    });
 }
 
 fn closure_chunk(vm: &Vm, value: Value) -> Option<ChunkId> {
@@ -181,18 +165,26 @@ fn function_ctor(
             vm.root_temp(value);
         }
         let (params, body) = function_ctor_parts(vm, host, args)?;
-        // Parameters can close the list or start a comment that ends in the body.
-        if params.contains(['/', '\\', '`', '(', ')', '{', '}']) {
-            validate_function_source(vm, &format!("(function ({params}\n) {{\n}})"))?;
-        }
-        // Without a name in the source, since the code must not see a binding for it.
+        vm.collect_if_due(host);
+        // Omit the name from the wrapper so the body never sees an inner `anonymous` binding.
+        // `mark_anonymous_source` lets `Function.prototype.toString` insert it on demand instead.
         let source = format!("(function ({params}\n) {{\n{body}\n}})");
-        validate_function_source(vm, &source)?;
-        let result = evaluate_script_source(vm, host, &source)?;
+        let body_open = params
+            .len()
+            .checked_add(14)
+            .and_then(|offset| u32::try_from(offset).ok())
+            .ok_or_else(|| {
+                err(
+                    ErrorKind::SyntaxError,
+                    "Source exceeds maximum parser input size",
+                )
+            })?;
+        let program =
+            crate::parser::parse_dynamic_function(&source, &mut vm.atoms, vm.proposals, body_open)?;
+        let result = evaluate_parsed_script(vm, host, &program, &source)?;
         vm.root_temp(result);
         let length = target_length(vm, host, result)? as u32;
-        let display_source = format!("function anonymous({params}\n) {{\n{body}\n}}");
-        set_function_source(vm, host, result, &display_source);
+        mark_anonymous_source(vm, host, result);
         set_function_meta(vm, result, "anonymous", length);
         Ok(result)
     })
@@ -556,6 +548,13 @@ fn meta_for_bound(
     Ok([length, name])
 }
 
+fn format_closure_source(text: &str, anonymous: bool) -> String {
+    if anonymous && let Some(rest) = text.strip_prefix("function ") {
+        return format!("function anonymous{rest}");
+    }
+    text.to_owned()
+}
+
 fn function_to_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -581,6 +580,8 @@ fn function_to_string(
     }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Closure {
+        let anonymous =
+            own_entry(vm, id, source_atom).is_some_and(|entry| entry.value == Value::TRUE);
         let text = vm
             .heap
             .closures
@@ -588,7 +589,7 @@ fn function_to_string(
             .and_then(|data| data.chunk)
             .and_then(|chunk| vm.chunks.get(chunk))
             .and_then(|entry| entry.source_text())
-            .map(str::to_owned);
+            .map(|text| format_closure_source(text, anonymous));
         if let Some(text) = text {
             return Ok(sval(vm, &text));
         }

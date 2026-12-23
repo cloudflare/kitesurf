@@ -467,3 +467,101 @@ fn binding_a_new_function_creates_only_the_bound_one() {
     assert_eq!(objects("make().bind(null); 0") - base, 1);
     assert_eq!(objects("make().bind(null, 1); 0") - base, 1);
 }
+
+#[test]
+fn function_constructor_rejects_param_and_body_boundary_tricks() {
+    for source in [
+        r#"new Function("a = /*", "*/ 1")"#,
+        r#"new Function("a = /*", "*/ 1) { return a;")"#,
+        r#"new Function("/*", "*/ ) {")"#,
+        r#"new Function("a) { /*", "*/")"#,
+        r#"new Function("a) /*", "*/ { return a;")"#,
+        r#"new Function("a) {", "}")"#,
+        r#"new Function("a) {", "return 1; } function f(")"#,
+        r#"new Function("a = 1) { return 1; }) //", "")"#,
+        r#"new Function("a) //", "")"#,
+        r#"new Function("a = `", "`) { return a;")"#,
+        r#"new Function("a = '\\\\", "') { return a;")"#,
+        r#"new Function("a = function(", "}) { return a;")"#,
+        r#"new Function("a", "return 1 }) (function () {")"#,
+        r#"new Function("a", "return 1 }), (function () {")"#,
+        r#"new Function("a", "return 1 } //")"#,
+        r#"new Function("a", "return 1 } /*")"#,
+        r#"new Function("a = 1", "'use strict';")"#,
+        r#"new Function("a, a", "'use strict';")"#,
+        r#"new Function("a", "let a;")"#,
+        r#"new Function("({ a = 1 })")"#,
+        r#"new Function("return super.x")"#,
+    ] {
+        expect_syntax_error(source);
+    }
+}
+
+#[test]
+fn function_constructor_accepts_comments_defaults_and_utf8_params() {
+    assert_eq!(eval(r#"new Function("a // c", "return a // c")(7)"#), "7");
+    assert_eq!(eval(r#"new Function("a = 1 /*", "*/", "return a")()"#), "1");
+    assert_eq!(
+        eval(r#"new Function("a = () => { return 1; }", "return a()")()"#),
+        "1"
+    );
+    assert_eq!(eval(r#"new Function("é = 2", "return é")()"#), "2");
+    assert_eq!(eval(r#"new Function("a,", "return a")(3)"#), "3");
+    assert_eq!(
+        eval(r#"new Function("return typeof anonymous")()"#),
+        "undefined"
+    );
+    assert_eq!(
+        eval(
+            r#"var log = []; try { new Function({ toString() { log.push('p'); return 'a)'; } }, { toString() { log.push('b'); throw new TypeError('stop'); } }); } catch (e) { log.push(e.name); } log.join()"#
+        ),
+        "p,b,TypeError"
+    );
+}
+
+#[test]
+fn function_constructor_to_string_without_duplicate_source() {
+    assert_eq!(
+        eval("new Function().toString()"),
+        "function anonymous(\n) {\n\n}"
+    );
+    assert_eq!(
+        eval(r#"var f = new Function("a", "return a"); delete f.name; f.toString()"#),
+        "function anonymous(a\n) {\nreturn a\n}"
+    );
+    assert_eq!(
+        eval(r#"new Function("return function () { return 1 }")().toString()"#),
+        "function () { return 1 }"
+    );
+    assert_eq!(
+        eval(
+            r#"var p = new Function("return 1"); function c() { return 2 } Object.setPrototypeOf(c, p); c.toString()"#
+        ),
+        "function c() { return 2 }"
+    );
+    assert_eq!(
+        eval(r#"new Proxy(new Function("return 1"), {}).toString()"#),
+        "function () { [native code] }"
+    );
+    let pad = "/* pad */ ".repeat(600);
+    let body = format!("{pad} return 41");
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation(512);
+    let script = format!("var f = new Function('a', {body:?}); 0");
+    engine.eval_script(&script).expect("new Function");
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert!(created > 0, "created {created}");
+    assert_eq!(compiled, 0, "compiled before the first call");
+    let expected = format!("function anonymous(a\n) {{\n{body}\n}}");
+    assert_eq!(
+        engine.eval_script("f.toString()").expect("toString"),
+        expected
+    );
+    assert_eq!(engine.eval_script("f(1)").expect("call"), "41");
+    let (_, compiled_after, _) = engine.realm().vm.lazy_run_stats();
+    assert!(compiled_after > 0, "compiled after the first call");
+    assert_eq!(
+        engine.eval_script("f.toString()").expect("toString"),
+        expected
+    );
+}
