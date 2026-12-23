@@ -40,6 +40,7 @@ pub(super) use direct_eval::{
     GlobalLookup, clear_global_identifier, is_global_object, sync_global_write,
 };
 pub(crate) use direct_eval::{indirect_eval, sync_global_definition};
+pub(crate) use global_declarations::define_on_window;
 
 #[derive(Clone, Copy)]
 struct ExtArgs {

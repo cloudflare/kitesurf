@@ -39,6 +39,46 @@ test("an inserted script's var shadows a same-named element id", async ({ page }
   expect(JSON.parse(await page.title())).toEqual({ ok: 1, element: false, dom: true });
 }, 60_000);
 
+test("Object.defineProperty on the Wind global is visible through window", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><title>t</title><script>
+    var s = document.createElement("script");
+    s.textContent = 'Object.defineProperty(globalThis, "windDefinedData", { value: 41, writable: true, enumerable: true, configurable: true }); Object.defineProperty(globalThis, "windDefinedAccessor", { get: function () { return 7; }, set: function (v) { window.windSetterValue = v; }, enumerable: true, configurable: true }); window.windReads = [globalThis.windDefinedData, window.windDefinedData, globalThis.windDefinedAccessor, window.windDefinedAccessor]; var plain = {}; Object.defineProperty(plain, "own", { value: 3 }); window.windPlainOwn = plain.own;';
+    document.head.appendChild(s);
+    window.windDefinedAccessor = 9;
+    window.windDefinedData = 42;
+    document.title = JSON.stringify({
+      windReads: window.windReads,
+      data: window.windDefinedData,
+      accessor: window.windDefinedAccessor,
+      setter: window.windSetterValue,
+      bareData: (0, eval)("windDefinedData"),
+      v8GlobalData: globalThis.windDefinedData,
+      v8GlobalAccessor: globalThis.windDefinedAccessor,
+      plainOwn: window.windPlainOwn,
+      names: Object.getOwnPropertyNames(window).includes("windDefinedData") && Object.getOwnPropertyNames(window).includes("windDefinedAccessor"),
+      dataDescriptor: Object.getOwnPropertyDescriptor(window, "windDefinedData"),
+      accessorDescriptor: (function () { var d = Object.getOwnPropertyDescriptor(window, "windDefinedAccessor"); return [typeof d.get, typeof d.set, d.enumerable, d.configurable].join(","); })()
+    });
+  </script>`,
+  );
+  await page.waitForFunction(() => document.title.startsWith("{"), { timeout: 20_000 });
+  expect(JSON.parse(await page.title())).toEqual({
+    windReads: [41, 41, 7, 7],
+    data: 42,
+    accessor: 7,
+    setter: 9,
+    bareData: 42,
+    v8GlobalData: 42,
+    v8GlobalAccessor: 7,
+    plainOwn: 3,
+    names: true,
+    dataDescriptor: { value: 42, writable: true, enumerable: true, configurable: true },
+    accessorDescriptor: "function,function,true,true",
+  });
+}, 60_000);
+
 test("an inserted top-level var replaces a readonly window attribute", async ({ page }) => {
   await setContent(
     page,

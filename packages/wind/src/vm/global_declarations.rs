@@ -122,6 +122,12 @@ pub(super) fn define_function(
     Ok(())
 }
 
+fn stays_on_wind_global(vm: &Vm, atom: Atom) -> bool {
+    vm.atoms.resolve(atom).is_some_and(|name| {
+        matches!(name, "window" | "self") || crate::module::namespace::is_module_slot(name)
+    })
+}
+
 /// Declares a `var` or a function on the page's window, where plain writes of the name go too, and
 /// tells whether it did. A name that Wind's own global has stays there.
 pub(super) fn declare_on_window(
@@ -134,9 +140,7 @@ pub(super) fn declare_on_window(
         .filter(|&global| property::is_window_backed(vm, global, atom))
         .and_then(|global| vm.heap.header(global).proto);
     // `var self = this` must not replace the objects that the page runtime reaches by these names.
-    let own = vm.atoms.resolve(atom).is_some_and(|name| {
-        matches!(name, "window" | "self") || crate::module::namespace::is_module_slot(name)
-    });
+    let own = stays_on_wind_global(vm, atom);
     let Some(window) = on_window.filter(|_| !own).map(Value::from_object) else {
         return Ok(false);
     };
@@ -162,6 +166,32 @@ pub(super) fn declare_on_window(
     }
     clear_global_identifier(vm, atom);
     Ok(true)
+}
+
+/// Defines an own property on the page's window for a definition on the Wind global.
+/// Returns `None` when the property stays on the Wind global.
+pub(crate) fn define_on_window(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    atom: Atom,
+    desc: &PropDesc,
+) -> Result<Option<bool>, JsError> {
+    if vm.global_object != Some(id)
+        || !property::is_window_backed(vm, id, atom)
+        || stays_on_wind_global(vm, atom)
+    {
+        return Ok(None);
+    }
+    let Some(window) = vm.heap.header(id).proto.map(Value::from_object) else {
+        return Ok(None);
+    };
+    let key = property::atom_key_value(vm, atom);
+    let defined = crate::vm::define_own_property(vm, host, window, key, desc)?;
+    if defined {
+        super::direct_eval::sync_global_definition(vm, id, atom);
+    }
+    Ok(Some(defined))
 }
 
 fn own_descriptor(
