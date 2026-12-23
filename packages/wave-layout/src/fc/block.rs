@@ -33,10 +33,10 @@ pub use inner::{layout_block, measure_block};
 pub(crate) use inner::style_uses_room;
 
 pub(crate) use inner::{
-    align_content_shift, beside_floats_of, bound_content, cell_block_sizing, establishes_bfc,
-    explicit_block_size, finalize_intrinsic, fits_content, inline_basis, intrinsic_block_basis,
-    is_oof, logical_block_extent, logical_inline_extent, resolve_edges, IntrinsicAccum,
-    clear_flags, logical_place, measure_orthogonal_block, ratio_block_from_inline,
+    align_content_shift, align_inline_margins, beside_floats_of, bound_content, cell_block_sizing,
+    establishes_bfc, explicit_block_size, finalize_intrinsic, fits_content, inline_basis,
+    intrinsic_block_basis, is_oof, logical_block_extent, logical_inline_extent, resolve_edges,
+    IntrinsicAccum, clear_flags, logical_place, measure_orthogonal_block, ratio_block_from_inline,
     ratio_border_box, ratio_inline_from_block, relative_offset, reproject_space,
     root_effective_mode_dir, solve_auto_margins,
 };
@@ -2387,7 +2387,7 @@ mod inner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn align_inline_margins(
+    pub(crate) fn align_inline_margins(
         basis: f32,
         content: f32,
         pb_inline: f32,

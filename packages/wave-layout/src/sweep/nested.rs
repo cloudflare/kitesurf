@@ -1137,6 +1137,16 @@ impl<'a> Sweep<'a, '_> {
         let parent_style = &self.styles.get(parent_style).style;
         let parent_dir = parent_style.direction;
         let align = parent_style.rare.as_ref().and_then(|rare| rare.block_align);
+        let edges = crate::fc::block::resolve_edges(
+            own,
+            parent_width,
+            WritingMode::HorizontalTb,
+            parent_dir,
+        );
+        let (start, end) = (
+            edges.logical.margin.inline_start,
+            edges.logical.margin.inline_end,
+        );
         let used = resolve_in(
             own,
             parent_width,
@@ -1172,7 +1182,6 @@ impl<'a> Sweep<'a, '_> {
         if blocked {
             return None;
         }
-        let x = edge_left + used.margin_left + used.shift.0;
         let result = self.container(id, parent_record, used, &space);
         if self.work.depth == 0 {
             self.records.stats.finish();
@@ -1182,11 +1191,24 @@ impl<'a> Sweep<'a, '_> {
         }
         let record = result.ok()?;
         let root = self.records.blocks.get_mut(record)?;
-        let delta = match parent_dir {
-            Direction::Ltr => 0.0,
-            Direction::Rtl => used.width + used.edges_x - root.width,
+        let content = (root.width - used.edges_x).max(0.0);
+        let justify = align.unwrap_or(crate::style_extract::AlignValue::Auto);
+        let (ms, me) = crate::fc::block::align_inline_margins(
+            parent_width,
+            content,
+            used.edges_x,
+            start,
+            end,
+            justify,
+            false,
+            WritingMode::HorizontalTb,
+            parent_dir,
+        );
+        let margin_left = match parent_dir {
+            Direction::Ltr => ms,
+            Direction::Rtl => me,
         };
-        root.x = x + delta;
+        root.x = edge_left + margin_left + used.shift.0;
         let island = Island {
             rect: root.rect(),
             margin_top: used.margin_top,
