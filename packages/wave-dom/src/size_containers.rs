@@ -45,12 +45,14 @@ thread_local! {
     static IS_STYLING: Cell<bool> = const { Cell::new(false) };
     static ASKED_FOR_SIZE: Cell<bool> = const { Cell::new(false) };
     static ASKED_ELSEWHERE: Cell<bool> = const { Cell::new(false) };
+    static HAS_DEPENDENTS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Forget what a traversal that panicked left behind.
 pub(crate) fn begin_traversal() {
     TRAVERSAL.with(|state| *state.borrow_mut() = Traversal::default());
     IS_STYLING.set(false);
+    HAS_DEPENDENTS.set(false);
 }
 
 pub(crate) fn note_size_lookup() {
@@ -75,6 +77,12 @@ pub(crate) fn end_element(
     let Some(new) = new else {
         return;
     };
+    if !ASKED_FOR_SIZE.get()
+        && !HAS_DEPENDENTS.get()
+        && old.is_some_and(|old| std::ptr::eq(old.get_box(), new.get_box()))
+    {
+        return;
+    }
     let kind = *new.get_box().get_container_type();
     let is_container = kind.is_size_container_type();
     let address = std::ptr::from_ref::<ComputedValues>(new) as usize;
@@ -83,6 +91,7 @@ pub(crate) fn end_element(
         if ASKED_FOR_SIZE.get() {
             state.dependent_styles.insert(address);
             state.dependents.push(node);
+            HAS_DEPENDENTS.set(true);
         } else if state.dependent_styles.contains(&address) {
             state.dependents.push(node);
         }

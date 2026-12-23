@@ -956,6 +956,7 @@ impl WaveDoc {
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    #[allow(clippy::drop_non_drop)]
     fn resolve_style_and_svgs(&mut self, now: f64, update: SvgUpdate) -> bool {
         self.last_resolve_now = now;
         self.dom.settle_child_lists();
@@ -1013,48 +1014,69 @@ impl WaveDoc {
         let mut has_new_highlight = false;
         // Only the changed element itself is dirty. Those that match, follow or inherit from it
         // get new styles as well, and the oldest style of each is the one on screen.
-        let mut compared = FxHashSet::default();
+        let mut compared = FxHashSet::with_capacity_and_hasher(restyled.len(), Default::default());
         for (id, old_all) in &restyled {
             let id = *id;
             if !compared.insert(id) {
                 continue;
             }
+            let Some(el) = self.dom.element(id) else {
+                continue;
+            };
             // What an inline SVG holds has no boxes, and only shows in the snapshot of its root.
             // `svgs` has those that changed.
-            let svg = inline_svg_root(&self.dom, id);
-            if svg.is_some_and(|root| root != id) {
+            if el.ns.is_svg() && inline_svg_root(&self.dom, id).is_some_and(|root| root != id) {
                 continue;
             }
-            let Some(new_all) = element_styles(&self.dom, id) else {
-                continue;
-            };
+            let may_have_part = el.ns.is_html()
+                && (el.local_name == local_name!("select")
+                    || el.local_name == local_name!("input"));
+            let unstored_part = may_have_part && self.dom.has_unstored_part(id);
+            let data = el.stylo_data.borrow();
+            let new_all = &data.styles;
             let Some(new) = new_all.get_primary() else {
+                drop(data);
                 continue;
             };
-            has_new_highlight |= shows_selection && highlight_changed(old_all, &new_all);
-            let filter_reach = filter_reach(&new_all);
-            if filter_reach > 0.0 {
-                self.filter_reaches.insert(id, filter_reach);
-            } else if !self.filter_reaches.is_empty() {
-                self.filter_reaches.remove(&id);
+            let no_pseudos = old_all.pseudos.is_empty() && new_all.pseudos.is_empty();
+            let old_primary = old_all.get_primary();
+            if shows_selection && !no_pseudos {
+                has_new_highlight |= highlight_changed(old_all, new_all);
             }
-            let Some(old) = old_all.get_primary() else {
+            let effects_changed = !no_pseudos
+                || old_primary
+                    .is_none_or(|old| !std::ptr::eq(old.get_effects(), new.get_effects()));
+            if effects_changed {
+                let reach = filter_reach(new_all);
+                if reach > 0.0 {
+                    self.filter_reaches.insert(id, reach);
+                } else if !self.filter_reaches.is_empty() {
+                    self.filter_reaches.remove(&id);
+                }
+            }
+            let Some(old) = old_primary else {
+                drop(data);
                 has_untracked_mutation = true;
                 continue;
             };
-            let pseudo = BOX_PSEUDOS
-                .iter()
-                .chain([&PseudoElement::FirstLine])
-                .map(|pseudo| {
-                    let old = old_all.pseudos.get(pseudo).map(|style| &**style);
-                    let restyled = new_all.pseudos.get(pseudo).map(|style| &**style);
-                    pseudo_change(new, old, restyled)
-                })
-                .max()
-                .unwrap_or(PseudoChange::None);
+            let pseudo = if no_pseudos {
+                PseudoChange::None
+            } else {
+                BOX_PSEUDOS
+                    .iter()
+                    .chain([&PseudoElement::FirstLine])
+                    .map(|pseudo| {
+                        let old = old_all.pseudos.get(pseudo).map(|style| &**style);
+                        let restyled = new_all.pseudos.get(pseudo).map(|style| &**style);
+                        pseudo_change(new, old, restyled)
+                    })
+                    .max()
+                    .unwrap_or(PseudoChange::None)
+            };
             // The button in a file input and the icon of a select have no stored style that could
             // tell what changed, and the size of the control follows from them.
-            if pseudo == PseudoChange::Layout || self.dom.has_unstored_part(id) {
+            if pseudo == PseudoChange::Layout || unstored_part {
+                drop(data);
                 changed_nodes.push(id);
                 self.dom.mark_layout_dirty(id);
                 layout_style_changed = true;
@@ -1066,7 +1088,9 @@ impl WaveDoc {
                 ink_nodes.push(id);
             }
             paints_outside_boxes |= pseudo == PseudoChange::Far;
-            moves |= old.get_svg().clip_path != new.get_svg().clip_path;
+            if !std::ptr::eq(old.get_svg(), new.get_svg()) {
+                moves |= old.get_svg().clip_path != new.get_svg().clip_path;
+            }
             let RestyledLook {
                 change,
                 mut effect,
@@ -1075,6 +1099,7 @@ impl WaveDoc {
             if self.layout.is_resized_by_paint(id, old, new) {
                 effect = RestyleEffect::Layout;
             }
+            drop(data);
             match effect {
                 RestyleEffect::None => {}
                 RestyleEffect::Opacity => self.restyled.faded.push(id),
@@ -2280,10 +2305,16 @@ impl WaveDoc {
         if update == SvgUpdate::None {
             // This flush clears the marks of `style_dirty`, while those of `mutated` stay until
             // the next layout.
-            let restyled = restyled.iter().map(|&(node, _)| node);
-            let changed = restyled.chain(style_dirty.iter().copied());
+            for &(node, _) in restyled {
+                if self.dom.element(node).is_some_and(|el| el.ns.is_svg())
+                    && inline_svg_root(&self.dom, node).is_some()
+                {
+                    self.svg_changes.insert(node);
+                }
+            }
             let in_svg = |node: &NodeId| inline_svg_root(&self.dom, *node).is_some();
-            self.svg_changes.extend(changed.filter(in_svg));
+            self.svg_changes
+                .extend(style_dirty.iter().copied().filter(in_svg));
             return SvgChanges::default();
         }
         let noted = std::mem::take(&mut self.svg_changes).into_iter();
@@ -3043,19 +3074,40 @@ impl WaveDoc {
 
     /// Request the images that new styles name. Returns whether a list marker gained its image:
     /// that changes boxes, so it has to happen here, between the cascade and layout.
+    #[allow(clippy::drop_non_drop)]
     fn discover_css_images(&mut self, restyled: &[(NodeId, ElementStyles)]) -> bool {
         let mut urls = Vec::new();
-        for &(id, _) in restyled {
-            let Some(styles) = element_styles(&self.dom, id) else {
+        for (id, old_all) in restyled {
+            let Some(el) = self.dom.element(*id) else {
                 continue;
             };
-            collect_css_image_urls(&styles, &mut urls);
+            let data = el.stylo_data.borrow();
+            let styles = &data.styles;
+            let no_pseudos = old_all.pseudos.is_empty() && styles.pseudos.is_empty();
+            let same_images = no_pseudos
+                && old_all
+                    .get_primary()
+                    .zip(styles.get_primary())
+                    .is_some_and(|(old, new)| {
+                        std::ptr::eq(old.get_background(), new.get_background())
+                            && std::ptr::eq(old.get_border(), new.get_border())
+                            && std::ptr::eq(old.get_svg(), new.get_svg())
+                            && std::ptr::eq(old.get_list(), new.get_list())
+                            && (std::ptr::eq(old.get_box(), new.get_box())
+                                || !new.get_box().display.is_list_item())
+                    });
+            if same_images {
+                drop(data);
+                continue;
+            }
+            collect_css_image_urls(styles, &mut urls);
             let marker = styles
                 .get_primary()
                 .and_then(|primary| marker_image_url(primary));
             if let Some(url) = marker.filter(|&url| !self.marker_image_urls.contains(url)) {
                 self.marker_image_urls.insert(url.to_string());
             }
+            drop(data);
         }
         for url in urls {
             self.request_image_url(&url);
