@@ -566,6 +566,11 @@ impl DomHandle {
         };
         let layout_matches = !self.layout_dirty.get()
             && iframe_layout_matches_bitmap(&doc, internal_id, width, height);
+        // The bitmap replaces a loaded subdocument. Unload it first, or layout keeps its node id
+        // after the iframe is gone.
+        if doc.subdoc(internal_id).is_some() {
+            doc.remove_sub_document(internal_id);
+        }
         let rc = doc.kitesurf_set_iframe_image(internal_id, width, height, Arc::new(rgba.to_vec()));
         drop(doc);
         if rc == 1 {
