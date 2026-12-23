@@ -9,6 +9,7 @@ import type * as Idl from "../idl/types.generated.js";
 import { HTML_NS } from "../constants.js";
 import { ksGlobalByKey } from "../state.js";
 import { parseUrlForNode } from "../text-encoding.js";
+import { resolveSpacingPx } from "../canvas2d.js";
 import { nodeScrollInfoSafe } from "../layout/scroll.js";
 import {
   defineReflectedBoolean,
@@ -420,12 +421,9 @@ function splitSizesEntry(entry: string): { condition: string | null; value: stri
 
 const SIZES_LENGTH = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+))(px|vw|em|rem)$/i;
 
-// The sizes attribute only matches px, vw, em and rem; the reference font is 16px.
 function lengthToPx(text: string, unit: string): number {
-  const value = Number(text);
-  if (!Number.isFinite(value)) return 0;
-  if (unit === "vw") return (value * viewportWidth()) / 100;
-  return unit === "px" ? value : value * 16;
+  if (unit === "vw") return (Number(text) * viewportWidth()) / 100;
+  return resolveSpacingPx(`${text}${unit}`, 16, 16);
 }
 
 function parseSizesLength(text: string, depth = 0): number | null {

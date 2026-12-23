@@ -247,7 +247,16 @@ import {
   CanvasPatternShim,
   CanvasRenderingContext2DImpl,
   Path2D,
+  TextMetricsImpl,
+  ImageDataImpl,
+  finalizeCanvasInterfaces,
 } from "./canvas2d.js";
+import {
+  OffscreenCanvas,
+  OffscreenCanvasRenderingContext2D,
+  ImageBitmapRenderingContext,
+  finalizeOffscreenCanvasInterfaces,
+} from "./offscreen-canvas.js";
 import {
   cache,
   liveWrapper,
@@ -827,6 +836,8 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     }),
   );
   finalizeGeometryInterfaces();
+  finalizeCanvasInterfaces();
+  finalizeOffscreenCanvasInterfaces();
   finalizeElementInternalsInterfaces();
   const touchDataTransferCompat = createDragClipboardCompat(KsDragEvent);
 
@@ -940,6 +951,11 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     CanvasRenderingContext2D: CanvasRenderingContext2DImpl,
     CanvasGradient: CanvasGradientShim,
     CanvasPattern: CanvasPatternShim,
+    TextMetrics: TextMetricsImpl,
+    ImageData: ImageDataImpl,
+    OffscreenCanvas,
+    OffscreenCanvasRenderingContext2D,
+    ImageBitmapRenderingContext,
     DOMPointReadOnly,
     DOMPoint,
     DOMQuad,
