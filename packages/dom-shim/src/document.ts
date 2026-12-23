@@ -1477,12 +1477,17 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     this._writtenCompatMode = "CSS1Compat";
     if (this._doctype) syntheticParent.delete(this._doctype);
     this._doctype = undefined;
+    let removedDoctype = false;
     try {
       for (const cid of dom.childIds(this._id)) {
         const n = nodeFor(cid);
-        if (n?.nodeType === DOCTYPE_NODE) dom.removeNode(cid);
+        if (n?.nodeType === DOCTYPE_NODE) {
+          dom.removeNode(cid);
+          removedDoctype = true;
+        }
       }
     } catch {}
+    if (removedDoctype) bumpMutationSeq(undefined, true);
     this._writeAnchors.clear();
     return this;
   }
