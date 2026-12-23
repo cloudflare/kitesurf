@@ -165,6 +165,7 @@ import {
   runExpression,
 } from "./eval-helpers.ts";
 import { installFetchShim, pageOriginFromUrl } from "./fetch-shim.ts";
+import { decodeJavascriptUrl, evalJavascriptUrlSource } from "./javascript-url.ts";
 import { drainEvalResult, type EvalResultBody } from "./eval-results.ts";
 import {
   drainCdpMutations,
@@ -514,6 +515,21 @@ function queuePageTask(callback: () => void): void {
       callback();
     } catch {}
   }
+}
+
+function scheduleJavascriptUrl(url: string): void {
+  const source = decodeJavascriptUrl(url);
+  if (source === null) return;
+  nativeSetTimeout(() => {
+    if (!inlineHandlersRun()) return;
+    try {
+      evalJavascriptUrlSource(source);
+    } catch (err) {
+      try {
+        pushException(err, { scriptId: "", url, text: "Uncaught" });
+      } catch {}
+    }
+  }, 0);
 }
 
 function scrollToFragment(url: string): void {
@@ -4442,6 +4458,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         getDocumentUrl: () => state.documentUrl || state.pageUrl,
         setCurrentUrl: (newUrl, kind) => {
           if (typeof newUrl !== "string" || newUrl.length === 0) return;
+          if (kind === "navigate" && newUrl.startsWith("javascript:")) {
+            scheduleJavascriptUrl(newUrl);
+            return;
+          }
           const previous = state.pageUrl;
           if (startupCdpDebug) {
             try {
