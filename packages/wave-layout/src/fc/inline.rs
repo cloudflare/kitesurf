@@ -2320,6 +2320,7 @@ fn resolve_dom_style(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, nid: NodeId
         if let Some(id) = boxes.style_id_for_computed(key) {
             if boxes.style_by_id(id) == &style {
                 prepared.remember_computed_style(key, id);
+                s.dom_styles_by_computed.insert(key, id);
                 return Some(id);
             }
         }

@@ -986,14 +986,36 @@ impl Store {
     }
 }
 
+/// One remembered style id by the address of its computed style.
+#[derive(Clone, Copy, Default)]
+struct ComputedStyleSlot {
+    address: usize,
+    id: StyleId,
+}
+
+const STYLE_SLOTS: usize = 64;
+
 /// The prepared contents of a box tree. Style ids in them hold for as long as it does.
-#[derive(Default)]
 pub(crate) struct PreparedInlines {
     kept: Store,
     recent: Store,
-    /// Style ids in the box tree by the address of the computed style. Only a layout pass has it:
-    /// a restyle after the pass can free a style and give its address to another one.
-    computed_styles: Option<FxHashMap<usize, StyleId>>,
+    /// Style ids by the address of the computed style, cleared at every pass boundary because a
+    /// restyle can free a style and give its address to another one.
+    computed_styles: [ComputedStyleSlot; STYLE_SLOTS],
+}
+
+impl Default for PreparedInlines {
+    fn default() -> Self {
+        Self {
+            kept: Store::default(),
+            recent: Store::default(),
+            computed_styles: [ComputedStyleSlot::default(); STYLE_SLOTS],
+        }
+    }
+}
+
+fn style_slot(key: usize) -> usize {
+    (key.wrapping_mul(0x9E37_79B9) >> 2) & (STYLE_SLOTS - 1)
 }
 
 impl std::fmt::Debug for PreparedInlines {
@@ -1006,17 +1028,16 @@ impl std::fmt::Debug for PreparedInlines {
 
 impl PreparedInlines {
     pub(crate) fn begin_pass(&mut self) {
-        self.computed_styles = Some(FxHashMap::default());
+        self.computed_styles = [ComputedStyleSlot::default(); STYLE_SLOTS];
     }
 
     pub(crate) fn computed_style(&self, key: usize) -> Option<StyleId> {
-        self.computed_styles.as_ref()?.get(&key).copied()
+        let slot = self.computed_styles[style_slot(key)];
+        (slot.address == key).then_some(slot.id)
     }
 
     pub(crate) fn remember_computed_style(&mut self, key: usize, id: StyleId) {
-        if let Some(styles) = &mut self.computed_styles {
-            styles.insert(key, id);
-        }
+        self.computed_styles[style_slot(key)] = ComputedStyleSlot { address: key, id };
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1040,7 +1061,7 @@ impl PreparedInlines {
     }
 
     pub(crate) fn end_pass(&mut self) {
-        self.computed_styles = None;
+        self.computed_styles = [ComputedStyleSlot::default(); STYLE_SLOTS];
         self.recent = Store::default();
         debug_assert_eq!(self.kept.bytes, self.kept.held_bytes());
     }
