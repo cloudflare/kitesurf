@@ -23,6 +23,9 @@ const PLAIN_ORDINARY: u64 = (ObjectKind::Ordinary as u64) << 16;
 const PLAIN_ARRAY_MASK: u64 =
     (0xFF << 16) | (0xFF << 24) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
 const PLAIN_ARRAY: u64 = (ObjectKind::Array as u64) << 16;
+const PLAIN_PROMISE_MASK: u64 =
+    (0xFF << 16) | (0xFF << 24) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
+const PLAIN_PROMISE: u64 = (ObjectKind::Promise as u64) << 16;
 
 /// What a collection still has to look at, and the weak collections it came across. Those are
 /// dealt with at the end, when it is known what has died.
@@ -43,6 +46,7 @@ pub(crate) struct Work {
     pub(super) visited: usize,
     last_proto: u32,
     last_array_proto: u32,
+    last_promise_proto: u32,
     values: Vec<Value>,
     upvalues: Vec<UpvalId>,
 }
@@ -198,7 +202,7 @@ fn mark_object(heap: &mut Heap, work: &mut Work, id: ObjectId, value: Value) {
     let Some([first, second]) = heap.cells.get_mut(index..index + 2) else {
         return;
     };
-    let (word0, word1, word3) = (first[0], first[1], second[1]);
+    let (word0, word1, word2, word3) = (first[0], first[1], second[0], second[1]);
     if ((word3 >> 16) & 0xFF) as u8 == ObjectKind::Free.as_u8() || !heap.marks.insert(raw) {
         return;
     }
@@ -213,6 +217,10 @@ fn mark_object(heap: &mut Heap, work: &mut Work, id: ObjectId, value: Value) {
     }
     if (word1 >> 32) == 0 && (word3 & PLAIN_ARRAY_MASK) == PLAIN_ARRAY {
         scan_array(heap, work, word0, word1 as u32);
+        return;
+    }
+    if word1 == 0 && (word3 & PLAIN_PROMISE_MASK) == PLAIN_PROMISE {
+        scan_promise(heap, work, word0, word2 as u32);
         return;
     }
     let header = heap.read_header_raw(raw);
@@ -272,6 +280,20 @@ fn scan_array(heap: &mut Heap, work: &mut Work, word0: u64, elements: u32) {
             }
         }
         _ => {}
+    }
+}
+
+#[inline(always)]
+fn scan_promise(heap: &mut Heap, work: &mut Work, word0: u64, payload: u32) {
+    work.visited += 1;
+    mark_proto(
+        &heap.marks,
+        &mut work.values,
+        &mut work.last_promise_proto,
+        (word0 >> 32) as u32,
+    );
+    if let Some(promise) = heap.promises.settle(payload) {
+        promise.trace(work);
     }
 }
 

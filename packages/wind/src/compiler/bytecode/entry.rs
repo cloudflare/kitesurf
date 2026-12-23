@@ -46,6 +46,7 @@ impl Entry {
     /// The function reads `new.target`, calls `super()`, or runs direct `eval`.
     /// Callers with a different `new.target` then have to keep it in a cold frame.
     pub(crate) const NEEDS_NEW_TARGET: u64 = 1 << 42;
+    pub(crate) const ASYNC_SYNC: u64 = 1 << 43;
 
     /// Returns `None` for code that could run past its end. The interpreter loop relies on the
     /// last instruction, as comparing the position with the length each time would cost more.
@@ -71,6 +72,10 @@ impl Entry {
         } else {
             Self::CONSTRUCTS
         };
+        let async_sync = flags.has(ChunkFlags::ASYNC)
+            && !flags.has(ChunkFlags::GENERATOR | ChunkFlags::BOUND)
+            && body.lazy_id().is_none()
+            && !has_await(body);
         let mut word = u64::from(body.max_regs) | (u64::from(body.param_count) << 16) | Self::RUNS;
         for (applies, bit) in [
             (!flags.has(UNUSUAL), Self::CALLS),
@@ -85,6 +90,7 @@ impl Entry {
             (flags.has(ChunkFlags::BOUND), Self::BINDS),
             (derived, Self::CONSTRUCTS_DERIVED),
             (needs_new_target, Self::NEEDS_NEW_TARGET),
+            (async_sync, Self::ASYNC_SYNC),
         ] {
             word |= if applies { bit } else { 0 };
         }
@@ -95,6 +101,11 @@ impl Entry {
     #[inline(always)]
     pub(crate) const fn has(self, flags: u64) -> bool {
         self.0 & flags != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn raw(self) -> u64 {
+        self.0
     }
 
     #[inline(always)]
@@ -124,6 +135,18 @@ fn is_default_derived_body(body: &ChunkBody) -> bool {
         && body.upvalues.is_empty()
         && body.handlers.is_empty()
         && body.child_chunks.is_empty()
+}
+
+fn has_await(body: &ChunkBody) -> bool {
+    let mut pc = 0;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        if decode_op(word) == Opcode::Ext && decode_a(word) == ExtOp::Await as u8 {
+            return true;
+        }
+        pc += crate::compiler::verify::instruction_words(word);
+    }
+    false
 }
 
 fn reads_new_target(body: &ChunkBody) -> bool {
