@@ -14,6 +14,7 @@ use wave_layout::geometry::PhysicalRect;
 use wave_layout::query;
 use wave_layout::style_extract::{BoxStyle, OverflowMode, PositionKind};
 use wave_layout::sweep::IntrinsicProbe;
+use wave_layout::sweep::LinesProbe;
 use wave_layout::sweep::SweepProbe;
 use wave_layout::sweep::TableProbe;
 use wave_layout::{BoxId, LayoutEngine};
@@ -33,6 +34,17 @@ impl SweepHandle {
 
     pub fn result(&self) -> String {
         self.0.result()
+    }
+}
+
+/// The lines of a page on demand, for the bench.
+#[wasm_bindgen]
+pub struct LinesHandle(LinesProbe);
+
+#[wasm_bindgen]
+impl LinesHandle {
+    pub fn report(&self) -> String {
+        self.0.report().to_owned()
     }
 }
 
@@ -462,6 +474,23 @@ impl DomHandle {
         let mut doc = self.doc.borrow_mut();
         let doc = &mut *doc;
         IntrinsicProbe::new(&mut doc.layout, &doc.dom, &mut doc.text).into_report()
+    }
+
+    /// Compare the lines that `wave_layout::sweep::lines` shapes with the old line items.
+    #[wasm_bindgen(js_name = "debugLines")]
+    pub fn debug_lines(&self) -> LinesHandle {
+        self.ensure_layout();
+        let mut doc = self.doc.borrow_mut();
+        let doc = &mut *doc;
+        LinesHandle(LinesProbe::new(&mut doc.layout, &doc.dom, &mut doc.text))
+    }
+
+    /// Shape the band of one screen again, into the same buffer. Only for timing.
+    #[wasm_bindgen(js_name = "debugLinesRun")]
+    pub fn debug_lines_run(&self, lines: &mut LinesHandle) {
+        let mut doc = self.doc.borrow_mut();
+        let doc = &mut *doc;
+        lines.0.run(&doc.dom, &mut doc.text);
     }
 
     #[wasm_bindgen(js_name = "debugDumpInlineLayouts")]

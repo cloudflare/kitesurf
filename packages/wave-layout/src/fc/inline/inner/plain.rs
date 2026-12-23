@@ -128,6 +128,35 @@ impl<'t> LineFinder<'t> {
         self.boxes.push_style(style)
     }
 
+    /// The lines of one paragraph with their line items and glyphs, for the sweep. `None` when
+    /// the content needs a box that the sweep does not lay out.
+    pub(crate) fn shape_lines(
+        &mut self,
+        doc: &Document,
+        style: &BoxStyle,
+        text_style: StyleId,
+        nodes: &[NodeId],
+        border_inline: f32,
+    ) -> Option<super::lines::ShapedLines> {
+        let out = super::lines::shape(
+            super::lines::Pass {
+                text: &mut *self.text,
+                boxes: &mut self.boxes,
+                fragments: &mut self.fragments,
+                cache: &mut self.cache,
+                scratch: &mut self.scratch,
+            },
+            doc,
+            style,
+            text_style,
+            nodes,
+            border_inline,
+        )?;
+        // Glyphs and items of this paragraph are in the caller's buffer now.
+        self.fragments = FragmentTree::new();
+        Some(out)
+    }
+
     /// Lay out `nodes`, siblings in a horizontal left-to-right block with the style `style`.
     /// Nothing but text and `display: inline` may be in them, and no float beside them.
     pub(crate) fn find(

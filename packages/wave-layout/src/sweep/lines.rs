@@ -1,0 +1,450 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Lines on demand. The sweep keeps no glyphs: paint, hit tests, ranges and carets ask for the
+//! lines of the paragraphs near the screen, which are shaped and placed now into one buffer for a
+//! band and dropped as a whole. Nothing is kept between bands, so nothing can go stale.
+
+use std::fmt::Write as _;
+use std::mem::size_of;
+
+use wave_dom::{Document, NodeId, NodeKind};
+
+use super::record::ParagraphRecord;
+use super::styles::{Role, Styles};
+use super::walk::Records;
+use crate::fc::inline::LineFinder;
+use crate::fragment::{FragmentGlyph, LineItem};
+
+/// Why a paragraph has no lines in the buffer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Refusal {
+    #[default]
+    None,
+    /// No style, no text style, or no nodes to shape.
+    Missing,
+    /// The content has a box of its own, which the sweep leaves to the old engine.
+    Content,
+    /// The number of lines or the height is not the one in the record.
+    Shape,
+}
+
+pub(super) const REFUSAL_NAMES: [(Refusal, &str); 3] = [
+    (Refusal::Missing, "missing"),
+    (Refusal::Content, "content"),
+    (Refusal::Shape, "shape"),
+];
+
+/// One line, in the border box of its block.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LineOut {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) width: f32,
+    pub(super) height: f32,
+    pub(super) baseline: f32,
+    pub(super) ascent: f32,
+    pub(super) descent: f32,
+    pub(super) run_start: u32,
+    pub(super) run_len: u32,
+    pub(super) box_start: u32,
+    pub(super) box_len: u32,
+}
+
+/// One text run: a font and size, a node and byte range, and its glyphs.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RunOut {
+    pub(super) node: Option<NodeId>,
+    pub(super) font_id: u32,
+    pub(super) font_size: f32,
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) width: f32,
+    pub(super) source_start: u32,
+    pub(super) source_end: u32,
+    pub(super) glyph_start: u32,
+    pub(super) glyph_len: u32,
+    pub(super) is_rtl: bool,
+}
+
+/// One glyph, at its offset from the start of the run that holds it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GlyphOut {
+    pub(super) glyph_id: u32,
+    pub(super) cluster: u32,
+    pub(super) advance: f32,
+    pub(super) x_offset: f32,
+    pub(super) y_offset: f32,
+}
+
+/// One piece of an inline element on a line, in the border box of the block.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BoxOut {
+    pub(super) node: Option<NodeId>,
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) width: f32,
+    pub(super) height: f32,
+    pub(super) before: f32,
+    pub(super) cut_start: bool,
+    pub(super) cut_end: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Entry {
+    line_start: u32,
+    line_len: u32,
+    refusal: Refusal,
+}
+
+/// The lines of a band of paragraphs, in one buffer. Dropping it drops all of them.
+#[derive(Debug, Default)]
+pub(super) struct Band {
+    lines: Vec<LineOut>,
+    runs: Vec<RunOut>,
+    glyphs: Vec<GlyphOut>,
+    boxes: Vec<BoxOut>,
+    /// One entry per paragraph from `first` on, in paragraph order.
+    entries: Vec<Entry>,
+    first: u32,
+    counts: [u32; REFUSAL_NAMES.len()],
+}
+
+fn refusal_slot(refusal: Refusal) -> usize {
+    match refusal {
+        Refusal::None => 0,
+        Refusal::Missing => 1,
+        Refusal::Content => 2,
+        Refusal::Shape => 3,
+    }
+}
+
+impl Band {
+    /// Shape and place the lines of the paragraphs `from..to` of `records`. Everything that was in
+    /// the buffer goes first: a band is one screen, not a growing list.
+    pub(super) fn shape(
+        &mut self,
+        doc: &Document,
+        styles: &mut Styles<'_>,
+        finder: &mut LineFinder<'_>,
+        records: &Records,
+        from: u32,
+        to: u32,
+    ) {
+        self.clear();
+        self.first = from;
+        let to = to.min(records.paragraphs.len());
+        for index in from..to {
+            let Some(paragraph) = records.paragraphs.get(index).copied() else {
+                break;
+            };
+            let entry = self.shape_one(doc, styles, finder, records, &paragraph);
+            if entry.refusal != Refusal::None {
+                self.counts[refusal_slot(entry.refusal)] += 1;
+            }
+            self.entries.push(entry);
+        }
+    }
+
+    fn shape_one(
+        &mut self,
+        doc: &Document,
+        styles: &mut Styles<'_>,
+        finder: &mut LineFinder<'_>,
+        records: &Records,
+        paragraph: &ParagraphRecord,
+    ) -> Entry {
+        let refused = |refusal| Entry {
+            refusal,
+            ..Entry::default()
+        };
+        let Some(block) = records.blocks.get(paragraph.block).copied() else {
+            return refused(Refusal::Missing);
+        };
+        let Some(el) = doc.element(block.node) else {
+            return refused(Refusal::Missing);
+        };
+        let Some(style_id) = styles.of(el) else {
+            return refused(Refusal::Missing);
+        };
+        let nodes = paragraph_nodes(doc, styles, block.node, paragraph.first);
+        if nodes.is_empty() {
+            return refused(Refusal::Missing);
+        }
+        let entry = styles.get_mut(style_id);
+        let Some(text_style) = entry.text else {
+            return refused(Refusal::Missing);
+        };
+        let Some(shaped) = finder.shape_lines(doc, &entry.style, text_style, &nodes, block.width)
+        else {
+            return refused(Refusal::Content);
+        };
+        if shaped.lines.len() as u32 != paragraph.lines
+            || (shaped.height + 0.0).to_bits() != (paragraph.height + 0.0).to_bits()
+        {
+            return refused(Refusal::Shape);
+        }
+        let line_start = self.lines.len() as u32;
+        for line in &shaped.lines {
+            let run_start = self.runs.len() as u32;
+            let box_start = self.boxes.len() as u32;
+            for item in
+                &shaped.items[line.item_start as usize..(line.item_start + line.item_len) as usize]
+            {
+                match item {
+                    LineItem::TextRun {
+                        node_id,
+                        font_id,
+                        font_size_px,
+                        glyph_start,
+                        glyph_len,
+                        source_start,
+                        source_end,
+                        x,
+                        y,
+                        width,
+                        is_rtl,
+                        ..
+                    } => self.runs.push(RunOut {
+                        node: *node_id,
+                        font_id: *font_id,
+                        font_size: *font_size_px,
+                        x: *x,
+                        y: *y,
+                        width: *width,
+                        source_start: *source_start,
+                        source_end: *source_end,
+                        glyph_start: *glyph_start,
+                        glyph_len: *glyph_len,
+                        is_rtl: *is_rtl,
+                    }),
+                    LineItem::InlineBoxDecoration {
+                        node_id,
+                        rect,
+                        before,
+                        cut_start,
+                        cut_end,
+                        ..
+                    } => self.boxes.push(BoxOut {
+                        node: *node_id,
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                        before: *before,
+                        cut_start: *cut_start,
+                        cut_end: *cut_end,
+                    }),
+                    LineItem::AtomicBox { .. } => return refused(Refusal::Content),
+                }
+            }
+            let run_end = self.runs.len() as u32;
+            for index in run_start..run_end {
+                let (from, len) = match self.runs.get(index as usize) {
+                    Some(run) => (run.glyph_start as usize, run.glyph_len as usize),
+                    None => continue,
+                };
+                let glyphs: &[FragmentGlyph] = shaped
+                    .glyphs
+                    .get(from..from.saturating_add(len))
+                    .unwrap_or_default();
+                let start = self.glyphs.len() as u32;
+                self.glyphs.extend(glyphs.iter().map(|glyph| GlyphOut {
+                    glyph_id: glyph.glyph_id,
+                    cluster: glyph.cluster,
+                    advance: glyph.advance,
+                    x_offset: glyph.x_offset,
+                    y_offset: glyph.y_offset,
+                }));
+                // A glyph range is the run's place in the buffer from here on.
+                if let Some(run) = self.runs.get_mut(index as usize) {
+                    run.glyph_start = start;
+                }
+            }
+            let box_end = self.boxes.len() as u32;
+            self.lines.push(LineOut {
+                x: line.rect.x,
+                y: line.rect.y,
+                width: line.rect.width,
+                height: line.rect.height,
+                baseline: line.baseline,
+                ascent: line.ascent,
+                descent: line.descent,
+                run_start,
+                run_len: run_end - run_start,
+                box_start,
+                box_len: box_end - box_start,
+            });
+        }
+        Entry {
+            line_start,
+            line_len: shaped.lines.len() as u32,
+            refusal: Refusal::None,
+        }
+    }
+
+    /// Drop every line and keep the memory for the next band.
+    pub(super) fn clear(&mut self) {
+        self.lines.clear();
+        self.runs.clear();
+        self.glyphs.clear();
+        self.boxes.clear();
+        self.entries.clear();
+        self.first = 0;
+        self.counts = [0; REFUSAL_NAMES.len()];
+    }
+
+    /// Why a paragraph has no lines, or `None` when it has them.
+    pub(super) fn refusal(&self, paragraph: u32) -> Option<Refusal> {
+        let entry = paragraph
+            .checked_sub(self.first)
+            .and_then(|index| self.entries.get(index as usize))?;
+        Some(entry.refusal)
+    }
+
+    /// Where the lines of one paragraph start in the buffer.
+    pub(super) fn first_line(&self, paragraph: u32) -> u32 {
+        paragraph
+            .checked_sub(self.first)
+            .and_then(|index| self.entries.get(index as usize))
+            .map_or(0, |entry| entry.line_start)
+    }
+
+    /// Where the runs of one line start in the buffer.
+    pub(super) fn first_run(&self, line: u32) -> u32 {
+        self.lines
+            .get(line as usize)
+            .map_or(0, |line| line.run_start)
+    }
+
+    /// The lines of one paragraph, empty when it is not in this band or was refused.
+    pub(super) fn lines(&self, paragraph: u32) -> &[LineOut] {
+        let Some(entry) = paragraph
+            .checked_sub(self.first)
+            .and_then(|index| self.entries.get(index as usize))
+        else {
+            return &[];
+        };
+        let start = entry.line_start as usize;
+        let end = start.saturating_add(entry.line_len as usize);
+        self.lines.get(start..end).unwrap_or_default()
+    }
+
+    /// The text runs of one line of the buffer.
+    pub(super) fn runs(&self, line: u32) -> &[RunOut] {
+        let Some(line) = self.lines.get(line as usize) else {
+            return &[];
+        };
+        let start = line.run_start as usize;
+        let end = start.saturating_add(line.run_len as usize);
+        self.runs.get(start..end).unwrap_or_default()
+    }
+
+    /// The inline boxes of one line of the buffer.
+    pub(super) fn boxes(&self, line: u32) -> &[BoxOut] {
+        let Some(line) = self.lines.get(line as usize) else {
+            return &[];
+        };
+        let start = line.box_start as usize;
+        let end = start.saturating_add(line.box_len as usize);
+        self.boxes.get(start..end).unwrap_or_default()
+    }
+
+    /// The glyphs of one run of the buffer.
+    pub(super) fn glyphs(&self, run: u32) -> &[GlyphOut] {
+        let Some(run) = self.runs.get(run as usize) else {
+            return &[];
+        };
+        let start = run.glyph_start as usize;
+        let end = start.saturating_add(run.glyph_len as usize);
+        self.glyphs.get(start..end).unwrap_or_default()
+    }
+
+    /// Bytes that the buffer holds, at its capacity.
+    pub(super) fn bytes(&self) -> usize {
+        self.lines.capacity() * size_of::<LineOut>()
+            + self.runs.capacity() * size_of::<RunOut>()
+            + self.glyphs.capacity() * size_of::<GlyphOut>()
+            + self.boxes.capacity() * size_of::<BoxOut>()
+            + self.entries.capacity() * size_of::<Entry>()
+    }
+
+    /// Paragraphs, lines, runs, glyphs and boxes in the buffer, and refusals by reason.
+    pub(super) fn counts_json(&self) -> String {
+        let (mut lines, mut runs, mut glyphs, mut boxes) = (0, 0, 0, 0);
+        for entry in &self.entries {
+            let start = entry.line_start as usize;
+            let end = start.saturating_add(entry.line_len as usize);
+            for line in self.lines.get(start..end).unwrap_or_default() {
+                lines += 1;
+                runs += line.run_len;
+                boxes += line.box_len;
+                let start = line.run_start as usize;
+                let end = start.saturating_add(line.run_len as usize);
+                for run in self.runs.get(start..end).unwrap_or_default() {
+                    glyphs += run.glyph_len;
+                }
+            }
+        }
+        let mut out = format!(
+            "{{\"paragraphs\":{},\"lines\":{lines},\"runs\":{runs},\"glyphs\":{glyphs},\
+             \"boxes\":{boxes},\"bytes\":{},\"refusals\":{{",
+            self.entries.len(),
+            self.bytes(),
+        );
+        for (index, (_, name)) in REFUSAL_NAMES.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "\"{name}\":{}", self.counts[index + 1]);
+        }
+        out.push_str("}}");
+        out
+    }
+}
+
+/// The siblings that a paragraph holds: from `first` on, text and inline elements, without the
+/// out-of-flow ones. Stops at the first block, as the sweep's own scan does.
+fn paragraph_nodes(
+    doc: &Document,
+    styles: &mut Styles<'_>,
+    container: NodeId,
+    first: NodeId,
+) -> Vec<NodeId> {
+    let mut nodes = Vec::new();
+    let mut next = Some(first);
+    while let Some(node) = next {
+        let Some(links) = doc.links(node) else {
+            break;
+        };
+        match links.kind {
+            NodeKind::Text => nodes.push(node),
+            NodeKind::Element => {
+                let role = doc
+                    .element(node)
+                    .and_then(|el| styles.of(el))
+                    .map_or(Role::None, |style| styles.get(style).role);
+                match role {
+                    Role::Inline | Role::None => nodes.push(node),
+                    Role::OutOfFlow => {}
+                    _ => break,
+                }
+            }
+            _ => {}
+        }
+        next = sibling_after(doc, container, node);
+    }
+    nodes
+}
+
+fn sibling_after(doc: &Document, container: NodeId, node: NodeId) -> Option<NodeId> {
+    let mut links = doc.links(node)?;
+    loop {
+        if links.next_sibling.is_some() {
+            return links.next_sibling;
+        }
+        let parent = links.parent.filter(|&parent| parent != container)?;
+        links = doc.links(parent)?;
+    }
+}

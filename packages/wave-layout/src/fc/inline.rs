@@ -10,6 +10,7 @@ pub mod first_line;
 #[rustfmt::skip]
 mod inner {
 mod ellipsis;
+mod lines;
 mod plain;
 mod prepared;
 mod quick;

@@ -1,0 +1,162 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Lines of one paragraph with their line items and glyphs, for the sweep. It runs the full inline
+//! path that `LineFinder` falls back to and then places each line, so no second shaper or breaker.
+
+use super::*;
+use crate::fragment::{FragmentGlyph, FragmentTree, LayoutCache, LineBox, LineItem};
+use wave_dom::Document;
+use wave_text::TextContext;
+
+/// What a paragraph's lines need from the finder. All of it outlives one call.
+pub(crate) struct Pass<'a> {
+    pub(crate) text: &'a mut TextContext,
+    pub(crate) boxes: &'a mut BoxTree,
+    pub(crate) fragments: &'a mut FragmentTree,
+    pub(crate) cache: &'a mut LayoutCache,
+    pub(crate) scratch: &'a mut Option<Box<InlineScratch>>,
+}
+
+/// The lines of one paragraph, in the border box of its block. Item and glyph indices are local.
+pub(crate) struct ShapedLines {
+    pub(crate) lines: Vec<LineBox>,
+    pub(crate) items: Vec<LineItem>,
+    pub(crate) glyphs: Vec<FragmentGlyph>,
+    /// The bottom of the last line from the top of the first one.
+    pub(crate) height: f32,
+}
+
+/// Lay out `nodes` as the lines of a block whose border box is `border_inline` wide and whose
+/// content box is that minus its padding and border. `None` when the content has a box of its own.
+pub(crate) fn shape(
+    pass: Pass<'_>,
+    doc: &Document,
+    style: &BoxStyle,
+    text_style: StyleId,
+    nodes: &[NodeId],
+    border_inline: f32,
+) -> Option<ShapedLines> {
+    let Pass {
+        text,
+        boxes,
+        fragments,
+        cache,
+        scratch,
+    } = pass;
+    let mut s = scratch.take().unwrap_or_else(new_inline_scratch);
+    s.clear_for_pass();
+    s.central_baseline = style.uses_central_baseline();
+    let mut ctx = LayoutCtx::new(Some(doc), boxes, text, fragments, cache);
+    s.dom_stack.extend(
+        nodes
+            .iter()
+            .rev()
+            .map(|&node| DomVisit::Enter(node, text_style, 0.0, 0.0, BaselineShift::default())),
+    );
+    let mode = WritingMode::HorizontalTb;
+    let raw_edges = edges(style, border_inline, mode, style.direction);
+    let inline =
+        (border_inline - raw_edges.logical.inline_start - raw_edges.logical.inline_end).max(0.0);
+    collect_direct_dom(&mut ctx, doc, inline, None, mode, false, &mut s);
+    shape_items(
+        &mut ctx,
+        &mut s,
+        false,
+        Some(inline),
+        false,
+        style.direction == Direction::Rtl,
+    );
+    let has_box = s.items.iter().any(|item| {
+        matches!(
+            item,
+            Item::Atomic(_) | Item::Oof(..) | Item::OofBlock(..) | Item::Float(_)
+        )
+    });
+    if has_box {
+        *scratch = Some(s);
+        return None;
+    }
+    let quirk = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
+    let mut exclusions = ExclusionSpace::new();
+    make_plans(
+        PlanInput {
+            items: &s.items,
+            parts_pool: &s.parts_pool,
+            fonts: &ctx.text.fonts,
+            style,
+            inline,
+            block_origin: 0.0,
+            exclusion_inline_origin: 0.0,
+            indent: style.text_indent.resolve_or_zero(Some(inline)),
+            strut_height: strut_line_height(style, &ctx.text.fonts),
+            first_line_style: None,
+            wrap: style.white_space.allows_wrap(),
+            quirks: quirk,
+            para_base: &s.para_base,
+            annotation_space: 0.0,
+            track_ruby: false,
+        },
+        &mut s.alignment,
+        &mut s.floats,
+        &mut exclusions,
+        &mut s.plans,
+    );
+    let container = PhysicalSize {
+        width: border_inline,
+        height: 0.0,
+    };
+    let mut scroll = container;
+    let mut out = ShapedLines {
+        lines: Vec::new(),
+        items: Vec::new(),
+        glyphs: Vec::new(),
+        height: 0.0,
+    };
+    for index in 0..s.plans.len() {
+        let plan = s.plans[index];
+        let line = render_line(
+            &mut ctx,
+            &mut s,
+            LineRenderInput {
+                plan,
+                style,
+                edges: raw_edges,
+                container,
+                height: plan.height,
+                quirks: quirk,
+                retain_lines: true,
+                offset: (0.0, 0.0),
+            },
+            &mut scroll,
+        );
+        let Some(mut line) = line else { continue };
+        out.height = out.height.max(plan.block + plan.height);
+        let item_start = out.items.len() as u32;
+        let mut items = ctx.fragments.line_items(&line).to_vec();
+        let old_glyphs = ctx.fragments.glyphs();
+        for item in &mut items {
+            let LineItem::TextRun {
+                glyph_start,
+                glyph_len,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            let start = out.glyphs.len() as u32;
+            let from = *glyph_start as usize;
+            let to = from.saturating_add(*glyph_len as usize);
+            out.glyphs
+                .extend_from_slice(old_glyphs.get(from..to).unwrap_or_default());
+            *glyph_start = start;
+        }
+        line.item_start = item_start;
+        line.item_len = items.len() as u32;
+        out.items.extend(items);
+        out.lines.push(line);
+    }
+    *scratch = Some(s);
+    Some(out)
+}
