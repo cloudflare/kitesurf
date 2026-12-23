@@ -73,7 +73,7 @@ impl Sweep<'_, '_> {
         self.state.frames[index].next = run.next;
         if run.has_block {
             self.place_atomic_islands(&run.atomics);
-            self.cut(index);
+            self.cut(index, "hasBlock");
             return;
         }
         if !run.has_content {
@@ -935,8 +935,8 @@ impl Sweep<'_, '_> {
     }
 
     /// Leave the rest of a block to the old engine.
-    pub(super) fn cut(&mut self, index: usize) {
-        self.cut_for(index, Reason::Cut);
+    pub(super) fn cut(&mut self, index: usize, caller: &'static str) {
+        self.cut_for(index, Reason::Cut(caller));
     }
 
     pub(super) fn cut_for(&mut self, index: usize, why: Reason) {

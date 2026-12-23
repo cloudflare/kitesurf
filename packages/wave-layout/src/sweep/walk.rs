@@ -273,7 +273,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let is_details_island = flat && flat::is_details_island(self.doc, node);
         if role == Role::Contents && flat && (is_details_island || flat::is_closed(self.doc, node))
         {
-            self.cut(top);
+            self.cut(top, "flat");
             return;
         }
         if role == Role::Contents && flat {
@@ -289,7 +289,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             _ => self.after(container, node, container_flat),
         };
         match (role, style) {
-            _ if has_pseudos => self.cut(top),
+            _ if has_pseudos => self.cut(top, "pseudos"),
             (Role::Block | Role::Island, _)
                 if self.depth != 0 && self.state.frames[top].has(FRAME_MARKER) =>
             {
@@ -584,7 +584,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
                     .pseudo_box(style, node, PseudoElement::Before)
                     .is_some_and(|info| info.image) =>
             {
-                self.cut(index);
+                self.cut(index, "genImage");
             }
             Some(Role::Inline) => {
                 let next = self.state.frames[index].next;
@@ -592,10 +592,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
             }
             Some(Role::Block | Role::Island) if self.depth != 0 => {
                 if self.generated_block(index, PseudoElement::Before).is_none() {
-                    self.cut(index);
+                    self.cut(index, "genBlock");
                 }
             }
-            Some(_) => self.cut(index),
+            Some(_) => self.cut(index, "genOther"),
         }
     }
 
@@ -1228,7 +1228,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             let old = index
                 .checked_sub(1)
                 .zip(id)
-                .and_then(|(parent, id)| self.live_flow(parent, id, Reason::Cut, None));
+                .and_then(|(parent, id)| self.live_flow(parent, id, Reason::Cut("closed"), None));
             let frame = &mut self.state.frames[index];
             if let Some(old) = old {
                 frame.first_baseline = old.first_baseline;
@@ -1265,7 +1265,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             && self.state.frames[index].has(FRAME_SOLID)
             && !self.end_lines(index)
         {
-            self.cut(index);
+            self.cut(index, "endInline");
         }
         let is_generated = match has_end {
             Some(Role::Block | Role::Island) if self.depth != 0 => {
@@ -1276,10 +1276,19 @@ impl<'a, 'r> Sweep<'a, 'r> {
             Some(Role::Block | Role::Island | Role::Float) => true,
             _ => false,
         };
-        if self.state.frames[index].old_height.is_none()
-            && (ends_with_floats || has_loose_marker || is_generated)
-        {
-            self.cut(index);
+        let end_cut = if ends_with_floats {
+            Some("endFloats")
+        } else if has_loose_marker {
+            Some("looseMarker")
+        } else if is_generated {
+            Some("genEnd")
+        } else {
+            None
+        };
+        if self.state.frames[index].old_height.is_none() {
+            if let Some(caller) = end_cut {
+                self.cut(index, caller);
+            }
         }
         self.shift_aligned_content(index);
         let floats_end = self

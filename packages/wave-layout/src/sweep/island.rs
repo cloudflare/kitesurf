@@ -37,8 +37,8 @@ pub(super) enum Reason {
     BesideFloat,
     /// The marker of a list item may move the first line.
     Marker,
-    /// A block that ends with an inline element around blocks, or with generated blocks.
-    Cut,
+    /// A block left to the old engine, with the caller that cut it.
+    Cut(&'static str),
     /// A block beside a float whose band depends on its final height.
     BandHeight,
     /// A float in the middle of the text of a line.
@@ -58,12 +58,14 @@ impl Reason {
             Reason::Float => "floats",
             Reason::BesideFloat => "besideFloat",
             Reason::Marker => "marker",
-            Reason::Cut => "cut",
+            Reason::Cut(_) => "cut",
             Reason::BandHeight => "bandHeight",
             Reason::FloatInText => "floatInText",
         };
         match self {
-            Reason::Atomic(condition) | Reason::Block(condition) => format!("{base}:{condition}"),
+            Reason::Atomic(condition) | Reason::Block(condition) | Reason::Cut(condition) => {
+                format!("{base}:{condition}")
+            }
             _ => base.to_string(),
         }
     }
