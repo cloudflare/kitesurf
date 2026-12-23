@@ -230,3 +230,69 @@ fn latin1_text_becomes_utf8_source() {
             .eq(long.iter().copied().map(u32::from))
     );
 }
+
+#[test]
+fn tiny_templates_match_general_path_around_short_boundary() {
+    let mut arena = StringArena::new();
+    let open = Value::from_string(arena.intern_latin1(b"<"));
+    assert_eq!(arena.short_template(&[]), Some(StringId::EMPTY));
+    let x = Value::from_string(arena.intern_latin1(b"x"));
+    let before = arena.iter_dynamic().count();
+    let single = arena
+        .short_template(&[Value::from_string(StringId::EMPTY), x])
+        .expect("single");
+    assert_eq!(single, StringId(1 + u32::from(b'x')));
+    assert_eq!(arena.iter_dynamic().count(), before);
+    let close = Value::from_string(arena.intern_latin1(b"12>"));
+    let exact_parts = [open, Value::from_i32(1234567890), close];
+    let exact = arena.short_template(&exact_parts).expect("exact");
+    assert_eq!(arena.len(exact), 14);
+    assert!(matches!(
+        arena.get(exact).map(|data| &data.kind),
+        Some(StringKind::Ascii(text)) if text.as_bytes() == b"<123456789012>"
+    ));
+    let overflow_close = Value::from_string(arena.intern_latin1(b"123>"));
+    let overflow_parts = [open, Value::from_i32(1234567890), overflow_close];
+    let overflow = arena.short_template(&overflow_parts).expect("overflow");
+    assert_eq!(arena.to_rust_string_lossy(overflow), "<1234567890123>");
+    assert_eq!(arena.len(overflow), 15);
+    let min_close = Value::from_string(arena.intern_latin1(b">"));
+    let min_id = arena
+        .short_template(&[open, Value::from_i32(i32::MIN), min_close])
+        .expect("i32::MIN tiny");
+    assert!(matches!(
+        arena.get(min_id).map(|data| &data.kind),
+        Some(StringKind::Ascii(text)) if text.as_bytes() == b"<-2147483648>"
+    ));
+    let ascii = arena.intern_latin1(b"slice text");
+    let slice = arena.slice(ascii, 0, 5);
+    let rope = arena.rope(slice, ascii);
+    let latin1 = arena.intern_latin1(b"\xE9");
+    let utf16 = arena.intern_utf16(&[0x3B1]);
+    let parts = [
+        Value::from_i32(i32::MIN),
+        Value::from_i32(i32::MAX),
+        Value::from_i32(0),
+        Value::from_f64(-0.0),
+        Value::from_f64(1.5),
+        Value::TRUE,
+        Value::FALSE,
+        Value::NULL,
+        Value::UNDEFINED,
+        Value::from_string(latin1),
+        Value::from_string(utf16),
+        Value::from_string(slice),
+        Value::from_string(rope),
+    ];
+    for part in parts {
+        let items = [open, part, close];
+        let got = arena.short_template(&items).expect("short template");
+        let mut out = TextBuilder::default();
+        for &item in &items {
+            assert!(out.push_primitive(&arena, item));
+        }
+        let expected_id = out.finish(&mut arena);
+        let expected = arena.code_units(expected_id);
+        assert_eq!(arena.code_units(got), expected);
+    }
+}

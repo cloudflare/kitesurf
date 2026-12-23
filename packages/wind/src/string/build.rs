@@ -7,6 +7,7 @@
 
 use smallvec::{SmallVec, smallvec};
 
+use super::ascii::{AsciiText, SHORT};
 use super::text::Text;
 use super::{Pending, Piece, StringArena, StringKind};
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};
@@ -182,6 +183,86 @@ pub(super) fn latin1_kind(bytes: Vec<u8>) -> StringKind {
     }
 }
 
+#[inline(always)]
+fn push_tiny_bytes(out: &mut [u8; SHORT], len: &mut usize, src: &[u8]) -> bool {
+    let end = *len + src.len();
+    if end > SHORT {
+        return false;
+    }
+    for &byte in src {
+        out[*len] = byte;
+        *len += 1;
+    }
+    true
+}
+
+fn push_tiny_i32(out: &mut [u8; SHORT], len: &mut usize, value: i32) -> bool {
+    let mut rest = value.unsigned_abs();
+    let digits = match rest {
+        0..=9 => 1,
+        10..=99 => 2,
+        100..=999 => 3,
+        1_000..=9_999 => 4,
+        10_000..=99_999 => 5,
+        100_000..=999_999 => 6,
+        1_000_000..=9_999_999 => 7,
+        10_000_000..=99_999_999 => 8,
+        100_000_000..=999_999_999 => 9,
+        _ => 10,
+    };
+    let end = *len + usize::from(value < 0) + digits;
+    if end > SHORT {
+        return false;
+    }
+    if value < 0 {
+        out[*len] = b'-';
+    }
+    let mut pos = end;
+    for _ in 0..digits {
+        pos -= 1;
+        out[pos] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+    }
+    *len = end;
+    true
+}
+
+fn push_tiny_part(
+    strings: &StringArena,
+    out: &mut [u8; SHORT],
+    len: &mut usize,
+    part: Value,
+) -> bool {
+    if let Some(id) = part.as_string() {
+        if !id.is_gc_managed() {
+            if id.0 == 0 {
+                return true;
+            }
+            if *len >= SHORT {
+                return false;
+            }
+            out[*len] = (id.0 - 1) as u8;
+            *len += 1;
+            return true;
+        }
+        let Some(StringKind::Ascii(text)) = strings.get(id).map(|data| &data.kind) else {
+            return false;
+        };
+        return push_tiny_bytes(out, len, text.as_bytes());
+    }
+    if let Some(int) = part.as_i32() {
+        return push_tiny_i32(out, len, int);
+    }
+    let text: &[u8] = match part.as_bool() {
+        Some(true) => b"true",
+        Some(false) => b"false",
+        None if part.is_undefined() => b"undefined",
+        None if part.is_null() => b"null",
+        None => return false,
+    };
+    push_tiny_bytes(out, len, text)
+}
+
 impl StringArena {
     pub(super) fn alloc_latin1(&mut self, bytes: Vec<u8>) -> StringId {
         let kind = latin1_kind(bytes);
@@ -246,9 +327,28 @@ impl StringArena {
         known.then(|| Ok(out.finish(self)))
     }
 
-    /// Joins the parts of a template. `None` means that a part needs a conversion that can run
-    /// code of the page, or that the result is too long to be copied.
+    /// Joins the parts of a template directly in an inline 14-byte buffer when all
+    /// parts are short ASCII or integers, falling back to `TextBuilder` otherwise.
     pub(crate) fn short_template(&mut self, parts: &[Value]) -> Option<StringId> {
+        let mut bytes = [0u8; SHORT];
+        let mut len = 0usize;
+        for &part in parts {
+            if !push_tiny_part(self, &mut bytes, &mut len, part) {
+                return self.short_template_slow(parts);
+            }
+        }
+        if len == 0 {
+            return Some(StringId::EMPTY);
+        }
+        if len == 1 {
+            return Some(StringId(u32::from(bytes[0]) + 1));
+        }
+        let text = AsciiText::from_short_ascii(bytes, len as u8);
+        Some(self.alloc_with_ascii(StringKind::Ascii(text), true))
+    }
+
+    #[inline(never)]
+    fn short_template_slow(&mut self, parts: &[Value]) -> Option<StringId> {
         let mut out = TextBuilder::default();
         for &part in parts {
             let long = |id| self.len(id) as usize > SHORT_TEMPLATE;
