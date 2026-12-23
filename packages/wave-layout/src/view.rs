@@ -241,6 +241,11 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
+    pub fn viewport_transform(self, piece: Piece, scroll: &ScrollState) -> [f32; 6] {
+        query::viewport_transform(self.fragments, piece.0, scroll)
+    }
+
+    #[inline]
     pub fn doc_position(self, piece: Piece) -> Option<PhysicalPoint> {
         query::doc_position(self.fragments, piece.0)
     }

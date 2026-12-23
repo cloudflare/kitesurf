@@ -16,10 +16,10 @@ use rustc_hash::FxHashMap;
 use usvg::svgtypes::{Length, LengthUnit, Transform};
 use wasm_bindgen::prelude::*;
 use wave_dom::{Document, NodeId};
-use wave_layout::query;
+use wave_layout::view::Rounded;
 
 use crate::layout::geometry::{attr_value, ensure_node_inline_shaped, has_rendered_box_chain};
-use crate::layout::scroll::{node_fragment, page_scroll};
+use crate::layout::scroll::page_scroll;
 use crate::svg_snapshot::{
     computed_font_size, css_transform, image_transform, inline_svg_root, lay_out_text,
     parse_preserve_aspect, parse_view_box, resolve_viewport_unit, serialize_style_elements,
@@ -57,17 +57,17 @@ struct Placement {
 
 impl Placement {
     fn of(doc: &WaveDoc, root: NodeId) -> Option<Self> {
-        let tree = doc.layout.fragments();
-        let id = node_fragment(doc, root)?;
-        let fragment = tree.get(id)?;
-        let content = fragment.content_rect(tree);
-        let (border, padding) = (fragment.border(tree), fragment.padding(tree));
+        let view = doc.layout.view();
+        let piece = view.first_piece(root)?;
+        let Rounded(content) = view.content_box(piece)?;
+        let edges = view.edges(piece)?;
+        let (border, padding) = (edges.border, edges.padding);
         let inset = Vec2::new(
             f64::from(border.left + padding.left),
             f64::from(border.top + padding.top),
         );
         let page = page_scroll(doc);
-        let matrix = query::viewport_transform(tree, id, doc.layout.scroll());
+        let matrix = view.viewport_transform(piece, doc.layout.scroll());
         Some(Self {
             size: Size::new(f64::from(content.width), f64::from(content.height)),
             matrix: Affine::translate((f64::from(page.x), f64::from(page.y)))
