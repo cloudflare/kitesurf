@@ -108,7 +108,8 @@ const OOPIF_LOAD_TIMEOUT_MS = 8_000;
 
 function originOfFrameUrl(url: string): string {
   try {
-    return new URL(url).origin;
+    const origin = new URL(url).origin;
+    return origin === "null" ? "" : origin;
   } catch {
     return "";
   }
