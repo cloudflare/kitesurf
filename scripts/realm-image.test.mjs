@@ -125,12 +125,15 @@ test("the shipped Wasm starts with the real glue and runs scripts in the prepare
   // A realm is almost everything that is live here, so a second one would double it.
   assert.ok(liveBytes() < atStart * 1.5, `${atStart} bytes grew to ${liveBytes()}`);
 
+  // The realm has no console of its own, so a page gets the one of V8.
+  console.madeByV8 = "yes";
   for (const [source, expected] of [
     ["class A { #n = 4; get n() { return this.#n } } class B extends A {} new B().n", 4],
     ["/(b+)c/.exec('abbc')[1] + 'x-y'.replace(/-/g, '+')", "bbx+y"],
     ["[...(function* () { yield 1; yield* [2, 3] })()].join('')", "123"],
     ["var seen = 0; Promise.resolve(5).then((n) => { seen = n }); seen", 0],
-    ["Object.hasOwn(globalThis, 'console') + typeof console.log", "falsefunction"],
+    ["Object.hasOwn(globalThis, 'console') + typeof console.log", "truefunction"],
+    ["console.madeByV8", "yes"],
   ]) {
     assert.equal(glue.ks_eval_page(source), expected, source);
   }
