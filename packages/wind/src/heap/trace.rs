@@ -17,7 +17,7 @@ use super::{
     PromiseData, ProxyData, RegExpData, SetData, StackTraceData, SymbolData, TypedArrayData,
     UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
 };
-use crate::gc::Work;
+use crate::gc::{Begin, Work};
 use crate::shape::DictObject;
 use crate::string::JsStringData;
 use crate::value::{ChunkId, ObjectId, UpvalId, Value};
@@ -348,6 +348,21 @@ fn revisit_large<T: BufferBytes + TraceEntries>(arena: &mut Arena<T>, work: &mut
     revisit(arena, work);
 }
 
+macro_rules! for_trace_arenas {
+    (@each $heap:ident, $arena:ident, $body:expr; $($field:ident $(.$inner:ident)?),*) => {
+        $( {
+            let $arena = &mut $heap.$field$(.$inner)?;
+            $body;
+        } )*
+    };
+    (all $heap:ident, $arena:ident, $body:expr) => {
+        for_trace_arenas!(@each $heap, $arena, $body; strings.dynamic, symbols, bigints,
+            closures, upvalues, array_buffers, typed_arrays, finalization_registries, proxies,
+            regexps, promises, native_slots, generators, arguments, stack_traces, elements.slots,
+            dicts, maps, sets, weak_maps, weak_sets, weak_refs)
+    };
+}
+
 struct Through<'a> {
     heap: &'a Heap,
     visit: &'a mut dyn FnMut(Value),
@@ -450,6 +465,27 @@ impl Heap {
         let payload = payload_index(header);
         with_payload_arena!([&mut] self, header, |arena| { arena.free_raw(payload); }, else {});
     }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn free_slots_lazy(&mut self, id: ObjectId, header: &ObjHeader) {
+        if let Some(elements) = header.elements {
+            self.elements.free(elements);
+        }
+        if let Some(dict) = self.dict_of(header) {
+            self.dicts.free_raw(dict.raw());
+        } else if let Some(buffer) = self.overflow_of(header) {
+            self.free_overflow(buffer);
+        }
+        if let Some(slot) = self.stack_trace_of(id, header) {
+            self.stack_trace_objects.remove(&id);
+            self.stack_traces.free_raw(slot);
+        }
+        if header.kind == ObjectKind::Closure {
+            return;
+        }
+        let payload = payload_index(header);
+        with_payload_arena!([&mut] self, header, |arena| { arena.free_raw(payload); }, else {});
+    }
 
     fn stack_trace_of(&self, id: ObjectId, header: &ObjHeader) -> Option<u32> {
         if header.flags & FLAG_TRACE == 0 {
@@ -506,11 +542,7 @@ impl Heap {
             keep_during_job: _,
             pending_finalizations: _,
             live_bytes,
-            alloc_count: _,
-            freed_count: _,
-            gc_count: _,
-            gc_threshold: _,
-            pace: _,
+            ..
         } = self;
         revisit(&mut strings.dynamic, work);
         revisit(symbols, work);
@@ -544,6 +576,49 @@ impl Heap {
             marks.clear();
             return Vec::new();
         }
+        objects
+    }
+    #[rustfmt::skip]
+    pub(crate) fn cover_new_slots_for_marking(&mut self) {
+        self.marks.resize(self.cells.len());
+        for_trace_arenas!(all self, arena, arena.cover_new_slots());
+    }
+    #[rustfmt::skip]
+    pub(crate) fn has_written_for_marking(&mut self) -> bool {
+        if !self.written.is_empty() { return true; }
+        let mut any = false;
+        for_trace_arenas!(all self, arena, any |= arena.has_written());
+        any
+    }
+    pub(crate) fn begin_step_collection(&mut self, work: &mut Work, begin: Begin) -> Vec<ObjectId> {
+        let afresh = begin == Begin::Afresh;
+        for_trace_arenas!(@each self, arena, arena.begin_collection(afresh, |_, c| c.trace(work));
+            strings.dynamic, symbols, bigints, closures, upvalues, array_buffers, typed_arrays,
+            finalization_registries, proxies, regexps, promises, native_slots, generators,
+            arguments, stack_traces);
+        for_trace_arenas!(@each self, arena, {
+            arena.revisit_parts(|content, range| {
+                if !afresh {
+                    content.trace_entries(range, work);
+                }
+            });
+            arena.begin_collection(afresh, |_, c| c.trace(work));
+        }; elements.slots, dicts, maps, sets);
+        self.weak_maps
+            .begin_collection(afresh, |raw, _| work.weak_maps.push(raw));
+        self.weak_sets
+            .begin_collection(afresh, |raw, _| work.weak_sets.push(raw));
+        self.weak_refs
+            .begin_collection(afresh, |raw, _| work.weak_refs.push(raw));
+        self.marks.resize(self.cells.len());
+        let objects = core::mem::take(&mut self.written);
+        self.pages.needed = self.pages.needed.max(self.live_bytes + self.buffers.bytes);
+        if afresh {
+            self.became_old = -(objects.len() as i64);
+            self.marks.clear();
+            return Vec::new();
+        }
+        self.became_old -= objects.len() as i64;
         objects
     }
 

@@ -127,10 +127,24 @@ impl ExternalBinary {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn unlink_view(&mut self, slot: u32, view: ObjectId) {
         if let Some(buffer) = self.buffers.get_mut(&slot) {
             buffer.views.remove(&view);
         }
+    }
+
+    #[rustfmt::skip]
+    pub(crate) fn dead_view_objects(&self, marks: &super::bits::BitSet) -> Vec<ObjectId> {
+        let views = &self.views;
+        views.values().filter(|v| !marks.contains(v.object.raw())).map(|v| v.object).collect()
+    }
+    #[rustfmt::skip]
+    pub(crate) fn has_dead_buffers(
+        &self, array_buffers: &super::Arena<super::ArrayBufferData>,
+    ) -> bool {
+        let buffers = &self.buffers;
+        buffers.keys().any(|&slot| !array_buffers.is_clean(slot))
     }
 
     pub(super) fn recompute_bytes(&self) -> usize {

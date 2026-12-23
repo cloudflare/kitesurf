@@ -33,6 +33,10 @@ impl Parts {
         true
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Returns each part once, with the entries that belong to it.
     /// The container can have become shorter since.
     pub(super) fn take(&mut self) -> impl Iterator<Item = (u32, Range<usize>)> + use<> {

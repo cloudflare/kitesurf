@@ -24,9 +24,15 @@ const PLAIN_ARRAY_MASK: u64 =
     (0xFF << 16) | (0xFF << 24) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
 const PLAIN_ARRAY: u64 = (ObjectKind::Array as u64) << 16;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Begin {
+    Afresh,
+    WithWritten,
+}
+
 /// What a collection still has to look at, and the weak collections it came across. Those are
 /// dealt with at the end, when it is known what has died.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Work {
     pub(crate) full: bool,
     pub(crate) weak_maps: Vec<u32>,
@@ -43,8 +49,10 @@ pub(crate) struct Work {
     pub(super) visited: usize,
     last_proto: u32,
     last_array_proto: u32,
-    values: Vec<Value>,
-    upvalues: Vec<UpvalId>,
+    pub(super) values: Vec<Value>,
+    pub(super) upvalues: Vec<UpvalId>,
+    pub(super) followed: usize,
+    pub(super) again: Vec<ObjectId>,
 }
 
 impl Edges for Work {
@@ -172,6 +180,48 @@ pub(super) fn drain(heap: &mut Heap, work: &mut Work) {
     }
 }
 
+#[rustfmt::skip]
+pub(super) fn step_roots(heap: &mut Heap, work: &mut Work, begin: Begin, roots: &[Value]) {
+    let written = heap.begin_step_collection(work, begin);
+    work.again.extend(written);
+    for roots in [heap.roots.values(), roots, &heap.keep_during_job] {
+        for &value in roots { work.value(value); }
+    }
+}
+#[rustfmt::skip]
+pub(super) fn hold_shared(heap: &Heap, work: &mut Work) {
+    hold_open_cells(heap, work);
+    let symbols = &heap.symbols;
+    for raw in symbols.candidates(work.full) {
+        let id = SymbolId(raw + SymbolId::WELL_KNOWN_COUNT - 1);
+        if symbols.get_raw(raw).is_some_and(|s| s.pinned) || heap.shapes.names_symbol(id) {
+            work.value(Value::from_symbol(id));
+        }
+    }
+}
+pub(super) fn drain_some(heap: &mut Heap, work: &mut Work, end: usize) -> bool {
+    while work.followed < end {
+        if let Some(value) = work.values.pop() {
+            mark(heap, work, value);
+        } else if let Some(id) = work.upvalues.pop() {
+            heap.upvalues
+                .settle(id.raw())
+                .into_iter()
+                .for_each(|cell| cell.trace(work));
+        } else if let Some(id) = work.again.pop() {
+            let raw = id.raw();
+            if heap.get_word(raw, 3) & u64::from(FLAG_CLEAN) == 0 && heap.marks.contains(raw) {
+                heap.mark_clean(id);
+                let header = heap.header(id);
+                scan(heap, work, id, &header);
+            }
+        } else {
+            return true;
+        }
+        work.followed += 1;
+    }
+    false
+}
 #[inline(always)]
 fn mark(heap: &mut Heap, work: &mut Work, value: Value) {
     if let Some(id) = value.as_object() {

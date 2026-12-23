@@ -146,6 +146,7 @@ pub struct StringArena {
     /// See `Heap::call_limit`. It is here because strings are created without the heap, and some
     /// programs create nothing else.
     pub(crate) call_limit: usize,
+    pub(crate) unswept: Option<Box<crate::heap::ArenaSweep>>,
 }
 
 impl crate::heap::arena::BufferBytes for JsStringData {
@@ -163,7 +164,8 @@ impl StringArena {
     /// Returns total live payload bytes held by dynamic strings.
     #[inline(always)]
     pub fn live_bytes(&self) -> usize {
-        self.dynamic.buffer_bytes()
+        self.dynamic
+            .buffer_bytes_with_pending(self.unswept.as_ref().map_or(0, |s| s.free_pending))
     }
 
     #[inline]
@@ -203,13 +205,19 @@ impl StringArena {
 
     fn alloc_with_traits(&mut self, kind: StringKind, traits: key::Traits) -> StringId {
         let bytes = payload_bytes(&kind);
-        let raw = self.dynamic.alloc_raw_with_bytes(
+        let unswept = &mut self.unswept;
+        let raw = self.dynamic.alloc_with_fallback(
             JsStringData {
                 hash: 0,
                 kind,
                 traits,
             },
             bytes,
+            |dynamic| {
+                if let Some(sweep) = unswept.as_deref_mut() {
+                    dynamic.make_room(sweep, drop);
+                }
+            },
         );
         if self.dynamic.has_grown() {
             self.call_limit = 0;
@@ -885,6 +893,21 @@ impl StringArena {
             self.view = view::ViewCache::default();
         }
         freed
+    }
+
+    #[rustfmt::skip]
+    pub(crate) fn begin_sweep(&mut self) {
+        if !self.is_settled(self.view.id()) { self.view = view::ViewCache::default(); }
+        self.forget_dead_literals(); self.prune_dead_short_cache();
+        self.unswept = Some(Box::new(self.dynamic.start_sweep()));
+    }
+    #[rustfmt::skip]
+    pub(crate) fn sweep_some(&mut self, budget: usize) -> (usize, Option<usize>) {
+        let Some(sweep) = self.unswept.as_deref_mut() else { return (0, Some(0)); };
+        let spent = self.dynamic.sweep_some(sweep, budget, true, drop);
+        if !sweep.words.is_empty() { return (spent, None); }
+        let sweep = self.unswept.take().expect("active sweep");
+        (spent, Some(self.dynamic.finish_sweep(*sweep)))
     }
 }
 
