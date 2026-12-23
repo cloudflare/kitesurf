@@ -12,6 +12,28 @@ fn check(cases: &[(&str, &str)]) {
     }
 }
 
+#[test]
+fn user_iterators_and_check_object_fast_paths() {
+    check(&[
+        (
+            "(() => { const log = []; const it = { [Symbol.iterator]() { let i = 0; return { next() { log.push('n' + i); if (i === 2) return { value: 99, done: true }; return { value: i++, done: false }; } }; } }; for (const v of it) log.push('v' + v); return log.join(','); })()",
+            "n0,v0,n1,v1,n2",
+        ),
+        (
+            "(() => { const errs = []; for (const bad of [null, undefined, 42, 'x']) { const it = { [Symbol.iterator]() { return { next: () => bad }; } }; try { for (const v of it) errs.push('body:' + v); } catch (e) { errs.push(e.name); } } return errs.join(','); })()",
+            "TypeError,TypeError,TypeError,TypeError",
+        ),
+        (
+            "(() => { const errs = []; const genNext = (function* () {})().next; for (const next of [null, 42, genNext]) { const it = { [Symbol.iterator]() { return { next }; } }; try { for (const v of it) errs.push('body:' + v); } catch (e) { errs.push(e.name); } } return errs.join(','); })()",
+            "TypeError,TypeError,TypeError",
+        ),
+        (
+            "(() => { const a = [], b = [], c = [], d = [], log = []; for (const v of [1, 2].values()) a.push(v); for (const v of new Set([3, 4]).values()) b.push(v); for (const v of new Map([['k', 5]]).values()) c.push(v); const inner = [6, 7].values(); const proxy = new Proxy(inner, { get(t, p) { log.push(String(p)); const v = Reflect.get(t, p, t); return typeof v === 'function' ? v.bind(t) : v; } }); for (const v of { [Symbol.iterator]: () => proxy }) d.push(v); return [a.join(), b.join(), c.join(), d.join(), log.join()].join('|'); })()",
+            "1,2|3,4|5|6,7|next",
+        ),
+    ]);
+}
+
 /// All ways to take the values of a generator. The last two call `next` from native code, so
 /// they leave the interpreter loop for all steps or for every other one.
 const WAYS: &str = "

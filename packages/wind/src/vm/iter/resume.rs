@@ -162,17 +162,6 @@ fn clear_rest(registers: &mut [Value], count: usize) {
     registers[count..].fill(Value::UNDEFINED);
 }
 
-/// The generator of the loop whose iterator is in register `iter`, if it takes the usual steps. A
-/// loop over an array has a number there, so it finds out with one comparison.
-#[inline(always)]
-pub(crate) fn generator_of_loop(vm: &Vm, iter: usize) -> Option<ObjectId> {
-    let iterator = *vm.regs.get(iter)?;
-    if !iterator.is_object() {
-        return None;
-    }
-    original(vm, iterator, *vm.regs.get(iter + 1)?)
-}
-
 /// Takes the step of most generators: it starts or goes on after a `yield`, and no `yield*` waits.
 /// `None` leaves everything as it was, and then `step` looks at all that can be different.
 #[inline(always)]
@@ -224,17 +213,48 @@ fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consume
     Some(())
 }
 
-/// Starts a step for the loop in the top frame, whose `IterStep` ends at `resume_pc`. False
-/// leaves the step to the instruction, which has done nothing yet.
-#[inline]
-pub(crate) fn start_step(vm: &mut Vm, generator: ObjectId, val_reg: u8, payload: u32) -> bool {
-    resume_plain(
-        vm,
-        generator,
-        Value::UNDEFINED,
-        loop_consumer(val_reg, payload),
-    )
-    .is_some()
+/// Steps a plain generator or skips a user iterator without entering `#[cold] exec_ext`.
+/// Returns `0` on frame switch, `2` for a user iterator, or `-1` to fall back.
+#[inline(never)]
+pub(crate) fn step_object_iter(vm: &mut Vm, word: u32, payload: u32, instr_pc: u32) -> i32 {
+    let arg0 = decode_bx(word);
+    let iter = vm.top_reg_base() + usize::from(arg0 >> 8);
+    let Some(iterator) = vm.regs.get(iter).copied() else {
+        return -1;
+    };
+    let Some(next) = vm.regs.get(iter + 1).copied() else {
+        return -1;
+    };
+    let next_id = next.as_object();
+    if let Some(id) = iterator.as_object()
+        && next_id.is_some()
+        && next_id == vm.intrinsics.generator.next
+    {
+        if let Some(caller) = vm.frames.last_mut() {
+            caller.pc = instr_pc + 2;
+        }
+        let consumer = loop_consumer(arg0 as u8, payload);
+        if resume_plain(vm, id, Value::UNDEFINED, consumer).is_some() {
+            return 0;
+        }
+        return -1;
+    }
+    if iterator.is_object() && !is_builtin_next(vm, next_id) {
+        return 2;
+    }
+    -1
+}
+
+#[inline(always)]
+fn is_builtin_next(vm: &Vm, next: Option<ObjectId>) -> bool {
+    let Some(id) = next else {
+        return false;
+    };
+    let intrinsics = &vm.intrinsics;
+    Some(id) == intrinsics.array_iterator.next
+        || Some(id) == intrinsics.map_iterator.next
+        || Some(id) == intrinsics.set_iterator.next
+        || Some(id) == intrinsics.generator.next
 }
 
 /// Runs the `yield` of most generators: its value goes to a spread, a loop or a call right below,
@@ -260,7 +280,10 @@ pub(crate) fn yield_plain(
         vm.handle_stack.push(value);
         return Some(ExtOutcome::Continue);
     }
-    if flags & (FRAME_IS_DELEGATE | FRAME_IS_INVOKE) != 0 || vm.open_upvals_top > reg_base {
+    if flags & (FRAME_IS_DELEGATE | FRAME_IS_INVOKE) != 0
+        || vm.open_upvals_top > reg_base
+        || vm.frames.len() < 2
+    {
         return None;
     }
     let generator = vm.regs.get(base.wrapping_sub(1))?.as_object()?;

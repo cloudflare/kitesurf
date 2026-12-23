@@ -65,9 +65,7 @@ pub(crate) use protocol::get_iterator;
 use protocol::{iterator_pair, returns_receiver};
 pub(crate) use protocol::protocol_step;
 mod resume;
-pub(crate) use resume::{
-    abandon_generator, call_next, finish_generator, generator_of_loop, start_step, yield_plain,
-};
+pub(crate) use resume::{abandon_generator, call_next, finish_generator, step_object_iter, yield_plain};
 mod result;
 pub(crate) use result::{iter_result_shape, make_iter_result};
 
