@@ -21,7 +21,7 @@ use crate::vm::{
 
 mod parked;
 use parked::loop_consumer;
-pub(crate) use parked::{ParkedGen, spill_parked};
+pub(crate) use parked::{ParkedGen, resume_parked_fast, spill_parked, yield_parked_fast};
 
 /// What became of one step of a generator. `Item` has the value already, and without one the
 /// generator has ended.
@@ -175,16 +175,20 @@ fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consume
     let captured = data.has_upvalues();
     let closure = data.closure?;
     let (pc, argc, dest) = (data.pc, data.argc, data.reg as u8);
-    let headroom = if consumer.flags & FRAME_FEEDS_LOOP != 0 {
-        parked::LOOP_HEADROOM
+    let saved_len = data.saved.len();
+    let feeds_loop = consumer.flags & FRAME_FEEDS_LOOP != 0;
+    let headroom = usize::from(feeds_loop) * parked::LOOP_HEADROOM;
+    let cold_idx = if feeds_loop && saved_len > 0 && saved_len < usize::from(u16::MAX) {
+        saved_len as u16
     } else {
-        0
+        u16::MAX
     };
     let base = vm.register_top() + 1 + headroom;
     let place = Place {
         pc,
         ret_dst: consumer.dest,
         flags: FRAME_IS_GENERATOR | consumer.flags,
+        cold_idx,
         ..Place::new(base, usize::from(argc))
     };
     let frame = push_generator(vm, closure, place)?;
@@ -207,8 +211,6 @@ fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consume
     Some(())
 }
 
-/// Steps a plain generator or skips a user iterator without entering `#[cold] exec_ext`.
-/// Returns `0` on frame switch, `2` for a user iterator, or `-1` to fall back.
 #[inline(never)]
 pub(crate) fn step_object_iter(vm: &mut Vm, word: u32, payload: u32, instr_pc: u32) -> i32 {
     let Some(frame) = vm.frames.last().copied() else {
