@@ -1380,7 +1380,7 @@ function buildWindow(document: DocumentImpl) {
       if (typeof v !== "function") return v;
       if (pageAssigned.has(v)) return v;
       try {
-        if (Object.prototype.hasOwnProperty.call(v, "prototype") && v.prototype != null) {
+        if (origHasOwnProperty.call(v, "prototype") && v.prototype != null) {
           return v;
         }
       } catch {}
@@ -1459,7 +1459,7 @@ function buildWindow(document: DocumentImpl) {
         typeof prop === "string" &&
         desc &&
         ("value" in desc || desc.get !== undefined || desc.set !== undefined) &&
-        !Object.prototype.hasOwnProperty.call(windowObj, prop) &&
+        !origHasOwnProperty.call(windowObj, prop) &&
         !(prop in ksGlobal);
       if (desc && typeof desc.value === "function") pageAssigned.add(desc.value);
       const ok = Reflect.defineProperty(windowObj, prop, desc);
