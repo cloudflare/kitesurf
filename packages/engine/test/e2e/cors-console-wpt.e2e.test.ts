@@ -34,6 +34,35 @@ const CONSOLE_OPERATIONS = [
   "timeEnd",
 ];
 
+interface ConsoleMethodCheck {
+  isFunction: boolean;
+  name: string;
+  length: number;
+  writable: boolean;
+  enumerable: boolean;
+  configurable: boolean;
+  constructible: boolean;
+}
+
+interface ConsoleNamespaceCheck {
+  hasOwnConsole: boolean;
+  hasConsoleInterface: boolean;
+  globalDesc: { writable?: boolean; enumerable?: boolean; configurable?: boolean } | null;
+  proto1OwnKeyCount: number;
+  proto2IsObjectPrototype: boolean;
+  tagDesc: {
+    value?: unknown;
+    writable?: boolean;
+    enumerable?: boolean;
+    configurable?: boolean;
+  } | null;
+  initialToString: string;
+  redefinedToString: string;
+  deletedTag: boolean;
+  deletedToString: string;
+  methods: Record<string, ConsoleMethodCheck>;
+}
+
 function childContexts(cdp: CDPSession): number[] {
   const ids: number[] = [];
   cdp.on("Runtime.executionContextCreated", (e) => {
@@ -57,7 +86,83 @@ async function childMessages(
 test("console satisfies WebIDL namespace prototype, class string, and operation shape", async ({
   page,
 }) => {
-  await setContent(page, "<!doctype html><body></body>");
+  // Run the descriptor checks in a classic <script> so they observe V8 descriptors directly,
+  // not the Boa eval bridge's synthetic descriptor wrapper.
+  await setContent(
+    page,
+    `<!doctype html><body><script>
+      (() => {
+        const ops = ${JSON.stringify(CONSOLE_OPERATIONS)};
+        const globalDesc = Object.getOwnPropertyDescriptor(self, "console");
+        const proto1 = Object.getPrototypeOf(console);
+        const proto2 = proto1 ? Object.getPrototypeOf(proto1) : null;
+        const tagDesc = Object.getOwnPropertyDescriptor(console, Symbol.toStringTag);
+        const initialToString = Object.prototype.toString.call(console);
+
+        const methods = {};
+        for (const op of ops) {
+          const desc = Object.getOwnPropertyDescriptor(console, op);
+          const fn = desc && desc.value;
+          let constructible = false;
+          if (typeof fn === "function") {
+            try {
+              Reflect.construct(fn, []);
+              constructible = true;
+            } catch {
+              constructible = false;
+            }
+          }
+          methods[op] = {
+            isFunction: typeof fn === "function",
+            name: typeof fn === "function" ? fn.name : "",
+            length: typeof fn === "function" ? fn.length : -1,
+            writable: Boolean(desc && desc.writable),
+            enumerable: Boolean(desc && desc.enumerable),
+            configurable: Boolean(desc && desc.configurable),
+            constructible,
+          };
+        }
+
+        Object.defineProperty(console, Symbol.toStringTag, { value: "Test" });
+        const redefinedToString = Object.prototype.toString.call(console);
+        const deletedTag = Reflect.deleteProperty(console, Symbol.toStringTag);
+        const deletedToString = Object.prototype.toString.call(console);
+
+        window.__consoleCheck = JSON.stringify({
+          hasOwnConsole: Object.prototype.hasOwnProperty.call(self, "console"),
+          hasConsoleInterface: "Console" in self,
+          globalDesc: globalDesc
+            ? {
+                writable: globalDesc.writable,
+                enumerable: globalDesc.enumerable,
+                configurable: globalDesc.configurable,
+              }
+            : null,
+          proto1OwnKeyCount: proto1 ? Reflect.ownKeys(proto1).length : -1,
+          proto2IsObjectPrototype: proto2 === Object.prototype,
+          tagDesc: tagDesc
+            ? {
+                value: tagDesc.value,
+                writable: tagDesc.writable,
+                enumerable: tagDesc.enumerable,
+                configurable: tagDesc.configurable,
+              }
+            : null,
+          initialToString,
+          redefinedToString,
+          deletedTag,
+          deletedToString,
+          methods,
+        });
+        window.__logDetached = () => {
+          const { log, warn } = console;
+          log("detached-log-ok");
+          warn("detached-warn-ok");
+        };
+      })();
+    </script></body>`,
+  );
+
   const session = await page.target().createCDPSession();
   await session.send("Runtime.enable");
 
@@ -66,84 +171,14 @@ test("console satisfies WebIDL namespace prototype, class string, and operation 
     logged.push(String(event.args[0]?.value));
   });
 
-  const result = await page.evaluate((ops: string[]) => {
-    const globalDesc = Object.getOwnPropertyDescriptor(self, "console");
-    const proto1 = Object.getPrototypeOf(console);
-    const proto2 = proto1 ? Object.getPrototypeOf(proto1) : null;
-    const tagDesc = Object.getOwnPropertyDescriptor(console, Symbol.toStringTag);
-    const initialToString = Object.prototype.toString.call(console);
+  const evalReply = await session.send("Runtime.evaluate", {
+    expression: "window.__logDetached()",
+    returnByValue: true,
+  });
+  expect(evalReply.exceptionDetails).toBeUndefined();
 
-    const methods: Record<
-      string,
-      {
-        isFunction: boolean;
-        name: string;
-        length: number;
-        writable: boolean;
-        enumerable: boolean;
-        configurable: boolean;
-        constructible: boolean;
-      }
-    > = {};
-    for (const op of ops) {
-      const desc = Object.getOwnPropertyDescriptor(console, op);
-      const fn = desc?.value;
-      let constructible = false;
-      if (typeof fn === "function") {
-        try {
-          Reflect.construct(fn, []);
-          constructible = true;
-        } catch {
-          constructible = false;
-        }
-      }
-      methods[op] = {
-        isFunction: typeof fn === "function",
-        name: typeof fn === "function" ? fn.name : "",
-        length: typeof fn === "function" ? fn.length : -1,
-        writable: Boolean(desc?.writable),
-        enumerable: Boolean(desc?.enumerable),
-        configurable: Boolean(desc?.configurable),
-        constructible,
-      };
-    }
-
-    const { log, warn } = console;
-    log("detached-log-ok");
-    warn("detached-warn-ok");
-
-    Object.defineProperty(console, Symbol.toStringTag, { value: "Test" });
-    const redefinedToString = Object.prototype.toString.call(console);
-    const deletedTag = Reflect.deleteProperty(console, Symbol.toStringTag);
-    const deletedToString = Object.prototype.toString.call(console);
-
-    return {
-      hasOwnConsole: Object.prototype.hasOwnProperty.call(self, "console"),
-      hasConsoleInterface: "Console" in self,
-      globalDesc: globalDesc
-        ? {
-            writable: globalDesc.writable,
-            enumerable: globalDesc.enumerable,
-            configurable: globalDesc.configurable,
-          }
-        : null,
-      proto1OwnKeyCount: proto1 ? Reflect.ownKeys(proto1).length : -1,
-      proto2IsObjectPrototype: proto2 === Object.prototype,
-      tagDesc: tagDesc
-        ? {
-            value: tagDesc.value,
-            writable: tagDesc.writable,
-            enumerable: tagDesc.enumerable,
-            configurable: tagDesc.configurable,
-          }
-        : null,
-      initialToString,
-      redefinedToString,
-      deletedTag,
-      deletedToString,
-      methods,
-    };
-  }, CONSOLE_OPERATIONS);
+  const raw = await page.evaluate(() => String(Reflect.get(window, "__consoleCheck")));
+  const result: ConsoleNamespaceCheck = JSON.parse(raw);
 
   expect(result.hasOwnConsole).toBe(true);
   expect(result.hasConsoleInterface).toBe(false);
