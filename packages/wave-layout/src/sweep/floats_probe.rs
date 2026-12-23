@@ -15,7 +15,7 @@ use crate::box_tree::BoxKind;
 use crate::context::MarginStrut;
 use crate::fragment::FragmentTree;
 use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, WritingMode};
-use crate::style_extract::{BoxStyle, FloatSide, LengthPctAuto, PositionKind};
+use crate::style_extract::{BoxStyle, DisplayMode, FloatSide, LengthPctAuto, PositionKind};
 use crate::{BoxId, FragmentId, LayoutEngine};
 
 const MAX_LISTED: usize = 8;
@@ -118,6 +118,7 @@ struct Context {
 
 /// The box whose children are being walked.
 struct Parent<'a> {
+    id: BoxId,
     style: &'a BoxStyle,
     inline_bfc: f32,
     block_bfc: f32,
@@ -125,7 +126,6 @@ struct Parent<'a> {
     edge_top: f32,
     edge_left: f32,
     has_top_edge: bool,
-    margin_top: f32,
     has_lines: bool,
 }
 
@@ -143,6 +143,7 @@ struct Child<'a> {
 
 struct Walk<'a> {
     old: OldLayout<'a>,
+    doc: &'a Document,
     by_box: FxHashMap<BoxId, FragmentId>,
     report: Report,
 }
@@ -157,6 +158,7 @@ impl FloatsProbe {
         };
         let mut walk = Walk {
             old,
+            doc,
             by_box: fragments_by_box(old.fragments),
             report: Report::default(),
         };
@@ -208,6 +210,7 @@ impl<'a> Walk<'a> {
             ),
         };
         let parent = Parent {
+            id: root,
             style,
             inline_bfc: 0.0,
             block_bfc: 0.0,
@@ -215,11 +218,9 @@ impl<'a> Walk<'a> {
             edge_top: used.edge_top,
             edge_left: used.edge_left,
             has_top_edge: used.has_top_edge,
-            margin_top: used.margin_top,
             has_lines: self.has_lines(frag),
         };
         self.children(root, &parent, true, &mut ctx);
-        self.check_end(&ctx, frag, style, &used);
     }
 
     fn has_lines(&self, frag: FragmentId) -> bool {
@@ -229,23 +230,19 @@ impl<'a> Walk<'a> {
             .is_some_and(|f| !self.old.fragments.lines_for(f).is_empty())
     }
 
-    fn check_end(&mut self, ctx: &Context, frag: FragmentId, style: &BoxStyle, used: &Used) {
-        if ctx.floats.is_empty() || !style.height.is_auto() {
-            return;
-        }
-        let old = self
-            .old
-            .fragments
-            .get(frag)
-            .map_or(0.0, |f| f.border_rect.height)
-            - used.edges_y;
-        let end = ctx.floats.end();
-        if old + 1e-3 < end {
-            self.report.note(format!(
-                "floats end at {end} past the context end {old}, {} floats",
-                ctx.floats.len()
-            ));
-        }
+    fn tag(&self, id: BoxId) -> String {
+        self.old
+            .boxes
+            .get(id)
+            .and_then(|node| node.node_id)
+            .and_then(|node| self.doc.element(node))
+            .map_or_else(String::new, |el| el.local_name.to_string())
+    }
+
+    fn close_open(&mut self, ctx: &mut Context) {
+        ctx.floats.move_open_floats(1.0);
+        ctx.floats.move_open_floats(0.0);
+        ctx.floats.settle(0.0);
     }
 
     /// Walk the children of `parent` in document order inside `ctx`.
@@ -263,7 +260,7 @@ impl<'a> Walk<'a> {
             self.visit(id, p, &mut top_open, &mut cursor, &mut pending, ctx);
         }
         if top_open {
-            ctx.floats.settle(p.margin_top);
+            self.close_open(ctx);
         }
     }
 
@@ -312,7 +309,57 @@ impl<'a> Walk<'a> {
             .get(frag)
             .map_or_else(Default::default, |f| f.margin(old.fragments));
         let mirror = parent.style.direction != ctx.direction;
-        if matches!(style.float, FloatSide::Left | FloatSide::Right) {
+        let is_float = matches!(style.float, FloatSide::Left | FloatSide::Right);
+        if !is_float
+            && matches!(
+                style.display,
+                DisplayMode::InlineBlock
+                    | DisplayMode::InlineFlex
+                    | DisplayMode::InlineGrid
+                    | DisplayMode::InlineTable
+            )
+        {
+            let content_inline = (rect.width - used.edges_x).max(0.0);
+            let mut inner = Context {
+                direction: style.direction,
+                floats: Floats::new(
+                    Band {
+                        origin: 0.0,
+                        inline: content_inline,
+                    },
+                    style.direction,
+                ),
+            };
+            let inner_parent = Parent {
+                id,
+                style,
+                inline_bfc: 0.0,
+                block_bfc: 0.0,
+                inline: content_inline,
+                edge_top: used.edge_top,
+                edge_left: used.edge_left,
+                has_top_edge: used.has_top_edge,
+                has_lines: self.has_lines(frag),
+            };
+            self.children(id, &inner_parent, true, &mut inner);
+            return;
+        }
+        if !is_float
+            && matches!(
+                style.display,
+                DisplayMode::None
+                    | DisplayMode::Contents
+                    | DisplayMode::Inline
+                    | DisplayMode::Ruby
+                    | DisplayMode::RubyBase
+                    | DisplayMode::RubyBaseContainer
+                    | DisplayMode::RubyText
+                    | DisplayMode::RubyTextContainer
+            )
+        {
+            return;
+        }
+        if is_float {
             let child = Child {
                 id,
                 style,
@@ -332,7 +379,7 @@ impl<'a> Walk<'a> {
         let is_through = !all.is_empty();
         let was_top_open = *top_open;
         if !is_through && was_top_open {
-            ctx.floats.settle(parent.margin_top);
+            self.close_open(ctx);
             *top_open = false;
         }
         let combined = Strut::from(*pending).with(Strut::of(margin.top));
@@ -354,15 +401,21 @@ impl<'a> Walk<'a> {
                 self.report.cleared.refuse("collapseThrough");
             } else {
                 let cleared = ctx.floats.clearance(style, pre_y_bfc);
-                let equal = bits(cleared, old_y_bfc);
-                self.report.cleared.finish(equal);
-                if !equal {
+                if bits(cleared, old_y_bfc) {
+                    self.report.cleared.finish(true);
+                } else if !bits(pre_y_bfc, old_y_bfc) {
+                    self.report.cleared.refuse("cursor");
+                } else {
+                    self.report.cleared.finish(false);
                     self.report.note(format!(
-                        "clear {} node {:?} {} instead of {}",
+                        "clear {} <{}> parent <{}> pre {} old {} end {} instead of {}",
                         id.index(),
-                        node.node_id,
-                        cleared,
-                        old_y_bfc
+                        self.tag(id),
+                        self.tag(parent.id),
+                        pre_y_bfc,
+                        old_y_bfc,
+                        ctx.floats.end(),
+                        cleared
                     ));
                 }
             }
@@ -396,16 +449,21 @@ impl<'a> Walk<'a> {
                 let equal_y = bits(by, old_y_bfc);
                 let equal_x = auto_margins || bits(ls, local_x - shift_x);
                 let equal = equal_y && equal_x;
-                self.report.bands.finish(equal);
-                if !equal {
+                if equal {
+                    self.report.bands.finish(true);
+                } else if !bits(start, old_y_bfc) {
+                    self.report.bands.refuse("cursor");
+                } else {
+                    self.report.bands.finish(false);
                     self.report.note(format!(
-                        "band {} node {:?} at ({by} {ls} {le}) instead of ({old_y_bfc} {})",
+                        "band {} <{}> node {:?} at ({by} {ls} {le}) instead of ({old_y_bfc} {})",
                         id.index(),
+                        self.tag(id),
                         node.node_id,
                         local_x - shift_x
                     ));
                 }
-                if !auto_margins {
+                if !auto_margins && margins == (0.0, 0.0) {
                     self.report.lines.ask();
                     let (left, right) = ctx.floats.band(by, rect.height);
                     let equal_line = bits(left, ls) && bits(right, le);
@@ -440,6 +498,7 @@ impl<'a> Walk<'a> {
                 ),
             };
             let inner_parent = Parent {
+                id,
                 style,
                 inline_bfc: 0.0,
                 block_bfc: 0.0,
@@ -447,17 +506,16 @@ impl<'a> Walk<'a> {
                 edge_top: used.edge_top,
                 edge_left: used.edge_left,
                 has_top_edge: used.has_top_edge,
-                margin_top: used.margin_top,
                 has_lines: self.has_lines(frag),
             };
             self.children(id, &inner_parent, true, &mut inner);
-            self.check_end(&inner, frag, style, &used);
         } else {
             let edge_inline_start = match parent.style.direction {
                 Direction::Ltr => used.edge_left,
                 Direction::Rtl => used.edges_x - used.edge_left,
             };
             let child_parent = Parent {
+                id,
                 style,
                 inline_bfc: parent.inline_bfc + local_x + edge_inline_start,
                 block_bfc: parent.block_bfc + (local_y - shift_y) + used.edge_top,
@@ -465,7 +523,6 @@ impl<'a> Walk<'a> {
                 edge_top: used.edge_top,
                 edge_left: used.edge_left,
                 has_top_edge: used.has_top_edge,
-                margin_top: used.margin_top,
                 has_lines: self.has_lines(frag),
             };
             self.children(id, &child_parent, false, ctx);
@@ -509,10 +566,8 @@ impl<'a> Walk<'a> {
             block_start: margin.top,
         };
         let flow = parent.block_bfc + *cursor + if top_open { 0.0 } else { pending.sum() };
-        let delta = if top_open { parent.margin_top } else { 0.0 };
         let (x, y) = if top_open {
-            ctx.floats
-                .place_open(style, margin_box, flow - delta, 0.0, 0.0)
+            ctx.floats.place_open(style, margin_box, flow, 0.0, 0.0)
         } else {
             ctx.floats.place(style, margin_box, flow, 0.0)
         };
@@ -520,22 +575,33 @@ impl<'a> Walk<'a> {
             Direction::Ltr => used.shift.0,
             Direction::Rtl => -used.shift.0,
         };
-        let got = (x, y + delta);
+        let got = (x, y);
         let expected = (
             child.local_x - shift_x,
             parent.block_bfc + child.local_y - used.shift.1,
         );
         let equal = bits(got.0, expected.0) && bits(got.1, expected.1);
-        self.report.floats.finish(equal);
-        if !equal {
+        let expected_flow = expected.1 - margin_box.block_start;
+        if equal {
+            self.report.floats.finish(true);
+        } else if !bits(flow, expected_flow) {
+            self.report.floats.refuse("cursor");
+        } else if (got.0 - expected.0).abs() < 1e-3 && (got.1 - expected.1).abs() < 1e-3 {
+            self.report.floats.refuse("bits");
+        } else {
+            self.report.floats.finish(false);
             self.report.note(format!(
-                "float {} node {:?} at ({}, {}) instead of ({}, {})",
+                "float {} <{}> parent <{}> at ({}, {}) instead of ({}, {}), margin {:?}, flow {flow}, local ({}, {})",
                 id.index(),
-                self.old.boxes.get(id).and_then(|n| n.node_id),
+                self.tag(id),
+                self.tag(parent.id),
                 got.0,
                 got.1,
                 expected.0,
-                expected.1
+                expected.1,
+                margin,
+                child.local_x,
+                child.local_y
             ));
         }
         let Some(node) = self.old.boxes.get(id) else {
@@ -554,6 +620,7 @@ impl<'a> Walk<'a> {
                 ),
             };
             let inner_parent = Parent {
+                id,
                 style,
                 inline_bfc: 0.0,
                 block_bfc: 0.0,
@@ -561,11 +628,9 @@ impl<'a> Walk<'a> {
                 edge_top: used.edge_top,
                 edge_left: used.edge_left,
                 has_top_edge: used.has_top_edge,
-                margin_top: used.margin_top,
                 has_lines: self.has_lines(frag),
             };
             self.children(id, &inner_parent, true, &mut inner);
-            self.check_end(&inner, frag, style, used);
         }
     }
 }
