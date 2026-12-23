@@ -6,9 +6,10 @@
 //! one field, so starting a nested loop for each would take several times as long as its work.
 
 use crate::compiler::bytecode::InlineCache;
+use crate::host::HostHooks;
 use crate::value::Value;
 
-use super::super::Vm;
+use super::super::{OpResult, Vm, exception, property};
 use super::super::frame::{MAX_CALL_DEPTH, NO_RESULT};
 use super::super::ic::{Entered, cached_getter, cached_setter};
 use super::start::{Place, find_plain, push};
@@ -21,10 +22,11 @@ struct Call {
     resume_pc: u32,
 }
 
-/// Pushes the frame of a getter that `cache` promises. False leaves everything as it was, and
-/// the general path takes over. The main loop has no code for this, as any would slow it down.
+/// Pushes a JS getter frame or calls a stateless built-in getter directly. `Absent` or `Failed`
+/// leaves the read to the general miss path.
 pub(crate) fn enter_getter(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     cache: InlineCache,
     object: Value,
     dest: u8,
@@ -41,9 +43,32 @@ pub(crate) fn enter_getter(
         resume_pc: instr_pc + 1,
     };
     if enter(vm, call).is_some() {
-        Entered::Entered
-    } else {
-        Entered::Failed(function)
+        return Entered::Entered;
+    }
+    if let Some(result) = super::native::call_getter(vm, host, function, object, instr_pc) {
+        return Entered::Done(result);
+    }
+    Entered::Failed(function)
+}
+
+/// Runs a cached getter that neither pushed a frame nor returned directly. Stateless built-ins
+/// reached through `get_prop_ic` still skip `call_value`.
+pub(crate) fn call_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    getter: Value,
+    receiver: Value,
+    instr_pc: u32,
+) -> OpResult {
+    if let Some(result) = super::native::call_getter(vm, host, getter, receiver, instr_pc) {
+        return result;
+    }
+    if !property::is_callable(vm, getter) {
+        return OpResult::Value(Value::UNDEFINED);
+    }
+    match vm.call_value(getter, receiver, &[], host) {
+        Ok(value) => OpResult::Value(value),
+        Err(error) => exception::raise_error(vm, instr_pc, error),
     }
 }
 
@@ -150,6 +175,127 @@ mod tests {
         let before = total(Event::NestedRun);
         assert_eq!(engine.eval_script("f(50)").expect(setup), expected);
         assert_eq!(total(Event::NestedRun) - before, 1, "{setup}");
+    }
+
+    #[test]
+    fn native_getters_run_without_nested_loops() {
+        check_single_loop(
+            "const dv = new DataView(new ArrayBuffer(16)), ta = new Uint16Array(4);
+             const map = new Map([[1, 2], [3, 4]]), set = new Set([1, 2, 3]);
+             function f(n) { let s = 0; for (let i = 0; i < n; i++) {
+                 s += dv.byteLength + ta.byteLength + map.size + set.size } return s }",
+            "1450",
+        );
+    }
+
+    #[test]
+    fn native_getter_errors_and_stacks() {
+        let brand = "(() => {
+            const seen = [];
+            function readDv(o) {
+                try { return o.byteLength }
+                catch (e) { return e.name + ':' + e.stack.includes('readDv') }
+                finally { seen.push('f') }
+            }
+            function readMap(o) {
+                try { return o.size }
+                catch (e) { return e.name + ':' + e.stack.includes('readMap') }
+                finally { seen.push('m') }
+            }
+            const dv = new DataView(new ArrayBuffer(8)), map = new Map([[1, 2]]);
+            for (let i = 0; i < 4; i++) { readDv(dv); readMap(map) }
+            const results = [readDv(Object.create(DataView.prototype)),
+                readMap(Object.create(Map.prototype))];
+            return results.join() + '|' + seen.join();
+        })()";
+        assert_eq!(
+            crate::eval_fresh(brand).expect("brand"),
+            "TypeError:true,TypeError:true|f,m,f,m,f,m,f,m,f,m"
+        );
+        let detached = "(() => {
+            const ab = new ArrayBuffer(16), dv = new DataView(ab);
+            function read(o) { return o.byteLength }
+            for (let i = 0; i < 4; i++) read(dv);
+            ab.transfer();
+            try { read(dv); return 'no' }
+            catch (e) { return e.name + ':' + e.stack.includes('read') }
+        })()";
+        assert_eq!(
+            crate::eval_fresh(detached).expect("detached"),
+            "TypeError:true"
+        );
+        let reentrant = "(() => {
+            const re = Object.create(RegExp.prototype);
+            let fail = false;
+            Object.defineProperty(re, 'global', {
+                get() { if (fail) throw 42; return false } });
+            const read = (o) => o.flags;
+            for (let i = 0; i < 4; i++) read(re);
+            fail = true;
+            try { read(re); return 'no' }
+            catch (e) { return String(e) + ':' + (e === 42) }
+        })()";
+        assert_eq!(crate::eval_fresh(reentrant).expect("reentrant"), "42:true");
+        let elided = "(() => {
+            function readStack(o) { return o.stack }
+            const warm = {};
+            Error.captureStackTrace(warm);
+            readStack(warm);
+            function outer() {
+                function hide() {
+                    const target = {};
+                    Error.captureStackTrace(target, hide);
+                    return readStack(target);
+                }
+                return hide();
+            }
+            const text = outer();
+            return [text.includes('hide'), text.includes('outer')].join();
+        })()";
+        assert_eq!(crate::eval_fresh(elided).expect("elided"), "false,true");
+    }
+
+    #[test]
+    fn native_getters_keep_receiver_proxy_and_primitive_rules() {
+        let tag = "(() => {
+            const proto = {};
+            Object.defineProperty(proto, 'tag', { get: Object.prototype.toString });
+            const derived = Object.create(proto), array = [];
+            Object.setPrototypeOf(array, proto);
+            const read = (o) => o.tag;
+            for (let i = 0; i < 4; i++) { read(proto); read(derived); read(array) }
+            return [read(proto), read(derived), read(array)].join('|');
+        })()";
+        assert_eq!(
+            crate::eval_fresh(tag).expect("tag"),
+            "[object Object]|[object Object]|[object Array]"
+        );
+        let proxy = "(() => {
+            const read = (o) => o.size;
+            const map = new Map([[1, 2]]);
+            for (let i = 0; i < 4; i++) read(map);
+            const trap = new Proxy(map, { get(target, key, receiver) {
+                return key === 'size' ? 42 : Reflect.get(target, key, receiver) } });
+            const forwarding = new Proxy(map, {});
+            let caught;
+            try { read(forwarding) } catch (e) { caught = e.name }
+            return [read(trap), caught].join('|');
+        })()";
+        assert_eq!(crate::eval_fresh(proxy).expect("proxy"), "42|TypeError");
+        let primitive = "(() => {
+            Object.defineProperty(Number.prototype, 'tag', {
+                configurable: true, get: Object.prototype.toString });
+            Object.defineProperty(String.prototype, 'tag', {
+                configurable: true, get: Object.prototype.toString });
+            const read = (o) => o.tag;
+            const boxedN = new Number(1), boxedS = new String('a');
+            for (let i = 0; i < 4; i++) { read(boxedN); read(boxedS) }
+            return [read(boxedN), read(1), read(boxedS), read('a')].join('|');
+        })()";
+        assert_eq!(
+            crate::eval_fresh(primitive).expect("primitive"),
+            "[object Number]|[object Number]|[object String]|[object String]"
+        );
     }
 
     #[test]

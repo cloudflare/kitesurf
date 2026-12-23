@@ -164,6 +164,39 @@ fn own_accessors_are_found_in_every_kind_of_object() {
     assert_eq!(crate::eval_fresh(source).expect("own accessors"), "");
 }
 
+#[test]
+fn native_getters_stay_on_the_fast_path() {
+    assert_fast(
+        "var ab = new ArrayBuffer(16), dv = new DataView(ab), ta = new Uint16Array(4), \
+         map = new Map([[1, 2]]), set = new Set([1]); \
+         class SubMap extends Map {} var sub = new SubMap([[1, 2]]);",
+        "dv.byteLength; ta.byteLength; ab.byteLength; map.size; set.size; sub.size",
+    );
+}
+
+#[test]
+fn native_getter_cache_tracks_prototype_and_own_changes() {
+    let source = "(() => {
+        const dv = new DataView(new ArrayBuffer(16)), map = new Map([[1, 2]]);
+        const readDv = (o) => o.byteLength, readMap = (o) => o.size, seen = [];
+        for (let i = 0; i < 4; i++) seen.push(readDv(dv), readMap(map));
+        Object.defineProperty(Map.prototype, 'size', {
+            configurable: true, get() { return 99 } });
+        seen.push(readMap(map), readMap(map));
+        Object.defineProperty(Map.prototype, 'size', { configurable: true, value: 77 });
+        seen.push(readMap(map), readMap(map));
+        delete Map.prototype.size;
+        seen.push(readMap(map), readMap(map));
+        Object.defineProperty(dv, 'byteLength', { value: 5 });
+        seen.push(readDv(dv), readDv(dv));
+        return seen.map(String).join();
+    })()";
+    assert_eq!(
+        crate::eval_fresh(source).expect("native getters"),
+        "16,1,16,1,16,1,16,1,99,99,77,77,undefined,undefined,5,5"
+    );
+}
+
 /// A data site on a dictionary never asks for an accessor, so it reports no miss after warm-up.
 #[test]
 fn dictionary_data_sites_report_no_misses() {
