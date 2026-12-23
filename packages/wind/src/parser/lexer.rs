@@ -14,6 +14,10 @@ use crate::parser::PError as JsError;
 use crate::error::Span;
 use crate::parser::ast::RegExpFlags;
 
+fn syntax_at(message: &'static str, start: usize, end: usize) -> JsError {
+    JsError::syntax(message, Span::new(start as u32, end as u32))
+}
+
 const fn trivia_lut() -> [u8; 256] {
     let mut table = [0u8; 256];
     let mut i = 0usize;
@@ -139,6 +143,37 @@ pub enum Punct {
     NullishAssign,
 }
 
+const fn punct_lut() -> [Option<(Punct, bool)>; 256] {
+    let mut table = [None; 256];
+    table[b'{' as usize] = Some((Punct::LBrace, false));
+    table[b'}' as usize] = Some((Punct::RBrace, false));
+    table[b'(' as usize] = Some((Punct::LParen, false));
+    table[b')' as usize] = Some((Punct::RParen, false));
+    table[b'[' as usize] = Some((Punct::LBracket, false));
+    table[b']' as usize] = Some((Punct::RBracket, false));
+    table[b';' as usize] = Some((Punct::Semicolon, false));
+    table[b',' as usize] = Some((Punct::Comma, false));
+    table[b':' as usize] = Some((Punct::Colon, false));
+    table[b'~' as usize] = Some((Punct::Tilde, false));
+    table[b'.' as usize] = Some((Punct::Dot, true));
+    table[b'=' as usize] = Some((Punct::Assign, true));
+    table[b'+' as usize] = Some((Punct::Plus, true));
+    table[b'-' as usize] = Some((Punct::Minus, true));
+    table[b'*' as usize] = Some((Punct::Star, true));
+    table[b'/' as usize] = Some((Punct::Slash, true));
+    table[b'%' as usize] = Some((Punct::Percent, true));
+    table[b'!' as usize] = Some((Punct::Not, true));
+    table[b'<' as usize] = Some((Punct::Lt, true));
+    table[b'>' as usize] = Some((Punct::Gt, true));
+    table[b'&' as usize] = Some((Punct::BitAnd, true));
+    table[b'|' as usize] = Some((Punct::BitOr, true));
+    table[b'^' as usize] = Some((Punct::BitXor, true));
+    table[b'?' as usize] = Some((Punct::Question, true));
+    table
+}
+
+static PUNCT_START: [Option<(Punct, bool)>; 256] = punct_lut();
+
 /// Token kinds produced by the lexer.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum TokenKind {
@@ -203,10 +238,8 @@ impl<'a> Lexer<'a> {
     /// Creates a module lexer: Annex B HTML-like comments are SyntaxErrors, not comments.
     pub fn new_module(source: &'a str) -> Self {
         Self {
-            source,
-            bytes: source.as_bytes(),
-            pos: 0,
             forbid_html_comments: true,
+            ..Self::new(source)
         }
     }
 
@@ -275,141 +308,36 @@ impl<'a> Lexer<'a> {
             }
         };
         let start = pos;
-        let kind = if ident::is_ascii_ident_start(b) {
-            let mut end = start + 1;
-            end += ident::ascii_ident_len(&bytes[end..]);
-            if bytes.get(end).is_some_and(|&c| c == b'\\' || c >= 0x80) {
+        macro_rules! slow {
+            () => {{
                 self.pos = start as u32;
                 let kind = self.lex_token_slow(start)?;
                 pos = self.pos as usize;
                 kind
+            }};
+        }
+        let kind = if ident::is_ascii_ident_start(b) {
+            let mut end = start + 1;
+            end += swar::ascii_ident_continue_len(&bytes[end..]);
+            if bytes.get(end).is_some_and(|&c| c == b'\\' || c >= 0x80) {
+                slow!()
             } else {
                 pos = end;
-                match ident::keyword_tag(&bytes[start..end]) {
-                    Some(kw) => TokenKind::Keyword(kw),
-                    None => TokenKind::Ident { has_escape: false },
-                }
+                ident::keyword_or_ident(&bytes[start..end])
+            }
+        } else if let Some((base, extend)) = PUNCT_START[b as usize] {
+            if !extend {
+                pos = start + 1;
+                TokenKind::Punct(base)
+            } else if b == b'.' && bytes.get(start + 1).is_some_and(u8::is_ascii_digit) {
+                slow!()
+            } else {
+                let (punct, consumed) = lex_punct(bytes, start, base);
+                pos = start + consumed;
+                TokenKind::Punct(punct)
             }
         } else {
-            let next = bytes.get(start + 1).copied();
-            macro_rules! slow {
-                () => {{
-                    self.pos = start as u32;
-                    let kind = self.lex_token_slow(start)?;
-                    pos = self.pos as usize;
-                    kind
-                }};
-            }
-            macro_rules! punct1 {
-                ($p:expr) => {{
-                    pos = start + 1;
-                    TokenKind::Punct($p)
-                }};
-            }
-            match b {
-                b'{' => punct1!(Punct::LBrace),
-                b'}' => punct1!(Punct::RBrace),
-                b'(' => punct1!(Punct::LParen),
-                b')' => punct1!(Punct::RParen),
-                b'[' => punct1!(Punct::LBracket),
-                b']' => punct1!(Punct::RBracket),
-                b';' => punct1!(Punct::Semicolon),
-                b',' => punct1!(Punct::Comma),
-                b':' => punct1!(Punct::Colon),
-                b'~' => punct1!(Punct::Tilde),
-                b'.' => {
-                    if matches!(next, Some(b'.') | Some(b'0'..=b'9')) {
-                        slow!()
-                    } else {
-                        punct1!(Punct::Dot)
-                    }
-                }
-                b'=' => {
-                    if matches!(next, Some(b'=') | Some(b'>')) {
-                        slow!()
-                    } else {
-                        punct1!(Punct::Assign)
-                    }
-                }
-                b'+' => {
-                    if matches!(next, Some(b'+') | Some(b'=')) {
-                        slow!()
-                    } else {
-                        punct1!(Punct::Plus)
-                    }
-                }
-                b'-' => {
-                    if matches!(next, Some(b'-') | Some(b'=')) {
-                        slow!()
-                    } else {
-                        punct1!(Punct::Minus)
-                    }
-                }
-                b'*' => {
-                    if matches!(next, Some(b'*') | Some(b'=')) {
-                        slow!()
-                    } else {
-                        punct1!(Punct::Star)
-                    }
-                }
-                b'/' => {
-                    if matches!(next, Some(b'/') | Some(b'*') | Some(b'=')) {
-                        slow!()
-                    } else {
-                        punct1!(Punct::Slash)
-                    }
-                }
-                b'%' => {
-                    if next == Some(b'=') {
-                        slow!()
-                    } else {
-                        punct1!(Punct::Percent)
-                    }
-                }
-                b'!' => {
-                    if next == Some(b'=') {
-                        slow!()
-                    } else {
-                        punct1!(Punct::Not)
-                    }
-                }
-                b'<' => {
-                    if matches!(next, Some(b'<') | Some(b'=')) {
-                        slow!()
-                    } else {
-                        punct1!(Punct::Lt)
-                    }
-                }
-                b'>' => {
-                    if matches!(next, Some(b'>') | Some(b'=')) {
-                        slow!()
-                    } else {
-                        punct1!(Punct::Gt)
-                    }
-                }
-                b'&' => {
-                    if matches!(next, Some(b'&') | Some(b'=')) {
-                        slow!()
-                    } else {
-                        punct1!(Punct::BitAnd)
-                    }
-                }
-                b'|' => {
-                    if matches!(next, Some(b'|') | Some(b'=')) {
-                        slow!()
-                    } else {
-                        punct1!(Punct::BitOr)
-                    }
-                }
-                b'^' => {
-                    if next == Some(b'=') {
-                        slow!()
-                    } else {
-                        punct1!(Punct::BitXor)
-                    }
-                }
-                _ => slow!(),
-            }
+            slow!()
         };
         self.pos = pos as u32;
         let end = pos as u32;
@@ -440,10 +368,9 @@ impl<'a> Lexer<'a> {
         let bytes = self.bytes;
         match b {
             b'/' => matches!(bytes.get(pos + 1), Some(b'/') | Some(b'*')),
-            b'<' => bytes.get(pos + 1) == Some(&b'!') && bytes.get(pos..pos + 4) == Some(b"<!--"),
+            b'<' => bytes.get(pos..pos + 4) == Some(b"<!--"),
             b'-' => {
-                bytes.get(pos + 1) == Some(&b'-')
-                    && bytes.get(pos..pos + 3) == Some(b"-->")
+                bytes.get(pos..pos + 3) == Some(b"-->")
                     && (had_line_term || self.first_line_trivia_only(pos))
             }
             b'#' => pos == 0 && bytes.get(pos + 1) == Some(&b'!'),
@@ -481,50 +408,43 @@ impl<'a> Lexer<'a> {
                     pos = scan_line_comment(bytes, pos + 2);
                 }
                 b'/' if bytes.get(pos + 1) == Some(&b'*') => {
-                    self.pos = pos as u32;
-                    self.skip_block_comment(had_line_term)?;
-                    pos = self.pos as usize;
+                    let body = &bytes[pos + 2..];
+                    let Some(rel) = memmem::find(body, b"*/") else {
+                        return Err(syntax_at("Unterminated comment", pos, len));
+                    };
+                    if swar::has_line_terminator(&body[..rel]) {
+                        *had_line_term = true;
+                    }
+                    pos += 2 + rel + 2;
                 }
-                b'<' if bytes.get(pos + 1) == Some(&b'!')
-                    && bytes.get(pos..pos + 4) == Some(b"<!--") =>
-                {
+                b'<' | b'-' if self.starts_comment_or_unicode(pos, b, *had_line_term) => {
+                    let width = if b == b'<' { 4 } else { 3 };
                     if self.forbid_html_comments {
-                        return Err(JsError::syntax(
+                        return Err(syntax_at(
                             "HTML-like comments are not allowed in module code",
-                            Span::new(pos as u32, pos as u32 + 4),
+                            pos,
+                            pos + width,
                         ));
                     }
                     if !cfg!(feature = "annex-b") {
                         break;
                     }
-                    pos = scan_line_comment(bytes, pos + 4);
-                }
-                b'-' if bytes.get(pos + 1) == Some(&b'-')
-                    && bytes.get(pos..pos + 3) == Some(b"-->")
-                    && (*had_line_term || self.first_line_trivia_only(pos)) =>
-                {
-                    if self.forbid_html_comments {
-                        return Err(JsError::syntax(
-                            "HTML-like comments are not allowed in module code",
-                            Span::new(pos as u32, pos as u32 + 3),
-                        ));
-                    }
-                    if !cfg!(feature = "annex-b") {
-                        break;
-                    }
-                    pos = scan_line_comment(bytes, pos + 3);
+                    pos = scan_line_comment(bytes, pos + width);
                 }
                 b'#' if pos == 0 && bytes.get(pos + 1) == Some(&b'!') => {
                     pos = scan_line_comment(bytes, pos + 2);
                     *had_line_term = false;
                 }
                 _ if b >= 0x80 => {
-                    self.pos = pos as u32;
-                    if !self.consume_unicode_space(had_line_term)? {
-                        pos = self.pos as usize;
+                    let Some(ch) = self.source[pos..].chars().next() else {
+                        break;
+                    };
+                    if is_line_terminator_char(ch) {
+                        *had_line_term = true;
+                    } else if !is_whitespace_char(ch) {
                         break;
                     }
-                    pos = self.pos as usize;
+                    pos += ch.len_utf8();
                 }
                 _ => break,
             }
@@ -539,11 +459,9 @@ impl<'a> Lexer<'a> {
         let mut pos = 0usize;
         while pos < end {
             let b = bytes[pos];
-            if matches!(b, b' ' | b'\t' | 0x0B | 0x0C) {
+            if TRIVIA_START[b as usize] == 1 {
                 pos += 1;
-                continue;
-            }
-            if b == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+            } else if b == b'/' && bytes.get(pos + 1) == Some(&b'*') {
                 let body_start = pos + 2;
                 let Some(rel) = memmem::find(&bytes[body_start..], b"*/") else {
                     return false;
@@ -552,48 +470,17 @@ impl<'a> Lexer<'a> {
                     return false;
                 }
                 pos = body_start + rel + 2;
-                continue;
-            }
-            if b >= 0x80 {
+            } else if b >= 0x80 {
                 let ch = self.source[pos..].chars().next().unwrap_or('\0');
                 if !is_whitespace_char(ch) {
                     return false;
                 }
                 pos += ch.len_utf8();
-                continue;
+            } else {
+                return false;
             }
-            return false;
         }
         true
-    }
-
-    fn skip_block_comment(&mut self, had_line_term: &mut bool) -> Result<(), JsError> {
-        let start = self.pos as usize;
-        let body = &self.bytes[start + 2..];
-        let Some(rel) = memmem::find(body, b"*/") else {
-            return Err(JsError::syntax(
-                "Unterminated comment",
-                Span::new(start as u32, self.bytes.len() as u32),
-            ));
-        };
-        if swar::has_line_terminator(&body[..rel]) {
-            *had_line_term = true;
-        }
-        self.pos = (start + 2 + rel + 2) as u32;
-        Ok(())
-    }
-
-    fn consume_unicode_space(&mut self, had_line_term: &mut bool) -> Result<bool, JsError> {
-        let Some(ch) = self.source[self.pos as usize..].chars().next() else {
-            return Ok(false);
-        };
-        if is_line_terminator_char(ch) {
-            *had_line_term = true;
-        } else if !is_whitespace_char(ch) {
-            return Ok(false);
-        }
-        self.pos += ch.len_utf8() as u32;
-        Ok(true)
     }
 
     #[cold]
@@ -607,18 +494,8 @@ impl<'a> Lexer<'a> {
             b'.' if self.bytes.get(start + 1).is_some_and(u8::is_ascii_digit) => {
                 literals::lex_number(self, start)
             }
-            b'#' => {
-                let (end, kind) = ident::lex_ident(start, self.source, self.bytes, true)?;
-                self.pos = end as u32;
-                Ok(kind)
-            }
-            b'\\' => {
-                let (end, kind) = ident::lex_ident(start, self.source, self.bytes, false)?;
-                self.pos = end as u32;
-                Ok(kind)
-            }
-            b if ident::is_ascii_ident_start(b) => {
-                let (end, kind) = ident::lex_ident(start, self.source, self.bytes, false)?;
+            b if b == b'#' || b == b'\\' || ident::is_ascii_ident_start(b) => {
+                let (end, kind) = ident::lex_ident(start, self.source, self.bytes, b == b'#')?;
                 self.pos = end as u32;
                 Ok(kind)
             }
@@ -629,15 +506,19 @@ impl<'a> Lexer<'a> {
                     self.pos = end as u32;
                     Ok(kind)
                 } else {
-                    self.pos += ch.len_utf8() as u32;
-                    Err(JsError::syntax(
+                    self.pos = (start + ch.len_utf8()) as u32;
+                    Err(syntax_at(
                         "Invalid or unexpected token",
-                        Span::new(start as u32, self.pos),
+                        start,
+                        self.pos as usize,
                     ))
                 }
             }
             _ => {
-                let (kind, consumed) = lex_punct(self.bytes, start)?;
+                let Some((base, _)) = PUNCT_START[b as usize] else {
+                    return Err(syntax_at("Invalid or unexpected token", start, start + 1));
+                };
+                let (kind, consumed) = lex_punct(self.bytes, start, base);
                 self.pos = (start + consumed) as u32;
                 Ok(TokenKind::Punct(kind))
             }
@@ -664,148 +545,59 @@ impl<'a> Lexer<'a> {
     }
 }
 
-fn lex_punct(bytes: &[u8], start: usize) -> Result<(Punct, usize), JsError> {
+#[inline]
+fn third_eq(bytes: &[u8], start: usize, op: Punct, assign: Punct) -> (Punct, usize) {
+    if bytes.get(start + 2) == Some(&b'=') {
+        (assign, 3)
+    } else {
+        (op, 2)
+    }
+}
+
+fn lex_punct(bytes: &[u8], start: usize, base: Punct) -> (Punct, usize) {
     let b = bytes[start];
-    match b {
-        b'{' => Ok((Punct::LBrace, 1)),
-        b'}' => Ok((Punct::RBrace, 1)),
-        b'(' => Ok((Punct::LParen, 1)),
-        b')' => Ok((Punct::RParen, 1)),
-        b'[' => Ok((Punct::LBracket, 1)),
-        b']' => Ok((Punct::RBracket, 1)),
-        b';' => Ok((Punct::Semicolon, 1)),
-        b',' => Ok((Punct::Comma, 1)),
-        b':' => Ok((Punct::Colon, 1)),
-        b'~' => Ok((Punct::Tilde, 1)),
-        b'.' => {
-            if bytes.get(start + 1) == Some(&b'.') && bytes.get(start + 2) == Some(&b'.') {
-                Ok((Punct::Ellipsis, 3))
-            } else {
-                Ok((Punct::Dot, 1))
-            }
+    let Some(&next) = bytes.get(start + 1) else {
+        return (base, 1);
+    };
+    match (b, next) {
+        (b'.', b'.') if bytes.get(start + 2) == Some(&b'.') => (Punct::Ellipsis, 3),
+        (b'=', b'=') => third_eq(bytes, start, Punct::EqEq, Punct::EqEqEq),
+        (b'=', b'>') => (Punct::Arrow, 2),
+        (b'!', b'=') => third_eq(bytes, start, Punct::Neq, Punct::NeqEq),
+        (b'+', b'+') => (Punct::PlusPlus, 2),
+        (b'+', b'=') => (Punct::PlusAssign, 2),
+        (b'-', b'-') => (Punct::MinusMinus, 2),
+        (b'-', b'=') => (Punct::MinusAssign, 2),
+        (b'*', b'*') => third_eq(bytes, start, Punct::StarStar, Punct::StarStarAssign),
+        (b'*', b'=') => (Punct::StarAssign, 2),
+        (b'/', b'=') => (Punct::SlashAssign, 2),
+        (b'%', b'=') => (Punct::PercentAssign, 2),
+        (b'<', b'<') => third_eq(bytes, start, Punct::Shl, Punct::ShlAssign),
+        (b'<', b'=') => (Punct::Le, 2),
+        (b'>', b'>') => match bytes.get(start + 2).copied() {
+            Some(b'>') if bytes.get(start + 3) == Some(&b'=') => (Punct::UshrAssign, 4),
+            Some(b'>') => (Punct::Ushr, 3),
+            Some(b'=') => (Punct::ShrAssign, 3),
+            _ => (Punct::Shr, 2),
+        },
+        (b'>', b'=') => (Punct::Ge, 2),
+        (b'&', b'&') => third_eq(bytes, start, Punct::AndAnd, Punct::AndAndAssign),
+        (b'&', b'=') => (Punct::BitAndAssign, 2),
+        (b'|', b'|') => third_eq(bytes, start, Punct::OrOr, Punct::OrOrAssign),
+        (b'|', b'=') => (Punct::BitOrAssign, 2),
+        (b'^', b'=') => (Punct::BitXorAssign, 2),
+        (b'?', b'?') => third_eq(bytes, start, Punct::QuestionQuestion, Punct::NullishAssign),
+        (b'?', b'.') if !bytes.get(start + 2).is_some_and(u8::is_ascii_digit) => {
+            (Punct::QuestionDot, 2)
         }
-        b'=' => match bytes.get(start + 1).copied() {
-            Some(b'=') => Ok(if bytes.get(start + 2) == Some(&b'=') {
-                (Punct::EqEqEq, 3)
-            } else {
-                (Punct::EqEq, 2)
-            }),
-            Some(b'>') => Ok((Punct::Arrow, 2)),
-            _ => Ok((Punct::Assign, 1)),
-        },
-        b'!' => match bytes.get(start + 1).copied() {
-            Some(b'=') => Ok(if bytes.get(start + 2) == Some(&b'=') {
-                (Punct::NeqEq, 3)
-            } else {
-                (Punct::Neq, 2)
-            }),
-            _ => Ok((Punct::Not, 1)),
-        },
-        b'+' => match bytes.get(start + 1).copied() {
-            Some(b'+') => Ok((Punct::PlusPlus, 2)),
-            Some(b'=') => Ok((Punct::PlusAssign, 2)),
-            _ => Ok((Punct::Plus, 1)),
-        },
-        b'-' => match bytes.get(start + 1).copied() {
-            Some(b'-') => Ok((Punct::MinusMinus, 2)),
-            Some(b'=') => Ok((Punct::MinusAssign, 2)),
-            _ => Ok((Punct::Minus, 1)),
-        },
-        b'*' => match bytes.get(start + 1).copied() {
-            Some(b'*') => Ok(if bytes.get(start + 2) == Some(&b'=') {
-                (Punct::StarStarAssign, 3)
-            } else {
-                (Punct::StarStar, 2)
-            }),
-            Some(b'=') => Ok((Punct::StarAssign, 2)),
-            _ => Ok((Punct::Star, 1)),
-        },
-        b'/' => Ok(if bytes.get(start + 1) == Some(&b'=') {
-            (Punct::SlashAssign, 2)
-        } else {
-            (Punct::Slash, 1)
-        }),
-        b'%' => Ok(if bytes.get(start + 1) == Some(&b'=') {
-            (Punct::PercentAssign, 2)
-        } else {
-            (Punct::Percent, 1)
-        }),
-        b'<' => match bytes.get(start + 1).copied() {
-            Some(b'<') => Ok(if bytes.get(start + 2) == Some(&b'=') {
-                (Punct::ShlAssign, 3)
-            } else {
-                (Punct::Shl, 2)
-            }),
-            Some(b'=') => Ok((Punct::Le, 2)),
-            _ => Ok((Punct::Lt, 1)),
-        },
-        b'>' => match bytes.get(start + 1).copied() {
-            Some(b'>') => match bytes.get(start + 2).copied() {
-                Some(b'>') => Ok(if bytes.get(start + 3) == Some(&b'=') {
-                    (Punct::UshrAssign, 4)
-                } else {
-                    (Punct::Ushr, 3)
-                }),
-                Some(b'=') => Ok((Punct::ShrAssign, 3)),
-                _ => Ok((Punct::Shr, 2)),
-            },
-            Some(b'=') => Ok((Punct::Ge, 2)),
-            _ => Ok((Punct::Gt, 1)),
-        },
-        b'&' => match bytes.get(start + 1).copied() {
-            Some(b'&') => Ok(if bytes.get(start + 2) == Some(&b'=') {
-                (Punct::AndAndAssign, 3)
-            } else {
-                (Punct::AndAnd, 2)
-            }),
-            Some(b'=') => Ok((Punct::BitAndAssign, 2)),
-            _ => Ok((Punct::BitAnd, 1)),
-        },
-        b'|' => match bytes.get(start + 1).copied() {
-            Some(b'|') => Ok(if bytes.get(start + 2) == Some(&b'=') {
-                (Punct::OrOrAssign, 3)
-            } else {
-                (Punct::OrOr, 2)
-            }),
-            Some(b'=') => Ok((Punct::BitOrAssign, 2)),
-            _ => Ok((Punct::BitOr, 1)),
-        },
-        b'^' => Ok(if bytes.get(start + 1) == Some(&b'=') {
-            (Punct::BitXorAssign, 2)
-        } else {
-            (Punct::BitXor, 1)
-        }),
-        b'?' => match bytes.get(start + 1).copied() {
-            Some(b'?') => Ok(if bytes.get(start + 2) == Some(&b'=') {
-                (Punct::NullishAssign, 3)
-            } else {
-                (Punct::QuestionQuestion, 2)
-            }),
-            Some(b'.') if !bytes.get(start + 2).is_some_and(|&c| c.is_ascii_digit()) => {
-                Ok((Punct::QuestionDot, 2))
-            }
-            _ => Ok((Punct::Question, 1)),
-        },
-        _ => Err(JsError::syntax(
-            "Invalid or unexpected token",
-            Span::new(start as u32, start as u32 + 1),
-        )),
+        _ => (base, 1),
     }
 }
 
 fn scan_line_comment(bytes: &[u8], start: usize) -> usize {
     let rest = &bytes[start..];
-    let split = match memchr2(b'\n', b'\r', rest) {
-        Some(idx) => {
-            if let Some(ls) = swar::find_ls_ps(&rest[..idx]) {
-                ls
-            } else {
-                idx
-            }
-        }
-        None => swar::find_ls_ps(rest).unwrap_or(rest.len()),
-    };
-    start + split
+    let line_end = memchr2(b'\n', b'\r', rest).unwrap_or(rest.len());
+    start + swar::find_ls_ps(&rest[..line_end]).unwrap_or(line_end)
 }
 
 /// Returns `true` for ECMAScript line terminator characters.

@@ -6,13 +6,15 @@
 
 use smallvec::SmallVec;
 
-use super::ident::is_ident_start_char;
+use super::ident::{hex_val, is_ascii_ident_start, is_ident_start_char};
+use super::swar::ascii_ident_continue_len;
+use super::syntax_at;
 use super::{is_line_terminator_char, Lexer, Token, TokenKind};
-use crate::parser::PError as JsError;
 use crate::error::Span;
+use crate::parser::PError as JsError;
 use crate::parser::ast::RegExpFlags;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct RadixBits {
     sig: u64,
     bits: u32,
@@ -22,16 +24,6 @@ struct RadixBits {
 }
 
 impl RadixBits {
-    fn new() -> Self {
-        Self {
-            sig: 0,
-            bits: 0,
-            dropped: 0,
-            sticky: false,
-            started: false,
-        }
-    }
-
     fn push_bit(&mut self, bit: u8) {
         if !self.started {
             if bit == 0 {
@@ -59,8 +51,7 @@ impl RadixBits {
             return 0.0;
         }
         if self.bits <= 53 {
-            let exp = self.dropped as i64;
-            return ldexp(self.sig as f64, exp);
+            return ldexp(self.sig as f64, self.dropped as i64);
         }
         let shift = self.bits - 53;
         let mask = (1u64 << shift) - 1;
@@ -92,12 +83,7 @@ fn ldexp(value: f64, exp: i64) -> f64 {
 
 #[inline]
 fn digit_value(b: u8, radix: u32) -> Option<u32> {
-    let v = match b {
-        b'0'..=b'9' => u32::from(b - b'0'),
-        b'a'..=b'f' => u32::from(b - b'a' + 10),
-        b'A'..=b'F' => u32::from(b - b'A' + 10),
-        _ => return None,
-    };
+    let v = u32::from(hex_val(b)?);
     (v < radix).then_some(v)
 }
 
@@ -114,24 +100,19 @@ pub(super) fn lex_number(lexer: &mut Lexer, start: usize) -> Result<TokenKind, J
             return lex_leading_zero(lexer, start);
         }
         if next == b'_' {
-            return Err(JsError::syntax(
+            return Err(syntax_at(
                 "Numeric separator is not allowed after leading zero",
-                Span::new(start as u32, start as u32 + 2),
+                start,
+                start + 2,
             ));
         }
     }
-    let end = lex_decimal(lexer, start)?;
-    let mut is_bigint = false;
-    let mut scan_end = end;
-    if bytes.get(scan_end) == Some(&b'n')
-        && !bytes[start..scan_end].contains(&b'.')
-        && !bytes[start..scan_end]
+    let end = lex_decimal(bytes, start)?;
+    let is_bigint = bytes.get(end) == Some(&b'n')
+        && !bytes[start..end]
             .iter()
-            .any(|b| matches!(b, b'e' | b'E'))
-    {
-        is_bigint = true;
-        scan_end += 1;
-    }
+            .any(|b| matches!(b, b'.' | b'e' | b'E'));
+    let scan_end = end + usize::from(is_bigint);
     check_numeric_follow(lexer.source, scan_end, start)?;
     lexer.pos = scan_end as u32;
     if is_bigint {
@@ -166,37 +147,21 @@ fn parse_decimal_slice(slice: &[u8], start: usize) -> Result<f64, JsError> {
     {
         clean.insert(dot + 1, b'0');
     }
-    let text = std::str::from_utf8(&clean).map_err(|_| {
-        JsError::syntax(
-            "Invalid or unexpected token",
-            Span::new(start as u32, (start + slice.len()) as u32),
-        )
-    })?;
-    fast_float2::parse::<f64, _>(text).map_err(|_| {
-        JsError::syntax(
-            "Invalid or unexpected token",
-            Span::new(start as u32, (start + slice.len()) as u32),
-        )
-    })
+    let text = std::str::from_utf8(&clean)
+        .map_err(|_| syntax_at("Invalid or unexpected token", start, start + slice.len()))?;
+    fast_float2::parse::<f64, _>(text)
+        .map_err(|_| syntax_at("Invalid or unexpected token", start, start + slice.len()))
 }
 
-fn lex_decimal(lexer: &mut Lexer, start: usize) -> Result<usize, JsError> {
-    let bytes = lexer.bytes;
+fn lex_decimal(bytes: &[u8], start: usize) -> Result<usize, JsError> {
     let mut i = start;
-    let mut has_int_digits = false;
     if bytes.get(i).is_some_and(u8::is_ascii_digit) {
         i = scan_decimal_digits(bytes, i, start)?;
-        has_int_digits = true;
     }
     if bytes.get(i) == Some(&b'.') {
         i += 1;
         if bytes.get(i).is_some_and(u8::is_ascii_digit) {
             i = scan_decimal_digits(bytes, i, start)?;
-        } else if !has_int_digits {
-            return Err(JsError::syntax(
-                "Invalid or unexpected token",
-                Span::new(start as u32, i as u32),
-            ));
         }
     }
     if matches!(bytes.get(i), Some(b'e' | b'E')) {
@@ -205,10 +170,7 @@ fn lex_decimal(lexer: &mut Lexer, start: usize) -> Result<usize, JsError> {
             i += 1;
         }
         if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            return Err(JsError::syntax(
-                "Invalid exponent",
-                Span::new(start as u32, i as u32),
-            ));
+            return Err(syntax_at("Invalid exponent", start, i));
         }
         i = scan_decimal_digits(bytes, i, start)?;
     }
@@ -216,30 +178,19 @@ fn lex_decimal(lexer: &mut Lexer, start: usize) -> Result<usize, JsError> {
 }
 
 fn scan_decimal_digits(bytes: &[u8], mut i: usize, start: usize) -> Result<usize, JsError> {
-    let mut seen = false;
     while let Some(&b) = bytes.get(i) {
         if b.is_ascii_digit() {
-            seen = true;
             i += 1;
             continue;
         }
         if b == b'_' {
-            if !seen || !bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-                return Err(JsError::syntax(
-                    "Invalid numeric separator",
-                    Span::new(start as u32, (i + 1) as u32),
-                ));
+            if !bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                return Err(syntax_at("Invalid numeric separator", start, i + 1));
             }
             i += 1;
             continue;
         }
         break;
-    }
-    if !seen {
-        return Err(JsError::syntax(
-            "Invalid or unexpected token",
-            Span::new(start as u32, i as u32),
-        ));
     }
     Ok(i)
 }
@@ -247,35 +198,33 @@ fn scan_decimal_digits(bytes: &[u8], mut i: usize, start: usize) -> Result<usize
 fn lex_leading_zero(lexer: &mut Lexer, start: usize) -> Result<TokenKind, JsError> {
     let bytes = lexer.bytes;
     let mut i = start;
-    while bytes
-        .get(i)
-        .is_some_and(|b| b.is_ascii_digit() || *b == b'_')
-    {
-        if bytes[i] == b'_' {
-            return Err(JsError::syntax(
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_digit() {
+            i += 1;
+        } else if b == b'_' {
+            return Err(syntax_at(
                 "Numeric separator is not allowed in legacy literals",
-                Span::new(start as u32, (i + 1) as u32),
+                start,
+                i + 1,
             ));
+        } else {
+            break;
         }
-        i += 1;
     }
-    let octal = bytes[start..i].iter().all(|b| (b'0'..=b'7').contains(b));
+    let octal = bytes[start..i].iter().all(|&b| b <= b'7');
     if !octal {
         // An 8 or a 9 makes the literal decimal, so it can have a fraction and an exponent.
         // Behind an octal one, a dot starts a property access.
-        i = lex_decimal(lexer, start)?;
+        i = lex_decimal(bytes, start)?;
     }
     if bytes.get(i) == Some(&b'n') {
-        return Err(JsError::syntax(
-            "Invalid or unexpected token",
-            Span::new(start as u32, (i + 1) as u32),
-        ));
+        return Err(syntax_at("Invalid or unexpected token", start, i + 1));
     }
     check_numeric_follow(lexer.source, i, start)?;
     lexer.pos = i as u32;
     let digits = &bytes[start..i];
     if octal {
-        let mut bits = RadixBits::new();
+        let mut bits = RadixBits::default();
         for &b in digits {
             bits.feed(u32::from(b - b'0'), 3);
         }
@@ -300,7 +249,7 @@ fn lex_radix(lexer: &mut Lexer, start: usize, prefix: u8) -> Result<TokenKind, J
     };
     let mut i = start + 2;
     let mut seen = false;
-    let mut bits = RadixBits::new();
+    let mut bits = RadixBits::default();
     let mut last_was_digit = false;
     while let Some(&b) = bytes.get(i) {
         if let Some(d) = digit_value(b, radix) {
@@ -316,10 +265,7 @@ fn lex_radix(lexer: &mut Lexer, start: usize, prefix: u8) -> Result<TokenKind, J
                 .and_then(|c| digit_value(*c, radix))
                 .is_some();
             if !last_was_digit || !next_ok {
-                return Err(JsError::syntax(
-                    "Invalid numeric separator",
-                    Span::new(start as u32, (i + 1) as u32),
-                ));
+                return Err(syntax_at("Invalid numeric separator", start, i + 1));
             }
             last_was_digit = false;
             i += 1;
@@ -328,10 +274,7 @@ fn lex_radix(lexer: &mut Lexer, start: usize, prefix: u8) -> Result<TokenKind, J
         break;
     }
     if !seen {
-        return Err(JsError::syntax(
-            "Invalid or unexpected token",
-            Span::new(start as u32, i as u32),
-        ));
+        return Err(syntax_at("Invalid or unexpected token", start, i));
     }
     let is_bigint = bytes.get(i) == Some(&b'n');
     if is_bigint {
@@ -357,15 +300,36 @@ fn check_numeric_follow(source: &str, end: usize, start: usize) -> Result<(), Js
         let ch = source[end..].chars().next().unwrap_or('\0');
         is_ident_start_char(ch)
     } else {
-        b == b'\\' || b == b'$' || b == b'_' || b.is_ascii_alphabetic()
+        b == b'\\' || is_ascii_ident_start(b)
     };
     if !ident_start {
         return Ok(());
     }
-    Err(JsError::syntax(
+    Err(syntax_at(
         "Identifier directly after number",
-        Span::new(start as u32, (end + 1) as u32),
+        start,
+        end + 1,
     ))
+}
+
+fn line_term_error(pos: usize, width: usize) -> JsError {
+    syntax_at(
+        "Line terminator not allowed in regular expression literal",
+        pos,
+        pos + width,
+    )
+}
+
+fn regexp_char_len(source: &str, pos: usize) -> Result<usize, JsError> {
+    let ch = source[pos..].chars().next().unwrap_or('\0');
+    if is_line_terminator_char(ch) {
+        return Err(line_term_error(pos, ch.len_utf8()));
+    }
+    Ok(ch.len_utf8())
+}
+
+fn regexp_flags_error(start: usize, end: usize) -> JsError {
+    syntax_at("Invalid regular expression flags", start, end)
 }
 
 /// Lexes a RegExp literal starting at the current `/` position.
@@ -377,79 +341,50 @@ pub(super) fn lex_regexp(lexer: &mut Lexer) -> Result<Token, JsError> {
     let mut in_class = false;
     let body_end;
     loop {
-        let Some(&b) = bytes.get(i) else {
-            return Err(JsError::syntax(
+        let Some(&first) = bytes.get(i) else {
+            return Err(syntax_at(
                 "Invalid regular expression: missing /",
-                Span::new(start as u32, bytes.len() as u32),
+                start,
+                bytes.len(),
             ));
         };
-        match b {
-            b'\\' => {
-                i += 1;
-                let Some(&esc) = bytes.get(i) else {
-                    return Err(JsError::syntax(
-                        "Invalid regular expression: missing /",
-                        Span::new(start as u32, bytes.len() as u32),
-                    ));
-                };
-                if esc >= 0x80 {
-                    let ch = source[i..].chars().next().unwrap_or('\0');
-                    if is_line_terminator_char(ch) {
-                        return Err(JsError::syntax(
-                            "Line terminator not allowed in regular expression literal",
-                            Span::new(i as u32, (i + ch.len_utf8()) as u32),
-                        ));
-                    }
-                    i += ch.len_utf8();
-                } else {
-                    if esc == b'\n' || esc == b'\r' {
-                        return Err(JsError::syntax(
-                            "Line terminator not allowed in regular expression literal",
-                            Span::new(i as u32, i as u32 + 1),
-                        ));
-                    }
-                    i += 1;
-                }
-            }
-            b'\n' | b'\r' => {
-                return Err(JsError::syntax(
-                    "Line terminator not allowed in regular expression literal",
-                    Span::new(i as u32, i as u32 + 1),
+        let escaped = first == b'\\';
+        let b = if escaped {
+            i += 1;
+            let Some(&esc) = bytes.get(i) else {
+                return Err(syntax_at(
+                    "Invalid regular expression: missing /",
+                    start,
+                    bytes.len(),
                 ));
-            }
-            b'[' => {
-                in_class = true;
-                i += 1;
-            }
-            b']' => {
-                in_class = false;
-                i += 1;
-            }
-            b'/' if !in_class => {
-                body_end = i;
-                i += 1;
-                break;
-            }
-            b if b >= 0x80 => {
-                let ch = source[i..].chars().next().unwrap_or('\0');
-                if is_line_terminator_char(ch) {
-                    return Err(JsError::syntax(
-                        "Line terminator not allowed in regular expression literal",
-                        Span::new(i as u32, (i + ch.len_utf8()) as u32),
-                    ));
-                }
-                i += ch.len_utf8();
-            }
-            _ => i += 1,
+            };
+            esc
+        } else {
+            first
+        };
+        if b == b'\n' || b == b'\r' {
+            return Err(line_term_error(i, 1));
         }
-    }
-    let flags_start = i;
-    while bytes
-        .get(i)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
-    {
+        if b >= 0x80 {
+            i += regexp_char_len(source, i)?;
+            continue;
+        }
+        if !escaped {
+            match b {
+                b'[' => in_class = true,
+                b']' => in_class = false,
+                b'/' if !in_class => {
+                    body_end = i;
+                    i += 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
         i += 1;
     }
+    let flags_start = i;
+    i += ascii_ident_continue_len(&bytes[i..]);
     let flags = parse_regexp_flags(&bytes[flags_start..i], flags_start)?;
     lexer.pos = i as u32;
     Ok(Token {
@@ -474,26 +409,15 @@ fn parse_regexp_flags(flags: &[u8], offset: usize) -> Result<RegExpFlags, JsErro
             b'u' => RegExpFlags::UNICODE,
             b'v' => RegExpFlags::UNICODE_SETS,
             b'y' => RegExpFlags::STICKY,
-            _ => {
-                return Err(JsError::syntax(
-                    "Invalid regular expression flags",
-                    Span::new((offset + idx) as u32, (offset + idx + 1) as u32),
-                ));
-            }
+            _ => 0,
         };
-        if bits & bit != 0 {
-            return Err(JsError::syntax(
-                "Invalid regular expression flags",
-                Span::new((offset + idx) as u32, (offset + idx + 1) as u32),
-            ));
+        if bit == 0 || bits & bit != 0 {
+            return Err(regexp_flags_error(offset + idx, offset + idx + 1));
         }
         bits |= bit;
     }
     if bits & RegExpFlags::UNICODE != 0 && bits & RegExpFlags::UNICODE_SETS != 0 {
-        return Err(JsError::syntax(
-            "Invalid regular expression flags",
-            Span::new(offset as u32, (offset + flags.len()) as u32),
-        ));
+        return Err(regexp_flags_error(offset, offset + flags.len()));
     }
     Ok(RegExpFlags(bits))
 }
