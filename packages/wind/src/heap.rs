@@ -296,12 +296,6 @@ impl ObjHeader {
         self.flags & FLAG_EXTENSIBLE != 0
     }
 
-    /// Returns `true` when the object is a native host object or function.
-    #[inline(always)]
-    pub const fn is_host(&self) -> bool {
-        matches!(self.kind, ObjectKind::Host)
-    }
-
     /// Returns the native host handle stored in `payload`.
     #[inline(always)]
     pub const fn host_handle(&self) -> HostHandle {

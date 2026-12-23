@@ -18,7 +18,7 @@ fn range_error(message: &'static str) -> JsError {
     JsError::new(ErrorKind::RangeError, message)
 }
 
-fn is_js_whitespace(c: char) -> bool {
+pub(super) fn is_js_whitespace(c: char) -> bool {
     matches!(
         c,
         '\u{0009}'
@@ -409,7 +409,7 @@ fn format_precision(negative: bool, digits: &str, exponent: i32, precision: u32)
     out
 }
 
-fn digit_value(byte: u8, radix: u8) -> Option<u32> {
+pub(super) fn digit_value(byte: u8, radix: u8) -> Option<u32> {
     let value = match byte {
         b'0'..=b'9' => u32::from(byte - b'0'),
         b'a'..=b'z' => u32::from(byte - b'a' + 10),

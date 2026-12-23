@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 
 use num_bigint::{BigInt, BigUint, Sign};
 
+use super::number_ops::{digit_value, is_js_whitespace};
 use crate::builtins::bigint_div::{self, DivisionScratch};
 use crate::error::{ErrorKind, JsError};
 
@@ -15,38 +16,6 @@ const MAX_BIGINT_BITS: u64 = 1_000_000_000;
 
 fn range_error(message: &'static str) -> JsError {
     JsError::new(ErrorKind::RangeError, message)
-}
-
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\u{0009}'
-            | '\u{000A}'
-            | '\u{000B}'
-            | '\u{000C}'
-            | '\u{000D}'
-            | '\u{0020}'
-            | '\u{00A0}'
-            | '\u{1680}'
-            | '\u{2000}'
-            ..='\u{200A}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-                | '\u{FEFF}'
-    )
-}
-
-fn digit_value(byte: u8, radix: u8) -> Option<u32> {
-    let value = match byte {
-        b'0'..=b'9' => u32::from(byte - b'0'),
-        b'a'..=b'z' => u32::from(byte - b'a' + 10),
-        b'A'..=b'Z' => u32::from(byte - b'A' + 10),
-        _ => return None,
-    };
-    (value < u32::from(radix)).then_some(value)
 }
 
 /// Adds two BigInts.

@@ -5,7 +5,6 @@
 //! Builtin function metadata, property attributes, and install-phase helpers.
 
 use std::cell::Cell;
-use std::sync::OnceLock;
 
 use crate::atom::Atom;
 use crate::heap::{FLAG_CTOR, ObjectKind};
@@ -239,16 +238,10 @@ fn method_length(vm: &mut Vm, target: Value, name: &str) -> u32 {
 }
 
 fn length_by_name(name: &str) -> Option<u32> {
-    static SORTED: OnceLock<Vec<(&'static str, u32)>> = OnceLock::new();
-    let table = SORTED.get_or_init(|| {
-        let mut entries = NAME_LENGTHS.to_vec();
-        entries.sort_unstable_by_key(|&(entry, _)| entry);
-        entries
-    });
-    table
+    NAME_LENGTHS
         .binary_search_by(|&(entry, _)| entry.cmp(name))
         .ok()
-        .map(|index| table[index].1)
+        .map(|index| NAME_LENGTHS[index].1)
 }
 
 fn native_name(vm: &Vm, atom: Atom) -> String {
@@ -324,7 +317,63 @@ pub(crate) fn normalize_native_metadata(vm: &mut Vm, _host: &mut dyn HostHooks<V
     }
 }
 
+/// Builtin name to spec `length`. Must stay sorted in `str::cmp` order; the check below
+/// makes an unsorted or duplicate entry a compile error.
 const NAME_LENGTHS: &[(&str, u32)] = &[
+    ("AggregateError", 2),
+    ("Array", 1),
+    ("ArrayBuffer", 1),
+    ("BigInt", 1),
+    ("BigInt64Array", 3),
+    ("BigUint64Array", 3),
+    ("Boolean", 1),
+    ("DataView", 1),
+    ("Date", 7),
+    ("Error", 1),
+    ("EvalError", 1),
+    ("FinalizationRegistry", 1),
+    ("Float16Array", 3),
+    ("Float32Array", 3),
+    ("Float64Array", 3),
+    ("Function", 1),
+    ("Int16Array", 3),
+    ("Int32Array", 3),
+    ("Int8Array", 3),
+    ("Map", 0),
+    ("Number", 1),
+    ("Object", 1),
+    ("Promise", 1),
+    ("Proxy", 2),
+    ("RangeError", 1),
+    ("ReferenceError", 1),
+    ("RegExp", 2),
+    ("Set", 0),
+    ("SharedArrayBuffer", 1),
+    ("String", 1),
+    ("SuppressedError", 3),
+    ("Symbol", 0),
+    ("SyntaxError", 1),
+    ("TypeError", 1),
+    ("URIError", 1),
+    ("UTC", 7),
+    ("Uint16Array", 3),
+    ("Uint32Array", 3),
+    ("Uint8Array", 3),
+    ("Uint8ClampedArray", 3),
+    ("WeakMap", 0),
+    ("WeakRef", 1),
+    ("WeakSet", 0),
+    ("[Symbol.asyncDispose]", 0),
+    ("[Symbol.asyncIterator]", 0),
+    ("[Symbol.dispose]", 0),
+    ("[Symbol.hasInstance]", 1),
+    ("[Symbol.iterator]", 0),
+    ("[Symbol.matchAll]", 1),
+    ("[Symbol.match]", 1),
+    ("[Symbol.replace]", 2),
+    ("[Symbol.search]", 1),
+    ("[Symbol.split]", 2),
+    ("[Symbol.toPrimitive]", 1),
     ("__defineGetter__", 2),
     ("__defineSetter__", 2),
     ("__lookupGetter__", 1),
@@ -333,30 +382,23 @@ const NAME_LENGTHS: &[(&str, u32)] = &[
     ("acos", 1),
     ("acosh", 1),
     ("add", 1),
-    ("AggregateError", 2),
     ("all", 1),
     ("allSettled", 1),
     ("anchor", 1),
     ("any", 1),
     ("apply", 2),
-    ("Array", 1),
-    ("ArrayBuffer", 1),
+    ("asIntN", 2),
+    ("asUintN", 2),
     ("asin", 1),
     ("asinh", 1),
-    ("asIntN", 2),
     ("assign", 2),
-    ("asUintN", 2),
     ("at", 1),
     ("atan", 1),
     ("atan2", 2),
     ("atanh", 1),
     ("big", 0),
-    ("BigInt", 1),
-    ("BigInt64Array", 3),
-    ("BigUint64Array", 3),
     ("blink", 0),
     ("bold", 0),
-    ("Boolean", 1),
     ("catch", 1),
     ("cbrt", 1),
     ("ceil", 1),
@@ -372,24 +414,20 @@ const NAME_LENGTHS: &[(&str, u32)] = &[
     ("cos", 1),
     ("cosh", 1),
     ("create", 2),
-    ("DataView", 1),
-    ("Date", 7),
     ("decodeURI", 1),
     ("decodeURIComponent", 1),
     ("defineProperties", 2),
     ("defineProperty", 3),
     ("delete", 1),
     ("deleteProperty", 2),
-    ("difference", 1),
     ("deref", 0),
+    ("difference", 1),
     ("encodeURI", 1),
     ("encodeURIComponent", 1),
     ("endsWith", 1),
     ("entries", 0),
-    ("Error", 1),
     ("escape", 1),
     ("eval", 1),
-    ("EvalError", 1),
     ("every", 1),
     ("exec", 1),
     ("exp", 1),
@@ -397,7 +435,6 @@ const NAME_LENGTHS: &[(&str, u32)] = &[
     ("f16round", 1),
     ("fill", 1),
     ("filter", 1),
-    ("FinalizationRegistry", 1),
     ("finally", 1),
     ("find", 1),
     ("findIndex", 1),
@@ -406,9 +443,6 @@ const NAME_LENGTHS: &[(&str, u32)] = &[
     ("fixed", 0),
     ("flat", 0),
     ("flatMap", 1),
-    ("Float16Array", 3),
-    ("Float32Array", 3),
-    ("Float64Array", 3),
     ("floor", 1),
     ("fontcolor", 1),
     ("fontsize", 1),
@@ -422,7 +456,6 @@ const NAME_LENGTHS: &[(&str, u32)] = &[
     ("fromEntries", 1),
     ("fromHex", 1),
     ("fround", 1),
-    ("Function", 1),
     ("get", 1),
     ("getDate", 0),
     ("getDay", 0),
@@ -457,9 +490,6 @@ const NAME_LENGTHS: &[(&str, u32)] = &[
     ("imul", 2),
     ("includes", 1),
     ("indexOf", 1),
-    ("Int16Array", 3),
-    ("Int32Array", 3),
-    ("Int8Array", 3),
     ("intersection", 1),
     ("is", 2),
     ("isArray", 1),
@@ -490,15 +520,12 @@ const NAME_LENGTHS: &[(&str, u32)] = &[
     ("log1p", 1),
     ("log2", 1),
     ("map", 1),
-    ("Map", 0),
     ("match", 1),
     ("matchAll", 1),
     ("max", 2),
     ("min", 2),
     ("normalize", 0),
     ("now", 0),
-    ("Number", 1),
-    ("Object", 1),
     ("of", 0),
     ("other", 1),
     ("ownKeys", 1),
@@ -510,20 +537,15 @@ const NAME_LENGTHS: &[(&str, u32)] = &[
     ("pop", 0),
     ("pow", 2),
     ("preventExtensions", 1),
-    ("Promise", 1),
     ("propertyIsEnumerable", 1),
-    ("Proxy", 2),
     ("push", 1),
     ("queueMicrotask", 1),
     ("race", 1),
     ("random", 0),
-    ("RangeError", 1),
     ("raw", 1),
     ("rawJSON", 1),
     ("reduce", 1),
     ("reduceRight", 1),
-    ("ReferenceError", 1),
-    ("RegExp", 2),
     ("register", 2),
     ("reject", 1),
     ("repeat", 1),
@@ -537,7 +559,6 @@ const NAME_LENGTHS: &[(&str, u32)] = &[
     ("seal", 1),
     ("search", 1),
     ("set", 2),
-    ("Set", 0),
     ("setDate", 1),
     ("setFromBase64", 1),
     ("setFromHex", 1),
@@ -557,7 +578,6 @@ const NAME_LENGTHS: &[(&str, u32)] = &[
     ("setUTCMonth", 2),
     ("setUTCSeconds", 2),
     ("setYear", 1),
-    ("SharedArrayBuffer", 1),
     ("shift", 0),
     ("sign", 1),
     ("sin", 1),
@@ -571,17 +591,13 @@ const NAME_LENGTHS: &[(&str, u32)] = &[
     ("sqrt", 1),
     ("startsWith", 1),
     ("strike", 0),
-    ("String", 1),
     ("stringify", 3),
     ("sub", 0),
     ("subarray", 2),
     ("substr", 2),
     ("substring", 2),
     ("sup", 0),
-    ("SuppressedError", 3),
-    ("Symbol", 0),
     ("symmetricDifference", 1),
-    ("SyntaxError", 1),
     ("tan", 1),
     ("tanh", 1),
     ("test", 1),
@@ -605,8 +621,8 @@ const NAME_LENGTHS: &[(&str, u32)] = &[
     ("toSpliced", 2),
     ("toString", 0),
     ("toTimeString", 0),
-    ("toUpperCase", 0),
     ("toUTCString", 0),
+    ("toUpperCase", 0),
     ("toWellFormed", 0),
     ("transfer", 0),
     ("transferToFixedLength", 0),
@@ -615,36 +631,39 @@ const NAME_LENGTHS: &[(&str, u32)] = &[
     ("trimStart", 0),
     ("trunc", 1),
     ("try", 1),
-    ("TypeError", 1),
-    ("Uint16Array", 3),
-    ("Uint32Array", 3),
-    ("Uint8Array", 3),
-    ("Uint8ClampedArray", 3),
     ("unescape", 1),
     ("union", 1),
     ("unregister", 1),
     ("unshift", 1),
-    ("URIError", 1),
-    ("UTC", 7),
     ("valueOf", 0),
     ("values", 0),
-    ("WeakMap", 0),
-    ("WeakRef", 1),
-    ("WeakSet", 0),
     ("with", 2),
     ("withResolvers", 0),
-    ("[Symbol.iterator]", 0),
-    ("[Symbol.asyncIterator]", 0),
-    ("[Symbol.toPrimitive]", 1),
-    ("[Symbol.hasInstance]", 1),
-    ("[Symbol.match]", 1),
-    ("[Symbol.matchAll]", 1),
-    ("[Symbol.replace]", 2),
-    ("[Symbol.search]", 1),
-    ("[Symbol.split]", 2),
-    ("[Symbol.dispose]", 0),
-    ("[Symbol.asyncDispose]", 0),
 ];
+
+const _: () = {
+    const fn bytes_less(left: &[u8], right: &[u8]) -> bool {
+        let mut index = 0;
+        while index < left.len() && index < right.len() {
+            if left[index] != right[index] {
+                return left[index] < right[index];
+            }
+            index += 1;
+        }
+        left.len() < right.len()
+    }
+    let mut index = 1;
+    while index < NAME_LENGTHS.len() {
+        assert!(
+            bytes_less(
+                NAME_LENGTHS[index - 1].0.as_bytes(),
+                NAME_LENGTHS[index].0.as_bytes()
+            ),
+            "NAME_LENGTHS must be sorted in str::cmp order"
+        );
+        index += 1;
+    }
+};
 
 #[cfg(test)]
 mod tests {
