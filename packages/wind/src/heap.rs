@@ -450,6 +450,31 @@ impl Heap {
         self.gc_threshold
     }
 
+    /// Returns the byte threshold at which a full collection is due.
+    /// Falls back to `gc_threshold` before the first full collection sets `pace.full_at`.
+    #[inline(always)]
+    pub(crate) fn full_gc_threshold(&self) -> usize {
+        self.pace.full_at().max(self.gc_threshold)
+    }
+
+    /// Returns whether pre-compile full collections are not backed off at `owned` bytes.
+    /// A full collection that freed little defers the next pre-compile check until `owned` grows.
+    #[inline(always)]
+    pub(crate) fn may_collect_before_compile(&self, owned: usize) -> bool {
+        owned >= self.pace.compile_after()
+    }
+
+    /// Backs off pre-compile full collections when the one just run freed less than one eighth.
+    /// Leaves `compile_after` clear otherwise so repeated dead scripts keep collecting promptly.
+    pub(crate) fn note_pre_compile_collection(&mut self, before: usize) {
+        let after = self.live_bytes();
+        if before.saturating_sub(after).saturating_mul(8) < before {
+            self.pace.back_off_compile(self.external.bytes());
+        } else {
+            self.pace.clear_compile_backoff();
+        }
+    }
+
     /// Returns the number of objects that no collection has freed yet.
     pub(crate) fn object_count(&self) -> usize {
         (self.alloc_count - self.freed_count) as usize
@@ -479,6 +504,9 @@ impl Heap {
         if full {
             self.pace
                 .after_full(live, self.external.bytes(), young_died);
+            if bytes_before.saturating_sub(live).saturating_mul(8) >= bytes_before {
+                self.pace.clear_compile_backoff();
+            }
         } else {
             self.pace.after_young(bytes_before, live);
         }

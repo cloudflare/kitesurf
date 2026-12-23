@@ -314,7 +314,7 @@ pub(crate) fn indirect_eval(
         proposals: vm.proposals,
         ..Default::default()
     };
-    vm.collect_if_due(host);
+    vm.collect_if_due(host, source.len());
     let mut program = crate::parser::parse_direct_eval(source, &mut vm.atoms, false, rules)?;
     declare_eval_functions(vm, host, &program)?;
     let first = vm.chunks.mark();
@@ -570,7 +570,7 @@ pub(super) fn direct_eval(
             *entry = Value::from_object(global);
         }
     }
-    vm.collect_if_due(host);
+    vm.collect_if_due(host, source.len());
     let result = (|| -> Result<Value, JsError> {
         let frame_index = vm.frames.len() - 1;
         let (closure, this) = prepare_direct_eval(

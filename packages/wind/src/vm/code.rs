@@ -9,6 +9,13 @@ use super::Vm;
 use crate::gc::{Code, GcStats, collect_with_code};
 use crate::host::HostHooks;
 
+/// Scripts at least this long build a multi-megabyte syntax tree and bytecode slab.
+/// Checking against `full_at` before parsing frees dead code from prior rounds first.
+const MIN_PRE_COMPILE_FULL_BYTES: usize = 256 * 1024;
+/// Peak parse, bytecode, and retained source text per byte of script input.
+/// Measured syntax trees take about 10x input and compiled code plus text about 3-4x.
+const COMPILE_PRESSURE_FACTOR: usize = 12;
+
 impl Vm {
     /// Runs a full mark-sweep collection rooted at VM state.
     pub fn collect_garbage(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
@@ -45,7 +52,7 @@ impl Vm {
     /// Makes room before something is compiled. Loops do so at their back edge, but a timer that
     /// evaluates a string may never run one, and leaves its code behind each time.
     #[inline(never)]
-    pub(crate) fn collect_if_due(&mut self, host: &mut dyn HostHooks<Vm>) {
+    pub(crate) fn collect_if_due(&mut self, host: &mut dyn HostHooks<Vm>, source_bytes: usize) {
         if self.installing_builtins {
             return;
         }
@@ -53,7 +60,21 @@ impl Vm {
         // young ones before every allocation.
         if cfg!(feature = "gc_zeal") {
             self.collect_garbage(host);
-        } else if self.heap.live_bytes() >= self.heap.gc_threshold() {
+            return;
+        }
+        let live = self.heap.live_bytes();
+        let owned = live.saturating_sub(self.heap.external.bytes());
+        let compile = source_bytes.saturating_mul(COMPILE_PRESSURE_FACTOR);
+        if source_bytes >= MIN_PRE_COMPILE_FULL_BYTES
+            && self.chunks.page_bytes() >= MIN_PRE_COMPILE_FULL_BYTES
+            && self.heap.may_collect_before_compile(owned)
+            && live.saturating_add(compile) >= self.heap.full_gc_threshold()
+        {
+            self.collect_all(host, false);
+            self.heap.note_pre_compile_collection(live);
+            return;
+        }
+        if live >= self.heap.gc_threshold() {
             self.collect_due(host);
         }
     }

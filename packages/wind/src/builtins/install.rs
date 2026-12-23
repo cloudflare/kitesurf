@@ -32,7 +32,7 @@ pub(super) fn global_eval(
 }
 
 fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bool) -> R<Value> {
-    vm.collect_if_due(host);
+    vm.collect_if_due(host, source.len());
     let first = vm.chunks.mark();
     let lazy = !is_late
         && vm.lazy_enabled

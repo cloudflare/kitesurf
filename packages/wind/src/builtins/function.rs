@@ -189,7 +189,7 @@ fn function_ctor(
             vm.root_temp(value);
         }
         let (params, body) = function_ctor_parts(vm, host, args)?;
-        vm.collect_if_due(host);
+        vm.collect_if_due(host, params.len().saturating_add(body.len()));
         // Omit the name from the wrapper so the body never sees an inner `anonymous` binding.
         // `anonymous_source` and `inferred_name` supply `toString` and `name` lazily instead.
         let source = format!("(function ({params}\n) {{\n{body}\n}})");

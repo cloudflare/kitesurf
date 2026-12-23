@@ -26,6 +26,7 @@ pub(crate) struct Pace {
     kept: usize,
     misses: u32,
     skips: u32,
+    compile_after: usize,
 }
 
 impl Pace {
@@ -33,6 +34,22 @@ impl Pace {
     /// The same goes for programs that keep most of what they create.
     pub(crate) fn wants_full(&self) -> bool {
         self.kept >= self.full_at || self.skips > 0
+    }
+
+    pub(crate) fn full_at(&self) -> usize {
+        self.full_at
+    }
+
+    pub(crate) fn compile_after(&self) -> usize {
+        self.compile_after
+    }
+
+    pub(crate) fn back_off_compile(&mut self, external: usize) {
+        self.compile_after = self.full_at.saturating_sub(external);
+    }
+
+    pub(crate) fn clear_compile_backoff(&mut self) {
+        self.compile_after = 0;
     }
 
     /// There is room for new objects even if the old part has grown too much already. Two
