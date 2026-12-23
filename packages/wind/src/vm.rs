@@ -685,6 +685,7 @@ impl Vm {
             self.intrinsics.object_proto,
             self.intrinsics.function_proto,
             self.intrinsics.array_proto,
+            self.intrinsics.array_ctor,
             self.intrinsics.map_proto,
             self.intrinsics.string_proto,
             self.intrinsics.number_proto,

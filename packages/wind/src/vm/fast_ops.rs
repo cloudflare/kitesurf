@@ -7,7 +7,7 @@
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
-use super::{MAX_DENSE_ARRAY_LEN, Vm, ops};
+use super::{Vm, ops};
 
 /// Overwrites an existing array element. Holes, appends and prototypes return `None`: they
 /// can reach a setter, change the length or invalidate a cache, which needs the full path.
@@ -30,8 +30,8 @@ pub(super) fn overwrite_array_element(
     Some(true)
 }
 
-/// Filling an array by index appends all the time. The slow path would turn each index into a
-/// name first, to search the prototypes for it.
+/// Writes an element at or below an array's length, including holes and appends, in one pass.
+/// Writes past the length or blocked by a prototype index fall back to the full path.
 #[inline(never)]
 pub(super) fn append_array_element(
     vm: &mut Vm,
@@ -39,26 +39,15 @@ pub(super) fn append_array_element(
     index: u32,
     value: Value,
 ) -> Option<bool> {
-    let added = append(vm, id, Some(index), |kind| kind.set(index, value));
-    added
-        .map(|_| true)
-        .or_else(|| fill_array_element(vm, id, index, value))
-}
-
-/// Writes an element below the length of an array, also where there is a hole, as filling
-/// `new Array(n)` does. Only for a hole can an index of a prototype matter.
-fn fill_array_element(vm: &mut Vm, id: ObjectId, index: u32, value: Value) -> Option<bool> {
     let header = vm.heap.header(id);
+    if !is_plain_array(header) {
+        return None;
+    }
     let elements = header.elements?;
-    if !is_plain_array(header) || index >= vm.heap.elements.len(elements) {
+    if !super::ic::inherits_no_index_at(vm, header.proto, index) {
         return None;
     }
-    let current = vm.heap.elements.get_elem(elements, index);
-    let exists = current.is_some_and(|value| !value.is_empty());
-    if !exists && !super::ic::inherits_no_index_at(vm, header.proto, index) {
-        return None;
-    }
-    Some(vm.heap.elements.set_elem(elements, index, value))
+    vm.heap.elements.fill_or_append(elements, index, value)
 }
 
 /// Does what `push` does with one value, and returns the new length. Everything that is not a
@@ -93,33 +82,6 @@ pub(super) fn set_lone_element(
         return None;
     }
     Some(vm.heap.elements.set_elem(elements, index, value))
-}
-
-/// Runs `add` on the elements if a value can be added at the end without any other effect, and
-/// returns the new length. A caller that has an index in mind names it as `expected`.
-#[inline(always)]
-fn append(
-    vm: &mut Vm,
-    id: ObjectId,
-    expected: Option<u32>,
-    add: impl FnOnce(&mut ElementsKind),
-) -> Option<u32> {
-    let header = vm.heap.header(id);
-    let elements = header.elements?;
-    let length = vm.heap.elements.len(elements);
-    if !is_plain_array(header)
-        || length >= MAX_DENSE_ARRAY_LEN
-        || expected.is_some_and(|index| index != length)
-        || !super::ic::inherits_no_index_at(vm, header.proto, length)
-    {
-        return None;
-    }
-    let mut kind = vm.heap.elements.get_mut_at(elements, length)?;
-    if matches!(*kind, ElementsKind::Sparse(_)) {
-        return None;
-    }
-    add(&mut kind);
-    Some(length + 1)
 }
 
 /// Removes the last element as `pop` does. The prototypes decide what a hole reads as, so that
@@ -294,5 +256,124 @@ mod tests {
             110001000100000 001000100011001 001000100011001 000000000000100 000000000000010 \
             001000100011001 ";
         assert_eq!(eval(source), expected);
+    }
+    #[test]
+    fn fill_or_append_tracks_holes_appends_prototypes_and_gc() {
+        let dense = "(() => {
+            const h = new Array(4);
+            for (let i = 0; i < 4; i++) h[i] = i * 10;
+            h[4] = 40;
+            const empty = [];
+            for (let i = 0; i < 10; i++) empty[i] = i;
+            empty[10] = 10.5;
+            empty[11] = 'end';
+            const promo = [1, 2];
+            promo[0] = 1.5;
+            promo[1] = 's';
+            const gap = [1];
+            gap[3] = 9;
+            const huge = new Array(2000000);
+            huge[7] = 77;
+            huge[2000000] = 88;
+            return [
+                h.join(),
+                h.length,
+                empty.length,
+                empty[0],
+                empty[10],
+                empty[11],
+                promo.join(),
+                gap.length,
+                1 in gap,
+                gap[3],
+                huge.length,
+                huge[7],
+                huge[2000000],
+            ].join('|');
+        })()";
+        assert_eq!(
+            eval(dense),
+            "0,10,20,30,40|5|12|0|10.5|end|1.5,s|4|false|9|2000001|77|88"
+        );
+
+        let proto = "(() => {
+            const warm = new Array(4);
+            for (let i = 0; i < 4; i++) warm[i] = i;
+            let seen = '';
+            Object.defineProperty(Array.prototype, 1, {
+                set(v) { seen = seen ? seen + ',' + v : v; },
+                configurable: true,
+            });
+            Object.defineProperty(Array.prototype, 2, {
+                value: 'ro',
+                writable: false,
+                configurable: true,
+            });
+            const a = new Array(4);
+            a[0] = 'ok';
+            a[1] = 'hit';
+            a[2] = 'blocked';
+            const b = ['b0'];
+            b[1] = 'app';
+            let strictErr = 'none';
+            try {
+                (function () {
+                    'use strict';
+                    const c = new Array(4);
+                    c[2] = 'fail';
+                })();
+            } catch (e) {
+                strictErr = e.name;
+            }
+            const own = [10, 20, 30];
+            own[1] = 'overwrite-own';
+            const blockedRead = a[2];
+            delete Array.prototype[1];
+            delete Array.prototype[2];
+            return [
+                a[0],
+                Object.hasOwn(a, 1),
+                Object.hasOwn(a, 2),
+                blockedRead,
+                Object.hasOwn(b, 1),
+                seen,
+                strictErr,
+                own[1],
+            ].join('|');
+        })()";
+        assert_eq!(
+            eval(proto),
+            "ok|false|false|ro|false|hit,app|TypeError|overwrite-own"
+        );
+
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var holes = new Array(4); holes[0] = { n: 0 }; \
+                 var grew = []; grew[0] = { n: 10 }; \
+                 var promoted = [1, 2]; promoted[0] = { n: 20 }; 0",
+            )
+            .expect("setup");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        engine
+            .eval_script(
+                "holes[2] = { n: 2 }; holes[3] = { n: 3 }; \
+                 grew[1] = { n: 11 }; grew[2] = { n: 12 }; 0",
+            )
+            .expect("fill and append young");
+        engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+        assert_eq!(
+            engine
+                .eval_script(
+                    "[holes[0].n, holes[2].n, holes[3].n, grew[0].n, grew[1].n, grew[2].n, \
+                     promoted[0].n].join()"
+                )
+                .expect("read"),
+            "0,2,3,10,11,12,20"
+        );
+        assert_eq!(engine.realm().vm.heap.miscounted(), []);
     }
 }

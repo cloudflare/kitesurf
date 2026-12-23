@@ -27,8 +27,8 @@ mod ops_tests;
 use super::array_ops;
 use super::{
     FALSE, Host, MAX_ARRAY_MATERIALIZE_LEN, MAX_DENSE_ARRAY_LEN, R, TRUE, alloc_proto, arg,
-    array_len, array_with_len, ctor, ensure_elements, err, fresh_object, make_array,
-    make_array_owned, method, to_bool, to_num, with_roots,
+    array_len, ctor, ensure_elements, err, fresh_object, make_array_owned, method, to_bool, to_num,
+    with_roots,
 };
 use crate::atom::Atom;
 use crate::builtins::symbol::{
@@ -79,7 +79,9 @@ pub fn install_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     vm.intrinsics.array_proto = Some(array_proto);
     let base = vm.enter_roots();
     reset_array_proto(vm, array_proto);
-    install_array(vm, &mut host, array_proto, object_proto);
+    let ctor_id = install_array(vm, &mut host, array_proto, object_proto);
+    intrinsics.array_ctor = ctor_id;
+    vm.intrinsics.array_ctor = ctor_id;
     let values = Atom::from_symbol(SYMBOL_ITERATOR);
     intrinsics.array_values = crate::builtins::object::own_entry(vm, array_proto, values)
         .and_then(|entry| entry.value.as_object());
@@ -115,7 +117,7 @@ fn install_array(
     host: &mut dyn HostHooks<Vm>,
     array_proto: ObjectId,
     object_proto: Option<ObjectId>,
-) {
+) -> Option<ObjectId> {
     let array_atom = vm.atoms.intern("Array");
     let ctor_value = match vm.global_binding(array_atom) {
         Some(binding) if binding.defined && binding.value.is_object() => binding.value,
@@ -159,6 +161,7 @@ fn install_array(
 
     let iterator_atom = symbol_property_atom(vm, host, "iterator", SYMBOL_ITERATOR.0);
     extra::install_extra(vm, host, array_proto, object_proto, iterator_atom);
+    ctor_value.as_object()
 }
 
 fn array_species_getter(
@@ -284,33 +287,22 @@ pub(crate) fn array_ctor(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let proto = if crate::builtins::number::is_construct_call(vm, this, array_ctor) {
-        get_property(vm, host, this, Atom::PROTOTYPE)?
-            .as_object()
-            .or(vm.intrinsics.array_proto)
-    } else {
-        vm.intrinsics.array_proto
-    };
-    let value = if args.len() == 1
-        && let Some(number) = args[0].as_f64()
+    // Intrinsic Array.prototype is non-writable and non-configurable, so plain calls skip
+    // the lookup while subclasses and Reflect.construct contexts still read newTarget.
+    if this.as_object() != vm.intrinsics.array_ctor
+        && crate::builtins::number::is_construct_call(vm, this, array_ctor)
     {
-        if !number.is_finite()
-            || number < 0.0
-            || number.fract() != 0.0
-            || number > f64::from(u32::MAX)
-        {
-            return Err(err(ErrorKind::RangeError, "Invalid array length"));
-        }
-        array_with_len(vm, number as u32)?
-    } else {
-        make_array(vm, args)?
-    };
-    if let (Some(id), Some(proto)) = (value.as_object(), proto) {
-        let mut header = vm.heap.header(id);
-        header.proto = Some(proto);
-        vm.heap.set_header(id, &header);
+        return with_roots(vm, |vm| {
+            let proto = get_property(vm, host, this, Atom::PROTOTYPE)?
+                .as_object()
+                .or(vm.intrinsics.array_proto);
+            if let Some(id) = proto {
+                vm.root_temp(Value::from_object(id));
+            }
+            generic::array_from_args(vm, args, proto)
+        });
     }
-    Ok(value)
+    generic::array_from_args(vm, args, vm.intrinsics.array_proto)
 }
 
 fn array_is_array(
