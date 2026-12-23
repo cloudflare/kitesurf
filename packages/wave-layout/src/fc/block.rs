@@ -31,12 +31,12 @@ use crate::{BoxId, FragmentId};
 pub use inner::{layout_block, measure_block};
 
 pub(crate) use inner::{
-    align_content_shift, beside_floats, cell_block_sizing, establishes_bfc, explicit_block_size,
-    finalize_intrinsic, fits_content, inline_basis, intrinsic_block_basis, is_oof,
-    logical_block_extent, logical_inline_extent, resolve_edges, IntrinsicAccum, clear_flags,
-    logical_place, measure_orthogonal_block, ratio_block_from_inline, ratio_border_box,
-    ratio_inline_from_block, relative_offset, reproject_space, root_effective_mode_dir,
-    solve_auto_margins,
+    align_content_shift, beside_floats, bound_content, cell_block_sizing, establishes_bfc,
+    explicit_block_size, finalize_intrinsic, fits_content, inline_basis, intrinsic_block_basis,
+    is_oof, logical_block_extent, logical_inline_extent, resolve_edges, IntrinsicAccum,
+    clear_flags, logical_place, measure_orthogonal_block, ratio_block_from_inline,
+    ratio_border_box, ratio_inline_from_block, relative_offset, reproject_space,
+    root_effective_mode_dir, solve_auto_margins,
 };
 
 /// How long the lines of a box on the other axis are. `room` is what its container has there.
@@ -2109,7 +2109,7 @@ mod inner {
         match sizing { BoxSizing::BorderBox => (value.max(0.0) - extra).max(0.0), BoxSizing::ContentBox => value.max(0.0) }
     }
 
-    fn bound_content(value: LengthPctAuto, basis: Option<f32>, extra: f32, sizing: BoxSizing) -> Option<f32> {
+    pub(crate) fn bound_content(value: LengthPctAuto, basis: Option<f32>, extra: f32, sizing: BoxSizing) -> Option<f32> {
         value.resolve(basis).map(|resolved| to_content_size(resolved, extra, sizing))
     }
 

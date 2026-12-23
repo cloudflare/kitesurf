@@ -124,6 +124,10 @@ impl Sweep<'_, '_> {
         let mark = self.records.mark();
         let open = self.work.open.len();
         let saved = std::mem::replace(&mut self.state.frames, self.pool.pop().unwrap_or_default());
+        let saved_floats = std::mem::replace(
+            &mut self.state.floats,
+            self.float_pool.pop().unwrap_or_default(),
+        );
         self.depth += 1;
         let index = self.build_frame(node, style, used, parent, true);
         self.state.frames[index].flags |= FRAME_PLACED;
@@ -142,12 +146,24 @@ impl Sweep<'_, '_> {
         self.state.frames.clear();
         self.pool
             .push(std::mem::replace(&mut self.state.frames, saved));
+        self.state.floats.clear();
+        self.float_pool
+            .push(std::mem::replace(&mut self.state.floats, saved_floats));
         if let Some(reason) = self.refusal.take() {
             self.records.rollback(mark);
             return Err(reason.key());
         }
         self.records.stats.handled += 1;
         Ok(mark.block)
+    }
+    pub(in crate::sweep) fn float_box(
+        &mut self,
+        parent: u32,
+        node: NodeId,
+        style: u32,
+        used: Used,
+    ) -> Result<u32, &'static str> {
+        self.nested(node, style, parent, used)
     }
 }
 

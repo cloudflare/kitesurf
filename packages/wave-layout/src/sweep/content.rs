@@ -9,6 +9,7 @@ use style::values::computed::UnicodeBidi;
 use wave_dom::{NodeId, NodeKind};
 use wave_text::bidi_segment::WhiteSpaceMode;
 
+use super::floats::MarginBox;
 use super::flow::{
     resolve, Ending, Strut, FRAME_END_TAKEN, FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED,
     FRAME_SOLID, FRAME_TOP_OPEN,
@@ -17,8 +18,11 @@ use super::island::{Island, Reason};
 use super::record::{BlockRecord, ParagraphRecord, PositionedRecord, RECORD_CUT, RECORD_ISLAND};
 use super::styles::{block_key, inline_key, is_special, Role, Styles, STYLE_CLEARS};
 use super::walk::{Sweep, Top};
+use crate::context::ConstraintSpace;
+use crate::fc::block::{bound_content, logical_inline_extent, resolve_edges};
 use crate::fc::inline::{computed_unicode_bidi, Piece, Pieces};
-use crate::style_extract::{DisplayMode, PositionKind};
+use crate::geometry::Direction;
+use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
 
 /// Lines between two blocks, or all that a block holds.
 struct Run {
@@ -110,7 +114,9 @@ impl Sweep<'_, '_> {
             self.state.frames[index].old_height = Some(old.rect.height);
         }
         if run.has_float {
-            self.note_float(index, f32::INFINITY);
+            if let Some(floats) = self.floats_of_mut(index) {
+                floats.note_old();
+            }
         }
         if height <= 0.0 {
             return;
@@ -196,9 +202,11 @@ impl Sweep<'_, '_> {
             return Some(Reason::Lines);
         }
         let start = frame.bfc_top + frame.cursor + frame.pending.sum();
-        let context = &self.state.frames[frame.context as usize];
         // The exact start is known only once the lines have their place, so this keeps clear of it.
-        (context.floats_end > start - 1.0).then_some(Reason::Floated)
+        self.floats_of(index).and_then(|floats| {
+            ((floats.has_old() || !floats.is_empty()) && floats.end() > start - 1.0)
+                .then_some(Reason::Floated)
+        })
     }
 
     /// Take the generated text piece of `node`'s `::before` or `::after` for the lines.
@@ -553,10 +561,13 @@ impl Sweep<'_, '_> {
         self.settle(index, None);
     }
 
-    fn note_float(&mut self, index: usize, bottom: f32) {
-        let context = self.state.frames[index].context as usize;
-        let context = &mut self.state.frames[context];
-        context.floats_end = context.floats_end.max(bottom);
+    fn old_float(&mut self, index: usize, node: NodeId) {
+        let old = self.islands.block(node, Reason::Float);
+        if let Some(floats) = self.floats_of_mut(index) {
+            floats.note_old();
+        }
+        let parent = self.state.frames[index].record;
+        self.outer(parent, node, &old);
     }
 
     pub(super) fn float(&mut self, index: usize, node: NodeId) {
@@ -564,12 +575,129 @@ impl Sweep<'_, '_> {
             self.cut_float_context(index, Reason::Float);
             return;
         }
-        let old = self.islands.block(node, Reason::Float);
+        let Some(style_id) = self.doc.element(node).and_then(|el| self.styles.of(el)) else {
+            return;
+        };
+        let style = self.styles.get(style_id).style.clone();
+        if style.writing_mode.is_vertical()
+            || style.direction != Direction::Ltr
+            || style.float == FloatSide::None
+        {
+            self.old_float(index, node);
+            return;
+        }
         let frame = &self.state.frames[index];
-        let bottom = old.rect.y + old.rect.height + old.margin_bottom - frame.used.edge_top;
-        let bottom = frame.bfc_top + bottom;
-        self.note_float(index, bottom);
-        self.outer(self.state.frames[index].record, node, &old);
+        let (parent, parent_width, parent_height) =
+            (frame.record, frame.used.width, frame.used.height);
+        let (bfc_top, cursor, pending, open, top_open) = (
+            frame.bfc_top,
+            frame.cursor,
+            frame.pending,
+            frame.open,
+            frame.has(FRAME_TOP_OPEN),
+        );
+        let (edge_left, edge_top) = (frame.used.edge_left, frame.used.edge_top);
+        let edges = resolve_edges(&style, parent_width, style.writing_mode, style.direction);
+        let pb_inline = logical_inline_extent(&edges);
+        let margin = edges.logical.margin;
+        let (ms, me) = (
+            margin.inline_start.unwrap_or(0.0),
+            margin.inline_end.unwrap_or(0.0),
+        );
+        let (mb_start, mb_end) = (
+            margin.block_start.unwrap_or(0.0),
+            margin.block_end.unwrap_or(0.0),
+        );
+        let min_w = bound_content(
+            style.min_width,
+            Some(parent_width),
+            pb_inline,
+            style.box_sizing,
+        )
+        .unwrap_or(0.0)
+        .max(0.0);
+        let max_w = bound_content(
+            style.max_width,
+            Some(parent_width),
+            pb_inline,
+            style.box_sizing,
+        )
+        .unwrap_or(f32::INFINITY)
+        .max(min_w);
+        let explicit = bound_content(style.width, Some(parent_width), pb_inline, style.box_sizing);
+        let mut space = ConstraintSpace::for_viewport(
+            self.doc.viewport().width,
+            self.doc.viewport().height,
+            style.writing_mode,
+            style.direction,
+            self.doc.is_quirks_mode(),
+        );
+        space.available.inline = parent_width;
+        space.pct_inline = Some(parent_width);
+        space.fixed_inline = Some(parent_width);
+        space.pct_block = parent_height;
+        space.fixed_block = None;
+        space.definite_block = false;
+        space.is_new_bfc = false;
+        let content_width = match explicit {
+            Some(width) => width.max(min_w).min(max_w).max(0.0),
+            None => {
+                let intrinsic = self.intrinsic_widths(node, &space);
+                let available = (parent_width - ms - me - pb_inline).max(0.0);
+                let max_content = intrinsic.max_content.max(intrinsic.min_content);
+                let shrink = max_content.min(available).max(intrinsic.min_content);
+                shrink.max(min_w).min(max_w).max(0.0)
+            }
+        };
+        let mut used = resolve(&style, parent_width, parent_height);
+        used.width = content_width;
+        used.margin_left = ms;
+        used.margin_top = mb_start;
+        used.margin_bottom = mb_end;
+        let laid = self.float_box(parent, node, style_id, used);
+        let (record, border_width, border_height) = match laid {
+            Ok(record) => {
+                let root = self.records.blocks.get(record);
+                let (width, height) =
+                    root.map_or((content_width + pb_inline, 0.0), |r| (r.width, r.height));
+                (record, width, height)
+            }
+            Err(_) => {
+                let old = self.islands.block(node, Reason::Float);
+                let record = self.push_island_at(parent, node, &old);
+                (record, old.rect.width, old.rect.height)
+            }
+        };
+        let margin_box = MarginBox {
+            inline: border_width + ms + me,
+            block: border_height + mb_start + mb_end,
+            inline_start: ms,
+            block_start: mb_start,
+        };
+        self.set_band(index);
+        let (x, y) = if top_open {
+            let open_margin = open.with(pending).sum();
+            let top_shift = open_margin - open.sum();
+            let Some(floats) = self.floats_of_mut(index) else {
+                return;
+            };
+            floats.place_open(&style, margin_box, bfc_top + cursor, top_shift, open_margin)
+        } else {
+            let Some(floats) = self.floats_of_mut(index) else {
+                return;
+            };
+            floats.place(&style, margin_box, bfc_top + cursor, pending.sum())
+        };
+        let top_shift = if top_open {
+            open.with(pending).sum() - open.sum()
+        } else {
+            0.0
+        };
+        let block_origin = y - bfc_top - top_shift;
+        if let Some(root) = self.records.blocks.get_mut(record) {
+            root.x = edge_left + x + used.shift.0;
+            root.y = edge_top + block_origin + used.shift.1;
+        }
     }
 
     fn push_island(&mut self, index: usize, node: NodeId, old: &Island) -> u32 {

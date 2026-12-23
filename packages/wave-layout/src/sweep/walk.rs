@@ -11,6 +11,7 @@ pub(super) mod nested;
 use style::selector_parser::PseudoElement;
 use wave_dom::{Document, NodeId};
 
+use super::floats::{Band, Floats};
 use super::flow::{
     resolve_in, Ending, Frame, Strut, FRAME_AUTO_HEIGHT, FRAME_BFC, FRAME_END_TAKEN,
     FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
@@ -26,18 +27,28 @@ use super::styles::{
 };
 
 use crate::fc::inline::LineFinder;
+use crate::context::ConstraintSpace;
+use crate::fragment::{FragmentTree, LayoutCache};
+use crate::fc::LayoutCtx;
+use crate::geometry::IntrinsicSizes;
 
 /// Everything that a later sweep needs to go on. Its size follows the depth of the page.
 #[derive(Debug, Default)]
 pub(super) struct State {
     pub(super) frames: Vec<Frame>,
+    /// One entry per frame: the floats of the formatting context it starts, if it starts one.
+    pub(super) floats: Vec<Option<Floats>>,
     pub(super) islands_used: usize,
     pub(super) is_started: bool,
 }
 
 impl State {
     pub(super) fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.frames.len() * std::mem::size_of::<Frame>()
+        let floats: usize = self.floats.iter().flatten().map(Floats::state_bytes).sum();
+        std::mem::size_of::<Self>()
+            + self.frames.len() * std::mem::size_of::<Frame>()
+            + self.floats.len() * std::mem::size_of::<Option<Floats>>()
+            + floats
     }
 }
 
@@ -75,6 +86,8 @@ pub(super) struct Sweep<'a, 'r> {
     pub(super) depth: usize,
     pub(super) refusal: Option<Reason>,
     pool: Vec<Vec<Frame>>,
+    float_pool: Vec<Vec<Option<Floats>>>,
+    pub(super) intrinsic: super::intrinsic::Cache,
     work: nested::Work<'a>,
 }
 
@@ -103,6 +116,8 @@ impl<'a, 'r> Sweep<'a, 'r> {
             depth: 0,
             refusal: None,
             pool: Vec::new(),
+            float_pool: Vec::new(),
+            intrinsic: super::intrinsic::Cache::default(),
             work: nested::Work::default(),
             state,
         }
@@ -281,7 +296,8 @@ impl<'a, 'r> Sweep<'a, 'r> {
             flags |= FRAME_AUTO_HEIGHT;
         }
         let depth = self.state.frames.len() as u32;
-        let (mut bfc_top, mut open, mut context) = (0.0, Strut::default(), depth);
+        let (mut bfc_top, mut bfc_inline, mut open, mut context) =
+            (0.0, 0.0, Strut::default(), depth);
         if let Some(parent) = parent.filter(|_| !is_bfc) {
             let margins = parent
                 .open
@@ -289,6 +305,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 .with(Strut::of(used.margin_top));
             let top = parent.cursor + margins.sum() - parent.open.sum();
             bfc_top = parent.bfc_top + top + used.top_parts.0 + used.top_parts.1;
+            bfc_inline = parent.bfc_inline + used.margin_left + used.edge_left;
             context = parent.context;
             if flags & FRAME_TOP_OPEN != 0 {
                 open = margins;
@@ -327,7 +344,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             collapsed_top: Strut::of(used.margin_top),
             open,
             bfc_top,
-            floats_end: f32::NEG_INFINITY,
+            bfc_inline,
             context,
             placed_top: 0.0,
             page_top,
@@ -337,6 +354,16 @@ impl<'a, 'r> Sweep<'a, 'r> {
             old_height: None,
             flags,
         });
+        let floats = is_bfc.then(|| {
+            Floats::new(
+                Band {
+                    origin: 0.0,
+                    inline: used.width,
+                },
+                entry.style.direction,
+            )
+        });
+        self.state.floats.push(floats);
         if self.depth != 0 {
             self.enter_leaf_scope();
         }
@@ -364,8 +391,72 @@ impl<'a, 'r> Sweep<'a, 'r> {
     pub(super) fn has_floats(&self) -> bool {
         let context = self.state.frames.last().map(|frame| frame.context);
         context.is_some_and(|context| {
-            self.state.frames[context as usize].floats_end > f32::NEG_INFINITY
+            self.state
+                .floats
+                .get(context as usize)
+                .and_then(|floats| floats.as_ref())
+                .is_some_and(|floats| floats.has_old() || !floats.is_empty())
         })
+    }
+
+    /// Intrinsic widths from the sweep, or from the old engine if the sweep refuses them.
+    pub(super) fn intrinsic_widths(
+        &mut self,
+        node: NodeId,
+        space: &ConstraintSpace,
+    ) -> IntrinsicSizes {
+        if let Ok(sizes) = super::intrinsic::widths(
+            self.doc,
+            self.styles,
+            self.finder,
+            &mut self.intrinsic,
+            node,
+            space,
+        ) {
+            return sizes;
+        }
+        let old = self.islands.layout;
+        let Some(box_id) = old
+            .fragment_of(node)
+            .and_then(|id| old.fragments.get(id))
+            .map(|fragment| fragment.box_id)
+        else {
+            return IntrinsicSizes::default();
+        };
+        let mut fragments = FragmentTree::new();
+        let mut cache = LayoutCache::new();
+        let mut ctx = LayoutCtx::new(
+            Some(self.doc),
+            old.boxes,
+            self.finder.text,
+            &mut fragments,
+            &mut cache,
+        );
+        ctx.suppress_cache = true;
+        ctx.cache_enabled = false;
+        ctx.measure_intrinsic(box_id, space)
+    }
+
+    /// The floats of the formatting context that `index` belongs to.
+    pub(super) fn floats_of(&self, index: usize) -> Option<&Floats> {
+        let context = self.state.frames.get(index)?.context as usize;
+        self.state.floats.get(context)?.as_ref()
+    }
+
+    pub(super) fn floats_of_mut(&mut self, index: usize) -> Option<&mut Floats> {
+        let context = self.state.frames.get(index)?.context as usize;
+        self.state.floats.get_mut(context)?.as_mut()
+    }
+
+    /// Point the context's floats at the content band of the block at `index`.
+    pub(super) fn set_band(&mut self, index: usize) {
+        let (context, origin, inline) = {
+            let frame = &self.state.frames[index];
+            (frame.context as usize, frame.bfc_inline, frame.used.width)
+        };
+        if let Some(Some(floats)) = self.state.floats.get_mut(context) {
+            floats.set_band(Band { origin, inline });
+        }
     }
 
     /// Use the place that the old engine found for a block next to floats.
@@ -536,7 +627,12 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let node = self.state.frames[index].node;
         let context = self.state.frames[index].context as usize;
         let ends_with_floats = context == index
-            && self.state.frames[index].floats_end > self.state.frames[index].cursor;
+            && self
+                .state
+                .floats
+                .get(context)
+                .and_then(|floats| floats.as_ref())
+                .is_some_and(|floats| floats.end() > self.state.frames[index].cursor);
         let has_loose_marker = self.state.frames[index].has(FRAME_MARKER);
         let has_end = self.styles.pseudo(node, PseudoElement::After);
         if matches!(has_end, Some(Role::Inline))
@@ -570,6 +666,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let Some(frame) = self.state.frames.pop() else {
             return;
         };
+        self.state.floats.pop();
         if self.depth != 0 {
             self.exit_leaf_scope();
         }

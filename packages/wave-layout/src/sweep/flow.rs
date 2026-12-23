@@ -222,8 +222,8 @@ pub(super) struct Frame {
     pub(super) open: Strut,
     /// The top of the content box in the formatting context, as the old engine adds it up.
     pub(super) bfc_top: f32,
-    /// The lower edge of the floats so far, on the same scale. Only set where a context starts.
-    pub(super) floats_end: f32,
+    /// The inline start of the content box in the formatting context.
+    pub(super) bfc_inline: f32,
     pub(super) context: u32,
     /// The place of the border box in the content box of the parent, and on the page.
     pub(super) placed_top: f32,

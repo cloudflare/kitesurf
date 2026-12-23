@@ -37,6 +37,8 @@ pub struct Floats {
     space: ExclusionSpace,
     band: Band,
     direction: Direction,
+    /// The old engine placed some floats of this context, so their ends are unknown.
+    old: bool,
 }
 
 impl Floats {
@@ -45,7 +47,17 @@ impl Floats {
             space: ExclusionSpace::new(),
             band,
             direction,
+            old: false,
         }
+    }
+
+    /// Note that the old engine laid out floats that this space does not hold.
+    pub fn note_old(&mut self) {
+        self.old = true;
+    }
+
+    pub fn has_old(&self) -> bool {
+        self.old
     }
 
     /// The band of the block whose children are about to be laid out.
@@ -73,7 +85,11 @@ impl Floats {
 
     /// The end of every float, for the height of the context that holds them.
     pub fn end(&self) -> f32 {
-        self.space.max_float_block_end()
+        if self.old {
+            f32::INFINITY
+        } else {
+            self.space.max_float_block_end()
+        }
     }
 
     /// Where a box with a context of its own fits beside the floats: its block position and its
