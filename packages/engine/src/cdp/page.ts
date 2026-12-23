@@ -1220,6 +1220,7 @@ export const pageDomain = defineDomain("Page", {
             target.emulatedMedia = "print";
           } catch {}
         }
+        const pdfDrainStart = Date.now();
         {
           let pdfGraceTimer: ReturnType<typeof setTimeout> | null = null;
           try {
@@ -1242,6 +1243,11 @@ export const pageDomain = defineDomain("Page", {
             clearTimerIfSet(pdfGraceTimer);
           }
         }
+        await captureOopifFrames(
+          ctx,
+          target,
+          pdfDrainStart + RENDER_DRAIN_TIMEOUT_MS + RENDER_DRAIN_GRACE_MS - Date.now(),
+        );
         // pageBoxJson flushes layout, so read it after the drain's font upgrade dirties it.
         try {
           const pbResp = await stubQueryDom(pdfPs, "pageBoxJson", {});
