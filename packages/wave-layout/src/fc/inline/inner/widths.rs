@@ -141,12 +141,7 @@ fn quick_widths(
             return None;
         }
     };
-    if matches!(style.overflow_wrap, OverflowWrap::BreakWord)
-        && quick
-            .items
-            .iter()
-            .any(|item| item.kind == Kind::Text && item.width > inline)
-    {
+    if quick::overflow_refused(quick, style, inline, true) {
         quick.fail(doc, nodes, quick::R_OVERFLOW);
         return None;
     }

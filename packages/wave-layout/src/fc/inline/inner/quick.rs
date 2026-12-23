@@ -401,12 +401,6 @@ fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8>
     {
         return fail(fails, 4);
     }
-    if !matches!(
-        style.overflow_wrap,
-        OverflowWrap::Normal | OverflowWrap::BreakWord
-    ) {
-        return fail(fails, 5);
-    }
     if style.word_break != WordBreak::Normal {
         return fail(fails, 6);
     }
@@ -922,6 +916,18 @@ fn boundary_break(
         .probe_breaks
         .iter()
         .any(|item| item.byte_offset as usize == boundary && !item.mandatory && !item.soft_hyphen)
+}
+
+/// Whether overflow-wrap needs a word cut, or anywhere changes min-content widths.
+pub(super) fn overflow_refused(quick: &Quick, style: &BoxStyle, inline: f32, widths: bool) -> bool {
+    match style.overflow_wrap {
+        OverflowWrap::Normal => false,
+        OverflowWrap::Anywhere if widths => true,
+        OverflowWrap::Anywhere | OverflowWrap::BreakWord => quick
+            .items
+            .iter()
+            .any(|item| item.kind == Kind::Text && item.width > inline),
+    }
 }
 
 fn push_item(quick: &mut Quick, item: QItem) {
@@ -1984,12 +1990,7 @@ pub(super) fn find(
     quick.flow = flow;
     quick.events = events;
     quick.breaks = breaks;
-    if matches!(style.overflow_wrap, OverflowWrap::BreakWord)
-        && quick
-            .items
-            .iter()
-            .any(|item| item.kind == Kind::Text && item.width > inline)
-    {
+    if overflow_refused(quick, style, inline, false) {
         quick.fail(doc, nodes, R_OVERFLOW);
         return None;
     }
