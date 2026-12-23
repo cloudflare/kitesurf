@@ -53,6 +53,8 @@ type ObserverInstance = {
   _rootId: number;
   _thresholds: readonly number[];
   _delay: number;
+  _delayTimer: unknown;
+  _delayDueAt: number;
   _trackVisibility: boolean;
   _createdWhileDisabled: boolean;
   _check: (target: any, resolve: boolean) => void;
@@ -368,6 +370,35 @@ function stopPolling(): void {
   }
 }
 
+function clearDelayTimer(observer: ObserverInstance): void {
+  if (observer._delayTimer === null) return;
+  try {
+    clearTask?.(observer._delayTimer);
+  } catch {}
+  observer._delayTimer = null;
+  observer._delayDueAt = Infinity;
+}
+
+function scheduleDelayRecheck(observer: ObserverInstance, remainingMs: number): void {
+  gate = null;
+  const schedule = setTask;
+  if (!schedule) return;
+  const waitMs = Math.max(1, Math.ceil(remainingMs));
+  const dueAt = Date.now() + waitMs;
+  if (observer._delayTimer !== null && observer._delayDueAt <= dueAt) return;
+  clearDelayTimer(observer);
+  observer._delayDueAt = dueAt;
+  observer._delayTimer = schedule(() => {
+    observer._delayTimer = null;
+    observer._delayDueAt = Infinity;
+    if (!active.has(observer)) return;
+    gate = null;
+    if (!state.scriptExecutionDisabled || hasExemptActiveObservers()) {
+      recheckIntersectionObservers("poll");
+    }
+  }, waitMs);
+}
+
 function rootBounds(observer: ObserverInstance, win: any): Rect | null {
   return observer._root && observer._root.nodeType === 1 ? rect(observer._root) : viewport(win);
 }
@@ -542,7 +573,8 @@ export function installIntersectionObserver(
     const scrollMargins = parseMargins(init.scrollMargin);
     const thresholdValues = Object.freeze(parseThresholds(init.threshold));
     const trackVisibility = Boolean(init.trackVisibility);
-    let delay = Math.trunc(Number(init.delay) || 0);
+    const rawDelay = Number(init.delay);
+    let delay = Number.isFinite(rawDelay) ? Math.max(0, Math.trunc(rawDelay)) : 0;
     if (trackVisibility && delay < MIN_VISIBILITY_DELAY_MS) delay = MIN_VISIBILITY_DELAY_MS;
     Object.defineProperties(this, {
       _callback: { configurable: true, value: callback },
@@ -555,6 +587,8 @@ export function installIntersectionObserver(
       _rootId: { configurable: true, value: rootId },
       _thresholds: { configurable: true, value: thresholdValues },
       _delay: { configurable: true, value: delay },
+      _delayTimer: { configurable: true, value: null, writable: true },
+      _delayDueAt: { configurable: true, value: Infinity, writable: true },
       _trackVisibility: { configurable: true, value: trackVisibility },
       _createdWhileDisabled: {
         configurable: true,
@@ -602,12 +636,14 @@ export function installIntersectionObserver(
       this._targets.delete(target);
       this._pending = this._pending.filter((entry) => entry.target !== target);
       if (this._targets.size === 0) {
+        clearDelayTimer(this);
         active.delete(this);
         stopPolling();
       }
     },
     disconnect(this: ObserverInstance): void {
       assertObserver(this);
+      clearDelayTimer(this);
       this._targets.clear();
       this._pending.length = 0;
       active.delete(this);
@@ -633,8 +669,14 @@ export function installIntersectionObserver(
         }
         const current = entryFor(this, target, win, resolve);
         if (current === null) return;
-        if (previous && this._delay > 0 && current.time - previous.time < this._delay) {
-          return;
+        if (previous && this._delay > 0) {
+          const remaining = this._delay - (current.time - previous.time);
+          if (remaining > 0) {
+            if (crossed(previous, current, this._thresholds)) {
+              scheduleDelayRecheck(this, remaining);
+            }
+            return;
+          }
         }
         this._targets.set(target, current);
         if (!crossed(previous, current, this._thresholds)) return;
