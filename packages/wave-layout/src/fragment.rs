@@ -128,6 +128,29 @@ impl LineItem {
     }
 }
 
+/// What a ruby column takes over and under its baseline: the line box of its base, the em box of
+/// the base's content and that of the annotation around the annotation's own baseline.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RubyExtents {
+    pub(crate) line: (f32, f32),
+    pub(crate) base: (f32, f32),
+    pub(crate) note: (f32, f32),
+    /// Distance between the baselines of the base and the annotation.
+    pub(crate) note_distance: f32,
+    pub(crate) has_base: bool,
+    pub(crate) is_under: bool,
+}
+impl RubyExtents {
+    /// How far the base and its annotation reach over and under the baseline.
+    pub(crate) fn reach(&self) -> (f32, f32) {
+        if self.is_under {
+            (self.base.0, self.base.1.max(self.note_distance + self.note.1))
+        } else {
+            (self.base.0.max(self.note_distance + self.note.0), self.base.1)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LineBox {
     pub rect: PhysicalRect,
@@ -848,7 +871,7 @@ pub struct FragmentTree {
     split_blocks: FxHashMap<FragmentId, NodeId>,
     /// Every fragment with a part of an inline element that blocks split, in tree order.
     split_parts: FxHashMap<NodeId, SmallVec<[FragmentId; 4]>>,
-    ruby_annotations: FxHashMap<FragmentId, (f32, f32)>,
+    ruby_extents: FxHashMap<FragmentId, RubyExtents>,
     inline_bottom_gaps: FxHashMap<FragmentId, f32>,
     replaced: FxHashMap<FragmentId, Option<FragmentId>>,
     has_evicted: bool,
@@ -1227,17 +1250,14 @@ impl FragmentTree {
         }
     }
 
-    /// Record how far the ruby annotation of `id` reaches above and below the base baseline.
-    pub fn set_ruby_annotations(&mut self, id: FragmentId, over: f32, under: f32) {
-        self.ruby_annotations.insert(id, (over, under));
+    /// Record how far the ruby column `id` reaches around its baseline.
+    pub(crate) fn set_ruby_extents(&mut self, id: FragmentId, extents: RubyExtents) {
+        self.ruby_extents.insert(id, extents);
     }
 
-    /// Annotation overhang of a ruby fragment, or zero when it has none.
-    pub fn ruby_annotations(&self, id: FragmentId) -> (f32, f32) {
-        self.ruby_annotations
-            .get(&id)
-            .copied()
-            .unwrap_or((0.0, 0.0))
+    /// How far the ruby column `id` reaches around its baseline.
+    pub(crate) fn ruby_extents(&self, id: FragmentId) -> Option<RubyExtents> {
+        self.ruby_extents.get(&id).copied()
     }
 
     /// Record the empty space below the last line of an inline formatting context.
@@ -1580,8 +1600,8 @@ impl FragmentTree {
         let root = self.copy_node_from(src, src_id, &mut mapping)?;
         self.copy_inline_extra_mappings(src, &mapping);
         for (old, new) in &mapping {
-            if let Some(&value) = src.ruby_annotations.get(old) {
-                self.ruby_annotations.insert(*new, value);
+            if let Some(&value) = src.ruby_extents.get(old) {
+                self.ruby_extents.insert(*new, value);
             }
             if let Some(&value) = src.inline_bottom_gaps.get(old) {
                 self.inline_bottom_gaps.insert(*new, value);

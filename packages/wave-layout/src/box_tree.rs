@@ -74,8 +74,11 @@ impl BoxKind {
     pub const fn from_display(display: DisplayMode) -> Option<Self> {
         match display {
             DisplayMode::None | DisplayMode::Contents => None,
-            DisplayMode::Block | DisplayMode::ListItem | DisplayMode::FlowRoot => Some(Self::Block),
-            DisplayMode::Inline => Some(Self::Inline),
+            DisplayMode::Block
+            | DisplayMode::ListItem
+            | DisplayMode::FlowRoot
+            | DisplayMode::BlockRuby => Some(Self::Block),
+            DisplayMode::Inline | DisplayMode::Ruby => Some(Self::Inline),
             DisplayMode::InlineBlock => Some(Self::InlineBlock),
             DisplayMode::Flex | DisplayMode::InlineFlex => Some(Self::Flex),
             DisplayMode::Grid | DisplayMode::InlineGrid => Some(Self::Grid),
@@ -88,7 +91,6 @@ impl BoxKind {
             DisplayMode::TableCaption => Some(Self::TableCaption),
             DisplayMode::TableColumn => Some(Self::TableColumn),
             DisplayMode::TableColumnGroup => Some(Self::TableColumnGroup),
-            DisplayMode::Ruby | DisplayMode::BlockRuby => Some(Self::Ruby),
             DisplayMode::RubyBase
             | DisplayMode::RubyBaseContainer
             | DisplayMode::RubyText
@@ -490,9 +492,10 @@ impl BoxTree {
     /// Allocate a detached box and return its id.
     #[inline]
     pub fn alloc_box(&mut self, node: BoxNode) -> BoxId {
-        if node.kind == BoxKind::Ruby {
-            self.has_ruby = true;
-        }
+        let display = self.styles.get(node.style_id).map(|style| style.display);
+        self.has_ruby |= display.is_some_and(|display| {
+            display.is_ruby_part() || display == DisplayMode::BlockRuby
+        });
         let is_control = node.kind == BoxKind::Replaced && self.meta_of(&node).is_form_control;
         let idx = self.boxes.alloc(node);
         let id = BoxId::from_index(idx).expect("box arena index must fit in BoxId");
@@ -523,7 +526,7 @@ impl BoxTree {
         }
     }
 
-    /// Whether any box in the tree is a ruby container.
+    /// Whether any box in the tree is a ruby container or a part of one.
     #[inline]
     pub fn has_ruby(&self) -> bool {
         self.has_ruby

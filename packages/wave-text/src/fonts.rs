@@ -1181,11 +1181,9 @@ impl FontRegistry {
             .map(|(ascender, descender)| (ascender, ascender - descender))
             .filter(|&(_, span)| span > 0.0);
         let Some((ascender, span)) = span else {
-            let ascent = (size * 0.8).round();
-            return (ascent, size - ascent);
+            return (whole_up(size * 0.8), whole_up(size * 0.2));
         };
-        let ascent = (size * ascender / span).round();
-        (ascent, size - ascent)
+        (whole_up(size * ascender / span), whole_up(size * (span - ascender) / span))
     }
 
     /// Deterministic metrics used when no font has been loaded.
@@ -1535,6 +1533,10 @@ fn sanitize_size(font_size_px: f32) -> f32 {
         true => font_size_px,
         false => 0.0,
     }
+}
+/// Round up to a whole pixel, but not for a rounding error above one.
+fn whole_up(value: f32) -> f32 {
+    (value - 1e-3).ceil()
 }
 /// Typographic ascender and descender of a face, falling back to `hhea`.
 fn em_box_units(font: &FontRef<'_>) -> (i16, i16) {
@@ -1898,8 +1900,8 @@ mod tests {
                 .expect("font registers");
             let id = ids[0];
             if ascender == 693 {
-                assert_eq!(registry.em_box(id, 16.0), (12.0, 4.0));
-                assert_eq!(registry.em_box(id, 8.0), (6.0, 2.0));
+                assert_eq!(registry.em_box(id, 16.0), (13.0, 4.0));
+                assert_eq!(registry.em_box(id, 8.0), (7.0, 2.0));
             } else {
                 assert_eq!(registry.em_box(id, 20.0), (16.0, 4.0));
                 assert_eq!(registry.em_box(id, 10.0), (8.0, 2.0));

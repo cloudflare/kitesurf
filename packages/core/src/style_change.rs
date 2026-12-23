@@ -128,10 +128,10 @@ classified_longhands! {
     ], overflow [];
     get_inherited_text: layout [
         _webkit_text_security hyphenate_character hyphenate_limit_chars hyphens letter_spacing
-        line_break overflow_wrap ruby_align ruby_position tab_size text_align text_align_all
-        text_align_last text_autospace text_box_edge text_combine_upright text_emphasis_position
-        text_group_align text_indent text_justify text_rendering text_transform text_wrap_mode
-        text_wrap_style white_space_collapse word_break word_spacing
+        line_break overflow_wrap ruby_align ruby_overhang ruby_position tab_size text_align
+        text_align_all text_align_last text_autospace text_box_edge text_combine_upright
+        text_emphasis_position text_group_align text_indent text_justify text_rendering
+        text_transform text_wrap_mode text_wrap_style white_space_collapse word_break word_spacing
     ], overflow [
         text_decoration_skip_ink text_emphasis_style text_shadow text_underline_offset
         text_underline_position

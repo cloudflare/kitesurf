@@ -50,7 +50,7 @@ pub(crate) fn build_children(
         builder.ordinals.go_on_in(list, number);
     }
     for &node in nodes {
-        builder.build_node(node, block.style_id, BoxKind::Block, false);
+        builder.build_node(node, block.style_id, BoxKind::Block);
     }
     let children = std::mem::take(&mut builder.child_stack);
     let children = builder.wrap_orphan_table_children(children, block.style_id, block.kind);

@@ -262,6 +262,9 @@ fn first_line_overlay(base: &BoxStyle, line: &BoxStyle) -> BoxStyle {
     style.tab_size_is_length = line.tab_size_is_length;
     style.line_break = line.line_break;
     style.visibility_hidden = line.visibility_hidden;
+    style.ruby_under = line.ruby_under;
+    style.ruby_align = line.ruby_align;
+    style.ruby_overhang = line.ruby_overhang;
     style.border = line.border;
     style.padding = line.padding;
     style.margin = line.margin;

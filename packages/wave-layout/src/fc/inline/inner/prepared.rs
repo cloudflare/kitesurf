@@ -24,6 +24,9 @@ pub(super) struct ContentKey {
     pub(super) plaintext: bool,
     pub(super) base_rtl: bool,
     pub(super) central_baseline: bool,
+    /// What the space at the two ends of a ruby base depends on.
+    pub(super) ruby_keeps_space: bool,
+    pub(super) ruby_ends_line: bool,
     /// Bases of percentages and relative offsets. Compared only for content that uses them.
     pub(super) basis: f32,
     pub(super) relative_block: Option<f32>,
@@ -48,6 +51,7 @@ const EDGE_CUT_START: u8 = 1 << 3;
 const EDGE_CUT_END: u8 = 1 << 4;
 const EDGE_PLAIN: u8 = 1 << 5;
 const EDGE_COUNTS_UP: u8 = 1 << 6;
+const EDGE_IS_RUBY: u8 = 1 << 7;
 
 #[derive(Clone, Copy)]
 struct StoredEdge {
@@ -90,6 +94,9 @@ impl StoredEdge {
         if edge.counts_up {
             flags |= EDGE_COUNTS_UP;
         }
+        if edge.is_ruby {
+            flags |= EDGE_IS_RUBY;
+        }
         Self {
             node_id: edge.node_id,
             generated_by: edge.generated_by,
@@ -129,6 +136,7 @@ impl StoredEdge {
             cut_end: self.flags & EDGE_CUT_END != 0,
             plain: self.flags & EDGE_PLAIN != 0,
             counts_up: self.flags & EDGE_COUNTS_UP != 0,
+            is_ruby: self.flags & EDGE_IS_RUBY != 0,
         }
     }
 }
@@ -361,6 +369,7 @@ struct ContentRare {
     owners: Box<[(NodeId, RelativeOwner)]>,
     breakable: Box<[(u32, Clusters)]>,
     align_groups: Box<[AlignGroup]>,
+    rubies: Box<[RubyMark]>,
 }
 
 impl ContentRare {
@@ -372,6 +381,7 @@ impl ContentRare {
             + self.owners.len() * size_of::<(NodeId, RelativeOwner)>()
             + self.breakable.len() * size_of::<(u32, Clusters)>()
             + self.align_groups.len() * size_of::<AlignGroup>()
+            + self.rubies.len() * size_of::<RubyMark>()
     }
 }
 
@@ -428,6 +438,8 @@ impl Content {
             && own.plaintext == key.plaintext
             && own.base_rtl == key.base_rtl
             && own.central_baseline == key.central_baseline
+            && own.ruby_keeps_space == key.ruby_keeps_space
+            && own.ruby_ends_line == key.ruby_ends_line
             // Ids of styles outside the box tree count on from those in it.
             && (self.styles == 0 || self.style_count == style_count)
     }
@@ -751,7 +763,8 @@ pub(super) fn prepare(
             || !s.source_offsets.is_empty()
             || !s.relative_owners.is_empty()
             || !s.breakable.is_empty()
-            || !s.alignment.groups().is_empty();
+            || !s.alignment.groups().is_empty()
+            || !s.rubies.is_empty();
         let rare = has_rare.then(|| {
             Box::new(ContentRare {
                 generated: s.generated_texts.as_slice().into(),
@@ -765,6 +778,7 @@ pub(super) fn prepare(
                     .into_boxed_slice(),
                 breakable: s.breakable.as_slice().into(),
                 align_groups: s.alignment.groups().into(),
+                rubies: s.rubies.as_slice().into(),
             })
         });
         Box::new(ContentData {
@@ -820,5 +834,6 @@ fn restore(content: &Content, styles: &[BoxStyle], s: &mut InlineScratch) {
         );
         s.breakable.extend_from_slice(&rare.breakable);
         s.alignment.restore(&rare.align_groups);
+        s.rubies.extend_from_slice(&rare.rubies);
     }
 }

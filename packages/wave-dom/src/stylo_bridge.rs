@@ -2801,7 +2801,6 @@ impl Document {
         false
     }
 
-    /// The shadow root or document whose styles give `node`, or its `pseudo`, its `property`. Names
     /// Whether the page itself gives `node` a border or a background. A form control does not look
     /// native any more then, even where the values are the ones of the user agent style sheet.
     pub fn has_page_look(&self, node: NodeId) -> bool {
@@ -2823,6 +2822,7 @@ impl Document {
         })
     }
 
+    /// The shadow root or document whose styles give `node`, or its `pseudo`, its `property`. Names
     /// in a value belong to the tree of the declaration, which computed values do not keep.
     pub fn declaring_tree(
         &self,

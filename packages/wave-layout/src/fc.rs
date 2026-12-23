@@ -369,6 +369,7 @@ impl<'a> LayoutCtx<'a> {
         let clean = clear_of_floats
             && self.cache_enabled
             && !invalidate_descendants
+            && !self.is_moved_by_ruby(box_id)
             && self.doc.is_some_and(|doc| self.is_clean(doc, box_id));
         if clean {
             if let Some(root) = self.try_cache_hit(box_id, cache_hash, space) {
@@ -408,7 +409,7 @@ impl<'a> LayoutCtx<'a> {
             BoxKind::Inline | BoxKind::Text => {
                 self.layout_inline_dispatch(box_id, space, exclusions)
             }
-            BoxKind::Ruby => ruby::layout_ruby(self, box_id, space, exclusions),
+            BoxKind::Ruby => ruby::layout_ruby(self, box_id, space),
             BoxKind::Flex => flex::layout_flex(self, box_id, space),
             BoxKind::Grid => grid::layout_grid(self, box_id, space),
             BoxKind::Table | BoxKind::AnonymousTableWrapper => {
@@ -491,6 +492,17 @@ impl<'a> LayoutCtx<'a> {
         }
         self.invalidate_descendant_cache = prev_invalidate;
         frag_id
+    }
+
+    /// Whether the box is a ruby column or a part of one. The line around a column narrows it and
+    /// moves its parts after their layout, so an old fragment is not what a new layout starts from.
+    fn is_moved_by_ruby(&self, box_id: BoxId) -> bool {
+        let is_column = |id: BoxId| {
+            let node = self.boxes.get(id);
+            node.is_some_and(|node| node.kind == BoxKind::Ruby)
+        };
+        let parent = self.boxes.get(box_id).and_then(|node| node.parent);
+        self.boxes.has_ruby() && (is_column(box_id) || parent.is_some_and(is_column))
     }
 
     /// Whether nothing in the box needs layout. A box without a node of its own is as clean as
@@ -600,13 +612,16 @@ impl<'a> LayoutCtx<'a> {
             .set_pointer_events_none(frag_id, style.pointer_events_none);
         self.fragments
             .set_skips_contents(frag_id, style.skips_contents());
-        self.fragments
-            .set_transform(frag_id, style.transform(), style.transform_origin_pct());
-        self.fragments.set_perspective_transform(
-            frag_id,
-            style.transform_perspective(),
-            style.transform_origin_pct(),
-        );
+        // Transforms have no effect on an inline box, and the parts of a ruby are inline boxes.
+        if !style.display.is_ruby_part() {
+            self.fragments
+                .set_transform(frag_id, style.transform(), style.transform_origin_pct());
+            self.fragments.set_perspective_transform(
+                frag_id,
+                style.transform_perspective(),
+                style.transform_origin_pct(),
+            );
+        }
         let mut is_root_element = false;
         let mut is_body = false;
         if let (Some(node_id), Some(doc)) = (node.node_id, self.doc) {

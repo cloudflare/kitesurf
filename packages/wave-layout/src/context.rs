@@ -445,6 +445,16 @@ pub struct ConstraintSpace {
     pub(crate) content_sized: Option<BoxId>,
     /// Empty space above the first line of the block, for a ruby annotation that reaches up.
     pub annotation_space: f32,
+    /// Inline offset of the start of the line that contains this box, for tab stops.
+    pub tab_origin: f32,
+    /// Whether the content before a ruby base lets the base keep its leading space.
+    pub ruby_keeps_space: bool,
+    /// The side of the annotation when `::first-line` sets one.
+    pub ruby_under: Option<bool>,
+    /// Whether no content follows the ruby column of this base on its line.
+    pub ruby_ends_line: bool,
+    /// Space that the base of a ruby column takes on a justified line.
+    pub ruby_extra: f32,
     pub subgrid_cols: Option<SubgridTracks>,
     pub subgrid_rows: Option<SubgridTracks>,
     pub(crate) subgrid_gaps: Option<std::rc::Rc<SubgridGaps>>,
@@ -491,6 +501,11 @@ impl ConstraintSpace {
             ignore_preferred_inline: false,
             content_sized: None,
             annotation_space: 0.0,
+            tab_origin: 0.0,
+            ruby_keeps_space: false,
+            ruby_under: None,
+            ruby_ends_line: false,
+            ruby_extra: 0.0,
             subgrid_cols: None,
             subgrid_rows: None,
             subgrid_gaps: None,
@@ -572,6 +587,11 @@ impl ConstraintSpace {
         hasher.write_bool(self.content_sized.is_some());
         hasher.write_bool(self.grown_box.is_some());
         hasher.write_f32(self.annotation_space);
+        hasher.write_f32(self.tab_origin);
+        hasher.write_bool(self.ruby_keeps_space);
+        hasher.write_byte(self.ruby_under.map_or(2, u8::from));
+        hasher.write_bool(self.ruby_ends_line);
+        hasher.write_f32(self.ruby_extra);
         hasher.write_f32(self.bfc_inline_offset);
         hasher.write_f32(self.bfc_container_inline);
     }

@@ -711,7 +711,7 @@ mod inner {
             skip_child: None,
             fieldset_content: if is_fieldset { crate::fc::fieldset::content_container(boxes, box_id) } else { None },
             fieldset_limit: max_h,
-            prev_border_bottom: None, prev_gap: 0.0,
+            prev_border_bottom: None, prev_gap: 0.0, moved_by_child: 0.0,
         };
         let legend_border_block = if vertical { if mode.starts_right() { border[1] } else { border[3] } } else { border[0] };
         let legend_inline_start = if vertical { border[0] + padding[0] } else { border[3] + padding[3] };
@@ -972,6 +972,8 @@ mod inner {
         pct_block_from_cell: bool,
         /// Margins already counted in `bfc_block_offset` while the top edge can still collapse.
         open_strut: MarginStrut,
+        /// How far the margins of the first in-flow child moved this block.
+        moved_by_child: f32,
         parent_margin_bottom: f32,
         bfc_inline_offset: f32, bfc_block_offset: f32, bfc_container_inline: f32,
         first_baseline: Option<f32>, last_baseline: Option<f32>,
@@ -1471,14 +1473,8 @@ mod inner {
                     space.bfc_container_inline = span;
                 }
             }
-            if self.ctx.boxes.has_ruby() && self.ctx.has_only_inline_children(child) {
-                let has_clearance = clears_open || provisional_border_top > provisional_top;
-                let predicted_top = if self.collapse_top_open && !avoid_floats && !has_clearance {
-                    0.0
-                } else {
-                    provisional_border_top
-                };
-                space.annotation_space = self.annotation_space_for(predicted_top, &edges);
+            if self.ctx.boxes.has_ruby() {
+                space.annotation_space = self.annotation_space_for(provisional_border_top, &edges, child_bfc);
             }
             let mirrored = style.direction != self.dir && style.writing_mode == self.mode && !avoid_floats;
             if mirrored {
@@ -1513,13 +1509,25 @@ mod inner {
             layout_box_intrinsic(self.ctx, child, &space, self.exclusions)
         }
 
-        /// Empty space above a child's first line: the distance from its content top to the
-        /// previous sibling's border box bottom, or to this block's content top, plus that
-        /// sibling's last line gap.
-        fn annotation_space_for(&self, border_top: f32, edges: &ResolvedEdges) -> f32 {
-            let reference = self.prev_border_bottom.unwrap_or(0.0);
-            let inset = edges.logical.border.block_start + edges.logical.padding.block_start;
-            (border_top + inset - reference + self.prev_gap).max(0.0)
+        /// Empty space above a child's first line: its own padding, and the distance from its
+        /// border box to the previous sibling's, plus that sibling's last line gap. A border on
+        /// the child, or a formatting context of its own, leaves only the padding. A first child
+        /// adds the space above this block, unless a border or padding here lies between.
+        fn annotation_space_for(&self, border_top: f32, edges: &ResolvedEdges, child_bfc: bool) -> f32 {
+            let padding = edges.logical.padding.block_start;
+            if child_bfc || edges.logical.border.block_start > 0.0 { return padding; }
+            let before = match self.prev_border_bottom {
+                // Every block in a column keeps its annotations inside its own lines.
+                Some(_) if self.multicol_block.is_some() || self.span_inline.is_some() => 0.0,
+                Some(bottom) => border_top - bottom + self.prev_gap,
+                None if self.multicol_block.is_some() || self.span_inline.is_some() => 0.0,
+                None => {
+                    let edge = self.border_start.block + self.logical_padding.block_start;
+                    let above = if edge > 0.0 { 0.0 } else { self.space.annotation_space };
+                    border_top + self.moved_by_child + above
+                }
+            };
+            (before + padding).max(0.0)
         }
 
         #[inline(never)]
@@ -1685,6 +1693,7 @@ mod inner {
                     // The child's margins moved this block, so later floats use its final offset.
                     self.exclusions.settle(closed_strut.sum());
                     self.bfc_block_offset += top_shift;
+                    self.moved_by_child = top_shift;
                     self.open_strut = MarginStrut::default();
                     if !avoid_floats {
                         placed_border_top = 0.0;
@@ -1695,7 +1704,7 @@ mod inner {
             }
             placed_border_top += self.marker_push(fragment, child_block, self_collapsing);
             if self.ctx.boxes.has_ruby() && self.exclusions.len() == *floats_before && self.ctx.has_only_inline_children(child) {
-                let wanted = self.annotation_space_for(placed_border_top, edges);
+                let wanted = self.annotation_space_for(placed_border_top, edges, child_bfc);
                 if (wanted - space.annotation_space).abs() > 1e-3 {
                     self.ctx.take_back(mark);
                     (fragment, intrinsic) = self.layout_with_annotation_space(child, space, wanted);
@@ -1712,7 +1721,7 @@ mod inner {
             let (x, y) = (target.x + rel_x, target.y + rel_y);
             place_fragment(self.ctx, fragment, x, y);
             if !self.ctx.is_linked(fragment) { self.ctx.fragments.append_child(self.container_frag, fragment); }
-            if self.ctx.boxes.has_ruby() {
+            if self.ctx.boxes.has_ruby() && !self_collapsing {
                 self.prev_border_bottom = Some(placed_border_top + child_block.max(0.0));
                 self.prev_gap = self.ctx.fragments.inline_bottom_gap(fragment).unwrap_or(0.0);
             }

@@ -106,6 +106,8 @@ simple_enums! {
     #[doc = "Whether an element spans all columns."] ColumnSpan default None { None, All };
     #[doc = "List marker style."] ListStyleType default Disc { None, Disc, Circle, Square, Decimal, DecimalLeadingZero, LowerRoman, UpperRoman, LowerAlpha, UpperAlpha, LowerGreek, Armenian, Georgian, DisclosureOpen, DisclosureClosed, Other };
     #[doc = "CSS `text-orientation` value."] TextOrientation default Mixed { Mixed, Upright, Sideways };
+    #[doc = "CSS `ruby-align` value."] RubyAlign default SpaceAround { Start, Center, SpaceBetween, SpaceAround };
+    #[doc = "CSS `ruby-overhang` value."] RubyOverhang default Auto { Auto, Spaces, None };
 }
 
 impl BreakValue {
@@ -276,6 +278,25 @@ pub enum LengthPctAuto {
     },
 }
 
+impl DisplayMode {
+    /// Whether an element with this display is spread over lines and has no fragment of its own.
+    pub(crate) fn is_inline_element(self) -> bool {
+        matches!(self, Self::Inline | Self::Ruby)
+    }
+
+    /// Whether this is an inline part of a ruby.
+    pub fn is_ruby_part(self) -> bool {
+        matches!(
+            self,
+            Self::Ruby
+                | Self::RubyBase
+                | Self::RubyBaseContainer
+                | Self::RubyText
+                | Self::RubyTextContainer
+        )
+    }
+}
+
 impl LengthPctAuto {
     /// Resolve against an optional percentage basis; auto and keywords yield `None`.
     pub fn resolve(self, basis: Option<f32>) -> Option<f32> {
@@ -328,6 +349,14 @@ impl LengthPctAuto {
             CalcSizeBasis::LengthPct(lp) => lp.resolve_or_zero(pct_basis),
         };
         self.resolve_calc_size(basis_value, pct_basis)
+    }
+
+    /// Whether the content alone decides a block size with this value.
+    pub fn fits_content(self) -> bool {
+        matches!(
+            self,
+            Self::Auto | Self::MinContent | Self::MaxContent | Self::FitContent
+        )
     }
 
     /// Whether this value is the CSS `auto` keyword.
@@ -803,8 +832,9 @@ pub struct BoxStyle {
     pub list_style_inside: bool,
     /// Whether ruby annotations go under their base.
     pub ruby_under: bool,
-    /// Whether ruby annotation content is aligned to the start of the annotation.
-    pub ruby_align_start: bool,
+    /// How ruby base and annotation content is aligned within their box.
+    pub ruby_align: RubyAlign,
+    pub ruby_overhang: RubyOverhang,
     pub rare: Option<Arc<RareBoxStyle>>,
     pub line_clamp: Option<u32>,
     pub break_before: BreakValue,
@@ -896,7 +926,8 @@ impl Default for BoxStyle {
             list_style_type: ListStyleType::Disc,
             list_style_inside: false,
             ruby_under: false,
-            ruby_align_start: false,
+            ruby_align: RubyAlign::SpaceAround,
+            ruby_overhang: RubyOverhang::Auto,
             rare: None,
             line_clamp: None,
             break_before: BreakValue::Auto,
@@ -1558,7 +1589,8 @@ impl BoxStyle {
         h.hash(&self.list_style_type);
         h.bool(self.list_style_inside);
         h.bool(self.ruby_under);
-        h.bool(self.ruby_align_start);
+        h.u8(self.ruby_align as u8);
+        h.u8(self.ruby_overhang as u8);
         h.rare(self.rare.as_deref());
         let deferred = self.rare.as_ref().and_then(|rare| {
             let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
@@ -1669,7 +1701,8 @@ impl BoxStyle {
             list_style_type: parent.list_style_type,
             list_style_inside: parent.list_style_inside,
             ruby_under: parent.ruby_under,
-            ruby_align_start: parent.ruby_align_start,
+            ruby_align: parent.ruby_align,
+            ruby_overhang: parent.ruby_overhang,
             flags: parent.flags & INHERITED_TEXT_TRANSFORM_FLAGS,
             ..BoxStyle::default()
         }
@@ -2249,7 +2282,7 @@ pub fn is_display_none(cv: &ComputedValues) -> bool {
 }
 
 fn is_inline(cv: &ComputedValues) -> bool {
-    display_mode(cv.get_box().display) == DisplayMode::Inline
+    display_mode(cv.get_box().display).is_inline_element()
 }
 
 /// Whether an inline element has a filter, even one that changes no pixels.
@@ -2805,7 +2838,17 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             style::values::computed::RubyPosition::Under
                 | style::values::computed::RubyPosition::AlternateUnder
         ),
-        ruby_align_start: text.ruby_align == style::values::computed::RubyAlign::Start,
+        ruby_overhang: match text.ruby_overhang {
+            style::values::computed::RubyOverhang::Auto => RubyOverhang::Auto,
+            style::values::computed::RubyOverhang::Spaces => RubyOverhang::Spaces,
+            style::values::computed::RubyOverhang::None => RubyOverhang::None,
+        },
+        ruby_align: match text.ruby_align {
+            style::values::computed::RubyAlign::Start => RubyAlign::Start,
+            style::values::computed::RubyAlign::Center => RubyAlign::Center,
+            style::values::computed::RubyAlign::SpaceBetween => RubyAlign::SpaceBetween,
+            style::values::computed::RubyAlign::SpaceAround => RubyAlign::SpaceAround,
+        },
         rare,
         line_clamp: line_clamp(&clamp),
         break_before: break_between(box_style.break_before),

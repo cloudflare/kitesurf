@@ -122,6 +122,7 @@ struct Builder<'a> {
     display_override_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
     alt_text_style_cache: FxHashMap<StyleId, StyleId>,
     alt_icon_style_cache: FxHashMap<StyleId, StyleId>,
+    saw_ruby_text: bool,
     anonymous_style_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
     default_display_cache: FxHashMap<DisplayMode, StyleId>,
     depth: usize,
@@ -161,6 +162,7 @@ impl<'a> Builder<'a> {
             display_override_cache: FxHashMap::default(),
             alt_text_style_cache: FxHashMap::default(),
             alt_icon_style_cache: FxHashMap::default(),
+            saw_ruby_text: false,
             anonymous_style_cache: FxHashMap::default(),
             default_display_cache: FxHashMap::default(),
             depth: 0,
@@ -227,7 +229,7 @@ impl Builder<'_> {
         id
     }
 
-    fn build_node(&mut self, node: NodeId, style: StyleId, kind: BoxKind, inlinize: bool) {
+    fn build_node(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
         if self.depth >= MAX_BOX_DEPTH {
             return;
         }
@@ -272,7 +274,7 @@ impl Builder<'_> {
                 self.current_ordinal = state.ordinal.unwrap_or(0);
                 let first = self.child_stack.len();
                 let before = std::mem::take(&mut self.changed);
-                self.build_element(node, kind, inlinize);
+                self.build_element(node, kind);
                 self.counters.exit_element(node);
                 self.ordinals.exit(node);
                 self.note_counters(node, &state, first, before);
@@ -364,7 +366,6 @@ impl Builder<'_> {
 
     fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
         let doc = self.doc;
-        let inlinize = self.is_ruby_level_element(node, style);
         let is_details = doc
             .element(node)
             .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("details"));
@@ -374,7 +375,7 @@ impl Builder<'_> {
                     .is_some_and(|c| c.ns.is_html() && c.local_name == local_name!("summary"))
             });
             if let Some(summary) = summary {
-                self.build_node(summary, style, kind, inlinize);
+                self.build_node(summary, style, kind);
             } else {
                 // A details element with no summary child renders a default summary line.
                 let marker_style = self.marker_style_for(node, None, style);
@@ -399,7 +400,7 @@ impl Builder<'_> {
                     if Some(child) == summary {
                         continue;
                     }
-                    self.build_node(child, style, kind, inlinize);
+                    self.build_node(child, style, kind);
                 }
                 if self.child_stack.len() > mark {
                     let mut hidden = BoxStyle::inherited_for_anonymous(
@@ -427,7 +428,7 @@ impl Builder<'_> {
                 if Some(child) == summary {
                     return;
                 }
-                self.build_node(child, style, kind, inlinize);
+                self.build_node(child, style, kind);
             });
             // The content of the element is one item of a flex or grid container.
             if matches!(kind, BoxKind::Flex | BoxKind::Grid) && self.child_stack.len() > mark {
@@ -472,7 +473,7 @@ impl Builder<'_> {
             return;
         }
         for_each_flat_child(doc, node, |child| {
-            self.build_node(child, style, kind, inlinize);
+            self.build_node(child, style, kind);
         });
     }
 
@@ -524,22 +525,11 @@ impl Builder<'_> {
         self.child_stack.push(block);
     }
 
-    fn is_ruby_level_element(&self, node: NodeId, style: StyleId) -> bool {
-        let display = self.tree.style_by_id(style).display;
-        if matches!(
-            display,
-            DisplayMode::Ruby
-                | DisplayMode::BlockRuby
-                | DisplayMode::RubyBase
-                | DisplayMode::RubyBaseContainer
-                | DisplayMode::RubyText
-                | DisplayMode::RubyTextContainer
-        ) {
-            return true;
-        }
-        self.doc
-            .element(node)
-            .is_some_and(|el| el.ns.is_html() && matches!(&*el.local_name, "rb" | "rbc" | "rtc"))
+    fn is_ruby_container(&self, style: StyleId) -> bool {
+        matches!(
+            self.tree.style_by_id(style).display,
+            DisplayMode::Ruby | DisplayMode::BlockRuby
+        )
     }
 
     fn element_counter_ops(&mut self, node: NodeId) -> ElementCounterState {
@@ -635,23 +625,13 @@ impl Builder<'_> {
         self.child_stack.push(id);
     }
 
-    fn build_element(&mut self, node: NodeId, parent_kind: BoxKind, inlinize: bool) {
+    fn build_element(&mut self, node: NodeId, parent_kind: BoxKind) {
         let Some(el) = self.doc.element(node) else {
             return;
         };
         let mut style = self.element_style(node, el);
         if shows_alt_text(self.doc, node, el) {
             style = self.alt_text_style(style);
-        }
-        let blockified_rt = matches!(&*el.local_name, "rt" | "rp") && {
-            let current = self.tree.style_by_id(style);
-            matches!(
-                current.position,
-                PositionKind::Absolute | PositionKind::Fixed
-            ) || current.float != FloatSide::None
-        };
-        if inlinize && !blockified_rt {
-            style = self.inlinized_style(style);
         }
         if self.legend == Some(node) {
             style = self.legend_style(style);
@@ -679,6 +659,7 @@ impl Builder<'_> {
             style = self.break_chance_style(style);
             display = DisplayMode::Inline;
         }
+        self.saw_ruby_text |= display == DisplayMode::RubyText;
         if self.tree.style_by_id(style).content_image()
             && box_kind_for_element(self.doc, node, el, display, rows.is_some())
                 != Some(BoxKind::Replaced)
@@ -958,33 +939,6 @@ impl Builder<'_> {
         id
     }
 
-    fn inlinized_style(&mut self, base: StyleId) -> StyleId {
-        let mut cloned = self.tree.style_by_id(base).clone();
-        if matches!(
-            cloned.position,
-            PositionKind::Absolute | PositionKind::Fixed
-        ) {
-            return base;
-        }
-        cloned.display = match cloned.display {
-            DisplayMode::Block | DisplayMode::FlowRoot | DisplayMode::ListItem => {
-                DisplayMode::InlineBlock
-            }
-            DisplayMode::Flex => DisplayMode::InlineFlex,
-            DisplayMode::Grid => DisplayMode::InlineGrid,
-            DisplayMode::Table => DisplayMode::InlineTable,
-            _ => return base,
-        };
-        cloned.float = FloatSide::None;
-        if let Some(&cached) = self.display_override_cache.get(&(base, cloned.display)) {
-            return cached;
-        }
-        let display = cloned.display;
-        let id = self.tree.push_style(cloned);
-        self.display_override_cache.insert((base, display), id);
-        id
-    }
-
     fn with_display(&mut self, base: StyleId, display: DisplayMode) -> StyleId {
         if let Some(&cached) = self.display_override_cache.get(&(base, display)) {
             return cached;
@@ -1079,9 +1033,15 @@ impl Builder<'_> {
                 .into_iter()
                 .filter(|&id| self.box_kind(id) == Some(BoxKind::TableColumn))
                 .collect(),
-            BoxKind::Ruby => self.fixup_ruby_children(children, style),
+            BoxKind::Inline | BoxKind::Block if self.is_ruby_container(style) => {
+                let children = self.wrap_orphan_table_children(children, style, kind);
+                self.fixup_ruby_children(children, style)
+            }
             _ => self.wrap_orphan_table_children(children, style, kind),
         };
+        if self.saw_ruby_text && !self.is_ruby_container(style) {
+            out = self.wrap_orphan_annotations(out, style);
+        }
         if is_block_container(kind) {
             out = self.wrap_mixed_children(out, style);
         }
@@ -1517,6 +1477,7 @@ impl Builder<'_> {
         if kind.is_none() && style.display != DisplayMode::Contents {
             return;
         }
+        self.saw_ruby_text |= style.display == DisplayMode::RubyText;
         let is_list_item = style.display == DisplayMode::ListItem || style.is_inline_list_item();
         let ops = self.pseudo_counter_ops(node, pseudo);
         let ordinal = if is_list_item {
