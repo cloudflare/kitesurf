@@ -238,3 +238,66 @@ fn a_generator_does_not_keep_what_was_in_its_registers_before() {
         assert_eq!(rest, "50");
     }
 }
+
+#[test]
+fn parked_fast_path_state_and_spill_transitions() {
+    for (body, expected) in [
+        (
+            "let it, out = [];
+             function* g() {
+                 try { it.next(); } catch (e) { out.push(e.name); }
+                 yield 1; yield 2; yield 3;
+             }
+             it = g();
+             for (const v of it) {
+                 out.push(v);
+                 if (v === 1) { const mid = it.next(); out.push('m:' + mid.value + ':' + mid.done); }
+             }
+             out.push(it.next().done);
+             return out.join(',');",
+            "TypeError,1,m:2:false,3,true",
+        ),
+        (
+            "let it, log = [];
+             function* g() { try { for (let i = 1; i <= 4; i++) yield box(i); } finally { log.push('fin'); } }
+             const keep = (x) => x.v * 10;
+             it = g();
+             for (const o of it) { log.push(keep(o)); if (o.v === 2) gc(); if (o.v === 3) break; }
+             log.push(it.next().done);
+             return log.join(',');",
+            "10,20,30,fin,true",
+        ),
+        (
+            "let it, log = [];
+             function* g() { try { yield 1; yield 2; yield 3; } catch (e) { log.push('in:' + e); yield 9; } }
+             it = g(); it.return = undefined;
+             try { for (const v of it) { log.push(v); if (v === 1) throw 'x'; } }
+             catch (e) { log.push('out:' + e); }
+             const thrown = it.throw('boom');
+             log.push(thrown.value, thrown.done);
+             for (const v of it) log.push(v);
+             return log.join(',');",
+            "1,out:x,in:boom,9,false",
+        ),
+        (
+            "let log = [];
+             function* g1() { yield 1; yield 2; }
+             function* g2() { yield 10; yield 20; }
+             const a = g1(); const orig = a.next; let calls = 0;
+             a.next = function () { calls++; return orig.call(this); };
+             for (const v of a) log.push(v);
+             for (const v of g2()) { for (const w of g1()) log.push(v + w); }
+             log.push('c:' + calls);
+             return log.join(',');",
+            "1,2,11,12,21,22,c:3",
+        ),
+    ] {
+        let wrapped = format!("(() => {{ {body} }})()");
+        for source in [wrapped.replace("gc()", "0"), wrapped] {
+            let mut eng = engine();
+            let actual = eng.eval_script(&source).unwrap_or_else(|e| e.to_string());
+            assert_eq!(actual, expected, "{source}");
+            assert!(eng.realm().vm.parked_gen.is_none(), "{source}");
+        }
+    }
+}
