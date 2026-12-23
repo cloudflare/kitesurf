@@ -159,7 +159,7 @@ impl<'a> Probe<'a> {
             ctx,
             store: &mut store,
             children: &self.children,
-            cfg,
+            cfg: &cfg,
             intrinsic: 0,
             at: 0,
         };
@@ -197,7 +197,7 @@ impl<'a> Probe<'a> {
             let expected = oof_static_position(
                 answers.ctx,
                 child.id,
-                &answers.cfg,
+                answers.cfg,
                 (rect.height - edges).max(0.0),
                 origin,
                 physical,
