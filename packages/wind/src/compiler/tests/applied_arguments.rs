@@ -57,6 +57,118 @@ fn instructions(source: &str) -> [usize; 3] {
     counts
 }
 
+fn count_ext(source: &str, wanted: ExtOp) -> usize {
+    let (chunks, _, _) = compile_source(source).expect("compile");
+    let mut count = 0;
+    for index in 1..=chunks.len() {
+        let raw = core::num::NonZeroU32::new(index as u32).expect("nonzero");
+        let chunk = chunks.get(ChunkId::new(raw)).expect("chunk");
+        let code = &chunk.as_resident().expect("resident").code;
+        let mut pc = 0;
+        while let Some(&word) = code.get(pc) {
+            pc += crate::compiler::instruction_words(word);
+            if decode_op(word) == Opcode::Ext && decode_a(word) == wanted as u8 {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn only_functions_that_only_read_arguments_length_skip_the_object() {
+    for source in [
+        "(function (a, b) { return arguments.length })",
+        "(function (a, b) { 'use strict'; if (arguments.length === 3) return a; return b })",
+        "(function (a) { a = 8; return arguments.length })",
+        "(function () { return arguments.length + (arguments.length === 2 ? 1 : 0) })",
+        "(function () { return arguments.length.toFixed(0) })",
+        "(function () { return arguments.length?.toFixed(0) })",
+    ] {
+        assert_eq!(
+            count_ext(source, ExtOp::GetArgumentsLength),
+            1,
+            "GetArgumentsLength of {source}"
+        );
+        assert_eq!(
+            count_ext(source, ExtOp::CreateArguments),
+            0,
+            "CreateArguments of {source}"
+        );
+    }
+    for source in [
+        "(function () { return arguments[0] })",
+        "(function () { return arguments[\"length\"] })",
+        "(function () { return arguments.callee })",
+        "(function () { return arguments })",
+        "(function () { return arguments.length() })",
+        "(function () { return arguments?.length })",
+        "(function () { g.apply(this, arguments); return arguments.length })",
+        "(function () { return () => arguments.length })",
+        "(function () { return () => arguments })",
+        "(function (arguments) { return arguments.length })",
+        "(function arguments() { return arguments.length })",
+        "(function () { var arguments; return arguments.length })",
+        "(function () { { let arguments = [1]; return arguments.length } })",
+        "(function () { const arguments = [1]; return arguments.length })",
+        "(function () { function arguments() {} return arguments.length })",
+        "(function () { class C { [arguments]() {} } return arguments.length })",
+        "(function () { try { throw [1] } catch (arguments) { return arguments.length } })",
+        "(function () { arguments = [1]; return arguments.length })",
+        "(function () { arguments.length = 0 })",
+        "(function () { arguments.length++ })",
+        "(function () { delete arguments.length })",
+        "(function () { eval(\"\"); return arguments.length })",
+        "(function () { with (g) { return arguments.length } })",
+        "(function (a = arguments.length) { return a })",
+        "(function (a = 1) { return arguments.length })",
+        "(function (...r) { return arguments.length })",
+        "(function () { for (let arguments of [1]) {} return arguments.length })",
+        "(function () { [arguments.length] = [1] })",
+        "(function () { return (() => eval(\"arguments\"))() })",
+        "(function* () { yield arguments.length })",
+        "(async function () { return arguments.length })",
+    ] {
+        assert_eq!(
+            count_ext(source, ExtOp::GetArgumentsLength),
+            0,
+            "GetArgumentsLength of {source}"
+        );
+    }
+}
+
+#[test]
+fn virtual_arguments_length_counts_real_caller_arguments_without_objects() {
+    for mode in ["", "'use strict';"] {
+        let source = format!(
+            "function count(a, b) {{ {mode} return arguments.length }}
+             function C(a) {{ {mode} this.n = arguments.length }}
+             function m(a) {{ {mode} a = 9; return arguments.length }}
+             function outer(a, b) {{
+                 {mode}
+                 function inner(a, b, c, d) {{ {mode} return arguments.length }}
+                 return arguments.length + ':' + inner(1, 2, 3, 4)
+             }}
+             [
+                 count(), count(1), count(1, 2),
+                 count(1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
+                 count.call(null, 1, 2, 3),
+                 count.apply(null, [1, 2, 3, 4]),
+                 count.bind(null, 1, 2)(3, 4, 5),
+                 new C(1, 2, 3).n,
+                 Reflect.construct(C, [1, 2, 3, 4]).n,
+                 [10, 20].map(count).join(','),
+                 [10, 20].reduce(count, 0),
+                 outer(1, 2),
+                 m(1, 2, 3),
+             ].join('|')"
+        );
+        let (result, made) = run(&source);
+        assert_eq!(result, "0|1|2|10|3|4|5|3|4|3,3|4|2:4|3", "mode {mode}");
+        assert_eq!(made, 0, "arguments objects with mode {mode}");
+    }
+}
+
 #[test]
 fn only_functions_that_pass_their_arguments_on_keep_them() {
     for (body, expected) in [

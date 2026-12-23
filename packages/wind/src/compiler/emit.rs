@@ -118,6 +118,7 @@ pub(crate) struct FuncCtx {
     /// How many arguments stay in their registers because no `arguments` object exists before a
     /// call needs it, or 0 when the function starts by making one.
     pub kept_arguments: u8,
+    pub arguments_length_reg: Option<u8>,
     pub eval: crate::compiler::dynamic_scope::EvalState,
     /// The statements of a function. Looking for them among all functions of a large bundle,
     /// once for each function with a constant, would take longer than compiling it.
@@ -193,6 +194,7 @@ impl FuncCtx {
             flags: 0,
             param_count: 0,
             kept_arguments: 0,
+            arguments_length_reg: None,
             eval: Default::default(),
             body: Range::EMPTY,
             source_span: Span::default(),
