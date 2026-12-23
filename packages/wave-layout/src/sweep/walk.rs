@@ -20,7 +20,7 @@ use super::flow::{
 use super::island::{Islands, Reason};
 use super::record::{
     BlockRecord, Chunks, ParagraphRecord, PositionedRecord, NO_BASELINE, NO_RECORD, RECORD_FLOATED,
-    RECORD_THROUGH,
+    RECORD_FLOATS_IN, RECORD_THROUGH,
 };
 use super::styles::{
     share_strut, Role, Styles, STYLE_BFC, STYLE_CLEARS, STYLE_MARKER, STYLE_PLACES_ITEMS,
@@ -966,6 +966,15 @@ impl<'a, 'r> Sweep<'a, 'r> {
             }
         }
         let context = self.state.frames[index].context as usize;
+        let floats_in = self
+            .state
+            .floats
+            .get(context)
+            .and_then(|floats| floats.as_ref())
+            .is_some_and(|floats| {
+                floats.has_old()
+                    || (!floats.is_empty() && floats.end() > self.state.frames[index].bfc_top)
+            });
         let ends_with_floats = context == index
             && self
                 .state
@@ -1047,6 +1056,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
             record.last_baseline = frame.last_baseline;
             record.reach_top = frame.reach.0;
             record.reach_bottom = frame.reach.1.max(ending.height);
+            if floats_in {
+                record.flags |= RECORD_FLOATS_IN;
+            }
         }
         let establishes = self.styles.get(frame.style).style.is_abs_cb();
         self.place_in_cb(frame.record, establishes);

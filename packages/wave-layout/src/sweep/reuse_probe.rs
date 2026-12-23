@@ -17,6 +17,7 @@ use super::island::{Islands, OldLayout};
 use super::probe::SweepProbe;
 use super::record::{RECORD_DEAD, NO_RECORD};
 use super::styles::Styles;
+use super::update::{self, Outcome};
 use super::verify::{self, Difference};
 use super::walk::{Records, State, Sweep};
 use crate::fc::inline::LineFinder;
@@ -26,6 +27,12 @@ use crate::LayoutEngine;
 pub struct ReuseMarks {
     marks: Marks,
     index_of: FxHashMap<NodeId, u32>,
+}
+
+impl ReuseMarks {
+    pub(super) fn marks(&self) -> &Marks {
+        &self.marks
+    }
 }
 
 fn node_map(records: &Records) -> FxHashMap<NodeId, u32> {
@@ -72,6 +79,86 @@ pub fn check(
     let report = check_records(probe.records(), &fresh, marks, doc, edit);
     *probe.records_mut() = fresh;
     report
+}
+
+/// Update the records of `probe` after an edit, without a fresh sweep.
+pub fn debug_update(
+    probe: &mut SweepProbe,
+    doc: &Document,
+    text: &mut TextContext,
+    marks: &ReuseMarks,
+    _edit: &str,
+) -> String {
+    let outcome = {
+        let mut styles = Styles::new(doc);
+        let mut finder = LineFinder::new(text);
+        update::apply(
+            probe.records_mut(),
+            doc,
+            &mut styles,
+            &mut finder,
+            marks.marks(),
+        )
+    };
+    let (covered, reason) = match outcome {
+        Outcome::Covered => (true, ""),
+        Outcome::NotCovered(reason) => (false, reason),
+    };
+    format!("{{\"covered\":{covered},\"reason\":\"{reason}\"}}")
+}
+
+/// Update the records and compare them with a fresh sweep. On a miss the fresh sweep replaces
+/// them, as the caller does; on a wrong covered update the fresh records are kept for later edits.
+pub fn debug_update_check(
+    probe: &mut SweepProbe,
+    engine: &LayoutEngine,
+    doc: &Document,
+    text: &mut TextContext,
+    marks: &ReuseMarks,
+    _edit: &str,
+) -> String {
+    let before = probe.result();
+    let outcome = {
+        let mut styles = Styles::new(doc);
+        let mut finder = LineFinder::new(text);
+        update::apply(
+            probe.records_mut(),
+            doc,
+            &mut styles,
+            &mut finder,
+            marks.marks(),
+        )
+    };
+    let (covered, reason, wrong, differences, first) = match outcome {
+        Outcome::Covered => {
+            let fresh = sweep_records(engine, doc, text);
+            let diffs = verify::compare(probe.records(), &fresh);
+            let first = diffs.first().map_or_else(String::new, |diff| {
+                format!("{} {}", diff.node.raw(), diff.field)
+            });
+            let wrong = !diffs.is_empty();
+            if wrong {
+                *probe.records_mut() = fresh;
+            }
+            (true, "", wrong, diffs.len(), first)
+        }
+        Outcome::NotCovered(reason) => {
+            let wrong = probe.result() != before;
+            let fresh = sweep_records(engine, doc, text);
+            *probe.records_mut() = fresh;
+            (false, reason, wrong, 0, String::new())
+        }
+    };
+    let mut out = String::from("{");
+    let _ = write!(
+        out,
+        "\"covered\":{covered},\"reason\":\"{reason}\",\"wrong\":{wrong},\"differences\":{differences}"
+    );
+    if !first.is_empty() {
+        let _ = write!(out, ",\"first\":\"{first}\"");
+    }
+    out.push('}');
+    out
 }
 
 fn sweep_records(engine: &LayoutEngine, doc: &Document, text: &mut TextContext) -> Records {

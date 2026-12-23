@@ -39,6 +39,7 @@ pub mod reuse_probe;
 mod styles;
 mod table;
 mod table_probe;
+mod update;
 mod verify;
 mod walk;
 

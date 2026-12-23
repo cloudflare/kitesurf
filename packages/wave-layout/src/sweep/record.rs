@@ -30,6 +30,8 @@ pub(super) const RECORD_ANONYMOUS: u32 = 1 << 5;
 pub(super) const RECORD_ATOMIC: u32 = 1 << 6;
 /// Out of flow: it stands behind the flow range of its containing block and flow readers skip it.
 pub(super) const RECORD_POSITIONED: u32 = 1 << 7;
+/// A float of its formatting context ended below its top, so floats shape its lines or width.
+pub(super) const RECORD_FLOATS_IN: u32 = 1 << 8;
 
 /// One block. Its position is relative to the border box of its parent and is not rounded.
 #[derive(Clone, Copy, Debug)]

@@ -66,6 +66,48 @@ impl SweepHandle {
             edit,
         )
     }
+
+    /// Update the records of the last sweep after an edit, without a fresh sweep.
+    #[wasm_bindgen(js_name = "debugUpdate")]
+    pub fn debug_update(&mut self, handle: &DomHandle, edit: &str) -> String {
+        let marks = {
+            let mut doc = handle.doc.borrow_mut();
+            let doc = &mut *doc;
+            doc.resolve_style_only(0.0);
+            wave_layout::sweep::reuse_probe::build_marks(&self.0, &doc.dom, 0)
+        };
+        let mut doc = handle.doc.borrow_mut();
+        let doc = &mut *doc;
+        wave_layout::sweep::reuse_probe::debug_update(
+            &mut self.0,
+            &doc.dom,
+            &mut doc.text,
+            &marks,
+            edit,
+        )
+    }
+
+    /// Update the records and compare them with a fresh sweep.
+    #[wasm_bindgen(js_name = "debugUpdateCheck")]
+    pub fn debug_update_check(&mut self, handle: &DomHandle, edit: &str) -> String {
+        let marks = {
+            let mut doc = handle.doc.borrow_mut();
+            let doc = &mut *doc;
+            doc.resolve_style_only(0.0);
+            wave_layout::sweep::reuse_probe::build_marks(&self.0, &doc.dom, 0)
+        };
+        handle.ensure_layout();
+        let mut doc = handle.doc.borrow_mut();
+        let doc = &mut *doc;
+        wave_layout::sweep::reuse_probe::debug_update_check(
+            &mut self.0,
+            &doc.layout,
+            &doc.dom,
+            &mut doc.text,
+            &marks,
+            edit,
+        )
+    }
 }
 
 /// The lines of a page on demand, for the bench.
