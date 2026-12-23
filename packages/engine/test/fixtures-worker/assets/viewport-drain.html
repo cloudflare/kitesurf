@@ -9,12 +9,12 @@ https://opensource.org/licenses/Apache-2.0
 <head><meta charset="utf-8"><style>
   body { margin: 0; background: #ffffff; height: 2400px; }
   #top { position: absolute; left: 20px; top: 20px; width: 80px; height: 80px; }
-  #below { position: absolute; left: 20px; top: 2000px; width: 80px; height: 80px; }
+  #below { position: absolute; left: 20px; top: 400px; width: 80px; height: 80px; }
   #lazybelow { position: absolute; left: 120px; top: 2100px; width: 80px; height: 80px; }
 </style></head>
 <body>
 <img id="top" src="/__fixtures/solid-red.png">
-<img id="below" src="/__fixtures/slow-headers-red.png?ms=4000&i=below">
+<img id="below" loading="lazy" src="/__fixtures/slow-headers-red.png?ms=4000&i=below">
 <img id="lazybelow" loading="lazy" src="/__fixtures/slow-headers-red.png?ms=4000&i=lazybelow">
 </body>
 </html>
