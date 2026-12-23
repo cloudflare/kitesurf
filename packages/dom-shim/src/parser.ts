@@ -1369,6 +1369,8 @@ Object.assign(ParsedElement.prototype, {
   DOCUMENT_FRAGMENT_NODE: 11,
   NOTATION_NODE: 12,
 });
+shareMember(Element.prototype, "focus", ParsedElement.prototype);
+shareMember(Element.prototype, "blur", ParsedElement.prototype);
 
 // Parsed documents own separate wasm handles; release one when nothing can reach the document or
 // a wrapper of its nodes any more.
@@ -1818,11 +1820,10 @@ function parseFrameDocument(markup: string, mime: Idl.DOMParserSupportedType): P
     const parsed = parseXml(markup, baseUrl);
     if (parsed.error === undefined) return wrapXmlDocument(parsed, baseUrl, mime);
     parsed.free();
-    const handle = DomHandleCtor(markup, baseUrl);
-    weakSetInsert(parsedHandleXml, handle);
-    const doc = new ParsedDocument(handle, baseUrl, mime, "CSS1Compat");
-    const body = markup.replace(/^\uFEFF/, "").replace(/^\s*<\?xml[^>]*\?>/, "");
-    doc._doctypeInfo = leadingDoctype(body.trim(), false);
+    const doc = makeParseErrorDocument("XML Parsing Error", baseUrl);
+    doc._contentType = mime;
+    doc._isXml = true;
+    doc._doctypeInfo = null;
     return doc;
   });
 }

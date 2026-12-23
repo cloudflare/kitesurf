@@ -24,7 +24,11 @@ export interface DecodedHtmlBytes {
 }
 
 /** Uses a BOM, valid response charset, then a meta declaration; defaults to UTF-8. */
-export function decodeHtmlBytes(bytes: Uint8Array, contentType: string): DecodedHtmlBytes {
+export function decodeHtmlBytes(
+  bytes: Uint8Array,
+  contentType: string,
+  fallbackEncoding?: string,
+): DecodedHtmlBytes {
   const decode = (label: string, body: Uint8Array) => {
     const decoder = new NativeTextDecoder(label);
     return { html: decoder.decode(body), charset: decoder.encoding };
@@ -50,8 +54,12 @@ export function decodeHtmlBytes(bytes: Uint8Array, contentType: string): Decoded
   }
 
   const headerLabel = parseCharsetFromContentType(contentType);
+  const fallback =
+    fallbackEncoding === undefined ? "utf-8" : (getEncoding(fallbackEncoding) ?? "utf-8");
   const encoding =
-    (headerLabel === null ? null : getEncoding(headerLabel)) ?? sniffMetaEncoding(bytes) ?? "utf-8";
+    (headerLabel === null ? null : getEncoding(headerLabel)) ??
+    sniffMetaEncoding(bytes) ??
+    fallback;
   if (encoding === "replacement") {
     return { html: bytes.length === 0 ? "" : "\uFFFD", charset: encoding };
   }
@@ -112,19 +120,87 @@ function stylesheetEncoding(bytes: Uint8Array, contentType: string, environment:
   return fallback === "utf-16le" || fallback === "utf-16be" ? "utf-8" : fallback;
 }
 
+const SKIP_CONTENT_TAGS = new Set([
+  "script",
+  "style",
+  "title",
+  "template",
+  "noscript",
+  "svg",
+  "object",
+]);
+
 function sniffMetaEncoding(bytes: Uint8Array): string | null {
   const prefix = new NativeTextDecoder("latin1").decode(
     bytes.subarray(0, META_CHARSET_SNIFF_BYTES),
   );
-  for (const tag of prefix.matchAll(/<meta(?=[\s/])([^>]*)/gi)) {
-    const label = metaCharsetLabel(tag[1] ?? "");
-    const encoding = label === null ? null : getEncoding(label);
-    if (encoding === null) continue;
-    if (encoding === "utf-16le" || encoding === "utf-16be") return "utf-8";
-    if (encoding === "x-user-defined") return "windows-1252";
-    return encoding;
+  const lower = prefix.toLowerCase();
+  let i = 0;
+  while (i < prefix.length) {
+    const open = prefix.indexOf("<", i);
+    if (open < 0) return null;
+    if (prefix.startsWith("<!--", open)) {
+      const end = prefix.indexOf("-->", open + 4);
+      if (end < 0) return null;
+      i = end + 3;
+      continue;
+    }
+    if (prefix.startsWith("<!", open) || prefix.startsWith("<?", open)) {
+      const end = prefix.indexOf(">", open + 2);
+      if (end < 0) return null;
+      i = end + 1;
+      continue;
+    }
+    const isClose = prefix.startsWith("</", open);
+    const nameStart = open + (isClose ? 2 : 1);
+    let nameEnd = nameStart;
+    while (nameEnd < prefix.length) {
+      const c = prefix[nameEnd] ?? "";
+      if (!/[a-zA-Z0-9:-]/.test(c)) break;
+      nameEnd++;
+    }
+    const name = lower.slice(nameStart, nameEnd);
+    if (!isClose && name === "meta") {
+      const next = prefix[nameEnd] ?? "";
+      if (next === "" || /[\s/]/.test(next)) {
+        const end = tagEnd(prefix, nameEnd);
+        const label = metaCharsetLabel(prefix.slice(nameEnd, end));
+        const encoding = label === null ? null : getEncoding(label);
+        if (encoding !== null) {
+          if (encoding === "utf-16le" || encoding === "utf-16be") return "utf-8";
+          if (encoding === "x-user-defined") return "windows-1252";
+          return encoding;
+        }
+        i = end + 1;
+        continue;
+      }
+    }
+    if (!isClose && SKIP_CONTENT_TAGS.has(name)) {
+      const closing = lower.indexOf(`</${name}`, nameEnd);
+      if (closing < 0) return null;
+      const end = prefix.indexOf(">", closing);
+      if (end < 0) return null;
+      i = end + 1;
+      continue;
+    }
+    i = Math.max(nameEnd, open + 1);
   }
   return null;
+}
+
+function tagEnd(text: string, from: number): number {
+  let quote = "";
+  for (let i = from; i < text.length; i++) {
+    const c = text[i] ?? "";
+    if (quote !== "") {
+      if (c === quote) quote = "";
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === ">") {
+      return i;
+    }
+  }
+  return text.length;
 }
 
 function metaCharsetLabel(attributes: string): string | null {

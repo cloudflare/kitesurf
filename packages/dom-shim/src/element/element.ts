@@ -90,6 +90,7 @@ import {
   attrInstances,
   attributesCache,
   childrenCache,
+  parsedHandle,
 } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
 import {
@@ -431,6 +432,17 @@ function flatTreeParentElement(el: Element): Element | null {
   if (parent instanceof Element) return parent;
   const host: unknown = el.parentNode ? Reflect.get(el.parentNode, "host") : null;
   return host instanceof Element ? host : null;
+}
+// A display: contents element has no box of its own but still takes focus when its flat-tree
+// ancestors are rendered.
+function isRenderedContents(el: Element): boolean {
+  const getStyle = ksGlobal.getComputedStyle;
+  if (typeof getStyle !== "function") return false;
+  if (getStyle.call(ksGlobal, el).display !== "contents") return false;
+  for (let p = flatTreeParentElement(el); p; p = flatTreeParentElement(p)) {
+    if (getStyle.call(ksGlobal, p).display === "none") return false;
+  }
+  return true;
 }
 
 const PSEUDO_CACHE_MAX = 1024;
@@ -1335,7 +1347,10 @@ class Element extends NodeBase implements Idl.Element {
     }
     if (
       isHtmlElement &&
-      (finalName === "src" || finalName === "srcdoc") &&
+      (finalName === "src" ||
+        finalName === "srcdoc" ||
+        ((finalName === "hidden" || finalName === "style") &&
+          String(this.getAttribute?.("loading") ?? "").toLowerCase() === "lazy")) &&
       this.localName === "iframe" &&
       this.isConnected
     ) {
@@ -1446,7 +1461,10 @@ class Element extends NodeBase implements Idl.Element {
     }
     if (
       isHtmlElement &&
-      (lookup === "src" || lookup === "srcdoc") &&
+      (lookup === "src" ||
+        lookup === "srcdoc" ||
+        ((lookup === "hidden" || lookup === "style") &&
+          String(this.getAttribute?.("loading") ?? "").toLowerCase() === "lazy")) &&
       this.localName === "iframe" &&
       this.isConnected
     ) {
@@ -2737,25 +2755,20 @@ class Element extends NodeBase implements Idl.Element {
     datasetOwners.set(backing, this);
     return new Proxy(backing, datasetHandler);
   }
-  // Fires blur, focusout, focus, then focusin. Boxless and skipped elements do not take focus.
+  // Fires blur, focusout, focus, then focusin. Boxless and skipped elements do not take focus,
+  // except a display: contents element whose ancestors are rendered.
   // Limitation: this does not scroll the element into view.
   // https://w3c.github.io/uievents/#events-focusevent-event-order
   focus(options: Idl.FocusOptions = {}): void {
-    if (!this.isConnected || !hasLayoutBox(this._id) || isContentSkipped(this._id)) return;
+    const owner = parsedHandle(this) ?? dom;
+    const inPage = owner === dom;
+    if (!this.isConnected || (inPage && isContentSkipped(this._id))) return;
+    if (inPage && !hasLayoutBox(this._id) && !isRenderedContents(this)) return;
     const old = activeElement;
     if (old === this) return;
+    const sameDocument = old !== null && old.ownerDocument === this.ownerDocument;
     if (old) fireChangeOnFocusLoss(old);
-    setActiveElement(this);
-    rememberFocusValue(this);
-    try {
-      if (typeof this._id === "number" && this._id >= 0) {
-        dom.setFocus(this._id);
-        if (!options?.preventScroll) dom.revealCaret(this._id);
-        if (old) markDamageNode(old._id);
-        markDamageNode(this._id);
-        bumpMutationSeq();
-      }
-    } catch {}
+    setActiveElement(null);
     if (old) {
       try {
         old.dispatchEvent(
@@ -2763,7 +2776,7 @@ class Element extends NodeBase implements Idl.Element {
             bubbles: false,
             cancelable: false,
             composed: true,
-            relatedTarget: this,
+            relatedTarget: sameDocument ? this : null,
           }),
         );
       } catch {}
@@ -2773,18 +2786,33 @@ class Element extends NodeBase implements Idl.Element {
             bubbles: true,
             cancelable: false,
             composed: true,
-            relatedTarget: this,
+            relatedTarget: sameDocument ? this : null,
           }),
         );
       } catch {}
+      // A handler that moved the focus somewhere else keeps it there.
+      if (activeElement !== null) return;
     }
+    setActiveElement(this);
+    rememberFocusValue(this);
+    try {
+      if (typeof this._id === "number" && this._id >= 0) {
+        owner.setFocus(this._id);
+        if (inPage && !options?.preventScroll) dom.revealCaret(this._id);
+        if (inPage) {
+          if (old) markDamageNode(old._id);
+          markDamageNode(this._id);
+          bumpMutationSeq();
+        }
+      }
+    } catch {}
     try {
       this.dispatchEvent(
         new KsFocusEvent("focus", {
           bubbles: false,
           cancelable: false,
           composed: true,
-          relatedTarget: old || null,
+          relatedTarget: sameDocument ? old : null,
         }),
       );
     } catch {}
@@ -2794,19 +2822,24 @@ class Element extends NodeBase implements Idl.Element {
           bubbles: true,
           cancelable: false,
           composed: true,
-          relatedTarget: old || null,
+          relatedTarget: sameDocument ? old : null,
         }),
       );
     } catch {}
   }
   blur(): void {
     if (activeElement !== this) return;
+    const owner = parsedHandle(this) ?? dom;
     fireChangeOnFocusLoss(this);
     setActiveElement(null);
     try {
-      dom.clearFocus();
-      markDamageNode(this._id);
-      bumpMutationSeq();
+      if (owner !== dom) {
+        owner.clearFocus();
+      } else {
+        dom.clearFocus();
+        markDamageNode(this._id);
+        bumpMutationSeq();
+      }
     } catch {}
     try {
       this.dispatchEvent(

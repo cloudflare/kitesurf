@@ -811,9 +811,13 @@ impl WaveDoc {
                     *natural_height,
                     *aspect_ratio,
                 );
+                let scale_w =
+                    natural_width.is_some() || (natural_height.is_some() && aspect_ratio.is_some());
+                let scale_h =
+                    natural_height.is_some() || (natural_width.is_some() && aspect_ratio.is_some());
                 Some((
-                    to_u32(per_css_px(w, density)),
-                    to_u32(per_css_px(h, density)),
+                    to_u32(if scale_w { per_css_px(w, density) } else { w }),
+                    to_u32(if scale_h { per_css_px(h, density) } else { h }),
                 ))
             }
         }
