@@ -121,6 +121,9 @@ fn refresh_link_attr(doc: &mut WaveDoc, node: NodeId, name: &str) {
 }
 
 fn refresh_image_attr(doc: &mut WaveDoc, node: NodeId, name: &str) {
+    if !matches!(name, "src" | "srcset" | "sizes" | "media" | "type") {
+        return;
+    }
     let (is_img, is_source) =
         doc.element(node)
             .filter(|el| el.ns.is_html())
@@ -576,14 +579,20 @@ impl DomHandle {
             Err(_) => return false,
         };
         if doc.links(node_id).is_none() {
+            drop(doc);
             return false;
         }
         let qname = attr_name_for_key(&doc, node_id, name);
-        doc.note_svg_change(node_id);
-        doc.set_attribute_by_qname(node_id, &qname, value);
+        let outcome = doc.set_attribute_by_qname_outcome(node_id, &qname, value);
+        if outcome == wave_dom::SetAttrOutcome::Changed {
+            if doc.element(node_id).is_some_and(|el| el.ns.is_svg()) {
+                doc.note_svg_change(node_id);
+            }
+            self.layout_dirty.set(true);
+        }
         refresh_link_attr(&mut doc, node_id, name);
         refresh_image_attr(&mut doc, node_id, name);
-        self.layout_dirty.set(true);
+        drop(doc);
         true
     }
 
@@ -1661,5 +1670,26 @@ fn copy_attributes(from: &Document, to: &mut Document, from_id: NodeId, to_id: N
         } else {
             to.set_attr(to_id, attr.local.clone(), attr.ns, prefix, value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::query_selector_id;
+
+    #[test]
+    fn set_attribute_unchanged_skips_layout_dirty_and_svg_change() {
+        let dom = DomHandle::new(
+            "<!doctype html><svg><rect id='r' width='10'/></svg>",
+            "https://test.example/",
+        );
+        dom.resolve_layout();
+        dom.layout_dirty.set(false);
+        let rect = query_selector_id(&dom, "#r");
+        assert!(dom.set_attribute(rect, "width", "10"));
+        assert!(!dom.layout_dirty.get());
+        assert!(dom.set_attribute(rect, "width", "20"));
+        assert!(dom.layout_dirty.get());
     }
 }
