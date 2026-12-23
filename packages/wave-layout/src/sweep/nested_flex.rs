@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use crate::sweep::width_store::{self, WidthStore};
 use super::{Adapter, Child, Items};
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::ConstraintSpace;
@@ -13,7 +14,7 @@ use crate::fc::flex::Cfg;
 use crate::fc::replaced_oof::fills_available;
 use crate::fc::LayoutCtx;
 use crate::geometry::{Direction, PhysicalSize};
-use crate::style_extract::{BoxStyle, FlexDirection, FlexWrap};
+use crate::style_extract::{BoxStyle, FlexDirection, FlexWrap, LengthPctAuto};
 use crate::sweep::flex::{Container, Intrinsic, ItemInfo, ItemSize, ItemSizes, Scratch};
 
 impl Child<'_> {
@@ -31,6 +32,7 @@ impl Child<'_> {
 
 pub(in crate::sweep) struct Answers<'a, 'b> {
     pub ctx: &'a mut LayoutCtx<'b>,
+    pub store: &'a mut WidthStore,
     pub children: &'a [Child<'a>],
     pub cfg: Cfg<'a>,
     pub intrinsic: usize,
@@ -102,12 +104,22 @@ impl Answers<'_, '_> {
 
     fn measure(&mut self, item: usize, kind: Intrinsic, space: &ConstraintSpace) -> (f32, f32) {
         let child = self.children[item];
-        let sizes = if !self.cfg.is_row && kind == Intrinsic::Preferred && !is_oof(child.style) {
-            self.ctx
-                .measure_for_width(child.id, space, child.style.width)
-        } else {
-            self.ctx.measure_intrinsic(child.id, space)
-        };
+        let preferred = !self.cfg.is_row && kind == Intrinsic::Preferred && !is_oof(child.style);
+        let changed = (preferred && matches!(child.style.width, LengthPctAuto::CalcSize { .. }))
+            .then(|| {
+                let mut space = space.clone();
+                space.ignore_preferred_inline = true;
+                space
+            });
+        let space = changed.as_ref().unwrap_or(space);
+        let sizes = width_store::old_measure(
+            self.store,
+            self.ctx,
+            child.id,
+            child.node.node_id,
+            space,
+            false,
+        );
         (sizes.min_content, sizes.max_content)
     }
 
@@ -196,9 +208,10 @@ struct Flex<'s, 'i, 'a, 'r> {
 
 impl Flex<'_, '_, '_, '_> {
     fn ask<T>(&mut self, f: impl FnOnce(&mut Answers<'_, '_>) -> T) -> T {
-        let mut ctx = self.items.sweep.context();
+        let (mut ctx, store) = self.items.sweep.context_and_store();
         f(&mut Answers {
             ctx: &mut ctx,
+            store,
             children: self.items.children,
             cfg: config(self.container, self.items.space),
             intrinsic: 0,

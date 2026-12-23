@@ -48,6 +48,7 @@ impl LinesProbe {
         let mut islands = Islands::record(old);
         let (mut records, mut state) = (Records::default(), State::default());
         let (mut styles, mut finder) = (Styles::new(doc), LineFinder::new(text));
+        let mut store = super::width_store::WidthStore::default();
         Sweep::new(
             doc,
             &mut styles,
@@ -55,6 +56,7 @@ impl LinesProbe {
             &mut islands,
             &mut records,
             &mut state,
+            &mut store,
         )
         .run(f32::INFINITY);
         let mut probe = Self {

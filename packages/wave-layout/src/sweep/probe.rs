@@ -7,10 +7,12 @@
 use std::fmt::Write as _;
 use std::mem::size_of;
 
+use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 use wave_text::font_choice::fnv1a;
 use wave_text::TextContext;
 
+use super::dirty::Marks;
 use super::flow::Frame;
 use super::island::{Island, Islands, OldLayout};
 use super::kept::Kept;
@@ -21,6 +23,7 @@ use super::record::{
 use super::styles::Styles;
 use super::Since;
 use super::walk::{Records, State, Sweep};
+use super::width_store::WidthStore;
 use crate::box_tree::BoxKind;
 use crate::fc::inline::{LineFinder, WordWidths};
 use crate::geometry::PhysicalRect;
@@ -35,6 +38,7 @@ pub struct SweepProbe {
     records: Records,
     kept: Kept,
     widths: WordWidths,
+    width_store: WidthStore,
     report: String,
     stops: u32,
     state_bytes: usize,
@@ -59,6 +63,7 @@ impl SweepProbe {
         let (mut records, mut state) = (Records::default(), State::default());
         let generation = text.fonts.generation();
         let (mut styles, mut finder) = (Styles::new(doc), LineFinder::new(text));
+        let mut width_store = WidthStore::default();
         records.stats.enable();
         Sweep::new(
             doc,
@@ -67,6 +72,7 @@ impl SweepProbe {
             &mut islands,
             &mut records,
             &mut state,
+            &mut width_store,
         )
         .run(f32::INFINITY);
         let mut report = String::from("{");
@@ -83,6 +89,7 @@ impl SweepProbe {
             islands: islands.into_list(),
             records,
             widths: finder.into_widths(),
+            width_store,
             report,
             generation,
             ..Self::default()
@@ -135,7 +142,18 @@ impl SweepProbe {
             return;
         }
         self.complete = None;
+        let mut width_store = std::mem::take(&mut self.width_store);
         let last = std::mem::take(&mut self.records);
+        if !can_keep {
+            width_store.clear();
+        } else if let Since::Marked(marks) = since {
+            let mut node_index = rustc_hash::FxHashMap::default();
+            for (index, block) in last.blocks.live() {
+                node_index.entry(block.node).or_insert(index);
+            }
+            width_store.retain(|node| !marked_below(doc, node, marks, &node_index));
+        }
+        width_store.reset_stats();
         self.kept.start(
             if can_keep { last } else { Records::default() },
             self.generation,
@@ -147,7 +165,6 @@ impl SweepProbe {
             backup: &engine.round_backup,
         };
         let mut islands = Islands::replay(old, std::mem::take(&mut self.islands), 0);
-        let (mut styles, mut state) = (Styles::new(doc), State::default());
         let mut finder = LineFinder::with_widths(text, std::mem::take(&mut self.widths));
         let mut bottom = step;
         while self.stops < stops {
@@ -158,6 +175,7 @@ impl SweepProbe {
                 &mut islands,
                 &mut self.records,
                 &mut state,
+                &mut width_store,
             );
             sweep.root_width = root_width;
             sweep.kept = Some(&mut self.kept);
@@ -176,6 +194,7 @@ impl SweepProbe {
         }
         self.islands = islands.into_list();
         self.widths = finder.into_widths();
+        self.width_store = width_store;
         self.generation = text.fonts.generation();
     }
 
@@ -236,7 +255,8 @@ impl SweepProbe {
         let miss = format!("{:?}", self.kept.miss);
         format!(
             "{{\"hash\":\"{:016x}\",\"ownParagraphs\":{own},\"ownLines\":{lines},\"blocks\":{},\"paragraphs\":{},\"blockBytes\":{},\
-             \"paragraphBytes\":{},\"skipped\":{},\"equalInputs\":{},\"keptHits\":{},\"keptAsked\":{},\"keptMiss\":{miss},\"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\
+             \"paragraphBytes\":{},\"skipped\":{},\"equalInputs\":{},\"keptHits\":{},\"keptAsked\":{},\"keptMiss\":{miss},\
+             \"widthBytes\":{},\"widthHits\":{},\"widthMisses\":{},\"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\
              \"sizes\":[{},{},{}]}}",
             hash,
             self.records.blocks.len(),
@@ -247,6 +267,9 @@ impl SweepProbe {
             self.records.equal_inputs(&self.kept.records),
             self.kept.hits,
             self.kept.asked,
+            self.width_store.bytes(),
+            self.width_store.hits,
+            self.width_store.misses,
             self.stops,
             self.state_bytes,
             self.islands.capacity() * size_of::<Island>(),
@@ -572,4 +595,21 @@ fn hidden_below(
 
 fn show(rect: PhysicalRect) -> String {
     format!("({} {} {} {})", rect.x, rect.y, rect.width, rect.height)
+}
+
+/// Whether a width-store node or a block below it is marked.
+fn marked_below(
+    doc: &Document,
+    node: NodeId,
+    marks: &Marks,
+    index_of: &rustc_hash::FxHashMap<NodeId, u32>,
+) -> bool {
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if let Some(&index) = index_of.get(&id) {
+            return marks.marked(index);
+        }
+        current = flat_parent(doc, id);
+    }
+    false
 }

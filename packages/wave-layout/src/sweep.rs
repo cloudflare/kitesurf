@@ -50,6 +50,7 @@ mod table_probe;
 mod update;
 mod verify;
 mod walk;
+mod width_store;
 
 pub use flex_probe::flex_probe;
 pub use generated_probe::GeneratedProbe;

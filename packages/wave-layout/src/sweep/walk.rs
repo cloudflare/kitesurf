@@ -30,6 +30,7 @@ use super::styles::{
     share_strut, Role, Styles, STYLE_BFC, STYLE_CLEARS, STYLE_MARKER, STYLE_PLACES_ITEMS,
     STYLE_SCROLLS,
 };
+use super::width_store::{self, WidthStore};
 
 use crate::fc::inline::{AtomicSpec, LineFinder};
 use crate::context::{ConstraintSpace, FloatExclusion};
@@ -151,7 +152,7 @@ pub(super) struct Sweep<'a, 'r> {
     pub(super) refusal: Option<Reason>,
     pub(super) pool: Vec<Vec<Frame>>,
     float_pool: Vec<Vec<Option<Floats>>>,
-    pub(super) intrinsic: super::intrinsic::Cache,
+    pub(super) store: &'r mut WidthStore,
     pub(super) work: nested::Work<'a>,
     pub(super) kept: Option<&'r mut Kept>,
     pub(super) marks: Option<&'r Marks>,
@@ -166,6 +167,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         islands: &'r mut Islands<'a>,
         records: &'r mut Records,
         state: &'r mut State,
+        store: &'r mut WidthStore,
     ) -> Self {
         islands.used = state.islands_used;
         if !state.is_started {
@@ -187,7 +189,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             refusal: None,
             pool: Vec::new(),
             float_pool: Vec::new(),
-            intrinsic: super::intrinsic::Cache::default(),
+            store,
             work: nested::Work::default(),
             kept: None,
             marks: None,
@@ -608,7 +610,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             self.doc,
             self.styles,
             self.finder,
-            &mut self.intrinsic,
+            self.store,
             Some(super::intrinsic::Host {
                 layout,
                 containers,
@@ -638,10 +640,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         );
         ctx.suppress_cache = true;
         ctx.cache_enabled = false;
-        let sizes = ctx.measure_intrinsic(box_id, space);
-        drop(ctx);
-        super::intrinsic::remember(&mut self.intrinsic, node, space, sizes);
-        sizes
+        width_store::old_measure(self.store, &mut ctx, box_id, Some(node), space, false)
     }
 
     /// The floats of the formatting context that `index` belongs to.

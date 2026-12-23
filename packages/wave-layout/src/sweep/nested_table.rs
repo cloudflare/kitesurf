@@ -16,6 +16,7 @@ use crate::style_extract::{
     BorderCollapse, BoxSizing, BoxStyle, LengthPctAuto, TableLayoutMode, VerticalAlign,
 };
 use crate::sweep::record::{BlockRecord, NO_BASELINE, RECORD_ANONYMOUS, RECORD_POSITIONED};
+use crate::sweep::width_store;
 use crate::sweep::table::{
     ask, layout, refusal_name, ItemSize as KernelSize, ItemSizes, Kind, TableOut, TableParts,
     TableScratch,
@@ -60,11 +61,11 @@ impl TableHost for SweepHost<'_, '_, '_> {
         space: &ConstraintSpace,
     ) -> Result<(f32, f32), ()> {
         let sweep = &mut *self.sweep;
-        let (sizes, line) = crate::sweep::intrinsic::cell_widths(
+        let (sizes, line, _) = crate::sweep::intrinsic::cell_widths(
             sweep.doc,
             sweep.styles,
             sweep.finder,
-            &mut sweep.intrinsic,
+            &mut *sweep.store,
             node,
             space,
         )
@@ -345,12 +346,12 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
                         sweep.doc,
                         sweep.styles,
                         sweep.finder,
-                        &mut sweep.intrinsic,
+                        &mut *sweep.store,
                         node,
                         &self.parent,
                     )
                     .ok()
-                    .map(|(sizes, line)| {
+                    .map(|(sizes, line, _)| {
                         if let Some(((start, len), first)) = line {
                             sweep
                                 .work
@@ -365,12 +366,8 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
             })
         };
         let sizes = fast.unwrap_or_else(|| {
-            let mut ctx = self.items.sweep.context();
-            if item < self.cells {
-                ctx.measure_cell(id, &self.parent)
-            } else {
-                ctx.measure_intrinsic(id, &self.parent)
-            }
+            let (mut ctx, store) = self.items.sweep.context_and_store();
+            width_store::old_measure(store, &mut ctx, id, node, &self.parent, item < self.cells)
         });
         (sizes.min_content, sizes.max_content)
     }

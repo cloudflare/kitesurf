@@ -271,6 +271,21 @@ impl<'a> LayoutCtx<'a> {
         combine_cache_hash(hash, bits)
     }
 
+    /// The room-free and room-reading keys of an intrinsic width answer.
+    pub(crate) fn intrinsic_keys(
+        &self,
+        box_id: BoxId,
+        style_id: StyleId,
+        space: &ConstraintSpace,
+        cell: bool,
+    ) -> (u64, u64) {
+        let free_salt = if cell { FREE_CELL_SIZES } else { FREE_SIZES };
+        let full_salt = if cell { CELL_SIZES } else { 0 };
+        let free = self.room_free_hash(box_id, style_id, space) ^ free_salt;
+        let full = self.cache_hash(box_id, style_id, space) ^ full_salt;
+        (free, full)
+    }
+
     /// Compute intrinsic min/max-content inline sizes for `box_id`.
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn measure_intrinsic(&mut self, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {

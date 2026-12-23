@@ -14,13 +14,14 @@ use super::generated::PieceText;
 use super::island::OldLayout;
 use super::replaced;
 use super::styles::{is_special, nested_key, Role, Styles};
+use super::width_store;
 use crate::box_builder::{is_replaced_tag, shows_alt_text};
 use crate::box_tree::BoxKind;
 use crate::fc::table::Columns;
 use crate::context::ConstraintSpace;
 use crate::fc::block::{
-    beside_floats_of, explicit_block_size, finalize_intrinsic, inline_basis, intrinsic_block_basis,
-    is_oof, logical_block_extent, logical_inline_extent, ratio_border_box, ratio_inline_from_block,
+    beside_floats_of, explicit_block_size, finalize_intrinsic, intrinsic_block_basis, is_oof,
+    logical_block_extent, logical_inline_extent, ratio_border_box, ratio_inline_from_block,
     reproject_space, resolve_edges, IntrinsicAccum,
 };
 use crate::fc::inline::{computed_unicode_bidi, LineFinder, Lines, Piece, WidthsRequest};
@@ -52,6 +53,12 @@ pub(super) enum Reason {
     Missing,
 }
 
+impl Reason {
+    pub(super) fn from_index(index: u8) -> Option<Self> {
+        REASONS.get(index as usize).map(|(reason, _)| *reason)
+    }
+}
+
 pub(super) const REASONS: [(Reason, &str); 16] = [
     (Reason::Float, "float"),
     (Reason::Flex, "flex"),
@@ -74,11 +81,15 @@ pub(super) const REASONS: [(Reason, &str); 16] = [
 /// The parts of a constraint space that intrinsic widths read.
 pub(super) type SpaceKey = [u32; 8];
 
-pub(super) fn space_key(space: &ConstraintSpace) -> SpaceKey {
+pub(super) fn space_key(space: &ConstraintSpace, width: bool) -> SpaceKey {
     let bits = |value: Option<f32>| value.map_or(u32::MAX, f32::to_bits);
     [
         bits(space.pct_inline),
-        space.available.inline.to_bits(),
+        if width {
+            space.available.inline.to_bits()
+        } else {
+            u32::MAX
+        },
         bits(space.pct_block),
         bits(space.fixed_block),
         u32::from(space.definite_block) | (u32::from(space.ignore_preferred_inline) << 1),
@@ -88,17 +99,8 @@ pub(super) fn space_key(space: &ConstraintSpace) -> SpaceKey {
     ]
 }
 
-/// Results by block and constraint space. The caller keeps it, so no block is asked twice.
-pub(super) type Cache = FxHashMap<(NodeId, SpaceKey), Result<IntrinsicSizes, Reason>>;
-
-pub(super) fn remember(
-    cache: &mut Cache,
-    node: NodeId,
-    space: &ConstraintSpace,
-    sizes: IntrinsicSizes,
-) {
-    cache.insert((node, space_key(space)), Ok(sizes));
-}
+/// Results by block, style and constraint space. The store keeps them across layouts.
+pub(super) type Cache = width_store::WidthStore;
 
 pub(super) trait Containers {
     fn table<'a, 's, 'f, 'c, 'd>(
@@ -132,6 +134,7 @@ pub(super) struct Walk<'a, 's, 'f, 'c, 'd> {
     run: Vec<NodeId>,
     inline_stack: Vec<NodeId>,
     depth: u32,
+    reads_room: bool,
     cell_line: Option<Lines>,
 }
 
@@ -139,7 +142,6 @@ struct BlockInfo<'a> {
     node: NodeId,
     style_id: u32,
     address: usize,
-    basis: f32,
     mode: WritingMode,
     dir: Direction,
     child_space: &'a ConstraintSpace,
@@ -184,7 +186,7 @@ fn widths_line<'a>(
     host: Option<Host<'a, '_>>,
     node: NodeId,
     space: &ConstraintSpace,
-) -> (Result<IntrinsicSizes, Reason>, Option<Lines>) {
+) -> (Result<IntrinsicSizes, Reason>, Option<Lines>, bool) {
     let (layout, containers, table_columns) = match host {
         Some(host) => (Some(host.layout), Some(host.containers), host.table_columns),
         None => (None, None, None),
@@ -200,14 +202,15 @@ fn widths_line<'a>(
         run: Vec::new(),
         inline_stack: Vec::new(),
         depth: 0,
+        reads_room: false,
         cell_line: None,
     };
     let result = walk.at(node, space);
-    (result, walk.cell_line)
+    (result, walk.cell_line, walk.reads_room)
 }
 
 type SavedLine = ((u32, u32), NodeId);
-type CellWidths = (IntrinsicSizes, Option<SavedLine>);
+type CellWidths = (IntrinsicSizes, Option<SavedLine>, bool);
 
 /// Content-box min-content and max-content inline widths of a table cell, as
 /// `fc::table::measure_cell_content` finds them: a px width does not replace the content size.
@@ -324,7 +327,7 @@ pub(super) fn cell_widths<'a>(
     }
     let mut own = space.clone();
     own.ignore_preferred_inline |= ignore;
-    let (result, line) = widths_line(doc, styles, finder, cache, None, node, &own);
+    let (result, line, read) = widths_line(doc, styles, finder, cache, None, node, &own);
     let sizes = result?;
     let line = line.filter(|_| {
         only_text.is_some()
@@ -347,7 +350,7 @@ pub(super) fn cell_widths<'a>(
             )
     });
     let line = line.map(|_| (finder.save_cell_items(), only_text.unwrap_or(node)));
-    Ok((sizes, line))
+    Ok((sizes, line, read))
 }
 
 impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
@@ -378,7 +381,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         node: NodeId,
         space: &ConstraintSpace,
     ) -> Result<(f32, f32), Reason> {
-        let (sizes, _) = cell_widths(
+        let (sizes, _, read) = cell_widths(
             self.doc,
             &mut *self.styles,
             &mut *self.finder,
@@ -386,19 +389,53 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             node,
             space,
         )?;
+        self.reads_room |= read;
         Ok((sizes.min_content, sizes.max_content))
+    }
+
+    /// The inline basis of a space whose value a room-dependent property reads.
+    fn basis(&mut self, space: &ConstraintSpace) -> f32 {
+        match space.pct_inline {
+            Some(value) => value.max(0.0),
+            None => {
+                self.reads_room = true;
+                space.available.inline.max(0.0)
+            }
+        }
     }
 
     fn at(&mut self, node: NodeId, space: &ConstraintSpace) -> Result<IntrinsicSizes, Reason> {
         if self.depth >= MAX_DEPTH {
             return Err(Reason::Depth);
         }
-        let key = (node, space_key(space));
-        if let Some(&cached) = self.cache.get(&key) {
-            return cached;
+        let style_hash = self
+            .doc
+            .element(node)
+            .and_then(|el| self.styles.of(el))
+            .map(|id| self.styles.get(id).hash);
+        if let Some(style_hash) = style_hash {
+            let free = width_store::own_key(node, space, style_hash, false);
+            if let Some(result) = self.cache.get(node, free) {
+                self.cache.hits += 1;
+                return result;
+            }
+            let full = width_store::own_key(node, space, style_hash, true);
+            if let Some(result) = self.cache.get(node, full) {
+                self.cache.hits += 1;
+                self.reads_room = true;
+                return result;
+            }
         }
+        self.cache.misses += 1;
+        let saved = self.reads_room;
+        self.reads_room = false;
         let result = self.compute(node, space);
-        self.cache.insert(key, result);
+        let read = self.reads_room;
+        self.reads_room = saved || read;
+        if let (Some(style_hash), Ok(_)) = (style_hash, &result) {
+            let key = width_store::own_key(node, space, style_hash, read);
+            self.cache.put(node, key, result);
+        }
         result
     }
 
@@ -745,6 +782,11 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             self.collect_inline_element(node, style_id, &mut pieces)?;
         }
         pieces.extend_from_slice(end);
+        let breaks_word =
+            self.styles.get(block.style_id).style.overflow_wrap == OverflowWrap::BreakWord;
+        if breaks_word && block.child_space.pct_inline.is_none() {
+            self.reads_room = true;
+        }
         let mut atomic_space = block.child_space.clone();
         atomic_space.pct_inline = None;
         atomic_space.available.inline = f32::INFINITY;
@@ -854,7 +896,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         }
         let container = super::flex::Container {
             style: &style,
-            inline: inline_basis(space),
+            inline: 0.0,
             block: None,
             resolved_limits: None,
             pct_block: space.pct_block,
@@ -870,7 +912,9 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             ids,
             kinds,
         };
-        let (min, max) = container.intrinsic(&mut items, space)?;
+        let mut reads = false;
+        let (min, max) = container.intrinsic(&mut items, space, &mut reads)?;
+        self.reads_room |= reads;
         Ok(IntrinsicSizes {
             min_content: min,
             max_content: max,
@@ -957,15 +1001,22 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         } else {
             space
         };
-        let (kind, basis, pb_inline, pb_block, explicit_block, containment) = {
+        let edges_room = {
+            let style = &self.styles.get(style_id).style;
+            style
+                .padding
+                .iter()
+                .any(|value| !matches!(value, LengthPct::Px(_)))
+                || style.margin.iter().any(|value| value.has_percentage())
+        };
+        let basis = if edges_room { self.basis(space) } else { 0.0 };
+        let (kind, pb_inline, pb_block, explicit_block, containment) = {
             let style = &self.styles.get(style_id).style;
             let kind = kind_of(style)?;
-            let basis = inline_basis(space);
             let edges = resolve_edges(style, basis, mode, dir);
             let pb_block = logical_block_extent(&edges);
             (
                 kind,
-                basis,
                 logical_inline_extent(&edges),
                 pb_block,
                 explicit_block_size(style, space, pb_block, mode),
@@ -1050,7 +1101,6 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                             node,
                             style_id,
                             address,
-                            basis,
                             mode,
                             dir,
                             child_space: &child_space,
@@ -1098,7 +1148,6 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 node,
                 style_id,
                 address,
-                basis,
                 mode,
                 dir,
                 child_space: &child_space,

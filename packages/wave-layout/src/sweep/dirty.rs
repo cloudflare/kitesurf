@@ -64,6 +64,13 @@ impl Marks {
             .is_some_and(|byte| byte & ANY != 0)
     }
 
+    /// The block itself or a record below it is marked.
+    pub(super) fn marked(&self, index: u32) -> bool {
+        self.bytes
+            .get(index as usize)
+            .is_some_and(|byte| byte & (ANY | BELOW) != 0)
+    }
+
     fn mark_node(
         &mut self,
         doc: &Document,

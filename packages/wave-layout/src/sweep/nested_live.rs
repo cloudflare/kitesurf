@@ -605,14 +605,14 @@ impl Items<'_, '_, '_> {
         }
         if let (BoxKind::Block, Some(node)) = (child.node.kind, child.node.node_id) {
             let layout = sweep.islands.layout;
-            let widths = &mut sweep.work.widths;
+            let store = &mut *sweep.store;
             let containers = &mut sweep.work.containers;
             let table_columns = &mut sweep.work.table_columns;
             if let Ok(size) = intrinsic::widths_with(
                 sweep.doc,
                 sweep.styles,
                 sweep.finder,
-                widths,
+                store,
                 Some(intrinsic::Host {
                     layout,
                     containers,
@@ -723,6 +723,24 @@ impl Sweep<'_, '_> {
             &mut self.work.fragments,
             &mut self.work.cache,
         )
+    }
+
+    /// A layout context and the width store, borrowed from different fields.
+    pub(super) fn context_and_store(
+        &mut self,
+    ) -> (LayoutCtx<'_>, &mut crate::sweep::width_store::WidthStore) {
+        let doc = self.doc;
+        let boxes = self.islands.layout.boxes;
+        let text = &mut *self.finder.text;
+        let store = &mut *self.store;
+        let ctx = LayoutCtx::new(
+            Some(doc),
+            boxes,
+            text,
+            &mut self.work.fragments,
+            &mut self.work.cache,
+        );
+        (ctx, store)
     }
 }
 

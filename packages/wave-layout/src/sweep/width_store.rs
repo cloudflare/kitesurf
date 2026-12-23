@@ -1,0 +1,416 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Min/max-content widths kept across layouts. An answer that did not read the available width
+//! is stored without it; the rest keep the width in the key.
+
+use std::mem::size_of;
+
+use wave_dom::NodeId;
+use wave_text::font_choice::fnv1a;
+
+use super::intrinsic::Reason;
+use super::record::Chunks;
+use crate::context::ConstraintSpace;
+use crate::fc::LayoutCtx;
+use crate::geometry::IntrinsicSizes;
+use crate::BoxId;
+
+const PREV_MASK: u32 = (1 << 27) - 1;
+
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    node: u32,
+    key: u64,
+    min: f32,
+    max: f32,
+    /// High 5 bits: reason + 1 (0 is Ok). Low 27 bits: previous entry index + 1.
+    link: u32,
+}
+
+const _: () = assert!(size_of::<Entry>() == 24);
+
+/// Widths by node. At most two entries are kept per node: the newest and one older answer.
+#[derive(Debug, Default)]
+pub(super) struct WidthStore {
+    entries: Chunks<Entry>,
+    index: Vec<u32>,
+    used: usize,
+    pub(super) hits: u32,
+    pub(super) misses: u32,
+}
+
+fn home(node: u32, mask: usize) -> usize {
+    let key = u64::from(node);
+    ((key ^ (key >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & mask
+}
+
+fn decode(entry: &Entry) -> Result<IntrinsicSizes, Reason> {
+    let plus = entry.link >> 27;
+    if plus == 0 {
+        Ok(IntrinsicSizes {
+            min_content: entry.min,
+            max_content: entry.max,
+        })
+    } else {
+        Err(Reason::from_index((plus - 1) as u8).unwrap_or(Reason::Unsupported))
+    }
+}
+
+fn encode(result: Result<IntrinsicSizes, Reason>) -> (f32, f32, u32) {
+    match result {
+        Ok(sizes) => (sizes.min_content, sizes.max_content, 0),
+        Err(reason) => (0.0, 0.0, reason as u32 + 1),
+    }
+}
+
+impl WidthStore {
+    pub(super) fn reset_stats(&mut self) {
+        self.hits = 0;
+        self.misses = 0;
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.entries.bytes() + self.index.capacity() * size_of::<u32>()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries = Chunks::default();
+        self.index.clear();
+        self.index.shrink_to_fit();
+        self.used = 0;
+    }
+
+    /// Drop the entries whose node keep rejects, and compact the rest.
+    pub(super) fn retain(&mut self, keep: impl Fn(NodeId) -> bool) {
+        let old_entries = std::mem::take(&mut self.entries);
+        let old_index = std::mem::take(&mut self.index);
+        let slots = old_index.len().max(64);
+        self.index = vec![0u32; slots];
+        self.used = 0;
+        for &head in &old_index {
+            if head == 0 {
+                continue;
+            }
+            let Some(first) = old_entries.get(head - 1) else {
+                continue;
+            };
+            let Some(node) = NodeId::from_raw(first.node) else {
+                continue;
+            };
+            if !keep(node) {
+                continue;
+            }
+            let mut chain = [(0u64, 0.0f32, 0.0f32, 0u32); 2];
+            let mut count = 0usize;
+            let mut next = head;
+            while next != 0 && count < 2 {
+                let index = next - 1;
+                let Some(entry) = old_entries.get(index) else {
+                    break;
+                };
+                chain[count] = (entry.key, entry.min, entry.max, entry.link >> 27);
+                count += 1;
+                next = entry.link & PREV_MASK;
+            }
+            for &(key, min, max, plus) in chain[..count].iter().rev() {
+                let result = if plus == 0 {
+                    Ok(IntrinsicSizes {
+                        min_content: min,
+                        max_content: max,
+                    })
+                } else {
+                    Err(Reason::from_index((plus - 1) as u8).unwrap_or(Reason::Unsupported))
+                };
+                self.put(node, key, result);
+            }
+        }
+    }
+
+    pub(super) fn get(&self, node: NodeId, key: u64) -> Option<Result<IntrinsicSizes, Reason>> {
+        if self.index.is_empty() {
+            return None;
+        }
+        let mask = self.index.len() - 1;
+        let mut slot = home(node.raw(), mask);
+        loop {
+            let head = self.index[slot];
+            if head == 0 {
+                return None;
+            }
+            let head_index = head - 1;
+            let entry = self.entries.get(head_index)?;
+            if entry.node == node.raw() {
+                let mut index = head_index;
+                for _ in 0..2 {
+                    let entry = self.entries.get(index)?;
+                    if entry.key == key {
+                        return Some(decode(entry));
+                    }
+                    let prev = entry.link & PREV_MASK;
+                    if prev == 0 {
+                        return None;
+                    }
+                    index = prev - 1;
+                }
+                return None;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    pub(super) fn put(&mut self, node: NodeId, key: u64, result: Result<IntrinsicSizes, Reason>) {
+        if self.index.is_empty() {
+            self.index = vec![0u32; 64];
+        }
+        if (self.used + 1) * 2 > self.index.len() {
+            self.grow();
+        }
+        let (min, max, plus) = encode(result);
+        let mask = self.index.len() - 1;
+        let mut slot = home(node.raw(), mask);
+        loop {
+            let head = self.index[slot];
+            if head == 0 {
+                if let Some(index) = self.push(node, key, min, max, plus, 0) {
+                    self.index[slot] = index + 1;
+                    self.used += 1;
+                }
+                return;
+            }
+            let head_index = head - 1;
+            let Some(entry) = self.entries.get(head_index).copied() else {
+                return;
+            };
+            if entry.node != node.raw() {
+                slot = (slot + 1) & mask;
+                continue;
+            }
+            if entry.key == key {
+                if let Some(slot_entry) = self.entries.get_mut(head_index) {
+                    *slot_entry = Entry {
+                        node: node.raw(),
+                        key,
+                        min,
+                        max,
+                        link: (plus << 27) | (entry.link & PREV_MASK),
+                    };
+                }
+                return;
+            }
+            let room = key >> 63 != 0;
+            let head_room = entry.key >> 63 != 0;
+            let prev = entry.link & PREV_MASK;
+            if prev == 0 {
+                if !room && head_room {
+                    // Keep the room-free head and put the full key behind it.
+                    if let Some(index) = self.push(node, key, min, max, plus, 0) {
+                        if let Some(old_head) = self.entries.get_mut(head_index) {
+                            old_head.link = (entry.link >> 27 << 27) | (index + 1);
+                        }
+                    }
+                } else if let Some(index) = self.push(node, key, min, max, plus, head) {
+                    self.index[slot] = index + 1;
+                }
+                return;
+            }
+            let prev_index = prev - 1;
+            let Some(older) = self.entries.get(prev_index).copied() else {
+                return;
+            };
+            if older.key == key {
+                if let Some(slot_entry) = self.entries.get_mut(prev_index) {
+                    *slot_entry = Entry {
+                        node: node.raw(),
+                        key,
+                        min,
+                        max,
+                        link: (plus << 27) | (older.link & PREV_MASK),
+                    };
+                }
+                return;
+            }
+            let prev_room = older.key >> 63 != 0;
+            if room {
+                if prev_room {
+                    if let Some(slot_entry) = self.entries.get_mut(prev_index) {
+                        *slot_entry = Entry {
+                            node: node.raw(),
+                            key,
+                            min,
+                            max,
+                            link: (plus << 27) | (older.link & PREV_MASK),
+                        };
+                    }
+                } else {
+                    // Replace the older full entry and make the new room-free one the head.
+                    let head_plus = entry.link >> 27;
+                    if let Some(slot_entry) = self.entries.get_mut(prev_index) {
+                        *slot_entry = Entry {
+                            node: node.raw(),
+                            key,
+                            min,
+                            max,
+                            link: (plus << 27) | head,
+                        };
+                    }
+                    if let Some(old_head) = self.entries.get_mut(head_index) {
+                        old_head.link = head_plus << 27;
+                    }
+                    self.index[slot] = prev_index + 1;
+                }
+                return;
+            }
+            if head_room {
+                // Keep the room-free head; replace the full entry behind it.
+                if let Some(slot_entry) = self.entries.get_mut(prev_index) {
+                    *slot_entry = Entry {
+                        node: node.raw(),
+                        key,
+                        min,
+                        max,
+                        link: plus << 27,
+                    };
+                }
+                return;
+            }
+            if prev_room {
+                // Keep the room-free older entry; replace the full head.
+                if let Some(slot_entry) = self.entries.get_mut(head_index) {
+                    *slot_entry = Entry {
+                        node: node.raw(),
+                        key,
+                        min,
+                        max,
+                        link: (plus << 27) | prev,
+                    };
+                }
+                return;
+            }
+            // Two full entries are held: replace the older one and make it the head.
+            let head_plus = entry.link >> 27;
+            if let Some(slot_entry) = self.entries.get_mut(prev_index) {
+                *slot_entry = Entry {
+                    node: node.raw(),
+                    key,
+                    min,
+                    max,
+                    link: (plus << 27) | head,
+                };
+            }
+            if let Some(old_head) = self.entries.get_mut(head_index) {
+                old_head.link = head_plus << 27;
+            }
+            self.index[slot] = prev_index + 1;
+            return;
+        }
+    }
+
+    fn push(
+        &mut self,
+        node: NodeId,
+        key: u64,
+        min: f32,
+        max: f32,
+        plus: u32,
+        prev: u32,
+    ) -> Option<u32> {
+        if self.entries.len() + 1 > PREV_MASK {
+            return None;
+        }
+        let link = (plus << 27) | prev;
+        Some(self.entries.push(Entry {
+            node: node.raw(),
+            key,
+            min,
+            max,
+            link,
+        }))
+    }
+
+    fn grow(&mut self) {
+        let next = (self.index.len() * 2).max(64);
+        let old = std::mem::take(&mut self.index);
+        self.index = vec![0u32; next];
+        let mask = next - 1;
+        for head in old {
+            if head == 0 {
+                continue;
+            }
+            let Some(node) = self.entries.get(head - 1).map(|entry| entry.node) else {
+                continue;
+            };
+            let mut slot = home(node, mask);
+            while self.index[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.index[slot] = head;
+        }
+    }
+}
+
+/// Key of one answer of the sweep walk. A room-free answer leaves the width out.
+pub(super) fn own_key(node: NodeId, space: &ConstraintSpace, style_hash: u64, width: bool) -> u64 {
+    let mut hash = fnv1a(0xcbf2_9ce4_8422_2325, node.raw().to_le_bytes().into_iter());
+    hash = fnv1a(hash, style_hash.to_le_bytes().into_iter());
+    for word in super::intrinsic::space_key(space, width) {
+        hash = fnv1a(hash, word.to_le_bytes().into_iter());
+    }
+    flag(hash, !width)
+}
+
+/// Key of one answer of the old engine, with its own salt so it cannot meet a walk key.
+pub(super) fn old_key(hash: u64, room_free: bool) -> u64 {
+    flag(
+        fnv1a(0x6c62_272e_07bb_0142, hash.to_le_bytes().into_iter()),
+        room_free,
+    )
+}
+
+fn flag(hash: u64, room_free: bool) -> u64 {
+    (hash & (u64::MAX >> 1)) | (u64::from(room_free) << 63)
+}
+
+/// Intrinsic widths of the old engine through the store. The old engine reports reads_room for
+/// its own answers; an answer that cannot name a node keeps the width in its key.
+pub(super) fn old_measure(
+    store: &mut WidthStore,
+    ctx: &mut LayoutCtx<'_>,
+    box_id: BoxId,
+    node: Option<NodeId>,
+    space: &ConstraintSpace,
+    cell: bool,
+) -> IntrinsicSizes {
+    let Some(style_id) = ctx.boxes.get(box_id).map(|node| node.style_id) else {
+        return IntrinsicSizes::default();
+    };
+    let (free, full) = ctx.intrinsic_keys(box_id, style_id, space, cell);
+    let (free_key, full_key) = (old_key(free, true), old_key(full, false));
+    if let Some(node) = node {
+        if let Some(Ok(sizes)) = store.get(node, free_key) {
+            store.hits += 1;
+            return sizes;
+        }
+        if let Some(Ok(sizes)) = store.get(node, full_key) {
+            store.hits += 1;
+            ctx.reads_room = true;
+            return sizes;
+        }
+        store.misses += 1;
+    }
+    let saved = ctx.reads_room;
+    ctx.reads_room = false;
+    let sizes = if cell {
+        ctx.measure_cell(box_id, space)
+    } else {
+        ctx.measure_intrinsic(box_id, space)
+    };
+    let read = ctx.reads_room;
+    ctx.reads_room = saved || read;
+    if let Some(node) = node {
+        let key = if read { full_key } else { free_key };
+        store.put(node, key, Ok(sizes));
+    }
+    sizes
+}

@@ -504,7 +504,6 @@ pub(in crate::sweep) struct Work<'a> {
     memo: FxHashMap<(BoxId, Given), Answer>,
     pub(in crate::sweep) cell_lines: FxHashMap<BoxId, CellLine>,
     intrinsic: FxHashMap<grid::IntrinsicKey, (f32, f32)>,
-    widths: crate::sweep::intrinsic::Cache,
     pub(in crate::sweep) table_columns: FxHashMap<BoxId, crate::fc::table::Columns>,
     pub(in crate::sweep) containers: grid::Containers,
     depth: usize,
@@ -1301,7 +1300,6 @@ impl<'a> Sweep<'a, '_> {
             self.records.stats.finish();
             self.work.memo.clear();
             self.work.intrinsic.clear();
-            self.work.widths.clear();
         }
         let record = result.ok()?;
         let root = self.records.blocks.get_mut(record)?;
