@@ -469,3 +469,35 @@ document.getElementById("iframe").src = IFRAME_DATA_SRC;
     body_html: '<p id="foo">This should be the only visible text.</p>',
   });
 }, 60_000);
+
+test("parser-inserted iframe navigation survives dynamic iframes prepended during startup", async ({
+  page,
+  cdpSession,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><body>
+<iframe id="static-target" name="static-target"></iframe>
+<script>
+window.__got = null;
+window.addEventListener("message", function(event) {
+  window.__got = event.data;
+});
+document.getElementById("static-target").src =
+  "data:text/html,<script>parent.postMessage('from-static', '*');<\\/script>";
+document.body.insertAdjacentHTML("afterbegin", "<iframe></iframe><iframe></iframe>");
+</script></body>`,
+  );
+
+  let got: unknown = null;
+  for (let i = 0; i < 60 && got === null; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const reply = await cdpSession.send("Runtime.evaluate", {
+      expression: "window.__got",
+      returnByValue: true,
+    });
+    got = reply.result.value ?? null;
+  }
+
+  expect(got).toBe("from-static");
+}, 60_000);

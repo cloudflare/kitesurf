@@ -1573,14 +1573,46 @@ function mintDynamicFrameId(): string {
 
 const pendingDocumentLoads = new WeakMap<object, object>();
 const pendingInitialSrcNav = new WeakMap<object, { urlOverride?: string; post?: IframePost }>();
+const pendingInitialSrcNavElements = new Set<object>();
 const SRCDOC_URL = "about:srcdoc";
+
+function setPendingInitialSrcNav(
+  iframeEl: object,
+  nav: { urlOverride?: string; post?: IframePost },
+): void {
+  pendingInitialSrcNav.set(iframeEl, nav);
+  pendingInitialSrcNavElements.add(iframeEl);
+}
+
+function deletePendingInitialSrcNav(iframeEl: object): void {
+  pendingInitialSrcNav.delete(iframeEl);
+  pendingInitialSrcNavElements.delete(iframeEl);
+}
 
 function takePendingInitialSrcNav(
   iframeEl: object,
 ): { urlOverride?: string; post?: IframePost } | undefined {
   const pending = pendingInitialSrcNav.get(iframeEl);
-  if (pending !== undefined) pendingInitialSrcNav.delete(iframeEl);
+  if (pending !== undefined) {
+    pendingInitialSrcNav.delete(iframeEl);
+    pendingInitialSrcNavElements.delete(iframeEl);
+  }
   return pending;
+}
+
+function flushPendingInitialSrcNavs(): void {
+  if (pendingInitialSrcNavElements.size === 0) return;
+  const remaining = [...pendingInitialSrcNavElements];
+  pendingInitialSrcNavElements.clear();
+  for (const iframeEl of remaining) {
+    const pending = pendingInitialSrcNav.get(iframeEl);
+    pendingInitialSrcNav.delete(iframeEl);
+    if (!pending) continue;
+    const connected = (iframeEl as { isConnected?: boolean }).isConnected;
+    if (connected) {
+      handleIframeSrcChange(iframeEl, pending.urlOverride, pending.post);
+    }
+  }
 }
 
 function isAboutBlankUrl(url: string): boolean {
@@ -1721,7 +1753,7 @@ function queueSrcdocLoad(
 
 function handleDynamicIframeInsert(iframeEl: any) {
   if (!iframeEl) return;
-  pendingInitialSrcNav.delete(iframeEl);
+  deletePendingInitialSrcNav(iframeEl);
   if (iframeEl.__ks_iframeContentWindow) {
     handleIframeSrcChange(iframeEl);
     return;
@@ -1824,15 +1856,21 @@ function handleDynamicIframeInsert(iframeEl: any) {
 
 function handleIframeSrcChange(iframeEl: any, urlOverride?: string, post?: IframePost) {
   if (!iframeEl) return;
-  if (!iframeEl.__ks_iframeContentWindow || typeof iframeEl.__ks_iframeFrameId !== "string") {
-    // A parser-inserted iframe gets a placeholder facade before installIframeContent assigns
-    // its frameId; defer src mutations until the engine binds that frameId.
-    if (iframeEl.isConnected) {
-      pendingInitialSrcNav.set(iframeEl, { urlOverride, post });
+  if (!iframeEl.__ks_iframeContentWindow) {
+    if (iframeEl.isConnected && awaitingIframeInstalls) {
+      setPendingInitialSrcNav(iframeEl, { urlOverride, post });
     }
     return;
   }
-  pendingInitialSrcNav.delete(iframeEl);
+  if (typeof iframeEl.__ks_iframeFrameId !== "string" && awaitingIframeInstalls) {
+    // A parser-inserted iframe gets a placeholder facade before installIframeContent assigns
+    // its frameId; defer src mutations until the engine binds that frameId.
+    if (iframeEl.isConnected) {
+      setPendingInitialSrcNav(iframeEl, { urlOverride, post });
+    }
+    return;
+  }
+  deletePendingInitialSrcNav(iframeEl);
   pendingDocumentLoads.delete(iframeEl);
   const win = ksGlobal.window ?? globalThis;
   const DOMParserConstructor = ksGlobal.DOMParser;
@@ -4171,6 +4209,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     awaitingIframeInstalls =
       (navigateOptions as { expectIframeInstalls?: boolean } | undefined)?.expectIframeInstalls ===
       true;
+    pendingInitialSrcNavElements.clear();
     try {
       set_ks_tracing(isTraced);
     } catch {}
@@ -5374,6 +5413,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       ...(navigateSameDocumentEvents.length > 0
         ? { sameDocumentNavigations: navigateSameDocumentEvents }
         : {}),
+      ...(startupScan.iframes.length > 0 ? { startupIframeIds: [...startupScan.iframes] } : {}),
     };
   }
 
@@ -5504,6 +5544,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
 
   async unload(): Promise<UnloadReply> {
     dispatchWindowUnload();
+    pendingInitialSrcNavElements.clear();
     if (state.dom) {
       try {
         state.dom.free();
@@ -5789,6 +5830,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
 
   async iframeInstallsSettled(): Promise<OkReply> {
     awaitingIframeInstalls = false;
+    flushPendingInitialSrcNavs();
     return { ok: true };
   }
 

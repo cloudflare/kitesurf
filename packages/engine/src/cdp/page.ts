@@ -2005,13 +2005,14 @@ async function navigatePage(
       cdpMutations,
       exceptions,
       sameDocumentNavigations,
+      startupIframeIds,
     } = await pushNavigateToPageScript(ctx, target, pageHtml, finalUrl, armedIframeGate, pageUtf8);
     replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, finalUrl);
     if (target.pageScript) {
       releaseTargetDom(target);
       releaseFallbackHtml(target);
     }
-    await backfillIframeOwnerNodeIds(target);
+    await backfillIframeOwnerNodeIds(target, startupIframeIds);
     emitFrameDclComplete(ctx, target, mainFrame(target), req.sessionId);
     scheduleLoadCompleteEmit(ctx, target, req.sessionId, armedIframeGate);
     emitExecutionContextCreated(ctx, target, req.sessionId);
@@ -2117,6 +2118,7 @@ interface NavigatePushResult {
   cdpMutations?: CdpMutation[];
   exceptions?: ExceptionEntry[];
   sameDocumentNavigations?: SameDocumentNavigationEvent[];
+  startupIframeIds?: number[];
 }
 
 function replaySameDocumentNavigations(
@@ -3042,6 +3044,7 @@ async function pushNavigateToPageScriptInner(
       cdpMutations,
       exceptions: summary.exceptions,
       sameDocumentNavigations: summary.sameDocumentNavigations,
+      startupIframeIds: summary.startupIframeIds,
     };
   } catch (err) {
     console.warn(
@@ -4799,24 +4802,34 @@ function discoverChildFramesFromScan(
   return registered;
 }
 
-async function backfillIframeOwnerNodeIds(target: TargetState): Promise<void> {
+async function backfillIframeOwnerNodeIds(
+  target: TargetState,
+  startupIframeIds?: readonly number[],
+): Promise<void> {
   const ps = target.pageScript;
   if (!ps) return;
   const frames = [...target.frames.values()]
     .filter((f) => f.parentFrameId === mainFrame(target).frameId)
     .filter((f) => f.ownerBackendNodeId === -1);
   if (frames.length === 0) return;
-  try {
-    const r = await stubQueryDom(ps, "querySelectorAll", {
-      selector: "iframe",
-    });
-    const ids = Array.isArray(r?.nodeIds) ? r.nodeIds : [];
-    for (let i = 0; i < frames.length && i < ids.length; i++) {
-      const frame = frames[i];
-      const id = ids[i];
-      if (frame && typeof id === "number") frame.ownerBackendNodeId = id;
+  let ids: readonly number[];
+  if (Array.isArray(startupIframeIds) && startupIframeIds.length > 0) {
+    ids = startupIframeIds;
+  } else {
+    try {
+      const r = await stubQueryDom(ps, "querySelectorAll", {
+        selector: "iframe",
+      });
+      ids = Array.isArray(r?.nodeIds) ? r.nodeIds : [];
+    } catch {
+      return;
     }
-  } catch {}
+  }
+  for (let i = 0; i < frames.length && i < ids.length; i++) {
+    const frame = frames[i];
+    const id = ids[i];
+    if (frame && typeof id === "number") frame.ownerBackendNodeId = id;
+  }
 }
 
 // One navigation may register this many child frames, and retain at most MAX_DOCUMENT_BYTES of

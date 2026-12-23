@@ -161,6 +161,7 @@ export interface NavigateSummary extends Partial<JsWindowDrain> {
   bundleExec?: string[];
   fontDegradedReads?: number;
   sameDocumentNavigations?: SameDocumentNavigationEvent[];
+  startupIframeIds?: number[];
 }
 
 export interface LoadCompletion extends JsWindowDrain {
