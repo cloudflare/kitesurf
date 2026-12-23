@@ -4315,6 +4315,68 @@ fn has_pct_rows(style: &BoxStyle) -> bool {
     }
 }
 
+/// Row heights measured so far, and a prefix sum for where a row starts. Unknown rows above use
+/// the average of the known ones, or the track base when nothing is known. The prefix grows as
+/// rows are asked in order and is cut back when a height changes or the order jumps back.
+struct RowGuess {
+    heights: Vec<f32>,
+    known: Vec<bool>,
+    known_sum: f32,
+    known_count: usize,
+    prefix: Vec<f32>,
+}
+
+impl RowGuess {
+    fn new(rows: &[Track]) -> Self {
+        Self {
+            heights: rows.iter().map(|track| track.base).collect(),
+            known: vec![false; rows.len()],
+            known_sum: 0.0,
+            known_count: 0,
+            prefix: vec![0.0],
+        }
+    }
+
+    fn note(&mut self, row: usize, span: usize, max_b: f32) {
+        if span != 1 || row >= self.heights.len() {
+            return;
+        }
+        let new = self.heights[row].max(max_b);
+        if !self.known[row] {
+            self.known[row] = true;
+            self.known_count += 1;
+            self.known_sum += new;
+        } else if new != self.heights[row] {
+            self.known_sum += new - self.heights[row];
+        }
+        self.heights[row] = new;
+        if self.prefix.len() > row + 1 {
+            self.prefix.truncate(row + 1);
+        }
+    }
+
+    fn above(&mut self, row: usize, rows: &[Track], gap: f32) -> f32 {
+        let average = if self.known_count > 0 {
+            self.known_sum / self.known_count as f32
+        } else {
+            0.0
+        };
+        while self.prefix.len() <= row {
+            let i = self.prefix.len() - 1;
+            let height = if self.known.get(i).copied().unwrap_or(false) {
+                self.heights.get(i).copied().unwrap_or(0.0)
+            } else if self.known_count > 0 {
+                average
+            } else {
+                rows.get(i).map_or(0.0, |track| track.base)
+            };
+            let next = self.prefix[i] + height + gap;
+            self.prefix.push(next);
+        }
+        self.prefix[row]
+    }
+}
+
 fn measure_auto_row_heights(
     ctx: &mut LayoutCtx<'_>,
     items: &mut [Item],
@@ -4379,21 +4441,11 @@ fn measure_auto_row_heights(
             )
         });
     }
-    let mut heights: Vec<f32> = rows.iter().map(|track| track.base).collect();
-    let (mut done, mut above) = (0usize, 0.0f32);
+    let mut guess = RowGuess::new(rows);
     for idx in order {
         let row = items[idx].y;
-        if placed {
-            while done < row {
-                above += heights.get(done).copied().unwrap_or(0.0) + gap_r;
-                done += 1;
-            }
-            if items[idx].row.span == 1 {
-                if let Some(height) = heights.get_mut(row) {
-                    *height = height.max(items[idx].contribution.max_b);
-                }
-            }
-        }
+        guess.note(row, items[idx].row.span, items[idx].contribution.max_b);
+        let above = guess.above(row, rows, gap_r);
         let item = &mut items[idx];
         let Some(node) = boxes.get(item.id) else {
             continue;
@@ -4496,9 +4548,7 @@ fn measure_auto_row_heights(
             }
             let mut cs = trial_space(ctx, item, s, space, style, ai, sub_c);
             let (probed, trial) = if keepable {
-                if placed {
-                    cs.abs_block_y += origin_b + above + m.block_start.unwrap_or(0.0);
-                }
+                cs.abs_block_y += origin_b + above + m.block_start.unwrap_or(0.0);
                 ctx.try_out(item.id, &cs)
             } else {
                 (ctx.probe(item.id, &cs), None)
@@ -4598,11 +4648,7 @@ fn measure_auto_row_heights(
             };
             baseline_entries.push((row, s.writing_mode, last, from_margin, descent, idx));
         }
-        if placed && item.row.span == 1 {
-            if let Some(height) = heights.get_mut(item.y) {
-                *height = height.max(item.contribution.max_b);
-            }
-        }
+        guess.note(item.y, item.row.span, item.contribution.max_b);
     }
     let mut groups: Vec<(usize, WritingMode, bool, f32, f32)> = Vec::new();
     for &(row, item_mode, last, base, descent, _) in &baseline_entries {
