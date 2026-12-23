@@ -50,7 +50,6 @@ type ObserverInstance = {
   _margins: Margin[];
   _scrollMargins: Margin[];
   _root: any;
-  _rootId: number;
   _thresholds: readonly number[];
   _delay: number;
   _delayTimer: unknown;
@@ -403,18 +402,39 @@ function rootBounds(observer: ObserverInstance, win: any): Rect | null {
   return observer._root && observer._root.nodeType === 1 ? rect(observer._root) : viewport(win);
 }
 
+function isPageElement(node: any, win: any): boolean {
+  if (!node || node.nodeType !== 1 || typeof node._id !== "number") return false;
+  if (node.__ks_isParsedElement === true) return false;
+  const pageDocument = win?.document;
+  if (pageDocument && node.ownerDocument && node.ownerDocument !== pageDocument) return false;
+  return true;
+}
+
+function resolveRootId(observer: ObserverInstance, win: any): number | null {
+  const root = observer._root;
+  if (root === null) return -1;
+  if (root.nodeType === 9) {
+    return win?.document && root !== win.document ? null : -1;
+  }
+  return isPageElement(root, win) ? root._id : null;
+}
+
 function entryFor(
   observer: ObserverInstance,
   target: any,
   win: any,
   resolve: boolean,
 ): EntryData | null {
+  const root = observer._root;
+  const rootId = resolveRootId(observer, win);
+  const crossDocumentRoot =
+    rootId === null || (root?.nodeType === 9 && root !== target?.ownerDocument);
   const fallback = (): EntryData | null =>
     resolve
       ? {
           time: Number(ksGlobal.performance?.now?.()) || Date.now(),
           target,
-          rootBounds: rootBounds(observer, win),
+          rootBounds: crossDocumentRoot ? zeroRect() : rootBounds(observer, win),
           boundingClientRect: zeroRect(),
           intersectionRect: zeroRect(),
           isIntersecting: false,
@@ -422,8 +442,8 @@ function entryFor(
           intersectionRatio: 0,
         }
       : null;
-  const nodeId = target?._id;
-  if (typeof nodeId !== "number") return fallback();
+  if (rootId === null || !isPageElement(target, win)) return fallback();
+  const nodeId = target._id;
 
   const pairs = (margins: Margin[]) =>
     new Float32Array(margins.flatMap(({ value, percent }) => [value, percent ? 1 : 0]));
@@ -433,7 +453,7 @@ function entryFor(
     const geometry: IntersectionGeometry = JSON.parse(
       paint.intersectionGeometry(
         nodeId,
-        observer._rootId,
+        rootId,
         pairs(observer._margins),
         pairs(observer._scrollMargins),
         state.scrollX,
@@ -558,12 +578,8 @@ export function installIntersectionObserver(
     const init = options == null ? {} : Object(options);
     const rootValue = init.root;
     let root = null;
-    let rootId = -1;
     if (rootValue !== null && rootValue !== undefined) {
-      if (rootValue.nodeType === 1 && typeof rootValue._id === "number") {
-        root = rootValue;
-        rootId = rootValue._id;
-      } else if (rootValue.nodeType === 9) {
+      if (rootValue.nodeType === 1 || rootValue.nodeType === 9) {
         root = rootValue;
       } else {
         throw new TypeError("root must be an Element or Document");
@@ -584,7 +600,6 @@ export function installIntersectionObserver(
       _margins: { configurable: true, value: margins },
       _scrollMargins: { configurable: true, value: scrollMargins },
       _root: { configurable: true, value: root },
-      _rootId: { configurable: true, value: rootId },
       _thresholds: { configurable: true, value: thresholdValues },
       _delay: { configurable: true, value: delay },
       _delayTimer: { configurable: true, value: null, writable: true },
