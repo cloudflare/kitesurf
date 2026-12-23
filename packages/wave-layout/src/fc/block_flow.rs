@@ -131,6 +131,45 @@ pub(crate) struct FlowStart {
     pub(crate) next: Option<BoxId>,
 }
 
+/// Contiguous run of newly inserted in-flow children in tree order, switched on at `first`
+/// and off once the walk moves past `last`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FreshRun {
+    range: Option<(BoxId, BoxId)>,
+    active: bool,
+    at_end: bool,
+}
+
+impl FreshRun {
+    pub(crate) fn new(range: Option<(BoxId, BoxId)>) -> Self {
+        Self {
+            range,
+            active: false,
+            at_end: false,
+        }
+    }
+
+    fn contains_in_order(&mut self, child: BoxId) -> bool {
+        let Some((first, last)) = self.range else {
+            return false;
+        };
+        if self.at_end && child != last {
+            self.active = false;
+            self.at_end = false;
+        }
+        if child == first {
+            self.active = true;
+        }
+        if !self.active {
+            return false;
+        }
+        if child == last {
+            self.at_end = true;
+        }
+        true
+    }
+}
+
 /// A block that is laid out in the fragment it has, around the fragments of its children. Only the
 /// `fresh` ones get another layout, because nothing in the others changed.
 #[derive(Debug)]
@@ -139,7 +178,7 @@ pub(crate) struct InPlace {
     pub(crate) fragment: FragmentId,
     pub(crate) start: Option<FlowStart>,
     pub(crate) is_resumed: bool,
-    pub(crate) fresh: Vec<BoxId>,
+    pub(crate) fresh: FreshRun,
     pub(crate) flags: u32,
     pub(crate) needs_pass: bool,
     pub(crate) first_moved: Option<BoxId>, // The first child behind the one that changed.
@@ -229,11 +268,19 @@ impl LayoutCtx<'_> {
         cache_hash: u64,
         space: &ConstraintSpace,
     ) -> Option<FragmentId> {
-        let in_place = self.in_place.as_ref()?;
-        let is_child = self.boxes.get(box_id)?.parent == Some(in_place.block);
-        let is_waiting = in_place.before.boxes.contains_key(&box_id);
+        let (block, is_waiting) = {
+            let in_place = self.in_place.as_ref()?;
+            (in_place.block, in_place.before.boxes.contains_key(&box_id))
+        };
+        let node = self.boxes.get(box_id)?;
+        let is_oof = super::waiting::is_waiting_kind(self.boxes.style_by_id(node.style_id))
+            && !node.is_outside_marker();
+        let is_child = node.parent == Some(block) && !is_oof;
         let is_known = is_child || is_waiting;
-        if !is_known || self.suppress_cache || in_place.fresh.contains(&box_id) {
+        if !is_known || self.suppress_cache {
+            return None;
+        }
+        if is_child && self.in_place.as_mut()?.fresh.contains_in_order(box_id) {
             return None;
         }
         #[cfg(test)]
