@@ -100,9 +100,14 @@ test("rejects clips past the raster and WebP limits", async ({ page, cdpSession 
 
   await expect(
     cdpSession.send("Page.captureScreenshot", {
-      clip: { x: 0, y: 0, width: 65536, height: 1, scale: 1 },
+      clip: { x: 0, y: 0, width: 65409, height: 1, scale: 1 },
     }),
-  ).rejects.toThrow("exceeds the 65535 px per-side raster limit");
+  ).rejects.toThrow("exceeds the 65408x65532 px raster limit");
+  await expect(
+    cdpSession.send("Page.captureScreenshot", {
+      clip: { x: 0, y: 0, width: 1, height: 65533, scale: 1 },
+    }),
+  ).rejects.toThrow("exceeds the 65408x65532 px raster limit");
   await expect(
     cdpSession.send("Page.captureScreenshot", {
       format: "webp",

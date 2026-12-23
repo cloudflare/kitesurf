@@ -1130,7 +1130,9 @@ fn pattern_raster_fits(tile: [f32; 4], transform: Affine) -> bool {
     let Some((w, h)) = anyrender::pattern_raster_size(rect, transform) else {
         return false;
     };
-    u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) <= MAX_PATTERN_RASTER_BYTES
+    w <= MAX_BANDED_SCENE_WIDTH
+        && h <= MAX_BANDED_SCENE_HEIGHT
+        && u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) <= MAX_PATTERN_RASTER_BYTES
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -2322,8 +2324,11 @@ const RENDERER_IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const RENDERER_IMAGE_CACHE_PRUNE_FRAMES: u64 = 1;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const RASTER_BAND_ROWS: u16 = 128;
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-const MAX_BANDED_SCENE_DIMENSION: u32 = u16::MAX as u32;
+// vello_cpu's depth buffer rounds width up to 128-px buckets and converts bucket ranges into
+// TileAlignedSpan (u16), capping safe widths at 511*128. Vertical tile snapping rounds height up
+// to a multiple of 4 in u16, capping safe heights at 16383*4.
+pub(crate) const MAX_BANDED_SCENE_WIDTH: u32 = 65_408;
+pub(crate) const MAX_BANDED_SCENE_HEIGHT: u32 = 65_532;
 
 /// A recorded scene whose pixels are produced a bounded band at a time.
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -3134,10 +3139,10 @@ impl SceneRasterizer {
         if width == 0 || height == 0 {
             return Err("scene dimensions must be nonzero".to_string());
         }
-        if width > MAX_BANDED_SCENE_DIMENSION || height > MAX_BANDED_SCENE_DIMENSION {
+        if width > MAX_BANDED_SCENE_WIDTH || height > MAX_BANDED_SCENE_HEIGHT {
             return Err(format!(
-                "scene dimensions {}x{} exceed band rasterizer limit of {} pixels per axis",
-                width, height, MAX_BANDED_SCENE_DIMENSION
+                "scene dimensions {}x{} exceed band rasterizer limit of {}x{} pixels",
+                width, height, MAX_BANDED_SCENE_WIDTH, MAX_BANDED_SCENE_HEIGHT
             ));
         }
         let width = u16::try_from(width)
@@ -4344,7 +4349,14 @@ mod tests {
     fn non_retained_bands_report_coordinate_limit() {
         let raster = SceneRasterizer::new();
         // Above the retained-frame cap, so the banded path is the one under test.
-        for (width, height) in [(65_536, 200), (200, 65_536)] {
+        for (width, height) in [
+            (MAX_BANDED_SCENE_WIDTH + 1, 1),
+            (u16::MAX as u32, 1),
+            (1, MAX_BANDED_SCENE_HEIGHT + 1),
+            (1, u16::MAX as u32),
+            (65_536, 200),
+            (200, 65_536),
+        ] {
             let mut scene = RecordingScene::for_replay();
             scene.set_viewport(width, height, 0, 0);
             let scene = scene.finish_framed();
@@ -4352,9 +4364,59 @@ mod tests {
                 assert!(raster.rasterize(&scene, format, 80, false).is_empty());
                 assert!(raster
                     .last_rasterize_info()
-                    .contains("limit of 65535 pixels per axis"));
+                    .contains("limit of 65408x65532 pixels"));
             }
+            let err = raster.start_jpeg(&scene, 80).err().unwrap();
+            assert!(err.contains("limit of 65408x65532 pixels"));
         }
+    }
+
+    #[test]
+    fn non_retained_bands_accept_max_safe_dimensions() {
+        let raster = SceneRasterizer::new();
+        let fill = Color::from_rgba8(40, 150, 240, 255);
+        for (width, height) in [(MAX_BANDED_SCENE_WIDTH, 1), (1, MAX_BANDED_SCENE_HEIGHT)] {
+            let mut scene = RecordingScene::for_replay();
+            scene.set_viewport(width, height, 0, 0);
+            let rect = Rect::new(
+                f64::from(width - 1),
+                f64::from(height - 1),
+                f64::from(width),
+                f64::from(height),
+            );
+            scene.fill(
+                peniko::Fill::NonZero,
+                Affine::IDENTITY,
+                fill,
+                None,
+                &rect,
+                AntiAliasing::Enabled,
+            );
+            let bytes = raster.rasterize(&scene.finish_framed(), "png", 80, false);
+            assert!(
+                !bytes.is_empty(),
+                "expected {width}x{height} to succeed, got: {}",
+                raster.last_rasterize_info()
+            );
+            let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+                .read_info()
+                .unwrap();
+            let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+            let frame = reader.next_frame(&mut pixels).unwrap();
+            assert_eq!((frame.width, frame.height), (width, height));
+            assert_eq!(&pixels[pixels.len() - 4..], &[40, 150, 240, 255]);
+        }
+    }
+
+    #[test]
+    fn pattern_raster_fits_enforces_vello_dimension_bounds() {
+        let fits = |w: u32, h: u32| {
+            pattern_raster_fits([0.0, 0.0, w as f32, h as f32], Affine::IDENTITY)
+        };
+        assert!(fits(MAX_BANDED_SCENE_WIDTH, 1));
+        assert!(!fits(MAX_BANDED_SCENE_WIDTH + 1, 1));
+        assert!(fits(1, MAX_BANDED_SCENE_HEIGHT));
+        assert!(!fits(1, MAX_BANDED_SCENE_HEIGHT + 1));
     }
 
     #[test]

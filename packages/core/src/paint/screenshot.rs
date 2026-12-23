@@ -10,6 +10,8 @@ use std::ops::Range;
 use wasm_bindgen::prelude::*;
 
 #[cfg(feature = "blitz")]
+use crate::paint::scene_replay::{MAX_BANDED_SCENE_HEIGHT, MAX_BANDED_SCENE_WIDTH};
+#[cfg(feature = "blitz")]
 use crate::resources::fonts::get_or_init_font_context;
 
 const JPEG_444_QUALITY_THRESHOLD: u8 = 90;
@@ -77,6 +79,16 @@ pub(crate) fn paint_document_to_image_scrolled(
     let scale: f64 = 1.0;
     let render_w = width;
     let render_h = height;
+    if render_w == 0
+        || render_h == 0
+        || render_w > MAX_BANDED_SCENE_WIDTH
+        || render_h > MAX_BANDED_SCENE_HEIGHT
+    {
+        return Err(format!(
+            "render dimensions {}x{} outside rasterizer limit of {}x{} pixels",
+            render_w, render_h, MAX_BANDED_SCENE_WIDTH, MAX_BANDED_SCENE_HEIGHT
+        ));
+    }
     let (scroll_x, scroll_y) = scroll;
 
     document.set_viewport_scroll(blitz_dom::Point {

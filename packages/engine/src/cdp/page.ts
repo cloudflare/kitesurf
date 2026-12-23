@@ -241,7 +241,10 @@ const DEFAULT_IMAGE_QUALITY = 80;
 // Encoded bytes E plus base64 and JSON strings cost about 3.7E in the engine.
 // At 16 MiB that leaves room for a 40-60 MB baseline in a 128 MB isolate.
 const MAX_SCREENSHOT_ENCODED_BYTES = 16 * 1024 * 1024;
-const MAX_SCREENSHOT_DIMENSION = 65_535;
+// Match vello_cpu's safe u16 limits: 128-px depth buckets cap width at 511*128, and 4-px tile
+// snapping caps height at 16383*4.
+export const MAX_SCREENSHOT_WIDTH = 65_408;
+export const MAX_SCREENSHOT_HEIGHT = 65_532;
 // The band rasterizer walks the whole scene once per 128-row band, so a large area is minutes of
 // work even when both sides are legal. 64M px admits a 1280x40000 full-page capture.
 const MAX_SCREENSHOT_PIXELS = 64 * 1024 * 1024;
@@ -427,7 +430,7 @@ async function renderViaPageRenderer(
   };
 }
 
-type ScreenshotFormat = "png" | "jpeg" | "webp";
+export type ScreenshotFormat = "png" | "jpeg" | "webp";
 
 interface ScreenshotCapture {
   clip: { x: number; y: number; width: number; height: number } | null;
@@ -496,14 +499,19 @@ async function remeasureAfterDrain(
   return remeasured;
 }
 
-function assertScreenshotRasterLimits(
+export function assertScreenshotRasterLimits(
   width: number,
   height: number,
   format: ScreenshotFormat,
 ): void {
-  if (width > MAX_SCREENSHOT_DIMENSION || height > MAX_SCREENSHOT_DIMENSION) {
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width > MAX_SCREENSHOT_WIDTH ||
+    height > MAX_SCREENSHOT_HEIGHT
+  ) {
     throw new Error(
-      `Page.captureScreenshot failed: requested ${width}x${height} px exceeds the 65535 px per-side raster limit; capture a smaller clip`,
+      `Page.captureScreenshot failed: requested ${width}x${height} px exceeds the ${MAX_SCREENSHOT_WIDTH}x${MAX_SCREENSHOT_HEIGHT} px raster limit; capture a smaller clip`,
     );
   }
   // Bounded for every format, not only WebP: the band walk is the cost, not the encoder.

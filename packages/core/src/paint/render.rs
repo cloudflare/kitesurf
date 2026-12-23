@@ -19,6 +19,7 @@ use crate::{DomHandle, LayoutMode};
 use crate::layout::geometry::{bounding_rect_for_node, composed_transform_for_node, doc_position};
 use crate::layout::scroll::overflow_clips;
 use crate::paint::scene_record::{RecordingScene, IMAGE_FORMAT_ENGINE_REF};
+use crate::paint::scene_replay::{MAX_BANDED_SCENE_HEIGHT, MAX_BANDED_SCENE_WIDTH};
 
 // Mirrors blitz-dom's private DAMAGE_SUMMARY_CAP: past it a list reads as overflow,
 // which the screencast's partial-frame gate already turns into a full frame.
@@ -471,14 +472,13 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return Vec::new(),
         };
-        // Raster coordinates are u16.
-        const MAX_CLIP_DIM: u32 = u16::MAX as u32;
+        // Match vello_cpu's safe u16 banded rasterizer limits.
         let overhang_x = (-clip_x).max(0) as u32;
         let overhang_y = (-clip_y).max(0) as u32;
         let sx = clip_x.max(0) as u32;
         let sy = clip_y.max(0) as u32;
-        let w = clip_w.saturating_sub(overhang_x).min(MAX_CLIP_DIM);
-        let h = clip_h.saturating_sub(overhang_y).min(MAX_CLIP_DIM);
+        let w = clip_w.saturating_sub(overhang_x).min(MAX_BANDED_SCENE_WIDTH);
+        let h = clip_h.saturating_sub(overhang_y).min(MAX_BANDED_SCENE_HEIGHT);
         if w == 0 || h == 0 {
             return Vec::new();
         }
