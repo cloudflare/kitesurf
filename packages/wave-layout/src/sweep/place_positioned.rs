@@ -653,32 +653,15 @@ impl Sweep<'_, '_> {
                         return;
                     }
                     self.records.rollback(k.start);
-                    if matches {
-                        self.records
-                            .stats
-                            .leaf("positioned:innards:positioned".to_string());
-                        self.push_leaf_positioned(cb_record, node, &style, cb, output, probed);
-                        return;
-                    }
                 }
                 let used = used_for(&style, cb, output.inline, output.block);
                 let space = positioned_space(cb, &style, output.inline, output.block);
-                let start = self.records.mark();
-                let out_of_flow = self.records.positioned.len();
                 let result = if self.depth >= 63 {
                     Err("depth".to_string())
                 } else {
                     self.nested_space(node, style_id, cb_record, used, &space)
                 };
-                let refused = self.records.positioned.len() != out_of_flow;
                 match result {
-                    Ok(_) if refused => {
-                        self.records.rollback(start);
-                        self.records
-                            .stats
-                            .leaf("positioned:innards:positioned".to_string());
-                        self.push_leaf_positioned(cb_record, node, &style, cb, output, probed);
-                    }
                     Ok(record) => self.set_positioned_root(record, x, y, &output),
                     Err(reason) => {
                         self.records
