@@ -5,9 +5,11 @@
 //! Keyed access to the `Map` and `Set` tables of a heap, by the payload index of their object.
 //! `(Value, Value)` entries select a `Map` and `Value` entries a `Set`.
 
+use crate::atom::Atom;
 use crate::builtins::collections_ops::{hash_value, same_value_zero};
-use crate::heap::{Entry, Heap};
-use crate::value::Value;
+use crate::heap::{Entry, Heap, ObjHeader, ObjectKind, SlabClass};
+use crate::shape::DictObject;
+use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 
 struct Place {
@@ -123,4 +125,58 @@ pub(super) fn size<E: Entry>(vm: &Vm, payload: u32) -> usize {
 /// by its insertion number and not by a position that a compaction could move.
 pub(crate) fn next_entry<E: Entry>(vm: &Vm, payload: u32, cursor: &mut u64) -> Option<E> {
     E::arena(&vm.heap).get_raw(payload)?.next_live(cursor)
+}
+
+/// Saves the original `Map` prototype, `[Symbol.iterator]` method, and iterator prototypes.
+/// Loops compare against these to tell whether a page has replaced built-in iteration.
+pub(super) fn record_intrinsics(
+    vm: &mut Vm,
+    map_proto: ObjectId,
+    symbol: Atom,
+    map_iter_proto: ObjectId,
+    set_iter_proto: ObjectId,
+) {
+    vm.intrinsics.map_proto = Some(map_proto);
+    vm.intrinsics.map_entries = crate::builtins::object::own_entry(vm, map_proto, symbol)
+        .and_then(|entry| entry.value.as_object());
+    vm.intrinsics.map_iterator = crate::vm::iterator_ids(vm, map_iter_proto);
+    vm.intrinsics.set_iterator = crate::vm::iterator_ids(vm, set_iter_proto);
+}
+
+/// Creates a `Map` entries iterator already positioned at `cursor`.
+/// Used when a loop over a `Map` exits early after a `return` method was added.
+pub(crate) fn map_iterator_at(vm: &mut Vm, target: Value, cursor: u64) -> Value {
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.shape = ShapeId::DICT;
+    header.aux = vm.heap.dicts.alloc_raw(DictObject::new());
+    header.proto = vm.intrinsics.map_iterator.proto;
+    header.aux_u32 = super::weak::MAP_ENTRIES;
+    let id = vm.rooted_alloc_object(SlabClass::Class1, header);
+    vm.heap.set_inline_value(id, 0, target);
+    vm.heap
+        .set_inline_value(id, 1, Value::from_number(cursor as f64));
+    Value::from_object(id)
+}
+
+/// Advances a `Map.prototype.entries()` iterator into `(key, value)` without an array.
+/// Returns `None` for any other receiver, or `Some(None)` once the iterator is exhausted.
+pub(crate) fn map_entries_pair_step(
+    vm: &mut Vm,
+    iterator: Value,
+) -> Option<Option<(Value, Value)>> {
+    let id = iterator.as_object()?;
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary || header.aux_u32 != super::weak::MAP_ENTRIES {
+        return None;
+    }
+    let Some(position) = vm.heap.inline_value(id, 1).as_f64() else {
+        return Some(None);
+    };
+    let target = vm.heap.inline_value(id, 0).as_object()?;
+    let payload = vm.heap.header(target).payload as u32;
+    let mut cursor = position as u64;
+    let pair = next_entry(vm, payload, &mut cursor);
+    let next = pair.map_or(Value::UNDEFINED, |_| Value::from_number(cursor as f64));
+    vm.heap.set_inline_value(id, 1, next);
+    Some(pair)
 }

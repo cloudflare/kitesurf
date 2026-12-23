@@ -867,8 +867,7 @@ fn install_all(vm: &mut Vm) {
     install_species(vm, &mut host, set_ctor_value, set_proto);
     install_iter_proto(vm, map_iter_proto, map_iter_next, "Map Iterator");
     install_iter_proto(vm, set_iter_proto, set_iter_next, "Set Iterator");
-    vm.intrinsics.map_iterator = crate::vm::iterator_ids(vm, map_iter_proto);
-    vm.intrinsics.set_iterator = crate::vm::iterator_ids(vm, set_iter_proto);
+    keyed::record_intrinsics(vm, map_proto, symbol, map_iter_proto, set_iter_proto);
     add_named_method(vm, map_proto, "getOrInsert", map_get_or_insert, 2);
     add_named_method(vm, map_proto, "getOrInsertComputed", map_get_or_insert_computed, 2);
     method(vm, &mut host, map_ctor_value, "groupBy", map_group_by);

@@ -188,6 +188,8 @@ pub fn install_all(
     intrinsics.iterator_self = vm.intrinsics.iterator_self;
     intrinsics.iter_result_shape = Some(crate::vm::iter_result_shape(vm));
     super::collections::install_collections_builtins(vm);
+    intrinsics.map_proto = vm.intrinsics.map_proto;
+    intrinsics.map_entries = vm.intrinsics.map_entries;
     intrinsics.map_iterator = vm.intrinsics.map_iterator;
     intrinsics.set_iterator = vm.intrinsics.set_iterator;
     super::typed_array::install_typed_array_builtins(vm, &mut intrinsics);

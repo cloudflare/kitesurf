@@ -52,7 +52,7 @@ mod async_fn;
 mod async_gen;
 mod builtin;
 pub(crate) use builtin::{advance_builtin, iterator_ids};
-pub(super) use builtin::{Advanced, BuiltinIter, KnownIteration, run_builtin};
+pub(super) use builtin::{Advanced, BuiltinIter, KnownIteration, run_builtin, step_pair};
 mod create;
 pub(crate) use create::remember_generators;
 mod delegate;
