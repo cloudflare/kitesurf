@@ -129,6 +129,8 @@ pub struct LayoutEngine {
     cache_hits: u32,
     cache_misses: u32,
     inline_keep_extent: Option<(f32, f32)>,
+    /// Width of the printed page to lay out for, if it is not that of the viewport.
+    page_width: Option<f32>,
     inline_eviction_disabled: bool,
     round_grid: Option<(f32, f32)>,
     round_backup: round_grid::RoundBackup,
@@ -445,7 +447,7 @@ impl LayoutEngine {
         let inputs = self.inputs(doc, text);
         let has_same_inputs = self.laid_out_with.as_ref() == Some(&inputs);
         self.laid_out_with = Some(inputs);
-        let viewport = doc.viewport();
+        let viewport = self.page_viewport(doc);
         let viewport_key = (viewport.width, viewport.height);
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
         let metadata_changed = form_control_metadata_changed(&self.boxes, doc, Some(&text.fonts));
@@ -789,6 +791,18 @@ impl LayoutEngine {
     pub fn set_inline_keep_extent(&mut self, extent: Option<(f32, f32)>) -> bool {
         self.inline_keep_extent = extent;
         self.recheck_auto_visibility()
+    }
+
+    /// Lay the next passes out for a page this wide instead of the viewport. Returns whether that
+    /// changes the width.
+    pub fn set_page_width(&mut self, width: Option<f32>) -> bool {
+        std::mem::replace(&mut self.page_width, width) != width
+    }
+
+    pub(crate) fn page_viewport(&self, doc: &Document) -> wave_dom::Viewport {
+        let mut viewport = doc.viewport();
+        viewport.width = self.page_width.unwrap_or(viewport.width);
+        viewport
     }
 
     /// Document rows whose inline roots layout must keep shaped.

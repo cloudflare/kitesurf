@@ -2770,7 +2770,22 @@ struct PdfRenderOptions {
 pub struct StreamingPdf {
     document: Option<krilla::Document>,
     options: PdfRenderOptions,
+    /// Options of the even and of the odd pages after the first one, if they differ.
+    later: Option<[PdfRenderOptions; 2]>,
     pages: usize,
+}
+
+#[cfg(all(
+    feature = "pdf",
+    any(feature = "scene-rasterizer-wasm", feature = "native-host", test)
+))]
+impl StreamingPdf {
+    fn page_options(&self) -> PdfRenderOptions {
+        match (self.later, self.pages.checked_sub(1)) {
+            (Some(later), Some(index)) => later[index % 2],
+            _ => self.options,
+        }
+    }
 }
 
 // Replay takes the document out before catching a panic, so it cannot be reused after unwinding.
@@ -2779,6 +2794,15 @@ pub struct StreamingPdf {
     any(feature = "scene-rasterizer-wasm", feature = "native-host", test)
 ))]
 impl std::panic::RefUnwindSafe for StreamingPdf {}
+
+/// Paper width and height, then the top, right, bottom and left margins, in CSS pixels.
+pub(crate) type PageBoxPx = [u32; 6];
+
+/// The boxes of the even and of the odd pages after the first one, which callers pass as one list.
+pub(crate) fn later_page_boxes(values: &[u32]) -> Option<[PageBoxPx; 2]> {
+    let (even, odd) = values.split_at_checked(6)?;
+    Some([even.try_into().ok()?, odd.try_into().ok()?])
+}
 
 /// Printable content rectangle `(left, top, width, height)` in CSS pixels.
 pub(crate) fn content_box(
@@ -3876,7 +3900,19 @@ impl SceneRasterizer {
         margin_right: u32,
         margin_bottom: u32,
         margin_left: u32,
+        later_pages: Option<Vec<u32>>,
     ) -> StreamingPdf {
+        let later = later_pages.as_deref().and_then(later_page_boxes);
+        let options_of =
+            |[paper_width, paper_height, top, right, bottom, left]: PageBoxPx| PdfRenderOptions {
+                paper_width,
+                paper_height,
+                omit_background,
+                margin_top: top,
+                margin_right: right,
+                margin_bottom: bottom,
+                margin_left: left,
+            };
         StreamingPdf {
             document: Some(krilla::Document::new()),
             options: PdfRenderOptions {
@@ -3888,6 +3924,7 @@ impl SceneRasterizer {
                 margin_bottom,
                 margin_left,
             },
+            later: later.map(|boxes| boxes.map(options_of)),
             pages: 0,
         }
     }
@@ -3902,9 +3939,10 @@ impl SceneRasterizer {
             *self.last_error.borrow_mut() = "PDF session already closed".to_string();
             return false;
         };
+        let options = pdf.page_options();
         let store = self.store.borrow();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            replay_pdf_page(&mut document, &store, scene, pdf.options)
+            replay_pdf_page(&mut document, &store, scene, options)
         }));
         drop(store);
         match result {
@@ -4607,7 +4645,7 @@ mod tests {
         drop(store);
         assert_eq!(u32_le(&raster.missing_resources_pdf(&envelope)[0..4]), 0);
         let pdf = raster.render_pdf(&envelope, 816, 1056, false, 10, 10, 10, 10);
-        let mut streamed = raster.begin_pdf(816, 1056, false, 10, 10, 10, 10);
+        let mut streamed = raster.begin_pdf(816, 1056, false, 10, 10, 10, 10, None);
         assert!(raster.append_pdf_page(&mut streamed, &page1));
         assert!(raster.append_pdf_page(&mut streamed, &page2));
         assert_eq!(raster.finish_pdf(&mut streamed), pdf);

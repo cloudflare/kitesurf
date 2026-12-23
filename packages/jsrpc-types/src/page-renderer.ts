@@ -56,6 +56,9 @@ export interface RenderPdfOpts {
   marginRight: number;
   marginBottom: number;
   marginLeft: number;
+  // Paper width and height, then top, right, bottom and left margins, of the even pages and then
+  // of the odd pages after the first one. Left out if all pages are alike.
+  laterPages?: number[];
   scope?: string;
   traced?: boolean;
   tp?: string;

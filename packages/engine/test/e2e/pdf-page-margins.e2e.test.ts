@@ -123,3 +123,18 @@ test("@page margins shrink the content box and add pages", async ({ browser }) =
     if (pageTwo) expect(Math.round(pageTwo.y), `${label} page 2 baseline`).toBe(secondY);
   }
 }, 120_000);
+
+test("@page :first, :left and :right set the margins of their pages", async ({ browser }) => {
+  const cases = [
+    { pageRule: "@page{margin:50px} @page :first{margin:0}", textX: [0, 50, 50, 50, 50] },
+    {
+      pageRule: "@page{margin:50px} @page :left{margin:100px} @page :right{margin:0}",
+      textX: [0, 100, 0],
+    },
+  ];
+  for (const { pageRule, textX } of cases) {
+    const { bytes } = await printPdf(browser, pageRule);
+    const shown = pdfPages(bytes).map((page) => Math.round(page.firstText?.x ?? -1));
+    expect(shown.slice(0, textX.length), pageRule).toEqual(textX);
+  }
+}, 120_000);

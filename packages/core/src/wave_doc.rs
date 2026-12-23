@@ -3279,6 +3279,28 @@ impl WaveDoc {
         clip: PhysicalRect,
         omit_bg: bool,
     ) {
+        self.paint_with(scene, clip, omit_bg, false);
+    }
+
+    /// Paint what the viewport shows in `clip` to the same place of `scene`, and nothing around it.
+    pub(crate) fn paint_page_part(&mut self, scene: &mut RecordingScene, clip: PhysicalRect) {
+        use anyrender::PaintScene as _;
+
+        let (left, top) = (f64::from(clip.x), f64::from(clip.y));
+        let (right, bottom) = (left + f64::from(clip.width), top + f64::from(clip.height));
+        let shape = kurbo::Rect::new(left, top, right, bottom);
+        scene.push_clip_layer(peniko::Fill::NonZero, kurbo::Affine::IDENTITY, &shape);
+        self.paint_with(scene, clip, true, true);
+        scene.pop_layer();
+    }
+
+    fn paint_with(
+        &mut self,
+        scene: &mut RecordingScene,
+        clip: PhysicalRect,
+        omit_bg: bool,
+        is_page_part: bool,
+    ) {
         self.layout.shape_visible_fields(&self.dom, &mut self.text);
         let viewport = self.dom.viewport();
         let root_scroll = self
@@ -3298,7 +3320,11 @@ impl WaveDoc {
         builder.set_omit_background(omit_bg);
         {
             let provider = WaveResourceProvider { doc: self };
-            let mut sink = WaveRecordingSink::for_frame(scene, self, clip);
+            let mut sink = if is_page_part {
+                WaveRecordingSink::for_page_part(scene, self, clip)
+            } else {
+                WaveRecordingSink::for_frame(scene, self, clip)
+            };
             builder.paint_document_with_resources(
                 &self.dom,
                 self.layout.fragments(),

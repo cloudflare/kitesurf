@@ -1,0 +1,152 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Pages of a print. The rows are those of the page content, without the page margins.
+
+#![cfg(test)]
+
+use crate::paint::pdf::{plan_pages, PageSize, PageSizes, PlannedPage};
+use crate::DomHandle;
+
+const PAGE: PageSize = PageSize {
+    width: 816,
+    height: 1000,
+};
+
+fn print(html: &str, sizes: PageSizes) -> (DomHandle, Vec<PlannedPage>) {
+    let style = "<!doctype html>\
+                 <style>body{margin:0}table{border-spacing:0}td,th{padding:0}</style>";
+    let dom = DomHandle::new(&format!("{style}{html}"), "https://test.example/");
+    dom.set_viewport(sizes.first.width, sizes.first.height);
+    dom.set_media_type("print");
+    dom.resolve_layout();
+    let pages = plan_pages(&mut dom.doc.borrow_mut(), &sizes);
+    (dom, pages)
+}
+
+fn rows(count: usize, style: &str) -> String {
+    format!("<tr style='{style}'><td></td></tr>").repeat(count)
+}
+
+/// The first and last document row of each part of each page, and its row on the page.
+fn parts_of(html: &str) -> Vec<Vec<(f64, f64, f64)>> {
+    let sizes = PageSizes {
+        first: PAGE,
+        later: None,
+    };
+    let (_, pages) = print(html, sizes);
+    let parts = |page: &PlannedPage| {
+        page.parts()
+            .map(|part| (part.rows.0, part.rows.1, part.place))
+            .collect()
+    };
+    pages.iter().map(parts).collect()
+}
+
+#[test]
+fn a_header_and_a_footer_show_on_every_page_of_their_table() {
+    let group = "<tr style='height:40px'><td></td></tr>";
+    let rows_of_60 = rows(20, "height:60px");
+    let spaced = parts_of(&format!(
+        "<table style='border-spacing:10px'><thead>{group}</thead><tfoot>{group}</tfoot>\
+         <tbody>{rows_of_60}</tbody></table>"
+    ));
+    assert_eq!(
+        spaced,
+        [
+            vec![(0.0, 950.0, 0.0), (1460.0, 1510.0, 950.0)],
+            vec![(10.0, 60.0, 0.0), (950.0, 1510.0, 50.0)],
+        ]
+    );
+
+    let unbreakable = rows(12, "height:130px;break-inside:avoid");
+    let whole_rows = parts_of(&format!(
+        "<table><thead>{group}</thead><tfoot>{group}</tfoot><tbody>{unbreakable}</tbody></table>"
+    ));
+    assert_eq!(
+        whole_rows,
+        [
+            vec![(0.0, 950.0, 0.0), (1600.0, 1640.0, 950.0)],
+            vec![(0.0, 40.0, 0.0), (950.0, 1640.0, 40.0)],
+        ]
+    );
+}
+
+#[test]
+fn a_breakable_or_tall_header_shows_once() {
+    let rows = rows(20, "height:60px");
+    for (header, height) in [
+        ("<thead style='break-inside:auto'>", 40.0),
+        ("<thead>", 251.0),
+    ] {
+        let pages = parts_of(&format!(
+            "<table>{header}<tr style='height:{height}px'><td></td></tr></thead>\
+             <tbody>{rows}</tbody></table>"
+        ));
+        let end = height + 1200.0;
+        assert_eq!(pages, [vec![(0.0, 1000.0, 0.0)], vec![(1000.0, end, 0.0)]]);
+    }
+}
+
+#[test]
+fn a_header_does_not_end_a_page() {
+    let rows = rows(3, "height:200px;break-inside:avoid");
+    let pages = parts_of(&format!(
+        "<div style='height:950px'></div><table><thead><tr style='height:40px'><td></td></tr>\
+         </thead><tbody>{rows}</tbody></table>"
+    ));
+    assert_eq!(pages, [vec![(0.0, 950.0, 0.0)], vec![(950.0, 1590.0, 0.0)]]);
+}
+
+#[test]
+fn each_page_is_laid_out_at_its_own_width() {
+    let later = PageSize {
+        width: 816,
+        height: 1056,
+    };
+    let sizes = PageSizes {
+        first: PageSize {
+            width: 416,
+            height: 656,
+        },
+        later: Some([later, later]),
+    };
+    let (dom, pages) = print(
+        "<div style='height:700px'></div><div id=half style='width:50%;height:20px'></div>\
+         <div id=vw style='width:50vw;height:20px'></div>",
+        sizes,
+    );
+    let shown: Vec<_> = pages.iter().map(|page| (page.width, page.main.rows)).collect();
+    assert_eq!(shown, [(416, (0.0, 656.0)), (816, (656.0, 740.0))]);
+    // The layout is now that of the second page, but viewport units keep to the first one.
+    let width = |selector: &str| {
+        let node = dom.query_selector(selector).unwrap() as u32;
+        dom.test_get_inline_aware_rect(node).2
+    };
+    assert_eq!((width("#half"), width("#vw")), (408.0, 208.0));
+}
+
+/// Top margins of the first page, the even pages and the odd pages.
+fn top_margins(html: &str, css: &str) -> Vec<f64> {
+    let html = format!("{html}<head><style>{css}</style></head><body>x</body></html>");
+    let dom = DomHandle::new(&html, "https://test.example/");
+    let json = dom.page_box_json();
+    let first: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let top = |page: &serde_json::Value| page["marginTopPt"].as_f64().unwrap() / 0.75;
+    let later = first["laterPages"].as_array();
+    let later = later.into_iter().flatten().map(top);
+    std::iter::once(top(&first)).chain(later).collect()
+}
+
+#[test]
+fn page_pseudo_classes_select_pages() {
+    let first_and_right = "@page :first{margin:10px}@page{margin:50px}@page :right{margin:20px}";
+    assert_eq!(top_margins("<html>", first_and_right), [10.0, 50.0, 20.0]);
+    let sides = "@page{margin:50px}@page :left{margin:100px}@page :right{margin:10px}";
+    assert_eq!(top_margins("<html>", sides), [10.0, 100.0, 10.0]);
+    assert_eq!(top_margins("<html dir=rtl>", sides), [100.0, 10.0, 100.0]);
+    let important = "@page :first{margin-top:30px}@page{margin:50px !important}";
+    assert_eq!(top_margins("<html>", important), [50.0, 50.0, 50.0]);
+    assert_eq!(top_margins("<html>", "@page{margin:50px}"), [50.0]);
+}

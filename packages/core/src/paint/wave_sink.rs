@@ -408,6 +408,20 @@ impl<'a> WaveRecordingSink<'a> {
         sink
     }
 
+    /// Create a sink for the part of the viewport in `clip`, which keeps its place in the scene. It
+    /// has no margin, so that no text around the part gets into the page.
+    pub(crate) fn for_page_part(
+        scene: &'a mut RecordingScene,
+        doc: &'a WaveDoc,
+        clip: PhysicalRect,
+    ) -> Self {
+        let mut sink = Self::new(scene, doc);
+        let (left, top) = (f64::from(clip.x), f64::from(clip.y));
+        let (right, bottom) = (left + f64::from(clip.width), top + f64::from(clip.height));
+        sink.frame = Some(Rect::new(left, top, right, bottom));
+        sink
+    }
+
     /// Whether nothing with these bounds shows in the frame.
     /// Whole boxes were left out before, but not the parts of a picture.
     fn is_outside(&self, bounds: Rect, transform: Affine) -> bool {

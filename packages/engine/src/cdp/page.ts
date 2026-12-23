@@ -747,17 +747,30 @@ function finitePdfNumber(value: unknown): number | undefined {
 }
 
 // PageScript JSON crosses an isolate boundary; narrow it before applying PDF settings.
+// Returns the layouts of the even and of the odd pages after the first one, if they differ.
 function applyPdfPageBoxJson(
   json: string,
   preferCSSPageSize: boolean,
   layout: PdfPageLayout,
-): void {
+): PdfPageLayout[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(json);
   } catch {
-    return;
+    return [];
   }
+  if (!isRecord(parsed)) return [];
+  const boxes: unknown[] = Array.isArray(parsed.laterPages) ? parsed.laterPages : [];
+  const later = boxes.map((box) => {
+    const laterLayout = { ...layout };
+    applyPdfPageBox(box, preferCSSPageSize, laterLayout);
+    return laterLayout;
+  });
+  applyPdfPageBox(parsed, preferCSSPageSize, layout);
+  return later;
+}
+
+function applyPdfPageBox(parsed: unknown, preferCSSPageSize: boolean, layout: PdfPageLayout): void {
   if (!isRecord(parsed) || Array.isArray(parsed)) return;
 
   const widthPt = finitePdfNumber(parsed.widthPt);
@@ -1347,18 +1360,28 @@ export const pageDomain = defineDomain("Page", {
             clearTimerIfSet(pdfGraceTimer);
           }
         }
+        let laterLayouts: PdfPageLayout[] = [];
         // pageBoxJson flushes layout, so read it after the drain's font upgrade dirties it.
         try {
           const pbResp = await stubQueryDom(pdfPs, "pageBoxJson", {});
           if (pbResp?.ok && typeof pbResp.json === "string") {
-            applyPdfPageBoxJson(pbResp.json, preferCSSPageSize, pdfLayout);
+            laterLayouts = applyPdfPageBoxJson(pbResp.json, preferCSSPageSize, pdfLayout);
           }
         } catch {}
-        if (landscape && !pdfLayout.cssPageSize) {
-          const tmp = pdfLayout.width;
-          pdfLayout.width = pdfLayout.height;
-          pdfLayout.height = tmp;
+        for (const layout of [pdfLayout, ...laterLayouts]) {
+          if (!landscape || layout.cssPageSize) continue;
+          const tmp = layout.width;
+          layout.width = layout.height;
+          layout.height = tmp;
         }
+        const laterPages = laterLayouts.flatMap((layout) => [
+          layout.width,
+          layout.height,
+          layout.marginTopPx,
+          layout.marginRightPx,
+          layout.marginBottomPx,
+          layout.marginLeftPx,
+        ]);
         let bgSuppressed = false;
         if (!printBackground) {
           try {
@@ -1379,6 +1402,7 @@ export const pageDomain = defineDomain("Page", {
               marginRight: pdfLayout.marginRightPx,
               marginBottom: pdfLayout.marginBottomPx,
               marginLeft: pdfLayout.marginLeftPx,
+              ...(laterPages.length > 0 ? { laterPages } : {}),
             }),
           );
           if (viaRenderer.ok && viaRenderer.bytes && viaRenderer.bytes.length > 0) {

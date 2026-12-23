@@ -136,6 +136,7 @@ tfoot { display: table-footer-group; }
 tr { display: table-row; vertical-align: inherit; }
 thead, tbody, tfoot, table > tr { vertical-align: middle; }
 thead, tbody, tfoot, tr { border-color: inherit; }
+@media print { thead, tfoot { break-inside: avoid; } }
 td, th { display: table-cell; padding: 1px; vertical-align: inherit; }
 th { font-weight: bold; text-align: -moz-center-or-inherit; }
 :is(:where(table[border]:not([border="0"], [border="0px"])) > tr, :where(table[border]:not([border="0"], [border="0px"])) > * > tr) > :is(td, th) { border: 1px inset; border-color: inherit; }

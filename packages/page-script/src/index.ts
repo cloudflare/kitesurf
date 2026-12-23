@@ -7647,6 +7647,9 @@ async function queryDomRecordPdfScenes(
       readPdfMargin(queryArgs.marginRight),
       readPdfMargin(queryArgs.marginBottom),
       readPdfMargin(queryArgs.marginLeft),
+      Array.isArray(queryArgs.laterPages)
+        ? Uint32Array.from(queryArgs.laterPages, readPdfMargin)
+        : undefined,
     );
     source = sceneSource;
     if (!sceneSource || sceneSource.pageCount === 0) {
