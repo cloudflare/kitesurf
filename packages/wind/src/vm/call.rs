@@ -283,13 +283,10 @@ fn push_js_frame(
         return fail_kind(vm, instr_pc, ErrorKind::InternalError, "no caller frame");
     };
     caller_frame.pc = resume_pc;
-    if construct
-        && is_default_derived_ctor(vm, callee, chunk)
-        && super_call::push_inherited(vm, callee, site)
-    {
-        return CallOutcome::Pushed;
-    }
-    if construct {
+    if construct && is_default_derived_ctor(vm, callee, chunk) {
+        if super_call::push_inherited(vm, callee, site) {
+            return CallOutcome::Pushed;
+        }
         let args = read_call_args(vm, caller_base + usize::from(a) + 1, argc);
         let new_target = Value::from_object(callee);
         match super::call_cold::construct_default_derived(

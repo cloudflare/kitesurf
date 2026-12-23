@@ -40,6 +40,12 @@ impl Entry {
     pub(crate) const RESUMES: u64 = 1 << 39;
     /// Stands for another function. Its own code only runs for `new`.
     pub(crate) const BINDS: u64 = 1 << 40;
+    /// A derived class constructor with code of its own rather than the empty default.
+    /// `new` starts it with an empty `this` and leaves allocation to `super()`.
+    pub(crate) const CONSTRUCTS_DERIVED: u64 = 1 << 41;
+    /// The function reads `new.target`, calls `super()`, or runs direct `eval`.
+    /// Callers with a different `new.target` then have to keep it in a cold frame.
+    pub(crate) const NEEDS_NEW_TARGET: u64 = 1 << 42;
 
     /// Returns `None` for code that could run past its end. The interpreter loop relies on the
     /// last instruction, as comparing the position with the length each time would cost more.
@@ -52,6 +58,14 @@ impl Entry {
             UNUSUAL | ChunkFlags::ARROW | ChunkFlags::METHOD | ChunkFlags::DERIVED_CTOR;
         let flags = body.flags;
         let resumes = flags.has(ChunkFlags::GENERATOR) != flags.has(ChunkFlags::ASYNC);
+        let derived = flags.has(ChunkFlags::DERIVED_CTOR)
+            && !flags.has(UNUSUAL | ChunkFlags::ARROW | ChunkFlags::METHOD)
+            && !is_default_derived_body(body);
+        let constructible = !flags.has(UNUSUAL | ChunkFlags::ARROW | ChunkFlags::METHOD);
+        // A lazy stub hides the code that reads `new.target` until the first call, so it
+        // has to keep the cold frame that a function reading it may need.
+        let needs_new_target = flags.has(ChunkFlags::BOUND)
+            || (constructible && (body.lazy_id().is_some() || reads_new_target(body)));
         let constructs = if flags.has(ChunkFlags::CONSTRUCTOR) {
             Self::CONSTRUCTS_CLASS
         } else {
@@ -69,6 +83,8 @@ impl Entry {
             (!body.upvalues.is_empty(), Self::CAPTURES),
             (resumes, Self::RESUMES),
             (flags.has(ChunkFlags::BOUND), Self::BINDS),
+            (derived, Self::CONSTRUCTS_DERIVED),
+            (needs_new_target, Self::NEEDS_NEW_TARGET),
         ] {
             word |= if applies { bit } else { 0 };
         }
@@ -90,6 +106,40 @@ impl Entry {
     pub(crate) const fn parameters(self) -> usize {
         (self.0 >> 16) as u16 as usize
     }
+}
+
+fn is_default_derived_body(body: &ChunkBody) -> bool {
+    body.code.len() == 2
+        && decode_op(body.code[0]) == Opcode::LoadPrim
+        && decode_op(body.code[1]) == Opcode::Return
+        && body.param_count == 0
+        && body.consts.is_empty()
+        && body.atoms.is_empty()
+        && body.ics.is_empty()
+        && body.upvalues.is_empty()
+        && body.handlers.is_empty()
+        && body.child_chunks.is_empty()
+}
+
+fn reads_new_target(body: &ChunkBody) -> bool {
+    if body.flags.has(ChunkFlags::DERIVED_CTOR | ChunkFlags::BOUND) {
+        return true;
+    }
+    let mut pc = 0;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        if decode_op(word) == Opcode::Ext {
+            let op = decode_a(word);
+            let reads = op == ExtOp::GetNewTarget as u8
+                || op == ExtOp::CallDirectEval as u8
+                || op == ExtOp::SuperConstruct as u8;
+            if reads {
+                return true;
+            }
+        }
+        pc += crate::compiler::verify::instruction_words(word);
+    }
+    false
 }
 
 fn ends_safely(body: &ChunkBody) -> bool {
@@ -169,6 +219,53 @@ mod tests {
         assert!(entry(0).has(Entry::CONVERTS_THIS));
         assert!(!entry(ChunkFlags::ARROW).has(Entry::CONVERTS_THIS));
         assert!(!entry(ChunkFlags::STRICT).has(Entry::CONVERTS_THIS));
+    }
+
+    #[test]
+    fn derived_and_new_target_entry_flags() {
+        let ret = encode_abx(Opcode::Return, 0, 0);
+        let load = encode_abx(Opcode::LoadPrim, 0, 0);
+        let ext = |op: ExtOp| [encode_abx(Opcode::Ext, op as u8, 0), 0];
+        let make = |flags: u16, param_count: u16, code: Vec<u32>| {
+            let mut chunk = Chunk::resident(ChunkBody {
+                flags: ChunkFlags(flags),
+                max_regs: 300,
+                param_count,
+                code,
+                ..ChunkBody::default()
+            });
+            chunk.enter(Entry::RUNS).expect("code that ends").0
+        };
+        let derived = make(
+            ChunkFlags::DERIVED_CTOR,
+            7,
+            [ext(ExtOp::SuperConstruct), [load, ret]].concat(),
+        );
+        assert!(derived.has(Entry::CONSTRUCTS_DERIVED));
+        assert!(derived.has(Entry::NEEDS_NEW_TARGET));
+
+        let default = make(ChunkFlags::DERIVED_CTOR, 0, vec![load, ret]);
+        assert!(!default.has(Entry::CONSTRUCTS_DERIVED));
+        assert!(default.has(Entry::NEEDS_NEW_TARGET));
+
+        let base = make(ChunkFlags::CONSTRUCTOR, 7, vec![ret]);
+        assert!(!base.has(Entry::CONSTRUCTS_DERIVED));
+        assert!(!base.has(Entry::NEEDS_NEW_TARGET));
+
+        let add_wrap = encode_abx(Opcode::AddWrap, 0, 0);
+        let payload = encode_abx(Opcode::Ext, ExtOp::GetNewTarget as u8, 0);
+        let skipped = make(ChunkFlags::CONSTRUCTOR, 7, vec![add_wrap, payload, ret]);
+        assert!(!skipped.has(Entry::NEEDS_NEW_TARGET));
+        for op in [ExtOp::GetNewTarget, ExtOp::CallDirectEval] {
+            let body = [vec![add_wrap, 0], ext(op).to_vec(), vec![ret]].concat();
+            let entry = make(ChunkFlags::CONSTRUCTOR, 7, body);
+            assert!(!entry.has(Entry::CONSTRUCTS_DERIVED));
+            assert!(entry.has(Entry::NEEDS_NEW_TARGET));
+        }
+
+        let bound = make(ChunkFlags::BOUND, 7, vec![ret]);
+        assert!(!bound.has(Entry::CONSTRUCTS_DERIVED));
+        assert!(bound.has(Entry::NEEDS_NEW_TARGET));
     }
 
     #[test]

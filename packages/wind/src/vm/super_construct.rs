@@ -132,6 +132,18 @@ pub(crate) fn super_construct(
     Ok(value)
 }
 
+#[inline(never)]
+pub(super) fn push_field_init(vm: &mut Vm, instr_pc: u32) -> bool {
+    let Some(frame) = vm.frames.last().copied() else {
+        return false;
+    };
+    let Some(init) = field_init(vm, frame.closure) else {
+        return false;
+    };
+    let object = vm.regs[frame.reg_base as usize];
+    enter_field_init(vm, init, object, instr_pc)
+}
+
 /// Sets the fields of the object that the running constructor works on.
 pub(super) fn init_fields(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, instr_pc: u32) -> ExtOutcome {
     let Some(frame) = vm.frames.last().copied() else {
@@ -152,10 +164,9 @@ pub(super) fn init_fields(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, instr_pc: u
 
 /// The function that sets the fields of instances of the class with this constructor. It belongs
 /// to that class alone: a subclass from another script has its own under the same name.
-fn field_init(vm: &Vm, constructor: ObjectId) -> Option<Value> {
+fn field_init(vm: &mut Vm, constructor: ObjectId) -> Option<Value> {
     let home = upvalue::closure_home(vm, constructor)?;
-    let name = crate::compiler::private_atom(Atom::FIELD_INIT);
-    property::own_private(vm, home, name).map(|(_, value, _)| value)
+    super::instance_of::prototype_field_init(vm, home)
 }
 
 #[cfg(test)]
@@ -183,6 +194,78 @@ mod tests {
                 assert_eq!(actual, *expected, "{source}");
             }
         }
+    }
+
+    #[test]
+    fn field_init_shapes_and_dict_prototypes() {
+        check(&[
+            (
+                r#"let ok = true;
+                   const k = 'dyn';
+                   class A {
+                     [k] = 1;
+                     #p = 2;
+                     #m() { return this.#p + 1 }
+                     get #g() { return this.#m() + 1 }
+                     read() { return this.#g }
+                   }
+                   class B extends A {
+                     [k + '2'] = 3;
+                     #q = 4;
+                     #n() { return this.#q + 1 }
+                     get #h() { return this.#n() + 1 }
+                     read2() { return this.#h }
+                   }
+                   for (let i = 0; i < 12; i++) {
+                     const b = new B();
+                     ok = ok && b.dyn === 1 && b.dyn2 === 3 && b.read() === 4 &&
+                       b.read2() === 6;
+                   }
+                   return ok"#,
+                "true",
+            ),
+            (
+                r#"let ok = true;
+                   class A {
+                     x = 1;
+                     #p = 2;
+                     get #g() { return this.#p }
+                     get pub() { return this.#g }
+                     set pub(v) { this.#p = v }
+                   }
+                   class B extends A {
+                     y = 3;
+                     get pub2() { return this.pub + this.y }
+                     set pub2(v) { this.x = v }
+                   }
+                   for (let i = 0; i < 12; i++) {
+                     const b = new B();
+                     ok = ok && b.x === 1 && b.y === 3 && b.pub === 2 && b.pub2 === 5;
+                     b.pub = 7;
+                     ok = ok && b.pub === 7;
+                     b.pub2 = 9;
+                     ok = ok && b.x === 9;
+                   }
+                   return ok"#,
+                "true",
+            ),
+        ]);
+        let classes: Vec<String> = (0..20)
+            .map(|i| {
+                let methods: Vec<String> =
+                    (0..i).map(|j| format!("m{j}() {{ return {j} }}")).collect();
+                format!("class C{i} {{ v = {i}; {} }}", methods.join(" "))
+            })
+            .collect();
+        let checks: Vec<String> = (0..20)
+            .map(|i| format!("ok = ok && new C{i}().v === {i};"))
+            .collect();
+        let source = format!(
+            "let ok = true; {} for (let i = 0; i < 12; i++) {{ {} }} return ok",
+            classes.join(" "),
+            checks.join(" ")
+        );
+        check(&[(&source, "true")]);
     }
 
     #[test]
