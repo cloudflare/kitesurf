@@ -135,5 +135,8 @@ fn a_page_that_has_loaded_goes_back_to_young_collections() {
         }
     }
     assert!(fulls[0] > 2 && fulls[1] <= 1, "{fulls:?}");
+    // The loop can end between two collections. A young one finds all that is left, unless garbage
+    // was taken for old.
+    collect_young(&mut heap);
     assert_eq!(heap.object_count(), 120_000);
 }
