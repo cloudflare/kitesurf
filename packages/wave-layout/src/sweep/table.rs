@@ -908,6 +908,15 @@ pub(in crate::sweep) fn refusal_name(reason: Refusal) -> &'static str {
         .map_or("refused", |(_, name)| name)
 }
 
+/// What an item of a table is.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(in crate::sweep) enum Kind {
+    Cell,
+    Row,
+    Group,
+    Caption,
+}
+
 /// The grid of one table in the index order of the kernel: cells, rows, groups, captions.
 pub(in crate::sweep) struct TableParts {
     pub table: BoxId,
@@ -919,7 +928,10 @@ pub(in crate::sweep) struct TableParts {
     pub rows: Vec<RowPart>,
     pub captions: Vec<CaptionPart>,
     pub items: Vec<BoxId>,
-    pub kinds: Vec<&'static str>,
+    pub kinds: Vec<Kind>,
+    /// The cell index of an item, or `usize::MAX`; the row index of an item, or `usize::MAX`.
+    pub cell_of: Vec<usize>,
+    pub row_of: Vec<usize>,
     /// Document order of each item, for the record order of the sweep.
     pub order: Vec<usize>,
 }
@@ -1004,7 +1016,7 @@ impl TableParts {
             col_fixed.push(fixed);
         }
         let mut items: Vec<BoxId> = Vec::new();
-        let mut kinds: Vec<&'static str> = Vec::new();
+        let mut kinds: Vec<Kind> = Vec::new();
         let mut cells = Vec::with_capacity(structure.cells.len());
         for cell in &structure.cells {
             boxes.style(cell.box_id)?;
@@ -1016,7 +1028,7 @@ impl TableParts {
                 col_span: cell.col_span,
             });
             items.push(cell.box_id);
-            kinds.push("cell");
+            kinds.push(Kind::Cell);
         }
         let mut rows = Vec::with_capacity(structure.rows.len());
         let mut groups: rustc_hash::FxHashMap<BoxId, usize> = rustc_hash::FxHashMap::default();
@@ -1024,14 +1036,14 @@ impl TableParts {
             let rid = rid.filter(|id| boxes.style(*id).is_some())?;
             let row_item = items.len();
             items.push(rid);
-            kinds.push("row");
+            kinds.push(Kind::Row);
             let group = match gid.filter(|id| boxes.style(*id).is_some()) {
                 Some(gid) => {
                     let next = items.len();
                     let item = *groups.entry(gid).or_insert(next);
                     if item == next {
                         items.push(gid);
-                        kinds.push("group");
+                        kinds.push(Kind::Group);
                     }
                     Some(item)
                 }
@@ -1055,7 +1067,7 @@ impl TableParts {
                 bottom,
             });
             items.push(id);
-            kinds.push("caption");
+            kinds.push(Kind::Caption);
         }
         let mut seen = rustc_hash::FxHashMap::default();
         let mut stack = vec![table];
@@ -1066,6 +1078,14 @@ impl TableParts {
             let mut kids: Vec<BoxId> = boxes.children(id).collect();
             kids.reverse();
             stack.extend(kids);
+        }
+        let mut cell_of = vec![usize::MAX; items.len()];
+        let mut row_of = vec![usize::MAX; items.len()];
+        for (index, cell) in cells.iter().enumerate() {
+            cell_of[cell.item] = index;
+        }
+        for (index, row) in rows.iter().enumerate() {
+            row_of[row.item] = index;
         }
         let order = items
             .iter()
@@ -1083,6 +1103,8 @@ impl TableParts {
             captions,
             items,
             kinds,
+            cell_of,
+            row_of,
             order,
         })
     }

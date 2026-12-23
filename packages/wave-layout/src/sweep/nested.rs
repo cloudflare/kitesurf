@@ -168,6 +168,42 @@ impl Sweep<'_, '_> {
     }
 }
 
+/// Whether a cell in quirks mode has a first or last in-flow child with a default margin, which
+/// the old engine ignores there.
+fn quirky_cell(doc: &wave_dom::Document, boxes: &crate::box_tree::BoxTree, cell: BoxId) -> bool {
+    if !doc.is_quirks_mode() {
+        return false;
+    }
+    let in_flow = |id: &BoxId| {
+        boxes.get(*id).is_some_and(|node| {
+            let style = boxes.style_by_id(node.style_id);
+            !crate::fc::flex::helpers::is_oof(style)
+                && style.float == crate::style_extract::FloatSide::None
+        })
+    };
+    let default = |id: &BoxId, end: bool| {
+        boxes
+            .get(*id)
+            .and_then(|node| node.node_id)
+            .is_some_and(|node| doc.has_default_margin(node, end))
+    };
+    let mut kids = boxes.children(cell).filter(in_flow);
+    let first = kids.next();
+    let last = boxes.children(cell).filter(in_flow).last();
+    // The old engine walks the first and the last in-flow child chains down through open blocks.
+    for (start, end) in [(first, false), (last, true)] {
+        let mut current = start;
+        for _ in 0..32 {
+            let Some(id) = current else { break };
+            if default(&id, end) {
+                return true;
+            }
+            current = boxes.children(id).filter(in_flow).next();
+        }
+    }
+    false
+}
+
 #[derive(Default)]
 pub(super) struct Work<'a> {
     levels: Vec<Level<'a>>,
@@ -502,6 +538,11 @@ impl<'a> Sweep<'a, '_> {
                     let mut used = used;
                     // A cell takes the edges of its collapsed borders from the constraint space.
                     if child.node.kind == BoxKind::TableCell {
+                        // In quirks mode the old engine drops the default margins of the first and
+                        // last child of a cell; the sweep's strut has no quirky part yet.
+                        if quirky_cell(self.doc, self.islands.layout.boxes, child.id) {
+                            return Err("quirky");
+                        }
                         if let Some(b) = space.border_override {
                             let border = child.style.border.map(|v| v.max(0.0));
                             used.edge_left += b[3] - border[3];

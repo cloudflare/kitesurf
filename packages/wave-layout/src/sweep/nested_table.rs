@@ -14,7 +14,7 @@ use crate::geometry::{PhysicalRect, WritingMode};
 use crate::style_extract::{BoxStyle, VerticalAlign};
 use crate::sweep::record::{BlockRecord, NO_BASELINE, RECORD_ISLAND};
 use crate::sweep::table::{
-    ask, layout, refusal_name, ItemSize as KernelSize, ItemSizes, TableOut, TableParts,
+    ask, layout, refusal_name, ItemSize as KernelSize, ItemSizes, Kind, TableOut, TableParts,
     TableScratch,
 };
 use crate::BoxId;
@@ -26,6 +26,8 @@ pub(super) struct Scratch {
     kernel: TableScratch,
     out: TableOut,
     last: Vec<Option<Question>>,
+    /// The height of each item from its question without a block size, for vertical-align.
+    natural: Vec<f32>,
     chosen: Option<f32>,
     refused: Option<&'static str>,
 }
@@ -41,6 +43,7 @@ struct Questions<'s, 'i, 'a, 'r> {
     parts: &'s TableParts,
     laid: &'s [CellPlan],
     last: &'s mut [Option<Question>],
+    natural: &'s mut [f32],
     parent: ConstraintSpace,
     cells: usize,
     caption_basis: f32,
@@ -109,6 +112,9 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
         let answer = self
             .items
             .answer(item, (inline - inset).max(0.0), block, &space, false);
+        if block.is_none() {
+            self.natural[item] = answer.size.block;
+        }
         self.last[item] = Some(Question { inline, block });
         KernelSize {
             block: answer.size.block,
@@ -191,12 +197,15 @@ impl Adapter for Scratch {
         let count = parts.items.len();
         self.last.clear();
         self.last.resize(count, None);
+        self.natural.clear();
+        self.natural.resize(count, 0.0);
         let result = {
             let mut q = Questions {
                 items,
                 parts: &parts,
                 laid: &laid,
                 last: &mut self.last,
+                natural: &mut self.natural,
                 parent: parent.clone(),
                 cells: parts.cells.len(),
                 caption_basis,
@@ -246,7 +255,7 @@ impl Adapter for Scratch {
             let content = (question.inline - inset).max(0.0);
             items.answer(i, content, question.block, &space, true);
         }
-        emit(items, &parts, &self.out, &laid);
+        emit(items, &parts, &self.out, &laid, &self.natural);
         self.chosen = Some(self.out.inline_size);
         self.parts = Some(parts);
         Some(ItemSize {
@@ -259,12 +268,18 @@ impl Adapter for Scratch {
 
 /// Write the table's records in document order: new ones for groups and rows, and a copy of the
 /// live range for a cell or a caption, with its parent and rectangle relative to its row.
-fn emit(items: &mut Items<'_, '_, '_>, parts: &TableParts, out: &TableOut, laid: &[CellPlan]) {
+fn emit(
+    items: &mut Items<'_, '_, '_>,
+    parts: &TableParts,
+    out: &TableOut,
+    laid: &[CellPlan],
+    natural: &[f32],
+) {
     let start = items.start;
     let table = items.parent;
     let children = items.children;
     let live: &[Option<Nested>] = items.live;
-    let shifts = cell_shifts(items, parts, laid, out);
+    let shifts = cell_shifts(items, parts, laid, out, natural);
     let sweep = &mut *items.sweep;
     let mut order: Vec<usize> = (0..parts.items.len()).collect();
     order.sort_by_key(|&i| parts.order[i]);
@@ -280,19 +295,16 @@ fn emit(items: &mut Items<'_, '_, '_>, parts: &TableParts, out: &TableOut, laid:
     for &i in &order {
         let rect = rects.get(i).copied().unwrap_or_default();
         let kind = parts.kinds[i];
-        if kind == "row" || kind == "group" {
+        if matches!(kind, Kind::Row | Kind::Group) {
             let child = children[i];
             let Some(node) = child.node.node_id.or(table_node) else {
                 continue;
             };
-            let (parent, origin) = if kind == "group" {
+            let (parent, origin) = if kind == Kind::Group {
                 (table, PhysicalRect::default())
             } else {
-                let group = parts
-                    .rows
-                    .iter()
-                    .find(|row| row.item == i)
-                    .and_then(|row| row.group);
+                let row = parts.row_of[i];
+                let group = parts.rows.get(row).and_then(|row| row.group);
                 match group {
                     Some(g) if index[g] != u32::MAX => {
                         (index[g], rects.get(g).copied().unwrap_or_default())
@@ -340,14 +352,13 @@ fn emit(items: &mut Items<'_, '_, '_>, parts: &TableParts, out: &TableOut, laid:
         }
         index[i] = base;
         ends[i] = base + (live.end.block - live.start.block);
-        let (parent, origin) = if kind == "cell" {
+        let (parent, origin) = if kind == Kind::Cell {
+            let cell = parts.cell_of[i];
             let row_item = parts
                 .cells
-                .iter()
-                .find(|c| c.item == i)
+                .get(cell)
                 .and_then(|c| parts.rows.get(c.row))
-                .map(|row| row.item)
-                .unwrap_or(usize::MAX);
+                .map_or(usize::MAX, |row| row.item);
             rows_of[i] = row_item;
             match (row_item < parts.items.len()).then(|| index[row_item]) {
                 Some(parent) if parent != u32::MAX => {
@@ -369,12 +380,20 @@ fn emit(items: &mut Items<'_, '_, '_>, parts: &TableParts, out: &TableOut, laid:
             root.reach_bottom = root.reach_bottom.max(rect.height);
         }
         if shift_y != 0.0 {
+            // Only the direct children of the cell move: their y is relative to the cell.
             let end = (at + range).min(sorted.blocks.len());
             for block in sorted.blocks[at + 1..end].iter_mut() {
-                block.y += shift_y;
+                if block.parent == base {
+                    block.y += shift_y;
+                }
+            }
+            for text in sorted.paragraphs.iter_mut() {
+                if text.block == base {
+                    text.y += shift_y;
+                }
             }
         }
-        if kind == "cell" {
+        if kind == Kind::Cell {
             let row_item = rows_of[i];
             if row_item < parts.items.len() && ends[i] > ends[row_item] {
                 ends[row_item] = ends[i];
@@ -390,7 +409,7 @@ fn emit(items: &mut Items<'_, '_, '_>, parts: &TableParts, out: &TableOut, laid:
         }
     }
     for (i, kind) in parts.kinds.iter().enumerate() {
-        if *kind == "row" || *kind == "group" {
+        if matches!(kind, Kind::Row | Kind::Group) {
             if index[i] == u32::MAX {
                 continue;
             }
@@ -417,6 +436,7 @@ fn cell_shifts(
     parts: &TableParts,
     laid: &[CellPlan],
     out: &TableOut,
+    natural: &[f32],
 ) -> Vec<f32> {
     let mut shifts = vec![0.0f32; parts.items.len()];
     let mut baseline_of = vec![0.0f32; parts.items.len()];
@@ -425,7 +445,8 @@ fn cell_shifts(
         let Some(live) = items.live[cell.item].as_ref() else {
             continue;
         };
-        let Some(root) = items.sweep.records.blocks.get(live.start.block) else {
+        let records = &items.sweep.records;
+        let Some(root) = records.blocks.get(live.start.block) else {
             continue;
         };
         let Some(plan) = laid.get(cell.item) else {
@@ -433,19 +454,47 @@ fn cell_shifts(
         };
         let (p, b) = (plan.padding, plan.border);
         let pb = p[0] + p[2] + b[0] + b[2];
-        let natural = (root.height - pb).max(0.0);
+        // The height of the cell as it was probed without a block size.
+        let probe = if natural.get(cell.item).copied().unwrap_or(0.0) > 0.0 {
+            natural[cell.item]
+        } else {
+            root.height
+        };
+        // `in_flow_content_height`: the bottom of the last in-flow child or line of the cell.
+        let top = b[0] + p[0];
+        let mut bottom = top;
+        for index in live.start.block + 1..live.end.block {
+            if let Some(block) = records.blocks.get(index) {
+                if block.parent == live.start.block {
+                    bottom = bottom.max(block.y + block.height + block.margin_bottom);
+                }
+            }
+        }
+        for index in live.start.paragraph..live.end.paragraph {
+            if let Some(text) = records.paragraphs.get(index) {
+                if text.block == live.start.block {
+                    bottom = bottom.max(text.y + text.height);
+                }
+            }
+        }
+        let in_flow = (bottom - top).max(0.0);
+        let style = items.children[cell.item].style;
+        let used = if style.height.is_auto() {
+            in_flow.max(probe - pb)
+        } else {
+            in_flow
+        };
         let baseline = if root.first_baseline.is_nan() {
-            (root.height - (b[2] + p[2])).max(b[0] + p[0])
+            (probe - (b[2] + p[2])).max(b[0] + p[0])
         } else {
             root.first_baseline
         };
         baseline_of[cell.item] = baseline;
         let h = out.rects.get(cell.item).map_or(0.0, |r| r.height);
         let content_h = (h - pb).max(0.0);
-        let style = items.children[cell.item].style;
         shifts[cell.item] = match style.vertical_align {
-            VerticalAlign::Middle => (content_h - natural).max(0.0) / 2.0,
-            VerticalAlign::Bottom => (content_h - natural).max(0.0),
+            VerticalAlign::Middle => (content_h - used).max(0.0) / 2.0,
+            VerticalAlign::Bottom => (content_h - used).max(0.0),
             VerticalAlign::Top => 0.0,
             _ => f32::NAN,
         };
