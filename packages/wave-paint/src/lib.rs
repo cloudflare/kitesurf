@@ -287,6 +287,12 @@ pub trait PaintResourceProvider {
         None
     }
 
+    /// Ink bounds of every glyph of a face in pixels relative to its origin, or `None` when
+    /// unknown.
+    fn font_ink_bounds(&self, _font_id: u32, _font_size_px: f32) -> Option<[f32; 4]> {
+        None
+    }
+
     /// Pseudo-element that generated `box_id` or the pseudo box around it, whose style paints
     /// text without a DOM node; `None` for a box that belongs to an element.
     fn generating_pseudo(&self, _box_id: wave_layout::BoxId) -> Option<PseudoSource> {
@@ -446,6 +452,10 @@ pub trait PaintSink {
         false
     }
     fn draw_image_node(&mut self, _node: NodeId, _rect: PhysicalRect, _src: &str) -> bool {
+        false
+    }
+    /// Whether bounds in the current transform cannot show in the sink's frame.
+    fn bounds_outside(&self, _bounds: PhysicalRect) -> bool {
         false
     }
     /// Whether the sink writes the text of runs, as a PDF does. Finding it means collapsing the
