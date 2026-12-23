@@ -41,7 +41,13 @@ import {
   styleSheetFields,
   selectorHasPseudoElement,
 } from "./collections.js";
-import { RangeImpl } from "./range.js";
+import {
+  RangeImpl,
+  getSelectionForDocument,
+  hasLiveRanges,
+  rangeBeforeRemove,
+  type SelectionImpl,
+} from "./range.js";
 import {
   adoptIntoDom,
   assertCanHaveChildren,
@@ -947,7 +953,7 @@ class ParsedDocument {
   declare nodeType: number;
   declare nodeName: string;
   declare ownerDocument: null;
-  declare defaultView: null;
+  declare defaultView: Record<string, unknown> | null;
   declare parentNode: null;
   declare parentElement: null;
   constructor(handle: DomHandle, baseUrl: string, contentType?: string, compatMode?: string) {
@@ -1280,6 +1286,33 @@ class ParsedDocument {
   createRange(): RangeImpl {
     return new RangeImpl(this);
   }
+  getSelection(): SelectionImpl | null {
+    return this.defaultView ? getSelectionForDocument(this) : null;
+  }
+  open(): this {
+    if (!this._mutable) {
+      throw notSupported("Document.open on DOMParser result");
+    }
+    if (!this.defaultView) return this;
+    const handle = requireParsedHandle(this);
+    const docId = handle.documentNodeId();
+    const childIds = Array.from<number>(handle.childIds(docId));
+    for (const id of childIds) {
+      const child = getOrCreateParsedNode(handle, id, this);
+      if (hasLiveRanges()) {
+        rangeBeforeRemove(
+          this as unknown as Parameters<typeof rangeBeforeRemove>[0],
+          0,
+          child as unknown as Parameters<typeof rangeBeforeRemove>[2],
+        );
+      }
+      try {
+        handle.removeNode(id);
+      } catch {}
+    }
+    return this;
+  }
+  close(): void {}
   createTreeWalker(
     root: Idl.Node,
     whatToShow?: number,

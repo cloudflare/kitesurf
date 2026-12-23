@@ -53,14 +53,14 @@ import type { Element } from "./element/element.js";
 import { parseDeclarationText, splitDeclarations } from "./util/strings.js";
 type LiveRangeEntry = RangeBounds<BoundaryNode | null> & {
   composedSel?: boolean;
+  composedDoc?: BoundaryNode;
+  // Set while this Range is the active legacy range of a Selection, so removal
+  // can invalidate it without touching ordinary Range objects.
+  selectionDoc?: BoundaryNode | null;
   // A selection range whose endpoint was removed from a shadow tree no longer
   // represents a selection, even if the host is reinserted before the next read.
   invalidated?: boolean;
 };
-
-// The Selection's legacy range entry, so removal can invalidate it without
-// touching ordinary Range objects, which follow their own rescoping rules.
-let selectionRangeEntry: LiveRangeEntry | null = null;
 
 const MAX_COMPOSED_ANCESTOR_HOPS = 4096;
 const MAX_SELECTION_ANCESTOR_HOPS = 1024;
@@ -130,7 +130,7 @@ function flatTreeRootOf(node: BoundaryNode | null | undefined): BoundaryNode | n
   let hops = 0;
   while (cur && hops++ < MAX_COMPOSED_ANCESTOR_HOPS) {
     const id = "_id" in cur ? cur._id : undefined;
-    if (typeof id !== "number" || id < 0) break;
+    if (typeof id !== "number" || id < 0 || hasParsedHandle(cur)) break;
     let slot: NodeBase | null = null;
     try {
       const slotId = dom.assignedSlotOf(id);
@@ -146,7 +146,7 @@ function isInclusiveDescendant(
   ancestor: BoundaryNode | null | undefined,
   node: BoundaryNode | null | undefined,
 ): boolean {
-  // A DetachedDocument has no _id.
+  // A DetachedDocument has no _id; ParsedElement _ids live in a separate handle.
   const ancestorId = ancestor && "_id" in ancestor ? ancestor._id : undefined;
   const nodeId = node && "_id" in node ? node._id : undefined;
   if (
@@ -154,7 +154,9 @@ function isInclusiveDescendant(
     typeof ancestorId === "number" &&
     typeof nodeId === "number" &&
     ancestorId >= 0 &&
-    nodeId >= 0
+    nodeId >= 0 &&
+    !hasParsedHandle(ancestor) &&
+    !hasParsedHandle(node)
   ) {
     try {
       return dom.isInclusiveAncestor(ancestorId, nodeId) === true;
@@ -999,13 +1001,15 @@ function selAssertNode(v: Idl.Node, opName: string): asserts v is BoundaryNode {
   }
 }
 
+const rangeToSelection = new WeakMap<Idl.Range, SelectionImpl>();
 let notifyRangeMutated!: (
   selection: SelectionImpl,
   range: Idl.Range,
   changedEndpoint?: string,
 ) => void;
 function selNotifyRangeMutated(range: Idl.Range, changedEndpoint?: string) {
-  if (selectionImpl) notifyRangeMutated(selectionImpl, range, changedEndpoint);
+  const selection = rangeToSelection.get(range);
+  if (selection) notifyRangeMutated(selection, range, changedEndpoint);
 }
 
 function composedSteps(node: BoundaryNode): { root: BoundaryNode; steps: number[] } {
@@ -1081,11 +1085,14 @@ function isShadowIncludingInclusiveAncestor(
   return false;
 }
 
-function selComposedRootIsDocument(node: BoundaryNode | null): boolean {
+function selComposedRootIsDocument(
+  node: BoundaryNode | null,
+  ownerDoc: BoundaryNode = document,
+): boolean {
   let cur: BoundaryNode | null = node;
   let hops = 0;
   while (cur && hops++ < MAX_SELECTION_ANCESTOR_HOPS) {
-    if (cur === document) return true;
+    if (cur === ownerDoc) return true;
     const p = cur.parentNode;
     if (!p && isHostedShadowRoot(cur)) {
       cur = cur.host;
@@ -1767,24 +1774,25 @@ function selInputSupportsSelection(control: Element): boolean {
 
 // A focused text control keeps its selection outside the document tree, so
 // there is no live Range to serialize. Read the control's visible value instead.
-function selTextControlSelectionText(): string {
+function selTextControlSelectionText(ownerDoc: BoundaryNode = document): string {
   const control = activeElement;
   if (!control) return "";
   const tag = control.localName;
   if (tag !== "textarea" && tag !== "input") return "";
   if (tag === "input" && !selInputSupportsSelection(control)) return "";
-  if (Reflect.get(control, "ownerDocument") !== document) return "";
+  if (Reflect.get(control, "ownerDocument") !== ownerDoc) return "";
   const value = visibleInputValue(control);
   const state = selectionState.get(control._id);
   if (!state || state.start === state.end) return "";
   return value.slice(state.start, state.end);
 }
 
-let selectionchangeScheduled = false;
-
 class SelectionImpl implements Idl.Selection {
+  #doc: BoundaryNode;
   #range: RangeImpl | null = null;
+  #rangeEntry: LiveRangeEntry | null = null;
   #backward = false;
+  #selectionchangeScheduled = false;
   #composed: LiveRangeEntry;
 
   static {
@@ -1796,32 +1804,46 @@ class SelectionImpl implements Idl.Selection {
     };
   }
 
-  constructor() {
+  constructor(ownerDoc: BoundaryNode = document) {
     if (!selConstructing) throw new TypeError("Illegal constructor");
+    this.#doc = ownerDoc;
     this.#composed = {
       startContainer: null,
       startOffset: 0,
       endContainer: null,
       endOffset: 0,
       composedSel: true,
+      composedDoc: ownerDoc,
     };
     liveRanges.add(this.#composed);
+  }
+
+  #detachRange() {
+    if (this.#range) {
+      if (rangeToSelection.get(this.#range) === this) rangeToSelection.delete(this.#range);
+    }
+    if (this.#rangeEntry && this.#rangeEntry.selectionDoc === this.#doc) {
+      this.#rangeEntry.selectionDoc = null;
+      this.#rangeEntry.invalidated = false;
+    }
+    this.#range = null;
+    this.#rangeEntry = null;
   }
 
   #live() {
     const range = this.#range;
     if (!range) return null;
+    const doc = this.#doc;
     const composedRange = this.#composed;
     const hasComposedRange = this.#hasComposed();
     const composedOutside =
       hasComposedRange &&
-      (!selComposedRootIsDocument(composedRange.startContainer) ||
-        !selComposedRootIsDocument(composedRange.endContainer));
+      (!selComposedRootIsDocument(composedRange.startContainer, doc) ||
+        !selComposedRootIsDocument(composedRange.endContainer, doc));
     if (composedOutside) {
-      this.#range = null;
+      this.#detachRange();
       this.#backward = false;
       this.#clearComposed();
-      selectionRangeEntry = null;
       this.#pushToWasm();
       return null;
     }
@@ -1831,17 +1853,16 @@ class SelectionImpl implements Idl.Selection {
     // report where the host used to be.
     const bounds = rangeBounds(range);
     const legacyInvalidated =
-      selectionRangeEntry !== null &&
-      selectionRangeEntry === bounds &&
-      selectionRangeEntry.invalidated === true;
+      this.#rangeEntry !== null &&
+      this.#rangeEntry === bounds &&
+      this.#rangeEntry.invalidated === true;
     const legacyOutside =
       legacyInvalidated ||
-      !selComposedRootIsDocument(bounds.startContainer) ||
-      !selComposedRootIsDocument(bounds.endContainer);
+      !selComposedRootIsDocument(bounds.startContainer, doc) ||
+      !selComposedRootIsDocument(bounds.endContainer, doc);
     if (legacyOutside) {
-      this.#range = null;
+      this.#detachRange();
       this.#backward = false;
-      selectionRangeEntry = null;
       this.#collapseComposedIfInverted();
       this.#pushToWasm();
       return null;
@@ -1907,12 +1928,17 @@ class SelectionImpl implements Idl.Selection {
   }
 
   #changed() {
-    if (selectionchangeScheduled) return;
-    selectionchangeScheduled = true;
+    if (this.#selectionchangeScheduled) return;
+    this.#selectionchangeScheduled = true;
+    const doc = this.#doc;
     setTimeout(() => {
-      selectionchangeScheduled = false;
+      this.#selectionchangeScheduled = false;
       try {
-        dispatchTrustedEvent(document, new KsEvent("selectionchange"));
+        if (doc === document) {
+          dispatchTrustedEvent(document, new KsEvent("selectionchange"));
+        } else if (typeof doc.dispatchEvent === "function") {
+          doc.dispatchEvent(new KsEvent("selectionchange"));
+        }
       } catch {}
     }, 0);
   }
@@ -1922,8 +1948,15 @@ class SelectionImpl implements Idl.Selection {
     backward: boolean,
     composed?: [BoundaryNode, number, BoundaryNode, number],
   ) {
+    this.#detachRange();
     this.#range = range;
-    selectionRangeEntry = range ? rangeBounds(range) : null;
+    if (range) {
+      const bounds = rangeBounds(range);
+      bounds.selectionDoc = this.#doc;
+      bounds.invalidated = false;
+      this.#rangeEntry = bounds;
+      rangeToSelection.set(range, this);
+    }
     this.#backward = backward;
     if (composed) {
       this.#composed.startContainer = composed[0];
@@ -1966,7 +1999,7 @@ class SelectionImpl implements Idl.Selection {
     const startOffset = backward ? focusOffset : anchorOffset;
     const endNode = backward ? anchorNode : focusNode;
     const endOffset = backward ? anchorOffset : focusOffset;
-    const range = new RangeImpl(document);
+    const range = new RangeImpl(this.#doc);
     range._setStartInternal(startNode, startOffset);
     range._setEndInternal(endNode, endOffset);
     this.#apply(range, backward, [startNode, startOffset, endNode, endOffset]);
@@ -2034,8 +2067,8 @@ class SelectionImpl implements Idl.Selection {
     // The composed pair outlives the legacy range after a shadow host is
     // removed; it is only invalid once an endpoint leaves the document.
     if (
-      !selComposedRootIsDocument(composedRange.startContainer) ||
-      !selComposedRootIsDocument(composedRange.endContainer)
+      !selComposedRootIsDocument(composedRange.startContainer, this.#doc) ||
+      !selComposedRootIsDocument(composedRange.endContainer, this.#doc)
     ) {
       return [];
     }
@@ -2058,6 +2091,7 @@ class SelectionImpl implements Idl.Selection {
   }
 
   #pushToWasm() {
+    if (this.#doc !== document) return;
     try {
       if (!dom) return;
       try {
@@ -2103,7 +2137,7 @@ class SelectionImpl implements Idl.Selection {
         "Failed to execute 'addRange' on 'Selection': parameter is not of type 'Range'.",
       );
     }
-    if (!selComposedRootIsDocument(rangeBounds(range).startContainer)) return;
+    if (!selComposedRootIsDocument(rangeBounds(range).startContainer, this.#doc)) return;
     if (this.#live()) return;
     this.#apply(range, false);
   }
@@ -2141,15 +2175,15 @@ class SelectionImpl implements Idl.Selection {
     const bounds = rangeBounds(range);
     const legacyRoot = flatTreeRootOf(bounds.startContainer);
     const nestedLegacyShadow =
-      isHostedShadowRoot(legacyRoot) && rootOf(legacyRoot.host) !== document;
+      isHostedShadowRoot(legacyRoot) && rootOf(legacyRoot.host) !== this.#doc;
     if (range.collapsed && isTextNode(bounds.startContainer) && nestedLegacyShadow) {
       const c = this.#composed;
       if (
         this.#hasComposed() &&
         c.startContainer !== null &&
         c.endContainer !== null &&
-        rootOf(c.startContainer) === document &&
-        rootOf(c.endContainer) !== document
+        rootOf(c.startContainer) === this.#doc &&
+        rootOf(c.endContainer) !== this.#doc
       ) {
         throw new DOMException("Selection.getRangeAt: index out of range", "IndexSizeError");
       }
@@ -2174,8 +2208,8 @@ class SelectionImpl implements Idl.Selection {
     if (o > nodeLength(node)) {
       throw new DOMException("collapse: offset out of bounds", "IndexSizeError");
     }
-    if (!selComposedRootIsDocument(node)) return;
-    const range = new RangeImpl(document);
+    if (!selComposedRootIsDocument(node, this.#doc)) return;
+    const range = new RangeImpl(this.#doc);
     range._setStartInternal(node, o);
     range._setEndInternal(node, o);
     this.#apply(range, false, [node, o, node, o]);
@@ -2191,7 +2225,7 @@ class SelectionImpl implements Idl.Selection {
       throw new DOMException("collapseToStart: there is no selection", "InvalidStateError");
     }
     const { startContainer: node, startOffset: offset } = rangeBounds(live);
-    const range = new RangeImpl(document);
+    const range = new RangeImpl(this.#doc);
     range._setStartInternal(node, offset);
     range._setEndInternal(node, offset);
     this.#apply(range, false);
@@ -2202,7 +2236,7 @@ class SelectionImpl implements Idl.Selection {
       throw new DOMException("collapseToEnd: there is no selection", "InvalidStateError");
     }
     const { endContainer: node, endOffset: offset } = rangeBounds(live);
-    const range = new RangeImpl(document);
+    const range = new RangeImpl(this.#doc);
     range._setStartInternal(node, offset);
     range._setEndInternal(node, offset);
     this.#apply(range, false);
@@ -2212,7 +2246,7 @@ class SelectionImpl implements Idl.Selection {
     selAssertArgs(1, arguments.length, "extend");
     selAssertNode(node, "extend");
     const o = (offset ?? 0) >>> 0;
-    if (!selComposedRootIsDocument(node)) return;
+    if (!selComposedRootIsDocument(node, this.#doc)) return;
     if (!this.#live()) {
       throw new DOMException("extend: there is no selection", "InvalidStateError");
     }
@@ -2263,7 +2297,10 @@ class SelectionImpl implements Idl.Selection {
     ) {
       throw new DOMException("setBaseAndExtent: offset out of bounds", "IndexSizeError");
     }
-    if (!selComposedRootIsDocument(anchorNode) || !selComposedRootIsDocument(focusNode)) {
+    if (
+      !selComposedRootIsDocument(anchorNode, this.#doc) ||
+      !selComposedRootIsDocument(focusNode, this.#doc)
+    ) {
       return;
     }
     this.#applyAnchorFocus(anchorNode, normalizedAnchorOffset, focusNode, normalizedFocusOffset);
@@ -2279,10 +2316,10 @@ class SelectionImpl implements Idl.Selection {
         "InvalidNodeTypeError",
       );
     }
-    if (!selComposedRootIsDocument(node)) return;
+    if (!selComposedRootIsDocument(node, this.#doc)) return;
     const kids = node.childNodes;
     const childCount = kids ? kids.length : 0;
-    const range = new RangeImpl(document);
+    const range = new RangeImpl(this.#doc);
     range._setStartInternal(node, 0);
     range._setEndInternal(node, childCount);
     this.#apply(range, false, [node, 0, node, childCount]);
@@ -2293,7 +2330,7 @@ class SelectionImpl implements Idl.Selection {
     selAssertNode(node, "containsNode");
     const range = this.#live();
     if (!range) return false;
-    if (!selComposedRootIsDocument(node)) return false;
+    if (!selComposedRootIsDocument(node, this.#doc)) return false;
     const len = nodeLength(node);
     if (allowPartialContainment) {
       const beforeRangeEnd = compareBoundary(
@@ -2399,7 +2436,7 @@ class SelectionImpl implements Idl.Selection {
 
   toString() {
     const live = this.#live();
-    if (!live) return selTextControlSelectionText();
+    if (!live) return selTextControlSelectionText(this.#doc);
     try {
       return selWithStyleCache(() => selRenderedRangeText(live));
     } catch {
@@ -2407,18 +2444,23 @@ class SelectionImpl implements Idl.Selection {
     }
   }
 }
-let selectionImpl: SelectionImpl | null = null;
+const selectionsByDoc = new WeakMap<object, SelectionImpl>();
 let selConstructing = false;
-function getSelection(): SelectionImpl {
-  if (!selectionImpl) {
+function getSelectionForDocument(ownerDoc: BoundaryNode | ParsedDocument): SelectionImpl {
+  let sel = selectionsByDoc.get(ownerDoc);
+  if (!sel) {
     selConstructing = true;
     try {
-      selectionImpl = new SelectionImpl();
+      sel = new SelectionImpl(ownerDoc as BoundaryNode);
+      selectionsByDoc.set(ownerDoc, sel);
     } finally {
       selConstructing = false;
     }
   }
-  return selectionImpl;
+  return sel;
+}
+function getSelection(): SelectionImpl {
+  return getSelectionForDocument(document);
 }
 
 // StaticRange requires all four init members; DocumentType and Attr boundaries throw.
@@ -2491,10 +2533,11 @@ function rangeBeforeRemove(parent: BoundaryNode, index: number, child: BoundaryN
     // document-tree selection is collapsed to the host's former position.
     if (
       !range.composedSel &&
-      range === selectionRangeEntry &&
+      range.selectionDoc &&
       (isShadowIncludingInclusiveAncestor(child, range.startContainer) ||
         isShadowIncludingInclusiveAncestor(child, range.endContainer)) &&
-      (rootOf(range.startContainer) !== document || rootOf(range.endContainer) !== document)
+      (rootOf(range.startContainer) !== range.selectionDoc ||
+        rootOf(range.endContainer) !== range.selectionDoc)
     ) {
       range.invalidated = true;
     }
@@ -2512,8 +2555,9 @@ function rangeBeforeRemove(parent: BoundaryNode, index: number, child: BoundaryN
     }
     if (range.composedSel && range.startContainer !== null && range.endContainer !== null) {
       // Rescoping can leave an endpoint outside the document or invert the pair.
-      const startIn = selComposedRootIsDocument(range.startContainer);
-      const endIn = selComposedRootIsDocument(range.endContainer);
+      const selDoc = range.composedDoc ?? document;
+      const startIn = selComposedRootIsDocument(range.startContainer, selDoc);
+      const endIn = selComposedRootIsDocument(range.endContainer, selDoc);
       if (!startIn && endIn) {
         range.startContainer = range.endContainer;
         range.startOffset = range.endOffset;
@@ -2599,6 +2643,7 @@ export {
   StaticRangeImpl,
   SelectionImpl,
   getSelection,
+  getSelectionForDocument,
   nodeIndexOf,
   childArray,
   hasLiveRanges,

@@ -1351,6 +1351,7 @@ function __decorateContentWindow(contentWindow: any) {
     "DOMParser",
     "Range",
     "StaticRange",
+    "Selection",
     "MutationObserver",
     "ResizeObserver",
     "IntersectionObserver",
@@ -1930,6 +1931,9 @@ function installPlaceholderContentDocument(
     removeEventListener() {},
     dispatchEvent() {
       return true;
+    },
+    getSelection() {
+      return this.document?.getSelection?.() ?? null;
     },
   };
   setIframeFacadeLocation(contentWindow, iframeEl, url);
@@ -5694,6 +5698,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       removeEventListener() {},
       dispatchEvent() {
         return true;
+      },
+      getSelection(this: { document?: { getSelection?: () => unknown } | null }) {
+        return this.document?.getSelection?.() ?? null;
       },
     };
     setIframeFacadeLocation(
