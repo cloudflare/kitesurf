@@ -60,11 +60,7 @@ pub(in crate::fc) fn static_share(style: &BoxStyle) -> f32 {
 
 /// Let the side that the alignment of the box names touch `position`, not its start side. `mode`
 /// is that of the block around the box.
-pub(in crate::fc) fn align_static(
-    position: &mut OofStaticPosition,
-    style: &BoxStyle,
-    mode: WritingMode,
-) {
+pub(crate) fn align_static(position: &mut OofStaticPosition, style: &BoxStyle, mode: WritingMode) {
     let [inline, block] = held(style);
     let (horizontal, vertical) = if mode.is_vertical() {
         (block, inline)
@@ -98,9 +94,17 @@ pub(super) fn between_insets(
     horizontal: bool,
 ) -> Option<Alignment> {
     let (value, is_safe, is_unsafe) = if cb_mode.is_vertical() == horizontal {
-        (style.align_self, style.align_self_safe(), style.align_self_unsafe())
+        (
+            style.align_self,
+            style.align_self_safe(),
+            style.align_self_unsafe(),
+        )
     } else {
-        (style.justify_self, style.justify_self_safe(), style.justify_self_unsafe())
+        (
+            style.justify_self,
+            style.justify_self_safe(),
+            style.justify_self_unsafe(),
+        )
     };
     let is_default = matches!(
         value,

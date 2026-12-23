@@ -1029,6 +1029,18 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 paragraph.y += shift;
             }
         }
+        let origin = self.state.frames[index].record;
+        for entry in self
+            .records
+            .positioned
+            .iter_mut()
+            .filter(|entry| entry.origin == origin)
+        {
+            if let Some(pos) = entry.position.as_mut() {
+                pos.y += shift;
+                pos.y_center = pos.y_center.map(|center| center + shift);
+            }
+        }
         let frame = &mut self.state.frames[index];
         frame.reach = (frame.reach.0 + shift, frame.reach.1 + shift);
     }

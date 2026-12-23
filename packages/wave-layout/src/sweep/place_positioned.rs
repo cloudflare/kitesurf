@@ -311,17 +311,11 @@ impl Sweep<'_, '_> {
         let index = self.state.frames.len().saturating_sub(1);
         let origin_style = self.styles.get(frame.style).style.clone();
         let (mode, dir) = (origin_style.writing_mode, origin_style.direction);
-        let border = origin_style.border.map(|v| v.max(0.0));
         let used = frame.used;
         let inline_start = if dir == Direction::Ltr {
             used.edge_left
         } else {
             used.edges_x - used.edge_left
-        };
-        let border_start = if dir == Direction::Ltr {
-            border[3]
-        } else {
-            border[1]
         };
         let mut inline = inline_start;
         if own.original_inline_level() {
@@ -347,7 +341,7 @@ impl Sweep<'_, '_> {
                 TextAlign::Right if dir == Direction::Ltr => free,
                 _ => 0.0,
             };
-            inline = inline_start - border_start + local_start + indent + align;
+            inline = inline_start + local_start + indent + align;
         }
         let block = used.edge_top
             + frame.cursor
@@ -498,6 +492,7 @@ impl Sweep<'_, '_> {
         cb_record: u32,
         position: &PositionedRecord,
         cb: PhysicalRect,
+        style: &BoxStyle,
     ) -> Option<OofStaticPosition> {
         let stored = position.position.unwrap_or_default();
         let mut offset = (0.0, 0.0);
@@ -540,7 +535,8 @@ impl Sweep<'_, '_> {
             width: origin_block.width,
             height: origin_block.height,
         };
-        let local = OofStaticPosition::at_start(point, container, mode, dir);
+        let mut local = OofStaticPosition::at_start(point, container, mode, dir);
+        crate::fc::replaced_oof::align_static(&mut local, style, mode);
         let _ = cb;
         Some(OofStaticPosition {
             x: local.x + offset.0,
@@ -584,7 +580,7 @@ impl Sweep<'_, '_> {
             }
         }
         let multicol = self.has_multicol(node);
-        let Some(static_pos) = self.static_position(cb_record, &position, cb) else {
+        let Some(static_pos) = self.static_position(cb_record, &position, cb, &style) else {
             self.refuse(cb_record, node, "missing", Some(&style));
             return;
         };

@@ -24,7 +24,8 @@ mod align;
 mod order;
 mod text_size;
 
-pub(super) use align::{align_static, static_share};
+pub(crate) use align::align_static;
+pub(super) use align::static_share;
 pub(crate) use order::{attach_in_tree_order, PlacedOof};
 
 const DEFAULT_REPLACED_WIDTH: f32 = 300.0;
