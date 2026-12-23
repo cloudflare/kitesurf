@@ -38,6 +38,30 @@ pub(crate) struct Placement {
     pub(crate) rounded: (f32, f32),
 }
 
+/// The live children of a record, in document order.
+pub(crate) struct RecordChildren<'a> {
+    blocks: &'a Chunks<BlockRecord>,
+    end: u32,
+    next: u32,
+}
+
+impl Iterator for RecordChildren<'_> {
+    type Item = RecordPiece;
+
+    fn next(&mut self) -> Option<RecordPiece> {
+        while self.next < self.end {
+            let index = self.next;
+            let block = self.blocks.get(index)?;
+            self.next = block.end.max(index + 1);
+            if block.flags & (RECORD_DEAD | RECORD_POSITIONED) != 0 {
+                continue;
+            }
+            return Some(RecordPiece(index));
+        }
+        None
+    }
+}
+
 impl Placement {
     fn of(origin: Origin) -> Self {
         Self {
@@ -218,6 +242,10 @@ impl<'a> ReadStyles<'a> {
         None
     }
 
+    pub(crate) fn doc(&self) -> &'a Document {
+        self.styles.doc()
+    }
+
     pub(super) fn style(&self, record: u32) -> Option<&BoxStyle> {
         let id = *self.ids.get(record as usize)?;
         if id == u32::MAX {
@@ -275,7 +303,7 @@ pub(crate) struct RecordView<'a> {
 }
 
 impl<'a> RecordView<'a> {
-    pub(super) fn new(
+    pub(crate) fn new(
         doc: &'a Document,
         styles: &'a ReadStyles<'a>,
         records: &'a Records,
@@ -309,7 +337,7 @@ impl<'a> RecordView<'a> {
         self.records.blocks.get(piece.0)
     }
 
-    pub(super) fn style(&self, record: u32) -> Option<&BoxStyle> {
+    pub(crate) fn style(&self, record: u32) -> Option<&BoxStyle> {
         self.styles.style(record)
     }
 
@@ -338,22 +366,41 @@ impl<'a> RecordView<'a> {
         (block.parent != NO_RECORD).then_some(RecordPiece(block.parent))
     }
 
-    pub(crate) fn children(&self, piece: RecordPiece) -> impl Iterator<Item = RecordPiece> + 'a {
+    pub(crate) fn children(&self, piece: RecordPiece) -> RecordChildren<'a> {
         let blocks: &'a Chunks<BlockRecord> = &self.records.blocks;
         let end = blocks.get(piece.0).map_or(0, |block| block.end);
-        let mut next = piece.0.saturating_add(1);
-        std::iter::from_fn(move || {
-            while next < end {
-                let index = next;
-                let block = blocks.get(index)?;
-                next = block.end.max(index + 1);
-                if block.flags & (RECORD_DEAD | RECORD_POSITIONED) != 0 {
-                    continue;
-                }
-                return Some(RecordPiece(index));
+        RecordChildren {
+            blocks,
+            end,
+            next: piece.0.saturating_add(1),
+        }
+    }
+
+    pub(crate) fn root(&self) -> Option<RecordPiece> {
+        self.roots().next()
+    }
+
+    pub(crate) fn next_sibling(&self, piece: RecordPiece) -> Option<RecordPiece> {
+        let parent = self.parent(piece)?;
+        let mut after = false;
+        for child in self.children(parent) {
+            if after {
+                return Some(child);
             }
-            None
-        })
+            after = child.0 == piece.0;
+        }
+        None
+    }
+
+    pub(crate) fn len(&self) -> u32 {
+        self.records.blocks.len()
+    }
+
+    pub(crate) fn is_live(&self, piece: RecordPiece) -> bool {
+        self.records
+            .blocks
+            .get(piece.0)
+            .is_some_and(|block| block.flags & RECORD_DEAD == 0)
     }
 
     fn chain(&self, piece: RecordPiece) -> Option<SmallVec<[u32; 16]>> {

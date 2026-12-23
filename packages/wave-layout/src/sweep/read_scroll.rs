@@ -4,6 +4,8 @@
 
 //! Overflow and scroll answers read from the sweep's records, beside the old FragmentTree answers.
 
+use std::cell::{Cell, RefCell};
+
 use smallvec::SmallVec;
 use wave_dom::Document;
 
@@ -54,10 +56,9 @@ pub(crate) struct ScrollView<'a, 't> {
     doc: &'a Document,
     records: &'a Records,
     view: RecordView<'a>,
-    styles: Styles<'a>,
-    finder: LineFinder<'t>,
-    band: Band,
-    marker_refused: u32,
+    finder: RefCell<Option<LineFinder<'t>>>,
+    band: RefCell<Band>,
+    marker_refused: Cell<u32>,
     ink: InkAnswers<'a>,
 }
 
@@ -113,36 +114,48 @@ fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
 }
 
 impl<'a, 't> ScrollView<'a, 't> {
-    pub(super) fn new(
+    pub(crate) fn new(
         doc: &'a Document,
         records: &'a Records,
         view: RecordView<'a>,
-        mut finder: LineFinder<'t>,
+        finder: LineFinder<'t>,
     ) -> Self {
-        let styles = Styles::new(doc);
-        let band = Band::default();
-        let ink = InkAnswers::new(doc, records, view, &mut finder);
+        let ink = InkAnswers::new(doc, records, view);
         Self {
             doc,
             records,
             view,
-            styles,
-            finder,
-            band,
-            marker_refused: 0,
+            finder: RefCell::new(Some(finder)),
+            band: RefCell::new(Band::default()),
+            marker_refused: Cell::new(0),
+            ink,
+        }
+    }
+
+    /// A view that refuses the paragraphs whose extent needs shaped lines.
+    pub(crate) fn without_text(
+        doc: &'a Document,
+        records: &'a Records,
+        view: RecordView<'a>,
+    ) -> Self {
+        let ink = InkAnswers::new(doc, records, view);
+        Self {
+            doc,
+            records,
+            view,
+            finder: RefCell::new(None),
+            band: RefCell::new(Band::default()),
+            marker_refused: Cell::new(0),
             ink,
         }
     }
 
     pub(crate) fn marker_refused(&self) -> u32 {
-        self.marker_refused
+        self.marker_refused.get()
     }
 
-    fn facts(&mut self, id: u32) -> Option<Facts> {
-        let block = self.records.blocks.get(id)?;
-        let el = self.doc.element(block.node)?;
-        let style_id = self.styles.of(el)?;
-        let style = &self.styles.get(style_id).style;
+    fn facts(&self, id: u32) -> Option<Facts> {
+        let style = self.view.style(id)?;
         let edges = self.view.edges(RecordPiece(id))?;
         Some(Facts {
             border: edges.border,
@@ -168,7 +181,7 @@ impl<'a, 't> ScrollView<'a, 't> {
     }
 
     /// Some(true) for a simple replaced box, None when the old field text decides its scroll.
-    fn replaced(&mut self, id: u32) -> Option<bool> {
+    fn replaced(&self, id: u32) -> Option<bool> {
         let block = self.records.blocks.get(id)?;
         let el = self.doc.element(block.node)?;
         if !is_replaced_tag(el) || shows_alt_text(self.doc, block.node, el) {
@@ -210,14 +223,14 @@ impl<'a, 't> ScrollView<'a, 't> {
                 .is_some_and(|el| &*el.local_name == "html")
     }
 
-    fn is_scroll_container(&mut self, id: u32, block: &BlockRecord, facts: &Facts) -> bool {
+    fn is_scroll_container(&self, id: u32, block: &BlockRecord, facts: &Facts) -> bool {
         overflow_bfc(facts.overflow_x)
             && overflow_bfc(facts.overflow_y)
             && !self.is_root_box(block)
             && !self.body_propagates(id)
     }
 
-    fn body_propagates(&mut self, id: u32) -> bool {
+    fn body_propagates(&self, id: u32) -> bool {
         let Some(block) = self.records.blocks.get(id).copied() else {
             return false;
         };
@@ -236,15 +249,18 @@ impl<'a, 't> ScrollView<'a, 't> {
         if &*parent_el.local_name != "html" {
             return false;
         }
-        let Some(style_id) = self.styles.of(parent_el) else {
+        let Some(parent_style) = self
+            .view
+            .first_piece(parent)
+            .and_then(|piece| self.view.style(piece.0))
+        else {
             return false;
         };
-        let parent_style = &self.styles.get(style_id).style;
         parent_style.overflow_x == OverflowMode::Visible
             && parent_style.overflow_y == OverflowMode::Visible
     }
 
-    pub(crate) fn clips_overflow(&mut self, piece: RecordPiece) -> Option<bool> {
+    pub(crate) fn clips_overflow(&self, piece: RecordPiece) -> Option<bool> {
         if let Some((id, tree)) = self.live_fragment(piece) {
             return tree.get(id).map(|fragment| fragment.clips_overflow());
         }
@@ -274,7 +290,7 @@ impl<'a, 't> ScrollView<'a, 't> {
         Some(clips)
     }
 
-    pub(crate) fn is_fixed_position(&mut self, piece: RecordPiece) -> Option<bool> {
+    pub(crate) fn is_fixed_position(&self, piece: RecordPiece) -> Option<bool> {
         if let Some((id, tree)) = self.live_fragment(piece) {
             return tree.get(id).map(|fragment| fragment.is_fixed_position());
         }
@@ -293,11 +309,9 @@ impl<'a, 't> ScrollView<'a, 't> {
         Some(parent.parent == NO_RECORD)
     }
 
-    fn parent_height_basis(&mut self, id: u32, facts: &Facts) -> Option<f32> {
+    fn parent_height_basis(&self, id: u32, facts: &Facts) -> Option<f32> {
         let block = self.records.blocks.get(id)?;
-        let el = self.doc.element(block.node)?;
-        let style_id = self.styles.of(el)?;
-        let style = &self.styles.get(style_id).style;
+        let style = self.view.style(id)?;
         if style.height.is_auto() {
             return None;
         }
@@ -307,7 +321,7 @@ impl<'a, 't> ScrollView<'a, 't> {
     }
 
     fn expand_positioned(
-        &mut self,
+        &self,
         id: u32,
         scroll: &mut PhysicalSize,
         positioned: &[u32],
@@ -390,7 +404,7 @@ impl<'a, 't> ScrollView<'a, 't> {
     }
 
     fn flow_child_extent(
-        &mut self,
+        &self,
         child: u32,
         scroll_end: ScrollEnd,
         reverse: (bool, bool),
@@ -435,7 +449,7 @@ impl<'a, 't> ScrollView<'a, 't> {
         Some((size, rel, ink_parent))
     }
 
-    fn scroll_grid(&mut self, id: u32, block: &BlockRecord, facts: &Facts, style: &BoxStyle) -> Option<PhysicalSize> {
+    fn scroll_grid(&self, id: u32, block: &BlockRecord, facts: &Facts, style: &BoxStyle) -> Option<PhysicalSize> {
         let (flow, positioned) = self.direct_children(id)?;
         let (content_x, content_w) = self.content_rect(block, facts);
         let _ = content_x;
@@ -474,7 +488,7 @@ impl<'a, 't> ScrollView<'a, 't> {
         Some(scroll)
     }
 
-    fn scroll_flex(&mut self, id: u32, block: &BlockRecord, facts: &Facts, style: &BoxStyle) -> Option<PhysicalSize> {
+    fn scroll_flex(&self, id: u32, block: &BlockRecord, facts: &Facts, style: &BoxStyle) -> Option<PhysicalSize> {
         let (flow, positioned) = self.direct_children(id)?;
         let (_content_x, content_w) = self.content_rect(block, facts);
         let is_row = matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
@@ -520,7 +534,7 @@ impl<'a, 't> ScrollView<'a, 't> {
         ))
     }
 
-    fn scroll_flow(&mut self, id: u32, block: &BlockRecord, facts: &Facts, style: &BoxStyle) -> Option<PhysicalSize> {
+    fn scroll_flow(&self, id: u32, block: &BlockRecord, facts: &Facts, style: &BoxStyle) -> Option<PhysicalSize> {
         let inline = self.inline_mode(id)?;
         let (flow, positioned) = self.direct_children(id)?;
         let paragraphs = self.paragraphs(id);
@@ -541,7 +555,7 @@ impl<'a, 't> ScrollView<'a, 't> {
                 || style.display == DisplayMode::ListItem && style.position == PositionKind::Relative
                 || local == "dt")
         {
-            self.marker_refused += 1;
+            self.marker_refused.set(self.marker_refused.get() + 1);
             return None;
         }
         if paragraphs.is_empty() && flow.len() == 1 && block.height > 0.0 {
@@ -613,7 +627,7 @@ impl<'a, 't> ScrollView<'a, 't> {
         Some(scroll)
     }
 
-    fn scroll_unrounded(&mut self, piece: RecordPiece) -> Option<PhysicalSize> {
+    fn scroll_unrounded(&self, piece: RecordPiece) -> Option<PhysicalSize> {
         let id = piece.0;
         let block = *self.records.blocks.get(id)?;
         if let Some((fragment, tree)) = self.live_fragment(piece) {
@@ -698,7 +712,7 @@ impl<'a, 't> ScrollView<'a, 't> {
         })
     }
 
-    pub(crate) fn ink_overflow(&mut self, piece: RecordPiece) -> Option<PhysicalRect> {
+    pub(crate) fn ink_overflow(&self, piece: RecordPiece) -> Option<PhysicalRect> {
         let ink = self.ink.ink(piece)?;
         let block = self.records.blocks.get(piece.0)?;
         let border_local = PhysicalRect {
@@ -727,7 +741,7 @@ impl<'a, 't> ScrollView<'a, 't> {
         self.ink.refused()
     }
 
-    pub(crate) fn scroll_overflow(&mut self, piece: RecordPiece) -> Option<PhysicalSize> {
+    pub(crate) fn scroll_overflow(&self, piece: RecordPiece) -> Option<PhysicalSize> {
         if let Some((id, tree)) = self.live_fragment(piece) {
             return tree.get(id).map(|fragment| fragment.scroll_overflow(tree));
         }
@@ -739,7 +753,7 @@ impl<'a, 't> ScrollView<'a, 't> {
         Some(scroll)
     }
 
-    pub(crate) fn page_scroll_size(&mut self) -> Option<PhysicalSize> {
+    pub(crate) fn page_scroll_size(&self) -> Option<PhysicalSize> {
         let (root, _) = self
             .records
             .blocks

@@ -105,6 +105,10 @@ pub(super) struct Styles<'a> {
 }
 
 impl<'a> Styles<'a> {
+    pub(crate) fn doc(&self) -> &'a Document {
+        self.doc
+    }
+
     pub(super) fn new(doc: &'a Document) -> Self {
         Self {
             doc,

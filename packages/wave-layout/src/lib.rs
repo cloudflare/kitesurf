@@ -34,6 +34,7 @@ pub mod style_extract;
 pub mod sweep;
 pub mod child_index;
 pub mod view;
+mod view_records;
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -90,6 +91,9 @@ impl BoxId {
 pub struct FragmentId(NonZeroU32);
 
 impl FragmentId {
+    /// The first fragment id, for a conversion that has no fragment behind it.
+    pub(crate) const FIRST: Self = Self(NonZeroU32::MIN);
+
     /// Build an id from a zero-based arena index.
     pub fn from_index(index: u32) -> Option<Self> {
         index.checked_add(1).and_then(NonZeroU32::new).map(Self)

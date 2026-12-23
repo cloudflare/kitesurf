@@ -62,7 +62,7 @@ impl State {
 
 /// What the sweep found out so far.
 #[derive(Debug, Default)]
-pub(super) struct Records {
+pub(crate) struct Records {
     pub(super) blocks: Chunks<BlockRecord>,
     pub(super) paragraphs: Chunks<ParagraphRecord>,
     pub(super) paragraph_overflows: Vec<ParagraphOverflow>,
