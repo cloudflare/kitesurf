@@ -1034,12 +1034,16 @@ fn line_is_outside<S: PaintSink>(
     let Some(doc) = ctx.doc else {
         return false;
     };
-    let mut geometry = rect(
+    let line_rect = rect(
         ctx.abs_origin.x + line.rect.x,
         ctx.abs_origin.y + line.rect.y,
         line.rect.width,
         line.rect.height,
     );
+    if !sink.bounds_outside(line_rect) {
+        return false;
+    }
+    let mut geometry = line_rect;
     for item in items {
         match item {
             LineItem::TextRun { .. } if !item.is_newline() => {
