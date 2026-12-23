@@ -246,19 +246,59 @@ export class ImageDataClass {
 }
 Object.defineProperty(ImageDataClass, "name", { value: "ImageData" });
 
+function convertSequence(value: unknown, context: string): unknown[] {
+  if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+    throw new TypeError(`${context}: The provided value cannot be converted to a sequence.`);
+  }
+  const iterMethod: unknown = Reflect.get(value, Symbol.iterator);
+  if (typeof iterMethod !== "function") {
+    throw new TypeError(`${context}: The provided value cannot be converted to a sequence.`);
+  }
+  const iterator: unknown = Reflect.apply(iterMethod, value, []);
+  if (iterator === null || typeof iterator !== "object") {
+    throw new TypeError(`${context}: Iterator must be an object.`);
+  }
+  const nextMethod: unknown = Reflect.get(iterator, "next");
+  if (typeof nextMethod !== "function") {
+    throw new TypeError(`${context}: Iterator lacks a callable next method.`);
+  }
+  const out: unknown[] = [];
+  for (;;) {
+    const step: unknown = Reflect.apply(nextMethod, iterator, []);
+    if (step === null || typeof step !== "object") {
+      throw new TypeError(`${context}: Iterator result is not an object.`);
+    }
+    if (Reflect.get(step, "done")) break;
+    out.push(Reflect.get(step, "value"));
+  }
+  return out;
+}
+
 export class MessageEventClass extends NativeEvent {
   data: unknown;
   origin: string;
   lastEventId: string;
   source: null;
   ports: readonly unknown[];
-  constructor(type: string, init: { data?: unknown; origin?: string; lastEventId?: string } = {}) {
+  constructor(
+    type: string,
+    init?: {
+      data?: unknown;
+      origin?: string;
+      lastEventId?: string;
+      ports?: unknown;
+    } | null,
+  ) {
     super(type);
-    this.data = init.data;
-    this.origin = init.origin ?? "";
-    this.lastEventId = init.lastEventId ?? "";
+    const dict = init ?? {};
+    this.data = dict.data;
+    this.origin = dict.origin ?? "";
+    this.lastEventId = dict.lastEventId ?? "";
     this.source = null;
-    this.ports = Object.freeze([]);
+    this.ports =
+      dict.ports === undefined
+        ? Object.freeze([])
+        : Object.freeze(convertSequence(dict.ports, "Failed to construct 'MessageEvent'"));
   }
 }
 
