@@ -7,7 +7,7 @@
 use super::{InlineScratch, Item, Part, Plan, ShapedGlyph, ShapedRun};
 
 #[derive(Clone, Copy, PartialEq)]
-enum Punct {
+pub(super) enum Punct {
     Cl,
     Op,
     /// Blank on both sides: a middle dot, a colon or an ideographic space.
@@ -18,13 +18,13 @@ enum Punct {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Trimmed {
+pub(super) enum Trimmed {
     Left,
     Right,
 }
 
 /// Which of two adjacent marks loses its blank half.
-fn trimmed_mark(left: Punct, right: Punct) -> Option<Trimmed> {
+pub(super) fn trimmed_mark(left: Punct, right: Punct) -> Option<Trimmed> {
     use Punct::{Cl, CloseQuote, Middle, Op, OpenQuote};
     match (left, right) {
         (Cl, Cl | Middle | CloseQuote) => Some(Trimmed::Left),
@@ -247,7 +247,7 @@ fn glyph_range(
     (index, u16::try_from(count).unwrap_or(u16::MAX))
 }
 
-fn punct_class(ch: char) -> Option<Punct> {
+pub(super) fn punct_class(ch: char) -> Option<Punct> {
     match ch {
         '\u{FF0C}' | '\u{3001}' | '\u{3002}' | '\u{FF0E}' | '\u{FF09}' | '\u{3009}'
         | '\u{300B}' | '\u{300D}' | '\u{300F}' | '\u{3011}' | '\u{3015}' | '\u{3017}'

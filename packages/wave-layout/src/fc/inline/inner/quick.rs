@@ -14,6 +14,7 @@ use wave_text::TextContext;
 
 use super::plain::{Lines, Piece};
 pub(super) use super::quick_boxes::FloatBand;
+use super::spacing_trim::{punct_class, trimmed_mark, Punct, Trimmed};
 use super::*;
 use crate::style_extract::{LineBreakStrictnessMode, WordBreak};
 
@@ -80,6 +81,7 @@ struct Slot {
     first: f32,
     last: f32,
     widest: f32,
+    trimmed: f32,
 }
 
 const EMPTY_SLOT: Slot = Slot {
@@ -89,6 +91,7 @@ const EMPTY_SLOT: Slot = Slot {
     first: 0.0,
     last: 0.0,
     widest: 0.0,
+    trimmed: 0.0,
 };
 
 const _: () = assert!(std::mem::size_of::<Slot>() <= SLOT_BYTES);
@@ -263,6 +266,11 @@ pub(super) struct QItem {
     pub(super) cluster_last: f32,
     /// Negative when the item has no anywhere clusters.
     pub(super) cluster_widest: f32,
+    pub(super) opaque: bool,
+    pub(super) punct_first: u8,
+    pub(super) punct_last: u8,
+    pub(super) trim_cap: f32,
+    pub(super) trimmed: f32,
     pub(super) visible: bool,
     pub(super) break_after: bool,
     base: BaselineShift,
@@ -288,6 +296,7 @@ pub(super) enum Event {
         style_id: StyleId,
         qs: u32,
         base: BaselineShift,
+        ja_zh: bool,
     },
     EdgeStart {
         width: f32,
@@ -501,6 +510,7 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
             style.font_kerning as u8,
             style.font_ligatures as u8,
             style.font_variant_caps() as u8,
+            style.text_spacing_trim() as u8,
         ]
         .into_iter(),
     );
@@ -643,9 +653,12 @@ fn simple_non_ascii(ch: char) -> bool {
         code,
         0x00A0..=0x00FF
             | 0x0100..=0x024F
+            | 0x0250..=0x02AF
             | 0x0370..=0x03FF
             | 0x0400..=0x0482
             | 0x048A..=0x04FF
+            | 0x1100..=0x11FF
+            | 0x1E00..=0x1EFF
             | 0x2000..=0x200A
             | 0x2010..=0x2027
             | 0x202F
@@ -658,6 +671,26 @@ fn simple_non_ascii(ch: char) -> bool {
             | 0x25A0..=0x25FF
             | 0x2600..=0x26FF
             | 0x2700..=0x27BF
+            | 0x2C60..=0x2C7F
+            | 0x2E80..=0x2EFF
+            | 0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3100..=0x312F
+            | 0x3130..=0x318F
+            | 0x3190..=0x31FF
+            | 0x3200..=0x32FF
+            | 0x3300..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA720..=0xA7FF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7AF
+            | 0xD7B0..=0xD7FF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFFEF
+            | 0x1F000..=0x1FAFF
+            | 0x20000..=0x2FA1F
     ) && code != 0x00AD
 }
 
@@ -675,6 +708,107 @@ struct Measured {
     first: f32,
     last: f32,
     widest: f32,
+    trimmed: f32,
+}
+
+fn punct_code(ch: char) -> u8 {
+    match punct_class(ch) {
+        None => 0,
+        Some(Punct::Cl) => 1,
+        Some(Punct::Op) => 2,
+        Some(Punct::Middle) => 3,
+        Some(Punct::OpenQuote) => 4,
+        Some(Punct::CloseQuote) => 5,
+    }
+}
+
+fn code_to_punct(code: u8) -> Option<Punct> {
+    match code {
+        1 => Some(Punct::Cl),
+        2 => Some(Punct::Op),
+        3 => Some(Punct::Middle),
+        4 => Some(Punct::OpenQuote),
+        5 => Some(Punct::CloseQuote),
+        _ => None,
+    }
+}
+
+/// Total width that spacing-trim takes from punctuation pairs inside one segment.
+fn internal_trim(
+    source: &str,
+    glyphs: &[ShapedGlyph],
+    font_size: f32,
+    allowed: bool,
+) -> f32 {
+    if !allowed {
+        return 0.0;
+    }
+    let cap = font_size * 0.5;
+    let (mut total, mut prev) = (0.0f32, None::<(Punct, f32)>);
+    let mut glyph_index = 0usize;
+    for (offset, ch) in source.char_indices() {
+        let end = offset + ch.len_utf8();
+        let mut advance = 0.0f32;
+        while glyph_index < glyphs.len() && (glyphs[glyph_index].cluster as usize) < end {
+            if (glyphs[glyph_index].cluster as usize) >= offset {
+                advance += glyphs[glyph_index].x_advance;
+            }
+            glyph_index += 1;
+        }
+        let class = punct_class(ch);
+        if let (Some((left, left_advance)), Some(right)) = (prev, class) {
+            if let Some(kind) = trimmed_mark(left, right) {
+                let target = match kind {
+                    Trimmed::Left => left_advance,
+                    Trimmed::Right => advance,
+                };
+                let amount = cap.min(target * 0.5);
+                if amount > 0.0 {
+                    total += amount;
+                }
+            }
+        }
+        prev = class.map(|class| (class, advance));
+    }
+    total
+}
+
+/// Trim punctuation pairs that meet at item boundaries, as `spacing_trim::apply` does.
+fn apply_boundary_trim(items: &mut [QItem]) {
+    let mut prev: Option<(usize, u8)> = None;
+    for index in 0..items.len() {
+        match items[index].kind {
+            Kind::Break => prev = None,
+            Kind::EdgeStart | Kind::EdgeEnd => {
+                if items[index].opaque {
+                    prev = None;
+                }
+            }
+            Kind::Text => {
+                let first = items[index].punct_first;
+                let last = items[index].punct_last;
+                if let (Some((previous, left)), Some(right)) =
+                    (prev, code_to_punct(first))
+                {
+                    if let Some(left) = code_to_punct(left) {
+                        let target = match trimmed_mark(left, right) {
+                            Some(Trimmed::Left) => Some((previous, items[previous].cluster_last)),
+                            Some(Trimmed::Right) => Some((index, items[index].cluster_first)),
+                            None => None,
+                        };
+                        if let Some((at, advance)) = target {
+                            let amount = items[at].trim_cap.min(advance * 0.5);
+                            if amount > 0.0 {
+                                items[at].width -= amount;
+                                items[at].trimmed += amount;
+                            }
+                        }
+                    }
+                }
+                prev = (last != 0).then_some((index, last));
+            }
+        }
+    }
 }
 
 /// Widths of the glyph clusters of a shaped segment, as `Clusters::of` finds them.
@@ -781,6 +915,7 @@ fn measure_segment(
             first: slot.first,
             last: slot.last,
             widest: slot.widest,
+            trimmed: slot.trimmed,
         });
     }
     quick.table_misses += 1;
@@ -824,6 +959,13 @@ fn measure_segment(
         .iter()
         .map(|run| run.advance)
         .sum();
+    let trimmed = internal_trim(
+        segment,
+        &quick.shaped.glyphs[glyph_mark..],
+        style.font_size,
+        style.text_spacing_trim(),
+    );
+    let width = width - trimmed;
     let len = segment.len();
     let trailing = if trim < len {
         quick.shaped.glyphs[glyph_mark..]
@@ -850,6 +992,7 @@ fn measure_segment(
         first,
         last,
         widest,
+        trimmed,
     });
     Some(Measured {
         width,
@@ -860,6 +1003,7 @@ fn measure_segment(
         first,
         last,
         widest,
+        trimmed,
     })
 }
 
@@ -869,11 +1013,24 @@ fn multi_char(text: &str) -> bool {
 }
 
 fn clusters_for(style: &BoxStyle, wrap: bool, segment: &str, m: &Measured) -> (f32, f32, f32) {
-    if style.overflow_wrap == OverflowWrap::Anywhere && wrap && multi_char(segment) {
-        (m.first, m.last, m.widest)
+    let widest = if style.overflow_wrap == OverflowWrap::Anywhere && wrap && multi_char(segment)
+    {
+        m.widest
     } else {
-        (0.0, 0.0, -1.0)
-    }
+        -1.0
+    };
+    (m.first, m.last, widest)
+}
+
+fn text_trim(style: &BoxStyle, segment: &str) -> (u8, u8, f32) {
+    let first = segment.chars().next().map_or(0, punct_code);
+    let last = segment.chars().next_back().map_or(0, punct_code);
+    let cap = if style.text_spacing_trim() {
+        style.font_size * 0.5
+    } else {
+        0.0
+    };
+    (first, last, cap)
 }
 
 fn is_word_byte(byte: u8) -> bool {
@@ -1015,7 +1172,7 @@ pub(super) fn overflow_refused(quick: &Quick, style: &BoxStyle, inline: f32) -> 
         OverflowWrap::Anywhere | OverflowWrap::BreakWord => quick
             .items
             .iter()
-            .any(|item| item.kind == Kind::Text && item.width > inline),
+            .any(|item| item.kind == Kind::Text && item.width + item.trimmed > inline),
     }
 }
 
@@ -1052,6 +1209,11 @@ fn newline_item() -> QItem {
         cluster_first: 0.0,
         cluster_last: 0.0,
         cluster_widest: -1.0,
+        opaque: false,
+        punct_first: 0,
+        punct_last: 0,
+        trim_cap: 0.0,
+        trimmed: 0.0,
         visible: true,
         break_after: false,
         base: BaselineShift::default(),
@@ -1231,6 +1393,7 @@ pub(super) fn collect_events(
                     style_id,
                     qs: qs_index,
                     base: child_base,
+                    ja_zh: false,
                 });
             }
             Frame::Enter(node, parent_style, parent_qs, base) => {
@@ -1264,6 +1427,7 @@ pub(super) fn collect_events(
                         let source = &flow[start..];
                         prior_space = source.ends_with(' ');
                         seen = true;
+                        let ja_zh = !raw.is_ascii() && lang_is_ja_zh(Some(doc), Some(node));
                         let start = u32::try_from(start).unwrap_or(u32::MAX);
                         let len = u32::try_from(len).unwrap_or(u32::MAX);
                         events.push(Event::Text {
@@ -1272,6 +1436,7 @@ pub(super) fn collect_events(
                             style_id: parent_style,
                             qs: parent_qs,
                             base,
+                            ja_zh,
                         });
                     }
                     NodeKind::Element => {
@@ -1473,6 +1638,11 @@ fn segment_events_inner(
                         cluster_first: 0.0,
                         cluster_last: 0.0,
                         cluster_widest: -1.0,
+                        opaque,
+                        punct_first: 0,
+                        punct_last: 0,
+                        trim_cap: 0.0,
+                        trimmed: 0.0,
                         visible: width != 0.0,
                         break_after: false,
                         base,
@@ -1496,6 +1666,11 @@ fn segment_events_inner(
                         cluster_first: 0.0,
                         cluster_last: 0.0,
                         cluster_widest: -1.0,
+                        opaque,
+                        punct_first: 0,
+                        punct_last: 0,
+                        trim_cap: 0.0,
+                        trimmed: 0.0,
                         visible: width != 0.0,
                         break_after: false,
                         base: BaselineShift::default(),
@@ -1515,6 +1690,7 @@ fn segment_events_inner(
                 style_id,
                 qs,
                 base,
+                ja_zh,
             } => {
                 let start = start as usize;
                 let Some(source) = flow.get(start..start + len as usize) else {
@@ -1536,7 +1712,7 @@ fn segment_events_inner(
                     overflow_wrap: style.overflow_wrap,
                     line_break: style.line_break,
                     white_space: style.white_space,
-                    ja_zh_locale: false,
+                    ja_zh_locale: ja_zh,
                 };
                 let boundary = boundary_break(quick, flow, events, index, source, cfg);
                 let keep = !style.white_space.collapses_spaces();
@@ -1613,6 +1789,7 @@ fn segment_events_inner(
                             .ok_or(R_WORD_NONASCII)?;
                             let (cluster_first, cluster_last, cluster_widest) =
                                 clusters_for(style, wrap, segment, &m);
+                            let (punct_first, punct_last, trim_cap) = text_trim(style, segment);
                             quick.items.push(QItem {
                                 kind: Kind::Text,
                                 width: m.width,
@@ -1621,6 +1798,11 @@ fn segment_events_inner(
                                 cluster_first,
                                 cluster_last,
                                 cluster_widest,
+                                opaque: false,
+                                punct_first,
+                                punct_last,
+                                trim_cap,
+                                trimmed: m.trimmed,
                                 visible: keep,
                                 break_after: wrap,
                                 base,
@@ -1683,6 +1865,7 @@ fn segment_events_inner(
                         .ok_or(R_WORD_NONASCII)?;
                         let (cluster_first, cluster_last, cluster_widest) =
                             clusters_for(style, wrap, segment, &m);
+                        let (punct_first, punct_last, trim_cap) = text_trim(style, segment);
                         quick.items.push(QItem {
                             kind: Kind::Text,
                             width: m.width,
@@ -1691,6 +1874,11 @@ fn segment_events_inner(
                             cluster_first,
                             cluster_last,
                             cluster_widest,
+                            opaque: false,
+                            punct_first,
+                            punct_last,
+                            trim_cap,
+                            trimmed: m.trimmed,
                             visible: true,
                             break_after: wrap,
                             base,
@@ -1784,6 +1972,7 @@ fn segment_events_inner(
                             .ok_or(R_WORD_NONASCII)?;
                             let (cluster_first, cluster_last, cluster_widest) =
                                 clusters_for(style, wrap, segment, &m);
+                            let (punct_first, punct_last, trim_cap) = text_trim(style, segment);
                             quick.items.push(QItem {
                                 kind: Kind::Text,
                                 width: m.width,
@@ -1792,6 +1981,11 @@ fn segment_events_inner(
                                 cluster_first,
                                 cluster_last,
                                 cluster_widest,
+                                opaque: false,
+                                punct_first,
+                                punct_last,
+                                trim_cap,
+                                trimmed: m.trimmed,
                                 visible: content(segment, style.white_space),
                                 break_after,
                                 base,
@@ -1822,6 +2016,7 @@ fn segment_events_inner(
             }
         }
     }
+    apply_boundary_trim(&mut quick.items);
     Ok(())
 }
 
