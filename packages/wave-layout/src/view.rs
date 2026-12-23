@@ -5,9 +5,10 @@
 use std::ops::Range;
 
 use smallvec::SmallVec;
-use wave_dom::NodeId;
+use style::selector_parser::PseudoElement;
+use wave_dom::{Document, NodeId};
 
-use crate::box_tree::{BoxKind, BoxTree};
+use crate::box_tree::{BoxKind, BoxTree, PseudoSource};
 use crate::field_text::FieldText;
 use crate::style_extract::BoxStyle;
 use crate::fragment::{
@@ -22,10 +23,18 @@ pub struct LayoutView<'a> {
     fragments: &'a FragmentTree,
     boxes: Option<&'a BoxTree>,
     scroll: Option<&'a ScrollState>,
+    engine: Option<&'a LayoutEngine>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Piece(FragmentId);
+
+/// A piece under a point and the node a hit on it targets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Hit {
+    pub piece: Piece,
+    pub node: Option<NodeId>,
+}
 
 #[derive(Clone, Copy)]
 pub struct PieceFacts {
@@ -179,6 +188,7 @@ impl LayoutEngine {
             fragments: self.fragments(),
             boxes: Some(self.boxes()),
             scroll: Some(self.scroll()),
+            engine: Some(self),
         }
     }
 }
@@ -191,6 +201,7 @@ impl<'a> LayoutView<'a> {
             fragments,
             boxes: None,
             scroll: None,
+            engine: None,
         }
     }
 
@@ -814,5 +825,103 @@ impl<'a> LayoutView<'a> {
     #[inline]
     pub fn resize_observer_boxes(self, node: NodeId) -> Option<[f32; 4]> {
         query::resize_observer_boxes(self.fragments, node)
+    }
+
+    /// The pieces under `hit_point`, topmost first in visual stacking order.
+    #[inline]
+    pub fn hit_candidates(self, hit_point: PhysicalPoint) -> impl Iterator<Item = Hit> + 'a {
+        self.scroll.into_iter().flat_map(move |scroll| {
+            query::hit_candidates(self.fragments, self.boxes, hit_point, scroll).map(move |hit| {
+                let Some(fragment) = self.fragments.get(hit.fragment_id) else {
+                    return Hit {
+                        piece: Piece(hit.fragment_id),
+                        node: hit.node_id,
+                    };
+                };
+                let mut node = hit.node_id;
+                if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
+                    if let Some(evicted) = self.evicted_inline_hit_node(fragment.box_id) {
+                        node = Some(evicted);
+                    }
+                }
+                if node.is_none() {
+                    node = self.pseudo_hit_node(fragment.box_id);
+                }
+                Hit {
+                    piece: Piece(hit.fragment_id),
+                    node,
+                }
+            })
+        })
+    }
+
+    /// The pseudo-element a hit on `piece` landed in.
+    #[inline]
+    pub fn hit_pseudo(self, piece: Piece) -> Option<PseudoElement> {
+        let fragment = self.fragments.get(piece.0)?;
+        Some(self.enclosing_pseudo_box(fragment.box_id)?.pseudo)
+    }
+
+    /// Text node and UTF-16 caret offset under a viewport point.
+    #[inline]
+    pub fn caret_from_point(
+        self,
+        doc: &Document,
+        hit_point: PhysicalPoint,
+    ) -> Option<(NodeId, usize)> {
+        let scroll = self.scroll?;
+        let places = self.engine?.places();
+        query::caret_from_point(self.fragments, doc, places, hit_point, scroll)
+    }
+
+    /// The UTF-16 offset in the value of the text field `node` for a click at a viewport point.
+    #[inline]
+    pub fn field_offset_at(
+        self,
+        doc: &Document,
+        node: NodeId,
+        point: PhysicalPoint,
+    ) -> Option<usize> {
+        self.engine?.field_offset_at(doc, node, point)
+    }
+
+    fn pseudo_hit_node(self, box_id: BoxId) -> Option<NodeId> {
+        Some(self.enclosing_pseudo_box(box_id)?.origin)
+    }
+
+    fn enclosing_pseudo_box(self, box_id: BoxId) -> Option<PseudoSource> {
+        let boxes = self.boxes?;
+        let mut current = Some(box_id);
+        while let Some(id) = current {
+            if let Some(source) = boxes.pseudo_box(id) {
+                return Some(source);
+            }
+            let box_node = boxes.get(id)?;
+            if box_node.node_id.is_some() {
+                return None;
+            }
+            current = box_node.parent;
+        }
+        None
+    }
+
+    fn evicted_inline_hit_node(self, box_id: BoxId) -> Option<NodeId> {
+        let boxes = self.boxes?;
+        let mut stack = vec![box_id];
+        let mut fallback = None;
+        while let Some(id) = stack.pop() {
+            if let Some(box_node) = boxes.get(id) {
+                if box_node.kind == BoxKind::Text {
+                    if let Some(node) = box_node.node_id {
+                        return Some(node);
+                    }
+                }
+                if fallback.is_none() {
+                    fallback = box_node.node_id;
+                }
+            }
+            stack.extend(boxes.children(id));
+        }
+        fallback
     }
 }

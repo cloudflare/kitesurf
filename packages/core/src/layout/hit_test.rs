@@ -16,9 +16,7 @@ use style::values::generics::basic_shape::{ShapeBox, ShapeGeometryBox};
 use wasm_bindgen::prelude::*;
 use wave_dom::{Document, NodeId, NodeKind};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
-use wave_layout::query::HitTestResult;
-use wave_layout::view::Rounded;
-use wave_layout::FragmentId;
+use wave_layout::view::{Hit, Piece, Rounded};
 
 use crate::layout::scroll::{flat_tree_parent, is_display_contents, page_scroll, root_element};
 use crate::wave_doc::WaveDoc;
@@ -46,16 +44,16 @@ fn client_point_in_viewport(doc: &WaveDoc, x: f32, y: f32) -> bool {
     client_x >= 0.0 && client_y >= 0.0 && client_x < viewport.width && client_y < viewport.height
 }
 
-fn top_hit(doc: &WaveDoc, x: f32, y: f32) -> Option<HitTestResult> {
+fn top_hit(doc: &WaveDoc, x: f32, y: f32) -> Option<Hit> {
     let point = viewport_point(doc, x, y);
-    doc.layout.hit_candidates(point).find(|hit| {
-        hit.node_id
+    doc.layout.view().hit_candidates(point).find(|hit| {
+        hit.node
             .is_some_and(|node| !clip_excludes_hit(doc, node, x, y))
     })
 }
 
 fn top_hit_node(doc: &WaveDoc, x: f32, y: f32) -> Option<NodeId> {
-    top_hit(doc, x, y)?.node_id
+    top_hit(doc, x, y)?.node
 }
 
 fn is_slot_element(doc: &Document, node: NodeId) -> bool {
@@ -608,7 +606,7 @@ pub(crate) fn form_control_caret(
     let mut current = Some(top_hit_node(doc, x, y)?);
     for _ in 0..MAX_ANCESTOR_DEPTH {
         let id = current?;
-        if let Some(offset) = doc.layout.field_offset_at(&doc.dom, id, viewport) {
+        if let Some(offset) = doc.layout.view().field_offset_at(&doc.dom, id, viewport) {
             return Some((id, offset));
         }
         current = flat_tree_parent(&doc.dom, id);
@@ -622,13 +620,15 @@ fn shape_text_at(doc: &mut WaveDoc, point: PhysicalPoint) {
     let WaveDoc {
         dom, layout, text, ..
     } = doc;
-    if !layout.fragments().has_evicted() {
-        return;
-    }
-    let hits = layout.hit_candidates(point);
-    let hits: Vec<FragmentId> = hits.map(|hit| hit.fragment_id).collect();
+    let hits: Vec<Piece> = {
+        let view = layout.view();
+        if !view.has_evicted() {
+            return;
+        }
+        view.hit_candidates(point).map(|hit| hit.piece).collect()
+    };
     for id in hits {
-        layout.ensure_inline_shaped(dom, text, id);
+        layout.ensure_inline_shaped(dom, text, id.into());
     }
 }
 
@@ -637,7 +637,8 @@ fn shape_text_at(doc: &mut WaveDoc, point: PhysicalPoint) {
 pub(crate) fn caret_at(doc: &mut WaveDoc, x: f32, y: f32) -> Option<(NodeId, usize)> {
     let point = viewport_point(doc, x, y);
     shape_text_at(doc, point);
-    form_control_caret(doc, x, y, point).or_else(|| doc.layout.caret_from_point(&doc.dom, point))
+    form_control_caret(doc, x, y, point)
+        .or_else(|| doc.layout.view().caret_from_point(&doc.dom, point))
 }
 
 impl DomHandle {
@@ -723,8 +724,8 @@ impl DomHandle {
             }
             let point = viewport_point(&doc, x, y);
             let mut out = Vec::new();
-            for hit in doc.layout.hit_candidates(point) {
-                let Some(node) = hit.node_id else {
+            for hit in doc.layout.view().hit_candidates(point) {
+                let Some(node) = hit.node else {
                     continue;
                 };
                 if clip_excludes_hit(&doc, node, x, y) {
@@ -796,7 +797,8 @@ impl DomHandle {
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             // Use the hit elementAtDocumentPoint uses: the raw top hit can be a clipped-out box,
             // which would report a pseudo-element that the event target search skipped.
-            let pseudo = top_hit(&doc, x, y).and_then(|hit| doc.layout.hit_pseudo(hit));
+            let pseudo =
+                top_hit(&doc, x, y).and_then(|hit| doc.layout.view().hit_pseudo(hit.piece));
             match pseudo {
                 Some(PseudoElement::Before) => 1,
                 Some(PseudoElement::After) => 2,
