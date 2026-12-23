@@ -165,7 +165,11 @@ fn document_height(doc: &WaveDoc) -> f64 {
         let Some(rect) = absolute_layout_rect(tree, id) else {
             return;
         };
-        let overflow = fragment.scroll_overflow(tree).height;
+        let overflow = if fragment.clips_overflow() {
+            rect.height
+        } else {
+            fragment.scroll_overflow(tree).height
+        };
         let bottom = rect.y + rect.height.max(overflow);
         if bottom.is_finite() {
             max_bottom = max_bottom.max(bottom);
