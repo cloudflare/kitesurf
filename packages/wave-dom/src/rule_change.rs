@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use cssparser::{Delimiter, ParseError, Parser, SourceLocation, Token};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use selectors::parser::Selector;
 use servo_arc::Arc as ServoArc;
 use style::invalidation::stylesheets::RuleChangeKind;
@@ -20,9 +20,10 @@ use style::stylesheets::{CssRule, DocumentStyleSheet, Stylesheet, StylesheetCont
 use style::Atom;
 use url::Url;
 
+use crate::attr_references::AttrReferences;
 use crate::linked_rules::SheetSource;
 use crate::selector_features::SelectorFeatures;
-use crate::text_buf::TextSpan;
+use crate::text_buf::{TextBuffer, TextSpan};
 use crate::{AuthorSheetEntry, Document, NodeId, BOX_PSEUDOS};
 
 /// What a later change of a `<style>` is compared with. The sheets of most pages never change, so
@@ -72,6 +73,7 @@ pub(crate) struct RuleChange {
     removed: Vec<CssRule>,
     new_css: String,
     added_features: SelectorFeatures,
+    attr_references: AttrReferences,
 }
 
 struct RuleText<'a> {
@@ -214,16 +216,32 @@ impl Document {
         RuleTexts::of(&css, entry.sheet.contents.read_with(guard), guard).map(Cow::Owned)
     }
 
-    /// Hash the rules whose text is only in the text buffer, which is about to be compacted. That
-    /// keeps live texts only, and the spans would then point at something else.
-    pub(crate) fn hash_written_rules(&mut self) {
+    /// Move the spans of `KnownRules::Written` to their place in the compacted text buffer. A
+    /// sheet whose text is no longer in the document gets its rule hashes instead.
+    pub(crate) fn remap_written_rules(
+        &mut self,
+        old_text: &TextBuffer,
+        moved: &FxHashMap<TextSpan, TextSpan>,
+    ) {
         let guard = self.shared_lock.read();
         for index in 0..self.author_stylesheets.len() {
-            let entry = &self.author_stylesheets[index];
-            if matches!(entry.rule_texts, Some(KnownRules::Written(_))) {
-                let texts = self.rule_texts(entry, &guard).map(Cow::into_owned);
-                self.author_stylesheets[index].rule_texts = texts.map(KnownRules::Hashed);
+            let spans = match self.author_stylesheets[index].rule_texts.as_ref() {
+                Some(KnownRules::Written(spans)) => spans.clone(),
+                _ => continue,
+            };
+            let new_spans: Option<Vec<TextSpan>> =
+                spans.iter().map(|span| moved.get(span).copied()).collect();
+            if let Some(new_spans) = new_spans {
+                self.author_stylesheets[index].rule_texts = Some(KnownRules::Written(new_spans));
+                continue;
             }
+            let css: String = spans.iter().map(|&span| old_text.get(span)).collect();
+            let contents = self.author_stylesheets[index]
+                .sheet
+                .contents
+                .read_with(&guard);
+            let texts = RuleTexts::of(&css, contents, &guard);
+            self.author_stylesheets[index].rule_texts = texts.map(KnownRules::Hashed);
         }
     }
 
@@ -247,7 +265,8 @@ impl Document {
         let unknown = texts.iter().zip(&kept).filter(|(_, kept)| kept.is_none());
         let unknown: Vec<&str> = unknown.map(|(text, _)| text.css).collect();
         let new_css = unknown.join("\n");
-        let (made, added_features) = self.parse_rules(&new_css, unknown.len(), base, &guard)?;
+        let (made, added_features, attr_references) =
+            self.parse_rules(&new_css, unknown.len(), base, &guard)?;
 
         let old_rules = contents.rules(&guard);
         let added = made.iter().flatten().cloned().collect();
@@ -267,23 +286,25 @@ impl Document {
             removed,
             new_css,
             added_features,
+            attr_references,
         })
     }
 
     /// The rule that Stylo makes of each of the `count` rules in `css`, `None` for a rejected one,
-    /// and what their selectors need. A namespace would change how the rest of the sheet is read.
+    /// what their selectors need and the attributes they read. A namespace would change how the
+    /// rest of the sheet is read.
     fn parse_rules(
         &self,
         css: &str,
         count: usize,
         base: Option<&Url>,
         guard: &SharedRwLockReadGuard,
-    ) -> Option<(Vec<Option<CssRule>>, SelectorFeatures)> {
-        let sheet = self.build_stylesheet(css, None, base);
+    ) -> Option<(Vec<Option<CssRule>>, SelectorFeatures, AttrReferences)> {
+        let (sheet, attr_references) = self.build_stylesheet(css, None, base);
         let contents = sheet.contents.read_with(guard);
         let made = rules_by_text(&split_rules(css), contents.rules(guard), guard)?;
         let is_usable = made.len() == count && self.parses_like(contents, base);
-        is_usable.then(|| (made, self.selector_features(&sheet)))
+        is_usable.then(|| (made, self.selector_features(&sheet), attr_references))
     }
 
     fn parses_like(&self, contents: &StylesheetContents, base: Option<&Url>) -> bool {
@@ -298,7 +319,7 @@ impl Document {
     /// of elements that match kept rules, as those are the same objects.
     pub(crate) fn apply_rule_change(&mut self, change: RuleChange) {
         let is_local = self.is_local_change(&change);
-        self.note_stylesheet_attr_references(&change.new_css);
+        self.note_attr_references(change.attr_references);
         let has_changed = !change.added.is_empty() || !change.removed.is_empty();
         let entry = &mut self.author_stylesheets[change.index];
         entry.rule_texts = Some(KnownRules::Hashed(change.texts));

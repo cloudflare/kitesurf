@@ -4,42 +4,147 @@
 
 //! Legacy vendor pseudo-element compat rewrites applied before Stylo parses CSS.
 
+use crate::attr_references::AttrReferences;
+
 const THUMB_PSEUDOS: [&str; 2] = ["::-webkit-slider-thumb", "::-moz-range-thumb"];
+
+/// Whether either thumb pseudo-element ends at the `h` at `h_pos`.
+#[inline]
+fn matches_thumb_at_h(bytes: &[u8], h_pos: usize) -> bool {
+    THUMB_PSEUDOS.iter().any(|pseudo| {
+        h_pos + 4 >= pseudo.len()
+            && bytes[h_pos + 4 - pseudo.len()..].starts_with(pseudo.as_bytes())
+    })
+}
+
+/// What one scan of a sheet finds: where the thumb pseudo-elements start, and the attributes
+/// that `attr()` reads.
+pub(crate) struct SheetScan {
+    pub thumb_at: Vec<usize>,
+    pub attr_references: AttrReferences,
+}
+
+impl SheetScan {
+    /// Scan the sheet once for both the thumb pseudo-elements and `attr(` calls.
+    pub(crate) fn of(css: &str) -> Self {
+        let mut scan = Self {
+            thumb_at: Vec::new(),
+            attr_references: AttrReferences::default(),
+        };
+        let bytes = css.as_bytes();
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, i8x16_splat, u64x2};
+            let h = i8x16_splat(b'h' as i8);
+            let u = i8x16_splat(b'u' as i8);
+            let paren = i8x16_splat(b'(' as i8);
+            let mut prev_h = false;
+            let mut offset = 0usize;
+            for chunk in bytes.chunks_exact(16) {
+                let Ok(arr) = <&[u8; 16]>::try_from(chunk) else {
+                    break;
+                };
+                let lo = u64::from_le_bytes([
+                    arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7],
+                ]);
+                let hi = u64::from_le_bytes([
+                    arr[8], arr[9], arr[10], arr[11], arr[12], arr[13], arr[14], arr[15],
+                ]);
+                let v = u64x2(lo, hi);
+                let mut parens = i8x16_bitmask(i8x16_eq(v, paren));
+                while parens != 0 {
+                    let pos = parens.trailing_zeros() as usize;
+                    scan.paren(css, offset + pos);
+                    parens &= parens - 1;
+                }
+                let h_mask = i8x16_bitmask(i8x16_eq(v, h));
+                let u_mask = i8x16_bitmask(i8x16_eq(v, u));
+                if prev_h && (u_mask & 1) != 0 && matches_thumb_at_h(bytes, offset - 1) {
+                    scan.thumb_at.push(offset - 1);
+                }
+                let mut pairs = h_mask & (u_mask >> 1);
+                while pairs != 0 {
+                    let pos = pairs.trailing_zeros() as usize;
+                    if matches_thumb_at_h(bytes, offset + pos) {
+                        scan.thumb_at.push(offset + pos);
+                    }
+                    pairs &= pairs - 1;
+                }
+                prev_h = (h_mask & (1 << 15)) != 0;
+                offset += 16;
+            }
+            let mut i = if prev_h { offset - 1 } else { offset };
+            while i < bytes.len() {
+                if bytes[i] == b'(' {
+                    scan.paren(css, i);
+                }
+                if bytes[i] == b'h'
+                    && bytes.get(i + 1) == Some(&b'u')
+                    && matches_thumb_at_h(bytes, i)
+                {
+                    scan.thumb_at.push(i);
+                }
+                i += 1;
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        for i in 0..bytes.len() {
+            if bytes[i] == b'(' {
+                scan.paren(css, i);
+            }
+            if bytes[i] == b'h' && bytes.get(i + 1) == Some(&b'u') && matches_thumb_at_h(bytes, i) {
+                scan.thumb_at.push(i);
+            }
+        }
+        scan
+    }
+
+    /// Record the `attr(` at `pos`, the index of its parenthesis.
+    #[inline]
+    fn paren(&mut self, css: &str, pos: usize) {
+        let bytes = css.as_bytes();
+        let is_attr = pos >= 4 && bytes[pos - 4..pos].eq_ignore_ascii_case(b"attr");
+        if is_attr {
+            self.attr_references.add(&css[pos + 1..]);
+        }
+    }
+}
 
 /// Returns `None` when the sheet needs no rewrite, otherwise the original CSS with
 /// synthesized `accent-color` rules appended.
-pub fn rewrite_legacy_widget_pseudo_rules(css: &str) -> Option<String> {
-    if !THUMB_PSEUDOS.iter().any(|pseudo| css.contains(pseudo)) {
+pub(crate) fn rewrite_legacy_widget_pseudo_rules(css: &str, thumb_at: &[usize]) -> Option<String> {
+    if thumb_at.is_empty() {
         return None;
     }
     let mut extra = String::new();
     let bytes = css.as_bytes();
-    let mut seg_start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'{' => {
-                let selector = css[seg_start..i].trim();
-                if selector.starts_with('@') {
-                    seg_start = i + 1;
-                    i += 1;
-                    continue;
-                }
-                let body_start = i + 1;
-                let Some(rel_end) = css[body_start..].find('}') else {
-                    break;
-                };
-                let body = &css[body_start..body_start + rel_end];
-                process_rule(selector, body, &mut extra);
-                i = body_start + rel_end + 1;
-                seg_start = i;
-            }
-            b'}' => {
-                seg_start = i + 1;
-                i += 1;
-            }
-            _ => i += 1,
+    let mut last_brace = usize::MAX;
+    for &h in thumb_at {
+        let Some(next) = css[h..].find(['{', '}']) else {
+            continue;
+        };
+        if bytes[h + next] == b'}' {
+            continue;
         }
+        let brace = h + next;
+        if brace == last_brace {
+            continue;
+        }
+        last_brace = brace;
+        let mut seg_start = 0usize;
+        for i in (0..h).rev() {
+            if matches!(bytes[i], b'{' | b'}') {
+                seg_start = i + 1;
+                break;
+            }
+        }
+        let selector = css[seg_start..brace].trim();
+        let body_start = brace + 1;
+        let Some(rel_end) = css[body_start..].find('}') else {
+            break;
+        };
+        let body = &css[body_start..body_start + rel_end];
+        process_rule(selector, body, &mut extra);
     }
     if extra.is_empty() {
         return None;

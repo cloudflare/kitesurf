@@ -20,21 +20,11 @@ impl AttrReferences {
     /// Find the references in the text of a style sheet. Comments and strings are not skipped,
     /// so this can find too many, never too few.
     pub(crate) fn in_css(css: &str) -> Self {
-        let mut found = Self::default();
-        let bytes = css.as_bytes();
-        for (start, _) in css.match_indices('(') {
-            let is_attr = start
-                .checked_sub(4)
-                .is_some_and(|at| bytes[at..start].eq_ignore_ascii_case(b"attr"));
-            if is_attr {
-                found.add(&css[start + 1..]);
-            }
-        }
-        found
+        crate::css_compat::SheetScan::of(css).attr_references
     }
 
     /// Add the name at the start of `arguments`, the text after `attr(`.
-    fn add(&mut self, arguments: &str) {
+    pub(crate) fn add(&mut self, arguments: &str) {
         let arguments = arguments.trim_start();
         // A placeholder such as `attr(<name>)` names no attribute.
         if arguments.starts_with('<') {
@@ -89,7 +79,11 @@ impl AttrReferences {
     }
 
     pub(crate) fn may_name(&self, attr: &LocalName) -> bool {
-        self.any || self.names.iter().any(|name| name.eq_ignore_ascii_case(attr))
+        self.any
+            || self
+                .names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(attr))
     }
 }
 
@@ -101,9 +95,8 @@ mod tests {
 
     #[test]
     fn plain_names_are_told_apart_and_anything_else_may_name_every_attribute() {
-        let names = |css: &str, attr: &str| {
-            AttrReferences::in_css(css).may_name(&LocalName::from(attr))
-        };
+        let names =
+            |css: &str, attr: &str| AttrReferences::in_css(css).may_name(&LocalName::from(attr));
         for css in [
             "a::after{content:attr(data-tip)}",
             "a::after{content:ATTR( Data-Tip )}",
@@ -125,7 +118,12 @@ mod tests {
         ] {
             assert!(names(css, "class"), "{css}");
         }
-        for css in ["", "a{color:red}", "a[attr]{color:red}", "a{width:calc(1px)}"] {
+        for css in [
+            "",
+            "a{color:red}",
+            "a[attr]{color:red}",
+            "a{width:calc(1px)}",
+        ] {
             assert!(AttrReferences::in_css(css).is_empty(), "{css}");
         }
     }
@@ -136,14 +134,26 @@ mod tests {
             "<!doctype html><style>p::after{content:attr(data-tip)}</style><p data-tip=a>x</p>",
         );
         doc.resolve_styles();
-        let p = doc.query_selector(doc.root(), "p").ok().flatten().expect("p");
+        let p = doc
+            .query_selector(doc.root(), "p")
+            .ok()
+            .flatten()
+            .expect("p");
         for (attr, expected) in [("title", false), ("data-tip", true)] {
             let _ = doc.take_damage();
             doc.set_attr(p, LocalName::from(attr), NamespaceId::None, None, "b");
-            assert_eq!(doc.damage().contains(Damage::COUNTERS), expected, "set {attr}");
+            assert_eq!(
+                doc.damage().contains(Damage::COUNTERS),
+                expected,
+                "set {attr}"
+            );
             let _ = doc.take_damage();
             doc.remove_attr(p, &LocalName::from(attr), NamespaceId::None);
-            assert_eq!(doc.damage().contains(Damage::COUNTERS), expected, "remove {attr}");
+            assert_eq!(
+                doc.damage().contains(Damage::COUNTERS),
+                expected,
+                "remove {attr}"
+            );
         }
     }
 }
