@@ -15,6 +15,7 @@ use super::replaced;
 use super::styles::{is_special, nested_key, Styles};
 use crate::box_builder::{is_replaced_tag, shows_alt_text};
 use crate::box_tree::BoxKind;
+use crate::fc::table::Columns;
 use crate::context::ConstraintSpace;
 use crate::fc::block::{
     beside_floats_of, explicit_block_size, finalize_intrinsic, inline_basis, intrinsic_block_basis,
@@ -107,6 +108,7 @@ pub(super) trait Containers {
 pub(super) struct Host<'a, 'd> {
     pub layout: OldLayout<'a>,
     pub containers: &'d mut dyn Containers,
+    pub table_columns: Option<&'d mut FxHashMap<crate::BoxId, Columns>>,
 }
 
 pub(super) struct Walk<'a, 's, 'f, 'c, 'd> {
@@ -116,6 +118,7 @@ pub(super) struct Walk<'a, 's, 'f, 'c, 'd> {
     cache: &'f mut Cache,
     layout: Option<OldLayout<'a>>,
     containers: Option<&'d mut dyn Containers>,
+    table_columns: Option<&'d mut FxHashMap<crate::BoxId, Columns>>,
     run: Vec<NodeId>,
     inline_stack: Vec<NodeId>,
     depth: u32,
@@ -171,9 +174,9 @@ fn widths_line<'a>(
     node: NodeId,
     space: &ConstraintSpace,
 ) -> (Result<IntrinsicSizes, Reason>, Option<Lines>) {
-    let (layout, containers) = match host {
-        Some(host) => (Some(host.layout), Some(host.containers)),
-        None => (None, None),
+    let (layout, containers, table_columns) = match host {
+        Some(host) => (Some(host.layout), Some(host.containers), host.table_columns),
+        None => (None, None, None),
     };
     let mut walk = Walk {
         doc,
@@ -182,6 +185,7 @@ fn widths_line<'a>(
         cache,
         layout,
         containers,
+        table_columns,
         run: Vec::new(),
         inline_stack: Vec::new(),
         depth: 0,
@@ -351,6 +355,12 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
 
     pub(super) fn doc(&self) -> &'a Document {
         self.doc
+    }
+
+    pub(super) fn save_columns(&mut self, id: crate::BoxId, columns: Columns) {
+        if let Some(cache) = self.table_columns.as_deref_mut() {
+            cache.insert(id, columns);
+        }
     }
 
     pub(super) fn at_node(

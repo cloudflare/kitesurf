@@ -158,6 +158,7 @@ pub(super) struct TableScratch {
     caption_rects: Vec<PhysicalRect>,
     row_percent: Vec<f32>,
     missing: Vec<f32>,
+    pub(super) cached: Option<Columns>,
 }
 
 impl Default for TableScratch {
@@ -183,6 +184,7 @@ impl Default for TableScratch {
             caption_rects: Vec::new(),
             row_percent: Vec::new(),
             missing: Vec::new(),
+            cached: None,
         }
     }
 }
@@ -316,6 +318,7 @@ pub(super) fn layout(
         caption_rects,
         row_percent,
         missing,
+        cached: _,
     } = scratch;
 
     // The captions, top ones and bottom ones, each from their own edge of the table.
@@ -773,6 +776,16 @@ fn measure_columns(
     let (border, padding, sx, _) = table_edges(style, collapsed, input.basis);
     let bp = border[1] + border[3] + padding[1] + padding[3];
     let spacing = track_spacing(sx, input.cols);
+    if let Some(cached) = scratch.cached.take() {
+        let grid_min = cached.min_sum() + spacing;
+        let grid_max_probe = cached.max_sum() + spacing;
+        let fixed_layout =
+            style.table_layout == TableLayoutMode::Fixed && width_is_definite(style.width);
+        let min_b = (if fixed_layout { 0.0 } else { grid_min }) + bp;
+        let max_b = (grid_max_probe + bp).max(min_b);
+        scratch.columns = cached;
+        return (min_b, max_b);
+    }
     let TableScratch {
         columns,
         singles,
@@ -915,6 +928,16 @@ pub(super) fn intrinsic(
 ) -> (f32, f32) {
     let mut out = TableOut::default();
     measure_columns(input, sizes, scratch, &mut out)
+}
+
+pub(super) fn intrinsic_with_columns(
+    input: &TableInput<'_>,
+    sizes: &mut impl ItemSizes,
+    scratch: &mut TableScratch,
+) -> (f32, f32, Columns) {
+    let mut out = TableOut::default();
+    let sizes = measure_columns(input, sizes, scratch, &mut out);
+    (sizes.0, sizes.1, scratch.columns.clone())
 }
 
 /// The name of a refusal, for the leaf reasons of the sweep.

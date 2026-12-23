@@ -457,6 +457,8 @@ pub(in crate::sweep) struct Work<'a> {
     pub(in crate::sweep) cell_lines: FxHashMap<BoxId, CellLine>,
     intrinsic: FxHashMap<grid::IntrinsicKey, (f32, f32)>,
     widths: crate::sweep::intrinsic::Cache,
+    pub(in crate::sweep) table_columns: FxHashMap<BoxId, crate::fc::table::Columns>,
+    pub(in crate::sweep) containers: grid::Containers,
     depth: usize,
     pub(in crate::sweep) trial: bool,
     pub(in crate::sweep) incomplete: bool,

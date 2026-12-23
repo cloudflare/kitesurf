@@ -541,7 +541,8 @@ impl<'a, 'r> Sweep<'a, 'r> {
         space: &ConstraintSpace,
     ) -> IntrinsicSizes {
         let layout = self.islands.layout;
-        let mut containers = nested::grid::Containers::default();
+        let containers = &mut self.work.containers;
+        let table_columns = &mut self.work.table_columns;
         if let Ok(sizes) = super::intrinsic::widths_with(
             self.doc,
             self.styles,
@@ -549,7 +550,8 @@ impl<'a, 'r> Sweep<'a, 'r> {
             &mut self.intrinsic,
             Some(super::intrinsic::Host {
                 layout,
-                containers: &mut containers,
+                containers,
+                table_columns: Some(table_columns),
             }),
             node,
             space,

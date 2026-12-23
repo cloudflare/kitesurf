@@ -7,7 +7,7 @@
 //! kernel's rectangles. The records are written in one pass in document order by `emit`.
 
 use super::{Adapter, CellLine, Child, Given, ItemSize, Items, Nested};
-use crate::box_tree::BoxTree;
+use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::table::{cell_border, edges, padding_edges, spanned_size, table_edges, CellPlan, Run};
 use crate::geometry::{Direction, IntrinsicSizes, PhysicalEdges, PhysicalRect, WritingMode};
@@ -29,6 +29,7 @@ pub(in crate::sweep) trait TableHost {
         node: wave_dom::NodeId,
         space: &ConstraintSpace,
     ) -> Result<(f32, f32), ()>;
+    fn save_columns(&mut self, _id: BoxId, _columns: crate::fc::table::Columns) {}
 }
 
 impl<'a, 's, 'f, 'c, 'd> TableHost for crate::sweep::intrinsic::Walk<'a, 's, 'f, 'c, 'd> {
@@ -39,6 +40,10 @@ impl<'a, 's, 'f, 'c, 'd> TableHost for crate::sweep::intrinsic::Walk<'a, 's, 'f,
         space: &ConstraintSpace,
     ) -> Result<(f32, f32), ()> {
         self.cell_widths_at(node, space).map_err(|_| ())
+    }
+
+    fn save_columns(&mut self, id: BoxId, columns: crate::fc::table::Columns) {
+        self.save_columns(id, columns);
     }
 }
 
@@ -70,6 +75,10 @@ impl TableHost for SweepHost<'_, '_, '_> {
                 .insert(id, CellLine { first, start, len });
         }
         Ok((sizes.min_content, sizes.max_content))
+    }
+
+    fn save_columns(&mut self, id: BoxId, columns: crate::fc::table::Columns) {
+        self.sweep.work.table_columns.insert(id, columns);
     }
 }
 
@@ -126,15 +135,23 @@ pub(in crate::sweep) fn intrinsic_for(
     space: &ConstraintSpace,
     scratch: &mut TableScratch,
 ) -> Option<IntrinsicSizes> {
-    let parts = TableParts::new(boxes, Some(doc), id)?;
-    let style = boxes.style(parts.table)?;
-    if !parts.captions.is_empty()
-        || space.quirks_mode
+    let style = boxes.style(id)?;
+    if space.quirks_mode
         || style.direction != Direction::Ltr
         || style.writing_mode.is_vertical()
+        || crate::fc::block::style_uses_room(style)
         || (style.table_layout == TableLayoutMode::Fixed
             && crate::fc::table::width_is_definite(style.width))
+        || boxes.children(id).any(|child| {
+            boxes
+                .get(child)
+                .is_some_and(|n| n.kind == BoxKind::TableCaption)
+        })
     {
+        return None;
+    }
+    let parts = TableParts::new(boxes, Some(doc), id)?;
+    if !parts.captions.is_empty() {
         return None;
     }
     let room = |id: BoxId| {
@@ -145,8 +162,7 @@ pub(in crate::sweep) fn intrinsic_for(
     let percent = |value: LengthPctAuto| {
         value.has_percentage() || matches!(value, LengthPctAuto::CalcSize { .. })
     };
-    if room(parts.table)
-        || parts.items.iter().any(|&id| room(id))
+    if parts.items.iter().any(|&id| room(id))
         || parts.col_auto.iter().any(|&value| percent(value))
         || parts.col_fixed.iter().any(|&value| percent(value))
     {
@@ -162,13 +178,14 @@ pub(in crate::sweep) fn intrinsic_for(
             parent: space.clone(),
             failed: false,
         };
-        let result = crate::sweep::table::intrinsic(&input, &mut sizes, scratch);
+        let result = crate::sweep::table::intrinsic_with_columns(&input, &mut sizes, scratch);
         (result, sizes.failed)
     };
     if failed {
         return None;
     }
-    let (min_b, max_b) = result;
+    let (min_b, max_b, columns) = result;
+    host.save_columns(parts.table, columns);
     let (border, padding, _, _) = table_edges(style, parts.collapsed.as_ref(), ask.basis);
     let bp = border[1] + border[3] + padding[1] + padding[3];
     let own_border = edges(style.border);
@@ -424,6 +441,7 @@ impl Adapter for Scratch {
 
     fn layout(&mut self, items: &mut Items<'_, '_, '_>) -> Option<ItemSize> {
         let parts = self.parts.take()?;
+        self.kernel.cached = items.sweep.work.table_columns.remove(&parts.table);
         let style = items.style;
         let is_item = items.space.used_inline.is_some();
         let ask = ask(items.space, style, is_item);

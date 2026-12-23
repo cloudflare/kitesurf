@@ -601,15 +601,18 @@ impl Items<'_, '_, '_> {
         }
         if let (BoxKind::Block, Some(node)) = (child.node.kind, child.node.node_id) {
             let layout = sweep.islands.layout;
-            let mut containers = super::grid::Containers::default();
+            let widths = &mut sweep.work.widths;
+            let containers = &mut sweep.work.containers;
+            let table_columns = &mut sweep.work.table_columns;
             if let Ok(size) = intrinsic::widths_with(
                 sweep.doc,
                 sweep.styles,
                 sweep.finder,
-                &mut sweep.work.widths,
+                widths,
                 Some(intrinsic::Host {
                     layout,
-                    containers: &mut containers,
+                    containers,
+                    table_columns: Some(table_columns),
                 }),
                 node,
                 space,
