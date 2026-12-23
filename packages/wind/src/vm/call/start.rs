@@ -7,6 +7,7 @@
 
 use core::num::NonZeroU32;
 
+use crate::builtins::function::FLAG_BOUND;
 use crate::compiler::bytecode::Entry;
 use crate::heap::{FLAG_CTOR, ObjectKind};
 use crate::value::{ChunkId, ObjectId, Value};
@@ -115,7 +116,7 @@ pub(super) fn find(
 #[inline(always)]
 pub(super) fn find_plain(vm: &mut Vm, callee: ObjectId) -> Option<Target> {
     let (index, chunk, marks) = closure_parts(vm, callee)?;
-    if marks & FLAG_CTOR != 0 {
+    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return None;
     }
     find(vm, callee, index, chunk, Entry::CALLS)

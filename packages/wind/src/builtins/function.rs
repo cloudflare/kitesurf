@@ -39,6 +39,9 @@ const BOUND_CHUNK_FLAG: u16 = 1 << 15;
 /// The target, the receiver and the helper. The bound arguments follow, each in
 /// a cell of its own, so that a call can copy them into its registers.
 pub(crate) const BOUND_CELLS: usize = 3;
+// Header flag on `ObjectKind::Closure` marking bound functions so calls skip chunk entry
+// checks. Bit 11 is free on closures and only used as a view flag on typed arrays.
+pub(crate) const FLAG_BOUND: u16 = 1 << 11;
 
 fn source_slot_atom(vm: &mut Vm) -> Atom {
     let raw = vm.atoms.intern(SOURCE_SLOT);
@@ -356,12 +359,12 @@ fn install_bound_template(vm: &mut Vm) -> R<Value> {
     let template = with_roots(vm, |vm| {
         vm.root_temp(helper);
         let mut header = ObjHeader::new(ObjectKind::Closure);
-        header.flags |= CLOSURE_META_FLAG;
+        header.flags |= CLOSURE_META_FLAG | FLAG_BOUND;
         let object = vm.rooted_alloc_object(SlabClass::Class1, header);
         let upvalues = [Value::UNDEFINED, Value::UNDEFINED, helper]
             .map(|value| closed_cell(vm, value))
             .to_vec();
-        set_bound_data(vm, object, chunk, upvalues);
+        set_bound_data(vm, object, chunk, (None, None), upvalues);
         Ok(Value::from_object(object))
     })?;
     vm.native_objects.push(template);
@@ -372,12 +375,18 @@ fn closed_cell(vm: &mut Vm, value: Value) -> UpvalId {
     vm.heap.alloc_upvalue(UpvalueCell { value, open: false })
 }
 
-fn set_bound_data(vm: &mut Vm, object: ObjectId, chunk: ChunkId, upvalues: Vec<UpvalId>) {
+fn set_bound_data(
+    vm: &mut Vm,
+    object: ObjectId,
+    chunk: ChunkId,
+    (env, home): (Option<ObjectId>, Option<ObjectId>),
+    upvalues: Vec<UpvalId>,
+) {
     let index = vm.heap.alloc_closure(ClosureData {
         chunk: Some(chunk),
-        env: None,
+        env,
         upvalues,
-        home: None,
+        home,
     });
     vm.heap
         .set_payload(object, closure_payload(index, Some(chunk)));
@@ -403,7 +412,7 @@ fn alloc_bound_closure(
     })?;
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = proto;
-    header.flags |= FLAG_CALLABLE;
+    header.flags |= FLAG_CALLABLE | FLAG_BOUND;
     let object = match meta {
         None => vm.rooted_alloc_object(SlabClass::Class1, header),
         Some([length, name]) => {
@@ -420,7 +429,13 @@ fn alloc_bound_closure(
     for &value in args {
         upvalues.push(closed_cell(vm, value));
     }
-    set_bound_data(vm, object, chunk, upvalues);
+    set_bound_data(
+        vm,
+        object,
+        chunk,
+        (target.as_object(), this.as_object()),
+        upvalues,
+    );
     Ok(Value::from_object(object))
 }
 

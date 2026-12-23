@@ -427,22 +427,31 @@ fn call_other(
     let called = Value::from_object(callee);
     let (mut callee, mut site) = (callee, site);
     // `apply` can be given itself and its own arguments, so this stops early and leaves the rest to
-    // the native functions. Most functions need a frame at most, so that comes before all else.
+    // the native functions. Forwarding runs first because plain closures tried the fast path.
     for _ in 0..8 {
-        match Native::find(vm, callee) {
-            Some(native) if !native.forwards() => return Other::BuiltIn(native, site),
-            None if enter::push_call(vm, MAX_CALL_DEPTH, callee, site).is_some() => {
-                return Other::Done(CallOutcome::Pushed);
-            }
-            _ => {}
-        }
-        let Some(next) = forward::forwarded(vm, callee, site) else {
+        let Some((target, next_site)) = forward::forwarded(vm, callee, site) else {
             break;
         };
-        (callee, site) = next;
+        site = next_site;
+        match target {
+            forward::Target::Closure { id, index, chunk } => {
+                if enter::push_known(vm, MAX_CALL_DEPTH, id, index, chunk, site).is_some() {
+                    return Other::Done(CallOutcome::Pushed);
+                }
+                return Other::Done(push_js_frame(vm, host, id, site, false));
+            }
+            forward::Target::Native(native) if !native.forwards() => {
+                return Other::BuiltIn(native, site);
+            }
+            forward::Target::Native(native) => callee = native.callee(),
+            forward::Target::Other(id) => callee = id,
+        }
     }
     if let Some(native) = Native::find(vm, callee) {
         return Other::BuiltIn(native, site);
+    }
+    if enter::push_call(vm, MAX_CALL_DEPTH, callee, site).is_some() {
+        return Other::Done(CallOutcome::Pushed);
     }
     let header = vm.heap.header(callee);
     if header.kind == ObjectKind::Closure {
