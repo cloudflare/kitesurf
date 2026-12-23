@@ -109,7 +109,7 @@ impl RoundBackup {
     }
 }
 
-fn snap(value: f32, step: f32) -> f32 {
+pub(crate) fn snap(value: f32, step: f32) -> f32 {
     if !value.is_finite() {
         return value;
     }

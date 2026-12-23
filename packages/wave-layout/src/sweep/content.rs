@@ -1,0 +1,317 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! What is in a block besides blocks that the sweep lays out: lines, floats, and islands.
+
+use style::selector_parser::PseudoElement;
+use wave_dom::{NodeId, NodeKind};
+use wave_text::bidi_segment::WhiteSpaceMode;
+
+use super::flow::{
+    resolve, Ending, Strut, FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED, FRAME_SOLID,
+    FRAME_TOP_OPEN,
+};
+use super::island::{Island, Reason};
+use super::record::{BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_ISLAND};
+use super::styles::{Role, Styles, STYLE_CLEARS};
+use super::walk::{Sweep, Top};
+use crate::style_extract::DisplayMode;
+
+/// Lines between two blocks, or all that a block holds.
+struct Run {
+    first: Option<NodeId>,
+    /// The first sibling behind the lines.
+    next: Option<NodeId>,
+    has_content: bool,
+    /// Whether floats and out-of-flow boxes stay in the line, as they do behind text.
+    joins: bool,
+    /// The first of those that would not, which only matters beside blocks.
+    split: Option<NodeId>,
+    /// A block in an inline element splits the lines.
+    has_block: bool,
+    has_float: bool,
+}
+
+fn is_blank(text: &str, white_space: WhiteSpaceMode) -> bool {
+    let keeps_newlines = white_space.preserves_newlines();
+    let mut bytes = text.bytes();
+    white_space.collapses_spaces()
+        && bytes.all(|byte| match byte {
+            b' ' | b'\t' | 0x0C => true,
+            b'\n' | b'\r' => !keeps_newlines,
+            _ => false,
+        })
+}
+
+fn looks_inside(styles: &Styles<'_>, style: Option<u32>) -> bool {
+    style.is_some_and(|style| styles.get(style).style.display == DisplayMode::Inline)
+}
+
+impl Sweep<'_, '_> {
+    /// The lines from `first` on, and `is_generated` if text of the block itself comes before it.
+    pub(super) fn lines(&mut self, index: usize, first: Option<NodeId>, is_generated: bool) {
+        let container = self.state.frames[index].node;
+        let run = self.scan(index, first, is_generated);
+        self.state.frames[index].next = run.next;
+        if run.has_block {
+            self.cut(index);
+            return;
+        }
+        if !run.has_content {
+            return;
+        }
+        let is_all = run.next.is_none() && !self.state.frames[index].has(FRAME_HAS_BLOCKS);
+        let old = if is_all {
+            self.islands.block(container, Reason::Lines)
+        } else {
+            self.islands.run(container, run.first)
+        };
+        let used = &self.state.frames[index].used;
+        let edges = if is_all { used.edges_y } else { 0.0 };
+        let height = old.rect.height - edges;
+        if is_all {
+            self.state.frames[index].old_height = Some(old.rect.height);
+        }
+        if run.has_float {
+            self.note_float(index, f32::INFINITY);
+        }
+        if height <= 0.0 {
+            return;
+        }
+        let placed = self.place_lines(index);
+        let frame = &mut self.state.frames[index];
+        let y = frame.used.edge_top + placed;
+        let origin = if is_all { 0.0 } else { y };
+        frame.cursor = placed + height;
+        frame.note_baselines(origin + old.first_baseline, origin + old.last_baseline);
+        frame.note_reach(y, y + height);
+        self.records.paragraphs.push(ParagraphRecord {
+            block: frame.record,
+            first: run.first.unwrap_or(container),
+            lines: 0,
+            y,
+            height,
+            first_baseline: old.first_baseline,
+            last_baseline: old.last_baseline,
+            widths: [frame.used.width; 2],
+        });
+    }
+
+    /// Lines close the top of their block. Returns where they start in the content box.
+    fn place_lines(&mut self, index: usize) -> f32 {
+        let line = Some(self.state.frames[index].style);
+        let placed = self.place_top(
+            index,
+            Top {
+                node: None,
+                margin: 0.0,
+                is_bfc: false,
+                clears: false,
+                line,
+                old: None,
+            },
+        );
+        let frame = &mut self.state.frames[index];
+        frame.pending = Strut::default();
+        frame.flags |= FRAME_SOLID;
+        placed
+    }
+
+    /// Find the end of the lines that start at `first`.
+    fn scan(&mut self, index: usize, first: Option<NodeId>, is_generated: bool) -> Run {
+        let frame = &self.state.frames[index];
+        let container = frame.node;
+        let white_space = self.styles.get(frame.style).style.white_space;
+        let mut run = Run {
+            first: None,
+            next: first,
+            has_content: is_generated,
+            joins: false,
+            split: None,
+            has_block: false,
+            has_float: false,
+        };
+        let mut is_found = is_generated;
+        while let Some(node) = run.next {
+            let Some(links) = self.doc.links(node) else {
+                break;
+            };
+            let mut inside = None;
+            if links.kind == NodeKind::Text {
+                let text = self.doc.text(node).unwrap_or_default();
+                let has_text = !text.is_empty() && !is_blank(text, white_space);
+                run.has_content |= has_text;
+                run.joins |= has_text;
+                if !is_found && !text.is_empty() {
+                    (run.first, is_found) = (Some(node), true);
+                }
+            } else if let Some(el) = self.doc.element(node) {
+                let style = self.styles.of(el);
+                let role = style.map_or(Role::None, |style| self.styles.get(style).role);
+                match role {
+                    Role::None => {}
+                    Role::Contents => inside = links.first_child,
+                    Role::Inline => {
+                        run.has_content = true;
+                        if !is_found {
+                            (run.first, is_found) = (Some(node), true);
+                        }
+                        self.scan_inline(node, style, &mut run);
+                    }
+                    Role::OutOfFlow if run.joins => {}
+                    Role::OutOfFlow if run.has_content => {
+                        run.split = run.split.or(Some(node));
+                    }
+                    Role::Float if run.joins => run.has_float = true,
+                    _ => break,
+                }
+            }
+            run.next = inside.or_else(|| self.after(container, node));
+        }
+        // Behind generated text or an empty element, the old engine ends the line in front of an
+        // out-of-flow box. That shows only if there are blocks, which put lines into boxes.
+        let has_blocks = run.next.is_some() || self.state.frames[index].has(FRAME_HAS_BLOCKS);
+        if let Some(split) = run.split.filter(|_| has_blocks) {
+            run.next = Some(split);
+        }
+        if run.next.is_none() {
+            let after = self.styles.pseudo(container, PseudoElement::After);
+            run.has_content |= after == Some(Role::Inline);
+        }
+        run
+    }
+
+    /// Look for blocks and floats in an inline element.
+    fn scan_inline(&mut self, root: NodeId, style: Option<u32>, run: &mut Run) {
+        if !looks_inside(self.styles, style) {
+            run.joins = true;
+            return;
+        }
+        let white_space = style.map(|style| self.styles.get(style).style.white_space);
+        let mut next = self.first_child(root);
+        while let Some(node) = next {
+            let mut goes_inside = false;
+            if let Some(el) = self.doc.element(node) {
+                let style = self.styles.of(el);
+                match style.map_or(Role::None, |style| self.styles.get(style).role) {
+                    Role::Contents => goes_inside = true,
+                    Role::Inline => {
+                        goes_inside = looks_inside(self.styles, style);
+                        run.joins |= !goes_inside;
+                    }
+                    Role::Float => run.has_float = true,
+                    Role::Block | Role::Island => run.has_block = true,
+                    Role::None | Role::OutOfFlow => {}
+                }
+            } else if let Some(text) = self.doc.text(node).filter(|_| !run.joins) {
+                run.joins = !is_blank(text, white_space.unwrap_or_default());
+            }
+            let inside = goes_inside.then(|| self.first_child(node)).flatten();
+            next = inside.or_else(|| self.after(root, node));
+        }
+    }
+
+    /// Leave the rest of a block to the old engine.
+    pub(super) fn cut(&mut self, index: usize) {
+        let node = self.state.frames[index].node;
+        let old = self.islands.block(node, Reason::Cut);
+        let frame = &mut self.state.frames[index];
+        frame.next = None;
+        frame.old_height = Some(old.rect.height);
+        frame.flags |= FRAME_SOLID;
+        frame.flags &= !(FRAME_TOP_OPEN | FRAME_MARKER);
+        frame.pending = Strut::of(old.margin_bottom);
+        frame.used.margin_bottom = old.margin_bottom;
+        frame.note_baselines(old.first_baseline, old.last_baseline);
+        if !frame.has(FRAME_PLACED) {
+            frame.collapsed_top = Strut::of(old.margin_top);
+        }
+        let record = frame.record;
+        if let Some(record) = self.records.blocks.get_mut(record) {
+            record.flags |= RECORD_CUT;
+        }
+        self.settle(index, None);
+    }
+
+    fn note_float(&mut self, index: usize, bottom: f32) {
+        let context = self.state.frames[index].context as usize;
+        let context = &mut self.state.frames[context];
+        context.floats_end = context.floats_end.max(bottom);
+    }
+
+    pub(super) fn float(&mut self, index: usize, node: NodeId) {
+        let old = self.islands.block(node, Reason::Float);
+        let frame = &self.state.frames[index];
+        let bottom = old.rect.y + old.rect.height + old.margin_bottom - frame.used.edge_top;
+        let bottom = frame.bfc_top + bottom;
+        self.note_float(index, bottom);
+        self.push_island(index, node, &old);
+    }
+
+    fn push_island(&mut self, index: usize, node: NodeId, old: &Island) -> u32 {
+        let end = self.records.blocks.len() + 1;
+        self.records.blocks.push(BlockRecord {
+            node,
+            parent: self.state.frames[index].record,
+            end,
+            flags: RECORD_ISLAND,
+            x: old.rect.x,
+            y: old.rect.y,
+            width: old.rect.width,
+            height: old.rect.height,
+            first_baseline: old.first_baseline,
+            last_baseline: old.last_baseline,
+            margin_top: old.margin_top,
+            margin_bottom: old.margin_bottom,
+            reach_top: 0.0,
+            reach_bottom: old.rect.height,
+            key: [0; 2],
+        })
+    }
+
+    /// A block in flow that the old engine lays out. Its place still comes from the sweep.
+    pub(super) fn island(&mut self, index: usize, node: NodeId, style: u32) {
+        let old = self.islands.block(node, Reason::Block);
+        let record = self.push_island(index, node, &old);
+        let entry = self.styles.get(style);
+        let is_flow = matches!(
+            entry.style.display,
+            DisplayMode::Block | DisplayMode::ListItem
+        );
+        let is_bfc = !is_flow || self.is_bfc(node, entry.flags);
+        let clears = entry.flags & STYLE_CLEARS != 0;
+        let parent = &self.state.frames[index];
+        let edge_top = parent.used.edge_top;
+        let shift = resolve(&entry.style, parent.used.width, parent.used.height)
+            .shift
+            .1;
+        let is_floated = (is_bfc || clears) && self.has_floats();
+        let ending = Ending {
+            height: old.rect.height,
+            margin_bottom: old.margin_bottom,
+            through: old.through,
+        };
+        if ending.through.is_some() {
+            self.collapse(index, ending);
+            return;
+        }
+        let top = Top {
+            node: Some(node),
+            margin: old.margin_top,
+            is_bfc,
+            clears,
+            line: None,
+            old: is_floated.then_some(old.rect.y - shift - edge_top),
+        };
+        let placed = self.place_top(index, top);
+        let y = (edge_top + placed) + shift;
+        if let Some(record) = self.records.blocks.get_mut(record) {
+            record.y = y;
+        }
+        let frame = &mut self.state.frames[index];
+        frame.note_baselines(y + old.first_baseline, y + old.last_baseline);
+        frame.note_reach(y, y + old.rect.height);
+        self.advance(index, placed, ending);
+    }
+}

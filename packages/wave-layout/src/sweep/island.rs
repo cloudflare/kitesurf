@@ -1,0 +1,169 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Sizes and effects of what the sweep does not lay out itself, from the finished layout of the
+//! same page. They are looked up once and then played back, so a timed sweep does no lookups.
+
+use rustc_hash::FxHashMap;
+use wave_dom::NodeId;
+
+use super::flow::Strut;
+use crate::box_tree::{BoxKind, BoxTree};
+use crate::fragment::FragmentTree;
+use crate::geometry::PhysicalRect;
+use crate::round_grid::RoundBackup;
+use crate::FragmentId;
+
+/// Why something is an island.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Reason {
+    /// Lines, whose height the sweep does not find out yet.
+    Lines,
+    /// A table, flex box, grid, replaced element and the like.
+    Block,
+    Float,
+    /// The place of a block that clears or avoids a float.
+    BesideFloat,
+    /// The marker of a list item may move the first line.
+    Marker,
+    /// A block that ends with an inline element around blocks, or with generated blocks.
+    Cut,
+}
+
+pub(super) const REASONS: [(Reason, &str); 6] = [
+    (Reason::Lines, "lines"),
+    (Reason::Block, "blocks"),
+    (Reason::Float, "floats"),
+    (Reason::BesideFloat, "besideFloat"),
+    (Reason::Marker, "marker"),
+    (Reason::Cut, "cut"),
+];
+
+/// A box as the old engine laid it out, not rounded and relative to its parent.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Island {
+    pub(super) rect: PhysicalRect,
+    pub(super) margin_top: f32,
+    pub(super) margin_bottom: f32,
+    /// The margins that collapsed through the box: all of them, and without its own end margin.
+    pub(super) through: Option<(Strut, Strut)>,
+    pub(super) first_baseline: f32,
+    pub(super) last_baseline: f32,
+}
+
+/// The layout of the old engine, read only.
+#[derive(Clone, Copy)]
+pub(super) struct OldLayout<'a> {
+    pub(super) boxes: &'a BoxTree,
+    pub(super) fragments: &'a FragmentTree,
+    pub(super) backup: &'a RoundBackup,
+}
+
+impl OldLayout<'_> {
+    pub(super) fn fragment_of(&self, node: NodeId) -> Option<FragmentId> {
+        self.fragments.fragments_for_node(node).first().copied()
+    }
+
+    pub(super) fn exact_rect(&self, id: FragmentId) -> Option<PhysicalRect> {
+        let own = self.fragments.get(id)?.border_rect;
+        Some(self.backup.unrounded_rect(id).unwrap_or(own))
+    }
+
+    fn island(&self, id: FragmentId) -> Option<Island> {
+        let fragment = self.fragments.get(id)?;
+        let margin = fragment.margin(self.fragments);
+        let all = self.fragments.collapsed_margin(id);
+        let before_end = self.fragments.collapsed_margin_before_end(id);
+        Some(Island {
+            rect: self.exact_rect(id)?,
+            margin_top: margin.top,
+            margin_bottom: margin.bottom,
+            through: (!all.is_empty()).then(|| (Strut::from(all), Strut::from(before_end))),
+            first_baseline: fragment.first_baseline().unwrap_or(f32::NAN),
+            last_baseline: fragment.last_baseline().unwrap_or(f32::NAN),
+        })
+    }
+}
+
+/// Where islands come from. The list is in the order in which the sweep asks for them.
+pub(super) struct Islands<'a> {
+    old: Option<OldLayout<'a>>,
+    /// The first child of each block that was not yet looked at for anonymous blocks.
+    next_run: FxHashMap<NodeId, Option<FragmentId>>,
+    list: Vec<Island>,
+    pub(super) used: usize,
+    pub(super) counts: [u32; REASONS.len()],
+    /// Questions that the old layout had no answer to, which make the comparison worthless.
+    pub(super) missing: u32,
+}
+
+impl<'a> Islands<'a> {
+    pub(super) fn record(old: OldLayout<'a>) -> Self {
+        Self {
+            old: Some(old),
+            next_run: FxHashMap::default(),
+            list: Vec::new(),
+            used: 0,
+            counts: [0; REASONS.len()],
+            missing: 0,
+        }
+    }
+
+    pub(super) fn replay(list: Vec<Island>, used: usize) -> Self {
+        Self {
+            old: None,
+            next_run: FxHashMap::default(),
+            list,
+            used,
+            counts: [0; REASONS.len()],
+            missing: 0,
+        }
+    }
+
+    pub(super) fn into_list(self) -> Vec<Island> {
+        self.list
+    }
+
+    pub(super) fn block(&mut self, node: NodeId, why: Reason) -> Island {
+        self.next(why, |islands| {
+            let old = islands.old?;
+            old.island(old.fragment_of(node)?)
+        })
+    }
+
+    /// The anonymous block in `container` whose first child is `first`, or generated without one.
+    pub(super) fn run(&mut self, container: NodeId, first: Option<NodeId>) -> Island {
+        self.next(Reason::Lines, |islands| {
+            let old = islands.old?;
+            let next = islands.next_run.entry(container).or_insert_with(|| {
+                let parent = old.fragments.get(old.fragment_of(container)?)?;
+                parent.first_child
+            });
+            loop {
+                let id = (*next)?;
+                let fragment = old.fragments.get(id)?;
+                *next = fragment.next_sibling;
+                let node = old.boxes.get(fragment.box_id)?;
+                let start = node.first_child.and_then(|child| old.boxes.get(child));
+                if node.kind == BoxKind::AnonymousBlock
+                    && start.is_some_and(|start| start.node_id == first)
+                {
+                    return old.island(id);
+                }
+            }
+        })
+    }
+
+    fn next(&mut self, why: Reason, find: impl FnOnce(&mut Self) -> Option<Island>) -> Island {
+        self.counts[why as usize] += 1;
+        if self.old.is_some() {
+            let found = find(self);
+            self.missing += u32::from(found.is_none());
+            self.list.push(found.unwrap_or_default());
+        }
+        let island = self.list.get(self.used).copied().unwrap_or_default();
+        self.used += 1;
+        island
+    }
+}

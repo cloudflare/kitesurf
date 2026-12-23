@@ -31,6 +31,7 @@ pub mod round_grid;
 #[cfg(test)]
 mod sibling_visits;
 pub mod style_extract;
+pub mod sweep;
 
 use std::cell::OnceCell;
 use std::collections::HashMap;

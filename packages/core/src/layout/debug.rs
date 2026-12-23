@@ -13,10 +13,26 @@ use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
 use wave_layout::geometry::PhysicalRect;
 use wave_layout::query;
 use wave_layout::style_extract::{BoxStyle, OverflowMode, PositionKind};
-use wave_layout::BoxId;
+use wave_layout::sweep::SweepProbe;
+use wave_layout::{BoxId, LayoutEngine};
 
 use crate::layout::geometry::{bounding_rect_for_node, bounding_rect_for_node_with_scroll};
 use crate::DomHandle;
+
+/// A sweep over one page, for the bench.
+#[wasm_bindgen]
+pub struct SweepHandle(SweepProbe);
+
+#[wasm_bindgen]
+impl SweepHandle {
+    pub fn report(&self) -> String {
+        self.0.report().to_owned()
+    }
+
+    pub fn result(&self) -> String {
+        self.0.result()
+    }
+}
 
 fn debug_write_pseudo_child(
     handle: &DomHandle,
@@ -380,6 +396,29 @@ impl DomHandle {
             );
         }
         out
+    }
+
+    /// Lay out the page once more in a new engine, with the styles it has. Only for timing.
+    #[wasm_bindgen(js_name = "debugLayoutAgain")]
+    pub fn debug_layout_again(&self) -> usize {
+        let mut doc = self.doc.borrow_mut();
+        let doc = &mut *doc;
+        let mut engine = LayoutEngine::new();
+        engine.layout_document(&doc.dom, &mut doc.text).len()
+    }
+
+    /// Compare the sweep of `wave_layout::sweep` with the layout of the page.
+    #[wasm_bindgen(js_name = "debugSweep")]
+    pub fn debug_sweep(&self) -> SweepHandle {
+        self.ensure_layout();
+        let doc = self.doc.borrow();
+        SweepHandle(SweepProbe::new(&doc.layout, &doc.dom))
+    }
+
+    /// Repeat the sweep, `step` pixels at a time and with at most `stops` stops.
+    #[wasm_bindgen(js_name = "debugSweepRun")]
+    pub fn debug_sweep_run(&self, sweep: &mut SweepHandle, step: f32, stops: u32) {
+        sweep.0.run(&self.doc.borrow().dom, step, stops);
     }
 
     #[wasm_bindgen(js_name = "debugDumpInlineLayouts")]

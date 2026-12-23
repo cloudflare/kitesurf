@@ -1,0 +1,533 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! The walk itself. A block gets its place as soon as its top margin is final, which is at its
+//! first line or edge, and its height when its last child is done.
+
+use style::selector_parser::PseudoElement;
+use wave_dom::{Document, NodeId};
+
+use super::flow::{
+    resolve, Ending, Frame, Strut, FRAME_AUTO_HEIGHT, FRAME_BFC, FRAME_HAS_BLOCKS, FRAME_MARKER,
+    FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
+};
+use super::island::{Islands, Reason};
+use super::record::{
+    BlockRecord, Chunks, ParagraphRecord, NO_BASELINE, NO_RECORD, RECORD_FLOATED, RECORD_THROUGH,
+};
+use super::styles::{
+    share_strut, Role, Styles, STYLE_BFC, STYLE_CLEARS, STYLE_MARKER, STYLE_PLACES_ITEMS,
+    STYLE_SCROLLS,
+};
+
+/// Everything that a later sweep needs to go on. Its size follows the depth of the page.
+#[derive(Debug, Default)]
+pub(super) struct State {
+    pub(super) frames: Vec<Frame>,
+    pub(super) islands_used: usize,
+    pub(super) is_started: bool,
+}
+
+impl State {
+    pub(super) fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.frames.len() * std::mem::size_of::<Frame>()
+    }
+}
+
+/// What the sweep found out so far.
+#[derive(Debug, Default)]
+pub(super) struct Records {
+    pub(super) blocks: Chunks<BlockRecord>,
+    pub(super) paragraphs: Chunks<ParagraphRecord>,
+}
+
+/// The top edge of a child that is about to get its place.
+#[derive(Clone, Copy)]
+pub(super) struct Top {
+    pub(super) node: Option<NodeId>,
+    pub(super) margin: f32,
+    pub(super) is_bfc: bool,
+    pub(super) clears: bool,
+    /// The style of the block whose line comes first in the child.
+    pub(super) line: Option<u32>,
+    /// The place in the parent that the old engine found, when a float has a say in it.
+    pub(super) old: Option<f32>,
+}
+
+pub(super) struct Sweep<'a, 'r> {
+    pub(super) doc: &'a Document,
+    pub(super) styles: &'r mut Styles<'a>,
+    pub(super) islands: &'r mut Islands<'a>,
+    pub(super) records: &'r mut Records,
+    pub(super) state: &'r mut State,
+}
+
+impl<'a, 'r> Sweep<'a, 'r> {
+    pub(super) fn new(
+        doc: &'a Document,
+        styles: &'r mut Styles<'a>,
+        islands: &'r mut Islands<'a>,
+        records: &'r mut Records,
+        state: &'r mut State,
+    ) -> Self {
+        islands.used = state.islands_used;
+        // The state must not depend on what the last sweep looked up.
+        for frame in &mut state.frames {
+            let style = doc.element(frame.node).and_then(|el| styles.of(el));
+            frame.style = style.unwrap_or(frame.style);
+        }
+        Self {
+            doc,
+            styles,
+            islands,
+            records,
+            state,
+        }
+    }
+
+    /// Lay out blocks until one starts below `bottom`. Returns whether the page is done.
+    pub(super) fn run(&mut self, bottom: f32) -> bool {
+        if !self.state.is_started {
+            self.state.is_started = true;
+            self.open_root();
+        }
+        while let Some(frame) = self.state.frames.last_mut() {
+            let Some(node) = frame.next else {
+                self.close();
+                continue;
+            };
+            if frame.page_top + frame.used.edge_top + frame.cursor > bottom {
+                break;
+            }
+            self.visit(node);
+        }
+        self.state.islands_used = self.islands.used;
+        self.state.frames.is_empty()
+    }
+
+    fn open_root(&mut self) {
+        let doc = self.doc;
+        let mut child = doc.links(doc.root()).and_then(|links| links.first_child);
+        while let Some(node) = child {
+            if let Some(el) = doc.element(node) {
+                if let Some(style) = self.styles.of(el) {
+                    self.open(node, style, true);
+                }
+                return;
+            }
+            child = doc.links(node).and_then(|links| links.next_sibling);
+        }
+    }
+
+    /// The node after `node` and all that is in it, inside of `container`.
+    pub(super) fn after(&self, container: NodeId, node: NodeId) -> Option<NodeId> {
+        let mut links = self.doc.links(node)?;
+        loop {
+            if links.next_sibling.is_some() {
+                return links.next_sibling;
+            }
+            // Children of an element without a box are on one level with its siblings.
+            let parent = links.parent.filter(|&parent| parent != container)?;
+            links = self.doc.links(parent)?;
+        }
+    }
+
+    pub(super) fn first_child(&self, node: NodeId) -> Option<NodeId> {
+        self.doc.links(node)?.first_child
+    }
+
+    fn visit(&mut self, node: NodeId) {
+        let top = self.state.frames.len() - 1;
+        let container = self.state.frames[top].node;
+        let Some(el) = self.doc.element(node) else {
+            self.lines(top, Some(node), false);
+            return;
+        };
+        let style = self.styles.of(el);
+        let role = style.map_or(Role::None, |style| self.styles.get(style).role);
+        if role == Role::Inline {
+            self.lines(top, Some(node), false);
+            return;
+        }
+        let has_pseudos = role == Role::Contents && self.has_pseudos(node);
+        self.state.frames[top].next = match role {
+            Role::Contents => self
+                .first_child(node)
+                .or_else(|| self.after(container, node)),
+            _ => self.after(container, node),
+        };
+        match (role, style) {
+            _ if has_pseudos => self.cut(top),
+            (Role::Block, Some(style)) => {
+                let parent = self.styles.get(self.state.frames[top].style);
+                self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
+                if parent.flags & STYLE_PLACES_ITEMS != 0 {
+                    self.island(top, node, style);
+                } else {
+                    self.open(node, style, false);
+                }
+            }
+            (Role::Island, Some(style)) => {
+                self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
+                self.island(top, node, style);
+            }
+            (Role::Float, _) => {
+                self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
+                self.float(top, node);
+            }
+            _ => {}
+        }
+    }
+
+    fn has_pseudos(&self, node: NodeId) -> bool {
+        self.styles.pseudo(node, PseudoElement::Before).is_some()
+            || self.styles.pseudo(node, PseudoElement::After).is_some()
+    }
+
+    pub(super) fn is_bfc(&self, node: NodeId, flags: u8) -> bool {
+        if flags & STYLE_BFC != 0 {
+            return true;
+        }
+        flags & STYLE_SCROLLS != 0 && !self.gives_overflow_away(node)
+    }
+
+    /// The overflow of the body belongs to the viewport unless the root has its own.
+    fn gives_overflow_away(&self, node: NodeId) -> bool {
+        let is_body = self.state.frames.len() == 1
+            && self
+                .doc
+                .element(node)
+                .is_some_and(|el| &*el.local_name == "body");
+        let root = self.state.frames.first();
+        is_body && root.is_some_and(|root| self.styles.get(root.style).flags & STYLE_SCROLLS == 0)
+    }
+
+    fn open(&mut self, node: NodeId, style_id: u32, is_root: bool) {
+        let entry = self.styles.get(style_id);
+        let viewport = self.doc.viewport();
+        let parent = self.state.frames.last();
+        let (basis, height_basis) = parent
+            .map_or((viewport.width, Some(viewport.height)), |parent| {
+                (parent.used.width, parent.used.height)
+            });
+        let used = resolve(&entry.style, basis.max(0.0), height_basis);
+        let is_bfc = is_root || self.is_bfc(node, entry.flags);
+        let mut flags = 0;
+        if is_bfc {
+            flags |= FRAME_BFC;
+        } else if !used.has_top_edge {
+            flags |= FRAME_TOP_OPEN;
+        }
+        if entry.flags & STYLE_MARKER != 0 {
+            flags |= FRAME_MARKER;
+        }
+        if entry.style.height.is_auto() {
+            flags |= FRAME_AUTO_HEIGHT;
+        }
+        let depth = self.state.frames.len() as u32;
+        let (mut bfc_top, mut open, mut context) = (0.0, Strut::default(), depth);
+        if let Some(parent) = parent.filter(|_| !is_bfc) {
+            let margins = parent
+                .open
+                .with(parent.pending)
+                .with(Strut::of(used.margin_top));
+            let top = parent.cursor + margins.sum() - parent.open.sum();
+            bfc_top = parent.bfc_top + top + used.top_parts.0 + used.top_parts.1;
+            context = parent.context;
+            if flags & FRAME_TOP_OPEN != 0 {
+                open = margins;
+            }
+        }
+        let left = parent.map_or(0.0, |parent| parent.used.edge_left);
+        let hash = entry.hash ^ u64::from(basis.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let clears = entry.flags & STYLE_CLEARS != 0;
+        let is_beside_float = (is_bfc || clears) && self.has_floats();
+        let record = self.records.blocks.push(BlockRecord {
+            node,
+            parent: parent.map_or(NO_RECORD, |parent| parent.record),
+            end: 0,
+            flags: 0,
+            x: left + used.margin_left + used.shift.0,
+            y: 0.0,
+            width: used.width + used.edges_x,
+            height: 0.0,
+            first_baseline: NO_BASELINE,
+            last_baseline: NO_BASELINE,
+            margin_top: used.margin_top,
+            margin_bottom: used.margin_bottom,
+            reach_top: 0.0,
+            reach_bottom: 0.0,
+            key: [hash as u32, (hash >> 32) as u32],
+        });
+        let page_top = parent.map_or(0.0, |parent| {
+            parent.page_top + parent.used.edge_top + parent.cursor
+        });
+        self.state.frames.push(Frame {
+            node,
+            next: self.first_child(node),
+            record,
+            style: style_id,
+            used,
+            cursor: 0.0,
+            pending: Strut::default(),
+            collapsed_top: Strut::of(used.margin_top),
+            open,
+            bfc_top,
+            floats_end: f32::NEG_INFINITY,
+            context,
+            placed_top: 0.0,
+            page_top,
+            first_baseline: NO_BASELINE,
+            last_baseline: NO_BASELINE,
+            reach: (0.0, 0.0),
+            old_height: None,
+            flags,
+        });
+        let index = depth as usize;
+        if is_beside_float {
+            self.take_place(index);
+        }
+        if flags & FRAME_TOP_OPEN == 0 {
+            self.settle(index, None);
+        }
+        self.start_generated(index);
+    }
+
+    /// Lines that start with generated text have no first node.
+    fn start_generated(&mut self, index: usize) {
+        let node = self.state.frames[index].node;
+        match self.styles.pseudo(node, PseudoElement::Before) {
+            None | Some(Role::None | Role::OutOfFlow) => {}
+            Some(Role::Inline) => {
+                let next = self.state.frames[index].next;
+                self.lines(index, next, true);
+            }
+            Some(_) => self.cut(index),
+        }
+    }
+
+    pub(super) fn has_floats(&self) -> bool {
+        let context = self.state.frames.last().map(|frame| frame.context);
+        context.is_some_and(|context| {
+            self.state.frames[context as usize].floats_end > f32::NEG_INFINITY
+        })
+    }
+
+    /// Use the place that the old engine found for a block next to floats.
+    fn take_place(&mut self, index: usize) {
+        let node = self.state.frames[index].node;
+        let old = self.islands.block(node, Reason::BesideFloat);
+        let frame = &self.state.frames[index];
+        let record = frame.record;
+        let shift = frame.used.shift.1;
+        let parent = index
+            .checked_sub(1)
+            .map(|parent| &self.state.frames[parent]);
+        let origin = parent.map_or(0.0, |parent| parent.used.edge_top);
+        self.state.frames[index].placed_top = old.rect.y - shift - origin;
+        if let Some(record) = self.records.blocks.get_mut(record) {
+            record.flags |= RECORD_FLOATED;
+            record.x = old.rect.x;
+            record.width = old.rect.width;
+        }
+        let frame = &mut self.state.frames[index];
+        frame.used.width = old.rect.width - frame.used.edges_x;
+    }
+
+    /// Give an open block its place, now that nothing can change its top margin any more. `line`
+    /// is the style of the block with the line that closed the top.
+    pub(super) fn settle(&mut self, index: usize, line: Option<u32>) {
+        let frame = &self.state.frames[index];
+        if frame.has(FRAME_PLACED) {
+            return;
+        }
+        let (record, shift) = (frame.record, frame.used.shift.1);
+        let margin = frame.collapsed_top.sum();
+        let flags = self.styles.get(frame.style).flags;
+        let is_floated = self
+            .records
+            .blocks
+            .get(record)
+            .is_some_and(|record| record.flags & RECORD_FLOATED != 0);
+        let top = Top {
+            node: Some(frame.node),
+            margin,
+            is_bfc: frame.has(FRAME_BFC),
+            clears: flags & STYLE_CLEARS != 0,
+            line,
+            old: is_floated.then_some(frame.placed_top),
+        };
+        let (placed, y, page) = match index.checked_sub(1) {
+            None => (margin, margin + shift, 0.0),
+            Some(parent) => {
+                let placed = self.place_top(parent, top);
+                let parent = &self.state.frames[parent];
+                (
+                    placed,
+                    (parent.used.edge_top + placed) + shift,
+                    parent.page_top,
+                )
+            }
+        };
+        let frame = &mut self.state.frames[index];
+        frame.flags |= FRAME_PLACED;
+        frame.placed_top = placed;
+        frame.page_top = page + y;
+        if let Some(record) = self.records.blocks.get_mut(record) {
+            record.y = y;
+            record.margin_top = margin;
+        }
+    }
+
+    /// Place the top of a child that margins do not collapse through, and close the top of the
+    /// parent. Returns where the border box of the child starts in the content box.
+    pub(super) fn place_top(&mut self, index: usize, top: Top) -> f32 {
+        let parent = &mut self.state.frames[index];
+        let combined = parent.pending.with(Strut::of(top.margin));
+        let before = parent.cursor + combined.sum();
+        let closed = parent.open.with(combined);
+        let top_shift = closed.sum() - parent.open.sum();
+        let is_open = parent.has(FRAME_TOP_OPEN);
+        let mut placed = before;
+        if top.clears && top.old.is_none() {
+            // Without floats this changes nothing but the last bits, which the old engine takes
+            // for clearance too.
+            placed = (parent.bfc_top + before) - parent.bfc_top;
+        }
+        let mut has_clearance = placed > before;
+        if let Some(old) = top.old {
+            has_clearance = is_open && old != 0.0;
+            placed = old;
+        } else if top.is_bfc {
+            let from = if is_open && !has_clearance {
+                top_shift
+            } else {
+                placed
+            };
+            placed = (parent.bfc_top + from) - parent.bfc_top;
+        }
+        if is_open {
+            let shift = if has_clearance {
+                let shift = parent.open.with(parent.pending).sum() - parent.open.sum();
+                parent.collapsed_top = parent.collapsed_top.with(parent.pending);
+                shift
+            } else {
+                parent.collapsed_top = parent.collapsed_top.with(combined);
+                parent.pending = Strut::default();
+                top_shift
+            };
+            parent.bfc_top += shift;
+            parent.flags &= !FRAME_TOP_OPEN;
+            placed = match top.old {
+                Some(old) => old,
+                None if top.is_bfc || has_clearance => placed - shift,
+                None => 0.0,
+            };
+        }
+        parent.open = if is_open || has_clearance {
+            Strut::default()
+        } else {
+            parent.open
+        };
+        self.settle(index, top.line);
+        placed + self.marker_push(index, top, placed)
+    }
+
+    /// How far the marker of a list item moves the child with the first line down. The marker of
+    /// most items has the font of that line, and then it fits.
+    fn marker_push(&mut self, index: usize, top: Top, placed: f32) -> f32 {
+        let parent = &mut self.state.frames[index];
+        if !parent.has(FRAME_MARKER) {
+            return 0.0;
+        }
+        parent.flags &= !FRAME_MARKER;
+        let item = &self.styles.get(parent.style).style;
+        let fits = |line: u32| share_strut(item, &self.styles.get(line).style);
+        let Some(node) = top.node.filter(|_| !top.line.is_some_and(fits)) else {
+            return 0.0;
+        };
+        let edge_top = parent.used.edge_top;
+        let old = self.islands.block(node, Reason::Marker);
+        (old.rect.y - edge_top - placed).max(0.0)
+    }
+
+    /// Go on below a child.
+    pub(super) fn advance(&mut self, index: usize, placed: f32, child: Ending) {
+        let frame = &mut self.state.frames[index];
+        frame.cursor = placed + child.height.max(0.0);
+        frame.pending = Strut::of(child.margin_bottom);
+        frame.flags |= FRAME_SOLID;
+    }
+
+    /// Go on after a child that margins collapse through. Returns where its top is.
+    pub(super) fn collapse(&mut self, index: usize, child: Ending) -> f32 {
+        let frame = &mut self.state.frames[index];
+        let (all, before_end) = child.through.unwrap_or_default();
+        let placed = if frame.has(FRAME_TOP_OPEN) {
+            0.0
+        } else {
+            frame.cursor + frame.pending.with(before_end).sum()
+        };
+        frame.pending = frame.pending.with(all);
+        placed
+    }
+
+    fn close(&mut self) {
+        let index = self.state.frames.len() - 1;
+        let node = self.state.frames[index].node;
+        let context = self.state.frames[index].context as usize;
+        let ends_with_floats = context == index
+            && self.state.frames[index].floats_end > self.state.frames[index].cursor;
+        let has_loose_marker = self.state.frames[index].has(FRAME_MARKER);
+        let has_end = self.styles.pseudo(node, PseudoElement::After);
+        let is_generated = matches!(has_end, Some(Role::Block | Role::Float | Role::Island))
+            || has_end == Some(Role::Inline) && !self.state.frames[index].has(FRAME_SOLID);
+        if self.state.frames[index].old_height.is_none()
+            && (ends_with_floats || has_loose_marker || is_generated)
+        {
+            self.cut(index);
+        }
+        let ending = self.state.frames[index].ending();
+        if index > 0 && ending.through.is_none() {
+            self.settle(index, None);
+        }
+        if index == 0 {
+            self.settle(0, None);
+        }
+        let Some(frame) = self.state.frames.pop() else {
+            return;
+        };
+        let shift = frame.used.shift.1;
+        let mut y = None;
+        if let Some(parent) = index.checked_sub(1) {
+            let placed = if ending.through.is_some() {
+                let placed = self.collapse(parent, ending);
+                y = Some((self.state.frames[parent].used.edge_top + placed) + shift);
+                placed
+            } else {
+                self.advance(parent, frame.placed_top, ending);
+                frame.placed_top
+            };
+            let parent = &mut self.state.frames[parent];
+            let top = (parent.used.edge_top + placed) + shift;
+            parent.note_baselines(top + frame.first_baseline, top + frame.last_baseline);
+            parent.note_reach(top + frame.reach.0, top + ending.height.max(frame.reach.1));
+        }
+        let end = self.records.blocks.len();
+        if let Some(record) = self.records.blocks.get_mut(frame.record) {
+            if let Some((all, _)) = ending.through {
+                record.flags |= RECORD_THROUGH;
+                record.margin_top = all.sum();
+            }
+            record.y = y.unwrap_or(record.y);
+            record.end = end;
+            record.height = ending.height;
+            record.margin_bottom = ending.margin_bottom;
+            record.first_baseline = frame.first_baseline;
+            record.last_baseline = frame.last_baseline;
+            record.reach_top = frame.reach.0;
+            record.reach_bottom = frame.reach.1.max(ending.height);
+        }
+    }
+}

@@ -1,0 +1,17 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Block flow in one walk over the DOM, in document order and from computed styles. It builds no
+//! boxes and no fragments, can stop between two blocks, and goes on later with the same result.
+//! Nothing in the product uses it yet: `probe` compares it with the engine that does the layout.
+
+mod content;
+mod flow;
+mod island;
+mod probe;
+mod record;
+mod styles;
+mod walk;
+
+pub use probe::SweepProbe;

@@ -1,0 +1,262 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! The arithmetic of a block in horizontal, left-to-right flow. Every sum has the same order as in
+//! `fc/block.rs`, because the results have to be equal to the last bit.
+
+use wave_dom::NodeId;
+
+use crate::context::MarginStrut;
+use crate::style_extract::{BoxSizing, BoxStyle, LengthPctAuto, PositionKind};
+
+/// Adjoining margins. In standards mode no margin is quirky, so two numbers are enough.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Strut {
+    positive: f32,
+    negative: f32,
+}
+
+impl Strut {
+    pub(super) fn of(margin: f32) -> Self {
+        let mut strut = Self::default();
+        strut.append(margin);
+        strut
+    }
+
+    pub(super) fn append(&mut self, margin: f32) {
+        if margin >= 0.0 {
+            self.positive = self.positive.max(margin);
+        } else {
+            self.negative = self.negative.min(margin);
+        }
+    }
+
+    pub(super) fn with(self, other: Self) -> Self {
+        Self {
+            positive: self.positive.max(other.positive),
+            negative: self.negative.min(other.negative),
+        }
+    }
+
+    pub(super) fn sum(self) -> f32 {
+        self.positive + self.negative
+    }
+}
+
+impl From<MarginStrut> for Strut {
+    fn from(strut: MarginStrut) -> Self {
+        Self {
+            positive: strut.positive,
+            negative: strut.negative,
+        }
+    }
+}
+
+/// Used values of a block that do not depend on its content. Sizes are those of the content box.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Used {
+    pub(super) width: f32,
+    pub(super) edge_top: f32,
+    pub(super) edge_left: f32,
+    /// The parts of `edge_top`, for sums that add them one by one.
+    pub(super) top_parts: (f32, f32),
+    /// Padding and border on both sides.
+    pub(super) edges_x: f32,
+    pub(super) edges_y: f32,
+    pub(super) has_top_edge: bool,
+    pub(super) has_bottom_edge: bool,
+    pub(super) margin_left: f32,
+    pub(super) margin_top: f32,
+    pub(super) margin_bottom: f32,
+    pub(super) min_height: f32,
+    pub(super) max_height: f32,
+    pub(super) height: Option<f32>,
+    /// What relative positioning adds.
+    pub(super) shift: (f32, f32),
+}
+
+fn bound(value: LengthPctAuto, basis: Option<f32>, edges: f32, sizing: BoxSizing) -> Option<f32> {
+    value.resolve(basis).map(|value| match sizing {
+        BoxSizing::BorderBox => (value.max(0.0) - edges).max(0.0),
+        BoxSizing::ContentBox => value.max(0.0),
+    })
+}
+
+/// Start margin of a block that is as wide as its containing block once `free` is given out.
+fn used_start_margin(start: Option<f32>, end: Option<f32>, free: f32) -> f32 {
+    match (start, end) {
+        (None, None) if free >= 0.0 => free * 0.5,
+        (None, None) => 0.0,
+        (None, Some(_)) => free,
+        (Some(start), _) => start,
+    }
+}
+
+pub(super) fn resolve(style: &BoxStyle, basis: f32, height_basis: Option<f32>) -> Used {
+    let padding = style
+        .padding
+        .map(|value| value.resolve_or_zero(Some(basis)).max(0.0));
+    let border = style.border.map(|value| value.max(0.0));
+    let margin = style.margin.map(|value| value.resolve(Some(basis)));
+    let edges_x = padding[3] + padding[1] + border[3] + border[1];
+    let edges_y = padding[0] + padding[2] + border[0] + border[2];
+    let sizing = style.box_sizing;
+    let min = bound(style.min_width, Some(basis), edges_x, sizing).unwrap_or(0.0);
+    let max = bound(style.max_width, Some(basis), edges_x, sizing).unwrap_or(f32::INFINITY);
+    let max = max.max(min);
+    let (start, end) = (margin[3], margin[1]);
+    let (start_or_zero, end_or_zero) = (start.unwrap_or(0.0), end.unwrap_or(0.0));
+    let (width, margin_left) = match bound(style.width, Some(basis), edges_x, sizing) {
+        Some(width) => {
+            let width = width.max(min).min(max).max(0.0);
+            let free = basis - (width + edges_x) - start_or_zero - end_or_zero;
+            (width, used_start_margin(start, end, free))
+        }
+        None => {
+            let available = (basis - start_or_zero - end_or_zero - edges_x).max(0.0);
+            (available.max(min).min(max).max(0.0), start_or_zero)
+        }
+    };
+    let min_height = bound(style.min_height, height_basis, edges_y, sizing).unwrap_or(0.0);
+    let max_height =
+        bound(style.max_height, height_basis, edges_y, sizing).unwrap_or(f32::INFINITY);
+    let max_height = max_height.max(min_height);
+    let height = bound(style.height, height_basis, edges_y, sizing);
+    Used {
+        width,
+        edge_top: border[0] + padding[0],
+        edge_left: border[3] + padding[3],
+        top_parts: (border[0], padding[0]),
+        edges_x,
+        edges_y,
+        has_top_edge: border[0] != 0.0 || padding[0] != 0.0,
+        has_bottom_edge: border[2] != 0.0 || padding[2] != 0.0,
+        margin_left,
+        margin_top: margin[0].unwrap_or(0.0),
+        margin_bottom: margin[2].unwrap_or(0.0),
+        min_height,
+        max_height,
+        height: height.map(|height| height.max(min_height).min(max_height)),
+        shift: relative_shift(style, basis, height_basis),
+    }
+}
+
+/// `height` is the definite height of the containing block.
+fn relative_shift(style: &BoxStyle, width: f32, height: Option<f32>) -> (f32, f32) {
+    if style.position != PositionKind::Relative {
+        return (0.0, 0.0);
+    }
+    let [top, right, bottom, left] = style.inset;
+    let x = left.resolve(Some(width));
+    let x = x.or(right.resolve(Some(width)).map(|value| -value));
+    let y = top.resolve(height);
+    let y = y.or(bottom.resolve(height).map(|value| -value));
+    (x.unwrap_or(0.0), y.unwrap_or(0.0))
+}
+
+pub(super) const FRAME_BFC: u8 = 1;
+/// The margins of the first children still collapse with that of the block.
+pub(super) const FRAME_TOP_OPEN: u8 = 1 << 1;
+pub(super) const FRAME_PLACED: u8 = 1 << 2;
+/// It has a child that margins do not collapse through.
+pub(super) const FRAME_SOLID: u8 = 1 << 3;
+/// The outside marker of this list item still waits for its line.
+pub(super) const FRAME_MARKER: u8 = 1 << 4;
+pub(super) const FRAME_AUTO_HEIGHT: u8 = 1 << 5;
+/// It has a child box in flow or a float, so its lines are in anonymous blocks.
+pub(super) const FRAME_HAS_BLOCKS: u8 = 1 << 6;
+
+/// A block that is not finished: all that is needed to go on in it, together with its record.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Frame {
+    pub(super) node: NodeId,
+    /// The child to go on with. `None` when only the end of the block is left.
+    pub(super) next: Option<NodeId>,
+    pub(super) record: u32,
+    pub(super) style: u32,
+    pub(super) used: Used,
+    /// The bottom of the content so far, from the top of the content box.
+    pub(super) cursor: f32,
+    /// Margins after the content so far.
+    pub(super) pending: Strut,
+    /// Margins that collapse with the top of the block: with its own, and those outside of it.
+    pub(super) collapsed_top: Strut,
+    pub(super) open: Strut,
+    /// The top of the content box in the formatting context, as the old engine adds it up.
+    pub(super) bfc_top: f32,
+    /// The lower edge of the floats so far, on the same scale. Only set where a context starts.
+    pub(super) floats_end: f32,
+    pub(super) context: u32,
+    /// The place of the border box in the content box of the parent, and on the page.
+    pub(super) placed_top: f32,
+    pub(super) page_top: f32,
+    pub(super) first_baseline: f32,
+    pub(super) last_baseline: f32,
+    pub(super) reach: (f32, f32),
+    /// The height of a block that the old engine finished.
+    pub(super) old_height: Option<f32>,
+    pub(super) flags: u8,
+}
+
+impl Frame {
+    pub(super) fn has(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+
+    pub(super) fn note_baselines(&mut self, first: f32, last: f32) {
+        if self.first_baseline.is_nan() {
+            self.first_baseline = first;
+        }
+        if !last.is_nan() {
+            self.last_baseline = last;
+        }
+    }
+
+    pub(super) fn note_reach(&mut self, top: f32, bottom: f32) {
+        self.reach = (self.reach.0.min(top), self.reach.1.max(bottom));
+    }
+}
+
+/// How the block ends, once all of its content is known.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Ending {
+    pub(super) height: f32,
+    pub(super) margin_bottom: f32,
+    /// Set if all margins of the block collapse through it: with and without its own end margin.
+    pub(super) through: Option<(Strut, Strut)>,
+}
+
+impl Frame {
+    pub(super) fn ending(&self) -> Ending {
+        let used = &self.used;
+        let has_edges = used.has_top_edge || used.has_bottom_edge;
+        let least = used.height.unwrap_or(0.0).max(used.min_height);
+        let is_empty = self.cursor <= 0.0 && !self.has(FRAME_SOLID);
+        let is_through =
+            !self.has(FRAME_BFC) && !has_edges && least.min(used.max_height) <= 0.0 && is_empty;
+        let collapses_end = !self.has(FRAME_BFC)
+            && !used.has_bottom_edge
+            && self.has(FRAME_AUTO_HEIGHT)
+            && used.height.is_none()
+            && used.min_height <= self.cursor.max(0.0) + 1e-4;
+        let (content, margin_bottom, through) = if is_through {
+            let before_end = self.collapsed_top.with(self.pending);
+            let all = before_end.with(Strut::of(used.margin_bottom));
+            (0.0, all.sum(), Some((all, before_end)))
+        } else if collapses_end {
+            let end = Strut::of(used.margin_bottom).with(self.pending);
+            (self.cursor.max(0.0), end.sum(), None)
+        } else {
+            let content = (self.cursor + self.pending.sum()).max(0.0);
+            (content, used.margin_bottom, None)
+        };
+        let content = used.height.unwrap_or(content);
+        let content = content.max(used.min_height).min(used.max_height).max(0.0);
+        Ending {
+            height: self.old_height.unwrap_or(content + used.edges_y),
+            margin_bottom,
+            through,
+        }
+    }
+}

@@ -1,0 +1,203 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Runs the sweep beside the finished layout of a page and compares the two. Read only.
+
+use std::fmt::Write as _;
+use std::mem::size_of;
+
+use wave_dom::Document;
+use wave_text::font_choice::fnv1a;
+
+use super::flow::Frame;
+use super::island::{Island, Islands, OldLayout, REASONS};
+use super::record::{BlockRecord, Origin, ParagraphRecord, RECORD_ISLAND};
+use super::styles::Styles;
+use super::walk::{Records, State, Sweep};
+use crate::box_tree::BoxKind;
+use crate::geometry::PhysicalRect;
+use crate::{BoxId, LayoutEngine};
+
+const MAX_LISTED: usize = 12;
+
+/// What the sweep needs from the old layout of one page, and what it found on the last run.
+#[derive(Debug, Default)]
+pub struct SweepProbe {
+    islands: Vec<Island>,
+    records: Records,
+    report: String,
+    stops: u32,
+    state_bytes: usize,
+}
+
+fn bits(rect: PhysicalRect) -> [u32; 4] {
+    [rect.x, rect.y, rect.width, rect.height].map(|value| (value + 0.0).to_bits())
+}
+
+impl SweepProbe {
+    /// Sweep over a page that `engine` has laid out, and compare every block.
+    pub fn new(engine: &LayoutEngine, doc: &Document) -> Self {
+        let old = OldLayout {
+            boxes: &engine.boxes,
+            fragments: &engine.fragments,
+            backup: &engine.round_backup,
+        };
+        let mut islands = Islands::record(old);
+        let (mut records, mut state) = (Records::default(), State::default());
+        let mut styles = Styles::new(doc);
+        Sweep::new(doc, &mut styles, &mut islands, &mut records, &mut state).run(f32::INFINITY);
+        let mut report = String::from("{");
+        let _ = write!(report, "\"quirks\":{}", doc.is_quirks_mode());
+        let _ = write!(report, ",\"missing\":{}", islands.missing);
+        for (reason, name) in REASONS {
+            let _ = write!(report, ",\"{name}\":{}", islands.counts[reason as usize]);
+        }
+        compare(doc, old, &records, &mut report);
+        report.push('}');
+        Self {
+            islands: islands.into_list(),
+            records,
+            report,
+            ..Self::default()
+        }
+    }
+
+    /// The comparison as JSON.
+    pub fn report(&self) -> &str {
+        &self.report
+    }
+
+    /// Sweep again without the old layout. It stops below every `step` pixels and goes on with
+    /// nothing but the state of the stop.
+    pub fn run(&mut self, doc: &Document, step: f32, stops: u32) {
+        self.records = Records::default();
+        (self.stops, self.state_bytes) = (0, 0);
+        let mut islands = Islands::replay(std::mem::take(&mut self.islands), 0);
+        let (mut styles, mut state) = (Styles::new(doc), State::default());
+        let mut bottom = step;
+        while self.stops < stops {
+            let mut sweep = Sweep::new(
+                doc,
+                &mut styles,
+                &mut islands,
+                &mut self.records,
+                &mut state,
+            );
+            if sweep.run(bottom) {
+                break;
+            }
+            self.stops += 1;
+            self.state_bytes = self.state_bytes.max(state.bytes());
+            bottom += step;
+        }
+        self.islands = islands.into_list();
+    }
+
+    /// Counts and sizes of the last run as JSON, with a hash of all bits that it found.
+    pub fn result(&self) -> String {
+        let mut hash = 0xcbf2_9ce4_8422_2325;
+        let mut add = |values: &[u32]| {
+            hash = fnv1a(hash, values.iter().flat_map(|value| value.to_le_bytes()));
+        };
+        for block in self.records.blocks.iter() {
+            add(&[block.node.raw(), block.parent, block.end, block.flags]);
+            add(&bits(block.rect()));
+            let effects = [
+                block.first_baseline,
+                block.last_baseline,
+                block.margin_top,
+                block.margin_bottom,
+                block.reach_top,
+                block.reach_bottom,
+            ];
+            add(&effects.map(f32::to_bits));
+            add(&block.key);
+        }
+        for paragraph in self.records.paragraphs.iter() {
+            add(&[paragraph.block, paragraph.first.raw(), paragraph.lines]);
+            let values = [
+                paragraph.y,
+                paragraph.height,
+                paragraph.first_baseline,
+                paragraph.last_baseline,
+                paragraph.widths[0],
+                paragraph.widths[1],
+            ];
+            add(&values.map(f32::to_bits));
+        }
+        format!(
+            "{{\"hash\":\"{:016x}\",\"blocks\":{},\"paragraphs\":{},\"blockBytes\":{},\
+             \"paragraphBytes\":{},\"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\
+             \"sizes\":[{},{},{}]}}",
+            hash,
+            self.records.blocks.len(),
+            self.records.paragraphs.len(),
+            self.records.blocks.bytes(),
+            self.records.paragraphs.bytes(),
+            self.stops,
+            self.state_bytes,
+            self.islands.capacity() * size_of::<Island>(),
+            size_of::<BlockRecord>(),
+            size_of::<ParagraphRecord>(),
+            size_of::<Frame>(),
+        )
+    }
+}
+
+fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut String) {
+    let mut origins: Vec<Origin> = Vec::new();
+    let (mut own, mut own_exact, mut own_rounded) = (0, 0, 0);
+    let (mut others, mut others_rounded) = (0, 0);
+    let mut listed = Vec::new();
+    for block in records.blocks.iter() {
+        let parent = origins.get(block.parent as usize).copied();
+        let (rounded, origin) = block.rounded(parent.unwrap_or_default());
+        origins.push(origin);
+        let Some(id) = old.fragment_of(block.node) else {
+            listed.push(format!("{:?} has no old fragment", block.node));
+            continue;
+        };
+        let exact = old.exact_rect(id).unwrap_or_default();
+        let old_rounded = old.fragments.get(id).map(|fragment| fragment.border_rect);
+        let old_rounded = old_rounded.unwrap_or_default();
+        let is_same = bits(rounded) == bits(old_rounded);
+        if block.flags & RECORD_ISLAND != 0 {
+            others += 1;
+            others_rounded += u32::from(is_same);
+        } else {
+            own += 1;
+            own_exact += u32::from(bits(block.rect()) == bits(exact));
+            own_rounded += u32::from(is_same);
+        }
+        if !is_same && listed.len() < MAX_LISTED {
+            let name = doc.element(block.node).map(|el| el.local_name.to_string());
+            listed.push(format!(
+                "{} {} flags {} margins {} {}: {} instead of {}",
+                name.unwrap_or_default(),
+                block.node.raw(),
+                block.flags,
+                block.margin_top,
+                block.margin_bottom,
+                show(block.rect()),
+                show(exact),
+            ));
+        }
+    }
+    let boxes = (0..old.boxes.len() as u32).filter_map(BoxId::from_index);
+    let kinds = boxes
+        .filter_map(|id| old.boxes.get(id))
+        .map(|node| node.kind);
+    let old_blocks = kinds.filter(|&kind| kind == BoxKind::Block).count();
+    let _ = write!(
+        report,
+        ",\"own\":{own},\"ownExact\":{own_exact},\"ownRounded\":{own_rounded},\
+         \"islandBlocks\":{others},\"islandRounded\":{others_rounded},\"oldBlocks\":{old_blocks},\
+         \"oldBoxes\":{},\"differences\":{listed:?}",
+        old.boxes.len(),
+    );
+}
+
+fn show(rect: PhysicalRect) -> String {
+    format!("({} {} {} {})", rect.x, rect.y, rect.width, rect.height)
+}
