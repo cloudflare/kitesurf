@@ -13,6 +13,7 @@ pub(crate) use call::{
     Callback, bound_function, closure_payload, fast_prototype, is_bound_value, mark_shortcuts,
     unwind_bound_chain, with_callback,
 };
+pub(crate) use call::instance::class_for_create;
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
 pub(crate) use call_cold::construct_value as construct_value_inner;
 pub(crate) use call_cold::context_new_target;

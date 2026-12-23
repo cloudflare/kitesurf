@@ -526,33 +526,81 @@ fn define_error(vm: &mut Vm, host: Host<'_>, id: ObjectId, key: KeyKind) -> R<cr
     }
     Ok(error_parts(ErrorKind::TypeError, &["Cannot redefine property: ", name]))
 }
-fn define_props(vm: &mut Vm, host: Host<'_>, target: ObjectId, props: Value) -> R<()> {
+fn collect_props(vm: &mut Vm, host: Host<'_>, props: Value) -> R<Vec<(KeyKind, Desc)>> {
     let props = nn(props)?;
+    let mut pending = Vec::new();
+    vm.root_temp(props);
+    let keys = own_key_list(vm, host, props)?;
+    for &key in &keys {
+        if let KeyKind::Atom(atom) = key { vm.root_atom(atom); }
+    }
+    for key in keys {
+        let Some(entry) = own_lookup(vm, host, props, key)? else { continue };
+        if !entry.flags.contains(ENUM) { continue; }
+        let atom = key_atom(vm, key);
+        let desc_value = crate::builtins::reflect::object_get(vm, host, props, atom, props)?;
+        vm.root_temp(desc_value);
+        let desc = to_desc(vm, host, desc_value)?;
+        for value in [desc.value, desc.get, desc.set].into_iter().flatten() {
+            vm.root_temp(value);
+        }
+        pending.push((key, desc));
+    }
+    Ok(pending)
+}
+fn define_props(vm: &mut Vm, host: Host<'_>, target: ObjectId, props: Value) -> R<()> {
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(target));
-        vm.root_temp(props);
-        let mut pending = Vec::new();
-        let keys = own_key_list(vm, host, props)?;
-        for &key in &keys {
-            if let KeyKind::Atom(atom) = key { vm.root_atom(atom); }
-        }
-        for key in keys {
-            let Some(entry) = own_lookup(vm, host, props, key)? else { continue };
-            if !entry.flags.contains(ENUM) { continue; }
-            let atom = key_atom(vm, key);
-            let desc_value = crate::builtins::reflect::object_get(vm, host, props, atom, props)?;
-            vm.root_temp(desc_value);
-            let desc = to_desc(vm, host, desc_value)?;
-            for value in [desc.value, desc.get, desc.set].into_iter().flatten() {
-                vm.root_temp(value);
-            }
-            pending.push((key, desc));
-        }
-
+        let pending = collect_props(vm, host, props)?;
         for (key, desc) in pending {
-            if !define_own(vm, host, target, key, &desc)? { return Err(define_error(vm, host, target, key)?); }
+            if !define_own(vm, host, target, key, &desc)? {
+                return Err(define_error(vm, host, target, key)?);
+            }
         }
         Ok(())
+    })
+}
+fn create_class_for_props(
+    vm: &Vm,
+    proto: Option<ObjectId>,
+    pending: &[(KeyKind, Desc)],
+) -> SlabClass {
+    let mut named: u16 = 0;
+    for (key, desc) in pending {
+        if desc.accessor() { return SlabClass::Class0; }
+        match key {
+            KeyKind::Atom(_) => named = named.saturating_add(1),
+            KeyKind::Index(_) => {
+                let plain = desc.writable == Some(true)
+                    && desc.enumerable == Some(true)
+                    && desc.configurable == Some(true);
+                if !plain { return SlabClass::Class0; }
+            }
+        }
+    }
+    crate::vm::class_for_create(vm, proto, (named > 0).then_some(named))
+}
+#[inline(never)]
+fn create_with_props(
+    vm: &mut Vm,
+    host: Host<'_>,
+    proto_value: Value,
+    proto: Option<ObjectId>,
+    props: Value,
+) -> R<Value> {
+    with_roots(vm, |vm| {
+        vm.root_temp(proto_value);
+        let pending = collect_props(vm, host, props)?;
+        let class = create_class_for_props(vm, proto, &pending);
+        let id = fresh_object(vm, ObjectKind::Ordinary, class, ShapeId::EMPTY, proto);
+        let value = Value::from_object(id);
+        vm.root_temp(value);
+        for (key, desc) in pending {
+            if !define_own(vm, host, id, key, &desc)? {
+                return Err(define_error(vm, host, id, key)?);
+            }
+        }
+        Ok(value)
     })
 }
 fn create(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
@@ -565,12 +613,13 @@ fn create(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
         let text = crate::builtins::describe::value_text(vm, proto_value);
         return Err(error_parts(ErrorKind::TypeError, &[PROTO_PREFIX, text.as_str()]));
     };
-    with_roots(vm, |vm| {
-        let value = Value::from_object(fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, proto));
-        vm.root_temp(value);
-        if !arg(args, 1).is_undefined() { define_props(vm, host, require_object(value, "object")?, arg(args, 1))?; }
-        Ok(value)
-    })
+    let props = arg(args, 1);
+    if !props.is_undefined() {
+        return create_with_props(vm, host, proto_value, proto, props);
+    }
+    let class = crate::vm::class_for_create(vm, proto, None);
+    let id = fresh_object(vm, ObjectKind::Ordinary, class, ShapeId::EMPTY, proto);
+    Ok(Value::from_object(id))
 }
 fn object_create(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { create(vm, host, args) }
 fn object_define_property(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
