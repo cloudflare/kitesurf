@@ -32,13 +32,16 @@ cors.all("/cors-sheet-redirect.css", (c) =>
   c.redirect("https://ks-alt.invalid/__fixtures/cors-sheet-bare.css", 302),
 );
 
-cors.all("/cors-redirect", (c) =>
-  c.body(null, 302, {
+cors.all("/cors-redirect", (c) => {
+  const headers: Record<string, string> = {
     location: c.req.query("to") ?? "/__fixtures/echo-headers.json",
     "access-control-allow-origin": c.req.header("origin") ?? "*",
     "access-control-allow-credentials": "true",
-  }),
-);
+  };
+  const rp = c.req.query("rp");
+  if (rp) headers["referrer-policy"] = rp;
+  return c.body(null, 302, headers);
+});
 
 // A worker script redirect target. Every fixture host serves it, so the same route is both the
 // allowed same-origin target and the refused cross-origin one; the counter proves which hops
