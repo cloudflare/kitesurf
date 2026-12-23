@@ -261,7 +261,8 @@ const MAX_NAVIGATION_ERROR_SAMPLES = 3;
 const MAX_NAVIGATION_ERROR_PREVIEW_CHARS = 120;
 const MAX_CDP_DEBUG_ERROR_PREVIEW_CHARS = 80;
 const MAX_FIRST_ERROR_CHARS = 300;
-const MAX_PENDING_CHILD_POST_MESSAGES = 32;
+// Must fit bursts posted on iframe.onload before an OOPIF finishes spawning (e.g. 47 in WPT).
+const MAX_PENDING_CHILD_POST_MESSAGES = 256;
 const VALID_NAVIGATION_TRANSITIONS = [
   "link",
   "typed",

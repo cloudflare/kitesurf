@@ -100,6 +100,18 @@ describe("postMessage source origins", () => {
     expect(h.child.pendingPostMessages?.map((m) => m.sourceOrigin)).toEqual(["https://main.test"]);
   });
 
+  it("queues a burst of more than 32 messages while a child isolate is starting", () => {
+    const h = setup("https://main.test/page", "https://child.test/x");
+    h.child.pageScript = null;
+    const burst = 64;
+    for (let i = 0; i < burst; i++) {
+      routePostMessageToChild(h.target, h.main, forged({ toFrameOwnerId: 5, dataJson: `${i}` }));
+    }
+    expect(h.child.pendingPostMessages).toHaveLength(burst);
+    expect(h.child.pendingPostMessages?.[0]?.dataJson).toBe("0");
+    expect(h.child.pendingPostMessages?.[burst - 1]?.dataJson).toBe(`${burst - 1}`);
+  });
+
   it("delivers to the parent-hosted facade of a child that will never get an isolate", async () => {
     const h = setup("https://main.test/page", "about:blank", false);
     h.child.pageScript = null;
