@@ -295,7 +295,6 @@ fn drain(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) {
         let base = vm.enter_roots();
         vm.root_temp(Value::from_object(generator));
         let Some(completion) = first_completion(vm, generator) else {
-            set_state(vm, generator, AsyncState::Completed);
             let payload = vm.heap.header(generator).payload as u32;
             if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
                 data.saved = Vec::new();
