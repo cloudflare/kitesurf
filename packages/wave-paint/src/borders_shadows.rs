@@ -2072,7 +2072,7 @@ pub fn paint_collapsed_border_edge<S: PaintSink>(
 
 struct CollapsedPaintCell {
     rect: PhysicalRect,
-    edges: [CollapsedEdge; 4],
+    node: Option<NodeId>,
     row_node: Option<NodeId>,
     group_node: Option<NodeId>,
 }
@@ -2170,16 +2170,15 @@ fn collect_collapsed_cell(
         return;
     }
     let node = cell.node_id;
-    let cv = node.and_then(|n| doc.primary_styles(n));
-    if cv
-        .as_ref()
-        .is_some_and(|cv| matches!(cv.get_inherited_box().visibility, Visibility::Collapse))
-    {
+    let collapsed = node.is_some_and(|n| {
+        doc.with_computed_style(n, |cv| {
+            matches!(cv.get_inherited_box().visibility, Visibility::Collapse)
+        })
+        .unwrap_or(false)
+    });
+    if collapsed {
         return;
     }
-    let edges = cv
-        .as_ref()
-        .map_or([CollapsedEdge::EMPTY; 4], |cv| border_edges_from_cv(&**cv));
     out.push(CollapsedPaintCell {
         rect: PhysicalRect {
             x: ox + cell.border_rect.x,
@@ -2187,7 +2186,7 @@ fn collect_collapsed_cell(
             width: cell.border_rect.width,
             height: cell.border_rect.height,
         },
-        edges,
+        node,
         row_node,
         group_node,
     });
@@ -2277,20 +2276,26 @@ fn offer_collapsed_table_edges(
     cols: usize,
     rows: usize,
     rtl: bool,
+    row_start: usize,
+    row_end: usize,
     edges: &[CollapsedEdge; 4],
 ) {
-    offer_collapsed_h(h, cols, 0, 0, cols, 0, paint_horizontal_order(0), edges[0]);
-    offer_collapsed_h(
-        h,
-        cols,
-        rows,
-        0,
-        cols,
-        0,
-        paint_horizontal_order(2),
-        edges[2],
-    );
-    for r in 0..rows {
+    if row_start == 0 {
+        offer_collapsed_h(h, cols, 0, 0, cols, 0, paint_horizontal_order(0), edges[0]);
+    }
+    if row_end == rows {
+        offer_collapsed_h(
+            h,
+            cols,
+            rows,
+            0,
+            cols,
+            0,
+            paint_horizontal_order(2),
+            edges[2],
+        );
+    }
+    for r in row_start..row_end {
         offer_collapsed(
             v,
             r * (cols + 1),
@@ -2319,6 +2324,8 @@ fn offer_collapsed_column_edges(
     cols: usize,
     rows: usize,
     rtl: bool,
+    row_start: usize,
+    row_end: usize,
     col_index: usize,
     columns: &[CollapsedColumnInfo],
 ) {
@@ -2328,27 +2335,31 @@ fn offer_collapsed_column_edges(
     if let Some(node) = col.node {
         if let Some(cv) = doc.primary_styles(node) {
             let edges = border_edges_from_cv(&*cv);
-            offer_collapsed_h(
-                h,
-                cols,
-                0,
-                col_index,
-                col_index + 1,
-                2,
-                paint_horizontal_order(0),
-                edges[0],
-            );
-            offer_collapsed_h(
-                h,
-                cols,
-                rows,
-                col_index,
-                col_index + 1,
-                2,
-                paint_horizontal_order(2),
-                edges[2],
-            );
-            for r in 0..rows {
+            if row_start == 0 {
+                offer_collapsed_h(
+                    h,
+                    cols,
+                    0,
+                    col_index,
+                    col_index + 1,
+                    2,
+                    paint_horizontal_order(0),
+                    edges[0],
+                );
+            }
+            if row_end == rows {
+                offer_collapsed_h(
+                    h,
+                    cols,
+                    rows,
+                    col_index,
+                    col_index + 1,
+                    2,
+                    paint_horizontal_order(2),
+                    edges[2],
+                );
+            }
+            for r in row_start..row_end {
                 offer_collapsed(
                     v,
                     r * (cols + 1) + col_index,
@@ -2377,26 +2388,30 @@ fn offer_collapsed_column_edges(
         return;
     };
     let edges = border_edges_from_cv(&*cv);
-    offer_collapsed_h(
-        h,
-        cols,
-        0,
-        col_index,
-        col_index + 1,
-        1,
-        paint_horizontal_order(0),
-        edges[0],
-    );
-    offer_collapsed_h(
-        h,
-        cols,
-        rows,
-        col_index,
-        col_index + 1,
-        1,
-        paint_horizontal_order(2),
-        edges[2],
-    );
+    if row_start == 0 {
+        offer_collapsed_h(
+            h,
+            cols,
+            0,
+            col_index,
+            col_index + 1,
+            1,
+            paint_horizontal_order(0),
+            edges[0],
+        );
+    }
+    if row_end == rows {
+        offer_collapsed_h(
+            h,
+            cols,
+            rows,
+            col_index,
+            col_index + 1,
+            1,
+            paint_horizontal_order(2),
+            edges[2],
+        );
+    }
     // The grid may have more columns than there are column elements.
     let in_group = |index: usize| {
         columns
@@ -2406,7 +2421,7 @@ fn offer_collapsed_column_edges(
     let group_start = col_index == 0 || !in_group(col_index - 1);
     let group_end = col_index + 1 == cols || !in_group(col_index + 1);
     if group_start {
-        for r in 0..rows {
+        for r in row_start..row_end {
             offer_collapsed(
                 v,
                 r * (cols + 1) + col_index,
@@ -2419,7 +2434,7 @@ fn offer_collapsed_column_edges(
         }
     }
     if group_end {
-        for r in 0..rows {
+        for r in row_start..row_end {
             offer_collapsed(
                 v,
                 r * (cols + 1) + col_index + 1,
@@ -2546,29 +2561,35 @@ fn offer_collapsed_cell_edges(
     v: &mut [CollapsedCandidate],
     cols: usize,
     rtl: bool,
+    row_start: usize,
+    row_end: usize,
     cell: &CollapsedMappedCell,
 ) {
     for c in cell.c0..cell.c1 {
-        offer_collapsed(
-            h,
-            cell.r0 * cols + c,
-            CollapsedCandidate {
-                edge: cell.edges[0],
-                elem: 5,
-                order: paint_horizontal_order(0),
-            },
-        );
-        offer_collapsed(
-            h,
-            cell.r1 * cols + c,
-            CollapsedCandidate {
-                edge: cell.edges[2],
-                elem: 5,
-                order: paint_horizontal_order(2),
-            },
-        );
+        if cell.r0 >= row_start {
+            offer_collapsed(
+                h,
+                cell.r0 * cols + c,
+                CollapsedCandidate {
+                    edge: cell.edges[0],
+                    elem: 5,
+                    order: paint_horizontal_order(0),
+                },
+            );
+        }
+        if cell.r1 <= row_end {
+            offer_collapsed(
+                h,
+                cell.r1 * cols + c,
+                CollapsedCandidate {
+                    edge: cell.edges[2],
+                    elem: 5,
+                    order: paint_horizontal_order(2),
+                },
+            );
+        }
     }
-    for r in cell.r0..cell.r1 {
+    for r in cell.r0.max(row_start)..cell.r1.min(row_end) {
         offer_collapsed(
             v,
             r * (cols + 1) + cell.c0,
@@ -2710,8 +2731,10 @@ fn collect_collapsed_horizontal_edges(
     cols: usize,
     rows: usize,
     rtl: bool,
+    row_start: usize,
+    row_end: usize,
 ) {
-    for r in 0..=rows {
+    for r in row_start..=row_end {
         for c in 0..cols {
             let edge = h[r * cols + c].edge;
             if !collapsed_edge_paintable(&edge) {
@@ -2752,8 +2775,10 @@ fn collect_collapsed_vertical_edges(
     cols: usize,
     rows: usize,
     rtl: bool,
+    row_start: usize,
+    row_end: usize,
 ) {
-    for r in 0..rows {
+    for r in row_start..row_end {
         for c in 0..=cols {
             let edge = v[r * (cols + 1) + c].edge;
             if !collapsed_edge_paintable(&edge) {
@@ -2785,11 +2810,17 @@ fn paint_collapsed_edges<S: PaintSink>(
     cols: usize,
     rows: usize,
     rtl: bool,
+    row_start: usize,
+    row_end: usize,
 ) {
-    let capacity = (rows + 1) * cols + rows * (cols + 1);
+    let capacity = (row_end - row_start + 1) * cols + (row_end - row_start) * (cols + 1);
     let mut edges: Vec<CollapsedPaintEdge> = Vec::with_capacity(capacity);
-    collect_collapsed_horizontal_edges(&mut edges, h, v, xs, ys, origin, cols, rows, rtl);
-    collect_collapsed_vertical_edges(&mut edges, h, v, xs, ys, origin, cols, rows, rtl);
+    collect_collapsed_horizontal_edges(
+        &mut edges, h, v, xs, ys, origin, cols, rows, rtl, row_start, row_end,
+    );
+    collect_collapsed_vertical_edges(
+        &mut edges, h, v, xs, ys, origin, cols, rows, rtl, row_start, row_end,
+    );
     let uniform = edges.first().is_some_and(|first| {
         edges.iter().all(|edge| {
             (edge.width - first.width).abs() <= f32::EPSILON
@@ -3151,6 +3182,7 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
     table_node: Option<NodeId>,
     grid_frag: FragmentId,
     grid_origin: PhysicalPoint,
+    clip: PhysicalRect,
 ) {
     let (table_node, grid_frag, grid_origin) = if let Some(node) = table_node {
         let Some((table, grid_frag, grid_origin)) =
@@ -3219,6 +3251,25 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
     if rtl {
         columns.reverse();
     }
+    let band_top = clip.y - grid_origin.y;
+    let band_bottom = band_top + clip.height;
+    let (mut first, mut end) = (
+        ys[1..].partition_point(|&y| y <= band_top),
+        ys[..rows].partition_point(|&y| y < band_bottom),
+    );
+    if first >= end {
+        if band_bottom <= ys[0] {
+            first = 0;
+            end = 1;
+        } else if band_top >= ys[rows] {
+            first = rows - 1;
+            end = rows;
+        } else {
+            return;
+        }
+    }
+    let row_start = first.saturating_sub(1);
+    let row_end = (end + 1).min(rows);
     let mut mapped = Vec::new();
     let mut row_nodes: Vec<Option<NodeId>> = vec![None; rows];
     let mut row_groups: Vec<Option<NodeId>> = vec![None; rows];
@@ -3242,12 +3293,19 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
             row_nodes[r0] = cell.row_node;
             row_groups[r0] = cell.group_node;
         }
+        if r1 <= row_start || r0 >= row_end {
+            continue;
+        }
+        let edges = cell
+            .node
+            .and_then(|node| doc.primary_styles(node))
+            .map_or([CollapsedEdge::EMPTY; 4], |cv| border_edges_from_cv(&cv));
         mapped.push(CollapsedMappedCell {
             r0,
             r1,
             c0,
             c1,
-            edges: cell.edges,
+            edges,
         });
     }
     if mapped.is_empty() {
@@ -3255,11 +3313,22 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
     }
     let mut h = vec![EMPTY_COLLAPSED_CANDIDATE; (rows + 1) * cols];
     let mut v = vec![EMPTY_COLLAPSED_CANDIDATE; rows * (cols + 1)];
-    offer_collapsed_table_edges(&mut h, &mut v, cols, rows, rtl, &table_edges);
+    offer_collapsed_table_edges(
+        &mut h,
+        &mut v,
+        cols,
+        rows,
+        rtl,
+        row_start,
+        row_end,
+        &table_edges,
+    );
     for c in 0..cols {
-        offer_collapsed_column_edges(doc, &mut h, &mut v, cols, rows, rtl, c, &columns);
+        offer_collapsed_column_edges(
+            doc, &mut h, &mut v, cols, rows, rtl, row_start, row_end, c, &columns,
+        );
     }
-    for r in 0..rows {
+    for r in row_start..row_end {
         offer_collapsed_row_edges(
             doc,
             &mut h,
@@ -3273,12 +3342,24 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
         );
     }
     for cell in &mapped {
-        offer_collapsed_cell_edges(&mut h, &mut v, cols, rtl, cell);
+        offer_collapsed_cell_edges(&mut h, &mut v, cols, rtl, row_start, row_end, cell);
     }
     if let Some(node) = table_node {
         sink.begin_part(node, crate::PaintPartKind::TableBorder);
     }
-    paint_collapsed_edges(sink, &h, &v, &xs, &ys, grid_origin, cols, rows, rtl);
+    paint_collapsed_edges(
+        sink,
+        &h,
+        &v,
+        &xs,
+        &ys,
+        grid_origin,
+        cols,
+        rows,
+        rtl,
+        row_start,
+        row_end,
+    );
     if table_node.is_some() {
         sink.end_part();
     }
@@ -3564,7 +3645,7 @@ mod tests {
         let ys = [10.0, 50.0, 90.0];
         let origin = PhysicalPoint { x: 0.0, y: 0.0 };
         let mut ltr = RecordingSink::default();
-        paint_collapsed_edges(&mut ltr, &h, &v, &xs, &ys, origin, 2, 2, false);
+        paint_collapsed_edges(&mut ltr, &h, &v, &xs, &ys, origin, 2, 2, false, 0, 2);
         assert_painted_paths(&ltr, &[
             (orange, (0.0, 0.0, 20.0, 60.0)),
             (gray, (0.0, 40.0, 20.0, 60.0)),
@@ -3580,7 +3661,7 @@ mod tests {
             (maroon, (60.0, 80.0, 40.0, 20.0)),
         ]);
         let mut rtl = RecordingSink::default();
-        paint_collapsed_edges(&mut rtl, &h, &v, &xs, &ys, origin, 2, 2, true);
+        paint_collapsed_edges(&mut rtl, &h, &v, &xs, &ys, origin, 2, 2, true, 0, 2);
         assert_painted_paths(&rtl, &[
             (green, (40.0, 0.0, 20.0, 60.0)),
             (cyan, (80.0, 0.0, 20.0, 60.0)),

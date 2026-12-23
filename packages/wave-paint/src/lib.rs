@@ -1492,6 +1492,7 @@ fn paint_fragment_entry<S: PaintSink>(
                     Some(node),
                     grid_id,
                     paint_origin,
+                    viewport_clip,
                 );
             }
         } else {
@@ -1579,6 +1580,7 @@ fn paint_fragment_entry<S: PaintSink>(
             None,
             grid_id,
             paint_origin,
+            viewport_clip,
         );
     }
     if let FragmentPayload::Columns(index) = frag.payload() {
