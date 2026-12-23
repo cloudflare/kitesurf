@@ -1342,13 +1342,13 @@ impl ScrollEnd {
         self,
         clips: bool,
         scroll: PhysicalSize,
-        width: f32,
-        height: f32,
-        margin_x: f32,
-        margin_y: f32,
+        border: PhysicalSize,
+        margin: (f32, f32),
         shift: (f32, f32),
     ) -> PhysicalSize {
-        let mut size = PhysicalSize { width, height };
+        let (width, height) = (border.width, border.height);
+        let (margin_x, margin_y) = margin;
+        let mut size = border;
         if !clips {
             size.width = size.width.max(scroll.width);
             size.height = size.height.max(scroll.height);
@@ -1383,10 +1383,8 @@ impl ScrollEnd {
         self.extent(
             child.clips_overflow(),
             scroll,
-            rect.width,
-            rect.height,
-            margin_x,
-            margin_y,
+            PhysicalSize { width: rect.width, height: rect.height },
+            (margin_x, margin_y),
             shift,
         )
     }

@@ -19,7 +19,7 @@ use crate::fc::inline::LineFinder;
 use crate::geometry::{PhysicalRect, PhysicalSize};
 use crate::LayoutEngine;
 
-const MAX_LISTED: usize = 5;
+const MAX_LISTED: usize = 12;
 const QUESTIONS: [&str; 5] = [
     "clips_overflow",
     "ink_overflow",
@@ -152,7 +152,7 @@ impl ReadScrollProbe {
             &index,
             Some(&engine.fragments),
         );
-        let mut scroll_view = ScrollView::new(doc, &records, view);
+        let mut scroll_view = ScrollView::new(doc, &records, view, finder);
         let report = compare(&*engine, doc, &records, &index, &mut scroll_view);
         Self { report }
     }
@@ -167,7 +167,7 @@ fn compare(
     doc: &Document,
     records: &Records,
     index: &NodeIndex,
-    scroll_view: &mut ScrollView<'_>,
+    scroll_view: &mut ScrollView<'_, '_>,
 ) -> String {
     let old_view = engine.view();
     let own = own_blocks(records, index);
@@ -202,8 +202,14 @@ fn compare(
                     let mut next = id + 1;
                     while next < b.end {
                         let c = records.blocks.get(next).unwrap();
+                        let old = old_view.first_piece(c.node).map(|piece| {
+                            (
+                                old_view.ink_overflow(piece).map(show_rect),
+                                old_view.scroll_overflow(piece).map(show_size),
+                            )
+                        });
                         out.push(format!(
-                            "{next}:{}:{}:({},{},{},{})",
+                            "{next}:{}:{}:({},{},{},{}) old={:?}",
                             doc.element(c.node)
                                 .map(|el| el.local_name.to_string())
                                 .unwrap_or_default(),
@@ -211,19 +217,42 @@ fn compare(
                             c.x,
                             c.y,
                             c.width,
-                            c.height
+                            c.height,
+                            old
                         ));
                         next = c.end.max(next + 1);
                     }
                     out
                 })
                 .unwrap_or_default();
+            let oldkids: Vec<String> = old_view
+                .first_piece(node)
+                .map(|piece| {
+                    let tree = engine.fragments();
+                    let Some(id) = old_view.piece_id(piece) else {
+                        return Vec::new();
+                    };
+                    let mut out = Vec::new();
+                    for child in tree.children(id) {
+                        let Some(f) = tree.get(child) else { continue };
+                        out.push(format!(
+                            "{:?}:{:?} ink={} scroll={}",
+                            f.node_id,
+                            f.border_rect,
+                            show_rect(f.ink_overflow(tree)),
+                            show_size(f.scroll_overflow(tree))
+                        ));
+                    }
+                    out
+                })
+                .unwrap_or_default();
             format!(
-                "{} block={:?} paras={:?} kids={:?}",
+                "{} block={:?} paras={:?} kids={:?} oldkids={:?}",
                 name,
                 block.map(|b| (b.x, b.y, b.width, b.height, b.flags)),
                 paras,
-                kids
+                kids,
+                oldkids
             )
         };
         let label = || format!("{name} {} record {id}", node.raw());
@@ -232,7 +261,7 @@ fn compare(
                 if question == "page_scroll_size" {
                     continue;
                 }
-                tallies.ask(question, false, false, || String::new());
+                tallies.ask(question, false, false, String::new);
             }
             continue;
         };

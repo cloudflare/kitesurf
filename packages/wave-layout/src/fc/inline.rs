@@ -547,7 +547,7 @@ impl Item {
 #[derive(Clone, Copy)]
 struct Edges { padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, logical: LogicalEdges, border_logical: LogicalEdges, margin_logical: LogicalEdges }
 #[derive(Clone, Copy)]
-struct Plan { start: usize, end: usize, block: f32, height: f32, ascent: f32, descent: f32, band: (f32, f32), indent: f32, used: f32, trailing: f32, tail_first_end: f32, start_pad: f32, visible: bool, wrapped: bool, truncated: bool, hidden: bool, tail_split: bool, base_rtl: bool, bottom_gap: f32, own_extents: (f32, f32) }
+pub(crate) struct Plan { start: usize, end: usize, block: f32, height: f32, ascent: f32, descent: f32, band: (f32, f32), indent: f32, used: f32, trailing: f32, tail_first_end: f32, start_pad: f32, visible: bool, wrapped: bool, truncated: bool, hidden: bool, tail_split: bool, base_rtl: bool, bottom_gap: f32, own_extents: (f32, f32) }
 #[derive(Clone, Copy)]
 enum Visual { Text(usize, usize), Edge(usize), Atomic(usize) }
 #[derive(Clone, Copy)]

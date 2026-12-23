@@ -414,6 +414,11 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
+    pub(crate) fn piece_id(self, piece: Piece) -> Option<FragmentId> {
+        Some(piece.0)
+    }
+
+    #[inline]
     pub fn ink_overflow(self, piece: Piece) -> Option<PhysicalRect> {
         let fragment = self.fragments.get(piece.0)?;
         Some(fragment.ink_overflow(self.fragments))

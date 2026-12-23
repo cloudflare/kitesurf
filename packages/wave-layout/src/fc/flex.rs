@@ -747,7 +747,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         fragment.set_last_baseline(last_baseline);
     }
     ctx.fragments.set_ink_overflow(container_frag, ink);
-    let scroll = scroll_size(border_rect, padding, mode, dir, is_row, cross_reverse, max_x, max_y, min_x, min_y);
+    let scroll = scroll_size(border_rect, padding, mode, dir, (is_row, cross_reverse), (max_x, max_y, min_x, min_y));
     ctx.fragments.set_scroll_overflow(container_frag, scroll);
     if style.position == PositionKind::Sticky {
         let cb_frag = ctx.ancestor_fragment(box_id);
@@ -1457,7 +1457,7 @@ pub(crate) mod helpers {
 
     pub(crate) fn scroll_size(
         border_rect: PhysicalRect, padding: E4, mode: WritingMode, dir: Direction,
-        is_row: bool, cross_reverse: bool, max_x: f32, max_y: f32, min_x: f32, min_y: f32,
+        (is_row, cross_reverse): (bool, bool), (max_x, max_y, min_x, min_y): (f32, f32, f32, f32),
     ) -> PhysicalSize {
         let (pad_l, pad_t) = (padding[3], padding[0]);
         let horizontal = !mode.is_vertical();

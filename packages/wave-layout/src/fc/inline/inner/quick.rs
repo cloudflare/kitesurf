@@ -30,6 +30,7 @@ pub(super) const R_BLOCK_STYLE: u8 = 0;
 pub(super) const R_INLINE_STYLE: u8 = 1;
 pub(super) const R_ELEMENT: u8 = 2;
 pub(super) const R_WORD_NONASCII: u8 = 3;
+pub(super) const R_SPAN: u8 = 4;
 pub(super) const R_BREAK: u8 = 5;
 pub(super) const R_OVERFLOW: u8 = 6;
 pub(super) const R_TAB: u8 = 7;
@@ -2537,6 +2538,7 @@ pub(super) fn line_from_items(
     break_lines(
         alignment,
         items,
+        style,
         inline,
         indent,
         strut_height,
@@ -2615,6 +2617,7 @@ pub(super) fn saved_lines(
     Some(break_lines(
         alignment,
         items,
+        style,
         inline,
         indent,
         strut_height,
