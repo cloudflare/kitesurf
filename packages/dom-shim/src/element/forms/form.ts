@@ -184,27 +184,32 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
     const form = formBehindProxy(this);
     const cached = elementsCollections.get(form);
     if (cached) return cached;
-    const coll = makeHtmlCollection<HTMLFormControlsCollection>(() => {
-      const out: Element[] = [];
-      const seen = new Set<Element>();
-      for (const control of formListedDescendants(form)) {
-        if (!isOwnedBy(control, form)) continue;
-        out.push(control);
-        seen.add(control);
-      }
-      const isParsed = hasParsedHandle(form);
-      const formId = isParsed ? form.getAttribute("id") : elementAttributes.get.call(form, "id");
-      let addedExternal = false;
-      if (formId && form.isConnected) {
-        for (const e of externalFormControls(form, formId, seen)) {
-          out.push(e);
-          seen.add(e);
-          addedExternal = true;
+    const coll = makeHtmlCollection<HTMLFormControlsCollection>(
+      () => {
+        const out: Element[] = [];
+        const seen = new Set<Element>();
+        for (const control of formListedDescendants(form)) {
+          if (!isOwnedBy(control, form)) continue;
+          out.push(control);
+          seen.add(control);
         }
-      }
-      if (addedExternal) out.sort(compareTreeOrder);
-      return out;
-    }, HTMLFormControlsCollectionCls);
+        const isParsed = hasParsedHandle(form);
+        const formId = isParsed ? form.getAttribute("id") : elementAttributes.get.call(form, "id");
+        let addedExternal = false;
+        if (formId && form.isConnected) {
+          for (const e of externalFormControls(form, formId, seen)) {
+            out.push(e);
+            seen.add(e);
+            addedExternal = true;
+          }
+        }
+        if (addedExternal) out.sort(compareTreeOrder);
+        return out;
+      },
+      HTMLFormControlsCollectionCls,
+      undefined,
+      "form",
+    );
     elementsCollections.set(form, coll);
     return coll;
   }

@@ -89,6 +89,7 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
       () => selectOptions(this),
       HTMLOptionsCollectionCls,
       OPTIONS_OWNER_SYM ? { [OPTIONS_OWNER_SYM]: this } : undefined,
+      "tree",
     );
     optionsCache.set(this, coll);
     return coll;
@@ -140,7 +141,7 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
     resyncSelectLabel(this);
   }
   get selectedOptions() {
-    return makeHtmlCollection(() => selectedOptionsOf(this));
+    return makeHtmlCollection(() => selectedOptionsOf(this), undefined, undefined, "select");
   }
   get value() {
     const first = selectedOptionsOf(this)[0];

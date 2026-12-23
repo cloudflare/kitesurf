@@ -11,6 +11,9 @@ import { MutationObserverImpl } from "../src/mutations/observer.js";
 import type { NodeBase } from "../src/node-base.js";
 import { liveWrapper } from "../src/registries.js";
 import { elementFor, liveDocument } from "../src/state.js";
+import type { HTMLFormElement } from "../src/element/forms/form.js";
+import type { HTMLFieldSetElement } from "../src/element/forms/fieldset.js";
+import type { HTMLOptionElement, HTMLSelectElement } from "../src/element/forms/select.js";
 import { FakeDom, FIRST_ID } from "./fake-dom.js";
 
 const LIST_ID = FIRST_ID;
@@ -250,4 +253,217 @@ it("each dataset stands for its own element", () => {
   ]);
   expect(() => Reflect.set(b, "a-b", "x")).toThrow(DOMException);
   expect(["rowIndex" in b, "rowIndex" in a]).toEqual([true, false]);
+});
+
+it("getElementsByClassName refreshes on class and tree changes only", () => {
+  const body = liveDocument().body;
+  if (!body) throw new Error("no body");
+  const div = make("div");
+  body.append(div);
+  const rows = body.getElementsByClassName("row");
+  expect(rows.length).toBe(0);
+  div.setAttribute("class", "row");
+  expect(Array.from(rows)).toEqual([div]);
+  div.setAttribute("title", "x");
+  div.setAttribute("data-x", "y");
+  expect(Array.from(rows)).toEqual([div]);
+  div.className = "row alt";
+  expect(rows.length).toBe(1);
+  div.classList.add("extra");
+  expect(rows.length).toBe(1);
+  const classAttr = div.getAttributeNode("class");
+  if (!classAttr) throw new Error("no class attribute");
+  classAttr.value = "other";
+  expect(rows.length).toBe(0);
+  div.className = "row";
+  expect(rows.length).toBe(1);
+  const removed = div.getAttributeNode("class");
+  if (!removed) throw new Error("no class attribute");
+  div.removeAttributeNode(removed);
+  expect(rows.length).toBe(0);
+  const another = make("div");
+  another.className = "row";
+  body.append(another);
+  expect(rows.length).toBe(1);
+  another.remove();
+  expect(rows.length).toBe(0);
+  div.className = "row";
+  expect(rows.length).toBe(1);
+  expect(Reflect.get(rows, "fresh")).toBeUndefined();
+  div.id = "fresh";
+  expect(Reflect.get(rows, "fresh")).toBe(div);
+  div.id = "";
+  div.setAttribute("name", "named");
+  expect(Reflect.get(rows, "named")).toBe(div);
+  div.setAttribute("title", "z");
+  expect(Reflect.get(rows, "named")).toBe(div);
+});
+
+it("form.elements and fieldset.elements refresh on relevant changes", () => {
+  const body = liveDocument().body;
+  if (!body) throw new Error("no body");
+  const form = make("form") as HTMLFormElement;
+  form.id = "f";
+  body.append(form);
+  const first = make("input");
+  first.setAttribute("name", "a");
+  const second = make("input");
+  second.setAttribute("name", "b");
+  form.append(first, second);
+  const external = make("input");
+  external.setAttribute("form", "f");
+  external.setAttribute("name", "ext");
+  body.append(external);
+  const els = form.elements;
+  expect(els.length).toBe(3);
+  expect(Reflect.get(els, "a")).toBe(first);
+  first.setAttribute("title", "x");
+  expect(els.length).toBe(3);
+  expect(Reflect.get(els, "a")).toBe(first);
+  first.setAttribute("type", "checkbox");
+  expect(els.length).toBe(3);
+  first.setAttribute("name", "c");
+  expect(Reflect.get(els, "a")).toBeUndefined();
+  expect(Reflect.get(els, "c")).toBe(first);
+  form.id = "g";
+  expect(els.length).toBe(2);
+  external.setAttribute("form", "g");
+  expect(els.length).toBe(3);
+  external.setAttribute("form", "other");
+  expect(els.length).toBe(2);
+  external.setAttribute("form", "g");
+  expect(els.length).toBe(3);
+  const added = make("button");
+  form.append(added);
+  expect(els.length).toBe(4);
+  added.remove();
+  expect(els.length).toBe(3);
+  const radio1 = make("input");
+  radio1.setAttribute("type", "radio");
+  radio1.setAttribute("name", "r");
+  radio1.setAttribute("value", "one");
+  const radio2 = make("input");
+  radio2.setAttribute("type", "radio");
+  radio2.setAttribute("name", "r");
+  radio2.setAttribute("value", "two");
+  form.append(radio1, radio2);
+  const radios = form.elements.namedItem("r");
+  expect(radios).not.toBeNull();
+  if (!radios || !("length" in radios)) throw new Error("no radio list");
+  expect(radios.length).toBe(2);
+  radio2.setAttribute("name", "other");
+  const single = form.elements.namedItem("r");
+  expect(single).toBe(radio1);
+  radio2.setAttribute("name", "r");
+  const again = form.elements.namedItem("r");
+  if (!again || !("length" in again)) throw new Error("no radio list");
+  expect(again.length).toBe(2);
+
+  const fieldset = make("fieldset") as HTMLFieldSetElement;
+  body.append(fieldset);
+  const control = make("input");
+  fieldset.append(control);
+  const controls = fieldset.elements;
+  expect(controls.length).toBe(1);
+  control.setAttribute("title", "x");
+  expect(controls.length).toBe(1);
+  const extra = make("button");
+  fieldset.append(extra);
+  expect(controls.length).toBe(2);
+  extra.remove();
+  expect(controls.length).toBe(1);
+});
+
+it("select.options and selectedOptions refresh on relevant changes", () => {
+  const body = liveDocument().body;
+  if (!body) throw new Error("no body");
+  const makeSelect = (): { select: HTMLSelectElement; options: HTMLOptionElement[] } => {
+    const select = make("select") as HTMLSelectElement;
+    body.append(select);
+    const options = ["a", "b", "c"].map((value) => {
+      const option = make("option") as HTMLOptionElement;
+      option.value = value;
+      option.textContent = value.toUpperCase();
+      select.append(option);
+      return option;
+    });
+    return { select, options };
+  };
+
+  const one = makeSelect();
+  const options = one.select.options;
+  expect(options.length).toBe(3);
+  one.options[0].setAttribute("title", "x");
+  expect(options.length).toBe(3);
+  expect(options[1]).toBe(one.options[1]);
+  one.options[0].selected = true;
+  expect(options.length).toBe(3);
+  expect(options[1]).toBe(one.options[1]);
+  const selected = one.select.selectedOptions;
+  expect(selected.length).toBe(1);
+  expect(selected[0]).toBe(one.options[0]);
+  one.options[1].selected = true;
+  expect(selected[0]).toBe(one.options[1]);
+  one.options[2].setAttribute("selected", "");
+  expect(selected[0]).toBe(one.options[2]);
+  one.select.setAttribute("multiple", "");
+  one.options[0].selected = true;
+  expect(selected.length).toBe(2);
+  expect(Array.from(selected)).toEqual([one.options[0], one.options[2]]);
+
+  const two = makeSelect();
+  const twoSelected = two.select.selectedOptions;
+  expect(twoSelected[0]).toBe(two.options[0]);
+  two.select.size = 2;
+  expect(twoSelected.length).toBe(0);
+
+  const three = makeSelect();
+  const threeSelected = three.select.selectedOptions;
+  expect(threeSelected[0]).toBe(three.options[0]);
+  three.options[0].setAttribute("disabled", "");
+  expect(threeSelected[0]).toBe(three.options[1]);
+});
+
+it("document element lists refresh on tree and name changes", () => {
+  const body = liveDocument().body;
+  if (!body) throw new Error("no body");
+  const doc = liveDocument();
+  const forms = doc.forms;
+  const images = doc.images;
+  const scripts = doc.scripts;
+  const embeds = doc.embeds;
+  const applets = doc.applets;
+  const anchors = doc.anchors;
+  expect([
+    forms.length,
+    images.length,
+    scripts.length,
+    embeds.length,
+    applets.length,
+    anchors.length,
+  ]).toEqual([0, 0, 0, 0, 0, 0]);
+  const form = make("form");
+  const img = make("img");
+  const script = make("script");
+  const embed = make("embed");
+  body.append(form, img, script, embed);
+  expect([forms.length, images.length, scripts.length, embeds.length, applets.length]).toEqual([
+    1, 1, 1, 1, 0,
+  ]);
+  const anchor = make("a");
+  body.append(anchor);
+  expect(anchors.length).toBe(0);
+  anchor.setAttribute("name", "top");
+  expect(anchors.length).toBe(1);
+  expect(anchors[0]).toBe(anchor);
+  anchor.setAttribute("name", "other");
+  expect(anchors.length).toBe(1);
+  expect(anchors[0]).toBe(anchor);
+  anchor.removeAttribute("name");
+  expect(anchors.length).toBe(0);
+  form.remove();
+  img.remove();
+  script.remove();
+  embed.remove();
+  expect([forms.length, images.length, scripts.length, embeds.length]).toEqual([0, 0, 0, 0]);
 });

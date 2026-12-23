@@ -7,6 +7,8 @@ import type { Element } from "../src/element/index.js";
 import { buildDocument } from "../src/index.js";
 import { MutationObserverImpl } from "../src/mutations/observer.js";
 import { elementFor, liveDocument } from "../src/state.js";
+import type { HTMLFormElement } from "../src/element/forms/form.js";
+import type { HTMLOptionElement, HTMLSelectElement } from "../src/element/forms/select.js";
 import { FakeDom, FIRST_ID } from "./fake-dom.js";
 
 const LIST_ID = FIRST_ID;
@@ -23,9 +25,6 @@ class PageDom extends FakeDom {
   // there to the page of the running test.
   override setAttribute(id: number, name: string, value: string): boolean {
     return FakeDom.prototype.setAttribute.call(page, id, name, value);
-  }
-  querySelectorAllInSubtree(root: number, name: string): number[] {
-    return this.descendantsOf(root).filter((id) => this.nodes[id].localName === name);
   }
 }
 
@@ -83,6 +82,38 @@ type Prepare = (list: Element, size: number) => () => void;
 
 const appendRows: Prepare = (list, size) => () => {
   for (let i = 0; i < size; i++) list.appendChild(make("li"));
+};
+
+const prepareGetByClass: Prepare = (list, size) => {
+  for (let i = 0; i < size; i++) list.children[i].className = "row";
+  return () => {
+    const rows = list.getElementsByClassName("row");
+    for (let i = 0; i < rows.length; i++) rows[i].setAttribute("title", "x");
+  };
+};
+
+const prepareFormElements: Prepare = (list, size) => {
+  const form = liveDocument().createElement("form") as HTMLFormElement;
+  list.append(form);
+  for (let i = 0; i < size; i++) form.append(liveDocument().createElement("input"));
+  return () => {
+    const els = form.elements;
+    for (let i = 0; i < els.length; i++) els[i].setAttribute("title", "x");
+  };
+};
+
+const prepareSelectOptions: Prepare = (list, size) => {
+  const select = liveDocument().createElement("select") as HTMLSelectElement;
+  list.append(select);
+  for (let i = 0; i < size; i++) {
+    const option = liveDocument().createElement("option") as HTMLOptionElement;
+    option.value = `v${i}`;
+    select.append(option);
+  }
+  return () => {
+    const options = select.options;
+    for (let i = 0; i < options.length; i++) options[i].setAttribute("title", "x");
+  };
 };
 
 const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
@@ -184,6 +215,9 @@ const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
       for (let i = 0; i < rows.length; i++) rows[i].setAttribute("title", "x");
     },
   ],
+  ["writing an attribute of every element of a class by its index", 4, prepareGetByClass],
+  ["writing an attribute of every form control by its index", 4, prepareFormElements],
+  ["writing an attribute of every select option by its index", 4, prepareSelectOptions],
   // The range lives until it is collected, and every later removal would have to look at it. So no
   // case may come after this one.
   [

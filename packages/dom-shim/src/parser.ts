@@ -6,7 +6,15 @@
 // the document's own handle.
 
 import type { DomHandle, XmlDocument } from "../../core/pkg/kitesurf_core";
-import { dom, liveDocument, nodeFor, pageUrl, opts, withNamedAccess } from "./state.js";
+import {
+  dom,
+  liveDocument,
+  makeClassCollection,
+  nodeFor,
+  pageUrl,
+  opts,
+  withNamedAccess,
+} from "./state.js";
 import {
   deferReactions,
   queueAdopted,
@@ -61,7 +69,6 @@ import { Element } from "./element/element.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
 import {
   AttrCls,
-  makeHtmlCollection,
   makeNodeList,
   makeTreeCollection,
   NodeListCls,
@@ -832,7 +839,7 @@ abstract class ParsedTreeNode extends KsEventTarget {
     const selector = classes.map((name) => `.${cssEscape(name)}`).join("");
     const read = () => (selector === "" ? [] : queryAll(this, selector));
     const member = () => this.getElementsByClassName(names);
-    return asParsed(makeHtmlCollection(() => asElements(listed(this, read, member))));
+    return asParsed(makeClassCollection(() => asElements(listed(this, read, member))));
   }
 
   appendChild<T extends AdoptableNode | null | undefined>(child: T): T {
@@ -919,14 +926,14 @@ function writeAttribute(
   const { handle } = changeablePlaceOf(element).source;
   if (namespaceURI) handle.setAttributeNS(element._id, namespaceURI, name, text);
   else handle.setAttribute(element._id, name, text);
-  noteParsedChange(false);
+  noteParsedChange(false, namespaceURI ? undefined : name);
 }
 
 // Takes the name as the element has it. One from XML can have capitals, which a removal by name
 // folds in an HTML document.
 function dropAttribute(element: ParsedElement, name: string): void {
   changeablePlaceOf(element).source.handle.removeAttribute(element._id, name);
-  noteParsedChange(false);
+  noteParsedChange(false, name);
 }
 
 const readAttributes = (element: ParsedElement): ParsedAttribute[] =>

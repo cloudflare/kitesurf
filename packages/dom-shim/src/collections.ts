@@ -35,6 +35,7 @@ import {
   type RuleStyleDeclarationStore,
   nodeFor,
   isElementNode,
+  type CollectionSeqKind,
 } from "./state.js";
 import { recordOp } from "./record.js";
 import {
@@ -61,7 +62,7 @@ import {
   cssEscape,
   cssString,
 } from "./util/strings.js";
-import { bumpMutationSeq } from "./mutations/seq.js";
+import { bumpMutationSeq, collectionSeq, exposedNamesSeq } from "./mutations/seq.js";
 import {
   hasChildListObserver,
   queueEngineMicrotask,
@@ -309,6 +310,8 @@ function takeTreeRead(reads: TreeReads, seq: number): boolean {
   return reads.treeReads++ < MAX_TREE_READS;
 }
 
+const CURRENT_SEQ = Symbol("currentSeq");
+
 // What a live NodeList lists, and the traps of its proxy. Frameworks read `childNodes` of every
 // element, so one object does both and there is no closure for each list.
 class LiveNodeList implements NodeListSource, ProxyHandler<NodeListCls>, TreeReads {
@@ -322,12 +325,12 @@ class LiveNodeList implements NodeListSource, ProxyHandler<NodeListCls>, TreeRea
   constructor(source: number | (() => NodeBase[])) {
     this.#source = source;
   }
-  #currentSeq(): number {
+  [CURRENT_SEQ](): number {
     const state = ksState();
     return (typeof this.#source === "number" ? state.childSeq : state.mutationSeq) | 0;
   }
   items(): NodeBase[] {
-    const seq = this.#currentSeq();
+    const seq = this[CURRENT_SEQ]();
     if (this.#list === null || this.#seq !== seq) {
       this.#list = typeof this.#source === "number" ? childrenOf(this.#source) : this.#source();
       this.#seq = seq;
@@ -338,7 +341,7 @@ class LiveNodeList implements NodeListSource, ProxyHandler<NodeListCls>, TreeRea
   // it answers all reads until the next change.
   #treeParent(): number {
     if (typeof this.#source !== "number") return -1;
-    const seq = this.#currentSeq();
+    const seq = ksState().childSeq | 0;
     return this.#seq !== seq && takeTreeRead(this, seq) ? this.#source : -1;
   }
 
@@ -385,6 +388,17 @@ class LiveNodeList implements NodeListSource, ProxyHandler<NodeListCls>, TreeRea
   }
 }
 
+class ScopedNodeList extends LiveNodeList {
+  readonly #seqKind: CollectionSeqKind;
+  constructor(source: () => NodeBase[], seqKind: CollectionSeqKind) {
+    super(source);
+    this.#seqKind = seqKind;
+  }
+  override [CURRENT_SEQ](): number {
+    return collectionSeq(this.#seqKind);
+  }
+}
+
 function childrenOf(id: number): NodeBase[] {
   const children: NodeBase[] = [];
   for (const childId of dom.childIds(id)) {
@@ -400,12 +414,17 @@ function makeNodeList<T extends NodeBase = NodeBase>(source: number | (() => T[]
 function makeNodeList<L extends NodeListCls>(
   source: number | (() => NodeBase[]),
   cls: { prototype: L },
+  seqKind?: CollectionSeqKind,
 ): L;
 function makeNodeList(
   source: number | (() => NodeBase[]),
   cls: { prototype: NodeListCls } = NodeListCls,
+  seqKind?: CollectionSeqKind,
 ): NodeListCls {
-  const live = new LiveNodeList(source);
+  const live =
+    seqKind !== undefined && typeof source === "function"
+      ? new ScopedNodeList(source, seqKind)
+      : new LiveNodeList(source);
   const target: NodeListCls = Object.create(cls.prototype);
   const proxy = new Proxy(target, live);
   nodeListSources.set(proxy, live);
@@ -822,7 +841,7 @@ class HTMLFormControlsCollectionCls
     if (matches.length === 0) return null;
     if (matches.length === 1) return matches[0];
     // A RadioNodeList even when the matches aren't all radios.
-    return makeNodeList(() => namedMatches(memoGetList(state), key), RadioNodeListCls);
+    return makeNodeList(() => namedMatches(memoGetList(state), key), RadioNodeListCls, "form");
   }
 }
 // The named property read uses this even if the page replaces the method.
@@ -1054,7 +1073,7 @@ function namedValue(
 function makeHtmlCollectionFromState(
   getList: (() => Element[]) | null,
   childrenParentId: number,
-  seqKey: HtmlCollectionState["seqKey"],
+  seqKind: CollectionSeqKind,
   protoCls?: HtmlCollectionProto,
   extras?: Record<string | symbol, unknown>,
 ): HtmlCollectionProxyTarget {
@@ -1076,7 +1095,7 @@ function makeHtmlCollectionFromState(
   const state: HtmlCollectionState = {
     getList,
     childrenParentId,
-    seqKey,
+    seqKind,
     treeReadsSeq: -1,
     treeReads: 0,
     protoCls,
@@ -1101,30 +1120,33 @@ function makeHtmlCollection(
   getList: () => Element[],
   protoCls?: undefined,
   extras?: Record<string | symbol, unknown>,
+  seqKind?: CollectionSeqKind,
 ): HtmlCollectionProxyTarget;
 function makeHtmlCollection<T extends HtmlCollectionProxyTarget>(
   getList: () => Element[],
   protoCls: { prototype: T },
   extras?: Record<string | symbol, unknown>,
+  seqKind?: CollectionSeqKind,
 ): T;
 function makeHtmlCollection(
   getList: () => Element[],
   protoCls?: HtmlCollectionProto,
   extras?: Record<string | symbol, unknown>,
+  seqKind: CollectionSeqKind = "mutation",
 ): HtmlCollectionProxyTarget {
-  return makeHtmlCollectionFromState(getList, -1, "mutationSeq", protoCls, extras);
+  return makeHtmlCollectionFromState(getList, -1, seqKind, protoCls, extras);
 }
 
 // For a list that only the tree decides. Pages write attributes of its items in a loop by index,
 // and each write would make the next read search the tree again.
 function makeTreeCollection(getList: () => Element[]): HtmlCollectionProxyTarget {
-  return makeHtmlCollectionFromState(getList, -1, "childSeq");
+  return makeHtmlCollectionFromState(getList, -1, "tree");
 }
 
 // Element and Document `.children` share this id-based path so thousands of cached collections
 // do not allocate a closure and V8 context each.
 function makeChildrenCollection(parentId: number): HtmlCollectionProxyTarget {
-  return makeHtmlCollectionFromState(null, parentId, "childSeq");
+  return makeHtmlCollectionFromState(null, parentId, "tree");
 }
 
 // One record per collection, read by a handler every collection shares: a handler and its
@@ -1132,7 +1154,7 @@ function makeChildrenCollection(parentId: number): HtmlCollectionProxyTarget {
 interface HtmlCollectionState extends TreeReads {
   getList: (() => Element[]) | null;
   childrenParentId: number;
-  seqKey: "mutationSeq" | "childSeq";
+  seqKind: CollectionSeqKind;
   protoCls: HtmlCollectionProto | undefined;
   // Expandos live apart so a property can shadow a live name added later; allocated on first write.
   shadow: Record<PropertyKey, unknown> | null;
@@ -1167,7 +1189,7 @@ function elementChildrenList(parentId: number): Element[] {
 
 function asksTree(s: HtmlCollectionState): boolean {
   if (s.childrenParentId < 0) return false;
-  const curSeq = ksState()[s.seqKey] | 0;
+  const curSeq = ksState().childSeq | 0;
   return s.cachedSeq !== curSeq && takeTreeRead(s, curSeq);
 }
 
@@ -1182,7 +1204,7 @@ function collectionItem(s: HtmlCollectionState, index: number): Element | undefi
 }
 
 function memoGetList(s: HtmlCollectionState): Element[] {
-  const curSeq = ksState()[s.seqKey] | 0;
+  const curSeq = collectionSeq(s.seqKind);
   if (s.cachedList !== null && s.cachedSeq === curSeq) return s.cachedList;
   s.cachedList = s.getList !== null ? s.getList() : elementChildrenList(s.childrenParentId);
   s.cachedSeq = curSeq;
@@ -1190,7 +1212,7 @@ function memoGetList(s: HtmlCollectionState): Element[] {
 }
 
 function memoExposedNames(s: HtmlCollectionState, list: Element[]): string[] {
-  const curSeq = ksState().mutationSeq | 0;
+  const curSeq = exposedNamesSeq(s.seqKind);
   if (s.cachedNames !== null && s.cachedNamesSeq === curSeq) return s.cachedNames;
   s.cachedNames = exposedNames(list);
   s.cachedNamesSeq = curSeq;

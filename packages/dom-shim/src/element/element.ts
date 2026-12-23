@@ -22,7 +22,7 @@ import {
   makeNamedNodeMap,
   createElementInternal,
   elementDocument,
-  makeHtmlCollection,
+  makeClassCollection,
   makeTreeCollection,
   makeChildrenCollection,
   elementFor,
@@ -2188,9 +2188,9 @@ class Element extends NodeBase implements Idl.Element {
     const cls = String(name)
       .split(/[\t\n\f\r ]+/)
       .filter(Boolean);
-    if (cls.length === 0) return makeHtmlCollection(() => []);
+    if (cls.length === 0) return makeTreeCollection(() => []);
     const sel = cls.map((c) => "." + cssEscape(c)).join("");
-    return makeHtmlCollection(() => {
+    return makeClassCollection(() => {
       try {
         return Array.from<Element>(scopedQuerySelectorAll(id, sel));
       } catch {

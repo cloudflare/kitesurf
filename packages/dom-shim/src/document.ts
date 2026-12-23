@@ -19,6 +19,7 @@ import {
   makeNodeList,
   makeHtmlCollection,
   makeTreeCollection,
+  makeClassCollection,
   makeChildrenCollection,
   activeElement,
   readyState,
@@ -849,7 +850,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   // document.forms is a live, tree-ordered collection with indexed and
   // named access by id or name.
   get forms() {
-    return makeHtmlCollection(() => {
+    return makeTreeCollection(() => {
       const ids = dom.querySelectorAll("form");
       const out: Element[] = [];
       for (const id of ids) {
@@ -860,11 +861,11 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     });
   }
   get applets() {
-    return makeHtmlCollection(() => []);
+    return makeTreeCollection(() => []);
   }
   // Plugins never render, but pages probe document.embeds.length.
   get embeds() {
-    return makeHtmlCollection(() => {
+    return makeTreeCollection(() => {
       const ids = dom.querySelectorAll("embed");
       const out: Element[] = [];
       for (const id of ids) {
@@ -875,7 +876,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     });
   }
   get scripts() {
-    return makeHtmlCollection(() => {
+    return makeTreeCollection(() => {
       const ids = dom.querySelectorAll("script");
       const out: Element[] = [];
       for (const id of ids) {
@@ -886,7 +887,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     });
   }
   get images() {
-    return makeHtmlCollection(() => {
+    return makeTreeCollection(() => {
       const ids = dom.querySelectorAll("img");
       const out: Element[] = [];
       for (const id of ids) {
@@ -908,15 +909,20 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     });
   }
   get anchors() {
-    return makeHtmlCollection(() => {
-      const ids = dom.querySelectorAll("a[name]");
-      const out: Element[] = [];
-      for (const id of ids) {
-        const n = elementFor(id);
-        if (n) out.push(n);
-      }
-      return out;
-    });
+    return makeHtmlCollection(
+      () => {
+        const ids = dom.querySelectorAll("a[name]");
+        const out: Element[] = [];
+        for (const id of ids) {
+          const n = elementFor(id);
+          if (n) out.push(n);
+        }
+        return out;
+      },
+      undefined,
+      undefined,
+      "name",
+    );
   }
   // One live list per document, one sheet per <style> or stylesheet <link>.
   // CSS-in-JS libraries iterate it at boot. insertRule mirrors rules into
@@ -1026,9 +1032,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const cls = String(name)
       .split(/[\t\n\f\r ]+/)
       .filter(Boolean);
-    if (cls.length === 0) return makeHtmlCollection(() => []);
+    if (cls.length === 0) return makeTreeCollection(() => []);
     const sel = cls.map((c) => "." + cssEscape(c)).join("");
-    return makeHtmlCollection(() => {
+    return makeClassCollection(() => {
       try {
         return Array.from<Element>(scopedQuerySelectorAll(DOCUMENT_ID, sel));
       } catch {

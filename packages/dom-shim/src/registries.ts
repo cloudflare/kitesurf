@@ -138,28 +138,31 @@ export function visibleInputValue(el: { _id: number; value: string | number }): 
   return String(el.value);
 }
 
-export let selectednessWrites = 0;
+export let selectSeq = 0;
+export function bumpSelectSeq(): void {
+  selectSeq = (selectSeq + 1) | 0;
+}
 export class SelectednessMap<K, V> extends Map<K, V> {
   override set(key: K, value: V): this {
-    selectednessWrites++;
+    bumpSelectSeq();
     return super.set(key, value);
   }
   override delete(key: K): boolean {
-    selectednessWrites++;
+    bumpSelectSeq();
     return super.delete(key);
   }
   override clear(): void {
-    selectednessWrites++;
+    bumpSelectSeq();
     super.clear();
   }
 }
 export class SelectednessWeakMap<K extends object, V> extends WeakMap<K, V> {
   override set(key: K, value: V): this {
-    selectednessWrites++;
+    bumpSelectSeq();
     return super.set(key, value);
   }
   override delete(key: K): boolean {
-    selectednessWrites++;
+    bumpSelectSeq();
     return super.delete(key);
   }
 }
