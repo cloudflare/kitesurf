@@ -201,7 +201,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         }
     }
 
-    pub(super) fn has_pseudos(&self, node: NodeId) -> bool {
+    pub(super) fn has_pseudos(&mut self, node: NodeId) -> bool {
         self.styles.pseudo(node, PseudoElement::Before).is_some()
             || self.styles.pseudo(node, PseudoElement::After).is_some()
     }

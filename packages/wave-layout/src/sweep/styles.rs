@@ -63,6 +63,8 @@ pub(super) struct Styles<'a> {
     doc: &'a Document,
     ids: FxHashMap<usize, u32>,
     list: Vec<SweepStyle>,
+    /// Role of a `::before` or `::after` box, by the address of that pseudo's computed style.
+    pseudo_roles: FxHashMap<usize, Option<Role>>,
 }
 
 impl<'a> Styles<'a> {
@@ -71,6 +73,7 @@ impl<'a> Styles<'a> {
             doc,
             ids: FxHashMap::default(),
             list: Vec::new(),
+            pseudo_roles: FxHashMap::default(),
         }
     }
 
@@ -119,12 +122,19 @@ impl<'a> Styles<'a> {
     }
 
     /// The style of a box that `::before` or `::after` makes, or `None` if there is no such box.
-    pub(super) fn pseudo(&self, node: NodeId, pseudo: PseudoElement) -> Option<Role> {
+    pub(super) fn pseudo(&mut self, node: NodeId, pseudo: PseudoElement) -> Option<Role> {
         let el = self.doc.element(node)?;
         let data = el.stylo_data.borrow();
-        let style = extract_box_style(data.styles.pseudos.get(&pseudo)?);
+        let computed = data.styles.pseudos.get(&pseudo)?;
+        let key: *const style::properties::ComputedValues = &**computed;
+        if let Some(&role) = self.pseudo_roles.get(&(key as usize)) {
+            return role;
+        }
+        let style = extract_box_style(computed);
         let is_shown = style.display != DisplayMode::None && !style.content_none();
-        is_shown.then(|| box_role(&style))
+        let role = is_shown.then(|| box_role(&style));
+        self.pseudo_roles.insert(key as usize, role);
+        role
     }
 }
 
