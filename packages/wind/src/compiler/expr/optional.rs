@@ -44,15 +44,20 @@ impl Compiler<'_> {
     }
 
     pub(crate) fn emit_optional_chain(&mut self, expr: ExprId, dst: u8) -> Result<(), JsError> {
+        let span = self.arena.expr(expr).span;
         let fail = self.new_label();
         let done = self.new_label();
         self.emit_chain_node(expr, dst, None, fail)?;
-        self.emit_jmp_label(done, self.arena.expr(expr).span);
+        self.bind_chain_fail(dst, fail, done, span);
+        Ok(())
+    }
+
+    /// Binds the failure path of a chain, which yields `undefined`, behind its success jump.
+    fn bind_chain_fail(&mut self, dst: u8, fail: usize, done: usize, span: Span) {
+        self.emit_jmp_label(done, span);
         self.bind_label(fail);
-        let span = self.arena.expr(expr).span;
         self.emit_undefined(dst, span);
         self.bind_label(done);
-        Ok(())
     }
 
     /// Emits one link of a chain. A nullish `?.` base jumps to `fail`. `pair` is the start of the
@@ -127,9 +132,7 @@ impl Compiler<'_> {
         let first = self.alloc_temps(argc.map_or(1, u16::from), span)?;
         debug_assert_eq!(first, base + 2);
         if let Some(argc) = argc {
-            for (reg, &arg) in (first..).zip(arg_ids) {
-                self.compile_expr_to(arg, reg)?;
-            }
+            self.emit_call_args(first, arg_ids, false, span)?;
             self.emit_abc(Opcode::Call, base, argc, 0, span);
         } else {
             self.emit_argument_array(first, arg_ids, span)?;
@@ -157,7 +160,13 @@ impl Compiler<'_> {
             optional,
         } = self.arena.expr(callee).kind
         else {
-            return self.emit_chain_plain_callee(callee, base, fail, span);
+            let inner = unwrap_paren(self.arena, callee);
+            if self.is_dynamic_name(inner)? {
+                return self.emit_callee(inner, base, span);
+            }
+            self.emit_chain_node(callee, base, Some(base), fail)?;
+            self.emit_undefined(base + 1, span);
+            return Ok(());
         };
         if matches!(self.arena.expr(object).kind, ExprKind::Super) {
             return self.emit_super_callee(base, property, span);
@@ -181,26 +190,7 @@ impl Compiler<'_> {
         let fail = self.new_label();
         let done = self.new_label();
         self.emit_chain_callee(inner, base, fail, span)?;
-        self.emit_jmp_label(done, span);
-        self.bind_label(fail);
-        self.emit_undefined(base, span);
-        self.bind_label(done);
-        Ok(())
-    }
-
-    fn emit_chain_plain_callee(
-        &mut self,
-        callee: ExprId,
-        base: u8,
-        fail: usize,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let inner = unwrap_paren(self.arena, callee);
-        if self.is_dynamic_name(inner)? {
-            return self.emit_callee(inner, base, span);
-        }
-        self.emit_chain_node(callee, base, Some(base), fail)?;
-        self.emit_undefined(base + 1, span);
+        self.bind_chain_fail(base, fail, done, span);
         Ok(())
     }
 
@@ -212,27 +202,9 @@ impl Compiler<'_> {
         span: Span,
     ) -> Result<(), JsError> {
         match property {
-            MemberProp::Ident(atom) => {
-                if let Some(slot) = self.ic_slot(atom) {
-                    self.emit_abc(Opcode::GetPropIc, dst, obj, slot, span);
-                    return Ok(());
-                }
-                let mark = self.temp_mark();
-                let key = self.alloc_temp(span)?;
-                self.emit_atom_key_const(atom, key, span)?;
-                self.emit_abc(Opcode::GetElem, dst, obj, key, span);
-                self.free_temps(mark);
-                Ok(())
-            }
+            MemberProp::Ident(atom) => self.emit_atom_get(dst, obj, atom, false, span),
             MemberProp::Private(atom) => self.emit_private_get(dst, obj, atom, span),
-            MemberProp::Expr(key_expr) => {
-                let mark = self.temp_mark();
-                let key = self.alloc_temp(span)?;
-                self.compile_expr_to(key_expr, key)?;
-                self.emit_abc(Opcode::GetElem, dst, obj, key, span);
-                self.free_temps(mark);
-                Ok(())
-            }
+            MemberProp::Expr(key_expr) => self.emit_computed_get(dst, obj, key_expr, span),
         }
     }
 }

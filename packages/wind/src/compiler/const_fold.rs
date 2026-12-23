@@ -31,6 +31,10 @@ fn const_to_i32(value: Value) -> Option<i32> {
     const_number(value).map(to_int32)
 }
 
+pub(crate) fn bool_value(value: bool) -> Value {
+    if value { Value::TRUE } else { Value::FALSE }
+}
+
 /// Whether two constants that are not strings are equal under `==`, or `===` when `strict`.
 pub(crate) fn const_equals(left: Value, right: Value, strict: bool) -> bool {
     if left.is_nullish() || right.is_nullish() {
@@ -54,11 +58,7 @@ pub(crate) fn eval_const_unary(op: UnaryOp, value: Value) -> Option<Value> {
     match op {
         UnaryOp::Plus => Some(Value::from_number(const_number(value)?)),
         UnaryOp::Minus => Some(Value::from_number(-const_number(value)?)),
-        UnaryOp::Not => Some(if const_truthy(value) {
-            Value::FALSE
-        } else {
-            Value::TRUE
-        }),
+        UnaryOp::Not => Some(bool_value(!const_truthy(value))),
         UnaryOp::BitNot => Some(Value::from_i32(!const_to_i32(value)?)),
         _ => None,
     }
@@ -80,42 +80,32 @@ pub(crate) fn const_truthy(value: Value) -> bool {
 
 pub(crate) fn eval_const_binary(op: BinaryOp, left: Value, right: Value) -> Option<Value> {
     if let (Some(a), Some(b)) = (const_number(left), const_number(right)) {
+        let (li, ri) = (const_to_i32(left)?, const_to_i32(right)?);
         return match op {
             BinaryOp::Add => Some(Value::from_number(a + b)),
             BinaryOp::Sub => Some(Value::from_number(a - b)),
             BinaryOp::Mul => Some(Value::from_number(a * b)),
             BinaryOp::Div => Some(Value::from_number(a / b)),
             BinaryOp::Mod => Some(Value::from_number(a % b)),
-            BinaryOp::Shl => Some(Value::from_i32(
-                const_to_i32(left)? << (const_to_i32(right)? as u32 & 31),
-            )),
-            BinaryOp::Shr => Some(Value::from_i32(
-                const_to_i32(left)? >> (const_to_i32(right)? as u32 & 31),
-            )),
-            BinaryOp::Ushr => {
-                let shift = const_to_i32(right)? as u32 & 31;
-                Some(Value::from_number(f64::from(
-                    (const_to_i32(left)? as u32) >> shift,
-                )))
-            }
-            BinaryOp::BitAnd => Some(Value::from_i32(const_to_i32(left)? & const_to_i32(right)?)),
-            BinaryOp::BitOr => Some(Value::from_i32(const_to_i32(left)? | const_to_i32(right)?)),
-            BinaryOp::BitXor => Some(Value::from_i32(const_to_i32(left)? ^ const_to_i32(right)?)),
-            BinaryOp::StrictEq => Some(if a == b { Value::TRUE } else { Value::FALSE }),
-            BinaryOp::StrictNeq => Some(if a != b { Value::TRUE } else { Value::FALSE }),
-            BinaryOp::Lt => Some(if a < b { Value::TRUE } else { Value::FALSE }),
-            BinaryOp::Le => Some(if a <= b { Value::TRUE } else { Value::FALSE }),
-            BinaryOp::Gt => Some(if a > b { Value::TRUE } else { Value::FALSE }),
-            BinaryOp::Ge => Some(if a >= b { Value::TRUE } else { Value::FALSE }),
+            BinaryOp::Shl => Some(Value::from_i32(li << (ri as u32 & 31))),
+            BinaryOp::Shr => Some(Value::from_i32(li >> (ri as u32 & 31))),
+            BinaryOp::Ushr => Some(Value::from_number(f64::from(
+                (li as u32) >> (ri as u32 & 31),
+            ))),
+            BinaryOp::BitAnd => Some(Value::from_i32(li & ri)),
+            BinaryOp::BitOr => Some(Value::from_i32(li | ri)),
+            BinaryOp::BitXor => Some(Value::from_i32(li ^ ri)),
+            BinaryOp::StrictEq => Some(bool_value(a == b)),
+            BinaryOp::StrictNeq => Some(bool_value(a != b)),
+            BinaryOp::Lt => Some(bool_value(a < b)),
+            BinaryOp::Le => Some(bool_value(a <= b)),
+            BinaryOp::Gt => Some(bool_value(a > b)),
+            BinaryOp::Ge => Some(bool_value(a >= b)),
             _ => None,
         };
     }
     if op == BinaryOp::StrictEq {
-        return Some(if const_equals(left, right, true) {
-            Value::TRUE
-        } else {
-            Value::FALSE
-        });
+        return Some(bool_value(const_equals(left, right, true)));
     }
     None
 }
@@ -216,7 +206,7 @@ impl<'a> Compiler<'a> {
         let at = node.span.start;
         match node.kind {
             ExprKind::Number(number) => Some(Value::from_number(number)),
-            ExprKind::Boolean(value) => Some(if value { Value::TRUE } else { Value::FALSE }),
+            ExprKind::Boolean(value) => Some(bool_value(value)),
             ExprKind::Null => Some(Value::NULL),
             ExprKind::Paren { inner } => self.eval_const_expr_depth(inner, owner, depth + 1),
             ExprKind::Identifier(atom) => self.const_binding_value_from(owner, atom, at),

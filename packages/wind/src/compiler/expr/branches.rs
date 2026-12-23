@@ -87,7 +87,8 @@ impl Compiler<'_> {
             } => return self.emit_branch(arg, label, !when, span),
             ExprKind::Logical { op, left, right }
                 if op != LogicalOp::Nullish
-                    && self.logical_chain_length(id) <= CHAIN_LOOP_THRESHOLD =>
+                    && self.chain_length(id, super::chains::ChainLink::Logical)
+                        <= CHAIN_LOOP_THRESHOLD =>
             {
                 // `a && b` is false as soon as `a` is, and `a || b` is true as soon as `a` is.
                 // Otherwise `b` decides alone.
@@ -204,7 +205,14 @@ impl Compiler<'_> {
             }
             // The name of a type is never equal to anything but the same text, so older code
             // that tests it with `==` gets the same answer from `===`.
-            let strict = test == CompareTest::StrictEq || self.is_typeof(value);
+            let strict = test == CompareTest::StrictEq
+                || matches!(
+                    self.arena.expr(unwrap_paren(self.arena, value)).kind,
+                    ExprKind::Unary {
+                        op: UnaryOp::Typeof,
+                        ..
+                    }
+                );
             let Some(constant) = self
                 .strict_constant(constant)?
                 .filter(|constant| strict || constant.is_nullish())
@@ -229,17 +237,6 @@ impl Compiler<'_> {
             return Ok(true);
         }
         Ok(false)
-    }
-
-    fn is_typeof(&self, expr: ExprId) -> bool {
-        let kind = &self.arena.expr(unwrap_paren(self.arena, expr)).kind;
-        matches!(
-            kind,
-            ExprKind::Unary {
-                op: UnaryOp::Typeof,
-                ..
-            }
-        )
     }
 
     /// Returns the constant that `expr` always is, in the form that all equal numbers share.

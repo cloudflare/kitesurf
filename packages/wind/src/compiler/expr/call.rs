@@ -26,6 +26,120 @@ impl<'a> Compiler<'a> {
             .any(|&id| matches!(self.arena.expr(id).kind, ExprKind::Spread { .. }))
     }
 
+    /// Emits a property load through a fresh key temp when there is no inline cache slot.
+    pub(crate) fn emit_atom_get_fallback(
+        &mut self,
+        dst: u8,
+        obj: u8,
+        atom: Atom,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let key = self.alloc_temp(span)?;
+        self.emit_atom_key_const(atom, key, span)?;
+        self.emit_abc(Opcode::GetElem, dst, obj, key, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    /// Loads a named property, taking an inline cache slot when `reusable` allows sharing one.
+    pub(crate) fn emit_atom_get(
+        &mut self,
+        dst: u8,
+        obj: u8,
+        atom: Atom,
+        reusable: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let slot = match reusable {
+            true => self.reusable_ic_slot(atom),
+            false => self.ic_slot(atom),
+        };
+        match slot {
+            Some(slot) => {
+                self.emit_abc(Opcode::GetPropIc, dst, obj, slot, span);
+                Ok(())
+            }
+            None => self.emit_atom_get_fallback(dst, obj, atom, span),
+        }
+    }
+
+    /// Loads a computed property through a temporary key register.
+    pub(crate) fn emit_computed_get(
+        &mut self,
+        dst: u8,
+        obj: u8,
+        key_expr: ExprId,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let key = self.alloc_temp(span)?;
+        self.compile_expr_to(key_expr, key)?;
+        self.emit_abc(Opcode::GetElem, dst, obj, key, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    /// Compiles call arguments into the window starting at `first`, wrapping non-spread ones
+    /// when the call flattens spread arguments.
+    pub(crate) fn emit_call_args(
+        &mut self,
+        first: u8,
+        arg_ids: &[ExprId],
+        wrap: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        for (index, &arg) in arg_ids.iter().enumerate() {
+            let reg = first + index as u8;
+            if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {
+                self.compile_expr_to(inner, reg)?;
+            } else {
+                self.compile_expr_to(arg, reg)?;
+                if wrap {
+                    self.wrap_spread_argument(reg, span);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Finishes a call whose function is in `base` with a spread argument array at `base + 2`.
+    fn emit_spread_tail(
+        &mut self,
+        dst: u8,
+        base: u8,
+        arg_ids: &[ExprId],
+        want_result: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        self.emit_argument_array(base + 2, arg_ids, span)?;
+        let payload = u32::from(base + 2) | (1u32 << 8) | (1u32 << 16);
+        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+        if want_result {
+            self.emit_mov(dst, base, span);
+        }
+        Ok(())
+    }
+
+    /// Finishes a non-spread call whose function is in `base` and receiver in `base + 1`.
+    fn emit_call_tail(
+        &mut self,
+        dst: u8,
+        base: u8,
+        argc: u16,
+        arg_ids: &[ExprId],
+        slot: Option<u8>,
+        span: Span,
+    ) -> Result<(), JsError> {
+        self.emit_call_args(base + 2, arg_ids, false, span)?;
+        match slot {
+            Some(slot) => self.emit_abc(Opcode::CallMethodIc, base, argc as u8, slot, span),
+            None => self.emit_abc(Opcode::Call, base, argc as u8, 0, span),
+        }
+        self.emit_mov(dst, base, span);
+        Ok(())
+    }
+
     /// Reuses an existing inline cache slot for `atom` before allocating another.
     pub(crate) fn reusable_ic_slot(&mut self, atom: Atom) -> Option<u8> {
         if let Some(slot) = self.ctx().shared_ic_slot(atom) {
@@ -169,7 +283,9 @@ impl<'a> Compiler<'a> {
         let index = self.alloc_temp(span)?;
         // A copy such as `[...list]` is complete after one instruction. Any later element is
         // stored on its own.
-        let items = if let Some(arg) = self.leading_spread(items) {
+        let items = if let Some(ArrayElem::Expr(id)) = items.first()
+            && let ExprKind::Spread { arg } = self.arena.expr(*id).kind
+        {
             self.emit_spread_array(target, arg, span)?;
             if items.len() > 1 {
                 self.emit_array_length(index, target, span)?;
@@ -182,44 +298,20 @@ impl<'a> Compiler<'a> {
         };
         for elem in items {
             let elem_mark = self.temp_mark();
-            match elem {
-                ArrayElem::Hole => {
-                    let value = self.alloc_temp(span)?;
-                    self.emit_load_prim(PrimKind::Empty, value, span);
-                    self.emit_abc(Opcode::SetElem, target, index, value, span);
-                    self.emit_abci(Opcode::AddIntImm, index, index, 1, span);
-                }
-                ArrayElem::Expr(id) => {
-                    if let ExprKind::Spread { arg } = self.arena.expr(*id).kind {
-                        self.emit_spread_append(target, index, arg, span)?;
-                    } else {
-                        let value = if let Some(reg) = self.try_direct_local(*id)? {
-                            reg
-                        } else {
-                            let reg = self.alloc_temp(span)?;
-                            self.compile_expr_to(*id, reg)?;
-                            reg
-                        };
-                        self.emit_abc(Opcode::SetElem, target, index, value, span);
-                        self.emit_abci(Opcode::AddIntImm, index, index, 1, span);
-                    }
-                }
+            if let ArrayElem::Expr(id) = elem
+                && let ExprKind::Spread { arg } = self.arena.expr(*id).kind
+            {
+                self.emit_spread_append(target, index, arg, span)?;
+            } else {
+                let value = self.array_elem_reg(elem, span)?;
+                self.emit_abc(Opcode::SetElem, target, index, value, span);
+                self.emit_abci(Opcode::AddIntImm, index, index, 1, span);
             }
             self.free_temps(elem_mark);
         }
         self.emit_mov(dst, target, span);
         self.free_temps(mark);
         Ok(())
-    }
-
-    fn leading_spread(&self, items: &[ArrayElem]) -> Option<ExprId> {
-        let Some(ArrayElem::Expr(id)) = items.first() else {
-            return None;
-        };
-        match self.arena.expr(*id).kind {
-            ExprKind::Spread { arg } => Some(arg),
-            _ => None,
-        }
     }
 
     fn emit_spread_array(&mut self, dst: u8, arg: ExprId, span: Span) -> Result<(), JsError> {
@@ -233,17 +325,8 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_array_length(&mut self, dst: u8, array: u8, span: Span) -> Result<(), JsError> {
-        let mark = self.temp_mark();
         let length_atom = self.atoms.intern("length");
-        if let Some(slot) = self.reusable_ic_slot(length_atom) {
-            self.emit_abc(Opcode::GetPropIc, dst, array, slot, span);
-        } else {
-            let key = self.alloc_temp(span)?;
-            self.emit_atom_key_const(length_atom, key, span)?;
-            self.emit_abc(Opcode::GetElem, dst, array, key, span);
-        }
-        self.free_temps(mark);
-        Ok(())
+        self.emit_atom_get(dst, array, length_atom, true, span)
     }
 
     fn emit_spread_append(
@@ -345,30 +428,41 @@ impl<'a> Compiler<'a> {
             }
             self.free_temps(elem_mark);
         }
-        if target != dst {
-            self.emit_mov(dst, target, span);
-        }
+        self.emit_mov(dst, target, span);
         self.free_temps(mark);
         Ok(())
     }
 
-    /// Large `callee(args...)` via `CallSpread` with one array argument holder.
-    pub(crate) fn emit_large_plain_call(
+    /// Large call via `CallSpread` with one array argument holder.
+    pub(crate) fn emit_large_call(
         &mut self,
         dst: u8,
-        callee: ExprId,
+        callee: super::LargeCall,
         arg_ids: &[ExprId],
+        want_result: bool,
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let base = self.alloc_temps(3, span)?;
-        self.emit_callee(callee, base, span)?;
-        self.emit_argument_array(base + 2, arg_ids, span)?;
-        let payload = u32::from(base + 2) | (1u32 << 8) | (1u32 << 16);
-        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
-        if base != dst {
-            self.emit_mov(dst, base, span);
+        match callee {
+            super::LargeCall::Plain(callee) => self.emit_callee(callee, base, span)?,
+            super::LargeCall::Method { object, atom } => {
+                self.compile_expr_to(object, base + 1)?;
+                self.emit_atom_get(base, base + 1, atom, true, span)?;
+            }
+            super::LargeCall::Computed { object, key } => {
+                self.compile_expr_to(object, base + 1)?;
+                self.emit_computed_get(base, base + 1, key, span)?;
+            }
+            super::LargeCall::Private { object, raw } => {
+                self.compile_expr_to(object, base + 1)?;
+                self.emit_private_get(base, base + 1, raw, span)?;
+            }
+            super::LargeCall::Super(property) => {
+                self.emit_super_callee(base, property, span)?;
+            }
         }
+        self.emit_spread_tail(dst, base, arg_ids, want_result, span)?;
         self.free_temps(mark);
         Ok(())
     }
@@ -430,8 +524,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    /// Large `o.m(args...)` (Member Ident, non-optional, non-super). Returns the base register;
-    /// the caller owns the outer temp mark (discarded calls pass `want_result = false`).
+    /// Large `o.m(args...)` (Member Ident, non-optional, non-super).
     pub(crate) fn emit_large_method_call(
         &mut self,
         dst: u8,
@@ -439,7 +532,7 @@ impl<'a> Compiler<'a> {
         arg_ids: &[ExprId],
         want_result: bool,
         span: Span,
-    ) -> Result<u8, JsError> {
+    ) -> Result<(), JsError> {
         let ExprKind::Member {
             object, property, ..
         } = self.arena.expr(callee).kind
@@ -449,74 +542,8 @@ impl<'a> Compiler<'a> {
         let MemberProp::Ident(atom) = property else {
             return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
         };
-        let base = self.alloc_temps(3, span)?;
-        self.compile_expr_to(object, base + 1)?;
-        if let Some(slot) = self.reusable_ic_slot(atom) {
-            self.emit_abc(Opcode::GetPropIc, base, base + 1, slot, span);
-        } else {
-            let inner = self.temp_mark();
-            let key = self.alloc_temp(span)?;
-            self.emit_atom_key_const(atom, key, span)?;
-            self.emit_abc(Opcode::GetElem, base, base + 1, key, span);
-            self.free_temps(inner);
-        }
-        self.emit_argument_array(base + 2, arg_ids, span)?;
-        let payload = u32::from(base + 2) | (1u32 << 8) | (1u32 << 16);
-        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
-        if want_result && base != dst {
-            self.emit_mov(dst, base, span);
-        }
-        Ok(base)
-    }
-
-    /// Large `o[k](args...)` via CallSpread with one array argument holder.
-    pub(crate) fn emit_large_computed_method_call(
-        &mut self,
-        dst: u8,
-        object: ExprId,
-        key_expr: ExprId,
-        arg_ids: &[ExprId],
-        span: Span,
-    ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let base = self.alloc_temps(3, span)?;
-        self.compile_expr_to(object, base + 1)?;
-        let key_mark = self.temp_mark();
-        let key = self.alloc_temp(span)?;
-        self.compile_expr_to(key_expr, key)?;
-        self.emit_abc(Opcode::GetElem, base, base + 1, key, span);
-        self.free_temps(key_mark);
-        self.emit_argument_array(base + 2, arg_ids, span)?;
-        let payload = u32::from(base + 2) | (1u32 << 8) | (1u32 << 16);
-        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
-        if base != dst {
-            self.emit_mov(dst, base, span);
-        }
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    /// Large `o.#m(args...)` via CallSpread with one array argument holder.
-    pub(crate) fn emit_large_private_method_call(
-        &mut self,
-        dst: u8,
-        object: ExprId,
-        raw: Atom,
-        arg_ids: &[ExprId],
-        span: Span,
-    ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let base = self.alloc_temps(3, span)?;
-        self.compile_expr_to(object, base + 1)?;
-        self.emit_private_get(base, base + 1, raw, span)?;
-        self.emit_argument_array(base + 2, arg_ids, span)?;
-        let payload = u32::from(base + 2) | (1u32 << 8) | (1u32 << 16);
-        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
-        if base != dst {
-            self.emit_mov(dst, base, span);
-        }
-        self.free_temps(mark);
-        Ok(())
+        let call = super::LargeCall::Method { object, atom };
+        self.emit_large_call(dst, call, arg_ids, want_result, span)
     }
 
     pub(super) fn emit_computed_method_call(
@@ -531,19 +558,17 @@ impl<'a> Compiler<'a> {
         let arg_ids = arena.expr_items(args);
         let argc = arg_ids.len() as u16;
         if !self.temps_fit(2 + argc) {
-            return self.emit_large_computed_method_call(dst, object, key_expr, arg_ids, span);
+            let call = super::LargeCall::Computed {
+                object,
+                key: key_expr,
+            };
+            return self.emit_large_call(dst, call, arg_ids, true, span);
         }
         let mark = self.temp_mark();
         let base = self.alloc_temps(2 + argc, span)?;
         self.compile_expr_to(object, base + 1)?;
         self.emit_element_of(base, (base + 1, key_expr), false, span, span)?;
-        for (index, &arg) in arg_ids.iter().enumerate() {
-            self.compile_expr_to(arg, base + 2 + index as u8)?;
-        }
-        self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
-        if base != dst {
-            self.emit_mov(dst, base, span);
-        }
+        self.emit_call_tail(dst, base, argc, arg_ids, None, span)?;
         self.free_temps(mark);
         Ok(())
     }
@@ -560,7 +585,8 @@ impl<'a> Compiler<'a> {
         let arg_ids = arena.expr_items(args);
         let argc = arg_ids.len() as u16;
         if !self.temps_fit(2 + argc) {
-            return self.emit_large_private_method_call(dst, object, raw, arg_ids, span);
+            let call = super::LargeCall::Private { object, raw };
+            return self.emit_large_call(dst, call, arg_ids, true, span);
         }
         let mark = self.temp_mark();
         let base = self.alloc_temps(2 + argc, span)?;
@@ -570,16 +596,7 @@ impl<'a> Compiler<'a> {
             self.emit_private_get(base, base + 1, raw, span)?;
         }
         let slot = self.load_method_before(base, slot, arg_ids, span)?;
-        for (index, &arg) in arg_ids.iter().enumerate() {
-            self.compile_expr_to(arg, base + 2 + index as u8)?;
-        }
-        match slot {
-            Some(slot) => self.emit_abc(Opcode::CallMethodIc, base, argc as u8, slot, span),
-            None => self.emit_abc(Opcode::Call, base, argc as u8, 0, span),
-        }
-        if base != dst {
-            self.emit_mov(dst, base, span);
-        }
+        self.emit_call_tail(dst, base, argc, arg_ids, slot, span)?;
         self.free_temps(mark);
         Ok(())
     }
