@@ -105,6 +105,8 @@ const ANY_RECEIVER: BrandCheck = { own: () => true, other: isNodeLike };
 
 export const BRANDED_NODE = { brandOps: true, brandDuck: true, brandAttrs: true } as const;
 
+const unwrappedOps = new WeakMap<Function, Function>();
+
 // The wrappers are method shorthand: a function expression would have a prototype property and
 // could be called with new, which tells a page that an operation is not native.
 function brandWrapOp(
@@ -150,6 +152,7 @@ function brandWrapOp(
     configurable: true,
   });
   markBrandWrapped(wrapped);
+  unwrappedOps.set(wrapped, fn);
   return wrapped;
 }
 
@@ -490,27 +493,33 @@ export function installAsOwn(
         newDesc.get = desc.get;
         newDesc.set = desc.set;
       } else if (typeof desc.value === "function" && isBrandWrapped(desc.value)) {
-        const sourceFn = desc.value as Function;
-        const { forward } = {
-          forward(this: unknown): unknown {
-            // eslint-disable-next-line prefer-rest-params
-            return sourceFn.apply(this, arguments);
-          },
-        };
-        Object.defineProperty(forward, "name", {
-          value: sourceFn.name,
-          writable: false,
-          enumerable: false,
-          configurable: true,
-        });
-        Object.defineProperty(forward, "length", {
-          value: sourceFn.length,
-          writable: false,
-          enumerable: false,
-          configurable: true,
-        });
-        newDesc.value = forward;
-        newDesc.writable = true;
+        const raw = unwrappedOps.get(desc.value);
+        if (raw !== undefined) {
+          newDesc.value = raw;
+          newDesc.writable = true;
+        } else {
+          const sourceFn = desc.value as Function;
+          const { forward } = {
+            forward(this: unknown): unknown {
+              // eslint-disable-next-line prefer-rest-params
+              return sourceFn.apply(this, arguments);
+            },
+          };
+          Object.defineProperty(forward, "name", {
+            value: sourceFn.name,
+            writable: false,
+            enumerable: false,
+            configurable: true,
+          });
+          Object.defineProperty(forward, "length", {
+            value: sourceFn.length,
+            writable: false,
+            enumerable: false,
+            configurable: true,
+          });
+          newDesc.value = forward;
+          newDesc.writable = true;
+        }
       } else {
         newDesc.value = desc.value;
         newDesc.writable = true;

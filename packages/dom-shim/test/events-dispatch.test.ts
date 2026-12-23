@@ -4,6 +4,7 @@
 
 import { afterEach, expect, it, vi } from "vitest";
 import { buildDocument, resetInlineHandlerHydration } from "../src/index.js";
+import { Element, HTMLElement } from "../src/element/index.js";
 import { liveDocument, WINDOW_KEY } from "../src/state.js";
 import {
   addListener,
@@ -15,7 +16,7 @@ import {
   setIdlHandler,
   tagCallbackRealm,
 } from "../src/events/dispatch.js";
-import { EMPTY_ROOT_CHAIN, KsEvent } from "../src/events/event.js";
+import { EMPTY_ROOT_CHAIN, KsEvent, KsMouseEvent } from "../src/events/event.js";
 import { collectGarbage } from "./collect-garbage.js";
 import { FakeDom } from "./fake-dom.js";
 
@@ -34,8 +35,20 @@ function freshTarget() {
   };
 }
 
+let activePage: FakeDom | null = null;
+
+class PageDom extends FakeDom {
+  override setAttribute(id: number, name: string, value: string): boolean {
+    return FakeDom.prototype.setAttribute.call(activePage ?? this, id, name, value);
+  }
+  override removeAttribute(id: number, name: string): boolean {
+    return FakeDom.prototype.removeAttribute.call(activePage ?? this, id, name);
+  }
+}
+
 function makePage(): FakeDom {
-  const page = new FakeDom();
+  const page = new PageDom();
+  activePage = page;
   // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- partial DomHandle fixture.
   const handle = page as unknown as Parameters<typeof buildDocument>[0];
   buildDocument(handle, { pageUrl: "https://example.test/", initialCookieString: "" });
@@ -306,6 +319,97 @@ it("replaces IDL handlers in order, isolates them from listeners, and clears con
   cleared.dispatchEvent(new KsEvent("click"));
   expect(seen).toEqual(["listener"]);
   expect(Reflect.get(cleared, "onclick")).toBe(null);
+});
+
+it("skips window proxy named access on clicks and hydrates window-forwarded attributes", () => {
+  const page = makePage();
+  const querySelectorAll = vi.spyOn(page, "querySelectorAll");
+  const getElementById = vi.spyOn(page, "getElementById");
+  const body = liveDocument().body;
+  if (!body) throw new Error("missing body");
+
+  const button = liveDocument().createElement("button");
+  body.appendChild(button);
+  button.click();
+  const sibling = liveDocument().createElement("span");
+  body.appendChild(sibling);
+  body.removeChild(sibling);
+  button.click();
+
+  expect(querySelectorAll.mock.calls.filter(([selector]) => selector === "iframe")).toEqual([]);
+  expect(getElementById.mock.calls.filter(([id]) => id === "getAttribute")).toEqual([]);
+
+  let loads = 0;
+  vi.stubGlobal("onBodyLoad", () => {
+    loads += 1;
+  });
+  vi.stubGlobal("onload", null);
+  body.setAttribute("onload", "onBodyLoad()");
+  dispatchOnKey(WINDOW_KEY, new KsEvent("load"));
+  expect(loads).toBe(1);
+  expect(getElementById.mock.calls.filter(([id]) => id === "getAttribute")).toEqual([]);
+});
+
+it("skips disabled reads on non-disableable tags, activates checkboxes once, and brand-checks click", () => {
+  const page = makePage();
+  const attributeList = vi.spyOn(page, "attributeList");
+  const body = liveDocument().body;
+  if (!body) throw new Error("missing body");
+
+  const anchor = liveDocument().createElement("a");
+  const span = liveDocument().createElement("span");
+  anchor.setAttribute("disabled", "");
+  span.setAttribute("disabled", "");
+  Reflect.set(anchor, "onclick", () => {});
+  Reflect.set(span, "onclick", () => {});
+  let anchorClicks = 0;
+  let spanClicks = 0;
+  anchor.addEventListener("click", (event) => {
+    anchorClicks += 1;
+    event.preventDefault();
+  });
+  span.addEventListener("click", () => {
+    spanClicks += 1;
+  });
+  body.append(anchor, span);
+  attributeList.mockClear();
+  anchor.click();
+  span.click();
+  expect(anchorClicks).toBe(1);
+  expect(spanClicks).toBe(1);
+  expect(attributeList.mock.calls.filter(([id]) => id === anchor._id || id === span._id)).toEqual(
+    [],
+  );
+
+  const button = liveDocument().createElement("button");
+  button.setAttribute("disabled", "");
+  let buttonClicks = 0;
+  button.addEventListener("click", () => {
+    buttonClicks += 1;
+  });
+  body.appendChild(button);
+  button.click();
+  expect(buttonClicks).toBe(0);
+
+  const input = liveDocument().createElement("input");
+  input.setAttribute("type", "checkbox");
+  body.appendChild(input);
+  const events: string[] = [];
+  for (const type of ["click", "input", "change"]) {
+    input.addEventListener(type, () => events.push(type));
+  }
+  input.click();
+  expect(input.checked).toBe(true);
+  expect(events).toEqual(["click", "input", "change"]);
+  events.length = 0;
+  input.dispatchEvent(new KsMouseEvent("click"));
+  expect(input.checked).toBe(false);
+  expect(events).toEqual(["click", "input", "change"]);
+
+  expect(HTMLElement.prototype.click).not.toBe(Element.prototype.click);
+  expect(HTMLElement.prototype.click.name).toBe("click");
+  expect(HTMLElement.prototype.click.length).toBe(0);
+  expect(() => HTMLElement.prototype.click.call({})).toThrow(TypeError);
 });
 
 it("collects detached object targets that have listeners and IDL handlers", async () => {

@@ -62,7 +62,7 @@ import {
 import { hasLayoutBox, isContentSkipped, getRect } from "../layout/cheap.js";
 import { isToolFormActive, isToolSubmitActive } from "../model-context.js";
 import { maybeScheduleSlotchange } from "../events/slotchange.js";
-import { dispatchTrustedEvent } from "../events/dispatch.js";
+import { dispatchOnKey, dispatchTrustedEvent } from "../events/dispatch.js";
 import {
   installConnectedNamedGlobals,
   namedGlobalIdOf,
@@ -135,6 +135,7 @@ import {
 } from "../events/event.js";
 import {
   NodeBase,
+  KEYED_BY_OBJECT,
   isTemplateElement,
   ensureTemplateContent,
   subtreeHasCachedWrapper,
@@ -696,30 +697,62 @@ function runCheckableClickActivation<T>(el: Element, ev: Idl.Event, dispatch: ()
   return result;
 }
 
+const SYNTHETIC_CLICK_INIT = {
+  bubbles: true,
+  cancelable: true,
+  composed: true,
+  pointerId: -1,
+  pointerType: "",
+};
+
+function isDisableableTag(tag: string): boolean {
+  return (
+    tag === "BUTTON" ||
+    tag === "INPUT" ||
+    tag === "SELECT" ||
+    tag === "TEXTAREA" ||
+    tag === "FIELDSET" ||
+    tag === "OPTGROUP" ||
+    tag === "OPTION" ||
+    tag.indexOf("-") >= 0
+  );
+}
+
 // The forwarded click runs this same algorithm directly, not a page-replaceable control.click().
 // Forwarding data stays on the call stack so reentrant or later scripted clicks cannot inherit it.
 function runClickSteps(el: Element, forwarded: ForwardedClick | null): void {
   const tag = (el.nodeName || "").toUpperCase();
 
   // Disabled controls skip click. Limitation: a disabled fieldset ancestor does not.
-  if (el.disabled === true) {
+  if (isDisableableTag(tag) && el.disabled === true) {
     return;
   }
 
   // A click not caused by a pointing device has pointerId -1 and no pointerType.
   // https://w3c.github.io/pointerevents/#click-auxclick-and-contextmenu
-  const ev = new KsPointerEvent("click", {
-    bubbles: true,
-    cancelable: true,
-    composed: true,
-    pointerId: -1,
-    pointerType: "",
-    ...(forwarded ? forwarded.init : {}),
-  });
-  runCheckableClickActivation(el, ev, () => {
-    if (forwarded && forwarded.trusted) dispatchTrustedEvent(el, ev);
-    else el.dispatchEvent(ev);
-  });
+  const ev = new KsPointerEvent(
+    "click",
+    forwarded ? { ...SYNTHETIC_CLICK_INIT, ...forwarded.init } : SYNTHETIC_CLICK_INIT,
+  );
+  const useDirectNode =
+    !forwarded &&
+    typeof el._id === "number" &&
+    el._id >= 0 &&
+    !el[KEYED_BY_OBJECT] &&
+    elementFor(el._id) === el;
+  if (tag === "INPUT") {
+    runCheckableClickActivation(el, ev, () => {
+      if (forwarded && forwarded.trusted) dispatchTrustedEvent(el, ev);
+      else if (useDirectNode) dispatchOnKey(el._id, ev);
+      else el.dispatchEvent(ev);
+    });
+  } else if (forwarded && forwarded.trusted) {
+    dispatchTrustedEvent(el, ev);
+  } else if (useDirectNode) {
+    dispatchOnKey(el._id, ev);
+  } else {
+    el.dispatchEvent(ev);
+  }
 
   if (!ev.defaultPrevented && tag === "A") {
     const rawHref = el.getAttribute && el.getAttribute("href");
@@ -2404,7 +2437,11 @@ class Element extends NodeBase implements Idl.Element {
   // or its summary ancestor instead of through the dispatch path.
   // https://html.spec.whatwg.org/#dom-click
   override dispatchEvent(event: Idl.Event): boolean {
-    if (event instanceof KsMouseEvent && event.type === "click") {
+    if (
+      event instanceof KsMouseEvent &&
+      event.type === "click" &&
+      (this.nodeName === "INPUT" || this.nodeName === "input")
+    ) {
       return runCheckableClickActivation(this, event, () => super.dispatchEvent(event));
     }
     return super.dispatchEvent(event);
