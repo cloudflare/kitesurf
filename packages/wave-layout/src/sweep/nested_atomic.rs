@@ -15,10 +15,7 @@ use crate::geometry::{PhysicalEdges, PhysicalSize, WritingMode};
 use crate::style_extract::{BoxStyle, DisplayMode, OverflowMode};
 use crate::sweep::flow::resolve_in;
 use crate::sweep::island::{Island, Reason};
-use crate::sweep::record::{
-    BlockRecord, NO_BASELINE, NO_RECORD, RECORD_ATOMIC, RECORD_DEAD, RECORD_ISLAND,
-    RECORD_POSITIONED,
-};
+use crate::sweep::record::{BlockRecord, RECORD_ATOMIC, NO_BASELINE};
 use crate::sweep::replaced;
 
 fn margins_of(style: &BoxStyle, basis: f32) -> PhysicalEdges {
@@ -79,58 +76,6 @@ fn container_baseline(
 }
 
 impl Sweep<'_, '_> {
-    /// The baseline of the last in-flow line in the record `root` and its descendants.
-    fn last_line_baseline(&self, root: u32) -> Option<f32> {
-        let end = self.records.blocks.get(root)?.end;
-        let mut best: Option<(f32, f32)> = None;
-        for index in 0..self.records.paragraphs.len() {
-            let Some(paragraph) = self.records.paragraphs.get(index) else {
-                continue;
-            };
-            if paragraph.height <= 0.0 || paragraph.last_baseline.is_nan() {
-                continue;
-            }
-            if paragraph.block < root || paragraph.block >= end {
-                continue;
-            }
-            let Some(block) = self.records.blocks.get(paragraph.block) else {
-                continue;
-            };
-            if block.flags & (RECORD_POSITIONED | RECORD_DEAD | RECORD_ISLAND) != 0 {
-                continue;
-            }
-            let mut at = block.parent;
-            let mut y = 0.0;
-            let mut ok = paragraph.block == root;
-            for _ in 0..64 {
-                if ok || at == root {
-                    ok = true;
-                    break;
-                }
-                let Some(parent) = self.records.blocks.get(at) else {
-                    break;
-                };
-                if parent.flags & (RECORD_POSITIONED | RECORD_DEAD | RECORD_ISLAND) != 0 {
-                    break;
-                }
-                y += parent.y;
-                at = parent.parent;
-                if at == NO_RECORD {
-                    break;
-                }
-            }
-            if !ok {
-                continue;
-            }
-            let top = y + block.y + paragraph.y;
-            let bottom = top + paragraph.height;
-            if best.is_none_or(|(last, _)| bottom >= last) {
-                best = Some((bottom, top + paragraph.last_baseline));
-            }
-        }
-        best.map(|(_, baseline)| baseline)
-    }
-
     fn atomic_space(
         &self,
         style: &BoxStyle,
@@ -295,7 +240,6 @@ impl Sweep<'_, '_> {
         space.replaced_block = None;
         space.annotation_space = 0.0;
         self.work.roots.push(space.clone());
-        self.in_atomic += 1;
         let laid = if flex {
             let id = self
                 .islands
@@ -306,7 +250,6 @@ impl Sweep<'_, '_> {
         } else {
             self.nested(node, style_id, parent, used)
         };
-        self.in_atomic -= 1;
         self.work.roots.pop();
         let record = laid?;
         let root = self
@@ -325,10 +268,7 @@ impl Sweep<'_, '_> {
         let (first, last) = if style.hides_baselines() {
             (f32::NAN, f32::NAN)
         } else {
-            let last = self
-                .last_line_baseline(record)
-                .unwrap_or(root.last_baseline);
-            (root.first_baseline, last)
+            (root.first_baseline, root.last_baseline)
         };
         let baseline = container_baseline(
             root.height,

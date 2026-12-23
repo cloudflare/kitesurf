@@ -131,9 +131,6 @@ impl Sweep<'_, '_> {
     /// `Some(true)` for a block inside open inline elements, `Some(false)` for one outside them,
     /// and `None` when the inline chain cannot be split.
     fn block_inside_inline(&mut self, container: NodeId, node: NodeId, style: u32) -> Option<bool> {
-        if self.in_atomic != 0 {
-            return None;
-        }
         let Some(el) = self.doc.element(node) else {
             return Some(false);
         };
@@ -155,9 +152,6 @@ impl Sweep<'_, '_> {
         run: &Run,
         style: u32,
     ) -> Result<Option<Option<NodeId>>, ()> {
-        if self.in_atomic != 0 {
-            return Err(());
-        }
         if let Some(block) = run.split_at {
             let chain = self.split_chain(container, block, style)?;
             return Ok((!chain.is_empty()).then_some(run.first));
