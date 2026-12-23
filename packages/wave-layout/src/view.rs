@@ -6,11 +6,11 @@ use smallvec::SmallVec;
 use wave_dom::NodeId;
 
 use crate::box_tree::BoxTree;
-use crate::fragment::{FragmentPayload, FragmentTree, LineItem};
-use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
+use crate::fragment::{DetailedGridInfo, FragmentPayload, FragmentTree, LineItem};
+use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::query::{self, ScrollState};
 use crate::round_grid::RoundBackup;
-use crate::{FragmentId, LayoutEngine};
+use crate::{BoxId, FragmentId, LayoutEngine};
 
 #[derive(Clone, Copy)]
 pub struct LayoutView<'a> {
@@ -182,12 +182,57 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
+    pub fn padding_box(self, piece: Piece) -> Option<Rounded> {
+        let fragment = self.fragments.get(piece.0)?;
+        Some(Rounded(fragment.padding_rect(self.fragments)))
+    }
+
+    #[inline]
     pub fn edges(self, piece: Piece) -> Option<Edges> {
         let fragment = self.fragments.get(piece.0)?;
         Some(Edges {
             border: fragment.border(self.fragments),
             padding: fragment.padding(self.fragments),
         })
+    }
+
+    #[inline]
+    pub fn margin(self, piece: Piece) -> Option<PhysicalEdges> {
+        let fragment = self.fragments.get(piece.0)?;
+        Some(fragment.margin(self.fragments))
+    }
+
+    #[inline]
+    pub fn box_id(self, piece: Piece) -> Option<BoxId> {
+        Some(self.fragments.get(piece.0)?.box_id)
+    }
+
+    #[inline]
+    pub fn anchor_zero_axes(self, piece: Piece) -> Option<u8> {
+        Some(self.fragments.get(piece.0)?.anchor_zero_axes())
+    }
+
+    #[inline]
+    pub fn grid_piece(self, node: NodeId) -> Option<Piece> {
+        self.fragments
+            .fragments_for_node(node)
+            .iter()
+            .copied()
+            .find(|&id| {
+                self.fragments
+                    .get(id)
+                    .is_some_and(|f| matches!(f.payload(), FragmentPayload::Grid(_)))
+            })
+            .map(Piece)
+    }
+
+    #[inline]
+    pub fn grid_info(self, piece: Piece) -> Option<&'a DetailedGridInfo> {
+        let fragment = self.fragments.get(piece.0)?;
+        let FragmentPayload::Grid(index) = fragment.payload() else {
+            return None;
+        };
+        self.fragments.grid_info(index)
     }
 
     #[inline]
@@ -287,6 +332,26 @@ impl<'a> LayoutView<'a> {
     #[inline]
     pub fn sticky_resolved_insets(self, node: NodeId) -> Option<[Option<f32>; 4]> {
         query::sticky_resolved_insets(self.fragments, node)
+    }
+
+    #[inline]
+    pub fn sticky_raw_insets(
+        self,
+        node: NodeId,
+        viewport: PhysicalSize,
+    ) -> Option<[Option<f32>; 4]> {
+        let piece = self
+            .fragments
+            .fragments_for_node(node)
+            .iter()
+            .copied()
+            .find_map(|id| {
+                let fragment = self.fragments.get(id)?;
+                matches!(fragment.payload(), FragmentPayload::Sticky(_)).then_some(Piece(id))
+            })?;
+        let fragment = self.fragments.get(piece.0)?;
+        let box_style = self.boxes.style(fragment.box_id)?;
+        query::sticky_raw_insets(self.fragments, node, box_style.inset, viewport)
     }
 
     #[inline]

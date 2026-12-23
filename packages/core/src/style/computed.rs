@@ -13,10 +13,10 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wave_dom::flat_tree;
 use wave_dom::{Document, NodeId};
-use wave_layout::fragment::FragmentPayload;
 use wave_layout::style_extract::{
     BoxStyle, DisplayMode, GridLine, GridLineNameList, GridTrackList, PositionKind, TrackSize,
 };
+use wave_layout::view::Rounded;
 
 use crate::style::cssom::cssom_property_name;
 use crate::wave_doc::WaveDoc;
@@ -78,22 +78,13 @@ struct ExpandedAxis {
 }
 
 fn grid_template_resolved(doc: &WaveDoc, node_id: NodeId, columns: bool) -> Option<String> {
-    let tree = doc.layout.fragments();
-    let frag_id = tree
-        .fragments_for_node(node_id)
-        .iter()
-        .copied()
-        .find(|&id| {
-            tree.get(id)
-                .is_some_and(|f| matches!(f.payload(), FragmentPayload::Grid(_)))
-        })?;
-    let fragment = tree.get(frag_id)?;
-    let FragmentPayload::Grid(index) = fragment.payload() else {
-        return None;
-    };
-    let info = tree.grid_info(index)?;
+    let view = doc.layout.view();
+    let piece = view.grid_piece(node_id)?;
+    let info = view.grid_info(piece)?;
     let boxes = doc.layout.boxes();
-    let style = boxes.style(fragment.box_id)?;
+    let box_id = view.box_id(piece)?;
+    let style = boxes.style(box_id)?;
+    let Rounded(border) = view.border_box(piece)?;
     let list = if columns {
         &style.grid_template_columns
     } else {
@@ -108,12 +99,12 @@ fn grid_template_resolved(doc: &WaveDoc, node_id: NodeId, columns: bool) -> Opti
         &info.row_sizes
     };
     let content = if columns {
-        let width = fragment.border_rect.width;
+        let width = border.width;
         let padding = style.padding[1].resolve_or_zero(Some(width))
             + style.padding[3].resolve_or_zero(Some(width));
         (width - padding - style.border[1] - style.border[3]).max(0.0)
     } else {
-        let height = fragment.border_rect.height;
+        let height = border.height;
         let padding = style.padding[0].resolve_or_zero(Some(height))
             + style.padding[2].resolve_or_zero(Some(height));
         (height - padding - style.border[0] - style.border[2]).max(0.0)
@@ -126,7 +117,7 @@ fn grid_template_resolved(doc: &WaveDoc, node_id: NodeId, columns: bool) -> Opti
     let mut expanded = expand_axis(list, content, gap)?;
     expanded.len = expanded.len.max(area_extent(style, columns));
     let explicit_len = expanded.len;
-    let has_items = boxes.children(fragment.box_id).any(|child| {
+    let has_items = boxes.children(box_id).any(|child| {
         boxes.style(child).is_some_and(|child_style| {
             !matches!(
                 child_style.position,
@@ -138,7 +129,7 @@ fn grid_template_resolved(doc: &WaveDoc, node_id: NodeId, columns: bool) -> Opti
         return None;
     }
     let mut least_start = 0isize;
-    for child in boxes.children(fragment.box_id) {
+    for child in boxes.children(box_id) {
         let Some(child_style) = boxes.style(child) else {
             continue;
         };
@@ -948,22 +939,12 @@ impl DomHandle {
 
     /// Sticky insets resolved against the per-axis scrollport before adjustment.
     fn raw_sticky_insets(doc: &WaveDoc, node: NodeId) -> Option<[Option<f32>; 4]> {
-        let tree = doc.layout.fragments();
-        let fragment = tree
-            .fragments_for_node(node)
-            .iter()
-            .copied()
-            .find_map(|frag_id| {
-                let fragment = tree.get(frag_id)?;
-                matches!(fragment.payload(), FragmentPayload::Sticky(_)).then_some(fragment)
-            })?;
-        let box_style = doc.layout.boxes().style(fragment.box_id)?;
         let viewport = doc.viewport();
         let viewport = wave_layout::geometry::PhysicalSize {
             width: viewport.width,
             height: viewport.height,
         };
-        wave_layout::query::sticky_raw_insets(tree, node, box_style.inset, viewport)
+        doc.layout.view().sticky_raw_insets(node, viewport)
     }
 
     // `--name`'s computed value with var() substituted, "" when unset. Scripts parseInt() CSS
@@ -1091,11 +1072,11 @@ fn own_value_longhand(
 }
 
 fn node_layout_size(doc: &WaveDoc, node: NodeId) -> (f32, f32) {
-    let tree = doc.layout.fragments();
-    tree.fragments_for_node(node)
-        .first()
-        .and_then(|&id| tree.get(id))
-        .map_or((0.0, 0.0), |f| (f.border_rect.width, f.border_rect.height))
+    let view = doc.layout.view();
+    view.own_pieces(node)
+        .next()
+        .and_then(|piece| view.border_box(piece))
+        .map_or((0.0, 0.0), |Rounded(rect)| (rect.width, rect.height))
 }
 
 /// Blink's resolved `transform`: `none` without a box, else the matrix of the used size.
@@ -1228,13 +1209,13 @@ fn used_box_metric(
     use style_traits::ToCss as _;
     type CLen = ::style::values::computed::Length;
     let px = |v: f32| CLen::new(if v.is_nan() { 0.0 } else { v }).to_css_string();
-    let tree = doc.layout.fragments();
-    let &frag_id = tree.fragments_for_node(node).first()?;
-    let fragment = tree.get(frag_id)?;
-    let border_rect = fragment.border_rect;
-    let padding = fragment.padding(tree);
-    let border = fragment.border(tree);
-    let margin = fragment.margin(tree);
+    let view = doc.layout.view();
+    let piece = view.own_pieces(node).next()?;
+    let Rounded(border_rect) = view.border_box(piece)?;
+    let edges = view.edges(piece)?;
+    let padding = edges.padding;
+    let border = edges.border;
+    let margin = view.margin(piece)?;
     let wm = WritingMode::new(styles.get_inherited_box());
     let logical_vertical = wm.is_vertical();
     let border_box = *styles.get_box_sizing()
@@ -1305,17 +1286,18 @@ fn used_box_metric(
 
 fn containing_block_size(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32)> {
     use wave_layout::style_extract::PositionKind;
-    let tree = doc.layout.fragments();
+    let view = doc.layout.view();
+    let piece = view.own_pieces(node).next()?;
+    let box_id = view.box_id(piece)?;
+    let parent = view.parent(piece)?;
     let boxes = doc.layout.boxes();
-    let fragment = tree.get(*tree.fragments_for_node(node).first()?)?;
-    let parent = tree.get(fragment.parent?)?;
-    let oof = boxes.style(fragment.box_id).is_some_and(|style| {
+    let oof = boxes.style(box_id).is_some_and(|style| {
         matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
     });
     let rect = if oof {
-        parent.padding_rect(tree)
+        view.padding_box(parent)?.0
     } else {
-        parent.content_rect(tree)
+        view.content_box(parent)?.0
     };
     Some((rect.width.max(0.0), rect.height.max(0.0)))
 }
@@ -1390,9 +1372,9 @@ fn anchor_zero_inset_used_value(
         }
         _ => return None,
     };
-    let tree = doc.layout.fragments();
-    let &frag_id = tree.fragments_for_node(node).first()?;
-    let axes = tree.get(frag_id)?.anchor_zero_axes();
+    let view = doc.layout.view();
+    let piece = view.own_pieces(node).next()?;
+    let axes = view.anchor_zero_axes(piece)?;
     let bit = if horizontal { 1 } else { 2 };
     (axes & bit != 0).then(|| "0px".to_string())
 }
@@ -1524,15 +1506,15 @@ fn min_size_used_value(
 }
 
 fn layout_parent_is_flex_or_grid(doc: &WaveDoc, node: NodeId) -> bool {
-    let tree = doc.layout.fragments();
-    let Some(&frag_id) = tree.fragments_for_node(node).first() else {
+    let view = doc.layout.view();
+    let Some(piece) = view.own_pieces(node).next() else {
         return false;
     };
-    let Some(fragment) = tree.get(frag_id) else {
+    let Some(box_id) = view.box_id(piece) else {
         return false;
     };
     let boxes = doc.layout.boxes();
-    let Some(parent) = boxes.get(fragment.box_id).and_then(|b| b.parent) else {
+    let Some(parent) = boxes.get(box_id).and_then(|b| b.parent) else {
         return false;
     };
     boxes.style(parent).is_some_and(|style| {
