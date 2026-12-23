@@ -12,7 +12,7 @@ use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::table::{edges, padding_edges, table_edges, CellPlan, Run};
 use crate::geometry::{PhysicalRect, WritingMode};
 use crate::style_extract::{BoxStyle, VerticalAlign};
-use crate::sweep::record::{BlockRecord, NO_BASELINE, RECORD_POSITIONED};
+use crate::sweep::record::{BlockRecord, NO_BASELINE, RECORD_ANONYMOUS, RECORD_POSITIONED};
 use crate::sweep::table::{
     ask, layout, refusal_name, ItemSize as KernelSize, ItemSizes, Kind, TableOut, TableParts,
     TableScratch,
@@ -297,8 +297,9 @@ fn emit(
         let kind = parts.kinds[i];
         if matches!(kind, Kind::Row | Kind::Group) {
             let child = children[i];
-            let Some(node) = child.node.node_id.or(table_node) else {
-                continue;
+            let (node, anonymous) = match child.node.node_id.or(table_node) {
+                Some(node) => (node, child.node.node_id.is_none()),
+                None => continue,
             };
             let (parent, origin) = if kind == Kind::Group {
                 (table, PhysicalRect::default())
@@ -322,7 +323,7 @@ fn emit(
                 node,
                 parent,
                 end: record + 1,
-                flags: 0,
+                flags: if anonymous { RECORD_ANONYMOUS } else { 0 },
                 x: rect.x - origin.x,
                 y,
                 width: rect.width,
