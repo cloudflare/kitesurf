@@ -49,6 +49,7 @@ pub(crate) fn record_doc_pdf_scenes(
     let mut out: Vec<u8> = Vec::with_capacity(4);
     out.extend_from_slice(&(total_pages as u32).to_le_bytes());
     let mut scene = RecordingScene::for_pdf();
+    let mut style_cache = wave_paint::stacking::PlanStyleCache::default();
     let (mut page_bytes, mut pages_done) = (0usize, 0usize);
     for (index, page) in pages.iter().enumerate() {
         if pages_done > 0 {
@@ -71,6 +72,7 @@ pub(crate) fn record_doc_pdf_scenes(
             PdfPageBuffer {
                 scene: &mut scene,
                 out: &mut out,
+                cache: Some(&mut style_cache),
             },
         );
         let len = out.len() - start - 4;
@@ -84,6 +86,7 @@ pub(crate) fn record_doc_pdf_scenes(
 pub(crate) struct PdfPageBuffer<'a> {
     pub scene: &'a mut RecordingScene,
     pub out: &'a mut Vec<u8>,
+    pub cache: Option<&'a mut wave_paint::stacking::PlanStyleCache>,
 }
 
 pub(crate) fn record_doc_pdf_page(
@@ -106,7 +109,11 @@ pub(crate) fn record_doc_pdf_page(
     doc.dom.set_media_type(true);
     doc.layout
         .set_inline_keep_extent(Some((shown_top as f32, shown_bottom as f32)));
-    lay_out_for_width(doc, page.width);
+    if lay_out_for_width(doc, page.width) {
+        if let Some(cache) = buffer.cache.as_deref_mut() {
+            *cache = wave_paint::stacking::PlanStyleCache::default();
+        }
+    }
     doc.layout.set_page_scroll(0.0, y_top as f32);
     {
         let WaveDoc {
@@ -114,7 +121,7 @@ pub(crate) fn record_doc_pdf_page(
         } = doc;
         layout.ensure_visible_inline_shaped(dom, text);
     }
-    let scene = buffer.scene;
+    let PdfPageBuffer { scene, out, cache } = buffer;
     scene.reset_page();
     scene.set_render_region(y_top as u32, stripe_h);
     // The replay paints the page's white background unless the caller omits it.
@@ -128,7 +135,7 @@ pub(crate) fn record_doc_pdf_page(
                 width: part.columns.1 - part.columns.0,
                 height: (part.rows.1 - part.rows.0) as f32,
             };
-            doc.paint_page_part(scene, clip);
+            doc.paint_page_part(scene, clip, cache.as_deref_mut());
         }
     } else {
         let clip = PhysicalRect {
@@ -137,12 +144,12 @@ pub(crate) fn record_doc_pdf_page(
             width: page.width as f32,
             height: page.height() as f32,
         };
-        doc.paint_page(scene, clip);
+        doc.paint_page(scene, clip, cache.as_deref_mut());
     }
     scene.set_viewport(page.width, stripe_h, 0, y_top as u32);
     seen_images.extend(scene.image_hashes());
     crate::paint::render::cache_recorded_resources(scene, fonts_ref, images_ref);
-    scene.write_framed(buffer.out);
+    scene.write_framed(out);
     evict_recorded_page_layouts(doc);
     doc.layout.set_inline_keep_extent(entry_keep);
     doc.layout.set_page_scroll(entry_scroll.x, entry_scroll.y);

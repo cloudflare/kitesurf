@@ -81,6 +81,7 @@ fn record_stream_page(
             PdfPageBuffer {
                 scene,
                 out: &mut out,
+                cache: None,
             },
         )
     }));

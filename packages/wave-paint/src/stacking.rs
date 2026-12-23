@@ -105,7 +105,7 @@ pub fn build_stacking_plan(
     viewport_clip: PhysicalRect,
 ) -> StackingPlan {
     let no_radii = |_: FragmentId| [CornerRadius::ZERO; 4];
-    build_stacking_plan_with_context(tree, scroll, viewport_clip, None, &no_radii)
+    build_stacking_plan_with_context(tree, scroll, viewport_clip, None, &no_radii, None)
 }
 
 /// Build a stacking plan with per-fragment circular padding-box radii for clips.
@@ -116,7 +116,7 @@ pub fn build_stacking_plan_with_radii(
     clip_radii: &dyn Fn(FragmentId) -> [f32; 4],
 ) -> StackingPlan {
     let elliptical = |id: FragmentId| clip_radii(id).map(CornerRadius::circular);
-    build_stacking_plan_with_context(tree, scroll, viewport_clip, None, &elliptical)
+    build_stacking_plan_with_context(tree, scroll, viewport_clip, None, &elliptical, None)
 }
 
 /// Build a stacking plan preserving elliptical padding-box clip radii.
@@ -127,7 +127,26 @@ pub fn build_stacking_plan_with_elliptical_radii(
     styles: Option<BoxStyles<'_>>,
     clip_radii: &dyn Fn(FragmentId) -> [CornerRadius; 4],
 ) -> StackingPlan {
-    build_stacking_plan_with_context(tree, scroll, viewport_clip, styles, clip_radii)
+    build_stacking_plan_with_context(tree, scroll, viewport_clip, styles, clip_radii, None)
+}
+
+/// Style facts and pseudo origins kept across the page plans of one print layout.
+#[derive(Default)]
+pub struct PlanStyleCache {
+    style_facts: Vec<u16>,
+    pseudo_origins: Vec<u32>,
+}
+
+/// Build a stacking plan while reusing style facts from earlier pages of the same layout.
+pub fn build_stacking_plan_with_elliptical_radii_cached(
+    tree: &FragmentTree,
+    scroll: &ScrollState,
+    viewport_clip: PhysicalRect,
+    styles: Option<BoxStyles<'_>>,
+    clip_radii: &dyn Fn(FragmentId) -> [CornerRadius; 4],
+    cache: &mut PlanStyleCache,
+) -> StackingPlan {
+    build_stacking_plan_with_context(tree, scroll, viewport_clip, styles, clip_radii, Some(cache))
 }
 
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
@@ -137,6 +156,7 @@ fn build_stacking_plan_with_context(
     viewport_clip: PhysicalRect,
     styles: Option<BoxStyles<'_>>,
     clip_radii: &dyn Fn(FragmentId) -> [CornerRadius; 4],
+    cache: Option<&mut PlanStyleCache>,
 ) -> StackingPlan {
     let Some(root) = tree.root() else {
         return StackingPlan::default();
@@ -164,6 +184,11 @@ fn build_stacking_plan_with_context(
     let mut scratch = PlanScratch::default();
     scratch.state.clear();
     scratch.state.reserve(tree.len());
+    let mut cache = cache;
+    if let Some(cache) = &mut cache {
+        std::mem::swap(&mut scratch.state.style_facts, &mut cache.style_facts);
+        std::mem::swap(&mut scratch.state.pseudo_origins, &mut cache.pseudo_origins);
+    }
     builder.prepare_root(root, &root_fragment, &mut scratch);
     builder.emit_context(
         root,
@@ -174,6 +199,10 @@ fn build_stacking_plan_with_context(
         &mut scratch,
     );
     builder.finish_scopes(&mut plan);
+    if let Some(cache) = &mut cache {
+        std::mem::swap(&mut scratch.state.style_facts, &mut cache.style_facts);
+        std::mem::swap(&mut scratch.state.pseudo_origins, &mut cache.pseudo_origins);
+    }
     plan
 }
 

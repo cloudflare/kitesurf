@@ -1694,7 +1694,10 @@ impl WaveDoc {
             self.apply_image_to_node(&url, node, cached, 0);
             return;
         }
-        if !self.force_lazy_images && self.is_lazy_image(node) && !self.is_lazy_image_near_viewport(node) {
+        if !self.force_lazy_images
+            && self.is_lazy_image(node)
+            && !self.is_lazy_image_near_viewport(node)
+        {
             self.deferred_lazy_images.insert(node);
             if self.image_node_urls.contains_key(&node) || self.images.contains_key(&node) {
                 self.clear_image_for_node(node);
@@ -3603,24 +3606,34 @@ impl WaveDoc {
         clip: PhysicalRect,
         omit_bg: bool,
     ) {
-        self.paint_with(scene, clip, omit_bg, false);
+        self.paint_with(scene, clip, omit_bg, false, None);
     }
 
     /// Paint what the viewport shows in `clip` to the same place of `scene`, and nothing around it.
-    pub(crate) fn paint_page_part(&mut self, scene: &mut RecordingScene, clip: PhysicalRect) {
+    pub(crate) fn paint_page_part(
+        &mut self,
+        scene: &mut RecordingScene,
+        clip: PhysicalRect,
+        cache: Option<&mut wave_paint::stacking::PlanStyleCache>,
+    ) {
         use anyrender::PaintScene as _;
 
         let (left, top) = (f64::from(clip.x), f64::from(clip.y));
         let (right, bottom) = (left + f64::from(clip.width), top + f64::from(clip.height));
         let shape = kurbo::Rect::new(left, top, right, bottom);
         scene.push_clip_layer(peniko::Fill::NonZero, kurbo::Affine::IDENTITY, &shape);
-        self.paint_page(scene, clip);
+        self.paint_page(scene, clip, cache);
         scene.pop_layer();
     }
 
     /// Paint a page that shows only the rows in `clip`, without the lines just outside them.
-    pub(crate) fn paint_page(&mut self, scene: &mut RecordingScene, clip: PhysicalRect) {
-        self.paint_with(scene, clip, true, true);
+    pub(crate) fn paint_page(
+        &mut self,
+        scene: &mut RecordingScene,
+        clip: PhysicalRect,
+        cache: Option<&mut wave_paint::stacking::PlanStyleCache>,
+    ) {
+        self.paint_with(scene, clip, true, true, cache);
     }
 
     fn paint_with(
@@ -3629,6 +3642,7 @@ impl WaveDoc {
         clip: PhysicalRect,
         omit_bg: bool,
         is_page_part: bool,
+        cache: Option<&mut wave_paint::stacking::PlanStyleCache>,
     ) {
         self.layout.shape_visible_fields(&self.dom, &mut self.text);
         let viewport = self.dom.viewport();
@@ -3654,14 +3668,29 @@ impl WaveDoc {
             } else {
                 WaveRecordingSink::for_frame(scene, self, clip)
             };
-            builder.paint_document_with_resources(
-                &self.dom,
-                self.layout.fragments(),
-                self.layout.scroll(),
-                clip,
-                &mut sink,
-                Some(&provider),
-            );
+            match cache {
+                Some(cache) => {
+                    builder.paint_document_with_resources_cached(
+                        &self.dom,
+                        self.layout.fragments(),
+                        self.layout.scroll(),
+                        clip,
+                        &mut sink,
+                        Some(&provider),
+                        cache,
+                    );
+                }
+                None => {
+                    builder.paint_document_with_resources(
+                        &self.dom,
+                        self.layout.fragments(),
+                        self.layout.scroll(),
+                        clip,
+                        &mut sink,
+                        Some(&provider),
+                    );
+                }
+            }
         }
         self.paint = builder;
     }
