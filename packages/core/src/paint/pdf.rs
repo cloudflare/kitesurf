@@ -7,9 +7,11 @@
 use std::collections::HashMap;
 
 use wave_dom::NodeId;
+use wave_layout::box_tree::BoxKind;
 use wave_layout::fragment::{Fragment, FragmentTree};
 use wave_layout::geometry::PhysicalRect;
 use wave_layout::query::absolute_layout_rect;
+use wave_layout::style_extract::DisplayMode;
 use wave_layout::FragmentId;
 
 use crate::paint::render::root_scroll;
@@ -26,11 +28,12 @@ pub(crate) fn max_printed_height(page_height: u32) -> f64 {
 
 pub(crate) fn compute_page_bands(doc: &mut WaveDoc, height: u32) -> Vec<(f64, f64)> {
     let node_ranges = collect_node_y_ranges(doc, max_printed_height(height) as f32);
-    let unbreakable = merge_break_intervals(&node_ranges, height as f32 * 0.5);
+    let unbreakable = merge_break_intervals(&node_ranges);
 
     let (forced_breaks, avoid_ranges) = collect_break_intents(doc);
 
-    let author_unbreakable = merge_break_intervals(&avoid_ranges, height as f32);
+    let author_unbreakable = merge_break_intervals(&avoid_ranges);
+    let orphan_guards = merge_break_intervals(&collect_orphan_guards(doc));
 
     let content_h = document_height(doc);
     let page_height_f = height as f64;
@@ -46,6 +49,7 @@ pub(crate) fn compute_page_bands(doc: &mut WaveDoc, height: u32) -> Vec<(f64, f6
             &forced_breaks,
             &author_unbreakable,
             &unbreakable,
+            &orphan_guards,
         );
         bands.push((y_cur, y_next));
         y_cur = y_next;
@@ -181,6 +185,7 @@ fn select_band_end(
     forced_breaks: &[f32],
     author_unbreakable: &[(f32, f32)],
     heuristic_unbreakable: &[(f32, f32)],
+    orphan_guards: &[(f32, f32)],
 ) -> f64 {
     let y_ideal = (y_cur + page_height).min(total_height);
     if let Some(&f) = forced_breaks
@@ -192,16 +197,16 @@ fn select_band_end(
     if y_ideal >= total_height {
         return total_height;
     }
-    let min_snap_y = (y_cur + page_height * 0.5) as f32;
     let progress_floor = (y_cur + 1.0) as f32;
     let y1 = safe_break_above(author_unbreakable, y_ideal as f32, progress_floor);
-    let y2 = safe_break_above(heuristic_unbreakable, y1, min_snap_y);
+    let y2 = safe_break_above(heuristic_unbreakable, y1, progress_floor);
     let y3 = if y2 < y1 {
         safe_break_above(author_unbreakable, y2, progress_floor)
     } else {
         y2
     };
-    (y3 as f64).max(y_cur + 1.0)
+    let y4 = orphan_break_above(orphan_guards, y3, progress_floor);
+    (y4 as f64).max(y_cur + 1.0)
 }
 
 fn collect_break_intents(doc: &WaveDoc) -> (Vec<f32>, Vec<(f32, f32)>) {
@@ -276,21 +281,30 @@ fn node_y_span(tree: &FragmentTree, node: NodeId) -> Option<(f32, f32)> {
     span
 }
 
-/// Boxes and line boxes starting above `limit`. A range starting at or below
-/// it cannot hold a band end.
+/// Ranges a page break may not fall inside: line boxes and monolithic boxes
+/// (replaced elements and atomic inlines). Other boxes are sliced at the break.
 fn collect_node_y_ranges(doc: &WaveDoc, limit: f32) -> Vec<(f32, f32)> {
     let mut out: Vec<(f32, f32)> = Vec::with_capacity(1024);
     let tree = doc.layout.fragments();
+    let boxes = doc.layout.boxes();
     walk_fragments(tree, &mut |id, fragment| {
         let Some(rect) = absolute_layout_rect(tree, id) else {
             return;
         };
         let (top, h) = (rect.y, rect.height);
-        if h > 0.5 && top.is_finite() && top < limit {
-            out.push((top, top + h));
-        }
         if !top.is_finite() {
             return;
+        }
+        let node = boxes.get(fragment.box_id);
+        let kind = node.map(|item| item.kind);
+        let display = node.map(|item| boxes.style_by_id(item.style_id).display);
+        let monolithic = matches!(kind, Some(BoxKind::Replaced | BoxKind::InlineBlock))
+            || matches!(
+                display,
+                Some(DisplayMode::InlineFlex | DisplayMode::InlineGrid | DisplayMode::InlineTable)
+            );
+        if monolithic && h > 0.5 && top < limit {
+            out.push((top, top + h));
         }
         for line in tree.lines_for(fragment) {
             let l_top = top + line.rect.y;
@@ -303,13 +317,49 @@ fn collect_node_y_ranges(doc: &WaveDoc, limit: f32) -> Vec<(f32, f32)> {
     out
 }
 
-fn merge_break_intervals(ranges: &[(f32, f32)], max_h: f32) -> Vec<(f32, f32)> {
+/// Break positions a block's `orphans` count forbids: from the block's top to the
+/// top of the first allowed last line.
+fn collect_orphan_guards(doc: &WaveDoc) -> Vec<(f32, f32)> {
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    let tree = doc.layout.fragments();
+    let boxes = doc.layout.boxes();
+    walk_fragments(tree, &mut |id, fragment| {
+        let Some(node) = boxes.get(fragment.box_id) else {
+            return;
+        };
+        let orphans = usize::from(boxes.style_by_id(node.style_id).orphans.max(1));
+        if orphans < 2 {
+            return;
+        }
+        let Some(rect) = absolute_layout_rect(tree, id) else {
+            return;
+        };
+        if !rect.y.is_finite() {
+            return;
+        }
+        let mut tops: Vec<f32> = tree
+            .lines_for(fragment)
+            .iter()
+            .map(|line| rect.y + line.rect.y)
+            .filter(|top| top.is_finite())
+            .collect();
+        if tops.len() < orphans {
+            return;
+        }
+        tops.sort_by(f32::total_cmp);
+        let guard_end = tops[orphans - 1];
+        if guard_end > rect.y + 0.5 {
+            out.push((rect.y, guard_end));
+        }
+    });
+    out
+}
+
+/// Merges overlapping ranges. Height is not capped: a tall unbreakable range still
+/// moves the break to its start, and the band loop's progress floor slices it.
+fn merge_break_intervals(ranges: &[(f32, f32)]) -> Vec<(f32, f32)> {
     const EPSILON: f32 = 0.25;
-    let mut filtered: Vec<(f32, f32)> = ranges
-        .iter()
-        .copied()
-        .filter(|&(t, b)| b > t && (b - t) <= max_h)
-        .collect();
+    let mut filtered: Vec<(f32, f32)> = ranges.iter().copied().filter(|&(t, b)| b > t).collect();
     filtered.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
     let mut out: Vec<(f32, f32)> = Vec::with_capacity(filtered.len());
     for (t, b) in filtered {
@@ -338,6 +388,20 @@ fn safe_break_above(unbreakable: &[(f32, f32)], ideal: f32, lower_bound: f32) ->
     ideal
 }
 
+/// Like [`safe_break_above`], with the range end included: the first forbidden
+/// line top is itself a forbidden break position.
+fn orphan_break_above(guards: &[(f32, f32)], ideal: f32, lower_bound: f32) -> f32 {
+    for &(t, b) in guards {
+        if t < ideal && ideal <= b {
+            if t > lower_bound && t.is_finite() {
+                return t;
+            }
+            return ideal;
+        }
+    }
+    ideal
+}
+
 #[cfg(test)]
 mod band_tests {
     use super::{max_printed_height, merge_break_intervals, select_band_end, MAX_PAGES};
@@ -352,43 +416,49 @@ mod band_tests {
 
     #[test]
     fn merge_break_intervals_joins_overlapping_ranges() {
-        let merged = merge_break_intervals(&[(0.0, 10.0), (9.5, 20.0), (30.0, 40.0)], 50.0);
+        let merged = merge_break_intervals(&[(0.0, 10.0), (9.5, 20.0), (30.0, 40.0)]);
         assert_eq!(merged, vec![(0.0, 20.0), (30.0, 40.0)]);
     }
 
     #[test]
+    fn merge_break_intervals_keeps_ranges_taller_than_a_page() {
+        let merged = merge_break_intervals(&[(300.0, 1900.0)]);
+        assert_eq!(merged, vec![(300.0, 1900.0)]);
+    }
+
+    #[test]
     fn no_intent_no_overlap_breaks_at_ideal() {
-        let y = select_band_end(0.0, TOTAL, PAGE, &[], &[], &[]);
+        let y = select_band_end(0.0, TOTAL, PAGE, &[], &[], &[], &[]);
         assert_eq!(y, 1000.0);
     }
 
     #[test]
     fn forced_break_wins_inside_the_band() {
-        let y = select_band_end(0.0, TOTAL, PAGE, &[400.0], &[], &[]);
+        let y = select_band_end(0.0, TOTAL, PAGE, &[400.0], &[], &[], &[]);
         assert_eq!(y, 400.0);
     }
 
     #[test]
     fn forced_break_behind_cursor_is_ignored() {
-        let y = select_band_end(1000.0, TOTAL, PAGE, &[400.0], &[], &[]);
+        let y = select_band_end(1000.0, TOTAL, PAGE, &[400.0], &[], &[], &[]);
         assert_eq!(y, 2000.0);
     }
 
     #[test]
     fn author_avoid_snaps_past_the_half_page_floor() {
-        let y = select_band_end(0.0, TOTAL, PAGE, &[], &[(300.0, 1900.0)], &[]);
+        let y = select_band_end(0.0, TOTAL, PAGE, &[], &[(300.0, 1900.0)], &[], &[]);
         assert_eq!(y, 300.0);
     }
 
     #[test]
-    fn heuristic_avoid_respects_the_half_page_floor() {
-        let y = select_band_end(0.0, TOTAL, PAGE, &[], &[], &[(300.0, 1900.0)]);
-        assert_eq!(y, 1000.0);
+    fn heuristic_avoid_snaps_to_the_range_start() {
+        let y = select_band_end(0.0, TOTAL, PAGE, &[], &[], &[(300.0, 1900.0)], &[]);
+        assert_eq!(y, 300.0);
     }
 
     #[test]
     fn avoid_block_starting_at_band_top_gets_cut() {
-        let y = select_band_end(0.0, TOTAL, PAGE, &[], &[(0.0, 2500.0)], &[]);
+        let y = select_band_end(0.0, TOTAL, PAGE, &[], &[(0.0, 2500.0)], &[], &[]);
         assert_eq!(y, 1000.0);
     }
 
@@ -401,19 +471,40 @@ mod band_tests {
             &[],
             &[(700.0, 1200.0)],
             &[(600.0, 1100.0)],
+            &[],
         );
         assert_eq!(y, 600.0);
     }
 
     #[test]
+    fn orphan_guard_moves_the_break_to_the_block_top() {
+        let y = select_band_end(0.0, TOTAL, PAGE, &[], &[], &[], &[(900.0, 1000.0)]);
+        assert_eq!(y, 900.0);
+    }
+
+    #[test]
+    fn orphan_guard_after_its_end_keeps_the_break() {
+        let y = select_band_end(0.0, TOTAL, PAGE, &[], &[], &[], &[(800.0, 900.0)]);
+        assert_eq!(y, 1000.0);
+    }
+
+    #[test]
     fn last_band_reaches_total_height() {
-        let y = select_band_end(4500.0, TOTAL, PAGE, &[], &[], &[]);
+        let y = select_band_end(4500.0, TOTAL, PAGE, &[], &[], &[], &[]);
         assert_eq!(y, TOTAL);
     }
 
     #[test]
     fn progress_is_guaranteed() {
-        let y = select_band_end(0.0, TOTAL, PAGE, &[], &[(0.5, 4999.0)], &[(0.5, 4999.0)]);
+        let y = select_band_end(
+            0.0,
+            TOTAL,
+            PAGE,
+            &[],
+            &[(0.5, 4999.0)],
+            &[(0.5, 4999.0)],
+            &[],
+        );
         assert!(y > 0.0);
     }
 }

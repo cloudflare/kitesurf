@@ -6,7 +6,7 @@
 
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::fragment::{Fragment, FragmentTree};
-use crate::style_extract::{BreakValue, FlexDirection};
+use crate::style_extract::{BreakValue, DisplayMode, FlexDirection};
 use crate::{BoxId, FragmentId};
 
 const EPSILON: f32 = 1e-4;
@@ -46,6 +46,7 @@ struct TableInfo {
 struct BreakInfo {
     forced: Vec<f32>,
     avoid: Vec<AvoidSpan>,
+    orphans: Vec<AvoidSpan>,
     tables: Vec<TableInfo>,
     min_y: f32,
     max_y: f32,
@@ -151,18 +152,21 @@ fn visit_fragment(
             _ => {}
         }
     }
+    let style = node.map(|item| boxes.style_by_id(item.style_id));
+    let mut line_tops: Vec<f32> = Vec::new();
     for line in fragments.lines_for(fragment) {
         let (y0, y1) = (start + line.rect.y, start + line.rect.y + line.rect.height);
         if !y0.is_finite() || !y1.is_finite() || y1 <= y0 + EPSILON {
             continue;
         }
+        line_tops.push(y0);
         info.include(y0, y1);
         expand_table(info, next_table, y0, y1);
         info.avoid.push(avoid_span(y0, y1));
     }
     let has_height = end > start + EPSILON;
     let row_flex = is_row_flex(boxes, fragment.box_id);
-    if let Some(style) = node.map(|item| boxes.style_by_id(item.style_id)) {
+    if let Some(style) = style {
         if !in_row_flex && !row_flex {
             if is_forced(style.break_before) && start.is_finite() {
                 info.forced.push(start);
@@ -174,8 +178,22 @@ fn visit_fragment(
         if style.break_inside == BreakValue::Avoid && has_height {
             info.avoid.push(avoid_span(start, end));
         }
+        let orphans = usize::from(style.orphans.max(1));
+        if orphans >= 2 && line_tops.len() >= orphans {
+            line_tops.sort_by(f32::total_cmp);
+            let guard_end = line_tops[orphans - 1];
+            if guard_end > start + 0.5 {
+                info.orphans.push(avoid_span(start, guard_end));
+            }
+        }
     }
-    if kind == BoxKind::Replaced && has_height {
+    let display = style.map(|item| item.display);
+    let monolithic = matches!(kind, BoxKind::Replaced | BoxKind::InlineBlock)
+        || matches!(
+            display,
+            Some(DisplayMode::InlineFlex | DisplayMode::InlineGrid | DisplayMode::InlineTable)
+        );
+    if monolithic && has_height {
         info.avoid.push(avoid_span(start, end));
     }
     if !in_row_flex && row_flex {
@@ -330,7 +348,10 @@ fn next_page_end(info: &BreakInfo, page_start: f32, doc_end: f32, page_height: f
     if natural_end >= doc_end - EPSILON {
         return doc_end;
     }
-    if let Some(snap) = avoid_snap(&info.avoid, page_start, natural_end, page_height) {
+    if let Some(snap) = avoid_snap(&info.avoid, page_start, natural_end) {
+        return snap.min(doc_end);
+    }
+    if let Some(snap) = orphan_snap(&info.orphans, page_start, natural_end) {
         return snap.min(doc_end);
     }
     natural_end
@@ -344,12 +365,23 @@ fn forced_cut(forced: &[f32], page_start: f32, natural_end: f32) -> Option<f32> 
         .min_by(f32::total_cmp)
 }
 
-fn avoid_snap(avoid: &[AvoidSpan], start: f32, end: f32, height: f32) -> Option<f32> {
+fn avoid_snap(avoid: &[AvoidSpan], start: f32, end: f32) -> Option<f32> {
     let mut snap: Option<f32> = None;
     for span in avoid {
         let cuts = span.start < end - EPSILON && span.end > end + EPSILON;
-        let fits = span.end - span.start <= height + EPSILON;
-        if !cuts || !fits || span.start <= start + EPSILON {
+        if !cuts || span.start <= start + EPSILON {
+            continue;
+        }
+        snap = Some(snap.map_or(span.start, |current| current.min(span.start)));
+    }
+    snap
+}
+
+fn orphan_snap(guards: &[AvoidSpan], start: f32, end: f32) -> Option<f32> {
+    let mut snap: Option<f32> = None;
+    for span in guards {
+        if span.start >= end - EPSILON || end > span.end + EPSILON || span.start <= start + EPSILON
+        {
             continue;
         }
         snap = Some(snap.map_or(span.start, |current| current.min(span.start)));
@@ -407,7 +439,7 @@ fn page_slice(index: u32, y_start: f32, y_end: f32) -> PageSlice {
 mod tests {
     use super::{paginate_fragment_tree, FragmentationPlan};
     use crate::box_tree::{BoxKind, BoxTree};
-    use crate::fragment::{FragmentInit, FragmentTree};
+    use crate::fragment::{FragmentInit, FragmentPayload, FragmentTree, LineBox};
     use crate::geometry::PhysicalRect;
     use crate::style_extract::{BoxStyle, BreakValue};
     use crate::{BoxId, FragmentId};
@@ -519,6 +551,69 @@ mod tests {
             &plan,
             &[(0.0, 100.0), (100.0, 200.0), (200.0, 300.0), (300.0, 350.0)],
         );
+    }
+
+    #[test]
+    fn tall_avoid_block_moves_to_the_next_page_then_slices() {
+        let mut doc = Doc::new(300.0);
+        let auto = BreakValue::Auto;
+        let block = breaks(auto, auto, BreakValue::Avoid);
+        doc.add_under(doc.2, BoxKind::Block, BoxStyle::default(), 0.0, 50.0);
+        doc.add_under(doc.2, BoxKind::Block, block, 50.0, 250.0);
+        let plan = paginate_fragment_tree(&doc.0, &doc.1, 100.0);
+        assert_pages(
+            &plan,
+            &[(0.0, 50.0), (50.0, 150.0), (150.0, 250.0), (250.0, 300.0)],
+        );
+    }
+
+    #[test]
+    fn inline_block_moves_to_the_next_page_instead_of_slicing() {
+        let mut doc = Doc::new(200.0);
+        doc.add_under(doc.2, BoxKind::Block, BoxStyle::default(), 0.0, 80.0);
+        doc.add_under(doc.2, BoxKind::InlineBlock, BoxStyle::default(), 80.0, 40.0);
+        doc.add_under(doc.2, BoxKind::Block, BoxStyle::default(), 120.0, 80.0);
+        let plan = paginate_fragment_tree(&doc.0, &doc.1, 100.0);
+        assert_pages(&plan, &[(0.0, 80.0), (80.0, 180.0), (180.0, 200.0)]);
+    }
+
+    #[test]
+    fn orphans_moves_a_block_to_the_next_page() {
+        let mut doc = Doc::new(200.0);
+        let style = BoxStyle {
+            orphans: 2,
+            ..BoxStyle::default()
+        };
+        let (root_box, root_fragment) = doc.2;
+        let block_box = doc.0.alloc_box_with_style(BoxKind::Block, None, style);
+        doc.0.append_child(root_box, block_box);
+        let lines: Vec<LineBox> = (0..4)
+            .map(|index| LineBox {
+                rect: PhysicalRect {
+                    width: 200.0,
+                    y: index as f32 * 20.0,
+                    height: 20.0,
+                    ..PhysicalRect::default()
+                },
+                ..LineBox::default()
+            })
+            .collect();
+        let (start, len) = doc.1.push_lines(lines);
+        let init = FragmentInit::new(
+            block_box,
+            None,
+            PhysicalRect {
+                width: 200.0,
+                y: 80.0,
+                height: 80.0,
+                ..PhysicalRect::default()
+            },
+        )
+        .payload(FragmentPayload::LineRange { start, len });
+        let block_frag = doc.1.alloc_fragment(init);
+        doc.1.append_child(root_fragment, block_frag);
+        let plan = paginate_fragment_tree(&doc.0, &doc.1, 100.0);
+        assert_pages(&plan, &[(0.0, 80.0), (80.0, 180.0), (180.0, 200.0)]);
     }
 
     #[test]

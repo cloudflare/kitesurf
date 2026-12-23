@@ -6,6 +6,7 @@ import type { Page } from "@cloudflare/puppeteer";
 import { createHash } from "node:crypto";
 
 import { expect, test } from "../harness";
+import { pdfPages } from "../pdf-structure";
 
 const FIXTURE = "https://ks.invalid/__fixtures/image-heavy.html?n=8&side=512";
 // The unbanded renderer's bytes, pinned so a streaming change shows up as a diff.
@@ -33,19 +34,20 @@ async function pdfFor(
   return { bytes, psDeltaBytes: t?.wasmDeltaBytes ?? 0 };
 }
 
-function pageCount(pdf: Uint8Array): number {
-  const text = new TextDecoder("latin1").decode(pdf);
-  const m = text.match(/\/Count (\d+)/);
-  return m ? Number(m[1]) : 0;
-}
-
 test("printToPDF renders via the pageRenderer without inflating pageScript", async ({ page }) => {
   const renderer = await pdfFor(page, FIXTURE);
   expect(createHash("sha256").update(renderer.bytes).digest("hex")).toBe(EXPECTED_PDF_SHA256);
-  expect(renderer.bytes.length).toBeGreaterThan(10_000);
-  expect(new TextDecoder().decode(renderer.bytes.subarray(0, 5))).toBe("%PDF-");
-  expect(pageCount(renderer.bytes)).toBeGreaterThanOrEqual(2);
+  const pages = pdfPages(renderer.bytes);
 
+  expect(pages).toHaveLength(5);
+  for (const p of pages) expect([p.widthPt, p.heightPt]).toEqual([612, 792]);
+  // The heading is on page 1 only; the eight 512px images are 520px blocks, so
+  // two fit per page after the heading and one on the last page.
+  expect(pages[0].text).toContain("image-heavy: 8 unique 512x512 images");
+  for (const p of pages.slice(1)) expect(p.text.trim()).toBe("");
+  expect(pages.map((p) => p.imageDraws)).toEqual([1, 2, 2, 2, 1]);
+  expect(new TextDecoder().decode(renderer.bytes.subarray(0, 5))).toBe("%PDF-");
+  expect(renderer.bytes.length).toBeGreaterThan(10_000);
   console.log(`[pdf] pageScript wasm delta: ${renderer.psDeltaBytes}`);
   expect(renderer.psDeltaBytes).toBeLessThan(10_000_000);
 }, 120_000);
