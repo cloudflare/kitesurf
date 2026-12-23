@@ -15,7 +15,7 @@ use crate::geometry::{PhysicalEdges, PhysicalSize, WritingMode};
 use crate::style_extract::{BoxStyle, DisplayMode, OverflowMode};
 use crate::sweep::flow::resolve_in;
 use crate::sweep::island::{Island, Reason};
-use crate::sweep::record::{BlockRecord, RECORD_ATOMIC, NO_BASELINE};
+use crate::sweep::record::{BlockRecord, NO_BASELINE, RECORD_ATOMIC, RECORD_FLOATED, RECORD_POSITIONED};
 use crate::sweep::replaced;
 
 fn margins_of(style: &BoxStyle, basis: f32) -> PhysicalEdges {
@@ -33,6 +33,11 @@ fn margins_of(style: &BoxStyle, basis: f32) -> PhysicalEdges {
     }
 }
 
+fn clips(style: &BoxStyle) -> bool {
+    let clips = |mode| !matches!(mode, OverflowMode::Visible | OverflowMode::Clip);
+    clips(style.overflow_x) || clips(style.overflow_y)
+}
+
 fn baseline_of(
     height: f32,
     first: f32,
@@ -40,17 +45,19 @@ fn baseline_of(
     style: &BoxStyle,
     margin_bottom: f32,
     content_bottom: Option<f32>,
+    inside: Option<f32>,
 ) -> f32 {
-    let clips = |mode| !matches!(mode, OverflowMode::Visible | OverflowMode::Clip);
-    let overflow_visible = !clips(style.overflow_x) && !clips(style.overflow_y);
-    if overflow_visible && !last.is_nan() {
+    if clips(style) {
+        return height + margin_bottom;
+    }
+    if !last.is_nan() {
         last
-    } else if overflow_visible && !first.is_nan() {
+    } else if !first.is_nan() {
         first
-    } else if overflow_visible {
-        content_bottom.unwrap_or(height + margin_bottom)
+    } else if let Some(inside) = inside {
+        inside
     } else {
-        height + margin_bottom
+        content_bottom.unwrap_or(height + margin_bottom)
     }
 }
 
@@ -62,10 +69,19 @@ fn container_baseline(
     style: &BoxStyle,
     margin_bottom: f32,
     content_bottom: Option<f32>,
+    inside: Option<f32>,
 ) -> f32 {
     let fallback = height + margin_bottom;
     if display == DisplayMode::InlineBlock {
-        baseline_of(height, first, last, style, margin_bottom, content_bottom)
+        baseline_of(
+            height,
+            first,
+            last,
+            style,
+            margin_bottom,
+            content_bottom,
+            inside,
+        )
     } else if !first.is_nan() {
         first
     } else if !last.is_nan() {
@@ -76,6 +92,48 @@ fn container_baseline(
 }
 
 impl Sweep<'_, '_> {
+    /// The baseline an inline-block takes from its last in-flow child, as `inline_block_baseline`.
+    fn inline_block_child_baseline(&mut self, mut record: u32) -> Option<f32> {
+        let mut top = 0.0f32;
+        loop {
+            let end = self.records.blocks.get(record)?.end;
+            let mut found = None;
+            for index in record + 1..end {
+                let child = *self.records.blocks.get(index)?;
+                if child.parent != record || child.flags & (RECORD_FLOATED | RECORD_POSITIONED) != 0
+                {
+                    continue;
+                }
+                let Some(style_id) = self
+                    .doc
+                    .element(child.node)
+                    .and_then(|el| self.styles.of(el))
+                else {
+                    continue;
+                };
+                let style = &self.styles.get(style_id).style;
+                if matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable)
+                    || style.hides_baselines()
+                {
+                    continue;
+                }
+                if clips(style) {
+                    found = Some((child.y + child.height + child.margin_bottom, None));
+                } else if !child.last_baseline.is_nan() {
+                    found = Some((child.y + child.last_baseline, None));
+                } else if !child.first_baseline.is_nan() {
+                    found = Some((child.y + child.first_baseline, None));
+                }
+            }
+            let (offset, next) = found?;
+            top += offset;
+            match next {
+                Some(next) => record = next,
+                None => return Some(top),
+            }
+        }
+    }
+
     fn atomic_space(
         &self,
         style: &BoxStyle,
@@ -258,6 +316,13 @@ impl Sweep<'_, '_> {
             .get(record)
             .copied()
             .ok_or("missing".to_string())?;
+        let want_inside = {
+            let style = &self.styles.get(style_id).style;
+            display == DisplayMode::InlineBlock && !clips(style) && !style.hides_baselines()
+        };
+        let inside = want_inside
+            .then(|| self.inline_block_child_baseline(record))
+            .flatten();
         let style = &self.styles.get(style_id).style;
         let margins = margins_of(style, inline);
         let content_bottom = control.then(|| {
@@ -278,6 +343,7 @@ impl Sweep<'_, '_> {
             style,
             margins.bottom,
             content_bottom,
+            inside,
         );
         if let Some(root) = self.records.blocks.get_mut(record) {
             root.flags |= RECORD_ATOMIC;
