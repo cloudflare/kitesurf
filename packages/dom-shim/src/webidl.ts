@@ -38,6 +38,19 @@ const FINALIZED_NAME = Symbol("ks-finalized-name");
 const isProtoOf = Object.prototype.isPrototypeOf;
 const hasOwn = Object.prototype.hasOwnProperty;
 
+let parsedElementProtoResolver: ((v: unknown) => object | null) | null = null;
+
+export function setParsedElementProtoResolver(resolver: (v: unknown) => object | null): void {
+  parsedElementProtoResolver = resolver;
+}
+
+export function matchesInterfaceProto(proto: object, v: unknown): boolean {
+  if (v == null) return false;
+  if (isProtoOf.call(proto, v)) return true;
+  const parsedProto = parsedElementProtoResolver ? parsedElementProtoResolver(v) : null;
+  return parsedProto !== null && (parsedProto === proto || isProtoOf.call(proto, parsedProto));
+}
+
 function makeBrandCheck(proto: object, duck: boolean | undefined): (v: unknown) => boolean {
   // isPrototypeOf answers false for a primitive, so `v != null` keeps
   // the result and gives the call its Object.
@@ -154,7 +167,7 @@ export function finalizeInterface(C: InterfaceObject, meta: InterfaceMeta): void
     !Object.prototype.hasOwnProperty.call(C, Symbol.hasInstance)
   ) {
     Object.defineProperty(C, Symbol.hasInstance, {
-      value: (v: unknown) => v != null && proto.isPrototypeOf(v),
+      value: (v: unknown) => matchesInterfaceProto(proto, v),
       writable: false,
       enumerable: false,
       configurable: true,

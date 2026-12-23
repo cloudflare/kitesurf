@@ -15,6 +15,7 @@ import {
   finalizeInterface,
   idlInterfaceMeta,
   installAsOwn,
+  matchesInterfaceProto,
 } from "../webidl.js";
 import {
   defineAttribute,
@@ -82,7 +83,7 @@ const nonceSlots = new WeakMap<object, string>();
 class HTMLElement extends Element implements Idl.HTMLElement {
   declare attachInternals: () => object;
   static [Symbol.hasInstance](v: unknown): boolean {
-    return v != null && this.prototype.isPrototypeOf(v);
+    return matchesInterfaceProto(this.prototype, v);
   }
   get accessKey() {
     return this.getAttribute("accesskey") || "";

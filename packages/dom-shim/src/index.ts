@@ -71,6 +71,7 @@ import {
   finalizeInterface,
   idlInterfaceMeta,
   installAsOwn,
+  setParsedElementProtoResolver,
 } from "./webidl.js";
 import { CSS_TYPED_OM_WEBIDL } from "./css-typed-om.webidl.generated.js";
 import {
@@ -199,6 +200,26 @@ import {
 function ksState() {
   return getInternalState();
 }
+
+// Map HTML-namespace ParsedElements to their tag's HTML*Element prototype for instanceof checks.
+setParsedElementProtoResolver((v: unknown) => {
+  if (typeof v !== "object" || v === null) return null;
+  const node = v as {
+    __ks_isParsedElement?: unknown;
+    nodeType?: unknown;
+    namespaceURI?: unknown;
+    localName?: unknown;
+  };
+  if (
+    node.__ks_isParsedElement !== true ||
+    node.nodeType !== ELEMENT_NODE ||
+    node.namespaceURI !== HTML_NS ||
+    typeof node.localName !== "string"
+  ) {
+    return null;
+  }
+  return resolveElementClass(node.localName, HTML_NS).prototype;
+});
 
 export { armKsOtel, ksSpan } from "./otel.js";
 import {
