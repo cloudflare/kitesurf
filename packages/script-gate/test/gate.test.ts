@@ -295,6 +295,89 @@ test("'self' admits same-origin and refuses a third-party host", async () => {
   assert.equal(cross.reason, "csp");
 });
 
+test("'self' never matches an opaque origin or a data: URL", async () => {
+  const DATA_DOC = "data:text/html,<script src=x></script>";
+  const dataDoc = buildScriptGateContext(DATA_DOC, { cspHeaders: ["script-src 'self'"] });
+  assert.equal(dataDoc.opaqueOrigin, true);
+  // A data: document is same-origin with nothing: its own 'self' admits no script at all.
+  assert.equal(
+    (await checkScriptBeforeFetch(dataDoc, { url: "data:text/javascript,run()" })).reason,
+    "csp",
+  );
+  for (const url of ["data:text/javascript,run()", "https://example.com/a.js", "about:blank"]) {
+    assert.equal((await checkScriptBeforeFetch(dataDoc, { url })).allowed, false, url);
+  }
+
+  // Nor does a tuple-origin document admit a URL that carries no tuple origin of its own.
+  const tupleDoc = gateWith("script-src 'self'");
+  assert.equal(tupleDoc.opaqueOrigin, false);
+  for (const url of [
+    "data:text/javascript,run()",
+    "about:blank",
+    "javascript:void 0",
+    "file:///tmp/a.js",
+    "blob:null/0b6c",
+    "blob:https://example.com/0b6c",
+  ]) {
+    assert.equal((await checkScriptBeforeFetch(tupleDoc, { url })).allowed, false, url);
+  }
+  const blobDoc = buildScriptGateContext("blob:https://example.com/doc", {
+    cspHeaders: ["script-src 'self'"],
+  });
+  assert.equal(
+    (await checkScriptBeforeFetch(blobDoc, { url: "blob:https://example.com/script" })).allowed,
+    false,
+  );
+  assert.equal(
+    (await checkScriptBeforeFetch(blobDoc, { url: "blob:https://other.example/script" })).allowed,
+    false,
+  );
+  assert.equal(
+    (await checkScriptBeforeFetch(tupleDoc, { url: "https://example.com/a.js" })).allowed,
+    true,
+  );
+});
+
+test("an opaque origin flagged on the request refuses 'self' and keeps host sources", async () => {
+  const policies = parseCspPolicies(["script-src 'self'"]);
+  assert.equal(
+    cspAllowsScript(policies, { url: "https://example.com/a.js", documentUrl: DOC }).allowed,
+    true,
+  );
+  // A sandboxed document keeps the URL it was fetched from, so only the flag can say its origin
+  // is opaque.
+  assert.equal(
+    cspAllowsScript(policies, {
+      url: "https://example.com/a.js",
+      documentUrl: DOC,
+      opaqueOrigin: true,
+    }).allowed,
+    false,
+  );
+
+  const sandboxed = buildScriptGateContext(
+    DOC,
+    { cspHeaders: ["script-src 'self' https://cdn.example.com"] },
+    { opaqueOrigin: true },
+  );
+  const own = await checkScriptBeforeFetch(sandboxed, { url: "https://example.com/a.js" });
+  assert.deepEqual([own.allowed, own.reason], [false, "csp"]);
+  // A host source names an origin outright, so it does not depend on 'self'.
+  assert.equal(
+    (await checkScriptBeforeFetch(sandboxed, { url: "https://cdn.example.com/a.js" })).allowed,
+    true,
+  );
+  // A redirect target is checked the same way.
+  assert.equal(
+    checkScriptRedirect(
+      sandboxed,
+      { url: "https://cdn.example.com/a.js" },
+      "https://example.com/b.js",
+    ).reason,
+    "csp",
+  );
+});
+
 test("a nonce policy is not defeated by a legacy 'unsafe-inline'", async () => {
   const gate = gateWith("script-src 'unsafe-inline' 'nonce-r4nd0m'");
   const withNonce = await checkScriptBeforeFetch(gate, {

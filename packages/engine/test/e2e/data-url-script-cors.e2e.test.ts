@@ -182,3 +182,67 @@ test("script-src with data: runs them", async ({ page }) => {
     ran: ["self"],
   });
 }, 60_000);
+
+// A data: document has an opaque origin, so no URL can be same-origin with it and 'self' admits
+// nothing. A local-scheme document also inherits the policy container of the document that
+// created it, so a policy its embedder carries binds it too.
+const childDoc = (marker: string): string =>
+  "<!doctype html><body>" +
+  `<script src="data:text/javascript,parent.postMessage('${marker}:src','*')"></script>` +
+  `<script>parent.postMessage('${marker}:inline','*')</script></body>`;
+
+async function messages(page: Page): Promise<string[]> {
+  return (await page.evaluate(
+    () => (globalThis as { __msgs?: string[] }).__msgs ?? [],
+  )) as string[];
+}
+
+async function waitForMessage(page: Page, text: string): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if ((await messages(page)).includes(text)) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`no "${text}" message arrived`);
+}
+
+test("a data: iframe inherits the page's script-src 'self'", async ({ page }) => {
+  const run = async (csp: string): Promise<string[]> => {
+    const body =
+      `<script>window.__msgs = []; addEventListener("message", (e) => window.__msgs.push(String(e.data)));</script>` +
+      `<iframe src="data:text/html;charset=utf-8,${encodeURIComponent(childDoc("child"))}"></iframe>`;
+    await page.goto(docUrl(body, csp), { waitUntil: "load" });
+    await waitForMessage(page, "child:inline");
+    await settle(page);
+    // Each outcome once, whatever the child's load count.
+    return [...new Set(await messages(page))];
+  };
+  // 'unsafe-inline' keeps both inline scripts running, so the pair cannot pass vacuously.
+  expect(await run("script-src 'self' 'unsafe-inline'")).toEqual(["child:inline"]);
+  expect(await run("script-src 'self' 'unsafe-inline' data:")).toEqual([
+    "child:src",
+    "child:inline",
+  ]);
+}, 60_000);
+
+test("a data: document's own script-src 'self' refuses a data: script", async ({ page }) => {
+  const doc = (csp: string): string =>
+    "data:text/html;charset=utf-8," +
+    encodeURIComponent(
+      `<meta http-equiv="Content-Security-Policy" content="${csp}">` +
+        `<script src="${data("META_SRC")}"></script>` +
+        `<script>window.META_INLINE = 1;</script>`,
+    );
+  await page.goto(doc("script-src 'self' 'unsafe-inline'"), { waitUntil: "load" });
+  await settle(page);
+  expect(await markers(page, ["META_SRC", "META_INLINE"])).toEqual({
+    META_SRC: null,
+    META_INLINE: 1,
+  });
+
+  await page.goto(doc("script-src 'self' 'unsafe-inline' data:"), { waitUntil: "load" });
+  await settle(page);
+  expect(await markers(page, ["META_SRC", "META_INLINE"])).toEqual({
+    META_SRC: 1,
+    META_INLINE: 1,
+  });
+}, 60_000);

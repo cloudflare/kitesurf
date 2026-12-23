@@ -71,6 +71,22 @@ function portOf(url: URL): string {
   return url.port || defaultPortForScheme(url.protocol);
 }
 
+/** A URL whose origin is opaque, serialized as "null": data:, about:, javascript:, file:, and a
+ *  blob: URL minted in an opaque origin. Such a URL is same-origin with nothing. */
+export function urlHasOpaqueOrigin(url: URL): boolean {
+  return url.origin === "null";
+}
+
+/** Whether a document URL names an opaque origin. A URL that will not parse counts as opaque, so
+ *  a check that cannot tell the document's origin never matches 'self'. */
+export function documentUrlHasOpaqueOrigin(documentUrl: string): boolean {
+  try {
+    return urlHasOpaqueOrigin(new URL(documentUrl));
+  } catch {
+    return true;
+  }
+}
+
 export function schemeMatches(sourceScheme: string, urlScheme: string): boolean {
   if (sourceScheme === urlScheme) return true;
   if (sourceScheme === "http:" && urlScheme === "https:") return true;
@@ -175,6 +191,10 @@ export interface CspScriptRequest {
   runtimeInserted?: boolean;
   /** The URL is a redirect target, so source paths are not matched. */
   redirected?: boolean;
+  /** The protected resource's origin is opaque although its URL parses to a tuple origin, as for
+   *  a sandboxed document that keeps the address it was fetched from. 'self' names the resource's
+   *  tuple origin, so an opaque one matches nothing. */
+  opaqueOrigin?: boolean;
 }
 
 export interface CspVerdict {
@@ -235,10 +255,22 @@ function sourceListAllows(
   for (const source of sourceList) {
     const lowercaseSource = source.toLowerCase();
     if (lowercaseSource === "'self'") {
+      // 'self' names the protected resource's tuple origin (CSP3 §6.7.2.8). An opaque origin is
+      // same-origin with nothing, so it never matches, whether it is the resource's or the URL's:
+      // a data: document cannot admit a data: script, and neither can a tuple-origin document.
+      if (request.opaqueOrigin === true) continue;
       let documentUrl: URL;
       try {
         documentUrl = new URL(request.documentUrl);
       } catch {
+        continue;
+      }
+      if (
+        urlHasOpaqueOrigin(url) ||
+        urlHasOpaqueOrigin(documentUrl) ||
+        !url.hostname ||
+        !documentUrl.hostname
+      ) {
         continue;
       }
       if (

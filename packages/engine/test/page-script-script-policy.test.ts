@@ -7,6 +7,7 @@
 // The page-script modules load through vi.importActual: engine's tsconfig must not type-check them.
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { SANDBOX_ALLOW_ALL } from "@kitesurf/script-gate";
 import { prefetchExternalScripts } from "../src/eval/prefetch-scripts.ts";
 
 const hoisted = vi.hoisted(() => ({
@@ -209,6 +210,40 @@ describe("modulepreload pins", () => {
     await expect(inserted.fetchGatedModuleSource(DEP, "https://page.test/entry.js")).resolves.toBe(
       SOURCE,
     );
+  });
+});
+
+describe("opaque document origins", () => {
+  beforeEach(() => {
+    state.sandbox = SANDBOX_ALLOW_ALL;
+  });
+
+  afterEach(() => {
+    state.sandbox = SANDBOX_ALLOW_ALL;
+  });
+
+  it("refuses 'self' for a data: document and for a sandboxed one", async () => {
+    setPolicy(["script-src 'self' 'unsafe-inline'"]);
+
+    // A data: document is same-origin with nothing, so a data: script cannot ride on 'self'.
+    state.documentUrl = "data:text/html,<script></script>";
+    const dataScript = await policy.insertedScriptAllowed({ url: "data:text/javascript,1" });
+    expect(dataScript.allowed).toBe(false);
+
+    // The same policy on a tuple-origin document admits that document's own scripts.
+    state.documentUrl = PAGE;
+    const own = await policy.insertedScriptAllowed({ url: PAGE + "/a.js" });
+    expect(own.allowed).toBe(true);
+
+    // A sandbox without allow-same-origin makes the origin opaque without changing the URL, so a
+    // context cached for the tuple origin must not outlive the change.
+    state.sandbox = { ...SANDBOX_ALLOW_ALL, sameOrigin: false };
+    const sandboxed = await policy.insertedScriptAllowed({ url: PAGE + "/a.js" });
+    expect(sandboxed.allowed).toBe(false);
+
+    // The policy still admits an inline script, which 'self' has no say in.
+    const inline = await policy.insertedScriptAllowed({ url: null, body: "1" });
+    expect(inline.allowed).toBe(true);
   });
 });
 

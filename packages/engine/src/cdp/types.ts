@@ -246,6 +246,10 @@ export interface FrameState {
   mimeType: string;
   // Nested frames apply their own response policy to descendant requests.
   referrerPolicy?: string | null;
+  // A child document's own enforced and report-only CSP, kept so a local-scheme descendant can
+  // inherit them.
+  docCsp?: string | null;
+  docCspReportOnly?: string | null;
   // A terminal response refused embedding by frame-ancestors or X-Frame-Options. Sticky for this
   // document, so a budget retry never fetches it again.
   framePolicyBlocked?: boolean;

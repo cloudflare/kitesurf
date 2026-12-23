@@ -4285,11 +4285,39 @@ export function frameCookieSiteOrigin(target: TargetState, frame: FrameState): s
   return topSite ? originOf(target.url) : "";
 }
 
+// HTML's policy container inheritance: a document with a local scheme (data:, blob:, about:) takes
+// the policies of the document that created it, so a policy the embedder carries binds the child
+// too. An http(s) child's policy comes from its own response alone.
+const LOCAL_SCHEME_DOCUMENT = /^(?:data|blob|about|filesystem):/i;
+
+function inheritedScriptPolicy(
+  target: TargetState,
+  frame: FrameState,
+  embedder: FrameState | undefined,
+): NonNullable<NavigateOptions["scriptPolicy"]> | undefined {
+  if (!LOCAL_SCHEME_DOCUMENT.test(frame.url)) return undefined;
+  if (!embedder) {
+    return {
+      cspHeaders: target.docCsp ? [target.docCsp] : [],
+      cspReportOnlyHeaders: target.docCspReportOnly ? [target.docCspReportOnly] : [],
+      metaCsp: target.docScan?.metaCsp ?? [],
+    };
+  }
+  // A nested embedder's response headers are kept on its frame; its meta policies are not
+  // rescanned for this purpose.
+  return {
+    cspHeaders: embedder.docCsp ? [embedder.docCsp] : [],
+    cspReportOnlyHeaders: embedder.docCspReportOnly ? [embedder.docCspReportOnly] : [],
+    metaCsp: [],
+  };
+}
+
 function oopifSpawnArgs(ctx: DispatchCtx, target: TargetState, f: FrameState): RenderFrameArgs {
   const embedder =
     f.parentFrameId && f.parentFrameId !== target.frameId
       ? target.frames.get(f.parentFrameId)
       : undefined;
+  const inherited = inheritedScriptPolicy(target, f, embedder);
   ctx.browser.networkEvents.setTargetAttribution(
     f.frameId,
     f.loaderId,
@@ -4306,6 +4334,7 @@ function oopifSpawnArgs(ctx: DispatchCtx, target: TargetState, f: FrameState): R
     sandbox: f.sandbox,
     ...(target.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
     ancestorOrigins: frameAncestorOrigins(f, target.frames, target.url),
+    ...(inherited ? { inheritedScriptPolicy: inherited } : {}),
     parentOrigin: originOf(embedder ? embedder.url : target.url),
     cookieSiteOrigin: frameCookieSiteOrigin(target, f),
     attributionHeaders: ctx.browser.attributionHeaders,
@@ -5758,6 +5787,8 @@ async function loadChildFrame(
     }
     // Read before the grandchildren below are discovered and fetched.
     frame.referrerPolicy = resp.headers.get("referrer-policy");
+    frame.docCsp = csp;
+    frame.docCspReportOnly = resp.headers.get("content-security-policy-report-only");
     try {
       // Cap the read at what this navigation's child-document budget still admits.
       const read = await readCappedBytes(

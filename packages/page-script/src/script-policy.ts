@@ -11,6 +11,7 @@ import {
   checkScriptResponse,
   cspAllowsInlineHandler,
   cspAllowsScript,
+  documentUrlHasOpaqueOrigin,
   scriptGateIsNoop,
   inlineHashAlgorithms,
   type ScriptGateContext,
@@ -22,7 +23,7 @@ import { startupCsp, startupMetaCsp } from "./startup-probe.ts";
 import { state } from "./state.ts";
 
 let cached: ScriptGateContext | null = null;
-let cachedUrl = "";
+let cachedKey = "";
 // The navigating document's terminal policy, when the engine supplies one. Frame isolates and
 // failed bakes have no startup policy, so the legacy plan would otherwise gate on nothing.
 let navigationPolicy: NavigateOptions["scriptPolicy"] | undefined;
@@ -30,19 +31,30 @@ let navigationPolicy: NavigateOptions["scriptPolicy"] | undefined;
 export function setNavigationScriptPolicy(policy: NavigateOptions["scriptPolicy"]): void {
   navigationPolicy = policy;
   cached = null;
-  cachedUrl = "";
+  cachedKey = "";
+}
+
+// A sandboxed document without allow-same-origin has an opaque origin, and a local-scheme
+// document's URL (data:, about:, blob:) names one too. Either way 'self' must match nothing.
+function documentOriginIsOpaque(): boolean {
+  if (!state.sandbox.sameOrigin) return true;
+  return documentUrlHasOpaqueOrigin(state.documentUrl || state.pageUrl || "");
 }
 
 function gateContext(): ScriptGateContext {
   const documentUrl = state.documentUrl || state.pageUrl || "";
-  if (cached && cachedUrl === documentUrl) return cached;
-  cachedUrl = documentUrl;
+  // The sandbox is part of the key: a document can change its origin without changing its URL.
+  const opaqueOrigin = documentOriginIsOpaque();
+  const cacheKey = `${opaqueOrigin ? "opaque" : "tuple"}\n${documentUrl}`;
+  if (cached && cachedKey === cacheKey) return cached;
+  cachedKey = cacheKey;
   cached = buildScriptGateContext(
     documentUrl,
     navigationPolicy ?? {
       cspHeaders: Array.isArray(startupCsp) ? startupCsp : [],
       metaCsp: Array.isArray(startupMetaCsp) ? startupMetaCsp : [],
     },
+    { opaqueOrigin },
   );
   return cached;
 }

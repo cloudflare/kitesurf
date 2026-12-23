@@ -1664,6 +1664,7 @@ describe("walkModuleGraph module response urls", () => {
           policies: [],
           reportOnlyPolicies: [],
           upgradeInsecureRequests: true,
+          opaqueOrigin: false,
         },
       },
       sandboxOutbound: stubOutbound({
@@ -2070,6 +2071,7 @@ describe("walkModuleGraph data: module limits and heuristics", () => {
           policies: parseCspPolicies(["script-src 'strict-dynamic' 'nonce-n0nce'"]),
           reportOnlyPolicies: [],
           upgradeInsecureRequests: false,
+          opaqueOrigin: false,
         },
       },
       sandboxOutbound: stubOutbound({ [dep]: "export default 1;" }),

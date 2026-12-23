@@ -61,6 +61,9 @@ export interface RenderFrameArgs {
   scriptExecutionDisabled?: boolean;
   // The trusted committed origins of this frame's ancestors, nearest first.
   ancestorOrigins: CommittedOrigin[];
+  // The script policy a local-scheme document inherits from the document that created it, which
+  // binds it as well as the policy its own response carries.
+  inheritedScriptPolicy?: NonNullable<NavigateOptions["scriptPolicy"]>;
   viewport?: { width: number; height: number };
   parentOrigin?: string;
   cookieSiteOrigin?: string;
@@ -97,7 +100,8 @@ export interface PrespawnedFrame {
   finalUrl: string;
   // The terminal document's MIME type when parsed as HTML/XHTML, empty for viewer wrappers.
   contentType: string;
-  // The terminal document's policy; the frame's isolate has no baked startup policy.
+  // The terminal document's policy, including the one a local-scheme document inherits; the
+  // frame's isolate has no baked startup policy.
   scriptPolicy: NonNullable<NavigateOptions["scriptPolicy"]>;
   modulePreloadPins: NonNullable<NavigateOptions["modulePreloadPins"]>;
   source?: NavigateSourceScan | undefined;
@@ -397,9 +401,12 @@ export async function prespawnFrameIsolate(
     };
   }
   const scriptPolicy = {
-    cspHeaders: csp ? [csp] : [],
-    cspReportOnlyHeaders: cspReportOnly ? [cspReportOnly] : [],
-    metaCsp,
+    cspHeaders: [...(args.inheritedScriptPolicy?.cspHeaders ?? []), ...(csp ? [csp] : [])],
+    cspReportOnlyHeaders: [
+      ...(args.inheritedScriptPolicy?.cspReportOnlyHeaders ?? []),
+      ...(cspReportOnly ? [cspReportOnly] : []),
+    ],
+    metaCsp: [...(args.inheritedScriptPolicy?.metaCsp ?? []), ...metaCsp],
   };
 
   if (originOfFrameUrl(finalUrl) !== pageOrigin) {

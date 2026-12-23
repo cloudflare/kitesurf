@@ -5,7 +5,13 @@
 // Applies shared CSP, mixed-content, MIME, and SRI rules. The engine prefetchers, module walker,
 // inserted scripts and boa's module fallback all call it, so a refusal cannot be refetched.
 
-import { cspAllowsScript, inlineHashAlgorithms, parseCspPolicies, type CspPolicy } from "./csp.ts";
+import {
+  cspAllowsScript,
+  documentUrlHasOpaqueOrigin,
+  inlineHashAlgorithms,
+  parseCspPolicies,
+  type CspPolicy,
+} from "./csp.ts";
 import {
   blockedByNosniff,
   blockedScriptMime,
@@ -43,6 +49,9 @@ export interface ScriptGateContext {
   policies: CspPolicy[];
   reportOnlyPolicies: CspPolicy[];
   upgradeInsecureRequests: boolean;
+  /** The document's origin is opaque, so 'self' matches nothing. A sandboxed document keeps the
+   *  URL it was fetched from, so its URL alone cannot say this. */
+  opaqueOrigin: boolean;
   /** The check is for a script the page will insert itself, ahead of the insertion: a nonce
    *  source counts as met and the script as runtime-inserted. Hosts and 'none' still bind. */
   aheadOfInsertion?: boolean;
@@ -54,10 +63,17 @@ export interface ScriptGateSources {
   metaCsp?: readonly (string | null | undefined)[];
 }
 
+export interface ScriptGateOptions {
+  /** Overrides the opaque-origin reading of `documentUrl`, which is right for a document whose
+   *  URL is itself opaque (data:, about:, blob:) but not for a sandboxed one. */
+  opaqueOrigin?: boolean;
+}
+
 /** Builds enforced and report-only policies; meta CSP entries are not comma-split. */
 export function buildScriptGateContext(
   documentUrl: string,
   sources: ScriptGateSources = {},
+  options: ScriptGateOptions = {},
 ): ScriptGateContext {
   // Meta CSP is one policy per tag; its commas must not be split into extra policies.
   const policies = [
@@ -73,6 +89,7 @@ export function buildScriptGateContext(
     policies,
     reportOnlyPolicies,
     upgradeInsecureRequests,
+    opaqueOrigin: options.opaqueOrigin ?? documentUrlHasOpaqueOrigin(documentUrl),
   };
 }
 
@@ -179,6 +196,7 @@ export async function checkScriptBeforeFetch(
       nonce: request.nonce ?? null,
       nonceAssumed: ctx.aheadOfInsertion === true,
       runtimeInserted: request.runtimeInserted === true || ctx.aheadOfInsertion === true,
+      opaqueOrigin: ctx.opaqueOrigin,
     },
     inlineHashes,
   );
@@ -217,6 +235,7 @@ export async function checkScriptBeforeFetch(
         nonce: request.nonce ?? null,
         nonceAssumed: ctx.aheadOfInsertion === true,
         runtimeInserted: request.runtimeInserted === true || ctx.aheadOfInsertion === true,
+        opaqueOrigin: ctx.opaqueOrigin,
       },
       reportOnlyHashes,
     );
@@ -268,6 +287,7 @@ export function checkScriptRedirect(
     nonceAssumed: ctx.aheadOfInsertion === true,
     runtimeInserted: request.runtimeInserted === true || ctx.aheadOfInsertion === true,
     redirected: true,
+    opaqueOrigin: ctx.opaqueOrigin,
   });
   if (verdict.allowed)
     return upgradedTo === null ? ALLOWED : { allowed: true, upgradeTo: upgradedTo };
