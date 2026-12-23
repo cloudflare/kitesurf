@@ -125,6 +125,7 @@ js_library(
         "bridge-glue.mjs",
         "get-patched-vendor-crates.mjs",
         "get-wasm-bindgen.mjs",
+        "own-collections.mjs",
         "wasm-opt.mjs",
     ],
     visibility = [
@@ -143,6 +144,12 @@ js_library(
 js_library(
     name = "captured_builtins",
     srcs = ["captured-builtins.mjs"],
+    visibility = ["//visibility:public"],
+)
+
+js_library(
+    name = "own_collections",
+    srcs = ["own-collections.mjs"],
     visibility = ["//visibility:public"],
 )
 

@@ -10,6 +10,7 @@ import { materializeEditingImplementation } from "./editing-implementation.mjs";
 import { minifyBundle } from "./minify.mjs";
 import { rollupTwinGuard } from "../../../scripts/declaration-twin-guard.mjs";
 import { CAPTURED_BUILTINS } from "../../../scripts/captured-builtins.mjs";
+import { OWN_COLLECTIONS } from "../../../scripts/own-collections.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, "..");
@@ -57,7 +58,8 @@ async function run() {
   });
 
   // Vite does not remove the whitespace of a library in ESM format, so it minifies nothing above.
-  const bundled = CAPTURED_BUILTINS + minifyBundle(await readFile(BUNDLE_OUT, "utf8"));
+  const bundled =
+    CAPTURED_BUILTINS + OWN_COLLECTIONS + minifyBundle(await readFile(BUNDLE_OUT, "utf8"));
   await writeFile(BUNDLE_OUT, bundled);
 
   const wrapper =

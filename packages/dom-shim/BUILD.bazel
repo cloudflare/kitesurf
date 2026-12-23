@@ -58,6 +58,7 @@ js_binary(
         ":node_modules/vite",
         "//scripts:captured_builtins",
         "//scripts:declaration_twin_guard",
+        "//scripts:own_collections",
     ],
     entry_point = "scripts/build.mjs",
 )

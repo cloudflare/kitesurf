@@ -70,6 +70,7 @@ js_binary(
         "//packages/dom-shim:minify",
         "//scripts:captured_builtins",
         "//scripts:declaration_twin_guard",
+        "//scripts:own_collections",
     ],
     entry_point = "scripts/build.mjs",
 )

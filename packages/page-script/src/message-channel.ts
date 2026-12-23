@@ -92,14 +92,14 @@ export function installMessageChannel(
         for (const item of node as unknown[]) copy.push(walk(item));
         return copy;
       }
-      if (node instanceof Map) {
-        const copy = new Map<unknown, unknown>();
+      if (node instanceof globalThis.Map) {
+        const copy = new globalThis.Map<unknown, unknown>();
         seen.set(node, copy);
         for (const [key, item] of node as Map<unknown, unknown>) copy.set(walk(key), walk(item));
         return copy;
       }
-      if (node instanceof Set) {
-        const copy = new Set<unknown>();
+      if (node instanceof globalThis.Set) {
+        const copy = new globalThis.Set<unknown>();
         seen.set(node, copy);
         for (const item of node as Set<unknown>) copy.add(walk(item));
         return copy;
@@ -141,7 +141,7 @@ export function installMessageChannel(
         for (let i = 0; i < array.length; i++) array[i] = walk(array[i]);
         return array;
       }
-      if (node instanceof Map) {
+      if (node instanceof globalThis.Map) {
         const map = node as Map<unknown, unknown>;
         let changed = false;
         const restored = [...map].map(([key, item]) => {
@@ -158,7 +158,7 @@ export function installMessageChannel(
         }
         return map;
       }
-      if (node instanceof Set) {
+      if (node instanceof globalThis.Set) {
         const set = node as Set<unknown>;
         let changed = false;
         const restored = [...set].map((item) => {
