@@ -5,8 +5,15 @@
 //! A shortcut must do what its function does. `Reflect.apply` always calls the function, so
 //! most tests compare the two on every kind of operand.
 
+use std::cell::{Cell, RefCell};
+
 use super::{MARKS, Native, Shortcut};
+use crate::builtins::typed_array::view;
 use crate::counters::{Event, total};
+use crate::host::{HostHandle, HostHooks};
+use crate::realm::Realm;
+use crate::value::Value;
+use crate::vm::Vm;
 use crate::{ElementsKind, Engine, eval_fresh};
 
 const COMPARE: &str = r#"
@@ -21,6 +28,7 @@ const COMPARE: &str = r#"
         (f, self, a) => f.call(self, a),
         (f, self, a, b) => f.call(self, a, b),
         (f, self, a, b, c) => f.call(self, a, b, c),
+        (f, self, a, b, c, d) => f.call(self, a, b, c, d),
     ];
     const same = (f, one, two, args) => {
         let found, expected;
@@ -77,6 +85,7 @@ fn the_usual_operands_need_no_call() {
              p = new Proxy(o, {}), lp = new Proxy(list, {}),
              map = new Map([[1, 2], ['k', 3]]), set = new Set([1]), weak = new WeakMap([[key, 1]]),
              has = Object.prototype.hasOwnProperty, text = 'some text', pair = [3, 4], holes = ['a', 'b', , 'c'],
+             dv = new DataView(new ArrayBuffer(16)),
              steps = (function* () { for (;;) yield 1 })();
          function largest() { return Math.max.apply(Math, arguments) }",
     );
@@ -102,6 +111,7 @@ fn the_usual_operands_need_no_call() {
         "Reflect.get(list, '0') + Reflect.get(list, 'length')",
         "Reflect.has(list, '0') && Reflect.has(list, 'length')",
         "Reflect.set(o, 'x', i) && Reflect.set(o, 'x', i, p) && Reflect.set(list, '0', i, lp)",
+        "dv.setFloat64(0, i + 0.5, true); dv.getFloat64(0, true)",
         "steps.next().value",
     ] {
         run(
@@ -407,6 +417,230 @@ fn shortcuts_still_apply_where_the_registers_end() {
     assert_eq!(run(&mut engine, source), "211000");
     assert!(engine.realm().vm.heap.gc_count() > collections);
     assert_eq!(total(Event::BuiltinCall) - before, 6);
+}
+
+#[test]
+fn three_and_four_argument_builtins_agree_with_reflect_apply() {
+    compare(
+        "const dvOne = new DataView(new ArrayBuffer(16)), dvTwo = new DataView(new ArrayBuffer(16));
+         same(DataView.prototype.setFloat64, dvOne, dvTwo, [0, 1.5, true]);
+         same(DataView.prototype.setFloat64, dvOne, dvTwo, [0, 1.5, false]);
+         same(DataView.prototype.setFloat64, dvOne, dvTwo, [16, 1.5, true]);
+         same(Object.defineProperty, {}, {}, ['x', { value: 1, configurable: true }]);
+         const lockedOne = {}, lockedTwo = {};
+         Object.defineProperty(lockedOne, 'x', { value: 1 });
+         Object.defineProperty(lockedTwo, 'x', { value: 1 });
+         same(Object.defineProperty, lockedOne, lockedTwo, ['x', { value: 2 }]);
+         const target = {}, receiver = { kept: 1 };
+         same(Reflect.set, Reflect, Reflect, [target, 'x', 5, receiver]);
+         same(Reflect.set, Reflect, Reflect, [target, 'y', 6, target]);
+         same(String.prototype.replace, 'abc', 'abc', ['b', 'x']);
+         same(String.prototype.replace, 'abc', 'abc', ['b', 'x', 'ignored']);
+         same(Array.prototype.splice, [1, 2, 3], [1, 2, 3], [1, 2, 9]);
+         same(Array.prototype.splice, [1, 2, 3], [1, 2, 3], [0, 2, 9, 8]);",
+    );
+}
+
+#[test]
+fn three_argument_builtins_work_where_the_registers_end() {
+    let mut engine = Engine::new().expect("engine");
+    let source = "(function () { const ab = new ArrayBuffer(16), dv = new DataView(ab); \
+        let text, sum = 0; for (let i = 0; i < 6000; i++) { \
+            if (i % 1000 === 0) text = 'x'.repeat(200000 + i); \
+            dv.setFloat64(0, 2.5, true); sum++ } \
+        return sum + '|' + text.length + '|' + dv.getFloat64(0, true) })()";
+    let collections = engine.realm().vm.heap.gc_count();
+    assert_eq!(run(&mut engine, source), "6000|205000|2.5");
+    assert!(engine.realm().vm.heap.gc_count() > collections);
+}
+
+#[test]
+fn dataview_float64_shortcuts_agree_with_the_functions() {
+    compare(
+        "const abOne = new ArrayBuffer(24), abTwo = new ArrayBuffer(24);
+         const dvOne = new DataView(abOne), dvTwo = new DataView(abTwo);
+         const set = DataView.prototype.setFloat64, get = DataView.prototype.getFloat64;
+         const bytes = (ab) => Array.from(new Uint8Array(ab)).join();
+         for (const little of [true, false]) {
+             for (const value of [1.5, -0, NaN, Infinity, -Infinity, 0, 123456789.5]) {
+                 same(set, dvOne, dvTwo, [0, value, little]);
+                 same(get, dvOne, dvTwo, [0, little]);
+                 if (bytes(abOne) !== bytes(abTwo)) bad.push('bytes ' + little + ' ' + value);
+             }
+         }
+         same(set, dvOne, dvTwo, [0, 1.5]);
+         same(get, dvOne, dvTwo, [0]);
+         same(set, dvOne, dvTwo, [1.5, 3.25, true]);
+         same(get, dvOne, dvTwo, [1.5, true]);
+         same(set, dvOne, dvTwo, [16, 1.5, true]);
+         same(set, dvOne, dvTwo, [17, 1.5, true]);
+         same(get, dvOne, dvTwo, [16, true]);
+         same(set, dvOne, dvTwo, [-1, 1.5, true]);
+         same(get, dvOne, dvTwo, [-1, true]);
+         same(set, dvOne, dvTwo, ['0', 1.5, true]);
+         same(get, dvOne, dvTwo, ['0', true]);
+         same(set, dvOne, dvTwo, [{ valueOf() { return 0 } }, 1.5, true]);
+         same(get, dvOne, dvTwo, [{ valueOf() { return 0 } }, true]);
+         same(set, dvOne, dvTwo, [0, { valueOf() { return 1.5 } }, true]);
+         same(set, dvOne, dvTwo, [0, '1.5', true]);
+         same(set, dvOne, dvTwo, [0, 1.5, { valueOf() { return true } }]);
+         same(get, dvOne, dvTwo, [0, { valueOf() { return true } }]);
+         same(set, dvOne, dvTwo, [0, 1.5, 0]);
+         same(get, dvOne, dvTwo, [0, 0]);
+         same(set, dvOne, dvTwo, [0, 1.5, 1]);
+         same(get, dvOne, dvTwo, [0, 1]);
+         const detachedOne = new DataView(new ArrayBuffer(16));
+         const detachedTwo = new DataView(new ArrayBuffer(16));
+         detachedOne.buffer.transfer();
+         detachedTwo.buffer.transfer();
+         same(set, detachedOne, detachedTwo, [0, 1.5, true]);
+         same(get, detachedOne, detachedTwo, [0, true]);
+         const resizedOne = new ArrayBuffer(8, { maxByteLength: 16 });
+         const resizedTwo = new ArrayBuffer(8, { maxByteLength: 16 });
+         const rvOne = new DataView(resizedOne), rvTwo = new DataView(resizedTwo);
+         same(set, rvOne, rvTwo, [0, 1.5, true]);
+         same(get, rvOne, rvTwo, [0, true]);
+         resizedOne.resize(10); resizedTwo.resize(10);
+         same(set, rvOne, rvTwo, [1, 2.5, false]);
+         same(get, rvOne, rvTwo, [1, false]);
+         resizedOne.resize(6); resizedTwo.resize(6);
+         same(set, rvOne, rvTwo, [0, 3.5, true]);
+         same(get, rvOne, rvTwo, [0, true]);",
+    );
+}
+
+#[test]
+fn dataview_float64_shortcuts_refuse_immutable_buffers() {
+    let body = "const immutableOne = new DataView(new ArrayBuffer(8).transferToImmutable());
+        const immutableTwo = new DataView(new ArrayBuffer(8).transferToImmutable());
+        const set = DataView.prototype.setFloat64, get = DataView.prototype.getFloat64;
+        same(set, immutableOne, immutableTwo, [0, 1.5, true]);
+        same(get, immutableOne, immutableTwo, [0, true]);
+        const attempts = [
+            () => immutableOne.setFloat64(0, 1.5, true),
+            () => set.call(immutableOne, 0, 1.5, true),
+            () => Reflect.apply(set, immutableOne, [0, 1.5, true]),
+        ];
+        const results = attempts.map((attempt) => {
+            try { return 'ok ' + attempt() } catch (error) { return 'error ' + error.name }
+        });
+        results.push(immutableOne.getFloat64(0, true));
+        return results.join('|') + ';' + bad.join(' | ');";
+    let source = format!("(() => {{ {COMPARE} {body} }})()");
+    let result = crate::eval_fresh_with_options(&source, crate::RealmOptions::with_proposals())
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(result, "error TypeError|error TypeError|error TypeError|0;");
+}
+
+#[test]
+fn dataview_float64_shortcuts_keep_conversion_order() {
+    let source = "(() => {
+        const dv = new DataView(new ArrayBuffer(16)), seen = [];
+        let setError, getError, valueError, message;
+        try {
+            dv.setFloat64({ valueOf() { seen.push('set offset'); return 16 } },
+                { valueOf() { seen.push('set value'); return 1 } }, true);
+        } catch (e) { setError = e.name }
+        try {
+            dv.getFloat64({ valueOf() { seen.push('get offset'); return 16 } }, true);
+        } catch (e) { getError = e.name }
+        try {
+            dv.setFloat64(16, { valueOf() { seen.push('value after number offset'); return 1 } },
+                true);
+        } catch (e) { valueError = e.name }
+        try {
+            dv.setFloat64(16, { valueOf() { throw new RangeError('converted') } }, true);
+        } catch (e) { message = e.message }
+        return [seen.join('|'), setError, getError, valueError, message].join(';');
+    })()";
+    assert_eq!(
+        eval_fresh(source).expect("order"),
+        concat!(
+            "set offset|set value|get offset|value after number offset;",
+            "RangeError;RangeError;RangeError;converted"
+        )
+    );
+}
+
+struct HostBytes {
+    bytes: RefCell<Vec<u8>>,
+    reads: Cell<u32>,
+    writes: Cell<u32>,
+}
+
+impl HostHooks<Vm> for HostBytes {
+    fn host_buffer_len(&mut self, _vm: &mut Vm, _h: HostHandle) -> Option<(u32, bool)> {
+        Some((self.bytes.borrow().len() as u32, false))
+    }
+
+    fn host_buffer_read(
+        &mut self,
+        _vm: &mut Vm,
+        _h: HostHandle,
+        offset: u32,
+        out: &mut [u8],
+    ) -> bool {
+        self.reads.set(self.reads.get() + 1);
+        let bytes = self.bytes.borrow();
+        let start = offset as usize;
+        let Some(slice) = bytes.get(start..start + out.len()) else {
+            return false;
+        };
+        out.copy_from_slice(slice);
+        true
+    }
+
+    fn host_buffer_write(&mut self, _vm: &mut Vm, _h: HostHandle, offset: u32, src: &[u8]) -> bool {
+        self.writes.set(self.writes.get() + 1);
+        let mut bytes = self.bytes.borrow_mut();
+        let start = offset as usize;
+        let Some(dst) = bytes.get_mut(start..start + src.len()) else {
+            return false;
+        };
+        dst.copy_from_slice(src);
+        true
+    }
+}
+
+#[test]
+fn dataview_float64_shortcuts_use_host_buffers() {
+    let mut realm = Realm::new_unshared().expect("realm");
+    let mut host = HostBytes {
+        bytes: RefCell::new(vec![0; 16]),
+        reads: Cell::new(0),
+        writes: Cell::new(0),
+    };
+    let ab_proto = realm.vm.intrinsics.array_buffer_proto.expect("ab proto");
+    let buffer = view::alloc_external_buffer(
+        &mut realm.vm,
+        HostHandle::new(1),
+        16,
+        16,
+        false,
+        false,
+        false,
+        Some(ab_proto),
+    );
+    realm.vm.root_temp(Value::from_object(buffer));
+    let dv_proto = realm.vm.intrinsics.data_view_proto.expect("dv proto");
+    let dv = view::alloc_external_data_view(
+        &mut realm.vm,
+        buffer,
+        0,
+        16,
+        Some(dv_proto),
+        HostHandle::new(2),
+    );
+    realm.vm.root_temp(Value::from_object(dv));
+    let atom = realm.vm.intern("dv");
+    realm.vm.declare_global(atom, Value::from_object(dv), true);
+    let source = "for (let i = 0; i < 4; i++) dv.setFloat64(0, 1.5, true); \
+        dv.getFloat64(0, true)";
+    let value = realm.eval_value(source, &mut host).expect("eval");
+    assert_eq!(value.as_f64(), Some(1.5));
+    assert!(host.reads.get() > 0);
+    assert!(host.writes.get() > 0);
+    assert_eq!(&host.bytes.borrow()[..8], &1.5f64.to_le_bytes());
 }
 
 #[test]

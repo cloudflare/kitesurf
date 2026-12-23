@@ -10,7 +10,7 @@ use crate::heap::{FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
 use super::property::{typed_view, write_own_slot};
-use super::Vm;
+use super::{OpResult, Vm};
 
 mod proto_cache;
 #[cfg(test)]
@@ -594,6 +594,7 @@ pub(crate) fn fast_get_other(
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum Entered {
     Entered,
+    Done(OpResult),
     Absent,
     Failed(Value),
 }

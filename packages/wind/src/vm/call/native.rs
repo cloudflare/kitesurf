@@ -10,6 +10,8 @@ use crate::builtins::array::join;
 use crate::builtins::array_ops::{IndexEqMode, index_of_dense};
 use crate::builtins::collections::{keyed, weak};
 use crate::builtins::object::{get_global, own_entry};
+use crate::builtins::typed_array::view::{buffer_info, buffer_is_immutable, view_parts};
+use crate::builtins::typed_array_ops::TypedArrayKind;
 use crate::builtins::{date_math, math_ops, number_ops};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{
@@ -20,7 +22,7 @@ use crate::string::StringKind;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 
 use super::super::fast_ops::{pop_array_element, push_array_element};
-use super::super::{CallOutcome, Vm, iter, ops, plain_object};
+use super::super::{CallOutcome, NativeFnPtr, OpResult, Vm, exception, iter, ops, plain_object};
 use super::rounds::{self, Method};
 use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args, store_pc};
 
@@ -73,6 +75,8 @@ impl Shortcut {
     const REFLECT_HAS: Self = Self(33);
     const REFLECT_SET: Self = Self(34);
     const TO_FIXED: Self = Self(35);
+    const DV_GET_F64: Self = Self(36);
+    const DV_SET_F64: Self = Self(37);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -89,7 +93,7 @@ enum Owner {
     Prototype(&'static str),
 }
 
-const MARKS: [(Owner, &[(&str, Shortcut)]); 14] = [
+const MARKS: [(Owner, &[(&str, Shortcut)]); 15] = [
     (
         Owner::Prototype("Function"),
         &[("call", Shortcut::FORWARD), ("apply", Shortcut::FORWARD)],
@@ -166,6 +170,13 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 14] = [
             ("get", Shortcut::WEAK_MAP_GET),
             ("has", Shortcut::WEAK_MAP_HAS),
             ("set", Shortcut::WEAK_MAP_SET),
+        ],
+    ),
+    (
+        Owner::Prototype("DataView"),
+        &[
+            ("getFloat64", Shortcut::DV_GET_F64),
+            ("setFloat64", Shortcut::DV_SET_F64),
         ],
     ),
     (Owner::Object("Date"), &[("now", Shortcut::DATE_NOW)]),
@@ -276,6 +287,33 @@ impl Operands {
     }
 }
 
+const FAST_ARGS: usize = 4;
+
+/// Calls a stateless built-in with three or four arguments on the stack instead of through
+/// `call_general`, without enlarging the frame of shorter calls.
+#[inline(never)]
+fn call_four(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    native: Native,
+    site: CallSite,
+    operands: Operands,
+    func: NativeFnPtr,
+) -> CallOutcome {
+    let extra = site.window() + 4;
+    let third = vm.regs.get(extra).copied().unwrap_or_default();
+    let fourth = if operands.count == 4 {
+        vm.regs.get(extra + 1).copied().unwrap_or_default()
+    } else {
+        Value::UNDEFINED
+    };
+    let few = [operands.first, operands.second, third, fourth];
+    match func(vm, host, operands.this, &few[..operands.count]) {
+        Ok(value) => CallOutcome::Value(value),
+        Err(error) => failed(vm, host, native, site, error),
+    }
+}
+
 /// Calls `native` with the receiver and the arguments in the call window. The caller stores the
 /// result, and nothing before that may allocate an object.
 #[inline(always)]
@@ -298,13 +336,17 @@ pub(super) fn call(
     store_pc(vm, site.resume_pc);
     let few = [operands.first, operands.second];
     if !native.has_state
-        && let Some(args) = few.get(..operands.count)
         && let Some(func) = vm.natives.get(native.index as usize).map(|it| it.func)
     {
-        return match func(vm, host, operands.this, args) {
-            Ok(value) => CallOutcome::Value(value),
-            Err(error) => failed(vm, host, native, site, error),
-        };
+        if let Some(args) = few.get(..operands.count) {
+            return match func(vm, host, operands.this, args) {
+                Ok(value) => CallOutcome::Value(value),
+                Err(error) => failed(vm, host, native, site, error),
+            };
+        }
+        if operands.count <= FAST_ARGS {
+            return call_four(vm, host, native, site, operands, func);
+        }
     }
     call_general(vm, host, native, site)
 }
@@ -353,6 +395,48 @@ fn failed(
     }
 }
 
+/// Calls a stateless built-in getter without the general call path. `None` leaves stateful
+/// built-ins and non-natives to the caller.
+#[inline(never)]
+pub(super) fn call_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    function: Value,
+    receiver: Value,
+    instr_pc: u32,
+) -> Option<OpResult> {
+    let callee = function.as_object()?;
+    let native = Native::find(vm, callee)?;
+    if native.has_state {
+        return None;
+    }
+    let func = vm.natives.get(native.index as usize)?.func;
+    Some(match func(vm, host, receiver, &[]) {
+        Ok(value) => OpResult::Value(value),
+        Err(error) => getter_failed(vm, host, native, receiver, instr_pc, error),
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn getter_failed(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    native: Native,
+    receiver: Value,
+    instr_pc: u32,
+    error: JsError,
+) -> OpResult {
+    let result = match vm.natives.get(native.index as usize).copied() {
+        Some(entry) => entry.call_host(vm, host, receiver, &[], error),
+        None => Err(error),
+    };
+    match result {
+        Ok(value) => OpResult::Value(value),
+        Err(error) => exception::raise_error(vm, instr_pc, error),
+    }
+}
+
 /// Handles a call whose function has a number. `None` has changed nothing, and leaves the call
 /// to the function itself.
 #[inline(always)]
@@ -378,7 +462,7 @@ fn take_shortcut(
     let value = if reflect {
         reflect_shortcut(vm, shortcut, site, operands)?
     } else {
-        answer(vm, host, shortcut, operands)?
+        answer(vm, host, shortcut, operands, site)?
     };
     #[cfg(test)]
     assert_eq!(footprint(vm), before, "{shortcut:?} needs a call");
@@ -402,6 +486,7 @@ fn answer(
     host: &mut dyn HostHooks<Vm>,
     shortcut: Shortcut,
     operands: Operands,
+    site: CallSite,
 ) -> Option<Value> {
     let Operands {
         this,
@@ -490,8 +575,105 @@ fn answer(
         }
         Shortcut::DATE_NOW => Some(number(date_math::time_clip(host.now_ms()))),
         Shortcut::TO_FIXED => to_fixed_short(vm, this, first),
+        Shortcut::DV_GET_F64 => dv_get_f64(vm, operands),
+        Shortcut::DV_SET_F64 => dv_set_f64(vm, site, operands),
         _ => None,
     }
+}
+
+/// Returns the buffer, byte offset, and length of an ordinary in-bounds DataView. `None` leaves
+/// detached, external, resizable, shared, tracking, or out-of-bounds views to the generic path.
+#[inline]
+fn fast_data_view(vm: &Vm, this: Value) -> Option<(ObjectId, usize, usize)> {
+    let id = this.as_object()?;
+    let parts = view_parts(vm, id)?;
+    if TypedArrayKind::from_code(parts.kind).is_some() || parts.tracking {
+        return None;
+    }
+    let info = buffer_info(vm, parts.buffer)?;
+    if info.detached || info.external.is_some() || info.resizable || info.growable || info.shared {
+        return None;
+    }
+    let start = parts.byte_offset as usize;
+    let length = parts.length as usize;
+    if start.checked_add(length)? > info.len as usize {
+        return None;
+    }
+    Some((parts.buffer, start, length))
+}
+
+/// Converts an offset that is already a number without calling any conversion code. Non-numbers
+/// and offsets outside the range of `u32` return `None` so the function handles them itself.
+#[inline]
+fn fast_dv_offset(value: Value) -> Option<u32> {
+    if let Some(int) = value.as_i32() {
+        return u32::try_from(int).ok();
+    }
+    let number = value.as_f64()?;
+    if number.is_nan() {
+        return Some(0);
+    }
+    let trunc = number.trunc();
+    if !(0.0..=f64::from(u32::MAX)).contains(&trunc) {
+        return None;
+    }
+    Some(trunc as u32)
+}
+
+/// Reads a float64 from an ordinary in-bounds DataView without the generic wrappers. `None`
+/// leaves every other case to the built-in function.
+#[inline(never)]
+fn dv_get_f64(vm: &Vm, operands: Operands) -> Option<Value> {
+    let (buffer, start, length) = fast_data_view(vm, operands.this)?;
+    let offset = fast_dv_offset(operands.first)? as usize;
+    if offset.checked_add(8)? > length {
+        return None;
+    }
+    let at = start.checked_add(offset)?;
+    let end = at.checked_add(8)?;
+    let little = operands.count > 1 && ops::to_boolean(vm, operands.second);
+    let payload = vm.heap.header(buffer).payload as u32;
+    let data = vm.heap.array_buffers.get_raw(payload)?;
+    let bytes: [u8; 8] = data.bytes.get(at..end)?.try_into().ok()?;
+    let raw = if little {
+        u64::from_le_bytes(bytes)
+    } else {
+        u64::from_be_bytes(bytes)
+    };
+    Some(Value::from_number(f64::from_bits(raw)))
+}
+
+/// Writes a float64 to an ordinary in-bounds DataView without the generic wrappers. `None`
+/// leaves every other case to the built-in function.
+#[inline(never)]
+fn dv_set_f64(vm: &mut Vm, site: CallSite, operands: Operands) -> Option<Value> {
+    let (buffer, start, length) = fast_data_view(vm, operands.this)?;
+    if buffer_is_immutable(vm, buffer) {
+        return None;
+    }
+    let offset = fast_dv_offset(operands.first)? as usize;
+    if offset.checked_add(8)? > length || !operands.second.is_number() {
+        return None;
+    }
+    let value = operands.second.as_f64()?;
+    let little = if operands.count > 2 {
+        let third = vm.regs.get(site.window() + 4).copied().unwrap_or_default();
+        ops::to_boolean(vm, third)
+    } else {
+        false
+    };
+    let at = start.checked_add(offset)?;
+    let end = at.checked_add(8)?;
+    let raw = value.to_bits();
+    let bytes = if little {
+        raw.to_le_bytes()
+    } else {
+        raw.to_be_bytes()
+    };
+    let payload = vm.heap.header(buffer).payload as u32;
+    let mut data = vm.heap.array_buffers.get_raw_mut_same_bytes(payload)?;
+    data.bytes.get_mut(at..end)?.copy_from_slice(&bytes);
+    Some(Value::UNDEFINED)
 }
 
 fn bool_value(flag: bool) -> Value {
