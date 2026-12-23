@@ -65,7 +65,7 @@ fn ext_jumps(raw: u8) -> bool {
     )
 }
 
-pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec<bool>) {
+pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, targets: &mut Vec<bool>) {
     let len = body.code.len();
     if len < 2 {
         return;
@@ -83,43 +83,17 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
     if !candidate {
         return;
     }
-    jump_target.clear();
-    jump_target.resize(len + 1, false);
+    targets.clear();
+    targets.resize(len + 1, false);
     let mut pc = 0usize;
     while pc < len {
         let word = body.code[pc];
-        let op = decode_op(word);
-        let target = match op {
-            Opcode::Jmp => Some((pc as i64) + 1 + i64::from(decode_sjx(word))),
-            Opcode::JmpIfFalse | Opcode::JmpIfTrue => {
-                Some((pc as i64) + 1 + i64::from(decode_sbx(word)))
-            }
-            Opcode::LtJmpFalse | Opcode::LeJmpFalse | Opcode::EqJmpFalse => {
-                Some((pc as i64) + 1 + i64::from(decode_imm8(word)))
-            }
-            Opcode::LtJmpFalseImm
-            | Opcode::LeJmpFalseImm
-            | Opcode::EqJmpFalseImm
-            | Opcode::AddIntImmJmp
-            | Opcode::UpdateNumericJmp
-            | Opcode::CmpJmp
-            | Opcode::CmpImmJmp
-            | Opcode::CmpPrimJmp
-            | Opcode::CmpConstJmp => {
-                let payload = body.code.get(pc + 1).copied().unwrap_or(0);
-                Some((pc as i64) + 2 + sign_extend_24(payload))
-            }
-            Opcode::Ext if ext_jumps(decode_a(word)) => {
-                let payload = body.code.get(pc + 1).copied().unwrap_or(0);
-                Some((pc as i64) + 2 + sign_extend_24(payload))
-            }
-            _ => None,
-        };
+        let target = jump_target(&body.code, pc, word);
         if let Some(target) = target
             && target >= 0
             && (target as usize) <= len
         {
-            jump_target[target as usize] = true;
+            targets[target as usize] = true;
         }
         pc += instruction_words(word);
     }
@@ -130,19 +104,19 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
             handler.handler_pc as usize,
         ] {
             if boundary <= len {
-                jump_target[boundary] = true;
+                targets[boundary] = true;
             }
         }
     }
     // The code before this runs on its own, so an instruction cannot reach across.
     if (body.body_start as usize) <= len {
-        jump_target[body.body_start as usize] = true;
+        targets[body.body_start as usize] = true;
     }
     let mut pc = 0usize;
     while pc + 1 < len {
         let word = body.code[pc];
         if let Some(fused) = fuse_op(word, body.code[pc + 1])
-            && !jump_target[pc + 1]
+            && !targets[pc + 1]
         {
             body.code[pc] = (word & !0xFF) | fused as u32;
             body.code[pc + 1] >>= 8;
@@ -449,9 +423,38 @@ fn verify_ext(
     Ok(())
 }
 
-fn sign_extend_24(value: u32) -> i64 {
+pub(crate) fn sign_extend_24(value: u32) -> i64 {
     let raw = (value & 0x00FF_FFFF) as i32;
     i64::from((raw << 8) >> 8)
+}
+
+/// Returns the target word of a jump instruction, or None when it does not jump.
+pub(crate) fn jump_target(code: &[u32], pc: usize, word: u32) -> Option<i64> {
+    let offset = match decode_op(word) {
+        Opcode::Jmp => 1 + i64::from(decode_sjx(word)),
+        Opcode::JmpIfFalse | Opcode::JmpIfTrue => 1 + i64::from(decode_sbx(word)),
+        Opcode::LtJmpFalse | Opcode::LeJmpFalse | Opcode::EqJmpFalse => {
+            1 + i64::from(decode_imm8(word))
+        }
+        Opcode::LtJmpFalseImm
+        | Opcode::LeJmpFalseImm
+        | Opcode::EqJmpFalseImm
+        | Opcode::AddIntImmJmp
+        | Opcode::UpdateNumericJmp
+        | Opcode::CmpJmp
+        | Opcode::CmpImmJmp
+        | Opcode::CmpPrimJmp
+        | Opcode::CmpConstJmp => {
+            let payload = code.get(pc + 1).copied().unwrap_or(0);
+            2 + sign_extend_24(payload)
+        }
+        Opcode::Ext if ext_jumps(decode_a(word)) => {
+            let payload = code.get(pc + 1).copied().unwrap_or(0);
+            2 + sign_extend_24(payload)
+        }
+        _ => return None,
+    };
+    Some(pc as i64 + offset)
 }
 
 #[inline]
@@ -524,19 +527,20 @@ fn verify_instruction(
             check_index(payload, body.consts.len(), "const")?;
             return Ok(pc + 2);
         }
-        Opcode::Jmp => {
-            let target = (pc as i64) + 1 + i64::from(decode_sjx(word));
-            jumps.push((pc, target));
-        }
-        Opcode::JmpIfFalse | Opcode::JmpIfTrue => {
-            check_reg(a, max)?;
-            let target = (pc as i64) + 1 + i64::from(decode_sbx(word));
-            jumps.push((pc, target));
-        }
-        Opcode::LtJmpFalse | Opcode::LeJmpFalse | Opcode::EqJmpFalse => {
-            check_reg2(a, b, max)?;
-            let target = (pc as i64) + 1 + i64::from(decode_imm8(word));
-            jumps.push((pc, target));
+        Opcode::Jmp
+        | Opcode::JmpIfFalse
+        | Opcode::JmpIfTrue
+        | Opcode::LtJmpFalse
+        | Opcode::LeJmpFalse
+        | Opcode::EqJmpFalse => {
+            match op {
+                Opcode::Jmp => {}
+                Opcode::JmpIfFalse | Opcode::JmpIfTrue => check_reg(a, max)?,
+                _ => check_reg2(a, b, max)?,
+            }
+            if let Some(target) = jump_target(&body.code, pc, word) {
+                jumps.push((pc, target));
+            }
         }
         Opcode::GetPropIc | Opcode::SetPropIc | Opcode::DefinePropIc => {
             check_reg2(a, b, max)?;

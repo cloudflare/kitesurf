@@ -21,43 +21,6 @@ pub(super) fn prepend_code(body: &mut ChunkBody, prefix: &[u32], span: Span) {
     }
 }
 
-fn sign_extend_24(value: u32) -> i64 {
-    ((value as i32) << 8 >> 8) as i64
-}
-
-fn jump_target(old_code: &[u32], pc: usize, word: u32) -> Option<i64> {
-    match decode_op(word) {
-        Opcode::Jmp => Some(pc as i64 + 1 + i64::from(decode_sjx(word))),
-        Opcode::JmpIfFalse | Opcode::JmpIfTrue => Some(pc as i64 + 1 + i64::from(decode_sbx(word))),
-        Opcode::LtJmpFalse | Opcode::LeJmpFalse | Opcode::EqJmpFalse => {
-            Some(pc as i64 + 1 + i64::from(decode_imm8(word)))
-        }
-        Opcode::LtJmpFalseImm
-        | Opcode::LeJmpFalseImm
-        | Opcode::EqJmpFalseImm
-        | Opcode::AddIntImmJmp
-        | Opcode::UpdateNumericJmp
-        | Opcode::CmpJmp
-        | Opcode::CmpImmJmp
-        | Opcode::CmpPrimJmp
-        | Opcode::CmpConstJmp => Some(pc as i64 + 2 + sign_extend_24(old_code[pc + 1])),
-        Opcode::Ext => {
-            let sub = decode_a(word);
-            if (ExtOp::IterOpen as u8..=ExtOp::IterSkipClose as u8).contains(&sub)
-                || sub == ExtOp::IterNext as u8
-                || sub == ExtOp::ForInNext as u8
-                || sub == ExtOp::JmpIfNullish as u8
-                || sub == ExtOp::JmpIfNotNullish as u8
-            {
-                Some(pc as i64 + 2 + sign_extend_24(old_code[pc + 1]))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
 /// Inserts `insert` immediately after every `SuperConstruct` instruction; jumps
 /// and handlers relocate through the old-to-new word index map.
 pub(super) fn insert_fields_after_super(
@@ -78,7 +41,7 @@ pub(super) fn insert_fields_after_super(
         let word = old_code[i];
         let op = decode_op(word);
         let width = crate::compiler::instruction_words(word);
-        let target = jump_target(&old_code, i, word);
+        let target = crate::compiler::jump_target(&old_code, i, word);
         let new_pc = new_code.len();
         let end = (i + width).min(old_len);
         new_code.extend_from_slice(&old_code[i..end]);

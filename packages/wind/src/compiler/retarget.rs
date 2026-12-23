@@ -42,10 +42,7 @@ impl FuncCtx {
             return false;
         };
         let op = decode_op(word);
-        let width = match op {
-            Opcode::BinaryConst | Opcode::Ext | Opcode::GetElemAt | Opcode::AddWrap => 2,
-            _ => 1,
-        };
+        let width = crate::compiler::instruction_words(word);
         if pc + width != end {
             return false;
         }

@@ -14,9 +14,13 @@ use crate::parser::PError as JsError;
 use crate::parser::ast::{BinaryOp, ExprId, ExprKind, PatKind, StmtKind, UnaryOp, VarKind};
 use crate::value::Value;
 
+pub(crate) const fn const_i32(value: Value) -> Option<i32> {
+    value.as_i32()
+}
+
 fn const_number(value: Value) -> Option<f64> {
-    if value.is_i32() {
-        return Some(f64::from(value.as_i32_unchecked()));
+    if let Some(int) = const_i32(value) {
+        return Some(f64::from(int));
     }
     if value.is_f64() {
         return Some(value.as_f64_unchecked());
@@ -25,10 +29,7 @@ fn const_number(value: Value) -> Option<f64> {
 }
 
 fn const_to_i32(value: Value) -> Option<i32> {
-    if value.is_i32() {
-        return Some(value.as_i32_unchecked());
-    }
-    const_number(value).map(to_int32)
+    const_i32(value).or_else(|| const_number(value).map(to_int32))
 }
 
 pub(crate) fn bool_value(value: bool) -> Value {
@@ -65,8 +66,8 @@ pub(crate) fn eval_const_unary(op: UnaryOp, value: Value) -> Option<Value> {
 }
 
 pub(crate) fn const_truthy(value: Value) -> bool {
-    if value.is_i32() {
-        return value.as_i32_unchecked() != 0;
+    if let Some(int) = const_i32(value) {
+        return int != 0;
     }
     if value.is_f64() {
         let number = value.as_f64_unchecked();
@@ -230,8 +231,7 @@ impl<'a> Compiler<'a> {
         value: Value,
         span: Span,
     ) -> Result<(), JsError> {
-        if value.is_i32() {
-            let int = value.as_i32_unchecked();
+        if let Some(int) = const_i32(value) {
             if (-32768..=32767).contains(&int) {
                 self.emit_abx(Opcode::LoadSmi, dst, int as i16 as u16, span);
                 return Ok(());
