@@ -26,18 +26,17 @@ use style::values::computed::table::CaptionSide as StyloCaptionSide;
 use style::values::computed::{
     AlignmentBaseline, AspectRatio, BaselineShift, Blend, BorderCollapse as StyloBorderCollapse,
     BorderSideWidth, BorderStyle, BoxDecorationBreak, BoxOrient, BoxSizing as StyloBoxSizing,
-    BreakBetween,
-    BreakWithin, Clear, ColumnCount, ColumnFill as StyloColumnFill, ColumnSpan as StyloColumnSpan,
-    Contain, ContainIntrinsicSize, ContainerType, Content, ContentItem, ContentVisibility,
-    DirectionProperty, Display as StyloDisplay, FlexBasis, FlexDirection as StyloFlexDirection,
-    FlexWrap as StyloFlexWrap, Float, FontFamily, FontKerning, FontStyle as StyloFontStyle,
-    FontVariantLigatures, GridAutoFlow, GridLine as StyloGridLine, GridTemplateAreas,
-    GridTemplateComponent, Hyphens, Image, ImplicitGridTracks, Inset, Isolation, Length,
-    LengthPercentage, LineBreak as StyloLineBreak, LineClamp, LineHeight, ListStylePosition,
-    Margin, MaxSize, NonNegativeLengthOrNumber, Overflow as StyloOverflow,
+    BreakBetween, BreakWithin, Clear, ColumnCount, ColumnFill as StyloColumnFill,
+    ColumnSpan as StyloColumnSpan, Contain, ContainIntrinsicSize, ContainerType, Content,
+    ContentItem, ContentVisibility, DirectionProperty, Display as StyloDisplay, FlexBasis,
+    FlexDirection as StyloFlexDirection, FlexWrap as StyloFlexWrap, Float, FontFamily, FontKerning,
+    FontStyle as StyloFontStyle, FontVariantLigatures, GridAutoFlow, GridLine as StyloGridLine,
+    GridTemplateAreas, GridTemplateComponent, Hyphens, Image, ImplicitGridTracks, Inset, Isolation,
+    Length, LengthPercentage, LineBreak as StyloLineBreak, LineClamp, LineHeight,
+    ListStylePosition, Margin, MaxSize, NonNegativeLengthOrNumber, Overflow as StyloOverflow,
     OverflowWrap as StyloOverflowWrap, Perspective, PointerEvents, PositionProperty, Rotate, Scale,
-    Size, TableLayout as StyloTableLayout, TextAlign as StyloTextAlign, TextAlignLast,
-    TextBoxEdge, TextBoxTrim, TextTransform, TextOrientation as StyloTextOrientation, TextWrapMode,
+    Size, TableLayout as StyloTableLayout, TextAlign as StyloTextAlign, TextAlignLast, TextBoxEdge,
+    TextBoxTrim, TextTransform, TextOrientation as StyloTextOrientation, TextWrapMode,
     TextSpacingTrim as StyloTextSpacingTrim, TextWrapStyle as StyloTextWrapStyle,
     TrackList as StyloTrackList, TransformOperation, Translate, Visibility, WhiteSpaceCollapse,
     WillChange, WordBreak as StyloWordBreak, WritingModeProperty, ZIndex,
@@ -1304,13 +1303,17 @@ impl BoxStyle {
     /// Whether `align-self` specified the `unsafe` overflow keyword.
     #[inline]
     pub fn align_self_unsafe(&self) -> bool {
-        self.rare.as_ref().is_some_and(|rare| rare.align_self_unsafe)
+        self.rare
+            .as_ref()
+            .is_some_and(|rare| rare.align_self_unsafe)
     }
 
     /// Whether `justify-self` specified the `unsafe` overflow keyword.
     #[inline]
     pub fn justify_self_unsafe(&self) -> bool {
-        self.rare.as_ref().is_some_and(|rare| rare.justify_self_unsafe)
+        self.rare
+            .as_ref()
+            .is_some_and(|rare| rare.justify_self_unsafe)
     }
 
     /// Whether `justify-content` specified the `safe` overflow keyword.
@@ -3039,7 +3042,9 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         rare,
         // Other boxes than a vertical `-webkit-box` show all their lines.
         line_clamp: line_clamp(&clamp).filter(|_| {
-            cv.flags.contains(style::computed_value_flags::ComputedValueFlags::IS_WEBKIT_LINE_CLAMP_CONTEXT)
+            cv.flags.contains(
+                style::computed_value_flags::ComputedValueFlags::IS_WEBKIT_LINE_CLAMP_CONTEXT,
+            )
         }),
         text_box: text_box_value(cv.get_text().text_box_trim, text.text_box_edge),
         break_before: break_between(box_style.break_before),
@@ -3145,6 +3150,16 @@ fn font_feature_settings(
             )
         })
         .collect()
+}
+
+/// Whether an atomic box can be placed by the quick line breaker: static position and baseline.
+pub(crate) fn atomic_quick_ok(cv: &ComputedValues) -> bool {
+    let b = cv.get_box();
+    position_kind(b.position) == PositionKind::Static
+        && matches!(
+            vertical_align(b.alignment_baseline, &b.baseline_shift),
+            VerticalAlign::Baseline
+        )
 }
 
 fn vertical_align(baseline: AlignmentBaseline, shift: &BaselineShift) -> VerticalAlign {
@@ -4342,10 +4357,12 @@ fn adjusted_font_size(font: &style::properties::style_structs::Font, size: f32) 
             FontSizeAdjust::IcWidth(_) | FontSizeAdjust::IcHeight(_) => metrics.ic_width,
             FontSizeAdjust::None => None,
         };
-        metric.map(|value| value.px() / size).or_else(|| match font.font_size_adjust {
-            FontSizeAdjust::CapHeight(_) => Some(metrics.ascent.px() / size),
-            _ => None,
-        })
+        metric
+            .map(|value| value.px() / size)
+            .or_else(|| match font.font_size_adjust {
+                FontSizeAdjust::CapHeight(_) => Some(metrics.ascent.px() / size),
+                _ => None,
+            })
     });
     let fallback = match font.font_size_adjust {
         FontSizeAdjust::ChWidth(_) => 0.5,

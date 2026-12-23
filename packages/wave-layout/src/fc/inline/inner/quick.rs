@@ -463,8 +463,6 @@ pub(super) struct Quick {
     punct_para: bool,
     rare_facts: RareFacts,
     has_punct: bool,
-    pub(super) atomics: Vec<AtomicItem>,
-    pub(super) atomic_events: Vec<AtomicEvent>,
     saved: Vec<QItem>,
     saved_map: FxHashMap<(usize, u64), (u32, u32)>,
     shaped: ShapedBuffer,
@@ -480,6 +478,8 @@ pub(super) struct Quick {
     pub(super) span_causes: [u32; SPAN_CAUSES],
     pub(super) table_hits: u64,
     pub(super) table_misses: u64,
+    pub(super) atomics: Vec<AtomicItem>,
+    pub(super) atomic_events: Vec<AtomicEvent>,
 }
 
 impl Quick {
@@ -531,6 +531,12 @@ impl Quick {
         self.fallback_paragraphs += 1;
         self.reasons[reason as usize] += 1;
         self.fallback_bytes += count_bytes(doc, nodes);
+    }
+
+    /// Refuse a paragraph before scanning it: count it without walking its text.
+    pub(super) fn refuse(&mut self, reason: u8) {
+        self.fallback_paragraphs += 1;
+        self.reasons[reason as usize] += 1;
     }
 }
 
@@ -1548,11 +1554,15 @@ pub(super) fn collect_events(
     let mut bytes = 0u64;
     let (mut seen, mut prior_space) = (false, false);
     let mut prev_punct = None;
+    let has_atomics = !atomics.is_empty();
+    let mut next_atomic = 0usize;
     flow.clear();
     events.clear();
     quick.rare_para = false;
     quick.punct_para = false;
-    quick.atomic_events.clear();
+    if has_atomics {
+        quick.atomic_events.clear();
+    }
     quick.alignment.clear();
     let mut stack = std::mem::take(&mut quick.stack);
     stack.clear();
@@ -1731,7 +1741,12 @@ pub(super) fn collect_events(
                         let Some(el) = doc.element(node) else {
                             continue;
                         };
-                        if let Some(spec) = atomics.iter().find(|spec| spec.node == node) {
+                        if has_atomics
+                            && next_atomic < atomics.len()
+                            && atomics[next_atomic].node == node
+                        {
+                            let spec = &atomics[next_atomic];
+                            next_atomic += 1;
                             let Some((style_id, _)) = element_style(boxes, doc, node) else {
                                 quick.stack = stack;
                                 return Err(R_ELEMENT);
@@ -1943,7 +1958,9 @@ fn segment_events_inner<const RARE: bool>(
     if RARE {
         quick.has_punct = false;
     }
-    quick.atomics.clear();
+    if !quick.atomics.is_empty() {
+        quick.atomics.clear();
+    }
     let mut opaque_between = false;
     let mut prev_text: Option<PrevText> = None;
     for (index, event) in events.iter().enumerate() {
@@ -2771,20 +2788,16 @@ pub(super) fn find(
         );
         let mut bad = align_bad;
         for spec in atomics {
-            let Some((style_id, _)) = element_style(boxes, doc, spec.node) else {
-                bad = true;
-                break;
-            };
-            let own = boxes.style_by_id(style_id);
-            if own.vertical_align != VerticalAlign::Baseline
-                || own.position != crate::style_extract::PositionKind::Static
-            {
+            let ok = doc
+                .with_computed_style(spec.node, |cv| crate::style_extract::atomic_quick_ok(cv))
+                .unwrap_or(false);
+            if !ok {
                 bad = true;
                 break;
             }
         }
         if bad {
-            quick.fail(doc, nodes, R_ATOMIC);
+            quick.refuse(R_ATOMIC);
             return None;
         }
     }
