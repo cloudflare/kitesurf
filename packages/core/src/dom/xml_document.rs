@@ -19,6 +19,8 @@ use wasm_bindgen::prelude::*;
 use crate::dom::xml::{XMLNS_NS, XML_NS};
 use crate::DomHandle;
 
+pub(crate) const PARSER_ERROR_NS: &str = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
+
 /// A well-formed XML response: its document, the encoding the body was decoded with and the
 /// document's leading doctype.
 #[wasm_bindgen]
@@ -67,6 +69,63 @@ impl XmlDocument {
             doctype,
             exact_names,
         })
+    }
+
+    /// Parses a UTF-8 XML string for `DOMParser.parseFromString`. Returns `undefined` when the
+    /// markup is not well-formed or exceeds the nesting bound.
+    #[wasm_bindgen(js_name = "parseString")]
+    pub fn parse_string(text: &str, base_url: &str) -> Option<XmlDocument> {
+        let doctype = leading_doctype(text);
+        let (handle, exact_names) = match parse_tree(text, doctype.as_ref())? {
+            Parsed::Tree(tree) => {
+                let handle =
+                    DomHandle::build_with(text.len(), base_url, false, 1280, 720, |config| {
+                        build_document(&tree, config)
+                    });
+                (handle, true)
+            }
+            Parsed::Unchecked => (DomHandle::new(text, base_url), false),
+        };
+        Some(XmlDocument {
+            handle,
+            encoding: UTF_8,
+            doctype,
+            exact_names,
+        })
+    }
+
+    /// Builds the `<parsererror>` document returned by `DOMParser.parseFromString` for
+    /// ill-formed XML markup.
+    #[wasm_bindgen(js_name = "parseError")]
+    pub fn parse_error(message: &str, base_url: &str) -> XmlDocument {
+        let handle =
+            DomHandle::build_with(message.len(), base_url, false, 1280, 720, |mut config| {
+                config.html_parser_provider = Some(Arc::new(HtmlProvider));
+                let mut doc = BaseDocument::new(config);
+                let mut mutr = doc.mutate();
+                let document_id = mutr.doc.root_node().id();
+                let name = QualName::new(
+                    None,
+                    Namespace::from(PARSER_ERROR_NS),
+                    LocalName::from("parsererror"),
+                );
+                let xmlns_attr = Attribute::new(
+                    QualName::new(None, Namespace::from(XMLNS_NS), LocalName::from("xmlns")),
+                    PARSER_ERROR_NS,
+                );
+                let root_id = mutr.create_element(name, vec![xmlns_attr]);
+                let text_id = mutr.create_text_node(message);
+                mutr.append_children(root_id, &[text_id]);
+                mutr.append_children(document_id, &[root_id]);
+                drop(mutr);
+                HtmlDocument::from(doc)
+            });
+        XmlDocument {
+            handle,
+            encoding: UTF_8,
+            doctype: None,
+            exact_names: true,
+        }
     }
 
     /// Whether the document's elements and attributes carry the namespaces and prefixes the
@@ -183,7 +242,8 @@ pub(crate) fn parse_tree<'input>(
         ..Default::default()
     };
     match roxmltree::Document::parse_with_options(text, options) {
-        Ok(tree) => Some(Parsed::Tree(tree)),
+        Ok(tree) if !has_invalid_namespace_decl(&tree) => Some(Parsed::Tree(tree)),
+        Ok(_) => None,
         Err(roxmltree::Error::UnknownEntityReference(..))
             if doctype.is_some_and(|d| d.external) && !is_standalone(text) =>
         {
@@ -191,6 +251,18 @@ pub(crate) fn parse_tree<'input>(
         }
         Err(_) => None,
     }
+}
+
+/// Rejects XML Namespaces 1.0 errors that roxmltree accepts: declaring the reserved `xmlns`
+/// prefix, or binding any non-default prefix to an empty namespace URI.
+fn has_invalid_namespace_decl(tree: &roxmltree::Document) -> bool {
+    tree.descendants()
+        .filter(|node| node.is_element())
+        .any(|node| {
+            node.namespaces().any(|ns| {
+                matches!(ns.name(), Some("xmlns")) || (ns.name().is_some() && ns.uri().is_empty())
+            })
+        })
 }
 
 /// The deepest nesting parsed; deeper markup gives no document, as Chrome's parser does past

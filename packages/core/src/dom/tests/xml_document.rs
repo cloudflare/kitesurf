@@ -308,3 +308,62 @@ fn import_subtree_keeps_names_and_lists_the_copied_elements() {
     );
     assert!(dest.import_subtree(&dest, copied[0]).is_empty());
 }
+
+#[test]
+fn parse_string_validates_doctypes_entities_and_namespace_declarations() {
+    let missing_sys = r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN"><html><div id="test"/></html>"#;
+    assert!(XmlDocument::parse_string(missing_sys, "https://example.test/").is_none());
+
+    for valid in [
+        r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" ""><html><div id="test"/></html>"#,
+        r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "x"><html><div id="test"/></html>"#,
+    ] {
+        let parsed = XmlDocument::parse_string(valid, "https://example.test/").expect("valid");
+        assert!(parsed.exact_names());
+        let dom = parsed.into_handle();
+        assert!(dom.get_element_by_id("test") >= 0);
+        assert!(dom.query_selector("#test").expect("selector") >= 0);
+    }
+
+    let entity_doc = XmlDocument::parse_string(
+        r#"<!DOCTYPE foo [ <!ENTITY x "y"> ]><foo>&x;</foo>"#,
+        "https://example.test/",
+    )
+    .expect("entity doc");
+    assert_eq!(entity_doc.doctype_name().as_deref(), Some("foo"));
+    assert_eq!(entity_doc.doctype_public_id(), "");
+    assert_eq!(entity_doc.doctype_system_id(), "");
+    let entity_dom = entity_doc.into_handle();
+    assert_eq!(serialized(&entity_dom), ["<foo>y</foo>"]);
+
+    for bad in [
+        r#"<span xmlns:xmlns="">13</span>"#,
+        r#"<span xmlns:p="">empty</span>"#,
+        r#"<span x:test="testing">1</span>"#,
+        r#"<8:test xmlns:8="urn:x-test:test">16</8:test>"#,
+    ] {
+        assert!(
+            XmlDocument::parse_string(bad, "https://example.test/").is_none(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn parse_error_builds_parsererror_root_document() {
+    let parsed = XmlDocument::parse_error("malformed xml", "https://example.test/");
+    assert!(parsed.exact_names());
+    assert_eq!(parsed.doctype_name(), None);
+    let dom = parsed.into_handle();
+    let root = dom.child_ids(0)[0];
+    assert_eq!(
+        dom.element_name(root),
+        Some(vec![
+            "http://www.mozilla.org/newlayout/xml/parsererror.xml".to_string(),
+            String::new(),
+            "parsererror".to_string(),
+        ])
+    );
+    assert_eq!(dom.query_selector_all("parsererror").expect("qs").len(), 1);
+    assert_eq!(dom.text_content(root), "malformed xml");
+}

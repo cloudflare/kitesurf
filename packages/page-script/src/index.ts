@@ -456,6 +456,7 @@ import {
   ks_code_stats,
   ks_swap_alloc_stats,
   ks_swap_alloc_reset_peak_window,
+  XmlDocument,
 } from "./wasm-glue.js";
 import {
   buildDocument,
@@ -2080,7 +2081,7 @@ async function loadDynamicIframe(
     try {
       const parser = new DOMParserConstructor();
       const parserMime = pickDomParserMime(contentType);
-      const parsedDocument: unknown = parser.parseFromString(html, parserMime);
+      const parsedDocument: unknown = parseFrameMarkup(parser, html, parserMime);
       if (isObjectRecord(parsedDocument)) {
         parsedDocument._mutable = true;
         parsedDocument._characterSet = characterSet;
@@ -2215,6 +2216,27 @@ function pickDomParserMime(contentType: string | null | undefined) {
   if (mediaType === "image/svg+xml") return "image/svg+xml";
   if (mediaType === "application/xml" || mediaType === "text/xml") return "application/xml";
   return "text/html";
+}
+
+const XML_PARSER_ERROR_NS = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
+
+// Child frame snapshots arrive HTML-serialized and may not be well-formed XML; fall back
+// to HTML parsing while keeping the frame's contentType.
+function parseFrameMarkup(
+  parser: { parseFromString(input: string, type: string): any },
+  markup: string,
+  parserMime: ReturnType<typeof pickDomParserMime>,
+): any {
+  const doc = parser.parseFromString(markup, parserMime);
+  if (parserMime !== "text/html" && doc?.documentElement?.namespaceURI === XML_PARSER_ERROR_NS) {
+    const fallback = parser.parseFromString(markup, "text/html");
+    if (fallback) {
+      fallback._contentType = parserMime;
+      fallback._isXml = true;
+    }
+    return fallback;
+  }
+  return doc;
 }
 
 // The media type of a Content-Type header without parameters, lowercased, or
@@ -4381,6 +4403,19 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             return [];
           }
         },
+        parseXmlDocument: (input: string, baseUrl: string) => {
+          const parsed =
+            XmlDocument.parseString(input, baseUrl) ??
+            XmlDocument.parseError("XML Parsing Error: not well-formed", baseUrl);
+          const name = parsed.doctypeName;
+          const doctype =
+            name === undefined
+              ? null
+              : { name, publicId: parsed.doctypePublicId, systemId: parsed.doctypeSystemId };
+          const exactNames = parsed.exactNames;
+          const handle = parsed.intoHandle();
+          return { handle, doctype, exactNames };
+        },
         parseTypedStyleValue: (property: string, cssText: string) => {
           try {
             return ks_parse_typed_style_value(property, cssText);
@@ -5640,7 +5675,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       if (DOMParserConstructor) {
         const parser = new DOMParserConstructor();
         const parserMime = pickDomParserMime(mimeType);
-        contentDoc = parser.parseFromString(sourceHtml, parserMime);
+        contentDoc = parseFrameMarkup(parser, sourceHtml, parserMime);
         if (contentDoc) (contentDoc as any)._mutable = true;
         // An XML child's doctype carries an internal subset the HTML snapshot drops, so it
         // arrives separately for isEqualNode to compare.

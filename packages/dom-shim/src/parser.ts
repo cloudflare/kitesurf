@@ -1417,9 +1417,22 @@ function parseDocument(input: string, type: unknown): ParsedDocument {
     return doc;
   }
   if (XML_MIME_TYPES.has(mime)) {
-    // There is no XML parser, so XML, XHTML and SVG go through the
-    // forgiving HTML parser. The handle is tagged so its elements default
-    // to the null namespace. XML documents are always no-quirks.
+    if (opts && typeof opts.parseXmlDocument === "function") {
+      try {
+        const parsed = opts.parseXmlDocument(input, baseUrl);
+        return xmlDocumentFromHandle(
+          parsed.handle,
+          baseUrl,
+          mime,
+          "UTF-8",
+          parsed.doctype,
+          parsed.exactNames,
+        );
+      } catch (err) {
+        return makeParseErrorDocument("DOMParser: XML parse failed: " + errorMessage(err), baseUrl);
+      }
+    }
+    // Fallback when no XML parser hook is provided (e.g. unit tests with a fake handle).
     try {
       const handle = DomHandleCtor(input, baseUrl);
       weakSetInsert(parsedHandleXml, handle);
@@ -1449,7 +1462,7 @@ function parseDocument(input: string, type: unknown): ParsedDocument {
 class DOMParser implements Idl.DOMParser {
   /**
    * Parses to a separate document; unsupported string MIME types throw `TypeError`.
-   * XML MIME types use the forgiving HTML parser, so malformed XML yields no parser error.
+   * XML MIME types parse strictly and yield a `<parsererror>` document when malformed.
    */
   parseFromString(str: Idl.TrustedHTML | string, type: Idl.DOMParserSupportedType): ParsedDocument {
     const input = typeof str === "string" ? str : String(str ?? "");

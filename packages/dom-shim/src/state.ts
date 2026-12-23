@@ -135,6 +135,14 @@ export interface BuildDocumentOpts {
   canonicalizeInlineStyle?: (
     css: string,
   ) => Array<{ name: string; value: string; important?: boolean }>;
+  parseXmlDocument?: (
+    input: string,
+    baseUrl: string,
+  ) => {
+    handle: DomHandle;
+    doctype: { name: string; publicId: string; systemId: string } | null;
+    exactNames: boolean;
+  };
   parseTypedStyleValue?: (property: string, cssText: string) => unknown;
   parseTypedNumericValue?: (cssText: string) => unknown;
   parseCounterStyleRule?: (css: string, field: string, value: string) => unknown;
