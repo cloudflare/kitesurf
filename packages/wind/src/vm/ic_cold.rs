@@ -382,7 +382,10 @@ fn describe_addition(
     header: ObjHeader,
     atom: Atom,
 ) -> Option<PicEntry> {
-    if !header.shape.is_dynamic() || header.flags & crate::heap::FLAG_IS_PROTO != 0 {
+    if !header.shape.is_dynamic()
+        || header.flags & crate::heap::FLAG_IS_PROTO != 0
+        || super::property_cold::atom_index(vm, atom).is_some()
+    {
         return None;
     }
     let shape = vm.heap.shapes.shape(header.shape)?;

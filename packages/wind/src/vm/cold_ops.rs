@@ -181,9 +181,11 @@ fn step_ext(
             usize::from(args.b1()),
             instr_pc + 2,
         ) {
-            Ok(true) => return ExtOutcome::Pushed,
-            Ok(false) => {}
-            Err(error) => return error_outcome(vm, instr_pc, error),
+            super::call::SuperPush::Pushed => return ExtOutcome::Pushed,
+            super::call::SuperPush::Fallback => {}
+            super::call::SuperPush::OutOfFuel => {
+                return error_outcome(vm, instr_pc, exception::fuel_error());
+            }
         }
     }
     if op_byte == ExtOp::InitFields as u8 && super::super_construct::push_field_init(vm, instr_pc) {

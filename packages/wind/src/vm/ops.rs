@@ -319,9 +319,14 @@ pub(crate) fn string_eq_checked(
     if left == right {
         return Ok(true);
     }
-    let work = string_compare_work(vm.heap.strings.len(left), vm.heap.strings.len(right));
-    if work > 0 {
-        vm.charge_work(work)?;
+    if !left.is_gc_managed() && !right.is_gc_managed() {
+        return Ok(false);
+    }
+    if vm.fuel != u64::MAX && left.is_gc_managed() && right.is_gc_managed() {
+        let work = string_compare_work(vm.heap.strings.len(left), vm.heap.strings.len(right));
+        if work > 0 {
+            vm.charge_work(work)?;
+        }
     }
     Ok(vm.heap.strings.same_text(left, right))
 }

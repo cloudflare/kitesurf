@@ -22,7 +22,9 @@ use crate::value::{ObjectId, StringId};
 use crate::vm::Vm;
 
 const PATTERN_CACHE_CAPACITY: usize = 1024;
-const PATTERN_CACHE_MAX_UNITS: usize = 2048;
+/// Total UTF-16 code units held across all entries in the thread-local pattern cache,
+/// bounding retained regex memory while keeping real-world long patterns cached.
+const PATTERN_CACHE_MAX_UNITS: usize = 1 << 20;
 
 /// The matches of one operation. Most texts are short and have only a few, which then need no
 /// memory of their own.
@@ -130,9 +132,10 @@ type PatternKey = (u32, u16);
 
 #[derive(Default)]
 struct PatternCache {
-    entries: Vec<PatternEntry>,
+    entries: Vec<Option<PatternEntry>>,
     slots: FxHashMap<PatternKey, u32>,
     tick: u64,
+    total_units: usize,
 }
 
 struct PatternEntry {
@@ -146,7 +149,7 @@ struct PatternEntry {
 impl PatternCache {
     fn hit(&mut self, handle: CompiledHandle) -> Option<usize> {
         let slot = handle.slot as usize;
-        let entry = self.entries.get_mut(slot)?;
+        let entry = self.entries.get_mut(slot)?.as_mut()?;
         if entry.stamp != handle.stamp {
             return None;
         }
@@ -157,7 +160,8 @@ impl PatternCache {
 
     fn by_handle(&mut self, handle: CompiledHandle) -> Option<Rc<CompiledPattern>> {
         self.hit(handle)
-            .map(|slot| Rc::clone(&self.entries[slot].compiled))
+            .and_then(|slot| self.entries[slot].as_ref())
+            .map(|entry| Rc::clone(&entry.compiled))
     }
 
     fn by_source(
@@ -167,11 +171,29 @@ impl PatternCache {
         source: StringId,
     ) -> Option<CompiledHandle> {
         let slot = *self.slots.get(&key)?;
-        let entry = self.entries.get(slot as usize)?;
+        let entry = self.entries.get(slot as usize)?.as_ref()?;
         same_units(heap, source, &entry.pattern).then_some(CompiledHandle {
             slot,
             stamp: entry.stamp,
         })
+    }
+
+    fn evict_slot(&mut self, slot: usize) {
+        if let Some(evicted) = self.entries[slot].take() {
+            self.total_units = self.total_units.saturating_sub(evicted.pattern.len());
+            if self.slots.get(&evicted.key) == Some(&(slot as u32)) {
+                self.slots.remove(&evicted.key);
+            }
+        }
+    }
+
+    fn oldest_slot(&self) -> Option<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| entry.as_ref().map(|e| (slot, e.used)))
+            .min_by_key(|&(_, used)| used)
+            .map(|(slot, _)| slot)
     }
 
     fn insert(
@@ -180,6 +202,15 @@ impl PatternCache {
         pattern: &[u16],
         compiled: Rc<CompiledPattern>,
     ) -> CompiledHandle {
+        if pattern.len() > PATTERN_CACHE_MAX_UNITS {
+            return CompiledHandle::default();
+        }
+        while self.total_units + pattern.len() > PATTERN_CACHE_MAX_UNITS {
+            let Some(slot) = self.oldest_slot() else {
+                break;
+            };
+            self.evict_slot(slot);
+        }
         self.tick += 1;
         let stamp = NEXT_STAMP.fetch_add(1, Ordering::Relaxed);
         let entry = PatternEntry {
@@ -195,17 +226,21 @@ impl PatternCache {
     }
 
     fn place(&mut self, entry: PatternEntry) -> u32 {
+        let units = entry.pattern.len();
+        if let Some(slot) = self.entries.iter().position(Option::is_none) {
+            self.entries[slot] = Some(entry);
+            self.total_units += units;
+            return slot as u32;
+        }
         if self.entries.len() < PATTERN_CACHE_CAPACITY {
-            self.entries.push(entry);
+            self.entries.push(Some(entry));
+            self.total_units += units;
             return self.entries.len() as u32 - 1;
         }
-        let slots = 0..self.entries.len();
-        let oldest = slots.min_by_key(|&slot| self.entries[slot].used);
-        let slot = oldest.unwrap_or(0);
-        let evicted = std::mem::replace(&mut self.entries[slot], entry);
-        if self.slots.get(&evicted.key) == Some(&(slot as u32)) {
-            self.slots.remove(&evicted.key);
-        }
+        let slot = self.oldest_slot().unwrap_or(0);
+        self.evict_slot(slot);
+        self.entries[slot] = Some(entry);
+        self.total_units += units;
         slot as u32
     }
 }
@@ -236,11 +271,7 @@ fn find_or_compile(
         let units = vm.heap.strings.code_units(source);
         vm.charge_work(units.len() as u64)?;
         let compiled = Rc::new(compile_variants(&units, flags)?);
-        let handle = if units.len() <= PATTERN_CACHE_MAX_UNITS {
-            cache.insert(key, &units, Rc::clone(&compiled))
-        } else {
-            CompiledHandle::default()
-        };
+        let handle = cache.insert(key, &units, Rc::clone(&compiled));
         Ok((handle, compiled))
     })
 }
@@ -272,17 +303,21 @@ pub(super) fn with_compiled<T>(
     let mut source_hash = 0u32;
     let hit = PATTERN_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if cached && let Some(slot) = cache.hit(handle) {
-            return Ok(run(vm, &cache.entries[slot].compiled));
+        if cached
+            && let Some(slot) = cache.hit(handle)
+            && let Some(entry) = &cache.entries[slot]
+        {
+            return Ok(run(vm, &entry.compiled));
         }
         cached = false;
         source_hash = vm.heap.strings.hash_of(data.source);
         let key = (source_hash, flags.0);
         if let Some(found) = cache.by_source(&mut vm.heap, key, data.source)
             && let Some(slot) = cache.hit(found)
+            && let Some(entry) = &cache.entries[slot]
         {
             handle = found;
-            return Ok(run(vm, &cache.entries[slot].compiled));
+            return Ok(run(vm, &entry.compiled));
         }
         Err(run)
     });
@@ -298,12 +333,10 @@ pub(super) fn with_compiled<T>(
     let units = vm.heap.strings.code_units(data.source);
     vm.charge_work(units.len() as u64)?;
     let compiled = Rc::new(compile_variants(&units, flags)?);
-    let handle = if units.len() <= PATTERN_CACHE_MAX_UNITS {
-        let key = (source_hash, flags.0);
-        PATTERN_CACHE.with(|cell| cell.borrow_mut().insert(key, &units, Rc::clone(&compiled)))
-    } else {
-        CompiledHandle::default()
-    };
+    let handle = PATTERN_CACHE.with(|cell| {
+        cell.borrow_mut()
+            .insert((source_hash, flags.0), &units, Rc::clone(&compiled))
+    });
     remember_handle(vm, regexp, handle);
     run(vm, &compiled)
 }
@@ -609,5 +642,51 @@ fn hex_value(unit: u16) -> Option<u32> {
         0x41..=0x46 => Some(u32::from(unit - 0x41 + 10)),
         0x61..=0x66 => Some(u32::from(unit - 0x61 + 10)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compiled() -> Rc<CompiledPattern> {
+        Rc::new(compile_variants(&[u16::from(b'a')], RegExpFlags(0)).expect("compile"))
+    }
+
+    #[test]
+    fn cache_keeps_long_patterns_and_bounds_total_units() {
+        let compiled = compiled();
+        let mut cache = PatternCache::default();
+
+        let pattern = vec![u16::from(b'a'); 4096];
+        let handle = cache.insert((1, 0), &pattern, Rc::clone(&compiled));
+        assert_ne!(handle.stamp, 0);
+        assert!(cache.hit(handle).is_some());
+        assert_eq!(cache.total_units, 4096);
+
+        let huge = vec![u16::from(b'a'); PATTERN_CACHE_MAX_UNITS + 1];
+        let too_long = cache.insert((2, 0), &huge, Rc::clone(&compiled));
+        assert_eq!(too_long.stamp, 0);
+        assert!(cache.hit(handle).is_some());
+        assert_eq!(cache.total_units, 4096);
+
+        let large = vec![u16::from(b'a'); 400_000];
+        let h10 = cache.insert((10, 0), &large, Rc::clone(&compiled));
+        let h11 = cache.insert((11, 0), &large, Rc::clone(&compiled));
+        assert_eq!(cache.total_units, 804_096);
+
+        let h12 = cache.insert((12, 0), &large, Rc::clone(&compiled));
+        assert_eq!(cache.total_units, 800_000);
+        assert!(cache.hit(handle).is_none());
+        assert!(cache.hit(h10).is_none());
+        assert!(cache.hit(h11).is_some());
+        assert!(cache.hit(h12).is_some());
+
+        let tiny = [u16::from(b'a')];
+        for i in 0..1030u32 {
+            cache.insert((100 + i, 0), &tiny, Rc::clone(&compiled));
+        }
+        assert_eq!(cache.entries.len(), PATTERN_CACHE_CAPACITY);
+        assert_eq!(cache.total_units, PATTERN_CACHE_CAPACITY);
     }
 }
