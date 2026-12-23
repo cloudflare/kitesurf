@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Unit tests for direct JSON data-script evaluation, global binding rules, and bailouts.
-//! Every case verifies chunk-count parity to confirm whether the fast path or compiler ran.
+//! Every case verifies compiled-chunk parity to confirm whether the fast path or compiler ran.
 
 use core::fmt::Write;
 
@@ -52,9 +52,9 @@ fn var_let_and_const_data_scripts_bind_directly_without_compiling_chunks() {
     let arr = large_json_array();
 
     let var_src = format!("/* header */\n// line comment\nvar dataVar = {obj};\n");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(engine.eval_script(&var_src).expect("var"), "undefined");
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
     assert_eq!(
         engine
             .eval_script(
@@ -68,9 +68,9 @@ fn var_let_and_const_data_scripts_bind_directly_without_compiling_chunks() {
     );
 
     let let_src = format!("let dataLet = {arr}");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(engine.eval_script(&let_src).expect("let"), "undefined");
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
     assert_eq!(
         engine
             .eval_script(
@@ -82,9 +82,9 @@ fn var_let_and_const_data_scripts_bind_directly_without_compiling_chunks() {
     );
 
     let const_src = format!("const dataConst = {obj};");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(engine.eval_script(&const_src).expect("const"), "undefined");
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
     assert_eq!(
         engine
             .eval_script("dataConst.k42.name")
@@ -105,12 +105,12 @@ fn global_declaration_conflicts_and_setters_match_js_semantics() {
     let arr = large_json_array();
 
     engine.eval_script("let taken = 1;").expect("prior let");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     let err = engine
         .eval_script(&format!("var taken = {obj};"))
         .expect_err("var collides with let");
     assert_eq!(err.kind, ErrorKind::SyntaxError);
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
     assert_eq!(engine.eval_script("taken").expect("unchanged"), "1");
 
     let err = engine
@@ -136,14 +136,14 @@ fn global_declaration_conflicts_and_setters_match_js_semantics() {
              get() { return 'from-getter'; } });",
         )
         .expect("define var setter");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(
         engine
             .eval_script(&format!("var watchedVar = {obj};"))
             .expect("var setter"),
         "undefined"
     );
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
     assert_eq!(
         engine
             .eval_script("[seen.join(','), watchedVar].join('|')")
@@ -158,14 +158,14 @@ fn global_declaration_conflicts_and_setters_match_js_semantics() {
              get() { return 'global'; } });",
         )
         .expect("define shadowed");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(
         engine
             .eval_script(&format!("let shadowed = {obj};"))
             .expect("let shadow"),
         "undefined"
     );
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
     assert_eq!(
         engine
             .eval_script("[shadowCalls, shadowed.k1.name, globalThis.shadowed].join(',')")
@@ -194,9 +194,9 @@ fn bailouts_fall_back_to_compiler_with_exact_js_semantics() {
     let tail = &obj[1..];
 
     let proto_src = format!("var withProto = {{\"__proto__\":null,{tail};");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(engine.eval_script(&proto_src).expect("proto"), "undefined");
-    assert!(engine.realm().vm.chunks.len() > before);
+    assert!(engine.realm().vm.chunks.compiled_count() > before);
     assert_eq!(
         engine
             .eval_script("Object.getPrototypeOf(withProto) === null")
@@ -205,12 +205,12 @@ fn bailouts_fall_back_to_compiler_with_exact_js_semantics() {
     );
 
     let esc_src = format!("var withEscapedProto = {{\"\\u005f_proto__\":null,{tail};");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(
         engine.eval_script(&esc_src).expect("esc proto"),
         "undefined"
     );
-    assert!(engine.realm().vm.chunks.len() > before);
+    assert!(engine.realm().vm.chunks.compiled_count() > before);
     assert_eq!(
         engine
             .eval_script("Object.getPrototypeOf(withEscapedProto) === null")
@@ -227,12 +227,12 @@ fn bailouts_fall_back_to_compiler_with_exact_js_semantics() {
     }
     trailing.push_str("];");
     assert!(trailing.len() >= MIN_DATA_SCRIPT_BYTES);
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(
         engine.eval_script(&trailing).expect("trailing comma"),
         "undefined"
     );
-    assert!(engine.realm().vm.chunks.len() > before);
+    assert!(engine.realm().vm.chunks.compiled_count() > before);
     assert_eq!(
         engine
             .eval_script("withTrailing.length")
@@ -241,12 +241,12 @@ fn bailouts_fall_back_to_compiler_with_exact_js_semantics() {
     );
 
     let two_src = format!("var first = {obj}; var second = 42;");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(
         engine.eval_script(&two_src).expect("two stmts"),
         "undefined"
     );
-    assert!(engine.realm().vm.chunks.len() > before);
+    assert!(engine.realm().vm.chunks.compiled_count() > before);
     assert_eq!(
         engine
             .eval_script("[first.k0.name, second].join(',')")
@@ -255,9 +255,9 @@ fn bailouts_fall_back_to_compiler_with_exact_js_semantics() {
     );
 
     let sep_src = format!("// comment\u{2028}var afterSep = {obj};");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(engine.eval_script(&sep_src).expect("u2028"), "undefined");
-    assert!(engine.realm().vm.chunks.len() > before);
+    assert!(engine.realm().vm.chunks.compiled_count() > before);
     assert_eq!(
         engine.eval_script("afterSep.k0.name").expect("afterSep"),
         "item_0"
@@ -268,12 +268,12 @@ fn bailouts_fall_back_to_compiler_with_exact_js_semantics() {
     assert_eq!(err.kind, ErrorKind::SyntaxError);
 
     let let_name_src = format!("var let = {obj};");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(
         engine.eval_script(&let_name_src).expect("sloppy var let"),
         "undefined"
     );
-    assert!(engine.realm().vm.chunks.len() > before);
+    assert!(engine.realm().vm.chunks.compiled_count() > before);
     assert_eq!(
         engine
             .eval_script("globalThis.let.k0.name")
@@ -288,18 +288,18 @@ fn member_assignments_return_value_and_respect_lookup_and_receiver() {
     let obj = large_json_object();
     let arr = large_json_array();
 
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     let err = engine
         .eval_script(&format!("window.__STATE__ = {obj};"))
         .expect_err("missing window");
     assert_eq!(err.kind, ErrorKind::ReferenceError);
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
 
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     let ret = engine
         .eval_value(&format!("globalThis.stateA = {arr};"))
         .expect("globalThis assign");
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
     assert_eq!(engine.eval_value("globalThis.stateA").expect("read"), ret);
     assert_eq!(
         engine
@@ -311,22 +311,22 @@ fn member_assignments_return_value_and_respect_lookup_and_receiver() {
     engine
         .eval_script("globalThis.window = globalThis; globalThis.self = globalThis;")
         .expect("aliases");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     let ret = engine
         .eval_value(&format!("window.default = {obj};"))
         .expect("keyword prop");
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
     assert_eq!(engine.eval_value("window.default").expect("default"), ret);
     assert_eq!(
         engine.eval_script("window.default.k0.name").expect("k0"),
         "item_0"
     );
 
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     let ret = engine
         .eval_value(&format!("self.selfState = {arr}"))
         .expect("self assign");
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
     assert_eq!(engine.eval_value("selfState").expect("self sync"), ret);
 
     let mut engine = Engine::new().expect("proxy engine");
@@ -346,11 +346,11 @@ fn member_assignments_return_value_and_respect_lookup_and_receiver() {
     );
     assert_eq!(engine.eval_script("log.length").expect("no getter"), "0");
 
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     let ret = engine
         .eval_value(&format!("window.__STATE__ = {obj};"))
         .expect("proxy set");
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
     assert_eq!(engine.eval_value("target.__STATE__").expect("stored"), ret);
     assert_eq!(
         engine.eval_script("log.join('|')").expect("order"),
@@ -364,19 +364,19 @@ fn member_assignments_return_value_and_respect_lookup_and_receiver() {
              Object.defineProperty(self, 'acc', { set(v) { setterLog.push(v.k1.name); } });",
         )
         .expect("shadowed self");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     let ret = engine
         .eval_value(&format!("self.ro = {obj};"))
         .expect("ro write");
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
     assert!(ret.as_object().is_some());
     assert_eq!(engine.eval_script("self.ro").expect("still 7"), "7");
 
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     let ret = engine
         .eval_value(&format!("self.acc = {obj};"))
         .expect("acc write");
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
     assert!(ret.as_object().is_some());
     assert_eq!(
         engine.eval_script("setterLog.join(',')").expect("setter"),
@@ -386,12 +386,12 @@ fn member_assignments_return_value_and_respect_lookup_and_receiver() {
     engine
         .eval_script("let window = null;")
         .expect("shadow window null");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     let err = engine
         .eval_value(&format!("window.x = {obj};"))
         .expect_err("null base");
     assert_eq!(err.kind, ErrorKind::TypeError);
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
 }
 
 #[test]
@@ -400,11 +400,11 @@ fn bare_global_assignments_handle_sloppy_let_const_and_tdz() {
     let obj = large_json_object();
     let arr = large_json_array();
 
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     let ret = engine
         .eval_value(&format!("freshGlobal = {obj};"))
         .expect("sloppy bare");
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
     assert_eq!(engine.eval_value("globalThis.freshGlobal").expect("g"), ret);
     assert_eq!(
         engine
@@ -418,11 +418,11 @@ fn bare_global_assignments_handle_sloppy_let_const_and_tdz() {
     );
 
     engine.eval_script("let mutableLet = 1;").expect("let");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     let ret = engine
         .eval_value(&format!("mutableLet = {arr};"))
         .expect("assign let");
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
     assert_eq!(engine.eval_value("mutableLet").expect("updated"), ret);
     assert_eq!(
         engine
@@ -432,12 +432,12 @@ fn bare_global_assignments_handle_sloppy_let_const_and_tdz() {
     );
 
     engine.eval_script("const lockedConst = 1;").expect("const");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     let err = engine
         .eval_value(&format!("lockedConst = {obj};"))
         .expect_err("assign const");
     assert_eq!(err.kind, ErrorKind::TypeError);
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
     assert_eq!(engine.eval_script("lockedConst").expect("still 1"), "1");
 
     assert!(
@@ -445,12 +445,12 @@ fn bare_global_assignments_handle_sloppy_let_const_and_tdz() {
             .eval_script("let inTdz = (() => { throw 1; })();")
             .is_err()
     );
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     let err = engine
         .eval_value(&format!("inTdz = {obj};"))
         .expect_err("tdz assign");
     assert_eq!(err.kind, ErrorKind::ReferenceError);
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
 
     let mid_init = format!("let midInit = ((0, eval)('midInit = {obj};'), 2);");
     let err = engine.eval_script(&mid_init).expect_err("indirect tdz");
@@ -482,25 +482,25 @@ fn indirect_eval_fast_paths_assignments_and_bails_on_declarations() {
             .declare_global(atom, Value::from_string(id), true);
     }
 
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(
         engine
             .eval_script("runEval(p1) === window.viaEval && window.viaEval.k0.name === 'item_0'")
             .expect("indirect assign"),
         "true"
     );
-    assert_eq!(engine.realm().vm.chunks.len(), before + 1);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before + 1);
 
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(
         engine
             .eval_script("runEval(p2) === undefined && typeof evalScoped === 'undefined'")
             .expect("indirect let"),
         "true"
     );
-    assert_eq!(engine.realm().vm.chunks.len(), before + 2);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before + 2);
 
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(
         engine
             .eval_script(
@@ -510,7 +510,7 @@ fn indirect_eval_fast_paths_assignments_and_bails_on_declarations() {
             .expect("indirect var"),
         "true"
     );
-    assert_eq!(engine.realm().vm.chunks.len(), before + 2);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before + 2);
 }
 
 #[test]
@@ -530,9 +530,9 @@ fn unicode_escapes_surrogates_u2028_and_proto_values_take_fast_path() {
         "\"escProtoVal\":\"\\u005f_proto__\","
     );
     let uni_src = format!("var uniData = {uni_head}{tail};");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(engine.eval_script(&uni_src).expect("unicode"), "undefined");
-    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.realm().vm.chunks.compiled_count(), before);
     assert_eq!(
         engine
             .eval_script(
@@ -552,12 +552,12 @@ fn unicode_escapes_surrogates_u2028_and_proto_values_take_fast_path() {
     );
 
     let stand_in_src = format!("var standIn = {{\"pua\":\"x\u{10F000}y\",{tail};");
-    let before = engine.realm().vm.chunks.len();
+    let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(
         engine.eval_script(&stand_in_src).expect("stand-in"),
         "undefined"
     );
-    assert!(engine.realm().vm.chunks.len() > before);
+    assert!(engine.realm().vm.chunks.compiled_count() > before);
     assert_eq!(
         engine
             .eval_script("[standIn.pua.length, standIn.pua.codePointAt(1)].join(',')")

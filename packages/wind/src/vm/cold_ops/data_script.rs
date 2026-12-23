@@ -77,16 +77,16 @@ fn eval_target(
     }
     let proto_obj = vm.intrinsics.object_proto;
     let proto_arr = vm.intrinsics.array_proto;
-    let Ok(value) = json_parse_js_literal(rhs, &mut vm.heap, &mut vm.atoms, proto_obj, proto_arr)
-    else {
-        return None;
-    };
-    vm.clear_pending_thrown();
     let base = vm.enter_roots();
-    vm.root_temp(value);
-    let result = apply_target(vm, host, target, value);
+    let result = (|| {
+        let value =
+            json_parse_js_literal(rhs, &mut vm.heap, &mut vm.atoms, proto_obj, proto_arr).ok()?;
+        vm.clear_pending_thrown();
+        vm.root_temp(value);
+        Some(apply_target(vm, host, target, value))
+    })();
     vm.exit_roots(base);
-    Some(result)
+    result
 }
 
 fn apply_target(

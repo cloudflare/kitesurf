@@ -53,6 +53,8 @@ pub struct ChunkArena {
     body_bytes: usize,
     text_bytes: usize,
     evictions: u32,
+    #[cfg(test)]
+    compiled: u64,
 }
 
 impl ChunkArena {
@@ -72,6 +74,10 @@ impl ChunkArena {
             None => self.chunks.push(chunk),
         }
         self.recent.push(id);
+        #[cfg(test)]
+        {
+            self.compiled = self.compiled.wrapping_add(1);
+        }
         id
     }
 
@@ -98,6 +104,11 @@ impl ChunkArena {
 
     pub(crate) fn held(&self) -> &[ChunkId] {
         &self.held
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compiled_count(&self) -> u64 {
+        self.compiled
     }
 
     #[inline(always)]
