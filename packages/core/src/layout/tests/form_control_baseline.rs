@@ -133,3 +133,30 @@ fn text_input_baseline_is_its_inner_text_baseline() {
         "textarea keeps its bottom edge baseline"
     );
 }
+
+#[test]
+fn empty_grid_button_sits_on_its_content_box_bottom() {
+    let html = concat!(
+        "<!DOCTYPE html><style>",
+        "html,body{margin:0;font:0/0 Ahem}",
+        "button{display:inline-grid;margin:0;padding:1px;border:2px solid;font-family:Ahem;font-size:16px}",
+        "</style>",
+        "<div id=row style=\"display:flow-root\">",
+        "<span id=mark style=\"display:inline-block;width:0;height:0\"></span>",
+        "<button id=b></button></div>",
+        "<div id=tall style=\"display:flow-root\">",
+        "<span id=tmark style=\"display:inline-block;width:0;height:0\"></span>",
+        "<button id=tb style=\"height:60px\"></button></div>",
+    );
+    let dom = laid_out(html);
+    assert_eq!(rect(&dom, "#b")[3], 6.0, "empty grid button height");
+    assert!(
+        (rect(&dom, "#mark")[1] - 3.0).abs() < 0.1,
+        "empty grid button baseline"
+    );
+    assert_eq!(rect(&dom, "#tall")[3], 60.0, "tall grid button row height");
+    assert!(
+        (rect(&dom, "#tmark")[1] - rect(&dom, "#tall")[1] - 57.0).abs() < 0.1,
+        "tall grid button baseline"
+    );
+}

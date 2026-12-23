@@ -4913,11 +4913,65 @@ pub(crate) fn file_line_metrics(fonts: Option<&wave_text::fonts::FontRegistry>, 
     ((ascent + lead).max(button_ascent), (height - ascent + lead).max(button_descent))
 }
 
+fn is_button_input(doc: &wave_dom::Document, node_id: NodeId) -> bool {
+    let Some(el) = doc.element(node_id) else {
+        return false;
+    };
+    if !el.ns.is_html() || &*el.local_name != "input" {
+        return false;
+    }
+    let kind = doc
+        .attr(node_id, &markup5ever::LocalName::from("type"))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(kind.as_str(), "button" | "submit" | "reset")
+}
+
 /// A checkbox, radio button or range input sits on its border box. Without its native look it sits
-/// on its margin box, like any empty inline-block.
+/// on its margin box, like any empty inline-block. A button input keeps its native look, which
+/// ignores the line height, until the page gives it a border or a background of its own.
 pub(crate) fn has_native_look(doc: &wave_dom::Document, node_id: NodeId) -> bool {
+    let button_input = is_button_input(doc, node_id);
     doc.with_computed_style(node_id, |cv| {
-        cv.get_box().appearance != style::values::computed::Appearance::None
+        if cv.get_box().appearance != style::values::computed::Appearance::None {
+            return true;
+        }
+        if !button_input {
+            return false;
+        }
+        let border = cv.get_border();
+        let width = |w: &style::values::computed::BorderSideWidth| w.0.to_f32_px();
+        let outset = style::values::computed::BorderStyle::Outset;
+        let ua_border = width(&border.border_top_width) == 2.0
+            && width(&border.border_right_width) == 2.0
+            && width(&border.border_bottom_width) == 2.0
+            && width(&border.border_left_width) == 2.0
+            && border.border_top_style == outset
+            && border.border_right_style == outset
+            && border.border_bottom_style == outset
+            && border.border_left_style == outset;
+        let current = cv.get_inherited_text().color;
+        let black = style::color::AbsoluteColor::BLACK;
+        let ua_border_color = [
+            &border.border_top_color,
+            &border.border_right_color,
+            &border.border_bottom_color,
+            &border.border_left_color,
+        ]
+        .iter()
+        .all(|color| color.resolve_to_absolute(&current) == black);
+        let background = cv.get_background();
+        let color = background.background_color.resolve_to_absolute(&current);
+        let light = style::color::AbsoluteColor::srgb_legacy(220, 220, 220, 1.0);
+        let dark = style::color::AbsoluteColor::srgb_legacy(107, 107, 107, 1.0);
+        ua_border
+            && ua_border_color
+            && (color == light || color == dark)
+            && background
+                .background_image
+                .0
+                .iter()
+                .all(|image| matches!(image, style::values::computed::Image::None))
     })
     .unwrap_or(true)
 }

@@ -67,3 +67,46 @@ fn date_file_and_color_input_natural_sizes() {
         padded[2]
     );
 }
+
+#[test]
+fn select_without_native_look_is_as_tall_as_its_line() {
+    let html = concat!(
+        "<!DOCTYPE html><style>",
+        "html,body{margin:0}",
+        "select{appearance:none;margin:0;padding:0;border:0;font-family:Ahem}",
+        "</style>",
+        "<select id=s16 style=\"font-size:16px\"><option>XXX</option></select>",
+        "<select id=s30 style=\"font-size:30px\"><option>XXX</option></select>",
+        "<select id=slh style=\"font-size:16px;line-height:30px\"><option>XXX</option></select>",
+    );
+    let dom = laid_out(html);
+    for (id, want) in [("#s16", 16.0), ("#s30", 30.0), ("#slh", 30.0)] {
+        let height = rect(&dom, id)[3];
+        assert!(
+            (height - want).abs() < 0.1,
+            "{id}: height {height}, want {want}"
+        );
+    }
+}
+
+#[test]
+fn button_input_keeps_its_native_line_until_styled() {
+    let html = concat!(
+        "<!DOCTYPE html><style>",
+        "html,body{margin:0}",
+        "input{font-family:Ahem;font-size:16px;margin:0}",
+        "</style>",
+        "<input id=plain type=submit value=Go style=\"line-height:40px\">",
+        "<input id=red type=submit value=Go style=\"line-height:40px;background:red\">",
+        "<input id=border type=submit value=Go style=\"line-height:40px;border-color:red\">",
+        "<input id=pad type=submit value=Go style=\"line-height:40px;padding:0\">",
+    );
+    let dom = laid_out(html);
+    for (id, want) in [("#plain", 22.0), ("#red", 46.0), ("#border", 46.0), ("#pad", 20.0)] {
+        let height = rect(&dom, id)[3];
+        assert!(
+            (height - want).abs() < 0.1,
+            "{id}: height {height}, want {want}"
+        );
+    }
+}
