@@ -30,7 +30,8 @@ pub(super) const R_ELEMENT: u8 = 2;
 pub(super) const R_WORD_NONASCII: u8 = 3;
 pub(super) const R_SPAN: u8 = 4;
 pub(super) const R_BREAK: u8 = 5;
-pub(super) const REASON_COUNT: usize = 6;
+pub(super) const R_OVERFLOW: u8 = 6;
+pub(super) const REASON_COUNT: usize = 7;
 pub(super) const REASON_NAMES: [&str; REASON_COUNT] = [
     "blockStyle",
     "inlineStyle",
@@ -38,7 +39,30 @@ pub(super) const REASON_NAMES: [&str; REASON_COUNT] = [
     "wordNonAscii",
     "span",
     "break",
+    "overflowWrap",
 ];
+
+/// One counter per check in `style_reason`, in its order.
+pub(super) const STYLE_CHECKS: usize = 12;
+pub(super) const STYLE_CHECK_NAMES: [&str; STYLE_CHECKS] = [
+    "direction",
+    "writingMode",
+    "letterSpacing",
+    "wordSpacing",
+    "textTransform",
+    "overflowWrap",
+    "wordBreak",
+    "whiteSpace",
+    "lineBreak",
+    "fontVariantCaps",
+    "centralBaseline",
+    "textIndent",
+];
+
+/// Why the text around a line break in two pieces cannot be shaped apart.
+pub(super) const SPAN_CAUSES: usize = 4;
+pub(super) const SPAN_CAUSE_NAMES: [&str; SPAN_CAUSES] =
+    ["adjacent", "zeroEdge", "otherEdge", "nonAscii"];
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -283,6 +307,8 @@ pub(super) struct Quick {
     pub(super) quick_bytes: u64,
     pub(super) fallback_bytes: u64,
     pub(super) reasons: [u32; REASON_COUNT],
+    pub(super) style_fails: [u32; STYLE_CHECKS],
+    pub(super) span_causes: [u32; SPAN_CAUSES],
     pub(super) table_hits: u64,
     pub(super) table_misses: u64,
 }
@@ -307,6 +333,8 @@ impl Quick {
             quick_bytes: 0,
             fallback_bytes: 0,
             reasons: [0; REASON_COUNT],
+            style_fails: [0; STYLE_CHECKS],
+            span_causes: [0; SPAN_CAUSES],
             table_hits: 0,
             table_misses: 0,
         }
@@ -340,27 +368,54 @@ fn count_bytes(doc: &Document, nodes: &[NodeId]) -> u64 {
     total
 }
 
-fn style_reason(style: &BoxStyle) -> Option<u8> {
-    let simple = style.direction == Direction::Ltr
-        && style.writing_mode == WritingMode::HorizontalTb
-        && style.letter_spacing == 0.0
-        && style.word_spacing == 0.0
-        && !style.text_transform_uppercase()
-        && !style.text_transform_lowercase()
-        && !style.text_transform_capitalize()
-        && !style.text_transform_full_width()
-        && style.overflow_wrap == OverflowWrap::Normal
-        && style.word_break == WordBreak::Normal
-        && style.white_space == WhiteSpaceMode::Normal
-        && style.line_break != LineBreakStrictnessMode::Anywhere
-        && style.font_variant_caps() == FontVariantCapsMode::Normal
-        && !style.uses_central_baseline();
-    if !simple {
-        return Some(R_BLOCK_STYLE);
+fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8> {
+    let fail = |fails: &mut [u32; STYLE_CHECKS], check: usize| {
+        fails[check] += 1;
+        Some(R_BLOCK_STYLE)
+    };
+    if style.direction != Direction::Ltr {
+        return fail(fails, 0);
+    }
+    if style.writing_mode != WritingMode::HorizontalTb {
+        return fail(fails, 1);
+    }
+    if style.letter_spacing != 0.0 {
+        return fail(fails, 2);
+    }
+    if style.word_spacing != 0.0 {
+        return fail(fails, 3);
+    }
+    if style.text_transform_uppercase()
+        || style.text_transform_lowercase()
+        || style.text_transform_capitalize()
+        || style.text_transform_full_width()
+    {
+        return fail(fails, 4);
+    }
+    if !matches!(
+        style.overflow_wrap,
+        OverflowWrap::Normal | OverflowWrap::BreakWord
+    ) {
+        return fail(fails, 5);
+    }
+    if style.word_break != WordBreak::Normal {
+        return fail(fails, 6);
+    }
+    if style.white_space != WhiteSpaceMode::Normal {
+        return fail(fails, 7);
+    }
+    if style.line_break == LineBreakStrictnessMode::Anywhere {
+        return fail(fails, 8);
+    }
+    if style.font_variant_caps() != FontVariantCapsMode::Normal {
+        return fail(fails, 9);
+    }
+    if style.uses_central_baseline() {
+        return fail(fails, 10);
     }
     match style.text_indent {
         LengthPct::Px(px) if px >= 0.0 => None,
-        _ => Some(R_BLOCK_STYLE),
+        _ => fail(fails, 11),
     }
 }
 
@@ -459,7 +514,7 @@ fn ensure_style(
     }
     let style_id = make_id(boxes);
     let style = boxes.style_by_id(style_id);
-    let reason = style_reason(style);
+    let reason = style_reason(style, &mut quick.style_fails);
     let built = build_style(style, fonts, reason.is_none());
     let position = quick.style_list.len() as u32;
     quick.style_list.push(built);
@@ -1008,6 +1063,7 @@ struct PrevText {
     len: u32,
     style_id: StyleId,
     qs: u32,
+    event: usize,
     font: i32,
     weight: f32,
 }
@@ -1130,6 +1186,19 @@ fn segment_events(
                                 let own = edge_grapheme(prev_source, false);
                                 let other = edge_grapheme(source, true);
                                 if text.shaper.graphemes_interact(params, own, other) {
+                                    let cause = if !own.is_ascii() || !other.is_ascii() {
+                                        3
+                                    } else if events[prev.event + 1..index].iter().any(|item| {
+                                        matches!(
+                                            item,
+                                            Event::EdgeStart { .. } | Event::EdgeEnd { .. }
+                                        )
+                                    }) {
+                                        1
+                                    } else {
+                                        0
+                                    };
+                                    quick.span_causes[cause] += 1;
                                     return Err(R_SPAN);
                                 }
                             }
@@ -1138,7 +1207,7 @@ fn segment_events(
                 }
                 let cfg = LineBreakConfig {
                     word_break: WordBreak::Normal,
-                    overflow_wrap: OverflowWrap::Normal,
+                    overflow_wrap: style.overflow_wrap,
                     line_break: style.line_break,
                     white_space: WhiteSpaceMode::Normal,
                     ja_zh_locale: false,
@@ -1257,6 +1326,7 @@ fn segment_events(
                     len,
                     style_id,
                     qs,
+                    event: index,
                     font,
                     weight,
                 });
@@ -1495,6 +1565,15 @@ pub(super) fn find(
     quick.flow = flow;
     quick.events = events;
     quick.breaks = breaks;
+    if matches!(style.overflow_wrap, OverflowWrap::BreakWord)
+        && quick
+            .items
+            .iter()
+            .any(|item| item.kind == Kind::Text && item.width > inline)
+    {
+        quick.fail(doc, nodes, R_OVERFLOW);
+        return None;
+    }
     quick.quick_paragraphs += 1;
     quick.quick_bytes += bytes;
     let (extents, indent) = {

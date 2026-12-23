@@ -73,7 +73,11 @@ impl<'t> LineFinder<'t> {
         let mut order: Vec<usize> = (0..quick::REASON_COUNT).collect();
         order.sort_by_key(|&index| std::cmp::Reverse(quick.reasons[index]));
         out.push_str(",\"reasons\":[");
-        for (position, index) in order.into_iter().take(3).enumerate() {
+        let mut position = 0usize;
+        for index in order {
+            if quick.reasons[index] == 0 {
+                continue;
+            }
             if position > 0 {
                 out.push(',');
             }
@@ -83,6 +87,23 @@ impl<'t> LineFinder<'t> {
                 quick::REASON_NAMES[index],
                 quick.reasons[index]
             );
+            position += 1;
+        }
+        out.push(']');
+        out.push_str(",\"styleFails\":[");
+        for (index, name) in quick::STYLE_CHECK_NAMES.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "[\"{}\",{}]", name, quick.style_fails[index]);
+        }
+        out.push(']');
+        out.push_str(",\"spanCauses\":[");
+        for (index, name) in quick::SPAN_CAUSE_NAMES.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "[\"{}\",{}]", name, quick.span_causes[index]);
         }
         out.push(']');
         out
