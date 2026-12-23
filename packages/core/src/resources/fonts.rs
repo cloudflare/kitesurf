@@ -240,6 +240,8 @@ fn wave_mirror_auto(
             .unwrap_or_default();
         if let Some(path) = path {
             record_wave_path_ids(reg, path, &ids);
+            // Only the files that ship with the engine have a path, and none of these has pictures.
+            ids.iter().for_each(|&id| reg.trust_font_box(id));
         }
         ids
     });
@@ -461,6 +463,7 @@ fn wave_mirror_cjk_region(bytes: Vec<u8>, region: CjkRegion) -> bool {
             .unwrap_or_default();
         if !ids.is_empty() {
             record_wave_path_ids(reg, region.path(), &ids);
+            ids.iter().for_each(|&id| reg.trust_font_box(id));
         }
         ids
     });
@@ -2995,6 +2998,39 @@ mod tests {
             Some(true)
         );
         assert!(!has_pending_lazy_faces());
+        set_font_mode(FontMode::Full);
+        reset_shared_wave_fonts();
+    }
+
+    #[test]
+    fn only_own_faces_without_pictures_have_an_extent_before_their_outlines_arrive() {
+        reset_shared_wave_fonts();
+        set_font_mode(FontMode::Lazy);
+        assert!(register_cjk_region_font(
+            &read_asset("NotoSansCJKjp-Regular.shaping.otf"),
+            "JP"
+        ));
+        assert!(register_emoji_font(&read_asset(
+            "noto-color-emoji.shaping.otf"
+        )));
+        assert!(register_author_face(
+            "Own",
+            400.0,
+            "normal",
+            read_asset("NotoSans.shaping.otf")
+        ));
+        let has_extent = |family: &str, ch: char| {
+            with_wave_font_registry(|registry| {
+                let generic = WaveGenericFamily::SansSerif;
+                let id = registry
+                    .resolve(&[family], generic, 400.0, WaveFontStyle::Normal, Some(ch))
+                    .expect("a face");
+                registry.glyph_extent(id, 1, 16.0, &[]).is_some()
+            })
+        };
+        assert!(has_extent("Hiragino Sans", '\u{3042}'));
+        assert!(!has_extent("Kitesurf Emoji", '\u{1F600}'));
+        assert!(!has_extent("Own", 'A'));
         set_font_mode(FontMode::Full);
         reset_shared_wave_fonts();
     }

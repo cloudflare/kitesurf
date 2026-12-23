@@ -7166,7 +7166,6 @@ interface QueryDomRecordSceneContext {
   rawImages: boolean;
   omitBg: boolean;
   clientWire: boolean;
-  allowPartial: boolean;
   baseSeq: number;
   paint: DomHandle;
   clip: ReturnType<typeof readSceneClip>;
@@ -7344,7 +7343,6 @@ function prepareQueryDomRecordScene(
     rawImages,
     omitBg,
     clientWire,
-    allowPartial,
     baseSeq,
     paint,
     clip,
@@ -7485,7 +7483,7 @@ function finishQueryDomRecordScene(
   internalState.layoutDirtySinceRecord = false;
   internalState.lastRecordSeq = outSeq;
   pinnedAtRecord =
-    !context.hasClip && context.allowPartial && context.allowScrollShift
+    !context.hasClip && context.allowScrollShift
       ? (pinnedNow ?? readPinnedRects(paint))
       : undefined;
   state.lastRecordScrollX = state.scrollX;

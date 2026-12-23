@@ -203,6 +203,7 @@ pub struct RegisteredFont {
     em_descender: i16,
     unit_metrics: FontMetrics,
     has_variable_wght: bool,
+    has_trusted_box: bool,
     active: bool,
     #[allow(dead_code)]
     generation: u32,
@@ -463,6 +464,7 @@ impl FontRegistry {
                 em_descender,
                 unit_metrics,
                 has_variable_wght,
+                has_trusted_box: false,
                 active: true,
                 generation,
             });
@@ -602,10 +604,19 @@ impl FontRegistry {
         face.unit_metrics = unit_metrics;
         face.ascii_mask = ascii_mask;
         face.has_variable_wght = has_variable_wght;
+        face.has_trusted_box = false;
         face.generation = generation;
         self.total_font_bytes = new_total;
         self.generation = generation;
         true
+    }
+
+    /// Say that the `head` box of a face holds all its glyphs and that none is a picture. A face
+    /// that lost its outlines and color tables cannot tell this itself.
+    pub fn trust_font_box(&mut self, font_id: FontId) {
+        if let Some(face) = self.fonts.get_mut(font_id.index() as usize) {
+            face.has_trusted_box = true;
+        }
     }
 
     /// Remove a registered face and free its font bytes from the budget.
@@ -755,8 +766,9 @@ impl FontRegistry {
         Some([bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max])
     }
 
-    /// Like `glyph_ink_bounds`, but all zero for a blank glyph. `None` means that nothing tells how
-    /// far the glyph reaches, because the font can draw it as a picture.
+    /// Like `glyph_ink_bounds`, but all zero for a blank glyph, and the box of the whole font where
+    /// a trusted face has no outlines. `None` means that nothing tells how far the glyph reaches,
+    /// because the font can draw it as a picture.
     pub fn glyph_extent(
         &self,
         font_id: FontId,
@@ -768,9 +780,14 @@ impl FontRegistry {
         let font = FontRef::from_index(face.blob.data(), face.face_index).ok()?;
         let has_pictures =
             font.colr().is_ok() || font.cbdt().is_ok() || font.sbix().is_ok() || font.svg().is_ok();
-        let has_outline = font.outline_glyphs().get(GlyphId::new(glyph_id)).is_some();
-        if has_pictures || !has_outline {
+        if has_pictures {
             return None;
+        }
+        if font.outline_glyphs().get(GlyphId::new(glyph_id)).is_none() {
+            let is_default = coords.iter().all(|&coord| coord == 0);
+            return (face.has_trusted_box && is_default)
+                .then(|| font_box_without_outlines(&font, glyph_id, font_size_px))
+                .flatten();
         }
         let bounds = self.glyph_ink_bounds(font_id, glyph_id, font_size_px, coords);
         Some(bounds.unwrap_or_default())
@@ -1753,6 +1770,24 @@ fn oblique_candidate_rank(requested: f32, candidate: f32, is_italic: bool) -> (u
         (5, candidate)
     }
 }
+
+/// The `head` box of a font without outline tables, in pixels. It is that of the default instance:
+/// a heavier or wider one can go past it.
+fn font_box_without_outlines(font: &FontRef<'_>, glyph_id: u32, size_px: f32) -> Option<[f32; 4]> {
+    let has_outlines = font.glyf().is_ok() || font.cff().is_ok() || font.cff2().is_ok();
+    if has_outlines || glyph_id >= u32::from(font.maxp().ok()?.num_glyphs()) {
+        return None;
+    }
+    let head = font.head().ok()?;
+    let units_per_em = head.units_per_em();
+    if units_per_em == 0 {
+        return None;
+    }
+    let scale = sanitize_size(size_px) / f32::from(units_per_em);
+    let bounds = [head.x_min(), head.y_min(), head.x_max(), head.y_max()];
+    Some(bounds.map(|value| f32::from(value) * scale))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2985,6 +3020,37 @@ mod tests {
             assert_eq!(extent(glyph('A')), ink, "{file}");
             assert_eq!(extent(u32::MAX), None, "{file}");
         }
+    }
+
+    #[test]
+    fn a_trusted_face_without_outlines_bounds_each_glyph_by_its_font_box() {
+        let mut registry = FontRegistry::new();
+        let mut register = |file: &str| {
+            let bytes = real_font_bytes(file);
+            let ids = registry.register_font_bytes(bytes, Some(file), Vec::new());
+            ids.expect("font registers")[0]
+        };
+        let (full, bare) = (register("NotoSans.ttf"), register("NotoSans.shaping.otf"));
+        assert_eq!(registry.glyph_extent(bare, 1, 16.0, &[]), None);
+        registry.trust_font_box(bare);
+        let bytes = real_font_bytes("NotoSans.ttf");
+        let font = FontRef::from_index(&bytes, 0).expect("font parses");
+        for (_, glyph) in font.charmap().mappings() {
+            let glyph = glyph.to_u32();
+            let [left, bottom, right, top] = registry
+                .glyph_extent(full, glyph, 16.0, &[])
+                .expect("an outline");
+            let bounds = registry
+                .glyph_extent(bare, glyph, 16.0, &[])
+                .expect("a box");
+            // The two are scaled with different rounding.
+            let near = 0.05;
+            assert!(bounds[0] - near <= left && bounds[1] - near <= bottom, "{glyph}");
+            assert!(bounds[2] + near >= right && bounds[3] + near >= top, "{glyph}");
+        }
+        let heavy = registry.normalized_coords(bare, 900.0, None);
+        assert_eq!(registry.glyph_extent(bare, 1, 16.0, &heavy), None);
+        assert_eq!(registry.glyph_extent(bare, u32::MAX, 16.0, &[]), None);
     }
 
     #[test]

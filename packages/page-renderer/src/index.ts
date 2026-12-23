@@ -651,9 +651,9 @@ export class PageRenderer extends WorkerEntrypoint<RendererEnv> implements PageR
           ...(typeof opts.sinceSeq === "number" ? { sinceSeq: opts.sinceSeq } : {}),
           ...(opts.clip ? { clip: opts.clip } : {}),
           ...(opts.clip && opts.documentCrop === true ? { documentCrop: true } : {}),
-          ...(baseValid
-            ? { allowPartial: true, allowScrollShift: true, baseSeq: retainedSeq }
-            : {}),
+          // The first scroll after a full frame needs the places of its pinned boxes.
+          ...(partialKey !== "" ? { allowScrollShift: true } : {}),
+          ...(baseValid ? { allowPartial: true, baseSeq: retainedSeq } : {}),
         }),
       );
     } catch (error) {
