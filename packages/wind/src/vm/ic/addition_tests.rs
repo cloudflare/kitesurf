@@ -268,6 +268,20 @@ fn deleting_a_shadowing_property_invalidates_additions() {
 }
 
 #[test]
+fn warmed_addition_keeps_lazy_closure_prototype_attributes() {
+    let source = r#"(() => {
+        const setProp = (o, v) => { o.prototype = v };
+        for (let i = 0; i < 5; i++) setProp({}, i);
+        function f() {}
+        const p = {};
+        setProp(f, p);
+        const d = Object.getOwnPropertyDescriptor(f, "prototype");
+        return [d.writable, d.enumerable, d.configurable, f.prototype === p].join();
+    })()"#;
+    assert_eq!(eval(source), "true,false,false,true");
+}
+
+#[test]
 fn adding_shadows_an_inherited_writable_property() {
     let source = r#"(() => {
         function w(o) { o.p = 1 }

@@ -5,6 +5,7 @@
 //! Constructor field-patch bytecode helpers for class field initialization.
 
 use crate::compiler::bytecode::*;
+use crate::compiler::instruction_words;
 use crate::error::Span;
 use crate::parser::PError as JsError;
 
@@ -23,27 +24,6 @@ pub(super) fn prepend_code(body: &mut ChunkBody, prefix: &[u32], span: Span) {
 
 fn sign_extend_24(value: u32) -> i64 {
     ((value as i32) << 8 >> 8) as i64
-}
-
-pub(super) fn instruction_width(word: u32) -> usize {
-    match decode_op(word) {
-        Opcode::Ext
-        | Opcode::BinaryConst
-        | Opcode::LtJmpFalseImm
-        | Opcode::LeJmpFalseImm
-        | Opcode::EqJmpFalseImm
-        | Opcode::AddIntImmJmp
-        | Opcode::UpdateNumericJmp
-        | Opcode::CmpJmp
-        | Opcode::CmpImmJmp
-        | Opcode::GetElemAt
-        | Opcode::SetElemAt
-        | Opcode::AddWrap
-        | Opcode::CmpPrimJmp
-        | Opcode::CmpConstJmp
-        | Opcode::Switch => 2,
-        _ => 1,
-    }
 }
 
 fn jump_target(old_code: &[u32], pc: usize, word: u32) -> Option<i64> {
@@ -98,7 +78,7 @@ pub(super) fn insert_fields_after_super(
         map[i] = new_code.len() as u32;
         let word = old_code[i];
         let op = decode_op(word);
-        let width = instruction_width(word);
+        let width = instruction_words(word);
         let target = jump_target(&old_code, i, word);
         let new_pc = new_code.len();
         for offset in 0..width {

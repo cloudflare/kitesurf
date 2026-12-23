@@ -6,6 +6,7 @@
 //! costs more than most constructors do, and it uses up the native stack.
 
 use crate::compiler::bytecode::Entry;
+use crate::error::JsError;
 use crate::heap::{FLAG_DYNAMIC_CTOR, ObjectKind};
 use crate::value::{ChunkId, ObjectId, Value};
 
@@ -32,8 +33,8 @@ struct Start {
     resume_pc: u32,
 }
 
-/// Starts the constructor that `super(...)` calls. `false` leaves everything as it was, and the
-/// general path takes over. It also raises all the errors.
+/// Starts the constructor that `super(...)` calls. `Ok(false)` leaves everything as it was, and
+/// the general path takes over. It also raises all the errors.
 #[inline(never)]
 pub(crate) fn push_super(
     vm: &mut Vm,
@@ -41,19 +42,19 @@ pub(crate) fn push_super(
     first: usize,
     argc: usize,
     resume_pc: u32,
-) -> bool {
+) -> Result<bool, JsError> {
     let Some(frame) = vm.frames.last().copied() else {
-        return false;
+        return Ok(false);
     };
     let base = frame.reg_base as usize;
     let started = vm.regs.get(base).is_none_or(|this| this.is_object());
     if started || !frame.has_flag(FRAME_IS_CONSTRUCT) {
-        return false;
+        return Ok(false);
     }
     let new_target = vm.new_target_of(frame);
     let header = vm.heap.header(frame.closure);
     let Some(parent) = header.proto else {
-        return false;
+        return Ok(false);
     };
     let (first, argc) = if header.aux_u32 == 1 && argc == 0 {
         (base + 1, usize::from(frame.argc))
@@ -73,9 +74,13 @@ pub(crate) fn push_super(
 }
 
 /// Starts `new` on a class without a constructor of its own.
-pub(super) fn push_inherited(vm: &mut Vm, callee: ObjectId, site: CallSite) -> bool {
+pub(super) fn push_inherited(
+    vm: &mut Vm,
+    callee: ObjectId,
+    site: CallSite,
+) -> Result<bool, JsError> {
     let Some(parent) = vm.heap.header(callee).proto else {
-        return false;
+        return Ok(false);
     };
     let start = Start {
         parent,
@@ -90,50 +95,62 @@ pub(super) fn push_inherited(vm: &mut Vm, callee: ObjectId, site: CallSite) -> b
 }
 
 /// Finds the first constructor that does more than to pass its arguments on.
-fn working_constructor(vm: &Vm, mut callee: ObjectId) -> Option<(ObjectId, ChunkId)> {
+fn working_constructor(
+    vm: &mut Vm,
+    mut callee: ObjectId,
+) -> Result<Option<(ObjectId, ChunkId)>, JsError> {
     loop {
         let header = vm.heap.header(callee);
         if header.kind != ObjectKind::Closure
             || header.flags & FLAG_DYNAMIC_CTOR != 0
             || !closure_is_constructor(vm, callee)
         {
-            return None;
+            return Ok(None);
         }
-        let chunk = closure_chunk(vm, callee)?;
+        let Some(chunk) = closure_chunk(vm, callee) else {
+            return Ok(None);
+        };
         if !is_default_derived_ctor(vm, callee, chunk) {
-            let bound = body_of(vm, chunk).ok()?.flags.0 & BOUND_CHUNK_FLAG != 0;
-            return (!bound).then_some((callee, chunk));
+            let Ok(body) = body_of(vm, chunk) else {
+                return Ok(None);
+            };
+            let bound = body.flags.0 & BOUND_CHUNK_FLAG != 0;
+            return Ok((!bound).then_some((callee, chunk)));
         }
-        callee = header.proto?;
+        vm.charge_work(1)?;
+        let Some(parent) = header.proto else {
+            return Ok(None);
+        };
+        callee = parent;
     }
 }
 
-fn push_constructor(vm: &mut Vm, start: Start) -> bool {
-    let Some((callee, chunk)) = working_constructor(vm, start.parent) else {
-        return false;
+fn push_constructor(vm: &mut Vm, start: Start) -> Result<bool, JsError> {
+    let Some((callee, chunk)) = working_constructor(vm, start.parent)? else {
+        return Ok(false);
     };
     if vm.frames.len() >= MAX_CALL_DEPTH {
-        return false;
+        return Ok(false);
     }
     let index = vm.heap.header(callee).payload as u32;
     let Some(target) = find(vm, callee, index, chunk, Entry::RUNS) else {
-        return false;
+        return Ok(false);
     };
     let (this, sampled) =
         if target.entry.has(Entry::NEEDS_NEW_TARGET) && chunk_is_derived_ctor(vm, chunk) {
             (Value::EMPTY, FRAME_IS_SAMPLED)
         } else {
             let Some(owner) = start.new_target.as_object() else {
-                return false;
+                return Ok(false);
             };
             if !matches!(
                 vm.heap.kind_of(owner),
                 ObjectKind::Closure | ObjectKind::NativeFn
             ) {
-                return false;
+                return Ok(false);
             }
             let Some(proto) = constructor_prototype(vm, owner).flatten() else {
-                return false;
+                return Ok(false);
             };
             instance::create(vm, Some(proto))
         };
@@ -167,7 +184,7 @@ fn push_constructor(vm: &mut Vm, start: Start) -> bool {
             .regs
             .copy_within(start.first..start.first + start.argc, base + 1),
     }
-    true
+    Ok(true)
 }
 
 #[cfg(test)]

@@ -292,12 +292,12 @@ fn try_mono_set(
             true
         }
         IcKind::TransitionInline => {
-            if header.flags & crate::heap::FLAG_EXTENSIBLE == 0 {
-                return false;
-            }
             let next_shape = ShapeId(cache.slot_or_pic);
             let offset = cache.aux_meta() as u16;
-            if offset >= u16::from(header.inline_cap) {
+            if header.flags & crate::heap::FLAG_EXTENSIBLE == 0
+                || offset >= u16::from(header.inline_cap)
+                || !super::ic::can_transition(vm, header.kind, header.flags, cache.atom)
+            {
                 return false;
             }
             if !defines && !may_add(vm, header.proto, cache.atom) {
@@ -348,7 +348,9 @@ fn try_pic_set(
                 {
                     continue;
                 }
-                if !defines && !may_add(vm, header.proto, atom) {
+                if !super::ic::can_transition(vm, header.kind, header.flags, atom)
+                    || !defines && !may_add(vm, header.proto, atom)
+                {
                     return false;
                 }
                 let mut next_header = header;

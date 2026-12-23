@@ -99,7 +99,18 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
             Opcode::Ext => {
                 let payload = body.code.get(pc + 1).copied().unwrap_or(0);
                 let raw = decode_a(word);
-                if matches!(raw, 26 | 29 | 57 | 58 | 82..=84) {
+                if matches!(
+                    ExtOp::from_byte(raw),
+                    Some(
+                        ExtOp::IterNext
+                            | ExtOp::ForInNext
+                            | ExtOp::JmpIfNullish
+                            | ExtOp::JmpIfNotNullish
+                            | ExtOp::IterOpen
+                            | ExtOp::IterStep
+                            | ExtOp::IterSkipClose
+                    )
+                ) {
                     let delta = i64::from((payload as i32) << 8 >> 8);
                     target = Some((pc as i64) + 2 + delta);
                 }
@@ -367,6 +378,9 @@ fn verify_ext(
             check_reg(arg0 as u8, max)?;
             let start = b0;
             let count = payload >> 8;
+            if count > u32::from(u8::MAX) {
+                return Err(invalid("array count out of range"));
+            }
             check_window(start, count as u16, max)?;
         }
         ExtOp::NewRegExp => {
@@ -573,7 +587,10 @@ fn verify_instruction(
             return Ok(pc + 2);
         }
         Opcode::Neg | Opcode::Not => {
-            check_reg2(a, decode_bx(word) as u8, max)?;
+            check_reg(a, max)?;
+            if decode_bx(word) >= max {
+                return Err(invalid("unary operand register out of bounds"));
+            }
         }
         Opcode::Jmp => {
             let target = (pc as i64) + 1 + i64::from(decode_sjx(word));

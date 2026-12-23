@@ -284,8 +284,10 @@ fn push_js_frame(
     };
     caller_frame.pc = resume_pc;
     if construct && is_default_derived_ctor(vm, callee, chunk) {
-        if super_call::push_inherited(vm, callee, site) {
-            return CallOutcome::Pushed;
+        match super_call::push_inherited(vm, callee, site) {
+            Ok(true) => return CallOutcome::Pushed,
+            Ok(false) => {}
+            Err(error) => return fail_call(vm, instr_pc, error),
         }
         let args = read_call_args(vm, caller_base + usize::from(a) + 1, argc);
         let new_target = Value::from_object(callee);

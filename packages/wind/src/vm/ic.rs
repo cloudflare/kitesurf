@@ -146,6 +146,11 @@ pub(crate) fn fast_pic_set(
                 }
             }
             kind if kind == IcKind::TransitionInline as u32 => {
+                let object_kind = ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8);
+                let object_flags = (word3 as u16) & !FLAG_CLEAN;
+                if !can_transition(vm, object_kind, object_flags, cache.atom) {
+                    return false;
+                }
                 let offset = entry.aux >> 8;
                 if offset > 0xFF || offset >= inline_cap {
                     continue;
@@ -213,6 +218,11 @@ fn fast_transition_set(
     if flags != u64::from(FLAG_EXTENSIBLE) || offset >= ((word3 >> 24) & 0xFF) as u32 {
         return false;
     }
+    let object_kind = ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8);
+    let object_flags = (word3 as u16) & !FLAG_CLEAN;
+    if !can_transition(vm, object_kind, object_flags, cache.atom) {
+        return false;
+    }
     let proto = ObjectId::from_raw((word0 >> 32) as u32);
     if !defines && !may_add(vm, proto, cache.atom) {
         return false;
@@ -228,6 +238,19 @@ fn fast_transition_set(
         *view.cells.add(word_index as usize) = value.to_bits();
     }
     true
+}
+
+/// Whether a cached shape transition may store `atom` on an object of this kind.
+#[inline]
+pub(super) fn can_transition(vm: &Vm, kind: ObjectKind, flags: u16, atom: Atom) -> bool {
+    let suited = match kind {
+        ObjectKind::Array => atom != Atom::LENGTH,
+        ObjectKind::Ordinary | ObjectKind::Closure | ObjectKind::NativeFn => true,
+        _ => false,
+    };
+    suited
+        && super::property_cold::atom_index(vm, atom).is_none()
+        && !super::upvalue::creates_on_first_use_flags(vm, kind, flags, atom)
 }
 
 #[inline]

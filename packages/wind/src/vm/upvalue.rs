@@ -542,9 +542,19 @@ pub(crate) fn observe_closure_meta(
 /// Until something looks for one of these names, the object only seems to lack it. An answer
 /// cached for its shape would then come from a prototype instead.
 pub(super) fn creates_on_first_use(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
-    match header.kind {
+    creates_on_first_use_flags(vm, header.kind, header.flags, atom)
+}
+
+/// The same check for a header whose kind and flags were read without a full `ObjHeader`.
+pub(super) fn creates_on_first_use_flags(
+    vm: &Vm,
+    kind: ObjectKind,
+    flags: u16,
+    atom: Atom,
+) -> bool {
+    match kind {
         ObjectKind::Closure => {
-            header.flags & CLOSURE_META_FLAG == 0
+            flags & CLOSURE_META_FLAG == 0
                 && matches!(atom, Atom::LENGTH | Atom::NAME | Atom::PROTOTYPE)
         }
         ObjectKind::BoxedString => atom_index(vm, atom).is_some(),

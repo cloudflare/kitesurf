@@ -46,6 +46,7 @@ mod typeof_parens;
 mod undefined_vars;
 mod unwritten_registers;
 mod updates;
+mod verifier_edges;
 mod wide_local_calls;
 
 use super::*;

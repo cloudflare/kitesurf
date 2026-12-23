@@ -602,34 +602,40 @@ fn apply_new_target_prototype(
     vm.exit_roots(base);
     outcome
 }
+fn closure_chunk_of(vm: &Vm, callee: ObjectId) -> Result<ChunkId, JsError> {
+    let header = vm.heap.header(callee);
+    vm.heap
+        .closures
+        .get_raw(header.payload as u32)
+        .and_then(|data| data.chunk)
+        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "closure has no chunk"))
+}
 fn construct_closure(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    callee: ObjectId,
+    mut callee: ObjectId,
     args: &[Value],
     new_target: Value,
     existing: Option<Value>,
 ) -> Result<Value, JsError> {
-    let header = vm.heap.header(callee);
-    let dynamic_ctor = header.flags & crate::heap::FLAG_DYNAMIC_CTOR != 0;
-    let Some(chunk) = vm
-        .heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)
-    else {
-        return Err(JsError::new(
-            ErrorKind::InternalError,
-            "closure has no chunk",
-        ));
-    };
-    if is_default_derived_ctor(vm, callee, chunk) {
+    let mut chunk = closure_chunk_of(vm, callee)?;
+    while is_default_derived_ctor(vm, callee, chunk) {
+        vm.charge_work(1)?;
         let Some(parent_id) = vm.heap.header(callee).proto else {
             return Err(JsError::new(ErrorKind::TypeError, "no super constructor"));
         };
         let parent = Value::from_object(parent_id);
-        return construct_with_target(vm, host, parent, args, new_target, existing);
+        if vm.heap.header(parent_id).kind != ObjectKind::Closure {
+            return construct_with_target(vm, host, parent, args, new_target, existing);
+        }
+        if !closure_is_constructor(vm, parent_id) {
+            return Err(super::call_text::not_constructible(vm, parent));
+        }
+        callee = parent_id;
+        chunk = closure_chunk_of(vm, callee)?;
     }
+    let header = vm.heap.header(callee);
+    let dynamic_ctor = header.flags & crate::heap::FLAG_DYNAMIC_CTOR != 0;
     if vm.frames.len() >= MAX_CALL_DEPTH {
         return Err(JsError::new(
             ErrorKind::RangeError,

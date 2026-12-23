@@ -129,3 +129,12 @@ fn reflect_construct_feature_test_observes_the_new_target_prototype() {
         assert_eq!(eval(source), *expected, "{source}");
     }
 }
+
+#[test]
+fn deep_default_derived_chain_constructs_without_stack_overflow() {
+    let source = "let C = Array; \
+        for (let i = 0; i < 2000; i++) C = class extends C {}; \
+        const x = new C(); \
+        [Array.isArray(x), Object.getPrototypeOf(x) === C.prototype, x.length].join('|')";
+    assert_eq!(eval(source), "true|true|0");
+}

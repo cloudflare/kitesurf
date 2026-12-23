@@ -6,6 +6,7 @@
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
+use crate::compiler::verify_chunk;
 use crate::error::{ErrorKind, JsError};
 use crate::host::CodeStore;
 use crate::value::{ChunkId, Value};
@@ -405,19 +406,22 @@ pub fn deserialize_chunk(bytes: &[u8]) -> Result<ChunkBody, JsError> {
     let payload_end = payload_start
         .checked_add(payload_len)
         .ok_or_else(|| corrupt("swapped chunk length overflow"))?;
-    if payload_end + 4 > bytes.len() {
+    let total = payload_end
+        .checked_add(4)
+        .ok_or_else(|| corrupt("swapped chunk payload overflow"))?;
+    if total > bytes.len() {
         return Err(corrupt("truncated swapped chunk payload"));
     }
     let payload = &bytes[payload_start..payload_end];
     let stored_crc = {
         let mut crc_bytes = [0u8; 4];
-        crc_bytes.copy_from_slice(&bytes[payload_end..payload_end + 4]);
+        crc_bytes.copy_from_slice(&bytes[payload_end..total]);
         u32::from_le_bytes(crc_bytes)
     };
     if crc32(payload) != stored_crc {
         return Err(corrupt("swapped chunk CRC mismatch"));
     }
-    if payload_end + 4 != bytes.len() {
+    if total != bytes.len() {
         return Err(corrupt("trailing bytes after swapped chunk"));
     }
     read_body(payload)
@@ -504,6 +508,7 @@ pub fn restore_chunk(
         return Err(corrupt("swapped chunk CRC corruption"));
     }
     let body = deserialize_chunk(&bytes)?;
+    verify_chunk(&body).map_err(|_| corrupt("swapped chunk failed verification"))?;
     chunk.storage = ChunkStorage::Resident(Box::new(body));
     chunk.entry = Entry::default();
     store.release(key32, byte_len as usize);

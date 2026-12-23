@@ -144,12 +144,25 @@ fn reads_new_target(body: &ChunkBody) -> bool {
 
 fn ends_safely(body: &ChunkBody) -> bool {
     let code = &body.code;
-    let returns = code.last().is_some_and(|w| decode_op(*w) == Opcode::Return);
-    returns
-        || code.len() >= 2 && {
-            let header = code[code.len() - 2];
-            decode_op(header) == Opcode::Ext && decode_a(header) == ExtOp::Throw as u8
+    let mut pc = 0usize;
+    let mut last = None;
+    while pc < code.len() {
+        let word = code[pc];
+        let width = crate::compiler::instruction_words(word);
+        if pc + width > code.len() {
+            return false;
         }
+        last = Some((pc, word));
+        pc += width;
+    }
+    let Some((last_pc, word)) = last else {
+        return false;
+    };
+    match decode_op(word) {
+        Opcode::Return => true,
+        Opcode::Ext => last_pc + 2 == code.len() && decode_a(word) == ExtOp::Throw as u8,
+        _ => false,
+    }
 }
 
 impl Chunk {
@@ -180,7 +193,7 @@ impl Chunk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compiler::bytecode::{UpvalueDesc, encode_abx};
+    use crate::compiler::bytecode::{UpvalueDesc, encode_abc, encode_abx};
 
     fn entry(flags: u16) -> Entry {
         let mut chunk = Chunk::resident(ChunkBody {
@@ -281,5 +294,22 @@ mod tests {
         assert!(chunk.enter(Entry::CONSTRUCTS_CLASS).is_none());
         let (entry, body) = chunk.enter(Entry::CALLS).expect("code that returns");
         assert!(entry.has(Entry::CAPTURES) && body.flags.has(ChunkFlags::HAS_RUN));
+    }
+
+    #[test]
+    fn a_two_word_ext_payload_is_not_a_final_instruction() {
+        let body = ChunkBody {
+            code: vec![
+                encode_abc(Opcode::Ext, ExtOp::Nop as u8, 0, 0),
+                Opcode::Return as u32,
+            ],
+            ..ChunkBody::default()
+        };
+        assert!(!ends_safely(&body));
+        let throwing = ChunkBody {
+            code: vec![encode_abc(Opcode::Ext, ExtOp::Throw as u8, 0, 0), 0],
+            ..ChunkBody::default()
+        };
+        assert!(ends_safely(&throwing));
     }
 }
