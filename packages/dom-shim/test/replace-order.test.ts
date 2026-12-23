@@ -136,3 +136,68 @@ it("Range.deleteContents leaves the removed nodes without a parent", () => {
   expect(bodyNames()).toBe("p u");
   expect([pageNode(B).parentNode, pageNode(I).parentNode]).toEqual([null, null]);
 });
+
+const siblingReplacements: Array<[string, () => void, string]> = [
+  [
+    "replaceChild with the next sibling",
+    () => pageNode(BODY_ID).replaceChild(pageNode(I), pageNode(B)),
+    "p i u",
+  ],
+  [
+    "replaceChild with the previous sibling",
+    () => pageNode(BODY_ID).replaceChild(pageNode(B), pageNode(I)),
+    "p b u",
+  ],
+  ["replaceWith with the next sibling", () => pageNode(B).replaceWith(pageNode(I)), "p i u"],
+  ["replaceWith with the previous sibling", () => pageNode(I).replaceWith(pageNode(B)), "p b u"],
+  [
+    "replaceChild with itself",
+    () => pageNode(BODY_ID).replaceChild(pageNode(B), pageNode(B)),
+    "p b i u",
+  ],
+  ["replaceWith with itself", () => pageNode(B).replaceWith(pageNode(B)), "p b i u"],
+];
+
+it.each(siblingReplacements)("%s keeps the expected order", (_, run, order) => {
+  run();
+  expect(bodyNames()).toBe(order);
+});
+
+it("replaceWith on a detached node is a no-op", () => {
+  const detached = make("div");
+  const fresh = make("span");
+  detached.replaceWith(fresh);
+  expect(detached.parentNode).toBeNull();
+  expect(fresh.parentNode).toBeNull();
+  expect(bodyNames()).toBe("p b i u");
+});
+
+it("replacing text next to text keeps both text nodes", () => {
+  const body = pageNode(BODY_ID);
+  const old = liveDocument().createTextNode("old");
+  const left = liveDocument().createTextNode("left");
+  const right = liveDocument().createTextNode("right");
+  body.replaceChildren(left, old, right);
+  const fresh = liveDocument().createTextNode("new");
+  body.replaceChild(fresh, old);
+  expect(body.childNodes.length).toBe(3);
+  expect(body.textContent).toBe("leftnewright");
+  expect(old.parentNode).toBeNull();
+  body.replaceChild(old, fresh);
+  expect(body.childNodes.length).toBe(3);
+  expect(body.textContent).toBe("leftoldright");
+  const another = liveDocument().createTextNode("!");
+  right.replaceWith(another);
+  expect(body.childNodes.length).toBe(3);
+  expect(body.textContent).toBe("leftold!");
+});
+
+it("replaceWith of a throwing object on a detached node does nothing", () => {
+  const detached = make("div");
+  const bad = {
+    toString(): string {
+      throw new Error("toString should not run");
+    },
+  };
+  expect(() => Reflect.apply(detached.replaceWith, detached, [bad])).not.toThrow();
+});

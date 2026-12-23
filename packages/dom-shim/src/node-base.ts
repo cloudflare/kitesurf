@@ -171,6 +171,9 @@ import {
 const MAX_CONNECTED_NODE_ANCESTOR_HOPS = 8192;
 const INSERT_FLAG_WAS_MOVED = 4;
 const INSERT_FLAG_IN_DETACHED_PARENT = 8;
+const REPLACE_NO_PARENT = -2;
+const REPLACE_FLAG_OLD_HAS_NAMES = 16;
+const REPLACE_FLAG_OLD_IN_DETACHED_PARENT = 32;
 
 function notifyConnectedCallbacks(child: NodeBase): void {
   const hook = ksInternals.notifyConnected;
@@ -316,6 +319,132 @@ function tryFastInsert(parent: NodeBase, child: NodeBase, refChild: NodeBase | n
       }
     }
     rootChanged(parent);
+  }
+  return true;
+}
+
+function tryFastReplace(parent: NodeBase | null, newChild: NodeBase, oldChild: NodeBase): boolean {
+  const newId = newChild._id;
+  const oldId = oldChild._id;
+  const parentId = parent === null ? -1 : parent._id;
+  if (
+    (parent !== null &&
+      (parentId < 0 || parent.nodeType !== ELEMENT_NODE || nodeHandle(parent) !== dom)) ||
+    typeof newId !== "number" ||
+    newId < 0 ||
+    typeof oldId !== "number" ||
+    oldId < 0 ||
+    hostIdToDoc.size > 0 ||
+    templateOfContent.size > 0 ||
+    hasLiveRanges() ||
+    hasNodeIterators() ||
+    ksInternals.queueDisconnected ||
+    ksInternals.cdpDomActive ||
+    nodeHandle(newChild) !== dom ||
+    nodeHandle(oldChild) !== dom
+  ) {
+    return false;
+  }
+  const newNT = newChild.nodeType;
+  const oldNT = oldChild.nodeType;
+  if (
+    (newNT !== ELEMENT_NODE && newNT !== TEXT_NODE && newNT !== COMMENT_NODE) ||
+    (oldNT !== ELEMENT_NODE && oldNT !== TEXT_NODE && oldNT !== COMMENT_NODE)
+  ) {
+    return false;
+  }
+  if (parent !== null) settleTemplateContent(parent);
+  if (hasAnyChildListObserver()) {
+    if (parent === null || hasTransientObservers() || newId === oldId) return false;
+    const parentMatched = matchChildListObservers(parentId);
+    let swapPrev: NodeBase | null = null;
+    let swapNext: NodeBase | null = null;
+    if (parentMatched !== null) {
+      swapPrev = wrapperFrom(dom.adjacentSiblingId(oldId, false), false);
+      swapNext = wrapperFrom(dom.adjacentSiblingId(oldId, true), true);
+      if (swapNext === newChild) {
+        swapNext = wrapperFrom(dom.adjacentSiblingId(newId, true), true);
+      }
+    }
+    const opId = dom.parentId(newId);
+    let oldMatched: ReturnType<typeof matchChildListObservers> = null;
+    let oldPrev: NodeBase | null = null;
+    let oldNext: NodeBase | null = null;
+    let oldParent: NodeBase | null = null;
+    if (opId >= 0) {
+      if (opId === DOCUMENT_ID || (opId === parentId && swapPrev === newChild)) return false;
+      oldMatched = opId === parentId ? parentMatched : matchChildListObservers(opId);
+      if (oldMatched !== null) {
+        oldPrev = wrapperFrom(dom.adjacentSiblingId(newId, false), false);
+        oldNext = wrapperFrom(dom.adjacentSiblingId(newId, true), true);
+      }
+      oldParent = opId === parentId ? parent : (liveWrapper(opId) ?? nodeFor(opId));
+    }
+    const packed = dom.replaceChildInParent(
+      parentId,
+      newId,
+      oldId,
+      newNT === ELEMENT_NODE,
+      oldNT === ELEMENT_NODE,
+      hasDemotedRoots(),
+    );
+    if (packed < 0) return false;
+    const flags = packed & 63;
+    afterInsertNode(newId, (flags & INSERT_FLAG_IN_DETACHED_PARENT) !== 0);
+    afterRemoveNode(oldId, (flags & REPLACE_FLAG_OLD_IN_DETACHED_PARENT) !== 0);
+    bumpMutationSeq(undefined, true);
+    if (opId >= 0 && oldParent && oldMatched !== null) {
+      deliverChildListMatched(oldMatched, oldParent, [], [newChild], oldPrev, oldNext);
+    }
+    if (parentMatched !== null) {
+      deliverChildListMatched(parentMatched, parent, [newChild], [oldChild], swapPrev, swapNext);
+    }
+    if (flags & HAS_NAMES) syncNamedGlobals(newId);
+    if (flags & REPLACE_FLAG_OLD_HAS_NAMES) syncNamedGlobals(oldId);
+    notifyConnectedCallbacks(newChild);
+    if (flags & HAS_RESOURCES) notifySubtreeInserts(newChild);
+    const rootChanged = ksInternals.documentRootChildrenChanged;
+    if (rootChanged) {
+      if (opId >= 0 && oldParent && opId !== parentId) rootChanged(oldParent, newChild);
+      rootChanged(parent, oldChild);
+    }
+    return true;
+  }
+  const packed = dom.replaceChildInParent(
+    parentId,
+    newId,
+    oldId,
+    newNT === ELEMENT_NODE,
+    oldNT === ELEMENT_NODE,
+    hasDemotedRoots(),
+  );
+  if (packed === REPLACE_NO_PARENT) return true;
+  if (packed < 0) return false;
+  const flags = packed & 63;
+  const isSelfReplace = newId === oldId;
+  const wasMoved = (flags & INSERT_FLAG_WAS_MOVED) !== 0;
+  afterInsertNode(newId, (flags & INSERT_FLAG_IN_DETACHED_PARENT) !== 0);
+  if (!isSelfReplace) {
+    afterRemoveNode(oldId, (flags & REPLACE_FLAG_OLD_IN_DETACHED_PARENT) !== 0);
+  }
+  bumpMutationSeq(undefined, true);
+  if (flags & HAS_NAMES) {
+    if (wasMoved) syncNamedGlobals(newId);
+    else installConnectedNamedGlobals(newId);
+  }
+  if (flags & REPLACE_FLAG_OLD_HAS_NAMES) syncNamedGlobals(oldId);
+  notifyConnectedCallbacks(newChild);
+  if (!isSelfReplace && flags & HAS_RESOURCES) notifySubtreeInserts(newChild);
+  const rootChanged = ksInternals.documentRootChildrenChanged;
+  if (rootChanged) {
+    if (wasMoved) {
+      const oldParentId = (packed - flags) / 64 - 1;
+      if (oldParentId >= 0 && oldParentId !== parentId) {
+        const oldParent = liveWrapper(oldParentId);
+        if (oldParent) rootChanged(oldParent, newChild);
+      }
+    }
+    if (parent !== null) rootChanged(parent, isSelfReplace ? undefined : oldChild);
   }
   return true;
 }
@@ -2360,10 +2489,11 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (!newChild) {
       throw new TypeError("replaceChild: first argument is not a Node");
     }
-    assertNotAncestor(this, newChild, "replaceChild");
     if (!oldChild) {
       throw new TypeError("replaceChild: second argument is not a Node");
     }
+    if (tryFastReplace(this, newChild, oldChild)) return oldChild;
+    assertNotAncestor(this, newChild, "replaceChild");
     if (!isChildOf(oldChild, this)) {
       throw new DOMException("replaceChild: old child is not a child of parent", "NotFoundError");
     }
@@ -2427,6 +2557,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     bumpMutationSeq(undefined, true);
     if (
+      ksInternals.cdpDomActive &&
       movedFromParent &&
       !replaceIntraParent &&
       typeof movedFromParent._id === "number" &&
@@ -2438,24 +2569,28 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         nodeId: newChild._id,
       });
     }
-    if (!isSelfReplace) {
+    if (ksInternals.cdpDomActive && !isSelfReplace) {
       recordCdpMutation({
         kind: "childNodeRemoved",
         parentNodeId: this._id,
         nodeId: oldChild._id,
       });
     }
-    recordCdpMutation({
-      kind: "childNodeInserted",
-      parentNodeId: this._id,
-      previousNodeId: cdpPrevId,
-      nodeId: newChild._id,
-    });
-    if (movedFromParent) {
-      recordChildListMutation(movedFromParent, [], [newChild], movedFromPrev, movedFromNext);
+    if (ksInternals.cdpDomActive) {
+      recordCdpMutation({
+        kind: "childNodeInserted",
+        parentNodeId: this._id,
+        previousNodeId: cdpPrevId,
+        nodeId: newChild._id,
+      });
     }
-    const swapRemoved = isSelfReplace ? [] : [oldChild];
-    recordChildListMutation(this, [newChild], swapRemoved, swapPrev, swapNext);
+    if (hasAnyChildListObserver()) {
+      if (movedFromParent) {
+        recordChildListMutation(movedFromParent, [], [newChild], movedFromPrev, movedFromNext);
+      }
+      const swapRemoved = isSelfReplace ? [] : [oldChild];
+      recordChildListMutation(this, [newChild], swapRemoved, swapPrev, swapNext);
+    }
     // The inserted node takes its names; the replaced one loses them unless it is the same node,
     // which sync sees as still connected.
     syncNamedGlobals(newChild._id);
@@ -2502,6 +2637,22 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     else parent.appendChild(node);
   }
   replaceWith(...nodes: Array<NodeBase | string>): void {
+    if (nodes.length === 1) {
+      const arg = nodes[0];
+      if (
+        isNodeLike(arg) &&
+        shadowRootModes.size === 0 &&
+        !hasAnyChildListObserver() &&
+        tryFastReplace(null, arg, this)
+      ) {
+        return;
+      }
+      const parent = this.parentNode;
+      if (!parent) return;
+      const node = isNodeLike(arg) ? arg : createTextNodeInternal(String(arg));
+      parent.replaceChild(node, this);
+      return;
+    }
     const parent = this.parentNode;
     if (!parent) return;
     const argSet = new Set(nodes.filter(isNodeLike));

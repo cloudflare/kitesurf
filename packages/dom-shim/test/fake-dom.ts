@@ -456,6 +456,61 @@ export class FakeDom {
     this.detach(old);
     return true;
   }
+  replaceChildInParent(
+    parentId: number,
+    child: number,
+    old: number,
+    wantNewContent: boolean,
+    wantOldContent: boolean,
+    checkDetached: boolean,
+  ): number {
+    const childNode = this.nodes[child];
+    const oldNode = this.nodes[old];
+    if (!childNode || !oldNode) return -1;
+    let parent = parentId;
+    if (parentId >= 0) {
+      const parentNode = this.nodes[parentId];
+      if (!parentNode || oldNode.parent !== parentId) return -1;
+      if (
+        parentNode.nodeType !== ELEMENT_NODE &&
+        parentNode.nodeType !== DOCUMENT_NODE &&
+        this.shadowHostId(parentId) < 0
+      ) {
+        return -1;
+      }
+    } else {
+      if (oldNode.parent < 0) return -2;
+      parent = oldNode.parent;
+      const parentNode = this.nodes[parent];
+      if (!parentNode || parentNode.nodeType !== ELEMENT_NODE) return -1;
+      if (parentNode.localName === "template") return -1;
+      if (parentNode.parent === 0) return -1;
+    }
+    if (childNode.nodeType === DOCUMENT_NODE || this.shadowHostId(child) >= 0) return -1;
+    const isLeaf = childNode.children.length === 0 && this.shadowRootId(child) < 0;
+    const isSelf = child === old;
+    if (parent === child || (!isLeaf && this.isInclusiveAncestor(child, parent))) return -1;
+    const oldContent = wantOldContent ? this.subtreeContent(old, false) : 0;
+    if (!isSelf && wantOldContent && (oldContent & 2) !== 0) return -1;
+    const oldParent = childNode.parent;
+    const wasMoved = oldParent >= 0;
+    const inDetachedParent =
+      checkDetached && oldParent >= 0 && !this.isInclusiveAncestor(0, oldParent);
+    const oldInDetachedParent = !isSelf && checkDetached && !this.isInclusiveAncestor(0, parent);
+    if (!isSelf) {
+      this.insertBeforeNode(parent, child, old);
+      this.detach(old);
+    }
+    const newContent = wantNewContent ? this.subtreeContent(child, !wasMoved) : 0;
+    let flags = newContent;
+    if (wasMoved) flags |= 4;
+    if (inDetachedParent) flags |= 8;
+    if (!isSelf && (oldContent & 1) !== 0) flags |= 16;
+    if (oldInDetachedParent) flags |= 32;
+    const oldParentField =
+      oldParent < 0 || (oldParent === parent && parentId < 0) ? 0 : oldParent + 1;
+    return oldParentField * 64 + flags;
+  }
   removeNode(id: number): boolean {
     if (!this.nodes[id]) return false;
     this.detach(id);
