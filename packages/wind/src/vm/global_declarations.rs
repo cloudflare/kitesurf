@@ -143,7 +143,6 @@ pub(super) fn declare_on_window(
     };
     let key = property::atom_key_value(vm, atom);
     let value = match property::get_own_property_desc(vm, host, window, key)? {
-        None if !function && property_cold::has_property_full(vm, host, window, atom)? => None,
         None => Some(Value::UNDEFINED),
         Some(desc) => {
             let refuses = match desc.get.or(desc.set) {

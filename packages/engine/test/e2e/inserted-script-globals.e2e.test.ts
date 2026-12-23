@@ -23,6 +23,22 @@ test("an inserted script shares globals with the page as a browser does", async 
   expect(JSON.parse(await page.title())).toEqual({ flow: 1, helper: 7, counter: 2 });
 }, 60_000);
 
+test("an inserted script's var shadows a same-named element id", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><title>t</title><div id="shadowName"></div><script>
+    var s = document.createElement("script");
+    s.textContent = 'if (typeof shadowName === "undefined") { var shadowName = { ok: 1 }; }
+      window.__shadowName = { ok: shadowName.ok, element: shadowName instanceof Element,
+        dom: document.getElementById("shadowName") instanceof Element };';
+    document.head.appendChild(s);
+    document.title = JSON.stringify(window.__shadowName);
+  </script>`,
+  );
+  await page.waitForFunction(() => document.title.startsWith("{"), { timeout: 20_000 });
+  expect(JSON.parse(await page.title())).toEqual({ ok: 1, element: false, dom: true });
+}, 60_000);
+
 test("an inserted top-level var replaces a readonly window attribute", async ({ page }) => {
   await setContent(
     page,
