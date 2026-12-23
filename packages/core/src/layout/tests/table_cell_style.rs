@@ -185,6 +185,56 @@ fn a_cell_width_caps_the_column_of_a_wider_cell() {
     );
 }
 
+// A table cell's children use its used width from the columns, not the width it asks for.
+#[test]
+fn a_cell_child_uses_the_column_width_not_the_cell_width() {
+    let case = |table: &str, cell: &str| {
+        let dom = layout_page(&format!(
+            "<table style='width:{table}'><tr><td id=c style='{cell}'>\
+             <div id=d style='height:10px'></div></td></tr></table>"
+        ));
+        (rect(&dom, "#c").2, rect(&dom, "#d").2)
+    };
+    assert_eq!(
+        case("60px", "width:100px"),
+        (60.0, 60.0),
+        "a narrow table shrinks both"
+    );
+    assert_eq!(
+        case("200px", "width:100px"),
+        (200.0, 200.0),
+        "a wide table stretches both"
+    );
+    assert_eq!(
+        case("100px", "width:200px;padding:0 10px"),
+        (100.0, 80.0),
+        "the child fits inside the padding"
+    );
+    assert_eq!(
+        case("200px", "width:100px;max-width:80px"),
+        (200.0, 200.0),
+        "max-width does not shrink the child"
+    );
+
+    let dom = layout_page(
+        "<table style='width:100px'><tr><td id=a style='width:100px'>\
+         <div id=x style='height:10px'></div></td>\
+         <td id=b style='width:60px'><div id=y style='height:10px'></div></td></tr></table>",
+    );
+    let (a, b, x, y) = (
+        rect(&dom, "#a"),
+        rect(&dom, "#b"),
+        rect(&dom, "#x"),
+        rect(&dom, "#y"),
+    );
+    assert_eq!((x.2, y.2), (a.2, b.2), "each child fills its column");
+    assert!(
+        a.2 < 100.0 && b.2 < 60.0,
+        "the table shrinks both columns ({a:?} {b:?})"
+    );
+    assert_eq!(a.2 + b.2, 100.0, "the columns fill the table");
+}
+
 #[test]
 fn cell_min_and_max_widths_bound_a_cell_width() {
     let column = |style: &str, text: &str| {

@@ -417,7 +417,6 @@ struct CellPlan {
     padding: E4,
     border: E4,
     width: f32,
-    force_content: bool,
     frag: Option<FragmentId>,
 }
 impl CellPlan {
@@ -663,7 +662,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         }
         widths
     }
-    fn leaf_space(&self, id: BoxId, width: f32, p: E4, b: E4, force_content: bool) -> ConstraintSpace {
+    fn leaf_space(&self, id: BoxId, width: f32, p: E4, b: E4) -> ConstraintSpace {
         let inset = inline_edges(p, b, self.table_mode.is_vertical());
         let content = (width - inset).max(0.0);
         let mut child = self.space.clone();
@@ -673,7 +672,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         child.pct_block = None;
         child.fixed_block = None;
         child.definite_block = false;
-        child.used_inline = force_content.then_some(content);
+        child.used_inline = Some(content);
         child.used_block = None;
         child.border_override = Some(b);
         child.is_new_bfc = true;
@@ -698,8 +697,8 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         }
     }
     /// The height of a cell, the height of its content with its edges, and its first baseline.
-    fn probe_leaf(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, force_content: bool, has_table_height: bool) -> (f32, f32, Option<f32>) {
-        let mut child = self.leaf_space(id, width, p, b, force_content);
+    fn probe_leaf(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, has_table_height: bool) -> (f32, f32, Option<f32>) {
+        let mut child = self.leaf_space(id, width, p, b);
         child.abs_block_y = abs_y;
         child.empties_scrollers = has_table_height;
         let style = style_of(self.boxes, id).filter(|s| !s.writing_mode.is_vertical());
@@ -840,8 +839,8 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             child.used_inline = Some(content);
         }
     }
-    fn layout_leaf_at(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, force_content: bool) -> FragmentId {
-        let mut child = self.leaf_space(id, width, p, b, force_content);
+    fn layout_leaf_at(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32) -> FragmentId {
+        let mut child = self.leaf_space(id, width, p, b);
         child.abs_block_y = abs_y;
         self.ctx.layout_child(id, &child, &mut self.exclusions)
     }
@@ -873,7 +872,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             cursor += cap.margin[start];
             cap.y = cursor;
             let abs_y = self.space.abs_block_y + if vertical { 0.0 } else { cap.y };
-            let frag = self.layout_leaf_at(cap.id, cap.width, cap.padding, cap.border, abs_y, true);
+            let frag = self.layout_leaf_at(cap.id, cap.width, cap.padding, cap.border, abs_y);
             cap.frag = Some(frag);
             cap.height = self.ctx.fragments.get(frag).map_or(0.0, |f| if vertical { f.border_rect.width } else { f.border_rect.height });
             cursor += cap.height + cap.margin[end];
@@ -881,15 +880,12 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
     }
     fn plan_cells(&mut self, st: &Structure, col: Option<&Collapsed>, widths: &[f32], sx: f32) -> Vec<CellPlan> {
         let boxes = self.boxes;
-        let vertical = self.table_mode.is_vertical();
         let mut laid = Vec::with_capacity(st.cells.len());
         for (cell, style) in st.cells.iter().filter_map(|c| style_of(boxes, c.box_id).map(|s| (c, s))) {
             let width = spanned_size(widths, &st.collapsed_cols, cell.col, cell.col_span, sx);
             let b = cell_border(style, col, cell);
             let p = padding_edges(style, self.percent_basis);
-            let inline_style = if vertical { style.height } else { style.width };
-            let force_content = !matches!(inline_style, LengthPctAuto::Px(_));
-            laid.push(CellPlan { cell: *cell, natural: 0.0, content: 0.0, line: None, padding: p, border: b, width, force_content, frag: None });
+            laid.push(CellPlan { cell: *cell, natural: 0.0, content: 0.0, line: None, padding: p, border: b, width, frag: None });
         }
         laid
     }
@@ -1513,7 +1509,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let width = run.probe_cell_width(cell.box_id, &child);
                 (width, width, None)
             } else {
-                run.probe_leaf(cell.box_id, laid[idx].width, laid[idx].padding, laid[idx].border, abs_y, laid[idx].force_content, !style.height.is_auto() && explicit_border_h.is_some())
+                run.probe_leaf(cell.box_id, laid[idx].width, laid[idx].padding, laid[idx].border, abs_y, !style.height.is_auto() && explicit_border_h.is_some())
             };
             let natural = raw.max(0.0);
             laid[idx].natural = natural;
@@ -1738,7 +1734,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                     let content_h = (cr.height - p[0] - p[2] - b[0] - b[2]).max(0.0);
                     run.cell_space(cell.box_id, content_w, content_h, true, true)
                 } else {
-                    run.leaf_space(cell.box_id, w, laid[idx].padding, laid[idx].border, laid[idx].force_content)
+                    run.leaf_space(cell.box_id, w, laid[idx].padding, laid[idx].border)
                 };
                 child.border_override = Some(laid[idx].border);
                 child.abs_block_y = space.abs_block_y + cell_base_y[idx];
