@@ -1091,7 +1091,7 @@ function isShadowIncludingInclusiveAncestor(
   let hops = 0;
   while (cur && hops++ < MAX_COMPOSED_ANCESTOR_HOPS) {
     if (cur === anc) return true;
-    const p = cur.parentNode;
+    const p: BoundaryNode | null = cur.parentNode;
     if (!p && isHostedShadowRoot(cur)) {
       cur = cur.host;
       continue;
@@ -1113,7 +1113,7 @@ function isShadowIncludingDescendantOfChild(
   let cur: BoundaryNode | null = node;
   let hops = 0;
   while (cur && hops++ < MAX_COMPOSED_ANCESTOR_HOPS) {
-    const p = cur.parentNode;
+    const p: BoundaryNode | null = cur.parentNode;
     if (p) {
       if (p === parent) return true;
       cur = p;
@@ -1140,7 +1140,7 @@ function selComposedRootIsDocument(
   let hops = 0;
   while (cur && hops++ < MAX_SELECTION_ANCESTOR_HOPS) {
     if (cur === ownerDoc) return true;
-    const p = cur.parentNode;
+    const p: BoundaryNode | null = cur.parentNode;
     if (!p && isHostedShadowRoot(cur)) {
       cur = cur.host;
       continue;
