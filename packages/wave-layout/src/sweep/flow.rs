@@ -337,14 +337,18 @@ pub(super) struct Ending {
 }
 
 impl Frame {
-    /// `floats_end` is the end of the floats that this box has to contain, or zero.
-    pub(super) fn ending(&self, doc: &Document, floats_end: f32) -> Ending {
+    /// `floats_end` is the end of the floats that this box has to contain, or zero. `contain`
+    /// is the intrinsic block size of a size-contained box whose height is auto.
+    pub(super) fn ending(&self, doc: &Document, floats_end: f32, contain: Option<f32>) -> Ending {
         let used = &self.used;
         let has_edges = used.has_top_edge || used.has_bottom_edge;
         let least = used.height.unwrap_or(0.0).max(used.min_height);
         let is_empty = self.cursor <= 0.0 && !self.has(FRAME_SOLID);
-        let is_through =
-            !self.has(FRAME_BFC) && !has_edges && least.min(used.max_height) <= 0.0 && is_empty;
+        let is_through = !self.has(FRAME_BFC)
+            && !has_edges
+            && least.min(used.max_height) <= 0.0
+            && is_empty
+            && contain.is_none_or(|value| value <= 0.0);
         let collapses_end = !self.has(FRAME_BFC)
             && !used.has_bottom_edge
             && self.has(FRAME_AUTO_HEIGHT)
@@ -370,7 +374,8 @@ impl Frame {
         let fill = used
             .fill
             .map(|basis| (basis - top_margin - margin_bottom - used.edges_y).max(0.0));
-        let content = used.height.unwrap_or(content.max(floats_end));
+        let auto_content = contain.unwrap_or_else(|| content.max(floats_end));
+        let content = used.height.unwrap_or(auto_content);
         let content = content.max(fill.unwrap_or(0.0));
         let content = content.max(used.min_height).min(used.max_height).max(0.0);
         Ending {

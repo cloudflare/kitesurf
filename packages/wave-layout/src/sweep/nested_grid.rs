@@ -392,8 +392,13 @@ impl Adapter for Scratch {
                 break;
             }
         }
+        let content = if style.has_size_containment() && style.height.is_auto() {
+            style.contain_intrinsic_block(style.writing_mode)
+        } else {
+            block
+        };
         Some(ItemSize {
-            block: block + used.edges_y,
+            block: content + used.edges_y,
             first: self.kernel.first.map(|v| v + used.edge_top),
             last: self.kernel.last.map(|v| v + used.edge_top),
         })

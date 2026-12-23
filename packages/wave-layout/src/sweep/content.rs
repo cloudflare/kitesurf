@@ -1141,7 +1141,8 @@ impl Sweep<'_, '_> {
             child: None,
             auto_inline: is_flow_container && entry.style.width.is_auto(),
         };
-        self.place_island(index, record, old, top, shift);
+        let hides_baselines = entry.style.hides_baselines();
+        self.place_island(index, record, old, top, shift, hides_baselines);
     }
 
     pub(super) fn place_island(
@@ -1151,6 +1152,7 @@ impl Sweep<'_, '_> {
         old: Island,
         top: Top,
         shift: f32,
+        hides_baselines: bool,
     ) {
         let edge_top = self.state.frames[index].used.edge_top;
         let ending = Ending {
@@ -1170,13 +1172,8 @@ impl Sweep<'_, '_> {
         if let Some(record) = self.records.blocks.get_mut(record) {
             record.y = y;
         }
-        let hidden = top
-            .node
-            .and_then(|node| self.doc.element(node))
-            .and_then(|el| self.styles.of(el))
-            .is_some_and(|style| self.styles.get(style).style.hides_baselines());
         let frame = &mut self.state.frames[index];
-        if !hidden {
+        if !hides_baselines {
             frame.note_baselines(y + old.first_baseline, y + old.last_baseline);
         }
         frame.note_reach(y, y + old.rect.height);

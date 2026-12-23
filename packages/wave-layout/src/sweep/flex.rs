@@ -58,7 +58,6 @@ pub(super) enum Refusal {
     Percentage,
     Ratio,
     Missing,
-    Containment,
 }
 
 pub(super) struct Container<'a> {
@@ -518,9 +517,6 @@ impl Container<'_> {
         if style.aspect_ratio.is_some() && self.block.is_none() {
             return Err(Refusal::Ratio);
         }
-        if style.has_size_containment() {
-            return Err(Refusal::Containment);
-        }
         if self.block.is_none()
             && self.resolved_limits.is_none()
             && [style.height, style.min_height, style.max_height]
@@ -639,8 +635,13 @@ impl Container<'_> {
             style.writing_mode,
             style.direction,
         );
+        let border_block = if style.has_size_containment() && style.height.is_auto() {
+            style.contain_intrinsic_block(style.writing_mode) + self.edges
+        } else {
+            block + self.edges
+        };
         let mut result = ItemSize {
-            block: block + self.edges,
+            block: border_block,
             ..ItemSize::default()
         };
         let mut fallback = None;

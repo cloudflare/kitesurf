@@ -302,6 +302,7 @@ impl Sweep<'_, '_> {
         };
         let (size, first, last, hash) = (parts.size, parts.first, parts.last, parts.hash);
         let entry = self.styles.get(style);
+        let hides_baselines = entry.style.hides_baselines();
         let is_flow = matches!(
             entry.style.display,
             DisplayMode::Block | DisplayMode::ListItem
@@ -367,10 +368,12 @@ impl Sweep<'_, '_> {
             record.y = y;
         }
         let frame = &mut self.state.frames[index];
-        frame.note_baselines(
-            y + first.unwrap_or(NO_BASELINE),
-            y + last.unwrap_or(NO_BASELINE),
-        );
+        if !hides_baselines {
+            frame.note_baselines(
+                y + first.unwrap_or(NO_BASELINE),
+                y + last.unwrap_or(NO_BASELINE),
+            );
+        }
         frame.note_reach(y, y + size.height);
         self.advance(index, placed, ending);
         true
@@ -879,8 +882,8 @@ impl<'a> Sweep<'a, '_> {
         let reason =
             match result.and_then(|id| self.records.blocks.get(id).ok_or("missing".to_string())) {
                 Ok(root) => {
-                    let hidden = child.style.hides_baselines();
-                    let baseline = |v: f32| (!v.is_nan() && !hidden).then_some(v);
+                    let hides = child.style.hides_baselines();
+                    let baseline = |v: f32| (!hides && !v.is_nan()).then_some(v);
                     return Answer {
                         inline: root.width,
                         size: ItemSize {

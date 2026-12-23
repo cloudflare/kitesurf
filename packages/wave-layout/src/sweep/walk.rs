@@ -1076,7 +1076,12 @@ impl<'a, 'r> Sweep<'a, 'r> {
             .and_then(|floats| floats.as_ref())
             .filter(|floats| context == index && !floats.has_old())
             .map_or(0.0, |floats| floats.end());
-        let ending = self.state.frames[index].ending(self.doc, floats_end);
+        let style = &self.styles.get(self.state.frames[index].style).style;
+        let contain = style
+            .has_size_containment()
+            .then(|| style.contain_intrinsic_block(style.writing_mode));
+        let hides_baselines = style.hides_baselines();
+        let ending = self.state.frames[index].ending(self.doc, floats_end, contain);
         if index > 0 && ending.through.is_none() {
             self.settle(index, None);
         }
@@ -1103,8 +1108,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             };
             let parent = &mut self.state.frames[parent];
             let top = (parent.used.edge_top + placed) + shift;
-            let hidden = self.styles.get(frame.style).style.hides_baselines();
-            if !hidden {
+            if !hides_baselines {
                 parent.note_baselines(top + frame.first_baseline, top + frame.last_baseline);
             }
             parent.note_reach(top + frame.reach.0, top + ending.height.max(frame.reach.1));

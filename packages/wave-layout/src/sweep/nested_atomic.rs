@@ -252,10 +252,15 @@ impl Sweep<'_, '_> {
                 - style.padding[2].resolve_or_zero(Some(inline)).max(0.0)
                 - style.border[2].max(0.0)
         });
+        let (first, last) = if style.hides_baselines() {
+            (f32::NAN, f32::NAN)
+        } else {
+            (root.first_baseline, root.last_baseline)
+        };
         let baseline = container_baseline(
             root.height,
-            root.first_baseline,
-            root.last_baseline,
+            first,
+            last,
             style.display,
             &style,
             margins.bottom,

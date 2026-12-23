@@ -203,7 +203,8 @@ impl Sweep<'_, '_> {
             child: None,
             auto_inline: false,
         };
-        self.place_island(index, record, old, top, used.shift.1);
+        let hides_baselines = style.hides_baselines();
+        self.place_island(index, record, old, top, used.shift.1, hides_baselines);
         Some(())
     }
 

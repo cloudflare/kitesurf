@@ -370,9 +370,6 @@ fn style_key(style: &BoxStyle) -> Option<&'static str> {
     if style.writing_mode.is_vertical() {
         return Some("vertical");
     }
-    if style.has_size_containment() || style.has_inline_size_containment() {
-        return Some("contain");
-    }
     if style.skips_contents() {
         return Some("skips");
     }
@@ -459,9 +456,6 @@ pub(super) fn nested_key(style: &BoxStyle) -> Option<&'static str> {
     }
     if style.writing_mode.is_vertical() {
         return Some("vertical");
-    }
-    if style.has_size_containment() {
-        return Some("contain");
     }
     if style.skips_contents() {
         return Some("skips");
