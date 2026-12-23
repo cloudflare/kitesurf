@@ -398,13 +398,17 @@ impl Sweep<'_, '_> {
         } else {
             frame.used.pct_height
         };
+        let provisional = frame.bfc_top + frame.cursor + frame.pending.sum();
         let first_node = run.first.unwrap_or(container);
+        let clear_of_floats = self.floats_of(index).is_none_or(|floats| {
+            !floats.has_old() && (floats.is_empty() || floats.end() <= provisional)
+        });
         let clean = atomics.is_empty()
             && run.atomics.is_empty()
             && run.positioned.is_empty()
             && !run.has_float
             && run.pieces.is_empty()
-            && !self.has_floats();
+            && clear_of_floats;
         let ask = Ask {
             first: first_node,
             block: container,
