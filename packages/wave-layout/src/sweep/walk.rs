@@ -6,7 +6,7 @@
 //! first line or edge, and its height when its last child is done.
 
 #[path = "nested.rs"]
-mod nested;
+pub(super) mod nested;
 
 use style::selector_parser::PseudoElement;
 use wave_dom::{Document, NodeId};

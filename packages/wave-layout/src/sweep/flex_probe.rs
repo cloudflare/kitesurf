@@ -8,177 +8,17 @@ use std::collections::BTreeMap;
 use wave_dom::Document;
 use wave_text::TextContext;
 
-use super::flex::{Container, Intrinsic, ItemInfo, ItemSize, ItemSizes, Refusal, Scratch};
+use super::flex::{Container, Refusal, Scratch};
+use super::walk::nested::{children, config, Answers, Child};
 use super::island::OldLayout;
-use crate::box_tree::{BoxKind, BoxNode, BoxTree};
+use crate::box_tree::{BoxKind, BoxNode};
 use crate::context::{ConstraintSpace, OofStaticPosition};
-use crate::fc::flex::helpers::{
-    child_space, effective_align, is_oof, is_table, item_child_space, measure_space_cfg,
-    notices_height, oof_static_position, set_item_block_basis,
-};
-use crate::fc::flex::Cfg;
-use crate::fc::replaced_oof::fills_available;
+use crate::fc::flex::helpers::{effective_align, is_oof, oof_static_position};
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentTree, LayoutCache};
 use crate::geometry::{Direction, PhysicalRect, PhysicalSize, WritingMode};
 use crate::style_extract::{AlignValue, BoxStyle, FlexDirection, FlexWrap};
-use crate::{BoxId, FragmentId, LayoutEngine};
-
-#[derive(Clone, Copy)]
-pub(super) struct Child<'a> {
-    pub id: BoxId,
-    pub node: &'a BoxNode,
-    pub style: &'a BoxStyle,
-    pub order: usize,
-}
-
-impl Child<'_> {
-    pub(super) fn info(&self, boxes: &BoxTree) -> ItemInfo {
-        let meta = boxes.meta_of(self.node);
-        let replaced = self.node.kind == BoxKind::Replaced;
-        ItemInfo {
-            ratio: meta.aspect_ratio,
-            fills_available: replaced && fills_available(self.style, meta),
-            table: is_table(self.node.kind),
-            replaced,
-        }
-    }
-}
-
-pub(super) struct Answers<'a, 'b> {
-    pub ctx: &'a mut LayoutCtx<'b>,
-    pub children: &'a [Child<'a>],
-    pub cfg: Cfg<'a>,
-    pub intrinsic: usize,
-    pub at: usize,
-}
-
-impl ItemSizes for Answers<'_, '_> {
-    fn style(&self, item: usize) -> &BoxStyle {
-        self.children[item].style
-    }
-
-    fn info(&self, item: usize) -> ItemInfo {
-        self.children[item].info(self.ctx.boxes)
-    }
-
-    fn intrinsic(&mut self, item: usize, stretch: Option<f32>, kind: Intrinsic) -> (f32, f32) {
-        self.intrinsic += 1;
-        let child = &self.children[item];
-        let mut space = measure_space_cfg(&self.cfg);
-        if is_oof(child.style) {
-            let sizes = self.ctx.measure_intrinsic(child.id, &space);
-            return (sizes.min_content, sizes.max_content);
-        }
-        if is_table(child.node.kind) && kind != Intrinsic::TableFloor {
-            space.pct_inline = None;
-            space.fixed_inline = None;
-        }
-        if let Some(height) = stretch {
-            space.pct_block = stretch;
-            space.fixed_block = stretch;
-            space.available.block = height;
-        }
-        if self.cfg.is_row && kind != Intrinsic::TableFloor {
-            set_item_block_basis(
-                &mut space,
-                child.node.kind,
-                child.style,
-                self.cfg.content_block,
-                stretch,
-            );
-            space.ignore_preferred_inline = kind == Intrinsic::Content;
-            if space.ignore_preferred_inline
-                && child.node.kind == BoxKind::Replaced
-                && child.style.width.has_percentage()
-                && self.ctx.boxes.meta_of(child.node).is_form_control
-            {
-                space.pct_inline = None;
-                space.fixed_inline = None;
-            }
-        }
-        let sizes = if !self.cfg.is_row && kind == Intrinsic::Preferred {
-            self.ctx
-                .measure_for_width(child.id, &space, child.style.width)
-        } else {
-            self.ctx.measure_intrinsic(child.id, &space)
-        };
-        (sizes.min_content, sizes.max_content)
-    }
-
-    fn at(&mut self, item: usize, inline: f32, block: Option<f32>) -> ItemSize {
-        self.at += 1;
-        let child = &self.children[item];
-        let space = self.item_space(item, inline, block);
-        let m = self.ctx.probe(child.id, &space);
-        let mode = self.cfg.style.writing_mode;
-        ItemSize {
-            block: m.block_size(mode),
-            first: m.block_baseline(mode, false),
-            last: m.block_baseline(mode, true),
-        }
-    }
-
-    fn notices_height(&mut self, item: usize, given: bool) -> bool {
-        notices_height(self.ctx, &self.cfg, self.children[item].id, given)
-    }
-}
-
-impl Answers<'_, '_> {
-    pub(super) fn item_space(
-        &self,
-        item: usize,
-        inline: f32,
-        block: Option<f32>,
-    ) -> ConstraintSpace {
-        let child = &self.children[item];
-        let mut space = item_child_space(
-            self.ctx,
-            &self.cfg,
-            child.id,
-            inline,
-            block.unwrap_or(0.0),
-            block.is_some(),
-        );
-        if is_oof(child.style) {
-            space = child_space(&self.cfg, inline, 0.0, false);
-        } else if self.cfg.is_row {
-            if block.is_none()
-                && (is_table(child.node.kind)
-                    || matches!(child.node.kind, BoxKind::Grid | BoxKind::Flex))
-                && [
-                    child.style.height,
-                    child.style.min_height,
-                    child.style.max_height,
-                ]
-                .iter()
-                .any(|v| v.has_percentage())
-            {
-                space.pct_block = self.cfg.content_block;
-            }
-            space.definite_block = block.is_some() && child.style.height.is_auto();
-        } else if block.is_none() {
-            if !child.style.height.is_auto()
-                || child.style.aspect_ratio.is_some()
-                || is_table(child.node.kind)
-            {
-                space.content_sized = Some(child.id);
-            }
-        } else {
-            let has_basis = child
-                .style
-                .flex_basis
-                .resolve(self.cfg.content_block)
-                .is_some()
-                || child.style.height.resolve(self.cfg.content_block).is_some();
-            let grown = self.cfg.content_block.is_none()
-                && (!has_basis || child.style.flex_basis.has_percentage());
-            space.grown_box = grown.then_some(child.id);
-            space.definite_block = !grown;
-        }
-        space
-    }
-}
+use crate::{FragmentId, LayoutEngine};
 
 #[derive(Default)]
 struct Report {
@@ -262,55 +102,6 @@ fn receives_height(old: OldLayout<'_>, node: &BoxNode, style: &BoxStyle) -> bool
         && !style.margin[2].is_auto()
 }
 
-pub(super) fn children<'a>(
-    boxes: &'a BoxTree,
-    parent: BoxId,
-    out: &mut Vec<Child<'a>>,
-) -> Result<usize, Refusal> {
-    out.clear();
-    for (order, id) in boxes.children(parent).enumerate() {
-        let node = boxes.get(id).ok_or(Refusal::Missing)?;
-        out.push(Child {
-            id,
-            node,
-            style: boxes.style_by_id(node.style_id),
-            order,
-        });
-    }
-    out.sort_by_key(|c| {
-        if is_oof(c.style) {
-            (true, 0)
-        } else {
-            (false, c.style.order)
-        }
-    });
-    Ok(out.partition_point(|c| !is_oof(c.style)))
-}
-
-pub(super) fn config<'a>(container: &Container<'a>, space: &'a ConstraintSpace) -> Cfg<'a> {
-    let style = container.style;
-    let is_row = matches!(
-        style.flex_direction,
-        FlexDirection::Row | FlexDirection::RowReverse
-    );
-    Cfg {
-        style,
-        space,
-        is_row,
-        main_reverse: container.main_reverse,
-        cross_reverse: container.cross_reverse,
-        content_inline: container.inline,
-        content_block: container.block,
-        content_origin_block: container.origin.1,
-        main_gap: if is_row {
-            style.column_gap.resolve(container.inline)
-        } else {
-            style.row_gap.resolve(container.block.unwrap_or(0.0))
-        },
-        is_grown: false,
-    }
-}
-
 #[derive(Default)]
 struct Probe<'a> {
     children: Vec<Child<'a>>,
@@ -329,7 +120,8 @@ impl<'a> Probe<'a> {
         let fragment = old.fragments.get(id).ok_or(Refusal::Missing)?;
         let node = old.boxes.get(fragment.box_id).ok_or(Refusal::Missing)?;
         let style = old.boxes.style_by_id(node.style_id);
-        let in_flow = children(old.boxes, fragment.box_id, &mut self.children)?;
+        let in_flow =
+            children(old.boxes, fragment.box_id, &mut self.children).ok_or(Refusal::Missing)?;
         let rect = old.exact_rect(id).ok_or(Refusal::Missing)?;
         let p = fragment.padding(old.fragments);
         let b = fragment.border(old.fragments);

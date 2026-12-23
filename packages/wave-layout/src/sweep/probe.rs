@@ -48,6 +48,7 @@ impl SweepProbe {
         let mut islands = Islands::record(old);
         let (mut records, mut state) = (Records::default(), State::default());
         let (mut styles, mut finder) = (Styles::new(doc), LineFinder::new(text));
+        records.stats.enable();
         Sweep::new(
             doc,
             &mut styles,

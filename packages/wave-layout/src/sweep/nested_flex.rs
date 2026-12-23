@@ -1,0 +1,286 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use super::{Adapter, Child, Items, PositionedRecord, NO_RECORD};
+use crate::box_tree::{BoxKind, BoxTree};
+use crate::context::ConstraintSpace;
+use crate::fc::flex::helpers::{
+    child_space, is_oof, is_table, item_child_space, measure_space_cfg, notices_height,
+    set_item_block_basis,
+};
+use crate::fc::flex::Cfg;
+use crate::fc::replaced_oof::fills_available;
+use crate::fc::LayoutCtx;
+use crate::geometry::{Direction, PhysicalSize};
+use crate::style_extract::{BoxStyle, FlexDirection, FlexWrap};
+use crate::sweep::flex::{Container, Intrinsic, ItemInfo, ItemSize, ItemSizes, Scratch};
+
+impl Child<'_> {
+    fn info(&self, boxes: &BoxTree) -> ItemInfo {
+        let meta = boxes.meta_of(self.node);
+        let replaced = self.node.kind == BoxKind::Replaced;
+        ItemInfo {
+            ratio: meta.aspect_ratio,
+            fills_available: replaced && fills_available(self.style, meta),
+            table: is_table(self.node.kind),
+            replaced,
+        }
+    }
+}
+
+pub(in crate::sweep) struct Answers<'a, 'b> {
+    pub ctx: &'a mut LayoutCtx<'b>,
+    pub children: &'a [Child<'a>],
+    pub cfg: Cfg<'a>,
+    pub intrinsic: usize,
+    pub at: usize,
+}
+
+impl ItemSizes for Answers<'_, '_> {
+    fn style(&self, item: usize) -> &BoxStyle {
+        self.children[item].style
+    }
+
+    fn info(&self, item: usize) -> ItemInfo {
+        self.children[item].info(self.ctx.boxes)
+    }
+
+    fn intrinsic(&mut self, item: usize, stretch: Option<f32>, kind: Intrinsic) -> (f32, f32) {
+        self.intrinsic += 1;
+        let child = &self.children[item];
+        let mut space = measure_space_cfg(&self.cfg);
+        if is_oof(child.style) {
+            let sizes = self.ctx.measure_intrinsic(child.id, &space);
+            return (sizes.min_content, sizes.max_content);
+        }
+        if is_table(child.node.kind) && kind != Intrinsic::TableFloor {
+            space.pct_inline = None;
+            space.fixed_inline = None;
+        }
+        if let Some(height) = stretch {
+            space.pct_block = stretch;
+            space.fixed_block = stretch;
+            space.available.block = height;
+        }
+        if self.cfg.is_row && kind != Intrinsic::TableFloor {
+            set_item_block_basis(
+                &mut space,
+                child.node.kind,
+                child.style,
+                self.cfg.content_block,
+                stretch,
+            );
+            space.ignore_preferred_inline = kind == Intrinsic::Content;
+            if space.ignore_preferred_inline
+                && child.node.kind == BoxKind::Replaced
+                && child.style.width.has_percentage()
+                && self.ctx.boxes.meta_of(child.node).is_form_control
+            {
+                space.pct_inline = None;
+                space.fixed_inline = None;
+            }
+        }
+        let sizes = if !self.cfg.is_row && kind == Intrinsic::Preferred {
+            self.ctx
+                .measure_for_width(child.id, &space, child.style.width)
+        } else {
+            self.ctx.measure_intrinsic(child.id, &space)
+        };
+        (sizes.min_content, sizes.max_content)
+    }
+
+    fn at(&mut self, item: usize, inline: f32, block: Option<f32>) -> ItemSize {
+        self.at += 1;
+        let space = self.item_space(item, inline, block);
+        super::probe(self.ctx, self.children[item], &space).size
+    }
+
+    fn notices_height(&mut self, item: usize, given: bool) -> bool {
+        notices_height(self.ctx, &self.cfg, self.children[item].id, given)
+    }
+}
+
+impl Answers<'_, '_> {
+    fn item_space(&self, item: usize, inline: f32, block: Option<f32>) -> ConstraintSpace {
+        let child = &self.children[item];
+        let mut space = item_child_space(
+            self.ctx,
+            &self.cfg,
+            child.id,
+            inline,
+            block.unwrap_or(0.0),
+            block.is_some(),
+        );
+        if is_oof(child.style) {
+            space = child_space(&self.cfg, inline, 0.0, false);
+        } else if self.cfg.is_row {
+            if block.is_none()
+                && (is_table(child.node.kind)
+                    || matches!(child.node.kind, BoxKind::Grid | BoxKind::Flex))
+                && [
+                    child.style.height,
+                    child.style.min_height,
+                    child.style.max_height,
+                ]
+                .iter()
+                .any(|v| v.has_percentage())
+            {
+                space.pct_block = self.cfg.content_block;
+            }
+            space.definite_block = block.is_some() && child.style.height.is_auto();
+        } else if block.is_none() {
+            if !child.style.height.is_auto()
+                || child.style.aspect_ratio.is_some()
+                || is_table(child.node.kind)
+            {
+                space.content_sized = Some(child.id);
+            }
+        } else {
+            let has_basis = child
+                .style
+                .flex_basis
+                .resolve(self.cfg.content_block)
+                .is_some()
+                || child.style.height.resolve(self.cfg.content_block).is_some();
+            let grown = self.cfg.content_block.is_none()
+                && (!has_basis || child.style.flex_basis.has_percentage());
+            space.grown_box = grown.then_some(child.id);
+            space.definite_block = !grown;
+        }
+        space
+    }
+}
+
+pub(in crate::sweep) fn config<'a>(
+    container: &Container<'a>,
+    space: &'a ConstraintSpace,
+) -> Cfg<'a> {
+    let style = container.style;
+    let is_row = matches!(
+        style.flex_direction,
+        FlexDirection::Row | FlexDirection::RowReverse
+    );
+    Cfg {
+        style,
+        space,
+        is_row,
+        main_reverse: container.main_reverse,
+        cross_reverse: container.cross_reverse,
+        content_inline: container.inline,
+        content_block: container.block,
+        content_origin_block: container.origin.1,
+        main_gap: if is_row {
+            style.column_gap.resolve(container.inline)
+        } else {
+            style.row_gap.resolve(container.block.unwrap_or(0.0))
+        },
+        is_grown: false,
+    }
+}
+
+struct Flex<'s, 'i, 'a, 'r> {
+    items: &'s mut Items<'i, 'a, 'r>,
+    container: &'s Container<'a>,
+}
+
+impl Flex<'_, '_, '_, '_> {
+    fn ask<T>(&mut self, f: impl FnOnce(&mut Answers<'_, '_>) -> T) -> T {
+        let mut ctx = self.items.sweep.context();
+        f(&mut Answers {
+            ctx: &mut ctx,
+            children: self.items.children,
+            cfg: config(self.container, self.items.space),
+            intrinsic: 0,
+            at: 0,
+        })
+    }
+}
+
+impl ItemSizes for Flex<'_, '_, '_, '_> {
+    fn style(&self, item: usize) -> &BoxStyle {
+        self.items.children[item].style
+    }
+
+    fn info(&self, item: usize) -> ItemInfo {
+        self.items.children[item].info(self.items.sweep.islands.layout.boxes)
+    }
+
+    fn intrinsic(&mut self, item: usize, stretch: Option<f32>, kind: Intrinsic) -> (f32, f32) {
+        self.items.sweep.records.stats.intrinsic += 1;
+        self.ask(|a| a.intrinsic(item, stretch, kind))
+    }
+
+    fn notices_height(&mut self, item: usize, given: bool) -> bool {
+        self.ask(|a| a.notices_height(item, given))
+    }
+
+    fn at(&mut self, item: usize, inline: f32, block: Option<f32>) -> ItemSize {
+        self.items.sweep.records.stats.at += 1;
+        if is_oof(self.style(item)) {
+            self.items.sweep.records.stats.live += 1;
+            return self.ask(|a| a.at(item, inline, block));
+        }
+        let space = self.ask(|a| a.item_space(item, inline, block));
+        self.items.answer(item, inline, block, &space, false).size
+    }
+}
+
+impl Adapter for Scratch {
+    fn layout(&mut self, items: &mut Items<'_, '_, '_>) -> Option<ItemSize> {
+        let style = items.style;
+        let used = items.used;
+        let origin = if style.direction == Direction::Ltr {
+            used.edge_left
+        } else {
+            style.border[1] + style.padding[1].resolve(items.space.pct_inline.unwrap_or(0.0))
+        };
+        let container = Container {
+            style,
+            inline: used.width,
+            block: used.height,
+            resolved_limits: Some((used.min_height, used.max_height)),
+            origin: (origin, used.edge_top),
+            edges: used.edges_y,
+            physical: PhysicalSize {
+                width: used.width + used.edges_x,
+                height: used.height.unwrap_or(0.0) + used.edges_y,
+            },
+            main_reverse: matches!(
+                style.flex_direction,
+                FlexDirection::RowReverse | FlexDirection::ColumnReverse
+            ),
+            cross_reverse: style.flex_wrap == FlexWrap::WrapReverse,
+        };
+        let count = items.children.len();
+        let mut flex = Flex {
+            items,
+            container: &container,
+        };
+        let size = container.layout(count, &mut flex, self).ok()?;
+        for (i, &rect) in self.rects.iter().enumerate() {
+            let (inline, block) = self.constraint(&container, i);
+            let space = flex.ask(|a| a.item_space(i, inline, block));
+            if !flex.items.place(i, inline, block, &space, rect)? {
+                break;
+            }
+        }
+        Some(size)
+    }
+
+    fn positioned(&self, items: &mut Items<'_, '_, '_>) {
+        let children = &items.children[items.live.len()..];
+        for (child, &position) in children.iter().zip(&self.positioned) {
+            if let Some(node) = child.node.node_id {
+                items.sweep.records.positioned.push(PositionedRecord {
+                    node,
+                    block: items.parent,
+                    paragraph: NO_RECORD,
+                    line: 0,
+                    offset: 0.0,
+                    position: Some(position),
+                });
+            }
+        }
+    }
+}
