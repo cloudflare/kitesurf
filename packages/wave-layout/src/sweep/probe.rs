@@ -258,6 +258,10 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
     }
     hidden.sort_unstable_by(|a, b| b.cmp(a));
     hidden.truncate(MAX_LISTED);
+    let hidden: Vec<_> = hidden
+        .iter()
+        .map(|(blocks, name)| format!("{blocks} {name}"))
+        .collect();
     let _ = write!(report, ",\"hidden\":{hidden:?}");
     let total = records.blocks.len();
     let dead = total as usize - records.blocks.live().count();
