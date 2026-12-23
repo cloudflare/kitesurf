@@ -16,12 +16,12 @@ use super::flow::{
     FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
 };
 use super::island::{Island, Reason};
-use super::lines::AtomicRange;
+use super::lines::{AtomicRange, ExclusionRange};
 use super::record::{BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_ISLAND};
 use super::replaced;
 use super::styles::{block_key, inline_key, is_special, Role, Styles, STYLE_CLEARS};
 use super::walk::{Sweep, Top};
-use crate::context::ConstraintSpace;
+use crate::context::{overlaps_band, ConstraintSpace};
 use crate::fc::block::{bound_content, logical_inline_extent, resolve_edges};
 use crate::fc::inline::{
     computed_unicode_bidi, AtomicLayout, AtomicPos, AtomicSpec, LineOof, Piece, Pieces,
@@ -411,6 +411,7 @@ impl Sweep<'_, '_> {
                 .get_or_insert_with(|| self.finder.text_style(&entry.style));
             (text, entry.role)
         };
+        let mut seen = None;
         let lines = if run.pieces.is_empty() || !run.positioned.is_empty() {
             let placed = placed_early.unwrap_or(0.0);
             let frame = &self.state.frames[index];
@@ -431,6 +432,7 @@ impl Sweep<'_, '_> {
                 else {
                     return false;
                 };
+                seen = Some((context, inline_origin, block_origin));
                 self.finder.find(
                     self.doc,
                     &entry.style,
@@ -541,6 +543,33 @@ impl Sweep<'_, '_> {
                 len: atomics.len() as u32,
                 block_basis,
             });
+        }
+        if let Some((context, inline_origin, block_origin)) = seen {
+            let block_end = block_origin + lines.height;
+            let exclusions = self
+                .state
+                .floats
+                .get(context)
+                .and_then(|floats| floats.as_ref())
+                .map_or(&[][..], |floats| floats.exclusions());
+            let start = self.records.exclusions.len() as u32;
+            for exclusion in exclusions {
+                if !overlaps_band(exclusion, block_origin, block_end) {
+                    continue;
+                }
+                let mut moved = *exclusion;
+                moved.rect.origin.inline -= inline_origin;
+                moved.rect.origin.block -= block_origin;
+                self.records.exclusions.push(moved);
+            }
+            let len = self.records.exclusions.len() as u32 - start;
+            if len > 0 {
+                self.records.exclusion_ranges.push(ExclusionRange {
+                    paragraph,
+                    start,
+                    len,
+                });
+            }
         }
         self.position_run(run, paragraph, &oofs);
         true

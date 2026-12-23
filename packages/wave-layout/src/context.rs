@@ -379,7 +379,7 @@ impl ExclusionSpace {
     }
 }
 
-fn overlaps_band(exclusion: &FloatExclusion, band_start: f32, band_end: f32) -> bool {
+pub(crate) fn overlaps_band(exclusion: &FloatExclusion, band_start: f32, band_end: f32) -> bool {
     let rect = exclusion.rect;
     rect.size.inline > 0.0
         && rect.size.block > 0.0

@@ -65,6 +65,11 @@ impl Floats {
         &mut self.space
     }
 
+    /// The exclusions of this context, as they are stored.
+    pub fn exclusions(&self) -> &[FloatExclusion] {
+        self.space.floats_from(0)
+    }
+
     /// The band of the block whose children are about to be laid out.
     pub fn set_band(&mut self, band: Band) {
         self.band = band;

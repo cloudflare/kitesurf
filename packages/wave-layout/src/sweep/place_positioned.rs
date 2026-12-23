@@ -34,6 +34,8 @@ struct Mark {
     paragraph: u32,
     atomics: usize,
     atomic_ranges: usize,
+    exclusions: usize,
+    exclusion_ranges: usize,
     positioned: usize,
 }
 
@@ -43,6 +45,8 @@ fn mark(records: &Records) -> Mark {
         paragraph: records.paragraphs.len(),
         atomics: records.atomics.len(),
         atomic_ranges: records.atomic_ranges.len(),
+        exclusions: records.exclusions.len(),
+        exclusion_ranges: records.exclusion_ranges.len(),
         positioned: records.positioned.len(),
     }
 }
@@ -52,6 +56,8 @@ fn rollback(records: &mut Records, mark: Mark) {
     records.paragraphs.truncate(mark.paragraph);
     records.atomics.truncate(mark.atomics);
     records.atomic_ranges.truncate(mark.atomic_ranges);
+    records.exclusions.truncate(mark.exclusions);
+    records.exclusion_ranges.truncate(mark.exclusion_ranges);
     records.positioned.truncate(mark.positioned);
 }
 

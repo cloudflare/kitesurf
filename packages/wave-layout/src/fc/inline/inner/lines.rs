@@ -40,6 +40,7 @@ pub(crate) fn shape(
     text_style: StyleId,
     nodes: &[NodeId],
     border_inline: f32,
+    exclusions: &mut ExclusionSpace,
     specs: &[AtomicSpec],
     block_basis: Option<f32>,
 ) -> Option<ShapedLines> {
@@ -96,7 +97,6 @@ pub(crate) fn shape(
         return None;
     }
     let quirk = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
-    let mut exclusions = ExclusionSpace::new();
     make_plans(
         PlanInput {
             items: &s.items,
@@ -121,7 +121,7 @@ pub(crate) fn shape(
         },
         &mut s.alignment,
         &mut s.floats,
-        &mut exclusions,
+        exclusions,
         &mut s.plans,
     );
     clamp(&mut s.plans, style.line_clamp);

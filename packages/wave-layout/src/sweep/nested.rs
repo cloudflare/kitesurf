@@ -25,8 +25,9 @@ use self::live::probe;
 pub(in crate::sweep) use self::live::{children, Child};
 pub(in crate::sweep) use self::stats::Stats;
 use super::{PositionedRecord, Records, Sweep, Top, NO_BASELINE, NO_RECORD};
-use crate::sweep::lines::AtomicRange;
+use crate::sweep::lines::{copy_ranges, AtomicRange, ExclusionRange};
 use crate::fc::inline::AtomicSpec;
+use crate::context::FloatExclusion;
 use crate::sweep::replaced;
 use crate::box_tree::BoxKind;
 use crate::context::ConstraintSpace;
@@ -54,6 +55,8 @@ pub(in crate::sweep) struct Mark {
     paragraph: u32,
     atomics: usize,
     atomic_ranges: usize,
+    exclusions: usize,
+    exclusion_ranges: usize,
     positioned: usize,
 }
 
@@ -64,6 +67,8 @@ impl Records {
             paragraph: self.paragraphs.len(),
             atomics: self.atomics.len(),
             atomic_ranges: self.atomic_ranges.len(),
+            exclusions: self.exclusions.len(),
+            exclusion_ranges: self.exclusion_ranges.len(),
             positioned: self.positioned.len(),
         }
     }
@@ -73,6 +78,8 @@ impl Records {
         self.paragraphs.truncate(mark.paragraph);
         self.atomics.truncate(mark.atomics);
         self.atomic_ranges.truncate(mark.atomic_ranges);
+        self.exclusions.truncate(mark.exclusions);
+        self.exclusion_ranges.truncate(mark.exclusion_ranges);
         self.positioned.truncate(mark.positioned);
         self.margins.retain(|&id, _| id < mark.block);
         self.captions.retain(|&id, _| id < mark.block);
@@ -429,6 +436,8 @@ struct Sorted {
     paragraphs: Vec<ParagraphRecord>,
     atomics: Vec<AtomicSpec>,
     atomic_ranges: Vec<AtomicRange>,
+    exclusions: Vec<FloatExclusion>,
+    exclusion_ranges: Vec<ExclusionRange>,
     positioned: Vec<PositionedRecord>,
     margins: rustc_hash::FxHashMap<u32, PhysicalEdges>,
     captions: rustc_hash::FxHashMap<u32, f32>,
@@ -450,6 +459,8 @@ impl Records {
         item: &Nested,
         base: u32,
         paragraph_base: u32,
+        atomic_base: u32,
+        exclusion_base: u32,
         sorted: &mut Sorted,
     ) -> Option<()> {
         let shift = |id| base + (id - item.start.block);
@@ -475,25 +486,24 @@ impl Records {
             text.block = shift(text.block);
             sorted.paragraphs.push(text);
             let paragraph = paragraph_base + (index - item.start.paragraph);
-            let at = self
-                .atomic_ranges
-                .partition_point(|range| range.paragraph < index);
-            for range in self.atomic_ranges.get(at..).unwrap_or_default() {
-                if range.paragraph != index {
-                    break;
-                }
-                let start = range.start as usize;
-                let end = start.saturating_add(range.len as usize);
-                let specs = self.atomics.get(start..end)?;
-                let new_start = sorted.atomics.len() as u32;
-                sorted.atomics.extend_from_slice(specs);
-                sorted.atomic_ranges.push(AtomicRange {
-                    paragraph,
-                    start: new_start,
-                    len: range.len,
-                    block_basis: range.block_basis,
-                });
-            }
+            copy_ranges(
+                &self.atomic_ranges,
+                &self.atomics,
+                &mut sorted.atomics,
+                &mut sorted.atomic_ranges,
+                index,
+                paragraph,
+                atomic_base,
+            )?;
+            copy_ranges(
+                &self.exclusion_ranges,
+                &self.exclusions,
+                &mut sorted.exclusions,
+                &mut sorted.exclusion_ranges,
+                index,
+                paragraph,
+                exclusion_base,
+            )?;
         }
         let range = item.start.positioned..item.end.positioned;
         for &pos in self.positioned.get(range)? {
@@ -530,6 +540,8 @@ impl Records {
         sorted.paragraphs.clear();
         sorted.atomics.clear();
         sorted.atomic_ranges.clear();
+        sorted.exclusions.clear();
+        sorted.exclusion_ranges.clear();
         sorted.positioned.clear();
         sorted.margins.clear();
         sorted.captions.clear();
@@ -537,7 +549,14 @@ impl Records {
         for item in live.iter().flatten() {
             let base = start.block + sorted.blocks.len() as u32;
             let paragraph = start.paragraph + sorted.paragraphs.len() as u32;
-            self.copy(item, base, paragraph, sorted)?;
+            self.copy(
+                item,
+                base,
+                paragraph,
+                start.atomics as u32,
+                start.exclusions as u32,
+                sorted,
+            )?;
         }
         self.rollback(start);
         for block in sorted.blocks.drain(..) {
@@ -548,6 +567,8 @@ impl Records {
         }
         self.atomics.append(&mut sorted.atomics);
         self.atomic_ranges.append(&mut sorted.atomic_ranges);
+        self.exclusions.append(&mut sorted.exclusions);
+        self.exclusion_ranges.append(&mut sorted.exclusion_ranges);
         self.positioned.append(&mut sorted.positioned);
         for (id, margins) in sorted.margins.drain() {
             self.margins.insert(id, margins);

@@ -18,7 +18,7 @@ use super::flow::{
     FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
 };
 use super::island::{Islands, Reason};
-use super::lines::AtomicRange;
+use super::lines::{AtomicRange, ExclusionRange};
 use super::record::{
     BlockRecord, Chunks, CounterPieces, ParagraphRecord, PositionedRecord, NO_BASELINE, NO_RECORD,
     RECORD_FLOATED, RECORD_FLOATS_IN, RECORD_THROUGH,
@@ -29,7 +29,7 @@ use super::styles::{
 };
 
 use crate::fc::inline::{AtomicSpec, LineFinder};
-use crate::context::ConstraintSpace;
+use crate::context::{ConstraintSpace, FloatExclusion};
 use crate::fragment::{FragmentTree, LayoutCache};
 use crate::fc::LayoutCtx;
 use crate::geometry::{Direction, IntrinsicSizes, PhysicalEdges};
@@ -62,6 +62,8 @@ pub(super) struct Records {
     pub(super) paragraphs: Chunks<ParagraphRecord>,
     pub(super) atomics: Vec<AtomicSpec>,
     pub(super) atomic_ranges: Vec<AtomicRange>,
+    pub(super) exclusions: Vec<FloatExclusion>,
+    pub(super) exclusion_ranges: Vec<ExclusionRange>,
     pub(super) positioned: Vec<PositionedRecord>,
     pub(super) margins: rustc_hash::FxHashMap<u32, PhysicalEdges>,
     /// Height of the top captions of a table, keyed by the table's record.

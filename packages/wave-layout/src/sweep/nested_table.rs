@@ -353,6 +353,8 @@ fn emit(
     sorted.paragraphs.clear();
     sorted.atomics.clear();
     sorted.atomic_ranges.clear();
+    sorted.exclusions.clear();
+    sorted.exclusion_ranges.clear();
     sorted.positioned.clear();
     sorted.borders.clear();
     let rows_of = &mut scratch.rows_of;
@@ -412,7 +414,14 @@ fn emit(
         let at = sorted.blocks.len();
         if sweep
             .records
-            .copy(live, base, paragraph, &mut sorted)
+            .copy(
+                live,
+                base,
+                paragraph,
+                start.atomics as u32,
+                start.exclusions as u32,
+                &mut sorted,
+            )
             .is_none()
         {
             break;
@@ -527,6 +536,11 @@ fn emit(
         .records
         .atomic_ranges
         .append(&mut sorted.atomic_ranges);
+    sweep.records.exclusions.append(&mut sorted.exclusions);
+    sweep
+        .records
+        .exclusion_ranges
+        .append(&mut sorted.exclusion_ranges);
     sweep.records.positioned.append(&mut sorted.positioned);
     for (id, border) in scratch.borders.drain(..) {
         sweep.records.borders.insert(id, border);

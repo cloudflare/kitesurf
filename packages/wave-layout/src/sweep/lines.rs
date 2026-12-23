@@ -14,6 +14,7 @@ use wave_dom::{Document, NodeId, NodeKind};
 use super::record::ParagraphRecord;
 use super::styles::{Role, Styles};
 use super::walk::Records;
+use crate::context::ExclusionSpace;
 use crate::fc::inline::LineFinder;
 use crate::fragment::{FragmentGlyph, LineItem};
 
@@ -110,6 +111,72 @@ pub(super) struct AtomicRange {
     pub(super) start: u32,
     pub(super) len: u32,
     pub(super) block_basis: Option<f32>,
+}
+
+/// The float exclusions of one paragraph, in the records' shared list.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ExclusionRange {
+    pub(super) paragraph: u32,
+    pub(super) start: u32,
+    pub(super) len: u32,
+}
+
+pub(super) trait ParagraphRange: Copy {
+    fn paragraph(self) -> u32;
+    fn start(self) -> u32;
+    fn len(self) -> u32;
+    fn with_place(self, paragraph: u32, start: u32) -> Self;
+}
+
+macro_rules! paragraph_range {
+    ($name:ident) => {
+        impl ParagraphRange for $name {
+            fn paragraph(self) -> u32 {
+                self.paragraph
+            }
+            fn start(self) -> u32 {
+                self.start
+            }
+            fn len(self) -> u32 {
+                self.len
+            }
+            fn with_place(self, paragraph: u32, start: u32) -> Self {
+                $name {
+                    paragraph,
+                    start,
+                    ..self
+                }
+            }
+        }
+    };
+}
+
+paragraph_range!(AtomicRange);
+paragraph_range!(ExclusionRange);
+
+/// Copy the ranges of one paragraph and their values, moved to the new paragraph and offset.
+pub(super) fn copy_ranges<R: ParagraphRange, T: Copy>(
+    ranges: &[R],
+    shared: &[T],
+    out_shared: &mut Vec<T>,
+    out_ranges: &mut Vec<R>,
+    index: u32,
+    paragraph: u32,
+    base: u32,
+) -> Option<()> {
+    let at = ranges.partition_point(|range| range.paragraph() < index);
+    for &range in ranges.get(at..).unwrap_or_default() {
+        if range.paragraph() != index {
+            break;
+        }
+        let start = range.start() as usize;
+        let end = start.saturating_add(range.len() as usize);
+        let values = shared.get(start..end)?;
+        let new_start = base + out_shared.len() as u32;
+        out_shared.extend_from_slice(values);
+        out_ranges.push(range.with_place(paragraph, new_start));
+    }
+    Some(())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -218,12 +285,29 @@ impl Band {
             records.atomics.get(start..end).unwrap_or_default()
         });
         let block_basis = range.and_then(|range| range.block_basis);
+        let mut exclusions = ExclusionSpace::new();
+        let exclusion_range = records
+            .exclusion_ranges
+            .get(
+                records
+                    .exclusion_ranges
+                    .partition_point(|range| range.paragraph < index),
+            )
+            .filter(|range| range.paragraph == index);
+        if let Some(range) = exclusion_range {
+            let start = range.start as usize;
+            let end = start.saturating_add(range.len as usize);
+            for exclusion in records.exclusions.get(start..end).unwrap_or_default() {
+                exclusions.add_float(*exclusion);
+            }
+        }
         let Some(shaped) = finder.shape_lines(
             doc,
             &entry.style,
             text_style,
             &nodes,
             block.width,
+            &mut exclusions,
             specs,
             block_basis,
         ) else {

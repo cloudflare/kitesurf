@@ -228,6 +228,7 @@ impl<'t> LineFinder<'t> {
         text_style: StyleId,
         nodes: &[NodeId],
         border_inline: f32,
+        exclusions: &mut crate::context::ExclusionSpace,
         atomics: &[AtomicSpec],
         block_basis: Option<f32>,
     ) -> Option<super::lines::ShapedLines> {
@@ -244,6 +245,7 @@ impl<'t> LineFinder<'t> {
             text_style,
             nodes,
             border_inline,
+            exclusions,
             atomics,
             block_basis,
         )?;

@@ -114,6 +114,10 @@ impl LinesProbe {
         report: &mut String,
     ) {
         let screen = self.band.counts_json();
+        let side_bytes = self.records.exclusions.capacity()
+            * std::mem::size_of::<crate::context::FloatExclusion>()
+            + self.records.exclusion_ranges.capacity()
+                * std::mem::size_of::<super::lines::ExclusionRange>();
         let (mut styles, mut finder) = (Styles::new(doc), LineFinder::new(text));
         let mut band = Band::default();
         let all = self.records.paragraphs.len();
@@ -172,7 +176,7 @@ impl LinesProbe {
         }
         let _ = write!(
             report,
-            "\"asked\":{asked},\"handled\":{handled},\"equal\":{equal},\"lines\":{lines},\
+            "\"sideBytes\":{side_bytes},\"asked\":{asked},\"handled\":{handled},\"equal\":{equal},\"lines\":{lines},\
              \"runs\":{runs},\"glyphs\":{glyphs},\"boxes\":{boxes},\"atomics\":{atomics},\"noOld\":{no_old},\
              \"refusals\":{{",
         );
