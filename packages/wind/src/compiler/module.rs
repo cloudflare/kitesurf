@@ -673,7 +673,9 @@ impl<'a> Compiler<'a> {
             }
         }
         let idx = self.push_child_chunk(child)?;
-        self.emit_ext(ExtOp::NewClosure, dst as u16, idx as u32, span);
+        let source = self.scope_source().unwrap_or(0);
+        let payload = u32::from(idx) | (u32::from(source) << 16);
+        self.emit_ext(ExtOp::NewClosure, dst as u16, payload, span);
         Ok(())
     }
 

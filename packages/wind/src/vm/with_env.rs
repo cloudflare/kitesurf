@@ -503,6 +503,32 @@ mod tests {
     }
 
     #[test]
+    fn with_object_literal_closures_capture_environment() {
+        assert_eq!(
+            eval_fresh(
+                "var o = { x: 1 }; var r; with (o) { r = { g: function() { return x; } }; } \
+                 o.x = 9; r.g()"
+            )
+            .expect("property closure"),
+            "9"
+        );
+        assert_eq!(
+            eval_fresh(
+                "var o = { x: 1 }; var r; with (o) { r = { g() { return x; } }; } o.x = 9; r.g()"
+            )
+            .expect("method closure"),
+            "9"
+        );
+        assert_eq!(
+            eval_fresh(
+                "var x = 1; var r; with ({ y: 2 }) { r = { g: function() { return x; } }; } r.g()"
+            )
+            .expect("outer fallback"),
+            "1"
+        );
+    }
+
+    #[test]
     fn with_multiple_assignments_keep_binding_object() {
         assert_eq!(
             eval_fresh(
