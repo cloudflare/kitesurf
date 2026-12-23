@@ -10,9 +10,11 @@ use super::runtime::{
     import_request, take_thrown_value,
 };
 use crate::builtins::promise::drain_microtasks;
-use crate::atom::Atom;
+use crate::atom::{Atom, AtomTable};
 use crate::error::{ErrorKind, JsError};
 use crate::host::{HostHandle, HostHooks, RejectionOp};
+use crate::module::graph::extract_module_info;
+use crate::parser::parse_module_with_proposals;
 use crate::realm::Realm;
 use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, get_property, set_property};
@@ -1136,4 +1138,113 @@ fn functions_are_ready_before_any_module_of_a_cycle_runs() {
     assert_eq!(as_text(&r.vm, seen), want);
     let later = get(&mut r.vm, ns, "later");
     assert_eq!(as_text(&r.vm, later), "set early");
+}
+
+#[test]
+fn prepare_source_reuses_its_parse_in_start_import() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let entry_source = "import { value } from 'dep'; export const seen = value + 1;";
+    let dep_source = "export const value = 41;";
+    l.source("entry", entry_source);
+    l.source("dep", dep_source);
+    let entry = rt
+        .prepare_source(
+            &mut r.vm,
+            &mut crate::DefaultHost,
+            "entry",
+            None,
+            entry_source,
+        )
+        .expect("entry");
+    assert_eq!(entry.requests.len(), 1);
+    assert_eq!(entry.requests[0].specifier, "dep");
+    let dep = rt
+        .prepare_source(&mut r.vm, &mut crate::DefaultHost, "dep", None, dep_source)
+        .expect("dep");
+    assert!(dep.requests.is_empty());
+    // A cached preparation does not parse the replacement text again.
+    let cached = rt
+        .prepare_source(&mut r.vm, &mut crate::DefaultHost, "entry", None, "not ((")
+        .expect("cached");
+    assert_eq!(cached.requests.len(), 1);
+    let mut host = TestHost::new();
+    let ns = run_module(&mut rt, &mut r, &mut l, "entry", None, &mut host).expect("entry");
+    assert!(l.loads.is_empty(), "prepared modules must not reload");
+    assert_eq!(get(&mut r.vm, ns, "seen").as_i32(), Some(42));
+    let graph = rt
+        .prepare_source(&mut r.vm, &mut crate::DefaultHost, "entry", None, "not ((")
+        .expect("graph");
+    assert_eq!(graph.requests.len(), 1);
+}
+
+#[test]
+fn prepare_source_uses_the_realm_proposals_setting() {
+    let source = "import defer * as dep from 'dep'; export const ready = typeof dep;";
+    let mut r = realm();
+    let mut rt = ModuleRuntime::new();
+    let info = rt
+        .prepare_source(&mut r.vm, &mut crate::DefaultHost, "entry", None, source)
+        .expect("proposals realm parses phase import");
+    assert_eq!(info.requests.len(), 1);
+    assert!(info.requests[0].defer);
+    let mut plain = Realm::new().expect("plain realm");
+    let mut plain_rt = ModuleRuntime::new();
+    let error = plain_rt
+        .prepare_source(
+            &mut plain.vm,
+            &mut crate::DefaultHost,
+            "entry",
+            None,
+            source,
+        )
+        .expect_err("plain realm rejects phase import");
+    assert_eq!(error.kind, ErrorKind::SyntaxError);
+}
+
+#[test]
+#[ignore]
+fn bench_double_parse_modules() {
+    const COUNT: usize = 50;
+    let sources: Vec<(String, String)> = (0..COUNT)
+        .map(|index| {
+            let url = format!("m{index}");
+            let source = if index + 1 == COUNT {
+                "export const v = 1;".to_owned()
+            } else {
+                format!(
+                    "import {{ v as next }} from 'm{}'; export const v = next + 1;",
+                    index + 1
+                )
+            };
+            (url, source)
+        })
+        .collect();
+    // The old prefetch pass parsed every source once and threw the result away before compiling.
+    let parse_start = std::time::Instant::now();
+    for (_, source) in &sources {
+        let mut atoms = AtomTable::new();
+        let program = parse_module_with_proposals(source, &mut atoms, true).expect("parse");
+        let _ = extract_module_info(&program, &mut atoms).expect("info");
+    }
+    let discarded_pass = parse_start.elapsed();
+    let prepare_start = std::time::Instant::now();
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let mut host = TestHost::new();
+    for (url, source) in &sources {
+        rt.prepare_source(&mut r.vm, &mut host, url, None, source)
+            .expect("prepare");
+    }
+    let prepared = prepare_start.elapsed();
+    let load_start = std::time::Instant::now();
+    let ns = run_module(&mut rt, &mut r, &mut l, "m0", None, &mut host).expect("entry");
+    let loaded = load_start.elapsed();
+    assert!(l.loads.is_empty());
+    assert_eq!(
+        get(&mut r.vm, ns, "v").as_i32(),
+        Some(i32::try_from(COUNT).expect("count"))
+    );
+    eprintln!(
+        "bench_double_parse_modules: {COUNT} modules: discarded pass {discarded_pass:?}, \
+         prepare {prepared:?}, load {loaded:?}"
+    );
 }

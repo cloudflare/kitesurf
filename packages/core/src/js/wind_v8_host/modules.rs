@@ -12,11 +12,8 @@ use std::pin::Pin;
 
 use js_sys::{Array, Function, Object, Promise, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
-use wind::atom::AtomTable;
 use wind::error::{ErrorKind, JsError};
-use wind::module::graph::extract_module_info;
 use wind::module::runtime::{ImportProgress, ModuleRuntime, ModuleSource, ModuleSourceLoader};
-use wind::parser::parse_module;
 use wind::value::Value;
 use wind::vm::Vm;
 
@@ -29,6 +26,8 @@ use crate::js::wind_bridge::WindBridgeHost;
 const DEFAULT_BASE: &str = "https://kitesurf.local/";
 
 type ModuleKey = (String, Option<String>);
+type RequestList = Vec<(String, Option<String>)>;
+type ResolveKey = (Option<String>, String, Option<String>);
 
 #[derive(Clone)]
 enum CachedSource {
@@ -57,6 +56,8 @@ struct ModuleState {
     inflight: HashMap<ModuleKey, Promise>,
     source_inflight: HashMap<ModuleKey, Promise>,
     sources: HashMap<ModuleKey, CachedSource>,
+    requests: HashMap<ModuleKey, RequestList>,
+    resolved: HashMap<ResolveKey, String>,
 }
 
 impl ModuleState {
@@ -67,6 +68,8 @@ impl ModuleState {
             inflight: HashMap::new(),
             source_inflight: HashMap::new(),
             sources: HashMap::new(),
+            requests: HashMap::new(),
+            resolved: HashMap::new(),
         }
     }
 }
@@ -428,15 +431,62 @@ async fn load_source_shared(
     await_source_promise(promise).await
 }
 
-fn requests_of(source: &str) -> Result<Vec<(String, Option<String>)>, String> {
-    let mut atoms = AtomTable::new();
-    let program = parse_module(source, &mut atoms).map_err(|error| format!("{error}"))?;
-    let info = extract_module_info(&program, &mut atoms).map_err(|error| format!("{error}"))?;
-    Ok(info
+fn prepare_requests(
+    url: &str,
+    module_type: Option<&str>,
+    source: &str,
+) -> Result<RequestList, String> {
+    let key = (url.to_owned(), module_type.map(str::to_owned));
+    let cached = try_with_module_state(|state| state.requests.get(&key).cloned()).flatten();
+    if let Some(requests) = cached {
+        return Ok(requests);
+    }
+    let info = with_page_realm(|vm, host, shared| {
+        let prepared = try_with_module_state(|state| {
+            let hooks: &mut dyn wind::host::HostHooks<Vm> = host;
+            state
+                .runtime
+                .prepare_source(vm, hooks, url, module_type, source)
+                .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))
+        })
+        .ok_or_else(RuntimeError::busy)?;
+        prepared
+    })
+    .map_err(|error| error.stack)?;
+    let requests: RequestList = info
         .requests
         .into_iter()
         .map(|request| (request.specifier, request.mod_type))
-        .collect())
+        .collect();
+    let _ = try_with_module_state(|state| {
+        state.requests.insert(key, requests.clone());
+    });
+    Ok(requests)
+}
+
+fn resolve_key(referrer: Option<&str>, specifier: &str, module_type: Option<&str>) -> ResolveKey {
+    (
+        referrer.map(str::to_owned),
+        specifier.to_owned(),
+        module_type.map(str::to_owned),
+    )
+}
+
+fn resolve_cached(
+    referrer: Option<&str>,
+    specifier: &str,
+    module_type: Option<&str>,
+) -> Result<String, String> {
+    let key = resolve_key(referrer, specifier, module_type);
+    let cached = try_with_module_state(|state| state.resolved.get(&key).cloned()).flatten();
+    if let Some(resolved) = cached {
+        return Ok(resolved);
+    }
+    let resolved = resolve_module(specifier, referrer, module_type)?;
+    let _ = try_with_module_state(|state| {
+        state.resolved.insert(key, resolved.clone());
+    });
+    Ok(resolved)
 }
 
 fn prefetch<'a>(
@@ -455,12 +505,12 @@ fn prefetch<'a>(
         let loaded =
             load_source_shared(url.clone(), referrer, module_type.clone(), depth > 0).await?;
         let requests = match &loaded {
-            CachedSource::Source(source) => requests_of(source)?,
-            _ => Vec::new(),
+            CachedSource::Source(source) => prepare_requests(&url, module_type.as_deref(), source)?,
+            _ => RequestList::new(),
         };
         map.insert(key, loaded);
         for (specifier, dep_type) in requests {
-            let resolved = resolve_module(&specifier, Some(&url), dep_type.as_deref())?;
+            let resolved = resolve_cached(Some(&url), &specifier, dep_type.as_deref())?;
             prefetch(resolved, url.clone(), dep_type, map, seen, depth + 1).await?;
         }
         Ok(())
@@ -469,6 +519,7 @@ fn prefetch<'a>(
 
 struct CacheLoader<'a> {
     sources: &'a HashMap<ModuleKey, ModuleSource>,
+    resolved: &'a HashMap<ResolveKey, String>,
 }
 
 impl ModuleSourceLoader for CacheLoader<'_> {
@@ -478,6 +529,12 @@ impl ModuleSourceLoader for CacheLoader<'_> {
         referrer: Option<&str>,
         mod_type: Option<&str>,
     ) -> Result<String, JsError> {
+        if let Some(resolved) = self
+            .resolved
+            .get(&resolve_key(referrer, specifier, mod_type))
+        {
+            return Ok(resolved.clone());
+        }
         resolve_module(specifier, referrer, mod_type)
             .map_err(|message| JsError::new(ErrorKind::TypeError, message))
     }
@@ -560,13 +617,17 @@ async fn import_entry(
         for (key, source) in map {
             converted.insert(key, source.into_module_source(vm, shared));
         }
-        let mut loader = CacheLoader {
-            sources: &converted,
-        };
         let started = try_with_module_state(|state| {
+            let ModuleState {
+                runtime, resolved, ..
+            } = state;
+            let resolved: &HashMap<ResolveKey, String> = resolved;
+            let mut loader = CacheLoader {
+                sources: &converted,
+                resolved,
+            };
             let hooks: &mut dyn wind::host::HostHooks<Vm> = host;
-            state
-                .runtime
+            runtime
                 .start_import(
                     vm,
                     Some(hooks),
@@ -586,11 +647,17 @@ async fn import_entry(
             drain_in(vm, host, Value::UNDEFINED)
                 .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
             let empty = HashMap::new();
-            let mut loader = CacheLoader { sources: &empty };
             let polled = try_with_module_state(|state| {
+                let ModuleState {
+                    runtime, resolved, ..
+                } = state;
+                let resolved: &HashMap<ResolveKey, String> = resolved;
+                let mut loader = CacheLoader {
+                    sources: &empty,
+                    resolved,
+                };
                 let hooks: &mut dyn wind::host::HostHooks<Vm> = host;
-                state
-                    .runtime
+                runtime
                     .poll_import(vm, Some(hooks), &mut loader, id)
                     .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))
             })

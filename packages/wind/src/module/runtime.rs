@@ -92,6 +92,7 @@ pub enum ImportProgress {
 pub struct ModuleRuntime {
     graph: ModuleGraph,
     prepared: Prepared,
+    pre_prepared: PrePrepared,
     modules: Modules,
     namespaces: FxHashMap<ModuleId, Value>,
     deferred_namespaces: FxHashMap<ModuleId, Value>,
@@ -106,6 +107,7 @@ impl Default for ModuleRuntime {
         Self {
             graph: ModuleGraph::default(),
             prepared: Prepared::default(),
+            pre_prepared: PrePrepared::default(),
             modules: Modules::default(),
             namespaces: FxHashMap::default(),
             deferred_namespaces: FxHashMap::default(),
@@ -215,6 +217,7 @@ fn ensure_helpers(vm: &mut Vm) -> Res<()> {
 }
 
 type Prepared = FxHashMap<ModuleKey, PreparedModule>;
+type PrePrepared = FxHashMap<ModuleKey, (ModuleStaticInfo, PreparedModule)>;
 type Modules = FxHashMap<ModuleId, ModuleKind>;
 type Loader<'a> = &'a mut dyn ModuleSourceLoader;
 
@@ -223,6 +226,7 @@ struct GraphLoader<'a, 'h> {
     vm: &'a mut Vm,
     intrinsics: Intrinsics,
     prepared: &'a mut Prepared,
+    pre_prepared: &'a mut PrePrepared,
     outer: Option<&'a mut (dyn HostHooks<Vm> + 'h)>,
 }
 
@@ -234,6 +238,11 @@ impl ModuleLoader for GraphLoader<'_, '_> {
             .resolve_specifier(&req.specifier, Some(&referrer), mt)
     }
     fn load(&mut self, url: &str, mod_type: Option<&str>) -> Res<ModuleStaticInfo> {
+        let key = (url.to_owned(), mod_type.map(str::to_owned));
+        if let Some((info, prepared)) = self.pre_prepared.remove(&key) {
+            self.prepared.insert(key, prepared);
+            return Ok(info);
+        }
         let source = self.loader.load_source(url, mod_type)?;
         let host: &mut dyn HostHooks<Vm> = match self.outer.as_deref_mut() {
             Some(host) => host,
@@ -241,8 +250,7 @@ impl ModuleLoader for GraphLoader<'_, '_> {
         };
         let (info, prepared) =
             prepare_module(self.vm, self.intrinsics, mod_type, source, host, Some(url))?;
-        self.prepared
-            .insert((url.to_owned(), mod_type.map(str::to_owned)), prepared);
+        self.prepared.insert(key, prepared);
         Ok(info)
     }
 }
@@ -651,6 +659,37 @@ impl ModuleRuntime {
         self.load_and_wait(vm, host, loader, specifier, module_type)
     }
 
+    /// Parses and compiles a source module ahead of `start_import` and caches the result.
+    /// Its compiled chunks stay in the VM arena, so the parse survives atom reclamation while
+    /// the caller awaits fetches. Returns static info so the caller can prefetch its requests.
+    pub fn prepare_source(
+        &mut self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        url: &str,
+        module_type: Option<&str>,
+        source: &str,
+    ) -> Res<ModuleStaticInfo> {
+        let key = (url.to_owned(), module_type.map(str::to_owned));
+        if let Some(id) = self.graph.lookup_module(url, module_type) {
+            return Ok(self.graph.record(id).info.clone());
+        }
+        if let Some((info, _)) = self.pre_prepared.get(&key) {
+            return Ok(info.clone());
+        }
+        let intrinsics = vm.intrinsics;
+        let (info, prepared) = prepare_module(
+            vm,
+            intrinsics,
+            module_type,
+            ModuleSource::Source(source.to_owned()),
+            host,
+            Some(url),
+        )?;
+        self.pre_prepared.insert(key, (info.clone(), prepared));
+        Ok(info)
+    }
+
     pub fn start_import<'h>(
         &mut self,
         vm: &mut Vm,
@@ -678,17 +717,20 @@ impl ModuleRuntime {
         let id = match self.graph.lookup_module(url, module_type) {
             Some(id) => id,
             None => {
-                let source = loader.load_source(url, module_type)?;
-                let (info, prepared) = {
-                    let hooks: &mut dyn HostHooks<Vm> = match host.as_deref_mut() {
-                        Some(host) => host,
-                        None => &mut crate::DefaultHost,
-                    };
-                    prepare_module(vm, intrinsics, module_type, source, hooks, Some(url))?
+                let key = (url.to_owned(), module_type.map(str::to_owned));
+                let (info, prepared) = match self.pre_prepared.remove(&key) {
+                    Some(entry) => entry,
+                    None => {
+                        let source = loader.load_source(url, module_type)?;
+                        let hooks: &mut dyn HostHooks<Vm> = match host.as_deref_mut() {
+                            Some(host) => host,
+                            None => &mut crate::DefaultHost,
+                        };
+                        prepare_module(vm, intrinsics, module_type, source, hooks, Some(url))?
+                    }
                 };
                 let id = self.graph.add_module(url, module_type, info);
-                self.prepared
-                    .insert((url.to_owned(), module_type.map(str::to_owned)), prepared);
+                self.prepared.insert(key, prepared);
                 id
             }
         };
@@ -698,6 +740,7 @@ impl ModuleRuntime {
                 vm,
                 intrinsics,
                 prepared: &mut self.prepared,
+                pre_prepared: &mut self.pre_prepared,
                 outer: host.as_deref_mut(),
             };
             self.graph.prefetch(id, &mut graph_loader)?;
