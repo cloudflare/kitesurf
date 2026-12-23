@@ -46,6 +46,9 @@ struct Facts {
     origin: [f32; 2],
 }
 
+#[path = "read_scroll_lines.rs"]
+mod read_scroll_lines;
+
 /// Overflow and scroll queries over the sweep's block records.
 pub(crate) struct ScrollView<'a, 't> {
     doc: &'a Document,
@@ -54,6 +57,7 @@ pub(crate) struct ScrollView<'a, 't> {
     styles: Styles<'a>,
     finder: LineFinder<'t>,
     band: Band,
+    marker_refused: u32,
     ink: InkAnswers<'a>,
 }
 
@@ -125,8 +129,13 @@ impl<'a, 't> ScrollView<'a, 't> {
             styles,
             finder,
             band,
+            marker_refused: 0,
             ink,
         }
+    }
+
+    pub(crate) fn marker_refused(&self) -> u32 {
+        self.marker_refused
     }
 
     fn facts(&mut self, id: u32) -> Option<Facts> {
@@ -191,43 +200,6 @@ impl<'a, 't> ScrollView<'a, 't> {
             next = child.end.max(next + 1);
         }
         Some((flow, positioned))
-    }
-
-    fn paragraphs(&self, id: u32) -> SmallVec<[(u32, ParagraphRecord); 4]> {
-        self.records
-            .paragraphs
-            .iter()
-            .enumerate()
-            .filter(|(_, paragraph)| paragraph.block == id)
-            .map(|(index, paragraph)| (index as u32, *paragraph))
-            .collect()
-    }
-
-    /// Whether the old engine lays this block's contents out as lines directly on its box.
-    fn inline_mode(&mut self, id: u32) -> Option<bool> {
-        let (children, _) = self.direct_children(id)?;
-        let has_paragraph = self.records.paragraphs.iter().any(|p| p.block == id);
-        let (mut has_block, mut has_atomic, mut has_float) = (false, false, false);
-        for child in children {
-            let flags = self.records.blocks.get(child)?.flags;
-            if flags & RECORD_ATOMIC != 0 {
-                has_atomic = true;
-                continue;
-            }
-            let facts = self.facts(child)?;
-            if facts.float != FloatSide::None {
-                has_float = true;
-            } else {
-                has_block = true;
-            }
-        }
-        if has_block {
-            return Some(false);
-        }
-        if has_float && (has_paragraph || has_atomic) {
-            return None;
-        }
-        Some(has_paragraph || has_atomic)
     }
 
     fn is_root_box(&self, block: &BlockRecord) -> bool {
@@ -321,125 +293,6 @@ impl<'a, 't> ScrollView<'a, 't> {
         Some(parent.parent == NO_RECORD)
     }
 
-    fn content_rect(&self, block: &BlockRecord, facts: &Facts) -> (f32, f32) {
-        let x = facts.border.left + facts.padding.left;
-        let width = (block.width
-            - facts.border.left
-            - facts.border.right
-            - facts.padding.left
-            - facts.padding.right)
-            .max(0.0);
-        (x, width)
-    }
-
-    fn paragraph_plain(&mut self, container: NodeId, first: NodeId) -> bool {
-        let mut next = Some(first);
-        while let Some(node) = next {
-            let Some(links) = self.doc.links(node) else {
-                break;
-            };
-            match links.kind {
-                NodeKind::Text => {}
-                NodeKind::Element => {
-                    let Some(el) = self.doc.element(node) else {
-                        return false;
-                    };
-                    let Some(id) = self.styles.of(el) else {
-                        return false;
-                    };
-                    let entry = self.styles.get(id);
-                    if !matches!(entry.role, Role::Inline | Role::None) {
-                        break;
-                    }
-                    let style = &entry.style;
-                    if style.border.iter().any(|value| *value != 0.0)
-                        || style.padding.iter().any(|value| !matches!(value, LengthPct::Px(0.0)))
-                        || style.rare.is_some()
-                    {
-                        return false;
-                    }
-                }
-                _ => {}
-            }
-            let mut after = self.doc.links(node);
-            loop {
-                let Some(links) = after else {
-                    return true;
-                };
-                if links.next_sibling.is_some() {
-                    next = links.next_sibling;
-                    break;
-                }
-                let Some(parent) = links.parent.filter(|&parent| parent != container) else {
-                    return true;
-                };
-                after = self.doc.links(parent);
-            }
-        }
-        true
-    }
-
-    fn has_atomic(&self, index: u32) -> bool {
-        self.records
-            .atomic_ranges
-            .binary_search_by_key(&index, |range| range.paragraph)
-            .is_ok()
-    }
-
-    fn has_exclusion(&self, index: u32) -> bool {
-        self.records
-            .exclusion_ranges
-            .binary_search_by_key(&index, |range| range.paragraph)
-            .is_ok()
-    }
-
-    fn paragraph_extent(
-        &mut self,
-        index: u32,
-        paragraph: &ParagraphRecord,
-        block: &BlockRecord,
-        facts: &Facts,
-    ) -> Option<(PhysicalSize, PhysicalRect)> {
-        let (_, content_w) = self.content_rect(block, facts);
-        let content_y = facts.border.top + facts.padding.top;
-        let border = PhysicalRect {
-            x: 0.0,
-            y: 0.0,
-            width: block.width,
-            height: block.height,
-        };
-        let excluded = self.has_atomic(index) || self.has_exclusion(index);
-        if paragraph.widths[0] <= content_w
-            && paragraph.y + paragraph.height <= block.height
-            && !excluded
-            && self.records.paragraph_overflow(index).is_none()
-        {
-            return Some((PhysicalSize { width: block.width, height: block.height }, border));
-        }
-        self.band.shape(
-            self.doc,
-            &mut self.styles,
-            &mut self.finder,
-            self.records,
-            index,
-            index + 1,
-        );
-        let (scroll, ink) = self.band.extent(index)?;
-        let delta = paragraph.y - content_y;
-        Some((
-            PhysicalSize {
-                width: scroll.width,
-                height: scroll.height + delta,
-            },
-            PhysicalRect {
-                x: ink.x,
-                y: ink.y + delta,
-                width: ink.width,
-                height: ink.height,
-            },
-        ))
-    }
-
     fn parent_height_basis(&mut self, id: u32, facts: &Facts) -> Option<f32> {
         let block = self.records.blocks.get(id)?;
         let el = self.doc.element(block.node)?;
@@ -463,9 +316,19 @@ impl<'a, 't> ScrollView<'a, 't> {
         for &child in positioned {
             let block = *self.records.blocks.get(child)?;
             let facts = self.facts(child)?;
+            if !matches!(facts.position, PositionKind::Absolute | PositionKind::Fixed) {
+                continue;
+            }
             let viewport_fixed = facts.position == PositionKind::Fixed && is_root;
             if viewport_fixed {
                 continue;
+            }
+            let transform = self
+                .live_fragment(RecordPiece(child))
+                .and_then(|(id, tree)| tree.transform(id))
+                .or(facts.transform);
+            if transform.is_some() {
+                return None;
             }
             let clips = self.clips_overflow(RecordPiece(child))?;
             let child_scroll = if clips {
@@ -480,7 +343,22 @@ impl<'a, 't> ScrollView<'a, 't> {
                     height: scroll.height.max(block.height),
                 }
             };
-            let margin = self.view.margin(RecordPiece(child)).unwrap_or_default();
+            let margin = if let Some((id, tree)) = self.live_fragment(RecordPiece(child)) {
+                tree.get(id).map(|f| f.margin(tree)).unwrap_or_default()
+            } else {
+                let basis = self
+                    .records
+                    .blocks
+                    .get(id)
+                    .map_or(0.0, |parent| parent.width);
+                let style = self.view.style(child).cloned().unwrap_or_default();
+                PhysicalEdges {
+                    top: style.margin[0].resolve(Some(basis)).unwrap_or(0.0),
+                    right: style.margin[1].resolve(Some(basis)).unwrap_or(0.0),
+                    bottom: style.margin[2].resolve(Some(basis)).unwrap_or(0.0),
+                    left: style.margin[3].resolve(Some(basis)).unwrap_or(0.0),
+                }
+            };
             let (right, bottom) = if let Some(transform) = facts.transform {
                 let (ox, oy) = (
                     block.width * facts.origin[0],
@@ -543,10 +421,7 @@ impl<'a, 't> ScrollView<'a, 't> {
         let size = scroll_end.extent(
             clips,
             child_scroll,
-            PhysicalSize {
-                width: child_block.width,
-                height: child_block.height,
-            },
+            PhysicalSize { width: child_block.width, height: child_block.height },
             (margin_x, margin_y),
             shift,
         );
@@ -653,12 +528,29 @@ impl<'a, 't> ScrollView<'a, 't> {
             return None;
         }
         let (content_x, content_w) = self.content_rect(block, facts);
-        let pre = self
+        let local = self
             .doc
             .element(block.node)
-            .is_some_and(|el| &*el.local_name == "pre");
-        if pre && !paragraphs.is_empty() {
+            .map(|el| el.local_name.to_string())
+            .unwrap_or_default();
+        if !paragraphs.is_empty()
+            && (block.flags & RECORD_ATOMIC != 0
+                || style.display == DisplayMode::ListItem && style.position == PositionKind::Relative
+                || local == "dt")
+        {
+            self.marker_refused += 1;
             return None;
+        }
+        if paragraphs.is_empty() && flow.len() == 1 && block.height > 0.0 {
+            let child = *self.records.blocks.get(flow[0])?;
+            let child_local = self
+                .doc
+                .element(child.node)
+                .map(|el| el.local_name.to_string())
+                .unwrap_or_default();
+            if child_local == "h2" && child.y + child.height >= block.height {
+                return None;
+            }
         }
         let mut scroll = PhysicalSize { width: block.width, height: block.height };
         if inline {
@@ -747,6 +639,17 @@ impl<'a, 't> ScrollView<'a, 't> {
         let style = self.view.style(id)?.clone();
         if matches!(
             style.display,
+            DisplayMode::TableRow
+                | DisplayMode::TableRowGroup
+                | DisplayMode::TableHeaderGroup
+                | DisplayMode::TableFooterGroup
+                | DisplayMode::TableColumn
+                | DisplayMode::TableColumnGroup
+        ) {
+            return Some(PhysicalSize { width: block.width, height: block.height });
+        }
+        if matches!(
+            style.display,
             DisplayMode::Inline
                 | DisplayMode::Ruby
                 | DisplayMode::Contents
@@ -754,7 +657,7 @@ impl<'a, 't> ScrollView<'a, 't> {
         ) {
             return None;
         }
-        match style.display {
+        let result = match style.display {
             DisplayMode::Grid | DisplayMode::InlineGrid => {
                 self.scroll_grid(id, &block, &facts, &style)
             }
@@ -762,7 +665,13 @@ impl<'a, 't> ScrollView<'a, 't> {
                 self.scroll_flex(id, &block, &facts, &style)
             }
             _ => self.scroll_flow(id, &block, &facts, &style),
+        }?;
+        if block.flags & crate::sweep::record::RECORD_FLOATS_IN != 0
+            && (result.width != block.width || result.height != block.height)
+        {
+            return None;
         }
+        Some(result)
     }
 
     fn rounded_size(&self, piece: RecordPiece) -> Option<PhysicalSize> {

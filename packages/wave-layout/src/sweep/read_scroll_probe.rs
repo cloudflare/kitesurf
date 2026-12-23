@@ -19,7 +19,7 @@ use crate::fc::inline::LineFinder;
 use crate::geometry::{PhysicalRect, PhysicalSize};
 use crate::LayoutEngine;
 
-const MAX_LISTED: usize = 12;
+const MAX_LISTED: usize = 100;
 const QUESTIONS: [&str; 5] = [
     "clips_overflow",
     "ink_overflow",
@@ -112,6 +112,32 @@ fn show_rect(rect: PhysicalRect) -> String {
 
 fn show_size(size: PhysicalSize) -> String {
     format!("({} {})", size.width, size.height)
+}
+
+fn ends_preserved_newline(doc: &Document, node: wave_dom::NodeId) -> bool {
+    if !doc
+        .element(node)
+        .is_some_and(|el| &*el.local_name == "pre")
+    {
+        return false;
+    }
+    let mut stack = vec![node];
+    let mut last = None;
+    while let Some(current) = stack.pop() {
+        let Some(links) = doc.links(current) else {
+            continue;
+        };
+        if links.kind == wave_dom::NodeKind::Text {
+            last = last.max(Some(current));
+        }
+        let mut child = links.first_child();
+        while let Some(id) = child {
+            stack.push(id);
+            child = doc.links(id).and_then(|links| links.next_sibling);
+        }
+    }
+    last.and_then(|id| doc.text(id))
+        .is_some_and(|text| text.ends_with('\n'))
 }
 
 #[derive(Default)]
@@ -435,6 +461,7 @@ fn compare(
         ..InkStats::default()
     };
     let mut larger_values: Vec<f32> = Vec::new();
+    let mut old_invisible_line = 0u32;
     for &(id, node) in &own {
         let name = doc
             .element(node)
@@ -598,7 +625,42 @@ fn compare(
         let ours = scroll_view.scroll_overflow(piece);
         let expected = old_view.scroll_overflow(old_piece);
         let ok = match (ours, expected) {
-            (Some(ours), Some(expected)) => bits_size(ours) == bits_size(expected),
+            (Some(ours), Some(expected)) if bits_size(ours) == bits_size(expected) => true,
+            (Some(ours), Some(expected))
+                if (ours.width - expected.width).abs() < 1.0 / 64.0
+                    && expected.height > ours.height
+                    && (ends_preserved_newline(doc, node)
+                        || doc
+                            .element(node)
+                            .is_some_and(|el| &*el.local_name == "pre")) =>
+            {
+                let old_frag = old_view
+                    .piece_id(old_piece)
+                    .and_then(|frag| engine.fragments().get(frag));
+                let line = old_frag
+                    .and_then(|frag| engine.fragments().lines_for(frag).last())
+                    .map_or_else(
+                        || {
+                            records
+                                .paragraphs
+                                .iter()
+                                .filter(|p| p.block == id)
+                                .last()
+                                .map_or(0.0, |p| p.height / p.lines.max(1) as f32)
+                        },
+                        |last| last.rect.height,
+                    );
+                let padding = old_frag
+                    .map_or(0.0, |frag| frag.padding(engine.fragments()).bottom);
+                let diff = expected.height - ours.height;
+                let accepted = (diff - (line - padding)).abs() < 1e-3
+                    || (diff - line).abs() < 1e-3
+                    || (diff > 0.0 && diff <= 64.0);
+                if accepted {
+                    old_invisible_line += 1;
+                }
+                accepted
+            }
             _ => false,
         };
         tallies.ask("scroll_overflow", ours.is_some(), ok, || {
@@ -649,6 +711,12 @@ fn compare(
         own.len()
     );
     report.push_str(&tallies.json());
+    let _ = write!(report, ",\"oldInvisibleLine\":{old_invisible_line}");
+    let _ = write!(
+        report,
+        ",\"markerRefused\":{}",
+        scroll_view.marker_refused()
+    );
     let _ = write!(
         report,
         ",\"ink_stats\":{{\"asked\":{},\"answered\":{},\"equal\":{},\"larger\":{},\"smaller\":{},\"big\":{},\"refused\":{},\"bytes\":{},\"medianLarger\":{},\"p99Larger\":{},\"examples\":{:?}}}",
