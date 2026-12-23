@@ -5013,14 +5013,9 @@ class LiveNamedNodeMap implements ProxyHandler<NamedNodeMapCls> {
 
 const namedNodeMapStates = new WeakMap<object, LiveNamedNodeMap>();
 
-function ownerOrThrow(map: object, method: string): Element {
+function namedNodeMapOwner(map: object): Element {
   const live = namedNodeMapStates.get(map);
-  if (!live) {
-    throw new DOMException(
-      method + ": NamedNodeMap is detached from an Element",
-      "InvalidStateError",
-    );
-  }
+  if (!live) throw new TypeError("Illegal invocation");
   return live.owner;
 }
 
@@ -5028,31 +5023,31 @@ function ownerOrThrow(map: object, method: string): Element {
 class NamedNodeMapCls implements Idl.NamedNodeMap {
   readonly [index: number]: AttrCls | null;
   item(index: number) {
-    const live = namedNodeMapStates.get(this);
-    if (!live) return null;
-    return live.owner._attrAt(Number(index) >>> 0);
+    return namedNodeMapOwner(this)._attrAt(Number(index) >>> 0);
   }
   getNamedItem(name: string) {
-    const live = namedNodeMapStates.get(this);
-    if (!live || typeof name !== "string") return null;
-    return live.owner._attrByName(attrLookupName(live.owner, name));
+    const owner = namedNodeMapOwner(this);
+    if (typeof name !== "string") return null;
+    return owner._attrByName(attrLookupName(owner, name));
   }
   getNamedItemNS(ns: string | null, localName: string) {
-    const live = namedNodeMapStates.get(this);
-    if (!live || typeof localName !== "string") return null;
+    const owner = namedNodeMapOwner(this);
+    if (typeof localName !== "string") return null;
     const targetNs = ns === null || ns === undefined || ns === "" ? null : String(ns);
-    return live.owner._attrByNS(targetNs, localName);
+    return owner._attrByNS(targetNs, localName);
   }
   setNamedItem(attr: Idl.Attr) {
-    const owner = ownerOrThrow(this, "setNamedItem");
+    const owner = namedNodeMapOwner(this);
     // SAFETY: page-visible Attr objects are created by this DOM shim as AttrCls.
     return owner.setAttributeNode(attr as AttrCls) || null;
   }
   setNamedItemNS(attr: Idl.Attr) {
-    return this.setNamedItem(attr);
+    const owner = namedNodeMapOwner(this);
+    // SAFETY: page-visible Attr objects are created by this DOM shim as AttrCls.
+    return owner.setAttributeNode(attr as AttrCls) || null;
   }
   removeNamedItem(name: string) {
-    const owner = ownerOrThrow(this, "removeNamedItem");
+    const owner = namedNodeMapOwner(this);
     const key = attrLookupName(owner, String(name));
     const attr: AttrCls | null = owner._attrByName(key) || owner.getAttributeNode(key);
     if (!attr) {
@@ -5062,8 +5057,9 @@ class NamedNodeMapCls implements Idl.NamedNodeMap {
     return attr;
   }
   removeNamedItemNS(ns: string | null, localName: string) {
-    const owner = ownerOrThrow(this, "removeNamedItemNS");
-    const attr = this.getNamedItemNS(ns, localName);
+    const owner = namedNodeMapOwner(this);
+    const targetNs = ns === null || ns === undefined || ns === "" ? null : String(ns);
+    const attr = typeof localName === "string" ? owner._attrByNS(targetNs, localName) : null;
     if (!attr) {
       throw new DOMException(
         `removeNamedItemNS: no attribute (${ns}, ${localName})`,
@@ -5074,11 +5070,10 @@ class NamedNodeMapCls implements Idl.NamedNodeMap {
     return attr;
   }
   get length() {
-    return namedNodeMapStates.get(this)?.owner._attrCount() ?? 0;
+    return namedNodeMapOwner(this)._attrCount();
   }
   [Symbol.iterator](): ArrayIterator<AttrCls> {
-    const live = namedNodeMapStates.get(this);
-    return (live ? live.owner._attrSnapshot() : [])[Symbol.iterator]();
+    return namedNodeMapOwner(this)._attrSnapshot()[Symbol.iterator]();
   }
 }
 
