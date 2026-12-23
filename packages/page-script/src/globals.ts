@@ -4734,6 +4734,14 @@ export function installGlobals(
           enumerable: false,
           configurable: true,
         });
+        if (typeof URLSearchParamsConstructor.prototype.entries === "function") {
+          Object.defineProperty(URLSearchParamsConstructor.prototype, Symbol.iterator, {
+            value: URLSearchParamsConstructor.prototype.entries,
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        }
       }
       if (URLConstructor && typeof URLConstructor.createObjectURL === "function") {
         // An opaque document's blobs carry its opaque origin, so their URLs serialize as

@@ -507,6 +507,17 @@ function tightenUrlToStringTags(target: object): void {
         configurable: true,
       });
     } catch {}
+    if (name !== "URLSearchParams") continue;
+    const entries: unknown = Reflect.get(proto, "entries");
+    if (typeof entries !== "function") continue;
+    try {
+      Object.defineProperty(proto, Symbol.iterator, {
+        value: entries,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    } catch {}
   }
 }
 

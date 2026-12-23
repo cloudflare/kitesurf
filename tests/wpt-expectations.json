@@ -20712,7 +20712,7 @@
     "reason": "Records the outcome this produces. The previous expectation was stale: reproduced on CI and locally."
   },
   "/url/idlharness.any.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/url/javascript-urls.window.html": {

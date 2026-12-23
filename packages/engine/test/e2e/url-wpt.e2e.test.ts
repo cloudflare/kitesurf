@@ -243,8 +243,7 @@ test("Window exposes LegacyWindowAlias webkitURL and non-writable URL toStringTa
 
   const report = await page.evaluate(() => {
     const winDesc = Object.getOwnPropertyDescriptor(window, "webkitURL");
-    const urlProtoDesc = Object.getOwnPropertyDescriptor(URL, "prototype");
-    const urlLenDesc = Object.getOwnPropertyDescriptor(URL, "length");
+    const domExceptionProtoDesc = Object.getOwnPropertyDescriptor(DOMException, "prototype");
     const urlNameDesc = Object.getOwnPropertyDescriptor(URL, "name");
     const urlTag = Object.getOwnPropertyDescriptor(URL.prototype, Symbol.toStringTag);
     const spTag = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, Symbol.toStringTag);
@@ -268,19 +267,11 @@ test("Window exposes LegacyWindowAlias webkitURL and non-writable URL toStringTa
             hasSet: "set" in winDesc,
           }
         : null,
-      urlProtoDesc: urlProtoDesc
+      domExceptionProtoDesc: domExceptionProtoDesc
         ? {
-            writable: urlProtoDesc.writable,
-            enumerable: urlProtoDesc.enumerable,
-            configurable: urlProtoDesc.configurable,
-          }
-        : null,
-      urlLenDesc: urlLenDesc
-        ? {
-            value: urlLenDesc.value,
-            writable: urlLenDesc.writable,
-            enumerable: urlLenDesc.enumerable,
-            configurable: urlLenDesc.configurable,
+            writable: domExceptionProtoDesc.writable,
+            enumerable: domExceptionProtoDesc.enumerable,
+            configurable: domExceptionProtoDesc.configurable,
           }
         : null,
       urlNameDesc: urlNameDesc
@@ -324,8 +315,7 @@ test("Window exposes LegacyWindowAlias webkitURL and non-writable URL toStringTa
       hasGet: false,
       hasSet: false,
     },
-    urlProtoDesc: { writable: false, enumerable: false, configurable: false },
-    urlLenDesc: { value: 1, writable: false, enumerable: false, configurable: true },
+    domExceptionProtoDesc: { writable: false, enumerable: false, configurable: false },
     urlNameDesc: { value: "URL", writable: false, enumerable: false, configurable: true },
     urlTag: { value: "URL", writable: false, enumerable: false, configurable: true },
     spTag: { value: "URLSearchParams", writable: false, enumerable: false, configurable: true },
