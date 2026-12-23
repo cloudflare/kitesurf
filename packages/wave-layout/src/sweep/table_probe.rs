@@ -13,14 +13,19 @@ use wave_text::TextContext;
 
 use super::island::OldLayout;
 use super::table::{
-    layout, CellPart, ItemSize, ItemSizes, RowPart, TableInput, TableOut, TableScratch, REFUSALS,
+    layout, CaptionPart, CellPart, ItemSize, ItemSizes, RowPart, TableInput, TableOut,
+    TableScratch, REFUSALS,
 };
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::ConstraintSpace;
-use crate::fc::table::{collect_structure, table_edges, CellPlan, Run, Structure};
+use crate::fc::table::{
+    collect_structure, edges, padding_edges, table_edges, table_is_flex_or_grid_item, CellPlan,
+    Collapsed, Run, Structure,
+};
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentTree, LayoutCache};
 use crate::geometry::PhysicalRect;
+use crate::style_extract::BorderCollapse;
 use crate::{BoxId, FragmentId, LayoutEngine};
 
 const MAX_LISTED: usize = 5;
@@ -59,7 +64,11 @@ struct Gathered {
     content_inline: f32,
     cells: Vec<CellPart>,
     rows: Vec<RowPart>,
+    captions: Vec<CaptionPart>,
+    collapsed: Option<Collapsed>,
+    imposed_width: bool,
     items: Vec<BoxId>,
+    kinds: Vec<&'static str>,
     old: Vec<PhysicalRect>,
     old_height: f32,
     old_baselines: (Option<f32>, Option<f32>),
@@ -122,17 +131,20 @@ fn gather(
             continue;
         };
         let structure = collect_structure(boxes, Some(doc), table, false);
+        let collapsed = (style.border_collapse == BorderCollapse::Collapse)
+            .then(|| Collapsed::build(boxes, Some(doc), table, &structure));
         let Some(&table_frag) = by_box.get(&table) else {
             continue;
         };
         let Some(table_rect) = old.exact_rect(table_frag) else {
             continue;
         };
-        let (border, padding, ..) = table_edges(style, None, 0.0);
+        let (border, padding, ..) = table_edges(style, collapsed.as_ref(), 0.0);
         let bp = border[1] + border[3] + padding[1] + padding[3];
         let content_inline = (table_rect.width - bp).max(0.0);
         let mut items: Vec<BoxId> = Vec::new();
         let mut old_rects: Vec<PhysicalRect> = Vec::new();
+        let mut kinds: Vec<&'static str> = Vec::new();
         let mut missing = false;
         let rect_of = |id: BoxId| -> Option<PhysicalRect> {
             let frag = *by_box.get(&id)?;
@@ -157,6 +169,7 @@ fn gather(
             };
             items.push(cell.box_id);
             old_rects.push(rect);
+            kinds.push("cell");
             cells.push(CellPart {
                 item: items.len() - 1,
                 row: cell.row,
@@ -179,6 +192,7 @@ fn gather(
                 };
                 items.push(rid);
                 old_rects.push(rect);
+                kinds.push("row");
                 let row_item = items.len() - 1;
                 let group = match gid {
                     Some(gid) if boxes.style(gid).is_some() => {
@@ -191,6 +205,7 @@ fn gather(
                             };
                             items.push(gid);
                             old_rects.push(rect);
+                            kinds.push("group");
                         }
                         Some(item)
                     }
@@ -205,6 +220,32 @@ fn gather(
         if missing || items.len() != old_rects.len() {
             continue;
         }
+        let mut captions = Vec::new();
+        let sides = structure
+            .top_caps
+            .iter()
+            .map(|id| (*id, false))
+            .chain(structure.bottom_caps.iter().map(|id| (*id, true)));
+        for (id, bottom) in sides {
+            if boxes.style(id).is_none() {
+                missing = true;
+                break;
+            }
+            let Some(rect) = rect_of(id) else {
+                missing = true;
+                break;
+            };
+            items.push(id);
+            old_rects.push(rect);
+            kinds.push("caption");
+            captions.push(CaptionPart {
+                item: items.len() - 1,
+                bottom,
+            });
+        }
+        if missing {
+            continue;
+        }
         let old_baselines = fragments
             .get(table_frag)
             .map_or((None, None), |f| (f.first_baseline(), f.last_baseline()));
@@ -214,7 +255,11 @@ fn gather(
             content_inline,
             cells,
             rows,
+            captions,
+            collapsed,
+            imposed_width: table_is_flex_or_grid_item(boxes, table),
             items,
+            kinds,
             old: old_rects,
             old_height: table_rect.height,
             old_baselines,
@@ -229,6 +274,8 @@ struct ProbeItems<'a, 'b, 'c, 'd> {
     run: &'a mut Run<'b, 'c, 'd>,
     ids: &'a [BoxId],
     laid: &'a [CellPlan],
+    cells: usize,
+    border_box_width: f32,
 }
 
 impl ItemSizes for ProbeItems<'_, '_, '_, '_> {
@@ -246,13 +293,26 @@ impl ItemSizes for ProbeItems<'_, '_, '_, '_> {
     }
 
     fn at(&mut self, item: usize, inline: f32, _block: Option<f32>) -> ItemSize {
-        let (id, padding, border, force_content) = {
+        let (id, padding, border, force_content) = if item < self.cells {
             let laid = &self.laid[item];
             (
                 laid.cell.box_id,
                 laid.padding,
                 laid.border,
                 laid.force_content,
+            )
+        } else {
+            let id = self.ids[item];
+            let style = self
+                .run
+                .boxes
+                .style(id)
+                .expect("the probe checked every style");
+            (
+                id,
+                padding_edges(style, self.border_box_width),
+                edges(style.border),
+                true,
             )
         };
         let mut child = self
@@ -280,7 +340,8 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
         let Some(style) = boxes.style(table.table) else {
             continue;
         };
-        let (_, _, sx, _) = table_edges(style, None, 0.0);
+        let (border, padding, sx, _) = table_edges(style, table.collapsed.as_ref(), 0.0);
+        let bp = border[1] + border[3] + padding[1] + padding[3];
         let content_width = table.content_inline;
         let mut space = ConstraintSpace::for_viewport(
             content_width,
@@ -303,8 +364,10 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
             items: table.items.len(),
             cells: &table.cells,
             rows: &table.rows,
-            captions: !table.structure.top_caps.is_empty()
-                || !table.structure.bottom_caps.is_empty(),
+            captions: &table.captions,
+            collapsed: table.collapsed.as_ref(),
+            table: table.table,
+            imposed_width: table.imposed_width,
             column_specs: !table.structure.col_specs.is_empty(),
             collapsed_tracks: table.structure.collapsed_rows.iter().any(|&v| v)
                 || table.structure.collapsed_cols.iter().any(|&v| v),
@@ -320,11 +383,13 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
                 percent_basis: content_width,
                 exclusions: crate::context::ExclusionSpace::new(),
             };
-            let laid = run.plan_cells(&table.structure, None, &zeros, sx);
+            let laid = run.plan_cells(&table.structure, table.collapsed.as_ref(), &zeros, sx);
             let mut sizes = ProbeItems {
                 run: &mut run,
                 ids: &table.items,
                 laid: &laid,
+                cells: table.cells.len(),
+                border_box_width: content_width + bp,
             };
             layout(&input, &mut sizes, &mut scratch, &mut out)
         };
@@ -352,8 +417,9 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
             is_same = false;
             if worst.is_none() {
                 worst = Some(format!(
-                    "table {} item {} ({}): {} instead of {}",
+                    "table {} {} {} ({}): {} instead of {}",
                     table.table.raw(),
+                    table.kinds.get(index).copied().unwrap_or("item"),
                     index,
                     table.node.map_or_else(String::new, |n| format!("{n:?}")),
                     show(own),

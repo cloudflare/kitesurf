@@ -111,12 +111,12 @@ impl OccGrid {
 }
 #[derive(Default)]
 pub(crate) struct Collapsed {
-    h: Vec<f32>,
-    v: Vec<f32>,
-    rows: usize,
-    cols: usize,
-    row_map: Vec<usize>,
-    col_map: Vec<usize>,
+    pub(crate) h: Vec<f32>,
+    pub(crate) v: Vec<f32>,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+    pub(crate) row_map: Vec<usize>,
+    pub(crate) col_map: Vec<usize>,
 }
 #[derive(Clone, Copy)]
 struct LayoutEdge {
@@ -283,7 +283,7 @@ fn cell_visible(st: &Structure, cell: &Cell) -> bool {
 }
 #[rustfmt::skip]
 impl Collapsed {
-    fn build(boxes: &BoxTree, doc: Option<&Document>, table: BoxId, st: &Structure) -> Self {
+    pub(crate) fn build(boxes: &BoxTree, doc: Option<&Document>, table: BoxId, st: &Structure) -> Self {
         let (orig_rows, orig_cols) = (st.rows.len(), st.cols);
         let mut row_map = vec![usize::MAX; orig_rows];
         let mut col_map = vec![usize::MAX; orig_cols];
@@ -378,14 +378,14 @@ impl Collapsed {
         };
         Self { h: widths(&h), v: widths(&v), rows, cols, row_map, col_map }
     }
-    fn outer(&self) -> E4 {
+    pub(crate) fn outer(&self) -> E4 {
         if self.rows == 0 || self.cols == 0 { return [0.0; 4]; }
         let (cols, rows) = (self.cols, self.rows);
         let h = |l: usize| (0..cols).map(|c| self.h[l * cols + c]).fold(0.0, f32::max);
         let v = |l: usize| (0..rows).map(|r| self.v[r * (cols + 1) + l]).fold(0.0, f32::max);
         [h(0), v(cols), h(rows), v(0)]
     }
-    fn cell_edges(&self, cell: &Cell) -> E4 {
+    pub(crate) fn cell_edges(&self, cell: &Cell) -> E4 {
         if self.rows == 0 || self.cols == 0 { return [0.0; 4]; }
         let Some((r0, r1)) = compact_span(&self.row_map, cell.row, cell.row_span) else { return [0.0; 4]; };
         let Some((c0, c1)) = compact_span(&self.col_map, cell.col, cell.col_span) else { return [0.0; 4]; };
@@ -818,7 +818,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
     }
 }
 #[derive(Clone, Copy)]
-enum FixedColumn {
+pub(crate) enum FixedColumn {
     Length(f32),
     Percent { pct: f32, extra: f32 },
 }
@@ -947,7 +947,7 @@ fn collect_fixed_cols(boxes: &BoxTree, st: &Structure, slots: &mut [Option<Fixed
     }
 }
 #[rustfmt::skip]
-fn fixed_cell_target(style: &BoxStyle, basis: f32, inset: f32) -> Option<f32> {
+pub(crate) fn fixed_cell_target(style: &BoxStyle, basis: f32, inset: f32) -> Option<f32> {
     let raw = match style.width {
         LengthPctAuto::Px(v) => Some(v),
         LengthPctAuto::Percent(p) => Some(p * basis),
@@ -957,7 +957,7 @@ fn fixed_cell_target(style: &BoxStyle, basis: f32, inset: f32) -> Option<f32> {
     Some(box_border_size(style, raw.max(0.0), inset).max(inset))
 }
 #[rustfmt::skip]
-fn apply_fixed_single_cell(style: &BoxStyle, slot: &mut Option<FixedColumn>, target: f32, inset: f32) {
+pub(crate) fn apply_fixed_single_cell(style: &BoxStyle, slot: &mut Option<FixedColumn>, target: f32, inset: f32) {
     match style.width {
         LengthPctAuto::Px(_) => match slot.take() {
             Some(FixedColumn::Length(old)) => *slot = Some(FixedColumn::Length(old.max(target))),
@@ -974,7 +974,7 @@ fn apply_fixed_single_cell(style: &BoxStyle, slot: &mut Option<FixedColumn>, tar
     }
 }
 #[rustfmt::skip]
-fn distribute_fixed_span(slots: &mut [Option<FixedColumn>], available: f32, span: usize) {
+pub(crate) fn distribute_fixed_span(slots: &mut [Option<FixedColumn>], available: f32, span: usize) {
     let fixed_sum: f32 = slots.iter().filter_map(|s| match s { Some(FixedColumn::Length(v)) => Some(*v), _ => None }).sum();
     let auto = slots.iter().filter(|s| s.is_none()).count();
     if auto > 0 {
@@ -1012,7 +1012,7 @@ fn collect_fixed_cells(boxes: &BoxTree, st: &Structure, col: Option<&Collapsed>,
     }
 }
 #[rustfmt::skip]
-fn resolve_fixed_columns(slots: &[Option<FixedColumn>], grid_avail: f32) -> Vec<f32> {
+pub(crate) fn resolve_fixed_columns(slots: &[Option<FixedColumn>], grid_avail: f32) -> Vec<f32> {
     let count = slots.len();
     let pct_basis = grid_avail.max(0.0);
     let length_sum: f32 = slots.iter().filter_map(|s| match s { Some(FixedColumn::Length(v)) => Some(*v), _ => None }).sum();
@@ -2655,7 +2655,7 @@ pub(crate) fn edges(values: E4) -> E4 { values.map(|v| v.max(0.0)) }
 #[rustfmt::skip]
 pub(crate) fn padding_edges(style: &BoxStyle, basis: f32) -> E4 { style.padding.map(|v| v.resolve(basis).max(0.0)) }
 #[rustfmt::skip]
-fn margin_edges(margin: [LengthPctAuto; 4], basis: f32) -> E4 { margin.map(|v| v.resolve(Some(basis)).unwrap_or(0.0)) }
+pub(crate) fn margin_edges(margin: [LengthPctAuto; 4], basis: f32) -> E4 { margin.map(|v| v.resolve(Some(basis)).unwrap_or(0.0)) }
 #[rustfmt::skip]
 pub(crate) fn box_border_size(style: &BoxStyle, value: f32, inset: f32) -> f32 {
     match style.box_sizing { BoxSizing::BorderBox => value.max(inset), BoxSizing::ContentBox => value + inset }
