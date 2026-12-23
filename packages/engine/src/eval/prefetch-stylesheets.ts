@@ -173,18 +173,17 @@ const RAW_BLOCK_CLOSE: ReadonlyArray<readonly [string, RegExp | null]> = [
   ["plaintext", null],
 ];
 
-function skipRawBlock(html: string, from: number, limit: number, closeRe: RegExp | null): number {
-  if (!closeRe) return limit;
+function rawBlockCloseEnd(html: string, from: number, limit: number, closeRe: RegExp): number {
   closeRe.lastIndex = from;
   for (let end = closeRe.exec(html); end !== null; end = closeRe.exec(html)) {
-    if (end.index >= limit) return limit;
+    if (end.index >= limit) return -1;
     const afterName = end.index + end[0].length;
-    if (afterName >= limit) return limit;
+    if (afterName >= limit) return -1;
     if (!isTagBoundary(html.charCodeAt(afterName))) continue;
     const gt = html.indexOf(">", afterName);
-    return gt < 0 || gt >= limit ? limit : gt + 1;
+    return gt < 0 || gt >= limit ? -1 : gt + 1;
   }
-  return limit;
+  return -1;
 }
 
 function findTagEnd(html: string, from: number, limit: number): number {
@@ -229,31 +228,20 @@ function skipTemplateBlock(html: string, from: number, limit: number): number {
   return pos;
 }
 
-function advancePastMarkupAt(html: string, lt: number, limit: number): number {
-  if (html.startsWith("<!--", lt)) {
-    const end = html.indexOf("-->", lt + 4);
-    return end < 0 || end >= limit ? limit : end + 3;
-  }
-  const c1 = html.charCodeAt(lt + 1) | 0x20;
-  if (c1 === 0x74 && matchesTagNameAt(html, lt + 1, "template")) {
-    const gt = findTagEnd(html, lt + 9, limit);
-    return gt < 0 ? limit : skipTemplateBlock(html, gt + 1, limit);
-  }
-  for (const [name, closeRe] of RAW_BLOCK_CLOSE) {
-    if (matchesTagNameAt(html, lt + 1, name)) {
-      return skipRawBlock(html, lt + 1 + name.length, limit, closeRe);
-    }
-  }
-  const gt = findTagEnd(html, lt + 1, limit);
-  return gt < 0 ? -1 : gt + 1;
-}
-
 const TAG_OPEN_RE = /<(link|meta)(?=[\t\n\f\r />])/gi;
 
 /**
  * Walks `<link>` and `<meta>` tags over text that arrives in pieces. An unfinished tag, comment
  * or raw block waits in the buffer for the next push.
  */
+type LinkScanPending =
+  | { kind: "comment" }
+  | { kind: "raw"; closeRe: RegExp }
+  | { kind: "template" }
+  | { kind: "tag" };
+
+const RAW_BLOCK_TAIL_CHARS = 16;
+
 export class LinkTagScanner {
   private html = "";
   private cursor = 0;
@@ -261,6 +249,8 @@ export class LinkTagScanner {
   private consumed = 0;
   private stopped = false;
   private metaCspSeen = false;
+  private pending: LinkScanPending | null = null;
+  private retryAt = 0;
 
   constructor(
     private readonly visit: (attrs: Map<string, string>) => boolean | void,
@@ -278,6 +268,14 @@ export class LinkTagScanner {
   push(chunk: string): void {
     if (this.stopped || chunk.length === 0) return;
     this.html += chunk;
+    if (
+      this.pending !== null &&
+      (this.pending.kind === "template" || this.pending.kind === "tag") &&
+      this.html.length < this.retryAt &&
+      this.consumed + this.html.length < MAX_SCAN_HTML_CHARS
+    ) {
+      return;
+    }
     this.process(false);
   }
 
@@ -299,21 +297,51 @@ export class LinkTagScanner {
     const total = this.consumed + html.length;
     const capped = total >= MAX_SCAN_HTML_CHARS;
     const limit = Math.min(total, MAX_SCAN_HTML_CHARS) - this.consumed;
+    const done = final || capped;
     if (limit <= 0) {
-      this.cursor = 0;
-      this.searchFrom = 0;
       if (capped) this.stopped = true;
       return;
     }
+
+    if (this.pending !== null) {
+      const pending = this.pending;
+      if (pending.kind === "comment") {
+        const end = html.indexOf("-->", 0);
+        if (end < 0 || end >= limit) {
+          if (done) this.stopped = true;
+          return;
+        }
+        this.pending = null;
+        if (end + 3 > limit) {
+          this.stopped = true;
+          return;
+        }
+        this.cursor = end + 3;
+        this.searchFrom = end + 3;
+      } else if (pending.kind === "raw") {
+        const end = rawBlockCloseEnd(html, 0, limit, pending.closeRe);
+        if (end < 0) {
+          if (done) this.stopped = true;
+          return;
+        }
+        this.pending = null;
+        this.cursor = end;
+        this.searchFrom = end;
+      } else {
+        this.pending = null;
+        this.cursor = 0;
+        this.searchFrom = 0;
+      }
+    }
+
     let cursor = this.cursor;
     if (cursor >= limit) {
-      this.cursor = limit;
-      this.searchFrom = limit;
+      this.cursor = cursor;
+      this.searchFrom = cursor;
       if (capped) this.stopped = true;
       return;
     }
     let searchFrom = Math.min(Math.max(this.searchFrom, cursor), limit);
-    const done = final || capped;
     const re = TAG_OPEN_RE;
     re.lastIndex = searchFrom;
     for (let match = re.exec(html); match !== null; match = re.exec(html)) {
@@ -327,21 +355,14 @@ export class LinkTagScanner {
           cursor = pos;
           break;
         }
-        const next = advancePastMarkupAt(html, lt, limit);
-        if (next < 0) {
-          if (!done) {
-            this.cursor = lt;
-            this.searchFrom = lt;
-            return;
-          }
-          this.cursor = limit;
-          this.searchFrom = limit;
-          this.stopped = true;
-          return;
-        }
-        if (next >= limit && !done) {
+        const next = this.advanceMarkup(html, lt, limit, done);
+        if (next === -2) {
           this.cursor = lt;
           this.searchFrom = lt;
+          return;
+        }
+        if (next < 0 || next > limit) {
+          this.stopped = true;
           return;
         }
         cursor = next;
@@ -354,6 +375,7 @@ export class LinkTagScanner {
         if (!done) {
           this.cursor = pos;
           this.searchFrom = pos;
+          this.enterRetry("tag", html.length - pos);
           return;
         }
         break;
@@ -365,43 +387,31 @@ export class LinkTagScanner {
           this.metaCspSeen = true;
           if (this.onMetaCsp?.() === false) {
             this.stopped = true;
-            this.cursor = cursor;
-            this.searchFrom = cursor;
             return;
           }
         }
       } else if (this.visit(attrs) === false) {
         this.stopped = true;
-        this.cursor = cursor;
-        this.searchFrom = cursor;
         return;
       }
       re.lastIndex = cursor;
       searchFrom = cursor;
     }
 
-    // Advance past markup after the last match so consumed text can be dropped.
     while (cursor < limit) {
       const lt = html.indexOf("<", cursor);
       if (lt < 0) {
         cursor = limit;
         break;
       }
-      const next = advancePastMarkupAt(html, lt, limit);
-      if (next < 0) {
-        if (!done) {
-          this.cursor = lt;
-          this.searchFrom = lt;
-          return;
-        }
-        this.cursor = limit;
-        this.searchFrom = limit;
-        this.stopped = true;
-        return;
-      }
-      if (next >= limit && !done) {
+      const next = this.advanceMarkup(html, lt, limit, done);
+      if (next === -2) {
         this.cursor = lt;
         this.searchFrom = lt;
+        return;
+      }
+      if (next < 0 || next > limit) {
+        this.stopped = true;
         return;
       }
       cursor = next;
@@ -409,6 +419,52 @@ export class LinkTagScanner {
     this.cursor = cursor;
     this.searchFrom = cursor;
     if (capped) this.stopped = true;
+  }
+
+  private enterRetry(kind: "template" | "tag", length: number): void {
+    this.pending = { kind };
+    this.retryAt = Math.max(1, length * 2);
+  }
+
+  private advanceMarkup(html: string, lt: number, limit: number, done: boolean): number {
+    if (html.startsWith("<!--", lt)) {
+      const end = html.indexOf("-->", lt + 4);
+      if (end >= 0 && end < limit) return end + 3;
+      if (done) return -1;
+      this.pending = { kind: "comment" };
+      return -2;
+    }
+    const c1 = html.charCodeAt(lt + 1) | 0x20;
+    if (c1 === 0x74 && matchesTagNameAt(html, lt + 1, "template")) {
+      const gt = findTagEnd(html, lt + 9, limit);
+      if (gt < 0) {
+        if (done) return -1;
+        this.enterRetry("template", html.length - lt);
+        return -2;
+      }
+      const next = skipTemplateBlock(html, gt + 1, limit);
+      if (next < limit) return next;
+      if (done) return -1;
+      this.enterRetry("template", html.length - lt);
+      return -2;
+    }
+    for (const [name, closeRe] of RAW_BLOCK_CLOSE) {
+      if (matchesTagNameAt(html, lt + 1, name)) {
+        if (closeRe === null) return -1;
+        const end = rawBlockCloseEnd(html, lt + 1 + name.length, limit, closeRe);
+        if (end >= 0) return end;
+        if (done) return -1;
+        this.pending = { kind: "raw", closeRe };
+        return -2;
+      }
+    }
+    const gt = findTagEnd(html, lt + 1, limit);
+    if (gt < 0) {
+      if (done) return -1;
+      this.enterRetry("tag", html.length - lt);
+      return -2;
+    }
+    return gt + 1;
   }
 
   private compact(): void {
@@ -420,18 +476,30 @@ export class LinkTagScanner {
       return;
     }
     const drop = this.cursor;
-    if (drop <= 0) return;
-    if (drop >= this.html.length) {
-      this.consumed += this.html.length;
-      this.html = "";
+    if (drop > 0) {
+      if (drop >= this.html.length) {
+        this.consumed += this.html.length;
+        this.html = "";
+        this.cursor = 0;
+        this.searchFrom = 0;
+      } else {
+        this.html = this.html.slice(drop);
+        this.consumed += drop;
+        this.cursor = 0;
+        this.searchFrom = Math.max(0, this.searchFrom - drop);
+      }
+    }
+    if (
+      this.pending !== null &&
+      (this.pending.kind === "comment" || this.pending.kind === "raw") &&
+      this.html.length > RAW_BLOCK_TAIL_CHARS
+    ) {
+      const cut = this.html.length - RAW_BLOCK_TAIL_CHARS;
+      this.html = this.html.slice(cut);
+      this.consumed += cut;
       this.cursor = 0;
       this.searchFrom = 0;
-      return;
     }
-    this.html = this.html.slice(drop);
-    this.consumed += drop;
-    this.cursor = 0;
-    this.searchFrom = Math.max(0, this.searchFrom - drop);
   }
 }
 
