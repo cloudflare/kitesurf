@@ -29,7 +29,7 @@ pub use data::{
 };
 pub(crate) use data::{RegExpLookups, RegExpProtocol};
 pub use elements::{ElementsArena, ElementsKind, SparseElements};
-pub(crate) use ordered::{Entry, MapData, SetData};
+pub(crate) use ordered::{Entry, MapData, OrderedTable, SetData};
 pub(crate) use promise::{
     AsyncQueue, AsyncRequest, AsyncStage, AsyncState, CombinatorKind, Completion, ElementOutcome,
     NativeSlots, Phase, Reaction, ReactionTarget,

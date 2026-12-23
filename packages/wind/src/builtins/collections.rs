@@ -30,9 +30,7 @@ use crate::error::ErrorKind;
 use crate::heap::{Entry, FLAG_CTOR, MapData, ObjHeader, ObjectKind, SetData, SlabClass};
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::{
-    NativeFnPtr, Vm, array_from_values, get_element, get_property, set_element, with_callback,
-};
+use crate::vm::{NativeFnPtr, Vm, array_from_values, get_property, set_element, with_callback};
 use keyed::{canonical_key, clear, lookup, map_store, next_entry, remove, set_add_value, size};
 use weak::{
     ACCESSOR_FLAGS, HIDDEN_ITER_PROTO, Host, MAP_ENTRIES, MAP_KEYS, MAP_VALUES, METHOD_FLAGS,
@@ -72,75 +70,31 @@ fn alloc_set_instance(vm: &mut Vm, proto: ObjectId, data: SetData) -> Value {
 fn map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     require_new(vm, this, "Map")?;
     let proto = ctor_proto(vm, host, this, "Map")?;
+    let iterable = arg(args, 0);
+    if iterable.is_undefined() || iterable.is_null() {
+        return Ok(alloc_map_instance(vm, proto));
+    }
     let base = vm.enter_roots();
     let map = alloc_map_instance(vm, proto);
     vm.root_temp(map);
-    let outcome = (|| -> R<()> {
-        let iterable = arg(args, 0);
-        if iterable.is_undefined() || iterable.is_null() {
-            return Ok(());
-        }
-        let adder_atom = vm.atoms.intern("set");
-        let adder = get_property(vm, host, map, adder_atom)?;
-        if !is_callable_value(vm, adder) {
-            return Err(err(ErrorKind::TypeError, "Map set method is not callable"));
-        }
-        for_each_iterable(vm, host, iterable, |vm, host, entry| {
-            if entry.as_object().is_none() {
-                let message = format!(
-                    "Iterator value {} is not an entry object",
-                    crate::builtins::describe::value_text(vm, entry)
-                );
-                return Err(err(ErrorKind::TypeError, &message));
-            }
-            let inner = vm.enter_roots();
-            let step = (|| -> R<()> {
-                let key = get_element(vm, host, entry, Value::from_i32(0))?;
-                vm.root_temp(key);
-                let value = get_element(vm, host, entry, Value::from_i32(1))?;
-                vm.root_temp(value);
-                vm.call_value(adder, map, &[key, value], host)?;
-                Ok(())
-            })();
-            vm.exit_roots(inner);
-            step
-        })
-    })();
-    let result = match outcome {
-        Ok(()) => Ok(map),
-        Err(error) => Err(error),
-    };
+    let outcome = iterable_fast::fill_map(vm, host, map, proto, iterable, map_set);
     vm.exit_roots(base);
-    result
+    outcome.map(|()| map)
 }
 
 fn set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     require_new(vm, this, "Set")?;
     let proto = ctor_proto(vm, host, this, "Set")?;
+    let iterable = arg(args, 0);
+    if iterable.is_undefined() || iterable.is_null() {
+        return Ok(alloc_set_instance(vm, proto, SetData::default()));
+    }
     let base = vm.enter_roots();
     let set = alloc_set_instance(vm, proto, SetData::default());
     vm.root_temp(set);
-    let outcome = (|| -> R<()> {
-        let iterable = arg(args, 0);
-        if iterable.is_undefined() || iterable.is_null() {
-            return Ok(());
-        }
-        let adder_atom = vm.atoms.intern("add");
-        let adder = get_property(vm, host, set, adder_atom)?;
-        if !is_callable_value(vm, adder) {
-            return Err(err(ErrorKind::TypeError, "Set add method is not callable"));
-        }
-        for_each_iterable(vm, host, iterable, |vm, host, value| {
-            vm.call_value(adder, set, &[value], host)?;
-            Ok(())
-        })
-    })();
-    let result = match outcome {
-        Ok(()) => Ok(set),
-        Err(error) => Err(error),
-    };
+    let outcome = iterable_fast::fill_set(vm, host, set, proto, iterable, set_add);
     vm.exit_roots(base);
-    result
+    outcome.map(|()| set)
 }
 
 #[rustfmt::skip]

@@ -141,6 +141,17 @@ pub(super) fn global_proto(vm: &mut Vm, host: Host<'_>, name: &str) -> R<ObjectI
 }
 
 pub(super) fn ctor_proto(vm: &mut Vm, host: Host<'_>, this: Value, name: &str) -> R<ObjectId> {
+    if let Some(id) = this.as_object() {
+        let header = vm.heap.header(id);
+        if header.kind == ObjectKind::NativeFn
+            && header.shape != ShapeId::PROXY
+            && let Some(entry) = crate::builtins::object::own_entry(vm, id, Atom::PROTOTYPE)
+            && !entry.flags.is_accessor()
+            && let Some(proto) = entry.value.as_object()
+        {
+            return Ok(proto);
+        }
+    }
     let proto_atom = Atom::PROTOTYPE;
     if let Some(id) = get_property(vm, host, this, proto_atom)?.as_object() {
         return Ok(id);

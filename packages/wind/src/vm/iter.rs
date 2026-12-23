@@ -51,7 +51,7 @@ fn state_root_values(state: &IteratorState) -> Vec<Value> {
 mod async_fn;
 mod async_gen;
 mod builtin;
-pub(crate) use builtin::{advance_builtin, iterator_ids};
+pub(crate) use builtin::{advance_builtin, is_intact as arrays_are_intact, iterator_ids};
 pub(super) use builtin::{Advanced, BuiltinIter, KnownIteration, run_builtin, step_pair};
 mod create;
 pub(crate) use create::remember_generators;

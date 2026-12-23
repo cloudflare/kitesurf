@@ -48,7 +48,7 @@ mod keyed;
 pub use iter::plain_array_items;
 pub(crate) use iter::{GenOp, advance_builtin, generator_method, iterator_ids};
 pub(crate) use iter::{iter_result_shape, make_iter_result, remember_generators};
-pub(crate) use iter::{array_from_values, new_array, object_with};
+pub(crate) use iter::{array_from_values, arrays_are_intact, new_array, object_with};
 pub(crate) mod lazy;
 mod loop_ops;
 pub(crate) mod ops;
