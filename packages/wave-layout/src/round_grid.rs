@@ -120,10 +120,12 @@ impl RoundBackup {
         }
     }
 
+    /// Give back room when there is much of it. Each list moves for that, and grows by an eighth.
     fn trim(&mut self) {
-        self.rects.shrink_to_fit();
-        self.ids.shrink_to_fit();
-        self.slots.shrink_to_fit();
+        if self.rects.capacity() - self.rects.len() > self.rects.len() / 4 {
+            self.rects.shrink_to_fit();
+            self.ids.shrink_to_fit();
+        }
     }
 
     fn remove_slot(&mut self, at: usize) {

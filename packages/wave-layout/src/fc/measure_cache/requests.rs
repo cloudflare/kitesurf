@@ -96,6 +96,10 @@ pub(super) struct Requests {
 }
 
 impl Requests {
+    pub(super) fn len(&self) -> usize {
+        self.by_box.len()
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.by_box.is_empty() && self.lost.0.is_empty()
     }

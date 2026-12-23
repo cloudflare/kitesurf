@@ -246,7 +246,11 @@ impl MeasureCache {
     }
 
     /// Drop stale requests, give back map and pool room, and shrink maps that grew for old entries.
-    pub(crate) fn finish_pass(&mut self) {
+    /// This reads all of them, so a pass that laid out only a few boxes leaves it to a later one.
+    pub(crate) fn finish_pass(&mut self, laid_out: usize) {
+        if laid_out < self.requests.len() / 4 {
+            return;
+        }
         let from = |id: BoxId| valid_from_at(&self.valid_from, id);
         self.requests.finish_pass(from);
         self.shrink_probed_values();
