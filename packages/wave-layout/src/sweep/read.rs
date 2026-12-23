@@ -7,11 +7,13 @@
 use std::mem::size_of;
 
 use smallvec::SmallVec;
+use style::selector_parser::PseudoElement;
 use wave_dom::{Document, NodeId};
 
 use super::flow::resolve_in;
 use super::record::{
-    BlockRecord, Chunks, Origin, NO_RECORD, RECORD_ANONYMOUS, RECORD_DEAD, RECORD_POSITIONED,
+    BlockRecord, Chunks, Origin, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_BEFORE,
+    RECORD_DEAD, RECORD_POSITIONED,
 };
 use super::styles::Styles;
 use super::walk::Records;
@@ -19,7 +21,9 @@ use crate::fc::block::resolve_edges;
 use crate::fragment::inset_rect;
 use crate::geometry::{Direction, PhysicalEdges, PhysicalPoint, PhysicalRect, WritingMode};
 use crate::round_grid::LAYOUT_UNIT;
-use crate::style_extract::BoxStyle;
+use crate::style_extract::{
+    extract_box_style, BoxStyle, DisplayMode, FloatSide, PositionKind,
+};
 use crate::view::{Edges, Rounded};
 
 const EMPTY: u32 = u32::MAX;
@@ -143,10 +147,14 @@ impl NodeIndex {
     }
 }
 
-/// The sweep's style table with one style id per block record.
+/// A style id that points into `ReadStyles::extra` rather than the sweep's table.
+const EXTRA: u32 = 1 << 31;
+
+/// The sweep's style table with one style per block record.
 pub(crate) struct ReadStyles<'a> {
     styles: Styles<'a>,
     ids: Vec<u32>,
+    extra: Vec<BoxStyle>,
 }
 
 impl<'a> ReadStyles<'a> {
@@ -159,13 +167,75 @@ impl<'a> ReadStyles<'a> {
                 }
             }
         }
-        Self { styles, ids }
+        let mut read = Self {
+            styles,
+            ids,
+            extra: Vec::new(),
+        };
+        let mut progress = true;
+        while progress {
+            progress = false;
+            for (id, block) in records.blocks.live() {
+                if read.ids[id as usize] != u32::MAX {
+                    continue;
+                }
+                let style = read.missing_style(doc, block);
+                if let Some(style) = style {
+                    read.ids[id as usize] = read.push_extra(style);
+                    progress = true;
+                }
+            }
+        }
+        read
+    }
+
+    fn push_extra(&mut self, style: BoxStyle) -> u32 {
+        let id = EXTRA | self.extra.len() as u32;
+        self.extra.push(style);
+        id
+    }
+
+    fn missing_style(&self, doc: &Document, block: &BlockRecord) -> Option<BoxStyle> {
+        if block.flags & (RECORD_BEFORE | RECORD_AFTER) != 0 {
+            let pseudo = if block.flags & RECORD_BEFORE != 0 {
+                PseudoElement::Before
+            } else {
+                PseudoElement::After
+            };
+            let computed = doc.probe_pseudo_style(block.node, pseudo)?;
+            return Some(extract_box_style(&computed));
+        }
+        if block.flags & RECORD_ANONYMOUS != 0 {
+            let parent = self.style(block.parent)?;
+            return Some(BoxStyle::inherited_for_anonymous(parent, DisplayMode::Block));
+        }
+        if doc.element(block.node).is_none() && doc.text(block.node).is_some() {
+            let parent = self.style(block.parent)?;
+            return Some(text_style(parent));
+        }
+        None
     }
 
     fn style(&self, record: u32) -> Option<&BoxStyle> {
         let id = *self.ids.get(record as usize)?;
-        (id != u32::MAX).then(|| &self.styles.get(id).style)
+        if id == u32::MAX {
+            return None;
+        }
+        if id & EXTRA != 0 {
+            return self.extra.get((id & !EXTRA) as usize);
+        }
+        Some(&self.styles.get(id).style)
     }
+}
+
+fn text_style(base: &BoxStyle) -> BoxStyle {
+    if base.display == DisplayMode::Inline
+        && base.position == PositionKind::Static
+        && base.float == FloatSide::None
+    {
+        return base.clone();
+    }
+    super::generated::inline_text_style(base)
 }
 
 /// Geometry over the sweep's block records.

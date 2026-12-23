@@ -950,7 +950,7 @@ fn marker_image_style(base: &BoxStyle, inside: bool) -> BoxStyle {
 }
 
 /// The text style of generated content, as `Builder::text_style_for` gives it.
-fn inline_text_style(base: &BoxStyle) -> BoxStyle {
+pub(super) fn inline_text_style(base: &BoxStyle) -> BoxStyle {
     if base.display == DisplayMode::Inline
         && base.position == crate::style_extract::PositionKind::Static
         && base.float == crate::style_extract::FloatSide::None

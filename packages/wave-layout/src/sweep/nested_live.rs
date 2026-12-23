@@ -17,7 +17,9 @@ use crate::style_extract::{BoxStyle, ClearSide};
 use crate::sweep::flow::{resolve_in, Strut, Used, FRAME_HAS_BLOCKS, FRAME_TOP_OPEN};
 use crate::sweep::intrinsic;
 use crate::sweep::island::{Island, Reason};
-use crate::sweep::record::{ParagraphRecord, NO_BASELINE, RECORD_ANONYMOUS, RECORD_ISLAND};
+use crate::sweep::record::{
+    ParagraphRecord, NO_BASELINE, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_BEFORE, RECORD_ISLAND,
+};
 use crate::sweep::walk::Top;
 use crate::BoxId;
 
@@ -181,7 +183,12 @@ impl Sweep<'_, '_> {
         let mut old = self.live_flow(index, id, Reason::Generated)?;
         old.rect.x = parent.used.edge_left + used.margin_left + used.shift.0;
         let record = self.push_island_at(parent.record, parent.node, &old);
-        self.records.blocks.get_mut(record)?.flags |= RECORD_ANONYMOUS;
+        let pseudo_flag = match pseudo {
+            PseudoElement::Before => RECORD_BEFORE,
+            PseudoElement::After => RECORD_AFTER,
+            _ => 0,
+        };
+        self.records.blocks.get_mut(record)?.flags |= RECORD_ANONYMOUS | pseudo_flag;
         self.state.frames[index].flags |= FRAME_HAS_BLOCKS;
         let top = Top {
             node: None,
