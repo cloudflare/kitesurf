@@ -18,6 +18,7 @@ mod fragment_index;
 mod inline_style;
 pub mod parse;
 mod linked_rules;
+mod media_flips;
 mod presentational_hints;
 #[cfg(test)]
 mod restyle_reads_tests;
@@ -951,6 +952,7 @@ impl Document {
     }
 
     fn rebuild_device_and_dirty_styles(&mut self) {
+        let had_settled_styles = self.has_settled_styles();
         let old_viewport_size = self.stylist.device().au_viewport_size();
         let old_color_scheme = self.stylist.device().color_scheme();
         let old_media_data = self.stylist.device().media_data().clone();
@@ -993,6 +995,10 @@ impl Document {
                 old_device.as_ref().expect("old device for origins"),
                 self.stylist.device(),
             );
+        let flipped_rules = old_device
+            .as_ref()
+            .filter(|_| had_settled_styles)
+            .and_then(|old_device| self.flipped_rules(origins, &guard, old_device));
         let mut shadow_rules_need_epoch = false;
         if self.has_shadow_roots() {
             let shadow_device = make_stylo_device(
@@ -1046,7 +1052,10 @@ impl Document {
             }
             self.invalidate_viewport_unit_styles();
         }
-        if !origins.is_empty() {
+        if let Some(rules) = &flipped_rules {
+            self.restyle_flipped(rules);
+        }
+        if !origins.is_empty() && flipped_rules.is_none() {
             self.full_restyle_needed = true;
         } else if color_scheme_changed {
             self.recascade_styles();

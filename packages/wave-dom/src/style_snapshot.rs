@@ -109,7 +109,7 @@ impl Document {
         None
     }
 
-    fn has_computed_style(&self, node: NodeId) -> bool {
+    pub(crate) fn has_computed_style(&self, node: NodeId) -> bool {
         self.element(node)
             .is_some_and(|el| el.stylo_data.borrow().styles.get_primary().is_some())
     }
