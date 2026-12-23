@@ -1087,15 +1087,19 @@ export function installGlobals(
         },
       };
       // The window has its own read-only `screen`, so a plain write to it would throw.
-      for (const target of [globalThis, win]) {
-        Object.defineProperty(target, "screen", {
-          configurable: true,
-          enumerable: true,
-          get() {
-            return screenStub;
-          },
-        });
-      }
+      const defineScreen = (descriptor: PropertyDescriptor) => {
+        for (const target of [globalThis, win]) {
+          Object.defineProperty(target, "screen", {
+            configurable: true,
+            enumerable: true,
+            ...descriptor,
+          });
+        }
+      };
+      defineScreen({
+        get: () => screenStub,
+        set: (value: unknown) => defineScreen({ value, writable: true }),
+      });
     } catch {}
     // Publish through the shim-global view, not WorkerGlobalScope's typed event methods.
     ksGlobalByKey.addEventListener = win.addEventListener.bind(win);
