@@ -20,6 +20,7 @@ import {
   newResponse,
   readerRead,
   requestHeaders,
+  responseArrayBuffer,
   responseBody,
   responseHeaderGet,
   responseHeaders,
@@ -33,6 +34,7 @@ import { takeTrustedRequestMeta } from "./trusted-fetch.ts";
 import { routeViaSession } from "./session-outbound.ts";
 import { extractMimeType, serializeMimeType, setBlobMimeType } from "./mime-type.ts";
 import { determineReferrer, parseReferrerPolicy } from "@kitesurf/script-gate/referrer-policy";
+import { integrityMatches, parseIntegrity } from "@kitesurf/script-gate/sri";
 
 // Capture before page code can replace Reflect.apply.
 // Iterator calls keep the page-supplied method's receiver.
@@ -2673,6 +2675,62 @@ function blobUrlResponse(
   return response;
 }
 
+// Reconstructs a buffered response after SRI verification so callers can still consume its body
+// while preserving status, immutable headers, URL, redirected flag, and response type.
+function rebuildResponseWithBody(response: Response, bytes: Uint8Array): Response {
+  const ownStatus = Object.getOwnPropertyDescriptor(response, "status")?.value;
+  const status = typeof ownStatus === "number" ? ownStatus : responseStatus(response);
+  const initStatus = status >= 200 && status <= 599 ? status : 200;
+  const statusText = String(Reflect.get(response, "statusText") ?? "");
+  const ownHeaders = Object.getOwnPropertyDescriptor(response, "headers")?.value;
+  const sourceHeaders =
+    ownHeaders && typeof ownHeaders === "object"
+      ? (ownHeaders as Headers)
+      : responseHeaders(response);
+  const headers = newHeaders();
+  for (const [name, value] of hdrEntries(sourceHeaders)) {
+    hdrAppend(headers, name, value);
+  }
+  const url = String(Reflect.get(response, "url") ?? "");
+  const redirected = Reflect.get(response, "redirected") === true;
+  const responseType = String(Reflect.get(response, "type") ?? "default");
+  const rebuilt = newResponse(bytes, { status: initStatus, statusText, headers });
+  const rebuiltHeaders = responseHeaders(rebuilt);
+  if (rebuiltHeaders) headerGuards.set(rebuiltHeaders, "immutable");
+  defineOwnValues(rebuilt, [
+    ["type", responseType],
+    ["url", url],
+    ["redirected", redirected],
+    ["status", status],
+    ["ok", status >= 200 && status <= 299],
+  ]);
+  setResponseStatusText(rebuilt, statusText);
+  return rebuilt;
+}
+
+// Fetch §main fetch step 23 + SRI §3.2: non-empty integrity metadata requires a basic or cors
+// response whose body bytes match the strongest recognized hash algorithm in the list.
+async function verifyResponseIntegrity(response: Response, integrity: string): Promise<Response> {
+  if (integrity === "") return response;
+  const responseType = String(Reflect.get(response, "type") ?? "");
+  if (responseType === "opaque" || responseType === "opaqueredirect") {
+    cancelResponseBody(response);
+    throw new TypeError("Failed to fetch");
+  }
+  const parsed = parseIntegrity(integrity);
+  if (parsed.length === 0) return response;
+  if (responseBody(response) === null) {
+    const matched = await integrityMatches(new NativeBufferUint8Array(0), parsed);
+    if (!matched) throw new TypeError("Failed to fetch");
+    return response;
+  }
+  const raw = await responseArrayBuffer(response);
+  const bytes = new NativeBufferUint8Array(raw);
+  const matched = await integrityMatches(bytes, parsed);
+  if (!matched) throw new TypeError("Failed to fetch");
+  return rebuildResponseWithBody(response, bytes);
+}
+
 export function installFetchShim(): void {
   installHeadersShim();
   // Page script may replace the Request global; fetch must still recognise a request built with
@@ -2722,13 +2780,19 @@ export function installFetchShim(): void {
       if (earlySignal?.aborted) throw abortReason(earlySignal);
     }
     if (DATA_URL_PATTERN.test(resolvedUrl)) {
-      return dataUrlResponse(resolvedUrl, requestMethod);
+      return await verifyResponseIntegrity(
+        dataUrlResponse(resolvedUrl, requestMethod),
+        fields.integrity,
+      );
     }
     if (BLOB_URL_PATTERN.test(resolvedUrl)) {
       const initHeaders = init && isObjectLike(init) ? Reflect.get(init, "headers") : undefined;
       const blobRequestHeaders = newHeaders(initHeaders ?? inputRequest?.headers);
       const requestBlob = inputRequest ? requestBlobs.get(inputRequest) : undefined;
-      return blobUrlResponse(resolvedUrl, requestMethod, blobRequestHeaders, requestBlob);
+      return await verifyResponseIntegrity(
+        blobUrlResponse(resolvedUrl, requestMethod, blobRequestHeaders, requestBlob),
+        fields.integrity,
+      );
     }
     const origin = state.documentOrigin;
     // Fetch §main fetch: mode "same-origin" is a network error before egress when the target is
@@ -2911,8 +2975,10 @@ export function installFetchShim(): void {
         });
       } catch {}
     }
+    if ((response.type as string) === "opaqueredirect") {
+      return await verifyResponseIntegrity(response, fields.integrity);
+    }
     try {
-      if ((response.type as string) === "opaqueredirect") return response;
       const finalRequestUrl = followed.url || requestUrlString(resolved, inputRequest);
       let computedType: "basic" | "cors" | "opaque" = "basic";
       if (DATA_URL_PATTERN.test(finalRequestUrl)) {
@@ -2947,16 +3013,17 @@ export function installFetchShim(): void {
           ]);
         } catch {}
         setResponseStatusText(opaque, "");
-        return opaque;
+        response = opaque;
+      } else {
+        Object.defineProperty(response, "type", {
+          value: computedType,
+          configurable: true,
+          enumerable: true,
+          writable: false,
+        });
       }
-      Object.defineProperty(response, "type", {
-        value: computedType,
-        configurable: true,
-        enumerable: true,
-        writable: false,
-      });
     } catch {}
-    return response;
+    return await verifyResponseIntegrity(response, fields.integrity);
   };
 
   (globalThis as { fetch: typeof fetch }).fetch = async function fetch(
