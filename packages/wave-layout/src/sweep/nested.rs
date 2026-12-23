@@ -26,7 +26,7 @@ pub(in crate::sweep) use self::live::{children, Child};
 pub(in crate::sweep) use self::stats::Stats;
 use super::{PositionedRecord, Records, Sweep, Top, NO_BASELINE, NO_RECORD};
 use crate::sweep::lines::{copy_ranges, AtomicRange, ExclusionRange};
-use crate::fc::inline::{AtomicSpec, Lines};
+use crate::fc::inline::AtomicSpec;
 use crate::context::FloatExclusion;
 use crate::sweep::replaced;
 use crate::box_tree::BoxKind;
@@ -646,9 +646,8 @@ impl Given {
 #[derive(Clone, Copy)]
 pub(in crate::sweep) struct CellLine {
     pub(in crate::sweep) first: NodeId,
-    pub(in crate::sweep) max_content: f32,
-    pub(in crate::sweep) lines: Lines,
-    pub(in crate::sweep) wrap: bool,
+    pub(in crate::sweep) start: u32,
+    pub(in crate::sweep) len: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -926,15 +925,25 @@ impl<'a> Sweep<'a, '_> {
         used: Used,
         line: CellLine,
     ) -> Option<u32> {
-        let lines = line.lines;
-        if line.max_content > used.width || lines.count != 1 || lines.height <= 0.0 {
+        let (address, hash) = {
+            let entry = self.styles.get(style);
+            (
+                entry.address,
+                entry.hash ^ u64::from(used.width.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            )
+        };
+        let lines = {
+            let entry = self.styles.get(style);
+            self.finder
+                .saved_lines(&entry.style, address, line.start, line.len, used.width)?
+        };
+        if lines.height <= 0.0 {
             return None;
         }
         let record = self.records.blocks.len();
-        let entry = self.styles.get(style);
-        let hash = entry.hash ^ u64::from(used.width.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let y = used.edge_top;
-        let baseline = y + lines.first.1;
+        let first_baseline = y + (lines.first.0 + lines.first.1);
+        let last_baseline = y + (lines.last.0 + lines.last.1);
         let content = used
             .height
             .unwrap_or(lines.height)
@@ -951,28 +960,23 @@ impl<'a> Sweep<'a, '_> {
             y: 0.0,
             width: used.width + used.edges_x,
             height,
-            first_baseline: baseline,
-            last_baseline: baseline,
+            first_baseline,
+            last_baseline,
             margin_top: used.margin_top,
             margin_bottom: used.margin_bottom,
             reach_top: 0.0f32.min(y),
             reach_bottom: (y + lines.height).max(0.0).max(height),
             key: [hash as u32, (hash >> 32) as u32],
         });
-        let widths = if line.wrap {
-            lines.widths
-        } else {
-            [used.width, used.width]
-        };
         self.records.paragraphs.push(ParagraphRecord {
             block: record,
             first: line.first,
-            lines: 1,
+            lines: lines.count,
             y,
             height: lines.height,
             first_baseline: lines.first.0 + lines.first.1,
             last_baseline: lines.last.0 + lines.last.1,
-            widths,
+            widths: lines.widths,
         });
         self.records.stats.handled += 1;
         Some(record)

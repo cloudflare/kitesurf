@@ -539,4 +539,21 @@ impl<'t> LineFinder<'t> {
         self.shaper_misses += self.text.shaper.cache_misses().saturating_sub(misses);
         result
     }
+
+    /// Keep the quick items of the last widths paragraph for its layout at another width.
+    pub(crate) fn save_cell_items(&mut self) -> (u32, u32) {
+        quick::save_items(&mut self.quick)
+    }
+
+    /// The lines of saved items of a paragraph at `inline`.
+    pub(crate) fn saved_lines(
+        &mut self,
+        style: &BoxStyle,
+        style_addr: usize,
+        start: u32,
+        len: u32,
+        inline: f32,
+    ) -> Option<Lines> {
+        quick::saved_lines(&mut self.quick, style, style_addr, start, len, inline)
+    }
 }

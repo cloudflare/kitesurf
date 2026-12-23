@@ -114,7 +114,6 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
     fn intrinsic(&mut self, item: usize) -> (f32, f32) {
         let id = self.parts.items[item];
         let node = self.items.children[item].node.node_id;
-        let wrap = self.items.children[item].style.white_space.allows_wrap();
         let fast = {
             let sweep = &mut *self.items.sweep;
             node.and_then(|node| {
@@ -129,15 +128,10 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
                     )
                     .ok()
                     .map(|(sizes, line)| {
-                        if let Some((lines, first)) = line {
+                        if let Some(((start, len), first)) = line {
                             sweep.work.cell_lines.insert(
                                 id,
-                                CellLine {
-                                    first,
-                                    max_content: sizes.max_content,
-                                    lines,
-                                    wrap,
-                                },
+                                CellLine { first, start, len },
                             );
                         }
                         sizes

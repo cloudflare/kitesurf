@@ -159,7 +159,7 @@ pub(super) fn cell_widths<'a>(
     cache: &mut Cache,
     node: NodeId,
     space: &ConstraintSpace,
-) -> Result<(IntrinsicSizes, Option<(Lines, NodeId)>), Reason> {
+) -> Result<(IntrinsicSizes, Option<((u32, u32), NodeId)>), Reason> {
     if space.quirks_mode {
         return Err(Reason::Unsupported);
     }
@@ -275,8 +275,8 @@ pub(super) fn cell_widths<'a>(
     own.ignore_preferred_inline |= ignore;
     let (result, line) = widths_line(doc, styles, finder, cache, node, &own);
     let sizes = result?;
-    let line = line.filter(|line| {
-        line.count == 1
+    let line = line.filter(|_| {
+        only_text.is_some()
             && {
                 let entry = styles.get(style_id);
                 let style = &entry.style;
@@ -295,7 +295,8 @@ pub(super) fn cell_widths<'a>(
                 UnicodeBidi::Normal | UnicodeBidi::Isolate
             )
     });
-    Ok((sizes, line.zip(only_text)))
+    let line = line.map(|_| (finder.save_cell_items(), only_text.unwrap_or(node)));
+    Ok((sizes, line))
 }
 
 impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {

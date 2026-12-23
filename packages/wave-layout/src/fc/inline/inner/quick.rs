@@ -306,6 +306,7 @@ pub(super) struct Quick {
     pub(super) breaks: Vec<BreakOpportunity>,
     probe_breaks: Vec<BreakOpportunity>,
     pub(super) items: Vec<QItem>,
+    saved: Vec<QItem>,
     shaped: ShapedBuffer,
     stack: Vec<Frame>,
     children: Vec<NodeId>,
@@ -332,6 +333,7 @@ impl Quick {
             breaks: Vec::new(),
             probe_breaks: Vec::new(),
             items: Vec::new(),
+            saved: Vec::new(),
             shaped: ShapedBuffer::default(),
             stack: Vec::new(),
             children: Vec::new(),
@@ -1820,8 +1822,14 @@ pub(super) fn line_from_items(
     block_qs: u32,
     inline: f32,
 ) -> Lines {
+    let Quick {
+        items,
+        style_list,
+        alignment,
+        ..
+    } = quick;
     let (extents, indent) = {
-        let qs = &quick.style_list[block_qs as usize];
+        let qs = &style_list[block_qs as usize];
         (
             qs.extents,
             match style.text_indent {
@@ -1832,14 +1840,64 @@ pub(super) fn line_from_items(
     };
     let strut_height = extents.line_height.max(0.0);
     break_lines(
-        &mut quick.alignment,
-        &quick.items,
+        alignment,
+        items,
         inline,
         indent,
         strut_height,
         style.white_space.allows_wrap(),
         (extents.over, extents.under, extents.line_height),
     )
+}
+
+/// Keep the current items for a later width.
+pub(super) fn save_items(quick: &mut Quick) -> (u32, u32) {
+    let start = quick.saved.len() as u32;
+    quick.saved.extend_from_slice(&quick.items);
+    (start, quick.items.len() as u32)
+}
+
+/// The lines of the saved items of one paragraph at `inline`.
+pub(super) fn saved_lines(
+    quick: &mut Quick,
+    style: &BoxStyle,
+    style_addr: usize,
+    start: u32,
+    len: u32,
+    inline: f32,
+) -> Option<Lines> {
+    let Quick {
+        styles,
+        style_list,
+        saved,
+        alignment,
+        ..
+    } = quick;
+    let block_qs = *styles.get(&style_addr)?;
+    if !style_list[block_qs as usize].ok {
+        return None;
+    }
+    let items = saved.get(start as usize..(start + len) as usize)?;
+    let (extents, indent) = {
+        let qs = &style_list[block_qs as usize];
+        (
+            qs.extents,
+            match style.text_indent {
+                LengthPct::Px(px) => px,
+                _ => 0.0,
+            },
+        )
+    };
+    let strut_height = extents.line_height.max(0.0);
+    Some(break_lines(
+        alignment,
+        items,
+        inline,
+        indent,
+        strut_height,
+        style.white_space.allows_wrap(),
+        (extents.over, extents.under, extents.line_height),
+    ))
 }
 
 /// Try the quick path. `None` means that the full path must run.
