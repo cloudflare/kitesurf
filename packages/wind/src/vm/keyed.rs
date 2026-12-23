@@ -179,7 +179,7 @@ pub(super) fn has(vm: &mut Vm, object: ObjectId, key: Value) -> Option<bool> {
 
 /// Assigns `object[key] = value` if that calls nothing and is allowed. Otherwise this returns
 /// false and has changed nothing. The caller has made sure that it is not the global object.
-#[inline(never)]
+#[inline(always)]
 pub(super) fn write(vm: &mut Vm, object: ObjectId, key: Value, value: Value) -> bool {
     let header = vm.heap.header(object);
     if !is_plain(&header) {
