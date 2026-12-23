@@ -101,9 +101,6 @@ impl Sweep<'_, '_> {
         } else {
             run.obstacle.or_else(|| self.line_obstacle(index))
         };
-        if !run.atomics.is_empty() && !run.pieces.is_empty() {
-            why = why.or(Some(Reason::Floated));
-        }
         let mut placed = Vec::new();
         let mut mark = None;
         if !run.atomics.is_empty() && why.is_none() {
@@ -474,7 +471,10 @@ impl Sweep<'_, '_> {
             (text, entry.role)
         };
         let mut seen = None;
-        let lines = if run.pieces.is_empty() || !run.positioned.is_empty() {
+        let lines = if run.pieces.is_empty()
+            || !run.positioned.is_empty()
+            || !run.atomics.is_empty()
+        {
             let placed = placed_early.unwrap_or(0.0);
             let frame = &self.state.frames[index];
             let block_origin = frame.bfc_top + placed;
