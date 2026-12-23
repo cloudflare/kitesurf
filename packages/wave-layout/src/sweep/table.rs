@@ -104,6 +104,8 @@ pub(super) struct TableOut {
     pub(super) block_size: f32,
     /// The border-box inline size of the table.
     pub(super) inline_size: f32,
+    /// The block size of the top captions: where the grid of rows starts in the table's box.
+    pub(super) top: f32,
     pub(super) first_baseline: Option<f32>,
     pub(super) last_baseline: Option<f32>,
     /// Answers asked of `ItemSizes`: intrinsic sizes, then layouts.
@@ -728,6 +730,7 @@ pub(super) fn layout(
         break;
     }
     out.block_size = grid_border_bottom + bottom_total;
+    out.top = grid_border_top;
     out.inline_size = border_box_width;
     out.first_baseline = table_baseline;
     out.last_baseline = table_baseline;

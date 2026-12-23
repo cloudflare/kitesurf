@@ -303,13 +303,16 @@ fn emit(items: &mut Items<'_, '_, '_>, parts: &TableParts, out: &TableOut, laid:
             let record = start.block + sorted.blocks.len() as u32;
             index[i] = record;
             ends[i] = record + 1;
+            // The old grid fragment sits below the top captions, so its children's rectangles
+            // start there rather than at the table's border box.
+            let y = rect.y - origin.y - if parent == table { out.top } else { 0.0 };
             sorted.blocks.push(BlockRecord {
                 node,
                 parent,
                 end: record + 1,
                 flags: 0,
                 x: rect.x - origin.x,
-                y: rect.y - origin.y,
+                y,
                 width: rect.width,
                 height: rect.height,
                 first_baseline: NO_BASELINE,
@@ -432,7 +435,7 @@ fn cell_shifts(
         let pb = p[0] + p[2] + b[0] + b[2];
         let natural = (root.height - pb).max(0.0);
         let baseline = if root.first_baseline.is_nan() {
-            (natural - (b[2] + p[2])).max(b[0] + p[0])
+            (root.height - (b[2] + p[2])).max(b[0] + p[0])
         } else {
             root.first_baseline
         };
