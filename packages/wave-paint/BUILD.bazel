@@ -18,9 +18,18 @@ _DEPS = [
     "@crates//:stylo",
 ]
 
+# Exclude #[cfg(test)] files so test edits do not invalidate the library and
+# wasm builds; the test and lint targets keep the full glob below.
+_TEST_SRCS = [
+    "src/**/tests.rs",
+    "src/**/tests/**",
+    "src/**/*_tests.rs",
+    "src/**/*_tests/**",
+]
+
 rust_library(
     name = "wave_paint",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"], exclude = _TEST_SRCS),
     crate_name = "wave_paint",
     crate_root = "src/lib.rs",
     edition = "2021",
