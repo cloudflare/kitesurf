@@ -12,7 +12,6 @@ use crate::builtins::collections::{keyed, weak};
 use crate::builtins::object::{get_global, own_entry};
 use crate::builtins::typed_array::view::{buffer_info, buffer_is_immutable, view_parts};
 use crate::builtins::typed_array_ops::TypedArrayKind;
-use crate::builtins::date::cache as date_cache;
 use crate::builtins::{date_math, math_ops, number_ops};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{
@@ -89,6 +88,9 @@ impl Shortcut {
     const DATE_GET_SECONDS: Self = Self(46);
     const DATE_GET_MILLISECONDS: Self = Self(47);
     const STRING_CALL: Self = Self(48);
+    const TO_LOWER_CASE: Self = Self(49);
+    const TO_UPPER_CASE: Self = Self(50);
+    const REPLACE: Self = Self(51);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -131,6 +133,9 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 17] = [
         &[
             ("charCodeAt", Shortcut::CHAR_CODE_AT),
             ("charAt", Shortcut::CHAR_AT),
+            ("toLowerCase", Shortcut::TO_LOWER_CASE),
+            ("toUpperCase", Shortcut::TO_UPPER_CASE),
+            ("replace", Shortcut::REPLACE),
         ],
     ),
     (
@@ -625,7 +630,7 @@ fn answer(
             Some(this)
         }
         Shortcut::DATE_NOW => Some(number(date_math::time_clip(host.now_ms()))),
-        Shortcut::DATE_GET_TIME => Some(number(date_time(vm, this)?)),
+        Shortcut::DATE_GET_TIME => Some(number(date_string::date_time(vm, this)?)),
         Shortcut::DATE_SET_TIME if count == 1 => {
             let id = this.as_object()?;
             if vm.heap.kind_of(id) != ObjectKind::Date {
@@ -645,7 +650,7 @@ fn answer(
         | Shortcut::DATE_GET_MINUTES
         | Shortcut::DATE_GET_SECONDS
         | Shortcut::DATE_GET_MILLISECONDS => {
-            let Some(parts) = date_local_parts(vm, host, this)? else {
+            let Some(parts) = date_string::date_local_parts(vm, host, this)? else {
                 return Some(Value::from_f64(f64::NAN));
             };
             let field = match shortcut {
@@ -675,6 +680,9 @@ fn answer(
         Shortcut::TO_FIXED => to_fixed_short(vm, this, first),
         Shortcut::DV_GET_F64 => dv_get_f64(vm, operands),
         Shortcut::DV_SET_F64 => dv_set_f64(vm, site, operands),
+        Shortcut::TO_LOWER_CASE => date_string::string_case(vm, this, false),
+        Shortcut::TO_UPPER_CASE => date_string::string_case(vm, this, true),
+        Shortcut::REPLACE => date_string::string_replace(vm, this, first, second),
         _ => None,
     }
 }
@@ -778,27 +786,6 @@ fn bool_value(flag: bool) -> Value {
     if flag { Value::TRUE } else { Value::FALSE }
 }
 
-#[inline]
-fn date_time(vm: &Vm, this: Value) -> Option<f64> {
-    let id = this.as_object()?;
-    let header = vm.heap.header(id);
-    (header.kind == ObjectKind::Date).then(|| f64::from_bits(header.payload))
-}
-
-#[inline]
-fn date_local_parts(
-    vm: &Vm,
-    host: &dyn HostHooks<Vm>,
-    this: Value,
-) -> Option<Option<date_cache::DateParts>> {
-    let t = date_time(vm, this)?;
-    if !t.is_finite() {
-        return Some(None);
-    }
-    let local = t + f64::from(host.local_tz_offset_ms(t));
-    Some(local.is_finite().then(|| date_cache::parts(local as i64)))
-}
-
 /// Stores a result as an integer if it is one. Comparing the bits also rules out NaN, negative
 /// zero and everything out of range, because none of these survives the way there and back.
 #[inline(always)]
@@ -880,6 +867,8 @@ fn search(vm: &mut Vm, array: Value, wanted: Value, mode: IndexEqMode) -> Option
     vm.charge_work(u64::from(visited)).ok()?;
     Some(found)
 }
+
+mod date_string;
 
 /// A proxy is an array if its target is one, and only the host knows about its own objects.
 /// Both can also throw.

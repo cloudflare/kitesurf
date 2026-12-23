@@ -14,6 +14,7 @@ use crate::value::StringId;
 pub(crate) use build::TextBuilder;
 pub(crate) use text::Text;
 pub use ascii::AsciiText;
+pub(crate) use ascii::SHORT as SHORT_ASCII;
 
 mod ascii;
 mod build;

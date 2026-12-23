@@ -97,6 +97,8 @@ fn the_usual_operands_need_no_call() {
         "Math.max.apply(null, pair) + Math.max.call(null, i, 1)",
         "Math.max(...pair) + largest(i, 2)",
         "text.charCodeAt(i) + text.charAt(i) + String.fromCharCode(65 + i)",
+        "text.toLowerCase() + text.toUpperCase() + 'Hello'.toLowerCase()",
+        "'a-b-c'.replace('-', '+') + text.replace('z', 'y') + 'a-b-c'.replace('-', '123456789012345')",
         "o.hasOwnProperty('x') && has.call(o, 'x') && Object.hasOwn(o, 'y')",
         "Array.isArray(list) || Array.isArray(o) || Array.isArray(i)",
         "list.push(i); list.push(i / 2); list.pop()",
@@ -259,6 +261,35 @@ fn text_agrees_with_the_functions() {
              same(String.fromCharCode, null, null, [code]);
          same(String.fromCharCode, null, null, []);
          same(String.fromCharCode, null, null, [72, 105]);",
+    );
+}
+
+#[test]
+fn text_case_and_replace_agree_with_the_functions() {
+    compare(
+        "const join = (a, b) => a + b;
+         const rope = join('Hello World Over Fourteen ', 'Chars Here');
+         const texts = ['', 'a', 'A', 'hello', 'Hello World', '0123456789ABCD',
+             '0123456789ABCDE', 'a-b-c', 'caf\\u00e9', 'CAF\\u00c9', 'stra\\u00dfe',
+             '\\u039f\\u0394\\u039f\\u03a3', '\\ud83d\\ude00Ab', rope,
+             'xHello Worldx'.slice(1, 12), new String('AbC'), 42, null, undefined, {}];
+         for (const f of [''.toLowerCase, ''.toUpperCase]) for (const text of texts) {
+             same(f, text, text, []);
+             same(f, text, text, [1]);
+         }
+         const replaceTexts = ['', 'a', 'a-b-c', '0123456789AB-DE', 'caf\\u00e9', rope,
+             new String('a-b'), null];
+         const pats = ['', '-', 'a', 'z', '\\u00e9', /-/g, null,
+             { toString: () => '-' }, { [Symbol.replace]: () => 'sym' }];
+         const withs = ['', '+', '$&', '$$', '0123456789ABCDEF', '\\u00e9',
+             (m) => '<' + m + '>'];
+         for (const text of replaceTexts) {
+             same(''.replace, text, text, []);
+             for (const pat of pats) {
+                 same(''.replace, text, text, [pat]);
+                 for (const with_ of withs) same(''.replace, text, text, [pat, with_]);
+             }
+         }",
     );
 }
 
