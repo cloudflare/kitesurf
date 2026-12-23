@@ -585,8 +585,135 @@ class Parser {
   }
 }
 
+type StaticType = "number" | "other" | "unknown";
+
+const NUMBER_FUNCTIONS = new Set([
+  "count",
+  "sum",
+  "floor",
+  "ceiling",
+  "round",
+  "number",
+  "string-length",
+  "position",
+  "last",
+]);
+
+const OTHER_FUNCTIONS = new Set([
+  "id",
+  "local-name",
+  "namespace-uri",
+  "name",
+  "string",
+  "concat",
+  "starts-with",
+  "contains",
+  "substring-before",
+  "substring-after",
+  "substring",
+  "normalize-space",
+  "translate",
+  "boolean",
+  "not",
+  "true",
+  "false",
+  "lang",
+]);
+
+function staticType(e: Expr): StaticType {
+  switch (e.t) {
+    case "num":
+    case "arith":
+    case "neg":
+      return "number";
+    case "fn":
+      if (NUMBER_FUNCTIONS.has(e.name)) return "number";
+      return OTHER_FUNCTIONS.has(e.name) ? "other" : "unknown";
+    default:
+      return "other";
+  }
+}
+
+function containsPositionFn(e: Expr): boolean {
+  switch (e.t) {
+    case "num":
+    case "str":
+      return false;
+    case "fn":
+      return e.name === "position" || e.name === "last" || e.args.some(containsPositionFn);
+    case "or":
+    case "and":
+    case "cmp":
+    case "arith":
+    case "union":
+      return containsPositionFn(e.l) || containsPositionFn(e.r);
+    case "neg":
+      return containsPositionFn(e.e);
+    case "filter":
+      return containsPositionFn(e.e) || e.preds.some(containsPositionFn);
+    case "path": {
+      if (e.start !== "root" && e.start !== "context" && containsPositionFn(e.start)) return true;
+      return e.steps.some((s) => s.preds.some(containsPositionFn));
+    }
+  }
+}
+
+function positionIndependent(pred: Expr): boolean {
+  return staticType(pred) === "other" && !containsPositionFn(pred);
+}
+
+function rewriteExpr(e: Expr): Expr {
+  switch (e.t) {
+    case "num":
+    case "str":
+      return e;
+    case "fn":
+      return { t: "fn", name: e.name, args: e.args.map(rewriteExpr) };
+    case "or":
+    case "and":
+      return { t: e.t, l: rewriteExpr(e.l), r: rewriteExpr(e.r) };
+    case "cmp":
+      return { t: "cmp", op: e.op, l: rewriteExpr(e.l), r: rewriteExpr(e.r) };
+    case "arith":
+      return { t: "arith", op: e.op, l: rewriteExpr(e.l), r: rewriteExpr(e.r) };
+    case "neg":
+      return { t: "neg", e: rewriteExpr(e.e) };
+    case "union":
+      return { t: "union", l: rewriteExpr(e.l), r: rewriteExpr(e.r) };
+    case "filter":
+      return { t: "filter", e: rewriteExpr(e.e), preds: e.preds.map(rewriteExpr) };
+    case "path": {
+      const start = e.start === "root" || e.start === "context" ? e.start : rewriteExpr(e.start);
+      const steps: Step[] = [];
+      for (let i = 0; i < e.steps.length; i++) {
+        const cur = e.steps[i];
+        const next = e.steps[i + 1];
+        const rewritten: Step = {
+          axis: cur.axis,
+          test: cur.test,
+          preds: cur.preds.map(rewriteExpr),
+        };
+        if (
+          next &&
+          rewritten.axis === "descendant-or-self" &&
+          rewritten.test.k === "node" &&
+          rewritten.preds.length === 0 &&
+          next.axis === "child" &&
+          next.preds.every(positionIndependent)
+        ) {
+          steps.push({ axis: "descendant", test: next.test, preds: next.preds.map(rewriteExpr) });
+          i++;
+          continue;
+        }
+        steps.push(rewritten);
+      }
+      return { t: "path", start, steps };
+    }
+  }
+}
+
 export function compile(src: string, resolver: Resolver): Expr {
-  return new Parser(src, lex(src), resolver).parse();
+  return rewriteExpr(new Parser(src, lex(src), resolver).parse());
 }
 
 function isAttr(n: XNode | null | undefined): boolean {
@@ -636,18 +763,22 @@ function childrenOf(n: XNode): XNode[] {
   return out;
 }
 
-function descendants(n: XNode, out: XNode[]): void {
+function walkDescendants(n: XNode, visit: (c: XNode) => void): void {
   const stack = childrenOf(n).reverse();
   while (stack.length > 0) {
     const c = stack.pop();
     if (!c) break;
-    out.push(c);
+    visit(c);
     const kids = childrenOf(c);
     for (let i = kids.length - 1; i >= 0; i--) {
       const kid = kids[i];
       if (kid) stack.push(kid);
     }
   }
+}
+
+function descendants(n: XNode, out: XNode[]): void {
+  walkDescendants(n, (c) => out.push(c));
 }
 
 function descendantsReversed(n: XNode, out: XNode[]): void {
@@ -1166,9 +1297,23 @@ function filterByPredicates(nodes: XNode[], preds: Expr[], ev: Evaluation): XNod
 
 function applyStep(step: Step, contexts: XNode[], ev: Evaluation): XNode[] {
   const out: XNode[] = [];
+  const hasPreds = step.preds.length > 0;
   for (const n of contexts) {
-    const picked = axisNodes(step.axis, n).filter((m) => matches(step.test, step.axis, m));
-    out.push(...filterByPredicates(picked, step.preds, ev));
+    const picked: XNode[] = hasPreds ? [] : out;
+    const visit = (m: XNode): void => {
+      if (matches(step.test, step.axis, m)) picked.push(m);
+    };
+    if (step.axis === "child") {
+      for (const c of childrenOf(n)) visit(c);
+    } else if (step.axis === "descendant") {
+      walkDescendants(n, visit);
+    } else if (step.axis === "descendant-or-self") {
+      visit(n);
+      walkDescendants(n, visit);
+    } else {
+      for (const m of axisNodes(step.axis, n)) visit(m);
+    }
+    if (hasPreds) out.push(...filterByPredicates(picked, step.preds, ev));
   }
   if (contexts.length === 1) return REVERSE_AXES.has(step.axis) ? out.reverse() : out;
   return ev.sort(out);

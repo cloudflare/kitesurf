@@ -489,7 +489,8 @@ test("XPath results agree across document, detached and XML trees", async ({ pag
     "//td/preceding::li": "nodes:6:li#l1,li#l2,li#l3,li#l4,li#m1,li#m2",
     "//table//td[2]": "nodes:2:td#c2,td#c4",
     "//tr[2]/td": "nodes:2:td#c3,td#c4",
-    "//li/text()": 'nodes:6:text("one"),text("two "),text("three"),text("four"),text("five"),text("six")',
+    "//li/text()":
+      'nodes:6:text("one"),text("two "),text("three"),text("four"),text("five"),text("six")',
     "//p/node()": 'nodes:5:text("alpha"),comment(" note "),text("beta"),span#sp,span#ys',
     "//p/*[1]": "nodes:2:span#sp,span#ys",
     "//@href": "nodes:2:@href=/one,@href=/two",
