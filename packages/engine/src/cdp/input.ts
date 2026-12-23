@@ -5,7 +5,14 @@
 // Mouse and keyboard events enter PageScript; other Input methods are no-ops.
 // Hit-testing is partial, and the DOM shim does not implement KeyboardEvent.
 
-import { CDP_COMMAND_UNHANDLED, makeTargetId, type CdpRequest, type TargetState } from "./types.ts";
+import {
+  CDP_COMMAND_UNHANDLED,
+  makeTargetId,
+  type CdpRequest,
+  type FrameState,
+  type PageScriptStub,
+  type TargetState,
+} from "./types.ts";
 import type { DispatchCtx } from "./dispatch.ts";
 import { defineDomain, stub } from "./domain.ts";
 import { makeFrameInfo, makeMainFrameState } from "./frames.ts";
@@ -13,6 +20,7 @@ import type { MouseEventInit } from "@kitesurf/jsrpc-types/page-script";
 import type { ConsoleEntry, JsWindowDrain } from "@kitesurf/jsrpc-types/shared";
 import { consoleEntryToCdpEvent } from "../eval/page-script.ts";
 import { emitMutations } from "./dom.ts";
+import { stubQueryDom } from "./page-session.ts";
 import {
   canRewriteDocumentUrl,
   emitInputNavigationStarted,
@@ -31,6 +39,64 @@ import {
 } from "./wheel-queue.ts";
 
 const MOUSE_MOVE_THROTTLE_MS = 33;
+
+function activeOopifChildren(target: TargetState): FrameState[] {
+  const children: FrameState[] = [];
+  for (const frame of target.frames.values()) {
+    if (frame.parentFrameId !== null && frame.pageScript && frame.ownerBackendNodeId > 0) {
+      children.push(frame);
+    }
+  }
+  return children;
+}
+
+function sameOriginActivationPeers(
+  target: TargetState,
+  sourcePageScript: PageScriptStub,
+): PageScriptStub[] {
+  const peers: PageScriptStub[] = [];
+  const main = target.pageScript;
+  if (main && main !== sourcePageScript) peers.push(main);
+  for (const frame of target.frames.values()) {
+    if (
+      frame.parentFrameId !== null &&
+      frame.pageScript &&
+      frame.pageScript !== sourcePageScript &&
+      !frame.isCrossOrigin &&
+      frame.sandbox.sameOrigin
+    ) {
+      peers.push(frame.pageScript);
+    }
+  }
+  return peers;
+}
+
+async function syncOopifUserActivation(
+  target: TargetState,
+  sourcePageScript: PageScriptStub,
+  mode: "notify" | "consume",
+): Promise<void> {
+  const peers = sameOriginActivationPeers(target, sourcePageScript);
+  if (peers.length === 0) return;
+  const method = mode === "notify" ? "notifyUserActivation" : "consumeUserActivation";
+  await Promise.all(peers.map((ps) => stubQueryDom(ps, method, {}).catch(() => {})));
+}
+
+async function resolveFocusedOopif(
+  target: TargetState,
+  mainPageScript: PageScriptStub,
+): Promise<FrameState | null> {
+  const children = activeOopifChildren(target);
+  if (children.length === 0) return null;
+  try {
+    const res = await stubQueryDom(mainPageScript, "getFocusedIframeOwnerId", {});
+    const ownerId = res?.ownerBackendNodeId ?? null;
+    if (ownerId === null) return null;
+    return children.find((f) => f.ownerBackendNodeId === ownerId) ?? null;
+  } catch {
+    return null;
+  }
+}
 
 interface PendingMove {
   init: MouseEventInit;
@@ -270,6 +336,9 @@ export const inputDomain = defineDomain("Input", {
         if (!inputPageScript) return {};
         const result = await inputPageScript.dispatchMouseEvent(evType, init);
         applyReply(ctx, target, inputPageScript, result, req.sessionId);
+        if (p.type === "mousePressed" || p.type === "mouseReleased") {
+          await syncOopifUserActivation(target, inputPageScript, "notify");
+        }
         if (p.type !== "mouseReleased") {
           releaseWheelFencesNow();
           if (
@@ -371,9 +440,20 @@ export const inputDomain = defineDomain("Input", {
         const inputPageScript = target.pageScript;
         const inputPageScriptUrl = target.pageScriptUrl;
         if (!inputPageScript) return {};
-        const result = await inputPageScript.dispatchKeyEvent(evType, init);
-        applyReply(ctx, target, inputPageScript, result, req.sessionId);
+        const focusedChild = await resolveFocusedOopif(target, inputPageScript);
+        const dispatchPageScript = focusedChild?.pageScript ?? inputPageScript;
+        const result = await dispatchPageScript.dispatchKeyEvent(evType, init);
+        applyReply(ctx, target, dispatchPageScript, result, req.sessionId);
+        if (evType === "keydown" && init.key !== "Escape") {
+          await syncOopifUserActivation(target, dispatchPageScript, "notify");
+        }
+        if (result.userActivationConsumed) {
+          await syncOopifUserActivation(target, dispatchPageScript, "consume");
+        }
         for (const release of releaseWheelFences) release();
+        if (dispatchPageScript !== inputPageScript) {
+          return {};
+        }
         if (target.pageScript !== inputPageScript || target.pageScriptUrl !== inputPageScriptUrl) {
           return {};
         }

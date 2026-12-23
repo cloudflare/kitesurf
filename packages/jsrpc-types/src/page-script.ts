@@ -317,6 +317,7 @@ export interface NavigatePost {
 
 export interface KeyDispatchReply extends JsWindowDrain {
   defaultPrevented?: boolean;
+  userActivationConsumed?: boolean;
   navigateTo?: string | null;
   navigatePost?: NavigatePost | null;
 }

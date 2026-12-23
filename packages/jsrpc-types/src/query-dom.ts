@@ -560,6 +560,18 @@ export interface QueryDomMethods {
     args: { invocationId: string };
     result: { aborted?: boolean };
   };
+  getFocusedIframeOwnerId: {
+    args: EmptyArgs;
+    result: { ownerBackendNodeId: number | null };
+  };
+  notifyUserActivation: {
+    args: EmptyArgs;
+    result: { ok: boolean };
+  };
+  consumeUserActivation: {
+    args: EmptyArgs;
+    result: { consumed: boolean };
+  };
 }
 
 type EmptyArgs = Record<string, never>;

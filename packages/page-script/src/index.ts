@@ -547,6 +547,7 @@ let __ks_dispatchTrustedEvent: ((target: any, event: any) => boolean) | null = n
 let __ks_activateLabel: BuildDocumentResult["__ks_activateLabel"] | null = null;
 let __ks_commitTextChange: BuildDocumentResult["__ks_commitTextChange"] | null = null;
 let __ks_notifyUserActivation: (() => void) | null = null;
+let __ks_consumeUserActivation: (() => boolean) | null = null;
 let __ks_processCloseWatchers: BuildDocumentResult["__ks_processCloseWatchers"] | null = null;
 
 let __ksRangeDrag: { el: any; changed: boolean } | null = null;
@@ -4634,6 +4635,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     __ks_activateLabel = built.__ks_activateLabel;
     __ks_commitTextChange = built.__ks_commitTextChange;
     __ks_notifyUserActivation = built.__ks_notifyUserActivation;
+    __ks_consumeUserActivation = built.__ks_consumeUserActivation;
     __ks_processCloseWatchers = built.__ks_processCloseWatchers;
     state.dispatchTrustedEvent = __ks_dispatchTrusted;
     const resourceTimings: ResourceTimingSeed[] = [];
@@ -6417,6 +6419,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       };
     }
     let defaultPrevented = false;
+    let userActivationConsumed = false;
     let navigateTo: string | null = null;
     let navigatePost: ReturnType<typeof takePendingSubmitNav> = null;
     const internalState = getInternalState();
@@ -6456,7 +6459,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
       if (eventType === "keydown" && !defaultPrevented) {
         if (init?.key === "Escape") {
-          __ks_processCloseWatchers?.();
+          const outcome = __ks_processCloseWatchers?.();
+          if (outcome?.consumedActivation) userActivationConsumed = true;
         }
         scrollForKey(init?.key || "", init);
       }
@@ -6544,6 +6548,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       cookieWrites: state.drainCookieWrites(),
       cdpMutations: drainCdpMutations(),
       defaultPrevented,
+      userActivationConsumed,
       navigateTo,
       navigatePost,
     };
@@ -6700,6 +6705,23 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       case "markPaintDamage":
       case "paintDamageSince":
         return queryDomPaintDamage(method, queryArgs);
+      case "getFocusedIframeOwnerId": {
+        const active = state.getActiveElement();
+        const ownerBackendNodeId =
+          active && active.tagName === "IFRAME" && typeof active._id === "number"
+            ? active._id
+            : null;
+        return { ownerBackendNodeId } satisfies QueryDomResult<"getFocusedIframeOwnerId">;
+      }
+      case "notifyUserActivation": {
+        __ks_notifyUserActivation?.();
+        return { ok: true } satisfies QueryDomResult<"notifyUserActivation">;
+      }
+      case "consumeUserActivation": {
+        return {
+          consumed: __ks_consumeUserActivation?.() ?? false,
+        } satisfies QueryDomResult<"consumeUserActivation">;
+      }
       default:
         return {};
     }
