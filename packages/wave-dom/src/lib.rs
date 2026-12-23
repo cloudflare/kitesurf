@@ -2018,6 +2018,29 @@ impl Document {
         self.mark_node_dirty(parent, true, is_host);
         self.set_node_flags(parent, NODE_LAYOUT_DESCENDANT_DIRTY);
         self.propagate_descendant_flags(parent, NODE_LAYOUT_DESCENDANT_DIRTY);
+        let may_affect_empty_siblings = self
+            .selector_flags_of(parent)
+            .contains(ElementSelectorFlags::HAS_EMPTY_SELECTOR)
+            && self.tree_has_sibling_selector(self.containing_shadow_root_for(parent));
+        if !may_affect_empty_siblings {
+            return;
+        }
+        let mut counting = 0u8;
+        let mut child = self.links(parent).and_then(|links| links.first_child());
+        while let Some(id) = child {
+            let Some(links) = self.links(id) else {
+                break;
+            };
+            child = links.next_sibling;
+            let counts = links.kind == NodeKind::Element
+                || (links.kind == NodeKind::Text
+                    && self.text(id).is_some_and(|text| !text.is_empty()));
+            counting += u8::from(counts);
+            if counting >= 2 {
+                return;
+            }
+        }
+        self.mark_sibling_subtrees_dirty(parent);
     }
 
     fn mark_style_subtree_dirty(&mut self, root: NodeId) {
