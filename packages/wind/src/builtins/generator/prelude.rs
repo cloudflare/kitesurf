@@ -15,6 +15,7 @@ pub(super) const ITERATOR_HELPERS: &str = r#"(function(
   var intrinsicsKind = 3;
   function reflectApply(fn, thisArg, args) { return functionApply.call(fn, thisArg, args); }
   function isObject(v) { return v !== null && (typeof v === "object" || typeof v === "function"); }
+  function reject(cap, error) { cap.reject(error); return cap.promise; }
   function afsClose(iterator) {
     try {
       var ret = iterator["return"];
@@ -27,45 +28,39 @@ pub(super) const ITERATOR_HELPERS: &str = r#"(function(
     var done;
     try { done = !!result["done"]; }
     catch (e) { cap.reject(e); return; }
+    var close = done === false && closeOnRejection;
+    function fail(e) {
+      if (close) { afsClose(rec.iterator); }
+      cap.reject(e);
+    }
     var value;
     try { value = result["value"]; }
-    catch (e) {
-      if (done === false && closeOnRejection) { afsClose(rec.iterator); }
-      cap.reject(e);
-      return;
-    }
+    catch (e) { fail(e); return; }
     var valueWrapper;
     try { valueWrapper = promiseResolve(value); }
-    catch (e) {
-      if (done === false && closeOnRejection) { afsClose(rec.iterator); }
-      cap.reject(e);
-      return;
-    }
-    var onFulfilled = function(v) { return {value: v, done: done}; };
+    catch (e) { fail(e); return; }
     var onRejected = function(e) {
-      if (done === false && closeOnRejection) { afsClose(rec.iterator); }
+      if (close) { afsClose(rec.iterator); }
       throw e;
     };
-    promiseThen(valueWrapper, onFulfilled, onRejected, cap);
+    promiseThen(valueWrapper, function(v) { return {value: v, done: done}; }, onRejected, cap);
   }
   function afsStep(target, op, arg, hasArg) {
     var rec = slotGet(target, 2);
     if (rec === undefined) {
       var bad = promiseCapability();
-      bad.reject(new TypeErrorCtor("AsyncFromSyncIterator method called on incompatible receiver"));
-      return bad.promise;
+      return reject(bad, new TypeErrorCtor("AsyncFromSyncIterator method called on incompatible receiver"));
     }
     var cap = promiseCapability();
     var method;
     if (op === "next") {
       method = rec.next;
       if (typeof method !== "function") {
-        cap.reject(new TypeErrorCtor("iterator next is not callable"));
-        return cap.promise;
+        return reject(cap, new TypeErrorCtor("iterator next is not callable"));
       }
     } else {
       try { method = rec.iterator[op]; }
-      catch (e) { cap.reject(e); return cap.promise; }
+      catch (e) { return reject(cap, e); }
       if (method === undefined || method === null) {
         if (op === "return") {
           cap.resolve({value: arg, done: true});
@@ -73,32 +68,30 @@ pub(super) const ITERATOR_HELPERS: &str = r#"(function(
         }
         var close;
         try { close = rec.iterator["return"]; }
-        catch (e) { cap.reject(e); return cap.promise; }
+        catch (e) { return reject(cap, e); }
         if (close !== undefined && close !== null) {
           if (typeof close !== "function") {
-            cap.reject(new TypeErrorCtor("iterator return is not callable"));
-            return cap.promise;
+            return reject(cap, new TypeErrorCtor("iterator return is not callable"));
           }
           var closeResult;
           try { closeResult = reflectApply(close, rec.iterator, []); }
-          catch (e) { cap.reject(e); return cap.promise; }
+          catch (e) { return reject(cap, e); }
           if (!isObject(closeResult)) {
-            cap.reject(new TypeErrorCtor("iterator return result is not an object"));
-            return cap.promise;
+            return reject(cap, new TypeErrorCtor("iterator return result is not an object"));
           }
         }
-        cap.reject(new TypeErrorCtor("iterator throw is not callable"));
-        return cap.promise;
+        return reject(cap, new TypeErrorCtor("iterator throw is not callable"));
       }
       if (typeof method !== "function") {
-        cap.reject(new TypeErrorCtor("iterator method is not callable"));
-        return cap.promise;
+        return reject(cap, new TypeErrorCtor("iterator method is not callable"));
       }
     }
     var result;
     try { result = reflectApply(method, rec.iterator, hasArg ? [arg] : []); }
-    catch (e) { cap.reject(e); return cap.promise; }
-    if (!isObject(result)) { cap.reject(new TypeErrorCtor("iterator result is not an object")); return cap.promise; }
+    catch (e) { return reject(cap, e); }
+    if (!isObject(result)) {
+      return reject(cap, new TypeErrorCtor("iterator result is not an object"));
+    }
     afsContinuation(rec, result, cap, op !== "return");
     return cap.promise;
   }
@@ -110,12 +103,6 @@ pub(super) const ITERATOR_HELPERS: &str = r#"(function(
       proto = getPrototypeOf(proto);
     }
     return currentRecord;
-  }
-  function reflectSetValue(target, key, value) {
-    return reflectSet(target, key, value);
-  }
-  function reflectDeleteKey(target, key) {
-    return reflectDelete(target, key);
   }
   function DummyProxyCtor() {}
   function makeDescriptorProxy(target) {
@@ -135,7 +122,7 @@ pub(super) const ITERATOR_HELPERS: &str = r#"(function(
       deleteProperty: function(t, k) {
         if (k === "name") { deletedName = true; return true; }
         if (k === "length") { deletedLength = true; return true; }
-        return reflectDeleteKey(t, k);
+        return reflectDelete(t, k);
       },
       has: function(t, k) {
         if (isKey(k) && hidden(k)) { return false; }
@@ -144,7 +131,7 @@ pub(super) const ITERATOR_HELPERS: &str = r#"(function(
       set: function(t, k, v) {
         if (k === "caller" || k === "arguments") { throw new TypeErrorCtor("restricted function property access"); }
         if (isKey(k)) { return false; }
-        return reflectSetValue(t, k, v);
+        return reflectSet(t, k, v);
       }
     }], DummyProxyCtor);
   }
@@ -161,17 +148,14 @@ pub(super) const ITERATOR_HELPERS: &str = r#"(function(
     var prefix = kind === 3 ? "async function anonymous(" : kind === 2 ? "async function* anonymous(" : "function* anonymous(";
     var source = prefix + params + "\n) {\n" + body + "\n}";
     var fn = globalEval("(" + source + ")");
-    var genFuncProto = kind === 2 ? currentRecord.asyncGenFuncProto : kind === 1 ? currentRecord.generatorFuncProto : currentRecord.asyncFuncProto;
+    var funcField = kind === 2 ? "asyncGenFuncProto" : kind === 1 ? "generatorFuncProto" : "asyncFuncProto";
+    var genFuncProto = currentRecord[funcField];
     if (newTarget !== undefined) {
       var candidate = newTarget.prototype;
-      if (isObject(candidate)) {
-        genFuncProto = candidate;
-      } else {
-        var record = realmRecordFor(newTarget);
-        genFuncProto = kind === 2 ? record.asyncGenFuncProto : kind === 1 ? record.generatorFuncProto : record.asyncFuncProto;
-      }
+      if (isObject(candidate)) { genFuncProto = candidate; }
+      else { genFuncProto = realmRecordFor(newTarget)[funcField]; }
     }
-    var genProto = kind === 2 ? currentRecord.asyncGenProto : kind === 1 ? currentRecord.generatorProto : null;
+    var genProto = kind === 3 ? null : currentRecord[kind === 2 ? "asyncGenProto" : "generatorProto"];
     setPrototypeOf(fn, genFuncProto);
     setFunctionSource(fn, source);
     if (kind !== 3 && isObject(fn.prototype)) { setPrototypeOf(fn.prototype, genProto); }
@@ -183,22 +167,20 @@ pub(super) const ITERATOR_HELPERS: &str = r#"(function(
     }
     defineProperty(fn, "name", {value: "anonymous", writable: false, enumerable: false, configurable: true});
     defineProperty(fn, "length", {value: paramLength, writable: false, enumerable: false, configurable: true});
-    var wrapped = makeDescriptorProxy(fn);
-    return wrapped;
+    return makeDescriptorProxy(fn);
   }
   function asyncFromSyncNext() { return afsStep(this, "next", arguments[0], arguments.length > 0); }
   function asyncFromSyncReturn() { return afsStep(this, "return", arguments[0], arguments.length > 0); }
   function asyncFromSyncThrow() { return afsStep(this, "throw", arguments[0], arguments.length > 0); }
-  function symbolIterator() { return this; }
+  function returnThis() { return this; }
   function symbolDispose() {
     var ret = this["return"];
     if (ret !== undefined && ret !== null) {
       if (typeof ret !== "function") { throw new TypeErrorCtor("iterator return is not callable"); }
       reflectApply(ret, this, []);
     }
-    return undefined;
   }
-  function asyncIterIterator() { return this; }
+
   function asyncIterDispose() {
     var owner = this;
     return new PromiseCtor(function(resolve, reject) {
@@ -215,5 +197,5 @@ pub(super) const ITERATOR_HELPERS: &str = r#"(function(
   }
   function generatorFunctionImpl() { return buildDynamicGeneratorFunction(1, arguments); }
   function asyncGeneratorFunctionImpl() { return buildDynamicGeneratorFunction(2, arguments); }
-  return [asyncFromSyncNext, asyncFromSyncReturn, asyncFromSyncThrow, symbolIterator, symbolDispose, asyncIterIterator, asyncIterDispose, generatorFunctionImpl, asyncGeneratorFunctionImpl, buildDynamicGeneratorFunction];
+  return [asyncFromSyncNext, asyncFromSyncReturn, asyncFromSyncThrow, returnThis, symbolDispose, returnThis, asyncIterDispose, generatorFunctionImpl, asyncGeneratorFunctionImpl, buildDynamicGeneratorFunction];
 })"#;

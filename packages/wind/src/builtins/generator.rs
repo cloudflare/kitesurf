@@ -574,6 +574,69 @@ mod tests {
     }
 
     #[test]
+    fn iterator_zip_and_concat_report_revoked_iterator_method() {
+        let source = r#"
+            var revoked = Proxy.revocable(function() {}, {});
+            revoked.revoke();
+            var iterable = { [Symbol.iterator]: revoked.proxy };
+            var zipError = "none";
+            try { Iterator.zip(iterable); } catch (e) { zipError = e.message; }
+            var concatError = "none";
+            try { Iterator.concat(iterable).next(); } catch (e) { concatError = e.message; }
+            [zipError, concatError].join("|");
+        "#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("revoked proxy"),
+            "Cannot perform operation on a revoked proxy|Cannot perform operation on a revoked proxy"
+        );
+    }
+
+    #[test]
+    fn iterator_helpers_accept_undetectable_objects() {
+        use crate::error::JsError;
+        use crate::host::HostHooks;
+        use crate::value::Value;
+        use crate::vm::Vm;
+        fn return_null(
+            _: &mut Vm,
+            _: &mut dyn HostHooks<Vm>,
+            _: Value,
+            _: &[Value],
+        ) -> Result<Value, JsError> {
+            Ok(Value::NULL)
+        }
+        let mut engine = crate::Engine::new().expect("engine");
+        {
+            let vm = &mut engine.realm_mut().vm;
+            let atom = vm.intern("all");
+            let function = vm.register_native(atom, return_null);
+            let id = function.as_object().expect("function");
+            vm.declare_global(atom, Value::undetectable_object(id), true);
+        }
+        let source = r#"
+            var out = [];
+            all.next = function() { return {value: 7, done: false}; };
+            var helper = Iterator.prototype.map.call(all, function(x) { return x * 2; });
+            out.push(helper.next().value);
+            var resultSource = {
+              [Symbol.iterator]: function() { return this; },
+              next: function() { return all; }
+            };
+            all.value = 5;
+            all.done = false;
+            var result = Iterator.from(resultSource).take(1).next();
+            out.push(result.value, result.done);
+            var fromAll = Iterator.from(all);
+            out.push(typeof fromAll, fromAll.next().value);
+            out.join(",");
+        "#;
+        assert_eq!(
+            engine.eval_script(source).expect("undetectable"),
+            "14,5,false,object,7"
+        );
+    }
+
+    #[test]
     fn generator_prototype_objects_and_parents() {
         let mut realm = make_realm();
         let rows: &[(&str, &str)] = &[

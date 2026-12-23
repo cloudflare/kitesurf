@@ -12,20 +12,8 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
   "use strict";
   var methods = create(null);
   var originalReflectGetProto = null;
-  function implement(name, fn) { methods[name] = fn; }
-  function callMethod(fn, thisArg, args) { return reflectApply(fn, thisArg, args); }
   function getIteratorDirect(obj) { return {iterator: obj, next: obj["next"], done: false}; }
-  function closeAbrupt(record) {
-    if (record.done) { return; }
-    record.done = true;
-    try {
-      var ret = record.iterator["return"];
-      if (ret !== undefined && ret !== null && typeof ret === "function") {
-        reflectApply(ret, record.iterator, []);
-      }
-    } catch (e) {}
-  }
-  function closeValidation(obj) {
+  function closeSilently(obj) {
     try {
       var ret = obj["return"];
       if (ret !== undefined && ret !== null && typeof ret === "function") {
@@ -33,29 +21,42 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
       }
     } catch (e) {}
   }
+  function closeAbrupt(record) {
+    if (record.done) { return; }
+    record.done = true;
+    closeSilently(record.iterator);
+  }
+  function closeReturnIterator(iteratorObj) {
+    var ret = iteratorObj["return"];
+    if (ret === undefined || ret === null) { return; }
+    if (typeof ret !== "function") { throw new TypeError("iterator return is not callable"); }
+    var result = reflectApply(ret, iteratorObj, []);
+    if (!isObject(result)) { throw new TypeError("iterator return result is not an object"); }
+  }
   function closeRecord(record) {
     if (record.done) { return {value: undefined, done: true}; }
     record.done = true;
-    var ret = record.iterator["return"];
-    if (ret === undefined || ret === null) { return {value: undefined, done: true}; }
-    if (typeof ret !== "function") { throw new TypeError("iterator return is not callable"); }
-    var result = reflectApply(ret, record.iterator, []);
-    if (!isObject(result)) { throw new TypeError("iterator return result is not an object"); }
+    closeReturnIterator(record.iterator);
     return {value: undefined, done: true};
+  }
+  function callNext(record) {
+    var fn = record.next;
+    if (typeof fn !== "function") { throw new TypeError("iterator next is not callable"); }
+    var result = reflectApply(fn, record.iterator, []);
+    if (!isObject(result)) { throw new TypeError("iterator result is not an object"); }
+    return result;
   }
   function stepRecord(record) {
     if (record.done) { return {value: undefined, done: true}; }
-    var fn = record.next;
-    if (typeof fn !== "function") { throw new TypeError("iterator next is not callable"); }
-    var r = reflectApply(fn, record.iterator, []);
-    if (!isObject(r)) { throw new TypeError("iterator result is not an object"); }
+    var r = callNext(record);
     if (r["done"]) { record.done = true; return {value: undefined, done: true}; }
     return {value: r["value"], done: false};
   }
   function requireObject(value) { if (!isObject(value)) { throw new TypeError("Iterator helper requires an object receiver"); } }
-  function invalidCallback(thisValue, callback) {
+  function requireCallback(thisValue, callback) {
+    requireObject(thisValue);
     if (!isCallable(callback)) {
-      closeValidation(thisValue);
+      closeSilently(thisValue);
       throw new TypeError("Iterator helper callback is not callable");
     }
   }
@@ -126,62 +127,65 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
       if (!allowString || typeof value !== "string") { throw new TypeError("value is not an object"); }
     }
     var m = value[Symbol.iterator];
-    if (m === undefined || m === null) {
-      return getIteratorDirect(value);
-    }
+    if (m === undefined || m === null) { return getIteratorDirect(value); }
     if (!isCallable(m)) { throw new TypeError("iterator method is not callable"); }
     var iterator = reflectApply(m, value, []);
     if (!isObject(iterator)) { throw new TypeError("iterator is not an object"); }
     return getIteratorDirect(iterator);
   }
-  implement("from", function(value) {
+  methods.from = function(value) {
     var rec = getIteratorFlattenable(value, true);
     if (inheritsIterator(rec.iterator)) { return rec.iterator; }
     var wrapper = create(wrapProto);
     slotSet(wrapper, 1, rec);
     return wrapper;
-  });
+  };
   function applyOrClose(record, fn) { try { return fn(); } catch (e) { closeAbrupt(record); throw e; } }
-  implement("map", function(mapper) {
-    requireObject(this); invalidCallback(this, mapper);
+  function callOrClose(record, fn, a, b, c) {
+    var args = arguments.length > 4 ? [a, b, c] : arguments.length > 3 ? [a, b] : [a];
+    try { return reflectApply(fn, undefined, args); }
+    catch (e) { closeAbrupt(record); throw e; }
+  }
+  methods.map = function(mapper) {
+    requireCallback(this, mapper);
     var record = getIteratorDirect(this); var counter = 0;
     return makeHelper(function() {
       var r = stepRecord(record);
       if (r.done) { return {value: undefined, done: true}; }
-      var mapped = applyOrClose(record, function() { return callMethod(mapper, undefined, [r.value, counter]); });
+      var mapped = callOrClose(record, mapper, r.value, counter);
       counter = counter + 1;
       return {value: mapped, done: false};
     }, function() { closeRecord(record); });
-  });
-  implement("filter", function(predicate) {
-    requireObject(this); invalidCallback(this, predicate);
+  };
+  methods.filter = function(predicate) {
+    requireCallback(this, predicate);
     var record = getIteratorDirect(this); var counter = 0;
     return makeHelper(function() {
       while (true) {
         var r = stepRecord(record);
         if (r.done) { return {value: undefined, done: true}; }
-        var keep = applyOrClose(record, function() { return callMethod(predicate, undefined, [r.value, counter]); });
+        var keep = callOrClose(record, predicate, r.value, counter);
         counter = counter + 1;
         if (keep) { return {value: r.value, done: false}; }
       }
     }, function() { closeRecord(record); });
-  });
+  };
   function readLimit(value, receiverObj) {
     var num;
     try {
       if (typeof value === "bigint") { throw new TypeError("Cannot convert a BigInt value to a number"); }
       num = Number(value);
     }
-    catch (e) { closeValidation(receiverObj); throw e; }
+    catch (e) { closeSilently(receiverObj); throw e; }
     if (num === Infinity) { return num; }
     var integer = num === 0 ? 0 : (num < 0 ? Math.ceil(num) : Math.floor(num));
     if (num !== num || integer < 0 || num > 9007199254740991) {
-      closeValidation(receiverObj);
+      closeSilently(receiverObj);
       throw new RangeError("Iterator limit is out of range");
     }
     return integer;
   }
-  implement("take", function(limit) {
+  methods.take = function(limit) {
     requireObject(this);
     var remaining = readLimit(limit, this);
     var record = getIteratorDirect(this);
@@ -192,8 +196,8 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
       remaining = remaining - 1;
       return {value: r.value, done: false};
     }, function() { closeRecord(record); });
-  });
-  implement("drop", function(limit) {
+  };
+  methods.drop = function(limit) {
     requireObject(this);
     var remaining = readLimit(limit, this);
     var record = getIteratorDirect(this);
@@ -207,9 +211,9 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
       if (r.done) { return {value: undefined, done: true}; }
       return {value: r.value, done: false};
     }, function() { closeRecord(record); });
-  });
-  implement("flatMap", function(mapper) {
-    requireObject(this); invalidCallback(this, mapper);
+  };
+  methods.flatMap = function(mapper) {
+    requireCallback(this, mapper);
     var record = getIteratorDirect(this); var counter = 0; var inner = null;
     return makeHelper(function() {
       while (true) {
@@ -220,7 +224,7 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
         }
         var r = stepRecord(record);
         if (r.done) { return {value: undefined, done: true}; }
-        var mapped = applyOrClose(record, function() { return callMethod(mapper, undefined, [r.value, counter]); });
+        var mapped = callOrClose(record, mapper, r.value, counter);
         counter = counter + 1;
         inner = applyOrClose(record, function() { return getIteratorFlattenable(mapped, false); });
       }
@@ -231,9 +235,9 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
       }
       closeRecord(record);
     });
-  });
-  implement("reduce", function(callback, initial) {
-    requireObject(this); invalidCallback(this, callback);
+  };
+  methods.reduce = function(callback, initial) {
+    requireCallback(this, callback);
     var record = getIteratorDirect(this); var index = 0; var accumulator;
     if (arguments.length > 1) { accumulator = initial; }
     else {
@@ -244,11 +248,11 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
     while (true) {
       var r = stepRecord(record);
       if (r.done) { return accumulator; }
-      accumulator = applyOrClose(record, function() { return callMethod(callback, undefined, [accumulator, r.value, index]); });
+      accumulator = callOrClose(record, callback, accumulator, r.value, index);
       index = index + 1;
     }
-  });
-  implement("toArray", function() {
+  };
+  methods.toArray = function() {
     requireObject(this);
     var record = getIteratorDirect(this); var values = [];
     while (true) {
@@ -256,61 +260,60 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
       if (r.done) { return values; }
       values.push(r.value);
     }
-  });
-  implement("forEach", function(callback) {
-    requireObject(this); invalidCallback(this, callback);
+  };
+  methods.forEach = function(callback) {
+    requireCallback(this, callback);
     var record = getIteratorDirect(this); var index = 0;
     while (true) {
       var r = stepRecord(record);
       if (r.done) { return undefined; }
-      applyOrClose(record, function() { callMethod(callback, undefined, [r.value, index]); });
+      callOrClose(record, callback, r.value, index);
       index = index + 1;
     }
-  });
-  implement("some", function(predicate) {
-    requireObject(this); invalidCallback(this, predicate);
+  };
+  methods.some = function(predicate) {
+    requireCallback(this, predicate);
     var record = getIteratorDirect(this); var index = 0;
     while (true) {
       var r = stepRecord(record);
       if (r.done) { return false; }
-      var found = applyOrClose(record, function() { return callMethod(predicate, undefined, [r.value, index]); });
+      var found = callOrClose(record, predicate, r.value, index);
       index = index + 1;
       if (found) { closeRecord(record); return true; }
     }
-  });
-  implement("every", function(predicate) {
-    requireObject(this); invalidCallback(this, predicate);
+  };
+  methods.every = function(predicate) {
+    requireCallback(this, predicate);
     var record = getIteratorDirect(this); var index = 0;
     while (true) {
       var r = stepRecord(record);
       if (r.done) { return true; }
-      var keep = applyOrClose(record, function() { return callMethod(predicate, undefined, [r.value, index]); });
+      var keep = callOrClose(record, predicate, r.value, index);
       index = index + 1;
       if (!keep) { closeRecord(record); return false; }
     }
-  });
-  implement("find", function(predicate) {
-    requireObject(this); invalidCallback(this, predicate);
+  };
+  methods.find = function(predicate) {
+    requireCallback(this, predicate);
     var record = getIteratorDirect(this); var index = 0;
     while (true) {
       var r = stepRecord(record);
       if (r.done) { return undefined; }
-      var found = applyOrClose(record, function() { return callMethod(predicate, undefined, [r.value, index]); });
+      var found = callOrClose(record, predicate, r.value, index);
       if (found) { var value = r.value; closeRecord(record); return value; }
       index = index + 1;
     }
-  });
-  implement("includes", function(search, skippedElements) {
+  };
+  methods.includes = function(search, skippedElements) {
     requireObject(this);
     var skip = 0;
     if (arguments.length > 1 && skippedElements !== undefined) {
       if (typeof skippedElements !== "number" || skippedElements !== skippedElements ||
           (skippedElements !== Infinity && skippedElements !== -Infinity && Math.floor(skippedElements) !== skippedElements)) {
-        closeValidation(this); throw new TypeError("skippedElements must be an integral number");
+        closeSilently(this); throw new TypeError("skippedElements must be an integral number");
       }
-      if (skippedElements < 0) { closeValidation(this); throw new RangeError("skippedElements out of range"); }
-      if (skippedElements !== Infinity && skippedElements > 9007199254740991) {
-        closeValidation(this); throw new RangeError("skippedElements out of range");
+      if (skippedElements < 0 || (skippedElements !== Infinity && skippedElements > 9007199254740991)) {
+        closeSilently(this); throw new RangeError("skippedElements out of range");
       }
       skip = skippedElements;
     }
@@ -327,12 +330,12 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
         closeRecord(record); return true;
       }
     }
-  });
-  implement("join", function(separator) {
+  };
+  methods.join = function(separator) {
     requireObject(this);
     var sep = ",";
     if (separator !== undefined) {
-      try { sep = `${separator}`; } catch (e) { closeValidation(this); throw e; }
+      try { sep = `${separator}`; } catch (e) { closeSilently(this); throw e; }
     }
     var record = getIteratorDirect(this); var out = ""; var first = true;
     while (true) {
@@ -344,21 +347,21 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
       if (!first) { out = out + sep; }
       first = false; out = out + text;
     }
-  });
+  };
   function readSizeArgument(value, receiverObj, name) {
     if (typeof value !== "number" || value !== value ||
         value === Infinity || value === -Infinity || Math.floor(value) !== value) {
-      closeValidation(receiverObj);
+      closeSilently(receiverObj);
       throw new TypeError(name + " must be an integral number");
     }
     if (value < 1 || value > 4294967295) {
-      closeValidation(receiverObj);
+      closeSilently(receiverObj);
       throw new RangeError(name + " is out of range");
     }
     return value;
   }
   if (proposals) {
-    implement("chunks", function(chunkSize) {
+    methods.chunks = function(chunkSize) {
       requireObject(this);
       var size = readSizeArgument(chunkSize, this, "chunkSize");
       var record = getIteratorDirect(this);
@@ -380,13 +383,13 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
           }
         }
       }, function() { closeRecord(record); });
-    });
-    implement("windows", function(windowSize, undersized) {
+    };
+    methods.windows = function(windowSize, undersized) {
       requireObject(this);
       var size = readSizeArgument(windowSize, this, "windowSize");
       if (undersized === undefined) { undersized = "only-full"; }
       else if (undersized !== "only-full" && undersized !== "allow-partial") {
-        closeValidation(this);
+        closeSilently(this);
         throw new TypeError("undersized must be 'only-full' or 'allow-partial'");
       }
       var allowPartial = undersized === "allow-partial";
@@ -409,61 +412,29 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
           }
         }
       }, function() { closeRecord(record); });
-    });
+    };
   }
-  function closeThrowIterator(iteratorObj) {
-    try {
-      var ret = iteratorObj["return"];
-      if (ret !== undefined && ret !== null && typeof ret === "function") {
-        reflectApply(ret, iteratorObj, []);
-      }
-    } catch (e) {}
-  }
-  function closeReturnIterator(iteratorObj) {
-    var ret = iteratorObj["return"];
-    if (ret === undefined || ret === null) { return; }
-    if (typeof ret !== "function") { throw new TypeError("iterator return is not callable"); }
-    var result = reflectApply(ret, iteratorObj, []);
-    if (!isObject(result)) { throw new TypeError("iterator return result is not an object"); }
-  }
-  function closeAllReturn(list) {
-    var firstError; var hasError = false;
+  function closeAll(list, error) {
+    var firstError = error;
+    var hasError = arguments.length > 1;
     for (var i = list.length - 1; i >= 0; i--) {
       if (!hasError) {
         try { closeReturnIterator(list[i].iterator); }
         catch (e) { firstError = e; hasError = true; }
       } else {
-        closeThrowIterator(list[i].iterator);
+        closeSilently(list[i].iterator);
       }
     }
     if (hasError) { throw firstError; }
-  }
-  function closeAllThrow(list, error) {
-    for (var i = list.length - 1; i >= 0; i--) {
-      closeThrowIterator(list[i].iterator);
-    }
-    throw error;
   }
   function removeRecord(list, record) {
     for (var i = 0; i < list.length; i++) {
       if (list[i] === record) { list.splice(i, 1); return; }
     }
   }
-  function iteratorStepValue(record) {
-    if (record.done) { return {done: true, value: undefined}; }
-    var fn = record.next;
-    if (typeof fn !== "function") { throw new TypeError("iterator next is not callable"); }
-    var result = reflectApply(fn, record.iterator, []);
-    if (!isObject(result)) { throw new TypeError("iterator result is not an object"); }
-    if (result["done"]) { record.done = true; return {done: true, value: undefined}; }
-    return {done: false, value: result["value"]};
-  }
   function iteratorStepDone(record) {
     if (record.done) { return true; }
-    var fn = record.next;
-    if (typeof fn !== "function") { throw new TypeError("iterator next is not callable"); }
-    var result = reflectApply(fn, record.iterator, []);
-    if (!isObject(result)) { throw new TypeError("iterator result is not an object"); }
+    var result = callNext(record);
     if (result["done"]) { record.done = true; return true; }
     return false;
   }
@@ -475,7 +446,7 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
     if (!isObject(iterator)) { throw new TypeError("iterator is not an object"); }
     return getIteratorDirect(iterator);
   }
-  implement("concat", function() {
+  methods.concat = function() {
     var iterables = [];
     for (var i = 0; i < arguments.length; i++) {
       var item = arguments[i];
@@ -508,45 +479,34 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
         closeRecord(rec);
       }
     });
-  });
-  function getOptionsObject(options) {
-    if (options === undefined) { return create(null); }
-    if (!isObject(options)) { throw new TypeError("options is not an object"); }
-    return options;
-  }
+  };
   function makeZipIterator(iterables, options, keyed) {
     if (!isObject(iterables)) { throw new TypeError("iterables is not an object"); }
-    var opts = getOptionsObject(options);
+    var opts = options;
+    if (opts === undefined) { opts = create(null); }
+    else if (!isObject(opts)) { throw new TypeError("options is not an object"); }
     var mode = opts["mode"];
     if (mode === undefined) { mode = "shortest"; }
     if (mode !== "shortest" && mode !== "longest" && mode !== "strict") {
       throw new TypeError("invalid mode");
     }
-    var paddingOption = undefined;
-    if (mode === "longest") {
-      paddingOption = opts["padding"];
-      if (paddingOption !== undefined && !isObject(paddingOption)) {
-        throw new TypeError("padding is not an object");
-      }
+    var paddingOption = mode === "longest" ? opts["padding"] : undefined;
+    if (paddingOption !== undefined && !isObject(paddingOption)) {
+      throw new TypeError("padding is not an object");
     }
     var iters = [];
     var keys = [];
     var openIters = [];
+    function guard(fn) { try { return fn(); } catch (err) { closeAll(openIters, err); } }
     if (keyed) {
       var allKeys = Reflect.ownKeys(iterables);
       for (var ki = 0; ki < allKeys.length; ki++) {
         var key = allKeys[ki];
-        var desc;
-        try { desc = Object.getOwnPropertyDescriptor(iterables, key); }
-        catch (err) { closeAllThrow(openIters, err); }
+        var desc = guard(function() { return Object.getOwnPropertyDescriptor(iterables, key); });
         if (desc !== undefined && desc.enumerable) {
-          var value;
-          try { value = iterables[key]; }
-          catch (err) { closeAllThrow(openIters, err); }
+          var value = guard(function() { return iterables[key]; });
           if (value !== undefined) {
-            var iter;
-            try { iter = getIteratorFlattenable(value, false); }
-            catch (err) { closeAllThrow(openIters, err); }
+            var iter = guard(function() { return getIteratorFlattenable(value, false); });
             keys.push(key);
             iters.push(iter);
             openIters.push(iter);
@@ -556,15 +516,13 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
     } else {
       var inputIter = getIteratorSync(iterables);
       while (true) {
-        var nextResult;
-        try { nextResult = iteratorStepValue(inputIter); }
-        catch (err) { closeAllThrow(openIters, err); }
+        var nextResult = guard(function() { return stepRecord(inputIter); });
         if (nextResult.done) { break; }
         var iter2;
         try { iter2 = getIteratorFlattenable(nextResult.value, false); }
         catch (err) {
           var toClose = [inputIter].concat(openIters);
-          closeAllThrow(toClose, err);
+          closeAll(toClose, err);
         }
         iters.push(iter2);
         openIters.push(iter2);
@@ -573,29 +531,19 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
     var iterCount = iters.length;
     var padding = [];
     if (mode === "longest") {
-      if (keyed) {
-        if (paddingOption === undefined) {
-          for (var pi = 0; pi < iterCount; pi++) { padding.push(undefined); }
-        } else {
-          for (var pk = 0; pk < iterCount; pk++) {
-            var pv;
-            try { pv = paddingOption[keys[pk]]; }
-            catch (err) { closeAllThrow(openIters, err); }
-            padding.push(pv);
-          }
+      if (paddingOption === undefined) {
+        for (var pi = 0; pi < iterCount; pi++) { padding.push(undefined); }
+      } else if (keyed) {
+        for (var pk = 0; pk < iterCount; pk++) {
+          var pv = guard(function() { return paddingOption[keys[pk]]; });
+          padding.push(pv);
         }
-      } else if (paddingOption === undefined) {
-        for (var pj = 0; pj < iterCount; pj++) { padding.push(undefined); }
       } else {
-        var paddingIter;
-        try { paddingIter = getIteratorSync(paddingOption); }
-        catch (err) { closeAllThrow(openIters, err); }
+        var paddingIter = guard(function() { return getIteratorSync(paddingOption); });
         var usingIterator = true;
         for (var pn = 0; pn < iterCount; pn++) {
           if (usingIterator) {
-            var step;
-            try { step = iteratorStepValue(paddingIter); }
-            catch (err) { closeAllThrow(openIters, err); }
+            var step = guard(function() { return stepRecord(paddingIter); });
             if (step.done) { usingIterator = false; padding.push(undefined); }
             else { padding.push(step.value); }
           } else {
@@ -603,8 +551,7 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
           }
         }
         if (usingIterator) {
-          try { closeReturnIterator(paddingIter.iterator); }
-          catch (err) { closeAllThrow(openIters, err); }
+          guard(function() { closeReturnIterator(paddingIter.iterator); });
         }
       }
     }
@@ -653,10 +600,10 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
           continue;
         }
         var res;
-        try { res = iteratorStepValue(iter); }
+        try { res = stepRecord(iter); }
         catch (err) {
           removeRecord(openIters, iter);
-          closeAllThrow(openIters, err);
+          closeAll(openIters, err);
         }
         if (res.done) {
           removeRecord(openIters, iter);
@@ -664,11 +611,11 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
             iters[i] = null;
             results.push(padding[i]);
           } else if (mode === "shortest") {
-            closeAllReturn(openIters);
+            closeAll(openIters);
             return {value: undefined, done: true};
           } else {
             if (i !== 0) {
-              closeAllThrow(openIters, new TypeError("iterators have different lengths"));
+              closeAll(openIters, new TypeError("iterators have different lengths"));
             }
             for (var k = 1; k < iterCount; k++) {
               var kIter = iters[k];
@@ -677,12 +624,12 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
               try { doneFlag = iteratorStepDone(kIter); }
               catch (err) {
                 removeRecord(openIters, kIter);
-                closeAllThrow(openIters, err);
+                closeAll(openIters, err);
               }
               if (doneFlag) {
                 removeRecord(openIters, kIter);
               } else {
-                closeAllThrow(openIters, new TypeError("iterators have different lengths"));
+                closeAll(openIters, new TypeError("iterators have different lengths"));
               }
             }
             return {value: undefined, done: true};
@@ -698,15 +645,15 @@ pub(super) const ITERATOR_METHODS: &str = r#"(function(
       if (openIters.length > 0) {
         var list = openIters;
         openIters = [];
-        closeAllReturn(list);
+        closeAll(list);
       }
     });
   }
-  implement("zip", function(iterables, options) {
+  methods.zip = function(iterables, options) {
     return makeZipIterator(iterables, options, false);
-  });
-  implement("zipKeyed", function(iterables, options) {
+  };
+  methods.zipKeyed = function(iterables, options) {
     return makeZipIterator(iterables, options, true);
-  });
+  };
   return methods;
 })"#;

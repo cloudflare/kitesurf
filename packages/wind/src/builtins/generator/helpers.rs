@@ -86,10 +86,6 @@ fn binding_value(vm: &Vm, atom: Atom) -> Option<Value> {
     vm.global_binding(atom).map(|binding| binding.value)
 }
 
-fn bool_value(flag: bool) -> Value {
-    if flag { Value::TRUE } else { Value::FALSE }
-}
-
 fn is_helper_impl(name: &str) -> bool {
     name.starts_with("__ks_iter_impl_async_from_sync_")
         || name.starts_with("__ks_iter_impl_async_iter_")
@@ -149,54 +145,28 @@ fn compile_helpers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsEr
         let result_id = result
             .as_object()
             .ok_or_else(|| missing("iterator helper result"))?;
-        let names: [(&str, bool); 10] = [
-            ("__ks_iter_impl_async_from_sync_next", false),
-            ("__ks_iter_impl_async_from_sync_return", false),
-            ("__ks_iter_impl_async_from_sync_throw", false),
-            ("__ks_iter_impl_symbol_iterator", false),
-            ("__ks_iter_impl_symbol_dispose", false),
-            ("__ks_iter_impl_async_iter_iterator", false),
-            ("__ks_iter_impl_async_iter_dispose", false),
-            ("__ks_generator_function_impl", false),
-            ("__ks_async_generator_function_impl", false),
-            (BUILD_DYNAMIC, true),
+        let names = [
+            "__ks_iter_impl_async_from_sync_next",
+            "__ks_iter_impl_async_from_sync_return",
+            "__ks_iter_impl_async_from_sync_throw",
+            "__ks_iter_impl_symbol_iterator",
+            "__ks_iter_impl_symbol_dispose",
+            "__ks_iter_impl_async_iter_iterator",
+            "__ks_iter_impl_async_iter_dispose",
+            "__ks_generator_function_impl",
+            "__ks_async_generator_function_impl",
         ];
-        for (index, (name, hidden)) in names.into_iter().enumerate() {
+        for (index, name) in names.into_iter().enumerate() {
             let value = array_get(vm, result_id, index as u32);
             vm.root_temp(value);
             let atom = vm.atoms.intern(name);
-            if hidden {
-                vm.declare_hidden(atom, value);
-            } else {
-                vm.declare_global(atom, value, true);
-            }
+            vm.declare_global(atom, value, true);
         }
+        let value = array_get(vm, result_id, names.len() as u32);
+        vm.root_temp(value);
+        let atom = vm.atoms.intern(BUILD_DYNAMIC);
+        vm.declare_hidden(atom, value);
         Ok(())
-    })
-}
-
-fn dynamic_builder(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
-    let atom = vm.atoms.intern(BUILD_DYNAMIC);
-    if vm.global_binding(atom).is_none() {
-        compile_helpers(vm, host)?;
-    }
-    let func = binding_value(vm, atom).ok_or_else(|| missing("dynamic generator builder"))?;
-    vm.root_temp(func);
-    Ok(func)
-}
-
-pub(super) fn native_build_dynamic_generator_function(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    with_roots(vm, |vm| {
-        for &arg in args {
-            vm.root_temp(arg);
-        }
-        let func = dynamic_builder(vm, host)?;
-        vm.call_value(func, Value::UNDEFINED, args, host)
     })
 }
 
@@ -290,7 +260,11 @@ fn shared_is_object(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let value = args.first().copied().unwrap_or(Value::UNDEFINED);
-    Ok(bool_value(value.as_object().is_some()))
+    Ok(if value.as_object().is_some() {
+        Value::TRUE
+    } else {
+        Value::FALSE
+    })
 }
 
 fn shared_is_callable(
@@ -300,7 +274,11 @@ fn shared_is_callable(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let value = args.first().copied().unwrap_or(Value::UNDEFINED);
-    Ok(bool_value(is_callable(vm, value)))
+    Ok(if is_callable(vm, value) {
+        Value::TRUE
+    } else {
+        Value::FALSE
+    })
 }
 
 fn shared_reflect_apply(
@@ -318,8 +296,7 @@ fn shared_reflect_apply(
         vm.root_temp(list);
         let mut values = Vec::new();
         if let Some(id) = list.as_object() {
-            let len = array_len(vm, id);
-            values.extend((0..len).map(|index| array_get(vm, id, index)));
+            values.extend((0..array_len(vm, id)).map(|index| array_get(vm, id, index)));
         }
         vm.call_value(func, this_arg, &values, host)
     })
@@ -347,17 +324,13 @@ fn shared_method(
             .or_else(|| length_value.as_f64().map(|value| value as i32))
             .unwrap_or(0)
             .max(0) as u32;
+        let configurable = PropertyFlags::CONFIGURABLE;
         if let Some(func_id) = func.as_object() {
             let name = crate::builtins::sval(vm, &name_text);
             vm.root_temp(name);
-            let _ = define_data(vm, func_id, Atom::NAME, name, PropertyFlags::CONFIGURABLE)?;
-            let _ = define_data(
-                vm,
-                func_id,
-                Atom::LENGTH,
-                Value::from_i32(length as i32),
-                PropertyFlags::CONFIGURABLE,
-            )?;
+            let _ = define_data(vm, func_id, Atom::NAME, name, configurable)?;
+            let length_value = Value::from_i32(length as i32);
+            let _ = define_data(vm, func_id, Atom::LENGTH, length_value, configurable)?;
             mark_non_constructible_fn(vm, func);
         }
         if let Some(target_id) = target.as_object() {
@@ -387,7 +360,12 @@ fn async_function_ctor(
             Value::UNDEFINED
         };
         vm.root_temp(new_target);
-        let build = dynamic_builder(vm, host)?;
+        let atom = vm.atoms.intern(BUILD_DYNAMIC);
+        if vm.global_binding(atom).is_none() {
+            compile_helpers(vm, host)?;
+        }
+        let build = binding_value(vm, atom).ok_or_else(|| missing("dynamic generator builder"))?;
+        vm.root_temp(build);
         let args_array = crate::builtins::make_array(vm, args)?;
         vm.root_temp(args_array);
         let kind = Value::from_i32(3);
@@ -398,19 +376,6 @@ fn async_function_ctor(
             host,
         )
     })
-}
-
-/// The objects that the iterator prelude used to create in JavaScript.
-pub(super) struct IteratorObjects {
-    pub proto: Value,
-    pub generator_proto: Value,
-    pub generator_func_proto: Value,
-    pub async_gen_proto: Value,
-    pub async_gen_func_proto: Value,
-    pub async_func_proto: Value,
-    pub async_from_sync_proto: Value,
-    pub current_record: Value,
-    pub shared: Value,
 }
 
 pub(super) mod wiring;
@@ -428,10 +393,7 @@ macro_rules! impl_wrapper {
             call_impl(vm, host, $impl_name, this, args)
         }
     };
-}
-
-macro_rules! generator_wrapper {
-    ($fn_name:ident, $op:expr) => {
+    ($fn_name:ident, op $op:expr) => {
         fn $fn_name(
             vm: &mut Vm,
             host: &mut dyn HostHooks<Vm>,
@@ -464,9 +426,9 @@ impl_wrapper!(zip, "__ks_iter_impl_zip");
 impl_wrapper!(zip_keyed, "__ks_iter_impl_zipKeyed");
 impl_wrapper!(symbol_iterator, "__ks_iter_impl_symbol_iterator");
 impl_wrapper!(symbol_dispose, "__ks_iter_impl_symbol_dispose");
-generator_wrapper!(gen_next, GenOp::Next);
-generator_wrapper!(gen_return, GenOp::Return);
-generator_wrapper!(gen_throw, GenOp::Throw);
+impl_wrapper!(gen_next, op GenOp::Next);
+impl_wrapper!(gen_return, op GenOp::Return);
+impl_wrapper!(gen_throw, op GenOp::Throw);
 impl_wrapper!(async_from_sync_next, "__ks_iter_impl_async_from_sync_next");
 impl_wrapper!(
     async_from_sync_return,

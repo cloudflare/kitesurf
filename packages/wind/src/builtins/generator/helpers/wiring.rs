@@ -4,9 +4,11 @@
 
 //! Wiring for iterator helper objects, prototypes, and generator method tables.
 
+use crate::builtins::object::{define_accessor, define_data, get_global, set_function_meta};
 use crate::builtins::symbol::{
     SYMBOL_ASYNC_DISPOSE, SYMBOL_ASYNC_ITERATOR, SYMBOL_DISPOSE, SYMBOL_ITERATOR,
 };
+use crate::builtins::{alloc_proto, fresh_object, make_array_owned, sval};
 use crate::heap::{FLAG_CALLABLE, ObjectKind, SlabClass};
 use crate::value::{ObjectId, ShapeId, SymbolId};
 use crate::vm::{async_generator_next, async_generator_return, async_generator_throw};
@@ -15,86 +17,55 @@ use super::super::methods::ITERATOR_METHODS;
 use super::*;
 
 fn rooted_proto(vm: &mut Vm, parent: Option<ObjectId>) -> (ObjectId, Value) {
-    let id = crate::builtins::alloc_proto(vm, parent);
-    let value = Value::from_object(id);
-    vm.root_temp(value);
-    (id, value)
+    let id = alloc_proto(vm, parent);
+    (id, Value::from_object(id))
 }
 
 fn rooted_native(vm: &mut Vm, name: &str, func: NativeFnPtr) -> Value {
     let atom = vm.atoms.intern(name);
-    let native = vm.register_native(atom, func);
-    vm.root_temp(native);
-    native
+    vm.register_native(atom, func)
 }
 
-fn dynamic_ctor(
-    vm: &mut Vm,
-    name: &str,
-    wrapper: NativeFnPtr,
-    proto: Value,
-) -> Result<Value, JsError> {
-    let ctor = create_ctor(vm, name, wrapper, proto)?;
-    vm.root_temp(ctor);
-    super::super::mark_dynamic_ctor(vm, ctor);
-    Ok(ctor)
-}
-
-fn declare_global_value(vm: &mut Vm, atom: Atom, value: Value) -> Result<(), JsError> {
-    vm.declare_global(atom, value, true);
-    if let Some(global) = vm.global_object {
-        crate::builtins::object::define_data(
-            vm,
-            global,
-            atom,
-            value,
-            PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE),
-        )?;
+fn define_iterator_accessors(vm: &mut Vm, target: ObjectId) -> Result<(), JsError> {
+    let specs: [(Atom, &str, NativeFnPtr, NativeFnPtr); 2] = [
+        (
+            Atom::CONSTRUCTOR,
+            "constructor",
+            iterator_constructor_get,
+            iterator_constructor_set,
+        ),
+        (
+            Atom::from_symbol(SYMBOL_TO_STRING_TAG),
+            "[Symbol.toStringTag]",
+            iterator_tag_get,
+            iterator_tag_set,
+        ),
+    ];
+    for (key, name, getter, setter) in specs {
+        let mut pair = [Value::UNDEFINED; 2];
+        for (slot, (func, prefix, length)) in pair
+            .iter_mut()
+            .zip([(getter, "get ", 0), (setter, "set ", 1)])
+        {
+            let native = vm.register_native(key, func);
+            vm.root_temp(native);
+            mark_non_constructible_fn(vm, native);
+            let name = format!("{prefix}{name}");
+            set_function_meta(vm, native, &name, length);
+            *slot = native;
+        }
+        let _ = define_accessor(vm, target, key, pair[0], pair[1], false, true)?;
     }
     Ok(())
 }
 
-fn define_string_data(
-    vm: &mut Vm,
-    id: ObjectId,
-    atom: Atom,
-    text: &str,
-    flags: PropertyFlags,
-) -> Result<(), JsError> {
-    let value = crate::builtins::sval(vm, text);
-    vm.root_temp(value);
-    let _ = crate::builtins::object::define_data(vm, id, atom, value, flags)?;
-    Ok(())
-}
-
-fn define_accessor_functions(
-    vm: &mut Vm,
-    target: ObjectId,
-    key: Atom,
-    get_name: &str,
-    set_name: &str,
-    getter: NativeFnPtr,
-    setter: NativeFnPtr,
-) -> Result<(), JsError> {
-    let get = vm.register_native(key, getter);
-    vm.root_temp(get);
-    mark_non_constructible_fn(vm, get);
-    crate::builtins::object::set_function_meta(vm, get, get_name, 0);
-    let set = vm.register_native(key, setter);
-    vm.root_temp(set);
-    mark_non_constructible_fn(vm, set);
-    crate::builtins::object::set_function_meta(vm, set, set_name, 1);
-    let _ = crate::builtins::object::define_accessor(vm, target, key, get, set, false, true)?;
-    Ok(())
-}
-
+/// Builds the iterator object graph, declares its hidden globals, and returns `Iterator.prototype`.
 pub(crate) fn build_iterator_objects(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     proposals: Value,
-) -> Result<IteratorObjects, JsError> {
-    let base = vm.enter_roots();
-    let outcome = (|| -> Result<IteratorObjects, JsError> {
+) -> Result<Value, JsError> {
+    with_roots(vm, |vm| {
         let object_proto = vm.intrinsics.object_proto;
         let function_proto_id = vm
             .intrinsics
@@ -104,49 +75,39 @@ pub(crate) fn build_iterator_objects(
         let (generator_proto_id, generator_proto) = rooted_proto(vm, Some(proto_id));
         let (generator_func_proto_id, generator_func_proto) =
             rooted_proto(vm, Some(function_proto_id));
-        let (async_iter_proto_id, async_iter_proto) = rooted_proto(vm, object_proto);
+        let (async_iter_proto_id, _) = rooted_proto(vm, object_proto);
         let (async_gen_proto_id, async_gen_proto) = rooted_proto(vm, Some(async_iter_proto_id));
         let (async_gen_func_proto_id, async_gen_func_proto) =
             rooted_proto(vm, Some(function_proto_id));
         let (async_func_proto_id, async_func_proto) = rooted_proto(vm, Some(function_proto_id));
         let (_, async_from_sync_proto) = rooted_proto(vm, Some(async_iter_proto_id));
 
-        let generator_func_ctor = dynamic_ctor(
-            vm,
-            "GeneratorFunction",
-            generator_function_ctor,
-            generator_func_proto,
-        )?;
-        let async_gen_func_ctor = dynamic_ctor(
-            vm,
-            "AsyncGeneratorFunction",
-            async_generator_function_ctor,
-            async_gen_func_proto,
-        )?;
-        let async_func_ctor =
-            dynamic_ctor(vm, "AsyncFunction", async_function_ctor, async_func_proto)?;
+        let ctor_specs: [(&str, NativeFnPtr, Value); 3] = [
+            (
+                "GeneratorFunction",
+                generator_function_ctor,
+                generator_func_proto,
+            ),
+            (
+                "AsyncGeneratorFunction",
+                async_generator_function_ctor,
+                async_gen_func_proto,
+            ),
+            ("AsyncFunction", async_function_ctor, async_func_proto),
+        ];
+        let mut ctors = [Value::UNDEFINED; 3];
+        for (ctor, (name, wrapper, proto)) in ctors.iter_mut().zip(ctor_specs) {
+            let value = create_ctor(vm, name, wrapper, proto)?;
+            vm.root_temp(value);
+            super::super::mark_dynamic_ctor(vm, value);
+            *ctor = value;
+        }
+        let [generator_func_ctor, async_gen_func_ctor, async_func_ctor] = ctors;
 
         let constructor_atom = Atom::CONSTRUCTOR;
         let tag_atom = Atom::from_symbol(SYMBOL_TO_STRING_TAG);
         let proto_atom = Atom::PROTOTYPE;
-        define_accessor_functions(
-            vm,
-            proto_id,
-            constructor_atom,
-            "get constructor",
-            "set constructor",
-            iterator_constructor_get,
-            iterator_constructor_set,
-        )?;
-        define_accessor_functions(
-            vm,
-            proto_id,
-            tag_atom,
-            "get [Symbol.toStringTag]",
-            "set [Symbol.toStringTag]",
-            iterator_tag_get,
-            iterator_tag_set,
-        )?;
+        define_iterator_accessors(vm, proto_id)?;
 
         let configurable = PropertyFlags::CONFIGURABLE;
         let links: [(ObjectId, Atom, Value); 7] = [
@@ -167,7 +128,7 @@ pub(crate) fn build_iterator_objects(
             (async_func_proto_id, constructor_atom, async_func_ctor),
         ];
         for (target, atom, value) in links {
-            let _ = crate::builtins::object::define_data(vm, target, atom, value, configurable)?;
+            let _ = define_data(vm, target, atom, value, configurable)?;
         }
         let tags: [(ObjectId, &str); 5] = [
             (generator_proto_id, "Generator"),
@@ -177,10 +138,12 @@ pub(crate) fn build_iterator_objects(
             (async_func_proto_id, "AsyncFunction"),
         ];
         for (target, text) in tags {
-            define_string_data(vm, target, tag_atom, text, configurable)?;
+            let value = sval(vm, text);
+            vm.root_temp(value);
+            let _ = define_data(vm, target, tag_atom, value, configurable)?;
         }
 
-        let record_id = crate::builtins::fresh_object(
+        let record_id = fresh_object(
             vm,
             ObjectKind::Ordinary,
             SlabClass::Class3,
@@ -190,57 +153,50 @@ pub(crate) fn build_iterator_objects(
         let current_record = Value::from_object(record_id);
         vm.root_temp(current_record);
         let fields = [
-            (
-                "objectProto",
-                object_proto.map_or(Value::UNDEFINED, Value::from_object),
-            ),
-            ("functionProto", Value::from_object(function_proto_id)),
-            ("iteratorProto", proto),
             ("generatorProto", generator_proto),
             ("generatorFuncProto", generator_func_proto),
-            ("asyncIterProto", async_iter_proto),
             ("asyncGenProto", async_gen_proto),
             ("asyncGenFuncProto", async_gen_func_proto),
             ("asyncFuncProto", async_func_proto),
         ];
         for (name, value) in fields {
             let atom = vm.atoms.intern(name);
-            let _ = crate::builtins::object::define_data(
-                vm,
-                record_id,
-                atom,
-                value,
-                PropertyFlags::DEFAULT,
-            )?;
+            let _ = define_data(vm, record_id, atom, value, PropertyFlags::DEFAULT)?;
         }
         super::super::slots::write_slot(vm, function_proto_id, 3, current_record)?;
 
         let is_object = rooted_native(vm, "isObject", shared_is_object);
-        let is_callable = rooted_native(vm, "isCallable", shared_is_callable);
-        let reflect_apply = rooted_native(vm, "reflectApply", shared_reflect_apply);
+        let callable = rooted_native(vm, "isCallable", shared_is_callable);
+        let apply = rooted_native(vm, "reflectApply", shared_reflect_apply);
         let method = rooted_native(vm, "method", shared_method);
-        let slot_get = rooted_native(vm, "slotGet", super::super::slots::native_slot_get);
-        let slot_set = rooted_native(vm, "slotSet", super::super::slots::native_slot_set);
-        let object_ctor = crate::builtins::object::get_global(vm, "Object")
-            .ok_or_else(|| missing("Object constructor"))?;
+        let get = rooted_native(vm, "slotGet", super::super::slots::native_slot_get);
+        let set = rooted_native(vm, "slotSet", super::super::slots::native_slot_set);
+        let object_ctor = get_global(vm, "Object").ok_or_else(|| missing("Object constructor"))?;
         let create_atom = vm.atoms.intern("create");
         let create = crate::vm::get_property(vm, host, object_ctor, create_atom)?;
         vm.root_temp(create);
-        let shared = crate::builtins::make_array(
+        let shared = make_array_owned(
             vm,
-            &[
-                proto,
-                is_object,
-                is_callable,
-                reflect_apply,
-                method,
-                slot_get,
-                slot_set,
-                create,
-                proposals,
+            vec![
+                proto, is_object, callable, apply, method, get, set, create, proposals,
             ],
         )?;
         vm.root_temp(shared);
+
+        let hidden = [
+            (super::super::GENERATOR_PROTO_GLOBAL, generator_proto),
+            ("__ks_async_gen_proto", async_gen_proto),
+            ("__ks_generator_func_proto", generator_func_proto),
+            ("__ks_async_gen_func_proto", async_gen_func_proto),
+            ("__ks_async_func_proto", async_func_proto),
+            ("__ks_async_from_sync_proto", async_from_sync_proto),
+            (SHARED_VALUES, shared),
+            (CURRENT_RECORD, current_record),
+        ];
+        for (name, value) in hidden {
+            let atom = vm.atoms.intern(name);
+            vm.declare_hidden(atom, value);
+        }
 
         if let Some(array_iter_proto) = vm.intrinsics.array_iterator.proto {
             let mut header = vm.heap.header(array_iter_proto);
@@ -250,21 +206,8 @@ pub(crate) fn build_iterator_objects(
                 vm.heap.shapes.bump_proto_for_object(array_iter_proto);
             }
         }
-
-        Ok(IteratorObjects {
-            proto,
-            generator_proto,
-            generator_func_proto,
-            async_gen_proto,
-            async_gen_func_proto,
-            async_func_proto,
-            async_from_sync_proto,
-            current_record,
-            shared,
-        })
-    })();
-    vm.exit_roots(base);
-    outcome
+        Ok(proto)
+    })
 }
 
 /// Compiles the bodies of all `Iterator` methods and stores them where `call_impl` looks.
@@ -299,18 +242,12 @@ fn define_method(
     length: i32,
 ) -> Result<(), JsError> {
     let native = vm.register_native(key, wrapper);
-    let Some(native_id) = native.as_object() else {
-        return Err(missing("native method"));
-    };
-    let mut header = vm.heap.header(native_id);
-    header.flags =
-        (header.flags & !FLAG_CTOR) | crate::builtins::FLAG_NON_CONSTRUCTIBLE | FLAG_CALLABLE;
-    vm.heap.set_header(native_id, &header);
-    crate::builtins::object::set_function_meta(vm, native, meta_name, length as u32);
+    mark_non_constructible_fn(vm, native);
+    set_function_meta(vm, native, meta_name, length as u32);
     let Some(target_id) = target.as_object() else {
         return Err(missing("method target"));
     };
-    crate::builtins::object::define_data(vm, target_id, key, native, METHOD_FLAGS)?;
+    define_data(vm, target_id, key, native, METHOD_FLAGS)?;
     Ok(())
 }
 
@@ -338,6 +275,17 @@ fn install_symbol_group(
     Ok(())
 }
 
+fn install_global_methods(
+    vm: &mut Vm,
+    global: &str,
+    specs: &[MethodSpec],
+) -> Result<Value, JsError> {
+    let target = get_global(vm, global).ok_or_else(|| missing(global))?;
+    vm.root_temp(target);
+    install_group(vm, target, specs)?;
+    Ok(target)
+}
+
 fn create_ctor(
     vm: &mut Vm,
     name: &str,
@@ -352,13 +300,12 @@ fn create_ctor(
     let mut header = vm.heap.header(native_id);
     header.flags =
         (header.flags & !crate::builtins::FLAG_NON_CONSTRUCTIBLE) | FLAG_CTOR | FLAG_CALLABLE;
-    if let Some(function) = crate::builtins::object::get_global(vm, "Function") {
+    if let Some(function) = get_global(vm, "Function") {
         header.proto = function.as_object();
     }
     vm.heap.set_header(native_id, &header);
-    crate::builtins::object::set_function_meta(vm, native, name, 1);
-    let proto_atom = Atom::PROTOTYPE;
-    crate::builtins::object::define_data(vm, native_id, proto_atom, proto, PropertyFlags::NONE)?;
+    set_function_meta(vm, native, name, 1);
+    define_data(vm, native_id, Atom::PROTOTYPE, proto, PropertyFlags::NONE)?;
     Ok(native)
 }
 
@@ -382,10 +329,9 @@ fn create_iterator_ctor(
     host: &mut dyn HostHooks<Vm>,
     proto: Value,
 ) -> Result<Value, JsError> {
-    let base = vm.enter_roots();
-    vm.root_temp(proto);
-    let outcome = (|| -> Result<Value, JsError> {
-        let carrier = crate::builtins::fresh_object(
+    with_roots(vm, |vm| {
+        vm.root_temp(proto);
+        let carrier = fresh_object(
             vm,
             ObjectKind::Ordinary,
             SlabClass::Class3,
@@ -394,40 +340,46 @@ fn create_iterator_ctor(
         );
         let carrier_value = Value::from_object(carrier);
         vm.root_temp(carrier_value);
-        let proto_atom = Atom::PROTOTYPE;
-        let _ = crate::builtins::object::define_data(
-            vm,
-            carrier,
-            proto_atom,
-            proto,
-            PropertyFlags::DEFAULT,
-        )?;
+        let _ = define_data(vm, carrier, Atom::PROTOTYPE, proto, PropertyFlags::DEFAULT)?;
         let factory = vm.eval_source(ITERATOR_CTOR_SOURCE, host)?;
         vm.root_temp(factory);
         let ctor = vm.call_value(factory, Value::UNDEFINED, &[carrier_value], host)?;
         vm.root_temp(ctor);
         let atom = vm.atoms.intern("Iterator");
-        declare_global_value(vm, atom, ctor)?;
+        vm.declare_global(atom, ctor, true);
+        if let Some(global) = vm.global_object {
+            let flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
+            define_data(vm, global, atom, ctor, flags)?;
+        }
         Ok(ctor)
-    })();
-    vm.exit_roots(base);
-    outcome
+    })
 }
 
-fn proto_of(vm: &Vm, value: Value) -> Option<Value> {
-    let id = value.as_object()?;
-    let proto = vm.heap.header(id).proto?;
-    Some(Value::from_object(proto))
-}
+const GENERATOR_METHODS: [MethodSpec; 3] = [
+    ("next", gen_next, 1),
+    ("return", gen_return, 1),
+    ("throw", gen_throw, 1),
+];
+
+const ASYNC_GENERATOR_METHODS: [MethodSpec; 3] = [
+    ("next", async_generator_next, 1),
+    ("return", async_generator_return, 1),
+    ("throw", async_generator_throw, 1),
+];
+
+const ASYNC_FROM_SYNC_METHODS: [MethodSpec; 3] = [
+    ("next", async_from_sync_next, 1),
+    ("return", async_from_sync_return, 1),
+    ("throw", async_from_sync_throw, 1),
+];
 
 pub(crate) fn install_iterator_natives(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     proto: Value,
 ) -> Result<(), JsError> {
-    let base = vm.enter_roots();
-    vm.root_temp(proto);
-    let outcome = (|| -> Result<(), JsError> {
+    with_roots(vm, |vm| {
+        vm.root_temp(proto);
         install_symbol_group(
             vm,
             proto,
@@ -440,46 +392,16 @@ pub(crate) fn install_iterator_natives(
         if vm.proposals {
             install_group(vm, proto, &PROPOSAL_METHODS)?;
         }
-        let generator_proto = crate::builtins::object::get_global(vm, "__ksGeneratorProto")
-            .ok_or_else(|| missing("generator proto"))?;
-        vm.root_temp(generator_proto);
-        install_group(
-            vm,
-            generator_proto,
-            &[
-                ("next", gen_next, 1),
-                ("return", gen_return, 1),
-                ("throw", gen_throw, 1),
-            ],
-        )?;
+        let generator_proto = install_global_methods(vm, "__ksGeneratorProto", &GENERATOR_METHODS)?;
         crate::vm::remember_generators(vm, generator_proto, proto);
-        let async_gen_proto = crate::builtins::object::get_global(vm, "__ks_async_gen_proto")
-            .ok_or_else(|| missing("async generator proto"))?;
-        vm.root_temp(async_gen_proto);
-        install_group(
-            vm,
-            async_gen_proto,
-            &[
-                ("next", async_generator_next, 1),
-                ("return", async_generator_return, 1),
-                ("throw", async_generator_throw, 1),
-            ],
-        )?;
-        let async_from_sync_proto =
-            crate::builtins::object::get_global(vm, "__ks_async_from_sync_proto")
-                .ok_or_else(|| missing("async from sync proto"))?;
-        vm.root_temp(async_from_sync_proto);
-        install_group(
-            vm,
-            async_from_sync_proto,
-            &[
-                ("next", async_from_sync_next, 1),
-                ("return", async_from_sync_return, 1),
-                ("throw", async_from_sync_throw, 1),
-            ],
-        )?;
-        let async_iter_proto =
-            proto_of(vm, async_gen_proto).ok_or_else(|| missing("async iterator proto"))?;
+        let async_gen_proto =
+            install_global_methods(vm, "__ks_async_gen_proto", &ASYNC_GENERATOR_METHODS)?;
+        install_global_methods(vm, "__ks_async_from_sync_proto", &ASYNC_FROM_SYNC_METHODS)?;
+        let async_iter_proto = async_gen_proto
+            .as_object()
+            .and_then(|id| vm.heap.header(id).proto)
+            .map(Value::from_object)
+            .ok_or_else(|| missing("async iterator proto"))?;
         vm.root_temp(async_iter_proto);
         install_symbol_group(
             vm,
@@ -502,7 +424,5 @@ pub(crate) fn install_iterator_natives(
         crate::builtins::generator::record_intrinsic_iterator(vm, iter_native, proto);
         install_group(vm, iter_native, &STATIC_METHODS)?;
         Ok(())
-    })();
-    vm.exit_roots(base);
-    outcome
+    })
 }

@@ -4,16 +4,15 @@
 
 //! Generator suspension records and iterator installation.
 
-use crate::atom::Atom;
-use crate::builtins::object::define_data;
+use crate::builtins::object::{define_data, get_global};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_DYNAMIC_CTOR, GeneratorState, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
-use crate::value::{ShapeId, Value};
+use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 
-use super::{GENERATOR_PROTO_GLOBAL, ITERATOR_CTOR_HIDDEN, ITERATOR_PROTO_HIDDEN, helpers, slots};
+use super::{ITERATOR_CTOR_HIDDEN, ITERATOR_PROTO_HIDDEN, helpers, slots};
 use super::super::{err, fresh_object, with_roots};
 
 /// Records the intrinsic Iterator constructor and prototype for fallback lookups.
@@ -25,10 +24,7 @@ pub(crate) fn record_intrinsic_iterator(vm: &mut Vm, ctor: Value, proto: Value) 
 }
 
 /// Returns the intrinsic Iterator prototype when `callee` is the Iterator constructor.
-pub(crate) fn iterator_proto(
-    vm: &mut Vm,
-    callee: crate::value::ObjectId,
-) -> Option<crate::value::ObjectId> {
+pub(crate) fn iterator_proto(vm: &mut Vm, callee: ObjectId) -> Option<ObjectId> {
     let ctor_atom = vm.atoms.intern(ITERATOR_CTOR_HIDDEN);
     let ctor = vm.global_binding(ctor_atom)?.value;
     if ctor.as_object() != Some(callee) {
@@ -39,14 +35,7 @@ pub(crate) fn iterator_proto(
 }
 
 /// Async generator suspension state.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum AsyncGeneratorState {
-    #[default]
-    SuspendedStart,
-    SuspendedYield,
-    Executing,
-    Completed,
-}
+pub type AsyncGeneratorState = GeneratorState;
 
 /// Outcome requested from the VM by a generator resume helper.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,83 +45,71 @@ pub enum GeneratorAction {
     Raise(Value),
 }
 
-macro_rules! suspension_record {
-    ($name:ident, $state:ident, $label:literal) => {
-        #[derive(Clone, Debug, Default)]
-        pub struct $name {
-            pub state: $state,
-            pub saved: Vec<Value>,
-            pub awaiting: Option<Value>,
-        }
-        impl $name {
-            pub fn new() -> Self {
-                Self::default()
-            }
-            pub fn is_done(&self) -> bool {
-                self.state == $state::Completed
-            }
-            pub fn next(&mut self, sent: Value) -> Result<GeneratorAction, JsError> {
-                match self.state {
-                    $state::Completed => Ok(GeneratorAction::Done(Value::UNDEFINED)),
-                    $state::Executing => Err(err(
-                        ErrorKind::TypeError,
-                        concat!($label, " is already running"),
-                    )),
-                    $state::SuspendedStart | $state::SuspendedYield => {
-                        self.state = $state::Executing;
-                        self.saved.push(sent);
-                        Ok(GeneratorAction::Run)
-                    }
-                }
-            }
-            pub fn r#return(&mut self, value: Value) -> Result<GeneratorAction, JsError> {
-                if self.state == $state::Executing {
-                    return Err(err(
-                        ErrorKind::TypeError,
-                        concat!($label, " is already running"),
-                    ));
-                }
-                self.state = $state::Completed;
-                Ok(GeneratorAction::Done(value))
-            }
-            pub fn throw(&mut self, error: Value) -> Result<GeneratorAction, JsError> {
-                match self.state {
-                    $state::Executing => Err(err(
-                        ErrorKind::TypeError,
-                        concat!($label, " is already running"),
-                    )),
-                    $state::SuspendedStart | $state::Completed => {
-                        self.state = $state::Completed;
-                        Ok(GeneratorAction::Raise(error))
-                    }
-                    $state::SuspendedYield => {
-                        self.state = $state::Executing;
-                        self.saved.push(error);
-                        Ok(GeneratorAction::Raise(error))
-                    }
-                }
-            }
-            pub fn yield_value(&mut self, value: Value) -> Result<Value, JsError> {
-                if self.state != $state::Executing {
-                    return Err(err(
-                        ErrorKind::TypeError,
-                        concat!($label, " is not executing"),
-                    ));
-                }
-                self.state = $state::SuspendedYield;
-                self.saved.push(value);
-                Ok(value)
-            }
-            pub fn complete(&mut self, value: Value) -> GeneratorAction {
-                self.state = $state::Completed;
-                GeneratorAction::Done(value)
-            }
-        }
-    };
+#[derive(Clone, Debug, Default)]
+pub struct GeneratorRecord {
+    pub state: GeneratorState,
+    pub saved: Vec<Value>,
+    pub awaiting: Option<Value>,
 }
 
-suspension_record!(GeneratorRecord, GeneratorState, "Generator");
-suspension_record!(AsyncGeneratorRecord, AsyncGeneratorState, "AsyncGenerator");
+pub type AsyncGeneratorRecord = GeneratorRecord;
+
+impl GeneratorRecord {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn is_done(&self) -> bool {
+        self.state == GeneratorState::Completed
+    }
+    pub fn next(&mut self, sent: Value) -> Result<GeneratorAction, JsError> {
+        match self.state {
+            GeneratorState::Completed => Ok(GeneratorAction::Done(Value::UNDEFINED)),
+            GeneratorState::Executing => {
+                Err(err(ErrorKind::TypeError, "Generator is already running"))
+            }
+            GeneratorState::SuspendedStart | GeneratorState::SuspendedYield => {
+                self.state = GeneratorState::Executing;
+                self.saved.push(sent);
+                Ok(GeneratorAction::Run)
+            }
+        }
+    }
+    pub fn r#return(&mut self, value: Value) -> Result<GeneratorAction, JsError> {
+        if self.state == GeneratorState::Executing {
+            return Err(err(ErrorKind::TypeError, "Generator is already running"));
+        }
+        self.state = GeneratorState::Completed;
+        Ok(GeneratorAction::Done(value))
+    }
+    pub fn throw(&mut self, error: Value) -> Result<GeneratorAction, JsError> {
+        match self.state {
+            GeneratorState::Executing => {
+                Err(err(ErrorKind::TypeError, "Generator is already running"))
+            }
+            GeneratorState::SuspendedStart | GeneratorState::Completed => {
+                self.state = GeneratorState::Completed;
+                Ok(GeneratorAction::Raise(error))
+            }
+            GeneratorState::SuspendedYield => {
+                self.state = GeneratorState::Executing;
+                self.saved.push(error);
+                Ok(GeneratorAction::Raise(error))
+            }
+        }
+    }
+    pub fn yield_value(&mut self, value: Value) -> Result<Value, JsError> {
+        if self.state != GeneratorState::Executing {
+            return Err(err(ErrorKind::TypeError, "Generator is not executing"));
+        }
+        self.state = GeneratorState::SuspendedYield;
+        self.saved.push(value);
+        Ok(value)
+    }
+    pub fn complete(&mut self, value: Value) -> GeneratorAction {
+        self.state = GeneratorState::Completed;
+        GeneratorAction::Done(value)
+    }
+}
 
 fn native_set_function_source(
     vm: &mut Vm,
@@ -147,41 +124,6 @@ fn native_set_function_source(
     let text = vm.heap.strings.to_rust_string_lossy(source_id);
     crate::builtins::function::set_function_source(vm, host, func, &text);
     Ok(Value::UNDEFINED)
-}
-
-fn native_try_get(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    with_roots(vm, |vm| {
-        let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-        vm.root_temp(obj);
-        vm.root_temp(key);
-        let key_atom = match key.as_symbol() {
-            Some(symbol) => Atom::from_symbol(symbol),
-            None => match key.as_string() {
-                Some(id) => crate::vm::ops::string_to_atom(vm, id),
-                None => {
-                    let text = crate::builtins::to_text(vm, host, key)?;
-                    vm.atoms.intern(&text)
-                }
-            },
-        };
-        match crate::vm::get_property(vm, host, obj, key_atom) {
-            Ok(value) => {
-                vm.root_temp(value);
-                crate::builtins::make_array(vm, &[Value::TRUE, value])
-            }
-            Err(error) => {
-                let thrown = crate::vm::caught_value(vm, &error);
-                vm.root_temp(thrown);
-                crate::builtins::make_array(vm, &[Value::FALSE, thrown])
-            }
-        }
-    })
 }
 
 pub(crate) fn mark_dynamic_ctor(vm: &mut Vm, value: Value) {
@@ -203,7 +145,7 @@ fn async_from_sync_create(
         let next = args.get(1).copied().unwrap_or(Value::UNDEFINED);
         vm.root_temp(iterator);
         vm.root_temp(next);
-        let proto = crate::builtins::object::get_global(vm, "__ks_async_from_sync_proto")
+        let proto = get_global(vm, "__ks_async_from_sync_proto")
             .and_then(|value| value.as_object())
             .ok_or_else(|| err(ErrorKind::InternalError, "async from sync proto missing"))?;
         let wrapper = fresh_object(
@@ -254,51 +196,17 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let source_atom = vm.atoms.intern("__ks_set_function_source");
     let source_fn = vm.register_native(source_atom, native_set_function_source);
     vm.declare_global(source_atom, source_fn, true);
-    let try_atom = vm.atoms.intern("__ks_try_get");
-    let try_fn = vm.register_native(try_atom, native_try_get);
-    vm.declare_global(try_atom, try_fn, true);
-    let build_atom = vm.atoms.intern("__ks_build_dynamic_generator_function");
-    let build_fn = vm.register_native(build_atom, helpers::native_build_dynamic_generator_function);
-    vm.declare_global(build_atom, build_fn, true);
     let proposals = if vm.proposals {
         Value::TRUE
     } else {
         Value::FALSE
     };
-    let objects =
+    let proto =
         helpers::build_iterator_objects(vm, &mut host, proposals).expect("iterator objects");
-    vm.root_temp(objects.proto);
-    vm.root_temp(objects.generator_proto);
-    vm.root_temp(objects.generator_func_proto);
-    vm.root_temp(objects.async_gen_proto);
-    vm.root_temp(objects.async_gen_func_proto);
-    vm.root_temp(objects.async_func_proto);
-    vm.root_temp(objects.async_from_sync_proto);
-    vm.root_temp(objects.current_record);
-    vm.root_temp(objects.shared);
+    vm.root_temp(proto);
     let create_atom = vm.atoms.intern("\0ks_async_from_sync_create");
     let create_fn = vm.register_native(create_atom, async_from_sync_create);
-    vm.root_temp(create_fn);
-    let hidden = [
-        (GENERATOR_PROTO_GLOBAL, objects.generator_proto),
-        ("__ks_async_gen_proto", objects.async_gen_proto),
-        ("__ks_generator_func_proto", objects.generator_func_proto),
-        ("__ks_async_gen_func_proto", objects.async_gen_func_proto),
-        ("__ks_async_func_proto", objects.async_func_proto),
-        ("__ks_async_from_sync_proto", objects.async_from_sync_proto),
-        ("\0ks_async_from_sync_create", create_fn),
-        (helpers::SHARED_VALUES, objects.shared),
-        (helpers::CURRENT_RECORD, objects.current_record),
-    ];
-    for (name, value) in hidden {
-        let atom = vm.atoms.intern(name);
-        if name.starts_with('\0') {
-            vm.declare_hidden(atom, value);
-        } else {
-            vm.declare_global(atom, value, true);
-        }
-    }
-    helpers::install_iterator_natives(vm, &mut host, objects.proto)
-        .expect("iterator native helpers");
+    vm.declare_hidden(create_atom, create_fn);
+    helpers::install_iterator_natives(vm, &mut host, proto).expect("iterator native helpers");
     vm.exit_roots(base);
 }
