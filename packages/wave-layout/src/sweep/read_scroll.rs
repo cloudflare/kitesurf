@@ -765,13 +765,11 @@ impl<'a> ScrollView<'a> {
             .blocks
             .live()
             .find(|(_, block)| block.parent == NO_RECORD)?;
-        if let Some(tree) = self.view.old_fragments() {
-            if let Some(id) = self.view.old_fragment(RecordPiece(root)) {
-                if let Some(fragment) = tree.get(id) {
-                    return Some(fragment.scroll_overflow(tree));
-                }
-            }
+        if let Some(size) = self.scroll_overflow(RecordPiece(root)) {
+            return Some(size);
         }
-        self.scroll_unrounded(RecordPiece(root))
+        let tree = self.view.old_fragments()?;
+        let id = self.view.old_fragment(RecordPiece(root))?;
+        tree.get(id).map(|fragment| fragment.scroll_overflow(tree))
     }
 }
