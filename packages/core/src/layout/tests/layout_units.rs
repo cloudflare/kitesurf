@@ -32,7 +32,10 @@ fn lengths_are_cut_to_whole_units() {
         ("height:calc(3.21px + 3.21px)", 410.0),
         ("height:.4em", 409.0),
         ("height:2.13vh", 817.0),
-        ("box-sizing:border-box;height:9.7px;padding-top:3.2px", 620.0),
+        (
+            "box-sizing:border-box;height:9.7px;padding-top:3.2px",
+            620.0,
+        ),
     ] {
         let body = format!("<div id=x style='{style}'></div>");
         assert_eq!(units("", &body).1, expected, "{style}");
