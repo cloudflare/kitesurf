@@ -51,16 +51,83 @@ impl Vm {
     }
 }
 
-fn alloc_promise(vm: &mut Vm, proto: Option<ObjectId>) -> ObjectId {
-    let index = vm.heap.promises.alloc_raw(PromiseData::default());
+fn alloc_promise_with(vm: &mut Vm, proto: Option<ObjectId>, phase: Phase) -> ObjectId {
+    let data = PromiseData {
+        phase,
+        handled: false,
+        reported: false,
+        uses: 0,
+    };
+    let index = vm.heap.promises.alloc_raw(data);
     let mut header = ObjHeader::new(ObjectKind::Promise);
     header.proto = proto;
     header.payload = u64::from(index);
     vm.rooted_alloc_object(SlabClass::Class0, header)
 }
 
+fn alloc_promise(vm: &mut Vm, proto: Option<ObjectId>) -> ObjectId {
+    alloc_promise_with(vm, proto, Phase::default())
+}
+
 pub(crate) fn new_promise(vm: &mut Vm) -> ObjectId {
     alloc_promise(vm, vm.intrinsics.promise.proto)
+}
+
+pub(crate) fn new_fulfilled_promise(vm: &mut Vm, value: Value) -> ObjectId {
+    if value.is_gc_managed() {
+        let base = vm.enter_roots();
+        vm.root_temp(value);
+        let id = alloc_promise_with(vm, vm.intrinsics.promise.proto, Phase::Fulfilled(value));
+        vm.exit_roots(base);
+        return id;
+    }
+    alloc_promise_with(vm, vm.intrinsics.promise.proto, Phase::Fulfilled(value))
+}
+
+pub(crate) fn new_resolved_promise(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> ObjectId {
+    if !value.is_object() {
+        return new_fulfilled_promise(vm, value);
+    }
+    if let Some(id) = value.as_object()
+        && crate::vm::lookup_data(vm, id, vm.atom_then).is_some_and(|then| !then.is_object())
+    {
+        return new_fulfilled_promise(vm, value);
+    }
+    let base = vm.enter_roots();
+    vm.root_temp(value);
+    let promise = new_promise(vm);
+    vm.root_temp(Value::from_object(promise));
+    resolve_promise(vm, host, promise, value);
+    vm.exit_roots(base);
+    promise
+}
+
+pub(crate) fn new_rejected_promise_deferred(vm: &mut Vm, reason: Value) -> ObjectId {
+    if reason.is_gc_managed() {
+        let base = vm.enter_roots();
+        vm.root_temp(reason);
+        let id = alloc_promise_with(vm, vm.intrinsics.promise.proto, Phase::Rejected(reason));
+        vm.exit_roots(base);
+        return id;
+    }
+    alloc_promise_with(vm, vm.intrinsics.promise.proto, Phase::Rejected(reason))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn report_deferred_rejection(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    promise: ObjectId,
+) {
+    let base = vm.enter_roots();
+    vm.root_temp(Value::from_object(promise));
+    enqueue(vm, host, Job::report_rejection(promise));
+    vm.exit_roots(base);
 }
 
 fn settle(
@@ -69,19 +136,26 @@ fn settle(
     promise: ObjectId,
     outcome: Result<Value, Value>,
 ) {
-    let Some(mut data) = data_mut(vm, promise) else {
+    let (kind, index) = vm.heap.kind_payload_of(promise);
+    if kind != ObjectKind::Promise {
+        return;
+    }
+    let Some(mut data) = vm.heap.promises.get_raw_mut_removing(index) else {
         return;
     };
     let Phase::Pending(reactions) = &mut data.phase else {
         return;
     };
     let reactions = core::mem::take(reactions);
-    data.phase = match outcome {
-        Ok(value) => Phase::Fulfilled(value),
-        Err(reason) => Phase::Rejected(reason),
+    let (phase, result, is_unhandled) = match outcome {
+        Ok(value) => (Phase::Fulfilled(value), value, false),
+        Err(reason) => (Phase::Rejected(reason), reason, !data.handled),
     };
-    let is_unhandled = outcome.is_err() && !data.handled;
+    data.phase = phase;
     drop(data);
+    if result.is_gc_managed() {
+        vm.heap.promises.note_write(index);
+    }
     if is_unhandled {
         enqueue(vm, host, Job::report_rejection(promise));
     }
@@ -139,12 +213,21 @@ pub(super) fn react_to(
     promise: ObjectId,
     reaction: Reaction,
 ) {
-    let Some(mut data) = data_mut(vm, promise) else {
+    let (kind, index) = vm.heap.kind_payload_of(promise);
+    if kind != ObjectKind::Promise {
+        return;
+    }
+    let Some(mut data) = vm.heap.promises.get_raw_mut_removing(index) else {
         return;
     };
     data.handled = true;
     let outcome = match &mut data.phase {
-        Phase::Pending(reactions) => return reactions.push(reaction),
+        Phase::Pending(reactions) => {
+            reactions.push(reaction);
+            drop(data);
+            vm.heap.promises.note_write(index);
+            return;
+        }
         Phase::Fulfilled(value) => Ok(*value),
         Phase::Rejected(reason) => Err(*reason),
     };

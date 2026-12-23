@@ -9,7 +9,8 @@ mod call_cold;
 pub(crate) mod call_text;
 mod collect;
 pub(crate) use call::{
-    Callback, bound_function, closure_payload, fast_prototype, mark_shortcuts, with_callback,
+    Callback, bound_function, call_reaction_handler, closure_payload, fast_prototype,
+    mark_shortcuts, with_callback, with_microtask_drain,
 };
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
 pub(crate) use call_cold::construct_value as construct_value_inner;
@@ -330,6 +331,7 @@ pub struct Vm {
     pub(crate) host_microtasks: std::collections::VecDeque<crate::builtins::promise::Job>,
     pub pending_error: Option<JsError>,
     pub pending_throw: Option<Value>,
+    pub(crate) pending_rejection: Option<ObjectId>,
     pub(crate) pending_thrown_value: Option<Value>,
     pub(crate) pending_thrown_error: Option<JsError>,
     pub fuel: u64,
@@ -407,6 +409,7 @@ impl Vm {
             host_microtasks: std::collections::VecDeque::new(),
             pending_error: None,
             pending_throw: None,
+            pending_rejection: None,
             pending_thrown_value: None,
             pending_thrown_error: None,
             fuel: u64::MAX,
@@ -676,6 +679,9 @@ impl Vm {
         }
         if let Some(value) = self.pending_throw {
             visit(value);
+        }
+        if let Some(promise) = self.pending_rejection {
+            visit(Value::from_object(promise));
         }
         if let Some(global) = self.global_object {
             visit(Value::from_object(global));

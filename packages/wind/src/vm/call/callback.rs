@@ -7,10 +7,12 @@
 
 use smallvec::SmallVec;
 
+use crate::builtins::function::FLAG_BOUND;
 use crate::builtins::sort::OrderStep;
 use crate::builtins::to_num;
 use crate::compiler::bytecode::Entry;
 use crate::error::{ErrorKind, JsError};
+use crate::heap::FLAG_CTOR;
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, Value};
 
@@ -19,7 +21,7 @@ use super::super::frame::{
     FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH,
 };
 use super::super::{NATIVE_WORK_PER_STEP, RunStep, Vm, VmRunGuard};
-use super::start::{Place, find_plain, pass, push, rewind_known};
+use super::start::{Place, closure_parts, find_plain, pass, push, rewind_known, target_cached};
 use super::{
     ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, pop_frame_for_unwind,
     push_invoke_frame,
@@ -431,6 +433,116 @@ pub(crate) fn with_callback<T>(
     drop(guard);
     vm.exit_roots(base);
     result
+}
+
+/// Holds one root frame, panic guard and stack-guard entry across a microtask drain.
+/// Plain reaction handlers then push frames directly without re-entering `call_value`.
+pub(crate) fn with_microtask_drain<T>(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    body: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, bool) -> Result<T, JsError>,
+) -> Result<T, JsError> {
+    vm.clear_pending_thrown();
+    let base = vm.enter_roots();
+    let guarded = vm.enter_stack_guard(1);
+    let callers = vm.frames.len();
+    let mut guard = LoopGuard {
+        run: VmRunGuard::new(vm, callers),
+        entered: guarded,
+    };
+    let result = body(guard.run.vm, host, guarded);
+    guard.run.armed = false;
+    drop(guard);
+    vm.exit_roots(base);
+    result
+}
+
+/// Calls a plain reaction handler in the loop when the stack guard and cache allow it.
+/// Anything else falls back to `call_value`, which reports the same errors.
+#[inline]
+pub(crate) fn call_reaction_handler(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    handler: ObjectId,
+    arg0: Value,
+    guarded: bool,
+) -> Result<Value, Value> {
+    if guarded
+        && vm.frames.len() < MAX_CALL_DEPTH
+        && let Some((index, chunk, marks)) = closure_parts(vm, handler)
+        && marks & (FLAG_CTOR | FLAG_BOUND) == 0
+        && let Some(target) = target_cached(vm, handler, index, chunk)
+        && !target.entry.has(Entry::ASYNC_SYNC)
+    {
+        if vm.parked_gen.is_some() {
+            super::super::iter::spill_parked(vm);
+        }
+        let this = if target.entry.has(Entry::CONVERTS_THIS) {
+            vm.global_object
+                .map_or(Value::UNDEFINED, Value::from_object)
+        } else {
+            Value::UNDEFINED
+        };
+        let base = vm.register_top();
+        let place = Place {
+            flags: FRAME_IS_INVOKE | FRAME_IS_GUARDED,
+            ..Place::new(base, 1)
+        };
+        let callers = vm.frames.len();
+        push(vm, &target, place);
+        pass(vm, base, this, [arg0]);
+        return run_reaction_frame(vm, host, callers);
+    }
+    call_reaction_slow(vm, host, handler, arg0)
+}
+
+#[inline(always)]
+fn run_reaction_frame(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callers: usize,
+) -> Result<Value, Value> {
+    let roots = vm.heap.roots.len();
+    loop {
+        let step = vm.run_u32(host);
+        vm.heap.roots.truncate(roots);
+        let RunStep::Return(value) = step else {
+            continue;
+        };
+        if vm.pending_error.is_some() || vm.pending_throw.is_some() {
+            return Err(take_reaction_error(vm, callers));
+        }
+        if vm.pending_thrown_error.is_some() {
+            vm.clear_pending_thrown();
+        }
+        return Ok(value);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn take_reaction_error(vm: &mut Vm, callers: usize) -> Value {
+    while vm.frames.len() > callers {
+        pop_frame_for_unwind(vm);
+    }
+    let thrown = vm.pending_throw.take();
+    if let Some(error) = vm.pending_error.take() {
+        return crate::vm::caught_value(vm, &error);
+    }
+    vm.clear_pending_thrown();
+    thrown.unwrap_or(Value::UNDEFINED)
+}
+
+#[cold]
+#[inline(never)]
+fn call_reaction_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    handler: ObjectId,
+    arg0: Value,
+) -> Result<Value, Value> {
+    vm.call_value(Value::from_object(handler), Value::UNDEFINED, &[arg0], host)
+        .map_err(|error| crate::vm::caught_value(vm, &error))
 }
 
 /// Drops the frame of a function that Rust has called, unless its return needs more work. Such

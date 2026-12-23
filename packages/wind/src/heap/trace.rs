@@ -230,7 +230,7 @@ impl Trace for RegExpData {
 
 impl Trace for PromiseData {
     fn trace(&self, edges: &mut impl Edges) {
-        self.visit(&mut |value| edges.value(value));
+        self.trace(edges);
     }
 }
 

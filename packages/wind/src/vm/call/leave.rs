@@ -9,17 +9,21 @@ use crate::value::Value;
 
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{
-    FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR,
-    FRAME_IS_INVOKE, FRAME_IS_ROUND, FRAME_IS_SAMPLED, FRAME_IS_STRICT, FRAME_IS_SUPER,
-    FRAME_IS_TRAP, NO_RESULT,
+    FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_ASYNC, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY,
+    FRAME_IS_GENERATOR, FRAME_IS_INVOKE, FRAME_IS_ROUND, FRAME_IS_SAMPLED, FRAME_IS_STRICT,
+    FRAME_IS_SUPER, FRAME_IS_TRAP, NO_RESULT,
 };
 use super::super::{Vm, exception, upvalue};
 use super::{chunk_is_derived_ctor, instance};
 
 /// Frames that return to Rust, where the loop ends, and those whose value a built-in needs
 /// first. Both can allocate or yield in ways that only the slow path expects.
-const LEAVES_LOOP: u16 =
-    FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_IS_ROUND | FRAME_HAS_PARKED;
+const LEAVES_LOOP: u16 = FRAME_IS_ENTRY
+    | FRAME_IS_INVOKE
+    | FRAME_IS_GENERATOR
+    | FRAME_IS_ASYNC
+    | FRAME_IS_ROUND
+    | FRAME_HAS_PARKED;
 
 /// Returns `value` to a caller in the same loop, and tells the loop where to continue. `None`
 /// leaves everything as it was, and `return_value` takes over.

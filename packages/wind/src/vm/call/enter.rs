@@ -13,9 +13,9 @@ use crate::value::{ChunkId, ObjectId, Value};
 
 use super::super::Vm;
 use super::super::dispatch_cold::Resume;
-use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_SAMPLED};
+use super::super::frame::{CallFrame, FRAME_IS_ASYNC, FRAME_IS_CONSTRUCT, FRAME_IS_SAMPLED};
 use super::super::instance_of::constructor_prototype;
-use super::start::{Place, Target, closure_parts, find, find_plain, push, target_cached};
+use super::start::{Place, Target, closure_parts, find, push, target_cached};
 use super::{CallSite, instance};
 
 /// Pushes a plain JS closure frame when the callee needs no cold state, and tells the loop where
@@ -121,6 +121,9 @@ fn push_bound_inner(
         return None;
     }
     let target = target_cached(vm, target_id, target_index, chunk)?;
+    if target.entry.has(Entry::ASYNC_SYNC) {
+        return None;
+    }
     let this = bound_this(vm, target.entry, this)?;
     let base = caller_base + usize::from(a) + 1;
     *vm.regs.get_mut(base)? = this;
@@ -159,7 +162,12 @@ pub(super) fn push_call(
     if vm.frames.len() >= vm.top_frame()?.call_depth(limit) {
         return None;
     }
-    let target = find_plain(vm, callee)?;
+    let (index, chunk, marks) = closure_parts(vm, callee)?;
+    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
+        return None;
+    }
+    let target = target_cached(vm, callee, index, chunk)
+        .or_else(|| find(vm, callee, index, chunk, Entry::CALLS | Entry::ASYNC_SYNC))?;
     push_target(vm, &target, site)
 }
 
@@ -177,8 +185,11 @@ fn push_target(vm: &mut Vm, target: &Target, site: CallSite) -> Option<CallFrame
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = site.resume_pc;
     }
+    const ASYNC_SHIFT: u32 = Entry::ASYNC_SYNC.trailing_zeros() - FRAME_IS_ASYNC.trailing_zeros();
+    let flags = ((target.entry.raw() >> ASYNC_SHIFT) as u16) & FRAME_IS_ASYNC;
     let place = Place {
         ret_dst: u16::from(site.a),
+        flags,
         ..Place::new(base, usize::from(site.argc))
     };
     Some(push(vm, target, place))
@@ -197,7 +208,7 @@ pub(super) fn push_known(
         return None;
     }
     let target = target_cached(vm, callee, index, chunk)
-        .or_else(|| find(vm, callee, index, chunk, Entry::CALLS))?;
+        .or_else(|| find(vm, callee, index, chunk, Entry::CALLS | Entry::ASYNC_SYNC))?;
     push_target(vm, &target, site)
 }
 

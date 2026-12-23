@@ -75,7 +75,11 @@ fn fill(vm: &mut Vm, chunk: ChunkId, slot: usize, key: u64) -> bool {
         vm.call_cache.entries.fill(CallEntry::EMPTY);
         vm.call_cache.code_epoch = evictions;
     }
-    let Some((entry, body)) = vm.chunks.get_mut(chunk).and_then(|c| c.enter(Entry::CALLS)) else {
+    let Some((entry, body)) = vm
+        .chunks
+        .get_mut(chunk)
+        .and_then(|c| c.enter(Entry::CALLS | Entry::ASYNC_SYNC))
+    else {
         return false;
     };
     if body.lazy_id().is_some() {

@@ -222,6 +222,9 @@ impl Vm {
             if let Some(step) = self.run_frames(host, &mut rounds, &mut back_edges) {
                 return step;
             }
+            if let Some(promise) = self.pending_rejection.take() {
+                crate::builtins::promise::report_deferred_rejection(self, host, promise);
+            }
         }
     }
 

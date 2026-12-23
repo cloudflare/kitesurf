@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 
+use super::Edges;
 use super::arena::BufferBytes;
 use crate::value::{ObjectId, Value};
 
@@ -188,6 +189,18 @@ impl ReactionTarget {
             }
         }
     }
+
+    #[inline]
+    pub(crate) fn trace(self, edges: &mut impl Edges) {
+        match self {
+            Self::Nothing => {}
+            Self::Promise(promise) => edges.value(Value::from_object(promise)),
+            Self::Functions { resolve, reject } => {
+                edges.value(Value::from_object(resolve));
+                edges.value(Value::from_object(reject));
+            }
+        }
+    }
 }
 
 impl Reaction {
@@ -210,6 +223,32 @@ impl Reaction {
             }
             Self::AsyncGenerator { generator, .. } => visit(Value::from_object(generator)),
             Self::Element { combinator, .. } => visit(Value::from_object(combinator)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn trace(self, edges: &mut impl Edges) {
+        match self {
+            Self::Handlers {
+                on_fulfilled,
+                on_rejected,
+                target,
+            } => {
+                if let Some(handler) = on_fulfilled {
+                    edges.value(Value::from_object(handler));
+                }
+                if let Some(handler) = on_rejected {
+                    edges.value(Value::from_object(handler));
+                }
+                target.trace(edges);
+            }
+            Self::Adopt(promise) => edges.value(Value::from_object(promise)),
+            Self::Await { frame, promise } => {
+                edges.value(Value::from_object(frame));
+                edges.value(Value::from_object(promise));
+            }
+            Self::AsyncGenerator { generator, .. } => edges.value(Value::from_object(generator)),
+            Self::Element { combinator, .. } => edges.value(Value::from_object(combinator)),
         }
     }
 }
@@ -259,12 +298,13 @@ impl PromiseData {
         }
     }
 
-    pub(crate) fn visit(&self, visit: &mut dyn FnMut(Value)) {
+    #[inline]
+    pub(crate) fn trace(&self, edges: &mut impl Edges) {
         match &self.phase {
-            Phase::Fulfilled(result) | Phase::Rejected(result) => visit(*result),
+            Phase::Fulfilled(result) | Phase::Rejected(result) => edges.value(*result),
             Phase::Pending(reactions) => {
                 for reaction in reactions.as_slice() {
-                    reaction.visit(visit);
+                    reaction.trace(edges);
                 }
             }
         }
