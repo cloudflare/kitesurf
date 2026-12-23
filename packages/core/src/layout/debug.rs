@@ -48,20 +48,7 @@ impl SweepHandle {
     /// Build the marks of an edit, sweep fresh and check that the marks explain every difference.
     #[wasm_bindgen(js_name = "debugReuse")]
     pub fn debug_reuse(&mut self, handle: &DomHandle, edit: &str, flags: u32) -> String {
-        let marks = {
-            let mut doc = handle.doc.borrow_mut();
-            let doc = &mut *doc;
-            let emptied = doc.dom.emptied_lists();
-            let raw_damage = doc.dom.raw_damage();
-            doc.resolve_style_only(0.0);
-            wave_layout::sweep::reuse_probe::build_marks(
-                &self.0,
-                &doc.dom,
-                flags,
-                emptied.as_deref(),
-                raw_damage,
-            )
-        };
+        let marks = style_and_mark(&self.0, handle, flags);
         handle.ensure_layout();
         let mut doc = handle.doc.borrow_mut();
         let doc = &mut *doc;
@@ -78,12 +65,7 @@ impl SweepHandle {
     /// Update the records of the last sweep after an edit, without a fresh sweep.
     #[wasm_bindgen(js_name = "debugUpdate")]
     pub fn debug_update(&mut self, handle: &DomHandle, edit: &str) -> String {
-        let marks = {
-            let mut doc = handle.doc.borrow_mut();
-            let doc = &mut *doc;
-            doc.resolve_style_only(0.0);
-            wave_layout::sweep::reuse_probe::build_marks(&self.0, &doc.dom, 0)
-        };
+        let marks = style_and_mark(&self.0, handle, 0);
         let mut doc = handle.doc.borrow_mut();
         let doc = &mut *doc;
         wave_layout::sweep::reuse_probe::debug_update(
@@ -98,12 +80,7 @@ impl SweepHandle {
     /// Update the records and compare them with a fresh sweep.
     #[wasm_bindgen(js_name = "debugUpdateCheck")]
     pub fn debug_update_check(&mut self, handle: &DomHandle, edit: &str) -> String {
-        let marks = {
-            let mut doc = handle.doc.borrow_mut();
-            let doc = &mut *doc;
-            doc.resolve_style_only(0.0);
-            wave_layout::sweep::reuse_probe::build_marks(&self.0, &doc.dom, 0)
-        };
+        let marks = style_and_mark(&self.0, handle, 0);
         handle.ensure_layout();
         let mut doc = handle.doc.borrow_mut();
         let doc = &mut *doc;
@@ -116,6 +93,26 @@ impl SweepHandle {
             edit,
         )
     }
+}
+
+/// Style the edited page and mark the records of the last sweep that the edit touched.
+fn style_and_mark(
+    probe: &SweepProbe,
+    handle: &DomHandle,
+    flags: u32,
+) -> wave_layout::sweep::reuse_probe::ReuseMarks {
+    let mut doc = handle.doc.borrow_mut();
+    let doc = &mut *doc;
+    let emptied = doc.dom.emptied_lists();
+    let raw_damage = doc.dom.raw_damage();
+    doc.resolve_style_only(0.0);
+    wave_layout::sweep::reuse_probe::build_marks(
+        probe,
+        &doc.dom,
+        flags,
+        emptied.as_deref(),
+        raw_damage,
+    )
 }
 
 /// The lines of a page on demand, for the bench.
