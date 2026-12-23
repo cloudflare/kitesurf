@@ -1067,10 +1067,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         }
         let record = frame.record;
         let end = self.records.blocks.len();
-        if matches!(
-            style.position,
-            PositionKind::Absolute | PositionKind::Fixed
-        ) {
+        if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) {
             let frame = &mut self.state.frames[index];
             if !frame.first_baseline.is_nan() {
                 frame.first_baseline += shift;
