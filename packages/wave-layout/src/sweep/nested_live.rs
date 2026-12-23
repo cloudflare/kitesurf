@@ -165,6 +165,45 @@ impl Sweep<'_, '_> {
         Some(())
     }
 
+    pub(in crate::sweep) fn live_float(
+        &mut self,
+        index: usize,
+        node: NodeId,
+        used: &Used,
+        why: Reason,
+    ) -> Option<Island> {
+        let id = self.islands.layout.box_id(node)?;
+        let (direction, viewport, quirks, parent_width, parent_height, block_y) = {
+            let parent = &self.state.frames[index];
+            let direction = self.styles.get(parent.style).style.direction;
+            (
+                direction,
+                self.doc.viewport(),
+                self.doc.is_quirks_mode(),
+                parent.used.width,
+                parent.used.height,
+                parent.bfc_top + parent.cursor + parent.pending.sum(),
+            )
+        };
+        let border_width = used.width + used.edges_x;
+        let mut space = ConstraintSpace::for_viewport(
+            viewport.width,
+            viewport.height,
+            WritingMode::HorizontalTb,
+            direction,
+            quirks,
+        );
+        space.is_new_bfc = false;
+        space.available.inline = border_width;
+        space.pct_inline = Some(parent_width);
+        space.fixed_inline = Some(border_width);
+        space.used_inline = Some(used.width);
+        space.pct_block = parent_height;
+        space.fixed_block = None;
+        space.abs_block_y = block_y;
+        self.live_at(id, &space, why)
+    }
+
     pub(in crate::sweep) fn live_block(
         &mut self,
         index: usize,

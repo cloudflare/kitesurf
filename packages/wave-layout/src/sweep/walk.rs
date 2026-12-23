@@ -663,6 +663,15 @@ fn clear_position(
     (placed, has_clearance)
 }
 
+fn band_inline(floats: &Floats, top: Top, at: f32) -> f32 {
+    if top.auto_inline {
+        let (_, start, end) = floats.band_for_block(at, 0.0, top.height, top.margins);
+        (end - start).max(0.0)
+    } else {
+        top.width
+    }
+}
+
 fn band_position(
     parent: &Frame,
     space: &mut Option<&mut Floats>,
@@ -678,12 +687,7 @@ fn band_position(
         return ((parent.bfc_top + search) - parent.bfc_top, None);
     }
     let at = parent.bfc_top + search;
-    let inline = if top.auto_inline {
-        let (_, start, end) = floats.band_for_block(at, 0.0, top.height, top.margins);
-        (end - start).max(0.0)
-    } else {
-        top.width
-    };
+    let inline = band_inline(floats, top, at);
     let (by, ls, le) = floats.band_for_block(at, inline, top.height, top.margins);
     if edge.is_open && !has_clearance && by > at {
         edge.combined = parent.pending;
@@ -694,12 +698,7 @@ fn band_position(
         }
         if let Some(floats) = space.as_ref() {
             let at = parent.bfc_top + edge.top_shift;
-            let inline = if top.auto_inline {
-                let (_, start, end) = floats.band_for_block(at, 0.0, top.height, top.margins);
-                (end - start).max(0.0)
-            } else {
-                top.width
-            };
+            let inline = band_inline(floats, top, at);
             let (by, ls, le) = floats.band_for_block(at, inline, top.height, top.margins);
             let placed = if by == at {
                 (parent.bfc_top + edge.top_shift) - parent.bfc_top
@@ -905,7 +904,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 .floats
                 .get(context)
                 .and_then(|floats| floats.as_ref())
-                .is_some_and(|floats| floats.end() > self.state.frames[index].cursor);
+                .is_some_and(|floats| floats.has_old());
         let has_loose_marker = self.state.frames[index].has(FRAME_MARKER);
         let has_end = self.styles.pseudo(node, PseudoElement::After);
         if matches!(has_end, Some(Role::Inline))
@@ -929,7 +928,14 @@ impl<'a, 'r> Sweep<'a, 'r> {
         {
             self.cut(index);
         }
-        let ending = self.state.frames[index].ending(self.doc);
+        let floats_end = self
+            .state
+            .floats
+            .get(context)
+            .and_then(|floats| floats.as_ref())
+            .filter(|floats| context == index && !floats.has_old())
+            .map_or(0.0, |floats| floats.end());
+        let ending = self.state.frames[index].ending(self.doc, floats_end);
         if index > 0 && ending.through.is_none() {
             self.settle(index, None);
         }
