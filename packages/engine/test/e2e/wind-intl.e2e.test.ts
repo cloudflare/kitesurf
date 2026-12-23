@@ -99,3 +99,40 @@ test("Wind realm setup survives page overriding Object helpers before first eval
   );
   expect(await page.evaluate("1+2")).toBe(3);
 }, 60_000);
+
+test("Wind realm setup leaves V8 window Intl descriptor untouched and works in iframes and custom Intl", async ({
+  page,
+}) => {
+  // Make Intl enumerable on V8's window before Wind initializes; if locale::install forwarded
+  // defineProperty to the window proxy, it would flip enumerable back to false.
+  await setContent(
+    page,
+    `<!doctype html><script>
+      Object.defineProperty(window, "Intl", {
+        value: Intl,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    </script><body></body>`,
+  );
+  const afterEnumerable = await page.evaluate(() => {
+    const desc = Object.getOwnPropertyDescriptor(window, "Intl");
+    return desc?.enumerable ?? null;
+  });
+  expect(afterEnumerable).toBe(true);
+
+  await setContent(
+    page,
+    `<!doctype html><script>window.Intl = { custom: 42 };</script><body></body>`,
+  );
+  expect(await page.evaluate("Intl.custom")).toBe(42);
+
+  await setContent(page, `<!doctype html><body><iframe id="f" srcdoc="<p>hi</p>"></iframe></body>`);
+  const child = page.frames().find((f) => f !== page.mainFrame());
+  if (!child) throw new Error("expected child iframe");
+  const frameResult = await child.evaluate(
+    'new Intl.NumberFormat("de-DE").format(1234.5) + "|" + Object.prototype.hasOwnProperty.call(globalThis, "Intl")',
+  );
+  expect(frameResult).toBe("1.234,5|true");
+}, 60_000);

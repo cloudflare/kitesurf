@@ -94,6 +94,10 @@ pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, Runtime
     let handle = shared.borrow().global_handle;
     let vm = &mut realm.vm;
     let global = global_of(vm);
+    // Install Intl as an own global before allocating and attaching the window proxy prototype,
+    // so define_on_window never forwards it onto V8's window proxy and platform stays rooted.
+    super::locale::install(vm, &mut host, &shared, global)
+        .map_err(|error| RuntimeError::from_js(&error, None, None))?;
     // Host APIs must be inherited, not own properties: polyfills inspect the descriptor
     // before shadowing a platform method, and must not replace the platform's copy.
     let platform = vm
@@ -101,10 +105,6 @@ pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, Runtime
         .as_object()
         .expect("a host wrapper is an object");
     shared.borrow_mut().wind_objs.insert(handle, platform);
-    // Install Intl as an own global before attaching the window proxy prototype, so
-    // define_on_window does not forward it onto the page's window proxy.
-    super::locale::install(vm, &mut host, &shared, global)
-        .map_err(|error| RuntimeError::from_js(&error, None, None))?;
     let mut header = vm.heap.header(global);
     header.proto = Some(platform);
     vm.heap.set_header(global, &header);
