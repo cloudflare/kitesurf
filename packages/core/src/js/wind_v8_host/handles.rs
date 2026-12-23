@@ -41,6 +41,13 @@ pub(crate) struct ProxySlot {
     pub weak: js_sys::WeakRef<JsValue>,
 }
 
+/// The holder that roots the name strings of one realm, and the names by number.
+#[derive(Default)]
+pub(crate) struct ReadNames {
+    pub holder: Option<(Value, u32)>,
+    pub names: Vec<Value>,
+}
+
 struct Finalizer {
     registry: JsValue,
     register: Function,
@@ -95,9 +102,10 @@ pub(crate) struct Shared {
     pub(crate) binary: BinaryState,
     pub proxy_handles: Vec<Option<ProxyEntry>>,
     pub proxy_by_target: ObjectIds,
-    proxy_ids: ObjectIds,
+    pub proxy_ids: ObjectIds,
     pub proxy_by_value: HashMap<u64, ProxySlot>,
     pub proxy_handler: Option<JsValue>,
+    pub read_names: ReadNames,
     finalizer: Option<Finalizer>,
     pub wind_sym_to_v8: HashMap<u32, JsValue>,
     pub v8_sym_to_wind: js_sys::Map<JsValue, JsValue>,
@@ -284,6 +292,7 @@ impl Shared {
             proxy_ids: js_sys::WeakMap::new_typed(),
             proxy_by_value: HashMap::new(),
             proxy_handler: None,
+            read_names: ReadNames::default(),
             finalizer: None,
             wind_sym_to_v8: HashMap::new(),
             v8_sym_to_wind: super::convert::well_known_symbol_ids(),
