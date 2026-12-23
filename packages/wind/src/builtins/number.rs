@@ -482,7 +482,7 @@ fn number_to_fixed(
     }
     let mut buffer = [0; number_ops::FIXED_DIGITS];
     if let Some(text) = number_ops::short_fixed(value, digits as u32, &mut buffer) {
-        return Ok(Value::from_string(vm.heap.strings.intern_latin1(text)));
+        return Ok(Value::from_string(vm.heap.strings.intern_ascii(text)));
     }
     let text = number_ops::to_fixed(value, digits as u32)?;
     Ok(sval(vm, &text))

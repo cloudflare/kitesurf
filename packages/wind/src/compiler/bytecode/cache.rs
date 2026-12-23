@@ -36,6 +36,35 @@ pub enum IcKind {
     /// Adds a property that does not fit in the cell of its object. Constructors with many
     /// fields do this for all but the first few.
     TransitionOverflow = 14,
+    /// A property inherited from `Number.prototype`. Every primitive number shares
+    /// that prototype, so the lookup needs nothing beyond the name.
+    NumberMember = 15,
+}
+
+impl IcKind {
+    /// Converts the low byte of a packed `aux` field back into an `IcKind`.
+    /// Unknown values map to `Uninitialized`.
+    #[inline]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::OwnInline,
+            2 => Self::OwnOverflow,
+            3 => Self::ProtoConst,
+            4 => Self::TransitionInline,
+            5 => Self::ArrayLength,
+            6 => Self::StringLength,
+            7 => Self::HostDirect,
+            8 => Self::Polymorphic,
+            9 => Self::Megamorphic,
+            10 => Self::Dictionary,
+            11 => Self::StringMember,
+            12 => Self::Accessor,
+            13 => Self::TypedLength,
+            14 => Self::TransitionOverflow,
+            15 => Self::NumberMember,
+            _ => Self::Uninitialized,
+        }
+    }
 }
 
 /// 16-byte power-of-2 inline cache slot (zero STLF stalls).
@@ -65,23 +94,7 @@ impl InlineCache {
     /// Returns the `IcKind` stored in the low byte of `aux`.
     #[inline]
     pub const fn kind(&self) -> IcKind {
-        match (self.aux & 0xFF) as u8 {
-            1 => IcKind::OwnInline,
-            2 => IcKind::OwnOverflow,
-            3 => IcKind::ProtoConst,
-            4 => IcKind::TransitionInline,
-            5 => IcKind::ArrayLength,
-            6 => IcKind::StringLength,
-            7 => IcKind::HostDirect,
-            8 => IcKind::Polymorphic,
-            9 => IcKind::Megamorphic,
-            10 => IcKind::Dictionary,
-            11 => IcKind::StringMember,
-            12 => IcKind::Accessor,
-            13 => IcKind::TypedLength,
-            14 => IcKind::TransitionOverflow,
-            _ => IcKind::Uninitialized,
-        }
+        IcKind::from_raw((self.aux & 0xFF) as u8)
     }
 
     /// Packs `kind` (low 8 bits) and `meta` (upper 24 bits) into `aux`.

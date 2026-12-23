@@ -8,7 +8,7 @@
 use core::ops::Range;
 
 /// The longest text that fits where a string has the links to its parts otherwise.
-const SHORT: usize = 14;
+pub(super) const SHORT: usize = 14;
 
 #[derive(Clone, Debug)]
 pub struct AsciiText(Storage);
@@ -28,17 +28,32 @@ impl AsciiText {
     /// Returns `None` for text that is too long or not ASCII.
     #[inline]
     pub(super) fn short(text: &[u8]) -> Option<Self> {
-        if text.len() > SHORT || !text.is_ascii() {
+        text.is_ascii().then(|| Self::short_ascii(text)).flatten()
+    }
+
+    /// Builds inline storage from bytes that the caller already knows are ASCII.
+    /// Length must not exceed `SHORT`.
+    #[inline(always)]
+    pub(super) fn from_short_ascii(bytes: [u8; SHORT], len: u8) -> Self {
+        debug_assert!(usize::from(len) <= SHORT && bytes[..usize::from(len)].is_ascii());
+        Self(Storage::Short { len, bytes })
+    }
+
+    /// Copies ASCII bytes into inline storage without rescanning for high bits.
+    /// Returns `None` when the slice does not fit in `SHORT`.
+    #[inline]
+    pub(super) fn short_ascii(text: &[u8]) -> Option<Self> {
+        if text.len() > SHORT {
             return None;
         }
+        debug_assert!(text.is_ascii());
         let mut bytes = [0; SHORT];
         let mut done = 0;
         copy_piece::<8>(text, &mut bytes, &mut done);
         copy_piece::<4>(text, &mut bytes, &mut done);
         copy_piece::<2>(text, &mut bytes, &mut done);
         copy_piece::<1>(text, &mut bytes, &mut done);
-        let len = text.len() as u8;
-        Some(Self(Storage::Short { len, bytes }))
+        Some(Self::from_short_ascii(bytes, text.len() as u8))
     }
 
     #[inline]
