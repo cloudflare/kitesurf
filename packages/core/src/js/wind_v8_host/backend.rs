@@ -344,14 +344,13 @@ impl V8HostCallbacks for V8Host {
         let receiver = recv_js.as_ref().unwrap_or(&target);
         let value = self.property_value(vm, slot, receiver, &key, &value_js);
         if value_js.is_function() {
-            info.leaseable = false;
             if let Some(id) = value.as_object() {
                 let header = vm.heap.header(id);
                 if header.kind == wind::heap::ObjectKind::Host {
                     info.is_fn = true;
                     info.fn_slot = header.host_handle().raw();
-                    info.leaseable = !info.ran_js;
                 }
+                info.leaseable = !info.ran_js;
             }
         }
         Ok((value, info))
