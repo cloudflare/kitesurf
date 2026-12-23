@@ -806,22 +806,6 @@
     "expected": "SKIP",
     "reason": "times out"
   },
-  "page-drop.spec.ts::should drop a file by local path": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
-  "page-drop.spec.ts::should drop a file payload": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
-  },
-  "page-drop.spec.ts::should drop files and data together": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
-  "page-drop.spec.ts::should drop multiple file payloads": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
-  },
   "page-emulate-media.spec.ts::should change the actual colors in css": {
     "expected": "PASS",
     "reason": null
@@ -1113,10 +1097,6 @@
   "page-filechooser.spec.ts::should not throw when frame is detached immediately": {
     "expected": "SKIP",
     "reason": "times out"
-  },
-  "page-filechooser.spec.ts::should not trim big uploaded files": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-filechooser.spec.ts::should return the same file chooser when there are many watchdogs simultaneously": {
     "expected": "SKIP",
@@ -1948,10 +1928,6 @@
   "page-set-input-files.spec.ts::should emit input and change events": {
     "expected": "FAIL",
     "reason": "Error: Cannot set input files to detached element"
-  },
-  "page-set-input-files.spec.ts::should not trim big uploaded files": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-set-input-files.spec.ts::should throw an error if the file does not exist": {
     "expected": "FAIL",
