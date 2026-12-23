@@ -138,10 +138,22 @@ impl<'a> Styles<'a> {
         if self.list[style as usize].pseudos & bit == 0 {
             return None;
         }
+        let pseudo = if before {
+            PseudoElement::Before
+        } else {
+            PseudoElement::After
+        };
+        let computed = self
+            .doc
+            .element(node)
+            .and_then(|el| el.stylo_data.borrow().styles.pseudos.get(&pseudo).cloned())?;
         let doc = self.doc;
         let generated = self
             .generated
             .get_or_insert_with(|| GeneratedText::new(doc));
+        if let Some(piece) = generated.simple_piece(node, before, &computed) {
+            return piece;
+        }
         generated.piece(node, before)
     }
 

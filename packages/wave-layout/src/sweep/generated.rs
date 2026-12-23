@@ -795,6 +795,79 @@ impl<'a> GeneratedText<'a> {
         self.walker.style_of(computed)
     }
 
+    /// The text of a pseudo whose content is only a literal string, without walking the document.
+    /// `None` means the walker is needed; `Some(None)` means there is no piece.
+    pub(crate) fn simple_piece(
+        &mut self,
+        node: NodeId,
+        before: bool,
+        computed: &style::properties::ComputedValues,
+    ) -> Option<Option<PieceText>> {
+        if let Some(entry) = self.entries.get(&node.raw()) {
+            let piece = if before { entry.before } else { entry.after };
+            if before || piece.is_some() {
+                return Some(piece);
+            }
+        }
+        let style = self.walker.style_of(computed);
+        if style.display == DisplayMode::None || style.content_none() {
+            return Some(None);
+        }
+        if style.display == DisplayMode::ListItem || style.is_inline_list_item() {
+            return None;
+        }
+        let kind = BoxKind::from_display(style.display);
+        if kind.is_none() && style.display != DisplayMode::Contents {
+            return Some(None);
+        }
+        if style.content_image() || !style.content_pieces().is_empty() {
+            return None;
+        }
+        let text = style.content_text()?;
+        let counters = computed.get_counters();
+        if !counters.counter_reset.is_empty()
+            || !counters.counter_increment.is_empty()
+            || !counters.counter_set.is_empty()
+        {
+            return None;
+        }
+        let address = computed as *const style::properties::ComputedValues as usize;
+        let anonymous = kind.is_none();
+        let key = (address, anonymous);
+        let style_id = match self.walker.text_style_ids.get(&key).copied() {
+            Some(id) => id,
+            None => {
+                let text_style = if anonymous {
+                    BoxStyle::inherited_for_anonymous(&style, DisplayMode::Inline)
+                } else {
+                    inline_text_style(&style)
+                };
+                let id = self.walker.push_style(text_style);
+                self.walker.text_style_ids.insert(key, id);
+                id
+            }
+        };
+        if text.is_empty() {
+            return Some(None);
+        }
+        let start = self.buffer.len() as u32;
+        self.buffer.push_str(&text);
+        let piece = PieceText {
+            start,
+            end: self.buffer.len() as u32,
+            style: style_id,
+            address,
+            reads_counter: false,
+        };
+        let entry = self.entries.entry(node.raw()).or_default();
+        if before {
+            entry.before = Some(piece);
+        } else {
+            entry.after = Some(piece);
+        }
+        Some(Some(piece))
+    }
+
     /// The text piece of `node`'s `::before` or `::after`, walking up to it if needed.
     pub(crate) fn piece(&mut self, node: NodeId, before: bool) -> Option<PieceText> {
         if let Some(entry) = self.entries.get(&node.raw()) {
