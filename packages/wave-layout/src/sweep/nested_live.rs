@@ -584,6 +584,7 @@ impl Items<'_, '_, '_> {
                     origin: self.parent,
                     logical: false,
                     done: false,
+                    next: NO_RECORD,
                 });
             }
         }

@@ -303,6 +303,7 @@ impl Sweep<'_, '_> {
             origin,
             logical,
             done: false,
+            next: NO_RECORD,
         });
     }
 
@@ -373,21 +374,36 @@ impl Sweep<'_, '_> {
         if block.flags & (RECORD_CUT | RECORD_ISLAND) != 0 {
             return;
         }
-        let mut index = 0usize;
-        while index < self.records.positioned.len() && self.records.waiting_positioned(record) {
-            let Some(position) = self.records.positioned.get(index).copied() else {
+        loop {
+            let mut head = self.records.take_positioned(record);
+            if head == NO_RECORD {
                 break;
-            };
-            if position.done || position.block != record {
-                index += 1;
-                continue;
             }
-            if !self.records.mark_positioned_done(index) {
-                index += 1;
-                continue;
+            let mut previous = NO_RECORD;
+            while head != NO_RECORD {
+                let next = self
+                    .records
+                    .positioned
+                    .get_mut(head as usize)
+                    .map(|position| {
+                        let next = position.next;
+                        position.next = previous;
+                        next
+                    })
+                    .unwrap_or(NO_RECORD);
+                previous = head;
+                head = next;
             }
-            index += 1;
-            self.place_one(record, position);
+            while previous != NO_RECORD {
+                let Some(position) = self.records.positioned.get(previous as usize).copied() else {
+                    break;
+                };
+                if let Some(entry) = self.records.positioned.get_mut(previous as usize) {
+                    entry.done = true;
+                }
+                previous = position.next;
+                self.place_one(record, position);
+            }
         }
     }
 
