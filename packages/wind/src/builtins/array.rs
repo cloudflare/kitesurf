@@ -45,7 +45,9 @@ use crate::vm::{
     Callback, ELEMENT_ACCESS_WORK, Vm, get_element, get_property, set_property, with_callback,
 };
 use from::{array_from, array_of};
-pub(crate) use generic::{makes_plain_arrays, present_at, value_at};
+pub(crate) use generic::{
+    array_species_is_default, check_array_protocol_flags, makes_plain_arrays, present_at, value_at,
+};
 use generic::{
     array_length_writable, charged_dense, construct_species, create_data_property_or_throw,
     charged_dense_range, define_values, delete_at, dense_mutable, has_at, index_atom, is_callable,
