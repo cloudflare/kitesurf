@@ -29,8 +29,9 @@ const AB_SHARED_FLAG: u16 = 1 << 9;
 const AB_IMMUTABLE_FLAG: u16 = 1 << 13;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const WAIT_HELPER_GLOBAL: &str = "__ks_atomics_wait_helpers";
-const WAIT_HELPER_PRELUDE: &str = r#"(function() {
-  var __windQueueMicrotask = queueMicrotask;
+/// Where the install-time `queueMicrotask` waits for the first `waitAsync` call.
+const WAIT_HELPER_CAPTURED: &str = "\0ks_atomics_wait_microtask";
+const WAIT_HELPER_PRELUDE: &str = r#"(function(__windQueueMicrotask) {
   var waiters = [];
   function settle(waiter, outcome) {
     if (waiter.done) { return false; }
@@ -62,7 +63,7 @@ const WAIT_HELPER_PRELUDE: &str = r#"(function() {
       return woken;
     }
   };
-})()"#;
+})"#;
 
 struct BuiltinHost;
 impl HostHooks<Vm> for BuiltinHost {}
@@ -461,6 +462,18 @@ fn call_wait_helper(
             vm.root_temp(value);
         }
         let helper_atom = vm.atoms.intern(WAIT_HELPER_GLOBAL);
+        if vm.global_binding(helper_atom).is_none() {
+            let captured_atom = vm.atoms.intern(WAIT_HELPER_CAPTURED);
+            let microtask = vm
+                .global_binding(captured_atom)
+                .map_or(Value::UNDEFINED, |binding| binding.value);
+            vm.root_temp(microtask);
+            let factory = super::install::evaluate_late_builtin(vm, host, WAIT_HELPER_PRELUDE)?;
+            vm.root_temp(factory);
+            let helper = vm.call_value(factory, Value::UNDEFINED, &[microtask], host)?;
+            vm.root_temp(helper);
+            vm.declare_global(helper_atom, helper, true);
+        }
         let helper = vm
             .global_binding(helper_atom)
             .map_or(Value::UNDEFINED, |binding| binding.value);
@@ -655,10 +668,13 @@ pub(crate) fn install_atomics_builtins(vm: &mut Vm) {
         for (name, func, length) in methods {
             add_method(vm, &mut host, value, name, func, length);
         }
-        let helper = vm.eval_source(WAIT_HELPER_PRELUDE, &mut host)?;
-        vm.root_temp(helper);
-        let helper_atom = vm.atoms.intern(WAIT_HELPER_GLOBAL);
-        vm.declare_global(helper_atom, helper, true);
+        let microtask_atom = vm.atoms.intern("queueMicrotask");
+        let microtask = vm
+            .global_binding(microtask_atom)
+            .map_or(Value::UNDEFINED, |binding| binding.value);
+        vm.root_temp(microtask);
+        let captured_atom = vm.atoms.intern(WAIT_HELPER_CAPTURED);
+        vm.declare_hidden(captured_atom, microtask);
         Ok(())
     });
 }
@@ -926,6 +942,19 @@ mod tests {
             )
             .expect("timer");
         assert_eq!(engine.eval_script("timed").expect("timed"), "timed-out");
+    }
+
+    #[test]
+    fn the_first_wait_async_uses_the_microtask_of_the_fresh_realm() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let setup = r#"
+            var outcome = 'pending';
+            var a = new Int32Array(new SharedArrayBuffer(8));
+            globalThis.queueMicrotask = function () { throw new Error('page microtask'); };
+            Atomics.waitAsync(a, 0, 0, 1).value.then(function (value) { outcome = value; });
+        "#;
+        engine.eval_script(setup).expect("setup");
+        assert_eq!(engine.eval_script("outcome").expect("outcome"), "timed-out");
     }
 
     #[test]

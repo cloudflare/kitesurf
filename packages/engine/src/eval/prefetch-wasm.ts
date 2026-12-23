@@ -90,6 +90,11 @@ function inlineWasmKey(sha256: string): string {
   return "inline-wasm:sha256:" + sha256;
 }
 
+// The shared gate for the three wasm scans, applied once in the caller.
+export function filterWasmScanSources<T extends { body: string }>(sources: T[]): T[] {
+  return sources.filter(({ body }) => !!body && body.indexOf("WebAssembly") !== -1);
+}
+
 export function scanForInlineWasm(sources: Array<{ body: string }>): string[] {
   const found: string[] = [];
   const seen = new Set<string>();

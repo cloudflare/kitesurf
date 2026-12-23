@@ -5,6 +5,7 @@
 //! Builtin function metadata, property attributes, and install-phase helpers.
 
 use std::cell::Cell;
+use std::sync::OnceLock;
 
 use crate::atom::Atom;
 use crate::heap::{FLAG_CTOR, ObjectKind};
@@ -72,16 +73,14 @@ fn set_function_metadata(vm: &mut Vm, func: Value, name: &str, length: u32) {
     let Some(id) = func.as_object() else {
         return;
     };
-    let name_atom = crate::atom::Atom::NAME;
-    let length_atom = crate::atom::Atom::LENGTH;
     let _ = with_roots(vm, |vm| {
         let value = sval(vm, name);
         vm.root_temp(value);
-        let _ = define_data(vm, id, name_atom, value, META_FLAGS);
+        let _ = define_data(vm, id, Atom::NAME, value, META_FLAGS);
         let _ = define_data(
             vm,
             id,
-            length_atom,
+            Atom::LENGTH,
             Value::from_i32(length as i32),
             META_FLAGS,
         );
@@ -150,7 +149,7 @@ pub(crate) fn install_ctor(
     if let Some(proto_id) = proto
         && let Some(id) = native.as_object()
     {
-        let proto_atom = crate::atom::Atom::PROTOTYPE;
+        let proto_atom = Atom::PROTOTYPE;
         let _ = define_data(
             vm,
             id,
@@ -240,9 +239,16 @@ fn method_length(vm: &mut Vm, target: Value, name: &str) -> u32 {
 }
 
 fn length_by_name(name: &str) -> Option<u32> {
-    NAME_LENGTHS
-        .iter()
-        .find_map(|&(entry, length)| (entry == name).then_some(length))
+    static SORTED: OnceLock<Vec<(&'static str, u32)>> = OnceLock::new();
+    let table = SORTED.get_or_init(|| {
+        let mut entries = NAME_LENGTHS.to_vec();
+        entries.sort_unstable_by_key(|&(entry, _)| entry);
+        entries
+    });
+    table
+        .binary_search_by(|&(entry, _)| entry.cmp(name))
+        .ok()
+        .map(|index| table[index].1)
 }
 
 fn native_name(vm: &Vm, atom: Atom) -> String {
@@ -254,16 +260,14 @@ fn native_name(vm: &Vm, atom: Atom) -> String {
     vm.atoms.resolve(atom).unwrap_or("").to_owned()
 }
 
-fn existing_text(vm: &mut Vm, id: ObjectId, name: &str) -> Option<String> {
-    let atom = vm.atoms.intern(name);
-    let entry = own_entry(vm, id, atom)?;
+fn existing_name(vm: &Vm, id: ObjectId) -> Option<String> {
+    let entry = own_entry(vm, id, Atom::NAME)?;
     let string_id = entry.value.as_string()?;
     Some(vm.heap.strings.to_rust_string_lossy(string_id))
 }
 
-fn existing_length(vm: &mut Vm, id: ObjectId) -> Option<u32> {
-    let atom = crate::atom::Atom::LENGTH;
-    let value = own_entry(vm, id, atom)?.value;
+fn existing_length(vm: &Vm, id: ObjectId) -> Option<u32> {
+    let value = own_entry(vm, id, Atom::LENGTH)?.value;
     if let Some(int) = value.as_i32() {
         return u32::try_from(int).ok();
     }
@@ -272,24 +276,31 @@ fn existing_length(vm: &mut Vm, id: ObjectId) -> Option<u32> {
     valid.then_some(number as u32)
 }
 
-fn is_constructible(vm: &mut Vm, id: ObjectId, name: &str) -> bool {
-    if name == "Symbol" || name == "BigInt" {
-        return false;
+fn is_constructible(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
+    if atom.symbol_id().is_none() {
+        match vm.atoms.resolve(atom) {
+            Some("Symbol" | "BigInt") => return false,
+            Some("Proxy") => return true,
+            _ => {}
+        }
     }
-    if name == "Proxy" {
-        return true;
-    }
-    has_own(vm, id, "prototype")
+    own_entry(vm, id, Atom::PROTOTYPE).is_some()
 }
 
 fn normalize_native(vm: &mut Vm, id: ObjectId, atom: Atom) {
-    let name = existing_text(vm, id, "name").unwrap_or_else(|| native_name(vm, atom));
-    let length = existing_length(vm, id).unwrap_or_else(|| length_by_name(&name).unwrap_or(0));
-    if is_constructible(vm, id, &name) {
+    let has_metadata = [Atom::NAME, Atom::LENGTH]
+        .iter()
+        .all(|&key| own_entry(vm, id, key).is_some_and(|entry| !entry.flags.is_accessor()));
+    if is_constructible(vm, id, atom) {
         mark_constructible(vm, Value::from_object(id));
     } else {
         mark_non_constructible(vm, Value::from_object(id));
     }
+    if has_metadata {
+        return;
+    }
+    let name = existing_name(vm, id).unwrap_or_else(|| native_name(vm, atom));
+    let length = existing_length(vm, id).unwrap_or_else(|| length_by_name(&name).unwrap_or(0));
     set_function_metadata(vm, Value::from_object(id), &name, length);
 }
 
@@ -634,3 +645,24 @@ const NAME_LENGTHS: &[(&str, u32)] = &[
     ("[Symbol.dispose]", 0),
     ("[Symbol.asyncDispose]", 0),
 ];
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn native_metadata_survives_normalization() {
+        let source = r#"
+            var name = Object.getOwnPropertyDescriptor(console.log, 'name');
+            var length = Object.getOwnPropertyDescriptor(console.log, 'length');
+            var ctor = true;
+            try { Reflect.construct(function () {}, [], console.log); } catch (e) { ctor = false; }
+            [console.log.name, console.log.length, name.writable, name.enumerable,
+             name.configurable, length.writable, length.enumerable, length.configurable,
+             ctor, Iterator.prototype.map.name, Iterator.prototype.map.length,
+             Object.getOwnPropertyDescriptor(Iterator.prototype.map, 'name').configurable].join('|')
+        "#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("metadata"),
+            "log|0|false|false|true|false|false|true|false|map|1|true"
+        );
+    }
+}

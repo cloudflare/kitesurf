@@ -106,6 +106,7 @@ import {
   type PrefetchedStylesheets,
 } from "../eval/prefetch-stylesheets.ts";
 import {
+  filterWasmScanSources,
   scanForWasmUrls,
   scanForInlineWasm,
   scanForWasmStringLiterals,
@@ -2550,17 +2551,18 @@ async function pushNavigateToPageScriptInner(
           wasmScanSources.push({ body: baked, baseUrl: modUrl });
         }
       }
+      const wasmSources = filterWasmScanSources(wasmScanSources);
       const wasmUrls = traceSpan(
         ctx.env.HOST_TRACER,
         "navigate.scan_wasm_literals",
-        () => scanForWasmUrls(wasmScanSources),
+        () => scanForWasmUrls(wasmSources),
         { sources: wasmScanSources.length },
       );
       const inlineWasm = traceSpan(ctx.env.HOST_TRACER, "navigate.scan_inline_wasm", () =>
-        scanForInlineWasm(wasmScanSources),
+        scanForInlineWasm(wasmSources),
       );
       const stringWasm = traceSpan(ctx.env.HOST_TRACER, "navigate.scan_wasm_strings", () =>
-        scanForWasmStringLiterals(wasmScanSources),
+        scanForWasmStringLiterals(wasmSources),
       );
       if (wasmUrls.length > 0 || inlineWasm.length > 0 || stringWasm.length > 0) {
         const prefetchedWasmBake = await traceSpan(

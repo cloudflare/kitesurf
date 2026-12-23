@@ -106,17 +106,18 @@ impl Parser<'_> {
         self.lazy_depth = depth;
     }
 
-    pub(crate) fn mark_immediate_callee(&mut self, mut callee: ExprId) {
+    pub(crate) fn mark_immediate_callee(&mut self, mut callee: ExprId) -> bool {
         while let ExprKind::Paren { inner } = self.arena.expr(callee).kind {
             callee = inner;
         }
         let func = match self.arena.expr(callee).kind {
             ExprKind::Function(func) | ExprKind::Arrow(func) => func,
-            _ => return,
+            _ => return false,
         };
         self.arena.functions[func.0 as usize]
             .lazy
             .set(LazyBits::IMMEDIATE);
+        true
     }
 
     pub(crate) fn function_lazy_bits(&self, allowed: bool) -> LazyBits {

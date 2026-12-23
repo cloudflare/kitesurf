@@ -43,25 +43,39 @@ pub(super) fn evaluate_script_source(
 fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bool) -> R<Value> {
     vm.collect_if_due(host);
     let first = vm.chunks.mark();
-    let chunk = if let Some(result) = crate::compiler::single_pass::try_compile_script_single_pass(
-        source,
-        &mut vm.heap,
-        &mut vm.atoms,
-        &mut vm.chunks,
-    ) {
-        result?
+    let lazy = !is_late
+        && vm.lazy_enabled
+        && !vm.installing_builtins
+        && source.len() >= crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE;
+    let chunk = if lazy {
+        crate::compiler::lazy_store::compile_script_source(vm, source)?
     } else {
-        let program =
-            crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
-        crate::compiler::compile_script(
-            &program,
-            &mut vm.heap,
-            &mut vm.atoms,
-            &mut vm.chunks,
-            false,
-        )?
+        let chunk = if let Some(result) =
+            crate::compiler::single_pass::try_compile_script_single_pass(
+                source,
+                &mut vm.heap,
+                &mut vm.atoms,
+                &mut vm.chunks,
+            ) {
+            result?
+        } else {
+            let program = crate::parser::parse_script_with_proposals(
+                source,
+                &mut vm.atoms,
+                false,
+                vm.proposals,
+            )?;
+            crate::compiler::compile_script(
+                &program,
+                &mut vm.heap,
+                &mut vm.atoms,
+                &mut vm.chunks,
+                false,
+            )?
+        };
+        vm.attach_source(first, source);
+        chunk
     };
-    vm.attach_source(first, source);
     if is_late {
         // The mark means nothing any more once the script runs.
         vm.chunks.mark_late_builtins(first);
@@ -195,6 +209,7 @@ pub fn install_all(
     super::regexp::install_regexp_builtins_core(vm);
     super::proxy::install_proxy_builtins(vm, host);
     super::reflect::install_reflect_builtins(vm, host);
+    super::generator::capture_iterator_helpers(vm, host).expect("iterator helper intrinsics");
     super::console::install_console_builtins(vm);
     sync_global_object_properties(vm);
     intrinsics
