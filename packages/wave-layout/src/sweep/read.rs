@@ -267,10 +267,10 @@ fn text_style(base: &BoxStyle) -> BoxStyle {
 /// Geometry over the sweep's block records.
 #[derive(Clone, Copy)]
 pub(crate) struct RecordView<'a> {
-    doc: &'a Document,
+    pub(super) doc: &'a Document,
     styles: &'a ReadStyles<'a>,
-    records: &'a Records,
-    index: &'a NodeIndex,
+    pub(super) records: &'a Records,
+    pub(super) index: &'a NodeIndex,
     fragments: Option<&'a FragmentTree>,
 }
 
