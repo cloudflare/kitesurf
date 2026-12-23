@@ -1647,6 +1647,8 @@ mod inner {
             let (start, end) = self.exclusions.band_edges(at, f32::INFINITY, self.own_band());
             if start > end { return None; }
             let narrowest = self.margin_band(start, end, margins);
+            // Negative margins alone already make the box this wide, however little room is left.
+            let min = min.max(-(margins.0 + margins.1));
             if narrowest.1 - narrowest.0 < min { return None; }
             let mut found = None;
             for left in (0..TRIES).rev() {

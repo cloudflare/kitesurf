@@ -1404,11 +1404,18 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let caption_cap = if st.cells.is_empty() { caption_max } else { caption_min };
     let min_b = ((if fixed_layout { 0.0 } else { grid_min }) + bp).max(caption_min);
     let max_b = (grid_max_probe + bp).max(caption_cap).max(min_b);
+    let absolute = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
+    let is_float = matches!(style.float, FloatSide::Left | FloatSide::Right) && !absolute;
     let width = match imposed_width {
         Some(used) => (used.max(0.0) + imposed_edges[0]).max(min_b),
         None => match style.width.resolve(Some(basis)) {
             Some(w) => box_border_size(style, w.max(0.0), bp).max(min_b),
-            None => max_b.min(avail.max(min_b)).max(min_b),
+            // The room of a table that is not a block in the flow already excludes its margins.
+            None if absolute || is_float || style.display == DisplayMode::InlineTable => max_b.min(avail).max(min_b),
+            None => {
+                let margin = |side: usize| style.margin[side].resolve(Some(basis)).unwrap_or(0.0);
+                max_b.min(avail - margin(1) - margin(3)).max(min_b)
+            }
         },
     };
     let min_w = style.min_width.resolve(Some(basis)).map(|v| box_border_size(style, v.max(0.0), bp)).unwrap_or(bp).max(bp);
@@ -1428,8 +1435,6 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         border_box_width
     };
     let mut margin = margin_edges(style.margin, basis);
-    let absolute = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
-    let is_float = matches!(style.float, FloatSide::Left | FloatSide::Right) && !absolute;
     if space.used_inline.is_none() && !absolute && !is_float {
         let left_m = style.margin[3].resolve(Some(basis));
         let right_m = style.margin[1].resolve(Some(basis));

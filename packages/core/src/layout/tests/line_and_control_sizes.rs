@@ -55,6 +55,57 @@ fn negative_margins_of_a_flex_container_make_its_parent_narrower() {
 }
 
 #[test]
+fn a_box_wider_only_by_negative_margins_goes_below_a_float() {
+    let row = |id: &str, room: u32, margin: u32| {
+        format!(
+            "<div class=z style='width:${room}px;height:30px'>\
+             <s style='float:left;width:15px;height:5px'></s>\
+             <div id={id} style='display:flow-root;height:20px;margin-left:-{margin}px'></div></div>"
+        )
+        .replace('$', "")
+    };
+    assert_boxes(
+        &[
+            row("a", 15, 20),
+            row("b", 16, 200),
+            row("c", 300, 200),
+            row("d", 300, 20),
+        ]
+        .concat(),
+        "a: -20 5 35 20
+         b: -200 35 216 20
+         c: 15 60 285 20
+         d: 15 90 285 20",
+    );
+}
+
+#[test]
+fn margins_of_a_table_count_in_the_width_it_can_fill() {
+    let table = |id: &str, display: &str, style: &str| {
+        let cells = "<b style='width:80px'></b>".repeat(5);
+        format!(
+            "<div class=z style='width:300px;height:60px'>\
+             <div id={id} style='display:{display};{style}'>{cells}</div></div>"
+        )
+    };
+    assert_boxes(
+        &[
+            table("a", "table", "margin:0 50px"),
+            table("b", "table", "margin-left:-26px"),
+            table("c", "table", "margin:0 auto 0 30px"),
+            table("d", "table", "margin:0 50px;float:left"),
+            table("e", "inline-table", "margin:0 50px"),
+        ]
+        .concat(),
+        "a: 50 0 200 27
+         b: -26 60 326 18
+         c: 30 120 270 18
+         d: 50 180 200 27
+         e: 50 240 200 27",
+    );
+}
+
+#[test]
 fn an_inline_block_ending_in_a_grid_takes_the_first_baseline_of_the_grid() {
     assert_boxes(
         "<div class=z><span style='display:inline-block'><div style='display:grid'>\
