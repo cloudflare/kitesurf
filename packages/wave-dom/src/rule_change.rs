@@ -170,7 +170,7 @@ fn align(old: &[u64], new: &[u64]) -> Vec<Option<usize>> {
 
 /// Whether Stylo finds every element that `rule` can affect. It has no answer for the other kinds
 /// of rules, or one that leaves out what they do to layout.
-fn is_judged(rule: &CssRule, guard: &SharedRwLockReadGuard) -> bool {
+pub(crate) fn is_judged(rule: &CssRule, guard: &SharedRwLockReadGuard) -> bool {
     let is_known = match rule {
         CssRule::Style(rule) => {
             let selectors = &rule.read_with(guard).selectors;

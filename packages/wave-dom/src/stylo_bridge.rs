@@ -1826,12 +1826,18 @@ impl<'doc> TElement for WaveNode<'doc> {
             *el.stylo_data.borrow_mut() = style::data::ElementData::default();
         }
     }
-    #[inline] fn has_data(&self) -> bool { true }
+    #[inline] fn has_data(&self) -> bool {
+        self.element().is_some_and(|el| el.stylo_data.borrow().has_styles())
+    }
     #[inline] fn borrow_data(&self) -> Option<ElementDataRef<'_>> {
         Some(self.element()?.stylo_data.borrow())
     }
     #[inline] fn mutate_data(&self) -> Option<ElementDataMut<'_>> {
-        Some(self.element()?.stylo_data.borrow_mut())
+        let el = self.element()?;
+        if !el.stylo_data.borrow().has_styles() {
+            return None;
+        }
+        Some(el.stylo_data.borrow_mut())
     }
     fn skip_item_display_fixup(&self) -> bool { false }
     #[inline(always)] fn may_have_animations(&self) -> bool {
@@ -2647,8 +2653,11 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
         let guards = StylesheetGuards::same(&guard);
         let root = handle(root_id);
         if full_restyle {
-            if let Some(mut data) = root.mutate_data() {
-                data.hint.insert(RestyleHint::restyle_subtree());
+            if let Some(el) = doc_ref.element(root_id) {
+                el.stylo_data
+                    .borrow_mut()
+                    .hint
+                    .insert(RestyleHint::restyle_subtree());
             }
         }
         let shared = SharedStyleContext {

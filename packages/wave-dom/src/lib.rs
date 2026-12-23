@@ -61,6 +61,7 @@ use servo_arc::Arc as ServoArc;
 use selector_features::SelectorFeatures;
 use selectors::matching::ElementSelectorFlags;
 use style::animation::DocumentAnimationSet;
+use style::computed_value_flags::ComputedValueFlags;
 use style::context::QuirksMode;
 use style::device::servo::FontMetricsProvider;
 use style::device::Device;
@@ -69,7 +70,7 @@ use style::media_queries::{MediaList, MediaType};
 use style::parser::ParserContext;
 pub use style::selector_parser::SelectorImpl;
 use style::selector_parser::PseudoElement;
-use style::shared_lock::{Locked, SharedRwLock};
+use style::shared_lock::{Locked, SharedRwLock, SharedRwLockReadGuard};
 use style::stylesheets::{
     AllowImportRules, CounterStyleRule, CssRule, DocumentStyleSheet, FontFaceRule, Namespaces,
     Origin, Stylesheet, UrlExtraData,
@@ -888,7 +889,6 @@ impl Document {
         self.full_restyle_needed = true;
         self.damage
             .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        self.bump_style_epoch();
     }
 
     /// Whether the document media type is print.
@@ -926,27 +926,206 @@ impl Document {
     }
 
     fn rebuild_device_and_dirty_styles(&mut self) {
-        let device = make_stylo_device(
+        let old_viewport_size = self.stylist.device().au_viewport_size();
+        let old_color_scheme = self.stylist.device().color_scheme();
+        let old_media_data = self.stylist.device().media_data().clone();
+        let media_data = make_media_data(
             self.viewport,
             self.quirks_mode,
             self.is_print_media(),
             self.is_dark_color_scheme(),
         );
+        let new_color_scheme = media_data.prefers_color_scheme;
+        self.stylist.device_mut().set_media_data(media_data);
+        let viewport_size_changed = old_viewport_size != self.stylist.device().au_viewport_size();
+        let viewport_units_changed =
+            viewport_size_changed && self.stylist.device().used_viewport_size();
+        let color_scheme_changed = old_color_scheme != new_color_scheme;
         let guard = self.shared_lock.read();
-        let guards = style::shared_lock::StylesheetGuards::same(&guard);
-        let origins = self.stylist.set_device(device, &guards);
-        self.stylist.force_stylesheet_origins_dirty(origins);
-        drop(guard);
-        for index in 0..self.shadows.len() as u32 {
-            if let Some(data) = self.shadows.get_mut(index) {
-                data.author_styles_dirty = true;
-                data.author_stylesheets.force_dirty();
+        let origins = {
+            let guards = style::shared_lock::StylesheetGuards::same(&guard);
+            let origins = self
+                .stylist
+                .media_features_change_changed_style(&guards, self.stylist.device());
+            if !origins.is_empty() {
+                self.stylist.force_stylesheet_origins_dirty(origins);
+            }
+            origins
+        };
+        let old_device = (!origins.is_empty() || self.has_shadow_roots()).then(|| {
+            Device::new(
+                self.stylist.device().default_computed_values_arc().clone(),
+                Box::new(DefaultFontMetricsProvider),
+                Box::from("Submit"),
+                (0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9),
+                old_media_data,
+            )
+        });
+        let origins_need_epoch = !origins.is_empty()
+            && self.origins_need_epoch(
+                origins,
+                &guard,
+                old_device.as_ref().expect("old device for origins"),
+                self.stylist.device(),
+            );
+        let mut shadow_rules_need_epoch = false;
+        if self.has_shadow_roots() {
+            let shadow_device = make_stylo_device(
+                self.viewport,
+                self.quirks_mode,
+                self.is_print_media(),
+                self.is_dark_color_scheme(),
+            );
+            let quirks = self.quirks_mode;
+            for index in 0..self.shadows.len() as u32 {
+                let Some(data) = self.shadows.get_mut(index) else {
+                    continue;
+                };
+                let media_changed = data.author_stylesheets.iter().any(|sheet| {
+                    !data.cascade_data.media_feature_affected_matches(
+                        sheet,
+                        &guard,
+                        &shadow_device,
+                        quirks,
+                    )
+                });
+                if media_changed {
+                    if let Some(old_device) = old_device.as_ref() {
+                        if data.author_stylesheets.iter().any(|sheet| {
+                            sheet_conditional_rules_need_epoch(
+                                &sheet.0,
+                                &guard,
+                                old_device,
+                                &shadow_device,
+                                quirks,
+                            )
+                        }) {
+                            shadow_rules_need_epoch = true;
+                        }
+                    }
+                    data.author_styles_dirty = true;
+                    data.author_stylesheets.force_dirty();
+                }
             }
         }
-        self.full_restyle_needed = true;
-        self.damage
-            .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        self.bump_style_epoch();
+        drop(guard);
+        let mut damage = Damage::STYLE | Damage::PAINT;
+        if viewport_size_changed {
+            damage.insert(Damage::LAYOUT);
+        }
+        if viewport_units_changed {
+            if self
+                .stylist
+                .get_custom_property_initial_values_flags()
+                .intersects(ComputedValueFlags::USES_VIEWPORT_UNITS)
+            {
+                self.stylist.rebuild_initial_values_for_custom_properties();
+            }
+            self.invalidate_viewport_unit_styles();
+        }
+        if !origins.is_empty() {
+            self.full_restyle_needed = true;
+        } else if color_scheme_changed {
+            self.recascade_styles();
+        }
+        if origins_need_epoch || shadow_rules_need_epoch {
+            self.bump_style_epoch();
+        }
+        self.damage.insert(damage);
+    }
+
+    fn document_element(&self) -> Option<NodeId> {
+        let mut current = self.links(self.root()).and_then(|links| links.first_child());
+        while let Some(id) = current {
+            let links = self.links(id)?;
+            if links.kind == NodeKind::Element {
+                return Some(id);
+            }
+            current = links.next_sibling;
+        }
+        None
+    }
+
+    fn recascade_styles(&mut self) {
+        let Some(root) = self.document_element() else {
+            return;
+        };
+        if let Some(el) = self.element(root) {
+            el.stylo_data
+                .borrow_mut()
+                .hint
+                .insert(RestyleHint::recascade_subtree());
+        }
+        self.mark_node_dirty(root, true, false);
+    }
+
+    fn origins_need_epoch(
+        &self,
+        origins: style::stylesheets::OriginSet,
+        guard: &SharedRwLockReadGuard,
+        old_device: &Device,
+        new_device: &Device,
+    ) -> bool {
+        use style::stylesheets::OriginSet;
+        if origins.intersects(OriginSet::ORIGIN_AUTHOR | OriginSet::ORIGIN_USER) {
+            for entry in &self.author_stylesheets {
+                if !entry.disabled
+                    && sheet_conditional_rules_need_epoch(
+                        &entry.sheet,
+                        guard,
+                        old_device,
+                        new_device,
+                        self.quirks_mode,
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+        if origins.contains(OriginSet::ORIGIN_USER_AGENT) {
+            let sheets = cached_ua_sheets();
+            for sheet in [&sheets.base, &sheets.scripting, &sheets.quirks] {
+                if sheet_conditional_rules_need_epoch(
+                    sheet,
+                    guard,
+                    old_device,
+                    new_device,
+                    self.quirks_mode,
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn invalidate_viewport_unit_styles(&mut self) {
+        let Some(root) = self.document_element() else {
+            return;
+        };
+        {
+            let _doc_guard = stylo_bridge::DocGuard::set(self);
+            if !style::invalidation::viewport_units::invalidate(stylo_bridge::WaveNode::new(root)) {
+                return;
+            }
+        }
+        let mut hinted = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let has_hint = self.element(id).is_some_and(|el| {
+                el.stylo_data
+                    .borrow()
+                    .hint
+                    .intersects(RestyleHint::RESTYLE_SELF | RestyleHint::RECASCADE_SELF)
+            });
+            if has_hint {
+                hinted.push(id);
+            }
+            crate::flat_tree::for_each_flat_child(self, id, |child| stack.push(child));
+        }
+        for id in hinted {
+            self.mark_node_dirty(id, true, false);
+        }
     }
 
     /// Return the monotonic epoch bumped on connected `<base href>` changes.
@@ -8021,12 +8200,12 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn make_stylo_device(
+fn make_media_data(
     viewport: Viewport,
     quirks_mode: QuirksMode,
     print_media: bool,
     dark_scheme: bool,
-) -> Device {
+) -> style::device::servo::MediaData {
     let media_type = if print_media {
         MediaType::print()
     } else {
@@ -8037,7 +8216,7 @@ fn make_stylo_device(
     } else {
         style::queries::values::PrefersColorScheme::Light
     };
-    let media_data = style::device::servo::MediaData {
+    style::device::servo::MediaData {
         media_type,
         viewport_size: euclid::Size2D::new(viewport.width, viewport.height),
         device_size: euclid::Size2D::new(
@@ -8055,7 +8234,97 @@ fn make_stylo_device(
             | style::servo::media_features::PointerCapabilities::HOVER,
         all_pointer_capabilities: style::servo::media_features::PointerCapabilities::FINE
             | style::servo::media_features::PointerCapabilities::HOVER,
-    };
+    }
+}
+
+fn media_list_matches(
+    list: &MediaList,
+    device: &Device,
+    quirks_mode: QuirksMode,
+    guard: &SharedRwLockReadGuard,
+) -> bool {
+    let custom = style::stylesheets::CustomMediaMap::default();
+    let mut evaluator = style::stylesheets::CustomMediaEvaluator::new(&custom, guard);
+    list.evaluate(device, quirks_mode, &mut evaluator)
+}
+
+fn sheet_conditional_rules_need_epoch(
+    sheet: &Stylesheet,
+    guard: &SharedRwLockReadGuard,
+    old_device: &Device,
+    new_device: &Device,
+    quirks_mode: QuirksMode,
+) -> bool {
+    let sheet_media = sheet.media.read_with(guard);
+    let contents = sheet.contents.read_with(guard);
+    let rules = contents.rules(guard);
+    if !sheet_media.is_empty() {
+        let old_matches = media_list_matches(sheet_media, old_device, quirks_mode, guard);
+        let new_matches = media_list_matches(sheet_media, new_device, quirks_mode, guard);
+        if old_matches != new_matches {
+            return rules
+                .iter()
+                .any(|rule| !crate::rule_change::is_judged(rule, guard));
+        }
+        if !new_matches {
+            return false;
+        }
+    }
+    rules_media_changed_need_epoch(rules, guard, old_device, new_device, quirks_mode)
+}
+
+fn rules_media_changed_need_epoch(
+    rules: &[CssRule],
+    guard: &SharedRwLockReadGuard,
+    old_device: &Device,
+    new_device: &Device,
+    quirks_mode: QuirksMode,
+) -> bool {
+    for rule in rules {
+        if let CssRule::Media(media_rule) = rule {
+            let media_queries = media_rule.media_queries.read_with(guard);
+            let old_matches = media_list_matches(media_queries, old_device, quirks_mode, guard);
+            let new_matches = media_list_matches(media_queries, new_device, quirks_mode, guard);
+            let children = media_rule.rules.read_with(guard);
+            if old_matches != new_matches {
+                if children
+                    .0
+                    .iter()
+                    .any(|child| !crate::rule_change::is_judged(child, guard))
+                {
+                    return true;
+                }
+            } else if new_matches
+                && rules_media_changed_need_epoch(
+                    &children.0,
+                    guard,
+                    old_device,
+                    new_device,
+                    quirks_mode,
+                )
+            {
+                return true;
+            }
+        } else if rules_media_changed_need_epoch(
+            rule.children(guard),
+            guard,
+            old_device,
+            new_device,
+            quirks_mode,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn make_stylo_device(
+    viewport: Viewport,
+    quirks_mode: QuirksMode,
+    print_media: bool,
+    dark_scheme: bool,
+) -> Device {
+    let media_data = make_media_data(viewport, quirks_mode, print_media, dark_scheme);
     let initial = style::properties::ComputedValues::initial_values_with_font_override(
         style::properties::style_structs::Font::initial_values(),
     );
@@ -8993,7 +9262,7 @@ mod tests {
             height: 768.0,
             hidpi_scale: 1.0,
         });
-        assert!(doc.style_epoch() > epoch);
+        assert_eq!(doc.style_epoch(), epoch);
     }
 
     #[test]

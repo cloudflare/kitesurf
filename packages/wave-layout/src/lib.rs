@@ -278,15 +278,16 @@ impl LayoutEngine {
         let needs_other_boxes = dirty.have_form_control(&self.boxes)
             || dirty.may_move_first_letter()
             || metadata_changed;
-        let viewport_changed =
-            !self.has_laid_out || self.last_viewport != viewport_key || self.last_quirks != quirks;
+        let viewport_size_changed = self.has_laid_out && self.last_viewport != viewport_key;
+        let quirks_changed = self.has_laid_out && self.last_quirks != quirks;
         let style_epoch = doc.style_epoch();
         let style_epoch_changed = self.has_laid_out && style_epoch != self.last_style_epoch;
         let font_generation = text.fonts.generation();
         let font_generation_changed =
             self.has_laid_out && font_generation != self.last_font_generation;
         let mut needs_boxes = needs_other_boxes
-            || viewport_changed
+            || quirks_changed
+            || !self.has_laid_out
             || style_epoch_changed
             || self.boxes.root().is_none();
         // New children ask for new boxes too, but it is known where those go. All other damage of
@@ -314,11 +315,33 @@ impl LayoutEngine {
         self.round_backup.restore(&mut prev_fragments);
         self.cache.begin_pass();
         let mut reuse_allowed = self.has_laid_out
-            && !viewport_changed
+            && !quirks_changed
             && !style_epoch_changed
             && !font_generation_changed;
         if style_epoch_changed || font_generation_changed {
             self.cache.clear();
+        }
+        if reuse_allowed && viewport_size_changed && prev_fragments.sticky(0).is_some() {
+            // Sticky constraints resolve their insets against the viewport scrollport, and a
+            // copied subtree does not re-stick a box that clips inside of it.
+            if let Some(root) = self.boxes.root() {
+                let mut stack = vec![root];
+                while let Some(id) = stack.pop() {
+                    let Some(node) = self.boxes.get(id) else {
+                        continue;
+                    };
+                    let is_sticky = self.boxes.style_by_id(node.style_id).position
+                        == crate::style_extract::PositionKind::Sticky;
+                    if is_sticky {
+                        let mut current = Some(id);
+                        while let Some(ancestor) = current {
+                            self.cache.forget_layout(ancestor);
+                            current = self.boxes.get(ancestor).and_then(|node| node.parent);
+                        }
+                    }
+                    stack.extend(self.boxes.children(id));
+                }
+            }
         }
         if !needs_boxes && reuse_allowed {
             needs_boxes = !self.restyle_boxes(doc, &dirty, &text.fonts);
