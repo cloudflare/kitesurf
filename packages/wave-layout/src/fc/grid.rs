@@ -1531,7 +1531,18 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         .filter(|(_, item)| item.tried.is_some_and(|tried| tried.trial.is_some()))
         .map(|(index, _)| index)
         .collect();
-    trial_order.sort_by_key(|&index| (items[index].y, index));
+    let placed = space.fragmentainer_block_size.is_some() || space.keep_inline_extent.is_some();
+    if placed {
+        trial_order.sort_by_key(|&index| (items[index].y, index));
+    } else {
+        trial_order.sort_by_key(|&index| {
+            (
+                std::cmp::Reverse(ctx.boxes_inside(items[index].id)),
+                items[index].y,
+                index,
+            )
+        });
+    }
     let mut dry_laid: Vec<Option<Laid>> = (0..items.len()).map(|_| None).collect();
     for (pos, &index) in trial_order.iter().enumerate() {
         if let Some(laid) = lay_out(ctx, &items[index], true) {
@@ -1549,12 +1560,13 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         break;
     }
     let trial_of = |item: &Item| item.tried.and_then(|tried| tried.trial);
+    // The kept trials are a prefix of the trial order, so their candidate ranges follow one another
+    // from the first one's mark, whatever the item order is.
     let first_left = trial_order
         .iter()
         .filter_map(|&index| trial_of(&items[index]))
-        .map(|trial| trial.first_left)
-        .min()
-        .unwrap_or(ctx.oof_candidates.len());
+        .next()
+        .map_or(ctx.oof_candidates.len(), |trial| trial.first_left);
     // The boxes that the kept trials left to wait are queued again at their items' places. Anchors
     // have to be there before the boxes that refer to them.
     let mut waiting = ctx.oof_candidates.split_off(first_left);
@@ -4276,6 +4288,33 @@ fn has_percentage_edges(s: &BoxStyle) -> bool {
         })
 }
 
+fn has_sticky_box(boxes: &crate::box_tree::BoxTree, id: BoxId) -> bool {
+    let mut stack = vec![id];
+    while let Some(current) = stack.pop() {
+        let Some(node) = boxes.get(current) else {
+            continue;
+        };
+        if boxes.style_by_id(node.style_id).position == PositionKind::Sticky {
+            return true;
+        }
+        stack.extend(boxes.children(current));
+    }
+    false
+}
+
+fn has_pct_rows(style: &BoxStyle) -> bool {
+    match &style.grid_template_rows {
+        GridTrackList::Tracks(v) => v.iter().any(track_pct),
+        GridTrackList::AutoRepeat {
+            before,
+            repeated,
+            after,
+            ..
+        } => before.iter().chain(repeated).chain(after).any(track_pct),
+        GridTrackList::Subgrid => false,
+    }
+}
+
 fn measure_auto_row_heights(
     ctx: &mut LayoutCtx<'_>,
     items: &mut [Item],
@@ -4294,22 +4333,65 @@ fn measure_auto_row_heights(
     } = columns;
     let boxes = ctx.boxes;
     let (mode, dir) = (style.writing_mode, style.direction);
+    // The explicit height of the tallest item in each row, for stretched items that cannot stay.
+    let mut row_explicit: Vec<f32> = vec![0.0; rows.len()];
+    for item in items.iter() {
+        if item.row.span != 1 || item.skip_rows {
+            continue;
+        }
+        let Some(node) = boxes.get(item.id) else {
+            continue;
+        };
+        let s = boxes.style_by_id(node.style_id);
+        if s.writing_mode.is_vertical() != mode.is_vertical() {
+            continue;
+        }
+        let Some(value) =
+            resolve_non_pct(axis_value(s, mode, Axis::Rows)).filter(|v| v.is_finite())
+        else {
+            continue;
+        };
+        let ai = (span_size(cols, item.x, item.col.span, gap_c) - item.inset_i).max(0.0);
+        let p = s.padding.map(|v| v.resolve_or_zero(Some(ai)).max(0.0));
+        let b = s.border.map(|v| v.max(0.0));
+        let pb = logical(add(p, b), mode, dir);
+        let inset_b = pb.block_start + pb.block_end;
+        let m = logical_margins(s.margin, Some(ai), mode, dir);
+        let mb = m.block_start.unwrap_or(0.0) + m.block_end.unwrap_or(0.0);
+        let outer = content_size(s, value.max(0.0), inset_b) + inset_b + mb + item.extra_b;
+        if let Some(height) = row_explicit.get_mut(item.y) {
+            *height = height.max(outer);
+        }
+    }
     let mut baseline_entries: Vec<(usize, WritingMode, bool, f32, f32, usize)> = Vec::new();
-    // Rows above a trial are as high as what is measured of them so far. Items are tried in
-    // row order, so a trial in a row above is already measured when a row below asks for it.
+    // Only fragmentation and print pin text lines by place. Everywhere else the trial order is
+    // free, so the largest item is tried first and sits at the bottom of the stack.
+    let placed = space.fragmentainer_block_size.is_some() || space.keep_inline_extent.is_some();
     let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by_key(|&idx| (items[idx].y, idx));
+    if placed {
+        order.sort_by_key(|&idx| (items[idx].y, idx));
+    } else {
+        order.sort_by_key(|&idx| {
+            (
+                std::cmp::Reverse(ctx.boxes_inside(items[idx].id)),
+                items[idx].y,
+                idx,
+            )
+        });
+    }
     let mut heights: Vec<f32> = rows.iter().map(|track| track.base).collect();
     let (mut done, mut above) = (0usize, 0.0f32);
     for idx in order {
         let row = items[idx].y;
-        while done < row {
-            above += heights.get(done).copied().unwrap_or(0.0) + gap_r;
-            done += 1;
-        }
-        if items[idx].row.span == 1 {
-            if let Some(height) = heights.get_mut(row) {
-                *height = height.max(items[idx].contribution.max_b);
+        if placed {
+            while done < row {
+                above += heights.get(done).copied().unwrap_or(0.0) + gap_r;
+                done += 1;
+            }
+            if items[idx].row.span == 1 {
+                if let Some(height) = heights.get_mut(row) {
+                    *height = height.max(items[idx].contribution.max_b);
+                }
             }
         }
         let item = &mut items[idx];
@@ -4354,12 +4436,23 @@ fn measure_auto_row_heights(
             continue;
         }
         let sub_col = is_subgrid_in(s, Axis::Columns);
+        let auto_block = axis_value(s, mode, Axis::Rows).is_auto();
+        let stretched_not_blank = matches!(align_b, AlignValue::Stretch)
+            && auto_block
+            && auto_count(m.block_start, m.block_end) == 0
+            && row_explicit.get(item.y).copied().unwrap_or(0.0) > 0.0
+            && !ctx.stretches_blank(item.id, space);
+        let known_reject = has_sticky_box(boxes, item.id)
+            || stretched_not_blank
+            || axis_value(s, mode, Axis::Rows).has_percentage()
+            || has_pct_rows(style);
         let keepable = keep_trials
             && !sub_col
             && ratio.is_none()
             && !aligned
             && space.annotation_space == 0.0
-            && !replaced;
+            && !replaced
+            && !known_reject;
         // The limit leaves items without a height. A trial that may stay has to come out as in
         // any other layout, so only the items that are probed count against the limit.
         let guard = (!keepable).then(ProbeGuard::enter);
@@ -4403,7 +4496,9 @@ fn measure_auto_row_heights(
             }
             let mut cs = trial_space(ctx, item, s, space, style, ai, sub_c);
             let (probed, trial) = if keepable {
-                cs.abs_block_y += origin_b + above + m.block_start.unwrap_or(0.0);
+                if placed {
+                    cs.abs_block_y += origin_b + above + m.block_start.unwrap_or(0.0);
+                }
                 ctx.try_out(item.id, &cs)
             } else {
                 (ctx.probe(item.id, &cs), None)
@@ -4503,7 +4598,7 @@ fn measure_auto_row_heights(
             };
             baseline_entries.push((row, s.writing_mode, last, from_margin, descent, idx));
         }
-        if item.row.span == 1 {
+        if placed && item.row.span == 1 {
             if let Some(height) = heights.get_mut(item.y) {
                 *height = height.max(item.contribution.max_b);
             }
@@ -4938,9 +5033,10 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     }
     // Text far from the screen has no lines, so a trial somewhere else can lack some.
     // Its place was only a guess from the rows above it.
+    let placed = parent.fragmentainer_block_size.is_some() || parent.keep_inline_extent.is_some();
     let kept = if dry {
         i.tried.and_then(|tried| {
-            let is_in_place = (tried.abs_block_y - cs.abs_block_y).abs() <= 1.0;
+            let is_in_place = !placed || (tried.abs_block_y - cs.abs_block_y).abs() <= 1.0;
             let trial = tried.trial?;
             let can_stay = keeps_height && is_in_place;
             ctx.can_settle(trial, can_stay).then_some(trial.fragment)
