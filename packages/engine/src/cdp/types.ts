@@ -264,7 +264,13 @@ export interface FrameState {
   readyState: "loading" | "interactive" | "complete";
   // Set while the frame's document is one that the frame's own script went to. `key` names it in
   // the tab's history (session-history.ts); `adds`: the page has still to add a step for it.
-  startedBy?: { origin: string; key?: string; adds?: boolean; loading?: boolean };
+  startedBy?: {
+    origin: string;
+    key?: string;
+    fromKey?: string;
+    adds?: boolean;
+    loading?: boolean;
+  };
   historyLength?: number; // the history.length that the frame's isolate knows
   // Counts the times that the workers of the frame's documents were ended. A document of an
   // earlier count may start none.
