@@ -8,6 +8,7 @@ import { ensurePaintDom, invalidatePaintDom } from "./paint.ts";
 import { getInternalState } from "./internal-state.js";
 import { ksEventCtors, ksGlobal, ksGlobalByKey, state } from "./state.ts";
 import { pushException } from "./exception-buffer.ts";
+import { isAnimating } from "./transitions.ts";
 import type { DomRect as Rect } from "./types.ts";
 
 const MIN_VISIBILITY_DELAY_MS = 100;
@@ -458,14 +459,16 @@ export function recheckIntersectionObservers(kind: "frame" | "poll" | "layout"):
     poll(false);
   }
   const next = gateValue(installedWindow);
-  if (next === gate) return;
+  const animating = isAnimating();
+  if (!animating && next === gate) return;
   if (
+    (!animating || kind === "layout") &&
     state.dom?.layoutClean() === true &&
     state.paintCacheViewportW === state.paintViewportW &&
     state.paintCacheViewportH === state.paintViewportH
   ) {
     gate = next;
-    forcedBackoffMs = 0;
+    if (!animating) forcedBackoffMs = 0;
     stats.free++;
     runIntersectionObservers(false);
     return;
