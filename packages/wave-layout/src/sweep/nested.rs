@@ -869,7 +869,7 @@ impl<'a> Sweep<'a, '_> {
                         // A replaced item takes the block size its container gives it, so the
                         // answer for one height does not serve another.
                         reads_height: child.node.kind == BoxKind::Replaced
-                            || matches!(child.node.kind, BoxKind::Flex | BoxKind::Grid)
+                            || child.node.kind == BoxKind::Flex
                             || self.context().reads_own_height(child.id, space),
                     };
                 }
