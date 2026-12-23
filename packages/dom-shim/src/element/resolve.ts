@@ -5,6 +5,7 @@
 // Selects an element wrapper class from its HTML tag and namespace.
 
 import type { WrapperInfo } from "../node-base.js";
+import { isValidCustomElementName } from "../util/validation.js";
 import { HTMLElement } from "./html-element.js";
 import { htmlInterfaceTag } from "./html-tag.js";
 import { HTMLInputElement } from "./forms/input.js";
@@ -216,7 +217,6 @@ const KNOWN_PLAIN_TAGS = new Set([
   "wbr",
   "search",
 ]);
-const VALID_CUSTOM_NAME_RE = /^[a-z][a-z0-9._-]*-[a-z0-9._-]*$/;
 function resolveElementClass(localName: string, namespaceURI: string | null): ElementClass {
   const tag = htmlInterfaceTag(localName, namespaceURI);
   if (tag === null) return HTMLElement;
@@ -224,7 +224,7 @@ function resolveElementClass(localName: string, namespaceURI: string | null): El
   const mapped = TAG_TO_CLASS[tag];
   if (mapped) return mapped;
   if (KNOWN_PLAIN_TAGS.has(tag)) return HTMLElement;
-  if (VALID_CUSTOM_NAME_RE.test(raw)) return HTMLElement;
+  if (isValidCustomElementName(raw)) return HTMLElement;
   return HTMLUnknownElement;
 }
 

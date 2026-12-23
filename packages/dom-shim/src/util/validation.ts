@@ -7,6 +7,45 @@
 export const XML_NS = "http://www.w3.org/XML/1998/namespace";
 export const XMLNS_NS = "http://www.w3.org/2000/xmlns/";
 
+const FORBIDDEN_CUSTOM_ELEMENT_NAMES = new Set([
+  "annotation-xml",
+  "color-profile",
+  "font-face",
+  "font-face-src",
+  "font-face-uri",
+  "font-face-format",
+  "font-face-name",
+  "missing-glyph",
+]);
+
+// HTML §4.13.3: valid custom element name (ASCII lowercase start, contains '-',
+// excludes ASCII uppercase, ASCII whitespace, NUL, '/', '>', and forbidden names).
+export function isValidCustomElementName(localName: string): boolean {
+  if (localName.length < 2 || FORBIDDEN_CUSTOM_ELEMENT_NAMES.has(localName)) return false;
+  const first = localName.charCodeAt(0);
+  if (first < 0x61 || first > 0x7a) return false;
+  let hasHyphen = false;
+  for (let i = 1; i < localName.length; i++) {
+    const c = localName.charCodeAt(i);
+    if (c === 0x2d) {
+      hasHyphen = true;
+    } else if (
+      (c >= 0x41 && c <= 0x5a) ||
+      c === 0x00 ||
+      c === 0x09 ||
+      c === 0x0a ||
+      c === 0x0c ||
+      c === 0x0d ||
+      c === 0x20 ||
+      c === 0x2f ||
+      c === 0x3e
+    ) {
+      return false;
+    }
+  }
+  return hasHyphen;
+}
+
 export const XML_NAME_RE =
   /^[:A-Z_a-z\u00C0-\uD7FF\uE000-\uFFFF][-:A-Z_a-z\u00C0-\uD7FF\uE000-\uFFFF.0-9\u00B7<{}|^!@#$%&*()'"=?,;\/\\`~+\[\]]*$/;
 

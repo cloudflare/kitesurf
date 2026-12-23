@@ -24,6 +24,7 @@ import { nodeOwnerDoc } from "../registries.js";
 import type { NodeBase } from "../node-base.js";
 import { ELEMENT_NODE, HTML_NS, TEXT_NODE } from "../constants.js";
 import { recordCdpMutation } from "../record.js";
+import { isValidCustomElementName } from "../util/validation.js";
 import { Element } from "./element.js";
 import { defineAttribute } from "./reflect.js";
 import { HTMLElement, checkInternalConstruct } from "./html-element.js";
@@ -114,46 +115,6 @@ const SHADOW_HOST_SAFELIST = new Set([
   "section",
   "span",
 ]);
-
-const FORBIDDEN_CUSTOM_ELEMENT_NAMES = new Set([
-  "annotation-xml",
-  "color-profile",
-  "font-face",
-  "font-face-src",
-  "font-face-uri",
-  "font-face-format",
-  "font-face-name",
-  "missing-glyph",
-]);
-
-// HTML §4.13.3: valid custom element name (ASCII lowercase start, contains '-',
-// no ASCII uppercase, ASCII whitespace, NUL, '/', '>', or forbidden names).
-// https://html.spec.whatwg.org/#valid-custom-element-name
-function isValidCustomElementName(localName: string): boolean {
-  if (localName.length < 2 || FORBIDDEN_CUSTOM_ELEMENT_NAMES.has(localName)) return false;
-  const first = localName.charCodeAt(0);
-  if (first < 0x61 || first > 0x7a) return false;
-  let hasHyphen = false;
-  for (let i = 1; i < localName.length; i++) {
-    const c = localName.charCodeAt(i);
-    if (c === 0x2d) {
-      hasHyphen = true;
-    } else if (
-      (c >= 0x41 && c <= 0x5a) ||
-      c === 0x00 ||
-      c === 0x09 ||
-      c === 0x0a ||
-      c === 0x0c ||
-      c === 0x0d ||
-      c === 0x20 ||
-      c === 0x2f ||
-      c === 0x3e
-    ) {
-      return false;
-    }
-  }
-  return hasHyphen;
-}
 
 function isValidShadowHostName(localName: string): boolean {
   return SHADOW_HOST_SAFELIST.has(localName) || isValidCustomElementName(localName);
