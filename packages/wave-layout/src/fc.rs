@@ -370,7 +370,6 @@ impl<'a> LayoutCtx<'a> {
                 if self.has_only_inline_children(box_id) {
                     inline::measure_inline(self, box_id, space)
                 } else {
-                    self.reads_room = true;
                     block::measure_block(self, box_id, space)
                 }
             }
@@ -405,7 +404,6 @@ impl<'a> LayoutCtx<'a> {
                 if self.has_only_inline_children(box_id) {
                     inline::measure_inline(self, box_id, space)
                 } else {
-                    self.reads_room = true;
                     block::measure_block(self, box_id, space)
                 }
             }
