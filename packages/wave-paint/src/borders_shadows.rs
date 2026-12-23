@@ -14,10 +14,9 @@ use style::values::computed::{
     Visibility, WhiteSpaceCollapse,
 };
 use wave_dom::{Document, NodeId, NodeKind};
-use wave_layout::fragment::{Fragment, FragmentTree, LineItem};
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
 use wave_layout::query::RunText;
-use wave_layout::FragmentId;
+use wave_layout::view::{LayoutView, Piece, Rounded, ViewItem};
 
 const CIRCLE_KAPPA: f64 = 0.552_284_75;
 const CORNER_TOLERANCE: f64 = 0.1;
@@ -1554,9 +1553,8 @@ pub fn is_separated_borderless_table_part(cv: &ComputedValues) -> bool {
 /// Whether a table part or cell must suppress its background and borders.
 pub fn should_suppress_empty_table_part(
     doc: &Document,
-    fragments: &FragmentTree,
-    frag_id: FragmentId,
-    frag: &Fragment,
+    view: LayoutView,
+    piece: Piece,
     cv: &ComputedValues,
     collapsed_ancestor: bool,
 ) -> bool {
@@ -1565,7 +1563,7 @@ pub fn should_suppress_empty_table_part(
         Display::TableRow
         | Display::TableRowGroup
         | Display::TableHeaderGroup
-        | Display::TableFooterGroup => !table_part_has_cell_fragment(doc, fragments, frag_id),
+        | Display::TableFooterGroup => !table_part_has_cell_fragment(doc, view, piece),
         Display::TableCell => {
             if collapsed_ancestor
                 || !matches!(
@@ -1576,28 +1574,21 @@ pub fn should_suppress_empty_table_part(
             {
                 return false;
             }
-            is_empty_table_cell(doc, fragments, frag_id, frag)
+            is_empty_table_cell(doc, view, piece)
         }
         _ => false,
     }
 }
 
-fn table_part_has_cell_fragment(
-    doc: &Document,
-    fragments: &FragmentTree,
-    root_frag: FragmentId,
-) -> bool {
-    let mut stack: Vec<FragmentId> = fragments.children(root_frag).collect();
-    while let Some(id) = stack.pop() {
-        let Some(child) = fragments.get(id) else {
-            continue;
-        };
-        let is_container = child.node_id.is_some_and(|node| {
+fn table_part_has_cell_fragment(doc: &Document, view: LayoutView, root: Piece) -> bool {
+    let mut stack: Vec<Piece> = view.children(root).collect();
+    while let Some(child) = stack.pop() {
+        let is_container = view.node(child).is_some_and(|node| {
             doc.with_computed_style(node, is_separated_borderless_table_part)
                 .unwrap_or(false)
         });
         if is_container {
-            stack.extend(fragments.children(id));
+            stack.extend(view.children(child));
         } else {
             return true;
         }
@@ -1605,19 +1596,14 @@ fn table_part_has_cell_fragment(
     false
 }
 
-fn is_empty_table_cell(
-    doc: &Document,
-    fragments: &FragmentTree,
-    frag_id: FragmentId,
-    frag: &Fragment,
-) -> bool {
-    if cell_has_visible_line_content(doc, fragments, frag) {
+fn is_empty_table_cell(doc: &Document, view: LayoutView, piece: Piece) -> bool {
+    if cell_has_visible_line_content(doc, view, piece) {
         return false;
     }
-    if cell_has_visible_child_fragment(doc, fragments, frag_id) {
+    if cell_has_visible_child_fragment(doc, view, piece) {
         return false;
     }
-    if let Some(cell_node) = frag.node_id {
+    if let Some(cell_node) = view.node(piece) {
         if cell_dom_has_visible_content(doc, cell_node) {
             return false;
         }
@@ -1677,39 +1663,39 @@ fn element_visibility_visible(doc: &Document, node: NodeId) -> bool {
     .unwrap_or(true)
 }
 
-fn line_item_is_visible_content(doc: &Document, item: &LineItem) -> bool {
+fn line_item_is_visible_content(doc: &Document, item: ViewItem) -> bool {
     match item {
-        LineItem::TextRun {
-            node_id,
+        ViewItem::TextRun {
+            node,
             glyph_len,
             source_start,
             source_end,
             ..
-        } if *glyph_len > 0 => match *node_id {
-            Some(node) if doc.text(node).is_some() => text_node_is_visible_non_empty(
-                doc,
-                node,
-                Some((*source_start as usize, *source_end as usize)),
-            ),
-            Some(node) => element_visibility_visible(doc, node),
-            None => true,
-        },
-        LineItem::InlineBoxDecoration { node_id, .. } => {
-            node_id.is_none_or(|node| element_visibility_visible(doc, node))
+        } => {
+            if glyph_len == 0 {
+                return false;
+            }
+            match node {
+                Some(node) if doc.text(node).is_some() => text_node_is_visible_non_empty(
+                    doc,
+                    node,
+                    Some((source_start as usize, source_end as usize)),
+                ),
+                Some(node) => element_visibility_visible(doc, node),
+                None => true,
+            }
         }
-        _ => false,
+        ViewItem::Decoration { node, .. } => {
+            node.is_none_or(|node| element_visibility_visible(doc, node))
+        }
+        ViewItem::Atomic { .. } => false,
     }
 }
 
-fn cell_has_visible_line_content(
-    doc: &Document,
-    fragments: &FragmentTree,
-    frag: &Fragment,
-) -> bool {
-    for line in fragments.lines_for(frag) {
-        if fragments
-            .line_items(line)
-            .iter()
+fn cell_has_visible_line_content(doc: &Document, view: LayoutView, piece: Piece) -> bool {
+    for line in view.lines(piece) {
+        if line
+            .items()
             .any(|item| line_item_is_visible_content(doc, item))
         {
             return true;
@@ -1718,21 +1704,14 @@ fn cell_has_visible_line_content(
     false
 }
 
-fn cell_has_visible_child_fragment(
-    doc: &Document,
-    fragments: &FragmentTree,
-    root_frag: FragmentId,
-) -> bool {
-    let mut stack: Vec<FragmentId> = fragments.children(root_frag).collect();
-    while let Some(id) = stack.pop() {
-        let Some(child) = fragments.get(id) else {
-            continue;
-        };
-        let Some(node) = child.node_id else {
-            if cell_has_visible_line_content(doc, fragments, child) {
+fn cell_has_visible_child_fragment(doc: &Document, view: LayoutView, root: Piece) -> bool {
+    let mut stack: Vec<Piece> = view.children(root).collect();
+    while let Some(child) = stack.pop() {
+        let Some(node) = view.node(child) else {
+            if cell_has_visible_line_content(doc, view, child) {
                 return true;
             }
-            stack.extend(fragments.children(id));
+            stack.extend(view.children(child));
             continue;
         };
         let is_abs = doc
@@ -1741,10 +1720,10 @@ fn cell_has_visible_child_fragment(
         if is_abs {
             continue;
         }
-        if !child.visibility_hidden() && element_visibility_visible(doc, node) {
+        if !view.visibility_hidden(child) && element_visibility_visible(doc, node) {
             return true;
         }
-        stack.extend(fragments.children(id));
+        stack.extend(view.children(child));
     }
     false
 }
@@ -2093,15 +2072,12 @@ struct CollapsedMappedCell {
 
 fn collect_collapsed_cells(
     doc: &Document,
-    fragments: &FragmentTree,
-    grid: FragmentId,
+    view: LayoutView,
+    grid: Piece,
     out: &mut Vec<CollapsedPaintCell>,
 ) {
-    for child in fragments.children(grid) {
-        let Some(fragment) = fragments.get(child) else {
-            continue;
-        };
-        let node = fragment.node_id;
+    for child in view.children(grid) {
+        let node = view.node(child);
         let display = node
             .and_then(|n| doc.primary_styles(n))
             .map(|cv| *cv.get_box().get_display());
@@ -2109,23 +2085,18 @@ fn collect_collapsed_cells(
             Some(Display::TableRowGroup)
             | Some(Display::TableHeaderGroup)
             | Some(Display::TableFooterGroup) => {
-                for row in fragments.children(child) {
-                    collect_collapsed_row(
-                        doc,
-                        fragments,
-                        row,
-                        node,
-                        fragment.border_rect.x,
-                        fragment.border_rect.y,
-                        out,
-                    );
+                let Some(Rounded(border)) = view.border_box(child) else {
+                    continue;
+                };
+                for row in view.children(child) {
+                    collect_collapsed_row(doc, view, row, node, border.x, border.y, out);
                 }
             }
             Some(Display::TableRow) | None => {
-                collect_collapsed_row(doc, fragments, child, None, 0.0, 0.0, out);
+                collect_collapsed_row(doc, view, child, None, 0.0, 0.0, out);
             }
             Some(Display::TableCell) => {
-                collect_collapsed_cell(doc, fragments, child, 0.0, 0.0, None, None, out);
+                collect_collapsed_cell(doc, view, child, 0.0, 0.0, None, None, out);
             }
             _ => {}
         }
@@ -2134,42 +2105,42 @@ fn collect_collapsed_cells(
 
 fn collect_collapsed_row(
     doc: &Document,
-    fragments: &FragmentTree,
-    row_id: FragmentId,
+    view: LayoutView,
+    row: Piece,
     group_node: Option<NodeId>,
     gx: f32,
     gy: f32,
     out: &mut Vec<CollapsedPaintCell>,
 ) {
-    let Some(row) = fragments.get(row_id) else {
+    let Some(Rounded(row_box)) = view.border_box(row) else {
         return;
     };
-    let row_node = row.node_id;
-    let rx = gx + row.border_rect.x;
-    let ry = gy + row.border_rect.y;
-    for cell_id in fragments.children(row_id) {
-        collect_collapsed_cell(doc, fragments, cell_id, rx, ry, row_node, group_node, out);
+    let row_node = view.node(row);
+    let rx = gx + row_box.x;
+    let ry = gy + row_box.y;
+    for cell in view.children(row) {
+        collect_collapsed_cell(doc, view, cell, rx, ry, row_node, group_node, out);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn collect_collapsed_cell(
     doc: &Document,
-    fragments: &FragmentTree,
-    cell_id: FragmentId,
+    view: LayoutView,
+    cell: Piece,
     ox: f32,
     oy: f32,
     row_node: Option<NodeId>,
     group_node: Option<NodeId>,
     out: &mut Vec<CollapsedPaintCell>,
 ) {
-    let Some(cell) = fragments.get(cell_id) else {
+    let Some(Rounded(cell_box)) = view.border_box(cell) else {
         return;
     };
-    if cell.visibility_hidden() {
+    if view.visibility_hidden(cell) {
         return;
     }
-    let node = cell.node_id;
+    let node = view.node(cell);
     let cv = node.and_then(|n| doc.primary_styles(n));
     if cv
         .as_ref()
@@ -2182,10 +2153,10 @@ fn collect_collapsed_cell(
         .map_or([CollapsedEdge::EMPTY; 4], |cv| border_edges_from_cv(&**cv));
     out.push(CollapsedPaintCell {
         rect: PhysicalRect {
-            x: ox + cell.border_rect.x,
-            y: oy + cell.border_rect.y,
-            width: cell.border_rect.width,
-            height: cell.border_rect.height,
+            x: ox + cell_box.x,
+            y: oy + cell_box.y,
+            width: cell_box.width,
+            height: cell_box.height,
         },
         edges,
         row_node,
@@ -2810,11 +2781,11 @@ fn paint_collapsed_edges<S: PaintSink>(
 /// Return the physical column and row grid boundaries of a table.
 pub fn table_grid_axes(
     doc: &Document,
-    fragments: &FragmentTree,
-    grid_frag: FragmentId,
+    view: LayoutView,
+    grid: Piece,
 ) -> Option<(Vec<f32>, Vec<f32>)> {
     let mut cells = Vec::new();
-    collect_collapsed_cells(doc, fragments, grid_frag, &mut cells);
+    collect_collapsed_cells(doc, view, grid, &mut cells);
     if cells.is_empty() {
         return None;
     }
@@ -2832,13 +2803,9 @@ pub fn table_grid_axes(
 }
 
 /// Border boxes of the table cells under a grid fragment, in grid coordinates.
-pub fn table_grid_cell_rects(
-    doc: &Document,
-    fragments: &FragmentTree,
-    grid_frag: FragmentId,
-) -> Vec<PhysicalRect> {
+pub fn table_grid_cell_rects(doc: &Document, view: LayoutView, grid: Piece) -> Vec<PhysicalRect> {
     let mut cells = Vec::new();
-    collect_collapsed_cells(doc, fragments, grid_frag, &mut cells);
+    collect_collapsed_cells(doc, view, grid, &mut cells);
     cells
         .into_iter()
         .map(|cell| cell.rect)
@@ -2847,39 +2814,34 @@ pub fn table_grid_cell_rects(
 }
 
 /// Border boxes of the cell fragments under a table part, relative to that part.
-pub fn table_part_cell_rects(
-    doc: &Document,
-    fragments: &FragmentTree,
-    part_frag: FragmentId,
-) -> Vec<PhysicalRect> {
+pub fn table_part_cell_rects(doc: &Document, view: LayoutView, part: Piece) -> Vec<PhysicalRect> {
     let mut out = Vec::new();
-    collect_part_cell_rects(doc, fragments, part_frag, 0.0, 0.0, &mut out);
+    collect_part_cell_rects(doc, view, part, 0.0, 0.0, &mut out);
     out
 }
 
 fn collect_part_cell_rects(
     doc: &Document,
-    fragments: &FragmentTree,
-    part_frag: FragmentId,
+    view: LayoutView,
+    part: Piece,
     ox: f32,
     oy: f32,
     out: &mut Vec<PhysicalRect>,
 ) {
-    for child in fragments.children(part_frag) {
-        let Some(fragment) = fragments.get(child) else {
-            continue;
-        };
-        let Some(node) = fragment.node_id else {
+    for child in view.children(part) {
+        let Some(node) = view.node(child) else {
             continue;
         };
         let Some(cv) = doc.primary_styles(node) else {
             continue;
         };
-        let r = fragment.border_rect;
+        let Some(Rounded(r)) = view.border_box(child) else {
+            continue;
+        };
         let (x, y) = (ox + r.x, oy + r.y);
         match *cv.get_box().get_display() {
             Display::TableCell => {
-                if !fragment.visibility_hidden() && r.width > 0.0 && r.height > 0.0 {
+                if !view.visibility_hidden(child) && r.width > 0.0 && r.height > 0.0 {
                     out.push(PhysicalRect {
                         x,
                         y,
@@ -2891,9 +2853,7 @@ fn collect_part_cell_rects(
             Display::TableRow
             | Display::TableRowGroup
             | Display::TableHeaderGroup
-            | Display::TableFooterGroup => {
-                collect_part_cell_rects(doc, fragments, child, x, y, out)
-            }
+            | Display::TableFooterGroup => collect_part_cell_rects(doc, view, child, x, y, out),
             _ => {}
         }
     }
@@ -2937,21 +2897,16 @@ pub fn table_columns_for_paint(
         .collect()
 }
 
-fn nearest_dom_ancestor(
-    doc: &Document,
-    fragments: &FragmentTree,
-    frag_id: FragmentId,
-) -> Option<NodeId> {
-    let mut current = fragments.get(frag_id)?.parent;
+fn nearest_dom_ancestor(doc: &Document, view: LayoutView, piece: Piece) -> Option<NodeId> {
+    let mut current = view.parent(piece);
     for _ in 0..4096 {
         let id = current?;
-        let fragment = fragments.get(id)?;
-        if let Some(node) = fragment.node_id {
+        if let Some(node) = view.node(id) {
             if doc.primary_styles(node).is_some() {
                 return Some(node);
             }
         }
-        current = fragment.parent;
+        current = view.parent(id);
     }
     None
 }
@@ -2959,10 +2914,10 @@ fn nearest_dom_ancestor(
 /// Whether an anonymous fragment sits under a DOM ancestor using collapsed borders.
 pub fn anonymous_fragment_has_collapsed_dom_ancestor(
     doc: &Document,
-    fragments: &FragmentTree,
-    frag_id: FragmentId,
+    view: LayoutView,
+    piece: Piece,
 ) -> bool {
-    nearest_dom_ancestor(doc, fragments, frag_id).is_some_and(|node| {
+    nearest_dom_ancestor(doc, view, piece).is_some_and(|node| {
         doc.primary_styles(node).is_some_and(|cv| {
             matches!(
                 cv.get_inherited_table().border_collapse,
@@ -2985,34 +2940,23 @@ fn is_table_internal_display(display: Display) -> bool {
     )
 }
 
-/// Whether `frag_id` is the anonymous table fragment that roots a collapsed grid.
-pub fn is_anonymous_collapsed_table_root(
-    doc: &Document,
-    fragments: &FragmentTree,
-    frag_id: FragmentId,
-) -> bool {
-    let Some(fragment) = fragments.get(frag_id) else {
-        return false;
-    };
-    if fragment.node_id.is_some() {
+/// Whether `piece` is the anonymous table fragment that roots a collapsed grid.
+pub fn is_anonymous_collapsed_table_root(doc: &Document, view: LayoutView, piece: Piece) -> bool {
+    if view.node(piece).is_some() {
         return false;
     }
-    let grid_child = fragment
-        .parent
-        .and_then(|id| fragments.get(id))
-        .is_some_and(|parent| parent.node_id.is_none() && parent.box_id == fragment.box_id);
-    if grid_child || !anonymous_fragment_has_collapsed_dom_ancestor(doc, fragments, frag_id) {
+    let box_id = view.box_id(piece);
+    let grid_child = view
+        .parent(piece)
+        .is_some_and(|parent| view.node(parent).is_none() && view.box_id(parent) == box_id);
+    if grid_child || !anonymous_fragment_has_collapsed_dom_ancestor(doc, view, piece) {
         return false;
     }
-    fragments.children(frag_id).any(|child_id| {
-        let Some(child) = fragments.get(child_id) else {
-            return false;
-        };
-        if child.node_id.is_none() && child.box_id == fragment.box_id {
+    view.children(piece).any(|child| {
+        if view.node(child).is_none() && view.box_id(child) == box_id {
             return true;
         }
-        child
-            .node_id
+        view.node(child)
             .and_then(|node| doc.primary_styles(node))
             .is_some_and(|cv| is_table_internal_display(*cv.get_box().get_display()))
     })
@@ -3069,98 +3013,95 @@ fn last_visible_table_cell(doc: &Document, table: NodeId) -> Option<NodeId> {
     }
 }
 
-fn table_grid_fragment(
-    fragments: &FragmentTree,
-    table_frag: FragmentId,
-) -> (FragmentId, PhysicalPoint) {
-    let Some(table) = fragments.get(table_frag) else {
-        return (table_frag, PhysicalPoint::default());
+fn table_grid_fragment(view: LayoutView, table: Piece) -> (Piece, PhysicalPoint) {
+    let Some(box_id) = view.box_id(table) else {
+        return (table, PhysicalPoint::default());
     };
-    let box_id = table.box_id;
-    for child in fragments.children(table_frag) {
-        if let Some(fragment) = fragments.get(child) {
-            if fragment.node_id.is_none() && fragment.box_id == box_id {
-                return (
-                    child,
-                    PhysicalPoint {
-                        x: fragment.border_rect.x,
-                        y: fragment.border_rect.y,
-                    },
-                );
-            }
+    for child in view.children(table) {
+        if view.node(child).is_none() && view.box_id(child) == Some(box_id) {
+            let Some(Rounded(rect)) = view.border_box(child) else {
+                continue;
+            };
+            return (
+                child,
+                PhysicalPoint {
+                    x: rect.x,
+                    y: rect.y,
+                },
+            );
         }
     }
-    (table_frag, PhysicalPoint::default())
+    (table, PhysicalPoint::default())
 }
 
 fn collapsed_cell_grid(
-    fragments: &FragmentTree,
-    cell_frag: FragmentId,
+    view: LayoutView,
+    cell: Piece,
     table_node: NodeId,
     cell_origin: PhysicalPoint,
-) -> Option<(FragmentId, PhysicalPoint)> {
-    let mut current = cell_frag;
+) -> Option<(Piece, PhysicalPoint)> {
+    let mut current = cell;
     let mut offset = PhysicalPoint::default();
     for _ in 0..4096 {
-        let fragment = fragments.get(current)?;
-        if fragment.node_id == Some(table_node) {
-            let (grid_frag, grid_offset) = table_grid_fragment(fragments, current);
+        let Rounded(rect) = view.border_box(current)?;
+        if view.node(current) == Some(table_node) {
+            let (grid, grid_offset) = table_grid_fragment(view, current);
             return Some((
-                grid_frag,
+                grid,
                 PhysicalPoint {
                     x: cell_origin.x - offset.x + grid_offset.x,
                     y: cell_origin.y - offset.y + grid_offset.y,
                 },
             ));
         }
-        offset.x += fragment.border_rect.x;
-        offset.y += fragment.border_rect.y;
-        current = fragment.parent?;
+        offset.x += rect.x;
+        offset.y += rect.y;
+        current = view.parent(current)?;
     }
     None
 }
 
 fn named_collapsed_table_grid(
     doc: &Document,
-    fragments: &FragmentTree,
+    view: LayoutView,
     node: NodeId,
-    grid_frag: FragmentId,
+    grid: Piece,
     grid_origin: PhysicalPoint,
-) -> Option<(NodeId, FragmentId, PhysicalPoint)> {
+) -> Option<(NodeId, Piece, PhysicalPoint)> {
     let style_cv = doc.primary_styles(node)?;
     let is_cell = matches!(*style_cv.get_box().get_display(), Display::TableCell);
     if !is_cell {
         if last_visible_table_cell(doc, node).is_some() {
             return None;
         }
-        return Some((node, grid_frag, grid_origin));
+        return Some((node, grid, grid_origin));
     }
     let table = collapsed_table_ancestor(doc, node)?;
     if last_visible_table_cell(doc, table) != Some(node) {
         return None;
     }
-    let (grid_frag, grid_origin) = collapsed_cell_grid(fragments, grid_frag, table, grid_origin)?;
-    Some((table, grid_frag, grid_origin))
+    let (grid, grid_origin) = collapsed_cell_grid(view, grid, table, grid_origin)?;
+    Some((table, grid, grid_origin))
 }
 
 /// Resolve and paint all collapsed border edges for one table grid.
 pub fn paint_collapsed_table_borders<S: PaintSink>(
     sink: &mut S,
     doc: &Document,
-    fragments: &FragmentTree,
+    view: LayoutView,
     table_node: Option<NodeId>,
-    grid_frag: FragmentId,
+    grid: Piece,
     grid_origin: PhysicalPoint,
 ) {
-    let (table_node, grid_frag, grid_origin) = if let Some(node) = table_node {
-        let Some((table, grid_frag, grid_origin)) =
-            named_collapsed_table_grid(doc, fragments, node, grid_frag, grid_origin)
+    let (table_node, grid, grid_origin) = if let Some(node) = table_node {
+        let Some((table, grid, grid_origin)) =
+            named_collapsed_table_grid(doc, view, node, grid, grid_origin)
         else {
             return;
         };
-        (Some(table), grid_frag, grid_origin)
+        (Some(table), grid, grid_origin)
     } else {
-        (None, grid_frag, grid_origin)
+        (None, grid, grid_origin)
     };
     let (rtl, table_edges, columns) = match table_node {
         Some(table) => {
@@ -3178,7 +3119,7 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
             )
         }
         None => {
-            let dom_node = nearest_dom_ancestor(doc, fragments, grid_frag);
+            let dom_node = nearest_dom_ancestor(doc, view, grid);
             let rtl = dom_node
                 .and_then(|node| doc.primary_styles(node))
                 .is_some_and(|cv| {
@@ -3193,7 +3134,7 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
         }
     };
     let mut cells = Vec::new();
-    collect_collapsed_cells(doc, fragments, grid_frag, &mut cells);
+    collect_collapsed_cells(doc, view, grid, &mut cells);
     if cells.is_empty() {
         return;
     }

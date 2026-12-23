@@ -1313,14 +1313,7 @@ fn paint_fragment_entry<S: PaintSink>(
             *cv.get_box().get_display(),
             style::values::computed::Display::TableCell
         ) && has_collapsed_table_ancestor(fragments, doc, entry.fragment_id);
-        borders_shadows::should_suppress_empty_table_part(
-            doc,
-            fragments,
-            entry.fragment_id,
-            frag,
-            cv,
-            collapsed,
-        )
+        borders_shadows::should_suppress_empty_table_part(doc, view, piece, cv, collapsed)
     });
     let circular_radii = borders_shadows::shadow_radii(radii);
     let corner_shapes = style.map_or([borders_shadows::CornerShape::Round; 4], |cv| {
@@ -1391,7 +1384,7 @@ fn paint_fragment_entry<S: PaintSink>(
                     cv.get_inherited_table().border_collapse,
                     style::values::computed::BorderCollapse::Separate
                 ) {
-                    borders_shadows::table_part_cell_rects(doc, fragments, entry.fragment_id)
+                    borders_shadows::table_part_cell_rects(doc, view, piece)
                 } else {
                     Vec::new()
                 };
@@ -1476,9 +1469,9 @@ fn paint_fragment_entry<S: PaintSink>(
                 borders_shadows::paint_collapsed_table_borders(
                     sink,
                     doc,
-                    fragments,
+                    view,
                     Some(node),
-                    grid_id,
+                    view.piece(grid_id),
                     paint_origin,
                 );
             }
@@ -1557,15 +1550,14 @@ fn paint_fragment_entry<S: PaintSink>(
                 }
             }
         }
-    } else if borders_shadows::is_anonymous_collapsed_table_root(doc, fragments, entry.fragment_id)
-    {
+    } else if borders_shadows::is_anonymous_collapsed_table_root(doc, view, piece) {
         let grid_id = grid_child_id.unwrap_or(entry.fragment_id);
         borders_shadows::paint_collapsed_table_borders(
             sink,
             doc,
-            fragments,
+            view,
             None,
-            grid_id,
+            view.piece(grid_id),
             paint_origin,
         );
     }
@@ -1703,6 +1695,7 @@ fn has_collapsed_table_ancestor(
     doc: &Document,
     frag_id: wave_layout::FragmentId,
 ) -> bool {
+    let view = LayoutView::for_paint(fragments);
     let mut current = fragments.get(frag_id).and_then(|fragment| fragment.parent);
     while let Some(id) = current {
         let Some(parent) = fragments.get(id) else {
@@ -1714,8 +1707,11 @@ fn has_collapsed_table_ancestor(
                     return true;
                 }
             }
-        } else if borders_shadows::anonymous_fragment_has_collapsed_dom_ancestor(doc, fragments, id)
-        {
+        } else if borders_shadows::anonymous_fragment_has_collapsed_dom_ancestor(
+            doc,
+            view,
+            view.piece(id),
+        ) {
             return true;
         }
         current = parent.parent;
@@ -1779,14 +1775,16 @@ fn paint_table_column_backgrounds<S: PaintSink>(
         *table_cv.get_inherited_box().get_direction(),
         style::values::computed::DirectionProperty::Rtl
     );
-    let Some((xs, ys)) = borders_shadows::table_grid_axes(doc, fragments, grid_frag) else {
+    let view = LayoutView::for_paint(fragments);
+    let grid = view.piece(grid_frag);
+    let Some((xs, ys)) = borders_shadows::table_grid_axes(doc, view, grid) else {
         return;
     };
     let columns = borders_shadows::table_columns_for_paint(doc, table_node, rtl);
     if columns.is_empty() {
         return;
     }
-    let cells = borders_shadows::table_grid_cell_rects(doc, fragments, grid_frag);
+    let cells = borders_shadows::table_grid_cell_rects(doc, view, grid);
     let mut index = 0usize;
     while index < columns.len() {
         let group = columns[index].1;
