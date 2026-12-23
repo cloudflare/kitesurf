@@ -129,7 +129,7 @@ fn working_constructor(vm: &mut Vm, mut callee: ObjectId) -> Found {
                 Found::Ctor(callee, chunk)
             };
         }
-        if vm.charge_work(1).is_err() {
+        if vm.fuel != u64::MAX && charge_ctor_hop(vm) {
             return Found::OutOfFuel;
         }
         let Some(parent) = header.proto else {
@@ -137,6 +137,14 @@ fn working_constructor(vm: &mut Vm, mut callee: ObjectId) -> Found {
         };
         callee = parent;
     }
+}
+
+/// Charges fuel for default derived constructor hops out of line so `push_constructor`
+/// stays small enough to inline instance creation on the hot `super()` path.
+#[cold]
+#[inline(never)]
+fn charge_ctor_hop(vm: &mut Vm) -> bool {
+    vm.charge_work(1).is_err()
 }
 
 fn push_constructor(vm: &mut Vm, start: Start) -> SuperPush {
@@ -168,7 +176,7 @@ fn push_constructor(vm: &mut Vm, start: Start) -> SuperPush {
             let Some(proto) = constructor_prototype(vm, owner).flatten() else {
                 return SuperPush::Fallback;
             };
-            instance::create(vm, Some(proto))
+            instance::create_inline(vm, Some(proto))
         };
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = start.resume_pc;
