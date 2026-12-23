@@ -128,6 +128,23 @@ impl Sweep<'_, '_> {
         Ok(chain)
     }
 
+    /// `Some(true)` for a block inside open inline elements, `Some(false)` for one outside them,
+    /// and `None` when the inline chain cannot be split.
+    fn block_inside_inline(&mut self, container: NodeId, node: NodeId, style: u32) -> Option<bool> {
+        let Some(el) = self.doc.element(node) else {
+            return Some(false);
+        };
+        let Some(id) = self.styles.of(el) else {
+            return Some(false);
+        };
+        if self.styles.get(id).role != Role::Block {
+            return Some(false);
+        }
+        self.split_chain(container, node, style)
+            .map(|chain| !chain.is_empty())
+            .ok()
+    }
+
     /// Whether `run` ends at or starts inside a split inline, and the first node of its old box.
     fn split_run_info(
         &mut self,
@@ -247,12 +264,26 @@ impl Sweep<'_, '_> {
         let container = self.state.frames[index].node;
         let run = self.scan(index, first, is_generated);
         self.state.frames[index].next = run.next;
+        if run.has_content {
+            self.open_wrap = None;
+        }
         if run.has_block {
             self.place_atomic_islands(&run.atomics);
             self.cut(index);
             return;
         }
         if !run.has_content {
+            let style = self.state.frames[index].style;
+            if let Some(next) = run.next {
+                match self.block_inside_inline(container, next, style) {
+                    Some(true) => self.split_block = Some(next),
+                    Some(false) => {}
+                    None => {
+                        self.cut(index);
+                        return;
+                    }
+                }
+            }
             return;
         }
         let frame_style = self.state.frames[index].style;
@@ -271,7 +302,21 @@ impl Sweep<'_, '_> {
             return;
         }
         if split.is_some() {
-            if let Some(block) = run.split_at {
+            let mut block = run.split_at;
+            if block.is_none() {
+                if let Some(next) = run.next {
+                    match self.block_inside_inline(container, next, frame_style) {
+                        Some(true) => block = Some(next),
+                        Some(false) => {}
+                        None => {
+                            self.place_atomic_islands(&run.atomics);
+                            self.cut(index);
+                            return;
+                        }
+                    }
+                }
+            }
+            if let Some(block) = block {
                 self.split_block = Some(block);
             }
         }
@@ -331,6 +376,7 @@ impl Sweep<'_, '_> {
             }
             if self.depth != 0 {
                 let Some(old) = self.live_lines(index, Some(first), is_all, why) else {
+                    self.split_block = None;
                     self.cut_for(index, why);
                     return;
                 };

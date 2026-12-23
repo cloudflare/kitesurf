@@ -114,6 +114,7 @@ pub(super) struct Sweep<'a, 'r> {
     pub(super) marks: Option<&'r Marks>,
     pub(super) root_width: Option<f32>,
     pub(super) split_block: Option<NodeId>,
+    pub(super) open_wrap: Option<(u32, u32)>,
 }
 
 impl<'a, 'r> Sweep<'a, 'r> {
@@ -151,6 +152,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             marks: None,
             root_width: None,
             split_block: None,
+            open_wrap: None,
             state,
         }
     }
@@ -215,6 +217,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
             let entry = self.styles.get(style);
             (entry.role, entry.flat)
         });
+        if role != Role::Block {
+            self.open_wrap = None;
+        }
         if role == Role::Inline {
             self.lines(top, Some(node), false);
             return;
@@ -250,29 +255,38 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 if parent.flags & STYLE_PLACES_ITEMS != 0 || is_details_island {
                     self.island(top, node, style);
                 } else {
-                    let wrap = (self.split_block == Some(node)).then(|| {
+                    let wrap = if self.split_block == Some(node) {
                         self.split_block = None;
                         let parent = self.state.frames[top].record;
-                        let record = self.records.blocks.len() as u32;
-                        self.records.blocks.push(BlockRecord {
-                            node,
-                            parent,
-                            end: record + 1,
-                            flags: RECORD_ANONYMOUS,
-                            x: 0.0,
-                            y: 0.0,
-                            width: 0.0,
-                            height: 0.0,
-                            first_baseline: NO_BASELINE,
-                            last_baseline: NO_BASELINE,
-                            margin_top: 0.0,
-                            margin_bottom: 0.0,
-                            reach_top: 0.0,
-                            reach_bottom: 0.0,
-                            key: [0; 2],
-                        });
-                        record
-                    });
+                        if let Some((_, record)) =
+                            self.open_wrap.filter(|&(host, _)| host == parent)
+                        {
+                            Some(record)
+                        } else {
+                            let record = self.records.blocks.len() as u32;
+                            self.records.blocks.push(BlockRecord {
+                                node,
+                                parent,
+                                end: u32::MAX,
+                                flags: RECORD_ANONYMOUS,
+                                x: 0.0,
+                                y: 0.0,
+                                width: 0.0,
+                                height: 0.0,
+                                first_baseline: NO_BASELINE,
+                                last_baseline: NO_BASELINE,
+                                margin_top: 0.0,
+                                margin_bottom: 0.0,
+                                reach_top: 0.0,
+                                reach_bottom: 0.0,
+                                key: [0; 2],
+                            });
+                            Some(record)
+                        }
+                    } else {
+                        self.open_wrap = None;
+                        None
+                    };
                     self.open(node, style, false);
                     if let Some(w) = wrap {
                         let index = self.state.frames.len() - 1;
@@ -1228,6 +1242,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let Some(frame) = self.state.frames.pop() else {
             return;
         };
+        if self.open_wrap.is_some_and(|(host, _)| host == frame.record) {
+            self.open_wrap = None;
+        }
         self.state.floats.pop();
         if self.depth != 0 {
             self.exit_leaf_scope();
@@ -1268,33 +1285,37 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 record.flags |= RECORD_FLOATS_IN;
             }
         }
-        if frame.split_wrap != u32::MAX {
-            let w = frame.split_wrap;
-            let host_left = self
-                .state
-                .frames
-                .get(index.wrapping_sub(1))
-                .map_or(0.0, |parent| parent.used.edge_left);
-            if let Some(root) = self.records.blocks.get_mut(frame.record) {
-                let wx = host_left;
-                let wy = root.y - frame.used.shift.1;
-                root.x -= wx;
-                root.y -= wy;
-                let (width, height, end) = (root.width, root.height, root.end);
-                if let Some(wrapper) = self.records.blocks.get_mut(w) {
-                    wrapper.x = wx;
-                    wrapper.y = wy;
-                    wrapper.width = width;
-                    wrapper.height = height;
-                    wrapper.end = end;
-                }
-            }
-        }
         let establishes = self.styles.get(frame.style).style.is_abs_cb();
         self.place_in_cb(frame.record, establishes);
         let end = self.records.blocks.len();
         if let Some(record) = self.records.blocks.get_mut(frame.record) {
             record.end = end;
+        }
+        if frame.split_wrap != u32::MAX {
+            let w = frame.split_wrap;
+            let host = self.state.frames.get(index.wrapping_sub(1));
+            let host_left = host.map_or(0.0, |parent| parent.used.edge_left);
+            let host_record = host.map_or(NO_RECORD, |parent| parent.record);
+            let shift = frame.used.shift.1;
+            let Some(record) = self.records.blocks.get_mut(frame.record) else { return };
+            let (x, y, width, height, end) =
+                (record.x, record.y, record.width, record.height, record.end);
+            let Some(wrapper) = self.records.blocks.get_mut(w) else { return };
+            if wrapper.end == u32::MAX {
+                wrapper.x = host_left;
+                wrapper.y = y - shift;
+            }
+            let (wx, wy) = (wrapper.x, wrapper.y);
+            let new_x = x - wx;
+            let new_y = y - wy;
+            wrapper.width = wrapper.width.max(new_x + width);
+            wrapper.height = wrapper.height.max(new_y + height);
+            wrapper.end = end;
+            if let Some(record) = self.records.blocks.get_mut(frame.record) {
+                record.x = new_x;
+                record.y = new_y;
+            }
+            self.open_wrap = Some((host_record, w));
         }
     }
 }
