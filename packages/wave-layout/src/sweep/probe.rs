@@ -347,6 +347,30 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
             }
         }
     }
+    let mut wrong_below = vec![false; raws.len()];
+    let mut roots = Vec::new();
+    for i in (0..raws.len()).rev() {
+        let raw = &raws[i];
+        if raw.id.is_none() || raw.rect_exact || tiny[i] {
+            continue;
+        }
+        if let Some(p) = parent_pos(raw) {
+            wrong_below[p] = true;
+        }
+        if !wrong_below[i] {
+            roots.push(format!(
+                "{} parent {:?} own {}: {} instead of {}",
+                raw.block.node.raw(),
+                parent_pos(raw).map(|p| raws[p].block.node.raw()),
+                raw.own,
+                show(raw.block.rect()),
+                show(raw.exact),
+            ));
+        }
+    }
+    roots.reverse();
+    roots.truncate(MAX_LISTED);
+    let _ = write!(report, ",\"roots\":{roots:?}");
     let (mut own, mut own_exact, mut own_rounded) = (0, 0, 0);
     let (mut others, mut others_rounded, mut baselines) = (0, 0, 0);
     let (mut tiny_count, mut tiny_baselines) = (0, 0);
