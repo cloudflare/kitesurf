@@ -1258,10 +1258,6 @@
     "expected": "SKIP",
     "reason": "times out"
   },
-  "page-keyboard.spec.ts::should close dialog on Escape key press in contenteditable": {
-    "expected": "FAIL",
-    "reason": "Error: locator.evaluate: Error: TypeError: not a callable function (callee=undefined, in fn '') (unknown at :1:52)"
-  },
   "page-keyboard.spec.ts::should dispatch key events in separate tasks": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
