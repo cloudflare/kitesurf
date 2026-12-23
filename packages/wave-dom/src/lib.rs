@@ -63,7 +63,6 @@ use selectors::matching::ElementSelectorFlags;
 use style::animation::DocumentAnimationSet;
 use style::computed_value_flags::ComputedValueFlags;
 use style::context::QuirksMode;
-use style::device::servo::FontMetricsProvider;
 use style::device::Device;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::media_queries::{MediaList, MediaType};
@@ -80,7 +79,6 @@ pub use style::stylist::Stylist;
 use style::substitution::AttrTaint;
 use style::values::computed::{Contain, Perspective, Rotate, Scale, Translate};
 use style::values::specified::box_::WillChangeBits;
-use style::values::specified::font::QueryFontMetricsFlags;
 use style_traits::ParsingMode;
 use stylo_dom::ElementState;
 use rule_change::KnownRules;
@@ -962,7 +960,7 @@ impl Document {
         let old_device = (!origins.is_empty() || self.has_shadow_roots()).then(|| {
             Device::new(
                 self.stylist.device().default_computed_values_arc().clone(),
-                Box::new(DefaultFontMetricsProvider),
+                Box::new(stylo_bridge::WaveFontMetricsProvider),
                 Box::from("Submit"),
                 (0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9),
                 old_media_data,
@@ -1042,7 +1040,9 @@ impl Document {
     }
 
     fn document_element(&self) -> Option<NodeId> {
-        let mut current = self.links(self.root()).and_then(|links| links.first_child());
+        let mut current = self
+            .links(self.root())
+            .and_then(|links| links.first_child());
         while let Some(id) = current {
             let links = self.links(id)?;
             if links.kind == NodeKind::Element {
@@ -1203,6 +1203,15 @@ impl Document {
             self.settle_style_elements();
             self.quirks_mode = mode;
             self.stylist.set_quirks_mode(mode);
+            // The device stays for the life of the document: it knows the size of a root `rem`,
+            // which Stylo sets only when the font size of the root changes.
+            let media_data = make_media_data(
+                self.viewport,
+                mode,
+                self.is_print_media(),
+                self.is_dark_color_scheme(),
+            );
+            self.stylist.device_mut().set_media_data(media_data);
             let sheet = DocumentStyleSheet(cached_ua_sheets().quirks.clone());
             let guard = self.shared_lock.read();
             if mode == QuirksMode::Quirks {
@@ -8467,46 +8476,11 @@ fn make_stylo_device(
     );
     Device::new(
         initial,
-        Box::new(DefaultFontMetricsProvider),
+        Box::new(stylo_bridge::WaveFontMetricsProvider),
         Box::from("Submit"),
         (0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9),
         media_data,
     )
-}
-
-#[derive(Debug)]
-struct DefaultFontMetricsProvider;
-
-impl FontMetricsProvider for DefaultFontMetricsProvider {
-    fn query_font_metrics(
-        &self,
-        _vertical: bool,
-        _font: &style::properties::style_structs::Font,
-        base_size: style::values::computed::CSSPixelLength,
-        _flags: QueryFontMetricsFlags,
-    ) -> style::font_metrics::FontMetrics {
-        let px = base_size.px();
-        style::font_metrics::FontMetrics {
-            x_height: Some(style::values::computed::Length::new(px * 0.5)),
-            zero_advance_measure: Some(style::values::computed::Length::new(px * 0.6)),
-            cap_height: Some(style::values::computed::Length::new(px * 0.7)),
-            ic_width: Some(style::values::computed::Length::new(px)),
-            ascent: style::values::computed::Length::new(px * 0.8),
-            script_percent_scale_down: None,
-            script_script_percent_scale_down: None,
-        }
-    }
-
-    fn base_size_for_generic(
-        &self,
-        generic: style::values::computed::font::GenericFontFamily,
-    ) -> style::values::computed::Length {
-        let px = match generic {
-            style::values::computed::font::GenericFontFamily::Monospace => 13.0,
-            _ => 16.0,
-        };
-        style::values::computed::Length::new(px)
-    }
 }
 
 #[cfg(test)]

@@ -32,8 +32,7 @@ use style::context::{
     ThreadLocalStyleContext,
 };
 use style::data::{ElementDataMut, ElementDataRef, ElementStyles};
-use style::device::servo::{FontMetricsProvider, MediaData};
-use style::device::Device;
+use style::device::servo::FontMetricsProvider;
 use style::dom::{
     FastSharingPrep, LayoutIterator, NodeInfo, OpaqueNode, TDocument, TElement, TNode, TShadowRoot,
 };
@@ -50,14 +49,10 @@ use style::invalidation::element::relative_selector::{
     DomMutationOperation, RelativeSelectorInvalidator,
 };
 use style::invalidation::element::restyle_hints::RestyleHint;
-use style::media_queries::MediaType;
 use style::properties::style_structs::Font;
 use style::properties::{
     parse_style_attribute, CSSWideKeyword, ComputedValues, LonghandId, PropertyDeclarationBlock,
     PropertyDeclarationId,
-};
-use style::queries::values::{
-    PrefersColorScheme, PrefersContrast, PrefersReducedMotion, PrefersReducedTransparency,
 };
 use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
 use style::sharing::{
@@ -66,7 +61,6 @@ use style::sharing::{
     REASONABLE_CLASS_LIST_SIZE,
 };
 use style::selector_parser::{NonTSPseudoClass, PseudoElement, SelectorParser, SnapshotMap};
-use style::servo::media_features::PointerCapabilities;
 use style::servo::restyle_damage::ServoRestyleDamage;
 use style::shared_lock::{Locked, StylesheetGuards};
 use style::stylesheets::layer_rule::LayerOrder;
@@ -2401,7 +2395,7 @@ pub fn set_font_metrics_hook(hook: FontMetricsHook) {
 }
 
 #[derive(Debug)]
-struct WaveFontMetricsProvider;
+pub(crate) struct WaveFontMetricsProvider;
 
 impl FontMetricsProvider for WaveFontMetricsProvider {
     fn query_font_metrics(
@@ -2448,55 +2442,6 @@ impl FontMetricsProvider for WaveFontMetricsProvider {
     }
 }
 
-fn install_font_metrics_provider(doc: &mut Document) {
-    if !doc.full_restyle_needed {
-        return;
-    }
-    let viewport = doc.viewport;
-    let media_type = if doc.is_print_media() {
-        MediaType::print()
-    } else {
-        MediaType::screen()
-    };
-    let prefers_color_scheme = if doc.is_dark_color_scheme() {
-        PrefersColorScheme::Dark
-    } else {
-        PrefersColorScheme::Light
-    };
-    let media_data = MediaData {
-        media_type,
-        viewport_size: euclid::Size2D::new(viewport.width, viewport.height),
-        device_size: euclid::Size2D::new(
-            viewport.width * viewport.hidpi_scale,
-            viewport.height * viewport.hidpi_scale,
-        ),
-        device_pixel_ratio: euclid::Scale::new(viewport.hidpi_scale),
-        quirks_mode: doc.quirks_mode,
-        prefers_color_scheme,
-        prefers_contrast: PrefersContrast::NoPreference,
-        prefers_reduced_motion: PrefersReducedMotion::NoPreference,
-        prefers_reduced_transparency: PrefersReducedTransparency::NoPreference,
-        primary_pointer_capabilities: PointerCapabilities::FINE | PointerCapabilities::HOVER,
-        all_pointer_capabilities: PointerCapabilities::FINE | PointerCapabilities::HOVER,
-    };
-    let initial = style::properties::ComputedValues::initial_values_with_font_override(
-        style::properties::style_structs::Font::initial_values(),
-    );
-    let device = Device::new(
-        initial,
-        Box::new(WaveFontMetricsProvider),
-        Box::from("Submit"),
-        (0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9),
-        media_data,
-    );
-    let guard = doc.shared_lock.read();
-    let guards = StylesheetGuards::same(&guard);
-    let origins = doc.stylist.set_device(device, &guards);
-    if !origins.is_empty() {
-        doc.stylist.force_stylesheet_origins_dirty(origins);
-    }
-}
-
 /// Resolve computed styles for the document element subtree and shadow roots.
 pub fn resolve_styles(doc: &mut Document) {
     resolve_styles_at(doc, 0.0);
@@ -2507,7 +2452,6 @@ pub fn resolve_styles(doc: &mut Document) {
 pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     crate::init_style_prefs();
     init_extra_style_prefs();
-    install_font_metrics_provider(doc);
     let _thread_guard = ThreadStateGuard::enter_layout();
     let _auto_dir_guard = AutoDirCacheGuard::enter();
     let _hint_cache_guard = HintCacheGuard::enter();
