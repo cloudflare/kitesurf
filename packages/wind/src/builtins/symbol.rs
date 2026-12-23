@@ -11,9 +11,9 @@ use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
-use crate::vm::{Vm, get_property, has_property, set_property};
+use crate::vm::{Vm, set_property};
 
-use super::object::{add_accessor, add_method, define_data, own_entry, own_keys, set_function_meta};
+use super::object::{add_accessor, add_method, define_data, own_entry, set_function_meta};
 use super::{R, arg, ctor, err, fresh_object, sval, to_str, with_roots};
 
 /// Well-known `Symbol.iterator` id.
@@ -158,8 +158,8 @@ fn symbol_for(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
             .ok_or_else(|| err(ErrorKind::InternalError, "missing symbol registry"))?;
         let registry_value = Value::from_object(registry);
         vm.root_temp(registry_value);
-        if has_property(vm, host, registry_value, atom)? {
-            return get_property(vm, host, registry_value, atom);
+        if let Some(entry) = own_entry(vm, registry, atom) {
+            return Ok(entry.value);
         }
         let symbol = Value::from_symbol(vm.heap.alloc_symbol(Some(key_id), true));
         vm.root_temp(symbol);
@@ -182,26 +182,12 @@ fn symbol_key_for(
     if !symbol.is_gc_managed() {
         return Ok(Value::UNDEFINED);
     }
-    let registered = vm.heap.symbol(symbol).is_some_and(|data| data.registered);
-    if !registered {
-        return Ok(Value::UNDEFINED);
-    }
-    let Some(registry) = registry_object(vm) else {
-        return Ok(Value::UNDEFINED);
-    };
-    for key in own_keys(vm, registry) {
-        let atom = match key {
-            super::object::KeyKind::Atom(atom) => atom,
-            super::object::KeyKind::Index(index) => vm.atoms.intern(&index.to_string()),
-        };
-        let Some(entry) = own_entry(vm, registry, atom) else {
-            continue;
-        };
-        if entry.value.as_symbol() == Some(symbol) {
-            return Ok(super::object::key_value(vm, key));
-        }
-    }
-    Ok(Value::UNDEFINED)
+    let description = vm
+        .heap
+        .symbol(symbol)
+        .filter(|data| data.registered)
+        .and_then(|data| data.description);
+    Ok(description.map_or(Value::UNDEFINED, Value::from_string))
 }
 
 /// Looks up or creates a global symbol in the realm's `Symbol.for` registry.
@@ -230,20 +216,15 @@ pub fn symbol_for_key(vm: &mut Vm, key: &str) -> SymbolId {
 
 /// Returns the `Symbol.for` registry key for `symbol`, if registered.
 pub fn key_for_symbol(vm: &mut Vm, symbol: SymbolId) -> Option<String> {
-    let registry = registry_object(vm)?;
-    for key in own_keys(vm, registry) {
-        let atom = match key {
-            super::object::KeyKind::Atom(atom) => atom,
-            super::object::KeyKind::Index(index) => vm.atoms.intern(&index.to_string()),
-        };
-        if own_entry(vm, registry, atom).and_then(|e| e.value.as_symbol()) == Some(symbol) {
-            let val = super::object::key_value(vm, key);
-            return val
-                .as_string()
-                .map(|id| vm.heap.strings.to_rust_string_lossy(id));
-        }
+    if !symbol.is_gc_managed() {
+        return None;
     }
-    None
+    let description = vm
+        .heap
+        .symbol(symbol)
+        .filter(|data| data.registered)
+        .and_then(|data| data.description)?;
+    Some(vm.heap.strings.to_rust_string_lossy(description))
 }
 
 pub(crate) fn descriptive_text(vm: &Vm, id: SymbolId) -> String {
@@ -391,3 +372,31 @@ pub fn install_symbol_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 
 const WRITE_CONF: u8 = PropertyFlags::WRITABLE.0 | PropertyFlags::CONFIGURABLE.0;
 const CONF_ONLY: u8 = PropertyFlags::CONFIGURABLE.0;
+
+#[cfg(test)]
+mod tests {
+    fn eval(source: &str) -> String {
+        crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    #[test]
+    fn symbol_registry_round_trips_keys_and_rejects_unregistered_symbols() {
+        let source = r#"(() => {
+            const key = Symbol.for('alpha');
+            const many = [];
+            for (let i = 0; i < 200; i++) many.push(Symbol.for('k' + i));
+            return [
+                key === Symbol.for('alpha'),
+                Symbol.keyFor(key),
+                Symbol.for('') === Symbol.for(''),
+                Symbol.keyFor(Symbol.for('')),
+                Symbol.keyFor(Symbol('local')) === undefined,
+                Symbol.keyFor(Symbol.iterator) === undefined,
+                Symbol.keyFor(Symbol.for('a' + 'b')) === 'ab',
+                Symbol.keyFor(many[199]) === 'k199',
+                typeof key,
+            ].join('|');
+        })()"#;
+        assert_eq!(eval(source), "true|alpha|true||true|true|true|true|symbol");
+    }
+}

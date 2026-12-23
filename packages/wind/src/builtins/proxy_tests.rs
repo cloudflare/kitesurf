@@ -287,3 +287,91 @@ fn proxy_invariant_messages_match_v8() {
         "true"
     );
 }
+
+#[test]
+fn same_value_compares_strings_by_text_and_handles_ieee_numbers() {
+    let source = r#"(() => {
+        const dynamic = () => 'a' + 'bc';
+        return [
+            Object.is(dynamic(), 'abc'),
+            Object.is('abc', 'abd'),
+            Object.is(-0, +0),
+            Object.is(-0, -0),
+            Object.is(NaN, NaN),
+            Object.is(0, 0.0),
+            Object.is('a', ['a'].join('')),
+        ].join();
+    })()"#;
+    assert_eq!(eval(source), "true,false,false,true,true,true,true");
+}
+
+#[test]
+fn proxy_own_keys_checks_duplicates_before_missing_and_extras() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "(() => { try { Reflect.ownKeys(new Proxy({}, { ownKeys: () => ['a', ['a'].join('')] })); return 'ok'; } catch (e) { return e.name + ': ' + e.message; } })()",
+            "TypeError: 'ownKeys' on proxy: trap returned duplicate entries",
+        ),
+        (
+            "(() => { const t = Object.defineProperty({}, 'x', { value: 1, configurable: false }); try { Reflect.ownKeys(new Proxy(t, { ownKeys: () => ['x', 'x'] })); return 'ok'; } catch (e) { return e.name + ': ' + e.message; } })()",
+            "TypeError: 'ownKeys' on proxy: trap returned duplicate entries",
+        ),
+        (
+            "(() => { const t = Object.defineProperty({}, 'x', { value: 1, configurable: false }); return Reflect.ownKeys(new Proxy(t, { ownKeys: () => ['y', 'x', 'z'] })).join(); })()",
+            "y,x,z",
+        ),
+        (
+            "(() => { const t = Object.preventExtensions({ x: 1 }); try { Reflect.ownKeys(new Proxy(t, { ownKeys: () => [] })); return 'ok'; } catch (e) { return e.name + ': ' + e.message; } })()",
+            "TypeError: 'ownKeys' on proxy: trap result did not include 'x'",
+        ),
+        (
+            "Reflect.ownKeys(new Proxy(Object.preventExtensions({ b: 2, a: 1 }), { ownKeys: () => ['b', 'a'] })).join()",
+            "b,a",
+        ),
+        (
+            "(() => { const s = Symbol('s'), t = { [s]: 1 }; Object.preventExtensions(t); return Reflect.ownKeys(new Proxy(t, { ownKeys: () => [s] }))[0] === s; })()",
+            "true",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_proxy_symbol_barriers() {
+    let source = r#"(() => {
+        const strings = [];
+        for (let i = 0; i < 64; i++) strings.push('s' + i);
+        let same = 0;
+        for (let i = 0; i < 20000; i++) {
+            const a = strings[i & 63], b = 's' + (i & 63);
+            if (Object.is(a, b)) same++;
+        }
+        for (let i = 0; i < 200; i++) Symbol.for('key' + i);
+        for (let i = 0; i < 10000; i++) {
+            const key = 'key' + (i % 200);
+            if (Symbol.keyFor(Symbol.for(key)) === key) same++;
+        }
+        const target = {};
+        for (let i = 0; i < 100; i++) target['p' + i] = i;
+        const keys = Object.keys(target);
+        const proxy = new Proxy(target, { ownKeys: () => keys });
+        for (let i = 0; i < 5000; i++) if (Reflect.ownKeys(proxy).length === 100) same++;
+        const arr = [];
+        for (let i = 0; i < 100; i++) arr.push(i);
+        let sum = 0;
+        for (let i = 0; i < 10000; i++) {
+            for (const v of arr) sum += v;
+            arr[i % 100] = i;
+        }
+        return same + (sum > 0 ? 1 : 0);
+    })()"#;
+    let mut engine = crate::Engine::new().expect("engine");
+    let start = std::time::Instant::now();
+    let checksum = engine.eval_script(source).expect("bench");
+    let millis = start.elapsed().as_secs_f64() * 1000.0;
+    assert!(!checksum.is_empty());
+    println!("bench_proxy_symbol_barriers: {millis:.2} ms");
+}

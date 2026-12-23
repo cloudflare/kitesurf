@@ -761,6 +761,47 @@ fn numbers_in_an_old_array_do_not_concern_the_collector() {
 }
 
 #[test]
+fn scalar_element_writes_leave_old_slots_clean() {
+    let mut arena = ElementsArena::new();
+    let ints = arena.alloc(ElementsKind::PackedI32(vec![1, 2]));
+    let mixed = arena.alloc(ElementsKind::PackedValues(vec![
+        Value::NULL,
+        Value::from_i32(1),
+    ]));
+    arena.slots.begin_collection(true, |_, _| {});
+    for id in [ints, mixed] {
+        arena.slots.settle(id.raw());
+    }
+    let one = Value::from_i32(1);
+    let text = Value::from_string(StringId(200));
+    assert!(arena.set_elem(ints, 1, one));
+    assert!(arena.set_elem(mixed, 0, one));
+    assert!(arena.slots.is_clean(ints.raw()) && arena.slots.is_clean(mixed.raw()));
+    assert!(arena.set_elem(mixed, 0, text));
+    assert!(!arena.slots.is_clean(mixed.raw()));
+    assert!(arena.slots.is_clean(ints.raw()));
+}
+
+#[test]
+fn scalar_inline_writes_leave_old_objects_clean() {
+    let mut heap = Heap::new();
+    let id = {
+        let mut scope = RootScope::new(&mut heap);
+        let raw = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(raw)
+    };
+    heap.mark_clean(id);
+    assert!(heap.written.is_empty());
+    assert!(heap.set_inline(id, 0, Value::from_i32(5)));
+    assert!(heap.set_inline(id, 1, Value::TRUE));
+    assert!(heap.written.is_empty());
+    assert!(heap.set_inline(id, 0, Value::from_string(StringId(200))));
+    assert_eq!(heap.written, [id]);
+}
+
+#[test]
 fn a_copy_counts_the_room_that_its_own_buffers_have() {
     let mut arena: Arena<Vec<Value>> = Arena::new();
     let mut roomy = Vec::with_capacity(64);

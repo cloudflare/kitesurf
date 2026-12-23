@@ -64,6 +64,9 @@ fn an_old_structure_that_nobody_touches_costs_a_young_collection_nothing() {
     assert!(heap.set_inline(head, 1, Value::TRUE));
     assert!(heap.set_inline(head, 1, Value::FALSE));
     let stats = collect_young(&mut heap, &[], hooks);
+    assert_eq!((stats.objects_visited, stats.cells_swept), (0, 0));
+    assert!(heap.set_inline(head, 1, Value::from_object(young)));
+    let stats = collect_young(&mut heap, &[], hooks);
     assert_eq!((stats.objects_visited, stats.cells_swept), (1, 0));
     let stats = collect_young(&mut heap, &[], hooks);
     assert_eq!(stats.objects_visited, 0);
@@ -317,6 +320,28 @@ fn old_arrays_keep_young_values_in_every_representation() {
             "o[1]",
         ),
     ]);
+}
+
+#[test]
+fn old_array_and_iterator_scalar_writes_keep_managed_values() {
+    let source = r#"{
+        const o = [1, 2, 3];
+        const it = o[Symbol.iterator]();
+        full();
+        o[0] = 10;
+        it.next();
+        o[1] = 2.5;
+        o[1] = make();
+        young();
+        churn();
+        young();
+        churn();
+        o[2] = 99;
+        const kept = it.next().value;
+        const end = it.next().value;
+        [read(kept), read(o[1]), end, o[0]].join(':')
+    }"#;
+    assert_eq!(run(&mut engine(), source), "7:7:99:10");
 }
 
 #[test]

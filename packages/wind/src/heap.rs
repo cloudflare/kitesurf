@@ -636,7 +636,9 @@ impl Heap {
     /// Writes inline slot `slot` without rechecking the header capacity.
     #[inline]
     pub(crate) fn set_inline_value(&mut self, id: ObjectId, slot: u8, value: Value) {
-        self.note_write(id);
+        if value.is_gc_managed() {
+            self.note_write(id);
+        }
         self.set_word(id.raw(), 4 + u32::from(slot), value.0);
     }
 

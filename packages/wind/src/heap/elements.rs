@@ -507,10 +507,13 @@ impl ElementsArena {
         self.get(id)?.get(index)
     }
 
-    /// Writes an element into the buffer at `id`.
+    /// Writes an element into the buffer at `id`. Numbers need no write barrier.
     #[inline(always)]
     pub fn set_elem(&mut self, id: ElementsId, index: u32, value: Value) -> bool {
-        let Some(mut kind) = self.get_mut_at(id, index) else {
+        if value.is_gc_managed() {
+            self.slots.note_write_at(id.raw(), index as usize);
+        }
+        let Some(mut kind) = self.slots.get_raw_mut_removing(id.raw()) else {
             return false;
         };
         kind.set(index, value);
