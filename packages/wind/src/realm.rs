@@ -79,6 +79,7 @@ pub struct Intrinsics {
     pub eval_error_proto: Option<ObjectId>,
     pub uri_error_proto: Option<ObjectId>,
     pub regexp_proto: Option<ObjectId>,
+    pub regexp_ctor: Option<ObjectId>,
     pub bigint_proto: Option<ObjectId>,
     pub array_buffer_proto: Option<ObjectId>,
     pub shared_array_buffer_proto: Option<ObjectId>,

@@ -113,7 +113,7 @@ fn flags_string(vm: &mut Vm, host: H<'_>, this: V) -> R<String> {
     Ok(vm.heap.strings.to_rust_string_lossy(id))
 }
 #[rustfmt::skip]
-fn regexp_ctor_value(vm: &mut Vm) -> V { let atom = vm.atoms.intern("RegExp"); vm.global_binding(atom).map_or(V::UNDEFINED, |binding| binding.value) }
+fn regexp_ctor_value(vm: &Vm) -> V { vm.intrinsics.regexp_ctor.map_or(V::UNDEFINED, V::from_object) }
 #[rustfmt::skip]
 fn same_object(a: V, b: V) -> bool { matches!((a.as_object(), b.as_object()), (Some(left), Some(right)) if left == right) }
 #[rustfmt::skip]
@@ -180,6 +180,7 @@ fn install_into_vm(vm: &mut Vm) -> R<()> {
     let ctor = vm.register_native(atom, regexp_ctor);
     set_function_meta(vm, ctor, "RegExp", 2);
     vm.declare_global(atom, ctor, true);
+    vm.intrinsics.regexp_ctor = ctor.as_object();
     vm.root_temp(ctor);
     let ctor_id = ctor.as_object().unwrap_or(proto);
     ensure_dict(vm, ctor_id);
@@ -388,16 +389,6 @@ fn receiver_flags(vm: &Vm, this: V) -> R<Option<Flags>> {
     if Some(id) == vm.intrinsics.regexp_proto {
         return Ok(None);
     }
-    if vm.heap.kind_of(id) == ObjectKind::Host {
-        return Err(type_err(BAD));
-    }
-    let mut proto = vm.heap.header(id).proto;
-    while let Some(current) = proto {
-        if Some(current) == vm.intrinsics.regexp_proto {
-            return Ok(Some(Flags(0)));
-        }
-        proto = vm.heap.header(current).proto;
-    }
     Err(type_err(BAD))
 }
 
@@ -459,6 +450,7 @@ pub fn regexp_split(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
         let size32 = size as u32;
         let (mut parts, mut p, mut q): (Vec<V>, u32, u32) = (Vec::new(), 0, 0);
         while q < size32 {
+            vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
             set_last_index(vm, host, splitter, num(q))?;
             let z = exec_abstract(vm, host, splitter, input)?; vm.root_temp(z);
             if z.is_nullish() { q = clamp_u32(advance_index(&units, u64::from(q), unicode)); continue; }
@@ -472,6 +464,7 @@ pub fn regexp_split(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
             let captures = to_length(vm, host, length_value)?.saturating_sub(1);
             let mut index = 1u64;
             while index <= captures {
+                vm.charge_work(crate::vm::ELEMENT_ACCESS_WORK)?;
                 let capture = get_element(vm, host, z, V::from_number(index as f64))?;
                 vm.root_temp(capture); parts.push(capture);
                 if parts.len() as u64 >= limit { return make_array_owned(vm, parts); }
@@ -638,6 +631,7 @@ fn collect_all(vm: &mut Vm, host: H<'_>, rx: V, input: Sid, opts: u8) -> R<Vec<V
     let unicode = opts & UNICODE != 0;
     let mut results = Vec::new();
     loop {
+        vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
         let result = exec_abstract(vm, host, rx, input)?; vm.root_temp(result);
         if result.is_nullish() { return Ok(results); }
         let match_id = result_zero(vm, host, result)?;
@@ -850,6 +844,7 @@ fn get_substitution(vm: &mut Vm, host: H<'_>, sub: &Substitution<'_>) -> R<Vec<u
 fn collect_captures(vm: &mut Vm, host: H<'_>, result: V, count: usize) -> R<Vec<V>> {
     let mut captures = Vec::with_capacity(count.min(16));
     for index in 1..=count {
+        vm.charge_work(crate::vm::ELEMENT_ACCESS_WORK)?;
         let value = get_element(vm, host, result, V::from_number(index as f64))?;
         let capture = if value.is_undefined() { V::UNDEFINED } else { sv(to_str(vm, host, value)?) };
         vm.root_temp(capture);

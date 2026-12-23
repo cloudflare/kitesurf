@@ -287,3 +287,49 @@ fn proxy_invariant_messages_match_v8() {
         "true"
     );
 }
+
+#[test]
+fn revocable_result_uses_create_data_property() {
+    let source = "var setterCalls=0; \
+        Object.defineProperty(Object.prototype, 'proxy', \
+          { value: 'poison', writable: false, configurable: true }); \
+        Object.defineProperty(Object.prototype, 'revoke', \
+          { set: function () { setterCalls++; }, configurable: true }); \
+        var result = Proxy.revocable({ a: 1 }, {}); \
+        var proxyDesc = Object.getOwnPropertyDescriptor(result, 'proxy'); \
+        var revokeDesc = Object.getOwnPropertyDescriptor(result, 'revoke'); \
+        [result.proxy !== 'poison', result.proxy.a, typeof result.revoke, setterCalls, \
+         proxyDesc.writable, proxyDesc.enumerable, proxyDesc.configurable, \
+         revokeDesc.writable, revokeDesc.enumerable, revokeDesc.configurable].join('|')";
+    assert_eq!(
+        eval(source),
+        "true|1|function|0|true|true|true|true|true|true"
+    );
+}
+
+#[test]
+fn define_property_trap_descriptor_uses_create_data_property() {
+    let source = "var setterCalls=0; \
+        Object.defineProperty(Object.prototype, 'value', \
+          { value: 'poison', writable: false, configurable: true }); \
+        Object.defineProperty(Object.prototype, 'writable', \
+          { set: function () { setterCalls++; }, configurable: true }); \
+        var seen; \
+        var p = new Proxy({}, { defineProperty: function (t, k, d) { seen = d; return true; } }); \
+        Reflect.defineProperty(p, 'x', { value: 7, writable: true, configurable: true }); \
+        var d = Object.getOwnPropertyDescriptor(seen, 'value'); \
+        [seen.value, seen.hasOwnProperty('value'), seen.hasOwnProperty('writable'), \
+         d.writable, d.enumerable, d.configurable, setterCalls, \
+         Object.getPrototypeOf(seen) === Object.prototype].join('|')";
+    assert_eq!(eval(source), "7|true|true|true|true|true|0|true");
+}
+
+#[test]
+fn deep_trapless_proxy_chains_do_not_overflow() {
+    let source = "var target = { x: 7 }; var getter = target; \
+        for (var i = 0; i < 2000; i++) getter = new Proxy(getter, {}); \
+        var fn = function (a) { return a + 1; }; \
+        for (var j = 0; j < 2000; j++) fn = new Proxy(fn, {}); \
+        [Reflect.get(getter, 'x'), fn(41)].join('|')";
+    assert_eq!(eval(source), "7|42");
+}

@@ -137,8 +137,9 @@ impl OwnRegex {
         } else {
             units.len()
         };
+        let mut caps = vec![None; self.slot_count];
         for candidate in start_index..=end {
-            let (matched, spent, exhausted) = self.run_at(units, candidate, remaining);
+            let (matched, spent, exhausted) = self.run_at(units, candidate, remaining, &mut caps);
             used = used.saturating_add(spent);
             remaining = remaining.saturating_sub(spent);
             if matched.is_some() || exhausted {
@@ -153,11 +154,11 @@ impl OwnRegex {
         input: &[u16],
         initial_pos: usize,
         budget: u64,
+        caps: &mut [Option<(usize, usize)>],
     ) -> (Option<RegExpMatch>, u64, bool) {
         let len = input.len();
         let multiline = self.flags.0 & FLAG_MULTILINE != 0;
         let dot_all = self.flags.0 & FLAG_DOT_ALL != 0;
-        let mut caps: Vec<Option<(usize, usize)>> = vec![None; self.slot_count];
         let mut trail: Vec<(usize, Option<(usize, usize)>)> = Vec::new();
         let mut choices: Vec<Choice> = Vec::new();
         let mut pc = 0usize;
@@ -166,11 +167,13 @@ impl OwnRegex {
         let mut used = 0u64;
         loop {
             if remaining == 0 {
+                restore_caps(caps, &mut trail);
                 return (None, used, true);
             }
             remaining -= 1;
             used += 1;
             let Some(inst) = self.insts.get(pc) else {
+                restore_caps(caps, &mut trail);
                 return (None, used, false);
             };
             let inst = inst.clone();
@@ -224,6 +227,7 @@ impl OwnRegex {
                 Inst::Clear(first, last) => {
                     let extra = (last - first) as u64;
                     if remaining < extra {
+                        restore_caps(caps, &mut trail);
                         return (None, used.saturating_add(remaining), true);
                     }
                     remaining -= extra;
@@ -264,6 +268,7 @@ impl OwnRegex {
                         let text = &input[begin.min(len)..end.min(len)];
                         let extra = text.len() as u64 / 8;
                         if remaining < extra {
+                            restore_caps(caps, &mut trail);
                             return (None, used.saturating_add(remaining), true);
                         }
                         remaining -= extra;
@@ -281,16 +286,22 @@ impl OwnRegex {
                     }
                 }
                 Inst::Match => {
-                    return (Some(self.build_match(initial_pos, pos, caps)), used, false);
+                    return (
+                        Some(self.build_match(initial_pos, pos, &*caps)),
+                        used,
+                        false,
+                    );
                 }
             }
             if !ok {
                 let Some(choice) = choices.pop() else {
+                    restore_caps(caps, &mut trail);
                     return (None, used, false);
                 };
                 let restored = trail.len().saturating_sub(choice.trail_len) as u64;
                 let cost = 1 + restored;
                 if remaining < cost {
+                    restore_caps(caps, &mut trail);
                     return (None, used.saturating_add(remaining), true);
                 }
                 remaining -= cost;
@@ -309,13 +320,13 @@ impl OwnRegex {
         &self,
         start: usize,
         end: usize,
-        caps: Vec<Option<(usize, usize)>>,
+        caps: &[Option<(usize, usize)>],
     ) -> RegExpMatch {
         let range = start as u32..end as u32;
         let captures: Vec<Option<Range<u32>>> = caps
-            .into_iter()
+            .iter()
             .take(self.group_count)
-            .map(|capture| capture.map(|(begin, finish)| begin as u32..finish as u32))
+            .map(|&capture| capture.map(|(begin, finish)| begin as u32..finish as u32))
             .collect();
         let indices = if self.flags.0 & FLAG_HAS_INDICES != 0 {
             let mut spans = Vec::with_capacity(captures.len() + 1);
@@ -331,6 +342,15 @@ impl OwnRegex {
             named_groups: Rc::clone(&self.named_groups),
             indices,
         }
+    }
+}
+
+fn restore_caps(
+    caps: &mut [Option<(usize, usize)>],
+    trail: &mut Vec<(usize, Option<(usize, usize)>)>,
+) {
+    while let Some((slot, old)) = trail.pop() {
+        caps[slot] = old;
     }
 }
 
@@ -694,5 +714,19 @@ mod tests {
         let pattern = "(((a{64}){64}){64}){64}(?:(?<x>a)|(?<x>b))\\k<x>";
         let units: Vec<u16> = pattern.encode_utf16().collect();
         assert!(OwnRegex::compile(&units, RegExpFlags(0)).is_none());
+    }
+
+    #[test]
+    fn failed_candidate_restores_shared_capture_slots() {
+        let pattern = "(a)b";
+        let units: Vec<u16> = pattern.encode_utf16().collect();
+        let regex = OwnRegex::compile(&units, RegExpFlags(0)).expect("compiled");
+        let input: Vec<u16> = "ac".encode_utf16().collect();
+        let mut caps = vec![None; regex.slot_count];
+        let (matched, _, exhausted) = regex.run_at(&input, 0, 10_000, &mut caps);
+        assert!(matched.is_none());
+        assert!(!exhausted);
+        assert!(regex.slot_count > 0);
+        assert!(caps.iter().all(Option::is_none));
     }
 }

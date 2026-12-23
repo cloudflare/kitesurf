@@ -306,12 +306,6 @@ pub(super) fn regexp_compile(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R
     if vm.heap.kind_of(id) != ObjectKind::RegExp {
         return Err(type_err(BAD));
     }
-    let Some(proto) = vm.intrinsics.regexp_proto else {
-        return Err(type_err(BAD));
-    };
-    if vm.heap.proto_of(id) != Some(proto) {
-        return Err(type_err(BAD));
-    }
     let pattern = arg(args, 0);
     let flags_arg = arg(args, 1);
     let (source, bits) = match regexp_id(vm, pattern) {

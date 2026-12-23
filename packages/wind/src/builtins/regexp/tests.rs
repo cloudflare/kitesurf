@@ -186,7 +186,7 @@ fn source_escaping_and_tostring_constructor_order() {
 }
 #[test]
 #[rustfmt::skip]
-fn compile_reinitializes_direct_instances_only() {
+fn compile_reinitializes_regexp_instances() {
     check("[RegExp.prototype.compile.name,RegExp.prototype.compile.length,typeof RegExp.prototype.compile].join('|')", "compile|2|function");
     check("var d=Object.getOwnPropertyDescriptor(RegExp.prototype,'compile');[d.writable,d.enumerable,d.configurable].join('|')", "true|false|true");
     check("var r=/abc/gim;r.lastIndex=5;var out=r.compile('def','u');[out===r,r.source,r.flags,r.lastIndex,r.test('def')].join('|')", "true|def|u|0|true");
@@ -194,7 +194,7 @@ fn compile_reinitializes_direct_instances_only() {
     check("var r=/abc/ig;try{r.compile('{','u')}catch(e){};try{r.compile('a','gg')}catch(e){};[r.source,r.flags,r.test('AbC')].join('|')", "abc|gi|true");
     check("var r=/a/;var ok=true;try{r.compile(r,'g')}catch(e){ok=false};ok", "false");
     check("var c=RegExp.prototype.compile;var ok=true;for(var v of [undefined,null,23,true,'x',{},[]]){try{c.call(v);ok=false}catch(e){if(!(e instanceof TypeError))ok=false}};ok", "true");
-    check("class R extends RegExp{};var r=new R('a');var ok=false;try{r.compile('b')}catch(e){ok=e instanceof TypeError};ok", "true");
+    check("class S extends RegExp{};var r=new S('a');var out=r.compile('b','g');[out===r,r.source,r.flags,r instanceof S,r.test('b')].join('|')", "true|b|g|true|true");
     check("var r=/initial/;Object.defineProperty(r,'lastIndex',{value:45,writable:false});var threw=false;try{r.compile(/updated/gi)}catch(e){threw=e instanceof TypeError};[threw,r.source,r.flags,r.lastIndex].join('|')", "true|updated|gi|45");
 }
 #[test]
@@ -544,4 +544,54 @@ fn a_group_reference_does_not_match_half_of_a_pair() {
             /(\u{1f600})\1/u.test("\u{1f600}\u{1f600}")].join()"#,
         "false,true,true",
     );
+}
+
+#[test]
+#[rustfmt::skip]
+fn flag_getters_require_a_regexp_receiver() {
+    check(
+        "var g=Object.getOwnPropertyDescriptor(RegExp.prototype,'global').get;\
+         var out=[];for(var v of [Object.create(RegExp.prototype),{},Object.prototype]){\
+         try{g.call(v);out.push('ok')}catch(e){out.push(e.name)}}\
+         out.push(RegExp.prototype.global===undefined,/a/g.global,/a/.global);out.join('|')",
+        "TypeError|TypeError|TypeError|true|true|false",
+    );
+}
+
+#[test]
+#[rustfmt::skip]
+fn species_default_keeps_the_intrinsic_regexp_constructor() {
+    check(
+        "var Intrinsic=RegExp;RegExp.prototype.constructor=undefined;\
+         globalThis.RegExp=function(){throw new Error('patched')};\
+         var pieces='ab'.split(/a/);\
+         var ok=pieces.length===2&&pieces[0]===''&&pieces[1]==='b';\
+         RegExp=Intrinsic;ok",
+        "true",
+    );
+}
+
+#[test]
+fn generic_protocol_loops_charge_fuel() {
+    for source in [
+        "var r={flags:'g',exec:function(){return ['','']}};\
+         RegExp.prototype[Symbol.match].call(r,'')",
+        "var r=/a/;r.exec=function(){return {length:9e15,0:'',index:0}};\
+         'a'.replace(r,'')",
+        "var fake={lastIndex:0,exec:function(){this.lastIndex=1;\
+         return {length:9e15,0:''}}};\
+         var o={flags:'',constructor:{[Symbol.species]:function(){return fake}}};\
+         RegExp.prototype[Symbol.split].call(o,'a',1e9)",
+    ] {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(1_000);
+        let error = engine.eval_script(source).expect_err(source);
+        assert_eq!(
+            error.kind,
+            crate::error::ErrorKind::InternalError,
+            "{source}"
+        );
+        assert_eq!(error.message, LOOPS, "{source}");
+        assert_eq!(engine.realm().vm.fuel, 0, "{source}");
+    }
 }
