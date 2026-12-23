@@ -372,3 +372,45 @@ fn large_maps_keep_their_order_while_keys_come_and_go() {
         model.size > 50].join()";
     assert_eq!(eval(source), "0,true,true");
 }
+
+/// Checks `Object.hasOwn` and `hasOwnProperty` on shaped, dictionary, indexed, and accessor
+/// objects, including `undefined` values, inherited names, symbols, and never-stored keys.
+#[test]
+fn has_own_answers_for_shapes_dicts_elements_and_accessors() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "
+        const sym = Symbol('s'), missSym = Symbol('m');
+        const proto = { inh: 9 };
+        const shaped = Object.create(proto);
+        shaped.a = 1; shaped.u = undefined; shaped[sym] = 2;
+        const indexed = { 0: 'e', a: 1 };
+        const dict = {};
+        for (let i = 0; i < 80; i++) dict['k' + i] = i;
+        dict.u = undefined; delete dict.k0;
+        const acc = { get g() { throw new Error('getter called') }, set s(_) {}, u: undefined };
+        const both = (o, k) => Object.hasOwn(o, k) && Object.prototype.hasOwnProperty.call(o, k);
+        const neither = (o, k) => !Object.hasOwn(o, k) && !Object.prototype.hasOwnProperty.call(o, k);
+    ";
+    engine.eval_script(setup).expect("setup");
+    assert!(has_shape(&mut engine, "shaped"));
+    assert!(!has_shape(&mut engine, "dict"));
+    let check = "(() => {
+        let ok = true;
+        for (let i = 0; i < 4; i++) {
+            const fresh = 'never_' + 'stored_' + i;
+            ok = ok
+                && both(shaped, 'a') && both(shaped, 'u') && both(shaped, sym)
+                && neither(shaped, 'inh') && neither(shaped, 'missing')
+                && neither(shaped, missSym) && neither(shaped, fresh)
+                && shaped.hasOwnProperty('a') && !shaped.hasOwnProperty('inh')
+                && both(indexed, '0') && both(indexed, 'a')
+                && neither(indexed, '1') && neither(indexed, fresh)
+                && both(dict, 'k42') && both(dict, 'u')
+                && neither(dict, 'k0') && neither(dict, 'missing') && neither(dict, fresh)
+                && both(acc, 'g') && both(acc, 's') && both(acc, 'u')
+                && neither(acc, 'missing') && neither(acc, fresh);
+        }
+        return ok;
+    })()";
+    assert_eq!(engine.eval_script(check).expect("check"), "true");
+}
