@@ -12,17 +12,18 @@ use wave_dom::{Document, NodeId};
 
 use super::dirty::{Marks, BELOW, CHILDREN, DIRTY, TEXT};
 use super::flat;
-use super::flow::resolve_in;
+use super::flow::{resolve_in, Strut, Used};
 use super::record::{
-    ParagraphRecord, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_CUT, RECORD_DEAD, RECORD_FLOATED,
-    RECORD_FLOATS_IN, RECORD_ISLAND, RECORD_POSITIONED, RECORD_THROUGH, NO_RECORD,
+    BlockRecord, ParagraphRecord, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_BEFORE,
+    RECORD_CUT, RECORD_DEAD, RECORD_FLOATED, RECORD_FLOATS_IN, RECORD_ISLAND, RECORD_POSITIONED,
+    RECORD_THROUGH, NO_RECORD,
 };
-use super::shift::{self, ChangedParagraph, Patches};
+use super::shift;
 use super::styles::{is_special, Role, Styles, STYLE_PLACES_ITEMS};
 use super::walk::Records;
-use crate::fc::inline::{computed_unicode_bidi, LineFinder};
+use crate::fc::inline::{computed_unicode_bidi, AtomicLayout, AtomicSpec, LineFinder};
 use crate::geometry::Direction;
-use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
+use crate::style_extract::{DisplayMode, FloatSide, LengthPctAuto, PositionKind};
 
 /// What one update found.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,6 +38,255 @@ struct Prepared {
     node: NodeId,
     style: u32,
     width: f32,
+    used: Used,
+    flex: bool,
+}
+
+/// The paragraph whose height changed, with the line positions of its first and last lines.
+#[derive(Clone, Copy)]
+pub(super) struct ChangedParagraph {
+    pub(super) index: u32,
+    pub(super) new: ParagraphRecord,
+    pub(super) first: (f32, f32),
+    pub(super) last: (f32, f32),
+    /// Its block has only these lines, so the old engine adds the line offset first.
+    pub(super) is_all: bool,
+}
+
+/// All record writes of one update, applied only after every check passed.
+#[derive(Default)]
+pub(super) struct Patches {
+    pub(super) blocks: Vec<(u32, BlockRecord)>,
+    pub(super) paragraphs: Vec<(u32, f32)>,
+    pub(super) positioned: Vec<(usize, f32)>,
+}
+
+impl Patches {
+    pub(super) fn y_of(&self, records: &Records, index: u32) -> bool {
+        self.blocks.iter().any(|&(at, block)| {
+            at == index
+                && records
+                    .blocks
+                    .get(at)
+                    .is_some_and(|old| old.y.to_bits() != block.y.to_bits())
+        })
+    }
+
+    pub(super) fn positioned_moved(&self, index: usize) -> bool {
+        self.positioned.iter().any(|&(at, _)| at == index)
+    }
+}
+
+pub(super) struct PositionedInfo {
+    pub(super) origins: Vec<usize>,
+    pub(super) auto_top: Vec<(usize, u32)>,
+}
+
+pub(super) const KNOWN: u32 = RECORD_ISLAND
+    | RECORD_FLOATED
+    | RECORD_CUT
+    | RECORD_THROUGH
+    | RECORD_DEAD
+    | RECORD_ANONYMOUS
+    | RECORD_ATOMIC
+    | RECORD_POSITIONED
+    | RECORD_BEFORE
+    | RECORD_AFTER;
+
+pub(super) fn chain_ids(records: &Records, root: u32) -> Result<Vec<u32>, &'static str> {
+    let mut chain = Vec::new();
+    let mut current = root;
+    loop {
+        chain.push(current);
+        let block = records.blocks.get(current).ok_or("records")?;
+        if block.parent == NO_RECORD {
+            break;
+        }
+        if chain.len() > 4096 {
+            return Err("records");
+        }
+        current = block.parent;
+    }
+    chain.reverse();
+    Ok(chain)
+}
+
+pub(super) fn check_block(
+    styles: &Styles<'_>,
+    block: &BlockRecord,
+    style_id: u32,
+    used: &Used,
+) -> Result<(), &'static str> {
+    let entry = styles.get(style_id);
+    if block.flags & KNOWN != 0 {
+        return Err("flags");
+    }
+    if block.flags & RECORD_FLOATS_IN != 0 {
+        return Err("floats");
+    }
+    if entry.role != Role::Block {
+        return Err("block");
+    }
+    if entry.flags & STYLE_PLACES_ITEMS != 0 {
+        return Err("items");
+    }
+    if !entry.style.height.is_auto() || used.height.is_some() || used.pct_height.is_some() {
+        return Err("height");
+    }
+    Ok(())
+}
+
+pub(super) fn pct(value: LengthPctAuto) -> bool {
+    matches!(
+        value,
+        LengthPctAuto::Percent(_)
+            | LengthPctAuto::Calc { .. }
+            | LengthPctAuto::MinConstPct { .. }
+            | LengthPctAuto::MaxConstPct { .. }
+            | LengthPctAuto::CalcExpr(_)
+            | LengthPctAuto::CalcSize { .. }
+    )
+}
+
+pub(super) fn positioned_checks(
+    records: &Records,
+    doc: &Document,
+    styles: &mut Styles<'_>,
+    id: u32,
+    node: NodeId,
+) -> Result<PositionedInfo, &'static str> {
+    let (mut origins, mut auto_top) = (Vec::new(), Vec::new());
+    for (index, record) in records.positioned.iter().enumerate() {
+        if record.origin == id {
+            let position = record.position.ok_or("positioned")?;
+            if record.paragraph != NO_RECORD
+                || !record.logical
+                || position.x_center.is_some()
+                || position.y_center.is_some()
+            {
+                return Err("positioned");
+            }
+            origins.push(index);
+        }
+        if record.block != id {
+            continue;
+        }
+        let el = doc.element(record.node).ok_or("positioned")?;
+        let style_id = styles.of(el).ok_or("style")?;
+        let style = &styles.get(style_id).style;
+        if !matches!(style.inset[2], LengthPctAuto::Auto)
+            || !matches!(style.inset[0], LengthPctAuto::Auto | LengthPctAuto::Px(_))
+            || pct(style.height)
+            || pct(style.min_height)
+            || pct(style.max_height)
+        {
+            return Err("positioned");
+        }
+        if matches!(style.inset[0], LengthPctAuto::Auto) {
+            auto_top.push((index, record.origin));
+        }
+    }
+    let _ = node;
+    Ok(PositionedInfo { origins, auto_top })
+}
+
+pub(super) fn collect_children(
+    records: &Records,
+    id: u32,
+    node: NodeId,
+    end: u32,
+) -> Result<(Vec<u32>, Vec<u32>), &'static str> {
+    let mut blocks = Vec::new();
+    let mut next = id.checked_add(1).ok_or("records")?;
+    while next < end {
+        let child = records.blocks.get(next).ok_or("records")?;
+        let after = child.end.max(next + 1);
+        if child.parent == id {
+            let flags = child.flags;
+            if flags & (RECORD_DEAD | RECORD_POSITIONED | RECORD_ATOMIC) != 0 {
+            } else if flags & RECORD_FLOATED != 0 {
+                return Err("floats");
+            } else if flags & RECORD_THROUGH != 0 {
+                return Err("through");
+            } else if flags & (RECORD_ANONYMOUS | RECORD_BEFORE | RECORD_AFTER) != 0 {
+                return Err("generated");
+            } else {
+                blocks.push(next);
+            }
+        }
+        next = after;
+    }
+    let mut paragraphs = Vec::new();
+    for (index, paragraph) in records.paragraphs.iter().enumerate() {
+        if paragraph.block != id {
+            continue;
+        }
+        if paragraph.first == node {
+            return Err("generated");
+        }
+        paragraphs.push(index as u32);
+    }
+    Ok((blocks, paragraphs))
+}
+
+pub(super) struct Ending {
+    pub(super) height: f32,
+    pub(super) margin_bottom: f32,
+    pub(super) auto_content: f32,
+    pub(super) content: f32,
+}
+
+pub(super) fn ending(used: &Used, bfc: bool, cursor: f32, pending: Strut) -> Ending {
+    let collapses_end = !bfc
+        && !used.has_bottom_edge
+        && used.height.is_none()
+        && used.min_height <= cursor.max(0.0) + 1e-4;
+    let (auto_content, margin_bottom) = if collapses_end {
+        let end = Strut::of(used.margin_bottom).with(pending);
+        (cursor.max(0.0), end.sum())
+    } else {
+        ((cursor + pending.sum()).max(0.0), used.margin_bottom)
+    };
+    let content = used
+        .height
+        .unwrap_or(auto_content)
+        .max(0.0)
+        .max(used.min_height)
+        .min(used.max_height)
+        .max(0.0);
+    Ending {
+        height: content + used.edges_y,
+        margin_bottom,
+        auto_content,
+        content,
+    }
+}
+
+pub(super) fn check_positioned(
+    records: &Records,
+    patches: &Patches,
+    auto_top: &[(usize, u32)],
+    id: u32,
+) -> Result<(), &'static str> {
+    for &(index, origin) in auto_top {
+        if patches.positioned_moved(index) {
+            return Err("positioned");
+        }
+        let mut current = origin;
+        let mut steps = 0u32;
+        while current != id && current != NO_RECORD {
+            if patches.y_of(records, current) {
+                return Err("positioned");
+            }
+            let block = records.blocks.get(current).ok_or("records")?;
+            current = block.parent;
+            steps += 1;
+            if steps > 4096 {
+                return Err("records");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Lay out the paragraphs of the dirty blocks again and write their records if nothing moved.
@@ -61,45 +311,39 @@ pub(super) fn apply<'a>(
             }
         }
     };
-    write(records, collected.changes, patches);
+    write(records, collected.changes, collected.atomics, patches);
     Outcome::Covered
 }
 
 struct Collected {
     changes: Vec<(u32, ParagraphRecord)>,
+    atomics: Vec<(u32, f32, f32)>,
     height: Option<ChangedParagraph>,
 }
 
-fn write(records: &mut Records, changes: Vec<(u32, ParagraphRecord)>, patches: Option<Patches>) {
+fn write(
+    records: &mut Records,
+    changes: Vec<(u32, ParagraphRecord)>,
+    atomics: Vec<(u32, f32, f32)>,
+    patches: Option<Patches>,
+) {
     for (index, paragraph) in changes {
         if let Some(slot) = records.paragraphs.get_mut(index) {
             *slot = paragraph;
         }
     }
+    for (index, x, y) in atomics {
+        if let Some(block) = records.blocks.get_mut(index) {
+            block.x = x;
+            block.y = y;
+        }
+    }
     let Some(patches) = patches else {
         return;
     };
-    for patch in patches.blocks {
-        let Some(block) = records.blocks.get_mut(patch.index) else {
-            continue;
-        };
-        if let Some(value) = patch.y {
-            block.y = value;
-        }
-        if let Some(value) = patch.height {
-            block.height = value;
-        }
-        if let Some(value) = patch.first_baseline {
-            block.first_baseline = value;
-        }
-        if let Some(value) = patch.last_baseline {
-            block.last_baseline = value;
-        }
-        if let Some(value) = patch.reach_top {
-            block.reach_top = value;
-        }
-        if let Some(value) = patch.reach_bottom {
-            block.reach_bottom = value;
+    for (index, block) in patches.blocks {
+        if let Some(slot) = records.blocks.get_mut(index) {
+            *slot = block;
         }
     }
     for (index, y) in patches.paragraphs {
@@ -127,6 +371,7 @@ fn collect<'a>(
 ) -> Result<Collected, &'static str> {
     check_marks(marks)?;
     let mut changes = Vec::new();
+    let mut atomics = Vec::new();
     let mut height = None;
     for &root in &marks.roots {
         let block = records.blocks.get(root).ok_or("marks")?;
@@ -137,8 +382,22 @@ fn collect<'a>(
                 continue;
             }
             found = true;
-            match relayout(doc, styles, finder, paragraph, &prepared)? {
-                Relaid::Same(new) => changes.push((index as u32, new)),
+            match relayout(
+                records,
+                doc,
+                styles,
+                finder,
+                paragraph,
+                &prepared,
+                index as u32,
+                &mut atomics,
+            )? {
+                Relaid::Same(new) => {
+                    if prepared.flex {
+                        return Err("width");
+                    }
+                    changes.push((index as u32, new));
+                }
                 Relaid::Height {
                     record,
                     first,
@@ -175,7 +434,11 @@ fn collect<'a>(
             })
         }
     };
-    Ok(Collected { changes, height })
+    Ok(Collected {
+        changes,
+        atomics,
+        height,
+    })
 }
 
 /// Whether a paragraph of the root block is the only content of the block, so lines are all of it.
@@ -190,7 +453,8 @@ fn paragraph_is_all(records: &Records, root: u32) -> Result<bool, &'static str> 
             && child.flags & RECORD_POSITIONED == 0
         {
             if child.flags & RECORD_ATOMIC != 0 {
-                return Err("atomics");
+                next = after;
+                continue;
             }
             if child.flags & (RECORD_FLOATED | RECORD_ISLAND | RECORD_CUT) != 0 {
                 return Ok(false);
@@ -247,9 +511,6 @@ fn prepare_block(
     if doc.is_quirks_mode() || doc.is_terminal_mode() {
         return Err("quirks");
     }
-    if doc.has_shadow_roots() {
-        return Err("flat");
-    }
     if block.flags & RECORD_FLOATS_IN != 0 {
         return Err("floats");
     }
@@ -266,7 +527,7 @@ fn prepare_block(
     }
     let node = block.node;
     let el = doc.element(node).ok_or("block")?;
-    if flat::needs_flat(el) {
+    if needs_flat(doc, node, el) {
         return Err("flat");
     }
     let style = styles.of(el).ok_or("block")?;
@@ -290,8 +551,14 @@ fn prepare_block(
         return Err("generated");
     }
     check_ancestors(doc, styles, node)?;
-    let width = content_width(doc, styles, records, index, block)?;
-    Ok(Prepared { node, style, width })
+    let (width, used, flex) = content_width(doc, styles, records, index, block)?;
+    Ok(Prepared {
+        node,
+        style,
+        width,
+        used,
+        flex,
+    })
 }
 
 pub(super) fn check_style(
@@ -336,7 +603,7 @@ fn check_ancestors(
             return Err("ancestors");
         }
         if let Some(el) = doc.element(parent) {
-            if flat::needs_flat(el) {
+            if needs_flat(doc, parent, el) {
                 return Err("flat");
             }
             if let Some(style) = styles.of(el) {
@@ -348,13 +615,31 @@ fn check_ancestors(
     Ok(())
 }
 
+pub(super) fn needs_flat(
+    doc: &Document,
+    node: NodeId,
+    el: &wave_dom::element::ElementData,
+) -> bool {
+    if !flat::needs_flat(el) {
+        return false;
+    }
+    if el.ns.is_html() && &*el.local_name == "details" {
+        if flat::is_closed(doc, node) {
+            return true;
+        }
+        let first = doc.links(node).and_then(|links| links.first_child());
+        return flat::summary(doc, node).is_some_and(|summary| first != Some(summary));
+    }
+    true
+}
+
 fn content_width(
     doc: &Document,
     styles: &mut Styles<'_>,
     records: &Records,
     index: u32,
     block: &super::record::BlockRecord,
-) -> Result<f32, &'static str> {
+) -> Result<(f32, Used, bool), &'static str> {
     let mut chain = Vec::new();
     let mut current = index;
     loop {
@@ -369,6 +654,8 @@ fn content_width(
         current = record.parent;
     }
     let mut basis = doc.viewport().width;
+    let mut flex = false;
+    let mut flex_parent = false;
     for &id in chain.iter().rev() {
         let record = records.blocks.get(id).ok_or("records")?;
         let el = doc.element(record.node).ok_or("records")?;
@@ -380,13 +667,30 @@ fn content_width(
             Direction::Ltr,
             None,
         );
+        if flex_parent {
+            let item = &styles.get(style).style;
+            if item.width.is_auto() || item.min_width.is_auto() {
+                flex = true;
+            }
+            flex_parent = false;
+        }
+        if matches!(
+            styles.get(style).style.display,
+            DisplayMode::Flex | DisplayMode::Grid | DisplayMode::Table | DisplayMode::InlineTable
+        ) {
+            flex_parent = true;
+        }
         if id == index {
             if (used.width + used.edges_x).to_bits() != block.width.to_bits() {
                 return Err("width");
             }
-            return Ok(used.width);
+            return Ok((used.width, used, flex));
         }
-        basis = used.width;
+        basis = if (used.width + used.edges_x).to_bits() == record.width.to_bits() {
+            used.width
+        } else {
+            record.width - used.edges_x
+        };
     }
     Err("records")
 }
@@ -401,18 +705,56 @@ enum Relaid {
 }
 
 fn relayout(
+    records: &Records,
     doc: &Document,
     styles: &mut Styles<'_>,
     finder: &mut LineFinder<'_>,
     old: &ParagraphRecord,
     prepared: &Prepared,
+    index: u32,
+    atomics_out: &mut Vec<(u32, f32, f32)>,
 ) -> Result<Relaid, &'static str> {
-    let nodes = collect_run(doc, styles, finder, prepared.node, old.first)?;
+    let specs = records
+        .atomic_ranges
+        .iter()
+        .find(|range| range.paragraph == index)
+        .map(|range| {
+            let start = range.start as usize;
+            records.atomics[start..start + range.len as usize].to_vec()
+        })
+        .unwrap_or_default();
+    let nodes = collect_run(doc, styles, finder, prepared.node, old.first, &specs)?;
     if old.lines == 0 {
         return Err("lines");
     }
+    let is_all = paragraph_is_all(records, old.block)?;
+    let mut positions = Vec::new();
     let entry = styles.get(prepared.style);
     let text_style = finder.text_style(&entry.style);
+    let edges = (
+        if is_all { prepared.used.edge_left } else { 0.0 },
+        prepared.used.edge_top,
+        prepared.width + prepared.used.edges_x,
+    );
+    let layout = (!specs.is_empty()).then(|| AtomicLayout {
+        specs: &specs,
+        origin: if is_all {
+            (prepared.used.edge_left, prepared.used.edge_top)
+        } else {
+            (0.0, 0.0)
+        },
+        border_inline: if is_all {
+            prepared.width + prepared.used.edges_x
+        } else {
+            prepared.width
+        },
+        positions: &mut positions,
+        block_basis: if is_all {
+            prepared.used.height
+        } else {
+            prepared.used.pct_height
+        },
+    });
     let lines = finder.find(
         doc,
         &entry.style,
@@ -421,14 +763,36 @@ fn relayout(
         &nodes,
         prepared.width,
         None,
-        None,
+        layout,
         &[],
-        (0.0, 0.0, 0.0),
+        edges,
         &mut Vec::new(),
         None,
         &[],
         "",
     );
+    if !specs.is_empty() {
+        let (left, top) = if is_all {
+            (0.0, 0.0)
+        } else {
+            (prepared.used.edge_left, old.y)
+        };
+        for position in &positions {
+            let mut next = old.block.checked_add(1).ok_or("records")?;
+            let end = records.blocks.get(old.block).map_or(0, |block| block.end);
+            while next < end {
+                let block = records.blocks.get(next).ok_or("records")?;
+                let after = block.end.max(next + 1);
+                if block.parent == old.block
+                    && block.flags & RECORD_ATOMIC != 0
+                    && block.node == position.node
+                {
+                    atomics_out.push((next, left + position.x, top + position.y));
+                }
+                next = after;
+            }
+        }
+    }
     let first_baseline = lines.first.0 + lines.first.1;
     let same = lines.height.to_bits() == old.height.to_bits()
         && lines.count == old.lines
@@ -468,6 +832,7 @@ fn collect_run(
     finder: &mut LineFinder<'_>,
     block: NodeId,
     first: NodeId,
+    specs: &[AtomicSpec],
 ) -> Result<Vec<NodeId>, &'static str> {
     if first == block {
         return Err("generated");
@@ -485,8 +850,10 @@ fn collect_run(
             let role = style.map_or(Role::None, |id| styles.get(id).role);
             match role {
                 Role::Inline => {
-                    let id = style.ok_or("style")?;
-                    validate_inline(doc, styles, finder, node, el, id)?;
+                    if !specs.iter().any(|spec| spec.node == node) {
+                        let id = style.ok_or("style")?;
+                        validate_inline(doc, styles, finder, node, el, id, specs)?;
+                    }
                     nodes.push(node);
                 }
                 Role::None => nodes.push(node),
@@ -513,14 +880,12 @@ fn validate_inline(
     node: NodeId,
     el: &wave_dom::element::ElementData,
     style: u32,
+    specs: &[AtomicSpec],
 ) -> Result<(), &'static str> {
-    if styles.get(style).style.display != DisplayMode::Inline {
+    if styles.get(style).style.display != DisplayMode::Inline || is_special(el) {
         return Err("atomics");
     }
-    if is_special(el) {
-        return Err("atomics");
-    }
-    if flat::needs_flat(el) {
+    if needs_flat(doc, node, el) {
         return Err("flat");
     }
     check_style(doc, styles, node, style)?;
@@ -538,8 +903,12 @@ fn validate_inline(
             let role = child_style.map_or(Role::None, |id| styles.get(id).role);
             match role {
                 Role::Inline => {
+                    if specs.iter().any(|spec| spec.node == child) {
+                        next = doc.links(child).and_then(|links| links.next_sibling);
+                        continue;
+                    }
                     let id = child_style.ok_or("style")?;
-                    validate_inline(doc, styles, finder, child, child_el, id)?;
+                    validate_inline(doc, styles, finder, child, child_el, id, specs)?;
                 }
                 Role::None => {}
                 Role::OutOfFlow => return Err("positioned"),
