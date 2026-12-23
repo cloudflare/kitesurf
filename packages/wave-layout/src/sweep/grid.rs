@@ -503,7 +503,12 @@ impl Grid {
                         matches!(t.min, Sizing::Fixed(_)) && matches!(t.max, Sizing::Fixed(_))
                     })
             };
-            let needs = !preferred && !fixed_tracks;
+            let (ja, _, _, _) = align_of(c, s);
+            let margin_opts = logical_margins(c.margin, None, mode, dir);
+            let ic = auto_count(margin_opts.inline_start, margin_opts.inline_end);
+            let stretch_fills = ja == AlignValue::Stretch && c.width.is_auto() && ic == 0;
+            let uses_fit = c.width.is_auto() && !stretch_fills;
+            let needs = !preferred && (!fixed_tracks || uses_fit);
             let base = self.bases[n];
             let (min_content, max_content) = if needs {
                 q.intrinsic(n, base)
@@ -911,38 +916,41 @@ impl Grid {
         let mut last_baselines: Vec<Vec<(WritingMode, f32)>> = vec![Vec::new(); rows.len()];
         let mut inline_baselines: Vec<Vec<(WritingMode, f32)>> = vec![Vec::new(); cols.len()];
         let mut last_inline_baselines: Vec<Vec<(WritingMode, f32)>> = vec![Vec::new(); cols.len()];
+        let merge = |table: &mut Vec<Vec<(WritingMode, f32)>>, line: usize, value: f32| {
+            let Some(groups) = table.get_mut(line) else {
+                return;
+            };
+            if let Some((_, existing)) = groups.iter_mut().find(|(m, _)| *m == mode) {
+                *existing = existing.max(value);
+            } else {
+                groups.push((mode, value));
+            }
+        };
         for l in &self.laid {
             if l.align_b == AlignValue::Baseline {
-                if let Some(g) = baselines.get_mut(l.row) {
-                    let v = l.bm[0] + l.baseline;
-                    g.push((mode, v));
-                }
+                merge(&mut baselines, l.row, l.bm[0] + l.baseline);
             }
             if l.align_b == AlignValue::LastBaseline {
-                if let Some(g) = last_baselines.get_mut(l.last_row) {
-                    let v = l.block - l.last_baseline + l.bm[1];
-                    g.push((mode, v));
-                }
+                merge(
+                    &mut last_baselines,
+                    l.last_row,
+                    l.block - l.last_baseline + l.bm[1],
+                );
             }
             if matches!(l.align_i, AlignValue::Baseline | AlignValue::LastBaseline) {
-                let table = if l.inline_end_group {
+                let end = l.inline_end_group;
+                let table = if end {
                     &mut last_inline_baselines
                 } else {
                     &mut inline_baselines
                 };
-                let col = if l.inline_end_group {
-                    l.last_col
+                let col = if end { l.last_col } else { l.col };
+                let value = if end {
+                    l.inline - l.inline_baseline + l.im[1]
                 } else {
-                    l.col
+                    l.im[0] + l.inline_baseline
                 };
-                if let Some(g) = table.get_mut(col) {
-                    let v = if l.inline_end_group {
-                        l.inline - l.inline_baseline + l.im[1]
-                    } else {
-                        l.im[0] + l.inline_baseline
-                    };
-                    g.push((mode, v));
-                }
+                merge(table, col, value);
             }
         }
         for l in &mut self.laid {
