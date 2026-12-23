@@ -34,6 +34,11 @@ const RUN = `(function () {
   try { new Intl.DateTimeFormat("en", { timeZone: "No/Where" }); } catch (e) { out.push(e.name, e instanceof RangeError); }
   try { Number.prototype.toLocaleString.call("x"); } catch (e) { out.push(e.name); }
   out.push(Object.keys(globalThis).indexOf("Intl"), Object.prototype.toString.call(Intl));
+  var intlDesc = Object.getOwnPropertyDescriptor(globalThis, "Intl");
+  out.push(
+    Object.prototype.hasOwnProperty.call(globalThis, "Intl"),
+    !!intlDesc && intlDesc.writable === true && intlDesc.enumerable === false && intlDesc.configurable === true,
+  );
   return out;
 })()`;
 
@@ -63,6 +68,8 @@ const EXPECTED = [
   "TypeError",
   -1,
   "[object Intl]",
+  true,
+  true,
 ];
 
 test("Intl and locale methods answer as V8 does", async ({ page }) => {
@@ -74,4 +81,21 @@ test("Intl and locale methods answer as V8 does", async ({ page }) => {
     return JSON.parse(String(Reflect.get(globalThis, "windIntl"))) as unknown[];
   }, RUN);
   expect(result).toEqual(EXPECTED);
+}, 60_000);
+
+test("Wind realm setup survives page overriding Object helpers before first evaluate", async ({
+  page,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><script>
+      Object.create = null;
+      Object.defineProperty = null;
+      Object.getOwnPropertyDescriptor = null;
+      Object.getOwnPropertyNames = null;
+      Object.getPrototypeOf = null;
+      Object.prototype.hasOwnProperty = null;
+    </script><body></body>`,
+  );
+  expect(await page.evaluate("1+2")).toBe(3);
 }, 60_000);
