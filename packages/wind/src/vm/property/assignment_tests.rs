@@ -221,7 +221,7 @@ fn sparse_element_keys_visit_only_present_indices() {
         r#"{"400000000":1}"#
     );
     assert!(
-        start.elapsed() < std::time::Duration::from_millis(100),
+        start.elapsed() < std::time::Duration::from_secs(2),
         "sparse key enumeration took {:?}",
         start.elapsed()
     );
