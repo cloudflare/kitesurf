@@ -14,7 +14,7 @@ use crate::fc::flex::helpers::is_oof;
 use crate::fc::LayoutCtx;
 use crate::geometry::{Direction, WritingMode};
 use crate::style_extract::{BoxStyle, ClearSide};
-use crate::sweep::flow::{resolve, Strut, Used, FRAME_HAS_BLOCKS};
+use crate::sweep::flow::{resolve_in, Strut, Used, FRAME_HAS_BLOCKS};
 use crate::sweep::intrinsic;
 use crate::sweep::island::{Island, Reason};
 use crate::sweep::record::{ParagraphRecord, NO_BASELINE, RECORD_ANONYMOUS, RECORD_ISLAND};
@@ -61,9 +61,11 @@ impl Sweep<'_, '_> {
     fn flow_space(&self, index: usize, id: BoxId) -> Option<ConstraintSpace> {
         let parent = &self.state.frames[index];
         let width = parent.used.width;
-        let height = parent.used.height;
+        let height = parent.used.pct_height;
         let style = self.islands.layout.boxes.style(id)?;
-        let used = resolve(style, width, height);
+        let parent_style = &self.styles.get(parent.style).style;
+        let align = parent_style.rare.as_ref().and_then(|rare| rare.block_align);
+        let used = resolve_in(style, width, height, parent_style.direction, align);
         let top = parent
             .open
             .with(parent.pending)
@@ -72,7 +74,7 @@ impl Sweep<'_, '_> {
             width,
             height.unwrap_or(self.doc.viewport().height),
             WritingMode::HorizontalTb,
-            Direction::Ltr,
+            parent_style.direction,
             self.doc.is_quirks_mode(),
         );
         space.is_new_bfc = false;
@@ -132,7 +134,15 @@ impl Sweep<'_, '_> {
             return None;
         }
         let style = layout.boxes.style(id)?;
-        let used = resolve(style, parent.used.width, parent.used.height);
+        let parent_style = &self.styles.get(parent.style).style;
+        let align = parent_style.rare.as_ref().and_then(|rare| rare.block_align);
+        let used = resolve_in(
+            style,
+            parent.used.width,
+            parent.used.pct_height,
+            parent_style.direction,
+            align,
+        );
         let mut old = self.live_flow(index, id, Reason::Generated)?;
         old.rect.x = parent.used.edge_left + used.margin_left + used.shift.0;
         let record = self.push_island_at(parent.record, parent.node, &old);
@@ -165,7 +175,15 @@ impl Sweep<'_, '_> {
         let mut old = self.live_flow(index, id, Reason::Block(key))?;
         let parent = &self.state.frames[index];
         let style = self.islands.layout.boxes.style(id)?;
-        let used = resolve(style, parent.used.width, parent.used.height);
+        let parent_style = &self.styles.get(parent.style).style;
+        let align = parent_style.rare.as_ref().and_then(|rare| rare.block_align);
+        let used = resolve_in(
+            style,
+            parent.used.width,
+            parent.used.pct_height,
+            parent_style.direction,
+            align,
+        );
         old.rect.x = parent.used.edge_left + used.margin_left + used.shift.0;
         Some(old)
     }

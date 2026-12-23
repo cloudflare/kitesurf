@@ -833,7 +833,7 @@ impl Sweep<'_, '_> {
         let clear = entry.style.clear;
         let parent = &self.state.frames[index];
         let parent_width = parent.used.width;
-        let shift = resolve(&entry.style, parent_width, parent.used.height)
+        let shift = resolve(&entry.style, parent_width, parent.used.pct_height)
             .shift
             .1;
         let edges = resolve_edges(

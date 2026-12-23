@@ -29,7 +29,7 @@ use crate::fragment::{FragmentTree, LayoutCache};
 use crate::geometry::{Direction, PhysicalRect, WritingMode};
 use crate::style_extract::{BoxStyle, DisplayMode};
 use crate::sweep::flex::{ItemSize, Scratch};
-use crate::sweep::flow::{resolve, Used, FRAME_PLACED};
+use crate::sweep::flow::{resolve, resolve_in, Used, FRAME_PLACED};
 use crate::sweep::island::{Island, Reason};
 use crate::sweep::record::{BlockRecord, ParagraphRecord, RECORD_DEAD};
 use crate::sweep::styles::{inline_key, is_special, nested_key};
@@ -600,7 +600,18 @@ impl<'a> Sweep<'a, '_> {
         let layout = self.islands.layout;
         let id = layout.box_id(node)?;
         let parent = &self.state.frames[index];
-        let used = resolve(own, parent.used.width, parent.used.height);
+        let (parent_width, parent_height) = (parent.used.width, parent.used.pct_height);
+        let (edge_left, parent_record, parent_style) =
+            (parent.used.edge_left, parent.record, parent.style);
+        let parent_style = &self.styles.get(parent_style).style;
+        let align = parent_style.rare.as_ref().and_then(|rare| rare.block_align);
+        let used = resolve_in(
+            own,
+            parent_width,
+            parent_height,
+            parent_style.direction,
+            align,
+        );
         let mut space = ConstraintSpace::for_viewport(
             self.doc.viewport().width,
             self.doc.viewport().height,
@@ -608,16 +619,16 @@ impl<'a> Sweep<'a, '_> {
             own.direction,
             self.doc.is_quirks_mode(),
         );
-        space.pct_inline = Some(parent.used.width);
-        space.pct_block = parent.used.height;
+        space.pct_inline = Some(parent_width);
+        space.pct_block = parent_height;
         space.fixed_block = None;
         if matches!(own.display, DisplayMode::Table | DisplayMode::InlineTable) {
-            space.available.inline = parent.used.width;
-            space.available.block = parent.used.height.unwrap_or(0.0);
-            space.fixed_inline = Some(parent.used.width);
+            space.available.inline = parent_width;
+            space.available.block = parent_height.unwrap_or(0.0);
+            space.fixed_inline = Some(parent_width);
         }
-        let x = parent.used.edge_left + used.margin_left + used.shift.0;
-        let result = self.container(id, parent.record, used, &space);
+        let x = edge_left + used.margin_left + used.shift.0;
+        let result = self.container(id, parent_record, used, &space);
         if self.work.depth == 0 {
             self.records.stats.finish();
             self.work.memo.clear();

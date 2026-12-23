@@ -6,17 +6,20 @@
 //! because the results have to be equal to the last bit. The direction is that of the containing
 //! block: it decides which margin is the inline start one and which edge the box starts at.
 
-use wave_dom::NodeId;
+use wave_dom::{Document, NodeId};
 
 use crate::context::MarginStrut;
 use crate::geometry::Direction;
-use crate::style_extract::{BoxSizing, BoxStyle, LengthPctAuto, PositionKind};
+use crate::style_extract::{AlignValue, BoxSizing, BoxStyle, LengthPctAuto, PositionKind};
 
-/// Adjoining margins. In standards mode no margin is quirky, so two numbers are enough.
+/// Adjoining margins. A default margin of a quirks container goes into `quirky` and counts
+/// only while the strut does not ignore it.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Strut {
     positive: f32,
     negative: f32,
+    quirky: f32,
+    pub(super) ignores_quirky: bool,
 }
 
 impl Strut {
@@ -34,15 +37,37 @@ impl Strut {
         }
     }
 
+    pub(super) fn append_start(&mut self, doc: &Document, node: Option<NodeId>, margin: f32) {
+        if self.ignores_quirky && node.is_some_and(|node| doc.has_default_margin(node, false)) {
+            self.quirky = self.quirky.max(margin);
+        } else {
+            self.append(margin);
+        }
+    }
+
+    pub(super) fn append_end(&mut self, doc: &Document, node: Option<NodeId>, margin: f32) {
+        if self.ignores_quirky && node.is_some_and(|node| doc.has_default_margin(node, true)) {
+            self.quirky = self.quirky.max(margin);
+        } else {
+            self.append(margin);
+        }
+    }
+
     pub(super) fn with(self, other: Self) -> Self {
         Self {
             positive: self.positive.max(other.positive),
             negative: self.negative.min(other.negative),
+            quirky: self.quirky.max(other.quirky),
+            ignores_quirky: self.ignores_quirky || other.ignores_quirky,
         }
     }
 
     pub(super) fn sum(self) -> f32 {
-        self.positive + self.negative
+        self.positive.max(if self.ignores_quirky {
+            0.0
+        } else {
+            self.quirky
+        }) + self.negative
     }
 }
 
@@ -51,7 +76,8 @@ impl From<Strut> for MarginStrut {
         Self {
             positive: strut.positive,
             negative: strut.negative,
-            ..Self::default()
+            quirky: strut.quirky,
+            ignores_quirky: strut.ignores_quirky,
         }
     }
 }
@@ -61,6 +87,8 @@ impl From<MarginStrut> for Strut {
         Self {
             positive: strut.positive,
             negative: strut.negative,
+            quirky: strut.quirky,
+            ignores_quirky: strut.ignores_quirky,
         }
     }
 }
@@ -85,6 +113,10 @@ pub(super) struct Used {
     pub(super) min_height: f32,
     pub(super) max_height: f32,
     pub(super) height: Option<f32>,
+    /// What percentage heights in this box's children refer to.
+    pub(super) pct_height: Option<f32>,
+    /// The available block size that quirks mode fills an auto-height html or body box to.
+    pub(super) fill: Option<f32>,
     /// What relative positioning adds.
     pub(super) shift: (f32, f32),
 }
@@ -107,7 +139,26 @@ fn used_start_margin(start: Option<f32>, end: Option<f32>, free: f32) -> f32 {
 }
 
 pub(super) fn resolve(style: &BoxStyle, basis: f32, height_basis: Option<f32>) -> Used {
-    resolve_in(style, basis, height_basis, Direction::Ltr)
+    resolve_in(style, basis, height_basis, Direction::Ltr, None)
+}
+
+/// How `block_align` moves a child, as `justify_offset` in `fc/block.rs` does.
+fn justify_offset(align: AlignValue, free: f32, dir: Direction) -> f32 {
+    if free < 0.0 {
+        return 0.0;
+    }
+    let to_end = match align {
+        AlignValue::Center => return free * 0.5,
+        AlignValue::End | AlignValue::FlexEnd | AlignValue::SelfEnd => true,
+        AlignValue::Left => dir == Direction::Rtl,
+        AlignValue::Right => dir == Direction::Ltr,
+        _ => false,
+    };
+    if to_end {
+        free
+    } else {
+        0.0
+    }
 }
 
 pub(super) fn resolve_in(
@@ -115,6 +166,7 @@ pub(super) fn resolve_in(
     basis: f32,
     height_basis: Option<f32>,
     dir: Direction,
+    align: Option<AlignValue>,
 ) -> Used {
     let padding = style
         .padding
@@ -146,6 +198,13 @@ pub(super) fn resolve_in(
             (width, used_start_margin(start, end, free.max(0.0)))
         }
     };
+    let start_margin = match align {
+        Some(align) if start.is_some() && end.is_some() => {
+            let free = basis - (width + edges_x) - start_or_zero - end_or_zero;
+            start_margin + justify_offset(align, free, dir)
+        }
+        _ => start_margin,
+    };
     let margin_left = match dir {
         Direction::Ltr => start_margin,
         Direction::Rtl => basis - start_margin - (width + edges_x),
@@ -154,7 +213,8 @@ pub(super) fn resolve_in(
     let max_height =
         bound(style.max_height, height_basis, edges_y, sizing).unwrap_or(f32::INFINITY);
     let max_height = max_height.max(min_height);
-    let height = bound(style.height, height_basis, edges_y, sizing);
+    let height = bound(style.height, height_basis, edges_y, sizing)
+        .map(|height| height.max(min_height).min(max_height));
     Used {
         width,
         edge_top: border[0] + padding[0],
@@ -169,7 +229,9 @@ pub(super) fn resolve_in(
         margin_bottom: margin[2].unwrap_or(0.0),
         min_height,
         max_height,
-        height: height.map(|height| height.max(min_height).min(max_height)),
+        height,
+        pct_height: height,
+        fill: None,
         shift: relative_shift(style, basis, height_basis),
     }
 }
@@ -265,7 +327,7 @@ pub(super) struct Ending {
 }
 
 impl Frame {
-    pub(super) fn ending(&self) -> Ending {
+    pub(super) fn ending(&self, doc: &Document) -> Ending {
         let used = &self.used;
         let has_edges = used.has_top_edge || used.has_bottom_edge;
         let least = used.height.unwrap_or(0.0).max(used.min_height);
@@ -279,7 +341,8 @@ impl Frame {
             && used.min_height <= self.cursor.max(0.0) + 1e-4;
         let (content, margin_bottom, through) = if is_through {
             let before_end = self.collapsed_top.with(self.pending);
-            let all = before_end.with(Strut::of(used.margin_bottom));
+            let mut all = before_end;
+            all.append_end(doc, Some(self.node), used.margin_bottom);
             (0.0, all.sum(), Some((all, before_end)))
         } else if collapses_end {
             let end = Strut::of(used.margin_bottom).with(self.pending);
@@ -288,7 +351,16 @@ impl Frame {
             let content = (self.cursor + self.pending.sum()).max(0.0);
             (content, used.margin_bottom, None)
         };
+        let top_margin = if through.is_some() {
+            margin_bottom
+        } else {
+            self.collapsed_top.sum()
+        };
+        let fill = used
+            .fill
+            .map(|basis| (basis - top_margin - margin_bottom - used.edges_y).max(0.0));
         let content = used.height.unwrap_or(content);
+        let content = content.max(fill.unwrap_or(0.0));
         let content = content.max(used.min_height).min(used.max_height).max(0.0);
         Ending {
             height: self.old_height.unwrap_or(content + used.edges_y),

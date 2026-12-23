@@ -33,7 +33,8 @@ pub(super) const R_BREAK: u8 = 5;
 pub(super) const R_OVERFLOW: u8 = 6;
 pub(super) const R_TAB: u8 = 7;
 pub(super) const R_KEPT: u8 = 8;
-pub(super) const REASON_COUNT: usize = 9;
+pub(super) const R_QUIRKS: u8 = 9;
+pub(super) const REASON_COUNT: usize = 10;
 pub(super) const REASON_NAMES: [&str; REASON_COUNT] = [
     "blockStyle",
     "inlineStyle",
@@ -44,6 +45,7 @@ pub(super) const REASON_NAMES: [&str; REASON_COUNT] = [
     "overflowWrap",
     "tab",
     "keptSpace",
+    "quirks",
 ];
 
 /// One counter per check in `style_reason`, in its order.
@@ -1776,6 +1778,10 @@ pub(super) fn find(
         pieces,
         buffer,
     } = para;
+    if doc.quirks_mode() != style::context::QuirksMode::NoQuirks {
+        quick.fail(doc, nodes, R_QUIRKS);
+        return None;
+    }
     let block_qs = match ensure_style(
         quick,
         boxes,

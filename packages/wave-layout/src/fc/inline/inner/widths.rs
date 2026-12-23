@@ -237,7 +237,8 @@ fn full_widths(
             .map(|&node| DomVisit::Enter(node, text_style, 0.0, 0.0, BaselineShift::default())),
     );
     let mode = WritingMode::HorizontalTb;
-    collect_direct_dom(&mut ctx, doc, 0.0, None, mode, false, is_atomic, &mut s);
+    let quirks = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
+    collect_direct_dom(&mut ctx, doc, 0.0, None, mode, quirks, is_atomic, &mut s);
     shape_items(
         &mut ctx,
         &mut s,

@@ -31,6 +31,7 @@ use crate::context::ConstraintSpace;
 use crate::fragment::{FragmentTree, LayoutCache};
 use crate::fc::LayoutCtx;
 use crate::geometry::IntrinsicSizes;
+use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
 
 /// Everything that a later sweep needs to go on. Its size follows the depth of the page.
 #[derive(Debug, Default)]
@@ -254,16 +255,32 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let entry = self.styles.get(style_id);
         let viewport = self.doc.viewport();
         let parent = self.state.frames.last();
+        let parent_style = parent.map(|parent| parent.style);
         let (basis, height_basis) = parent
             .map_or((viewport.width, Some(viewport.height)), |parent| {
-                (parent.used.width, parent.used.height)
+                (parent.used.width, parent.used.pct_height)
             });
         // The containing block decides the inline start edge; the root box is its own container.
-        let dir = parent.map_or(entry.style.direction, |parent| {
-            self.styles.get(parent.style).style.direction
+        let dir = parent_style.map_or(entry.style.direction, |style| {
+            self.styles.get(style).style.direction
         });
+        let align = parent_style
+            .and_then(|style| self.styles.get(style).style.rare.as_ref())
+            .and_then(|rare| rare.block_align);
         let parent_record = parent.map_or(NO_RECORD, |parent| parent.record);
-        let used = resolve_in(&entry.style, basis.max(0.0), height_basis, dir);
+        let mut used = resolve_in(&entry.style, basis.max(0.0), height_basis, dir, align);
+        let quirks = self.doc.is_quirks_mode();
+        let fill_basis = quirks
+            .then(|| self.quirks_fill(node, &entry.style))
+            .flatten()
+            .and(height_basis);
+        let fill = fill_basis
+            .map(|basis| (basis - used.margin_top - used.margin_bottom - used.edges_y).max(0.0));
+        used.fill = fill_basis;
+        used.pct_height = used
+            .height
+            .or(fill)
+            .or(if quirks { height_basis } else { None });
         let is_bfc = is_root || self.is_bfc(node, entry.flags);
         if is_bfc && !is_root && !self.state.frames.is_empty() {
             let parent_index = self.state.frames.len() - 1;
@@ -290,6 +307,22 @@ impl<'a, 'r> Sweep<'a, 'r> {
         self.start_generated(index);
     }
 
+    fn quirks_fill(&self, node: NodeId, style: &crate::style_extract::BoxStyle) -> Option<()> {
+        if !style.height.is_auto() {
+            return None;
+        }
+        let el = self.doc.element(node)?;
+        let is_html = &*el.local_name == "html";
+        let is_body = &*el.local_name == "body"
+            && style.float == FloatSide::None
+            && matches!(style.display, DisplayMode::Block | DisplayMode::FlowRoot)
+            && matches!(
+                style.position,
+                PositionKind::Static | PositionKind::Relative
+            );
+        (is_html || is_body).then_some(())
+    }
+
     fn build_frame(
         &mut self,
         node: NodeId,
@@ -312,21 +345,46 @@ impl<'a, 'r> Sweep<'a, 'r> {
         if entry.style.height.is_auto() {
             flags |= FRAME_AUTO_HEIGHT;
         }
+        let quirks = self.doc.is_quirks_mode() && !self.doc.is_terminal_mode();
+        let is_body = self
+            .doc
+            .element(node)
+            .is_some_and(|el| &*el.local_name == "body");
+        let container = quirks && (is_body || entry.style.display == DisplayMode::TableCell);
+        let top_strut = parent.map(|parent| {
+            let mut pending = parent.pending;
+            if quirks {
+                pending.append_start(self.doc, Some(node), used.margin_top);
+            } else {
+                pending.append(used.margin_top);
+            }
+            parent.open.with(pending)
+        });
+        let top_edge_quirky = container || top_strut.is_some_and(|strut| strut.ignores_quirky);
+        let walker_quirky = container || (!is_bfc && !used.has_top_edge && top_edge_quirky);
         let depth = self.state.frames.len() as u32;
         let (mut bfc_top, mut bfc_inline, mut open, mut context) =
             (0.0, 0.0, Strut::default(), depth);
         if let Some(parent) = parent.filter(|_| !is_bfc) {
-            let margins = parent
-                .open
-                .with(parent.pending)
-                .with(Strut::of(used.margin_top));
+            let margins = top_strut.unwrap_or_else(|| parent.open.with(parent.pending));
             let top = parent.cursor + margins.sum() - parent.open.sum();
             bfc_top = parent.bfc_top + top + used.top_parts.0 + used.top_parts.1;
             bfc_inline = parent.bfc_inline + used.margin_left + used.edge_left;
             context = parent.context;
             if flags & FRAME_TOP_OPEN != 0 {
                 open = margins;
+                open.ignores_quirky |= walker_quirky;
             }
+        }
+        open.ignores_quirky |= walker_quirky;
+        let mut pending = Strut::default();
+        pending.ignores_quirky = walker_quirky;
+        let mut collapsed_top = Strut::default();
+        collapsed_top.ignores_quirky = top_edge_quirky;
+        if quirks {
+            collapsed_top.append_start(self.doc, Some(node), used.margin_top);
+        } else {
+            collapsed_top.append(used.margin_top);
         }
         let left = parent.map_or(0.0, |parent| parent.used.edge_left);
         let hash = entry.hash ^ u64::from(used.width.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -357,8 +415,8 @@ impl<'a, 'r> Sweep<'a, 'r> {
             style: style_id,
             used,
             cursor: 0.0,
-            pending: Strut::default(),
-            collapsed_top: Strut::of(used.margin_top),
+            pending,
+            collapsed_top,
             open,
             bfc_top,
             bfc_inline,
@@ -741,7 +799,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
         }
         let State { frames, floats, .. } = &mut *self.state;
         let parent = &mut frames[index];
-        let combined = parent.pending.with(Strut::of(top.margin));
+        let mut pending = parent.pending;
+        pending.append_start(self.doc, top.node, top.margin);
+        let combined = pending;
         let closed = parent.open.with(combined);
         let mut edge = TopEdge {
             combined,
@@ -868,7 +928,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         {
             self.cut(index);
         }
-        let ending = self.state.frames[index].ending();
+        let ending = self.state.frames[index].ending(self.doc);
         if index > 0 && ending.through.is_none() {
             self.settle(index, None);
         }

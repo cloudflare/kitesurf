@@ -225,7 +225,8 @@ impl<'t> LineFinder<'t> {
             self.text.shaper.cache_hits(),
             self.text.shaper.cache_misses(),
         );
-        let quick = if exclusions.is_none() {
+        let quirks = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
+        let quick = if exclusions.is_none() && !quirks {
             quick::find(
                 &mut self.quick,
                 self.text,
@@ -273,7 +274,7 @@ impl<'t> LineFinder<'t> {
             inline,
             None,
             mode,
-            false,
+            quirks,
             &mut |_, _| false,
             &mut s,
         );
@@ -307,7 +308,7 @@ impl<'t> LineFinder<'t> {
                 strut_height: strut_line_height(style, &ctx.text.fonts),
                 first_line_style: None,
                 wrap: style.white_space.allows_wrap(),
-                quirks: false,
+                quirks,
                 para_base: &s.para_base,
                 annotation_space: 0.0,
                 track_ruby: false,
