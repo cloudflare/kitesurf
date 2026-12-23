@@ -32,66 +32,76 @@ test("cross-frame postMessage preserves structured clones and throws realm DataC
     parent.postMessage({ kind: "ready" }, "*");
   </script>`;
   const childUrl = policyDoc(OTHER_ORIGIN, childBody);
-  await page.goto(policyDoc(ORIGIN, `<iframe id="child" src="${childUrl}"></iframe>`), {
-    waitUntil: "load",
-    timeout: 20_000,
-  });
+  // Run Date/ArrayBuffer cloning in a page script so structuredClone receives native page builtins
+  // rather than bridged eval proxies.
+  const parentBody = `<iframe id="child" src="${childUrl}"></iframe><script>
+    globalThis.__runCrossFrame = async function () {
+      var iframe = document.getElementById("child");
+      var childWin = iframe && iframe.contentWindow;
+      if (!childWin) throw new Error("missing child contentWindow");
+
+      var received = {};
+      var done = new Promise(function (resolve) {
+        window.addEventListener("message", function (e) {
+          var payload = e.data;
+          if (!payload || !payload.kind) return;
+          if (payload.kind === "date") {
+            received.dateIsDate = payload.echoed instanceof Date;
+            received.dateTime = payload.time;
+            received.dateTrusted = e.isTrusted;
+          } else if (payload.kind === "buffer") {
+            received.bufferBytes = payload.bytes;
+          } else if (payload.kind === "undef") {
+            received.isUndef = payload.isUndef;
+          }
+          if (
+            received.dateIsDate !== undefined &&
+            received.bufferBytes !== undefined &&
+            received.isUndef !== undefined
+          ) {
+            resolve();
+          }
+        });
+      });
+
+      var date = new Date(1700000000000);
+      childWin.postMessage(date, "*");
+
+      var buf = new ArrayBuffer(4);
+      new Uint8Array(buf).set([10, 20, 30, 40]);
+      childWin.postMessage(buf, "*", [buf]);
+      var sourceDetached = buf.byteLength === 0;
+
+      childWin.postMessage(undefined, "*");
+
+      var fnError = null;
+      try {
+        childWin.postMessage(function () {}, "*");
+      } catch (err) {
+        fnError = {
+          name: err.name,
+          code: err.code,
+          isDomException: err instanceof DOMException,
+        };
+      }
+
+      await done;
+      return JSON.stringify({
+        received: received,
+        sourceDetached: sourceDetached,
+        fnError: fnError,
+      });
+    };
+  </script>`;
+  await page.goto(policyDoc(ORIGIN, parentBody), { waitUntil: "load", timeout: 20_000 });
 
   const result = await page.evaluate(async () => {
-    const iframe = document.getElementById("child") as HTMLIFrameElement;
-    const childWin = iframe.contentWindow;
-    if (!childWin) throw new Error("missing child contentWindow");
-
-    const received: Record<string, unknown> = {};
-    const done = new Promise<void>((resolve) => {
-      window.addEventListener("message", (e: MessageEvent) => {
-        const payload = e.data as {
-          kind?: string;
-          echoed?: unknown;
-          time?: number;
-          bytes?: number[];
-          isUndef?: boolean;
-        } | null;
-        if (!payload || !payload.kind) return;
-        if (payload.kind === "date") {
-          received.dateIsDate = payload.echoed instanceof Date;
-          received.dateTime = payload.time;
-          received.dateTrusted = e.isTrusted;
-        } else if (payload.kind === "buffer") {
-          received.bufferBytes = payload.bytes;
-        } else if (payload.kind === "undef") {
-          received.isUndef = payload.isUndef;
-        }
-        if (
-          received.dateIsDate !== undefined &&
-          received.bufferBytes !== undefined &&
-          received.isUndef !== undefined
-        ) {
-          resolve();
-        }
-      });
-    });
-
-    const date = new Date(1700000000000);
-    childWin.postMessage(date, "*");
-
-    const buf = new ArrayBuffer(4);
-    new Uint8Array(buf).set([10, 20, 30, 40]);
-    childWin.postMessage(buf, "*", [buf]);
-    const sourceDetached = buf.byteLength === 0;
-
-    childWin.postMessage(undefined, "*");
-
-    let fnError: { name: string; code: number; isDomException: boolean } | null = null;
-    try {
-      childWin.postMessage(() => {}, "*");
-    } catch (err) {
-      const e = err as DOMException;
-      fnError = { name: e.name, code: e.code, isDomException: e instanceof DOMException };
-    }
-
-    await done;
-    return { received, sourceDetached, fnError };
+    const run = Reflect.get(globalThis, "__runCrossFrame") as () => Promise<string>;
+    return JSON.parse(await run()) as {
+      received: Record<string, unknown>;
+      sourceDetached: boolean;
+      fnError: { name: string; code: number; isDomException: boolean } | null;
+    };
   });
 
   expect(result.sourceDetached).toBe(true);

@@ -400,10 +400,12 @@ describe("DedicatedWorkers", () => {
   });
 
   it("relays BroadcastChannel across isolates for matching tuple origins only", async () => {
-    const { create, ctx, owner, broadcasts } = setup();
+    const { workers, create, ctx, owner, broadcasts } = setup();
     create(1);
+    // Worker 2 waits in the single-slot budget queue until worker 1 terminates.
     create(2, owner, "data:text/javascript,postMessage(1)");
     await settle();
+    expect(spawned).toHaveLength(1);
 
     relayBroadcastChannel(ctx, {
       browserContextId: owner.target.browserContextId,
@@ -417,8 +419,6 @@ describe("DedicatedWorkers", () => {
       origin: PAGE_ORIGIN,
       data: "from-page",
     });
-    // Opaque data: worker does not receive tuple-origin broadcasts.
-    expect(spawned[1]!.deliverBroadcastMessage).not.toHaveBeenCalled();
     expect(broadcasts).toHaveLength(0);
 
     // Worker-originated broadcast reaches page owner and other same-origin workers, not sender.
@@ -428,6 +428,21 @@ describe("DedicatedWorkers", () => {
     });
     expect(broadcasts).toEqual([{ name: "ch", origin: PAGE_ORIGIN, data: "from-worker" }]);
     expect(spawned[0]!.deliverBroadcastMessage).toHaveBeenCalledTimes(1);
+
+    // Free the worker slot so the queued opaque data: worker starts.
+    workers.handle(ctx, owner, "kitesurf.workerTerminate", { workerId: 1 });
+    await settle();
+    expect(spawned).toHaveLength(2);
+
+    // Opaque data: worker does not receive queued or live tuple-origin broadcasts.
+    relayBroadcastChannel(ctx, {
+      browserContextId: owner.target.browserContextId,
+      name: "ch",
+      origin: PAGE_ORIGIN,
+      data: "from-page-again",
+      excludeStub: owner.stub,
+    });
+    expect(spawned[1]!.deliverBroadcastMessage).not.toHaveBeenCalled();
 
     // Opaque data: worker broadcasts never leak to the page.
     spawned[1]!.opts.onUpstream({
