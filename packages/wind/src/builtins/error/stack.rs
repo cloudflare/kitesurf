@@ -8,15 +8,18 @@ use core::fmt::Write as _;
 
 use smallvec::SmallVec;
 
+use crate::atom::Atom;
 use crate::builtins::object::{define_accessor, own_entry};
 use crate::builtins::{R, arg, err, sval, to_text};
 use crate::error::ErrorKind;
 use crate::heap::{
-    FLAG_ERROR, FLAG_EXOTIC, FLAG_TRACE, ObjectKind, StackFrame, StackTraceData, payload_index,
+    FLAG_ERROR, FLAG_EXOTIC, FLAG_TRACE, ObjHeader, ObjectKind, SlabClass, StackFrame,
+    StackTraceData, payload_index,
 };
 use crate::host::{HostHooks, PropDesc};
 use crate::realm::Intrinsics;
-use crate::value::{ChunkId, ObjectId, StringId, Value};
+use crate::shape::{DictObject, PropertyFlags};
+use crate::value::{ChunkId, ObjectId, ShapeId, StringId, Value};
 use crate::vm::{CallFrame, FRAME_IS_CONSTRUCT, Vm, get_property};
 
 mod call_sites;
@@ -24,6 +27,7 @@ mod call_sites;
 mod header_tests;
 mod position;
 
+pub(crate) use position::source_offset_at;
 pub(crate) use position::SourceTables;
 
 type Frames = SmallVec<[StackFrame; 4]>;
@@ -40,7 +44,7 @@ fn stack_limit(vm: &mut Vm) -> StackLimit {
     let Some(id) = vm.intrinsics.error_ctor else {
         return StackLimit::Disabled;
     };
-    let atom = vm.atoms.intern("stackTraceLimit");
+    let atom = Atom::STACK_TRACE_LIMIT;
     let Some(entry) = own_entry(vm, id, atom) else {
         return StackLimit::Disabled;
     };
@@ -62,17 +66,18 @@ fn page_frames(vm: &Vm) -> impl Iterator<Item = &CallFrame> {
     innermost.filter(|frame| !vm.chunks.is_builtin(frame.chunk))
 }
 
-fn kept_frames<'a>(vm: &Vm, frames: impl Iterator<Item = &'a CallFrame>, limit: usize) -> Frames {
+fn kept_frames<'a>(frames: impl Iterator<Item = &'a CallFrame>, limit: usize) -> Frames {
     let kept = frames.take(limit).map(|frame| StackFrame {
         chunk: frame.chunk,
-        offset: position::source_offset(vm, frame),
+        offset: frame.pc,
         construct: frame.has_flag(FRAME_IS_CONSTRUCT),
+        resolved: false,
     });
     kept.collect()
 }
 
 fn limited_frames(vm: &Vm, limit: usize) -> Frames {
-    kept_frames(vm, page_frames(vm), limit)
+    kept_frames(page_frames(vm), limit)
 }
 
 fn constructor_frames(vm: &Vm, constructor_opt: Value, limit: usize) -> Frames {
@@ -86,7 +91,7 @@ fn constructor_frames(vm: &Vm, constructor_opt: Value, limit: usize) -> Frames {
         return SmallVec::new();
     };
     let outside = page_frames(vm).skip_while(|frame| frame.chunk != chunk);
-    kept_frames(vm, outside.skip(1), limit)
+    kept_frames(outside.skip(1), limit)
 }
 
 fn closure_chunk(vm: &Vm, id: ObjectId) -> Option<ChunkId> {
@@ -152,7 +157,7 @@ fn install_error_accessor(vm: &mut Vm, id: ObjectId) {
     let Some((get, set)) = stack_accessors(vm) else {
         return;
     };
-    let atom = vm.atoms.intern("stack");
+    let atom = Atom::STACK;
     let _ = define_accessor(vm, id, atom, get, set, false, true);
 }
 
@@ -181,6 +186,54 @@ pub(crate) fn capture(vm: &mut Vm, id: ObjectId) {
     if !vm.proposals {
         install_error_accessor(vm, id);
     }
+}
+
+/// Builds a non-proposals error with its stack accessor, optional message and captured frames
+/// in one step. Returns `None` in proposals mode or before handlers are installed.
+pub(crate) fn alloc_error(
+    vm: &mut Vm,
+    proto: ObjectId,
+    message: Option<StringId>,
+) -> Option<ObjectId> {
+    if vm.proposals {
+        return None;
+    }
+    let (get, set) = stack_accessors(vm)?;
+    if let Some(text) = message {
+        vm.root_temp(Value::from_string(text));
+    }
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.proto = Some(proto);
+    let id = vm.rooted_alloc_object(SlabClass::Class0, header);
+    vm.root_temp(Value::from_object(id));
+    let mut dict = DictObject::with_capacity(1 + usize::from(message.is_some()));
+    let acc = PropertyFlags::CONFIGURABLE.union(PropertyFlags::ACCESSOR);
+    dict.insert(Atom::STACK, acc, get, set);
+    if let Some(text) = message {
+        let hidden = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
+        dict.insert(
+            Atom::MESSAGE,
+            hidden,
+            Value::from_string(text),
+            Value::UNDEFINED,
+        );
+    }
+    let mut header = vm.heap.header(id);
+    header.shape = ShapeId::DICT;
+    header.aux = vm.heap.dicts.alloc_raw(dict);
+    header.flags |= FLAG_ERROR;
+    if let StackLimit::Frames(limit) = stack_limit(vm) {
+        let frames = limited_frames(vm, limit);
+        let text = Some(message.unwrap_or(StringId::EMPTY));
+        let slot = vm
+            .heap
+            .stack_traces
+            .alloc_raw(StackTraceData::Frames(frames, text));
+        header.payload = u64::from(slot);
+        header.flags |= FLAG_EXOTIC;
+    }
+    vm.heap.set_header(id, &header);
+    Some(id)
 }
 
 fn store_override(vm: &mut Vm, id: ObjectId, value: Value) {
@@ -490,16 +543,21 @@ fn frame_info(vm: &Vm, tables: &mut SourceTables, frame: &StackFrame) -> Option<
     let chunk = vm.chunks.get(frame.chunk)?;
     let name = vm.atoms.resolve(chunk.name()).unwrap_or("");
     let named = !matches!(name, "" | "script" | "module");
+    let offset = if frame.resolved {
+        frame.offset
+    } else {
+        position::source_offset_at(&vm.chunks, frame.chunk, frame.offset)
+    };
     let table = chunk.text.as_ref().map(|(source, _)| tables.of(source));
     let own_url = table.and_then(|table| table.own_url.clone());
-    let (line, column) = table.map_or((1, 1), |table| table.locate(frame.offset));
+    let (line, column) = table.map_or((1, 1), |table| table.locate(offset));
     Some(FrameInfo {
         name: named.then(|| name.to_owned()),
         url: own_url.or_else(|| chunk.source_url.clone()),
         line,
         column,
         construct: frame.construct,
-        offset: frame.offset,
+        offset,
     })
 }
 

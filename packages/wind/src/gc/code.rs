@@ -7,10 +7,11 @@
 
 use super::mark::Work;
 use super::weak;
+use crate::builtins::error::stack::source_offset_at;
 use crate::compiler::bytecode::ChunkArena;
 use crate::compiler::lazy_store::LazyStore;
 use crate::heap::bits::BitSet;
-use crate::heap::{Edges, Heap};
+use crate::heap::{Edges, Heap, StackTraceData};
 use crate::value::ChunkId;
 use crate::vm::CallFrame;
 
@@ -47,6 +48,19 @@ impl Code<'_> {
                 break;
             }
         }
+        // Unreached named chunks lose their span tables during sweep, so resolve any live stack
+        // frames pointing into them before their bodies are stripped.
+        heap.stack_traces.for_each_marked_mut(|trace| {
+            let StackTraceData::Frames(frames, _) = trace else {
+                return;
+            };
+            for frame in frames.iter_mut() {
+                if !frame.resolved && !reached.is_live(frame.chunk) {
+                    frame.offset = source_offset_at(chunks, frame.chunk, frame.offset);
+                    frame.resolved = true;
+                }
+            }
+        });
         let freed = chunks.sweep(&reached, lazy);
         heap.external.set_code_bytes(chunks.page_bytes());
         freed
@@ -86,6 +100,10 @@ impl ReachedCode {
     /// which can be long gone by the time something reads the trace.
     pub(crate) fn is_named(&self, id: ChunkId) -> bool {
         self.named.contains(id.index() as u32)
+    }
+
+    pub(crate) fn is_live(&self, id: ChunkId) -> bool {
+        self.live.contains(id.index() as u32)
     }
 
     /// Visits what was not reached, from the last chunk to the first. Most code of a page stays,

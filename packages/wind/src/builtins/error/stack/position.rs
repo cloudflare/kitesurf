@@ -6,17 +6,19 @@
 
 use std::sync::Arc;
 
-use crate::vm::{CallFrame, Vm};
+use crate::compiler::bytecode::ChunkArena;
+use crate::value::ChunkId;
 
-/// Byte offset of what `frame` is running. The pc is the one after that instruction.
-pub(super) fn source_offset(vm: &Vm, frame: &CallFrame) -> u32 {
-    let Some(chunk) = vm.chunks.get(frame.chunk) else {
+/// Byte offset of the instruction before `pc` in `chunk_id`.
+/// Returns 0 when the chunk body is no longer resident.
+pub(crate) fn source_offset_at(chunks: &ChunkArena, chunk_id: ChunkId, pc: u32) -> u32 {
+    let Some(chunk) = chunks.get(chunk_id) else {
         return 0;
     };
     let Some(body) = chunk.as_resident() else {
         return 0;
     };
-    let Some(span) = body.spans.get(frame.pc.saturating_sub(1) as usize) else {
+    let Some(span) = body.spans.get(pc.saturating_sub(1) as usize) else {
         return 0;
     };
     let text = chunk.text.as_ref().and_then(|(source, _)| {

@@ -96,7 +96,7 @@ fn proto_of(vm: &mut Vm, host: Host<'_>, this: Value, label: &str) -> R<ObjectId
     if let Some(id) = this.as_object() {
         let kind = vm.heap.kind_of(id);
         if matches!(kind, ObjectKind::NativeFn | ObjectKind::Closure) {
-            let proto_atom = atom(vm, "prototype");
+            let proto_atom = Atom::PROTOTYPE;
             let proto = get_property(vm, host, this, proto_atom)?;
             if let Some(proto_id) = proto.as_object() {
                 return Ok(proto_id);
@@ -104,7 +104,7 @@ fn proto_of(vm: &mut Vm, host: Host<'_>, this: Value, label: &str) -> R<ObjectId
         }
     }
     if let Some(ctor) = get_global(vm, label) {
-        let proto_atom = atom(vm, "prototype");
+        let proto_atom = Atom::PROTOTYPE;
         let proto = get_property(vm, host, ctor, proto_atom)?;
         if let Some(proto_id) = proto.as_object() {
             return Ok(proto_id);
@@ -125,28 +125,45 @@ fn make_error(
     message: Value,
     options: Value,
 ) -> R<(ObjectId, Value)> {
-    let constructing = crate::builtins::number::is_construct_call(vm, this, func);
-    let class = if constructing { this } else { Value::UNDEFINED };
-    let proto = proto_of(vm, host, class, label)?;
-    let id = fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class2, ShapeId::EMPTY, Some(proto));
-    let value = Value::from_object(id);
-    vm.root_temp(value);
-    stack::capture(vm, id);
-    if !message.is_undefined() {
+    let proto = if this.as_object() == vm.intrinsics.error_ctor
+        && core::ptr::fn_addr_eq(func, error_ctor as NativeFnPtr)
+        && let Some(proto) = vm.intrinsics.error_proto
+    {
+        proto
+    } else {
+        let constructing = crate::builtins::number::is_construct_call(vm, this, func);
+        let class = if constructing { this } else { Value::UNDEFINED };
+        proto_of(vm, host, class, label)?
+    };
+    let (id, value, needs_message) =
+        if let Some(id) = stack::alloc_error(vm, proto, message.as_string()) {
+            (id, Value::from_object(id), !message.is_undefined() && !message.is_string())
+        } else {
+            let id = fresh_object(
+                vm,
+                ObjectKind::Ordinary,
+                SlabClass::Class2,
+                ShapeId::EMPTY,
+                Some(proto),
+            );
+            let value = Value::from_object(id);
+            vm.root_temp(value);
+            stack::capture(vm, id);
+            (id, value, !message.is_undefined())
+        };
+    if needs_message {
         let string_id = to_str(vm, host, message)?;
         let message_value = Value::from_string(string_id);
         vm.root_temp(message_value);
-        let message_atom = atom(vm, "message");
-        let _ = define_data(vm, id, message_atom, message_value, HIDDEN)?;
+        let _ = define_data(vm, id, Atom::MESSAGE, message_value, HIDDEN)?;
         stack::set_message(vm, id, string_id);
     }
-    if options.is_object() {
-        let cause_atom = atom(vm, "cause");
-        if crate::builtins::reflect::object_has(vm, host, options, cause_atom)? {
-            let cause = get_property(vm, host, options, cause_atom)?;
-            vm.root_temp(cause);
-            let _ = define_data(vm, id, cause_atom, cause, HIDDEN)?;
-        }
+    if options.is_object()
+        && crate::builtins::reflect::object_has(vm, host, options, Atom::CAUSE)?
+    {
+        let cause = get_property(vm, host, options, Atom::CAUSE)?;
+        vm.root_temp(cause);
+        let _ = define_data(vm, id, Atom::CAUSE, cause, HIDDEN)?;
     }
     Ok((id, value))
 }

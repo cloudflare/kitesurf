@@ -553,6 +553,18 @@ impl<T: BufferBytes> Arena<T> {
             .filter_map(|(raw, slot)| slot.as_ref().map(|value| (raw as u32, value)))
     }
 
+    /// Visits every slot marked by the current collection without changing buffer sizes.
+    /// Callers must only mutate inline fields that do not add heap references.
+    pub(crate) fn for_each_marked_mut(&mut self, mut visit: impl FnMut(&mut T)) {
+        for (raw, slot) in self.slots.iter_mut().enumerate() {
+            if self.clean.contains(raw as u32)
+                && let Some(value) = slot.as_mut()
+            {
+                visit(value);
+            }
+        }
+    }
+
     /// Whether a young collection keeps `raw` without having to find a reference to it.
     /// Written slots are rare, so looking through all of them is good enough for a check.
     #[cfg(test)]
