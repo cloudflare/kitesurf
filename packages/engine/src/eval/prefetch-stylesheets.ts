@@ -173,6 +173,9 @@ const RAW_BLOCK_CLOSE: ReadonlyArray<readonly [string, RegExp | null]> = [
   ["plaintext", null],
 ];
 
+// `rawBlockCloseEnd` found the name of the close tag, but the text ends before its `>`.
+const CLOSE_TAG_CUT = -2;
+
 function rawBlockCloseEnd(html: string, from: number, limit: number, closeRe: RegExp): number {
   closeRe.lastIndex = from;
   for (let end = closeRe.exec(html); end !== null; end = closeRe.exec(html)) {
@@ -181,7 +184,7 @@ function rawBlockCloseEnd(html: string, from: number, limit: number, closeRe: Re
     if (afterName >= limit) return -1;
     if (!isTagBoundary(html.charCodeAt(afterName))) continue;
     const gt = html.indexOf(">", afterName);
-    return gt < 0 || gt >= limit ? -1 : gt + 1;
+    return gt < 0 || gt >= limit ? CLOSE_TAG_CUT : gt + 1;
   }
   return -1;
 }
@@ -230,18 +233,19 @@ function skipTemplateBlock(html: string, from: number, limit: number): number {
 
 const TAG_OPEN_RE = /<(link|meta)(?=[\t\n\f\r />])/gi;
 
-/**
- * Walks `<link>` and `<meta>` tags over text that arrives in pieces. An unfinished tag, comment
- * or raw block waits in the buffer for the next push.
- */
 type LinkScanPending =
   | { kind: "comment" }
   | { kind: "raw"; closeRe: RegExp }
+  | { kind: "close" }
   | { kind: "template" }
   | { kind: "tag" };
 
 const RAW_BLOCK_TAIL_CHARS = 16;
 
+/**
+ * Walks `<link>` and `<meta>` tags over text that arrives in pieces. An unfinished tag, comment
+ * or raw block waits for the next push.
+ */
 export class LinkTagScanner {
   private html = "";
   private cursor = 0;
@@ -288,6 +292,12 @@ export class LinkTagScanner {
     this.process(true);
   }
 
+  /** Walks a text that is complete, and skips what follows its last `<link>` or `<meta>`. */
+  scan(html: string): void {
+    this.html = html;
+    this.finish();
+  }
+
   private process(final: boolean): void {
     try {
       this.processInner(final);
@@ -326,11 +336,21 @@ export class LinkTagScanner {
         const end = rawBlockCloseEnd(html, 0, limit, pending.closeRe);
         if (end < 0) {
           if (done) this.stopped = true;
+          else if (end === CLOSE_TAG_CUT) this.pending = { kind: "close" };
           return;
         }
         this.pending = null;
         this.cursor = end;
         this.searchFrom = end;
+      } else if (pending.kind === "close") {
+        const gt = html.indexOf(">");
+        if (gt < 0 || gt >= limit) {
+          if (done) this.stopped = true;
+          return;
+        }
+        this.pending = null;
+        this.cursor = gt + 1;
+        this.searchFrom = gt + 1;
       } else {
         this.pending = null;
         this.cursor = 0;
@@ -402,7 +422,8 @@ export class LinkTagScanner {
       searchFrom = cursor;
     }
 
-    while (cursor < limit) {
+    // Only a text that goes on needs to know where the next piece starts.
+    while (!done && cursor < limit) {
       const lt = html.indexOf("<", cursor);
       if (lt < 0) {
         cursor = limit;
@@ -458,7 +479,7 @@ export class LinkTagScanner {
         const end = rawBlockCloseEnd(html, lt + 1 + name.length, limit, closeRe);
         if (end >= 0) return end;
         if (done) return -1;
-        this.pending = { kind: "raw", closeRe };
+        this.pending = end === CLOSE_TAG_CUT ? { kind: "close" } : { kind: "raw", closeRe };
         return -2;
       }
     }
@@ -493,12 +514,10 @@ export class LinkTagScanner {
         this.searchFrom = Math.max(0, this.searchFrom - drop);
       }
     }
-    if (
-      this.pending !== null &&
-      (this.pending.kind === "comment" || this.pending.kind === "raw") &&
-      this.html.length > RAW_BLOCK_TAIL_CHARS
-    ) {
-      const cut = this.html.length - RAW_BLOCK_TAIL_CHARS;
+    const kind = this.pending?.kind;
+    const kept = kind === "close" ? 0 : RAW_BLOCK_TAIL_CHARS;
+    if ((kind === "comment" || kind === "raw" || kind === "close") && this.html.length > kept) {
+      const cut = this.html.length - kept;
       this.html = this.html.slice(cut);
       this.consumed += cut;
       this.cursor = 0;
@@ -508,9 +527,7 @@ export class LinkTagScanner {
 }
 
 function forEachLinkTag(html: string, visit: (attrs: Map<string, string>) => boolean | void): void {
-  const scanner = new LinkTagScanner(visit);
-  scanner.push(html);
-  scanner.finish();
+  new LinkTagScanner(visit).scan(html);
 }
 
 export interface ScannedLinkPrefetches {
