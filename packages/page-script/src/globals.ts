@@ -52,7 +52,12 @@ import { getInternalState } from "./internal-state.js";
 import { indexedDbGlobals } from "./indexeddb.ts";
 import { createScheduler } from "./scheduler.ts";
 import { installIdleCallbackGlobals, installPageTaskGlobals, queuePortTask } from "./page-tasks.ts";
-import { defineEventHandlerAttributes, installBlobShim, installFileReader } from "./file-api.ts";
+import {
+  defineEventHandlerAttributes,
+  installBlobShim,
+  installBlobUrlMethods,
+  installFileReader,
+} from "./file-api.ts";
 import { ksInternals } from "./internals.ts";
 import { installPerformanceTimeline, type ResourceTimingSeed } from "./performance.ts";
 
@@ -4683,28 +4688,7 @@ export function installGlobals(
       }
     }
     installFileReader();
-    try {
-      const URLConstructor: any = ksGlobal.URL;
-      if (URLConstructor && typeof URLConstructor.createObjectURL === "function") {
-        // An opaque document's blobs carry its opaque origin, so their URLs serialize as
-        // blob:null/<uuid> and no other document can resolve them.
-        const blobOrigin = state.documentOrigin === "" ? "null" : state.documentOrigin;
-        // Bound now, so a page that replaces `crypto` cannot make blob URLs guessable.
-        const cryptoObj = ksGlobal.crypto;
-        const randomUUID = cryptoObj.randomUUID.bind(cryptoObj);
-        URLConstructor.createObjectURL = function (blob: any) {
-          if (blob == null || typeof blob !== "object") {
-            throw new TypeError("URL.createObjectURL: argument is not a Blob/MediaSource");
-          }
-          const url = `blob:${blobOrigin}/${randomUUID()}`;
-          state.blobUrls.set(url, blob);
-          return url;
-        };
-        URLConstructor.revokeObjectURL = function (url: any) {
-          state.blobUrls.delete(String(url));
-        };
-      }
-    } catch {}
+    installBlobUrlMethods();
     installWebAssemblyShim();
     installPageTaskGlobals(win, defineEnumerableProto);
 

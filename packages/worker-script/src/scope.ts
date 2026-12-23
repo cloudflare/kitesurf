@@ -445,6 +445,7 @@ export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]
   defineValue("close", workerClose);
   defineValue("importScripts", importScripts);
   defineValue("location", workerLocation(params.url), false);
+  defineValue("origin", params.origin === "" ? "null" : params.origin);
   const nav = {
     userAgent: params.navigator.userAgent,
     language: params.navigator.language,

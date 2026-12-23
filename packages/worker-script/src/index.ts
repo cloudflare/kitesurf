@@ -19,6 +19,11 @@ import type { IsolateKillMarker } from "@kitesurf/jsrpc-types/shared";
 import { installEventSource } from "@kitesurf/page-script/event-source";
 import { installFetchShim } from "@kitesurf/page-script/fetch-shim";
 import {
+  installBlobShim,
+  installBlobUrlMethods,
+  installFileReader,
+} from "@kitesurf/page-script/file-api";
+import {
   cancelSessionResponseBodies,
   clearSessionOutbound,
   setSessionOutbound,
@@ -134,6 +139,11 @@ export class DedicatedWorker extends WorkerEntrypoint<unknown, DedicatedWorkerPr
         // shim over the gated path so `withCredentials` selects the request's credentials mode.
         installEventSource();
         installScope(params, send);
+        // Install FileAPI shims after installScope so FileReader uses the worker's tracked
+        // setTimeout and URL.createObjectURL matches self.origin.
+        installBlobShim();
+        installFileReader();
+        installBlobUrlMethods();
         let mod: typeof import("./__ks_worker_script.js");
         try {
           mod = await import("./__ks_worker_script.js");

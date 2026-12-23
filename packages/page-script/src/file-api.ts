@@ -10,7 +10,7 @@ import {
   normalizeBlobType,
   setBlobMimeType,
 } from "./mime-type.ts";
-import { ksEventCtors, ksGlobal, ksGlobalByKey } from "./state.ts";
+import { ksEventCtors, ksGlobal, ksGlobalByKey, state } from "./state.ts";
 
 type BlobPartValue = Blob | ArrayBuffer | ArrayBufferView | string;
 type FileReaderMode = "text" | "arrayBuffer" | "dataURL" | "binaryString";
@@ -664,4 +664,38 @@ export function installFileReader(): void {
   } catch {}
 
   ksGlobalByKey["FileReader"] = FileReaderCls;
+}
+
+export function installBlobUrlMethods(): void {
+  const urlCtor = ksGlobal.URL;
+  if (typeof urlCtor !== "function") return;
+  // An opaque document's blobs carry its opaque origin, so their URLs serialize as
+  // blob:null/<uuid> and no other document can resolve them.
+  const blobOrigin = state.documentOrigin === "" ? "null" : state.documentOrigin;
+  // Bound now, so page or worker code that replaces `crypto` cannot make blob URLs guessable.
+  const cryptoObj = ksGlobal.crypto;
+  const randomUUID = cryptoObj.randomUUID.bind(cryptoObj);
+  try {
+    Object.defineProperty(urlCtor, "createObjectURL", {
+      value: function createObjectURL(blob: unknown): string {
+        if (!isReadableBlob(blob)) {
+          throw new TypeError("URL.createObjectURL: argument is not a Blob/MediaSource");
+        }
+        const url = `blob:${blobOrigin}/${randomUUID()}`;
+        state.blobUrls.set(url, blob);
+        return url;
+      },
+      writable: true,
+      configurable: true,
+      enumerable: true,
+    });
+    Object.defineProperty(urlCtor, "revokeObjectURL", {
+      value: function revokeObjectURL(url: unknown): void {
+        state.blobUrls.delete(toDomString(url));
+      },
+      writable: true,
+      configurable: true,
+      enumerable: true,
+    });
+  } catch {}
 }
