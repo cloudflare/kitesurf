@@ -37,6 +37,7 @@ pub static DEFAULT_META: BoxMetadata = BoxMetadata {
     col_span: 1,
     row_span: 1,
     is_form_control: false,
+    is_compressible: false,
     has_natural_size: false,
 };
 
@@ -170,6 +171,8 @@ pub struct BoxMetadata {
     pub col_span: u16,
     pub row_span: u16,
     pub is_form_control: bool,
+    /// A control that a percentage width can make narrower than its content.
+    pub is_compressible: bool,
     pub has_natural_size: bool,
 }
 

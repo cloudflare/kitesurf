@@ -4,7 +4,7 @@
 
 //! CSS Flexbox sizing, wrapping, alignment, and fragment placement.
 
-use crate::box_tree::BoxKind;
+use crate::box_tree::{BoxKind, BoxNode, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
 use crate::fc::block::{intrinsic_block_basis, orthogonal_fit, solve_auto_margins};
 use crate::fc::probe::Trial;
@@ -146,12 +146,13 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
             (s.width, s.min_width, s.max_width)
         };
         let min_w = resolve_box(child_min, Some(basis), inline_pb, s.box_sizing);
-        let max_w = resolve_box(child_max, Some(basis), inline_pb, s.box_sizing);
-        let explicit = if node.kind == BoxKind::Replaced {
-            resolve_box(child_inline, Some(basis), inline_pb, s.box_sizing)
+        // A percentage maximum has nothing to refer to while the container is measured.
+        let max_w = if node.kind == BoxKind::Replaced && boxes.meta_of(node).is_form_control {
+            non_pct_box(child_max, Some(basis), inline_pb, s.box_sizing)
         } else {
-            non_pct_box(child_inline, Some(basis), inline_pb, s.box_sizing)
+            resolve_box(child_max, Some(basis), inline_pb, s.box_sizing)
         };
+        let explicit = non_pct_box(child_inline, Some(basis), inline_pb, s.box_sizing);
         let flex_basis = if is_row && s.flex_shrink == 0.0 {
             non_pct_box(s.flex_basis, Some(basis), inline_pb, s.box_sizing)
         } else { None };
@@ -160,7 +161,9 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         let table_floor = if is_table { intrinsic.min_content.max(0.0) } else { 0.0 };
         let lo_min = min_w.unwrap_or(0.0).max(table_floor);
         let hi_max = max_w.unwrap_or(f32::INFINITY).max(lo_min);
-        let lo = preferred.unwrap_or(intrinsic.min_content.max(0.0)).max(lo_min).min(hi_max);
+        let content_lo = compressed_control(boxes, node, child_inline, inline_pb, s.box_sizing)
+            .unwrap_or(intrinsic.min_content.max(0.0));
+        let lo = preferred.unwrap_or(content_lo).max(lo_min).min(hi_max);
         let hi = preferred.unwrap_or(intrinsic.max_content.max(0.0)).max(lo).max(lo_min).min(hi_max);
         let (outer_lo, outer_hi) = (lo + inline_pb + inline_m, hi + inline_pb + inline_m);
         if is_row {
@@ -236,6 +239,21 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     min = min.max(min_w).min(max_w).max(0.0);
     max = max.max(min).max(min_w).min(max_w).max(min);
     IntrinsicSizes { min_content: min, max_content: max }
+}
+
+/// The least size of a control with a percentage size, which counts as zero there.
+fn compressed_control(
+    boxes: &BoxTree,
+    node: &BoxNode,
+    size: LengthPctAuto,
+    pb: f32,
+    sizing: BoxSizing,
+) -> Option<f32> {
+    let is_compressible = node.kind == BoxKind::Replaced && boxes.meta_of(node).is_compressible;
+    if !is_compressible || !size.has_percentage() {
+        return None;
+    }
+    Some(resolve_box(size, Some(0.0), pb, sizing)?.max(0.0))
 }
 
 #[rustfmt::skip]
@@ -857,10 +875,8 @@ mod helpers {
                     let size = crate::fc::replaced_oof::natural_size_in(style, boxes.meta_of(node), &content_space);
                     let main = if mode.is_vertical() { size.height } else { size.width };
                     (main - main_pb).max(0.0)
-                } else if node.kind == BoxKind::Replaced && pct_main && boxes.meta_of(node).is_form_control {
-                    content_space.pct_inline = None;
-                    content_space.fixed_inline = None;
-                    ctx.measure_intrinsic(child, &content_space).min_content.max(0.0)
+                } else if let Some(least) = compressed_control(boxes, node, main_style, main_pb, sizing) {
+                    least
                 } else {
                     ctx.measure_intrinsic(child, &content_space).min_content.max(0.0)
                 }

@@ -2510,6 +2510,7 @@ fn populate_replaced_metadata(
         }
     }
     apply_svg_view_box(doc, node, el, meta);
+    meta.is_compressible = meta.is_form_control && is_compressible(doc, node, el);
     let ratio = if meta.is_form_control {
         None
     } else if (&*el.local_name == "object" && meta.aspect_ratio.is_none()) || image_no_picture {
@@ -2576,6 +2577,29 @@ fn form_control_intrinsic(
         FormControlState::Select { .. } => SELECT_SIZE,
         FormControlState::Button { .. } => BUTTON_SIZE,
     }
+}
+
+/// Whether a percentage width can make a control narrower than its content. Buttons, check boxes
+/// and date fields keep the width of theirs.
+fn is_compressible(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    if &*el.local_name != "input" {
+        return matches!(&*el.local_name, "select" | "textarea");
+    }
+    let kind = doc.attr(node, &local_name!("type")).unwrap_or("");
+    !matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "checkbox"
+            | "radio"
+            | "button"
+            | "submit"
+            | "reset"
+            | "image"
+            | "date"
+            | "time"
+            | "week"
+            | "month"
+            | "datetime-local"
+    )
 }
 
 fn is_checkable(doc: &Document, node: NodeId, el: &ElementData) -> bool {
@@ -3096,6 +3120,7 @@ pub fn form_control_metadata_changed(
             || old.aspect_ratio != fresh.aspect_ratio
             || old.has_natural_size != fresh.has_natural_size
             || old.is_form_control != fresh.is_form_control
+            || old.is_compressible != fresh.is_compressible
         {
             return true;
         }
