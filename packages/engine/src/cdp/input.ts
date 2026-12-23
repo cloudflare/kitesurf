@@ -10,9 +10,10 @@ import {
   makeTargetId,
   type CdpRequest,
   type FrameState,
-  type PageScriptStub,
   type TargetState,
 } from "./types.ts";
+
+type PageScriptStub = NonNullable<TargetState["pageScript"]>;
 import type { DispatchCtx } from "./dispatch.ts";
 import { defineDomain, stub } from "./domain.ts";
 import { makeFrameInfo, makeMainFrameState } from "./frames.ts";

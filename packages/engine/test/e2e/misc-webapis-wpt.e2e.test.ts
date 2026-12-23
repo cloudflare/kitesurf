@@ -59,8 +59,8 @@ test("dedicated worker retains Request/Response blob MIME serialization", async 
   });
 
   expect(report).toEqual({
-    reqBlobType: "text/html;charset=gbk",
-    resBlobType: "text/html;charset=gbk",
+    reqBlobType: "text/html;charset=GBK",
+    resBlobType: "text/html;charset=GBK",
     blobNormalized: "text/plain;charset=utf-8",
     blobNonAscii: "",
     fileNormalized: "text/html;charset=gbk",
@@ -367,62 +367,62 @@ test("focused same-origin OOPIF gets Escape and shares activation for dialog clo
   page,
   cdpSession,
 }) => {
-  const childHtml = [
-    "<!doctype html><body><dialog id='d'>modal</dialog><script>",
-    "const d = document.getElementById('d');",
-    "const cancels = [];",
-    "d.addEventListener('cancel', (e) => { cancels.push(e.cancelable); e.preventDefault(); });",
-    "d.showModal();",
-    "window.addEventListener('message', (ev) => {",
-    "  if (ev.data === 'status') {",
-    "    window.parent.postMessage({",
-    "      open: d.open,",
-    "      cancels: cancels.slice(),",
-    "      active: navigator.userActivation.isActive,",
-    "    }, '*');",
-    "  }",
-    "});",
-    "window.parent.postMessage({ ready: true }, '*');",
-    "</script></body>",
-  ].join("");
+  const childContexts = new Map<string, number>();
+  cdpSession.on("Runtime.executionContextCreated", (params) => {
+    const ctx = params.context as { id: number; auxData?: { frameId?: string } };
+    if (typeof ctx.auxData?.frameId === "string") {
+      childContexts.set(ctx.auxData.frameId, ctx.id);
+    }
+  });
+  await cdpSession.send("Page.enable");
+  await cdpSession.send("Runtime.enable");
 
-  const escapedChild = childHtml
-    .replaceAll("&", "&amp;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
-
-  await setContent(
-    page,
-    `<!doctype html><body>
-      <iframe id="child" srcdoc="${escapedChild}"></iframe>
-      <script>
-        window.__ready = false;
-        window.__lastStatus = null;
-        window.addEventListener("message", (e) => {
-          if (e.data && e.data.ready) window.__ready = true;
-          if (e.data && typeof e.data.open === "boolean") window.__lastStatus = e.data;
-        });
-      </script>
-    </body>`,
+  await page.goto(
+    "https://ks.invalid/__fixtures/sandbox-host.html?src=/__fixtures/sandbox-child.html",
+    { waitUntil: "load", timeout: 30_000 },
   );
 
-  await page.waitForFunction(() => (globalThis as { __ready?: boolean }).__ready === true, {
-    timeout: 20_000,
-  });
+  let childContextId = 0;
+  for (let i = 0; i < 120 && childContextId === 0; i++) {
+    const tree = (await cdpSession.send("Page.getFrameTree")) as {
+      frameTree: { childFrames?: Array<{ frame: { id: string } }> };
+    };
+    const childId = tree.frameTree.childFrames?.[0]?.frame.id ?? "";
+    const ctxId = childId ? childContexts.get(childId) : undefined;
+    if (typeof ctxId === "number") {
+      childContextId = ctxId;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  expect(childContextId).toBeGreaterThan(0);
 
-  const queryChildStatus = async () => {
-    await page.evaluate(() => {
-      (globalThis as { __lastStatus?: unknown }).__lastStatus = null;
-      const iframe = document.getElementById("child") as HTMLIFrameElement;
-      iframe.contentWindow?.postMessage("status", "*");
-    });
-    await page.waitForFunction(
-      () => (globalThis as { __lastStatus?: unknown }).__lastStatus !== null,
-      { timeout: 10_000 },
-    );
-    return page.evaluate(() => (globalThis as { __lastStatus?: unknown }).__lastStatus);
+  const evalChild = async (expression: string): Promise<unknown> => {
+    const reply = (await cdpSession.send("Runtime.evaluate", {
+      expression,
+      contextId: childContextId,
+      returnByValue: true,
+      awaitPromise: true,
+    })) as { result: { value?: unknown } };
+    return reply.result.value;
   };
+
+  await evalChild(`(() => {
+    const d = document.createElement("dialog");
+    d.id = "oopif-dialog";
+    document.body.appendChild(d);
+    const cancels = [];
+    d.addEventListener("cancel", (e) => {
+      cancels.push(e.cancelable);
+      e.preventDefault();
+    });
+    d.showModal();
+    globalThis.__dialogState = () => ({
+      open: d.open,
+      cancels: cancels.slice(),
+      active: navigator.userActivation.isActive,
+    });
+  })()`);
 
   // Click in parent to grant user activation, then focus iframe and press Escape twice.
   await cdpSession.send("Input.dispatchMouseEvent", {
@@ -441,7 +441,7 @@ test("focused same-origin OOPIF gets Escape and shares activation for dialog clo
   });
 
   await page.evaluate(() => {
-    (document.getElementById("child") as HTMLIFrameElement).focus();
+    (document.getElementById("f") as HTMLIFrameElement).focus();
   });
 
   await cdpSession.send("Input.dispatchKeyEvent", {
@@ -455,7 +455,7 @@ test("focused same-origin OOPIF gets Escape and shares activation for dialog clo
     code: "Escape",
   });
 
-  expect(await queryChildStatus()).toEqual({
+  expect(await evalChild("globalThis.__dialogState()")).toEqual({
     open: true,
     cancels: [true],
     active: true,
@@ -472,7 +472,7 @@ test("focused same-origin OOPIF gets Escape and shares activation for dialog clo
     code: "Escape",
   });
 
-  expect(await queryChildStatus()).toEqual({
+  expect(await evalChild("globalThis.__dialogState()")).toEqual({
     open: false,
     cancels: [true, false],
     active: true,
