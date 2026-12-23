@@ -634,7 +634,12 @@ impl Sweep<'_, '_> {
             (result, answers.kept, answers.probe)
         };
         match result {
-            Err(reason) => self.refuse(cb_record, node, refusal_key(reason), Some(&style)),
+            Err(reason) => {
+                if let Some(kept) = kept {
+                    self.records.rollback(kept.start);
+                }
+                self.refuse(cb_record, node, refusal_key(reason), Some(&style));
+            }
             Ok(output) => {
                 let x = cb.x + output.rect.x;
                 let y = cb.y + output.rect.y;
