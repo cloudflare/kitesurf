@@ -52,6 +52,7 @@ pub struct ChunkArena {
     unwanted: Vec<(u64, u32)>,
     body_bytes: usize,
     text_bytes: usize,
+    evictions: u32,
 }
 
 impl ChunkArena {
@@ -99,6 +100,15 @@ impl ChunkArena {
         &self.held
     }
 
+    #[inline(always)]
+    pub(crate) fn evictions(&self) -> u32 {
+        self.evictions
+    }
+
+    pub(crate) fn note_eviction(&mut self) {
+        self.evictions = self.evictions.wrapping_add(1);
+    }
+
     pub fn mark(&self) -> ChunkMark {
         ChunkMark(self.recent.len())
     }
@@ -121,7 +131,12 @@ impl ChunkArena {
         while self.recent.len() > mark.0
             && let Some(id) = self.recent.pop()
         {
-            let bytes = self.get(id).map_or(0, Chunk::bytes);
+            let chunk = self.get(id);
+            let bytes = chunk.map_or(0, Chunk::bytes);
+            let resident = chunk.is_some_and(|chunk| chunk.as_resident().is_some());
+            if resident {
+                self.note_eviction();
+            }
             self.body_bytes = self.body_bytes.saturating_sub(bytes);
             self.give_back(id);
         }
@@ -153,6 +168,9 @@ impl ChunkArena {
                 self.give_back(id);
             }
         });
+        if freed > 0 {
+            self.note_eviction();
+        }
         self.trim();
         lazy.trim();
         freed

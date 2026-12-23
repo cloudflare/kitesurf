@@ -62,6 +62,18 @@ pub(crate) fn lookup<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> Option<
     table.get(at?)
 }
 
+pub(crate) fn map_get_value(vm: &mut Vm, payload: u32, key: Value) -> Value {
+    lookup::<(Value, Value)>(vm, payload, key).map_or(Value::UNDEFINED, |(_, value)| value)
+}
+
+pub(crate) fn map_has_key(vm: &mut Vm, payload: u32, key: Value) -> bool {
+    lookup::<(Value, Value)>(vm, payload, key).is_some()
+}
+
+pub(crate) fn set_has_key(vm: &mut Vm, payload: u32, key: Value) -> bool {
+    lookup::<Value>(vm, payload, key).is_some()
+}
+
 fn store<E: Entry>(vm: &mut Vm, payload: u32, entry: E) {
     let (arena, strings, bigints) = E::split_mut(&mut vm.heap);
     let write_at = arena.mutate_bytes(payload, |table| {

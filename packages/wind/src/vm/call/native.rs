@@ -10,9 +10,7 @@ use crate::builtins::array::join;
 use crate::builtins::array_ops::{IndexEqMode, index_of_dense};
 use crate::builtins::collections::{keyed, weak};
 use crate::builtins::object::{get_global, own_entry};
-use crate::builtins::typed_array::view::{buffer_info, buffer_is_immutable, view_parts};
-use crate::builtins::typed_array_ops::TypedArrayKind;
-use crate::builtins::{date_math, math_ops, number_ops};
+use crate::builtins::{date_math, math_ops};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{
     ElementsKind, FLAG_EXOTIC, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind,
@@ -22,12 +20,23 @@ use crate::string::StringKind;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 
 use super::super::fast_ops::{pop_array_element, push_array_element};
+use super::super::indexed_ops::Ran;
+use super::super::packed::Packed;
 use super::super::{CallOutcome, NativeFnPtr, OpResult, Vm, exception, iter, ops, plain_object};
 use super::rounds::{self, Method};
-use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args, store_pc};
+use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args, settle, store_pc};
 
 #[cfg(test)]
 mod tests;
+
+macro_rules! miss {
+    ($value:expr) => {
+        match $value {
+            Some(value) => value,
+            None => return Value::EMPTY,
+        }
+    };
+}
 
 /// Names a built-in that calls treat in a special way. Its function object holds the number, so
 /// a page that replaces the method also gets rid of the shortcut.
@@ -372,39 +381,82 @@ fn call_four(
 
 /// Calls `native` with the receiver and the arguments in the call window. The caller stores the
 /// result, and nothing before that may allocate an object.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn call(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     native: Native,
-    site: CallSite,
-) -> CallOutcome {
+    caller_base: usize,
+    a: u8,
+    argc: u8,
+    instr_pc: u32,
+    resume_pc: u32,
+) -> Ran {
+    let site = CallSite {
+        caller_base,
+        a,
+        argc,
+        instr_pc,
+        resume_pc,
+    };
+    let window = site.window();
     let operands = Operands::read(vm, site);
     // Most built-ins have no shortcut, and many of those are short as well. One comparison is all
     // that they may pay for the others, which is why the number is looked at before its cases.
-    if native.shortcut != Shortcut::NONE
-        && let Some(outcome) = take_shortcut(vm, host, native.shortcut, site, operands)
-    {
-        return outcome;
+    if native.shortcut != Shortcut::NONE {
+        let packed = take_shortcut(
+            vm,
+            host,
+            native.shortcut,
+            window,
+            a,
+            argc,
+            instr_pc,
+            resume_pc,
+            operands.this,
+            operands.first,
+            operands.second,
+        );
+        if packed != Value::EMPTY.to_bits() {
+            let packed = Packed::from_bits(packed);
+            if packed.is_value() {
+                vm.regs[window] = packed.value();
+                return Ran::Done;
+            }
+            return if packed.is_caught() {
+                Ran::Caught
+            } else {
+                Ran::Unhandled
+            };
+        }
     }
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::BuiltinCall);
-    store_pc(vm, site.resume_pc);
+    store_pc(vm, resume_pc);
     let few = [operands.first, operands.second];
     if !native.has_state
         && let Some(func) = vm.natives.get(native.index as usize).map(|it| it.func)
     {
         if let Some(args) = few.get(..operands.count) {
             return match func(vm, host, operands.this, args) {
-                Ok(value) => CallOutcome::Value(value),
-                Err(error) => failed(vm, host, native, site, error),
+                Ok(value) => {
+                    vm.regs[window] = value;
+                    Ran::Done
+                }
+                Err(error) => {
+                    let outcome = failed(vm, host, native, site, error);
+                    settle(vm, window, outcome)
+                }
             };
         }
         if operands.count <= FAST_ARGS {
-            return call_four(vm, host, native, site, operands, func);
+            let outcome = call_four(vm, host, native, site, operands, func);
+            return settle(vm, window, outcome);
         }
     }
-    call_general(vm, host, native, site)
+    let outcome = call_general(vm, host, native, site);
+    settle(vm, window, outcome)
 }
 
 /// Calls functions that carry state, and those that get a longer list of arguments. Only these
@@ -493,21 +545,28 @@ fn getter_failed(
     }
 }
 
-/// Handles a call whose function has a number. `None` has changed nothing, and leaves the call
-/// to the function itself.
+/// Handles a call whose function has a number. `Value::EMPTY` has changed nothing, and leaves
+/// the call to the function itself.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn take_shortcut(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     shortcut: Shortcut,
-    site: CallSite,
-    operands: Operands,
-) -> Option<CallOutcome> {
+    window: usize,
+    a: u8,
+    argc: u8,
+    instr_pc: u32,
+    resume_pc: u32,
+    this: Value,
+    first: Value,
+    second: Value,
+) -> u64 {
     if shortcut == Shortcut::NEXT {
-        return iter::call_next(vm, host, site.window(), site.argc, site.resume_pc);
+        return call_next_packed(vm, host, window, argc, resume_pc);
     }
     if let Some(method) = Method::of(shortcut.0) {
-        return rounds::start(vm, host, method, site);
+        return rounds::start(vm, host, method, window, a, argc, instr_pc, resume_pc);
     }
     #[cfg(test)]
     let before = footprint(vm);
@@ -516,13 +575,39 @@ fn take_shortcut(
         Shortcut::REFLECT_GET | Shortcut::REFLECT_HAS | Shortcut::REFLECT_SET
     );
     let value = if reflect {
-        reflect_shortcut(vm, shortcut, site, operands)?
+        reflect_shortcut(vm, shortcut, window, argc, first, second)
     } else {
-        answer(vm, host, shortcut, operands, site)?
+        answer(
+            vm,
+            host,
+            shortcut,
+            this,
+            first,
+            second,
+            usize::from(argc),
+            window,
+        )
     };
+    if value.is_empty() {
+        return Value::EMPTY.to_bits();
+    }
     #[cfg(test)]
     assert_eq!(footprint(vm), before, "{shortcut:?} needs a call");
-    Some(CallOutcome::Value(value))
+    value.to_bits()
+}
+
+#[inline(never)]
+fn call_next_packed(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    window: usize,
+    argc: u8,
+    resume_pc: u32,
+) -> u64 {
+    match iter::call_next(vm, host, window, argc, resume_pc) {
+        Some(outcome) => Packed::from_call(outcome).to_bits(),
+        None => Value::EMPTY.to_bits(),
+    }
 }
 
 /// A shortcut skips the roots and copies that protect a real call. This catches one that
@@ -534,113 +619,125 @@ fn footprint(vm: &Vm) -> (u64, usize, usize, usize) {
     (objects, vm.frames.len(), registers, vm.heap.roots.len())
 }
 
-/// Answers a call without making it. `None` has changed nothing, and then the function itself
-/// handles the operands, with all conversions and errors.
+/// Answers a call without making it. `Value::EMPTY` has changed nothing, and then the function
+/// itself handles the operands, with all conversions and errors.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn answer(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     shortcut: Shortcut,
-    operands: Operands,
-    site: CallSite,
-) -> Option<Value> {
-    let Operands {
-        this,
-        first,
-        second,
-        count,
-    } = operands;
+    this: Value,
+    first: Value,
+    second: Value,
+    count: usize,
+    window: usize,
+) -> Value {
     match shortcut {
-        Shortcut::FLOOR => rounded(first, f64::floor),
-        Shortcut::CEIL => rounded(first, f64::ceil),
-        Shortcut::TRUNC => rounded(first, f64::trunc),
-        Shortcut::ROUND => rounded(first, math_ops::round),
+        Shortcut::FLOOR => rounded(first, f64::floor).unwrap_or(Value::EMPTY),
+        Shortcut::CEIL => rounded(first, f64::ceil).unwrap_or(Value::EMPTY),
+        Shortcut::TRUNC => rounded(first, f64::trunc).unwrap_or(Value::EMPTY),
+        Shortcut::ROUND => rounded(first, math_ops::round).unwrap_or(Value::EMPTY),
         Shortcut::ABS => match first.as_i32() {
-            Some(int) => Some(Value::from_u32(int.unsigned_abs())),
-            None => Some(number(first.as_f64()?.abs())),
+            Some(int) => Value::from_u32(int.unsigned_abs()),
+            None => first
+                .as_f64()
+                .map_or(Value::EMPTY, |value| number(value.abs())),
         },
-        Shortcut::SQRT => Some(number(first.as_f64()?.sqrt())),
+        Shortcut::SQRT => first
+            .as_f64()
+            .map_or(Value::EMPTY, |value| number(value.sqrt())),
         Shortcut::MIN if count == 2 => extreme(first, second, true),
         Shortcut::MAX if count == 2 => extreme(first, second, false),
         Shortcut::IMUL => {
-            let product = first.as_i32()?.wrapping_mul(second.as_i32()?);
-            Some(Value::from_i32(product))
+            let (a, b) = (miss!(first.as_i32()), miss!(second.as_i32()));
+            Value::from_i32(a.wrapping_mul(b))
         }
         Shortcut::CHAR_CODE_AT => {
-            let unit = unit_at(vm, this.as_string()?, first.as_i32()?);
+            let (id, index) = (miss!(this.as_string()), miss!(first.as_i32()));
             let missing = Value::from_f64(f64::NAN);
-            Some(unit.map_or(missing, |unit| Value::from_i32(i32::from(unit))))
+            unit_at(vm, id, index).map_or(missing, |unit| Value::from_i32(i32::from(unit)))
         }
         Shortcut::CHAR_AT => {
-            let (id, index) = (this.as_string()?, first.as_i32()? as u32);
-            Some(Value::from_string(vm.heap.strings.slice(id, index, 1)))
+            let (id, index) = (miss!(this.as_string()), miss!(first.as_i32()));
+            Value::from_string(vm.heap.strings.slice(id, index as u32, 1))
         }
         Shortcut::FROM_CHAR_CODE if count == 1 => {
-            let unit = first.as_i32()? as u16;
-            Some(Value::from_string(vm.heap.strings.unit_text(unit)))
+            let unit = miss!(first.as_i32());
+            Value::from_string(vm.heap.strings.unit_text(unit as u16))
         }
-        Shortcut::HAS_OWN_PROPERTY => plain_object::has_own(vm, this, first).map(bool_value),
-        Shortcut::HAS_OWN => plain_object::has_own(vm, first, second).map(bool_value),
-        Shortcut::IS_ARRAY => is_array(vm, first),
+        Shortcut::HAS_OWN_PROPERTY => {
+            plain_object::has_own(vm, this, first).map_or(Value::EMPTY, bool_value)
+        }
+        Shortcut::HAS_OWN => {
+            plain_object::has_own(vm, first, second).map_or(Value::EMPTY, bool_value)
+        }
+        Shortcut::IS_ARRAY => is_array(vm, first).unwrap_or(Value::EMPTY),
         Shortcut::PUSH if count == 1 => {
-            push_array_element(vm, this.as_object()?, first).map(Value::from_u32)
+            let array = miss!(this.as_object());
+            push_array_element(vm, array, first).map_or(Value::EMPTY, Value::from_u32)
         }
-        Shortcut::POP => pop_array_element(vm, this.as_object()?),
+        Shortcut::POP => this
+            .as_object()
+            .and_then(|array| pop_array_element(vm, array))
+            .unwrap_or(Value::EMPTY),
         Shortcut::INDEX_OF if count == 1 => {
-            let found = search(vm, this, first, IndexEqMode::StrictEq)?;
-            Some(found.map_or(Value::from_i32(-1), Value::from_u32))
+            let found = miss!(search(vm, this, first, IndexEqMode::StrictEq));
+            found.map_or(Value::from_i32(-1), Value::from_u32)
         }
         Shortcut::INCLUDES if count == 1 => {
-            let found = search(vm, this, first, IndexEqMode::SameValueZero)?;
-            Some(bool_value(found.is_some()))
+            let found = miss!(search(vm, this, first, IndexEqMode::SameValueZero));
+            bool_value(found.is_some())
         }
-        Shortcut::JOIN => join::join_plain(vm, this, first),
+        Shortcut::JOIN => join::join_plain(vm, this, first).unwrap_or(Value::EMPTY),
         Shortcut::MAP_GET => {
-            let map = payload_of(vm, this, ObjectKind::Map)?;
-            let entry = keyed::lookup::<(Value, Value)>(vm, map, first);
-            Some(entry.map_or(Value::UNDEFINED, |(_, value)| value))
+            let map = miss!(payload_of(vm, this, ObjectKind::Map));
+            keyed::map_get_value(vm, map, first)
         }
         Shortcut::MAP_HAS => {
-            let map = payload_of(vm, this, ObjectKind::Map)?;
-            let entry = keyed::lookup::<(Value, Value)>(vm, map, first);
-            Some(bool_value(entry.is_some()))
+            let map = miss!(payload_of(vm, this, ObjectKind::Map));
+            bool_value(keyed::map_has_key(vm, map, first))
         }
         Shortcut::MAP_SET => {
-            let map = payload_of(vm, this, ObjectKind::Map)?;
+            let map = miss!(payload_of(vm, this, ObjectKind::Map));
             keyed::map_store(vm, map, first, second);
-            Some(this)
+            this
         }
         Shortcut::SET_HAS => {
-            let set = payload_of(vm, this, ObjectKind::Set)?;
-            Some(bool_value(keyed::lookup::<Value>(vm, set, first).is_some()))
+            let set = miss!(payload_of(vm, this, ObjectKind::Set));
+            bool_value(keyed::set_has_key(vm, set, first))
         }
         Shortcut::SET_ADD => {
-            let set = payload_of(vm, this, ObjectKind::Set)?;
+            let set = miss!(payload_of(vm, this, ObjectKind::Set));
             keyed::set_add_value(vm, set, first);
-            Some(this)
+            this
         }
-        Shortcut::WEAK_MAP_GET => {
-            Some(weak_map_value(vm, this, first)?.unwrap_or(Value::UNDEFINED))
-        }
-        Shortcut::WEAK_MAP_HAS => Some(bool_value(weak_map_value(vm, this, first)?.is_some())),
+        Shortcut::WEAK_MAP_GET => date_string::weak_map_get(vm, this, first, false),
+        Shortcut::WEAK_MAP_HAS => date_string::weak_map_get(vm, this, first, true),
         Shortcut::WEAK_MAP_SET => {
-            let map = payload_of(vm, this, ObjectKind::WeakMap)?;
-            first.as_object()?;
-            weak::weak_map_store(vm, map, first, second);
-            Some(this)
-        }
-        Shortcut::DATE_NOW => Some(number(date_math::time_clip(host.now_ms()))),
-        Shortcut::DATE_GET_TIME => Some(number(date_string::date_time(vm, this)?)),
-        Shortcut::DATE_SET_TIME if count == 1 => {
-            let id = this.as_object()?;
-            if vm.heap.kind_of(id) != ObjectKind::Date {
-                return None;
+            let map = miss!(payload_of(vm, this, ObjectKind::WeakMap));
+            if first.as_object().is_none() {
+                return Value::EMPTY;
             }
-            let clipped = date_math::time_clip(first.as_f64()?);
+            weak::weak_map_store(vm, map, first, second);
+            this
+        }
+        Shortcut::DATE_NOW => number(date_math::time_clip(host.now_ms())),
+        Shortcut::DATE_GET_TIME => match date_string::date_time(vm, this) {
+            Some(time) => number(time),
+            None => Value::EMPTY,
+        },
+        Shortcut::DATE_SET_TIME if count == 1 => {
+            let id = miss!(this.as_object());
+            if vm.heap.kind_of(id) != ObjectKind::Date {
+                return Value::EMPTY;
+            }
+            let first = miss!(first.as_f64());
+            let clipped = date_math::time_clip(first);
             let mut header = vm.heap.header(id);
             header.payload = clipped.to_bits();
             vm.heap.set_header(id, &header);
-            Some(number(clipped))
+            number(clipped)
         }
         Shortcut::DATE_GET_FULL_YEAR
         | Shortcut::DATE_GET_MONTH
@@ -650,136 +747,38 @@ fn answer(
         | Shortcut::DATE_GET_MINUTES
         | Shortcut::DATE_GET_SECONDS
         | Shortcut::DATE_GET_MILLISECONDS => {
-            let Some(parts) = date_string::date_local_parts(vm, host, this)? else {
-                return Some(Value::from_f64(f64::NAN));
-            };
             let field = match shortcut {
-                Shortcut::DATE_GET_FULL_YEAR => parts.year,
-                Shortcut::DATE_GET_MONTH => i32::from(parts.month),
-                Shortcut::DATE_GET_DATE => i32::from(parts.date),
-                Shortcut::DATE_GET_DAY => i32::from(parts.week_day),
-                Shortcut::DATE_GET_HOURS => i32::from(parts.hours),
-                Shortcut::DATE_GET_MINUTES => i32::from(parts.minutes),
-                Shortcut::DATE_GET_SECONDS => i32::from(parts.seconds),
-                _ => i32::from(parts.millis),
+                Shortcut::DATE_GET_FULL_YEAR => 0,
+                Shortcut::DATE_GET_MONTH => 1,
+                Shortcut::DATE_GET_DATE => 2,
+                Shortcut::DATE_GET_DAY => 3,
+                Shortcut::DATE_GET_HOURS => 4,
+                Shortcut::DATE_GET_MINUTES => 5,
+                Shortcut::DATE_GET_SECONDS => 6,
+                _ => 7,
             };
-            Some(Value::from_i32(field))
+            date_string::date_part(vm, host, field, this)
         }
         Shortcut::STRING_CALL if count == 1 => {
             if first.is_string() {
-                Some(first)
+                first
             } else if first.is_i32() {
                 vm.heap
                     .strings
                     .primitive_text(first)
-                    .map(Value::from_string)
+                    .map_or(Value::EMPTY, Value::from_string)
             } else {
-                None
+                Value::EMPTY
             }
         }
-        Shortcut::TO_FIXED => to_fixed_short(vm, this, first),
-        Shortcut::DV_GET_F64 => dv_get_f64(vm, operands),
-        Shortcut::DV_SET_F64 => dv_set_f64(vm, site, operands),
+        Shortcut::TO_FIXED => date_string::to_fixed_short(vm, this, first),
+        Shortcut::DV_GET_F64 => date_string::dv_get_f64(vm, this, first, second, count),
+        Shortcut::DV_SET_F64 => date_string::dv_set_f64(vm, window, this, first, second, count),
         Shortcut::TO_LOWER_CASE => date_string::string_case(vm, this, false),
         Shortcut::TO_UPPER_CASE => date_string::string_case(vm, this, true),
         Shortcut::REPLACE => date_string::string_replace(vm, this, first, second),
-        _ => None,
+        _ => Value::EMPTY,
     }
-}
-
-/// Returns the buffer, byte offset, and length of an ordinary in-bounds DataView. `None` leaves
-/// detached, external, resizable, shared, tracking, or out-of-bounds views to the generic path.
-#[inline]
-fn fast_data_view(vm: &Vm, this: Value) -> Option<(ObjectId, usize, usize)> {
-    let id = this.as_object()?;
-    let parts = view_parts(vm, id)?;
-    if TypedArrayKind::from_code(parts.kind).is_some() || parts.tracking {
-        return None;
-    }
-    let info = buffer_info(vm, parts.buffer)?;
-    if info.detached || info.external.is_some() || info.resizable || info.growable || info.shared {
-        return None;
-    }
-    let start = parts.byte_offset as usize;
-    let length = parts.length as usize;
-    if start.checked_add(length)? > info.len as usize {
-        return None;
-    }
-    Some((parts.buffer, start, length))
-}
-
-/// Converts an offset that is already a number without calling any conversion code. Non-numbers
-/// and offsets outside the range of `u32` return `None` so the function handles them itself.
-#[inline]
-fn fast_dv_offset(value: Value) -> Option<u32> {
-    if let Some(int) = value.as_i32() {
-        return u32::try_from(int).ok();
-    }
-    let number = value.as_f64()?;
-    if number.is_nan() {
-        return Some(0);
-    }
-    let trunc = number.trunc();
-    if !(0.0..=f64::from(u32::MAX)).contains(&trunc) {
-        return None;
-    }
-    Some(trunc as u32)
-}
-
-/// Reads a float64 from an ordinary in-bounds DataView without the generic wrappers. `None`
-/// leaves every other case to the built-in function.
-#[inline(never)]
-fn dv_get_f64(vm: &Vm, operands: Operands) -> Option<Value> {
-    let (buffer, start, length) = fast_data_view(vm, operands.this)?;
-    let offset = fast_dv_offset(operands.first)? as usize;
-    if offset.checked_add(8)? > length {
-        return None;
-    }
-    let at = start.checked_add(offset)?;
-    let end = at.checked_add(8)?;
-    let little = operands.count > 1 && ops::to_boolean(vm, operands.second);
-    let payload = vm.heap.header(buffer).payload as u32;
-    let data = vm.heap.array_buffers.get_raw(payload)?;
-    let bytes: [u8; 8] = data.bytes.get(at..end)?.try_into().ok()?;
-    let raw = if little {
-        u64::from_le_bytes(bytes)
-    } else {
-        u64::from_be_bytes(bytes)
-    };
-    Some(Value::from_number(f64::from_bits(raw)))
-}
-
-/// Writes a float64 to an ordinary in-bounds DataView without the generic wrappers. `None`
-/// leaves every other case to the built-in function.
-#[inline(never)]
-fn dv_set_f64(vm: &mut Vm, site: CallSite, operands: Operands) -> Option<Value> {
-    let (buffer, start, length) = fast_data_view(vm, operands.this)?;
-    if buffer_is_immutable(vm, buffer) {
-        return None;
-    }
-    let offset = fast_dv_offset(operands.first)? as usize;
-    if offset.checked_add(8)? > length || !operands.second.is_number() {
-        return None;
-    }
-    let value = operands.second.as_f64()?;
-    let little = if operands.count > 2 {
-        let third = vm.regs.get(site.window() + 4).copied().unwrap_or_default();
-        ops::to_boolean(vm, third)
-    } else {
-        false
-    };
-    let at = start.checked_add(offset)?;
-    let end = at.checked_add(8)?;
-    let raw = value.to_bits();
-    let bytes = if little {
-        raw.to_le_bytes()
-    } else {
-        raw.to_be_bytes()
-    };
-    let payload = vm.heap.header(buffer).payload as u32;
-    let mut data = vm.heap.array_buffers.get_raw_mut_same_bytes(payload)?;
-    data.bytes.get_mut(at..end)?.copy_from_slice(&bytes);
-    Some(Value::UNDEFINED)
 }
 
 fn bool_value(flag: bool) -> Value {
@@ -808,17 +807,13 @@ fn rounded(value: Value, round: impl FnOnce(f64) -> f64) -> Option<Value> {
 }
 
 #[inline(always)]
-fn extreme(first: Value, second: Value, smaller: bool) -> Option<Value> {
+fn extreme(first: Value, second: Value, smaller: bool) -> Value {
     if Value::both_i32(first, second) {
         let (a, b) = (first.as_i32_unchecked(), second.as_i32_unchecked());
-        return Some(Value::from_i32(if smaller { a.min(b) } else { a.max(b) }));
+        return Value::from_i32(if smaller { a.min(b) } else { a.max(b) });
     }
-    let pair = [first.as_f64()?, second.as_f64()?];
-    Some(number(if smaller {
-        math_ops::min(&pair)
-    } else {
-        math_ops::max(&pair)
-    }))
+    let (a, b) = (miss!(first.as_f64()), miss!(second.as_f64()));
+    date_string::extreme_f64(a, b, smaller)
 }
 
 /// Flat text is read in place. Everything else, such as a rope that has to be joined first,
@@ -891,38 +886,44 @@ fn payload_of(vm: &Vm, this: Value, kind: ObjectKind) -> Option<u32> {
 }
 
 /// Handles `Reflect.get`, `Reflect.has`, and `Reflect.set` out-of-line so `answer` stays
-/// small for arithmetic and string shortcuts. `None` leaves everything to the built-in.
+/// small for arithmetic and string shortcuts. `Value::EMPTY` leaves everything to the built-in.
 #[inline(never)]
 fn reflect_shortcut(
     vm: &mut Vm,
     shortcut: Shortcut,
-    site: CallSite,
-    operands: Operands,
-) -> Option<Value> {
-    let id = operands.first.as_object()?;
-    let atom = match operands.second.as_symbol() {
+    window: usize,
+    argc: u8,
+    first: Value,
+    second: Value,
+) -> Value {
+    let id = miss!(first.as_object());
+    let atom = match second.as_symbol() {
         Some(symbol) => Atom::from_symbol(symbol),
-        None => ops::string_to_atom(vm, operands.second.as_string()?),
+        None => match second.as_string() {
+            Some(text) => ops::string_to_atom(vm, text),
+            None => return Value::EMPTY,
+        },
     };
     if shortcut == Shortcut::REFLECT_SET {
-        return reflect_set(vm, site, operands.first, id, atom);
+        return reflect_set(vm, window, argc, first, id, atom).unwrap_or(Value::EMPTY);
     }
     if shortcut == Shortcut::REFLECT_HAS {
-        return plain_object::has_cached(vm, id, atom).map(bool_value);
+        return plain_object::has_cached(vm, id, atom).map_or(Value::EMPTY, bool_value);
     }
-    plain_object::read_cached(vm, id, atom)
+    plain_object::read_cached(vm, id, atom).unwrap_or(Value::EMPTY)
 }
 
 #[inline(always)]
 fn reflect_set(
     vm: &mut Vm,
-    site: CallSite,
+    window: usize,
+    argc: u8,
     target: Value,
     id: ObjectId,
     atom: Atom,
 ) -> Option<Value> {
-    let count = usize::from(site.argc);
-    let first = site.window() + 2;
+    let count = usize::from(argc);
+    let first = window + 2;
     let value = if count > 2 {
         vm.regs.get(first + 2).copied().unwrap_or_default()
     } else {
@@ -961,19 +962,4 @@ fn weak_map_value(vm: &Vm, this: Value, key: Value) -> Option<Option<Value>> {
     key.as_object()?;
     let data = vm.heap.weak_maps.get_raw(map)?;
     Some(data.entries.get(&key).copied())
-}
-
-/// Formats primitive numbers with small integer digit counts without a full
-/// builtin call, leaving boxing, large magnitudes and errors to `number_to_fixed`.
-#[inline(never)]
-fn to_fixed_short(vm: &mut Vm, this: Value, digits: Value) -> Option<Value> {
-    let value = this.as_f64()?;
-    let digits = if digits.is_undefined() {
-        0
-    } else {
-        u32::try_from(digits.as_i32()?).ok()?
-    };
-    let mut buffer = [0; number_ops::FIXED_DIGITS];
-    let text = number_ops::short_fixed(value, digits, &mut buffer)?;
-    Some(Value::from_string(vm.heap.strings.intern_ascii(text)))
 }
