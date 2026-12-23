@@ -31,15 +31,15 @@ const SCREENCAST_DAMAGE_CAP: usize = 64;
 /// dimensions (border box or content box, within 1px for `Math.floor` rounding), so storing
 /// the bitmap only needs paint damage and can skip a full-document relayout.
 fn iframe_layout_matches_bitmap(doc: &WaveDoc, node_id: NodeId, width: u32, height: u32) -> bool {
-    let tree = doc.layout.fragments();
-    let Some(&frag_id) = tree.fragments_for_node(node_id).first() else {
+    let view = doc.layout.view();
+    let Some(piece) = view.own_pieces(node_id).next() else {
         return false;
     };
-    let Some(fragment) = tree.get(frag_id) else {
+    let Some(Rounded(rect)) = view.border_box(piece) else {
         return false;
     };
-    let border_w = fragment.border_rect.width;
-    let border_h = fragment.border_rect.height;
+    let border_w = rect.width;
+    let border_h = rect.height;
     if border_w <= 0.0 || border_h <= 0.0 {
         return false;
     }
@@ -49,8 +49,11 @@ fn iframe_layout_matches_bitmap(doc: &WaveDoc, node_id: NodeId, width: u32, heig
     if matches(border_w, border_h) {
         return true;
     }
-    let padding = fragment.padding(tree);
-    let border = fragment.border(tree);
+    let Some(edges) = view.edges(piece) else {
+        return false;
+    };
+    let padding = edges.padding;
+    let border = edges.border;
     let content_w = (border_w - padding.left - padding.right - border.left - border.right).max(0.0);
     let content_h = (border_h - padding.top - padding.bottom - border.top - border.bottom).max(0.0);
     matches(content_w, content_h)
@@ -639,12 +642,9 @@ fn pinned_rects_for(
 }
 
 pub(crate) fn root_scroll(doc: &WaveDoc) -> PhysicalPoint {
-    doc.layout
-        .fragments()
-        .root()
-        .map_or(PhysicalPoint::default(), |root| {
-            doc.layout.scroll().get(root)
-        })
+    let view = doc.layout.view();
+    view.root_piece()
+        .map_or(PhysicalPoint::default(), |root| view.scroll_offset(root))
 }
 
 /// Scroll the page to the first of the document `rows` that a frame paints, and shape their text.
@@ -745,9 +745,9 @@ fn changed_area(doc: &mut WaveDoc, flags: Damage, is_list_complete: bool) -> Dam
     if flags | Damage::PAINT != Damage::PAINT || !is_list_complete || nodes.is_empty() {
         return DamageArea::WholePage;
     }
-    let tree = doc.layout.fragments();
-    let are_fields = nodes.iter().all(|&node| tree.field_of(node).is_some());
-    if tree.has_evicted() && !are_fields {
+    let view = doc.layout.view();
+    let are_fields = nodes.iter().all(|&node| view.has_field(node));
+    if view.has_evicted() && !are_fields {
         // A layout far down the page leaves its text without lines until a frame needs them.
         // Without lines, nothing tells where the text is. The box of a field needs none.
         let (scroll, height) = (root_scroll(doc), doc.dom.viewport().height);

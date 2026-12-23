@@ -205,6 +205,11 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
+    pub fn has_field(self, node: NodeId) -> bool {
+        self.fragments.field_of(node).is_some()
+    }
+
+    #[inline]
     pub fn visibility_hidden(self, piece: Piece) -> bool {
         self.fragments
             .get(piece.0)
