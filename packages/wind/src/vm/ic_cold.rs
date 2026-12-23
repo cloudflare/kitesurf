@@ -18,7 +18,8 @@ use super::ic::{
     Entered, Found, answered_by_kind, cached_getter, describe, find, may_add, may_have_accessor,
 };
 use super::call::{
-    enter_get, enter_get_element, enter_getter, enter_set, enter_set_element, enter_setter,
+    call_getter, enter_get, enter_get_element, enter_getter, enter_set, enter_set_element,
+    enter_setter,
 };
 use super::call_cold::is_private_atom;
 use super::private_ops::{self, PrivateSite};
@@ -496,8 +497,9 @@ pub(crate) fn read_prop_ic(
         return private_ops::read(vm, host, site, obj, Some(dest));
     }
     let e = if may_have_accessor(cache.aux) {
-        match enter_getter(vm, cache, obj, dest, pc) {
+        match enter_getter(vm, host, cache, obj, dest, pc) {
             Entered::Entered => return OpResult::Caught,
+            Entered::Done(result) => return result,
             other => other,
         }
     } else {
@@ -599,13 +601,7 @@ fn get_prop_ic_with(
             return OpResult::Value(length);
         }
         if let Entered::Failed(getter) = entered {
-            if !property::is_callable(vm, getter) {
-                return OpResult::Value(Value::UNDEFINED);
-            }
-            return match vm.call_value(getter, obj, &[], host) {
-                Ok(value) => OpResult::Value(value),
-                Err(error) => exception::raise_error(vm, instr_pc, error),
-            };
+            return call_getter(vm, host, getter, obj, instr_pc);
         }
         return match property::get_property(vm, host, obj, cache.atom) {
             Ok(value) => {
