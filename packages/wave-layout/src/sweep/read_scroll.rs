@@ -774,9 +774,6 @@ impl<'a, 't> ScrollView<'a, 't> {
     }
 
     pub(crate) fn ink_overflow(&mut self, piece: RecordPiece) -> Option<PhysicalRect> {
-        if let Some((id, tree)) = self.live_fragment(piece) {
-            return tree.get(id).map(|fragment| fragment.ink_overflow(tree));
-        }
         let ink = self.ink.ink(piece)?;
         let block = self.records.blocks.get(piece.0)?;
         let border_local = PhysicalRect {

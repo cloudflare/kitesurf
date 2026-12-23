@@ -213,11 +213,25 @@ fn paints_fragment(doc: &Document, fragment: &crate::fragment::Fragment) -> bool
     .unwrap_or(false)
 }
 
+fn is_dom_ancestor(doc: &Document, ancestor: wave_dom::NodeId, mut node: wave_dom::NodeId) -> bool {
+    for _ in 0..4096 {
+        if node == ancestor {
+            return true;
+        }
+        let Some(parent) = doc.links(node).and_then(|links| links.parent) else {
+            return false;
+        };
+        node = parent;
+    }
+    false
+}
+
 fn ink_smaller(
     engine: &LayoutEngine,
     doc: &Document,
     old_view: &crate::view::LayoutView<'_>,
     old_piece: crate::view::Piece,
+    root_node: wave_dom::NodeId,
     ours: PhysicalRect,
 ) -> Option<String> {
     let root = old_view.piece_id(old_piece)?;
@@ -313,6 +327,11 @@ fn ink_smaller(
             clip
         };
         let old_abs = clipped(raw, own_clip);
+        let painted = painted
+            && !(fragment.is_positioned()
+                && fragment.node_id.is_some_and(|node| {
+                    node != root_node && !is_dom_ancestor(doc, root_node, node)
+                }));
         if painted && old_abs.width > 0.0 && old_abs.height > 0.0 && sticks_out(old_abs, our_abs) {
             let tag = fragment
                 .node_id
@@ -518,7 +537,8 @@ fn compare(
         let ours = scroll_view.ink_overflow(piece);
         let expected = old_view.ink_overflow(old_piece);
         ink_stats.asked += 1;
-        let smaller = ours.and_then(|ours| ink_smaller(engine, doc, &old_view, old_piece, ours));
+        let smaller =
+            ours.and_then(|ours| ink_smaller(engine, doc, &old_view, old_piece, node, ours));
         let mut bigger = 0.0f32;
         if let Some(ours) = ours {
             ink_stats.answered += 1;
