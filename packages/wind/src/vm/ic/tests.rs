@@ -174,9 +174,10 @@ fn dictionary_length_stays_on_the_fast_path() {
         "var d = {}; for (let i = 0; i < 20; i++) d['k' + i] = i; d.length = 3;",
         "d.length; d.k0",
     );
+    assert_fast("var a = [1, 2], s = 'abc';", "a.length; s.length");
     assert_fast(
-        "var a = [1, 2], s = 'abc', t = new Uint8Array(2);",
-        "a.length; s.length; t.length",
+        "var a = [1, 2], t = new Uint8Array(2);",
+        "a.length; t.length",
     );
 }
 

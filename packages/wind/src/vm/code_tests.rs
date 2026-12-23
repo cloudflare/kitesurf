@@ -437,10 +437,14 @@ fn functions_of_an_eval_run_after_a_collection() {
     let mut engine = engine();
     engine.realm_mut().vm.enable_lazy_compilation_forced();
     collect(&mut engine);
+    let idle = {
+        let stats = engine.realm().vm.lazy_mem_stats();
+        (stats.live_entries, stats.script_bytes)
+    };
     let pad = "/* pad */ ".repeat(600);
     let source = format!("var f = (0, eval)('(function () {{ {pad} return 42 }})'); 0");
     run(&mut engine, &source);
-    assert!(engine.realm().vm.lazy_mem_stats().live_entries > 0);
+    assert!(engine.realm().vm.lazy_mem_stats().live_entries > idle.0);
     collect(&mut engine);
     collect(&mut engine);
     run(&mut engine, "var other = 7; other");
@@ -448,8 +452,7 @@ fn functions_of_an_eval_run_after_a_collection() {
     run(&mut engine, "f = null; 0");
     collect(&mut engine);
     let stats = engine.realm().vm.lazy_mem_stats();
-    assert_eq!(stats.live_entries, 0);
-    assert_eq!(stats.script_bytes, 0);
+    assert_eq!((stats.live_entries, stats.script_bytes), idle);
 }
 
 /// A number that is used again stands for new code. Its constants are young, although the chunks
