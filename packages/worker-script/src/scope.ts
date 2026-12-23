@@ -9,6 +9,7 @@ import type {
   WorkerStartParams,
   WorkerUpstreamMessage,
 } from "@kitesurf/jsrpc-types/dedicated-worker";
+import { installCompressionStreams } from "@kitesurf/page-script/compression-streams";
 import { installMessageChannel } from "@kitesurf/page-script/message-channel";
 import { holdsSharedMemory } from "@kitesurf/page-script/shared-memory";
 
@@ -488,6 +489,7 @@ export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]
   installWorkerClock(params.timeOrigin);
   installUncaughtReporting();
   installMessageChannel(scope, () => MessageEventClass);
+  installCompressionStreams(scope);
 }
 
 function illegalConstructor(name: string): { prototype: object } {

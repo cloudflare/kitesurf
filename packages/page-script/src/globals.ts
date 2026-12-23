@@ -24,6 +24,7 @@ import { installWebSocketFacade } from "./websocket.ts";
 import { installEventSource } from "./event-source.ts";
 import { installWorker } from "./dedicated-worker.ts";
 import { installMessageChannel } from "./message-channel.ts";
+import { installCompressionStreams } from "./compression-streams.ts";
 import {
   DEFAULT_VIEWPORT_HEIGHT_PX,
   DEFAULT_VIEWPORT_WIDTH_PX,
@@ -5057,6 +5058,8 @@ export function installGlobals(
         });
       }
     } catch {}
+
+    installCompressionStreams(globalThis, ks_bridge_buffer_bytes);
 
     const ownConstructorNames = [
       "ReadableStream",
