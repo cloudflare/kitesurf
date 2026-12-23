@@ -120,7 +120,7 @@ fn align_of(s: &BoxStyle, container: &BoxStyle) -> (AlignValue, bool, AlignValue
 }
 
 fn check(s: &BoxStyle) -> Result<(), Refusal> {
-    if s.direction == Direction::Rtl || s.writing_mode.is_vertical() {
+    if s.writing_mode.is_vertical() {
         return Err(Refusal::Direction);
     }
     if matches!(s.position, PositionKind::Absolute | PositionKind::Fixed) {
@@ -167,7 +167,7 @@ fn check_item(s: &BoxStyle, replaced: bool, table: bool) -> Result<(), Refusal> 
     if matches!(s.position, PositionKind::Absolute | PositionKind::Fixed) {
         return Err(Refusal::ItemPosition);
     }
-    if s.writing_mode.is_vertical() || s.direction == Direction::Rtl {
+    if s.writing_mode.is_vertical() {
         return Err(Refusal::ItemDirection);
     }
     if s.aspect_ratio.is_some() {
@@ -915,9 +915,15 @@ impl Grid {
                 }
             }
         }
+        let rtl = dir == Direction::Rtl;
         for l in &self.laid {
+            let x = if rtl {
+                width - (l.x + l.rect_width)
+            } else {
+                l.x
+            };
             self.rects.push(PhysicalRect {
-                x: l.x + l.rel_x,
+                x: x + l.rel_x,
                 y: l.y + l.rel_y,
                 width: l.rect_width,
                 height: l.rect_height,

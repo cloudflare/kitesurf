@@ -61,7 +61,7 @@ impl ItemSizes for Answers<'_, '_> {
         self.at += 1;
         let mut space = self.space.clone();
         space.writing_mode = WritingMode::HorizontalTb;
-        space.direction = Direction::Ltr;
+        space.direction = self.children[n].1.direction;
         space.annotation_space = 0.0;
         space.orthogonal = false;
         space.ignore_preferred_inline = false;
@@ -201,7 +201,7 @@ pub fn grid_report(engine: &LayoutEngine, doc: &Document, text: &mut TextContext
                 content_w,
                 content_h.max(0.0),
                 WritingMode::HorizontalTb,
-                Direction::Ltr,
+                s.direction,
                 false,
             ),
             intrinsic: 0,
