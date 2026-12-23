@@ -714,7 +714,7 @@ impl ShapeTable {
                 None => self.transition(next, atom, flags),
             };
             if next == ShapeId::DICT {
-                return None;
+                return Some(ShapeId::DICT);
             }
         }
         Some(next)

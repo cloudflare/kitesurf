@@ -303,10 +303,11 @@ fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {
     false
 }
 
-/// Work charged for comparing two strings: one unit per compared code unit.
+/// Work charged for comparing long strings; short comparisons stay free for catch blocks.
 #[inline]
 pub(crate) fn string_compare_work(left: u32, right: u32) -> u64 {
-    u64::from(left.min(right)).max(1)
+    let min = left.min(right);
+    if min <= 256 { 0 } else { u64::from(min) }
 }
 
 /// Charges fuel before comparing two string texts, then returns whether they are equal.
@@ -318,9 +319,10 @@ pub(crate) fn string_eq_checked(
     if left == right {
         return Ok(true);
     }
-    let len = vm.heap.strings.len(left);
-    let rlen = vm.heap.strings.len(right);
-    vm.charge_work(string_compare_work(len, rlen))?;
+    let work = string_compare_work(vm.heap.strings.len(left), vm.heap.strings.len(right));
+    if work > 0 {
+        vm.charge_work(work)?;
+    }
     Ok(vm.heap.strings.same_text(left, right))
 }
 

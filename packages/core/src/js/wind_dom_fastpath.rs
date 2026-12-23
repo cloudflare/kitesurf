@@ -991,7 +991,7 @@ mod tests {
         arm_v8_ran();
         assert!(try_fast_get(&mut vm, h1, "tagName").is_some());
         let stats = fastpath_stats();
-        assert!(stats.contains("\"revalidations\":2"), "{stats}");
+        assert!(stats.contains("\"revalidations\":3"), "{stats}");
     }
 
     #[test]

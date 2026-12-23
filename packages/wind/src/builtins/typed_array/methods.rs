@@ -820,11 +820,7 @@ pub(super) fn has_iter_index(vm: &mut Vm, this: Value, index: u32) -> R<bool> {
     Ok(!data.detached && !parts.oob && index < parts.view.length)
 }
 
-fn refresh_view(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-) -> R<(ResolvedView, u32)> {
+fn refresh_view(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> R<(ResolvedView, u32)> {
     let parts = resolve_ta(vm, this)?;
     sync_external_buffer(vm, host, parts.buf);
     let parts = resolve_ta(vm, this)?;
@@ -929,7 +925,11 @@ pub(super) fn ta_includes(
     let search = arg(args, 0);
     let (parts, valid_len) = refresh_view(vm, host, this)?;
     if search.is_undefined() {
-        return Ok(if from < len && valid_len < len { TRUE } else { FALSE });
+        return Ok(if from < len && valid_len < len {
+            TRUE
+        } else {
+            FALSE
+        });
     }
     let Some(target) = search_element(vm, parts.kind, search, true) else {
         return Ok(FALSE);

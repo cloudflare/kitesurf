@@ -568,7 +568,7 @@ impl Vm {
     /// Spends native work from the back-edge fuel and fails like an exhausted loop once it is
     /// gone, so builtins that loop in Rust stay under the same deterministic budget.
     pub(crate) fn charge_work(&mut self, units: u64) -> Result<(), JsError> {
-        if self.fuel == u64::MAX {
+        if units == 0 || self.fuel == u64::MAX {
             return Ok(());
         }
         let total = self.work_remainder.saturating_add(units);

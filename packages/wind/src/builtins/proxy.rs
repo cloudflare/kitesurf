@@ -263,7 +263,10 @@ fn get_trap(
     atom: Atom,
 ) -> R<Option<Value>> {
     let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
-        return Err(err(ErrorKind::RangeError, "Maximum call stack size exceeded"));
+        return Err(err(
+            ErrorKind::RangeError,
+            "Maximum call stack size exceeded",
+        ));
     };
     let vm = &mut *guard.vm;
     let value = object_get(vm, host, handler, atom, handler)?;
