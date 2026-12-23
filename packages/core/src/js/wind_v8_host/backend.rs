@@ -186,10 +186,8 @@ pub(crate) fn v8_error_to_wind(vm: &mut Vm, shared: &SharedRef, error: &JsValue)
     shared
         .borrow_mut()
         .record_v8_error(converted.clone(), error);
-    if error.is_object() || error.is_function() {
-        let thrown = v8_to_wind(vm, shared, error);
-        vm.record_thrown_value(converted.clone(), thrown);
-    }
+    let thrown = v8_to_wind(vm, shared, error);
+    vm.record_thrown_value(converted.clone(), thrown);
     converted
 }
 
