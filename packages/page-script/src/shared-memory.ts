@@ -18,11 +18,11 @@ export function holdsSharedMemory(value: unknown): boolean {
       continue;
     }
     if (item instanceof ArrayBuffer) continue;
-    if (item instanceof Map) {
+    if (item instanceof globalThis.Map) {
       for (const [key, entry] of item) stack.push(key, entry);
       continue;
     }
-    if (item instanceof Set) {
+    if (item instanceof globalThis.Set) {
       for (const entry of item) stack.push(entry);
       continue;
     }

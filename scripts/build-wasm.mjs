@@ -14,11 +14,11 @@ import {
   mkdirSync,
   renameSync,
 } from "node:fs";
-import { copyFileSync } from "node:fs";
 import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getPatchedVendorCrates } from "./get-patched-vendor-crates.mjs";
 import { WASM_BINDGEN_VERSION, getWasmBindgen } from "./get-wasm-bindgen.mjs";
+import { OWN_COLLECTIONS } from "./own-collections.mjs";
 import { getWasmOpt } from "./wasm-opt.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -441,7 +441,11 @@ console.log("[build-wasm] post-pass: capture queueMicrotask for the futures exec
 }
 
 console.log("[build-wasm] cp kitesurf_core.js → kitesurf_core.glue.js");
-copyFileSync(resolve(PKG_DIR, "kitesurf_core.js"), resolve(PKG_DIR, "kitesurf_core.glue.js"));
+// The page isolate loads this copy beside the page's own scripts.
+writeFileSync(
+  resolve(PKG_DIR, "kitesurf_core.glue.js"),
+  OWN_COLLECTIONS + readFileSync(resolve(PKG_DIR, "kitesurf_core.js"), "utf8"),
+);
 
 console.log("[build-wasm] emit kitesurf_core.glue.d.ts");
 const glueDts = `// Companion declaration for kitesurf_core.glue.js (verbatim copy of

@@ -124,6 +124,7 @@ js_library(
     srcs = [
         "get-patched-vendor-crates.mjs",
         "get-wasm-bindgen.mjs",
+        "own-collections.mjs",
         "wasm-opt.mjs",
     ],
     visibility = [
@@ -136,6 +137,12 @@ js_library(
 js_library(
     name = "declaration_twin_guard",
     srcs = ["declaration-twin-guard.mjs"],
+    visibility = ["//visibility:public"],
+)
+
+js_library(
+    name = "own_collections",
+    srcs = ["own-collections.mjs"],
     visibility = ["//visibility:public"],
 )
 

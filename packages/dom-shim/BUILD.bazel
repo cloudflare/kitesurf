@@ -47,6 +47,7 @@ js_binary(
         ":node_modules/esbuild",
         ":node_modules/vite",
         "//scripts:declaration_twin_guard",
+        "//scripts:own_collections",
     ],
     entry_point = "scripts/build.mjs",
 )

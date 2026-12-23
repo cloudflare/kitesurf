@@ -1090,13 +1090,13 @@ export function installGlobals(
             }
             return false;
           }
-          if (objectValue instanceof Map) {
+          if (objectValue instanceof globalThis.Map) {
             for (const [k, v] of objectValue) {
               if (findNode(k, seen, budget) || findNode(v, seen, budget)) return true;
             }
             return false;
           }
-          if (objectValue instanceof Set) {
+          if (objectValue instanceof globalThis.Set) {
             for (const v of objectValue) {
               if (findNode(v, seen, budget)) return true;
             }
@@ -2732,7 +2732,7 @@ export function installGlobals(
     ]) {
       ksGlobal.CSS[unit] = (value: number) => new built.CSSUnitValue(value, unit);
     }
-    class Highlight extends Set<unknown> {
+    class Highlight extends globalThis.Set<unknown> {
       priority = 0;
       type = "highlight";
       constructor(...ranges: unknown[]) {
@@ -2742,7 +2742,7 @@ export function installGlobals(
         return "Highlight";
       }
     }
-    class HighlightRegistry extends Map<string, Highlight> {
+    class HighlightRegistry extends globalThis.Map<string, Highlight> {
       set(name: string, highlight: Highlight) {
         if (!(highlight instanceof Highlight)) {
           throw new TypeError("HighlightRegistry.set: value is not a Highlight");
@@ -3474,7 +3474,7 @@ export function installGlobals(
           return {
             track: track || null,
             replaceTrack: async (_t) => {},
-            getStats: async () => new Map(),
+            getStats: async () => new globalThis.Map(),
             getParameters: () => ({ encodings: [] }),
             setParameters: async (_p) => {},
           };
@@ -3484,7 +3484,7 @@ export function installGlobals(
           return {
             mid: null,
             sender: { track: null, replaceTrack: async () => {} },
-            receiver: { track: null, getStats: async () => new Map() },
+            receiver: { track: null, getStats: async () => new globalThis.Map() },
             direction: "sendrecv",
             currentDirection: null,
             stop() {},
@@ -3500,7 +3500,7 @@ export function installGlobals(
           return [];
         }
         async getStats() {
-          return new Map();
+          return new globalThis.Map();
         }
         getConfiguration() {
           return this._config;
