@@ -47,6 +47,8 @@ pub(super) const STYLE_PLACES_ITEMS: u8 = 1 << 4;
 pub(super) struct SweepStyle {
     /// The element name that `role` is for. Elements of other kinds can share a computed style.
     tag: LocalName,
+    /// The element's `content-visibility` is `auto`, which the old engine lays out.
+    auto_visibility: bool,
     pub(super) role: Role,
     pub(super) flags: u8,
     pub(super) hash: u64,
@@ -90,9 +92,13 @@ impl<'a> Styles<'a> {
         let id = *self.ids.entry(key as usize).or_insert(next);
         if id == next {
             let style = extract_box_style(computed);
+            let auto_visibility =
+                *computed.get_content_visibility() == style::values::computed::ContentVisibility::Auto;
+            let role = if auto_visibility { Role::Island } else { role_of(el, &style) };
             self.list.push(SweepStyle {
                 tag: el.local_name.clone(),
-                role: role_of(el, &style),
+                auto_visibility,
+                role,
                 flags: flags_of(&style),
                 hash: style.hash64(),
                 address: key as usize,
@@ -102,7 +108,7 @@ impl<'a> Styles<'a> {
         } else if self.list[id as usize].tag != el.local_name {
             let entry = &mut self.list[id as usize];
             entry.tag = el.local_name.clone();
-            entry.role = role_of(el, &entry.style);
+            entry.role = if entry.auto_visibility { Role::Island } else { role_of(el, &entry.style) };
         }
         Some(id)
     }
