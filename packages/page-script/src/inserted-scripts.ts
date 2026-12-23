@@ -36,7 +36,7 @@ import {
   reportBlocked,
   reportOnly,
 } from "./script-policy.ts";
-import { state } from "./state.ts";
+import { getDocumentBaseUrl, state } from "./state.ts";
 
 // Bound Boa parse input by bytes, and fetches by a count far past any chunk graph (large
 // apps insert ~70): the byte budget only applies after a fetch, and every element gets its
@@ -68,7 +68,7 @@ async function runBaked(module: string): Promise<void> {
 
 function resolveUrl(src: string): string | null {
   try {
-    return new URL(src, state.documentUrl || state.pageUrl || undefined).toString();
+    return new URL(src, getDocumentBaseUrl() || undefined).toString();
   } catch {
     return null;
   }
@@ -471,7 +471,7 @@ function runInsertedModuleScript(info: InsertedScriptInfo): void {
         parser: false,
       });
       holdsAttributes = true;
-      await ks_import(url, state.pageUrl || "about:blank");
+      await ks_import(url, getDocumentBaseUrl() || "about:blank");
       ok = true;
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);

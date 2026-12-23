@@ -28,7 +28,7 @@ import {
   streamCancel,
   streamGetReader,
 } from "./native-http.ts";
-import { ksGlobal, ksGlobalByKey, state } from "./state.ts";
+import { getDocumentBaseUrl, ksGlobal, ksGlobalByKey, state } from "./state.ts";
 import { takeTrustedRequestMeta } from "./trusted-fetch.ts";
 import { routeViaSession } from "./session-outbound.ts";
 import { extractMimeType, serializeMimeType, setBlobMimeType } from "./mime-type.ts";
@@ -762,9 +762,10 @@ function resolveRequestInput(input: unknown): unknown {
   if (isObjectLike(input) && isRequestInstance(input)) return input;
   if (typeof input === "string" || isObjectLike(input)) {
     const text = String(input);
-    if (state.pageUrl) {
+    const baseUrl = getDocumentBaseUrl();
+    if (baseUrl) {
       try {
-        return new URL(text, state.pageUrl).toString();
+        return new URL(text, baseUrl).toString();
       } catch {
         return text;
       }
@@ -778,7 +779,7 @@ function requestUrlHasCredentials(resolvedInput: unknown): boolean {
   if (typeof resolvedInput !== "string" && !(resolvedInput instanceof URL)) return false;
   let url: URL;
   try {
-    url = new URL(String(resolvedInput), state.pageUrl || undefined);
+    url = new URL(String(resolvedInput), getDocumentBaseUrl() || undefined);
   } catch {
     // The native constructor reports a URL it cannot parse.
     return false;
@@ -1539,8 +1540,7 @@ function wrapResponseStatics(target: object, RealResponse: typeof Response): voi
         // Fetch resolves the URL against the document's base URL; the native static does not.
         let resolvedUrl: string | URL = url;
         try {
-          resolvedUrl = new URL(String(url), state.document?.baseURI || state.pageUrl || undefined)
-            .href;
+          resolvedUrl = new URL(String(url), getDocumentBaseUrl() || undefined).href;
         } catch {}
         const response = nativeReflectApply(realRedirect, RealResponse, [
           resolvedUrl,
@@ -2701,7 +2701,8 @@ export function installFetchShim(): void {
     if (!(isObjectLike(input) && isRequestInstance(input))) {
       if (typeof input === "string" || isObjectLike(input)) {
         const text = String(input);
-        resolved = (state.pageUrl ? new URL(text, state.pageUrl).toString() : text) as typeof input;
+        const baseUrl = getDocumentBaseUrl();
+        resolved = (baseUrl ? new URL(text, baseUrl).toString() : text) as typeof input;
       }
     }
     const inputRequest =
