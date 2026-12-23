@@ -126,34 +126,30 @@ impl DomHandle {
             margin_bottom,
             margin_left,
         );
-        // Set before the layout passes it protects: the resolve below and the print-viewport
-        // `ensure_layout` end with an eviction scan.
-        let entry_print = {
+        // Set before the layout pass it protects: the settle below ends with an eviction scan.
+        let (entry_print, viewport_changed) = {
             let mut doc = self.doc.try_borrow_mut().ok()?;
             let entry_print = doc.dom.is_print_media();
             doc.dom.set_media_type(true);
             doc.layout
                 .set_inline_keep_extent(Some((0.0, max_printed_height(content_height) as f32)));
             doc.layout.set_inline_eviction_enabled(false);
-            entry_print
+            let viewport_changed = !viewport_matches(&doc, content_width, content_height);
+            if viewport_changed {
+                doc.set_viewport_with_scale(
+                    content_width as f32,
+                    content_height as f32,
+                    1.0,
+                    emulated_color_scheme(),
+                );
+            }
+            (entry_print, viewport_changed)
         };
-        if !entry_print {
+        if !entry_print || viewport_changed {
             self.layout_dirty.set(true);
         }
         self.resolve_until_images_settle();
         let mut doc = self.doc.try_borrow_mut().ok()?;
-        if !viewport_matches(&doc, content_width, content_height) {
-            doc.set_viewport_with_scale(
-                content_width as f32,
-                content_height as f32,
-                1.0,
-                emulated_color_scheme(),
-            );
-            drop(doc);
-            self.layout_dirty.set(true);
-            self.ensure_layout();
-            doc = self.doc.try_borrow_mut().ok()?;
-        }
         let bands = compute_page_bands(&mut doc, content_height);
         drop(doc);
         Some(PdfSceneStream {
@@ -222,10 +218,10 @@ impl DomHandle {
 
     /// Records the PDF scenes of the document laid out at the paper box.
     fn record_pdf_scenes_at(&self, content_w: u32, content_h: u32) -> Option<Vec<u8>> {
-        self.resolve_until_images_settle();
         if !self.fit_print_viewport(content_w, content_h) {
             return None;
         }
+        self.resolve_until_images_settle();
 
         let mut doc = self.doc.try_borrow_mut().ok()?;
         let (Ok(mut fonts), Ok(mut images)) = (
@@ -253,7 +249,7 @@ impl DomHandle {
         scenes.ok()
     }
 
-    /// Lays the document out at the paper box. Returns false when the document is
+    /// Sets the paper box as the viewport. Returns false when the document is
     /// already borrowed.
     fn fit_print_viewport(&self, content_w: u32, content_h: u32) -> bool {
         let Ok(mut doc) = self.doc.try_borrow_mut() else {
@@ -270,7 +266,6 @@ impl DomHandle {
         );
         drop(doc);
         self.layout_dirty.set(true);
-        self.ensure_layout();
         true
     }
 
