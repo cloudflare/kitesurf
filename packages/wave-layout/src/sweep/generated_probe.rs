@@ -10,7 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use style::selector_parser::PseudoElement;
 use style::values::computed::Display as StyloDisplay;
 use wave_dom::flat_tree::for_each_flat_child;
-use wave_dom::{Document, NodeId};
+use wave_dom::{Document, NaturalSize, NodeId};
 
 use super::generated::{
     Marker, MarkerKind, Pseudo, Walker, HAS_AFTER, HAS_BEFORE, HAS_MARKER, REFUSALS,
@@ -41,6 +41,7 @@ enum OldChild {
     Image {
         style: StyleId,
         inside: bool,
+        natural: NaturalSize,
     },
     Other,
 }
@@ -55,6 +56,7 @@ enum OldMarker {
     Image {
         style: StyleId,
         inside: bool,
+        natural: NaturalSize,
     },
 }
 
@@ -78,6 +80,7 @@ impl GeneratedProbe {
         let mut walker = Walker::new(doc);
         let mut counts = [0u32; REFUSALS.len()];
         let (mut asked, mut handled, mut equal) = (0u32, 0u32, 0u32);
+        let mut summaries = 0u32;
         let mut differences = Vec::new();
         let mut buffer = String::new();
         let mut seen = FxHashSet::default();
@@ -94,6 +97,7 @@ impl GeneratedProbe {
             asked: &mut asked,
             handled: &mut handled,
             equal: &mut equal,
+            summaries: &mut summaries,
             differences: &mut differences,
         };
         run.children(doc.root(), 0);
@@ -132,7 +136,7 @@ impl GeneratedProbe {
         let mut report = String::from("{");
         let _ = write!(
             report,
-            "\"asked\":{asked},\"handled\":{handled},\"equal\":{equal}"
+            "\"asked\":{asked},\"handled\":{handled},\"equal\":{equal},\"summaries\":{summaries}"
         );
         report.push_str(",\"refusals\":{");
         for (index, refusal) in REFUSALS.iter().enumerate() {
@@ -180,6 +184,7 @@ struct Run<'a> {
     asked: &'a mut u32,
     handled: &'a mut u32,
     equal: &'a mut u32,
+    summaries: &'a mut u32,
     differences: &'a mut Vec<String>,
 }
 
@@ -208,7 +213,7 @@ impl Run<'_> {
             })
             .unwrap_or(false);
         if display_none {
-            self.walker.leave(node);
+            self.leave(node);
             return;
         }
         if flags & HAS_BEFORE != 0 {
@@ -223,7 +228,14 @@ impl Run<'_> {
         if flags & HAS_AFTER != 0 {
             self.pseudo(node, PseudoElement::After);
         }
-        self.walker.leave(node);
+        self.leave(node);
+    }
+
+    fn leave(&mut self, node: NodeId) {
+        let summary = self.walker.leave(node);
+        if !summary.is_empty() {
+            *self.summaries += 1;
+        }
     }
 
     fn marker(&mut self, node: NodeId) {
@@ -296,16 +308,22 @@ impl Run<'_> {
                     ),
                 }
             }
-            Marker::Image { style, inside, .. } => {
+            Marker::Image {
+                style,
+                inside,
+                natural,
+            } => {
                 *self.handled += 1;
                 let expected_style = self.walker.style(style);
                 match old {
                     Some(OldMarker::Image {
                         style: old_style,
                         inside: old_inside,
+                        natural: old_natural,
                     }) => {
                         let same = self.boxes.style_by_id(old_style) == expected_style
-                            && old_inside == inside;
+                            && old_inside == inside
+                            && old_natural == natural;
                         if same {
                             *self.equal += 1;
                         } else {
@@ -461,7 +479,15 @@ fn to_old_marker(child: OldChild) -> Option<OldMarker> {
             outside,
             symbol,
         }),
-        OldChild::Image { style, inside } => Some(OldMarker::Image { style, inside }),
+        OldChild::Image {
+            style,
+            inside,
+            natural,
+        } => Some(OldMarker::Image {
+            style,
+            inside,
+            natural,
+        }),
         OldChild::Other => None,
     }
 }
@@ -469,6 +495,15 @@ fn to_old_marker(child: OldChild) -> Option<OldMarker> {
 fn push_diff(differences: &mut Vec<String>, line: String) {
     if differences.len() < MAX_LISTED {
         differences.push(line);
+    }
+}
+
+fn natural_of(boxes: &BoxTree, id: crate::BoxId) -> NaturalSize {
+    let meta = boxes.meta(id);
+    NaturalSize {
+        width: meta.natural_width,
+        height: meta.natural_height,
+        aspect_ratio: meta.aspect_ratio,
     }
 }
 
@@ -516,6 +551,7 @@ fn gather(boxes: &BoxTree, doc: &Document) -> Gathered {
                         OldMarker::Image {
                             style: node.style_id,
                             inside: style.position == crate::style_extract::PositionKind::Static,
+                            natural: natural_of(boxes, id),
                         },
                     );
                 }
@@ -593,6 +629,7 @@ fn gather(boxes: &BoxTree, doc: &Document) -> Gathered {
                 entry.children.push(OldChild::Image {
                     style: child_node.style_id,
                     inside: style.position == crate::style_extract::PositionKind::Static,
+                    natural: natural_of(boxes, child),
                 });
                 continue;
             }

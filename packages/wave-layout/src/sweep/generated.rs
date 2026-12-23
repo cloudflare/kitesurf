@@ -63,7 +63,7 @@ pub(crate) struct Text {
 }
 
 impl Text {
-    pub(crate) fn slice<'a>(self, buffer: &'a str) -> &'a str {
+    pub(crate) fn slice(self, buffer: &str) -> &str {
         &buffer[self.start as usize..self.end as usize]
     }
 }
@@ -117,6 +117,29 @@ impl PseudoOut {
     }
 }
 
+/// What a skipped subtree changes in the state after it. The first version gives counter and
+/// enclosing list deltas, quote depth and prescan budget; loose list items are not included.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Summary {
+    pub(crate) counters: Vec<(String, i32)>,
+    pub(crate) lists: Vec<(NodeId, i32)>,
+    pub(crate) quotes: i32,
+    pub(crate) budget: i32,
+}
+
+impl Summary {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.counters.is_empty() && self.lists.is_empty() && self.quotes == 0 && self.budget == 0
+    }
+}
+
+struct SummaryFrame {
+    counters: Vec<(String, i32)>,
+    lists: Vec<(NodeId, i32)>,
+    quotes: u32,
+    budget: usize,
+}
+
 /// The walker and the state that a stopped sweep needs to go on.
 pub(crate) struct Walker<'a> {
     doc: &'a Document,
@@ -127,6 +150,7 @@ pub(crate) struct Walker<'a> {
     current_ordinal: i32,
     quote_depth: u32,
     styles: Vec<BoxStyle>,
+    frames: Vec<SummaryFrame>,
 }
 
 impl<'a> Walker<'a> {
@@ -140,6 +164,7 @@ impl<'a> Walker<'a> {
             current_ordinal: 0,
             quote_depth: 0,
             styles: Vec::new(),
+            frames: Vec::new(),
         }
     }
 
@@ -154,8 +179,38 @@ impl<'a> Walker<'a> {
         id
     }
 
+    fn touch_counter(&mut self, name: &str) {
+        let value = self.counters.value(name);
+        for frame in &mut self.frames {
+            if !frame.counters.iter().any(|(known, _)| known == name) {
+                frame.counters.push((name.to_owned(), value));
+            }
+        }
+    }
+
+    fn touch_list(&mut self, owner: NodeId, value: i32) {
+        for frame in &mut self.frames {
+            if !frame.lists.iter().any(|(known, _)| *known == owner) {
+                frame.lists.push((owner, value));
+            }
+        }
+    }
+
+    fn touch_ops(&mut self, ops: &[CounterOp]) {
+        for op in ops {
+            let name = op.name();
+            self.touch_counter(name);
+        }
+    }
+
     /// Enter an element in document order. The returned flags say what it can generate.
     pub(crate) fn enter(&mut self, node: NodeId) -> u8 {
+        self.frames.push(SummaryFrame {
+            counters: Vec::new(),
+            lists: Vec::new(),
+            quotes: self.quote_depth,
+            budget: self.budget,
+        });
         let Some(el) = self.doc.element(node) else {
             self.counters.enter_element(node, &[], false, false);
             return 0;
@@ -199,7 +254,11 @@ impl<'a> Walker<'a> {
             return 0;
         }
         let ops = self.element_ops(node, name, has_ops);
+        self.touch_ops(&ops);
         let ordinal = if is_list_item {
+            if let Some((owner, value)) = self.ordinals.list() {
+                self.touch_list(owner, value);
+            }
             let step = list_item_step(&ops);
             let fixed = list_item_fixed(self.doc, node, &ops);
             Some(
@@ -283,10 +342,37 @@ impl<'a> Walker<'a> {
         ops
     }
 
-    /// Leave an element after all of its children and its `::after`.
-    pub(crate) fn leave(&mut self, node: NodeId) {
+    /// Leave an element after all of its children and its `::after`, and return what its
+    /// subtree changed in the state after it.
+    pub(crate) fn leave(&mut self, node: NodeId) -> Summary {
         self.counters.exit_element(node);
         self.ordinals.exit(node);
+        let Some(frame) = self.frames.pop() else {
+            return Summary::default();
+        };
+        let mut summary = Summary {
+            quotes: self.quote_depth as i32 - frame.quotes as i32,
+            budget: frame.budget as i32 - self.budget as i32,
+            ..Summary::default()
+        };
+        for (name, before) in frame.counters {
+            let delta = self.counters.value(&name) - before;
+            if delta != 0 {
+                summary.counters.push((name, delta));
+            }
+        }
+        for (owner, before) in frame.lists {
+            let after = self
+                .ordinals
+                .list()
+                .filter(|(known, _)| *known == owner)
+                .map_or(before, |(_, value)| value);
+            let delta = after - before;
+            if delta != 0 {
+                summary.lists.push((owner, delta));
+            }
+        }
+        summary
     }
 
     /// The text and style of `::before` or `::after` of `node`.
@@ -312,7 +398,11 @@ impl<'a> Walker<'a> {
         }
         let is_list_item = style.display == DisplayMode::ListItem || style.is_inline_list_item();
         let ops = counter_ops_from_computed(&computed);
+        self.touch_ops(&ops);
         let ordinal = if is_list_item {
+            if let Some((owner, value)) = self.ordinals.list() {
+                self.touch_list(owner, value);
+            }
             self.ordinals
                 .next_item(Some(node), list_item_step(&ops), list_item_set(&ops))
         } else {
@@ -384,13 +474,12 @@ impl<'a> Walker<'a> {
             || (style.is_inline_list_item() && style.display != DisplayMode::InlineBlock);
         let symbol = symbol_list_style(&marker_style);
         let text = format_marker(&marker_style, ordinal, &mut self.author).unwrap_or_default();
-        self.marker_box(style, None, inside, text, None, symbol, out)
+        self.marker_box(style, inside, text, None, symbol, out)
     }
 
     fn marker_box(
         &mut self,
         base: &BoxStyle,
-        marker_pseudo: Option<&BoxStyle>,
         inside: bool,
         mut text: String,
         image: Option<NaturalSize>,
@@ -400,7 +489,6 @@ impl<'a> Walker<'a> {
         if image.is_none() && text.is_empty() {
             return Marker::Nothing;
         }
-        let base = marker_pseudo.unwrap_or(base);
         let text_style = inline_text_style(base);
         if let Some(natural) = image {
             let style = marker_image_style(&text_style, inside);
@@ -495,15 +583,8 @@ impl<'a> Walker<'a> {
         );
         let ordinal = self.current_ordinal;
         let text = format_marker(&marker_style, ordinal, &mut self.author).unwrap_or_default();
-        self.marker_box(
-            &style,
-            marker_pseudo.as_ref(),
-            inside,
-            text,
-            image,
-            symbol,
-            out,
-        )
+        let base = marker_pseudo.as_ref().unwrap_or(&style);
+        self.marker_box(base, inside, text, image, symbol, out)
     }
 
     fn eval_content(
