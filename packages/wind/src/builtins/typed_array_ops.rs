@@ -8,7 +8,7 @@ pub mod data_view;
 
 use core::cmp::Ordering;
 
-use memchr::memchr;
+use memchr::{memchr, memrchr};
 
 use data_view::{to_int32, to_uint8_clamp};
 
@@ -324,6 +324,16 @@ pub fn includes(buffer: &Buf, view: &View, value: TypedElement, from: u32) -> Re
     search(buffer, view, value, from, true)
 }
 
+/// Finds the last element strictly equal to `value` at or before `from`.
+pub fn last_index_of(
+    buffer: &Buf,
+    view: &View,
+    value: TypedElement,
+    from: u32,
+) -> Res<Option<u32>> {
+    reverse_search(buffer, view, value, from, false)
+}
+
 fn search(
     buffer: &Buf,
     view: &View,
@@ -345,6 +355,36 @@ fn search(
     }
     let size = kind.elem_size() as usize;
     for index in from as usize..view.length as usize {
+        let start = offset + index * size;
+        let element = element_from_bits(kind, read_le(&buffer.bytes[start..start + size]));
+        if element_equal(element, value, same_value_zero) {
+            return Ok(Some(index as u32));
+        }
+    }
+    Ok(None)
+}
+
+fn reverse_search(
+    buffer: &Buf,
+    view: &View,
+    value: TypedElement,
+    from: u32,
+    same_value_zero: bool,
+) -> Res<Option<u32>> {
+    let (kind, offset, _) = checked_view(buffer, view)?;
+    if view.length == 0 {
+        return Ok(None);
+    }
+    let last = from.min(view.length - 1);
+    if kind.elem_size() == 1 {
+        let Some(byte) = search_byte(kind, value) else {
+            return Ok(None);
+        };
+        let end = offset + last as usize + 1;
+        return Ok(memrchr(byte, &buffer.bytes[offset..end]).map(|rel| rel as u32));
+    }
+    let size = kind.elem_size() as usize;
+    for index in (0..=last as usize).rev() {
         let start = offset + index * size;
         let element = element_from_bits(kind, read_le(&buffer.bytes[start..start + size]));
         if element_equal(element, value, same_value_zero) {
@@ -426,8 +466,9 @@ fn compare_numbers(left: f64, right: f64) -> Ordering {
 mod tests {
     use super::{
         Buf, Res, TypedArrayKind as K, TypedElement as E, View, copy_within as copy,
-        fill as put_fill, get_elem as get, includes as has, index_of as find, reverse as rev,
-        set_elem as set, set_from_slice as put, sort_numeric as sort,
+        fill as put_fill, get_elem as get, includes as has, index_of as find,
+        last_index_of as rfind, reverse as rev, set_elem as set, set_from_slice as put,
+        sort_numeric as sort,
     };
     use crate::error::ErrorKind::{self, RangeError, TypeError};
 
@@ -540,6 +581,9 @@ mod tests {
         assert_eq!(find(&buf, &bytes, n(2.0), 0).unwrap(), Some(1));
         assert_eq!(find(&buf, &bytes, n(2.0), 2).unwrap(), Some(3));
         assert_eq!(has(&buf, &bytes, n(9.0), 0).unwrap(), None);
+        assert_eq!(rfind(&buf, &bytes, n(2.0), 4).unwrap(), Some(3));
+        assert_eq!(rfind(&buf, &bytes, n(2.0), 2).unwrap(), Some(1));
+        assert_eq!(rfind(&buf, &bytes, n(2.0), 0).unwrap(), None);
         let signed = mk(K::Int8, 0, 3);
         put(&mut buf, &signed, 0, &[0x7F, 0x80, 0x00]).unwrap();
         assert_eq!(find(&buf, &signed, n(-128.0), 0).unwrap(), Some(1));
@@ -551,6 +595,9 @@ mod tests {
         assert_eq!(has(&buf, &floats, n(f64::NAN), 0).unwrap(), Some(0));
         assert_eq!(find(&buf, &floats, n(0.0), 0).unwrap(), Some(1));
         assert_eq!(find(&buf, &floats, n(1.5), 4).unwrap(), None);
+        assert_eq!(rfind(&buf, &floats, n(f64::NAN), 4).unwrap(), None);
+        assert_eq!(rfind(&buf, &floats, n(0.0), 4).unwrap(), Some(2));
+        assert_eq!(rfind(&buf, &floats, n(0.0), 1).unwrap(), Some(1));
     }
 
     #[test]
