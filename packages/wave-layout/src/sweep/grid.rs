@@ -164,7 +164,7 @@ fn check_item(s: &BoxStyle, replaced: bool, table: bool) -> Result<(), Refusal> 
     if table {
         return Err(Refusal::TableItem);
     }
-    if s.position != PositionKind::Static {
+    if matches!(s.position, PositionKind::Absolute | PositionKind::Fixed) {
         return Err(Refusal::ItemPosition);
     }
     if s.writing_mode.is_vertical() || s.direction == Direction::Rtl {
