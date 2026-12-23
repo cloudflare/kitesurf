@@ -18,6 +18,8 @@ import {
 import { localStorageOrigin } from "../state/local-storage.ts";
 import { changeLocalStorage } from "./storage-copies.ts";
 import { CdpInvalidParams } from "./domain.ts";
+import { mergeEgressHeaders, registerTargetHeaders } from "./target-headers-registry.ts";
+import { applyUserAgentToTarget } from "./page-session.ts";
 
 // Every field Protocol.Network.Cookie requires is emitted, so the compiler checks the contract
 // instead of an assertion hiding a gap.
@@ -43,10 +45,14 @@ export const networkDomain = defineDomain("Network", {
     "Network.setCacheDisabled": stub,
     "Network.setBypassServiceWorker": stub,
 
-    "Network.setUserAgentOverride": (ctx, req) => {
-      const ua = typeof req.params?.userAgent === "string" ? req.params.userAgent : "";
+    "Network.setUserAgentOverride": async (ctx, req) => {
+      const userAgent = typeof req.params?.userAgent === "string" ? req.params.userAgent : "";
       const resolved = resolveNetworkTarget(ctx, req.sessionId);
-      if (resolved) resolved.userAgentOverride = ua;
+      if (resolved) {
+        resolved.userAgentOverride = userAgent;
+        registerTargetHeaders(ctx.connectionId, resolved);
+        await applyUserAgentToTarget(ctx, resolved, userAgent);
+      }
       return {};
     },
 
@@ -59,7 +65,10 @@ export const networkDomain = defineDomain("Network", {
         sanitized[k] = v;
       }
       const resolved = resolveNetworkTarget(ctx, req.sessionId);
-      if (resolved) resolved.extraHttpHeaders = sanitized;
+      if (resolved) {
+        resolved.extraHttpHeaders = sanitized;
+        registerTargetHeaders(ctx.connectionId, resolved);
+      }
       return {};
     },
 
@@ -175,15 +184,9 @@ export const storageDomain = defineDomain("Storage", {
   },
 });
 
+/** The headers a target's egress carries: its extra headers with the User-Agent folded in. */
 export function effectiveExtraHeaders(t: TargetState): Record<string, string> {
-  if (!t.userAgentOverride) return t.extraHttpHeaders;
-  const merged: Record<string, string> = {};
-  for (const [k, v] of Object.entries(t.extraHttpHeaders)) {
-    if (k.toLowerCase() === "user-agent") continue;
-    merged[k] = v;
-  }
-  merged["user-agent"] = t.userAgentOverride;
-  return merged;
+  return mergeEgressHeaders(t.extraHttpHeaders, t.userAgentOverride);
 }
 
 // Protocol.Storage.StorageType. Chromium ignores names it does not know and fails only when no

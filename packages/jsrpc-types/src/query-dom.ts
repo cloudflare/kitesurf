@@ -374,6 +374,11 @@ export interface QueryDomMethods {
     args: { disabled: boolean };
     result: { ok?: boolean; disabled?: boolean };
   };
+  // Emulation.setUserAgentOverride for a loaded document: "" restores the default UA.
+  setUserAgent: {
+    args: { userAgent: string };
+    result: { ok?: boolean; userAgent?: string; error?: string };
+  };
   setLayoutMode: {
     args: { mode: string };
     result: { ok?: boolean; mode?: string; error?: string };

@@ -385,6 +385,7 @@ export class DedicatedWorkers {
         if (entry.dead) return;
         entry.handle = spawnDedicatedWorker(ctx.env, ctx.ctx, {
           connectionId: ctx.connectionId,
+          targetId: target.targetId,
           cookieKey,
           label,
           origin,

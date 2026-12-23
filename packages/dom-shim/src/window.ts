@@ -311,6 +311,9 @@ export function applyLocalCookieWrite(raw: unknown): void {
   setCookieString(parts.join("; "));
 }
 
+/** The User-Agent a document reports when nothing overrides it. */
+export const DEFAULT_USER_AGENT = "Kitesurf/0.0.1";
+
 const RAF_FALLBACK_DELAY_MS = 16;
 let rafFallbackFn: ((cb: (ts: number) => void) => unknown) | null = null;
 let cafFallbackFn: ((id: unknown) => void) | null = null;
@@ -528,7 +531,7 @@ function buildWindow(document: DocumentImpl) {
   };
 
   const navigator = {
-    userAgent: (opts && typeof opts.userAgent === "string" && opts.userAgent) || "Kitesurf/0.0.1",
+    userAgent: (opts && typeof opts.userAgent === "string" && opts.userAgent) || DEFAULT_USER_AGENT,
     appName: "Kitesurf",
     appVersion: "0.0.1",
     platform: "Cloudflare Workers",

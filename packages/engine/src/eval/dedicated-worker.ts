@@ -50,6 +50,8 @@ function isWorkerUpstreamMessage(value: unknown): value is WorkerUpstreamMessage
 
 export interface SpawnDedicatedWorkerOptions {
   connectionId: string;
+  /** The page target that created the worker, whose live egress headers the worker shares. */
+  targetId: string;
   cookieKey: string;
   label: string;
   origin: string;
@@ -180,6 +182,7 @@ export function spawnDedicatedWorker(
     mainLoaderId: opts.loaderId,
     extraHeaders: opts.extraHeaders,
     connectionId: opts.connectionId,
+    targetId: opts.targetId,
     cookieKey: opts.cookieKey,
   };
   const tailToken = crypto.randomUUID();

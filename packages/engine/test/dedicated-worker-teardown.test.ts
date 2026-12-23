@@ -66,6 +66,7 @@ function harness(
     ctx as unknown as ExecutionContext,
     {
       connectionId: "c1",
+      targetId: "t1",
       cookieKey: "k1",
       label: "worker-1",
       origin: "https://example.test",

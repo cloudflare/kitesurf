@@ -393,3 +393,33 @@ export function sessionOf(dctx: DispatchCtx, target: TargetState): PageSession {
 export function resolveSession(ctx: DispatchCtx, sessionId: string | undefined): PageSession {
   return sessionOf(ctx, resolveTarget(ctx, sessionId));
 }
+
+/**
+ * Pushes `method` to every live child frame of `target`, so a target-wide change reaches frame
+ * documents without a reload. A frame that has gone is not an error.
+ */
+export async function pushToChildFrames<M extends QueryDomMethod>(
+  target: TargetState,
+  method: M,
+  args: QueryDomArgs<M>,
+): Promise<void> {
+  const updates: Array<Promise<unknown>> = [];
+  for (const frame of target.frames.values()) {
+    if (!frame.pageScript || frame.detached) continue;
+    updates.push(stubQueryDom(frame.pageScript, method, args).catch(() => {}));
+  }
+  if (updates.length > 0) await Promise.allSettled(updates);
+}
+
+/**
+ * Pushes a User-Agent override to the target's loaded document and its child frames, so
+ * `navigator.userAgent` follows it without a navigation. An empty string restores the default.
+ */
+export async function applyUserAgentToTarget(
+  ctx: DispatchCtx,
+  target: TargetState,
+  userAgent: string,
+): Promise<void> {
+  await sessionOf(ctx, target).callIfLive.setUserAgent({ userAgent });
+  await pushToChildFrames(target, "setUserAgent", { userAgent });
+}

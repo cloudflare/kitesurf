@@ -163,6 +163,7 @@ import { determineReferrer, parseReferrerPolicy } from "@kitesurf/script-gate/re
 import { PageRendererManager, withTimeout } from "../eval/page-renderer.ts";
 import { headersToRecord, type NetworkEventTracker } from "./network-events.ts";
 import { effectiveExtraHeaders } from "./network.ts";
+import { registerTargetHeaders } from "./target-headers-registry.ts";
 import { isWorkerUpstreamEvent } from "./dedicated-workers.ts";
 import { isRecord } from "../guards.ts";
 import { classifyRequest } from "../request-blocker.ts";
@@ -1595,6 +1596,8 @@ async function navigatePage(
   ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "parent navigate");
   target.frames = new Map();
   target.frames.set(target.frameId, makeMainFrameState({ frameId: target.frameId, loaderId, url }));
+  // Republish the target's egress headers for this document generation.
+  registerTargetHeaders(ctx.connectionId, target);
 
   ctx.browser.networkEvents.setTargetAttribution(
     target.frameId,

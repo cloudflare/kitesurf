@@ -34,6 +34,7 @@ import { stopSceneStreams } from "./scene-stream.ts";
 import { cancelAndRemoveTargetWheelQueues, stopAndRemoveWheelQueue } from "./wheel-queue.ts";
 import { unregisterIsolateLimitListenersForTarget } from "../eval/limit-registry.ts";
 import { registerCookieJar, unregisterCookieJar, cookieKeyFor } from "./cookie-jar-registry.ts";
+import { registerTargetHeaders, unregisterTargetHeaders } from "./target-headers-registry.ts";
 
 const BROWSER_TARGET_ID = "browser";
 
@@ -471,6 +472,7 @@ export async function closeTargetInternal(ctx: DispatchCtx, id: string): Promise
     target.sessionStorage?.dispose();
     // A closed page cannot paint again; free its images and fonts now instead of at disconnect.
     dropTargetImages(ctx.connectionId, id);
+    unregisterTargetHeaders(ctx.connectionId, id);
   }
   const existed = ctx.browser.targets.delete(id);
   stopSceneStreams(ctx.browser, id);
@@ -576,6 +578,7 @@ export function createPageTarget(
     userAgentOverride: "",
   };
   ctx.browser.targets.set(targetId, t);
+  registerTargetHeaders(ctx.connectionId, t);
   return t;
 }
 

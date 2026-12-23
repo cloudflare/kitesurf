@@ -590,6 +590,7 @@ export const manifest = ${JSON.stringify(wasmBake ? wasmBake.manifest : {})};
     mainLoaderId,
     extraHeaders,
     connectionId: key.connectionId,
+    targetId: key.targetId,
     cookieKey: key.cookieKey ?? "",
     pixelFree,
   };

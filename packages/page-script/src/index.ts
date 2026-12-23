@@ -474,6 +474,7 @@ import {
   setInlineHandlerGate,
   ACTIVATION_EVENT_TYPES,
   activationListenerNodeIds,
+  DEFAULT_USER_AGENT,
 } from "./dom-shim.js";
 import type { BuildDocumentResult } from "./dom-shim.js";
 import { ksInternals } from "./internals.ts";
@@ -6638,6 +6639,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           disabled: state.scriptExecutionDisabled,
         } satisfies QueryDomResult<"setScriptExecutionDisabled">;
       }
+      case "setUserAgent":
+        return queryDomSetUserAgent(queryArgs);
       case "setSuppressBackgrounds":
         return queryDomSetSuppressBackgrounds(queryArgs);
       case "awaitPendingResources":
@@ -8171,6 +8174,18 @@ function queryDomSetMediaType(
       error: String((e && (e as Error).message) || e),
     } satisfies QueryDomResult<"setMediaType">;
   }
+}
+
+// navigator.userAgent follows a live override; an empty override restores the default.
+function queryDomSetUserAgent(queryArgs: Record<string, unknown>): QueryDomResult<"setUserAgent"> {
+  const requested = typeof queryArgs.userAgent === "string" ? queryArgs.userAgent : "";
+  const next = requested || DEFAULT_USER_AGENT;
+  const nav = state.window?.navigator;
+  if (!nav) {
+    return { ok: false, error: "no document navigator" } satisfies QueryDomResult<"setUserAgent">;
+  }
+  nav.userAgent = next;
+  return { ok: true, userAgent: next } satisfies QueryDomResult<"setUserAgent">;
 }
 
 function queryDomSetSuppressBackgrounds(

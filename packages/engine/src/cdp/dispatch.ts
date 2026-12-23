@@ -36,7 +36,8 @@ import { domStorageDomain } from "./dom-storage.ts";
 import { debuggerDomain } from "./debugger.ts";
 import { cssDomain } from "./css.ts";
 import { accessibilityDomain } from "./accessibility.ts";
-import { sessionOf, stubQueryDom } from "./page-session.ts";
+import { applyUserAgentToTarget, pushToChildFrames, sessionOf } from "./page-session.ts";
+import { registerTargetHeaders } from "./target-headers-registry.ts";
 import { clampViewport } from "./viewport.ts";
 import type { KitesurfAnalytics } from "../observability.ts";
 import type { Tracer } from "../tracing.ts";
@@ -365,10 +366,12 @@ const emulationDomain = defineDomain("Emulation", {
       return {};
     },
 
-    "Emulation.setUserAgentOverride": ({ target }, req) => {
+    "Emulation.setUserAgentOverride": async ({ ctx, target }, req) => {
       if (!target) return {};
-      target.userAgentOverride =
-        typeof req.params?.userAgent === "string" ? req.params.userAgent : "";
+      const userAgent = typeof req.params?.userAgent === "string" ? req.params.userAgent : "";
+      target.userAgentOverride = userAgent;
+      registerTargetHeaders(ctx.connectionId, target);
+      await applyUserAgentToTarget(ctx, target, userAgent);
       return {};
     },
 
@@ -377,17 +380,7 @@ const emulationDomain = defineDomain("Emulation", {
       const disabled = req.params?.value === true;
       target.scriptExecutionDisabled = disabled;
       await sessionOf(ctx, target).callIfLive.setScriptExecutionDisabled({ disabled });
-      const childUpdates: Array<Promise<unknown>> = [];
-      for (const frame of target.frames.values()) {
-        if (frame.pageScript && !frame.detached) {
-          childUpdates.push(
-            stubQueryDom(frame.pageScript, "setScriptExecutionDisabled", { disabled }).catch(
-              () => {},
-            ),
-          );
-        }
-      }
-      if (childUpdates.length > 0) await Promise.allSettled(childUpdates);
+      await pushToChildFrames(target, "setScriptExecutionDisabled", { disabled });
       return {};
     },
   },

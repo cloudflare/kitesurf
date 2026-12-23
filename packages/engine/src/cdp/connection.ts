@@ -40,6 +40,7 @@ import { unregisterIsolateLimitListenersFor } from "../eval/limit-registry.ts";
 import type { ExternalOutbound } from "../eval/external-outbound.ts";
 import { createSandboxOutboundOverride, type SandboxOutboundExports } from "../eval/outbound.ts";
 import { unregisterOutboundFilters } from "./outbound-filter-registry.ts";
+import { unregisterConnectionTargetHeaders } from "./target-headers-registry.ts";
 import { registerRequestBlocker, unregisterRequestBlocker } from "../request-blocker.ts";
 import { unregisterInterception, drainInterception } from "./fetch-interception.ts";
 import {
@@ -438,6 +439,7 @@ export class BrowserSession {
     this.memAtClose = engineMemoryBreakdown(browser);
     browser.networkEvents.dispose();
     unregisterOutboundFilters(connectionId);
+    unregisterConnectionTargetHeaders(connectionId);
     unregisterRequestBlocker(connectionId);
     unregisterInterception(connectionId);
     disposeWebMcpConnection(connectionId);

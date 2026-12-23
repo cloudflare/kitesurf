@@ -23,6 +23,7 @@ import {
   errorReasonToNet,
 } from "../cdp/fetch-interception.ts";
 import { getOutboundFilters, shouldBlock } from "../cdp/outbound-filter-registry.ts";
+import { getTargetHeaders } from "../cdp/target-headers-registry.ts";
 import { isTextLikeMime, headersToRecord } from "../cdp/network-events.ts";
 import { classifyRequest, getRequestBlocker, parseResourceType } from "../request-blocker.ts";
 import {
@@ -59,6 +60,17 @@ const IMAGE_WIDTH_HEADER = "x-kitesurf-image-width";
 const IMAGE_HEIGHT_HEADER = "x-kitesurf-image-height";
 const FONT_KEY_HEADER = "x-kitesurf-font-key";
 
+// The headers a WebSocket handshake is built from; an author override must not replace them.
+const WS_HANDSHAKE_HEADERS: ReadonlySet<string> = new Set([
+  "upgrade",
+  "connection",
+  "origin",
+  "sec-websocket-key",
+  "sec-websocket-version",
+  "sec-websocket-protocol",
+  "sec-websocket-extensions",
+]);
+
 function stripKitesurfHeaders(headers: Record<string, string>): void {
   for (const name of Object.keys(headers)) {
     if (name.toLowerCase().startsWith("x-kitesurf-")) delete headers[name];
@@ -71,6 +83,24 @@ function failTrackedRequest(
   reason: string,
 ): void {
   if (requestId && tracker) tracker.failRequest(requestId, reason);
+}
+
+// The live registry wins over the isolate snapshot so post-load header and User-Agent
+// updates reach the document's requests; a foreign isolate's registry is not ours to read.
+function egressHeadersFor(props: OutboundProps | undefined): Record<string, string> {
+  if (props?.connectionId && props.targetId && !isForeignIsolate(props.engineIsolateId)) {
+    const live = getTargetHeaders(props.connectionId, props.targetId);
+    if (live) return live;
+  }
+  return props?.extraHeaders ?? {};
+}
+
+/** The value of `name` in a header map, matched without regard to case. */
+function headerValue(headers: Record<string, string>, name: string): string | undefined {
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === name) return value;
+  }
+  return undefined;
 }
 
 export interface OutboundProps {
@@ -94,6 +124,8 @@ export interface OutboundProps {
   // The document response's Referrer-Policy, shared with frame navigation.
   referrerPolicy?: string;
   connectionId?: string;
+  /** The page target whose live egress headers apply; absent on engine-side walks. */
+  targetId?: string;
   interceptConnectionId?: string;
   cookieKey?: string;
   allowDocumentBypass?: boolean;
@@ -726,6 +758,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     }
 
     if (webSocketUpgrade) {
+      const wsExtraHeaders = egressHeadersFor(props);
       const wsHeaders = new Headers();
       wsHeaders.set("Upgrade", "websocket");
       const proto = request.headers.get("Sec-WebSocket-Protocol");
@@ -734,7 +767,18 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
       // A browser always sends Origin, "null" for an opaque document, and its User-Agent.
       const wsOrigin = sealed ? props.pageOrigin : pageOrigin;
       wsHeaders.set("Origin", wsOrigin || "null");
-      wsHeaders.set("User-Agent", request.headers.get("user-agent") || BROWSER_UA);
+      const wsUserAgent =
+        headerValue(wsExtraHeaders, "user-agent") ?? request.headers.get("user-agent");
+      wsHeaders.set("User-Agent", wsUserAgent || BROWSER_UA);
+      // An override may add headers to the handshake, never replace the ones it is made of.
+      for (const [name, value] of Object.entries(wsExtraHeaders)) {
+        const lower = name.toLowerCase();
+        if (lower === "user-agent" || lower.startsWith("x-kitesurf-")) continue;
+        if (WS_HANDSHAKE_HEADERS.has(lower)) continue;
+        // As in buildForwardRequest: credentials the caller set stay with the page's origin.
+        if (!sameOrigin && (lower === "authorization" || lower === "cookie")) continue;
+        wsHeaders.set(name, value);
+      }
       const wsCookieKey = sealed
         ? props.cookieKey || connectionId
         : request.headers.get("x-kitesurf-cookie-key") || connectionId;
@@ -757,7 +801,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
       throw new TypeError("WebSocket handshake failed");
     }
 
-    const extraHeaders = props?.extraHeaders ?? {};
+    const extraHeaders = egressHeadersFor(props);
     const wbaHeaders = hostEgress ? {} : await wbaHeadersFor(env, target.host);
     let authorRequest = request;
     if (noCorsMode) {

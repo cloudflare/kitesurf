@@ -11,7 +11,9 @@ import { testClient } from "./client-state.ts";
 function makeTarget(over: Partial<TargetState> = {}): TargetState {
   return {
     type: "page",
+    targetId: "t-1",
     sessions: new Set<string>(),
+    frames: new Map(),
     extraHttpHeaders: {},
     userAgentOverride: "",
     ...over,
