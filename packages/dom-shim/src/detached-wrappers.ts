@@ -170,6 +170,7 @@ function mayHoldWeak(nodeId: number): boolean {
   if (weakWrappers.size === 0 && weakAdoptedWrappers.size === 0) return false;
   if (weakWrappers.has(nodeId) || weakAdoptedWrappers.has(nodeId)) return true;
   if (demotedRoots.size === 0) return false;
+  if (demotedRoots.has(nodeId)) return true;
   try {
     return demotedRoots.has(rootsOf([nodeId])[0]);
   } catch {

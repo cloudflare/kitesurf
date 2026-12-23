@@ -244,3 +244,33 @@ it.each(steps)("%s costs the same at any depth", (_name, run) => {
   });
   expect(costs[1]).toBe(costs[0]);
 });
+
+it("creates nodes with a single core call", () => {
+  openList(1);
+  cost = { calls: 0, ids: 0 };
+  make("section");
+  expect(cost.calls).toBe(1);
+
+  make("li");
+  cost = { calls: 0, ids: 0 };
+  make("li");
+  expect(cost.calls).toBe(1);
+
+  cost = { calls: 0, ids: 0 };
+  const svg = liveDocument().createElementNS("http://www.w3.org/2000/svg", "linearGradient");
+  expect(cost.calls).toBe(1);
+  expect(svg.localName).toBe("linearGradient");
+  expect(svg.tagName).toBe("linearGradient");
+
+  cost = { calls: 0, ids: 0 };
+  liveDocument().createTextNode("x");
+  expect(cost.calls).toBe(1);
+
+  cost = { calls: 0, ids: 0 };
+  liveDocument().createComment("c");
+  expect(cost.calls).toBe(1);
+
+  cost = { calls: 0, ids: 0 };
+  liveDocument().createDocumentFragment();
+  expect(cost.calls).toBe(1);
+});

@@ -1691,7 +1691,8 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (p < 0) return null;
     const hostDoc = hostIdToDoc.get(p);
     if (hostDoc) return hostDoc;
-    return nodeFor(p);
+    // `p` was returned by parentId at this childSeq and external ids are never reused.
+    return liveWrapper(p) ?? nodeFor(p);
   }
   get parentElement(): Element | null {
     const p = this.parentNode;
@@ -3029,7 +3030,7 @@ class CommentNode extends CharacterDataNode implements Idl.Comment {
     const data = arg === undefined ? "" : String(arg);
     const id = dom.createComment(data);
     commentData.set(id, data);
-    const cachedInfo = dom.nodeInfo(id) || {
+    const cachedInfo: WrapperInfo = {
       nodeType: COMMENT_NODE,
       nodeName: "#comment",
       localName: "",
