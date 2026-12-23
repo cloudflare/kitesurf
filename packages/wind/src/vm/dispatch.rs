@@ -952,9 +952,9 @@ impl Vm {
                             continue;
                         }
                     } else if super::loop_ops::runs_in_loop(op_byte)
-                        && super::loop_ops::run(self, word, payload)
+                        && let Some(step) = super::loop_ops::run(self, word, payload)
                     {
-                        pc = ipc.wrapping_add(2);
+                        pc = ipc.wrapping_offset(step.get() as isize);
                         continue;
                     } else if let Some(result) = match op_byte {
                         op if op == ExtOp::Gt as u8 || op == ExtOp::Ge as u8 => {

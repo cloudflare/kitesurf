@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::atom::Atom;
 use crate::heap::ObjectKind;
 use crate::shape::PropertyFlags;
-use crate::value::{ObjectId, ShapeId};
+use crate::value::{ObjectId, ShapeId, StringId};
 
 use super::Vm;
 use super::call_cold::private_raw_atom;
@@ -83,12 +83,30 @@ impl AssignEntry {
     };
 }
 
+#[derive(Clone, Copy)]
+struct ForInHint {
+    shape: ShapeId,
+    key: StringId,
+    gc_count: u32,
+    offset: u16,
+}
+
+impl ForInHint {
+    const EMPTY: Self = Self {
+        shape: ShapeId::EMPTY,
+        key: StringId::EMPTY,
+        gc_count: 0,
+        offset: 0,
+    };
+}
+
 #[derive(Clone)]
 struct Tables {
     for_in: [Entry; LISTS],
     shape_keys: [ShapeKeyEntry; LISTS],
     assign_shapes: [AssignEntry; LISTS],
     plain_desc_proto: Option<(ObjectId, u32)>,
+    hint: ForInHint,
 }
 
 /// This does not keep a list alive. A collection that frees one, young or full, also starts a new
@@ -103,6 +121,7 @@ impl NameLists {
             shape_keys: core::array::from_fn(|_| ShapeKeyEntry::EMPTY),
             assign_shapes: [AssignEntry::EMPTY; LISTS],
             plain_desc_proto: None,
+            hint: ForInHint::EMPTY,
         }))
     }
 
@@ -141,6 +160,27 @@ impl NameLists {
             epoch,
             list: Some(list),
         };
+    }
+
+    /// Remembers the non-accessor own slot of the key just yielded by a fast `for-in` step.
+    /// Stamped with `gc_count` so a freed and reused `StringId` can never false-match.
+    #[inline(always)]
+    pub(crate) fn set_hint(&mut self, shape: ShapeId, key: StringId, offset: u16, gc_count: u32) {
+        self.0.hint = ForInHint {
+            shape,
+            key,
+            gc_count,
+            offset,
+        };
+    }
+
+    /// Returns the cached slot offset when `shape`, `key`, and `gc_count` all match the last
+    /// `for-in` step, letting `o[k]` skip `key_atom` and `proto_cache::place`.
+    #[inline(always)]
+    pub(crate) fn hint_slot(&self, shape: ShapeId, key: StringId, gc_count: u32) -> Option<u16> {
+        let hint = self.0.hint;
+        let matched = hint.shape == shape && hint.key == key && hint.gc_count == gc_count;
+        matched.then_some(hint.offset)
     }
 }
 
