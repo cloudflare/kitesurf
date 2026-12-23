@@ -602,7 +602,7 @@ impl ElementsArena {
     }
 
     /// Frees the elements buffer at `id`.
-    #[inline]
+    #[inline(always)]
     pub fn free(&mut self, id: ElementsId) -> Option<ElementsKind> {
         self.slots.free_raw(id.raw())
     }

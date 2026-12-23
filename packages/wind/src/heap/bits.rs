@@ -88,6 +88,13 @@ impl BitSet {
             }
         }
     }
+
+    pub(crate) fn count(&self) -> usize {
+        self.words
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
 }
 
 pub(crate) fn take_highest(word: &mut u64) -> Option<u32> {

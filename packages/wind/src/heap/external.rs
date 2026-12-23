@@ -127,10 +127,33 @@ impl ExternalBinary {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn unlink_view(&mut self, slot: u32, view: ObjectId) {
         if let Some(buffer) = self.buffers.get_mut(&slot) {
             buffer.views.remove(&view);
         }
+    }
+
+    pub(crate) fn dead_view_objects(&self, marks: &super::bits::BitSet) -> Vec<ObjectId> {
+        if self.views.is_empty() {
+            return Vec::new();
+        }
+        self.views
+            .values()
+            .filter(|view| !marks.contains(view.object.raw()))
+            .map(|view| view.object)
+            .collect()
+    }
+
+    pub(crate) fn has_dead_buffers(
+        &self,
+        array_buffers: &super::Arena<super::ArrayBufferData>,
+    ) -> bool {
+        !self.buffers.is_empty()
+            && self
+                .buffers
+                .keys()
+                .any(|&slot| !array_buffers.is_clean(slot))
     }
 
     pub(super) fn recompute_bytes(&self) -> usize {

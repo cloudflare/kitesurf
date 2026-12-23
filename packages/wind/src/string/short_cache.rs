@@ -107,6 +107,21 @@ impl StringArena {
             }
         }
     }
+
+    // Drops unmarked entries right after marking so lazy string sweeping cannot resurrect
+    // a condemned string id before its slot is freed.
+    pub(super) fn prune_dead_short_cache(&mut self) {
+        let Some(cache) = self.short_cache.0.as_deref_mut() else {
+            return;
+        };
+        let dynamic = &self.dynamic;
+        for (key, id) in cache.keys.iter_mut().zip(cache.ids.iter_mut()) {
+            if *key != 0 && Self::raw(*id).is_none_or(|raw| !dynamic.is_clean(raw)) {
+                *key = 0;
+                *id = StringId::EMPTY;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
