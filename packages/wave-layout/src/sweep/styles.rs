@@ -386,6 +386,7 @@ pub(super) fn nested_key(style: &BoxStyle) -> Option<&'static str> {
         style.display,
         DisplayMode::Block
             | DisplayMode::FlowRoot
+            | DisplayMode::ListItem
             | DisplayMode::InlineBlock
             | DisplayMode::TableCell
     ) {
