@@ -124,6 +124,7 @@ import {
   makeFrameInfo,
   makeMainFrameState,
   MAX_IFRAME_DEPTH,
+  isJavaScriptUrl,
   isSrcdocUrl,
   mintFrameId,
   mintLoaderId,
@@ -1989,7 +1990,7 @@ async function navigatePage(
       // child has no isolate to prespawn.
       const prespawnable =
         (f.isCrossOrigin || childFrameIsOpaque(f)) && /^(https?|data):/i.test(f.url);
-      if (prespawnable || f.url === "about:blank" || f.url === "") {
+      if (prespawnable || f.url === "about:blank" || f.url === "" || isJavaScriptUrl(f.url)) {
         f.readyState = "complete";
         f.pendingLoad = Promise.resolve();
         prespawnOopifFrame(ctx, target, f);
@@ -5878,6 +5879,7 @@ async function loadChildFrame(
           gc.isCrossOrigin ||
           gc.url === "about:blank" ||
           gc.url === "" ||
+          isJavaScriptUrl(gc.url) ||
           !gc.sandbox.sameOrigin ||
           cycled
         ) {

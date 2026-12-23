@@ -36,9 +36,13 @@ export function isSrcdocUrl(url: string): boolean {
   return /^about:srcdoc([?#]|$)/.test(url);
 }
 
-/** about:blank and about:srcdoc documents take their embedder's origin. */
+export function isJavaScriptUrl(url: string): boolean {
+  return /^javascript:/i.test(url);
+}
+
+/** about:blank, about:srcdoc, and javascript: documents take their embedder's origin. */
 export function resolvesToEmbedderOrigin(url: string): boolean {
-  return matchesAboutBlank(url) || isSrcdocUrl(url);
+  return matchesAboutBlank(url) || isSrcdocUrl(url) || isJavaScriptUrl(url);
 }
 
 export function originOf(url: string): string {

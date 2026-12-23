@@ -128,6 +128,22 @@ describe("postMessage source origins", () => {
     expect(h.toMain[0]?.origin).toBe("https://main.test");
   });
 
+  it("delivers to a javascript: facade addressed by the embedder's origin", async () => {
+    const h = setup("https://main.test/page", "javascript:''", false);
+    h.child.pageScript = null;
+    h.child.execContextId = 2;
+    routePostMessageToChild(
+      h.target,
+      h.main,
+      forged({ toFrameOwnerId: 5, targetOrigin: "https://main.test" }),
+    );
+    await Promise.resolve();
+    expect(h.child.pendingPostMessages).toBeUndefined();
+    expect(h.toMain).toHaveLength(1);
+    expect(h.toMain[0]?.targetFrameId).toBe("C");
+    expect(h.toMain[0]?.origin).toBe("https://main.test");
+  });
+
   it("queues for a facade that has not been installed yet", () => {
     const h = setup("https://main.test/page", "about:blank", false);
     h.child.pageScript = null;

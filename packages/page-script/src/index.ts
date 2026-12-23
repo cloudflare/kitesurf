@@ -1572,6 +1572,10 @@ function isAboutBlankUrl(url: string): boolean {
   }
 }
 
+function isJavaScriptUrl(url: string): boolean {
+  return /^javascript:/i.test(url);
+}
+
 function readSrcdoc(iframeEl: unknown): string | null {
   if (!isObjectRecord(iframeEl)) return null;
   const getAttribute = iframeEl.getAttribute;
@@ -1616,10 +1620,10 @@ function currentChildAncestorOrigins(): CommittedOrigin[] {
 }
 
 // A child whose origin is opaque, or whose URL is not this document's origin, has no same-origin
-// document to expose. srcdoc and about:blank inherit this document's origin.
+// document to expose. srcdoc, about:blank, and javascript: inherit this document's origin.
 function facadeMustBeCrossOrigin(sandbox: SandboxRestrictions, url: string): boolean {
   if (sandboxIsOpaque(sandbox)) return true;
-  if (isAboutBlankUrl(url) || url === SRCDOC_URL) return false;
+  if (isAboutBlankUrl(url) || url === SRCDOC_URL || isJavaScriptUrl(url)) return false;
   let origin = "";
   try {
     origin = new URL(url).origin;
@@ -1888,6 +1892,34 @@ interface FrameDocument {
   _referrer?: string;
 }
 
+const facadeEventListeners = new WeakMap<object, Map<string, Set<unknown>>>();
+
+function wireFacadeEventTarget(contentWindow: Record<string, unknown>): void {
+  const byType = new Map<string, Set<unknown>>();
+  facadeEventListeners.set(contentWindow, byType);
+  contentWindow.addEventListener = function addEventListener(type: unknown, listener: unknown) {
+    if (
+      typeof listener !== "function" &&
+      !(listener && typeof (listener as { handleEvent?: unknown }).handleEvent === "function")
+    ) {
+      return;
+    }
+    const key = String(type);
+    let set = byType.get(key);
+    if (!set) {
+      set = new Set();
+      byType.set(key, set);
+    }
+    set.add(listener);
+  };
+  contentWindow.removeEventListener = function removeEventListener(
+    type: unknown,
+    listener: unknown,
+  ) {
+    byType.get(String(type))?.delete(listener);
+  };
+}
+
 function setFrameReferrer(doc: FrameDocument | null, referrer: string): void {
   if (doc) doc._referrer = referrer;
 }
@@ -1932,12 +1964,11 @@ function installPlaceholderContentDocument(
         return "";
       }
     })(),
-    addEventListener() {},
-    removeEventListener() {},
     dispatchEvent() {
       return true;
     },
   };
+  wireFacadeEventTarget(contentWindow);
   setIframeFacadeLocation(contentWindow, iframeEl, url);
   contentWindow.self = contentWindow;
   contentWindow.window = contentWindow;
@@ -5579,10 +5610,29 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         } catch {}
       }
       if (target !== win) {
-        // A parent-hosted facade has no EventTarget machinery, so its onmessage property is the
-        // handler the page set on the frame window.
+        // Parent-hosted facades live outside the DOM event table, so dispatch directly to their
+        // registered message listeners and onmessage handler.
         runPageTaskOrQueue(() => {
           state.markEventTrusted(event, true);
+          const listeners = facadeEventListeners.get(target)?.get("message");
+          if (listeners) {
+            for (const listener of [...listeners]) {
+              try {
+                if (typeof listener === "function") {
+                  Reflect.apply(listener, target, [event]);
+                } else if (
+                  listener &&
+                  typeof (listener as { handleEvent?: unknown }).handleEvent === "function"
+                ) {
+                  Reflect.apply(
+                    (listener as { handleEvent: (e: unknown) => void }).handleEvent,
+                    listener,
+                    [event],
+                  );
+                }
+              } catch {}
+            }
+          }
           let handler: unknown;
           try {
             handler = Reflect.get(target, "onmessage");
@@ -5632,19 +5682,22 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       fireIframeLoad(iframeElement);
       return { ok: true };
     }
-    let hasSrcOrSrcdoc = false;
+    let hasSrc = false;
+    let hasSrcdoc = false;
     try {
-      hasSrcOrSrcdoc =
-        iframeElement.hasAttribute?.("src") === true ||
-        iframeElement.hasAttribute?.("srcdoc") === true;
+      hasSrc = iframeElement.hasAttribute?.("src") === true;
+      hasSrcdoc = iframeElement.hasAttribute?.("srcdoc") === true;
     } catch {}
+    const isBlankOrJs = !url || isAboutBlankUrl(url) || isJavaScriptUrl(url);
     if (
-      (!url || url === "about:blank") &&
-      !hasSrcOrSrcdoc &&
-      (iframeElement as any).__ks_iframeContentDocument
+      isBlankOrJs &&
+      !hasSrcdoc &&
+      (iframeElement as any).__ks_iframeContentDocument &&
+      (iframeElement as any).__ks_iframeContentWindow
     ) {
       (iframeElement as any).__ks_iframeFrameId = frameId;
       registerSameOriginIframe(frameId, iframeElement);
+      if (hasSrc) fireIframeLoad(iframeElement);
       return { ok: true };
     }
     let contentDoc: FrameDocument | null = null;
@@ -5710,12 +5763,11 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           return "";
         }
       })(),
-      addEventListener() {},
-      removeEventListener() {},
       dispatchEvent() {
         return true;
       },
     };
+    wireFacadeEventTarget(contentWindow);
     setIframeFacadeLocation(
       contentWindow,
       iframeElement,
