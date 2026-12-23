@@ -46,6 +46,47 @@ function selectOptions(select: Element): HTMLOptionElement[] {
   walk(select);
   return out;
 }
+function selectOptionAt(select: Element, index: number): HTMLOptionElement | null {
+  if (index < 0) return null;
+  let seen = 0;
+  let found: HTMLOptionElement | null = null;
+  const walk = (node: Element): boolean => {
+    for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
+      if (isHtmlTag(child, "option")) {
+        if (seen === index) {
+          found = child;
+          return true;
+        }
+        seen++;
+      } else if (isHtmlTag(child, "optgroup")) {
+        if (walk(child)) return true;
+      }
+    }
+    return false;
+  };
+  walk(select);
+  return found;
+}
+function selectOptionIndex(select: Element, target: HTMLOptionElement): number {
+  let seen = 0;
+  let found = -1;
+  const walk = (node: Element): boolean => {
+    for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
+      if (isHtmlTag(child, "option")) {
+        if (child === target) {
+          found = seen;
+          return true;
+        }
+        seen++;
+      } else if (isHtmlTag(child, "optgroup")) {
+        if (walk(child)) return true;
+      }
+    }
+    return false;
+  };
+  walk(select);
+  return found;
+}
 const selectClearedWith = new SelectednessWeakMap<object, readonly object[]>();
 function storeSelectedness(option: HTMLOptionElement, state: Selectedness): void {
   if (option[KEYED_BY_OBJECT]) parsedOptionSelected.set(option, state);
@@ -95,14 +136,15 @@ function selectedOptionsOf(
   return chosen ? [chosen] : [];
 }
 
-function resyncSelectLabel(select: Element | null): void {
+function resyncSelectLabel(select: Element | null, chosen?: HTMLOptionElement | null): void {
   if (!isHtmlTag(select, "select")) return;
   if (select[KEYED_BY_OBJECT]) {
     noteParsedChange(false);
     return;
   }
   // A select without a selection shows no label, even when it has options.
-  const text = selectedOptionsOf(select)[0]?.textContent ?? null;
+  const selected = chosen !== undefined ? chosen : (selectedOptionsOf(select)[0] ?? null);
+  const text = selected?.textContent ?? null;
   try {
     dom.setSelectLabel(select._id, text);
     bumpMutationSeq("style");
@@ -116,6 +158,8 @@ export {
   ownerSelectOf,
   resyncSelectLabel,
   selectClearedWith,
+  selectOptionAt,
+  selectOptionIndex,
   selectOptions,
   selectedOptionsOf,
   storeSelectedness,

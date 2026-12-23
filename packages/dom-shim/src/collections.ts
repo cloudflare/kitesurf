@@ -70,7 +70,13 @@ import {
 } from "./mutations/observer.js";
 import { scrollOffset } from "./layout/scroll.js";
 import { cheapHit, layoutMode } from "./layout/cheap.js";
-import { Element, getHTMLOf, HTMLInputElement, setHTMLUnsafeOn } from "./element/index.js";
+import {
+  Element,
+  getHTMLOf,
+  HTMLInputElement,
+  selectOptionAt,
+  setHTMLUnsafeOn,
+} from "./element/index.js";
 import type {
   HTMLOptGroupElement,
   HTMLOptionElement,
@@ -891,12 +897,8 @@ class HTMLOptionsCollectionCls extends HtmlCollectionCls implements Idl.HTMLOpti
     if (before == null) {
       refNode = null;
     } else if (typeof before === "number") {
-      let idx = Number(before) | 0;
-      const state = htmlCollectionStates.get(this);
-      const list = state ? memoGetList(state) : undefined;
-      if (Array.isArray(list) && idx >= 0 && idx < list.length) {
-        refNode = list[idx];
-      }
+      const idx = Number(before) | 0;
+      refNode = idx >= 0 ? selectOptionAt(select, idx) : null;
     } else {
       refNode = before;
     }
@@ -927,13 +929,8 @@ class HTMLOptionsCollectionCls extends HtmlCollectionCls implements Idl.HTMLOpti
   remove(index: number): void {
     const select = this[OPTIONS_OWNER_SYM];
     if (!select) return;
-    const i = Number(index) | 0;
-    const state = htmlCollectionStates.get(this);
-    const list = state ? memoGetList(state) : undefined;
-    if (Array.isArray(list) && i >= 0 && i < list.length) {
-      const o = list[i];
-      if (o && o.parentNode) o.parentNode.removeChild(o);
-    }
+    const o = selectOptionAt(select, Number(index) | 0);
+    if (o && o.parentNode) o.parentNode.removeChild(o);
   }
 }
 
@@ -1262,6 +1259,11 @@ const htmlCollectionHandler: ProxyHandler<HtmlCollectionProxyTarget> = {
       return Reflect.set(t, prop, value, receiver);
     }
     const optionsOwner = t[OPTIONS_OWNER_SYM];
+    if (optionsOwner && isIndexKey(prop) && (value === null || value === undefined)) {
+      const o = selectOptionAt(optionsOwner, Number(prop) >>> 0);
+      if (o && o.parentNode) o.parentNode.removeChild(o);
+      return true;
+    }
     if (optionsOwner && (prop === "length" || isIndexKey(prop))) {
       // Only makeHtmlCollection's extras put a <select> under this symbol.
       return optionsCollectionSet(optionsOwner, prop, value, memoGetList(s));

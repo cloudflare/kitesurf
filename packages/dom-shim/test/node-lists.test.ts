@@ -9,11 +9,12 @@ import { buildDocument } from "../src/index.js";
 import { getInternals, getInternalState } from "../src/internal-state.js";
 import { MutationObserverImpl } from "../src/mutations/observer.js";
 import type { NodeBase } from "../src/node-base.js";
-import { liveWrapper } from "../src/registries.js";
+import { liveWrapper, optionSelected } from "../src/registries.js";
 import { elementFor, liveDocument } from "../src/state.js";
 import type { HTMLFormElement } from "../src/element/forms/form.js";
 import type { HTMLFieldSetElement } from "../src/element/forms/fieldset.js";
 import type { HTMLOptionElement, HTMLSelectElement } from "../src/element/forms/select.js";
+import { selectClearedWith } from "../src/element/forms/select-options.js";
 import { FakeDom, FIRST_ID } from "./fake-dom.js";
 
 const LIST_ID = FIRST_ID;
@@ -466,4 +467,186 @@ it("document element lists refresh on tree and name changes", () => {
   script.remove();
   embed.remove();
   expect([forms.length, images.length, scripts.length, embeds.length]).toEqual([0, 0, 0, 0]);
+});
+
+it("select.selectedIndex and value write selectedness in one pass", () => {
+  const body = liveDocument().body;
+  if (!body) throw new Error("no body");
+  const select = make("select") as HTMLSelectElement;
+  body.append(select);
+  const options = ["a", "b", "c"].map((value) => {
+    const option = make("option") as HTMLOptionElement;
+    option.value = value;
+    option.textContent = value;
+    select.append(option);
+    return option;
+  });
+  const [a, b, c] = options;
+  const state = (option: HTMLOptionElement) => optionSelected.get(option._id);
+
+  select.selectedIndex = 1;
+  expect(select.selectedIndex).toBe(1);
+  expect(select.value).toBe("b");
+  expect([state(a), state(b), state(c)]).toEqual([
+    { selected: false, dirty: true },
+    { selected: true, dirty: true },
+    { selected: false, dirty: true },
+  ]);
+  expect(selectClearedWith.get(select)).toBeUndefined();
+
+  select.selectedIndex = -1;
+  expect(select.selectedIndex).toBe(-1);
+  expect(select.value).toBe("");
+  expect([state(a), state(b), state(c)]).toEqual([
+    { selected: false, dirty: true },
+    { selected: false, dirty: true },
+    { selected: false, dirty: true },
+  ]);
+  const cleared = selectClearedWith.get(select);
+  expect(cleared?.length).toBe(3);
+  expect(cleared?.[0]).toBe(a);
+  expect(cleared?.[2]).toBe(c);
+
+  select.value = "c";
+  expect(select.selectedIndex).toBe(2);
+  expect(select.value).toBe("c");
+  expect([state(a), state(b), state(c)]).toEqual([
+    { selected: false, dirty: true },
+    { selected: false, dirty: true },
+    { selected: true, dirty: true },
+  ]);
+  expect(selectClearedWith.get(select)).toBeUndefined();
+
+  select.value = "missing";
+  expect(select.selectedIndex).toBe(-1);
+  expect(select.value).toBe("");
+  expect([state(a), state(b), state(c)]).toEqual([
+    { selected: false, dirty: true },
+    { selected: false, dirty: true },
+    { selected: false, dirty: true },
+  ]);
+  const clearedAgain = selectClearedWith.get(select);
+  expect(clearedAgain?.length).toBe(3);
+  expect(clearedAgain?.[0]).toBe(a);
+});
+
+it("option.selected clears siblings and stops at optgroup children", () => {
+  const body = liveDocument().body;
+  if (!body) throw new Error("no body");
+  const select = make("select") as HTMLSelectElement;
+  body.append(select);
+  const first = make("option") as HTMLOptionElement;
+  first.value = "a";
+  first.textContent = "a";
+  const second = make("option") as HTMLOptionElement;
+  second.value = "b";
+  second.textContent = "b";
+  const third = make("option") as HTMLOptionElement;
+  third.value = "c";
+  third.textContent = "c";
+  const group = make("optgroup");
+  group.append(second);
+  select.append(first, group, third);
+  expect(second.index).toBe(1);
+  expect(third.index).toBe(2);
+
+  second.selected = true;
+  expect(optionSelected.get(first._id)).toEqual({ selected: false, dirty: true });
+  expect(optionSelected.get(second._id)).toEqual({ selected: true, dirty: true });
+  expect(optionSelected.get(third._id)).toEqual({ selected: false, dirty: true });
+  expect(select.selectedIndex).toBe(1);
+  expect(selectClearedWith.get(select)).toBeUndefined();
+
+  second.selected = false;
+  expect(optionSelected.get(second._id)).toEqual({ selected: false, dirty: true });
+  expect(select.selectedIndex).toBe(0);
+  expect(select.value).toBe("a");
+});
+
+it("item, index, remove, add, and options writes stop at the target option", () => {
+  const body = liveDocument().body;
+  if (!body) throw new Error("no body");
+  const makeOption = (value: string): HTMLOptionElement => {
+    const option = make("option") as HTMLOptionElement;
+    option.value = value;
+    option.textContent = value;
+    return option;
+  };
+  const makeSelect = (): HTMLSelectElement => {
+    const select = make("select") as HTMLSelectElement;
+    body.append(select);
+    return select;
+  };
+
+  const select = makeSelect();
+  const first = makeOption("a");
+  const second = makeOption("b");
+  const third = makeOption("c");
+  const fourth = makeOption("d");
+  const group = make("optgroup");
+  group.append(second, third);
+  select.append(first, group, fourth);
+  expect(select.item(0)).toBe(first);
+  expect(select.item(1)).toBe(second);
+  expect(select.item(2)).toBe(third);
+  expect(select.item(3)).toBe(fourth);
+  expect(select.item(4)).toBeNull();
+  expect(select.item(-1)).toBeNull();
+  expect(first.index).toBe(0);
+  expect(second.index).toBe(1);
+  expect(third.index).toBe(2);
+  expect(fourth.index).toBe(3);
+
+  select.remove(1);
+  expect(second.parentNode).toBeNull();
+  expect(group.parentNode).toBe(select);
+  expect(select.item(0)).toBe(first);
+  expect(select.item(1)).toBe(third);
+  expect(select.item(2)).toBe(fourth);
+  expect(select.item(3)).toBeNull();
+
+  const removedByOptions = makeSelect();
+  const oa = makeOption("a");
+  const ob = makeOption("b");
+  const oc = makeOption("c");
+  const og = make("optgroup");
+  og.append(ob);
+  removedByOptions.append(oa, og, oc);
+  removedByOptions.options.remove(1);
+  expect(ob.parentNode).toBeNull();
+  expect(removedByOptions.item(0)).toBe(oa);
+  expect(removedByOptions.item(1)).toBe(oc);
+  expect(removedByOptions.item(2)).toBeNull();
+
+  const nulled = makeSelect();
+  const na = makeOption("a");
+  const nb = makeOption("b");
+  const nc = makeOption("c");
+  nulled.append(na, nb, nc);
+  Reflect.set(nulled.options, "1", null);
+  expect(nb.parentNode).toBeNull();
+  expect(nulled.item(0)).toBe(na);
+  expect(nulled.item(1)).toBe(nc);
+  expect(nulled.item(2)).toBeNull();
+
+  const added = makeSelect();
+  const aa = makeOption("a");
+  const ab = makeOption("b");
+  const ac = makeOption("c");
+  added.append(aa, ab, ac);
+  const inserted = makeOption("x");
+  added.add(inserted, 1);
+  expect(added.item(0)).toBe(aa);
+  expect(added.item(1)).toBe(inserted);
+  expect(added.item(2)).toBe(ab);
+  expect(added.item(3)).toBe(ac);
+  expect(inserted.index).toBe(1);
+  const insertedByOptions = makeOption("y");
+  added.options.add(insertedByOptions, 2);
+  expect(added.item(0)).toBe(aa);
+  expect(added.item(1)).toBe(inserted);
+  expect(added.item(2)).toBe(insertedByOptions);
+  expect(added.item(3)).toBe(ab);
+  expect(added.item(4)).toBe(ac);
+  expect(insertedByOptions.index).toBe(2);
 });

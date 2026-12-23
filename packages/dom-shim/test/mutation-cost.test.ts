@@ -116,6 +116,32 @@ const prepareSelectOptions: Prepare = (list, size) => {
   };
 };
 
+const prepareSelectSelectedIndex: Prepare = (list, size) => {
+  const select = liveDocument().createElement("select") as HTMLSelectElement;
+  list.append(select);
+  for (let i = 0; i < size; i++) {
+    const option = liveDocument().createElement("option") as HTMLOptionElement;
+    option.value = `v${i}`;
+    select.append(option);
+  }
+  return () => {
+    select.selectedIndex = size - 1;
+  };
+};
+
+const prepareSelectValue: Prepare = (list, size) => {
+  const select = liveDocument().createElement("select") as HTMLSelectElement;
+  list.append(select);
+  for (let i = 0; i < size; i++) {
+    const option = liveDocument().createElement("option") as HTMLOptionElement;
+    option.value = `v${i}`;
+    select.append(option);
+  }
+  return () => {
+    select.value = `v${size - 1}`;
+  };
+};
+
 const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
   ["creating and appending rows", 8, appendRows],
   [
@@ -218,6 +244,8 @@ const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
   ["writing an attribute of every element of a class by its index", 4, prepareGetByClass],
   ["writing an attribute of every form control by its index", 4, prepareFormElements],
   ["writing an attribute of every select option by its index", 4, prepareSelectOptions],
+  ["setting selectedIndex on a long select", 4, prepareSelectSelectedIndex],
+  ["setting value on a long select", 4, prepareSelectValue],
   // The range lives until it is collected, and every later removal would have to look at it. So no
   // case may come after this one.
   [
@@ -249,6 +277,41 @@ it.each(cases)("%s costs each row the same in a longer list", (_name, callsPerRo
   expect(large.calls).toBeLessThanOrEqual(callsPerRow * LARGE + 50);
   expect(large.calls).toBeLessThan(5 * small.calls + 50);
   expect(large.ids).toBeLessThan(5 * small.ids + 50);
+});
+
+function openSelect(size: number): { select: HTMLSelectElement; first: HTMLOptionElement } {
+  const list = openList(0);
+  const select = liveDocument().createElement("select") as HTMLSelectElement;
+  list.append(select);
+  let first: HTMLOptionElement | null = null;
+  for (let i = 0; i < size; i++) {
+    const option = liveDocument().createElement("option") as HTMLOptionElement;
+    option.value = `v${i}`;
+    select.append(option);
+    if (first === null) first = option;
+  }
+  if (first === null) throw new Error("the select has no option");
+  return { select, first };
+}
+
+const optionSteps: Array<
+  [name: string, run: (select: HTMLSelectElement, first: HTMLOptionElement) => unknown]
+> = [
+  ["select.item(0)", (select) => select.item(0)],
+  ["select.options.remove(0)", (select) => select.options.remove(0)],
+  ["select.options[0] = null", (select) => Reflect.set(select.options, "0", null)],
+  ["first option index", (_select, first) => first.index],
+];
+
+it.each(optionSteps)("%s costs the same in a longer option list", (_name, run) => {
+  const costs = [20, 2_000].map((size) => {
+    const { select, first } = openSelect(size);
+    cost = { calls: 0, ids: 0 };
+    run(select, first);
+    return cost;
+  });
+  expect(costs[1].calls).toBe(costs[0].calls);
+  expect(costs[1].ids).toBe(costs[0].ids);
 });
 
 const steps: Array<[name: string, run: (list: Element) => unknown]> = [
