@@ -156,17 +156,21 @@ thread_local! {
     static RECLAIM_TICKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-fn eval_reclaim_threshold() -> usize {
+/// Frees unused names after an evaluation. A pass reads all code and shapes, so it waits until the
+/// names have grown in proportion. A rare forced pass frees small leftovers.
+fn reclaim_names(vm: &mut Vm) {
+    const FORCED_EVERY: u32 = 16;
     let next = RECLAIM_TICKS.with(|cell| {
         let n = cell.get().wrapping_add(1);
         cell.set(n);
         n
     });
-    if next.is_multiple_of(4) {
+    let min_growth = if next.is_multiple_of(FORCED_EVERY) {
         0
     } else {
-        1
-    }
+        (vm.atoms.live_len() / 8).max(256)
+    };
+    let _ = vm.reclaim_atoms(min_growth);
 }
 
 fn with_runtime<T>(
@@ -246,7 +250,7 @@ pub(crate) fn eval_page(src: &str, url: Option<&str>) -> Result<JsValue, Runtime
             RuntimeError::from_js(&error, Some((src, url.unwrap_or(""))), Some(shared))
         })?;
         let out = convert_out(vm, shared, value);
-        let _ = vm.reclaim_atoms(eval_reclaim_threshold());
+        reclaim_names(vm);
         Ok(out)
     })
 }
@@ -414,7 +418,7 @@ fn prepare_eval(request: &EvalRequest) -> Result<Prepared, RuntimeError> {
             request.await_promise,
             request.by_value,
         )?;
-        let _ = vm.reclaim_atoms(eval_reclaim_threshold());
+        reclaim_names(vm);
         Ok(prepared)
     })
 }
@@ -458,7 +462,7 @@ fn prepare_call(request: &CallRequest) -> Result<Prepared, RuntimeError> {
             request.await_promise,
             request.by_value,
         )?;
-        let _ = vm.reclaim_atoms(eval_reclaim_threshold());
+        reclaim_names(vm);
         Ok(prepared)
     })
 }
