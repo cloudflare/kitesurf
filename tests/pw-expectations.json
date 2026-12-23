@@ -1274,17 +1274,9 @@
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
-  "page-keyboard.spec.ts::should move around the selection in a contenteditable": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
   "page-keyboard.spec.ts::should move to the start of the document": {
     "expected": "SKIP",
     "reason": "skipped upstream for chromium"
-  },
-  "page-keyboard.spec.ts::should move with the arrow keys": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-keyboard.spec.ts::should support MacOS shortcuts": {
     "expected": "SKIP",

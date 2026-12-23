@@ -19260,7 +19260,7 @@
     "reason": "ERROR: multi-iframe harness for the unitless-length quirk across quirks/no-quirks/limited-quirks docs. Chrome accepts bare numbers as pixel values in quirks; stylo (servo) does not."
   },
   "/selection/Document-open.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/addRange-00.html": {
@@ -19427,11 +19427,11 @@
     "reason": null
   },
   "/selection/contenteditable/modify-around-inline-element-boundary.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/contenteditable/modify-around-non-editable-span.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/contenteditable/modify.tentative.html": {
@@ -19490,19 +19490,19 @@
     "expected": "PASS"
   },
   "/selection/fire-selectionchange-event-on-deleting-single-character-inside-inline-element.html": {
-    "expected": "FAIL",
-    "reason": "Needs test_driver.click/send_keys (WebDriver) which the runner lacks; hangs awaiting the action instead of failing fast."
+    "expected": "PASS",
+    "reason": null
   },
   "/selection/fire-selectionchange-event-on-document-if-textcontrol-element-is-in-shadow-tree.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/fire-selectionchange-event-on-pressing-backspace.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/fire-selectionchange-event-on-textcontrol-element-on-pressing-backspace.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/getRangeAt.html": {
@@ -19526,15 +19526,15 @@
     "reason": "Selection.modify() over the rendered text sequence: character/word/lineboundary/documentboundary, clamped to the editing host."
   },
   "/selection/modify-line-flex-column.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/modify-line-flex-row.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/modify-line-grid-basic.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/modify.tentative.html": {
@@ -19542,11 +19542,11 @@
     "reason": "Selection.modify() over the rendered text sequence: character/word/lineboundary/documentboundary, clamped to the editing host."
   },
   "/selection/move-by-word-korean.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/move-by-word-with-symbol.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/move-paragraph-cross-editing-boundary.tentative.html": {
