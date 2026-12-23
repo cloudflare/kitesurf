@@ -4,6 +4,7 @@
 
 //! Builtin function metadata, property attributes, and install-phase helpers.
 
+use core::cmp::Ordering;
 use std::cell::Cell;
 
 use crate::atom::Atom;
@@ -51,21 +52,14 @@ fn installing() -> bool {
     INSTALL_DEPTH.with(|depth| depth.get() > 0)
 }
 
-fn set_flags(vm: &mut Vm, value: Value, flags: u16) {
+/// Sets the constructor flags of `value`, replacing both flags.
+pub(crate) fn set_flags(vm: &mut Vm, value: Value, flags: u16) {
     let Some(id) = value.as_object() else {
         return;
     };
     let mut header = vm.heap.header(id);
     header.flags = (header.flags & !(FLAG_CTOR | FLAG_NON_CONSTRUCTIBLE)) | flags;
     vm.heap.set_header(id, &header);
-}
-
-fn mark_constructible(vm: &mut Vm, value: Value) {
-    set_flags(vm, value, FLAG_CTOR);
-}
-
-fn mark_non_constructible(vm: &mut Vm, value: Value) {
-    set_flags(vm, value, FLAG_NON_CONSTRUCTIBLE);
 }
 
 fn set_function_metadata(vm: &mut Vm, func: Value, name: &str, length: u32) {
@@ -116,6 +110,32 @@ pub(crate) fn set_builtin_prop(
     let _ = define_data(vm, id, atom, value, flags);
 }
 
+fn new_native(
+    vm: &mut Vm,
+    atom: Atom,
+    name: &str,
+    func: NativeFnPtr,
+    length: u32,
+    flags: u16,
+    proto: Option<ObjectId>,
+) -> Value {
+    let native = vm.register_native(atom, func);
+    set_flags(vm, native, flags);
+    if let Some(proto_id) = proto
+        && let Some(id) = native.as_object()
+    {
+        let _ = define_data(
+            vm,
+            id,
+            Atom::PROTOTYPE,
+            Value::from_object(proto_id),
+            METHOD_FLAGS,
+        );
+    }
+    set_function_metadata(vm, native, name, length);
+    native
+}
+
 /// Registers a non-constructor builtin method and installs its attributes.
 pub(crate) fn install_method(
     vm: &mut Vm,
@@ -125,10 +145,8 @@ pub(crate) fn install_method(
     func: NativeFnPtr,
 ) {
     let atom = vm.atoms.intern(name);
-    let native = vm.register_native(atom, func);
     let length = method_length(vm, target, name);
-    set_function_metadata(vm, native, name, length);
-    mark_non_constructible(vm, native);
+    let native = new_native(vm, atom, name, func, length, FLAG_NON_CONSTRUCTIBLE, None);
     if let Some(id) = target.as_object() {
         let _ = define_data(vm, id, atom, native, METHOD_FLAGS);
     }
@@ -143,22 +161,8 @@ pub(crate) fn install_ctor(
     proto: Option<ObjectId>,
 ) -> Value {
     let atom = vm.atoms.intern(name);
-    let native = vm.register_native(atom, func);
-    mark_constructible(vm, native);
-    if let Some(proto_id) = proto
-        && let Some(id) = native.as_object()
-    {
-        let proto_atom = Atom::PROTOTYPE;
-        let _ = define_data(
-            vm,
-            id,
-            proto_atom,
-            Value::from_object(proto_id),
-            METHOD_FLAGS,
-        );
-    }
     let length = length_by_name(name).unwrap_or(0);
-    set_function_metadata(vm, native, name, length);
+    let native = new_native(vm, atom, name, func, length, FLAG_CTOR, proto);
     vm.declare_global(atom, native, true);
     native
 }
@@ -166,27 +170,25 @@ pub(crate) fn install_ctor(
 /// Registers a non-constructor global function binding.
 pub(crate) fn install_global_fn(vm: &mut Vm, name: &str, func: NativeFnPtr) -> Value {
     let atom = vm.atoms.intern(name);
-    let native = vm.register_native(atom, func);
     let length = length_by_name(name).unwrap_or(0);
-    set_function_metadata(vm, native, name, length);
-    mark_non_constructible(vm, native);
+    let native = new_native(vm, atom, name, func, length, FLAG_NON_CONSTRUCTIBLE, None);
     vm.declare_global(atom, native, true);
     native
 }
 
-fn symbol_name(id: SymbolId) -> Option<(&'static str, u32)> {
+fn symbol_name(id: SymbolId) -> Option<&'static str> {
     match id {
-        SYMBOL_ITERATOR => Some(("iterator", 0)),
-        SYMBOL_ASYNC_ITERATOR => Some(("asyncIterator", 0)),
-        SYMBOL_TO_PRIMITIVE => Some(("toPrimitive", 1)),
-        SYMBOL_HAS_INSTANCE => Some(("hasInstance", 1)),
-        SYMBOL_MATCH => Some(("match", 1)),
-        SYMBOL_MATCH_ALL => Some(("matchAll", 1)),
-        SYMBOL_REPLACE => Some(("replace", 2)),
-        SYMBOL_SEARCH => Some(("search", 1)),
-        SYMBOL_SPLIT => Some(("split", 2)),
-        SYMBOL_DISPOSE => Some(("dispose", 0)),
-        SYMBOL_ASYNC_DISPOSE => Some(("asyncDispose", 0)),
+        SYMBOL_ITERATOR => Some("iterator"),
+        SYMBOL_ASYNC_ITERATOR => Some("asyncIterator"),
+        SYMBOL_TO_PRIMITIVE => Some("toPrimitive"),
+        SYMBOL_HAS_INSTANCE => Some("hasInstance"),
+        SYMBOL_MATCH => Some("match"),
+        SYMBOL_MATCH_ALL => Some("matchAll"),
+        SYMBOL_REPLACE => Some("replace"),
+        SYMBOL_SEARCH => Some("search"),
+        SYMBOL_SPLIT => Some("split"),
+        SYMBOL_DISPOSE => Some("dispose"),
+        SYMBOL_ASYNC_DISPOSE => Some("asyncDispose"),
         _ => None,
     }
 }
@@ -203,51 +205,88 @@ fn method_length(vm: &mut Vm, target: Value, name: &str) -> u32 {
     let header = vm.heap.header(target_id);
     let is_proto = header.flags & crate::heap::FLAG_IS_PROTO != 0;
     match name {
-        "apply" => {
-            if target_id == vm.intrinsics.function_proto.unwrap_or(target_id) {
-                2
-            } else {
-                3
-            }
+        "apply"
+            if vm
+                .intrinsics
+                .function_proto
+                .is_none_or(|proto| proto == target_id) =>
+        {
+            2
         }
-        "get" | "has" => {
-            if is_proto {
-                1
-            } else {
-                2
-            }
-        }
-        "set" => {
-            if !is_proto {
-                3
-            } else if has_own(vm, target_id, "buffer") {
-                1
-            } else {
-                2
-            }
-        }
-        "parse" => {
-            if header.kind == ObjectKind::NativeFn {
-                1
-            } else {
-                2
-            }
-        }
+        "apply" => 3,
+        "get" | "has" => u32::from(!is_proto) + 1,
+        "set" if !is_proto => 3,
+        "set" if has_own(vm, target_id, "buffer") => 1,
+        "set" => 2,
+        "parse" if header.kind == ObjectKind::NativeFn => 1,
+        "parse" => 2,
         _ => length_by_name(name).unwrap_or(0),
     }
 }
 
+const fn row_count() -> usize {
+    let bytes = NAME_LENGTHS.as_bytes();
+    let mut count = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\n' {
+            count += 1;
+        }
+        index += 1;
+    }
+    count
+}
+
+const ROW_COUNT: usize = row_count();
+
+const fn row_offsets() -> [u16; ROW_COUNT] {
+    let bytes = NAME_LENGTHS.as_bytes();
+    let mut offsets = [0u16; ROW_COUNT];
+    let mut row = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\n' {
+            row += 1;
+            if row < ROW_COUNT {
+                offsets[row] = (index + 1) as u16;
+            }
+        }
+        index += 1;
+    }
+    offsets
+}
+
+const ROW_OFFSETS: [u16; ROW_COUNT] = row_offsets();
+
+fn row(index: usize) -> &'static str {
+    let start = ROW_OFFSETS[index] as usize;
+    let end = if index + 1 < ROW_COUNT {
+        ROW_OFFSETS[index + 1] as usize - 1
+    } else {
+        NAME_LENGTHS.len() - 1
+    };
+    &NAME_LENGTHS[start..end]
+}
+
 fn length_by_name(name: &str) -> Option<u32> {
-    NAME_LENGTHS
-        .binary_search_by(|&(entry, _)| entry.cmp(name))
-        .ok()
-        .map(|index| NAME_LENGTHS[index].1)
+    let mut low = 0usize;
+    let mut high = ROW_COUNT;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let (entry, len) = row(mid).split_once('=')?;
+        match entry.cmp(name) {
+            Ordering::Less => low = mid + 1,
+            Ordering::Greater => high = mid,
+            Ordering::Equal => return len.parse().ok(),
+        }
+    }
+    None
 }
 
 fn native_name(vm: &Vm, atom: Atom) -> String {
     if let Some(id) = atom.symbol_id() {
         return symbol_name(id)
-            .map(|(name, _)| format!("[Symbol.{name}]"))
+            .map(|name| format!("[Symbol.{name}]"))
             .unwrap_or_else(|| "[Symbol]".to_owned());
     }
     vm.atoms.resolve(atom).unwrap_or("").to_owned()
@@ -284,11 +323,12 @@ fn normalize_native(vm: &mut Vm, id: ObjectId, atom: Atom) {
     let has_metadata = [Atom::NAME, Atom::LENGTH]
         .iter()
         .all(|&key| own_entry(vm, id, key).is_some_and(|entry| !entry.flags.is_accessor()));
-    if is_constructible(vm, id, atom) {
-        mark_constructible(vm, Value::from_object(id));
+    let flags = if is_constructible(vm, id, atom) {
+        FLAG_CTOR
     } else {
-        mark_non_constructible(vm, Value::from_object(id));
-    }
+        FLAG_NON_CONSTRUCTIBLE
+    };
+    set_flags(vm, Value::from_object(id), flags);
     if has_metadata {
         return;
     }
@@ -300,10 +340,12 @@ fn normalize_native(vm: &mut Vm, id: ObjectId, atom: Atom) {
 /// Installs own `name`/`length` and constructor flags on every native function.
 pub(crate) fn normalize_native_metadata(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>) {
     for index in 0..vm.native_objects.len() {
-        let Some(value) = vm.native_objects.get(index).copied() else {
-            continue;
-        };
-        let Some(id) = value.as_object() else {
+        let Some(id) = vm
+            .native_objects
+            .get(index)
+            .copied()
+            .and_then(Value::as_object)
+        else {
             continue;
         };
         let header = vm.heap.header(id);
@@ -317,356 +359,74 @@ pub(crate) fn normalize_native_metadata(vm: &mut Vm, _host: &mut dyn HostHooks<V
     }
 }
 
-/// Builtin name to spec `length`. Must stay sorted in `str::cmp` order; the check below
-/// makes an unsorted or duplicate entry a compile error.
-const NAME_LENGTHS: &[(&str, u32)] = &[
-    ("AggregateError", 2),
-    ("Array", 1),
-    ("ArrayBuffer", 1),
-    ("BigInt", 1),
-    ("BigInt64Array", 3),
-    ("BigUint64Array", 3),
-    ("Boolean", 1),
-    ("DataView", 1),
-    ("Date", 7),
-    ("Error", 1),
-    ("EvalError", 1),
-    ("FinalizationRegistry", 1),
-    ("Float16Array", 3),
-    ("Float32Array", 3),
-    ("Float64Array", 3),
-    ("Function", 1),
-    ("Int16Array", 3),
-    ("Int32Array", 3),
-    ("Int8Array", 3),
-    ("Map", 0),
-    ("Number", 1),
-    ("Object", 1),
-    ("Promise", 1),
-    ("Proxy", 2),
-    ("RangeError", 1),
-    ("ReferenceError", 1),
-    ("RegExp", 2),
-    ("Set", 0),
-    ("SharedArrayBuffer", 1),
-    ("String", 1),
-    ("SuppressedError", 3),
-    ("Symbol", 0),
-    ("SyntaxError", 1),
-    ("TypeError", 1),
-    ("URIError", 1),
-    ("UTC", 7),
-    ("Uint16Array", 3),
-    ("Uint32Array", 3),
-    ("Uint8Array", 3),
-    ("Uint8ClampedArray", 3),
-    ("WeakMap", 0),
-    ("WeakRef", 1),
-    ("WeakSet", 0),
-    ("[Symbol.asyncDispose]", 0),
-    ("[Symbol.asyncIterator]", 0),
-    ("[Symbol.dispose]", 0),
-    ("[Symbol.hasInstance]", 1),
-    ("[Symbol.iterator]", 0),
-    ("[Symbol.matchAll]", 1),
-    ("[Symbol.match]", 1),
-    ("[Symbol.replace]", 2),
-    ("[Symbol.search]", 1),
-    ("[Symbol.split]", 2),
-    ("[Symbol.toPrimitive]", 1),
-    ("__defineGetter__", 2),
-    ("__defineSetter__", 2),
-    ("__lookupGetter__", 1),
-    ("__lookupSetter__", 1),
-    ("abs", 1),
-    ("acos", 1),
-    ("acosh", 1),
-    ("add", 1),
-    ("all", 1),
-    ("allSettled", 1),
-    ("anchor", 1),
-    ("any", 1),
-    ("apply", 2),
-    ("asIntN", 2),
-    ("asUintN", 2),
-    ("asin", 1),
-    ("asinh", 1),
-    ("assign", 2),
-    ("at", 1),
-    ("atan", 1),
-    ("atan2", 2),
-    ("atanh", 1),
-    ("big", 0),
-    ("blink", 0),
-    ("bold", 0),
-    ("catch", 1),
-    ("cbrt", 1),
-    ("ceil", 1),
-    ("charAt", 1),
-    ("charCodeAt", 1),
-    ("clear", 0),
-    ("clz32", 1),
-    ("codePointAt", 1),
-    ("compile", 2),
-    ("concat", 1),
-    ("construct", 2),
-    ("copyWithin", 2),
-    ("cos", 1),
-    ("cosh", 1),
-    ("create", 2),
-    ("decodeURI", 1),
-    ("decodeURIComponent", 1),
-    ("defineProperties", 2),
-    ("defineProperty", 3),
-    ("delete", 1),
-    ("deleteProperty", 2),
-    ("deref", 0),
-    ("difference", 1),
-    ("encodeURI", 1),
-    ("encodeURIComponent", 1),
-    ("endsWith", 1),
-    ("entries", 0),
-    ("escape", 1),
-    ("eval", 1),
-    ("every", 1),
-    ("exec", 1),
-    ("exp", 1),
-    ("expm1", 1),
-    ("f16round", 1),
-    ("fill", 1),
-    ("filter", 1),
-    ("finally", 1),
-    ("find", 1),
-    ("findIndex", 1),
-    ("findLast", 1),
-    ("findLastIndex", 1),
-    ("fixed", 0),
-    ("flat", 0),
-    ("flatMap", 1),
-    ("floor", 1),
-    ("fontcolor", 1),
-    ("fontsize", 1),
-    ("for", 1),
-    ("forEach", 1),
-    ("freeze", 1),
-    ("from", 1),
-    ("fromBase64", 1),
-    ("fromCharCode", 1),
-    ("fromCodePoint", 1),
-    ("fromEntries", 1),
-    ("fromHex", 1),
-    ("fround", 1),
-    ("get", 1),
-    ("getDate", 0),
-    ("getDay", 0),
-    ("getFullYear", 0),
-    ("getHours", 0),
-    ("getMilliseconds", 0),
-    ("getMinutes", 0),
-    ("getMonth", 0),
-    ("getOwnPropertyDescriptor", 2),
-    ("getOwnPropertyDescriptors", 1),
-    ("getOwnPropertyNames", 1),
-    ("getOwnPropertySymbols", 1),
-    ("getPrototypeOf", 1),
-    ("getSeconds", 0),
-    ("getTime", 0),
-    ("getTimezoneOffset", 0),
-    ("getUTCDate", 0),
-    ("getUTCDay", 0),
-    ("getUTCFullYear", 0),
-    ("getUTCHours", 0),
-    ("getUTCMilliseconds", 0),
-    ("getUTCMinutes", 0),
-    ("getUTCMonth", 0),
-    ("getUTCSeconds", 0),
-    ("getYear", 0),
-    ("groupBy", 2),
-    ("grow", 1),
-    ("has", 1),
-    ("hasOwn", 2),
-    ("hasOwnProperty", 1),
-    ("hypot", 2),
-    ("imul", 2),
-    ("includes", 1),
-    ("indexOf", 1),
-    ("intersection", 1),
-    ("is", 2),
-    ("isArray", 1),
-    ("isDisjointFrom", 1),
-    ("isError", 1),
-    ("isExtensible", 1),
-    ("isFinite", 1),
-    ("isFrozen", 1),
-    ("isInteger", 1),
-    ("isNaN", 1),
-    ("isPrototypeOf", 1),
-    ("isRawJSON", 1),
-    ("isSafeInteger", 1),
-    ("isSealed", 1),
-    ("isSubsetOf", 1),
-    ("isSupersetOf", 1),
-    ("isView", 1),
-    ("isWellFormed", 0),
-    ("italics", 0),
-    ("join", 1),
-    ("keyFor", 1),
-    ("keys", 0),
-    ("lastIndexOf", 1),
-    ("link", 1),
-    ("localeCompare", 1),
-    ("log", 1),
-    ("log10", 1),
-    ("log1p", 1),
-    ("log2", 1),
-    ("map", 1),
-    ("match", 1),
-    ("matchAll", 1),
-    ("max", 2),
-    ("min", 2),
-    ("normalize", 0),
-    ("now", 0),
-    ("of", 0),
-    ("other", 1),
-    ("ownKeys", 1),
-    ("padEnd", 1),
-    ("padStart", 1),
-    ("parse", 1),
-    ("parseFloat", 1),
-    ("parseInt", 2),
-    ("pop", 0),
-    ("pow", 2),
-    ("preventExtensions", 1),
-    ("propertyIsEnumerable", 1),
-    ("push", 1),
-    ("queueMicrotask", 1),
-    ("race", 1),
-    ("random", 0),
-    ("raw", 1),
-    ("rawJSON", 1),
-    ("reduce", 1),
-    ("reduceRight", 1),
-    ("register", 2),
-    ("reject", 1),
-    ("repeat", 1),
-    ("replace", 2),
-    ("replaceAll", 2),
-    ("resize", 1),
-    ("resolve", 1),
-    ("reverse", 0),
-    ("revocable", 2),
-    ("round", 1),
-    ("seal", 1),
-    ("search", 1),
-    ("set", 2),
-    ("setDate", 1),
-    ("setFromBase64", 1),
-    ("setFromHex", 1),
-    ("setFullYear", 3),
-    ("setHours", 4),
-    ("setMilliseconds", 1),
-    ("setMinutes", 3),
-    ("setMonth", 2),
-    ("setPrototypeOf", 2),
-    ("setSeconds", 2),
-    ("setTime", 1),
-    ("setUTCDate", 1),
-    ("setUTCFullYear", 3),
-    ("setUTCHours", 4),
-    ("setUTCMilliseconds", 1),
-    ("setUTCMinutes", 3),
-    ("setUTCMonth", 2),
-    ("setUTCSeconds", 2),
-    ("setYear", 1),
-    ("shift", 0),
-    ("sign", 1),
-    ("sin", 1),
-    ("sinh", 1),
-    ("slice", 2),
-    ("small", 0),
-    ("some", 1),
-    ("sort", 1),
-    ("splice", 2),
-    ("split", 2),
-    ("sqrt", 1),
-    ("startsWith", 1),
-    ("strike", 0),
-    ("stringify", 3),
-    ("sub", 0),
-    ("subarray", 2),
-    ("substr", 2),
-    ("substring", 2),
-    ("sup", 0),
-    ("symmetricDifference", 1),
-    ("tan", 1),
-    ("tanh", 1),
-    ("test", 1),
-    ("then", 2),
-    ("toBase64", 0),
-    ("toDateString", 0),
-    ("toExponential", 1),
-    ("toFixed", 1),
-    ("toHex", 0),
-    ("toISOString", 0),
-    ("toJSON", 1),
-    ("toLocaleDateString", 0),
-    ("toLocaleLowerCase", 0),
-    ("toLocaleString", 0),
-    ("toLocaleTimeString", 0),
-    ("toLocaleUpperCase", 0),
-    ("toLowerCase", 0),
-    ("toPrecision", 1),
-    ("toReversed", 0),
-    ("toSorted", 1),
-    ("toSpliced", 2),
-    ("toString", 0),
-    ("toTimeString", 0),
-    ("toUTCString", 0),
-    ("toUpperCase", 0),
-    ("toWellFormed", 0),
-    ("transfer", 0),
-    ("transferToFixedLength", 0),
-    ("trim", 0),
-    ("trimEnd", 0),
-    ("trimStart", 0),
-    ("trunc", 1),
-    ("try", 1),
-    ("unescape", 1),
-    ("union", 1),
-    ("unregister", 1),
-    ("unshift", 1),
-    ("valueOf", 0),
-    ("values", 0),
-    ("with", 2),
-    ("withResolvers", 0),
-];
-
-const _: () = {
-    const fn bytes_less(left: &[u8], right: &[u8]) -> bool {
-        let mut index = 0;
-        while index < left.len() && index < right.len() {
-            if left[index] != right[index] {
-                return left[index] < right[index];
-            }
-            index += 1;
-        }
-        left.len() < right.len()
-    }
-    let mut index = 1;
-    while index < NAME_LENGTHS.len() {
-        assert!(
-            bytes_less(
-                NAME_LENGTHS[index - 1].0.as_bytes(),
-                NAME_LENGTHS[index].0.as_bytes()
-            ),
-            "NAME_LENGTHS must be sorted in str::cmp order"
-        );
-        index += 1;
-    }
-};
+/// Builtin name to spec `length`, as `name=len` rows in `str::cmp` order.
+const NAME_LENGTHS: &str = concat!(
+    "AggregateError=2\nArray=1\nArrayBuffer=1\nBigInt=1\nBigInt64Array=3\nBigUint64Array=3\n",
+    "Boolean=1\nDataView=1\nDate=7\nError=1\nEvalError=1\nFinalizationRegistry=1\n",
+    "Float16Array=3\nFloat32Array=3\nFloat64Array=3\nFunction=1\nInt16Array=3\nInt32Array=3\n",
+    "Int8Array=3\nMap=0\nNumber=1\nObject=1\nPromise=1\nProxy=2\nRangeError=1\n",
+    "ReferenceError=1\nRegExp=2\nSet=0\nSharedArrayBuffer=1\nString=1\nSuppressedError=3\n",
+    "Symbol=0\nSyntaxError=1\nTypeError=1\nURIError=1\nUTC=7\nUint16Array=3\nUint32Array=3\n",
+    "Uint8Array=3\nUint8ClampedArray=3\nWeakMap=0\nWeakRef=1\nWeakSet=0\n",
+    "[Symbol.asyncDispose]=0\n[Symbol.asyncIterator]=0\n[Symbol.dispose]=0\n",
+    "[Symbol.hasInstance]=1\n[Symbol.iterator]=0\n[Symbol.matchAll]=1\n[Symbol.match]=1\n",
+    "[Symbol.replace]=2\n[Symbol.search]=1\n[Symbol.split]=2\n[Symbol.toPrimitive]=1\n",
+    "__defineGetter__=2\n__defineSetter__=2\n__lookupGetter__=1\n__lookupSetter__=1\nabs=1\n",
+    "acos=1\nacosh=1\nadd=1\nall=1\nallSettled=1\nanchor=1\nany=1\napply=2\nasIntN=2\n",
+    "asUintN=2\nasin=1\nasinh=1\nassign=2\nat=1\natan=1\natan2=2\natanh=1\nbig=0\nblink=0\n",
+    "bold=0\ncatch=1\ncbrt=1\nceil=1\ncharAt=1\ncharCodeAt=1\nclear=0\nclz32=1\n",
+    "codePointAt=1\ncompile=2\nconcat=1\nconstruct=2\ncopyWithin=2\ncos=1\ncosh=1\ncreate=2\n",
+    "decodeURI=1\ndecodeURIComponent=1\ndefineProperties=2\ndefineProperty=3\ndelete=1\n",
+    "deleteProperty=2\nderef=0\ndifference=1\nencodeURI=1\nencodeURIComponent=1\nendsWith=1\n",
+    "entries=0\nescape=1\neval=1\nevery=1\nexec=1\nexp=1\nexpm1=1\nf16round=1\nfill=1\n",
+    "filter=1\nfinally=1\nfind=1\nfindIndex=1\nfindLast=1\nfindLastIndex=1\nfixed=0\nflat=0\n",
+    "flatMap=1\nfloor=1\nfontcolor=1\nfontsize=1\nfor=1\nforEach=1\nfreeze=1\nfrom=1\n",
+    "fromBase64=1\nfromCharCode=1\nfromCodePoint=1\nfromEntries=1\nfromHex=1\nfround=1\n",
+    "get=1\ngetDate=0\ngetDay=0\ngetFullYear=0\ngetHours=0\ngetMilliseconds=0\ngetMinutes=0\n",
+    "getMonth=0\ngetOwnPropertyDescriptor=2\ngetOwnPropertyDescriptors=1\n",
+    "getOwnPropertyNames=1\ngetOwnPropertySymbols=1\ngetPrototypeOf=1\ngetSeconds=0\n",
+    "getTime=0\ngetTimezoneOffset=0\ngetUTCDate=0\ngetUTCDay=0\ngetUTCFullYear=0\n",
+    "getUTCHours=0\ngetUTCMilliseconds=0\ngetUTCMinutes=0\ngetUTCMonth=0\ngetUTCSeconds=0\n",
+    "getYear=0\ngroupBy=2\ngrow=1\nhas=1\nhasOwn=2\nhasOwnProperty=1\nhypot=2\nimul=2\n",
+    "includes=1\nindexOf=1\nintersection=1\nis=2\nisArray=1\nisDisjointFrom=1\nisError=1\n",
+    "isExtensible=1\nisFinite=1\nisFrozen=1\nisInteger=1\nisNaN=1\nisPrototypeOf=1\n",
+    "isRawJSON=1\nisSafeInteger=1\nisSealed=1\nisSubsetOf=1\nisSupersetOf=1\nisView=1\n",
+    "isWellFormed=0\nitalics=0\njoin=1\nkeyFor=1\nkeys=0\nlastIndexOf=1\nlink=1\n",
+    "localeCompare=1\nlog=1\nlog10=1\nlog1p=1\nlog2=1\nmap=1\nmatch=1\nmatchAll=1\nmax=2\n",
+    "min=2\nnormalize=0\nnow=0\nof=0\nother=1\nownKeys=1\npadEnd=1\npadStart=1\nparse=1\n",
+    "parseFloat=1\nparseInt=2\npop=0\npow=2\npreventExtensions=1\npropertyIsEnumerable=1\n",
+    "push=1\nqueueMicrotask=1\nrace=1\nrandom=0\nraw=1\nrawJSON=1\nreduce=1\nreduceRight=1\n",
+    "register=2\nreject=1\nrepeat=1\nreplace=2\nreplaceAll=2\nresize=1\nresolve=1\n",
+    "reverse=0\nrevocable=2\nround=1\nseal=1\nsearch=1\nset=2\nsetDate=1\nsetFromBase64=1\n",
+    "setFromHex=1\nsetFullYear=3\nsetHours=4\nsetMilliseconds=1\nsetMinutes=3\nsetMonth=2\n",
+    "setPrototypeOf=2\nsetSeconds=2\nsetTime=1\nsetUTCDate=1\nsetUTCFullYear=3\n",
+    "setUTCHours=4\nsetUTCMilliseconds=1\nsetUTCMinutes=3\nsetUTCMonth=2\nsetUTCSeconds=2\n",
+    "setYear=1\nshift=0\nsign=1\nsin=1\nsinh=1\nslice=2\nsmall=0\nsome=1\nsort=1\nsplice=2\n",
+    "split=2\nsqrt=1\nstartsWith=1\nstrike=0\nstringify=3\nsub=0\nsubarray=2\nsubstr=2\n",
+    "substring=2\nsup=0\nsymmetricDifference=1\ntan=1\ntanh=1\ntest=1\nthen=2\ntoBase64=0\n",
+    "toDateString=0\ntoExponential=1\ntoFixed=1\ntoHex=0\ntoISOString=0\ntoJSON=1\n",
+    "toLocaleDateString=0\ntoLocaleLowerCase=0\ntoLocaleString=0\ntoLocaleTimeString=0\n",
+    "toLocaleUpperCase=0\ntoLowerCase=0\ntoPrecision=1\ntoReversed=0\ntoSorted=1\n",
+    "toSpliced=2\ntoString=0\ntoTimeString=0\ntoUTCString=0\ntoUpperCase=0\ntoWellFormed=0\n",
+    "transfer=0\ntransferToFixedLength=0\ntrim=0\ntrimEnd=0\ntrimStart=0\ntrunc=1\ntry=1\n",
+    "unescape=1\nunion=1\nunregister=1\nunshift=1\nvalueOf=0\nvalues=0\nwith=2\n",
+    "withResolvers=0\n",
+);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn name_lengths_are_sorted_and_unique() {
+        let mut previous = None;
+        for index in 0..super::ROW_COUNT {
+            let row = super::row(index);
+            let (name, len) = row.split_once('=').expect("name=len row");
+            assert!(previous.is_none_or(|previous| previous < name), "{row}");
+            assert_eq!(super::length_by_name(name), len.parse().ok(), "{row}");
+            previous = Some(name);
+        }
+    }
+
     #[test]
     fn native_metadata_survives_normalization() {
         let source = r#"

@@ -52,10 +52,6 @@ fn raw_error_mark(vm: &mut Vm, id: ObjectId) -> bool {
 
 /// Returns whether `id` is an ECMAScript error object for `Error.isError` and `toString`.
 pub(crate) fn is_error_object(vm: &mut Vm, id: ObjectId) -> bool {
-    has_error_data(vm, id)
-}
-
-fn has_error_data(vm: &mut Vm, id: ObjectId) -> bool {
     if raw_error_mark(vm, id) {
         return true;
     }
@@ -92,25 +88,25 @@ fn inherits_error_proto(vm: &Vm, id: ObjectId) -> bool {
     false
 }
 
+fn prototype_of(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Option<ObjectId>> {
+    Ok(get_property(vm, host, value, Atom::PROTOTYPE)?.as_object())
+}
+
 fn proto_of(vm: &mut Vm, host: Host<'_>, this: Value, label: &str) -> R<ObjectId> {
-    if let Some(id) = this.as_object() {
-        let kind = vm.heap.kind_of(id);
-        if matches!(kind, ObjectKind::NativeFn | ObjectKind::Closure) {
-            let proto_atom = atom(vm, "prototype");
-            let proto = get_property(vm, host, this, proto_atom)?;
-            if let Some(proto_id) = proto.as_object() {
-                return Ok(proto_id);
-            }
-        }
+    if let Some(id) = this.as_object()
+        && matches!(vm.heap.kind_of(id), ObjectKind::NativeFn | ObjectKind::Closure)
+        && let Some(proto) = prototype_of(vm, host, this)?
+    {
+        return Ok(proto);
     }
-    if let Some(ctor) = get_global(vm, label) {
-        let proto_atom = atom(vm, "prototype");
-        let proto = get_property(vm, host, ctor, proto_atom)?;
-        if let Some(proto_id) = proto.as_object() {
-            return Ok(proto_id);
-        }
+    if let Some(ctor) = get_global(vm, label)
+        && let Some(proto) = prototype_of(vm, host, ctor)?
+    {
+        return Ok(proto);
     }
-    vm.intrinsics.error_proto.ok_or_else(|| err(ErrorKind::InternalError, "missing Error prototype"))
+    vm.intrinsics
+        .error_proto
+        .ok_or_else(|| err(ErrorKind::InternalError, "missing Error prototype"))
 }
 
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
@@ -184,28 +180,26 @@ error_ctor!(eval_error_ctor, "EvalError");
 error_ctor!(uri_error_ctor, "URIError");
 
 fn iterable_array(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
+    let not_iterable = || err(ErrorKind::TypeError, "AggregateError errors is not iterable");
     if value.is_nullish() {
-        return Err(err(ErrorKind::TypeError, "AggregateError errors is not iterable"));
+        return Err(not_iterable());
     }
     let iterator_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_ITERATOR);
     let method = get_property(vm, host, value, iterator_atom)?;
     vm.root_temp(method);
-    if method.is_nullish() || !is_callable(vm, method) {
-        return Err(err(ErrorKind::TypeError, "AggregateError errors is not iterable"));
+    if !is_callable(vm, method) {
+        return Err(not_iterable());
     }
     let iterator = vm.call_value(method, value, &[], host)?;
     if !iterator.is_object() {
         return Err(err(ErrorKind::TypeError, "iterator is not an object"));
     }
     vm.root_temp(iterator);
-    let next_atom = atom(vm, "next");
-    let next = get_property(vm, host, iterator, next_atom)?;
+    let next = get_property(vm, host, iterator, Atom::NEXT)?;
     vm.root_temp(next);
     if !is_callable(vm, next) {
         return Err(err(ErrorKind::TypeError, "iterator next is not callable"));
     }
-    let done_atom = atom(vm, "done");
-    let value_atom = atom(vm, "value");
     let mut values = Vec::new();
     loop {
         let base = vm.enter_roots();
@@ -215,22 +209,20 @@ fn iterable_array(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
                 return Err(err(ErrorKind::TypeError, "iterator result is not an object"));
             }
             vm.root_temp(result);
-            let done = get_property(vm, host, result, done_atom)?;
+            let done = get_property(vm, host, result, Atom::DONE)?;
             if crate::builtins::to_bool(vm, done) {
                 return Ok(None);
             }
-            let item = get_property(vm, host, result, value_atom)?;
+            let item = get_property(vm, host, result, Atom::VALUE)?;
             vm.root_temp(item);
             Ok(Some(item))
         })();
         vm.exit_roots(base);
-        match step? {
-            Some(item) => {
-                vm.root_temp(item);
-                values.push(item);
-            }
-            None => break,
-        }
+        let Some(item) = step? else {
+            break;
+        };
+        vm.root_temp(item);
+        values.push(item);
     }
     make_array_owned(vm, values)
 }
@@ -249,20 +241,31 @@ fn aggregate_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]
 }
 
 fn error_is_error(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
-    let marked = arg(args, 0).as_object().is_some_and(|id| has_error_data(vm, id));
+    let marked = arg(args, 0).as_object().is_some_and(|id| is_error_object(vm, id));
     Ok(if marked { TRUE } else { FALSE })
+}
+
+pub(crate) fn property_text(
+    vm: &mut Vm,
+    host: Host<'_>,
+    target: Value,
+    key: &str,
+    missing: &str,
+) -> R<String> {
+    let atom = atom(vm, key);
+    let value = get_property(vm, host, target, atom)?;
+    if value.is_undefined() {
+        return Ok(missing.to_owned());
+    }
+    to_text(vm, host, value)
 }
 
 fn proto_to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     if !this.is_object() {
         return Err(err(ErrorKind::TypeError, "Error.prototype.toString requires an object"));
     }
-    let name_atom = atom(vm, "name");
-    let name_value = get_property(vm, host, this, name_atom)?;
-    let name = if name_value.is_undefined() { "Error".to_owned() } else { to_text(vm, host, name_value)? };
-    let message_atom = atom(vm, "message");
-    let message_value = get_property(vm, host, this, message_atom)?;
-    let message = if message_value.is_undefined() { String::new() } else { to_text(vm, host, message_value)? };
+    let name = property_text(vm, host, this, "name", "Error")?;
+    let message = property_text(vm, host, this, "message", "")?;
     let text = if name.is_empty() {
         message
     } else if message.is_empty() {
@@ -271,15 +274,6 @@ fn proto_to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) ->
         format!("{name}: {message}")
     };
     Ok(sval(vm, &text))
-}
-
-fn setup_proto(vm: &mut Vm, host: Host<'_>, proto: ObjectId, ctor_value: Value, label: &str) {
-    let ctor_atom = atom(vm, "constructor");
-    let _ = define_data(vm, proto, ctor_atom, ctor_value, HIDDEN);
-    let name_atom = atom(vm, "name");
-    let name_value = sval(vm, label);
-    let _ = define_data(vm, proto, name_atom, name_value, HIDDEN);
-    let _ = host;
 }
 
 fn install_ctor(
@@ -292,36 +286,19 @@ fn install_ctor(
 ) -> Value {
     let value = ctor(vm, host, label, func, Some(proto));
     if let Some(id) = value.as_object() {
-        let proto_atom = atom(vm, "prototype");
-        let _ = define_data(vm, id, proto_atom, Value::from_object(proto), NONE);
+        let _ = define_data(vm, id, Atom::PROTOTYPE, Value::from_object(proto), NONE);
     }
+    let _ = define_data(vm, proto, Atom::CONSTRUCTOR, value, HIDDEN);
+    let name = sval(vm, label);
+    let _ = define_data(vm, proto, Atom::NAME, name, HIDDEN);
     set_function_meta(vm, value, label, length);
-    setup_proto(vm, host, proto, value, label);
     value
-}
-
-fn install_subclass(
-    vm: &mut Vm,
-    host: Host<'_>,
-    error_proto: ObjectId,
-    parent: Option<ObjectId>,
-    message_atom: Atom,
-    message: Value,
-    (label, func, length, proto): (&str, NativeFnPtr, u32, Option<ObjectId>),
-) -> Value {
-    let proto = proto.unwrap_or_else(|| super::alloc_proto(vm, Some(error_proto)));
-    let ctor_value = install_ctor(vm, host, label, func, proto, length);
-    let _ = define_data(vm, proto, message_atom, message, HIDDEN);
-    if let Some(parent) = parent {
-        let _ = crate::builtins::reflect::object_set_proto(vm, host, ctor_value, Some(parent));
-    }
-    ctor_value
 }
 
 /// Installs the `Error` family, `AggregateError`, and `isError`.
 pub fn install_error_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let current = if intrinsics.error_proto.is_some() { *intrinsics } else { vm.intrinsics };
-    let outcome = with_roots(vm, |vm| -> R<()> {
+    let _ = with_roots(vm, |vm| -> R<()> {
         let mut host = crate::DefaultHost;
         let object_proto = current.object_proto.or(vm.intrinsics.object_proto);
         let error_proto = match current.error_proto.or(vm.intrinsics.error_proto) {
@@ -336,7 +313,7 @@ pub fn install_error_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let error_proto_value = Value::from_object(error_proto);
         let _ = define_data(vm, error_proto, message_atom, empty, HIDDEN);
         add_method(vm, error_proto_value, "toString", proto_to_string, 0);
-        stack::install_handlers(vm, &mut host, error_ctor, error_proto, intrinsics);
+        stack::install_handlers(vm, error_ctor, error_proto, intrinsics);
         if let Some(ctor_id) = error_ctor.as_object() {
             let is_error_atom = atom(vm, "isError");
             let native = vm.register_native(is_error_atom, error_is_error);
@@ -359,18 +336,22 @@ pub fn install_error_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
             ("URIError", uri_error_ctor, 1, current.uri_error_proto.or(vm.intrinsics.uri_error_proto)),
             ("AggregateError", aggregate_error_ctor, 2, None),
         ];
-        for &spec in subclasses {
-            install_subclass(
-                vm, &mut host, error_proto, error_ctor_id, message_atom, empty, spec,
-            );
+        for &(label, func, length, proto) in subclasses {
+            let proto = proto.unwrap_or_else(|| super::alloc_proto(vm, Some(error_proto)));
+            let ctor_value = install_ctor(vm, &mut host, label, func, proto, length);
+            let _ = define_data(vm, proto, message_atom, empty, HIDDEN);
+            if let Some(parent) = error_ctor_id {
+                let _ =
+                    crate::builtins::reflect::object_set_proto(vm, &mut host, ctor_value, Some(parent));
+            }
         }
         Ok(())
     });
-    let _ = outcome;
 }
 }
 pub use imp::install_error_builtins;
 pub(crate) use imp::is_error_object;
+pub(crate) use imp::property_text;
 
 #[cfg(test)]
 #[rustfmt::skip]
@@ -500,6 +481,26 @@ mod tests {
             ),
         ] {
             assert_eq!(run(source), expected, "{source}");
+        }
+    }
+    #[test]
+    fn error_prototype_constructor_and_own_keys() {
+        let types = [
+            ("Error", "constructor,name,message,toString"),
+            ("EvalError", "constructor,name,message"),
+            ("RangeError", "constructor,name,message"),
+            ("ReferenceError", "constructor,name,message"),
+            ("SyntaxError", "constructor,name,message"),
+            ("TypeError", "constructor,name,message"),
+            ("URIError", "constructor,name,message"),
+            ("AggregateError", "constructor,name,message"),
+            ("SuppressedError", "constructor,name,message"),
+        ];
+        for (name, keys) in types {
+            let source = format!(
+                "[{name}.prototype.constructor === {name}, Object.hasOwn({name}, 'constructor'), Reflect.ownKeys({name}.prototype).join()].join('|')"
+            );
+            assert_eq!(run(&source), format!("true|false|{keys}"), "{source}");
         }
     }
     #[test]

@@ -4,6 +4,7 @@
 
 //! ECMA-262 URI encoding, decoding, and Annex B `escape`/`unescape`.
 
+use crate::builtins::string_ops::{is_lead, is_trail};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::Heap;
 use crate::value::StringId;
@@ -20,14 +21,6 @@ fn uri_malformed() -> JsError {
 #[inline(never)]
 fn invalid_length() -> JsError {
     JsError::new(ErrorKind::RangeError, "Invalid string length")
-}
-
-fn is_lead(unit: u16) -> bool {
-    unit & 0xFC00 == 0xD800
-}
-
-fn is_trail(unit: u16) -> bool {
-    unit & 0xFC00 == 0xDC00
 }
 
 fn is_uri_reserved(byte: u8) -> bool {
@@ -80,26 +73,10 @@ fn read_hex_pair(input: &[u16], at: usize) -> Option<u8> {
 }
 
 fn utf8_encode(code: u32, out: &mut [u8; 4]) -> usize {
-    if code < 0x80 {
-        out[0] = code as u8;
-        return 1;
-    }
-    if code < 0x800 {
-        out[0] = 0xC0 | (code >> 6) as u8;
-        out[1] = 0x80 | (code & 0x3F) as u8;
-        return 2;
-    }
-    if code < 0x10000 {
-        out[0] = 0xE0 | (code >> 12) as u8;
-        out[1] = 0x80 | ((code >> 6) & 0x3F) as u8;
-        out[2] = 0x80 | (code & 0x3F) as u8;
-        return 3;
-    }
-    out[0] = 0xF0 | (code >> 18) as u8;
-    out[1] = 0x80 | ((code >> 12) & 0x3F) as u8;
-    out[2] = 0x80 | ((code >> 6) & 0x3F) as u8;
-    out[3] = 0x80 | (code & 0x3F) as u8;
-    4
+    let Some(ch) = char::from_u32(code) else {
+        return 0;
+    };
+    ch.encode_utf8(out).len()
 }
 
 fn encode_impl(input: &[u16], include_reserved: bool) -> Result<Vec<u16>, JsError> {
@@ -112,22 +89,18 @@ fn encode_impl(input: &[u16], include_reserved: bool) -> Result<Vec<u16>, JsErro
             index += 1;
             continue;
         }
-        let code;
-        if is_lead(unit) {
-            let Some(&next) = input.get(index + 1) else {
+        let code = if is_lead(unit) {
+            let Some(&next) = input.get(index + 1).filter(|&&next| is_trail(next)) else {
                 return Err(uri_malformed());
             };
-            if !is_trail(next) {
-                return Err(uri_malformed());
-            }
-            code = 0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(next) - 0xDC00);
             index += 2;
+            0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(next) - 0xDC00)
         } else if is_trail(unit) {
             return Err(uri_malformed());
         } else {
-            code = u32::from(unit);
             index += 1;
-        }
+            u32::from(unit)
+        };
         let mut bytes = [0u8; 4];
         let byte_len = utf8_encode(code, &mut bytes);
         for &byte in &bytes[..byte_len] {
@@ -152,9 +125,8 @@ fn decode_impl(input: &[u16], preserve_reserved: bool) -> Result<Vec<u16>, JsErr
             return Err(uri_malformed());
         };
         index += 3;
-        let code;
-        if first < 0x80 {
-            code = u32::from(first);
+        let code = if first < 0x80 {
+            u32::from(first)
         } else {
             let leading = first.leading_ones();
             if !(2..=4).contains(&leading) {
@@ -174,16 +146,12 @@ fn decode_impl(input: &[u16], preserve_reserved: bool) -> Result<Vec<u16>, JsErr
                 value = (value << 6) | u32::from(byte & 0x3F);
                 index += 3;
             }
-            let minimum = match leading {
-                2 => 0x80,
-                3 => 0x800,
-                _ => 0x10000,
-            };
+            let minimum = [0x80u32, 0x800, 0x10000][leading as usize - 2];
             if value < minimum || value > 0x10FFFF || (0xD800..=0xDFFF).contains(&value) {
                 return Err(uri_malformed());
             }
-            code = value;
-        }
+            value
+        };
         if preserve_reserved && code < 0x80 && is_decode_reserved(code as u8) {
             out.extend_from_slice(&input[start..index]);
         } else if code <= 0xFFFF {
@@ -271,10 +239,6 @@ fn read_hex_quad(input: &[u16], at: usize) -> Option<u16> {
     Some((u16::from(high) << 8) | u16::from(low))
 }
 
-fn units_of(heap: &Heap, id: StringId) -> Vec<u16> {
-    heap.strings.code_units(id)
-}
-
 fn intern_units(heap: &mut Heap, units: &[u16]) -> Result<StringId, JsError> {
     if units.len() > u32::MAX as usize {
         return Err(invalid_length());
@@ -282,58 +246,46 @@ fn intern_units(heap: &mut Heap, units: &[u16]) -> Result<StringId, JsError> {
     Ok(heap.strings.intern_utf16(units))
 }
 
-fn encode_id(
+fn apply_id(
     heap: &mut Heap,
     id: StringId,
-    encode: fn(&[u16]) -> Result<Vec<u16>, JsError>,
+    op: fn(&[u16]) -> Result<Vec<u16>, JsError>,
 ) -> Result<StringId, JsError> {
-    let units = units_of(heap, id);
-    let out = encode(&units)?;
-    intern_units(heap, &out)
-}
-
-fn decode_id(
-    heap: &mut Heap,
-    id: StringId,
-    decode: fn(&[u16]) -> Result<Vec<u16>, JsError>,
-) -> Result<StringId, JsError> {
-    let units = units_of(heap, id);
-    let out = decode(&units)?;
+    let units = heap.strings.code_units(id);
+    let out = op(&units)?;
     intern_units(heap, &out)
 }
 
 /// `encodeURI` over heap string handles.
 pub fn encode_uri_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
-    encode_id(heap, id, encode_uri)
+    apply_id(heap, id, encode_uri)
 }
 
 /// `encodeURIComponent` over heap string handles.
 pub fn encode_uri_component_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
-    encode_id(heap, id, encode_uri_component)
+    apply_id(heap, id, encode_uri_component)
 }
 
 /// `decodeURI` over heap string handles.
 pub fn decode_uri_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
-    decode_id(heap, id, decode_uri)
+    apply_id(heap, id, decode_uri)
 }
 
 /// `decodeURIComponent` over heap string handles.
 pub fn decode_uri_component_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
-    decode_id(heap, id, decode_uri_component)
+    apply_id(heap, id, decode_uri_component)
 }
 
 /// Annex B `escape` over heap string handles.
 pub fn escape_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
-    let units = units_of(heap, id);
-    let out = escape(&units);
-    intern_units(heap, &out)
+    let units = heap.strings.code_units(id);
+    intern_units(heap, &escape(&units))
 }
 
 /// Annex B `unescape` over heap string handles.
 pub fn unescape_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
-    let units = units_of(heap, id);
-    let out = unescape(&units);
-    intern_units(heap, &out)
+    let units = heap.strings.code_units(id);
+    intern_units(heap, &unescape(&units))
 }
 
 #[cfg(test)]
