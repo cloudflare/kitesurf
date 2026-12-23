@@ -293,3 +293,45 @@ fn keyed_read_fast_path_handles_own_inherited_accessors_and_elements() {
     })()";
     assert_eq!(eval(source), "1,1,2,3,3,1,9,e,undefined");
 }
+
+/// Dictionary keyed reads must hit own data entries, run accessors, fall back to prototypes
+/// after deletion, and leave null-prototype misses and element-bearing dictionaries intact.
+#[test]
+fn keyed_read_dict_fast_path_handles_own_accessors_deleted_and_elements() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "(() => {
+        const base = { k2: 'proto', inh: 99 };
+        const dict = Object.create(base);
+        for (let i = 0; i < 40; i++) dict['k' + i] = i;
+        Object.defineProperty(dict, 'getOnly', {
+            get() { return this.k1 + 10 },
+            configurable: true,
+        });
+        Object.defineProperty(dict, 'setOnly', { set() {}, configurable: true });
+        delete dict.k2;
+        globalThis.probe = dict;
+        const k1 = 'k' + 1, k2 = 'k' + 2, kg = 'getOnly', ks = 'setOnly';
+        const d1 = dict[k1], d2 = dict[k1], del = dict[k2], inh = dict['inh'];
+        const g1 = dict[kg], g2 = dict[kg];
+        const s1 = String(dict[ks]), s2 = String(dict[ks]);
+        const bare = Object.create(null);
+        for (let i = 0; i < 40; i++) bare['b' + i] = i;
+        const bm = String(bare['missing']), bh = bare['b' + 7];
+        const withEl = {};
+        for (let i = 0; i < 40; i++) withEl['e' + i] = i;
+        withEl[0] = 77;
+        const we0 = withEl['0'], we5 = withEl['e' + 5];
+        return [d1, d2, del, inh, g1, g2, s1, s2, bm, bh, we0, we5].join();
+    })()";
+    assert_eq!(
+        engine.eval_script(setup).expect("setup"),
+        "1,1,proto,99,11,11,undefined,undefined,undefined,7,77,5"
+    );
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.atoms.intern("probe");
+    let value = vm.global_binding(atom).expect("probe").value;
+    assert_eq!(
+        vm.heap.shape_of(value.as_object().expect("object")),
+        ShapeId::DICT
+    );
+}

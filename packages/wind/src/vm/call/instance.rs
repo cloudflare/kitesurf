@@ -57,6 +57,13 @@ fn class_for(vm: &Vm, proto: Option<ObjectId>) -> (SlabClass, u16) {
 /// prototype must be reachable from something else.
 #[inline]
 pub(crate) fn create(vm: &mut Vm, proto: Option<ObjectId>) -> (Value, u16) {
+    create_inline(vm, proto)
+}
+
+/// Always-inlined instance allocation for `push_constructor` so `super()` avoids
+/// an out-of-line call and 32-byte shadow-stack frame without growing cold callers.
+#[inline(always)]
+pub(crate) fn create_inline(vm: &mut Vm, proto: Option<ObjectId>) -> (Value, u16) {
     let (class, sampled) = class_for(vm, proto);
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = ShapeId::EMPTY;
