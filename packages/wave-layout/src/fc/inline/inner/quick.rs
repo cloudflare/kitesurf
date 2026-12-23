@@ -208,6 +208,8 @@ struct QuickStyle {
     features: ShapeFeatures,
     /// Font choices by the first byte of a piece.
     picks: Vec<FontPick>,
+    /// Font choices by the first character of a piece that is not ASCII.
+    wide_picks: Vec<(u32, FontPick)>,
     /// Part metrics by font key (0 for none, index + 1 otherwise).
     metrics: Vec<(u32, f32, f32, f32)>,
 }
@@ -384,6 +386,7 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
                 language: None,
             },
             picks: Vec::new(),
+            wide_picks: Vec::new(),
             metrics: Vec::new(),
         };
     }
@@ -427,6 +430,7 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
         ligatures: style.font_ligatures,
         features: shape_features_for(style),
         picks: vec![UNRESOLVED; 128],
+        wide_picks: Vec::new(),
         metrics: vec![(
             primary_key,
             extents.over,
@@ -488,24 +492,31 @@ fn element_style(boxes: &mut BoxTree, doc: &Document, node: NodeId) -> Option<(S
     })
 }
 
-/// The font and weight of a segment whose first byte is `byte`, cached per style.
+/// The font and weight of a segment whose first character is `ch`, cached per style.
 fn resolve_pick(
     quick: &mut Quick,
     text: &mut TextContext,
     boxes: &BoxTree,
     style_id: StyleId,
     qs_index: u32,
-    byte: u8,
+    ch: char,
 ) -> (i32, f32) {
     let style = boxes.style_by_id(style_id);
     let qs = &mut quick.style_list[qs_index as usize];
-    let index = (byte as usize).min(127);
-    let pick = qs.picks[index];
+    let code = ch as u32;
+    let pick = if code < 128 {
+        qs.picks[code as usize]
+    } else {
+        qs.wide_picks
+            .iter()
+            .find(|entry| entry.0 == code)
+            .map_or(UNRESOLVED, |entry| entry.1)
+    };
     if pick.font != -2 {
         return (pick.font, pick.weight);
     }
-    let buf = [byte];
-    let base = std::str::from_utf8(&buf).unwrap_or(" ");
+    let mut buf = [0u8; 4];
+    let base = ch.encode_utf8(&mut buf);
     let resolved = choose_font(
         &mut text.font_choices,
         &text.fonts,
@@ -518,8 +529,42 @@ fn resolve_pick(
         Some((id, weight)) => (id.index() as i32, weight),
         None => (-1, qs.font_weight),
     };
-    qs.picks[index] = FontPick { font, weight };
+    let pick = FontPick { font, weight };
+    if code < 128 {
+        qs.picks[code as usize] = pick;
+    } else {
+        qs.wide_picks.push((code, pick));
+    }
     (font, weight)
+}
+
+/// Non-ASCII characters with simple left-to-right shaping: no joining, combining or complex script.
+fn simple_non_ascii(ch: char) -> bool {
+    let code = ch as u32;
+    matches!(
+        code,
+        0x00A0..=0x00FF
+            | 0x0100..=0x024F
+            | 0x0370..=0x03FF
+            | 0x0400..=0x0482
+            | 0x048A..=0x04FF
+            | 0x2000..=0x200A
+            | 0x2010..=0x2027
+            | 0x202F
+            | 0x2030..=0x203A
+            | 0x20AC
+            | 0x2100..=0x218F
+            | 0x2190..=0x21FF
+            | 0x2200..=0x22FF
+            | 0x2300..=0x243F
+            | 0x25A0..=0x25FF
+            | 0x2600..=0x26FF
+            | 0x2700..=0x27BF
+    ) && code != 0x00AD
+}
+
+fn simple_text(text: &str) -> bool {
+    text.chars().all(|ch| ch.is_ascii() || simple_non_ascii(ch))
 }
 
 /// A segment width from the table, or from the same shaping call that the full path uses.
@@ -531,11 +576,19 @@ fn measure_segment(
     style_id: StyleId,
     qs_index: u32,
     segment: &str,
-) -> (f32, f32, f32, f32, f32) {
+) -> Option<(f32, f32, f32, f32, f32)> {
     let style = boxes.style_by_id(style_id);
     let trim = segment.len() - usize::from(segment.ends_with(' '));
-    let byte = segment.as_bytes().first().copied().unwrap_or(b' ');
-    let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs_index, byte);
+    let first = segment.chars().next().unwrap_or(' ');
+    let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs_index, first);
+    if !segment.is_ascii() {
+        for ch in segment.chars().skip(1) {
+            let (other, other_weight) = resolve_pick(quick, text, boxes, style_id, qs_index, ch);
+            if other != font || other_weight.to_bits() != weight.to_bits() {
+                return None;
+            }
+        }
+    }
     let qs = &mut quick.style_list[qs_index as usize];
     let font_key = if font < 0 { 0 } else { font as u32 + 1 };
     let (over, under, line_height) = match qs.metrics.iter().find(|entry| entry.0 == font_key) {
@@ -574,7 +627,7 @@ fn measure_segment(
     }
     if let Some((width, trailing)) = quick.table.lookup(key) {
         quick.table_hits += 1;
-        return (width, trailing, over, under, line_height);
+        return Some((width, trailing, over, under, line_height));
     }
     quick.table_misses += 1;
     let font_id = if font_key == 0 {
@@ -613,12 +666,12 @@ fn measure_segment(
         params,
         ShapeContext::default(),
         trim,
-        true,
+        segment.is_ascii(),
         features,
         &mut quick.shaped,
     );
     quick.table.insert(key, width, trailing);
-    (width, trailing, over, under, line_height)
+    Some((width, trailing, over, under, line_height))
 }
 
 fn is_word_byte(byte: u8) -> bool {
@@ -717,31 +770,25 @@ fn boundary_break(
         return source.ends_with(' ');
     }
     let prev = prev_text_event(flow, events, index);
-    let mut buf = [0u8; 4];
+    let mut buf = [0u8; 16];
     let mut len = 0usize;
     let mut tail = source.chars().rev();
     let last = tail.next();
     let previous = tail
         .next()
         .or_else(|| prev.and_then(|p| p.chars().next_back()));
-    if let Some(ch) = previous {
-        buf[len] = ch as u8;
-        len += 1;
-    }
-    if let Some(ch) = last {
-        buf[len] = ch as u8;
-        len += 1;
+    for ch in [previous, last].into_iter().flatten() {
+        len += ch.encode_utf8(&mut buf[len..]).len();
     }
     let boundary = len;
     for ch in next.chars().take(2) {
-        if len < buf.len() {
-            buf[len] = ch as u8;
-            len += 1;
+        if len + ch.len_utf8() <= buf.len() {
+            len += ch.encode_utf8(&mut buf[len..]).len();
         }
     }
     let probe = std::str::from_utf8(&buf[..len]).unwrap_or("");
     quick.probe_breaks.clear();
-    line_break_opportunities_configured(probe, true, cfg, &mut quick.probe_breaks);
+    line_break_opportunities_configured(probe, probe.is_ascii(), cfg, &mut quick.probe_breaks);
     quick
         .probe_breaks
         .iter()
@@ -832,7 +879,7 @@ fn collect_events(
                         if raw.is_empty() {
                             continue;
                         }
-                        if !raw.is_ascii() {
+                        if !simple_text(raw) {
                             quick.stack = stack;
                             return Err(R_WORD_NONASCII);
                         }
@@ -1045,7 +1092,7 @@ fn segment_events(
                         let alike = quick.style_list[prev.qs as usize].shape_key
                             == quick.style_list[qs as usize].shape_key;
                         if alike {
-                            let first = source.as_bytes()[0];
+                            let first = source.chars().next().unwrap_or(' ');
                             let (font, weight) =
                                 resolve_pick(quick, text, boxes, style_id, qs, first);
                             if font == prev.font && weight.to_bits() == prev.weight.to_bits() {
@@ -1102,12 +1149,13 @@ fn segment_events(
                 let mut pos = 0usize;
                 let mut quick_ok = true;
                 let mut last_item: Option<usize> = None;
-                let mut last_byte = bytes[0];
+                let mut last_char = source.chars().next().unwrap_or(' ');
                 while pos < bytes.len() {
                     if bytes[pos] == b' ' {
                         let segment = " ";
                         let (width, trailing, over, under, line_height) =
-                            measure_segment(quick, text, boxes, style_id, qs, segment);
+                            measure_segment(quick, text, boxes, style_id, qs, segment)
+                                .ok_or(R_WORD_NONASCII)?;
                         quick.items.push(QItem {
                             kind: Kind::Text,
                             width,
@@ -1120,7 +1168,7 @@ fn segment_events(
                             line_height,
                         });
                         last_item = Some(quick.items.len() - 1);
-                        last_byte = b' ';
+                        last_char = ' ';
                         pos += 1;
                         continue;
                     }
@@ -1135,7 +1183,8 @@ fn segment_events(
                     let segment_end = if has_space { pos + 1 } else { pos };
                     let segment = &source[word_start..segment_end];
                     let (width, trailing, over, under, line_height) =
-                        measure_segment(quick, text, boxes, style_id, qs, segment);
+                        measure_segment(quick, text, boxes, style_id, qs, segment)
+                            .ok_or(R_WORD_NONASCII)?;
                     quick.items.push(QItem {
                         kind: Kind::Text,
                         width,
@@ -1148,7 +1197,7 @@ fn segment_events(
                         line_height,
                     });
                     last_item = Some(quick.items.len() - 1);
-                    last_byte = bytes[word_start];
+                    last_char = segment.chars().next().unwrap_or(' ');
                     if has_space {
                         pos += 1;
                     }
@@ -1160,14 +1209,14 @@ fn segment_events(
                 } else {
                     quick.items.truncate(items_start);
                     breaks.clear();
-                    line_break_opportunities_configured(source, true, cfg, breaks);
+                    line_break_opportunities_configured(source, source.is_ascii(), cfg, breaks);
                     breaks.push(BreakOpportunity::new(
                         u32::try_from(source.len()).unwrap_or(u32::MAX),
                         false,
                     ));
                     let last_break = breaks.len() - 1;
                     let mut segment_start = 0usize;
-                    last_byte = bytes[0];
+                    last_char = source.chars().next().unwrap_or(' ');
                     for (br_index, br) in breaks.iter().copied().enumerate() {
                         let end = usize::try_from(br.byte_offset).unwrap_or(source.len());
                         if end < segment_start || end > source.len() {
@@ -1181,7 +1230,8 @@ fn segment_events(
                                 true
                             };
                             let (width, trailing, over, under, line_height) =
-                                measure_segment(quick, text, boxes, style_id, qs, segment);
+                                measure_segment(quick, text, boxes, style_id, qs, segment)
+                                    .ok_or(R_WORD_NONASCII)?;
                             let visible = segment
                                 .bytes()
                                 .any(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'));
@@ -1196,12 +1246,12 @@ fn segment_events(
                                 under,
                                 line_height,
                             });
-                            last_byte = segment.as_bytes()[0];
+                            last_char = segment.chars().next().unwrap_or(' ');
                         }
                         segment_start = end;
                     }
                 }
-                let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs, last_byte);
+                let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs, last_char);
                 prev_text = Some(PrevText {
                     start: start as u32,
                     len,
