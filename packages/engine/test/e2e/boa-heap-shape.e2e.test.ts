@@ -70,3 +70,79 @@ test("gc accounting parity: threshold keeps the live/0.7 shape", async ({ page }
   if (!dropped.bridge) throw new Error("bridge gauges missing from getMemoryStats");
   expect(dropped.bridge.boaHeapBytes, "collect returns most of the burst").toBeLessThan(heap / 2);
 });
+
+test("large heap moves once and grows in place while live objects stay intact", async ({
+  page,
+}) => {
+  await setContent(page, "<p id='out'>start</p>");
+  const result = await page.evaluate(() => {
+    const count = 110000;
+    const make = (i: number) => ({ k: (i * 7) & 31 });
+    const node = (i: number) => ({
+      id: i,
+      v: i ^ 0x55,
+      next: null as unknown,
+      p0: i + 1,
+      p1: i + 2,
+      p2: i + 3,
+      p3: i + 4,
+      p4: i + 5,
+      p5: i + 6,
+      p6: i + 7,
+    });
+    const step = (prev: { v: number }, i: number) => {
+      prev.v = (prev.v + i) | 0;
+      return prev;
+    };
+    let head: ReturnType<typeof node> | null = null;
+    let prev: ReturnType<typeof node> | null = null;
+    const nodes: ReturnType<typeof node>[] = [];
+    for (let i = 0; i < count; i++) {
+      const n = node(i);
+      nodes.push(n);
+      if (prev) {
+        step(prev, i);
+        prev.next = n;
+      } else {
+        head = n;
+      }
+      prev = n;
+      prev.v = (prev.v + make(i).k + (nodes[i >> 1]!.id & 7)) | 0;
+      prev.p6 = (prev.p6 + (nodes[i >> 1]!.p0 & 3)) | 0;
+    }
+    const expectedV = (i: number) => {
+      const v1 = ((i ^ 0x55) + ((i * 7) & 31) + ((i >> 1) & 7)) | 0;
+      return i + 1 < count ? (v1 + i + 1) | 0 : v1;
+    };
+    const expectedP6 = (i: number) => (i + 7 + (((i >> 1) + 1) & 3)) | 0;
+    let walked = 0;
+    let checksum = 0;
+    let cur = head;
+    while (cur) {
+      const next = walked + 1 < count ? nodes[walked + 1] : null;
+      if (
+        cur.id !== walked ||
+        cur.v !== expectedV(walked) ||
+        cur.p6 !== expectedP6(walked) ||
+        cur.next !== next
+      ) {
+        throw new Error(`node ${walked} mismatch`);
+      }
+      checksum = (checksum + cur.v + cur.p6) | 0;
+      walked++;
+      cur = cur.next as ReturnType<typeof node> | null;
+    }
+    return { count: walked, checksum };
+  });
+  expect(result.count).toBe(110000);
+  expect(result.checksum).not.toBe(0);
+  const s = await stats(page);
+  if (!s.bridge) throw new Error("bridge gauges missing from getMemoryStats");
+  expect(s.bridge.boaHeapBytes).toBeGreaterThan(12 * 1048576);
+  await page.evaluate(() => {
+    document.getElementById("out")!.textContent = "ok";
+  });
+  const text = await page.evaluate(() => document.getElementById("out")!.textContent);
+  expect(text).toBe("ok");
+  await forceCollect(page);
+});

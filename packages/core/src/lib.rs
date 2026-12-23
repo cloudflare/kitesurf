@@ -27,6 +27,8 @@ mod dom;
 mod js;
 #[cfg(any(target_arch = "wasm32", test))]
 mod small_alloc;
+#[cfg(any(target_arch = "wasm32", test))]
+mod talc_heap;
 #[cfg(target_arch = "wasm32")]
 mod swap_alloc;
 

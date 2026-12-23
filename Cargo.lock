@@ -1358,6 +1358,7 @@ dependencies = [
  "stylo_static_prefs",
  "stylo_traits",
  "taffy",
+ "talc",
  "tracing",
  "tracing-core",
  "tracing-opentelemetry",
@@ -2742,6 +2743,12 @@ dependencies = [
  "slotmap",
  "smallvec",
 ]
+
+[[package]]
+name = "talc"
+version = "4.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3ae828aa394de34c7de08f522d1b86bd1c182c668d27da69caadda00590f26d"
 
 [[package]]
 name = "temporal_rs"

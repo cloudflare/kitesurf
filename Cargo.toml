@@ -55,6 +55,7 @@ crc32fast = "1"
 wuff = "0.2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 smallvec = "1"
+talc = { version = "=4.4.3", default-features = false }
 # `float_roundtrip` gives packages/core exact float parsing in serde_json and keeps
 # `JSON.parse`'s exact IEEE-754 rounding.
 serde_json = { version = "1", features = ["float_roundtrip"] }

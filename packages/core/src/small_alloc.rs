@@ -7,7 +7,9 @@
 //! Here a slot is the class size with no header: `dealloc` gets the `Layout` back, so the class
 //! is known, and the page header sits at the page-aligned address below the slot.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::Layout;
+#[cfg(test)]
+use std::alloc::{GlobalAlloc, System};
 use std::ptr::{NonNull, null_mut};
 
 /// Page size and alignment; a page header is found by masking a slot's address.
@@ -126,9 +128,9 @@ pub(crate) struct Slabs {
     chunk_bytes: usize,
 }
 
-/// Pages come from `System` this many at a time: a page-aligned request costs dlmalloc up to a
+/// Pages come from the heap this many at a time: a page-aligned request costs the heap up to a
 /// page of alignment slack, which a lone page would pay every time.
-const CHUNK: usize = 64 * PAGE;
+pub(crate) const CHUNK: usize = 64 * PAGE;
 
 impl Slabs {
     pub(crate) const fn new() -> Self {
@@ -147,14 +149,25 @@ impl Slabs {
         self.chunk_bytes
     }
 
-    /// # Safety
-    /// `self` must not be used concurrently.
-    ///
-    /// A slot of `class`, or null when no page can be had.
-    #[inline]
+    #[cfg(test)]
+    // SAFETY: `self` must not be used concurrently.
+    // Returns a slot of `class`, or null when no page can be had.
     pub(crate) unsafe fn alloc(&mut self, class: usize) -> *mut u8 {
+        // SAFETY: `self` is exclusively borrowed and the system chunk function is valid.
+        // The returned slot belongs to these slabs and is freed with the same layout.
+        unsafe { self.alloc_with(class, alloc_system_chunk) }
+    }
+
+    // SAFETY: `self` must not be used concurrently and `get_chunk` returns a 1 MiB chunk.
+    // Returns a slot of `class`, or null when no page can be had.
+    #[inline]
+    pub(crate) unsafe fn alloc_with(
+        &mut self,
+        class: usize,
+        get_chunk: unsafe fn() -> *mut u8,
+    ) -> *mut u8 {
         let Some(mut page_ptr) =
-            self.partial[class].or_else(|| unsafe { self.alloc_new_page(class) })
+            self.partial[class].or_else(|| unsafe { self.alloc_new_page(class, get_chunk) })
         else {
             return null_mut();
         };
@@ -186,8 +199,12 @@ impl Slabs {
 
     #[cold]
     #[inline(never)]
-    unsafe fn alloc_new_page(&mut self, class: usize) -> Option<NonNull<Page>> {
-        let page_ptr = unsafe { self.new_page()? };
+    unsafe fn alloc_new_page(
+        &mut self,
+        class: usize,
+        get_chunk: unsafe fn() -> *mut u8,
+    ) -> Option<NonNull<Page>> {
+        let page_ptr = unsafe { self.new_page(get_chunk)? };
         unsafe { self.push(class, page_ptr) };
         Some(page_ptr)
     }
@@ -246,13 +263,15 @@ impl Slabs {
     // setup or chunk arithmetic in its frame.
     #[cold]
     #[inline(never)]
-    unsafe fn new_page(&mut self) -> Option<NonNull<Page>> {
+    unsafe fn new_page(&mut self, get_chunk: unsafe fn() -> *mut u8) -> Option<NonNull<Page>> {
         let page = if let Some(page) = self.free_pages {
             self.free_pages = unsafe { page.as_ref().next };
             page
         } else {
             if self.chunk_next == self.chunk_end {
-                let chunk = NonNull::new(unsafe { System.alloc(chunk_layout()) })?;
+                // SAFETY: `get_chunk` returns a live, page-aligned CHUNK of bytes.
+                // The chunk is owned by these slabs until the allocator is torn down.
+                let chunk = NonNull::new(unsafe { get_chunk() })?;
                 self.chunk_next = chunk.as_ptr();
                 self.chunk_end = unsafe { chunk.as_ptr().add(CHUNK) };
                 self.chunk_bytes += CHUNK;
@@ -312,9 +331,18 @@ impl Slabs {
     }
 }
 
-fn chunk_layout() -> Layout {
+pub(crate) fn chunk_layout() -> Layout {
     // PAGE is a power of two, so it is a valid alignment, and CHUNK is a multiple of it.
     Layout::from_size_align(CHUNK, PAGE).expect("PAGE is a power of two")
+}
+
+#[cfg(test)]
+// SAFETY: tests call this on one thread with a valid chunk layout.
+// The system allocator returns a live 1 MiB chunk or null.
+unsafe fn alloc_system_chunk() -> *mut u8 {
+    // SAFETY: `chunk_layout` is a valid nonzero layout and System is the host allocator.
+    // The returned chunk stays live until the test process ends.
+    unsafe { System.alloc(chunk_layout()) }
 }
 
 #[cfg(test)]
