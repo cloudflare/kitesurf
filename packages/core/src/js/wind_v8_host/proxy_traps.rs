@@ -414,23 +414,12 @@ fn reflect_set_with_receiver(
     val: &JsValue,
     receiver: &JsValue,
 ) -> bool {
-    let global = js_sys::global();
-    let Ok(reflect) = Reflect::get(&global, &JsValue::from_str("Reflect")) else {
-        return false;
-    };
-    let Ok(set) = Reflect::get(&reflect, &JsValue::from_str("set")) else {
-        return false;
-    };
-    let Ok(set) = set.dyn_into::<Function>() else {
-        return false;
-    };
-    let args = Array::of4(target, key, val, receiver);
     let result = {
         let _swap = VmSwap::enter_unchecked(vm, shared.clone());
-        Reflect::apply(&set, &reflect, &args)
+        Reflect::set_with_receiver(target, key, val, receiver)
     };
     crate::js::wind_dom_fastpath::arm_v8_ran();
-    result.ok().is_some_and(|value| value.is_truthy())
+    result.unwrap_or(false)
 }
 
 #[allow(clippy::too_many_arguments)]
