@@ -31,7 +31,7 @@ use crate::style_extract::{
 };
 use crate::{BoxId, FragmentId};
 
-const MAX_TRACKS: usize = 1024;
+pub(crate) const MAX_TRACKS: usize = 1024;
 const MAX_SUBGRID_GAPS: usize = 64;
 const EPSILON: f32 = 1.0e-4;
 static AUTO_TRACK: TrackSize = TrackSize::Auto;
@@ -105,7 +105,7 @@ pub(crate) struct Track {
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Placement {
-    start: Option<isize>,
+    pub(crate) start: Option<isize>,
     pub(crate) span: usize,
 }
 #[derive(Clone, Copy, Default)]
@@ -117,13 +117,13 @@ pub(crate) struct Contribution {
     pub(crate) natural_b: Option<f32>,
     pub(crate) inline_auto: bool,
     pub(crate) block_auto: bool,
-    zero_min_i: Option<f32>,
-    zero_min_b: Option<f32>,
+    pub(crate) zero_min_i: Option<f32>,
+    pub(crate) zero_min_b: Option<f32>,
     /// The least size the item needs on each axis when that does not depend on its content.
-    floor_i: Option<f32>,
-    floor_b: Option<f32>,
+    pub(crate) floor_i: Option<f32>,
+    pub(crate) floor_b: Option<f32>,
     /// Column size the item's inline baseline group needs. It widens the column, not the item.
-    baseline_i: f32,
+    pub(crate) baseline_i: f32,
 }
 #[derive(Clone)]
 pub(crate) struct Item {
@@ -2339,25 +2339,25 @@ fn contribution(
     }
 }
 
-fn axis_value(s: &BoxStyle, mode: WritingMode, axis: Axis) -> LengthPctAuto {
+pub(crate) fn axis_value(s: &BoxStyle, mode: WritingMode, axis: Axis) -> LengthPctAuto {
     match (mode.is_vertical(), axis) {
         (false, Axis::Columns) | (true, Axis::Rows) => s.width,
         (false, Axis::Rows) | (true, Axis::Columns) => s.height,
     }
 }
-fn axis_min(s: &BoxStyle, mode: WritingMode, axis: Axis) -> LengthPctAuto {
+pub(crate) fn axis_min(s: &BoxStyle, mode: WritingMode, axis: Axis) -> LengthPctAuto {
     match (mode.is_vertical(), axis) {
         (false, Axis::Columns) | (true, Axis::Rows) => s.min_width,
         (false, Axis::Rows) | (true, Axis::Columns) => s.min_height,
     }
 }
-fn axis_max(s: &BoxStyle, mode: WritingMode, axis: Axis) -> LengthPctAuto {
+pub(crate) fn axis_max(s: &BoxStyle, mode: WritingMode, axis: Axis) -> LengthPctAuto {
     match (mode.is_vertical(), axis) {
         (false, Axis::Columns) | (true, Axis::Rows) => s.max_width,
         (false, Axis::Rows) | (true, Axis::Columns) => s.max_height,
     }
 }
-fn resolve_non_pct(value: LengthPctAuto) -> Option<f32> {
+pub(crate) fn resolve_non_pct(value: LengthPctAuto) -> Option<f32> {
     match value {
         LengthPctAuto::Px(v) => Some(v),
         LengthPctAuto::Calc { px, pct: 0.0 } => Some(px),
@@ -2587,14 +2587,14 @@ pub(crate) fn auto_tracks<'a>(style: &'a BoxStyle, axis: Axis) -> &'a [TrackSize
     }
 }
 
-fn area_extent(style: &BoxStyle, axis: Axis) -> usize {
+pub(crate) fn area_extent(style: &BoxStyle, axis: Axis) -> usize {
     style.grid_rare().map_or(0, |grid| match axis {
         Axis::Columns => usize::from(grid.area_extent.0),
         Axis::Rows => usize::from(grid.area_extent.1),
     })
 }
 
-fn auto_repeat_iterations(style: &BoxStyle, axis: Axis, expanded_len: usize) -> usize {
+pub(crate) fn auto_repeat_iterations(style: &BoxStyle, axis: Axis, expanded_len: usize) -> usize {
     let list = match axis {
         Axis::Columns => &style.grid_template_columns,
         Axis::Rows => &style.grid_template_rows,
@@ -2642,7 +2642,7 @@ fn expand_line_names(raw: &GridLineNameList, auto_count: usize) -> Vec<Vec<Strin
     out
 }
 
-fn axis_line_names(
+pub(crate) fn axis_line_names(
     style: &BoxStyle,
     axis: Axis,
     template_len: usize,
@@ -2824,7 +2824,7 @@ fn auto_repeat_count(
         .max(1)
         .min((MAX_TRACKS / repeated.len().max(1)).max(1))
 }
-fn track_pct(t: &TrackSize) -> bool {
+pub(crate) fn track_pct(t: &TrackSize) -> bool {
     match t {
         TrackSize::Percent(v) => *v != 0.0,
         TrackSize::Calc { pct, .. } => *pct != 0.0,
@@ -2843,7 +2843,7 @@ fn is_subgrid_in(style: &BoxStyle, axis: Axis) -> bool {
         && matches!(list, GridTrackList::Subgrid)
 }
 
-fn expanded_tracks(
+pub(crate) fn expanded_tracks(
     list: &GridTrackList,
     pct_basis: Option<f32>,
     max_basis: Option<f32>,
@@ -3476,7 +3476,7 @@ pub(crate) fn tracks(
         })
         .collect()
 }
-fn tracks_from_defs(
+pub(crate) fn tracks_from_defs(
     defs: &[TrackSize],
     auto: &[TrackSize],
     count: usize,
@@ -3493,7 +3493,7 @@ fn tracks_from_defs(
         })
         .collect()
 }
-fn is_flexible(t: &Track) -> bool {
+pub(crate) fn is_flexible(t: &Track) -> bool {
     matches!(t.max, Sizing::Fr(_))
 }
 impl Track {
@@ -4112,7 +4112,7 @@ fn stretch(ts: &mut [Track], gap: f32, avail: f32) {
         }
     }
 }
-fn rows_are_fixed(item: &Item, tracks: &[Track]) -> bool {
+pub(crate) fn rows_are_fixed(item: &Item, tracks: &[Track]) -> bool {
     let start = item.y;
     let end = start.saturating_add(item.row.span).min(tracks.len());
     start < end
@@ -6056,7 +6056,7 @@ fn expand_collapsed_tracks(
     (out_positions, out_sizes)
 }
 
-fn collapsed_auto_fit(
+pub(crate) fn collapsed_auto_fit(
     list: &GridTrackList,
     offset: usize,
     items: &[Item],
@@ -6107,7 +6107,12 @@ fn collapsed_auto_fit(
     }
     any_collapsed.then_some(keep)
 }
-fn apply_auto_fit_collapse(keep: &[bool], offset: usize, items: &mut [Item], axis: Axis) -> usize {
+pub(crate) fn apply_auto_fit_collapse(
+    keep: &[bool],
+    offset: usize,
+    items: &mut [Item],
+    axis: Axis,
+) -> usize {
     let mut prefix = vec![0usize; keep.len() + 1];
     for (idx, kept) in keep.iter().enumerate() {
         prefix[idx + 1] = prefix[idx] + usize::from(!kept);
@@ -6206,7 +6211,7 @@ fn fixed_row_tracks(defs: &[TrackSize], basis: Option<f32>) -> Vec<Option<f32>> 
 }
 
 /// Per-row block sizes when every track is px, percent or fr and the block size is definite.
-fn item_row_tracks(
+pub(crate) fn item_row_tracks(
     defs: &[TrackSize],
     count: usize,
     gap: f32,
@@ -6267,7 +6272,12 @@ fn definite_row_sizes(
     }
     Some(sizes)
 }
-fn row_span_basis(fixed: &[Option<f32>], start: usize, span: usize, gap: f32) -> Option<f32> {
+pub(crate) fn row_span_basis(
+    fixed: &[Option<f32>],
+    start: usize,
+    span: usize,
+    gap: f32,
+) -> Option<f32> {
     let end = start.saturating_add(span).min(fixed.len());
     if start >= end {
         return None;
@@ -6359,19 +6369,19 @@ fn clamp_container_content(
         .max(min);
     (content.max(min).min(max) + inset).max(inset)
 }
-fn content_size(s: &BoxStyle, v: f32, inset: f32) -> f32 {
+pub(crate) fn content_size(s: &BoxStyle, v: f32, inset: f32) -> f32 {
     match s.box_sizing {
         BoxSizing::BorderBox => (v - inset).max(0.0),
         BoxSizing::ContentBox => v,
     }
 }
-fn border_size(s: &BoxStyle, v: f32, inset: f32) -> f32 {
+pub(crate) fn border_size(s: &BoxStyle, v: f32, inset: f32) -> f32 {
     match s.box_sizing {
         BoxSizing::BorderBox => v.max(inset),
         BoxSizing::ContentBox => v + inset,
     }
 }
-fn edges(s: &BoxStyle, basis: Option<f32>) -> (E4, E4, E4) {
+pub(crate) fn edges(s: &BoxStyle, basis: Option<f32>) -> (E4, E4, E4) {
     (
         s.padding.map(|v| v.resolve_or_zero(basis).max(0.0)),
         s.border.map(|v| v.max(0.0)),
@@ -6380,14 +6390,14 @@ fn edges(s: &BoxStyle, basis: Option<f32>) -> (E4, E4, E4) {
     )
 }
 #[derive(Clone, Copy)]
-struct OptMargins {
-    inline_start: Option<f32>,
-    inline_end: Option<f32>,
-    block_start: Option<f32>,
-    block_end: Option<f32>,
+pub(crate) struct OptMargins {
+    pub(crate) inline_start: Option<f32>,
+    pub(crate) inline_end: Option<f32>,
+    pub(crate) block_start: Option<f32>,
+    pub(crate) block_end: Option<f32>,
 }
 
-fn logical_margins(
+pub(crate) fn logical_margins(
     v: [LengthPctAuto; 4],
     basis: Option<f32>,
     mode: WritingMode,
@@ -6404,10 +6414,10 @@ fn logical_margins(
         block_end: (flags.block_end == 0.0).then_some(values.block_end),
     }
 }
-fn logical(v: E4, mode: WritingMode, dir: Direction) -> LogicalEdges {
+pub(crate) fn logical(v: E4, mode: WritingMode, dir: Direction) -> LogicalEdges {
     pe(v).to_logical(mode, dir)
 }
-fn add(a: E4, b: E4) -> E4 {
+pub(crate) fn add(a: E4, b: E4) -> E4 {
     std::array::from_fn(|i| a[i] + b[i])
 }
 fn pe([top, right, bottom, left]: E4) -> PhysicalEdges {
@@ -6425,7 +6435,7 @@ fn finite(v: f32) -> f32 {
         0.0
     }
 }
-fn clamp(v: f32, min: f32, max: f32) -> f32 {
+pub(crate) fn clamp(v: f32, min: f32, max: f32) -> f32 {
     finite(v).max(min).min(max.max(min))
 }
 fn inline_from_block(v: f32, r: f32, m: WritingMode) -> f32 {

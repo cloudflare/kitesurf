@@ -6,10 +6,11 @@ use super::grid::{Grid, ItemSize, ItemSizes, Refusal};
 use super::island::OldLayout;
 use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, ExclusionSpace};
+use crate::fc::grid::resolve_non_pct;
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentTree, LayoutCache};
-use crate::geometry::{Direction, WritingMode, PhysicalRect};
-use crate::style_extract::{BoxStyle, LengthPctAuto};
+use crate::geometry::{Direction, LogicalSize, PhysicalRect, WritingMode};
+use crate::style_extract::{AlignValue, BoxStyle, LengthPctAuto};
 use crate::{BoxId, LayoutEngine};
 use wave_dom::Document;
 use wave_text::TextContext;
@@ -17,6 +18,7 @@ use wave_text::TextContext;
 struct Answers<'a, 'b> {
     ctx: &'a mut LayoutCtx<'b>,
     children: Vec<(BoxId, &'a BoxStyle, PhysicalRect)>,
+    kinds: Vec<BoxKind>,
     space: ConstraintSpace,
     intrinsic: usize,
     at: usize,
@@ -25,18 +27,67 @@ impl ItemSizes for Answers<'_, '_> {
     fn style(&self, n: usize) -> &BoxStyle {
         self.children[n].1
     }
-    fn intrinsic(&mut self, n: usize) -> (f32, f32) {
+    fn is_replaced(&self, n: usize) -> bool {
+        self.kinds[n] == BoxKind::Replaced
+    }
+    fn is_table(&self, n: usize) -> bool {
+        matches!(
+            self.kinds[n],
+            BoxKind::Table | BoxKind::AnonymousTableWrapper
+        )
+    }
+    fn intrinsic(&mut self, n: usize, block: Option<f32>) -> (f32, f32) {
         self.intrinsic += 1;
-        let m = self.ctx.measure_intrinsic(self.children[n].0, &self.space);
+        let mut space = self.space.clone();
+        space.pct_inline = None;
+        space.pct_block = block;
+        space.annotation_space = 0.0;
+        space.orthogonal = false;
+        space.ignore_preferred_inline = false;
+        let m = self.ctx.measure_intrinsic(self.children[n].0, &space);
         (m.min_content, m.max_content)
     }
-    fn at(&mut self, n: usize, w: f32, h: Option<f32>) -> Option<ItemSize> {
+    fn at(
+        &mut self,
+        n: usize,
+        inline: f32,
+        area_inline: f32,
+        block: Option<f32>,
+    ) -> Option<ItemSize> {
         self.at += 1;
         let mut space = self.space.clone();
-        space.fixed_inline = Some(w);
-        space.fixed_block = h;
-        space.pct_inline = Some(w);
-        space.pct_block = h;
+        space.writing_mode = WritingMode::HorizontalTb;
+        space.direction = Direction::Ltr;
+        space.annotation_space = 0.0;
+        space.orthogonal = false;
+        space.ignore_preferred_inline = false;
+        space.is_new_bfc = true;
+        space.fragmentainer_offset = 0.0;
+        space.bfc_inline_offset = 0.0;
+        space.subgrid_cols = None;
+        space.subgrid_rows = None;
+        space.subgrid_gaps = None;
+        space.available = LogicalSize {
+            inline,
+            block: block.unwrap_or(0.0),
+        };
+        space.pct_inline = Some(area_inline);
+        space.fixed_inline = Some(inline);
+        space.used_inline = Some(inline);
+        match block {
+            Some(h) => {
+                space.pct_block = Some(h);
+                space.fixed_block = Some(h);
+                space.used_block = Some(h);
+                space.definite_block = true;
+            }
+            None => {
+                space.pct_block = None;
+                space.fixed_block = None;
+                space.used_block = None;
+                space.definite_block = false;
+            }
+        }
         let id = self
             .ctx
             .layout_child(self.children[n].0, &space, &mut ExclusionSpace::new());
@@ -44,10 +95,37 @@ impl ItemSizes for Answers<'_, '_> {
         let block = f.border_rect.height;
         Some(ItemSize {
             block,
-            first: f.first_baseline().unwrap_or(block),
-            last: f.last_baseline().unwrap_or(block),
+            first: f.first_baseline().or(f.last_baseline()).unwrap_or(block),
+            last: f.last_baseline().or(f.first_baseline()).unwrap_or(block),
         })
     }
+}
+
+fn stretched_by_parent(old: &OldLayout, id: BoxId, s: &BoxStyle) -> bool {
+    if !s.height.is_auto() || s.margin[0].is_auto() || s.margin[2].is_auto() {
+        return false;
+    }
+    let Some(parent_id) = old.boxes.get(id).and_then(|b| b.parent) else {
+        return false;
+    };
+    let Some(parent) = old.boxes.get(parent_id) else {
+        return false;
+    };
+    let Some(ps) = old.boxes.style(parent_id) else {
+        return false;
+    };
+    if !matches!(parent.kind, BoxKind::Grid | BoxKind::Flex) {
+        return false;
+    }
+    let align = match s.align_self {
+        AlignValue::Auto => match ps.align_items {
+            AlignValue::Auto | AlignValue::Normal => AlignValue::Stretch,
+            value => value,
+        },
+        AlignValue::Normal => AlignValue::Stretch,
+        value => value,
+    };
+    align == AlignValue::Stretch
 }
 
 /// Compare grid placements without changing the page's fragments.
@@ -83,15 +161,32 @@ pub fn grid_report(engine: &LayoutEngine, doc: &Document, text: &mut TextContext
             continue;
         };
         containers += 1;
+        let pad = f.padding(old.fragments);
+        let border = f.border(old.fragments);
+        let pb_left = pad.left + border.left;
+        let pb_right = pad.right + border.right;
+        let pb_top = pad.top + border.top;
+        let pb_bottom = pad.bottom + border.bottom;
+        let (ox, oy) = (pb_left, pb_top);
+        let inset_i = pb_left + pb_right;
+        let inset_b = pb_top + pb_bottom;
+        let content_w = rect.width - inset_i;
+        let content_h = rect.height - inset_b;
+        let height = match s.height {
+            LengthPctAuto::Auto => stretched_by_parent(&old, id, s).then_some(content_h),
+            value if resolve_non_pct(value).is_some() => Some(content_h),
+            _ => None,
+        };
         let mut fragments = FragmentTree::new();
         let mut cache = LayoutCache::new();
         let mut ctx = LayoutCtx::new(Some(doc), old.boxes, text, &mut fragments, &mut cache);
         let mut q = Answers {
             ctx: &mut ctx,
             children: Vec::new(),
+            kinds: Vec::new(),
             space: ConstraintSpace::for_viewport(
-                rect.width,
-                rect.height,
+                content_w,
+                content_h.max(0.0),
                 WritingMode::HorizontalTb,
                 Direction::Ltr,
                 false,
@@ -106,6 +201,8 @@ pub fn grid_report(engine: &LayoutEngine, doc: &Document, text: &mut TextContext
                 if old.fragments.get(child_id).and_then(|c| c.parent) != Some(fid) {
                     return Err(Refusal::Missing);
                 }
+                q.kinds
+                    .push(old.boxes.get(child).ok_or(Refusal::Missing)?.kind);
                 q.children.push((
                     child,
                     style,
@@ -113,8 +210,7 @@ pub fn grid_report(engine: &LayoutEngine, doc: &Document, text: &mut TextContext
                 ));
             }
             q.children.sort_by_key(|c| c.1.order);
-            let height = (!matches!(s.height, LengthPctAuto::Auto)).then_some(rect.height);
-            grid.run(s, rect.width, height, q.children.len(), &mut q)
+            grid.run(s, content_w, height, q.children.len(), &mut q)
         })();
         let block = match result {
             Ok(b) => b,
@@ -128,23 +224,39 @@ pub fn grid_report(engine: &LayoutEngine, doc: &Document, text: &mut TextContext
         intrinsic += q.intrinsic;
         at += q.at;
         let bits = |r: &PhysicalRect| [r.x, r.y, r.width, r.height].map(f32::to_bits);
-        let diff = grid
-            .rects
-            .iter()
-            .zip(&q.children)
-            .find(|(r, c)| bits(r) != bits(&c.2));
-        let actual = (block, grid.first, grid.last);
+        let diff = grid.rects.iter().zip(&q.children).find(|(r, c)| {
+            let shifted = PhysicalRect {
+                x: r.x + ox,
+                y: r.y + oy,
+                width: r.width,
+                height: r.height,
+            };
+            bits(&shifted) != bits(&c.2)
+        });
+        let actual = (
+            block + inset_b,
+            grid.first.map(|v| v + oy),
+            grid.last.map(|v| v + oy),
+        );
         let expected = (rect.height, f.first_baseline(), f.last_baseline());
         if diff.is_none()
-            && block.to_bits() == rect.height.to_bits()
-            && grid.first.map(f32::to_bits) == expected.1.map(f32::to_bits)
-            && grid.last.map(f32::to_bits) == expected.2.map(f32::to_bits)
+            && (block + inset_b).to_bits() == rect.height.to_bits()
+            && actual.1.map(f32::to_bits) == expected.1.map(f32::to_bits)
+            && actual.2.map(f32::to_bits) == expected.2.map(f32::to_bits)
         {
             equal += 1
         } else if differences.len() < 5 {
             differences.push(format!(
                 "{id:?}: {actual:?} vs {expected:?}, item {:?}",
-                diff.map(|(r, c)| (r, c.2))
+                diff.map(|(r, c)| {
+                    let shifted = PhysicalRect {
+                        x: r.x + ox,
+                        y: r.y + oy,
+                        width: r.width,
+                        height: r.height,
+                    };
+                    (shifted, c.2)
+                })
             ))
         }
     }
