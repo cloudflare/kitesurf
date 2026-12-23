@@ -1,0 +1,327 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 23:57:14 +0000
+Subject: [PATCH] Record damaged children instead of rescanning siblings
+
+The summary, propagate and clear damage walks visited every child of every node on the damaged path. mark_damaged now records each DOM parent edge whose child may carry damage, including the edge of a fresh node before its damaged_descendants early return, and attaching a damaged node records its edge too, so unstyled subtrees like display:none children are covered. The three walks iterate that list. Pseudo-elements, anonymous boxes and shadow roots keep their explicit paths. A debug assertion compares the recorded list with a scan of all children.
+---
+ src/document.rs      |  4 ++-
+ src/layout/damage.rs | 81 ++++++++++++++++++++---------------------
+ src/mutator.rs       |  3 ++
+ src/node/node.rs     | 86 +++++++++++++++++++++++++++++++++++++-------
+ 4 files changed, 121 insertions(+), 53 deletions(-)
+
+diff --git a/src/document.rs b/src/document.rs
+index e934094..7850c30 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -8500,11 +8500,13 @@ impl BaseDocument {
+                 }
+             }
+             if !is_anonymous {
+-                for child_id in node.children().iter().rev() {
++                let damaged = node.take_damaged_children();
++                for &child_id in damaged.iter().rev() {
+                     if self.nodes.get(child_id).is_some_and(may_have_damage) {
+                         stack.push(child_id);
+                     }
+                 }
++                node.restore_damaged_children(damaged);
+             }
+             for &anon_id in node.anonymous_blocks().iter().rev() {
+                 if self.nodes.get(anon_id).is_some_and(may_have_damage) {
+diff --git a/src/layout/damage.rs b/src/layout/damage.rs
+index 401b683..4c3d8df 100644
+--- a/src/layout/damage.rs
++++ b/src/layout/damage.rs
+@@ -431,30 +431,41 @@ impl BaseDocument {
+     #[cold]
+     #[inline(never)]
+     fn propagate_damage_detached_children(&mut self, slot: u32) -> RestyleDamage {
+-        let Some(node) = self.nodes.get_slot_mut(slot) else {
++        let Some(node) = self.nodes.get_slot(slot) else {
+             return RestyleDamage::empty();
+         };
+-        let children = node.take_detached_children();
+-        let mut damage = RestyleDamage::empty();
+-        match children.slots() {
+-            ChildSlots::One(cs) => {
+-                damage |= self.propagate_damage_slot(cs);
+-            }
+-            ChildSlots::Many(slots) => {
+-                for &cs in slots {
+-                    if let Some(child_node) = self.nodes.get_slot(cs)
+-                        && !matches!(
+-                            child_node.data,
+-                            NodeData::Text(_) | NodeData::Comment { .. }
+-                        )
+-                    {
+-                        damage |= self.propagate_damage_slot(cs);
+-                    }
++        let damaged = node.take_damaged_children();
++        #[cfg(debug_assertions)]
++        {
++            let mut missed = ThinVec::new();
++            for child_id in node.children().iter() {
++                let may = self.nodes.get(child_id).is_some_and(|c| {
++                    !matches!(c.data, NodeData::Text(_) | NodeData::Comment { .. })
++                        && (c.damage().is_some_and(|d| !d.is_empty())
++                            || c.has_damaged_descendants())
++                });
++                if may && !damaged.contains(&child_id) {
++                    missed.push(child_id);
+                 }
+             }
++            debug_assert!(
++                missed.is_empty(),
++                "children with damage missing from the recorded list: {missed:?}"
++            );
++        }
++        let mut damage = RestyleDamage::empty();
++        for &child_id in damaged.iter() {
++            if let Some(child_node) = self.nodes.get(child_id)
++                && !matches!(child_node.data, NodeData::Text(_) | NodeData::Comment { .. })
++            {
++                damage |= self.propagate_damage_slot(child_id.as_u64() as u32);
++            }
+         }
+         if let Some(node) = self.nodes.get_slot_mut(slot) {
+-            node.restore_detached_children(children);
++            // Keep any edge pushed during the recursion (none today).
++            let mut restored = damaged;
++            restored.extend(node.take_damaged_children());
++            node.restore_damaged_children(restored);
+         }
+         damage
+     }
+@@ -584,6 +595,7 @@ impl BaseDocument {
+             if matches!(node.data, NodeData::Text(_) | NodeData::Comment { .. }) {
+                 continue;
+             }
++            let _ = node.take_damaged_children();
+             if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
+                 if !data.damage.is_empty() {
+                     data.damage = RestyleDamage::empty();
+@@ -611,7 +623,7 @@ impl BaseDocument {
+     }
+
+     fn clear_damage_slot(&mut self, slot: u32) {
+-        let (has_anons, child_walk, before, after, shadow_root) = {
++        let (has_anons, child_walk, damaged_children, before, after, shadow_root) = {
+             let Some(node) = self.nodes.get_slot_mut(slot) else {
+                 return;
+             };
+@@ -646,13 +658,15 @@ impl BaseDocument {
+             } else {
+                 ChildWalk::of(node.children_list())
+             };
++            // Consume the recorded children: the next resolve records fresh ones.
++            let damaged_children = node.take_damaged_children();
+             let before = node.before();
+             let after = node.after();
+             // Clear here, before recursing: no child's clear reads its parent's
+             // damage or flags, so the leaf fast path and final lookup both go away.
+             node.unset_damaged_descendants();
+             node.unset_dirty_descendants();
+-            (has_anons, child_walk, before, after, shadow_root)
++            (has_anons, child_walk, damaged_children, before, after, shadow_root)
+         };
+
+         if has_anons {
+@@ -662,7 +676,13 @@ impl BaseDocument {
+         match child_walk {
+             ChildWalk::Skip => {}
+             ChildWalk::Single(cs) => self.clear_damage_slot(cs),
+-            ChildWalk::Many => self.clear_damage_many_children(slot),
++            ChildWalk::Many => {
++                for child_id in damaged_children.iter() {
++                    if self.nodes.get(*child_id).is_some() {
++                        self.clear_damage_slot(child_id.as_u64() as u32);
++                    }
++                }
++            }
+         }
+
+         if let Some(before_id) = before {
+@@ -693,25 +713,6 @@ impl BaseDocument {
+         }
+     }
+
+-    #[cold]
+-    #[inline(never)]
+-    fn clear_damage_many_children(&mut self, slot: u32) {
+-        let Some(node) = self.nodes.get_slot_mut(slot) else {
+-            return;
+-        };
+-        let children = node.take_detached_children();
+-        match children.slots() {
+-            ChildSlots::One(cs) => self.clear_damage_slot(cs),
+-            ChildSlots::Many(slots) => {
+-                for &cs in slots {
+-                    self.clear_damage_slot(cs);
+-                }
+-            }
+-        }
+-        if let Some(node) = self.nodes.get_slot_mut(slot) {
+-            node.restore_detached_children(children);
+-        }
+-    }
+ }
+
+ // fn is_fc_root(style: &ComputedValues) -> bool {
+diff --git a/src/mutator.rs b/src/mutator.rs
+index e4a1b9c..b668d85 100644
+--- a/src/mutator.rs
++++ b/src/mutator.rs
+@@ -634,6 +634,9 @@ impl DocumentMutator<'_> {
+                 }
+             }
+         }
++        if let Some(child) = self.doc.nodes.get(child_id) {
++            child.record_damaged_edge();
++        }
+         self.doc.slot_assignments_dirty = true;
+         self.mutations_occurred |= new_parent_is_in_document;
+         if new_parent_is_in_document {
+diff --git a/src/node/node.rs b/src/node/node.rs
+index 52db747..debc1f0 100644
+--- a/src/node/node.rs
++++ b/src/node/node.rs
+@@ -535,13 +535,17 @@ mod compact_node_tests {
+         drop(mutator);
+         doc.resolve(0.0);
+
+-        // The root element holds the root stacking context; nothing else needs rare storage.
++        // The root element holds the root stacking context; the other boxes
++        // must not allocate layout rare state. Parents carry a NodeRare for
++        // their recorded damaged children after the first resolve.
+         assert!(doc.nodes[html].stacking_context().is_some());
+-        let warm: Vec<_> = [body, outer, inner]
+-            .into_iter()
+-            .filter(|&id| doc.nodes[id].has_rare())
+-            .collect();
+-        assert_eq!(warm, []);
++        for id in [body, outer, inner] {
++            let node = &doc.nodes[id];
++            assert!(node.stacking_context().is_none());
++            assert!(node.anonymous_blocks().is_empty());
++            assert!(node.hoisted_children().is_none_or(|list| list.is_empty()));
++        }
++        assert!(!doc.nodes[inner].has_rare());
+     }
+
+     #[test]
+@@ -856,6 +860,11 @@ pub(crate) struct NodeRare {
+     table_part_paint_parent: Cell<OptNodeId>,
+     rehomed_paint_children: RefCell<ThinVec<NodeId>>,
+     hoisted_children: RefCell<ThinVec<NodeId>>,
++    /// DOM children recorded by `mark_damaged`, one per edge whose child may
++    /// carry damage. The three damage walks iterate this list instead of every
++    /// sibling of a damaged path. Entries are NodeIds, so a freed or reused
++    /// slot is skipped by the walks.
++    damaged_children: RefCell<ThinVec<NodeId>>,
+     oof_containing_block: NodeIdCell,
+     placed_floats: Cell<bool>,
+     /// The last layout ran with floats reaching below this box's top.
+@@ -1309,6 +1318,28 @@ impl Node {
+         }
+     }
+
++    #[inline]
++    pub(crate) fn push_damaged_child(&self, child: NodeId) {
++        let mut list = self.rare().damaged_children.borrow_mut();
++        if !list.contains(&child) {
++            list.push(child);
++        }
++    }
++
++    pub(crate) fn take_damaged_children(&self) -> ThinVec<NodeId> {
++        match self.rare_get() {
++            Some(rare) => std::mem::take(&mut *rare.damaged_children.borrow_mut()),
++            None => ThinVec::new(),
++        }
++    }
++
++    pub(crate) fn restore_damaged_children(&self, list: ThinVec<NodeId>) {
++        if list.is_empty() && self.rare_get().is_none() {
++            return;
++        }
++        *self.rare().damaged_children.borrow_mut() = list;
++    }
++
+     pub fn oof_containing_block(&self) -> Option<NodeId> {
+         self.rare_get()
+             .and_then(|rare| rare.oof_containing_block.get())
+@@ -1956,11 +1987,12 @@ impl Node {
+         if cur & (SLOT_INDEX_MASK | LAYOUT_KIND_MASK) == 0 && cur & HAS_RARE == 0 {
+             // Fresh node: LAYOUT_NONE == 0 and HAS_RARE == 0, so store `parent` directly.
+             self.links.set(parent | (cur & HAS_SPECIAL_LAYOUT_TAG));
+-            return;
+-        }
+-        if parent != self.parent_index() {
++        } else if parent != self.parent_index() {
+             self.set_links(parent, self.layout_parent_index());
+         }
++        if id.is_some() {
++            self.record_damaged_edge();
++        }
+     }
+
+     pub fn take_parent_id(&mut self) -> Option<NodeId> {
+@@ -2406,6 +2438,21 @@ impl Node {
+         }
+     }
+
++    /// Record this node's edge in its DOM parent's damaged-children list when
++    /// the node carries damage or a damaged descendant. Call when the node is
++    /// attached or starts carrying damage.
++    pub(crate) fn record_damaged_edge(&self) {
++        if self.state_flags().is_none() || self.is_anonymous() || self.is_shadow_root() {
++            return;
++        }
++        if !self.damage().is_some_and(|d| !d.is_empty()) && !self.has_damaged_descendants() {
++            return;
++        }
++        if let Some(parent_id) = self.parent_id() {
++            self.tree()[parent_id].push_damaged_child(self.id());
++        }
++    }
++
+     /// Marks this node and all of its ancestors as (potentially) carrying
+     /// damage, so that the damage propagation pass visits this node's subtree.
+     ///
+@@ -2413,16 +2460,31 @@ impl Node {
+     /// processing such as pseudo-element style syncing), then it and all of
+     /// its ancestors have `damaged_descendants` set.
+     pub fn mark_damaged(&self) {
++        let tree = self.tree();
++        // Record the DOM edge (parent_id, not flat_tree_parent): the three walks
++        // iterate the DOM child list. Pseudo-elements and anonymous boxes are
++        // visited through before/after and anonymous_blocks, and a shadow root
++        // through attached_shadow_root_id, so none of them is recorded.
++        let record = |node: &Node| {
++            if node.state_flags().is_some() && !node.is_anonymous() && !node.is_shadow_root() {
++                if let Some(parent_id) = node.parent_id() {
++                    tree[parent_id].push_damaged_child(node.id());
++                }
++            }
++        };
++        record(self);
+         if let Some(flags) = self.state_flags() {
+             if flags.swap_set_damaged_descendants() {
++                // The flag was set by an earlier walk, which recorded every edge
++                // from here up. A fresh node starts with the flag set, so its own
++                // edge is recorded above.
+                 return;
+             }
+         }
+         let mut current_id = self.flat_tree_parent();
+         while let Some(parent_id) = current_id {
+-            let parent = &self.tree()[parent_id];
+-            // If this ancestor already has damaged_descendants set, we can stop
+-            // because all further ancestors must also have it set
++            let parent = &tree[parent_id];
++            record(parent);
+             if let Some(flags) = parent.state_flags() {
+                 if flags.swap_set_damaged_descendants() {
+                     break;
