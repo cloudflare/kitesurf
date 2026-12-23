@@ -41,6 +41,7 @@ impl LayoutEngine {
         }
         // The next fragments get the ids of those that this frees.
         self.places.take();
+        self.fragments.invalidate_child_index();
         let freed = self.fragments.compact(&mut self.round_backup);
         self.cache.forget_fragments(&freed);
         self.scroll.forget(&freed);

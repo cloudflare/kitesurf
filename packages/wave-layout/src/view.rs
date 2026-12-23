@@ -581,6 +581,11 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
+    pub fn child_index(self) -> &'a crate::child_index::ChildIndex {
+        self.fragments.child_index()
+    }
+
+    #[inline]
     pub fn root_piece(self) -> Option<Piece> {
         self.fragments.root().map(Piece)
     }

@@ -32,6 +32,7 @@ pub mod round_grid;
 mod sibling_visits;
 pub mod style_extract;
 pub mod sweep;
+pub mod child_index;
 pub mod view;
 
 use std::cell::OnceCell;
@@ -423,10 +424,9 @@ impl LayoutEngine {
             };
             let rect = fragment.content_rect(&self.fragments);
             let size = (rect.width.max(0.0), rect.height.max(0.0));
-            let is_changed = self
-                .boxes
-                .auto_size(node)
-                .map_or(true, |old| (old.0 - size.0).abs() > 0.001 || (old.1 - size.1).abs() > 0.001);
+            let is_changed = self.boxes.auto_size(node).map_or(true, |old| {
+                (old.0 - size.0).abs() > 0.001 || (old.1 - size.1).abs() > 0.001
+            });
             if is_changed {
                 updates.push((node, size));
             }
@@ -446,6 +446,7 @@ impl LayoutEngine {
     ) -> &FragmentTree {
         self.shaped_view = None;
         self.places.take();
+        self.fragments.invalidate_child_index();
         let inputs = self.inputs(doc, text);
         let has_same_inputs = self.laid_out_with.as_ref() == Some(&inputs);
         self.laid_out_with = Some(inputs);
@@ -1226,6 +1227,7 @@ impl LayoutEngine {
     fn forget_places_around(&mut self, id: FragmentId) {
         if self.fragments.children(id).next().is_some() {
             self.places.take();
+            self.fragments.invalidate_child_index();
         }
     }
 
@@ -1430,6 +1432,7 @@ impl LayoutEngine {
         self.cache.clear();
         self.round_backup.clear();
         self.places.take();
+        self.fragments.invalidate_child_index();
     }
 }
 
@@ -4055,9 +4058,8 @@ mod tests {
 
     #[test]
     fn many_auto_sections_settle_in_two_passes_and_keep_their_boxes() {
-        let mut html = String::from(
-            "<!doctype html><html><head><style>body{margin:0}</style></head><body>",
-        );
+        let mut html =
+            String::from("<!doctype html><html><head><style>body{margin:0}</style></head><body>");
         for _ in 0..5000 {
             html.push_str(
                 "<section style='content-visibility:auto'><div style='height:100px'></div></section>",

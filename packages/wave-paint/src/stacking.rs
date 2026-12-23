@@ -1384,13 +1384,24 @@ impl<'a> PlanBuilder<'a> {
             .as_ref()
             .and_then(|cache| cache.index.as_ref())
             .and_then(|index| index.parents.get(&parent_id));
+        let top = self.viewport_clip.y - parent_origin.y - CHILD_BAND_SLACK;
+        let bottom = top + self.viewport_clip.height + CHILD_BAND_SLACK * 2.0;
         if let Some(index) = index {
-            let top = self.viewport_clip.y - parent_origin.y - CHILD_BAND_SLACK;
-            let bottom = top + self.viewport_clip.height + CHILD_BAND_SLACK * 2.0;
             if let Some((lo, hi)) = index.range(top, bottom) {
                 for slot in (lo..=hi).rev() {
                     let mut item = template;
                     item.id = index.spans[slot].0;
+                    item.siblings_pushed = true;
+                    pending.push(item);
+                }
+            }
+            return;
+        }
+        if let Some(index) = self.view.child_index().get(FragmentId::from(parent_id)) {
+            if let Some((lo, hi)) = index.range(top, bottom) {
+                for slot in (lo..=hi).rev() {
+                    let mut item = template;
+                    item.id = self.view.piece(index.spans[slot].0);
                     item.siblings_pushed = true;
                     pending.push(item);
                 }

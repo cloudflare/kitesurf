@@ -148,9 +148,15 @@ impl RubyExtents {
     /// How far the base and its annotation reach over and under the baseline.
     pub(crate) fn reach(&self) -> (f32, f32) {
         if self.is_under {
-            (self.base.0, self.base.1.max(self.note_distance + self.note.1))
+            (
+                self.base.0,
+                self.base.1.max(self.note_distance + self.note.1),
+            )
         } else {
-            (self.base.0.max(self.note_distance + self.note.0), self.base.1)
+            (
+                self.base.0.max(self.note_distance + self.note.0),
+                self.base.1,
+            )
         }
     }
 }
@@ -331,10 +337,14 @@ impl Fragment {
     }
 
     #[inline]
-    pub fn baseline_in_children(&self) -> bool { self.flags & FLAG_BASELINE_IN_CHILDREN != 0 }
+    pub fn baseline_in_children(&self) -> bool {
+        self.flags & FLAG_BASELINE_IN_CHILDREN != 0
+    }
 
     #[inline]
-    pub fn set_baseline_in_children(&mut self, value: bool) { self.set_flag(FLAG_BASELINE_IN_CHILDREN, value); }
+    pub fn set_baseline_in_children(&mut self, value: bool) {
+        self.set_flag(FLAG_BASELINE_IN_CHILDREN, value);
+    }
 
     #[inline]
     pub fn is_stacking_context(&self) -> bool {
@@ -903,6 +913,7 @@ pub struct FragmentTree {
     /// The text of each `<input>` and `<textarea>`. It is shared with the layouts that reuse it,
     /// because a long text would cost more to copy than the page around it.
     field_texts: FxHashMap<FragmentId, Rc<FieldText>>,
+    child_index: std::cell::OnceCell<crate::child_index::ChildIndex>,
 }
 
 impl FragmentTree {
@@ -2414,6 +2425,15 @@ impl FragmentTree {
     pub fn viewport(&self) -> PhysicalSize {
         self.viewport
     }
+    pub fn child_index(&self) -> &crate::child_index::ChildIndex {
+        self.child_index
+            .get_or_init(|| crate::child_index::ChildIndex::of_tree(self))
+    }
+
+    pub(crate) fn invalidate_child_index(&mut self) {
+        self.child_index = std::cell::OnceCell::new();
+    }
+
     pub fn root(&self) -> Option<FragmentId> {
         self.root
     }
