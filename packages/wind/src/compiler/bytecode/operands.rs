@@ -7,7 +7,7 @@
 
 use super::Opcode;
 use crate::tuning;
-use crate::value::{TAG_INT32, Value};
+use crate::value::TAG_INT32;
 
 /// How `CmpJmp` and `CmpImmJmp` compare their operands. The last four compare what `>>> 0` makes
 /// of both operands, which asm.js code does for every unsigned number.
@@ -142,11 +142,12 @@ impl ElemIndex {
         ((self.0 << (30 - Self::STEP)) as i32) >> 30
     }
 
-    /// The index for a key that is far enough from the ends of the range.
-    /// See `small_int` in the interpreter for that range.
+    /// Returns the non-negative element index for a key inside `small_int`'s range.
+    /// Negative shifted results return `None` so the general path handles them.
     #[inline(always)]
-    pub(crate) const fn of(self, key: i32) -> Value {
-        Value::from_i32((key + self.offset()) >> self.shift())
+    pub(crate) const fn index_u32(self, key: i32) -> Option<u32> {
+        let index = (key + self.offset()) >> self.shift();
+        if index >= 0 { Some(index as u32) } else { None }
     }
 
     /// An element with fewer bits than this needs a conversion. Integers have the largest tag, so
@@ -279,11 +280,12 @@ mod tests {
             assert_eq!((prefix.offset(), prefix.step_by()), (by, by));
             assert_eq!((postfix.offset(), postfix.step_by()), (0, by));
             assert!(!prefix.subtracts() && !postfix.value_to_int() && !prefix.to_int());
-            assert_eq!(prefix.of(5), Value::from_i32(5 + by));
-            assert_eq!(postfix.of(5), Value::from_i32(5));
+            assert_eq!(prefix.index_u32(5), Some((5 + by) as u32));
+            assert_eq!(postfix.index_u32(5), Some(5));
         }
         let shifted = ElemIndex::plus(8).shifted(2).cut_to_int();
-        assert_eq!(shifted.of(5), Value::from_i32(3));
+        assert_eq!(shifted.index_u32(5), Some(3));
+        assert_eq!(ElemIndex::minus(10).index_u32(5), None);
         assert_eq!((shifted.step_by(), shifted.to_int()), (0, true));
     }
 

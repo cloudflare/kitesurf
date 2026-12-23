@@ -5,7 +5,7 @@
 //! Instructions that do the work of two to four. Numeric code computes an index before nearly
 //! every element, and cuts nearly every sum to 32 bits.
 
-use super::dispatch_cold::{Pin, fast_get_elem, fast_set_elem};
+use super::dispatch_cold::{Pin, fast_get_elem_index, fast_set_elem_index};
 use super::{ExtOutcome, OpResult, Vm, ic, ops};
 use crate::builtins::number_ops::to_int32;
 use crate::compiler::bytecode::{ElemIndex, Opcode, WrapOperand, decode_a, decode_b, decode_c};
@@ -136,8 +136,11 @@ pub(super) fn fast_get_at(vm: &Vm, pin: Pin, word: u32, index: u32) -> bool {
     let Some(key) = small_int(pin.reg(slot)) else {
         return false;
     };
+    let Some(at) = index.index_u32(key) else {
+        return false;
+    };
     let object = pin.reg(usize::from(decode_b(word)));
-    let Some(value) = fast_get_elem(vm, object, index.of(key)) else {
+    let Some(value) = fast_get_elem_index(vm, object, at) else {
         return false;
     };
     if value.to_bits() < index.least_bits() {
@@ -157,9 +160,12 @@ pub(super) fn fast_set_at(vm: &mut Vm, pin: Pin, word: u32, index: u32) -> bool 
     let Some(key) = small_int(pin.reg(slot)) else {
         return false;
     };
+    let Some(at) = index.index_u32(key) else {
+        return false;
+    };
     let target = pin.reg(usize::from(decode_a(word)));
     let value = pin.reg(usize::from(decode_c(word)));
-    if fast_set_elem(vm, target, index.of(key), value) != Some(true) {
+    if fast_set_elem_index(vm, target, at, value) != Some(true) {
         return false;
     }
     pin.set_reg(slot, Value::from_i32(key + index.step_by()));

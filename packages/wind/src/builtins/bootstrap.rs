@@ -469,7 +469,9 @@ fn alloc_typed(
     });
     let mut header = ObjHeader::new(ObjectKind::TypedArray);
     header.proto = proto;
-    header.payload = u64::from(raw);
+    header.payload =
+        crate::builtins::typed_array::view::pack_typed_payload(vm, buffer, raw, byte_offset, kind);
+    header.aux_u32 = length;
     vm.rooted_alloc_object(SlabClass::Class0, header)
 }
 
