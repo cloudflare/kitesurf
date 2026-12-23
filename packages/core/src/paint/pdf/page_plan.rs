@@ -351,17 +351,18 @@ fn collect_contents(doc: &WaveDoc) -> Vec<PhysicalRect> {
 
 /// Lay the document out for pages of another content width. Viewport units and media queries keep
 /// following the first page, whose size the viewport has.
-pub(crate) fn lay_out_for_width(doc: &mut WaveDoc, width: u32) {
+pub(crate) fn lay_out_for_width(doc: &mut WaveDoc, width: u32) -> bool {
     let is_viewport_width = doc.dom.viewport().width == width as f32;
     let page_width = (!is_viewport_width).then_some(width as f32);
     if !doc.layout.set_page_width(page_width) {
-        return;
+        return false;
     }
     doc.dom.mark_damage(Damage::LAYOUT);
     let WaveDoc {
         dom, layout, text, ..
     } = doc;
     layout.layout_document_incremental(dom, text);
+    true
 }
 
 /// Split the document, which is laid out for the first page, into pages.
