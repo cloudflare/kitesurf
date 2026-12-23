@@ -5850,6 +5850,7 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
     if quirks && plan.start == plan.end { return (0.0, 0.0); }
     let central = strut_style.uses_central_baseline();
     let (base_ascent, base_descent, base_line_height) = if quirks { (0.0, 0.0, 0.0) } else { style_metrics(fonts, strut_style) };
+    let has_line_height = strut_style.line_height.is_some();
     let (base_ascent, base_descent) = if central {
         central_split(base_ascent, base_descent)
     } else {
@@ -5874,13 +5875,17 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
                 if quirks && !text.visible && !interior_ws { continue; }
                 for part in text.parts(pool) {
                     if part.bidi_only { continue; }
-                    if !quirks && part.base == BaselineShift::default() && part.line_height <= base_line_height + FIT_SLACK { continue; }
-                    if central {
-                        let (over, under) = central_split(part.ascent, part.descent);
-                        alignment.add(part.base, over, under);
+                    let (over, under) = if central {
+                        central_split(part.ascent, part.descent)
                     } else {
-                        alignment.add(part.base, part.ascent, part.descent);
-                    }
+                        (part.ascent, part.descent)
+                    };
+                    // A set line height covers every font. A normal one grows for each edge.
+                    let fits = part.line_height <= base_line_height + FIT_SLACK
+                        && (has_line_height
+                            || (over <= base_ascent + FIT_SLACK && under <= base_descent + FIT_SLACK));
+                    if !quirks && part.base == BaselineShift::default() && fits { continue; }
+                    alignment.add(part.base, over, under);
                 }
             }
             Item::Atomic(atom) => {
