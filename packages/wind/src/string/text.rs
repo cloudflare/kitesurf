@@ -11,7 +11,9 @@ use std::cmp::Ordering;
 use crate::names;
 use crate::value::StringId;
 
-use super::{Pending, StringArena, StringKind};
+use super::ascii::SHORT;
+use super::view::STATIC_TEXT;
+use super::{Pending, STATIC_LAST_ID, StringArena, StringKind};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Text<'a> {
@@ -58,6 +60,40 @@ impl<'a> Text<'a> {
             (Self::Utf16(a), Self::Utf16(b)) => a.cmp(b),
             (Self::Latin1(a), Self::Utf16(b)) => wide(a).cmp(b.iter().copied()),
             (Self::Utf16(a), Self::Latin1(b)) => a.iter().copied().cmp(wide(b)),
+        }
+    }
+}
+
+/// Holds a string's UTF-8 text across a parse that allocates new strings in the arena.
+/// Long ASCII strings lend their owned buffer in place instead of copying the input.
+pub(crate) enum TakenText {
+    Static(&'static str),
+    Short {
+        len: u8,
+        bytes: [u8; SHORT],
+    },
+    Taken {
+        owner: StringId,
+        text: Box<str>,
+        start: usize,
+        end: usize,
+    },
+    Owned(String),
+}
+
+impl TakenText {
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Static(text) => text,
+            Self::Short { len, bytes } => {
+                let slice = bytes.get(..usize::from(*len)).unwrap_or(bytes);
+                core::str::from_utf8(slice).unwrap_or_default()
+            }
+            Self::Taken {
+                text, start, end, ..
+            } => text.get(*start..*end).unwrap_or_default(),
+            Self::Owned(text) => text,
         }
     }
 }
@@ -144,6 +180,89 @@ impl StringArena {
             return self.intern_utf16(&names::to_units(name));
         }
         self.intern_str(name)
+    }
+
+    fn static_str(id: StringId) -> &'static str {
+        if id.0 == 0 || id.0 > STATIC_LAST_ID {
+            return "";
+        }
+        let index = (id.0 - 1) as usize;
+        STATIC_TEXT.get(index..=index).unwrap_or("")
+    }
+
+    fn take_ascii_slice(&mut self, owner: StringId, start: usize, len: usize) -> Option<TakenText> {
+        let raw = Self::raw(owner)?;
+        self.dynamic.revise(raw, |data| {
+            let StringKind::Ascii(ascii) = &mut data.kind else {
+                return None;
+            };
+            if let Some(text) = ascii.take_long() {
+                let begin = start.min(text.len());
+                let end = begin.saturating_add(len).min(text.len());
+                return Some(TakenText::Taken {
+                    owner,
+                    text,
+                    start: begin,
+                    end,
+                });
+            }
+            let raw_bytes = ascii.as_bytes();
+            let begin = start.min(raw_bytes.len());
+            let end = begin.saturating_add(len).min(raw_bytes.len());
+            let slice = &raw_bytes[begin..end];
+            let mut bytes = [0u8; SHORT];
+            bytes[..slice.len()].copy_from_slice(slice);
+            Some(TakenText::Short {
+                len: slice.len() as u8,
+                bytes,
+            })
+        })?
+    }
+
+    /// Extracts `id` for parsing without copying ASCII strings; pair with `restore_parse_text`.
+    /// Non-ASCII strings fall back to `name_text` because Latin-1 and UTF-16 are not UTF-8.
+    pub(crate) fn take_parse_text(&mut self, id: StringId) -> TakenText {
+        if !id.is_gc_managed() {
+            return TakenText::Static(Self::static_str(id));
+        }
+        if let Some(len) = self.get(id).and_then(|data| match &data.kind {
+            StringKind::Ascii(text) => Some(text.len()),
+            _ => None,
+        }) && let Some(taken) = self.take_ascii_slice(id, 0, len)
+        {
+            return taken;
+        }
+        if !self.is_ascii(id) {
+            return TakenText::Owned(self.name_text(id));
+        }
+        let (root, offset, len) = self.resolve_flat(id);
+        if !root.is_gc_managed() {
+            let text = Self::static_str(root);
+            let begin = (offset as usize).min(text.len());
+            let end = begin.saturating_add(len as usize).min(text.len());
+            return TakenText::Static(&text[begin..end]);
+        }
+        self.take_ascii_slice(root, offset as usize, len as usize)
+            .unwrap_or_else(|| TakenText::Owned(self.name_text(id)))
+    }
+
+    /// Restores a long ASCII buffer moved out by `take_parse_text` and refreshes GC growth checks.
+    /// Must run before returning or invoking user JS so the original string stays observable.
+    pub(crate) fn restore_parse_text(&mut self, taken: TakenText) {
+        let TakenText::Taken { owner, text, .. } = taken else {
+            return;
+        };
+        let Some(raw) = Self::raw(owner) else {
+            return;
+        };
+        self.dynamic.revise(raw, |data| {
+            if let StringKind::Ascii(ascii) = &mut data.kind {
+                ascii.restore_long(text);
+            }
+        });
+        if self.dynamic.has_grown() {
+            self.call_limit = 0;
+        }
     }
 
     /// Returns the string as ASCII text when no copy is needed for that. Other Latin-1 text

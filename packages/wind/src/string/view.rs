@@ -50,7 +50,7 @@ enum Stored<'a> {
     Utf16(&'a [u16]),
 }
 
-const STATIC_TEXT: &str = match core::str::from_utf8(&STATIC_LATIN1) {
+pub(super) const STATIC_TEXT: &str = match core::str::from_utf8(&STATIC_LATIN1) {
     Ok(text) => text,
     Err(_) => "",
 };

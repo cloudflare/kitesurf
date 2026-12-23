@@ -89,6 +89,49 @@ impl AsciiText {
     pub(crate) fn get(&self, range: Range<usize>) -> Option<&str> {
         self.as_str().get(range)
     }
+
+    /// Builds ASCII storage from text the caller already verified contains only ASCII bytes.
+    /// Avoids re-scanning and intermediate Vec copies during JSON string parsing.
+    #[inline]
+    pub(super) fn from_ascii(text: &str) -> Self {
+        debug_assert!(text.is_ascii());
+        let raw = text.as_bytes();
+        if raw.len() <= SHORT {
+            let mut bytes = [0; SHORT];
+            let mut done = 0;
+            copy_piece::<8>(raw, &mut bytes, &mut done);
+            copy_piece::<4>(raw, &mut bytes, &mut done);
+            copy_piece::<2>(raw, &mut bytes, &mut done);
+            copy_piece::<1>(raw, &mut bytes, &mut done);
+            return Self(Storage::Short {
+                len: raw.len() as u8,
+                bytes,
+            });
+        }
+        Self(Storage::Long(text.into()))
+    }
+
+    /// Moves a long ASCII buffer out so a parser can read it without copying the input text.
+    /// The caller must return the buffer with `restore_long` before anything reads the string.
+    pub(super) fn take_long(&mut self) -> Option<Box<str>> {
+        if !matches!(self.0, Storage::Long(_)) {
+            return None;
+        }
+        let empty = Storage::Short {
+            len: 0,
+            bytes: [0; SHORT],
+        };
+        match core::mem::replace(&mut self.0, empty) {
+            Storage::Long(text) => Some(text),
+            Storage::Short { .. } => None,
+        }
+    }
+
+    /// Puts back the long ASCII buffer previously moved out by `take_long`.
+    /// Restores the original storage variant and byte length in place.
+    pub(super) fn restore_long(&mut self, text: Box<str>) {
+        self.0 = Storage::Long(text);
+    }
 }
 
 /// Copies the next `N` bytes if there are that many. A copy of unknown length is a bulk operation

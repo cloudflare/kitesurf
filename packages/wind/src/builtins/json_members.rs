@@ -602,4 +602,50 @@ mod tests {
             ),
         ]);
     }
+
+    #[test]
+    fn stringify_whole_array_past_shape_plan_threshold() {
+        let latin1_expected = format!(
+            "[{}]",
+            (0..6)
+                .map(|i| format!(
+                    "{{\"caf\u{e9}\":{i},\"a\\\"b\\n\u{ff}\":\"x\u{1f600}\\ud800\"}}"
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let surrogate_expected = format!(
+            "[{}]",
+            (0..6)
+                .map(|i| format!(
+                    "{{\"\u{1f600}\":{i},\"\\ud800\":{}}}",
+                    i + 1
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let proto_expected = format!(
+            "[{}]",
+            (0..6)
+                .map(|i| format!(
+                    "{{\"__proto__\":{{\"x\":{i}}},\"caf\u{e9}\":\"\\ud800\"}}"
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        check(&[
+            (
+                r#"var a = []; for (var i = 0; i < 6; i++) a.push({'caf\u00e9': i, 'a"b\n\u00ff': 'x\ud83d\ude00\ud800'}); JSON.stringify(a)"#,
+                latin1_expected.as_str(),
+            ),
+            (
+                r#"var a = []; for (var i = 0; i < 6; i++) { var o = {}; o['\ud83d\ude00'] = i; o['\ud800'] = i + 1; a.push(o); } JSON.stringify(a)"#,
+                surrogate_expected.as_str(),
+            ),
+            (
+                r#"var a = []; for (var i = 0; i < 6; i++) a.push(JSON.parse('{"__proto__":{"x":' + i + '},"caf\\u00e9":"\\ud800"}')); JSON.stringify(a)"#,
+                proto_expected.as_str(),
+            ),
+        ]);
+    }
 }
