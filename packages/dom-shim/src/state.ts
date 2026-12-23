@@ -38,7 +38,13 @@ import type {
   NodeBase,
   TextNode,
 } from "./node-base.js";
-import { fragmentIds, hostIdToDoc, nodeOwnerDoc, resetRegistries } from "./registries.js";
+import {
+  fragmentIds,
+  hostIdToDoc,
+  nodeOwnerDoc,
+  resetRegistries,
+  templateOfContent,
+} from "./registries.js";
 import type { ShimGlobal } from "./global-scope.js";
 
 type DomHandle = WasmDomHandle;
@@ -186,6 +192,24 @@ export function inScriptlessDocument(node: { _id: number }): boolean {
   let id = node._id;
   for (let hops = 0; hops < MAX_NODE_ANCESTOR_HOPS; hops++) {
     if (hostIdToDoc.has(id)) return true;
+    let parent: number;
+    try {
+      parent = dom.parentId(id);
+    } catch {
+      return false;
+    }
+    if (parent < 0 || parent === id) return false;
+    id = parent;
+  }
+  return false;
+}
+
+// Template content fragments live in the same wasm store without an inert Document wrapper.
+export function inTemplateContent(node: { _id: number }): boolean {
+  if (templateOfContent.size === 0) return false;
+  let id = node._id;
+  for (let hops = 0; hops < MAX_NODE_ANCESTOR_HOPS; hops++) {
+    if (templateOfContent.has(id)) return true;
     let parent: number;
     try {
       parent = dom.parentId(id);

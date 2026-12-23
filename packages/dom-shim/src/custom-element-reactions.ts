@@ -6,7 +6,7 @@
 // outermost operation returns so constructors see attributes and tree structure in place.
 
 import { ksInternals } from "./internals.js";
-import { dom, inScriptlessDocument } from "./state.js";
+import { dom, inScriptlessDocument, inTemplateContent } from "./state.js";
 
 type ReactionBatch =
   | { kind: "tree"; ids: number[] }
@@ -57,7 +57,7 @@ export function withCustomElementReactions<T>(run: () => T): T {
 // records nothing; a document with no browsing context has no registry to upgrade from.
 export function recordParsedChildren(parent: { _id: number }): void {
   if (depth === 0 || typeof ksInternals.upgradeParsedCustomElements !== "function") return;
-  if (inScriptlessDocument(parent)) return;
+  if (inScriptlessDocument(parent) || inTemplateContent(parent)) return;
   batches.push({ kind: "tree", ids: Array.from(dom.childIds(parent._id)) });
 }
 

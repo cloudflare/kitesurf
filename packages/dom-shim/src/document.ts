@@ -34,6 +34,7 @@ import {
   createCommentInternal,
   createDocumentFragmentInternal,
   inScriptlessDocument,
+  inTemplateContent,
   opts,
   customElementIsValue,
 } from "./state.js";
@@ -3300,4 +3301,7 @@ ksInternals.createElementNoUpgrade = (tag: string) => {
     return null;
   }
 };
-ksInternals.inScriptlessDocument = inScriptlessDocument;
+function isScriptlessOrTemplate(node: { _id: number }): boolean {
+  return inScriptlessDocument(node) || inTemplateContent(node);
+}
+ksInternals.inScriptlessDocument = isScriptlessOrTemplate;

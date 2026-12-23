@@ -29,6 +29,7 @@ import {
   createTextNodeInternal,
   createDocumentFragmentInternal,
   inScriptlessDocument,
+  inTemplateContent,
   AttrCls,
 } from "./state.js";
 import { recordOp, recordCdpMutation } from "./record.js";
@@ -1139,10 +1140,12 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       return liveDocument().createProcessingInstruction(tgt, this.data ?? "");
     }
     return withCustomElementReactions(() => {
+      const owner = nodeOwnerDoc.get(this) ?? nodeOwnerDoc.get(formPageProxy(this));
       const upgradableSource =
         !inScriptlessDocument(this) &&
+        !inTemplateContent(this) &&
         !xmlOwned.has(this._id) &&
-        this.ownerDocument === liveDocument();
+        (owner === undefined || owner === document);
       let cloneNode: NodeBase | null = null;
       let shallowUpgradeTag: string | null = null;
       if (deep === true) {
