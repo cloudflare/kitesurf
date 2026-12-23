@@ -203,6 +203,58 @@ impl Deref for NodeLog {
     }
 }
 
+/// The URL a document resolves its relative resources against, or the stand-in when `base_url`
+/// cannot serve as one.
+fn resolve_document_url(base_url: &str) -> Url {
+    Url::parse(base_url)
+        .ok()
+        .filter(|url| !url.cannot_be_a_base())
+        .unwrap_or_else(|| Url::parse(DEFAULT_BASE_URL).expect("static URL must parse"))
+}
+
+/// A document parse fed in pieces of UTF-8, so that the source never has to be in wasm memory
+/// whole. It becomes a [`WaveDoc`] when the last piece has been fed.
+pub struct DocumentStream {
+    stream: wave_dom::parse::ParseStream,
+    dark: bool,
+}
+
+impl DocumentStream {
+    /// Open a parse of a document served from `base_url`, in the given viewport and color scheme.
+    pub fn open(base_url: &str, scripting: bool, width: u32, height: u32, dark: bool) -> Self {
+        let viewport = Viewport {
+            width: width.max(1) as f32,
+            height: height.max(1) as f32,
+            hidpi_scale: 1.0,
+        };
+        let stream =
+            wave_dom::parse::ParseStream::new(resolve_document_url(base_url), viewport, scripting);
+        Self { stream, dark }
+    }
+
+    /// Feed the next bytes of the source, which may end inside a character.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.stream.feed(bytes);
+    }
+
+    /// Finish the parse, set the viewport, and enqueue initial subresources.
+    pub fn finish(
+        self,
+        fonts: FontRegistry,
+        net_provider: Arc<KitesurfNetProvider>,
+        pending_redraw: Arc<AtomicBool>,
+        dims_only_images: bool,
+    ) -> WaveDoc {
+        let dom = self.stream.finish();
+        let mut doc =
+            WaveDoc::from_document_with(dom, fonts, net_provider, pending_redraw, dims_only_images);
+        doc.dom.set_color_scheme(self.dark);
+        doc.scan_initial_resources();
+        doc.handle_messages();
+        doc
+    }
+}
+
 /// Engine container bridging the wave crates to the recording paint scene.
 pub struct WaveDoc {
     pub dom: Document,
@@ -687,10 +739,7 @@ impl WaveDoc {
         pending_redraw: Arc<AtomicBool>,
         dims_only_images: bool,
     ) -> Self {
-        let resolved = Url::parse(base_url)
-            .ok()
-            .filter(|url| !url.cannot_be_a_base())
-            .unwrap_or_else(|| Url::parse(DEFAULT_BASE_URL).expect("static URL must parse"));
+        let resolved = resolve_document_url(base_url);
         let viewport = Viewport {
             width: width.max(1) as f32,
             height: height.max(1) as f32,
