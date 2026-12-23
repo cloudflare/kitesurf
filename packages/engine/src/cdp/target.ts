@@ -4,6 +4,7 @@
 
 // Manages CDP browser contexts, targets, sessions, and their lifecycle resources.
 
+import { discardPrespawnedFrame } from "../eval/oopif-render.ts";
 import type { BrowserState } from "./types.ts";
 import { makeSessionId, makeTargetId, type FrameState, type TargetState } from "./types.ts";
 import type { Protocol } from "devtools-protocol";
@@ -452,7 +453,6 @@ export async function closeTargetInternal(ctx: DispatchCtx, id: string): Promise
           prespawn.promise.then(async (pre) => {
             if (!pre) return;
             try {
-              const { discardPrespawnedFrame } = await import("../eval/oopif-render.ts");
               await discardPrespawnedFrame(pre, "Target.closeTarget", true);
             } catch {}
           }),
