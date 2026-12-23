@@ -76,8 +76,7 @@ impl Kept {
             let Some(block) = records.blocks.get(old.block) else {
                 continue;
             };
-            let key = u64::from(block.key[0]) | (u64::from(block.key[1]) << 32);
-            let style = key ^ u64::from(block.width.to_bits()).wrapping_mul(KEY_WIDTH);
+            let style = u64::from(block.key[0]) | (u64::from(block.key[1]) << 32);
             let live = live(&records, old.block);
             let hash = block_hash(block.node, style, live);
             if let Some(slot) = records.paragraphs.get_mut(at) {
@@ -218,7 +217,10 @@ impl Kept {
 
     /// Free the chunks that are left when every old paragraph has been taken or the cursor ends.
     fn finish_at_end(&mut self, total: u32) {
-        if self.done || (self.taken_total < total && self.cursor < total) {
+        if self.records.paragraphs.chunks_len() <= FREE_CHUNKS
+            || self.done
+            || (self.taken_total < total && self.cursor < total)
+        {
             return;
         }
         self.done = true;
@@ -276,9 +278,6 @@ impl Kept {
             }
             if reason != 9 {
                 self.take(at, total);
-            }
-            if reason == 4 && self.records.paragraphs.chunks_len() > FREE_CHUNKS {
-                return None;
             }
             slot = (slot + 1) & mask;
         }

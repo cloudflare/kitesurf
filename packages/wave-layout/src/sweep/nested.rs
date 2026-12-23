@@ -1064,12 +1064,7 @@ impl<'a> Sweep<'a, '_> {
     ) -> Option<u32> {
         let (address, hash) = {
             let entry = self.styles.get(style);
-            (
-                entry.address,
-                entry.hash
-                    ^ u64::from((used.width + used.edges_x).to_bits())
-                        .wrapping_mul(0x9E37_79B9_7F4A_7C15),
-            )
+            (entry.address, entry.hash)
         };
         let lines = {
             let entry = self.styles.get(style);
