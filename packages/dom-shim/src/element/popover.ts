@@ -324,7 +324,7 @@ function readOptions(options: unknown, operation: string, typeName: string): obj
 function readSource(options: object | null, operation: string): Element | null {
   if (options === null) return null;
   const raw: unknown = Reflect.get(options, "source");
-  if (raw == null) return null;
+  if (raw === undefined) return null;
   if (raw instanceof HTMLElement) return raw;
   throw typeError(
     operation,
@@ -347,8 +347,13 @@ const hidePopoverMethod = function (this: HTMLElement): void {
 const togglePopoverMethod = function (this: HTMLElement, options?: unknown): boolean {
   let force: boolean | undefined;
   let source: Element | null = null;
-  if (typeof options === "boolean") {
-    force = options;
+  if (
+    options !== null &&
+    options !== undefined &&
+    typeof options !== "object" &&
+    typeof options !== "function"
+  ) {
+    force = Boolean(options);
   } else {
     const dict = readOptions(options, "togglePopover", "TogglePopoverOptions");
     if (dict !== null) {

@@ -92,7 +92,12 @@ import { Element, getHTMLOf, HTMLInputElement } from "./element/index.js";
 import type { HTMLOptionElement, HTMLSelectElement } from "./element/forms/select.js";
 import type { NodeBase, WrapperInfo } from "./node-base.js";
 import type { ParsedElement } from "./parser.js";
-import { cloneWrapper, dropUnwrappedSubtrees, stampOwnerDocument } from "./node-base.js";
+import {
+  cloneWrapper,
+  compareDocumentPosition,
+  dropUnwrappedSubtrees,
+  stampOwnerDocument,
+} from "./node-base.js";
 import { makeStylePropertyMap } from "./css-typed-om.js";
 
 // Captured once so a page that replaces Object.create/Object.assign cannot change how the
@@ -182,6 +187,10 @@ class AttrCls implements Idl.Attr {
   isSameNode(other: Idl.Node | null) {
     if (!other) return false;
     return this === other;
+  }
+  // Attr inherits Node, so the shared attribute-aware comparison answers for it.
+  compareDocumentPosition(other: Idl.Node): number {
+    return compareDocumentPosition(this, other);
   }
   isEqualNode(other: Idl.Node | null) {
     if (!other || other.nodeType !== ATTRIBUTE_NODE) return false;

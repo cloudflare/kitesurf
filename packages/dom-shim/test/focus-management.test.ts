@@ -258,6 +258,17 @@ describe("tabindex helpers", () => {
 });
 
 describe("isFocusable and isInert", () => {
+  it("inherits visibility hidden from ancestors unless a descendant overrides it", () => {
+    const { body } = makeDocument();
+    const hidden = body.appendChild(makeElement("div"));
+    hidden.style = { display: "", visibility: "hidden" };
+    const inner = hidden.appendChild(makeElement("div"));
+    const child = inner.appendChild(makeElement("button"));
+    expect(isFocusable(child)).toBe(false);
+    inner.style = { display: "", visibility: "visible" };
+    expect(isFocusable(child)).toBe(true);
+  });
+
   it("matches focusability rules, tabindex overrides, fieldset legend and modal inertness", () => {
     const { body } = makeDocument();
     const details = body.appendChild(makeElement("details"));

@@ -293,6 +293,12 @@ function ksState() {
   return getInternalState();
 }
 
+// WebIDL: an Attr argument carries the internal slots a plain object, another node type or an
+// object that merely inherits Attr.prototype does not.
+function isAttrArgument(value: unknown): value is AttrImpl {
+  return value instanceof AttrCls && typeof Reflect.get(value, "_name") === "string";
+}
+
 // Replaces el's parsed namespace entries with `parsed`, read from wasm with the attribute list
 // it describes. _attrFlat calls it on each refresh only, so a cached list's entries stay as
 // synced; entries set by setAttributeNS (not parsed) win over parsed ones.
@@ -1876,15 +1882,11 @@ class Element extends NodeBase implements Idl.Element {
         : null;
     return named || null;
   }
-  setAttributeNode(attr: Idl.Attr) {
-    if (!attr || typeof attr !== "object") {
-      throw new (ksGlobal.DOMException || Error)(
-        "setAttributeNode: argument must be an Attr",
-        "TypeError",
-      );
+  setAttributeNode(attr: Idl.Attr): AttrImpl | null {
+    if (!isAttrArgument(attr)) {
+      throw new TypeError("setAttributeNode: argument must be an Attr");
     }
-    // SAFETY: page-visible Attr objects are created by this DOM shim as AttrCls.
-    const impl = attr as AttrImpl;
+    const impl: AttrImpl = attr;
     const owner = impl._ownerElement;
     if (owner && owner !== this) {
       throw new DOMException(
@@ -1912,15 +1914,14 @@ class Element extends NodeBase implements Idl.Element {
     cache.set(impl.name, impl);
     return previous;
   }
-  setAttributeNodeNS(attr: Idl.Attr) {
+  setAttributeNodeNS(attr: Idl.Attr): AttrImpl | null {
     return this.setAttributeNode(attr);
   }
-  removeAttributeNode(attr: Idl.Attr) {
-    if (!attr) {
-      throw new DOMException("removeAttributeNode: argument is null", "NotFoundError");
+  removeAttributeNode(attr: Idl.Attr): AttrImpl {
+    if (!isAttrArgument(attr)) {
+      throw new TypeError("removeAttributeNode: argument must be an Attr");
     }
-    // SAFETY: page-visible Attr objects are created by this DOM shim as AttrCls.
-    const impl = attr as AttrImpl;
+    const impl: AttrImpl = attr;
     if (impl._ownerElement !== this) {
       throw new DOMException(
         "removeAttributeNode: attribute is not owned by this element",
@@ -2056,17 +2057,12 @@ class Element extends NodeBase implements Idl.Element {
       ksSpan("dom.outerHTML", { html_bytes: markup.length }, () => this.__setOuterHTML(markup)),
     );
   }
-  // Limitation: HTML returns silently without a parent and uses the parent as context.
-  // This throws and parses inside a temporary div.
+  // A parentless element has nothing to replace, so the setter returns without a word.
+  // Limitation: the fragment is parsed in a temporary div, not the parent's context.
   // https://html.spec.whatwg.org/#dom-element-outerhtml
   __setOuterHTML(htmlText: string): void {
     const parent = this.parentNode;
-    if (!parent) {
-      throw new (ksGlobal.DOMException || Error)(
-        "Cannot set outerHTML on an element with no parent",
-        "NoModificationAllowedError",
-      );
-    }
+    if (!parent) return;
     if (!isElementNode(parent) && !isFragmentNode(parent)) {
       throw new (ksGlobal.DOMException || Error)(
         "Cannot set outerHTML when parent is not an Element or DocumentFragment",
@@ -2976,15 +2972,19 @@ class Element extends NodeBase implements Idl.Element {
         suspendFlush = false;
         flush();
       };
-      // [LegacyNullToEmptyString]: an empty value removes the property.
-      const writeProperty = (key: string, value: unknown) => {
+      // [LegacyNullToEmptyString]: an empty value removes the property. The
+      // priority argument reaches the stored value as a trailing !important.
+      const writeProperty = (key: string, value: unknown, important = false) => {
         const v = value == null ? "" : String(value);
         if (v === "") {
           removeKey(key);
           flush();
-        } else {
-          writeWithRestore(key, v);
+          return;
         }
+        // `!important` is a declaration flag, not part of a value: a value that
+        // carries its own leaves the declaration unchanged.
+        if (/!\s*important\s*$/i.test(v)) return;
+        writeWithRestore(key, important ? v + " !important" : v);
       };
       const backend: StyleDeclarationBackend = {
         cssText: serializeBlock,
@@ -3002,8 +3002,8 @@ class Element extends NodeBase implements Idl.Element {
           const v = data[cssPropToCamel(String(name))];
           return v != null && /!important\s*$/i.test(String(v)) ? "important" : "";
         },
-        setProperty(name, value) {
-          writeProperty(cssPropToCamel(String(name)), value);
+        setProperty(name, value, priority) {
+          writeProperty(cssPropToCamel(String(name)), value, priority === "important");
         },
         removeProperty(name) {
           const key = cssPropToCamel(String(name));
@@ -3015,7 +3015,8 @@ class Element extends NodeBase implements Idl.Element {
                 : "";
           removeKey(key);
           flush();
-          return prev;
+          // The returned value carries no !important flag.
+          return prev.replace(/\s*!important\s*$/i, "");
         },
         parentRule: () => null,
         *names() {

@@ -144,6 +144,13 @@ it("rejects a signal that is not an AbortSignal", () => {
   expect(() => new CloseWatcher({ signal: {} as AbortSignal })).toThrow(TypeError);
 });
 
+it("rejects a primitive options argument and accepts null", () => {
+  for (const value of [5, "x", true, Symbol("s")]) {
+    expect(() => Reflect.construct(CloseWatcher, [value])).toThrow(TypeError);
+  }
+  expect(() => Reflect.construct(CloseWatcher, [null])).not.toThrow();
+});
+
 it("runs handlers in registration order and removes cleared handlers", () => {
   const events: string[] = [];
   const watcher = new CloseWatcher();

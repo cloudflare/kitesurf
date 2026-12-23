@@ -192,9 +192,6 @@ function createTimelineCore(global: object, realm: PerformanceTimelineRealm) {
     get detail(): unknown {
       return brand(markDetails, this) ?? null;
     }
-    toJSON(): Record<string, unknown> {
-      return { ...super.toJSON(), detail: this.detail };
-    }
     get [Symbol.toStringTag](): string {
       return "PerformanceMark";
     }
@@ -217,9 +214,6 @@ function createTimelineCore(global: object, realm: PerformanceTimelineRealm) {
     }
     get detail(): unknown {
       return brand(measureDetails, this) ?? null;
-    }
-    toJSON(): Record<string, unknown> {
-      return { ...super.toJSON(), detail: this.detail };
     }
     get [Symbol.toStringTag](): string {
       return "PerformanceMeasure";
@@ -618,6 +612,9 @@ function createTimelineCore(global: object, realm: PerformanceTimelineRealm) {
     }
     get timeOrigin(): number {
       return performanceState(this).timeOrigin;
+    }
+    toJSON(): { timeOrigin: number } {
+      return { timeOrigin: performanceState(this).timeOrigin };
     }
     now(): number {
       return performanceState(this).now();

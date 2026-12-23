@@ -101,6 +101,16 @@ describe("MediaQueryList.media", () => {
     expect(controller.matchMedia("").media).toBe("");
     expect(controller.matchMedia("").matches).toBe(true);
   });
+
+  it("matches lengths only with a unit, or as a bare zero", () => {
+    const controller = createMatchMedia(mediaEnv());
+    expect(controller.matchMedia("(min-width: 100px)").matches).toBe(true);
+    // A length without a unit is invalid, so the feature is unknown and never matches.
+    expect(controller.matchMedia("(min-width: 100)").matches).toBe(false);
+    expect(controller.matchMedia("(min-width: 0)").matches).toBe(true);
+    // An exponent is part of the number.
+    expect(controller.matchMedia("(min-width: 1e2px)").matches).toBe(true);
+  });
 });
 
 describe("list constructors", () => {
@@ -270,8 +280,9 @@ describe("CSS.supports", () => {
     ["not(color: red)", false],
     // Negative control: mixing `and` and `or` without parentheses is invalid.
     ["(color: red) and (display: block) or (color: blue)", false],
-    // An unknown function token is "unknown", which never negates to true.
-    ["not (unknown())", false],
+    // For supports() an unknown function counts as false, so it negates to true.
+    ["not (unknown())", true],
+    ["not (bogus-fn(1))", true],
     ["(color: red) or (unknown())", true],
     ["(color: red) and (unknown())", false],
     ["(color: rainbow) or (unknown())", false],

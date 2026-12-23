@@ -129,15 +129,15 @@ function parseSupportsDeclaration(
   return callbacks.isDeclarationSupported(name, value);
 }
 
-// An unknown function token, or a non-declaration in parens, is "unknown", which
-// propagates through and/or/not rather than counting as false.
+// An unknown function token, or a non-declaration in parens, counts as false for
+// supports(): unlike a media query, `not unknown()` is true.
 function supportsHooks(callbacks: CssSupportsCallbacks): CssConditionHooks<SupportsResult> {
   return {
     depthLimit: MAX_SUPPORTS_DEPTH,
-    leaf: (inner) => parseSupportsDeclaration(inner, callbacks) ?? "unknown",
+    leaf: (inner) => parseSupportsDeclaration(inner, callbacks) ?? false,
     fn: (name, argument) => {
       const evaluate = lookupTable(SUPPORTS_FUNCTIONS, name);
-      return evaluate ? evaluate(callbacks, trimCssWhitespace(argument)) : "unknown";
+      return evaluate ? evaluate(callbacks, trimCssWhitespace(argument)) : false;
     },
     not: conditionNot,
     and: conditionAnd,

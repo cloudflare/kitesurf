@@ -3,8 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // show() and showModal() run the dialog focusing steps: the autofocus element, else the first
-// focusable descendant, else the dialog itself. A negative tabindex, a hidden or inert ancestor,
-// and a disabled fieldset take a control out of focus.
+// focusable descendant, else the dialog itself. A negative tabindex is still a focusable area
+// (Chrome 159 focuses #negative); a hidden or inert ancestor and a disabled fieldset are not.
 // https://html.spec.whatwg.org/multipage/interactive-elements.html#dialog-focusing-steps
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
@@ -76,7 +76,7 @@ test("showModal moves focus into the dialog", async ({ page, cdpSession }) => {
     plain: "first",
     auto: "picked",
     empty: "dialog",
-    skip: "next",
+    skip: "negative",
     hidden: "visible",
     inert: "afterInert",
     fieldset: "afterFieldset",

@@ -192,6 +192,16 @@ export function isInert(el: FocusableNodeLike, hooks?: FocusContextHooks): boole
   return modal !== null && !insideModal;
 }
 
+// CSS visibility inherits, so the nearest explicit value decides.
+function visibilityHidden(style: object): boolean {
+  const visibility = Reflect.get(style, "visibility");
+  return visibility === "hidden" || visibility === "collapse";
+}
+
+function visibilityVisible(style: object): boolean {
+  return Reflect.get(style, "visibility") === "visible";
+}
+
 // One upward pass for hidden ancestors and a disabled fieldset on the path.
 function isHiddenOrDisabledAncestry(el: FocusableNodeLike): boolean {
   const isDisabledControl =
@@ -199,13 +209,15 @@ function isHiddenOrDisabledAncestry(el: FocusableNodeLike): boolean {
   if (isDisabledControl && hasAttr(el, "disabled")) return true;
   let cur: FocusableNodeLike | null = el;
   let childOnPath: FocusableNodeLike = el;
+  let visibilityDecided = false;
   for (let hops = 0; cur !== null && hops < MAX_ANCESTOR_HOPS; hops++) {
     if (cur.nodeType === ELEMENT_NODE) {
       const style = cur.style ?? null;
       if (hasAttr(cur, "hidden")) return true;
       if (style !== null && Reflect.get(style, "display") === "none") return true;
-      if (cur === el && style !== null && Reflect.get(style, "visibility") === "hidden") {
-        return true;
+      if (style !== null && !visibilityDecided) {
+        if (visibilityHidden(style)) return true;
+        visibilityDecided = visibilityVisible(style);
       }
     }
     if (

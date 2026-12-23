@@ -11,9 +11,26 @@ export type BaseDir = "ltr" | "rtl" | "auto";
 const MAX_BIDI_RUN_LENGTH = 65_536;
 
 let wordSegmenter: Intl.Segmenter | null = null;
+let graphemeSegmenter: Intl.Segmenter | null = null;
 
-// These step by UTF-16 code point, not by grapheme cluster: a combining mark or
-// a multi-code-point emoji sequence is several steps. The names say so.
+function graphemeBoundaries(text: string): number[] {
+  graphemeSegmenter ??= new Intl.Segmenter("en", { granularity: "grapheme" });
+  return [0, ...[...graphemeSegmenter.segment(text)].map((p) => p.index + p.segment.length)];
+}
+
+function graphemeEdge(bounds: number[], pos: number, forward: boolean): number {
+  if (forward) return bounds.find((b) => b > pos) ?? bounds[bounds.length - 1] ?? pos;
+  return bounds.filter((b) => b < pos).at(-1) ?? 0;
+}
+
+function graphemeStep(text: string, offset: number, forward: boolean, snap = false): number {
+  const pos = Math.min(Math.max(offset, 0), text.length);
+  const bounds = graphemeBoundaries(text);
+  const edge = graphemeEdge(bounds, pos, forward);
+  if (bounds.includes(pos)) return snap ? pos : edge;
+  return forward && !snap ? graphemeEdge(bounds, edge, true) : edge;
+}
+
 function nextCodePoint(text: string, offset: number): number {
   if (offset >= text.length) return text.length;
 
@@ -22,27 +39,6 @@ function nextCodePoint(text: string, offset: number): number {
   const isPair = high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff;
 
   return isPair ? offset + 2 : offset + 1;
-}
-
-function prevCodePoint(text: string, offset: number): number {
-  if (offset <= 0) return 0;
-
-  const low = text.charCodeAt(offset - 1);
-  const high = text.charCodeAt(offset - 2);
-  const isPair = offset >= 2 && low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff;
-
-  return isPair ? offset - 2 : offset - 1;
-}
-
-// A visual step that lands inside a surrogate pair moves to the pair's far edge.
-function snapSurrogate(text: string, offset: number, forward: boolean): number {
-  if (offset <= 0 || offset >= text.length) return offset;
-
-  const low = text.charCodeAt(offset);
-  const high = text.charCodeAt(offset - 1);
-  const isPair = low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff;
-
-  return isPair ? (forward ? offset + 1 : offset - 1) : offset;
 }
 
 function bidiClassAt(text: string, index: number): boolean | null {
@@ -278,8 +274,7 @@ export function stepText(
   const start = Math.min(Math.max(offset, 0), text.length);
 
   if (granularity === "character" && (direction === "forward" || direction === "backward")) {
-    const step = direction === "forward" ? nextCodePoint(text, start) : prevCodePoint(text, start);
-    return { offset: step, visualIndex: -1 };
+    return { offset: graphemeStep(text, start, direction === "forward"), visualIndex: -1 };
   }
 
   const rtl = direction === "left" || direction === "right" ? paragraphRtl(text, baseDir) : false;
@@ -290,13 +285,15 @@ export function stepText(
   }
 
   const length = text.length;
+  const movingRight = direction === "right";
   if (length === 0 || length > MAX_BIDI_RUN_LENGTH) {
-    const step = direction === "right" ? nextCodePoint(text, start) : prevCodePoint(text, start);
-    return { offset: step, visualIndex: -1 };
+    return { offset: graphemeStep(text, start, movingRight), visualIndex: -1 };
+  }
+  if (!graphemeBoundaries(text).includes(start)) {
+    return { offset: graphemeStep(text, start, movingRight), visualIndex: -1 };
   }
 
   const order = visualOrder(text, rtl);
-  const movingRight = direction === "right";
   const slot = findCaret(order, start, movingRight, hint);
   if (slot < 0) {
     return { offset: start, visualIndex: -1 };
@@ -308,7 +305,7 @@ export function stepText(
   }
 
   const boundary = movingRight ? rightEdge(order, next - 1) : leftEdge(order, next);
-  const stepped = snapSurrogate(text, boundary, movingRight);
+  const stepped = graphemeStep(text, boundary, movingRight, true);
   return {
     offset: stepped,
     visualIndex: caretMatches(order, next, stepped) ? next : -1,

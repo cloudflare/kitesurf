@@ -8,13 +8,15 @@
 import { describe, expect, it, vi } from "vitest";
 
 interface EntryView {
+  readonly detail?: unknown;
   toJSON(): Record<string, unknown>;
 }
 
 interface PerformanceView {
   readonly timeOrigin: number;
   now(): number;
-  mark(name: string): EntryView;
+  mark(name: string, options?: unknown): EntryView;
+  measure(name: string, options?: unknown): EntryView;
   getEntriesByType(entryType: string): EntryView[];
   addEventListener(type: string, listener: unknown): void;
   clearResourceTimings(): void;
@@ -217,6 +219,18 @@ describe("Performance Timeline WebIDL shape", () => {
       if (ENTRY_ATTRIBUTES.includes(name)) continue;
       expect(typeof getterOf(resource.prototype, name), name).toBe("function");
     }
+  });
+});
+
+describe("mark and measure serialization", () => {
+  it("keeps detail on the entry and out of toJSON", () => {
+    const realm = installRealm();
+    const mark = realm.performance.mark("m", { detail: { a: 1 } });
+    expect(mark.detail).toEqual({ a: 1 });
+    expect("detail" in mark.toJSON()).toBe(false);
+    const measure = realm.performance.measure("x", { start: 0, end: 1, detail: { b: 2 } });
+    expect(measure.detail).toEqual({ b: 2 });
+    expect("detail" in measure.toJSON()).toBe(false);
   });
 });
 

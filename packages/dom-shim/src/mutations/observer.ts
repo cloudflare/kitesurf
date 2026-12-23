@@ -12,6 +12,7 @@ import { KsEvent } from "../events/event.js";
 import { callbackRealmOf, isEventListenerAllowed, reportException } from "../events/dispatch.js";
 import { DOCUMENT_FRAGMENT_NODE } from "../constants.js";
 import type { NodeBase } from "../node-base.js";
+import { toDOMString } from "../webidl-binding.js";
 
 const REL_LOADABLE = /(?:^|\s)(?:stylesheet|preload|modulepreload)(?:\s|$)/i;
 const OBSERVER_ANCESTOR_HOP_LIMIT = 4096;
@@ -22,6 +23,30 @@ const queueObserverMicrotask: ((task: () => void) => void) | null =
   typeof queueMicrotask === "function" ? queueMicrotask.bind(globalThis) : null;
 
 type MutationKind = "attributes" | "characterData" | "childList";
+
+const MAX_ATTRIBUTE_FILTER_ENTRIES = 4096;
+
+// WebIDL `sequence<DOMString>`: the value must be an object with a callable
+// iterator, and every entry converts to a string (a symbol throws).
+function readAttributeFilter(value: unknown): string[] {
+  const isObject = typeof value === "object" || typeof value === "function";
+  const iteratorMethod: unknown =
+    value === null || !isObject ? undefined : Reflect.get(value, Symbol.iterator);
+  if (typeof iteratorMethod !== "function") {
+    throw new TypeError("MutationObserver.observe: attributeFilter is not a sequence");
+  }
+  const iterable: Iterable<unknown> = {
+    [Symbol.iterator]: () => Reflect.apply(iteratorMethod, value, []),
+  };
+  const filter: string[] = [];
+  for (const entry of iterable) {
+    if (filter.length >= MAX_ATTRIBUTE_FILTER_ENTRIES) {
+      throw new TypeError("MutationObserver.observe: attributeFilter is too long");
+    }
+    filter.push(toDOMString(entry));
+  }
+  return filter;
+}
 
 interface MutationRecordExtras {
   addedNodes?: NodeBase[];
@@ -774,37 +799,29 @@ export class MutationObserverImpl implements Idl.MutationObserver {
     }
     const opts = options || {};
     // Option defaults and checks: https://dom.spec.whatwg.org/#dom-mutationobserver-observe
-    const attributesExplicit = "attributes" in opts;
-    const characterDataExplicit = "characterData" in opts;
-    const hasAttrOldValue = "attributeOldValue" in opts;
-    const hasAttrFilter = "attributeFilter" in opts;
-    const hasCharOldValue = "characterDataOldValue" in opts;
+    // Each member is read once, and one whose value is undefined counts as absent.
+    const rawAttributes: unknown = Reflect.get(opts, "attributes");
+    const rawCharacterData: unknown = Reflect.get(opts, "characterData");
+    const rawAttrOldValue: unknown = Reflect.get(opts, "attributeOldValue");
+    const rawCharOldValue: unknown = Reflect.get(opts, "characterDataOldValue");
+    const rawFilter: unknown = Reflect.get(opts, "attributeFilter");
+    const attributesExplicit = rawAttributes !== undefined;
+    const characterDataExplicit = rawCharacterData !== undefined;
+    const hasAttrOldValue = rawAttrOldValue !== undefined;
+    const hasAttrFilter = rawFilter !== undefined;
+    const hasCharOldValue = rawCharOldValue !== undefined;
 
-    let attributes = !!opts.attributes;
-    if (!attributesExplicit && (hasAttrOldValue || hasAttrFilter)) {
-      attributes = true;
-    }
-    let characterData = !!opts.characterData;
-    if (!characterDataExplicit && hasCharOldValue) {
-      characterData = true;
-    }
-    const childList = !!opts.childList;
-    const subtree = !!opts.subtree;
+    // An old-value or filter option implies the matching observation flag.
+    const attributes =
+      Boolean(rawAttributes) || (!attributesExplicit && (hasAttrOldValue || hasAttrFilter));
+    const characterData = Boolean(rawCharacterData) || (!characterDataExplicit && hasCharOldValue);
+    const childList = Boolean(Reflect.get(opts, "childList"));
+    const subtree = Boolean(Reflect.get(opts, "subtree"));
 
-    if (attributesExplicit && opts.attributes === false) {
-      if (hasAttrOldValue && opts.attributeOldValue === true) {
-        throw new TypeError("MutationObserver.observe: attributeOldValue requires attributes:true");
-      }
-      if (hasAttrFilter) {
-        throw new TypeError("MutationObserver.observe: attributeFilter requires attributes:true");
-      }
+    if (attributesExplicit && !attributes && (hasAttrOldValue || hasAttrFilter)) {
+      throw new TypeError("MutationObserver.observe: attributeOldValue requires attributes:true");
     }
-    if (
-      characterDataExplicit &&
-      opts.characterData === false &&
-      hasCharOldValue &&
-      opts.characterDataOldValue === true
-    ) {
+    if (characterDataExplicit && !characterData && hasCharOldValue) {
       throw new TypeError(
         "MutationObserver.observe: characterDataOldValue requires characterData:true",
       );
@@ -820,11 +837,9 @@ export class MutationObserverImpl implements Idl.MutationObserver {
       childList,
       characterData,
       subtree,
-      attributeOldValue: !!opts.attributeOldValue,
-      characterDataOldValue: !!opts.characterDataOldValue,
-      attributeFilter: Array.isArray(opts.attributeFilter)
-        ? opts.attributeFilter.slice()
-        : undefined,
+      attributeOldValue: Boolean(rawAttrOldValue),
+      characterDataOldValue: Boolean(rawCharOldValue),
+      attributeFilter: hasAttrFilter ? readAttributeFilter(rawFilter) : undefined,
     };
     // An existing registration for this target only gets new options.
     for (const e of mutationObservers) {

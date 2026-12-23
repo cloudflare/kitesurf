@@ -55,8 +55,14 @@ interface FileReaderLike {
 }
 
 class TestProgressEvent extends Event {
+  readonly lengthComputable: boolean;
+  readonly loaded: number;
+  readonly total: number;
   constructor(type: string, init: ProgressInit = {}) {
     super(type, { bubbles: init.bubbles ?? false, cancelable: init.cancelable ?? false });
+    this.lengthComputable = init.lengthComputable ?? false;
+    this.loaded = init.loaded ?? 0;
+    this.total = init.total ?? 0;
   }
 }
 
@@ -342,6 +348,28 @@ describe("FileReader", () => {
         expect([entry.result, entry.readyState]).toEqual([null, 1]);
       else expect([entry.result, entry.readyState]).toEqual(["hello", 2]);
     }
+  });
+
+  it("reports the blob size as the progress total from loadstart on", async () => {
+    const reader = new FileReaderCtor();
+    const seen: Array<[string, boolean, number, number]> = [];
+    const done = new Promise<void>((resolve) => {
+      for (const type of ["loadstart", "progress", "load", "loadend"]) {
+        reader.addEventListener(type, (event) => {
+          const progress = event as TestProgressEvent;
+          seen.push([type, progress.lengthComputable, progress.loaded, progress.total]);
+          if (type === "loadend") resolve();
+        });
+      }
+    });
+    reader.readAsText(new BlobCtor(["hello"]));
+    await done;
+    expect(seen).toEqual([
+      ["loadstart", true, 0, 5],
+      ["progress", true, 5, 5],
+      ["load", true, 5, 5],
+      ["loadend", true, 5, 5],
+    ]);
   });
 
   it("suppresses stale events when abort or load starts a new read", async () => {

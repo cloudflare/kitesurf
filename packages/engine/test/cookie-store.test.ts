@@ -144,6 +144,22 @@ it("deletes by writing the cookie expired, honouring the path option", async () 
   expect(realm.writes[1]).toContain("Path=/app");
 });
 
+it("requires name and value members and converts them as DOMStrings", async () => {
+  const store = storeOf(install());
+  await expect(store.set({ name: "a" })).rejects.toThrow(TypeError);
+  await expect(store.set({ value: "1" })).rejects.toThrow(TypeError);
+  await store.set({ name: null, value: null });
+  expect(await store.get("null")).toEqual({ name: "null", value: "null" });
+  await expect(store.set({ name: "p", value: "1", path: null })).rejects.toThrow(TypeError);
+});
+
+it("ignores write-only members when deleting", async () => {
+  setCookieString("a=1");
+  const store = storeOf(install());
+  await store.delete({ name: "a", sameSite: "bogus", expires: Number.NaN, value: "x" });
+  expect(cookieString).toBe("");
+});
+
 it("rejects names, values, domains and paths the API forbids", async () => {
   const store = storeOf(install());
   const rejected: unknown[][] = [

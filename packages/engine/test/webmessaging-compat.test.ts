@@ -340,6 +340,12 @@ describe("MessageEvent compatibility", () => {
 });
 
 describe("structuredClone special types", () => {
+  it("requires a value argument", () => {
+    const clone = handle.realm.structuredClone as (...args: unknown[]) => unknown;
+    expect(errorName(() => Reflect.apply(clone, undefined, []))).toBe("TypeError");
+    expect(clone(undefined)).toBeUndefined();
+  });
+
   it("clones geometry with exact classes, values, slots and shared references", () => {
     const point = new geometry.DOMPoint(1.5, -0, Infinity, NaN);
     Reflect.set(point, "foo", "bar");

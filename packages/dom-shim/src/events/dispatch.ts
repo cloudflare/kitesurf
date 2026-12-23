@@ -228,6 +228,14 @@ function extractListenerSignal(options: unknown): AbortSignal | undefined {
   return raw;
 }
 
+// WebIDL DOMString conversion for an event type argument.
+function coerceListenerType(type: unknown, operation: string): string {
+  if (typeof type !== "symbol") return String(type);
+  throw new TypeError(
+    `Failed to execute '${operation}' on 'EventTarget': Cannot convert a Symbol value to a string`,
+  );
+}
+
 // Add a listener per DOM §2.7, validating and wiring `options.signal` when present.
 // https://dom.spec.whatwg.org/#add-an-event-listener
 export function addListener(
@@ -237,7 +245,7 @@ export function addListener(
   options: unknown,
   internal = false,
 ): void {
-  if (typeof type !== "string") return;
+  const eventType = coerceListenerType(type, "addEventListener");
   const opts = normalizeListenerOptions(options);
   const signal = extractListenerSignal(options);
   if (listener == null) return;
@@ -245,9 +253,9 @@ export function addListener(
   if (signal?.aborted) return;
   let passive = opts.passive;
   if (!listenerOptionsHadPassive(options)) {
-    passive = defaultPassiveFor(key, type);
+    passive = defaultPassiveFor(key, eventType);
   }
-  const list = listenersFor(key, type, true)!;
+  const list = listenersFor(key, eventType, true)!;
   for (const entry of list) {
     if (entry.listener === listener && entry.capture === opts.capture) return;
   }
@@ -259,13 +267,14 @@ export function addListener(
     ...(internal ? { internal: true } : {}),
   };
   if (signal) {
-    const onAbort = () => removeListener(key, type, listener, opts.capture);
+    const onAbort = () => removeListener(key, eventType, listener, opts.capture);
     signal.addEventListener("abort", onAbort, { once: true });
     entry.detachAbort = () => signal.removeEventListener("abort", onAbort);
   }
   list.push(entry);
-  if (typeof key === "number" && ACTIVATION_EVENT_TYPES.has(type)) activationListenerIds.add(key);
-  noteListenerType(type);
+  if (typeof key === "number" && ACTIVATION_EVENT_TYPES.has(eventType))
+    activationListenerIds.add(key);
+  noteListenerType(eventType);
 }
 
 export function addInternalListener(
@@ -301,7 +310,7 @@ export function removeListener(
   listener: unknown,
   options: unknown,
 ): void {
-  if (typeof type !== "string") return;
+  const eventType = coerceListenerType(type, "removeEventListener");
   let capture = false;
   if (options !== null && options !== undefined) {
     if (typeof options === "object" || typeof options === "function") {
@@ -310,7 +319,7 @@ export function removeListener(
       capture = !!options;
     }
   }
-  const list = listenersFor(key, type, false);
+  const list = listenersFor(key, eventType, false);
   if (!list) return;
   for (let i = 0; i < list.length; i++) {
     const e = list[i];
@@ -319,7 +328,7 @@ export function removeListener(
       e.detachAbort?.();
       e.detachAbort = undefined;
       list.splice(i, 1);
-      noteListenerRemoved(type);
+      noteListenerRemoved(eventType);
       return;
     }
   }

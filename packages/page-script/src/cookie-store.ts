@@ -172,34 +172,49 @@ export function installCookieStore(env: CookieStoreEnv): object | null {
     return Object.freeze(matching.map(([key, value]) => item(key, value)));
   };
 
-  const readOptions = (arg: object): CookieWrite => {
+  // A write requires both name and value; a delete reads only name, domain and path, so the
+  // write-only members (value, sameSite, expires) are ignored there.
+  const readOptions = (arg: object, forWrite: boolean): CookieWrite => {
     const read = (key: string): unknown => Reflect.get(arg, key);
-    const name = read("name");
-    if (name == null) throw new TypeError("The name member is required.");
-    const sameSite = SAME_SITE_LABELS[text(read("sameSite")) || "strict"];
-    if (sameSite === undefined) throw new TypeError("sameSite must be strict, lax or none.");
-    const rawExpires = read("expires");
-    const exp = rawExpires == null ? null : Number(rawExpires);
-    if (exp !== null && !Number.isFinite(exp)) throw new TypeError("expires must be finite");
+    const rawName = read("name");
+    if (rawName === undefined) throw new TypeError("The name member is required.");
+    let value = "";
+    let sameSite: string = COOKIE_DEFAULTS.sameSite;
+    let expires: number | null = null;
+    if (forWrite) {
+      const rawValue = read("value");
+      if (rawValue === undefined) throw new TypeError("The value member is required.");
+      value = toDomString(rawValue);
+      const label = SAME_SITE_LABELS[text(read("sameSite")) || "strict"];
+      if (label === undefined) throw new TypeError("sameSite must be strict, lax or none.");
+      sameSite = label;
+      const rawExpires = read("expires");
+      expires = rawExpires == null ? null : Number(rawExpires);
+      if (expires !== null && !Number.isFinite(expires)) {
+        throw new TypeError("expires must be finite");
+      }
+    }
+    const rawDomain = read("domain");
+    const rawPath = read("path");
     return {
-      name: text(name),
-      value: text(read("value")),
-      domain: text(read("domain")) || null,
-      path: text(read("path")) || "/",
-      expires: exp,
+      name: toDomString(rawName),
+      value,
+      domain: rawDomain == null ? null : toDomString(rawDomain),
+      path: rawPath === undefined ? "/" : toDomString(rawPath),
+      expires,
       sameSite,
     };
   };
 
   const readWrite = (args: readonly unknown[]): CookieWrite => {
-    if (isObjectLike(args[0])) return readOptions(args[0]);
+    if (isObjectLike(args[0])) return readOptions(args[0], true);
     if (args.length < 2) throw new TypeError("set() needs a name and a value.");
     return { ...COOKIE_DEFAULTS, name: toDomString(args[0]), value: toDomString(args[1]) };
   };
 
   const readDelete = (args: readonly unknown[]): CookieWrite => {
-    if (isObjectLike(args[0])) return { ...readOptions(args[0]), value: "", expires: 0 };
-    if (args[0] == null) throw new TypeError("delete() needs a name.");
+    if (isObjectLike(args[0])) return { ...readOptions(args[0], false), value: "", expires: 0 };
+    if (args.length < 1) throw new TypeError("delete() needs a name.");
     return { ...COOKIE_DEFAULTS, name: toDomString(args[0]), value: "", expires: 0 };
   };
 

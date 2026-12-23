@@ -4,9 +4,20 @@
 
 // CSSStyleDeclaration is a Proxy over a bare target: prototype members route
 // to the backend, while CSS property names route to the handler.
+import { scanDeclarationValue } from "./cssom-compat.js";
 import type * as Idl from "./idl/types.generated.js";
 import { toDOMString } from "./webidl-binding.js";
 import { finalizeInterface, idlInterfaceMeta } from "./webidl.js";
+
+const IMPORTANT_TAIL = /^\s*important\s*$/i;
+
+// `!important` is a declaration flag, so a value that carries its own is invalid
+// and the whole setProperty() call is ignored.
+function carriesImportantFlag(value: string): boolean {
+  const scan = scanDeclarationValue(value);
+  if (scan.lastTopLevelBang < 0) return false;
+  return IMPORTANT_TAIL.test(value.slice(scan.lastTopLevelBang + 1));
+}
 
 export interface StyleDeclarationBackend {
   cssText(): string;
@@ -49,20 +60,33 @@ export class CSSStyleDeclarationCls implements Idl.CSSStyleDeclaration {
   }
   // The IDL's unsigned long, converted once for every backend.
   item(index: number) {
+    if (arguments.length < 1) throw new TypeError("item: 1 argument required");
     return backendOf(this).item(Number(index) >>> 0);
   }
   getPropertyValue(property: string) {
+    if (arguments.length < 1) throw new TypeError("getPropertyValue: 1 argument required");
     return backendOf(this).getPropertyValue(property);
   }
   getPropertyPriority(property: string) {
+    if (arguments.length < 1) throw new TypeError("getPropertyPriority: 1 argument required");
     return backendOf(this).getPropertyPriority(property);
   }
-  // The backends convert the property names and values, so these arguments
-  // pass through as the page gave them.
   setProperty(property: string, value: string, priority?: string) {
-    backendOf(this).setProperty(property, value, priority);
+    if (arguments.length < 2) throw new TypeError("setProperty: 2 arguments required");
+    const backend = backendOf(this);
+    const name = toDOMString(property);
+    // The optional priority defaults to "" and is [LegacyNullToEmptyString].
+    const priorityText = priority === undefined ? "" : toDOMString(priority, true);
+    // Only "" or "important" (ASCII case-insensitive) is a priority; any other
+    // value, and a value that carries `!important`, leaves the declaration alone.
+    const important = priorityText.toLowerCase() === "important";
+    if (priorityText !== "" && !important) return;
+    const text = toDOMString(value, true);
+    if (carriesImportantFlag(text)) return;
+    backend.setProperty(name, text, important ? "important" : "");
   }
   removeProperty(property: string) {
+    if (arguments.length < 1) throw new TypeError("removeProperty: 1 argument required");
     return backendOf(this).removeProperty(property);
   }
   get parentRule() {

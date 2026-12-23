@@ -851,13 +851,8 @@ function buildWindow(
         removeProperty(name) {
           readOnlyThrow("removeProperty(" + name + ")");
         },
-        cssText() {
-          const map = resolve();
-          if (!map) return "";
-          const parts: string[] = [];
-          for (const [k, v] of map) parts.push(k + ": " + v);
-          return parts.join("; ");
-        },
+        // A read-only declaration serializes to the empty string.
+        cssText: () => "",
         setCssText() {
           readOnlyThrow("cssText");
         },

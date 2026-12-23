@@ -678,6 +678,34 @@ describe("Selection.modify word and character depth", () => {
     }
   });
 
+  it("steps characters by grapheme cluster", () => {
+    const combining = makeText("e\u0301x");
+    const s = getSelection();
+    for (const [start, direction, end] of [
+      [0, "forward", 2],
+      [2, "backward", 0],
+      [1, "forward", 3],
+      [1, "backward", 0],
+      [0, "right", 2],
+      [2, "left", 0],
+    ] as const) {
+      s.collapse(combining, start);
+      s.modify("move", direction, "character");
+      expect(s.focusOffset, `${start} ${direction}`).toBe(end);
+    }
+    const family = makeText("a\u{1F468}\u200D\u{1F469}\u200D\u{1F467}b");
+    for (const [start, direction, end] of [
+      [1, "forward", 9],
+      [9, "backward", 1],
+      [2, "forward", 10],
+      [2, "backward", 1],
+    ] as const) {
+      s.collapse(family, start);
+      s.modify("move", direction, "character");
+      expect(s.focusOffset, `${start} ${direction}`).toBe(end);
+    }
+  });
+
   it("collapses a non-collapsed move and walks line and document boundaries", () => {
     const text = makeText("abcdef"),
       s = getSelection();

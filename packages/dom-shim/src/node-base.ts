@@ -680,12 +680,24 @@ function isNodeLike(v: unknown): v is NodeBase {
   return false;
 }
 
-// DOM §4.2.5 "convert nodes into a node": one node goes straight through, and
-// several become one fragment so a batch insertion sees the whole set at once.
-// https://dom.spec.whatwg.org/#converting-nodes-into-a-node
-// Page-visible nodes are created by this DOM shim as NodeBase subclasses, so an Idl.Node
-// coming back through a public signature is one. The cast goes through Idl.Node because a
-// type parameter constrained to Idl.Node is not comparable to NodeBase directly.
+// DOM §4.2.5 "convert nodes into a node": several nodes become one fragment so a batch
+// insertion sees the whole set at once. Page-visible nodes are NodeBase subclasses, so an
+// Idl.Node from a public signature is one; the cast goes through Idl.Node to stay comparable.
+function removeAbsorbedTextNodes(
+  parent: NodeBase,
+  children: readonly (Idl.Node | undefined)[],
+  from: number,
+  to: number,
+): void {
+  for (let k = from; k < to; k++) {
+    const absorbed = children[k];
+    if (absorbed === undefined) continue;
+    try {
+      parent.removeChild(absorbed);
+    } catch {}
+  }
+}
+
 export function asNodeBase(node: Idl.Node): NodeBase {
   return node as NodeBase;
 }
@@ -1400,12 +1412,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
             merged += abs.data;
           }
           if (merged !== primary.data) writeCharacterData(primary, merged);
-          for (let k = i + 1; k < j; k++) {
-            try {
-              const absorbed = children[k];
-              if (absorbed !== undefined) parent.removeChild(absorbed);
-            } catch {}
-          }
+          removeAbsorbedTextNodes(parent, children, i + 1, j);
           removed += j - i - 1;
           i = j - 1;
         }
@@ -1635,10 +1642,16 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     this._insertBefore(newChild as NodeBase, refChild as NodeBase | null, mode);
     return newChild;
   }
-  _insertBefore(newChild: NodeBase, refChild: NodeBase | null, mode: symbol | null = null) {
+  _insertBefore(
+    newChild: NodeBase,
+    refChild: NodeBase | null,
+    mode: symbol | null = null,
+  ): NodeBase {
     const isMove = mode === MOVE_MODE;
     maybeScheduleSlotchange(this._id);
     settleTemplateContent(this);
+    // The IDL brand wrapper rejects a call with fewer than two arguments before it gets here;
+    // this check only guards internal callers.
     if (arguments.length < 2) {
       throw new TypeError(
         "insertBefore: 2 arguments required, but only " + arguments.length + " present",
@@ -2704,11 +2717,52 @@ function rootOrder(root: object): number {
   return order;
 }
 
+// An attribute lives in its element's tree, positioned before the element's children.
+function attrOwnerElement(node: Idl.Node): Idl.Node | null {
+  if (Reflect.get(node, "nodeType") !== ATTRIBUTE_NODE) return null;
+  const owner: unknown = Reflect.get(node, "ownerElement");
+  return owner !== null && typeof owner === "object" ? (owner as Idl.Node) : null;
+}
+
 function compareDocumentPosition(self: Idl.Node, other: Idl.Node): number {
   if (!other) {
     throw new TypeError("compareDocumentPosition: argument required");
   }
   if (self === other) return 0;
+  const selfAttr = attrOwnerElement(self);
+  const otherAttr = attrOwnerElement(other);
+  const selfNode = selfAttr ?? self;
+  const otherNode = otherAttr ?? other;
+  if (selfAttr !== null && selfAttr === otherAttr) {
+    // Two attributes of one element follow their order in its attribute list.
+    const attrs = Reflect.get(selfAttr, "attributes") as ArrayLike<Idl.Node> | undefined;
+    let selfIndex = -1;
+    let otherIndex = -1;
+    for (let i = 0; attrs && i < attrs.length; i++) {
+      const attribute = attrs[i];
+      if (attribute === self) selfIndex = i;
+      else if (attribute === other) otherIndex = i;
+    }
+    if (selfIndex < 0 || otherIndex < 0) return DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC;
+    return (
+      DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC |
+      (otherIndex > selfIndex ? DOCUMENT_POSITION_FOLLOWING : DOCUMENT_POSITION_PRECEDING)
+    );
+  }
+  if (selfAttr === otherNode || otherAttr === selfNode) {
+    // An attribute and its own element: the attribute is contained by the element.
+    return selfAttr === otherNode
+      ? DOCUMENT_POSITION_CONTAINS | DOCUMENT_POSITION_PRECEDING
+      : DOCUMENT_POSITION_CONTAINED_BY | DOCUMENT_POSITION_FOLLOWING;
+  }
+  let position = compareNodePosition(selfNode, otherNode);
+  // An attribute contains nothing, so the containment bit only applies to the element side.
+  if (selfAttr !== null) position &= ~DOCUMENT_POSITION_CONTAINED_BY;
+  if (otherAttr !== null) position &= ~DOCUMENT_POSITION_CONTAINS;
+  return position;
+}
+
+function compareNodePosition(self: Idl.Node, other: Idl.Node): number {
   function chain(start: Idl.Node): Idl.Node[] {
     const c: Idl.Node[] = [];
     for (let n: Idl.Node | null = start; n; n = n.parentNode) c.unshift(n);

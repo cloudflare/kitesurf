@@ -321,8 +321,9 @@ function installFileReader(
       this.readyState = 1;
       this.result = null;
       this.error = null;
+      const loadstart = { lengthComputable: true, loaded: 0, total: blob.size };
       queueMicrotask(() => {
-        if (this.#generation === generation) fire(this, "loadstart", ZERO_PROGRESS);
+        if (this.#generation === generation) fire(this, "loadstart", loadstart);
       });
       const fail = (error: unknown): void => {
         if (this.#generation !== generation) return;

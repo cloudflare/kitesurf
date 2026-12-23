@@ -111,7 +111,8 @@ function writePiText(receiver: object, next: string): void {
 }
 
 function setPiData(receiver: object, value: unknown): void {
-  writePiText(receiver, String(value));
+  // CharacterData.data is [LegacyNullToEmptyString]: null writes an empty string.
+  writePiText(receiver, value === null ? "" : String(value));
 }
 
 function isPseudoAttributeSpace(code: number): boolean {

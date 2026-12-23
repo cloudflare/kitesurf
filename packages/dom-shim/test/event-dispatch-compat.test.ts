@@ -251,6 +251,20 @@ describe("per-global error reporting", () => {
   });
 });
 
+describe("event type conversion", () => {
+  it("converts a non-string listener type and rejects a symbol", () => {
+    const listener = recorder();
+    addListener(HOST_ID, 1, listener.fn, false);
+    dispatchOnKey(HOST_ID, new KsEvent("1"));
+    expect(listener.calls).toHaveLength(1);
+    expect(() => addListener(HOST_ID, Symbol("x"), listener.fn, false)).toThrow(TypeError);
+  });
+
+  it("rejects a symbol event type", () => {
+    expect(() => Reflect.construct(KsEvent, [Symbol("x")])).toThrow(TypeError);
+  });
+});
+
 describe("relatedTarget early return", () => {
   it("skips dispatch and clears the event when relatedTarget retargets to the target", () => {
     const listener = recorder();

@@ -32,8 +32,11 @@ export function resetCloseWatcherManager(): void {
 
 // Told by shape: the page can replace AbortSignal, so instanceof would miss an older signal.
 function signalFromOptions(options: unknown): AbortSignal | undefined {
-  if (options === null || (typeof options !== "object" && typeof options !== "function")) {
-    return undefined;
+  if (options === null || options === undefined) return undefined;
+  if (typeof options !== "object" && typeof options !== "function") {
+    throw new TypeError(
+      "Failed to construct 'CloseWatcher': The provided value is not of type 'CloseWatcherOptions'.",
+    );
   }
   const raw: unknown = Reflect.get(options, "signal");
   if (raw === undefined) return undefined;

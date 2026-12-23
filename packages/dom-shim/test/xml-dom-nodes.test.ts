@@ -172,6 +172,10 @@ describe("ProcessingInstruction", () => {
     expect(empty.data).toBe("");
     expect(empty.hasAttributes()).toBe(false);
     expect(empty.getAttributeNames()).toEqual([]);
+    // data is [LegacyNullToEmptyString]: null writes an empty string.
+    empty.data = "x";
+    empty.data = null;
+    expect(empty.data).toBe("");
   });
 });
 

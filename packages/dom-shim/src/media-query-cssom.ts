@@ -87,7 +87,7 @@ function snapshotMedia(env: MediaEnvironment): MediaSnapshot {
 }
 
 const MEDIA_QUERY_LENGTH =
-  /^(-?\d+(?:\.\d+)?)\s*(px|em|rem|vw|vh|vmin|vmax|cm|mm|q|in|pt|pc|ch|ex|%)?$/i;
+  /^(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)\s*(px|em|rem|vw|vh|vmin|vmax|cm|mm|q|in|pt|pc|ch|ex|%)?$/i;
 
 // Absolute and font-relative units, as pixels per unit. Each keeps the arithmetic
 // order of its definition, so equality comparisons round the same way.
@@ -118,7 +118,10 @@ function parseLength(valueText: string, snapshot: MediaSnapshot): number {
   const match = MEDIA_QUERY_LENGTH.exec(valueText);
   if (!match) return NaN;
   const numericValue = parseFloat(match[1]);
-  const unit = (match[2] || "px").toLowerCase();
+  const unitText = match[2];
+  // A media query length needs a unit, so only zero may be written without one.
+  if (unitText === undefined && numericValue !== 0) return NaN;
+  const unit = (unitText ?? "px").toLowerCase();
   const absolute = lookupTable(CSS_PX_PER_UNIT, unit);
   if (absolute) return absolute(numericValue);
   const extent = lookupTable(VIEWPORT_EXTENT, unit);

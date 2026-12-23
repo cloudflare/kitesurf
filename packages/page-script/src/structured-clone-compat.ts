@@ -787,6 +787,11 @@ export function installStructuredCloneCompat(target: object, hooks?: StructuredC
   };
   installedByTarget.set(target, installed);
   const wrapper = function structuredClone(value: unknown, options?: unknown): unknown {
+    if (arguments.length < 1) {
+      throw new TypeError(
+        "Failed to execute 'structuredClone': 1 argument required, but only 0 present.",
+      );
+    }
     return runClone(installed, value, options);
   };
   try {

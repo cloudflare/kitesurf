@@ -97,6 +97,12 @@ export function setEventCurrentTarget(
 function domString(value: unknown, fallback: string): string {
   return value === undefined ? fallback : String(value);
 }
+function eventTypeString(value: unknown): string {
+  if (typeof value === "symbol") {
+    throw new TypeError("Cannot convert a Symbol value to a string");
+  }
+  return String(value);
+}
 function nullableDomString(value: unknown): string | null {
   return value === undefined || value === null ? null : String(value);
 }
@@ -315,7 +321,7 @@ export class KsEvent implements Idl.Event {
     }
     const i: Idl.EventInit = init || {};
     this.#state = {
-      type: String(type),
+      type: eventTypeString(type),
       bubbles: !!i.bubbles,
       cancelable: !!i.cancelable,
       composed: !!i.composed,
@@ -392,7 +398,7 @@ export class KsEvent implements Idl.Event {
     }
     const s = this.#state;
     if (s.dispatched) return;
-    s.type = String(type);
+    s.type = eventTypeString(type);
     s.bubbles = !!bubbles;
     s.cancelable = !!cancelable;
     s.canceled = false;

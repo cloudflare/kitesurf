@@ -520,6 +520,15 @@ describe("popover lifecycle, validity and stacks", () => {
     sourced.togglePopover({ force: false, source });
     await nextTask();
     expect(seen[0]?.source).toBe(source);
+    const strict = appendPopover();
+    expect(() => Reflect.apply(strict.showPopover, strict, [{ source: null }])).toThrow(TypeError);
+    expect(Reflect.apply(strict.togglePopover, strict, [1])).toBe(true);
+    expect(isPopoverOpen(strict)).toBe(true);
+    expect(Reflect.apply(strict.togglePopover, strict, [0])).toBe(false);
+    expect(isPopoverOpen(strict)).toBe(false);
+    expect(Reflect.apply(strict.togglePopover, strict, ["yes"])).toBe(true);
+    expect(Reflect.apply(strict.togglePopover, strict, [null])).toBe(false);
+    expect(isPopoverOpen(strict)).toBe(false);
     const manual = appendPopover("manual");
     manual.showPopover();
     popoverLightDismissOnClick(body);
@@ -629,6 +638,38 @@ describe("dialog lifecycle and light dismissal", () => {
     byRemoval.showModal();
     onNodeDisconnectedForDialog(byRemoval);
     expect([isDialogModal(byRemoval), byRemoval.open]).toEqual([false, true]);
+  });
+
+  it("focuses the first focusable area and honors autofocus with a negative tabindex", () => {
+    const dialog = appendDialog();
+    const first = create<HTMLElement>("div");
+    first.setAttribute("tabindex", "-1");
+    const button = create<HTMLElement>("button");
+    dialog.appendChild(first);
+    dialog.appendChild(button);
+    const focused: string[] = [];
+    first.addEventListener("focus", () => focused.push("first"));
+    button.addEventListener("focus", () => focused.push("button"));
+    dialog.showModal();
+    expect(focused).toEqual(["first"]);
+    dialog.close();
+    const autofocus = appendDialog();
+    const other = create<HTMLElement>("button");
+    const negative = create<HTMLElement>("div");
+    negative.setAttribute("tabindex", "-1");
+    negative.setAttribute("autofocus", "");
+    autofocus.appendChild(other);
+    autofocus.appendChild(negative);
+    let target = "";
+    other.addEventListener("focus", () => {
+      target = "other";
+    });
+    negative.addEventListener("focus", () => {
+      target = "negative";
+    });
+    autofocus.showModal();
+    expect(target).toBe("negative");
+    autofocus.close();
   });
 
   it("fires closing events in order and routes requestClose/light dismissal", async () => {

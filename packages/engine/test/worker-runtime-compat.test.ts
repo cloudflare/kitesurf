@@ -42,6 +42,7 @@ interface EntryView {
 }
 
 interface PerformanceView {
+  toJSON(): Record<string, unknown>;
   mark(name: string, options?: { startTime?: number }): unknown;
   measure(name: string, start?: unknown, end?: unknown): EntryView;
   getEntries(): EntryView[];
@@ -245,6 +246,7 @@ describe("Worker Performance Timeline", () => {
     expect(perf.getEntries()).toHaveLength(0);
     expect(() => perf.mark("navigationStart")).toThrowError(/PerformanceTiming/);
     expect(() => perf.measure("bad", "missing")).toThrowError(/does not exist/);
+    expect(Object.keys(perf.toJSON())).toEqual(["timeOrigin"]);
   });
 
   it("delivers marks to a PerformanceObserver on a later task", async () => {
