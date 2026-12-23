@@ -22,6 +22,7 @@ use wave_dom::{Document, NodeId};
 
 mod align;
 mod order;
+mod text_size;
 
 pub(super) use align::{align_static, static_share};
 pub(crate) use order::{attach_in_tree_order, PlacedOof};
@@ -184,9 +185,23 @@ pub(crate) fn marker_image_metadata(
     }
 }
 
+/// The metadata of a box with the natural size that a control gets from its text.
+pub(crate) fn metadata_in(
+    ctx: &mut LayoutCtx<'_>,
+    id: BoxId,
+    space: &ConstraintSpace,
+) -> BoxMetadata {
+    let boxes = ctx.boxes;
+    match boxes.get(id) {
+        Some(node) => control_metadata(ctx, node, space),
+        None => *boxes.meta(id),
+    }
+}
+
 pub(crate) fn control_metadata(
     ctx: &mut LayoutCtx<'_>,
     node: &crate::box_tree::BoxNode,
+    space: &ConstraintSpace,
 ) -> BoxMetadata {
     let mut meta = *ctx.boxes.meta_of(node);
     if node.is_marker_image() {
@@ -229,12 +244,26 @@ pub(crate) fn control_metadata(
         meta.aspect_ratio = None;
         return meta;
     }
-    if !doc.element(id).is_some_and(|el| &*el.local_name == "input") {
-        return meta;
-    }
+    let is_input = doc.element(id).is_some_and(|el| &*el.local_name == "input");
     let kind = doc
         .attr(id, &markup5ever::local_name!("type"))
+        .filter(|_| is_input)
         .unwrap_or("");
+    let style = ctx.boxes.style_by_id(node.style_id);
+    if let Some(width) = text_size::date_time_width(ctx.text, style, kind) {
+        meta.natural_width = Some(width);
+        return meta;
+    }
+    if text_size::is_sized_by_text(doc, id) {
+        if let Some(size) = text_size::field_size(ctx, doc, id, style, space) {
+            meta.natural_width = Some(size.width);
+            meta.natural_height = Some(size.height);
+            return meta;
+        }
+    }
+    if !is_input {
+        return meta;
+    }
     let label = if kind.eq_ignore_ascii_case("image") {
         match doc.attr(id, &markup5ever::local_name!("alt")) {
             Some(alt) if alt.is_empty() => {
@@ -259,7 +288,6 @@ pub(crate) fn control_metadata(
         doc.attr(id, &markup5ever::local_name!("value"))
             .unwrap_or(default)
     };
-    let style = ctx.boxes.style_by_id(node.style_id);
     let size = super::inline::control_text_size(ctx.text, style, label);
     meta.natural_width = Some(size.width);
     meta.natural_height = Some(if super::inline::has_native_look(doc, id) {
@@ -315,7 +343,7 @@ pub fn measure_replaced(
         return IntrinsicSizes::default();
     };
     let style = ctx.boxes.style_by_id(node.style_id);
-    let meta = control_metadata(ctx, node);
+    let meta = control_metadata(ctx, node, space);
     let local_space;
     // A percentage of the size that is being measured counts as `auto`.
     let min_inline = if space.writing_mode.is_vertical() {
@@ -384,7 +412,7 @@ pub fn layout_replaced(
     let (style, space) = content_sized
         .as_deref()
         .map_or((style, space), |own| (&own.0, &own.1));
-    let meta = &control_metadata(ctx, node);
+    let meta = &control_metadata(ctx, node, space);
     let size = if space.used_inline.is_some() || space.used_block.is_some() {
         used_replaced_size(style, meta, space)
     } else {

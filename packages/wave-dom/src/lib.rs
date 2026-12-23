@@ -3793,6 +3793,7 @@ impl Document {
     /// script has set one, and a script can still turn a password into plain text.
     fn follow_attributes(&mut self, node: NodeId) {
         self.rare_doc_mut().changed_fields.insert(node);
+        self.note_field_size(node);
         if self.form_control_state(node).is_none() {
             return;
         }
@@ -3846,6 +3847,7 @@ impl Document {
     /// else, and selectors only see a change such as that of `:placeholder-shown`.
     fn note_field_change(&mut self, node: NodeId) {
         self.rare_doc_mut().changed_fields.insert(node);
+        self.note_field_size(node);
         let old = self.element(node).map(|el| el.state());
         // With `dir=auto` the direction comes from the value.
         // Every edit can change that.
@@ -3859,6 +3861,18 @@ impl Document {
             self.mark_style_change_at(node);
         }
         self.damage.insert(Damage::STYLE);
+    }
+
+    /// With `field-sizing: content` another text gives the field another size.
+    fn note_field_size(&mut self, node: NodeId) {
+        use style::values::computed::FieldSizing;
+        let is_content = |cv: &style::properties::ComputedValues| {
+            cv.get_ui().field_sizing == FieldSizing::Content
+        };
+        if self.with_computed_style(node, is_content) == Some(true) {
+            self.mark_layout_dirty(node);
+            self.mark_damage(Damage::LAYOUT);
+        }
     }
 
     /// The controls that show something else since this was last asked. No dirty mark tells about

@@ -2158,7 +2158,8 @@ fn contribution(
         measure_space.orthogonal = false;
         measure_space.ignore_preferred_inline = false;
         measure_space.annotation_space = 0.0;
-        let size = crate::fc::replaced_oof::natural_size_in(s, ctx.boxes.meta(id), &measure_space);
+        let meta = crate::fc::replaced_oof::metadata_in(ctx, id, &measure_space);
+        let size = crate::fc::replaced_oof::natural_size_in(s, &meta, &measure_space);
         let logical_size = PhysicalSize {
             width: size.width,
             height: size.height,
@@ -4558,8 +4559,8 @@ fn measure_auto_row_heights(
                 ignore_preferred_inline: false,
                 ..space.clone()
             };
-            let size =
-                crate::fc::replaced_oof::resolve_replaced_size(s, boxes.meta_of(node), &area);
+            let meta = crate::fc::replaced_oof::metadata_in(ctx, item.id, &area);
+            let size = crate::fc::replaced_oof::resolve_replaced_size(s, &meta, &area);
             (size.to_logical(mode).block, None, None, None)
         } else {
             if sub_col {
@@ -6101,8 +6102,8 @@ fn oof_child_size(
             style.direction,
             false,
         );
-        let size =
-            crate::fc::replaced_oof::resolve_replaced_size(style, ctx.boxes.meta(id), &space);
+        let meta = crate::fc::replaced_oof::metadata_in(ctx, id, &space);
+        let size = crate::fc::replaced_oof::resolve_replaced_size(style, &meta, &space);
         let logical = size.to_logical(mode);
         return (Some(logical.inline), Some(logical.block));
     }

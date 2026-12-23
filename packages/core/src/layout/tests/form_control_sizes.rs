@@ -51,16 +51,18 @@ fn date_file_and_color_input_natural_sizes() {
         (color[2] - 50.0).abs() < 0.1 && (color[3] - 27.0).abs() < 0.1,
         "color input border box {color:?}"
     );
+    // Ten letters of an em each, two more and an em for the button, and the space around them.
+    let date_width = |size: f32| 13.0 * size + 10.0;
     for (id, size) in [("#date16", 16.0_f32), ("#date20", 20.0)] {
         let width = rect(&dom, id)[2];
-        let want = 8.2 * size + 10.0;
+        let want = date_width(size);
         assert!(
             (width - want).abs() < 0.1,
             "{id}: width {width}, want {want}"
         );
     }
     let padded = rect(&dom, "#datepad");
-    let want_padded = 8.2 * 16.0_f32 + 10.0 + 6.0 + 4.0;
+    let want_padded = date_width(16.0) + 6.0 + 4.0;
     assert!(
         (padded[2] - want_padded).abs() < 0.1,
         "padded date width {}, want {want_padded}",
@@ -225,6 +227,72 @@ fn color_input_baseline_uses_the_swatch_middle_when_small() {
         (baseline_row(&dom, "def") - 21.0).abs() < 0.1,
         "default color input baseline"
     );
+}
+
+#[test]
+fn text_fields_with_content_sizing_are_as_big_as_their_text() {
+    let html = concat!(
+        "<!DOCTYPE html><style>html,body{margin:0}",
+        "input,textarea{display:block;margin:0;padding:0;border:0;font:10px/10px Ahem}",
+        "input,textarea{field-sizing:content}</style>",
+        "<textarea id=short rows=5 cols=3>abcd</textarea>",
+        "<textarea id=empty></textarea>",
+        "<textarea id=hint placeholder=abcdef></textarea>",
+        "<textarea id=lines>ab\nabc\na</textarea>",
+        "<div style=\"width:100px\"><textarea id=wraps>one two three four</textarea></div>",
+        "<textarea id=least style=\"width:100px;min-height:64px\">ab</textarea>",
+        "<input id=input size=4 value=ab>",
+        "<textarea id=fixed style=\"field-sizing:fixed;width:50px;height:30px\">ab</textarea>",
+    );
+    let dom = laid_out(html);
+    for (id, want) in [
+        ("#short", [40.0, 10.0]),
+        ("#empty", [1.0, 10.0]),
+        ("#hint", [60.0, 10.0]),
+        ("#lines", [30.0, 30.0]),
+        ("#wraps", [100.0, 20.0]),
+        ("#least", [100.0, 64.0]),
+        ("#input", [20.0, 10.0]),
+        ("#fixed", [50.0, 30.0]),
+    ] {
+        let [_, _, width, height] = rect(&dom, id);
+        assert!(
+            (width - want[0]).abs() < 0.1 && (height - want[1]).abs() < 0.1,
+            "{id}: got {width} x {height}, want {want:?}"
+        );
+    }
+}
+
+#[test]
+fn a_field_with_content_sizing_grows_with_its_text() {
+    let dom = laid_out(concat!(
+        "<!DOCTYPE html><style>html,body{margin:0}",
+        "textarea{display:block;padding:0;border:0;font:10px/10px Ahem;field-sizing:content}",
+        "</style><textarea id=t>ab</textarea><div id=after>x</div>",
+    ));
+    let id = dom.query_selector("#t").expect("valid selector");
+    let node = dom.resolve_node_id(id as u32).expect("live element");
+    dom.doc_for_test()
+        .borrow_mut()
+        .dom
+        .set_text_input_value(node, "abcde\nf");
+    dom.layout_dirty.set(true);
+    dom.resolve_layout();
+    let field = rect(&dom, "#t");
+    assert_eq!([field[2], field[3]], [50.0, 20.0]);
+    assert_eq!(rect(&dom, "#after")[1], 20.0);
+}
+
+#[test]
+fn a_submit_input_in_a_grid_is_as_wide_as_its_label() {
+    let dom = laid_out(concat!(
+        "<!DOCTYPE html><style>html,body{margin:0}",
+        "div{display:grid;grid-template-columns:auto auto;justify-content:start}",
+        "input{margin:0;padding:0;border:0;font:10px/10px Ahem}</style>",
+        "<div><input id=a type=submit value=abcdefghij><input id=b type=submit value=ab></div>",
+    ));
+    assert_eq!(rect(&dom, "#a")[2], 100.0);
+    assert_eq!(rect(&dom, "#b")[0], 100.0);
 }
 
 #[test]

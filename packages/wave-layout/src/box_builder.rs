@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use style::properties::{ComputedValues, LonghandId};
 use style::selector_parser::PseudoElement;
-use style::values::computed::{Display as StyloDisplay, Image, Quotes};
+use style::values::computed::{Appearance, Display as StyloDisplay, Image, Quotes};
 use crate::counters::{
     format_marker, AuthorCounterStyles, CounterOp, CounterResolver, CounterStyleKind, MarkerStyle,
 };
@@ -923,7 +923,7 @@ impl Builder<'_> {
                 == style::values::computed::ContentVisibility::Auto
             {
                 self.tree.record_auto_node(node);
-                let mut style = element_box_style(el, computed);
+                let mut style = element_box_style(self.doc, node, el, computed);
                 if self.tree.skips_auto(node) {
                     style.skip_auto_contents();
                     if let Some(size) = self.tree.auto_size(node) {
@@ -936,7 +936,7 @@ impl Builder<'_> {
             if let Some(id) = self.tree.style_id_for_computed(key) {
                 return id;
             }
-            add_element_style(&mut self.tree, el, computed)
+            add_element_style(&mut self.tree, self.doc, node, el, computed)
         }) {
             return id;
         }
@@ -2236,8 +2236,8 @@ fn listbox_row_height(base: &BoxStyle, fonts: Option<&FontRegistry>) -> f32 {
     line.max(base.font_size * 1.2) + 1.0
 }
 
-/// Date and time editors size their fields linearly in the control font size plus a fixed frame,
-/// and their inner field wrapper adds 2px of height. The picker icon is a little taller than 1em.
+/// About how wide date and time inputs are. Layout measures their text for the exact width.
+/// Their inner field wrapper adds 2px of height. The picker icon is a little taller than 1em.
 fn date_time_intrinsic(kind: &str, style: &BoxStyle, fonts: Option<&FontRegistry>) -> (f32, f32) {
     let (slope, offset) = match kind {
         "date" => (8.2, 10.0),
@@ -2409,7 +2409,7 @@ fn apply_default_form_control(
         return;
     }
     let size = match (&*el.local_name, input_type.as_str()) {
-        ("input", "checkbox" | "radio") => CHECKBOX_SIZE,
+        ("input", "checkbox" | "radio") => checkable_size(doc, node),
         ("input", "range") => range_size(),
         ("input", "button" | "submit" | "reset" | "image") => BUTTON_SIZE,
         ("input", "date" | "time" | "week" | "month" | "datetime-local") => {
@@ -2437,10 +2437,29 @@ fn form_control_intrinsic(
     match state {
         FormControlState::TextInput { .. } => text_input_intrinsic(doc, node, style, fonts),
         FormControlState::TextArea { .. } => textarea_intrinsic(doc, node, style, fonts),
-        FormControlState::Checkbox { .. } | FormControlState::Radio { .. } => CHECKBOX_SIZE,
+        FormControlState::Checkbox { .. } | FormControlState::Radio { .. } => {
+            checkable_size(doc, node)
+        }
         FormControlState::Range { .. } => range_size(),
         FormControlState::Select { .. } => SELECT_SIZE,
         FormControlState::Button { .. } => BUTTON_SIZE,
+    }
+}
+
+fn is_checkable(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    el.ns.is_html()
+        && el.local_name == local_name!("input")
+        && doc.attr(node, &local_name!("type")).is_some_and(|kind| {
+            kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio")
+        })
+}
+
+/// Without its native look a checkbox or radio button is an empty box.
+fn checkable_size(doc: &Document, node: NodeId) -> (f32, f32) {
+    if crate::fc::inline::has_native_look(doc, node) {
+        CHECKBOX_SIZE
+    } else {
+        (0.0, 0.0)
     }
 }
 
@@ -2449,10 +2468,12 @@ fn range_size() -> (f32, f32) {
 }
 
 fn set_natural_dimensions(meta: &mut BoxMetadata, width: f32, height: f32) {
-    let valid = |value: f32| value.is_finite() && value > 0.0;
+    // A control can be empty. For other elements zero means that the size is not known.
+    let is_control = meta.is_form_control;
+    let valid = |value: f32| value.is_finite() && (value > 0.0 || (is_control && value == 0.0));
     meta.natural_width = valid(width).then_some(width);
     meta.natural_height = valid(height).then_some(height);
-    if valid(width) && valid(height) && !meta.is_form_control {
+    if valid(width) && valid(height) && !is_control {
         meta.aspect_ratio = Some(width / height);
     }
 }
@@ -2524,8 +2545,14 @@ pub(crate) fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> Styl
 
 /// Kept out of the recursion over the elements, so deep trees use less stack.
 #[inline(never)]
-fn add_element_style(tree: &mut BoxTree, el: &ElementData, computed: &ComputedValues) -> StyleId {
-    let style = element_box_style(el, computed);
+fn add_element_style(
+    tree: &mut BoxTree,
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    computed: &ComputedValues,
+) -> StyleId {
+    let style = element_box_style(doc, node, el, computed);
     // Elements that were styled one at a time have equal styles at other addresses.
     let hash = style.hash64();
     let known = tree.find_style_with_hash(&style, hash);
@@ -2535,8 +2562,18 @@ fn add_element_style(tree: &mut BoxTree, el: &ElementData, computed: &ComputedVa
 }
 
 /// The box style of `el`, with what its element or display type changes in the computed style.
-fn element_box_style(el: &ElementData, computed: &ComputedValues) -> BoxStyle {
+fn element_box_style(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    computed: &ComputedValues,
+) -> BoxStyle {
     let mut style = extract_box_style(computed);
+    // The native look of a checkbox or radio button leaves no room for padding or a border.
+    if computed.get_box().appearance != Appearance::None && is_checkable(doc, node, el) {
+        style.padding = [LengthPct::Px(0.0); 4];
+        style.border = [0.0; 4];
+    }
     let display = *computed.get_box().get_display();
     if is_replaced_tag(el)
         && matches!(
@@ -2601,7 +2638,7 @@ fn computed_style_id(tree: &mut BoxTree, doc: &Document, node: NodeId) -> Option
     doc.with_computed_style(node, |computed| {
         let key = computed as *const _ as usize;
         let style = match doc.element(node) {
-            Some(el) => element_box_style(el, computed),
+            Some(el) => element_box_style(doc, node, el, computed),
             None => extract_box_style(computed),
         };
         if let Some(existing) = tree.style_id_for_computed(key) {
