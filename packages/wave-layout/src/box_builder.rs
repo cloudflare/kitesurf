@@ -488,20 +488,20 @@ impl Builder<'_> {
     #[inline(never)]
     fn push_alt_text(&mut self, node: NodeId, style: StyleId) -> bool {
         let doc = self.doc;
-        let Some(el) = doc
-            .element(node)
-            .filter(|el| shows_alt_text(doc, node, el))
-        else {
+        let Some(el) = doc.element(node) else {
             return false;
         };
-        let Some(text) = image_alt_text(doc, node).map(str::to_owned) else {
+        let has_sizes = has_both_sizes(self.tree.style_by_id(style));
+        let is_sized_icon = has_sizes && shows_no_text(doc, node, el);
+        if !is_sized_icon && !shows_alt_text(doc, node, el) {
             return false;
-        };
+        }
+        let text = image_alt_text(doc, node).map(str::to_owned);
         if &*el.local_name == "input" {
-            self.push_image_input_label(node, text, style);
+            self.push_image_input_label(node, text.unwrap_or_default(), style);
             return true;
         }
-        let keeps_size = lacks_alt_or_quirks(doc, node) && has_both_sizes(self.tree.style_by_id(style));
+        let keeps_size = has_sizes && (is_sized_icon || lacks_alt_or_quirks(doc, node));
         let mark = self.child_stack.len();
         let icon_style = self.alt_icon_style(style);
         let mut icon = BoxNode::new(BoxKind::Replaced, None, icon_style);
@@ -515,20 +515,26 @@ impl Builder<'_> {
         });
         let icon = self.tree.alloc_box(icon);
         self.child_stack.push(icon);
-        let text_style = self.text_style_for(style);
-        let text = self.tree.alloc_synthetic_text(text, text_style);
-        self.child_stack.push(text);
+        if let Some(text) = text {
+            let text_style = self.text_style_for(style);
+            let text = self.tree.alloc_synthetic_text(text, text_style);
+            self.child_stack.push(text);
+        }
         if keeps_size {
             self.wrap_alt_text(mark, style);
         }
         true
     }
 
-    /// Put the icon and the text in a clipped box as large as the image, with 2px sides.
+    /// Put the icon and the text in a clipped box as large as the image, with 2px sides. A height
+    /// from the ratio is none that a percentage can use, so the box is as high as its content.
     fn wrap_alt_text(&mut self, mark: usize, style: StyleId) {
         let parent = self.tree.style_by_id(style);
         let mut frame = filled_label_style(parent);
         frame.display = DisplayMode::Block;
+        if parent.height.is_auto() {
+            frame.height = LengthPctAuto::Auto;
+        }
         frame.padding = [LengthPct::Px(2.0); 4];
         let frame = self.tree.push_style(frame);
         let frame = self
@@ -707,7 +713,8 @@ impl Builder<'_> {
             return;
         };
         let mut style = self.element_style(node, el);
-        if let Some(alt) = self.alt_box(node, el, style) {
+        let alt = self.alt_box(node, el, style);
+        if let Some(alt) = alt {
             style = self.alt_text_style(style, alt);
         }
         if self.legend == Some(node) {
@@ -722,7 +729,7 @@ impl Builder<'_> {
         if is_base_select {
             style = self.base_select_style(style);
         }
-        let holds_boxes = rows.is_some() || is_base_select;
+        let holds_boxes = rows.is_some() || is_base_select || alt == Some(AltBox::SizedIcon);
         let mut display = self.tree.style_by_id(style).display;
         if display == DisplayMode::None || is_unused_embed(self.doc, node, el) {
             return;
@@ -1022,10 +1029,13 @@ impl Builder<'_> {
         if shows_text && is_image_input(doc, node) {
             return Some(AltBox::Button);
         }
-        if !shows_text && !shows_only_icon(doc, node, el) {
+        if !shows_text && !shows_no_text(doc, node, el) {
             return None;
         }
         let style = self.tree.style_by_id(style);
+        if !shows_text && doc.attr(node, &local_name!("alt")).is_some() {
+            return has_both_sizes(style).then_some(AltBox::SizedIcon);
+        }
         let one_size = !style.width.is_auto() || !style.height.is_auto();
         let keeps_size = lacks_alt_or_quirks(doc, node)
             && (has_both_sizes(style) || one_size && doc.is_quirks_mode());
@@ -1037,7 +1047,7 @@ impl Builder<'_> {
         })
     }
 
-    /// An inline image that shows text is an inline-block so its icon can float beside the text.
+    /// An inline image with text or a size is an inline-block that holds its icon and the text.
     /// Its width and height count only when it keeps its size. The text is never in columns.
     #[inline(never)]
     fn alt_text_style(&mut self, base: StyleId, alt: AltBox) -> StyleId {
@@ -1046,7 +1056,7 @@ impl Builder<'_> {
         }
         let mut cloned = self.tree.style_by_id(base).clone();
         if cloned.display == DisplayMode::Inline {
-            if !matches!(alt, AltBox::Icon | AltBox::SizedIcon) {
+            if alt != AltBox::Icon {
                 cloned.display = DisplayMode::InlineBlock;
             }
             if !matches!(alt, AltBox::SizedText | AltBox::SizedIcon) {
@@ -2349,11 +2359,11 @@ enum AltBox {
     SizedIcon,
 }
 
-/// Whether an image without a picture has neither `alt` nor `title`, so only its icon shows.
-fn shows_only_icon(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+/// Whether an image without a picture has no text to show beside its icon.
+fn shows_no_text(doc: &Document, node: NodeId, el: &ElementData) -> bool {
     &*el.local_name == "img"
         && image_without_picture(doc, node, el)
-        && doc.attr(node, &local_name!("alt")).is_none()
+        && image_alt_text(doc, node).is_none()
         && doc
             .attr(node, &local_name!("src"))
             .is_some_and(|src| !src.is_empty())
