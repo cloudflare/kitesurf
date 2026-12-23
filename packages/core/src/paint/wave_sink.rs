@@ -861,7 +861,7 @@ impl<'a> WaveRecordingSink<'a> {
                 if self.is_outside(bounds, image_transform) {
                     return;
                 }
-                if self.doc.dims_only_images {
+                if self.doc.dims_only_images && !self.scene.raw_images {
                     // The renderer decodes it like the other images of the page, and keeps that
                     // for the next frames.
                     let (width, height) = (to_u32(size.width()), to_u32(size.height()));
@@ -1057,6 +1057,24 @@ impl<'a> WaveRecordingSink<'a> {
         let bez = shape.for_scene(self.scene, false);
         self.scene
             .stroke(&style, affine, paint, brush_transform, &*bez, aa);
+    }
+
+    /// Paint `image` in a box of `size` whose corner is the origin of `transform`.
+    pub(crate) fn paint_image_at(
+        &mut self,
+        transform: Affine,
+        size: (f64, f64),
+        image: &CoreImageData,
+    ) {
+        let rect = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: size.0 as f32,
+            height: size.1 as f32,
+        };
+        self.transforms.push(transform);
+        self.paint_image_data(rect, image);
+        self.transforms.pop();
     }
 
     fn paint_image_data(&mut self, rect: PhysicalRect, image: &CoreImageData) {

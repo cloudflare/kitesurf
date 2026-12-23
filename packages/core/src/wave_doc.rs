@@ -82,7 +82,7 @@ pub enum CoreImageData {
 }
 
 impl CoreImageData {
-    fn natural_size(&self) -> NaturalSize {
+    pub(crate) fn natural_size(&self) -> NaturalSize {
         match self {
             Self::Raster { width, height, .. } => NaturalSize {
                 width: Some(*width as f32),

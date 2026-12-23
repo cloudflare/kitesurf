@@ -67,9 +67,6 @@ pub(crate) fn paint_document_to_image_scrolled(
     scroll: (u32, u32),
     omit_background: bool,
 ) -> Result<Vec<u8>, String> {
-    use anyrender::ImageRenderer as _;
-    use anyrender_vello_cpu::VelloCpuImageRenderer;
-    use kurbo::Affine;
     use wave_layout::geometry::PhysicalRect;
 
     use crate::paint::render::{has_evicted_inline, root_scroll};
@@ -112,8 +109,6 @@ pub(crate) fn paint_document_to_image_scrolled(
     document.paint_into_recording_scene(&mut recording, clip, effective_omit_bg);
     recording.set_viewport(render_w, render_h, scroll_x, scroll_y);
     recording.set_render_region(scroll_y, render_h);
-    let fonts = recording.drain_font_bytes();
-    let framed = recording.finish_framed();
 
     document
         .layout
@@ -125,14 +120,7 @@ pub(crate) fn paint_document_to_image_scrolled(
         );
     }
 
-    let scene = build_screenshot_scene(&framed, &fonts)?;
-    let buffer_size = (render_w as usize) * (render_h as usize) * 4;
-    let mut buffer = vec![0u8; buffer_size];
-    let mut renderer = VelloCpuImageRenderer::new(render_w, render_h);
-    renderer.render(
-        |painter| scene.replay(painter, Affine::IDENTITY),
-        &mut buffer,
-    );
+    let mut buffer = rasterize_recording(recording, render_w, render_h)?;
 
     match format {
         ImageFormat::Png => encode_png(&buffer, render_w, render_h),
@@ -140,6 +128,29 @@ pub(crate) fn paint_document_to_image_scrolled(
         ImageFormat::Webp => encode_webp(&buffer, render_w, render_h),
         ImageFormat::Rgba => encode_png(&buffer, render_w, render_h),
     }
+}
+
+/// The premultiplied RGBA pixels of a scene that holds its own images.
+#[cfg(feature = "blitz")]
+pub(crate) fn rasterize_recording(
+    mut recording: crate::paint::scene_record::RecordingScene,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    use anyrender::ImageRenderer as _;
+    use anyrender_vello_cpu::VelloCpuImageRenderer;
+    use kurbo::Affine;
+
+    let fonts = recording.drain_font_bytes();
+    let framed = recording.finish_framed();
+    let scene = build_screenshot_scene(&framed, &fonts)?;
+    let mut buffer = vec![0u8; (width as usize) * (height as usize) * 4];
+    let mut renderer = VelloCpuImageRenderer::new(width, height);
+    renderer.render(
+        |painter| scene.replay(painter, Affine::IDENTITY),
+        &mut buffer,
+    );
+    Ok(buffer)
 }
 
 #[cfg(feature = "blitz")]
