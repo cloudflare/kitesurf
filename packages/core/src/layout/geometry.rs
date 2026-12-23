@@ -351,6 +351,7 @@ pub(crate) fn content_rects(doc: &mut WaveDoc, node: NodeId) -> Vec<Rect> {
     lines.map(|rect| rect_from_viewport(rect, page)).collect()
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub(crate) fn bounding_rect_for_node(doc: &WaveDoc, node: NodeId) -> Rect {
     bounding_rect_for_node_with_scroll(doc, node, doc.layout.scroll())
 }
@@ -1184,8 +1185,7 @@ fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Opt
                 .map_or(Position::Static, |styles| *styles.get_box().get_position());
             let p_contained = doc.primary_styles(pid).is_some_and(|styles| {
                 let box_style = styles.get_box();
-                *styles.get_content_visibility()
-                    == style::values::computed::ContentVisibility::Auto
+                *styles.get_content_visibility() == style::values::computed::ContentVisibility::Auto
                     || box_style.contain.intersects(
                         style::values::specified::box_::Contain::LAYOUT
                             | style::values::specified::box_::Contain::PAINT

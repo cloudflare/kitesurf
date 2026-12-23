@@ -2371,15 +2371,18 @@ fn line_extents(
     end: usize,
     base: (f32, f32, f32),
     plan_height: f32,
+    has_line_height: bool,
 ) -> (f32, f32) {
     let (base_ascent, base_descent, base_line_height) = base;
     alignment.start_line(Some((base_ascent, base_descent)));
     for item in items.get(start..end).unwrap_or(&[]) {
         match item.kind {
             Kind::Text => {
-                if item.base == BaselineShift::default()
-                    && item.line_height <= base_line_height + FIT_SLACK
-                {
+                let fits = item.line_height <= base_line_height + FIT_SLACK
+                    && (has_line_height
+                        || (item.over <= base_ascent + FIT_SLACK
+                            && item.under <= base_descent + FIT_SLACK));
+                if item.base == BaselineShift::default() && fits {
                     continue;
                 }
                 alignment.add(item.base, item.over, item.under);
@@ -2426,6 +2429,7 @@ fn break_lines(
     base: (f32, f32, f32),
     mut floats: Option<FloatBand<'_>>,
     mut atoms: Option<AtomicOut<'_, '_>>,
+    has_line_height: bool,
 ) -> Lines {
     let mut lines = Lines {
         height: 0.0,
@@ -2576,7 +2580,15 @@ fn break_lines(
             }
         }
         if shown {
-            let (ascent, descent) = line_extents(alignment, items, start, index, base, plan_height);
+            let (ascent, descent) = line_extents(
+                alignment,
+                items,
+                start,
+                index,
+                base,
+                plan_height,
+                has_line_height,
+            );
             let height = (ascent + descent).max(plan_height);
             if count == 0 {
                 lines.first = (block, ascent);
@@ -2655,6 +2667,7 @@ pub(super) fn line_from_items(
         (extents.over, extents.under, extents.line_height),
         None,
         None,
+        style.line_height.is_some(),
     )
 }
 
@@ -2734,6 +2747,7 @@ pub(super) fn saved_lines(
         (extents.over, extents.under, extents.line_height),
         None,
         None,
+        style.line_height.is_some(),
     ))
 }
 
@@ -2873,6 +2887,7 @@ pub(super) fn find(
             (extents.over, extents.under, extents.line_height),
             None,
             None,
+            style.line_height.is_some(),
         ));
     }
     let mut flow = std::mem::take(&mut quick.flow);
@@ -2943,6 +2958,7 @@ pub(super) fn find(
         (extents.over, extents.under, extents.line_height),
         floats,
         atoms,
+        style.line_height.is_some(),
     );
     Some(lines)
 }

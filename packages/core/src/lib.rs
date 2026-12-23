@@ -939,6 +939,15 @@ impl DomParse {
         }
     }
 
+    /// Apply the HTTP `Default-Style` response header to the parsed document.
+    #[wasm_bindgen(js_name = "setDefaultStyle")]
+    pub fn set_default_style(&mut self, value: &str) {
+        let Some(stream) = self.stream.as_mut() else {
+            panic!("[DomParse] setDefaultStyle called after finish");
+        };
+        stream.set_default_style(value);
+    }
+
     /// Feed the next bytes of the source, which may end inside a character.
     pub fn feed(&mut self, bytes: &[u8]) {
         let Some(stream) = self.stream.as_mut() else {
@@ -1361,6 +1370,7 @@ impl DomHandle {
     fn flush_slot_assignments(&self) {
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
             doc.dom.flush_slot_assignments();
+            doc.dom.refresh_form_validity();
         }
     }
 

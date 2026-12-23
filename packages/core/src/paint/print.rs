@@ -577,16 +577,17 @@ impl DomHandle {
             PageOrientation::RotateRight => "rotate-right",
         };
 
+        let side = |points: Option<f64>| points.map_or(String::from("null"), |pt| pt.to_string());
         let json = format!(
             "{{\"hasSize\":{},\"hasMargin\":{},\"widthPt\":{},\"heightPt\":{},\"marginTopPt\":{},\"marginRightPt\":{},\"marginBottomPt\":{},\"marginLeftPt\":{},\"orientation\":\"{}\"}}",
             had_size,
             had_margin,
             width_pt.unwrap_or(0.0),
             height_pt.unwrap_or(0.0),
-            margin_top_pt.unwrap_or(0.0),
-            margin_right_pt.unwrap_or(0.0),
-            margin_bottom_pt.unwrap_or(0.0),
-            margin_left_pt.unwrap_or(0.0),
+            side(margin_top_pt),
+            side(margin_right_pt),
+            side(margin_bottom_pt),
+            side(margin_left_pt),
             orient_str,
         );
         (json, has_selectors)

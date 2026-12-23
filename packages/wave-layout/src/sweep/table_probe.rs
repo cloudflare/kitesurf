@@ -392,14 +392,9 @@ impl ItemSizes for ProbeItems<'_, '_, '_, '_> {
     }
 
     fn at(&mut self, item: usize, inline: f32, _block: Option<f32>) -> ItemSize {
-        let (id, padding, border, force_content) = if item < self.cells {
+        let (id, padding, border) = if item < self.cells {
             let laid = &self.laid[item];
-            (
-                laid.cell.box_id,
-                laid.padding,
-                laid.border,
-                laid.force_content,
-            )
+            (laid.cell.box_id, laid.padding, laid.border)
         } else {
             let id = self.ids[item];
             let style = self
@@ -411,12 +406,9 @@ impl ItemSizes for ProbeItems<'_, '_, '_, '_> {
                 id,
                 padding_edges(style, self.border_box_width),
                 edges(style.border),
-                true,
             )
         };
-        let mut child = self
-            .run
-            .leaf_space(id, inline, padding, border, force_content);
+        let mut child = self.run.leaf_space(id, inline, padding, border);
         child.abs_block_y = self.run.space.abs_block_y;
         let probed = self.run.ctx.probe(id, &child);
         ItemSize {

@@ -52,6 +52,7 @@ impl<'a> MarkerChars<'a> {
         for piece in content.content_pieces() {
             match piece {
                 ContentPiece::String(text) => chars.extend(text.chars()),
+                ContentPiece::Image(_) => {}
                 ContentPiece::Counter { style, .. } => {
                     self.counter_styles.add_symbols(style, scope, chars);
                 }

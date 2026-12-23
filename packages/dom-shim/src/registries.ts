@@ -9,7 +9,6 @@ import { HTML_NS } from "./constants.js";
 import type { MutationHint } from "./mutations/seq.js";
 import type { MutationObserverImpl } from "./mutations/observer.js";
 import type { NodeBase } from "./node-base.js";
-import type { Element } from "./element/element.js";
 import type {
   AttrCls,
   CSSStyleSheetCtor,
@@ -138,28 +137,31 @@ export function visibleInputValue(el: { _id: number; value: string | number }): 
   return String(el.value);
 }
 
-export let selectednessWrites = 0;
+export let selectSeq = 0;
+export function bumpSelectSeq(): void {
+  selectSeq = (selectSeq + 1) | 0;
+}
 export class SelectednessMap<K, V> extends Map<K, V> {
   override set(key: K, value: V): this {
-    selectednessWrites++;
+    bumpSelectSeq();
     return super.set(key, value);
   }
   override delete(key: K): boolean {
-    selectednessWrites++;
+    bumpSelectSeq();
     return super.delete(key);
   }
   override clear(): void {
-    selectednessWrites++;
+    bumpSelectSeq();
     super.clear();
   }
 }
 export class SelectednessWeakMap<K extends object, V> extends WeakMap<K, V> {
   override set(key: K, value: V): this {
-    selectednessWrites++;
+    bumpSelectSeq();
     return super.set(key, value);
   }
   override delete(key: K): boolean {
-    selectednessWrites++;
+    bumpSelectSeq();
     return super.delete(key);
   }
 }
@@ -214,8 +216,8 @@ export const hostIdToDoc = new Map<number, DetachedDocument>();
 // the id of their host.
 export const detachedDocuments = new WeakSet<object>();
 
-// Attrs hold their owner; wrapper keys preserve identity without rooting removed trees.
-export const attrInstances = new WeakMap<Element, Map<string, AttrCls>>();
+// Handed-out Attrs stay with their owner wrapper; weak keys let dropped trees go.
+export const attrInstances = new WeakMap<object, Map<string, AttrCls>>();
 
 export const elementOwnerIsHtml = new Map<number, boolean>();
 
@@ -246,26 +248,30 @@ export const stampedPiIds = new Set<number>();
 
 export const commentData = new Map<number, string>();
 
-export const nodeListCache = new WeakMap<object, NodeListCls<NodeBase>>();
-
-export const childrenCache = new WeakMap<object, HtmlCollectionCls>();
+// Weak refs keep identity while held; page mutations pin a list to its owner.
+export const nodeListCache = new WeakMap<object, WeakRef<NodeListCls<NodeBase>>>();
+export const childrenCache = new WeakMap<object, WeakRef<HtmlCollectionCls>>();
+export const pinnedNodeLists = new WeakMap<object, Set<NodeListCls<NodeBase>>>();
+export const pinnedChildren = new WeakMap<object, HtmlCollectionCls>();
 
 // An element has one map of its attributes for as long as a script can tell. Pages that compare
 // trees read it from every element once, so the shim does not hold it.
 export const attributesCache = new WeakMap<object, WeakRef<NamedNodeMapCls>>();
 export const optionsCache = new WeakMap<object, HTMLOptionsCollectionCls>();
 
-export const classListCache = new WeakMap<object, DOMTokenListCls>();
+// Weak refs keep identity while held; expandos pin a list via pinnedTokenLists in collections.ts.
+export const classListCache = new WeakMap<object, WeakRef<DOMTokenListCls>>();
 
-export const relListCache = new WeakMap<object, DOMTokenListCls>();
-export const htmlForCache = new WeakMap<object, DOMTokenListCls>();
-export const sandboxCache = new WeakMap<object, DOMTokenListCls>();
-export const sizesCache = new WeakMap<object, DOMTokenListCls>();
+export const relListCache = new WeakMap<object, WeakRef<DOMTokenListCls>>();
+export const htmlForCache = new WeakMap<object, WeakRef<DOMTokenListCls>>();
+export const sandboxCache = new WeakMap<object, WeakRef<DOMTokenListCls>>();
+export const sizesCache = new WeakMap<object, WeakRef<DOMTokenListCls>>();
 
 // What a NodeList lists now, by the list that the page holds. Reads by index through the list
 // itself would each go through its proxy.
 export interface NodeListSource {
   items(): NodeBase[];
+  itemAt?(index: number): NodeBase | undefined;
 }
 export const nodeListSources = new WeakMap<object, NodeListSource>();
 

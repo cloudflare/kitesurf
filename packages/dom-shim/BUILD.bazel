@@ -60,6 +60,7 @@ js_run_binary(
     mnemonic = "DomShimBuild",
     progress_message = "Bundling dom-shim",
     tool = ":build_tool",
+    visibility = ["//scripts/hotpath:__pkg__"],
 )
 
 js_library(

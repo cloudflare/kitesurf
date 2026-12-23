@@ -59,10 +59,6 @@
     "expected": "FAIL",
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
-  "elementhandle-press.spec.ts::should work with number input": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
   "elementhandle-query-selector.spec.ts::should work for adopted elements": {
     "expected": "SKIP",
     "reason": "times out"
@@ -129,10 +125,6 @@
   "elementhandle-select-text.spec.ts::should select textarea": {
     "expected": "PASS",
     "reason": null
-  },
-  "elementhandle-type.spec.ts::should work with number input": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "elementhandle-wait-for-element-state.spec.ts::should wait for stable position": {
     "expected": "PASS",
@@ -482,10 +474,6 @@
     "expected": "SKIP",
     "reason": "times out"
   },
-  "page-aria-snapshot-ai.spec.ts::emit generic roles for nodes w/o roles": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toContain(expected) // indexOf"
-  },
   "page-aria-snapshot-ai.spec.ts::should include active element information": {
     "expected": "SKIP",
     "reason": "times out"
@@ -577,10 +565,6 @@
   "page-click-react.spec.ts::should timeout when click opens alert": {
     "expected": "FAIL",
     "reason": "TypeError: Cannot read properties of undefined (reading 'message')"
-  },
-  "page-click-scroll.spec.ts::should not scroll nested container when scroll is \"none\"": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBeTruthy()"
   },
   "page-click-scroll.spec.ts::should scroll into view display:contents": {
     "expected": "FAIL",
@@ -694,10 +678,6 @@
     "expected": "SKIP",
     "reason": "times out"
   },
-  "page-click.spec.ts::should select the text by triple clicking": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
   "page-click.spec.ts::should set PointerEvent.pressure on pointerdown": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
@@ -705,10 +685,6 @@
   "page-click.spec.ts::should set PointerEvent.pressure on pointermove": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
-  },
-  "page-click.spec.ts::should wait for stable position": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-dialog.spec.ts::should accept the confirm prompt": {
     "expected": "FAIL",
@@ -1022,10 +998,6 @@
     "expected": "SKIP",
     "reason": "skipped upstream for chromium"
   },
-  "page-event-request.spec.ts::should fire for iframes": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
   "page-event-request.spec.ts::should fire requestfailed when intercepting race": {
     "expected": "SKIP",
     "reason": "times out"
@@ -1270,10 +1242,6 @@
     "expected": "SKIP",
     "reason": "skipped upstream for chromium"
   },
-  "page-keyboard.spec.ts::should handle selectAll": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
   "page-keyboard.spec.ts::should move around the selection in a contenteditable": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
@@ -1281,10 +1249,6 @@
   "page-keyboard.spec.ts::should move to the start of the document": {
     "expected": "SKIP",
     "reason": "skipped upstream for chromium"
-  },
-  "page-keyboard.spec.ts::should move with the arrow keys": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-keyboard.spec.ts::should support MacOS shortcuts": {
     "expected": "SKIP",
@@ -1323,10 +1287,6 @@
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
   "page-mouse.spec.ts::should pointerdown the div with a custom button": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
-  "page-mouse.spec.ts::should select the text with mouse": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
@@ -2125,10 +2085,6 @@
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
-  "selectors-css.spec.ts::should work with :nth-child(of) notation with nested functions": {
-    "expected": "FAIL",
-    "reason": "Error: page.$$eval: SyntaxError: Failed to execute 'querySelectorAll': 'span:nth-child(1 of .foo)' is not a valid selector. ParseError { kin"
-  },
   "selectors-css.spec.ts::should work with :scope": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
@@ -2236,21 +2192,9 @@
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
-  "selectors-role.spec.ts::should filter hidden, unless explicitly asked for": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
-  },
-  "selectors-role.spec.ts::should support disabled": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
-  },
   "selectors-role.spec.ts::should support option name with html whitespace": {
     "expected": "SKIP",
     "reason": "fails slowly (11s): Error: expect(locator).toHaveCount(expected) failed"
-  },
-  "selectors-role.spec.ts::should support selected": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
   "selectors-text.spec.ts::hasText and internal:text should match full node text in strict mode": {
     "expected": "FAIL",

@@ -33,7 +33,7 @@ class HTMLFieldSetElement extends HTMLElement implements Idl.HTMLFieldSetElement
     return resolveFormOwner(this);
   }
   get elements() {
-    return makeHtmlCollection(() => formListedDescendants(this));
+    return makeHtmlCollection(() => formListedDescendants(this), undefined, undefined, "form");
   }
 }
 interface HTMLLegendElement extends Pick<Idl.HTMLLegendElement, "align"> {}

@@ -767,7 +767,9 @@ fn flush_query_slots() -> Option<()> {
         let b = b.borrow();
         let doc = b.as_ref()?.doc.upgrade()?;
         drop(b);
-        doc.try_borrow_mut().ok()?.flush_slot_assignments();
+        let mut doc = doc.try_borrow_mut().ok()?;
+        doc.dom.flush_slot_assignments();
+        doc.dom.refresh_form_validity();
         Some(())
     })
 }

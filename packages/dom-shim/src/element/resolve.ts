@@ -230,4 +230,8 @@ function resolveElementClass(localName: string, namespaceURI: string | null): El
   return HTMLUnknownElement;
 }
 
-export { resolveElementClass };
+const KNOWN_HTML_ELEMENT_TAGS: readonly string[] = Array.from(
+  new Set([...Object.keys(TAG_TO_CLASS), ...KNOWN_PLAIN_TAGS]),
+).sort();
+
+export { resolveElementClass, KNOWN_HTML_ELEMENT_TAGS };

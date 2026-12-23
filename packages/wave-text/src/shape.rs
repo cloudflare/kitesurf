@@ -13,8 +13,7 @@ use harfrust::{
     ShapePlan, ShaperFont, Tag,
 };
 use icu_properties::props::{
-    DefaultIgnorableCodePoint, EastAsianWidth, EmojiPresentation, ExtendedPictographic,
-    GeneralCategory,
+    DefaultIgnorableCodePoint, EastAsianWidth, ExtendedPictographic, GeneralCategory,
 };
 use icu_properties::{CodePointMapData, CodePointSetData};
 use linebender_resource_handle::Blob;
@@ -51,24 +50,37 @@ const CONTEXT_KEY_TAG: u64 = 0xc0de_c0de_0000_0000;
 const SYNTHETIC_CAPS_SCALE: f32 = 0.7;
 const _: () = assert!(size_of::<ShapedGlyph>() <= 28);
 
-/// Whether a cluster asks for emoji presentation: VS16, or a default-emoji base without VS15.
+/// Whether a cluster asks for emoji presentation: VS16, or an emoji sequence that needs it.
 pub fn emoji_presentation_for_text(text: &str) -> bool {
     if text.is_ascii() {
         return false;
     }
-    let mut has_emoji = false;
+    let base = text.chars().next().unwrap_or('\0');
+    let mut has_vs15 = false;
+    let mut has_vs16 = false;
+    let mut has_zwj = false;
+    let mut has_modifier = false;
+    let mut has_keycap = false;
+    let mut regional = 0usize;
     for ch in text.chars() {
         match ch {
-            '\u{FE0E}' => return false,
-            '\u{FE0F}' => return true,
-            _ => {
-                if CodePointSetData::new::<EmojiPresentation>().contains(ch) {
-                    has_emoji = true;
-                }
-            }
+            '\u{FE0E}' => has_vs15 = true,
+            '\u{FE0F}' => has_vs16 = true,
+            '\u{200D}' => has_zwj = true,
+            '\u{20E3}' => has_keycap = true,
+            '\u{1F3FB}'..='\u{1F3FF}' => has_modifier = true,
+            '\u{1F1E6}'..='\u{1F1FF}' => regional = (regional + 1).min(2),
+            _ => {}
         }
     }
-    has_emoji
+    if has_vs15 {
+        return false;
+    }
+    has_vs16
+        || has_keycap
+        || has_modifier
+        || regional == 2
+        || (has_zwj && CodePointSetData::new::<ExtendedPictographic>().contains(base))
 }
 
 /// One positioned glyph in a shaped run.
@@ -3322,6 +3334,33 @@ mod tests {
             shaper.cache_key_for(&p),
             shaper.cache_key_for_features(&p, &turkish)
         );
+    }
+
+    #[test]
+    fn emoji_presentation_follows_vs16_and_emoji_sequences() {
+        use super::emoji_presentation_for_text;
+        for text in [
+            "🔍\u{FE0F}",
+            "1\u{FE0F}\u{20E3}",
+            "1\u{20E3}",
+            "\u{1F1FA}\u{1F1F8}",
+            "👨\u{200D}👩\u{200D}👧",
+            "👍\u{1F3FD}",
+        ] {
+            assert!(emoji_presentation_for_text(text), "{text:?}");
+        }
+        for text in [
+            "🔍",
+            "©",
+            "☺",
+            "❤",
+            "👍",
+            "🔍\u{FE0E}",
+            "👍\u{1F3FD}\u{FE0E}",
+            "क\u{200D}ष",
+        ] {
+            assert!(!emoji_presentation_for_text(text), "{text:?}");
+        }
     }
 
     #[test]

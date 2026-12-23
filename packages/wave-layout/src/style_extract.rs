@@ -284,25 +284,37 @@ fn clamp_used_length(value: f32) -> f32 {
     }
 }
 
+/// A length as layout adds it up: whole 1/64 px, cut towards zero.
+pub(crate) fn layout_length(value: f32) -> f32 {
+    (clamp_used_length(value) * 64.0).trunc() / 64.0
+}
+
+/// `pct` is a fraction such as `0.29`, which can put a whole result just below its value and get
+/// it cut. The percentage as written, with five decimals, does not.
+pub(crate) fn percent_of(basis: f32, pct: f32) -> f32 {
+    let percent = (f64::from(pct) * 1e7).round_ties_even() / 1e5;
+    basis * percent as f32 / 100.0
+}
+
 impl LengthPct {
     /// Resolve against a percentage basis in pixels.
     pub fn resolve(self, basis: f32) -> f32 {
-        clamp_used_length(match self {
+        layout_length(match self {
             Self::Px(px) => px,
-            Self::Percent(pct) => basis * pct,
-            Self::Calc { px, pct } => px + basis * pct,
-            Self::MinConstPct { px, pct } => px.min(basis * pct),
-            Self::MaxConstPct { px, pct } => px.max(basis * pct),
+            Self::Percent(pct) => percent_of(basis, pct),
+            Self::Calc { px, pct } => px + percent_of(basis, pct),
+            Self::MinConstPct { px, pct } => px.min(percent_of(basis, pct)),
+            Self::MaxConstPct { px, pct } => px.max(percent_of(basis, pct)),
             Self::CalcExpr(index) => resolve_calc_expr(index, basis),
         })
     }
 
     /// Resolve against an optional basis, treating percentages as zero when absent.
     pub fn resolve_or_zero(self, basis: Option<f32>) -> f32 {
-        clamp_used_length(match self {
+        layout_length(match self {
             Self::Px(px) => px,
-            Self::Percent(pct) => basis.map_or(0.0, |value| value * pct),
-            Self::Calc { px, pct } => basis.map_or(0.0, |value| px + value * pct),
+            Self::Percent(pct) => basis.map_or(0.0, |value| percent_of(value, pct)),
+            Self::Calc { px, pct } => basis.map_or(0.0, |value| px + percent_of(value, pct)),
             Self::MinConstPct { .. } | Self::MaxConstPct { .. } | Self::CalcExpr(_) => {
                 basis.map_or(0.0, |value| self.resolve(value))
             }
@@ -390,13 +402,13 @@ impl LengthPctAuto {
             | Self::FitContent
             | Self::CalcSize { .. } => None,
             Self::Px(px) => Some(px),
-            Self::Percent(pct) => basis.map(|value| value * pct),
-            Self::Calc { px, pct } => basis.map(|value| value * pct + px),
-            Self::MinConstPct { px, pct } => basis.map(|value| px.min(value * pct)),
-            Self::MaxConstPct { px, pct } => basis.map(|value| px.max(value * pct)),
+            Self::Percent(pct) => basis.map(|value| percent_of(value, pct)),
+            Self::Calc { px, pct } => basis.map(|value| px + percent_of(value, pct)),
+            Self::MinConstPct { px, pct } => basis.map(|value| px.min(percent_of(value, pct))),
+            Self::MaxConstPct { px, pct } => basis.map(|value| px.max(percent_of(value, pct))),
             Self::CalcExpr(index) => basis.map(|value| resolve_calc_expr(index, value)),
         }
-        .map(clamp_used_length)
+        .map(layout_length)
     }
 
     /// Resolve a `calc-size()` sum against an already resolved basis value.
@@ -406,9 +418,89 @@ impl LengthPctAuto {
         };
         let data = calc_size_data(index)?;
         let pct_term = data.pct * pct_basis.unwrap_or(0.0);
-        Some(clamp_used_length(
+        Some(layout_length(
             data.size_coeff * basis_value + data.px + pct_term,
         ))
+    }
+
+    /// Whether this is `calc-size(auto, ...)`, which sizes as `auto` before its sum.
+    pub fn is_auto_basis_calc(self) -> bool {
+        let Self::CalcSize { index } = self else {
+            return false;
+        };
+        calc_size_data(index).is_some_and(|data| data.basis == CalcSizeBasis::Auto)
+    }
+
+    /// Whether this is `stretch` or a `calc-size()` with `stretch` as its basis.
+    pub fn has_stretch_basis(self) -> bool {
+        match self {
+            Self::Stretch => true,
+            Self::CalcSize { index } => {
+                calc_size_data(index).is_some_and(|data| data.basis == CalcSizeBasis::Stretch)
+            }
+            _ => false,
+        }
+    }
+
+    /// The content size of a value with a `stretch` basis, with a `calc-size()` sum applied.
+    pub fn stretch_size(self, room: f32, pct_basis: Option<f32>) -> Option<f32> {
+        if !self.has_stretch_basis() {
+            return None;
+        }
+        if self == Self::Stretch {
+            return Some(room);
+        }
+        self.calc_size_basis(0.0, 0.0, room, pct_basis)
+    }
+
+    /// Whether the value takes the `auto` size in its context.
+    pub fn is_auto_sizing(self) -> bool {
+        self.is_auto() || self.is_auto_basis_calc()
+    }
+
+    /// Whether the value names an intrinsic size or a `calc-size()` with one as its basis.
+    pub fn is_intrinsic_size(self) -> bool {
+        matches!(self, Self::MinContent | Self::MaxContent | Self::FitContent)
+            || (matches!(self, Self::CalcSize { .. }) && !self.is_auto_basis_calc())
+    }
+
+    /// The content size after a `calc-size(auto, ...)` sum is applied to the `auto` content size.
+    pub fn calc_size_auto(
+        self,
+        content: f32,
+        extra: f32,
+        sizing: BoxSizing,
+        pct_basis: Option<f32>,
+    ) -> f32 {
+        if !self.is_auto_basis_calc() || !content.is_finite() {
+            return content;
+        }
+        let basis = match sizing {
+            BoxSizing::BorderBox => content + extra,
+            BoxSizing::ContentBox => content,
+        };
+        let Some(resolved) = self.resolve_calc_size(basis, pct_basis) else {
+            return content;
+        };
+        match sizing {
+            BoxSizing::BorderBox => (resolved - extra).max(0.0),
+            BoxSizing::ContentBox => resolved.max(0.0),
+        }
+    }
+
+    /// The `auto` limit result with a `calc-size(auto, ...)` sum applied to it.
+    pub fn calc_size_auto_limit(
+        self,
+        auto_value: f32,
+        extra: f32,
+        sizing: BoxSizing,
+        pct_basis: Option<f32>,
+    ) -> f32 {
+        if self.is_auto_basis_calc() {
+            self.calc_size_auto(auto_value, extra, sizing, pct_basis)
+        } else {
+            auto_value
+        }
     }
 
     /// Resolve a `calc-size()` value from intrinsic sizes and the available inline space.
@@ -435,10 +527,11 @@ impl LengthPctAuto {
 
     /// Whether the content alone decides a block size with this value.
     pub fn fits_content(self) -> bool {
-        matches!(
-            self,
-            Self::Auto | Self::MinContent | Self::MaxContent | Self::FitContent
-        )
+        self.is_auto_basis_calc()
+            || matches!(
+                self,
+                Self::Auto | Self::MinContent | Self::MaxContent | Self::FitContent
+            )
     }
 
     /// Whether this value is the CSS `auto` keyword.
@@ -605,10 +698,14 @@ impl From<Vec<FontFamilyEntry>> for FontFamilies {
     }
 }
 
+/// The most image pieces one `content` value can keep.
+pub const MAX_CONTENT_IMAGES: usize = 64;
+
 /// One evaluated piece of a CSS `content` property.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentPiece {
     String(String),
+    Image(String),
     Counter {
         name: String,
         style: CounterStyle,
@@ -1615,6 +1712,11 @@ impl BoxStyle {
 
     /// Whether the rect of an inline box takes in the border boxes of its children, as long as it
     /// paints nothing. Edges, a position or a stacking context of its own rule that out.
+    /// Whether a side has a margin other than zero.
+    pub(crate) fn has_margin(&self) -> bool {
+        self.margin.iter().any(|value| margin_nonzero(*value))
+    }
+
     pub(crate) fn joins_children(&self) -> bool {
         !self.has_inline_edges()
             && self.position == PositionKind::Static
@@ -2223,6 +2325,10 @@ impl StyleHasher {
                 self.str(name);
                 self.str(separator);
                 self.counter_style(style);
+            }
+            ContentPiece::Image(url) => {
+                self.u8(8);
+                self.str(url);
             }
             ContentPiece::OpenQuote => self.u8(4),
             ContentPiece::CloseQuote => self.u8(5),
@@ -2983,8 +3089,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         table_layout: table_layout(*cv.get_table_layout()),
         border_collapse: border_collapse(inherited_table.border_collapse),
         border_spacing: (
-            inherited_table.border_spacing.0.width.px(),
-            inherited_table.border_spacing.0.height.px(),
+            layout_length(inherited_table.border_spacing.0.width.px()),
+            layout_length(inherited_table.border_spacing.0.height.px()),
         ),
         caption_side: caption_side(inherited_table.caption_side),
         font_size: used_font_size(adjusted_font_size),
@@ -3263,9 +3369,23 @@ fn content_pieces(value: &Content) -> Box<[ContentPiece]> {
     };
     let end = items.alt_start.min(items.items.len());
     let mut pieces = Vec::new();
+    let mut images = 0usize;
     for item in &items.items[..end] {
         let piece = match item {
             ContentItem::String(value) => ContentPiece::String(value.to_string()),
+            ContentItem::Image(image) => {
+                let style::values::generics::image::GenericImage::Url(url) = image else {
+                    continue;
+                };
+                let Some(url) = url.url() else {
+                    continue;
+                };
+                if images >= MAX_CONTENT_IMAGES {
+                    continue;
+                }
+                images += 1;
+                ContentPiece::Image(url.as_str().to_string())
+            }
             ContentItem::Counter(name, style) => ContentPiece::Counter {
                 name: name.0.to_string(),
                 style: style.clone(),
@@ -3680,9 +3800,15 @@ fn margin_nonzero(value: LengthPctAuto) -> bool {
 
 fn length_pct(lp: &LengthPercentage) -> LengthPct {
     match lp.unpack() {
-        Unpacked::Length(length) => LengthPct::Px(length.px()),
+        Unpacked::Length(length) => LengthPct::Px(layout_length(length.px())),
         Unpacked::Percentage(percentage) => LengthPct::Percent(percentage.0),
-        Unpacked::Calc(calc) => calc_length_pct(calc),
+        Unpacked::Calc(calc) => match calc_length_pct(calc) {
+            LengthPct::Calc { px, pct } if pct == 0.0 => LengthPct::Calc {
+                px: layout_length(px),
+                pct,
+            },
+            value => value,
+        },
     }
 }
 
@@ -3855,7 +3981,16 @@ fn calc_parts(calc: &CalcLengthPercentage) -> (f32, f32) {
     let start = sample(0.0);
     let unit = sample(1.0);
     if start != 0.0 && unit != 0.0 {
-        return (start, unit - start);
+        let near = unit - start;
+        // A large length hides digits of the percentage at 1px, but not at a wide basis. A sum
+        // that must not be negative and gets smaller is a line only until it reaches zero.
+        let mut basis = 4096.0;
+        while basis > 1.0 && sample(basis) == 0.0 {
+            basis *= 0.5;
+        }
+        let wide = (sample(basis) - start) / basis;
+        let is_line = (wide - near).abs() <= 1.0e-5 * start.abs().max(1.0);
+        return (start, if is_line { wide } else { near });
     }
     if start > 0.0 {
         let mut basis = 0.5;
@@ -3954,6 +4089,20 @@ fn calc_size_value(
         px: value.sum.px,
         pct: value.sum.pct,
     };
+    // `calc-size(<keyword>, size)` is that keyword.
+    if (data.size_coeff, data.px, data.pct) == (1.0, 0.0, 0.0) {
+        let keyword = match basis {
+            CalcSizeBasis::Auto => Some(LengthPctAuto::Auto),
+            CalcSizeBasis::MinContent => Some(LengthPctAuto::MinContent),
+            CalcSizeBasis::MaxContent => Some(LengthPctAuto::MaxContent),
+            CalcSizeBasis::FitContent => Some(LengthPctAuto::FitContent),
+            CalcSizeBasis::Stretch => Some(LengthPctAuto::Stretch),
+            CalcSizeBasis::LengthPct(_) => None,
+        };
+        if let Some(keyword) = keyword {
+            return keyword;
+        }
+    }
     intern_calc_size(data).map_or(LengthPctAuto::Auto, |index| LengthPctAuto::CalcSize {
         index,
     })
@@ -4295,8 +4444,8 @@ fn containment_applies_to_display(display: DisplayMode) -> bool {
 
 fn contain_intrinsic_length(value: &ContainIntrinsicSize) -> (Option<f32>, bool) {
     match value {
-        ContainIntrinsicSize::Length(length) => (Some(length.px()), false),
-        ContainIntrinsicSize::AutoLength(length) => (Some(length.px()), true),
+        ContainIntrinsicSize::Length(length) => (Some(layout_length(length.px())), false),
+        ContainIntrinsicSize::AutoLength(length) => (Some(layout_length(length.px())), true),
         ContainIntrinsicSize::None => (None, false),
         ContainIntrinsicSize::AutoNone => (None, true),
     }
@@ -4393,7 +4542,7 @@ pub fn used_font_size(computed: f32) -> f32 {
     (computed * 100.0 + SLACK).floor() / 100.0
 }
 
-map_fn!(line_height(value: LineHeight, font_size: f32) -> Option<f32>; LineHeight::Normal => None, LineHeight::Number(number) => Some((font_size * 64.0).round() / 64.0 * number.0), LineHeight::Length(length) => Some(length.px()));
+map_fn!(line_height(value: LineHeight, font_size: f32) -> Option<f32>; LineHeight::Normal => None, LineHeight::Number(number) => Some(layout_length((font_size * 64.0).round() / 64.0 * number.0)), LineHeight::Length(length) => Some((length.px() * 64.0).round() / 64.0));
 map_fn!(text_align(value: StyloTextAlign) -> TextAlign; StyloTextAlign::Start => TextAlign::Start, StyloTextAlign::End => TextAlign::End, StyloTextAlign::Left | StyloTextAlign::MozLeft => TextAlign::Left, StyloTextAlign::Right | StyloTextAlign::MozRight => TextAlign::Right, StyloTextAlign::Center | StyloTextAlign::MozCenter => TextAlign::Center, StyloTextAlign::Justify => TextAlign::Justify);
 map_fn!(text_wrap_style(value: StyloTextWrapStyle) -> TextWrapStyle; StyloTextWrapStyle::Balance => TextWrapStyle::Balance, StyloTextWrapStyle::Pretty => TextWrapStyle::Pretty, _ => TextWrapStyle::Auto);
 map_fn!(word_break(value: StyloWordBreak) -> WordBreak; StyloWordBreak::BreakAll => WordBreak::BreakAll, StyloWordBreak::KeepAll => WordBreak::KeepAll, _ => WordBreak::Normal);

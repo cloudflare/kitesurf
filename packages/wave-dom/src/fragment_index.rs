@@ -69,6 +69,28 @@ impl FragmentIndex {
         count
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.used + self.shared.values().map(Vec::len).sum::<usize>()
+    }
+
+    pub(crate) fn any_node(&self, mut pred: impl FnMut(NodeId) -> bool) -> bool {
+        for entry in &self.slots {
+            if let Some((_, node)) = *entry {
+                if pred(node) {
+                    return true;
+                }
+            }
+        }
+        for nodes in self.shared.values() {
+            for &node in nodes {
+                if pred(node) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Add `node` as a carrier of `name`, whose attribute must already hold it. The caller removes
     /// the name the node had before, so a node is never added twice.
     pub(crate) fn insert<'a>(

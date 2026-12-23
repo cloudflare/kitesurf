@@ -5025,9 +5025,10 @@ export function installGlobals(
         async #runLoad(): Promise<FontFace> {
           this.status = "loading";
           try {
+            const source = this.#source;
+            this.#source = null;
             const bytes =
-              fontFaceBytes(this.#source) ??
-              (await this.#fetchBytes(fontFaceSourceUrls(this.#source)));
+              fontFaceBytes(source) ?? (await this.#fetchBytes(fontFaceSourceUrls(source)));
             const numericWeight = Number.parseInt(this.weight, 10);
             const registered = (
               state.dom as {

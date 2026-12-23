@@ -124,10 +124,10 @@ impl Builder<'_> {
         &mut self,
         kind: BoxKind,
         style: StyleId,
-        content: &str,
+        content_empty: bool,
     ) -> LetterScope {
         let display = self.tree.style_by_id(style).display;
-        if content.trim().is_empty() && !is_inline_level_box(kind, display) {
+        if content_empty && !is_inline_level_box(kind, display) {
             return LetterScope::Unchanged;
         }
         self.enter_letter_scope(None, kind, style)

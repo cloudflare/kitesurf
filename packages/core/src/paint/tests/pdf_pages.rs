@@ -215,3 +215,13 @@ fn page_pseudo_classes_select_pages() {
     assert_eq!(top_margins("<html>", important), [50.0, 50.0, 50.0]);
     assert_eq!(top_margins("<html>", "@page{margin:50px}"), [50.0]);
 }
+
+#[test]
+fn page_rules_leave_the_other_margins_unset() {
+    let html = "<style>@page{margin-top:30px;margin-left:0}</style>x";
+    let json = DomHandle::new(html, "https://test.example/").page_box_json();
+    let page: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(page["marginTopPt"], 22.5);
+    assert_eq!(page["marginLeftPt"].as_f64(), Some(0.0));
+    assert!(page["marginRightPt"].is_null() && page["marginBottomPt"].is_null());
+}

@@ -717,6 +717,7 @@ impl<'a> Walker<'a> {
         } = self;
         match piece {
             ContentPiece::String(value) => out.push_str(value),
+            ContentPiece::Image(_) => {}
             ContentPiece::Counter { name, style } => {
                 *reads_counter = true;
                 let value = counters.value(name);

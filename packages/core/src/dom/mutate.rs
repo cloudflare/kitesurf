@@ -127,7 +127,7 @@ fn refresh_image_attr(doc: &mut WaveDoc, node: NodeId, name: &str) {
             .map_or((false, false), |el| {
                 let local = &*el.local_name;
                 (
-                    local == "img" && matches!(name, "src" | "srcset" | "sizes"),
+                    local == "img" && matches!(name, "src" | "srcset" | "sizes" | "loading"),
                     local == "source" && matches!(name, "srcset" | "sizes" | "media" | "type"),
                 )
             });
@@ -362,6 +362,72 @@ fn attr_name_for_key(doc: &Document, node_id: NodeId, key: &str) -> QualName {
     attr_qname(key)
 }
 
+// Bit flags packed into `cloneSubtree`'s return value so JS skips post-clone walks.
+const CLONE_HAS_CHILDREN: u32 = 1 << 0;
+const CLONE_HAS_COMMENT: u32 = 1 << 1;
+const CLONE_HAS_SCRIPT: u32 = 1 << 2;
+const CLONE_HAS_CONTROL: u32 = 1 << 3;
+const CLONE_HAS_TEMPLATE: u32 = 1 << 4;
+
+fn clone_node_flags(doc: &Document, id: NodeId) -> u32 {
+    let Some(links) = doc.links(id) else {
+        return 0;
+    };
+    match links.kind {
+        NodeKind::Comment => CLONE_HAS_COMMENT,
+        NodeKind::Element => {
+            let Some(el) = doc.element(id) else {
+                return 0;
+            };
+            if el.ns.is_html() && &*el.local_name == "template" {
+                return CLONE_HAS_TEMPLATE;
+            }
+            let local = &*el.local_name;
+            if local.eq_ignore_ascii_case("script") {
+                CLONE_HAS_SCRIPT
+            } else if local.eq_ignore_ascii_case("input") || local.eq_ignore_ascii_case("textarea")
+            {
+                CLONE_HAS_CONTROL
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn clone_subtree_flags(doc: &Document, root: NodeId) -> u32 {
+    let mut flags = clone_node_flags(doc, root);
+    let Some(first) = doc
+        .links(children_parent(doc, root))
+        .and_then(|links| links.first_child())
+    else {
+        return flags;
+    };
+    flags |= CLONE_HAS_CHILDREN;
+    let all = CLONE_HAS_CHILDREN
+        | CLONE_HAS_COMMENT
+        | CLONE_HAS_SCRIPT
+        | CLONE_HAS_CONTROL
+        | CLONE_HAS_TEMPLATE;
+    let mut stack = Vec::new();
+    let mut current = Some(first);
+    while let Some(id) = current {
+        if let Some(next) = doc.links(id).and_then(|links| links.next_sibling) {
+            stack.push(next);
+        }
+        flags |= clone_node_flags(doc, id);
+        if flags == all {
+            break;
+        }
+        let child = doc
+            .links(children_parent(doc, id))
+            .and_then(|links| links.first_child());
+        current = child.or_else(|| stack.pop());
+    }
+    flags
+}
+
 fn can_have_children(doc: &Document, node: NodeId) -> bool {
     doc.links(node).is_some_and(|links| {
         matches!(
@@ -369,6 +435,32 @@ fn can_have_children(doc: &Document, node: NodeId) -> bool {
             NodeKind::Document | NodeKind::Element | NodeKind::ShadowRoot
         )
     })
+}
+
+const INSERT_FALLBACK: f64 = -1.0;
+const INSERT_FLAG_WAS_MOVED: u32 = 4;
+const INSERT_FLAG_IN_DETACHED_PARENT: u32 = 8;
+const REMOVE_FALLBACK: i32 = -1;
+
+fn is_inclusive_ancestor_node(doc: &Document, ancestor: NodeId, mut cur: NodeId) -> bool {
+    if doc.links(ancestor).is_none() {
+        return false;
+    }
+    while cur != ancestor {
+        let Some(links) = doc.links(cur) else {
+            return false;
+        };
+        let next = links.parent.or_else(|| {
+            (links.kind == NodeKind::ShadowRoot)
+                .then(|| doc.shadow_root_data(cur).map(|data| data.host))
+                .flatten()
+        });
+        let Some(parent) = next else {
+            return false;
+        };
+        cur = parent;
+    }
+    true
 }
 
 #[wasm_bindgen]
@@ -682,6 +774,30 @@ impl DomHandle {
         self.external_node_id(id)
     }
 
+    /// Deep-clones `node_id` and packs `(clone_id << 8) | flags` into an exact f64, or 0 on error.
+    #[wasm_bindgen(js_name = "cloneSubtree")]
+    pub fn clone_subtree(&self, node_id: u32) -> f64 {
+        let Some(source_id) = self.resolve_node_id(node_id) else {
+            return 0.0;
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return 0.0,
+        };
+        if doc
+            .links(source_id)
+            .is_none_or(|links| links.kind == NodeKind::ShadowRoot)
+        {
+            drop(doc);
+            return 0.0;
+        }
+        let id = doc.deep_clone_node(source_id);
+        let flags = clone_subtree_flags(&doc, id);
+        drop(doc);
+        let ext = self.external_node_id(id);
+        ((u64::from(ext) << 8) | u64::from(flags)) as f64
+    }
+
     #[wasm_bindgen(js_name = "appendChildNode")]
     pub fn append_child_node(&self, parent_id: u32, child_id: u32) -> bool {
         let (Some(parent_id), Some(child_id)) = (
@@ -695,10 +811,11 @@ impl DomHandle {
             Err(_) => return false,
         };
         if !can_have_children(&doc, parent_id) || doc.links(child_id).is_none() {
+            drop(doc);
             return false;
         }
-        doc.append_child(parent_id, child_id);
-        self.layout_dirty.set(true);
+        self.link_child_inner(&mut doc, parent_id, child_id, None);
+        drop(doc);
         true
     }
 
@@ -721,15 +838,194 @@ impl DomHandle {
             || doc.links(new_child_id).is_none()
             || (ref_child_id != 0 && ref_node_id.is_none_or(|id| doc.links(id).is_none()))
         {
+            drop(doc);
             return false;
         }
-        if ref_child_id == 0 {
-            doc.append_child(parent_id, new_child_id);
-        } else {
-            doc.insert_before(ref_node_id.unwrap(), new_child_id);
-        }
-        self.layout_dirty.set(true);
+        let effective_ref = if ref_child_id == 0 { None } else { ref_node_id };
+        self.link_child_inner(&mut doc, parent_id, new_child_id, effective_ref);
+        drop(doc);
         true
+    }
+
+    /// Validates ancestry and reference parent, inserts or moves `child_id` under `parent_id`,
+    /// and packs `(old_parent + 1) << 4 | flags` into an exact f64, or -1 without mutating.
+    #[wasm_bindgen(js_name = "insertChildNode")]
+    pub fn insert_child_node(
+        &self,
+        parent_id: u32,
+        child_id: u32,
+        ref_child_id: i32,
+        want_content: bool,
+        check_detached: bool,
+    ) -> f64 {
+        let (Some(parent), Some(child)) = (
+            self.resolve_node_id(parent_id),
+            self.resolve_node_id(child_id),
+        ) else {
+            return INSERT_FALLBACK;
+        };
+        let ref_resolved = if ref_child_id < 0 {
+            None
+        } else {
+            let Ok(ref_ext) = u32::try_from(ref_child_id) else {
+                return INSERT_FALLBACK;
+            };
+            Some(self.resolve_node_id(ref_ext))
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return INSERT_FALLBACK,
+        };
+        if !can_have_children(&doc, parent) {
+            drop(doc);
+            return INSERT_FALLBACK;
+        }
+        let Some(child_links) = doc.links(child).copied() else {
+            drop(doc);
+            return INSERT_FALLBACK;
+        };
+        let is_leaf =
+            child_links.first_child().is_none() && doc.attached_shadow_root_id(child).is_none();
+        if parent == child || (!is_leaf && is_inclusive_ancestor_node(&doc, child, parent)) {
+            drop(doc);
+            return INSERT_FALLBACK;
+        }
+        let effective_ref = match ref_resolved {
+            None => None,
+            Some(None) => {
+                drop(doc);
+                return INSERT_FALLBACK;
+            }
+            Some(Some(ref_node)) => {
+                if doc.links(ref_node).and_then(|links| links.parent) != Some(parent) {
+                    drop(doc);
+                    return INSERT_FALLBACK;
+                }
+                if ref_node == child {
+                    child_links.next_sibling
+                } else {
+                    Some(ref_node)
+                }
+            }
+        };
+        let old_parent = child_links.parent;
+        let was_moved = old_parent.is_some();
+        let in_detached_parent =
+            check_detached && old_parent.is_some_and(|old| !doc.is_in_document(old));
+        self.link_child_inner(&mut doc, parent, child, effective_ref);
+        let content = if want_content {
+            crate::dom::tree::subtree_content_of(&doc, child, !was_moved)
+        } else {
+            0
+        };
+        drop(doc);
+        let mut flags = content;
+        if was_moved {
+            flags |= INSERT_FLAG_WAS_MOVED;
+        }
+        if in_detached_parent {
+            flags |= INSERT_FLAG_IN_DETACHED_PARENT;
+        }
+        let old_parent_field: u64 = match old_parent {
+            None => 0,
+            Some(old) if old == parent => u64::from(parent_id) + 1,
+            Some(old) => u64::from(self.external_node_id(old)) + 1,
+        };
+        ((old_parent_field << 4) | u64::from(flags)) as f64
+    }
+
+    /// Validates `child_id` is a child of `parent_id` with no pre-removal resource hooks,
+    /// detaches it, and returns `HAS_NAMES | IN_DETACHED_PARENT`, or -1 without mutating.
+    #[wasm_bindgen(js_name = "removeChildNode")]
+    pub fn remove_child_node(
+        &self,
+        parent_id: u32,
+        child_id: u32,
+        want_content: bool,
+        check_detached: bool,
+    ) -> i32 {
+        let (Some(parent), Some(child)) = (
+            self.resolve_node_id(parent_id),
+            self.resolve_node_id(child_id),
+        ) else {
+            return REMOVE_FALLBACK;
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return REMOVE_FALLBACK,
+        };
+        if doc.links(parent).is_none()
+            || doc.links(child).and_then(|links| links.parent) != Some(parent)
+        {
+            drop(doc);
+            return REMOVE_FALLBACK;
+        }
+        let content = if want_content {
+            crate::dom::tree::subtree_content_of(&doc, child, false)
+        } else {
+            0
+        };
+        if (content & crate::dom::tree::HAS_RESOURCES) != 0 {
+            drop(doc);
+            return REMOVE_FALLBACK;
+        }
+        let in_detached_parent = check_detached && !doc.is_in_document(parent);
+        self.detach_node_inner(&mut doc, child);
+        drop(doc);
+        let mut flags = content;
+        if in_detached_parent {
+            flags |= INSERT_FLAG_IN_DETACHED_PARENT;
+        }
+        i32::try_from(flags).unwrap_or(0)
+    }
+
+    /// Detaches every child of `parent_id` in one pass, returning `[flags, ...child_ids]`
+    /// or an empty vec without mutating when the caller must take the general path.
+    #[wasm_bindgen(js_name = "clearChildren")]
+    pub fn clear_children(
+        &self,
+        parent_id: u32,
+        want_names: bool,
+        forbid_iframes: bool,
+        check_detached: bool,
+    ) -> Vec<u32> {
+        let Some(parent) = self.resolve_node_id(parent_id) else {
+            return Vec::new();
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return Vec::new(),
+        };
+        if !can_have_children(&doc, parent) {
+            drop(doc);
+            return Vec::new();
+        }
+        if forbid_iframes && doc.has_iframe_elements() {
+            drop(doc);
+            return Vec::new();
+        }
+        let has_names = want_names && doc.has_id_descendant(parent);
+        let in_detached_parent = check_detached && !doc.is_in_document(parent);
+        let detached = doc.detach_all_children(parent);
+        drop(doc);
+        if !detached.is_empty() {
+            self.layout_dirty.set(true);
+        }
+        let mut flags: u32 = 0;
+        if has_names {
+            flags |= 1;
+        }
+        if in_detached_parent {
+            flags |= INSERT_FLAG_IN_DETACHED_PARENT;
+        }
+        let mut out = Vec::with_capacity(detached.len() + 1);
+        out.push(flags);
+        let mut handles = self.node_handles.borrow_mut();
+        for id in detached {
+            out.push(handles.external_for(id));
+        }
+        drop(handles);
+        out
     }
 
     /// Records that `contents_id` holds the content of the template `template_id`, which the
@@ -780,16 +1076,11 @@ impl DomHandle {
             Err(_) => return false,
         };
         if doc.links(node_id).is_none() {
+            drop(doc);
             return false;
         }
-        let is_style = doc
-            .element(node_id)
-            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "style");
-        doc.detach_node(node_id);
-        if is_style {
-            doc.dom.release_scratch();
-        }
-        self.layout_dirty.set(true);
+        self.detach_node_inner(&mut doc, node_id);
+        drop(doc);
         true
     }
 
@@ -920,6 +1211,35 @@ impl DomHandle {
 }
 
 impl DomHandle {
+    fn link_child_inner(
+        &self,
+        doc: &mut WaveDoc,
+        parent: NodeId,
+        child: NodeId,
+        effective_ref: Option<NodeId>,
+    ) {
+        match effective_ref {
+            None => {
+                doc.append_child(parent, child);
+            }
+            Some(ref_node) => {
+                doc.insert_before(ref_node, child);
+            }
+        }
+        self.layout_dirty.set(true);
+    }
+
+    fn detach_node_inner(&self, doc: &mut WaveDoc, node: NodeId) {
+        let is_style = doc
+            .element(node)
+            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "style");
+        doc.detach_node(node);
+        if is_style {
+            doc.dom.release_scratch();
+        }
+        self.layout_dirty.set(true);
+    }
+
     // Dropping an element's children for its text reports none of the nodes, so a template among
     // them leaves its entry behind; drop the entries whose template or content no longer exists.
     fn forget_dropped_templates(&self, doc: &Document) {

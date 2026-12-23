@@ -3977,9 +3977,13 @@ function parseScriptedUtf8(
   baseUrl: string,
   viewportWidth: number | undefined,
   viewportHeight: number | undefined,
+  defaultStyle: string | undefined,
 ): DomHandle {
   const parse = new DomParse(baseUrl, true, viewportWidth, viewportHeight);
   try {
+    if (defaultStyle) {
+      parse.setDefaultStyle(defaultStyle);
+    }
     for (let offset = 0; offset < bytes.byteLength; offset += PARSE_FEED_BYTES) {
       parse.feed(bytes.subarray(offset, offset + PARSE_FEED_BYTES));
     }
@@ -4255,7 +4259,19 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       navigateOptions.viewportHeight > 0
         ? Math.floor(navigateOptions.viewportHeight)
         : undefined;
-    const navigateDom = parseScriptedUtf8(source.utf8, safeUrl, initialViewportW, initialViewportH);
+    const defaultStyle =
+      navigateOptions &&
+      typeof navigateOptions.defaultStyle === "string" &&
+      navigateOptions.defaultStyle.length > 0
+        ? navigateOptions.defaultStyle
+        : undefined;
+    const navigateDom = parseScriptedUtf8(
+      source.utf8,
+      safeUrl,
+      initialViewportW,
+      initialViewportH,
+      defaultStyle,
+    );
     const hasScriptObservers = startupScriptDescriptors.length > 0 || source.eventHandlerAttributes;
     // Free the source before scripts and first layout so it does not count against the isolate
     // limit at the Wasm peak.
@@ -7558,10 +7574,13 @@ function queryDomRecordSceneResponse(
 async function queryDomGetFontUrlData(
   queryArgs: Record<string, unknown>,
 ): Promise<QueryDomResult<"getFontUrlData">> {
-  const url = String(queryArgs.url || "") || fontUrlForKey(String(queryArgs.key || ""));
+  const rawUrl = String(queryArgs.url || "");
+  const rawKey = String(queryArgs.key || "");
+  const url = rawUrl || fontUrlForKey(rawKey);
   if (!url) return { bytes: null, error: "no url" } satisfies QueryDomResult<"getFontUrlData">;
   try {
-    const bytes = await resolveFontUrlData(url);
+    // A key fallback means the renderer already missed the host store, so re-fetch directly.
+    const bytes = await resolveFontUrlData(url, !rawKey);
     return (
       bytes && bytes.length > 0 ? { bytes } : { bytes: null, error: "unresolvable" }
     ) satisfies QueryDomResult<"getFontUrlData">;
@@ -8346,6 +8365,7 @@ interface PendingImageCaptureRect {
 
 interface PendingImageDom {
   discoverPendingImages?: () => number;
+  loadDeferredLazyImages?: () => number;
   pendingImagesCount?: () => number;
   pendingImageNodes?: (url: string) => ArrayLike<number>;
   getBoundingClientRect?: (
@@ -8408,6 +8428,11 @@ async function drainPendingImages(
       lastResolveSheetSeq = sheetSeq;
       lastResolveAt = drainClockNow();
       resolves++;
+      if (!captureRect && typeof dom.loadDeferredLazyImages === "function") {
+        try {
+          dom.loadDeferredLazyImages();
+        } catch {}
+      }
       try {
         pending = dom.discoverPendingImages() | 0;
       } catch {
