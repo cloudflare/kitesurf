@@ -241,7 +241,7 @@ mod tests {
         }
         let depth = guards.len();
         assert!(depth > 0);
-        // Each level charges at least LEVEL_COST, so probing cannot accept more than the old budget.
+        // Each level charges at least LEVEL_COST, so probing cannot exceed the old budget.
         assert!(depth <= STACK_BUDGET / LEVEL_COST);
         drop(guards);
         drop(stage);
