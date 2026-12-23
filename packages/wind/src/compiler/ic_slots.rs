@@ -9,8 +9,8 @@ use crate::compiler::bytecode::InlineCache;
 use crate::compiler::emit::FuncCtx;
 use crate::value::SymbolId;
 
-/// Leaves slots for destructuring and class emitters, whose IC lookups have no uncached fallback.
-/// Everything else that finds no cache below this limit has another way.
+/// Caps shared, private, and literal IC allocations so 64 slots stay open for direct
+/// `ic_slot` sites such as iteration, destructuring, and classes.
 pub(crate) const OWNED_IC_SLOT_LIMIT: usize = 192;
 
 impl InlineCache {
@@ -47,7 +47,10 @@ impl FuncCtx {
     // A literal transition may shadow an inherited setter. Assignment must never
     // borrow that cache, even after the byte-sized slot table fills up.
     pub(crate) fn literal_ic_slot(&mut self, atom: Atom) -> Option<u8> {
-        let slot = u8::try_from(self.ics.len()).ok()?;
+        if self.ics.len() >= OWNED_IC_SLOT_LIMIT {
+            return None;
+        }
+        let slot = self.ics.len() as u8;
         self.ics.push(InlineCache {
             slot_or_pic: u32::MAX,
             ..InlineCache::new(atom)

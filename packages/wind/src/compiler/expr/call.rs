@@ -37,21 +37,6 @@ impl<'a> Compiler<'a> {
         self.ic_slot(atom)
     }
 
-    /// Reserves the atoms pattern and class emitters look up without a fallback.
-    pub(crate) fn reserve_shared_ic_slots(&mut self) {
-        for name in [
-            "iterator",
-            "next",
-            "done",
-            "value",
-            "return",
-            "defineProperty",
-        ] {
-            let atom = self.atoms.intern(name);
-            let _ = self.ic_slot(atom);
-        }
-    }
-
     /// Wraps a non-spread call argument so spread flattening keeps it as one value.
     pub(crate) fn wrap_spread_argument(&mut self, reg: u8, span: Span) {
         let payload = u32::from(reg) | (1u32 << 8);

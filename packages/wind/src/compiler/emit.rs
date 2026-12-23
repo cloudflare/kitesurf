@@ -1006,13 +1006,13 @@ impl<'a> Compiler<'a> {
             length: f.param_count,
             max_regs,
             code: finished.code,
-            consts: f.consts,
-            atoms: f.chunk_atoms,
+            consts: f.consts.as_slice().into(),
+            atoms: f.chunk_atoms.as_slice().into(),
             ics: finished.ics,
             pics: Vec::new(),
-            upvalues: f.upvalues,
+            upvalues: f.upvalues.as_slice().into(),
             handlers,
-            child_chunks: f.child_chunks,
+            child_chunks: f.child_chunks.as_slice().into(),
             spans: finished.spans,
             source_span: f.source_span,
             text_span: f.text_span,
@@ -1024,18 +1024,12 @@ impl<'a> Compiler<'a> {
             crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
         }
         verify_chunk_inner(&body)?;
-        let tables = tables::Tables {
-            const_map: f.const_map,
-            atom_map: f.atom_map,
-            upvalue_cache: f.upvalue_cache,
-            labels: f.labels,
-            fixups: f.fixups,
-            scopes: f.scopes,
-        };
+        let parent = f.parent.unwrap_or(0);
+        let tables = tables::Tables::from_ctx(f);
         if tables.is_worth_keeping() {
             self.spare_tables.push(tables);
         }
-        self.cur = f.parent.unwrap_or(0);
+        self.cur = parent;
         Ok(self.chunks.push(body))
     }
 }

@@ -556,9 +556,6 @@ impl<'a> Compiler<'a> {
         if self.pending_lazy_plan.is_some() {
             self.apply_pending_lazy_plan();
         }
-        if !body_stmts.is_empty() || !expr_body.is_none() {
-            self.reserve_shared_ic_slots();
-        }
         let mut flags = extra_flags;
         if strict {
             flags |= ChunkFlags::STRICT;
@@ -969,9 +966,6 @@ impl<'a> Compiler<'a> {
         let strict_flag = strict || program.strict;
         self.push_func(None, strict_flag, false, name);
         self.ctx_mut().source_span = Span::new(0, u32::MAX);
-        if !program.statements().is_empty() {
-            self.reserve_shared_ic_slots();
-        }
         let mut flags = 0u16;
         if strict_flag {
             flags |= ChunkFlags::STRICT;

@@ -10,7 +10,9 @@ use smallvec::SmallVec;
 
 use super::{Fixup, FuncCtx};
 use crate::atom::Atom;
+use crate::compiler::bytecode::UpvalueDesc;
 use crate::compiler::scope::{ScopeFrame, UpvalueCache};
+use crate::value::{ChunkId, Value};
 
 /// Emptying a hash table takes as long as it is large. After a huge function, every small one
 /// would pay for that, so tables with more entries than this are given up.
@@ -23,11 +25,38 @@ pub(super) struct Tables {
     pub labels: SmallVec<[Option<usize>; 8]>,
     pub fixups: SmallVec<[Fixup; 8]>,
     pub scopes: SmallVec<[ScopeFrame; 1]>,
+    pub consts: Vec<Value>,
+    pub chunk_atoms: Vec<Atom>,
+    pub upvalues: Vec<UpvalueDesc>,
+    pub child_chunks: Vec<ChunkId>,
 }
 
 impl Tables {
+    pub(super) fn from_ctx(f: FuncCtx) -> Self {
+        Self {
+            const_map: f.const_map,
+            atom_map: f.atom_map,
+            upvalue_cache: f.upvalue_cache,
+            labels: f.labels,
+            fixups: f.fixups,
+            scopes: f.scopes,
+            consts: f.consts,
+            chunk_atoms: f.chunk_atoms,
+            upvalues: f.upvalues,
+            child_chunks: f.child_chunks,
+        }
+    }
+
     pub(super) fn is_worth_keeping(&self) -> bool {
-        self.const_map.capacity().max(self.atom_map.capacity()) <= MAX_KEPT
+        let largest = self
+            .const_map
+            .capacity()
+            .max(self.atom_map.capacity())
+            .max(self.consts.capacity())
+            .max(self.chunk_atoms.capacity())
+            .max(self.upvalues.capacity())
+            .max(self.child_chunks.capacity());
+        largest <= MAX_KEPT
     }
 
     pub(super) fn lend(mut self, f: &mut FuncCtx) {
@@ -37,11 +66,19 @@ impl Tables {
         self.labels.clear();
         self.fixups.clear();
         self.scopes.clear();
+        self.consts.clear();
+        self.chunk_atoms.clear();
+        self.upvalues.clear();
+        self.child_chunks.clear();
         f.const_map = self.const_map;
         f.atom_map = self.atom_map;
         f.upvalue_cache = self.upvalue_cache;
         f.labels = self.labels;
         f.fixups = self.fixups;
         f.scopes = self.scopes;
+        f.consts = self.consts;
+        f.chunk_atoms = self.chunk_atoms;
+        f.upvalues = self.upvalues;
+        f.child_chunks = self.child_chunks;
     }
 }
