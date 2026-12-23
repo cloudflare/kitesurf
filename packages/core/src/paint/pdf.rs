@@ -7,10 +7,8 @@
 use std::collections::HashMap;
 
 use wave_dom::NodeId;
-use wave_layout::fragment::{Fragment, FragmentTree};
 use wave_layout::geometry::PhysicalRect;
-use wave_layout::query::absolute_layout_rect;
-use wave_layout::FragmentId;
+use wave_layout::view::{LayoutView, Piece};
 
 use crate::paint::render::root_scroll;
 use crate::paint::scene_record::{ImageInfo, RecordingScene};
@@ -162,39 +160,40 @@ pub(crate) fn evict_recorded_page_layouts(doc: &mut WaveDoc) {
     layout.layout_document_incremental(dom, text);
 }
 
-fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(FragmentId, &Fragment)) {
-    let Some(root) = tree.root() else {
+fn walk_fragments(view: LayoutView<'_>, visit: &mut impl FnMut(Piece)) {
+    let Some(root) = view.root_piece() else {
         return;
     };
     let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        let Some(fragment) = tree.get(id) else {
+    while let Some(piece) = stack.pop() {
+        if view.border_box(piece).is_none() {
             continue;
-        };
-        visit(id, fragment);
-        let mut children = Vec::new();
-        let mut child = fragment.first_child;
-        while let Some(child_id) = child {
-            children.push(child_id);
-            child = tree.get(child_id).and_then(|node| node.next_sibling);
         }
-        for child_id in children.into_iter().rev() {
-            stack.push(child_id);
+        visit(piece);
+        let mut children = Vec::new();
+        for child in view.children(piece) {
+            children.push(child);
+        }
+        for child in children.into_iter().rev() {
+            stack.push(child);
         }
     }
 }
 
 fn document_height(doc: &WaveDoc) -> f64 {
-    let tree = doc.layout.fragments();
+    let view = doc.layout.view();
     let mut max_bottom = doc.dom.viewport().height;
-    walk_fragments(tree, &mut |id, fragment| {
-        let Some(rect) = absolute_layout_rect(tree, id) else {
+    walk_fragments(view, &mut |piece| {
+        let Some(rect) = view.absolute_layout_rect(piece) else {
             return;
         };
-        let overflow = if fragment.clips_overflow() {
+        let overflow = if view.clips_overflow(piece) {
             rect.height
         } else {
-            fragment.scroll_overflow(tree).height
+            let Some(overflow) = view.scroll_overflow(piece) else {
+                return;
+            };
+            overflow.height
         };
         let bottom = rect.y + rect.height.max(overflow);
         if bottom.is_finite() {
@@ -238,7 +237,7 @@ fn collect_break_intents(doc: &WaveDoc) -> (Vec<f32>, Vec<(f32, f32)>) {
     use style::values::specified::box_::{BreakBetween, BreakWithin};
     let mut forced: Vec<f32> = Vec::new();
     let mut avoid: Vec<(f32, f32)> = Vec::new();
-    let tree = doc.layout.fragments();
+    let view = doc.layout.view();
     for (node, _) in doc.dom.iter_nodes() {
         if doc.dom.element(node).is_none() {
             continue;
@@ -259,7 +258,7 @@ fn collect_break_intents(doc: &WaveDoc) -> (Vec<f32>, Vec<(f32, f32)>) {
         {
             continue;
         }
-        let Some((top, bot)) = node_y_span(tree, node) else {
+        let Some((top, bot)) = node_y_span(view, node) else {
             continue;
         };
         let forces = |v: BreakBetween| {
@@ -288,10 +287,10 @@ fn collect_break_intents(doc: &WaveDoc) -> (Vec<f32>, Vec<(f32, f32)>) {
     (forced, avoid)
 }
 
-fn node_y_span(tree: &FragmentTree, node: NodeId) -> Option<(f32, f32)> {
+fn node_y_span(view: LayoutView<'_>, node: NodeId) -> Option<(f32, f32)> {
     let mut span: Option<(f32, f32)> = None;
-    for &frag_id in tree.fragments_for_node(node) {
-        let Some(rect) = absolute_layout_rect(tree, frag_id) else {
+    for piece in view.own_pieces(node) {
+        let Some(rect) = view.absolute_layout_rect(piece) else {
             continue;
         };
         let (top, bot) = (rect.y, rect.y + rect.height);
@@ -310,9 +309,9 @@ fn node_y_span(tree: &FragmentTree, node: NodeId) -> Option<(f32, f32)> {
 /// it cannot hold a band end.
 fn collect_node_y_ranges(doc: &WaveDoc, limit: f32) -> Vec<(f32, f32)> {
     let mut out: Vec<(f32, f32)> = Vec::with_capacity(1024);
-    let tree = doc.layout.fragments();
-    walk_fragments(tree, &mut |id, fragment| {
-        let Some(rect) = absolute_layout_rect(tree, id) else {
+    let view = doc.layout.view();
+    walk_fragments(view, &mut |piece| {
+        let Some(rect) = view.absolute_layout_rect(piece) else {
             return;
         };
         let (top, h) = (rect.y, rect.height);
@@ -322,9 +321,10 @@ fn collect_node_y_ranges(doc: &WaveDoc, limit: f32) -> Vec<(f32, f32)> {
         if !top.is_finite() {
             return;
         }
-        for line in tree.lines_for(fragment) {
-            let l_top = top + line.rect.y;
-            let l_bot = l_top + line.rect.height;
+        for line in view.lines(piece) {
+            let line_rect = line.rect();
+            let l_top = top + line_rect.y;
+            let l_bot = l_top + line_rect.height;
             if l_top.is_finite() && l_bot.is_finite() && l_bot > l_top && l_top < limit {
                 out.push((l_top, l_bot));
             }
