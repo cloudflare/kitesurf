@@ -15,6 +15,65 @@ const WORD_SIZE: usize = core::mem::size_of::<usize>();
 const TAG_SIZE: usize = WORD_SIZE;
 const MIN_CHUNK_SIZE: usize = 3 * WORD_SIZE;
 const INIT_META: usize = 2 * TAG_SIZE + 2 * (usize::BITS as usize) * WORD_SIZE;
+const TOP_MIN: usize = 4 * 1024 * 1024;
+const GAP_MIN: usize = 512 * 1024;
+const GAP_MAX: usize = 12 * 1024 * 1024;
+static PROMOTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SLIDES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SLIDE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FALLBACKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FALLBACK_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn note_promotion() {
+    PROMOTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+fn note_slide(bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    SLIDES.fetch_add(1, Relaxed);
+    SLIDE_BYTES.fetch_add(bytes, Relaxed);
+}
+fn note_fallback(size: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    FALLBACKS.fetch_add(1, Relaxed);
+    FALLBACK_MAX.fetch_max(size, Relaxed);
+}
+pub(crate) fn memory_stats() -> (usize, usize, usize, usize, usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        PROMOTIONS.load(Relaxed),
+        SLIDES.load(Relaxed),
+        SLIDE_BYTES.load(Relaxed),
+        FALLBACKS.load(Relaxed),
+        FALLBACK_MAX.load(Relaxed),
+    )
+}
+fn gap_target(size: usize) -> usize {
+    (size / 4).clamp(GAP_MIN, GAP_MAX)
+}
+fn gap_low(size: usize) -> usize {
+    (size / 8).clamp(GAP_MIN, GAP_MAX)
+}
+fn is_top_candidate(old_layout: Layout, new_size: usize) -> bool {
+    old_layout.size() >= LARGE_MIN && new_size >= TOP_MIN && new_size > old_layout.size()
+}
+#[derive(Clone, Copy)]
+struct TopBlock {
+    base: *mut u8,
+    size: usize,
+    end: *mut u8,
+    align: usize,
+    at_end: bool,
+    gap_touched: bool,
+}
+impl TopBlock {
+    const EMPTY: Self = Self {
+        base: null_mut(),
+        size: 0,
+        end: null_mut(),
+        align: 0,
+        at_end: false,
+        gap_touched: false,
+    };
+}
 pub(crate) trait PageSource {
     fn end_addr(&self) -> usize;
     fn total_bytes(&self) -> usize;
@@ -40,13 +99,46 @@ fn pages_for(bytes: usize) -> Option<(usize, usize)> {
     let total = pages.checked_mul(WASM_PAGE)?;
     Some((pages, total))
 }
-struct HeapOom<P>(P, Span, *mut u8, bool);
+struct HeapOom<P>(P, Span, *mut u8, bool, TopBlock);
 impl<P> HeapOom<P> {
     const fn new(pages: P) -> Self {
-        Self(pages, Span::empty(), null_mut(), false)
+        Self(pages, Span::empty(), null_mut(), false, TopBlock::EMPTY)
     }
 }
 impl<P: PageSource> HeapOom<P> {
+    fn ptr_at(&self, addr: usize) -> *mut u8 {
+        self.2.wrapping_sub((self.2 as usize) - addr)
+    }
+    // SAFETY: `target` must be at or above the current memory end and within the page source.
+    // Growing only extends linear memory and leaves live allocations untouched.
+    unsafe fn grow_raw_mem_to(&mut self, target: usize) -> Result<(), ()> {
+        let mem_end = self.2 as usize;
+        if target <= mem_end {
+            return Ok(());
+        }
+        if mem_end != self.0.end_addr() {
+            return Err(());
+        }
+        let need = target.checked_sub(mem_end).ok_or(())?;
+        let Some((pages, total)) = pages_for(need) else {
+            return Err(());
+        };
+        // SAFETY: the page source grows past its current end and returns that old end.
+        // `pages_for` bounds the request and a failed grow leaves memory unchanged.
+        let base = unsafe { self.0.grow(pages) };
+        if base.is_null() || base as usize != mem_end {
+            return Err(());
+        }
+        let mut total = total;
+        if (base as usize).wrapping_add(total) == 0 {
+            total -= WORD_SIZE;
+        }
+        self.2 = base.wrapping_add(total);
+        if target > self.2 as usize {
+            return Err(());
+        }
+        Ok(())
+    }
     // SAFETY: `target_acme` and `min_acme` are at or above the current heap acme.
     // The page source only grows past `mem_end` and returns the new end on success.
     unsafe fn grow_mem_to(&mut self, target_acme: usize, min_acme: usize) -> Result<*mut u8, ()> {
@@ -137,6 +229,9 @@ impl<P: PageSource> HeapOom<P> {
         let oom = &mut talc.oom_handler;
         oom.1 = claimed;
         oom.2 = mem_end;
+        if !oom.4.base.is_null() {
+            oom.4.at_end = false;
+        }
         if large {
             oom.3 = true;
         }
@@ -147,13 +242,16 @@ impl<P: PageSource> HeapOom<P> {
         let (base, old_acme_ptr) = heap.get_base_acme().ok_or(())?;
         let old_acme = old_acme_ptr as usize;
         let base_addr = base as usize;
-        let (next_heap, large) = {
+        let (exact_end, target_acme, large) = {
             // SAFETY: `heap` is this allocator's live span, the allocator is idle in its OOM
-            // handler, and the new span extends it within memory owned by the page source.
+            // handler, and reading its allocated span does not mutate any tag or free list.
             unsafe {
                 let alloc_span = talc.get_allocated_span(heap);
-                let (_, alloc_end_ptr) = alloc_span.get_base_acme().ok_or(())?;
-                let alloc_end = alloc_end_ptr as usize;
+                let alloc_end = alloc_span
+                    .get_base_acme()
+                    .map_or(base_addr.checked_add(TAG_SIZE).ok_or(())?, |(_, end)| {
+                        end as usize
+                    });
                 let (size, align) = (layout.size(), layout.align());
                 let alloc_base = align_up_by(alloc_end, align).ok_or(())?;
                 let req_end = align_up_word(alloc_base.checked_add(size).ok_or(())?)
@@ -186,17 +284,106 @@ impl<P: PageSource> HeapOom<P> {
                         .ok_or(())?;
                     base_addr.checked_add(rounded).ok_or(())?
                 };
-                let new_acme = talc.oom_handler.grow_mem_to(target_acme, exact_end)?;
-                let next_heap = talc.extend(heap, Span::new(base, new_acme));
-                let (_, next_acme) = next_heap.get_base_acme().ok_or(())?;
-                if (next_acme as usize) <= old_acme {
-                    return Err(());
-                }
-                (next_heap, large)
+                (exact_end, target_acme, large)
             }
+        };
+        let top = talc.oom_handler.4;
+        if !top.base.is_null() && top.at_end {
+            let top_base = top.base as usize;
+            if exact_end > top_base {
+                return Self::claim_above_top(talc, layout);
+            }
+            let target_acme = target_acme.min(top_base);
+            let new_acme = talc.oom_handler.ptr_at(target_acme);
+            // SAFETY: the heap is live and `new_acme` stays inside the free gap below the top.
+            // Extending up to `top_base` does not overlap the top block's allocation.
+            let next_heap = unsafe { talc.extend(heap, Span::new(base, new_acme)) };
+            let (_, next_acme) = next_heap.get_base_acme().ok_or(())?;
+            if (next_acme as usize) <= old_acme {
+                return Err(());
+            }
+            let oom = &mut talc.oom_handler;
+            oom.1 = next_heap;
+            oom.4.gap_touched = true;
+            if large {
+                oom.3 = true;
+            }
+            return Ok(());
+        }
+        // SAFETY: `heap` is this allocator's live span, the allocator is idle in its OOM
+        // handler, and the new span extends it within memory owned by the page source.
+        let next_heap = unsafe {
+            let new_acme = talc.oom_handler.grow_mem_to(target_acme, exact_end)?;
+            let next_heap = talc.extend(heap, Span::new(base, new_acme));
+            let (_, next_acme) = next_heap.get_base_acme().ok_or(())?;
+            if (next_acme as usize) <= old_acme {
+                return Err(());
+            }
+            next_heap
         };
         let oom = &mut talc.oom_handler;
         oom.1 = next_heap;
+        if large {
+            oom.3 = true;
+        }
+        Ok(())
+    }
+    fn claim_above_top(talc: &mut Talc<Self>, layout: Layout) -> Result<(), ()> {
+        note_fallback(layout.size());
+        let heap = talc.oom_handler.1;
+        let (base, old_acme_ptr) = heap.get_base_acme().ok_or(())?;
+        let old_acme = old_acme_ptr as usize;
+        let top = talc.oom_handler.4;
+        let top_base = top.base as usize;
+        if top_base >= old_acme.saturating_add(MIN_CHUNK_SIZE) {
+            let new_acme = talc.oom_handler.ptr_at(top_base);
+            // SAFETY: the gap below the top block is free memory owned by this allocator.
+            // Extending the heap up to `top_base` keeps that gap in talc's free lists.
+            let next_heap = unsafe { talc.extend(heap, Span::new(base, new_acme)) };
+            talc.oom_handler.1 = next_heap;
+        }
+        let hi_base = align_up_word(top.end as usize).ok_or(())?;
+        let (size, align) = (layout.size(), layout.align());
+        let large = size >= LARGE_MIN;
+        let alloc_base = align_up_by(hi_base.checked_add(TAG_SIZE).ok_or(())?, align).ok_or(())?;
+        let req_end = align_up_word(alloc_base.checked_add(size).ok_or(())?)
+            .ok_or(())?
+            .checked_add(TAG_SIZE)
+            .ok_or(())?;
+        let min_end = req_end.max(
+            hi_base
+                .checked_add(TAG_SIZE)
+                .and_then(|value| value.checked_add(MIN_CHUNK_SIZE))
+                .ok_or(())?,
+        );
+        let extra = (talc.oom_handler.0.total_bytes() / 8).clamp(MIN_PORTION, MAX_PORTION);
+        let target = if large {
+            min_end
+        } else {
+            min_end.max(hi_base.checked_add(extra).ok_or(())?)
+        };
+        // SAFETY: `target` is above the current memory end and within the page source.
+        // Growing linear memory does not move or overwrite any live allocation.
+        let grown = unsafe { talc.oom_handler.grow_raw_mem_to(target) };
+        let chosen = if grown.is_ok() {
+            target
+        } else {
+            // SAFETY: `min_end` is the minimum needed for the new secondary span.
+            // A failed grow leaves memory unchanged and reports the error.
+            if unsafe { talc.oom_handler.grow_raw_mem_to(min_end) }.is_err() {
+                return Err(());
+            }
+            min_end
+        };
+        let hi_start = talc.oom_handler.ptr_at(hi_base);
+        let hi_end = talc.oom_handler.ptr_at(chosen);
+        // SAFETY: the new span lies above `top.end` and within memory grown by the page source.
+        // Claiming it registers a secondary talc span without touching the top block.
+        let hi_span = unsafe { talc.claim(Span::new(hi_start, hi_end))? };
+        let oom = &mut talc.oom_handler;
+        oom.1 = hi_span;
+        oom.4.at_end = false;
+        oom.4.gap_touched = false;
         if large {
             oom.3 = true;
         }
@@ -243,10 +430,34 @@ impl<P: PageSource> TalcHeap<P> {
         let Some(nn) = NonNull::new(ptr) else {
             return;
         };
+        let top = self.0.oom_handler.4;
+        if !top.base.is_null() && ptr == top.base {
+            debug_assert_eq!(top.size, layout.size());
+            // SAFETY: `ptr` is the top block's base and is live with `layout`.
+            // Releasing the top block leaves its memory available to the heap.
+            unsafe {
+                self.dealloc_top();
+            }
+            return;
+        }
+        if ptr as usize == wind::heap::cell_table_hint() {
+            wind::heap::clear_cell_table_hint();
+        }
         // SAFETY: the layout matches the allocation talc handed out for this pointer.
         // The block is live and no other reference is handed to talc before this free.
         unsafe {
             self.0.free(nn, layout);
+        }
+    }
+    // SAFETY: the top block is live and its allocation is being freed.
+    // The top block is cleared before its region is returned to talc.
+    unsafe fn dealloc_top(&mut self) {
+        wind::heap::clear_cell_table_hint();
+        let top = core::mem::replace(&mut self.0.oom_handler.4, TopBlock::EMPTY);
+        if !top.at_end {
+            // SAFETY: the top block is live and disjoint from the secondary talc span.
+            // Claiming it registers the freed region back in talc's free lists.
+            let _ = unsafe { self.0.claim(Span::new(top.base, top.end)) };
         }
     }
     fn is_last_in_heap(&self, ptr: *mut u8, size: usize) -> bool {
@@ -281,8 +492,15 @@ impl<P: PageSource> TalcHeap<P> {
         // Truncating keeps every live allocation and leaves `mem_end` unchanged.
         unsafe {
             let span = self.0.get_allocated_span(heap);
-            let Some((_, alloc_end)) = span.get_base_acme() else {
-                return;
+            let alloc_end = match span.get_base_acme() {
+                Some((_, alloc_end)) => alloc_end,
+                None => {
+                    let min_end = base.wrapping_add(MIN_CHUNK_SIZE + TAG_SIZE);
+                    if (min_end as usize) >= (old_acme as usize) {
+                        return;
+                    }
+                    min_end
+                }
             };
             if (alloc_end as usize) < (old_acme as usize) {
                 let next = self.0.truncate(heap, Span::new(base, alloc_end));
@@ -318,6 +536,21 @@ impl<P: PageSource> TalcHeap<P> {
         let Some(nn) = NonNull::new(ptr) else {
             return false;
         };
+        let top = self.0.oom_handler.4;
+        if !top.base.is_null() && top.at_end {
+            if exact_end > top.base as usize {
+                return false;
+            }
+            let new_acme = self.0.oom_handler.ptr_at(exact_end);
+            // SAFETY: the heap is live and `exact_end` stays below the top block base.
+            // Extending the span keeps the block in place so grow_in_place can use the space.
+            unsafe {
+                let next_heap = self.0.extend(heap, Span::new(base, new_acme));
+                self.0.oom_handler.1 = next_heap;
+                self.0.oom_handler.4.gap_touched = true;
+                return self.0.grow_in_place(nn, layout, new_size).is_ok();
+            }
+        }
         // SAFETY: the heap is live, `exact_end` is past its acme, and `ptr` is the last block.
         // Extending to its new tag lets grow_in_place preserve the block's bytes.
         unsafe {
@@ -343,6 +576,22 @@ impl<P: PageSource> TalcHeap<P> {
         let Some(nn) = NonNull::new(ptr) else {
             return null_mut();
         };
+        if !self.0.oom_handler.4.base.is_null() && ptr == self.0.oom_handler.4.base {
+            // SAFETY: `ptr` is the top block's base and is live with `old_layout`.
+            // The top block realloc path preserves its bytes and returns the new pointer.
+            return unsafe { self.realloc_top(ptr, old_layout, new_size) };
+        }
+        if self.0.oom_handler.4.base.is_null()
+            && is_top_candidate(old_layout, new_size)
+            && ptr as usize == wind::heap::cell_table_hint()
+        {
+            // SAFETY: `ptr` is live with `old_layout` and `new_size` is larger.
+            // Promotion copies the block before freeing it back to talc on success.
+            let promoted = unsafe { self.promote_top(ptr, nn, old_layout, new_size) };
+            if !promoted.is_null() {
+                return promoted;
+            }
+        }
         if new_size == old_layout.size() {
             return ptr;
         }
@@ -396,582 +645,239 @@ impl<P: PageSource> TalcHeap<P> {
         };
         dst.as_ptr()
     }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::small_alloc::{class_of, is_small, Slabs};
-    use std::alloc::{GlobalAlloc, System};
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    use std::sync::{Mutex, MutexGuard};
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-    static SLAB_HEAP: AtomicUsize = AtomicUsize::new(0);
-    struct MockPages(*mut u8, usize, usize, usize);
-    impl MockPages {
-        const TOTAL_PAGES: usize = 32 * 1024 * 1024 / WASM_PAGE;
-        fn new() -> Self {
-            let layout = Layout::from_size_align(Self::TOTAL_PAGES * WASM_PAGE, WASM_PAGE).unwrap();
-            // SAFETY: the layout is valid and System returns a live aligned buffer or null.
-            // The buffer is owned by MockPages and freed with the same layout in Drop.
-            let base = unsafe { System.alloc(layout) };
-            assert!(!base.is_null());
-            Self(base, 0, Self::TOTAL_PAGES, 0)
+    // SAFETY: `ptr` is live with `old_layout` and `new_size` is larger than its size.
+    // On success the block is copied before `ptr` is freed; on failure nothing changes.
+    unsafe fn promote_top(
+        &mut self,
+        ptr: *mut u8,
+        nn: NonNull<u8>,
+        old_layout: Layout,
+        new_size: usize,
+    ) -> *mut u8 {
+        if self.0.oom_handler.1.is_empty() {
+            return null_mut();
         }
-    }
-    impl PageSource for MockPages {
-        fn end_addr(&self) -> usize {
-            self.0 as usize + self.1 * WASM_PAGE
-        }
-        fn total_bytes(&self) -> usize {
-            self.1 * WASM_PAGE
-        }
-        // SAFETY: `pages` must fit the remaining mock buffer capacity.
-        // The returned pointer is the previous end and remains valid for the grown region.
-        unsafe fn grow(&mut self, pages: usize) -> *mut u8 {
-            self.3 += 1;
-            if self.1 + pages > self.2 {
-                return null_mut();
-            }
-            let old = self.1;
-            self.1 += pages;
-            self.0.wrapping_add(old * WASM_PAGE)
-        }
-    }
-    impl Drop for MockPages {
-        fn drop(&mut self) {
-            let layout = Layout::from_size_align(Self::TOTAL_PAGES * WASM_PAGE, WASM_PAGE).unwrap();
-            // SAFETY: `base` came from System.alloc with the same layout in `new`.
-            // The buffer is no longer referenced once this mock is dropped.
-            unsafe {
-                System.dealloc(self.0, layout);
-            }
-        }
-    }
-    // SAFETY: called only while a TestAlloc holds TEST_LOCK and has published its heap.
-    // The heap pointer is valid until TestAlloc::drop clears it before dropping the heap.
-    unsafe fn test_alloc_chunk() -> *mut u8 {
-        let heap = SLAB_HEAP.load(Relaxed) as *mut TalcHeap<MockPages>;
-        // SAFETY: TEST_LOCK keeps the published heap alive and exclusively borrowed.
-        // The slab chunk is allocated with the same heap that TestAlloc owns.
-        unsafe { (*heap).alloc(crate::small_alloc::chunk_layout(), false) }
-    }
-    struct TestAlloc {
-        slabs: Slabs,
-        heap: Box<TalcHeap<MockPages>>,
-        _guard: MutexGuard<'static, ()>,
-    }
-    impl TestAlloc {
-        fn new(pages: MockPages) -> Self {
-            let guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-            let mut heap = Box::new(TalcHeap::new(pages));
-            SLAB_HEAP.store(&mut *heap as *mut TalcHeap<MockPages> as usize, Relaxed);
-            Self {
-                slabs: Slabs::new(),
-                heap,
-                _guard: guard,
-            }
-        }
-        fn alloc(&mut self, layout: Layout) -> *mut u8 {
-            self.alloc_raw(layout, false)
-        }
-        fn alloc_zeroed(&mut self, layout: Layout) -> *mut u8 {
-            self.alloc_raw(layout, true)
-        }
-        fn alloc_raw(&mut self, layout: Layout, zeroed: bool) -> *mut u8 {
-            // SAFETY: single-threaded test allocator and the heap is exclusively borrowed.
-            // Zeroing covers only the freshly allocated slot or block.
-            unsafe {
-                match class_of(layout) {
-                    Some(class) => {
-                        let slot = self.slabs.alloc_with(class, test_alloc_chunk);
-                        if zeroed && !slot.is_null() {
-                            slot.write_bytes(0, layout.size());
-                        }
-                        slot
-                    }
-                    None => self.heap.alloc(layout, zeroed),
+        // SAFETY: the main heap span is live and its free tail is above all live blocks.
+        // Truncating the tail lets the promoted table reuse that already-mapped memory.
+        unsafe { self.truncate_tail() };
+        let Some((_, heap_acme)) = self.0.oom_handler.1.get_base_acme() else {
+            return null_mut();
+        };
+        let heap_acme = heap_acme as usize;
+        let mem_end = self.0.oom_handler.2 as usize;
+        let align = old_layout.align().max(WORD_SIZE);
+        let min_gap = gap_target(new_size);
+        let ideal_base = mem_end.saturating_sub(new_size) & !(align - 1);
+        let (new_base, new_end) = if ideal_base >= heap_acme.saturating_add(min_gap) {
+            (ideal_base, ideal_base + new_size)
+        } else {
+            let mut gap = min_gap;
+            loop {
+                let Some(base) = align_up_by(heap_acme.saturating_add(gap), align) else {
+                    return null_mut();
+                };
+                let Some(end) = base.checked_add(new_size) else {
+                    return null_mut();
+                };
+                // SAFETY: `end` is above the current memory end and within the page source.
+                // Growing linear memory leaves the old block live for the copy below.
+                if unsafe { self.0.oom_handler.grow_raw_mem_to(end) }.is_ok() {
+                    break (base, end);
                 }
-            }
-        }
-        fn dealloc(&mut self, ptr: *mut u8, layout: Layout) {
-            // SAFETY: `ptr` is live with `layout` and came from the matching source.
-            // The slabs or heap are exclusively borrowed on this test thread.
-            unsafe {
-                if is_small(layout) {
-                    self.slabs.dealloc(ptr, layout);
-                } else {
-                    self.heap.dealloc(ptr, layout);
-                }
-            }
-        }
-        fn realloc(&mut self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            if new_size > isize::MAX as usize {
-                if class_of(layout).is_some() {
+                if gap == 0 {
                     return null_mut();
                 }
-                // SAFETY: `ptr` is live with `layout` and the heap rejects the huge size.
-                // On failure the old block stays live and the caller keeps ownership.
-                return unsafe { self.heap.realloc(ptr, layout, new_size) };
+                gap = 0;
             }
-            let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
+        };
+        let dst = self.0.oom_handler.ptr_at(new_base);
+        // SAFETY: `ptr` is live for `old_layout.size()` bytes and `dst` lies above the
+        // truncated talc heap, so the source and destination do not overlap.
+        unsafe { std::ptr::copy_nonoverlapping(ptr, dst, old_layout.size()) };
+        note_promotion();
+        // SAFETY: `ptr` is live with `old_layout` and its bytes were copied to `dst`.
+        // Freeing and truncating returns the old block to talc before recording the top.
+        unsafe {
+            self.0.free(nn, old_layout);
+            self.truncate_tail();
+        }
+        let end = self.0.oom_handler.ptr_at(new_end);
+        self.0.oom_handler.4 = TopBlock {
+            base: dst,
+            size: new_size,
+            end,
+            align: old_layout.align(),
+            at_end: true,
+            gap_touched: false,
+        };
+        dst
+    }
+    // SAFETY: `ptr` is the live top block base with `old_layout`; `new_size` is valid.
+    // The returned pointer is live for `new_size` and the old pointer is no longer valid.
+    unsafe fn realloc_top(&mut self, ptr: *mut u8, old_layout: Layout, new_size: usize) -> *mut u8 {
+        if new_size == old_layout.size() {
+            return ptr;
+        }
+        if new_size < old_layout.size() {
+            // SAFETY: `ptr` is the live top block and `new_size` is smaller.
+            // Shrinking keeps the block's bytes and updates the top block extent.
+            return unsafe { self.shrink_top(ptr, new_size) };
+        }
+        if self.0.oom_handler.4.at_end {
+            // SAFETY: the top block is at the memory end and `new_size` is larger.
+            // Growing copies the block only when the gap below it requires a slide.
+            unsafe { self.grow_top_at_end(old_layout, new_size) }
+        } else {
+            // SAFETY: the top block lies below a secondary span and `new_size` is larger.
+            // Moving it above that span keeps the table on top of linear memory.
+            unsafe { self.grow_top_fallback(old_layout, new_size) }
+        }
+    }
+    // SAFETY: `ptr` is the live top block base and `new_size` is smaller than its size.
+    // The returned pointer is live for `new_size`; the old pointer is stale if it moved.
+    unsafe fn shrink_top(&mut self, ptr: *mut u8, new_size: usize) -> *mut u8 {
+        let top = self.0.oom_handler.4;
+        if !top.at_end {
+            let mut next = top;
+            next.size = new_size;
+            self.0.oom_handler.4 = next;
+            return ptr;
+        }
+        let align = top.align.max(WORD_SIZE);
+        let mem_end = self.0.oom_handler.2 as usize;
+        let ideal_base = mem_end.saturating_sub(new_size) & !(align - 1);
+        if ideal_base >= (top.base as usize).saturating_add(WASM_PAGE) {
+            let dst = self.0.oom_handler.ptr_at(ideal_base);
+            // SAFETY: `dst` is above `top.base` and `new_size` is smaller than the old size,
+            // so `ptr::copy` moves the live bytes safely even when the ranges overlap.
+            unsafe { std::ptr::copy(top.base, dst, new_size) };
+            note_slide(new_size);
+            let end = self.0.oom_handler.ptr_at(ideal_base + new_size);
+            self.0.oom_handler.4 = TopBlock {
+                base: dst,
+                size: new_size,
+                end,
+                align: top.align,
+                at_end: true,
+                gap_touched: false,
+            };
+            return dst;
+        }
+        let end = self.0.oom_handler.ptr_at((top.base as usize) + new_size);
+        let mut next = top;
+        next.size = new_size;
+        next.end = end;
+        self.0.oom_handler.4 = next;
+        ptr
+    }
+    // SAFETY: the top block is at the memory end and `new_size` is larger than `old_layout.size()`.
+    // On success the block's bytes are copied if it slides; on failure nothing changes.
+    unsafe fn grow_top_at_end(&mut self, old_layout: Layout, new_size: usize) -> *mut u8 {
+        let top = self.0.oom_handler.4;
+        let Some((_, heap_acme)) = self.0.oom_handler.1.get_base_acme() else {
+            return null_mut();
+        };
+        let heap_acme = heap_acme as usize;
+        let align = top.align.max(WORD_SIZE);
+        let gap = (top.base as usize).saturating_sub(heap_acme);
+        let slide = if top.gap_touched && gap < gap_low(new_size) {
+            let target = gap_target(new_size);
+            align_up_by(target.saturating_sub(gap), align).unwrap_or(0)
+        } else {
+            0
+        };
+        let base_addr = top.base as usize;
+        let Some(with_slide) = base_addr
+            .checked_add(slide)
+            .and_then(|value| value.checked_add(new_size))
+        else {
+            return null_mut();
+        };
+        let mut chosen_slide = slide;
+        // SAFETY: `with_slide` is at or above the current memory end.
+        // Growing linear memory leaves the live top block unchanged for the copy below.
+        if unsafe { self.0.oom_handler.grow_raw_mem_to(with_slide) }.is_err() {
+            if chosen_slide == 0 {
+                return null_mut();
+            }
+            chosen_slide = 0;
+            let Some(without_slide) = base_addr.checked_add(new_size) else {
                 return null_mut();
             };
-            match (class_of(layout), class_of(new_layout)) {
-                (Some(old), Some(new)) if old == new => ptr,
-                (None, None) => {
-                    // SAFETY: `ptr` is live with `layout` and both layouts use the heap.
-                    // On failure the old block stays live and the caller keeps ownership.
-                    unsafe { self.heap.realloc(ptr, layout, new_size) }
-                }
-                _ => {
-                    let moved = self.alloc_raw(new_layout, false);
-                    if !moved.is_null() {
-                        // SAFETY: `ptr` and `moved` are distinct live blocks of at least the
-                        // copied size; the copy runs before the old block is freed.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(ptr, moved, layout.size().min(new_size));
-                        }
-                        self.dealloc(ptr, layout);
-                    }
-                    moved
-                }
+            // SAFETY: `without_slide` is above the old block end and within the page source.
+            // Growing linear memory leaves the live top block unchanged.
+            if unsafe { self.0.oom_handler.grow_raw_mem_to(without_slide) }.is_err() {
+                return null_mut();
             }
         }
+        let new_base_addr = base_addr + chosen_slide;
+        let dst = if chosen_slide > 0 {
+            let dst = self.0.oom_handler.ptr_at(new_base_addr);
+            // SAFETY: `dst` is above `top.base` and `old_layout.size()` bytes are live;
+            // `ptr::copy` handles an overlapping upward slide safely.
+            unsafe { std::ptr::copy(top.base, dst, old_layout.size()) };
+            note_slide(old_layout.size());
+            dst
+        } else {
+            top.base
+        };
+        let end = self.0.oom_handler.ptr_at(new_base_addr + new_size);
+        self.0.oom_handler.4 = TopBlock {
+            base: dst,
+            size: new_size,
+            end,
+            align: top.align,
+            at_end: true,
+            gap_touched: if chosen_slide > 0 {
+                false
+            } else {
+                top.gap_touched
+            },
+        };
+        dst
     }
-    impl Drop for TestAlloc {
-        fn drop(&mut self) {
-            SLAB_HEAP.store(0, Relaxed);
+    // SAFETY: the top block is live below a secondary span and `new_size` is larger.
+    // On success the block's bytes are copied before the old region returns to talc.
+    unsafe fn grow_top_fallback(&mut self, old_layout: Layout, new_size: usize) -> *mut u8 {
+        let old_top = self.0.oom_handler.4;
+        // SAFETY: the secondary span is live and its top allocations may have been freed.
+        // Truncating its tail lets the moved table reuse that freed memory in place.
+        unsafe { self.truncate_tail() };
+        let Some((_, hi_acme)) = self.0.oom_handler.1.get_base_acme() else {
+            return null_mut();
+        };
+        let align = old_layout.align().max(WORD_SIZE);
+        let Some(new_base) = align_up_by(hi_acme as usize, align) else {
+            return null_mut();
+        };
+        let Some(new_end) = new_base.checked_add(new_size) else {
+            return null_mut();
+        };
+        // SAFETY: `new_end` is above the secondary span and current memory end.
+        // Growing linear memory leaves the old top block live for the copy below.
+        if unsafe { self.0.oom_handler.grow_raw_mem_to(new_end) }.is_err() {
+            return null_mut();
         }
-    }
-    fn pattern_word(seed: u64) -> u64 {
-        seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17) ^ 0x5a5a_a5a5_5a5a_a5a5
-    }
-    fn fill(ptr: *mut u8, len: usize, seed: u64) {
-        let (word, full) = (pattern_word(seed), len / 8);
-        let bytes = word.to_ne_bytes();
-        // SAFETY: `ptr` is a live block of at least `len` bytes from TestAlloc.
-        // The writes cover only that block and stay within its length.
-        unsafe {
-            for i in 0..full {
-                (ptr.add(i * 8) as *mut u64).write_unaligned(word);
-            }
-            for (j, &byte) in bytes.iter().enumerate().take(len % 8) {
-                ptr.add(full * 8 + j).write(byte);
-            }
-        }
-    }
-    fn check(ptr: *mut u8, len: usize, seed: u64) {
-        let (word, full) = (pattern_word(seed), len / 8);
-        let bytes = word.to_ne_bytes();
-        // SAFETY: `ptr` is a live block of at least `len` bytes from TestAlloc.
-        // The reads cover only that block and stay within its length.
-        unsafe {
-            for i in 0..full {
-                let got = (ptr.add(i * 8) as *const u64).read_unaligned();
-                assert_eq!(got, word, "word {i}");
-            }
-            for (j, &byte) in bytes.iter().enumerate().take(len % 8) {
-                assert_eq!(ptr.add(full * 8 + j).read(), byte, "tail {j}");
-            }
-        }
-    }
-    fn check_zero(ptr: *mut u8, len: usize) {
-        // SAFETY: `ptr` is a live block of at least `len` bytes from TestAlloc.
-        // Reading the block as a byte slice covers only its allocation.
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-        assert!(bytes.iter().all(|&byte| byte == 0));
-    }
-    fn assert_flush(alloc: &TestAlloc) {
-        // SAFETY: `heap` owns a live talc heap span from claim or extend.
-        // Reading its allocated span does not mutate any allocator state.
-        let span = unsafe { alloc.heap.0.get_allocated_span(alloc.heap.0.oom_handler.1) };
-        let (_, alloc_end) = span.get_base_acme().unwrap();
-        let (_, heap_acme) = alloc.heap.0.oom_handler.1.get_base_acme().unwrap();
-        assert_eq!(alloc_end, heap_acme);
-    }
-    fn check_all(live: &[(*mut u8, Layout, u64)]) {
-        for &(ptr, l, seed) in live {
-            check(ptr, l.size(), seed);
-        }
-    }
-    fn layout(size: usize, align: usize) -> Layout {
-        Layout::from_size_align(size, align).unwrap()
-    }
-    #[test]
-    fn small_size_with_large_alignment_routes_to_talc() {
-        let mut alloc = TestAlloc::new(MockPages::new());
-        let big_align = layout(64, 512);
-        let mut ptr = alloc.alloc(big_align);
-        assert!(!ptr.is_null() && (ptr as usize).is_multiple_of(512));
-        fill(ptr, 64, 11);
-        let zeroed = alloc.alloc_zeroed(big_align);
-        assert!(!zeroed.is_null() && (zeroed as usize).is_multiple_of(512));
-        check_zero(zeroed, 64);
-        assert_eq!(alloc.slabs.page_bytes(), 0);
-        let mut current = big_align;
-        for new_size in [128usize, 1024, 64] {
-            let moved = alloc.realloc(ptr, current, new_size);
-            assert!(!moved.is_null() && (moved as usize).is_multiple_of(512));
-            check(moved, current.size().min(new_size), 11);
-            fill(moved, new_size, 11);
-            ptr = moved;
-            current = layout(new_size, 512);
-        }
-        check(ptr, 64, 11);
-        alloc.dealloc(ptr, current);
-        alloc.dealloc(zeroed, big_align);
-    }
-    #[test]
-    fn shrink_and_free_tail_keeps_no_free_bytes_behind_large_block() {
-        let mut alloc = TestAlloc::new(MockPages::new());
-        let below_layout = layout(256 * 1024, 8);
-        let below = alloc.alloc(below_layout);
-        assert!(!below.is_null());
-        let start = layout(512 * 1024, 8);
-        let ptr = alloc.alloc(start);
-        assert!(!ptr.is_null());
-        fill(ptr, start.size(), 21);
-        let three = layout(3 * 1024 * 1024, 8);
-        assert_eq!(alloc.realloc(ptr, start, three.size()), ptr);
-        check(ptr, start.size(), 21);
-        fill(ptr, three.size(), 21);
-        assert_flush(&alloc);
-        let half = layout(512 * 1024, 8);
-        assert_eq!(alloc.realloc(ptr, three, half.size()), ptr);
-        check(ptr, half.size(), 21);
-        assert_flush(&alloc);
-        alloc.dealloc(below, below_layout);
-        let mut extras = Vec::new();
-        for (size, seed) in [(4096usize, 31u64), (8192, 32), (16384, 33), (32768, 34)] {
-            let l = layout(size, 8);
-            let p = alloc.alloc(l);
-            assert!(!p.is_null() && (p as usize) + size <= ptr as usize);
-            fill(p, size, seed);
-            extras.push((p, l, seed));
-        }
-        let calls = alloc.heap.0.oom_handler.0 .3;
-        let two = layout(2 * 1024 * 1024, 8);
-        assert_eq!(alloc.realloc(ptr, half, two.size()), ptr);
-        assert_eq!(alloc.heap.0.oom_handler.0 .3, calls);
-        check(ptr, half.size(), 21);
-        fill(ptr, two.size(), 21);
-        assert_flush(&alloc);
-        assert_eq!(alloc.realloc(ptr, two, three.size()), ptr);
-        assert_eq!(alloc.heap.0.oom_handler.0 .3, calls);
-        check(ptr, two.size(), 21);
-        fill(ptr, three.size(), 21);
-        let four = layout(4 * 1024 * 1024, 8);
-        assert_eq!(alloc.realloc(ptr, three, four.size()), ptr);
-        check(ptr, three.size(), 21);
-        fill(ptr, four.size(), 21);
-        alloc.dealloc(ptr, four);
-        let calls = alloc.heap.0.oom_handler.0 .3;
-        let a = layout(1024 * 1024, 8);
-        let p1 = alloc.alloc(a);
-        assert!(!p1.is_null());
-        fill(p1, a.size(), 41);
-        let p2 = alloc.alloc_zeroed(a);
-        assert!(!p2.is_null());
-        check_zero(p2, a.size());
-        assert_eq!(alloc.heap.0.oom_handler.0 .3, calls);
-        check(p1, a.size(), 41);
-        for (p, l, seed) in extras {
-            check(p, l.size(), seed);
-            alloc.dealloc(p, l);
-        }
-        alloc.dealloc(p1, a);
-        alloc.dealloc(p2, a);
-    }
-    #[test]
-    fn realloc_across_256_byte_line_and_failed_grow_preserve_bytes() {
-        let mut alloc = TestAlloc::new(MockPages::new());
-        for (old_size, new_size, seed) in [
-            (64usize, 512usize, 51u64),
-            (256, 257, 52),
-            (128, 1024 * 1024, 53),
-            (1024, 128, 54),
-            (257, 256, 55),
-        ] {
-            let old = layout(old_size, 8);
-            let p = alloc.alloc(old);
-            assert!(!p.is_null());
-            fill(p, old_size, seed);
-            let moved = alloc.realloc(p, old, new_size);
-            assert!(!moved.is_null());
-            check(moved, old_size.min(new_size), seed);
-            alloc.dealloc(moved, layout(new_size, 8));
-        }
-        let big = layout(2 * 1024 * 1024, 8);
-        let big_ptr = alloc.alloc(big);
-        assert!(!big_ptr.is_null());
-        fill(big_ptr, big.size(), 56);
-        let small = alloc.realloc(big_ptr, big, 128);
-        assert!(!small.is_null());
-        check(small, 128, 56);
-        let calls = alloc.heap.0.oom_handler.0 .3;
-        let reuse = alloc.alloc(big);
-        assert!(!reuse.is_null());
-        assert_eq!(alloc.heap.0.oom_handler.0 .3, calls);
-        fill(reuse, big.size(), 57);
-        check(reuse, big.size(), 57);
-        alloc.dealloc(small, layout(128, 8));
-        alloc.dealloc(reuse, big);
-        let live_small = layout(128, 8);
-        let p_small = alloc.alloc(live_small);
-        assert!(!p_small.is_null());
-        fill(p_small, 128, 58);
-        let live_big = layout(2 * 1024 * 1024, 8);
-        let p_big = alloc.alloc(live_big);
-        assert!(!p_big.is_null());
-        fill(p_big, live_big.size(), 59);
-        let used = alloc.heap.0.oom_handler.0 .1;
-        alloc.heap.0.oom_handler.0 .2 = used;
-        assert!(alloc
-            .realloc(p_small, live_small, 2 * 1024 * 1024)
-            .is_null());
-        check(p_small, 128, 58);
-        assert!(alloc.realloc(p_big, live_big, 3 * 1024 * 1024).is_null());
-        check(p_big, live_big.size(), 59);
-        fill(p_small, 128, 60);
-        check(p_small, 128, 60);
-        alloc.dealloc(p_small, live_small);
-        alloc.dealloc(p_big, live_big);
-    }
-    #[test]
-    fn pinned_move_copies_before_freeing_and_preserves_every_live_block() {
-        let mut alloc = TestAlloc::new(MockPages::new());
-        let mut live = Vec::new();
-        for (i, kib) in [4usize, 8, 16, 24, 32, 48, 64, 128].iter().enumerate() {
-            let (size, l) = (kib << 10, layout(kib << 10, 8));
-            let p = alloc.alloc(l);
-            assert!(!p.is_null());
-            fill(p, size, 100 + i as u64);
-            live.push((p, l, 100 + i as u64));
-        }
-        let tail_layout = layout(2 * 1024 * 1024, 8);
-        let tail = alloc.alloc(tail_layout);
-        assert!(!tail.is_null());
-        fill(tail, tail_layout.size(), 71);
-        let pinned_layout = layout(2 * 1024 * 1024 + 512 * 1024, 8);
-        let pinned = alloc.alloc(pinned_layout);
-        assert!(!pinned.is_null() && (pinned as usize) > (tail as usize));
-        fill(pinned, pinned_layout.size(), 72);
-        live.push((pinned, pinned_layout, 72));
-        let moved = alloc.realloc(tail, tail_layout, 3 * 1024 * 1024);
-        assert!(!moved.is_null() && moved != tail);
-        check(moved, tail_layout.size(), 71);
-        let moved_layout = layout(3 * 1024 * 1024, 8);
-        fill(moved, moved_layout.size(), 71);
-        live.push((moved, moved_layout, 71));
-        let calls = alloc.heap.0.oom_handler.0 .3;
-        let tiny = layout(64, 8);
-        let slot = alloc.alloc(tiny);
-        assert!(!slot.is_null());
-        fill(slot, 64, 73);
-        live.push((slot, tiny, 73));
-        for (kib, seed) in [(512usize, 81u64), (256, 82), (128, 83), (64, 84)] {
-            let (size, l) = (kib << 10, layout(kib << 10, 8));
-            let p = alloc.alloc(l);
-            assert!(!p.is_null());
-            fill(p, size, seed);
-            live.push((p, l, seed));
-        }
-        assert_eq!(alloc.heap.0.oom_handler.0 .3, calls);
-        check_all(&live);
-        for (p, l, _) in live {
-            alloc.dealloc(p, l);
-        }
-    }
-    #[test]
-    fn pinned_move_grows_in_place_without_extra_reserve() {
-        let mut alloc = TestAlloc::new(MockPages::new());
-        let tail_layout = layout(4 * 1024 * 1024, 8);
-        let tail = alloc.alloc(tail_layout);
-        assert!(!tail.is_null());
-        fill(tail, tail_layout.size(), 111);
-        let pin_layout = layout(2 * 1024 * 1024, 8);
-        let pin = alloc.alloc(pin_layout);
-        assert!(!pin.is_null() && (pin as usize) > (tail as usize));
-        fill(pin, pin_layout.size(), 112);
-        let before_bytes = alloc.heap.0.oom_handler.0.total_bytes();
-        let five = layout(5 * 1024 * 1024, 8);
-        let moved = alloc.realloc(tail, tail_layout, five.size());
-        let after_bytes = alloc.heap.0.oom_handler.0.total_bytes();
-        assert!(!moved.is_null() && moved != tail && (moved as usize) > (pin as usize));
-        assert!(after_bytes - before_bytes <= five.size() + WASM_PAGE);
-        assert_flush(&alloc);
-        check(moved, tail_layout.size(), 111);
-        fill(moved, five.size(), 111);
-        let calls = alloc.heap.0.oom_handler.0 .3;
-        let hole_layout = layout(3 * 1024 * 1024, 8);
-        let hole = alloc.alloc(hole_layout);
-        assert!(!hole.is_null() && (hole as usize) < (pin as usize));
-        assert_eq!(alloc.heap.0.oom_handler.0 .3, calls);
-        fill(hole, hole_layout.size(), 113);
-        let six = layout(6 * 1024 * 1024, 8);
-        let grown = alloc.realloc(moved, five, six.size());
-        assert_eq!(grown, moved);
-        assert_flush(&alloc);
-        check(grown, five.size(), 111);
-        check(pin, pin_layout.size(), 112);
-        check(hole, hole_layout.size(), 113);
-        alloc.dealloc(grown, six);
-        alloc.dealloc(hole, hole_layout);
-        alloc.dealloc(pin, pin_layout);
-    }
-    #[test]
-    fn grow_failure_and_oversized_requests_keep_heap_usable() {
-        let mut alloc = TestAlloc::new(MockPages::new());
-        let (live1_layout, live2_layout) = (layout(4 * 1024, 8), layout(64 * 1024, 8));
-        let live1 = alloc.alloc(live1_layout);
-        let live2 = alloc.alloc(live2_layout);
-        assert!(!live1.is_null() && !live2.is_null());
-        fill(live1, live1_layout.size(), 91);
-        fill(live2, live2_layout.size(), 92);
-        let hole_layout = layout(4 * 1024 * 1024, 8);
-        let hole = alloc.alloc(hole_layout);
-        assert!(!hole.is_null());
-        let tail_layout = layout(2 * 1024 * 1024, 8);
-        let tail = alloc.alloc(tail_layout);
-        assert!(!tail.is_null());
-        fill(tail, tail_layout.size(), 93);
-        alloc.dealloc(hole, hole_layout);
-        let max_layout = layout(isize::MAX as usize, 1);
-        assert!(alloc.alloc(max_layout).is_null());
-        assert!(alloc.alloc_zeroed(max_layout).is_null());
-        for size in [isize::MAX as usize + 1, usize::MAX, usize::MAX - WASM_PAGE] {
-            assert!(alloc.realloc(live2, live2_layout, size).is_null());
-            assert!(alloc.realloc(tail, tail_layout, size).is_null());
-        }
-        check(live1, live1_layout.size(), 91);
-        check(live2, live2_layout.size(), 92);
-        check(tail, tail_layout.size(), 93);
-        fill(tail, tail_layout.size(), 95);
-        check(tail, tail_layout.size(), 95);
-        let shrunk = alloc.realloc(tail, tail_layout, 1024 * 1024);
-        assert_eq!(shrunk, tail);
-        check(tail, 1024 * 1024, 95);
-        let regrown = alloc.realloc(tail, layout(1024 * 1024, 8), tail_layout.size());
-        assert_eq!(regrown, tail);
-        check(tail, 1024 * 1024, 95);
-        fill(tail, tail_layout.size(), 95);
-        let used = alloc.heap.0.oom_handler.0 .1;
-        alloc.heap.0.oom_handler.0 .2 = used;
-        let moved = alloc.realloc(tail, tail_layout, 3 * 1024 * 1024);
-        assert!(!moved.is_null() && moved != tail);
-        check(moved, tail_layout.size(), 95);
-        check_all(&[(live1, live1_layout, 91), (live2, live2_layout, 92)]);
-        alloc.dealloc(moved, layout(3 * 1024 * 1024, 8));
-        alloc.dealloc(live1, live1_layout);
-        alloc.dealloc(live2, live2_layout);
-    }
-    #[test]
-    fn two_large_blocks_grow_together_preserving_all_bytes() {
-        let mut alloc = TestAlloc::new(MockPages::new());
-        let mut a_layout = layout(256 * 1024, 8);
-        let mut a = alloc.alloc(a_layout);
-        fill(a, a_layout.size(), 61);
-        let mut b_layout = layout(256 * 1024, 8);
-        let mut b = alloc.alloc(b_layout);
-        fill(b, b_layout.size(), 62);
-        let s1_layout = layout(16 * 1024, 8);
-        let s1 = alloc.alloc(s1_layout);
-        fill(s1, s1_layout.size(), 63);
-        let s2_layout = layout(128 * 1024, 8);
-        let s2 = alloc.alloc(s2_layout);
-        fill(s2, s2_layout.size(), 64);
-        for shift in [19u32, 20, 21, 22] {
-            let size = 1usize << shift;
-            let next = alloc.realloc(a, a_layout, size);
-            assert!(!next.is_null());
-            check(next, a_layout.size(), 61);
-            fill(next, size, 61);
-            a = next;
-            a_layout = layout(size, 8);
-            check(b, b_layout.size(), 62);
-            check(s1, s1_layout.size(), 63);
-            check(s2, s2_layout.size(), 64);
-            let next = alloc.realloc(b, b_layout, size);
-            assert!(!next.is_null());
-            check(next, b_layout.size(), 62);
-            fill(next, size, 62);
-            b = next;
-            b_layout = layout(size, 8);
-            check(a, a_layout.size(), 61);
-            check(b, b_layout.size(), 62);
-            check(s1, s1_layout.size(), 63);
-            check(s2, s2_layout.size(), 64);
-        }
-        alloc.dealloc(a, a_layout);
-        alloc.dealloc(b, b_layout);
-        alloc.dealloc(s1, s1_layout);
-        alloc.dealloc(s2, s2_layout);
-    }
-    fn next_rand(state: &mut u64) -> u64 {
-        *state ^= *state << 13;
-        *state ^= *state >> 7;
-        *state ^= *state << 17;
-        *state
-    }
-    fn random_size(r: u64) -> usize {
-        match r % 1000 {
-            0 => 256 * 1024 + (r as usize % (3 * 1024 * 1024 - 256 * 1024)),
-            1..=120 => 4096 + (r as usize % (60 * 1024)),
-            _ => 16 + (r as usize % 4080),
-        }
-    }
-    #[test]
-    fn random_alloc_realloc_free_calloc_preserves_every_byte() {
-        let mut alloc = TestAlloc::new(MockPages::new());
-        let aligns = [1usize, 4, 8, 16, 64, 512, 16384];
-        let mut state = 0x1234_5678_9abc_def0u64;
-        let mut live: Vec<(*mut u8, Layout, u64)> = Vec::new();
-        for step in 0..3000usize {
-            let r = next_rand(&mut state);
-            let op = r % 100;
-            if live.is_empty() || (op < 45 && live.len() < 64) {
-                let align = aligns[(r as usize / 100) % aligns.len()];
-                let r2 = next_rand(&mut state);
-                let sizes = [random_size(r2), 3 << 20];
-                let size = sizes[(step == 137) as usize];
-                let (l, seed) = (layout(size, align), step as u64 + 1);
-                let zeroed = op.is_multiple_of(3);
-                let p = alloc.alloc_raw(l, zeroed);
-                assert!(!p.is_null(), "alloc failed at step {step}");
-                let _ = zeroed.then(|| check_zero(p, size));
-                fill(p, size, seed);
-                live.push((p, l, seed));
-                continue;
-            }
-            if op < 75 {
-                let idx = (next_rand(&mut state) as usize) % live.len();
-                let (old_ptr, old_layout, old_seed) = live[idx];
-                let delta = step % 37 == 0 || idx == live.len() - 1 && step % 11 == 0;
-                let candidate = random_size(next_rand(&mut state));
-                let shrink =
-                    old_layout.size() > candidate && next_rand(&mut state).is_multiple_of(2);
-                let shrink_size =
-                    old_layout.size() - (next_rand(&mut state) as usize % old_layout.size());
-                let delta_size = old_layout.size() + 4 + (r as usize % 13);
-                let new_size = [shrink_size, candidate][shrink as usize];
-                let new_size = [new_size, delta_size][delta as usize].max(16);
-                let moved = alloc.realloc(old_ptr, old_layout, new_size);
-                assert!(!moved.is_null(), "realloc failed at step {step}");
-                check(moved, old_layout.size().min(new_size), old_seed);
-                fill(moved, new_size, old_seed);
-                live[idx] = (moved, layout(new_size, old_layout.align()), old_seed);
-                check_all(&live);
-                continue;
-            }
-            let idx = (next_rand(&mut state) as usize) % live.len();
-            let (ptr, l, seed) = live.swap_remove(idx);
-            check(ptr, l.size(), seed);
-            alloc.dealloc(ptr, l);
-            check_all(&live);
-        }
-        check_all(&live);
-        for (ptr, l, _) in live {
-            alloc.dealloc(ptr, l);
-        }
+        let dst = self.0.oom_handler.ptr_at(new_base);
+        // SAFETY: `old_top.base` is live for `old_layout.size()` bytes and `dst` lies above
+        // the secondary span, so the source and destination do not overlap.
+        unsafe { std::ptr::copy_nonoverlapping(old_top.base, dst, old_layout.size()) };
+        note_slide(old_layout.size());
+        // SAFETY: the old top block is live and disjoint from all talc spans.
+        // Claiming it returns the freed region to talc's free lists.
+        let _ = unsafe { self.0.claim(Span::new(old_top.base, old_top.end)) };
+        let end = self.0.oom_handler.ptr_at(new_end);
+        self.0.oom_handler.4 = TopBlock {
+            base: dst,
+            size: new_size,
+            end,
+            align: old_layout.align(),
+            at_end: true,
+            gap_touched: false,
+        };
+        dst
     }
 }
+#[cfg(test)]
+#[path = "talc_heap_tests.rs"]
+mod tests;

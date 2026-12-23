@@ -719,18 +719,31 @@ fn growing_a_heap_copies_little_of_it_and_never_adds_much_at_once() {
     let page = PAGE_GRANULES as usize;
     // Megabytes of cells, how often they moved on the way there and how many were copied.
     // The last one took 31 moves and 602 MiB when a large heap grew in steps of 2 MiB.
-    for (goal, moves, copied) in [(2, 7, 2), (16, 10, 16), (48, 12, 64), (49, 13, 112)] {
+    for (goal, moves, copied, final_mb) in [
+        (2, 7, 2, 2),
+        (4, 8, 4, 4),
+        (16, 14, 58, 16),
+        (48, 30, 554, 48),
+        (49, 31, 602, 50),
+    ] {
         let (mut len, mut times, mut sum) = (page, 0, 0);
         while len < goal * MB {
             let added = growth(len, page);
-            assert!(added >= page && added <= 16 * MB, "{len}");
+            assert!(added >= page && added <= 2 * MB, "{len}");
             times += 1;
             sum += len;
             len += added;
         }
-        assert_eq!((times, sum.div_ceil(MB)), (moves, copied), "{goal}");
+        assert_eq!(
+            (times, sum.div_ceil(MB), len),
+            (moves, copied, final_mb * MB),
+            "{goal}"
+        );
     }
     assert_eq!(growth(0, page), page);
+    assert_eq!(growth(2 * MB, page), 2 * MB);
+    assert_eq!(growth(4 * MB, page), 2 * MB);
+    assert_eq!(growth(page, 4 * MB), 4 * MB);
 }
 
 #[test]

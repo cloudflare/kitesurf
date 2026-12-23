@@ -58,9 +58,22 @@ pub const PAGE_GRANULES: u32 = 1024;
 pub const PAGE_SHIFT: u32 = 10;
 /// Sentinel class for the reserved page zero.
 const PAGE_RESERVED: u8 = 0xFF;
-/// The slab doubles until that would add more than this. The old and the new cells are in memory
-/// together while they are copied, and everything in a Worker has to fit into 128 MiB.
-const MAX_GROWTH_GRANULES: usize = 16 * 1024 * 1024 / GRANULE_BYTES;
+/// The slab grows in steps of at most 2 MiB. Small steps limit unused tail room while the
+/// allocator extends the slab at the top of Wasm linear memory.
+const MAX_GROWTH_GRANULES: usize = 2 * 1024 * 1024 / GRANULE_BYTES;
+/// The base address of the cell table, or zero before its first growth. The allocator uses
+/// this hint to keep the table at the top of Wasm linear memory.
+pub static CELL_TABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Returns the cell table's last known base address, or zero before its first growth,
+/// for the Wasm allocator to recognize the block that stays at the top of memory.
+pub fn cell_table_hint() -> usize {
+    CELL_TABLE.load(core::sync::atomic::Ordering::Relaxed)
+}
+/// Clears the cell-table hint when the table is released so a reused address is not mistaken
+/// for a new cell table by the Wasm allocator.
+pub fn clear_cell_table_hint() {
+    CELL_TABLE.store(0, core::sync::atomic::Ordering::Relaxed);
+}
 /// Minimum GC trigger threshold.
 pub const MIN_GC_THRESHOLD: usize = 512 * 1024;
 
@@ -790,7 +803,11 @@ impl Heap {
     fn reserve_granules(&mut self, additional: usize) {
         let len = self.cells.len();
         if len + additional > self.cells.capacity() {
+            let hint = self.cells.as_ptr() as usize;
+            CELL_TABLE.store(hint, core::sync::atomic::Ordering::Relaxed);
             self.cells.reserve_exact(growth(len, additional));
+            let current = self.cells.as_ptr() as usize;
+            CELL_TABLE.store(current, core::sync::atomic::Ordering::Relaxed);
         }
     }
 

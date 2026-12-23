@@ -12,12 +12,6 @@ use crate::value::{ElementsId, ShapeId, StringId, Value};
 use crate::vm::Vm;
 
 impl Heap {
-    /// Returns the raw base pointer and granule count of the linear cell slab.
-    #[inline]
-    pub fn cells_raw(&self) -> (*const [u64; 2], usize) {
-        (self.cells.as_ptr(), self.cells.len())
-    }
-
     /// Returns the direct `PackedI32` buffer pointer and length when backed by i32 elements.
     #[inline]
     pub fn elements_i32_raw(&self, id: ElementsId) -> Option<(*const i32, usize)> {
