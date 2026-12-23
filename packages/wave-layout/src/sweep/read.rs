@@ -217,7 +217,7 @@ impl<'a> ReadStyles<'a> {
         None
     }
 
-    fn style(&self, record: u32) -> Option<&BoxStyle> {
+    pub(super) fn style(&self, record: u32) -> Option<&BoxStyle> {
         let id = *self.ids.get(record as usize)?;
         if id == u32::MAX {
             return None;
@@ -263,11 +263,11 @@ impl<'a> RecordView<'a> {
         }
     }
 
-    fn block(&self, piece: RecordPiece) -> Option<&'a BlockRecord> {
+    pub(super) fn block(&self, piece: RecordPiece) -> Option<&'a BlockRecord> {
         self.records.blocks.get(piece.0)
     }
 
-    fn style(&self, record: u32) -> Option<&BoxStyle> {
+    pub(super) fn style(&self, record: u32) -> Option<&BoxStyle> {
         self.styles.style(record)
     }
 

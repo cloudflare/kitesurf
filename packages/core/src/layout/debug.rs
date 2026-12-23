@@ -18,6 +18,7 @@ use wave_layout::sweep::GeneratedProbe;
 use wave_layout::sweep::IntrinsicProbe;
 use wave_layout::sweep::LinesProbe;
 use wave_layout::sweep::ReadProbe;
+use wave_layout::sweep::ReadTransformProbe;
 use wave_layout::sweep::SweepProbe;
 use wave_layout::sweep::TableProbe;
 use wave_layout::{BoxId, LayoutEngine};
@@ -605,6 +606,15 @@ impl DomHandle {
         let mut doc = self.doc.borrow_mut();
         let doc = &mut *doc;
         ReadProbe::new(&mut doc.layout, &doc.dom, &mut doc.text).into_report()
+    }
+
+    /// Compare transforms and sticky offsets read from the sweep's records.
+    #[wasm_bindgen(js_name = "debugReadTransform")]
+    pub fn debug_read_transform(&self) -> String {
+        self.ensure_layout();
+        let mut doc = self.doc.borrow_mut();
+        let doc = &mut *doc;
+        ReadTransformProbe::new(&mut doc.layout, &doc.dom, &mut doc.text).into_report()
     }
 
     /// Compare the generated text walker of `wave_layout::sweep` with the layout of the page.

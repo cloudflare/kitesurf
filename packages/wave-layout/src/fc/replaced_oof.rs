@@ -1729,7 +1729,7 @@ pub(crate) fn axis_start_is_physical_end(
     }
 }
 
-fn absolute_length(value: LengthPctAuto) -> Option<f32> {
+pub(crate) fn absolute_length(value: LengthPctAuto) -> Option<f32> {
     match value {
         LengthPctAuto::Calc { px, pct } if pct == 0.0 => Some(px),
         _ => value.resolve(None),

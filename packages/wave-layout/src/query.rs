@@ -86,7 +86,7 @@ pub struct HitTestResult {
 pub(crate) type Mat = [f32; 6];
 pub(crate) const IDENTITY: Mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
-fn mat_mul(lhs: Mat, rhs: Mat) -> Mat {
+pub(crate) fn mat_mul(lhs: Mat, rhs: Mat) -> Mat {
     let [a1, b1, c1, d1, e1, f1] = lhs;
     let [a2, b2, c2, d2, e2, f2] = rhs;
     [
@@ -99,7 +99,7 @@ fn mat_mul(lhs: Mat, rhs: Mat) -> Mat {
     ]
 }
 
-fn mat_translate(x: f32, y: f32) -> Mat {
+pub(crate) fn mat_translate(x: f32, y: f32) -> Mat {
     [1.0, 0.0, 0.0, 1.0, x, y]
 }
 
@@ -125,7 +125,7 @@ pub(crate) fn mat_invert(m: Mat) -> Option<Mat> {
     Some([a, b, c, d, e, f])
 }
 
-fn transform_about(t: Mat, ox: f32, oy: f32) -> Mat {
+pub(crate) fn transform_about(t: Mat, ox: f32, oy: f32) -> Mat {
     mat_mul(mat_translate(ox, oy), mat_mul(t, mat_translate(-ox, -oy)))
 }
 
@@ -154,26 +154,26 @@ enum RectTransform {
     Projective([f32; 16]),
 }
 
-fn mat4_identity() -> [f32; 16] {
+pub(crate) fn mat4_identity() -> [f32; 16] {
     [
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ]
 }
 
-fn mat4_from_affine(m: Mat) -> [f32; 16] {
+pub(crate) fn mat4_from_affine(m: Mat) -> [f32; 16] {
     [
         m[0], m[1], 0.0, 0.0, m[2], m[3], 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, m[4], m[5], 0.0, 1.0,
     ]
 }
 
-fn conjugate_mat4_about(matrix: &[f32; 16], ox: f32, oy: f32) -> [f32; 16] {
+pub(crate) fn conjugate_mat4_about(matrix: &[f32; 16], ox: f32, oy: f32) -> [f32; 16] {
     mul_mat4(
         &translate_mat4(ox, oy, 0.0),
         &mul_mat4(matrix, &translate_mat4(-ox, -oy, 0.0)),
     )
 }
 
-fn project_mat4_rect(matrix: &[f32; 16], local: PhysicalRect) -> Option<PhysicalRect> {
+pub(crate) fn project_mat4_rect(matrix: &[f32; 16], local: PhysicalRect) -> Option<PhysicalRect> {
     let x0 = local.x;
     let y0 = local.y;
     let x1 = local.x + local.width;
@@ -1478,7 +1478,7 @@ fn sticky_scrollport_size(
     Some(if size > 0.0 { size } else { fallback })
 }
 
-fn resolve_sticky_inset(value: LengthPctAuto, basis: Option<f32>) -> Option<f32> {
+pub(crate) fn resolve_sticky_inset(value: LengthPctAuto, basis: Option<f32>) -> Option<f32> {
     let resolved = value.resolve(basis)?;
     resolved.is_finite().then_some(resolved)
 }
@@ -1541,7 +1541,7 @@ fn resolve_sticky_offset(
     );
     Some(point(dx, dy))
 }
-fn axis_shift(
+pub(crate) fn axis_shift(
     (static_pos, size, start, mut end): (f32, f32, Option<f32>, Option<f32>),
     (port_start, port_end): (f32, f32),
     (cb_start, cb_end): (f32, f32),
