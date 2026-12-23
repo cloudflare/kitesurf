@@ -202,7 +202,34 @@ impl Sweep<'_, '_> {
         style: u32,
         used: Used,
     ) -> Result<u32, String> {
-        self.nested(node, style, parent, used)
+        let own = &self.styles.get(style).style;
+        if !matches!(own.display, DisplayMode::Table | DisplayMode::InlineTable)
+            || own.direction != Direction::Ltr
+        {
+            return self.nested(node, style, parent, used);
+        }
+        let id = self.islands.layout.box_id(node).ok_or("noBox")?;
+        let (parent_width, parent_height) = self
+            .state
+            .frames
+            .last()
+            .map_or((self.doc.viewport().width, None), |frame| {
+                (frame.used.width, frame.used.pct_height)
+            });
+        let mut space = ConstraintSpace::for_viewport(
+            self.doc.viewport().width,
+            self.doc.viewport().height,
+            WritingMode::HorizontalTb,
+            own.direction,
+            self.doc.is_quirks_mode(),
+        );
+        space.pct_inline = Some(parent_width);
+        space.pct_block = parent_height;
+        space.fixed_block = None;
+        space.available.inline = parent_width;
+        space.available.block = parent_height.unwrap_or(0.0);
+        space.fixed_inline = Some(parent_width);
+        self.container(id, parent, used, &space)
     }
 
     /// The size, baselines and style hash of a replaced element from its DOM node and style.
@@ -925,12 +952,18 @@ impl<'a> Sweep<'a, '_> {
                             return Err("quirky".to_string());
                         }
                         if let Some(b) = space.border_override {
-                            let border = child.style.border.map(|v| v.max(0.0));
-                            used.edge_left += b[3] - border[3];
-                            used.top_parts = (b[0], used.top_parts.1);
-                            used.edge_top = used.top_parts.1 + b[0];
-                            used.edges_x += (b[3] + b[1]) - (border[3] + border[1]);
-                            used.edges_y += (b[0] + b[2]) - (border[0] + border[2]);
+                            let basis = space.pct_inline.unwrap_or(0.0);
+                            let p = child
+                                .style
+                                .padding
+                                .map(|v| v.resolve_or_zero(Some(basis)).max(0.0));
+                            used.edge_left = b[3] + p[3];
+                            used.edge_top = b[0] + p[0];
+                            used.top_parts = (b[0], p[0]);
+                            used.edges_x = p[1] + p[3] + b[1] + b[3];
+                            used.edges_y = p[0] + p[2] + b[0] + b[2];
+                            used.has_top_edge = b[0] != 0.0 || p[0] != 0.0;
+                            used.has_bottom_edge = b[2] != 0.0 || p[2] != 0.0;
                         }
                     }
                     if child.node.kind == BoxKind::TableCell {
