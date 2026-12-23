@@ -477,6 +477,37 @@ import {
 } from "./dom-shim.js";
 import type { BuildDocumentResult } from "./dom-shim.js";
 import { ksInternals } from "./internals.ts";
+import {
+  createDomDebugSurface,
+  nativeCaretFromPoint,
+  nativeClearIframeImage,
+  nativeElementAtDocumentPoint,
+  nativeElementFromPoint,
+  nativeElementsFromPoint,
+  nativeGetBoundingClientRect,
+  nativeHasPendingCriticalResources,
+  nativeInkRect,
+  nativeMatchesInSubtreeBytes,
+  nativeNodeScrollInfo,
+  nativeOffsetMetrics,
+  nativePinnedRects,
+  nativePseudoKindAtPoint,
+  nativeQuerySelector,
+  nativeRenderRbiResources,
+  nativeRenderScene,
+  nativeRenderSceneClip,
+  nativeRenderSceneClipRaw,
+  nativeRenderSceneInlineResources,
+  nativeRenderSceneStats,
+  nativeResolveLayout,
+  nativeSetColorScheme,
+  nativeSetIframeImage,
+  nativeSetMediaType,
+  nativeSetViewport,
+  nativeStartPdfSceneStream,
+  nativeStickyShift,
+  nativeTakeDamageSummary,
+} from "./native-dom.ts";
 
 import type { IsolateKillMarker } from "@kitesurf/jsrpc-types/shared";
 
@@ -488,12 +519,6 @@ const nativePhaseNow: () => number =
   typeof ksGlobal.performance?.now === "function"
     ? ksGlobal.performance.now.bind(ksGlobal.performance)
     : ksGlobal.Date.now.bind(ksGlobal.Date);
-const nativeSetIframeImage = DomHandle.prototype.setIframeImage;
-const nativeClearIframeImage = DomHandle.prototype.clearIframeImage;
-// Selector text can come from a sheet the page cannot read. Hold the prototype method so a page
-// that shadows the instance's copy (domDebug is reachable from page code) cannot answer for it.
-const nativeMatchesInSubtreeBytes = DomHandle.prototype.matchesInSubtreeBytes;
-
 // Bounds the pre-DCL wait for document.write'd scripts: long enough for a
 // loader's dependency chain, short enough that a dead origin can't hold DCL.
 const WRITTEN_SCRIPT_DRAIN_MS = 10_000;
@@ -2257,7 +2282,7 @@ const MAX_SCENE_CLIP_DIMENSION_PX = 2_560;
 function readInkRect(paint: DomHandle, id: number): number[] | undefined {
   let rect: Float64Array | undefined;
   try {
-    rect = paint.inkRect(id);
+    rect = nativeApply(nativeInkRect, paint, [id]);
   } catch {
     return undefined;
   }
@@ -2276,7 +2301,7 @@ function readPinnedRects(paint: DomHandle): Map<number, number[]> | undefined {
   const PINNED_RECT_VALUES_PER_RECORD = 5;
   let rectData: Float64Array | undefined;
   try {
-    rectData = paint.pinnedRects();
+    rectData = nativeApply(nativePinnedRects, paint, []);
   } catch {
     return undefined;
   }
@@ -2416,11 +2441,11 @@ function partialDamageFailure(skipReason: string): PartialDamageRead {
 
 function readPartialDamageSummary(paint: DomHandle, epochDamage: Set<number>): PartialDamageRead {
   try {
-    if (typeof paint.takeDamageSummary !== "function") return partialDamageFailure("noWasmEntry");
+    if (typeof nativeTakeDamageSummary !== "function") return partialDamageFailure("noWasmEntry");
     try {
-      if (typeof paint.resolveLayout === "function") paint.resolveLayout();
+      if (typeof nativeResolveLayout === "function") nativeApply(nativeResolveLayout, paint, []);
     } catch {}
-    const raw = paint.takeDamageSummary() || "";
+    const raw = nativeApply(nativeTakeDamageSummary, paint, []) || "";
     const summaryValue: unknown = raw ? JSON.parse(raw) : null;
     if (!summaryValue) return partialDamageFailure("noSummary");
     if (!isObjectRecord(summaryValue)) return partialDamageFailure("layoutDamage:");
@@ -2540,7 +2565,7 @@ function partialDamageClip(options: PartialDamageRectOptions): PartialDamageRect
   for (const id of options.candidates) {
     let rawRect: unknown;
     try {
-      rawRect = options.paint.getBoundingClientRect(id);
+      rawRect = nativeApply(nativeGetBoundingClientRect, options.paint, [id]);
     } catch {
       ok = false;
       break;
@@ -2969,11 +2994,11 @@ function mouseTargetAtPoint(
     const paint = ensurePaintDom();
     if (!paint) return null;
     try {
-      if (typeof paint.resolveLayout === "function") paint.resolveLayout();
+      if (typeof nativeResolveLayout === "function") nativeApply(nativeResolveLayout, paint, []);
     } catch {}
     let paintHitId: unknown;
     try {
-      paintHitId = paint.elementAtDocumentPoint(hitX, hitY);
+      paintHitId = nativeApply(nativeElementAtDocumentPoint, paint, [hitX, hitY]);
     } catch {
       invalidatePaintDom();
       paintHitId = -1;
@@ -2985,11 +3010,11 @@ function mouseTargetAtPoint(
       targetEl &&
       eventType !== "mousemove" &&
       eventType !== "wheel" &&
-      typeof paint.pseudoKindAtPoint === "function" &&
+      typeof nativePseudoKindAtPoint === "function" &&
       typeof targetEl.pseudo === "function"
     ) {
       try {
-        const kind = paint.pseudoKindAtPoint(hitX, hitY);
+        const kind = nativeApply(nativePseudoKindAtPoint, paint, [hitX, hitY]);
         if (kind === 1 || kind === 2) {
           event.pseudoTarget = targetEl.pseudo(kind === 1 ? "::before" : "::after");
         }
@@ -3088,13 +3113,13 @@ function updateCaretFromMouse(
 ): void {
   try {
     const paint = ensurePaintDom();
-    if (!paint || typeof paint.caretFromPoint !== "function") return;
+    if (!paint || typeof nativeCaretFromPoint !== "function") return;
     // wasm-bindgen types this result as `any`; Rust returns null or [node id, offset].
     const caretPosition = readCaretPosition(
-      paint.caretFromPoint(
+      nativeApply(nativeCaretFromPoint, paint, [
         caretX(clientX, clientY, eventType) + state.scrollX,
         clientY + state.scrollY,
-      ),
+      ]),
     );
     if (!caretPosition) return;
     updateCaretSelection(
@@ -3847,7 +3872,7 @@ function attributesFromNodeInfo(info: unknown): unknown[] | undefined {
 function prepareCachedPaint(paint: DomHandle, fresh: boolean): void {
   if (fresh) return;
   try {
-    if (typeof paint.resolveLayout === "function") paint.resolveLayout();
+    if (typeof nativeResolveLayout === "function") nativeApply(nativeResolveLayout, paint, []);
   } catch {}
 }
 
@@ -4179,6 +4204,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       // Null it now: the next document arrives after an await, and a reader in that window would
       // otherwise see a freed handle that still compares equal to itself.
       state.dom = null;
+      ksInternals.domDebug = undefined;
     }
     state.pageUrl = safeUrl;
     state.documentUrl = safeUrl;
@@ -4337,7 +4363,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         internalState.viewportH = viewportHeight;
       } catch {}
       try {
-        state.dom.setViewport(viewportWidth, viewportHeight);
+        nativeApply(nativeSetViewport, state.dom, [viewportWidth, viewportHeight]);
       } catch {}
     }
     if (
@@ -4349,7 +4375,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         state.dom.setLayoutMode(navigateOptions.layoutMode);
       } catch {}
     }
-    ksInternals.domDebug = state.dom;
+    ksInternals.domDebug = createDomDebugSurface(navigateDom);
     state.scrollX = 0;
     state.scrollY = 0;
     invalidatePaintDom();
@@ -4536,7 +4562,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           const paint = geometryDom();
           if (!paint) return null;
           try {
-            return rectWithScrollOffset(paint.getBoundingClientRect(authId));
+            return rectWithScrollOffset(nativeApply(nativeGetBoundingClientRect, paint, [authId]));
           } catch {
             invalidatePaintDom();
             return null;
@@ -4547,7 +4573,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           const paint = geometryDom();
           if (!paint) return null;
           try {
-            return paint.nodeScrollInfo(authId);
+            return nativeApply(nativeNodeScrollInfo, paint, [authId]);
           } catch {
             invalidatePaintDom();
             return null;
@@ -4558,7 +4584,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           const paint = geometryDom();
           if (!paint) return null;
           try {
-            return paint.offsetMetrics(authId);
+            return nativeApply(nativeOffsetMetrics, paint, [authId]);
           } catch {
             invalidatePaintDom();
             return null;
@@ -4569,7 +4595,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           const paint = geometryDom();
           if (!paint) return null;
           try {
-            return paint.stickyShift(authId);
+            return nativeApply(nativeStickyShift, paint, [authId]);
           } catch {
             invalidatePaintDom();
             return null;
@@ -4579,7 +4605,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           const paint = ensurePaintDom();
           if (!paint) return -1;
           try {
-            const id = paint.elementFromPoint(x + state.scrollX, y + state.scrollY);
+            const id = nativeApply(nativeElementFromPoint, paint, [
+              x + state.scrollX,
+              y + state.scrollY,
+            ]);
             return typeof id === "number" && id >= 0 ? id : -1;
           } catch {
             invalidatePaintDom();
@@ -4590,7 +4619,11 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           const paint = ensurePaintDom();
           if (!paint || paint.layoutMode?.() === "off") return null;
           try {
-            return Array.from(paint.elementsFromPoint(x + state.scrollX, y + state.scrollY));
+            const hit = nativeApply(nativeElementsFromPoint, paint, [
+              x + state.scrollX,
+              y + state.scrollY,
+            ]);
+            return Array.from(hit);
           } catch {
             invalidatePaintDom();
             return null;
@@ -4859,9 +4892,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       let cssWaits = 0;
       for (;;) {
         let pending = false;
-        if (state.dom && typeof state.dom.hasPendingCriticalResources === "function") {
+        if (state.dom && typeof nativeHasPendingCriticalResources === "function") {
           try {
-            pending = !!state.dom.hasPendingCriticalResources();
+            pending = !!nativeApply(nativeHasPendingCriticalResources, state.dom, []);
           } catch {}
         }
         if (!pending || Date.now() >= cssDeadline) break;
@@ -5071,9 +5104,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       return true;
     };
     const hasPendingCriticalResources = (): boolean => {
-      if (!state.dom || typeof state.dom.hasPendingCriticalResources !== "function") return false;
+      const dom = state.dom;
+      if (!dom || typeof nativeHasPendingCriticalResources !== "function") return false;
       try {
-        return !!state.dom.hasPendingCriticalResources();
+        return !!nativeApply(nativeHasPendingCriticalResources, dom, []);
       } catch {
         return false;
       }
@@ -5458,6 +5492,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         state.dom.free();
       } catch {}
       state.dom = null;
+      ksInternals.domDebug = undefined;
     }
     invalidatePaintDom();
     state.pageUrl = "";
@@ -6928,7 +6963,7 @@ function queryDomSelectorRead(
     case "querySelector": {
       const selector = String(queryArgs.selector || "");
       try {
-        const id = pageState.dom.querySelector(selector);
+        const id = nativeApply(nativeQuerySelector, pageState.dom, [selector]);
         return { nodeId: id < 0 ? 0 : id } satisfies QueryDomResult<"querySelector">;
       } catch (err) {
         return { nodeId: 0, error: String(err) } satisfies QueryDomResult<"querySelector">;
@@ -7111,7 +7146,7 @@ function queryDomSceneStats(): QueryDomResult<"getSceneStats"> {
   const prepFinishedAt = Date.now();
   let statsJson = "";
   try {
-    statsJson = paint.renderSceneStats(state.scrollX, state.scrollY) || "";
+    statsJson = nativeApply(nativeRenderSceneStats, paint, [state.scrollX, state.scrollY]) || "";
   } catch (e) {
     invalidatePaintDom();
     return {
@@ -7414,8 +7449,13 @@ function renderQueryDomScene(context: QueryDomRecordSceneContext): QueryDomRecor
     const renderScene = rawImages
       ? (...args: Parameters<typeof paint.renderSceneRaw>) =>
           renderSceneRawPooled(paint, memory, ...args)
-      : paint.renderScene.bind(paint);
-    const renderClip = (rawImages ? paint.renderSceneClipRaw : paint.renderSceneClip).bind(paint);
+      : (...args: Parameters<typeof paint.renderScene>) =>
+          nativeApply(nativeRenderScene, paint, args);
+    const renderClip: DomHandle["renderSceneClip"] = rawImages
+      ? (...args: Parameters<DomHandle["renderSceneClip"]>) =>
+          nativeApply(nativeRenderSceneClipRaw, paint, args)
+      : (...args: Parameters<DomHandle["renderSceneClip"]>) =>
+          nativeApply(nativeRenderSceneClip, paint, args);
     if (context.partialPlan.scrollClips.length > 0 && !hasClip) {
       const scrollPatchSet = renderScrollScenePatches(
         renderClip,
@@ -7523,13 +7563,13 @@ function inlineQueryDomSceneResources(
   const { queryArgs, paint } = context;
   let resourceBatch: Uint8Array | null = null;
   const inlineResources = queryArgs.inlineResources === true;
-  if (inlineResources && typeof paint.renderSceneInlineResources === "function") {
+  if (inlineResources && typeof nativeRenderSceneInlineResources === "function") {
     try {
-      const inlineResourceBatch = paint.renderSceneInlineResources(
+      const inlineResourceBatch = nativeApply(nativeRenderSceneInlineResources, paint, [
         scene,
         resourceHashes(queryArgs.haveImages),
         resourceHashes(queryArgs.haveFonts),
-      );
+      ]);
       const INLINE_RESOURCE_CAP = 4 * 1024 * 1024;
       if (
         inlineResourceBatch &&
@@ -7602,12 +7642,12 @@ function queryDomGetPaintResources(
   const fontDataHashes = toU8(queryArgs.fontDataHashes);
   let batch: Uint8Array = new Uint8Array(0);
   try {
-    batch = pageState.dom.renderRbiResources(
+    batch = nativeApply(nativeRenderRbiResources, pageState.dom, [
       new Uint8Array(0),
       new Uint8Array(0),
       imageHashes,
       fontDataHashes,
-    );
+    ]);
   } catch (e) {
     return {
       batch,
@@ -7622,7 +7662,7 @@ function queryDomHasPendingCriticalResources(
 ): QueryDomResult<"hasPendingCriticalResources"> {
   try {
     return {
-      pending: !!pageState.dom.hasPendingCriticalResources(),
+      pending: !!nativeApply(nativeHasPendingCriticalResources, pageState.dom, []),
     } satisfies QueryDomResult<"hasPendingCriticalResources">;
   } catch {
     return {
@@ -7653,20 +7693,20 @@ async function queryDomRecordPdfScenes(
       return { error: "ensurePaintDom returned null" } satisfies QueryDomResult<"recordPdfScenes">;
     }
     prepareCachedPaint(paint, isFreshPaint);
-    if (typeof paint.startPdfSceneStream !== "function") {
+    if (typeof nativeStartPdfSceneStream !== "function") {
       return {
         error: "startPdfSceneStream not exported",
       } satisfies QueryDomResult<"recordPdfScenes">;
     }
 
-    const sceneSource = paint.startPdfSceneStream(
+    const sceneSource = nativeApply(nativeStartPdfSceneStream, paint, [
       paperWidth,
       paperHeight,
       readPdfMargin(queryArgs.marginTop),
       readPdfMargin(queryArgs.marginRight),
       readPdfMargin(queryArgs.marginBottom),
       readPdfMargin(queryArgs.marginLeft),
-    );
+    ]);
     source = sceneSource;
     if (!sceneSource || sceneSource.pageCount === 0) {
       return { error: "empty pdf scene stream" } satisfies QueryDomResult<"recordPdfScenes">;
@@ -7776,7 +7816,7 @@ function queryDomPaintGeometry(
       const paint = ensurePaintDom();
       if (!paint) return { rect: null } satisfies QueryDomResult<"getRect">;
       try {
-        const range: unknown = paint.getBoundingClientRect(id);
+        const range: unknown = nativeApply(nativeGetBoundingClientRect, paint, [id]);
         if (!isWasmBoundingRect(range)) {
           return { rect: null } satisfies QueryDomResult<"getRect">;
         }
@@ -7799,7 +7839,10 @@ function queryDomPaintGeometry(
       const paint = ensurePaintDom();
       if (!paint) return { nodeId: -1 } satisfies QueryDomResult<"elementFromPoint">;
       try {
-        const id = paint.elementFromPoint(clientX + state.scrollX, clientY + state.scrollY);
+        const id = nativeApply(nativeElementFromPoint, paint, [
+          clientX + state.scrollX,
+          clientY + state.scrollY,
+        ]);
         return {
           nodeId: typeof id === "number" && id >= 0 ? id : -1,
         } satisfies QueryDomResult<"elementFromPoint">;
@@ -8043,7 +8086,7 @@ function resolveLayoutViewport(
 ): { width: number; height: number } {
   if (!mobile || !dom) return { width: deviceWidth, height: deviceHeight };
   try {
-    const metaId = dom.querySelector('meta[name="viewport" i]');
+    const metaId = nativeApply(nativeQuerySelector, dom, ['meta[name="viewport" i]']);
     if (metaId < 0) return { width: deviceWidth, height: deviceHeight };
     const attrs = dom.attributeList(metaId)?.attributes;
     if (!Array.isArray(attrs)) return { width: deviceWidth, height: deviceHeight };
@@ -8104,7 +8147,7 @@ function queryDomSetViewport(
   } catch {}
   try {
     if (dimsChanged) {
-      pageState.dom.setViewport(viewportWidth, viewportHeight);
+      nativeApply(nativeSetViewport, pageState.dom, [viewportWidth, viewportHeight]);
     }
     setScrollOffset(state.scrollX, state.scrollY);
     return {
@@ -8135,10 +8178,10 @@ function queryDomSetMediaType(
   const changed = mediaChanged || schemeChanged;
   const quiet = !!(queryArgs && queryArgs.quiet);
   try {
-    pageState.dom.setMediaType(mediaType);
+    nativeApply(nativeSetMediaType, pageState.dom, [mediaType]);
     if (state.paintCacheHandle) {
       try {
-        state.paintCacheHandle.setMediaType(mediaType);
+        nativeApply(nativeSetMediaType, state.paintCacheHandle, [mediaType]);
       } catch {}
     }
     state.currentMediaType = normalised;
@@ -8146,10 +8189,10 @@ function queryDomSetMediaType(
       try {
         setDarkColorScheme(darkColorScheme);
       } catch {}
-      pageState.dom.setColorScheme(darkColorScheme);
+      nativeApply(nativeSetColorScheme, pageState.dom, [darkColorScheme]);
       if (state.paintCacheHandle) {
         try {
-          state.paintCacheHandle.setColorScheme(darkColorScheme);
+          nativeApply(nativeSetColorScheme, state.paintCacheHandle, [darkColorScheme]);
         } catch {}
       }
       state.darkColorScheme = darkColorScheme;
@@ -8761,7 +8804,7 @@ function clippedByAncestor(elementId: number | undefined, r: ViewportRect): bool
   if (typeof elementId !== "number" || !dom || !paint) return false;
   let cur = elementId;
   try {
-    const rootId = dom.querySelector("html");
+    const rootId = nativeApply(nativeQuerySelector, dom, ["html"]);
     for (let hops = 0; hops < MAX_ANCESTOR_STYLE_HOPS; hops++) {
       const parent = dom.parentId(cur);
       if (typeof parent !== "number" || parent < 0 || parent === rootId) return false;
@@ -8775,8 +8818,8 @@ function clippedByAncestor(elementId: number | undefined, r: ViewportRect): bool
 }
 
 function clipsRect(paint: DomHandle, id: number, r: ViewportRect): boolean {
-  const info: unknown = paint.nodeScrollInfo(id);
-  const box = rectWithScrollOffset(paint.getBoundingClientRect(id));
+  const info: unknown = nativeApply(nativeNodeScrollInfo, paint, [id]);
+  const box = rectWithScrollOffset(nativeApply(nativeGetBoundingClientRect, paint, [id]));
   if (typeof info !== "object" || info === null || !box) return false;
   const num = (key: string): number => Number(Reflect.get(info, key)) || 0;
   const left = box.x + num("clientLeft");

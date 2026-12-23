@@ -312,8 +312,8 @@ export interface KitesurfInternals {
   // Ms until the next page timer is due, or Infinity.
   readonly nextTimerDelay?: () => number;
 
-  // Set by tests, benches and the memprof build. domDebug is the live DomHandle, for e2e tests
-  // that inspect wasm state directly; canvasPushMs overrides the canvas push backstop, in ms.
+  // Set by tests, benches and the memprof build. domDebug is a narrow view of the live DomHandle
+  // for e2e tests that drive a frame bitmap; canvasPushMs overrides the canvas push backstop.
   domDebug?: unknown;
   canvasPushMs?: unknown;
   // Installed by the memprof recorder banner.

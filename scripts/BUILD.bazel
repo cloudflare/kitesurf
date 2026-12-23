@@ -462,6 +462,7 @@ node_test(
             "page-renderer-pdf-stream.test.mjs",
             "page-script-startup-input.test.mjs",
             "page-script-frame-bitmap-gate.test.mjs",
+            "page-script-native-dom.test.mjs",
             "wpt-compare.test.mjs",
         ],
     ),
@@ -519,6 +520,16 @@ node_test(
         "page-script-frame-bitmap-gate.test.mjs",
         "//:node_modules/typescript",
         "//packages/page-script:frame_bitmap_gate_source",
+    ],
+)
+
+node_test(
+    name = "page_script_native_dom_test",
+    args = ["page-script-native-dom.test.mjs"],
+    data = [
+        "page-script-native-dom.test.mjs",
+        "//:node_modules/typescript",
+        "//packages/page-script:native_dom_source",
     ],
 )
 

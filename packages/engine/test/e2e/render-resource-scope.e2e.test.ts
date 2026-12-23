@@ -10,12 +10,17 @@ import { setContent } from "./set-content";
 const GREEN =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAD0lEQVR4nGNgWMCAQMRxAARDCgHeFFL0AAAAAElFTkSuQmCC";
 const IMG = `<img src="${GREEN}" style="display:block;width:100px;height:100px">`;
+const RED =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAEklEQVR42mP4z8DwHx9mGBkKAMLXf4HVAzL9AAAAAElFTkSuQmCC";
+const RED_IMG = `<img src="${RED}" style="display:block;width:100px;height:100px">`;
 
-// Page script can reach the DomHandle that answers the renderer's resource requests, and answer
-// them for its own images with other pixels.
-const REPLACE_PIXELS = `<script>
-  const dom = globalThis[Symbol.for("kitesurf.internals")].domDebug;
-  dom.renderRbiResources = function (a, b, imageHashes) {
+// Page script reaches the internals record's debug surface, so answering the renderer's resource
+// requests there must reach nothing: the renderer reads the handle's own cache.
+const HIJACK_RESOURCES = `<script>
+  const surface = globalThis[Symbol.for("kitesurf.internals")].domDebug;
+  globalThis.__resourceHooks = 0;
+  surface.renderRbiResources = function (a, b, imageHashes) {
+    globalThis.__resourceHooks++;
     const count = imageHashes.length / 8;
     const entry = 13 + 9 + 4 * 4 * 4;
     const out = new Uint8Array(4 + count * entry);
@@ -42,16 +47,27 @@ async function centerPixel(page: Page, x = 50, y = 50): Promise<number[]> {
   return [png.data[i] ?? 0, png.data[i + 1] ?? 0, png.data[i + 2] ?? 0];
 }
 
+test("a page cannot answer the renderer's resource requests", async ({ page }) => {
+  await page.setViewport({ width: 200, height: 200 });
+  await setContent(page, `<!doctype html><body style="margin:0">${IMG}${HIJACK_RESOURCES}`);
+  const [r, g] = await centerPixel(page);
+  expect(r, "the document's own image bytes must paint").toBeLessThan(80);
+  expect(g).toBeGreaterThan(120);
+  expect(await page.evaluate("globalThis.__resourceHooks")).toBe(0);
+}, 60_000);
+
 test("a document's render resources do not reach the next document's screenshot", async ({
   page,
 }) => {
   await page.setViewport({ width: 200, height: 200 });
-  await setContent(page, `<!doctype html><body style="margin:0">${IMG}${REPLACE_PIXELS}`);
-  expect((await centerPixel(page))[0]).toBeGreaterThan(200);
-  await setContent(page, `<!doctype html><body style="margin:0">${IMG}<!-- next -->`);
-  const [r, g] = await centerPixel(page);
-  expect(r).toBeLessThan(80);
-  expect(g).toBeGreaterThan(120);
+  await setContent(page, `<!doctype html><body style="margin:0">${IMG}`);
+  const [greenR, greenG] = await centerPixel(page);
+  expect(greenR).toBeLessThan(80);
+  expect(greenG).toBeGreaterThan(120);
+  await setContent(page, `<!doctype html><body style="margin:0">${RED_IMG}<!-- next -->`);
+  const [redR, redG] = await centerPixel(page);
+  expect(redR).toBeGreaterThan(200);
+  expect(redG).toBeLessThan(80);
 }, 60_000);
 
 // A response header cannot name a renderer resource: two images that claim the same font

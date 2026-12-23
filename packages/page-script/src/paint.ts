@@ -12,6 +12,26 @@ import {
 } from "./font-loader.ts";
 import { getInternalState, type FontLoadRequest } from "./internal-state.js";
 import { noteSyncOp } from "./lag-monitor.ts";
+import {
+  nativeComputedStyle,
+  nativeComputedStylePseudo,
+  nativeComputedStyleValue,
+  nativeDiscoverPendingImages,
+  nativeFlushStyles,
+  nativeLoadFontFaces,
+  nativeNodeScrollInfo,
+  nativePrepareForPaint,
+  nativeQuerySelector,
+  nativeRenderSceneRaw,
+  nativeRenderSceneRawStaged,
+  nativeResolveCounts,
+  nativeSetMediaType,
+  nativeSetPageScroll,
+  nativeSetViewport,
+  nativeStagedScenePtr,
+  nativeViewportSize,
+} from "./native-dom.ts";
+import { nativeApply } from "./native-http.ts";
 import { state } from "./state.ts";
 import type { DomHandle } from "./types.ts";
 
@@ -25,26 +45,11 @@ export function renderSceneRawPooled(
   memory: WebAssembly.Memory | null,
   ...args: Parameters<DomHandle["renderSceneRaw"]>
 ): Uint8Array {
-  const [scrollX, scrollY, overdrawTop, overdrawBottom, omitBackground, clientWire] = args;
   if (!memory) {
-    return paint.renderSceneRaw(
-      scrollX,
-      scrollY,
-      overdrawTop,
-      overdrawBottom,
-      omitBackground,
-      clientWire,
-    );
+    return nativeApply(nativeRenderSceneRaw, paint, args);
   }
-  const len = paint.renderSceneRawStaged(
-    scrollX,
-    scrollY,
-    overdrawTop,
-    overdrawBottom,
-    omitBackground,
-    clientWire,
-  );
-  const staged = new Uint8Array(memory.buffer, paint.stagedScenePtr(), len);
+  const len = nativeApply(nativeRenderSceneRawStaged, paint, args);
+  const staged = new Uint8Array(memory.buffer, nativeApply(nativeStagedScenePtr, paint, []), len);
   if (len < POOLED_SCENE_MIN_BYTES) return staged.slice();
   // Two buffers keep the previous RPC scene intact across one interleaved recording.
   const turn = pooledSceneTurn;
@@ -73,9 +78,11 @@ export function layoutResolveStats(): {
   mutationResolves: number;
   animationResolves: number;
 } | null {
+  const dom = state.dom;
+  if (!dom) return null;
   let counts: Uint32Array | undefined;
   try {
-    counts = state.dom?.resolveCounts();
+    counts = nativeApply(nativeResolveCounts, dom, []);
   } catch (error) {
     if (!layoutResolveStatsWarned) console.warn("[kitesurf] resolveCounts failed", error);
     layoutResolveStatsWarned = true;
@@ -109,11 +116,11 @@ export function ensurePaintDom(): DomHandle | null {
   noteSyncOp("prepareForPaint");
   paintPrepCount++;
   try {
-    dom.prepareForPaint(state.paintViewportW, state.paintViewportH);
+    nativeApply(nativePrepareForPaint, dom, [state.paintViewportW, state.paintViewportH]);
   } catch {}
   try {
-    if (state.currentMediaType === "print" && typeof dom.setMediaType === "function") {
-      dom.setMediaType("print");
+    if (state.currentMediaType === "print" && typeof nativeSetMediaType === "function") {
+      nativeApply(nativeSetMediaType, dom, ["print"]);
     }
   } catch {}
   state.paintCacheHandle = dom;
@@ -144,9 +151,9 @@ export function geometryDom(): DomHandle | null {
   // screen layout, so put it back here; a paint would do it, and a read may come first.
   if (state.paintViewportW > 0 && state.paintViewportH > 0) {
     try {
-      const size = dom.viewportSize();
+      const size = nativeApply(nativeViewportSize, dom, []);
       if (size[0] !== state.paintViewportW || size[1] !== state.paintViewportH) {
-        dom.setViewport(state.paintViewportW, state.paintViewportH);
+        nativeApply(nativeSetViewport, dom, [state.paintViewportW, state.paintViewportH]);
         invalidatePaintDom();
       }
     } catch {}
@@ -165,18 +172,25 @@ function withGeometryDom(fn: (dom: DomHandle) => void): void {
 
 /** Restyles, which starts fetching the web fonts the styles use, without laying out. */
 export function discoverFontFaces(): void {
-  withGeometryDom((dom) => dom.flushStyles());
+  withGeometryDom((dom) => nativeApply(nativeFlushStyles, dom, []));
 }
 
 /** Resolves initial style and layout (starting font/CSS-image fetches) without changing mode. */
 export function resolveInitialLayout(): void {
-  withGeometryDom((dom) => dom.discoverPendingImages());
+  withGeometryDom((dom) => nativeApply(nativeDiscoverPendingImages, dom, []));
 }
 
 /** `document.fonts.load(font, text)`: fetch the pending faces matching the request. */
 export function loadFontFaces(request: FontLoadRequest): void {
   try {
-    ensurePaintDom()?.loadFontFaces(request.families, request.italic, request.weight, request.text);
+    const paint = ensurePaintDom();
+    if (!paint) return;
+    nativeApply(nativeLoadFontFaces, paint, [
+      request.families,
+      request.italic,
+      request.weight,
+      request.text,
+    ]);
   } catch {
     invalidatePaintDom();
   }
@@ -204,9 +218,9 @@ export function documentScrollSize(): { width: number; height: number } {
   let maxWidth = state.paintViewportW;
   let maxHeight = state.paintViewportH;
   try {
-    const id = paint.querySelector("html");
+    const id = nativeApply(nativeQuerySelector, paint, ["html"]);
     if (typeof id === "number" && id >= 0) {
-      const info = paint.nodeScrollInfo(id);
+      const info = nativeApply(nativeNodeScrollInfo, paint, [id]);
       if (info) {
         maxWidth = Math.max(
           maxWidth,
@@ -259,8 +273,8 @@ export function setScrollOffset(
     state.scrollY = nextY;
     try {
       const paint = ensurePaintDom();
-      if (paint && typeof paint.setPageScroll === "function") {
-        paint.setPageScroll(nextX, nextY);
+      if (paint && typeof nativeSetPageScroll === "function") {
+        nativeApply(nativeSetPageScroll, paint, [nextX, nextY]);
       }
     } catch {
       invalidatePaintDom();
@@ -307,9 +321,9 @@ export function computedStyleForAuthId(
   if (!paint) return null;
   try {
     const raw =
-      pseudo && typeof paint.computedStylePseudo === "function"
-        ? paint.computedStylePseudo(authId, pseudo)
-        : paint.computedStyle(authId);
+      pseudo && typeof nativeComputedStylePseudo === "function"
+        ? nativeApply(nativeComputedStylePseudo, paint, [authId, pseudo])
+        : nativeApply(nativeComputedStyle, paint, [authId]);
     if (!Array.isArray(raw)) return null;
     const props = raw.filter((p: { name?: string }) => p && p.name !== "page-orientation");
     if (computedStyleCache.size >= COMPUTED_STYLE_CACHE_MAX_ENTRIES) {
@@ -341,14 +355,10 @@ export function computedStyleValueForAuthId(authId: number, name: string): strin
       return null;
     }
   }
-  const paint = ensurePaintDom() as
-    | (DomHandle & {
-        computedStyleValue?: (id: number, name: string) => string | undefined;
-      })
-    | null;
-  if (!paint || typeof paint.computedStyleValue !== "function") return null;
+  const paint = ensurePaintDom();
+  if (!paint || typeof nativeComputedStyleValue !== "function") return null;
   try {
-    return paint.computedStyleValue(authId, name) ?? null;
+    return nativeApply(nativeComputedStyleValue, paint, [authId, name]) ?? null;
   } catch {
     invalidatePaintDom();
     return null;

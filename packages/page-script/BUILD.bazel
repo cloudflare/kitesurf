@@ -42,6 +42,12 @@ js_library(
 )
 
 js_library(
+    name = "native_dom_source",
+    srcs = ["src/native-dom.ts"],
+    visibility = ["//scripts:__pkg__"],
+)
+
+js_library(
     name = "srcs",
     srcs = ["package.json", "tsconfig.json"] + glob(["src/**"]),
     deps = [
