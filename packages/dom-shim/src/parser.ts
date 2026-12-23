@@ -51,6 +51,7 @@ import {
   type DocumentTypeNode,
 } from "./node-base.js";
 import { ALL_EVENT_HANDLERS } from "./event-handler-names.js";
+import { parseUrlForNode } from "./text-encoding.js";
 import { createExpression, evaluateXPath } from "./xpath.js";
 type XPathResolver = Parameters<typeof evaluateXPath>[2];
 type ParsedAttribute = ReturnType<typeof parsedAttrs>[number];
@@ -101,6 +102,13 @@ function parsedNodeFor(
     }
   }
   const el = new ParsedElement(handle, id, ownerDoc);
+  if (
+    el.nodeType === ELEMENT_NODE &&
+    el.namespaceURI === HTML_NS &&
+    (el.localName === "a" || el.localName === "area")
+  ) {
+    Object.setPrototypeOf(el, ParsedHyperlinkElement.prototype);
+  }
   if (!inner) {
     inner = new Map();
     weakMapStore(parsedNodeCache, handle, inner);
@@ -356,6 +364,13 @@ class ParsedElement {
   }
   set id(v) {
     this.setAttribute("id", String(v));
+  }
+  get baseURI(): string {
+    const doc = this.ownerDocument;
+    if (doc && "baseURI" in doc && typeof doc.baseURI === "string") {
+      return doc.baseURI;
+    }
+    return "";
   }
   get className(): string {
     return this.getAttribute("class") || "";
@@ -880,6 +895,118 @@ Object.assign(ParsedElement.prototype, {
   DOCUMENT_FRAGMENT_NODE: 11,
   NOTATION_NODE: 12,
 });
+
+type ParsedUrlPart =
+  | "protocol"
+  | "username"
+  | "password"
+  | "host"
+  | "hostname"
+  | "port"
+  | "pathname"
+  | "search"
+  | "hash";
+
+// Exposes HTMLHyperlinkElementUtils on parsed HTML <a> and <area> elements, including
+// same-origin iframe documents whose characterSet governs query percent-encoding.
+class ParsedHyperlinkElement extends ParsedElement {
+  get href(): string {
+    const raw = this.getAttribute("href");
+    if (raw == null) return "";
+    try {
+      return parseUrlForNode(this, raw, this.baseURI || undefined).toString();
+    } catch {
+      return raw;
+    }
+  }
+  set href(value: unknown) {
+    this.setAttribute("href", String(value));
+  }
+  toString(): string {
+    return this.href;
+  }
+  get origin(): string {
+    const raw = this.getAttribute("href");
+    if (raw == null) return "";
+    try {
+      return parseUrlForNode(this, raw, this.baseURI || undefined).origin;
+    } catch {
+      return "";
+    }
+  }
+  private _getUrlPart(part: ParsedUrlPart): string {
+    const raw = this.getAttribute("href");
+    if (raw == null) return "";
+    try {
+      return parseUrlForNode(this, raw, this.baseURI || undefined)[part];
+    } catch {
+      return part === "protocol" ? ":" : "";
+    }
+  }
+  private _setUrlPart(part: ParsedUrlPart, value: unknown): void {
+    const raw = this.getAttribute("href");
+    if (raw == null) return;
+    try {
+      const url = parseUrlForNode(this, raw, this.baseURI || undefined);
+      url[part] = String(value);
+      this.setAttribute("href", url.toString());
+    } catch {}
+  }
+  get protocol(): string {
+    return this._getUrlPart("protocol");
+  }
+  set protocol(value: unknown) {
+    this._setUrlPart("protocol", value);
+  }
+  get username(): string {
+    return this._getUrlPart("username");
+  }
+  set username(value: unknown) {
+    this._setUrlPart("username", value);
+  }
+  get password(): string {
+    return this._getUrlPart("password");
+  }
+  set password(value: unknown) {
+    this._setUrlPart("password", value);
+  }
+  get host(): string {
+    return this._getUrlPart("host");
+  }
+  set host(value: unknown) {
+    this._setUrlPart("host", value);
+  }
+  get hostname(): string {
+    return this._getUrlPart("hostname");
+  }
+  set hostname(value: unknown) {
+    this._setUrlPart("hostname", value);
+  }
+  get port(): string {
+    return this._getUrlPart("port");
+  }
+  set port(value: unknown) {
+    this._setUrlPart("port", value);
+  }
+  get pathname(): string {
+    return this._getUrlPart("pathname");
+  }
+  set pathname(value: unknown) {
+    this._setUrlPart("pathname", value);
+  }
+  get search(): string {
+    return this._getUrlPart("search");
+  }
+  set search(value: unknown) {
+    this._setUrlPart("search", value);
+  }
+  get hash(): string {
+    return this._getUrlPart("hash");
+  }
+  set hash(value: unknown) {
+    this._setUrlPart("hash", value);
+  }
+}
 
 // Parsed documents own separate wasm handles; release them when the document becomes unreachable.
 const domHandleFinalizer =
