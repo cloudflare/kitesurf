@@ -144,7 +144,7 @@ function parseMargins(input: unknown): Margin[] {
   const CSS_PIXELS_PER_PICA = 16;
   let text: string;
   try {
-    text = String(input ?? "0px").trim();
+    text = String(input === undefined ? "0px" : input).trim();
   } catch {
     throw syntaxError("invalid root margin");
   }
@@ -181,17 +181,21 @@ function serializeMargins(values: Margin[]): string {
 
 function parseThresholds(value: unknown): number[] {
   let values: unknown[];
-  if (Array.isArray(value)) {
-    values = [...value];
-  } else if (value === undefined) {
+  if (value === undefined) {
     values = [0];
+  } else if (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { [Symbol.iterator]?: unknown })[Symbol.iterator] === "function"
+  ) {
+    values = [...(value as Iterable<unknown>)];
   } else {
     values = [value];
   }
   if (values.length === 0) values.push(0);
   const thresholds = values.map((item) => {
     const number = Number(item);
-    if (Number.isNaN(number)) throw new TypeError("threshold is not a number");
+    if (!Number.isFinite(number)) throw new TypeError("threshold must be a finite number");
     if (number < 0 || number > 1) {
       throw new RangeError("threshold must be between 0 and 1");
     }
@@ -250,7 +254,6 @@ export function IntersectionObserverEntry(this: any, init?: any): void {
     "boundingClientRect",
     "intersectionRect",
     "isIntersecting",
-    "isVisible",
     "intersectionRatio",
     "target",
   ];
@@ -575,7 +578,15 @@ export function installIntersectionObserver(
     if (!(this instanceof IntersectionObserverImpl)) {
       throw new TypeError("Illegal constructor");
     }
-    const init = options == null ? {} : Object(options);
+    if (
+      options !== undefined &&
+      options !== null &&
+      typeof options !== "object" &&
+      typeof options !== "function"
+    ) {
+      throw new TypeError("IntersectionObserver options must be an object");
+    }
+    const init = options == null ? {} : options;
     const rootValue = init.root;
     let root = null;
     if (rootValue !== null && rootValue !== undefined) {
@@ -645,7 +656,7 @@ export function installIntersectionObserver(
     },
     unobserve(this: ObserverInstance, target: any): void {
       assertObserver(this);
-      if (arguments.length === 0) {
+      if (!target || target.nodeType !== 1) {
         throw new TypeError("target must be an Element");
       }
       this._targets.delete(target);
