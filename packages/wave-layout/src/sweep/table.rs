@@ -541,10 +541,11 @@ pub(super) fn layout(
                 for (row, missing) in rows.iter_mut().zip(missing.iter()) {
                     *row += missing * given / asked;
                 }
-                for (definite, percent) in definite.iter_mut().zip(row_percent.iter()) {
-                    *definite |= *percent > 0.0;
-                }
                 extra -= given;
+            }
+            // A row that asks for a share stays out of the rest, even when its content is higher.
+            for (definite, percent) in definite.iter_mut().zip(row_percent.iter()) {
+                *definite |= *percent > 0.0;
             }
         }
         distribute_row_extra(rows, definite, extra);
@@ -695,8 +696,9 @@ pub(super) fn layout(
         if row_cells[r].is_empty() {
             continue;
         }
-        let (mut row_baseline, mut has_baseline, mut has_content) = (0.0f32, false, false);
+        let (mut row_baseline, mut has_baseline) = (0.0f32, false);
         let mut first_block: Option<f32> = None;
+        let mut content_end: Option<f32> = None;
         for &idx in &row_cells[r] {
             let cell = input.cells[idx];
             let block = cell_rect[idx].y;
@@ -705,17 +707,18 @@ pub(super) fn layout(
             let p = padding_edges(cs, content_width);
             let b = cell_border(cs, collapsed, &cell_of(&cell));
             let cell_pb = cell_block_edges(p, b, style.writing_mode, style.direction);
+            let end = block + cell_rect[idx].height - p[2] - b[2];
+            content_end = Some(content_end.map_or(end, |old: f32| old.max(end)));
             if baseline_aligned(cs.vertical_align) {
                 let baseline =
                     first[idx].unwrap_or_else(|| (natural[idx] - (b[2] + p[2])).max(b[0] + p[0]));
                 row_baseline = row_baseline.max(baseline);
-                has_baseline = true;
-                has_content |= first[idx].is_some() || natural[idx] > cell_pb + 1e-4;
+                has_baseline |= first[idx].is_some() || natural[idx] > cell_pb + 1e-4;
             }
         }
         table_baseline = Some(match first_block {
-            Some(first_block) if has_baseline && has_content => first_block + row_baseline,
-            _ => row_y[r] + rows[r],
+            Some(first_block) if has_baseline => first_block + row_baseline,
+            _ => content_end.unwrap_or(row_y[r] + rows[r]),
         });
         break;
     }
