@@ -8,7 +8,7 @@ import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import { ksGlobal, dom } from "../state.js";
 import { canvas2dCache } from "../registries.js";
-import { makeCanvas2DContext } from "../canvas2d.js";
+import { base64FromBytes, makeCanvas2DContext } from "../canvas2d.js";
 import { defineReflectedUnsignedLong } from "./reflect.js";
 import { HTMLElement, checkInternalConstruct } from "./html-element.js";
 
@@ -112,11 +112,7 @@ class HTMLCanvasElement extends HTMLElement implements Idl.HTMLCanvasElement {
     if (!bytes) {
       return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkAAIAAAoAAv/lxKUAAAAASUVORK5CYII=";
     }
-    let bin = "";
-    for (let i = 0; i < bytes.length; i += 0x8000) {
-      bin += Reflect.apply(String.fromCharCode, null, bytes.subarray(i, i + 0x8000));
-    }
-    return "data:image/png;base64," + btoa(bin);
+    return "data:image/png;base64," + base64FromBytes(bytes);
   }
   toBlob(callback: Idl.BlobCallback, _type?: string, _quality?: unknown): void {
     flushCanvasCtx(this);

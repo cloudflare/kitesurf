@@ -38,7 +38,7 @@ mod url_target_tests;
 
 use std::borrow::Cow;
 use std::rc::Rc;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::mem::{size_of, size_of_val};
 use std::num::NonZeroU32;
 use std::sync::atomic::AtomicBool;
@@ -71,15 +71,15 @@ pub use style::selector_parser::SelectorImpl;
 use style::selector_parser::PseudoElement;
 use style::shared_lock::{Locked, SharedRwLock, SharedRwLockReadGuard};
 use style::stylesheets::{
-    AllowImportRules, CounterStyleRule, CssRule, DocumentStyleSheet, FontFaceRule, Namespaces,
-    Origin, Stylesheet, UrlExtraData,
+    AllowImportRules, CounterStyleRule, CssRule, CssRules, DocumentStyleSheet, FontFaceRule,
+    MediaRule, Namespaces, Origin, Stylesheet, UrlExtraData,
 };
 use style::stylist::{CascadeData, LayerOrderedMap};
 pub use style::stylist::Stylist;
 use style::substitution::AttrTaint;
 use style::values::computed::{Contain, Perspective, Rotate, Scale, Translate};
 use style::values::specified::box_::WillChangeBits;
-use style_traits::ParsingMode;
+use style_traits::{CssWriter, ParsingMode, ToCss as _};
 use stylo_dom::ElementState;
 use rule_change::KnownRules;
 use text_buf::{StringInterner, TextBuffer, TextSpan, TEXT_CHUNK_BYTES};
@@ -719,6 +719,8 @@ pub struct Document {
     pub(crate) shared_lock: SharedRwLock,
     pub(crate) stylist: Box<Stylist>,
     pub(crate) author_stylesheets: Vec<AuthorSheetEntry>,
+    /// Parsed media lists shared by the `@media` rules of the page, keyed by their text.
+    media_lists: RefCell<FxHashMap<Box<str>, ServoArc<Locked<MediaList>>>>,
     pub(crate) viewport: Viewport,
     pub(crate) animations: Box<DocumentAnimationSet>,
     root: NodeId,
@@ -808,6 +810,7 @@ impl Document {
             shared_lock,
             stylist,
             author_stylesheets: Vec::new(),
+            media_lists: RefCell::default(),
             viewport,
             animations: Box::new(DocumentAnimationSet::default()),
             root,
@@ -2611,10 +2614,6 @@ impl Document {
         self.rare_doc
             .as_ref()
             .is_some_and(|rare| rare.has_sibling_selector)
-    }
-
-    fn note_stylesheet_attr_references(&mut self, css: &str) {
-        self.note_attr_references(attr_references::AttrReferences::in_css(css));
     }
 
     fn note_attr_references(&mut self, found: attr_references::AttrReferences) {
@@ -5273,10 +5272,11 @@ impl Document {
         css: &str,
         media: Option<&str>,
         base_url: Option<&Url>,
-    ) -> ServoArc<Stylesheet> {
+    ) -> (ServoArc<Stylesheet>, attr_references::AttrReferences) {
         #[cfg(test)]
         SHEET_PARSES.set(SHEET_PARSES.get() + 1);
-        let rewritten = css_compat::rewrite_legacy_widget_pseudo_rules(css);
+        let scan = css_compat::SheetScan::of(css);
+        let rewritten = css_compat::rewrite_legacy_widget_pseudo_rules(css, &scan.thumb_at);
         let css = rewritten.as_deref().unwrap_or(css);
         let sheet = Stylesheet::from_str(
             css,
@@ -5289,14 +5289,100 @@ impl Document {
             self.quirks_mode,
             AllowImportRules::No,
         );
-        ServoArc::new(sheet)
+        self.share_media_lists(&sheet);
+        (ServoArc::new(sheet), scan.attr_references)
+    }
+
+    /// Replace the media list of every `@media` rule in `sheet` with the page's list for the
+    /// same text, so equal texts keep one list. Lists are never written in place.
+    fn share_media_lists(&self, sheet: &Stylesheet) {
+        let guard = self.shared_lock.read();
+        let rules = sheet.contents.read_with(&guard).rules.clone();
+        drop(guard);
+        self.share_media_lists_in(&rules);
+    }
+
+    fn share_media_lists_in(&self, rules: &ServoArc<Locked<CssRules>>) {
+        let guard = self.shared_lock.read();
+        let mut found = Vec::new();
+        let mut children = Vec::new();
+        let mut text = String::new();
+        {
+            let contents = rules.read_with(&guard);
+            for (index, rule) in contents.0.iter().enumerate() {
+                if let CssRule::Media(media) = rule {
+                    text.clear();
+                    let _ = media
+                        .media_queries
+                        .read_with(&guard)
+                        .to_css(&mut CssWriter::new(&mut text));
+                    let shared = {
+                        let mut cache = self.media_lists.borrow_mut();
+                        match cache.get(text.as_str()) {
+                            Some(list) => list.clone(),
+                            None => {
+                                let list = media.media_queries.clone();
+                                cache.insert(text.as_str().into(), list.clone());
+                                list
+                            }
+                        }
+                    };
+                    if !ServoArc::ptr_eq(&shared, &media.media_queries) {
+                        found.push((index, shared));
+                    }
+                }
+                children.extend(Self::child_rule_lists(rule, &guard));
+            }
+        }
+        drop(guard);
+        if !found.is_empty() {
+            let mut guard = self.shared_lock.write();
+            let rules = rules.write_with(&mut guard);
+            for (index, shared) in found {
+                let CssRule::Media(media) = &mut rules.0[index] else {
+                    continue;
+                };
+                if let Some(rule) = ServoArc::get_mut(media) {
+                    rule.media_queries = shared;
+                } else {
+                    *media = ServoArc::new(MediaRule {
+                        media_queries: shared,
+                        rules: media.rules.clone(),
+                        source_location: media.source_location,
+                    });
+                }
+            }
+        }
+        for child in children {
+            self.share_media_lists_in(&child);
+        }
+    }
+
+    fn child_rule_lists(
+        rule: &CssRule,
+        guard: &SharedRwLockReadGuard,
+    ) -> Vec<ServoArc<Locked<CssRules>>> {
+        let list = match rule {
+            CssRule::Style(rule) => rule.read_with(guard).rules.clone(),
+            CssRule::Media(rule) => Some(rule.rules.clone()),
+            CssRule::Container(rule) => Some(rule.rules.clone()),
+            CssRule::Supports(rule) => Some(rule.rules.clone()),
+            CssRule::Page(rule) => Some(rule.read_with(guard).rules.clone()),
+            CssRule::Document(rule) => Some(rule.rules.clone()),
+            CssRule::LayerBlock(rule) => Some(rule.rules.clone()),
+            CssRule::Scope(rule) => Some(rule.rules.clone()),
+            CssRule::StartingStyle(rule) => Some(rule.rules.clone()),
+            CssRule::AppearanceBase(rule) => Some(rule.rules.clone()),
+            _ => None,
+        };
+        list.into_iter().collect()
     }
 
     /// Parse and append an author CSS stylesheet into Stylo.
     pub fn add_author_stylesheet(&mut self, css: &str) {
         self.settle_style_elements();
-        self.note_stylesheet_attr_references(css);
-        let arc = self.build_stylesheet(css, None, None);
+        let (arc, references) = self.build_stylesheet(css, None, None);
+        self.note_attr_references(references);
         let features = self.selector_features(&arc);
         self.note_end_reach(features);
         let guard = self.shared_lock.read();
@@ -5495,8 +5581,8 @@ impl Document {
         base_url: Option<&Url>,
         arrival: SheetArrival,
     ) -> bool {
-        self.note_stylesheet_attr_references(css);
-        let sheet = self.build_stylesheet(css, media, base_url);
+        let (sheet, references) = self.build_stylesheet(css, media, base_url);
+        self.note_attr_references(references);
         let features = self.selector_features(&sheet);
         self.note_end_reach(features);
         let rule_texts = KnownRules::hashed(css, &sheet);
@@ -5582,8 +5668,8 @@ impl Document {
             return;
         };
         self.settle_style_elements();
-        self.note_stylesheet_attr_references(css);
-        let sheet = self.build_stylesheet(css, None, None);
+        let (sheet, references) = self.build_stylesheet(css, None, None);
+        self.note_attr_references(references);
         let features = self.selector_features(&sheet);
         self.note_end_reach(features);
         let sheet = DocumentStyleSheet(sheet);
@@ -6095,8 +6181,7 @@ impl Document {
             0 => self.containing_shadow_root_for(node),
             _ => None,
         };
-        let references = attr_references::AttrReferences::in_css(&css);
-        let sheet = self.build_stylesheet(&css, media.as_deref(), base.as_ref());
+        let (sheet, references) = self.build_stylesheet(&css, media.as_deref(), base.as_ref());
         sheet.set_disabled(is_disabled);
         let features = self.selector_features(&sheet);
         let is_page_text = self.full_restyle_needed && load == 0;
@@ -7013,8 +7098,12 @@ impl Document {
     }
 
     fn compact_text_buffer(&mut self) {
-        self.hash_written_rules();
         let old_text = std::mem::take(&mut self.text_buf);
+        let has_written = self
+            .author_stylesheets
+            .iter()
+            .any(|entry| matches!(entry.rule_texts, Some(KnownRules::Written(_))));
+        let mut moved: FxHashMap<TextSpan, TextSpan> = FxHashMap::default();
         let mut new_text = TextBuffer::new();
         let count = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
         for index in 0..count {
@@ -7028,9 +7117,15 @@ impl Document {
                 continue;
             };
             let new_span = new_text.push(old_text.get(span));
+            if has_written {
+                moved.insert(span, new_span);
+            }
             if let Some(slot) = self.nodes.get_mut(index) {
                 slot.set_text_span(new_span);
             }
+        }
+        if has_written {
+            self.remap_written_rules(&old_text, &moved);
         }
         self.text_buf = new_text;
     }

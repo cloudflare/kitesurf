@@ -24,7 +24,7 @@ const _: () = assert!(size_of::<TextSpan>() == 8);
 const _: () = assert!(size_of::<InternedStr>() == 4);
 
 /// Compact 8-byte location of a UTF-8 string inside a [`TextBuffer`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TextSpan {
     pub chunk: u16,
     pub offset: u16,

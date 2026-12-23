@@ -15,6 +15,12 @@ import { markBrandWrapped } from "./webidl.js";
 import { ksInternals } from "./internals.js";
 import { errorMessage } from "./util/strings.js";
 
+declare global {
+  interface Uint8Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> {
+    toBase64(): string;
+  }
+}
+
 // Origin checks must not read URL intrinsics after page code can replace them.
 const CanvasURL = URL;
 const canvasUrlGetter = (name: "href" | "origin" | "protocol"): ((this: URL) => string) => {
@@ -30,6 +36,7 @@ const canvasUrlProtocol = canvasUrlGetter("protocol");
 // String member the page can replace: a replaced `String` or `toLowerCase` can
 // otherwise turn a cross-origin candidate into a same-origin one.
 const nativeApply = Reflect.apply;
+const nativeToBase64 = Uint8Array.prototype.toBase64;
 const nativeCall = Function.prototype.call;
 const nativeBind = Function.prototype.bind;
 // `bind.call(bind, call)` with all three intrinsics captured at module load: the
@@ -3503,12 +3510,8 @@ function pixelsFromImage(image: ImageElementLike): BitmapPixels {
   return readCanvasPixels(temp.ctx, width, height);
 }
 
-function base64FromBytes(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    binary += Reflect.apply(String.fromCharCode, null, bytes.subarray(i, i + 0x8000));
-  }
-  return ksGlobal.btoa(binary);
+export function base64FromBytes(bytes: Uint8Array): string {
+  return nativeApply(nativeToBase64, bytes, []) as string;
 }
 
 async function pixelsFromBlob(blob: BlobLike): Promise<BitmapPixels> {

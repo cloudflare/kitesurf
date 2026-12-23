@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Compact storage for rarely-read engine strings; wasm.ts registers the zlib codec so callers
+// Compact storage for rarely-read engine strings; wasm.ts registers the zstd codec so callers
 // stay wasm-free and never trigger lazy wasm initialization.
 
 export interface CompressedText {
@@ -14,7 +14,7 @@ export interface CompressedText {
 export type RetainedText = string | CompressedText;
 
 export interface TextCodec {
-  compress(text: string): Uint8Array | null;
+  compress(text: string): Uint8Array;
   decompress(bytes: Uint8Array, maxUtf8Bytes: number): string;
 }
 
@@ -34,13 +34,13 @@ export function compressText(text: string, minChars: number): CompressedText | n
   const codec = activeCodec;
   if (codec === null || text.length < minChars) return null;
   if (!text.isWellFormed()) return null;
-  let bytes: Uint8Array | null;
+  let bytes: Uint8Array;
   try {
     bytes = codec.compress(text);
   } catch {
     return null;
   }
-  if (bytes === null || bytes.byteLength >= text.length) return null;
+  if (bytes.byteLength >= text.length) return null;
   return { bytes, maxUtf8Bytes: text.length * 3 };
 }
 
