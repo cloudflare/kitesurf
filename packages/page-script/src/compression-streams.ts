@@ -332,8 +332,8 @@ export function installCompressionStreams(target: object, bridgeBufferBytes?: Bu
   if (!rawTransformStream || !rawCompressionStream || !rawDecompressionStream) return;
   if (installedConstructors.has(rawCompressionStream)) return;
   const NativeTransformStream: NativeTransformStreamCtor = rawTransformStream;
-  const NativeCompressionStream: NativeCodecCtor = rawCompressionStream;
-  const NativeDecompressionStream: NativeCodecCtor = rawDecompressionStream;
+  const NativeCompressionStream: NativeCodecConstructor = rawCompressionStream;
+  const NativeDecompressionStream: NativeCodecConstructor = rawDecompressionStream;
 
   const compressionStreams = new WeakMap<object, TransformStream<unknown, Uint8Array>>();
   const decompressionStreams = new WeakMap<object, TransformStream<unknown, Uint8Array>>();
