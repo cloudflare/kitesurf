@@ -7,6 +7,13 @@ import { buildDocument, sweepDetachedWrappers } from "./dom-shim.js";
 const APPEND_ROWS = 200;
 const ITEMS = 64;
 const BYTES_BATCH = 64;
+const STYLE_READ_ITEMS = 200;
+const STYLE_READ_FRAMES = 4;
+const STYLE_LOOKUP_DECLS =
+  "color: red; width: 100px; height: 20px; display: block; position: relative; top: 4px; left: 8px; opacity: 0.5";
+const STYLE_LOOKUP_SET = ["color", "left", "opacity"];
+const STYLE_LOOKUP_UNSET = ["zIndex", "marginTop", "backgroundColor"];
+const EVENTS_ITEMS = 200;
 
 function sharedHandler() {}
 
@@ -27,16 +34,16 @@ export function registerShimCases({ run, create, check }) {
         initialCookieString: "",
       });
       const stage = built.document.getElementById("stage");
-      return { doc, document: built.document, stage };
+      return { doc, document: built.document, stage, Event: built.Event };
     })();
     return shared;
   }
 
   function setupRoot(tag, attach) {
-    const { document, stage } = initShim();
+    const { document, stage, Event } = initShim();
     const root = document.createElement(tag);
     stage.appendChild(root);
-    const state = { document, stage, root, calls: 0 };
+    const state = { document, stage, root, calls: 0, Event };
     attach?.(state);
     return state;
   }
@@ -155,6 +162,96 @@ export function registerShimCases({ run, create, check }) {
   );
 
   run(
+    "shim.style-read",
+    (state) => {
+      let sum = 0;
+      for (let frame = 0; frame < STYLE_READ_FRAMES; frame++) {
+        for (const el of state.elements) {
+          const s = el.style;
+          sum += s.color.length + s.width.length + s.height.length;
+        }
+      }
+      state.sum = sum;
+      return sum;
+    },
+    {
+      setup() {
+        return setupRoot("div", (state) => {
+          state.elements = [];
+          for (let i = 0; i < STYLE_READ_ITEMS; i++) {
+            const el = state.document.createElement("div");
+            el.setAttribute("style", "color: red; width: 100px; height: 20px");
+            state.root.appendChild(el);
+            state.elements.push(el);
+          }
+        });
+      },
+      verify(state) {
+        const style = state.elements[0].style;
+        check(style.color === "red", "shim.style-read: color");
+        check(style.width === "100px", "shim.style-read: width");
+        check(style.height === "20px", "shim.style-read: height");
+        check(state.sum === STYLE_READ_ITEMS * STYLE_READ_FRAMES * 12, "shim.style-read: checksum");
+        cleanupRoot(state.stage, state.root);
+      },
+      batch: 4,
+    },
+  );
+
+  run(
+    "shim.style-lookup",
+    (state) => {
+      let sum = 0;
+      for (const el of state.elements) {
+        const s = el.style;
+        for (const name of STYLE_LOOKUP_SET) {
+          if (name in s) sum += 1;
+          const desc = Object.getOwnPropertyDescriptor(s, name);
+          if (desc) sum += desc.value.length;
+        }
+        for (const name of STYLE_LOOKUP_UNSET) {
+          if (name in s) sum += 1;
+          if (Object.getOwnPropertyDescriptor(s, name) === undefined) sum += 1;
+        }
+        if (!("notAProp" in s)) sum += 1;
+        if (Object.getOwnPropertyDescriptor(s, "notAProp") === undefined) sum += 1;
+      }
+      state.sum = sum;
+      return sum;
+    },
+    {
+      setup() {
+        return setupRoot("div", (state) => {
+          state.elements = [];
+          for (let i = 0; i < ITEMS; i++) {
+            const el = state.document.createElement("div");
+            el.setAttribute("style", STYLE_LOOKUP_DECLS);
+            state.root.appendChild(el);
+            state.elements.push(el);
+          }
+          check(state.elements[0].style.length === 8, "shim.style-lookup: setup declarations");
+        });
+      },
+      verify(state) {
+        const style = state.elements[0].style;
+        check(style.length === 8, "shim.style-lookup: declarations");
+        check(
+          Object.getOwnPropertyDescriptor(style, "opacity")?.value === "0.5",
+          "shim.style-lookup: set",
+        );
+        check(
+          Object.getOwnPropertyDescriptor(style, "zIndex") === undefined,
+          "shim.style-lookup: unset",
+        );
+        check("zIndex" in style && !("notAProp" in style), "shim.style-lookup: has");
+        check(state.sum === ITEMS * 20, "shim.style-lookup: checksum");
+        cleanupRoot(state.stage, state.root);
+      },
+      batch: 4,
+    },
+  );
+
+  run(
     "shim.class-list",
     (state) => {
       const phase = state.calls++ & 1;
@@ -190,6 +287,51 @@ export function registerShimCases({ run, create, check }) {
         check(cl.contains(phase ? "a" : "b"), "shim.class-list: toggled");
         check(cl.length === (active ? 4 : 3), "shim.class-list: length");
         check(state.checksum === ITEMS * (active ? 6 : 4), "shim.class-list: checksum");
+        cleanupRoot(state.stage, state.root);
+      },
+      batch: 4,
+    },
+  );
+
+  run(
+    "shim.events",
+    (state) => {
+      state.calls += 1;
+      for (const el of state.elements) {
+        el.addEventListener("click", state.listener);
+        el.onclick = state.onclick;
+      }
+      for (const el of state.elements) el.dispatchEvent(state.event);
+      const clicks = state.clicks;
+      for (const el of state.elements) {
+        el.removeEventListener("click", state.listener);
+        el.onclick = null;
+      }
+      state.sum = clicks;
+      return clicks;
+    },
+    {
+      setup() {
+        return setupRoot("div", (state) => {
+          state.elements = [];
+          state.clicks = 0;
+          state.listener = () => {
+            state.clicks += 1;
+          };
+          state.onclick = () => {
+            state.clicks += 1;
+          };
+          state.event = new state.Event("click");
+          for (let i = 0; i < EVENTS_ITEMS; i++) {
+            const el = state.document.createElement("div");
+            state.root.appendChild(el);
+            state.elements.push(el);
+          }
+        });
+      },
+      verify(state) {
+        check(state.clicks === state.calls * EVENTS_ITEMS * 2, "shim.events: click count");
+        check(state.sum === state.clicks, "shim.events: checksum");
         cleanupRoot(state.stage, state.root);
       },
       batch: 4,
