@@ -27,15 +27,21 @@ pub(crate) fn push_closure_fast(
     argc: u8,
     resume_pc: u32,
 ) -> Option<Resume> {
+    let limit = vm.heap.call_limit();
+    let depth = vm.frames.len();
+    let caller = vm.frames.last()?;
+    if depth >= caller.call_depth(limit) {
+        return None;
+    }
     let site = CallSite {
-        caller_base: vm.top_reg_base(),
+        caller_base: caller.reg_base as usize,
         a,
         argc,
         instr_pc: 0,
         resume_pc,
     };
-    let limit = vm.heap.call_limit();
-    let frame = push_call(vm, limit, callee, site)?;
+    let target = find_plain(vm, callee)?;
+    let frame = push_target(vm, &target, site)?;
     Some(Resume::at(vm, &frame))
 }
 

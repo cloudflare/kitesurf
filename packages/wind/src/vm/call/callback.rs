@@ -290,17 +290,16 @@ pub(crate) fn with_callback<T>(
 #[inline]
 pub(crate) fn finish_invoked(vm: &mut Vm) -> bool {
     const OTHER: u16 = FRAME_IS_ENTRY | FRAME_IS_GENERATOR | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD;
-    let Some(frame) = vm.frames.last().copied() else {
+    let Some(frame) = vm.frames.last() else {
         return false;
     };
-    if frame.flags & (OTHER | FRAME_IS_INVOKE) != FRAME_IS_INVOKE
-        || vm.open_upvals_top > frame.reg_base
-    {
+    let (flags, reg_base) = (frame.flags, frame.reg_base);
+    if flags & (OTHER | FRAME_IS_INVOKE) != FRAME_IS_INVOKE || vm.open_upvals_top > reg_base {
         return false;
     }
     // A sort goes on with the same frame, see `Callback::order`. Its next comparison only has to
     // replace the arguments.
-    if !frame.has_flag(FRAME_IS_ROUND) {
+    if flags & FRAME_IS_ROUND == 0 {
         vm.frames.pop();
     }
     true

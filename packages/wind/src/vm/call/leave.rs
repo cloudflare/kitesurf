@@ -23,24 +23,25 @@ const LEAVES_LOOP: u16 = FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR |
 /// leaves everything as it was, and `return_value` takes over.
 #[inline(always)]
 pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> Option<Resume> {
-    let [.., caller, frame] = vm.frames.as_slice() else {
+    let [.., _, frame] = vm.frames.as_slice() else {
         return None;
     };
-    let (caller, frame) = (*caller, *frame);
+    let (flags, reg_base, ret_dst) = (frame.flags, frame.reg_base, frame.ret_dst);
     let mut value = value;
-    if frame.flags & (LEAVES_LOOP | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_TRAP) != 0 {
-        if frame.flags & LEAVES_LOOP != 0 {
+    if flags & (LEAVES_LOOP | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_TRAP) != 0 {
+        if flags & LEAVES_LOOP != 0 {
             return None;
         }
         value = finish_unusual(vm, value)?;
     }
-    if vm.open_upvals_top > frame.reg_base {
-        upvalue::close_upvalues(vm, frame.reg_base);
+    if vm.open_upvals_top > reg_base {
+        upvalue::close_upvalues(vm, reg_base);
     }
     vm.frames.pop();
+    let caller = *vm.frames.last()?;
     let resume = Resume::at(vm, &caller);
-    if frame.ret_dst != NO_RESULT {
-        resume.pin.set_reg(usize::from(frame.ret_dst), value);
+    if ret_dst != NO_RESULT {
+        resume.pin.set_reg(usize::from(ret_dst), value);
     }
     Some(resume)
 }

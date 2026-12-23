@@ -763,3 +763,42 @@ fn cold_frame_callbacks_do_not_corrupt_the_stack() {
     let actual = eval_fresh(source).unwrap_or_else(|error| error.to_string());
     assert_eq!(actual, "ok");
 }
+
+#[test]
+fn inline_round_fuel_and_sparse_fallback_match_builtin() {
+    let mut engine = Engine::new().expect("engine");
+    run(
+        &mut engine,
+        "var seen = 0, list = [1, 2, 3, 4, 5, 6];
+         var add = (a, v) => { seen++; return a + v };
+         var boundAdd = add.bind(); 0",
+    );
+    let mut spend = |function: &str, fuel: u64| {
+        run(&mut engine, "seen = 0");
+        engine.realm_mut().vm.reset_fuel(fuel);
+        let source = format!("list.reduce({function}, 0)");
+        let result = engine.eval_script(&source).map_err(|error| error.message);
+        let left = engine.realm().vm.fuel;
+        engine.realm_mut().vm.reset_fuel(u64::MAX);
+        (result, left, run(&mut engine, "seen"))
+    };
+    for fuel in 1..=12 {
+        assert_eq!(spend("add", fuel), spend("boundAdd", fuel), "fuel {fuel}");
+    }
+    check(&[(
+        "const log = [];
+         const a = [1, 2, 3, 4];
+         const sum = a.reduce((acc, v, i) => {
+             log.push(i + ':' + v);
+             if (i === 1) { a[2000000] = 9; a.length = 4; }
+             return acc + v;
+         }, 10);
+         const b = [1, 2, 3, 4];
+         const found = b.find((v, i) => {
+             if (i === 0) { b[2000000] = 9; b.length = 4; }
+             return v === 3;
+         });
+         [sum, found, log.join()].join('|')",
+        "20|3|0:1,1:2,2:3,3:4",
+    )]);
+}
