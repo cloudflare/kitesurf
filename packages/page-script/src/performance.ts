@@ -2,18 +2,23 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Implements the Performance Timeline and User Timing L3 surface for the page.
-// workerd exposes only performance.now()/timeOrigin, so the entries, timeline,
-// User Timing methods and PerformanceObserver are built here. Classes are made
-// inside the installer so page instanceof checks stay in one realm.
+// Implements the Performance Timeline and User Timing L3 surface for pages and
+// dedicated workers. workerd exposes only performance.now()/timeOrigin, so the
+// entries, timeline, User Timing methods and PerformanceObserver are built here.
+// Classes are made inside the installer so instanceof checks stay in one realm.
 
-import { ksInternals } from "./internals.ts";
-
-/** Entry types this implementation can produce or observe. */
-const SUPPORTED_ENTRY_TYPES: readonly string[] = Object.freeze([
+/** Entry types this implementation can produce or observe in Window contexts. */
+const WINDOW_SUPPORTED_ENTRY_TYPES: readonly string[] = Object.freeze([
   "mark",
   "measure",
   "navigation",
+  "resource",
+]);
+
+/** Entry types this implementation can produce or observe in Worker contexts. */
+const WORKER_SUPPORTED_ENTRY_TYPES: readonly string[] = Object.freeze([
+  "mark",
+  "measure",
   "resource",
 ]);
 
@@ -43,14 +48,13 @@ const NAVIGATION_TIMING_MARKS: ReadonlySet<string> = new Set([
   "loadEventEnd",
 ]);
 
-/** The EventTarget surface `performance` inherits from the page realm. */
-export interface PerformanceEventTarget {
-  addEventListener(type: string, listener: unknown, options?: unknown): void;
-  removeEventListener(type: string, listener: unknown, options?: unknown): void;
-  dispatchEvent(event: unknown): boolean;
-}
+/** The EventTarget surface `performance` inherits from the host realm. */
+export type PerformanceEventTarget = Pick<
+  EventTarget,
+  "addEventListener" | "removeEventListener" | "dispatchEvent"
+>;
 
-/** Options the page global needs from the rest of the shim. */
+/** Options the installer needs from the host environment (page or worker). */
 export interface PerformanceTimelineHost {
   /** Native high-resolution clock, already bound to its receiver. */
   now: () => number;
@@ -58,16 +62,24 @@ export interface PerformanceTimelineHost {
   timeOrigin: number;
   /** Queues a task; observer callbacks must never run synchronously. */
   schedule: (callback: () => void) => void;
-  /** Page structuredClone, used to copy PerformanceMark/Measure detail. */
+  /** Realm structuredClone, used to copy PerformanceMark/Measure detail. */
   cloneDetail: (value: unknown) => unknown;
-  /** Page DOMException constructor. */
+  /** Realm DOMException constructor. */
   domException: new (message: string, name: string) => Error;
-  /** Document URL backing the navigation entry name. */
+  /** Document URL backing the navigation entry name (unused in workers). */
   navigationUrl: string;
-  /** Page EventTarget constructor, so `performance` is a real EventTarget in the page realm. */
+  /** Realm EventTarget constructor, so `performance` is a real EventTarget. */
   EventTarget: new () => PerformanceEventTarget;
   /** Optional Window object so `[Replaceable] performance` is installed on it as an accessor. */
   windowTarget?: object;
+  /** Optional prototype target (e.g. WorkerGlobalScope.prototype) for `performance`. */
+  performanceTarget?: object;
+  /** True in worker scopes, where Window-only navigation timing APIs are absent. */
+  isWorker?: boolean;
+  /** Optional hook notified once the anchored timeOrigin epoch is chosen. */
+  onTimeOrigin?: (timeOriginMs: number) => void;
+  /** Optional hook to surface uncaught observer callback errors to the host. */
+  reportException?: (error: unknown) => void;
 }
 
 /** A resource entry seeded from an engine prefetch or a startup script descriptor. */
@@ -98,6 +110,8 @@ type DocumentTimingPhase =
   | "loadStart"
   | "loadEnd";
 let markDocumentTimingImpl: ((phase: DocumentTimingPhase) => void) | null = null;
+let recordResourceTimingImpl: ((seed: ResourceTimingSeed) => void) | null = null;
+let performanceNowImpl: (() => number) | null = null;
 
 /** Creates a Performance whose time origin is this frame's creation time. */
 export function createFramePerformance(): FramePerformance | null {
@@ -107,6 +121,16 @@ export function createFramePerformance(): FramePerformance | null {
 /** Records a main-document lifecycle milestone on `performance.timing`. */
 export function markDocumentPerformanceTiming(phase: DocumentTimingPhase): void {
   markDocumentTimingImpl?.(phase);
+}
+
+/** Returns the active realm's `performance.now()` value, or 0 before installation. */
+export function getPerformanceNow(): number {
+  return performanceNowImpl === null ? 0 : performanceNowImpl();
+}
+
+/** Records a `PerformanceResourceTiming` entry on the active timeline. */
+export function recordResourceTiming(seed: ResourceTimingSeed): void {
+  recordResourceTimingImpl?.(seed);
 }
 
 type ObserverDeliveryOptions = { droppedEntriesCount?: number };
@@ -161,13 +185,17 @@ export function installPerformanceTimeline(
   resourceTimings: readonly ResourceTimingSeed[] = [],
 ): void {
   const { now: hostNow, timeOrigin: hostTimeOrigin, schedule, domException } = host;
-  // workerd reports timeOrigin 0 and an epoch-based now(); anchor one page clock at install so
+  const isWorker = host.isWorker === true;
+  const supportedEntryTypes = isWorker
+    ? WORKER_SUPPORTED_ENTRY_TYPES
+    : WINDOW_SUPPORTED_ENTRY_TYPES;
+  // workerd reports timeOrigin 0 and an epoch-based now(); anchor one clock at install so
   // now() is elapsed time and timeOrigin is a non-zero epoch timestamp.
   const pageTimeOrigin = hostTimeOrigin > 0 ? hostTimeOrigin : Date.now();
-  // rAF callbacks and document timelines read this so they share performance.now()'s base.
-  ksInternals.pageTimeOriginMs = pageTimeOrigin;
+  host.onTimeOrigin?.(pageTimeOrigin);
   const clock = (): number =>
     hostTimeOrigin > 0 ? hostNow() : Math.max(0, hostNow() - pageTimeOrigin);
+  performanceNowImpl = clock;
   const cloneDetail = (value: unknown): unknown =>
     value === undefined ? null : host.cloneDetail(value);
 
@@ -554,7 +582,7 @@ export function installPerformanceTimeline(
   ): number => {
     const mark = findMark(timeline, markName);
     if (mark) return entryState(mark).startTime;
-    if (NAVIGATION_TIMING_MARKS.has(markName)) {
+    if (!isWorker && NAVIGATION_TIMING_MARKS.has(markName)) {
       const value = receiverTiming[markName];
       if (value === undefined || value === 0) {
         throw new domException(
@@ -737,9 +765,9 @@ export function installPerformanceTimeline(
           deliveryOptions,
         );
       } catch (error) {
-        // A throwing observer must not become an uncaught timer error: report it to the page
-        // the way a browser does, so window.onerror and error listeners still see it.
-        ksInternals.reportException?.(error);
+        // A throwing observer must not become an uncaught timer error: report it to the realm
+        // so error listeners still see it.
+        host.reportException?.(error);
       }
     });
   };
@@ -774,7 +802,7 @@ export function installPerformanceTimeline(
     }
 
     static get supportedEntryTypes(): readonly string[] {
-      return SUPPORTED_ENTRY_TYPES;
+      return supportedEntryTypes;
     }
 
     observe(init: unknown = undefined): void {
@@ -810,7 +838,7 @@ export function installPerformanceTimeline(
         }
         state.mode = "type";
         const entryType = String(type);
-        if (!SUPPORTED_ENTRY_TYPES.includes(entryType)) return;
+        if (!supportedEntryTypes.includes(entryType)) return;
         state.entryTypes.add(entryType);
         activeObservers.add(this);
         if (init["buffered"] === true) enqueueBufferedEntries(this, state, entryType);
@@ -835,7 +863,7 @@ export function installPerformanceTimeline(
       const nextTypes = new Set<string>();
       for (const value of entryTypes as Iterable<unknown>) {
         const entryType = String(value);
-        if (SUPPORTED_ENTRY_TYPES.includes(entryType)) nextTypes.add(entryType);
+        if (supportedEntryTypes.includes(entryType)) nextTypes.add(entryType);
       }
       state.entryTypes = nextTypes;
       if (nextTypes.size > 0) activeObservers.add(this);
@@ -920,7 +948,7 @@ export function installPerformanceTimeline(
         );
       }
       const markName = String(name);
-      if (NAVIGATION_TIMING_MARKS.has(markName)) {
+      if (!isWorker && NAVIGATION_TIMING_MARKS.has(markName)) {
         throw new domException(
           "Failed to execute 'mark' on 'Performance': '" +
             markName +
@@ -1068,21 +1096,32 @@ export function installPerformanceTimeline(
         );
       }
     }
-    get timing(): Readonly<Record<string, number>> {
-      return performanceState(this).timing;
-    }
-    get navigation(): { type: number; redirectCount: number } {
-      performanceState(this);
-      return navigation;
-    }
-    toJSON(): {
-      timeOrigin: number;
-      timing: Readonly<Record<string, number>>;
-      navigation: { type: number; redirectCount: number };
-    } {
+    toJSON():
+      | { timeOrigin: number }
+      | {
+          timeOrigin: number;
+          timing: Readonly<Record<string, number>>;
+          navigation: { type: number; redirectCount: number };
+        } {
       const state = performanceState(this);
+      if (isWorker) return { timeOrigin: state.timeOrigin };
       return { timeOrigin: state.timeOrigin, timing: state.timing, navigation };
     }
+  }
+
+  if (!isWorker) {
+    Object.defineProperties(
+      Performance.prototype,
+      Object.getOwnPropertyDescriptors({
+        get timing(): Readonly<Record<string, number>> {
+          return performanceState(this).timing;
+        },
+        get navigation(): { type: number; redirectCount: number } {
+          performanceState(this);
+          return navigation;
+        },
+      }),
+    );
   }
 
   // WebIDL exposes interface operations and attributes as enumerable properties.
@@ -1099,8 +1138,6 @@ export function installPerformanceTimeline(
     "clearMeasures",
     "clearResourceTimings",
     "setResourceTimingBufferSize",
-    "timing",
-    "navigation",
   ]);
   defineToStringTag(Performance.prototype, "Performance");
   // Performance has no constructor on the page, so the interface object's length is 0.
@@ -1114,6 +1151,9 @@ export function installPerformanceTimeline(
       super(PERFORMANCE_TOKEN, frameClock);
       this.#frameTiming = frameClock.timing;
     }
+    get timing(): Readonly<Record<string, number>> {
+      return this.#frameTiming;
+    }
     __ksMarkLoadEvent(): void {
       const markedAt = Date.now();
       this.#frameTiming["loadEventStart"] = markedAt;
@@ -1121,77 +1161,86 @@ export function installPerformanceTimeline(
     }
   }
 
-  markDocumentTimingImpl = (phase: DocumentTimingPhase): void => {
-    const now = Math.max(navigationStart, Math.floor(Date.now()));
-    if (phase === "domContentLoadedStart") {
-      timing["domInteractive"] = now;
-      timing["domContentLoadedEventStart"] = now;
-    } else if (phase === "domContentLoadedEnd") {
-      timing["domContentLoadedEventEnd"] = now;
-    } else if (phase === "domComplete") {
-      timing["domComplete"] = now;
-    } else if (phase === "loadStart") {
-      timing["loadEventStart"] = Math.max(navigationStart + 1, now);
-    } else if (phase === "loadEnd") {
-      timing["loadEventEnd"] = Math.max(timing["loadEventStart"] || navigationStart + 1, now);
-    }
-  };
-
-  createFramePerformanceImpl = () => {
-    const frameTimeOrigin = Date.now();
-    // Date.now() is millisecond-granular and a same-origin frame's load event is dispatched
-    // synchronously after install, so now() must come from the high-resolution clock to stay
-    // strictly positive (hr-time/test_cross_frame_start.html).
-    const frameClockStart = hostNow();
-    const frameTiming: Record<string, number> = {
-      ...timing,
-      navigationStart: frameTimeOrigin,
-      loadEventStart: 0,
-      loadEventEnd: 0,
+  if (!isWorker) {
+    markDocumentTimingImpl = (phase: DocumentTimingPhase): void => {
+      const now = Math.max(navigationStart, Math.floor(Date.now()));
+      if (phase === "domContentLoadedStart") {
+        timing["domInteractive"] = now;
+        timing["domContentLoadedEventStart"] = now;
+      } else if (phase === "domContentLoadedEnd") {
+        timing["domContentLoadedEventEnd"] = now;
+      } else if (phase === "domComplete") {
+        timing["domComplete"] = now;
+      } else if (phase === "loadStart") {
+        timing["loadEventStart"] = Math.max(navigationStart + 1, now);
+      } else if (phase === "loadEnd") {
+        timing["loadEventEnd"] = Math.max(timing["loadEventStart"] || navigationStart + 1, now);
+      }
     };
-    // The frame gets its own entries so its marks and measures never reach the parent timeline.
-    const frameTimeline = createTimeline();
-    try {
-      appendEntry(
-        frameTimeline,
-        new PerformanceNavigationTiming(NAVIGATION_TIMING_TOKEN, host.navigationUrl),
-      );
-    } catch {}
-    return new FrameScopedPerformance({
-      timeOrigin: frameTimeOrigin,
-      now: () => Math.max(0, hostNow() - frameClockStart),
-      timing: frameTiming,
-      timeline: frameTimeline,
-    });
-  };
 
-  try {
-    appendEntry(
-      pageTimeline,
-      new PerformanceNavigationTiming(NAVIGATION_TIMING_TOKEN, host.navigationUrl),
-    );
-  } catch {}
-  for (const resourceTiming of resourceTimings) {
-    const startTime =
-      typeof resourceTiming.startTime === "number" && Number.isFinite(resourceTiming.startTime)
-        ? resourceTiming.startTime
-        : 0;
-    const duration =
-      typeof resourceTiming.duration === "number" && Number.isFinite(resourceTiming.duration)
-        ? resourceTiming.duration
-        : 0;
+    createFramePerformanceImpl = () => {
+      const frameTimeOrigin = Date.now();
+      // Date.now() is millisecond-granular and a same-origin frame's load event is dispatched
+      // synchronously after install, so now() must come from the high-resolution clock to stay
+      // strictly positive (hr-time/test_cross_frame_start.html).
+      const frameClockStart = hostNow();
+      const frameTiming: Record<string, number> = {
+        ...timing,
+        navigationStart: frameTimeOrigin,
+        loadEventStart: 0,
+        loadEventEnd: 0,
+      };
+      // The frame gets its own entries so its marks and measures never reach the parent timeline.
+      const frameTimeline = createTimeline();
+      try {
+        appendEntry(
+          frameTimeline,
+          new PerformanceNavigationTiming(NAVIGATION_TIMING_TOKEN, host.navigationUrl),
+        );
+      } catch {}
+      return new FrameScopedPerformance({
+        timeOrigin: frameTimeOrigin,
+        now: () => Math.max(0, hostNow() - frameClockStart),
+        timing: frameTiming,
+        timeline: frameTimeline,
+      });
+    };
+
     try {
       appendEntry(
         pageTimeline,
-        new PerformanceResourceTiming(
-          RESOURCE_TIMING_TOKEN,
-          resourceTiming.name,
-          startTime,
-          duration,
-          resourceTiming.initiatorType || "script",
-        ),
+        new PerformanceNavigationTiming(NAVIGATION_TIMING_TOKEN, host.navigationUrl),
       );
     } catch {}
+  }
+
+  const recordResource = (seed: ResourceTimingSeed, notify: boolean): void => {
+    const startTime =
+      typeof seed.startTime === "number" && Number.isFinite(seed.startTime) ? seed.startTime : 0;
+    const duration =
+      typeof seed.duration === "number" && Number.isFinite(seed.duration) ? seed.duration : 0;
+    try {
+      const entry = new PerformanceResourceTiming(
+        RESOURCE_TIMING_TOKEN,
+        seed.name,
+        startTime,
+        duration,
+        seed.initiatorType || "other",
+      );
+      appendEntry(pageTimeline, entry);
+      if (notify) notifyObservers(entry);
+    } catch {}
+  };
+
+  recordResourceTimingImpl = (seed: ResourceTimingSeed): void => {
+    recordResource(seed, true);
+  };
+
+  for (const resourceTiming of resourceTimings) {
+    recordResource(
+      { ...resourceTiming, initiatorType: resourceTiming.initiatorType || "script" },
+      false,
+    );
   }
 
   const performance = new Performance(PERFORMANCE_TOKEN);
@@ -1212,7 +1261,9 @@ export function installPerformanceTimeline(
   publishInterface("PerformanceEntry", PerformanceEntry);
   publishInterface("PerformanceMark", PerformanceMark);
   publishInterface("PerformanceMeasure", PerformanceMeasure);
-  publishInterface("PerformanceNavigationTiming", PerformanceNavigationTiming);
+  if (!isWorker) {
+    publishInterface("PerformanceNavigationTiming", PerformanceNavigationTiming);
+  }
   publishInterface("PerformanceResourceTiming", PerformanceResourceTiming);
   publishInterface("PerformanceObserver", PerformanceObserver);
   publishInterface("PerformanceObserverEntryList", PerformanceObserverEntryList);
@@ -1221,6 +1272,7 @@ export function installPerformanceTimeline(
   // [Replaceable] readonly attribute Performance performance on WindowOrWorkerGlobalScope.
   const acceptedReceivers = new Set<unknown>([pageGlobal]);
   const defineTargets: object[] = [pageGlobal];
+  const allowImplicitGlobal = host.performanceTarget === undefined;
   if (host.windowTarget) {
     acceptedReceivers.add(host.windowTarget);
     defineTargets.push(host.windowTarget);
@@ -1243,14 +1295,13 @@ export function installPerformanceTimeline(
   }
   const performanceAccessorHolder = {
     get performance(this: unknown): Performance {
-      if (this !== undefined && this !== null && !acceptedReceivers.has(this)) {
-        throw new TypeError("Illegal invocation");
-      }
+      if (allowImplicitGlobal && (this === undefined || this === null)) return performance;
+      if (!acceptedReceivers.has(this)) throw new TypeError("Illegal invocation");
       return performance;
     },
     set performance(this: unknown, value: unknown) {
-      if (this !== undefined && this !== null && !acceptedReceivers.has(this)) {
-        throw new TypeError("Illegal invocation");
+      if (!allowImplicitGlobal || (this !== undefined && this !== null)) {
+        if (!acceptedReceivers.has(this)) throw new TypeError("Illegal invocation");
       }
       const receiver = this && typeof this === "object" ? this : pageGlobal;
       Object.defineProperty(receiver, "performance", {
@@ -1266,10 +1317,19 @@ export function installPerformanceTimeline(
     "performance",
   );
   if (performanceDescriptor) {
-    for (const target of defineTargets) {
+    if (host.performanceTarget) {
       try {
-        Object.defineProperty(target, "performance", performanceDescriptor);
+        Reflect.deleteProperty(pageGlobal, "performance");
       } catch {}
+      try {
+        Object.defineProperty(host.performanceTarget, "performance", performanceDescriptor);
+      } catch {}
+    } else {
+      for (const target of defineTargets) {
+        try {
+          Object.defineProperty(target, "performance", performanceDescriptor);
+        } catch {}
+      }
     }
   }
 }

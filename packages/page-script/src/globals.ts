@@ -2128,6 +2128,13 @@ export function installGlobals(
             win && win.location && typeof win.location.href === "string" ? win.location.href : "",
           EventTarget: ksGlobal.EventTarget,
           ...(win ? { windowTarget: win } : {}),
+          onTimeOrigin: (timeOriginMs) => {
+            // rAF callbacks and document timelines read this so they share performance.now()'s base.
+            ksInternals.pageTimeOriginMs = timeOriginMs;
+          },
+          reportException: (error) => {
+            ksInternals.reportException?.(error);
+          },
         },
         options.resourceTimings ?? [],
       );

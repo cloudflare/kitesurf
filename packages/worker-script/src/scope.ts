@@ -10,6 +10,11 @@ import type {
   WorkerUpstreamMessage,
 } from "@kitesurf/jsrpc-types/dedicated-worker";
 import { installMessageChannel } from "@kitesurf/page-script/message-channel";
+import {
+  getPerformanceNow,
+  installPerformanceTimeline,
+  recordResourceTiming,
+} from "@kitesurf/page-script/performance";
 import { holdsSharedMemory } from "@kitesurf/page-script/shared-memory";
 
 type Listener = (this: unknown, ...args: unknown[]) => unknown;
@@ -42,6 +47,9 @@ interface ScopeHooks {
 
 const scope: object = globalThis;
 const NativeEvent = Event;
+const NativeEventTarget = EventTarget;
+const NativeDOMException = DOMException;
+const nativeStructuredClone = structuredClone;
 // Capture bound host methods before worker code can replace globals or lose their receiver.
 const nativeAddEventListener = globalThis.addEventListener?.bind(globalThis);
 const nativeSetTimeout = globalThis.setTimeout.bind(globalThis);
@@ -388,6 +396,12 @@ function importScripts(...urls: unknown[]): void {
       new DOMException(`${prefix}The script at '${href}' failed to load.`, "NetworkError");
     if (!script) throw networkError();
     if ("error" in script) throw script.muted ? networkError() : script.error;
+    recordResourceTiming({
+      name: href,
+      startTime: getPerformanceNow(),
+      duration: 0,
+      initiatorType: "other",
+    });
     if (!script.muted) {
       script.run();
       continue;
@@ -482,10 +496,17 @@ export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]
   if (!("ImageData" in scope)) defineValue("ImageData", ImageDataClass);
   const workerGlobalScope = illegalConstructor("WorkerGlobalScope");
   const dedicatedWorkerGlobalScope = illegalConstructor("DedicatedWorkerGlobalScope");
+  const origScopeProto: unknown = Object.getPrototypeOf(scope);
+  if (origScopeProto && typeof origScopeProto === "object") {
+    Object.setPrototypeOf(workerGlobalScope.prototype, origScopeProto);
+  }
   Object.setPrototypeOf(dedicatedWorkerGlobalScope.prototype, workerGlobalScope.prototype);
+  try {
+    Object.setPrototypeOf(scope, dedicatedWorkerGlobalScope.prototype);
+  } catch {}
   defineValue("WorkerGlobalScope", workerGlobalScope);
   defineValue("DedicatedWorkerGlobalScope", dedicatedWorkerGlobalScope);
-  installWorkerClock(params.timeOrigin);
+  installWorkerPerformance(params.timeOrigin, workerGlobalScope.prototype);
   installUncaughtReporting();
   installMessageChannel(scope, () => MessageEventClass);
 }
@@ -501,35 +522,53 @@ function illegalConstructor(name: string): { prototype: object } {
   return cls;
 }
 
-function installWorkerClock(createdAt: number): void {
+function installWorkerPerformance(createdAt: number, performanceTarget: object): void {
   const perf: unknown = Reflect.get(globalThis, "performance");
-  if (typeof perf !== "object" || perf === null || !("now" in perf)) return;
-  const nowFn = perf.now;
-  if (typeof nowFn !== "function") return;
-  const nativeNow = (): number => Number(Reflect.apply(nowFn, perf, []));
+  const nowFn: unknown =
+    typeof perf === "object" && perf !== null && "now" in perf ? perf.now : undefined;
+  const nativeNow =
+    typeof nowFn === "function"
+      ? (): number => Number(Reflect.apply(nowFn, perf, []))
+      : (): number => Date.now();
   const nativeOrigin =
-    "timeOrigin" in perf && typeof perf.timeOrigin === "number" ? perf.timeOrigin : 0;
+    typeof perf === "object" &&
+    perf !== null &&
+    "timeOrigin" in perf &&
+    typeof perf.timeOrigin === "number"
+      ? perf.timeOrigin
+      : 0;
   const current = nativeNow();
-  const requested = Number.isFinite(createdAt) ? createdAt - nativeOrigin : current;
+  const requested =
+    Number.isFinite(createdAt) && createdAt > 0 ? createdAt - nativeOrigin : current;
   const startedAt = Math.min(requested, current);
   const timeOrigin = nativeOrigin + startedAt;
-  try {
-    Object.defineProperty(perf, "now", {
-      value: function now() {
-        return nativeNow() - startedAt;
-      },
-      writable: true,
-      configurable: true,
-      enumerable: true,
-    });
-    Object.defineProperty(perf, "timeOrigin", {
-      get: () => timeOrigin,
-      configurable: true,
-      enumerable: true,
-    });
-  } catch (error) {
-    console.debug("[kitesurf-worker] could not move performance's time origin:", error);
-  }
+  installPerformanceTimeline(scope, {
+    now: () => Math.max(0, nativeNow() - startedAt),
+    timeOrigin,
+    schedule: (callback) => {
+      let handle: unknown;
+      handle = Reflect.apply(nativeSetTimeout, globalThis, [
+        () => {
+          activeTimers.delete(handle);
+          if (closing) return;
+          try {
+            callback();
+          } finally {
+            scheduleIdleCloseCheck();
+          }
+        },
+        0,
+      ]);
+      activeTimers.add(handle);
+    },
+    cloneDetail: (value) => nativeStructuredClone(value),
+    domException: NativeDOMException,
+    navigationUrl: "",
+    EventTarget: NativeEventTarget,
+    isWorker: true,
+    performanceTarget,
+    reportException,
+  });
 }
 
 const RESPONSE_BODY_METHODS = ["arrayBuffer", "text", "json", "blob", "bytes", "formData"] as const;
