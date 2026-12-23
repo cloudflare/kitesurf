@@ -4,8 +4,9 @@
 
 // Installs Element's ARIA and role attribute reflections.
 
+import { registerDocumentResetHook } from "../state.js";
 import { Element } from "./element.js";
-import { defineAttribute } from "./reflect.js";
+import { asciiLowercaseFast, defineAttribute } from "./reflect.js";
 import { elementWithIdInTree } from "./html-tag.js";
 import {
   clearExplicitElement,
@@ -20,6 +21,7 @@ import {
 declare module "./element.js" {
   interface Element {
     ariaActiveDescendantElement: Element | null;
+    ariaActionsElements: ReadonlyArray<Element> | null;
     ariaControlsElements: ReadonlyArray<Element> | null;
     ariaDescribedByElements: ReadonlyArray<Element> | null;
     ariaDetailsElements: ReadonlyArray<Element> | null;
@@ -34,285 +36,255 @@ declare module "./element.js" {
 type AriaAttribute = Extract<keyof Element, `aria${string}` | "role">;
 
 interface AriaSpec {
-  attr: string;
-  keywords?: string[];
+  keywords: string[];
   invalidVal?: string | null;
-  defaultVal?: string | null;
   nonCanon?: Record<string, string | null>;
 }
-// ARIA 1.3 reflects aria-* as nullable DOMStrings without enum defaults. The
-// keyword defaults here follow the tentative w3c/aria#2484 proposal instead.
+// ARIA 1.3 reflects aria-* as nullable DOMStrings: a missing content attribute
+// is null, not a keyword default. Keyword canonicalization and invalid-value
+// fallbacks follow the WAI-ARIA 1.3 reflection table.
 // https://www.w3.org/TR/wai-aria-1.3/#x6-3-2-idl-reflection-of-aria-attributes
-const ariaSpecs: Array<[AriaAttribute, AriaSpec]> = [
-  ["role", { attr: "role" }],
-  ["ariaBrailleLabel", { attr: "aria-braillelabel" }],
-  ["ariaBrailleRoleDescription", { attr: "aria-brailleroledescription" }],
-  ["ariaColCount", { attr: "aria-colcount" }],
-  ["ariaColIndex", { attr: "aria-colindex" }],
-  ["ariaColIndexText", { attr: "aria-colindextext" }],
-  ["ariaColSpan", { attr: "aria-colspan" }],
-  ["ariaDescription", { attr: "aria-description" }],
-  ["ariaKeyShortcuts", { attr: "aria-keyshortcuts" }],
-  ["ariaLabel", { attr: "aria-label" }],
-  ["ariaLevel", { attr: "aria-level" }],
-  ["ariaPlaceholder", { attr: "aria-placeholder" }],
-  ["ariaPosInSet", { attr: "aria-posinset" }],
-  ["ariaRelevant", { attr: "aria-relevant" }],
-  ["ariaRoleDescription", { attr: "aria-roledescription" }],
-  ["ariaRowCount", { attr: "aria-rowcount" }],
-  ["ariaRowIndex", { attr: "aria-rowindex" }],
-  ["ariaRowIndexText", { attr: "aria-rowindextext" }],
-  ["ariaRowSpan", { attr: "aria-rowspan" }],
-  ["ariaSetSize", { attr: "aria-setsize" }],
-  ["ariaValueMax", { attr: "aria-valuemax" }],
-  ["ariaValueMin", { attr: "aria-valuemin" }],
-  ["ariaValueNow", { attr: "aria-valuenow" }],
-  ["ariaValueText", { attr: "aria-valuetext" }],
+const ariaSpecs: Array<[AriaAttribute, AriaSpec?]> = [
+  ["role"],
+  ["ariaBrailleLabel"],
+  ["ariaBrailleRoleDescription"],
+  ["ariaColCount"],
+  ["ariaColIndex"],
+  ["ariaColIndexText"],
+  ["ariaColSpan"],
+  ["ariaDescription"],
+  ["ariaKeyShortcuts"],
+  ["ariaLabel"],
+  ["ariaLevel"],
+  ["ariaPlaceholder"],
+  ["ariaPosInSet"],
+  ["ariaRelevant"],
+  ["ariaRoleDescription"],
+  ["ariaRowCount"],
+  ["ariaRowIndex"],
+  ["ariaRowIndexText"],
+  ["ariaRowSpan"],
+  ["ariaSetSize"],
+  ["ariaValueMax"],
+  ["ariaValueMin"],
+  ["ariaValueNow"],
+  ["ariaValueText"],
   [
     "ariaAtomic",
     {
-      attr: "aria-atomic",
       keywords: ["true", "false"],
       nonCanon: { "": "false" },
       invalidVal: "false",
-      defaultVal: null,
     },
   ],
   [
     "ariaAutoComplete",
     {
-      attr: "aria-autocomplete",
       keywords: ["inline", "list", "both", "none"],
       invalidVal: "none",
-      defaultVal: "none",
     },
   ],
   [
     "ariaBusy",
     {
-      attr: "aria-busy",
       keywords: ["true", "false"],
       nonCanon: { "": "false" },
       invalidVal: "false",
-      defaultVal: "false",
     },
   ],
   [
     "ariaChecked",
     {
-      attr: "aria-checked",
       keywords: ["true", "false", "mixed"],
       nonCanon: { "": null },
       invalidVal: null,
-      defaultVal: null,
     },
   ],
   [
     "ariaCurrent",
     {
-      attr: "aria-current",
       keywords: ["page", "step", "location", "date", "time", "true", "false"],
       nonCanon: { "": "false" },
       invalidVal: "true",
-      defaultVal: "false",
     },
   ],
   [
     "ariaDisabled",
     {
-      attr: "aria-disabled",
       keywords: ["true", "false"],
       nonCanon: { "": "false" },
       invalidVal: "false",
-      defaultVal: "false",
     },
   ],
   [
     "ariaExpanded",
     {
-      attr: "aria-expanded",
       keywords: ["true", "false"],
       nonCanon: { "": null },
       invalidVal: null,
-      defaultVal: null,
     },
   ],
   [
     "ariaHasPopup",
     {
-      attr: "aria-haspopup",
       keywords: ["true", "false", "menu", "dialog", "listbox", "tree", "grid"],
       invalidVal: "false",
-      defaultVal: null,
     },
   ],
   [
     "ariaHidden",
     {
-      attr: "aria-hidden",
       keywords: ["true", "false"],
       nonCanon: { "": "false" },
       invalidVal: "false",
-      defaultVal: "false",
     },
   ],
   [
     "ariaInvalid",
     {
-      attr: "aria-invalid",
       keywords: ["true", "false", "spelling", "grammar"],
       nonCanon: { "": "false" },
       invalidVal: "true",
-      defaultVal: "false",
     },
   ],
   [
     "ariaLive",
     {
-      attr: "aria-live",
       keywords: ["polite", "assertive", "off"],
       invalidVal: "off",
-      defaultVal: "off",
     },
   ],
   [
     "ariaModal",
     {
-      attr: "aria-modal",
       keywords: ["true", "false"],
       nonCanon: { "": "false" },
       invalidVal: "false",
-      defaultVal: "false",
     },
   ],
   [
     "ariaMultiLine",
     {
-      attr: "aria-multiline",
       keywords: ["true", "false"],
       nonCanon: { "": "false" },
       invalidVal: "false",
-      defaultVal: "false",
     },
   ],
   [
     "ariaMultiSelectable",
     {
-      attr: "aria-multiselectable",
       keywords: ["true", "false"],
       nonCanon: { "": "false" },
       invalidVal: "false",
-      defaultVal: "false",
     },
   ],
   [
     "ariaOrientation",
     {
-      attr: "aria-orientation",
       keywords: ["horizontal", "vertical"],
       nonCanon: { "": null },
       invalidVal: null,
-      defaultVal: null,
     },
   ],
   [
     "ariaPressed",
     {
-      attr: "aria-pressed",
       keywords: ["true", "false", "mixed"],
       nonCanon: { "": null },
       invalidVal: null,
-      defaultVal: null,
     },
   ],
   [
     "ariaReadOnly",
     {
-      attr: "aria-readonly",
       keywords: ["true", "false"],
       nonCanon: { "": "false" },
       invalidVal: "false",
-      defaultVal: "false",
     },
   ],
   [
     "ariaRequired",
     {
-      attr: "aria-required",
       keywords: ["true", "false"],
       nonCanon: { "": "false" },
       invalidVal: "false",
-      defaultVal: "false",
     },
   ],
   [
     "ariaSelected",
     {
-      attr: "aria-selected",
       keywords: ["true", "false"],
       nonCanon: { "": null },
       invalidVal: null,
-      defaultVal: null,
     },
   ],
   [
     "ariaSort",
     {
-      attr: "aria-sort",
       keywords: ["ascending", "descending", "other", "none"],
       invalidVal: "none",
-      defaultVal: "none",
     },
   ],
 ];
-function reflectAriaEnum(this: Element, spec: AriaSpec): string | null {
-  if (!spec.keywords) {
-    return this.hasAttribute(spec.attr) ? this.getAttribute(spec.attr) : null;
+function resolveEnumeratedAriaValue(spec: AriaSpec, raw: string): string | null {
+  if (spec.nonCanon && Object.prototype.hasOwnProperty.call(spec.nonCanon, raw)) {
+    return spec.nonCanon[raw] ?? null;
+  }
+  const lower = asciiLowercaseFast(raw);
+  for (const keyword of spec.keywords) {
+    if (keyword === lower) return keyword;
+  }
+  return spec.invalidVal ?? null;
+}
+
+function reflectAriaEnum(this: Element, attr: string, spec?: AriaSpec): string | null {
+  if (spec === undefined) {
+    return this.hasAttribute(attr) ? this.getAttribute(attr) : null;
   }
   // ARIA 1.3 reflects every aria-* IDL attribute as nullable: a missing
   // content attribute is null, not the enumerated keyword's default.
   // https://www.w3.org/TR/wai-aria-1.3/#x6-3-2-idl-reflection-of-aria-attributes
-  if (!this.hasAttribute(spec.attr)) return null;
-  const raw = String(this.getAttribute(spec.attr) ?? "");
-  if (spec.nonCanon && Object.prototype.hasOwnProperty.call(spec.nonCanon, raw)) {
-    return spec.nonCanon[raw];
-  }
-  const lower = raw.toLowerCase();
-  for (const kw of spec.keywords) {
-    if (kw === lower) return kw;
-  }
-  return spec.invalidVal ?? null;
+  if (!this.hasAttribute(attr)) return null;
+  return resolveEnumeratedAriaValue(spec, String(this.getAttribute(attr) ?? ""));
+}
+// The content attribute is the hyphenated form of the IDL name: "aria-autocomplete"
+// reflects as ariaAutoComplete. "role" is the one attribute without the prefix.
+function ariaContentAttribute(idl: AriaAttribute): string {
+  return idl === "role" ? "role" : `aria-${asciiLowercaseFast(idl.slice(4))}`;
 }
 for (const [idl, spec] of ariaSpecs) {
+  const attr = ariaContentAttribute(idl);
   defineAttribute(Element.prototype, idl, {
     get() {
-      return reflectAriaEnum.call(this, spec);
+      return reflectAriaEnum.call(this, attr, spec);
     },
     set(value) {
       if (value === null || value === undefined) {
-        this.removeAttribute(spec.attr);
+        this.removeAttribute(attr);
       } else {
-        this.setAttribute(spec.attr, String(value));
+        this.setAttribute(attr, String(value));
       }
     },
   });
 }
 
-function treeRootOf(element: Element): object {
-  return element.getRootNode();
-}
+// Bounds the shadow-including ancestor walk.
+const MAX_ANCESTOR_HOPS = 256;
 
 // A reference may point into the same tree or a shadow-including ancestor tree
 // (a "lighter" scope); a descendant shadow tree is out of scope.
 // https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-ancestor
 function isInValidScope(referrer: Element, referenced: Element): boolean {
-  const referencedRoot = treeRootOf(referenced);
-  let root: object = treeRootOf(referrer);
-  for (let hops = 0; hops < 64; hops++) {
+  const referencedRoot = referenced.getRootNode();
+  let root: object = referrer.getRootNode();
+  for (let hops = 0; hops < MAX_ANCESTOR_HOPS; hops++) {
     if (root === referencedRoot) return true;
-    const host = Reflect.get(root, "host");
+    const host: object | null = Reflect.get(root, "host");
     if (!(host instanceof Element)) return false;
-    root = treeRootOf(host);
+    const nextRoot = host.getRootNode();
+    // A malformed host cycle would otherwise spin to the hop cap.
+    if (nextRoot === root) return false;
+    root = nextRoot;
   }
   return false;
 }
@@ -325,7 +297,12 @@ interface ListCacheEntry {
 }
 // The explicit list cache is keyed by attribute: one element holds several element-list
 // reflections, and each keeps its own resolved array.
-const listCache = new WeakMap<Element, Map<string, ListCacheEntry>>();
+let listCache = new WeakMap<Element, Map<string, ListCacheEntry>>();
+
+registerDocumentResetHook(() => {
+  // A new document reuses node ids, so resolved arrays must not answer for it.
+  listCache = new WeakMap();
+});
 
 function reflectElement(this: Element, attribute: string): Element | null {
   const explicit = getExplicitElement(this, attribute);
@@ -337,10 +314,12 @@ function reflectElement(this: Element, attribute: string): Element | null {
     }
     clearExplicitElement(this, attribute);
   }
+  // Single-element reflection looks up the exact ID; only element lists split
+  // on ASCII whitespace.
+  // https://html.spec.whatwg.org/#reflecting-content-attributes-in-idl-attributes
   const id = this.getAttribute(attribute);
-  if (id === null) return null;
-  const first = id.split(/[\t\n\f\r ]+/).find(Boolean);
-  return first ? elementWithIdInTree(this, first) : null;
+  if (id === null || id === "") return null;
+  return elementWithIdInTree(this, id);
 }
 
 function setElement(this: Element, attribute: string, value: Element | null): void {
@@ -438,11 +417,13 @@ function reflectElementList(this: Element, attribute: string): ReadonlyArray<Ele
 function setElementList(
   this: Element,
   attribute: string,
-  value: ReadonlyArray<Element> | null,
+  value: ReadonlyArray<Element> | null | undefined,
 ): void {
-  if (value === null) {
+  // WebIDL converts null and undefined to the empty nullable value, which clears.
+  if (value === null || value === undefined) {
     clearExplicitElement(this, attribute);
     this.removeAttribute(attribute);
+    listCache.get(this)?.delete(attribute);
     return;
   }
   const elements = toElementSequence(value);
@@ -467,6 +448,7 @@ for (const [property, attribute] of [
 }
 
 for (const [property, attribute] of [
+  ["ariaActionsElements", "aria-actions"],
   ["ariaControlsElements", "aria-controls"],
   ["ariaDescribedByElements", "aria-describedby"],
   ["ariaDetailsElements", "aria-details"],

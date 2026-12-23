@@ -5,6 +5,8 @@
 // Implements TreeWalker and NodeIterator over shim nodes, including removal-point updates.
 
 import type * as Idl from "./idl/types.generated.js";
+import { callbackRealmOf } from "./events/dispatch.js";
+
 // Weak references let pre-removal updates reach live iterators without retaining abandoned ones.
 const nodeIterators: WeakRef<NodeIterator>[] = [];
 
@@ -27,6 +29,43 @@ const NodeFilter = Object.freeze({
   SHOW_NOTATION: 0x800,
 });
 
+function isObjectLike(value: unknown): value is object {
+  return (typeof value === "object" && value !== null) || typeof value === "function";
+}
+
+// A frame window whose frame left the tree or whose document lost its view cannot run filters.
+function isDetachedRealm(realm: object | undefined): boolean {
+  if (realm === undefined) return false;
+  try {
+    const frame: unknown = Reflect.get(realm, "frameElement");
+    if (isObjectLike(frame) && Reflect.get(frame, "isConnected") === false) return true;
+    const doc: unknown = Reflect.get(realm, "document");
+    return isObjectLike(doc) && Reflect.get(doc, "defaultView") === null;
+  } catch {
+    return false;
+  }
+}
+
+// Throw the filter's own realm TypeError, not the caller's.
+function filterRealmTypeError(realm: object | undefined, message: string): Error {
+  try {
+    const ctor: unknown = realm && Reflect.get(realm, "TypeError");
+    if (typeof ctor === "function") return Reflect.construct(ctor, [message]) as Error;
+  } catch {}
+  return new TypeError(message);
+}
+
+// A revoked Proxy read throws in its realm; the message is the only portable marker.
+function filterError(error: unknown, realm: object | undefined): unknown {
+  if (realm === undefined || !isObjectLike(error)) return error;
+  try {
+    const message: unknown = Reflect.get(error, "message");
+    if (typeof message === "string" && message.includes("revoked"))
+      return filterRealmTypeError(realm, message);
+  } catch {}
+  return error;
+}
+
 function traversalFilterThrow(node: Idl.Node | null, whatToShow: number, filter: unknown): number {
   if (!node) return NodeFilter.FILTER_REJECT;
   const nt = node.nodeType;
@@ -34,17 +73,26 @@ function traversalFilterThrow(node: Idl.Node | null, whatToShow: number, filter:
   const bit = 1 << (nt - 1);
   if ((whatToShow & bit) === 0) return NodeFilter.FILTER_SKIP;
   if (filter == null) return NodeFilter.FILTER_ACCEPT;
+  const realm = callbackRealmOf(filter);
+  if (isDetachedRealm(realm))
+    throw filterRealmTypeError(realm, "Cannot invoke NodeFilter from a detached browsing context");
   let result: unknown;
-  if (typeof filter === "function") {
-    result = filter(node);
-  } else if (typeof filter === "object") {
-    const accept = (filter as { acceptNode?: unknown }).acceptNode;
-    if (typeof accept !== "function") {
-      throw new TypeError("TreeWalker/NodeIterator filter.acceptNode is not callable");
+  try {
+    if (typeof filter === "function") {
+      result = Reflect.apply(filter, undefined, [node]);
+    } else if (typeof filter === "object") {
+      const accept: unknown = Reflect.get(filter, "acceptNode");
+      if (typeof accept !== "function")
+        throw filterRealmTypeError(
+          realm,
+          "TreeWalker/NodeIterator filter.acceptNode is not callable",
+        );
+      result = Reflect.apply(accept, filter, [node]);
+    } else {
+      throw filterRealmTypeError(realm, "TreeWalker/NodeIterator filter is not callable");
     }
-    result = accept.call(filter, node);
-  } else {
-    throw new TypeError("TreeWalker/NodeIterator filter is not callable");
+  } catch (error) {
+    throw filterError(error, realm);
   }
   return Number(result) | 0;
 }
@@ -240,6 +288,9 @@ class NodeIterator implements Idl.NodeIterator {
   readonly #filter: StoredFilter;
   #reference: Idl.Node;
   #pointerBefore = true;
+  // Candidate during filtering so a removal retargets the position about to commit.
+  #inFlightNode: Idl.Node | null = null;
+  #inFlightBefore = false;
   #active = false;
   static {
     preRemoveIterator = (iterator, removedNode) => iterator.#preRemove(removedNode);
@@ -291,15 +342,22 @@ class NodeIterator implements Idl.NodeIterator {
         beforeNode = false;
       } else {
         const next = nextInSubtree(node, this.#root);
-        if (next === null) return null;
+        if (next === null) {
+          this.#inFlightNode = null;
+          return null;
+        }
         node = next;
       }
+      this.#inFlightNode = node;
+      this.#inFlightBefore = beforeNode;
       const filterResult = this.#accept(node);
       if (filterResult === NodeFilter.FILTER_ACCEPT) {
-        this.#reference = node;
-        this.#pointerBefore = false;
+        this.#reference = this.#inFlightNode ?? node;
+        this.#pointerBefore = this.#inFlightBefore;
         return node;
       }
+      node = this.#inFlightNode ?? node;
+      beforeNode = this.#inFlightBefore;
     }
   }
 
@@ -311,37 +369,52 @@ class NodeIterator implements Idl.NodeIterator {
         beforeNode = true;
       } else {
         const prev = prevInSubtree(node, this.#root);
-        if (prev === null) return null;
+        if (prev === null) {
+          this.#inFlightNode = null;
+          return null;
+        }
         node = prev;
       }
+      this.#inFlightNode = node;
+      this.#inFlightBefore = beforeNode;
       const filterResult = this.#accept(node);
       if (filterResult === NodeFilter.FILTER_ACCEPT) {
-        this.#reference = node;
-        this.#pointerBefore = true;
+        this.#reference = this.#inFlightNode ?? node;
+        this.#pointerBefore = this.#inFlightBefore;
         return node;
       }
+      node = this.#inFlightNode ?? node;
+      beforeNode = this.#inFlightBefore;
     }
+  }
+
+  #retarget(
+    removedNode: Idl.Node,
+    ref: Idl.Node,
+    before: boolean,
+  ): { node: Idl.Node; before: boolean } | null {
+    if (!isInclusiveAncestor(removedNode, ref) || isInclusiveAncestor(removedNode, this.#root))
+      return null;
+    const previous = previousNodeFlat(removedNode);
+    if (!before) return previous ? { node: previous, before: false } : null;
+    const next = nextNodeAfterDescendants(removedNode, this.#root);
+    if (next) return { node: next, before: true };
+    return previous ? { node: previous, before: false } : null;
   }
 
   // Reposition before detach while the removed subtree's old neighbors are still available.
   #preRemove(removedNode: Idl.Node): void {
-    if (removedNode === this.#root) return;
-    if (!isInclusiveAncestor(removedNode, this.#reference)) return;
-    if (isInclusiveAncestor(removedNode, this.#root)) return;
-    if (!this.#pointerBefore) {
-      const p = previousNodeFlat(removedNode);
-      if (p) this.#reference = p;
-      return;
+    const updated = this.#retarget(removedNode, this.#reference, this.#pointerBefore);
+    if (updated) {
+      this.#reference = updated.node;
+      this.#pointerBefore = updated.before;
     }
-    const next = nextNodeAfterDescendants(removedNode);
-    if (next) {
-      this.#reference = next;
-      return;
-    }
-    const p = previousNodeFlat(removedNode);
-    if (p) {
-      this.#reference = p;
-      this.#pointerBefore = false;
+    const inFlight = this.#inFlightNode;
+    if (inFlight === null) return;
+    const flight = this.#retarget(removedNode, inFlight, this.#inFlightBefore);
+    if (flight) {
+      this.#inFlightNode = flight.node;
+      this.#inFlightBefore = flight.before;
     }
   }
 }
@@ -383,9 +456,10 @@ function previousNodeFlat(node: Idl.Node | null): Idl.Node | null {
   }
   return node.parentNode || null;
 }
-function nextNodeAfterDescendants(node: Idl.Node): Idl.Node | null {
+function nextNodeAfterDescendants(node: Idl.Node, root?: Idl.Node): Idl.Node | null {
   let n: Idl.Node | null = node;
   while (n) {
+    if (n === root) return null;
     if (n.nextSibling) return n.nextSibling;
     n = n.parentNode;
   }

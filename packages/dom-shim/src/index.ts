@@ -62,6 +62,7 @@ import {
   DocumentTypeNode,
   GenericNode,
   applyNodeInfo,
+  registerTreeMutationHooks,
 } from "./node-base.js";
 import {
   BRANDED_NODE,
@@ -84,6 +85,8 @@ import {
   HTML_ELEMENT_INTERFACES,
   ValidityStateImpl,
   resolveElementClass,
+  declaredElementNamespace,
+  MEDIA_IDL_INTERFACES,
   runCloneSteps,
   runCloneStepsDeep,
   parseFragmentInContext,
@@ -91,12 +94,21 @@ import {
   InternalElementCtorToken,
   notifyImageResults,
   notifyStylesheetResults,
+  onImageInserted,
   applyDeclarativeShadowRoots,
   DOMRect,
   DOMRectReadOnly,
   DOMRectList,
 } from "./element/index.js";
 import { activateLabel, fireChangeOnFocusLoss } from "./element/element.js";
+import { installCoreDomIdlGaps } from "./xml-dom-nodes.js";
+import {
+  ElementInternals,
+  CustomStateSet,
+  finalizeElementInternalsInterfaces,
+  attachElementInternals,
+  createElementInternals,
+} from "./internals.js";
 import {
   AbstractRangeImpl,
   RangeImpl,
@@ -184,7 +196,6 @@ import {
   optionSelected,
   selectionState,
   customValidity,
-  elemNs,
   fragmentIds,
   registerFormProxy,
 } from "./registries.js";
@@ -467,8 +478,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       if (fragmentIds.has(nodeId)) {
         node = new DocumentFragmentImpl(nodeId, info);
       } else {
-        const elemNsEntry = elemNs.get(nodeId);
-        const elemNsValue = elemNsEntry ? elemNsEntry.ns : HTML_NS;
+        // An HTML-parsed <svg> subtree has no namespace entry, so the identity's namespace is
+        // the only record that it is not HTML. `declaredElementNamespace` owns that rule.
+        const elemNsValue = declaredElementNamespace(nodeId, info);
         const Cls = resolveElementClass(info.localName, elemNsValue);
         node = new Cls(nodeId, info, InternalElementCtorToken);
         if (elemNsValue === HTML_NS && (info.localName === "form" || info.localName === "select")) {
@@ -563,6 +575,19 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     },
   });
 
+  const coreDomInterfaces = installCoreDomIdlGaps({
+    Node: NodeBase,
+    CharacterData: CharacterDataNode,
+    Text: TextNode,
+    DocumentType: DocumentTypeNode,
+    DocumentFragment: DocumentFragmentImpl,
+    Element,
+    Document: DetachedDocument,
+    DocumentImpl,
+    ShadowRoot: ShadowRootImpl,
+    createDocumentTimeline: () => new KsDocumentTimeline(),
+  });
+  installTreeMutationHooks(dom, nodeFor);
   installEventTargetWhen(KsEventTarget.prototype);
   installEventTargetWhen(Window.prototype);
   finalizeInterface(KsEventTarget, idlInterfaceMeta("EventTarget", { brandOps: true }));
@@ -709,6 +734,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       brandAttrs: true,
     }),
   );
+  finalizeElementInternalsInterfaces();
 
   const bag = {
     document,
@@ -760,6 +786,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     HTMLElement,
     ...HTML_ELEMENT_INTERFACES,
     htmlElementInterfaces: HTML_ELEMENT_INTERFACES,
+    ...MEDIA_IDL_INTERFACES,
     Node: NodeBase,
     EventTarget: KsEventTarget,
     Observable,
@@ -767,8 +794,10 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     Text: TextNode,
     Comment: CommentNode,
     CharacterData: CharacterDataNode,
-    ProcessingInstruction: TextNode,
-    CDATASection: TextNode,
+    ProcessingInstruction: coreDomInterfaces.ProcessingInstruction,
+    CDATASection: coreDomInterfaces.CDATASection,
+    DOMStringList: coreDomInterfaces.DOMStringList,
+    HTMLAllCollection: coreDomInterfaces.HTMLAllCollection,
     Document: DetachedDocument,
     XMLDocument,
     DocumentType: DocumentTypeNode,
@@ -796,6 +825,10 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     CanvasRenderingContext2D: CanvasRenderingContext2DImpl,
     CanvasGradient: CanvasGradientShim,
     CanvasPattern: CanvasPatternShim,
+    ElementInternals,
+    CustomStateSet,
+    attachElementInternals,
+    createElementInternals,
     DOMRect,
     DOMRectReadOnly,
     DOMRectList,
@@ -873,6 +906,34 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   return bag;
 };
 
+// The DOM shim's tree-mutation hooks: what insert, remove, move and adopt must settle outside
+// the node tree itself. Exported so a harness that installs the state without buildDocument can
+// register the same hooks.
+export function installTreeMutationHooks(
+  dom: DomHandle,
+  nodeFor: (nodeId: number) => NodeBase | null,
+): void {
+  const onChildElementInserted = (child: NodeBase) => {
+    if (!(child instanceof Element)) return;
+    if (child.localName === "img") onImageInserted(child);
+  };
+  registerTreeMutationHooks({
+    onInsert: (_parent, child) => {
+      onChildElementInserted(child);
+    },
+    onInsertBatch: (_parent, children) => {
+      for (const child of children) onChildElementInserted(child);
+    },
+    onRemove: () => {},
+    onAdopt: (node) => {
+      if (node instanceof Element && node.localName === "img") {
+        onImageInserted(node);
+      }
+    },
+    onChildrenReplaced: () => {},
+  });
+}
+
 /** True for real DOM node instances from this shim, never plain duck-typed objects. */
 export function isDomNode(value: unknown): boolean {
   if (value === null || typeof value !== "object") return false;
@@ -901,7 +962,7 @@ export {
 } from "./model-context.js";
 export { setControlValueAsUser } from "./user-control.js";
 export { decodeHtmlBytes } from "./html-encoding.js";
-export { xmlDocumentFromHandle } from "./parser.js";
+export { setXmlParser, xmlDocumentFromHandle } from "./parser.js";
 export { parseUrlForNode } from "./text-encoding.js";
 export {
   detachedWrapperStats,

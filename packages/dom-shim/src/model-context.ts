@@ -277,6 +277,7 @@ function declarativeSchema(form: DeclarativeForm): Record<string, unknown> {
   const elements = form ? formBehindProxy(form).elements : undefined;
   for (let i = 0; elements && i < elements.length; i++) {
     const control = elements[i];
+    if (control === undefined) continue;
     const name = String(control?.name ?? "");
     if (!name || control?.disabled === true) continue;
     const tag = String(control?.localName ?? "").toLowerCase();
@@ -1042,7 +1043,7 @@ function dispatchToolSubmit(form: DeclarativeForm): unknown {
       ((tag === "button" && type === "submit") ||
         (tag === "input" && (type === "submit" || type === "image")))
     ) {
-      submitter = control;
+      submitter = control ?? null;
       break;
     }
   }
@@ -1166,6 +1167,7 @@ function fillDeclarativeControls(form: DeclarativeForm, args: Record<string, unk
   const elements = form ? formBehindProxy(form).elements : undefined;
   for (let i = 0; elements && i < elements.length; i++) {
     const control = elements[i];
+    if (control === undefined) continue;
     const field = String(control?.name ?? "");
     if (!field || !(field in args) || control?.disabled === true) continue;
     setControlValue(control, args[field]);
@@ -1205,6 +1207,7 @@ export function setControlValue(control: SettableControl, value: unknown): boole
       if (!options) return false;
       for (let j = 0; j < options.length; j++) {
         const opt = options[j];
+        if (opt === undefined) continue;
         const want = selected.has(String(opt.value));
         if (opt.selected !== want) {
           opt.selected = want;

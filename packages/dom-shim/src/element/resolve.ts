@@ -5,6 +5,7 @@
 // Selects an element wrapper class from its HTML tag and namespace.
 
 import type { WrapperInfo } from "../node-base.js";
+import { Element } from "./element.js";
 import { HTMLElement } from "./html-element.js";
 import { htmlInterfaceTag } from "./html-tag.js";
 import { HTMLInputElement } from "./forms/input.js";
@@ -73,12 +74,13 @@ import {
   HTMLTableRowElement,
   HTMLTableCellElement,
 } from "./table.js";
+import { HTML_NS, MATHML_NS, SVG_NS } from "../constants.js";
 
 type ElementClass = new (
   nodeId: number,
   info: WrapperInfo,
   token: typeof import("./html-element.js").InternalElementCtorToken,
-) => HTMLElement;
+) => Element;
 
 const TAG_TO_CLASS: Record<string, ElementClass> = Object.create(null);
 TAG_TO_CLASS["input"] = HTMLInputElement;
@@ -218,6 +220,11 @@ const KNOWN_PLAIN_TAGS = new Set([
 ]);
 const VALID_CUSTOM_NAME_RE = /^[a-z][a-z0-9._-]*-[a-z0-9._-]*$/;
 function resolveElementClass(localName: string, namespaceURI: string | null): ElementClass {
+  // Any namespace but HTML, MathML and SVG keeps its identity instead of becoming an HTML
+  // interface. SVG elements still resolve through the HTML lookup until the SVG classes land.
+  if (namespaceURI !== HTML_NS && namespaceURI !== MATHML_NS && namespaceURI !== SVG_NS) {
+    return Element;
+  }
   const tag = htmlInterfaceTag(localName, namespaceURI);
   if (tag === null) return HTMLElement;
   const raw = String(localName || "");

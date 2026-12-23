@@ -7,7 +7,7 @@
 import { NodeBase, type WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import { elementDocument, liveDocument } from "../state.js";
-import { MATHML_NS, SVG_NS, TEXT_NODE } from "../constants.js";
+import { HTML_NS, MATHML_NS, SVG_NS, TEXT_NODE } from "../constants.js";
 import {
   BRANDED_NODE,
   CHILD_NODE_METHODS,
@@ -25,7 +25,12 @@ import {
   defineReflectedNullableEnum,
   asciiLowercaseFast,
 } from "./reflect.js";
-import { Element, elementAttributes, renderedTextFragmentNodes } from "./element.js";
+import {
+  Element,
+  elementAttributes,
+  getCachedDataset,
+  renderedTextFragmentNodes,
+} from "./element.js";
 import "./aria.js";
 import "./svg.js";
 import { installIdlHandlersOn } from "./event-handlers.js";
@@ -52,7 +57,6 @@ type InstalledHTMLElementMembers = Pick<
   Idl.HTMLElement,
   | "title"
   | "lang"
-  | "translate"
   | "dir"
   | "hidden"
   | "inert"
@@ -71,17 +75,13 @@ type InstalledHTMLElementMembers = Pick<
   | "hidePopover"
   | "togglePopover"
 >;
-// The DOM puts slot on Element (idl-gaps.json lists it missing there); the shim
-// installs it on HTMLElement only.
-interface HTMLElement extends InstalledHTMLElementMembers {
-  slot: string;
-}
+interface HTMLElement extends InstalledHTMLElementMembers {}
 
 const nonceSlots = new WeakMap<object, string>();
 
 class HTMLElement extends Element implements Idl.HTMLElement {
   declare attachInternals: () => object;
-  static [Symbol.hasInstance](v: unknown): boolean {
+  static override [Symbol.hasInstance](v: unknown): boolean {
     return v != null && this.prototype.isPrototypeOf(v);
   }
   get accessKey() {
@@ -95,7 +95,7 @@ class HTMLElement extends Element implements Idl.HTMLElement {
     if (!raw) return "";
     const tokens = String(raw).trim().split(/\s+/).filter(Boolean);
     if (tokens.length !== 1) return "";
-    const t = tokens[0];
+    const t = tokens[0] ?? "";
     if (t.length !== 1) return "";
     return "Alt+" + t.toUpperCase();
   }
@@ -146,6 +146,25 @@ class HTMLElement extends Element implements Idl.HTMLElement {
     }
     return false;
   }
+  get dataset(): Record<string, string> | undefined {
+    return getCachedDataset(this);
+  }
+  // The nearest ancestor with a translate attribute decides; an unknown value defers to it.
+  // https://html.spec.whatwg.org/#attr-translate
+  get translate(): boolean {
+    for (let el: Element | null = this; el; el = el.parentElement) {
+      if (el.namespaceURI !== HTML_NS) continue;
+      const attribute = el.getAttribute("translate");
+      if (attribute === null) continue;
+      const lower = asciiLowercaseFast(attribute);
+      if (lower === "" || lower === "yes") return true;
+      if (lower === "no") return false;
+    }
+    return true;
+  }
+  set translate(value: boolean) {
+    this.setAttribute("translate", value ? "yes" : "no");
+  }
   get outerText(): string | undefined {
     return this.innerText;
   }
@@ -181,9 +200,40 @@ class HTMLElement extends Element implements Idl.HTMLElement {
   }
 }
 const HTMLElementProto = HTMLElement.prototype;
+// Members the shim keeps on Element.prototype although HTMLElement declares them.
+installAsOwn(HTMLElement, Element.prototype, [
+  "attributeStyleMap",
+  "offsetHeight",
+  "offsetLeft",
+  "offsetParent",
+  "offsetTop",
+  "offsetWidth",
+  "innerText",
+  "style",
+  "ongotpointercapture",
+  "onlostpointercapture",
+  "onpointerrawupdate",
+]);
+for (const name of ["blur", "click", "focus"]) {
+  const elementMethod: unknown = Reflect.get(Element.prototype, name);
+  if (typeof elementMethod !== "function") continue;
+  // Each interface owns its operation objects: HTMLElement gets its own function that runs
+  // the Element algorithm on the same receiver.
+  const method = function (this: unknown, ...args: unknown[]): unknown {
+    return Reflect.apply(elementMethod, this, args);
+  };
+  Object.defineProperty(method, "name", { value: elementMethod.name, configurable: true });
+  Object.defineProperty(method, "length", { value: elementMethod.length, configurable: true });
+  Object.defineProperty(HTMLElementProto, name, {
+    value: method,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 defineReflectedString(HTMLElementProto, "title", "title");
 defineReflectedString(HTMLElementProto, "lang", "lang");
-defineReflectedString(HTMLElementProto, "slot", "slot");
 defineReflectedString(HTMLElementProto, "autocapitalize", "autocapitalize");
 defineReflectedEnum(HTMLElementProto, "dir", "dir", ["ltr", "rtl", "auto"]);
 defineReflectedEnum(HTMLElementProto, "inputMode", "inputmode", [
@@ -282,7 +332,7 @@ if (Object.getOwnPropertyDescriptor(globalThis, "customElements") === undefined)
 // A subclass of an HTML interface is constructible only when define() registered it as a
 // customized built-in whose extends tag names that same interface.
 function customizedBuiltinElement(
-  interfaceCtor: { readonly prototype: object },
+  interfaceCtor: { readonly prototype: object } | undefined,
   newTarget: Function,
 ): HTMLElement | null {
   const definition = customizedBuiltinDefinitions.get(newTarget);
@@ -291,7 +341,7 @@ function customizedBuiltinElement(
     const element = liveDocument().createElement(definition.extendsTag, {
       is: definition.name,
     }) as HTMLElement;
-    if (!interfaceCtor.prototype.isPrototypeOf(element)) return null;
+    if (!interfaceCtor || !interfaceCtor.prototype.isPrototypeOf(element)) return null;
     element.setAttribute("is", definition.name);
     Object.setPrototypeOf(element, newTarget.prototype);
     return element;
@@ -344,7 +394,6 @@ defineReflectedBoolean(HTMLElement.prototype, "headingReset", "headingreset");
 
 defineReflectedBoolean(HTMLElement.prototype, "draggable", "draggable");
 defineReflectedBoolean(HTMLElement.prototype, "spellcheck", "spellcheck");
-defineReflectedBoolean(HTMLElement.prototype, "translate", "translate");
 defineReflectedBoolean(HTMLElement.prototype, "autocorrect", "autocorrect");
 
 function mergeWithNextTextNode(node: NodeBase | null) {
@@ -374,11 +423,6 @@ HTMLElement.prototype.attachInternals = function () {
     },
   };
 };
-HTMLElement.prototype.showPopover = function () {};
-HTMLElement.prototype.hidePopover = function () {};
-HTMLElement.prototype.togglePopover = function (_force) {
-  return false;
-};
 
 // The empty string takes the empty value default, the auto state.
 // https://html.spec.whatwg.org/#attr-popover
@@ -391,4 +435,98 @@ defineReflectedNullableEnum(
   "manual",
 );
 
-export { HTMLElement, InternalElementCtorToken, checkInternalConstruct, defineHTMLClass };
+// Popover behavior lives in element/popover.ts; these stubs keep the members present until then.
+HTMLElement.prototype.showPopover = function () {};
+HTMLElement.prototype.hidePopover = function () {};
+HTMLElement.prototype.togglePopover = function (_force) {
+  return false;
+};
+
+export interface WrapHtmlElementOptions {
+  readonly htmlInterfaces: readonly unknown[];
+  readonly ctorTagNames: WeakMap<object, string>;
+  readonly createElementNoUpgrade: () => ((tag: string) => object | null) | undefined;
+}
+
+// <selectedcontent> is an HTML element with no members of its own; the class exists so the
+// interface inherits HTMLElement like every other HTML interface.
+export const HTMLSelectedContentElement = defineHTMLClass("HTMLSelectedContentElement");
+
+// The page-facing HTMLElement shares the shim prototype instead of adding a subclass layer, so
+// interface members stay own on HTMLElement.prototype and the interface inherits Element.
+// https://html.spec.whatwg.org/#htmlconstructor
+export function wrapHtmlElementConstructor(
+  Base: Function & { readonly prototype: object },
+  ElementCtor: Function & { readonly prototype: object },
+  options: WrapHtmlElementOptions,
+): Function & { readonly prototype: object; _upgradeTarget: object | null } {
+  const upgradeTargets: Array<{ target: object; consumed: boolean }> = [];
+  const shimClasses = new WeakSet<object>(
+    options.htmlInterfaces.filter((cls): cls is object => typeof cls === "function"),
+  );
+  const Patched = Object.assign(
+    function (...args: unknown[]): object {
+      const target = new.target;
+      if (target === undefined) {
+        throw new TypeError(
+          "Failed to construct 'HTMLElement': Please use the 'new' operator, " +
+            "this DOM object constructor cannot be called as a function.",
+        );
+      }
+      if (shimClasses.has(target)) return Reflect.construct(ElementCtor, args, target);
+      const frame = upgradeTargets[upgradeTargets.length - 1];
+      if (frame && !frame.consumed) {
+        frame.consumed = true;
+        Object.setPrototypeOf(frame.target, target.prototype);
+        return frame.target;
+      }
+      const tag = options.ctorTagNames.get(target);
+      const mint = options.createElementNoUpgrade();
+      if (tag && typeof mint === "function") {
+        const element = mint(tag);
+        if (element) {
+          Object.setPrototypeOf(element, target.prototype);
+          return element;
+        }
+      }
+      return Reflect.construct(
+        ElementCtor,
+        [-1, { nodeType: 1, nodeName: "DIV", localName: "div" }],
+        target,
+      );
+    },
+    { _upgradeTarget: null },
+  );
+  Object.defineProperties(Patched, {
+    prototype: { value: Base.prototype, writable: false, configurable: false },
+    _upgradeTarget: {
+      get: () => upgradeTargets[upgradeTargets.length - 1]?.target ?? null,
+      set: (value: object | null) => {
+        if (value == null) upgradeTargets.pop();
+        else upgradeTargets.push({ target: value, consumed: false });
+      },
+      configurable: true,
+    },
+    name: { value: "HTMLElement", writable: false, configurable: true },
+  });
+  Object.defineProperty(Base.prototype, "constructor", {
+    value: Patched,
+    writable: true,
+    configurable: true,
+  });
+  Object.setPrototypeOf(Patched, ElementCtor);
+  for (const cls of options.htmlInterfaces) {
+    if (typeof cls === "function" && Object.getPrototypeOf(cls) === Base) {
+      Object.setPrototypeOf(cls, Patched);
+    }
+  }
+  return Patched;
+}
+
+export {
+  HTMLElement,
+  InternalElementCtorToken,
+  checkInternalConstruct,
+  customizedBuiltinElement,
+  defineHTMLClass,
+};

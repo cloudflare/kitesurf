@@ -46,7 +46,7 @@ import {
   encodeFormBody,
   formStringEntries,
 } from "./submission.js";
-import { type Element, elementAttributes } from "../element.js";
+import { type Element, elementAttributes, reflectedTokenList } from "../element.js";
 import { HTMLElement } from "../html-element.js";
 import { HTMLInputElement } from "./input.js";
 import { HTMLTextAreaElement } from "./textarea.js";
@@ -58,6 +58,19 @@ import type {
 } from "../../collections.js";
 
 const elementsCollections = new WeakMap<object, HTMLFormControlsCollection>();
+const FORM_REL_SUPPORTED: ReadonlySet<string> = new Set([
+  "external",
+  "help",
+  "license",
+  "next",
+  "nofollow",
+  "noopener",
+  "noreferrer",
+  "opener",
+  "prev",
+  "search",
+]);
+const formRelListCache = new WeakMap<object, ReturnType<typeof reflectedTokenList>>();
 const formsFiringSubmit = new WeakSet<object>();
 
 type ElementWithCheckValidity = Idl.Element & { checkValidity(): boolean };
@@ -212,6 +225,12 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
       n++;
     }
     return n;
+  }
+  override get relList(): Idl.DOMTokenList {
+    return reflectedTokenList(formBehindProxy(this), formRelListCache, "rel", FORM_REL_SUPPORTED);
+  }
+  override set relList(value: string) {
+    elementAttributes.set.call(formBehindProxy(this), "rel", String(value));
   }
   namedItem(name: string): Element | NodeListCls | null {
     if (!name) return null;

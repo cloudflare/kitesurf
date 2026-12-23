@@ -254,7 +254,7 @@ class ParsedElement {
         ? handle.elementName(id)
         : undefined;
     if (exact) {
-      const [ns, prefix, local] = exact;
+      const [ns = "", prefix = "", local = ""] = exact;
       this.namespaceURI = ns || null;
       this.prefix = prefix || null;
       this.localName = local;
@@ -357,6 +357,9 @@ class ParsedElement {
   set id(v) {
     this.setAttribute("id", String(v));
   }
+  get rel(): string {
+    return this.getAttribute("rel") || "";
+  }
   get className(): string {
     return this.getAttribute("class") || "";
   }
@@ -414,23 +417,24 @@ class ParsedElement {
   }
   get firstChild(): ParsedElement | null {
     const ids = this._childIds();
-    return ids.length > 0
+    return ids[0] !== undefined
       ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this.ownerDocument)
       : null;
   }
   get lastChild(): ParsedElement | null {
     const ids = this._childIds();
-    return ids.length > 0
-      ? getOrCreateParsedNode(requireParsedHandle(this), ids[ids.length - 1], this.ownerDocument)
+    const last = ids[ids.length - 1];
+    return last !== undefined
+      ? getOrCreateParsedNode(requireParsedHandle(this), last, this.ownerDocument)
       : null;
   }
   get firstElementChild(): ParsedElement | null {
     const kids = this.children;
-    return kids.length > 0 ? kids[0] : null;
+    return kids[0] ?? null;
   }
   get lastElementChild(): ParsedElement | null {
     const kids = this.children;
-    return kids.length > 0 ? kids[kids.length - 1] : null;
+    return kids[kids.length - 1] ?? null;
   }
   get parentNode(): ParsedOwnerDocumentValue | ParsedElement | null {
     let pid;
@@ -453,6 +457,15 @@ class ParsedElement {
   get parentElement(): ParsedOwnerDocumentValue | ParsedElement {
     const p = this.parentNode;
     return p && p.nodeType === ELEMENT_NODE ? p : null;
+  }
+  getRootNode(_options?: { composed?: boolean }): ParsedDocument | ParsedElement {
+    let cur: ParsedDocument | ParsedElement = this;
+    for (let hops = 0; hops < 256; hops++) {
+      const parent: unknown = cur.parentNode;
+      if (!(parent instanceof ParsedDocument) && !(parent instanceof ParsedElement)) return cur;
+      cur = parent;
+    }
+    return cur;
   }
   get nextSibling(): ParsedElement | null {
     return this._sibling(1);
@@ -482,7 +495,7 @@ class ParsedElement {
       throw new TypeError("querySelector: 1 argument required");
     }
     const ids = this._scopedQS(selector);
-    return ids.length > 0
+    return ids[0] !== undefined
       ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this.ownerDocument)
       : null;
   }
@@ -741,11 +754,11 @@ class ParsedFragment {
   }
   get firstChild(): ParsedElement | null {
     const k = this.childNodes;
-    return k.length > 0 ? k[0] : null;
+    return k[0] ?? null;
   }
   get lastChild(): ParsedElement | null {
     const k = this.childNodes;
-    return k.length > 0 ? k[k.length - 1] : null;
+    return k[k.length - 1] ?? null;
   }
   normalize(): void {
     normalizeParsedSubtree(this);
@@ -807,7 +820,7 @@ class ParsedFragment {
         "SyntaxError",
       );
     }
-    return ids.length > 0
+    return ids[0] !== undefined
       ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this.ownerDocument)
       : null;
   }
@@ -843,7 +856,7 @@ class ParsedFragment {
   }
   getElementById(id: unknown): ParsedElement | null {
     const ids = this.querySelectorAll("#" + String(id).replace(/[^a-zA-Z0-9_-]/g, "\\$&"));
-    return ids.length > 0 ? ids[0] : null;
+    return ids[0] ?? null;
   }
   addEventListener(): void {}
   removeEventListener(): void {}
@@ -1115,7 +1128,7 @@ class ParsedDocument {
     } catch {
       return null;
     }
-    return ids.length > 0 ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this) : null;
+    return ids[0] !== undefined ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this) : null;
   }
   get head(): ParsedElement | null {
     let ids;
@@ -1124,7 +1137,7 @@ class ParsedDocument {
     } catch {
       return null;
     }
-    return ids.length > 0 ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this) : null;
+    return ids[0] !== undefined ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this) : null;
   }
   get children(): ParsedElement[] {
     const docEl = this.documentElement;
@@ -1140,6 +1153,9 @@ class ParsedDocument {
   }
   get firstChild(): ParsedElement | null {
     return this.childNodes[0] ?? null;
+  }
+  getRootNode(): ParsedDocument {
+    return this;
   }
   get firstElementChild(): ParsedElement | null {
     return this.documentElement;
@@ -1380,6 +1396,9 @@ function makeParseErrorDocument(message: string, baseUrl: string): ParsedDocumen
   return new ParsedDocument(handle, baseUrl);
 }
 
+const errorMessage = (err: unknown): string =>
+  err && (err as Error).message ? (err as Error).message : String(err);
+
 const XML_MIME_TYPES = new Set([
   "text/xml",
   "application/xml",
@@ -1387,11 +1406,69 @@ const XML_MIME_TYPES = new Set([
   "image/svg+xml",
 ]);
 
-const errorMessage = (err: unknown): string =>
-  err && (err as Error).message ? (err as Error).message : String(err);
+const SUPPORTED_DOMPARSER_TYPES = new Set(["text/html", ...XML_MIME_TYPES]);
+
+export const PARSERERROR_NS = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
+const XML_PARSE_ERROR_MESSAGE = "Failed to parse XML document";
+
+export interface CoreXmlDocument {
+  readonly encoding: string;
+  readonly exactNames: boolean;
+  readonly doctypeName?: string;
+  readonly doctypePublicId: string;
+  readonly doctypeSystemId: string;
+  intoHandle(): DomHandle;
+}
+
+export type CoreXmlParser = (
+  bytes: Uint8Array,
+  charset: string,
+  baseUrl: string,
+) => CoreXmlDocument | null | undefined;
+
+let coreXmlParser: CoreXmlParser | null = null;
+const xmlTextEncoder = new TextEncoder();
+
+export function setXmlParser(parser: CoreXmlParser): void {
+  coreXmlParser = parser;
+}
+
+function makeXmlParseErrorDocument(mime: string, baseUrl: string): ParsedDocument {
+  const handle = DomHandleCtor(
+    `<parsererror xmlns="${PARSERERROR_NS}">${XML_PARSE_ERROR_MESSAGE}</parsererror>`,
+    baseUrl,
+  );
+  weakSetInsert(parsedHandleXml, handle);
+  return new ParsedDocument(handle, baseUrl, mime, "CSS1Compat");
+}
+
+function parseXmlWithCore(input: string, mime: string, baseUrl: string): ParsedDocument {
+  const parsed = coreXmlParser?.(xmlTextEncoder.encode(input), "utf-8", baseUrl);
+  if (!parsed) return makeXmlParseErrorDocument(mime, baseUrl);
+  // intoHandle() consumes the XmlDocument wrapper, so every other member is read first.
+  const name = parsed.doctypeName;
+  const doctype =
+    name === undefined
+      ? null
+      : {
+          name,
+          publicId: parsed.doctypePublicId,
+          systemId: parsed.doctypeSystemId,
+        };
+  const encoding = parsed.encoding;
+  const exactNames = parsed.exactNames;
+  return xmlDocumentFromHandle(parsed.intoHandle(), baseUrl, mime, encoding, doctype, exactNames);
+}
 
 function parseDocument(input: string, type: unknown): ParsedDocument {
-  const mime = (typeof type === "string" ? type : "text/html").toLowerCase().split(";")[0].trim();
+  if (typeof type !== "string" || !SUPPORTED_DOMPARSER_TYPES.has(type)) {
+    throw new TypeError(
+      "Failed to execute 'parseFromString' on 'DOMParser': The provided value '" +
+        String(type) +
+        "' is not a valid enum value of type DOMParserSupportedType.",
+    );
+  }
+  const mime = type;
   const baseUrl = opts && typeof opts.getCurrentUrl === "function" ? opts.getCurrentUrl() : pageUrl;
   if (mime === "text/html") {
     let handle;
@@ -1416,43 +1493,26 @@ function parseDocument(input: string, type: unknown): ParsedDocument {
     doc._doctypeInfo = leadingDoctype(trimmed, true);
     return doc;
   }
-  if (XML_MIME_TYPES.has(mime)) {
-    // There is no XML parser, so XML, XHTML and SVG go through the
-    // forgiving HTML parser. The handle is tagged so its elements default
-    // to the null namespace. XML documents are always no-quirks.
-    try {
-      const handle = DomHandleCtor(input, baseUrl);
-      weakSetInsert(parsedHandleXml, handle);
-      const doc = new ParsedDocument(handle, baseUrl, mime, "CSS1Compat");
-      doc._doctypeInfo = leadingDoctype(
-        input
-          .replace(/^\uFEFF/, "")
-          .replace(/^\s*<\?xml[^>]*\?>/, "")
-          .trim(),
-        false,
-      );
-      return doc;
-    } catch (err) {
-      return makeParseErrorDocument(
-        "DOMParser: XML/SVG via HTML-parser fallback failed: " + errorMessage(err),
-        baseUrl,
-      );
-    }
-  }
+  if (XML_MIME_TYPES.has(mime)) return parseXmlWithCore(input, mime, baseUrl);
   throw new TypeError(
     "Failed to execute 'parseFromString' on 'DOMParser': The provided value '" +
       mime +
-      "' is not a valid enum value of type SupportedType.",
+      "' is not a valid enum value of type DOMParserSupportedType.",
   );
 }
 
 class DOMParser implements Idl.DOMParser {
   /**
-   * Parses to a separate document; unsupported string MIME types throw `TypeError`.
-   * XML MIME types use the forgiving HTML parser, so malformed XML yields no parser error.
+   * Parses HTML via the wasm HTML5 parser and XML/XHTML/SVG via the strict XML parser.
+   * Unsupported MIME types throw `TypeError`.
    */
   parseFromString(str: Idl.TrustedHTML | string, type: Idl.DOMParserSupportedType): ParsedDocument {
-    const input = typeof str === "string" ? str : String(str ?? "");
+    if (arguments.length < 2) {
+      throw new TypeError(
+        `Failed to execute 'parseFromString' on 'DOMParser': 2 arguments required, but only ${arguments.length} present.`,
+      );
+    }
+    const input = typeof str === "string" ? str : String(str);
     return ksSpan("dom.parseFromString", { html_bytes: input.length }, () =>
       parseDocument(input, type),
     );

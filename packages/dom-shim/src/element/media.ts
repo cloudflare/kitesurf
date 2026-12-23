@@ -8,7 +8,7 @@ import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import { KsEventTarget } from "../node-base.js";
 import { KsEvent } from "../events/event.js";
-import { finalizeInterface, idlInterfaceMeta } from "../webidl.js";
+import { BRANDED_NODE, finalizeInterface, idlInterfaceMeta } from "../webidl.js";
 import {
   createDocumentFragmentInternal,
   createTextNodeInternal,
@@ -85,6 +85,41 @@ function endTimeNumber(value: unknown): number {
   }
   return n;
 }
+
+// WebIDL double conversion: Symbol and BigInt are not numbers, and NaN or an
+// infinity is not a finite double.
+function toNumber(value: unknown): number {
+  if (typeof value === "bigint" || typeof value === "symbol") {
+    throw new TypeError("The value is not a number.");
+  }
+  return Number(value);
+}
+
+function toFiniteDouble(value: unknown, member: string): number {
+  const number = toNumber(value);
+  if (!Number.isFinite(number)) {
+    throw new TypeError(`The '${member}' value must be a finite number.`);
+  }
+  return number;
+}
+
+function normalizeZero(value: number): number {
+  return value === 0 ? 0 : value;
+}
+
+// Legacy WPT checks both the name and the numeric INDEX_SIZE_ERR code.
+function indexSizeError(message: string): DOMException {
+  const error = new DOMException(message, "IndexSizeError");
+  if (error.code !== 1) {
+    Object.defineProperty(error, "code", { value: 1, configurable: true });
+  }
+  return error;
+}
+
+// event_volumechange.html sets muted and volume four times in one turn and
+// expects four events, so the cap only stops unbounded timer growth.
+const MAX_PENDING_MEDIA_TASKS = 256;
+const MAX_PENDING_TRACK_CHANGES = 256;
 
 function enumString<T extends string>(
   value: unknown,
@@ -225,6 +260,14 @@ class TextTrackCue extends KsEventTarget {
   }
 }
 
+function vttCueArgs(args: ArrayLike<unknown>): readonly [number, number] {
+  if (args.length < 3)
+    throw new TypeError(
+      `Failed to construct 'VTTCue': 3 arguments required, but only ${args.length} present.`,
+    );
+  return [finiteNumber(args[0], "startTime"), endTimeNumber(args[1])];
+}
+
 class VTTCue extends TextTrackCue {
   #text: string;
   #vertical: VttVertical = "";
@@ -237,7 +280,7 @@ class VTTCue extends TextTrackCue {
   #align: VttAlign = "center";
 
   constructor(startTime: number, endTime: number, text: string) {
-    super(INTERNAL_CONSTRUCT, startTime, endTime);
+    super(INTERNAL_CONSTRUCT, ...vttCueArgs(arguments));
     this.#text = String(text);
   }
 
@@ -404,6 +447,7 @@ class TextTrack extends KsEventTarget {
   #modeExplicitlySet = false;
   #media: () => Element | null;
   #trackElement: Element | null;
+  #ownerList: TextTrackList | null = null;
   #cues: TextTrackCue[] = [];
   // Cue order is derived from live start/end times, so it is cached until a cue or its
   // times change instead of re-sorting on every length or index read.
@@ -448,13 +492,17 @@ class TextTrack extends KsEventTarget {
   }
   set mode(value: string) {
     const next = String(value);
-    if (next === "disabled" || next === "hidden" || next === "showing") {
-      const wasDisabled = this.#mode === "disabled";
-      this.#mode = next;
-      this.#modeExplicitlySet = true;
-      // A disabled track has no resource; leaving that state is what starts the load.
-      if (wasDisabled && next !== "disabled") this.#startLoadIfNeeded();
-    }
+    if (next !== "disabled" && next !== "hidden" && next !== "showing") return;
+    const previous = this.#mode;
+    this.#mode = next;
+    this.#modeExplicitlySet = true;
+    // A disabled track has no resource; leaving that state is what starts the load.
+    if (previous === "disabled" && next !== "disabled") this.#startLoadIfNeeded();
+    if (next !== previous) this.#ownerList?._queueModeChange();
+  }
+
+  _setOwnerList(list: TextTrackList | null): void {
+    this.#ownerList = list;
   }
 
   // A track with the default attribute switches to showing (or hidden for chapters and
@@ -587,6 +635,7 @@ class TrackEvent extends KsEvent {
 class TextTrackList extends KsEventTarget {
   #media: Element;
   #added: TextTrack[] = [];
+  #pendingModeChanges = new Set<ReturnType<typeof setTimeout>>();
   // Script sees the indexed proxy, so its listener store and event target are that proxy.
   #eventTarget: KsEventTarget = this;
 
@@ -600,15 +649,15 @@ class TextTrackList extends KsEventTarget {
     this.#eventTarget = target;
   }
 
-  addEventListener(...args: Parameters<KsEventTarget["addEventListener"]>): void {
+  override addEventListener(...args: Parameters<KsEventTarget["addEventListener"]>): void {
     Reflect.apply(KsEventTarget.prototype.addEventListener, this.#eventTarget, args);
   }
 
-  removeEventListener(...args: Parameters<KsEventTarget["removeEventListener"]>): void {
+  override removeEventListener(...args: Parameters<KsEventTarget["removeEventListener"]>): void {
     Reflect.apply(KsEventTarget.prototype.removeEventListener, this.#eventTarget, args);
   }
 
-  dispatchEvent(...args: Parameters<KsEventTarget["dispatchEvent"]>): boolean {
+  override dispatchEvent(...args: Parameters<KsEventTarget["dispatchEvent"]>): boolean {
     return Reflect.apply(KsEventTarget.prototype.dispatchEvent, this.#eventTarget, args) as boolean;
   }
 
@@ -630,6 +679,7 @@ class TextTrackList extends KsEventTarget {
       if (child && child.localName === "track") tracks.push(makeTextTrack(child));
     }
     tracks.push(...this.#added);
+    for (const track of tracks) track._setOwnerList(this);
     return tracks;
   }
 
@@ -643,8 +693,67 @@ class TextTrackList extends KsEventTarget {
     this.dispatchEvent(new TrackEvent("addtrack", { track }));
   }
 
+  _queueModeChange(): void {
+    if (this.#pendingModeChanges.size >= MAX_PENDING_TRACK_CHANGES) return;
+    const handle = setTimeout(() => {
+      this.#pendingModeChanges.delete(handle);
+      try {
+        this.dispatchEvent(new KsEvent("change", { bubbles: false, cancelable: false }));
+      } catch {}
+    }, 0);
+    this.#pendingModeChanges.add(handle);
+  }
+
   [Symbol.iterator](): IterableIterator<TextTrack> {
     return this._tracks()[Symbol.iterator]();
+  }
+}
+
+// MediaError carries the failure a media resource reported. The shim never
+// decodes media, so only the factory below creates one.
+// https://html.spec.whatwg.org/#mediaerror
+class MediaError {
+  #code: number;
+  #message: string;
+
+  constructor(token: symbol, code: number, message: string) {
+    if (token !== INTERNAL_CONSTRUCT) throw new TypeError("Illegal constructor");
+    this.#code = code;
+    this.#message = message;
+  }
+
+  get code(): number {
+    return this.#code;
+  }
+
+  get message(): string {
+    return this.#message;
+  }
+}
+
+// Media this shim never loads reports empty ranges.
+// https://html.spec.whatwg.org/#timeranges
+class TimeRanges {
+  constructor(token: symbol) {
+    if (token !== INTERNAL_CONSTRUCT) throw new TypeError("Illegal constructor");
+  }
+
+  get length(): number {
+    return 0;
+  }
+
+  start(index: number): never {
+    return this.#outOfRange("start", index);
+  }
+  end(index: number): never {
+    return this.#outOfRange("end", index);
+  }
+  #outOfRange(method: string, index: unknown): never {
+    if (typeof index === "bigint" || typeof index === "symbol")
+      throw new TypeError(
+        `Failed to execute '${method}' on 'TimeRanges': the index is not a number.`,
+      );
+    throw indexSizeError("Index out of range");
   }
 }
 
@@ -654,12 +763,13 @@ defineEventHandler(TextTrack.prototype, "oncuechange", "cuechange");
 defineEventHandler(TextTrackList.prototype, "onchange", "change");
 defineEventHandler(TextTrackList.prototype, "onaddtrack", "addtrack");
 defineEventHandler(TextTrackList.prototype, "onremovetrack", "removetrack");
-
 finalizeInterface(TextTrackCue, idlInterfaceMeta("TextTrackCue", { parent: KsEventTarget }));
 finalizeInterface(TextTrack, idlInterfaceMeta("TextTrack", { parent: KsEventTarget }));
 finalizeInterface(TextTrackCueList, idlInterfaceMeta("TextTrackCueList"));
 finalizeInterface(TextTrackList, idlInterfaceMeta("TextTrackList", { parent: KsEventTarget }));
 finalizeInterface(TrackEvent, idlInterfaceMeta("TrackEvent", { parent: KsEvent }));
+finalizeInterface(MediaError, idlInterfaceMeta("MediaError", { brandOps: true, brandAttrs: true }));
+finalizeInterface(TimeRanges, idlInterfaceMeta("TimeRanges", { brandOps: true, brandAttrs: true }));
 // The pinned IDL has no VTTCue interface object, so its name is not set by finalizeInterface.
 Object.defineProperty(VTTCue.prototype, Symbol.toStringTag, {
   value: "VTTCue",
@@ -674,6 +784,8 @@ ksGlobalByKey.TextTrackCueList = TextTrackCueList;
 ksGlobalByKey.TextTrack = TextTrack;
 ksGlobalByKey.TextTrackList = TextTrackList;
 ksGlobalByKey.TrackEvent = TrackEvent;
+ksGlobalByKey.MediaError = MediaError;
+ksGlobalByKey.TimeRanges = TimeRanges;
 
 // One TextTrack per <track> element, so HTMLTrackElement.track is [SameObject]
 // and the media element's textTracks list reuses the same objects.
@@ -961,8 +1073,6 @@ Object.defineProperty(HTMLTrackElement.prototype, "readyState", {
   },
 });
 
-const mediaPaused = new WeakMap<object, boolean>();
-
 // Resource selection is asynchronous, so setting src or calling load() only
 // queues the first event; several calls in one turn share it.
 const pendingLoadstart = new WeakSet<object>();
@@ -978,14 +1088,6 @@ function queueMediaLoadstart(media: object): void {
       );
     } catch {}
   });
-}
-
-// Ranges with nothing in them: start() and end() throw for any index.
-function emptyTimeRanges(): Idl.TimeRanges {
-  const outOfRange = (): never => {
-    throw new DOMException("Index out of range", "IndexSizeError");
-  };
-  return { length: 0, start: outOfRange, end: outOfRange };
 }
 
 // The reflections below the class install these, and tag-attributes.ts
@@ -1015,12 +1117,46 @@ function mediaTextTrackList(mediaEl: Element): TextTrackList {
 // an empty, paused element, play() and pause() only fire their events, and
 // the setters accept and drop what they get.
 class HTMLMediaElement extends HTMLElement implements Idl.HTMLMediaElement {
+  #volume = 1;
+  // null follows the muted content attribute; a boolean is the script override.
+  #mutedOverride: boolean | null = null;
+  #playbackRate = 1;
+  #defaultPlaybackRate = 1;
+  #currentTime = 0;
+  #preservesPitch = true;
+  #paused = true;
+  #srcObject: object | null = null;
+  #loadGeneration = 0;
+  #pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLMediaElement");
+    checkInternalConstruct(token, new.target?.name || "HTMLMediaElement");
+  }
+  #queueTask(type: string): void {
+    if (this.#pendingTimers.size >= MAX_PENDING_MEDIA_TASKS) return;
+    const generation = this.#loadGeneration;
+    const handle = setTimeout(() => {
+      this.#pendingTimers.delete(handle);
+      if (this.#loadGeneration !== generation) return;
+      try {
+        this.dispatchEvent(new KsEvent(type, { bubbles: false, cancelable: false }));
+      } catch {}
+    }, 0);
+    this.#pendingTimers.add(handle);
+  }
+  #cancelTasks(): void {
+    this.#loadGeneration++;
+    for (const handle of this.#pendingTimers) clearTimeout(handle);
+    this.#pendingTimers.clear();
+  }
+  #mutedValue(): boolean {
+    return this.#mutedOverride !== null ? this.#mutedOverride : this.hasAttribute("muted");
   }
   get textTracks(): TextTrackList {
-    return mediaTextTrackList(this);
+    const list = mediaTextTrackList(this);
+    list._tracks();
+    return list;
   }
   canPlayType(_type: string): Idl.CanPlayTypeResult {
     return "";
@@ -1029,10 +1165,15 @@ class HTMLMediaElement extends HTMLElement implements Idl.HTMLMediaElement {
     /* no-op */
   }
   load(): void {
+    this.#cancelTasks();
+    // Load algorithm step 11: playbackRate returns to defaultPlaybackRate.
+    if (this.#playbackRate !== this.#defaultPlaybackRate) {
+      this.#playbackRate = this.#defaultPlaybackRate;
+    }
     mediaPlaybackStarted.delete(this);
     queueMediaLoadstart(this);
   }
-  [attributeChangeSteps](localName: string, value: string | null): void {
+  override [attributeChangeSteps](localName: string, value: string | null): void {
     super[attributeChangeSteps](localName, value);
     if (localName === "src") {
       mediaPlaybackStarted.delete(this);
@@ -1042,8 +1183,8 @@ class HTMLMediaElement extends HTMLElement implements Idl.HTMLMediaElement {
   // Playback is unsupported, but play() and pause() still update state and fire events.
   // https://html.spec.whatwg.org/#dom-media-play
   play(): Promise<void> {
-    if (mediaPaused.get(this) !== false) {
-      mediaPaused.set(this, false);
+    if (this.#paused) {
+      this.#paused = false;
       mediaPlaybackStarted.add(this);
       queueMicrotask(() => {
         try {
@@ -1054,8 +1195,8 @@ class HTMLMediaElement extends HTMLElement implements Idl.HTMLMediaElement {
     return Promise.resolve();
   }
   pause(): void {
-    if (mediaPaused.get(this) === false) {
-      mediaPaused.set(this, true);
+    if (!this.#paused) {
+      this.#paused = true;
       queueMicrotask(() => {
         try {
           this.dispatchEvent(new KsEvent("pause", { bubbles: false, cancelable: false }));
@@ -1077,7 +1218,9 @@ class HTMLMediaElement extends HTMLElement implements Idl.HTMLMediaElement {
       media: () => media,
       trackElement: null,
     });
-    mediaTextTrackList(this)._addTrack(track);
+    const list = mediaTextTrackList(this);
+    list._addTrack(track);
+    list._tracks();
     return track;
   }
   get currentSrc(): string {
@@ -1093,7 +1236,7 @@ class HTMLMediaElement extends HTMLElement implements Idl.HTMLMediaElement {
     return NaN;
   }
   get paused(): boolean {
-    return mediaPaused.get(this) !== false;
+    return this.#paused;
   }
   get ended(): boolean {
     return false;
@@ -1102,33 +1245,96 @@ class HTMLMediaElement extends HTMLElement implements Idl.HTMLMediaElement {
     return false;
   }
   get muted(): boolean {
-    return false;
+    return this.#mutedValue();
   }
-  set muted(_v: boolean) {}
+  set muted(value: boolean) {
+    const previous = this.#mutedValue();
+    const next = Boolean(value);
+    // The override latches even when the value is unchanged: after the first
+    // assignment the muted attribute stops affecting the property.
+    this.#mutedOverride = next;
+    if (next !== previous) this.#queueTask("volumechange");
+  }
   get volume(): number {
-    return 1;
+    return this.#volume;
   }
-  set volume(_v: number) {}
+  set volume(value: number) {
+    const number = toFiniteDouble(value, "volume");
+    if (number < 0 || number > 1) {
+      throw indexSizeError(
+        "Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (" +
+          number +
+          ") is outside the range [0, 1].",
+      );
+    }
+    const next = normalizeZero(number);
+    if (next === this.#volume) return;
+    this.#volume = next;
+    this.#queueTask("volumechange");
+  }
   get playbackRate(): number {
-    return 1;
+    return this.#playbackRate;
   }
-  set playbackRate(_v: number) {}
+  set playbackRate(value: number) {
+    const next = normalizeZero(toFiniteDouble(value, "playbackRate"));
+    if (next === this.#playbackRate) return;
+    this.#playbackRate = next;
+    this.#queueTask("ratechange");
+  }
   get defaultPlaybackRate(): number {
-    return 1;
+    return this.#defaultPlaybackRate;
   }
-  set defaultPlaybackRate(_v: number) {}
+  set defaultPlaybackRate(value: number) {
+    const next = normalizeZero(toFiniteDouble(value, "defaultPlaybackRate"));
+    if (next === this.#defaultPlaybackRate) return;
+    this.#defaultPlaybackRate = next;
+    this.#queueTask("ratechange");
+  }
   get currentTime(): number {
-    return 0;
+    return this.#currentTime;
   }
-  set currentTime(_v: number) {}
-  get buffered(): Idl.TimeRanges {
-    return emptyTimeRanges();
+  set currentTime(value: number) {
+    // HAVE_NOTHING still stores the default playback start position.
+    this.#currentTime = normalizeZero(toFiniteDouble(value, "currentTime"));
   }
-  get seekable(): Idl.TimeRanges {
-    return emptyTimeRanges();
+  // No timeline offset is known without a resource, so getStartDate is an
+  // invalid Date.
+  // https://html.spec.whatwg.org/#dom-media-getstartdate
+  getStartDate(): Date {
+    return new Date(NaN);
   }
-  get played(): Idl.TimeRanges {
-    return emptyTimeRanges();
+  get preservesPitch(): boolean {
+    return this.#preservesPitch;
+  }
+  set preservesPitch(value: boolean) {
+    this.#preservesPitch = Boolean(value);
+  }
+  get srcObject(): object | null {
+    return this.#srcObject;
+  }
+  set srcObject(value: object | null) {
+    let next: object | null = null;
+    if (value != null) {
+      if (typeof value !== "object") {
+        throw new TypeError(
+          "Failed to set the 'srcObject' property on 'HTMLMediaElement': " +
+            "value is not an object or null.",
+        );
+      }
+      next = value;
+    }
+    this.#srcObject = next;
+    mediaPlaybackStarted.delete(this);
+    if (next !== null) queueMediaLoadstart(this);
+  }
+  get buffered(): TimeRanges {
+    return new TimeRanges(INTERNAL_CONSTRUCT);
+  }
+  get seekable(): TimeRanges {
+    return new TimeRanges(INTERNAL_CONSTRUCT);
+  }
+  get played(): TimeRanges {
+    return new TimeRanges(INTERNAL_CONSTRUCT);
   }
   get audioTracks(): ReturnType<typeof emptyTrackList> {
     return emptyTrackList();
@@ -1144,23 +1350,13 @@ class HTMLMediaElement extends HTMLElement implements Idl.HTMLMediaElement {
 function emptyTrackList() {
   return Object.assign([], {
     length: 0,
-    getTrackById() {
+    // AudioTrackList/VideoTrackList.getTrackById(DOMString trackId).
+    getTrackById(_trackId: string) {
       return null;
     },
     addEventListener() {},
     removeEventListener() {},
   });
-}
-
-// Audio and video extend HTMLElement here, not HTMLMediaElement as the IDL
-// says, so each gets its own copy of the media members.
-type MediaMembers = Omit<HTMLMediaElement, keyof HTMLElement>;
-function copyMediaMembers(target: typeof HTMLElement): void {
-  for (const key of Reflect.ownKeys(HTMLMediaElement.prototype)) {
-    if (key === "constructor") continue;
-    const desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, key);
-    if (desc) Object.defineProperty(target.prototype, key, desc);
-  }
 }
 
 const MEDIA_CONSTANTS: ReadonlyArray<readonly [string, number]> = [
@@ -1190,21 +1386,30 @@ function installMediaConstants(ctor: { readonly prototype: object }): void {
   }
 }
 
-interface HTMLAudioElement extends MediaMembers {}
-class HTMLAudioElement extends HTMLElement implements Idl.HTMLAudioElement {
+// Audio and video inherit the media members and constants from
+// HTMLMediaElement, as the IDL says.
+// https://html.spec.whatwg.org/#htmlaudioelement
+class HTMLAudioElement extends HTMLMediaElement implements Idl.HTMLAudioElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
-    super(nodeId, info);
-    checkInternalConstruct(token, "HTMLAudioElement");
+    super(nodeId, info, token);
   }
 }
 
 // The reflections below install these.
-interface HTMLVideoElement
-  extends MediaMembers, Pick<Idl.HTMLVideoElement, "width" | "height" | "poster" | "playsInline"> {}
-class HTMLVideoElement extends HTMLElement implements Idl.HTMLVideoElement {
+interface HTMLVideoElement extends Pick<
+  Idl.HTMLVideoElement,
+  "width" | "height" | "poster" | "playsInline"
+> {}
+// https://html.spec.whatwg.org/#htmlvideoelement
+class HTMLVideoElement extends HTMLMediaElement implements Idl.HTMLVideoElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
-    super(nodeId, info);
-    checkInternalConstruct(token, "HTMLVideoElement");
+    super(nodeId, info, token);
+  }
+  get videoWidth(): number {
+    return 0;
+  }
+  get videoHeight(): number {
+    return 0;
   }
 }
 
@@ -1232,15 +1437,14 @@ defineReflectedBoolean(HTMLMediaElement.prototype, "autoplay", "autoplay");
 defineReflectedBoolean(HTMLMediaElement.prototype, "loop", "loop");
 defineReflectedBoolean(HTMLMediaElement.prototype, "controls", "controls");
 defineReflectedBoolean(HTMLMediaElement.prototype, "defaultMuted", "muted");
-copyMediaMembers(HTMLAudioElement);
-copyMediaMembers(HTMLVideoElement);
 installMediaConstants(HTMLMediaElement);
-installMediaConstants(HTMLAudioElement);
-installMediaConstants(HTMLVideoElement);
+finalizeInterface(HTMLMediaElement, idlInterfaceMeta("HTMLMediaElement", BRANDED_NODE));
 defineReflectedUnsignedLong(HTMLVideoElement.prototype, "width", "width", 0);
 defineReflectedUnsignedLong(HTMLVideoElement.prototype, "height", "height", 0);
 defineReflectedUrl(HTMLVideoElement.prototype, "poster", "poster");
 defineReflectedBoolean(HTMLVideoElement.prototype, "playsInline", "playsinline");
+finalizeInterface(HTMLAudioElement, idlInterfaceMeta("HTMLAudioElement", BRANDED_NODE));
+finalizeInterface(HTMLVideoElement, idlInterfaceMeta("HTMLVideoElement", BRANDED_NODE));
 
 defineReflectedString(HTMLSourceElement.prototype, "media", "media");
 defineReflectedString(HTMLSourceElement.prototype, "sizes", "sizes");
@@ -1262,4 +1466,19 @@ defineReflectedString(HTMLTrackElement.prototype, "srclang", "srclang");
 defineReflectedString(HTMLTrackElement.prototype, "label", "label");
 defineReflectedBoolean(HTMLTrackElement.prototype, "default", "default");
 
-export { HTMLAudioElement, HTMLMediaElement, HTMLVideoElement };
+// The media IDL interfaces this module defines, for the parent agent to
+// re-export through the element bag.
+const MEDIA_IDL_INTERFACES = {
+  MediaError,
+  TimeRanges,
+} as const;
+
+export {
+  HTMLAudioElement,
+  HTMLMediaElement,
+  HTMLVideoElement,
+  VTTCue,
+  MediaError,
+  TimeRanges,
+  MEDIA_IDL_INTERFACES,
+};

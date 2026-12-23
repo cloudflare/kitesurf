@@ -25,6 +25,25 @@ export interface InterfaceMeta {
 
 export const BRAND_WRAPPED = Symbol("ks-brand-wrapped");
 
+// WebIDL constants live on both the interface object and its prototype object,
+// with [[Enumerable]] true. https://webidl.spec.whatwg.org/#idl-constants
+export function defineWebidlConstants(
+  ctor: object,
+  proto: object,
+  constants: Readonly<Record<string, number>>,
+): void {
+  for (const name of Object.keys(constants)) {
+    const desc: PropertyDescriptor = {
+      value: constants[name],
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    };
+    Object.defineProperty(ctor, name, desc);
+    Object.defineProperty(proto, name, desc);
+  }
+}
+
 export function markBrandWrapped(fn: object): void {
   Reflect.set(fn, BRAND_WRAPPED, true);
 }
@@ -397,6 +416,30 @@ export const CHILD_NODE_METHODS: readonly string[] = ["before", "after", "replac
 export const PARENT_NODE_METHODS: readonly string[] = ["append", "prepend", "replaceChildren"];
 
 /** Copies mixin descriptors from a shared prototype onto an interface as own properties. */
+// An accessor of the target interface that runs the source prototype's accessor on the same
+// receiver. A fresh function, so the interface finalizer brands it for this interface.
+function forwardAccessor(
+  source: Function,
+  name: string,
+): (this: unknown, value?: unknown) => unknown {
+  const forward = function (this: unknown, value?: unknown): unknown {
+    return source.call(this, value);
+  };
+  Object.defineProperty(forward, "name", {
+    value: name,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(forward, "length", {
+    value: 0,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  return forward;
+}
+
 export function installAsOwn(
   target: { readonly prototype: object } | null | undefined,
   sourceProto: object | null | undefined,
@@ -421,8 +464,10 @@ export function installAsOwn(
         enumerable: true,
       };
       if (desc.get || desc.set) {
-        newDesc.get = desc.get;
-        newDesc.set = desc.set;
+        // Each interface owns its accessor function objects: WebIDL never shares them, and
+        // finalizeInterface skips a getter it did not wrap itself.
+        if (desc.get) newDesc.get = forwardAccessor(desc.get, `get ${name}`);
+        if (desc.set) newDesc.set = forwardAccessor(desc.set, `set ${name}`);
       } else if (typeof desc.value === "function" && isBrandWrapped(desc.value)) {
         const sourceFn = desc.value as Function;
         const forward = function (this: unknown) {

@@ -107,6 +107,7 @@ import {
   camelToDash,
 } from "../util/strings.js";
 import { validateAttrName, XML_NS, XMLNS_NS } from "../util/validation.js";
+import { toDOMString } from "../webidl-binding.js";
 import { normalizeScrollArgs } from "../util/scroll-args.js";
 import { bumpMutationSeq, markDamageNode } from "../mutations/seq.js";
 import {
@@ -132,6 +133,7 @@ import {
   dropUnwrappedSubtree,
   dropUnwrappedSubtrees,
   releaseAttr,
+  runTreeChildrenReplacedHooks,
   stampOwnerDocument,
 } from "../node-base.js";
 import type { DetachedDocument } from "../document.js";
@@ -153,6 +155,104 @@ const attributeStyleMaps = new WeakMap<object, StylePropertyMap>();
 const computedStyleMaps = new WeakMap<object, ReturnType<typeof makeComputedStyleMap>>();
 const inlineStyleResync = new WeakMap<object, (text: string | null) => void>();
 const inlineStyleProxies = new WeakMap<object, ReturnType<typeof makeStyleDeclaration>>();
+const DATASET_CACHE = new WeakMap<object, Record<string, string>>();
+
+// XML Name production (https://www.w3.org/TR/xml/#NT-Name), the code-point ranges a
+// dataset attribute name may use.
+const XML_NAME_RE =
+  /^[:A-Z_a-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u1FFF\u200C-\u200D\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}][:A-Z_a-z0-9.\-\u00B7\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0300-\u036F\u0370-\u1FFF\u200C-\u200D\u203F-\u2040\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}]*$/u;
+
+const datasetAttr = (property: string): string => "data-" + camelToDash(property);
+
+const isInvalidDatasetProperty = (name: string): boolean => /-[a-z]/.test(name);
+
+const datasetSuffixToCamel = (suffix: string): string | null =>
+  /[A-Z]/.test(suffix)
+    ? null
+    : suffix.replace(/-([a-z])/g, (_match, letter) => letter.toUpperCase());
+
+function listDataAttrs(element: Element): string[] {
+  const seen = new Set<string>();
+  for (const attribute of element.attributes) {
+    if (!attribute || attribute.namespaceURI != null) continue;
+    const localName = attribute.localName ?? attribute.name ?? attribute.nodeName;
+    if (typeof localName !== "string" || !localName.startsWith("data-")) continue;
+    const camel = datasetSuffixToCamel(localName.slice(5));
+    if (camel !== null) seen.add(camel);
+  }
+  return [...seen];
+}
+
+/** The cached DOMStringMap for an HTML, SVG or MathML element, else undefined. */
+export function getCachedDataset(element: Element): Record<string, string> | undefined {
+  const cached = DATASET_CACHE.get(element);
+  if (cached) return cached;
+  const ns = element.namespaceURI;
+  if (ns !== HTML_NS && ns !== SVG_NS && ns !== MATHML_NS) return undefined;
+  const backing: Record<string, string> = Object.create(
+    ksGlobal.DOMStringMap?.prototype ?? Object.prototype,
+  );
+  const proxy = new Proxy(backing, {
+    get(target, property, receiver): unknown {
+      if (typeof property === "string" && !isInvalidDatasetProperty(property)) {
+        const value = element.getAttributeNS(null, datasetAttr(property));
+        if (value !== null) return value;
+      }
+      return Reflect.get(target, property, receiver);
+    },
+    set(_target, property, value): boolean {
+      if (typeof property !== "string") return false;
+      if (isInvalidDatasetProperty(property)) {
+        throw new DOMException(
+          "Failed to set a named property on 'DOMStringMap': 'data-' followed by a lowercase letter is invalid.",
+          "SyntaxError",
+        );
+      }
+      const attributeName = datasetAttr(property);
+      if (!XML_NAME_RE.test(attributeName)) {
+        throw new DOMException(
+          `Failed to execute 'DOMStringMap': '${attributeName}' is not a valid attribute name.`,
+          "InvalidCharacterError",
+        );
+      }
+      element.setAttributeNS(null, attributeName, toDOMString(value));
+      return true;
+    },
+    has(target, property): boolean {
+      if (
+        typeof property === "string" &&
+        !isInvalidDatasetProperty(property) &&
+        element.hasAttributeNS(null, datasetAttr(property))
+      ) {
+        return true;
+      }
+      return Reflect.has(target, property);
+    },
+    deleteProperty(_target, property): boolean {
+      if (typeof property !== "string") return false;
+      if (!isInvalidDatasetProperty(property)) {
+        element.removeAttributeNS(null, datasetAttr(property));
+      }
+      return true;
+    },
+    ownKeys(): string[] {
+      return listDataAttrs(element);
+    },
+    getOwnPropertyDescriptor(_target, property): PropertyDescriptor | undefined {
+      if (typeof property !== "string" || isInvalidDatasetProperty(property)) return undefined;
+      const attributeName = datasetAttr(property);
+      if (!element.hasAttributeNS(null, attributeName)) return undefined;
+      return {
+        value: element.getAttributeNS(null, attributeName),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      };
+    },
+  });
+  DATASET_CACHE.set(element, proxy);
+  return proxy;
+}
 const longhandKeysCache = new Map<string, string[]>();
 // Cap non-empty `_attrFlatCache` retention across large DOMs without pinning detached wrappers.
 const ATTR_FLAT_CACHE_LIMIT = 512;
@@ -186,6 +286,12 @@ function hasOffsetTop(value: unknown): value is OffsetMetrics {
 
 function ksState() {
   return getInternalState();
+}
+
+// WebIDL: an Attr argument carries the internal slots a plain object, another node type or an
+// object that merely inherits Attr.prototype does not.
+function isAttrArgument(value: unknown): value is AttrImpl {
+  return value instanceof AttrCls && typeof Reflect.get(value, "_name") === "string";
 }
 
 // Replaces el's parsed namespace entries with `parsed`, read from wasm with the attribute list
@@ -298,7 +404,7 @@ function reflectedTokenList(
   cache: WeakMap<object, DOMTokenListCls>,
   attrName: string,
   supportedTokens?: ReadonlySet<string>,
-) {
+): DOMTokenListCls {
   const cached = cache.get(el);
   if (cached) return cached;
   const list = makeDOMTokenList(el, attrName, supportedTokens);
@@ -447,7 +553,7 @@ interface InstalledElementMembers
 // element/shadow.ts installs getHTML, setHTMLUnsafe, and attachShadow with the shadow-root members.
 interface Element extends InstalledElementMembers {
   getHTML(options?: unknown): string;
-  setHTMLUnsafe(html: unknown): void;
+  setHTMLUnsafe(html: unknown, options?: unknown): void;
   attachShadow(init: Idl.ShadowRootInit): Idl.ShadowRoot;
 }
 
@@ -832,12 +938,12 @@ function checkXmlText(text: string): void {
 // Consumes one `name="value"` attribute at `start` and returns the index after it.
 function readXmlAttribute(text: string, start: number): number {
   let i = start;
-  while (i < text.length && !/[\s=/>]/.test(text[i])) i++;
+  while (i < text.length && !/[\s=/>]/.test(text[i] ?? "")) i++;
   if (!isXmlQualifiedName(text.slice(start, i))) xmlFragmentError();
-  while (i < text.length && /\s/.test(text[i])) i++;
+  while (i < text.length && /\s/.test(text[i] ?? "")) i++;
   if (text[i] !== "=") xmlFragmentError();
   i++;
-  while (i < text.length && /\s/.test(text[i])) i++;
+  while (i < text.length && /\s/.test(text[i] ?? "")) i++;
   const quote = text[i];
   if (quote !== '"' && quote !== "'") xmlFragmentError();
   i++;
@@ -857,11 +963,11 @@ function readXmlStartTag(
 ): { name: string; end: number; selfClosing: boolean } {
   let i = start + 1;
   const nameStart = i;
-  while (i < text.length && !/[\s/>]/.test(text[i])) i++;
+  while (i < text.length && !/[\s/>]/.test(text[i] ?? "")) i++;
   const name = text.slice(nameStart, i);
   if (!isXmlQualifiedName(name)) xmlFragmentError();
   for (;;) {
-    while (i < text.length && /\s/.test(text[i])) i++;
+    while (i < text.length && /\s/.test(text[i] ?? "")) i++;
     if (i >= text.length) xmlFragmentError();
     if (text[i] === ">") return { name, end: i + 1, selfClosing: false };
     if (text[i] === "/") {
@@ -1031,7 +1137,7 @@ function serializeXmlChildren(node: NodeBase): string {
 }
 
 class Element extends NodeBase implements Idl.Element {
-  static [Symbol.hasInstance](v: unknown): boolean {
+  static override [Symbol.hasInstance](v: unknown): boolean {
     if (v == null) return false;
     if (this.prototype.isPrototypeOf(v)) return true;
     // ParsedDocument wrappers use this marker instead of the Element prototype.
@@ -1079,7 +1185,7 @@ class Element extends NodeBase implements Idl.Element {
     if (isXmlDoc) return this._info.localName || this._info.nodeName;
     return this._info.nodeName;
   }
-  get nodeName() {
+  override get nodeName() {
     return this.tagName;
   }
   get localName() {
@@ -1129,6 +1235,12 @@ class Element extends NodeBase implements Idl.Element {
   set className(value) {
     this.setAttribute("class", String(value));
   }
+  get slot(): string {
+    return this.getAttribute("slot") ?? "";
+  }
+  set slot(value: string) {
+    this.setAttribute("slot", String(value));
+  }
   get sheet(): Idl.CSSStyleSheet | null {
     const tag = this.tagName;
     if (tag === "STYLE") {
@@ -1143,7 +1255,7 @@ class Element extends NodeBase implements Idl.Element {
     return null;
   }
 
-  _attrFlat(): string[] {
+  override _attrFlat(): string[] {
     const curSeqEarly = ksState().attrSeq | 0;
     if (this._attrFlatCache !== null && this._attrFlatCacheSeq === curSeqEarly) {
       return this._attrFlatCache;
@@ -1218,7 +1330,7 @@ class Element extends NodeBase implements Idl.Element {
     this.setAttribute("sizes", String(v));
   }
 
-  getAttribute(name: string) {
+  getAttribute(name: string): string | null {
     if (typeof name !== "string") return null;
     // Only an HTML element lowercases the name. The namespace is read only
     // for a name that lowercasing would change, which keeps this path cheap.
@@ -1229,7 +1341,7 @@ class Element extends NodeBase implements Idl.Element {
     const flat = this._attrFlat();
     const nsMap = attrNs.get(this._id);
     for (let i = 0; i < flat.length; i += 2) {
-      const wasmKey = flat[i];
+      const wasmKey = flat[i] ?? "";
       let exposed = wasmKey;
       if (nsMap) {
         const info = nsMap.get(wasmKey);
@@ -1237,7 +1349,7 @@ class Element extends NodeBase implements Idl.Element {
       }
       if (exposed === lookup) {
         const exact = exactAttributeValue(this, lookup);
-        return exact !== undefined ? exact : flat[i + 1];
+        return exact !== undefined ? exact : (flat[i + 1] ?? null);
       }
     }
     return null;
@@ -1347,7 +1459,7 @@ class Element extends NodeBase implements Idl.Element {
     const nsMap = attrNs.get(this._id);
     let wasmKey: string | null = null;
     for (let i = 0; i < flat.length; i += 2) {
-      const k = flat[i];
+      const k = flat[i] ?? "";
       let exposed = k;
       if (nsMap) {
         const info = nsMap.get(k);
@@ -1377,7 +1489,7 @@ class Element extends NodeBase implements Idl.Element {
         : (() => {
             const flat2 = this._attrFlat();
             for (let j = 0; j < flat2.length; j += 2) {
-              if (flat2[j] === wasmKey) return flat2[j + 1];
+              if (flat2[j] === wasmKey) return flat2[j + 1] ?? null;
             }
             return null;
           })();
@@ -1404,7 +1516,7 @@ class Element extends NodeBase implements Idl.Element {
         name: wasmKey,
       });
     }
-    const exposedName = removingNs ? removingNs.qname : lookup;
+    const exposedName = (removingNs ? removingNs.qname : lookup) ?? null;
     const exposedNs = removingNs ? removingNs.ns : null;
     recordAttributeMutation(this._id, exposedName, exposedNs, oldValue);
     if (clearsExplicitElementRef(lookup)) clearExplicitElement(this, lookup);
@@ -1529,6 +1641,16 @@ class Element extends NodeBase implements Idl.Element {
         break;
       }
     }
+    // Parsed null-namespace attributes live in `flat` without an `nsMap` entry; writing them via
+    // setAttributeNS(null, ...) must update the existing slot instead of mangling the key.
+    if (!existingKey && ns === null && !nsMap.has(qualifiedName)) {
+      for (let i = 0; i < flat.length; i += 2) {
+        if (flat[i] === qualifiedName) {
+          existingKey = qualifiedName;
+          break;
+        }
+      }
+    }
     let finalKey: string;
     if (existingKey) {
       finalKey = existingKey;
@@ -1550,7 +1672,7 @@ class Element extends NodeBase implements Idl.Element {
     if (existingKey) {
       for (let i = 0; i < flat.length; i += 2) {
         if (flat[i] === existingKey) {
-          oldValue = flat[i + 1];
+          oldValue = flat[i + 1] ?? null;
           break;
         }
       }
@@ -1581,7 +1703,7 @@ class Element extends NodeBase implements Idl.Element {
       customAttributeHook(this, localName, oldValue, strValue, ns);
     }
   }
-  getAttributeNS(namespace: string | null, localName: string) {
+  getAttributeNS(namespace: string | null, localName: string): string | null {
     if (typeof localName !== "string") return null;
     const ns = namespace ? String(namespace) : null;
     // Parsed namespaces live in a sidecar that only `_attrFlat` fills, and this reads the
@@ -1593,7 +1715,7 @@ class Element extends NodeBase implements Idl.Element {
         if (info.ns !== ns || info.localName !== localName) continue;
         const flat = this._attrFlat();
         for (let i = 0; i < flat.length; i += 2) {
-          if (flat[i] === qname) return flat[i + 1];
+          if (flat[i] === qname) return flat[i + 1] ?? null;
         }
         return null;
       }
@@ -1602,7 +1724,7 @@ class Element extends NodeBase implements Idl.Element {
       const flat = this._attrFlat();
       for (let i = 0; i < flat.length; i += 2) {
         if (flat[i] === localName && (!nsMap || !nsMap.has(localName))) {
-          return flat[i + 1];
+          return flat[i + 1] ?? null;
         }
       }
     }
@@ -1637,7 +1759,7 @@ class Element extends NodeBase implements Idl.Element {
         const flat = this._attrFlat();
         for (let i = 0; i < flat.length; i += 2) {
           if (flat[i] === wasmKey) {
-            oldValue = flat[i + 1];
+            oldValue = flat[i + 1] ?? null;
             break;
           }
         }
@@ -1667,7 +1789,7 @@ class Element extends NodeBase implements Idl.Element {
           releaseAttr(attr);
           cache?.delete(localName);
         }
-        const oldValue = flat[i + 1];
+        const oldValue = flat[i + 1] ?? null;
         this._attrFlatCache = null;
         forgetExactAttribute(this, localName);
         recordOp({
@@ -1699,8 +1821,8 @@ class Element extends NodeBase implements Idl.Element {
     }
     const seenNames = new Set();
     for (let i = 0; i < flat.length; i += 2) {
-      const wasmKey = flat[i];
-      const value = flat[i + 1];
+      const wasmKey = flat[i] ?? "";
+      const value = flat[i + 1] ?? "";
       seenNames.add(wasmKey);
       let namespaceURI: string | null = null;
       let prefix: string | null = null;
@@ -1776,61 +1898,60 @@ class Element extends NodeBase implements Idl.Element {
         : null;
     return named || null;
   }
-  setAttributeNode(attr: AttrImpl) {
-    if (!attr || typeof attr !== "object") {
-      throw new (ksGlobal.DOMException || Error)(
-        "setAttributeNode: argument must be an Attr",
-        "TypeError",
-      );
+  setAttributeNode(attr: Idl.Attr): AttrImpl | null {
+    if (!isAttrArgument(attr)) {
+      throw new TypeError("setAttributeNode: argument must be an Attr");
     }
-    const owner = attr._ownerElement;
+    const impl: AttrImpl = attr;
+    const owner = impl._ownerElement;
     if (owner && owner !== this) {
       throw new DOMException(
         "setAttributeNode: attribute is already in use by another element",
         "InUseAttributeError",
       );
     }
-    const previous = this.getAttributeNode(attr.name);
-    if (previous && previous !== attr) {
+    const previous = this.getAttributeNode(impl.name);
+    if (previous && previous !== impl) {
       releaseAttr(previous);
     }
-    const ns = attr.namespaceURI;
+    const ns = impl.namespaceURI;
     if (ns) {
-      this.setAttributeNS(ns, attr.name, attr.value || "");
+      this.setAttributeNS(ns, impl.name, impl.value || "");
     } else {
-      this.setAttribute(attr.name, attr.value || "");
+      this.setAttribute(impl.name, impl.value || "");
     }
     let cache = attrInstances.get(this);
     if (!cache) {
       cache = new Map();
       attrInstances.set(this, cache);
     }
-    attr._ownerElement = this;
-    stampOwnerDocument(attr, this.ownerDocument);
-    cache.set(attr.name, attr);
+    impl._ownerElement = this;
+    stampOwnerDocument(impl, this.ownerDocument);
+    cache.set(impl.name, impl);
     return previous;
   }
-  setAttributeNodeNS(attr: AttrImpl) {
+  setAttributeNodeNS(attr: Idl.Attr): AttrImpl | null {
     return this.setAttributeNode(attr);
   }
-  removeAttributeNode(attr: AttrImpl) {
-    if (!attr) {
-      throw new DOMException("removeAttributeNode: argument is null", "NotFoundError");
+  removeAttributeNode(attr: Idl.Attr): AttrImpl {
+    if (!isAttrArgument(attr)) {
+      throw new TypeError("removeAttributeNode: argument must be an Attr");
     }
-    if (attr._ownerElement !== this) {
+    const impl: AttrImpl = attr;
+    if (impl._ownerElement !== this) {
       throw new DOMException(
         "removeAttributeNode: attribute is not owned by this element",
         "NotFoundError",
       );
     }
-    const ns = attr.namespaceURI;
+    const ns = impl.namespaceURI;
     if (ns) {
-      this.removeAttributeNS(ns, attr.localName || attr.name);
+      this.removeAttributeNS(ns, impl.localName || impl.name);
     } else {
-      this.removeAttribute(attr.name);
+      this.removeAttribute(impl.name);
     }
-    releaseAttr(attr);
-    return attr;
+    releaseAttr(impl);
+    return impl;
   }
 
   getAttributeNames() {
@@ -1838,21 +1959,21 @@ class Element extends NodeBase implements Idl.Element {
     const nsMap = attrNs.get(this._id);
     const out: string[] = [];
     for (let i = 0; i < flat.length; i += 2) {
-      const wasmKey = flat[i];
+      const wasmKey = flat[i] ?? "";
       const info = nsMap && nsMap.get(wasmKey);
       out.push(info && info.qname ? info.qname : wasmKey);
     }
     return out;
   }
 
-  get innerHTML(): string {
+  override get innerHTML(): string {
     const content = isTemplateElement(this._id) ? ensureTemplateContent(this._id) : null;
     // An XML document serializes its children as an XML fragment.
     if (isXmlDocument(this)) return serializeXmlChildren(content ?? this);
     const id = content ? content._id : this._id;
     return inScriptlessDocument(this) ? dom.innerHTMLWithoutScripting(id) : dom.innerHTML(id);
   }
-  set innerHTML(value) {
+  override set innerHTML(value) {
     // [LegacyNullToEmptyString]: null becomes "", but undefined stays "undefined".
     // https://webidl.spec.whatwg.org/#LegacyNullToEmptyString
     const htmlText = value === null ? "" : String(value);
@@ -1862,7 +1983,9 @@ class Element extends NodeBase implements Idl.Element {
     const markup = xml ? assertXmlFragment(htmlText) : htmlText;
     demandSvgTextOutlines(markup, this.namespaceURI);
     withCustomElementReactions(() => {
-      ksSpan("dom.innerHTML", { html_bytes: markup.length }, () => this.__setInnerHTML(markup));
+      ksSpan("dom.innerHTML", { html_bytes: markup.length }, () =>
+        Element.prototype.__setInnerHTML.call(this, markup),
+      );
       if (xml) {
         const target = isTemplateElement(this._id) ? this.content : this;
         if (target) resolveXmlFragmentNamespaces(target);
@@ -1911,6 +2034,7 @@ class Element extends NodeBase implements Idl.Element {
       }
     }
     recordOp({ kind: "setInnerHtml", node: this._id, ...parse });
+    runTreeChildrenReplacedHooks(this, htmlText);
     // The replaced children are detached but still exist in wasm, so their ids are readable. A
     // dropped subtree captured and forgot its names already, so only the kept ones are left.
     for (const childId of oldChildIds) {
@@ -1949,17 +2073,12 @@ class Element extends NodeBase implements Idl.Element {
       ksSpan("dom.outerHTML", { html_bytes: markup.length }, () => this.__setOuterHTML(markup)),
     );
   }
-  // Limitation: HTML returns silently without a parent and uses the parent as context.
-  // This throws and parses inside a temporary div.
+  // A parentless element has nothing to replace, so the setter returns without a word.
+  // Limitation: the fragment is parsed in a temporary div, not the parent's context.
   // https://html.spec.whatwg.org/#dom-element-outerhtml
   __setOuterHTML(htmlText: string): void {
     const parent = this.parentNode;
-    if (!parent) {
-      throw new (ksGlobal.DOMException || Error)(
-        "Cannot set outerHTML on an element with no parent",
-        "NoModificationAllowedError",
-      );
-    }
+    if (!parent) return;
     if (!isElementNode(parent) && !isFragmentNode(parent)) {
       throw new (ksGlobal.DOMException || Error)(
         "Cannot set outerHTML when parent is not an Element or DocumentFragment",
@@ -2235,6 +2354,14 @@ class Element extends NodeBase implements Idl.Element {
   }
   animate(keyframes: object | null, options?: number | Idl.KeyframeAnimationOptions): KsAnimation {
     return animateElement(this, keyframes, options);
+  }
+  requestFullscreen(_options?: Idl.FullscreenOptions): Promise<void> {
+    queueMicrotask(() => {
+      dispatchTrustedEvent(this, new KsEvent("fullscreenerror", { bubbles: true, composed: true }));
+    });
+    // Headless: fullscreen has no backing window, and the Fullscreen API rejects
+    // with TypeError when the environment cannot grant it.
+    return Promise.reject(new TypeError("Fullscreen is not supported in this environment"));
   }
   // Limitation: script animations only. CSS animations and transitions run in stylo and
   // never become Animation objects, so they are not listed here.
@@ -2655,7 +2782,8 @@ class Element extends NodeBase implements Idl.Element {
             const longKey = cssPropToCamel(decl.name);
             data[longKey] = decl.important ? `${decl.value} !important` : decl.value;
           }
-          const isLonghandWrite = parsed.length === 1 && cssPropToCamel(parsed[0].name) === k;
+          const isLonghandWrite =
+            parsed.length === 1 && cssPropToCamel(parsed[0]?.name ?? "") === k;
           if (isLonghandWrite) {
             delete shorthandValues[k];
           } else {
@@ -2679,7 +2807,7 @@ class Element extends NodeBase implements Idl.Element {
         let quote: string | null = null;
         let comment = false;
         for (let i = 0; i < v.length; i++) {
-          const c = v[i];
+          const c = v[i] ?? "";
           if (comment) {
             if (c === "*" && v[i + 1] === "/") {
               comment = false;
@@ -2710,7 +2838,7 @@ class Element extends NodeBase implements Idl.Element {
         const parts: string[] = [];
         for (const k of Object.keys(rawValues)) {
           const dashName = cssPropCamelToKebab(k);
-          parts.push(dashName + ": " + closeRawValue(rawValues[k]) + ";");
+          parts.push(dashName + ": " + closeRawValue(rawValues[k] ?? "") + ";");
         }
         return parts.join(" ");
       };
@@ -3058,92 +3186,6 @@ class Element extends NodeBase implements Idl.Element {
   select(): void {}
   setSelectionRange(_start: number, _end: number, _dir?: string): void {}
 
-  // HTML, SVG and MathML elements expose dataset. Names with an ASCII uppercase
-  // letter after data- are not exposed.
-  // https://html.spec.whatwg.org/#concept-domstringmap-pairs
-  get dataset(): Idl.DOMStringMap | undefined {
-    const ns = this.namespaceURI;
-    if (ns !== HTML_NS && ns !== SVG_NS && ns !== MATHML_NS) {
-      // Other namespaces share this wrapper but have no dataset property.
-      return undefined;
-    }
-    const target = this;
-    function dashToCamel(suffix: string) {
-      if (/[A-Z]/.test(suffix)) return null;
-      return suffix.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-    }
-    function listDataAttrs() {
-      const out: string[] = [];
-      const seen = new Set();
-      try {
-        for (const a of target.attributes || []) {
-          if (!a) continue;
-          const nm = a.name || a.nodeName;
-          if (typeof nm !== "string" || !nm.startsWith("data-")) continue;
-          const camel = dashToCamel(nm.slice(5));
-          if (camel === null) continue;
-          if (seen.has(camel)) continue;
-          seen.add(camel);
-          out.push(camel);
-        }
-      } catch {}
-      return out;
-    }
-    // A hyphen before an ASCII lowercase letter cannot be converted back, so set throws.
-    // https://html.spec.whatwg.org/#dom-domstringmap-setitem
-    function isInvalidDatasetName(name: string) {
-      return /-[a-z]/.test(name);
-    }
-    const DSM = ksGlobal.DOMStringMap;
-    const backing: Record<string, string> = Object.create(
-      DSM && DSM.prototype ? DSM.prototype : Object.prototype,
-    );
-    return new Proxy(backing, {
-      get(t, prop, receiver) {
-        if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
-          const v = target.getAttribute("data-" + camelToDash(prop));
-          if (v !== null) return v;
-        }
-        return Reflect.get(t, prop, receiver);
-      },
-      set(_t, prop, value) {
-        if (typeof prop !== "string") return false;
-        if (isInvalidDatasetName(prop)) {
-          throw new DOMException(
-            "dataset name contains '-' followed by a lowercase ASCII letter",
-            "SyntaxError",
-          );
-        }
-        target.setAttribute("data-" + camelToDash(prop), String(value));
-        return true;
-      },
-      has(t, prop) {
-        if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
-          if (target.hasAttribute("data-" + camelToDash(prop))) return true;
-        }
-        return Reflect.has(t, prop);
-      },
-      deleteProperty(_t, prop) {
-        if (typeof prop !== "string") return false;
-        if (isInvalidDatasetName(prop)) return true;
-        target.removeAttribute("data-" + camelToDash(prop));
-        return true;
-      },
-      ownKeys() {
-        return listDataAttrs();
-      },
-      getOwnPropertyDescriptor(_t, prop) {
-        if (typeof prop !== "string") return undefined;
-        if (!listDataAttrs().includes(prop)) return undefined;
-        return {
-          value: target.getAttribute("data-" + camelToDash(prop)),
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        };
-      },
-    });
-  }
   // Fires blur, focusout, focus, then focusin. Limitation: this does not check whether
   // the element can take focus or scroll it into view.
   // https://w3c.github.io/uievents/#events-focusevent-event-order
@@ -3305,12 +3347,28 @@ function inlineStyleOf(target: object): ReturnType<typeof makeStyleDeclaration> 
   return Reflect.get(Element.prototype, "style", target) as ReturnType<typeof makeStyleDeclaration>;
 }
 
+// [SameObject] live collections: rows, cells, options and areas share one instance per owner.
+function sameCollection(
+  cache: WeakMap<object, Idl.HTMLCollection>,
+  owner: object,
+  getList: () => Element[],
+): Idl.HTMLCollection {
+  let coll = cache.get(owner);
+  if (!coll) {
+    coll = makeHtmlCollection(getList);
+    cache.set(owner, coll);
+  }
+  return coll;
+}
+
 export {
   Element,
   assertXmlFragment,
   elementAttributes,
   inlineStyleOf,
   isXmlDocument,
+  reflectedTokenList,
   renderedTextFragmentNodes,
   resolveXmlFragmentNamespaces,
+  sameCollection,
 };

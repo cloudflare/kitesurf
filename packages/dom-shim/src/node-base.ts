@@ -192,6 +192,7 @@ export function adoptSubtree(doc: NodeOwnerDocument, node: NodeBase): void {
           stampOwnerDocument(attribute, doc);
         }
       }
+      treeHooks?.onAdopt(n);
     }
     // Attr nodes have no _id and no children; reading n.childNodes would coerce undefined to 0.
     if (n.nodeType === ATTRIBUTE_NODE) return;
@@ -1500,6 +1501,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         notifySubtreeInserts(k);
         notifyConnectedCallbacks(k);
       }
+      treeHooks?.onInsertBatch(this, kids);
       ksInternals.documentRootChildrenChanged?.(this);
       return child;
     }
@@ -1558,6 +1560,8 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       if (oldParent) syncNamedGlobals(child._id);
       else installConnectedNamedGlobals(child._id);
       notifySubtreeInserts(child);
+      if (oldParent && !intraParent) treeHooks?.onRemove(oldParent, child);
+      treeHooks?.onInsert(this, child);
       notifyConnectedCallbacks(child);
       if (oldParent && !intraParent) ksInternals.documentRootChildrenChanged?.(oldParent, child);
       ksInternals.documentRootChildrenChanged?.(this);
@@ -1665,6 +1669,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         notifySubtreeInserts(k);
         notifyConnectedCallbacks(k);
       }
+      treeHooks?.onInsertBatch(this, kids);
       ksInternals.documentRootChildrenChanged?.(this);
       return newChild;
     }
@@ -1751,8 +1756,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     notifySubtreeInserts(newChild);
     notifyConnectedCallbacks(newChild);
     if (oldParent && oldParent !== this) {
+      treeHooks?.onRemove(oldParent, newChild);
       ksInternals.documentRootChildrenChanged?.(oldParent, newChild);
     }
+    treeHooks?.onInsert(this, newChild);
     ksInternals.documentRootChildrenChanged?.(this);
     return newChild;
   }
@@ -1802,6 +1809,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     });
     recordChildListMutation(this, [], [child], removedPrev, removedNext);
     syncNamedGlobals(removedNodeId);
+    treeHooks?.onRemove(this, child);
     ksInternals.documentRootChildrenChanged?.(this, child);
     return child;
   }
@@ -1923,8 +1931,11 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     syncNamedGlobals(newChild._id);
     syncNamedGlobals(oldChild._id);
     if (movedFromParent && !replaceIntraParent) {
+      treeHooks?.onRemove(movedFromParent, newChild);
       ksInternals.documentRootChildrenChanged?.(movedFromParent, newChild);
     }
+    if (!isSelfReplace) treeHooks?.onRemove(this, oldChild);
+    treeHooks?.onInsert(this, newChild);
     ksInternals.documentRootChildrenChanged?.(this, isSelfReplace ? undefined : oldChild);
     return oldChild;
   }
@@ -2449,11 +2460,13 @@ function isEqualNode(
       const aMap = new Map<string, string>();
       for (let i = 0; i < aa.length; i++) {
         const at = aa[i];
+        if (at === undefined) continue;
         const k = (at.namespaceURI || "") + "|" + at.localName;
         aMap.set(k, at.value);
       }
       for (let i = 0; i < bb.length; i++) {
         const at = bb[i];
+        if (at === undefined) continue;
         const k = (at.namespaceURI || "") + "|" + at.localName;
         if (!aMap.has(k) || aMap.get(k) !== at.value) return false;
       }
@@ -2498,11 +2511,52 @@ function rootOrder(root: object): number {
   return order;
 }
 
+// An attribute lives in its element's tree, positioned before the element's children.
+function attrOwnerElement(node: Idl.Node): Idl.Node | null {
+  if (Reflect.get(node, "nodeType") !== ATTRIBUTE_NODE) return null;
+  const owner: unknown = Reflect.get(node, "ownerElement");
+  return owner !== null && typeof owner === "object" ? (owner as Idl.Node) : null;
+}
+
 function compareDocumentPosition(self: Idl.Node, other: Idl.Node): number {
   if (!other) {
     throw new TypeError("compareDocumentPosition: argument required");
   }
   if (self === other) return 0;
+  const selfAttr = attrOwnerElement(self);
+  const otherAttr = attrOwnerElement(other);
+  const selfNode = selfAttr ?? self;
+  const otherNode = otherAttr ?? other;
+  if (selfAttr !== null && selfAttr === otherAttr) {
+    // Two attributes of one element follow their order in its attribute list.
+    const attrs = Reflect.get(selfAttr, "attributes") as ArrayLike<Idl.Node> | undefined;
+    let selfIndex = -1;
+    let otherIndex = -1;
+    for (let i = 0; attrs && i < attrs.length; i++) {
+      const attribute = attrs[i];
+      if (attribute === self) selfIndex = i;
+      else if (attribute === other) otherIndex = i;
+    }
+    if (selfIndex < 0 || otherIndex < 0) return DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC;
+    return (
+      DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC |
+      (otherIndex > selfIndex ? DOCUMENT_POSITION_FOLLOWING : DOCUMENT_POSITION_PRECEDING)
+    );
+  }
+  if (selfAttr === otherNode || otherAttr === selfNode) {
+    // An attribute and its own element: the attribute is contained by the element.
+    return selfAttr === otherNode
+      ? DOCUMENT_POSITION_CONTAINS | DOCUMENT_POSITION_PRECEDING
+      : DOCUMENT_POSITION_CONTAINED_BY | DOCUMENT_POSITION_FOLLOWING;
+  }
+  let position = compareNodePosition(selfNode, otherNode);
+  // An attribute contains nothing, so the containment bit only applies to the element side.
+  if (selfAttr !== null) position &= ~DOCUMENT_POSITION_CONTAINED_BY;
+  if (otherAttr !== null) position &= ~DOCUMENT_POSITION_CONTAINS;
+  return position;
+}
+
+function compareNodePosition(self: Idl.Node, other: Idl.Node): number {
   function chain(start: Idl.Node): Idl.Node[] {
     const c: Idl.Node[] = [];
     for (let n: Idl.Node | null = start; n; n = n.parentNode) c.unshift(n);
@@ -2510,11 +2564,13 @@ function compareDocumentPosition(self: Idl.Node, other: Idl.Node): number {
   }
   const a = chain(self);
   const b = chain(other);
-  if (a[0] !== b[0]) {
+  const aRoot = a[0];
+  const bRoot = b[0];
+  if (aRoot !== undefined && bRoot !== undefined && aRoot !== bRoot) {
     const flag = DOCUMENT_POSITION_DISCONNECTED | DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC;
     return (
       flag |
-      (rootOrder(a[0]) < rootOrder(b[0])
+      (rootOrder(aRoot) < rootOrder(bRoot)
         ? DOCUMENT_POSITION_FOLLOWING
         : DOCUMENT_POSITION_PRECEDING)
     );
@@ -2528,16 +2584,17 @@ function compareDocumentPosition(self: Idl.Node, other: Idl.Node): number {
     return DOCUMENT_POSITION_PRECEDING | DOCUMENT_POSITION_CONTAINS;
   }
   const parent = a[i - 1];
+  if (parent === undefined) return DOCUMENT_POSITION_DISCONNECTED;
   const kids = parent.childNodes;
   const aChild = a[i];
   const bChild = b[i];
   for (let k = 0; k < kids.length; k++) {
     const kid = kids[k];
     const kidId = kid ? treeId(kid) : undefined;
-    if (kids[k] === aChild || (kidId != null && kidId === treeId(aChild))) {
+    if (kid === aChild || (kidId != null && aChild !== undefined && kidId === treeId(aChild))) {
       return DOCUMENT_POSITION_FOLLOWING;
     }
-    if (kids[k] === bChild || (kidId != null && kidId === treeId(bChild))) {
+    if (kid === bChild || (kidId != null && bChild !== undefined && kidId === treeId(bChild))) {
       return DOCUMENT_POSITION_PRECEDING;
     }
   }
@@ -2901,7 +2958,27 @@ class DocumentTypeNode extends NodeBase implements Idl.DocumentType {
 
 class GenericNode extends NodeBase {}
 
+interface TreeMutationHooks {
+  onInsert(parent: NodeBase, child: NodeBase): void;
+  onInsertBatch(parent: NodeBase, children: readonly NodeBase[]): void;
+  onRemove(parent: NodeBase, child: NodeBase): void;
+  onMove?(oldParent: NodeBase, newParent: NodeBase, child: NodeBase): void;
+  onAdopt(node: NodeBase): void;
+  onChildrenReplaced(parent: NodeBase, htmlText: string): void;
+}
+let treeHooks: TreeMutationHooks | null = null;
+
+function registerTreeMutationHooks(hooks: TreeMutationHooks): void {
+  treeHooks = hooks;
+}
+
+function runTreeChildrenReplacedHooks(parent: NodeBase, htmlText: string): void {
+  treeHooks?.onChildrenReplaced(parent, htmlText);
+}
+
 export {
+  registerTreeMutationHooks,
+  runTreeChildrenReplacedHooks,
   KsEventTarget,
   NodeBase,
   CharacterDataNode,

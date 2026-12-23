@@ -638,8 +638,12 @@ export function setCollectionsClasses(
 // registers its reset here. Importing those modules from this file would close the cycle they
 // already depend on, so the reset is pushed instead of called through a direct import.
 const documentResetHooks: Array<() => void> = [];
+const namedDocumentResetHooks = new Map<string, () => void>();
 export function registerDocumentResetHook(reset: () => void): void {
   documentResetHooks.push(reset);
+}
+export function registerNamedDocumentResetHook(key: string, reset: () => void): void {
+  namedDocumentResetHooks.set(key, reset);
 }
 
 export function initState(d: DomHandle, url: string, cookies: string, o?: BuildDocumentOpts): void {
@@ -701,6 +705,11 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   // A new document reuses node ids, so state kept beside the old tree (an iframe already given a
   // browsing context, for example) must not answer for the new one.
   for (const reset of documentResetHooks) {
+    try {
+      reset();
+    } catch {}
+  }
+  for (const reset of namedDocumentResetHooks.values()) {
     try {
       reset();
     } catch {}

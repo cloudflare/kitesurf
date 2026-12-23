@@ -74,10 +74,11 @@ import {
 } from "./constants.js";
 import { createEditingEngine, type EditingEngine } from "./editing/implementation.js";
 import type { ParsedDocument } from "./parser.js";
-import type { Element } from "./element/element.js";
+import { Element } from "./element/element.js";
 import type * as Idl from "./idl/types.generated.js";
 import { cssEscape, cssString } from "./util/strings.js";
 import { isHtmlTag } from "./element/html-tag.js";
+import { toDOMString } from "./webidl-binding.js";
 import {
   validateAttrName,
   isValidXmlName,
@@ -531,7 +532,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     return dom.title();
   }
   set title(value) {
-    const s = value == null ? "" : String(value);
+    const s = value == null ? "" : toDOMString(value);
     let t = Array.prototype.find.call(
       this.getElementsByTagName("title"),
       (el: { namespaceURI?: string | null }) => el.namespaceURI === HTML_NS,
@@ -2750,7 +2751,7 @@ class DetachedDocument implements Idl.Document {
         (head || root).appendChild(t);
       } catch {}
     }
-    if (t) t.textContent = v == null ? "" : String(v);
+    if (t) t.textContent = v == null ? "" : toDOMString(v);
   }
   // The live document is a DocumentImpl, so `document instanceof Document`
   // needs this: anything with nodeType 9 counts.
@@ -2908,6 +2909,71 @@ type SharedDocumentMember =
   | "alinkColor"
   | "bgColor"
   | "dir";
+
+function getDocumentBody(doc: DocumentImpl | DetachedDocument): Element | null {
+  // NodeBase's inherited Symbol.hasInstance accepts any object with a numeric nodeType, so
+  // both document classes match each other; the live prototype is the only reliable test.
+  if (DocumentImpl.prototype.isPrototypeOf(doc)) {
+    const el = elementFor(dom.querySelector("body"));
+    if (isHtmlTag(el, "body")) return el;
+  }
+  const root = doc.documentElement;
+  if (root === null || root.namespaceURI !== HTML_NS || root.localName !== "html") return null;
+  for (let child = root.firstChild; child !== null; child = child.nextSibling) {
+    if (child.nodeType !== ELEMENT_NODE) continue;
+    const element = child as Element;
+    if (element.namespaceURI !== HTML_NS) continue;
+    if (element.localName === "body" || element.localName === "frameset") return element;
+  }
+  return null;
+}
+
+function isHtmlElement(value: unknown): value is Element {
+  return value instanceof Element && value.namespaceURI === HTML_NS;
+}
+
+function setDocumentBody(doc: DocumentImpl | DetachedDocument, value: unknown): void {
+  if (value !== null && !isHtmlElement(value)) {
+    throw new TypeError(
+      "Failed to set the 'body' property on 'Document': The provided value is not of type 'HTMLElement'.",
+    );
+  }
+  if (value === null || (value.localName !== "body" && value.localName !== "frameset")) {
+    throw new DOMException("The new body element is of an invalid type.", "HierarchyRequestError");
+  }
+  const current = getDocumentBody(doc);
+  if (value === current) return;
+  if (current !== null && current.parentNode !== null) {
+    current.parentNode.replaceChild(value, current);
+    return;
+  }
+  const root = doc.documentElement;
+  if (root === null) {
+    throw new DOMException(
+      "Cannot set body on a document without a root element.",
+      "HierarchyRequestError",
+    );
+  }
+  root.appendChild(value);
+}
+
+/** Installs the body accessor on a document prototype. */
+export function installDocumentAccessors(prototype: object): void {
+  Object.defineProperty(prototype, "body", {
+    enumerable: true,
+    configurable: true,
+    get(this: DocumentImpl | DetachedDocument): Element | null {
+      return getDocumentBody(this);
+    },
+    set(this: DocumentImpl | DetachedDocument, value: unknown): void {
+      setDocumentBody(this, value);
+    },
+  });
+}
+for (const proto of [DocumentImpl.prototype, DetachedDocument.prototype]) {
+  installDocumentAccessors(proto);
+}
+
 // The shared members idl/type-gaps.json leaves out of Idl.Document.
 interface SharedDocumentTypeGaps {
   createEvent(interfaceName: string): KsEvent | KsBeforeUnloadEvent;

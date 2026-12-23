@@ -782,13 +782,14 @@ class Evaluation {
   private index(): Map<XNode, number> {
     if (this.order) return this.order;
     const order = new Map<XNode, number>();
-    let k = 0;
-    const visit = (n: XNode): void => {
-      order.set(n, k++);
-      if (n.nodeType === ELEMENT_NODE) for (const a of attributesOf(n)) order.set(a, k++);
-      for (let c = firstChild(n); c; c = nextSibling(c)) visit(c);
-    };
-    visit(this.root);
+    const stack: XNode[] = [this.root];
+    for (let n = stack.pop(); n; n = stack.pop()) {
+      order.set(n, order.size);
+      // Push children in reverse so pre-order matches recursion without call-stack overhead.
+      const children: XNode[] = [];
+      for (let c = firstChild(n); c; c = nextSibling(c)) children.push(c);
+      for (const child of children.reverse()) stack.push(child);
+    }
     this.order = order;
     return order;
   }
@@ -797,11 +798,38 @@ class Evaluation {
     const unique = [...new Set(nodes)];
     if (unique.length < 2) return unique;
     const order = this.index();
-    const key = (n: XNode): number => {
+    const attrOrder = new Map<XNode, number>();
+    for (const n of unique) {
+      if (n.nodeType !== ATTRIBUTE_NODE || !n.ownerElement || attrOrder.has(n)) continue;
+      const attrs = attributesOf(n.ownerElement);
+      for (let i = 0; i < attrs.length; i++) {
+        const attr = attrs[i];
+        if (attr) attrOrder.set(attr, i + 1);
+      }
+    }
+    const keyOf = (n: XNode): number => {
+      if (n.nodeType === ATTRIBUTE_NODE) {
+        const owner = n.ownerElement;
+        const base = owner ? order.get(owner) : undefined;
+        return base !== undefined ? base + (attrOrder.get(n) ?? 0) * 1e-6 : Number.MAX_SAFE_INTEGER;
+      }
+      const direct = order.get(n);
+      if (direct !== undefined) return direct;
       const parent = parentOf(n);
-      return order.get(n) ?? (parent ? order.get(parent) : undefined) ?? Number.MAX_SAFE_INTEGER;
+      return (parent ? order.get(parent) : undefined) ?? Number.MAX_SAFE_INTEGER;
     };
-    return unique.sort((a, b) => key(a) - key(b));
+    const keys = unique.map(keyOf);
+    let alreadySorted = true;
+    for (let i = 1; i < keys.length; i++) {
+      const previous = keys[i - 1] ?? Number.MAX_SAFE_INTEGER;
+      const current = keys[i] ?? Number.MAX_SAFE_INTEGER;
+      if (current < previous) alreadySorted = false;
+    }
+    if (alreadySorted) return unique;
+    return unique
+      .map((node, index) => ({ node, key: keys[index] ?? Number.MAX_SAFE_INTEGER }))
+      .sort((a, b) => a.key - b.key)
+      .map((entry) => entry.node);
   }
 }
 
@@ -881,7 +909,10 @@ function numberToString(x: number): string {
 }
 
 function toStringValue(v: Value): string {
-  if (isNodeSet(v)) return v.length ? stringValue(v[0]) : "";
+  if (isNodeSet(v)) {
+    const first = v[0];
+    return first ? stringValue(first) : "";
+  }
   if (typeof v === "number") return numberToString(v);
   if (typeof v === "boolean") return v ? "true" : "false";
   return v;
@@ -1097,12 +1128,12 @@ const FUNCTIONS = new Map<string, Fn>(
     lang: {
       arity: [1, 1],
       run: (c, a) => {
-        const want = str(c, a, 0).toLowerCase();
+        const want = asciiLowercase(str(c, a, 0));
         for (let n = isAttr(c.node) ? c.node.ownerElement : c.node; n; n = parentOf(n)) {
           if (n.nodeType !== ELEMENT_NODE) continue;
           const lang = n.getAttributeNS?.(XML_NS, "lang") ?? n.getAttribute?.("xml:lang");
           if (lang === null || lang === undefined) continue;
-          const l = String(lang).toLowerCase();
+          const l = asciiLowercase(String(lang));
           return l === want || l.startsWith(want + "-");
         }
         return false;

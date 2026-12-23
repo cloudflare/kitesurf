@@ -34,7 +34,7 @@ import {
 } from "./forms/validity.js";
 import { isLabelable, labelsForControl } from "./forms/labelable.js";
 import "./forms/submission.js";
-import { notifyImageResults, notifyStylesheetResults } from "./load-events.js";
+import { notifyImageResults, notifyStylesheetResults, onImageInserted } from "./load-events.js";
 import { Element, parseFragmentInContext } from "./element.js";
 import "./dialog.js";
 import { HTMLElement, defineHTMLClass, InternalElementCtorToken } from "./html-element.js";
@@ -94,7 +94,12 @@ import {
   HTMLUnknownElement,
 } from "./html-classes.js";
 import { HTMLIFrameElement, HTMLEmbedElement, HTMLObjectElement } from "./embedded.js";
-import { HTMLMediaElement, HTMLAudioElement, HTMLVideoElement } from "./media.js";
+import {
+  HTMLMediaElement,
+  HTMLAudioElement,
+  HTMLVideoElement,
+  MEDIA_IDL_INTERFACES,
+} from "./media.js";
 import { HTMLImageElement } from "./image.js";
 import {
   HTMLTableElement,
@@ -111,6 +116,7 @@ import {
 } from "./shadow.js";
 import "./tag-attributes.js";
 import { resolveElementClass } from "./resolve.js";
+import { declaredElementNamespace } from "./html-tag.js";
 
 export const HTML_ELEMENT_INTERFACES = {
   HTMLInputElement,
@@ -216,6 +222,8 @@ export {
   HTMLDetailsElement,
   HTMLDialogElement,
   resolveElementClass,
+  declaredElementNamespace,
+  MEDIA_IDL_INTERFACES,
   defineHTMLClass,
   runCloneSteps,
   runCloneStepsDeep,
@@ -248,6 +256,7 @@ export {
   DOMRectList,
   notifyImageResults,
   notifyStylesheetResults,
+  onImageInserted,
   applyDeclarativeShadowRoots,
   getHTMLOf,
   setHTMLUnsafeOn,

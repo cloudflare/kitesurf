@@ -15,7 +15,7 @@ import {
 import { optionSelected, optionsCache } from "../../registries.js";
 import { NodeBase } from "../../node-base.js";
 import { defineReflectedUnsignedLong } from "../reflect.js";
-import { resolveFormOwner } from "./listed.js";
+import { isDisabledInFormContext, resolveFormOwner } from "./listed.js";
 import {
   selectOptions,
   resyncSelectLabel,
@@ -200,6 +200,14 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
   }
   get labels() {
     return labelsForControl(this);
+  }
+  showPicker(): void {
+    if (isDisabledInFormContext(this)) {
+      throw new DOMException(
+        "Failed to execute 'showPicker' on 'HTMLSelectElement': select element is disabled.",
+        "InvalidStateError",
+      );
+    }
   }
 }
 

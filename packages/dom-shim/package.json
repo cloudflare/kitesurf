@@ -12,7 +12,8 @@
       "default": "./dist/index.js"
     },
     "./html-encoding": "./src/html-encoding.ts",
-    "./contract": "./src/contract.ts"
+    "./contract": "./src/contract.ts",
+    "./idl-install": "./src/idl-install.ts"
   },
   "scripts": {
     "build": "node scripts/build.mjs",

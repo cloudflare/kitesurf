@@ -68,7 +68,12 @@ import type {
 import type { HTMLElement } from "./element/html-element.js";
 import type { NodeBase, WrapperInfo } from "./node-base.js";
 import type { ParsedElement } from "./parser.js";
-import { cloneWrapper, dropUnwrappedSubtrees, stampOwnerDocument } from "./node-base.js";
+import {
+  cloneWrapper,
+  compareDocumentPosition,
+  dropUnwrappedSubtrees,
+  stampOwnerDocument,
+} from "./node-base.js";
 import { makeStylePropertyMap } from "./css-typed-om.js";
 
 // Captured once so a page that replaces Object.create/Object.assign cannot change how the
@@ -158,6 +163,10 @@ class AttrCls implements Idl.Attr {
   isSameNode(other: Idl.Node | null) {
     if (!other) return false;
     return this === other;
+  }
+  // Attr inherits Node, so the shared attribute-aware comparison answers for it.
+  compareDocumentPosition(other: Idl.Node): number {
+    return compareDocumentPosition(this, other);
   }
   isEqualNode(other: Idl.Node | null) {
     if (!other || other.nodeType !== ATTRIBUTE_NODE) return false;
@@ -430,12 +439,12 @@ class DocumentFragmentImpl extends Element implements Idl.DocumentFragment {
 }
 
 // tagName is not defined on DocumentFragment per spec — it's inherited
-// from Element which reads from wasm. Force undefined. Defined here, not
-// as a class getter, because Element types tagName as a string.
+// from Element which reads from wasm. Force undefined. A data property, not a
+// getter: the interface finalizer brand-wraps accessors, which would make a
+// plain read of the prototype throw instead of answering undefined.
 Object.defineProperty(DocumentFragmentImpl.prototype, "tagName", {
-  get: function tagName() {
-    return undefined;
-  },
+  value: undefined,
+  writable: true,
   enumerable: false,
   configurable: true,
 });

@@ -18,6 +18,11 @@ import {
 import { type Element, elementAttributes } from "./element.js";
 import { HTMLElement, checkInternalConstruct } from "./html-element.js";
 import { HTMLParamElement } from "./html-classes.js";
+import { SVG_NS } from "../constants.js";
+import { customValidity } from "../registries.js";
+import type { HTMLFormElement } from "./forms/form.js";
+import { resolveFormOwner } from "./forms/listed.js";
+import { makeValidityState } from "./forms/validity.js";
 
 // Cross-origin frames already expose null through contentDocument.
 // https://html.spec.whatwg.org/#dom-media-getsvgdocument
@@ -27,10 +32,10 @@ function svgDocumentOf(
   const d = el.contentDocument ?? null;
   if (!d) return null;
   try {
-    const ct = String(d.contentType ?? "");
-    if (ct.includes("svg")) return d;
+    const type = String(d.contentType ?? "").toLowerCase();
+    if ((type.split(";")[0] ?? "").trim() === "image/svg+xml") return d;
     const root = d.documentElement;
-    return root && String(root.localName ?? "").toLowerCase() === "svg" ? d : null;
+    return root?.namespaceURI === SVG_NS && root.localName === "svg" ? d : null;
   } catch {
     return null;
   }
@@ -68,9 +73,13 @@ class HTMLIFrameElement extends HTMLElement implements Idl.HTMLIFrameElement {
     checkInternalConstruct(token, "HTMLIFrameElement");
   }
   get contentDocument(): Idl.Document | null {
+    // A disconnected iframe has no content navigable.
+    // https://html.spec.whatwg.org/#dom-iframe-contentdocument
+    if (!this.isConnected) return null;
     return this.__ks_iframeContentDocument ?? null;
   }
   get contentWindow(): unknown {
+    if (!this.isConnected) return null;
     return this.__ks_iframeContentWindow ?? null;
   }
   getSVGDocument(): Idl.Document | null {
@@ -122,6 +131,36 @@ class HTMLObjectElement extends HTMLElement implements Idl.HTMLObjectElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
     checkInternalConstruct(token, "HTMLObjectElement");
+  }
+  override get form(): HTMLFormElement | null {
+    return resolveFormOwner(this);
+  }
+  get validity(): Idl.ValidityState {
+    return makeValidityState(this);
+  }
+  get validationMessage(): string {
+    return "";
+  }
+  get willValidate(): boolean {
+    return false;
+  }
+  checkValidity(): boolean {
+    return true;
+  }
+  reportValidity(): boolean {
+    return true;
+  }
+  setCustomValidity(error: unknown): void {
+    const message = String(error == null ? "" : error)
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "\n");
+    customValidity.set(this._id, message);
+  }
+  get contentDocument(): Idl.Document | null {
+    return null;
+  }
+  get contentWindow(): unknown {
+    return null;
   }
   getSVGDocument(): Idl.Document | null {
     return svgDocumentOf(this);
