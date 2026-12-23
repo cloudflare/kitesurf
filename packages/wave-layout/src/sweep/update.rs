@@ -23,7 +23,9 @@ use super::styles::{is_special, Role, Styles, STYLE_PLACES_ITEMS};
 use super::walk::Records;
 use crate::fc::inline::{computed_unicode_bidi, AtomicLayout, AtomicSpec, LineFinder};
 use crate::geometry::Direction;
-use crate::style_extract::{DisplayMode, FloatSide, LengthPctAuto, PositionKind};
+use crate::style_extract::{
+    AlignValue, DisplayMode, FlexDirection, FloatSide, LengthPctAuto, PositionKind,
+};
 
 /// What one update found.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -677,7 +679,7 @@ fn content_width(
     }
     let mut basis = doc.viewport().width;
     let mut flex = false;
-    let mut flex_parent = false;
+    let mut flex_parent: Option<u32> = None;
     for &id in chain.iter().rev() {
         let record = records.blocks.get(id).ok_or("records")?;
         let el = doc.element(record.node).ok_or("records")?;
@@ -689,18 +691,40 @@ fn content_width(
             Direction::Ltr,
             None,
         );
-        if flex_parent {
+        if let Some(parent) = flex_parent.take() {
+            let container = &styles.get(parent).style;
             let item = &styles.get(style).style;
-            if item.width.is_auto() || item.min_width.is_auto() {
+            let definite = !item.width.is_auto();
+            let stretch = matches!(
+                container.display,
+                DisplayMode::Flex | DisplayMode::InlineFlex
+            ) && matches!(
+                container.flex_direction,
+                FlexDirection::Column | FlexDirection::ColumnReverse
+            ) && matches!(
+                container.align_items,
+                AlignValue::Normal | AlignValue::Stretch
+            ) && item.width.is_auto()
+                && (!container.width.is_auto()
+                    || !matches!(container.display, DisplayMode::InlineFlex));
+            let grow = item.flex_grow > 0.0
+                && matches!(
+                    item.flex_basis,
+                    LengthPctAuto::Px(_) | LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }
+                )
+                && matches!(
+                    item.min_width,
+                    LengthPctAuto::Px(_) | LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }
+                );
+            if !(definite || stretch || grow) {
                 flex = true;
             }
-            flex_parent = false;
         }
         if matches!(
             styles.get(style).style.display,
             DisplayMode::Flex | DisplayMode::Grid | DisplayMode::Table | DisplayMode::InlineTable
         ) {
-            flex_parent = true;
+            flex_parent = Some(style);
         }
         if id == index {
             if (used.width + used.edges_x).to_bits() != block.width.to_bits() {
