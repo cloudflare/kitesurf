@@ -2,10 +2,21 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Lists of names that loops over objects of one shape share. Such objects have the same names in
-//! the same order, so nothing has to be found out again while no prototype changes.
+//! Cached per-shape key lists and prototype checks shared across loops and `Object` statics.
+//! Entries stay bounded and hold no strings, so dead text is collected while shape keys live.
 
+use std::sync::Arc;
+
+use crate::atom::Atom;
+use crate::heap::ObjectKind;
+use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId};
+
+use super::Vm;
+use super::call_cold::private_raw_atom;
+use super::ic::watch;
+use super::property::own_private;
+use super::property_cold::atom_index;
 
 const INDEX_BITS: u32 = 6;
 const LISTS: usize = 1 << INDEX_BITS;
@@ -27,19 +38,82 @@ impl Entry {
     };
 }
 
+/// One own enumerable string property of a dynamic shape, stored in insertion order.
+/// Holding `Atom` rather than `StringId` lets the cache outlive young collections safely.
+#[derive(Clone, Copy)]
+pub(crate) struct ShapeKey {
+    pub(crate) atom: Atom,
+    pub(crate) offset: u16,
+}
+
+#[derive(Clone)]
+enum ShapeKeys {
+    Empty,
+    Unsuitable,
+    Plain(Arc<[ShapeKey]>),
+}
+
+#[derive(Clone)]
+struct ShapeKeyEntry {
+    shape: ShapeId,
+    keys: ShapeKeys,
+}
+
+impl ShapeKeyEntry {
+    const EMPTY: Self = Self {
+        shape: ShapeId::DICT,
+        keys: ShapeKeys::Empty,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct AssignEntry {
+    shape: ShapeId,
+    proto: Option<ObjectId>,
+    epoch: u32,
+    count: u16,
+}
+
+impl AssignEntry {
+    const EMPTY: Self = Self {
+        shape: ShapeId::DICT,
+        proto: None,
+        epoch: 0,
+        count: 0,
+    };
+}
+
+#[derive(Clone)]
+struct Tables {
+    for_in: [Entry; LISTS],
+    shape_keys: [ShapeKeyEntry; LISTS],
+    assign_shapes: [AssignEntry; LISTS],
+    plain_desc_proto: Option<(ObjectId, u32)>,
+}
+
 /// This does not keep a list alive. A collection that frees one, young or full, also starts a new
 /// prototype epoch. So whatever is found here is still there, with all of its names.
 #[derive(Clone)]
-pub(crate) struct NameLists(Box<[Entry; LISTS]>);
+pub(crate) struct NameLists(Box<Tables>);
 
 impl NameLists {
     pub(crate) fn new() -> Self {
-        Self(Box::new([Entry::EMPTY; LISTS]))
+        Self(Box::new(Tables {
+            for_in: [Entry::EMPTY; LISTS],
+            shape_keys: core::array::from_fn(|_| ShapeKeyEntry::EMPTY),
+            assign_shapes: [AssignEntry::EMPTY; LISTS],
+            plain_desc_proto: None,
+        }))
     }
 
     fn slot(shape: ShapeId, proto: Option<ObjectId>) -> usize {
         let proto = proto.map_or(0, ObjectId::raw);
         let mixed = (shape.0 ^ proto.rotate_left(16)).wrapping_mul(0x9E37_79B1);
+        (mixed >> (u32::BITS - INDEX_BITS)) as usize
+    }
+
+    fn shape_slot(shape: ShapeId) -> usize {
+        let mixed = shape.0.wrapping_mul(0x9E37_79B1);
         (mixed >> (u32::BITS - INDEX_BITS)) as usize
     }
 
@@ -49,7 +123,7 @@ impl NameLists {
         proto: Option<ObjectId>,
         epoch: u32,
     ) -> Option<ObjectId> {
-        let entry = self.0[Self::slot(shape, proto)];
+        let entry = self.0.for_in[Self::slot(shape, proto)];
         let same = entry.shape == shape && entry.proto == proto && entry.epoch == epoch;
         entry.list.filter(|_| same)
     }
@@ -61,11 +135,187 @@ impl NameLists {
         epoch: u32,
         list: ObjectId,
     ) {
-        self.0[Self::slot(shape, proto)] = Entry {
+        self.0.for_in[Self::slot(shape, proto)] = Entry {
             shape,
             proto,
             epoch,
             list: Some(list),
         };
     }
+}
+
+/// Returns the cached enumerable string keys of dynamic `shape`, or `None` when the shape has
+/// index names, private slots or accessors that need the general enumeration path.
+pub(crate) fn own_shape_keys(vm: &mut Vm, shape: ShapeId) -> Option<Arc<[ShapeKey]>> {
+    if !shape.is_dynamic() {
+        return None;
+    }
+    let slot = NameLists::shape_slot(shape);
+    let entry = &vm.name_lists.0.shape_keys[slot];
+    if entry.shape == shape {
+        return match &entry.keys {
+            ShapeKeys::Plain(keys) => Some(Arc::clone(keys)),
+            ShapeKeys::Unsuitable | ShapeKeys::Empty => None,
+        };
+    }
+    let built = build_shape_keys(vm, shape);
+    let result = built.as_ref().map(Arc::clone);
+    let keys = built.map_or(ShapeKeys::Unsuitable, ShapeKeys::Plain);
+    vm.name_lists.0.shape_keys[slot] = ShapeKeyEntry { shape, keys };
+    result
+}
+
+fn build_shape_keys(vm: &Vm, shape: ShapeId) -> Option<Arc<[ShapeKey]>> {
+    let mut out = Vec::new();
+    let mut cursor = shape;
+    while cursor.is_dynamic() {
+        let node = vm.heap.shapes.shape(cursor)?;
+        if !push_shape_key(vm, node.last_atom(), node.last_slot(), &mut out) {
+            return None;
+        }
+        cursor = node.parent().unwrap_or(ShapeId::EMPTY);
+    }
+    out.reverse();
+    Some(out.into())
+}
+
+fn push_shape_key(
+    vm: &Vm,
+    atom: Atom,
+    slot: crate::shape::PropSlot,
+    out: &mut Vec<ShapeKey>,
+) -> bool {
+    if atom.is_symbol() {
+        return private_raw_atom(atom).is_none();
+    }
+    if atom_index(vm, atom).is_some() {
+        return false;
+    }
+    if !slot.flags.contains(PropertyFlags::ENUMERABLE) {
+        return true;
+    }
+    if slot.flags.is_accessor() {
+        return false;
+    }
+    out.push(ShapeKey {
+        atom,
+        offset: slot.offset,
+    });
+    true
+}
+
+/// Reports whether `proto` and its ancestors are plain ordinary objects with none of `fields`.
+/// Watched prototypes bump the global epoch on any write, invalidating the cached answer.
+pub(crate) fn has_no_desc_fields(vm: &mut Vm, proto: Option<ObjectId>, fields: &[Atom; 6]) -> bool {
+    let Some(proto) = proto else {
+        return true;
+    };
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    if vm.name_lists.0.plain_desc_proto == Some((proto, epoch)) {
+        return true;
+    }
+    if !check_no_desc_fields(vm, proto, fields) {
+        return false;
+    }
+    watch(vm, proto, None);
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    vm.name_lists.0.plain_desc_proto = Some((proto, epoch));
+    true
+}
+
+fn check_no_desc_fields(vm: &Vm, start: ObjectId, fields: &[Atom; 6]) -> bool {
+    let mut current = Some(start);
+    while let Some(id) = current {
+        let header = vm.heap.header(id);
+        if header.kind != ObjectKind::Ordinary
+            || header.shape == ShapeId::PROXY
+            || vm.global_object == Some(id)
+        {
+            return false;
+        }
+        if fields
+            .iter()
+            .any(|&atom| own_private(vm, id, atom).is_some())
+        {
+            return false;
+        }
+        current = header.proto;
+    }
+    true
+}
+
+/// Returns the property count when every slot of `shape` can be copied onto an empty object
+/// with prototype `dest_proto` directly, without calling setters or changing key order.
+pub(crate) fn plain_assign_count(
+    vm: &mut Vm,
+    shape: ShapeId,
+    dest_proto: Option<ObjectId>,
+) -> Option<u16> {
+    if !shape.is_dynamic() {
+        return None;
+    }
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let slot = NameLists::slot(shape, dest_proto);
+    let entry = vm.name_lists.0.assign_shapes[slot];
+    if entry.shape == shape && entry.proto == dest_proto && entry.epoch == epoch {
+        return Some(entry.count);
+    }
+    let count = check_plain_assign(vm, shape, dest_proto)?;
+    if let Some(proto) = dest_proto {
+        watch(vm, proto, None);
+    }
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    vm.name_lists.0.assign_shapes[slot] = AssignEntry {
+        shape,
+        proto: dest_proto,
+        epoch,
+        count,
+    };
+    Some(count)
+}
+
+fn check_plain_assign(vm: &Vm, shape: ShapeId, dest_proto: Option<ObjectId>) -> Option<u16> {
+    let mut cursor = shape;
+    let mut count = 0u16;
+    while cursor != ShapeId::EMPTY {
+        let node = vm.heap.shapes.shape(cursor)?;
+        let atom = node.last_atom();
+        if node.last_slot().flags != PropertyFlags::DEFAULT
+            || atom.is_symbol()
+            || atom_index(vm, atom).is_some()
+            || !adds_freely(vm, dest_proto, atom)
+        {
+            return None;
+        }
+        cursor = node.parent()?;
+        count += 1;
+    }
+    Some(count)
+}
+
+fn adds_freely(vm: &Vm, start: Option<ObjectId>, atom: Atom) -> bool {
+    let mut current = start;
+    while let Some(id) = current {
+        let header = vm.heap.header(id);
+        if header.kind != ObjectKind::Ordinary
+            || header.shape == ShapeId::PROXY
+            || vm.global_object == Some(id)
+        {
+            return false;
+        }
+        if let Some((flags, _, _)) = own_private(vm, id, atom) {
+            return flags.is_writable() && !flags.is_accessor();
+        }
+        current = header.proto;
+    }
+    true
+}
+
+/// Reports whether `shape` currently occupies its slot in the remembered shape-key cache.
+/// Used by unit tests to verify survival across young collections and bounded eviction.
+#[cfg(test)]
+pub(crate) fn has_cached_shape_keys(vm: &Vm, shape: ShapeId) -> bool {
+    let slot = NameLists::shape_slot(shape);
+    let entry = &vm.name_lists.0.shape_keys[slot];
+    entry.shape == shape && matches!(entry.keys, ShapeKeys::Plain(_))
 }

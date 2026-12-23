@@ -42,7 +42,7 @@ mod ic_cold;
 mod inherited_set;
 mod iter;
 pub(crate) mod known_error;
-mod name_lists;
+pub(crate) mod name_lists;
 pub(crate) mod property_errors;
 mod keyed;
 pub use iter::plain_array_items;
