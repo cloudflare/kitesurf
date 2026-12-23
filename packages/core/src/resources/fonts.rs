@@ -3087,6 +3087,51 @@ mod tests {
     }
 
     #[test]
+    fn default_emoji_take_the_listed_face_then_the_emoji_face_then_symbols() {
+        use wave_text::fonts::FontFamilyRef;
+        reset_shared_wave_fonts();
+        wave_populate_ua_fonts(profile_bytes(&NOTO_PROFILE), &NOTO_PROFILE);
+        assert!(register_symbol_fonts(
+            NOTO_SANS_SYMBOLS_TEST_BYTES.to_vec(),
+            NOTO_SANS_SYMBOLS2_TEST_BYTES.to_vec()
+        ));
+        assert!(register_emoji_font(&read_asset(
+            "noto-color-emoji.shaping.otf"
+        )));
+        assert!(register_author_face(
+            "Own",
+            400.0,
+            "normal",
+            NOTO_SANS_SYMBOLS2_TEST_BYTES.to_vec()
+        ));
+        with_wave_font_registry(|registry| {
+            let sans = FontFamilyRef::Generic(WaveGenericFamily::SansSerif);
+            let own = FontFamilyRef::Named("Own");
+            let emoji = FontFamilyRef::Generic(WaveGenericFamily::Emoji);
+            let face = |families: &[FontFamilyRef<'_>], text: &str| {
+                registry
+                    .resolve_ordered_detailed_cluster(
+                        families,
+                        400.0,
+                        WaveFontStyle::Normal,
+                        100.0,
+                        text,
+                        Default::default(),
+                    )
+                    .expect("a face")
+                    .id
+            };
+            let color = face(&[emoji], "\u{231A}\u{FE0F}");
+            assert_eq!(face(&[sans], "\u{231A}"), color);
+            assert_ne!(face(&[sans], "\u{231A}\u{FE0E}"), color);
+            assert_ne!(face(&[own, sans], "\u{231A}"), color);
+            assert_eq!(face(&[own, sans], "\u{231A}\u{FE0F}"), color);
+            assert_ne!(face(&[sans], "\u{2194}"), color);
+        });
+        reset_shared_wave_fonts();
+    }
+
+    #[test]
     fn symbols2_registers_after_the_first_symbol_face() {
         reset_shared_wave_fonts();
         assert!(register_symbol_fonts(

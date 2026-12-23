@@ -12,8 +12,8 @@ use std::mem::size_of;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use icu_properties::props::Script;
-use icu_properties::{CodePointMapData, PropertyNamesLong, PropertyNamesShort};
+use icu_properties::props::{EmojiPresentation, Script};
+use icu_properties::{CodePointMapData, CodePointSetData, PropertyNamesLong, PropertyNamesShort};
 use linebender_resource_handle::Blob;
 use skrifa::attribute::Style as SkrifaStyle;
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
@@ -961,7 +961,10 @@ impl FontRegistry {
         if text.is_empty() {
             ch = None;
         } else {
-            options.emoji_presentation = Some(crate::shape::emoji_presentation_for_text(text));
+            // A default emoji without a selector leaves it open: the listed families draw it first.
+            let asks = crate::shape::emoji_presentation_for_text(text);
+            let is_open = !asks && ch.is_some_and(is_default_emoji) && !text.contains('\u{FE0E}');
+            options.emoji_presentation = (!is_open).then_some(asks);
         }
         self.resolve_ordered_detailed_with_options(families, weight, style, stretch, ch, options)
     }
@@ -974,6 +977,13 @@ impl FontRegistry {
         stretch: f32,
         options: FontResolveOptions<'_>,
     ) -> Option<FontId> {
+        if options.emoji_presentation.is_none() && ch.is_some_and(is_default_emoji) {
+            let emoji = self.generic_families[GenericFamily::Emoji as usize].as_deref();
+            let face = emoji.and_then(|name| self.best_in_family(name, weight, style, stretch, ch));
+            if face.is_some() {
+                return face;
+            }
+        }
         let language_families = self.language_fallback_families(ch, options.language);
         if let Some(id) = self.fallback_in_list(language_families, weight, style, stretch, ch) {
             return Some(id);
@@ -1356,6 +1366,10 @@ fn mono_advance_for_font(font: &FontRef<'_>) -> Option<f32> {
         return None;
     }
     Some(advance / f32::from(upem))
+}
+
+fn is_default_emoji(ch: char) -> bool {
+    !ch.is_ascii() && CodePointSetData::new::<EmojiPresentation>().contains(ch)
 }
 
 fn is_latin_script(ch: char) -> bool {
