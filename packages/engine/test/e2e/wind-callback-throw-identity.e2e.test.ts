@@ -46,7 +46,7 @@ test("a Wind callback rethrows a V8 error as the same object", async ({ page }) 
     `<!doctype html><body><script>window.__out = window.eval(${JSON.stringify(SOURCE)});</script>`,
   );
   const raw = await page.evaluate("String(window.__out)");
-  expect(JSON.parse(raw)).toEqual({
+  expect(JSON.parse(String(raw))).toEqual({
     same: true,
     marked: true,
     name: "TypeError",
