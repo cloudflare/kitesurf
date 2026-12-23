@@ -579,7 +579,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
         );
         ctx.suppress_cache = true;
         ctx.cache_enabled = false;
-        ctx.measure_intrinsic(box_id, space)
+        let sizes = ctx.measure_intrinsic(box_id, space);
+        drop(ctx);
+        super::intrinsic::remember(&mut self.intrinsic, node, space, sizes);
+        sizes
     }
 
     /// The floats of the formatting context that `index` belongs to.

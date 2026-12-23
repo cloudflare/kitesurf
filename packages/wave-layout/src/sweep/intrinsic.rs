@@ -91,6 +91,15 @@ pub(super) fn space_key(space: &ConstraintSpace) -> SpaceKey {
 /// Results by block and constraint space. The caller keeps it, so no block is asked twice.
 pub(super) type Cache = FxHashMap<(NodeId, SpaceKey), Result<IntrinsicSizes, Reason>>;
 
+pub(super) fn remember(
+    cache: &mut Cache,
+    node: NodeId,
+    space: &ConstraintSpace,
+    sizes: IntrinsicSizes,
+) {
+    cache.insert((node, space_key(space)), Ok(sizes));
+}
+
 pub(super) trait Containers {
     fn table<'a, 's, 'f, 'c, 'd>(
         &mut self,
@@ -222,7 +231,7 @@ pub(super) fn cell_widths<'a>(
         return Err(Reason::Replaced);
     }
     let style_id = styles.of(el).ok_or(Reason::Missing)?;
-    let (display, mode, width, bounds, flat, height_auto, aspect, contain) = {
+    let (display, mode, width, bounds, flat, aspect, contain) = {
         let style = &styles.get(style_id).style;
         (
             style.display,
@@ -231,7 +240,6 @@ pub(super) fn cell_widths<'a>(
             matches!(style.min_width, LengthPctAuto::Auto | LengthPctAuto::Px(_))
                 && matches!(style.max_width, LengthPctAuto::Auto | LengthPctAuto::Px(_)),
             styles.get(style_id).flat,
-            style.height.is_auto(),
             style.aspect_ratio.is_some(),
             style.has_inline_size_containment(),
         )
@@ -249,22 +257,18 @@ pub(super) fn cell_widths<'a>(
         LengthPctAuto::Px(_) => true,
         _ => return Err(Reason::Width),
     };
-    let (mut inline, mut block) = (false, false);
     let mut only_text = None;
-    let mut any_text = false;
     let mut child_count = 0usize;
     let mut next = flat::first_child(doc, node, flat);
     while let Some(child) = next {
         next = flat::after(doc, node, child, flat);
         child_count += 1;
         if let Some(text) = doc.text(child) {
-            any_text = true;
             let visible = !text.is_empty()
                 && !text
                     .bytes()
                     .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c));
             only_text = (child_count == 1 && visible).then_some(child);
-            inline |= visible;
             continue;
         }
         only_text = None;
@@ -305,29 +309,18 @@ pub(super) fn cell_widths<'a>(
             return Err(Reason::Vertical);
         }
         match child_display {
-            DisplayMode::Inline | DisplayMode::InlineBlock | DisplayMode::InlineFlex => {
-                inline = true;
-            }
+            DisplayMode::Inline | DisplayMode::InlineBlock | DisplayMode::InlineFlex => {}
             DisplayMode::Block | DisplayMode::FlowRoot | DisplayMode::ListItem => {
                 // Percentages of a child count from the table, not from the cell.
                 if child_block_bad {
                     return Err(Reason::Unsupported);
                 }
-                block = true;
             }
             DisplayMode::Flex => return Err(Reason::Flex),
             DisplayMode::Grid => return Err(Reason::Grid),
             DisplayMode::Contents => return Err(Reason::Contents),
             _ => return Err(Reason::Table),
         }
-    }
-    // Whitespace alone is inline content; next to a block child it collapses away.
-    if !block && any_text {
-        inline = true;
-    }
-    // Mixed content gets an anonymous block from the old engine, which this walk cannot see.
-    if inline == block || (!inline && !height_auto) {
-        return Err(Reason::Unsupported);
     }
     let mut own = space.clone();
     own.ignore_preferred_inline |= ignore;
