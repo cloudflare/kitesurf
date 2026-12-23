@@ -7,6 +7,7 @@
 pub(crate) mod anchor;
 pub mod block;
 pub(crate) mod block_flow;
+mod expansion;
 pub mod fieldset;
 pub mod flex;
 pub mod fragmentation;
@@ -508,6 +509,8 @@ impl<'a> LayoutCtx<'a> {
         if has_outside_list_marker {
             self.layout_outside_marker(box_id, frag_id, space);
         }
+        // The boxes placed since then have set it for themselves.
+        self.last_block_is_solid = block_solid;
         self.apply_style_flags(box_id, frag_id);
         let payload = self.fragments.get(frag_id).map(Fragment::payload);
         let is_columns = matches!(payload, Some(FragmentPayload::Columns(_)));

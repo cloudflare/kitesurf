@@ -154,7 +154,11 @@ fn adjacent_fullwidth_punctuation_shares_half_an_em() {
          <span id=pair>，，</span><br>\
          <span id=open>（（</span><br>\
          <span id=clop>，（</span><br>\
-         <span id=stop>！？</span>\
+         <span id=stop>！？</span><br>\
+         <span id=blank>）　（</span><br>\
+         <span id=dots>）・：（</span><br>\
+         <span id=dotcl>・）</span><br>\
+         <span id=low>〟　〝</span>\
          <div id=narrow style='width:16px;display:flow-root'>\
          <span id=n1>，</span><span id=n2>（</span></div>",
     );
@@ -164,6 +168,10 @@ fn adjacent_fullwidth_punctuation_shares_half_an_em() {
     near(rect(&dom, "open")[2], 24.0, "two opening marks");
     near(rect(&dom, "clop")[2], 24.0, "closing then opening");
     near(rect(&dom, "stop")[2], 32.0, "stops do not trim");
+    near(rect(&dom, "blank")[2], 32.0, "marks around an ideographic space");
+    near(rect(&dom, "dots")[2], 48.0, "marks around a dot and a colon");
+    near(rect(&dom, "dotcl")[2], 32.0, "a closing mark after a dot");
+    near(rect(&dom, "low")[2], 32.0, "low quotes");
     near(rect(&dom, "n1")[2], 16.0, "line end keeps its width");
     near(rect(&dom, "n2")[2], 16.0, "line start keeps its width");
     assert!(

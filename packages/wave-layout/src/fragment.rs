@@ -141,6 +141,8 @@ pub(crate) struct RubyExtents {
     pub(crate) note_distance: f32,
     pub(crate) has_base: bool,
     pub(crate) is_under: bool,
+    /// Whether the annotation is wider than the base, which is then spread under it.
+    pub(crate) is_spread: bool,
 }
 impl RubyExtents {
     /// How far the base and its annotation reach over and under the baseline.

@@ -471,6 +471,8 @@ pub struct ConstraintSpace {
     pub ruby_ends_line: bool,
     /// Space that the base of a ruby column takes on a justified line.
     pub ruby_extra: f32,
+    /// Whether a part of that space goes before the first and after the last character.
+    pub ruby_grows: (bool, bool),
     pub subgrid_cols: Option<SubgridTracks>,
     pub subgrid_rows: Option<SubgridTracks>,
     pub(crate) subgrid_gaps: Option<std::rc::Rc<SubgridGaps>>,
@@ -524,6 +526,7 @@ impl ConstraintSpace {
             ruby_under: None,
             ruby_ends_line: false,
             ruby_extra: 0.0,
+            ruby_grows: (false, false),
             subgrid_cols: None,
             subgrid_rows: None,
             subgrid_gaps: None,
@@ -612,6 +615,8 @@ impl ConstraintSpace {
         hasher.write_byte(self.ruby_under.map_or(2, u8::from));
         hasher.write_bool(self.ruby_ends_line);
         hasher.write_f32(self.ruby_extra);
+        hasher.write_bool(self.ruby_grows.0);
+        hasher.write_bool(self.ruby_grows.1);
         hasher.write_f32(self.bfc_inline_offset);
         hasher.write_f32(self.bfc_container_inline);
     }

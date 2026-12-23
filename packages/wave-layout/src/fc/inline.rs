@@ -10,6 +10,7 @@ pub mod first_line;
 #[rustfmt::skip]
 mod inner {
 mod ellipsis;
+mod justify;
 mod prepared;
 mod ruby_lines;
 mod spacing_trim;
@@ -136,7 +137,8 @@ pub struct InlineScratch {
     oof_phys: Vec<Option<f32>>,
     oof_before: Vec<Option<u8>>,
     visuals: Vec<VisualItem>,
-    extras: Vec<f32>,
+    /// Where the justified line at hand grows.
+    gaps: Vec<justify::Gap>,
     levels: Vec<u8>,
     order: Vec<usize>,
     line_items: Vec<LineItem>,
@@ -195,7 +197,7 @@ impl InlineScratch {
         self.oof_phys.clear();
         self.oof_before.clear();
         self.visuals.clear();
-        self.extras.clear();
+        self.gaps.clear();
         self.levels.clear();
         self.order.clear();
         self.line_items.clear();
@@ -354,8 +356,9 @@ impl Part {
 pub(super) struct TextAtom { part_start: u32, part_len: u16, trailing_width: f32, trailing_space: f32, kept_space: f32, starts_space: bool, visible: bool, break_after: bool, is_cut: bool, mandatory: bool, forced_break: bool, conditional_hyphen: bool, clear: ClearSide, break_metrics: (f32, f32), newline: Option<(NodeId, u32)> }
 #[derive(Clone, Copy)]
 /// `saved` is how much narrower the box gets when it is measured at its least size. `over_end` is
-/// how far the annotation of a ruby column reaches over what follows.
-pub(super) struct Atomic { saved: f32, fragment: Option<FragmentId>, size: PhysicalSize, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, inline: f32, block: f32, margin_start: f32, margin_end: f32, margin_before: f32, margin_after: f32, baseline: f32, level: u8, pub(super) bidi_offset: u32, break_after: bool, valign: VerticalAlign, line_height: f32, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, parent: ParentMetrics, base: BaselineShift, ruby: Option<crate::fragment::RubyExtents>, over_end: f32 }
+/// how far the annotation of a ruby column reaches over what follows. `grows` tells whether the
+/// base of a ruby column takes part when its line is justified.
+pub(super) struct Atomic { saved: f32, fragment: Option<FragmentId>, size: PhysicalSize, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, inline: f32, block: f32, margin_start: f32, margin_end: f32, margin_before: f32, margin_after: f32, baseline: f32, level: u8, pub(super) bidi_offset: u32, break_after: bool, valign: VerticalAlign, line_height: f32, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, parent: ParentMetrics, base: BaselineShift, ruby: Option<crate::fragment::RubyExtents>, over_end: f32, grows: bool }
 #[derive(Clone, Copy)]
 pub(super) enum Item { Text(TextAtom), Edge(Edge), Pending(BoxId, Option<NodeId>, BaselineShift, u32, (f32, f32)), Atomic(Atomic), Oof(BoxId, bool, Option<NodeId>, (f32, f32)), OofBlock(BoxId, bool, Option<NodeId>, (f32, f32)), PendingFloat(BoxId, f32, f32), Float(u32) }
 
@@ -591,6 +594,8 @@ struct PlanInput<'a> {
     para_base: &'a [(u32, bool)],
     annotation_space: f32,
     track_ruby: bool,
+    /// Whether a line is as tall as its annotations, so that a column break never cuts them.
+    holds_annotations: bool,
     /// Items at which the lines have to end, by line, or none to fill each line.
     line_ends: &'a [usize],
 }
@@ -1070,6 +1075,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                 para_base: &s.para_base,
                 annotation_space: 0.0,
                 track_ruby: false,
+                holds_annotations: false,
                 line_ends: &[],
             },
             &mut s.alignment,
@@ -1271,8 +1277,10 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         wrap: style.white_space.allows_wrap(),
         quirks: strut_quirks,
         para_base: &s.para_base,
-        annotation_space: space.annotation_space,
+        // The padding above the first line is free for its annotations wherever the box is.
+        annotation_space: space.annotation_space.max(edges.logical.block_start - edges.border_logical.block_start),
         track_ruby: ctx.boxes.has_ruby(),
+        holds_annotations: space.fragmentainer_block_size.is_some() || space.span_inline.is_some(),
         line_ends: &[],
     };
     let mut cleared_block = make_plans(
@@ -1297,7 +1305,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         cleared_block = 0.0;
     }
     let marker_block = make_room_for_marker(ctx, box_id, &mut s, style, strut_quirks);
-    let lines_extent = s.plans.iter().filter(|p| p.visible && !p.hidden).map(|p| p.block + p.height).fold(marker_block.max(cleared_block), f32::max);
+    let padding_end = edges.logical.block_end - edges.border_logical.block_end;
+    let lines_extent = lines_end(&s.plans, padding_end).max(marker_block).max(cleared_block);
     let auto_content = lines_extent.max(root_block_size(style, space, pb_block, mode, block_sizing));
     let ratio_auto_min = if style.min_height.is_auto() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_content } else { 0.0 };
     let auto_content = if establishes_bfc && !s.floats.is_empty() { auto_content.max(exclusions.max_float_block_end()) } else { auto_content };
@@ -1513,7 +1522,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     }
     if ctx.boxes.has_ruby() {
         if let Some(gap) = s.plans.iter().rev().find(|plan| plan.visible && !plan.hidden).map(|plan| plan.bottom_gap) {
-            ctx.fragments.set_inline_bottom_gap(fragment, gap);
+            ctx.fragments.set_inline_bottom_gap(fragment, gap.max(0.0));
         }
     }
     for node in s.seen_nodes.iter().copied() {
@@ -2752,18 +2761,39 @@ fn ruby_break_after(s: &InlineScratch, mark: Option<RubyMark>, cfg: LineBreakCon
     let (Some(base), Some(rest)) = (s.collapsed_buf.get(mark.start as usize..end), s.collapsed_buf.get(end..)) else {
         return false;
     };
-    let Some(first) = base.chars().next_back() else {
+    let is_empty = |mark: RubyMark| mark.content == BaseContent::Nothing;
+    let first = if is_empty(mark) { Some(AFTER_EMPTY_BASE) } else { base.chars().next_back() };
+    let Some(first) = first else {
         return false;
     };
     let mut probe = String::with_capacity(16);
     probe.push(first);
-    probe.extend(rest.chars().filter(|&ch| !is_bidi_control_char(ch)).take(2));
+    let mut following = rest.char_indices().filter(|&(_, ch)| !is_bidi_control_char(ch)).take(2);
+    if let Some((at, ch)) = following.next() {
+        let next = u32::try_from(end + at).ok().and_then(|start| ruby_mark(s, start));
+        probe.push(if next.is_some_and(is_empty) { BEFORE_EMPTY_BASE } else { ch });
+    }
+    probe.extend(following.map(|(_, ch)| ch));
     let boundary = first.len_utf8();
     let mut breaks = Vec::new();
     line_break_opportunities_configured(&probe, probe.is_ascii(), cfg, &mut breaks);
     breaks
         .iter()
         .any(|b| b.byte_offset as usize == boundary && !b.mandatory && !b.soft_hyphen)
+}
+/// Stand-ins for a ruby base without content: a line breaks before it as before an opening mark,
+/// and never right after it.
+const BEFORE_EMPTY_BASE: char = '(';
+const AFTER_EMPTY_BASE: char = '\u{2060}';
+/// Whether the text at `ri` is all that a ruby holds after its last annotation.
+fn is_ruby_tail(raw: &[Raw], ri: usize) -> bool {
+    let ends_ruby = raw[ri + 1..]
+        .iter()
+        .take_while(|item| !takes_part_in_breaking(item))
+        .any(|item| matches!(item, Raw::Edge(edge, false) if edge.is_ruby));
+    let starts_ruby = |item: &&Raw| matches!(item, Raw::Edge(edge, true) if edge.is_ruby);
+    let before = raw[..ri].iter().rev().find(|item| takes_part_in_breaking(item) || starts_ruby(item));
+    ends_ruby && matches!(before, Some(Raw::Ruby(..) | Raw::Edge(..)))
 }
 /// A symbol marker inside the item is a box of its own, so the line may break after it. Its own
 /// style never wraps, so the content behind it says whether lines do.
@@ -2801,9 +2831,15 @@ fn boundary_break_after(raw: &[Raw], ri: usize, collapsed_buf: &str, cfg: LineBr
         collapsed_buf[ps..pe].chars().next_back()
     });
     if let Some(ch) = prev_ch { probe.push(ch); }
-    if let Some(ch) = last_ch { probe.push(ch); }
+    // White space alone at the end of a ruby breaks like a letter.
+    let is_tail = source.chars().all(|ch| ch == ' ') && is_ruby_tail(raw, ri);
+    if let Some(ch) = last_ch { probe.push(if is_tail { 'a' } else { ch }); }
     let boundary = probe.len();
-    for ch in next_source.chars().take(2) { probe.push(ch); }
+    if matches!(after, Some(Raw::Ruby(_, _, _, mark)) if mark.content == BaseContent::Nothing) {
+        probe.push(BEFORE_EMPTY_BASE);
+    } else {
+        probe.extend(next_source.chars().take(2));
+    }
     let mut probe_breaks = Vec::new();
     line_break_opportunities_configured(&probe, probe.is_ascii(), cfg, &mut probe_breaks);
     probe_breaks.iter().any(|b| b.byte_offset as usize == boundary && !b.mandatory && !b.soft_hyphen)
@@ -3622,7 +3658,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
 /// The size of an atomic inline in its container, whose own size may still be unknown.
 fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace, parent_mode: WritingMode, measuring: bool) -> Atomic {
     let boxes = ctx.boxes;
-    let Some(node) = boxes.get(id) else { return Atomic { saved: 0.0, fragment: None, size: PhysicalSize::default(), padding: PhysicalEdges::default(), border: PhysicalEdges::default(), margin: PhysicalEdges::default(), inline: 0.0, block: 0.0, margin_start: 0.0, margin_end: 0.0, margin_before: 0.0, margin_after: 0.0, baseline: 0.0, level: 0, bidi_offset: 0, break_after: true, valign: VerticalAlign::Baseline, line_height: 0.0, offset_x: 0.0, offset_y: 0.0, span_owner: None, parent: ParentMetrics::default(), base: BaselineShift::default(), ruby: None, over_end: 0.0 } };
+    let Some(node) = boxes.get(id) else { return Atomic { saved: 0.0, fragment: None, size: PhysicalSize::default(), padding: PhysicalEdges::default(), border: PhysicalEdges::default(), margin: PhysicalEdges::default(), inline: 0.0, block: 0.0, margin_start: 0.0, margin_end: 0.0, margin_before: 0.0, margin_after: 0.0, baseline: 0.0, level: 0, bidi_offset: 0, break_after: true, valign: VerticalAlign::Baseline, line_height: 0.0, offset_x: 0.0, offset_y: 0.0, span_owner: None, parent: ParentMetrics::default(), base: BaselineShift::default(), ruby: None, over_end: 0.0, grows: false } };
     let (style, kind) = (boxes.style_by_id(node.style_id), node.kind);
     let meta = crate::fc::replaced_oof::control_metadata(ctx, node);
     let parent_style = node.parent.and_then(|parent| boxes.get(parent)).map(|parent| boxes.style_by_id(parent.style_id)).unwrap_or(style);
@@ -3712,7 +3748,7 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
     let (ox, oy) = if parent_mode.is_vertical() { (ry, rx) } else { (rx, ry) };
     let baseline = logical.block + margin_logical.block_end;
     let saved = least_inline.map_or(0.0, |least| (logical.inline - least).max(0.0));
-    Atomic { saved, fragment: None, size, padding, border, margin, inline: logical.inline, block: logical.block, margin_start: margin_logical.inline_start, margin_end: margin_logical.inline_end, margin_before: margin_logical.block_start, margin_after: margin_logical.block_end, baseline, level: 0, bidi_offset: 0, break_after, valign: style.vertical_align, line_height, offset_x: ox, offset_y: oy, span_owner: None, parent, base: BaselineShift::default(), ruby: None, over_end: 0.0 }
+    Atomic { saved, fragment: None, size, padding, border, margin, inline: logical.inline, block: logical.block, margin_start: margin_logical.inline_start, margin_end: margin_logical.inline_end, margin_before: margin_logical.block_start, margin_after: margin_logical.block_end, baseline, level: 0, bidi_offset: 0, break_after, valign: style.vertical_align, line_height, offset_x: ox, offset_y: oy, span_owner: None, parent, base: BaselineShift::default(), ruby: None, over_end: 0.0, grows: false }
 }
 /// Widths of the glyph clusters of a word: the pieces it can break into.
 #[derive(Clone, Copy, Default)]
@@ -3856,19 +3892,43 @@ fn needs_width(items: &[Item], pool: &[Part], from: usize) -> bool {
     false
 }
 
-/// Skip the end edges at a break: they stay on the line of the content they close.
+/// Skip the edges at a break up to the last end edge: they stay on the line of the content before
+/// them, and so do the empty boxes among them.
 fn after_end_edges(items: &[Item], pool: &[Part], from: usize) -> (usize, f32) {
-    let (mut index, mut width) = (from, 0.0);
-    for (at, item) in items.iter().enumerate().skip(from) {
-        match item {
-            Item::Edge(edge) if !edge.start => { width += edge.width; index = at + 1; }
-            // A float right after a break opportunity stays with the line before it.
-            Item::Float(_) => index = at + 1,
-            item if item.is_bidi_marker(pool) => {}
-            _ => break,
+    let gap = EdgeGap::after(items, pool, from);
+    (gap.last, gap.width)
+}
+/// The edges between the content before an item and the content after it.
+#[derive(Clone, Copy, Default)]
+struct EdgeGap {
+    /// The item behind the last end edge, where a line that breaks in this gap starts.
+    last: usize,
+    /// The item that ends the gap.
+    end: usize,
+    /// Width of the edges before `last`.
+    width: f32,
+}
+impl EdgeGap {
+    fn after(items: &[Item], pool: &[Part], from: usize) -> Self {
+        let (mut last, mut width, mut opened, mut has_opened) = (from, 0.0f32, 0.0f32, false);
+        for (at, item) in items.iter().enumerate().skip(from) {
+            match item {
+                Item::Edge(edge) if edge.start => {
+                    opened += edge.width;
+                    has_opened = true;
+                }
+                Item::Edge(edge) => {
+                    width += opened + edge.width;
+                    (last, opened, has_opened) = (at + 1, 0.0, false);
+                }
+                // A float right after a break opportunity stays with the line before it.
+                Item::Float(_) if !has_opened => last = at + 1,
+                item if item.is_bidi_marker(pool) => {}
+                _ => return Self { last, end: at, width },
+            }
         }
+        Self { last, end: items.len(), width }
     }
-    (index, width)
 }
 
 /// Widths of the clone edges open at each position between items: `start[p]` opens a line that
@@ -3944,11 +4004,13 @@ impl TailSpaces {
 }
 
 fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [LineFloat], exclusions: &mut ExclusionSpace, plans: &mut Vec<Plan>) -> f32 {
-    let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby, line_ends } = input;
+    let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby, holds_annotations, line_ends } = input;
     plans.clear();
     let (clone_start, clone_end) = clone_edge_widths(items);
     let is_break_spaces = style.white_space == WhiteSpaceMode::BreakSpaces;
-    let mut previous_gap = 0.0f32;
+    // The gap under the last line and the end of that line without the annotations under it.
+    let (mut previous_gap, mut previous_end) = (0.0f32, 0.0f32);
+    let mut held_below = 0.0f32;
     let within = (exclusion_inline_origin, exclusion_inline_origin + inline);
     let first_line_strut = first_line_style.map(|line| strut_line_height(line, fonts));
     let frame = FloatFrame { inline_origin: exclusion_inline_origin, block_origin, inline, direction: style.direction };
@@ -3973,12 +4035,15 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
         let (mut last_space_starts, mut last_space_nonhang) = (false, 0.0f32);
         let (mut first_content, mut reached) = (index, index);
         let (mut shown, mut wrapped, mut forced) = (false, false, false);
-        let (mut prev_break_after, mut after_box) = (false, false);
+        let (mut prev_break_after, mut after_box, mut after_ruby) = (false, false, false);
         let mut last_break: Option<(usize, f32, f32, f32, bool)> = None;
         // The last break that cuts no word, and whether the item before this one ends in a cut.
         let (mut last_whole_break, mut prev_is_cut) = (None, false);
         // The first start edge after a break moves to the next line with the content it opens.
         let mut open_edge: Option<(usize, f32, f32)> = None;
+        let mut gap = EdgeGap::default();
+        // The last break before the content at hand, and whether a box has opened after it.
+        let (mut content_break, mut has_opened) = (None, false);
         let strut_style = if count == 0 { first_line_style.unwrap_or(style) } else { style };
         let line_strut = if quirks && style.display != DisplayMode::ListItem {
             0.0
@@ -4029,9 +4094,12 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
                     break;
                 }
             }
-            // A space before an end edge hangs, so that edge never starts a line. It is only
-            // measured when nothing comes after it.
-            let hangs = tail > 0.0 && matches!(item, Item::Edge(edge) if !edge.start);
+            if matches!(item, Item::Edge(_)) && index >= gap.end {
+                gap = EdgeGap::after(items, parts_pool, index);
+            }
+            // A space before an end edge or an empty box hangs, so that edge never starts a line.
+            // It is only measured when nothing comes after it.
+            let hangs = tail > 0.0 && matches!(item, Item::Edge(_)) && index < gap.last;
             let trailing_break = if hangs || item.keeps_trailing(width) || item.is_break_chance() { tail } else { item.tail_after(width, tail) };
             if is_out_of_flow(item) && !out_of_flow.contains(&index) {
                 out_of_flow = index..items[index..].iter().position(|item| !is_out_of_flow(item)).map_or(items.len(), |run| index + run);
@@ -4040,24 +4108,32 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
             // overflows. So does an out-of-flow box with only a forced break or the end behind it.
             let ends_line = item.is_forced_break() || (after_box && (width > 0.0 || item.mandatory()) && width <= trailing_break)
                 || (is_out_of_flow(item) && items.get(out_of_flow.end).is_none_or(Item::is_forced_break));
+            // The end edges of a ruby, and of the boxes that end with it, stay beside its content.
+            let closes_ruby = matches!(item, Item::Edge(edge) if !edge.start && (edge.is_ruby || after_ruby));
+            after_ruby = match item {
+                Item::Atomic(atom) => atom.ruby.is_some(),
+                item if item.is_bidi_marker(parts_pool) => after_ruby,
+                _ => closes_ruby,
+            };
             let over = !ends_line
+                && !closes_ruby
                 && !item.is_break_chance()
                 && !(width == 0.0 && item.mandatory())
-                && !(hangs && after_end_edges(items, parts_pool, index).0 < items.len())
+                && !(hangs && gap.last < items.len())
                 && !(is_break_spaces && matches!(item, Item::Edge(_)))
                 && used + width - trailing_break.max(item.kept_space()) + clone_end.get(index + 1).copied().unwrap_or(0.0) > band_width - first_indent + FIT_SLACK;
             if shown && index > start && over {
                 let before_word = wrap_at_previous_break(last_whole_break, start, index).filter(|found| prev_is_cut && found.4);
-                if prev_break_after && before_word.is_none() {
-                    let end = || {
-                        let (after, close_width) = after_end_edges(items, parts_pool, index);
-                        (after, used + close_width, plan_height)
-                    };
-                    (index, used, plan_height) = open_edge.unwrap_or_else(end);
+                // An end edge that does not fit takes the content before it along.
+                let closes_content = matches!(item, Item::Edge(edge) if !edge.start) && !has_opened;
+                if prev_break_after && before_word.is_none() && !closes_content {
+                    let (at, at_used, at_height) = open_edge.unwrap_or((index, used, plan_height));
+                    let (after, close_width) = after_end_edges(items, parts_pool, at);
+                    (index, used, plan_height) = (after, at_used + close_width, at_height);
                     wrapped = true;
                     break;
                 }
-                if let Some((brk_index, brk_used, brk_tail, brk_height, brk_shown)) = before_word.or_else(|| wrap_at_previous_break(last_break, start, index)) {
+                if let Some((brk_index, brk_used, brk_tail, brk_height, brk_shown)) = before_word.or_else(|| wrap_at_previous_break(if closes_content { content_break } else { last_break }, start, index)) {
                     let (brk_index, close_width) = after_end_edges(items, parts_pool, brk_index);
                     index = brk_index;
                     used = brk_used + close_width;
@@ -4068,6 +4144,7 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
                     break;
                 }
             }
+            has_opened |= matches!(item, Item::Edge(edge) if edge.start);
             match item {
                 Item::Edge(edge) if edge.start && prev_break_after => { open_edge.get_or_insert((index, used, plan_height)); }
                 Item::Edge(_) => {}
@@ -4094,6 +4171,9 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
                 // After the last space only end edges may follow, and none of them starts a line.
                 let last = after_end_edges(items, parts_pool, index + 1).0;
                 let closes = tail > 0.0 && last > index + 1 && last == items.len();
+                if !is_empty && !(item.trailing() > 0.0 && item.trailing() >= width) {
+                    (content_break, has_opened) = (last_break, false);
+                }
                 // An out-of-flow box leaves the break before it where it is.
                 if !matches!(item, Item::Oof(..) | Item::OofBlock(..)) {
                     prev_break_after = item.break_after(wrap) && !closes;
@@ -4130,17 +4210,32 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
         plan.ascent = ascent;
         plan.descent = descent;
         plan.own_extents = (ascent, descent);
+        let mut line_end = block + plan.height.max(FIT_SLACK);
         if track_ruby {
-            let space_before = if count == 0 { annotation_space } else { previous_gap };
-            let (over, under, gap) = ruby_line_extents(fonts, &items[plan.start..plan.end], parts_pool, style, ascent, descent, space_before);
+            alignment.place(ascent, descent);
+            let space_before = if count == 0 {
+                annotation_space
+            } else if previous_gap < 0.0 {
+                (previous_gap + block - previous_end).min(0.0)
+            } else {
+                previous_gap
+            };
+            let (over, under, gap) = ruby_line_extents(fonts, &items[plan.start..plan.end], parts_pool, alignment, style, (ascent, descent), space_before);
             plan.ascent = over;
             plan.descent = under;
             plan.height = (over + under).max(plan_height);
             plan.bottom_gap = gap;
-            previous_gap = gap;
+            // The next line starts here and makes room for the annotations with its own ascent.
+            let below = if holds_annotations { 0.0 } else { (-gap).max(0.0) };
+            line_end = block + (over + under - below).max(plan_height).max(FIT_SLACK);
+            if visible {
+                previous_gap = if holds_annotations { gap.max(0.0) } else { gap };
+                previous_end = line_end;
+                held_below = if holds_annotations { (-gap).max(0.0) } else { 0.0 };
+            }
         }
         plans.push(plan);
-        if visible { count += 1; block += plan.height.max(FIT_SLACK); }
+        if visible { count += 1; block = line_end; }
         if forced && index > 0 {
             if let Some((from, to)) = waiting.take() {
                 place_floats(&items[from..to], floats, frame, exclusions, block);
@@ -4151,41 +4246,55 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
     if let Some((from, to)) = waiting {
         place_floats(&items[from..to], floats, frame, exclusions, block);
     }
-    block
+    if block > previous_end { block } else { block - held_below }
 }
-/// Grow a line so its ruby annotations fit, and report the empty space below it. `ascent` and
-/// `descent` are those of the line without the annotations.
-fn ruby_line_extents(fonts: &wave_text::fonts::FontRegistry, items: &[Item], parts_pool: &[Part], style: &BoxStyle, ascent: f32, descent: f32, space_before: f32) -> (f32, f32, f32) {
-    let mut lowest = 0.0f32;
+/// Where the content of a block ends. The annotations after the last line may reach into the
+/// padding there.
+fn lines_end(plans: &[Plan], padding: f32) -> f32 {
+    let mut shown = plans.iter().rev().filter(|plan| plan.visible && !plan.hidden);
+    let Some(last) = shown.next() else { return 0.0 };
+    let in_padding = (-last.bottom_gap).clamp(0.0, padding.max(0.0));
+    shown.map(|plan| plan.block + plan.height).fold(last.block + last.height - in_padding, f32::max)
+}
+/// Grow a line so its ruby annotations fit, and report the empty space at its end, or how far its
+/// annotations reach past that end as a negative number. `ascent` and `descent` are those of the
+/// line without annotations. A negative `space_before` belongs to annotations of the line before.
+fn ruby_line_extents(fonts: &wave_text::fonts::FontRegistry, items: &[Item], parts_pool: &[Part], alignment: &Alignment, style: &BoxStyle, (ascent, descent): (f32, f32), space_before: f32) -> (f32, f32, f32) {
     let levels = ruby_levels(items, (ascent, descent));
+    let filled = if levels.has_ruby() { levels.filled() } else { (0.0, 0.0) };
+    let (mut highest, mut lowest) = (filled.0.max(0.0), filled.1.max(0.0));
     for item in items {
         match item {
             Item::Atomic(atom) => {
-                if atom.ruby.is_none() { lowest = lowest.max(atom.over_under(style.writing_mode).1); }
+                if atom.ruby.is_none() {
+                    let shift = alignment.resolve(atom.shift(style.writing_mode));
+                    let (over, under) = atom.filled(style.writing_mode);
+                    (highest, lowest) = (highest.max(over - shift), lowest.max(under + shift));
+                }
             }
             Item::Text(text) => {
                 for part in text.parts(parts_pool) {
                     if part.bidi_only || part.is_blank() { continue; }
                     if let Some(id) = FontId::from_index(part.run.font_id) {
-                        let (_, run_descent) = crate::fc::ruby::em_box(fonts, id, part.run.font_size_px, style.uses_central_baseline());
-                        lowest = lowest.max(run_descent);
+                        let (over, under) = crate::fc::ruby::em_box(fonts, id, part.run.font_size_px, style.uses_central_baseline());
+                        (highest, lowest) = (highest.max(over), lowest.max(under));
                     }
                 }
             }
             _ => {}
         }
     }
-    if !levels.has_ruby() {
-        return (ascent, descent, (descent - lowest).max(0.0));
-    }
-    let (over, under) = levels.reach();
-    lowest = lowest.max(levels.lowest());
-    // Only a horizontal line may put an annotation into the space above it.
-    let space_before = if style.writing_mode.is_vertical() { 0.0 } else { space_before };
-    let grow_top = (over - ascent - space_before).max(0.0);
-    let grow_bottom = (under - descent).max(0.0);
-    let gap = if grow_bottom > 0.0 { 0.0 } else { (descent - lowest).max(0.0) };
-    (ascent + grow_top, descent + grow_bottom, gap)
+    let starts_over = style.writing_mode.block_start_is_over();
+    let from_start = |(over, under): (f32, f32)| if starts_over { (over, under) } else { (under, over) };
+    let reach = if levels.has_ruby() { levels.reach() } else { (f32::NEG_INFINITY, f32::NEG_INFINITY) };
+    let (own, reach, filled) = (from_start((ascent, descent)), from_start(reach), from_start((highest, lowest)));
+    let pushed = -space_before - (own.0 - filled.0).max(0.0);
+    let grow_start = if space_before < 0.0 { pushed.max(reach.0 - own.0 - space_before) } else { reach.0 - own.0 - space_before };
+    let grow_start = grow_start.max(0.0);
+    let grow_end = (reach.1 - own.1).max(0.0);
+    let gap = if grow_end > 0.0 { -grow_end } else { (own.1 - filled.1).max(0.0) };
+    let (over, under) = from_start((own.0 + grow_start, own.1 + grow_end));
+    (over, under, gap)
 }
 fn align_annotations(ctx: &mut LayoutCtx<'_>, items: &[Item], mode: WritingMode, line: (f32, f32)) {
     let levels = ruby_levels(items, line);
@@ -4437,7 +4546,12 @@ fn emit_line_items(
     let line_block_baseline = block_baseline(style.writing_mode, line_ascent, line_descent);
     s.line_items.clear();
     let trims = style.white_space.collapses_spaces();
-    build_visuals(&s.items, &s.parts_pool, plan, (line_align(style, plan), style.text_align_last == Some(TextAlign::Justify)), trims, &mut s.extras, &mut s.visuals);
+    s.gaps.clear();
+    if justify::is_justified(style, plan) { justify::find_gaps(s, plan); }
+    // The ruby columns took their part of the space when they were laid out.
+    let gap_count = s.gaps.iter().filter(|gap| gap.is_in_text()).count();
+    let share = if gap_count > 0 { justify::free_space(style, plan) / gap_count as f32 } else { 0.0 };
+    build_visuals(&s.items, &s.parts_pool, plan, (&s.gaps, share), trims, &mut s.visuals);
     let available = (plan.band.1 - plan.band.0 - plan.indent).max(0.0);
     let ellipsis_needed = (plan.truncated
         || (style.text_overflow_ellipsis() && plan.used - plan.trailing > available + FIT_SLACK))
@@ -4966,7 +5080,7 @@ fn emit_text_visual(
     let src = shown.map_or(src, |part| src.get(part.first..part.first + part.count).unwrap_or(src));
     let needs_mut = part.tab.is_some()
         || (entry.trim_trailing && part.trailing_len > 0)
-        || (entry.extra > 0.0 && part.trailing_len > 0)
+        || entry.extra > 0.0
         || shift != 0.0
         || part.offset_y != 0.0;
     let (glyph_start, glyph_len) = if !needs_mut {
@@ -4976,7 +5090,10 @@ fn emit_text_visual(
         s.glyph_tmp.extend_from_slice(src);
         if part.tab.is_some() { set_tab_advance(&mut s.glyph_tmp, entry.width, part.run.is_vertical); }
         if entry.trim_trailing && part.trailing_len > 0 { trim_glyphs(&mut s.glyph_tmp, part.trailing_start, part.trailing_len, part.run.is_vertical); }
-        if entry.extra > 0.0 && part.trailing_len > 0 { justify_glyphs(&mut s.glyph_tmp, part.trailing_start, part.trailing_len, entry.extra, part.run.is_vertical); }
+        if entry.extra > 0.0 {
+            let gaps = justify::range_of(&s.gaps, (item, Some(part_idx)));
+            justify::widen(&mut s.glyph_tmp, &s.gaps[gaps], &part.run, entry.extra);
+        }
         if part.offset_y != 0.0 {
             if part.run.is_vertical {
                 // Glyphs are turned a quarter clockwise, so their y axis points to the left.
@@ -5097,6 +5214,14 @@ impl Atomic {
         } else {
             (self.block + self.margin_after - self.baseline, self.margin_before + self.baseline)
         }
+    }
+    /// The part of the line that no annotation may use. It is as tall as the padding box, but it
+    /// starts where the margin box does, so an annotation of the next line may use the rest.
+    fn filled(&self, mode: WritingMode) -> (f32, f32) {
+        let border = if mode.is_vertical() { self.border.left + self.border.right } else { self.border.top + self.border.bottom };
+        let free = border + self.margin_before + self.margin_after;
+        let (over, under) = self.over_under(mode);
+        if mode.block_start_is_over() { (over, under - free) } else { (over - free, under) }
     }
     // The line cursor moves from the physical left or top in every direction and writing mode, so
     // the margin it meets first depends on neither the box's bidi level nor its own direction.
@@ -5285,13 +5410,6 @@ fn trim_glyphs(glyphs: &mut [ShapedGlyph], start: u16, len: u16, vertical: bool)
     let e = s.saturating_add(len as usize).min(glyphs.len());
     for glyph in &mut glyphs[s..e] { if vertical { glyph.y_advance = 0.0; } else { glyph.x_advance = 0.0; } }
 }
-fn justify_glyphs(glyphs: &mut [ShapedGlyph], start: u16, len: u16, extra: f32, vertical: bool) {
-    if len == 0 { return; }
-    let each = extra / len as f32;
-    let s = (start as usize).min(glyphs.len());
-    let e = s.saturating_add(len as usize).min(glyphs.len());
-    for glyph in &mut glyphs[s..e] { if vertical { glyph.y_advance += each; } else { glyph.x_advance += each; } }
-}
 fn trailing_only_items(items: &[Item], pool: &[Part], mut index: usize, end: usize) -> bool {
     while index < end {
         match items.get(index) {
@@ -5305,26 +5423,9 @@ fn trailing_only_items(items: &[Item], pool: &[Part], mut index: usize, end: usi
     true
 }
 /// `trims`: spaces at the end of the line lose their width. Preserved ones keep it and hang.
-/// Whether the item ends in spaces that grow when the line is justified.
-fn is_justified_gap(items: &[Item], pool: &[Part], plan: Plan, i: usize) -> bool {
-    let gap = matches!(items.get(i), Some(Item::Text(text)) if text.trailing_width > 0.0 && text.break_after && text.parts(pool).iter().any(|part| part.trailing_len > 0));
-    gap && (i + 1 < plan.end || plan.trailing <= 0.0)
-}
-fn build_visuals(items: &[Item], pool: &[Part], plan: Plan, (align, justifies_last): (TextAlign, bool), trims: bool, extras: &mut Vec<f32>, out: &mut Vec<VisualItem>) {
+/// Each of the gaps in the text takes `share` when the line is justified.
+fn build_visuals(items: &[Item], pool: &[Part], plan: Plan, (gaps, share): (&[justify::Gap], f32), trims: bool, out: &mut Vec<VisualItem>) {
     out.clear();
-    let span = plan.end.saturating_sub(plan.start);
-    let do_justify = align == TextAlign::Justify && (plan.wrapped || justifies_last);
-    if do_justify {
-        extras.clear();
-        extras.resize(span, 0.0);
-        let gaps = (plan.start..plan.end).filter(|&i| is_justified_gap(items, pool, plan, i)).count();
-        if gaps > 0 {
-            let share = (plan.band.1 - plan.band.0 - plan.indent - (plan.used - plan.trailing).max(0.0)).max(0.0) / gaps as f32;
-            for i in plan.start..plan.end {
-                if is_justified_gap(items, pool, plan, i) { extras[i - plan.start] = share; }
-            }
-        }
-    }
     let mut logical = plan.indent;
     for i in plan.start..plan.end {
         match items.get(i) {
@@ -5334,10 +5435,11 @@ fn build_visuals(items: &[Item], pool: &[Part], plan: Plan, (align, justifies_la
                 if part.soft_hyphen && !(i + 1 == plan.end && (plan.end < items.len() || plan.wrapped)) { continue; }
                 let trim_trailing = trims && trailing_only_items(items, pool, i + 1, plan.end) && plan.trailing > 0.0 && part.trailing_width > 0.0;
                 let trimmed = if trim_trailing { part.trailing_width } else { 0.0 };
-                let extra = if !do_justify || part.trailing_len == 0 || trim_trailing { 0.0 } else { extras[i - plan.start] };
+                let extra = if share > 0.0 { justify::range_of(gaps, (i, Some(part_index))).len() as f32 * share } else { 0.0 };
                 let width = (part.width(logical) - trimmed).max(0.0) + extra;
                 out.push(VisualItem { level: part.level, width, extra, trim_trailing, item: Visual::Text(i, part_index) });
-                logical += width;
+                // A tab ends where it would without the space that justifies the line.
+                logical += width - extra;
                 }
             }
             Some(Item::Edge(edge)) => { out.push(VisualItem { level: edge.level, width: edge.width, extra: 0.0, trim_trailing: false, item: Visual::Edge(i) }); logical += edge.width; }
@@ -5692,16 +5794,19 @@ fn line_align(style: &BoxStyle, plan: Plan) -> TextAlign {
     if matches!(style.display, DisplayMode::RubyBaseContainer | DisplayMode::RubyText) { return TextAlign::Start; }
     style.text_align_last.filter(|_| !plan.wrapped).unwrap_or(style.text_align)
 }
-fn align(style: &BoxStyle, plan: Plan) -> f32 {
-    // Kept spaces hang where a line wraps, and on a whole line when the trailing spaces of the
-    // first box overflow it and another box carries them on.
+/// Kept spaces hang where a line wraps, and on a whole line when the trailing spaces of the
+/// first box overflow it and another box carries them on.
+fn hanging_space(style: &BoxStyle, plan: Plan) -> f32 {
     let width = plan.band.1 - plan.band.0 - plan.indent;
     let hangs = plan.wrapped
         || (plan.tail_split
             && plan.used - plan.trailing <= width + FIT_SLACK
             && plan.tail_first_end > width + FIT_SLACK);
-    let trailing = if style.white_space == WhiteSpaceMode::PreWrap && !hangs { 0.0 } else { plan.trailing };
-    let used = ceil_to_layout_unit(plan.used - trailing).max(0.0);
+    if style.white_space == WhiteSpaceMode::PreWrap && !hangs { 0.0 } else { plan.trailing }
+}
+fn align(style: &BoxStyle, plan: Plan) -> f32 {
+    let width = plan.band.1 - plan.band.0 - plan.indent;
+    let used = ceil_to_layout_unit(plan.used - hanging_space(style, plan)).max(0.0);
     let free = (width - used).max(0.0);
     let rtl = plan.base_rtl;
     let vertical = style.writing_mode.is_vertical();

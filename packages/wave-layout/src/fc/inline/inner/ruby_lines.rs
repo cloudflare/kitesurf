@@ -22,14 +22,17 @@ pub(super) fn finish_ruby_lines(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, 
             let Item::Atomic(atom) = s.items[at] else {
                 continue;
             };
-            let gaps = if share > 0.0 { column_gaps(ctx, s, &atom, space, trimmed == Some(at)) } else { 0 };
-            if trimmed != Some(at) && gaps == 0 {
+            let is_trimmed = trimmed == Some(at);
+            let inner = if share > 0.0 { column_gaps(ctx, s, &atom, space, is_trimmed) } else { None };
+            let ends = inner.map_or((false, false), |_| justify::column_ends(&s.gaps, at));
+            let gaps = inner.unwrap_or(0) + usize::from(ends.0) + usize::from(ends.1);
+            if !is_trimmed && gaps == 0 {
                 continue;
             }
             advance = see_tabs(s, seen..at, advance);
             seen = at;
             let extra = share * gaps as f32;
-            let Some(column) = lay_out_again(ctx, s, at, advance, space, (trimmed == Some(at), extra)) else {
+            let Some(column) = lay_out_again(ctx, s, at, advance, space, (is_trimmed, extra, ends)) else {
                 continue;
             };
             s.plans[index].used += column.inline - atom.inline;
@@ -56,42 +59,39 @@ fn trimmed_column(s: &InlineScratch, plan: Plan) -> Option<usize> {
 }
 
 /// The space that each gap of a justified line takes, when some of its gaps are in ruby bases.
-fn justified_share(ctx: &mut LayoutCtx<'_>, s: &InlineScratch, style: &BoxStyle, space: &ConstraintSpace, plan: Plan, trimmed: Option<usize>) -> f32 {
-    let is_justified = plan.wrapped || style.text_align_last == Some(TextAlign::Justify);
-    if !is_justified || line_align(style, plan) != TextAlign::Justify {
+fn justified_share(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, style: &BoxStyle, space: &ConstraintSpace, plan: Plan, trimmed: Option<usize>) -> f32 {
+    if !justify::is_justified(style, plan) {
         return 0.0;
     }
-    let (mut in_bases, mut around) = (0usize, 0usize);
+    let mut inner = 0usize;
     for at in plan.start..plan.end {
-        if let Item::Atomic(atom) = &s.items[at] {
-            in_bases += column_gaps(ctx, s, atom, space, trimmed == Some(at));
-        } else if is_justified_gap(&s.items, &s.parts_pool, plan, at) {
-            around += 1;
-        }
+        let Item::Atomic(mut atom) = s.items[at] else {
+            continue;
+        };
+        let gaps = column_gaps(ctx, s, &atom, space, trimmed == Some(at));
+        atom.grows = gaps.is_some();
+        s.items[at] = Item::Atomic(atom);
+        inner += gaps.unwrap_or(0);
     }
-    if in_bases == 0 {
+    justify::find_gaps(s, plan);
+    if inner == 0 && s.gaps.iter().all(justify::Gap::is_in_text) {
         return 0.0;
     }
-    let used = (plan.used - plan.trailing).max(0.0);
-    let free = (plan.band.1 - plan.band.0 - plan.indent - used).max(0.0);
-    free / (in_bases + around) as f32
+    justify::free_space(style, plan) / (inner + s.gaps.len()) as f32
 }
 
-fn column_gaps(ctx: &mut LayoutCtx<'_>, s: &InlineScratch, atom: &Atomic, space: &ConstraintSpace, is_trimmed: bool) -> usize {
-    let Some(column) = atom.fragment.filter(|_| atom.ruby.is_some()).and_then(|id| ctx.fragments.get(id)) else {
-        return 0;
-    };
-    let id = column.box_id;
-    let Some(mark) = ruby_mark(s, atom.bidi_offset) else {
-        return 0;
-    };
+/// The number of gaps inside the base of a ruby column, or none where the base cannot grow.
+fn column_gaps(ctx: &mut LayoutCtx<'_>, s: &InlineScratch, atom: &Atomic, space: &ConstraintSpace, is_trimmed: bool) -> Option<usize> {
+    atom.ruby?;
+    let id = ctx.fragments.get(atom.fragment?)?.box_id;
+    let mark = ruby_mark(s, atom.bidi_offset)?;
     let mut space = Box::new(space.clone());
     space.ruby_keeps_space = mark.keeps_space;
     space.ruby_ends_line = mark.ends_line || is_trimmed;
     crate::fc::ruby::justified_gaps(ctx, id, &space)
 }
 
-fn lay_out_again(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, at: usize, start: f32, space: &ConstraintSpace, (is_trimmed, extra): (bool, f32)) -> Option<Atomic> {
+fn lay_out_again(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, at: usize, start: f32, space: &ConstraintSpace, (is_trimmed, extra, ends): (bool, f32, (bool, bool))) -> Option<Atomic> {
     let Item::Atomic(mut atom) = s.items[at] else {
         return None;
     };
@@ -102,6 +102,7 @@ fn lay_out_again(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, at: usize, star
     column.direction = ctx.boxes.style(id)?.direction;
     column.ruby_ends_line |= is_trimmed;
     column.ruby_extra = extra;
+    column.ruby_grows = ends;
     let width = ctx.measure_intrinsic(id, &column).max_content + extra;
     column.available = LogicalSize { inline: width, block: 0.0 };
     column.pct_inline = Some(width);

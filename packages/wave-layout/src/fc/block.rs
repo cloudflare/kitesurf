@@ -1516,7 +1516,7 @@ mod inner {
                 }
             }
             if self.ctx.boxes.has_ruby() {
-                space.annotation_space = self.annotation_space_for(provisional_border_top, &edges, child_bfc);
+                space.annotation_space = self.annotation_space_for(style, provisional_border_top, &edges, child_bfc);
             }
             let mirrored = style.direction != self.dir && style.writing_mode == self.mode && !avoid_floats;
             if mirrored {
@@ -1585,7 +1585,8 @@ mod inner {
         /// border box to the previous sibling's, plus that sibling's last line gap. A border on
         /// the child, or a formatting context of its own, leaves only the padding. A first child
         /// adds the space above this block, unless a border or padding here lies between.
-        fn annotation_space_for(&self, border_top: f32, edges: &ResolvedEdges, child_bfc: bool) -> f32 {
+        fn annotation_space_for(&self, style: &BoxStyle, border_top: f32, edges: &ResolvedEdges, child_bfc: bool) -> f32 {
+            if style.writing_mode != self.mode { return 0.0; }
             let padding = edges.logical.padding.block_start;
             if child_bfc || edges.logical.border.block_start > 0.0 { return padding; }
             let before = match self.prev_border_bottom {
@@ -1786,7 +1787,7 @@ mod inner {
             }
             placed_border_top += self.marker_push(fragment, child_block, self_collapsing);
             if self.ctx.boxes.has_ruby() && self.exclusions.len() == *floats_before && self.ctx.has_only_inline_children(child) {
-                let wanted = self.annotation_space_for(placed_border_top, edges, child_bfc);
+                let wanted = self.annotation_space_for(style, placed_border_top, edges, child_bfc);
                 if (wanted - space.annotation_space).abs() > 1e-3 {
                     self.ctx.take_back(mark);
                     (fragment, intrinsic) = self.layout_with_annotation_space(child, space, wanted);
