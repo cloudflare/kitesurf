@@ -10203,7 +10203,7 @@
     "reason": null
   },
   "/dom/interface-objects.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/lists/DOMTokenList-Iterable.html": {
@@ -21365,7 +21365,7 @@
     "reason": null
   },
   "/webidl/ecmascript-binding/class-string-named-properties-object.window.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/ecmascript-binding/constructors.html": {
@@ -21425,7 +21425,7 @@
     "reason": null
   },
   "/webidl/ecmascript-binding/interface-object.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/ecmascript-binding/interface-prototype-constructor-set-receiver.html": {
@@ -21433,7 +21433,7 @@
     "reason": null
   },
   "/webidl/ecmascript-binding/interface-prototype-object.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/ecmascript-binding/invalid-this-value-cross-realm.html": {
@@ -21449,11 +21449,11 @@
     "reason": null
   },
   "/webidl/ecmascript-binding/legacy-callback-interface-object.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/ecmascript-binding/legacy-factor-function-subclass.window.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/ecmascript-binding/legacy-factory-function-builtin-properties.window.html": {
@@ -21508,7 +21508,7 @@
     "reason": null
   },
   "/webidl/idlharness.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webmcp/declarative/duplicate-tool-name.https.html": {
@@ -41669,7 +41669,7 @@
     "reason": null
   },
   "/url/urlsearchparams-constructor.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/url/urlsearchparams-delete.any.worker.html": {
@@ -42193,23 +42193,23 @@
     "reason": null
   },
   "/webidl/ecmascript-binding/es-exceptions/DOMException-constants.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/ecmascript-binding/es-exceptions/DOMException-constructor-and-prototype.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/ecmascript-binding/es-exceptions/DOMException-constructor-behavior.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/ecmascript-binding/es-exceptions/DOMException-custom-bindings.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/ecmascript-binding/es-exceptions/DOMException-is-error.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/ecmascript-binding/global-object-implicit-this-value.any.worker.html": {
@@ -42217,7 +42217,7 @@
     "reason": null
   },
   "/webidl/ecmascript-binding/no-regexp-special-casing.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/idlharness.any.worker.html": {
