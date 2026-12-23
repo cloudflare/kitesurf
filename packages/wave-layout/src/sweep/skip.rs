@@ -22,8 +22,8 @@ pub enum Since<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Inputs {
-    start: Mark,
+pub(in crate::sweep) struct Inputs {
+    pub(in crate::sweep) start: Mark,
     address: usize,
     depth: usize,
     basis: u32,
@@ -34,17 +34,17 @@ struct Inputs {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Saved {
-    inputs: Inputs,
-    end: Mark,
+pub(in crate::sweep) struct Saved {
+    pub(in crate::sweep) inputs: Inputs,
+    pub(in crate::sweep) end: Mark,
     islands: usize,
     viewport: Option<u32>,
 }
 
 #[derive(Debug, Default)]
 pub(in crate::sweep) struct Ranges {
-    saved: RecordList<Saved>,
-    hits: RecordList<u32>,
+    pub(in crate::sweep) saved: RecordList<Saved>,
+    pub(in crate::sweep) hits: RecordList<u32>,
     open: Vec<(Inputs, usize, u32)>,
 }
 
