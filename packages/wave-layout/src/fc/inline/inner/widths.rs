@@ -2,15 +2,54 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Min-content and max-content widths of one paragraph from the items of the quick path.
+//! Min-content and max-content widths of one paragraph, from the quick items or the full path.
 
+use wave_dom::Document;
 use wave_text::TextContext;
 
 use super::*;
 use super::quick::{self, Kind, Para, Quick};
+use crate::fragment::{FragmentTree, LayoutCache};
 
-/// Measure the content widths of a paragraph. `None` means the quick path refused it.
+/// Buffers that the full path uses for one paragraph.
+pub(super) struct Full<'a> {
+    pub(super) scratch: &'a mut Option<Box<InlineScratch>>,
+    pub(super) fragments: &'a mut FragmentTree,
+    pub(super) cache: &'a mut LayoutCache,
+    pub(super) indent_basis: Option<f32>,
+}
+
+/// Measure the content widths of a paragraph. `None` means it holds a box of its own.
 pub(super) fn widths(
+    quick: &mut Quick,
+    text: &mut TextContext,
+    boxes: &mut BoxTree,
+    para: Para<'_>,
+    full: Full<'_>,
+) -> Option<IntrinsicSizes> {
+    let quick_para = Para {
+        doc: para.doc,
+        style: para.style,
+        style_addr: para.style_addr,
+        text_style: para.text_style,
+        nodes: para.nodes,
+        inline: para.inline,
+    };
+    if let Some(sizes) = quick_widths(quick, text, boxes, quick_para) {
+        return Some(sizes);
+    }
+    full_widths(
+        text,
+        boxes,
+        para.doc,
+        para.style,
+        para.text_style,
+        para.nodes,
+        full,
+    )
+}
+
+fn quick_widths(
     quick: &mut Quick,
     text: &mut TextContext,
     boxes: &mut BoxTree,
@@ -136,5 +175,73 @@ pub(super) fn widths(
     Some(IntrinsicSizes {
         min_content: ceil_to_layout_unit(min),
         max_content: ceil_to_layout_unit(max),
+    })
+}
+
+fn full_widths(
+    text: &mut TextContext,
+    boxes: &mut BoxTree,
+    doc: &Document,
+    style: &BoxStyle,
+    text_style: StyleId,
+    nodes: &[NodeId],
+    full: Full<'_>,
+) -> Option<IntrinsicSizes> {
+    let Full {
+        scratch,
+        fragments,
+        cache,
+        indent_basis,
+    } = full;
+    let mut s = scratch.take().unwrap_or_else(new_inline_scratch);
+    s.clear_for_pass();
+    s.central_baseline = style.uses_central_baseline();
+    let root = nodes
+        .first()
+        .and_then(|&node| doc.links(node))
+        .and_then(|links| links.parent);
+    let plaintext = matches!(
+        computed_unicode_bidi(Some(doc), root),
+        UnicodeBidi::Plaintext
+    );
+    let mut ctx = LayoutCtx::new(Some(doc), boxes, text, fragments, cache);
+    s.dom_stack.extend(
+        nodes
+            .iter()
+            .rev()
+            .map(|&node| DomVisit::Enter(node, text_style, 0.0, 0.0, BaselineShift::default())),
+    );
+    let mode = WritingMode::HorizontalTb;
+    collect_direct_dom(&mut ctx, doc, 0.0, None, mode, false, &mut s);
+    shape_items(
+        &mut ctx,
+        &mut s,
+        false,
+        None,
+        plaintext,
+        style.direction == Direction::Rtl,
+    );
+    if s.items
+        .iter()
+        .any(|item| !matches!(item, Item::Text(_) | Item::Edge(_)))
+    {
+        *scratch = Some(s);
+        return None;
+    }
+    let indent = style.text_indent.resolve_or_zero(indent_basis);
+    let wrap = style.white_space.allows_wrap();
+    let (sizes, _) = measure_items(
+        &s.items,
+        &s.parts_pool,
+        &s.float_sizes,
+        &s.breakable,
+        indent,
+        wrap,
+        0.0,
+    );
+    *scratch = Some(s);
+    Some(IntrinsicSizes {
+        min_content: ceil_to_layout_unit(sizes.min_content),
+        max_content: ceil_to_layout_unit(sizes.max_content),
     })
 }

@@ -2,8 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Compares the DOM intrinsic widths with the old engine's measurement of every block that is a
-//! flex item, grid item, table cell, inline-block, float or positioned box.
+//! Compares DOM intrinsic widths with the old engine: target blocks, and flex containers.
 
 use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
@@ -39,9 +38,8 @@ fn bits(sizes: IntrinsicSizes) -> [u32; 2] {
     ]
 }
 
-fn is_target(
+fn is_block_target(
     boxes: &BoxTree,
-    box_id: BoxId,
     node: &crate::box_tree::BoxNode,
     style: &crate::style_extract::BoxStyle,
 ) -> bool {
@@ -65,9 +63,10 @@ fn is_target(
         || matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
 }
 
-fn gather(engine: &LayoutEngine, doc: &Document) -> Vec<Target> {
+fn gather(engine: &LayoutEngine, doc: &Document) -> (Vec<Target>, Vec<Target>) {
     let boxes = &engine.boxes;
-    let mut targets = Vec::new();
+    let mut blocks = Vec::new();
+    let mut flex = Vec::new();
     for index in 0..boxes.len() as u32 {
         let Some(box_id) = BoxId::from_index(index) else {
             continue;
@@ -78,7 +77,9 @@ fn gather(engine: &LayoutEngine, doc: &Document) -> Vec<Target> {
         let Some(style) = boxes.style(box_id) else {
             continue;
         };
-        if !is_target(boxes, box_id, node, style) {
+        let block = is_block_target(boxes, node, style);
+        let is_flex = node.kind == BoxKind::Flex;
+        if !block && !is_flex {
             continue;
         }
         let Some(node_id) = node.node_id else {
@@ -93,35 +94,95 @@ fn gather(engine: &LayoutEngine, doc: &Document) -> Vec<Target> {
         );
         space.pct_block = None;
         space.fixed_block = None;
-        targets.push(Target {
+        let target = Target {
             box_id,
             node: node_id,
             space,
-        });
+        };
+        if block {
+            blocks.push(target);
+        } else {
+            flex.push(target);
+        }
     }
+    (blocks, flex)
+}
+fn run_new<'a>(
+    doc: &'a Document,
+    styles: &mut Styles<'a>,
+    finder: &mut LineFinder<'_>,
+    cache: &mut intrinsic::Cache,
+    targets: &[Target],
+) -> Vec<Result<IntrinsicSizes, intrinsic::Reason>> {
     targets
+        .iter()
+        .map(|target| intrinsic::widths(doc, styles, finder, cache, target.node, &target.space))
+        .collect()
+}
+
+fn compare(
+    ctx: &mut LayoutCtx<'_>,
+    targets: &[Target],
+    results: Vec<Result<IntrinsicSizes, intrinsic::Reason>>,
+) -> (usize, usize, usize, String, Vec<String>) {
+    let mut counts = [0u32; REASONS.len()];
+    let (mut handled, mut equal) = (0usize, 0usize);
+    let mut differences = Vec::new();
+    for (target, result) in targets.iter().zip(results) {
+        match result {
+            Err(reason) => {
+                let index = REASONS.iter().position(|(r, _)| *r == reason).unwrap_or(0);
+                counts[index] += 1;
+            }
+            Ok(ours) => {
+                handled += 1;
+                let old = ctx.measure_intrinsic(target.box_id, &target.space);
+                if bits(ours) == bits(old) {
+                    equal += 1;
+                } else if differences.len() < MAX_LISTED {
+                    let style = ctx.boxes.style(target.box_id).expect("style");
+                    let tag = ctx
+                        .doc
+                        .and_then(|d| d.element(target.node))
+                        .map_or(String::new(), |e| e.local_name.to_string());
+                    differences.push(format!(
+                        "box {} node {:?} <{tag}> kind {:?} display {:?} ws {:?} w {:?}: min {:?} max {:?} instead of min {:?} max {:?}",
+                        target.box_id.raw(),
+                        target.node,
+                        ctx.boxes.get(target.box_id).map(|n| n.kind),
+                        style.display,
+                        style.white_space,
+                        style.width,
+                        ours.min_content,
+                        ours.max_content,
+                        old.min_content,
+                        old.max_content,
+                    ));
+                }
+            }
+        }
+    }
+    let refused = REASONS
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| counts[*index] > 0)
+        .map(|(index, (_, name))| format!("\"{name}\":{}", counts[index]))
+        .collect::<Vec<_>>()
+        .join(",");
+    (targets.len(), handled, equal, refused, differences)
 }
 
 impl IntrinsicProbe {
-    /// Run the intrinsic walk over every target block of a page that `engine` has laid out.
+    /// Run the intrinsic walk over every target block and flex container of a laid-out page.
     pub fn new(engine: &mut LayoutEngine, doc: &Document, text: &mut TextContext) -> Self {
-        let targets = gather(engine, doc);
-        let mut results = Vec::with_capacity(targets.len());
-        let quick_stats;
+        let (block_targets, flex_targets) = gather(engine, doc);
+        let (block_results, flex_results, quick_stats);
         {
             let mut styles = Styles::new(doc);
             let mut finder = LineFinder::new(text);
             let mut cache = intrinsic::Cache::default();
-            for target in &targets {
-                results.push(intrinsic::widths(
-                    doc,
-                    &mut styles,
-                    &mut finder,
-                    &mut cache,
-                    target.node,
-                    &target.space,
-                ));
-            }
+            block_results = run_new(doc, &mut styles, &mut finder, &mut cache, &block_targets);
+            flex_results = run_new(doc, &mut styles, &mut finder, &mut cache, &flex_targets);
             quick_stats = finder.stats_json();
         }
         let mut fragments = FragmentTree::new();
@@ -129,45 +190,12 @@ impl IntrinsicProbe {
         let mut ctx = LayoutCtx::new(Some(doc), &engine.boxes, text, &mut fragments, &mut cache);
         ctx.suppress_cache = true;
         ctx.cache_enabled = false;
-        let mut counts = [0u32; REASONS.len()];
-        let (mut handled, mut equal) = (0u32, 0u32);
-        let mut differences: Vec<String> = Vec::new();
-        for (target, result) in targets.iter().zip(results) {
-            match result {
-                Err(reason) => {
-                    let index = REASONS.iter().position(|(r, _)| *r == reason).unwrap_or(0);
-                    counts[index] += 1;
-                }
-                Ok(ours) => {
-                    handled += 1;
-                    let old = ctx.measure_intrinsic(target.box_id, &target.space);
-                    if bits(ours) == bits(old) {
-                        equal += 1;
-                    } else if differences.len() < MAX_LISTED {
-                        differences.push(format!(
-                            "box {} node {:?}: min {:?} max {:?} instead of min {:?} max {:?}",
-                            target.box_id.raw(),
-                            target.node,
-                            ours.min_content,
-                            ours.max_content,
-                            old.min_content,
-                            old.max_content,
-                        ));
-                    }
-                }
-            }
-        }
-        let refused = REASONS
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| counts[*index] > 0)
-            .map(|(index, (_, name))| format!("\"{name}\":{}", counts[index]))
-            .collect::<Vec<_>>()
-            .join(",");
+        let (containers, handled, equal, refused, differences) =
+            compare(&mut ctx, &block_targets, block_results);
+        let (flex_containers, flex_handled, flex_equal, flex_refused, flex_differences) =
+            compare(&mut ctx, &flex_targets, flex_results);
         let mut report = format!(
-            "{{\"containers\":{},\"handled\":{handled},\"equal\":{equal},\"refusals\":{{{refused}}},\"differences\":{:?}}}",
-            targets.len(),
-            differences,
+            "{{\"containers\":{containers},\"handled\":{handled},\"equal\":{equal},\"refusals\":{{{refused}}},\"differences\":{differences:?},\"flexContainers\":{flex_containers},\"flexHandled\":{flex_handled},\"flexEqual\":{flex_equal},\"flexRefusals\":{{{flex_refused}}},\"flexDifferences\":{flex_differences:?}}}",
         );
         report.pop();
         report.push_str(&quick_stats);

@@ -92,9 +92,9 @@ struct Block<'a> {
 }
 
 /// Content-box min-content and max-content inline widths of the block `node`.
-pub(super) fn widths(
-    doc: &Document,
-    styles: &mut Styles<'_>,
+pub(super) fn widths<'a>(
+    doc: &'a Document,
+    styles: &mut Styles<'a>,
     finder: &mut LineFinder<'_>,
     cache: &mut Cache,
     node: NodeId,
@@ -104,9 +104,9 @@ pub(super) fn widths(
     widths_at(doc, styles, finder, cache, node, space, 0, &mut run)
 }
 
-fn widths_at(
-    doc: &Document,
-    styles: &mut Styles<'_>,
+fn widths_at<'a>(
+    doc: &'a Document,
+    styles: &mut Styles<'a>,
     finder: &mut LineFinder<'_>,
     cache: &mut Cache,
     node: NodeId,
@@ -256,6 +256,7 @@ fn flush_run(
             text_style,
             run,
             inline_basis(block.child_space),
+            block.child_space.pct_inline,
         )
         .ok_or(Reason::Paragraph)?;
     run.clear();
@@ -280,9 +281,135 @@ fn flush_run(
     Ok(())
 }
 
-fn compute(
-    doc: &Document,
-    styles: &mut Styles<'_>,
+struct FlexItems<'a, 's, 'f, 'c> {
+    doc: &'a Document,
+    styles: &'s mut Styles<'a>,
+    finder: &'f mut LineFinder<'c>,
+    cache: &'f mut Cache,
+    nodes: Vec<NodeId>,
+    item_styles: Vec<BoxStyle>,
+    kinds: Vec<BoxKind>,
+    depth: u32,
+    run: &'f mut Vec<NodeId>,
+}
+
+impl super::flex_intrinsic::Items for FlexItems<'_, '_, '_, '_> {
+    fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    fn style(&self, item: usize) -> &BoxStyle {
+        &self.item_styles[item]
+    }
+
+    fn kind(&self, item: usize) -> BoxKind {
+        self.kinds[item]
+    }
+
+    fn intrinsic(&mut self, item: usize, space: &ConstraintSpace) -> Result<(f32, f32), Reason> {
+        let node = self.nodes[item];
+        let FlexItems {
+            doc,
+            styles,
+            finder,
+            cache,
+            depth,
+            run,
+            ..
+        } = self;
+        let sizes = widths_at(doc, styles, finder, cache, node, space, *depth + 1, run)?;
+        Ok((sizes.min_content, sizes.max_content))
+    }
+}
+
+fn flex_kind(style: &BoxStyle) -> Result<BoxKind, Reason> {
+    match style.display {
+        DisplayMode::Block
+        | DisplayMode::FlowRoot
+        | DisplayMode::ListItem
+        | DisplayMode::Inline
+        | DisplayMode::InlineBlock => Ok(BoxKind::Block),
+        DisplayMode::Flex | DisplayMode::InlineFlex => Ok(BoxKind::Flex),
+        DisplayMode::Grid | DisplayMode::InlineGrid => Ok(BoxKind::Grid),
+        DisplayMode::Table | DisplayMode::InlineTable => Ok(BoxKind::Table),
+        DisplayMode::Contents => Err(Reason::Contents),
+        DisplayMode::None => Err(Reason::Missing),
+        _ => Err(Reason::Unsupported),
+    }
+}
+
+fn flex_widths<'a, 's, 'f, 'c>(
+    doc: &'a Document,
+    styles: &'s mut Styles<'a>,
+    finder: &'f mut LineFinder<'c>,
+    cache: &'f mut Cache,
+    node: NodeId,
+    style_id: u32,
+    space: &ConstraintSpace,
+    depth: u32,
+    run: &'f mut Vec<NodeId>,
+) -> Result<IntrinsicSizes, Reason> {
+    let style = styles.get(style_id).style.clone();
+    let mut nodes = Vec::new();
+    let mut item_styles = Vec::new();
+    let mut kinds = Vec::new();
+    let mut next = doc.links(node).and_then(|links| links.first_child());
+    while let Some(child) = next {
+        next = doc.links(child).and_then(|links| links.next_sibling);
+        if let Some(text) = doc.text(child) {
+            if is_collapsible_ws(text, &style) {
+                continue;
+            }
+            return Err(Reason::Flex);
+        }
+        let Some(el) = doc.element(child) else {
+            continue;
+        };
+        let child_id = styles.of(el).ok_or(Reason::Missing)?;
+        let child_style = styles.get(child_id).style.clone();
+        if child_style.display == DisplayMode::None || is_oof(&child_style) {
+            continue;
+        }
+        if is_special(el) {
+            return Err(special_reason(el));
+        }
+        let kind = flex_kind(&child_style)?;
+        nodes.push(child);
+        item_styles.push(child_style);
+        kinds.push(kind);
+    }
+    let container = super::flex::Container {
+        style: &style,
+        inline: inline_basis(space),
+        block: None,
+        resolved_limits: None,
+        origin: (0.0, 0.0),
+        edges: 0.0,
+        physical: crate::geometry::PhysicalSize::default(),
+        main_reverse: false,
+        cross_reverse: false,
+    };
+    let mut items = FlexItems {
+        doc,
+        styles,
+        finder,
+        cache,
+        nodes,
+        item_styles,
+        kinds,
+        depth,
+        run,
+    };
+    let (min, max) = container.intrinsic(&mut items, space)?;
+    Ok(IntrinsicSizes {
+        min_content: min,
+        max_content: max,
+    })
+}
+
+fn compute<'a>(
+    doc: &'a Document,
+    styles: &mut Styles<'a>,
     finder: &mut LineFinder<'_>,
     cache: &mut Cache,
     node: NodeId,
@@ -294,6 +421,14 @@ fn compute(
     let style_id = styles.of(el).ok_or(Reason::Missing)?;
     if has_pseudos(styles, node) || styles.has_first_styles(node) {
         return Err(Reason::Generated);
+    }
+    if matches!(
+        styles.get(style_id).style.display,
+        DisplayMode::Flex | DisplayMode::InlineFlex
+    ) {
+        return flex_widths(
+            doc, styles, finder, cache, node, style_id, space, depth, run,
+        );
     }
     let (mode, dir, address) = {
         let style = &styles.get(style_id).style;
@@ -392,7 +527,10 @@ fn compute(
                     run.push(child);
                     has_inline = true;
                 }
-                DisplayMode::Block | DisplayMode::FlowRoot | DisplayMode::ListItem => {
+                DisplayMode::Block
+                | DisplayMode::FlowRoot
+                | DisplayMode::ListItem
+                | DisplayMode::Flex => {
                     if has_atomic {
                         return Err(Reason::InlineBlock);
                     }
@@ -473,7 +611,7 @@ fn compute(
                     has_atomic = true;
                     has_inline = true;
                 }
-                DisplayMode::Flex | DisplayMode::InlineFlex => return Err(Reason::Flex),
+                DisplayMode::InlineFlex => return Err(Reason::Flex),
                 DisplayMode::Grid | DisplayMode::InlineGrid => return Err(Reason::Grid),
                 DisplayMode::Table
                 | DisplayMode::InlineTable

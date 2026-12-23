@@ -8,6 +8,7 @@
 
 mod content;
 mod flex;
+mod flex_intrinsic;
 mod flex_probe;
 mod floats;
 mod floats_probe;

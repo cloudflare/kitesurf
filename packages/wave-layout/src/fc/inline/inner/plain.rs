@@ -268,6 +268,7 @@ impl<'t> LineFinder<'t> {
         text_style: StyleId,
         nodes: &[NodeId],
         inline: f32,
+        indent_basis: Option<f32>,
     ) -> Option<IntrinsicSizes> {
         let (hits, misses) = (
             self.text.shaper.cache_hits(),
@@ -284,6 +285,12 @@ impl<'t> LineFinder<'t> {
                 text_style,
                 nodes,
                 inline,
+            },
+            super::widths::Full {
+                scratch: &mut self.scratch,
+                fragments: &mut self.fragments,
+                cache: &mut self.cache,
+                indent_basis,
             },
         );
         self.shaper_hits += self.text.shaper.cache_hits().saturating_sub(hits);

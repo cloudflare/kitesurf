@@ -233,7 +233,7 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
 }
 
 #[rustfmt::skip]
-fn non_pct_box(value: LengthPctAuto, basis: Option<f32>, pb: f32, sizing: BoxSizing) -> Option<f32> {
+pub(crate) fn non_pct_box(value: LengthPctAuto, basis: Option<f32>, pb: f32, sizing: BoxSizing) -> Option<f32> {
     if matches!(value, LengthPctAuto::Percent(_)) || matches!(value, LengthPctAuto::Calc { pct, .. } if pct != 0.0) {
         return None;
     }
