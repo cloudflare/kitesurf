@@ -26,7 +26,8 @@ use buffer::*;
 use methods::*;
 
 use super::array::install_species_getter;
-use super::object::{define_data, set_function_meta};
+use super::meta::{MethodImpl, MethodSpec, define_method_native, install_methods};
+use super::object::define_data;
 use super::symbol::{SYMBOL_ITERATOR, SYMBOL_TO_STRING_TAG};
 use super::typed_array_ops::TypedArrayKind as Kind;
 use crate::atom::Atom;
@@ -447,7 +448,7 @@ macro_rules! external_guards {
                 $orig(vm, host, this, args)
             }
         )+
-        const TA_METHODS: &[(&str, NativeFnPtr)] = &[$(($name, $wrap)),+];
+        const TA_METHODS: &[MethodSpec] = &[$(MethodSpec::direct($name, $wrap)),+];
     };
 }
 
@@ -562,9 +563,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         "get [Symbol.toStringTag]",
         ta_to_string_tag,
     );
-    for &(name, func) in TA_METHODS {
-        method(vm, &mut host, ta_value, name, func);
-    }
+    install_methods(vm, &mut host, ta_value, TA_METHODS);
     let values_atom = vm.atoms.intern("values");
     if let Ok(values_fn) = get_property(vm, &mut host, ta_value, values_atom) {
         let _ = define_data(
@@ -587,17 +586,16 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         }
     }
     let ta_ctor_atom = vm.atoms.intern("TypedArray");
-    let ta_ctor_value = vm.register_native(ta_ctor_atom, ta_intrinsic_ctor);
-    set_function_meta(vm, ta_ctor_value, "TypedArray", 0);
-    let Some(ta_ctor) = ta_ctor_value.as_object() else {
+    let imp = MethodImpl::Direct(ta_intrinsic_ctor);
+    let Some(ta_ctor) = define_method_native(vm, ta_ctor_atom, "TypedArray", imp, 0) else {
         vm.exit_roots(base);
         return;
     };
+    let ta_ctor_value = Value::from_object(ta_ctor);
     lock_ctor_prototype(vm, ta_ctor_value, ta_proto);
     let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
     let _ = define_data(vm, ta_proto, ctor_atom, ta_ctor_value, METHOD_FLAGS);
     install_species_getter(vm, &mut host, ta_ctor_value);
-    let _ = ta_ctor;
     method(vm, &mut host, ta_ctor_value, "from", ta_from);
     method(vm, &mut host, ta_ctor_value, "of", ta_of);
 

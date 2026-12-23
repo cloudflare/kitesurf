@@ -315,10 +315,7 @@ pub fn install_error_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         add_method(vm, error_proto_value, "toString", proto_to_string, 0);
         stack::install_handlers(vm, error_ctor, error_proto, intrinsics);
         if let Some(ctor_id) = error_ctor.as_object() {
-            let is_error_atom = atom(vm, "isError");
-            let native = vm.register_native(is_error_atom, error_is_error);
-            set_function_meta(vm, native, "isError", 1);
-            let _ = define_data(vm, ctor_id, is_error_atom, native, PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE));
+            add_method(vm, Value::from_object(ctor_id), "isError", error_is_error, 1);
             let limit_atom = atom(vm, "stackTraceLimit");
             let limit = Value::from_i32(stack::default_stack_trace_limit());
             let flags = PropertyFlags::WRITABLE

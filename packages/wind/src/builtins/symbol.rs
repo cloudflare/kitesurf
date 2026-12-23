@@ -13,7 +13,8 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{Vm, get_property, has_property, set_property};
 
-use super::object::{add_accessor, add_method, define_data, own_entry, own_keys, set_function_meta};
+use super::meta::{MethodImpl, define_method_native};
+use super::object::{add_accessor, add_method, define_data, own_entry, own_keys};
 use super::{R, arg, ctor, err, fresh_object, sval, to_str, with_roots};
 
 /// Well-known `Symbol.iterator` id.
@@ -310,7 +311,6 @@ pub fn install_symbol_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
             proto_value,
             PropertyFlags::NONE,
         );
-        set_function_meta(vm, symbol_value, "Symbol", 0);
         for (name, id, _) in WELL_KNOWN {
             let atom = vm.atoms.intern(name);
             let _ = define_data(
@@ -334,13 +334,14 @@ pub fn install_symbol_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let _ = define_data(vm, symbol_proto, tag_atom, tag, PropertyFlags(CONF_ONLY));
         add_method(vm, proto_value, "toString", symbol_to_string, 0);
         add_method(vm, proto_value, "valueOf", symbol_value_of, 0);
-        let to_primitive_atom = Atom::from_symbol(SYMBOL_TO_PRIMITIVE);
-        let to_primitive = vm.register_native(to_primitive_atom, symbol_to_primitive);
-        set_function_meta(vm, to_primitive, "[Symbol.toPrimitive]", 1);
+        let key = Atom::from_symbol(SYMBOL_TO_PRIMITIVE);
+        let imp = MethodImpl::Direct(symbol_to_primitive);
+        let to_primitive = define_method_native(vm, key, "[Symbol.toPrimitive]", imp, 1)
+            .map_or(Value::UNDEFINED, Value::from_object);
         let _ = define_data(
             vm,
             symbol_proto,
-            to_primitive_atom,
+            key,
             to_primitive,
             PropertyFlags::CONFIGURABLE,
         );

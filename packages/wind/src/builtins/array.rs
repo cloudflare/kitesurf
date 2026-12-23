@@ -25,6 +25,8 @@ mod host_tests;
 mod ops_tests;
 
 use super::array_ops;
+use super::meta::{MethodImpl, MethodSpec, define_method_native, install_methods};
+use super::object::{define_accessor, define_data};
 use super::{
     FALSE, Host, MAX_ARRAY_MATERIALIZE_LEN, MAX_DENSE_ARRAY_LEN, R, TRUE, alloc_proto, arg,
     array_len, array_with_len, ctor, ensure_elements, err, fresh_object, make_array,
@@ -58,6 +60,24 @@ const SYMBOL_ITERATOR: SymbolId = WELL_KNOWN_ITERATOR;
 pub(super) const MAX_SAFE_LENGTH_U64: u64 = 9_007_199_254_740_991;
 const MAX_SAFE_LENGTH: u64 = MAX_SAFE_LENGTH_U64;
 const MAX_ARRAY_LENGTH: u64 = u32::MAX as u64;
+
+const ARRAY_CTOR_METHODS: &[MethodSpec] = &[
+    MethodSpec::direct("isArray", array_is_array),
+    MethodSpec::direct("from", array_from),
+    MethodSpec::direct("of", array_of),
+];
+
+const ARRAY_PROTO_METHODS: &[MethodSpec] = &[
+    MethodSpec::direct("push", array_push),
+    MethodSpec::direct("pop", array_pop),
+    MethodSpec::direct("shift", array_shift),
+    MethodSpec::direct("unshift", array_unshift),
+    MethodSpec::direct("reverse", array_reverse),
+    MethodSpec::direct("sort", ops::sort),
+    MethodSpec::direct("splice", ops::splice),
+    MethodSpec::direct("fill", array_fill),
+    MethodSpec::direct("copyWithin", array_copy_within),
+];
 
 struct InstallHost;
 
@@ -119,7 +139,7 @@ fn install_array(
     };
     if let Some(ctor_id) = ctor_value.as_object() {
         let prototype_atom = crate::atom::Atom::PROTOTYPE;
-        let _ = crate::builtins::object::define_data(
+        let _ = define_data(
             vm,
             ctor_id,
             prototype_atom,
@@ -128,14 +148,12 @@ fn install_array(
         );
     }
     install_species_getter(vm, host, ctor_value);
-    method(vm, host, ctor_value, "isArray", array_is_array);
-    method(vm, host, ctor_value, "from", array_from);
-    method(vm, host, ctor_value, "of", array_of);
+    install_methods(vm, host, ctor_value, ARRAY_CTOR_METHODS);
     from_async::install(vm, host, ctor_value);
 
     let proto_value = Value::from_object(array_proto);
     let constructor_atom = crate::atom::Atom::CONSTRUCTOR;
-    let _ = crate::builtins::object::define_data(
+    let _ = define_data(
         vm,
         array_proto,
         constructor_atom,
@@ -143,15 +161,7 @@ fn install_array(
         PropertyFlags::WRITABLE | PropertyFlags::CONFIGURABLE,
     );
     install_unscopables(vm, host, array_proto);
-    method(vm, host, proto_value, "push", array_push);
-    method(vm, host, proto_value, "pop", array_pop);
-    method(vm, host, proto_value, "shift", array_shift);
-    method(vm, host, proto_value, "unshift", array_unshift);
-    method(vm, host, proto_value, "reverse", array_reverse);
-    method(vm, host, proto_value, "sort", ops::sort);
-    method(vm, host, proto_value, "splice", ops::splice);
-    method(vm, host, proto_value, "fill", array_fill);
-    method(vm, host, proto_value, "copyWithin", array_copy_within);
+    install_methods(vm, host, proto_value, ARRAY_PROTO_METHODS);
 
     let iterator_atom = symbol_property_atom(vm, host, "iterator", SYMBOL_ITERATOR.0);
     extra::install_extra(vm, host, array_proto, object_proto, iterator_atom);
@@ -177,18 +187,13 @@ pub(super) fn install_species_getter(
     };
     let name = "get [Symbol.species]";
     let atom = vm.atoms.intern(name);
-    let getter = vm.register_native(atom, array_species_getter);
-    crate::builtins::object::set_function_meta(vm, getter, name, 0);
+    let imp = MethodImpl::Direct(array_species_getter);
+    let Some(getter) = define_method_native(vm, atom, name, imp, 0) else {
+        return;
+    };
     let species = Atom::from_symbol(SYMBOL_SPECIES);
-    let _ = crate::builtins::object::define_accessor(
-        vm,
-        id,
-        species,
-        getter,
-        Value::UNDEFINED,
-        false,
-        true,
-    );
+    let getter = Value::from_object(getter);
+    let _ = define_accessor(vm, id, species, getter, Value::UNDEFINED, false, true);
 }
 
 fn install_unscopables(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, array_proto: ObjectId) {
@@ -203,15 +208,9 @@ fn install_unscopables(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, array_proto: 
                  flat flatMap includes keys toReversed toSorted toSpliced values";
     for name in names.split_ascii_whitespace() {
         let atom = vm.atoms.intern(name);
-        let _ = crate::builtins::object::define_data(
-            vm,
-            unscopables,
-            atom,
-            TRUE,
-            PropertyFlags::DEFAULT,
-        );
+        let _ = define_data(vm, unscopables, atom, TRUE, PropertyFlags::DEFAULT);
     }
-    let _ = crate::builtins::object::define_data(
+    let _ = define_data(
         vm,
         array_proto,
         Atom::from_symbol(SYMBOL_UNSCOPABLES),
