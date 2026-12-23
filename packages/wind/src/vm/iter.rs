@@ -11,6 +11,10 @@ use crate::compiler::bytecode::{
     CHECK_ASYNC_ITERATOR, CHECK_ITERATOR, CHECK_STEP_RESULT, ChunkFlags, YIELD_RETURN_PATH,
 };
 use crate::error::{ErrorKind, JsError};
+use crate::heap::data::{
+    GEN_FLAG_ASYNC, GEN_FLAG_AWAITING, GEN_FLAG_INITIAL, GEN_FLAG_YIELDSTAR, GEN_PHASE_MASK,
+    GEN_PHASE_SHIFT, GenExtra,
+};
 use crate::heap::{ElementsKind, GeneratorData, GeneratorState, ObjHeader, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, ShapeId, StringId, SymbolId, Value};
@@ -60,7 +64,7 @@ mod for_in;
 pub(crate) use for_in::for_in_start;
 use for_in::for_in_next;
 mod protocol;
-use delegate::{decode_await, encode_await, DelegatePhase};
+use delegate::DelegatePhase;
 pub(crate) use protocol::get_iterator;
 use protocol::{iterator_pair, returns_receiver};
 pub(crate) use protocol::protocol_step;
@@ -303,9 +307,6 @@ pub(crate) use iter_gen::{
 #[rustfmt::skip] mod gen_impl {
 use super::*;
 
-pub(super) const GEN_META: usize = 10;
-const META_CLOSURE: usize = 0; const META_ARGC: usize = 1; pub(super) const META_PC: usize = 2; pub(super) const META_REG: usize = 3;
-pub(super) const META_YIELDED: usize = 4; pub(super) const META_DELEGATE: usize = 5; pub(super) const META_NEXT: usize = 6; pub(super) const META_YIELDSTAR: usize = 7; pub(super) const META_INITIAL: usize = 8; pub(super) const META_AWAIT: usize = 9;
 const HIDDEN_ASYNC_PROTO: &str = "__ks_async_gen_proto";
 
 /// Returns whether the top call frame is an async generator frame.
@@ -315,6 +316,11 @@ pub(crate) fn is_async_gen_frame(vm: &Vm) -> bool {
     vm.chunks.get(frame.chunk).and_then(|e| e.as_resident()).is_some_and(|b| b.flags.has(ChunkFlags::ASYNC) && b.flags.has(ChunkFlags::GENERATOR))
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct GenBody {
+    pub(super) closure: Option<ObjectId>,
+    pub(super) argc: u16,
+}
 #[derive(Clone, Copy)]
 pub(super) struct GenMeta { pub(super) pc: u32, pub(super) reg: u16, pub(super) yielded: Value, pub(super) delegate: Value, pub(super) next: Value, pub(super) yieldstar: bool, pub(super) initial: bool, pub(super) awaiting: bool, pub(super) phase: DelegatePhase }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -331,32 +337,31 @@ fn hidden_global(vm: &mut Vm, name: &str) -> Option<Value> { let atom = vm.atoms
 pub(super) fn chunk_is_async(vm: &Vm, chunk: ChunkId) -> bool { vm.chunks.get(chunk).and_then(|e| e.as_resident()).is_some_and(|b| b.flags.has(ChunkFlags::ASYNC)) }
 pub(super) fn chunk_max_regs(vm: &Vm, chunk: ChunkId) -> usize { vm.chunks.get(chunk).and_then(|e| e.as_resident()).map_or(1, |b| usize::from(b.max_regs).max(1)) }
 pub(super) fn bool_value(value: bool) -> Value { if value { Value::TRUE } else { Value::FALSE } }
-fn saved_get(saved: &[Value], index: usize) -> Value { saved.get(index).copied().unwrap_or(Value::UNDEFINED) }
-fn saved_argc(saved: &[Value]) -> u16 { saved_get(saved, META_ARGC).as_i32().unwrap_or(0).clamp(0, 65535) as u16 }
-
-fn encode_saved(closure: ObjectId, argc: u16, meta: GenMeta, regs: &[Value]) -> Vec<Value> {
-    let mut saved = Vec::with_capacity(GEN_META + regs.len());
-    push_meta(&mut saved, closure, argc, meta);
-    saved.extend_from_slice(regs); saved
+fn encode_flags(meta: GenMeta) -> u8 {
+    let phase = meta.phase.code() << GEN_PHASE_SHIFT;
+    let flags = (if meta.yieldstar { GEN_FLAG_YIELDSTAR } else { 0 })
+        | (if meta.initial { GEN_FLAG_INITIAL } else { 0 })
+        | (if meta.awaiting { GEN_FLAG_AWAITING } else { 0 });
+    phase | flags
 }
-pub(super) fn push_meta(saved: &mut Vec<Value>, closure: ObjectId, argc: u16, meta: GenMeta) {
-    saved.extend([Value::from_object(closure), Value::from_i32(i32::from(argc)), Value::from_i32(meta.pc as i32), Value::from_i32(i32::from(meta.reg)), meta.yielded, meta.delegate, meta.next, bool_value(meta.yieldstar), bool_value(meta.initial), encode_await(meta.phase, meta.awaiting)]);
+fn data_meta(data: &GeneratorData) -> GenMeta {
+    GenMeta {
+        pc: data.pc,
+        reg: data.reg,
+        yielded: data.yielded(),
+        delegate: data.delegate(),
+        next: data.next_fn(),
+        yieldstar: data.flags & GEN_FLAG_YIELDSTAR != 0,
+        initial: data.flags & GEN_FLAG_INITIAL != 0,
+        awaiting: data.flags & GEN_FLAG_AWAITING != 0,
+        phase: DelegatePhase::from_code((data.flags >> GEN_PHASE_SHIFT) & GEN_PHASE_MASK),
+    }
 }
 /// Moves the yielded value out of a suspended frame, which must not keep it alive: a frame
 /// can wait for much longer than anything else needs the value it waits for.
 pub(super) fn take_yielded(vm: &mut Vm, payload: u32) -> Value {
     let Some(mut data) = vm.heap.generators.get_raw_mut_storing(payload, Value::UNDEFINED) else { return Value::UNDEFINED; };
-    data.saved.get_mut(META_YIELDED).map(core::mem::take).unwrap_or_default()
-}
-pub(super) fn saved_meta(saved: &[Value]) -> GenMeta {
-    let (awaiting, phase) = decode_await(saved_get(saved, META_AWAIT));
-    GenMeta { pc: saved_get(saved, META_PC).as_i32().unwrap_or(0).max(0) as u32, reg: saved_get(saved, META_REG).as_i32().unwrap_or(0) as u16, yielded: saved_get(saved, META_YIELDED), delegate: saved_get(saved, META_DELEGATE), next: saved_get(saved, META_NEXT), yieldstar: saved_get(saved, META_YIELDSTAR).as_bool().unwrap_or(false), initial: saved_get(saved, META_INITIAL).as_bool().unwrap_or(false), awaiting, phase }
-}
-pub(super) fn set_saved_slot(vm: &mut Vm, payload: u32, index: usize, value: Value) {
-    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
-        if data.saved.len() < GEN_META { data.saved.resize(GEN_META, Value::UNDEFINED); }
-        data.saved[index] = value;
-    }
+    data.extra.as_deref_mut().map(|e| core::mem::take(&mut e.yielded)).unwrap_or_default()
 }
 fn is_default_function_proto(vm: &mut Vm, closure: ObjectId, proto_id: ObjectId) -> bool {
     let header = vm.heap.header(proto_id);
@@ -376,17 +381,23 @@ fn generator_object_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: Ob
     Ok(Some(proto_id))
 }
 pub(super) fn create_generator(vm: &mut Vm, closure: ObjectId, argc: u16, meta: GenMeta, state: GeneratorState, regs: &[Value], proto_override: Option<ObjectId>) -> Result<Value, JsError> {
-    let saved = encode_saved(closure, argc, meta, regs);
+    let cold = !meta.yielded.is_undefined() || !meta.delegate.is_undefined() || !meta.next.is_undefined();
+    let extra = cold.then(|| Box::new(GenExtra { yielded: meta.yielded, delegate: meta.delegate, next: meta.next, ..GenExtra::default() }));
     let base = vm.enter_roots(); vm.root_temp(Value::from_object(closure));
-    for &value in &saved { vm.root_temp(value); }
+    vm.root_temp(meta.yielded); vm.root_temp(meta.delegate); vm.root_temp(meta.next);
+    for &value in regs { vm.root_temp(value); }
     let mut header = ObjHeader::new(ObjectKind::Generator); header.shape = ShapeId::EMPTY; header.proto = proto_override.or(vm.intrinsics.object_proto);
     let id = vm.rooted_alloc_object(SlabClass::Class0, header);
     let value = Value::from_object(id); vm.root_temp(value);
     let gen_raw = vm.heap.generators.alloc_raw(GeneratorData {
         state,
-        saved,
-        saved_upvalues: Vec::new(),
-        queue: None,
+        flags: encode_flags(meta),
+        argc,
+        pc: meta.pc,
+        reg: meta.reg,
+        closure: Some(closure),
+        saved: regs.to_vec(),
+        extra,
     });
     let mut patched = vm.heap.header(id); patched.payload = u64::from(gen_raw); vm.heap.set_header(id, &patched);
     vm.exit_roots(base); Ok(value)
@@ -394,7 +405,8 @@ pub(super) fn create_generator(vm: &mut Vm, closure: ObjectId, argc: u16, meta: 
 
 fn patch_generator_proto(vm: &mut Vm, gen_id: ObjectId, proto: Option<ObjectId>) {
     let mut header = vm.heap.header(gen_id); header.proto = proto.or(vm.intrinsics.object_proto);
-    vm.heap.set_header(gen_id, &header); vm.heap.shapes.bump_proto_for_object(gen_id);
+    vm.heap.set_header(gen_id, &header);
+    if header.flags & crate::heap::FLAG_IS_PROTO != 0 { vm.heap.shapes.bump_proto_for_object(gen_id); }
 }
 fn async_generator_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId) -> Option<ObjectId> {
     let shared = hidden_global(vm, HIDDEN_ASYNC_PROTO).and_then(Value::as_object);
@@ -424,9 +436,6 @@ pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<V
     let header = vm.heap.header(closure);
     let chunk = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk).ok_or_else(|| JsError::new(ErrorKind::InternalError, "closure has no chunk"))?;
     let max_regs = chunk_max_regs(vm, chunk).max(args.len() + 1);
-    let mut regs = vec![Value::UNDEFINED; max_regs];
-    regs[0] = this;
-    for (index, &arg) in args.iter().enumerate() { regs[index + 1] = arg; }
     let async_gen = chunk_is_async(vm, chunk);
     let prologue = super::iter_gen::prologue_of(vm, chunk).ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator chunk is not resident"))?;
     let base = vm.enter_roots();
@@ -434,9 +443,12 @@ pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<V
     for &arg in args { vm.root_temp(arg); }
     let outcome = (|| -> Result<Value, JsError> {
         if prologue.end == 0 {
+            let mut regs = vec![Value::UNDEFINED; max_regs];
+            regs[0] = this;
+            for (index, &arg) in args.iter().enumerate() { regs[index + 1] = arg; }
             return create_generator_for_call(vm, host, closure, argc, empty_meta(0), GeneratorState::SuspendedStart, &regs);
         }
-        let gen_value = create_generator(vm, closure, argc, empty_meta(prologue.end), GeneratorState::SuspendedStart, &regs, None)?;
+        let gen_value = create_generator(vm, closure, argc, empty_meta(prologue.end), GeneratorState::SuspendedStart, &[], None)?;
         let gen_id = gen_value.as_object().ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator value is not an object"))?;
         vm.root_temp(gen_value);
         let prologue_chunk = super::iter_gen::prologue_chunk(vm, chunk, prologue)?;
@@ -446,7 +458,10 @@ pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<V
             patch_generator_proto(vm, gen_id, proto);
             return Ok(async_gen::make_async(vm, gen_value));
         }
-        let proto = generator_object_proto(vm, host, closure)?;
+        let proto = match create::plain_proto(vm, closure) {
+            Some(proto) => Some(proto),
+            None => generator_object_proto(vm, host, closure)?,
+        };
         patch_generator_proto(vm, gen_id, proto);
         Ok(gen_value)
     })();
@@ -462,7 +477,7 @@ fn generate_saved_regs(vm: &Vm, frame: CallFrame) -> Vec<Value> {
 fn suspend_generator(vm: &mut Vm, frame: CallFrame, gen_id: ObjectId, meta: GenMeta) -> ExtOutcome {
     let payload = vm.heap.header(gen_id).payload as u32;
     let mut saved = vm.heap.generators.get_raw_mut(payload).map(|mut data| core::mem::take(&mut data.saved)).unwrap_or_default();
-    saved.clear(); push_meta(&mut saved, frame.closure, frame.argc, meta);
+    saved.clear();
     let start = (frame.reg_base as usize).min(vm.regs.len());
     let count = chunk_max_regs(vm, frame.chunk).max(usize::from(frame.argc) + 1);
     let end = (start + count).min(vm.regs.len());
@@ -470,14 +485,32 @@ fn suspend_generator(vm: &mut Vm, frame: CallFrame, gen_id: ObjectId, meta: GenM
     // They are moved and not copied for the reason that `move_values` gives.
     let saved_upvalues = crate::vm::upvalue::suspend_upvalues(vm, frame.reg_base);
     saved.extend(vm.regs[start..end].iter_mut().map(core::mem::take));
-    saved.resize(GEN_META + count, Value::UNDEFINED);
+    saved.resize(count, Value::UNDEFINED);
     // A closure can overwrite a captured variable while the frame waits. The cell has the
     // current value then, and a copy here would only keep the old one alive.
-    for &(offset, _) in &saved_upvalues { if let Some(slot) = saved.get_mut(GEN_META + usize::from(offset)) { *slot = Value::UNDEFINED; } }
+    for &(offset, _) in &saved_upvalues { if let Some(slot) = saved.get_mut(usize::from(offset)) { *slot = Value::UNDEFINED; } }
     if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
         data.state = GeneratorState::SuspendedYield;
+        data.flags = (data.flags & GEN_FLAG_ASYNC) | encode_flags(meta);
+        data.argc = frame.argc;
+        data.pc = meta.pc;
+        data.reg = meta.reg;
+        data.closure = Some(frame.closure);
         data.saved = saved;
-        data.saved_upvalues = saved_upvalues;
+        let cold = !saved_upvalues.is_empty() || !meta.yielded.is_undefined() || !meta.delegate.is_undefined() || !meta.next.is_undefined();
+        if cold {
+            let extra = data.extra_mut();
+            extra.yielded = meta.yielded;
+            extra.delegate = meta.delegate;
+            extra.next = meta.next;
+            extra.saved_upvalues = saved_upvalues;
+        } else if let Some(extra) = data.extra.as_deref_mut() {
+            extra.yielded = Value::UNDEFINED;
+            extra.delegate = Value::UNDEFINED;
+            extra.next = Value::UNDEFINED;
+            extra.saved_upvalues.clear();
+            if extra.queue.is_none() { data.extra = None; }
+        }
     }
     crate::vm::call::pop_frame_cleanup(vm, frame);
     ExtOutcome::Unhandled
@@ -594,13 +627,11 @@ fn suspend_prologue(vm: &mut Vm, frame: CallFrame) -> ExtOutcome {
     let Some(gen_id) = gen_id else { return ExtOutcome::Unhandled; };
     let regs = generate_saved_regs(vm, frame);
     let payload = vm.heap.header(gen_id).payload as u32;
-    let old = match vm.heap.generators.get_raw(payload) { Some(data) => data.saved.clone(), None => return ExtOutcome::Unhandled };
-    let Some(closure_id) = saved_get(&old, META_CLOSURE).as_object() else { return ExtOutcome::Unhandled; };
-    let saved = encode_saved(closure_id, saved_argc(&old), saved_meta(&old), &regs);
+    if vm.heap.generators.get_raw(payload).is_none() { return ExtOutcome::Unhandled; }
     let saved_upvalues = crate::vm::upvalue::suspend_upvalues(vm, frame.reg_base);
     if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
-        data.saved = saved;
-        data.saved_upvalues = saved_upvalues;
+        data.saved = regs;
+        if !saved_upvalues.is_empty() { data.extra_mut().saved_upvalues = saved_upvalues; }
     }
     crate::vm::call::pop_frame_for_unwind(vm);
     ExtOutcome::Unhandled
@@ -667,7 +698,11 @@ fn handle_suspend(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, dest:
     let saved_upvalues = crate::vm::upvalue::suspend_upvalues(vm, frame.reg_base);
     if let Some(gen_id) = gen_value.as_object() {
         let payload = vm.heap.header(gen_id).payload as u32;
-        if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) { data.saved_upvalues = saved_upvalues; }
+        if !saved_upvalues.is_empty()
+            && let Some(mut data) = vm.heap.generators.get_raw_mut(payload)
+        {
+            data.extra_mut().saved_upvalues = saved_upvalues;
+        }
     }
     vm.root_temp(gen_value);
     crate::vm::call::pop_frame_cleanup(vm, frame);
@@ -681,19 +716,27 @@ fn handle_suspend(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, dest:
 pub(super) fn complete_generator(vm: &mut Vm, payload: u32) {
     if let Some(mut d) = vm.heap.generators.get_raw_mut(payload) {
         d.state = GeneratorState::Completed;
+        d.flags &= GEN_FLAG_ASYNC;
+        d.closure = None;
         d.saved.clear();
-        d.saved_upvalues.clear();
+        if let Some(extra) = d.extra.as_deref_mut() {
+            extra.yielded = Value::UNDEFINED;
+            extra.delegate = Value::UNDEFINED;
+            extra.next = Value::UNDEFINED;
+            extra.saved_upvalues.clear();
+            if extra.queue.is_none() { d.extra = None; }
+        }
     }
 }
 pub(super) fn gen_result(vm: &mut Vm, value: Value, done: bool) -> Result<Value, JsError> { make_iter_result(vm, value, done) }
-fn is_async_frame(vm: &Vm, payload: u32) -> bool { vm.heap.generators.get_raw(payload).is_some_and(|d| d.queue.is_some()) }
+fn is_async_frame(vm: &Vm, payload: u32) -> bool { vm.heap.generators.get_raw(payload).is_some_and(GeneratorData::is_async_queue) }
 /// The result of a finished body. Async generators build the object only when the request
 /// that it answers is settled.
 fn done_result(vm: &mut Vm, payload: u32, value: Value) -> Result<Value, JsError> {
     if is_async_frame(vm, payload) { Ok(value) } else { gen_result(vm, value, true) }
 }
-fn saved_is_async(vm: &Vm, saved: &[Value]) -> bool {
-    let Some(closure_id) = saved_get(saved, META_CLOSURE).as_object() else { return false; };
+fn closure_is_async(vm: &Vm, closure: Option<ObjectId>) -> bool {
+    let Some(closure_id) = closure else { return false; };
     let header = vm.heap.header(closure_id);
     let Some(chunk) = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk) else { return false; };
     chunk_is_async(vm, chunk)
@@ -769,16 +812,16 @@ fn run_generator_loop_inner(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> GenRun
 pub(super) enum Suspension { Await, Yield, Delegated }
 pub(super) fn suspension(vm: &Vm, payload: u32) -> Option<Suspension> {
     let data = vm.heap.generators.get_raw(payload).filter(|d| d.state == GeneratorState::SuspendedYield)?;
-    if decode_await(saved_get(&data.saved, META_AWAIT)).0 { return Some(Suspension::Await); }
-    let delegated = saved_get(&data.saved, META_YIELDSTAR).as_bool() == Some(true);
+    if data.flags & GEN_FLAG_AWAITING != 0 { return Some(Suspension::Await); }
+    let delegated = data.flags & GEN_FLAG_YIELDSTAR != 0;
     Some(if delegated { Suspension::Delegated } else { Suspension::Yield })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: ObjectId, payload: u32, mut saved: Vec<Value>, meta: GenMeta, deliver: Option<Value>, inject: Option<StepError>, write_reg: bool, guarded: bool) -> Result<Ran, JsError> {
-    let closure_id = saved_get(&saved, META_CLOSURE).as_object().ok_or_else(|| type_error("invalid generator closure"))?;
-    let argc = saved_argc(&saved);
-    let regs_slice = saved.get_mut(GEN_META..).unwrap_or_default();
+pub(super) fn run_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: ObjectId, payload: u32, mut saved: Vec<Value>, body: GenBody, meta: GenMeta, deliver: Option<Value>, inject: Option<StepError>, write_reg: bool, guarded: bool) -> Result<Ran, JsError> {
+    let closure_id = body.closure.ok_or_else(|| type_error("invalid generator closure"))?;
+    let argc = body.argc;
+    let regs_slice = saved.as_mut_slice();
     let header = vm.heap.header(closure_id);
     let chunk = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk).ok_or_else(|| type_error("generator closure has no chunk"))?;
     let base = vm.register_top();
@@ -794,7 +837,7 @@ pub(super) fn run_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_
     let saved_upvalues = if let Some(mut d) = vm.heap.generators.get_raw_mut(payload) {
         d.state = GeneratorState::Executing;
         saved.clear(); d.saved = saved;
-        core::mem::take(&mut d.saved_upvalues)
+        d.extra.as_deref_mut().map(|e| core::mem::take(&mut e.saved_upvalues)).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -826,13 +869,11 @@ pub(super) fn run_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn resume_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: ObjectId, payload: u32, saved: Vec<Value>, meta: GenMeta, deliver: Option<Value>, inject: Option<StepError>, write_reg: bool, guarded: bool) -> Result<Result<Value, Value>, JsError> {
-    match run_generator_body(vm, host, gen_id, payload, saved, meta, deliver, inject, write_reg, guarded)? {
+pub(super) fn resume_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: ObjectId, payload: u32, saved: Vec<Value>, body: GenBody, meta: GenMeta, deliver: Option<Value>, inject: Option<StepError>, write_reg: bool, guarded: bool) -> Result<Result<Value, Value>, JsError> {
+    match run_generator_body(vm, host, gen_id, payload, saved, body, meta, deliver, inject, write_reg, guarded)? {
         Ran::Suspended if is_async_frame(vm, payload) => Ok(Ok(Value::UNDEFINED)),
         Ran::Suspended => {
-            let data = vm.heap.generators.get_raw(payload);
-            let yielded = data.map(|d| saved_get(&d.saved, META_YIELDED)).unwrap_or(Value::UNDEFINED);
-            let raw = data.and_then(|d| saved_get(&d.saved, META_YIELDSTAR).as_bool()).unwrap_or(false);
+            let (yielded, raw) = vm.heap.generators.get_raw(payload).map_or((Value::UNDEFINED, false), |d| (d.yielded(), d.flags & GEN_FLAG_YIELDSTAR != 0));
             if raw { Ok(Ok(yielded)) } else { gen_result(vm, yielded, false).map(Ok) }
         }
         Ran::Returned(value) => done_result(vm, payload, value).map(Ok),
@@ -840,16 +881,15 @@ pub(super) fn resume_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, g
     }
 }
 
-fn pending_result(vm: &mut Vm, _payload: u32, saved: &[Value]) -> Result<Value, JsError> {
-    let yielded = saved_get(saved, META_YIELDED);
-    if saved_get(saved, META_YIELDSTAR).as_bool().unwrap_or(false) { return Ok(yielded); }
-    gen_result(vm, yielded, false)
+fn pending_result(vm: &mut Vm, meta: GenMeta) -> Result<Value, JsError> {
+    if meta.yieldstar { return Ok(meta.yielded); }
+    gen_result(vm, meta.yielded, false)
 }
 fn suspend_delegate(vm: &mut Vm, payload: u32, result: Value) -> Value {
     if let Some(mut d) = vm.heap.generators.get_raw_mut(payload) {
         d.state = GeneratorState::SuspendedYield;
-        if d.saved.len() < GEN_META { d.saved.resize(GEN_META, Value::UNDEFINED); }
-        d.saved[META_YIELDED] = result; d.saved[META_INITIAL] = Value::FALSE; d.saved[META_YIELDSTAR] = Value::TRUE;
+        d.flags = (d.flags & !GEN_FLAG_INITIAL) | GEN_FLAG_YIELDSTAR;
+        d.extra_mut().yielded = result;
     }
     result
 }
@@ -864,8 +904,9 @@ fn generator_core_step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, o
 
 pub(super) fn step_frame(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: ObjectId, op: GenOp, sent: Value, guarded: bool) -> Result<Result<Value, Value>, JsError> {
     let payload = vm.heap.header(gen_id).payload as u32;
-    let (state, saved) = match vm.heap.generators.get_raw(payload) {
-        Some(d) => (d.state, d.saved.first_chunk::<GEN_META>().copied().unwrap_or_default()), None => return gen_result(vm, Value::UNDEFINED, true).map(Ok),
+    let (state, body, mut meta) = match vm.heap.generators.get_raw(payload) {
+        Some(d) => (d.state, GenBody { closure: d.closure, argc: d.argc }, data_meta(d)),
+        None => return gen_result(vm, Value::UNDEFINED, true).map(Ok),
     };
     if state == GeneratorState::Completed {
         return match op {
@@ -875,15 +916,17 @@ pub(super) fn step_frame(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: Obje
         };
     }
     if state == GeneratorState::Executing { return Err(type_error("Generator is already running")); }
-    let mut meta = saved_meta(&saved);
-    let async_gen = saved_is_async(vm, &saved);
+    let async_gen = closure_is_async(vm, body.closure);
     if async_gen && meta.phase != DelegatePhase::None {
         let saved = vm.heap.generators.get_raw(payload).map(|d| d.saved.clone()).unwrap_or_default();
-        return delegate::resume_phase(vm, host, gen_id, payload, saved, meta, op, sent);
+        return delegate::resume_phase(vm, host, gen_id, payload, saved, body, meta, op, sent);
     }
-    if saved_get(&saved, META_INITIAL).as_bool().unwrap_or(false) {
+    if meta.initial {
         return match op {
-            GenOp::Next => { set_saved_slot(vm, payload, META_INITIAL, Value::FALSE); pending_result(vm, payload, &saved).map(Ok) }
+            GenOp::Next => {
+                if let Some(mut d) = vm.heap.generators.get_raw_mut_storing(payload, Value::UNDEFINED) { d.flags &= !GEN_FLAG_INITIAL; }
+                pending_result(vm, meta).map(Ok)
+            }
             GenOp::Return => { complete_generator(vm, payload); gen_result(vm, sent, true).map(Ok) }
             GenOp::Throw => { complete_generator(vm, payload); Ok(Err(sent)) }
         };
@@ -918,7 +961,7 @@ pub(super) fn step_frame(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: Obje
     // The steps above can run code of the page and a collection, which has to find the registers
     // in their place. From here on nothing does before the frame has them.
     let saved = vm.heap.generators.get_raw_mut(payload).map(|mut d| core::mem::take(&mut d.saved)).unwrap_or_default();
-    resume_generator_body(vm, host, gen_id, payload, saved, meta, deliver, inject, write_reg, guarded)
+    resume_generator_body(vm, host, gen_id, payload, saved, body, meta, deliver, inject, write_reg, guarded)
 }
 
 /// Runs `next`, `return` or `throw` of a generator.

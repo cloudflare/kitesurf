@@ -11,6 +11,7 @@ use super::builtin::array_item;
 use super::gen_impl::*;
 use super::*;
 use crate::compiler::bytecode::decode_bx;
+use crate::heap::data::{GEN_FLAG_ASYNC, GEN_FLAG_INITIAL, GEN_FLAG_YIELDSTAR};
 use crate::vm::call::{ERR_MAX_STACK, pop_frame_cleanup, push_generator, push_suspended};
 use crate::vm::frame::{FRAME_COLLECTS, FRAME_FEEDS_LOOP, FRAME_IS_DELEGATE};
 use crate::vm::frame::MAX_CALL_DEPTH;
@@ -171,28 +172,27 @@ fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consume
         return None;
     }
     let data = vm.heap.generators.get_raw(payload)?;
-    let started = match data.state {
-        GeneratorState::SuspendedYield => true,
-        GeneratorState::SuspendedStart => false,
-        _ => return None,
-    };
-    let captured = !data.saved_upvalues.is_empty();
-    let &[closure, argc, pc, reg, _, _, _, delegates, initial, _, ..] = data.saved.as_slice()
-    else {
+    let started = if data.state == GeneratorState::SuspendedYield {
+        true
+    } else if data.state == GeneratorState::SuspendedStart {
+        false
+    } else {
         return None;
     };
-    if data.queue.is_some() || delegates != Value::FALSE || initial != Value::FALSE {
+    if data.flags != 0 {
         return None;
     }
-    let dest = reg.as_i32()? as u8;
+    let captured = data.has_upvalues();
+    let closure = data.closure?;
+    let (pc, argc, dest) = (data.pc, data.argc, data.reg as u8);
     let base = vm.register_top() + 1;
     let place = Place {
-        pc: pc.as_i32()? as u32,
+        pc,
         ret_dst: consumer.dest,
         flags: FRAME_IS_GENERATOR | consumer.flags,
-        ..Place::new(base, usize::from(argc.as_i32()? as u16))
+        ..Place::new(base, usize::from(argc))
     };
-    let frame = push_generator(vm, closure.as_object()?, place)?;
+    let frame = push_generator(vm, closure, place)?;
     vm.regs[base - 1] = Value::from_object(generator);
     if let Some(mut data) = vm
         .heap
@@ -200,8 +200,7 @@ fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consume
         .get_raw_mut_storing(payload, Value::UNDEFINED)
     {
         let registers = &mut vm.regs[base..frame.reg_end as usize];
-        let saved = data.saved.get_mut(GEN_META..);
-        move_back(saved.unwrap_or_default(), registers);
+        move_back(&mut data.saved, registers);
         data.state = GeneratorState::Executing;
     }
     if captured {
@@ -217,12 +216,12 @@ fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consume
 /// Returns `0` on frame switch, `2` for a user iterator, or `-1` to fall back.
 #[inline(never)]
 pub(crate) fn step_object_iter(vm: &mut Vm, word: u32, payload: u32, instr_pc: u32) -> i32 {
-    let arg0 = decode_bx(word);
-    let iter = vm.top_reg_base() + usize::from(arg0 >> 8);
-    let Some(iterator) = vm.regs.get(iter).copied() else {
+    let Some(frame) = vm.frames.last().copied() else {
         return -1;
     };
-    let Some(next) = vm.regs.get(iter + 1).copied() else {
+    let arg0 = decode_bx(word);
+    let iter = frame.reg_base as usize + usize::from(arg0 >> 8);
+    let Some(&[iterator, next]) = vm.regs.get(iter..iter + 2) else {
         return -1;
     };
     let next_id = next.as_object();
@@ -257,6 +256,18 @@ fn is_builtin_next(vm: &Vm, next: Option<ObjectId>) -> bool {
         || Some(id) == intrinsics.generator.next
 }
 
+/// Copies registers into `saved` while checking for GC-managed tags so LLVM keeps an inline
+/// loop instead of `memory.copy` and numeric yields can skip the write barrier.
+#[inline(always)]
+fn save_values(from: &[Value], to: &mut [Value]) -> bool {
+    let mut gc = false;
+    for (&src, dst) in from.iter().zip(to) {
+        *dst = src;
+        gc |= src.is_gc_managed();
+    }
+    gc
+}
+
 /// Runs the `yield` of most generators: its value goes to a spread, a loop or a call right below,
 /// and no closure shares a variable. `None` leaves everything as it was, for `handle_yield`.
 #[inline]
@@ -288,24 +299,32 @@ pub(crate) fn yield_plain(
     }
     let generator = vm.regs.get(base.wrapping_sub(1))?.as_object()?;
     let payload = vm.heap.kind_payload_of(generator).1;
-    let mut data = vm.heap.generators.get_raw_mut_same_bytes(payload)?;
-    let (position, saved) = data.saved.split_first_chunk_mut::<GEN_META>()?;
-    if saved.is_empty() {
+    let mut data = vm
+        .heap
+        .generators
+        .get_raw_mut_storing(payload, Value::UNDEFINED)?;
+    if data.saved.is_empty() {
         // `resume` cuts the registers off, and only `store` makes the list longer again.
         // The next step can then come here.
         return None;
     }
-    move_values(vm.regs.get_mut(base..base + saved.len())?, saved);
-    position[META_PC] = Value::from_i32(instr_pc as i32 + 2);
-    position[META_REG] = Value::from_i32(i32::from(reg));
-    if position[META_YIELDSTAR] != Value::FALSE || !position[META_YIELDED].is_undefined() {
-        position[META_YIELDED] = Value::UNDEFINED;
-        position[META_DELEGATE] = Value::UNDEFINED;
-        position[META_NEXT] = Value::UNDEFINED;
-        position[META_YIELDSTAR] = Value::FALSE;
+    let count = data.saved.len();
+    let gc = save_values(vm.regs.get(base..base + count)?, &mut data.saved);
+    data.pc = instr_pc + 2;
+    data.reg = reg;
+    if data.flags != 0 {
+        data.flags &= GEN_FLAG_ASYNC;
+        if let Some(extra) = data.extra.as_deref_mut() {
+            extra.yielded = Value::UNDEFINED;
+            extra.delegate = Value::UNDEFINED;
+            extra.next = Value::UNDEFINED;
+        }
     }
     data.state = GeneratorState::SuspendedYield;
     drop(data);
+    if gc {
+        vm.heap.generators.note_write(payload);
+    }
     vm.frames.pop();
     if flags & FRAME_FEEDS_LOOP != 0 {
         feed_value(vm, dest, value);
@@ -343,9 +362,9 @@ fn enter(
     // So nothing gets its registers before that.
     vm.regs[base - 1] = Value::from_object(generator);
     let data = vm.heap.generators.get_raw(position.payload);
-    let saved = data.and_then(|data| data.saved.get(GEN_META..));
+    let saved = data.map_or(&[][..], |data| data.saved.as_slice());
     let registers = &mut vm.regs[base..frame.reg_end as usize];
-    restore(registers, saved.unwrap_or_default());
+    restore(registers, saved);
     Some(base)
 }
 
@@ -362,38 +381,24 @@ fn resume(
     let payload = vm.heap.kind_payload_of(generator).1;
     let data = vm.heap.generators.get_raw(payload)?;
     let started = data.state == GeneratorState::SuspendedYield;
-    let captured = !data.saved_upvalues.is_empty();
-    let &[
-        closure,
-        argc,
-        pc,
-        reg,
-        _,
-        iterator,
-        next,
-        delegates,
-        initial,
-        ..,
-    ] = data.saved.as_slice()
-    else {
-        return None;
-    };
-    if initial.as_bool() == Some(true) {
+    let captured = data.has_upvalues();
+    let flags = data.flags;
+    if flags & GEN_FLAG_INITIAL != 0 {
         return None;
     }
-    let dest = reg.as_i32()? as u8;
     let position = Position {
-        closure: closure.as_object()?,
+        closure: data.closure?,
         payload,
-        argc: argc.as_i32()? as u16,
-        pc: pc.as_i32()? as u32,
+        argc: data.argc,
+        pc: data.pc,
     };
-    let base = enter(vm, generator, position, consumer)?;
-    let delegate = (delegates.as_bool() == Some(true)).then_some(Delegate {
-        iterator,
-        next,
+    let dest = data.reg as u8;
+    let delegate = (flags & GEN_FLAG_YIELDSTAR != 0).then_some(Delegate {
+        iterator: data.delegate(),
+        next: data.next_fn(),
         dest,
     });
+    let base = enter(vm, generator, position, consumer)?;
     if let Some(mut data) = vm
         .heap
         .generators
@@ -403,7 +408,7 @@ fn resume(
         // Until its `yield*` ends, a generator does not touch its registers. So the copy
         // stays valid, and the next value of the delegate needs no new one.
         if delegate.is_none() {
-            data.saved.truncate(GEN_META);
+            data.saved.clear();
         }
     }
     if captured {
@@ -418,12 +423,19 @@ fn resume(
 #[inline(never)]
 pub(super) fn reopen_captured(vm: &mut Vm, payload: u32, base: usize) {
     let data = vm.heap.generators.get_raw_mut(payload);
-    let list = data.map(|mut data| core::mem::take(&mut data.saved_upvalues));
+    let list = data.map(|mut data| {
+        data.extra
+            .as_deref_mut()
+            .map(|extra| core::mem::take(&mut extra.saved_upvalues))
+            .unwrap_or_default()
+    });
     let mut list = list.unwrap_or_default();
     upvalue::resume_upvalues(vm, base as u32, &list);
     list.clear();
-    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
-        data.saved_upvalues = list;
+    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload)
+        && let Some(extra) = data.extra.as_deref_mut()
+    {
+        extra.saved_upvalues = list;
     }
 }
 
@@ -432,9 +444,17 @@ pub(super) fn reopen_captured(vm: &mut Vm, payload: u32, base: usize) {
 #[inline(never)]
 pub(super) fn close_captured(vm: &mut Vm, payload: u32, first: usize, reg_base: u32) {
     let data = vm.heap.generators.get_raw_mut(payload);
-    let list = data.map(|mut data| core::mem::take(&mut data.saved_upvalues));
+    let list = data.map(|mut data| {
+        data.extra
+            .as_deref_mut()
+            .map(|extra| core::mem::take(&mut extra.saved_upvalues))
+            .unwrap_or_default()
+    });
     let mut list = list.unwrap_or_default();
     upvalue::suspend_into(vm, reg_base, &mut list);
+    if list.is_empty() {
+        return;
+    }
     let Some(mut data) = vm.heap.generators.get_raw_mut(payload) else {
         return;
     };
@@ -443,7 +463,7 @@ pub(super) fn close_captured(vm: &mut Vm, payload: u32, first: usize, reg_base: 
             *copy = Value::UNDEFINED;
         }
     }
-    data.saved_upvalues = list;
+    data.extra_mut().saved_upvalues = list;
 }
 
 /// Copies the registers of a running generator to its buffer, along with where it continues.
@@ -458,21 +478,26 @@ fn store(vm: &mut Vm, frame: CallFrame, pc: u32, reg: u16, delegate: Option<Dele
     let Some(mut data) = vm.heap.generators.get_raw_mut(payload) else {
         return;
     };
-    let record = delegate.map(|delegate| (delegate.iterator, delegate.next));
-    let (iterator, next) = record.unwrap_or_default();
-    let saved = &mut data.saved;
-    saved.truncate(GEN_META);
-    if let Some(position) = saved.get_mut(META_PC..META_INITIAL) {
-        position.copy_from_slice(&[
-            Value::from_i32(pc as i32),
-            Value::from_i32(i32::from(reg)),
-            Value::UNDEFINED,
-            iterator,
-            next,
-            bool_value(delegate.is_some()),
-        ]);
+    data.saved.clear();
+    data.saved.extend_from_slice(&vm.regs[base..end]);
+    data.pc = pc;
+    data.reg = reg;
+    data.flags = (data.flags & GEN_FLAG_ASYNC)
+        | if delegate.is_some() {
+            GEN_FLAG_YIELDSTAR
+        } else {
+            0
+        };
+    if let Some(delegate) = delegate {
+        let extra = data.extra_mut();
+        extra.yielded = Value::UNDEFINED;
+        extra.delegate = delegate.iterator;
+        extra.next = delegate.next;
+    } else if let Some(extra) = data.extra.as_deref_mut() {
+        extra.yielded = Value::UNDEFINED;
+        extra.delegate = Value::UNDEFINED;
+        extra.next = Value::UNDEFINED;
     }
-    saved.extend_from_slice(&vm.regs[base..end]);
 }
 
 /// Suspends the generator in the top frame and those that wait for it in a `yield*`. The
@@ -481,7 +506,7 @@ fn park(vm: &mut Vm, mut frame: CallFrame) -> CallFrame {
     loop {
         let payload = payload_of(vm, frame);
         if vm.open_upvals_top > frame.reg_base {
-            close_captured(vm, payload, GEN_META, frame.reg_base);
+            close_captured(vm, payload, 0, frame.reg_base);
         }
         if let Some(mut data) = vm
             .heap
@@ -655,7 +680,7 @@ fn begin(
     let data = vm.heap.generators.get_raw(payload);
     // An async generator is an object of the same kind. Its queue tells it apart, also once it
     // has ended, and `next` of plain generators has to refuse it.
-    match data.filter(|data| kind == ObjectKind::Generator && data.queue.is_none()) {
+    match data.filter(|data| kind == ObjectKind::Generator && !data.is_async_queue()) {
         Some(data) if data.state == GeneratorState::Completed => {
             return Ok(ControlFlow::Break(Step::Item(None)));
         }
@@ -724,7 +749,14 @@ fn builtin_item(
     };
     delegate.iterator = Value::from_i32(position.saturating_add(1));
     let payload = payload_of(vm, frame);
-    set_saved_slot(vm, payload, META_DELEGATE, delegate.iterator);
+    if let Some(mut data) = vm
+        .heap
+        .generators
+        .get_raw_mut_storing(payload, Value::UNDEFINED)
+        && let Some(extra) = data.extra.as_deref_mut()
+    {
+        extra.delegate = delegate.iterator;
+    }
     array_item(vm, host, delegate.next, position).map(Step::Item)
 }
 
@@ -735,18 +767,24 @@ pub(super) fn open_array_delegate(
     host: &mut dyn HostHooks<Vm>,
     payload: u32,
 ) -> Result<(), JsError> {
-    let data = vm.heap.generators.get_raw(payload);
-    let record = data.and_then(|data| data.saved.get(META_DELEGATE..=META_NEXT));
-    let Some(&[position, array]) = record else {
-        return Ok(());
-    };
-    let Some(position) = position.as_i32() else {
-        return Ok(());
+    let (position, array) = {
+        let data = vm.heap.generators.get_raw(payload);
+        let Some(data) = data else {
+            return Ok(());
+        };
+        let Some(position) = data.delegate().as_i32() else {
+            return Ok(());
+        };
+        (position, data.next_fn())
     };
     let iterator = crate::builtins::array::iterator_at(vm, host, array, position)?;
     let next = vm.intrinsics.array_iterator.next.map(Value::from_object);
-    set_saved_slot(vm, payload, META_DELEGATE, iterator);
-    set_saved_slot(vm, payload, META_NEXT, next.unwrap_or_default());
+    if let Some(mut data) = vm.heap.generators.get_raw_mut_same_bytes(payload)
+        && let Some(extra) = data.extra.as_deref_mut()
+    {
+        extra.delegate = iterator;
+        extra.next = next.unwrap_or_default();
+    }
     Ok(())
 }
 

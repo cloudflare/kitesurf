@@ -225,7 +225,7 @@ fn unpark(vm: &mut Vm, record: ObjectId) -> Result<usize, JsError> {
         );
         data.saved.clear();
         data.state = GeneratorState::Executing;
-        captures = !data.saved_upvalues.is_empty();
+        captures = data.has_upvalues();
     }
     if captures {
         reopen_captured(vm, index, base);

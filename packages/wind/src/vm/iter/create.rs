@@ -9,6 +9,12 @@ use super::gen_impl::*;
 use super::*;
 use crate::builtins::object::own_entry;
 
+pub(super) fn plain_proto(vm: &mut Vm, closure: ObjectId) -> Option<ObjectId> {
+    let shared = vm.intrinsics.generator.proto?;
+    let proto = crate::vm::instance_of::constructor_prototype(vm, closure)??;
+    (vm.heap.proto_of(proto) == Some(shared)).then_some(proto)
+}
+
 /// Creates the generator of a function whose parameters need no code of their own. `None` is
 /// for all others, and for functions whose `prototype` is not the one they started with.
 pub(super) fn create_plain(
@@ -23,14 +29,9 @@ pub(super) fn create_plain(
     if chunk_is_async(vm, chunk) || iter_gen::prologue_of(vm, chunk)?.end != 0 {
         return None;
     }
-    let shared = vm.intrinsics.generator.proto?;
-    let proto = crate::vm::instance_of::constructor_prototype(vm, closure)??;
-    if vm.heap.proto_of(proto) != Some(shared) {
-        return None;
-    }
-    let size = GEN_META + chunk_max_regs(vm, chunk).max(args.len() + 1);
+    let proto = plain_proto(vm, closure)?;
+    let size = chunk_max_regs(vm, chunk).max(args.len() + 1);
     let mut saved = Vec::with_capacity(size);
-    push_meta(&mut saved, closure, argc, empty_meta(0));
     saved.push(this);
     saved.extend_from_slice(args);
     saved.resize(size, Value::UNDEFINED);
@@ -45,6 +46,8 @@ pub(super) fn create_plain(
     let id = vm.rooted_alloc_object(SlabClass::Class0, header);
     vm.exit_roots(roots);
     let payload = vm.heap.generators.alloc_raw(GeneratorData {
+        argc,
+        closure: Some(closure),
         saved,
         ..GeneratorData::default()
     });

@@ -242,12 +242,20 @@ impl Trace for NativeSlots {
 
 impl Trace for GeneratorData {
     fn trace(&self, edges: &mut impl Edges) {
-        self.saved.trace(edges);
-        for &(_, upvalue) in &self.saved_upvalues {
-            edges.upvalue(upvalue);
+        if let Some(closure) = self.closure {
+            edges.value(Value::from_object(closure));
         }
-        if let Some(queue) = &self.queue {
-            queue.visit(&mut |value| edges.value(value));
+        self.saved.trace(edges);
+        if let Some(extra) = self.extra.as_deref() {
+            edges.value(extra.yielded);
+            edges.value(extra.delegate);
+            edges.value(extra.next);
+            for &(_, upvalue) in &extra.saved_upvalues {
+                edges.upvalue(upvalue);
+            }
+            if let Some(queue) = &extra.queue {
+                queue.visit(&mut |value| edges.value(value));
+            }
         }
     }
 }

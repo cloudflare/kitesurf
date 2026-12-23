@@ -9,6 +9,7 @@ use super::gen_impl::*;
 use super::*;
 use crate::builtins::promise::{await_value, new_promise, reject_promise, resolve_promise};
 use crate::builtins::with_roots;
+use crate::heap::data::GEN_FLAG_ASYNC;
 use crate::heap::{AsyncQueue, AsyncRequest, AsyncStage, AsyncState, Completion, Reaction};
 use crate::vm::{VmRunGuard, caught_value};
 
@@ -24,7 +25,13 @@ enum Stop {
 
 fn queue(vm: &Vm, generator: ObjectId) -> Option<&AsyncQueue> {
     let payload = vm.heap.header(generator).payload as u32;
-    vm.heap.generators.get_raw(payload)?.queue.as_deref()
+    vm.heap
+        .generators
+        .get_raw(payload)?
+        .extra
+        .as_deref()?
+        .queue
+        .as_ref()
 }
 
 /// Changes the queue through a closure, because the arena counts the buffers of a record
@@ -36,7 +43,7 @@ fn update_queue<T>(
 ) -> Option<T> {
     let payload = vm.heap.header(generator).payload as u32;
     let mut data = vm.heap.generators.get_raw_mut(payload)?;
-    data.queue.as_deref_mut().map(change)
+    data.extra.as_deref_mut()?.queue.as_mut().map(change)
 }
 
 fn set_state(vm: &mut Vm, generator: ObjectId, state: AsyncState) {
@@ -54,7 +61,8 @@ pub(super) fn make_async(vm: &mut Vm, generator: Value) -> Value {
     if let Some(id) = generator.as_object() {
         let payload = vm.heap.header(id).payload as u32;
         if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
-            data.queue = Some(Box::default());
+            data.flags |= GEN_FLAG_ASYNC;
+            data.extra_mut().queue = Some(AsyncQueue::default());
         }
     }
     generator
@@ -202,7 +210,11 @@ fn drain(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) {
         };
         settle_request(vm, host, generator, outcome, true);
     }
-    set_state(vm, generator, AsyncState::Completed);
+    let payload = vm.heap.header(generator).payload as u32;
+    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
+        data.saved = Vec::new();
+        data.extra = None;
+    }
 }
 
 /// Continues after an awaited promise settled. The job that calls this has opened a root
@@ -233,7 +245,13 @@ fn add_request(
     request: AsyncRequest,
 ) {
     let completion = request.completion;
-    let state = update_queue(vm, generator, |queue| {
+    let payload = vm.heap.header(generator).payload as u32;
+    let state = vm.heap.generators.get_raw_mut(payload).map(|mut data| {
+        let queue = data.extra_mut().queue.get_or_insert_with(|| {
+            let mut queue = AsyncQueue::default();
+            queue.state = AsyncState::Completed;
+            queue
+        });
         queue.push(request);
         queue.state
     });
@@ -261,7 +279,7 @@ fn is_async_generator(vm: &Vm, value: Value) -> Option<ObjectId> {
     let id = value.as_object()?;
     let (kind, payload) = vm.heap.kind_payload_of(id);
     let data = (kind == ObjectKind::Generator).then(|| vm.heap.generators.get_raw(payload));
-    data.flatten()?.queue.is_some().then_some(id)
+    data.flatten()?.is_async_queue().then_some(id)
 }
 
 fn call(
