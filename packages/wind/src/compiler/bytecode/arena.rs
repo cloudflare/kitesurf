@@ -305,7 +305,8 @@ impl ChunkArena {
                 stub.entry = Entry::default();
             }
             self.renew_constants(target);
-            self.note_eviction();
+            // Cached getter targets never name a stub, so replacing one keeps their bodies
+            // and entries valid; only eviction and sweep invalidate cached code.
         }
         if let Some(body) = self.get_mut(target).and_then(|c| c.as_resident_mut()) {
             body.flags.0 |= ChunkFlags::HAS_RUN;
