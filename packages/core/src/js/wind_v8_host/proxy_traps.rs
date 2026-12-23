@@ -17,6 +17,7 @@ use super::convert::{
     global_value, key_to_wind, prop_named, proxy_value_for_target, v8_to_wind_in, wind_to_v8_in,
     with_active_host,
 };
+use super::glue::{self, DescriptorFields};
 use super::handles::{SharedRef, VmSwap};
 
 pub(super) fn reflect_call(
@@ -146,39 +147,22 @@ pub(super) fn function_prototype_method(
     None
 }
 
-fn set_field(object: &Object, name: &str, value: &JsValue) {
-    let _ = Reflect::set(object, &JsValue::from_str(name), value);
-}
-
 pub(super) fn descriptor_to_v8(
     desc: PropDesc,
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     shared: &SharedRef,
 ) -> JsValue {
-    let object = Object::new();
-    if let Some(value) = desc.value {
-        let v8 = wind_to_v8_in(vm, host, shared, value, 0);
-        set_field(&object, "value", &v8);
-    }
-    if let Some(get) = desc.get {
-        let v8 = wind_to_v8_in(vm, host, shared, get, 0);
-        set_field(&object, "get", &v8);
-    }
-    if let Some(set) = desc.set {
-        let v8 = wind_to_v8_in(vm, host, shared, set, 0);
-        set_field(&object, "set", &v8);
-    }
-    if let Some(writable) = desc.writable {
-        set_field(&object, "writable", &JsValue::from_bool(writable));
-    }
-    if let Some(enumerable) = desc.enumerable {
-        set_field(&object, "enumerable", &JsValue::from_bool(enumerable));
-    }
-    if let Some(configurable) = desc.configurable {
-        set_field(&object, "configurable", &JsValue::from_bool(configurable));
-    }
-    object.into()
+    let mut convert =
+        |field: Option<Value>| field.map(|value| wind_to_v8_in(vm, &mut *host, shared, value, 0));
+    glue::descriptor(&DescriptorFields {
+        value: convert(desc.value),
+        get: convert(desc.get),
+        set: convert(desc.set),
+        writable: desc.writable,
+        enumerable: desc.enumerable,
+        configurable: desc.configurable,
+    })
 }
 
 fn desc_field(desc: &JsValue, name: &str) -> JsValue {
@@ -587,7 +571,7 @@ pub(super) fn proxy_gopd(shared: &SharedRef, target: &JsValue, key: &JsValue) ->
         let desc = get_own_property_desc(vm, host, value, key_wind)
             .ok()
             .flatten();
-        if key.as_string().as_deref() == Some("prototype") && target.is_function() {
+        if target.is_function() && key.as_string().as_deref() == Some("prototype") {
             return prototype_descriptor_on_shell(target, desc, vm, host, shared);
         }
         let Some(desc) = desc else {

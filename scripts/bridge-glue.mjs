@@ -63,6 +63,25 @@ function __ks_bridge_get(target, key, receiver, hasReceiver, wantsFlags) {
 function __ks_bridge_read_flags() {
   return __ksReadFlags;
 }
+function __ks_bridge_descriptor(fields, value, get, set) {
+  // Most properties are plain data with all four fields.
+  if ((fields & 0x157) === 0x151) {
+    return {
+      value,
+      writable: (fields & 8) !== 0,
+      enumerable: (fields & 32) !== 0,
+      configurable: (fields & 128) !== 0,
+    };
+  }
+  const desc = {};
+  if (fields & 1) desc.value = value;
+  if (fields & 2) desc.get = get;
+  if (fields & 4) desc.set = set;
+  if (fields & 16) desc.writable = (fields & 8) !== 0;
+  if (fields & 64) desc.enumerable = (fields & 32) !== 0;
+  if (fields & 256) desc.configurable = (fields & 128) !== 0;
+  return desc;
+}
 function __ks_bridge_call(method, receiver, count, a, b, c) {
   const args = count === 0 ? [] : count === 1 ? [a] : count === 2 ? [a, b] : [a, b, c];
   return __ksCapturedApply(method, receiver, args);

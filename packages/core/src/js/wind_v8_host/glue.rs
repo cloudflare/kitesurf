@@ -34,6 +34,12 @@ extern "C" {
         wants_flags: bool,
     ) -> Result<JsValue, JsValue>;
     fn __ks_bridge_read_flags() -> u32;
+    fn __ks_bridge_descriptor(
+        fields: u32,
+        value: &JsValue,
+        get: &JsValue,
+        set: &JsValue,
+    ) -> JsValue;
     #[wasm_bindgen(catch)]
     fn __ks_bridge_call(
         method: &JsValue,
@@ -124,6 +130,36 @@ pub(super) fn get_with_info(
         ..HostPropInfo::default()
     };
     (value, info)
+}
+
+/// The parts of a property descriptor. A field that is `None` is left out of the object.
+#[derive(Default)]
+pub(super) struct DescriptorFields {
+    pub value: Option<JsValue>,
+    pub get: Option<JsValue>,
+    pub set: Option<JsValue>,
+    pub writable: Option<bool>,
+    pub enumerable: Option<bool>,
+    pub configurable: Option<bool>,
+}
+
+/// Builds a V8 property descriptor.
+pub(super) fn descriptor(fields: &DescriptorFields) -> JsValue {
+    let none = JsValue::UNDEFINED;
+    // Each flag has one bit for its value and the next one for being there.
+    let flag = |value: Option<bool>, bit: u32| value.map_or(0, |on| bit * 2 + bit * u32::from(on));
+    let bits = u32::from(fields.value.is_some())
+        | u32::from(fields.get.is_some()) * 2
+        | u32::from(fields.set.is_some()) * 4
+        | flag(fields.writable, 8)
+        | flag(fields.enumerable, 32)
+        | flag(fields.configurable, 128);
+    __ks_bridge_descriptor(
+        bits,
+        fields.value.as_ref().unwrap_or(&none),
+        fields.get.as_ref().unwrap_or(&none),
+        fields.set.as_ref().unwrap_or(&none),
+    )
 }
 
 pub(super) fn call(
