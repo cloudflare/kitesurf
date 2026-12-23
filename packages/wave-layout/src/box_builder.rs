@@ -2433,6 +2433,14 @@ fn image_without_picture(doc: &Document, node: NodeId, el: &ElementData) -> bool
     }
 }
 
+fn is_lazy_image(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    el.ns.is_html()
+        && &*el.local_name == "img"
+        && doc
+            .attr(node, &LocalName::from("loading"))
+            .is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
+}
+
 fn image_alt_text(doc: &Document, node: NodeId) -> Option<&str> {
     let el = doc.element(node)?;
     if !el.ns.is_html() {
@@ -2576,6 +2584,12 @@ fn populate_replaced_metadata(
             populate_image_without_picture(doc, node, meta);
             true
         }
+        Some(ReplacedData::Image(image)) if !image.loaded && is_lazy_image(doc, node, el) => {
+            meta.natural_width = Some(0.0);
+            meta.natural_height = Some(0.0);
+            meta.aspect_ratio = None;
+            true
+        }
         Some(ReplacedData::Image(image)) => {
             let zoom = doc
                 .with_computed_style(node, |cv| cv.effective_zoom.value())
@@ -2626,6 +2640,12 @@ fn populate_replaced_metadata(
         }
         None if image_no_picture => {
             populate_image_without_picture(doc, node, meta);
+            true
+        }
+        None if is_lazy_image(doc, node, el) => {
+            meta.natural_width = Some(0.0);
+            meta.natural_height = Some(0.0);
+            meta.aspect_ratio = None;
             true
         }
         None => {

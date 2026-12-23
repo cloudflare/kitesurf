@@ -197,3 +197,96 @@ fn setting_alt_later_rebuilds_the_box() {
         "alt set later box {got:?}, want one 20px line"
     );
 }
+
+#[test]
+fn failed_image_in_flex_column_uses_clamped_width_for_ratio_height() {
+    let dom = laid_out(concat!(
+        "<div id=f0 style='display:flex;flex-direction:column;align-items:flex-start;width:300px'>",
+        "<img id=i0 src='/nope.png' alt='' width=1000 height=200 style='height:auto;max-width:100%'>",
+        "</div>",
+        "<div id=f1 style='display:flex;flex-direction:column;align-items:flex-start;width:300px'>",
+        "<img id=i1 src='/nope.png' alt='tt' width=1000 height=200 style='height:auto;max-width:100%'>",
+        "</div>",
+        "<div id=f2 style='display:flex;flex-direction:column;align-items:flex-start;width:300px'>",
+        "<img id=i2 src='/nope.png' width=1000 height=200 style='height:auto;max-width:100%'>",
+        "</div>",
+        "<div id=f3 style='display:flex;flex-direction:column;align-items:stretch;width:300px'>",
+        "<img id=i3 src='/nope.png' alt='' width=1000 height=200 style='height:auto;max-width:100%'>",
+        "</div>",
+        "<div id=f4 style='display:flex;flex-direction:column;align-items:flex-start;width:50px'>",
+        "<img id=i4 src='/nope.png' alt='' width=1000 height=200 style='height:auto;max-width:100%'>",
+        "</div>",
+        "<div style='display:flex;flex-direction:column;align-items:flex-start;width:300px'>",
+        "<img id=explicit src='/nope.png' alt='' width=1000 height=200 style='height:80px;max-width:100%'>",
+        "<img id=maxh src='/nope.png' alt='' width=1000 height=200 style='height:auto;max-width:100%;max-height:40px'>",
+        "<img id=minh src='/nope.png' alt='' width=1000 height=200 style='height:auto;max-width:100%;min-height:80px'>",
+        "</div>",
+    ));
+    assert!(dom.deliver_resource_error(1));
+    dom.resolve_layout();
+    for sel in ["#f0", "#i0", "#f1", "#i1", "#f2", "#i2", "#f3", "#i3"] {
+        assert_size(&dom, sel, [300.0, 60.0], "flex column ratio height");
+    }
+    assert_size(&dom, "#f4", [50.0, 10.0], "narrow flex column container");
+    assert_size(&dom, "#i4", [50.0, 10.0], "narrow flex column item");
+    assert_size(&dom, "#explicit", [300.0, 80.0], "explicit height");
+    assert_size(&dom, "#maxh", [300.0, 40.0], "max-height clamp");
+    assert_size(&dom, "#minh", [300.0, 80.0], "min-height clamp");
+}
+
+#[test]
+fn failed_image_in_auto_grid_track_uses_attribute_max_content_width() {
+    let dom = laid_out(concat!(
+        "<div style='display:grid;width:300px'>",
+        "<img id=noalt src='/nope.png' width=1000 height=200 style='height:auto;max-width:100%'>",
+        "</div>",
+        "<div style='display:grid;width:300px'>",
+        "<img id=empty src='/nope.png' alt='' width=1000 height=200 style='height:auto;max-width:100%'>",
+        "</div>",
+        "<div style='display:grid;width:300px'>",
+        "<img id=alt src='/nope.png' alt='tt' width=1000 height=200 style='height:auto;max-width:100%'>",
+        "</div>",
+        "<div style='display:grid;grid-template-columns:auto 1fr;width:300px'>",
+        "<div id=auto_item style='width:100px;height:20px'></div>",
+        "<div id=fr_item style='height:20px'></div>",
+        "</div>",
+    ));
+    assert!(dom.deliver_resource_error(1));
+    dom.resolve_layout();
+    for sel in ["#noalt", "#empty", "#alt"] {
+        assert_size(&dom, sel, [1000.0, 200.0], "auto grid track max-content");
+    }
+    assert_size(&dom, "#auto_item", [100.0, 20.0], "definite auto track");
+    assert_size(&dom, "#fr_item", [200.0, 20.0], "1fr track");
+}
+
+#[test]
+fn unfetched_lazy_image_reserves_attribute_box_and_zero_without_sizes() {
+    let dom = laid_out(concat!(
+        "<div style='width:300px'>",
+        "<img id=d15 src='/a.png' loading=lazy alt='tt' width=192 height=108 style='width:100%;height:auto'>",
+        "</div>",
+        "<div style='width:300px'>",
+        "<img id=d16 src='/b.png' loading=lazy alt='tt' width=192 height=108>",
+        "</div>",
+        "<div style='width:300px'>",
+        "<img id=d17 src='/c.png' loading=lazy style='width:100%;height:auto'>",
+        "</div>",
+        "<div style='width:300px'>",
+        "<img id=plain src='/d.png' loading=lazy>",
+        "</div>",
+    ));
+    assert_size(&dom, "#d15", [300.0, 168.75], "unfetched lazy ratio");
+    assert_size(&dom, "#d16", [192.0, 108.0], "unfetched lazy attrs");
+    assert_size(&dom, "#d17", [300.0, 0.0], "unfetched lazy width:100% only");
+    assert_size(&dom, "#plain", [0.0, 0.0], "unfetched lazy no sizes");
+    assert!(dom.deliver_resource_error(1));
+    dom.resolve_layout();
+    let failed = rect(&dom, "#d15");
+    assert!(
+        (failed[3] - 20.0).abs() < 0.1 && failed[2] > 0.0 && failed[2] < 300.0,
+        "failed lazy image box {failed:?}, want alt text line"
+    );
+    assert_size(&dom, "#d16", [192.0, 108.0], "still unfetched");
+    assert_size(&dom, "#d17", [300.0, 0.0], "still unfetched");
+}

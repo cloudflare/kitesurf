@@ -999,7 +999,10 @@ mod helpers {
             style.flex_basis.calc_size_auto(auto_basis, main_pb, sizing, main_basis)
         }
         else if let Some(value) = main_prop { value }
-        else if let (Some(ratio), Some(cross)) = (ratio, cross_prop.or(stretched_cross)) { if cfg.is_row { cross * ratio } else { cross / ratio } }
+        else if let (Some(ratio), Some(cross)) = (ratio, cross_prop.or(stretched_cross)) {
+            let cross = clamp_size(cross, min_cross, max_cross);
+            if cfg.is_row { cross * ratio } else { cross / ratio }
+        }
         else if ortho { ortho_main.max(0.0) }
         else if cfg.is_row && fills_available && main_style.is_auto_sizing() {
             let auto = (cfg.content_inline - main_pb - margin_sum(main_margin)).max(0.0);
@@ -1046,7 +1049,14 @@ mod helpers {
             let content_h = if ortho { ortho_main.max(0.0) } else if has_content {
                 column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried)
             } else { 0.0 };
-            let content_h = content_h.min(max_main).min(main_prop.unwrap_or(f32::INFINITY));
+            let transferred = ratio
+                .zip(cross_prop.or(stretched_cross))
+                .map(|(ratio, cross)| clamp_size(cross, min_cross, max_cross) / ratio)
+                .unwrap_or(f32::INFINITY);
+            let content_h = content_h
+                .min(max_main)
+                .min(main_prop.unwrap_or(f32::INFINITY))
+                .min(transferred);
             min_main = min_main.max(content_h);
         }
         if min_intrinsic && !cfg.is_row {
