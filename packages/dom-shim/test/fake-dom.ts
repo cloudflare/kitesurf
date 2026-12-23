@@ -73,6 +73,7 @@ export class FakeDom {
   static live = 0;
   nodes: FakeNode[] = [];
   shadowRoots = new Map<number, number>();
+  droppedNodes = new Set<number>();
   freed = false;
   constructor(html = "") {
     FakeDom.live++;
@@ -125,7 +126,7 @@ export class FakeDom {
   }
   nodeInfo(id: number): (Omit<FakeNode, "parent" | "children"> & { namespaceURI: string }) | null {
     const node = this.nodes[id];
-    if (!node) return null;
+    if (!node || this.droppedNodes.has(id)) return null;
     const { nodeType, nodeName, localName, nodeValue, attributes } = node;
     const namespaceURI = nodeType === ELEMENT_NODE ? HTML_NS : "";
     return { nodeType, nodeName, localName, nodeValue, attributes, namespaceURI };
@@ -134,7 +135,8 @@ export class FakeDom {
     return this.nodeInfo(id);
   }
   attributeList(id: number): { attributes: string[]; attributeNamespaces: string[] } {
-    return { attributes: this.nodes[id]?.attributes.slice() ?? [], attributeNamespaces: [] };
+    const attributes = this.droppedNodes.has(id) ? [] : (this.nodes[id]?.attributes.slice() ?? []);
+    return { attributes, attributeNamespaces: [] };
   }
   setAttribute(id: number, name: string, value: string): boolean {
     const at = this.attributeIndex(id, name);
@@ -222,10 +224,10 @@ export class FakeDom {
     return node.nodeValue + node.children.map((child) => this.textContent(child)).join("");
   }
   parentId(id: number): number {
-    return this.nodes[id]?.parent ?? -1;
+    return this.droppedNodes.has(id) ? -1 : (this.nodes[id]?.parent ?? -1);
   }
   childIds(id: number): number[] {
-    return this.nodes[id]?.children.slice() ?? [];
+    return this.droppedNodes.has(id) ? [] : (this.nodes[id]?.children.slice() ?? []);
   }
   elementChildIds(id: number): number[] {
     return this.childIds(id).filter((child) => this.nodes[child].nodeType === ELEMENT_NODE);
@@ -273,6 +275,7 @@ export class FakeDom {
     return current >= 0;
   }
   descendantsOf(id: number): number[] {
+    if (this.droppedNodes.has(id)) return [];
     return this.childIds(id).flatMap((child) => [child, ...this.descendantsOf(child)]);
   }
   private withShadowTrees(id: number): number[] {
@@ -600,5 +603,97 @@ export class FakeDom {
   }
   dropNode(id: number): boolean {
     return this.removeNode(id);
+  }
+  private isDetachedRoot(id: number): boolean {
+    if (id === 0 || !this.nodes[id] || this.droppedNodes.has(id)) return false;
+    if (this.nodes[id].parent >= 0) return false;
+    for (const shadow of this.shadowRoots.values()) if (shadow === id) return false;
+    return true;
+  }
+  private pushSubtreeChildren(id: number, stack: number[]): void {
+    for (const child of this.childIds(id)) stack.push(child);
+    const shadow = this.shadowRoots.get(id);
+    if (shadow !== undefined) stack.push(shadow);
+  }
+  private hasUnprefixedId(id: number): boolean {
+    const at = this.attributeIndex(id, "id");
+    return at >= 0 && this.nodes[id].attributes[at + 1] !== "";
+  }
+  reclaimCandidates(roots: Uint32Array, maxIds: number): Uint32Array {
+    const out = [0];
+    if (roots.length === 0) return Uint32Array.from(out);
+    const flagGone = 1 << 29;
+    const flagHasNames = 1 << 30;
+    const flagOverflow = 0x8000_0000;
+    const maxVisit = 16_384;
+    let emitted = 0;
+    let visited = 0;
+    let processed = 0;
+    for (let index = 0; index < roots.length; index++) {
+      if (index > 0 && (emitted >= maxIds || visited >= maxVisit)) break;
+      const extRoot = roots[index];
+      if (!this.isDetachedRoot(extRoot)) {
+        out.push(extRoot, flagGone);
+        processed++;
+        continue;
+      }
+      const stack = [extRoot];
+      const rootIds: number[] = [];
+      let hasNames = false;
+      let overflowed = false;
+      let rootVisited = 0;
+      while (stack.length > 0) {
+        const id = stack.pop()!;
+        rootVisited++;
+        if (this.hasUnprefixedId(id)) hasNames = true;
+        if (rootIds.length >= maxIds) {
+          overflowed = true;
+          break;
+        }
+        rootIds.push(id);
+        this.pushSubtreeChildren(id, stack);
+      }
+      if (overflowed) {
+        if (index > 0) break;
+        out.push(extRoot, flagOverflow);
+        processed++;
+        break;
+      }
+      if (index > 0 && emitted + rootIds.length > maxIds) break;
+      let meta = rootIds.length;
+      if (hasNames) meta |= flagHasNames;
+      out.push(extRoot, meta, ...rootIds);
+      emitted += rootIds.length;
+      visited += rootVisited;
+      processed++;
+    }
+    out[0] = processed;
+    return Uint32Array.from(out);
+  }
+  dropDetachedRoots(roots: Uint32Array): Uint32Array {
+    const seen = new Set<number>();
+    const resolved: number[] = [];
+    for (const ext of roots) {
+      if (this.nodes[ext] && !this.droppedNodes.has(ext) && !seen.has(ext)) {
+        seen.add(ext);
+        resolved.push(ext);
+      }
+    }
+    const dropped: number[] = [];
+    for (const root of resolved) {
+      if (!this.isDetachedRoot(root)) continue;
+      const stack = [root];
+      while (stack.length > 0) {
+        const id = stack.pop()!;
+        this.pushSubtreeChildren(id, stack);
+        this.droppedNodes.add(id);
+        this.pendingDroppedCleanup(id);
+      }
+      dropped.push(root);
+    }
+    return Uint32Array.from(dropped);
+  }
+  private pendingDroppedCleanup(id: number): void {
+    this.shadowRoots.delete(id);
   }
 }

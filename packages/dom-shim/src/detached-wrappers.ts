@@ -5,16 +5,19 @@
 // Moves detached-tree wrappers to weak storage and reclaims wasm nodes after collection.
 
 import type { DomHandle } from "../../core/pkg/kitesurf_core";
-import { dropUnwrappedSubtrees } from "./node-base.js";
+import { dropUnwrappedSubtree } from "./node-base.js";
 import {
   adoptedWrappers,
   cache,
+  forgetNodeIds,
+  hasLiveWrapper,
   hostIdToDoc,
   postMutationHooks,
   weakAdoptedWrappers,
   weakWrappers,
 } from "./registries.js";
 import { DOCUMENT_ID, dom, registerDocumentResetHook } from "./state.js";
+import { captureNamedGlobals, forgetCapturedNamedGlobals } from "./window.js";
 
 // All demoted wrappers of one detached tree share one WeakRef and live or die together.
 type GroupMembers = Array<object | undefined>;
@@ -45,6 +48,14 @@ const SWEEP_DELAY_MS = 1000;
 const SWEEP_CHUNK = 2048;
 const SWEEP_BUDGET_MS = 2;
 const DEMOTED_ROOTS_CLEAR_THRESHOLD = 50_000;
+const RECLAIM_BATCH = 256;
+const RECLAIM_MAX_IDS = 16_384;
+const RECLAIM_BUDGET_MS = 2;
+const RECLAIM_FLAG_PENDING = 1 << 28;
+const RECLAIM_FLAG_GONE = 1 << 29;
+const RECLAIM_FLAG_HAS_NAMES = 1 << 30;
+const RECLAIM_FLAG_OVERFLOW = 0x8000_0000;
+const RECLAIM_COUNT_MASK = 0x0fff_ffff;
 
 // One node can have a different wrapper in each store. Both join its tree's group, so a script that
 // holds one of them also keeps the other, with whatever state it has.
@@ -55,6 +66,12 @@ const stores: WrapperStore[] = [
 const groupOf = new WeakMap<object, GroupMembers>();
 const liveGroups = new Map<number, WeakRef<GroupMembers>>();
 const demotedRoots = new Set<number>();
+const pendingReclaim: number[] = [];
+// Roots skipped for a pending image retry on the next sweep.
+const retryReclaim = new Set<number>();
+// Roots with a living wrapper retry only after another group is collected.
+const heldReclaim = new Set<number>();
+let reclaimScheduled = false;
 const registry =
   typeof FinalizationRegistry === "function" && typeof WeakRef === "function"
     ? new FinalizationRegistry<number>(reclaim)
@@ -88,6 +105,10 @@ function cancelScheduledSweep(): void {
 registerDocumentResetHook(() => {
   demotedRoots.clear();
   liveGroups.clear();
+  pendingReclaim.length = 0;
+  retryReclaim.clear();
+  heldReclaim.clear();
+  reclaimScheduled = false;
   cancelScheduledSweep();
 });
 
@@ -219,8 +240,20 @@ function demoteChunk(
   return moved;
 }
 
+function requeueSkippedReclaims(): void {
+  if (retryReclaim.size > 0) {
+    for (const root of retryReclaim) pendingReclaim.push(root);
+    retryReclaim.clear();
+  }
+  if (pendingReclaim.length > 0 && !reclaimScheduled) {
+    reclaimScheduled = true;
+    queueMicrotask(flushReclaim);
+  }
+}
+
 export function sweepDetachedWrappers(): number {
   if (!registry) return 0;
+  requeueSkippedReclaims();
   cancelScheduledSweep();
   const { ids, includeAdopted } = collectSweepCandidates();
   if (ids.length === 0) return 0;
@@ -239,6 +272,7 @@ function sweepScheduled(): void {
     return;
   }
   if (sweepQueue === null) {
+    requeueSkippedReclaims();
     if (hasPendingImages()) {
       sweepDetachedWrappers();
       return;
@@ -302,21 +336,165 @@ function reclaim(root: number): void {
     if (liveRef.deref() !== undefined) return;
     liveGroups.delete(root);
   }
-  demotedRoots.delete(root);
   stats.groupsCollected++;
-  try {
-    if (rootsOf([root])[0] !== root) return;
-    const ids = [root, ...Array.from(dom.descendantsOf(root))];
-    if (ids.some((id) => imageLoading(id))) return;
-    if (dropUnwrappedSubtrees([root]) > 0) stats.reclaimed++;
-  } catch {
-    stats.failures++;
+  retryReclaim.delete(root);
+  heldReclaim.delete(root);
+  if (heldReclaim.size > 0) {
+    for (const held of heldReclaim) pendingReclaim.push(held);
+    heldReclaim.clear();
+  }
+  pendingReclaim.push(root);
+  if (!reclaimScheduled) {
+    reclaimScheduled = true;
+    queueMicrotask(flushReclaim);
+  }
+}
+
+function takeReclaimBatch(): number[] {
+  const batch: number[] = [];
+  let read = 0;
+  while (read < pendingReclaim.length && batch.length < RECLAIM_BATCH) {
+    const root = pendingReclaim[read++];
+    const liveRef = liveGroups.get(root);
+    if (liveRef !== undefined) {
+      if (liveRef.deref() !== undefined) continue;
+      liveGroups.delete(root);
+    }
+    batch.push(root);
+  }
+  if (read > 0) pendingReclaim.splice(0, read);
+  return batch;
+}
+
+function subtreeHasLiveWrapper(
+  packed: number[] | Uint32Array,
+  start: number,
+  end: number,
+): boolean {
+  for (let i = start; i < end; i++) {
+    if (hasLiveWrapper(packed[i])) return true;
+  }
+  return false;
+}
+
+function parseReclaimEntries(
+  packed: number[] | Uint32Array,
+  toDrop: number[],
+  subtrees: Map<number, { ids: Iterable<number>; names: string[] | null }>,
+  overflowRoots: number[],
+): void {
+  let pos = 1;
+  while (pos + 1 < packed.length) {
+    const root = packed[pos++];
+    const meta = packed[pos++];
+    if ((meta & RECLAIM_FLAG_GONE) !== 0) {
+      demotedRoots.delete(root);
+      retryReclaim.delete(root);
+      heldReclaim.delete(root);
+      continue;
+    }
+    if ((meta & RECLAIM_FLAG_PENDING) !== 0) {
+      retryReclaim.add(root);
+      heldReclaim.delete(root);
+      continue;
+    }
+    if ((meta & RECLAIM_FLAG_OVERFLOW) !== 0) {
+      overflowRoots.push(root);
+      continue;
+    }
+    const count = meta & RECLAIM_COUNT_MASK;
+    const end = pos + count;
+    if (subtreeHasLiveWrapper(packed, pos, end)) {
+      heldReclaim.add(root);
+      retryReclaim.delete(root);
+    } else {
+      const ids =
+        packed instanceof Uint32Array ? packed.subarray(pos, end) : packed.slice(pos, end);
+      const names = (meta & RECLAIM_FLAG_HAS_NAMES) !== 0 ? captureNamedGlobals(root, ids) : null;
+      toDrop.push(root);
+      subtrees.set(root, { ids, names });
+    }
+    pos = end;
+  }
+}
+
+function finishDroppedRoots(
+  toDrop: number[],
+  subtrees: Map<number, { ids: Iterable<number>; names: string[] | null }>,
+): void {
+  if (toDrop.length === 0) return;
+  const droppedRoots = dom.dropDetachedRoots(Uint32Array.from(toDrop));
+  const allDropped = droppedRoots.length === toDrop.length;
+  const droppedSet = allDropped ? null : new Set<number>(droppedRoots);
+  for (const root of droppedRoots) {
+    demotedRoots.delete(root);
+    retryReclaim.delete(root);
+    heldReclaim.delete(root);
+    const entry = subtrees.get(root);
+    if (entry) {
+      forgetNodeIds(entry.ids);
+      if (entry.names && entry.names.length > 0) forgetCapturedNamedGlobals(entry.names);
+    }
+    stats.reclaimed++;
+  }
+  if (droppedSet === null) return;
+  for (const root of toDrop) {
+    if (droppedSet.has(root)) continue;
+    retryReclaim.add(root);
+    heldReclaim.delete(root);
+  }
+}
+
+function finishOverflowRoots(overflowRoots: number[]): void {
+  for (const root of overflowRoots) {
+    if (dropUnwrappedSubtree(root)) {
+      demotedRoots.delete(root);
+      retryReclaim.delete(root);
+      heldReclaim.delete(root);
+      stats.reclaimed++;
+    } else {
+      heldReclaim.add(root);
+      retryReclaim.delete(root);
+    }
+  }
+}
+
+function flushReclaim(): void {
+  reclaimScheduled = false;
+  const start = nowMs();
+  while (pendingReclaim.length > 0) {
+    try {
+      const batch = takeReclaimBatch();
+      if (batch.length === 0) continue;
+      const packed = dom.reclaimCandidates(Uint32Array.from(batch), RECLAIM_MAX_IDS);
+      const processed = packed[0] ?? 0;
+      if (processed < batch.length) {
+        pendingReclaim.splice(0, 0, ...batch.slice(processed));
+      }
+      if (processed === 0) break;
+      const toDrop: number[] = [];
+      const subtrees = new Map<number, { ids: Iterable<number>; names: string[] | null }>();
+      const overflowRoots: number[] = [];
+      parseReclaimEntries(packed, toDrop, subtrees, overflowRoots);
+      finishDroppedRoots(toDrop, subtrees);
+      finishOverflowRoots(overflowRoots);
+    } catch {
+      stats.failures++;
+    }
+    if (pendingReclaim.length > 0 && nowMs() - start >= RECLAIM_BUDGET_MS) {
+      reclaimScheduled = true;
+      if (schedule) schedule(flushReclaim, 0);
+      else queueMicrotask(flushReclaim);
+      return;
+    }
   }
 }
 
 function revive(nodeId: number): void {
   demotedRoots.delete(nodeId);
   liveGroups.delete(nodeId);
+  retryReclaim.delete(nodeId);
+  heldReclaim.delete(nodeId);
   const strongIds = [nodeId];
   try {
     for (const id of dom.descendantsOf(nodeId)) strongIds.push(id);
