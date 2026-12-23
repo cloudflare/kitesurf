@@ -201,6 +201,14 @@ impl<T> Chunks<T> {
             .get_mut(index % Self::PER_CHUNK)
     }
 
+    /// Drop the chunks wholly before `index`, leaving empty slots for a later out-of-order read.
+    pub(super) fn release_before(&mut self, index: u32) {
+        let full = (index as usize / Self::PER_CHUNK).min(self.chunks.len());
+        for chunk in &mut self.chunks[..full] {
+            *chunk = Vec::new();
+        }
+    }
+
     pub(super) fn truncate(&mut self, len: u32) {
         let len = len as usize;
         self.chunks.truncate(len.div_ceil(Self::PER_CHUNK));

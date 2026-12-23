@@ -1066,7 +1066,9 @@ impl<'a> Sweep<'a, '_> {
             let entry = self.styles.get(style);
             (
                 entry.address,
-                entry.hash ^ u64::from(used.width.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                entry.hash
+                    ^ u64::from((used.width + used.edges_x).to_bits())
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15),
             )
         };
         let lines = {

@@ -666,20 +666,22 @@ impl Sweep<'_, '_> {
         let clear_of_floats = self.floats_of(index).is_none_or(|floats| {
             !floats.has_old() && (floats.is_empty() || floats.end() <= provisional)
         });
-        let clean = atomics.is_empty()
-            && run.atomics.is_empty()
-            && run.positioned.is_empty()
-            && !run.has_float
-            && run.pieces.is_empty()
-            && clear_of_floats;
+        let reason = if !atomics.is_empty() || !run.atomics.is_empty() {
+            1
+        } else if !run.positioned.is_empty() {
+            2
+        } else {
+            0
+        };
+        let float = run.has_float || !clear_of_floats;
         let ask = Ask {
             first: first_node,
             block: container,
             width,
-            edges_x,
             hash: self.styles.get(style).hash,
             generation: self.finder.text.fonts.generation(),
-            clean,
+            reason,
+            float,
             marks: self.marks,
         };
         let kept = self

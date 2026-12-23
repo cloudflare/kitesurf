@@ -12,79 +12,161 @@ use super::walk::Records;
 
 /// The width part of a block record key, as `walk.rs` and `nested.rs` build it.
 const KEY_WIDTH: u64 = 0x9E37_79B9_7F4A_7C15;
-/// Old paragraphs to try from the cursor before the index.
-const AHEAD: u32 = 4;
+/// Old paragraphs to try from the cursor.
+const AHEAD: u32 = 8;
+/// Miss reasons, in the order of `MISS_NAMES`.
+pub(super) const MISS_NAMES: [&str; 10] = [
+    "atomics",
+    "pieces",
+    "positioned",
+    "float",
+    "width",
+    "dirty",
+    "hash",
+    "notFound",
+    "dead",
+    "other",
+];
+
+/// A 32-bit hash of the block node, its style hash and whether the block is live.
+fn block_hash(node: NodeId, hash: u64, live: bool) -> u32 {
+    let mut out = 0x811c_9dc5u32;
+    for value in [
+        node.raw(),
+        hash as u32,
+        (hash >> 32) as u32,
+        u32::from(live),
+    ] {
+        out = (out ^ value).wrapping_mul(0x0100_0193);
+    }
+    out
+}
 
 /// What a sweep knows of the paragraph it is about to lay out.
 pub(super) struct Ask<'a> {
     pub(super) first: NodeId,
     pub(super) block: NodeId,
     pub(super) width: f32,
-    pub(super) edges_x: f32,
     pub(super) hash: u64,
     pub(super) generation: u32,
-    /// No atomics, positioned boxes, floats beside the lines or generated pieces.
-    pub(super) clean: bool,
+    /// Why the run is not clean, or zero.
+    pub(super) reason: u8,
+    /// A float reaches into the lines, so only the measured width can be kept.
+    pub(super) float: bool,
     pub(super) marks: Option<&'a Marks>,
 }
 
-/// The records of the last layout, with a cursor and a lazy index for its paragraphs.
+/// The paragraphs of the last layout, with a cursor over them.
 #[derive(Debug, Default)]
 pub(super) struct Kept {
     records: Records,
     generation: u32,
     cursor: u32,
-    index: Vec<u32>,
-    mask: usize,
     pub(super) asked: u32,
     pub(super) hits: u32,
+    pub(super) miss: [u32; 10],
 }
 
 impl Kept {
-    /// Take the records of the last layout for the next sweep.
-    pub(super) fn start(&mut self, records: Records, generation: u32) {
+    /// Take the records of the last layout for the next sweep, keeping only the paragraphs.
+    pub(super) fn start(&mut self, mut records: Records, generation: u32) {
+        let total = records.paragraphs.len();
+        for at in 0..total {
+            let Some(old) = records.paragraphs.get(at).copied() else {
+                continue;
+            };
+            let Some(block) = records.blocks.get(old.block) else {
+                continue;
+            };
+            let key = u64::from(block.key[0]) | (u64::from(block.key[1]) << 32);
+            let style = key ^ u64::from(block.width.to_bits()).wrapping_mul(KEY_WIDTH);
+            let live = live(&records, old.block);
+            let hash = block_hash(block.node, style, live);
+            if let Some(slot) = records.paragraphs.get_mut(at) {
+                slot.y = f32::from_bits(hash);
+            }
+        }
+        records.blocks = Default::default();
+        records.atomics.clear();
+        records.atomic_ranges.clear();
+        records.exclusions.clear();
+        records.exclusion_ranges.clear();
+        records.positioned.clear();
+        records.margins.clear();
+        records.captions.clear();
+        records.borders.clear();
+        records.counter_pieces.clear();
         self.records = records;
         self.generation = generation;
         self.cursor = 0;
-        self.index.clear();
-        self.mask = 0;
         self.asked = 0;
         self.hits = 0;
+        self.miss = [0; 10];
     }
 
     /// The old paragraph that the new one at `ask` reproduces, if it is still the same.
     pub(super) fn paragraph(&mut self, ask: &Ask<'_>) -> Option<ParagraphRecord> {
         self.asked += 1;
-        if !ask.clean || ask.generation != self.generation {
+        if ask.reason != 0 {
+            self.miss[ask.reason as usize] += 1;
+            return None;
+        }
+        if ask.generation != self.generation {
+            self.miss[6] += 1;
             return None;
         }
         let total = self.records.paragraphs.len();
-        let mut found = None;
+        let mut failure = 0;
+        let mut record = None;
         for step in 0..AHEAD {
             let at = self.cursor.saturating_add(step);
             if at >= total {
                 break;
             }
-            if self.matches(at, ask) {
-                found = Some(at);
+            let Some(old) = self.records.paragraphs.get(at) else {
+                continue;
+            };
+            if old.first != ask.first {
+                continue;
+            }
+            let reason = self.check(old, ask);
+            if reason == 0 {
+                self.cursor = at + 1;
+                self.hits += 1;
+                record = Some(*old);
                 break;
             }
+            if failure == 0 {
+                failure = reason;
+            }
         }
-        let at = match found {
-            Some(at) => at,
-            None => self.find(ask)?,
-        };
-        self.cursor = at + 1;
-        self.hits += 1;
-        self.records.paragraphs.get(at).copied()
+        if record.is_none() {
+            let from = self.cursor.saturating_add(AHEAD);
+            for at in from..total {
+                let Some(old) = self.records.paragraphs.get(at) else {
+                    continue;
+                };
+                if old.first != ask.first {
+                    continue;
+                }
+                if self.check(old, ask) == 0 {
+                    self.cursor = at + 1;
+                    self.hits += 1;
+                    record = Some(*old);
+                    break;
+                }
+            }
+        }
+        if record.is_none() {
+            self.miss[if failure == 0 { 7 } else { failure as usize }] += 1;
+        }
+        self.records.paragraphs.release_before(self.cursor);
+        record
     }
 
-    fn matches(&self, at: u32, ask: &Ask<'_>) -> bool {
-        let Some(old) = self.records.paragraphs.get(at) else {
-            return false;
-        };
-        if old.first != ask.first || old.lines == 0 || old.height <= 0.0 {
-            return false;
+    fn check(&self, old: &ParagraphRecord, ask: &Ask<'_>) -> u8 {
+        if old.lines == 0 || old.height <= 0.0 {
+            return 9;
         }
         let [lo, hi] = old.widths;
         let inside = ask.width >= lo
@@ -94,79 +176,34 @@ impl Kept {
                 ask.width < hi
             };
         if !inside {
-            return false;
+            return 4;
+        }
+        if ask.float && lo != hi {
+            return 3;
         }
         if ask.marks.is_some_and(|marks| marks.any(old.block)) {
-            return false;
+            return 5;
         }
-        let Some(block) = self.records.blocks.get(old.block) else {
+        let want = block_hash(ask.block, ask.hash, true);
+        if old.y.to_bits() != want {
+            return 6;
+        }
+        0
+    }
+}
+
+/// A dead range leaves its descendants in the chunks, so walk up to a live root.
+fn live(records: &Records, mut at: u32) -> bool {
+    loop {
+        let Some(block) = records.blocks.get(at) else {
             return false;
         };
-        if block.node != ask.block || !self.live(old.block) {
+        if block.flags & RECORD_DEAD != 0 {
             return false;
         }
-        let key = u64::from(block.key[0]) | (u64::from(block.key[1]) << 32);
-        let used = block.width - ask.edges_x;
-        let hash = key ^ u64::from(used.to_bits()).wrapping_mul(KEY_WIDTH);
-        hash == ask.hash
-    }
-
-    /// A dead range leaves its descendants in the chunks, so walk up to a live root.
-    fn live(&self, mut at: u32) -> bool {
-        loop {
-            let Some(block) = self.records.blocks.get(at) else {
-                return false;
-            };
-            if block.flags & RECORD_DEAD != 0 {
-                return false;
-            }
-            if block.parent == NO_RECORD {
-                return true;
-            }
-            at = block.parent;
+        if block.parent == NO_RECORD {
+            return true;
         }
-    }
-
-    /// The old paragraph with the same first node, from an index built on the first miss.
-    fn find(&mut self, ask: &Ask<'_>) -> Option<u32> {
-        if self.index.is_empty() {
-            self.build_index();
-        }
-        let mask = self.mask;
-        let mut slot = Self::home(ask.first, mask);
-        loop {
-            let entry = self.index[slot];
-            if entry == 0 {
-                return None;
-            }
-            let at = entry - 1;
-            if self.matches(at, ask) {
-                return Some(at);
-            }
-            slot = (slot + 1) & mask;
-        }
-    }
-
-    fn build_index(&mut self) {
-        let total = self.records.paragraphs.len();
-        let slots = (total as usize * 2).next_power_of_two().max(16);
-        self.mask = slots - 1;
-        self.index.clear();
-        self.index.resize(slots, 0);
-        for at in 0..total {
-            let Some(old) = self.records.paragraphs.get(at) else {
-                continue;
-            };
-            let mut slot = Self::home(old.first, self.mask);
-            while self.index[slot] != 0 {
-                slot = (slot + 1) & self.mask;
-            }
-            self.index[slot] = at + 1;
-        }
-    }
-
-    fn home(first: NodeId, mask: usize) -> usize {
-        let key = u64::from(first.raw());
-        ((key ^ (key >> 32)).wrapping_mul(KEY_WIDTH) as usize) & mask
+        at = block.parent;
     }
 }

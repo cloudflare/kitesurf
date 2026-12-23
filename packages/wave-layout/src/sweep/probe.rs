@@ -200,9 +200,10 @@ impl SweepProbe {
         }
         let text = self.records.paragraphs.iter().filter(|text| text.lines > 0);
         let (own, lines) = text.fold((0, 0), |sum, text| (sum.0 + 1, sum.1 + text.lines));
+        let miss = format!("{:?}", self.kept.miss);
         format!(
             "{{\"hash\":\"{:016x}\",\"ownParagraphs\":{own},\"ownLines\":{lines},\"blocks\":{},\"paragraphs\":{},\"blockBytes\":{},\
-             \"paragraphBytes\":{},\"keptHits\":{},\"keptAsked\":{},\"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\
+             \"paragraphBytes\":{},\"keptHits\":{},\"keptAsked\":{},\"keptMiss\":{miss},\"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\
              \"sizes\":[{},{},{}]}}",
             hash,
             self.records.blocks.len(),

@@ -493,7 +493,8 @@ impl<'a, 'r> Sweep<'a, 'r> {
             collapsed_top.append(used.margin_top);
         }
         let left = parent.map_or(0.0, |parent| parent.used.edge_left);
-        let hash = entry.hash ^ u64::from(used.width.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let width = used.width + used.edges_x;
+        let hash = entry.hash ^ u64::from(width.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let record = self.records.blocks.push(BlockRecord {
             node,
             parent: record_parent,
