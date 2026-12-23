@@ -582,11 +582,15 @@ impl Sweep<'_, '_> {
         let Some(style_id) = self.doc.element(node).and_then(|el| self.styles.of(el)) else {
             return;
         };
-        let style = self.styles.get(style_id).style.clone();
-        if style.writing_mode.is_vertical()
-            || style.direction != Direction::Ltr
-            || style.float == FloatSide::None
-        {
+        let (vertical, dir, is_float) = {
+            let style = &self.styles.get(style_id).style;
+            (
+                style.writing_mode.is_vertical(),
+                style.direction,
+                style.float != FloatSide::None,
+            )
+        };
+        if vertical || dir != Direction::Ltr || !is_float {
             self.old_float(index, node);
             return;
         }
@@ -602,12 +606,8 @@ impl Sweep<'_, '_> {
         );
         let (edge_left, edge_top) = (frame.used.edge_left, frame.used.edge_top);
         let (used, pb_inline, ms, me, mb_start, mb_end) =
-            self.float_size(node, &style, parent_width, parent_height);
-        let laid = if self.has_clear_inside(node) {
-            Err("clear")
-        } else {
-            self.float_box(parent, node, style_id, used)
-        };
+            self.float_size(node, style_id, parent_width, parent_height);
+        let laid = self.float_box(parent, node, style_id, used);
         let (record, border_width, border_height) = match laid {
             Ok(record) => {
                 let root = self.records.blocks.get(record);
@@ -634,17 +634,16 @@ impl Sweep<'_, '_> {
         } else {
             0.0
         };
+        let context = self.state.frames[index].context as usize;
+        let style = &self.styles.get(style_id).style;
+        let Some(floats) = self.state.floats.get_mut(context).and_then(|f| f.as_mut()) else {
+            return;
+        };
         let (x, y) = if top_open {
             let open_margin = open.with(pending).sum();
-            let Some(floats) = self.floats_of_mut(index) else {
-                return;
-            };
-            floats.place_open(&style, margin_box, bfc_top + cursor, top_shift, open_margin)
+            floats.place_open(style, margin_box, bfc_top + cursor, top_shift, open_margin)
         } else {
-            let Some(floats) = self.floats_of_mut(index) else {
-                return;
-            };
-            floats.place(&style, margin_box, bfc_top + cursor, pending.sum())
+            floats.place(style, margin_box, bfc_top + cursor, pending.sum())
         };
         let block_origin = y - bfc_top - top_shift;
         if let Some(root) = self.records.blocks.get_mut(record) {
@@ -653,67 +652,65 @@ impl Sweep<'_, '_> {
         }
     }
 
-    fn has_clear_inside(&mut self, root: NodeId) -> bool {
-        let mut next = self.first_child(root);
-        while let Some(node) = next {
-            if let Some(el) = self.doc.element(node) {
-                if let Some(style) = self.styles.of(el) {
-                    if self.styles.get(style).style.clear != crate::style_extract::ClearSide::None {
-                        return true;
-                    }
-                }
-            }
-            if self.has_clear_inside(node) {
-                return true;
-            }
-            next = self.after(root, node);
-        }
-        false
-    }
-
     fn float_size(
         &mut self,
         node: NodeId,
-        style: &crate::style_extract::BoxStyle,
+        style_id: u32,
         parent_width: f32,
         parent_height: Option<f32>,
     ) -> (super::flow::Used, f32, f32, f32, f32, f32) {
-        let edges = resolve_edges(style, parent_width, style.writing_mode, style.direction);
-        let pb_inline = logical_inline_extent(&edges);
-        let margin = edges.logical.margin;
-        let (ms, me) = (
-            margin.inline_start.unwrap_or(0.0),
-            margin.inline_end.unwrap_or(0.0),
-        );
-        let (mb_start, mb_end) = (
-            margin.block_start.unwrap_or(0.0),
-            margin.block_end.unwrap_or(0.0),
-        );
-        let min_w = bound_content(
-            style.min_width,
-            Some(parent_width),
-            pb_inline,
-            style.box_sizing,
-        )
-        .unwrap_or(0.0)
-        .max(0.0);
-        let max_w = bound_content(
-            style.max_width,
-            Some(parent_width),
-            pb_inline,
-            style.box_sizing,
-        )
-        .unwrap_or(f32::INFINITY)
-        .max(min_w);
-        let explicit = bound_content(style.width, Some(parent_width), pb_inline, style.box_sizing);
+        let (pb_inline, ms, me, mb_start, mb_end, min_w, max_w, explicit, mode, dir) = {
+            let style = &self.styles.get(style_id).style;
+            let edges = resolve_edges(style, parent_width, style.writing_mode, style.direction);
+            let pb_inline = logical_inline_extent(&edges);
+            let margin = edges.logical.margin;
+            let (ms, me) = (
+                margin.inline_start.unwrap_or(0.0),
+                margin.inline_end.unwrap_or(0.0),
+            );
+            let (mb_start, mb_end) = (
+                margin.block_start.unwrap_or(0.0),
+                margin.block_end.unwrap_or(0.0),
+            );
+            let min_w = bound_content(
+                style.min_width,
+                Some(parent_width),
+                pb_inline,
+                style.box_sizing,
+            )
+            .unwrap_or(0.0)
+            .max(0.0);
+            let max_w = bound_content(
+                style.max_width,
+                Some(parent_width),
+                pb_inline,
+                style.box_sizing,
+            )
+            .unwrap_or(f32::INFINITY)
+            .max(min_w);
+            let explicit =
+                bound_content(style.width, Some(parent_width), pb_inline, style.box_sizing);
+            (
+                pb_inline,
+                ms,
+                me,
+                mb_start,
+                mb_end,
+                min_w,
+                max_w,
+                explicit,
+                style.writing_mode,
+                style.direction,
+            )
+        };
         let content_width = match explicit {
             Some(width) => width.max(min_w).min(max_w).max(0.0),
             None => {
                 let mut space = ConstraintSpace::for_viewport(
                     self.doc.viewport().width,
                     self.doc.viewport().height,
-                    style.writing_mode,
-                    style.direction,
+                    mode,
+                    dir,
                     self.doc.is_quirks_mode(),
                 );
                 space.available.inline = parent_width;
@@ -730,6 +727,7 @@ impl Sweep<'_, '_> {
                 shrink.max(min_w).min(max_w).max(0.0)
             }
         };
+        let style = &self.styles.get(style_id).style;
         let mut used = resolve(style, parent_width, parent_height);
         used.width = content_width;
         used.margin_left = ms;

@@ -464,6 +464,17 @@ impl<'a, 'r> Sweep<'a, 'r> {
         self.state.floats.get_mut(context)?.as_mut()
     }
 
+    fn context_has_floats(&self, index: usize) -> bool {
+        let Some(frame) = self.state.frames.get(index) else {
+            return false;
+        };
+        self.state
+            .floats
+            .get(frame.context as usize)
+            .and_then(|f| f.as_ref())
+            .is_some_and(|f| !f.is_empty())
+    }
+
     /// Point the context's floats at the content band of the block at `index`.
     pub(super) fn set_band(&mut self, index: usize) {
         let (context, origin, inline) = {
@@ -486,19 +497,23 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let margin = frame.collapsed_top.sum();
         let flags = self.styles.get(frame.style).flags;
         let clear = self.styles.get(frame.style).style.clear;
-        let parent_width = index
-            .checked_sub(1)
-            .map_or(0.0, |parent| self.state.frames[parent].used.width);
-        let edges = crate::fc::block::resolve_edges(
-            &self.styles.get(frame.style).style,
-            parent_width,
-            crate::geometry::WritingMode::HorizontalTb,
-            crate::geometry::Direction::Ltr,
-        );
-        let margins = (
-            edges.logical.margin.inline_start.unwrap_or(0.0),
-            edges.logical.margin.inline_end.unwrap_or(0.0),
-        );
+        let margins = if frame.has(FRAME_BFC) && self.context_has_floats(index) {
+            let parent_width = index
+                .checked_sub(1)
+                .map_or(0.0, |parent| self.state.frames[parent].used.width);
+            let edges = crate::fc::block::resolve_edges(
+                &self.styles.get(frame.style).style,
+                parent_width,
+                crate::geometry::WritingMode::HorizontalTb,
+                crate::geometry::Direction::Ltr,
+            );
+            (
+                edges.logical.margin.inline_start.unwrap_or(0.0),
+                edges.logical.margin.inline_end.unwrap_or(0.0),
+            )
+        } else {
+            (0.0, 0.0)
+        };
         let top = Top {
             node: Some(frame.node),
             margin,
@@ -707,7 +722,9 @@ fn adjust_band_child(
 
 impl<'a, 'r> Sweep<'a, 'r> {
     pub(super) fn place_top(&mut self, index: usize, top: Top) -> f32 {
-        self.set_band(index);
+        if self.context_has_floats(index) {
+            self.set_band(index);
+        }
         let State { frames, floats, .. } = &mut *self.state;
         let parent = &mut frames[index];
         let combined = parent.pending.with(Strut::of(top.margin));
