@@ -406,6 +406,33 @@ fn define_on_v8_receiver(
     result.unwrap_or(false)
 }
 
+fn reflect_set_with_receiver(
+    vm: &mut Vm,
+    shared: &SharedRef,
+    target: &JsValue,
+    key: &JsValue,
+    val: &JsValue,
+    receiver: &JsValue,
+) -> bool {
+    let global = js_sys::global();
+    let Ok(reflect) = Reflect::get(&global, &JsValue::from_str("Reflect")) else {
+        return false;
+    };
+    let Ok(set) = Reflect::get(&reflect, &JsValue::from_str("set")) else {
+        return false;
+    };
+    let Ok(set) = set.dyn_into::<Function>() else {
+        return false;
+    };
+    let args = Array::of4(target, key, val, receiver);
+    let result = {
+        let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+        Reflect::apply(&set, &reflect, &args)
+    };
+    crate::js::wind_dom_fastpath::arm_v8_ran();
+    result.ok().is_some_and(|value| value.is_truthy())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn set_with_v8_receiver(
     vm: &mut Vm,
@@ -430,25 +457,7 @@ pub(super) fn set_with_v8_receiver(
             if !v8_object(&v8_target) {
                 return false;
             }
-            let desc = {
-                let _swap = VmSwap::enter_unchecked(vm, shared.clone());
-                let object: &Object = v8_target.unchecked_ref();
-                Reflect::get_own_property_descriptor(object, key).unwrap_or(JsValue::UNDEFINED)
-            };
-            if !desc.is_object() {
-                current = vm.heap.proto_of(id);
-                continue;
-            }
-            if Reflect::has(&desc, &JsValue::from_str("get")).unwrap_or(false)
-                || Reflect::has(&desc, &JsValue::from_str("set")).unwrap_or(false)
-            {
-                let setter = v8_desc_field(&desc, "set");
-                return call_v8_setter(vm, shared, &setter, receiver, val);
-            }
-            if !v8_desc_field(&desc, "writable").is_truthy() {
-                return false;
-            }
-            return define_on_v8_receiver(vm, shared, receiver, key, val);
+            return reflect_set_with_receiver(vm, shared, &v8_target, key, val, receiver);
         }
         match get_own_property_desc(vm, &mut *host, Value::from_object(id), key_wind)
             .ok()
