@@ -48,6 +48,45 @@ const ISOLATE_KILL_MARKER: IsolateKillMarker = "[ks-kill]";
 
 let started = false;
 
+// Wires URL.createObjectURL and URL.revokeObjectURL to state.blobUrls so fetch(blobUrl)
+// resolves blobs created in this worker with its committed origin.
+function installBlobUrlRegistry(): void {
+  const urlCtor: unknown = globalThis.URL;
+  if (typeof urlCtor !== "function") return;
+  const NativeBlob = globalThis.Blob;
+  const blobOrigin = state.documentOrigin === "" ? "null" : state.documentOrigin;
+  // Capture randomUUID before worker code runs so replacing crypto cannot affect blob URLs.
+  const randomUUID = globalThis.crypto.randomUUID.bind(globalThis.crypto);
+  const createObjectURL = function createObjectURL(blob: unknown): string {
+    if (typeof NativeBlob !== "function" || !(blob instanceof NativeBlob)) {
+      throw new TypeError("URL.createObjectURL: argument is not a Blob");
+    }
+    const url = `blob:${blobOrigin}/${randomUUID()}`;
+    state.blobUrls.set(url, blob);
+    return url;
+  };
+  const revokeObjectURL = function revokeObjectURL(url: unknown): void {
+    const href = String(url);
+    const hash = href.indexOf("#");
+    state.blobUrls.delete(hash >= 0 ? href.slice(0, hash) : href);
+  };
+  const defineUrlMethod = function defineUrlMethod(name: string, fn: unknown): void {
+    const desc = Object.getOwnPropertyDescriptor(urlCtor, name);
+    if (desc && desc.configurable === false) {
+      if (desc.writable) Reflect.set(urlCtor, name, fn);
+      return;
+    }
+    Object.defineProperty(urlCtor, name, {
+      value: fn,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  };
+  defineUrlMethod("createObjectURL", createObjectURL);
+  defineUrlMethod("revokeObjectURL", revokeObjectURL);
+}
+
 // Loads each prefetched script's module now, so importScripts can run it synchronously. A script
 // that fails to parse is kept as its error, which importScripts throws.
 async function loadImportedScripts(imports: readonly WorkerImportedScriptInfo[]): Promise<void> {
@@ -126,6 +165,7 @@ export class DedicatedWorker extends WorkerEntrypoint<unknown, DedicatedWorkerPr
         state.connectionId = params.connectionId;
         state.mainFrameId = params.frameId;
         state.cookieKey = params.cookieKey;
+        installBlobUrlRegistry();
         installFetchShim();
         // Capture the shim so trustedFetch can carry attribution (the EventSource resource type).
         captureTrustedFetch();
