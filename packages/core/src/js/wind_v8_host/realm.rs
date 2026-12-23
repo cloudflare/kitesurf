@@ -8,10 +8,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use wasm_bindgen::JsValue;
+use wind::DefaultHost;
 use wind::error::JsError;
 use wind::host::HostHandle;
 use wind::realm::{Realm, RealmSnapshot};
-use wind::value::Value;
+use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
 use super::backend::V8Host;
@@ -41,33 +42,58 @@ thread_local! {
 
 /// Builds a page realm and keeps it in linear memory, without calling out of the module.
 pub(crate) fn prepare_realm() -> Result<(), JsError> {
-    let realm = Realm::new_unshared()?;
-    PREPARED.with(|slot| *slot.borrow_mut() = Some(realm));
+    PREPARED.set(Some(new_page_realm()?));
     Ok(())
+}
+
+fn new_page_realm() -> Result<Realm, JsError> {
+    let mut realm = Realm::new_unshared()?;
+    configure_window(&mut realm.vm)?;
+    Ok(realm)
+}
+
+/// The part of a window's setup that asks nothing of its page.
+fn configure_window(vm: &mut Vm) -> Result<(), JsError> {
+    // Workers run in V8, so this is always a window, and browsers refuse to block those. Libraries
+    // that catch the error then wait in another way.
+    vm.can_block = false;
+    // The global inherits these from the platform. It is an ordinary object, and deleting from
+    // one of those never asks the host.
+    let global = Value::from_object(global_of(vm));
+    for name in ["console", "queueMicrotask"] {
+        let atom = vm.atoms.intern(name);
+        wind::vm::delete_property(vm, &mut DefaultHost, global, atom)?;
+        vm.remove_binding(atom);
+    }
+    vm.enable_lazy_compilation(LAZY_MIN_BYTES);
+    Ok(())
+}
+
+fn global_of(vm: &Vm) -> ObjectId {
+    vm.global_object
+        .expect("the bootstrap realm installs a global")
 }
 
 /// Builds a page or frame realm and parks its Vm for V8 callbacks.
 pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, RuntimeError> {
     let is_frame = frame.is_some();
     // Avoid pinning a permanent second static VM copy for single-page isolates.
-    let mut realm = if is_frame {
-        let snapshot =
-            RealmSnapshot::shared().map_err(|error| RuntimeError::from_js(&error, None, None))?;
-        snapshot.instantiate()
+    let realm = if is_frame {
+        RealmSnapshot::shared().and_then(|snapshot| {
+            let mut realm = snapshot.instantiate();
+            configure_window(&mut realm.vm)?;
+            Ok(realm)
+        })
     } else {
-        Realm::new_unshared().map_err(|error| RuntimeError::from_js(&error, None, None))?
+        PREPARED.take().map_or_else(new_page_realm, Ok)
     };
+    let mut realm = realm.map_err(|error| RuntimeError::from_js(&error, None, None))?;
     let backend = V8Host::new(frame.unwrap_or_else(|| js_sys::global().into()));
     let shared = backend.shared().clone();
     let mut host = WindBridgeHost::new(backend);
     let handle = shared.borrow().global_handle;
     let vm = &mut realm.vm;
-    // Workers run in V8, so this is always a window, and browsers refuse to block those. Libraries
-    // that catch the error then wait in another way.
-    vm.can_block = false;
-    let global = vm
-        .global_object
-        .expect("the bootstrap realm installs a global");
+    let global = global_of(vm);
     // Host APIs must be inherited, not own properties: polyfills inspect the descriptor
     // before shadowing a platform method, and must not replace the platform's copy.
     let platform = vm
@@ -78,12 +104,6 @@ pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, Runtime
     let mut header = vm.heap.header(global);
     header.proto = Some(platform);
     vm.heap.set_header(global, &header);
-    for name in ["console", "queueMicrotask"] {
-        let atom = vm.atoms.intern(name);
-        wind::vm::delete_property(vm, &mut host, Value::from_object(global), atom)
-            .map_err(|error| RuntimeError::from_js(&error, None, None))?;
-        vm.remove_binding(atom);
-    }
     if is_frame {
         let value = Value::from_object(global);
         for name in ["window", "self"] {
@@ -93,7 +113,6 @@ pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, Runtime
         }
     }
     vm.pin_bootstrap_atoms();
-    vm.enable_lazy_compilation(LAZY_MIN_BYTES);
     return_parked_vm(realm.vm, &shared);
     let inner = V8Realm {
         host,
