@@ -640,6 +640,14 @@ impl Heap {
         self.set_word(id.raw(), 4 + u32::from(slot), value.0);
     }
 
+    /// Writes a non-GC value into inline slot `slot` without dirtying `id` for young collections.
+    /// Callers must only pass numbers, booleans, `null`, or `undefined`.
+    #[inline]
+    pub(crate) fn set_inline_primitive(&mut self, id: ObjectId, slot: u8, value: Value) {
+        debug_assert!(value.is_number() || value.is_bool() || value.is_nullish());
+        self.set_word(id.raw(), 4 + u32::from(slot), value.0);
+    }
+
     /// Reads the shape, aux word, and inline slot capacity of `id`.
     #[inline]
     pub(crate) fn shape_aux_cap_of(&self, id: ObjectId) -> (ShapeId, u32, u8) {

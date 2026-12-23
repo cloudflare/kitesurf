@@ -21,7 +21,7 @@ use crate::string::TextView;
 use crate::value::{ObjectId, StringId};
 use crate::vm::Vm;
 
-const PATTERN_CACHE_CAPACITY: usize = 256;
+const PATTERN_CACHE_CAPACITY: usize = 1024;
 
 /// The matches of one operation. Most texts are short and have only a few, which then need no
 /// memory of their own.
@@ -71,6 +71,34 @@ impl CompiledPattern {
         });
         steps.charge(vm)?;
         Ok(matched)
+    }
+
+    /// Runs a match for `test` without building `RegExpMatch`, updating legacy statics
+    /// directly from `regress::Match` when no duplicate-backref engine is active.
+    pub(super) fn test_heap_fuel(
+        &self,
+        vm: &mut Vm,
+        input: StringId,
+        start: u32,
+    ) -> R<Option<u32>> {
+        if self.own.is_some() {
+            let matched = self.exec_heap_fuel(vm, input, start)?;
+            let Some(matched) = matched else {
+                return Ok(None);
+            };
+            super::legacy::record_plain(vm, input, matched.range.clone(), &matched.captures);
+            return Ok(Some(matched.range.end));
+        }
+        let mut steps = Steps::of(vm);
+        let raw = vm.heap.strings.with_view(input, false, |text| {
+            self.regress.exec_view_raw(text, start, &mut steps)
+        });
+        steps.charge(vm)?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        super::legacy::record_raw(vm, input, &raw);
+        Ok(Some(raw.range.end as u32))
     }
 
     /// Every match of a global loop from index zero. Collecting them first is what the
