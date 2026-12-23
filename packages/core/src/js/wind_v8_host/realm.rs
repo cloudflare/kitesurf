@@ -23,7 +23,7 @@ use crate::js::wind_bridge::WindBridgeHost;
 use crate::js::wind_wasm_exports::by_value_envelope;
 
 const MICROTASK_STEPS: usize = 4096;
-const LAZY_MIN_BYTES: u32 = 512;
+const LAZY_MIN_BYTES: u32 = 256;
 
 pub(crate) struct V8Realm {
     pub host: WindBridgeHost<V8Host>,
