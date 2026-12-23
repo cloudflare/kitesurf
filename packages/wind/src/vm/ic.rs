@@ -349,13 +349,12 @@ fn add_outside(
     true
 }
 
-/// Overwrites a writable data property of an ordinary dictionary. Prototypes and the global
-/// object keep their slow path, because a write has to bump an epoch or sync a binding.
+/// Overwrites a writable data property of an ordinary dictionary. A prototype keeps its slow
+/// path on a changed value so the epoch bumps, and the global object must sync its binding.
 fn overwrite_dictionary(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: Value) -> bool {
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Ordinary
         || header.shape != ShapeId::DICT
-        || header.flags & FLAG_IS_PROTO != 0
         || vm.global_object == Some(id)
     {
         return false;
@@ -370,6 +369,17 @@ fn overwrite_dictionary(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, valu
     else {
         return false;
     };
+    if header.flags & FLAG_IS_PROTO != 0 {
+        return dicts
+            .get_raw(header.aux)
+            .and_then(|dict| dict.slots().get(place))
+            .is_some_and(|entry| {
+                entry.atom == atom
+                    && !entry.flags.is_accessor()
+                    && entry.flags.is_writable()
+                    && entry.value.to_bits() == value.to_bits()
+            });
+    }
     let Some(mut dict) = dicts.get_raw_mut_storing_at(header.aux, place, value) else {
         return false;
     };

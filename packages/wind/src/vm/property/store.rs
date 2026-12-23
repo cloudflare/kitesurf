@@ -151,6 +151,11 @@ pub(crate) fn store_in_shape(
     let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) else {
         return add_property(vm, id, atom, flags, value).is_ok();
     };
+    if slot.flags == flags
+        && read_own_slot(vm, id, header, slot.offset).to_bits() == value.to_bits()
+    {
+        return true;
+    }
     let change = |name: Atom, old: PropertyFlags| if name == atom { flags } else { old };
     if slot.flags != flags && !change_attributes(vm, id, change) {
         return false;

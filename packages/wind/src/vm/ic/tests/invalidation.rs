@@ -168,3 +168,238 @@ fn a_read_does_not_let_a_later_write_change_a_read_only_property() {
         "2,3,TypeError,4,3,4,TypeError,5,4,5,TypeError,6|4,5,named,6"
     );
 }
+
+#[test]
+fn changed_prototype_values_reach_every_cache_kind() {
+    let source = r#"(() => {
+        const out = [];
+        for (const dict of [false, true]) {
+            const base = { spare: 0, m() { return 'a:' + this.v } };
+            if (dict) delete base.spare;
+            const mid = Object.create(base);
+            const o = Object.create(mid); o.v = 1;
+            const call = (x) => x.m();
+            const same = base.m;
+            for (let i = 0; i < 4; i++) call(o);
+            base.m = same;
+            const r1 = call(o);
+            base.m = function () { return 'b:' + this.v };
+            out.push(r1 + '/' + call(o));
+        }
+        {
+            let calls = 0;
+            const proto = {};
+            Object.defineProperty(proto, 'g', {
+                configurable: true,
+                get() { calls++; return 'get:' + calls },
+            });
+            const o = Object.create(proto);
+            const read = (x) => x.g;
+            const g1 = read(o), g2 = read(o);
+            Object.defineProperty(proto, 'g', {
+                configurable: true, writable: true, value: 'data1',
+            });
+            const d1 = read(o);
+            proto.g = 'data1';
+            const d2 = read(o);
+            proto.g = 'data2';
+            out.push([g1, g2, d1, d2, read(o), calls].join(','));
+        }
+        {
+            const proto = { toString() { return 'first' } };
+            const o = Object.create(proto);
+            const fmt = (x) => `[${x}]`;
+            const same = proto.toString;
+            for (let i = 0; i < 4; i++) fmt(o);
+            proto.toString = same;
+            const t1 = fmt(o);
+            proto.toString = () => 'second';
+            out.push(t1 + '/' + fmt(o));
+        }
+        {
+            const orig = Array.prototype[Symbol.iterator];
+            try {
+                const a = [1, 2];
+                const collect = (x) => {
+                    const r = []; for (const v of x) r.push(v); return r.join('');
+                };
+                for (let i = 0; i < 4; i++) collect(a);
+                Array.prototype[Symbol.iterator] = orig;
+                const i1 = collect(a);
+                Array.prototype[Symbol.iterator] = function* () { yield 9; yield 8; };
+                out.push(i1 + '/' + collect(a));
+            } finally {
+                Array.prototype[Symbol.iterator] = orig;
+            }
+        }
+        {
+            function C() {}
+            const o = new C();
+            const check = (x) => x instanceof C;
+            for (let i = 0; i < 4; i++) check(o);
+            const p = C.prototype;
+            C.prototype = p;
+            const c1 = check(o);
+            C.prototype = {};
+            const c2 = check(o);
+            Object.defineProperty(C, Symbol.hasInstance, {
+                configurable: true, value: () => true,
+            });
+            out.push([c1, c2, check(o)].join(','));
+        }
+        return out.join('|');
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("cache kinds"),
+        "a:1/b:1|a:1/b:1|get:1,get:2,data1,data1,data2,2|[first]/[second]|12/98|true,false,true"
+    );
+}
+
+#[test]
+fn prototype_write_edges_handle_zeros_nan_readonly_frozen_and_setters() {
+    let source = r#"(() => {
+        const out = [];
+        for (const dict of [false, true]) {
+            const p = { spare: 0, z: 0, n: NaN };
+            if (dict) delete p.spare;
+            const o = Object.create(Object.create(p));
+            const readZ = (x) => x.z, readN = (x) => x.n;
+            const setZ = (x, v) => { x.z = v }, setN = (x, v) => { x.n = v };
+            for (let i = 0; i < 4; i++) { readZ(o); readN(o); }
+            setZ(p, 0); const a = Object.is(readZ(o), 0);
+            setZ(p, -0); const b = Object.is(readZ(o), -0);
+            setZ(p, -0); const c = Object.is(readZ(o), -0);
+            setZ(p, 0); const d = Object.is(readZ(o), 0);
+            setN(p, NaN); setN(p, 0 / 0); const e = Number.isNaN(readN(o));
+            setN(p, 42);
+            out.push([a, b, c, d, e, readN(o)].join(','));
+        }
+        {
+            const base = {};
+            Object.defineProperty(base, 'ro', {
+                value: 1, writable: false, configurable: true,
+            });
+            let setCalls = 0, backed = 5;
+            Object.defineProperty(base, 'acc', {
+                get() { return backed },
+                set(v) { setCalls++; backed = v + setCalls },
+                configurable: true,
+            });
+            Object.defineProperty(base, 'getOnly', {
+                get() { return 9 }, configurable: true,
+            });
+            const child = Object.create(Object.create(base));
+            const strictKey = (o, k, v) => {
+                'use strict'; try { o[k] = v; return 'ok' } catch (e) { return e.name }
+            };
+            const sloppyKey = (o, k, v) => { o[k] = v; return Object.hasOwn(o, k) };
+            const strictRo = (o, v) => {
+                'use strict'; try { o.ro = v; return 'ok' } catch (e) { return e.name }
+            };
+            const sloppyRo = (o, v) => { o.ro = v; return Object.hasOwn(o, 'ro') };
+            const w = { ro: 1 };
+            for (let i = 0; i < 3; i++) { strictRo(w, 1); sloppyRo(w, 1); }
+            const r1 = strictRo(base, 1), r2 = strictRo(child, 1);
+            const r3 = sloppyRo(child, 1);
+            const r4 = strictKey(child, 'getOnly', 9), r5 = sloppyKey(child, 'getOnly', 9);
+            const setAcc = (o, v) => { o.acc = v };
+            for (let i = 0; i < 3; i++) { base.acc; child.acc; }
+            setAcc(base, 5); setAcc(child, backed); setAcc(child, backed);
+            out.push(
+                [r1, r2, r3, r4, r5, setCalls, backed, child.acc, Object.hasOwn(child, 'acc')]
+                    .join(','),
+            );
+        }
+        for (const dict of [false, true]) {
+            const p = { spare: 0, p: true };
+            if (dict) delete p.spare;
+            const child = Object.create(p);
+            const strictSet = (o, v) => {
+                'use strict'; try { o.p = v; return 'ok' } catch (e) { return e.name }
+            };
+            const sloppySet = (o, v) => { o.p = v; return o.p };
+            for (let i = 0; i < 4; i++) { strictSet(p, true); sloppySet(p, true); }
+            Object.freeze(p);
+            const sSame = strictSet(p, true), sDiff = strictSet(p, false);
+            const lSame = sloppySet(p, true), lDiff = sloppySet(p, false);
+            const rSame = Reflect.set(p, 'p', true);
+            const cStrict = strictSet(child, true);
+            const cSloppy = (() => { child.p = true; return Object.hasOwn(child, 'p') })();
+            out.push([sSame, sDiff, lSame, lDiff, rSame, cStrict, cSloppy].join(','));
+        }
+        return out.join('|');
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("edge cases"),
+        concat!(
+            "true,true,true,true,true,42|true,true,true,true,true,42|",
+            "TypeError,TypeError,false,TypeError,false,3,11,11,false|",
+            "TypeError,TypeError,true,true,false,TypeError,false|",
+            "TypeError,TypeError,true,true,false,TypeError,false",
+        )
+    );
+}
+
+#[test]
+fn bit_identical_prototype_writes_and_array_subclass_keep_proto_epoch() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let setup = r#"
+        var sp = { tag: true, z: 0, n: NaN };
+        var dp = { spare: 0, tag: true, z: 0, n: NaN };
+        delete dp.spare;
+        var sc = Object.create(Object.create(sp));
+        var dc = Object.create(Object.create(dp));
+        var other = { a: 1, tag: true };
+        function polyWrite(o, v) { o.tag = v }
+        for (const _ of [1]) {}
+        function readAll() {
+            return sc.tag && dc.tag && Object.is(sc.z, 0) && Object.is(dc.z, 0)
+                && Number.isNaN(sc.n) && Number.isNaN(dc.n);
+        }
+        function sameWrites() {
+            sp.tag = true; sp.z = 0; sp.n = NaN;
+            dp.tag = true; dp.z = 0; dp.n = NaN;
+            polyWrite(sp, true);
+            Reflect.set(sp, 'tag', true);
+            Reflect.set(dp, 'tag', true);
+            Object.defineProperty(sp, 'tag', { value: true });
+            return readAll();
+        }
+        class Sub extends Array { constructor(n) { super(n); } }
+        function makeSubs() {
+            let s = 0;
+            for (let i = 0; i < 10; i++) s += new Sub(2).length;
+            return s;
+        }
+        polyWrite(other, true); polyWrite(sp, true);
+        polyWrite(other, true); polyWrite(sp, true);
+        readAll(); sameWrites(); sameWrites(); makeSubs();
+    "#;
+    engine.eval_script(setup).expect("setup");
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let epoch = engine.realm().vm.heap.shapes.global_proto_epoch();
+    let gcs = engine.realm().vm.heap.gc_count();
+    assert_eq!(engine.eval_script("sameWrites()").expect("same"), "true");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(engine.realm().vm.heap.gc_count(), gcs);
+        assert_eq!(engine.realm().vm.heap.shapes.global_proto_epoch(), epoch);
+    }
+    assert_eq!(engine.eval_script("makeSubs()").expect("subs"), "20");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(engine.realm().vm.heap.gc_count(), gcs);
+        assert_eq!(engine.realm().vm.heap.shapes.global_proto_epoch(), epoch);
+    }
+    for stmt in ["sp.z = -0", "dp.z = -0", "sp.n = 1", "dp.n = 1"] {
+        let prev = engine.realm().vm.heap.shapes.global_proto_epoch();
+        engine.eval_script(stmt).expect(stmt);
+        assert!(
+            engine.realm().vm.heap.shapes.global_proto_epoch() > prev,
+            "{stmt}"
+        );
+    }
+    let check = "Object.is(sc.z, -0) && Object.is(dc.z, -0) && sc.n === 1 && dc.n === 1";
+    assert_eq!(engine.eval_script(check).expect("changed"), "true");
+}

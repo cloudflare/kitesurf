@@ -295,6 +295,9 @@ fn try_set_entry(
         // The first metadata bit says whether this one may be.
         IcKind::OwnInline | IcKind::OwnOverflow if (aux >> 8) & 1 != 0 => {
             let offset = (slot_or_target & SLOT_MASK) as u16;
+            if property::read_own_slot(vm, id, header, offset).to_bits() == value.to_bits() {
+                return SetTry::Hit;
+            }
             if property::write_own_slot(vm, id, offset, value).is_ok() {
                 property::bump_proto_if_needed(vm, id);
                 SetTry::Hit
