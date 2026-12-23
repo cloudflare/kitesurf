@@ -6604,9 +6604,8 @@ mod tests {
             .write_to(&mut Cursor::new(&mut gray_bytes), image::ImageFormat::Jpeg)
             .expect("grayscale jpeg encode");
         assert!(validate_jpeg_for_decode(&gray_bytes));
-        let gray_decoded =
-            decode_image_payload(12, 10, 2, (12, 10), gray_bytes.as_slice().into())
-                .expect("grayscale decode");
+        let gray_decoded = decode_image_payload(12, 10, 2, (12, 10), gray_bytes.as_slice().into())
+            .expect("grayscale decode");
         assert_eq!((gray_decoded.width, gray_decoded.height), (12, 10));
     }
 
