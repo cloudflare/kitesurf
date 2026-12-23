@@ -18,7 +18,7 @@ use crate::fragment::{
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::query::{self, RunText, ScrollState};
 use crate::sweep::read::RecordChildren;
-use crate::view_records::RecordLayout;
+use crate::view_records::RecordSource;
 use crate::{BoxId, FragmentId, LayoutEngine};
 
 /// The high bit of a piece marks a record index; without it the low bits are a dense fragment
@@ -31,7 +31,7 @@ pub struct LayoutView<'a> {
     boxes: Option<&'a BoxTree>,
     scroll: Option<&'a ScrollState>,
     engine: Option<&'a LayoutEngine>,
-    records: Option<&'a RecordLayout<'a>>,
+    records: Option<&'a RecordSource<'a>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -599,7 +599,7 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
-    fn record_piece(self, piece: Piece) -> Option<(u32, &'a RecordLayout<'a>)> {
+    fn record_piece(self, piece: Piece) -> Option<(u32, &'a RecordSource<'a>)> {
         Some((piece.record()?, self.records?))
     }
 

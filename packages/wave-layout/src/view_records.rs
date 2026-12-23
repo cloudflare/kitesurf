@@ -16,14 +16,14 @@ use crate::sweep::walk::Records;
 use crate::view::{Edges, Rounded};
 
 /// The records and the inputs they were made for, borrowed for reading.
-pub struct RecordLayout<'a> {
+pub struct RecordSource<'a> {
     view: RecordView<'a>,
     transform: RecordTransform<'a>,
     scroll: ScrollView<'a, 'static>,
     state: &'a ScrollState,
 }
 
-impl<'a> RecordLayout<'a> {
+impl<'a> RecordSource<'a> {
     pub fn new(
         records: &'a Records,
         styles: &'a ReadStyles<'a>,

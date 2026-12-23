@@ -8,13 +8,14 @@ use style::selector_parser::PseudoElement;
 use wave_dom::Document;
 use wave_text::TextContext;
 
-use super::island::{Islands, OldLayout};
+use super::island::{node_boxes, Islands, OldLayout};
 use super::kept::Kept;
 use super::record::{
     BlockRecord, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_BEFORE,
 };
 use super::styles::Styles;
 use super::walk::{Records, State, Sweep};
+use super::width_store::WidthStore;
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::block::{finished_block_init, resolve_edges, solve_auto_margins, ResolvedEdges};
@@ -32,8 +33,8 @@ use crate::{BoxId, FragmentId, LayoutEngine};
 pub(crate) struct RecordLayout {
     pub(super) records: Records,
     pub(super) widths: WordWidths,
+    pub(super) width_store: WidthStore,
     pub(super) lines: Kept,
-    pub(super) leaf_spaces: Vec<(u32, BoxId, ConstraintSpace)>,
     pub(super) inputs: LayoutInputs,
 }
 
@@ -54,14 +55,15 @@ impl LayoutEngine {
         inputs: LayoutInputs,
         viewport: PhysicalSize,
     ) -> Result<(), &'static str> {
+        let box_ids = node_boxes(&self.boxes);
         let old = OldLayout {
             boxes: &self.boxes,
-            fragments: &FragmentTree::new(),
-            backup: &RoundBackup::default(),
+            box_ids: &box_ids,
         };
-        let mut islands = Islands::record(old);
+        let mut islands = Islands::new(old);
         let mut records = Records::default();
         let mut state = State::default();
+        let mut width_store = WidthStore::default();
         let (done, widths) = {
             let (mut styles, mut finder) = (Styles::new(doc), LineFinder::new(text));
             let done = Sweep::new(
@@ -71,19 +73,16 @@ impl LayoutEngine {
                 &mut islands,
                 &mut records,
                 &mut state,
+                &mut width_store,
             )
             .run(f32::INFINITY);
             (done, finder.into_widths())
         };
-        let asked = islands.used > 0 || islands.missing > 0;
         drop(islands);
-        if asked {
-            return Err("island");
-        }
         if !done {
             return Err("incomplete");
         }
-        let root = self.write_fragments(doc, text, &records, viewport, &[])?;
+        let root = self.write_fragments(doc, text, &records, viewport)?;
         self.fragments.set_root(root);
         self.fragments.set_viewport(viewport);
         self.first_line_sources =
@@ -97,8 +96,8 @@ impl LayoutEngine {
         self.records = Some(Box::new(RecordLayout {
             records,
             widths,
+            width_store,
             lines: Kept::default(),
-            leaf_spaces: Vec::new(),
             inputs,
         }));
         Ok(())
@@ -110,7 +109,6 @@ impl LayoutEngine {
         text: &mut TextContext,
         records: &Records,
         viewport: PhysicalSize,
-        leaves: &[(u32, BoxId, ConstraintSpace)],
     ) -> Result<FragmentId, &'static str> {
         let boxes = &self.boxes;
         let mut box_of: Vec<Option<BoxId>> = vec![None; records.blocks.len() as usize];
@@ -280,7 +278,6 @@ impl LayoutEngine {
                     paragraph_origins[p_index as usize] = (x, para.y);
                 }
             }
-            write_leaves(&mut ctx, records, leaves, &frag_of)?;
             for p_index in 0..paragraph_count {
                 let at = records
                     .atomic_ranges
@@ -358,31 +355,6 @@ fn record_margin(style: &BoxStyle, block: &BlockRecord, basis: f32) -> PhysicalE
 fn paragraph_space(doc: &Document, style: &BoxStyle, width: f32, height: f32) -> ConstraintSpace {
     let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
     ConstraintSpace::for_viewport(width, height, style.writing_mode, style.direction, quirks)
-}
-
-fn write_leaves(
-    ctx: &mut LayoutCtx<'_>,
-    records: &Records,
-    leaves: &[(u32, BoxId, ConstraintSpace)],
-    frag_of: &[Option<FragmentId>],
-) -> Result<(), &'static str> {
-    for &(record, box_id, ref space) in leaves {
-        let block = records.blocks.get(record).ok_or("leaf")?;
-        let mut exclusions = ExclusionSpace::new();
-        let frag = ctx.layout_child(box_id, space, &mut exclusions);
-        ctx.oof_candidates.clear();
-        if let Some(fragment) = ctx.fragments.get_mut(frag) {
-            fragment.border_rect.x = block.x;
-            fragment.border_rect.y = block.y;
-        }
-        let parent = (block.parent != NO_RECORD)
-            .then(|| frag_of.get(block.parent as usize).copied().flatten())
-            .flatten();
-        if let Some(parent) = parent {
-            ctx.fragments.append_child(parent, frag);
-        }
-    }
-    Ok(())
 }
 
 struct BoxWalk<'a> {
