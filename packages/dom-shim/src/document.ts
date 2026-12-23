@@ -1634,19 +1634,20 @@ class DocumentImpl extends NodeBase implements Idl.Document {
 // inherits from NodeBase but should not have. Event handler content
 // attributes run inside `with(document)`, so a bare `remove` in an
 // onclick must not resolve to document.remove.
+const DOCUMENT_UNSCOPABLES = Object.freeze(
+  Object.assign(Object.create(null), {
+    append: true,
+    prepend: true,
+    replaceChildren: true,
+    // Inherited ChildNode names, see above.
+    after: true,
+    before: true,
+    replaceWith: true,
+    remove: true,
+  }),
+);
 Object.defineProperty(DocumentImpl.prototype, Symbol.unscopables, {
-  value: Object.freeze(
-    Object.assign(Object.create(null), {
-      append: true,
-      prepend: true,
-      replaceChildren: true,
-      // Inherited ChildNode names, see above.
-      after: true,
-      before: true,
-      replaceWith: true,
-      remove: true,
-    }),
-  ),
+  value: DOCUMENT_UNSCOPABLES,
   configurable: true,
   enumerable: false,
   writable: false,
@@ -3180,6 +3181,12 @@ const sharedDocumentMembers: Pick<Idl.Document, SharedDocumentMember> &
 for (const proto of [DocumentImpl.prototype, DetachedDocument.prototype]) {
   Object.defineProperties(proto, Object.getOwnPropertyDescriptors(sharedDocumentMembers));
 }
+Object.defineProperty(DetachedDocument.prototype, Symbol.unscopables, {
+  value: DOCUMENT_UNSCOPABLES,
+  configurable: true,
+  enumerable: false,
+  writable: false,
+});
 
 // Keep XMLDocument's interface identity separate from other Document nodes.
 class XMLDocument extends DetachedDocument implements Idl.XMLDocument {
