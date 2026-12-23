@@ -21,9 +21,7 @@ use super::walk::{Sweep, Top};
 use crate::context::ConstraintSpace;
 use crate::box_builder::{is_replaced_tag, shows_alt_text};
 use crate::fc::block::{bound_content, logical_inline_extent, resolve_edges};
-use crate::fc::inline::{
-    computed_unicode_bidi, AtomicLayout, AtomicPos, AtomicSpec, Piece, Pieces,
-};
+use crate::fc::inline::{computed_unicode_bidi, AtomicLayout, AtomicPos, AtomicSpec, Piece, Pieces};
 use crate::geometry::Direction;
 use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
 
@@ -474,7 +472,12 @@ impl Sweep<'_, '_> {
         }
         if lines.height <= 0.0 {
             if !positions.is_empty() {
-                self.place_atomics(atomics, &positions, edge_left, edge_top + placed_early.unwrap_or(0.0));
+                self.place_atomics(
+                    atomics,
+                    &positions,
+                    edge_left,
+                    edge_top + placed_early.unwrap_or(0.0),
+                );
             }
             return true;
         }
@@ -851,28 +854,16 @@ impl Sweep<'_, '_> {
         style_id: u32,
         basis: f32,
         height_basis: Option<f32>,
-        pb_inline: f32,
-        ms: f32,
-        me: f32,
+        (pb_inline, ms, me): (f32, f32, f32),
     ) -> f32 {
         let (min_w, max_w, explicit, mode, dir) = {
             let style = &self.styles.get(style_id).style;
-            let min_w = bound_content(
-                style.min_width,
-                Some(basis),
-                pb_inline,
-                style.box_sizing,
-            )
-            .unwrap_or(0.0)
-            .max(0.0);
-            let max_w = bound_content(
-                style.max_width,
-                Some(basis),
-                pb_inline,
-                style.box_sizing,
-            )
-            .unwrap_or(f32::INFINITY)
-            .max(min_w);
+            let min_w = bound_content(style.min_width, Some(basis), pb_inline, style.box_sizing)
+                .unwrap_or(0.0)
+                .max(0.0);
+            let max_w = bound_content(style.max_width, Some(basis), pb_inline, style.box_sizing)
+                .unwrap_or(f32::INFINITY)
+                .max(min_w);
             let explicit = bound_content(style.width, Some(basis), pb_inline, style.box_sizing);
             (min_w, max_w, explicit, style.writing_mode, style.direction)
         };
@@ -922,8 +913,13 @@ impl Sweep<'_, '_> {
                 margin.block_end.unwrap_or(0.0),
             )
         };
-        let content_width =
-            self.content_width(node, style_id, parent_width, parent_height, pb_inline, ms, me);
+        let content_width = self.content_width(
+            node,
+            style_id,
+            parent_width,
+            parent_height,
+            (pb_inline, ms, me),
+        );
         let style = &self.styles.get(style_id).style;
         let mut used = resolve(style, parent_width, parent_height);
         used.width = content_width;

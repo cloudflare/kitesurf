@@ -6937,7 +6937,9 @@ mod tests {
     }
 }
 }
-pub(crate) use inner::{AtomicLayout, AtomicPos, AtomicSpec, LineFinder, Piece, Pieces, PreparedInlines};
+pub(crate) use inner::{
+    AtomicLayout, AtomicPos, AtomicSpec, LineFinder, Piece, Pieces, PreparedInlines,
+};
 pub(crate) use inner::widths::Request as WidthsRequest;
 pub(crate) use inner::{
     central_split, computed_unicode_bidi, control_baseline, control_text_size, file_line_metrics,

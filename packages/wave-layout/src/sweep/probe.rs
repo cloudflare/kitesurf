@@ -288,12 +288,16 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
             if let (Some(parent), Some(wrapper)) = (parent, wrapper) {
                 if wrapper != parent {
                     if let Some(offset) = old.exact_offset_within(wrapper, parent) {
-                        exact.x = offset.0 + exact.x;
-                        exact.y = offset.1 + exact.y;
+                        let x = offset.0 + exact.x;
+                        let y = offset.1 + exact.y;
+                        exact.x = x;
+                        exact.y = y;
                     }
                     if let Some(offset) = old.fragments.offset_within(wrapper, parent) {
-                        old_rounded.x = offset.x + old_rounded.x;
-                        old_rounded.y = offset.y + old_rounded.y;
+                        let x = offset.x + old_rounded.x;
+                        let y = offset.y + old_rounded.y;
+                        old_rounded.x = x;
+                        old_rounded.y = y;
                     }
                 }
             }

@@ -58,7 +58,11 @@ pub(super) fn make_atomics(
             .white_space
             .allows_wrap();
         let (rx, ry) = relative_inline_offset(&atom_style, inline, block_basis);
-        let (rx, ry) = if mode.is_vertical() { (ry, rx) } else { (rx, ry) };
+        let (rx, ry) = if mode.is_vertical() {
+            (ry, rx)
+        } else {
+            (rx, ry)
+        };
         s.items[index] = Item::Atomic(Atomic {
             saved: 0.0,
             fragment: None,
@@ -201,13 +205,11 @@ pub(super) fn place_atomics(
             if let Visual::Atomic(item) = entry.item {
                 if let Some(Item::Atomic(atom)) = s.items.get(item).copied() {
                     let shift = s.alignment.resolve(atom.shift(style.writing_mode));
-                    let cursor_x =
-                        cursor + atom.cursor_margin(style.writing_mode) + atom.offset_x;
-                    let block_y = block
-                        + line_block_baseline
-                        + block_shift(style.writing_mode, shift)
-                        - atom.baseline
-                        + atom.offset_y;
+                    let cursor_x = cursor + atom.cursor_margin(style.writing_mode) + atom.offset_x;
+                    let block_y =
+                        block + line_block_baseline + block_shift(style.writing_mode, shift)
+                            - atom.baseline
+                            + atom.offset_y;
                     let rect = physical_inline_rect(
                         cursor_x,
                         block_y,

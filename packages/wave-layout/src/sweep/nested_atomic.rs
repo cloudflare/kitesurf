@@ -66,7 +66,12 @@ fn container_baseline(
 }
 
 impl Sweep<'_, '_> {
-    fn atomic_space(&self, style: &BoxStyle, inline: f32, height_basis: Option<f32>) -> ConstraintSpace {
+    fn atomic_space(
+        &self,
+        style: &BoxStyle,
+        inline: f32,
+        height_basis: Option<f32>,
+    ) -> ConstraintSpace {
         let mut space = ConstraintSpace::for_viewport(
             self.doc.viewport().width,
             self.doc.viewport().height,
@@ -95,7 +100,7 @@ impl Sweep<'_, '_> {
     ) -> Result<(u32, AtomicSpec), String> {
         let style = self.styles.get(style_id).style.clone();
         let space = self.atomic_space(&style, inline, height_basis);
-        let meta = replaced::meta(self.doc, node, &style, &mut self.finder.text)
+        let meta = replaced::meta(self.doc, node, &style, self.finder.text)
             .map_err(|_| "meta".to_string())?;
         let size = replaced::size(&style, &meta, &space);
         let (first, last) = replaced::baselines(
@@ -104,10 +109,14 @@ impl Sweep<'_, '_> {
             &style,
             &meta,
             &space,
-            &mut self.finder.text,
+            self.finder.text,
         );
         let margins = margins_of(&style, inline);
-        let tag = self.doc.element(node).map(|el| el.local_name.to_string()).unwrap_or_default();
+        let tag = self
+            .doc
+            .element(node)
+            .map(|el| el.local_name.to_string())
+            .unwrap_or_default();
         let baseline = if matches!(tag.as_str(), "input" | "select") {
             first.unwrap_or(size.height + margins.bottom)
         } else {
@@ -131,7 +140,15 @@ impl Sweep<'_, '_> {
             reach_bottom: size.height,
             key: [0; 2],
         });
-        Ok((record, AtomicSpec { node, size, margins, baseline }))
+        Ok((
+            record,
+            AtomicSpec {
+                node,
+                size,
+                margins,
+                baseline,
+            },
+        ))
     }
 
     /// Lay out one atomic inline box at the width its paragraph gives it.
@@ -155,7 +172,7 @@ impl Sweep<'_, '_> {
             margin.inline_start.unwrap_or(0.0),
             margin.inline_end.unwrap_or(0.0),
         );
-        let width = self.content_width(node, style_id, inline, height_basis, pb_inline, ms, me);
+        let width = self.content_width(node, style_id, inline, height_basis, (pb_inline, ms, me));
         let mut used = resolve_in(&style, inline, height_basis, style.direction, None);
         used.width = width;
         let container_kind = matches!(
@@ -163,7 +180,11 @@ impl Sweep<'_, '_> {
             DisplayMode::InlineFlex | DisplayMode::InlineGrid | DisplayMode::InlineTable
         );
         let record = if container_kind {
-            let id = self.islands.layout.box_id(node).ok_or("missing".to_string())?;
+            let id = self
+                .islands
+                .layout
+                .box_id(node)
+                .ok_or("missing".to_string())?;
             let space = self.atomic_space(&style, inline, height_basis);
             self.container(id, parent, used, &space)?
         } else {
@@ -216,7 +237,11 @@ impl Sweep<'_, '_> {
             }
             self.islands.block(node, Reason::Atomic("leaf"))
         } else {
-            let id = self.islands.layout.box_id(node).ok_or("missing".to_string())?;
+            let id = self
+                .islands
+                .layout
+                .box_id(node)
+                .ok_or("missing".to_string())?;
             let space = self.atomic_space(&style, inline, height_basis);
             self.live_at(id, &space, Reason::Atomic("leaf"))
                 .ok_or("missing".to_string())?
