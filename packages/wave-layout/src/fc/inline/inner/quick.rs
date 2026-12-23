@@ -929,7 +929,12 @@ pub(super) fn overflow_refused(quick: &Quick, style: &BoxStyle, inline: f32, wid
 
 impl QItem {
     fn trail_after(&self, width: f32, tail: f32) -> f32 {
-        self.trailing + if width > 0.0 && self.kept_space >= width { tail } else { 0.0 }
+        self.trailing
+            + if width > 0.0 && self.kept_space >= width {
+                tail
+            } else {
+                0.0
+            }
     }
 }
 
