@@ -149,6 +149,12 @@ import {
   moveObservers,
   releaseObservers,
   releaseScript,
+  deliverChildListMatched,
+  hasAnyChildListObserver,
+  hasDirectChildListObserver,
+  hasSubtreeChildListObserver,
+  hasTransientObservers,
+  matchChildListObservers,
 } from "./mutations/observer.js";
 import { addListener, noteAdoptedListeners, removeListener } from "./events/dispatch.js";
 import { dispatchOnKey } from "./events/dispatch.js";
@@ -210,7 +216,7 @@ function notifyFragmentInserted(nodes: readonly NodeBase[], content: number): vo
 // Only mutation records and CDP name the siblings around a change. Reading them costs wasm calls,
 // and wrappers for nodes that no script may ever see.
 function reportsSiblings(): boolean {
-  return mutationObserverCount() > 0 || !!ksInternals.cdpDomActive;
+  return hasAnyChildListObserver() || !!ksInternals.cdpDomActive;
 }
 
 function tryFastInsert(parent: NodeBase, child: NodeBase, refChild: NodeBase | null): boolean {
@@ -224,9 +230,9 @@ function tryFastInsert(parent: NodeBase, child: NodeBase, refChild: NodeBase | n
     (refChild != null && (refId < 0 || nodeHandle(refChild) !== dom)) ||
     hostIdToDoc.size > 0 ||
     templateOfContent.size > 0 ||
-    reportsSiblings() ||
     hasLiveRanges() ||
     ksInternals.queueDisconnected ||
+    ksInternals.cdpDomActive ||
     parent.nodeType !== ELEMENT_NODE ||
     nodeHandle(parent) !== dom ||
     nodeHandle(child) !== dom
@@ -238,6 +244,55 @@ function tryFastInsert(parent: NodeBase, child: NodeBase, refChild: NodeBase | n
     return false;
   }
   settleTemplateContent(parent);
+  if (hasAnyChildListObserver()) {
+    if (hasTransientObservers() || refChild === child) return false;
+    const parentMatched = matchChildListObservers(parentId);
+    const prevSibling =
+      parentMatched !== null
+        ? refChild !== null
+          ? wrapperFrom(dom.adjacentSiblingId(refId, false), false)
+          : wrapperFrom(dom.lastChildId(parentId), false)
+        : null;
+    const opId = dom.parentId(childId);
+    let oldMatched: ReturnType<typeof matchChildListObservers> = null;
+    let oldPrev: NodeBase | null = null;
+    let oldNext: NodeBase | null = null;
+    let oldParent: NodeBase | null = null;
+    if (opId >= 0) {
+      if (opId === DOCUMENT_ID || (opId === parentId && prevSibling === child)) return false;
+      oldMatched = opId === parentId ? parentMatched : matchChildListObservers(opId);
+      if (oldMatched !== null) {
+        oldPrev = wrapperFrom(dom.adjacentSiblingId(childId, false), false);
+        oldNext = wrapperFrom(dom.adjacentSiblingId(childId, true), true);
+      }
+      oldParent = opId === parentId ? parent : (liveWrapper(opId) ?? nodeFor(opId));
+    }
+    const packed = dom.insertChildNode(
+      parentId,
+      childId,
+      refId,
+      childNT === ELEMENT_NODE,
+      hasDemotedRoots(),
+    );
+    if (packed < 0) return false;
+    const flags = packed & 15;
+    afterInsertNode(childId, (flags & INSERT_FLAG_IN_DETACHED_PARENT) !== 0);
+    maybeScheduleSlotchange(parentId);
+    bumpMutationSeq(undefined, true);
+    if (opId >= 0 && oldParent && oldMatched !== null) {
+      deliverChildListMatched(oldMatched, oldParent, [], [child], oldPrev, oldNext);
+    }
+    if (parentMatched !== null) {
+      deliverChildListMatched(parentMatched, parent, [child], [], prevSibling, refChild);
+    }
+    notifyInsertedWithContent(child, opId >= 0, flags & 3);
+    const rootChanged = ksInternals.documentRootChildrenChanged;
+    if (rootChanged) {
+      if (opId >= 0 && oldParent && opId !== parentId) rootChanged(oldParent, child);
+      rootChanged(parent);
+    }
+    return true;
+  }
   const packed = dom.insertChildNode(
     parentId,
     childId,
@@ -1997,7 +2052,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         });
       }
       // Queue removal before addition, even when an intra-parent move targets the same observer.
-      if (mutationObserverCount() > 0) {
+      if (hasAnyChildListObserver()) {
         if (oldParent) {
           recordChildListMutation(oldParent, [], [child], oldPrevSibling, oldNextSibling);
         }
@@ -2134,7 +2189,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         nodeId: newId,
       });
     }
-    if (mutationObserverCount() > 0) {
+    if (hasAnyChildListObserver()) {
       if (oldParent) {
         recordChildListMutation(oldParent, [], [newChild], oldPrevSibling, oldNextSibling);
       }
@@ -2165,30 +2220,63 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       parentId >= 0 &&
       !hasNodeIterators() &&
       !ksInternals.queueDisconnected &&
-      mutationObserverCount() === 0 &&
       !hasLiveRanges() &&
       nodeHandle(this) === dom &&
       nodeHandle(child) === dom
     ) {
-      const result = dom.removeChildNode(
-        parentId,
-        childId,
-        childNT === ELEMENT_NODE,
-        hasDemotedRoots(),
-      );
-      if (result >= 0) {
-        afterRemoveNode(childId, (result & INSERT_FLAG_IN_DETACHED_PARENT) !== 0);
-        bumpMutationSeq(undefined, true);
-        if (ksInternals.cdpDomActive) {
-          recordCdpMutation({
-            kind: "childNodeRemoved",
-            parentNodeId: parentId,
-            nodeId: childId,
-          });
+      if (
+        !hasAnyChildListObserver() ||
+        (!hasSubtreeChildListObserver() && !hasDirectChildListObserver(parentId))
+      ) {
+        const result = dom.removeChildNode(
+          parentId,
+          childId,
+          childNT === ELEMENT_NODE,
+          hasDemotedRoots(),
+        );
+        if (result >= 0) {
+          afterRemoveNode(childId, (result & INSERT_FLAG_IN_DETACHED_PARENT) !== 0);
+          bumpMutationSeq(undefined, true);
+          if (ksInternals.cdpDomActive) {
+            recordCdpMutation({
+              kind: "childNodeRemoved",
+              parentNodeId: parentId,
+              nodeId: childId,
+            });
+          }
+          if (result & HAS_NAMES) syncNamedGlobals(childId);
+          ksInternals.documentRootChildrenChanged?.(this, child);
+          return child;
         }
-        if (result & HAS_NAMES) syncNamedGlobals(childId);
-        ksInternals.documentRootChildrenChanged?.(this, child);
-        return child;
+      } else if (
+        this.nodeType === ELEMENT_NODE &&
+        hostIdToDoc.size === 0 &&
+        !ksInternals.cdpDomActive &&
+        !hasTransientObservers()
+      ) {
+        const matched = matchChildListObservers(parentId);
+        let removedPrev: NodeBase | null = null;
+        let removedNext: NodeBase | null = null;
+        if (matched !== null) {
+          removedPrev = wrapperFrom(dom.adjacentSiblingId(childId, false), false);
+          removedNext = wrapperFrom(dom.adjacentSiblingId(childId, true), true);
+        }
+        const result = dom.removeChildNode(
+          parentId,
+          childId,
+          childNT === ELEMENT_NODE,
+          hasDemotedRoots(),
+        );
+        if (result >= 0) {
+          afterRemoveNode(childId, (result & INSERT_FLAG_IN_DETACHED_PARENT) !== 0);
+          bumpMutationSeq(undefined, true);
+          if (matched !== null) {
+            deliverChildListMatched(matched, this, [], [child], removedPrev, removedNext);
+          }
+          if (result & HAS_NAMES) syncNamedGlobals(childId);
+          ksInternals.documentRootChildrenChanged?.(this, child);
+          return child;
+        }
       }
     }
     if (!isChildOf(child, this)) {
@@ -2197,7 +2285,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     // Adjust iterators and ranges before detaching, while the old tree position is still available.
     runIteratorPreRemove(child);
     queueDisconnected(child);
-    const isObserved = mutationObserverCount() > 0;
+    const isObserved = hasAnyChildListObserver();
     const removedPrev = isObserved ? child.previousSibling : null;
     const removedNext = isObserved ? child.nextSibling : null;
     const removedNodeId = child._id;
@@ -2437,7 +2525,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       ksInternals.documentChildrenReplaced?.(this);
       return;
     }
-    const isObserved = mutationObserverCount() > 0;
+    const isObserved = hasAnyChildListObserver();
     // Without a record to name them or a range to move, children that no script has seen can go at
     // once, and need no wrapper for that.
     if (!isDocument && !isObserved && !hasLiveRanges()) dropUnseenChildren(this);

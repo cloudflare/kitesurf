@@ -118,7 +118,7 @@ import { validateAttrName, XML_NS, XMLNS_NS } from "../util/validation.js";
 import { normalizeScrollArgs } from "../util/scroll-args.js";
 import { bumpMutationSeq, markDamageNode } from "../mutations/seq.js";
 import {
-  mutationObserverCount,
+  wantsOldAttributeValues,
   recordAttributeMutation,
   hasChildListObserver,
   hasSubtreeObserver,
@@ -1401,7 +1401,7 @@ class Element extends NodeBase implements Idl.Element {
         ? ksInternals.notifyCustomElementAttributeChanged
         : null;
     const oldValue =
-      mutationObserverCount() === 0 && !customAttributeHook ? null : this.getAttribute(finalName);
+      !wantsOldAttributeValues() && !customAttributeHook ? null : this.getAttribute(finalName);
     const needsResanitize = ksAttrNeedsResanitize(this, finalName);
     const oldInputType = needsResanitize && finalName === "type" ? inputTypeOf(this) : null;
     this._attrFlatCache = null;
@@ -1506,7 +1506,7 @@ class Element extends NodeBase implements Idl.Element {
     releaseCachedAttr(this, wasmKey);
     const removingNs = nsMap && nsMap.get(wasmKey);
     const oldValue =
-      mutationObserverCount() === 0 && !customAttributeHook
+      !wantsOldAttributeValues() && !customAttributeHook
         ? null
         : (() => {
             const flat2 = this._attrFlat();

@@ -4,6 +4,7 @@
 
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Element } from "../src/element/index.js";
+import type * as Idl from "../src/idl/types.generated.js";
 import { buildDocument } from "../src/index.js";
 import { MutationObserverImpl } from "../src/mutations/observer.js";
 import { elementFor, liveDocument } from "../src/state.js";
@@ -63,9 +64,18 @@ function wrapRows(list: Element): Element[] {
   return Array.from(list.children);
 }
 
-function observe(target: Element): void {
+function observe(
+  target: Idl.Node,
+  options: Idl.MutationObserverInit = { childList: true, subtree: true },
+): void {
   observer = new MutationObserverImpl(() => {});
-  observer.observe(target, { childList: true, subtree: true });
+  observer.observe(target, options);
+}
+
+function observeBody(options: Idl.MutationObserverInit): void {
+  const body = liveDocument().body;
+  if (!body) throw new Error("the page has no body");
+  observe(body, options);
 }
 
 beforeEach(() => {
@@ -197,7 +207,7 @@ const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
   ["creating and appending rows", 2, appendRows],
   [
     "appending rows that an observer of the whole tree sees",
-    14,
+    6,
     (list, size) => {
       observe(list);
       return appendRows(list, size);
@@ -379,6 +389,63 @@ it("cloning a plain row template makes one wasm call even with comments and dirt
   expect(names.filter((name) => name === "parentId").length).toBe(0);
   expect(t1.nodeValue).toBe("1");
   expect(t2.nodeValue).toBe("a");
+});
+
+it("appends under an attributes observer keep the unobserved cost", () => {
+  const list = openList(4);
+  observeBody({ attributes: true, subtree: true });
+  expect(
+    callsOf(() => {
+      const li = make("li");
+      list.appendChild(li);
+    }),
+  ).toBeLessThanOrEqual(2);
+});
+
+it("appends under a characterData observer keep the unobserved cost", () => {
+  const list = openList(4);
+  observeBody({ characterData: true, subtree: true });
+  expect(
+    callsOf(() => {
+      const li = make("li");
+      list.appendChild(li);
+    }),
+  ).toBeLessThanOrEqual(2);
+});
+
+it("appends under a childList subtree observer cost at most five calls", () => {
+  const list = openList(0);
+  observeBody({ childList: true, subtree: true });
+  expect(
+    callsOf(() => {
+      const li = make("li");
+      list.appendChild(li);
+    }),
+  ).toBeLessThanOrEqual(5);
+});
+
+it("removals under an attributes observer keep the unobserved cost", () => {
+  const list = openList(4);
+  const rows = wrapRows(list);
+  observeBody({ attributes: true, subtree: true });
+  const row = rows[0];
+  expect(callsOf(() => list.removeChild(row))).toBeLessThanOrEqual(1);
+});
+
+it("removals under a childList subtree observer cost at most four calls", () => {
+  const list = openList(4);
+  const rows = wrapRows(list);
+  observeBody({ childList: true, subtree: true });
+  const row = rows[0];
+  expect(callsOf(() => list.removeChild(row))).toBeLessThanOrEqual(4);
+});
+
+it("attribute writes under a childList observer do not read the old value", () => {
+  const list = openList(4);
+  const rows = wrapRows(list);
+  observeBody({ childList: true, subtree: true });
+  const row = rows[0];
+  expect(callsOf(() => row.setAttribute("title", "x"))).toBeLessThanOrEqual(1);
 });
 
 it.each(cases)("%s costs each row the same in a longer list", (_name, callsPerRow, prepare) => {
