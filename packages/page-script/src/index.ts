@@ -3508,8 +3508,88 @@ function deleteInTextControl(control: ShimElement, forward: boolean): void {
   if (!dispatchBeforeInput(control, inputType, null)) return;
   const [oldValue, deleteStart, deleteEnd] = deletionRange(control, forward);
   if (deleteStart === deleteEnd) return;
+  // Move selection before shortening the value so clamping does not hide the change.
+  try {
+    if (typeof control.__ksCollapseSelectionTo === "function") {
+      control.__ksCollapseSelectionTo(deleteStart);
+    }
+  } catch {}
   setValueRawOnControl(control, oldValue.slice(0, deleteStart) + oldValue.slice(deleteEnd));
   notifyControlValueMutation(control, deleteStart, inputType, null);
+}
+
+function textWordCharClass(ch: string): number {
+  if (/\s/.test(ch)) return 0;
+  if (/\p{Script=Hangul}/u.test(ch)) return 3;
+  return /[\p{L}\p{N}_]/u.test(ch) ? 1 : 2;
+}
+
+function stepTextControlWord(value: string, pos: number, forward: boolean): number {
+  if (forward) {
+    let i = pos;
+    while (i < value.length && textWordCharClass(value.charAt(i)) === 0) i++;
+    if (i >= value.length) return value.length;
+    const kind = textWordCharClass(value.charAt(i));
+    i++;
+    while (i < value.length && textWordCharClass(value.charAt(i)) === kind) i++;
+    return i;
+  }
+  let i = pos;
+  while (i > 0 && textWordCharClass(value.charAt(i - 1)) === 0) i--;
+  if (i <= 0) return 0;
+  const kind = textWordCharClass(value.charAt(i - 1));
+  i--;
+  while (i > 0 && textWordCharClass(value.charAt(i - 1)) === kind) i--;
+  return i;
+}
+
+function navigateTextControl(control: ShimElement, key: string, init: Record<string, any>): void {
+  const value = getValueRawOnControl(control);
+  const { start, end } = controlSelection(control, value);
+  const direction = control.selectionDirection === "backward" ? "backward" : "forward";
+  const extend = !!init?.shiftKey;
+  const byWord = !!init?.ctrlKey || !!init?.altKey;
+  const anchor = direction === "backward" ? end : start;
+  const focus = direction === "backward" ? start : end;
+  let next = focus;
+  if (key === "ArrowLeft" || key === "ArrowRight") {
+    const forward = key === "ArrowRight";
+    if (!extend && !byWord && start !== end) {
+      next = forward ? end : start;
+    } else if (byWord) {
+      next = stepTextControlWord(value, focus, forward);
+    } else if (forward) {
+      next = Math.min(value.length, focus + 1);
+    } else {
+      next = Math.max(0, focus - 1);
+    }
+  } else if (key === "Home") {
+    const nl = value.lastIndexOf("\n", Math.max(0, focus - 1));
+    next = nl >= 0 ? nl + 1 : 0;
+  } else if (key === "End") {
+    const nl = value.indexOf("\n", focus);
+    next = nl >= 0 ? nl : value.length;
+  }
+  if (typeof control.setSelectionRange !== "function") return;
+  if (extend) {
+    const newStart = Math.min(anchor, next);
+    const newEnd = Math.max(anchor, next);
+    control.setSelectionRange(newStart, newEnd, next < anchor ? "backward" : "forward");
+  } else {
+    control.setSelectionRange(next, next, "none");
+  }
+}
+
+function navigateContentEditable(key: string, init: Record<string, any>): void {
+  const sel = state.document?.getSelection?.();
+  if (!sel || typeof sel.modify !== "function") return;
+  const alter = init?.shiftKey ? "extend" : "move";
+  if (key === "ArrowLeft" || key === "ArrowRight") {
+    const gran = init?.ctrlKey || init?.altKey ? "word" : "character";
+    sel.modify(alter, key === "ArrowLeft" ? "left" : "right", gran);
+  } else if (key === "Home" || key === "End") {
+    sel.modify(alter, key === "Home" ? "backward" : "forward", "lineboundary");
+  }
 }
 
 // A field inside an editable region inherits isContentEditable, but text typed into it is its
@@ -6485,6 +6565,17 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       const key = typeof init?.key === "string" ? init.key : "";
       const shortcut = !!init?.metaKey || (!!init?.ctrlKey && !init?.altKey);
       const typesText = text !== "" && !shortcut && !tabNavigated && !activated;
+      if (
+        eventType === "keydown" &&
+        !defaultPrevented &&
+        (key === "ArrowLeft" || key === "ArrowRight" || key === "Home" || key === "End")
+      ) {
+        if (typingHostOf(focused)) {
+          navigateContentEditable(key, init || {});
+        } else if (isTextEntryControl(focused)) {
+          navigateTextControl(focused, key, init || {});
+        }
+      }
       if (
         eventType === "keydown" &&
         !defaultPrevented &&

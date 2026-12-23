@@ -1120,15 +1120,6 @@ function selRescope(
 
 const SEL_SKIP_TAGS = /^(SCRIPT|STYLE|HEAD|TEMPLATE|NOSCRIPT|TITLE|TEXTAREA|SELECT|OPTION)$/;
 
-// A subtree that Selection.modify must not walk into: uneditable islands,
-// boxes with no rendered text, and unselectable content.
-function selElementSkippedForModify(el: Element): boolean {
-  if (el.getAttribute("contenteditable") === "false") return true;
-  if (selDisplayOf(el) === "none") return true;
-  if (selStyleValue(el, "content-visibility") === "hidden") return true;
-  return selUserSelectOf(el) === "none";
-}
-
 const SEL_BLOCK_TAGS = new Set([
   "ADDRESS",
   "ARTICLE",
@@ -1309,7 +1300,10 @@ function selUserSelectOf(el: Element): string {
 
 function selWhitespaceMode(el: Element, inherited: number): number {
   const value = selStyleValue(el, "white-space");
-  if (!value) return inherited;
+  if (!value) {
+    if (el.tagName === "PRE") return SEL_WHITESPACE_PRESERVE;
+    return inherited;
+  }
   if (value === "pre" || value === "pre-wrap" || value === "break-spaces") {
     return SEL_WHITESPACE_PRESERVE;
   }
@@ -1489,12 +1483,13 @@ function selRenderedRangeText(range: AbstractRangeImpl): string {
 }
 
 // Selection.modify walks a DOM-derived text stream because this shim has no line boxes.
-// One text node or <br> of the run, at its offset in the run's text.
+// One rendered text piece, <br>, or atomic non-editable inline island in the run.
 interface TextRunEntry {
   node: NodeBase;
   start: number;
   len: number;
-  text: boolean;
+  nodeOffset: number;
+  kind: "text" | "br" | "atomic";
 }
 type TextRun = NonNullable<ReturnType<typeof selBuildTextRun>>;
 function selBuildTextRun() {
@@ -1502,53 +1497,186 @@ function selBuildTextRun() {
   if (!body) return null;
   const entries: TextRunEntry[] = [];
   const starts = new Map<BoundaryNode, number>();
+  const textOffsets = new Map<BoundaryNode, number[]>();
   const extents = new Map<BoundaryNode, number[]>();
   const breaks = new Set<number>([0]);
   const paraBreaks = new Set<number>([0]);
   const blockExtents = new Map<BoundaryNode, [number, number]>();
   let text = "";
-  const visit = (node: NodeBase | null | undefined) => {
+  let lineHasContent = false;
+  let pendingSpace: {
+    node: NodeBase;
+    offset: number;
+    afterSlots: Array<[number[], number]>;
+  } | null = null;
+  const flushPendingSpace = () => {
+    if (!pendingSpace) return;
+    const spacePos = text.length;
+    entries.push({
+      node: pendingSpace.node,
+      start: spacePos,
+      len: 1,
+      nodeOffset: pendingSpace.offset,
+      kind: "text",
+    });
+    text += " ";
+    const afterPos = text.length;
+    for (const [arr, idx] of pendingSpace.afterSlots) arr[idx] = afterPos;
+    pendingSpace = null;
+  };
+  const dropPendingSpace = () => {
+    if (!pendingSpace) return;
+    const pos = text.length;
+    for (const [arr, idx] of pendingSpace.afterSlots) arr[idx] = pos;
+    pendingSpace = null;
+  };
+  const visit = (node: NodeBase | null | undefined, wsMode: number, inEditable: boolean) => {
     if (!node) return;
     const t = node.nodeType;
     if (t === TEXT_NODE) {
       const data = typeof node.data === "string" ? node.data : "";
+      if (wsMode === SEL_WHITESPACE_PRESERVE) {
+        flushPendingSpace();
+        const base = text.length;
+        starts.set(node, base);
+        const map = new Array<number>(data.length + 1);
+        for (let i = 0; i <= data.length; i++) map[i] = base + i;
+        textOffsets.set(node, map);
+        entries.push({ node, start: base, len: data.length, nodeOffset: 0, kind: "text" });
+        for (let i = 0; i < data.length; i++) {
+          if (data.charCodeAt(i) === 10) breaks.add(base + i + 1);
+        }
+        text += data;
+        if (data.length > 0) lineHasContent = true;
+        return;
+      }
+      const map = new Array<number>(data.length + 1);
       starts.set(node, text.length);
-      entries.push({ node, start: text.length, len: data.length, text: true });
-      text += data;
+      let pieceStart = -1;
+      const flushPiece = (endIdx: number) => {
+        if (pieceStart < 0) return;
+        const slice = data.slice(pieceStart, endIdx);
+        const runStart = text.length;
+        entries.push({
+          node,
+          start: runStart,
+          len: slice.length,
+          nodeOffset: pieceStart,
+          kind: "text",
+        });
+        for (let k = pieceStart; k <= endIdx; k++) map[k] = runStart + (k - pieceStart);
+        text += slice;
+        pieceStart = -1;
+      };
+      for (let i = 0; i < data.length; i++) {
+        const ch = data.charAt(i);
+        const isNl = ch === "\n" && wsMode === SEL_WHITESPACE_PRESERVE_BREAKS;
+        const isWs =
+          !isNl && (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f");
+        if (isNl) {
+          flushPiece(i);
+          dropPendingSpace();
+          const nlStart = text.length;
+          entries.push({ node, start: nlStart, len: 1, nodeOffset: i, kind: "text" });
+          map[i] = nlStart;
+          text += "\n";
+          map[i + 1] = text.length;
+          breaks.add(text.length);
+          lineHasContent = false;
+          continue;
+        }
+        if (isWs) {
+          flushPiece(i);
+          if (!lineHasContent) {
+            map[i] = text.length;
+            map[i + 1] = text.length;
+            continue;
+          }
+          if (!pendingSpace) {
+            map[i] = text.length;
+            pendingSpace = { node, offset: i, afterSlots: [[map, i + 1]] };
+          } else {
+            pendingSpace.afterSlots.push([map, i], [map, i + 1]);
+          }
+          continue;
+        }
+        if (pieceStart < 0) {
+          flushPendingSpace();
+          pieceStart = i;
+        }
+        lineHasContent = true;
+      }
+      flushPiece(data.length);
+      if (data.length === 0) map[0] = text.length;
+      textOffsets.set(node, map);
       return;
     }
     if (t !== ELEMENT_NODE) return;
     if (!isElementNode(node)) return;
     const tag = node.tagName;
     if (typeof tag === "string" && SEL_SKIP_TAGS.test(tag)) return;
-    if (selElementSkippedForModify(node)) return;
+    if (selDisplayOf(node) === "none" || selStyleValue(node, "content-visibility") === "hidden") {
+      return;
+    }
+    const ceAttr = typeof node.getAttribute === "function" ? node.getAttribute("contenteditable") : null;
+    if (ceAttr === "false") {
+      if (!inEditable) return;
+      const disp = selDisplayOf(node);
+      const isBlockAtomic = selIsBlockDisplay(disp);
+      if (isBlockAtomic) {
+        dropPendingSpace();
+        breaks.add(text.length);
+        paraBreaks.add(text.length);
+      } else {
+        flushPendingSpace();
+      }
+      starts.set(node, text.length);
+      entries.push({ node, start: text.length, len: 1, nodeOffset: 0, kind: "atomic" });
+      text += "\uFFFC";
+      lineHasContent = !isBlockAtomic;
+      if (isBlockAtomic) {
+        breaks.add(text.length);
+        paraBreaks.add(text.length);
+      }
+      return;
+    }
+    if (selUserSelectOf(node) === "none") return;
+    const childWsMode = selWhitespaceMode(node, wsMode);
+    const childEditable = ceAttr === "" || ceAttr === "true" ? true : inEditable;
     starts.set(node, text.length);
     if (tag === "BR") {
+      dropPendingSpace();
       breaks.add(text.length);
-      entries.push({ node, start: text.length, len: 1, text: false });
+      entries.push({ node, start: text.length, len: 1, nodeOffset: 0, kind: "br" });
       text += "\n";
       breaks.add(text.length);
+      lineHasContent = false;
       return;
     }
     const block = typeof tag === "string" && SEL_BLOCK_TAGS.has(tag);
     if (block) {
+      dropPendingSpace();
       breaks.add(text.length);
       paraBreaks.add(text.length);
+      lineHasContent = false;
     }
     const from = text.length;
     const kids = node.childNodes;
-    for (let i = 0; kids && i < kids.length; i++) visit(kids[i]);
+    for (let i = 0; kids && i < kids.length; i++) visit(kids[i], childWsMode, childEditable);
     if (block) {
+      dropPendingSpace();
       breaks.add(text.length);
       paraBreaks.add(text.length);
       blockExtents.set(node, [from, text.length]);
+      lineHasContent = false;
     }
     extents.set(node, [from, text.length]);
   };
-  visit(body);
+  visit(body, SEL_WHITESPACE_COLLAPSE, false);
+  dropPendingSpace();
   breaks.add(text.length);
   paraBreaks.add(text.length);
-  return { entries, starts, text, breaks, paraBreaks, blockExtents, extents };
+  return { entries, starts, textOffsets, text, breaks, paraBreaks, blockExtents, extents };
 }
 
 function selEditingHostOf(node: BoundaryNode | null) {
@@ -1637,6 +1765,11 @@ function selDirectionAt(node: BoundaryNode | null) {
 function selRunPositionOf(run: TextRun, node: BoundaryNode | null, offset: number) {
   if (!node) return -1;
   if (node.nodeType === TEXT_NODE) {
+    const map = run.textOffsets.get(node);
+    if (map) {
+      const clamped = Math.min(Math.max(offset, 0), map.length - 1);
+      return map[clamped];
+    }
     const s = run.starts.get(node);
     return s === undefined ? -1 : s + Math.min(offset, nodeLength(node));
   }
@@ -1647,6 +1780,8 @@ function selRunPositionOf(run: TextRun, node: BoundaryNode | null, offset: numbe
   }
   const self = run.starts.get(node);
   if (self === undefined) return -1;
+  const ext = run.extents.get(node);
+  if (ext) return ext[1];
   let end = self;
   for (const e of run.entries) {
     if (e.start >= self) end = Math.max(end, e.start + e.len);
@@ -1655,30 +1790,78 @@ function selRunPositionOf(run: TextRun, node: BoundaryNode | null, offset: numbe
   return end;
 }
 
-function selRunResolve(run: TextRun, p: number, forward: boolean): [NodeBase, number] | null {
-  let before: TextRunEntry | null = null;
-  let after: TextRunEntry | null = null;
-  for (const e of run.entries) {
-    if (!e.text) continue;
-    if (e.start < p && p <= e.start + e.len) before = e;
-    if (e.start === p && !after) after = e;
+function selResolveEntryPoint(entry: TextRunEntry, p: number): [NodeBase, number] | null {
+  if (entry.kind === "text") {
+    return [entry.node, entry.nodeOffset + (p - entry.start)];
   }
-  if (!forward && before && after) return [after.node, 0];
-  if (before) return [before.node, p - before.start];
-  if (after) return [after.node, 0];
-  for (let i = run.entries.length - 1; i >= 0; i--) {
-    const e = run.entries[i];
-    if (e.text) return [e.node, e.len];
+  if (entry.kind === "atomic") {
+    const parent = entry.node.parentNode;
+    if (!parent || parent.nodeType === DOCUMENT_NODE) return null;
+    const idx = nodeIndexOf(entry.node);
+    if (idx < 0) return null;
+    return [parent as NodeBase, p <= entry.start ? idx : idx + 1];
   }
   return null;
 }
 
+function selRunResolve(run: TextRun, p: number, forward: boolean): [NodeBase, number] | null {
+  let before: TextRunEntry | null = null;
+  let after: TextRunEntry | null = null;
+  for (const e of run.entries) {
+    if (e.kind === "br") continue;
+    if (e.start < p && p <= e.start + e.len) before = e;
+    if (e.start === p && !after) after = e;
+  }
+  if (!forward && before && after) return selResolveEntryPoint(after, p);
+  if (before) return selResolveEntryPoint(before, p);
+  if (after) return selResolveEntryPoint(after, p);
+  for (let i = run.entries.length - 1; i >= 0; i--) {
+    const e = run.entries[i];
+    if (e.kind !== "br") return selResolveEntryPoint(e, e.start + e.len);
+  }
+  return null;
+}
+
+function selRunLineMove(run: TextRun, p: number, forward: boolean) {
+  const sorted = Array.from(run.breaks).sort((a, b) => a - b);
+  const lines: Array<[number, number]> = [];
+  for (let i = 0; i + 1 < sorted.length; i++) {
+    const a = sorted[i];
+    const b = sorted[i + 1];
+    if (b <= a) continue;
+    if (b === a + 1 && run.text.charAt(a) === "\n") continue;
+    lines.push([a, b]);
+  }
+  if (lines.length === 0) return p;
+  let idx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (p >= lines[i][0] && p <= lines[i][1]) {
+      idx = i;
+      if (forward && p === lines[i][1] && i + 1 < lines.length && lines[i + 1][0] === p) {
+        continue;
+      }
+      break;
+    }
+  }
+  if (idx < 0) return selRunBoundary(run, p, forward, run.breaks, true);
+  const col = p - lines[idx][0];
+  if (forward) {
+    if (idx + 1 >= lines.length) return lines[idx][1];
+    const [ns, ne] = lines[idx + 1];
+    return Math.min(ns + col, ne);
+  }
+  if (idx === 0) return lines[0][0];
+  const [ps, pe] = lines[idx - 1];
+  return Math.min(ps + col, pe);
+}
+
 function selRunWordBoundary(run: TextRun, p: number, forward: boolean) {
   const s = run.text;
-  // 0 whitespace, 1 word character, 2 punctuation/symbol.
+  // 0 whitespace, 1 non-Hangul word, 2 punctuation/symbol, 3 Hangul.
   const cls = (i: number) => {
     const ch = s.charAt(i);
     if (/\s/.test(ch)) return 0;
+    if (/\p{Script=Hangul}/u.test(ch)) return 3;
     return /[\p{L}\p{N}_]/u.test(ch) ? 1 : 2;
   };
   if (forward) {
@@ -1686,14 +1869,16 @@ function selRunWordBoundary(run: TextRun, p: number, forward: boolean) {
     while (i < s.length && cls(i) === 0) i++;
     if (i >= s.length) return s.length;
     const kind = cls(i);
-    while (i < s.length && cls(i) === kind) i++;
+    i++;
+    while (i < s.length && !run.breaks.has(i) && cls(i) === kind) i++;
     return i;
   }
   let i = p;
   while (i > 0 && cls(i - 1) === 0) i--;
   if (i <= 0) return 0;
   const kind = cls(i - 1);
-  while (i > 0 && cls(i - 1) === kind) i--;
+  i--;
+  while (i > 0 && !run.breaks.has(i) && cls(i - 1) === kind) i--;
   return i;
 }
 
@@ -2383,7 +2568,7 @@ class SelectionImpl implements Idl.Selection {
     } else if (gran === "lineboundary") {
       p = selRunLineBoundary(run, p, forward);
     } else if (gran === "line") {
-      p = selRunBoundary(run, p, forward, run.breaks, true);
+      p = selRunLineMove(run, p, forward);
     } else if (gran === "paragraphboundary") {
       p = selRunBoundary(run, p, forward, run.paraBreaks, true);
     } else if (gran === "paragraph") {
