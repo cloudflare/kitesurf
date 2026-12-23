@@ -19,7 +19,7 @@ use wave_layout::sweep::IntrinsicProbe;
 use wave_layout::sweep::LinesProbe;
 use wave_layout::sweep::ReadProbe;
 use wave_layout::sweep::ReadTransformProbe;
-use wave_layout::sweep::SweepProbe;
+use wave_layout::sweep::{Since, SweepProbe};
 use wave_layout::sweep::TableProbe;
 use wave_layout::{BoxId, LayoutEngine};
 
@@ -28,7 +28,46 @@ use crate::DomHandle;
 
 /// A sweep over one page, for the bench.
 #[wasm_bindgen]
-pub struct SweepHandle(SweepProbe);
+pub struct SweepHandle(
+    SweepProbe,
+    std::rc::Weak<std::cell::RefCell<crate::wave_doc::WaveDoc>>,
+    Option<Stamp>,
+);
+
+// wasm-bindgen needs this marker. The weak reference is only used to compare identity.
+impl std::panic::RefUnwindSafe for SweepHandle {}
+
+#[derive(PartialEq)]
+struct Stamp {
+    style: u32,
+    resolves: [u32; 2],
+    damage: wave_dom::Damage,
+}
+
+impl Stamp {
+    fn clean(handle: &DomHandle, doc: &Document) -> Option<Self> {
+        // Pending changes set layout_dirty. A resolve can clear it and the DOM lists,
+        // but advances one of the two counts, including for animation-only resolves.
+        let resolves = handle.resolve_counts.get();
+        let damage = doc.raw_damage();
+        if handle.layout_dirty.get()
+            || resolves.contains(&u32::MAX)
+            || !(damage.is_empty() || damage == wave_dom::Damage::PAINT)
+            || doc.child_changes().is_some()
+            || !doc.emptied_lists()?.is_empty()
+            || doc.has_unstyled_change()
+            || doc.is_layout_dirty(doc.root())
+            || doc.has_dirty_layout_descendants(doc.root())
+        {
+            return None;
+        }
+        Some(Self {
+            damage,
+            style: doc.style_epoch(),
+            resolves,
+        })
+    }
+}
 
 #[wasm_bindgen]
 impl SweepHandle {
@@ -542,7 +581,11 @@ impl DomHandle {
         self.ensure_layout();
         let mut doc = self.doc.borrow_mut();
         let doc = &mut *doc;
-        SweepHandle(SweepProbe::new(&doc.layout, &doc.dom, &mut doc.text))
+        SweepHandle(
+            SweepProbe::new(&doc.layout, &doc.dom, &mut doc.text),
+            std::rc::Rc::downgrade(&self.doc),
+            Stamp::clean(self, &doc.dom),
+        )
     }
 
     /// Repeat the sweep, `step` pixels at a time and with at most `stops` stops.
@@ -556,6 +599,13 @@ impl DomHandle {
     ) {
         let mut doc = self.doc.borrow_mut();
         let doc = &mut *doc;
+        let stamp = Stamp::clean(self, &doc.dom);
+        let owner = std::rc::Rc::downgrade(&self.doc);
+        let since = if owner.ptr_eq(&sweep.1) && stamp.is_some() && stamp == sweep.2 {
+            Since::Unchanged
+        } else {
+            Since::Unknown
+        };
         sweep.0.run(
             &doc.layout,
             &doc.dom,
@@ -563,7 +613,10 @@ impl DomHandle {
             step,
             stops,
             root_width,
+            since,
         );
+        sweep.1 = owner;
+        sweep.2 = stamp;
     }
 
     /// Compare the float arithmetic of `wave_layout::sweep` with the layout of the page.

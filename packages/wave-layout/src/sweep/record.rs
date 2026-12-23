@@ -86,6 +86,10 @@ impl CounterPieces {
         self.seen.clear();
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.pieces.len()
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.pieces.is_empty()
     }
@@ -211,6 +215,23 @@ impl<T> Chunks<T> {
         }
     }
 
+    /// Append a range at the same indices, without changing the links inside it.
+    pub(super) fn append_until(&mut self, old: &Self, end: u32)
+    where
+        T: Copy,
+    {
+        while self.len < end as usize {
+            let index = self.len / Self::PER_CHUNK;
+            let start = self.len % Self::PER_CHUNK;
+            if start == 0 {
+                self.chunks.push(Vec::with_capacity(Self::PER_CHUNK));
+            }
+            let count = (Self::PER_CHUNK - start).min(end as usize - self.len);
+            self.chunks[index].extend_from_slice(&old.chunks[index][start..start + count]);
+            self.len += count;
+        }
+    }
+
     pub(super) fn truncate(&mut self, len: u32) {
         let len = len as usize;
         self.chunks.truncate(len.div_ceil(Self::PER_CHUNK));
@@ -293,6 +314,14 @@ impl<T> RecordList<T> {
 
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    pub(super) fn copy_range(&mut self, old: &Self, start: u32, end: u32)
+    where
+        T: Copy,
+    {
+        self.entries
+            .extend(old.range(start, end).map(|(id, value)| (id, *value)));
     }
 
     pub(super) fn append(&mut self, other: &mut Self) {

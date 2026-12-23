@@ -14,6 +14,8 @@ pub(in crate::sweep) mod grid;
 mod live;
 #[path = "nested_stats.rs"]
 mod stats;
+#[path = "skip.rs"]
+pub(in crate::sweep) mod skip;
 #[path = "nested_table.rs"]
 mod table;
 
@@ -49,7 +51,7 @@ struct Replaced {
     hash: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::sweep) struct Mark {
     block: u32,
     paragraph: u32,

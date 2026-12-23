@@ -52,7 +52,7 @@ pub(super) struct Ask<'a> {
 /// The paragraphs of the last layout, with a cursor and a lazy index over their first nodes.
 #[derive(Debug, Default)]
 pub(super) struct Kept {
-    records: Records,
+    pub(super) records: Records,
     generation: u32,
     cursor: u32,
     index: Vec<u32>,

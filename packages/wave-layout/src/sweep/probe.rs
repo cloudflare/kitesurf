@@ -19,6 +19,7 @@ use super::record::{
     RECORD_POSITIONED,
 };
 use super::styles::Styles;
+use super::Since;
 use super::walk::{Records, State, Sweep};
 use crate::box_tree::BoxKind;
 use crate::fc::inline::{LineFinder, WordWidths};
@@ -98,6 +99,7 @@ impl SweepProbe {
 
     /// The records of the last run, replaced after a fresh sweep.
     pub(super) fn records_mut(&mut self) -> &mut Records {
+        self.records.reuse = Default::default();
         &mut self.records
     }
 
@@ -110,9 +112,15 @@ impl SweepProbe {
         step: f32,
         stops: u32,
         root_width: Option<f32>,
+        since: Since<'_>,
     ) {
         let last = std::mem::take(&mut self.records);
-        self.kept.start(last, self.generation);
+        let can_keep =
+            !matches!(since, Since::Unknown) && self.generation == text.fonts.generation();
+        self.kept.start(
+            if can_keep { last } else { Records::default() },
+            self.generation,
+        );
         (self.stops, self.state_bytes) = (0, 0);
         let old = OldLayout {
             boxes: &engine.boxes,
@@ -134,6 +142,9 @@ impl SweepProbe {
             );
             sweep.root_width = root_width;
             sweep.kept = Some(&mut self.kept);
+            if let Since::Marked(marks) = since {
+                sweep.marks = Some(marks);
+            }
             if sweep.run(bottom) {
                 break;
             }
@@ -203,13 +214,14 @@ impl SweepProbe {
         let miss = format!("{:?}", self.kept.miss);
         format!(
             "{{\"hash\":\"{:016x}\",\"ownParagraphs\":{own},\"ownLines\":{lines},\"blocks\":{},\"paragraphs\":{},\"blockBytes\":{},\
-             \"paragraphBytes\":{},\"keptHits\":{},\"keptAsked\":{},\"keptMiss\":{miss},\"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\
+             \"paragraphBytes\":{},\"skipped\":{},\"keptHits\":{},\"keptAsked\":{},\"keptMiss\":{miss},\"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\
              \"sizes\":[{},{},{}]}}",
             hash,
             self.records.blocks.len(),
             self.records.paragraphs.len(),
             self.records.blocks.bytes(),
             self.records.paragraphs.bytes(),
+            self.records.skipped,
             self.kept.hits,
             self.kept.asked,
             self.stops,

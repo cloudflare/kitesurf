@@ -45,6 +45,7 @@ pub(super) struct State {
     pub(super) floats: Vec<Option<Floats>>,
     pub(super) islands_used: usize,
     pub(super) is_started: bool,
+    pub(super) viewport_reads: std::cell::Cell<u32>,
 }
 
 impl State {
@@ -76,6 +77,8 @@ pub(super) struct Records {
     pub(super) borders: RecordList<PhysicalEdges>,
     pub(super) counter_pieces: CounterPieces,
     pub(super) stats: nested::Stats,
+    pub(super) reuse: nested::skip::Ranges,
+    pub(super) skipped: u32,
 }
 
 /// The top edge of a child that is about to get its place.
@@ -155,6 +158,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
 
     /// The width of the root containing block, or the viewport's when it is not overridden.
     pub(super) fn viewport_width(&self) -> f32 {
+        self.state
+            .viewport_reads
+            .set(self.state.viewport_reads.get().wrapping_add(1));
         self.root_width.unwrap_or_else(|| self.doc.viewport().width)
     }
 
@@ -297,10 +303,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let viewport = self.doc.viewport();
         let parent = self.state.frames.last();
         let parent_style = parent.map(|parent| parent.style);
-        let (basis, height_basis) = parent
-            .map_or((self.viewport_width(), Some(viewport.height)), |parent| {
-                (parent.used.width, parent.used.pct_height)
-            });
+        let (basis, height_basis) = parent.map_or_else(
+            || (self.viewport_width(), Some(viewport.height)),
+            |parent| (parent.used.width, parent.used.pct_height),
+        );
         // The containing block decides the inline start edge; the root box is its own container.
         let dir = parent_style.map_or(entry.style.direction, |style| {
             self.styles.get(style).style.direction
@@ -344,6 +350,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let index = self.build_frame(node, style_id, used, parent_record, is_bfc);
         if !self.state.frames[index].has(FRAME_TOP_OPEN) {
             self.settle(index, None);
+        }
+        if self.depth == 0 && is_bfc && self.try_range(index, basis, height_basis) {
+            return;
         }
         self.start_generated(index);
     }
@@ -1191,6 +1200,16 @@ impl<'a, 'r> Sweep<'a, 'r> {
         if index == 0 {
             self.settle(0, None);
         }
+        self.finish(index, ending, hides_baselines, floats_in);
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        index: usize,
+        ending: Ending,
+        hides_baselines: bool,
+        floats_in: bool,
+    ) {
         let Some(frame) = self.state.frames.pop() else {
             return;
         };
@@ -1239,6 +1258,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let end = self.records.blocks.len();
         if let Some(record) = self.records.blocks.get_mut(frame.record) {
             record.end = end;
+        }
+        if self.depth == 0 && frame.has(FRAME_BFC) {
+            self.save_range(frame.record);
         }
     }
 }

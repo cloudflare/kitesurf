@@ -36,7 +36,7 @@ const OTHER_BITS: Damage = Damage::CONSTRUCT_BOX
 
 /// One byte per block record, the dirty roots and the page-wide flags. Reused between edits.
 #[derive(Debug, Default)]
-pub(super) struct Marks {
+pub struct Marks {
     pub(super) bytes: Vec<u8>,
     pub(super) roots: Vec<u32>,
     pub(super) counters: bool,
