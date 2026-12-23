@@ -18,8 +18,17 @@ use crate::FragmentId;
 /// Why something is an island.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Reason {
-    /// Lines, whose height the sweep does not find out yet.
+    /// Lines with something in them that the sweep does not handle: a first letter or line, an
+    /// override of the text direction, or a list marker that may move them.
     Lines,
+    /// Lines with text from `::before` or `::after`.
+    Generated,
+    /// Lines with an image, a control, an inline block and the like.
+    Atomic,
+    /// Lines with an out-of-flow box.
+    Positioned,
+    /// Lines with floats in them or beside them.
+    Floated,
     /// A table, flex box, grid, replaced element and the like.
     Block,
     Float,
@@ -31,8 +40,12 @@ pub(super) enum Reason {
     Cut,
 }
 
-pub(super) const REASONS: [(Reason, &str); 6] = [
+pub(super) const REASONS: [(Reason, &str); 10] = [
     (Reason::Lines, "lines"),
+    (Reason::Generated, "generated"),
+    (Reason::Atomic, "atomic"),
+    (Reason::Positioned, "positioned"),
+    (Reason::Floated, "floated"),
     (Reason::Block, "blocks"),
     (Reason::Float, "floats"),
     (Reason::BesideFloat, "besideFloat"),
@@ -133,8 +146,8 @@ impl<'a> Islands<'a> {
     }
 
     /// The anonymous block in `container` whose first child is `first`, or generated without one.
-    pub(super) fn run(&mut self, container: NodeId, first: Option<NodeId>) -> Island {
-        self.next(Reason::Lines, |islands| {
+    pub(super) fn run(&mut self, container: NodeId, first: Option<NodeId>, why: Reason) -> Island {
+        self.next(why, |islands| {
             let old = islands.old?;
             let next = islands.next_run.entry(container).or_insert_with(|| {
                 let parent = old.fragments.get(old.fragment_of(container)?)?;

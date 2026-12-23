@@ -411,14 +411,17 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "debugSweep")]
     pub fn debug_sweep(&self) -> SweepHandle {
         self.ensure_layout();
-        let doc = self.doc.borrow();
-        SweepHandle(SweepProbe::new(&doc.layout, &doc.dom))
+        let mut doc = self.doc.borrow_mut();
+        let doc = &mut *doc;
+        SweepHandle(SweepProbe::new(&doc.layout, &doc.dom, &mut doc.text))
     }
 
     /// Repeat the sweep, `step` pixels at a time and with at most `stops` stops.
     #[wasm_bindgen(js_name = "debugSweepRun")]
     pub fn debug_sweep_run(&self, sweep: &mut SweepHandle, step: f32, stops: u32) {
-        sweep.0.run(&self.doc.borrow().dom, step, stops);
+        let mut doc = self.doc.borrow_mut();
+        let doc = &mut *doc;
+        sweep.0.run(&doc.dom, &mut doc.text, step, stops);
     }
 
     #[wasm_bindgen(js_name = "debugDumpInlineLayouts")]

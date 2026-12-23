@@ -9,6 +9,7 @@ use std::mem::size_of;
 
 use wave_dom::Document;
 use wave_text::font_choice::fnv1a;
+use wave_text::TextContext;
 
 use super::flow::Frame;
 use super::island::{Island, Islands, OldLayout, REASONS};
@@ -16,6 +17,7 @@ use super::record::{BlockRecord, Origin, ParagraphRecord, RECORD_ISLAND};
 use super::styles::Styles;
 use super::walk::{Records, State, Sweep};
 use crate::box_tree::BoxKind;
+use crate::fc::inline::LineFinder;
 use crate::geometry::PhysicalRect;
 use crate::{BoxId, LayoutEngine};
 
@@ -37,7 +39,7 @@ fn bits(rect: PhysicalRect) -> [u32; 4] {
 
 impl SweepProbe {
     /// Sweep over a page that `engine` has laid out, and compare every block.
-    pub fn new(engine: &LayoutEngine, doc: &Document) -> Self {
+    pub fn new(engine: &LayoutEngine, doc: &Document, text: &mut TextContext) -> Self {
         let old = OldLayout {
             boxes: &engine.boxes,
             fragments: &engine.fragments,
@@ -45,8 +47,16 @@ impl SweepProbe {
         };
         let mut islands = Islands::record(old);
         let (mut records, mut state) = (Records::default(), State::default());
-        let mut styles = Styles::new(doc);
-        Sweep::new(doc, &mut styles, &mut islands, &mut records, &mut state).run(f32::INFINITY);
+        let (mut styles, mut finder) = (Styles::new(doc), LineFinder::new(text));
+        Sweep::new(
+            doc,
+            &mut styles,
+            &mut finder,
+            &mut islands,
+            &mut records,
+            &mut state,
+        )
+        .run(f32::INFINITY);
         let mut report = String::from("{");
         let _ = write!(report, "\"quirks\":{}", doc.is_quirks_mode());
         let _ = write!(report, ",\"missing\":{}", islands.missing);
@@ -70,16 +80,18 @@ impl SweepProbe {
 
     /// Sweep again without the old layout. It stops below every `step` pixels and goes on with
     /// nothing but the state of the stop.
-    pub fn run(&mut self, doc: &Document, step: f32, stops: u32) {
+    pub fn run(&mut self, doc: &Document, text: &mut TextContext, step: f32, stops: u32) {
         self.records = Records::default();
         (self.stops, self.state_bytes) = (0, 0);
         let mut islands = Islands::replay(std::mem::take(&mut self.islands), 0);
         let (mut styles, mut state) = (Styles::new(doc), State::default());
+        let mut finder = LineFinder::new(text);
         let mut bottom = step;
         while self.stops < stops {
             let mut sweep = Sweep::new(
                 doc,
                 &mut styles,
+                &mut finder,
                 &mut islands,
                 &mut self.records,
                 &mut state,
@@ -126,8 +138,10 @@ impl SweepProbe {
             ];
             add(&values.map(f32::to_bits));
         }
+        let text = self.records.paragraphs.iter().filter(|text| text.lines > 0);
+        let (own, lines) = text.fold((0, 0), |sum, text| (sum.0 + 1, sum.1 + text.lines));
         format!(
-            "{{\"hash\":\"{:016x}\",\"blocks\":{},\"paragraphs\":{},\"blockBytes\":{},\
+            "{{\"hash\":\"{:016x}\",\"ownParagraphs\":{own},\"ownLines\":{lines},\"blocks\":{},\"paragraphs\":{},\"blockBytes\":{},\
              \"paragraphBytes\":{},\"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\
              \"sizes\":[{},{},{}]}}",
             hash,
@@ -148,7 +162,7 @@ impl SweepProbe {
 fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut String) {
     let mut origins: Vec<Origin> = Vec::new();
     let (mut own, mut own_exact, mut own_rounded) = (0, 0, 0);
-    let (mut others, mut others_rounded) = (0, 0);
+    let (mut others, mut others_rounded, mut baselines) = (0, 0, 0);
     let mut listed = Vec::new();
     for block in records.blocks.iter() {
         let parent = origins.get(block.parent as usize).copied();
@@ -169,6 +183,15 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
             own += 1;
             own_exact += u32::from(bits(block.rect()) == bits(exact));
             own_rounded += u32::from(is_same);
+            let old = old.fragments.get(id);
+            let first = old.and_then(|old| old.first_baseline());
+            let last = old.and_then(|old| old.last_baseline());
+            let is_baseline = |own: f32, old: Option<f32>| {
+                old.is_none_or(|old| (own + 0.0).to_bits() == (old + 0.0).to_bits())
+            };
+            let is_same =
+                is_baseline(block.first_baseline, first) && is_baseline(block.last_baseline, last);
+            baselines += u32::from(is_same);
         }
         if !is_same && listed.len() < MAX_LISTED {
             let name = doc.element(block.node).map(|el| el.local_name.to_string());
@@ -192,6 +215,7 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
     let _ = write!(
         report,
         ",\"own\":{own},\"ownExact\":{own_exact},\"ownRounded\":{own_rounded},\
+         \"baselines\":{baselines},\
          \"islandBlocks\":{others},\"islandRounded\":{others_rounded},\"oldBlocks\":{old_blocks},\
          \"oldBoxes\":{},\"differences\":{listed:?}",
         old.boxes.len(),

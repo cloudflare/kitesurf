@@ -5,6 +5,7 @@
 //! What is in a block besides blocks that the sweep lays out: lines, floats, and islands.
 
 use style::selector_parser::PseudoElement;
+use style::values::computed::UnicodeBidi;
 use wave_dom::{NodeId, NodeKind};
 use wave_text::bidi_segment::WhiteSpaceMode;
 
@@ -14,8 +15,9 @@ use super::flow::{
 };
 use super::island::{Island, Reason};
 use super::record::{BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_ISLAND};
-use super::styles::{Role, Styles, STYLE_CLEARS};
+use super::styles::{is_special, Role, Styles, STYLE_CLEARS};
 use super::walk::{Sweep, Top};
+use crate::fc::inline::computed_unicode_bidi;
 use crate::style_extract::DisplayMode;
 
 /// Lines between two blocks, or all that a block holds.
@@ -31,6 +33,8 @@ struct Run {
     /// A block in an inline element splits the lines.
     has_block: bool,
     has_float: bool,
+    /// Why the old engine has to lay out the lines.
+    obstacle: Option<Reason>,
 }
 
 fn is_blank(text: &str, white_space: WhiteSpaceMode) -> bool {
@@ -62,10 +66,19 @@ impl Sweep<'_, '_> {
             return;
         }
         let is_all = run.next.is_none() && !self.state.frames[index].has(FRAME_HAS_BLOCKS);
-        let old = if is_all {
-            self.islands.block(container, Reason::Lines)
+        let why = if run.has_float {
+            Some(Reason::Floated)
         } else {
-            self.islands.run(container, run.first)
+            run.obstacle.or_else(|| self.line_obstacle(index))
+        };
+        let Some(why) = why else {
+            self.text_lines(index, &run, is_all);
+            return;
+        };
+        let old = if is_all {
+            self.islands.block(container, why)
+        } else {
+            self.islands.run(container, run.first, why)
         };
         let used = &self.state.frames[index].used;
         let edges = if is_all { used.edges_y } else { 0.0 };
@@ -95,6 +108,63 @@ impl Sweep<'_, '_> {
             first_baseline: old.first_baseline,
             last_baseline: old.last_baseline,
             widths: [frame.used.width; 2],
+        });
+    }
+
+    /// What keeps the sweep from laying out lines in a block, whatever they hold.
+    fn line_obstacle(&self, index: usize) -> Option<Reason> {
+        let frame = &self.state.frames[index];
+        let bidi = computed_unicode_bidi(Some(self.doc), Some(frame.node));
+        let is_plain = matches!(bidi, UnicodeBidi::Normal | UnicodeBidi::Isolate);
+        let mut frames = self.state.frames.iter();
+        if !is_plain || frames.any(|frame| self.styles.has_first_styles(frame.node)) {
+            return Some(Reason::Lines);
+        }
+        let start = frame.bfc_top + frame.cursor + frame.pending.sum();
+        let context = &self.state.frames[frame.context as usize];
+        // The exact start is known only once the lines have their place, so this keeps clear of it.
+        (context.floats_end > start - 1.0).then_some(Reason::Floated)
+    }
+
+    /// Lines of text and inline elements only.
+    fn text_lines(&mut self, index: usize, run: &Run, is_all: bool) {
+        let frame = &self.state.frames[index];
+        let (container, style, width) = (frame.node, frame.style, frame.used.width);
+        let edge_top = frame.used.edge_top;
+        self.nodes.clear();
+        let mut next = run.first;
+        while let Some(node) = next.filter(|_| next != run.next) {
+            self.nodes.push(node);
+            next = self.after(container, node);
+        }
+        let entry = self.styles.get_mut(style);
+        let text = *entry
+            .text
+            .get_or_insert_with(|| self.finder.text_style(&entry.style));
+        let lines = self
+            .finder
+            .find(self.doc, &entry.style, text, &self.nodes, width);
+        if lines.height <= 0.0 {
+            return;
+        }
+        let placed = self.place_lines(index);
+        let frame = &mut self.state.frames[index];
+        let y = edge_top + placed;
+        // The old engine puts the lines between two blocks into a block of their own.
+        let (origin, start) = if is_all { (0.0, y) } else { (y, 0.0) };
+        let baseline = |(top, ascent): (f32, f32)| origin + ((start + top) + ascent);
+        frame.cursor = placed + lines.height;
+        frame.note_baselines(baseline(lines.first), baseline(lines.last));
+        frame.note_reach(y, y + lines.height);
+        self.records.paragraphs.push(ParagraphRecord {
+            block: frame.record,
+            first: run.first.unwrap_or(container),
+            lines: lines.count,
+            y,
+            height: lines.height,
+            first_baseline: lines.first.0 + lines.first.1,
+            last_baseline: lines.last.0 + lines.last.1,
+            widths: [width; 2],
         });
     }
 
@@ -131,6 +201,7 @@ impl Sweep<'_, '_> {
             split: None,
             has_block: false,
             has_float: false,
+            obstacle: is_generated.then_some(Reason::Generated),
         };
         let mut is_found = is_generated;
         while let Some(node) = run.next {
@@ -151,7 +222,10 @@ impl Sweep<'_, '_> {
                 let role = style.map_or(Role::None, |style| self.styles.get(style).role);
                 match role {
                     Role::None => {}
-                    Role::Contents => inside = links.first_child,
+                    Role::Contents => {
+                        run.obstacle = run.obstacle.or(Some(Reason::Lines));
+                        inside = links.first_child;
+                    }
                     Role::Inline => {
                         run.has_content = true;
                         if !is_found {
@@ -159,9 +233,12 @@ impl Sweep<'_, '_> {
                         }
                         self.scan_inline(node, style, &mut run);
                     }
-                    Role::OutOfFlow if run.joins => {}
+                    Role::OutOfFlow if run.joins => {
+                        run.obstacle = run.obstacle.or(Some(Reason::Positioned));
+                    }
                     Role::OutOfFlow if run.has_content => {
                         run.split = run.split.or(Some(node));
+                        run.obstacle = run.obstacle.or(Some(Reason::Positioned));
                     }
                     Role::Float if run.joins => run.has_float = true,
                     _ => break,
@@ -177,13 +254,17 @@ impl Sweep<'_, '_> {
         }
         if run.next.is_none() {
             let after = self.styles.pseudo(container, PseudoElement::After);
-            run.has_content |= after == Some(Role::Inline);
+            if after == Some(Role::Inline) {
+                run.has_content = true;
+                run.obstacle = run.obstacle.or(Some(Reason::Generated));
+            }
         }
         run
     }
 
     /// Look for blocks and floats in an inline element.
     fn scan_inline(&mut self, root: NodeId, style: Option<u32>, run: &mut Run) {
+        run.obstacle = run.obstacle.or(self.inline_obstacle(root, style));
         if !looks_inside(self.styles, style) {
             run.joins = true;
             return;
@@ -195,14 +276,19 @@ impl Sweep<'_, '_> {
             if let Some(el) = self.doc.element(node) {
                 let style = self.styles.of(el);
                 match style.map_or(Role::None, |style| self.styles.get(style).role) {
-                    Role::Contents => goes_inside = true,
+                    Role::Contents => {
+                        goes_inside = true;
+                        run.obstacle = run.obstacle.or(Some(Reason::Lines));
+                    }
                     Role::Inline => {
                         goes_inside = looks_inside(self.styles, style);
+                        run.obstacle = run.obstacle.or(self.inline_obstacle(node, style));
                         run.joins |= !goes_inside;
                     }
                     Role::Float => run.has_float = true,
                     Role::Block | Role::Island => run.has_block = true,
-                    Role::None | Role::OutOfFlow => {}
+                    Role::OutOfFlow => run.obstacle = run.obstacle.or(Some(Reason::Positioned)),
+                    Role::None => {}
                 }
             } else if let Some(text) = self.doc.text(node).filter(|_| !run.joins) {
                 run.joins = !is_blank(text, white_space.unwrap_or_default());
@@ -210,6 +296,22 @@ impl Sweep<'_, '_> {
             let inside = goes_inside.then(|| self.first_child(node)).flatten();
             next = inside.or_else(|| self.after(root, node));
         }
+    }
+
+    /// Why the old engine has to lay out lines with this inline element. Without a reason, its
+    /// style is noted for the lines.
+    fn inline_obstacle(&mut self, node: NodeId, style: Option<u32>) -> Option<Reason> {
+        let is_text = looks_inside(self.styles, style)
+            && self.doc.element(node).is_some_and(|el| !is_special(el));
+        let Some(style) = style.filter(|_| is_text) else {
+            return Some(Reason::Atomic);
+        };
+        if self.has_pseudos(node) {
+            return Some(Reason::Generated);
+        }
+        let entry = self.styles.get(style);
+        self.finder.note_style(entry.address, &entry.style);
+        None
     }
 
     /// Leave the rest of a block to the old engine.

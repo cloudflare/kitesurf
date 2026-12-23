@@ -10,6 +10,7 @@ use style::selector_parser::PseudoElement;
 use wave_dom::element::ElementData;
 use wave_dom::{Document, NodeId};
 
+use crate::box_tree::StyleId;
 use crate::geometry::{Direction, WritingMode};
 use crate::style_extract::{
     extract_box_style, AlignValue, BoxStyle, ClearSide, DisplayMode, FloatSide, LengthPctAuto,
@@ -49,6 +50,10 @@ pub(super) struct SweepStyle {
     pub(super) role: Role,
     pub(super) flags: u8,
     pub(super) hash: u64,
+    /// Where the computed style is.
+    pub(super) address: usize,
+    /// The style of text in the block, once a paragraph asked for it.
+    pub(super) text: Option<StyleId>,
     pub(super) style: BoxStyle,
 }
 
@@ -87,6 +92,8 @@ impl<'a> Styles<'a> {
                 role: role_of(el, &style),
                 flags: flags_of(&style),
                 hash: style.hash64(),
+                address: key as usize,
+                text: None,
                 style,
             });
         } else if self.list[id as usize].tag != el.local_name {
@@ -95,6 +102,20 @@ impl<'a> Styles<'a> {
             entry.role = role_of(el, &entry.style);
         }
         Some(id)
+    }
+
+    pub(super) fn get_mut(&mut self, id: u32) -> &mut SweepStyle {
+        &mut self.list[id as usize]
+    }
+
+    /// Whether `::first-line` or `::first-letter` changes the first line in an element.
+    pub(super) fn has_first_styles(&self, node: NodeId) -> bool {
+        self.doc.element(node).is_some_and(|el| {
+            let data = el.stylo_data.borrow();
+            let pseudos = &data.styles.pseudos;
+            pseudos.get(&PseudoElement::FirstLine).is_some()
+                || pseudos.get(&PseudoElement::FirstLetter).is_some()
+        })
     }
 
     /// The style of a box that `::before` or `::after` makes, or `None` if there is no such box.
@@ -108,7 +129,7 @@ impl<'a> Styles<'a> {
 }
 
 /// Elements whose boxes do not follow from their style alone.
-fn is_special(el: &ElementData) -> bool {
+pub(super) fn is_special(el: &ElementData) -> bool {
     !el.ns.is_html()
         || el.shadow_root().is_some()
         || matches!(

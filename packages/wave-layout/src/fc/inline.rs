@@ -10,8 +10,10 @@ pub mod first_line;
 #[rustfmt::skip]
 mod inner {
 mod ellipsis;
+mod plain;
 mod prepared;
 use ellipsis::{Cut, Room, Shown, ShownGlyphs};
+pub(crate) use plain::LineFinder;
 pub(crate) use prepared::PreparedInlines;
 use prepared::{prepare, ContentKey, SizeUse};
 use super::baseline::{Alignment, BaselineShift, BoxExtents, ParentMetrics};
@@ -1492,7 +1494,8 @@ fn collect_root(ctx: &mut LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, r
             if let Some(root_node) = root_box.node_id {
                 let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
                 let block_basis = space.pct_block.or(space.fixed_block);
-                collect_direct_dom(ctx, doc, root_node, root_box.style_id, basis, block_basis, space.writing_mode, quirks, s);
+                push_dom_children_rev(doc, root_node, root_box.style_id, 0.0, 0.0, BaselineShift::default(), s);
+                collect_direct_dom(ctx, doc, basis, block_basis, space.writing_mode, quirks, s);
                 return;
             }
         }
@@ -1845,11 +1848,10 @@ fn push_collapsed_text(
     }
 }
 
+/// Collect the nodes on `dom_stack` and all that is in them.
 fn collect_direct_dom(
     ctx: &mut LayoutCtx<'_>,
     doc: &wave_dom::Document,
-    root_node: NodeId,
-    root_style: StyleId,
     basis: f32,
     block_basis: Option<f32>,
     mode: WritingMode,
@@ -1857,7 +1859,6 @@ fn collect_direct_dom(
     s: &mut InlineScratch,
 ) {
     let boxes = ctx.boxes;
-    push_dom_children_rev(doc, root_node, root_style, 0.0, 0.0, BaselineShift::default(), s);
     let (mut seen, mut prior_space) = (false, false);
     while let Some(visit) = s.dom_stack.pop() {
         let (nid, parent_style, off_x, off_y, base) = match visit {
@@ -6346,7 +6347,7 @@ mod tests {
     }
 }
 }
-pub(crate) use inner::PreparedInlines;
+pub(crate) use inner::{LineFinder, PreparedInlines};
 pub(crate) use inner::{
     computed_unicode_bidi, control_baseline, control_text_size, has_native_look, node_language, run_font_box,
     style_em_box, style_font_box, style_font_metrics, style_metrics, file_line_metrics,

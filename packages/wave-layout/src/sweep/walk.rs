@@ -13,6 +13,7 @@ use super::flow::{
     FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
 };
 use super::island::{Islands, Reason};
+use crate::fc::inline::LineFinder;
 use super::record::{
     BlockRecord, Chunks, ParagraphRecord, NO_BASELINE, NO_RECORD, RECORD_FLOATED, RECORD_THROUGH,
 };
@@ -58,8 +59,11 @@ pub(super) struct Top {
 pub(super) struct Sweep<'a, 'r> {
     pub(super) doc: &'a Document,
     pub(super) styles: &'r mut Styles<'a>,
+    pub(super) finder: &'r mut LineFinder<'a>,
     pub(super) islands: &'r mut Islands<'a>,
     pub(super) records: &'r mut Records,
+    /// The nodes of the lines at hand.
+    pub(super) nodes: Vec<NodeId>,
     pub(super) state: &'r mut State,
 }
 
@@ -67,6 +71,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
     pub(super) fn new(
         doc: &'a Document,
         styles: &'r mut Styles<'a>,
+        finder: &'r mut LineFinder<'a>,
         islands: &'r mut Islands<'a>,
         records: &'r mut Records,
         state: &'r mut State,
@@ -80,8 +85,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
         Self {
             doc,
             styles,
+            finder,
             islands,
             records,
+            nodes: Vec::new(),
             state,
         }
     }
@@ -180,7 +187,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         }
     }
 
-    fn has_pseudos(&self, node: NodeId) -> bool {
+    pub(super) fn has_pseudos(&self, node: NodeId) -> bool {
         self.styles.pseudo(node, PseudoElement::Before).is_some()
             || self.styles.pseudo(node, PseudoElement::After).is_some()
     }
