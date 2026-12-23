@@ -132,6 +132,156 @@ pub struct PromiseIntrinsics {
     pub function_index: u32,
 }
 
+impl IteratorIds {
+    fn visit_roots(&self, visit: &mut impl FnMut(ObjectId)) {
+        let IteratorIds { proto, next } = *self;
+        for id in [proto, next].into_iter().flatten() {
+            visit(id);
+        }
+    }
+}
+
+impl PromiseIntrinsics {
+    fn visit_roots(&self, visit: &mut impl FnMut(ObjectId)) {
+        let PromiseIntrinsics {
+            ctor,
+            proto,
+            then,
+            resolve,
+            species,
+            aggregate_error_proto,
+            function_shape: _,
+            function_index: _,
+        } = *self;
+        for id in [ctor, proto, then, resolve, species, aggregate_error_proto]
+            .into_iter()
+            .flatten()
+        {
+            visit(id);
+        }
+    }
+}
+
+impl Intrinsics {
+    /// Visits every intrinsic object id so that the collector keeps all of them alive.
+    pub fn visit_roots(&self, visit: &mut impl FnMut(ObjectId)) {
+        let Intrinsics {
+            object_proto,
+            function_proto,
+            function_call,
+            function_apply,
+            bound_template,
+            array_proto,
+            array_ctor,
+            array_species_getter,
+            string_proto,
+            number_proto,
+            boolean_proto,
+            error_proto,
+            type_error_proto,
+            range_error_proto,
+            reference_error_proto,
+            syntax_error_proto,
+            eval_error_proto,
+            uri_error_proto,
+            regexp_proto,
+            regexp_ctor,
+            bigint_proto,
+            symbol_proto,
+            array_buffer_proto,
+            shared_array_buffer_proto,
+            array_buffer_ctor,
+            shared_array_buffer_ctor,
+            typed_array_proto,
+            typed_array_protos,
+            typed_array_ctors,
+            uint8_array_proto,
+            uint32_array_proto,
+            int32_array_proto,
+            float64_array_proto,
+            data_view_proto,
+            array_values,
+            array_iterator,
+            array_iterator_shape: _,
+            map_proto,
+            map_entries,
+            map_iterator,
+            set_iterator,
+            generator,
+            iterator_self,
+            iter_result_shape: _,
+            error_ctor,
+            error_stack_getter,
+            error_stack_setter,
+            throw_type_error,
+            host_classes,
+            promise,
+        } = *self;
+        for id in [
+            object_proto,
+            function_proto,
+            function_call,
+            function_apply,
+            bound_template,
+            array_proto,
+            array_ctor,
+            array_species_getter,
+            string_proto,
+            number_proto,
+            boolean_proto,
+            error_proto,
+            type_error_proto,
+            range_error_proto,
+            reference_error_proto,
+            syntax_error_proto,
+            eval_error_proto,
+            uri_error_proto,
+            regexp_proto,
+            regexp_ctor,
+            bigint_proto,
+            symbol_proto,
+            array_buffer_proto,
+            shared_array_buffer_proto,
+            array_buffer_ctor,
+            shared_array_buffer_ctor,
+            typed_array_proto,
+            uint8_array_proto,
+            uint32_array_proto,
+            int32_array_proto,
+            float64_array_proto,
+            data_view_proto,
+            array_values,
+            map_proto,
+            map_entries,
+            iterator_self,
+            error_ctor,
+            error_stack_getter,
+            error_stack_setter,
+            throw_type_error,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            visit(id);
+        }
+        for id in typed_array_protos
+            .into_iter()
+            .chain(typed_array_ctors)
+            .flatten()
+        {
+            visit(id);
+        }
+        for id in host_classes.into_iter().flatten().flatten() {
+            visit(id);
+        }
+        array_iterator.visit_roots(visit);
+        map_iterator.visit_roots(visit);
+        set_iterator.visit_roots(visit);
+        generator.visit_roots(visit);
+        promise.visit_roots(visit);
+    }
+}
+
 struct BootstrapHost;
 
 impl HostHooks<Vm> for BootstrapHost {}

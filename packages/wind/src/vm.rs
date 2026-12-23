@@ -660,44 +660,8 @@ impl Vm {
                 visit(value);
             }
         }
-        for id in [
-            self.intrinsics.object_proto,
-            self.intrinsics.function_proto,
-            self.intrinsics.array_proto,
-            self.intrinsics.array_ctor,
-            self.intrinsics.map_proto,
-            self.intrinsics.string_proto,
-            self.intrinsics.number_proto,
-            self.intrinsics.boolean_proto,
-            self.intrinsics.error_proto,
-            self.intrinsics.type_error_proto,
-            self.intrinsics.range_error_proto,
-            self.intrinsics.reference_error_proto,
-            self.intrinsics.syntax_error_proto,
-            self.intrinsics.eval_error_proto,
-            self.intrinsics.uri_error_proto,
-            self.intrinsics.regexp_proto,
-            self.intrinsics.bigint_proto,
-            self.intrinsics.symbol_proto,
-            self.intrinsics.array_buffer_proto,
-            self.intrinsics.shared_array_buffer_proto,
-            self.intrinsics.array_buffer_ctor,
-            self.intrinsics.shared_array_buffer_ctor,
-            self.intrinsics.typed_array_proto,
-            self.intrinsics.uint8_array_proto,
-            self.intrinsics.uint32_array_proto,
-            self.intrinsics.int32_array_proto,
-            self.intrinsics.float64_array_proto,
-            self.intrinsics.data_view_proto,
-        ]
-        .into_iter()
-        .chain(self.intrinsics.typed_array_protos)
-        .chain(self.intrinsics.typed_array_ctors)
-        .chain(self.intrinsics.host_classes.into_iter().flatten())
-        .flatten()
-        {
-            visit(Value::from_object(id));
-        }
+        self.intrinsics
+            .visit_roots(&mut |id| visit(Value::from_object(id)));
     }
 
     /// Collects all VM roots for an explicit GC pass.
