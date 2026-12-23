@@ -24,8 +24,7 @@ const LOCATION_MEMBERS = [
   "reload",
 ];
 
-test.fails("window and document.location are own non-configurable accessors", async ({ page }) => {
-  // Gap: the engine does not define these as [LegacyUnforgeable] accessors.
+test("window and document.location are own non-configurable accessors", async ({ page }) => {
   await setContent(page, PAGE);
   const desc = await page.evaluate(() => {
     const inspect = (obj: object, name: string): Record<string, boolean | undefined> => {
@@ -99,10 +98,9 @@ test.fails("window and document.location resist redefinition", async ({ page }) 
   expect(forgery.docLoc, 'defineProperty(document, "location") throws').toBe(true);
 });
 
-test.fails("location.toString and location.valueOf are own non-configurable properties", async ({
+test("location.toString and location.valueOf are own non-configurable properties", async ({
   page,
 }) => {
-  // Gap: the engine does not define these two as own, non-configurable properties of location.
   await setContent(page, PAGE);
   const shape = await page.evaluate(() => {
     const ts = Object.getOwnPropertyDescriptor(location, "toString");
@@ -192,10 +190,9 @@ test.fails("window.constructor is Window", async ({ page }) => {
   expect(ctor.prototypeConstructor, "Window.prototype.constructor === Window").toBe(true);
 });
 
-test.fails("every location member is own, non-configurable, and resists redefinition", async ({
+test("every location member is own, non-configurable, and resists redefinition", async ({
   page,
 }) => {
-  // Gap: the engine's Location members are configurable and redefinable.
   await setContent(page, PAGE);
   const members = await page.evaluate((names: string[]) => {
     const out: Record<string, boolean> = {};
@@ -226,10 +223,9 @@ test.fails("location.valueOf is Object.prototype.valueOf", async ({ page }) => {
   expect(sameAsObjectProto, "location.valueOf === Object.prototype.valueOf").toBe(true);
 });
 
-test.fails("location[Symbol.toPrimitive] is non-enumerable, non-writable, and non-configurable", async ({
+test("location[Symbol.toPrimitive] is non-enumerable, non-writable, and non-configurable", async ({
   page,
 }) => {
-  // Gap: the engine's own Symbol.toPrimitive on location is writable or configurable.
   await setContent(page, PAGE);
   const descriptor = await page.evaluate(() => {
     const d = Object.getOwnPropertyDescriptor(location, Symbol.toPrimitive);

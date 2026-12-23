@@ -3715,6 +3715,9 @@ fn trap_get_prototype_of(
     if let Some(p) = boa_intrinsic_prototype_for(&proto, ctx) {
         return Ok(p.into());
     }
+    if proto.is_function() {
+        return Ok(v8_function_to_boa(&proto, None, ctx));
+    }
     // Not v8_to_boa: its Promise probe costs a crossing, and a prototype is not a promise to
     // bridge.
     Ok(v8_node_to_boa(proto, ctx))
@@ -4451,6 +4454,51 @@ fn mirrored_descriptor(
     Ok(None)
 }
 
+fn is_internal_bridge_key(key: &PropertyKey) -> bool {
+    match key {
+        PropertyKey::String(s) => {
+            let mut buf = [0u8; 24];
+            matches!(short_ascii_key(s, &mut buf), Some("__ks_h" | "__ks_rel"))
+        }
+        _ => false,
+    }
+}
+
+fn mirror_nonconfigurable_on_target(
+    target: &JsObject,
+    key: Option<&BoaValue>,
+    desc: PropertyDescriptor,
+    ctx: &mut Context,
+) -> bool {
+    let Ok(pk) = trap_define_key(key, ctx) else {
+        return false;
+    };
+    if is_internal_bridge_key(&pk) {
+        return false;
+    }
+    target.define_property_or_throw(pk, desc, ctx).is_ok()
+}
+
+fn gopd_data_value(
+    desc: &JsValue,
+    key: Option<&BoaValue>,
+    handle: u64,
+    target: &JsObject,
+    bind_fn: bool,
+    ctx: &mut Context,
+) -> BoaValue {
+    let Ok(value) = Reflect::get(desc, &JsValue::from_str("value")) else {
+        return BoaValue::undefined();
+    };
+    if bind_fn && value.is_function() {
+        let mut ascii_buf = [0u8; 24];
+        let key_str = key.and_then(|k| k.as_string());
+        let ascii = key_str.as_ref().and_then(|s| short_ascii_key(s, &mut ascii_buf));
+        return v8_property_to_boa(value, ascii, (handle, target), ctx);
+    }
+    v8_to_boa(value, ctx)
+}
+
 fn trap_gopd(_this: &BoaValue, args: &[BoaValue], ctx: &mut Context) -> JsResult<BoaValue> {
     let Some(target) = args.first().and_then(|v| v.as_object()) else {
         return Ok(BoaValue::undefined());
@@ -4476,9 +4524,14 @@ fn trap_gopd(_this: &BoaValue, args: &[BoaValue], ctx: &mut Context) -> JsResult
         .ok()
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let v8_configurable = Reflect::get(&desc, &JsValue::from_str("configurable"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     let out = JsObject::with_object_proto(ctx.intrinsics());
     let has_get = Reflect::has(&desc, &JsValue::from_str("get")).unwrap_or(false);
     let has_set = Reflect::has(&desc, &JsValue::from_str("set")).unwrap_or(false);
+    let mut configurable = true;
     if has_get || has_set {
         let get = Reflect::get(&desc, &JsValue::from_str("get"))
             .map(|value| v8_to_boa(value, ctx))
@@ -4486,17 +4539,42 @@ fn trap_gopd(_this: &BoaValue, args: &[BoaValue], ctx: &mut Context) -> JsResult
         let set = Reflect::get(&desc, &JsValue::from_str("set"))
             .map(|value| v8_to_boa(value, ctx))
             .unwrap_or(BoaValue::undefined());
+        if !v8_configurable {
+            let mirror = PropertyDescriptor::builder()
+                .get(get.clone())
+                .set(set.clone())
+                .enumerable(enumerable)
+                .configurable(false)
+                .build();
+            if mirror_nonconfigurable_on_target(&target, args.get(1), mirror, ctx) {
+                configurable = false;
+            }
+        }
         let _ = out.set(js_string!("get"), get, false, ctx);
         let _ = out.set(js_string!("set"), set, false, ctx);
     } else {
-        let val = Reflect::get(&desc, &JsValue::from_str("value"))
-            .map(|value| v8_to_boa(value, ctx))
-            .unwrap_or(BoaValue::undefined());
+        let writable = Reflect::get(&desc, &JsValue::from_str("writable"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let bind_fn = !v8_configurable && !writable;
+        let val = gopd_data_value(&desc, args.get(1), handle, &target, bind_fn, ctx);
+        if bind_fn {
+            let mirror = PropertyDescriptor::builder()
+                .value(val.clone())
+                .writable(false)
+                .enumerable(enumerable)
+                .configurable(false)
+                .build();
+            if mirror_nonconfigurable_on_target(&target, args.get(1), mirror, ctx) {
+                configurable = false;
+            }
+        }
         let _ = out.set(js_string!("value"), val, false, ctx);
-        let _ = out.set(js_string!("writable"), true, false, ctx);
+        let _ = out.set(js_string!("writable"), writable, false, ctx);
     }
     let _ = out.set(js_string!("enumerable"), enumerable, false, ctx);
-    let _ = out.set(js_string!("configurable"), true, false, ctx);
+    let _ = out.set(js_string!("configurable"), configurable, false, ctx);
     Ok(out.into())
 }
 
@@ -4532,6 +4610,10 @@ fn make_v8_callable_target(
             .constructor(true)
             .build(),
     );
+    // Remove the dummy NativeFunction's own configurable `name`/`length` so `trap_gopd`
+    // queries V8 instead of returning "" / 0 via `mirrored_descriptor`.
+    let _ = t.delete_property_or_throw(PropertyKey::String(js_string!("name")), ctx);
+    let _ = t.delete_property_or_throw(PropertyKey::String(js_string!("length")), ctx);
     let sentinel = release_sentinel(ctx.root_shape().shape().clone(), value_handle, this);
     KS_REL_KEY.with(|k| hide_on_target(&t, k, sentinel.into()));
     t
