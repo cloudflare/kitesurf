@@ -43,7 +43,7 @@ use wave_dom::{Damage, Document, NodeId};
 use wave_text::fonts::FontRegistry;
 use wave_text::TextContext;
 
-use crate::box_builder::{build_box_tree_with_fonts, form_control_metadata_changed, sync_dirty_styles};
+use crate::box_builder::{build_box_tree_with_skips, form_control_metadata_changed, sync_dirty_styles};
 use crate::box_tree::kept_boxes::KeptBoxes;
 use crate::box_tree::{BoxKind, BoxTree, PseudoSource};
 use crate::context::{ConstraintSpace, ExclusionSpace};
@@ -136,6 +136,14 @@ pub struct LayoutEngine {
     /// them visits every box of the page.
     first_line_sources: FxHashMap<BoxId, FirstLineSource>,
     scroll_by_node: HashMap<NodeId, (BoxId, PhysicalPoint)>,
+    /// Elements with `content-visibility: auto` whose contents the next layout skips.
+    auto_skipped: FxHashSet<NodeId>,
+    /// The `auto` elements whose contents the current boxes skip.
+    auto_skipped_applied: FxHashSet<NodeId>,
+    /// Last rendered content size of the `auto` elements that were rendered.
+    auto_sizes: FxHashMap<NodeId, (f32, f32)>,
+    /// `auto` elements kept laid out because they hold the focused element.
+    auto_forced: FxHashSet<NodeId>,
     laid_out_with: Option<restyle::LayoutInputs>,
     text_left: usize,
     /// Where no text near the screen lacked its lines when a frame last looked for some. All that
@@ -265,6 +273,173 @@ impl LayoutEngine {
         text: &mut TextContext,
         incremental: bool,
     ) -> &FragmentTree {
+        const MAX_AUTO_PASSES: usize = 4;
+        let mut converged = false;
+        for _ in 0..MAX_AUTO_PASSES {
+            self.layout_pass_once(doc, text, incremental);
+            let next = self.compute_auto_skipped();
+            if next == self.auto_skipped {
+                converged = true;
+                break;
+            }
+            self.auto_skipped = next;
+        }
+        if converged {
+            self.record_auto_sizes();
+        }
+        &self.fragments
+    }
+
+    /// The `content-visibility: auto` elements whose border boxes lie outside the band around
+    /// the scroll position: 1.5 viewport heights above it and 2.5 below it.
+    fn compute_auto_skipped(&self) -> FxHashSet<NodeId> {
+        let mut skipped = FxHashSet::default();
+        if self.boxes.auto_nodes().is_empty() || self.inline_eviction_disabled {
+            return skipped;
+        }
+        let height = self.fragments.viewport().height.max(1.0);
+        let band = (-1.5 * height, 2.5 * height);
+        let keep = self.inline_keep_extent;
+        for &node in self.boxes.auto_nodes() {
+            if self.auto_forced.contains(&node) {
+                continue;
+            }
+            let mut relevant = false;
+            for &frag in self.fragments.fragments_for_node(node) {
+                if let Some(rect) =
+                    crate::query::absolute_border_rect(&self.fragments, frag, &self.scroll)
+                {
+                    if intersects_range(rect.y, rect.height, band) {
+                        relevant = true;
+                        break;
+                    }
+                }
+                if let Some(rect) = crate::query::absolute_layout_rect(&self.fragments, frag) {
+                    if keep.is_some_and(|rows| intersects_range(rect.y, rect.height, rows)) {
+                        relevant = true;
+                        break;
+                    }
+                }
+            }
+            if !relevant {
+                skipped.insert(node);
+            }
+        }
+        skipped
+    }
+
+    /// Recompute which `auto` elements skip their contents and return whether the current
+    /// boxes still need to change.
+    pub fn recheck_auto_visibility(&mut self) -> bool {
+        self.auto_skipped = self.compute_auto_skipped();
+        self.auto_skipped != self.auto_skipped_applied
+    }
+
+    /// Whether the current boxes skip a different set than the last layout asked for.
+    pub fn auto_visibility_changed(&self) -> bool {
+        self.auto_skipped != self.auto_skipped_applied
+    }
+
+    /// Whether the `auto` element of `node` currently skips its contents.
+    pub fn is_auto_skipped(&self, node: NodeId) -> bool {
+        self.auto_skipped.contains(&node)
+    }
+
+    /// Keep the `auto` elements around the focused `node` laid out while it holds focus.
+    pub fn set_auto_focus(&mut self, node: Option<NodeId>) -> bool {
+        let mut forced = FxHashSet::default();
+        if let Some(node) = node {
+            let mut stack: Vec<BoxId> = self
+                .fragments
+                .fragments_for_node(node)
+                .iter()
+                .filter_map(|&frag| self.fragments.get(frag).map(|fragment| fragment.box_id))
+                .collect();
+            let mut steps = 0usize;
+            while let Some(id) = stack.pop() {
+                steps += 1;
+                if steps > 512 {
+                    break;
+                }
+                let Some(box_node) = self.boxes.get(id) else {
+                    continue;
+                };
+                if let Some(node_id) = box_node.node_id {
+                    if self.boxes.auto_nodes().contains(&node_id) {
+                        forced.insert(node_id);
+                    }
+                }
+                if let Some(parent) = box_node.parent {
+                    stack.push(parent);
+                }
+            }
+        }
+        if forced == self.auto_forced {
+            return false;
+        }
+        self.auto_forced = forced;
+        self.recheck_auto_visibility()
+    }
+
+    /// Remember the content size of every `auto` element that the last layout rendered.
+    fn record_auto_sizes(&mut self) {
+        if self.boxes.auto_nodes().is_empty() {
+            return;
+        }
+        let mut updates: Vec<(NodeId, (f32, f32))> = Vec::new();
+        for &node in self.boxes.auto_nodes() {
+            if self.auto_skipped.contains(&node) {
+                continue;
+            }
+            let Some(&frag) = self.fragments.fragments_for_node(node).first() else {
+                continue;
+            };
+            let mut skipped_ancestor = false;
+            let mut current = Some(frag);
+            let mut steps = 0usize;
+            while let Some(id) = current {
+                steps += 1;
+                if steps > 512 {
+                    break;
+                }
+                let Some(fragment) = self.fragments.get(id) else {
+                    break;
+                };
+                if fragment.skips_contents() {
+                    skipped_ancestor = true;
+                    break;
+                }
+                current = fragment.parent;
+            }
+            if skipped_ancestor {
+                continue;
+            }
+            let Some(fragment) = self.fragments.get(frag) else {
+                continue;
+            };
+            let rect = fragment.content_rect(&self.fragments);
+            let size = (rect.width.max(0.0), rect.height.max(0.0));
+            let is_changed = self
+                .boxes
+                .auto_size(node)
+                .map_or(true, |old| (old.0 - size.0).abs() > 0.001 || (old.1 - size.1).abs() > 0.001);
+            if is_changed {
+                updates.push((node, size));
+            }
+        }
+        for (node, size) in updates {
+            self.auto_sizes.insert(node, size);
+            self.boxes.set_auto_size(node, size);
+        }
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn layout_pass_once(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        incremental: bool,
+    ) -> &FragmentTree {
         self.shaped_view = None;
         self.places.take();
         let inputs = self.inputs(doc, text);
@@ -285,9 +460,11 @@ impl LayoutEngine {
         let font_generation = text.fonts.generation();
         let font_generation_changed =
             self.has_laid_out && font_generation != self.last_font_generation;
+        let auto_changed = self.auto_skipped != self.auto_skipped_applied;
         let mut needs_boxes = needs_other_boxes
             || viewport_changed
             || style_epoch_changed
+            || auto_changed
             || self.boxes.root().is_none();
         // New children ask for new boxes too, but it is known where those go. All other damage of
         // that kind can be anywhere.
@@ -333,7 +510,13 @@ impl LayoutEngine {
             }
             #[cfg(test)]
             KEPT_FOR_BUILD.set(self.boxes.len() + prev_fragments.len());
-            let new_boxes = build_box_tree_with_fonts(doc, Some(&text.fonts));
+            let new_boxes = build_box_tree_with_skips(
+                doc,
+                Some(&text.fonts),
+                &self.auto_skipped,
+                &self.auto_sizes,
+            );
+            self.auto_skipped_applied = self.auto_skipped.clone();
             if reuse_allowed {
                 self.keep_layouts(&new_boxes, &mut prev_fragments);
             } else {
@@ -577,8 +760,9 @@ impl LayoutEngine {
     }
 
     /// Keep inline roots overlapping the document rows `top..bottom` shaped.
-    pub fn set_inline_keep_extent(&mut self, extent: Option<(f32, f32)>) {
+    pub fn set_inline_keep_extent(&mut self, extent: Option<(f32, f32)>) -> bool {
         self.inline_keep_extent = extent;
+        self.recheck_auto_visibility()
     }
 
     /// Document rows whose inline roots layout must keep shaped.
@@ -587,15 +771,17 @@ impl LayoutEngine {
     }
 
     /// Enable or disable offscreen inline text eviction during layout.
-    pub fn set_inline_eviction_enabled(&mut self, enabled: bool) {
+    pub fn set_inline_eviction_enabled(&mut self, enabled: bool) -> bool {
         self.inline_eviction_disabled = !enabled;
+        self.recheck_auto_visibility()
     }
 
     /// Set the root scroll offset used by geometry and hit-test queries.
-    pub fn set_page_scroll(&mut self, x: f32, y: f32) {
+    pub fn set_page_scroll(&mut self, x: f32, y: f32) -> bool {
         if let Some(root) = self.fragments.root() {
             self.scroll.set(root, PhysicalPoint { x, y });
         }
+        self.recheck_auto_visibility()
     }
 
     /// Re-shape evicted inline blocks that intersect the current visible band. Finding them visits
@@ -3823,5 +4009,40 @@ mod tests {
         };
         let hit = engine.hit_test(point).and_then(|hit| hit.node_id);
         assert_eq!(hit, Some(link));
+    }
+
+    #[test]
+    fn many_auto_sections_settle_in_two_passes_and_keep_their_boxes() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>",
+        );
+        for _ in 0..5000 {
+            html.push_str(
+                "<section style='content-visibility:auto'><div style='height:100px'></div></section>",
+            );
+        }
+        html.push_str("</body></html>");
+        let mut doc = Document::from_html(&html);
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut engine = LayoutEngine::new();
+        crate::box_builder::TREE_BUILDS.with(|count| count.set(0));
+        engine.layout_document_incremental(&mut doc, &mut text);
+        let settled = crate::box_builder::TREE_BUILDS.with(|count| count.get());
+        assert!(
+            settled <= 2,
+            "5000 auto sections built boxes {settled} times"
+        );
+        assert!(
+            engine.boxes().auto_skipped().len() > 4000,
+            "most far sections skip their contents"
+        );
+        assert!(!engine.recheck_auto_visibility());
+        assert!(!engine.set_page_scroll(0.0, 10.0));
+        assert_eq!(
+            crate::box_builder::TREE_BUILDS.with(|count| count.get()),
+            settled,
+            "no state change rebuilds the boxes"
+        );
     }
 }

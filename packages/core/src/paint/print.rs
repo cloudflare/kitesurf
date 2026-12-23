@@ -7,6 +7,7 @@
 use std::panic;
 
 use wasm_bindgen::prelude::*;
+use wave_dom::Damage;
 
 use crate::paint::pdf::{
     compute_page_bands, evict_recorded_page_layouts, max_printed_height, record_doc_pdf_page,
@@ -291,8 +292,15 @@ impl DomHandle {
 
     fn release_inline_keep_extent(&self) {
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
-            doc.layout.set_inline_keep_extent(None);
-            doc.layout.set_inline_eviction_enabled(true);
+            let mut auto_changed = doc.layout.set_inline_keep_extent(None);
+            auto_changed |= doc.layout.set_inline_eviction_enabled(true);
+            if auto_changed {
+                doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+            }
+            drop(doc);
+            if auto_changed {
+                self.layout_dirty.set(true);
+            }
         }
     }
 

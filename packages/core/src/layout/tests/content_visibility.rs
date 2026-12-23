@@ -153,6 +153,234 @@ fn content_visibility_auto_stays_visible() {
 }
 
 #[test]
+fn content_visibility_auto_skips_contents_far_off_screen() {
+    let dom = laid_out(
+        "<!DOCTYPE html><style>body{margin:0}</style>\
+         <div style=\"height:10000px\"></div>\
+         <div id=auto style=\"width:100px;content-visibility:auto\">\
+           <div id=child style=\"height:50px\"></div></div>",
+    );
+    assert_rect(&dom, "#auto", [0.0, 10000.0, 100.0, 0.0]);
+    assert_rect(&dom, "#child", [0.0, 10000.0, 100.0, 50.0]);
+}
+
+#[test]
+fn auto_visibility_follows_page_scroll_and_skips_unchanged_layouts() {
+    let dom = laid_out(
+        "<!DOCTYPE html><style>body{margin:0}</style>\
+         <div style=\"height:10000px\"></div>\
+         <div id=auto style=\"width:100px;content-visibility:auto\">\
+           <div id=child style=\"height:50px\"></div></div>",
+    );
+    let passes = crate::wave_doc::LAYOUT_PASSES.get();
+    dom.set_page_scroll(0.0, 100.0);
+    dom.resolve_layout();
+    assert_eq!(
+        crate::wave_doc::LAYOUT_PASSES.get(),
+        passes,
+        "a scroll that keeps the set skipped lays out again"
+    );
+    assert_rect(&dom, "#auto", [0.0, 10000.0, 100.0, 0.0]);
+    dom.set_page_scroll(0.0, 9500.0);
+    assert_rect(&dom, "#auto", [0.0, 10000.0, 100.0, 50.0]);
+    dom.set_page_scroll(0.0, 0.0);
+    assert_rect(&dom, "#auto", [0.0, 10000.0, 100.0, 0.0]);
+}
+
+#[test]
+fn auto_visibility_follows_a_scroll_container() {
+    let dom = laid_out(
+        "<!DOCTYPE html><style>body{margin:0}\n         #sc{height:200px;overflow:auto}</style>\
+         <div id=sc><div style=\"height:5000px\"></div>\
+         <div id=auto style=\"width:100px;content-visibility:auto\">\
+           <div style=\"height:50px\"></div></div></div>",
+    );
+    assert_eq!(
+        rect(&dom, "#auto")[3],
+        0.0,
+        "off screen inside the scroller"
+    );
+    let sc = query_selector_id(&dom, "#sc");
+    assert!(dom.write_scroll_offset(sc, 0.0, 4800.0).is_some());
+    assert_eq!(rect(&dom, "#auto")[3], 50.0, "scrolled into view");
+}
+
+#[test]
+fn measuring_inside_a_skipped_box_matches_the_browser() {
+    let dom = laid_out(
+        "<!DOCTYPE html><style>body{margin:0}</style>\
+         <div style=\"height:10000px\"></div>\
+         <div id=auto style=\"width:100px;content-visibility:auto\">\
+           <div id=child style=\"height:50px\">hello</div></div>",
+    );
+    assert_rect(&dom, "#auto", [0.0, 10000.0, 100.0, 0.0]);
+    assert_rect(&dom, "#child", [0.0, 10000.0, 100.0, 50.0]);
+    let auto = query_selector_id(&dom, "#auto");
+    let child = query_selector_id(&dom, "#child");
+    assert_eq!(
+        dom.offset_metrics_for(auto).map(|m| m.top),
+        Some(10000.0),
+        "offsetTop of the skipped box"
+    );
+    assert_eq!(
+        dom.offset_metrics_for(child).map(|m| m.top),
+        Some(0.0),
+        "offsetTop of its child"
+    );
+    let node = dom.resolve_node_id(child).expect("live child");
+    let doc = dom.doc_for_test().borrow();
+    assert_eq!(
+        crate::dom::inner_text::inner_text(&doc.dom, node, Some(&doc.layout)).as_deref(),
+        Some("")
+    );
+}
+
+#[test]
+fn focusing_inside_a_skipped_box_lays_it_out() {
+    let dom = laid_out(
+        "<!DOCTYPE html><style>body{margin:0}</style>\
+         <div style=\"height:10000px\"></div>\
+         <div id=auto style=\"width:100px;content-visibility:auto\">\
+           <input id=inp style=\"height:30px\"></div>",
+    );
+    assert_eq!(rect(&dom, "#auto")[3], 0.0);
+    let input = query_selector_id(&dom, "#inp");
+    assert!(dom.set_focus(input));
+    dom.resolve_layout();
+    assert_eq!(
+        rect(&dom, "#auto")[3],
+        36.0,
+        "the focused auto box lays out"
+    );
+    dom.clear_focus();
+    dom.resolve_layout();
+    assert_eq!(rect(&dom, "#auto")[3], 0.0, "leaving focus skips it again");
+}
+
+#[test]
+fn auto_remembered_size_keeps_the_last_rendered_size() {
+    let dom = laid_out(
+        "<!DOCTYPE html><style>body{margin:0}</style>\
+         <div id=a style=\"content-visibility:auto;contain-intrinsic-size:auto 20px;padding:5px;border:3px solid\">\
+           <div style=\"height:50px\"></div></div>\
+         <div style=\"height:10000px\"></div>\
+         <div id=b style=\"content-visibility:auto;contain-intrinsic-size:auto 20px;padding:5px;border:3px solid\">\
+           <div style=\"height:60px\"></div></div>",
+    );
+    assert_eq!(
+        rect(&dom, "#a")[3],
+        66.0,
+        "rendered box is its content size"
+    );
+    assert_eq!(
+        rect(&dom, "#b")[3],
+        36.0,
+        "never rendered uses the intrinsic size"
+    );
+    dom.set_page_scroll(0.0, 5000.0);
+    assert_eq!(rect(&dom, "#a")[3], 66.0, "keeps its last rendered size");
+    assert_eq!(rect(&dom, "#b")[3], 36.0);
+}
+
+#[test]
+fn shown_auto_boxes_keep_layout_and_paint_containment() {
+    let dom = laid_out(
+        "<!DOCTYPE html><style>body{margin:0}</style>\
+         <div id=auto style=\"content-visibility:auto;margin-left:50px;width:100px;height:50px\">\
+           <div id=abs style=\"position:absolute;left:10px;top:20px;width:10px;height:10px\"></div>\
+           <div id=wide style=\"width:200px;height:100px;background:red\"></div></div>",
+    );
+    assert_rect(&dom, "#abs", [60.0, 20.0, 10.0, 10.0]);
+    let wide = query_selector_id(&dom, "#wide") as i32;
+    let body = query_selector_id(&dom, "body") as i32;
+    assert_eq!(
+        dom.element_from_point(50.0, 25.0),
+        wide,
+        "inside the box hits the child"
+    );
+    assert_eq!(
+        dom.element_from_point(180.0, 25.0),
+        body,
+        "paint containment clips the overflow"
+    );
+}
+
+#[test]
+fn nested_and_column_auto_boxes_keep_their_positions() {
+    let nested = laid_out(
+        "<!DOCTYPE html><style>body{margin:0}</style>\
+         <div style=\"height:10000px\"></div>\
+         <div id=outer style=\"content-visibility:auto\">\
+           <div id=inner style=\"content-visibility:auto\"><div id=ic style=\"height:40px\"></div></div>\
+           <div id=oc style=\"height:30px\"></div></div>",
+    );
+    assert_rect(&nested, "#outer", [0.0, 10000.0, 800.0, 0.0]);
+    assert_rect(&nested, "#inner", [0.0, 10000.0, 800.0, 0.0]);
+    assert_rect(&nested, "#ic", [0.0, 10000.0, 800.0, 40.0]);
+    assert_rect(&nested, "#oc", [0.0, 10000.0, 800.0, 30.0]);
+
+    let columns = laid_out(
+        "<!DOCTYPE html><style>body{margin:0}\n         .sp{height:10000px}.cols{columns:2;column-fill:auto;column-gap:0;width:200px;height:100px}</style>\
+         <div class=sp></div><div class=cols>\
+         <div id=a style=\"content-visibility:auto\"><div id=ac style=\"height:50px\"></div></div>\
+         <div id=b style=\"height:40px\"></div></div>\
+         <div id=tail style=\"height:20px\"></div>",
+    );
+    assert_rect(&columns, "#a", [0.0, 10000.0, 100.0, 0.0]);
+    assert_rect(&columns, "#ac", [0.0, 10000.0, 100.0, 50.0]);
+    assert_rect(&columns, "#b", [0.0, 10000.0, 100.0, 40.0]);
+    assert_rect(&columns, "#tail", [0.0, 10100.0, 800.0, 20.0]);
+}
+
+#[test]
+fn captures_show_auto_contents_beyond_the_viewport() {
+    let page = |style: &str| {
+        format!(
+            "<!DOCTYPE html><style>body{{margin:0}}</style>\
+             <div style=\"height:10000px\"></div>\
+             <div id=auto style=\"{style}\">\
+               <div style=\"width:100px;height:50px;background:rgb(255,0,0)\"></div></div>"
+        )
+    };
+    let auto = laid_out(&page("content-visibility:auto"));
+    let shown = laid_out(&page("content-visibility:visible;contain:layout paint"));
+    assert_eq!(
+        auto.render_scene_clip(0, 10000, 200, 100, true, true, true),
+        shown.render_scene_clip(0, 10000, 200, 100, true, true, true),
+        "a clip beyond the viewport shows the contents"
+    );
+    assert_eq!(
+        auto.render_scene(0, 10000, 0, 0, true, true),
+        shown.render_scene(0, 10000, 0, 0, true, true),
+        "a frame beyond the viewport shows the contents"
+    );
+    assert_eq!(
+        auto.record_pdf_scenes(800, 600, 0, 0, 0, 0),
+        shown.record_pdf_scenes(800, 600, 0, 0, 0, 0),
+        "printing shows the contents"
+    );
+}
+
+#[test]
+fn many_auto_sections_do_not_lay_out_again_without_changes() {
+    let mut html = String::from("<!DOCTYPE html><style>body{margin:0}</style>");
+    for _ in 0..5000 {
+        html.push_str(
+            "<section style=\"content-visibility:auto\"><div style=\"height:100px\"></div></section>",
+        );
+    }
+    let dom = laid_out(&html);
+    let passes = crate::wave_doc::LAYOUT_PASSES.get();
+    dom.resolve_layout();
+    dom.resolve_layout();
+    assert_eq!(
+        crate::wave_doc::LAYOUT_PASSES.get(),
+        passes,
+        "no state change lays the page out again"
+    );
+}
+
+#[test]
 fn hidden_contents_are_not_painted_or_hit() {
     let hidden_page = |inner: &str| {
         format!(

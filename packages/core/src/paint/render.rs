@@ -664,6 +664,9 @@ fn scroll_to_rows(doc: &mut WaveDoc, x: f32, rows: (f32, f32)) {
     let keep = layout.inline_keep_extent();
     let extent = keep.map_or(rows, |keep| (keep.0.min(rows.0), keep.1.max(rows.1)));
     layout.set_inline_keep_extent(Some(extent));
+    if layout.auto_visibility_changed() {
+        layout.layout_document_incremental(dom, text);
+    }
     layout.ensure_visible_inline_shaped(dom, text);
     layout.set_inline_keep_extent(keep);
 }
@@ -1018,7 +1021,11 @@ impl DomHandle {
             }
             scene.finish_framed()
         }));
-        doc.layout.set_page_scroll(entry_scroll.x, entry_scroll.y);
+        let auto_changed = doc.layout.set_page_scroll(entry_scroll.x, entry_scroll.y);
+        if auto_changed {
+            doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+            self.layout_dirty.set(true);
+        }
         result.unwrap_or_default()
     }
 

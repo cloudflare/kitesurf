@@ -3280,6 +3280,8 @@ mod tests {
             clone_decoration: false,
             contain_intrinsic_width: None,
             contain_intrinsic_height: None,
+            contain_intrinsic_width_auto: false,
+            contain_intrinsic_height_auto: false,
             anchor: None,
         });
         let group = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle { opacity: 0.5, ..BoxStyle::default() });

@@ -539,8 +539,15 @@ impl DomHandle {
             return;
         }
         self.page_scroll.set(next);
+        let mut auto_changed = false;
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
-            doc.layout.set_page_scroll(next.x, next.y);
+            auto_changed = doc.layout.set_page_scroll(next.x, next.y);
+            if auto_changed {
+                doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+            }
+        }
+        if auto_changed {
+            self.layout_dirty.set(true);
         }
         if !self.layout_dirty.boxes() {
             self.apply_sticky_after_resolve(StickyResolve::ApplyOnly);
@@ -612,17 +619,31 @@ impl DomHandle {
                     y: clamped_y as f32,
                 },
             );
+            let auto_changed = changed && doc.layout.recheck_auto_visibility();
             if changed {
-                doc.mark_damage(Damage::PAINT);
+                doc.mark_damage(if auto_changed {
+                    Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT
+                } else {
+                    Damage::PAINT
+                });
                 doc.pending_redraw.store(true, Ordering::Relaxed);
             }
-            Some(ScrollOffset {
-                x: clamped_x,
-                y: clamped_y,
-            })
+            Some((
+                ScrollOffset {
+                    x: clamped_x,
+                    y: clamped_y,
+                },
+                auto_changed,
+            ))
         }));
-        let offset = result.unwrap_or(None);
+        let (offset, auto_changed) = match result.unwrap_or(None) {
+            Some((offset, auto_changed)) => (Some(offset), auto_changed),
+            None => (None, false),
+        };
         drop(doc);
+        if auto_changed {
+            self.layout_dirty.set(true);
+        }
         if offset.is_some() {
             self.apply_sticky_after_resolve(StickyResolve::ApplyOnly);
         }
@@ -670,13 +691,22 @@ impl DomHandle {
                         y: next_y as f32,
                     },
                 );
-                doc.mark_damage(Damage::PAINT);
+                let auto_changed = doc.layout.recheck_auto_visibility();
+                doc.mark_damage(if auto_changed {
+                    Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT
+                } else {
+                    Damage::PAINT
+                });
                 doc.pending_redraw.store(true, Ordering::Relaxed);
+                return Some((changed, auto_changed));
             }
-            Some(changed)
+            Some((changed, false))
         }));
-        let changed = res.unwrap_or(None).unwrap_or(false);
+        let (changed, auto_changed) = res.unwrap_or(None).unwrap_or((false, false));
         drop(doc);
+        if auto_changed {
+            self.layout_dirty.set(true);
+        }
         if changed {
             self.apply_sticky_after_resolve(StickyResolve::ApplyOnly);
         }

@@ -870,7 +870,8 @@ pub(crate) fn establishes_fixed_containing_block(style: &ComputedValues) -> bool
     );
     let contained = box_style
         .contain
-        .intersects(Contain::LAYOUT | Contain::PAINT);
+        .intersects(Contain::LAYOUT | Contain::PAINT)
+        || *style.get_content_visibility() == style::values::computed::ContentVisibility::Auto;
     let effects = style.get_effects();
 
     transformed
@@ -1201,6 +1202,17 @@ fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Opt
             let p_position = doc
                 .primary_styles(pid)
                 .map_or(Position::Static, |styles| *styles.get_box().get_position());
+            let p_contained = doc.primary_styles(pid).is_some_and(|styles| {
+                let box_style = styles.get_box();
+                *styles.get_content_visibility()
+                    == style::values::computed::ContentVisibility::Auto
+                    || box_style.contain.intersects(
+                        style::values::specified::box_::Contain::LAYOUT
+                            | style::values::specified::box_::Contain::PAINT
+                            | style::values::specified::box_::Contain::CONTENT
+                            | style::values::specified::box_::Contain::STRICT,
+                    )
+            });
             let p_is_ancestor = !has_shadow_roots || ancestors.contains(&pid);
             if need_fixed_cb {
                 if !is_fixed_offset_parent(doc, pid) {
@@ -1215,7 +1227,7 @@ fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Opt
                 let p_name = local_name_of(doc, pid);
                 let table_part = own_position == Position::Static
                     && matches!(p_name.as_str(), "td" | "th" | "table");
-                if p_position != Position::Static || p_name == "body" || table_part {
+                if p_position != Position::Static || p_name == "body" || table_part || p_contained {
                     return Some(pid);
                 }
             } else if p_position == Position::Fixed {

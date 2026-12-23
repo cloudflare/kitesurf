@@ -94,7 +94,7 @@ pub(crate) fn paint_document_to_image_scrolled(
         let WaveDoc {
             dom, layout, text, ..
         } = document;
-        if has_evicted_inline(layout.fragments()) {
+        if has_evicted_inline(layout.fragments()) || layout.auto_visibility_changed() {
             layout.layout_document_incremental(dom, text);
         }
         layout.ensure_visible_inline_shaped(dom, text);
@@ -118,7 +118,12 @@ pub(crate) fn paint_document_to_image_scrolled(
     document
         .layout
         .set_page_scroll(entry_scroll.x, entry_scroll.y);
-    document.layout.set_inline_keep_extent(entry_keep);
+    let auto_changed = document.layout.set_inline_keep_extent(entry_keep);
+    if auto_changed {
+        document.mark_damage(
+            wave_dom::Damage::CONSTRUCT_BOX | wave_dom::Damage::LAYOUT | wave_dom::Damage::PAINT,
+        );
+    }
 
     let scene = build_screenshot_scene(&framed, &fonts)?;
     let buffer_size = (render_w as usize) * (render_h as usize) * 4;

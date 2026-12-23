@@ -67,9 +67,22 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
 /// Build a CSS box tree using `fonts` for form control intrinsic sizes.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn build_box_tree_with_fonts(doc: &Document, fonts: Option<&FontRegistry>) -> BoxTree {
+    build_box_tree_with_skips(doc, fonts, &FxHashSet::default(), &FxHashMap::default())
+}
+
+/// Build a CSS box tree, skipping the contents of the `auto` elements in `auto_skipped`.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
+pub fn build_box_tree_with_skips(
+    doc: &Document,
+    fonts: Option<&FontRegistry>,
+    auto_skipped: &FxHashSet<NodeId>,
+    auto_sizes: &FxHashMap<NodeId, (f32, f32)>,
+) -> BoxTree {
     #[cfg(test)]
     TREE_BUILDS.with(|count| count.set(count.get() + 1));
     let mut tree = BoxTree::new();
+    tree.set_auto_skipped(auto_skipped.clone());
+    tree.set_auto_sizes(auto_sizes.clone());
     let root_style = tree.push_style(BoxStyle {
         display: DisplayMode::Block,
         ..BoxStyle::default()
@@ -906,6 +919,19 @@ impl Builder<'_> {
 
     fn element_style(&mut self, node: NodeId, el: &ElementData) -> StyleId {
         if let Some(id) = self.doc.with_computed_style(node, |computed| {
+            if *computed.get_content_visibility()
+                == style::values::computed::ContentVisibility::Auto
+            {
+                self.tree.record_auto_node(node);
+                let mut style = element_box_style(el, computed);
+                if self.tree.skips_auto(node) {
+                    style.skip_auto_contents();
+                    if let Some(size) = self.tree.auto_size(node) {
+                        style.apply_remembered_size(size);
+                    }
+                }
+                return self.tree.push_style(style);
+            }
             let key = computed as *const _ as usize;
             if let Some(id) = self.tree.style_id_for_computed(key) {
                 return id;

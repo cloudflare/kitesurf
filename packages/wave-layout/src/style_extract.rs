@@ -736,6 +736,9 @@ pub struct RareBoxStyle {
     pub block_align: Option<AlignValue>,
     pub contain_intrinsic_width: Option<f32>,
     pub contain_intrinsic_height: Option<f32>,
+    /// Whether the width or height uses the `auto` keyword, which remembers the last size.
+    pub contain_intrinsic_width_auto: bool,
+    pub contain_intrinsic_height_auto: bool,
     pub anchor: Option<Box<AnchorRare>>,
 }
 
@@ -1157,6 +1160,28 @@ impl BoxStyle {
     #[inline]
     pub fn clones_decoration(&self) -> bool {
         self.rare.as_ref().is_some_and(|rare| rare.clone_decoration)
+    }
+
+    /// Make a `content-visibility: auto` box skip its contents while they are off screen. It
+    /// takes the size of its `contain-intrinsic-size`, as a hidden box does.
+    pub fn skip_auto_contents(&mut self) {
+        self.flags |= FLAG_SKIPS_CONTENTS;
+        if containment_applies_to_display(self.display) {
+            self.flags |= FLAG_HAS_SIZE_CONTAINMENT | FLAG_HAS_INLINE_SIZE_CONTAINMENT;
+        }
+    }
+
+    /// Replace the `auto` intrinsic sizes of a skipped box with its remembered content size.
+    pub fn apply_remembered_size(&mut self, size: (f32, f32)) {
+        let Some(rare) = self.rare.as_mut().map(Arc::make_mut) else {
+            return;
+        };
+        if rare.contain_intrinsic_width_auto {
+            rare.contain_intrinsic_width = Some(size.0.max(0.0));
+        }
+        if rare.contain_intrinsic_height_auto {
+            rare.contain_intrinsic_height = Some(size.1.max(0.0));
+        }
     }
 
     /// Whether this box is an inline-level list item.
@@ -2149,6 +2174,8 @@ impl StyleHasher {
         self.bool(rare.clone_decoration);
         self.opt_f32(rare.contain_intrinsic_width);
         self.opt_f32(rare.contain_intrinsic_height);
+        self.bool(rare.contain_intrinsic_width_auto);
+        self.bool(rare.contain_intrinsic_height_auto);
         match &rare.anchor {
             Some(anchor) => {
                 self.u8(1);
@@ -2468,12 +2495,14 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let contain = box_style.contain;
     let content_visibility = *box_style.get_content_visibility();
     let skips_contents = content_visibility == ContentVisibility::Hidden;
+    let content_visibility_contained =
+        skips_contents || content_visibility == ContentVisibility::Auto;
     let container_type = box_style.get_container_type();
     let contain_cb = contain.contains(Contain::LAYOUT)
         || contain.contains(Contain::PAINT)
         || contain.contains(Contain::STRICT)
         || contain.contains(Contain::CONTENT)
-        || skips_contents
+        || content_visibility_contained
         || box_style
             .will_change
             .bits
@@ -2484,24 +2513,11 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let clips_paint_contain = contain.contains(Contain::PAINT)
         || contain.contains(Contain::STRICT)
         || contain.contains(Contain::CONTENT)
-        || skips_contents;
+        || content_visibility_contained;
     if clips_paint_contain {
         flags |= FLAG_CLIPS_PAINT_CONTAIN;
     }
-    let containment_applies = !matches!(
-        display,
-        DisplayMode::Inline
-            | DisplayMode::Table
-            | DisplayMode::InlineTable
-            | DisplayMode::TableRowGroup
-            | DisplayMode::TableHeaderGroup
-            | DisplayMode::TableFooterGroup
-            | DisplayMode::TableRow
-            | DisplayMode::TableCell
-            | DisplayMode::TableColumn
-            | DisplayMode::TableColumnGroup
-            | DisplayMode::TableCaption
-    );
+    let containment_applies = containment_applies_to_display(display);
     let block_size_containment = containment_applies
         && (contain.contains(Contain::BLOCK_SIZE)
             || skips_contents
@@ -2700,8 +2716,10 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let content_image = content_has_image(cv.get_content());
     let content_text = content_text(cv.get_content());
     let content_pieces = content_pieces(cv.get_content());
-    let contain_intrinsic_width = contain_intrinsic_length(pos.get_contain_intrinsic_width());
-    let contain_intrinsic_height = contain_intrinsic_length(pos.get_contain_intrinsic_height());
+    let (contain_intrinsic_width, contain_intrinsic_width_auto) =
+        contain_intrinsic_length(pos.get_contain_intrinsic_width());
+    let (contain_intrinsic_height, contain_intrinsic_height_auto) =
+        contain_intrinsic_length(pos.get_contain_intrinsic_height());
     let anchor_rare_value = anchor_rare(cv, &pos, align_self_flags, justify_self_flags);
     let align_content_unsafe = align_content_flags.contains(AlignFlags::UNSAFE);
     let block_align = match *cv.get_text_align() {
@@ -2731,6 +2749,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || block_align.is_some()
         || contain_intrinsic_width.is_some()
         || contain_intrinsic_height.is_some()
+        || contain_intrinsic_width_auto
+        || contain_intrinsic_height_auto
         || anchor_rare_value.is_some();
     let rare = has_rare.then(|| {
         Arc::new(RareBoxStyle {
@@ -2754,6 +2774,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             block_align,
             contain_intrinsic_width,
             contain_intrinsic_height,
+            contain_intrinsic_width_auto,
+            contain_intrinsic_height_auto,
             anchor: anchor_rare_value,
         })
     });
@@ -4091,12 +4113,29 @@ fn aspect_ratio(value: AspectRatio) -> Option<f32> {
     }
 }
 
-fn contain_intrinsic_length(value: &ContainIntrinsicSize) -> Option<f32> {
+fn containment_applies_to_display(display: DisplayMode) -> bool {
+    !matches!(
+        display,
+        DisplayMode::Inline
+            | DisplayMode::Table
+            | DisplayMode::InlineTable
+            | DisplayMode::TableRowGroup
+            | DisplayMode::TableHeaderGroup
+            | DisplayMode::TableFooterGroup
+            | DisplayMode::TableRow
+            | DisplayMode::TableCell
+            | DisplayMode::TableColumn
+            | DisplayMode::TableColumnGroup
+            | DisplayMode::TableCaption
+    )
+}
+
+fn contain_intrinsic_length(value: &ContainIntrinsicSize) -> (Option<f32>, bool) {
     match value {
-        ContainIntrinsicSize::Length(length) | ContainIntrinsicSize::AutoLength(length) => {
-            Some(length.px())
-        }
-        ContainIntrinsicSize::None | ContainIntrinsicSize::AutoNone => None,
+        ContainIntrinsicSize::Length(length) => (Some(length.px()), false),
+        ContainIntrinsicSize::AutoLength(length) => (Some(length.px()), true),
+        ContainIntrinsicSize::None => (None, false),
+        ContainIntrinsicSize::AutoNone => (None, true),
     }
 }
 map_fn!(overflow_mode(value: StyloOverflow) -> OverflowMode; StyloOverflow::Visible => OverflowMode::Visible, StyloOverflow::Hidden => OverflowMode::Hidden, StyloOverflow::Clip => OverflowMode::Clip, StyloOverflow::Scroll => OverflowMode::Scroll, StyloOverflow::Auto => OverflowMode::Auto);

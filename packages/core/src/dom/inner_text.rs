@@ -46,7 +46,11 @@ struct Ctx {
     visible: bool,
 }
 
-pub(crate) fn inner_text(doc: &Document, node_id: NodeId) -> Option<String> {
+pub(crate) fn inner_text(
+    doc: &Document,
+    node_id: NodeId,
+    layout: Option<&wave_layout::LayoutEngine>,
+) -> Option<String> {
     doc.links(node_id)?;
     if !doc.is_element(node_id) {
         return None;
@@ -81,6 +85,9 @@ pub(crate) fn inner_text(doc: &Document, node_id: NodeId) -> Option<String> {
     }
     if crate::dom::content_skip::is_content_skipped(doc, node_id)
         || crate::dom::content_skip::skips_own_contents(doc, node_id)
+        || layout.is_some_and(|layout| {
+            crate::dom::content_skip::is_auto_content_skipped(doc, node_id, layout)
+        })
     {
         return Some(String::new());
     }
