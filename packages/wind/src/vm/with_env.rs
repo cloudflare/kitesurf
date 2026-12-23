@@ -166,6 +166,43 @@ fn scope_node(vm: &Vm, value: Value) -> Option<(Value, Value)> {
     Some((object, parent))
 }
 
+/// Skips `FindScope` when the chain is empty, depth is zero, or holds one sentinel-only
+/// variable object, avoiding root setup, `run_ext`, and chunk atom decoding.
+pub(super) fn skip_empty_scope(vm: &mut Vm, base: usize, args: ExtArgs) -> bool {
+    let depth = args.b2();
+    let source = (args.arg0 >> 8) as u8;
+    let Some(node) = (depth != 0)
+        .then(|| source_node(vm, base, source))
+        .flatten()
+    else {
+        write_reg(vm, base, args.reg0(), Value::UNDEFINED);
+        return true;
+    };
+    let Some((obj, parent)) = scope_node(vm, node) else {
+        return false;
+    };
+    if !parent.is_undefined() {
+        return false;
+    }
+    let Some(id) = obj.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary || header.flags & FLAG_VAR_OBJECT == 0 {
+        return false;
+    }
+    let empty = vm
+        .heap
+        .dicts
+        .get_raw(header.aux)
+        .is_some_and(|dict| dict.len() <= 1);
+    if !empty {
+        return false;
+    }
+    write_reg(vm, base, args.reg0(), Value::UNDEFINED);
+    true
+}
+
 fn find_binding(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -820,12 +857,17 @@ mod tests {
               var ta = new Uint8Array(new ArrayBuffer(4, { maxByteLength: 8 }));
               ta.z = 'ta';
               with (ta) { out.push(z, byteLength); }
+              with ({ z: 'nested' }) {
+                var readNested;
+                eval('readNested = () => z');
+                out.push(readNested());
+              }
               return out.join('|');
             }
             h()";
         assert_eq!(
             eval_fresh(with_source).expect("eval with variable object"),
-            "w|g|proxy|true|ta|4"
+            "w|g|proxy|true|ta|4|nested"
         );
     }
 }

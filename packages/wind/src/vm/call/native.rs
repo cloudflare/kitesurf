@@ -12,6 +12,7 @@ use crate::builtins::collections::{keyed, weak};
 use crate::builtins::object::{get_global, own_entry};
 use crate::builtins::typed_array::view::{buffer_info, buffer_is_immutable, view_parts};
 use crate::builtins::typed_array_ops::TypedArrayKind;
+use crate::builtins::date::cache as date_cache;
 use crate::builtins::{date_math, math_ops, number_ops};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{
@@ -77,6 +78,17 @@ impl Shortcut {
     const TO_FIXED: Self = Self(35);
     const DV_GET_F64: Self = Self(36);
     const DV_SET_F64: Self = Self(37);
+    const DATE_GET_TIME: Self = Self(38);
+    const DATE_SET_TIME: Self = Self(39);
+    const DATE_GET_FULL_YEAR: Self = Self(40);
+    const DATE_GET_MONTH: Self = Self(41);
+    const DATE_GET_DATE: Self = Self(42);
+    const DATE_GET_DAY: Self = Self(43);
+    const DATE_GET_HOURS: Self = Self(44);
+    const DATE_GET_MINUTES: Self = Self(45);
+    const DATE_GET_SECONDS: Self = Self(46);
+    const DATE_GET_MILLISECONDS: Self = Self(47);
+    const STRING_CALL: Self = Self(48);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -89,11 +101,13 @@ impl Shortcut {
 /// constructor.
 #[derive(Clone, Copy)]
 enum Owner {
+    Global,
     Object(&'static str),
     Prototype(&'static str),
 }
 
-const MARKS: [(Owner, &[(&str, Shortcut)]); 15] = [
+const MARKS: [(Owner, &[(&str, Shortcut)]); 17] = [
+    (Owner::Global, &[("String", Shortcut::STRING_CALL)]),
     (
         Owner::Prototype("Function"),
         &[("call", Shortcut::FORWARD), ("apply", Shortcut::FORWARD)],
@@ -181,6 +195,21 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 15] = [
     ),
     (Owner::Object("Date"), &[("now", Shortcut::DATE_NOW)]),
     (
+        Owner::Prototype("Date"),
+        &[
+            ("getTime", Shortcut::DATE_GET_TIME),
+            ("setTime", Shortcut::DATE_SET_TIME),
+            ("getFullYear", Shortcut::DATE_GET_FULL_YEAR),
+            ("getMonth", Shortcut::DATE_GET_MONTH),
+            ("getDate", Shortcut::DATE_GET_DATE),
+            ("getDay", Shortcut::DATE_GET_DAY),
+            ("getHours", Shortcut::DATE_GET_HOURS),
+            ("getMinutes", Shortcut::DATE_GET_MINUTES),
+            ("getSeconds", Shortcut::DATE_GET_SECONDS),
+            ("getMilliseconds", Shortcut::DATE_GET_MILLISECONDS),
+        ],
+    ),
+    (
         Owner::Object("Reflect"),
         &[
             ("get", Shortcut::REFLECT_GET),
@@ -198,13 +227,24 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 15] = [
 /// names in `MARKS` can lead to other functions afterwards.
 pub(crate) fn mark_shortcuts(vm: &mut Vm) {
     for (owner, methods) in MARKS {
-        let Some(owner) = find_owner(vm, owner) else {
-            continue;
-        };
-        for &(name, shortcut) in methods {
-            let atom = vm.atoms.intern(name);
-            let method = own_entry(vm, owner, atom).and_then(|entry| entry.value.as_object());
-            mark(vm, method, shortcut);
+        match owner {
+            Owner::Global => {
+                for &(name, shortcut) in methods {
+                    let method = get_global(vm, name).and_then(Value::as_object);
+                    mark(vm, method, shortcut);
+                }
+            }
+            _ => {
+                let Some(owner) = find_owner(vm, owner) else {
+                    continue;
+                };
+                for &(name, shortcut) in methods {
+                    let atom = vm.atoms.intern(name);
+                    let method =
+                        own_entry(vm, owner, atom).and_then(|entry| entry.value.as_object());
+                    mark(vm, method, shortcut);
+                }
+            }
         }
     }
     mark(vm, vm.intrinsics.generator.next, Shortcut::NEXT);
@@ -221,6 +261,7 @@ fn mark(vm: &mut Vm, method: Option<ObjectId>, shortcut: Shortcut) {
 
 fn find_owner(vm: &mut Vm, owner: Owner) -> Option<ObjectId> {
     match owner {
+        Owner::Global => None,
         Owner::Object(name) => get_global(vm, name)?.as_object(),
         Owner::Prototype(name) => {
             let constructor = get_global(vm, name)?.as_object()?;
@@ -584,6 +625,53 @@ fn answer(
             Some(this)
         }
         Shortcut::DATE_NOW => Some(number(date_math::time_clip(host.now_ms()))),
+        Shortcut::DATE_GET_TIME => Some(number(date_time(vm, this)?)),
+        Shortcut::DATE_SET_TIME if count == 1 => {
+            let id = this.as_object()?;
+            if vm.heap.kind_of(id) != ObjectKind::Date {
+                return None;
+            }
+            let clipped = date_math::time_clip(first.as_f64()?);
+            let mut header = vm.heap.header(id);
+            header.payload = clipped.to_bits();
+            vm.heap.set_header(id, &header);
+            Some(number(clipped))
+        }
+        Shortcut::DATE_GET_FULL_YEAR
+        | Shortcut::DATE_GET_MONTH
+        | Shortcut::DATE_GET_DATE
+        | Shortcut::DATE_GET_DAY
+        | Shortcut::DATE_GET_HOURS
+        | Shortcut::DATE_GET_MINUTES
+        | Shortcut::DATE_GET_SECONDS
+        | Shortcut::DATE_GET_MILLISECONDS => {
+            let Some(parts) = date_local_parts(vm, host, this)? else {
+                return Some(Value::from_f64(f64::NAN));
+            };
+            let field = match shortcut {
+                Shortcut::DATE_GET_FULL_YEAR => parts.year,
+                Shortcut::DATE_GET_MONTH => i32::from(parts.month),
+                Shortcut::DATE_GET_DATE => i32::from(parts.date),
+                Shortcut::DATE_GET_DAY => i32::from(parts.week_day),
+                Shortcut::DATE_GET_HOURS => i32::from(parts.hours),
+                Shortcut::DATE_GET_MINUTES => i32::from(parts.minutes),
+                Shortcut::DATE_GET_SECONDS => i32::from(parts.seconds),
+                _ => i32::from(parts.millis),
+            };
+            Some(Value::from_i32(field))
+        }
+        Shortcut::STRING_CALL if count == 1 => {
+            if first.is_string() {
+                Some(first)
+            } else if first.is_i32() {
+                vm.heap
+                    .strings
+                    .primitive_text(first)
+                    .map(Value::from_string)
+            } else {
+                None
+            }
+        }
         Shortcut::TO_FIXED => to_fixed_short(vm, this, first),
         Shortcut::DV_GET_F64 => dv_get_f64(vm, operands),
         Shortcut::DV_SET_F64 => dv_set_f64(vm, site, operands),
@@ -688,6 +776,27 @@ fn dv_set_f64(vm: &mut Vm, site: CallSite, operands: Operands) -> Option<Value> 
 
 fn bool_value(flag: bool) -> Value {
     if flag { Value::TRUE } else { Value::FALSE }
+}
+
+#[inline]
+fn date_time(vm: &Vm, this: Value) -> Option<f64> {
+    let id = this.as_object()?;
+    let header = vm.heap.header(id);
+    (header.kind == ObjectKind::Date).then(|| f64::from_bits(header.payload))
+}
+
+#[inline]
+fn date_local_parts(
+    vm: &Vm,
+    host: &dyn HostHooks<Vm>,
+    this: Value,
+) -> Option<Option<date_cache::DateParts>> {
+    let t = date_time(vm, this)?;
+    if !t.is_finite() {
+        return Some(None);
+    }
+    let local = t + f64::from(host.local_tz_offset_ms(t));
+    Some(local.is_finite().then(|| date_cache::parts(local as i64)))
 }
 
 /// Stores a result as an integer if it is one. Comparing the bits also rules out NaN, negative

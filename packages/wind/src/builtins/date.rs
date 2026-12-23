@@ -22,6 +22,8 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, get_property};
 
+pub(crate) mod cache;
+
 const NOT_DATE: &str = "this is not a Date object.";
 const TO_PRIMITIVE_NAME: &str = "[Symbol.toPrimitive]";
 

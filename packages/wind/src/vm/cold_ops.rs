@@ -257,6 +257,9 @@ fn step_ext(
         super::call::store_pc(vm, *pc);
         return yield_op(vm, host, ExtOp::Yield, args, instr_pc, base);
     }
+    if op_byte == ExtOp::FindScope as u8 && with_env::skip_empty_scope(vm, base, args) {
+        return ExtOutcome::Continue;
+    }
     super::call::store_pc(vm, *pc);
     if op_byte == ExtOp::IterStep as u8 {
         return iterator_op(vm, host, ExtOp::IterStep, args, instr_pc, pc, base);
