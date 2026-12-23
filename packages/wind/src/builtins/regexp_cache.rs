@@ -35,6 +35,18 @@ const ALL_FLAGS: u16 = RegExpFlags::HAS_INDICES
     | RegExpFlags::UNICODE_SETS
     | RegExpFlags::STICKY;
 
+/// Canonical flag order `dgimsuvy` with the bit each letter sets.
+const FLAG_CHARS: [(u16, u8); 8] = [
+    (RegExpFlags::HAS_INDICES, b'd'),
+    (RegExpFlags::GLOBAL, b'g'),
+    (RegExpFlags::IGNORE_CASE, b'i'),
+    (RegExpFlags::MULTILINE, b'm'),
+    (RegExpFlags::DOT_ALL, b's'),
+    (RegExpFlags::UNICODE, b'u'),
+    (RegExpFlags::UNICODE_SETS, b'v'),
+    (RegExpFlags::STICKY, b'y'),
+];
+
 const HIGH_SURROGATE_START: u16 = 0xD800;
 const HIGH_SURROGATE_END: u16 = 0xDBFF;
 const LOW_SURROGATE_START: u16 = 0xDC00;
@@ -51,6 +63,28 @@ pub struct RegExpMatch {
     pub named_groups: Rc<[(Box<str>, u32)]>,
     /// `hasIndices` spans (full match first) when the `d` flag is set.
     pub indices: Option<Box<[Option<Range<u32>>]>>,
+}
+
+pub(super) fn make_match(
+    range: Range<u32>,
+    captures: Vec<Option<Range<u32>>>,
+    named_groups: Rc<[(Box<str>, u32)]>,
+    has_indices: bool,
+) -> RegExpMatch {
+    let indices = if has_indices {
+        let mut spans = Vec::with_capacity(captures.len() + 1);
+        spans.push(Some(range.clone()));
+        spans.extend(captures.iter().cloned());
+        Some(spans.into_boxed_slice())
+    } else {
+        None
+    };
+    RegExpMatch {
+        range,
+        captures,
+        named_groups,
+        indices,
+    }
 }
 
 impl RegExpMatch {
@@ -136,8 +170,13 @@ pub struct CompiledRegExp {
 }
 
 impl CompiledRegExp {
-    pub(crate) fn compile(pattern: &[u16], flags: RegExpFlags) -> Result<Self, JsError> {
-        compile_regexp(pattern, validate_regexp_flags(flags)?)
+    /// Compiles with named groups already scanned from the pattern.
+    pub(crate) fn compile_with(
+        pattern: &[u16],
+        flags: RegExpFlags,
+        named_groups: Vec<(Box<str>, u32)>,
+    ) -> Result<Self, JsError> {
+        compile_named(pattern, validate_regexp_flags(flags)?, named_groups)
     }
 
     /// Returns the flags this pattern was compiled with.
@@ -146,22 +185,10 @@ impl CompiledRegExp {
         self.flags
     }
 
-    /// Returns named groups as `(name, 1-based capture index)`.
-    #[inline]
-    pub fn named_groups(&self) -> &[(Box<str>, u32)] {
-        &self.named_groups
-    }
-
     /// Returns `true` when the sticky (`y`) flag was set.
     #[inline]
     pub fn is_sticky(&self) -> bool {
         self.flags.0 & RegExpFlags::STICKY != 0
-    }
-
-    /// Returns `true` when the `hasIndices` (`d`) flag was set.
-    #[inline]
-    pub fn has_indices(&self) -> bool {
-        self.flags.0 & RegExpFlags::HAS_INDICES != 0
     }
 
     pub(crate) fn exec_view(
@@ -170,66 +197,43 @@ impl CompiledRegExp {
         start: u32,
         steps: &mut Steps,
     ) -> Option<RegExpMatch> {
+        let unicode = self.unicode_input();
         let mut start = start as usize;
-        if self.unicode_input() {
+        if unicode {
             start = text.character_start(start);
         }
         let regex = &self.regex;
         let raw = steps.run(|budget| match text {
             TextView::Ascii(text) => regex.find_from_ascii_with_budget(text, start, budget),
-            TextView::Wide(units) if self.unicode_input() => {
+            TextView::Wide(units) if unicode => {
                 regex.find_from_utf16_with_budget(units, start, budget)
             }
             TextView::Wide(units) => regex.find_from_ucs2_with_budget(units, start, budget),
         })?;
-        Some(self.build_from_raw(raw))
-    }
-
-    fn exec_stored(
-        &self,
-        heap: &mut Heap,
-        input: StringId,
-        start: u32,
-        steps: &mut Steps,
-    ) -> Option<RegExpMatch> {
-        heap.strings
-            .with_view(input, false, |text| self.exec_view(text, start, steps))
+        let index = |range: Range<usize>| range.start as u32..range.end as u32;
+        let captures = raw.captures.into_iter().map(|capture| capture.map(index));
+        Some(self.build_match(index(raw.range), captures.collect()))
     }
 
     /// Matches a heap string from `start` without a limit, for callers that have no VM. Offsets
     /// are UTF-16 code units, whichever way the heap stores the text.
     pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
-        self.exec_stored(heap, input, start, &mut Steps::new(u64::MAX))
+        let mut steps = Steps::new(u64::MAX);
+        heap.strings
+            .with_view(input, false, |text| self.exec_view(text, start, &mut steps))
     }
 
     fn unicode_input(&self) -> bool {
         self.flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0
     }
 
-    fn build_from_raw(&self, raw: regress::Match) -> RegExpMatch {
-        let index = |range: Range<usize>| range.start as u32..range.end as u32;
-        let captures = raw.captures.into_iter();
-        self.build_match(
-            index(raw.range),
-            captures.map(|capture| capture.map(index)).collect(),
-        )
-    }
-
     fn build_match(&self, range: Range<u32>, captures: Vec<Option<Range<u32>>>) -> RegExpMatch {
-        let indices = if self.has_indices() {
-            let mut spans = Vec::with_capacity(captures.len() + 1);
-            spans.push(Some(range.clone()));
-            spans.extend(captures.iter().cloned());
-            Some(spans.into_boxed_slice())
-        } else {
-            None
-        };
-        RegExpMatch {
+        make_match(
             range,
             captures,
-            named_groups: Rc::clone(&self.named_groups),
-            indices,
-        }
+            Rc::clone(&self.named_groups),
+            self.flags.0 & RegExpFlags::HAS_INDICES != 0,
+        )
     }
 }
 
@@ -269,7 +273,11 @@ impl RegExpCache {
         flags: RegExpFlags,
     ) -> Result<Rc<CompiledRegExp>, JsError> {
         let flags = validate_regexp_flags(flags)?;
-        if let Some(position) = self.find_entry(pattern, flags)
+        let hit = self
+            .entries
+            .iter()
+            .position(|entry| entry.flags == flags && entry.pattern.as_ref() == pattern);
+        if let Some(position) = hit
             && let Some(entry) = self.entries.remove(position)
         {
             let compiled = Rc::clone(&entry.compiled);
@@ -277,19 +285,15 @@ impl RegExpCache {
             return Ok(compiled);
         }
         let compiled = Rc::new(compile_regexp(pattern, flags)?);
-        self.insert_entry(pattern, flags, Rc::clone(&compiled));
+        if self.entries.len() >= REGEXP_CACHE_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(CacheEntry {
+            pattern: pattern.into(),
+            flags,
+            compiled: Rc::clone(&compiled),
+        });
         Ok(compiled)
-    }
-
-    /// Compiles a pattern held in the heap with validated flags.
-    pub fn compile_heap(
-        &mut self,
-        heap: &Heap,
-        pattern: StringId,
-        flags: RegExpFlags,
-    ) -> Result<Rc<CompiledRegExp>, JsError> {
-        let units = heap.strings.code_units(pattern);
-        self.compile(&units, flags)
     }
 
     /// Compiles and matches a heap pattern against a heap input string.
@@ -301,59 +305,33 @@ impl RegExpCache {
         input: StringId,
         start: u32,
     ) -> Result<Option<RegExpMatch>, JsError> {
-        let compiled = self.compile_heap(heap, pattern, flags)?;
+        let units = heap.strings.code_units(pattern);
+        let compiled = self.compile(&units, flags)?;
         Ok(compiled.exec_heap(heap, input, start))
     }
+}
 
-    fn find_entry(&self, pattern: &[u16], flags: RegExpFlags) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|entry| entry.flags == flags && entry.pattern.as_ref() == pattern)
+fn parse_flags_text(text: &str) -> Result<RegExpFlags, JsError> {
+    let mut bits = 0u16;
+    for unit in text.encode_utf16() {
+        add_flag(&mut bits, unit, text)?;
     }
-
-    fn insert_entry(&mut self, pattern: &[u16], flags: RegExpFlags, compiled: Rc<CompiledRegExp>) {
-        if self.entries.len() >= REGEXP_CACHE_CAPACITY {
-            self.entries.pop_front();
-        }
-        self.entries.push_back(CacheEntry {
-            pattern: pattern.into(),
-            flags,
-            compiled,
-        });
-    }
+    validate_regexp_flags_with(RegExpFlags(bits), text)
 }
 
 /// Parses and validates ES2025 RegExp flags from a Rust string.
 pub fn parse_regexp_flags(flags: &str) -> Result<RegExpFlags, JsError> {
-    let mut bits = 0u16;
-    for ch in flags.chars() {
-        if !ch.is_ascii() {
-            return Err(invalid_flags(flags));
-        }
-        add_flag(&mut bits, ch as u16, flags)?;
-    }
-    validate_regexp_flags_with(RegExpFlags(bits), flags)
+    parse_flags_text(flags)
 }
 
 /// Parses and validates ES2025 RegExp flags from UTF-16 code units.
 pub fn parse_regexp_flags_units(flags: &[u16]) -> Result<RegExpFlags, JsError> {
-    let text = String::from_utf16_lossy(flags);
-    let mut bits = 0u16;
-    for &unit in flags {
-        add_flag(&mut bits, unit, &text)?;
-    }
-    validate_regexp_flags_with(RegExpFlags(bits), &text)
+    parse_flags_text(&String::from_utf16_lossy(flags))
 }
 
 /// Parses and validates flags from a heap string.
 pub fn parse_regexp_flags_from_heap(heap: &Heap, flags: StringId) -> Result<RegExpFlags, JsError> {
-    let text = heap.strings.to_rust_string_lossy(flags);
-    let mut bits = 0u16;
-    for index in 0..heap.strings.len(flags) {
-        let unit = heap.strings.code_unit_at(flags, index);
-        add_flag(&mut bits, unit.ok_or_else(|| invalid_flags(&text))?, &text)?;
-    }
-    validate_regexp_flags_with(RegExpFlags(bits), &text)
+    parse_flags_text(&heap.strings.to_rust_string_lossy(flags))
 }
 
 /// The atom of `lastIndex`, which every new RegExp and every match needs. The heap remembers it,
@@ -392,20 +370,10 @@ pub(crate) fn alloc_regexp(vm: &mut Vm, data: RegExpData, proto: Option<ObjectId
 
 /// Returns the canonical flag string in `dgimsuvy` order.
 pub fn regexp_flags_to_string(flags: RegExpFlags) -> String {
-    const TABLE: [(u16, char); 8] = [
-        (RegExpFlags::HAS_INDICES, 'd'),
-        (RegExpFlags::GLOBAL, 'g'),
-        (RegExpFlags::IGNORE_CASE, 'i'),
-        (RegExpFlags::MULTILINE, 'm'),
-        (RegExpFlags::DOT_ALL, 's'),
-        (RegExpFlags::UNICODE, 'u'),
-        (RegExpFlags::UNICODE_SETS, 'v'),
-        (RegExpFlags::STICKY, 'y'),
-    ];
     let mut out = String::new();
-    for (bit, ch) in TABLE {
+    for &(bit, ch) in &FLAG_CHARS {
         if flags.0 & bit != 0 {
-            out.push(ch);
+            out.push(char::from(ch));
         }
     }
     out
@@ -430,11 +398,14 @@ pub fn advance_string_index(input: &[u16], index: u32, unicode: bool) -> u32 {
     }
 }
 
+fn escape_heap(heap: &mut Heap, input: StringId, escape: fn(&[u16]) -> Vec<u16>) -> StringId {
+    let units = heap.strings.code_units(input);
+    heap.strings.intern_utf16(&escape(&units))
+}
+
 /// Escapes a heap string for literal use in a RegExp (`RegExp.escape`).
 pub fn escape_regexp_pattern(heap: &mut Heap, input: StringId) -> StringId {
-    let units = heap.strings.code_units(input);
-    let escaped = escape_regexp_pattern_units(&units);
-    heap.strings.intern_utf16(&escaped)
+    escape_heap(heap, input, escape_regexp_pattern_units)
 }
 
 /// Escapes UTF-16 code units for literal use in a RegExp (`RegExp.escape`).
@@ -444,36 +415,36 @@ pub fn escape_regexp_pattern_units(units: &[u16]) -> Vec<u16> {
     let mut first = true;
     while index < units.len() {
         let unit = units[index];
-        if is_high_surrogate(unit)
-            && let Some(&low) = units.get(index + 1)
-            && is_low_surrogate(low)
-        {
-            let scalar = 0x1_0000
-                + (u32::from(unit - HIGH_SURROGATE_START) << 10)
-                + u32::from(low - LOW_SURROGATE_START);
-            push_code_point_escape(scalar, first, &mut out);
-            first = false;
-            index += 2;
-            continue;
+        let low = units.get(index + 1).copied();
+        let scalar = match low {
+            Some(low) if is_high_surrogate(unit) && is_low_surrogate(low) => {
+                index += 2;
+                Some(
+                    0x1_0000
+                        + (u32::from(unit - HIGH_SURROGATE_START) << 10)
+                        + u32::from(low - LOW_SURROGATE_START),
+                )
+            }
+            _ => {
+                index += 1;
+                None
+            }
+        };
+        match scalar {
+            Some(scalar) => push_code_point_escape(scalar, first, &mut out),
+            None if is_high_surrogate(unit) || is_low_surrogate(unit) => {
+                push_hex_escape(&mut out, u16::from(b'u'), u32::from(unit), 4);
+            }
+            None => push_code_point_escape(u32::from(unit), first, &mut out),
         }
-        if is_high_surrogate(unit) || is_low_surrogate(unit) {
-            push_hex_escape(&mut out, u16::from(b'u'), u32::from(unit), 4);
-            first = false;
-            index += 1;
-            continue;
-        }
-        push_code_point_escape(u32::from(unit), first, &mut out);
         first = false;
-        index += 1;
     }
     out
 }
 
 /// Returns the escaped pattern source for `RegExp.prototype.source`.
 pub fn escape_regexp_source(heap: &mut Heap, pattern: StringId) -> StringId {
-    let units = heap.strings.code_units(pattern);
-    let escaped = escape_regexp_source_units(&units);
-    heap.strings.intern_utf16(&escaped)
+    escape_heap(heap, pattern, escape_regexp_source_units)
 }
 
 /// Escapes pattern UTF-16 code units as required for `.source`.
@@ -486,56 +457,35 @@ pub fn escape_regexp_source_units(pattern: &[u16]) -> Vec<u16> {
     let mut index = 0usize;
     while index < pattern.len() {
         let unit = pattern[index];
-        if unit == u16::from(b'\\') {
-            if let Some(&next) = pattern.get(index + 1) {
-                if is_line_terminator_unit(next) {
-                    push_source_unit(next, &mut out);
-                    index += 2;
-                    continue;
-                }
-                out.push(unit);
-                out.push(next);
-                index += 2;
-                continue;
-            }
-            out.push(unit);
-            index += 1;
-            continue;
-        }
-        if unit == u16::from(b'[') && !in_class {
-            in_class = true;
-            out.push(unit);
-            index += 1;
-            continue;
-        }
-        if unit == u16::from(b']') && in_class {
-            in_class = false;
-            out.push(unit);
-            index += 1;
-            continue;
-        }
-        if unit == u16::from(b'/') && !in_class {
-            out.push(u16::from(b'\\'));
-            out.push(unit);
-            index += 1;
-            continue;
-        }
-        if is_high_surrogate(unit)
-            && let Some(&low) = pattern.get(index + 1)
-            && is_low_surrogate(low)
-        {
-            out.push(unit);
-            out.push(low);
-            index += 2;
-            continue;
-        }
-        push_source_unit(unit, &mut out);
         index += 1;
+        match unit {
+            u if u == u16::from(b'\\') => match pattern.get(index) {
+                Some(&next) if is_line_terminator_unit(next) => {
+                    push_source_unit(next, &mut out);
+                    index += 1;
+                }
+                Some(&next) => {
+                    out.extend([u, next]);
+                    index += 1;
+                }
+                None => out.push(u),
+            },
+            u if u == u16::from(b'[') && !in_class => {
+                in_class = true;
+                out.push(u);
+            }
+            u if u == u16::from(b']') && in_class => {
+                in_class = false;
+                out.push(u);
+            }
+            u if u == u16::from(b'/') && !in_class => out.extend([u16::from(b'\\'), u]),
+            _ => push_source_unit(unit, &mut out),
+        }
     }
     out
 }
 
-fn is_line_terminator_unit(unit: u16) -> bool {
+pub(super) fn is_line_terminator_unit(unit: u16) -> bool {
     matches!(unit, 0x000A | 0x000D | 0x2028 | 0x2029)
 }
 
@@ -574,17 +524,11 @@ fn invalid_pattern(pattern: &[u16], flags: RegExpFlags, reason: &str) -> JsError
 }
 
 fn add_flag(bits: &mut u16, unit: u16, text: &str) -> Result<(), JsError> {
-    let bit = match unit {
-        0x64 => RegExpFlags::HAS_INDICES,
-        0x67 => RegExpFlags::GLOBAL,
-        0x69 => RegExpFlags::IGNORE_CASE,
-        0x6D => RegExpFlags::MULTILINE,
-        0x73 => RegExpFlags::DOT_ALL,
-        0x75 => RegExpFlags::UNICODE,
-        0x76 => RegExpFlags::UNICODE_SETS,
-        0x79 => RegExpFlags::STICKY,
-        _ => return Err(invalid_flags(text)),
-    };
+    let bit = FLAG_CHARS
+        .iter()
+        .find(|&&(_, ch)| u16::from(ch) == unit)
+        .map(|&(bit, _)| bit)
+        .ok_or_else(|| invalid_flags(text))?;
     if *bits & bit != 0 {
         return Err(invalid_flags(text));
     }
@@ -656,10 +600,7 @@ pub fn validate_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<(), JsErro
     #[cfg(test)]
     VALIDATE_REGEXP_CALLS.with(|count| count.set(count.get() + 1));
     let flags = validate_regexp_flags(flags)?;
-    let unicode = flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0;
-    let regress_flags = regress_flags(flags, unicode);
-    let codepoints = decode::decode_pattern(pattern, flags)
-        .map_err(|error| invalid_pattern(pattern, flags, &error.message))?;
+    let (codepoints, regress_flags) = decode_and_flags(pattern, flags)?;
     regress::backends::try_parse(codepoints.iter().copied(), regress_flags)
         .map(|_| ())
         .map_err(|err| invalid_pattern(pattern, flags, &err.to_string()))
@@ -677,16 +618,27 @@ fn regress_flags(flags: RegExpFlags, unicode: bool) -> regress::Flags {
     }
 }
 
-fn compile_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<CompiledRegExp, JsError> {
+fn decode_and_flags(
+    pattern: &[u16],
+    flags: RegExpFlags,
+) -> Result<(Vec<u32>, regress::Flags), JsError> {
     let unicode = flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0;
     let regress_flags = regress_flags(flags, unicode);
     let codepoints = decode::decode_pattern(pattern, flags)
         .map_err(|error| invalid_pattern(pattern, flags, &error.message))?;
+    Ok((codepoints, regress_flags))
+}
+
+fn compile_named(
+    pattern: &[u16],
+    flags: RegExpFlags,
+    named: Vec<(Box<str>, u32)>,
+) -> Result<CompiledRegExp, JsError> {
+    let (codepoints, regress_flags) = decode_and_flags(pattern, flags)?;
     let regex = regress::Regex::from_unicode(codepoints.iter().copied(), regress_flags)
         .map_err(|err| invalid_pattern(pattern, flags, &err.to_string()))?;
     #[cfg(test)]
     FULL_REGEX_COMPILES.with(|count| count.set(count.get() + 1));
-    let named = scan_named_groups(pattern, flags.0 & RegExpFlags::UNICODE_SETS != 0);
     Ok(CompiledRegExp {
         regex,
         flags,
@@ -694,15 +646,38 @@ fn compile_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<CompiledRegExp,
     })
 }
 
-fn scan_named_groups(pattern: &[u16], unicode_sets: bool) -> Vec<(Box<str>, u32)> {
-    let mut groups = Vec::new();
-    let mut index = 0usize;
+fn compile_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<CompiledRegExp, JsError> {
+    let named = scan_pattern(pattern, flags.0 & RegExpFlags::UNICODE_SETS != 0).named;
+    compile_named(pattern, flags, named)
+}
+
+/// Named groups and backreferences found by one walk over a pattern.
+pub(super) struct PatternScan {
+    pub named: Vec<(Box<str>, u32)>,
+    pub backrefs: Vec<String>,
+}
+
+pub(super) fn scan_pattern(pattern: &[u16], unicode_sets: bool) -> PatternScan {
+    let mut named = Vec::new();
+    let mut backrefs = Vec::new();
     let mut group_index = 0u32;
     let mut class_depth = 0u32;
+    let mut index = 0usize;
     while index < pattern.len() {
         let unit = pattern[index];
         index += 1;
         if unit == u16::from(b'\\') {
+            if class_depth == 0
+                && pattern.get(index) == Some(&u16::from(b'k'))
+                && pattern.get(index + 1) == Some(&u16::from(b'<'))
+            {
+                let (name, next) = read_group_name(pattern, index + 2);
+                if let Some(name) = name {
+                    backrefs.push(name);
+                }
+                index = next;
+                continue;
+            }
             index = (index + 1).min(pattern.len());
             continue;
         }
@@ -733,18 +708,30 @@ fn scan_named_groups(pattern: &[u16], unicode_sets: bool) -> Vec<(Box<str>, u32)
         if pattern.get(index).copied() != Some(u16::from(b'<')) {
             continue;
         }
-        if matches!(pattern.get(index + 1).copied(), Some(u) if u == u16::from(b'=') || u == u16::from(b'!'))
-        {
+        if matches!(
+            pattern.get(index + 1).copied(),
+            Some(u) if u == u16::from(b'=') || u == u16::from(b'!')
+        ) {
             continue;
         }
         group_index += 1;
         let (name, next_index) = read_group_name(pattern, index + 1);
         if let Some(name) = name {
-            groups.push((name.into(), group_index));
+            named.push((name.into(), group_index));
         }
         index = next_index;
     }
-    groups
+    PatternScan { named, backrefs }
+}
+
+pub(super) fn is_named_group_open(pattern: &[u16], index: usize) -> bool {
+    pattern.get(index) == Some(&u16::from(b'('))
+        && pattern.get(index + 1) == Some(&u16::from(b'?'))
+        && pattern.get(index + 2) == Some(&u16::from(b'<'))
+        && !matches!(
+            pattern.get(index + 3).copied(),
+            Some(u) if u == u16::from(b'=') || u == u16::from(b'!')
+        )
 }
 
 pub(super) fn read_group_name(pattern: &[u16], start: usize) -> (Option<String>, usize) {
@@ -754,17 +741,13 @@ pub(super) fn read_group_name(pattern: &[u16], start: usize) -> (Option<String>,
         let unit = pattern[index];
         index += 1;
         if unit == u16::from(b'>') {
-            let name = if units.is_empty() {
-                None
-            } else {
-                Some(String::from_utf16_lossy(&units))
-            };
+            let name = (!units.is_empty()).then(|| String::from_utf16_lossy(&units));
             return (name, index);
         }
         if unit == u16::from(b'\\') {
             let (code, next) = decode_name_escape(pattern, index);
             if let Some(code) = code {
-                push_group_name_unit(&mut units, code);
+                push_literal_code_point(code, &mut units);
             }
             index = next;
             continue;
@@ -774,52 +757,36 @@ pub(super) fn read_group_name(pattern: &[u16], start: usize) -> (Option<String>,
     (None, index)
 }
 
-pub(super) fn push_group_name_unit(units: &mut Vec<u16>, code: u32) {
-    if code <= 0xFFFF {
-        units.push(code as u16);
-        return;
-    }
-    let adjusted = code - 0x1_0000;
-    units.push(HIGH_SURROGATE_START + ((adjusted >> 10) as u16));
-    units.push(LOW_SURROGATE_START + ((adjusted & 0x3FF) as u16));
-}
-
 pub(super) fn decode_name_escape(pattern: &[u16], index: usize) -> (Option<u32>, usize) {
     if pattern.get(index).copied() != Some(u16::from(b'u')) {
         let next = (index + 1).min(pattern.len());
-        let code = pattern.get(index).map(|&unit| u32::from(unit));
-        return (code, next);
+        return (pattern.get(index).map(|&unit| u32::from(unit)), next);
     }
-    let mut cursor = index + 1;
-    let braced = pattern.get(cursor).copied() == Some(u16::from(b'{'));
-    if braced {
-        cursor += 1;
-    }
-    let mut value = 0u32;
-    let mut digits = 0u8;
-    let mut overflow = false;
+    let braced = pattern.get(index + 1).copied() == Some(u16::from(b'{'));
+    let mut cursor = index + 1 + usize::from(braced);
+    let (mut value, mut digits, mut closed) = (0u32, 0u8, false);
     while let Some(unit) = pattern.get(cursor).copied() {
         if braced && unit == u16::from(b'}') {
             cursor += 1;
-            return ((digits > 0 && !overflow).then_some(value), cursor);
+            closed = true;
+            break;
         }
         let Some(digit) = hex_value(unit) else {
             break;
         };
         value = value.saturating_mul(16).saturating_add(digit);
-        if value > 0x10_FFFF {
-            overflow = true;
-        }
         digits = digits.saturating_add(1);
         cursor += 1;
         if !braced && digits > 4 {
-            return (None, cursor);
+            break;
         }
     }
-    if braced || digits != 4 || overflow {
-        return (None, cursor);
-    }
-    (Some(value), cursor)
+    let valid = if braced {
+        closed && digits > 0
+    } else {
+        digits == 4
+    } && value <= 0x10_FFFF;
+    (valid.then_some(value), cursor)
 }
 
 pub(super) fn hex_value(unit: u16) -> Option<u32> {
@@ -832,45 +799,34 @@ pub(super) fn hex_value(unit: u16) -> Option<u32> {
 }
 
 fn push_code_point_escape(cp: u32, force_alnum: bool, out: &mut Vec<u16>) {
-    if cp == u32::from(b'\\') || is_syntax_character(cp) {
+    if is_syntax_character(cp) {
         out.push(u16::from(b'\\'));
         push_literal_code_point(cp, out);
         return;
     }
-    let named = match cp {
-        0x0009 => Some("\\t"),
-        0x000A => Some("\\n"),
-        0x000B => Some("\\v"),
-        0x000C => Some("\\f"),
-        0x000D => Some("\\r"),
-        _ => None,
-    };
-    if let Some(text) = named {
-        out.extend(text.encode_utf16());
-        return;
-    }
-    if is_regexp_whitespace(cp) {
-        push_hex_escape(
-            out,
-            if cp <= 0xFF {
-                u16::from(b'x')
+    match cp {
+        0x0009 => out.extend("\\t".encode_utf16()),
+        0x000A => out.extend("\\n".encode_utf16()),
+        0x000B => out.extend("\\v".encode_utf16()),
+        0x000C => out.extend("\\f".encode_utf16()),
+        0x000D => out.extend("\\r".encode_utf16()),
+        _ if is_regexp_whitespace(cp) => {
+            let (prefix, digits) = if cp <= 0xFF {
+                (u16::from(b'x'), 2)
             } else {
-                u16::from(b'u')
-            },
-            cp,
-            if cp <= 0xFF { 2 } else { 4 },
-        );
-        return;
-    }
-    if (0x21..=0x7E).contains(&cp) && cp != u32::from(b'_') {
-        if is_ascii_alnum(cp) && !force_alnum {
-            out.push(cp as u16);
-        } else {
-            push_hex_escape(out, u16::from(b'x'), cp, 2);
+                (u16::from(b'u'), 4)
+            };
+            push_hex_escape(out, prefix, cp, digits);
         }
-        return;
+        _ if (0x21..=0x7E).contains(&cp) && cp != u32::from(b'_') => {
+            if is_ascii_alnum(cp) && !force_alnum {
+                out.push(cp as u16);
+            } else {
+                push_hex_escape(out, u16::from(b'x'), cp, 2);
+            }
+        }
+        _ => push_literal_code_point(cp, out),
     }
-    push_literal_code_point(cp, out);
 }
 
 fn is_syntax_character(cp: u32) -> bool {
@@ -889,7 +845,7 @@ fn is_regexp_whitespace(cp: u32) -> bool {
         || matches!(cp, 0x2028 | 0x2029)
 }
 
-fn push_hex_escape(out: &mut Vec<u16>, prefix: u16, value: u32, digits: u8) {
+pub(super) fn push_hex_escape(out: &mut Vec<u16>, prefix: u16, value: u32, digits: u8) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push(u16::from(b'\\'));
     out.push(prefix);

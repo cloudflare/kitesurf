@@ -42,10 +42,10 @@ pub(super) fn split(vm: &mut Vm, rx: V, input: Sid, limit: V) -> R<Option<V>> {
         from = matched.range.end;
     }
     pieces.push(Some(from..size));
-    let pieces = pieces.into_iter();
-    let values =
-        pieces.map(|piece| piece.map_or(V::UNDEFINED, |range| slice_value(vm, input, &range)));
-    let values = values.collect();
+    let values = pieces
+        .into_iter()
+        .map(|piece| piece.map_or(V::UNDEFINED, |range| slice_value(vm, input, &range)))
+        .collect();
     make_array_owned(vm, values).map(Some)
 }
 

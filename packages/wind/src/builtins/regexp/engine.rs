@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::super::R;
-use super::super::regexp_cache::{CompiledRegExp, RegExpMatch, Steps};
+use super::super::regexp_cache::{CompiledRegExp, PatternScan, RegExpMatch, Steps, scan_pattern};
 pub(super) use super::super::regexp_cache::read_group_name;
 use super::backtrack::OwnRegex;
 use crate::heap::{CompiledHandle, Heap, RegExpData};
@@ -233,11 +233,10 @@ pub fn compile_object(
 }
 
 fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
-    let scan = scan_pattern(units, flags);
-    let rewritten = rewrite_named_group_astral(units, flags, !scan.named.is_empty());
-    let source = rewritten.as_deref().unwrap_or(units);
-    let regress = CompiledRegExp::compile(source, flags)?;
-    let own = if has_duplicate_backref(&scan) {
+    let scan = scan_pattern(units, flags.0 & RegExpFlags::UNICODE_SETS != 0);
+    let duplicate = has_duplicate_backref(&scan);
+    let regress = CompiledRegExp::compile_with(units, flags, scan.named)?;
+    let own = if duplicate {
         OwnRegex::compile(units, flags)
     } else {
         None
@@ -245,211 +244,12 @@ fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
     Ok(CompiledPattern { regress, own })
 }
 
-fn is_high_surrogate(unit: u16) -> bool {
-    (0xD800..=0xDBFF).contains(&unit)
-}
-
-fn is_low_surrogate(unit: u16) -> bool {
-    (0xDC00..=0xDFFF).contains(&unit)
-}
-
-fn push_name_escape(out: &mut Vec<u16>, unit: u16) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.extend_from_slice(&[u16::from(b'\\'), u16::from(b'u')]);
-    for shift in (0..4u32).rev() {
-        let nibble = ((u32::from(unit) >> (shift * 4)) & 0xF) as usize;
-        out.push(u16::from(HEX[nibble]));
+fn has_duplicate_backref(scan: &PatternScan) -> bool {
+    let mut names: HashMap<&str, usize> = HashMap::new();
+    for (name, _) in &scan.named {
+        *names.entry(name.as_ref()).or_default() += 1;
     }
-}
-
-fn rewrite_name(units: &[u16], start: usize, out: &mut Vec<u16>) -> (usize, bool) {
-    let mut index = start;
-    let mut changed = false;
-    while index < units.len() {
-        let unit = units[index];
-        index += 1;
-        if unit == u16::from(b'>') {
-            out.push(unit);
-            return (index, changed);
-        }
-        if unit == u16::from(b'\\') {
-            out.push(unit);
-            if let Some(&next) = units.get(index) {
-                out.push(next);
-                index += 1;
-            }
-            continue;
-        }
-        if is_high_surrogate(unit)
-            && let Some(&low) = units.get(index)
-            && is_low_surrogate(low)
-        {
-            push_name_escape(out, unit);
-            push_name_escape(out, low);
-            index += 1;
-            changed = true;
-            continue;
-        }
-        out.push(unit);
-    }
-    (index, changed)
-}
-
-fn is_named_group(units: &[u16], index: usize) -> bool {
-    units.get(index) == Some(&u16::from(b'('))
-        && units.get(index + 1) == Some(&u16::from(b'?'))
-        && units.get(index + 2) == Some(&u16::from(b'<'))
-        && !matches!(units.get(index + 3), Some(&u) if u == u16::from(b'=') || u == u16::from(b'!'))
-}
-
-fn rewrite_named_group_astral(
-    units: &[u16],
-    flags: RegExpFlags,
-    has_named: bool,
-) -> Option<Vec<u16>> {
-    if flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(units.len());
-    let mut index = 0usize;
-    let mut changed = false;
-    let mut class_depth = 0u32;
-    while index < units.len() {
-        let unit = units[index];
-        if unit == u16::from(b'\\') {
-            if class_depth == 0
-                && has_named
-                && units.get(index + 1) == Some(&u16::from(b'k'))
-                && units.get(index + 2) == Some(&u16::from(b'<'))
-            {
-                out.extend_from_slice(&units[index..index + 3]);
-                let (next, name_changed) = rewrite_name(units, index + 3, &mut out);
-                changed |= name_changed;
-                index = next;
-                continue;
-            }
-            out.push(unit);
-            index += 1;
-            if let Some(&next) = units.get(index) {
-                out.push(next);
-                index += 1;
-            }
-            continue;
-        }
-        if class_depth > 0 {
-            if unit == u16::from(b']') {
-                class_depth -= 1;
-            }
-            out.push(unit);
-            index += 1;
-            continue;
-        }
-        if unit == u16::from(b'[') {
-            class_depth = 1;
-            out.push(unit);
-            index += 1;
-            continue;
-        }
-        if is_named_group(units, index) {
-            out.extend_from_slice(&units[index..index + 3]);
-            let (next, name_changed) = rewrite_name(units, index + 3, &mut out);
-            changed |= name_changed;
-            index = next;
-            continue;
-        }
-        out.push(unit);
-        index += 1;
-    }
-    changed.then_some(out)
-}
-
-struct ScanResult {
-    named: Vec<(String, u32)>,
-    backrefs: Vec<Backref>,
-}
-
-struct Backref {
-    name: String,
-}
-
-fn has_duplicate_backref(scan: &ScanResult) -> bool {
-    let mut names: HashMap<&str, Vec<u32>> = HashMap::new();
-    for (name, group) in &scan.named {
-        names.entry(name.as_str()).or_default().push(*group);
-    }
-    scan.backrefs.iter().any(|backref| {
-        names
-            .get(backref.name.as_str())
-            .is_some_and(|groups| groups.len() > 1)
-    })
-}
-
-fn scan_pattern(units: &[u16], flags: RegExpFlags) -> ScanResult {
-    let unicode_sets = flags.0 & RegExpFlags::UNICODE_SETS != 0;
-    let mut named = Vec::new();
-    let mut backrefs = Vec::new();
-    let mut group_count = 0u32;
-    let mut class_depth = 0u32;
-    let mut index = 0usize;
-    while index < units.len() {
-        let unit = units[index];
-        if unit == u16::from(b'\\') {
-            index += 1;
-            if class_depth == 0
-                && units.get(index) == Some(&u16::from(b'k'))
-                && units.get(index + 1) == Some(&u16::from(b'<'))
-            {
-                let (name, next) = read_group_name(units, index + 2);
-                if let Some(name) = name {
-                    backrefs.push(Backref { name });
-                }
-                index = next;
-                continue;
-            }
-            index = (index + 1).min(units.len());
-            continue;
-        }
-        if class_depth > 0 {
-            if unit == u16::from(b']') {
-                class_depth -= 1;
-            } else if unicode_sets && unit == u16::from(b'[') {
-                class_depth += 1;
-            }
-            index += 1;
-            continue;
-        }
-        if unit == u16::from(b'[') {
-            class_depth = 1;
-            index += 1;
-            continue;
-        }
-        if unit != u16::from(b'(') {
-            index += 1;
-            continue;
-        }
-        index += 1;
-        let Some(&next) = units.get(index) else {
-            group_count += 1;
-            continue;
-        };
-        if next != u16::from(b'?') {
-            group_count += 1;
-            continue;
-        }
-        index += 1;
-        if units.get(index) != Some(&u16::from(b'<')) {
-            continue;
-        }
-        if matches!(units.get(index + 1), Some(&u) if u == u16::from(b'=') || u == u16::from(b'!'))
-        {
-            continue;
-        }
-        group_count += 1;
-        let (name, next_index) = read_group_name(units, index + 1);
-        if let Some(name) = name {
-            named.push((name, group_count));
-        }
-        index = next_index;
-    }
-    ScanResult { named, backrefs }
+    scan.backrefs
+        .iter()
+        .any(|name| names.get(name.as_str()).is_some_and(|&count| count > 1))
 }

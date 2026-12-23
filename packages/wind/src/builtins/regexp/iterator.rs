@@ -46,12 +46,9 @@ pub(super) fn install_iterator_proto(vm: &mut Vm, ctor: Oid) -> R<()> {
     Ok(())
 }
 
-fn iterator_proto(vm: &mut Vm, ctor: Oid) -> Option<Oid> {
-    legacy::hidden_get(vm, ctor, PROTO_KEY).and_then(V::as_object)
-}
-
 pub(super) fn create_iterator(vm: &mut Vm, ctor: Oid, state: V) -> R<V> {
-    let proto = iterator_proto(vm, ctor)
+    let proto = legacy::hidden_get(vm, ctor, PROTO_KEY)
+        .and_then(V::as_object)
         .ok_or_else(|| type_err("missing RegExp String Iterator prototype"))?;
     let id = fresh_object(
         vm,

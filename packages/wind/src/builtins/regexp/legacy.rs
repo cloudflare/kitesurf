@@ -163,18 +163,16 @@ fn set_input(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
 
 fn add_accessor(vm: &mut Vm, ctor: Oid, name: &str, getter: NFn, setter: Option<NFn>) {
     let atom = vm.atoms.intern(name);
-    let get_name = vm.atoms.intern(&format!("get {name}"));
-    let get_fn = vm.register_native(get_name, getter);
-    set_function_meta(vm, get_fn, &format!("get {name}"), 0);
-    clear_ctor(vm, get_fn);
-    let set_fn = if let Some(func) = setter {
-        let set_name = vm.atoms.intern(&format!("set {name}"));
-        let native = vm.register_native(set_name, func);
-        set_function_meta(vm, native, &format!("set {name}"), 1);
-        clear_ctor(vm, native);
-        native
-    } else {
-        V::UNDEFINED
+    let display = format!("get {name}");
+    let get_name = vm.atoms.intern(&display);
+    let get_fn = native_function(vm, get_name, &display, getter, 0);
+    let set_fn = match setter {
+        Some(func) => {
+            let display = format!("set {name}");
+            let set_name = vm.atoms.intern(&display);
+            native_function(vm, set_name, &display, func, 1)
+        }
+        None => V::UNDEFINED,
     };
     let raw = vm.heap.header(ctor).aux;
     if let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) {
@@ -240,10 +238,9 @@ pub(super) fn record_match(vm: &mut Vm, rx: V, input: Sid, matched: &RegExpMatch
     let Some(rx_id) = rx.as_object() else {
         return;
     };
-    if vm.heap.kind_of(rx_id) != ObjectKind::RegExp {
-        return;
-    }
-    if vm.heap.proto_of(rx_id) != vm.intrinsics.regexp_proto {
+    if vm.heap.kind_of(rx_id) != ObjectKind::RegExp
+        || vm.heap.proto_of(rx_id) != vm.intrinsics.regexp_proto
+    {
         return;
     }
     let Some(elements) = state_of_realm(vm).and_then(|state| vm.heap.elements_of(state)) else {
@@ -276,13 +273,10 @@ pub(super) fn record_match(vm: &mut Vm, rx: V, input: Sid, matched: &RegExpMatch
 
 pub(super) fn regexp_compile(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     let id = this.as_object().ok_or_else(|| type_err(BAD))?;
-    if vm.heap.kind_of(id) != ObjectKind::RegExp {
-        return Err(type_err(BAD));
-    }
     let Some(proto) = vm.intrinsics.regexp_proto else {
         return Err(type_err(BAD));
     };
-    if vm.heap.proto_of(id) != Some(proto) {
+    if vm.heap.kind_of(id) != ObjectKind::RegExp || vm.heap.proto_of(id) != Some(proto) {
         return Err(type_err(BAD));
     }
     let pattern = arg(args, 0);
