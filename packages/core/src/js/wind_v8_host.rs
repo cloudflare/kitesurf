@@ -48,14 +48,16 @@ pub(crate) use runtime::{
     run_page_jobs, set_code_store, set_promise_rejection_hook, spawn_call_cdp, spawn_eval_cdp,
 };
 
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(thread_local_v2, js_name = globalThis)]
+    static GLOBAL_THIS: wasm_bindgen::JsValue;
+}
+
 /// Returns the page isolate's globalThis. `js_sys::global()` picks `self`, which PageScript sets
 /// to the window proxy, so its own properties would shadow the page's globals.
 pub(crate) fn global_this() -> wasm_bindgen::JsValue {
-    let global = js_sys::global();
-    js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("globalThis"))
-        .ok()
-        .filter(|value| value.is_object())
-        .unwrap_or_else(|| global.into())
+    GLOBAL_THIS.with(Clone::clone)
 }
 
 /// Returns a fresh 64-bit isolate hash seed from the shared xoshiro256++ stream.
