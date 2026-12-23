@@ -9,14 +9,12 @@ use crate::box_tree::BoxTree;
 use crate::fragment::{DetailedGridInfo, FragmentPayload, FragmentTree, LineItem};
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::query::{self, ScrollState};
-use crate::round_grid::RoundBackup;
 use crate::{BoxId, FragmentId, LayoutEngine};
 
 #[derive(Clone, Copy)]
 pub struct LayoutView<'a> {
     fragments: &'a FragmentTree,
     boxes: &'a BoxTree,
-    round_backup: &'a RoundBackup,
     scroll: &'a ScrollState,
 }
 
@@ -25,9 +23,6 @@ pub struct Piece(FragmentId);
 
 #[derive(Clone, Copy)]
 pub struct Rounded(pub PhysicalRect);
-
-#[derive(Clone, Copy)]
-pub struct Exact(pub PhysicalRect);
 
 #[derive(Clone, Copy)]
 pub struct Edges {
@@ -102,7 +97,6 @@ impl LayoutEngine {
         LayoutView {
             fragments: self.fragments(),
             boxes: self.boxes(),
-            round_backup: &self.round_backup,
             scroll: self.scroll(),
         }
     }
@@ -163,16 +157,6 @@ impl<'a> LayoutView<'a> {
     #[inline]
     pub fn border_box(self, piece: Piece) -> Option<Rounded> {
         Some(Rounded(self.fragments.get(piece.0)?.border_rect))
-    }
-
-    #[inline]
-    pub fn border_box_exact(self, piece: Piece) -> Option<Exact> {
-        let fragment = self.fragments.get(piece.0)?;
-        let rect = self
-            .round_backup
-            .unrounded_rect(piece.0)
-            .unwrap_or(fragment.border_rect);
-        Some(Exact(rect))
     }
 
     #[inline]
@@ -245,11 +229,6 @@ impl<'a> LayoutView<'a> {
             rect: line.rect,
             items: self.fragments.line_items(line),
         })
-    }
-
-    #[inline]
-    pub fn boxes(self) -> &'a BoxTree {
-        self.boxes
     }
 
     #[inline]
