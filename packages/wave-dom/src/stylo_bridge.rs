@@ -106,7 +106,9 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     static HINT_CACHE: RefCell<FxHashMap<Box<str>, (usize, bool)>> =
         RefCell::new(FxHashMap::default());
-    static HINT_CACHE_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static STYLE_PASS_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static LAST_LANG_CACHE: Cell<Option<(NodeId, Option<crate::text_buf::InternedStr>)>> =
+        const { Cell::new(None) };
     static PART_COLLECTION_DEPTH: Cell<u32> = const { Cell::new(0) };
     static RESTYLED_LAYOUT_DIRTY: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
     static REPLACED_STYLES: RefCell<Vec<(NodeId, ElementStyles)>> =
@@ -490,29 +492,18 @@ impl<'a> WaveNode<'a> {
 
     fn element_lang(&self) -> Option<&'a str> {
         let doc = self.doc();
-        let mut cur = Some(self.node_id());
-        while let Some(id) = cur {
-            if let Some(el) = doc.element(id) {
-                if let Some(v) = el.attr_ns(
-                    &doc.attr_pool,
-                    &doc.strings,
-                    &local_name!("lang"),
-                    NamespaceId::Xml,
-                ) {
-                    return Some(v);
-                }
-                if matches!(
-                    el.ns,
-                    NamespaceId::Html | NamespaceId::Svg | NamespaceId::MathMl
-                ) {
-                    if let Some(v) = el.attr(&doc.attr_pool, &doc.strings, &local_name!("lang")) {
-                        return Some(v);
-                    }
+        if STYLE_PASS_ACTIVE.get() {
+            if let Some((id, cached)) = LAST_LANG_CACHE.get() {
+                if id == self.id {
+                    return cached.map(|value| doc.strings.get(value));
                 }
             }
-            cur = parent_or_host_element(doc, id);
         }
-        None
+        let found = element_lang_interned(doc, self.id);
+        if STYLE_PASS_ACTIVE.get() {
+            LAST_LANG_CACHE.set(Some((self.id, found)));
+        }
+        found.map(|value| doc.strings.get(value))
     }
 
     fn matches_lang(&self, arg: &str) -> bool {
@@ -597,6 +588,52 @@ impl<'a> WaveNode<'a> {
         );
         (fast_key, self.sharing_flags(doc, el, shared))
     }
+}
+
+fn element_lang_interned(doc: &Document, start: NodeId) -> Option<crate::text_buf::InternedStr> {
+    let lang_name = local_name!("lang");
+    let mut cur = Some(start);
+    while let Some(id) = cur {
+        let Some(links) = doc.links(id) else {
+            break;
+        };
+        if links.kind == NodeKind::Element {
+            if let Some(el) = doc.element(id) {
+                let accepts = matches!(
+                    el.ns,
+                    NamespaceId::Html | NamespaceId::Svg | NamespaceId::MathMl
+                );
+                let mut plain = None;
+                for attr in el.attrs(&doc.attr_pool) {
+                    if attr.local != lang_name {
+                        continue;
+                    }
+                    if attr.ns == NamespaceId::Xml {
+                        return Some(attr.value);
+                    }
+                    if attr.ns == NamespaceId::None && accepts {
+                        plain = Some(attr.value);
+                    }
+                }
+                if plain.is_some() {
+                    return plain;
+                }
+            }
+        }
+        let Some(parent) = links.parent else {
+            break;
+        };
+        if doc.has_shadow_roots() {
+            cur = match doc.links(parent).map(|links| links.kind) {
+                Some(NodeKind::ShadowRoot) => doc.shadow_root_data(parent).map(|data| data.host),
+                Some(NodeKind::Element) => Some(parent),
+                _ => None,
+            };
+        } else {
+            cur = Some(parent);
+        }
+    }
+    None
 }
 
 /// The element `dir` and `lang` inherit from: HTML follows the light tree and steps from a shadow
@@ -1046,14 +1083,15 @@ impl HintCacheGuard {
     fn enter() -> Self {
         HINT_BLOCKS.with(|blocks| blocks.borrow_mut().clear());
         HINT_CACHE.with(|cache| cache.borrow_mut().clear());
-        HINT_CACHE_ACTIVE.set(true);
+        LAST_LANG_CACHE.set(None);
+        STYLE_PASS_ACTIVE.set(true);
         Self
     }
 }
 
 impl Drop for HintCacheGuard {
     fn drop(&mut self) {
-        HINT_CACHE_ACTIVE.set(false);
+        STYLE_PASS_ACTIVE.set(false);
     }
 }
 
@@ -1062,7 +1100,7 @@ fn cached_style_block(
     doc: &Document,
     css: &str,
 ) -> (ServoArc<Locked<PropertyDeclarationBlock>>, bool) {
-    if HINT_CACHE_ACTIVE.get() {
+    if STYLE_PASS_ACTIVE.get() {
         if let Some((index, empty)) = HINT_CACHE.with(|cache| cache.borrow().get(css).copied()) {
             if let Some(arc) = HINT_BLOCKS.with(|blocks| blocks.borrow().get(index).cloned()) {
                 return (arc, empty);
@@ -1078,7 +1116,7 @@ fn cached_style_block(
     );
     let empty = block.is_empty();
     let arc = ServoArc::new(doc.shared_lock.wrap(block));
-    if HINT_CACHE_ACTIVE.get() {
+    if STYLE_PASS_ACTIVE.get() {
         let index = HINT_BLOCKS.with(|blocks| {
             let mut blocks = blocks.borrow_mut();
             let index = blocks.len();
@@ -1098,7 +1136,7 @@ where
     if empty {
         return;
     }
-    if !HINT_CACHE_ACTIVE.get() {
+    if !STYLE_PASS_ACTIVE.get() {
         HINT_BLOCKS.with(|blocks| blocks.borrow_mut().push(arc.clone()));
     }
     let ptr: *const Locked<PropertyDeclarationBlock> = &*arc;
@@ -1264,24 +1302,19 @@ impl<'a> selectors::Element for WaveNode<'a> {
     #[inline(always)]
     fn prev_sibling_element(&self) -> Option<Self> {
         let doc = self.doc();
-        let id = self.id;
-        let links = doc.links(id)?;
-        let first = links
-            .parent
-            .and_then(|parent| doc.links(parent))
-            .and_then(|parent| parent.first_child)?;
-        let mut cur = if first == id { None } else { links.prev_sibling_raw };
-        while let Some(cid) = cur {
-            let clinks = doc.links(cid)?;
+        let mut after = self.id;
+        let mut cur = doc.links(after)?.prev_sibling_raw?;
+        loop {
+            let clinks = doc.links(cur)?;
+            if clinks.next_sibling != Some(after) {
+                return None;
+            }
             if clinks.kind == NodeKind::Element {
-                return Some(self.node(cid));
+                return Some(self.node(cur));
             }
-            if cid == first {
-                break;
-            }
-            cur = clinks.prev_sibling_raw;
+            after = cur;
+            cur = clinks.prev_sibling_raw?;
         }
-        None
     }
     #[inline(always)]
     fn next_sibling_element(&self) -> Option<Self> {
