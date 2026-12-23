@@ -9,7 +9,7 @@ use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::grid::resolve_non_pct;
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentTree, LayoutCache};
-use crate::geometry::{Direction, LogicalSize, PhysicalRect, WritingMode};
+use crate::geometry::{LogicalSize, PhysicalRect, WritingMode};
 use crate::style_extract::{AlignValue, BoxStyle, LengthPctAuto};
 use crate::{BoxId, LayoutEngine};
 use wave_dom::Document;
@@ -38,6 +38,9 @@ impl ItemSizes for Answers<'_, '_> {
     }
     fn is_grid(&self, n: usize) -> bool {
         self.kinds[n] == BoxKind::Grid
+    }
+    fn reads_height(&self, n: usize) -> bool {
+        self.ctx.reads_own_height(self.children[n].0, &self.space)
     }
     fn intrinsic(&mut self, n: usize, block: Option<f32>) -> (f32, f32) {
         self.intrinsic += 1;

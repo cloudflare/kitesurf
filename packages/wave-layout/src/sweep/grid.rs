@@ -10,7 +10,7 @@ use crate::fc::grid::{
     item_row_tracks, logical, logical_margins, offsets, place, positions_aligned, relative_offset,
     resolve_axis, resolve_non_pct, row_span_basis, rows_are_fixed, size_tracks, span_size,
     track_count, track_pct, tracks_from_defs, Axis, Contribution, Item, ItemSet, OptMargins,
-    MAX_TRACKS,
+    Sizing, MAX_TRACKS,
 };
 use crate::geometry::{Direction, PhysicalRect, WritingMode};
 use crate::style_extract::{
@@ -49,6 +49,7 @@ pub(super) trait ItemSizes {
     fn is_replaced(&self, item: usize) -> bool;
     fn is_table(&self, item: usize) -> bool;
     fn is_grid(&self, item: usize) -> bool;
+    fn reads_height(&self, item: usize) -> bool;
     /// Intrinsic content sizes with the percentage block basis the old contribution uses.
     fn intrinsic(&mut self, item: usize, block: Option<f32>) -> (f32, f32);
     /// Layout at a content inline size, grid area, content block size and whether it is definite.
@@ -90,9 +91,19 @@ struct Laid {
     rect_height: f32,
 }
 
+#[derive(Clone, Copy)]
+struct TrialInfo {
+    inline: f32,
+    area_inline: f32,
+    outer: f32,
+    size: ItemSize,
+}
+
 #[derive(Default)]
 pub(super) struct Grid {
     items: Vec<Item>,
+    bases: Vec<Option<f32>>,
+    trials: Vec<Option<TrialInfo>>,
     laid: Vec<Laid>,
     inline_entries: Vec<(usize, AlignValue, usize, f32, f32)>,
     row_entries: Vec<(usize, WritingMode, bool, f32, f32, usize)>,
@@ -373,6 +384,8 @@ impl Grid {
     ) -> Result<f32, Refusal> {
         check(s)?;
         self.items.clear();
+        self.bases.clear();
+        self.trials.clear();
         self.laid.clear();
         self.inline_entries.clear();
         self.row_entries.clear();
@@ -411,15 +424,14 @@ impl Grid {
                 let block_basis = row_span_basis(&fixed_rows, row_start, row.span, rg);
                 (col, row, block_basis)
             };
-            let (min_content, max_content) = q.intrinsic(n, block_basis);
-            let c = q.style(n);
+            self.bases.push(block_basis);
             self.items.push(Item {
                 id: BoxId::from_index(n as u32).ok_or(Refusal::Overflow)?,
                 col,
                 row,
                 x: 0,
                 y: 0,
-                contribution: contribution(c, min_content, max_content, block_basis, mode, dir),
+                contribution: Contribution::default(),
                 skip_cols: false,
                 skip_rows: false,
                 overflow_line: None,
@@ -466,6 +478,43 @@ impl Grid {
             });
             size.rows = max_end.max(ro + row_defs.len()).clamp(1, MAX_TRACKS);
         }
+        let ctracks = tracks_from_defs(
+            &col_defs,
+            auto_tracks(s, Axis::Columns),
+            size.cols,
+            co,
+            Some(width),
+        );
+        let rtracks =
+            tracks_from_defs(&row_defs, auto_tracks(s, Axis::Rows), size.rows, ro, height);
+        for n in 0..self.items.len() {
+            let c = q.style(n);
+            let inline_value = axis_value(c, mode, Axis::Columns);
+            let preferred = inline_value
+                .resolve(None)
+                .filter(|v| v.is_finite())
+                .is_some();
+            let fixed_tracks = {
+                let i = &self.items[n];
+                let start = i.x;
+                let end = start.saturating_add(i.col.span).min(ctracks.len());
+                start < end
+                    && ctracks[start..end].iter().all(|t| {
+                        matches!(t.min, Sizing::Fixed(_)) && matches!(t.max, Sizing::Fixed(_))
+                    })
+            };
+            let needs = !preferred && !fixed_tracks;
+            let base = self.bases[n];
+            let (min_content, max_content) = if needs {
+                q.intrinsic(n, base)
+            } else {
+                (0.0, 0.0)
+            };
+            let c = q.style(n);
+            self.items[n].contribution = contribution(c, min_content, max_content, base, mode, dir);
+        }
+        self.trials.clear();
+        self.trials.resize(self.items.len(), None);
         for n in 0..self.items.len() {
             let (col, span) = (self.items[n].x, self.items[n].col.span);
             let c = q.style(n);
@@ -519,15 +568,6 @@ impl Grid {
             self.items[idx].contribution.baseline_i = gb + gr;
         }
         self.inline_entries.clear();
-        let ctracks = tracks_from_defs(
-            &col_defs,
-            auto_tracks(s, Axis::Columns),
-            size.cols,
-            co,
-            Some(width),
-        );
-        let rtracks =
-            tracks_from_defs(&row_defs, auto_tracks(s, Axis::Rows), size.rows, ro, height);
         let cols = size_tracks(
             ctracks,
             ItemSet {
@@ -581,6 +621,12 @@ impl Grid {
                 .ok_or(Refusal::Missing)?;
             let content_h = (size.block - ib).max(0.0);
             let outer = content_h.max(min_b).min(max_b) + ib + mt + mb;
+            self.trials[n] = Some(TrialInfo {
+                inline: content_inline,
+                area_inline: aw,
+                outer,
+                size,
+            });
             let contrib = &mut self.items[n].contribution;
             contrib.min_b = contrib.min_b.max(outer);
             contrib.max_b = contrib.max_b.max(outer);
@@ -810,9 +856,21 @@ impl Grid {
                 };
             let stretched_block = bh.is_none() && aa == AlignValue::Stretch && bc == 0 && auto_b;
             let height_definite = bh.is_some() || stretched_block;
-            let laid = q
-                .at(n, wi, (aw, ah), Some(hb), height_definite)
-                .ok_or(Refusal::Missing)?;
+            let kept = if auto_b && !q.reads_height(n) {
+                self.trials[n]
+                    .filter(|t| {
+                        t.inline == wi && t.area_inline == aw && (!stretched_block || t.outer == ah)
+                    })
+                    .map(|t| t.size)
+            } else {
+                None
+            };
+            let laid = match kept {
+                Some(size) => size,
+                None => q
+                    .at(n, wi, (aw, ah), Some(hb), height_definite)
+                    .ok_or(Refusal::Missing)?,
+            };
             let c = q.style(n);
             let border_i = wi + ii;
             let last = align_i == AlignValue::LastBaseline;
