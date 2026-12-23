@@ -408,3 +408,106 @@ fn reflect_set_through_a_proxy_still_follows_the_specification() {
         check(source);
     }
 }
+
+#[test]
+fn cached_handler_and_array_targets_follow_mutations() {
+    for source in [
+        "const log = [];
+         class H {
+             get(t, k, r) { log.push('get ' + String(k)); return Reflect.get(t, k, r) }
+             set(t, k, v, r) { log.push('set ' + String(k)); return Reflect.set(t, k, v, r) }
+             has(t, k) { log.push('has ' + String(k)); return Reflect.has(t, k) }
+         }
+         const target = { a: 1 }, handler = new H(), p = new Proxy(target, handler);
+         let sum = 0;
+         for (let i = 0; i < 3; i++) {
+             sum += p.a;
+             if (i === 0) H.prototype.get = function (t, k) { log.push('new get ' + String(k)); return 10 };
+         }
+         Reflect.set(target, 'a', 2, p);
+         const beforeDefine = log.length;
+         H.prototype.defineProperty = function (t, k, d) {
+             log.push('define ' + String(k)); return Reflect.defineProperty(t, k, d) };
+         const defined = Reflect.set(target, 'a', 3, p);
+         const afterDefine = log.length;
+         delete H.prototype.defineProperty;
+         const plain = Reflect.set(target, 'a', 4, p);
+         return sum === 21 && target.a === 4 && defined && plain && afterDefine === beforeDefine + 1
+             && log[0] === 'get a' && log[1] === 'new get a' && log[2] === 'new get a'
+             && log[beforeDefine] === 'define a'",
+        "const arr = [1, 2], log = [];
+         const p = new Proxy(arr, {
+             get(t, k, r) { log.push('get ' + String(k)); return Reflect.get(t, k, r) },
+             set(t, k, v, r) { log.push('set ' + String(k)); return Reflect.set(t, k, v, r) },
+             has(t, k) { log.push('has ' + String(k)); return Reflect.has(t, k) } });
+         const read = p[0] + p[1] + p.length;
+         p[0] = 5;
+         const updated = arr[0] === 5 && p[0] === 5 && ('1' in p) && !('5' in p);
+         const holes = [1, , 3];
+         Array.prototype[1] = 'proto';
+         const hp = new Proxy(holes, {
+             get(t, k, r) { return Reflect.get(t, k, r) },
+             has(t, k) { return Reflect.has(t, k) } });
+         const inherited = hp[1] === 'proto' && ('1' in hp);
+         delete Array.prototype[1];
+         return read === 5 && updated && inherited && log.includes('get 0') && log.includes('set 0')
+             && log.includes('has 1')",
+        "const arr = [1, 2];
+         const p = new Proxy(arr, {
+             get: (t, k) => k === 'length' ? t.length : 5,
+             set: () => true,
+             has: () => false });
+         Object.freeze(arr);
+         const frozenChecks = name(() => p[0]) === 'TypeError'
+             && name(() => { p[0] = 7 }) === 'TypeError'
+             && name(() => '0' in p) === 'TypeError'
+             && p.length === 2;
+         const fixed = [1, 2];
+         Object.defineProperty(fixed, 0, { configurable: false, writable: false, value: 9 });
+         const q = new Proxy(fixed, { get: () => 5, set: () => true, has: () => false });
+         const fixedChecks = name(() => q[0]) === 'TypeError'
+             && name(() => { q[0] = 7 }) === 'TypeError'
+             && name(() => '0' in q) === 'TypeError'
+             && fixed[0] === 9 && q[1] === 5;
+         return frozenChecks && fixedChecks",
+        "const pass = new Proxy(Object.create({ a: undefined }), {});
+         return ('a' in pass) === true && ('b' in pass) === false && pass.a === undefined
+             && Reflect.has(pass, 'a') === true && Reflect.has(pass, 'b') === false
+             && Reflect.get(pass, 'a') === undefined && Reflect.get(pass, 'missing') === undefined",
+        "const plain = new Proxy({}, { get() { try { return 'a' } finally {} } });
+         const replaced = new Proxy({}, { get() { try { return 'a' } finally { return 'b' } } });
+         return plain.x === 'a' && replaced.x === 'b'",
+        "const seen = [];
+         const p = new Proxy({ a: 1 }, {
+             get(t, k) { seen.push(arguments.length, arguments[1]); return t[k] },
+             set(t, k, v) { seen.push(arguments.length, arguments[1]); t[k] = v; return true },
+             has(t, k) { seen.push(arguments.length, arguments[1]); return k in t } });
+         const read = p.a;
+         p.b = 2;
+         const present = 'a' in p, calls = seen.join();
+         return read === 1 && present && p.b === 2 && calls === '3,a,4,b,2,a'",
+        "const loose = new Proxy({}, { set: () => false });
+         const strict = new Proxy({}, { set: () => false });
+         loose.a = 1;
+         let message = '';
+         try { (function () { 'use strict'; strict.a = 1 })() } catch (e) { message = e.message }
+         return Object.hasOwn(loose, 'a') === false && message.includes('trap returned falsish for property')
+             && message.includes(\"'a'\")",
+    ] {
+        check(source);
+    }
+    check_single_loop(
+        "const fin = new Proxy({}, { get() { try { return 1 } finally { return 2 } } });
+         const args = new Proxy({ a: 3 }, { get(t, k) { return arguments.length === 3 ? t[k] : 0 } });
+         const loose = new Proxy({}, { set: () => false });
+         const strict = new Proxy({}, { set: () => false });
+         function f(n) { let sum = 0, caught = 0;
+             for (let i = 0; i < n; i++) {
+                 sum += fin.x + args.a;
+                 loose.a = i;
+                 try { (function () { 'use strict'; strict.a = i })() } catch (e) { caught++ }
+             }
+             return sum + ':' + caught }",
+        "250:50",
+    );
+}

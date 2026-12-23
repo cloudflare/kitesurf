@@ -10,15 +10,14 @@ use crate::value::Value;
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{
     FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE,
-    FRAME_IS_ROUND, FRAME_IS_SAMPLED, FRAME_IS_SUPER, FRAME_IS_TRAP, NO_RESULT,
+    FRAME_IS_ROUND, FRAME_IS_SAMPLED, FRAME_IS_STRICT, FRAME_IS_SUPER, FRAME_IS_TRAP, NO_RESULT,
 };
 use super::super::{Vm, exception, upvalue};
 use super::{chunk_is_derived_ctor, instance};
 
-/// Frames that return to Rust, where the loop ends, and those whose value a built-in or the check
-/// after a trap needs first. Both of these can create objects, which only the slow path expects.
-const LEAVES_LOOP: u16 =
-    FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_IS_TRAP | FRAME_IS_ROUND;
+/// Frames that return to Rust, where the loop ends, and those whose value a built-in needs
+/// first. Both can allocate or yield in ways that only the slow path expects.
+const LEAVES_LOOP: u16 = FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_IS_ROUND;
 
 /// Returns `value` to a caller in the same loop, and tells the loop where to continue. `None`
 /// leaves everything as it was, and `return_value` takes over.
@@ -29,7 +28,7 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> Option<Resume> {
     };
     let (caller, frame) = (*caller, *frame);
     let mut value = value;
-    if frame.flags & (LEAVES_LOOP | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD) != 0 {
+    if frame.flags & (LEAVES_LOOP | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_TRAP) != 0 {
         if frame.flags & LEAVES_LOOP != 0 {
             return None;
         }
@@ -53,6 +52,13 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Option<Value> {
     let &[.., caller, frame] = vm.frames.as_slice() else {
         return None;
     };
+    if frame.has_flag(FRAME_IS_TRAP) {
+        if frame.has_cold() {
+            return None;
+        }
+        let strict = caller.has_flag(FRAME_IS_STRICT);
+        return super::trap::finish_trap_fast(vm, strict, frame.reg_base, frame.argc, value);
+    }
     if frame.has_cold() {
         let cold = vm.cold_frames.get(frame.cold_idx as usize)?;
         if cold.pending_completion.is_some() {

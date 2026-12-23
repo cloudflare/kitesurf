@@ -8,13 +8,13 @@
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
+use crate::heap::{FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 
 use super::Vm;
 use super::call_cold::{is_private_atom, private_raw_atom};
-use super::ic::place;
+use super::ic::{inherited, may_add, place};
 use super::property::{add_property, close_gap, own_private, read_own_slot, write_own_slot};
 use super::property_cold::{atom_index, convert_to_dict};
 
@@ -46,6 +46,21 @@ fn accepts_writes(flags: PropertyFlags) -> bool {
     flags.is_writable() && !flags.is_accessor()
 }
 
+#[inline(always)]
+fn own_with_header(
+    vm: &Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    atom: Atom,
+) -> Option<(PropertyFlags, Value)> {
+    if header.shape == ShapeId::DICT {
+        let entry = vm.heap.dicts.get_raw(header.aux)?.get(atom)?;
+        return Some((entry.flags, entry.value));
+    }
+    let slot = vm.heap.shapes.lookup(header.shape, atom)?;
+    Some((slot.flags, read_own_slot(vm, id, header, slot.offset)))
+}
+
 /// Reads a property of `id` or its prototypes, or finds that there is none. The outer `None`
 /// means that a getter or an exotic object has to decide.
 pub(crate) fn read(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Option<Value>> {
@@ -58,13 +73,93 @@ pub(crate) fn read(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Option<Value>> {
         if !holds_by_name(vm, header, atom) {
             return None;
         }
-        if let Some((flags, value, _)) = own_private(vm, id, atom) {
+        if let Some((flags, value)) = own_with_header(vm, id, header, atom) {
             let plain = !flags.is_accessor() && !value.is_empty();
             return plain.then_some(Some(value));
         }
         current = header.proto;
     }
     Some(None)
+}
+
+fn read_dense_array(vm: &mut Vm, header: ObjHeader, atom: Atom) -> Option<Value> {
+    if atom == Atom::LENGTH {
+        let len = header
+            .elements
+            .map_or(0, |elements| vm.heap.elements.len(elements));
+        return Some(Value::from_u32(len));
+    }
+    if let Some(index) = atom_index(vm, atom) {
+        let value = header
+            .elements
+            .and_then(|elements| vm.heap.elements.get_elem(elements, index))?;
+        return (!value.is_empty()).then_some(value);
+    }
+    let Some(proto) = header.proto else {
+        return Some(Value::UNDEFINED);
+    };
+    let found = inherited(vm, proto, atom);
+    (!found.is_empty()).then_some(found)
+}
+
+/// Reads a data property of `id` directly and caches inherited prototype-chain hits.
+/// Returns `None` when an accessor, exotic object, or array hole needs the general path.
+pub(crate) fn read_cached(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Value> {
+    if is_private_atom(atom) {
+        return None;
+    }
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
+        return read_dense_array(vm, header, atom);
+    }
+    if !holds_by_name(vm, header, atom) {
+        return None;
+    }
+    if let Some((flags, value)) = own_with_header(vm, id, header, atom) {
+        let plain = !flags.is_accessor() && !value.is_empty();
+        return plain.then_some(value);
+    }
+    let Some(proto) = header.proto else {
+        return Some(Value::UNDEFINED);
+    };
+    let found = inherited(vm, proto, atom);
+    (!found.is_empty()).then_some(found)
+}
+
+fn has_dense_array(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
+    if atom == Atom::LENGTH {
+        return true;
+    }
+    atom_index(vm, atom)
+        .and_then(|index| vm.heap.elements.get_elem(header.elements?, index))
+        .is_some_and(|value| !value.is_empty())
+}
+
+/// Reports whether `id` or its prototypes own `atom` without calling traps, distinguishing
+/// an existing `undefined` property from a missing one. `None` leaves it to the slow path.
+pub(crate) fn has_cached(vm: &Vm, id: ObjectId, atom: Atom) -> Option<bool> {
+    if is_private_atom(atom) {
+        return None;
+    }
+    let mut current = Some(id);
+    while let Some(id) = current {
+        let header = vm.heap.header(id);
+        if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
+            if has_dense_array(vm, header, atom) {
+                return Some(true);
+            }
+            current = header.proto;
+            continue;
+        }
+        if !holds_by_name(vm, header, atom) {
+            return None;
+        }
+        if let Some((_, value)) = own_with_header(vm, id, header, atom) {
+            return (!value.is_empty()).then_some(true);
+        }
+        current = header.proto;
+    }
+    Some(false)
 }
 
 /// Whether `target` has a property of its own called `key`, or `None` when it is not plain or
@@ -92,11 +187,32 @@ pub(crate) fn has_own(vm: &mut Vm, target: Value, key: Value) -> Option<bool> {
 /// Whether the own property `atom` of `target` leaves a proxy trap free to answer anything.
 /// Only properties that cannot be configured restrict the answer.
 pub(crate) fn allows_any_answer(vm: &Vm, target: Value, atom: Atom) -> bool {
-    target.as_object().is_some_and(|id| {
-        holds_by_name(vm, vm.heap.header(id), atom)
-            && own_private(vm, id, atom)
-                .is_none_or(|(flags, _, _)| flags.contains(PropertyFlags::CONFIGURABLE))
-    })
+    let Some(id) = target.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
+        return header.flags & (FLAG_FROZEN | FLAG_SEALED) == 0 && atom != Atom::LENGTH;
+    }
+    if !holds_by_name(vm, header, atom) {
+        return false;
+    }
+    if header.shape == ShapeId::EMPTY {
+        return true;
+    }
+    let flags = if header.shape == ShapeId::DICT {
+        vm.heap
+            .dicts
+            .get_raw(header.aux)
+            .and_then(|dict| dict.get(atom))
+            .map(|entry| entry.flags)
+    } else {
+        vm.heap
+            .shapes
+            .lookup(header.shape, atom)
+            .map(|slot| slot.flags)
+    };
+    flags.is_none_or(|flags| flags.contains(PropertyFlags::CONFIGURABLE))
 }
 
 /// Assigns `value` when that calls nothing and is allowed. Otherwise it returns false and has
@@ -110,7 +226,7 @@ pub(crate) fn assign(vm: &mut Vm, id: ObjectId, atom: Atom, value: Value) -> boo
         return written;
     }
     header.is_extensible()
-        && adds_freely(vm, header.proto, atom)
+        && (may_add(vm, header.proto, atom) || adds_freely(vm, header.proto, atom))
         && add_property(vm, id, atom, PropertyFlags::DEFAULT, value).is_ok()
 }
 
