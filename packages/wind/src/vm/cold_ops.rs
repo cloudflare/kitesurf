@@ -591,8 +591,9 @@ fn run_ext_inner(
             Err(error.into())
         }
         ExtOp::GetArgumentsLength => {
-            let argc = vm.frames.last().map_or(0, |frame| i32::from(frame.argc));
-            Ok(put(vm, base, reg, Value::from_i32(argc)))
+            let result =
+                super::arguments::get_length(vm, host, base, args.arg0, args.payload, instr_pc);
+            Ok(apply_result(vm, result, base, reg))
         }
         ExtOp::GetArgument => {
             let list_reg = (args.arg0 >> 8) as u8;

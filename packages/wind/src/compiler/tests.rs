@@ -40,6 +40,7 @@ mod ordinary_code;
 mod optional_calls;
 mod private_names;
 mod register_reuse;
+mod rest_params;
 mod spill;
 mod super_home;
 mod swap_restore;
@@ -106,7 +107,7 @@ fn eval_both(source: &str) -> String {
 }
 
 fn compile_source(source: &str) -> Result<(ChunkArena, AtomTable, ChunkId), crate::error::JsError> {
-    let mut atoms = AtomTable::new();
+    let mut atoms = AtomTable::with_known_names();
     let program = parse_script(source, &mut atoms, false)?;
     let mut heap = Heap::new();
     let mut chunks = ChunkArena::new();

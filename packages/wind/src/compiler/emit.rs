@@ -80,6 +80,16 @@ pub(crate) struct Fixup {
     pub kind: FixupKind,
 }
 
+/// Kept rest parameter whose elements stay in frame registers until materialized.
+/// When `length_only` is set, `obj_reg` directly holds the integer rest length.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VirtualRest {
+    pub atom: Atom,
+    pub leading: u8,
+    pub obj_reg: u8,
+    pub length_only: bool,
+}
+
 /// Per-function emission state on the compiler stack.
 pub(crate) struct FuncCtx {
     pub parent: Option<usize>,
@@ -117,6 +127,7 @@ pub(crate) struct FuncCtx {
     /// call needs it, or 0 when the function starts by making one.
     pub kept_arguments: u8,
     pub arguments_length_reg: Option<u8>,
+    pub virtual_rest: Option<VirtualRest>,
     pub eval: crate::compiler::dynamic_scope::EvalState,
     /// The statements of a function. Looking for them among all functions of a large bundle,
     /// once for each function with a constant, would take longer than compiling it.
@@ -193,6 +204,7 @@ impl FuncCtx {
             param_count: 0,
             kept_arguments: 0,
             arguments_length_reg: None,
+            virtual_rest: None,
             eval: Default::default(),
             body: Range::EMPTY,
             source_span: Span::default(),

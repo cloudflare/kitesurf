@@ -215,6 +215,14 @@ impl<'a> Compiler<'a> {
         } else {
             self.emit_callee(callee, base, span)?;
         }
+        if !self.is_direct_eval_callee(callee)
+            && let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids)
+        {
+            self.emit_rest_spread_call(base, prefix, rest, false, span)?;
+            self.emit_mov(dst, base, span);
+            self.free_temps(mark);
+            return Ok(());
+        }
         self.emit_call_args(base + 2, arg_ids, true, span)?;
         if self.is_direct_eval_callee(callee) {
             self.emit_direct_eval(base, argc as u8, true, span)?;
@@ -475,6 +483,9 @@ impl<'a> Compiler<'a> {
         };
         self.compile_expr_to(object, base + 1)?;
         self.emit_atom_get(base, base + 1, atom, true, span)?;
+        if let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids) {
+            return self.emit_rest_spread_call(base, prefix, rest, false, span);
+        }
         self.emit_call_args(base + 2, arg_ids, true, span)?;
         let argc = arg_ids.len() as u16;
         let payload = (base + 2) as u32 | ((argc as u32) << 8);
@@ -601,6 +612,9 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         self.compile_expr_to(callee, base)?;
+        if has_spread && let Some((prefix, rest)) = self.trailing_virtual_rest(args) {
+            return self.emit_rest_spread_call(base, prefix, rest, true, span);
+        }
         self.emit_call_args(base + 1, args, has_spread, span)?;
         if has_spread {
             let payload = (base + 1) as u32 | ((argc as u32) << 8);

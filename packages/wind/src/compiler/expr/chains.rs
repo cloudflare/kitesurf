@@ -152,6 +152,8 @@ impl<'a> Compiler<'a> {
             if matches!(self.arena.expr(object).kind, ExprKind::Super)
                 || self.is_arguments_length(cur)
                 || self.is_indexed_arguments(cur)
+                || self.virtual_rest_length(cur).is_some()
+                || self.is_indexed_rest(cur)
             {
                 break;
             }

@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ExtOp, Opcode, PrimKind, SCOPE_FROM_CLOSURE};
-use crate::compiler::emit::Compiler;
+use crate::compiler::emit::{Compiler, VirtualRest};
 use crate::compiler::function::{ParamKind, ParamPlan};
 use crate::compiler::scope::{
     Binding, BindingKind, LexDecls, NameList, TRACKED, analyze_params, declare_param_names,
@@ -16,7 +16,7 @@ use crate::compiler::scope::{
 };
 use crate::error::Span;
 use crate::parser::PError as JsError;
-use crate::parser::ast::{ExprId, ExprKind, FunctionAst, LazyBits, MemberProp, PatId, PatKind};
+use crate::parser::ast::{ExprId, ExprKind, FnId, FunctionAst, LazyBits, MemberProp, PatId, PatKind};
 
 /// Every call of the function clears these registers, so there should not be many of them.
 /// Longer argument lists are rare, and still work with an object.
@@ -262,6 +262,201 @@ impl<'a> Compiler<'a> {
         };
         self.emit_ext(ExtOp::GetArgument, header, u32::from(key_reg), span);
         self.free_temps(mark);
+        Ok(())
+    }
+
+    pub(super) fn setup_virtual_rest(
+        &mut self,
+        fn_id: FnId,
+        plans: &[ParamPlan],
+        uses_arguments: bool,
+        spill_params: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if uses_arguments || spill_params {
+            return Ok(());
+        }
+        let func = &self.arena.functions[fn_id.0 as usize];
+        if func.is_generator || func.is_async || func.has_direct_eval {
+            return Ok(());
+        }
+        let Some((last, leading_plans)) = plans.split_last() else {
+            return Ok(());
+        };
+        let ParamKind::Rest(leading) = last.kind else {
+            return Ok(());
+        };
+        if leading > 64
+            || !leading_plans
+                .iter()
+                .all(|p| matches!(p.kind, ParamKind::Simple))
+        {
+            return Ok(());
+        }
+        let PatKind::Rest(inner) = self.arena.pat(last.pat).kind else {
+            return Ok(());
+        };
+        let PatKind::Ident(rest_atom) = self.arena.pat(inner).kind else {
+            return Ok(());
+        };
+        if func.name == Some(rest_atom) {
+            return Ok(());
+        }
+        match self.rest_param_use(fn_id, rest_atom) {
+            super::rest_use::RestUse::Array => Ok(()),
+            super::rest_use::RestUse::LengthOnly => {
+                self.ctx_mut().virtual_rest = Some(VirtualRest {
+                    atom: rest_atom,
+                    leading: leading as u8,
+                    obj_reg: last.slot,
+                    length_only: true,
+                });
+                Ok(())
+            }
+            super::rest_use::RestUse::Kept => {
+                self.alloc_hidden_locals(KEPT_ARGUMENTS - 1, span)?;
+                let obj_reg = self.alloc_hidden_local(span)?;
+                self.bind_param_name(rest_atom, obj_reg)?;
+                self.ctx_mut().virtual_rest = Some(VirtualRest {
+                    atom: rest_atom,
+                    leading: leading as u8,
+                    obj_reg,
+                    length_only: false,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn emit_rest_entry(&mut self, slot: u8, leading: u16, span: Span) {
+        if let Some(rest) = self.ctx().virtual_rest {
+            let mode = if rest.length_only {
+                crate::compiler::bytecode::REST_LENGTH_ONLY
+            } else {
+                rest.leading + KEPT_ARGUMENTS as u8
+            };
+            let arg0 = u16::from(rest.obj_reg) | (u16::from(mode) << 8);
+            self.emit_ext(ExtOp::RestParams, arg0, u32::from(rest.leading), span);
+            return;
+        }
+        self.emit_ext(ExtOp::RestParams, u16::from(slot), u32::from(leading), span);
+    }
+
+    pub(crate) fn is_virtual_rest_ident(&self, expr: ExprId) -> Option<VirtualRest> {
+        let rest = self.ctx().virtual_rest?;
+        let inner = crate::compiler::expr::unwrap_paren(self.arena, expr);
+        matches!(
+            self.arena.expr(inner).kind,
+            ExprKind::Identifier(name) if name == rest.atom
+        )
+        .then_some(rest)
+    }
+
+    pub(crate) fn virtual_rest_length(&self, expr: ExprId) -> Option<VirtualRest> {
+        let ExprKind::Member {
+            object,
+            property: MemberProp::Ident(atom),
+            optional: false,
+        } = self.arena.expr(expr).kind
+        else {
+            return None;
+        };
+        (atom == Atom::LENGTH)
+            .then(|| self.is_virtual_rest_ident(object))
+            .flatten()
+    }
+
+    pub(crate) fn is_indexed_rest(&self, expr: ExprId) -> bool {
+        let ExprKind::Member {
+            object,
+            property: MemberProp::Expr(_),
+            optional: false,
+        } = self.arena.expr(expr).kind
+        else {
+            return false;
+        };
+        self.is_virtual_rest_ident(object)
+            .is_some_and(|rest| !rest.length_only)
+    }
+
+    pub(crate) fn trailing_virtual_rest<'b>(
+        &self,
+        arg_ids: &'b [ExprId],
+    ) -> Option<(&'b [ExprId], VirtualRest)> {
+        let rest = self.ctx().virtual_rest.filter(|rest| !rest.length_only)?;
+        let (&last, prefix) = arg_ids.split_last()?;
+        let ExprKind::Spread { arg } = self.arena.expr(last).kind else {
+            return None;
+        };
+        self.is_virtual_rest_ident(arg)?;
+        if prefix
+            .iter()
+            .any(|&id| matches!(self.arena.expr(id).kind, ExprKind::Spread { .. }))
+        {
+            return None;
+        }
+        Some((prefix, rest))
+    }
+
+    pub(crate) fn emit_get_rest_element(
+        &mut self,
+        dst: u8,
+        rest: VirtualRest,
+        key_expr: ExprId,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let header = u16::from(dst) | (u16::from(rest.obj_reg) << 8);
+        let rest_bits = crate::vm::arguments::ARG_REST | (u32::from(rest.leading) << 23);
+        if let Some(value) = self.const_expr_value(key_expr)
+            && let Some(index) = value.as_i32()
+            && (0..=i32::from(u16::MAX)).contains(&index)
+        {
+            let payload = rest_bits | crate::vm::arguments::ARG_INDEX_IMM | (index as u32);
+            self.emit_ext(ExtOp::GetArgument, header, payload, span);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let key_reg = match self.try_direct_local(key_expr)? {
+            Some(reg) => reg,
+            None => {
+                let tmp = self.alloc_temp(span)?;
+                self.compile_expr_to(key_expr, tmp)?;
+                tmp
+            }
+        };
+        self.emit_ext(
+            ExtOp::GetArgument,
+            header,
+            rest_bits | u32::from(key_reg),
+            span,
+        );
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    pub(crate) fn emit_rest_spread_call(
+        &mut self,
+        base: u8,
+        prefix: &[ExprId],
+        rest: VirtualRest,
+        construct: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let first = base + if construct { 1 } else { 2 };
+        for (index, &arg) in prefix.iter().enumerate() {
+            self.compile_expr_to(arg, first + index as u8)?;
+        }
+        let arg0 = u16::from(base) | (u16::from(rest.obj_reg) << 8);
+        let payload = u32::from(first)
+            | (u32::from(prefix.len() as u8) << 8)
+            | (u32::from(crate::compiler::bytecode::SPREAD_REST_MODE) << 16)
+            | (u32::from(rest.leading) << 24);
+        let op = if construct {
+            ExtOp::ConstructSpread
+        } else {
+            ExtOp::CallSpread
+        };
+        self.emit_ext(op, arg0, payload, span);
         Ok(())
     }
 

@@ -316,7 +316,7 @@ mod iter_gen;
 pub use iter_gen::plain_array_items;
 pub(crate) use iter_gen::{
     array_from_registers, array_from_spread, array_from_values, array_from_window,
-    collect_window_values, new_array, object_with, short_template, spread_arguments,
+    collect_window_values, new_array, object_with, short_template, spread_arguments, spread_value,
     template_concat_window,
 };
 

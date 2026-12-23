@@ -233,6 +233,12 @@ impl<'a> Compiler<'a> {
         }
         let base = self.alloc_temps(2 + argc, span)?;
         self.emit_super_callee(base, property, span)?;
+        if has_spread && let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids) {
+            self.emit_rest_spread_call(base, prefix, rest, false, span)?;
+            self.emit_mov(dst, base, span);
+            self.free_temps(mark);
+            return Ok(());
+        }
         self.emit_call_args(base + 2, arg_ids, has_spread, span)?;
         if has_spread {
             let payload = (base + 2) as u32 | ((argc as u32) << 8);

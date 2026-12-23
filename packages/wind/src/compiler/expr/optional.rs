@@ -73,7 +73,11 @@ impl Compiler<'_> {
         let _guard = crate::nesting::guard()?;
         let node = self.arena.expr(expr);
         let span = node.span;
-        if self.is_arguments_length(expr) || self.is_indexed_arguments(expr) {
+        if self.is_arguments_length(expr)
+            || self.is_indexed_arguments(expr)
+            || self.virtual_rest_length(expr).is_some()
+            || self.is_indexed_rest(expr)
+        {
             return self.compile_expr_to(expr, dst);
         }
         match node.kind {

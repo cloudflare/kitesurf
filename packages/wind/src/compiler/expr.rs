@@ -189,6 +189,17 @@ impl<'a> Compiler<'a> {
                 init_pos,
                 needs_tdz,
             } => {
+                if let Some(rest) = self.ctx().virtual_rest
+                    && rest.atom == atom
+                    && !rest.length_only
+                {
+                    let header = u16::from(rest.obj_reg) | (u16::from(REST_MATERIALIZE) << 8);
+                    self.emit_ext(ExtOp::RestParams, header, u32::from(rest.leading), span);
+                    if dst != rest.obj_reg {
+                        self.emit_mov(dst, rest.obj_reg, span);
+                    }
+                    return Ok(());
+                }
                 self.maybe_check_tdz(kind, init_pos, needs_tdz, at, reg, span);
                 self.emit_mov(dst, reg, span);
             }
@@ -621,27 +632,37 @@ impl<'a> Compiler<'a> {
         let id = unwrap_paren(self.arena, expr);
         let node = self.arena.expr(id);
         match node.kind {
-            ExprKind::Identifier(atom) => match self.resolve_name(atom)? {
-                Resolved::Local {
-                    reg,
-                    kind,
-                    init_pos,
-                    needs_tdz,
-                } => {
-                    self.maybe_check_tdz(
+            ExprKind::Identifier(atom) => {
+                if self.ctx().virtual_rest.is_some_and(|r| r.atom == atom) {
+                    return Ok(None);
+                }
+                match self.resolve_name(atom)? {
+                    Resolved::Local {
+                        reg,
                         kind,
                         init_pos,
                         needs_tdz,
-                        node.span.start,
-                        reg,
-                        node.span,
-                    );
-                    Ok(Some(reg))
+                    } => {
+                        self.maybe_check_tdz(
+                            kind,
+                            init_pos,
+                            needs_tdz,
+                            node.span.start,
+                            reg,
+                            node.span,
+                        );
+                        Ok(Some(reg))
+                    }
+                    _ => Ok(None),
                 }
-                _ => Ok(None),
-            },
+            }
             ExprKind::Member { .. } if self.is_arguments_length(id) => {
                 Ok(self.ctx().arguments_length_reg)
+            }
+            ExprKind::Member { .. }
+                if self.virtual_rest_length(id).is_some_and(|r| r.length_only) =>
+            {
+                Ok(self.ctx().virtual_rest.map(|r| r.obj_reg))
             }
             ExprKind::This => {
                 if self.ctx().checks_uninitialized_this && !self.ctx().this_initialized {
@@ -857,6 +878,25 @@ impl<'a> Compiler<'a> {
             }
             return Ok(());
         }
+        if let MemberProp::Ident(atom) = property
+            && atom == Atom::LENGTH
+            && let Some(rest) = self.is_virtual_rest_ident(object)
+        {
+            if rest.length_only {
+                if dst != rest.obj_reg {
+                    self.emit_mov(dst, rest.obj_reg, span);
+                }
+                return Ok(());
+            }
+            let header = u16::from(dst) | (u16::from(rest.obj_reg) << 8);
+            self.emit_ext(
+                ExtOp::GetArgumentsLength,
+                header,
+                u32::from(rest.leading),
+                span,
+            );
+            return Ok(());
+        }
         if matches!(self.arena.expr(object).kind, ExprKind::Super) {
             return self.emit_super_member_get(dst, property, span);
         }
@@ -872,6 +912,11 @@ impl<'a> Compiler<'a> {
             MemberProp::Expr(key_expr) => {
                 if let Some(list_reg) = self.indexed_arguments_reg(object) {
                     return self.emit_get_argument(dst, list_reg, key_expr, span);
+                }
+                if let Some(rest) = self.is_virtual_rest_ident(object)
+                    && !rest.length_only
+                {
+                    return self.emit_get_rest_element(dst, rest, key_expr, span);
                 }
                 self.emit_element(dst, (object, key_expr), false, span, span)
             }

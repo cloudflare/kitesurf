@@ -7,6 +7,7 @@
 use super::super::call::{call_ic, construct_ic};
 use super::super::{ExtOutcome, iter};
 use super::{ExtArgs, Step, holder_array_values, read_reg, set_dest};
+use crate::compiler::bytecode::SPREAD_REST_MODE;
 use crate::host::HostHooks;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -19,6 +20,9 @@ pub(super) fn call_spread(
     construct: bool,
     instr_pc: u32,
 ) -> Step {
+    if args.b2() == SPREAD_REST_MODE {
+        return call_spread_rest(vm, host, base, args, construct, instr_pc);
+    }
     let callee = read_reg(vm, base, args.reg0());
     let receiver = if construct {
         Value::UNDEFINED
@@ -34,6 +38,99 @@ pub(super) fn call_spread(
     if let Some(outcome) = call_in_window(vm, host, base, args, construct, &flattened, instr_pc) {
         return Ok(outcome);
     }
+    let result = if construct {
+        super::super::call::construct_value(vm, host, callee, &flattened)
+    } else {
+        vm.call_value(callee, receiver, &flattened, host)
+    };
+    set_dest(vm, base + usize::from(args.reg0()), result?);
+    Ok(ExtOutcome::Continue)
+}
+
+fn call_spread_rest(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+    construct: bool,
+    instr_pc: u32,
+) -> Step {
+    let Some(frame) = vm.frames.last().copied() else {
+        return Ok(ExtOutcome::Unhandled);
+    };
+    let rest_obj = read_reg(vm, base, (args.arg0 >> 8) as u8);
+    if rest_obj.is_undefined() && iter::arrays_are_intact(vm) {
+        let leading = usize::from(args.b3());
+        let rest_count = usize::from(frame.argc).saturating_sub(leading);
+        let prefix = usize::from(args.b1());
+        let first = usize::from(args.b0());
+        let total = prefix + rest_count;
+        let end = first + total;
+        if end <= usize::from(u8::MAX) {
+            vm.claim_registers(base + end);
+            copy_rest_regs(vm, base + 1 + leading, base + first + prefix, rest_count);
+            let resume_pc = instr_pc + 2;
+            let ran = if construct {
+                construct_ic(vm, host, args.reg0(), total as u8, instr_pc, resume_pc)
+            } else {
+                call_ic(vm, host, args.reg0(), total as u8, instr_pc, resume_pc)
+            };
+            return Ok(ran.into());
+        }
+    }
+    call_spread_rest_slow(vm, host, base, frame, args, construct, instr_pc)
+}
+
+#[inline(always)]
+fn copy_rest_regs(vm: &mut Vm, src: usize, dst: usize, count: usize) {
+    match count {
+        0 => {}
+        1 => vm.regs[dst] = vm.regs[src],
+        2 => {
+            let a0 = vm.regs[src];
+            let a1 = vm.regs[src + 1];
+            vm.regs[dst] = a0;
+            vm.regs[dst + 1] = a1;
+        }
+        _ => vm.regs.copy_within(src..src + count, dst),
+    }
+}
+
+#[inline(never)]
+fn call_spread_rest_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    frame: crate::vm::frame::CallFrame,
+    args: ExtArgs,
+    construct: bool,
+    instr_pc: u32,
+) -> Step {
+    let rest_obj_reg = (args.arg0 >> 8) as u8;
+    let mut rest_obj = read_reg(vm, base, rest_obj_reg);
+    if rest_obj.is_undefined() {
+        let end = base + 1 + usize::from(frame.argc);
+        let start = (base + 1 + usize::from(args.b3())).min(end);
+        rest_obj = iter::array_from_registers(vm, start..end);
+        set_dest(vm, base + usize::from(rest_obj_reg), rest_obj);
+    }
+    let spread = iter::spread_value(vm, host, rest_obj)?;
+    let first = usize::from(args.b0());
+    let prefix = usize::from(args.b1());
+    let mut flattened = Vec::with_capacity(prefix + spread.len());
+    if let Some(slice) = vm.regs.get(base + first..base + first + prefix) {
+        flattened.extend_from_slice(slice);
+    }
+    flattened.extend_from_slice(&spread);
+    if let Some(outcome) = call_in_window(vm, host, base, args, construct, &flattened, instr_pc) {
+        return Ok(outcome);
+    }
+    let callee = read_reg(vm, base, args.reg0());
+    let receiver = if construct {
+        Value::UNDEFINED
+    } else {
+        read_reg(vm, base, args.reg0().saturating_add(1))
+    };
     let result = if construct {
         super::super::call::construct_value(vm, host, callee, &flattened)
     } else {
