@@ -257,16 +257,6 @@ fn buffer_receiver(vm: &Vm, this: Value, shared: bool) -> R<ObjectId> {
     Ok(id)
 }
 
-fn named_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, name: &str) -> Option<ObjectId> {
-    let atom = vm.atoms.intern(name);
-    let ctor = vm.global_binding(atom).map(|binding| binding.value);
-    let ctor = ctor.filter(|value| value.is_object())?;
-    let proto_atom = crate::atom::Atom::PROTOTYPE;
-    get_property(vm, host, ctor, proto_atom)
-        .ok()
-        .and_then(|value| value.as_object())
-}
-
 /// ToIndex that keeps the full 2^53 - 1 range for buffer lengths.
 fn to_index_wide(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> {
     const MAX_INDEX: f64 = 9_007_199_254_740_991.0;
@@ -337,7 +327,7 @@ pub(super) fn sab_ctor(
         to_index_wide(vm, host, arg(args, 0))?
     };
     let max = max_option(vm, host, arg(args, 1), len)?;
-    let default = named_proto(vm, host, "SharedArrayBuffer");
+    let default = vm.intrinsics.shared_array_buffer_proto;
     let proto = ctor_or_super_proto(vm, host, this, TAG_SAB, default)?;
     let len = u32::try_from(len).map_err(|_| re("SharedArrayBuffer allocation failed"))?;
     let max = match max {

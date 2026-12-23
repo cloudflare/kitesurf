@@ -207,7 +207,7 @@ pub fn push_dense(elements: &mut ElementsKind, values: &[Value]) -> Option<u32> 
         elements.set(len, *value);
         return Some(new_len);
     }
-    splice_dense(elements, len, 0, values).map(|_| new_len)
+    splice_dense(elements, len, 0, values, u64::from(len)).map(|_| new_len)
 }
 
 /// Pops the last dense element, mapping a trailing hole to `undefined`.
@@ -233,7 +233,8 @@ pub fn shift_dense(elements: &mut ElementsKind) -> Option<Value> {
 /// Prepends dense values, preserving or widening storage; returns the new length.
 pub fn unshift_dense(elements: &mut ElementsKind, values: &[Value]) -> Option<u32> {
     let new_len = u32::try_from(elements.len() as usize + values.len()).ok()?;
-    splice_dense(elements, 0, 0, values).map(|_| new_len)
+    let current_len = u64::from(elements.len());
+    splice_dense(elements, 0, 0, values, current_len).map(|_| new_len)
 }
 
 /// Replaces `[start, start + delete_count)` with `items`, returning deleted elements.
@@ -242,7 +243,11 @@ pub fn splice_dense(
     start: u32,
     delete_count: u32,
     items: &[Value],
+    len: u64,
 ) -> Option<ElementsKind> {
+    if u64::from(elements.len()) != len {
+        return None;
+    }
     let len = elements.len();
     let begin = start.min(len);
     let end = begin.saturating_add(delete_count).min(len);
@@ -964,28 +969,28 @@ mod tests {
         assert_eq!(unshift_dense(&mut floats, &[Value::NULL]), Some(2));
         assert_values(&floats, &[Value::NULL, Value::from_f64(1.0)]);
         let mut values = ints(&[1, 2, 3, 4]);
-        let deleted = splice_dense(&mut values, 1, 2, &i32_values(&[9])).unwrap();
+        let deleted = splice_dense(&mut values, 1, 2, &i32_values(&[9]), 4).unwrap();
         assert_i32(&deleted, &[2, 3]);
         assert_i32(&values, &[1, 9, 4]);
-        let deleted = splice_dense(&mut values, 0, 0, &i32_values(&[0, 1])).unwrap();
+        let deleted = splice_dense(&mut values, 0, 0, &i32_values(&[0, 1]), 3).unwrap();
         assert_i32(&deleted, &[]);
         assert_i32(&values, &[0, 1, 1, 9, 4]);
-        let deleted = splice_dense(&mut values, 2, 1, &[Value::from_f64(2.5)]).unwrap();
+        let deleted = splice_dense(&mut values, 2, 1, &[Value::from_f64(2.5)], 5).unwrap();
         assert_i32(&deleted, &[1]);
         assert_f64(&values, &[0.0, 1.0, 2.5, 9.0, 4.0]);
-        let deleted = splice_dense(&mut values, 4, 5, &[Value::TRUE]).unwrap();
+        let deleted = splice_dense(&mut values, 4, 5, &[Value::TRUE], 5).unwrap();
         assert_f64(&deleted, &[4.0]);
         let mut expected = vec![Value::from_f64(0.0), Value::from_f64(1.0)];
         expected.extend([Value::from_f64(2.5), Value::from_f64(9.0), Value::TRUE]);
         assert_values(&values, &expected);
         let mut values = packed(&[Value::from_i32(1), Value::EMPTY, Value::from_i32(3)]);
-        let deleted = splice_dense(&mut values, 0, 2, &[Value::NULL]).unwrap();
+        let deleted = splice_dense(&mut values, 0, 2, &[Value::NULL], 3).unwrap();
         assert_values(&deleted, &[Value::from_i32(1), Value::EMPTY]);
         assert_values(&values, &[Value::NULL, Value::from_i32(3)]);
         let mut empty = ElementsKind::Empty;
-        let deleted = splice_dense(&mut empty, 0, 0, &i32_values(&[5])).unwrap();
+        let deleted = splice_dense(&mut empty, 0, 0, &i32_values(&[5]), 0).unwrap();
         assert!(matches!(deleted, ElementsKind::Empty));
         assert_i32(&empty, &[5]);
-        assert!(splice_dense(&mut sparse(), 0, 0, &[]).is_none());
+        assert!(splice_dense(&mut sparse(), 0, 0, &[], 0).is_none());
     }
 }

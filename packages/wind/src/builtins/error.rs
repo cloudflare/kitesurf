@@ -103,6 +103,20 @@ fn proto_of(vm: &mut Vm, host: Host<'_>, this: Value, label: &str) -> R<ObjectId
             }
         }
     }
+    let intrinsic = match label {
+        "Error" => vm.intrinsics.error_proto,
+        "TypeError" => vm.intrinsics.type_error_proto,
+        "RangeError" => vm.intrinsics.range_error_proto,
+        "ReferenceError" => vm.intrinsics.reference_error_proto,
+        "SyntaxError" => vm.intrinsics.syntax_error_proto,
+        "EvalError" => vm.intrinsics.eval_error_proto,
+        "URIError" => vm.intrinsics.uri_error_proto,
+        "AggregateError" => vm.intrinsics.promise.aggregate_error_proto,
+        _ => None,
+    };
+    if let Some(proto) = intrinsic {
+        return Ok(proto);
+    }
     if let Some(ctor) = get_global(vm, label) {
         let proto_atom = Atom::PROTOTYPE;
         let proto = get_property(vm, host, ctor, proto_atom)?;

@@ -74,7 +74,7 @@ pub(super) fn array_from(
         vm.root_temp(mapfn);
         vm.root_temp(this_arg);
         vm.root_temp(this);
-        let iterator_atom = symbol_property_atom(vm, host, "iterator", SYMBOL_ITERATOR.0);
+        let iterator_atom = Atom::from_symbol(SYMBOL_ITERATOR);
         let method = get_property(vm, host, items, iterator_atom)?;
         if !method.is_nullish() && !is_callable(vm, method) {
             return Err(err(

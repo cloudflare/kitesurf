@@ -21,7 +21,7 @@ pub(crate) use iterable_fast::array_fast_path_ok;
 pub(crate) use weak::for_each_iterable;
 
 use crate::atom::Atom;
-use crate::builtins::symbol::SYMBOL_SPECIES;
+use crate::builtins::symbol::{SYMBOL_ITERATOR, SYMBOL_SPECIES};
 use crate::builtins::{
     FALSE, R, TRUE, arg, ctor, err, fresh_object, make_array_owned, method, to_bool, to_num,
     with_roots,
@@ -34,9 +34,8 @@ use crate::vm::{NativeFnPtr, Vm, array_from_values, get_property, set_element, w
 use keyed::{canonical_key, clear, lookup, map_store, next_entry, remove, set_add_value, size};
 use weak::{
     ACCESSOR_FLAGS, HIDDEN_ITER_PROTO, Host, MAP_ENTRIES, MAP_KEYS, MAP_VALUES, METHOD_FLAGS,
-    SET_ENTRIES, SET_VALUES, create_dict_proto, ctor_proto, current_iterator_symbol, define_method,
-    global_proto, hidden_slot_atom, is_callable_value, require_new, set_dict_entry, this_payload,
-    weak_map_store,
+    SET_ENTRIES, SET_VALUES, create_dict_proto, ctor_proto, define_method, global_proto,
+    hidden_slot_atom, is_callable_value, require_new, set_dict_entry, this_payload, weak_map_store,
 };
 
 type MapEntry = (Value, Value);
@@ -383,7 +382,10 @@ fn map_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
             "Map.groupBy callback is not callable",
         ));
     }
-    let proto = global_proto(vm, host, "Map")?;
+    let proto = vm
+        .intrinsics
+        .map_proto
+        .ok_or_else(|| err(ErrorKind::InternalError, "Map prototype missing"))?;
     let base = vm.enter_roots();
     let map_value = alloc_map_instance(vm, proto);
     vm.root_temp(map_value);
@@ -469,8 +471,11 @@ fn record_has(vm: &mut Vm, host: Host<'_>, record: &SetRecord, value: Value) -> 
 
 /// The result is a rooted object from the start, so the collector traces the values it holds
 /// while the other collection's methods run.
-fn result_set(vm: &mut Vm, host: Host<'_>, data: SetData) -> R<(Value, u32)> {
-    let proto = global_proto(vm, host, "Set")?;
+fn result_set(vm: &mut Vm, _host: Host<'_>, data: SetData) -> R<(Value, u32)> {
+    let proto = vm
+        .intrinsics
+        .set_proto
+        .ok_or_else(|| err(ErrorKind::InternalError, "Set prototype missing"))?;
     let result = alloc_set_instance(vm, proto, data);
     vm.root_temp(result);
     let payload = set_this_payload(vm, result, "Set.prototype.values")?;
@@ -491,7 +496,11 @@ fn set_this_payload(vm: &Vm, this: Value, method: &'static str) -> R<u32> {
 fn for_each_live_set(vm: &mut Vm, payload: u32, mut f: impl FnMut(&mut Vm, Value) -> R<bool>) -> R<bool> {
     let mut cursor = 0;
     while let Some(value) = next_entry(vm, payload, &mut cursor) {
-        if !f(vm, value)? { return Ok(false); }
+        let roots = vm.heap.roots.len();
+        vm.root_temp(value);
+        let keep = f(vm, value);
+        vm.heap.roots.truncate(roots);
+        if !keep? { return Ok(false); }
     }
     Ok(true)
 }
@@ -502,8 +511,11 @@ fn start_record_keys(vm: &mut Vm, host: Host<'_>, record: &SetRecord) -> R<(Valu
     if iterator.as_object().is_none() {
         return Err(err(ErrorKind::TypeError, "Set-like keys did not return an object"));
     }
-    let next = weak::iterator_next(vm, host, iterator)?;
-    Ok((iterator, next))
+    with_roots(vm, |vm| {
+        vm.root_temp(iterator);
+        let next = weak::iterator_next(vm, host, iterator)?;
+        Ok((iterator, next))
+    })
 }
 
 #[rustfmt::skip]
@@ -757,15 +769,17 @@ fn add_named_method(vm: &mut Vm, proto: ObjectId, name: &str, func: NativeFnPtr,
 fn install_all(vm: &mut Vm) {
     let base = vm.enter_roots();
     let mut host = crate::DefaultHost;
-    let sym = current_iterator_symbol(vm, &mut host);
+    let sym = SYMBOL_ITERATOR;
     let object_proto = vm.intrinsics.object_proto;
     let root = |vm: &mut Vm, id: ObjectId| {
         vm.root_temp(Value::from_object(id));
     };
     let map_proto = create_dict_proto(vm, object_proto);
     root(vm, map_proto);
+    vm.intrinsics.map_proto = Some(map_proto);
     let set_proto = create_dict_proto(vm, object_proto);
     root(vm, set_proto);
+    vm.intrinsics.set_proto = Some(set_proto);
     let prototype_atom = crate::atom::Atom::PROTOTYPE;
     let iterator_proto = crate::builtins::object::get_global(vm, "Iterator")
         .and_then(|value| get_property(vm, &mut host, value, prototype_atom).ok())

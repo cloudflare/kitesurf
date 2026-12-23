@@ -17,7 +17,7 @@ const IMPLEMENTATION: &str = "\0ks_array_from_async_impl";
 
 /// The first parameters of the prelude, as paths from the global object. They are read while the
 /// realm is built, because a page can replace all of them before it calls `Array.fromAsync`.
-const INTRINSICS: [&[&str]; 8] = [
+const INTRINSICS: [&[&str]; 10] = [
     &["Function", "prototype", "call"],
     &["Symbol", "asyncIterator"],
     &["Symbol", "iterator"],
@@ -26,12 +26,14 @@ const INTRINSICS: [&[&str]; 8] = [
     &["Object", "defineProperty"],
     &["Object", "getOwnPropertyDescriptor"],
     &["TypeError"],
+    &["Math", "floor"],
+    &["globalThis"],
 ];
 
 const FROM_ASYNC_PRELUDE: &str = r#"(function(
   functionCall, asyncIteratorSymbol, iteratorSymbol, IntrinsicArray, ObjectCtor,
   objectDefineProperty, objectGetOwnPropertyDescriptor, TypeErrorCtor,
-  isConstructor, isSloppy, constructIntrinsic, promiseIntrinsic
+  mathFloor, globalObject, isConstructor, isSloppy, constructIntrinsic, promiseIntrinsic
 ) {
   "use strict";
   function invoke(fn, thisArg, first, second, third) {
@@ -61,7 +63,7 @@ const FROM_ASYNC_PRELUDE: &str = r#"(function(
       return thisArg;
     }
     if (thisArg === undefined || thisArg === null) {
-      return globalThis;
+      return globalObject;
     }
     if (typeof thisArg !== "object" && typeof thisArg !== "function") {
       return ObjectCtor(thisArg);
@@ -89,7 +91,7 @@ const FROM_ASYNC_PRELUDE: &str = r#"(function(
     if (number === Infinity) {
       return 9007199254740991;
     }
-    var integer = Math.floor(number);
+    var integer = mathFloor(number);
     return integer > 9007199254740991 ? 9007199254740991 : integer;
   }
   function arrayLikeLength(value) {

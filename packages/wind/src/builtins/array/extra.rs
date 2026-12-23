@@ -611,12 +611,12 @@ fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
         return result;
     }
     let this = to_object(vm, host, this)?;
-    let len = length_of(vm, host, this)?;
-    let start = normalize_index_u64(vm, host, arg(args, 0), len, 0)?;
-    let end = normalize_index_u64(vm, host, arg(args, 1), len, len)?;
-    let count = end.saturating_sub(start);
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        let len = length_of(vm, host, this)?;
+        let start = normalize_index_u64(vm, host, arg(args, 0), len, 0)?;
+        let end = normalize_index_u64(vm, host, arg(args, 1), len, len)?;
+        let count = end.saturating_sub(start);
         let species = species_info(vm, host, this)?;
         let target = construct_species(vm, host, species, count)?;
         if let Some(result) = target {
@@ -634,7 +634,7 @@ fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
         if count > u64::from(u32::MAX) {
             return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
-        ops::slice_to_array(vm, host, this, start, end)
+        ops::slice_to_array(vm, host, this, start, end, len)
     })
 }
 
@@ -648,7 +648,7 @@ fn is_concat_spreadable(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, item: Value) 
     if !item.is_object() {
         return Ok(false);
     }
-    let atom = symbol_property_atom(vm, host, "isConcatSpreadable", SYMBOL_CONCAT_SPREADABLE.0);
+    let atom = Atom::from_symbol(SYMBOL_CONCAT_SPREADABLE);
     let spread = get_property(vm, host, item, atom)?;
     if !spread.is_undefined() {
         return Ok(to_bool(vm, spread));
@@ -695,6 +695,7 @@ fn concat_item_into(
     target: Option<Value>,
     values: &mut Vec<Value>,
     next: &mut u64,
+    more: bool,
 ) -> R<()> {
     if !is_concat_spreadable(vm, host, item)? {
         return concat_store(vm, host, target, values, next, item, false);
@@ -706,6 +707,8 @@ fn concat_item_into(
     if target.is_none()
         && let Some(kind) = dense_concat_kind(vm, item, len)
     {
+        let first = values.len();
+        let holds_values = matches!(kind, ElementsKind::PackedValues(_));
         match kind {
             ElementsKind::PackedValues(data) => values.extend_from_slice(data),
             ElementsKind::PackedI32(data) => {
@@ -715,6 +718,12 @@ fn concat_item_into(
                 values.extend(data.iter().map(|&value| Value::from_f64(value)));
             }
             _ => {}
+        }
+        if more && holds_values {
+            // A getter of a later argument can empty this array and collect.
+            for &value in values[first..].iter().filter(|value| value.is_gc_managed()) {
+                vm.root_temp(value);
+            }
         }
         *next = next
             .checked_add(len)
@@ -769,9 +778,18 @@ fn array_concat(
         }
         let mut values: Vec<Value> = Vec::new();
         let mut next = 0u64;
-        concat_item_into(vm, host, this, target, &mut values, &mut next)?;
-        for &item in args {
-            concat_item_into(vm, host, item, target, &mut values, &mut next)?;
+        concat_item_into(
+            vm,
+            host,
+            this,
+            target,
+            &mut values,
+            &mut next,
+            !args.is_empty(),
+        )?;
+        for (index, &item) in args.iter().enumerate() {
+            let more = index + 1 < args.len();
+            concat_item_into(vm, host, item, target, &mut values, &mut next, more)?;
         }
         match target {
             Some(result) => {

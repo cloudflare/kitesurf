@@ -50,12 +50,7 @@ pub(super) fn hidden_put(vm: &mut Vm, id: Oid, key: &str, value: V) {
 }
 
 pub(super) fn intrinsic_ctor(vm: &mut Vm) -> Option<Oid> {
-    let global_atom = vm.atoms.intern("RegExp");
-    if let Some(binding) = vm.global_binding(global_atom)
-        && let Some(id) = binding.value.as_object()
-        && vm.heap.kind_of(id) == ObjectKind::NativeFn
-        && hidden_get(vm, id, STATE_KEY).is_some()
-    {
+    if let Some(id) = vm.intrinsics.regexp_ctor {
         return Some(id);
     }
     let proto = vm.intrinsics.regexp_proto?;

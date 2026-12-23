@@ -172,8 +172,8 @@ fn raw_json_native(
     let text = vm.heap.strings.to_rust_string_lossy(text_id);
     validate_raw_json(&text)?;
     let text_value = Value::from_string(text_id);
-    vm.root_temp(text_value);
     with_roots(vm, |vm| {
+        vm.root_temp(text_value);
         let id = fresh_object(
             vm,
             ObjectKind::Ordinary,
@@ -232,15 +232,14 @@ fn internalize(
     reviver: Value,
     sources: &JsonSources,
 ) -> R<Value> {
-    if !vm.enter_stack_guard(0) {
+    let Some(guard) = crate::vm::NativeCallGuard::enter_weighted(vm, 0) else {
         return Err(err(
             ErrorKind::RangeError,
             "Maximum call stack size exceeded",
         ));
-    }
-    let result = internalize_value(vm, host, holder, name, reviver, sources);
-    vm.leave_stack_guard(0);
-    result
+    };
+    let vm = &mut *guard.vm;
+    internalize_value(vm, host, holder, name, reviver, sources)
 }
 
 fn internalize_value(
@@ -258,6 +257,7 @@ fn internalize_value(
             let length = length_of(vm, host, value)?;
             let mut index = 0u64;
             while index < length {
+                let roots = vm.heap.roots.len();
                 let key = sval(vm, &index.to_string());
                 vm.root_temp(key);
                 let updated = internalize(vm, host, value, key, reviver, sources)?;
@@ -267,6 +267,7 @@ fn internalize_value(
                 } else {
                     create_json_property(vm, host, value, key, updated)?;
                 }
+                vm.heap.roots.truncate(roots);
                 index += 1;
             }
         } else {
@@ -292,6 +293,7 @@ fn internalize_value(
             indexed.sort_by_key(|(index, _)| *index);
             let ordered = indexed.into_iter().map(|(_, key)| key).chain(named);
             for key in ordered {
+                let roots = vm.heap.roots.len();
                 let updated = internalize(vm, host, value, key, reviver, sources)?;
                 vm.root_temp(updated);
                 if updated.is_undefined() {
@@ -299,6 +301,7 @@ fn internalize_value(
                 } else {
                     create_json_property(vm, host, value, key, updated)?;
                 }
+                vm.heap.roots.truncate(roots);
             }
         }
     }
@@ -593,6 +596,7 @@ fn serialize_array(
     let mut out = String::from("[");
     let mut index = 0u64;
     while index < length {
+        let roots = vm.heap.roots.len();
         if index > 0 {
             out.push(',');
         }
@@ -604,6 +608,7 @@ fn serialize_array(
             Some(text) => out.push_str(&text),
             None => out.push_str("null"),
         }
+        vm.heap.roots.truncate(roots);
         index += 1;
     }
     state.newline(&mut out, depth);

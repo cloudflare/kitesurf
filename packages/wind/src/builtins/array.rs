@@ -161,7 +161,7 @@ fn install_array(
     method(vm, host, proto_value, "fill", array_fill);
     method(vm, host, proto_value, "copyWithin", array_copy_within);
 
-    let iterator_atom = symbol_property_atom(vm, host, "iterator", SYMBOL_ITERATOR.0);
+    let iterator_atom = Atom::from_symbol(SYMBOL_ITERATOR);
     extra::install_extra(vm, host, array_proto, object_proto, iterator_atom);
     ctor_value.as_object()
 }
@@ -260,27 +260,6 @@ fn install_unscopables(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, array_proto: 
         Value::from_object(unscopables),
         PropertyFlags::CONFIGURABLE,
     );
-}
-
-pub(super) fn symbol_property_atom(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    name: &str,
-    fallback: u32,
-) -> Atom {
-    let fallback_atom = Atom::from_symbol(SymbolId(fallback));
-    let symbol_atom = vm.atoms.intern("Symbol");
-    let Some(binding) = vm.global_binding(symbol_atom) else {
-        return fallback_atom;
-    };
-    if !binding.value.is_object() {
-        return fallback_atom;
-    }
-    let prop = vm.atoms.intern(name);
-    match get_property(vm, host, binding.value, prop) {
-        Ok(value) => value.as_symbol().map_or(fallback_atom, Atom::from_symbol),
-        Err(_) => fallback_atom,
-    }
 }
 
 pub(crate) fn array_ctor(
@@ -898,6 +877,9 @@ fn array_fill(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
         let end = normalize_index_u64(vm, host, arg(args, 2), len, len)?;
         if start < end
             && let (Ok(start32), Ok(end32)) = (u32::try_from(start), u32::try_from(end))
+            && this
+                .as_object()
+                .is_some_and(|id| u64::from(array_len(vm, id)) == len)
             && let Some(id) = charged_dense_range(vm, this, end - start, 0..0)?
             && proto_range_clear(vm, id, start32, end32 - start32)
             && let Some(elements) = vm.heap.elements_of(id)

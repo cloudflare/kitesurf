@@ -58,15 +58,16 @@ pub(super) fn array_to_locale_string(
                 continue;
             }
             let method = get_property(vm, host, value, locale_atom)?;
-            if is_callable(vm, method) {
-                let result = vm.call_value(method, value, &[locales, options], host)?;
-                vm.root_temp(result);
-                let text = ops::to_string_id_value(vm, host, result)?;
-                out.push_string(&vm.heap.strings, text);
-                continue;
+            if !is_callable(vm, method) {
+                return Err(err(
+                    ErrorKind::TypeError,
+                    "toLocaleString is not a function",
+                ));
             }
-            let mut active = ops::Active::new();
-            ops::append_join_element(vm, host, value, &mut out, &mut active)?;
+            let result = vm.call_value(method, value, &[locales, options], host)?;
+            vm.root_temp(result);
+            let text = ops::to_string_id_value(vm, host, result)?;
+            out.push_string(&vm.heap.strings, text);
         }
         Ok(Value::from_string(out.finish(&mut vm.heap.strings)))
     })

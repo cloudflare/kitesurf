@@ -365,11 +365,13 @@ fn regexp_ctor(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
             }
         }
         let proto = if constructing { new_target_prototype(vm, host, this, vm.intrinsics.regexp_proto)? } else { vm.intrinsics.regexp_proto };
+        if let Some(id) = proto { vm.root_temp(V::from_object(id)); }
         let source = match (source_sid, source_value) {
             (Some(id), _) => id,
             (None, Some(value)) => to_str(vm, host, value)?,
             (None, None) => Sid::EMPTY,
         };
+        vm.root_temp(sv(source));
         if let Some(value) = flags_value { bits = parse_flags(vm, host, value)?; }
         let _ = compiled_for(vm, source, bits)?;
         let canonical = regexp_flags_to_string(bits);

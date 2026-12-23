@@ -191,6 +191,7 @@ pub fn install_all(
     intrinsics.iter_result_shape = Some(crate::vm::iter_result_shape(vm));
     super::collections::install_collections_builtins(vm);
     intrinsics.map_proto = vm.intrinsics.map_proto;
+    intrinsics.set_proto = vm.intrinsics.set_proto;
     intrinsics.map_entries = vm.intrinsics.map_entries;
     intrinsics.map_iterator = vm.intrinsics.map_iterator;
     intrinsics.set_iterator = vm.intrinsics.set_iterator;

@@ -182,7 +182,6 @@ F test/staging/sm/Array/species.js
 F test/staging/sm/ArrayBuffer/slice-species.js
 F test/staging/sm/Function/function-caller-restrictions.js
 F test/staging/sm/Reflect/construct.js
-F test/staging/sm/String/matchAll.js
 F test/staging/sm/TypedArray/map-and-filter.js
 F test/staging/sm/TypedArray/slice.js
 F test/staging/sm/class/strictExecution.js

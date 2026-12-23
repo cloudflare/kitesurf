@@ -10,7 +10,7 @@ use super::iterable_fast::{
     string_fast_path_ok,
 };
 pub(super) use crate::builtins::proxy::is_callable_value;
-use crate::builtins::{FALSE, R, TRUE, arg, ctor, err, to_bool};
+use crate::builtins::{FALSE, R, TRUE, arg, ctor, err, to_bool, with_roots};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{
     FinalizationRegistration, FinalizationRegistryData, FLAG_IS_PROTO, ObjHeader, ObjectKind,
@@ -156,31 +156,19 @@ pub(super) fn ctor_proto(vm: &mut Vm, host: Host<'_>, this: Value, name: &str) -
     if let Some(id) = get_property(vm, host, this, proto_atom)?.as_object() {
         return Ok(id);
     }
-    global_proto(vm, host, name)
-}
-
-pub(super) fn current_iterator_symbol(vm: &mut Vm, host: Host<'_>) -> SymbolId {
-    let symbol_atom = vm.atoms.intern("Symbol");
-    let Some(binding) = vm.global_binding(symbol_atom) else {
-        return SYMBOL_ITERATOR;
+    let intrinsic = match name {
+        "Map" => vm.intrinsics.map_proto,
+        "Set" => vm.intrinsics.set_proto,
+        _ => None,
     };
-    let atom = vm.atoms.intern("iterator");
-    get_property(vm, host, binding.value, atom)
-        .ok()
-        .and_then(|v| v.as_symbol())
-        .unwrap_or(SYMBOL_ITERATOR)
+    match intrinsic {
+        Some(proto) => Ok(proto),
+        None => global_proto(vm, host, name),
+    }
 }
 
 fn iterator_method(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
-    let primary = get_property(vm, host, value, Atom::from_symbol(SYMBOL_ITERATOR))?;
-    if !primary.is_undefined() {
-        return Ok(primary);
-    }
-    let alt = current_iterator_symbol(vm, host);
-    if alt == SYMBOL_ITERATOR {
-        return Ok(Value::UNDEFINED);
-    }
-    get_property(vm, host, value, Atom::from_symbol(alt))
+    get_property(vm, host, value, Atom::from_symbol(SYMBOL_ITERATOR))
 }
 
 #[rustfmt::skip]
@@ -217,9 +205,12 @@ pub(super) fn iterator_step_value(vm: &mut Vm, host: Host<'_>, iterator: Value, 
     if let Some(item) = crate::vm::advance_builtin(vm, host, iterator, next)? { return Ok(item); }
     let result = vm.call_value(next, iterator, &[], host)?;
     if result.as_object().is_none() { return Err(err(ErrorKind::TypeError, "iterator result is not object")); }
-    let done = get_property(vm, host, result, Atom::DONE)?;
-    if to_bool(vm, done) { return Ok(None); }
-    Ok(Some(get_property(vm, host, result, Atom::VALUE)?))
+    with_roots(vm, |vm| {
+        vm.root_temp(result);
+        let done = get_property(vm, host, result, Atom::DONE)?;
+        if to_bool(vm, done) { return Ok(None); }
+        Ok(Some(get_property(vm, host, result, Atom::VALUE)?))
+    })
 }
 #[rustfmt::skip]
 pub(super) fn for_each_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value, f: &mut Sink<'_, '_>) -> R<()> {

@@ -200,3 +200,43 @@ fn iterator_slots_are_not_page_visible() {
         assert_eq!(eval(source), *expected, "{source}");
     }
 }
+
+#[test]
+fn index_conversions_that_change_length_use_generic_paths() {
+    let rows = [
+        (
+            "fill shrink",
+            "var a=[1,2,3,4]; a.fill(9,{valueOf:function(){a.length=1;return 1}},4); return a.length+':'+a.join(',')",
+            "4:1,9,9,9",
+        ),
+        (
+            "fill grow",
+            "var a=[1,2,3,4]; a.fill(9,{valueOf:function(){a.push(5,6);return 1}},4); return a.length+':'+a.join(',')",
+            "6:1,9,9,9,5,6",
+        ),
+        (
+            "slice shrink",
+            "var b=[1,2,3,4]; var r=b.slice({valueOf:function(){b.length=1;return 0}},4); return r.length+':'+Object.keys(r).join(',')",
+            "4:0",
+        ),
+        (
+            "slice grow",
+            "var b=[1,2,3,4]; var r=b.slice({valueOf:function(){b.push(5,6);return 0}},4); return r.length+':'+r.join(',')",
+            "4:1,2,3,4",
+        ),
+        (
+            "splice shrink",
+            "var c=[1,2,3,4]; var r=c.splice({valueOf:function(){c.length=1;return 1}},2,99); return [r.length,Object.keys(r).join(','),c.length,Object.keys(c).join(','),c.join(',')].join('|')",
+            "2||3|0,1|1,99,",
+        ),
+        (
+            "splice grow",
+            "var c=[1,2,3,4]; var r=c.splice({valueOf:function(){c.push(5,6);return 1}},2,99); return [r.length,r.join(','),c.length,Object.keys(c).join(','),c.join(',')].join('|')",
+            "2|2,3|3|0,1,2|1,99,4",
+        ),
+    ];
+    for (name, source, expected) in rows {
+        let call = format!("(function(){{{source}}})()");
+        assert_eq!(eval(&call), expected, "{name}: {source}");
+    }
+}

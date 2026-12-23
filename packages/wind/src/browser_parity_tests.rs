@@ -123,6 +123,114 @@ fn json_text() {
 }
 
 #[test]
+fn replaced_globals_do_not_change_engine_intrinsics() {
+    assert_results(&[
+        (
+            "replaced Symbol.iterator is ignored by Array.from",
+            "const fake = Symbol('fake');
+             Symbol = { iterator: fake };
+             const items = { length: 0, [fake]() { return { next() { return { done: true }; } }; } };
+             return JSON.stringify(Array.from(items))",
+            "[]",
+        ),
+        (
+            "replaced Symbol.isConcatSpreadable is ignored by concat",
+            "const fake = Symbol('fake');
+             Symbol = { isConcatSpreadable: fake };
+             return JSON.stringify([1].concat({ [fake]: true, length: 1, 0: 7 }))",
+            r#"[1,{"0":7,"length":1}]"#,
+        ),
+        (
+            "replaced Symbol.iterator is ignored by Map",
+            "const fake = Symbol('fake');
+             Symbol = { iterator: fake };
+             const items = { [fake]() { return { next() { return { done: true }; } }; } };
+             try { new Map(items); return 'built'; } catch (e) { return e.name; }",
+            "TypeError",
+        ),
+        (
+            "replaced RegExp is ignored by string match methods",
+            "RegExp = function () { throw new Error('global used'); };
+             const matched = 'abc'.match('b');
+             const searched = 'abc'.search('b');
+             const all = [...'abc'.matchAll('b')];
+             return [matched.join(), matched.index, searched, all.length, all[0][0]].join('|');",
+            "b|1|1|1|b",
+        ),
+        (
+            "replaced TypeError does not change a TypeError call's prototype",
+            "const TE = TypeError;
+             TypeError = { prototype: { weird: 1 } };
+             const e = TE('m');
+             return Object.getPrototypeOf(e) === TE.prototype;",
+            "true",
+        ),
+        (
+            "replaced Set, Map and SharedArrayBuffer keep intrinsic prototypes",
+            "const RealSet = Set, RealMap = Map, RealSAB = SharedArrayBuffer;
+             const setProto = RealSet.prototype, mapProto = RealMap.prototype, sabProto = RealSAB.prototype;
+             Set = function () {};
+             Map = function () {};
+             SharedArrayBuffer = function () {};
+             const s = new RealSet([1, 2]);
+             const results = [
+               s.union(new RealSet([3])),
+               s.intersection(new RealSet([2])),
+               s.difference(new RealSet([2])),
+               s.symmetricDifference(new RealSet([2, 3])),
+             ];
+             const grouped = RealMap.groupBy([1, 2], (v) => v % 2);
+             const sab = new RealSAB(8);
+             return [
+               results.every((r) => Object.getPrototypeOf(r) === setProto),
+               Object.getPrototypeOf(grouped) === mapProto,
+               Object.getPrototypeOf(sab) === sabProto,
+             ].join();",
+            "true,true,true",
+        ),
+        (
+            "page sees its own replaced global",
+            "Math = { floor() { return 7; } };
+             return Math.floor(2.5);",
+            "7",
+        ),
+    ]);
+}
+
+#[test]
+fn from_async_uses_intrinsic_floor_and_global_object() {
+    let cases = [
+        (
+            "replaced Math.floor",
+            "Math = { floor() { return 99; } };
+             var out = 'pending';
+             Array.fromAsync({ length: 2.5, 0: 'a', 1: 'b' })
+               .then(function (v) { out = v.length + ':' + v.join(''); });",
+            "2:ab",
+        ),
+        (
+            "replaced globalThis.globalThis",
+            "var original = globalThis;
+             globalThis.globalThis = { fake: true };
+             var out = 'pending';
+             Array.fromAsync({ length: 1, 0: 'a' },
+               function (v) { out = this === original; return v; }, null);",
+            "true",
+        ),
+    ];
+    for (name, setup, expected) in cases {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(setup)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let found = engine
+            .eval_script("out")
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(found, expected, "{name}");
+    }
+}
+
+#[test]
 fn calls_with_many_written_arguments() {
     for count in [250, 255, 256, 300, 1000, 5000] {
         let list = vec!["1"; count].join(",");

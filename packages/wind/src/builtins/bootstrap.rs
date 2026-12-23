@@ -86,6 +86,7 @@ fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
         .heap
         .elements_of(id)
         .and_then(|elements| vm.heap.elements.get(elements))
+        .filter(|kind| u64::from(kind.len()) == u64::from(len))
         .and_then(|kind| array_ops::slice_dense(kind, start, end))
     {
         return with_roots(vm, |vm| {

@@ -4,6 +4,7 @@
 
 //! Iterator protocol lookup and next-result validation.
 
+use crate::builtins::with_roots;
 use crate::vm::call_text::value_not_a_function;
 use crate::vm::known_error::{not_an_object, value_not_iterable};
 
@@ -52,11 +53,14 @@ pub(super) fn iterator_pair(
     if !iterator.is_object() {
         return Err(not_an_object(vm, iterator, CHECK_ITERATOR));
     }
-    let next = property::get_property(vm, host, iterator, Atom::NEXT)?;
-    if !property::is_callable(vm, next) {
-        return Err(value_not_a_function(vm, next));
-    }
-    Ok(Some((iterator, next)))
+    with_roots(vm, |vm| {
+        vm.root_temp(iterator);
+        let next = property::get_property(vm, host, iterator, Atom::NEXT)?;
+        if !property::is_callable(vm, next) {
+            return Err(value_not_a_function(vm, next));
+        }
+        Ok(Some((iterator, next)))
+    })
 }
 
 /// Performs `GetIterator` and requires an object iterator with a callable `next`.
@@ -70,18 +74,24 @@ pub(crate) fn get_iterator(
     if !iterator.is_object() {
         return Err(not_an_object(vm, iterator, CHECK_ITERATOR));
     }
-    let next = property::get_property(vm, host, iterator, Atom::NEXT)?;
-    if !property::is_callable(vm, next) {
-        return Err(value_not_a_function(vm, next));
-    }
-    Ok((iterator, next))
+    with_roots(vm, |vm| {
+        vm.root_temp(iterator);
+        let next = property::get_property(vm, host, iterator, Atom::NEXT)?;
+        if !property::is_callable(vm, next) {
+            return Err(value_not_a_function(vm, next));
+        }
+        Ok((iterator, next))
+    })
 }
 
 #[rustfmt::skip]
 pub(crate) fn protocol_step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value, next: Value) -> Result<(Value, bool), JsError> {
     let step = vm.call_value(next, iterator, &[], host)?;
     if !step.is_object() { return Err(not_an_object(vm, step, CHECK_STEP_RESULT)); }
-    let done = property::get_property(vm, host, step, Atom::DONE)?;
-    if ops::to_boolean(vm, done) { return Ok((Value::UNDEFINED, true)); }
-    Ok((property::get_property(vm, host, step, Atom::VALUE)?, false))
+    with_roots(vm, |vm| {
+        vm.root_temp(step);
+        let done = property::get_property(vm, host, step, Atom::DONE)?;
+        if ops::to_boolean(vm, done) { return Ok((Value::UNDEFINED, true)); }
+        Ok((property::get_property(vm, host, step, Atom::VALUE)?, false))
+    })
 }

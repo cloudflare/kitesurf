@@ -222,7 +222,7 @@ pub(super) fn splice(
                 && let Some(elements) = vm.heap.elements_of(id)
             {
                 let deleted = vm.heap.elements.get_mut(elements).and_then(|mut kind| {
-                    array_ops::splice_dense(&mut kind, start32, delete32, items)
+                    array_ops::splice_dense(&mut kind, start32, delete32, items, len)
                 });
                 if let Some(deleted) = deleted {
                     return array_from_kind(vm, deleted);
@@ -399,6 +399,7 @@ pub(super) fn slice_to_array(
     target: Value,
     start: u64,
     end: u64,
+    len: u64,
 ) -> R<Value> {
     if let (Ok(start32), Ok(end32)) = (u32::try_from(start), u32::try_from(end))
         && let Some(id) = target.as_object().filter(|&id| {
@@ -416,7 +417,7 @@ pub(super) fn slice_to_array(
                         .is_some_and(|slice| slice.iter().any(|value| value.is_empty())),
                     _ => false,
                 };
-                if has_holes {
+                if has_holes || u64::from(kind.len()) != len {
                     return None;
                 }
                 array_ops::slice_dense(kind, start32, end32)
@@ -525,12 +526,15 @@ pub(super) fn at(
     args: &[Value],
 ) -> R<Value> {
     let this = to_object(vm, host, this)?;
-    let len = length_of(vm, host, this)?;
-    let index = relative_index(vm, host, arg(args, 0), len)?;
-    if index < 0 || index >= len as i64 {
-        return Ok(Value::UNDEFINED);
-    }
-    get_at(vm, host, this, index as u64)
+    with_roots(vm, |vm| {
+        vm.root_temp(this);
+        let len = length_of(vm, host, this)?;
+        let index = relative_index(vm, host, arg(args, 0), len)?;
+        if index < 0 || index >= len as i64 {
+            return Ok(Value::UNDEFINED);
+        }
+        get_at(vm, host, this, index as u64)
+    })
 }
 
 pub(super) fn index_of(
@@ -540,26 +544,29 @@ pub(super) fn index_of(
     args: &[Value],
 ) -> R<Value> {
     let this = to_object(vm, host, this)?;
-    let len = length_of(vm, host, this)?;
-    if len == 0 {
-        return Ok(Value::from_i32(-1));
-    }
-    let search = arg(args, 0);
-    let from = from_index(vm, host, arg(args, 1), len)?;
-    if let Some(found) = dense_search(vm, this, search, from, len, IndexEqMode::StrictEq) {
-        vm.charge_work(found.map_or(len, |i| u64::from(i) + 1).saturating_sub(from))?;
-        return Ok(found.map_or(Value::from_i32(-1), index_key));
-    }
-    for index in from..len {
-        if !has_at(vm, host, this, index)? {
-            continue;
+    with_roots(vm, |vm| {
+        vm.root_temp(this);
+        let len = length_of(vm, host, this)?;
+        if len == 0 {
+            return Ok(Value::from_i32(-1));
         }
-        let value = get_at(vm, host, this, index)?;
-        if ops::strict_eq_value(vm, value, search) {
-            return Ok(index_key(index));
+        let search = arg(args, 0);
+        let from = from_index(vm, host, arg(args, 1), len)?;
+        if let Some(found) = dense_search(vm, this, search, from, len, IndexEqMode::StrictEq) {
+            vm.charge_work(found.map_or(len, |i| u64::from(i) + 1).saturating_sub(from))?;
+            return Ok(found.map_or(Value::from_i32(-1), index_key));
         }
-    }
-    Ok(Value::from_i32(-1))
+        for index in from..len {
+            if !has_at(vm, host, this, index)? {
+                continue;
+            }
+            let value = get_at(vm, host, this, index)?;
+            if ops::strict_eq_value(vm, value, search) {
+                return Ok(index_key(index));
+            }
+        }
+        Ok(Value::from_i32(-1))
+    })
 }
 
 pub(super) fn rindex(
@@ -569,33 +576,36 @@ pub(super) fn rindex(
     args: &[Value],
 ) -> R<Value> {
     let this = to_object(vm, host, this)?;
-    let len = length_of(vm, host, this)?;
-    if len == 0 {
-        return Ok(Value::from_i32(-1));
-    }
-    let search = arg(args, 0);
-    let len_i64 = len as i64;
-    let start = if args.len() < 2 {
-        len_i64 - 1
-    } else {
-        let relative = relative_index(vm, host, args[1], len)?;
-        relative.min(len_i64 - 1)
-    };
-    if start < 0 {
-        return Ok(Value::from_i32(-1));
-    }
-    let mut cursor = start;
-    while cursor >= 0 {
-        let index = cursor as u64;
-        if has_at(vm, host, this, index)? {
-            let value = get_at(vm, host, this, index)?;
-            if ops::strict_eq_value(vm, value, search) {
-                return Ok(index_key(index));
-            }
+    with_roots(vm, |vm| {
+        vm.root_temp(this);
+        let len = length_of(vm, host, this)?;
+        if len == 0 {
+            return Ok(Value::from_i32(-1));
         }
-        cursor -= 1;
-    }
-    Ok(Value::from_i32(-1))
+        let search = arg(args, 0);
+        let len_i64 = len as i64;
+        let start = if args.len() < 2 {
+            len_i64 - 1
+        } else {
+            let relative = relative_index(vm, host, args[1], len)?;
+            relative.min(len_i64 - 1)
+        };
+        if start < 0 {
+            return Ok(Value::from_i32(-1));
+        }
+        let mut cursor = start;
+        while cursor >= 0 {
+            let index = cursor as u64;
+            if has_at(vm, host, this, index)? {
+                let value = get_at(vm, host, this, index)?;
+                if ops::strict_eq_value(vm, value, search) {
+                    return Ok(index_key(index));
+                }
+            }
+            cursor -= 1;
+        }
+        Ok(Value::from_i32(-1))
+    })
 }
 
 pub(super) fn includes(
@@ -605,23 +615,26 @@ pub(super) fn includes(
     args: &[Value],
 ) -> R<Value> {
     let this = to_object(vm, host, this)?;
-    let len = length_of(vm, host, this)?;
-    if len == 0 {
-        return Ok(FALSE);
-    }
-    let search = arg(args, 0);
-    let from = from_index(vm, host, arg(args, 1), len)?;
-    if let Some(found) = dense_search(vm, this, search, from, len, IndexEqMode::SameValueZero) {
-        vm.charge_work(found.map_or(len, |i| u64::from(i) + 1).saturating_sub(from))?;
-        return Ok(if found.is_some() { TRUE } else { FALSE });
-    }
-    for index in from..len {
-        let value = get_at(vm, host, this, index)?;
-        if same_value_zero(vm, value, search) {
-            return Ok(TRUE);
+    with_roots(vm, |vm| {
+        vm.root_temp(this);
+        let len = length_of(vm, host, this)?;
+        if len == 0 {
+            return Ok(FALSE);
         }
-    }
-    Ok(FALSE)
+        let search = arg(args, 0);
+        let from = from_index(vm, host, arg(args, 1), len)?;
+        if let Some(found) = dense_search(vm, this, search, from, len, IndexEqMode::SameValueZero) {
+            vm.charge_work(found.map_or(len, |i| u64::from(i) + 1).saturating_sub(from))?;
+            return Ok(if found.is_some() { TRUE } else { FALSE });
+        }
+        for index in from..len {
+            let value = get_at(vm, host, this, index)?;
+            if same_value_zero(vm, value, search) {
+                return Ok(TRUE);
+            }
+        }
+        Ok(FALSE)
+    })
 }
 
 pub(super) fn reversed(

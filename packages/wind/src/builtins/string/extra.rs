@@ -102,10 +102,10 @@ fn regexp_create(
     pattern: Value,
     flags: Value,
 ) -> R<Value> {
-    let atom = vm.atoms.intern("RegExp");
     let ctor = vm
-        .global_binding(atom)
-        .map(|binding| binding.value)
+        .intrinsics
+        .regexp_ctor
+        .map(Value::from_object)
         .ok_or_else(|| terr("RegExp constructor is missing"))?;
     with_roots(vm, |vm| {
         vm.root_temp(ctor);

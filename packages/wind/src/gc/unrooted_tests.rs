@@ -483,3 +483,199 @@ fn prototype_walks_restore_the_root_stack() {
     assert_eq!(run(&mut engine, source), "true");
     assert_eq!(root_len(&mut engine), before);
 }
+
+#[test]
+fn iterator_protocol_keeps_results_while_getters_run() {
+    let step_getter = r#"
+        const it = {
+            [Symbol.iterator]() {
+                return {
+                    next() {
+                        return {
+                            get done() { reuse(); return false; },
+                            value: "o" + "k",
+                        };
+                    },
+                };
+            },
+        };
+        let result;
+        for (const x of it) { result = x; break; }
+        return result;
+    "#;
+    assert_kept("protocol done getter", step_getter, "ok");
+
+    let next_getter = r#"
+        const it = {
+            [Symbol.iterator]() {
+                return {
+                    get next() {
+                        reuse();
+                        return () => ({ done: false, value: "ok" });
+                    },
+                };
+            },
+        };
+        let result;
+        for (const x of it) { result = x; break; }
+        return result;
+    "#;
+    assert_kept("iterator next getter", next_getter, "ok");
+
+    let iterable = r#"
+        let count = 0;
+        const it2 = {
+            [Symbol.iterator]() {
+                return {
+                    next() {
+                        if (count++ > 0) return { done: true };
+                        return {
+                            get done() { reuse(); return false; },
+                            value: "ok",
+                        };
+                    },
+                };
+            },
+        };
+        return [...new Set(it2)].join();
+    "#;
+    assert_kept("Set iterable", iterable, "ok");
+
+    let union = r#"
+        const setLike = {
+            size: 1,
+            has() { return true; },
+            keys() {
+                let count = 0;
+                return {
+                    get next() {
+                        reuse();
+                        return () => {
+                            if (count++ > 0) return { done: true };
+                            return {
+                                get done() { reuse(); return false; },
+                                value: "ok",
+                            };
+                        };
+                    },
+                };
+            },
+        };
+        return [...new Set([1]).union(setLike)].join();
+    "#;
+    assert_kept("Set union iterator", union, "1,ok");
+}
+
+#[test]
+fn concat_roots_dense_values_while_a_later_argument_reads_length() {
+    let source = r#"
+        const a = [{ tag: "ok" }];
+        const b = {
+            [Symbol.isConcatSpreadable]: true,
+            get length() { a[0] = null; reuse(); return 0; },
+        };
+        return a.concat(b)[0].tag;
+    "#;
+    assert_kept("concat dense spreadable", source, "ok");
+    assert_eq!(
+        run(&mut engine(), "[1, 2].concat([3, 4]).join()"),
+        "1,2,3,4"
+    );
+}
+
+#[test]
+fn regexp_constructor_roots_prototype_and_source_while_converting() {
+    let source = r#"
+        const nt = (function () {}).bind(null);
+        Object.defineProperty(nt, "prototype", {
+            get() { return { tag: "proto" }; },
+        });
+        const re = Reflect.construct(
+            RegExp,
+            [
+                { toString() { return "a".repeat(40); } },
+                { toString() { reuse(); return "g"; } },
+            ],
+            nt,
+        );
+        const source = Object.getOwnPropertyDescriptor(RegExp.prototype, "source").get;
+        return source.call(re) + "," + Object.getPrototypeOf(re).tag;
+    "#;
+    let expected = format!("{},proto", "a".repeat(40));
+    assert_kept("regexp constructor", source, &expected);
+}
+
+#[test]
+fn set_intersection_keeps_live_values_while_has_runs() {
+    let source = r#"
+        const s = new Set([{ tag: "ok" }]);
+        const like = {
+            size: 5,
+            has(v) { s.clear(); v = null; reuse(); return true; },
+            keys() { return [][Symbol.iterator](); },
+        };
+        return [...s.intersection(like)][0].tag;
+    "#;
+    assert_kept("set intersection live value", source, "ok");
+}
+
+#[test]
+fn array_methods_keep_a_boxed_receiver_while_converting_indices() {
+    let slice = r#"
+        return Array.prototype.slice.call(
+            "abc",
+            { valueOf() { reuse(); return 0; } },
+            { valueOf() { reuse(); return 2; } },
+        ).join();
+    "#;
+    assert_kept("slice boxed receiver", slice, "a,b");
+    let at = r#"
+        return Array.prototype.at.call("abc", { valueOf() { reuse(); return 1; } });
+    "#;
+    assert_kept("at boxed receiver", at, "b");
+    let includes = r#"
+        return Array.prototype.includes.call(
+            "abc",
+            "b",
+            { valueOf() { reuse(); return 1; } },
+        );
+    "#;
+    assert_kept("includes boxed receiver", includes, "true");
+}
+
+#[test]
+fn raw_json_restores_its_roots_on_every_call() {
+    let mut engine = engine();
+    let before = root_len(&mut engine);
+    run(&mut engine, "JSON.rawJSON('1'); 0");
+    let one = root_len(&mut engine);
+    run(
+        &mut engine,
+        "for (let i = 0; i < 100; i++) JSON.rawJSON('1'); 0",
+    );
+    assert_eq!(root_len(&mut engine), one);
+    assert_eq!(one, before);
+    assert_eq!(
+        run(&mut engine, "JSON.stringify(JSON.rawJSON('123'))"),
+        "123"
+    );
+}
+
+#[cfg(feature = "gc_zeal")]
+#[test]
+fn rooted_allocation_keeps_its_prototype() {
+    use crate::heap::{ObjHeader, ObjectKind};
+    let mut engine = engine();
+    let vm = &mut engine.realm_mut().vm;
+    let proto = vm
+        .alloc_plain_object(SlabClass::Class1, ShapeId::EMPTY)
+        .as_object()
+        .expect("proto");
+    assert!(vm.heap.set_inline(proto, 0, Value::from_i32(7)));
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.proto = Some(proto);
+    let child = vm.rooted_alloc_object(SlabClass::Class0, header);
+    assert_ne!(child, proto);
+    assert_eq!(vm.heap.header(child).proto, Some(proto));
+    assert_eq!(vm.heap.get_inline(proto, 0), Some(Value::from_i32(7)));
+}
