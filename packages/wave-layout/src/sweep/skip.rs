@@ -6,7 +6,7 @@
 
 use super::{Mark, Records, Sweep};
 use crate::sweep::dirty::Marks;
-use crate::sweep::flow::Ending;
+use crate::sweep::flow::{Ending, Strut, FRAME_BFC, FRAME_MARKER, FRAME_PLACED};
 use crate::sweep::record::{RecordList, RECORD_FLOATS_IN};
 
 /// Changes since the records were produced, before layout cleared the damage lists.
@@ -24,6 +24,7 @@ struct Inputs {
     basis: u32,
     height: Option<u32>,
     quirks: bool,
+    open: ([u32; 3], bool),
     islands: usize,
 }
 
@@ -47,8 +48,14 @@ impl Sweep<'_, '_> {
         index: usize,
         basis: f32,
         height: Option<f32>,
-    ) -> bool {
+    ) -> Option<()> {
         let frame = &self.state.frames[index];
+        if !frame.has(FRAME_BFC) {
+            let parent = &self.state.frames[index - 1];
+            if !parent.has(FRAME_PLACED) || parent.has(FRAME_MARKER) || self.has_floats() {
+                return None;
+            }
+        }
         let style = self.styles.get(frame.style);
         let inputs = Inputs {
             start: self.records.mark(),
@@ -56,24 +63,21 @@ impl Sweep<'_, '_> {
             basis: basis.to_bits(),
             height: height.map(f32::to_bits),
             quirks: self.doc.is_quirks_mode(),
+            open: frame.open.bits(),
             islands: self.islands.used,
         };
         let reads = self.state.viewport_reads.get();
         let counters = self.records.counter_pieces.len();
         self.records.reuse.open.push((inputs, counters, reads));
         let id = frame.record;
-        let Some(old) = self.kept.as_ref().map(|kept| &kept.records) else {
-            return false;
-        };
-        let Some(saved) = old.reuse.saved.get(id) else {
-            return false;
-        };
-        let Some(block) = old.blocks.get(id) else {
-            return false;
-        };
+        let node = frame.node;
+        self.state.frames[index].flags |= crate::sweep::flow::FRAME_SAVING;
+        let old = &self.kept.as_ref()?.records;
+        let saved = old.reuse.saved.get(id)?;
+        let block = *old.blocks.get(id)?;
         // A change outside the range can still change a list ordinal or a counter.
         if inputs != saved.inputs
-            || block.node != frame.node
+            || block.node != node
             || self.marks.is_some_and(|m| {
                 m.bytes.get(id as usize) != Some(&0) || m.counters || !m.roots.is_empty()
             })
@@ -81,13 +85,11 @@ impl Sweep<'_, '_> {
                 .viewport
                 .is_some_and(|width| width != self.viewport_width().to_bits())
         {
-            return false;
+            return None;
         }
-        let Some(root) = self.records.blocks.get_mut(id) else {
-            return false;
-        };
+        let root = self.records.blocks.get_mut(id)?;
         if root.key != block.key || root.width.to_bits() != block.width.to_bits() {
-            return false;
+            return None;
         }
         root.flags = block.flags;
         self.records.copy_range(old, saved);
@@ -101,21 +103,20 @@ impl Sweep<'_, '_> {
             margin_bottom: block.margin_bottom,
             through: None,
         };
-        self.finish(
-            index,
-            ending,
-            style.style.hides_baselines(),
-            block.flags & RECORD_FLOATS_IN != 0,
-        );
-        true
+        let hides = style.style.hides_baselines();
+        frame.collapsed_top = Strut::of(block.margin_top);
+        self.settle(index, None);
+        self.finish(index, ending, hides, block.flags & RECORD_FLOATS_IN != 0);
+        Some(())
     }
 
-    pub(in crate::sweep) fn save_range(&mut self, id: u32) {
+    pub(in crate::sweep) fn save_range(&mut self, id: u32, blocked: bool) {
         let Some((inputs, counters, reads)) = self.records.reuse.open.pop() else {
             return;
         };
         let end = self.records.mark();
-        if end.positioned != inputs.start.positioned
+        if blocked
+            || end.positioned != inputs.start.positioned
             || self.records.counter_pieces.len() != counters
         {
             return;

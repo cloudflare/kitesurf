@@ -15,7 +15,8 @@ use super::flat;
 use super::floats::{Band, Floats, FIT_SLACK};
 use super::flow::{
     resolve_in, Ending, Frame, Strut, FRAME_AUTO_HEIGHT, FRAME_BFC, FRAME_END_TAKEN, FRAME_FLAT,
-    FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
+    FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN, FRAME_FIXED_COLUMN,
+    FRAME_SAVING,
 };
 use super::dirty::Marks;
 use super::island::{Islands, Reason};
@@ -351,7 +352,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
         if !self.state.frames[index].has(FRAME_TOP_OPEN) {
             self.settle(index, None);
         }
-        if self.depth == 0 && is_bfc && self.try_range(index, basis, height_basis) {
+        if self.depth == 0
+            && self.state.frames[index].has(FRAME_BFC | FRAME_FIXED_COLUMN)
+            && self.try_range(index, basis, height_basis).is_some()
+        {
             return;
         }
         self.start_generated(index);
@@ -386,7 +390,13 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let dir = parent.map_or(entry.style.direction, |parent| {
             self.styles.get(parent.style).style.direction
         });
-        let mut flags = 0;
+        let mut flags = parent.map_or(0, |p| p.flags & FRAME_FIXED_COLUMN);
+        if matches!(
+            entry.style.width,
+            crate::style_extract::LengthPctAuto::Px(_)
+        ) {
+            flags |= FRAME_FIXED_COLUMN;
+        }
         if entry.flat {
             flags |= FRAME_FLAT;
         }
@@ -1259,8 +1269,11 @@ impl<'a, 'r> Sweep<'a, 'r> {
         if let Some(record) = self.records.blocks.get_mut(frame.record) {
             record.end = end;
         }
-        if self.depth == 0 && frame.has(FRAME_BFC) {
-            self.save_range(frame.record);
+        if frame.has(FRAME_SAVING) {
+            self.save_range(
+                frame.record,
+                ending.through.is_some() || (!frame.has(FRAME_BFC) && self.has_floats()),
+            );
         }
     }
 }

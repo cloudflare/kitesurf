@@ -23,6 +23,11 @@ pub(super) struct Strut {
 }
 
 impl Strut {
+    pub(super) fn bits(self) -> ([u32; 3], bool) {
+        let values = [self.positive, self.negative, self.quirky];
+        (values.map(f32::to_bits), self.ignores_quirky)
+    }
+
     pub(super) fn of(margin: f32) -> Self {
         let mut strut = Self::default();
         strut.append(margin);
@@ -275,6 +280,8 @@ pub(super) const FRAME_HAS_BLOCKS: u16 = 1 << 6;
 pub(super) const FRAME_END_TAKEN: u16 = 1 << 7;
 /// Its children or something inside it need the flat tree.
 pub(super) const FRAME_FLAT: u16 = 1 << 8;
+pub(super) const FRAME_SAVING: u16 = 1 << 9;
+pub(super) const FRAME_FIXED_COLUMN: u16 = 1 << 10;
 
 /// A block that is not finished: all that is needed to go on in it, together with its record.
 #[derive(Clone, Copy, Debug)]
