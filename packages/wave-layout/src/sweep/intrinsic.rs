@@ -280,7 +280,6 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
             style: &style,
             inline: inline_basis(space),
             block: None,
-            pct_block: None,
             resolved_limits: None,
             pct_block: space.pct_block,
             origin: (0.0, 0.0),
