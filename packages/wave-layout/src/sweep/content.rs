@@ -9,10 +9,11 @@ use style::values::computed::UnicodeBidi;
 use wave_dom::{NodeId, NodeKind};
 use wave_text::bidi_segment::WhiteSpaceMode;
 
+use super::flat;
 use super::floats::MarginBox;
 use super::flow::{
-    resolve, Ending, Strut, FRAME_END_TAKEN, FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED,
-    FRAME_SOLID, FRAME_TOP_OPEN,
+    resolve, Ending, Strut, FRAME_END_TAKEN, FRAME_FLAT, FRAME_HAS_BLOCKS, FRAME_MARKER,
+    FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
 };
 use super::island::{Island, Reason};
 use super::record::{BlockRecord, ParagraphRecord, PositionedRecord, RECORD_CUT, RECORD_ISLAND};
@@ -43,6 +44,8 @@ struct Run {
     positioned: Vec<NodeId>,
     /// Generated text pieces of the lines, in document order.
     pieces: Vec<Piece>,
+    /// A child of the run needs the flat tree.
+    flat: bool,
 }
 
 fn is_blank(text: &str, white_space: WhiteSpaceMode) -> bool {
@@ -239,6 +242,7 @@ impl Sweep<'_, '_> {
             obstacle: None,
             positioned: Vec::new(),
             pieces: Vec::new(),
+            flat: false,
         };
         if !self.add_piece(container, false, &mut run.pieces) {
             return false;
@@ -251,6 +255,7 @@ impl Sweep<'_, '_> {
         let frame = &self.state.frames[index];
         let (container, style, width) = (frame.node, frame.style, frame.used.width);
         let edge_top = frame.used.edge_top;
+        let flat = frame.flags & FRAME_FLAT != 0;
         let provisional = frame.bfc_top + frame.cursor + frame.pending.sum();
         let floats_end = self
             .floats_of(index)
@@ -271,7 +276,7 @@ impl Sweep<'_, '_> {
             if !is_oof {
                 self.nodes.push(node);
             }
-            next = self.after(container, node);
+            next = self.after(container, node, flat);
         }
         let (text, role) = {
             let entry = self.styles.get_mut(style);
@@ -390,6 +395,7 @@ impl Sweep<'_, '_> {
     fn scan(&mut self, index: usize, first: Option<NodeId>, is_generated: bool) -> Run {
         let frame = &self.state.frames[index];
         let container = frame.node;
+        let container_flat = frame.flags & FRAME_FLAT != 0;
         let white_space = self.styles.get(frame.style).style.white_space;
         let mut run = Run {
             first: None,
@@ -402,6 +408,7 @@ impl Sweep<'_, '_> {
             obstacle: is_generated.then_some(Reason::Generated),
             positioned: Vec::new(),
             pieces: Vec::new(),
+            flat: container_flat,
         };
         if is_generated && self.add_piece(container, true, &mut run.pieces) {
             run.obstacle = None;
@@ -437,7 +444,14 @@ impl Sweep<'_, '_> {
                     Role::None => {}
                     Role::Contents => {
                         run.obstacle = run.obstacle.or(Some(Reason::Lines));
-                        inside = links.first_child();
+                        let flat = style.is_some_and(|id| self.styles.get(id).flat);
+                        if flat
+                            && (flat::is_details_island(self.doc, node)
+                                || flat::is_closed(self.doc, node))
+                        {
+                            run.has_block = true;
+                        }
+                        inside = flat::first_child(self.doc, node, flat);
                     }
                     Role::Inline => {
                         run.has_content = true;
@@ -456,7 +470,7 @@ impl Sweep<'_, '_> {
                     _ => break,
                 }
             }
-            run.next = inside.or_else(|| self.after(container, node));
+            run.next = inside.or_else(|| self.after(container, node, container_flat));
         }
         // Behind generated text or an empty element, the old engine ends the line in front of an
         // out-of-flow box. That shows only if there are blocks, which put lines into boxes.
@@ -489,11 +503,16 @@ impl Sweep<'_, '_> {
             return;
         }
         let white_space = style.map(|style| self.styles.get(style).style.white_space);
-        let mut next = self.first_child(root);
+        let root_flat = style.is_some_and(|id| self.styles.get(id).flat);
+        run.flat |= root_flat;
+        let mut next = self.first_child(root, root_flat);
         while let Some(node) = next {
             let mut goes_inside = false;
+            let mut child_flat = false;
             if let Some(el) = self.doc.element(node) {
                 let style = self.styles.of(el);
+                child_flat = style.is_some_and(|id| self.styles.get(id).flat);
+                run.flat |= child_flat;
                 match style.map_or(Role::None, |style| self.styles.get(style).role) {
                     Role::Contents => {
                         goes_inside = true;
@@ -519,8 +538,10 @@ impl Sweep<'_, '_> {
             } else if let Some(text) = self.doc.text(node).filter(|_| !run.joins) {
                 run.joins = !is_blank(text, white_space.unwrap_or_default());
             }
-            let inside = goes_inside.then(|| self.first_child(node)).flatten();
-            next = inside.or_else(|| self.after(root, node));
+            let inside = goes_inside
+                .then(|| self.first_child(node, child_flat))
+                .flatten();
+            next = inside.or_else(|| self.after(root, node, run.flat));
         }
     }
 
@@ -534,7 +555,9 @@ impl Sweep<'_, '_> {
     ) -> Option<Reason> {
         let el = self.doc.element(node);
         let display = style.map(|id| self.styles.get(id).style.display);
-        let is_text = looks_inside(self.styles, style) && el.is_some_and(|el| !is_special(el));
+        let is_text = looks_inside(self.styles, style)
+            && style.is_none_or(|id| !self.styles.get(id).flat)
+            && el.is_some_and(|el| !is_special(el));
         let Some(style) = style.filter(|_| is_text) else {
             return Some(Reason::Atomic(inline_key(el, display)));
         };

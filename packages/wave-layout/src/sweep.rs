@@ -11,6 +11,7 @@ mod dirty;
 mod flex;
 mod flex_intrinsic;
 mod flex_probe;
+mod flat;
 mod floats;
 mod floats_probe;
 mod flow;

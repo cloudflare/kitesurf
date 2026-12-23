@@ -1993,7 +1993,7 @@ fn is_editing_host(doc: &Document, node: NodeId) -> bool {
         || value.eq_ignore_ascii_case("plaintext-only")
 }
 
-fn is_closed_details(doc: &Document, node: NodeId) -> bool {
+pub(crate) fn is_closed_details(doc: &Document, node: NodeId) -> bool {
     doc.element(node)
         .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("details"))
         && doc.attr(node, &local_name!("open")).is_none()

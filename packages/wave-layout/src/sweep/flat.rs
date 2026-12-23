@@ -1,0 +1,199 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! The flat tree for the sweep: children follow shadow roots and slot assignment, and a `details`
+//! element shows its summary first and hides the rest while it is closed.
+
+use wave_dom::element::ElementData;
+use wave_dom::flat_tree::{containing_shadow_root, flat_parent, for_each_flat_child};
+use wave_dom::{Document, NodeId, NodeKind};
+
+use crate::box_builder::is_closed_details;
+
+/// Whether the children of `el` need the flat tree: a `details`, a slot or a shadow host.
+pub(super) fn needs_flat(el: &ElementData) -> bool {
+    let name: &str = &el.local_name;
+    (el.ns.is_html() && matches!(name, "details" | "slot")) || el.shadow_root().is_some()
+}
+
+/// The first child of `node` in the flat tree.
+pub(super) fn first_child(doc: &Document, node: NodeId, flat: bool) -> Option<NodeId> {
+    if flat || doc.has_shadow_roots() {
+        return flat_first_child(doc, node);
+    }
+    doc.links(node)?.first_child()
+}
+
+/// The child of `parent` that comes after `node` in the flat tree.
+pub(super) fn next_sibling(
+    doc: &Document,
+    parent: NodeId,
+    node: NodeId,
+    flat: bool,
+) -> Option<NodeId> {
+    if flat || doc.has_shadow_roots() {
+        return flat_next_sibling(doc, parent, node);
+    }
+    doc.links(node)?.next_sibling
+}
+
+/// The node after `node` and all that is in it, inside of `container`.
+pub(super) fn after(doc: &Document, container: NodeId, node: NodeId, flat: bool) -> Option<NodeId> {
+    if !flat && !doc.has_shadow_roots() {
+        let mut links = doc.links(node)?;
+        loop {
+            if links.next_sibling.is_some() {
+                return links.next_sibling;
+            }
+            // Children of an element without a box are on one level with its siblings.
+            let parent = links.parent.filter(|&parent| parent != container)?;
+            links = doc.links(parent)?;
+        }
+    }
+    let mut current = node;
+    loop {
+        let parent = flat_parent(doc, current)?;
+        if parent == container {
+            return flat_next_sibling(doc, container, current);
+        }
+        if let Some(next) = flat_next_sibling(doc, parent, current) {
+            return Some(next);
+        }
+        current = parent;
+    }
+}
+
+fn is_html(doc: &Document, node: NodeId, name: &str) -> bool {
+    doc.element(node)
+        .is_some_and(|el| el.ns.is_html() && &*el.local_name == name)
+}
+
+/// Whether `node` is an HTML `details` element.
+pub(super) fn is_details(doc: &Document, node: NodeId) -> bool {
+    is_html(doc, node, "details")
+}
+
+/// The summary that a `details` element shows first, as the box builder finds it.
+pub(super) fn summary(doc: &Document, node: NodeId) -> Option<NodeId> {
+    let mut child = doc.links(node)?.first_child();
+    while let Some(id) = child {
+        if is_html(doc, id, "summary") {
+            return Some(id);
+        }
+        child = doc.links(id)?.next_sibling;
+    }
+    None
+}
+
+/// A `details` element without a summary: the old engine makes a summary line of its own.
+pub(super) fn is_details_island(doc: &Document, node: NodeId) -> bool {
+    is_details(doc, node) && summary(doc, node).is_none()
+}
+
+/// A `details` element that hides its content.
+pub(super) fn is_closed(doc: &Document, node: NodeId) -> bool {
+    is_details(doc, node) && is_closed_details(doc, node)
+}
+
+/// Whether a closed `details` has content besides its summary that makes a box. The box builder
+/// puts it in an anonymous block that establishes a formatting context, which keeps the margin
+/// above it inside the element.
+pub(super) fn has_hidden_box(doc: &Document, details: NodeId) -> bool {
+    let summary = summary(doc, details);
+    let mut child = doc.links(details).and_then(|links| links.first_child());
+    while let Some(id) = child {
+        if Some(id) != summary && makes_box(doc, id) {
+            return true;
+        }
+        child = doc.links(id).and_then(|links| links.next_sibling);
+    }
+    false
+}
+
+fn makes_box(doc: &Document, node: NodeId) -> bool {
+    let Some(links) = doc.links(node) else {
+        return false;
+    };
+    match links.kind {
+        NodeKind::Text => doc.text(node).is_some_and(|text| !text.is_empty()),
+        NodeKind::Element => {
+            let display = doc.with_computed_style(node, |cv| *cv.get_box().get_display());
+            match display {
+                Some(display) if display.is_none() => false,
+                Some(display) if matches!(display, style::values::computed::Display::Contents) => {
+                    let mut child = links.first_child();
+                    while let Some(id) = child {
+                        if makes_box(doc, id) {
+                            return true;
+                        }
+                        child = doc.links(id).and_then(|links| links.next_sibling);
+                    }
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn flat_first_child(doc: &Document, node: NodeId) -> Option<NodeId> {
+    if is_details(doc, node) {
+        return summary(doc, node).or_else(|| doc.links(node)?.first_child());
+    }
+    if let Some(shadow) = doc.element(node).and_then(|el| el.shadow_root()) {
+        return doc.links(shadow)?.first_child();
+    }
+    if is_html(doc, node, "slot") {
+        let mut first = None;
+        for_each_flat_child(doc, node, |child| first = first.or(Some(child)));
+        return first;
+    }
+    doc.links(node)?.first_child()
+}
+
+fn flat_next_sibling(doc: &Document, parent: NodeId, node: NodeId) -> Option<NodeId> {
+    if is_details(doc, parent) {
+        return details_next(doc, parent, node);
+    }
+    if doc.has_shadow_roots()
+        && is_html(doc, parent, "slot")
+        && containing_shadow_root(doc, parent).is_some()
+    {
+        let mut found = false;
+        let mut next = None;
+        for_each_flat_child(doc, parent, |child| {
+            if found {
+                next = next.or(Some(child));
+            }
+            found |= child == node;
+        });
+        if found {
+            return next;
+        }
+    }
+    doc.links(node)?.next_sibling
+}
+
+/// The child of a `details` element after `node`: the summary comes first and a closed one shows
+/// nothing else.
+fn details_next(doc: &Document, parent: NodeId, node: NodeId) -> Option<NodeId> {
+    if is_closed_details(doc, parent) {
+        return None;
+    }
+    let first = doc.links(parent)?.first_child();
+    if is_html(doc, node, "summary") {
+        return if first.is_some_and(|id| is_html(doc, id, "summary")) {
+            doc.links(node)?.next_sibling
+        } else {
+            first
+        };
+    }
+    let mut next = doc.links(node)?.next_sibling;
+    if next.is_some_and(|id| is_html(doc, id, "summary")) {
+        next = doc.links(next?)?.next_sibling;
+    }
+    next
+}

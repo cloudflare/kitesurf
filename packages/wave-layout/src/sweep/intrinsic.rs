@@ -8,6 +8,7 @@ use rustc_hash::FxHashMap;
 use style::selector_parser::PseudoElement;
 use wave_dom::{Document, NodeId};
 
+use super::flat;
 use super::replaced;
 use super::styles::{is_special, Styles};
 use crate::box_builder::{is_replaced_tag, shows_alt_text};
@@ -269,9 +270,10 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
                 continue;
             }
             if display == DisplayMode::Inline {
-                let mut child = self.doc.links(node).and_then(|links| links.first_child());
+                let flat = self.styles.get(style_id).flat;
+                let mut child = flat::first_child(self.doc, node, flat);
                 while let Some(c) = child {
-                    child = self.doc.links(c).and_then(|links| links.next_sibling);
+                    child = flat::after(self.doc, node, c, flat);
                     stack.push(c);
                 }
             }
@@ -302,6 +304,9 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
                 if is_special(el) && !is_replaced_tag(el) {
                     return Err(special_reason(el));
                 }
+                if self.styles.get(style_id).flat {
+                    return Err(Reason::Unsupported);
+                }
                 if is_replaced_tag(el) && shows_alt_text(self.doc, current, el) {
                     return Err(Reason::Replaced);
                 }
@@ -317,12 +322,10 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
                 if display != DisplayMode::Inline {
                     return Err(Reason::Unsupported);
                 }
-                let mut next = self
-                    .doc
-                    .links(current)
-                    .and_then(|links| links.first_child());
+                let flat = self.styles.get(style_id).flat;
+                let mut next = flat::first_child(self.doc, current, flat);
                 while let Some(child) = next {
-                    next = self.doc.links(child).and_then(|links| links.next_sibling);
+                    next = flat::after(self.doc, current, child, flat);
                     stack.push(child);
                 }
             }
@@ -405,9 +408,9 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
         let mut nodes = Vec::new();
         let mut ids = Vec::new();
         let mut kinds = Vec::new();
-        let mut next = self.doc.links(node).and_then(|links| links.first_child());
+        let mut next = flat::first_child(self.doc, node, self.styles.get(style_id).flat);
         while let Some(child) = next {
-            next = self.doc.links(child).and_then(|links| links.next_sibling);
+            next = flat::after(self.doc, node, child, self.styles.get(style_id).flat);
             if let Some(text) = self.doc.text(child) {
                 if is_collapsible_ws(text, &style) {
                     continue;
@@ -424,6 +427,9 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
                 return Err(Reason::Replaced);
             }
             let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
+            if self.styles.get(child_id).flat {
+                return Err(Reason::Unsupported);
+            }
             let kind = {
                 let child_style = &self.styles.get(child_id).style;
                 if child_style.display == DisplayMode::None || is_oof(child_style) {
@@ -544,9 +550,10 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
             accum.min = intrinsic;
             accum.max = intrinsic;
         } else {
-            let mut next = self.doc.links(node).and_then(|links| links.first_child());
+            let flat = self.styles.get(style_id).flat;
+            let mut next = flat::first_child(self.doc, node, flat);
             while let Some(child) = next {
-                next = self.doc.links(child).and_then(|links| links.next_sibling);
+                next = flat::after(self.doc, node, child, flat);
                 if self.doc.text(child).is_some() {
                     self.run.push(child);
                     has_inline = true;
@@ -558,10 +565,13 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
                 if is_special(el) && !is_replaced_tag(el) {
                     return Err(special_reason(el));
                 }
+                let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
+                if self.styles.get(child_id).flat {
+                    return Err(Reason::Unsupported);
+                }
                 if is_replaced_tag(el) && shows_alt_text(self.doc, child, el) {
                     return Err(Reason::Replaced);
                 }
-                let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
                 let (display, float, oof) = {
                     let style = &self.styles.get(child_id).style;
                     (style.display, style.float, is_oof(style))

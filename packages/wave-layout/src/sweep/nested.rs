@@ -115,7 +115,10 @@ impl Sweep<'_, '_> {
     }
 
     fn nested(&mut self, node: NodeId, style: u32, parent: u32, used: Used) -> Result<u32, String> {
-        if self.doc.element(node).is_none_or(is_special) {
+        if self.doc.element(node).is_none_or(is_special)
+            || super::flat::is_details_island(self.doc, node)
+            || super::flat::is_closed(self.doc, node)
+        {
             return Err("special".to_string());
         }
         if let Some(key) = nested_key(&self.styles.get(style).style) {
