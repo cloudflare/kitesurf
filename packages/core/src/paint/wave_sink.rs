@@ -457,18 +457,14 @@ impl<'a> WaveRecordingSink<'a> {
     fn part_mask_for(&mut self, node: NodeId) -> Option<MaskSpec> {
         let masked = self.masked_ancestor(node)?;
         let doc = self.doc;
-        let fragments = doc.layout.fragments();
-        let border_rect =
-            wave_layout::query::bounding_client_rect(fragments, masked, doc.layout.scroll())?
-                .pixel_snapped();
-        let frag_id = fragments
-            .fragments_for_node(masked)
-            .first()
-            .copied()
-            .or_else(|| fragments.inline_fragment_for_node(masked))?;
-        let frag = fragments.get(frag_id)?;
-        let border = frag.border(fragments);
-        let padding = frag.padding(fragments);
+        let view = doc.layout.view();
+        let border_rect = view
+            .bounding_client_rect(masked, doc.layout.scroll())?
+            .pixel_snapped();
+        let piece = view.first_piece(masked)?;
+        let edges = view.edges(piece)?;
+        let border = edges.border;
+        let padding = edges.padding;
         let padding_rect = PhysicalRect {
             x: border_rect.x + border.left,
             y: border_rect.y + border.top,
