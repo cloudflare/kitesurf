@@ -15,7 +15,8 @@ use super::flow::{
 use super::island::{Islands, Reason};
 use crate::fc::inline::LineFinder;
 use super::record::{
-    BlockRecord, Chunks, ParagraphRecord, NO_BASELINE, NO_RECORD, RECORD_FLOATED, RECORD_THROUGH,
+    BlockRecord, Chunks, ParagraphRecord, PositionedRecord, NO_BASELINE, NO_RECORD, RECORD_FLOATED,
+    RECORD_THROUGH,
 };
 use super::styles::{
     share_strut, Role, Styles, STYLE_BFC, STYLE_CLEARS, STYLE_MARKER, STYLE_PLACES_ITEMS,
@@ -41,6 +42,7 @@ impl State {
 pub(super) struct Records {
     pub(super) blocks: Chunks<BlockRecord>,
     pub(super) paragraphs: Chunks<ParagraphRecord>,
+    pub(super) positioned: Vec<PositionedRecord>,
 }
 
 /// The top edge of a child that is about to get its place.

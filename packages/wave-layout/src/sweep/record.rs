@@ -63,6 +63,20 @@ pub(super) struct ParagraphRecord {
     pub(super) widths: [f32; 2],
 }
 
+/// An out-of-flow box that a line holds. Its own layout waits for the containing block and for the
+/// line and offset in the paragraph that `quick.rs` has to return.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PositionedRecord {
+    pub(super) node: NodeId,
+    /// The record of the containing block, or the root for the viewport.
+    pub(super) block: u32,
+    /// The paragraph that holds the line, or `NO_RECORD` when the box is not in a line.
+    pub(super) paragraph: u32,
+    /// The line in that paragraph and the offset along it, both from the line breaker.
+    pub(super) line: u32,
+    pub(super) offset: f32,
+}
+
 const _: () = assert!(size_of::<BlockRecord>() == 64);
 const _: () = assert!(size_of::<ParagraphRecord>() == 36);
 

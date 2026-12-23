@@ -83,6 +83,24 @@ impl OldLayout<'_> {
         Some(self.backup.unrounded_rect(id).unwrap_or(own))
     }
 
+    /// The offset of a fragment from the border box of an ancestor, before rounding.
+    pub(super) fn exact_offset_within(
+        &self,
+        from: FragmentId,
+        container: FragmentId,
+    ) -> Option<(f32, f32)> {
+        let mut offset = (0.0f32, 0.0f32);
+        let mut current = from;
+        while current != container {
+            let fragment = self.fragments.get(current)?;
+            let rect = self.exact_rect(current)?;
+            offset.0 += rect.x;
+            offset.1 += rect.y;
+            current = fragment.parent?;
+        }
+        Some(offset)
+    }
+
     fn island(&self, id: FragmentId) -> Option<Island> {
         let fragment = self.fragments.get(id)?;
         let margin = fragment.margin(self.fragments);
@@ -142,6 +160,20 @@ impl<'a> Islands<'a> {
         self.next(why, |islands| {
             let old = islands.old?;
             old.island(old.fragment_of(node)?)
+        })
+    }
+
+    /// An out-of-flow box, with its rect relative to the border box of `container`.
+    pub(super) fn positioned(&mut self, node: NodeId, container: NodeId, why: Reason) -> Island {
+        self.next(why, |islands| {
+            let old = islands.old?;
+            let id = old.fragment_of(node)?;
+            let mut island = old.island(id)?;
+            let container = old.fragment_of(container).unwrap_or(id);
+            let offset = old.exact_offset_within(id, container)?;
+            island.rect.x = offset.0;
+            island.rect.y = offset.1;
+            Some(island)
         })
     }
 

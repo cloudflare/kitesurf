@@ -14,11 +14,11 @@ use super::flow::{
     FRAME_TOP_OPEN,
 };
 use super::island::{Island, Reason};
-use super::record::{BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_ISLAND};
+use super::record::{BlockRecord, ParagraphRecord, PositionedRecord, RECORD_CUT, RECORD_ISLAND};
 use super::styles::{is_special, Role, Styles, STYLE_CLEARS};
 use super::walk::{Sweep, Top};
 use crate::fc::inline::computed_unicode_bidi;
-use crate::style_extract::DisplayMode;
+use crate::style_extract::{DisplayMode, PositionKind};
 
 /// Lines between two blocks, or all that a block holds.
 struct Run {
@@ -35,6 +35,8 @@ struct Run {
     has_float: bool,
     /// Why the old engine has to lay out the lines.
     obstacle: Option<Reason>,
+    /// Out-of-flow boxes in the run, in document order.
+    positioned: Vec<NodeId>,
 }
 
 fn is_blank(text: &str, white_space: WhiteSpaceMode) -> bool {
@@ -68,6 +70,9 @@ impl Sweep<'_, '_> {
         let is_all = run.next.is_none() && !self.state.frames[index].has(FRAME_HAS_BLOCKS);
         let why = if run.has_float {
             Some(Reason::Floated)
+        } else if !is_all && !run.positioned.is_empty() {
+            // Beside blocks the old engine puts these boxes into the block flow, not into a line.
+            Some(Reason::Positioned)
         } else {
             run.obstacle.or_else(|| self.line_obstacle(index))
         };
@@ -99,7 +104,7 @@ impl Sweep<'_, '_> {
         frame.cursor = placed + height;
         frame.note_baselines(origin + old.first_baseline, origin + old.last_baseline);
         frame.note_reach(y, y + height);
-        self.records.paragraphs.push(ParagraphRecord {
+        let paragraph = self.records.paragraphs.push(ParagraphRecord {
             block: frame.record,
             first: run.first.unwrap_or(container),
             lines: 0,
@@ -109,6 +114,52 @@ impl Sweep<'_, '_> {
             last_baseline: old.last_baseline,
             widths: [frame.used.width; 2],
         });
+        self.position_run(&run, paragraph);
+    }
+
+    /// The record of the nearest open block that gives an out-of-flow box its containing block.
+    fn containing_block(&self, style: u32) -> Option<(u32, NodeId)> {
+        let is_fixed = self.styles.get(style).style.position == PositionKind::Fixed;
+        for frame in self.state.frames.iter().rev() {
+            let entry = &self.styles.get(frame.style).style;
+            let establishes = if is_fixed {
+                entry.is_fixed_cb()
+            } else {
+                entry.is_abs_cb()
+            };
+            if establishes {
+                return Some((frame.record, frame.node));
+            }
+        }
+        self.state
+            .frames
+            .first()
+            .map(|root| (root.record, root.node))
+    }
+
+    /// Record the out-of-flow boxes of a run as islands until their own layout can be done.
+    fn position_run(&mut self, run: &Run, paragraph: u32) {
+        for &node in &run.positioned {
+            let Some(el) = self.doc.element(node) else {
+                continue;
+            };
+            let Some(style) = self.styles.of(el) else {
+                continue;
+            };
+            let Some((block, container)) = self.containing_block(style) else {
+                continue;
+            };
+            let old = self.islands.positioned(node, container, Reason::Positioned);
+            self.push_island_at(block, node, &old);
+            self.records.positioned.push(PositionedRecord {
+                node,
+                block,
+                paragraph,
+                // The line breaker has to say which line and where along it.
+                line: 0,
+                offset: 0.0,
+            });
+        }
     }
 
     /// What keeps the sweep from laying out lines in a block, whatever they hold.
@@ -134,7 +185,15 @@ impl Sweep<'_, '_> {
         self.nodes.clear();
         let mut next = run.first;
         while let Some(node) = next.filter(|_| next != run.next) {
-            self.nodes.push(node);
+            let mut is_oof = false;
+            if let Some(el) = self.doc.element(node) {
+                if let Some(style) = self.styles.of(el) {
+                    is_oof = self.styles.get(style).role == Role::OutOfFlow;
+                }
+            }
+            if !is_oof {
+                self.nodes.push(node);
+            }
             next = self.after(container, node);
         }
         let entry = self.styles.get_mut(style);
@@ -156,7 +215,7 @@ impl Sweep<'_, '_> {
         frame.cursor = placed + lines.height;
         frame.note_baselines(baseline(lines.first), baseline(lines.last));
         frame.note_reach(y, y + lines.height);
-        self.records.paragraphs.push(ParagraphRecord {
+        let paragraph = self.records.paragraphs.push(ParagraphRecord {
             block: frame.record,
             first: run.first.unwrap_or(container),
             lines: lines.count,
@@ -166,6 +225,7 @@ impl Sweep<'_, '_> {
             last_baseline: lines.last.0 + lines.last.1,
             widths: lines.widths,
         });
+        self.position_run(run, paragraph);
     }
 
     /// Lines close the top of their block. Returns where they start in the content box.
@@ -202,6 +262,7 @@ impl Sweep<'_, '_> {
             has_block: false,
             has_float: false,
             obstacle: is_generated.then_some(Reason::Generated),
+            positioned: Vec::new(),
         };
         let mut is_found = is_generated;
         while let Some(node) = run.next {
@@ -233,12 +294,11 @@ impl Sweep<'_, '_> {
                         }
                         self.scan_inline(node, style, &mut run);
                     }
-                    Role::OutOfFlow if run.joins => {
-                        run.obstacle = run.obstacle.or(Some(Reason::Positioned));
-                    }
-                    Role::OutOfFlow if run.has_content => {
-                        run.split = run.split.or(Some(node));
-                        run.obstacle = run.obstacle.or(Some(Reason::Positioned));
+                    Role::OutOfFlow if run.joins || run.has_content => {
+                        if !run.joins && run.has_content {
+                            run.split = run.split.or(Some(node));
+                        }
+                        run.positioned.push(node);
                     }
                     Role::Float if run.joins => run.has_float = true,
                     _ => break,
@@ -287,7 +347,10 @@ impl Sweep<'_, '_> {
                     }
                     Role::Float => run.has_float = true,
                     Role::Block | Role::Island => run.has_block = true,
-                    Role::OutOfFlow => run.obstacle = run.obstacle.or(Some(Reason::Positioned)),
+                    Role::OutOfFlow => {
+                        run.obstacle = run.obstacle.or(Some(Reason::Positioned));
+                        run.positioned.push(node);
+                    }
                     Role::None => {}
                 }
             } else if let Some(text) = self.doc.text(node).filter(|_| !run.joins) {
@@ -352,10 +415,15 @@ impl Sweep<'_, '_> {
     }
 
     fn push_island(&mut self, index: usize, node: NodeId, old: &Island) -> u32 {
+        let parent = self.state.frames[index].record;
+        self.push_island_at(parent, node, old)
+    }
+
+    fn push_island_at(&mut self, parent: u32, node: NodeId, old: &Island) -> u32 {
         let end = self.records.blocks.len() + 1;
         self.records.blocks.push(BlockRecord {
             node,
-            parent: self.state.frames[index].record,
+            parent,
             end,
             flags: RECORD_ISLAND,
             x: old.rect.x,

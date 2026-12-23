@@ -139,6 +139,15 @@ impl SweepProbe {
             ];
             add(&values.map(f32::to_bits));
         }
+        for record in self.records.positioned.iter() {
+            add(&[
+                record.node.raw(),
+                record.block,
+                record.paragraph,
+                record.line,
+            ]);
+            add(&[record.offset.to_bits()]);
+        }
         let text = self.records.paragraphs.iter().filter(|text| text.lines > 0);
         let (own, lines) = text.fold((0, 0), |sum, text| (sum.0 + 1, sum.1 + text.lines));
         format!(
