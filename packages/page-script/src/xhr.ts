@@ -4,7 +4,12 @@
 
 // Shared async XMLHttpRequest implementation for both Window and DedicatedWorker realms.
 
-import { parseMimeType, serializeParsedMimeType } from "./mime-type.ts";
+import {
+  extractMimeType,
+  parseMimeType,
+  serializeParsedMimeType,
+  setBlobMimeType,
+} from "./mime-type.ts";
 import { newHeaders } from "./native-http.ts";
 import { ksGlobal, ksGlobalByKey, shimEventCtor, state } from "./state.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
@@ -69,7 +74,10 @@ function isForbiddenRequestHeader(name: string): boolean {
 }
 
 function charsetOf(mime: string | null | undefined): string | null {
-  return /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(mime || "")?.[1] ?? null;
+  if (!mime) return null;
+  const extracted = extractMimeType(mime);
+  const parsed = parseMimeType(extracted || mime);
+  return parsed?.parameters.get("charset") ?? null;
 }
 
 export function xhrTextResponse(
@@ -305,10 +313,14 @@ export function installXMLHttpRequest(options?: InstallXhrOptions): void {
       if (responseType === "blob") {
         if (this._blobCache === undefined) {
           const BlobCtor = ksGlobal.Blob;
-          this._blobCache =
-            this._buf && typeof BlobCtor === "function"
-              ? new BlobCtor([this._buf], { type: this._mimeFor() })
-              : null;
+          if (this._buf && typeof BlobCtor === "function") {
+            const mime = this._finalMimeString();
+            const blob = new BlobCtor([this._buf], { type: mime });
+            setBlobMimeType(blob, mime);
+            this._blobCache = blob;
+          } else {
+            this._blobCache = null;
+          }
         }
         return this._blobCache;
       }
@@ -389,15 +401,17 @@ export function installXMLHttpRequest(options?: InstallXhrOptions): void {
       return essence === "text/html" && responseType === "document" ? "html" : null;
     }
 
-    // https://xhr.spec.whatwg.org/#final-mime-type: a Content-Type that is not a MIME type, or
-    // none, means text/xml; an override that is not one means application/octet-stream.
+    // https://xhr.spec.whatwg.org/#final-mime-type: an invalid override becomes
+    // application/octet-stream; a missing or invalid Content-Type becomes text/xml.
+    _finalMimeString(): string {
+      if (this._overrideMimeType !== undefined) return this._overrideMimeType;
+      return extractMimeType(this._headerMime()) || "text/xml";
+    }
+
     _finalMime(): { essence: string; charset: string | null } {
-      const override = this._overrideMimeType;
-      const raw = override !== undefined ? override : (this._headerMime() ?? "");
-      const essence = (raw.split(";")[0] ?? "").trim().toLowerCase();
-      if (/^[^\s/]+\/[^\s/]+$/.test(essence)) return { essence, charset: charsetOf(raw) };
-      const fallback = override !== undefined ? "application/octet-stream" : "text/xml";
-      return { essence: fallback, charset: null };
+      const parsed = parseMimeType(this._finalMimeString());
+      if (!parsed) return { essence: "text/xml", charset: null };
+      return { essence: parsed.essence, charset: parsed.parameters.get("charset") ?? null };
     }
 
     _headerMime(): string | null {
@@ -405,16 +419,6 @@ export function installXMLHttpRequest(options?: InstallXhrOptions): void {
         return this._resHeaders?.get("content-type") ?? null;
       } catch {
         return null;
-      }
-    }
-
-    _mimeFor(): string {
-      if (this._overrideMimeType) return this._overrideMimeType;
-      const responseHeaders = this._resHeaders;
-      try {
-        return (responseHeaders && responseHeaders.get("content-type")) || "";
-      } catch {
-        return "";
       }
     }
 
@@ -666,7 +670,10 @@ export function installXMLHttpRequest(options?: InstallXhrOptions): void {
           "InvalidStateError",
         );
       }
-      this._overrideMimeType = String(mime == null ? "" : mime);
+      const parsed = parseMimeType(String(mime == null ? "" : mime));
+      this._overrideMimeType = parsed
+        ? serializeParsedMimeType(parsed)
+        : "application/octet-stream";
     }
 
     getResponseHeader(name: unknown): string | null {
