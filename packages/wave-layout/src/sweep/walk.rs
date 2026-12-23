@@ -278,7 +278,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 .floats_of(parent_index)
                 .is_some_and(|floats| !floats.is_empty() && floats.needs_height(band_top))
             {
-                self.island_with_reason(parent_index, node, style_id, Reason::BandHeight);
+                self.island_with_reason(parent_index, node, style_id, Some(Reason::BandHeight));
                 return;
             }
         }

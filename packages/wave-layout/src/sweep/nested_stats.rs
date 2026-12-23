@@ -36,7 +36,7 @@ struct Count {
 }
 
 impl Stats {
-    pub(in crate::sweep) fn leaf(&mut self, reason: &'static str) {
+    pub(in crate::sweep) fn leaf(&mut self, reason: String) {
         *self.leaves.entry(reason).or_default() += 1;
     }
 

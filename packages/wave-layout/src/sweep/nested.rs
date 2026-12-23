@@ -162,7 +162,7 @@ impl Sweep<'_, '_> {
         node: NodeId,
         style: u32,
         used: Used,
-    ) -> Result<u32, &'static str> {
+    ) -> Result<u32, String> {
         self.nested(node, style, parent, used)
     }
 }
