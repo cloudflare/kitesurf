@@ -399,6 +399,7 @@ export class BrowserSession {
       this.#idleClosed = true;
       return;
     }
+    this.#client?.flush();
     const ctx = this.#client?.ctx;
     const browser = this.browser;
     if (!ctx || browser.targets.size === 0) return;
@@ -485,6 +486,10 @@ interface ClientHooks {
   onLeave: (end: SessionEndFields) => void;
 }
 
+function isForeignRequestContextError(err: unknown): boolean {
+  return err instanceof Error && err.message.includes("on behalf of a different request");
+}
+
 /** One CDP WebSocket on a BrowserSession: sending, the idle deadline and the message loop. */
 export class ClientConnection {
   readonly state: CdpClientState;
@@ -495,6 +500,8 @@ export class ClientConnection {
   readonly #opts: ClientOptions;
   readonly #hooks: ClientHooks;
   readonly #tracedDispatch: (req: CdpRequest) => Promise<CdpResponse>;
+  // Serialized messages that the socket has not taken yet.
+  readonly #unsent: string[] = [];
   #sendCount = 0;
   #sendBytesTotal = 0;
   #sendFailCount = 0;
@@ -545,37 +552,68 @@ export class ClientConnection {
     }
     try {
       const str = serializeCdpPayload(payload);
-      if (
-        payload &&
-        typeof payload === "object" &&
-        (payload as { method?: string }).method === "Page.screencastFrame"
-      ) {
-        this.#screencastFramesSent++;
-        this.#screencastFrameBytesSent += str.length;
-        if (this.#screencastFramesSent % 5 === 1) {
-          console.log(
-            `[kitesurf-ws] screencastFrame #${this.#screencastFramesSent} ` +
-              `bytes=${str.length} totalBytes=${this.#screencastFrameBytesSent} ` +
-              `acksReceived=${this.#screencastAcksReceived}`,
-          );
-        }
-      }
-      this.#server.send(str);
-      this.#sendCount++;
-      this.#sendBytesTotal += str.length;
+      this.#countScreencastFrame(payload, str);
+      this.#unsent.push(str);
     } catch (err) {
-      this.#sendFailCount++;
-      const msg =
-        err instanceof Error
-          ? `${err.name}: ${err.message}`
-          : err && typeof err === "object" && "message" in err
-            ? `${(err as { name?: string }).name ?? "Error"}: ${(err as { message?: string }).message ?? ""}`
-            : String(err);
-      console.error(
-        `[kitesurf-ws] send failed (#${this.#sendFailCount}, ` +
-          `sendCount=${this.#sendCount}, totalBytes=${this.#sendBytesTotal}): ${msg}`,
+      this.#sendFailed(err);
+      return;
+    }
+    this.flush();
+  }
+
+  /**
+   * Sends what `deliver` queued, in order. The page's own requests run in another request context,
+   * where workerd refuses the socket, so their messages wait for the session's next send or tick.
+   */
+  flush(): void {
+    const queue = this.#unsent;
+    let sent = 0;
+    for (; sent < queue.length; sent++) {
+      const str = queue[sent];
+      if (str === undefined) break;
+      try {
+        this.#server.send(str);
+        this.#sendCount++;
+        this.#sendBytesTotal += str.length;
+      } catch (err) {
+        if (isForeignRequestContextError(err)) break;
+        this.#sendFailed(err);
+      }
+    }
+    queue.splice(0, sent);
+  }
+
+  #countScreencastFrame(payload: unknown, str: string): void {
+    if (
+      !payload ||
+      typeof payload !== "object" ||
+      (payload as { method?: string }).method !== "Page.screencastFrame"
+    ) {
+      return;
+    }
+    this.#screencastFramesSent++;
+    this.#screencastFrameBytesSent += str.length;
+    if (this.#screencastFramesSent % 5 === 1) {
+      console.log(
+        `[kitesurf-ws] screencastFrame #${this.#screencastFramesSent} ` +
+          `bytes=${str.length} totalBytes=${this.#screencastFrameBytesSent} ` +
+          `acksReceived=${this.#screencastAcksReceived}`,
       );
     }
+  }
+
+  #sendFailed(err: unknown): void {
+    this.#sendFailCount++;
+    const msg =
+      err instanceof Error
+        ? `${err.name}: ${err.message}`
+        : err && typeof err === "object" && "message" in err
+          ? `${(err as { name?: string }).name ?? "Error"}: ${(err as { message?: string }).message ?? ""}`
+          : String(err);
+    console.error(
+      `[kitesurf-ws] send failed (#${this.#sendFailCount}, ` +
+        `sendCount=${this.#sendCount}, totalBytes=${this.#sendBytesTotal}): ${msg}`,
+    );
   }
 
   // Closes the socket. The session tears down from the close listener.

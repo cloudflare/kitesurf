@@ -122,6 +122,50 @@ pub(super) fn define_function(
     Ok(())
 }
 
+/// Declares a `var` or a function on the page's window, where plain writes of the name go too, and
+/// tells whether it did. A name that Wind's own global has stays there.
+pub(super) fn declare_on_window(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    atom: Atom,
+    function: bool,
+) -> Result<bool, JsError> {
+    let on_window = vm
+        .global_object
+        .filter(|&global| property::is_window_backed(vm, global, atom))
+        .and_then(|global| vm.heap.header(global).proto);
+    // `var self = this` must not replace the objects that the page runtime reaches by these names.
+    let own = vm.atoms.resolve(atom).is_some_and(|name| {
+        matches!(name, "window" | "self") || crate::module::namespace::is_module_slot(name)
+    });
+    let Some(window) = on_window.filter(|_| !own).map(Value::from_object) else {
+        return Ok(false);
+    };
+    let key = property::atom_key_value(vm, atom);
+    let value = match property::get_own_property_desc(vm, host, window, key)? {
+        None if !function && property_cold::has_property_full(vm, host, window, atom)? => None,
+        None => Some(Value::UNDEFINED),
+        Some(desc) => {
+            let refuses = match desc.get.or(desc.set) {
+                Some(_) => desc.set.is_none_or(|set| set.is_undefined()),
+                None => desc.writable == Some(false),
+            };
+            // A page may replace a read-only attribute such as `screen` with its own variable.
+            if refuses && desc.configurable == Some(true) {
+                Some(property::get_property(vm, host, window, atom)?)
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(value) = value {
+        let desc = PropDesc::data(value, true, true, true);
+        crate::vm::define_own_property(vm, host, window, key, &desc)?;
+    }
+    clear_global_identifier(vm, atom);
+    Ok(true)
+}
+
 fn own_descriptor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

@@ -1186,6 +1186,16 @@ impl PropLeaseTable {
         }
     }
 
+    /// Drops the recorded entries whose value is an object or a string, unless a write is pending.
+    pub(crate) fn forget_objects(&self) {
+        for &idx in self.recorded.borrow().iter() {
+            let entry = &self.entries[usize::from(idx)];
+            if entry.value_tag() == LV_OBJ && entry.raw_flags() & PROP_FLAG_DIRTY == 0 {
+                self.clear_entry(usize::from(idx));
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_base(slot: u32, key_id: u32) -> usize {
         Self::base(slot, key_id)

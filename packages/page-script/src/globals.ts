@@ -1242,7 +1242,9 @@ export function installGlobals(
             }
             return out;
           }
-          const builtin = isBridged(objectValue) ? materializeBuiltin(objectValue, seen) : undefined;
+          const builtin = isBridged(objectValue)
+            ? materializeBuiltin(objectValue, seen)
+            : undefined;
           if (builtin !== undefined) return builtin;
           const proto: object | null = Object.getPrototypeOf(objectValue);
           if (

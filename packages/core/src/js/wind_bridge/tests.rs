@@ -29,6 +29,8 @@ struct FakeBackend {
     /// Collects garbage in each write and records whether the written object was alive.
     collects: bool,
     written_alive: Rc<RefCell<Vec<bool>>>,
+    /// Answers each property read with a new object.
+    reads_objects: bool,
 }
 
 #[test]
@@ -76,7 +78,7 @@ impl V8HostCallbacks for FakeBackend {
     }
     fn get_prop(
         &mut self,
-        _vm: &mut Vm,
+        vm: &mut Vm,
         _slot: u32,
         _recv: Value,
         _key_id: u32,
@@ -91,6 +93,10 @@ impl V8HostCallbacks for FakeBackend {
             fn_slot: self.method_slot.get(),
             ran_js: self.ran_js,
         };
+        if self.reads_objects {
+            let object = vm.alloc_plain_object(wind::heap::SlabClass::Class0, wind::ShapeId::EMPTY);
+            return Ok((object, info));
+        }
         Ok((Value::from_number(self.value.get()), info))
     }
     fn get_prop_value(
@@ -435,6 +441,30 @@ fn caches_forget_a_handle_when_its_object_is_freed() {
     host.backend().value.set(2.0);
     let read = host.host_get_prop(&mut vm, handle, Value::UNDEFINED, field);
     assert_eq!(read.unwrap(), Value::from_i32(2));
+}
+
+#[test]
+fn a_cached_object_is_read_again_after_a_collection_freed_it() {
+    let mut host = WindBridgeHost::new(FakeBackend {
+        leaseable: true,
+        reads_objects: true,
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let atom = vm.intern("data");
+    let handle = HostHandle::new(6);
+    let read = |vm: &mut Vm, host: &mut WindBridgeHost<FakeBackend>| {
+        let value = host.host_get_prop(vm, handle, Value::UNDEFINED, atom);
+        value.unwrap().as_object().unwrap()
+    };
+    let first = read(&mut vm, &mut host);
+    assert_eq!(read(&mut vm, &mut host), first);
+    assert_eq!(host.backend().gets.get(), 1);
+    vm.collect_garbage(&mut host);
+    assert!(!vm.heap.is_live(first));
+    let second = read(&mut vm, &mut host);
+    assert!(vm.heap.is_live(second));
+    assert_eq!(host.backend().gets.get(), 2);
 }
 
 #[test]

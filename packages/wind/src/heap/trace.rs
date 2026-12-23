@@ -262,7 +262,12 @@ impl Trace for StackTraceData {
         match self {
             Self::Text(text) => edges.value(Value::from_string(*text)),
             Self::Override(value) => edges.value(*value),
-            Self::Frames(frames) => frames.iter().for_each(|frame| edges.code_name(frame.chunk)),
+            Self::Frames(frames, message) => {
+                if let Some(text) = message {
+                    edges.value(Value::from_string(*text));
+                }
+                frames.iter().for_each(|frame| edges.code_name(frame.chunk));
+            }
         }
     }
 }

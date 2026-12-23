@@ -894,6 +894,23 @@ const OPTION_KEYS: &[&str] = &[
     value: Value,
     args: &[Value],
 ) -> R<Value> {
+    if let Some(ctor) = intrinsic_intl_ctor(vm, "__ks_intl_number_format")
+        && ctor.as_object().is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Host)
+    {
+        return with_roots(vm, |vm| {
+            vm.root_temp(ctor);
+            vm.root_temp(value);
+            let locales = arg(args, 0);
+            let options = arg(args, 1);
+            vm.root_temp(locales);
+            vm.root_temp(options);
+            let formatter = vm.call_value(ctor, Value::UNDEFINED, &[locales, options], host)?;
+            vm.root_temp(formatter);
+            let format = get_prop(vm, host, formatter, "format")?;
+            vm.root_temp(format);
+            vm.call_value(format, formatter, &[value], host)
+        });
+    }
     with_roots(vm, |vm| {
         vm.root_temp(value);
         let locales = arg(args, 0);

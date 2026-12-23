@@ -42,6 +42,7 @@ pub(crate) mod known_error;
 mod name_lists;
 pub(crate) mod property_errors;
 mod keyed;
+pub use iter::plain_array_items;
 pub(crate) use iter::{GenOp, advance_builtin, generator_method, iterator_ids};
 pub(crate) use iter::{iter_result_shape, make_iter_result, remember_generators};
 pub(crate) use iter::{array_from_values, new_array, object_with};
@@ -297,6 +298,7 @@ pub struct Vm {
     pub global_index: FxHashMap<Atom, u32>,
     /// Engine-internal globals (`__ks*`) are kept out of the global object and page lookup.
     pub(crate) hidden_globals: FxHashMap<Atom, Value>,
+    pub(crate) source_tables: crate::builtins::error::stack::SourceTables,
     pub(crate) installing_builtins: bool,
     /// Mangled module binding atom -> (namespace global atom, export atom).
     pub live_globals: FxHashMap<Atom, (Atom, Atom)>,
@@ -374,6 +376,7 @@ impl Vm {
             globals: Vec::new(),
             global_index: FxHashMap::default(),
             hidden_globals: FxHashMap::default(),
+            source_tables: Default::default(),
             installing_builtins: false,
             live_globals: FxHashMap::default(),
             global_cache: global_cache::GlobalCache::default(),
