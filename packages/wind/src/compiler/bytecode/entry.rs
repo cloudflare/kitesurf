@@ -142,8 +142,7 @@ fn reads_new_target(body: &ChunkBody) -> bool {
     false
 }
 
-fn ends_safely(body: &ChunkBody) -> bool {
-    let code = &body.code;
+pub(crate) fn ends_safely_code(code: &[u32]) -> bool {
     let mut pc = 0usize;
     let mut last = None;
     while pc < code.len() {
@@ -163,6 +162,10 @@ fn ends_safely(body: &ChunkBody) -> bool {
         Opcode::Ext => last_pc + 2 == code.len() && decode_a(word) == ExtOp::Throw as u8,
         _ => false,
     }
+}
+
+fn ends_safely(body: &ChunkBody) -> bool {
+    ends_safely_code(&body.code)
 }
 
 impl Chunk {

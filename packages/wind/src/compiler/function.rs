@@ -908,6 +908,7 @@ impl<'a> Compiler<'a> {
             if !body_stmts
                 .last()
                 .is_some_and(|&stmt| stmt_terminates(arena, stmt))
+                || !crate::compiler::bytecode::entry::ends_safely_code(&self.ctx().code)
             {
                 self.emit_implicit_return(is_generator, span)?;
             }

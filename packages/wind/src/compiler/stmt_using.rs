@@ -273,8 +273,8 @@ impl<'a> Compiler<'a> {
             span,
         )?;
         self.emit_using_dispatch(ctx, &frame, enter.state_reg, enter.value_reg, span)?;
-        // The chunk loader requires a terminal Return or Throw; Nop ignores its payload.
-        self.emit_ext(ExtOp::Nop, 0, u32::from(Opcode::Return as u8), span);
+        // Anchor the dispatch skip label on a real instruction; function.rs emits Return if needed.
+        self.emit_ext(ExtOp::Nop, 0, 0, span);
         Ok(())
     }
 

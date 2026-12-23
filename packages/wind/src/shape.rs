@@ -487,7 +487,9 @@ impl ShapeTable {
         if parent.is_reserved() && parent != ShapeId::EMPTY && parent != ShapeId::DENSE_ARRAY {
             return;
         }
-        let count = self.shape(parent).map_or(MAX_NAMED_SHAPE_PROPS, |shape| shape.prop_count);
+        let count = self
+            .shape(parent)
+            .map_or(MAX_NAMED_SHAPE_PROPS, |shape| shape.prop_count);
         if count < MAX_NAMED_SHAPE_PROPS
             && self.lookup(parent, atom).is_none()
             && self.find_transition(parent, atom, flags).is_none()
@@ -514,7 +516,9 @@ impl ShapeTable {
         if let Some(next) = self.find_transition(parent, atom, flags) {
             return next;
         }
-        let fits = self.shape(parent).is_some_and(|shape| shape.prop_count < computed_limit(atom));
+        let fits = self
+            .shape(parent)
+            .is_some_and(|shape| shape.prop_count < computed_limit(atom));
         if (parent != ShapeId::EMPTY && !parent.is_dynamic()) || !fits {
             return ShapeId::DICT;
         }
@@ -535,8 +539,10 @@ impl ShapeTable {
             return ShapeId::DICT;
         };
         let offset = shape.prop_count;
-        if matches!(parent, ShapeId::DICT | ShapeId::HOST_OBJ | ShapeId::HOST_FN | ShapeId::PROXY)
-            || offset >= MAX_SHAPE_PROPS
+        if matches!(
+            parent,
+            ShapeId::DICT | ShapeId::HOST_OBJ | ShapeId::HOST_FN | ShapeId::PROXY
+        ) || offset >= MAX_SHAPE_PROPS
             || shape.computed_branches >= MAX_COMPUTED_BRANCHES
         {
             return ShapeId::DICT;

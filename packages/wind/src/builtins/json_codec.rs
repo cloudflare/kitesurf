@@ -479,7 +479,9 @@ impl<'a> Parser<'a> {
         let offset = match heap.shapes.lookup(*shape, atom) {
             Some(slot) => slot.offset,
             None => {
-                let next = heap.shapes.transition_bounded(*shape, atom, PropertyFlags::DEFAULT);
+                let next = heap
+                    .shapes
+                    .transition_bounded(*shape, atom, PropertyFlags::DEFAULT);
                 if next == ShapeId::DICT {
                     heap.convert_shaped_to_dict(id);
                     *header = heap.header(id);

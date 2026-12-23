@@ -310,10 +310,10 @@ fn revocable_result_uses_create_data_property() {
 #[test]
 fn define_property_trap_descriptor_uses_create_data_property() {
     let source = "var setterCalls=0; \
-        Object.defineProperty(Object.prototype, 'value', \
-          { value: 'poison', writable: false, configurable: true }); \
         Object.defineProperty(Object.prototype, 'writable', \
           { set: function () { setterCalls++; }, configurable: true }); \
+        Object.defineProperty(Object.prototype, 'value', \
+          { value: 'poison', writable: false, configurable: true }); \
         var seen; \
         var p = new Proxy({}, { defineProperty: function (t, k, d) { seen = d; return true; } }); \
         Reflect.defineProperty(p, 'x', { value: 7, writable: true, configurable: true }); \

@@ -953,15 +953,10 @@ mod tests {
     }
 
     fn pending_waiters(engine: &mut crate::Engine) -> i32 {
-        let atom = engine.realm().vm.atoms.intern(super::WAIT_HELPER_GLOBAL);
-        let helper = engine
-            .realm()
-            .vm
-            .global_binding(atom)
-            .expect("wait helper")
-            .value;
-        let count_atom = engine.realm().vm.atoms.intern("count");
         let vm = &mut engine.realm_mut().vm;
+        let atom = vm.atoms.intern(super::WAIT_HELPER_GLOBAL);
+        let helper = vm.global_binding(atom).expect("wait helper").value;
+        let count_atom = vm.atoms.intern("count");
         let mut host = crate::DefaultHost;
         let count_fn =
             crate::vm::get_property(vm, &mut host, helper, count_atom).expect("count helper");

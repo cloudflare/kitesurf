@@ -761,7 +761,8 @@ fn proxy_get_named(shared: &SharedRef, id: u32, n: u32) -> Result<JsValue, JsVal
         return Ok(JsValue::UNDEFINED);
     };
     with_active_host(shared, Ok(JsValue::UNDEFINED), |vm, host| {
-        result_to_v8(vm, host, shared, get_element(vm, host, value, key_wind))
+        let res = get_element(vm, host, value, key_wind);
+        result_to_v8(vm, host, shared, res)
     })
 }
 
