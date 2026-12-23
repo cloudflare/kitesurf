@@ -86,7 +86,7 @@ test("screenshot encodings match the unbanded renderer", async ({ page, cdpSessi
   expect(createHash("sha256").update(pngBytes).digest("hex"), "viewportPng SHA-256").toBe(
     UNBANDED_RENDERER_HASHES.viewportPng,
   );
-  const decoded = decodePng(Uint8Array.from(pngBytes));
+  const decoded = await decodePng(Uint8Array.from(pngBytes));
   expect([decoded.width, decoded.height]).toEqual([1280, 720]);
   for (const [x, y, want] of GRADIENT_POINTS)
     expect(near(pixel(decoded, x, y), want), `gradient at ${x},${y}`).toBe(true);
@@ -110,7 +110,7 @@ test("screenshot encodings match the unbanded renderer", async ({ page, cdpSessi
   expect(createHash("sha256").update(clipBytes).digest("hex"), "tallClipPng SHA-256").toBe(
     UNBANDED_RENDERER_HASHES.tallClipPng,
   );
-  const tall = decodePng(Uint8Array.from(clipBytes));
+  const tall = await decodePng(Uint8Array.from(clipBytes));
   expect([tall.width, tall.height]).toEqual([1280, 2560]);
   // The clip is the same render as the viewport, extended downward.
   expect(near(pixel(tall, 1200, 100), [27, 44, 107])).toBe(true);

@@ -115,8 +115,8 @@ test("@page margins shrink the content box and add pages", async ({ browser }) =
       if (!first) continue;
       expect(Math.round(first.x), `${label} page ${i + 1} content x`).toBe(textX);
     }
-    const pageOne = pages[0].firstText;
-    const pageTwo = pages[1].firstText;
+    const pageOne = pages[0]?.firstText ?? null;
+    const pageTwo = pages[1]?.firstText ?? null;
     expect(pageOne, `${label} page 1 first text`).not.toBeNull();
     expect(pageTwo, `${label} page 2 first text`).not.toBeNull();
     if (pageOne) expect(Math.round(pageOne.y), `${label} page 1 baseline`).toBe(firstY);

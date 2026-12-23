@@ -11,7 +11,8 @@ test("AbortSignal.timeout from a detached iframe does not abort", async ({ page 
   await setContent(page, `<iframe id="frame"></iframe>`);
   const result = await page.evaluate(async () => {
     const frame = document.getElementById("frame") as HTMLIFrameElement;
-    const signal = frame.contentWindow.AbortSignal.timeout(5);
+    const frameWindow = frame.contentWindow as Window & typeof globalThis;
+    const signal = frameWindow.AbortSignal.timeout(5);
     let fired = false;
     signal.addEventListener("abort", () => {
       fired = true;
