@@ -734,12 +734,7 @@ fn code_to_punct(code: u8) -> Option<Punct> {
 }
 
 /// Total width that spacing-trim takes from punctuation pairs inside one segment.
-fn internal_trim(
-    source: &str,
-    glyphs: &[ShapedGlyph],
-    font_size: f32,
-    allowed: bool,
-) -> f32 {
+fn internal_trim(source: &str, glyphs: &[ShapedGlyph], font_size: f32, allowed: bool) -> f32 {
     if !allowed {
         return 0.0;
     }
@@ -787,9 +782,7 @@ fn apply_boundary_trim(items: &mut [QItem]) {
             Kind::Text => {
                 let first = items[index].punct_first;
                 let last = items[index].punct_last;
-                if let (Some((previous, left)), Some(right)) =
-                    (prev, code_to_punct(first))
-                {
+                if let (Some((previous, left)), Some(right)) = (prev, code_to_punct(first)) {
                     if let Some(left) = code_to_punct(left) {
                         let target = match trimmed_mark(left, right) {
                             Some(Trimmed::Left) => Some((previous, items[previous].cluster_last)),
@@ -1013,8 +1006,7 @@ fn multi_char(text: &str) -> bool {
 }
 
 fn clusters_for(style: &BoxStyle, wrap: bool, segment: &str, m: &Measured) -> (f32, f32, f32) {
-    let widest = if style.overflow_wrap == OverflowWrap::Anywhere && wrap && multi_char(segment)
-    {
+    let widest = if style.overflow_wrap == OverflowWrap::Anywhere && wrap && multi_char(segment) {
         m.widest
     } else {
         -1.0
