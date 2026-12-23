@@ -9,6 +9,7 @@ import type {
   WorkerStartParams,
   WorkerUpstreamMessage,
 } from "@kitesurf/jsrpc-types/dedicated-worker";
+import { installDomExceptionShim } from "@kitesurf/page-script/dom-exception";
 import { installMessageChannel } from "@kitesurf/page-script/message-channel";
 import { holdsSharedMemory } from "@kitesurf/page-script/shared-memory";
 
@@ -487,6 +488,7 @@ export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]
   defineValue("DedicatedWorkerGlobalScope", dedicatedWorkerGlobalScope);
   installWorkerClock(params.timeOrigin);
   installUncaughtReporting();
+  installDomExceptionShim(scope);
   installMessageChannel(scope, () => MessageEventClass);
 }
 
