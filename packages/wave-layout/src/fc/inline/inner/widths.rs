@@ -34,6 +34,9 @@ pub(super) fn widths(
         text_style: para.text_style,
         nodes: para.nodes,
         inline: para.inline,
+        container: None,
+        pieces: &[],
+        buffer: "",
     };
     if let Some(sizes) = quick_widths(quick, text, boxes, quick_para) {
         return Some(sizes);
