@@ -489,7 +489,25 @@ export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]
   installWorkerClock(params.timeOrigin);
   installUncaughtReporting();
   installDomExceptionShim(scope);
+  tightenUrlToStringTags(scope);
   installMessageChannel(scope, () => MessageEventClass);
+}
+
+function tightenUrlToStringTags(target: object): void {
+  for (const name of ["URL", "URLSearchParams"]) {
+    const ctor: unknown = Reflect.get(target, name);
+    if (typeof ctor !== "function") continue;
+    const proto: unknown = Reflect.get(ctor, "prototype");
+    if (typeof proto !== "object" || proto === null) continue;
+    try {
+      Object.defineProperty(proto, Symbol.toStringTag, {
+        value: name,
+        writable: false,
+        enumerable: false,
+        configurable: true,
+      });
+    } catch {}
+  }
 }
 
 function illegalConstructor(name: string): { prototype: object } {

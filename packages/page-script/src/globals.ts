@@ -4706,6 +4706,32 @@ export function installGlobals(
     }
     try {
       const URLConstructor: any = ksGlobal.URL;
+      if (typeof URLConstructor === "function") {
+        // Expose [LegacyWindowAlias=webkitURL] on Window per the URL Standard.
+        Object.defineProperty(globalThis, "webkitURL", {
+          value: URLConstructor,
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+        if (URLConstructor.prototype) {
+          Object.defineProperty(URLConstructor.prototype, Symbol.toStringTag, {
+            value: "URL",
+            writable: false,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+      }
+      const URLSearchParamsConstructor: any = ksGlobal.URLSearchParams;
+      if (typeof URLSearchParamsConstructor === "function" && URLSearchParamsConstructor.prototype) {
+        Object.defineProperty(URLSearchParamsConstructor.prototype, Symbol.toStringTag, {
+          value: "URLSearchParams",
+          writable: false,
+          enumerable: false,
+          configurable: true,
+        });
+      }
       if (URLConstructor && typeof URLConstructor.createObjectURL === "function") {
         // An opaque document's blobs carry its opaque origin, so their URLs serialize as
         // blob:null/<uuid> and no other document can resolve them.
@@ -5583,6 +5609,7 @@ export function installGlobals(
       "DOMParser",
       "XMLSerializer",
       "URL",
+      "webkitURL",
       "URLSearchParams",
       "Blob",
       "File",

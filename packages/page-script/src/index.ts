@@ -1376,6 +1376,7 @@ function __decorateContentWindow(contentWindow: any) {
     "TextEncoder",
     "TextDecoder",
     "URL",
+    "webkitURL",
     "URLSearchParams",
     "Blob",
     "FormData",
