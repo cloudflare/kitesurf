@@ -82,6 +82,7 @@ fn quick_widths(
         container,
         pieces,
         buffer,
+        atomics,
     } = para;
     let block_qs = match quick::ensure_style(
         quick,
@@ -123,7 +124,7 @@ fn quick_widths(
         container,
         pieces,
         buffer,
-        atomics: &[],
+        atomics,
     };
     let outcome = (|| -> Result<u64, u8> {
         let bytes = quick::collect_events(quick, text, boxes, &walk, &mut flow, &mut events)?;
