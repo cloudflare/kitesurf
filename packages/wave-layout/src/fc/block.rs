@@ -10,7 +10,7 @@ use crate::context::{
     OofStaticPosition,
 };
 use crate::fc::block_flow::{FlowEnds, FlowStart, FlowState, FEW_CHILDREN};
-use crate::fc::inline_block_baseline::{baseline_source, BaselineSource};
+use crate::fc::inline_block_baseline::{baseline_source, hides_baselines, BaselineSource};
 use crate::fc::multicol::ColumnTrial;
 use crate::fc::waiting::{Waiting, MAX_WAITING};
 use crate::fc::{LayoutCtx, LayoutMark};
@@ -1901,6 +1901,10 @@ mod inner {
         }
 
         fn update_baselines(&mut self, fragment_id: FragmentId, block_offset: f32) {
+            let child = self.ctx.fragments.get(fragment_id).map(|f| f.box_id);
+            if child.is_some_and(|id| hides_baselines(self.ctx, id)) {
+                return;
+            }
             let source = baseline_source(self.ctx, fragment_id);
             let base = if self.mode.is_vertical() {
                 let probed = self.ctx.measure_fragment(fragment_id);

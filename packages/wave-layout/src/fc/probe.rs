@@ -8,6 +8,7 @@ use super::{LayoutCtx, LayoutMark};
 use crate::box_tree::StyleId;
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::geometry::{PhysicalSize, WritingMode};
+use crate::style_extract::BoxStyle;
 use crate::{BoxId, FragmentId};
 
 /// What a trial layout found. The baselines are offsets from the border box.
@@ -189,17 +190,16 @@ impl LayoutCtx<'_> {
         let Some(fragment) = self.fragments.get(id) else {
             return Probed::default();
         };
+        let style = self.boxes.style(fragment.box_id);
+        let has_baselines = !style.is_some_and(BoxStyle::hides_baselines);
         Probed {
             size: PhysicalSize {
                 width: fragment.border_rect.width,
                 height: fragment.border_rect.height,
             },
-            first_baseline: fragment.first_baseline(),
-            last_baseline: fragment.last_baseline(),
-            mode: self
-                .boxes
-                .style(fragment.box_id)
-                .map_or(WritingMode::HorizontalTb, |style| style.writing_mode),
+            first_baseline: fragment.first_baseline().filter(|_| has_baselines),
+            last_baseline: fragment.last_baseline().filter(|_| has_baselines),
+            mode: style.map_or(WritingMode::HorizontalTb, |style| style.writing_mode),
         }
     }
 }

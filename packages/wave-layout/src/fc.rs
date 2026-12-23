@@ -9,6 +9,7 @@ pub mod block;
 pub(crate) mod block_flow;
 mod expansion;
 pub mod fieldset;
+pub(crate) mod file_input;
 pub mod flex;
 pub mod fragmentation;
 pub(crate) mod given_height;
@@ -52,7 +53,7 @@ const CELL_SIZES: u64 = 0x9e37_79b9_7f4a_7c15;
 const FREE_SIZES: u64 = 0xd1b5_4a32_d192_ed03;
 const FREE_CELL_SIZES: u64 = 0x94d0_49bb_1331_11eb;
 const SYMBOL_MARKER_GAP: f32 = 8.0; // A 7px marker padding plus one.
-const DISCLOSURE_MARKER_EM: f32 = 0.66;
+pub(crate) const DISCLOSURE_MARKER_EM: f32 = 0.66;
 pub(crate) const CACHE_FLAG_EVICTED: u32 = 1;
 pub(crate) const CACHE_FLAG_SHAPED: u32 = 2;
 pub(crate) const CACHE_FLAG_UNRESOLVED_OOF: u32 = 4;

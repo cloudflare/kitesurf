@@ -3170,9 +3170,11 @@ impl Document {
     /// Whether the page itself gives `node` a border or a background. A form control does not look
     /// native any more then, even where the values are the ones of the user agent style sheet.
     pub fn has_page_look(&self, node: NodeId) -> bool {
-        let Some(style) = computed_style(self, node) else {
-            return false;
-        };
+        computed_style(self, node).is_some_and(|style| self.style_has_page_look(&style))
+    }
+
+    /// Like `has_page_look`, for the computed style of a pseudo-element.
+    pub fn style_has_page_look(&self, style: &ComputedValues) -> bool {
         let guard = self.shared_lock.read();
         let rules = style.rules.as_ref().map(|rules| rules.self_and_ancestors());
         rules.into_iter().flatten().any(|rule| {

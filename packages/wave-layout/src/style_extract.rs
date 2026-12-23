@@ -741,6 +741,10 @@ pub struct RareBoxStyle {
     /// Whether the width or height uses the `auto` keyword, which remembers the last size.
     pub contain_intrinsic_width_auto: bool,
     pub contain_intrinsic_height_auto: bool,
+    /// Whether the automatic minimum of a flex item holds next to `min-width` and `min-height`.
+    pub keeps_auto_min: [bool; 2],
+    /// Whether layout containment hides the baselines inside the box.
+    pub hides_baselines: bool,
     pub anchor: Option<Box<AnchorRare>>,
 }
 
@@ -756,6 +760,7 @@ pub struct DeferredTransform {
 }
 
 /// Resolved state for a transform deferred until the used box size is known.
+#[derive(Clone)]
 struct TransformState {
     deferred: DeferredTransform,
     resolved: Cell<Option<[f32; 6]>>,
@@ -1320,6 +1325,36 @@ impl BoxStyle {
     #[inline]
     pub fn column_count(&self) -> u16 {
         self.rare.as_ref().map_or(0, |rare| rare.column_count)
+    }
+
+    pub(crate) fn set_keeps_auto_min(&mut self, axes: [bool; 2]) {
+        let mut rare = self.rare.as_deref().cloned().unwrap_or_default();
+        rare.transform_origin_pct = self.transform_origin_pct();
+        rare.keeps_auto_min = axes;
+        let rare = Arc::new(rare);
+        // The part of a transform that waits for the size of the box is kept by address.
+        if let Some(old) = self.rare.as_ref() {
+            DEFERRED_TRANSFORMS.with(|map| {
+                let mut map = map.borrow_mut();
+                let state = map.get(&(Arc::as_ptr(old) as usize)).cloned();
+                state.and_then(|state| map.insert(Arc::as_ptr(&rare) as usize, state));
+            });
+        }
+        self.rare = Some(rare);
+    }
+
+    /// Whether the automatic minimum also holds in the width (0) or the height (1).
+    #[inline]
+    pub(crate) fn keeps_auto_min(&self, axis: usize) -> bool {
+        self.rare
+            .as_ref()
+            .is_some_and(|rare| rare.keeps_auto_min[axis])
+    }
+
+    /// Whether layout containment hides the baselines inside the box.
+    #[inline]
+    pub(crate) fn hides_baselines(&self) -> bool {
+        self.rare.as_ref().is_some_and(|rare| rare.hides_baselines)
     }
 
     /// Requested `column-width` in px, or `None` for `auto`.
@@ -2173,6 +2208,9 @@ impl StyleHasher {
         self.bool(rare.align_content_unsafe);
         self.bool(rare.align_self_unsafe);
         self.bool(rare.justify_self_unsafe);
+        self.bool(rare.keeps_auto_min[0]);
+        self.bool(rare.keeps_auto_min[1]);
+        self.bool(rare.hides_baselines);
         match &rare.grid {
             Some(grid) => {
                 self.u8(1);
@@ -2746,6 +2784,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         StyloTextAlign::MozRight => Some(AlignValue::Right),
         _ => None,
     };
+    let hides_baselines = contain.contains(Contain::LAYOUT) || content_visibility_contained;
     let has_rare = transform.is_some()
         || transform_perspective.is_some()
         || transform_state.is_some()
@@ -2771,6 +2810,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || contain_intrinsic_height.is_some()
         || contain_intrinsic_width_auto
         || contain_intrinsic_height_auto
+        || hides_baselines
         || anchor_rare_value.is_some();
     let rare = has_rare.then(|| {
         Arc::new(RareBoxStyle {
@@ -2798,6 +2838,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             contain_intrinsic_height,
             contain_intrinsic_width_auto,
             contain_intrinsic_height_auto,
+            keeps_auto_min: [false; 2],
+            hides_baselines,
             anchor: anchor_rare_value,
         })
     });

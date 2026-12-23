@@ -39,7 +39,7 @@ fn date_file_and_color_input_natural_sizes() {
         "<input id=datepad type=date style=\"font-size:16px;padding:3px;border:2px solid\">",
     );
     let dom = laid_out(html);
-    for (id, want) in [("#file10", 195.0), ("#file16", 312.0), ("#file20", 389.0)] {
+    for (id, want) in [("#file10", 340.0), ("#file16", 544.0), ("#file20", 680.0)] {
         let width = rect(&dom, id)[2];
         assert!(
             (width - want).abs() < 0.1,
@@ -68,6 +68,59 @@ fn date_file_and_color_input_natural_sizes() {
         "padded date width {}, want {want_padded}",
         padded[2]
     );
+}
+
+#[test]
+fn a_file_input_holds_its_styled_button() {
+    let rows = [
+        ("", (544.0, 22.0), 16.0),
+        ("font-size:40px", (684.0, 46.0), 35.0),
+        ("padding:20px;border:0", (544.0, 56.0), 33.0),
+        ("margin-top:20px", (544.0, 42.0), 36.0),
+        ("line-height:60px", (544.0, 22.0), 16.0),
+        ("line-height:60px;border:1px solid", (544.0, 64.0), 37.0),
+        ("display:none", (544.0, 16.0), 13.0),
+        ("vertical-align:top;padding:20px 6px", (544.0, 60.0), 13.0),
+        (
+            "vertical-align:bottom;padding:20px 6px",
+            (544.0, 60.0),
+            57.0,
+        ),
+        ("height:60px", (544.0, 60.0), 35.0),
+        ("font-size:40px;padding:1px 60px", (792.0, 46.0), 35.0),
+    ];
+    let mut html = String::from(
+        "<!DOCTYPE html><style>body{margin:0}div{display:flow-root;font:16px/20px Ahem}\
+         i{display:inline-block;width:4px;height:4px}input{font:16px Ahem}\
+         input::file-selector-button{font-family:Ahem}</style>",
+    );
+    for (index, (css, _, _)) in rows.iter().enumerate() {
+        html.push_str(&format!(
+            "<style>#t{index}::file-selector-button{{{css}}}</style>\
+             <div><i id=r{index}></i><input type=file id=t{index}></div>"
+        ));
+    }
+    let dom = laid_out(&html);
+    for (index, (css, size, baseline)) in rows.into_iter().enumerate() {
+        let input = rect(&dom, &format!("#t{index}"));
+        let marker = rect(&dom, &format!("#r{index}"));
+        let got = (input[2], input[3], marker[1] + 4.0 - input[1]);
+        assert_eq!(got, (size.0, size.1, baseline), "{css}");
+    }
+}
+
+#[test]
+fn a_file_input_follows_a_class_that_styles_only_its_button() {
+    let dom = laid_out(
+        "<!DOCTYPE html><style>input{display:block;font:16px Ahem}\
+         input::file-selector-button{font-family:Ahem}\
+         .big::file-selector-button{font-size:40px}</style><input type=file id=a>",
+    );
+    assert_eq!(rect(&dom, "#a")[2..], [544.0, 22.0]);
+    let input = dom.query_selector("#a").expect("query") as u32;
+    dom.set_attribute(input, "class", "big");
+    dom.resolve_layout();
+    assert_eq!(rect(&dom, "#a")[2..], [684.0, 46.0]);
 }
 
 #[test]
@@ -201,6 +254,66 @@ fn control_baselines_follow_the_line_inside_the_box() {
         (baseline_row(&dom, "sub") - 14.0).abs() < 0.1,
         "short submit button keeps the top of its line"
     );
+}
+
+#[test]
+fn an_image_button_is_sized_and_aligned_by_its_label() {
+    let rows = [
+        (
+            "<!DOCTYPE html>",
+            "",
+            "width:90px;height:50px",
+            [90.0, 50.0, 50.0],
+        ),
+        (
+            "<!DOCTYPE html>",
+            "alt=''",
+            "height:60px;width:30px;padding:3px;margin-bottom:7px",
+            [36.0, 66.0, 73.0],
+        ),
+        (
+            "",
+            "alt=''",
+            "height:60px;width:30px;padding:3px",
+            [36.0, 66.0, 66.0],
+        ),
+        ("", "", "height:60px", [60.0, 60.0, 60.0]),
+        (
+            "",
+            "alt=hello",
+            "width:90px;height:50px",
+            [90.0, 50.0, 50.0],
+        ),
+        ("", "", "width:90px", [90.0, 90.0, 90.0]),
+    ];
+    for (doctype, attrs, css, want) in rows {
+        let dom = laid_out(&format!(
+            "{doctype}<style>body{{margin:0;font:16px/20px Ahem}}input{{margin:0}}</style>\
+             <div style='display:flow-root'>\
+             <i id=r style='display:inline-block;width:4px;height:4px'></i>\
+             <input type=image id=t {attrs} style='{css}'></div>"
+        ));
+        let (input, marker) = (rect(&dom, "#t"), rect(&dom, "#r"));
+        let got = [input[2], input[3], marker[1] + 4.0 - input[1]];
+        assert_eq!(got, want, "{doctype} {attrs} {css}");
+    }
+}
+
+#[test]
+fn a_select_line_is_centred_or_starts_at_the_top() {
+    for (height, want) in [(10, 14.0), (20, 14.5), (30, 19.5)] {
+        let dom = laid_out(&format!(
+            "<!DOCTYPE html><style>body{{margin:0}}</style><div style='display:flow-root'>\
+             <i id=r style='display:inline-block;width:4px;height:4px'></i>\
+             <select id=t style='appearance:none;border:0;padding:0;font:16px/19px Ahem;\
+             height:{height}px'><option>X</select></div>"
+        ));
+        let got = rect(&dom, "#r")[1] + 4.0 - rect(&dom, "#t")[1];
+        assert!(
+            (got - want).abs() < 0.05,
+            "{height}px: got {got}, want {want}"
+        );
+    }
 }
 
 #[test]

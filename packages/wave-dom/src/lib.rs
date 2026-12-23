@@ -6857,6 +6857,20 @@ impl Document {
         self.lazy_pseudo_style(node, pseudo, true)
     }
 
+    /// Whether the size of `node` follows from a pseudo-element whose style is not stored: the
+    /// button of a file input or the icon of a select.
+    pub fn has_unstored_part(&self, node: NodeId) -> bool {
+        let Some(el) = self.element(node).filter(|el| el.ns.is_html()) else {
+            return false;
+        };
+        if el.local_name == local_name!("select") {
+            use style::values::computed::Appearance;
+            let appearance = self.with_computed_style(node, |cv| cv.get_box().appearance);
+            return matches!(appearance, Some(Appearance::Base | Appearance::BaseSelect));
+        }
+        el.local_name == local_name!("input") && input_type_matches(self.attr(node, &local_name!("type")), "file")
+    }
+
     /// Whether any rule may target `pseudo`, so that a pass over the document can ask once and
     /// skip an unused pseudo-element. Shadow trees bring rules of their own, so they count.
     pub fn may_have_pseudo_rules(&self, pseudo: &PseudoElement) -> bool {

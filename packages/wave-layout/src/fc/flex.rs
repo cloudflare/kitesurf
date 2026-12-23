@@ -838,7 +838,8 @@ mod helpers {
         } else {
             matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip)
         };
-        let auto_min_main = min_main_style.is_auto() && main_overflow_visible;
+        let main_axis = usize::from(!cfg.is_row);
+        let auto_min_main = (min_main_style.is_auto() || style.keeps_auto_min(main_axis)) && main_overflow_visible;
         if auto_min_main && cfg.is_row {
             let has_content = node.kind == BoxKind::Replaced || ctx.has_only_inline_children(child) || ctx.boxes.children(child).next().is_some();
             let has_pct = |size: LengthPctAuto| matches!(size, LengthPctAuto::Percent(_)) || matches!(size, LengthPctAuto::Calc { pct, .. } if pct != 0.0);
@@ -1034,7 +1035,7 @@ mod helpers {
         item.min_cross = item.min_cross.max(probe_border_height(ctx, item.box_id, &cs) - item.cross_pb);
     }
 
-    /// Limits on the cross size of an item in a row that name the height of its content. That height
+    /// Cross size limits of an item in a row that name the height of its content. That height
     /// is known once the item has its width.
     #[inline(never)]
     pub(super) fn limit_row_cross(ctx: &mut Ctx<'_>, cfg: &Cfg<'_>, item: &mut Item, abs_block_y: f32) {

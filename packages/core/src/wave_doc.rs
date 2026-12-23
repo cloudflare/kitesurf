@@ -1052,7 +1052,9 @@ impl WaveDoc {
                 })
                 .max()
                 .unwrap_or(PseudoChange::None);
-            if pseudo == PseudoChange::Layout {
+            // The button in a file input and the icon of a select have no stored style that could
+            // tell what changed, and the size of the control follows from them.
+            if pseudo == PseudoChange::Layout || self.dom.has_unstored_part(id) {
                 changed_nodes.push(id);
                 self.dom.mark_layout_dirty(id);
                 layout_style_changed = true;

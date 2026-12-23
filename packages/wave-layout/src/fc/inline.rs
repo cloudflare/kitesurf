@@ -1199,6 +1199,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             atom.ruby = ctx.fragments.ruby_extents(fragment);
         }
         let probed = ctx.measure_fragment(fragment);
+        let contained = ctx.boxes.style(id).is_some_and(BoxStyle::hides_baselines);
         let first_baseline = probed.block_baseline(mode, false);
         let last_baseline = probed.block_baseline(mode, true);
         let under_margin_edge = block_baseline(mode, atom.block + atom.margin_after, -atom.margin_before);
@@ -1214,6 +1215,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                         .is_some_and(|el| &*el.local_name == "button")
                 })
         });
+        // Of the controls with layout containment, only buttons sit on their content box.
+        let is_control = is_control && !(contained && is_image_button(ctx, id));
         let block_end = phys_extent(atom.padding, atom.border, mode, style.direction).block_end;
         let content_bottom = atom.block - block_end;
         let empty_control = is_control && !is_replaced && kind == BoxKind::InlineBlock;
@@ -1230,7 +1233,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             } else {
                 let default = if empty_control { content_bottom } else { fallback };
                 let inside = match ctx.fragments.get(fragment) {
-                    Some(f) if f.baseline_in_children() => {
+                    Some(f) if !contained && f.baseline_in_children() => {
                         let own = last_baseline.filter(|_| is_control);
                         inline_block_baseline(ctx, fragment).or(own)
                     }
@@ -5512,20 +5515,6 @@ pub(crate) fn control_text_size(text: &mut wave_text::TextContext, style: &BoxSt
 
 const COLOR_SWATCH_INSET: f32 = 4.0;
 
-/// Ascent and descent of the line in a file input. Its label shares the baseline of the button,
-/// which uses the system font at the size of the input, inside a 3px frame.
-pub(crate) fn file_line_metrics(fonts: Option<&wave_text::fonts::FontRegistry>, style: &BoxStyle) -> (f32, f32) {
-    const FRAME: f32 = 3.0;
-    let size = style.font_size.max(0.0);
-    let gap = (0.033 * size).round();
-    let gap_above = (gap * 0.5).floor();
-    let button_ascent = FRAME + (0.905 * size).round() + gap_above;
-    let button_descent = FRAME + (0.212 * size).round() + gap - gap_above;
-    let (_, ascent, height) = text_field_metrics(fonts, style);
-    let lead = style.line_height.map_or(0.0, |line| (line - height) * 0.5);
-    ((ascent + lead).max(button_ascent), (height - ascent + lead).max(button_descent))
-}
-
 fn is_button_input(doc: &wave_dom::Document, node_id: NodeId) -> bool {
     let Some(el) = doc.element(node_id) else {
         return false;
@@ -5538,6 +5527,14 @@ fn is_button_input(doc: &wave_dom::Document, node_id: NodeId) -> bool {
         .unwrap_or("")
         .to_ascii_lowercase();
     matches!(kind.as_str(), "button" | "submit" | "reset")
+}
+
+fn is_image_button(ctx: &LayoutCtx<'_>, id: BoxId) -> bool {
+    let node = ctx.boxes.get(id).and_then(|node| node.node_id);
+    ctx.doc
+        .zip(node)
+        .and_then(|(doc, node)| doc.element(node))
+        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "input")
 }
 
 /// A checkbox, radio button or range input sits on its border box. Without its native look it sits
@@ -5566,6 +5563,9 @@ pub(crate) fn control_baseline(
 ) -> Option<f32> {
     let el = ctx.doc?.element(ctx.boxes.get(id)?.node_id?)?;
     if el.ns.is_html() && &*el.local_name == "textarea" && !style.writing_mode.is_vertical() {
+        if style.hides_baselines() {
+            return None;
+        }
         let (_, ascent, normal) = text_field_metrics(Some(&ctx.text.fonts), style);
         let lead = (style.line_height.unwrap_or(normal) - normal) * 0.5;
         return Some(content_top + lead + ascent);
@@ -5590,10 +5590,18 @@ fn text_input_baseline(
     let native = has_native_look(doc, node_id);
     if &*el.local_name == "select" {
         let is_list = crate::box_builder::listbox_rows(doc, node_id, el).is_some();
-        // A select with its native look ignores the line height.
-        let line = if native { None } else { style.line_height };
-        return (!is_list)
-            .then(|| control_line_baseline(Some(&ctx.text.fonts), style, content_top, content_height, line));
+        if is_list || style.hides_baselines() {
+            return None;
+        }
+        // The native look ignores the line height and leaves one pixel over and under the line.
+        let (ascent, descent) = style_font_box(&ctx.text.fonts, style);
+        let line = if native {
+            ascent + descent + 2.0
+        } else {
+            style.line_height.unwrap_or(ascent + descent)
+        };
+        let lead = ((content_height - line) * 0.5).max(0.0);
+        return Some(content_top + lead + ((line + ascent - descent) * 0.5).floor());
     }
     if &*el.local_name != "input" {
         return None;
@@ -5608,36 +5616,38 @@ fn text_input_baseline(
     if matches!(kind.as_str(), "checkbox" | "radio" | "range") {
         return native.then_some(content_top + content_height);
     }
+    // An image button that shows text is no replaced box. Others sit on their margin box.
+    if kind == "image" {
+        return None;
+    }
+    if style.hides_baselines() {
+        return is_button_input(doc, node_id).then_some(content_top + content_height);
+    }
     if kind == "color" {
         // The baseline is the bottom of the swatch, or its middle when it is small.
         let bottom = content_height - COLOR_SWATCH_INSET;
         return Some(content_top + bottom.max(content_height * 0.5 + 2.0));
     }
     if kind == "file" {
-        return Some(content_top + file_line_metrics(Some(&ctx.text.fonts), style).0);
-    }
-    if kind == "image" {
-        let (_, ascent, _, normal) = text_field_box(Some(&ctx.text.fonts), style);
-        return Some(content_top + ((content_height - normal) * 0.5).max(0.0) + ascent);
+        let line = crate::fc::file_input::file_line(doc, node_id, Some(&ctx.text.fonts), style);
+        return Some(content_top + line.above);
     }
     if native && is_button_input(doc, node_id) {
-        return Some(control_line_baseline(Some(&ctx.text.fonts), style, content_top, content_height, None));
+        return Some(control_line_baseline(Some(&ctx.text.fonts), style, content_top, content_height));
     }
     let (_, ascent, descent, _) = text_field_box(Some(&ctx.text.fonts), style);
     Some(content_top + (content_height + ascent - descent) * 0.5)
 }
 
-/// Baseline of a control's one line of text, from its border box top. A control without a line
-/// height keeps its font's line height, and a line taller than the box starts at the top.
+/// Baseline of a control's one line of text, from its border box top. The line has its font's line
+/// height, and starts at the top when it is taller than the box.
 fn control_line_baseline(
     fonts: Option<&wave_text::fonts::FontRegistry>,
     style: &BoxStyle,
     content_top: f32,
     content_height: f32,
-    line_height: Option<f32>,
 ) -> f32 {
-    let (_, ascent, descent, normal) = text_field_box(fonts, style);
-    let line = line_height.unwrap_or(normal);
+    let (_, ascent, descent, line) = text_field_box(fonts, style);
     let lead = ((content_height - line) * 0.5).max(0.0);
     content_top + lead + (line + ascent - descent) * 0.5
 }
@@ -5650,7 +5660,8 @@ pub(crate) fn text_field_metrics(
     (average, ascent, height)
 }
 
-fn text_field_box(
+/// Average advance, ascent, descent and normal line height of the font of a control.
+pub(crate) fn text_field_box(
     fonts: Option<&wave_text::fonts::FontRegistry>,
     style: &BoxStyle,
 ) -> (f32, f32, f32, f32) {
@@ -5671,7 +5682,7 @@ fn text_field_box(
     (average, ascent, descent, height)
 }
 
-fn resolve_style_font(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle, ch: Option<char>) -> Option<ResolvedFont> {
+pub(crate) fn resolve_style_font(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle, ch: Option<char>) -> Option<ResolvedFont> {
     let mut buf = [0u8; 4];
     let text: &str = match ch {
         Some(c) => &*c.encode_utf8(&mut buf),
@@ -7021,8 +7032,8 @@ mod tests {
 }
 pub(crate) use inner::PreparedInlines;
 pub(crate) use inner::{
-    central_split, computed_unicode_bidi, control_baseline, control_text_size, file_line_metrics,
-    has_native_look, leading_extents, node_language, rounded_metrics, run_font_box, style_font_box,
-    style_font_metrics, style_metrics, text_field_metrics,
+    central_split, computed_unicode_bidi, control_baseline, control_text_size, has_native_look,
+    leading_extents, node_language, resolve_style_font, rounded_metrics, run_font_box,
+    style_font_box, style_font_metrics, style_metrics, text_field_box, text_field_metrics,
 };
 pub use inner::{layout_inline, measure_beside_floats, measure_inline, InlineScratch};

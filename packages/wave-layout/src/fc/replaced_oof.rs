@@ -239,7 +239,9 @@ pub(crate) fn control_metadata(
                 height = ascent + descent + 2.0;
             }
         }
-        meta.natural_width = Some(width.ceil());
+        // The sum of the advances can be a little more than a whole number, which is no more room.
+        const SLACK: f32 = 1.0 / 256.0;
+        meta.natural_width = Some((width - SLACK).ceil());
         meta.natural_height = Some(height);
         meta.aspect_ratio = None;
         return meta;

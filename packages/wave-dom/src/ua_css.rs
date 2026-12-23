@@ -198,6 +198,19 @@ input[type="file" i] {
     background-color: transparent;
     white-space: pre;
 }
+input[type="file" i]::file-selector-button {
+    appearance: auto;
+    display: inline-block;
+    box-sizing: border-box;
+    margin-inline-end: 4px;
+    padding-block: 1px;
+    padding-inline: 6px;
+    border: 2px outset #000000;
+    background-color: ButtonFace;
+    color: ButtonText;
+    font: 1em Arial, sans-serif;
+    text-align: center;
+}
 input[type="checkbox" i], input[type="radio" i] {
     appearance: auto;
     box-sizing: border-box;
@@ -235,6 +248,7 @@ textarea {
 }
 select {
     appearance: auto;
+    -moz-default-appearance: listbox;
     border: 1px solid #767676;
     background-color: Field;
     color: FieldText;
@@ -242,6 +256,7 @@ select {
     overflow: clip;
 }
 select:is([multiple], [size]:not([size="0"], [size="1"])) {
+    -moz-default-appearance: none;
     overflow-x: hidden;
     overflow-y: scroll;
     font: 13.3333px Arial, sans-serif;
@@ -260,6 +275,35 @@ select:is([multiple], [size]:not([size="0"], [size="1"])) option:checked { backg
 select:is([multiple], [size]:not([size="0"], [size="1"])):focus option:checked { background-color: #1967d2; color: white; }
 select:is([multiple], [size]:not([size="0"], [size="1"])) optgroup { display: block; }
 select:is([multiple], [size]:not([size="0"], [size="1"])) hr { border: none; margin: 0.5em 0 0; }
+select::picker-icon { display: block; margin-inline-start: auto; }
+@appearance-base {
+    select {
+        display: inline-flex;
+        gap: 0.5em;
+        padding-block: 0.25em;
+        padding-inline: 0.5em;
+        border: 1px solid;
+        border-radius: 0.5em;
+        background-color: transparent;
+        color: inherit;
+        font: inherit;
+        letter-spacing: inherit;
+        word-spacing: inherit;
+        line-height: inherit;
+        white-space: initial;
+        text-align: start;
+        overflow: visible;
+    }
+    select > button {
+        display: contents;
+        color: inherit;
+        font: inherit;
+        letter-spacing: inherit;
+        word-spacing: inherit;
+        line-height: inherit;
+        text-align: inherit;
+    }
+}
 img, *|svg, canvas, video, iframe, embed, object { display: inline; }
 iframe { border: 2px inset; }
 *|svg:not(:root) { overflow: hidden; }
@@ -293,7 +337,7 @@ noscript { display: none !important; }
 /// Extra UA rules applied in quirks mode.
 pub const QUIRKS_UA_CSS: &str = r#"
 @namespace url(http://www.w3.org/1999/xhtml);
-input, textarea { box-sizing: border-box; }
+input:not([type="image" i]), textarea { box-sizing: border-box; }
 table {
   color: -moz-inherit-from-body;
   font-weight: initial;

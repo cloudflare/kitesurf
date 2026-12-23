@@ -3470,6 +3470,8 @@ mod tests {
             contain_intrinsic_height: None,
             contain_intrinsic_width_auto: false,
             contain_intrinsic_height_auto: false,
+            keeps_auto_min: [false; 2],
+            hides_baselines: false,
             anchor: None,
         });
         let group = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle { opacity: 0.5, ..BoxStyle::default() });

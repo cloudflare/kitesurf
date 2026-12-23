@@ -562,6 +562,11 @@ impl BoxTree {
         id
     }
 
+    /// Add a control that is no replaced box, so that a change of its state is noticed.
+    pub(crate) fn note_form_control(&mut self, id: BoxId) {
+        self.form_controls.push(id);
+    }
+
     pub(crate) fn form_controls(&self) -> &[BoxId] {
         &self.form_controls
     }
@@ -711,7 +716,12 @@ impl BoxTree {
         let marker = self
             .pseudo_sources
             .get(&id)
-            .is_some_and(|source| source.pseudo == PseudoElement::Marker);
+            .is_some_and(|source| {
+                matches!(
+                    source.pseudo,
+                    PseudoElement::Marker | PseudoElement::PickerIcon
+                )
+            });
         marker
             && matches!(
                 self.style_by_id(node.style_id).list_style_type,
