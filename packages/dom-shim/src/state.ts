@@ -107,14 +107,29 @@ export interface AuthOffsetMetricsSnapshot {
   height: number;
 }
 
-export interface ListenerEntry {
-  listener: Function | { handleEvent?: unknown };
-  capture: boolean;
-  once: boolean;
-  passive: boolean;
-  internal?: boolean;
-  detachAbort?: () => void;
+export type ListenerCallback = Function | { handleEvent?: unknown };
+
+// Pack listener booleans, removal state, and IDL handler identity into one Smi so single-listener
+// targets stay small and dispatch checks removal in O(1).
+export const LISTENER_CAPTURE = 1;
+export const LISTENER_ONCE = 2;
+export const LISTENER_PASSIVE = 4;
+export const LISTENER_INTERNAL = 8;
+export const LISTENER_REMOVED = 16;
+export const LISTENER_HANDLER = 32;
+
+export class ListenerRecord {
+  type: string;
+  listener: ListenerCallback;
+  flags: number;
+  constructor(type: string, listener: ListenerCallback, flags: number) {
+    this.type = type;
+    this.listener = listener;
+    this.flags = flags;
+  }
 }
+
+export type TargetListenerStore = ListenerRecord | ListenerRecord[] | Map<string, ListenerRecord[]>;
 
 // How the page URL changes. "hash" pushed a session history entry and "hashReplace" replaced the
 // current one; "traverse" moved to another entry and comes with the distance.
@@ -312,7 +327,7 @@ export function setCookieString(s: string): void {
   cookieString = typeof s === "string" ? s : "";
 }
 
-export const listenerRegistry = new Map<string, Map<string, ListenerEntry[]>>();
+export const listenerRegistry = new Map<string, TargetListenerStore>();
 
 export const WINDOW_KEY = "window";
 

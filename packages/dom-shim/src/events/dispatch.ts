@@ -16,8 +16,15 @@ import {
   nodeFor,
   elementFor,
   listenerRegistry,
+  ListenerRecord,
+  LISTENER_CAPTURE,
+  LISTENER_ONCE,
+  LISTENER_PASSIVE,
+  LISTENER_INTERNAL,
+  LISTENER_REMOVED,
+  LISTENER_HANDLER,
 } from "../state.js";
-import type { ListenerEntry } from "../state.js";
+import type { ListenerCallback, TargetListenerStore } from "../state.js";
 import type * as Idl from "../idl/types.generated.js";
 import { activationListenerIds, hasParsedHandle, liveWrapper } from "../registries.js";
 import { hostIdToDoc } from "../registries.js";
@@ -92,9 +99,14 @@ export function isEventListenerAllowed(): boolean {
   return !eventListenerGate || eventListenerGate();
 }
 
-// The listeners of node wrappers and of all other targets but Window. A parsed node is its own key
-// until it moves into the page and has an id there, and it finds the same listeners after.
-const targetListeners = new WeakMap<object, Map<string, ListenerEntry[]>>();
+// One record directly for a single listener, a flat array up to the threshold, and a per-type Map
+// only for heavy targets so common row and card elements avoid Map and array overhead.
+const targetListeners = new WeakMap<object, TargetListenerStore>();
+// Few listeners pass options.signal, so keeping abort cleanup out-of-band saves a slot per record.
+const abortDetachers = new WeakMap<ListenerRecord, () => void>();
+const LISTENER_MAP_THRESHOLD = 16;
+
+type ListenerStoreKey = number | string | object;
 
 function isObjectKey(key: unknown): key is Idl.EventTarget {
   return typeof key === "object" && key !== null;
@@ -111,9 +123,16 @@ export const ACTIVATION_EVENT_TYPES: ReadonlySet<string> = new Set([
   "auxclick",
 ]);
 
-function hasActivationListener(byType: Map<string, ListenerEntry[]>): boolean {
+function hasActivationListener(store: TargetListenerStore): boolean {
+  if (store instanceof ListenerRecord) return ACTIVATION_EVENT_TYPES.has(store.type);
+  if (Array.isArray(store)) {
+    for (let i = 0; i < store.length; i++) {
+      if (ACTIVATION_EVENT_TYPES.has(store[i].type)) return true;
+    }
+    return false;
+  }
   for (const type of ACTIVATION_EVENT_TYPES) {
-    if ((byType.get(type)?.length ?? 0) > 0) return true;
+    if ((store.get(type)?.length ?? 0) > 0) return true;
   }
   return false;
 }
@@ -122,8 +141,8 @@ export function activationListenerNodeIds(): number[] {
   const ids: number[] = [];
   for (const id of activationListenerIds) {
     const wrapper = liveWrapper(id);
-    const byType = wrapper ? targetListeners.get(wrapper) : undefined;
-    if (byType && hasActivationListener(byType)) ids.push(id);
+    const store = wrapper ? targetListeners.get(wrapper) : undefined;
+    if (store && hasActivationListener(store)) ids.push(id);
     else activationListenerIds.delete(id);
   }
   return ids;
@@ -132,37 +151,209 @@ export function activationListenerNodeIds(): number[] {
 // Only listeners that a page node takes are counted as they come.
 // One that arrives with its node has to be counted then.
 export function noteAdoptedListeners(node: object, nodeId: number): void {
-  const byType = targetListeners.get(node);
-  if (byType && hasActivationListener(byType)) activationListenerIds.add(nodeId);
+  const store = targetListeners.get(node);
+  if (store && hasActivationListener(store)) activationListenerIds.add(nodeId);
 }
 
-export function listenersFor(key: EventTargetKey, type: string): ListenerEntry[] | null {
+function storeKeyOf(key: ListenerStoreKey, materialize: boolean): object | string | null {
+  if (typeof key === "number") return liveWrapper(key) ?? (materialize ? nodeFor(key) : null);
+  return key;
+}
+
+function readStore(key: ListenerStoreKey): TargetListenerStore | undefined {
   if (typeof key === "number") {
     const wrapper = liveWrapper(key);
-    return (wrapper && targetListeners.get(wrapper)?.get(type)) ?? null;
+    return wrapper ? targetListeners.get(wrapper) : undefined;
   }
-  const byType = isObjectKey(key) ? targetListeners.get(key) : listenerRegistry.get(key);
-  return byType?.get(type) ?? null;
+  return typeof key === "object" ? targetListeners.get(key) : listenerRegistry.get(key);
 }
 
-// Most elements with a listener have one for a type. An array that is made with it has room for one
-// entry, where the first push to an empty array makes room for 17.
-function storeListener(key: EventTargetKey, type: string, entry: ListenerEntry): void {
-  const list = listenersFor(key, type);
-  if (list) {
-    list.push(entry);
+function writeStore(target: object | string, store: TargetListenerStore): void {
+  if (typeof target === "object") targetListeners.set(target, store);
+  else listenerRegistry.set(target, store);
+}
+
+function deleteStore(target: object | string): void {
+  if (typeof target === "object") targetListeners.delete(target);
+  else listenerRegistry.delete(target);
+}
+
+function storeListener(key: ListenerStoreKey, entry: ListenerRecord): void {
+  const target = storeKeyOf(key, true);
+  if (target === null) return;
+  const existing =
+    typeof target === "object" ? targetListeners.get(target) : listenerRegistry.get(target);
+  if (existing === undefined) {
+    writeStore(target, entry);
     return;
   }
-  const target = typeof key === "number" ? nodeFor(key) : key;
-  if (target === null) return;
-  const isObject = isObjectKey(target);
-  let byType = isObject ? targetListeners.get(target) : listenerRegistry.get(target);
-  if (!byType) {
-    byType = new Map();
-    if (isObject) targetListeners.set(target, byType);
-    else listenerRegistry.set(target, byType);
+  if (existing instanceof ListenerRecord) {
+    writeStore(target, [existing, entry]);
+    return;
   }
-  byType.set(type, [entry]);
+  if (Array.isArray(existing)) {
+    if (existing.length < LISTENER_MAP_THRESHOLD) {
+      existing.push(entry);
+      return;
+    }
+    const byType = new Map<string, ListenerRecord[]>();
+    for (let i = 0; i < existing.length; i++) {
+      const rec = existing[i];
+      const bucket = byType.get(rec.type);
+      if (bucket) bucket.push(rec);
+      else byType.set(rec.type, [rec]);
+    }
+    const bucket = byType.get(entry.type);
+    if (bucket) bucket.push(entry);
+    else byType.set(entry.type, [entry]);
+    writeStore(target, byType);
+    return;
+  }
+  const bucket = existing.get(entry.type);
+  if (bucket) bucket.push(entry);
+  else existing.set(entry.type, [entry]);
+}
+
+function hasMatchingListener(
+  store: TargetListenerStore,
+  type: string,
+  listener: ListenerCallback,
+  captureBit: number,
+): boolean {
+  const mask = LISTENER_CAPTURE | LISTENER_HANDLER;
+  if (store instanceof ListenerRecord) {
+    return (
+      store.type === type && store.listener === listener && (store.flags & mask) === captureBit
+    );
+  }
+  if (Array.isArray(store)) {
+    for (let i = 0; i < store.length; i++) {
+      const rec = store[i];
+      if (rec.type === type && rec.listener === listener && (rec.flags & mask) === captureBit) {
+        return true;
+      }
+    }
+    return false;
+  }
+  const bucket = store.get(type);
+  if (!bucket) return false;
+  for (let i = 0; i < bucket.length; i++) {
+    const rec = bucket[i];
+    if (rec.listener === listener && (rec.flags & mask) === captureBit) return true;
+  }
+  return false;
+}
+
+function detachRecord(record: ListenerRecord): void {
+  record.flags |= LISTENER_REMOVED;
+  const detach = abortDetachers.get(record);
+  if (detach) {
+    abortDetachers.delete(record);
+    detach();
+  }
+  noteListenerRemoved(record.type);
+}
+
+function removeFromStore(
+  target: object | string,
+  store: TargetListenerStore,
+  type: string,
+  matches: (record: ListenerRecord) => boolean,
+): boolean {
+  if (store instanceof ListenerRecord) {
+    if (store.type !== type || !matches(store)) return false;
+    deleteStore(target);
+    detachRecord(store);
+    return true;
+  }
+  if (Array.isArray(store)) {
+    for (let i = 0; i < store.length; i++) {
+      const rec = store[i];
+      if (rec.type !== type || !matches(rec)) continue;
+      store.splice(i, 1);
+      if (store.length === 0) deleteStore(target);
+      else if (store.length === 1) writeStore(target, store[0]);
+      detachRecord(rec);
+      return true;
+    }
+    return false;
+  }
+  const bucket = store.get(type);
+  if (!bucket) return false;
+  for (let i = 0; i < bucket.length; i++) {
+    const rec = bucket[i];
+    if (!matches(rec)) continue;
+    bucket.splice(i, 1);
+    if (bucket.length === 0) {
+      store.delete(type);
+      if (store.size === 0) deleteStore(target);
+    }
+    detachRecord(rec);
+    return true;
+  }
+  return false;
+}
+
+function removeExactRecord(key: ListenerStoreKey, targetRecord: ListenerRecord): void {
+  const target = storeKeyOf(key, false);
+  if (target === null) return;
+  const store =
+    typeof target === "object" ? targetListeners.get(target) : listenerRegistry.get(target);
+  if (!store) return;
+  removeFromStore(target, store, targetRecord.type, (rec) => rec === targetRecord);
+}
+
+export function getIdlHandler(key: number | object, type: string): Function | null {
+  const store = readStore(key);
+  if (!store) return null;
+  if (store instanceof ListenerRecord) {
+    return store.type === type &&
+      (store.flags & LISTENER_HANDLER) !== 0 &&
+      typeof store.listener === "function"
+      ? store.listener
+      : null;
+  }
+  if (Array.isArray(store)) {
+    for (let i = 0; i < store.length; i++) {
+      const rec = store[i];
+      if (
+        rec.type === type &&
+        (rec.flags & LISTENER_HANDLER) !== 0 &&
+        typeof rec.listener === "function"
+      ) {
+        return rec.listener;
+      }
+    }
+    return null;
+  }
+  const bucket = store.get(type);
+  if (!bucket) return null;
+  for (let i = 0; i < bucket.length; i++) {
+    const rec = bucket[i];
+    if ((rec.flags & LISTENER_HANDLER) !== 0 && typeof rec.listener === "function") {
+      return rec.listener;
+    }
+  }
+  return null;
+}
+
+// IDL handlers live in the same listener store under LISTENER_HANDLER so setting one adds no
+// extra per-element slot object while staying isolated from addEventListener/removeEventListener.
+export function setIdlHandler(key: number | object, type: string, handler: Function | null): void {
+  const target = storeKeyOf(key, handler !== null);
+  if (target !== null) {
+    const store =
+      typeof target === "object" ? targetListeners.get(target) : listenerRegistry.get(target);
+    if (store) {
+      removeFromStore(target, store, type, (rec) => (rec.flags & LISTENER_HANDLER) !== 0);
+    }
+  }
+  if (handler === null) return;
+  let flags = LISTENER_HANDLER;
+  if (defaultPassiveFor(key, type)) flags |= LISTENER_PASSIVE;
+  storeListener(key, new ListenerRecord(type, handler, flags));
+  if (typeof key === "number" && ACTIVATION_EVENT_TYPES.has(type)) activationListenerIds.add(key);
+  noteListenerType(type);
 }
 
 export interface NormalizedListenerOptions {
@@ -230,31 +421,44 @@ export function addListener(
   internal = false,
 ): void {
   if (typeof type !== "string") return;
-  const opts = normalizeListenerOptions(options);
-  const signal = extractListenerSignal(options);
+  let capture = false;
+  let once = false;
+  let passive = false;
+  let hasPassive = false;
+  let signal: AbortSignal | undefined;
+  if (options !== undefined && options !== null) {
+    if (typeof options === "object" || typeof options === "function") {
+      capture = !!Reflect.get(options, "capture");
+      once = !!Reflect.get(options, "once");
+      const rawPassive: unknown = Reflect.get(options, "passive");
+      passive = !!rawPassive;
+      if (typeof options === "object") {
+        hasPassive = rawPassive !== undefined;
+        signal = extractListenerSignal(options);
+      }
+    } else {
+      capture = !!options;
+    }
+  }
   if (listener == null) return;
   if (typeof listener !== "function" && typeof listener !== "object") return;
   if (signal?.aborted) return;
-  let passive = opts.passive;
-  if (!listenerOptionsHadPassive(options)) {
-    passive = defaultPassiveFor(key, type);
-  }
-  for (const entry of listenersFor(key, type) ?? []) {
-    if (entry.listener === listener && entry.capture === opts.capture) return;
-  }
-  const entry: ListenerEntry = {
-    listener,
-    capture: opts.capture,
-    once: opts.once,
-    passive,
-    ...(internal ? { internal: true } : {}),
-  };
+  if (!hasPassive) passive = defaultPassiveFor(key, type);
+  const captureBit = capture ? LISTENER_CAPTURE : 0;
+  const existing = readStore(key);
+  if (existing && hasMatchingListener(existing, type, listener, captureBit)) return;
+  const flags =
+    captureBit |
+    (once ? LISTENER_ONCE : 0) |
+    (passive ? LISTENER_PASSIVE : 0) |
+    (internal ? LISTENER_INTERNAL : 0);
+  const entry = new ListenerRecord(type, listener, flags);
   if (signal) {
-    const onAbort = () => removeListener(key, type, listener, opts.capture);
+    const onAbort = (): void => removeListener(key, type, listener, capture);
     signal.addEventListener("abort", onAbort, { once: true });
-    entry.detachAbort = () => signal.removeEventListener("abort", onAbort);
+    abortDetachers.set(entry, () => signal.removeEventListener("abort", onAbort));
   }
-  storeListener(key, type, entry);
+  storeListener(key, entry);
   if (typeof key === "number" && ACTIVATION_EVENT_TYPES.has(type)) activationListenerIds.add(key);
   noteListenerType(type);
 }
@@ -269,7 +473,7 @@ export function addInternalListener(
   addListener(key, type, listener, options, true);
 }
 
-export function defaultPassiveFor(key: EventTargetKey, type: string): boolean {
+export function defaultPassiveFor(key: ListenerStoreKey, type: string): boolean {
   if (type !== "touchstart" && type !== "touchmove" && type !== "wheel" && type !== "mousewheel") {
     return false;
   }
@@ -301,18 +505,19 @@ export function removeListener(
       capture = !!options;
     }
   }
-  const list = listenersFor(key, type);
-  if (!list) return;
-  for (let i = 0; i < list.length; i++) {
-    const e = list[i];
-    if (e.listener === listener && e.capture === capture) {
-      e.detachAbort?.();
-      e.detachAbort = undefined;
-      list.splice(i, 1);
-      noteListenerRemoved(type);
-      return;
-    }
-  }
+  const target = storeKeyOf(key, false);
+  if (target === null) return;
+  const store =
+    typeof target === "object" ? targetListeners.get(target) : listenerRegistry.get(target);
+  if (!store) return;
+  const captureBit = capture ? LISTENER_CAPTURE : 0;
+  const mask = LISTENER_CAPTURE | LISTENER_HANDLER;
+  removeFromStore(
+    target,
+    store,
+    type,
+    (rec) => rec.listener === listener && (rec.flags & mask) === captureBit,
+  );
 }
 
 function flatParentId(nodeId: number): number {
@@ -789,10 +994,12 @@ function dispatchOnKeyInnerUnsafe(
     if (state.stopPropagation) break;
     const entry = path[i];
     state.eventPhase = entry.target === entry.key ? 2 : 1;
-    const list = listenersFor(entry.key, metadata.type);
-    if (!list || list.length === 0) continue;
+    const store = readStore(entry.key);
+    if (!store) continue;
+    const matched = matchListenersForPhase(store, metadata.type, true);
+    if (!matched) continue;
     if (!applyRetargeting(event, entry, targetKey, origRelatedId)) continue;
-    invokeEntryListeners(entry, list, event, state, true);
+    invokeEntryListeners(entry, matched, event, state);
   }
 
   // Pass 2 (bubbling): target to outermost; AT_TARGET entries fire even when bubbles is false.
@@ -802,30 +1009,72 @@ function dispatchOnKeyInnerUnsafe(
     const isAtTarget = entry.target === entry.key;
     if (!isAtTarget && !metadata.bubbles) continue;
     state.eventPhase = isAtTarget ? 2 : 3;
-    const list = listenersFor(entry.key, metadata.type);
-    if (!list || list.length === 0) continue;
+    const store = readStore(entry.key);
+    if (!store) continue;
+    const matched = matchListenersForPhase(store, metadata.type, false);
+    if (!matched) continue;
     if (!applyRetargeting(event, entry, targetKey, origRelatedId)) continue;
-    invokeEntryListeners(entry, list, event, state, false);
+    invokeEntryListeners(entry, matched, event, state);
   }
 
   return !(metadata.cancelable && isEventDefaultPrevented(event));
+}
+
+function matchListenersForPhase(
+  store: TargetListenerStore,
+  type: string,
+  capture: boolean,
+): ListenerRecord | ListenerRecord[] | null {
+  const captureBit = capture ? LISTENER_CAPTURE : 0;
+  if (store instanceof ListenerRecord) {
+    return store.type === type && (store.flags & LISTENER_CAPTURE) === captureBit ? store : null;
+  }
+  let first: ListenerRecord | null = null;
+  let matches: ListenerRecord[] | null = null;
+  if (Array.isArray(store)) {
+    for (let i = 0; i < store.length; i++) {
+      const rec = store[i];
+      if (rec.type !== type || (rec.flags & LISTENER_CAPTURE) !== captureBit) continue;
+      if (first === null) first = rec;
+      else if (matches === null) matches = [first, rec];
+      else matches.push(rec);
+    }
+  } else {
+    const bucket = store.get(type);
+    if (!bucket) return null;
+    for (let i = 0; i < bucket.length; i++) {
+      const rec = bucket[i];
+      if ((rec.flags & LISTENER_CAPTURE) !== captureBit) continue;
+      if (first === null) first = rec;
+      else if (matches === null) matches = [first, rec];
+      else matches.push(rec);
+    }
+  }
+  return matches ?? first;
 }
 
 // `window.event` is only visible to listeners outside the shadow trees in the path, and
 // composedPath() reveals the closed roots the current listener can already see.
 function invokeEntryListeners(
   entry: PropagationEntry,
-  list: ListenerEntry[],
+  matched: ListenerRecord | ListenerRecord[],
   event: KsEvent,
   state: EventState,
-  capture: boolean,
 ): void {
   state.currentRootChain = entry.rootChain;
   setEventCurrentTarget(event, targetForKey(entry.key));
-  invokeListeners(list, event, capture, entry.inShadowTree ? undefined : event);
+  const visible = entry.inShadowTree ? undefined : event;
+  if (matched instanceof ListenerRecord) {
+    invokeRecord(entry.key, matched, event, state, visible);
+    return;
+  }
+  for (let i = 0; i < matched.length; i++) {
+    if (state.stopImmediatePropagation) return;
+    invokeRecord(entry.key, matched[i], event, state, visible);
+  }
 }
 
-function listenerCallbackOf(listener: ListenerEntry["listener"]): unknown {
+function listenerCallbackOf(listener: ListenerCallback): unknown {
   return typeof listener === "function" ? listener : undefined;
 }
 
@@ -873,7 +1122,7 @@ function writeRealmEvent(win: object, value: unknown): void {
   } catch {}
 }
 
-function invokeListenerCallback(listener: ListenerEntry["listener"], event: KsEvent): void {
+function invokeListenerCallback(listener: ListenerCallback, event: KsEvent): void {
   if (typeof listener === "function") {
     listener.call(event.currentTarget, event);
     return;
@@ -886,82 +1135,69 @@ function invokeListenerCallback(listener: ListenerEntry["listener"], event: KsEv
   }
 }
 
-export function invokeListeners(
-  list: ListenerEntry[],
+function invokeRecord(
+  key: ListenerStoreKey,
+  entry: ListenerRecord,
   event: KsEvent,
-  captureOnly: boolean | null,
+  state: EventState,
   visible: unknown,
 ): void {
-  // Listener changes do not alter this pass, but removed entries are skipped.
-  const snapshot = list.slice();
-  const state = eventState(event);
-  for (const entry of snapshot) {
-    if (state.stopImmediatePropagation) return;
-    if (captureOnly !== null && captureOnly !== entry.capture) continue;
-    if (list.indexOf(entry) < 0) continue;
-    if (!entry.internal && !isEventListenerAllowed()) continue;
-    // Remove once-listeners before page code so reentrant dispatch cannot invoke them again.
-    if (entry.once) {
-      const idx = list.indexOf(entry);
-      if (idx >= 0) {
-        entry.detachAbort?.();
-        entry.detachAbort = undefined;
-        list.splice(idx, 1);
-        noteListenerRemoved(event.type);
-      }
-    }
-    let thrown: unknown = null;
-    let threw = false;
-    const prevPassive = isEventInPassiveListener(event);
-    setEventInPassiveListener(event, !!entry.passive);
-    // A callback tagged with another realm sees that realm's window.event, and its throw is
-    // reported there; the embedder's global event stays untouched.
-    const cbWin = callbackRealmOf(listenerCallbackOf(entry.listener));
-    let prevRealm: unknown;
-    let prevGlobal: unknown;
-    let prevWindow: unknown;
-    if (cbWin) {
-      prevRealm = readRealmEvent(cbWin);
-      writeRealmEvent(cbWin, visible);
-    } else {
-      prevGlobal = readGlobalEvent();
-      prevWindow = readWindowEvent();
-      writeGlobalEvent(visible);
-      writeWindowEvent(visible);
-    }
+  if (state.stopImmediatePropagation) return;
+  if ((entry.flags & LISTENER_REMOVED) !== 0) return;
+  if ((entry.flags & LISTENER_INTERNAL) === 0 && !isEventListenerAllowed()) return;
+  // Remove once-listeners before page code so reentrant dispatch cannot invoke them again.
+  if ((entry.flags & LISTENER_ONCE) !== 0) removeExactRecord(key, entry);
+  let thrown: unknown = null;
+  let threw = false;
+  const prevPassive = isEventInPassiveListener(event);
+  setEventInPassiveListener(event, (entry.flags & LISTENER_PASSIVE) !== 0);
+  // A callback tagged with another realm sees that realm's window.event, and its throw is
+  // reported there; the embedder's global event stays untouched.
+  const cbWin = callbackRealmOf(listenerCallbackOf(entry.listener));
+  let prevRealm: unknown;
+  let prevGlobal: unknown;
+  let prevWindow: unknown;
+  if (cbWin) {
+    prevRealm = readRealmEvent(cbWin);
+    writeRealmEvent(cbWin, visible);
+  } else {
+    prevGlobal = readGlobalEvent();
+    prevWindow = readWindowEvent();
+    writeGlobalEvent(visible);
+    writeWindowEvent(visible);
+  }
+  try {
     try {
-      try {
-        invokeListenerCallback(entry.listener, event);
-      } catch (err) {
-        thrown = err;
-        threw = true;
-      }
-      // The untagged window.event belongs to the embedder, not this event: restore it before
-      // reportException so an onerror handler there sees the outer event.
-      if (!cbWin) {
-        writeGlobalEvent(prevGlobal);
-        writeWindowEvent(prevWindow);
-      }
-      if (threw) {
-        reportException(thrown, cbWin);
-        try {
-          console.error(
-            "[kitesurf] event listener for",
-            event.type,
-            "threw:",
-            errorStackOrMessage(thrown),
-          );
-        } catch {}
-      }
-    } finally {
-      // A tagged callback's realm keeps the event through reporting, so a handler that runs
-      // there still sees the event this listener saw.
-      if (cbWin) writeRealmEvent(cbWin, prevRealm);
-      else {
-        writeGlobalEvent(prevGlobal);
-        writeWindowEvent(prevWindow);
-      }
-      setEventInPassiveListener(event, prevPassive);
+      invokeListenerCallback(entry.listener, event);
+    } catch (err) {
+      thrown = err;
+      threw = true;
     }
+    // The untagged window.event belongs to the embedder, not this event: restore it before
+    // reportException so an onerror handler there sees the outer event.
+    if (!cbWin) {
+      writeGlobalEvent(prevGlobal);
+      writeWindowEvent(prevWindow);
+    }
+    if (threw) {
+      reportException(thrown, cbWin);
+      try {
+        console.error(
+          "[kitesurf] event listener for",
+          event.type,
+          "threw:",
+          errorStackOrMessage(thrown),
+        );
+      } catch {}
+    }
+  } finally {
+    // A tagged callback's realm keeps the event through reporting, so a handler that runs
+    // there still sees the event this listener saw.
+    if (cbWin) writeRealmEvent(cbWin, prevRealm);
+    else {
+      writeGlobalEvent(prevGlobal);
+      writeWindowEvent(prevWindow);
+    }
+    setEventInPassiveListener(event, prevPassive);
   }
 }
