@@ -983,6 +983,22 @@ impl Vm {
                         pc = ipc.wrapping_add(2);
                         pin.set_reg(usize::from(decode_bx(word) as u8), bool_value(result));
                         continue;
+                    } else if op_byte == ExtOp::CheckObject as u8
+                        && pin.reg(usize::from(decode_bx(word) as u8)).is_object()
+                    {
+                        pc = ipc.wrapping_add(2);
+                        continue;
+                    } else if op_byte == ExtOp::IterStep as u8
+                        && pin.reg(usize::from(decode_bx(word) >> 8)).is_object()
+                    {
+                        match super::iter::step_object_iter(self, word, payload, pin.index(ipc)) {
+                            0 => return None,
+                            2 => {
+                                pc = ipc.wrapping_add(2);
+                                continue;
+                            }
+                            _ => {}
+                        }
                     }
                     let at = pin.index(ipc);
                     match with_registers!(

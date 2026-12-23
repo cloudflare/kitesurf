@@ -259,12 +259,6 @@ fn step_ext(
     }
     super::call::store_pc(vm, *pc);
     if op_byte == ExtOp::IterStep as u8 {
-        let iter = base + usize::from(args.arg0 >> 8);
-        if let Some(generator) = iter::generator_of_loop(vm, iter)
-            && iter::start_step(vm, generator, args.reg0(), payload)
-        {
-            return ExtOutcome::Pushed;
-        }
         return iterator_op(vm, host, ExtOp::IterStep, args, instr_pc, pc, base);
     }
     // With a payload it makes the error itself, and the register only holds what that is about.
