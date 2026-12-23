@@ -541,10 +541,7 @@ impl Sweep<'_, '_> {
             self.refuse(cb_record, node, "line", Some(&style));
             return;
         }
-        if !position.logical && position.paragraph == NO_RECORD {
-            self.refuse(cb_record, node, "adapter", Some(&style));
-            return;
-        }
+
         let is_fixed = style.position == PositionKind::Fixed;
         let Some((cb, cb_mode, cb_direction, cb_node)) = self.cb_geometry(cb_record, is_fixed)
         else {
