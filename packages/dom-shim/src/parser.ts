@@ -7,6 +7,7 @@
 import type { DomHandle } from "../../core/pkg/kitesurf_core";
 import { dom, liveDocument, pageUrl, opts } from "./state.js";
 import {
+  parsedAttrNs,
   parsedHandle,
   parsedHandleExactNames,
   parsedHandleXml,
@@ -33,7 +34,12 @@ import { ksSpan } from "./otel.js";
 import { validateXMLName, validateAndExtract, XML_NS, XMLNS_NS } from "./util/validation.js";
 import { camelToDash } from "./util/strings.js";
 import { DOMImplementationCls } from "./document.js";
-import { inlineStyleOf, isXmlDocument, resyncInlineStyle } from "./element/element.js";
+import {
+  assertXmlFragment,
+  inlineStyleOf,
+  isXmlDocument,
+  resyncInlineStyle,
+} from "./element/element.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
 import {
   NodeListCls,
@@ -297,6 +303,14 @@ class ParsedElement {
     } catch {
       return "";
     }
+  }
+  set innerHTML(v: string) {
+    if (!this.ownerDocument || !this.ownerDocument._mutable) {
+      throw notSupported("innerHTML setter on DOMParser result (read-only)");
+    }
+    const htmlText = v == null ? "" : String(v);
+    const markup = isXmlDocument(this) ? assertXmlFragment(htmlText) : htmlText;
+    requireParsedHandle(this).setInnerHtml(this._id, markup);
   }
   get outerHTML(): string {
     try {
@@ -608,7 +622,6 @@ class ParsedElement {
     } catch {}
     return child;
   }
-  // Node wrappers stay dynamic; a non-null reference remains unsupported.
   insertBefore<T extends AdoptableNode | null | undefined>(
     newChild: T,
     refChild: Idl.Node | null,
@@ -618,13 +631,86 @@ class ParsedElement {
     }
     assertCanHaveChildren(this, "insertBefore");
     if (refChild == null) return this.appendChild(newChild);
-    throw notSupported(
-      "insertBefore with non-null refChild on iframe doc " +
-        "(Phase-iframes-2 limitation; appendChild-equivalent only)",
-    );
+    const candidate = newChild;
+    if (!candidate) throw notSupported("insertBefore: null/undefined child");
+    const handle = requireParsedHandle(this);
+    const refId: unknown = Reflect.get(Object(refChild), "_id");
+    if (
+      parsedHandle(Object(refChild)) !== handle ||
+      typeof refId !== "number" ||
+      handle.parentId(refId) !== this._id
+    ) {
+      throw new DOMException(
+        "The node before which the new node is to be inserted is not a child of this node.",
+        "NotFoundError",
+      );
+    }
+    const candidateDom = parsedHandle(candidate);
+    if (candidateDom && candidateDom !== handle) {
+      adoptIntoDom(handle, candidate, this.ownerDocument);
+    }
+    if (typeof candidate._id !== "number" || candidate._id < 0) {
+      throw notSupported("insertBefore: unsupported child shape");
+    }
+    if (candidate.nodeType === DOCUMENT_FRAGMENT_NODE) {
+      const ids = Array.from<number>(handle.childIds(candidate._id));
+      for (const cid of ids) {
+        handle.insertBeforeNode(this._id, cid, refId);
+      }
+      return newChild;
+    }
+    handle.insertBeforeNode(this._id, candidate._id, refId);
+    try {
+      candidate.parentNode = this;
+    } catch {}
+    try {
+      candidate.ownerDocument = this.ownerDocument;
+    } catch {}
+    return newChild;
   }
-  replaceChild(): never {
-    throw notSupported("replaceChild on DOMParser result (read-only)");
+  replaceChild<T extends Idl.Node>(newChild: AdoptableNode | null | undefined, oldChild: T): T {
+    if (!this.ownerDocument || !this.ownerDocument._mutable) {
+      throw notSupported("replaceChild on DOMParser result (read-only)");
+    }
+    assertCanHaveChildren(this, "replaceChild");
+    const candidate = newChild;
+    if (!candidate) throw notSupported("replaceChild: null/undefined child");
+    const handle = requireParsedHandle(this);
+    const oldId: unknown = oldChild ? Reflect.get(Object(oldChild), "_id") : undefined;
+    if (
+      !oldChild ||
+      parsedHandle(Object(oldChild)) !== handle ||
+      typeof oldId !== "number" ||
+      handle.parentId(oldId) !== this._id
+    ) {
+      throw new DOMException(
+        "The node to be replaced is not a child of this node.",
+        "NotFoundError",
+      );
+    }
+    const candidateDom = parsedHandle(candidate);
+    if (candidateDom && candidateDom !== handle) {
+      adoptIntoDom(handle, candidate, this.ownerDocument);
+    }
+    if (typeof candidate._id !== "number" || candidate._id < 0) {
+      throw notSupported("replaceChild: unsupported child shape");
+    }
+    if (candidate.nodeType === DOCUMENT_FRAGMENT_NODE) {
+      const ids = Array.from<number>(handle.childIds(candidate._id));
+      for (const cid of ids) {
+        handle.insertBeforeNode(this._id, cid, oldId);
+      }
+      handle.removeNode(oldId);
+      return oldChild;
+    }
+    handle.replaceChildNode(candidate._id, oldId);
+    try {
+      candidate.parentNode = this;
+    } catch {}
+    try {
+      candidate.ownerDocument = this.ownerDocument;
+    } catch {}
+    return oldChild;
   }
   // Frame documents build their elements here rather than as Elements, but the
   // inline style declaration only reads and writes the style attribute.
@@ -646,26 +732,77 @@ class ParsedElement {
     }
   }
   setAttributeNS(
-    _namespaceURI: string | null,
+    namespaceURI: string | null,
     qualifiedName: string,
     value: string | Idl.TrustedType,
   ): void {
     if (!this.ownerDocument || !this.ownerDocument._mutable) {
       throw notSupported("setAttributeNS on DOMParser result (read-only)");
     }
-    const name = String(qualifiedName);
+    const ns = namespaceURI == null || namespaceURI === "" ? null : String(namespaceURI);
+    const qn = String(qualifiedName);
+    const [validNs, prefix, localName] = validateAndExtract(ns, qn);
+    const attrValue = String(value);
+    const handle = requireParsedHandle(this);
+    let byElement = weakMapLookup(parsedAttrNs, handle);
+    if (!byElement) {
+      byElement = new Map();
+      weakMapStore(parsedAttrNs, handle, byElement);
+    }
+    let nsMap = byElement.get(this._id);
+    if (!nsMap) {
+      nsMap = new Map();
+      byElement.set(this._id, nsMap);
+    }
+    let existingKey: string | null = null;
+    for (const [key, info] of nsMap) {
+      if (info.ns === validNs && info.localName === localName) {
+        existingKey = key;
+        break;
+      }
+    }
+    const finalKey =
+      existingKey ?? (nsMap.has(qn) ? "\u0000" + (validNs || "") + "\u0000" + qn : qn);
     try {
-      requireParsedHandle(this).setAttribute(this._id, name, String(value));
+      handle.setAttribute(this._id, finalKey, attrValue);
     } catch {}
+    nsMap.set(finalKey, { ns: validNs, prefix, localName, qname: qn });
+    if (validNs === null && localName === "style") {
+      resyncInlineStyle(this, attrValue);
+    }
   }
-  getAttributeNS(_namespaceURI: unknown, localName: unknown): string | null {
-    return this.getAttribute(String(localName));
+  getAttributeNS(namespaceURI: unknown, localName: unknown): string | null {
+    const ns = namespaceURI == null || namespaceURI === "" ? null : String(namespaceURI);
+    const local = String(localName);
+    const handle = requireParsedHandle(this);
+    const nsMap = weakMapLookup(parsedAttrNs, handle)?.get(this._id);
+    if (nsMap) {
+      for (const [key, info] of nsMap) {
+        if (info.ns === ns && info.localName === local) {
+          return this.getAttribute(key);
+        }
+      }
+    }
+    return this.getAttribute(local);
   }
-  hasAttributeNS(_namespaceURI: unknown, localName: unknown): boolean {
-    return this.hasAttribute(String(localName));
+  hasAttributeNS(namespaceURI: unknown, localName: unknown): boolean {
+    return this.getAttributeNS(namespaceURI, localName) !== null;
   }
-  removeAttributeNS(_namespaceURI: unknown, localName: unknown): void {
-    this.removeAttribute(String(localName));
+  removeAttributeNS(namespaceURI: unknown, localName: unknown): void {
+    const ns = namespaceURI == null || namespaceURI === "" ? null : String(namespaceURI);
+    const local = String(localName);
+    const handle = requireParsedHandle(this);
+    const nsMap = weakMapLookup(parsedAttrNs, handle)?.get(this._id);
+    if (nsMap) {
+      for (const [key, info] of nsMap) {
+        if (info.ns === ns && info.localName === local) {
+          nsMap.delete(key);
+          this.removeAttribute(key);
+          return;
+        }
+      }
+    }
+    this.removeAttribute(local);
   }
   cloneNode(_deep?: unknown): ParsedElement | null {
     let newId = -1;

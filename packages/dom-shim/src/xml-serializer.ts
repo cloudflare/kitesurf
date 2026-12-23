@@ -17,7 +17,13 @@ import {
   TEXT_NODE,
 } from "./constants.js";
 import type * as Idl from "./idl/types.generated.js";
-import { attrNs, parsedHandle } from "./registries.js";
+import {
+  attrNs,
+  parsedAttrNs,
+  parsedHandle,
+  weakMapLookup,
+  type AttrNsEntry,
+} from "./registries.js";
 import { dom } from "./state.js";
 
 interface SerializableNode {
@@ -58,9 +64,10 @@ function doctype(node: SerializableNode): string {
 
 // The core keeps an attribute set with setAttributeNS under one stored name, so the parts of each
 // go with the call: element id, stored name, prefix, local name and namespace, one per line.
-function scriptedNames(): string {
+function formatScriptedNames(table: Map<number, Map<string, AttrNsEntry>> | undefined): string {
+  if (!table) return "";
   let out = "";
-  for (const [elementId, attributes] of attrNs) {
+  for (const [elementId, attributes] of table) {
     for (const [stored, info] of attributes) {
       if (info.parsed || !info.ns) continue;
       const fields = [String(elementId), stored, info.prefix ?? "", info.localName, info.ns];
@@ -71,17 +78,23 @@ function scriptedNames(): string {
   return out;
 }
 
+function scriptedNames(): string {
+  return formatScriptedNames(attrNs);
+}
+
 function serialize(node: SerializableNode, scripted: string): string {
   switch (node.nodeType) {
     case ELEMENT_NODE: {
       if (typeof node._id !== "number") throw new TypeError(NOT_A_NODE);
-      // A DOMParser document has its own tree and handle, and the scripted names refer to the
-      // page's tree, so it is serialized without them.
       const parsed = parsedHandle(node);
-      return parsed ? parsed.serializeXml(node._id, "") : dom.serializeXml(node._id, scripted);
+      if (parsed) {
+        const parsedNames = formatScriptedNames(weakMapLookup(parsedAttrNs, parsed));
+        return parsed.serializeXml(node._id, parsedNames);
+      }
+      return dom.serializeXml(node._id, scripted);
     }
     case ATTRIBUTE_NODE:
-      return node.value ?? "";
+      return "";
     case TEXT_NODE:
       return escapeText(node.data ?? "");
     case CDATA_SECTION_NODE:

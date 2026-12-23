@@ -163,13 +163,17 @@ export const nodeOwnerDoc = new WeakMap<object, NodeOwnerDocument>();
 
 export const syntheticParent = new WeakMap<object, DocumentImpl | DetachedDocument>();
 
-export const attrNs = new Map<
-  number,
-  Map<
-    string,
-    { ns: string | null; prefix: string | null; localName: string; qname: string; parsed?: boolean }
-  >
->();
+export interface AttrNsEntry {
+  ns: string | null;
+  prefix: string | null;
+  localName: string;
+  qname: string;
+  parsed?: boolean;
+}
+
+export const attrNs = new Map<number, Map<string, AttrNsEntry>>();
+
+export const parsedAttrNs = new WeakMap<object, Map<number, Map<string, AttrNsEntry>>>();
 
 export const fragmentIds = new Set<number>();
 
