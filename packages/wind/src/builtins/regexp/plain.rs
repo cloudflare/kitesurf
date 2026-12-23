@@ -28,13 +28,6 @@ const PROTOCOL: [(&str, NFn); 10] = [
     ("sticky", regexp_sticky_get),
 ];
 
-/// What `replace` and `replaceAll` of a string look up on a RegExp before they call it.
-/// An accessor there could run code of the page even if it returned the original.
-const STRING_PROTOCOL: [(SymbolId, NFn); 2] = [
-    (SYMBOL_REPLACE, regexp_replace),
-    (SYMBOL_MATCH, regexp_match),
-];
-
 pub(super) fn match_shape(vm: &mut Vm) -> ShapeId {
     if let Some(shape) = vm.heap.regexp_lookups.match_shape {
         return shape;
@@ -84,12 +77,30 @@ fn protocol(vm: &mut Vm) -> RegExpProtocol {
         let entry = dict_of(vm, proto).and_then(|dict| dict.get(atom));
         entry.is_some_and(|entry| is_native(vm, entry.value, func))
     });
-    let replace = STRING_PROTOCOL.iter().all(|&(symbol, func)| {
+    let has_symbol = |proto: Oid, symbol: SymbolId, func: NFn| {
         let atom = Atom::from_symbol(symbol);
-        let entry = dict_of(vm, proto).and_then(|dict| dict.get(atom));
-        entry.is_some_and(|entry| !entry.flags.is_accessor() && is_native(vm, entry.value, func))
-    });
-    let verdict = RegExpProtocol { exec, replace };
+        dict_of(vm, proto)
+            .and_then(|dict| dict.get(atom))
+            .is_some_and(|entry| !entry.flags.is_accessor() && is_native(vm, entry.value, func))
+    };
+    let mut bits = 0u8;
+    if exec {
+        bits |= RegExpProtocol::EXEC;
+    }
+    let match_sym = has_symbol(proto, SYMBOL_MATCH, regexp_match);
+    if match_sym {
+        bits |= RegExpProtocol::MATCH;
+    }
+    if match_sym && has_symbol(proto, SYMBOL_REPLACE, regexp_replace) {
+        bits |= RegExpProtocol::REPLACE;
+    }
+    if has_symbol(proto, SYMBOL_SEARCH, regexp_search) {
+        bits |= RegExpProtocol::SEARCH;
+    }
+    if has_symbol(proto, SYMBOL_SPLIT, regexp_split) {
+        bits |= RegExpProtocol::SPLIT;
+    }
+    let verdict = RegExpProtocol::from_bits(bits);
     vm.heap.regexp_lookups.protocol = Some((epoch, proto, verdict));
     verdict
 }
@@ -111,7 +122,7 @@ pub(super) struct PlainRx {
     place: LastIndex,
     last_index_raw: V,
     last_index: f64,
-    pub(super) replace_builtin: bool,
+    pub(super) protocol: RegExpProtocol,
 }
 
 fn last_index(vm: &mut Vm, id: Oid) -> Option<(LastIndex, V, f64)> {
@@ -154,7 +165,7 @@ fn store_last_index_direct(
     }
     match place {
         LastIndex::Inline0 => {
-            vm.heap.set_inline_value(id, 0, next);
+            vm.heap.set_inline_primitive(id, 0, next);
             Ok(())
         }
         LastIndex::Slot(offset) => write_own_slot(vm, id, offset, next),
@@ -193,7 +204,7 @@ pub(super) fn plain_rx(vm: &mut Vm, rx: V) -> Option<PlainRx> {
     };
     let last_index = raw_li.as_f64()?;
     let verdict = protocol(vm);
-    if !verdict.exec {
+    if !verdict.has(RegExpProtocol::EXEC) {
         return None;
     }
     let data = *vm.heap.regexps.get_raw(header.payload as u32)?;
@@ -209,7 +220,7 @@ pub(super) fn plain_rx(vm: &mut Vm, rx: V) -> Option<PlainRx> {
         place,
         last_index_raw: raw_li,
         last_index,
-        replace_builtin: verdict.replace,
+        protocol: verdict,
     })
 }
 
@@ -224,6 +235,32 @@ pub(super) fn length_of(number: f64) -> u64 {
         return 0;
     }
     number.min(MAX_LEN as f64) as u64
+}
+
+pub(super) fn test_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<bool> {
+    let tracked = plain.flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0;
+    let start = if tracked {
+        length_of(plain.last_index)
+    } else {
+        0
+    };
+    let end = if start > u64::from(vm.heap.strings.len(input)) {
+        None
+    } else {
+        engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
+            compiled.test_heap_fuel(vm, input, start as u32)
+        })?
+    };
+    if tracked {
+        store_last_index_direct(
+            vm,
+            plain.id,
+            plain.place,
+            plain.last_index_raw,
+            end.unwrap_or(0),
+        )?;
+    }
+    Ok(end.is_some())
 }
 
 pub(super) fn exec_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<Option<RegExpMatch>> {
@@ -327,6 +364,24 @@ pub(super) fn match_strings(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
     make_array_owned(vm, values)
 }
 
+/// Runs `input.match(rx)` directly when `rx` is a plain RegExp with the built-in symbol
+/// method, skipping symbol lookup and JS call dispatch.
+pub(crate) fn match_text(vm: &mut Vm, host: H<'_>, rx: V, input: V) -> Option<R<V>> {
+    let input = input.as_string()?;
+    let plain = plain_rx(vm, rx)?;
+    if !plain.protocol.has(RegExpProtocol::MATCH) {
+        return None;
+    }
+    if plain.flags.0 & Flags::GLOBAL != 0 {
+        return Some(match_strings(vm, plain, input));
+    }
+    Some(match exec_plain(vm, plain, input) {
+        Ok(Some(matched)) => build_match_array(vm, host, input, &matched),
+        Ok(None) => Ok(V::NULL),
+        Err(error) => Err(error),
+    })
+}
+
 /// `Symbol.search` puts `lastIndex` back when it is done. On a plain RegExp nothing can see it
 /// change in between, so it is not written at all.
 pub(super) fn search(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
@@ -338,6 +393,17 @@ pub(super) fn search(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
     };
     legacy::record_plain(vm, input, matched.range.clone(), &matched.captures);
     Ok(num(matched.range.start))
+}
+
+/// Runs `input.search(rx)` directly when `rx` is a plain RegExp with the built-in symbol
+/// method, skipping symbol lookup and JS call dispatch.
+pub(crate) fn search_text(vm: &mut Vm, rx: V, input: V) -> Option<R<V>> {
+    let input = input.as_string()?;
+    let plain = plain_rx(vm, rx)?;
+    plain
+        .protocol
+        .has(RegExpProtocol::SEARCH)
+        .then(|| search(vm, plain, input))
 }
 
 #[derive(Clone, Copy)]
@@ -680,4 +746,26 @@ pub(super) fn replace(
         Replacement::Function(function) => call_replacer(vm, host, function, input, &found),
         Replacement::Template(template) => expand(vm, input, template, &found),
     }
+}
+
+/// Runs `input.replace(rx, value)`, or `replaceAll` if `all` is set, when no script can
+/// notice how; `None` leaves the caller to dispatch through `rx`'s methods.
+pub(crate) fn replace_text(
+    vm: &mut Vm,
+    host: H<'_>,
+    rx: V,
+    [input, value]: [V; 2],
+    all: bool,
+) -> Option<R<V>> {
+    let input = input.as_string()?;
+    let replacement = match value.as_string() {
+        Some(template) => Replacement::Template(template),
+        None => Replacement::Function(Some(value).filter(|&value| is_callable(vm, value))?),
+    };
+    let plain = plain_rx(vm, rx)?;
+    if !plain.protocol.has(RegExpProtocol::REPLACE) {
+        return None;
+    }
+    let global = plain.flags.0 & Flags::GLOBAL != 0;
+    (global || !all).then(|| replace(vm, host, plain, input, replacement))
 }

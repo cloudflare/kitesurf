@@ -41,6 +41,9 @@ mod legacy;
 mod plain;
 mod split;
 
+pub(crate) use plain::{match_text, replace_text, search_text};
+pub(crate) use split::split_text;
+
 type H<'a> = &'a mut dyn HostHooks<Vm>;
 const BAD: &str = "RegExp method called on incompatible receiver";
 const MAX_LEN: u64 = 9_007_199_254_740_991;
@@ -538,7 +541,7 @@ fn regexp_test(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
         .ok_or_else(|| type_err("RegExp test called on non-RegExp"))?;
     let input = str_arg(vm, host, this, arg(args, 0))?;
     if let Some(plain) = plain::plain_rx(vm, this) {
-        return Ok(vb(plain::exec_plain(vm, plain, input)?.is_some()));
+        return Ok(vb(plain::test_plain(vm, plain, input)?));
     }
     with_roots(vm, |vm| {
         vm.root_temp(this);
@@ -549,7 +552,7 @@ fn regexp_test(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
 }
 
 #[rustfmt::skip]
-fn build_match_array(vm: &mut Vm, host: H<'_>, input: Sid, matched: &RegExpMatch) -> R<V> {
+pub(super) fn build_match_array(vm: &mut Vm, host: H<'_>, input: Sid, matched: &RegExpMatch) -> R<V> {
     let input_value = sv(input);
     let shape = plain::match_shape(vm);
     let (id, groups) = if matched.named_groups.is_empty() {
@@ -925,28 +928,6 @@ fn process_replace_result(vm: &mut Vm, host: H<'_>, result: V, job: &mut Replace
         }
         Ok(())
     })
-}
-
-/// Runs `input.replace(rx, value)`, or `replaceAll` if `all` is set, when no script can notice how.
-/// `None` means that nothing has happened and that the methods of `rx` have to be called.
-pub(crate) fn replace_text(
-    vm: &mut Vm,
-    host: H<'_>,
-    rx: V,
-    [input, value]: [V; 2],
-    all: bool,
-) -> Option<R<V>> {
-    let input = input.as_string()?;
-    let replacement = match value.as_string() {
-        Some(template) => Replacement::Template(template),
-        None => Replacement::Function(Some(value).filter(|&value| is_callable(vm, value))?),
-    };
-    let plain = plain::plain_rx(vm, rx)?;
-    if !plain.replace_builtin {
-        return None;
-    }
-    let global = plain.flags.0 & Flags::GLOBAL != 0;
-    (global || !all).then(|| plain::replace(vm, host, plain, input, replacement))
 }
 
 /// Implements `RegExp.prototype[Symbol.replace]`.

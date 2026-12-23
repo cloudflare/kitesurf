@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::heap::ElementsKind;
+use crate::value::ElementsId;
 
 const STATE_KEY: &str = "\0ks_regexp_legacy";
 const SLOT_INPUT: usize = 0;
@@ -224,25 +225,28 @@ fn slice_span(vm: &mut Vm, input: Sid, start: u32, end: u32) -> Sid {
     vm.heap.strings.slice_view(input, start, end - start)
 }
 
-fn state_of_realm(vm: &mut Vm) -> Option<Oid> {
+fn state_elements(vm: &mut Vm) -> Option<ElementsId> {
     let proto = vm.intrinsics.regexp_proto?;
-    if let Some((owner, state)) = vm.heap.regexp_lookups.legacy
+    if let Some((owner, elements)) = vm.heap.regexp_lookups.legacy
         && owner == proto
     {
-        return Some(state);
+        return Some(elements);
     }
     let state = hidden_get(vm, proto, STATE_KEY)?.as_object()?;
-    vm.heap.regexp_lookups.legacy = Some((proto, state));
-    Some(state)
+    let elements = vm.heap.elements_of(state)?;
+    vm.heap.regexp_lookups.legacy = Some((proto, elements));
+    Some(elements)
 }
 
-pub(super) fn record_plain(
+fn write_slots(
     vm: &mut Vm,
     input: Sid,
-    range: Range<u32>,
-    captures: &[Option<Range<u32>>],
+    whole: (u32, u32),
+    last_paren: Option<(u32, u32)>,
+    count: usize,
+    mut capture: impl FnMut(usize) -> Option<(u32, u32)>,
 ) {
-    let Some(elements) = state_of_realm(vm).and_then(|state| vm.heap.elements_of(state)) else {
+    let Some(elements) = state_elements(vm) else {
         return;
     };
     let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements) else {
@@ -256,32 +260,44 @@ pub(super) fn record_plain(
     };
     slots[SLOT_INPUT] = sv(input);
     slots[SLOT_SUBJECT] = sv(input);
-    let groups = captures.iter().take(CAPTURE_LIMIT);
-    slots[SLOT_GROUPS] = num(groups.len() as u32);
-    let mut put = |slot: usize, span: Option<&Range<u32>>| {
-        let (start, end) = span.map_or((0, 0), |span| (span.start, span.end));
+    let groups = count.min(CAPTURE_LIMIT);
+    slots[SLOT_GROUPS] = num(groups as u32);
+    let mut put = |slot: usize, span: Option<(u32, u32)>| {
+        let (start, end) = span.unwrap_or((0, 0));
         slots[slot] = num(start);
         slots[slot + 1] = num(end);
     };
-    put(SPAN_MATCH, Some(&range));
-    put(SPAN_PAREN, captures.last().and_then(Option::as_ref));
-    for (index, capture) in groups.enumerate() {
-        put(SPAN_CAPTURES + 2 * index, capture.as_ref());
+    put(SPAN_MATCH, Some(whole));
+    put(SPAN_PAREN, last_paren);
+    for index in 0..groups {
+        put(SPAN_CAPTURES + 2 * index, capture(index));
     }
+}
+
+pub(super) fn record_plain(
+    vm: &mut Vm,
+    input: Sid,
+    range: Range<u32>,
+    captures: &[Option<Range<u32>>],
+) {
+    let pair = |r: &Range<u32>| (r.start, r.end);
+    let last = captures.last().and_then(|c| c.as_ref().map(pair));
+    write_slots(vm, input, pair(&range), last, captures.len(), |i| {
+        captures[i].as_ref().map(pair)
+    });
+}
+
+pub(super) fn record_raw(vm: &mut Vm, input: Sid, raw: &regress::Match) {
+    let pair = |r: &Range<usize>| (r.start as u32, r.end as u32);
+    let last = raw.captures.last().and_then(|c| c.as_ref().map(pair));
+    write_slots(vm, input, pair(&raw.range), last, raw.captures.len(), |i| {
+        raw.captures[i].as_ref().map(pair)
+    });
 }
 
 pub(super) fn record_match_id(vm: &mut Vm, rx_id: Oid, input: Sid, matched: &RegExpMatch) {
     if vm.heap.proto_of(rx_id) == vm.intrinsics.regexp_proto {
         record_plain(vm, input, matched.range.clone(), &matched.captures);
-    }
-}
-
-#[allow(dead_code)]
-pub(super) fn record_match(vm: &mut Vm, rx: V, input: Sid, matched: &RegExpMatch) {
-    if let Some(rx_id) = rx.as_object()
-        && vm.heap.kind_of(rx_id) == ObjectKind::RegExp
-    {
-        record_match_id(vm, rx_id, input, matched);
     }
 }
 

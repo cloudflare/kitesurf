@@ -6,8 +6,9 @@
 //! The specification tries a sticky copy of the RegExp at every index. A search finds the same
 //! first index where it matches, so one pass over the matches gives the same pieces.
 
-use super::plain::{dict_of, is_native, plain_rx};
+use super::plain::{PlainRx, dict_of, is_native, plain_rx};
 use super::*;
+use crate::heap::RegExpProtocol;
 
 /// Returns `None` when a script could see the difference or when a sticky pattern or a limit
 /// needs the general way.
@@ -21,6 +22,24 @@ pub(super) fn split(vm: &mut Vm, rx: V, input: Sid, limit: V) -> R<Option<V>> {
     if plain.flags.0 & Flags::STICKY != 0 {
         return Ok(None);
     }
+    split_plain(vm, plain, input).map(Some)
+}
+
+/// Runs `input.split(rx, limit)` directly when `rx` is a plain non-sticky RegExp with built-in
+/// `Symbol.split` and `Symbol.species`, and `limit` is undefined.
+pub(crate) fn split_text(vm: &mut Vm, rx: V, input: V, limit: V) -> Option<R<V>> {
+    let input = input.as_string()?;
+    if !limit.is_undefined() || vm.heap.strings.len(input) == 0 {
+        return None;
+    }
+    let plain = plain_rx(vm, rx)?;
+    let ok = plain.protocol.has(RegExpProtocol::SPLIT)
+        && plain.flags.0 & Flags::STICKY == 0
+        && species_is_builtin(vm);
+    ok.then(|| split_plain(vm, plain, input))
+}
+
+fn split_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
     let found = engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
         compiled.exec_all_fuel(vm, input)
     })?;
@@ -46,7 +65,7 @@ pub(super) fn split(vm: &mut Vm, rx: V, input: Sid, limit: V) -> R<Option<V>> {
     let values =
         pieces.map(|piece| piece.map_or(V::UNDEFINED, |range| slice_value(vm, input, &range)));
     let values = values.collect();
-    make_array_owned(vm, values).map(Some)
+    make_array_owned(vm, values)
 }
 
 /// Whether a plain RegExp makes its copy with the built-in constructor.

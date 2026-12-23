@@ -8,7 +8,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::value::{ChunkId, ObjectId, ShapeId, StringId, UpvalId, Value};
+use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, StringId, UpvalId, Value};
 
 /// Dynamic symbol payload.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -236,15 +236,28 @@ pub(crate) struct RegExpLookups {
     pub(crate) object_shape: Option<ShapeId>,
     pub(crate) match_shape: Option<ShapeId>,
     pub(crate) protocol: Option<(u32, ObjectId, RegExpProtocol)>,
-    pub(crate) legacy: Option<(ObjectId, ObjectId)>,
+    pub(crate) legacy: Option<(ObjectId, ElementsId)>,
 }
 
-/// Which of the methods that scripts can replace are still built in. Without the ones for
-/// `replace`, all other operations can still take their short path.
+/// Bitmask of built-in RegExp protocol members still intact on `RegExp.prototype`.
+/// Packed in one byte so `RegExpLookups` keeps its layout inside `Heap`.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct RegExpProtocol {
-    pub(crate) exec: bool,
-    pub(crate) replace: bool,
+pub(crate) struct RegExpProtocol(u8);
+
+impl RegExpProtocol {
+    pub(crate) const EXEC: u8 = 1 << 0;
+    pub(crate) const REPLACE: u8 = 1 << 1;
+    pub(crate) const MATCH: u8 = 1 << 2;
+    pub(crate) const SEARCH: u8 = 1 << 3;
+    pub(crate) const SPLIT: u8 = 1 << 4;
+
+    pub(crate) const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    pub(crate) const fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
 }
 
 /// Generator execution state.

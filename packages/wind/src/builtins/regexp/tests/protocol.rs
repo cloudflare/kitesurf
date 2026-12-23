@@ -555,3 +555,69 @@ fn flag_parsing_handles_valid_rope_and_invalid_flags() {
         "SyntaxError|SyntaxError|SyntaxError|SyntaxError",
     );
 }
+
+#[test]
+fn string_match_search_and_split_honor_overrides_and_edges() {
+    check(
+        "var a=['ab'.match(/a/)[0]];var o=RegExp.prototype[Symbol.match];RegExp.prototype[Symbol.match]=function(s){return 'm:'+s};a.push('ab'.match(/a/));Object.defineProperty(RegExp.prototype,Symbol.match,{get:function(){a.push('g');return o}});a.push('ab'.match(/a/)[0]);a.join('|')",
+        "a|m:ab|g|a",
+    );
+    check(
+        "var a=['ab'.search(/b/)];var o=RegExp.prototype[Symbol.search];RegExp.prototype[Symbol.search]=function(s){return 99};a.push('ab'.search(/b/));Object.defineProperty(RegExp.prototype,Symbol.search,{get:function(){a.push('g');return o}});a.push('ab'.search(/b/));a.join('|')",
+        "1|99|g|1",
+    );
+    check(
+        "var a=['a,b'.split(/,/).join(':')];var o=RegExp.prototype[Symbol.split];RegExp.prototype[Symbol.split]=function(){return ['own']};a.push('a,b'.split(/,/).join(':'));Object.defineProperty(RegExp.prototype,Symbol.split,{get:function(){a.push('g');return o}});a.push('a,b'.split(/,/).join(':'));a.join('|')",
+        "a:b|own|g|a:b",
+    );
+    check(
+        "var r=/a/;r[Symbol.match]=function(){return 'om'};var s=/a/;s[Symbol.search]=function(){return 7};var p=/,/;p[Symbol.split]=function(){return ['os']};['a'.match(r),'a'.search(s),'a,b'.split(p)[0]].join('|')",
+        "om|7|os",
+    );
+    check(
+        "var seen=0;Object.defineProperty(RegExp,Symbol.species,{get:function(){seen++;return RegExp}});['a,b'.split(/,/).join(':'),seen].join('|')",
+        "a:b|1",
+    );
+    check(
+        "var log='';['a,b,c'.split(/,/,{valueOf:function(){log+='v';return 2}}).join(':'),''.split(/a/).length,''.split(/(?:)/).length,'aa'.split(/a/y).join(':'),new String('a,b').split(/,/).join(':'),new String('ab').match(/b/)[0],new String('ab').search(/b/),log].join('|')",
+        "a:b|1|0|::|a:b|b|1|v",
+    );
+}
+
+#[test]
+fn plain_test_updates_last_index_and_legacy_statics_exactly() {
+    check(
+        "var r=/(a)(b)?(c)(d)(e)(f)(g)(h)(i)(j)/d;[r.test('xacdefghijy'),RegExp.input,RegExp.lastMatch,RegExp.lastParen,RegExp.leftContext,RegExp.rightContext,RegExp.$1,RegExp.$2,RegExp.$9].join('|')",
+        "true|xacdefghijy|acdefghij|j|x|y|a||i",
+    );
+    check(
+        "var r=/(a)/g;var a=[r.test('ba'),r.lastIndex,RegExp.$1,r.test('ba'),r.lastIndex,RegExp.$1];r.lastIndex=9;a.push(r.test('ba'),r.lastIndex,RegExp.$1);a.join('|')",
+        "true|2|a|false|0|a|false|0|a",
+    );
+    check(
+        r#"var r=/(?:(?<x>a)|(?<x>b))\k<x>/;[r.test('zaaz'),RegExp.lastMatch,RegExp.$1,RegExp.$2,r.test('zbbz'),RegExp.lastMatch,RegExp.$1,RegExp.$2].join('|')"#,
+        "true|aa|a||true|bb||b",
+    );
+}
+
+#[test]
+fn primitive_last_index_writes_stay_gc_safe_on_old_regexps() {
+    let mut realm = Realm::new().expect("realm");
+    eval(&mut realm, "var r=/a/g;");
+    realm.vm.collect_garbage(&mut crate::DefaultHost);
+    let first = eval(&mut realm, "r.test('aa')");
+    let second = eval(&mut realm, "r.test('aa')");
+    assert_eq!(first.to_bits(), crate::value::Value::TRUE.to_bits());
+    assert_eq!(second.to_bits(), crate::value::Value::TRUE.to_bits());
+    realm.vm.collect_young(&mut crate::DefaultHost);
+    assert_eq!(eval(&mut realm, "r.lastIndex").as_i32(), Some(2));
+    eval(&mut realm, "r.lastIndex={valueOf:function(){return 1}}");
+    realm.vm.collect_young(&mut crate::DefaultHost);
+    eval(
+        &mut realm,
+        "var filler=[];for(var i=0;i<50;i++)filler.push({i:i})",
+    );
+    let hit = eval(&mut realm, "r.test('aa')");
+    assert_eq!(hit.to_bits(), crate::value::Value::TRUE.to_bits());
+    assert_eq!(eval(&mut realm, "r.lastIndex").as_i32(), Some(2));
+}
