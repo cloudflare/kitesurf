@@ -501,10 +501,7 @@ fn long_subjects_match_like_the_reference() {
     for pattern in patterns {
         for &bits in FLAGS {
             let valid = compare(&mut heap, pattern, bits, &subjects);
-            // The v flag forbids a doubled `;;` or `==` in a class. regress also rejects `;=`,
-            // so no matcher runs for those two patterns, before or after the change to views.
-            let rejected = bits == Flags::UNICODE_SETS && matches!(pattern, "[;=]" | "[=;1\u{e9}]");
-            assert_eq!(valid, !rejected, "/{pattern}/ {bits:#x}");
+            assert!(valid, "/{pattern}/ {bits:#x}");
         }
     }
 }

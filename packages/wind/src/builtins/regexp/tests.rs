@@ -459,6 +459,31 @@ fn production_fuel_skips_failed_leading_char_loop_run() {
 }
 
 #[test]
+fn a_class_with_the_v_flag_reserves_only_a_repeated_punctuator() {
+    for (source, expected) in [
+        (
+            r#""a$(*+.?[]^{|}b".replace(/[$\(\)*+.?\[\\\]^\{\|\}]/gv,"-")"#,
+            "a------------b",
+        ),
+        (r#""*+&".replace(/[*+]/gv,"-")"#, "--&"),
+        (r#""ab&".replace(/[\w&&b]/gv,"-")"#, "a-&"),
+        (r#""ab&c".replace(/[a&b]/gv,"-")"#, "---c"),
+        (r#""a&'.b".replace(/[a&-.]/gv,"-")"#, "----b"),
+        (
+            r#"["**","++","&&","a!!","..b","^^^","a&&&"].filter(s=>{try{new RegExp("["+s+"]","v");return true}catch(e){return e.name!=="SyntaxError"}}).length"#,
+            "0",
+        ),
+        (r#"/[**]/u.test("*")"#, "true"),
+    ] {
+        let mut engine = crate::Engine::new().expect("engine");
+        let result = engine
+            .eval_script(source)
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(result, expected, "{source}");
+    }
+}
+
+#[test]
 fn production_fuel_finishes_d8_bounded_patterns() {
     // Same value as DEFAULT_LOOP_FUEL in packages/core/src/js/wind_v8_host/handles.rs.
     const PRODUCTION_LOOP_FUEL: u64 = 50_000_000;
