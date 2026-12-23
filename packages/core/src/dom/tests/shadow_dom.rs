@@ -869,3 +869,139 @@ fn shadow_roots_in_follows_materialized_template_contents() {
 
     assert_eq!(dom.shadow_roots_in(host), vec![root]);
 }
+
+fn descendants_preorder(dom: &DomHandle, root: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut stack: Vec<u32> = dom.child_ids(root).into_iter().rev().collect();
+    while let Some(id) = stack.pop() {
+        out.push(id);
+        let children = dom.child_ids(id);
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    out
+}
+
+fn rect_option(dom: &DomHandle, node_id: u32) -> Option<(f32, f32, f32, f32)> {
+    let internal = internal_id(dom, node_id);
+    let doc = dom.doc_for_test().borrow();
+    doc.layout
+        .bounding_client_rect(internal)
+        .map(|rect| (rect.x, rect.y, rect.width, rect.height))
+}
+
+fn assert_matching_tree_layout(
+    dom: &DomHandle,
+    parsed_root: u32,
+    cloned_root: u32,
+    parsed_box_origin: u32,
+    cloned_box_origin: u32,
+    label: &str,
+) {
+    let parsed_nodes = descendants_preorder(dom, parsed_root);
+    let cloned_nodes = descendants_preorder(dom, cloned_root);
+    assert_eq!(parsed_nodes.len(), cloned_nodes.len());
+    let parsed_origin = rect_option(dom, parsed_box_origin).expect("parsed origin box");
+    let cloned_origin = rect_option(dom, cloned_box_origin).expect("cloned origin box");
+    let mut boxes_checked = 0usize;
+    for (&parsed, &cloned) in parsed_nodes.iter().zip(cloned_nodes.iter()) {
+        assert_same_computed_values(dom, parsed, cloned);
+        let parsed_rect = rect_option(dom, parsed);
+        let cloned_rect = rect_option(dom, cloned);
+        assert_eq!(
+            parsed_rect.is_some(),
+            cloned_rect.is_some(),
+            "{label} box presence differs for {parsed} and {cloned}"
+        );
+        if let (Some(pr), Some(cr)) = (parsed_rect, cloned_rect) {
+            boxes_checked += 1;
+            assert_eq!(
+                (pr.2, pr.3),
+                (cr.2, cr.3),
+                "{label} box size differs for {parsed} and {cloned}"
+            );
+            assert_eq!(
+                (pr.0 - parsed_origin.0, pr.1 - parsed_origin.1),
+                (cr.0 - cloned_origin.0, cr.1 - cloned_origin.1),
+                "{label} box offset differs for {parsed} and {cloned}"
+            );
+        }
+    }
+    assert!(
+        boxes_checked >= 4,
+        "{label} expected layout boxes for .card and three .item nodes, got {boxes_checked}"
+    );
+}
+
+fn assert_same_computed_values(dom: &DomHandle, parsed: u32, cloned: u32) {
+    for prop in ["color", "background-color", "width", "height", "margin-top"] {
+        assert_eq!(
+            dom.computed_style_value(parsed, prop),
+            dom.computed_style_value(cloned, prop),
+            "property {prop} differs for {parsed} and {cloned}"
+        );
+    }
+}
+
+#[test]
+fn cloned_subtree_matches_parsed_copy_in_style_and_layout_boxes() {
+    let doc_css = r#"
+.card { width: 210px; height: 90px; margin-top: 5px; color: rgb(10, 20, 30); background-color: rgb(40, 50, 60); }
+#only { width: 220px; height: 80px; margin-top: 7px; color: rgb(70, 80, 90); background-color: rgb(100, 110, 120); }
+[style] { width: 230px; height: 70px; margin-top: 9px; color: rgb(130, 140, 150); background-color: rgb(160, 170, 180); }
+.item:nth-child(2) { width: 50px; height: 20px; margin-top: 3px; color: rgb(1, 2, 3); background-color: rgb(4, 5, 6); }
+"#;
+    let card = r#"<div class="card" id="only" style="padding-top: 7px; color: rgb(1, 2, 3)"><div class="item">one</div><div class="item">two</div><div class="item">three</div></div>"#;
+    let html = format!(
+        r##"<!DOCTYPE html><html><head><style>{doc_css}</style></head><body><div id="parsed-wrap">{card}</div><div id="clone-wrap"></div><div id="shadow-parsed"></div><div id="shadow-cloned"></div></body></html>"##
+    );
+    let dom = DomHandle::new(&html, "https://test.example/");
+    let parsed_wrap = dom.query_selector("#parsed-wrap").expect("query") as u32;
+    let clone_wrap = dom.query_selector("#clone-wrap").expect("query") as u32;
+    let shadow_parsed_host = dom.query_selector("#shadow-parsed").expect("query") as u32;
+    let shadow_cloned_host = dom.query_selector("#shadow-cloned").expect("query") as u32;
+    let light_template = dom.child_ids(parsed_wrap)[0];
+
+    let shadow_css = concat!(
+        ".card { width: 190px; height: 60px; margin-top: 4px; color: rgb(20, 30, 40); background-color: rgb(50, 60, 70); } ",
+        "#only { width: 200px; height: 50px; margin-top: 6px; color: rgb(80, 90, 100); background-color: rgb(110, 120, 130); } ",
+        ".item:nth-child(2) { width: 40px; height: 18px; margin-top: 2px; color: rgb(7, 8, 9); background-color: rgb(10, 11, 12); }",
+    );
+    let shadow_parsed_root = build_slotted_tree(
+        &dom,
+        shadow_parsed_host,
+        &format!("<style>{shadow_css}</style>{card}"),
+    );
+    let shadow_cloned_root = dom.attach_shadow(shadow_cloned_host, "open") as u32;
+    let shadow_style = dom.create_element("style");
+    assert!(dom.append_child_node(shadow_style, dom.create_text_node(shadow_css)));
+    assert!(dom.append_child_node(shadow_cloned_root, shadow_style));
+    let shadow_template = find_in_subtree(&dom, shadow_parsed_root, ".card");
+
+    let light_clone = dom.deep_clone_node(light_template);
+    assert!(light_clone != 0);
+    assert!(dom.append_child_node(clone_wrap, light_clone));
+    let shadow_clone = dom.deep_clone_node(shadow_template);
+    assert!(shadow_clone != 0);
+    assert!(dom.append_child_node(shadow_cloned_root, shadow_clone));
+
+    dom.resolve_layout();
+
+    assert_matching_tree_layout(
+        &dom,
+        parsed_wrap,
+        clone_wrap,
+        parsed_wrap,
+        clone_wrap,
+        "light",
+    );
+    assert_matching_tree_layout(
+        &dom,
+        shadow_parsed_root,
+        shadow_cloned_root,
+        shadow_parsed_host,
+        shadow_cloned_host,
+        "shadow",
+    );
+}

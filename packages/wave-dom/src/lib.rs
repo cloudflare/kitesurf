@@ -50,13 +50,17 @@ pub use element::{
     AttrEntry, CaretHint, FormControlState, ImageResourceState, NamespaceId, ReplacedData,
     ShadowRootData, ShadowRootMode, ShadowRootOptions, SvgSnapshot,
 };
-use element::{AttrPool, AttrSpec, ElementData, EL_CONTENTEDITABLE, EL_HAS_STYLESHEET, EL_IS_LINK};
+use element::{
+    AttrPool, AttrSpec, ElementData, EL_CONTENTEDITABLE, EL_HAS_EXPORTPARTS, EL_HAS_ID,
+    EL_HAS_PART, EL_HAS_PRES_HINTS, EL_HAS_STYLESHEET, EL_HAS_STYLE_ATTR, EL_IS_LINK,
+};
 use html5ever::{interface::Attribute as HtmlAttribute, QualName};
 use markup5ever::{local_name, LocalName, Namespace, Prefix};
 pub use parse::{is_xhtml_document, is_xhtml_document_prefix, ParseMode, ParseOptions};
 use child_lists::{ChildChange, Neighbors};
 use fragment_index::FragmentIndex;
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use servo_arc::Arc as ServoArc;
 use selector_features::SelectorFeatures;
 use selectors::matching::ElementSelectorFlags;
@@ -137,6 +141,14 @@ pub const NODE_STYLE_SUBTREE_DIRTY: u8 = 1 << 4;
 pub const NODE_HAS_SNAPSHOT: u8 = 1 << 5;
 pub const NODE_HANDLED_SNAPSHOT: u8 = 1 << 6;
 const NODE_INLINE_TEXT: u8 = 1 << 7;
+
+// Only pure attribute-derived bits travel to a clone; tree/document flags never do.
+const CLONE_COPIED_EL_FLAGS: u8 = EL_HAS_STYLE_ATTR
+    | EL_HAS_PRES_HINTS
+    | EL_HAS_PART
+    | EL_HAS_EXPORTPARTS
+    | EL_IS_LINK
+    | EL_HAS_ID;
 
 const NODE_INDEX_BITS: u32 = 24;
 const NODE_INDEX_MASK: u32 = (1 << NODE_INDEX_BITS) - 1;
@@ -6942,6 +6954,7 @@ impl Document {
     /// are mostly live would need room for a second copy and free little.
     fn dead_attrs_exceed_live(&self) -> bool {
         let mut seen = vec![false; self.strings.len()];
+        let mut seen_classes: FxHashSet<u64> = FxHashSet::default();
         let mut live = 0usize;
         let count = u32::try_from(self.elements.len()).unwrap_or(u32::MAX);
         for index in 0..count {
@@ -6949,7 +6962,14 @@ impl Document {
                 continue;
             };
             let attrs = el.attrs(&self.attr_pool);
-            live += size_of_val(attrs) + size_of_val(el.classes(&self.attr_pool));
+            live += size_of_val(attrs);
+            let class_len = el.class_len();
+            if class_len > 0 {
+                let key = (u64::from(el.class_start) << 16) | u64::from(class_len);
+                if seen_classes.insert(key) {
+                    live += size_of_val(el.classes(&self.attr_pool));
+                }
+            }
             for attr in attrs {
                 if !std::mem::replace(&mut seen[attr.value.index() as usize], true) {
                     live += self.strings.stored_bytes(attr.value) + size_of::<TextSpan>();
@@ -6962,6 +6982,7 @@ impl Document {
     /// Whether the text arena reserves more for dead text and unused chunk space than for the
     /// text of live nodes.
     fn dead_text_exceeds_live(&self) -> bool {
+        let mut seen: FxHashMap<u32, usize> = FxHashMap::default();
         let mut live = 0usize;
         let count = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
         for index in 0..count {
@@ -6972,7 +6993,13 @@ impl Document {
                 continue;
             }
             if let Some(span) = links.text_span() {
-                live = live.saturating_add(self.text_buf.held_bytes(span));
+                let held = self.text_buf.held_bytes(span);
+                let key = (u32::from(span.chunk) << 16) | u32::from(span.offset);
+                let entry = seen.entry(key).or_insert(0);
+                if held > *entry {
+                    live = live.saturating_add(held - *entry);
+                    *entry = held;
+                }
             }
         }
         self.text_buf.reserved_bytes().saturating_sub(live) > live
@@ -7007,6 +7034,7 @@ impl Document {
         self.hash_written_rules();
         let old_text = std::mem::take(&mut self.text_buf);
         let mut new_text = TextBuffer::new();
+        let mut remapped: FxHashMap<u64, TextSpan> = FxHashMap::default();
         let count = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
         for index in 0..count {
             let Some(links) = self.nodes.get(index).copied() else {
@@ -7018,7 +7046,12 @@ impl Document {
             let Some(span) = links.text_span() else {
                 continue;
             };
-            let new_span = new_text.push(old_text.get(span));
+            let key = (u64::from(span.chunk) << 48)
+                | (u64::from(span.offset) << 32)
+                | u64::from(span.len);
+            let new_span = *remapped
+                .entry(key)
+                .or_insert_with(|| new_text.push(old_text.get(span)));
             if let Some(slot) = self.nodes.get_mut(index) {
                 slot.set_text_span(new_span);
             }
@@ -7029,6 +7062,7 @@ impl Document {
     fn compact_attr_and_string_pools(&mut self) {
         let mut new_pool = AttrPool::new();
         let mut new_strings = StringInterner::new();
+        let mut remapped_classes: FxHashMap<u64, u32> = FxHashMap::default();
         let old_pool = &self.attr_pool;
         let old_strings = &self.strings;
         let elements = &mut self.elements;
@@ -7068,13 +7102,17 @@ impl Document {
                 el.class_start = 0;
             } else {
                 let old_start = el.class_start as usize;
-                let new_start =
-                    u32::try_from(new_pool.classes.len()).expect("class pool exceeded u32");
-                new_pool.classes.extend(
-                    old_pool.classes[old_start..old_start + class_len]
-                        .iter()
-                        .cloned(),
-                );
+                let key = (u64::from(el.class_start) << 16) | u64::from(el.class_len());
+                let new_start = *remapped_classes.entry(key).or_insert_with(|| {
+                    let start =
+                        u32::try_from(new_pool.classes.len()).expect("class pool exceeded u32");
+                    new_pool.classes.extend(
+                        old_pool.classes[old_start..old_start + class_len]
+                            .iter()
+                            .cloned(),
+                    );
+                    start
+                });
                 el.class_start = new_start;
             }
         }
@@ -7667,32 +7705,222 @@ impl Document {
         id
     }
 
-    fn clone_node_shallow(&mut self, node: NodeId) -> Option<NodeId> {
+    fn clone_text_or_comment_shallow(&mut self, links: TreeLinks) -> Option<NodeId> {
+        let mut copy = TreeLinks::new(links.kind);
+        if links.is_inline_text() {
+            copy.data = links.data;
+            copy.flags |= NODE_INLINE_TEXT;
+        } else {
+            copy.set_text_span(links.text_span()?);
+        }
+        Some(self.alloc_node(copy))
+    }
+
+    /// Returns `(cloned_id, is_plain)` where `is_plain` means detached linking needs no hooks.
+    fn clone_node_shallow(&mut self, node: NodeId) -> Option<(NodeId, bool)> {
         let links = *self.links(node)?;
         match links.kind {
-            NodeKind::Text => {
-                let text = self.text(node)?.to_owned();
-                Some(self.create_text(&text))
-            }
-            NodeKind::Comment => {
-                let text = self.text(node)?.to_owned();
-                Some(self.create_comment(&text))
-            }
+            NodeKind::Text | NodeKind::Comment => self
+                .clone_text_or_comment_shallow(links)
+                .map(|id| (id, true)),
             NodeKind::Element => self.clone_element_shallow(node),
             NodeKind::DocumentType => {
                 let info = self.doctype_info(node)?.clone();
-                Some(self.create_document_type(&info.name, &info.public_id, &info.system_id))
+                let id = self.create_document_type(&info.name, &info.public_id, &info.system_id);
+                Some((id, true))
             }
             NodeKind::ProcessingInstruction => {
                 let info = self.pi_info(node)?.clone();
-                Some(self.create_processing_instruction(&info.target, &info.data))
+                let id = self.create_processing_instruction(&info.target, &info.data);
+                Some((id, true))
             }
-            NodeKind::Document => Some(self.create_node(NodeKind::Document)),
+            NodeKind::Document => Some((self.create_node(NodeKind::Document), true)),
             NodeKind::ShadowRoot => None,
         }
     }
 
-    fn clone_element_shallow(&mut self, node: NodeId) -> Option<NodeId> {
+    fn can_fast_clone_element(&self, el: &ElementData) -> bool {
+        // Exclude create_element counters, form/fieldset, and stateful tags.
+        if tag_has_state_work(el)
+            || str::eq_ignore_ascii_case(&el.local_name, "iframe")
+            || (el.ns.is_html()
+                && (el.local_name == local_name!("form")
+                    || el.local_name == local_name!("fieldset")))
+            || el.flags & (EL_CONTENTEDITABLE | EL_HAS_STYLESHEET) != 0
+        {
+            return false;
+        }
+        if el.ns.is_html()
+            && self
+                .rare_doc
+                .as_deref()
+                .is_some_and(|rare| rare.contenteditable_attr_count > 0)
+            && el.has_attr(&self.attr_pool, &local_name!("contenteditable"))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn clone_element_shallow(&mut self, node: NodeId) -> Option<(NodeId, bool)> {
+        let fast = self
+            .element(node)
+            .is_some_and(|el| self.can_fast_clone_element(el));
+        if fast {
+            self.clone_element_fast(node).map(|id| (id, true))
+        } else {
+            self.clone_element_slow(node).map(|id| (id, false))
+        }
+    }
+
+    fn copy_cloned_attrs(
+        &mut self,
+        src_start: usize,
+        attr_len: usize,
+        has_inline_style: bool,
+    ) -> u32 {
+        let dst_start =
+            u32::try_from(self.attr_pool.attrs.len()).expect("attribute pool exceeded u32");
+        let has_prefixes = !self.attr_pool.prefixes.is_empty();
+        let has_custom_ns = self
+            .attr_pool
+            .custom_ns
+            .as_deref()
+            .is_some_and(|map| !map.is_empty());
+        if !has_inline_style && !has_prefixes && !has_custom_ns {
+            self.attr_pool
+                .attrs
+                .extend_from_within(src_start..src_start + attr_len);
+            self.attr_pool.added_bytes += attr_len * size_of::<AttrEntry>();
+            return dst_start;
+        }
+        self.attr_pool.attrs.reserve(attr_len);
+        for rel in 0..attr_len {
+            let src_slot = (src_start + rel) as u32;
+            let dst_slot = dst_start + rel as u32;
+            let mut entry = self.attr_pool.attrs[src_start + rel].clone();
+            if has_inline_style
+                && entry.ns == NamespaceId::None
+                && entry.local == local_name!("style")
+            {
+                let cloned_val = self.strings.clone_attr_value(entry.value);
+                if cloned_val != entry.value {
+                    self.attr_pool.added_bytes += size_of::<TextSpan>();
+                }
+                entry.value = cloned_val;
+            }
+            self.attr_pool.attrs.push(entry);
+            if has_prefixes {
+                if let Some(p) = self.attr_pool.prefixes.get(&src_slot).cloned() {
+                    self.attr_pool.prefixes.insert(dst_slot, p);
+                }
+            }
+            if has_custom_ns {
+                if let Some(ns_val) = self.attr_pool.custom_attr_ns(src_slot).cloned() {
+                    self.attr_pool.set_custom_attr_ns(dst_slot, ns_val);
+                }
+            }
+        }
+        self.attr_pool.added_bytes += attr_len * size_of::<AttrEntry>();
+        dst_start
+    }
+
+    fn clone_element_fast(&mut self, node: NodeId) -> Option<NodeId> {
+        let (
+            local,
+            ns,
+            flags,
+            src_attr_start,
+            attr_len,
+            src_class_start,
+            class_len,
+            prefix,
+            custom_ns,
+            inline_style,
+            is_value,
+            id_val,
+            anchor_name,
+        ) = {
+            let el = self.element(node)?;
+            let attr_len = el.attr_len();
+            let id_val = (el.flags & EL_HAS_ID != 0)
+                .then(|| el.id_str(&self.attr_pool, &self.strings).map(str::to_owned))
+                .flatten();
+            let anchor_name =
+                (attr_len > 0 && el.ns.is_html() && el.local_name == local_name!("a"))
+                    .then(|| {
+                        el.attr(&self.attr_pool, &self.strings, &local_name!("name"))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .flatten();
+            (
+                el.local_name.clone(),
+                el.ns,
+                el.flags & CLONE_COPIED_EL_FLAGS,
+                el.attr_start as usize,
+                attr_len,
+                el.class_start,
+                el.class_len(),
+                el.prefix().cloned(),
+                el.custom_namespace().cloned(),
+                el.inline_style().cloned(),
+                el.is_value().map(Box::<str>::from),
+                id_val,
+                anchor_name,
+            )
+        };
+        let has_style_attr = flags & EL_HAS_STYLE_ATTR != 0;
+        let has_inline_style = has_style_attr && inline_style.is_some();
+        let mut el_data = ElementData::new(local, ns, prefix);
+        if attr_len > 0 {
+            let dst_start =
+                self.copy_cloned_attrs(src_attr_start, attr_len as usize, has_inline_style);
+            el_data.attr_start = dst_start;
+            el_data.set_attr_len(attr_len);
+        }
+        if class_len > 0 {
+            // `attr_pool.classes` is append-only between compactions, so clones share the slice.
+            el_data.class_start = src_class_start;
+            el_data.set_class_len(class_len);
+        }
+        el_data.flags = flags;
+        let mut state = ElementState::DEFINED | ElementState::READONLY;
+        if flags & EL_IS_LINK != 0 {
+            state.insert(ElementState::UNVISITED);
+        }
+        el_data.set_state(state);
+        if ns == NamespaceId::Custom {
+            if let Some(custom_ns) = custom_ns {
+                el_data.ensure_rare().custom_ns = Some(custom_ns);
+            }
+        }
+        if let Some(style) = inline_style {
+            el_data.set_inline_style(Some(style));
+        }
+        if let Some(is_value) = is_value {
+            el_data.ensure_rare().is_value = Some(is_value);
+        }
+        let payload_idx = self.elements.alloc(el_data);
+        let mut links = TreeLinks::new(NodeKind::Element);
+        links.set_payload_idx(payload_idx);
+        let clone = self.alloc_node(links);
+        if has_style_attr && !has_inline_style {
+            self.rare_doc_mut().unparsed_styles.insert(clone);
+        }
+        if let Some(id) = id_val.as_deref() {
+            self.index_add_name(FragmentKey::Id, clone, id);
+        }
+        if let Some(name) = anchor_name.as_deref() {
+            self.index_add_name(FragmentKey::AnchorName, clone, name);
+        }
+        if id_val.is_some() || anchor_name.is_some() {
+            self.sync_url_target_if_dirty();
+        }
+        Some(clone)
+    }
+
+    fn clone_element_slow(&mut self, node: NodeId) -> Option<NodeId> {
         let (local, ns, prefix, custom_ns, attrs, inline_style, is_value) = {
             let el = self.element(node)?;
             let start = el.attr_start as usize;
@@ -7753,11 +7981,19 @@ impl Document {
 
     /// Clone `node` and its subtree with DOM `cloneNode(true)` semantics.
     pub fn deep_clone_node(&mut self, node: NodeId) -> NodeId {
-        let Some(root_clone) = self.clone_node_shallow(node) else {
+        let Some((root_clone, root_is_plain)) = self.clone_node_shallow(node) else {
             return node;
         };
-        let mut stack = vec![(node, root_clone)];
-        while let Some((source, target)) = stack.pop() {
+        let doc_has_inherited_hooks = self.rare_doc.as_deref().is_some_and(|rare| {
+            rare.contenteditable_attr_count > 0
+                || rare.disabled_container_attr_count > 0
+                || rare.selectedcontent_elements > 0
+        });
+        let mut stack: SmallVec<[(NodeId, NodeId, bool); 16]> = SmallVec::new();
+        if !root_is_plain || self.links(node).is_some_and(|l| l.first_child().is_some()) {
+            stack.push((node, root_clone, root_is_plain));
+        }
+        while let Some((source, target, target_is_plain)) = stack.pop() {
             let template_contents = self.element(source).and_then(|el| {
                 (el.ns.is_html() && &*el.local_name == "template")
                     .then(|| el.template_contents())
@@ -7766,21 +8002,29 @@ impl Document {
             if let Some(src_contents) = template_contents {
                 let dst_contents = self.create_node(NodeKind::Document);
                 self.set_template_contents(target, Some(dst_contents));
-                stack.push((src_contents, dst_contents));
+                stack.push((src_contents, dst_contents, true));
             }
-            let mut children = Vec::new();
             let mut child = self.links(source).and_then(|links| links.first_child());
-            while let Some(id) = child {
-                children.push(id);
-                child = self.links(id).and_then(|links| links.next_sibling);
-            }
-            for child_id in children {
-                if let Some(cloned) = self.clone_node_shallow(child_id) {
+            while let Some(child_id) = child {
+                child = self.links(child_id).and_then(|links| links.next_sibling);
+                let Some((cloned, cloned_is_plain)) = self.clone_node_shallow(child_id) else {
+                    continue;
+                };
+                if !doc_has_inherited_hooks && target_is_plain && cloned_is_plain {
+                    self.link_child_at_tail(target, cloned);
+                } else {
                     self.append_fresh_child(target, cloned);
-                    stack.push((child_id, cloned));
+                }
+                if !cloned_is_plain
+                    || self
+                        .links(child_id)
+                        .is_some_and(|l| l.first_child().is_some())
+                {
+                    stack.push((child_id, cloned, cloned_is_plain));
                 }
             }
         }
+        self.compact_grown_attr_pools();
         root_clone
     }
 
@@ -8970,7 +9214,8 @@ mod tests {
         Damage, Document, FormControlState, NodeId, NodeKind, SetAttrOutcome, TreeLinks, Viewport,
         NODE_STYLE_DIRTY,
     };
-    use crate::element::{CaretHint, NamespaceId, ShadowRootMode};
+    use crate::element::{CaretHint, NamespaceId, ShadowRootMode, EL_CONTENTEDITABLE};
+    use crate::text_buf::TEXT_CHUNK_BYTES;
     use markup5ever::{local_name, LocalName, Namespace, Prefix};
     use std::mem::size_of;
     use stylo_dom::ElementState;
@@ -11274,6 +11519,586 @@ mod tests {
         assert_eq!(
             computed_color(&doc, slotted),
             style::color::AbsoluteColor::srgb_legacy(4, 5, 6, 1.0)
+        );
+    }
+
+    fn preorder_nodes(doc: &Document, root: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            out.push(id);
+            let children = doc.children(id);
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+        out
+    }
+
+    fn deep_clone_slow(doc: &mut Document, node: NodeId) -> NodeId {
+        let links = *doc.links(node).expect("node");
+        let clone = match links.kind {
+            NodeKind::Text => {
+                let text = doc.text(node).unwrap_or("").to_owned();
+                doc.create_text(&text)
+            }
+            NodeKind::Comment => {
+                let text = doc.text(node).unwrap_or("").to_owned();
+                doc.create_comment(&text)
+            }
+            NodeKind::Element => doc.clone_element_slow(node).expect("element clone"),
+            NodeKind::DocumentType => {
+                let info = doc.doctype_info(node).expect("doctype").clone();
+                doc.create_document_type(&info.name, &info.public_id, &info.system_id)
+            }
+            NodeKind::ProcessingInstruction => {
+                let info = doc.pi_info(node).expect("pi").clone();
+                doc.create_processing_instruction(&info.target, &info.data)
+            }
+            NodeKind::Document => doc.create_node(NodeKind::Document),
+            NodeKind::ShadowRoot => return node,
+        };
+        let template_contents = doc.element(node).and_then(|el| {
+            (el.ns.is_html() && &*el.local_name == "template")
+                .then(|| el.template_contents())
+                .flatten()
+        });
+        if let Some(src_contents) = template_contents {
+            let dst_contents = doc.create_node(NodeKind::Document);
+            doc.set_template_contents(clone, Some(dst_contents));
+            for child in doc.children(src_contents) {
+                let child_clone = deep_clone_slow(doc, child);
+                doc.append_fresh_child(dst_contents, child_clone);
+            }
+        }
+        for child in doc.children(node) {
+            let child_clone = deep_clone_slow(doc, child);
+            doc.append_fresh_child(clone, child_clone);
+        }
+        clone
+    }
+
+    fn remove_style_property(doc: &mut Document, node: NodeId, name: &str) -> bool {
+        let id =
+            style::properties::PropertyId::parse_enabled_for_all_content(name).expect("property");
+        doc.change_inline_style(node, |block, _| {
+            let first = block.first_declaration_to_remove(&id)?;
+            let mut changed = block.clone();
+            changed.remove_property(&id, first);
+            Some(changed)
+        })
+    }
+
+    fn assert_same_computed_style(doc: &Document, a: NodeId, b: NodeId) {
+        match (doc.computed_style(a), doc.computed_style(b)) {
+            (Some(a), Some(b)) => {
+                assert_eq!(a.get_color(), b.get_color());
+                assert_eq!(a.get_background(), b.get_background());
+                assert_eq!(a.get_box(), b.get_box());
+                assert_eq!(a.get_position(), b.get_position());
+                assert_eq!(a.get_margin(), b.get_margin());
+                assert_eq!(a.get_padding(), b.get_padding());
+                assert_eq!(a.get_inherited_text(), b.get_inherited_text());
+            }
+            (None, None) => {}
+            _ => panic!("one node has computed style and the other does not"),
+        }
+    }
+
+    #[test]
+    fn fast_clone_matches_slow_set_attr_clone_parity() {
+        let html = r##"<!doctype html>
+<html><head><style>
+.col-md-1 { width: 11px; }
+.glyphicon.glyphicon-remove { width: 12px; }
+#row-id { width: 13px; }
+[aria-hidden="true"] { width: 14px; }
+a:link { color: rgb(2, 3, 4); }
+[width="12"] { width: 15px; }
+</style></head><body>
+<div id="row-id" class="row" style="color: rgb(10, 20, 30)" data-long="012345678901234567890123456789012345">
+  <div class="col-md-1">1</div>
+  <div class="col-md-4"><a class="lbl" href="#x" name="anc">Label</a></div>
+  <div class="col-md-1"><a class="glyphicon glyphicon-remove" aria-hidden="true"></a></div>
+  <div class="col-md-6" width="12"><span>more text here</span></div>
+  <svg class="icon"><use xlink:href="#icon"></use></svg>
+  <!--a long comment-->
+</div>
+</body></html>"##;
+        let mut doc = Document::from_html(html);
+        let row = doc.get_element_by_id("row-id").expect("row");
+        let body = doc
+            .query_selector(doc.root(), "body")
+            .expect("query")
+            .expect("body");
+        let svg_use = doc
+            .query_selector(doc.root(), "use")
+            .expect("query")
+            .expect("use");
+        let custom_ns = Namespace::from("urn:custom");
+        assert!(doc.set_attr_with_custom_ns_public(
+            svg_use,
+            LocalName::from("mark"),
+            NamespaceId::Custom,
+            Some(Prefix::from("c")),
+            Some(&custom_ns),
+            "custom-value",
+        ));
+        let deferred_el = doc
+            .query_selector(row, ".col-md-1")
+            .expect("query")
+            .expect("col-md-1");
+        assert!(doc.set_attr(
+            deferred_el,
+            local_name!("style"),
+            NamespaceId::None,
+            None,
+            "color: rgb(5, 6, 7); margin-top: 1px;",
+        ));
+        doc.resolve_styles();
+        assert!(doc.change_inline_style(deferred_el, |block, _| Some(block.clone())));
+        let unparsed_el = doc
+            .query_selector(row, "[width=\"12\"]")
+            .expect("query")
+            .expect("width");
+        assert!(doc.set_attr(
+            unparsed_el,
+            local_name!("style"),
+            NamespaceId::None,
+            None,
+            "margin-top: 4px",
+        ));
+        let huge_text = doc.create_text(&"z".repeat(TEXT_CHUNK_BYTES * 4 + 16));
+        assert!(doc.append_child(row, huge_text));
+        doc.set_url(Url::parse("https://example.test/page#row-id").expect("url"));
+        assert!(doc.set_hover_node(deferred_el));
+        assert!(doc
+            .element(row)
+            .expect("row")
+            .state()
+            .contains(ElementState::URLTARGET));
+        assert!(doc
+            .element(deferred_el)
+            .expect("deferred")
+            .state()
+            .contains(ElementState::HOVER));
+
+        let baseline_live = doc.live_node_count();
+        let baseline_attrs = doc.attr_pool.attrs.len();
+        let baseline_classes = doc.attr_pool.classes.len();
+        let baseline_deferred = doc.strings.deferred_count();
+        let baseline_text = doc.text_buf.total_bytes();
+
+        let classes_before = doc.attr_pool.classes.len();
+        let text_before = doc.text_buf.total_bytes();
+        let fast = doc.deep_clone_node(row);
+        assert_eq!(
+            doc.attr_pool.classes.len(),
+            classes_before,
+            "fast clone adds no class tokens"
+        );
+        assert_eq!(
+            doc.text_buf.total_bytes(),
+            text_before,
+            "fast clone copies no text bytes"
+        );
+        let slow = deep_clone_slow(&mut doc, row);
+
+        let fast_wrap = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        let slow_wrap = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        assert!(doc.append_child(body, fast_wrap));
+        assert!(doc.append_child(body, slow_wrap));
+        assert!(doc.append_child(fast_wrap, fast));
+        assert!(doc.append_child(slow_wrap, slow));
+
+        assert_eq!(doc.outer_html(fast), doc.outer_html(slow));
+
+        let selectors = [
+            ".col-md-1",
+            ".glyphicon.glyphicon-remove",
+            "#row-id",
+            "[aria-hidden=\"true\"]",
+            "a[href=\"#x\"]",
+        ];
+        let fast_order = preorder_nodes(&doc, fast_wrap);
+        let slow_order = preorder_nodes(&doc, slow_wrap);
+        assert_eq!(fast_order.len(), slow_order.len());
+        let fast_pos = |nodes: &[NodeId], id: NodeId| {
+            nodes
+                .iter()
+                .position(|&node| node == id)
+                .expect("in preorder")
+        };
+        for selector in selectors {
+            let fast_all = doc.query_selector_all(fast_wrap, selector).expect("query");
+            let slow_all = doc.query_selector_all(slow_wrap, selector).expect("query");
+            let fast_positions: Vec<usize> = fast_all
+                .iter()
+                .map(|&id| fast_pos(&fast_order, id))
+                .collect();
+            let slow_positions: Vec<usize> = slow_all
+                .iter()
+                .map(|&id| fast_pos(&slow_order, id))
+                .collect();
+            assert_eq!(
+                fast_positions, slow_positions,
+                "selector {selector} matches identically"
+            );
+            let fast_one = doc
+                .query_selector(fast_wrap, selector)
+                .expect("query")
+                .map(|id| fast_pos(&fast_order, id));
+            let slow_one = doc
+                .query_selector(slow_wrap, selector)
+                .expect("query")
+                .map(|id| fast_pos(&slow_order, id));
+            assert_eq!(
+                fast_one, slow_one,
+                "first match for {selector} matches identically"
+            );
+        }
+
+        doc.resolve_styles();
+        let fast_nodes = preorder_nodes(&doc, fast);
+        let slow_nodes = preorder_nodes(&doc, slow);
+        assert_eq!(fast_nodes.len(), slow_nodes.len());
+        for (&a, &b) in fast_nodes.iter().zip(slow_nodes.iter()) {
+            assert_same_computed_style(&doc, a, b);
+        }
+        for &node in fast_nodes.iter().chain(slow_nodes.iter()) {
+            let state = doc
+                .element(node)
+                .map_or(ElementState::empty(), |el| el.state());
+            assert!(!state.intersects(
+                ElementState::HOVER
+                    | ElementState::ACTIVE
+                    | ElementState::FOCUS
+                    | ElementState::URLTARGET
+                    | ElementState::VISITED
+            ));
+        }
+
+        let src_class = doc
+            .query_selector(row, ".col-md-1")
+            .expect("query")
+            .expect("src class");
+        let fast_class = doc
+            .query_selector(fast, ".col-md-1")
+            .expect("query")
+            .expect("fast class");
+        assert_eq!(
+            doc.attr(fast_class, &local_name!("class")),
+            Some("col-md-1")
+        );
+        assert!(doc.set_attr(
+            src_class,
+            local_name!("class"),
+            NamespaceId::None,
+            None,
+            "src-changed",
+        ));
+        assert_eq!(
+            doc.attr(fast_class, &local_name!("class")),
+            Some("col-md-1")
+        );
+        assert!(doc.set_attr(
+            fast_class,
+            local_name!("class"),
+            NamespaceId::None,
+            None,
+            "fast-changed",
+        ));
+        assert_eq!(
+            doc.attr(src_class, &local_name!("class")),
+            Some("src-changed")
+        );
+
+        let src_style_before = doc
+            .attr(src_class, &local_name!("style"))
+            .expect("src style")
+            .to_owned();
+        let fast_style_before = doc
+            .attr(fast_class, &local_name!("style"))
+            .expect("fast style")
+            .to_owned();
+        assert_eq!(src_style_before, fast_style_before);
+        assert!(remove_style_property(&mut doc, src_class, "margin-top"));
+        let src_style_after = doc
+            .attr(src_class, &local_name!("style"))
+            .expect("src style")
+            .to_owned();
+        assert_ne!(src_style_after, src_style_before);
+        assert_eq!(
+            doc.attr(fast_class, &local_name!("style")),
+            Some(fast_style_before.as_str())
+        );
+        assert!(remove_style_property(&mut doc, fast_class, "color"));
+        let fast_style_after = doc
+            .attr(fast_class, &local_name!("style"))
+            .expect("fast style")
+            .to_owned();
+        assert_ne!(fast_style_after, fast_style_before);
+        assert_eq!(
+            doc.attr(src_class, &local_name!("style")),
+            Some(src_style_after.as_str())
+        );
+
+        let src_span = doc
+            .query_selector(row, "span")
+            .expect("query")
+            .expect("src span");
+        let fast_span = doc
+            .query_selector(fast, "span")
+            .expect("query")
+            .expect("fast span");
+        let src_text = doc.child_at(src_span, 0).expect("src text");
+        let fast_text = doc.child_at(fast_span, 0).expect("fast text");
+        assert_eq!(doc.text(src_text), Some("more text here"));
+        assert!(doc.set_text(src_text, "short"));
+        assert_eq!(doc.text(fast_text), Some("more text here"));
+        assert!(doc.set_text(fast_text, "tiny"));
+        assert_eq!(doc.text(src_text), Some("short"));
+
+        let src_anchor = doc
+            .query_selector(row, ".glyphicon.glyphicon-remove")
+            .expect("query")
+            .expect("src anchor");
+        let fast_anchor = doc
+            .query_selector(fast, ".glyphicon.glyphicon-remove")
+            .expect("query")
+            .expect("fast anchor");
+        assert!(doc.remove_attr(src_anchor, &local_name!("aria-hidden"), NamespaceId::None,));
+        assert_eq!(
+            doc.attr(fast_anchor, &local_name!("aria-hidden")),
+            Some("true")
+        );
+        let src_width = doc
+            .query_selector(row, "[width=\"12\"]")
+            .expect("query")
+            .expect("src width");
+        let fast_width = doc
+            .query_selector(fast, "[width=\"12\"]")
+            .expect("query")
+            .expect("fast width");
+        assert!(doc.remove_attr(fast_width, &local_name!("width"), NamespaceId::None,));
+        assert_eq!(doc.attr(src_width, &local_name!("width")), Some("12"));
+
+        doc.remove_node(fast);
+        doc.remove_node(slow);
+        doc.remove_node(fast_wrap);
+        doc.remove_node(slow_wrap);
+        doc.release_scratch();
+        assert!(doc.live_node_count() <= baseline_live);
+        assert!(doc.attr_pool.attrs.len() <= baseline_attrs);
+        assert!(doc.attr_pool.classes.len() <= baseline_classes);
+        assert!(doc.strings.deferred_count() <= baseline_deferred);
+        assert!(doc.text_buf.total_bytes() <= baseline_text);
+    }
+
+    #[test]
+    fn append_text_in_place_on_shared_span_keeps_both_nodes_independent() {
+        fn run_case(original: &str) {
+            for source_first in [true, false] {
+                let mut doc = Document::new();
+                let src = doc.create_text(original);
+                let dst = doc.deep_clone_node(src);
+                assert_eq!(doc.text(dst), Some(original));
+                let src_expected = format!("{original}-src");
+                let dst_expected = format!("{original}-dst");
+                if source_first {
+                    assert!(doc.append_text_in_place(src, "-src"));
+                    assert_eq!(doc.text(dst), Some(original));
+                    assert!(doc.append_text_in_place(dst, "-dst"));
+                } else {
+                    assert!(doc.append_text_in_place(dst, "-dst"));
+                    assert_eq!(doc.text(src), Some(original));
+                    assert!(doc.append_text_in_place(src, "-src"));
+                }
+                assert_eq!(doc.text(src), Some(src_expected.as_str()));
+                assert_eq!(doc.text(dst), Some(dst_expected.as_str()));
+            }
+        }
+        run_case("hello world!");
+        run_case(&"x".repeat(TEXT_CHUNK_BYTES + 16));
+    }
+
+    #[test]
+    fn shared_class_and_text_accounting_compacts_after_drops_and_preserves_sharing() {
+        let mut doc = Document::new();
+        let div = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        assert!(doc.set_attr(
+            div,
+            local_name!("class"),
+            NamespaceId::None,
+            None,
+            "a b c d e f",
+        ));
+        let text = doc.create_text("shared text");
+        assert!(doc.append_child(div, text));
+        let classes_before = doc.attr_pool.classes.len();
+        let text_before = doc.text_buf.total_bytes();
+        assert_eq!(classes_before, 6);
+        assert_eq!(text_before, "shared text".len());
+
+        let clones: Vec<NodeId> = (0..200).map(|_| doc.deep_clone_node(div)).collect();
+        assert_eq!(doc.attr_pool.classes.len(), classes_before);
+        assert_eq!(doc.text_buf.total_bytes(), text_before);
+
+        for &clone in &clones[..180] {
+            doc.remove_node(clone);
+        }
+        assert!(doc.dead_attrs_exceed_live());
+        doc.compact_attr_and_string_pools();
+        doc.compact_text_buffer();
+
+        assert_eq!(doc.attr_pool.classes.len(), 6);
+        assert_eq!(doc.text_buf.total_bytes(), "shared text".len());
+        let expected = [
+            style::values::AtomIdent::from("a"),
+            style::values::AtomIdent::from("b"),
+            style::values::AtomIdent::from("c"),
+            style::values::AtomIdent::from("d"),
+            style::values::AtomIdent::from("e"),
+            style::values::AtomIdent::from("f"),
+        ];
+        for &clone in &clones[180..] {
+            let el = doc.element(clone).expect("clone element");
+            assert_eq!(el.classes(&doc.attr_pool), &expected);
+            let text_node = doc.child_at(clone, 0).expect("text child");
+            assert_eq!(doc.text(text_node), Some("shared text"));
+        }
+    }
+
+    #[test]
+    fn clone_falls_back_for_iframe_form_fieldset_and_contenteditable() {
+        let mut doc = Document::new();
+        let iframe = doc.create_element(LocalName::from("iframe"), NamespaceId::Html, None);
+        let before = doc.rare_doc.as_ref().map_or(0, |rare| rare.iframe_elements);
+        let iframe_clone = doc.deep_clone_node(iframe);
+        let after = doc.rare_doc.as_ref().map_or(0, |rare| rare.iframe_elements);
+        assert_eq!(after, before + 1);
+        assert!(doc.has_iframe_elements());
+        assert_ne!(iframe_clone, iframe);
+        let upper = doc.create_element(LocalName::from("IFRAME"), NamespaceId::Xml, None);
+        let before = doc.rare_doc.as_ref().map_or(0, |rare| rare.iframe_elements);
+        let upper_clone = doc.deep_clone_node(upper);
+        let after = doc.rare_doc.as_ref().map_or(0, |rare| rare.iframe_elements);
+        assert_eq!(after, before + 1);
+        assert_ne!(upper_clone, upper);
+
+        let form = doc.create_element(LocalName::from("form"), NamespaceId::Html, None);
+        assert!(!doc.can_fast_clone_element(doc.element(form).expect("form")));
+        let form_clone = doc.deep_clone_node(form);
+        assert_ne!(form_clone, form);
+
+        let mut field_doc = Document::from_html(
+            "<html><body><fieldset id='fs' disabled><input></fieldset></body></html>",
+        );
+        let fieldset = field_doc.get_element_by_id("fs").expect("fieldset");
+        assert!(!field_doc.can_fast_clone_element(field_doc.element(fieldset).expect("fieldset")));
+        assert_eq!(
+            field_doc
+                .rare_doc
+                .as_ref()
+                .map_or(0, |rare| rare.disabled_container_attr_count),
+            1
+        );
+        let fieldset_clone = field_doc.deep_clone_node(fieldset);
+        assert_eq!(
+            field_doc
+                .rare_doc
+                .as_ref()
+                .map_or(0, |rare| rare.disabled_container_attr_count),
+            2
+        );
+        assert_eq!(field_doc.child_count(fieldset_clone), 1);
+        field_doc.remove_node(fieldset_clone);
+        assert_eq!(
+            field_doc
+                .rare_doc
+                .as_ref()
+                .map_or(0, |rare| rare.disabled_container_attr_count),
+            1
+        );
+        field_doc.remove_node(fieldset);
+        assert_eq!(
+            field_doc
+                .rare_doc
+                .as_ref()
+                .map_or(0, |rare| rare.disabled_container_attr_count),
+            0
+        );
+
+        let mut ce_doc = Document::from_html(
+            "<html><body><div id='ce' contenteditable='true'><span id='leaf'>a</span></div>\
+             <div id='cef' contenteditable='false'></div></body></html>",
+        );
+        let ce = ce_doc.get_element_by_id("ce").expect("ce");
+        let leaf = ce_doc.get_element_by_id("leaf").expect("leaf");
+        let cef = ce_doc.get_element_by_id("cef").expect("cef");
+        assert_eq!(
+            ce_doc
+                .rare_doc
+                .as_ref()
+                .map_or(0, |rare| rare.contenteditable_attr_count),
+            2
+        );
+        assert!(!ce_doc.can_fast_clone_element(ce_doc.element(ce).expect("ce")));
+        assert!(!ce_doc.can_fast_clone_element(ce_doc.element(leaf).expect("leaf")));
+        assert!(!ce_doc.can_fast_clone_element(ce_doc.element(cef).expect("cef")));
+        assert!(ce_doc.element(leaf).expect("leaf").flags & EL_CONTENTEDITABLE != 0);
+
+        let leaf_clone = ce_doc.deep_clone_node(leaf);
+        assert_eq!(
+            ce_doc.element(leaf_clone).expect("leaf clone").flags & EL_CONTENTEDITABLE,
+            0
+        );
+        assert_eq!(
+            ce_doc
+                .rare_doc
+                .as_ref()
+                .map_or(0, |rare| rare.contenteditable_attr_count),
+            2
+        );
+        let ce_clone = ce_doc.deep_clone_node(ce);
+        assert_eq!(
+            ce_doc
+                .rare_doc
+                .as_ref()
+                .map_or(0, |rare| rare.contenteditable_attr_count),
+            3
+        );
+        assert_eq!(ce_doc.child_count(ce_clone), 1);
+        let cef_clone = ce_doc.deep_clone_node(cef);
+        assert_eq!(
+            ce_doc
+                .rare_doc
+                .as_ref()
+                .map_or(0, |rare| rare.contenteditable_attr_count),
+            4
+        );
+        assert_eq!(
+            ce_doc.element(cef_clone).expect("cef clone").flags & EL_CONTENTEDITABLE,
+            0
+        );
+        ce_doc.remove_node(leaf_clone);
+        ce_doc.remove_node(ce_clone);
+        ce_doc.remove_node(cef_clone);
+        assert_eq!(
+            ce_doc
+                .rare_doc
+                .as_ref()
+                .map_or(0, |rare| rare.contenteditable_attr_count),
+            2
+        );
+        ce_doc.remove_node(ce);
+        ce_doc.remove_node(cef);
+        assert_eq!(
+            ce_doc
+                .rare_doc
+                .as_ref()
+                .map_or(0, |rare| rare.contenteditable_attr_count),
+            0
         );
     }
 }

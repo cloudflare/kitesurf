@@ -420,6 +420,14 @@ impl StringInterner {
         }
     }
 
+    /// Clone an attribute value within this interner; deferred style slots cannot be aliased.
+    pub(crate) fn clone_attr_value(&mut self, id: InternedStr) -> InternedStr {
+        if let Some(text) = self.deferred.texts.get(&id.index()).cloned() {
+            return self.push_deferred(text);
+        }
+        id
+    }
+
     /// Bytes that `id` takes in the buffer. A deferred text takes none, even after something read
     /// it.
     pub(crate) fn stored_bytes(&self, id: InternedStr) -> usize {
