@@ -226,7 +226,8 @@ pub(super) fn cell_widths<'a>(
             style.display,
             style.writing_mode,
             style.width,
-            style.min_width.is_auto() && style.max_width.is_auto(),
+            matches!(style.min_width, LengthPctAuto::Auto | LengthPctAuto::Px(_))
+                && matches!(style.max_width, LengthPctAuto::Auto | LengthPctAuto::Px(_)),
             styles.get(style_id).flat,
             style.height.is_auto(),
             style.aspect_ratio.is_some(),
@@ -248,18 +249,20 @@ pub(super) fn cell_widths<'a>(
     };
     let (mut inline, mut block) = (false, false);
     let mut only_text = None;
+    let mut any_text = false;
     let mut child_count = 0usize;
     let mut next = flat::first_child(doc, node, flat);
     while let Some(child) = next {
         next = flat::after(doc, node, child, flat);
         child_count += 1;
         if let Some(text) = doc.text(child) {
+            any_text = true;
             let visible = !text.is_empty()
                 && !text
                     .bytes()
                     .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c));
             only_text = (child_count == 1 && visible).then_some(child);
-            inline = true;
+            inline |= visible;
             continue;
         }
         only_text = None;
@@ -315,6 +318,10 @@ pub(super) fn cell_widths<'a>(
             DisplayMode::Contents => return Err(Reason::Contents),
             _ => return Err(Reason::Table),
         }
+    }
+    // Whitespace alone is inline content; next to a block child it collapses away.
+    if !block && any_text {
+        inline = true;
     }
     // Mixed content gets an anonymous block from the old engine, which this walk cannot see.
     if inline == block || (!inline && !height_auto) {
