@@ -21,13 +21,15 @@ use crate::style_extract::PositionKind;
 
 /// Whether the marks name a root whose children or style changed.
 pub(super) fn wanted(marks: &Marks) -> bool {
-    !marks.counters
-        && marks.roots.iter().any(|&root| {
-            marks
-                .bytes
-                .get(root as usize)
-                .is_some_and(|&byte| byte & (DIRTY | CHILDREN) != 0)
-        })
+    let [root] = marks.roots.as_slice() else {
+        return false;
+    };
+    *root != 0
+        && !marks.counters
+        && marks
+            .bytes
+            .get(*root as usize)
+            .is_some_and(|&byte| byte & (DIRTY | CHILDREN) != 0)
 }
 
 enum Attempt {
@@ -112,6 +114,9 @@ fn attempt<'a>(
     root: u32,
 ) -> Result<Attempt, &'static str> {
     let block = *records.blocks.get(root).ok_or("records")?;
+    if block.parent == NO_RECORD {
+        return Err("root");
+    }
     let el = doc.element(block.node).ok_or("block")?;
     if update::needs_flat(doc, block.node, el) {
         return Err("flat");
