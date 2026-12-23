@@ -86,8 +86,15 @@ fn own_value(vm: &Vm, view: RawView, id: ObjectId, word3: u64, slot: u32) -> Opt
 /// Whether the fast path may write to an object with this last header word. The caches depend on
 /// a prototype, and the collector has to hear of the first write to an old object.
 #[inline(always)]
-fn admits_write(vm: &mut Vm, id: ObjectId, word3: u64) -> bool {
-    word3 & u64::from(FLAG_IS_PROTO | FLAG_CLEAN) == 0 || vm.heap.admit_write(id)
+fn admits_write(vm: &mut Vm, view: &mut RawView, id: ObjectId, word3: u64) -> bool {
+    if word3 & u64::from(FLAG_IS_PROTO | FLAG_CLEAN) == 0 {
+        return true;
+    }
+    if !vm.heap.admit_write(id) {
+        return false;
+    }
+    view.cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+    true
 }
 
 /// Overwrites property number `slot` of an object with a shape that has it. All overwrites of
@@ -115,7 +122,7 @@ fn store_own(
 #[inline(never)]
 pub(crate) fn fast_pic_set(
     vm: &mut Vm,
-    view: RawView,
+    mut view: RawView,
     cache: &InlineCache,
     id: ObjectId,
     value: Value,
@@ -124,7 +131,7 @@ pub(crate) fn fast_pic_set(
     let base = view_cell_base(id);
     let table_index = cache.slot_or_pic;
     let (shape_word, word3) = (header_word(view, id, 0), header_word(view, id, 3));
-    if !admits_write(vm, id, word3) {
+    if !admits_write(vm, &mut view, id, word3) {
         return false;
     }
     // SAFETY: table_index < pics.len per verify_chunk and alloc_pic ordering.
@@ -197,7 +204,7 @@ fn view_cell_base(id: ObjectId) -> u32 {
 #[inline(always)]
 fn fast_transition_set(
     vm: &mut Vm,
-    view: RawView,
+    mut view: RawView,
     cache: &InlineCache,
     id: ObjectId,
     value: Value,
@@ -232,6 +239,7 @@ fn fast_transition_set(
     }
     if word3 & u64::from(FLAG_CLEAN) != 0 {
         vm.heap.record_write(id);
+        view.cells = vm.heap.cells.as_mut_ptr() as *mut u64;
     }
     // SAFETY: the shape and inline capacity were checked above and may_add
     // never reallocates or moves the cell.
@@ -414,7 +422,7 @@ fn overwrite_by_name(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: 
 #[inline(always)]
 fn fast_own_set(
     vm: &mut Vm,
-    view: RawView,
+    mut view: RawView,
     cache: &InlineCache,
     id: ObjectId,
     value: Value,
@@ -423,7 +431,7 @@ fn fast_own_set(
         return false;
     }
     let (word3, slot) = (header_word(view, id, 3), cache.slot_or_pic & 0x7FFF);
-    admits_write(vm, id, word3) && store_own(vm, view, id, word3, slot, value)
+    admits_write(vm, &mut view, id, word3) && store_own(vm, view, id, word3, slot, value)
 }
 
 /// Reads a property that the site found in the object itself. Large objects keep most of their

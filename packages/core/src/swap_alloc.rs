@@ -250,7 +250,10 @@ unsafe impl GlobalAlloc for SwapAlloc {
         }
         if moved.is_null() {
             NULLS.fetch_add(1, Relaxed);
-        } else if moved == ptr {
+        } else if moved == ptr
+            || ((moved as usize) >= (ptr as usize)
+                && (moved as usize) < (ptr as usize).saturating_add(layout.size()))
+        {
             let live = LIVE
                 .load(Relaxed)
                 .wrapping_sub(layout.size())
@@ -498,6 +501,13 @@ pub fn stats_json() -> String {
     push_stat(&mut out, "lifetimePeakLiveBytes", PEAK.load(Relaxed) as i64);
     push_stat(&mut out, "wasmBytes", wasm_memory_bytes() as i64);
     push_stat(&mut out, "slabPageBytes", slab_page_bytes);
+    let (promotions, slides, slide_bytes, fallbacks, fallback_max) =
+        crate::talc_heap::memory_stats();
+    push_stat(&mut out, "cellPromotions", promotions as i64);
+    push_stat(&mut out, "cellSlides", slides as i64);
+    push_stat(&mut out, "cellSlideBytes", slide_bytes as i64);
+    push_stat(&mut out, "cellFallbacks", fallbacks as i64);
+    push_stat(&mut out, "cellFallbackMaxBytes", fallback_max as i64);
     // The profiler already requests these gauges twice per page, before its isolate is retired.
     // Capture the gauges before allocating the timing payload for the same reply.
     #[cfg(hotpath_wasm)]

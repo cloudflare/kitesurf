@@ -54,6 +54,7 @@ impl Clone for Heap {
             keep_during_job: self.keep_during_job.clone(),
             pending_finalizations: self.pending_finalizations.clone(),
             live_bytes: self.live_bytes,
+            last_room_request: self.last_room_request,
             alloc_count: self.alloc_count,
             freed_count: self.freed_count,
             gc_count: self.gc_count,

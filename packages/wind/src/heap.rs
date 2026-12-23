@@ -17,6 +17,7 @@ mod pace;
 mod pages;
 mod parts;
 pub mod promise;
+pub(crate) mod room;
 mod trace;
 mod trim;
 #[cfg(test)]
@@ -36,6 +37,9 @@ pub(crate) use promise::{
     NativeSlots, Phase, Reaction, ReactionTarget,
 };
 pub use promise::{PromiseData, PromiseState};
+pub use room::{
+    CELL_TABLE, cell_table_hint, clear_cell_table_hint, set_room_request, take_room_request,
+};
 pub(crate) use trace::{Edges, Trace};
 pub(crate) use trim::{trim_list, trim_map};
 
@@ -47,6 +51,8 @@ use crate::gc::RootStack;
 use crate::host::{HostHandle, HostHooks};
 use crate::shape::{DictObject, ShapeTable};
 use crate::string::StringArena;
+#[cfg(test)]
+use room::growth;
 use crate::value::{
     BigIntId, DictId, ElementsId, ObjectId, ShapeId, StringId, SymbolId, UpvalId, Value,
 };
@@ -59,9 +65,6 @@ pub const PAGE_GRANULES: u32 = 1024;
 pub const PAGE_SHIFT: u32 = 10;
 /// Sentinel class for the reserved page zero.
 const PAGE_RESERVED: u8 = 0xFF;
-/// The slab doubles until that would add more than this. The old and the new cells are in memory
-/// together while they are copied, and everything in a Worker has to fit into 128 MiB.
-const MAX_GROWTH_GRANULES: usize = 16 * 1024 * 1024 / GRANULE_BYTES;
 /// Minimum GC trigger threshold.
 pub const MIN_GC_THRESHOLD: usize = 512 * 1024;
 
@@ -358,6 +361,7 @@ pub struct Heap {
     pub(crate) keep_during_job: Vec<Value>,
     pub(crate) pending_finalizations: Vec<Value>,
     live_bytes: usize,
+    last_room_request: (usize, usize),
     alloc_count: u64,
     freed_count: u64,
     gc_count: u64,
@@ -418,6 +422,7 @@ impl Heap {
             keep_during_job: Vec::new(),
             pending_finalizations: Vec::new(),
             live_bytes: 0,
+            last_room_request: (0, 0),
             alloc_count: 0,
             freed_count: 0,
             gc_count: 0,
@@ -520,6 +525,7 @@ impl Heap {
     #[cold]
     #[inline(never)]
     pub(crate) fn record_write(&mut self, id: ObjectId) {
+        self.make_room_below_table(room::written_growth(&self.written));
         if let Some(cell) = self.cells.get_mut(id.raw() as usize + 1) {
             cell[1] &= !u64::from(FLAG_CLEAN);
             self.written.push(id);
@@ -782,13 +788,6 @@ impl Heap {
         self.kind_of(id) != ObjectKind::Free
     }
 
-    fn reserve_granules(&mut self, additional: usize) {
-        let len = self.cells.len();
-        if len + additional > self.cells.capacity() {
-            self.cells.reserve_exact(growth(len, additional));
-        }
-    }
-
     /// Allocates an object cell of `class` with `header`.
     /// Under `gc_zeal`, a collection runs before every object allocation.
     #[inline]
@@ -976,12 +975,6 @@ impl core::fmt::Debug for Heap {
             .field("gc_count", &self.gc_count)
             .finish()
     }
-}
-
-/// How many granules to add to `len`. Small steps would copy a large heap over and over, and
-/// leave holes behind that are too small for the next copy.
-fn growth(len: usize, additional: usize) -> usize {
-    len.min(MAX_GROWTH_GRANULES).max(additional)
 }
 
 /// Maps a cell-relative word index into the flat granule array.
