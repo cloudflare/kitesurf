@@ -208,7 +208,14 @@ impl<'t> LineFinder<'t> {
         );
         let mode = WritingMode::HorizontalTb;
         collect_direct_dom(&mut ctx, doc, inline, None, mode, false, &mut s);
-        shape_items(&mut ctx, &mut s, true, Some(inline), false, false);
+        shape_items(
+            &mut ctx,
+            &mut s,
+            true,
+            Some(inline),
+            false,
+            style.direction == Direction::Rtl,
+        );
         let end = make_plans(
             PlanInput {
                 items: &s.items,
