@@ -2270,12 +2270,24 @@ export function installGlobals(
       });
       globalThis.ResizeObserver = ResizeObserverStub;
     }
+    const applyLegacyFactoryPrototype = function (
+      element: object,
+      newTarget: unknown,
+      ctor: Function,
+    ): void {
+      if (typeof newTarget !== "function" || newTarget === ctor) return;
+      const proto: unknown = Reflect.get(newTarget, "prototype");
+      if ((typeof proto === "object" && proto !== null) || typeof proto === "function") {
+        Object.setPrototypeOf(element, proto);
+      }
+    };
     if (typeof globalThis.Image !== "function") {
       const Image = function Image(width, height) {
         if (new.target === undefined) {
           throw new TypeError("Failed to construct 'Image': Please use the 'new' operator");
         }
         const imageElement = document.createElement("img");
+        applyLegacyFactoryPrototype(imageElement, new.target, Image);
         if (width !== undefined) {
           try {
             imageElement.width = width;
@@ -2305,6 +2317,7 @@ export function installGlobals(
           throw new TypeError("Failed to construct 'Audio': Please use the 'new' operator");
         }
         const audioElement = document.createElement("audio");
+        applyLegacyFactoryPrototype(audioElement, new.target, Audio);
         try {
           audioElement.setAttribute("preload", "auto");
         } catch {}
@@ -2328,7 +2341,11 @@ export function installGlobals(
     }
     if (typeof globalThis.Option !== "function") {
       const Option = function Option(text, value, defaultSelected, selected) {
+        if (new.target === undefined) {
+          throw new TypeError("Failed to construct 'Option': Please use the 'new' operator");
+        }
         const option = document.createElement("option");
+        applyLegacyFactoryPrototype(option, new.target, Option);
         if (text !== undefined) {
           try {
             option.text = String(text);
@@ -2349,6 +2366,15 @@ export function installGlobals(
         } catch {}
         return option;
       };
+      const HTMLOptionElement = ksGlobal.HTMLOptionElement;
+      if (HTMLOptionElement && HTMLOptionElement.prototype) {
+        Object.defineProperty(Option, "prototype", {
+          value: HTMLOptionElement.prototype,
+          writable: false,
+          enumerable: false,
+          configurable: false,
+        });
+      }
       globalThis.Option = Option;
     }
     if (
