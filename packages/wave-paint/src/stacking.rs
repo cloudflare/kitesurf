@@ -14,7 +14,7 @@ use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree, LineItem};
 use wave_layout::geometry::{snap_to_pixel, PhysicalPoint, PhysicalRect};
 use wave_layout::query::{compute_sticky_offset, ScrollState};
-use wave_layout::FragmentId;
+use wave_layout::{BoxId, FragmentId};
 
 use crate::borders_shadows::CornerRadius;
 use crate::box_styles::BoxStyles;
@@ -130,11 +130,253 @@ pub fn build_stacking_plan_with_elliptical_radii(
     build_stacking_plan_with_context(tree, scroll, viewport_clip, styles, clip_radii, None)
 }
 
-/// Style facts and pseudo origins kept across the page plans of one print layout.
+/// What style facts depend on: the computed style, the fragment flags, and for a pseudo
+/// its box and origin. A reused fragment id with another key recomputes its facts.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct StyleKey {
+    style: usize,
+    box_id: u32,
+    origin: u32,
+    positioned: bool,
+    clips_overflow: bool,
+}
+
+impl StyleKey {
+    fn element(cv: &ComputedValues, positioned: bool, clips_overflow: bool) -> Self {
+        Self {
+            style: cv as *const ComputedValues as usize,
+            box_id: 0,
+            origin: 0,
+            positioned,
+            clips_overflow,
+        }
+    }
+
+    fn pseudo(box_id: BoxId, origin: NodeId, positioned: bool, clips_overflow: bool) -> Self {
+        Self {
+            style: 0,
+            box_id: box_id.index() + 1,
+            origin: origin.raw(),
+            positioned,
+            clips_overflow,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct StyleCacheEntry {
+    key: StyleKey,
+    facts: u16,
+}
+
+/// Style facts kept across the page plans of one print layout, keyed by what they depend on,
+/// and the per-parent child bounds built once for the same layout.
 #[derive(Default)]
 pub struct PlanStyleCache {
-    style_facts: Vec<u16>,
-    pseudo_origins: Vec<u32>,
+    entries: Vec<StyleCacheEntry>,
+    index: Option<ChildIndex>,
+}
+
+const INDEX_CHILD_THRESHOLD: usize = 4;
+
+#[derive(Clone, Copy)]
+struct ChildSpan {
+    id: FragmentId,
+    top: f32,
+    bottom: f32,
+}
+
+/// Children of one parent with prefix max bottom and suffix min top for a band range.
+struct ParentIndex {
+    spans: Vec<ChildSpan>,
+    prefix_max_bottom: Vec<f32>,
+    suffix_min_top: Vec<f32>,
+}
+
+impl ParentIndex {
+    fn range(&self, top: f32, bottom: f32) -> Option<(usize, usize)> {
+        let n = self.spans.len();
+        let lo = self.prefix_max_bottom.partition_point(|&value| value < top);
+        if lo >= n {
+            return None;
+        }
+        let hi = self
+            .suffix_min_top
+            .partition_point(|&value| value <= bottom);
+        (lo < hi).then_some((lo, hi - 1))
+    }
+}
+
+#[derive(Default)]
+struct ChildIndex {
+    parents: FxHashMap<FragmentId, ParentIndex>,
+}
+
+#[derive(Clone, Copy)]
+struct SubtreeBound {
+    top: f32,
+    bottom: f32,
+    unbounded: bool,
+}
+
+impl Default for SubtreeBound {
+    fn default() -> Self {
+        Self {
+            top: f32::INFINITY,
+            bottom: f32::NEG_INFINITY,
+            unbounded: false,
+        }
+    }
+}
+
+fn style_reaches_out(
+    styles: Option<BoxStyles<'_>>,
+    tree: &FragmentTree,
+    fragment: &Fragment,
+) -> bool {
+    let Some(styles) = styles else {
+        return false;
+    };
+    styles
+        .with_style(tree, fragment, |cv| {
+            compute_style_facts(cv, fragment.is_positioned(), fragment.clips_overflow())
+                & FACT_REACHES_OUT
+                != 0
+        })
+        .unwrap_or(false)
+}
+
+fn build_child_index(
+    tree: &FragmentTree,
+    styles: Option<BoxStyles<'_>>,
+    scroll: &ScrollState,
+) -> ChildIndex {
+    let mut index = ChildIndex::default();
+    let Some(root) = tree.root() else {
+        return index;
+    };
+    let mut order = Vec::new();
+    let mut bounds: Vec<SubtreeBound> = Vec::new();
+    let mut abs_y: Vec<f32> = Vec::new();
+    let mut stack = vec![(root, tree.get(root).map_or(0.0, |f| f.border_rect.y), false)];
+    while let Some((id, y, ancestor_transformed)) = stack.pop() {
+        let Some(fragment) = tree.get(id) else {
+            continue;
+        };
+        let transformed = tree.transform(id).is_some();
+        let moving = transformed
+            || fragment.is_fixed_position()
+            || matches!(fragment.payload(), FragmentPayload::Sticky(_));
+        let reach = style_reaches_out(styles, tree, fragment);
+        let ink = fragment.ink_overflow(tree);
+        let (dx, dy, width, height) = if ink.width <= 0.0 || ink.height <= 0.0 {
+            (
+                0.0,
+                0.0,
+                fragment.border_rect.width,
+                fragment.border_rect.height,
+            )
+        } else if ink == fragment.border_rect {
+            (0.0, 0.0, ink.width, ink.height)
+        } else {
+            (ink.x, ink.y, ink.width, ink.height)
+        };
+        let finite = dx.is_finite() && dy.is_finite() && width.is_finite() && height.is_finite();
+        let bound = if ancestor_transformed || moving || reach || !finite {
+            SubtreeBound {
+                top: f32::NEG_INFINITY,
+                bottom: f32::INFINITY,
+                unbounded: true,
+            }
+        } else {
+            SubtreeBound {
+                top: y + dy,
+                bottom: y + dy + height,
+                unbounded: false,
+            }
+        };
+        *dense_slot(&mut bounds, id.index() as usize) = bound;
+        *dense_slot(&mut abs_y, id.index() as usize) = y;
+        order.push(id);
+        let child_transformed = ancestor_transformed || transformed;
+        for child in tree.children(id) {
+            let child_y = y + tree.get(child).map_or(0.0, |f| f.border_rect.y);
+            stack.push((child, child_y, child_transformed));
+        }
+    }
+    for &id in order.iter().rev() {
+        let Some(parent) = tree.get(id).and_then(|f| f.parent) else {
+            continue;
+        };
+        let child = bounds[id.index() as usize];
+        let slot = dense_slot(&mut bounds, parent.index() as usize);
+        if child.unbounded {
+            slot.unbounded = true;
+            slot.top = f32::NEG_INFINITY;
+            slot.bottom = f32::INFINITY;
+        } else if !slot.unbounded {
+            slot.top = slot.top.min(child.top);
+            slot.bottom = slot.bottom.max(child.bottom);
+        }
+    }
+    for &parent in &order {
+        let Some(parent_fragment) = tree.get(parent) else {
+            continue;
+        };
+        if parent_fragment.first_child.is_none() {
+            continue;
+        }
+        let spans: Vec<FragmentId> = tree.children(parent).collect();
+        if spans.len() < INDEX_CHILD_THRESHOLD {
+            continue;
+        }
+        let parent_y = abs_y[parent.index() as usize];
+        let parent_scroll = if parent_fragment.clips_overflow() && Some(parent) != tree.root() {
+            scroll.get(parent).y
+        } else {
+            0.0
+        };
+        let spans: Vec<ChildSpan> = spans
+            .into_iter()
+            .map(|child| {
+                let bound = bounds[child.index() as usize];
+                if bound.unbounded {
+                    ChildSpan {
+                        id: child,
+                        top: f32::NEG_INFINITY,
+                        bottom: f32::INFINITY,
+                    }
+                } else {
+                    ChildSpan {
+                        id: child,
+                        top: bound.top - parent_y - parent_scroll,
+                        bottom: bound.bottom - parent_y - parent_scroll,
+                    }
+                }
+            })
+            .collect();
+        let mut prefix_max_bottom = Vec::with_capacity(spans.len());
+        let mut max_bottom = f32::NEG_INFINITY;
+        for span in &spans {
+            max_bottom = max_bottom.max(span.bottom);
+            prefix_max_bottom.push(max_bottom);
+        }
+        let mut suffix_min_top = vec![f32::INFINITY; spans.len()];
+        let mut min_top = f32::INFINITY;
+        for (slot, span) in spans.iter().enumerate().rev() {
+            min_top = min_top.min(span.top);
+            suffix_min_top[slot] = min_top;
+        }
+        index.parents.insert(
+            parent,
+            ParentIndex {
+                spans,
+                prefix_max_bottom,
+                suffix_min_top,
+            },
+        );
+    }
+    index
 }
 
 /// Build a stacking plan while reusing style facts from earlier pages of the same layout.
@@ -170,6 +412,12 @@ fn build_stacking_plan_with_context(
         x: root_fragment.border_rect.x - root_scroll.x + sticky.x,
         y: root_fragment.border_rect.y - root_scroll.y + sticky.y,
     };
+    let mut cache = cache;
+    if let Some(cache) = &mut cache {
+        if cache.index.is_none() {
+            cache.index = Some(build_child_index(tree, styles, scroll));
+        }
+    }
     let mut builder = PlanBuilder::new(
         tree,
         scroll,
@@ -179,16 +427,12 @@ fn build_stacking_plan_with_context(
         root,
         root_origin,
         root_scroll,
+        cache,
     );
     let mut plan = StackingPlan::default();
     let mut scratch = PlanScratch::default();
     scratch.state.clear();
     scratch.state.reserve(tree.len());
-    let mut cache = cache;
-    if let Some(cache) = &mut cache {
-        std::mem::swap(&mut scratch.state.style_facts, &mut cache.style_facts);
-        std::mem::swap(&mut scratch.state.pseudo_origins, &mut cache.pseudo_origins);
-    }
     builder.prepare_root(root, &root_fragment, &mut scratch);
     builder.emit_context(
         root,
@@ -199,10 +443,6 @@ fn build_stacking_plan_with_context(
         &mut scratch,
     );
     builder.finish_scopes(&mut plan);
-    if let Some(cache) = &mut cache {
-        std::mem::swap(&mut scratch.state.style_facts, &mut cache.style_facts);
-        std::mem::swap(&mut scratch.state.pseudo_origins, &mut cache.pseudo_origins);
-    }
     plan
 }
 
@@ -356,6 +596,7 @@ struct PendingFragment {
     ancestor_in_fixed: bool,
     ancestor_transformed: bool,
     group: Option<usize>,
+    siblings_pushed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -725,6 +966,7 @@ struct PlanBuilder<'a> {
     dom_chain_scratch: Vec<DomScope>,
     active_frames: Vec<FrameSpec>,
     head_path_scratch: Vec<FragmentId>,
+    cache: Option<&'a mut PlanStyleCache>,
 }
 
 impl<'a> PlanBuilder<'a> {
@@ -738,6 +980,7 @@ impl<'a> PlanBuilder<'a> {
         root: FragmentId,
         root_origin: PhysicalPoint,
         root_scroll: PhysicalPoint,
+        cache: Option<&'a mut PlanStyleCache>,
     ) -> Self {
         Self {
             tree,
@@ -754,6 +997,7 @@ impl<'a> PlanBuilder<'a> {
             dom_chain_scratch: Vec::new(),
             active_frames: Vec::new(),
             head_path_scratch: Vec::new(),
+            cache,
         }
     }
 
@@ -1030,7 +1274,35 @@ impl<'a> PlanBuilder<'a> {
         }
     }
 
-    fn style_facts(&self, id: FragmentId, fragment: &Fragment, state: &mut FragmentState) -> u16 {
+    fn cached_facts(
+        &mut self,
+        id: FragmentId,
+        key: StyleKey,
+        state: &mut FragmentState,
+        compute: impl FnOnce() -> u16,
+    ) -> u16 {
+        if let Some(cache) = self.cache.as_deref_mut() {
+            let slot = dense_slot(&mut cache.entries, id.index() as usize);
+            if slot.key == key && key != StyleKey::default() {
+                state.set_style_facts(id, slot.facts);
+                return slot.facts;
+            }
+            let facts = compute();
+            *slot = StyleCacheEntry { key, facts };
+            state.set_style_facts(id, facts);
+            return facts;
+        }
+        let facts = compute();
+        state.set_style_facts(id, facts);
+        facts
+    }
+
+    fn style_facts(
+        &mut self,
+        id: FragmentId,
+        fragment: &Fragment,
+        state: &mut FragmentState,
+    ) -> u16 {
         if let Some(facts) = state.style_facts(id) {
             return facts;
         }
@@ -1038,16 +1310,23 @@ impl<'a> PlanBuilder<'a> {
         let clips_overflow = fragment.clips_overflow();
         let facts = match (fragment.node_id, self.styles) {
             (Some(node), Some(styles)) => styles.doc.with_computed_style(node, |cv| {
-                compute_style_facts(cv, positioned, clips_overflow)
+                let key = StyleKey::element(cv, positioned, clips_overflow);
+                self.cached_facts(id, key, state, || {
+                    compute_style_facts(cv, positioned, clips_overflow)
+                })
             }),
             (None, Some(styles)) => match styles.pseudo(self.tree, fragment) {
                 Some(pseudo) => {
                     state.set_pseudo_origin(id, Some(pseudo.origin));
-                    Some(compute_style_facts(
-                        &pseudo.style,
+                    let key = StyleKey::pseudo(
+                        fragment.box_id,
+                        pseudo.origin,
                         positioned,
                         clips_overflow,
-                    ))
+                    );
+                    Some(self.cached_facts(id, key, state, || {
+                        compute_style_facts(&pseudo.style, positioned, clips_overflow)
+                    }))
                 }
                 None => {
                     state.set_pseudo_origin(id, None);
@@ -1066,7 +1345,7 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn pseudo_origin_for(
-        &self,
+        &mut self,
         id: FragmentId,
         fragment: &Fragment,
         state: &mut FragmentState,
@@ -1079,7 +1358,7 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn resolve_legacy_clip(
-        &self,
+        &mut self,
         id: FragmentId,
         fragment: &Fragment,
         origin: PhysicalPoint,
@@ -1113,7 +1392,7 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn legacy_clip_for(
-        &self,
+        &mut self,
         id: FragmentId,
         fragment: &Fragment,
         origin: PhysicalPoint,
@@ -1133,7 +1412,7 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn overflow_clip_axes(
-        &self,
+        &mut self,
         id: FragmentId,
         fragment: &Fragment,
         state: &mut FragmentState,
@@ -1155,7 +1434,7 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn clips_both_axes(
-        &self,
+        &mut self,
         id: FragmentId,
         fragment: &Fragment,
         state: &mut FragmentState,
@@ -1304,8 +1583,7 @@ impl<'a> PlanBuilder<'a> {
             let parent_clip = self.children_clip(id, &fragment, origin, clip, legacy_clip, scratch);
             let parent_scroll = self.child_scroll_offset(id, fragment.clips_overflow());
             let parent_is_flex_or_grid = self.is_flex_or_grid(id, &fragment, &mut scratch.state);
-            scratch.pending.clear();
-            scratch.pending.push(PendingFragment {
+            let template = PendingFragment {
                 id: first,
                 parent_id: id,
                 parent_is_flex_or_grid,
@@ -1316,11 +1594,52 @@ impl<'a> PlanBuilder<'a> {
                 ancestor_in_fixed: in_fixed,
                 ancestor_transformed: transformed,
                 group: None,
-            });
+                siblings_pushed: false,
+            };
+            scratch.pending.clear();
+            self.push_children(&mut scratch.pending, id, origin, template);
             self.collect_scope(&mut buckets, plan, scratch);
         }
         self.emit_buckets(buckets, plan, scratch, outline_base);
         self.flush_outlines(plan, scratch, outline_base);
+    }
+
+    fn push_children(
+        &self,
+        pending: &mut Vec<PendingFragment>,
+        parent_id: FragmentId,
+        parent_origin: PhysicalPoint,
+        template: PendingFragment,
+    ) {
+        let Some(first) = self
+            .tree
+            .get(parent_id)
+            .and_then(|fragment| fragment.first_child)
+        else {
+            return;
+        };
+        let index = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.index.as_ref())
+            .and_then(|index| index.parents.get(&parent_id));
+        if let Some(index) = index {
+            let top = self.viewport_clip.y - parent_origin.y;
+            let bottom = top + self.viewport_clip.height;
+            if let Some((lo, hi)) = index.range(top, bottom) {
+                for slot in (lo..=hi).rev() {
+                    let mut item = template;
+                    item.id = index.spans[slot].id;
+                    item.siblings_pushed = true;
+                    pending.push(item);
+                }
+            }
+            return;
+        }
+        let mut item = template;
+        item.id = first;
+        item.siblings_pushed = false;
+        pending.push(item);
     }
 
     fn collect_scope(
@@ -1333,19 +1652,22 @@ impl<'a> PlanBuilder<'a> {
             let Some(child) = self.tree.get(pending.id).copied() else {
                 continue;
             };
-            if let Some(sibling) = child.next_sibling {
-                scratch.pending.push(PendingFragment {
-                    id: sibling,
-                    parent_id: pending.parent_id,
-                    parent_is_flex_or_grid: pending.parent_is_flex_or_grid,
-                    parent_origin: pending.parent_origin,
-                    parent_scroll: pending.parent_scroll,
-                    parent_clip: pending.parent_clip,
-                    clip_ancestor: pending.clip_ancestor,
-                    ancestor_in_fixed: pending.ancestor_in_fixed,
-                    ancestor_transformed: pending.ancestor_transformed,
-                    group: pending.group,
-                });
+            if !pending.siblings_pushed {
+                if let Some(sibling) = child.next_sibling {
+                    scratch.pending.push(PendingFragment {
+                        id: sibling,
+                        parent_id: pending.parent_id,
+                        parent_is_flex_or_grid: pending.parent_is_flex_or_grid,
+                        parent_origin: pending.parent_origin,
+                        parent_scroll: pending.parent_scroll,
+                        parent_clip: pending.parent_clip,
+                        clip_ancestor: pending.clip_ancestor,
+                        ancestor_in_fixed: pending.ancestor_in_fixed,
+                        ancestor_transformed: pending.ancestor_transformed,
+                        group: pending.group,
+                        siblings_pushed: false,
+                    });
+                }
             }
             let (origin, clip, own_transformed) = self.child_state(&pending, &child);
             let transformed = pending.ancestor_transformed || own_transformed;
@@ -1505,7 +1827,7 @@ impl<'a> PlanBuilder<'a> {
                 let child_scroll = self.child_scroll_offset(pending.id, child.clips_overflow());
                 let child_is_flex_or_grid =
                     self.is_flex_or_grid(pending.id, &child, &mut scratch.state);
-                scratch.pending.push(PendingFragment {
+                let template = PendingFragment {
                     id: first_child,
                     parent_id: pending.id,
                     parent_is_flex_or_grid: child_is_flex_or_grid,
@@ -1516,7 +1838,9 @@ impl<'a> PlanBuilder<'a> {
                     ancestor_in_fixed: in_fixed,
                     ancestor_transformed: transformed,
                     group: child_group,
-                });
+                    siblings_pushed: false,
+                };
+                self.push_children(&mut scratch.pending, pending.id, origin, template);
             }
         }
     }
@@ -1591,7 +1915,7 @@ impl<'a> PlanBuilder<'a> {
             let child_clip = self.children_clip(id, child, origin, clip, legacy_clip, scratch);
             let child_scroll = self.child_scroll_offset(id, child.clips_overflow());
             let child_is_flex_or_grid = self.is_flex_or_grid(id, child, &mut scratch.state);
-            scratch.pending.push(PendingFragment {
+            let template = PendingFragment {
                 id: first_child,
                 parent_id: id,
                 parent_is_flex_or_grid: child_is_flex_or_grid,
@@ -1602,7 +1926,9 @@ impl<'a> PlanBuilder<'a> {
                 ancestor_in_fixed: in_fixed,
                 ancestor_transformed: transformed,
                 group: Some(group_index),
-            });
+                siblings_pushed: false,
+            };
+            self.push_children(&mut scratch.pending, id, origin, template);
         }
     }
 
@@ -1760,7 +2086,7 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn is_flex_or_grid(
-        &self,
+        &mut self,
         id: FragmentId,
         fragment: &Fragment,
         state: &mut FragmentState,
@@ -1769,7 +2095,7 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn is_visible(
-        &self,
+        &mut self,
         id: FragmentId,
         fragment: &Fragment,
         origin: PhysicalPoint,
@@ -1780,7 +2106,12 @@ impl<'a> PlanBuilder<'a> {
             || self.style_facts(id, fragment, state) & FACT_REACHES_OUT != 0
     }
 
-    fn has_outline(&self, id: FragmentId, fragment: &Fragment, state: &mut FragmentState) -> bool {
+    fn has_outline(
+        &mut self,
+        id: FragmentId,
+        fragment: &Fragment,
+        state: &mut FragmentState,
+    ) -> bool {
         self.style_facts(id, fragment, state) & FACT_HAS_OUTLINE != 0
     }
 
