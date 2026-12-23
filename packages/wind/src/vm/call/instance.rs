@@ -93,18 +93,20 @@ fn sample(vm: &mut Vm, proto: ObjectId, mut header: ObjHeader, instance: Value) 
     keep_need(vm, proto, header, count);
 }
 
-/// Called when an object needs a second allocation for its properties. Properties added after
-/// the constructor returned only show up here. Returns how many properties to make room for.
-pub(crate) fn outgrown(vm: &mut Vm, id: ObjectId, count: u16) -> u16 {
+/// Called when an object needs more room outside its cell. Records post-constructor growth on
+/// the prototype and reports `(expected, exact)` so warmed prototypes get an exact buffer size.
+pub(crate) fn outgrown(vm: &mut Vm, id: ObjectId, count: u16) -> (u16, bool) {
     let instance = vm.heap.header(id);
     if instance.kind == ObjectKind::Ordinary
         && let Some(proto) = instance.proto
         && let Some((header, word)) = record(vm, proto)
     {
+        let seen = ((word >> NEED_SHIFT) & 0xFF) as u16;
         keep_need(vm, proto, header, u32::from(count));
-        return count.max(((word >> NEED_SHIFT) & 0xFF) as u16);
+        let exact = samples(word) >= SAMPLES && count <= seen;
+        return (count.max(seen), exact);
     }
-    count
+    (count, false)
 }
 
 #[cfg(test)]
@@ -184,6 +186,55 @@ mod tests {
         let object = vm.global_binding(atom).expect("probe").value;
         let object = object.as_object().expect("object");
         assert_eq!(vm.heap.outside_room(object), 16);
+    }
+
+    fn probe_outside_room(engine: &mut Engine) -> usize {
+        let vm = &mut engine.realm_mut().vm;
+        let atom = vm.atoms.intern("probe");
+        let object = vm.global_binding(atom).expect("probe").value;
+        vm.heap.outside_room(object.as_object().expect("object"))
+    }
+
+    #[test]
+    fn warmed_instances_get_exact_outside_room_and_learn_post_ctor_growth() {
+        let mut grid = Engine::new().expect("engine");
+        grid.eval_script(
+            "function GridNode(x, y, w) { this.x = x; this.y = y; this.w = w; }
+             function init(n) { n.f = 0; n.g = 0; n.h = 0; n.v = false; n.c = false; n.p = null; }
+             var nodes = [];
+             for (var i = 0; i < 12; i++) nodes.push(new GridNode(i, i, 1));
+             for (var i = 0; i < 12; i++) init(nodes[i]);
+             globalThis.probe = nodes[11];
+             nodes[11].x === 11 && nodes[11].p === null",
+        )
+        .expect("grid");
+        assert_eq!(room(&mut grid, "nodes[11]"), 4);
+        assert_eq!(probe_outside_room(&mut grid), 6);
+
+        let mut big = Engine::new().expect("engine");
+        let writes: String = (0..20).map(|i| format!("this.p{i} = {i};")).collect();
+        let setup = format!(
+            "var Big = function () {{ {writes} }};
+             for (var i = 0; i < 10; i++) new Big; 0"
+        );
+        big.eval_script(&setup).expect("big setup");
+        let before = total(Event::Buffer);
+        assert_eq!(room(&mut big, "new Big"), 8);
+        assert_eq!(total(Event::Buffer) - before, 1);
+        assert_eq!(probe_outside_room(&mut big), 12);
+
+        let mut wide = Engine::new().expect("engine");
+        let ctor_writes: String = (0..17).map(|i| format!("this.p{i} = {i};")).collect();
+        let setup = format!(
+            "var Wide = function () {{ {ctor_writes} }};
+             var make = () => {{ var o = new Wide; o.p17 = 17; o.p18 = 18; return o; }};
+             for (var i = 0; i < 12; i++) make(); 0"
+        );
+        wide.eval_script(&setup).expect("wide setup");
+        let before = total(Event::Buffer);
+        assert_eq!(room(&mut wide, "make()"), 8);
+        assert_eq!(total(Event::Buffer) - before, 1);
+        assert_eq!(probe_outside_room(&mut wide), 12);
     }
 
     #[test]

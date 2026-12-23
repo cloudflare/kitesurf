@@ -14,30 +14,49 @@ use crate::value::{DEAD_POISON_BITS, ObjectId, OverflowId, ShapeId, Value};
 /// Stands in `page_class` for a page of buffers. No size of object has this number, so a sweep
 /// passes over the page, and each buffer is freed together with the object that owns it.
 const PAGE_OF_BUFFERS: u8 = 0xFE;
-/// A buffer has room for 4, 8, 16 or up to 512 values. With so few sizes most buffers of dead
-/// objects fit the next ones, and the size fits in the header next to the position.
-const SIZES: usize = 8;
-const SMALLEST: usize = 4;
+/// Sixteen granule-aligned slot counts fit in the low four bits of `OverflowId`.
+/// All nine powers of two from 2 to 512 are included so binary halving never leaves slivers.
+const SIZES: usize = 16;
 const LARGEST: usize = SIZES - 1;
-/// An `OverflowId` keeps the size in its low bits, which leaves this many for the granule. All
-/// granules of a 32-bit address space have a number below it.
+const ROOMS: [u16; SIZES] = [
+    2, 4, 6, 8, 10, 12, 16, 24, 28, 32, 40, 50, 64, 128, 256, 512,
+];
+/// Maps `granules.trailing_zeros()` for power-of-two granule counts `1..=256` into `ROOMS`.
+/// Keeps binary halving in `take_buffer` O(1) without scanning the size table.
+const POW2_SIZES: [u8; 9] = [0, 1, 3, 6, 9, 12, 13, 14, 15];
 const MAX_GRANULES: usize = 1 << 28;
 
-const _: () = assert!(SMALLEST << LARGEST >= MAX_NAMED_SHAPE_PROPS as usize);
+const _: () = assert!(ROOMS[LARGEST] >= MAX_NAMED_SHAPE_PROPS);
 const _: () = assert!(granules_of(LARGEST) * 4 == PAGE_GRANULES as usize);
+const _: () = {
+    let mut i = 0;
+    while i < POW2_SIZES.len() {
+        assert!(granules_of(POW2_SIZES[i] as usize) == 1 << i);
+        i += 1;
+    }
+};
 
+#[inline(always)]
 const fn granules_of(size: usize) -> usize {
-    (SMALLEST << size) / 2
+    (ROOMS[size] as usize) / 2
 }
 
-/// Rounding up wastes room, but an object that still grows would only move to the next size
-/// right away. No shape has as many properties as would get `None` here.
-fn size_for(count: usize) -> Option<usize> {
-    let size = count
-        .div_ceil(SMALLEST)
-        .next_power_of_two()
-        .trailing_zeros() as usize;
-    (size < SIZES).then_some(size)
+#[inline(always)]
+const fn pow2_size(granules: usize) -> usize {
+    POW2_SIZES[granules.trailing_zeros() as usize] as usize
+}
+
+/// Power-of-two sizes starting at 4 slots for objects whose final property count is unknown.
+/// Keeps the copy count of property-by-property growth identical to doubling.
+fn size_doubling(count: usize) -> Option<usize> {
+    let shift = count.div_ceil(4).next_power_of_two().trailing_zeros() as usize;
+    (shift < 8).then(|| POW2_SIZES[shift + 1] as usize)
+}
+
+/// Smallest class in `ROOMS` holding `count` values, for sites that know the final count.
+/// Avoids wasting power-of-two slack on warmed constructors, JSON objects, and copies.
+fn size_exact(count: usize) -> Option<usize> {
+    ROOMS.iter().position(|&room| usize::from(room) >= count)
 }
 
 impl OverflowId {
@@ -49,21 +68,21 @@ impl OverflowId {
         (self.raw() >> 4) as usize
     }
 
-    /// The word of the first value. Every granule has two, and the bit between granule and size
-    /// is always zero, so that one shift does for both.
+    /// The word index of the first value (`granule * 2`). Because all four low bits now carry
+    /// the size class, bit three can be set and must be cleared before scaling.
     #[inline(always)]
     fn first(self) -> usize {
-        (self.raw() >> 3) as usize
+        ((self.raw() >> 4) as usize) << 1
     }
 
     #[inline(always)]
     fn size(self) -> usize {
-        (self.raw() & 7) as usize
+        (self.raw() & 15) as usize
     }
 
     #[inline(always)]
     pub(crate) fn room(self) -> usize {
-        SMALLEST << self.size()
+        usize::from(ROOMS[self.size()])
     }
 }
 
@@ -123,17 +142,37 @@ impl Heap {
         self.buffer_of(id).map_or(0, OverflowId::room)
     }
 
-    /// Makes room for `count` values outside the cell of `id` and keeps those it has, which is
-    /// nothing new to the collector. The cells can move, like they do for a new object.
+    /// Makes room for `count` values using power-of-two doubling (`4..=512`), keeping existing
+    /// values. Used when an object is still growing and its final property count is unknown.
     #[inline(never)]
     pub(crate) fn reserve_outside(&mut self, id: ObjectId, count: usize) -> Option<OverflowId> {
+        self.reserve_outside_with(id, count, size_doubling)
+    }
+
+    /// Makes room for `count` values using the finest class in `ROOMS` (`2..=512`), keeping
+    /// existing values. Used when the final property count is known from a prototype or copy.
+    #[inline(never)]
+    pub(crate) fn reserve_outside_exact(
+        &mut self,
+        id: ObjectId,
+        count: usize,
+    ) -> Option<OverflowId> {
+        self.reserve_outside_with(id, count, size_exact)
+    }
+
+    fn reserve_outside_with(
+        &mut self,
+        id: ObjectId,
+        count: usize,
+        size_of: fn(usize) -> Option<usize>,
+    ) -> Option<OverflowId> {
         let old = self.buffer_of(id);
         if let Some(old) = old
             && old.room() >= count
         {
             return Some(old);
         }
-        let size = size_for(count)?;
+        let size = size_of(count)?;
         let buffer = self.take_buffer(size);
         let start = buffer.granule();
         let mut kept = 0;
@@ -153,7 +192,7 @@ impl Heap {
     /// Allocates a buffer with `values` for an object whose header is about to be written. The
     /// caller knows that some shape has that many properties.
     pub fn alloc_overflow(&mut self, values: &[Value]) -> OverflowId {
-        let size = size_for(values.len()).expect("no shape has more properties");
+        let size = size_doubling(values.len()).expect("no shape has more properties");
         let buffer = self.take_buffer(size);
         let first = buffer.first();
         let words = &mut self.cells.as_flattened_mut()[first..first + buffer.room()];
@@ -181,21 +220,43 @@ impl Heap {
         self.buffers.free[size] = granule as u32;
     }
 
-    /// Prefers a larger free buffer to a new page, and keeps the rest of it as smaller ones. The
-    /// contents are whatever the last owner left there.
+    /// Prefers a larger free buffer to a new page. Power-of-two requests halve cleanly, while
+    /// non-power-of-two sizes carve a full run of matching blocks so tiny slivers do not pile up.
     fn take_buffer(&mut self, size: usize) -> OverflowId {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::Buffer);
-        let found = (size..SIZES).find(|&size| self.buffers.free[size] != 0);
-        let mut found = found.unwrap_or_else(|| self.open_buffer_page());
+        let need = granules_of(size);
+        let found = (size..SIZES).find(|&s| self.buffers.free[s] != 0);
+        let found = found.unwrap_or_else(|| self.open_buffer_page());
         let granule = self.buffers.free[found];
         self.buffers.free[found] = self.cells[granule as usize][0] as u32;
-        while found > size {
-            found -= 1;
-            self.keep_buffer(granule as usize + granules_of(found), found);
+        let mut avail = granules_of(found);
+        if need.is_power_of_two() {
+            while avail.is_power_of_two() && avail > need {
+                avail /= 2;
+                self.keep_buffer(granule as usize + avail, pow2_size(avail));
+            }
+            self.keep_remainder(granule as usize + need, avail - need, found);
+        } else {
+            let count = avail / need;
+            for k in (1..count).rev() {
+                self.keep_buffer(granule as usize + k * need, size);
+            }
+            self.keep_remainder(granule as usize + count * need, avail - count * need, found);
         }
-        self.buffers.bytes += granules_of(size) * GRANULE_BYTES;
+        self.buffers.bytes += need * GRANULE_BYTES;
         OverflowId::at(granule, size).expect("page zero has no buffers")
+    }
+
+    fn keep_remainder(&mut self, mut tail: usize, mut rem: usize, mut part: usize) {
+        while rem > 0 {
+            while granules_of(part) > rem {
+                part -= 1;
+            }
+            self.keep_buffer(tail, part);
+            tail += granules_of(part);
+            rem -= granules_of(part);
+        }
     }
 
     #[cold]
@@ -348,10 +409,11 @@ mod tests {
 
     #[test]
     fn a_buffer_has_the_smallest_size_that_is_large_enough() {
-        for (count, size) in [(0, 0), (1, 0), (4, 0), (5, 1), (8, 1), (9, 2), (512, 7)] {
-            assert_eq!(size_for(count), Some(size), "{count}");
+        for (count, room) in [(0, 4), (1, 4), (4, 4), (5, 8), (8, 8), (9, 16), (512, 512)] {
+            let size = size_doubling(count).expect("size");
+            assert_eq!(usize::from(ROOMS[size]), room, "{count}");
         }
-        assert_eq!(size_for(513), None);
+        assert_eq!(size_doubling(513), None);
         let mut heap = Heap::new();
         let id = object(&mut heap);
         assert_eq!(heap.outside_room(id), 0);
@@ -527,6 +589,89 @@ mod tests {
             heap.reserve_outside(id, 1 << (round % 10)).expect("buffer");
         }
         assert_eq!(heap.page_class.len(), pages);
+        assert_eq!(heap.miscounted(), []);
+    }
+
+    /// Exact sizes carve non-power-of-two runs and return small remainders without losing or
+    /// overlapping granules, including when a power-of-two request later pops a carved block.
+    #[test]
+    fn exact_sizes_carve_without_miscounting_or_overlap() {
+        for (count, room) in [
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (3, 4),
+            (5, 6),
+            (6, 6),
+            (7, 8),
+            (9, 10),
+            (11, 12),
+            (13, 16),
+            (17, 24),
+            (25, 28),
+            (29, 32),
+            (33, 40),
+            (41, 50),
+            (51, 64),
+            (65, 128),
+            (129, 256),
+            (257, 512),
+        ] {
+            let size = size_exact(count).expect("size");
+            assert_eq!(usize::from(ROOMS[size]), room, "{count}");
+        }
+        assert_eq!(size_exact(513), None);
+
+        let mut heap = Heap::new();
+        let ids: Vec<ObjectId> = (0..120).map(|_| object(&mut heap)).collect();
+        for (i, &id) in ids.iter().enumerate() {
+            let buf = heap.reserve_outside_exact(id, 5).expect("exact 6-slot");
+            assert_eq!((buf.room(), heap.outside_room(id)), (6, 6));
+            for slot in 0..5u32 {
+                let v = Value::from_i32((i as i32) * 10 + slot as i32);
+                assert!(heap.set_outside_value(id, slot, v));
+            }
+        }
+        let buf_pages = heap
+            .page_class
+            .iter()
+            .filter(|&&c| c == PAGE_OF_BUFFERS)
+            .count();
+        assert_eq!(buf_pages, 1);
+        heap.check_buffer_owners();
+        assert_eq!(heap.miscounted(), []);
+
+        for &id in ids.iter().step_by(2) {
+            let mut header = heap.header(id);
+            let buf = heap.overflow_of(&header).expect("buffer");
+            heap.free_overflow(buf);
+            header.aux = 0;
+            heap.set_header(id, &header);
+        }
+        for _ in 0..30 {
+            let id = object(&mut heap);
+            assert_eq!(heap.reserve_outside(id, 4).expect("4-slot").room(), 4);
+            assert!(heap.set_outside_value(id, 3, Value::TRUE));
+        }
+        for _ in 0..30 {
+            let id = object(&mut heap);
+            assert_eq!(
+                heap.reserve_outside_exact(id, 9).expect("10-slot").room(),
+                10
+            );
+            assert!(heap.set_outside_value(id, 8, Value::FALSE));
+        }
+        for (i, &id) in ids.iter().enumerate().skip(1).step_by(2) {
+            for slot in 0..5u32 {
+                let expected = Value::from_i32((i as i32) * 10 + slot as i32);
+                assert_eq!(heap.outside_value(id, slot), Some(expected));
+            }
+        }
+        heap.check_buffer_owners();
+        assert_eq!(heap.miscounted(), []);
+        heap.roots.truncate(0);
+        crate::gc::collect(&mut heap, &[], &mut NoopHostHooks);
+        assert_eq!((heap.buffers.bytes, heap.live_bytes()), (0, 0));
         assert_eq!(heap.miscounted(), []);
     }
 }
