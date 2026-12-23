@@ -43,6 +43,7 @@ mod replaced;
 mod replaced_probe;
 pub mod reuse_probe;
 mod shift;
+mod splice;
 pub use walk::nested::skip::Since;
 mod styles;
 mod table;

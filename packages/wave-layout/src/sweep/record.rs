@@ -261,6 +261,49 @@ impl<T> Chunks<T> {
         self.chunks.len() * Self::PER_CHUNK * size_of::<T>()
             + self.chunks.capacity() * size_of::<Vec<T>>()
     }
+
+    pub(super) fn dense(&self) -> bool {
+        let mut count = 0usize;
+        for (at, chunk) in self.chunks.iter().enumerate() {
+            let want = Self::PER_CHUNK.min(self.len.saturating_sub(at * Self::PER_CHUNK));
+            if chunk.len() != want {
+                return false;
+            }
+            count += chunk.len();
+        }
+        count == self.len
+    }
+
+    /// Replace a block range by another chunk list. The tail is re-chunked because
+    /// the fixed chunk size is what every reader's index arithmetic depends on.
+    pub(super) fn replace_range(
+        &mut self,
+        start: u32,
+        end: u32,
+        new: &Self,
+    ) -> Result<(), &'static str>
+    where
+        T: Copy,
+    {
+        if !self.dense() || !new.dense() {
+            return Err("chunk hole");
+        }
+        if start > end || end as usize > self.len {
+            return Err("range");
+        }
+        let mut tail = Vec::with_capacity(self.len - end as usize);
+        for index in end..self.len() as u32 {
+            tail.push(*self.get(index).ok_or("chunk hole")?);
+        }
+        self.truncate(start);
+        for index in 0..new.len() {
+            self.push(*new.get(index).ok_or("chunk hole")?);
+        }
+        for value in tail {
+            self.push(value);
+        }
+        Ok(())
+    }
 }
 
 impl Chunks<BlockRecord> {
@@ -341,6 +384,14 @@ impl<T> RecordList<T> {
 
     pub(super) fn append(&mut self, other: &mut Self) {
         self.entries.append(&mut other.entries);
+    }
+
+    pub(super) fn entries(&self) -> &[(u32, T)] {
+        &self.entries
+    }
+
+    pub(super) fn entries_mut(&mut self) -> &mut Vec<(u32, T)> {
+        &mut self.entries
     }
 }
 

@@ -55,14 +55,14 @@ struct Replaced {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::sweep) struct Mark {
-    block: u32,
-    paragraph: u32,
-    paragraph_overflows: usize,
-    atomics: usize,
-    atomic_ranges: usize,
-    exclusions: usize,
-    exclusion_ranges: usize,
-    positioned: usize,
+    pub(in crate::sweep) block: u32,
+    pub(in crate::sweep) paragraph: u32,
+    pub(in crate::sweep) paragraph_overflows: usize,
+    pub(in crate::sweep) atomics: usize,
+    pub(in crate::sweep) atomic_ranges: usize,
+    pub(in crate::sweep) exclusions: usize,
+    pub(in crate::sweep) exclusion_ranges: usize,
+    pub(in crate::sweep) positioned: usize,
 }
 
 impl Records {
