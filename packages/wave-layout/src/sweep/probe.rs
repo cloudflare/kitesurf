@@ -20,7 +20,7 @@ use super::record::{
 use super::styles::Styles;
 use super::walk::{Records, State, Sweep};
 use crate::box_tree::BoxKind;
-use crate::fc::inline::LineFinder;
+use crate::fc::inline::{LineFinder, WordWidths};
 use crate::geometry::PhysicalRect;
 use crate::{BoxId, FragmentId, LayoutEngine};
 
@@ -31,6 +31,7 @@ const MAX_LISTED: usize = 12;
 pub struct SweepProbe {
     islands: Vec<Island>,
     records: Records,
+    widths: WordWidths,
     report: String,
     stops: u32,
     state_bytes: usize,
@@ -74,6 +75,7 @@ impl SweepProbe {
         Self {
             islands: islands.into_list(),
             records,
+            widths: finder.into_widths(),
             report,
             ..Self::default()
         }
@@ -112,7 +114,7 @@ impl SweepProbe {
         };
         let mut islands = Islands::replay(old, std::mem::take(&mut self.islands), 0);
         let (mut styles, mut state) = (Styles::new(doc), State::default());
-        let mut finder = LineFinder::new(text);
+        let mut finder = LineFinder::with_widths(text, std::mem::take(&mut self.widths));
         let mut bottom = step;
         while self.stops < stops {
             let mut sweep = Sweep::new(
@@ -131,6 +133,7 @@ impl SweepProbe {
             bottom += step;
         }
         self.islands = islands.into_list();
+        self.widths = finder.into_widths();
     }
 
     /// Counts and sizes of the last run as JSON, with a hash of all bits that it found.

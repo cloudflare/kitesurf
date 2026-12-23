@@ -71,7 +71,7 @@ pub(super) const SPAN_CAUSES: usize = 4;
 pub(super) const SPAN_CAUSE_NAMES: [&str; SPAN_CAUSES] =
     ["adjacent", "zeroEdge", "otherEdge", "nonAscii"];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Slot {
     /// Zero marks an empty slot, so a stored key is never zero.
     key: u64,
@@ -87,22 +87,17 @@ const EMPTY_SLOT: Slot = Slot {
 
 const _: () = assert!(std::mem::size_of::<Slot>() <= SLOT_BYTES);
 
-/// Open-addressed table of segment widths. It starts at 4,096 slots and doubles up to 1 MB.
+/// Open-addressed table of segment widths. The first word takes 4,096 slots, and it doubles up to
+/// 1 MB. A key holds the font generation, so the table stays valid from one layout to the next.
 /// When it is at its largest and three quarters full it keeps what it holds and new words
 /// are shaped without being stored, so a page with many distinct words stays correct.
-struct Table {
+#[derive(Debug, Default)]
+pub(crate) struct WordWidths {
     slots: Vec<Slot>,
     len: usize,
 }
 
-impl Table {
-    fn new() -> Self {
-        Self {
-            slots: vec![EMPTY_SLOT; INITIAL_SLOTS],
-            len: 0,
-        }
-    }
-
+impl WordWidths {
     #[inline]
     fn home(key: u64, mask: usize) -> usize {
         ((key ^ (key >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & mask
@@ -110,7 +105,7 @@ impl Table {
 
     #[inline]
     fn lookup(&self, key: u64) -> Option<(f32, f32)> {
-        let mask = self.slots.len() / 2 - 1;
+        let mask = (self.slots.len() / 2).checked_sub(1)?;
         let mut bucket = Self::home(key, mask);
         loop {
             let low = self.slots[bucket * 2];
@@ -178,7 +173,7 @@ impl Table {
     }
 
     fn grow(&mut self) {
-        let next = (self.slots.len() * 2).min(MAX_SLOTS);
+        let next = (self.slots.len() * 2).clamp(INITIAL_SLOTS, MAX_SLOTS);
         let old = std::mem::replace(&mut self.slots, vec![EMPTY_SLOT; next]);
         self.len = 0;
         let mask = self.slots.len() / 2 - 1;
@@ -301,7 +296,7 @@ pub(super) enum Event {
 
 /// State that the quick path keeps across paragraphs of one sweep.
 pub(super) struct Quick {
-    table: Table,
+    pub(super) table: WordWidths,
     /// Computed style address to index in `style_list`.
     styles: FxHashMap<usize, u32>,
     style_list: Vec<QuickStyle>,
@@ -326,9 +321,9 @@ pub(super) struct Quick {
 }
 
 impl Quick {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(table: WordWidths) -> Self {
         Self {
-            table: Table::new(),
+            table,
             styles: FxHashMap::default(),
             style_list: Vec::new(),
             flow: String::new(),

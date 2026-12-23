@@ -22,7 +22,7 @@ pub(super) mod widths;
 mod wrap_style;
 use ellipsis::{Cut, Room, Shown, ShownGlyphs};
 pub(crate) use atomic::{live_atomic, AtomicLayout};
-pub(crate) use plain::{AtomicPos, AtomicSpec, LineFinder, LineOof, Piece, Pieces};
+pub(crate) use plain::{AtomicPos, AtomicSpec, LineFinder, LineOof, Piece, Pieces, WordWidths};
 pub(crate) use prepared::PreparedInlines;
 use prepared::{prepare, ContentKey, SizeUse};
 use super::baseline::{Alignment, BaselineShift, BoxExtents, ParentMetrics};
@@ -7190,7 +7190,7 @@ mod tests {
 }
 pub(crate) use inner::{
     live_atomic, AtomicLayout, AtomicPos, AtomicSpec, LineFinder, LineOof, Piece, Pieces,
-    PreparedInlines,
+    PreparedInlines, WordWidths,
 };
 pub(crate) use inner::widths::Request as WidthsRequest;
 pub(crate) use inner::{

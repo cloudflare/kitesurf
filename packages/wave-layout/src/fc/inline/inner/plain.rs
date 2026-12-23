@@ -13,6 +13,7 @@ use crate::fragment::{FragmentTree, LayoutCache};
 use std::fmt::Write as _;
 
 pub(crate) use super::atomic::AtomicLayout;
+pub(crate) use super::quick::WordWidths;
 
 /// Text that has no DOM node, inside `node`: before its content, or after it.
 #[derive(Clone, Copy, Debug)]
@@ -92,16 +93,26 @@ pub(crate) struct LineFinder<'t> {
 
 impl<'t> LineFinder<'t> {
     pub(crate) fn new(text: &'t mut TextContext) -> Self {
+        Self::with_widths(text, WordWidths::default())
+    }
+
+    /// A finder that starts with the word widths of an earlier layout.
+    pub(crate) fn with_widths(text: &'t mut TextContext, widths: WordWidths) -> Self {
         Self {
             text,
             boxes: BoxTree::new(),
             fragments: FragmentTree::new(),
             cache: LayoutCache::default(),
             scratch: None,
-            quick: quick::Quick::new(),
+            quick: quick::Quick::new(widths),
             shaper_hits: 0,
             shaper_misses: 0,
         }
+    }
+
+    /// The word widths, for the next layout.
+    pub(crate) fn into_widths(self) -> WordWidths {
+        self.quick.table
     }
 
     /// The lines of a paragraph that has generated text, from the quick path only. `None` when
