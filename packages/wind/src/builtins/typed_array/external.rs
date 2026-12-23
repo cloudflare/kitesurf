@@ -163,6 +163,7 @@ fn set_view_length(vm: &mut Vm, id: ObjectId, payload: u32, length: u32, oob: bo
     let mut header = vm.heap.header(id);
     if oob {
         header.flags |= VIEW_OOB;
+        header.payload &= 0xFFFF_FFFF;
     } else {
         header.flags &= !VIEW_OOB;
     }
@@ -326,6 +327,11 @@ pub fn externalize_buffer(vm: &mut Vm, id: ObjectId, handle: HostHandle, len: u3
         Some(ext) => ext.views.clone(),
         None => collect_heap_views(vm, id).into_iter().collect(),
     };
+    for &view_id in &views {
+        let mut header = vm.heap.header(view_id);
+        header.payload &= 0xFFFF_FFFF;
+        vm.heap.set_header(view_id, &header);
+    }
     vm.heap
         .external
         .insert_buffer(payload, ExternalBuffer { handle, len, views });
@@ -336,6 +342,9 @@ pub fn record_external_view(vm: &mut Vm, view: ObjectId, handle: HostHandle) {
     let Some((payload, data)) = view_slot(vm, view) else {
         return;
     };
+    let mut header = vm.heap.header(view);
+    header.payload &= 0xFFFF_FFFF;
+    vm.heap.set_header(view, &header);
     let Some(buffer) = data.buffer else {
         return;
     };

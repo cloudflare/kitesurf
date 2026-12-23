@@ -193,6 +193,36 @@ pub(super) fn alloc_view(
     alloc_view_flags(vm, buf, byte_offset, length, kind, proto, 0)
 }
 
+/// Packs the arena slot in the low 32 bits and `(data << 4) | kind` in the high 32 bits for
+/// fixed, mutable, zero-offset views over local buffers so hot accesses skip `typed_arrays`.
+pub(crate) fn pack_typed_payload(
+    vm: &Vm,
+    buf: ObjectId,
+    raw: u32,
+    byte_offset: u32,
+    kind: u8,
+) -> u64 {
+    let low = u64::from(raw);
+    let buf_header = vm.heap.header(buf);
+    let data = buf_header.payload as u32;
+    let plain = byte_offset == 0
+        && kind <= crate::realm::TYPED_FLOAT64
+        && data != 0
+        && data < (1 << 28)
+        && buf_header.flags & (AB_RESIZABLE | AB_GROWABLE | AB_IMMUTABLE) == 0
+        && vm.heap.external.buffer(data).is_none()
+        && vm
+            .heap
+            .array_buffers
+            .get_raw(data)
+            .is_some_and(|buffer| !buffer.is_detached());
+    if !plain {
+        return low;
+    }
+    let fast = (data << 4) | u32::from(kind);
+    low | (u64::from(fast) << 32)
+}
+
 pub(super) fn alloc_view_flags(
     vm: &mut Vm,
     buf: ObjectId,
@@ -212,7 +242,7 @@ pub(super) fn alloc_view_flags(
     });
     let mut header = ObjHeader::new(ObjectKind::TypedArray);
     header.proto = proto;
-    header.payload = u64::from(raw);
+    header.payload = pack_typed_payload(vm, buf, raw, byte_offset, kind);
     header.aux_u32 = length;
     header.flags |= extra_flags;
     let view = vm.rooted_alloc_object(SlabClass::Class0, header);

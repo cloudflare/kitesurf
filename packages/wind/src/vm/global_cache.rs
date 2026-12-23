@@ -559,4 +559,50 @@ mod tests {
         }
         assert_eq!(eval("(0, eval)('var NaN'); String(NaN)"), "NaN");
     }
+
+    #[test]
+    fn chained_global_slot_elem_at_hits_misses_and_slow_paths() {
+        let source = r#"
+            globalThis.heap32 = new Int32Array([10, 20, 30, 40, 50]);
+            function readShifted(p) { return heap32[(p + 4) >> 2]; }
+            function readCut(p) { return heap32[(p + 4) >> 2] | 0; }
+            function readStep(i) { return heap32[i++] + i; }
+            function readAlias(localArr, i) {
+                const saved = heap32;
+                const v = localArr[i + 1];
+                return saved[0] + v;
+            }
+            for (let k = 0; k < 4; k++) {
+                readShifted(4); readCut(4); readStep(1); readAlias([100, 200, 300], 1);
+            }
+            const out = [
+                readShifted(4),
+                readShifted(-12),
+                readCut(8),
+                readStep(1),
+                readAlias([100, 200, 300], 1),
+            ];
+            const klog = [];
+            out.push(readShifted({ valueOf() { klog.push('v'); return 8; } }), klog.length);
+            const plog = [];
+            heap32 = new Proxy({ 2: 99 }, { get(t, k) { plog.push(String(k)); return t[k]; } });
+            out.push(readShifted(4), plog.join('+'));
+            heap32 = null;
+            let err = '';
+            try { readShifted(4); } catch (e) { err = e.name; }
+            out.push(err);
+            let gcalls = 0;
+            const backing = new Int32Array([5, 6, 7, 8]);
+            Object.defineProperty(globalThis, 'heap32', {
+                configurable: true,
+                get() { gcalls++; return backing; },
+            });
+            out.push(readShifted(4), gcalls);
+            out.map(String).join(',');
+        "#;
+        assert_eq!(
+            eval(source),
+            "30,undefined,40,22,310,40,1,99,2,TypeError,7,1"
+        );
+    }
 }
