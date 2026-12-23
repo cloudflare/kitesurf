@@ -59,6 +59,7 @@ import {
 import { getInternalState, getInternals } from "./internal-state.js";
 import { ATTRIBUTE_NODE, ELEMENT_NODE, DOCUMENT_FRAGMENT_NODE, HTML_NS } from "./constants.js";
 import {
+  asciiLowercase,
   cssPropCamelToKebab,
   cssPropToCamel,
   parseCssTextInto,
@@ -4782,6 +4783,12 @@ function hidesUppercaseNames(owner: Element): boolean {
   return isHtmlElement && isHtmlDoc;
 }
 
+// HTML elements in HTML documents match attribute names ASCII case-insensitively.
+function attrLookupName(owner: Element, name: string): string {
+  if (owner.namespaceURI !== HTML_NS) return name;
+  return owner.ownerDocument?.contentType === "text/html" ? asciiLowercase(name) : name;
+}
+
 // One small handler per element; attributes are read from the owner without a snapshot.
 class LiveNamedNodeMap implements ProxyHandler<NamedNodeMapCls> {
   readonly owner: Element;
@@ -4864,7 +4871,7 @@ class NamedNodeMapCls implements Idl.NamedNodeMap {
   getNamedItem(name: string) {
     const live = namedNodeMapStates.get(this);
     if (!live || typeof name !== "string") return null;
-    return live.owner._attrByName(name);
+    return live.owner._attrByName(attrLookupName(live.owner, name));
   }
   getNamedItemNS(ns: string | null, localName: string) {
     const live = namedNodeMapStates.get(this);
@@ -4882,7 +4889,7 @@ class NamedNodeMapCls implements Idl.NamedNodeMap {
   }
   removeNamedItem(name: string) {
     const owner = ownerOrThrow(this, "removeNamedItem");
-    const key = String(name);
+    const key = attrLookupName(owner, String(name));
     const attr: AttrCls | null = owner._attrByName(key) || owner.getAttributeNode(key);
     if (!attr) {
       throw new DOMException(`removeNamedItem: no attribute named '${name}'`, "NotFoundError");

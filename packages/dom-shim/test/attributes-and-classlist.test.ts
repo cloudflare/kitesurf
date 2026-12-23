@@ -156,6 +156,15 @@ it("prototype members win over same-named attributes and detached methods fail s
   expect(Reflect.get(proto, "length")).toBe(0);
 });
 
+it("getNamedItem and removeNamedItem fold HTML attribute names", () => {
+  const element = make();
+  element.setAttribute("data-x", "1");
+  const map = element.attributes;
+  expect(map.getNamedItem("DATA-X")?.value).toBe("1");
+  expect(map.removeNamedItem("DATA-X")?.value).toBe("1");
+  expect(map.length).toBe(0);
+});
+
 it("hides uppercase attribute names only for HTML elements in HTML documents", () => {
   const html = make();
   html.setAttributeNS(null, "Foo", "x");
