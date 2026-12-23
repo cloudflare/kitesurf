@@ -167,17 +167,21 @@ fn cell_widths_do_not_hold_an_auto_table_wider_than_its_container() {
 }
 
 #[test]
-fn a_cell_width_does_not_cap_the_column_of_a_wider_cell() {
+fn a_cell_width_caps_the_column_of_a_wider_cell() {
     let table = |width: &str| {
         layout_page(&format!(
             "<table><tr><td style='{width}'>a</td></tr>\
              <tr><td id=b>words that fit on one line when there is room</td></tr></table>"
         ))
     };
+    let (fixed, free) = (rect(&table("width:50px"), "#b"), rect(&table(""), "#b"));
     assert_eq!(
-        rect(&table("width:50px"), "#b"),
-        rect(&table(""), "#b"),
-        "the column still grows to the max-content width of its other cells"
+        fixed.2, 50.0,
+        "the words of the other cell wrap in the width"
+    );
+    assert!(
+        fixed.3 > 5.0 * free.3 && free.2 > 200.0,
+        "{fixed:?} {free:?}"
     );
 }
 

@@ -572,6 +572,12 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
                 _ => {}
             }
         }
+        // The content of the other cells does not widen a column that has a width.
+        for cell in st.cells.iter().filter(|cell| cell.col_span == 1 && cell_column_visible(st, cell)) {
+            let width = style_of(boxes, cell.box_id)
+                .map(|style| if vertical { style.height } else { style.width });
+            if matches!(width, Some(LengthPctAuto::Px(_))) { out.fixed[cell.col] = true; }
+        }
         // A cell shares its width between columns by what the cells over fewer of them ask for.
         let mut spanning: Vec<usize> = (0..st.cells.len()).filter(|&idx| st.cells[idx].col_span > 1).collect();
         spanning.sort_by_key(|&idx| st.cells[idx].col_span);
@@ -620,8 +626,9 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
                 max = max.max(min);
                 if cell.col_span == 1 {
                     out.min[cell.col] = out.min[cell.col].max(min);
-                    out.max[cell.col] = out.max[cell.col].max(max);
-                    if width.is_some() { out.fixed[cell.col] = true; }
+                    if width.is_some() || !out.fixed[cell.col] {
+                        out.max[cell.col] = out.max[cell.col].max(max);
+                    }
                     if let Some(percent) = percent { out.ask_percent(cell.col, percent); }
                     continue;
                 }
