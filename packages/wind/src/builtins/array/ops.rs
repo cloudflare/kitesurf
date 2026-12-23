@@ -195,14 +195,8 @@ pub(super) fn splice(
         vm.root_temp(this);
         root_args(vm, args);
         let len = length_of(vm, host, this)?;
-        let start = normalize_index_u64(vm, host, arg(args, 0), len, 0)?;
-        let delete_count = splice_delete_count(vm, host, args, len, start)?;
-        let items: &[Value] = if args.len() > 2 { &args[2..] } else { &[] };
-        let species = species_info(vm, host, this)?;
-        let target = construct_species(vm, host, species, delete_count)?;
-        if let Some(result) = target {
-            vm.root_temp(result);
-        }
+        let (start, delete_count, items) = splice_plan(vm, host, args, len)?;
+        let target = species_create(vm, host, this, delete_count)?;
         if target.is_none() && delete_count > u64::from(u32::MAX) {
             return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
@@ -220,13 +214,11 @@ pub(super) fn splice(
             if let Ok(new_count32) = u32::try_from(new_count)
                 && proto_range_clear(vm, id, new_start, new_count32)
                 && let Some(elements) = vm.heap.elements_of(id)
-            {
-                let deleted = vm.heap.elements.get_mut(elements).and_then(|mut kind| {
+                && let Some(deleted) = vm.heap.elements.get_mut(elements).and_then(|mut kind| {
                     array_ops::splice_dense(&mut kind, start32, delete32, items)
-                });
-                if let Some(deleted) = deleted {
-                    return array_from_kind(vm, deleted);
-                }
+                })
+            {
+                return array_from_kind(vm, deleted);
             }
         }
         let plan = SplicePlan {
@@ -238,6 +230,26 @@ pub(super) fn splice(
         };
         splice_generic(vm, host, this, &plan)
     })
+}
+
+fn splice_plan<'a>(
+    vm: &mut Vm,
+    host: Host<'_>,
+    args: &'a [Value],
+    len: u64,
+) -> R<(u64, u64, &'a [Value])> {
+    let start = normalize_index_u64(vm, host, arg(args, 0), len, 0)?;
+    let delete_count = splice_delete_count(vm, host, args, len, start)?;
+    let items: &[Value] = if args.len() > 2 { &args[2..] } else { &[] };
+    Ok((start, delete_count, items))
+}
+
+fn spliced_length(len: u64, delete_count: u64, item_count: u64) -> R<u64> {
+    let new_len = u128::from(len) - u128::from(delete_count) + u128::from(item_count);
+    if new_len > u128::from(MAX_SAFE_LENGTH_U64) {
+        return Err(err(ErrorKind::TypeError, "Invalid array length"));
+    }
+    Ok(new_len as u64)
 }
 
 struct SplicePlan<'a> {
@@ -288,8 +300,7 @@ fn splice_generic(
     let deleted_end = start + delete_count;
     let mut removed: Vec<Value> = Vec::new();
     for index in start..deleted_end {
-        if has_at(vm, host, target_value, index)? {
-            let value = get_at(vm, host, target_value, index)?;
+        if let Some(value) = present_at(vm, host, target_value, index)? {
             vm.root_temp(value);
             if let Some(result) = species_target {
                 create_data_property_or_throw(vm, host, result, index - start, value)?;
@@ -304,11 +315,7 @@ fn splice_generic(
         write_length(vm, host, result, delete_count)?;
     }
     let item_count = items.len() as u64;
-    let new_len_u128 = u128::from(len) - u128::from(delete_count) + u128::from(item_count);
-    if new_len_u128 > u128::from(MAX_SAFE_LENGTH_U64) {
-        return Err(err(ErrorKind::TypeError, "Invalid array length"));
-    }
-    let new_len = new_len_u128 as u64;
+    let new_len = spliced_length(len, delete_count, item_count)?;
     if item_count < delete_count {
         let delta = delete_count - item_count;
         for index in deleted_end..len {
@@ -337,6 +344,19 @@ fn splice_generic(
     }
 }
 
+fn require_comparator(vm: &Vm, comparator: Value) -> R<()> {
+    if comparator.is_undefined() || is_callable(vm, comparator) {
+        return Ok(());
+    }
+    Err(err(
+        ErrorKind::TypeError,
+        &format!(
+            "The comparison function must be either a function or undefined: {}",
+            crate::builtins::describe::value_text(vm, comparator)
+        ),
+    ))
+}
+
 pub(super) fn sort_array_like(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -344,15 +364,6 @@ pub(super) fn sort_array_like(
     comparator: Value,
     len: u64,
 ) -> R<()> {
-    if !comparator.is_undefined() && !is_callable(vm, comparator) {
-        return Err(err(
-            ErrorKind::TypeError,
-            &format!(
-                "The comparison function must be either a function or undefined: {}",
-                crate::builtins::describe::value_text(vm, comparator)
-            ),
-        ));
-    }
     if comparator.is_undefined()
         && let Some(id) = charged_dense(vm, target, len * u64::from(64 - len.leading_zeros()))?
         && let Some((elements, mut kind)) = take_kind(vm, id)
@@ -363,10 +374,8 @@ pub(super) fn sort_array_like(
             root_kind_values(vm, &kind);
             let outcome = array_ops::sort_default_lex(&mut kind, &mut vm.heap);
             restore_kind(vm, elements, kind);
-            match outcome {
-                Ok(true) => return Ok(()),
-                Ok(false) => {}
-                Err(error) => return Err(error),
+            if outcome? {
+                return Ok(());
             }
         }
     }
@@ -384,15 +393,7 @@ pub(super) fn sort(
         vm.root_temp(this);
         let comparator = arg(args, 0);
         vm.root_temp(comparator);
-        if !comparator.is_undefined() && !is_callable(vm, comparator) {
-            return Err(err(
-                ErrorKind::TypeError,
-                &format!(
-                    "The comparison function must be either a function or undefined: {}",
-                    crate::builtins::describe::value_text(vm, comparator)
-                ),
-            ));
-        }
+        require_comparator(vm, comparator)?;
         let len = length_of(vm, host, this)?;
         sort_array_like(vm, host, this, comparator, len)?;
         Ok(this)
@@ -438,8 +439,7 @@ pub(super) fn slice_to_array(
         vm.root_temp(target);
         let mut values: Vec<Value> = Vec::new();
         for index in start..end {
-            if has_at(vm, host, target, index)? {
-                let value = get_at(vm, host, target, index)?;
+            if let Some(value) = present_at(vm, host, target, index)? {
                 vm.root_temp(value);
                 values.push(value);
             } else {
@@ -448,19 +448,6 @@ pub(super) fn slice_to_array(
         }
         make_array_owned(vm, values)
     })
-}
-
-fn from_index(vm: &mut Vm, host: Host<'_>, value: Value, len: u64) -> R<u64> {
-    let relative = relative_index(vm, host, value, len)?;
-    Ok(relative.clamp(0, len as i64) as u64)
-}
-
-fn hole_to_undefined(value: Value) -> Value {
-    if value.is_empty() {
-        Value::UNDEFINED
-    } else {
-        value
-    }
 }
 
 fn same_value_zero(vm: &Vm, left: Value, right: Value) -> bool {
@@ -520,7 +507,9 @@ fn dense_search(
 fn search_packed(vm: &Vm, value: Value, search: Value, mode: IndexEqMode) -> bool {
     match mode {
         IndexEqMode::StrictEq => !value.is_empty() && ops::strict_eq_value(vm, value, search),
-        IndexEqMode::SameValueZero => same_value_zero(vm, hole_to_undefined(value), search),
+        IndexEqMode::SameValueZero => {
+            same_value_zero(vm, array_ops::hole_to_undefined(value), search)
+        }
     }
 }
 
@@ -551,16 +540,15 @@ pub(super) fn index_of(
         return Ok(Value::from_i32(-1));
     }
     let search = arg(args, 0);
-    let from = from_index(vm, host, arg(args, 1), len)?;
+    let from = relative_index(vm, host, arg(args, 1), len)?.clamp(0, len as i64) as u64;
     if let Some(found) = dense_search(vm, this, search, from, len, IndexEqMode::StrictEq) {
         vm.charge_work(found.map_or(len, |i| u64::from(i) + 1).saturating_sub(from))?;
-        return Ok(found.map_or(Value::from_i32(-1), index_key));
+        return Ok(found.map_or(Value::from_i32(-1), |i| index_key(u64::from(i))));
     }
     for index in from..len {
-        if !has_at(vm, host, this, index)? {
+        let Some(value) = present_at(vm, host, this, index)? else {
             continue;
-        }
-        let value = get_at(vm, host, this, index)?;
+        };
         if ops::strict_eq_value(vm, value, search) {
             return Ok(index_key(index));
         }
@@ -593,11 +581,10 @@ pub(super) fn rindex(
     let mut cursor = start;
     while cursor >= 0 {
         let index = cursor as u64;
-        if has_at(vm, host, this, index)? {
-            let value = get_at(vm, host, this, index)?;
-            if ops::strict_eq_value(vm, value, search) {
-                return Ok(index_key(index));
-            }
+        if let Some(value) = present_at(vm, host, this, index)?
+            && ops::strict_eq_value(vm, value, search)
+        {
+            return Ok(index_key(index));
         }
         cursor -= 1;
     }
@@ -616,7 +603,7 @@ pub(super) fn includes(
         return Ok(FALSE);
     }
     let search = arg(args, 0);
-    let from = from_index(vm, host, arg(args, 1), len)?;
+    let from = relative_index(vm, host, arg(args, 1), len)?.clamp(0, len as i64) as u64;
     if let Some(found) = dense_search(vm, this, search, from, len, IndexEqMode::SameValueZero) {
         vm.charge_work(found.map_or(len, |i| u64::from(i) + 1).saturating_sub(from))?;
         return Ok(if found.is_some() { TRUE } else { FALSE });
@@ -661,15 +648,7 @@ pub(super) fn sorted(
 ) -> R<Value> {
     let this = to_object(vm, host, this)?;
     let comparator = arg(args, 0);
-    if !comparator.is_undefined() && !is_callable(vm, comparator) {
-        return Err(err(
-            ErrorKind::TypeError,
-            &format!(
-                "The comparison function must be either a function or undefined: {}",
-                crate::builtins::describe::value_text(vm, comparator)
-            ),
-        ));
-    }
+    require_comparator(vm, comparator)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(comparator);
@@ -695,15 +674,8 @@ pub(super) fn spliced(
         vm.root_temp(this);
         root_args(vm, args);
         let len = length_of(vm, host, this)?;
-        let start = normalize_index_u64(vm, host, arg(args, 0), len, 0)?;
-        let delete_count = splice_delete_count(vm, host, args, len, start)?;
-        let items: &[Value] = if args.len() > 2 { &args[2..] } else { &[] };
-        let item_count = items.len() as u64;
-        let new_len_u128 = u128::from(len) - u128::from(delete_count) + u128::from(item_count);
-        if new_len_u128 > u128::from(MAX_SAFE_LENGTH_U64) {
-            return Err(err(ErrorKind::TypeError, "Invalid array length"));
-        }
-        let new_len_u64 = new_len_u128 as u64;
+        let (start, delete_count, items) = splice_plan(vm, host, args, len)?;
+        let new_len_u64 = spliced_length(len, delete_count, items.len() as u64)?;
         if new_len_u64 > MAX_ARRAY_MATERIALIZE_LEN {
             return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
@@ -796,8 +768,12 @@ pub(super) fn make_array_iterator(
         let Some(array_proto) = vm.intrinsics.array_proto else {
             return Err(err(ErrorKind::InternalError, "missing Array.prototype"));
         };
-        let proto_atom = Atom::ARRAY_ITER_PROTO;
-        let proto_value = get_property(vm, host, Value::from_object(array_proto), proto_atom)?;
+        let proto_value = get_property(
+            vm,
+            host,
+            Value::from_object(array_proto),
+            Atom::ARRAY_ITER_PROTO,
+        )?;
         let id = fresh_object(
             vm,
             ObjectKind::Ordinary,
@@ -807,14 +783,13 @@ pub(super) fn make_array_iterator(
         );
         let iterator = Value::from_object(id);
         vm.root_temp(iterator);
-        let target_slot = Atom::ARRAY_ITER_TARGET;
-        let index_slot = Atom::ARRAY_ITER_INDEX;
-        let kind_slot = Atom::ARRAY_ITER_KIND;
         // Other attributes would turn the iterator into a dictionary. No script sees the fields.
         let flags = PropertyFlags::DEFAULT;
-        crate::builtins::object::define_data(vm, id, target_slot, this, flags)?;
-        crate::builtins::object::define_data(vm, id, index_slot, Value::from_i32(0), flags)?;
-        crate::builtins::object::define_data(vm, id, kind_slot, Value::from_i32(kind), flags)?;
+        let index = Value::from_i32(0);
+        let kind_value = Value::from_i32(kind);
+        crate::builtins::object::define_data(vm, id, Atom::ARRAY_ITER_TARGET, this, flags)?;
+        crate::builtins::object::define_data(vm, id, Atom::ARRAY_ITER_INDEX, index, flags)?;
+        crate::builtins::object::define_data(vm, id, Atom::ARRAY_ITER_KIND, kind_value, flags)?;
         let shape = vm.heap.header(id).shape;
         vm.intrinsics.array_iterator_shape = (shape != ShapeId::DICT).then_some(shape);
         Ok(iterator)

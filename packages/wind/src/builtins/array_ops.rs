@@ -34,7 +34,7 @@ pub fn sort_default_lex(elements: &mut ElementsKind, heap: &mut Heap) -> Result<
             for &value in data.iter() {
                 keys.push(SortKey::Owned(buffer.format(value).to_owned()));
             }
-            sort_with_keys(data, &keys, &heap.strings)?;
+            sort_with_keys(data, &keys, &heap.strings);
             Ok(true)
         }
         ElementsKind::PackedValues(data) => {
@@ -45,7 +45,7 @@ pub fn sort_default_lex(elements: &mut ElementsKind, heap: &mut Heap) -> Result<
                 };
                 keys.push(key);
             }
-            sort_with_keys(data, &keys, &heap.strings)?;
+            sort_with_keys(data, &keys, &heap.strings);
             Ok(true)
         }
         ElementsKind::Sparse(_) => Ok(false),
@@ -79,13 +79,11 @@ pub fn fill_dense(elements: &mut ElementsKind, start: u32, end: u32, value: Valu
             if let Some(integer) = value.as_i32() {
                 data[begin..finish].fill(integer);
             } else if value.is_number() {
-                let number = value.as_f64().unwrap_or(f64::NAN);
-                let mut widened: Vec<f64> = data.iter().map(|&item| f64::from(item)).collect();
-                widened[begin..finish].fill(number);
+                let mut widened = i32_to_f64(data);
+                widened[begin..finish].fill(number_to_f64(value));
                 *elements = ElementsKind::PackedF64(widened);
             } else {
-                let mut widened: Vec<Value> =
-                    data.iter().map(|&item| Value::from_i32(item)).collect();
+                let mut widened = i32_to_values(data);
                 widened[begin..finish].fill(value);
                 *elements = ElementsKind::PackedValues(widened);
             }
@@ -93,11 +91,9 @@ pub fn fill_dense(elements: &mut ElementsKind, start: u32, end: u32, value: Valu
         }
         ElementsKind::PackedF64(data) => {
             if value.is_number() {
-                let number = value.as_f64().unwrap_or(f64::NAN);
-                data[begin..finish].fill(number);
+                data[begin..finish].fill(number_to_f64(value));
             } else {
-                let mut widened: Vec<Value> =
-                    data.iter().map(|&item| Value::from_f64(item)).collect();
+                let mut widened = f64_to_values(data);
                 widened[begin..finish].fill(value);
                 *elements = ElementsKind::PackedValues(widened);
             }
@@ -139,11 +135,9 @@ pub fn slice_dense(elements: &ElementsKind, start: u32, end: u32) -> Option<Elem
     match elements {
         ElementsKind::Empty => Some(ElementsKind::Empty),
         ElementsKind::Sparse(_) => None,
-        ElementsKind::PackedI32(data) => Some(ElementsKind::PackedI32(slice_copy(data, lo, hi))),
-        ElementsKind::PackedF64(data) => Some(ElementsKind::PackedF64(slice_copy(data, lo, hi))),
-        ElementsKind::PackedValues(data) => {
-            Some(ElementsKind::PackedValues(slice_copy(data, lo, hi)))
-        }
+        ElementsKind::PackedI32(data) => Some(ElementsKind::PackedI32(data[lo..hi].to_vec())),
+        ElementsKind::PackedF64(data) => Some(ElementsKind::PackedF64(data[lo..hi].to_vec())),
+        ElementsKind::PackedValues(data) => Some(ElementsKind::PackedValues(data[lo..hi].to_vec())),
     }
 }
 
@@ -260,13 +254,12 @@ pub fn splice_dense(
                 let mut added = items.iter().map(|value| value.as_i32_unchecked());
                 drop(data.splice(begin..end, &mut added));
             } else if items.iter().all(|value| value.is_number()) {
-                let mut widened: Vec<f64> = data.iter().map(|&item| f64::from(item)).collect();
+                let mut widened = i32_to_f64(data);
                 let added = items.iter().map(|value| number_to_f64(*value));
                 drop(widened.splice(begin..end, added));
                 *elements = ElementsKind::PackedF64(widened);
             } else {
-                let mut widened: Vec<Value> =
-                    data.iter().map(|&item| Value::from_i32(item)).collect();
+                let mut widened = i32_to_values(data);
                 drop(widened.splice(begin..end, items.iter().copied()));
                 *elements = ElementsKind::PackedValues(widened);
             }
@@ -278,8 +271,7 @@ pub fn splice_dense(
                 let added = items.iter().map(|value| number_to_f64(*value));
                 drop(data.splice(begin..end, added));
             } else {
-                let mut widened: Vec<Value> =
-                    data.iter().map(|&item| Value::from_f64(item)).collect();
+                let mut widened = f64_to_values(data);
                 drop(widened.splice(begin..end, items.iter().copied()));
                 *elements = ElementsKind::PackedValues(widened);
             }
@@ -303,110 +295,12 @@ fn copy_slice<T: Copy>(data: &mut [T], source: usize, target: usize, length: usi
     true
 }
 
-fn slice_copy<T: Clone>(data: &[T], lo: usize, hi: usize) -> Vec<T> {
-    data[lo..hi].to_vec()
-}
-
 fn take_first<T: Copy>(data: &mut Vec<T>) -> Option<T> {
     if data.is_empty() {
         None
     } else {
         Some(data.remove(0))
     }
-}
-
-const INSERTION_SORT_THRESHOLD: usize = 24;
-
-fn stable_sort_by<T: Copy, F>(items: &mut [T], mut compare: F) -> Result<(), JsError>
-where
-    F: FnMut(T, T) -> Result<Ordering, JsError>,
-{
-    let len = items.len();
-    if len < 2 {
-        return Ok(());
-    }
-    let mut chunk_start = 0;
-    while chunk_start < len {
-        let chunk_end = (chunk_start + INSERTION_SORT_THRESHOLD).min(len);
-        insertion_sort(&mut items[chunk_start..chunk_end], &mut compare)?;
-        chunk_start = chunk_end;
-    }
-    let mut scratch = items.to_vec();
-    let mut width = INSERTION_SORT_THRESHOLD;
-    let mut result_in_scratch = false;
-    while width < len {
-        if result_in_scratch {
-            merge_pass(&scratch, items, width, &mut compare)?;
-        } else {
-            merge_pass(items, &mut scratch, width, &mut compare)?;
-        }
-        result_in_scratch = !result_in_scratch;
-        width = width.saturating_mul(2);
-    }
-    if result_in_scratch {
-        items.copy_from_slice(&scratch);
-    }
-    Ok(())
-}
-
-fn insertion_sort<T: Copy, F>(items: &mut [T], compare: &mut F) -> Result<(), JsError>
-where
-    F: FnMut(T, T) -> Result<Ordering, JsError>,
-{
-    let mut index = 1;
-    while index < items.len() {
-        let item = items[index];
-        let mut position = index;
-        while position > 0 && compare(items[position - 1], item)? == Ordering::Greater {
-            items[position] = items[position - 1];
-            position -= 1;
-        }
-        items[position] = item;
-        index += 1;
-    }
-    Ok(())
-}
-
-fn merge_pass<T: Copy, F>(
-    source: &[T],
-    destination: &mut [T],
-    width: usize,
-    compare: &mut F,
-) -> Result<(), JsError>
-where
-    F: FnMut(T, T) -> Result<Ordering, JsError>,
-{
-    let len = source.len();
-    let mut start = 0;
-    while start < len {
-        let middle = (start + width).min(len);
-        let end = (start + width.saturating_mul(2)).min(len);
-        let mut left = start;
-        let mut right = middle;
-        let mut output = start;
-        while left < middle && right < end {
-            if compare(source[left], source[right])? == Ordering::Greater {
-                destination[output] = source[right];
-                right += 1;
-            } else {
-                destination[output] = source[left];
-                left += 1;
-            }
-            output += 1;
-        }
-        while left < middle {
-            destination[output] = source[left];
-            left += 1;
-            output += 1;
-        }
-        while right < end {
-            destination[output] = source[right];
-            right += 1;
-            output += 1;
-        }
-        start = end;
-    }
-    Ok(())
 }
 
 enum SortKey {
@@ -426,18 +320,11 @@ impl SortKey {
     }
 }
 
-fn sort_with_keys<T: Copy>(
-    values: &mut [T],
-    keys: &[SortKey],
-    strings: &StringArena,
-) -> Result<(), JsError> {
+fn sort_with_keys<T: Copy>(values: &mut [T], keys: &[SortKey], strings: &StringArena) {
     let mut order: Vec<usize> = (0..keys.len()).collect();
-    stable_sort_by(&mut order, |left, right| {
-        Ok(compare_lex_keys(&keys[left], &keys[right], strings))
-    })?;
+    order.sort_by(|&left, &right| compare_lex_keys(&keys[left], &keys[right], strings));
     let sorted: Vec<T> = order.iter().map(|&index| values[index]).collect();
     values.copy_from_slice(&sorted);
-    Ok(())
 }
 
 fn compare_lex_keys(left: &SortKey, right: &SortKey, strings: &StringArena) -> Ordering {
@@ -446,18 +333,14 @@ fn compare_lex_keys(left: &SortKey, right: &SortKey, strings: &StringArena) -> O
     if left_rank != right_rank {
         return left_rank.cmp(&right_rank);
     }
-    match (left, right) {
-        (SortKey::Str(a), SortKey::Str(b)) => {
-            compare_views(string_view(strings, *a), string_view(strings, *b))
-        }
-        (SortKey::Str(a), SortKey::Owned(b)) => {
-            compare_views(string_view(strings, *a), StrView::Latin1(b.as_bytes()))
-        }
-        (SortKey::Owned(a), SortKey::Str(b)) => {
-            compare_views(StrView::Latin1(a.as_bytes()), string_view(strings, *b))
-        }
-        (SortKey::Owned(a), SortKey::Owned(b)) => a.as_bytes().cmp(b.as_bytes()),
-        _ => Ordering::Equal,
+    compare_views(key_view(left, strings), key_view(right, strings))
+}
+
+fn key_view<'a>(key: &'a SortKey, strings: &'a StringArena) -> StrView<'a> {
+    match key {
+        SortKey::Str(id) => string_view(strings, *id),
+        SortKey::Owned(text) => StrView::Latin1(text.as_bytes()),
+        SortKey::Undefined | SortKey::Hole => StrView::Latin1(&[]),
     }
 }
 
@@ -472,31 +355,28 @@ fn lex_key(value: Value, heap: &mut Heap) -> Result<Option<SortKey>, JsError> {
         heap.strings.flatten(id);
         return Ok(Some(SortKey::Str(id)));
     }
-    if let Some(integer) = value.as_i32() {
-        return Ok(Some(SortKey::Owned(integer.to_string())));
-    }
-    if value.is_f64() {
-        let mut buffer = ryu_js::Buffer::new();
-        let text = buffer.format(value.as_f64_unchecked()).to_owned();
-        return Ok(Some(SortKey::Owned(text)));
-    }
-    if let Some(flag) = value.as_bool() {
-        let text = if flag { "true" } else { "false" }.to_owned();
-        return Ok(Some(SortKey::Owned(text)));
-    }
-    if value.is_null() {
-        return Ok(Some(SortKey::Owned("null".to_owned())));
-    }
-    if let Some(id) = value.as_bigint() {
+    let text = if let Some(integer) = value.as_i32() {
+        integer.to_string()
+    } else if value.is_f64() {
+        ryu_js::Buffer::new()
+            .format(value.as_f64_unchecked())
+            .to_owned()
+    } else if let Some(flag) = value.as_bool() {
+        if flag { "true" } else { "false" }.to_owned()
+    } else if value.is_null() {
+        "null".to_owned()
+    } else if let Some(id) = value.as_bigint() {
         let Some(big) = heap.bigint(id) else {
             return Err(JsError::new(
                 ErrorKind::InternalError,
                 "bigint handle is not live",
             ));
         };
-        return Ok(Some(SortKey::Owned(big.to_string())));
-    }
-    Ok(None)
+        big.to_string()
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(SortKey::Owned(text)))
 }
 
 enum StrView<'a> {
@@ -614,7 +494,7 @@ fn values_equal(left: Value, right: Value, mode: IndexEqMode) -> bool {
     left == right
 }
 
-fn hole_to_undefined(value: Value) -> Value {
+pub(crate) fn hole_to_undefined(value: Value) -> Value {
     if value.is_empty() {
         Value::UNDEFINED
     } else {
@@ -624,6 +504,18 @@ fn hole_to_undefined(value: Value) -> Value {
 
 fn number_to_f64(value: Value) -> f64 {
     value.as_f64().unwrap_or(f64::NAN)
+}
+
+fn i32_to_f64(data: &[i32]) -> Vec<f64> {
+    data.iter().map(|&item| f64::from(item)).collect()
+}
+
+fn i32_to_values(data: &[i32]) -> Vec<Value> {
+    data.iter().map(|&item| Value::from_i32(item)).collect()
+}
+
+fn f64_to_values(data: &[f64]) -> Vec<Value> {
+    data.iter().map(|&item| Value::from_f64(item)).collect()
 }
 
 pub(crate) fn kind_from_values(values: &[Value]) -> ElementsKind {

@@ -7,7 +7,7 @@
 
 use super::imp::{Desc, OwnEntry, bump_proto, merge_desc, store_entry};
 use crate::atom::Atom;
-use crate::builtins::R;
+use crate::builtins::{R, err};
 use crate::error::ErrorKind;
 use crate::heap::{ElementsKind, FLAG_FROZEN, FLAG_SEALED, ObjHeader};
 use crate::shape::PropertyFlags;
@@ -17,10 +17,6 @@ use crate::vm::Vm;
 const MAX_ARRAY_LEN: u32 = crate::builtins::MAX_DENSE_ARRAY_LEN;
 const WRITE: PropertyFlags = PropertyFlags::WRITABLE;
 const CONF: PropertyFlags = PropertyFlags::CONFIGURABLE;
-
-fn err(kind: ErrorKind, message: &str) -> crate::error::JsError {
-    crate::error::JsError::new(kind, message)
-}
 
 #[rustfmt::skip]
 fn sparse_for_length(vm: &mut Vm, id: ObjectId, len: u32) {

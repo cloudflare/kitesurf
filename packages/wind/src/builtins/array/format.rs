@@ -48,6 +48,7 @@ pub(super) fn array_to_locale_string(
         let len = length_of(vm, host, this)?;
         let locale_atom = vm.atoms.intern("toLocaleString");
         let mut out = TextBuilder::default();
+        let mut active = ops::Active::new();
         for index in 0..len {
             if index > 0 {
                 out.push_text(COMMA);
@@ -65,7 +66,6 @@ pub(super) fn array_to_locale_string(
                 out.push_string(&vm.heap.strings, text);
                 continue;
             }
-            let mut active = ops::Active::new();
             ops::append_join_element(vm, host, value, &mut out, &mut active)?;
         }
         Ok(Value::from_string(out.finish(&mut vm.heap.strings)))

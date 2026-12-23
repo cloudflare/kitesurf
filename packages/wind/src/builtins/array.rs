@@ -47,9 +47,9 @@ use crate::vm::{
 use from::{array_from, array_of};
 pub(crate) use generic::{makes_plain_arrays, present_at, value_at};
 use generic::{
-    array_length_writable, charged_dense, construct_species, create_data_property_or_throw,
-    charged_dense_range, define_values, delete_at, dense_mutable, has_at, index_atom, is_callable,
-    proto_range_clear, put_at, shiftable, species_info, to_object,
+    array_length_writable, charged_dense, charged_dense_range, create_data_property_or_throw,
+    define_values, delete_at, dense_mutable, index_atom, is_callable, proto_range_clear, put_at,
+    shiftable, species_create, to_object,
 };
 
 const SYMBOL_CONCAT_SPREADABLE: SymbolId = SYMBOL_IS_CONCAT_SPREADABLE;
@@ -101,12 +101,8 @@ fn reset_array_proto(vm: &mut Vm, array_proto: ObjectId) {
     header.kind = ObjectKind::Array;
     header.shape = ShapeId::EMPTY;
     header.aux = 0;
-    header.elements = None;
     header.flags |= FLAG_EXTENSIBLE | FLAG_IS_PROTO;
-    vm.heap.set_header(array_proto, &header);
-    let elements = vm.heap.alloc_elements(ElementsKind::Empty);
-    let mut header = vm.heap.header(array_proto);
-    header.elements = Some(elements);
+    header.elements = Some(vm.heap.alloc_elements(ElementsKind::Empty));
     vm.heap.set_header(array_proto, &header);
 }
 
@@ -171,46 +167,27 @@ fn array_species_getter(
 }
 
 /// Installs the built-in `[Symbol.species]` getter on a constructor.
-pub(super) fn install_species_getter(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Value) {
-    let Some(_ctor_id) = ctor_value.as_object() else {
+pub(super) fn install_species_getter(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    ctor_value: Value,
+) {
+    let Some(id) = ctor_value.as_object() else {
         return;
     };
-    let species_name = vm.atoms.intern("get [Symbol.species]");
-    let getter = vm.register_native(species_name, array_species_getter);
-    crate::builtins::object::set_function_meta(vm, getter, "get [Symbol.species]", 0);
-    let desc_id = fresh_object(
+    let name = "get [Symbol.species]";
+    let atom = vm.atoms.intern(name);
+    let getter = vm.register_native(atom, array_species_getter);
+    crate::builtins::object::set_function_meta(vm, getter, name, 0);
+    let species = Atom::from_symbol(SYMBOL_SPECIES);
+    let _ = crate::builtins::object::define_accessor(
         vm,
-        ObjectKind::Ordinary,
-        SlabClass::Class0,
-        ShapeId::EMPTY,
-        vm.intrinsics.object_proto,
-    );
-    let desc = Value::from_object(desc_id);
-    vm.root_temp(desc);
-    let get_atom = vm.atoms.intern("get");
-    let _ =
-        crate::builtins::object::define_data(vm, desc_id, get_atom, getter, PropertyFlags::DEFAULT);
-    let configurable_atom = vm.atoms.intern("configurable");
-    let _ = crate::builtins::object::define_data(
-        vm,
-        desc_id,
-        configurable_atom,
-        TRUE,
-        PropertyFlags::DEFAULT,
-    );
-    let Some(object_value) = crate::builtins::object::get_global(vm, "Object") else {
-        return;
-    };
-    let define_property_atom = vm.atoms.intern("defineProperty");
-    let Ok(define_property) = get_property(vm, host, object_value, define_property_atom) else {
-        return;
-    };
-    let species_value = Value::from_symbol(SYMBOL_SPECIES);
-    let _ = vm.call_value(
-        define_property,
-        object_value,
-        &[ctor_value, species_value, desc],
-        host,
+        id,
+        species,
+        getter,
+        Value::UNDEFINED,
+        false,
+        true,
     );
 }
 
@@ -222,24 +199,9 @@ fn install_unscopables(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, array_proto: 
         ShapeId::EMPTY,
         None,
     );
-    for name in [
-        "at",
-        "copyWithin",
-        "entries",
-        "fill",
-        "find",
-        "findIndex",
-        "findLast",
-        "findLastIndex",
-        "flat",
-        "flatMap",
-        "includes",
-        "keys",
-        "toReversed",
-        "toSorted",
-        "toSpliced",
-        "values",
-    ] {
+    let names = "at copyWithin entries fill find findIndex findLast findLastIndex \
+                 flat flatMap includes keys toReversed toSorted toSpliced values";
+    for name in names.split_ascii_whitespace() {
         let atom = vm.atoms.intern(name);
         let _ = crate::builtins::object::define_data(
             vm,
@@ -266,12 +228,12 @@ pub(super) fn symbol_property_atom(
 ) -> Atom {
     let fallback_atom = Atom::from_symbol(SymbolId(fallback));
     let symbol_atom = vm.atoms.intern("Symbol");
-    let Some(binding) = vm.global_binding(symbol_atom) else {
+    let Some(binding) = vm
+        .global_binding(symbol_atom)
+        .filter(|b| b.value.is_object())
+    else {
         return fallback_atom;
     };
-    if !binding.value.is_object() {
-        return fallback_atom;
-    }
     let prop = vm.atoms.intern(name);
     match get_property(vm, host, binding.value, prop) {
         Ok(value) => value.as_symbol().map_or(fallback_atom, Atom::from_symbol),
@@ -375,8 +337,7 @@ pub(super) fn require_callable(vm: &Vm, value: Value) -> R<()> {
     }
 }
 
-pub(super) fn index_key<T: Into<u64>>(index: T) -> Value {
-    let index = index.into();
+pub(super) fn index_key(index: u64) -> Value {
     match i32::try_from(index) {
         Ok(int) => Value::from_i32(int),
         Err(_) => Value::from_number(index as f64),
@@ -437,8 +398,11 @@ fn dict_array_length(vm: &Vm, id: ObjectId) -> u64 {
         return length;
     };
     for entry in dict.iter() {
-        let name = vm.atoms.resolve(entry.atom);
-        if let Some(index) = name.and_then(crate::builtins::object::parse_index_string) {
+        if let Some(index) = vm
+            .atoms
+            .resolve(entry.atom)
+            .and_then(crate::builtins::object::parse_index_string)
+        {
             length = length.max(u64::from(index) + 1);
         }
     }
@@ -464,11 +428,11 @@ pub(super) fn write_length(
         }
         let length = length as u32;
         let header = vm.heap.header(id);
-        let needs_elements = match header.elements {
-            Some(elements) => match vm.heap.elements.get_mut(elements) {
-                Some(mut kind) => resize_array_kind(&mut kind, length),
-                None => length > 0,
-            },
+        let needs_elements = match header
+            .elements
+            .and_then(|elements| vm.heap.elements.get_mut(elements))
+        {
+            Some(mut kind) => resize_array_kind(&mut kind, length),
             None => length > 0,
         };
         if needs_elements {
@@ -503,31 +467,26 @@ fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> bool {
         kind.make_sparse(length);
         return false;
     }
+    let len = length as usize;
     match kind {
         ElementsKind::PackedI32(data) => {
-            if length as usize <= data.len() {
-                data.truncate(length as usize);
+            if len <= data.len() {
+                data.truncate(len);
             } else {
-                kind.promote_to_values();
-                if let ElementsKind::PackedValues(values) = kind {
-                    values.resize(length as usize, Value::EMPTY);
-                }
+                grow_dense(kind, len);
             }
             false
         }
         ElementsKind::PackedF64(data) => {
-            if length as usize <= data.len() {
-                data.truncate(length as usize);
+            if len <= data.len() {
+                data.truncate(len);
             } else {
-                kind.promote_to_values();
-                if let ElementsKind::PackedValues(values) = kind {
-                    values.resize(length as usize, Value::EMPTY);
-                }
+                grow_dense(kind, len);
             }
             false
         }
         ElementsKind::PackedValues(data) => {
-            data.resize(length as usize, Value::EMPTY);
+            data.resize(len, Value::EMPTY);
             false
         }
         ElementsKind::Sparse(map) => {
@@ -535,6 +494,13 @@ fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> bool {
             false
         }
         ElementsKind::Empty => length > 0,
+    }
+}
+
+fn grow_dense(kind: &mut ElementsKind, len: usize) {
+    kind.promote_to_values();
+    if let ElementsKind::PackedValues(values) = kind {
+        values.resize(len, Value::EMPTY);
     }
 }
 
@@ -552,22 +518,26 @@ pub(super) fn get_at(
     get_property(vm, host, target, atom)
 }
 
-pub(super) fn relative_index(vm: &mut Vm, host: Host<'_>, value: Value, len: u64) -> R<i64> {
-    let number = if value.is_undefined() {
-        0.0
-    } else if let Some(int) = value.as_i32() {
-        f64::from(int)
-    } else {
-        to_num(vm, host, value)?
-    };
+/// Truncates a relative index argument to an integer, with `default` for `undefined`.
+fn integer_index(vm: &mut Vm, host: Host<'_>, value: Value, default: i64) -> R<i64> {
+    if value.is_undefined() {
+        return Ok(default);
+    }
+    if let Some(int) = value.as_i32() {
+        return Ok(i64::from(int));
+    }
+    let number = to_num(vm, host, value)?;
     if number.is_nan() {
         return Ok(0);
     }
-    let truncated = if number.is_infinite() {
-        if number > 0.0 { i64::MAX } else { i64::MIN / 2 }
-    } else {
-        number.trunc() as i64
-    };
+    if number.is_infinite() {
+        return Ok(if number > 0.0 { i64::MAX } else { i64::MIN / 2 });
+    }
+    Ok(number.trunc() as i64)
+}
+
+pub(super) fn relative_index(vm: &mut Vm, host: Host<'_>, value: Value, len: u64) -> R<i64> {
+    let truncated = integer_index(vm, host, value, 0)?;
     if truncated < 0 {
         Ok(truncated.saturating_add(len as i64))
     } else {
@@ -583,30 +553,13 @@ pub(super) fn normalize_index_u64(
     len: u64,
     default: u64,
 ) -> R<u64> {
-    if value.is_undefined() {
-        return Ok(default);
-    }
-    let number = if let Some(int) = value.as_i32() {
-        f64::from(int)
+    let truncated = integer_index(vm, host, value, default as i64)?;
+    let index = if truncated < 0 {
+        truncated.saturating_add(len as i64)
     } else {
-        to_num(vm, host, value)?
+        truncated
     };
-    if number.is_nan() {
-        return Ok(0);
-    }
-    if number == f64::INFINITY {
-        return Ok(len);
-    }
-    if number == f64::NEG_INFINITY {
-        return Ok(0);
-    }
-    let truncated = number.trunc();
-    let index = if truncated < 0.0 {
-        (len as f64 + truncated).max(0.0) as u64
-    } else {
-        truncated.min(len as f64) as u64
-    };
-    Ok(index.min(len))
+    Ok(index.clamp(0, len as i64) as u64)
 }
 
 pub(super) fn root_args(vm: &mut Vm, args: &[Value]) {
@@ -666,41 +619,89 @@ pub(super) fn restore_kind(vm: &mut Vm, elements: ElementsId, kind: ElementsKind
     }
 }
 
-fn array_push(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+fn dense_add(vm: &mut Vm, id: ObjectId, args: &[Value], prepend: bool) -> R<Option<u32>> {
+    let Ok(count32) = u32::try_from(args.len()) else {
+        return Ok(None);
+    };
+    let len = array_len(vm, id);
+    if prepend {
+        vm.charge_work(u64::from(len) + u64::from(count32))?;
+    }
+    let Some(total) = len.checked_add(count32) else {
+        return Ok(None);
+    };
+    if total > MAX_DENSE_ARRAY_LEN {
+        return Ok(None);
+    }
+    let (start, count) = if prepend { (0, total) } else { (len, count32) };
+    if !proto_range_clear(vm, id, start, count) {
+        return Ok(None);
+    }
+    let Some(elements) = ensure_elements(vm, id) else {
+        return Ok(None);
+    };
+    let kind = if prepend || count32 != 1 {
+        vm.heap.elements.get_mut(elements)
+    } else {
+        vm.heap.elements.get_mut_at(elements, len)
+    };
+    let Some(mut kind) = kind else {
+        return Ok(None);
+    };
+    Ok(if prepend {
+        array_ops::unshift_dense(&mut kind, args)
+    } else {
+        array_ops::push_dense(&mut kind, args)
+    })
+}
+
+fn add_ends(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    prepend: bool,
+) -> R<Value> {
     let this = to_object(vm, host, this)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         root_args(vm, args);
         let count = args.len() as u64;
-        if let Ok(count32) = u32::try_from(args.len())
-            && let Some(id) = this.as_object().filter(|&id| dense_mutable(vm, id))
+        if let Some(id) = this.as_object().filter(|&id| dense_mutable(vm, id))
+            && let Some(len) = dense_add(vm, id, args, prepend)?
         {
-            let len = array_len(vm, id);
-            if len
-                .checked_add(count32)
-                .is_some_and(|total| total <= MAX_DENSE_ARRAY_LEN)
-                && proto_range_clear(vm, id, len, count32)
-                && let Some(elements) = ensure_elements(vm, id)
-                && let Some(mut kind) = (match count32 {
-                    1 => vm.heap.elements.get_mut_at(elements, len),
-                    _ => vm.heap.elements.get_mut(elements),
-                })
-                && let Some(len) = array_ops::push_dense(&mut kind, args)
-            {
-                return Ok(Value::from_number(f64::from(len)));
-            }
+            return Ok(Value::from_number(f64::from(len)));
         }
         let len = length_of(vm, host, this)?;
         let new_len = len
             .checked_add(count)
             .filter(|&value| value <= MAX_SAFE_LENGTH)
             .ok_or_else(|| err(ErrorKind::TypeError, "Invalid array length"))?;
+        if prepend && count > 0 {
+            for from in (0..len).rev() {
+                copy_position(vm, host, this, from, from + count)?;
+            }
+        }
+        let base = if prepend { 0 } else { len };
         for (offset, &value) in args.iter().enumerate() {
-            put_at(vm, host, this, len + offset as u64, value)?;
+            put_at(vm, host, this, base + offset as u64, value)?;
         }
         write_length(vm, host, this, new_len)?;
         Ok(Value::from_number(new_len as f64))
     })
+}
+
+fn array_push(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    add_ends(vm, host, this, args, false)
+}
+
+fn array_unshift(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    add_ends(vm, host, this, args, true)
 }
 
 fn array_pop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> R<Value> {
@@ -712,8 +713,10 @@ fn array_pop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Va
         if let Some(id) = this.as_object().filter(|&id| dense_mutable(vm, id))
             && let Some(elements) = vm.heap.elements_of(id)
             && vm.heap.elements.get(elements).is_some_and(|kind| {
-                let last = kind.len().checked_sub(1).and_then(|last| kind.get(last));
-                !matches!(kind, ElementsKind::Sparse(_)) && last.is_none_or(|item| !item.is_empty())
+                !matches!(kind, ElementsKind::Sparse(_))
+                    && kind
+                        .get(kind.len().saturating_sub(1))
+                        .is_none_or(|item| !item.is_empty())
             })
             && let Some(mut kind) = vm.heap.elements.get_mut_to_pop(elements)
         {
@@ -755,87 +758,13 @@ fn array_shift(
         }
         let first = get_at(vm, host, this, 0)?;
         vm.root_temp(first);
-        shift_elements(vm, host, this, len)?;
+        for index in 1..len {
+            copy_position(vm, host, this, index, index - 1)?;
+        }
+        delete_at(vm, host, this, len - 1)?;
+        write_length(vm, host, this, len - 1)?;
         Ok(first)
     })
-}
-
-fn shift_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, len: u64) -> R<()> {
-    for index in 1..len {
-        if has_at(vm, host, target, index)? {
-            let value = get_at(vm, host, target, index)?;
-            put_at(vm, host, target, index - 1, value)?;
-        } else {
-            delete_at(vm, host, target, index - 1)?;
-        }
-    }
-    delete_at(vm, host, target, len - 1)?;
-    write_length(vm, host, target, len - 1)
-}
-
-fn array_unshift(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    let this = to_object(vm, host, this)?;
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        root_args(vm, args);
-        let count = args.len() as u64;
-        if let Ok(count32) = u32::try_from(args.len())
-            && let Some(id) = this.as_object().filter(|&id| dense_mutable(vm, id))
-        {
-            let len = array_len(vm, id);
-            vm.charge_work(u64::from(len) + count)?;
-            if let Some(total) = len.checked_add(count32)
-                && total <= MAX_DENSE_ARRAY_LEN
-                && proto_range_clear(vm, id, 0, total)
-                && let Some(elements) = ensure_elements(vm, id)
-                && let Some(mut kind) = vm.heap.elements.get_mut(elements)
-                && let Some(len) = array_ops::unshift_dense(&mut kind, args)
-            {
-                return Ok(Value::from_number(f64::from(len)));
-            }
-        }
-        let len = length_of(vm, host, this)?;
-        let new_len = len
-            .checked_add(count)
-            .filter(|&value| value <= MAX_SAFE_LENGTH)
-            .ok_or_else(|| err(ErrorKind::TypeError, "Invalid array length"))?;
-        unshift_elements(vm, host, this, len, count)?;
-        for (offset, &value) in args.iter().enumerate() {
-            put_at(vm, host, this, offset as u64, value)?;
-        }
-        write_length(vm, host, this, new_len)?;
-        Ok(Value::from_number(new_len as f64))
-    })
-}
-
-fn unshift_elements(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    len: u64,
-    count: u64,
-) -> R<()> {
-    if count == 0 {
-        return Ok(());
-    }
-    let mut cursor = len;
-    while cursor > 0 {
-        let from = cursor - 1;
-        let to = from + count;
-        if has_at(vm, host, target, from)? {
-            let value = get_at(vm, host, target, from)?;
-            put_at(vm, host, target, to, value)?;
-        } else {
-            delete_at(vm, host, target, to)?;
-        }
-        cursor -= 1;
-    }
-    Ok(())
 }
 
 pub(super) fn array_reverse(
@@ -859,34 +788,23 @@ pub(super) fn array_reverse(
         let middle = len / 2;
         while lower < middle {
             let upper = len - 1 - lower;
-            let low = if has_at(vm, host, this, lower)? {
-                let value = get_at(vm, host, this, lower)?;
+            let low = present_at(vm, host, this, lower)?;
+            if let Some(value) = low {
                 vm.root_temp(value);
-                Some(value)
-            } else {
-                None
-            };
-            let high = if has_at(vm, host, this, upper)? {
-                let value = get_at(vm, host, this, upper)?;
+            }
+            let high = present_at(vm, host, this, upper)?;
+            if let Some(value) = high {
                 vm.root_temp(value);
-                Some(value)
-            } else {
-                None
-            };
-            match (low, high) {
-                (Some(low), Some(high)) => {
-                    put_at(vm, host, this, lower, high)?;
-                    put_at(vm, host, this, upper, low)?;
-                }
-                (Some(low), None) => {
-                    delete_at(vm, host, this, lower)?;
-                    put_at(vm, host, this, upper, low)?;
-                }
-                (None, Some(high)) => {
-                    put_at(vm, host, this, lower, high)?;
-                    delete_at(vm, host, this, upper)?;
-                }
-                (None, None) => {}
+            }
+            if let Some(high) = high {
+                put_at(vm, host, this, lower, high)?;
+            } else if low.is_some() {
+                delete_at(vm, host, this, lower)?;
+            }
+            if let Some(low) = low {
+                put_at(vm, host, this, upper, low)?;
+            } else if high.is_some() {
+                delete_at(vm, host, this, upper)?;
             }
             lower += 1;
         }
@@ -949,32 +867,13 @@ fn array_copy_within(
         {
             return Ok(this);
         }
-        copy_within_generic(vm, host, this, start, target, count)?;
+        let backward = start < target && target < start + count;
+        for step in 0..count {
+            let offset = if backward { count - 1 - step } else { step };
+            copy_position(vm, host, this, start + offset, target + offset)?;
+        }
         Ok(this)
     })
-}
-
-fn copy_within_generic(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target_value: Value,
-    from: u64,
-    to: u64,
-    count: u64,
-) -> R<()> {
-    let backward = from < to && to < from + count;
-    if backward {
-        let mut cursor = count;
-        while cursor > 0 {
-            cursor -= 1;
-            copy_position(vm, host, target_value, from + cursor, to + cursor)?;
-        }
-        return Ok(());
-    }
-    for offset in 0..count {
-        copy_position(vm, host, target_value, from + offset, to + offset)?;
-    }
-    Ok(())
 }
 
 pub(super) fn copy_position(
@@ -984,11 +883,8 @@ pub(super) fn copy_position(
     from: u64,
     to: u64,
 ) -> R<()> {
-    if has_at(vm, host, target_value, from)? {
-        let value = get_at(vm, host, target_value, from)?;
-        put_at(vm, host, target_value, to, value)?;
-    } else {
-        delete_at(vm, host, target_value, to)?;
+    match present_at(vm, host, target_value, from)? {
+        Some(value) => put_at(vm, host, target_value, to, value),
+        None => delete_at(vm, host, target_value, to),
     }
-    Ok(())
 }
