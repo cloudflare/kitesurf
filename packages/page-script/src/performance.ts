@@ -724,7 +724,8 @@ export function installPerformanceTimeline(
       return entries.filter((entry) => {
         const record = entryState(entry);
         return (
-          record.name === wantedName && (wantedType === undefined || record.entryType === wantedType)
+          record.name === wantedName &&
+          (wantedType === undefined || record.entryType === wantedType)
         );
       });
     }
@@ -1102,7 +1103,8 @@ export function installPerformanceTimeline(
       return sortedEntries(state.timeline).filter((entry) => {
         const record = entryState(entry);
         return (
-          record.name === wantedName && (wantedType === undefined || record.entryType === wantedType)
+          record.name === wantedName &&
+          (wantedType === undefined || record.entryType === wantedType)
         );
       });
     }

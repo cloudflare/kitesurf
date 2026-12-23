@@ -2129,7 +2129,7 @@ export function installGlobals(
           EventTarget: ksGlobal.EventTarget,
           ...(win ? { windowTarget: win } : {}),
           onTimeOrigin: (timeOriginMs) => {
-            // rAF callbacks and document timelines read this so they share performance.now()'s base.
+            // Shared with rAF callbacks and document timelines as performance.now()'s base.
             ksInternals.pageTimeOriginMs = timeOriginMs;
           },
           reportException: (error) => {
