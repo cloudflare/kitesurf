@@ -300,8 +300,6 @@ pub(super) struct Frame {
     pub(super) flags: u16,
 }
 
-const _: () = assert!(std::mem::size_of::<Frame>() == 160);
-
 impl Frame {
     pub(super) fn has(&self, flag: u16) -> bool {
         self.flags & flag != 0

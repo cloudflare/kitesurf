@@ -341,6 +341,7 @@ impl Sweep<'_, '_> {
             height: size.height,
             margins,
             child: None,
+            auto_inline: false,
         };
         let placed = self.place_top(index, top);
         let y = (edge_top + placed) + shift;
