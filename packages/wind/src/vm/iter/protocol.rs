@@ -28,16 +28,25 @@ pub(super) fn returns_receiver(vm: &Vm, method: Value, receiver: Value) -> bool 
     same && receiver.is_object()
 }
 
-fn open_iterator(
+fn iterator_pair_from_method(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     method: Value,
     value: Value,
-) -> Result<Value, JsError> {
-    if returns_receiver(vm, method, value) {
-        return Ok(value);
+) -> Result<(Value, Value), JsError> {
+    let iterator = if returns_receiver(vm, method, value) {
+        value
+    } else {
+        vm.call_value(method, value, &[], host)?
+    };
+    if !iterator.is_object() {
+        return Err(not_an_object(vm, iterator, CHECK_ITERATOR));
     }
-    vm.call_value(method, value, &[], host)
+    let next = property::get_property(vm, host, iterator, Atom::NEXT)?;
+    if !property::is_callable(vm, next) {
+        return Err(value_not_a_function(vm, next));
+    }
+    Ok((iterator, next))
 }
 
 pub(super) fn iterator_pair(
@@ -48,15 +57,7 @@ pub(super) fn iterator_pair(
     let Some(method) = iterator_method(vm, host, value)? else {
         return Ok(None);
     };
-    let iterator = open_iterator(vm, host, method, value)?;
-    if !iterator.is_object() {
-        return Err(not_an_object(vm, iterator, CHECK_ITERATOR));
-    }
-    let next = property::get_property(vm, host, iterator, Atom::NEXT)?;
-    if !property::is_callable(vm, next) {
-        return Err(value_not_a_function(vm, next));
-    }
-    Ok(Some((iterator, next)))
+    Ok(Some(iterator_pair_from_method(vm, host, method, value)?))
 }
 
 /// Performs `GetIterator` and requires an object iterator with a callable `next`.
@@ -66,15 +67,7 @@ pub(crate) fn get_iterator(
     value: Value,
 ) -> Result<(Value, Value), JsError> {
     let method = iterator_method(vm, host, value)?.ok_or_else(|| value_not_iterable(vm, value))?;
-    let iterator = open_iterator(vm, host, method, value)?;
-    if !iterator.is_object() {
-        return Err(not_an_object(vm, iterator, CHECK_ITERATOR));
-    }
-    let next = property::get_property(vm, host, iterator, Atom::NEXT)?;
-    if !property::is_callable(vm, next) {
-        return Err(value_not_a_function(vm, next));
-    }
-    Ok((iterator, next))
+    iterator_pair_from_method(vm, host, method, value)
 }
 
 #[rustfmt::skip]

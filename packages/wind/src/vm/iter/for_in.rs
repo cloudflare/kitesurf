@@ -100,24 +100,23 @@ fn every_key(vm: &mut Vm, host: Host<'_>, source: Value) -> Result<Vec<Value>, J
                 keys.push(key);
             }
         }
-        let Some(proto) = prototype_of(vm, host, id)? else {
+        let proto = {
+            let header = vm.heap.header(id);
+            if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
+                crate::builtins::proxy::proxy_get_prototype_of(vm, host, id)?
+            } else if header.kind == ObjectKind::Host {
+                host.host_get_proto(vm, header.host_handle())?
+            } else {
+                header.proto
+            }
+        };
+        let Some(proto) = proto else {
             break;
         };
         current = Value::from_object(proto);
         vm.root_temp(current);
     }
     Ok(keys)
-}
-
-fn prototype_of(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> Result<Option<ObjectId>, JsError> {
-    let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
-        crate::builtins::proxy::proxy_get_prototype_of(vm, host, id)
-    } else if header.kind == ObjectKind::Host {
-        host.host_get_proto(vm, header.host_handle())
-    } else {
-        Ok(header.proto)
-    }
 }
 
 /// Starts a loop over an object whose names are all in shapes and dictionaries, and so are those
@@ -288,8 +287,7 @@ pub(super) fn for_in_next(
     let (target, cursor, list) = (read(TARGET), read(CURSOR), read(LIST));
     let list = list.as_object().and_then(|list| vm.heap.elements_of(list));
     let (Some(list), Some(cursor)) = (list, cursor.as_i32()) else {
-        let message = "invalid for-in state";
-        return Err(JsError::new(ErrorKind::InternalError, message));
+        return Err(internal_error("invalid for-in state"));
     };
     let shape = target.as_object().map(|id| vm.heap.shape_of(id).0 as i32);
     let listed = vm.heap.elements.get_elem(list, SHAPE);

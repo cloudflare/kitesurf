@@ -35,6 +35,12 @@ pub(crate) enum IteratorState {
 
 #[rustfmt::skip]
 fn type_error(message: &str) -> JsError { JsError::new(ErrorKind::TypeError, message) }
+fn internal_error(message: &str) -> JsError {
+    JsError::new(ErrorKind::InternalError, message)
+}
+fn stack_error() -> JsError {
+    JsError::new(ErrorKind::RangeError, crate::vm::call::ERR_MAX_STACK)
+}
 #[rustfmt::skip]
 fn iterator_atom() -> Atom { Atom::from_symbol(SYMBOL_ITERATOR) }
 const ITER_ROOT_SLOT: SymbolId = SymbolId(27);
@@ -133,7 +139,7 @@ pub(crate) fn get_iter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     source: Value,
-    instr_pc: u32,
+    _instr_pc: u32,
 ) -> Result<Value, JsError> {
     if let Some(id) = source.as_string() {
         return push_state(vm, host, IteratorState::String { id, index: 0 });
@@ -167,7 +173,6 @@ pub(crate) fn get_iter(
         );
     }
     let keys = property::own_enumerable_keys(vm, host, source)?;
-    let _ = instr_pc;
     push_state(vm, host, IteratorState::Keys { keys, index: 0 })
 }
 
@@ -181,10 +186,7 @@ pub(crate) fn iter_next(
         return for_in_next(vm, host, state);
     }
     let Some(state) = state_at_mut(vm, token) else {
-        return Err(JsError::new(
-            ErrorKind::InternalError,
-            "invalid iterator token",
-        ));
+        return Err(internal_error("invalid iterator token"));
     };
     match state {
         IteratorState::Done => Ok((Value::UNDEFINED, true)),
@@ -257,11 +259,7 @@ fn finish_state(vm: &mut Vm, token: Value) {
 
 /// Marks an iterator token closed.
 pub(crate) fn iter_close(vm: &mut Vm, token: Value) {
-    if let Some(index) = token_index(token)
-        && let Some(slot) = vm.iterators.get_mut(index)
-    {
-        *slot = Some(IteratorState::Done);
-    }
+    finish_state(vm, token);
 }
 
 #[derive(Clone, Copy)]
@@ -325,9 +323,6 @@ pub(super) enum StepError { Thrown(Value), Error(JsError) }
 pub(super) enum Delegation { Yield(Value), CompleteReturn(Value), ResumeBody(Value), Await { phase: DelegatePhase, value: Value } }
 pub(super) enum StepResult { Done(Value), Yield(Value), Raw(Value) }
 enum GenRun { Return(Value), Throw(Value), Error(JsError) }
-/// Where a resumed body stopped. What it yielded stays in the frame, because callers differ
-/// in what they make of it: generators build a result object, async generators subscribe.
-pub(super) enum Ran { Suspended, Returned(Value), Thrown(Value) }
 
 fn hidden_global(vm: &mut Vm, name: &str) -> Option<Value> { let atom = vm.atoms.intern(name); vm.global_binding(atom).map(|b| b.value) }
 pub(super) fn chunk_is_async(vm: &Vm, chunk: ChunkId) -> bool { vm.chunks.get(chunk).and_then(|e| e.as_resident()).is_some_and(|b| b.flags.has(ChunkFlags::ASYNC)) }
@@ -360,97 +355,92 @@ pub(super) fn set_saved_slot(vm: &mut Vm, payload: u32, index: usize, value: Val
         data.saved[index] = value;
     }
 }
+pub(super) fn set_suspended_slot(vm: &mut Vm, payload: u32, yielded: Value, await_value: Option<Value>) {
+    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
+        if data.saved.len() < GEN_META { data.saved.resize(GEN_META, Value::UNDEFINED); }
+        data.state = GeneratorState::SuspendedYield;
+        data.saved[META_YIELDED] = yielded;
+        if let Some(value) = await_value { data.saved[META_AWAIT] = value; }
+        data.saved[META_INITIAL] = Value::FALSE;
+        data.saved[META_YIELDSTAR] = Value::TRUE;
+    }
+}
+fn set_proto(vm: &mut Vm, id: ObjectId, proto: ObjectId) {
+    let mut header = vm.heap.header(id); header.proto = Some(proto);
+    vm.heap.set_header(id, &header); vm.heap.shapes.bump_proto_for_object(id);
+}
 fn is_default_function_proto(vm: &mut Vm, closure: ObjectId, proto_id: ObjectId) -> bool {
     let header = vm.heap.header(proto_id);
     if header.shape == ShapeId::DICT || header.proto != vm.intrinsics.object_proto { return false; }
-    let atom = vm.atoms.intern("constructor");
-    let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) else { return false; };
+    let Some(slot) = vm.heap.shapes.lookup(header.shape, Atom::CONSTRUCTOR) else { return false; };
     !slot.flags.is_accessor() && property::read_own_slot(vm, proto_id, header, slot.offset).as_object() == Some(closure)
 }
-fn generator_object_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId) -> Result<Option<ObjectId>, JsError> {
+fn generator_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId, async_gen: bool) -> Result<Option<ObjectId>, JsError> {
+    if async_gen {
+        let shared = hidden_global(vm, HIDDEN_ASYNC_PROTO).and_then(Value::as_object);
+        let own = property::get_property(vm, host, Value::from_object(closure), vm.atom_prototype).ok().and_then(Value::as_object);
+        if let Some(proto_id) = own && let Some(shared) = shared && vm.heap.header(proto_id).proto == vm.intrinsics.object_proto {
+            set_proto(vm, proto_id, shared);
+        }
+        return Ok(own.or(shared));
+    }
     let shared = { let a = vm.atoms.intern(GENERATOR_PROTO_GLOBAL); vm.global_binding(a).and_then(|b| b.value.as_object()) };
     let value = property::get_property(vm, host, Value::from_object(closure), vm.atom_prototype)?;
     let Some(proto_id) = value.as_object() else { return Ok(shared); };
     if let Some(shared_id) = shared && proto_id != shared_id && is_default_function_proto(vm, closure, proto_id) {
-        let mut header = vm.heap.header(proto_id); header.proto = Some(shared_id);
-        vm.heap.set_header(proto_id, &header); vm.heap.shapes.bump_proto_for_object(proto_id);
+        set_proto(vm, proto_id, shared_id);
     }
     Ok(Some(proto_id))
 }
-pub(super) fn create_generator(vm: &mut Vm, closure: ObjectId, argc: u16, meta: GenMeta, state: GeneratorState, regs: &[Value], proto_override: Option<ObjectId>) -> Result<Value, JsError> {
-    let saved = encode_saved(closure, argc, meta, regs);
-    let base = vm.enter_roots(); vm.root_temp(Value::from_object(closure));
-    for &value in &saved { vm.root_temp(value); }
-    let mut header = ObjHeader::new(ObjectKind::Generator); header.shape = ShapeId::EMPTY; header.proto = proto_override.or(vm.intrinsics.object_proto);
+/// Allocates the generator object and its record. The caller has opened a root frame that
+/// holds every live value in `saved`; the new object is rooted there until it returns.
+pub(super) fn alloc_generator(vm: &mut Vm, header: ObjHeader, state: GeneratorState, saved: Vec<Value>) -> Value {
     let id = vm.rooted_alloc_object(SlabClass::Class0, header);
     let value = Value::from_object(id); vm.root_temp(value);
-    let gen_raw = vm.heap.generators.alloc_raw(GeneratorData {
-        state,
-        saved,
-        saved_upvalues: Vec::new(),
-        queue: None,
-    });
-    let mut patched = vm.heap.header(id); patched.payload = u64::from(gen_raw); vm.heap.set_header(id, &patched);
-    vm.exit_roots(base); Ok(value)
+    let payload = vm.heap.generators.alloc_raw(GeneratorData { state, saved, saved_upvalues: Vec::new(), queue: None });
+    vm.heap.set_payload(id, u64::from(payload));
+    value
+}
+pub(super) fn create_generator(vm: &mut Vm, closure: ObjectId, argc: u16, meta: GenMeta, state: GeneratorState, regs: &[Value], proto_override: Option<ObjectId>) -> Result<Value, JsError> {
+    let saved = encode_saved(closure, argc, meta, regs);
+    let mut header = ObjHeader::new(ObjectKind::Generator); header.shape = ShapeId::EMPTY; header.proto = proto_override.or(vm.intrinsics.object_proto);
+    let base = vm.enter_roots();
+    for &value in &saved { vm.root_temp(value); }
+    let value = alloc_generator(vm, header, state, saved);
+    vm.exit_roots(base);
+    Ok(value)
 }
 
-fn patch_generator_proto(vm: &mut Vm, gen_id: ObjectId, proto: Option<ObjectId>) {
-    let mut header = vm.heap.header(gen_id); header.proto = proto.or(vm.intrinsics.object_proto);
-    vm.heap.set_header(gen_id, &header); vm.heap.shapes.bump_proto_for_object(gen_id);
-}
-fn async_generator_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId) -> Option<ObjectId> {
-    let shared = hidden_global(vm, HIDDEN_ASYNC_PROTO).and_then(Value::as_object);
-    let own = property::get_property(vm, host, Value::from_object(closure), vm.atom_prototype).ok().and_then(Value::as_object);
-    let Some(proto_id) = own else { return shared; };
-    if let Some(shared) = shared { let mut h = vm.heap.header(proto_id);
-        if h.proto == vm.intrinsics.object_proto { h.proto = Some(shared); vm.heap.set_header(proto_id, &h); vm.heap.shapes.bump_proto_for_object(proto_id); }
-    }
-    own
-}
-fn create_generator_for_call(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId, argc: u16, meta: GenMeta, state: GeneratorState, regs: &[Value]) -> Result<Value, JsError> {
-    let header = vm.heap.header(closure);
-    let async_gen = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk).is_some_and(|chunk| chunk_is_async(vm, chunk));
-    if async_gen {
-        let proto = async_generator_proto(vm, host, closure);
-        let generator_value = create_generator(vm, closure, argc, meta, state, regs, proto)?;
-        return Ok(async_gen::make_async(vm, generator_value));
-    }
-    let proto = generator_object_proto(vm, host, closure)?;
-    create_generator(vm, closure, argc, meta, state, regs, proto)
-}
 pub(super) fn empty_meta(pc: u32) -> GenMeta { GenMeta { pc, reg: 0, yielded: Value::UNDEFINED, delegate: Value::UNDEFINED, next: Value::UNDEFINED, yieldstar: false, initial: false, awaiting: false, phase: DelegatePhase::None } }
 
 /// Creates a suspended-start generator object after evaluating its parameter prologue.
 pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId, this: Value, args: &[Value], argc: u16, guarded: bool) -> Result<Value, JsError> {
     if let Some(generator) = create::create_plain(vm, closure, this, args, argc) { return Ok(generator); }
     let header = vm.heap.header(closure);
-    let chunk = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk).ok_or_else(|| JsError::new(ErrorKind::InternalError, "closure has no chunk"))?;
+    let chunk = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk).ok_or_else(|| internal_error("closure has no chunk"))?;
     let max_regs = chunk_max_regs(vm, chunk).max(args.len() + 1);
     let mut regs = vec![Value::UNDEFINED; max_regs];
     regs[0] = this;
     for (index, &arg) in args.iter().enumerate() { regs[index + 1] = arg; }
     let async_gen = chunk_is_async(vm, chunk);
-    let prologue = super::iter_gen::prologue_of(vm, chunk).ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator chunk is not resident"))?;
+    let prologue = super::iter_gen::prologue_of(vm, chunk).ok_or_else(|| internal_error("generator chunk is not resident"))?;
     let base = vm.enter_roots();
     vm.root_temp(Value::from_object(closure)); vm.root_temp(this);
     for &arg in args { vm.root_temp(arg); }
     let outcome = (|| -> Result<Value, JsError> {
         if prologue.end == 0 {
-            return create_generator_for_call(vm, host, closure, argc, empty_meta(0), GeneratorState::SuspendedStart, &regs);
+            let proto = generator_proto(vm, host, closure, async_gen)?;
+            let generator = create_generator(vm, closure, argc, empty_meta(0), GeneratorState::SuspendedStart, &regs, proto)?;
+            return Ok(if async_gen { async_gen::make_async(vm, generator) } else { generator });
         }
         let gen_value = create_generator(vm, closure, argc, empty_meta(prologue.end), GeneratorState::SuspendedStart, &regs, None)?;
-        let gen_id = gen_value.as_object().ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator value is not an object"))?;
+        let gen_id = gen_value.as_object().ok_or_else(|| internal_error("generator value is not an object"))?;
         vm.root_temp(gen_value);
         let prologue_chunk = super::iter_gen::prologue_chunk(vm, chunk, prologue)?;
         super::iter_gen::run_prologue_frame(vm, host, closure, prologue_chunk, gen_id, this, args, guarded)?;
-        if async_gen {
-            let proto = async_generator_proto(vm, host, closure);
-            patch_generator_proto(vm, gen_id, proto);
-            return Ok(async_gen::make_async(vm, gen_value));
-        }
-        let proto = generator_object_proto(vm, host, closure)?;
-        patch_generator_proto(vm, gen_id, proto);
-        Ok(gen_value)
+        let proto = generator_proto(vm, host, closure, async_gen)?;
+        if let Some(proto) = proto.or(vm.intrinsics.object_proto) { set_proto(vm, gen_id, proto); }
+        Ok(if async_gen { async_gen::make_async(vm, gen_value) } else { gen_value })
     })();
     vm.exit_roots(base);
     outcome
@@ -502,19 +492,6 @@ pub(super) fn user_call(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callee: Value
     vm.call_value(callee, this, args, host).map_err(|error| step_error(vm, error))
 }
 
-fn async_from_sync(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value, next: Value) -> Result<Value, JsError> {
-    let Some(create) = hidden_global(vm, "\0ks_async_from_sync_create") else {
-        return Err(JsError::new(ErrorKind::InternalError, "async from sync helper missing"));
-    };
-    let base = vm.enter_roots();
-    vm.root_temp(create);
-    vm.root_temp(iterator);
-    vm.root_temp(next);
-    let outcome = vm.call_value(create, Value::UNDEFINED, &[iterator, next], host);
-    vm.exit_roots(base);
-    outcome
-}
-
 fn iterator_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value) -> Result<Value, StepError> {
     let base = vm.enter_roots(); vm.root_temp(iterator);
     let outcome = (|| -> Result<Value, StepError> {
@@ -528,7 +505,7 @@ fn iterator_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value) -> 
 pub(super) fn iterator_from(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, async_gen: bool) -> Result<(Value, Value), StepError> {
     if async_gen {
         let method = user_get(vm, host, value, Value::from_symbol(SYMBOL_ASYNC_ITERATOR))?;
-        if !method.is_undefined() && !method.is_null() {
+        if !method.is_nullish() {
             if !property::is_callable(vm, method) { return Err(StepError::Error(type_error("@@asyncIterator is not callable"))); }
             let iterator = user_call(vm, host, method, value, &[])?;
             if !iterator.is_object() { return Err(StepError::Error(known_error::not_an_object(vm, iterator, CHECK_ASYNC_ITERATOR))); }
@@ -537,27 +514,48 @@ pub(super) fn iterator_from(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Va
         }
     }
     let method = user_get(vm, host, value, Value::from_symbol(SYMBOL_ITERATOR))?;
-    if method.is_undefined() || method.is_null() { return Err(StepError::Error(known_error::value_not_iterable(vm, value))); }
-    if !property::is_callable(vm, method) { return Err(StepError::Error(known_error::value_not_iterable(vm, value))); }
+    if method.is_nullish() || !property::is_callable(vm, method) { return Err(StepError::Error(known_error::value_not_iterable(vm, value))); }
     let iterator = if returns_receiver(vm, method, value) { value } else { user_call(vm, host, method, value, &[])? };
     if !iterator.is_object() { return Err(StepError::Error(known_error::not_an_object(vm, iterator, CHECK_ITERATOR))); }
     let next = iterator_next(vm, host, iterator)?;
     if async_gen {
-        let wrapper = async_from_sync(vm, host, iterator, next).map_err(StepError::Error)?;
+        let Some(create) = hidden_global(vm, "\0ks_async_from_sync_create") else {
+            return Err(StepError::Error(internal_error("async from sync helper missing")));
+        };
+        let base = vm.enter_roots();
+        vm.root_temp(create);
+        vm.root_temp(iterator);
+        vm.root_temp(next);
+        let wrapper = vm.call_value(create, Value::UNDEFINED, &[iterator, next], host);
+        vm.exit_roots(base);
+        let wrapper = wrapper.map_err(StepError::Error)?;
         let wrapper_next = iterator_next(vm, host, wrapper)?;
         return Ok((wrapper, wrapper_next));
     }
     Ok((iterator, next))
 }
 
-fn step_result(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, result: Value) -> Result<StepResult, StepError> {
+pub(super) fn step_result(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, result: Value, async_gen: bool) -> Result<StepResult, StepError> {
     let base = vm.enter_roots(); vm.root_temp(result);
     let outcome = (|| -> Result<StepResult, StepError> {
-        if !result.is_object() { return Err(StepError::Error(known_error::not_an_object(vm, result, CHECK_STEP_RESULT))); }
+        if !result.is_object() {
+            let error = if async_gen {
+                type_error("iterator result is not an object")
+            } else {
+                known_error::not_an_object(vm, result, CHECK_STEP_RESULT)
+            };
+            return Err(StepError::Error(error));
+        }
+        if async_gen {
+            let done_key = crate::builtins::sval(vm, "done");
+            let done = user_get(vm, host, result, done_key)?;
+            let value_key = crate::builtins::sval(vm, "value");
+            let value = user_get(vm, host, result, value_key)?;
+            return Ok(if ops::to_boolean(vm, done) { StepResult::Done(value) } else { StepResult::Yield(value) });
+        }
         let done = named_get(vm, host, result, Atom::DONE)?;
         if ops::to_boolean(vm, done) {
-            let value = named_get(vm, host, result, Atom::VALUE)?;
-            return Ok(StepResult::Done(value));
+            return Ok(StepResult::Done(named_get(vm, host, result, Atom::VALUE)?));
         }
         Ok(StepResult::Raw(result))
     })();
@@ -566,12 +564,13 @@ fn step_result(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, result: Value) -> Resu
 
 enum StartDelegation { Done(Value), Yield { iterator: Value, next: Value, result: Value } }
 
-fn start_delegation(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<StartDelegation, StepError> {
-    let (iterator, next) = iterator_from(vm, host, value, false)?;
+fn start_delegation(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, async_gen: bool) -> Result<StartDelegation, StepError> {
+    let (iterator, next) = iterator_from(vm, host, value, async_gen)?;
     let base = vm.enter_roots(); vm.root_temp(iterator); vm.root_temp(next);
     let outcome = (|| {
         let result = user_call(vm, host, next, iterator, &[Value::UNDEFINED])?; vm.root_temp(result);
-        match step_result(vm, host, result)? {
+        if async_gen { return Ok(StartDelegation::Yield { iterator, next, result }); }
+        match step_result(vm, host, result, false)? {
             StepResult::Done(value) => Ok(StartDelegation::Done(value)),
             StepResult::Raw(result) => Ok(StartDelegation::Yield { iterator, next, result }),
             StepResult::Yield(_) => unreachable!(),
@@ -596,9 +595,13 @@ fn suspend_prologue(vm: &mut Vm, frame: CallFrame) -> ExtOutcome {
     let Some(gen_id) = gen_id else { return ExtOutcome::Unhandled; };
     let regs = generate_saved_regs(vm, frame);
     let payload = vm.heap.header(gen_id).payload as u32;
-    let old = match vm.heap.generators.get_raw(payload) { Some(data) => data.saved.clone(), None => return ExtOutcome::Unhandled };
-    let Some(closure_id) = saved_get(&old, META_CLOSURE).as_object() else { return ExtOutcome::Unhandled; };
-    let saved = encode_saved(closure_id, saved_argc(&old), saved_meta(&old), &regs);
+    let (closure_id, argc, meta) = {
+        let Some(data) = vm.heap.generators.get_raw(payload) else { return ExtOutcome::Unhandled; };
+        let old = &data.saved;
+        let Some(closure_id) = saved_get(old, META_CLOSURE).as_object() else { return ExtOutcome::Unhandled; };
+        (closure_id, saved_argc(old), saved_meta(old))
+    };
+    let saved = encode_saved(closure_id, argc, meta, &regs);
     let saved_upvalues = crate::vm::upvalue::suspend_upvalues(vm, frame.reg_base);
     if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
         data.saved = saved;
@@ -623,31 +626,21 @@ pub(crate) fn handle_await(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Val
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_suspend(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, dest: usize, dest_reg: u16, delegate: bool, awaiting: bool, instr_pc: u32) -> ExtOutcome {
+fn handle_suspend(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, dest: usize, dest_reg: u16, delegate: bool, mut awaiting: bool, instr_pc: u32) -> ExtOutcome {
     let Some(frame) = vm.frames.last().copied() else { return ExtOutcome::Unhandled; };
     if vm.chunks.get(frame.chunk).and_then(|e| e.as_resident()).is_some_and(|b| b.flags.has(super::iter_gen::PROLOGUE_CHUNK_FLAG)) { return suspend_prologue(vm, frame); }
     let async_gen = chunk_is_async(vm, frame.chunk);
     let base = vm.enter_roots(); vm.root_temp(value);
     let mut yielded = value; let mut delegate_value = Value::UNDEFINED; let mut next_value = Value::UNDEFINED; let mut yieldstar = false;
-    let mut awaiting = awaiting;
     let mut phase = DelegatePhase::None;
     if delegate {
-        if async_gen {
-            match delegate::start_delegation_async(vm, host, value) {
-                Err(error) => { vm.exit_roots(base); return raise_step_error(vm, instr_pc, error); }
-                Ok((iterator, next, result)) => {
-                    delegate_value = iterator; next_value = next; yielded = result; yieldstar = true; awaiting = true; phase = DelegatePhase::NextResult;
-                    vm.root_temp(delegate_value); vm.root_temp(next_value); vm.root_temp(yielded);
-                }
-            }
-        } else {
-            match start_delegation(vm, host, value) {
-                Err(error) => { vm.exit_roots(base); return raise_step_error(vm, instr_pc, error); }
-                Ok(StartDelegation::Done(result)) => { vm.exit_roots(base); if let Some(slot) = vm.regs.get_mut(dest) { *slot = result; } return ExtOutcome::Continue; }
-                Ok(StartDelegation::Yield { iterator, next, result }) => {
-                    delegate_value = iterator; next_value = next; yielded = result; yieldstar = true;
-                    vm.root_temp(delegate_value); vm.root_temp(next_value); vm.root_temp(yielded);
-                }
+        match start_delegation(vm, host, value, async_gen) {
+            Err(error) => { vm.exit_roots(base); return raise_step_error(vm, instr_pc, error); }
+            Ok(StartDelegation::Done(result)) => { vm.exit_roots(base); if let Some(slot) = vm.regs.get_mut(dest) { *slot = result; } return ExtOutcome::Continue; }
+            Ok(StartDelegation::Yield { iterator, next, result }) => {
+                delegate_value = iterator; next_value = next; yielded = result; yieldstar = true;
+                if async_gen { awaiting = true; phase = DelegatePhase::NextResult; }
+                vm.root_temp(delegate_value); vm.root_temp(next_value); vm.root_temp(yielded);
             }
         }
     } else { vm.root_temp(yielded); }
@@ -660,7 +653,7 @@ fn handle_suspend(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, dest:
     }
     let regs = generate_saved_regs(vm, frame);
     let initial = GenMeta { initial: true, ..meta };
-    let proto = match generator_object_proto(vm, host, frame.closure) {
+    let proto = match generator_proto(vm, host, frame.closure, false) {
         Ok(p) => p, Err(error) => { vm.exit_roots(base); return raise_step_error(vm, instr_pc, StepError::Error(error)); }
     };
     let gen_value = match create_generator(vm, frame.closure, frame.argc, initial, GeneratorState::SuspendedYield, &regs, proto) {
@@ -701,51 +694,11 @@ fn saved_is_async(vm: &Vm, saved: &[Value]) -> bool {
     chunk_is_async(vm, chunk)
 }
 
-fn delegate_op(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, meta: &GenMeta, op: GenOp, sent: Value, async_gen: bool) -> Result<Delegation, StepError> {
-    if async_gen { return delegate::delegate_op_async(vm, host, meta, op, sent); }
-    let base = vm.enter_roots();
-    vm.root_temp(meta.delegate); vm.root_temp(meta.next); vm.root_temp(sent);
-    let outcome = (|| {
-        let (result, complete) = match op {
-            GenOp::Next => (user_call(vm, host, meta.next, meta.delegate, &[sent])?, false),
-            GenOp::Return => {
-                let key = crate::builtins::sval(vm, "return");
-                let method = user_get(vm, host, meta.delegate, key)?;
-                if method.is_undefined() || method.is_null() { return Ok(Delegation::CompleteReturn(sent)); }
-                (user_call(vm, host, method, meta.delegate, &[sent])?, true)
-            }
-            GenOp::Throw => {
-                let key = crate::builtins::sval(vm, "throw");
-                let method = user_get(vm, host, meta.delegate, key)?;
-                if method.is_undefined() || method.is_null() {
-                    let rkey = crate::builtins::sval(vm, "return"); let ret = user_get(vm, host, meta.delegate, rkey)?;
-                    if !ret.is_undefined() && !ret.is_null() {
-                        let r = user_call(vm, host, ret, meta.delegate, &[])?;
-                        if !r.is_object() { return Err(StepError::Error(type_error("iterator return result is not an object"))); }
-                    }
-                    return Err(StepError::Error(type_error("iterator does not have a throw method")));
-                }
-                (user_call(vm, host, method, meta.delegate, &[sent])?, false)
-            }
-        };
-        vm.root_temp(result);
-        match step_result(vm, host, result)? {
-            StepResult::Done(v) => Ok(if complete { Delegation::CompleteReturn(v) } else { Delegation::ResumeBody(v) }),
-            StepResult::Raw(r) => Ok(Delegation::Yield(r)),
-            StepResult::Yield(_) => unreachable!(),
-        }
-    })();
-    vm.exit_roots(base); outcome
-}
-
 fn run_generator_loop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, guarded: bool) -> GenRun {
     if guarded { return run_generator_loop_inner(vm, host); }
     let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
         crate::vm::call::pop_frame_for_unwind(vm);
-        return GenRun::Error(JsError::new(
-            ErrorKind::RangeError,
-            crate::vm::call::ERR_MAX_STACK,
-        ));
+        return GenRun::Error(stack_error());
     };
     let vm = &mut *guard.vm;
     if let Some(frame) = vm.frames.last_mut() { frame.flags |= FRAME_IS_GUARDED; }
@@ -777,7 +730,7 @@ pub(super) fn suspension(vm: &Vm, payload: u32) -> Option<Suspension> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: ObjectId, payload: u32, mut saved: Vec<Value>, meta: GenMeta, deliver: Option<Value>, inject: Option<StepError>, write_reg: bool, guarded: bool) -> Result<Ran, JsError> {
+pub(super) fn resume_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: ObjectId, payload: u32, mut saved: Vec<Value>, meta: GenMeta, deliver: Option<Value>, inject: Option<StepError>, write_reg: bool, guarded: bool) -> Result<Result<Value, Value>, JsError> {
     let closure_id = saved_get(&saved, META_CLOSURE).as_object().ok_or_else(|| type_error("invalid generator closure"))?;
     let argc = saved_argc(&saved);
     let regs_slice = saved.get_mut(GEN_META..).unwrap_or_default();
@@ -811,57 +764,37 @@ pub(super) fn run_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_
         };
         if matches!(outcome, OpResult::Unhandled) {
             complete_generator(vm, payload);
-            if let Some(v) = vm.pending_throw.take() { vm.pending_error = None; return Ok(Ran::Thrown(v)); }
+            if let Some(v) = vm.pending_throw.take() { vm.pending_error = None; return Ok(Err(v)); }
             if let Some(e) = vm.pending_error.take() { return Err(e); }
-            return Ok(Ran::Thrown(Value::UNDEFINED));
+            return Ok(Err(Value::UNDEFINED));
         }
     }
     match run_generator_loop(vm, host, guarded) {
         GenRun::Return(value) => {
             let state = vm.heap.generators.get_raw(payload).map(|d| d.state).unwrap_or(GeneratorState::Completed);
-            if state == GeneratorState::SuspendedYield { return Ok(Ran::Suspended); }
-            complete_generator(vm, payload); Ok(Ran::Returned(value))
+            if state == GeneratorState::SuspendedYield {
+                if is_async_frame(vm, payload) { return Ok(Ok(Value::UNDEFINED)); }
+                let data = vm.heap.generators.get_raw(payload);
+                let yielded = data.map(|d| saved_get(&d.saved, META_YIELDED)).unwrap_or(Value::UNDEFINED);
+                let raw = data.and_then(|d| saved_get(&d.saved, META_YIELDSTAR).as_bool()).unwrap_or(false);
+                return if raw { Ok(Ok(yielded)) } else { gen_result(vm, yielded, false).map(Ok) };
+            }
+            complete_generator(vm, payload);
+            done_result(vm, payload, value).map(Ok)
         }
-        GenRun::Throw(value) => { complete_generator(vm, payload); Ok(Ran::Thrown(value)) }
+        GenRun::Throw(value) => { complete_generator(vm, payload); Ok(Err(value)) }
         GenRun::Error(error) => { complete_generator(vm, payload); Err(error) }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn resume_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: ObjectId, payload: u32, saved: Vec<Value>, meta: GenMeta, deliver: Option<Value>, inject: Option<StepError>, write_reg: bool, guarded: bool) -> Result<Result<Value, Value>, JsError> {
-    match run_generator_body(vm, host, gen_id, payload, saved, meta, deliver, inject, write_reg, guarded)? {
-        Ran::Suspended if is_async_frame(vm, payload) => Ok(Ok(Value::UNDEFINED)),
-        Ran::Suspended => {
-            let data = vm.heap.generators.get_raw(payload);
-            let yielded = data.map(|d| saved_get(&d.saved, META_YIELDED)).unwrap_or(Value::UNDEFINED);
-            let raw = data.and_then(|d| saved_get(&d.saved, META_YIELDSTAR).as_bool()).unwrap_or(false);
-            if raw { Ok(Ok(yielded)) } else { gen_result(vm, yielded, false).map(Ok) }
-        }
-        Ran::Returned(value) => done_result(vm, payload, value).map(Ok),
-        Ran::Thrown(value) => Ok(Err(value)),
-    }
-}
-
-fn pending_result(vm: &mut Vm, _payload: u32, saved: &[Value]) -> Result<Value, JsError> {
+fn pending_result(vm: &mut Vm, saved: &[Value]) -> Result<Value, JsError> {
     let yielded = saved_get(saved, META_YIELDED);
     if saved_get(saved, META_YIELDSTAR).as_bool().unwrap_or(false) { return Ok(yielded); }
     gen_result(vm, yielded, false)
 }
 fn suspend_delegate(vm: &mut Vm, payload: u32, result: Value) -> Value {
-    if let Some(mut d) = vm.heap.generators.get_raw_mut(payload) {
-        d.state = GeneratorState::SuspendedYield;
-        if d.saved.len() < GEN_META { d.saved.resize(GEN_META, Value::UNDEFINED); }
-        d.saved[META_YIELDED] = result; d.saved[META_INITIAL] = Value::FALSE; d.saved[META_YIELDSTAR] = Value::TRUE;
-    }
+    set_suspended_slot(vm, payload, result, None);
     result
-}
-
-fn generator_core_step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, op: GenOp, sent: Value, guarded: bool) -> Result<Result<Value, Value>, JsError> {
-    let gen_id = this.as_object().filter(|id| vm.heap.kind_of(*id) == ObjectKind::Generator).ok_or_else(|| type_error("Generator method called on incompatible receiver"))?;
-    let payload = vm.heap.header(gen_id).payload as u32;
-    if is_async_frame(vm, payload) { return Err(type_error("Generator method called on incompatible receiver")); }
-    resume::open_array_delegate(vm, host, payload)?;
-    step_frame(vm, host, gen_id, op, sent, guarded)
 }
 
 pub(super) fn step_frame(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: ObjectId, op: GenOp, sent: Value, guarded: bool) -> Result<Result<Value, Value>, JsError> {
@@ -885,7 +818,7 @@ pub(super) fn step_frame(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: Obje
     }
     if saved_get(&saved, META_INITIAL).as_bool().unwrap_or(false) {
         return match op {
-            GenOp::Next => { set_saved_slot(vm, payload, META_INITIAL, Value::FALSE); pending_result(vm, payload, &saved).map(Ok) }
+            GenOp::Next => { set_saved_slot(vm, payload, META_INITIAL, Value::FALSE); pending_result(vm, &saved).map(Ok) }
             GenOp::Return => { complete_generator(vm, payload); gen_result(vm, sent, true).map(Ok) }
             GenOp::Throw => { complete_generator(vm, payload); Ok(Err(sent)) }
         };
@@ -896,7 +829,7 @@ pub(super) fn step_frame(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: Obje
         // The iterator can call this generator, which is running as far as the page can tell.
         // All ways to go on from here set another state.
         if let Some(mut d) = vm.heap.generators.get_raw_mut_same_bytes(payload) { d.state = GeneratorState::Executing; }
-        match delegate_op(vm, host, &meta, op, sent, async_gen) {
+        match delegate::delegate_op(vm, host, &meta, op, sent, async_gen) {
             Ok(Delegation::Yield(r)) => return Ok(Ok(suspend_delegate(vm, payload, r))),
             Ok(Delegation::CompleteReturn(v)) => returning = Some(v),
             Ok(Delegation::ResumeBody(v)) => { deliver = Some(v); write_reg = true; }
@@ -905,7 +838,7 @@ pub(super) fn step_frame(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: Obje
         }
     } else {
         match op {
-            GenOp::Next => { if state == GeneratorState::SuspendedYield { deliver = Some(sent); } else { write_reg = false; } }
+            GenOp::Next => { if state == GeneratorState::SuspendedYield { deliver = Some(sent); } }
             GenOp::Return => returning = Some(sent),
             GenOp::Throw => {
                 if state == GeneratorState::SuspendedStart { complete_generator(vm, payload); return Ok(Err(sent)); }
@@ -929,7 +862,13 @@ pub(crate) fn generator_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: 
     let base = vm.enter_roots(); vm.root_temp(this); vm.root_temp(sent);
     // The frame that calls this may have a guard for its own loop, which says nothing about the
     // stack that another generator needs.
-    let outcome = generator_core_step(vm, host, this, op, sent, false);
+    let outcome = (|| {
+        let gen_id = this.as_object().filter(|id| vm.heap.kind_of(*id) == ObjectKind::Generator).ok_or_else(|| type_error("Generator method called on incompatible receiver"))?;
+        let payload = vm.heap.header(gen_id).payload as u32;
+        if is_async_frame(vm, payload) { return Err(type_error("Generator method called on incompatible receiver")); }
+        resume::open_array_delegate(vm, host, payload)?;
+        step_frame(vm, host, gen_id, op, sent, false)
+    })();
     vm.exit_roots(base);
     outcome?.map_err(|thrown| crate::vm::exception::thrown_to_error(vm, host, thrown))
 }

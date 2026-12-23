@@ -13,9 +13,7 @@ use crate::builtins::promise::{
 use crate::builtins::with_roots;
 use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_bx, decode_op};
 use crate::heap::Reaction;
-use crate::vm::call::{
-    ERR_MAX_STACK, pop_frame_cleanup, pop_frame_for_unwind, push_invoke_frame, push_suspended,
-};
+use crate::vm::call::{pop_frame_cleanup, pop_frame_for_unwind, push_invoke_frame, push_suspended};
 use crate::vm::cold_ops::error_outcome;
 use crate::vm::exception::raise_throw;
 use crate::vm::frame::FRAME_IS_ASYNC;
@@ -47,10 +45,6 @@ struct Waiting {
     source: usize,
     dest: u8,
     in_use: usize,
-}
-
-fn stack_error() -> JsError {
-    JsError::new(ErrorKind::RangeError, ERR_MAX_STACK)
 }
 
 fn waiting_at(vm: &Vm, frame: CallFrame) -> Option<Waiting> {
@@ -133,24 +127,13 @@ fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callers: usize, task: Option<T
     if vm.frames.len() <= callers {
         return Turn::Return(value);
     }
-    let frame = vm.frames.last().copied();
-    match frame.and_then(|frame| Some((frame, waiting_at(vm, frame)?))) {
-        Some((frame, waiting)) => park(vm, frame, &waiting, task),
+    let Some(frame) = vm.frames.last().copied() else {
+        return failure(vm, callers);
+    };
+    match waiting_at(vm, frame) {
+        Some(waiting) => park(vm, frame, &waiting, task),
         None => failure(vm, callers),
     }
-}
-
-/// Creates what a function needs once it waits. Both objects stay rooted in the root frame of
-/// the caller, as nothing refers to them yet.
-fn new_task(vm: &mut Vm) -> Task {
-    let promise = new_promise(vm);
-    vm.root_temp(Value::from_object(promise));
-    let index = vm.heap.generators.alloc_raw(GeneratorData::default());
-    let mut header = ObjHeader::new(ObjectKind::Generator);
-    header.payload = u64::from(index);
-    let record = vm.rooted_alloc_object(SlabClass::Class0, header);
-    vm.root_temp(Value::from_object(record));
-    Task { record, promise }
 }
 
 /// Moves the registers of a waiting function to its record and removes the frame. Registers
@@ -162,7 +145,16 @@ fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) ->
     vm.root_temp(operand);
     // Creating the record can collect garbage. The frame still has all registers then, and once
     // it is gone nothing here allocates an object.
-    let task = task.unwrap_or_else(|| new_task(vm));
+    let task = task.unwrap_or_else(|| {
+        let promise = new_promise(vm);
+        vm.root_temp(Value::from_object(promise));
+        let index = vm.heap.generators.alloc_raw(GeneratorData::default());
+        let mut header = ObjHeader::new(ObjectKind::Generator);
+        header.payload = u64::from(index);
+        let record = vm.rooted_alloc_object(SlabClass::Class0, header);
+        vm.root_temp(Value::from_object(record));
+        Task { record, promise }
+    });
     let index = vm.heap.kind_payload_of(task.record).1;
     let end = (base + waiting.in_use).min(frame.reg_end as usize);
     let captures = vm.open_upvals_top > frame.reg_base;
@@ -197,7 +189,6 @@ fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) ->
 /// Makes a waiting function the top frame again and returns the register for the awaited
 /// value. The record keeps its list, since most functions that wait do so more than once.
 fn unpark(vm: &mut Vm, record: ObjectId) -> Result<usize, JsError> {
-    let internal = |message| JsError::new(ErrorKind::InternalError, message);
     let index = vm.heap.kind_payload_of(record).1;
     let data = vm.heap.generators.get_raw(index);
     let position = data.and_then(|data| match *data.saved.as_slice() {
@@ -205,7 +196,7 @@ fn unpark(vm: &mut Vm, record: ObjectId) -> Result<usize, JsError> {
         _ => None,
     });
     let Some((closure, pc, rest)) = position else {
-        return Err(internal("async function is not waiting"));
+        return Err(internal_error("async function is not waiting"));
     };
     let base = vm.register_top();
     let place = Place {
@@ -214,7 +205,7 @@ fn unpark(vm: &mut Vm, record: ObjectId) -> Result<usize, JsError> {
         ..Place::new(base, (rest >> 8) as usize)
     };
     let Some(frame) = push_suspended(vm, closure, place) else {
-        return Err(internal("chunk is not resident"));
+        return Err(internal_error("chunk is not resident"));
     };
     let mut captures = false;
     if let Some(mut data) = vm.heap.generators.get_raw_mut(index) {
@@ -252,7 +243,14 @@ fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, task: Option<Task>, turn: T
     vm.root_temp(value);
     let promise = match task {
         Some(Task { record, promise }) => {
-            release(vm, record);
+            // Free what the record holds now, before the next collection counts it as in use.
+            let index = vm.heap.kind_payload_of(record).1;
+            if let Some(mut data) = vm.heap.generators.get_raw_mut(index) {
+                *data = GeneratorData {
+                    state: GeneratorState::Completed,
+                    ..GeneratorData::default()
+                };
+            }
             promise
         }
         None => new_promise(vm),
@@ -263,18 +261,6 @@ fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, task: Option<Task>, turn: T
         Err(reason) => reject_promise(vm, host, promise, reason),
     }
     promise
-}
-
-/// Frees what the record of a function holds as soon as the function has ended. The next
-/// collection may be far away, and until then the lists would count as memory in use.
-fn release(vm: &mut Vm, record: ObjectId) {
-    let index = vm.heap.kind_payload_of(record).1;
-    if let Some(mut data) = vm.heap.generators.get_raw_mut(index) {
-        *data = GeneratorData {
-            state: GeneratorState::Completed,
-            ..GeneratorData::default()
-        };
-    }
 }
 
 /// Continues a function whose awaited promise settled. The job that calls this has opened
@@ -329,8 +315,7 @@ pub(crate) fn call_async_fn(
     let vm = &mut *guard.vm;
     let data = vm.heap.closures.get_raw(vm.heap.kind_payload_of(closure).1);
     let Some(chunk) = data.and_then(|data| data.chunk) else {
-        let message = "closure has no chunk";
-        return Err(JsError::new(ErrorKind::InternalError, message));
+        return Err(internal_error("closure has no chunk"));
     };
     with_roots(vm, |vm| {
         let turn = VmRunGuard::run(vm, |vm| -> Result<Turn, JsError> {

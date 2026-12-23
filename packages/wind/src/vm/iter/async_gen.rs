@@ -15,36 +15,29 @@ use crate::vm::{VmRunGuard, caught_value};
 /// Why the body stopped. Values that `yield*` passes on are kept apart, because only an
 /// ordinary `yield` awaits its operand.
 enum Stop {
-    Await(Value),
-    Yield(Value),
+    Wait(AsyncStage, Value),
     Delegated(Value),
-    Return(Value),
-    Throw(Value),
-}
-
-fn queue(vm: &Vm, generator: ObjectId) -> Option<&AsyncQueue> {
-    let payload = vm.heap.header(generator).payload as u32;
-    vm.heap.generators.get_raw(payload)?.queue.as_deref()
-}
-
-/// Changes the queue through a closure, because the arena counts the buffers of a record
-/// again when its borrow ends, and that has to happen before the VM is used for more.
-fn update_queue<T>(
-    vm: &mut Vm,
-    generator: ObjectId,
-    change: impl FnOnce(&mut AsyncQueue) -> T,
-) -> Option<T> {
-    let payload = vm.heap.header(generator).payload as u32;
-    let mut data = vm.heap.generators.get_raw_mut(payload)?;
-    data.queue.as_deref_mut().map(change)
+    Done(Result<Value, Value>),
 }
 
 fn set_state(vm: &mut Vm, generator: ObjectId, state: AsyncState) {
-    update_queue(vm, generator, |queue| queue.state = state);
+    let payload = vm.heap.header(generator).payload as u32;
+    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload)
+        && let Some(queue) = data.queue.as_deref_mut()
+    {
+        queue.state = state;
+    }
 }
 
 fn first_completion(vm: &Vm, generator: ObjectId) -> Option<Completion> {
-    let request = queue(vm, generator)?.first()?;
+    let payload = vm.heap.header(generator).payload as u32;
+    let request = vm
+        .heap
+        .generators
+        .get_raw(payload)?
+        .queue
+        .as_deref()?
+        .first()?;
     Some(request.completion)
 }
 
@@ -69,15 +62,18 @@ fn advance(
 ) -> Stop {
     let outcome = VmRunGuard::run(vm, |vm| step_frame(vm, host, generator, op, sent, false));
     let returned = match outcome {
-        Ok(Ok(value)) => value,
-        Ok(Err(reason)) => return Stop::Throw(reason),
-        Err(error) => return Stop::Throw(caught_value(vm, &error)),
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(reason)) => Err(reason),
+        Err(error) => Err(caught_value(vm, &error)),
     };
+    if returned.is_err() {
+        return Stop::Done(returned);
+    }
     let payload = vm.heap.header(generator).payload as u32;
     match suspension(vm, payload) {
-        None => Stop::Return(returned),
-        Some(Suspension::Await) => Stop::Await(take_yielded(vm, payload)),
-        Some(Suspension::Yield) => Stop::Yield(take_yielded(vm, payload)),
+        None => Stop::Done(returned),
+        Some(Suspension::Await) => Stop::Wait(AsyncStage::Body, take_yielded(vm, payload)),
+        Some(Suspension::Yield) => Stop::Wait(AsyncStage::Yield, take_yielded(vm, payload)),
         Some(Suspension::Delegated) => Stop::Delegated(take_yielded(vm, payload)),
     }
 }
@@ -91,8 +87,13 @@ fn settle_request(
     outcome: Result<Value, Value>,
     done: bool,
 ) {
-    let request = update_queue(vm, generator, AsyncQueue::pop);
-    let Some(AsyncRequest { promise, .. }) = request.flatten() else {
+    let payload = vm.heap.header(generator).payload as u32;
+    let request = vm
+        .heap
+        .generators
+        .get_raw_mut(payload)
+        .and_then(|mut data| data.queue.as_deref_mut().and_then(AsyncQueue::pop));
+    let Some(AsyncRequest { promise, .. }) = request else {
         return;
     };
     vm.root_temp(Value::from_object(promise));
@@ -134,14 +135,12 @@ fn run_body(
 ) {
     loop {
         let (stage, value) = match advance(vm, host, generator, op, sent) {
-            Stop::Await(value) => (AsyncStage::Body, value),
-            Stop::Yield(value) => (AsyncStage::Yield, value),
+            Stop::Wait(stage, value) => (stage, value),
             Stop::Delegated(value) => {
                 vm.root_temp(value);
                 return finish_yield(vm, host, generator, value);
             }
-            Stop::Return(value) => return finish_body(vm, host, generator, Ok(value)),
-            Stop::Throw(reason) => return finish_body(vm, host, generator, Err(reason)),
+            Stop::Done(outcome) => return finish_body(vm, host, generator, outcome),
         };
         let Err(reason) = wait_for(vm, host, generator, stage, value) else {
             return;
@@ -233,21 +232,23 @@ fn add_request(
     request: AsyncRequest,
 ) {
     let completion = request.completion;
-    let state = update_queue(vm, generator, |queue| {
-        queue.push(request);
-        queue.state
-    });
-    let Some(state) = state else {
+    let payload = vm.heap.header(generator).payload as u32;
+    let Some(mut data) = vm.heap.generators.get_raw_mut(payload) else {
         return;
     };
-    let has_body = state != AsyncState::Completed;
+    let Some(queue) = data.queue.as_deref_mut() else {
+        return;
+    };
+    queue.push(request);
+    let state = queue.state;
+    drop(data);
     match (state, completion) {
         (AsyncState::Executing | AsyncState::Draining, _) => {}
         (AsyncState::SuspendedYield, _) | (AsyncState::SuspendedStart, Completion::Normal(_)) => {
             resume(vm, host, generator, completion);
         }
         (AsyncState::SuspendedStart | AsyncState::Completed, _) => {
-            if has_body {
+            if state != AsyncState::Completed {
                 let payload = vm.heap.header(generator).payload as u32;
                 complete_generator(vm, payload);
             }
@@ -260,8 +261,8 @@ fn add_request(
 fn is_async_generator(vm: &Vm, value: Value) -> Option<ObjectId> {
     let id = value.as_object()?;
     let (kind, payload) = vm.heap.kind_payload_of(id);
-    let data = (kind == ObjectKind::Generator).then(|| vm.heap.generators.get_raw(payload));
-    data.flatten()?.queue.is_some().then_some(id)
+    (kind == ObjectKind::Generator && vm.heap.generators.get_raw(payload)?.queue.is_some())
+        .then_some(id)
 }
 
 fn call(
@@ -277,15 +278,19 @@ fn call(
         vm.root_temp(Value::from_object(promise));
         match is_async_generator(vm, this) {
             Some(generator) => {
-                let request = AsyncRequest {
-                    completion,
-                    promise,
-                };
-                add_request(vm, host, generator, request);
+                add_request(
+                    vm,
+                    host,
+                    generator,
+                    AsyncRequest {
+                        completion,
+                        promise,
+                    },
+                );
             }
             None => {
-                let message = "AsyncGenerator method called on incompatible receiver";
-                let reason = caught_value(vm, &type_error(message));
+                let error = type_error("AsyncGenerator method called on incompatible receiver");
+                let reason = caught_value(vm, &error);
                 reject_promise(vm, host, promise, reason);
             }
         }
