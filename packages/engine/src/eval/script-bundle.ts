@@ -748,8 +748,8 @@ ${debugExitSnippet()}
   let classicRegularSource: string | null = null;
   let classicRegularSourceMapURL = "";
   if (builtDeferBatches.length > 0) {
-    // Interleaved post-parse path: export run() for parser-blocking classics and deferSteps[]
-    // for deferred classic batches that run between or after ES modules, sharing lexical scope.
+    // Interleaved post-parse path: run() and deferSteps[] resume one async function paused on a
+    // promise gate between phases so top-level lexical bindings share a single function scope.
     const outParts: string[] = [];
     const allSegments: ClassicSegment[] = [];
     let outLines = 0;
@@ -785,30 +785,75 @@ ${debugExitSnippet()}
       regularAccessorsNow.length +
       regularAcc.parts.reduce((sum, part) => sum + part.length, 0);
     emit("Object.assign(module.exports, (function () {\n");
-    emit("var __ks_define_property = Object.defineProperty;\n");
-    emit("var __ks_state_local;\n");
-    emit("async function __ks_ensure_state() {\n");
-    emit("  if (__ks_state_local) return;\n");
-    emit(`  __ks_state_local = ${stateFactoryExpr};\n`);
+    emit("var __ks_Promise = Promise;\n");
+    emit("var __ks_step_resolve = null;\n");
+    emit("var __ks_step_reject = null;\n");
+    emit("var __ks_resume = null;\n");
+    emit("var __ks_phase = 0;\n");
+    emit("var __ks_finished = false;\n");
+    emit("function __ks_settle_phase(ok, err) {\n");
+    emit("  var resolve = __ks_step_resolve;\n");
+    emit("  var reject = __ks_step_reject;\n");
+    emit("  __ks_step_resolve = null;\n");
+    emit("  __ks_step_reject = null;\n");
+    emit("  if (ok) { if (resolve) resolve(); }\n");
+    emit("  else if (reject) reject(err);\n");
     emit("}\n");
+    emit("function __ks_checkpoint() {\n");
+    emit("  var next = new __ks_Promise(function (resolve) {\n");
+    emit("    __ks_resume = resolve;\n");
+    emit("  });\n");
+    emit("  __ks_settle_phase(true);\n");
+    emit("  return next;\n");
+    emit("}\n");
+    emit("async function __ks_driver() {\n");
+    emit(stateLocalDecl);
     emit(umdShadow);
     emit(regularLexicalDecl);
-    emit("return {\n");
-    emit("run: async function () {\n");
-    emit("await __ks_ensure_state();\n");
+    emit("try {\n");
     if (cdpDebug) emit(debugEntrySnippet(regularRunBodyLen));
     emit(preNavPrelude);
     emit(regularAccessorsNow);
     emitSegments(regularAcc, regularSegMeta);
-    if (cdpDebug) emit(`\n${debugExitSnippet()}`);
-    emit("\n},\n");
-    emit("deferSteps: Object.freeze([\n");
+    if (cdpDebug) emit(`\n${debugExitSnippet()}\n`);
+    emit("} catch (__ks_phase_error) {\n");
+    emit("  __ks_settle_phase(false, __ks_phase_error);\n");
+    emit("}\n");
     for (const batch of builtDeferBatches) {
-      emit("async function () {\n");
-      emit("await __ks_ensure_state();\n");
+      emit("await __ks_checkpoint();\n");
+      emit("try {\n");
       emit(newAccessorsFor(batch.accessorNames));
       emitSegments(batch.acc, batch.segMeta);
-      emit("\n},\n");
+      emit("} catch (__ks_phase_error) {\n");
+      emit("  __ks_settle_phase(false, __ks_phase_error);\n");
+      emit("}\n");
+    }
+    emit("__ks_finished = true;\n");
+    emit("__ks_settle_phase(true);\n");
+    emit("}\n");
+    emit("function __ks_advance(expected) {\n");
+    emit("  if (__ks_finished || __ks_phase !== expected) return __ks_Promise.resolve();\n");
+    emit("  __ks_phase++;\n");
+    emit("  return new __ks_Promise(function (resolve, reject) {\n");
+    emit("    __ks_step_resolve = resolve;\n");
+    emit("    __ks_step_reject = reject;\n");
+    emit("    if (expected === 0) {\n");
+    emit("      __ks_driver().catch(function (err) {\n");
+    emit("        __ks_finished = true;\n");
+    emit("        __ks_settle_phase(false, err);\n");
+    emit("      });\n");
+    emit("    } else if (__ks_resume) {\n");
+    emit("      var go = __ks_resume;\n");
+    emit("      __ks_resume = null;\n");
+    emit("      go();\n");
+    emit("    }\n");
+    emit("  });\n");
+    emit("}\n");
+    emit("return {\n");
+    emit("run: function () { return __ks_advance(0); },\n");
+    emit("deferSteps: Object.freeze([\n");
+    for (let i = 0; i < builtDeferBatches.length; i++) {
+      emit(`function () { return __ks_advance(${i + 1}); },\n`);
     }
     emit("]),\n");
     emit("};\n");
