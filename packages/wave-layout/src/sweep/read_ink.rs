@@ -113,8 +113,8 @@ impl Build<'_, '_, '_> {
             None => (Default::default(), Default::default()),
         };
         let content_x = border.left + padding.left;
-        let content_w = (block.width - border.left - border.right - padding.left - padding.right)
-            .max(0.0);
+        let content_w =
+            (block.width - border.left - border.right - padding.left - padding.right).max(0.0);
         let style = self.view.style(block_id);
         let indent = style
             .map(|style| style.text_indent.resolve_or_zero(Some(content_w)))
@@ -260,11 +260,7 @@ impl<'a> InkAnswers<'a> {
                 matches!(style.display, DisplayMode::ListItem) && !style.list_style_inside
             });
             if marker {
-                let reach = (view
-                    .style(id)
-                    .map_or(0.0, |style| style.font_size)
-                    * 2.0)
-                    .min(30.0);
+                let reach = (view.style(id).map_or(0.0, |style| style.font_size) * 2.0).min(30.0);
                 let right = ink.x + ink.width;
                 let left = ink.x.min(-reach);
                 ink.x = left;
