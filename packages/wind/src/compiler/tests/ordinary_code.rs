@@ -61,7 +61,7 @@ fn print_bytecode() {
 #[test]
 fn counted_loops_have_nothing_but_their_body_and_two_instructions() {
     use Opcode::*;
-    let around = |body: &[Opcode]| [&[LtJmpFalse], body, &[UpdateNumericJmp]].concat();
+    let around = |body: &[Opcode]| [body, &[StepLtJmp]].concat();
     let cases: [(&str, &[Opcode]); 5] = [
         ("s += i & 1", &[BitAndImm, Add]),
         ("s += o.get(i)", &[Mov, Mov, CallMethodIc, Add]),
