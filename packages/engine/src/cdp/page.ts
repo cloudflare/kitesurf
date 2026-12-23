@@ -232,11 +232,14 @@ import {
   keepHistoryEntries,
   keptFrameDocument,
   liveHistory,
+  nestedFrameStep,
   setFrameStepOwner,
+  setNestedFrameStep,
   shareEntry,
   sharesDocument,
   sharesEntry,
   startDocument,
+  type NestedFrameStep,
 } from "./session-history.ts";
 import type { ScriptBundle } from "../eval/script-bundle.ts";
 import type { ParentScriptDescriptor, DocScan } from "../wasm.ts";
@@ -623,6 +626,28 @@ function traverseFrameStepHistory(
   target.navigationHistoryIndex = index;
 }
 
+function nestedFrameStepForRange(
+  target: TargetState,
+  fromIndex: number,
+  toIndex: number,
+): { frameId: string; key: string } | undefined {
+  const low = Math.min(fromIndex, toIndex) + 1;
+  const high = Math.max(fromIndex, toIndex);
+  let frameId: string | undefined;
+  for (let i = low; i <= high; i++) {
+    const entry = target.navigationHistory[i];
+    const step = entry ? nestedFrameStep(entry) : undefined;
+    if (!step) return undefined;
+    if (frameId === undefined) frameId = step.frameId;
+    else if (frameId !== step.frameId) return undefined;
+  }
+  if (!frameId) return undefined;
+  const edge = target.navigationHistory[toIndex < fromIndex ? low : high];
+  const step = edge ? nestedFrameStep(edge) : undefined;
+  if (!step) return undefined;
+  return { frameId, key: toIndex < fromIndex ? step.fromKey : step.toKey };
+}
+
 // The page answers false when it no longer has the entry where the engine expects it. A document
 // that a navigation is replacing is not asked: its report of the move would be dropped.
 async function traverseInDocument(
@@ -635,6 +660,21 @@ async function traverseInDocument(
   if (!dest || !current || !sharesDocument(dest, current)) return false;
   if (target.pageScriptLoaderId !== target.loaderId) return false;
   const delta = index - target.navigationHistoryIndex;
+  const nestedTarget = nestedFrameStepForRange(target, target.navigationHistoryIndex, index);
+  if (nestedTarget) {
+    const targetFrame = target.frames.get(nestedTarget.frameId);
+    const doc = keptFrameDocument(target, nestedTarget.key);
+    if (targetFrame && !targetFrame.detached && doc) {
+      current.title = target.title;
+      target.navigationHistoryIndex = index;
+      tellFramesHistoryLength(target);
+      await loadFrameDocument(ctx, target, targetFrame, doc.url, {
+        origin: doc.origin,
+        key: nestedTarget.key,
+      });
+      return true;
+    }
+  }
   const ownerFrameId = stepOwnerForRange(target, target.navigationHistoryIndex, index);
   if (ownerFrameId) {
     const ownerFrame = target.frames.get(ownerFrameId);
@@ -702,7 +742,11 @@ export function recordNavigationHistory(
 
 // For a frame of the page that went to another document. The page stays where it is, and so does
 // its URL in the list.
-function recordFrameStep(target: TargetState, ownerFrameId?: string): void {
+function recordFrameStep(
+  target: TargetState,
+  ownerFrameId?: string,
+  nestedStep?: NestedFrameStep,
+): void {
   const from = target.navigationHistory[target.navigationHistoryIndex];
   if (!from) return;
   addHistoryEntry(target, from.url, "manual_subframe");
@@ -710,6 +754,7 @@ function recordFrameStep(target: TargetState, ownerFrameId?: string): void {
   if (added) {
     shareEntry(added, from);
     if (ownerFrameId) setFrameStepOwner(added, ownerFrameId);
+    if (nestedStep) setNestedFrameStep(added, nestedStep);
   }
 }
 
@@ -3930,7 +3975,7 @@ function scheduleLoadCompleteEmit(
         }
         if (
           ownerPs &&
-          f.ownerBackendNodeId >= 0 &&
+          (isDirectChild || f.ownerBackendNodeId >= 0) &&
           typeof (ownerPs as { installIframeContent?: unknown }).installIframeContent === "function"
         ) {
           const crossOrigin = !!f.url && f.url !== "about:blank" && frameFacadeIsCrossOrigin(f);
@@ -5207,7 +5252,7 @@ async function spawnOopifPipeline(
     f.execContextId = ctx.browser.execContextSeq++;
     emitOopifExecutionContext(ctx, target, f);
     announceOopifTarget(ctx, f);
-    f.referrerPolicy = spawn.referrerPolicy;
+    f.referrerPolicy = spawn.referrerPolicy ?? null;
     await setupOopifChildFrames(
       ctx,
       target,
@@ -5420,7 +5465,7 @@ async function setupOopifChildFrames(
   target: TargetState,
   parent: FrameState,
   stub: PageScriptStub,
-  docScan: DocScan,
+  docScan: DocScan | undefined,
   preExistingChildren: readonly FrameState[],
   generationAtStart: number,
 ): Promise<void> {
@@ -5443,7 +5488,9 @@ async function setupOopifChildFrames(
     await backfillChildOwnerNodeIds(stub, livePreExisting, claimedIds);
     return;
   }
-  if (docScan.iframes.length === 0 || frameDepth(target, parent) >= MAX_IFRAME_DEPTH) return;
+  if (!docScan || docScan.iframes.length === 0 || frameDepth(target, parent) >= MAX_IFRAME_DEPTH) {
+    return;
+  }
   const budget = parent.domBudget ?? newChildFrameBudget();
   const discovered = discoverChildFramesFromScan(target, parent, docScan, budget);
   if (discovered.length === 0) return;
@@ -5456,16 +5503,22 @@ async function setupOopifChildFrames(
   ) {
     return;
   }
+  const liveDiscovered: FrameState[] = [];
+  for (const child of discovered) {
+    if (child.ownerBackendNodeId < 0) removeFrame(ctx, target, child);
+    else liveDiscovered.push(child);
+  }
+  if (liveDiscovered.length === 0) return;
   emitChildFrameAttachAndStart(
     ctx,
     target.frames,
-    discovered,
+    liveDiscovered,
     targetSessions(target, undefined),
     target.crossOriginIsolated === true,
   );
   const ancestors = frameAncestorUrls(target, parent);
   await Promise.all(
-    discovered.map((child) =>
+    liveDiscovered.map((child) =>
       finishOopifDiscoveredChild(ctx, target, parent, child, ancestors, generationAtStart),
     ),
   );
@@ -6022,13 +6075,25 @@ export function routePostMessageToParent(
   const senderOrigin = frameMessageOrigin(target, f, sealedUrl, sealedSandbox);
   let recipient: PageScriptStub | null = null;
   let recipientOrigin = "";
+  let targetFrameId: string | undefined;
   if (!f.parentFrameId || f.parentFrameId === target.frameId) {
     recipient = target.pageScript;
     recipientOrigin = committedFrameOrigin(mainFrame(target));
   } else {
     const pf = target.frames.get(f.parentFrameId);
-    recipient = pf?.pageScript ?? null;
-    recipientOrigin = pf ? committedFrameOrigin(pf) : "";
+    if (pf?.pageScript) {
+      recipient = pf.pageScript;
+      recipientOrigin = committedFrameOrigin(pf);
+    } else if (
+      pf &&
+      !pf.detached &&
+      pf.parentFrameId === target.frameId &&
+      !frameNeedsIsolate(pf)
+    ) {
+      recipient = target.pageScript;
+      recipientOrigin = committedFrameOrigin(pf);
+      targetFrameId = pf.frameId;
+    }
   }
   if (!recipient) return;
   if (
@@ -6040,7 +6105,7 @@ export function routePostMessageToParent(
     .deliverMessage({
       dataJson: String(params.dataJson ?? "null"),
       origin: senderOrigin,
-      sourceFrameOwnerId: f.ownerBackendNodeId,
+      ...(targetFrameId ? { targetFrameId } : { sourceFrameOwnerId: f.ownerBackendNodeId }),
     })
     .catch(() => {});
 }
@@ -6171,13 +6236,17 @@ async function navigateFrameFromScript(
   const document = { url, origin };
   // The step that a redirecting document was to add is added by the one it goes to, under the
   // same key. A reload of a document that the embedder chose has no key, and needs none.
-  let { key, adds } = frame.startedBy ?? {};
+  let { key, fromKey, adds } = frame.startedBy ?? {};
   if (params.historyHandling === "replace") key = keepFrameDocument(target, document, key);
   else if (params.historyHandling !== "reload") {
+    if (!frameOwnerPageScript(target, frame)) {
+      fromKey ??=
+        key ?? keepFrameDocument(target, { url: frame.url, origin: committedFrameOrigin(frame) });
+    }
     key = keepFrameDocument(target, document);
     adds = true;
   }
-  await loadFrameDocument(ctx, target, frame, url, { origin, key, adds });
+  await loadFrameDocument(ctx, target, frame, url, { origin, key, fromKey, adds });
 }
 
 async function loadFrameDocument(
@@ -6213,10 +6282,10 @@ async function reportFrameLoad(
   if (!frame.startedBy?.loading || frame.oopifSpawning) return;
   if (frame.detached || target.frames.get(frame.frameId) !== frame) return;
   frame.lastLoadAt = Date.now();
-  const { key, adds = false } = frame.startedBy;
+  const { key, fromKey, adds = false } = frame.startedBy;
   // Before the page reports the step: from then on the tab's list has it, and a document that
   // this one goes to later must not add it again.
-  Object.assign(frame.startedBy, { loading: false, adds: false });
+  Object.assign(frame.startedBy, { loading: false, adds: false, fromKey: undefined });
   const ownerPs = frameOwnerPageScript(target, frame);
   if (ownerPs && frame.ownerBackendNodeId >= 0) {
     await ownerPs.installIframeContent({
@@ -6229,6 +6298,8 @@ async function reportFrameLoad(
       sandbox: frame.sandbox,
       ...(key ? { ownNavigation: { key, adds } } : {}),
     });
+  } else if (!ownerPs && adds && key && fromKey) {
+    recordFrameStep(target, undefined, { frameId: frame.frameId, fromKey, toKey: key });
   }
   tellFramesHistoryLength(target);
   emitChildFrameDclLoad(ctx, target, frame, undefined);

@@ -34,6 +34,14 @@ const frameUrls = new WeakMap<NavigationHistoryEntry, NonNullable<HistoryEntryRe
 // across that step asks the owning frame isolate instead of reloading the top document.
 const stepOwnerFrames = new WeakMap<NavigationHistoryEntry, string>();
 
+// Direct transition for a nested frame whose parent has no isolate of its own.
+export interface NestedFrameStep {
+  frameId: string;
+  fromKey: string;
+  toKey: string;
+}
+const nestedFrameSteps = new WeakMap<NavigationHistoryEntry, NestedFrameStep>();
+
 // The documents that frames of a tab went to by their own script. The page has a key for each, to
 // bring the frame back to it, and not the URL, which can be another origin's.
 interface FrameDocument {
@@ -100,12 +108,21 @@ export function frameStepOwner(step: NavigationHistoryEntry): string | undefined
   return stepOwnerFrames.get(step);
 }
 
+export function setNestedFrameStep(step: NavigationHistoryEntry, transition: NestedFrameStep): void {
+  nestedFrameSteps.set(step, transition);
+}
+
+export function nestedFrameStep(step: NavigationHistoryEntry): NestedFrameStep | undefined {
+  return nestedFrameSteps.get(step);
+}
+
 // For an entry whose document came from another URL than before, as after a redirect: it must not
 // see what the last one kept.
 export function startDocument(target: TargetState, entry: NavigationHistoryEntry): void {
   kept.delete(entry);
   frameUrls.delete(entry);
   stepOwnerFrames.delete(entry);
+  nestedFrameSteps.delete(entry);
   target.navigationHistoryScroll.delete(entry.id);
 }
 

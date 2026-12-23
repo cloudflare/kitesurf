@@ -436,10 +436,7 @@ function buildWindow(document: DocumentImpl) {
   let entriesAfter = given?.after ?? 0;
 
   ksInternals.setHistoryLength = (length) => {
-    entriesBefore = Math.max(
-      0,
-      Math.min(length - historySteps.length, MAX_SESSION_HISTORY_ENTRIES - historySteps.length),
-    );
+    entriesBefore = Math.min(length - 1, MAX_SESSION_HISTORY_ENTRIES - historySteps.length);
     entriesAfter = 0;
   };
 

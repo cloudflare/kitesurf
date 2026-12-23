@@ -108,8 +108,8 @@ export interface PrespawnedFrame {
   scriptPolicy: NonNullable<NavigateOptions["scriptPolicy"]>;
   modulePreloadPins: NonNullable<NavigateOptions["modulePreloadPins"]>;
   source?: NavigateSourceScan | undefined;
-  docScan: DocScan;
-  referrerPolicy: string | null;
+  docScan?: DocScan | undefined;
+  referrerPolicy?: string | null | undefined;
   warmup: Promise<void>;
 }
 
@@ -117,8 +117,8 @@ export interface NavigatedFrame {
   ok: true;
   stub: PageScriptStub;
   finalUrl: string;
-  docScan: DocScan;
-  referrerPolicy: string | null;
+  docScan?: DocScan | undefined;
+  referrerPolicy?: string | null | undefined;
 }
 
 const OOPIF_LOAD_TIMEOUT_MS = 8_000;

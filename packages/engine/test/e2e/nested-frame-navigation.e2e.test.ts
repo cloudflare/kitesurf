@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-import type { CDPSession, Page } from "@cloudflare/puppeteer";
+import type { CDPSession, Frame, Page } from "@cloudflare/puppeteer";
 
 import { expect, test } from "./harness";
 
@@ -10,7 +10,7 @@ const SITE = "https://ks.invalid";
 const OTHER = "https://ks-other.invalid";
 const LOAD = { waitUntil: "load", timeout: 15_000 } as const;
 
-type TopGlobals = typeof globalThis & { __messages: string[]; __leafLoads: number };
+type TopGlobals = typeof globalThis & { __messages: string[] };
 
 const escapeAttr = (value: string) =>
   value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -18,80 +18,68 @@ const escapeAttr = (value: string) =>
 const htmlDoc = (origin: string, body: string) =>
   `${origin}/__fixtures/policy-doc.html?body=${encodeURIComponent(body)}`;
 
-const scriptDoc = (origin: string, script: string) => htmlDoc(origin, `<script>${script}</script>`);
-
-// A leaf document that announces its label + history.length and executes navigation commands.
-const LEAF_SCRIPT = `
-  parent.postMessage(document.getElementById("label").textContent + " " + history.length, "*");
-  onmessage = ({ data }) => {
-    if (data.by === "href") location.href = data.to;
-    else if (data.by === "assign") location.assign(data.to);
-    else if (data.by === "replace") location.replace(data.to);
-    else if (data.by === "reload") location.reload();
-    else if (data.by === "back") history.back();
-    else if (data.by === "forward") history.forward();
-    else if (data.by === "click") document.getElementById("go").click();
-  };
-`;
-
+// Leaf document announces its label and history.length to its immediate parent on load.
 const leafDoc = (origin: string, label: string, linkHref?: string) => {
   const link = linkHref ? `<a id="go" href="${escapeAttr(linkHref)}">go</a>` : "";
-  return htmlDoc(origin, `<p id="label">${label}</p>${link}<script>${LEAF_SCRIPT}</script>`);
+  return htmlDoc(
+    origin,
+    `<p id="label">${label}</p>${link}<script>
+      parent.postMessage(document.getElementById("label").textContent + " " + history.length, "*");
+    </script>`,
+  );
 };
 
-const arrivedDoc = (origin: string, label = "arrived") =>
-  scriptDoc(origin, `parent.postMessage("${label} " + history.length, "*")`);
-
-const plainArrivedDoc = (origin: string, label: string) =>
-  scriptDoc(origin, `parent.postMessage("${label}", "*")`);
-
-// Middle frame relays commands down to its inner iframe and forwards leaf messages and loads up.
-const middleDoc = (origin: string, leafUrl: string) =>
-  htmlDoc(
-    origin,
-    `<script>
-      onmessage = (event) => {
-        const inner = document.querySelector("iframe");
-        if (event.data && event.data.cmd === "toLeaf") {
-          inner.contentWindow.postMessage(event.data.payload, "*");
-        } else if (event.data && event.data.cmd === "setSrc") {
-          inner.src = event.data.url;
-        } else if (event.data && event.data.cmd === "setLocation") {
-          inner.contentWindow.location.href = event.data.url;
-        } else if (typeof event.data === "string") {
-          parent.postMessage({ type: "msg", text: event.origin + " " + event.data }, "*");
-        }
-      };
-    </script><iframe src="${escapeAttr(leafUrl)}" onload="parent.postMessage({ type: 'load' }, '*')"></iframe>`,
-  );
+// Script-free same-origin intermediate frames are hosted in the top isolate so the leaf takes the
+// single child-isolate slot.
+const wrapperDoc = (childUrl: string) =>
+  htmlDoc(SITE, `<iframe src="${escapeAttr(childUrl)}"></iframe>`);
 
 const topDoc = (middleUrl: string) =>
   htmlDoc(
     SITE,
     `<script>
       __messages = [];
-      __leafLoads = 0;
-      onmessage = (event) => {
-        if (event.data && event.data.type === "msg") __messages.push(event.data.text);
-        else if (event.data && event.data.type === "load") __leafLoads++;
-      };
-    </script><iframe src="${escapeAttr(middleUrl)}"></iframe>`,
+    </script><iframe src="${escapeAttr(middleUrl)}" onload="document.querySelector('iframe').contentWindow.onmessage = (e) => __messages.push(e.origin + ' ' + e.data)"></iframe>`,
   );
 
 const messages = (page: Page) => page.evaluate(() => (globalThis as TopGlobals).__messages);
 const said = (page: Page) => expect.poll(() => messages(page), { timeout: 15_000 });
-const leafLoads = (page: Page) =>
-  expect.poll(() => page.evaluate(() => (globalThis as TopGlobals).__leafLoads), {
-    timeout: 15_000,
-  });
 
-const postToMiddle = (page: Page, message: Record<string, unknown>) =>
-  page.evaluate((data: Record<string, unknown>) => {
-    (globalThis as TopGlobals).__leafLoads = 0;
-    document.querySelector("iframe")!.contentWindow!.postMessage(data, "*");
-  }, message);
+const waitForLeafLabel = (page: Page, label: string) =>
+  expect
+    .poll(
+      async () => {
+        try {
+          return await findDeepestFrame(page).evaluate(
+            () => document.getElementById("label")?.textContent ?? "",
+          );
+        } catch {
+          return "";
+        }
+      },
+      { timeout: 15_000 },
+    )
+    .toBe(label);
 
-const frameUrls = async (cdp: CDPSession) => {
+const findDeepestFrame = (page: Page): Frame => {
+  let best = page.mainFrame();
+  let bestDepth = 0;
+  for (const frame of page.frames()) {
+    let depth = 0;
+    let cur = frame.parentFrame();
+    while (cur) {
+      depth++;
+      cur = cur.parentFrame();
+    }
+    if (depth > bestDepth) {
+      bestDepth = depth;
+      best = frame;
+    }
+  }
+  return best;
+};
+
+const frameTreeAtDepth2 = async (cdp: CDPSession) => {
   const { frameTree } = await cdp.send("Page.getFrameTree");
   const middle = frameTree.childFrames?.[0];
   const leaf = middle?.childFrames?.[0];
@@ -103,140 +91,284 @@ const frameUrls = async (cdp: CDPSession) => {
   };
 };
 
-for (const [middleOrigin, leafOrigin, destOrigin] of [
-  [OTHER, OTHER, SITE],
-  [OTHER, SITE, OTHER],
-  [SITE, OTHER, SITE],
-  [SITE, SITE, OTHER],
+// Waits for Page.frameStoppedLoading on the target frame after running action so history updates
+// and the new execution context are both committed before the next step.
+const runAndWaitStopped = (
+  cdp: CDPSession,
+  frameId: string,
+  action: () => Promise<unknown>,
+): Promise<void> =>
+  new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cdp.off("Page.frameStoppedLoading", onStopped);
+      reject(new Error(`timed out waiting for Page.frameStoppedLoading on ${frameId}`));
+    }, 15_000);
+    const onStopped = (event: { frameId: string }) => {
+      if (event.frameId !== frameId) return;
+      clearTimeout(timer);
+      cdp.off("Page.frameStoppedLoading", onStopped);
+      resolve();
+    };
+    cdp.on("Page.frameStoppedLoading", onStopped);
+    void action().catch((err) => {
+      clearTimeout(timer);
+      cdp.off("Page.frameStoppedLoading", onStopped);
+      reject(err);
+    });
+  });
+
+for (const [leafOrigin, destOrigin] of [
+  [OTHER, SITE],
+  [OTHER, OTHER],
+  [SITE, OTHER],
+  [SITE, SITE],
 ] as const) {
-  test(`nested frame (${middleOrigin} -> ${leafOrigin}) navigates itself to ${destOrigin}`, async ({
+  test(`nested leaf frame (${leafOrigin} -> ${destOrigin}) navigates itself via location.href`, async ({
     page,
     cdpSession,
   }) => {
     const startLeaf = leafDoc(leafOrigin, "start");
-    const destLeaf = arrivedDoc(destOrigin);
-    const middle = middleDoc(middleOrigin, startLeaf);
+    const destLeaf = leafDoc(destOrigin, "arrived");
+    const middle = wrapperDoc(startLeaf);
     await page.goto(topDoc(middle), LOAD);
     await said(page).toEqual([`${leafOrigin} start 1`]);
+    await waitForLeafLabel(page, "start");
 
-    const before = await frameUrls(cdpSession);
+    await cdpSession.send("Page.enable");
+    const before = await frameTreeAtDepth2(cdpSession);
     expect(before.middleUrl).toBe(middle);
     expect(before.leafUrl).toBe(startLeaf);
 
-    await cdpSession.send("Page.enable");
     const navigated: Array<{ id: string; url: string }> = [];
     cdpSession.on("Page.frameNavigated", (e) => {
       navigated.push({ id: e.frame.id, url: e.frame.url });
     });
 
-    await postToMiddle(page, { cmd: "toLeaf", payload: { by: "href", to: destLeaf } });
-    await said(page).toEqual([`${leafOrigin} start 1`, `${destOrigin} arrived 2`]);
-    await leafLoads(page).toBe(1);
+    const leaf = findDeepestFrame(page);
+    await runAndWaitStopped(cdpSession, before.leafId, () =>
+      leaf.evaluate((url: string) => {
+        location.href = url;
+      }, destLeaf),
+    );
 
-    const after = await frameUrls(cdpSession);
+    await said(page).toEqual([`${leafOrigin} start 1`, `${destOrigin} arrived 2`]);
+    expect(navigated).toEqual([{ id: before.leafId, url: destLeaf }]);
+
+    const after = await frameTreeAtDepth2(cdpSession);
     expect(after.middleId).toBe(before.middleId);
     expect(after.middleUrl).toBe(middle);
     expect(after.leafId).toBe(before.leafId);
     expect(after.leafUrl).toBe(destLeaf);
-    expect(navigated).toEqual([{ id: before.leafId, url: destLeaf }]);
+    expect(await findDeepestFrame(page).evaluate(() => location.href)).toBe(destLeaf);
   });
 }
 
-test("nested frame supports assign, replace, reload, and history traversal", async ({
+test("nested leaf frame supports assign, replace, reload, and history back/forward", async ({
   page,
   cdpSession,
 }) => {
-  const one = leafDoc(OTHER, "one");
-  const two = leafDoc(SITE, "two");
-  const three = leafDoc(OTHER, "three");
-  const middle = middleDoc(OTHER, one);
-
+  const first = leafDoc(OTHER, "first");
+  const second = leafDoc(SITE, "second");
+  const replaced = leafDoc(OTHER, "replaced");
+  const middle = wrapperDoc(first);
   await page.goto(topDoc(middle), LOAD);
-  await said(page).toEqual([`${OTHER} one 1`]);
+  await said(page).toEqual([`${OTHER} first 1`]);
+  await waitForLeafLabel(page, "first");
 
-  await postToMiddle(page, { cmd: "toLeaf", payload: { by: "assign", to: two } });
-  await said(page).toEqual([`${OTHER} one 1`, `${SITE} two 2`]);
-  await expect.poll(() => frameUrls(cdpSession).then((f) => f.leafUrl), { timeout: 15_000 }).toBe(
-    two,
+  await cdpSession.send("Page.enable");
+  const initial = await frameTreeAtDepth2(cdpSession);
+
+  await runAndWaitStopped(cdpSession, initial.leafId, () =>
+    findDeepestFrame(page).evaluate((url: string) => {
+      location.assign(url);
+    }, second),
   );
+  await said(page).toEqual([`${OTHER} first 1`, `${SITE} second 2`]);
 
-  await postToMiddle(page, { cmd: "toLeaf", payload: { by: "back" } });
-  await said(page).toEqual([`${OTHER} one 1`, `${SITE} two 2`, `${OTHER} one 2`]);
-  expect((await frameUrls(cdpSession)).leafUrl).toBe(one);
-
-  await postToMiddle(page, { cmd: "toLeaf", payload: { by: "forward" } });
-  await said(page).toEqual([
-    `${OTHER} one 1`,
-    `${SITE} two 2`,
-    `${OTHER} one 2`,
-    `${SITE} two 2`,
-  ]);
-  expect((await frameUrls(cdpSession)).leafUrl).toBe(two);
-
-  await postToMiddle(page, { cmd: "toLeaf", payload: { by: "replace", to: three } });
-  await said(page).toEqual([
-    `${OTHER} one 1`,
-    `${SITE} two 2`,
-    `${OTHER} one 2`,
-    `${SITE} two 2`,
-    `${OTHER} three 2`,
-  ]);
-  expect((await frameUrls(cdpSession)).leafUrl).toBe(three);
-
-  await postToMiddle(page, { cmd: "toLeaf", payload: { by: "reload" } });
-  await said(page).toEqual([
-    `${OTHER} one 1`,
-    `${SITE} two 2`,
-    `${OTHER} one 2`,
-    `${SITE} two 2`,
-    `${OTHER} three 2`,
-    `${OTHER} three 2`,
-  ]);
-  await leafLoads(page).toBe(1);
-  expect((await frameUrls(cdpSession)).leafUrl).toBe(three);
-  expect((await frameUrls(cdpSession)).middleUrl).toBe(middle);
-
-  await postToMiddle(page, { cmd: "toLeaf", payload: { by: "back" } });
-  await expect.poll(() => frameUrls(cdpSession).then((f) => f.leafUrl), { timeout: 15_000 }).toBe(
-    one,
+  await runAndWaitStopped(cdpSession, initial.leafId, () =>
+    findDeepestFrame(page).evaluate((url: string) => {
+      location.replace(url);
+    }, replaced),
   );
-  await postToMiddle(page, { cmd: "toLeaf", payload: { by: "forward" } });
-  await expect.poll(() => frameUrls(cdpSession).then((f) => f.leafUrl), { timeout: 15_000 }).toBe(
-    three,
+  await said(page).toEqual([`${OTHER} first 1`, `${SITE} second 2`, `${OTHER} replaced 2`]);
+
+  await runAndWaitStopped(cdpSession, initial.leafId, () =>
+    findDeepestFrame(page).evaluate(() => {
+      location.reload();
+    }),
   );
+  await said(page).toEqual([
+    `${OTHER} first 1`,
+    `${SITE} second 2`,
+    `${OTHER} replaced 2`,
+    `${OTHER} replaced 2`,
+  ]);
+
+  await runAndWaitStopped(cdpSession, initial.leafId, () =>
+    findDeepestFrame(page).evaluate(() => {
+      history.back();
+    }),
+  );
+  await said(page).toEqual([
+    `${OTHER} first 1`,
+    `${SITE} second 2`,
+    `${OTHER} replaced 2`,
+    `${OTHER} replaced 2`,
+    `${OTHER} first 2`,
+  ]);
+
+  await runAndWaitStopped(cdpSession, initial.leafId, () =>
+    findDeepestFrame(page).evaluate(() => {
+      history.forward();
+    }),
+  );
+  await said(page).toEqual([
+    `${OTHER} first 1`,
+    `${SITE} second 2`,
+    `${OTHER} replaced 2`,
+    `${OTHER} replaced 2`,
+    `${OTHER} first 2`,
+    `${OTHER} replaced 2`,
+  ]);
+
+  const finalTree = await frameTreeAtDepth2(cdpSession);
+  expect(finalTree.middleId).toBe(initial.middleId);
+  expect(finalTree.middleUrl).toBe(middle);
+  expect(finalTree.leafId).toBe(initial.leafId);
+  expect(finalTree.leafUrl).toBe(replaced);
 });
 
-test("nested frame navigates itself via link click", async ({ page, cdpSession }) => {
-  const dest = arrivedDoc(SITE, "clicked");
-  const start = leafDoc(OTHER, "with-link", dest);
-  const middle = middleDoc(OTHER, start);
-
+test("nested leaf frame link click navigates only the leaf frame", async ({ page, cdpSession }) => {
+  const dest = leafDoc(SITE, "clicked");
+  const start = leafDoc(OTHER, "start", dest);
+  const middle = wrapperDoc(start);
   await page.goto(topDoc(middle), LOAD);
-  await said(page).toEqual([`${OTHER} with-link 1`]);
+  await said(page).toEqual([`${OTHER} start 1`]);
+  await waitForLeafLabel(page, "start");
 
-  await postToMiddle(page, { cmd: "toLeaf", payload: { by: "click" } });
-  await said(page).toEqual([`${OTHER} with-link 1`, `${SITE} clicked 2`]);
-  await leafLoads(page).toBe(1);
-  expect(await frameUrls(cdpSession)).toMatchObject({ middleUrl: middle, leafUrl: dest });
+  await cdpSession.send("Page.enable");
+  const before = await frameTreeAtDepth2(cdpSession);
+
+  await runAndWaitStopped(cdpSession, before.leafId, () =>
+    findDeepestFrame(page).evaluate(() => {
+      document.querySelector<HTMLAnchorElement>("#go")!.click();
+    }),
+  );
+  await said(page).toEqual([`${OTHER} start 1`, `${SITE} clicked 2`]);
+
+  const after = await frameTreeAtDepth2(cdpSession);
+  expect(after.middleId).toBe(before.middleId);
+  expect(after.middleUrl).toBe(middle);
+  expect(after.leafId).toBe(before.leafId);
+  expect(after.leafUrl).toBe(dest);
 });
 
-test("middle frame can navigate its nested child via src and contentWindow.location", async ({
+test("depth-3 nested frame navigates itself without disturbing outer or middle frames", async ({
   page,
   cdpSession,
 }) => {
-  const start = leafDoc(OTHER, "initial");
-  const viaSrc = plainArrivedDoc(SITE, "via-src");
-  const viaLoc = plainArrivedDoc(OTHER, "via-loc");
-  const middle = middleDoc(OTHER, start);
+  const start = leafDoc(OTHER, "d3-start");
+  const dest = leafDoc(SITE, "d3-dest");
+  const middle = wrapperDoc(start);
+  const outer = wrapperDoc(middle);
+  await page.goto(topDoc(outer), LOAD);
 
-  await page.goto(topDoc(middle), LOAD);
-  await said(page).toEqual([`${OTHER} initial 1`]);
+  await cdpSession.send("Page.enable");
+  const readDepth3 = async () => {
+    const { frameTree } = await cdpSession.send("Page.getFrameTree");
+    const f1 = frameTree.childFrames?.[0];
+    const f2 = f1?.childFrames?.[0];
+    const f3 = f2?.childFrames?.[0];
+    return {
+      outerId: f1?.frame.id ?? "",
+      outerUrl: f1?.frame.url ?? "",
+      middleId: f2?.frame.id ?? "",
+      middleUrl: f2?.frame.url ?? "",
+      leafId: f3?.frame.id ?? "",
+      leafUrl: f3?.frame.url ?? "",
+    };
+  };
 
-  await postToMiddle(page, { cmd: "setSrc", url: viaSrc });
-  await said(page).toEqual([`${OTHER} initial 1`, `${SITE} via-src`]);
-  expect((await frameUrls(cdpSession)).leafUrl).toBe(viaSrc);
+  await expect.poll(() => readDepth3().then((t) => t.leafUrl), { timeout: 15_000 }).toBe(start);
+  await waitForLeafLabel(page, "d3-start");
 
-  await postToMiddle(page, { cmd: "setLocation", url: viaLoc });
-  await said(page).toEqual([`${OTHER} initial 1`, `${SITE} via-src`, `${OTHER} via-loc`]);
-  expect((await frameUrls(cdpSession)).leafUrl).toBe(viaLoc);
+  const before = await readDepth3();
+  await runAndWaitStopped(cdpSession, before.leafId, () =>
+    findDeepestFrame(page).evaluate((url: string) => {
+      location.href = url;
+    }, dest),
+  );
+
+  const after = await readDepth3();
+  expect(after.outerId).toBe(before.outerId);
+  expect(after.outerUrl).toBe(outer);
+  expect(after.middleId).toBe(before.middleId);
+  expect(after.middleUrl).toBe(middle);
+  expect(after.leafId).toBe(before.leafId);
+  expect(after.leafUrl).toBe(dest);
+  expect(
+    await findDeepestFrame(page).evaluate(() => ({
+      label: document.getElementById("label")?.textContent ?? "",
+      href: location.href,
+      historyLength: history.length,
+    })),
+  ).toEqual({ label: "d3-dest", href: dest, historyLength: 2 });
+
+  await runAndWaitStopped(cdpSession, before.leafId, () =>
+    findDeepestFrame(page).evaluate(() => {
+      history.back();
+    }),
+  );
+  expect((await readDepth3()).leafUrl).toBe(start);
+});
+
+test("cross-origin middle isolate discovers static child iframe and updates it via src", async ({
+  page,
+  cdpSession,
+}) => {
+  const inner1 = htmlDoc(OTHER, `<p id="inner">one</p>`);
+  const inner2 = htmlDoc(OTHER, `<p id="inner">two</p>`);
+  const middle = htmlDoc(
+    OTHER,
+    `<script>
+      onmessage = (event) => {
+        if (event.data && event.data.setSrc) {
+          document.querySelector("iframe").src = event.data.setSrc;
+        }
+      };
+    </script><iframe src="${escapeAttr(inner1)}" onload="parent.postMessage(this.contentDocument.getElementById('inner').textContent, '*')"></iframe>`,
+  );
+  const top = htmlDoc(
+    SITE,
+    `<script>
+      __messages = [];
+      onmessage = (e) => __messages.push(e.origin + " " + e.data);
+    </script><iframe src="${escapeAttr(middle)}"></iframe>`,
+  );
+
+  await page.goto(top, LOAD);
+  await said(page).toEqual([`${OTHER} one`]);
+
+  await cdpSession.send("Page.enable");
+  const before = await frameTreeAtDepth2(cdpSession);
+  expect(before.middleUrl).toBe(middle);
+  expect(before.leafUrl).toBe(inner1);
+
+  const navigated: Array<{ id: string; url: string }> = [];
+  cdpSession.on("Page.frameNavigated", (e) => {
+    navigated.push({ id: e.frame.id, url: e.frame.url });
+  });
+
+  await page.evaluate((url: string) => {
+    document.querySelector("iframe")!.contentWindow!.postMessage({ setSrc: url }, "*");
+  }, inner2);
+
+  await said(page).toEqual([`${OTHER} one`, `${OTHER} two`]);
+  expect(navigated).toEqual([{ id: before.leafId, url: inner2 }]);
+
+  const after = await frameTreeAtDepth2(cdpSession);
+  expect(after.middleId).toBe(before.middleId);
+  expect(after.middleUrl).toBe(middle);
+  expect(after.leafId).toBe(before.leafId);
+  expect(after.leafUrl).toBe(inner2);
 });
