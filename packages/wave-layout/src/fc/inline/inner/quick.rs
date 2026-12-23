@@ -1827,10 +1827,20 @@ fn break_lines(
             };
             let threshold =
                 used + width - trailing_break.max(item.kept_space) + first_indent - FIT_SLACK;
-            let over = wrap && !(hangs && gap.0 < items.len()) && threshold > inline;
-            if wrap && shown && index > start && over {
-                let closes_content = item.kind == Kind::EdgeEnd && !has_opened;
-                if prev_break_after && !closes_content {
+            let eligible = wrap && !(hangs && gap.0 < items.len());
+            let over = eligible && threshold > inline;
+            let closes_content = item.kind == Kind::EdgeEnd && !has_opened;
+            let breaks_at_prev = prev_break_after && !closes_content;
+            let previous = if closes_content {
+                content_break
+            } else {
+                last_break
+            };
+            let prev_break = wrap_at_previous_break(previous, start, index);
+            let breaks =
+                eligible && shown && index > start && (breaks_at_prev || prev_break.is_some());
+            if over && shown && index > start {
+                if breaks_at_prev {
                     let (at, open_height) =
                         open_edge.map_or((index, plan_height), |(i, _, h)| (i, h));
                     index = edge_gap(items, at).0;
@@ -1840,14 +1850,7 @@ fn break_lines(
                     }
                     break;
                 }
-                let previous = if closes_content {
-                    content_break
-                } else {
-                    last_break
-                };
-                if let Some((brk_index, _, _, brk_height, brk_shown)) =
-                    wrap_at_previous_break(previous, start, index)
-                {
+                if let Some((brk_index, _, _, brk_height, brk_shown)) = prev_break {
                     let (next_index, _, _) = edge_gap(items, brk_index);
                     index = next_index;
                     plan_height = brk_height;
@@ -1858,7 +1861,7 @@ fn break_lines(
                     break;
                 }
             }
-            if wrap && !over && threshold > lo {
+            if !over && breaks && threshold > lo {
                 lo = threshold;
             }
             has_opened |= item.kind == Kind::EdgeStart;
