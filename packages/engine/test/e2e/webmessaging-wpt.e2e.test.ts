@@ -24,7 +24,7 @@ test("cross-frame postMessage preserves structured clones and throws realm DataC
       if (e.data instanceof Date) {
         parent.postMessage({ kind: "date", time: e.data.getTime(), echoed: e.data }, "*");
       } else if (e.data instanceof ArrayBuffer) {
-        parent.postMessage({ kind: "buffer", bytes: Array.from(new Uint8Array(e.data)) }, "*");
+        parent.postMessage({ kind: "buffer", byteLength: e.data.byteLength, echoed: e.data }, "*");
       } else if (e.data === undefined) {
         parent.postMessage({ kind: "undef", isUndef: e.data === undefined }, "*");
       }
@@ -33,7 +33,9 @@ test("cross-frame postMessage preserves structured clones and throws realm DataC
   </script>`;
   const childUrl = policyDoc(OTHER_ORIGIN, childBody);
   // Run Date/ArrayBuffer cloning in a page script so structuredClone receives native page builtins
-  // rather than bridged eval proxies.
+  // rather than bridged eval proxies. The cross-origin child runs its inline script on the
+  // embedded interpreter (which cannot construct a TypedArray view over a bridged ArrayBuffer), so
+  // the child checks instanceof/byteLength and echoes the buffer back for byte-level verification.
   const parentBody = `<iframe id="child" src="${childUrl}"></iframe><script>
     globalThis.__runCrossFrame = async function () {
       var iframe = document.getElementById("child");
@@ -50,7 +52,12 @@ test("cross-frame postMessage preserves structured clones and throws realm DataC
             received.dateTime = payload.time;
             received.dateTrusted = e.isTrusted;
           } else if (payload.kind === "buffer") {
-            received.bufferBytes = payload.bytes;
+            received.bufferIsArrayBuffer = payload.echoed instanceof ArrayBuffer;
+            received.bufferByteLength = payload.byteLength;
+            received.bufferBytes =
+              payload.echoed instanceof ArrayBuffer
+                ? Array.from(new Uint8Array(payload.echoed))
+                : null;
           } else if (payload.kind === "undef") {
             received.isUndef = payload.isUndef;
           }
@@ -110,6 +117,8 @@ test("cross-frame postMessage preserves structured clones and throws realm DataC
     dateIsDate: true,
     dateTime: 1700000000000,
     dateTrusted: true,
+    bufferIsArrayBuffer: true,
+    bufferByteLength: 4,
     bufferBytes: [10, 20, 30, 40],
     isUndef: true,
   });
