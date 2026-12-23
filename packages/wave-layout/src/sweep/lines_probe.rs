@@ -202,6 +202,8 @@ fn refusal_of(band: &Band, paragraph: u32) -> Option<usize> {
         Refusal::Content => Some(1),
         Refusal::Shape => Some(2),
         Refusal::Effect => Some(3),
+        Refusal::ListItem => Some(4),
+        Refusal::TableCaption => Some(5),
     }
 }
 

@@ -11,13 +11,14 @@ use std::mem::size_of;
 
 use wave_dom::{Document, NodeId, NodeKind};
 
-use super::record::ParagraphRecord;
+use super::record::{ParagraphRecord, NO_RECORD};
 use super::styles::{Role, Styles};
 use super::walk::Records;
 use crate::context::ExclusionSpace;
-use crate::fc::inline::LineFinder;
-use crate::fragment::{FragmentGlyph, LineItem};
+use crate::fc::inline::{LineFinder, Piece};
+use crate::fragment::{FragmentGlyph, LineBox, LineItem};
 use crate::geometry::{PhysicalRect, PhysicalSize};
+use crate::style_extract::DisplayMode;
 
 /// Why a paragraph has no lines in the buffer.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -32,13 +33,19 @@ pub(crate) enum Refusal {
     Shape,
     /// A positioned, transformed or tall atomic paragraph whose old rects do not follow the block.
     Effect,
+    /// The block has a list marker inside its lines.
+    ListItem,
+    /// A table cell below a caption, whose offset the paragraph does not carry.
+    TableCaption,
 }
 
-pub(super) const REFUSAL_NAMES: [(Refusal, &str); 4] = [
+pub(super) const REFUSAL_NAMES: [(Refusal, &str); 6] = [
     (Refusal::Missing, "missing"),
     (Refusal::Content, "content"),
     (Refusal::Shape, "shape"),
     (Refusal::Effect, "effect"),
+    (Refusal::ListItem, "listItem"),
+    (Refusal::TableCaption, "tableCaption"),
 ];
 
 /// One line, in the border box of its block.
@@ -100,12 +107,12 @@ pub(super) struct BoxOut {
 
 /// One atomic inline box on a line, in the border box of the block.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct AtomicOut {
-    pub(super) node: Option<NodeId>,
-    pub(super) x: f32,
-    pub(super) y: f32,
-    pub(super) width: f32,
-    pub(super) height: f32,
+pub(crate) struct AtomicOut {
+    pub(crate) node: Option<NodeId>,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
 }
 
 /// The atomic boxes of one paragraph, in the records' shared list.
@@ -206,14 +213,28 @@ pub(crate) struct Band {
     counts: [u32; REFUSAL_NAMES.len() + 1],
 }
 
-fn refusal_slot(refusal: Refusal) -> usize {
+pub(super) fn refusal_slot(refusal: Refusal) -> usize {
     match refusal {
         Refusal::None => 0,
         Refusal::Missing => 1,
         Refusal::Content => 2,
         Refusal::Shape => 3,
         Refusal::Effect => 4,
+        Refusal::ListItem => 5,
+        Refusal::TableCaption => 6,
     }
+}
+
+/// The raw shaped lines of one paragraph, before the band compacts them.
+pub(crate) struct ParagraphShape {
+    pub(crate) lines: Vec<LineBox>,
+    pub(crate) items: Vec<LineItem>,
+    pub(crate) glyphs: Vec<FragmentGlyph>,
+    pub(crate) atomics: Vec<AtomicOut>,
+    pub(crate) line_atomics: Vec<(u32, u32)>,
+    pub(crate) height: f32,
+    pub(crate) scroll: PhysicalSize,
+    pub(crate) ink: PhysicalRect,
 }
 
 impl Band {
@@ -252,87 +273,23 @@ impl Band {
         index: u32,
         paragraph: &ParagraphRecord,
     ) -> Entry {
-        let refused = |refusal| Entry {
-            refusal,
-            ..Entry::default()
-        };
-        let Some(block) = records.blocks.get(paragraph.block).copied() else {
-            return refused(Refusal::Missing);
-        };
-        let Some(el) = doc.element(block.node) else {
-            return refused(Refusal::Missing);
-        };
-        let Some(style_id) = styles.of(el) else {
-            return refused(Refusal::Missing);
-        };
-        let nodes = paragraph_nodes(doc, styles, block.node, paragraph.first);
-        if nodes.is_empty() {
-            return refused(Refusal::Missing);
-        }
-        let entry = styles.get_mut(style_id);
-        let text_style = match entry.text {
-            Some(text) => text,
-            None => {
-                let text = finder.text_style(&entry.style);
-                entry.text = Some(text);
-                text
+        let shape = match shape_paragraph(doc, styles, finder, records, index, paragraph) {
+            Ok(shape) => shape,
+            Err(refusal) => {
+                return Entry {
+                    refusal,
+                    ..Entry::default()
+                };
             }
         };
-        let range = records
-            .atomic_ranges
-            .get(
-                records
-                    .atomic_ranges
-                    .partition_point(|range| range.paragraph < index),
-            )
-            .filter(|range| range.paragraph == index);
-        let specs = range.map_or(&[][..], |range| {
-            let start = range.start as usize;
-            let end = start.saturating_add(range.len as usize);
-            records.atomics.get(start..end).unwrap_or_default()
-        });
-        let block_basis = range.and_then(|range| range.block_basis);
-        let mut exclusions = ExclusionSpace::new();
-        let exclusion_range = records
-            .exclusion_ranges
-            .get(
-                records
-                    .exclusion_ranges
-                    .partition_point(|range| range.paragraph < index),
-            )
-            .filter(|range| range.paragraph == index);
-        if let Some(range) = exclusion_range {
-            let start = range.start as usize;
-            let end = start.saturating_add(range.len as usize);
-            for exclusion in records.exclusions.get(start..end).unwrap_or_default() {
-                exclusions.add_float(*exclusion);
-            }
-        }
-        let Some(shaped) = finder.shape_lines(
-            doc,
-            &entry.style,
-            text_style,
-            &nodes,
-            block.width,
-            &mut exclusions,
-            specs,
-            block_basis,
-        ) else {
-            return refused(Refusal::Content);
-        };
-        if shaped.lines.len() as u32 != paragraph.lines
-            || (shaped.height + 0.0).to_bits() != (paragraph.height + 0.0).to_bits()
-        {
-            return refused(Refusal::Shape);
-        }
         let line_start = self.lines.len() as u32;
-        for (line_index, line) in shaped.lines.iter().enumerate() {
+        for (line_index, line) in shape.lines.iter().enumerate() {
             let run_start = self.runs.len() as u32;
             let box_start = self.boxes.len() as u32;
             let atomic_start = self.atomics.len() as u32;
-            for item in
-                &shaped.items[line.item_start as usize..(line.item_start + line.item_len) as usize]
-            {
+            let from = line.item_start as usize;
+            let to = from.saturating_add(line.item_len as usize);
+            for item in shape.items.get(from..to).unwrap_or_default() {
                 match item {
                     LineItem::TextRun {
                         node_id,
@@ -377,7 +334,7 @@ impl Band {
                         cut_start: *cut_start,
                         cut_end: *cut_end,
                     }),
-                    LineItem::AtomicBox { .. } => return refused(Refusal::Content),
+                    LineItem::AtomicBox { .. } => {}
                 }
             }
             let run_end = self.runs.len() as u32;
@@ -386,7 +343,7 @@ impl Band {
                     Some(run) => (run.glyph_start as usize, run.glyph_len as usize),
                     None => continue,
                 };
-                let glyphs: &[FragmentGlyph] = shaped
+                let glyphs: &[FragmentGlyph] = shape
                     .glyphs
                     .get(from..from.saturating_add(len))
                     .unwrap_or_default();
@@ -404,27 +361,18 @@ impl Band {
                 }
             }
             let box_end = self.boxes.len() as u32;
-            let (atomic_from, atomic_len) = shaped
-                .atomic_ranges
+            let (atomic_from, atomic_len) = shape
+                .line_atomics
                 .get(line_index)
                 .copied()
                 .unwrap_or((0, 0));
             let atomic_to = (atomic_from as usize).saturating_add(atomic_len as usize);
-            for pos in shaped
+            for atomic in shape
                 .atomics
                 .get(atomic_from as usize..atomic_to)
                 .unwrap_or_default()
             {
-                let Some(spec) = specs.iter().find(|spec| spec.node == pos.node) else {
-                    continue;
-                };
-                self.atomics.push(AtomicOut {
-                    node: Some(pos.node),
-                    x: pos.x,
-                    y: pos.y,
-                    width: spec.size.width,
-                    height: spec.size.height,
-                });
+                self.atomics.push(*atomic);
             }
             let atomic_end = self.atomics.len() as u32;
             self.lines.push(LineOut {
@@ -445,10 +393,10 @@ impl Band {
         }
         Entry {
             line_start,
-            line_len: shaped.lines.len() as u32,
+            line_len: shape.lines.len() as u32,
             refusal: Refusal::None,
-            scroll: shaped.scroll,
-            ink: shaped.ink,
+            scroll: shape.scroll,
+            ink: shape.ink,
         }
     }
 
@@ -594,6 +542,204 @@ impl Band {
         }
         out.push_str("}}");
         out
+    }
+}
+
+/// Shape the lines of one paragraph, or say why they cannot be answered.
+pub(super) fn shape_paragraph(
+    doc: &Document,
+    styles: &mut Styles<'_>,
+    finder: &mut LineFinder<'_>,
+    records: &Records,
+    index: u32,
+    paragraph: &ParagraphRecord,
+) -> Result<ParagraphShape, Refusal> {
+    let block = records
+        .blocks
+        .get(paragraph.block)
+        .copied()
+        .ok_or(Refusal::Missing)?;
+    let el = doc.element(block.node).ok_or(Refusal::Missing)?;
+    let style_id = styles.of(el).ok_or(Refusal::Missing)?;
+    let style = &styles.get(style_id).style;
+    if style.display == DisplayMode::ListItem && style.list_style_inside {
+        return Err(Refusal::ListItem);
+    }
+    if style.display == DisplayMode::TableCell && below_caption(records, paragraph.block) {
+        return Err(Refusal::TableCaption);
+    }
+    let nodes = paragraph_nodes(doc, styles, block.node, paragraph.first);
+    if nodes.is_empty() {
+        return Err(Refusal::Missing);
+    }
+    let text_style = {
+        let entry = styles.get_mut(style_id);
+        match entry.text {
+            Some(text) => text,
+            None => {
+                let text = finder.text_style(&entry.style);
+                entry.text = Some(text);
+                text
+            }
+        }
+    };
+    let range = records
+        .atomic_ranges
+        .get(
+            records
+                .atomic_ranges
+                .partition_point(|range| range.paragraph < index),
+        )
+        .filter(|range| range.paragraph == index);
+    let specs = range.map_or(&[][..], |range| {
+        let start = range.start as usize;
+        let end = start.saturating_add(range.len as usize);
+        records.atomics.get(start..end).unwrap_or_default()
+    });
+    let block_basis = range.and_then(|range| range.block_basis);
+    let mut exclusions = ExclusionSpace::new();
+    let exclusion_range = records
+        .exclusion_ranges
+        .get(
+            records
+                .exclusion_ranges
+                .partition_point(|range| range.paragraph < index),
+        )
+        .filter(|range| range.paragraph == index);
+    if let Some(range) = exclusion_range {
+        let start = range.start as usize;
+        let end = start.saturating_add(range.len as usize);
+        for exclusion in records.exclusions.get(start..end).unwrap_or_default() {
+            exclusions.add_float(*exclusion);
+        }
+    }
+    let mut pieces = Vec::new();
+    for &node in &nodes {
+        collect_pieces(doc, styles, finder, node, &mut pieces);
+    }
+    let entry = styles.get(style_id);
+    let buffer = styles.generated_buffer();
+    let Some(shaped) = finder.shape_lines(
+        doc,
+        &entry.style,
+        text_style,
+        &nodes,
+        block.width,
+        &mut exclusions,
+        specs,
+        block_basis,
+        &pieces,
+        buffer,
+    ) else {
+        return Err(Refusal::Content);
+    };
+    if shaped.lines.len() as u32 != paragraph.lines
+        || (shaped.height + 0.0).to_bits() != (paragraph.height + 0.0).to_bits()
+    {
+        return Err(Refusal::Shape);
+    }
+    if shaped
+        .items
+        .iter()
+        .any(|item| matches!(item, LineItem::AtomicBox { .. }))
+    {
+        return Err(Refusal::Content);
+    }
+    let mut atomics = Vec::new();
+    let mut line_atomics = Vec::with_capacity(shaped.lines.len());
+    for line_index in 0..shaped.lines.len() {
+        let start = atomics.len() as u32;
+        let (from, len) = shaped
+            .atomic_ranges
+            .get(line_index)
+            .copied()
+            .unwrap_or((0, 0));
+        let to = (from as usize).saturating_add(len as usize);
+        for pos in shaped.atomics.get(from as usize..to).unwrap_or_default() {
+            let Some(spec) = specs.iter().find(|spec| spec.node == pos.node) else {
+                continue;
+            };
+            atomics.push(AtomicOut {
+                node: Some(pos.node),
+                x: pos.x,
+                y: pos.y,
+                width: spec.size.width,
+                height: spec.size.height,
+            });
+        }
+        line_atomics.push((start, atomics.len() as u32 - start));
+    }
+    Ok(ParagraphShape {
+        lines: shaped.lines,
+        items: shaped.items,
+        glyphs: shaped.glyphs,
+        atomics,
+        line_atomics,
+        height: shaped.height,
+        scroll: shaped.scroll,
+        ink: shaped.ink,
+    })
+}
+
+fn below_caption(records: &Records, mut id: u32) -> bool {
+    loop {
+        if records.captions.get(id).is_some() {
+            return true;
+        }
+        let Some(block) = records.blocks.get(id) else {
+            return false;
+        };
+        if block.parent == NO_RECORD {
+            return false;
+        }
+        id = block.parent;
+    }
+}
+
+fn collect_pieces(
+    doc: &Document,
+    styles: &mut Styles<'_>,
+    finder: &mut LineFinder<'_>,
+    node: NodeId,
+    out: &mut Vec<Piece>,
+) {
+    let Some(el) = doc.element(node) else {
+        return;
+    };
+    let Some(style) = styles.of(el) else {
+        return;
+    };
+    let role = styles.get(style).role;
+    if role == Role::Inline {
+        for before in [true, false] {
+            let Some(piece) = styles.piece(style, node, before) else {
+                continue;
+            };
+            let Some(text_style) = styles.generated_style(piece.style) else {
+                continue;
+            };
+            if text_style.display != DisplayMode::Inline {
+                continue;
+            }
+            finder.note_style(piece.address, text_style);
+            out.push(Piece {
+                node,
+                after: !before,
+                start: piece.start,
+                end: piece.end,
+                style: piece.address,
+            });
+        }
+    }
+    if !matches!(role, Role::Inline | Role::Contents | Role::None) {
+        return;
+    }
+    let mut child = doc.links(node).and_then(|links| links.first_child());
+    while let Some(id) = child {
+        if doc.element(id).is_some() {
+            collect_pieces(doc, styles, finder, id, out);
+        }
+        child = doc.links(id).and_then(|links| links.next_sibling);
     }
 }
 

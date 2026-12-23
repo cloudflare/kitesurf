@@ -4,20 +4,66 @@
 
 //! The line questions of LayoutView answered from the sweep records and a shaped band.
 
+use std::cell::RefCell;
+use std::marker::PhantomData;
+use std::mem::size_of;
 use std::ops::Range;
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use wave_dom::{Document, NodeId};
+use wave_text::fonts::FontRegistry;
+use wave_text::TextContext;
 
-use super::lines::{Band, LineOut, Refusal, RunOut};
+use super::lines::{
+    refusal_slot, shape_paragraph, AtomicOut, Band, LineOut, ParagraphShape, Refusal, RunOut,
+    REFUSAL_NAMES,
+};
 use super::read::{RecordPiece, RecordView};
 use super::read_transform::RecordTransform;
 use super::record::{RECORD_ATOMIC, RECORD_DEAD, RECORD_ISLAND};
-use crate::fragment::{FragmentGlyph, LineItem};
+use super::styles::Styles;
+use crate::fc::inline::LineFinder;
+use crate::fragment::{FragmentGlyph, LineBox, LineItem};
 use crate::geometry::PhysicalRect;
 use crate::query::{self, RunText, ScrollState};
 use crate::style_extract::{BorderCollapse, OverflowMode, PositionKind};
+
+const CACHE_BYTES: usize = 256 * 1024;
+
+fn usable(view: &RecordView<'_>, piece: RecordPiece) -> bool {
+    view.block(piece)
+        .is_some_and(|block| block.flags & (RECORD_DEAD | RECORD_ISLAND) == 0)
+        && view
+            .style(piece.0)
+            .is_none_or(|style| style.border_collapse != BorderCollapse::Collapse)
+}
+
+fn effect(view: &RecordView<'_>, paragraph: u32, piece: RecordPiece) -> bool {
+    if view.style(piece.0).is_some_and(|style| {
+        matches!(
+            style.position,
+            PositionKind::Absolute | PositionKind::Fixed | PositionKind::Sticky
+        ) || style.has_transform()
+            || style.has_perspective()
+    }) {
+        return true;
+    }
+    let records = view.records;
+    let ranges = &records.atomic_ranges;
+    let at = ranges.partition_point(|range| range.paragraph < paragraph);
+    if !ranges
+        .get(at)
+        .is_some_and(|range| range.paragraph == paragraph)
+    {
+        return false;
+    }
+    let font = view.style(piece.0).map_or(16.0, |style| style.font_size);
+    records
+        .paragraphs
+        .get(paragraph)
+        .is_some_and(|record| record.lines <= 1 && record.height > font * 4.0)
+}
 
 /// A line question over the records and one shaped band of paragraphs.
 pub(crate) struct LineView<'a> {
@@ -114,42 +160,11 @@ impl<'a> LineView<'a> {
     }
 
     fn usable(&self, piece: RecordPiece) -> bool {
-        self.view
-            .block(piece)
-            .is_some_and(|block| block.flags & (RECORD_DEAD | RECORD_ISLAND) == 0)
-            && self
-                .view
-                .style(piece.0)
-                .is_none_or(|style| style.border_collapse != BorderCollapse::Collapse)
+        usable(&self.view, piece)
     }
 
     fn effect(&self, paragraph: u32, piece: RecordPiece) -> bool {
-        if self.view.style(piece.0).is_some_and(|style| {
-            matches!(
-                style.position,
-                PositionKind::Absolute | PositionKind::Fixed | PositionKind::Sticky
-            ) || style.has_transform()
-                || style.has_perspective()
-        }) {
-            return true;
-        }
-        let records = self.view.records;
-        let ranges = &records.atomic_ranges;
-        let at = ranges.partition_point(|range| range.paragraph < paragraph);
-        if !ranges
-            .get(at)
-            .is_some_and(|range| range.paragraph == paragraph)
-        {
-            return false;
-        }
-        let font = self
-            .view
-            .style(piece.0)
-            .map_or(16.0, |style| style.font_size);
-        records
-            .paragraphs
-            .get(paragraph)
-            .is_some_and(|record| record.lines <= 1 && record.height > font * 4.0)
+        effect(&self.view, paragraph, piece)
     }
 
     pub(crate) fn refusal(&self, node: NodeId) -> Option<Refusal> {
@@ -385,6 +400,241 @@ impl<'a> LineView<'a> {
         let (from, length) = run.extent(text.text(), &(start..end));
         Some(from..from + length)
     }
+}
+
+fn shape_bytes(shape: &ParagraphShape) -> usize {
+    shape.lines.capacity() * size_of::<LineBox>()
+        + shape.items.capacity() * size_of::<LineItem>()
+        + shape.glyphs.capacity() * size_of::<FragmentGlyph>()
+        + shape.atomics.capacity() * size_of::<AtomicOut>()
+        + shape.line_atomics.capacity() * size_of::<(u32, u32)>()
+}
+
+#[derive(Default)]
+struct CacheState {
+    entries: FxHashMap<u32, ParagraphShape>,
+    order: Vec<u32>,
+    bytes: usize,
+    counts: [u32; REFUSAL_NAMES.len() + 1],
+}
+
+/// Lines of the paragraphs near the screen, shaped on demand and kept in a bounded LRU cache.
+pub(crate) struct LineCache<'a> {
+    view: RecordView<'a>,
+    styles: RefCell<Styles<'a>>,
+    text: RefCell<TextContext>,
+    state: RefCell<CacheState>,
+}
+
+impl<'a> LineCache<'a> {
+    pub(crate) fn new(view: RecordView<'a>, fonts: &FontRegistry) -> Self {
+        let mut text = TextContext::new();
+        text.fonts = fonts.clone();
+        Self {
+            view,
+            styles: RefCell::new(Styles::new(view.doc)),
+            text: RefCell::new(text),
+            state: RefCell::new(CacheState::default()),
+        }
+    }
+
+    /// Drop every cached paragraph and style lookup after a layout or font change.
+    pub(crate) fn clear(&self) {
+        let mut state = self.state.borrow_mut();
+        state.entries.clear();
+        state.order.clear();
+        state.bytes = 0;
+        state.counts = [0; REFUSAL_NAMES.len() + 1];
+        *self.styles.borrow_mut() = Styles::new(self.view.doc);
+    }
+
+    pub(crate) fn refusal_counts(&self) -> [u32; REFUSAL_NAMES.len() + 1] {
+        self.state.borrow().counts
+    }
+
+    fn count(&self, refusal: Refusal) {
+        self.state.borrow_mut().counts[refusal_slot(refusal)] += 1;
+    }
+
+    fn block_paragraphs(&self, piece: RecordPiece) -> Option<Vec<u32>> {
+        let records = self.view.records;
+        let count = records.paragraphs.len();
+        let direct: Vec<u32> = (0..count)
+            .filter(|&i| {
+                records
+                    .paragraphs
+                    .get(i)
+                    .is_some_and(|paragraph| paragraph.block == piece.0)
+            })
+            .collect();
+        if !direct.is_empty() {
+            return Some(direct);
+        }
+        let node = self.view.node(piece)?;
+        Some(
+            (0..count)
+                .filter(|&i| {
+                    records
+                        .paragraphs
+                        .get(i)
+                        .and_then(|paragraph| records.blocks.get(paragraph.block))
+                        .is_some_and(|block| block.node == node)
+                })
+                .collect(),
+        )
+    }
+
+    fn ensure(&self, index: u32) -> Result<(), Refusal> {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.entries.contains_key(&index) {
+                state.order.retain(|&key| key != index);
+                state.order.push(index);
+                return Ok(());
+            }
+        }
+        let Some(paragraph) = self.view.records.paragraphs.get(index).copied() else {
+            self.count(Refusal::Missing);
+            return Err(Refusal::Missing);
+        };
+        let piece = RecordPiece(paragraph.block);
+        if !usable(&self.view, piece) {
+            self.count(Refusal::Missing);
+            return Err(Refusal::Missing);
+        }
+        if effect(&self.view, index, piece) {
+            self.count(Refusal::Effect);
+            return Err(Refusal::Effect);
+        }
+        let shaped = {
+            let mut styles = self.styles.borrow_mut();
+            let mut text = self.text.borrow_mut();
+            let mut finder = LineFinder::new(&mut *text);
+            shape_paragraph(
+                self.view.doc,
+                &mut *styles,
+                &mut finder,
+                self.view.records,
+                index,
+                &paragraph,
+            )
+        };
+        let entry = match shaped {
+            Ok(shape) => shape,
+            Err(refusal) => {
+                self.count(refusal);
+                return Err(refusal);
+            }
+        };
+        let bytes = shape_bytes(&entry);
+        let mut state = self.state.borrow_mut();
+        if bytes > CACHE_BYTES {
+            state.entries.clear();
+            state.order.clear();
+            state.bytes = 0;
+        } else {
+            while state.bytes.saturating_add(bytes) > CACHE_BYTES && !state.order.is_empty() {
+                let old = state.order.remove(0);
+                if let Some(evicted) = state.entries.remove(&old) {
+                    state.bytes = state.bytes.saturating_sub(shape_bytes(&evicted));
+                }
+            }
+        }
+        state.bytes = state.bytes.saturating_add(bytes);
+        state.entries.insert(index, entry);
+        state.order.push(index);
+        Ok(())
+    }
+
+    fn build_lines(&self, piece: RecordPiece, list: &[u32]) -> Option<LinesRef> {
+        let state = self.state.borrow();
+        let records = self.view.records;
+        let mut out = LinesRef {
+            lines: Vec::new(),
+            items: Vec::new(),
+            glyphs: Vec::new(),
+            atomics: Vec::new(),
+            line_atomics: Vec::new(),
+            marker: PhantomData,
+        };
+        for &paragraph in list {
+            let entry = state.entries.get(&paragraph)?;
+            let record = records.paragraphs.get(paragraph)?;
+            let block = RecordPiece(record.block);
+            let (ox, oy) = if block == piece {
+                (0.0, 0.0)
+            } else {
+                if self.view.block(block)?.parent != piece.0 {
+                    return None;
+                }
+                let rect = self.view.border_box(block)?.0;
+                (rect.x, rect.y)
+            };
+            let edges = self.view.edges(block)?;
+            let edge_top = edges.border.top + edges.padding.top;
+            let dy = record.y - edge_top + oy;
+            let glyph_base = out.glyphs.len() as u32;
+            out.glyphs.extend_from_slice(&entry.glyphs);
+            let item_base = out.items.len() as u32;
+            for item in &entry.items {
+                let mut item = item.clone();
+                if let LineItem::TextRun { glyph_start, .. } = &mut item {
+                    *glyph_start = glyph_base.saturating_add(*glyph_start);
+                }
+                out.items.push(item);
+            }
+            let atomic_base = out.atomics.len() as u32;
+            for atomic in &entry.atomics {
+                let mut atomic = *atomic;
+                atomic.x += ox;
+                atomic.y += dy;
+                out.atomics.push(atomic);
+            }
+            for (line_index, line) in entry.lines.iter().enumerate() {
+                let mut line = *line;
+                line.rect.x += ox;
+                line.rect.y += dy;
+                line.item_start += item_base;
+                out.lines.push(line);
+                let (from, len) = entry
+                    .line_atomics
+                    .get(line_index)
+                    .copied()
+                    .unwrap_or((0, 0));
+                out.line_atomics.push((atomic_base + from, len));
+            }
+        }
+        Some(out)
+    }
+
+    /// The lines of one block piece, built from the cache, for paint and LayoutView.
+    pub(crate) fn with_lines<R>(
+        &self,
+        piece: RecordPiece,
+        f: impl FnOnce(LinesRef<'_>) -> R,
+    ) -> Option<R> {
+        if !usable(&self.view, piece) {
+            return None;
+        }
+        let list = self.block_paragraphs(piece)?;
+        for &paragraph in &list {
+            if self.ensure(paragraph).is_err() {
+                return None;
+            }
+        }
+        let lines = self.build_lines(piece, &list)?;
+        Some(f(lines))
+    }
+}
+
+/// The lines of one block piece, with glyph and item indices local to this reference.
+pub(crate) struct LinesRef<'a> {
+    pub(crate) lines: Vec<LineBox>,
+    pub(crate) items: Vec<LineItem>,
+    pub(crate) glyphs: Vec<FragmentGlyph>,
+    pub(crate) atomics: Vec<AtomicOut>,
+    pub(crate) line_atomics: Vec<(u32, u32)>,
+    marker: PhantomData<&'a ()>,
 }
 
 fn line_item(run: &RunOut, glyph_len: u32) -> LineItem {
