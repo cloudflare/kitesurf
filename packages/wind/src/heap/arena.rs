@@ -136,6 +136,7 @@ pub struct Arena<T: BufferBytes> {
 /// The copy of a buffer has no room to spare, so the total of the original is too high for it.
 /// Every realm starts as a copy of a snapshot, and its total would never become right again.
 impl<T: BufferBytes + Clone> Clone for Arena<T> {
+    #[inline(never)]
     fn clone(&self) -> Self {
         let mut copy = Self {
             slots: self.slots.clone(),
