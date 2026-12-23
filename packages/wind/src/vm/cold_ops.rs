@@ -20,6 +20,7 @@ use super::{
 };
 
 mod call_spread;
+pub(super) mod data_script;
 mod define;
 mod globals;
 mod iteration;
