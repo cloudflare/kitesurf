@@ -35,6 +35,17 @@ pub(crate) struct RealmHandle {
     pub inner: Rc<RefCell<V8Realm>>,
 }
 
+thread_local! {
+    static PREPARED: RefCell<Option<Realm>> = const { RefCell::new(None) };
+}
+
+/// Builds a page realm and keeps it in linear memory, without calling out of the module.
+pub(crate) fn prepare_realm() -> Result<(), JsError> {
+    let realm = Realm::new_unshared()?;
+    PREPARED.with(|slot| *slot.borrow_mut() = Some(realm));
+    Ok(())
+}
+
 /// Builds a page or frame realm and parks its Vm for V8 callbacks.
 pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, RuntimeError> {
     let is_frame = frame.is_some();
