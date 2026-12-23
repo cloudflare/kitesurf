@@ -94,7 +94,7 @@ pub(crate) fn paint_document_to_image_scrolled(
         let WaveDoc {
             dom, layout, text, ..
         } = document;
-        if has_evicted_inline(layout.fragments()) {
+        if has_evicted_inline(layout.view()) {
             layout.layout_document_incremental(dom, text);
         }
         layout.ensure_visible_inline_shaped(dom, text);

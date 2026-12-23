@@ -12,10 +12,8 @@ use html5ever::local_name;
 use kurbo::Affine;
 use wasm_bindgen::prelude::*;
 use wave_dom::{Damage, NodeId, BOX_PSEUDOS};
-use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::view::{LayoutView, Piece, Rounded, ViewItem};
-use wave_layout::FragmentId;
 
 use crate::paint::canvas::raster_hash;
 use crate::paint::damage::{damage_area, spread, DamageArea};
@@ -313,26 +311,6 @@ fn max_linear_scale(t: Affine) -> f64 {
     let sum = a * a + b * b + c * c + d * d;
     let det = a * d - b * c;
     ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt()
-}
-
-fn walk_fragment_subtree(
-    tree: &FragmentTree,
-    root: FragmentId,
-    visit: &mut impl FnMut(FragmentId, &Fragment),
-) {
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        let Some(fragment) = tree.get(id) else {
-            continue;
-        };
-        count_visits(1);
-        visit(id, fragment);
-        let mut child = fragment.first_child;
-        while let Some(child_id) = child {
-            stack.push(child_id);
-            child = tree.get(child_id).and_then(|node| node.next_sibling);
-        }
-    }
 }
 
 fn walk_piece_subtree(view: LayoutView<'_>, root: Piece, visit: &mut impl FnMut(Piece)) {
@@ -678,13 +656,13 @@ fn scroll_to_clip(doc: &mut WaveDoc, x: f32, rows: (f32, f32)) {
     }
 }
 
-pub(crate) fn has_evicted_inline(tree: &FragmentTree) -> bool {
-    let Some(root) = tree.root() else {
+pub(crate) fn has_evicted_inline(view: LayoutView<'_>) -> bool {
+    let Some(root) = view.root_piece() else {
         return false;
     };
     let mut found = false;
-    walk_fragment_subtree(tree, root, &mut |_, fragment| {
-        if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
+    walk_piece_subtree(view, root, &mut |piece| {
+        if view.is_evicted_inline(piece) {
             found = true;
         }
     });
