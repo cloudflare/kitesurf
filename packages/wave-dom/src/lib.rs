@@ -1729,6 +1729,7 @@ impl Document {
         let is_base = ns.is_html() && local_name == local_name!("base");
         let is_style = ns.is_html() && local_name == local_name!("style");
         let is_selectedcontent = ns.is_html() && local_name == local_name!("selectedcontent");
+        let is_plain = !ns.is_html() || is_plain_state_tag(&local_name);
         let payload_idx = self
             .elements
             .alloc(ElementData::new(local_name, ns, prefix));
@@ -1747,7 +1748,13 @@ impl Document {
             let rare = self.rare_doc_mut();
             rare.selectedcontent_elements = rare.selectedcontent_elements.saturating_add(1);
         }
-        self.refresh_element_state(id);
+        if is_plain {
+            if let Some(el) = self.element_mut(id) {
+                el.set_state(ElementState::DEFINED | ElementState::READONLY);
+            }
+        } else {
+            self.refresh_element_state(id);
+        }
         id
     }
 
@@ -4395,6 +4402,13 @@ impl Document {
             if !(no_attrs && !parent_effective && !child_editable) {
                 self.propagate_contenteditable(child, parent_effective);
             }
+        }
+        let has_disabled_container = self
+            .rare_doc
+            .as_ref()
+            .is_some_and(|rare| rare.disabled_container_attr_count > 0);
+        if !has_disabled_container {
+            return;
         }
         let disabled_context =
             self.is_disabled_form_container(child) || self.node_in_disabled_form_context(parent);
@@ -7785,6 +7799,70 @@ fn is_form_control_element(el: &ElementData) -> bool {
         )
 }
 
+/// Whether an element's name can give it any state beyond defined, readonly and link.
+#[inline]
+fn tag_has_state_work(el: &ElementData) -> bool {
+    if !el.ns.is_html() {
+        return false;
+    }
+    !is_plain_state_tag(&el.local_name)
+}
+
+fn is_plain_state_tag(name: &LocalName) -> bool {
+    *name == local_name!("div")
+        || *name == local_name!("span")
+        || *name == local_name!("a")
+        || *name == local_name!("p")
+        || *name == local_name!("td")
+        || *name == local_name!("th")
+        || *name == local_name!("tr")
+        || *name == local_name!("li")
+        || *name == local_name!("ul")
+        || *name == local_name!("ol")
+        || *name == local_name!("table")
+        || *name == local_name!("tbody")
+        || *name == local_name!("thead")
+        || *name == local_name!("img")
+        || *name == local_name!("br")
+        || *name == local_name!("b")
+        || *name == local_name!("i")
+        || *name == local_name!("em")
+        || *name == local_name!("strong")
+        || *name == local_name!("h1")
+        || *name == local_name!("h2")
+        || *name == local_name!("h3")
+        || *name == local_name!("h4")
+        || *name == local_name!("h5")
+        || *name == local_name!("h6")
+        || *name == local_name!("section")
+        || *name == local_name!("article")
+        || *name == local_name!("header")
+        || *name == local_name!("footer")
+        || *name == local_name!("nav")
+        || *name == local_name!("main")
+        || *name == local_name!("aside")
+        || *name == local_name!("label")
+        || *name == local_name!("form")
+        || *name == local_name!("script")
+        || *name == local_name!("meta")
+        || *name == local_name!("link")
+        || *name == local_name!("head")
+        || *name == local_name!("body")
+        || *name == local_name!("html")
+        || *name == local_name!("pre")
+        || *name == local_name!("code")
+        || *name == local_name!("blockquote")
+        || *name == local_name!("figure")
+        || *name == local_name!("figcaption")
+        || *name == local_name!("source")
+        || *name == local_name!("picture")
+        || *name == local_name!("iframe")
+        || *name == local_name!("canvas")
+        || *name == local_name!("video")
+        || *name == local_name!("audio")
+        || *name == local_name!("noscript")
+}
+
 fn managed_static_state() -> ElementState {
     ElementState::DEFINED
         | ElementState::ENABLED
@@ -7975,6 +8053,17 @@ pub(crate) fn control_disabled_by_ancestor(doc: &Document, node: NodeId) -> bool
 }
 
 fn static_element_state(doc: &Document, node: NodeId, el: &ElementData) -> ElementState {
+    if !tag_has_state_work(el) {
+        let mut state = ElementState::DEFINED | ElementState::READONLY;
+        if el.flags & EL_CONTENTEDITABLE != 0 {
+            state.remove(ElementState::READONLY);
+            state.insert(ElementState::READWRITE);
+        }
+        if el.flags & EL_IS_LINK != 0 {
+            state.insert(ElementState::UNVISITED);
+        }
+        return state;
+    }
     let mut state = ElementState::empty();
     let name: &str = &el.local_name;
     let html = el.ns.is_html();
@@ -7987,8 +8076,12 @@ fn static_element_state(doc: &Document, node: NodeId, el: &ElementData) -> Eleme
             "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset"
         );
     if is_control {
-        let disabled = doc.attr(node, &local_name!("disabled")).is_some()
-            || control_disabled_by_ancestor(doc, node);
+        let disabled_ancestor = doc
+            .rare_doc
+            .as_ref()
+            .is_some_and(|rare| rare.disabled_container_attr_count > 0)
+            && control_disabled_by_ancestor(doc, node);
+        let disabled = doc.attr(node, &local_name!("disabled")).is_some() || disabled_ancestor;
         if disabled {
             state.insert(ElementState::DISABLED);
         } else {
