@@ -14,6 +14,8 @@ const STYLE_LOOKUP_DECLS =
 const STYLE_LOOKUP_SET = ["color", "left", "opacity"];
 const STYLE_LOOKUP_UNSET = ["zIndex", "marginTop", "backgroundColor"];
 const EVENTS_ITEMS = 200;
+const DATASET_ITEMS = 1000;
+const LABEL_PAIRS = 64;
 
 function sharedHandler() {}
 
@@ -290,6 +292,93 @@ export function registerShimCases({ run, create, check }) {
         cleanupRoot(state.stage, state.root);
       },
       batch: 4,
+    },
+  );
+
+  run(
+    "shim.dataset",
+    (state) => {
+      const value = state.calls++ & 1 ? "alpha" : "beta";
+      let sum = 0;
+      for (const el of state.elements) {
+        el.setAttribute("title", value);
+        sum += el.dataset.x.length;
+        sum += Object.keys(el.dataset).length;
+      }
+      state.sum = sum;
+      return sum;
+    },
+    {
+      setup() {
+        return setupRoot("div", (state) => {
+          state.elements = [];
+          for (let i = 0; i < DATASET_ITEMS; i++) {
+            const el = state.document.createElement("div");
+            el.setAttribute("data-x", "1");
+            el.setAttribute("data-y-z", "2");
+            el.setAttribute("data-a", "3");
+            el.setAttribute("data-b", "4");
+            el.setAttribute("data-c", "5");
+            el.setAttribute("title", "0");
+            state.root.appendChild(el);
+            state.elements.push(el);
+          }
+        });
+      },
+      verify(state) {
+        const expected = (state.calls - 1) & 1 ? "alpha" : "beta";
+        const first = state.elements[0];
+        check(first.getAttribute("title") === expected, "shim.dataset: title");
+        check(first.dataset.x === "1", "shim.dataset: data-x");
+        check(Object.keys(first.dataset).length === 5, "shim.dataset: keys");
+        check(state.sum === DATASET_ITEMS * 6, "shim.dataset: checksum");
+        cleanupRoot(state.stage, state.root);
+      },
+      batch: 1,
+    },
+  );
+
+  run(
+    "shim.labels",
+    (state) => {
+      const value = state.calls++ & 1 ? "alpha" : "beta";
+      let sum = 0;
+      for (const input of state.inputs) {
+        input.setAttribute("title", value);
+        sum += input.labels.length;
+      }
+      state.sum = sum;
+      return sum;
+    },
+    {
+      setup() {
+        return setupRoot("div", (state) => {
+          state.inputs = [];
+          for (let i = 0; i < LABEL_PAIRS; i++) {
+            const id = `lbl-${i}`;
+            const label = state.document.createElement("label");
+            label.htmlFor = id;
+            const input = state.document.createElement("input");
+            input.id = id;
+            input.setAttribute("title", "0");
+            state.root.appendChild(label);
+            state.root.appendChild(input);
+            state.inputs.push(input);
+          }
+          for (const input of state.inputs) {
+            check(input.labels.length === 1, "shim.labels: setup length");
+          }
+        });
+      },
+      verify(state) {
+        const expected = (state.calls - 1) & 1 ? "alpha" : "beta";
+        const first = state.inputs[0];
+        check(first.getAttribute("title") === expected, "shim.labels: title");
+        check(first.labels.length === 1, "shim.labels: length");
+        check(state.sum === LABEL_PAIRS, "shim.labels: checksum");
+        cleanupRoot(state.stage, state.root);
+      },
+      batch: 1,
     },
   );
 
