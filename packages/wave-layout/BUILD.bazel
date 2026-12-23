@@ -17,9 +17,22 @@ _DEPS = [
     "@crates//:stylo",
 ]
 
+# Exclude #[cfg(test)] files (including four test-only modules without a test
+# suffix) so test edits do not invalidate the library and wasm builds.
+_TEST_SRCS = [
+    "src/**/tests.rs",
+    "src/**/tests/**",
+    "src/**/*_tests.rs",
+    "src/**/*_tests/**",
+    "src/fc/grid/subgrid_gaps.rs",
+    "src/fragment_visits.rs",
+    "src/lookup_steps.rs",
+    "src/sibling_visits.rs",
+]
+
 rust_library(
     name = "wave_layout",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"], exclude = _TEST_SRCS),
     crate_name = "wave_layout",
     crate_root = "src/lib.rs",
     edition = "2021",

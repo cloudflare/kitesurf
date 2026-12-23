@@ -44,10 +44,21 @@ platform(
     parents = ["//bazel/rust:wasm32_unwind"],
 )
 
+# Exclude #[cfg(test)] files so test edits do not invalidate the wasm build.
+# Omit *_test.rs because src/layout/hit_test.rs is a production module.
+_TEST_SRCS = [
+    "src/**/tests.rs",
+    "src/**/tests/**",
+    "src/**/*_tests.rs",
+    "src/**/*_tests/**",
+    "src/test_assets.rs",
+    "src/test_support.rs",
+]
+
 [
     rust_shared_library(
         name = name,
-        srcs = glob(["src/**/*.rs"]),
+        srcs = glob(["src/**/*.rs"], exclude = _TEST_SRCS),
         aliases = aliases(),
         # Omit `pdf` here: PDF rasterization lives in `renderer-core` (and `core_test` enables `pdf`).
         # `blitz` still gates the HTML-to-image exports in `paint/screenshot.rs`.
