@@ -495,3 +495,63 @@ fn atom_reclaim_keeps_the_last_index_atom() {
     let index = eval(&mut realm, "r.test('aa');r.lastIndex");
     assert_eq!(index.as_i32(), Some(2));
 }
+
+#[test]
+fn literal_replace_preserves_last_index_statics_and_edges() {
+    check(
+        "var r='a-b-c'.replace(/-/g,'+');[r,RegExp.input,RegExp.lastMatch,RegExp.leftContext,\
+         RegExp.rightContext,RegExp.lastParen,RegExp.$1].join('|')",
+        "a+b+c|a-b-c|-|a-b|c||",
+    );
+    check(
+        "var r=/-/;r.lastIndex=4;['a-b-c'.replace(r,'+'),r.lastIndex,RegExp.leftContext,\
+         RegExp.rightContext].join('|')",
+        "a+b-c|4|a|b-c",
+    );
+    check(
+        "/(k)ept/.exec('kept');var r=/z/g;r.lastIndex=-0;['abc'.replace(r,'x'),\
+         Object.is(r.lastIndex,0),RegExp.$1,RegExp.lastMatch].join('|')",
+        "abc|true|k|kept",
+    );
+    check(
+        r#"["a-b".replace(/-/gu,"+"),"a-b".replace(/-/gv,"+"),"aa".replace(/a/gy,"b"),"ba".replace(/a/gy,"b"),"aA".replace(/a/gi,"b"),"a-b".replace(/-/g,"$$$&"),"a-b-c".replace(/-/g,""),"caf\u00e9-\u00e9".replace(/-/g,"\u00e8"),"a\u03c0-b".replace(/-/g,"+")].join("|")"#,
+        "a+b|a+b|bb|ba|bb|a$-b|abc|caf\u{e9}\u{e8}\u{e9}|a\u{3c0}+b",
+    );
+    check(
+        "var m;try{'a-b'.replaceAll(/-/,'+')}catch(e){m=e.name}m",
+        "TypeError",
+    );
+    check(
+        "var m;try{'a'.repeat(1<<20).replace(/a/g,'x'.repeat(1<<15))}catch(e){m=e.name+':'+e.message}m",
+        "RangeError:Invalid string length",
+    );
+}
+
+#[test]
+fn test_and_exec_order_and_inline_match_arrays() {
+    check(
+        "var m;try{RegExp.prototype.test.call(null,{toString:function(){throw new RangeError()}})}catch(e){m=e.name}m",
+        "TypeError",
+    );
+    check(
+        "var r=/a/;[r.test({toString:function(){r.compile('b');return 'b'}}),function(){var s=/a/;return s.test({toString:function(){s.exec=function(){return null};return 'a'}})}()].join('|')",
+        "true|false",
+    );
+    check(
+        r#"var m=/(?<n>a)(b)?/d.exec("xa");var before=[m[0],m[1],m[2]===undefined,m.index,m.input,m.groups.n,m.indices[1].join(),Object.keys(m).join()].join("|");delete m.index;m.extra=9;[before,m.index===undefined,m.extra].join("|")"#,
+        "a|a|true|1|xa|a|1,2|0,1,2,index,input,groups,indices|true|9",
+    );
+    check(
+        "/(s)eed/.exec('seed');class R extends RegExp{}new R('(x)').exec('x');[RegExp.$1,RegExp.lastMatch].join('|')",
+        "s|seed",
+    );
+}
+
+#[test]
+fn flag_parsing_handles_valid_rope_and_invalid_flags() {
+    check("new RegExp('a','g'+'i').flags", "gi");
+    check(
+        r#"var out=[];['gg','z','uv','\u00e9'].forEach(function(f){try{new RegExp('a',f);out.push('ok')}catch(e){out.push(e.name)}});out.join('|')"#,
+        "SyntaxError|SyntaxError|SyntaxError|SyntaxError",
+    );
+}

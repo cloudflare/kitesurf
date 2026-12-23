@@ -6,7 +6,7 @@
 //! The specification tries a sticky copy of the RegExp at every index. A search finds the same
 //! first index where it matches, so one pass over the matches gives the same pieces.
 
-use super::plain::{dict_of, is_native, is_plain};
+use super::plain::{dict_of, is_native, plain_rx};
 use super::*;
 
 /// Returns `None` when a script could see the difference or when a sticky pattern or a limit
@@ -15,21 +15,21 @@ pub(super) fn split(vm: &mut Vm, rx: V, input: Sid, limit: V) -> R<Option<V>> {
     if !limit.is_undefined() || vm.heap.strings.len(input) == 0 {
         return Ok(None);
     }
-    if !is_plain(vm, rx) || !species_is_builtin(vm) {
+    let Some(plain) = plain_rx(vm, rx).filter(|_| species_is_builtin(vm)) else {
+        return Ok(None);
+    };
+    if plain.flags.0 & Flags::STICKY != 0 {
         return Ok(None);
     }
-    let (id, data, flags) = regexp_data(vm, rx)?;
-    if flags.0 & Flags::STICKY != 0 {
-        return Ok(None);
-    }
-    let compiled = engine::compile_object(vm, id, &data, flags)?;
-    let found = compiled.exec_all_fuel(vm, input)?;
+    let found = engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
+        compiled.exec_all_fuel(vm, input)
+    })?;
     let size = vm.heap.strings.len(input);
     // An empty match at the end of the text is never tried.
     let tried = found.partition_point(|matched| matched.range.start < size);
     let found = &found[..tried];
     if let Some(last) = found.last() {
-        legacy::record_match(vm, rx, input, last);
+        legacy::record_plain(vm, input, last.range.clone(), &last.captures);
     }
     let mut pieces = Vec::with_capacity(found.len() + 1);
     let mut from = 0;

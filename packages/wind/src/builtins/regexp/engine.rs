@@ -115,14 +115,20 @@ struct PatternEntry {
 }
 
 impl PatternCache {
-    fn by_handle(&mut self, handle: CompiledHandle) -> Option<Rc<CompiledPattern>> {
-        let entry = self.entries.get_mut(handle.slot as usize)?;
+    fn hit(&mut self, handle: CompiledHandle) -> Option<usize> {
+        let slot = handle.slot as usize;
+        let entry = self.entries.get_mut(slot)?;
         if entry.stamp != handle.stamp {
             return None;
         }
         self.tick += 1;
         entry.used = self.tick;
-        Some(Rc::clone(&entry.compiled))
+        Some(slot)
+    }
+
+    fn by_handle(&mut self, handle: CompiledHandle) -> Option<Rc<CompiledPattern>> {
+        self.hit(handle)
+            .map(|slot| Rc::clone(&self.entries[slot].compiled))
     }
 
     fn by_source(
@@ -211,24 +217,57 @@ pub fn compile(vm: &mut Vm, source: StringId, flags: RegExpFlags) -> R<Rc<Compil
     Ok(find_or_compile(&mut vm.heap, source, flags)?.1)
 }
 
-/// Compiles the pattern of the object that `data` was just read from. The object remembers where
-/// the result is cached, so that the next match does not have to hash the source again.
-pub fn compile_object(
-    vm: &mut Vm,
-    regexp: ObjectId,
-    data: &RegExpData,
-    flags: RegExpFlags,
-) -> R<Rc<CompiledPattern>> {
-    let cached = PATTERN_CACHE.with(|cell| cell.borrow_mut().by_handle(data.compiled));
-    if let Some(compiled) = cached {
-        return Ok(compiled);
-    }
-    let (handle, compiled) = find_or_compile(&mut vm.heap, data.source, flags)?;
+fn remember_handle(vm: &mut Vm, regexp: ObjectId, handle: CompiledHandle) {
     let raw = vm.heap.header(regexp).payload as u32;
     if let Some(mut data) = vm.heap.regexps.get_raw_mut(raw) {
         data.compiled = handle;
     }
-    Ok(compiled)
+}
+
+/// Borrows the cached pattern of `regexp` for `run` without cloning `Rc`, skipping the
+/// handle check on fresh literals; `run` must not call JS or re-enter `PATTERN_CACHE`.
+pub(super) fn with_compiled<T>(
+    vm: &mut Vm,
+    regexp: ObjectId,
+    data: &RegExpData,
+    flags: RegExpFlags,
+    run: impl FnOnce(&mut Vm, &CompiledPattern) -> R<T>,
+) -> R<T> {
+    let mut handle = data.compiled;
+    let mut cached = handle.stamp != 0;
+    let mut source_hash = 0u32;
+    let hit = PATTERN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cached && let Some(slot) = cache.hit(handle) {
+            return Ok(run(vm, &cache.entries[slot].compiled));
+        }
+        cached = false;
+        source_hash = vm.heap.strings.hash_of(data.source);
+        let key = (source_hash, flags.0);
+        if let Some(found) = cache.by_source(&mut vm.heap, key, data.source)
+            && let Some(slot) = cache.hit(found)
+        {
+            handle = found;
+            return Ok(run(vm, &cache.entries[slot].compiled));
+        }
+        Err(run)
+    });
+    let run = match hit {
+        Ok(outcome) => {
+            if !cached {
+                remember_handle(vm, regexp, handle);
+            }
+            return outcome;
+        }
+        Err(run) => run,
+    };
+    let units = vm.heap.strings.code_units(data.source);
+    let compiled = Rc::new(compile_variants(&units, flags)?);
+    let key = (source_hash, flags.0);
+    let handle =
+        PATTERN_CACHE.with(|cell| cell.borrow_mut().insert(key, &units, Rc::clone(&compiled)));
+    remember_handle(vm, regexp, handle);
+    run(vm, &compiled)
 }
 
 fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
