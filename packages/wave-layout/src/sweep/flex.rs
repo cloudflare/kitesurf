@@ -63,6 +63,8 @@ pub(super) struct Container<'a> {
     pub inline: f32,
     pub block: Option<f32>,
     pub resolved_limits: Option<(f32, f32)>,
+    /// Positioned children resolve their height against the incoming basis, not the flex height.
+    pub pct_block: Option<f32>,
     // Container padding resolves against its parent, not its own content width.
     pub origin: (f32, f32),
     pub edges: f32,
@@ -337,19 +339,6 @@ impl Container<'_> {
         })
     }
 
-    fn check(&self, s: &BoxStyle) -> Result<(), Refusal> {
-        check_style(s)?;
-        if is_oof(s) {
-            // The static height uses the parent's percentage basis, not the flex height.
-            return if s.height.has_percentage() {
-                Err(Refusal::Percentage)
-            } else {
-                Ok(())
-            };
-        }
-        Ok(())
-    }
-
     fn cross_axis(&self) -> AxisCtx {
         let mode = self.style.writing_mode;
         let dir = self.style.direction;
@@ -397,7 +386,7 @@ impl Container<'_> {
             BoxSizing::ContentBox => v.max(0.0),
         };
         let w_prop = resolve_len(s.width, Some(self.inline)).map(|v| to_content(v, pb_i));
-        let h_prop = resolve_len(s.height, None).map(|v| to_content(v, pb_b));
+        let h_prop = resolve_len(s.height, self.pct_block).map(|v| to_content(v, pb_b));
         let (item_mode, item_dir) = (s.writing_mode, s.direction);
         let align = effective_align(s.align_self, self.style.align_items);
         let safe = aligns_safely(s, self.style);
@@ -539,7 +528,7 @@ impl Container<'_> {
         let mut count = total;
         for i in 0..total {
             let s = sizes.style(i);
-            self.check(s)?;
+            check_style(s)?;
             if is_oof(s) {
                 count = count.min(i);
             } else if i >= count {

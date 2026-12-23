@@ -143,6 +143,7 @@ impl<'a> Probe<'a> {
             inline,
             block,
             resolved_limits: None,
+            pct_block: space.pct_block,
             origin: (inline_origin, block_origin),
             edges,
             physical: PhysicalSize {

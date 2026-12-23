@@ -6,9 +6,9 @@
 
 use wave_dom::NodeId;
 
-use super::{Answer, ItemSize, Items, Mark, Sweep};
+use super::{Answer, ItemSize, Items, Mark, PositionedRecord, Sweep, NO_RECORD};
 use crate::box_tree::{BoxKind, BoxNode, BoxTree};
-use crate::context::{ConstraintSpace, ExclusionSpace};
+use crate::context::{ConstraintSpace, ExclusionSpace, OofStaticPosition};
 use crate::fc::flex::helpers::is_oof;
 use crate::fc::LayoutCtx;
 use crate::geometry::{Direction, WritingMode};
@@ -185,6 +185,22 @@ pub(in crate::sweep) fn children<'a>(
 }
 
 impl Items<'_, '_, '_> {
+    pub(super) fn positioned(&mut self, positions: impl Iterator<Item = OofStaticPosition>) {
+        let children = &self.children[self.live.len()..];
+        for (child, position) in children.iter().zip(positions) {
+            if let Some(node) = child.node.node_id {
+                self.sweep.records.positioned.push(PositionedRecord {
+                    node,
+                    block: self.parent,
+                    paragraph: NO_RECORD,
+                    line: 0,
+                    offset: 0.0,
+                    position: Some(position),
+                });
+            }
+        }
+    }
+
     pub(super) fn widths(&mut self, i: usize, space: &ConstraintSpace) -> Option<(f32, f32)> {
         let child = self.children[i];
         let sweep = &mut self.sweep;
