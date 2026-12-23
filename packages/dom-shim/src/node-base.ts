@@ -152,6 +152,7 @@ import { addListener, noteAdoptedListeners, removeListener } from "./events/disp
 import { dispatchOnKey } from "./events/dispatch.js";
 import { maybeScheduleSlotchange } from "./events/slotchange.js";
 import { ksInternals } from "./internals.js";
+import { afterInsertNode, afterRemoveNode, hasDemotedRoots } from "./detached-wrappers.js";
 import {
   captureNamedGlobals,
   forgetCapturedNamedGlobals,
@@ -160,6 +161,8 @@ import {
 } from "./window.js";
 
 const MAX_CONNECTED_NODE_ANCESTOR_HOPS = 8192;
+const INSERT_FLAG_WAS_MOVED = 4;
+const INSERT_FLAG_IN_DETACHED_PARENT = 8;
 
 function notifyConnectedCallbacks(child: NodeBase): void {
   const hook = ksInternals.notifyConnected;
@@ -176,8 +179,7 @@ function contentOf(node: NodeBase, ifConnected: boolean): number {
   return node.nodeType === ELEMENT_NODE ? dom.subtreeContent(node._id, ifConnected) : 0;
 }
 
-function notifyInserted(node: NodeBase, wasMoved: boolean): void {
-  const content = contentOf(node, !wasMoved);
+function notifyInsertedWithContent(node: NodeBase, wasMoved: boolean, content: number): void {
   if (content & HAS_NAMES) {
     // A node that had a parent may have left the document with this insertion. A fresh one had no
     // name to lose.
@@ -186,6 +188,10 @@ function notifyInserted(node: NodeBase, wasMoved: boolean): void {
   }
   notifyConnectedCallbacks(node);
   if (content & HAS_RESOURCES) notifySubtreeInserts(node);
+}
+
+function notifyInserted(node: NodeBase, wasMoved: boolean): void {
+  notifyInsertedWithContent(node, wasMoved, contentOf(node, !wasMoved));
 }
 
 // An inserted script runs at once and can move its siblings. Their callbacks for this insertion
@@ -203,6 +209,59 @@ function notifyFragmentInserted(nodes: readonly NodeBase[], content: number): vo
 // and wrappers for nodes that no script may ever see.
 function reportsSiblings(): boolean {
   return mutationObserverCount() > 0 || !!ksInternals.cdpDomActive;
+}
+
+function tryFastInsert(parent: NodeBase, child: NodeBase, refChild: NodeBase | null): boolean {
+  const parentId = parent._id;
+  const childId = child._id;
+  const refId = refChild == null ? -1 : refChild._id;
+  if (
+    parentId < 0 ||
+    typeof childId !== "number" ||
+    childId < 0 ||
+    (refChild != null && (refId < 0 || nodeHandle(refChild) !== dom)) ||
+    hostIdToDoc.size > 0 ||
+    templateOfContent.size > 0 ||
+    reportsSiblings() ||
+    hasLiveRanges() ||
+    ksInternals.queueDisconnected ||
+    parent.nodeType !== ELEMENT_NODE ||
+    nodeHandle(parent) !== dom ||
+    nodeHandle(child) !== dom
+  ) {
+    return false;
+  }
+  const childNT = child.nodeType;
+  if (childNT !== ELEMENT_NODE && childNT !== TEXT_NODE && childNT !== COMMENT_NODE) {
+    return false;
+  }
+  settleTemplateContent(parent);
+  const packed = dom.insertChildNode(
+    parentId,
+    childId,
+    refId,
+    childNT === ELEMENT_NODE,
+    hasDemotedRoots(),
+  );
+  if (packed < 0) return false;
+  const flags = packed & 15;
+  afterInsertNode(childId, (flags & INSERT_FLAG_IN_DETACHED_PARENT) !== 0);
+  maybeScheduleSlotchange(parentId);
+  bumpMutationSeq(undefined, true);
+  const wasMoved = (flags & INSERT_FLAG_WAS_MOVED) !== 0;
+  notifyInsertedWithContent(child, wasMoved, flags & 3);
+  const rootChanged = ksInternals.documentRootChildrenChanged;
+  if (rootChanged) {
+    if (wasMoved) {
+      const oldParentId = (packed - flags) / 16 - 1;
+      if (oldParentId >= 0 && oldParentId !== parentId) {
+        const oldParent = liveWrapper(oldParentId);
+        if (oldParent) rootChanged(oldParent, child);
+      }
+    }
+    rootChanged(parent);
+  }
+  return true;
 }
 
 // Both insertion methods take the children of a fragment through here, as one change.
@@ -231,14 +290,18 @@ function insertFragment(
     : HAS_NAMES | HAS_RESOURCES;
   let previous: NodeBase | null = null;
   if (reportsSiblings()) previous = before ? before.previousSibling : parent.lastChild;
-  const referenceId = before && before._id >= 0 ? safeReferenceId(parent._id, before._id) : 0;
+  const referenceId = before && before._id >= 0 ? safeReferenceId(parent._id, before._id) : -1;
   const moved = kids.filter((k) => typeof k._id === "number" && k._id >= 0);
+  const checkDetached = hasDemotedRoots();
   for (const k of moved) {
-    try {
-      dom.removeNode(k._id);
-    } catch {}
-    if (referenceId === 0) dom.appendChildNode(parent._id, k._id);
-    else dom.insertBeforeNode(parent._id, k._id, referenceId);
+    const packed = dom.insertChildNode(parent._id, k._id, referenceId, false, checkDetached);
+    if (packed >= 0) {
+      afterInsertNode(k._id, (packed & INSERT_FLAG_IN_DETACHED_PARENT) !== 0);
+    } else if (referenceId < 0) {
+      dom.appendChildNode(parent._id, k._id);
+    } else {
+      dom.insertBeforeNode(parent._id, k._id, referenceId);
+    }
   }
   bumpMutationSeq(undefined, true);
   if (ksInternals.cdpDomActive) recordInsertedNodes(parent, moved, previous);
@@ -1237,12 +1300,12 @@ const LEAF_PARENT_TYPES = new Set<number>([
   DOCTYPE_NODE,
 ]);
 
-function safeReferenceId(parentId: number, referenceId: number) {
-  if (referenceId === 0) return 0;
+function safeReferenceId(parentId: number, referenceId: number): number {
+  if (referenceId < 0) return -1;
   try {
-    return dom.parentId(referenceId) === parentId ? referenceId : 0;
+    return dom.parentId(referenceId) === parentId ? referenceId : -1;
   } catch {
-    return 0;
+    return -1;
   }
 }
 
@@ -1749,6 +1812,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
   appendChild<T extends NodeBase>(child: T): T {
     maybeScheduleSlotchange(this._id);
     if (!child) throw notSupported("appendChild: null/undefined child");
+    if (tryFastInsert(this, child, null)) return child;
     settleTemplateContent(this);
     assertCanHaveChildren(this, "appendChild");
     assertNotDocumentChild(child, "appendChild");
@@ -1787,10 +1851,6 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       // first child on.
       const tracksRanges = hasLiveRanges();
       const oldIndex = oldParent && tracksRanges ? nodeIndexOf(child) : -1;
-      try {
-        // Blitz corrupts its child list if appendChildNode receives an attached same-parent child.
-        if (intraParent) dom.removeNode(child._id);
-      } catch {}
       if (oldParent && oldIndex >= 0) {
         rangeBeforeRemove(oldParent, oldIndex, child);
       }
@@ -1800,24 +1860,34 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         const newIdx = dom.childCount(this._id) - 1;
         if (newIdx >= 0) rangeAfterInsert(this, newIdx, 1);
       }
-      if (oldParent && !intraParent && typeof oldParent._id === "number" && oldParent._id >= 0) {
+      if (
+        ksInternals.cdpDomActive &&
+        oldParent &&
+        !intraParent &&
+        typeof oldParent._id === "number" &&
+        oldParent._id >= 0
+      ) {
         recordCdpMutation({
           kind: "childNodeRemoved",
           parentNodeId: oldParent._id,
           nodeId: child._id,
         });
       }
-      recordCdpMutation({
-        kind: "childNodeInserted",
-        parentNodeId: this._id,
-        previousNodeId: prevSiblingForAdd ? prevSiblingForAdd._id : 0,
-        nodeId: child._id,
-      });
-      // Queue removal before addition, even when an intra-parent move targets the same observer.
-      if (oldParent) {
-        recordChildListMutation(oldParent, [], [child], oldPrevSibling, oldNextSibling);
+      if (ksInternals.cdpDomActive) {
+        recordCdpMutation({
+          kind: "childNodeInserted",
+          parentNodeId: this._id,
+          previousNodeId: prevSiblingForAdd ? prevSiblingForAdd._id : 0,
+          nodeId: child._id,
+        });
       }
-      recordChildListMutation(this, [child], [], prevSiblingForAdd, null);
+      // Queue removal before addition, even when an intra-parent move targets the same observer.
+      if (mutationObserverCount() > 0) {
+        if (oldParent) {
+          recordChildListMutation(oldParent, [], [child], oldPrevSibling, oldNextSibling);
+        }
+        recordChildListMutation(this, [child], [], prevSiblingForAdd, null);
+      }
       notifyInserted(child, oldParent !== null);
       if (oldParent && !intraParent) ksInternals.documentRootChildrenChanged?.(oldParent, child);
       ksInternals.documentRootChildrenChanged?.(this);
@@ -1844,6 +1914,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (!newChild) {
       throw new TypeError("insertBefore: first argument is not a Node");
     }
+    if (tryFastInsert(this, newChild, refChild)) return newChild;
     assertCanHaveChildren(this, "insertBefore");
     assertNotAncestor(this, newChild, "insertBefore");
     if (refChild && refChild._id >= 0 && !isChildOf(refChild, this)) {
@@ -1915,11 +1986,6 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (tracksRanges) {
       refIndex = refChild ? nodeIndexOf(refChild) : dom.childCount(this._id);
     }
-    try {
-      // Detach before the wasm move, as a move of an attached child within its parent corrupts
-      // Blitz's child list.
-      if (intraParent) dom.removeNode(newId);
-    } catch {}
     if (oldParent && insertBeforeOldIndex >= 0) {
       rangeBeforeRemove(oldParent, insertBeforeOldIndex, newChild);
     }
@@ -1932,23 +1998,33 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       }
       rangeAfterInsert(this, landedIdx, 1);
     }
-    if (oldParent && !intraParent && typeof oldParent._id === "number" && oldParent._id >= 0) {
+    if (
+      ksInternals.cdpDomActive &&
+      oldParent &&
+      !intraParent &&
+      typeof oldParent._id === "number" &&
+      oldParent._id >= 0
+    ) {
       recordCdpMutation({
         kind: "childNodeRemoved",
         parentNodeId: oldParent._id,
         nodeId: newId,
       });
     }
-    recordCdpMutation({
-      kind: "childNodeInserted",
-      parentNodeId: this._id,
-      previousNodeId: prevSiblingForAdd ? prevSiblingForAdd._id : 0,
-      nodeId: newId,
-    });
-    if (oldParent) {
-      recordChildListMutation(oldParent, [], [newChild], oldPrevSibling, oldNextSibling);
+    if (ksInternals.cdpDomActive) {
+      recordCdpMutation({
+        kind: "childNodeInserted",
+        parentNodeId: this._id,
+        previousNodeId: prevSiblingForAdd ? prevSiblingForAdd._id : 0,
+        nodeId: newId,
+      });
     }
-    recordChildListMutation(this, [newChild], [], prevSiblingForAdd, nextSiblingForAdd);
+    if (mutationObserverCount() > 0) {
+      if (oldParent) {
+        recordChildListMutation(oldParent, [], [newChild], oldPrevSibling, oldNextSibling);
+      }
+      recordChildListMutation(this, [newChild], [], prevSiblingForAdd, nextSiblingForAdd);
+    }
     notifyInserted(newChild, oldParent !== null);
     if (oldParent && oldParent !== this) {
       ksInternals.documentRootChildrenChanged?.(oldParent, newChild);
@@ -1967,6 +2043,40 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (typeof child._id !== "number" || child._id < 0) {
       throw new DOMException("removeChild: child is not a child of parent", "NotFoundError");
     }
+    const parentId = this._id;
+    const childId = child._id;
+    const childNT = child.nodeType;
+    if (
+      parentId >= 0 &&
+      !hasNodeIterators() &&
+      !ksInternals.queueDisconnected &&
+      mutationObserverCount() === 0 &&
+      !hasLiveRanges() &&
+      nodeHandle(this) === dom &&
+      nodeHandle(child) === dom
+    ) {
+      const result = dom.removeChildNode(
+        parentId,
+        childId,
+        childNT === ELEMENT_NODE,
+        hasDemotedRoots(),
+      );
+      if (result >= 0) {
+        afterRemoveNode(childId, (result & INSERT_FLAG_IN_DETACHED_PARENT) !== 0);
+        maybeScheduleSlotchange(parentId);
+        bumpMutationSeq(undefined, true);
+        if (ksInternals.cdpDomActive) {
+          recordCdpMutation({
+            kind: "childNodeRemoved",
+            parentNodeId: parentId,
+            nodeId: childId,
+          });
+        }
+        if (result & HAS_NAMES) syncNamedGlobals(childId);
+        ksInternals.documentRootChildrenChanged?.(this, child);
+        return child;
+      }
+    }
     if (!isChildOf(child, this)) {
       throw new DOMException("removeChild: child is not a child of parent", "NotFoundError");
     }
@@ -1983,12 +2093,16 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (content & HAS_RESOURCES) notifyIframeRemoves(child);
     dom.removeNode(child._id);
     bumpMutationSeq(undefined, true);
-    recordCdpMutation({
-      kind: "childNodeRemoved",
-      parentNodeId: this._id,
-      nodeId: removedNodeId,
-    });
-    recordChildListMutation(this, [], [child], removedPrev, removedNext);
+    if (ksInternals.cdpDomActive) {
+      recordCdpMutation({
+        kind: "childNodeRemoved",
+        parentNodeId: this._id,
+        nodeId: removedNodeId,
+      });
+    }
+    if (isObserved) {
+      recordChildListMutation(this, [], [child], removedPrev, removedNext);
+    }
     if (content & HAS_NAMES) syncNamedGlobals(removedNodeId);
     ksInternals.documentRootChildrenChanged?.(this, child);
     return child;
