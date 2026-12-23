@@ -5489,6 +5489,8 @@ export function installGlobals(
       ...idlStubs,
       ...ownConstructorNames,
       ...Object.keys(winMiscDefaults),
+      "CustomElementRegistry",
+      "customElements",
       "scheduler",
       "isSecureContext",
       ...Object.keys(indexedDbGlobals),
