@@ -7558,10 +7558,13 @@ function queryDomRecordSceneResponse(
 async function queryDomGetFontUrlData(
   queryArgs: Record<string, unknown>,
 ): Promise<QueryDomResult<"getFontUrlData">> {
-  const url = String(queryArgs.url || "") || fontUrlForKey(String(queryArgs.key || ""));
+  const rawUrl = String(queryArgs.url || "");
+  const rawKey = String(queryArgs.key || "");
+  const url = rawUrl || fontUrlForKey(rawKey);
   if (!url) return { bytes: null, error: "no url" } satisfies QueryDomResult<"getFontUrlData">;
   try {
-    const bytes = await resolveFontUrlData(url);
+    // A key fallback means the renderer already missed the host store, so re-fetch directly.
+    const bytes = await resolveFontUrlData(url, !rawKey);
     return (
       bytes && bytes.length > 0 ? { bytes } : { bytes: null, error: "unresolvable" }
     ) satisfies QueryDomResult<"getFontUrlData">;
