@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 
 use rustc_hash::FxHashSet;
 
+use super::freeze::{freeze, thaw, FrozenChunks, Pack};
 use super::probe::SweepProbe;
 use super::record::{BlockRecord, Chunks, ParagraphRecord};
 
@@ -77,24 +78,21 @@ fn paragraph_fields(record: &ParagraphRecord) -> [u32; 9] {
     ]
 }
 
+fn same_block(a: &BlockRecord, b: &BlockRecord) -> bool {
+    block_fields(a) == block_fields(b)
+}
+
+fn same_paragraph(a: &ParagraphRecord, b: &ParagraphRecord) -> bool {
+    paragraph_fields(a) == paragraph_fields(b)
+}
+
+#[derive(Default)]
 struct FieldCount {
     eq_prev: u64,
     distinct: u64,
     max_distinct: u64,
     max_delta_bits: u32,
     values: FxHashSet<u32>,
-}
-
-impl Default for FieldCount {
-    fn default() -> Self {
-        Self {
-            eq_prev: 0,
-            distinct: 0,
-            max_distinct: 0,
-            max_delta_bits: 0,
-            values: FxHashSet::default(),
-        }
-    }
 }
 
 /// Counts per field of one list of records, in chunks of `chunk` records.
@@ -109,7 +107,7 @@ fn count<T: Copy>(
     let (mut total, mut chunks) = (0u64, 0u64);
     for record in records.iter() {
         let values = fields(record);
-        if total as usize % chunk == 0 {
+        if (total as usize).is_multiple_of(chunk) {
             for count in &mut counts {
                 count.distinct += count.values.len() as u64;
                 count.max_distinct = count.max_distinct.max(count.values.len() as u64);
@@ -212,8 +210,7 @@ fn extra(blocks: &Chunks<BlockRecord>, paragraphs: &Chunks<ParagraphRecord>) -> 
 /// Field counts of the blocks and paragraphs of a finished sweep.
 pub fn counts(probe: &SweepProbe) -> String {
     let records = probe.records();
-    let block_chunk = std::mem::size_of::<BlockRecord>();
-    let block_chunk = 64 * 1024 / block_chunk.max(1);
+    let block_chunk = 64 * 1024 / std::mem::size_of::<BlockRecord>().max(1);
     let paragraph_chunk = 64 * 1024 / std::mem::size_of::<ParagraphRecord>();
     let blocks = count(&BLOCK_NAMES, &records.blocks, block_chunk, |record| {
         block_fields(record).to_vec()
@@ -234,10 +231,217 @@ pub fn counts(probe: &SweepProbe) -> String {
     )
 }
 
-/// Entry point for the debug export. Mode 0 prints field counts.
-pub fn probe(probe: &SweepProbe, mode: u32, _reps: u32) -> String {
+fn block_records(probe: &SweepProbe) -> Vec<BlockRecord> {
+    probe.records().blocks.iter().copied().collect()
+}
+
+fn paragraph_records(probe: &SweepProbe) -> Vec<ParagraphRecord> {
+    probe.records().paragraphs.iter().copied().collect()
+}
+
+fn chunks_ok<T: Pack>(records: &[T], same: impl Fn(&T, &T) -> bool, bump: impl Fn(&mut T)) -> bool {
+    let mut list: FrozenChunks<T> = FrozenChunks::default();
+    for &record in records {
+        list.push(record);
+    }
+    list.freeze_all();
+    for (index, record) in records.iter().enumerate() {
+        let Some(read) = list.get(index as u32) else {
+            return false;
+        };
+        if !same(record, &read) {
+            return false;
+        }
+    }
+    let target = records.len() / 2;
+    if target >= records.len() {
+        return true;
+    }
+    let original = records[target];
+    let Some(slot) = list.get_mut(target as u32) else {
+        return false;
+    };
+    bump(slot);
+    let changed = list
+        .get(target as u32)
+        .is_some_and(|read| !same(&original, &read));
+    list.freeze_all();
+    let still_changed = list
+        .get(target as u32)
+        .is_some_and(|read| !same(&original, &read));
+    let mut others = true;
+    for (index, record) in records.iter().enumerate() {
+        if index != target
+            && list
+                .get(index as u32)
+                .is_none_or(|read| !same(record, &read))
+        {
+            others = false;
+        }
+    }
+    changed && still_changed && others && list.len() as usize == records.len()
+}
+
+/// Round trip check and sizes of the frozen blocks and paragraphs.
+pub fn check(probe: &SweepProbe) -> String {
+    let blocks = block_records(probe);
+    let paragraphs = paragraph_records(probe);
+    let block_bytes = blocks.len() * std::mem::size_of::<BlockRecord>();
+    let paragraph_bytes = paragraphs.len() * std::mem::size_of::<ParagraphRecord>();
+    let frozen_blocks = freeze(&blocks);
+    let mut out_blocks = Vec::new();
+    let block_ok = thaw(&frozen_blocks, &mut out_blocks).is_ok()
+        && out_blocks.len() == blocks.len()
+        && out_blocks
+            .iter()
+            .zip(&blocks)
+            .all(|(a, b)| same_block(a, b));
+    let frozen_paragraphs = freeze(&paragraphs);
+    let mut out_paragraphs = Vec::new();
+    let paragraph_ok = thaw(&frozen_paragraphs, &mut out_paragraphs).is_ok()
+        && out_paragraphs.len() == paragraphs.len()
+        && out_paragraphs
+            .iter()
+            .zip(&paragraphs)
+            .all(|(a, b)| same_paragraph(a, b));
+    let block_chunks_ok = chunks_ok(&blocks, same_block, |record| record.flags ^= 1);
+    let paragraph_chunks_ok = chunks_ok(&paragraphs, same_paragraph, |record| record.lines ^= 1);
+    let ratio = |frozen: usize, raw: usize| {
+        if raw == 0 {
+            0.0
+        } else {
+            raw as f64 / frozen.max(1) as f64
+        }
+    };
+    format!(
+        "{{\"blocks\":{{\"records\":{},\"bytes\":{block_bytes},\"frozen\":{},\
+         \"ratio\":{:.2},\"ok\":{block_ok}}},\"paragraphs\":{{\"records\":{},\"bytes\":{paragraph_bytes},\
+         \"frozen\":{},\"ratio\":{:.2},\"ok\":{paragraph_ok}}},\
+         \"chunks\":{{\"blocksOk\":{block_chunks_ok},\"paragraphsOk\":{paragraph_chunks_ok}}}}}",
+        blocks.len(),
+        frozen_blocks.len(),
+        ratio(frozen_blocks.len(), block_bytes),
+        paragraphs.len(),
+        frozen_paragraphs.len(),
+        ratio(frozen_paragraphs.len(), paragraph_bytes),
+    )
+}
+
+/// Timed loops. `reps` iterations run inside one call; the script divides the time by `reps`.
+pub fn timed(probe: &SweepProbe, mode: u32, reps: u32) -> String {
+    let reps = reps.max(1) as usize;
+    let mut checksum = 0u64;
+    match mode {
+        2 => {
+            let blocks = block_records(probe);
+            for _ in 0..reps {
+                checksum ^= freeze(&blocks).len() as u64;
+            }
+        }
+        3 => {
+            let blocks = block_records(probe);
+            let frozen = freeze(&blocks);
+            let mut out: Vec<BlockRecord> = Vec::new();
+            for _ in 0..reps {
+                if thaw(&frozen, &mut out).is_err() {
+                    return String::from("{\"ok\":false}");
+                }
+                if let Some(last) = out.last() {
+                    checksum ^= u64::from(last.flags);
+                }
+            }
+        }
+        4 => {
+            let paragraphs = paragraph_records(probe);
+            for _ in 0..reps {
+                checksum ^= freeze(&paragraphs).len() as u64;
+            }
+        }
+        5 => {
+            let paragraphs = paragraph_records(probe);
+            let frozen = freeze(&paragraphs);
+            let mut out: Vec<ParagraphRecord> = Vec::new();
+            for _ in 0..reps {
+                if thaw(&frozen, &mut out).is_err() {
+                    return String::from("{\"ok\":false}");
+                }
+                if let Some(last) = out.last() {
+                    checksum ^= u64::from(last.lines);
+                }
+            }
+        }
+        6 => {
+            let blocks: Vec<BlockRecord> = probe
+                .records()
+                .blocks
+                .iter()
+                .take(BlockRecord::CHUNK)
+                .copied()
+                .collect();
+            for _ in 0..reps {
+                checksum ^= freeze(&blocks).len() as u64;
+            }
+        }
+        7 => {
+            let blocks: Vec<BlockRecord> = probe
+                .records()
+                .blocks
+                .iter()
+                .take(BlockRecord::CHUNK)
+                .copied()
+                .collect();
+            let frozen = freeze(&blocks);
+            let mut out: Vec<BlockRecord> = Vec::new();
+            for _ in 0..reps {
+                if thaw(&frozen, &mut out).is_err() {
+                    return String::from("{\"ok\":false}");
+                }
+                if let Some(last) = out.last() {
+                    checksum ^= u64::from(last.flags);
+                }
+            }
+        }
+        8 => {
+            let paragraphs: Vec<ParagraphRecord> = probe
+                .records()
+                .paragraphs
+                .iter()
+                .take(ParagraphRecord::CHUNK)
+                .copied()
+                .collect();
+            for _ in 0..reps {
+                checksum ^= freeze(&paragraphs).len() as u64;
+            }
+        }
+        9 => {
+            let paragraphs: Vec<ParagraphRecord> = probe
+                .records()
+                .paragraphs
+                .iter()
+                .take(ParagraphRecord::CHUNK)
+                .copied()
+                .collect();
+            let frozen = freeze(&paragraphs);
+            let mut out: Vec<ParagraphRecord> = Vec::new();
+            for _ in 0..reps {
+                if thaw(&frozen, &mut out).is_err() {
+                    return String::from("{\"ok\":false}");
+                }
+                if let Some(last) = out.last() {
+                    checksum ^= u64::from(last.lines);
+                }
+            }
+        }
+        _ => {}
+    }
+    format!("{{\"ok\":true,\"checksum\":\"{checksum:016x}\"}}")
+}
+
+/// Entry point for the debug export: 0 counts, 1 check and sizes, 2..9 timed loops.
+pub fn probe(probe: &SweepProbe, mode: u32, reps: u32) -> String {
     match mode {
         0 => counts(probe),
-        _ => String::from("{}"),
+        1 => check(probe),
+        mode => timed(probe, mode, reps),
     }
 }
