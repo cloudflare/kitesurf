@@ -380,7 +380,7 @@ impl<'t> LineFinder<'t> {
         shape_items(
             &mut ctx,
             &mut s,
-            specs.is_empty(),
+            false,
             Some(inline),
             false,
             style.direction == Direction::Rtl,
