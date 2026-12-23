@@ -244,15 +244,6 @@ impl Sweep<'_, '_> {
         if !is_replaced {
             return false;
         }
-        if self.depth != 0 {
-            let own = &self.styles.get(style).style;
-            let key = self
-                .doc
-                .element(node)
-                .map_or("other", |el| block_key(el, own));
-            self.refusal = Some(Reason::Block(key));
-            return true;
-        }
         if self.has_floats() || self.has_pseudos(node) {
             return false;
         }
