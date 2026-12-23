@@ -7,7 +7,9 @@
 use std::collections::BTreeMap;
 use wave_dom::Document;
 use wave_text::TextContext;
-use super::flex::{Container, ItemSize, ItemSizes, Refusal, Scratch};
+use super::flex::{Container, Intrinsic, ItemInfo, ItemSize, ItemSizes, Refusal, Scratch};
+use crate::fc::replaced_oof::fills_available;
+use crate::fc::flex::helpers::is_table;
 use super::island::OldLayout;
 use crate::box_tree::{BoxKind, BoxNode};
 use crate::context::ConstraintSpace;
@@ -41,16 +43,32 @@ impl ItemSizes for Answers<'_, '_> {
         self.children[item].style
     }
 
-    fn intrinsic(&mut self, item: usize, stretch: Option<f32>) -> (f32, f32) {
+    fn info(&self, item: usize) -> ItemInfo {
+        let child = &self.children[item];
+        let meta = self.ctx.boxes.meta_of(child.node);
+        let replaced = child.node.kind == BoxKind::Replaced;
+        ItemInfo {
+            ratio: meta.aspect_ratio,
+            fills_available: replaced && fills_available(child.style, meta),
+            table: is_table(child.node.kind),
+            replaced,
+        }
+    }
+
+    fn intrinsic(&mut self, item: usize, stretch: Option<f32>, kind: Intrinsic) -> (f32, f32) {
         self.intrinsic += 1;
         let child = &self.children[item];
         let mut space = measure_space_cfg(&self.cfg);
+        if is_table(child.node.kind) && kind != Intrinsic::TableFloor {
+            space.pct_inline = None;
+            space.fixed_inline = None;
+        }
         if let Some(height) = stretch {
             space.pct_block = stretch;
             space.fixed_block = stretch;
             space.available.block = height;
         }
-        if self.cfg.is_row {
+        if self.cfg.is_row && kind != Intrinsic::TableFloor {
             set_item_block_basis(
                 &mut space,
                 child.node.kind,
@@ -58,7 +76,15 @@ impl ItemSizes for Answers<'_, '_> {
                 self.cfg.content_block,
                 stretch,
             );
-            space.ignore_preferred_inline = true;
+            space.ignore_preferred_inline = kind == Intrinsic::Content;
+            if space.ignore_preferred_inline
+                && child.node.kind == BoxKind::Replaced
+                && child.style.width.has_percentage()
+                && self.ctx.boxes.meta_of(child.node).is_form_control
+            {
+                space.pct_inline = None;
+                space.fixed_inline = None;
+            }
         }
         let sizes = self.ctx.measure_intrinsic(child.id, &space);
         (sizes.min_content, sizes.max_content)
@@ -78,7 +104,10 @@ impl ItemSizes for Answers<'_, '_> {
         if self.cfg.is_row {
             space.definite_block = block.is_some() && child.style.height.is_auto();
         } else if block.is_none() {
-            if !child.style.height.is_auto() {
+            if !child.style.height.is_auto()
+                || child.style.aspect_ratio.is_some()
+                || is_table(child.node.kind)
+            {
                 space.content_sized = Some(child.id);
             }
         } else {
@@ -190,13 +219,6 @@ impl<'a> Probe<'a> {
             let s = old.boxes.style_by_id(node.style_id);
             if is_oof(s) {
                 return Err(Refusal::Positioned);
-            }
-            if matches!(
-                node.kind,
-                BoxKind::Replaced | BoxKind::Table | BoxKind::AnonymousTableWrapper
-            ) || old.boxes.meta_of(node).aspect_ratio.is_some()
-            {
-                return Err(Refusal::SpecialItem);
             }
             self.children.push(Child {
                 id: child,

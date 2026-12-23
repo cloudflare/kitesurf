@@ -975,7 +975,7 @@ pub(crate) mod helpers {
         if [size, min, max].iter().any(|value| value.has_percentage()) { cs.pct_block = cfg.content_block; }
     }
 
-    pub(super) fn is_table(kind: BoxKind) -> bool { matches!(kind, BoxKind::Table | BoxKind::AnonymousTableWrapper) }
+    pub(crate) fn is_table(kind: BoxKind) -> bool { matches!(kind, BoxKind::Table | BoxKind::AnonymousTableWrapper) }
 
     /// Make the content of a table in a row its minimum cross size, which no height, limit or
     /// stretching goes below. A table that has none of these ends up at that size anyway.

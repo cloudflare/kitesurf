@@ -25,11 +25,26 @@ pub(super) struct ItemSize {
     pub last: Option<f32>,
 }
 
+pub(super) struct ItemInfo {
+    pub ratio: Option<f32>,
+    pub fills_available: bool,
+    pub table: bool,
+    pub replaced: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Intrinsic {
+    Content,
+    Preferred,
+    TableFloor,
+}
+
 pub(super) trait ItemSizes {
+    fn info(&self, item: usize) -> ItemInfo;
     fn style(&self, item: usize) -> &BoxStyle;
     // Intrinsic sizes and used constraints are content sizes, as in the flex helpers. The
     // measured block size includes the edges: subtracting and adding them can lose a bit.
-    fn intrinsic(&mut self, item: usize, stretch: Option<f32>) -> (f32, f32);
+    fn intrinsic(&mut self, item: usize, stretch: Option<f32>, kind: Intrinsic) -> (f32, f32);
     fn at(&mut self, item: usize, inline: f32, block: Option<f32>) -> ItemSize;
     fn notices_height(&self, item: usize, given: bool) -> bool;
 }
@@ -42,7 +57,6 @@ pub(super) enum Refusal {
     Percentage,
     Ratio,
     Keyword,
-    SpecialItem,
     Missing,
     Containment,
 }
@@ -70,9 +84,6 @@ fn check_style(style: &BoxStyle) -> Result<(), Refusal> {
     }
     if style.position == PositionKind::Sticky {
         return Err(Refusal::Sticky);
-    }
-    if style.aspect_ratio.is_some() {
-        return Err(Refusal::Ratio);
     }
     Ok(())
 }
@@ -121,24 +132,49 @@ impl Container<'_> {
         let main = |v| resolve_box(v, main_basis, main_pb, s.box_sizing);
         let cross = |v| resolve_box(v, cross_basis, cross_pb, s.box_sizing);
         let preferred = main(main_style);
+        let info = sizes.info(i);
+        let ratio = s
+            .aspect_ratio
+            .or(info.ratio)
+            .filter(|r| r.is_finite() && *r > 0.0);
         let fixed = main(s.flex_basis).or(preferred);
         let mut min_main = main(main_min).unwrap_or(0.0);
         let max_main = main(main_max).unwrap_or(f32::INFINITY).max(min_main);
-        let min_cross = cross(cross_min).unwrap_or(0.0);
+        let mut min_cross = cross(cross_min).unwrap_or(0.0);
         let max_cross = cross(cross_max).unwrap_or(f32::INFINITY).max(min_cross);
         let cross_prop = cross(cross_style);
         let auto_min =
             main_min.is_auto() && matches!(overflow, OverflowMode::Visible | OverflowMode::Clip);
-        let can_shrink = s.flex_shrink > 0.0 || fixed != preferred;
+        let stretched = if self.row() {
+            stretched_row_cross(self.style, s, self.block, cross_pb, cross_margin)
+        } else {
+            None
+        };
+        let transferred =
+            ratio
+                .zip(cross_prop.or(stretched))
+                .map(|(r, value)| if self.row() { value * r } else { value / r });
+        let fill = self.row() && info.fills_available && main_style.is_auto();
+        let basis = fixed
+            .or(transferred)
+            .or_else(|| fill.then(|| (self.inline - main_pb - margin_sum(main_margin)).max(0.0)));
+        let can_shrink = s.flex_shrink > 0.0 || fixed != preferred || preferred.is_none();
         let needs_min = auto_min && can_shrink && preferred != Some(0.0) && max_main > 0.0;
         let mut cross_pre = 0.0;
         let (min, max) = if self.row() {
-            let stretched = stretched_row_cross(self.style, s, self.block, cross_pb, cross_margin);
-            if fixed.is_none() || needs_min {
-                sizes.intrinsic(i, stretched)
+            let content = if needs_min {
+                Some(sizes.intrinsic(i, stretched, Intrinsic::Content))
             } else {
-                (0.0, 0.0)
-            }
+                None
+            };
+            let max = if basis.is_some() {
+                0.0
+            } else if let Some((_, max)) = content.filter(|_| !info.replaced && !info.table) {
+                max
+            } else {
+                sizes.intrinsic(i, stretched, Intrinsic::Preferred).1
+            };
+            (content.map_or(0.0, |v| v.0), max)
         } else {
             let fills = effective_align(s.align_self, self.style.align_items)
                 == AlignValue::Stretch
@@ -147,14 +183,14 @@ impl Container<'_> {
                 && self.style.flex_wrap == FlexWrap::NoWrap;
             let width = if let Some(width) = cross_prop {
                 width
-            } else if fills {
+            } else if fills || (info.fills_available && cross_style.is_auto()) {
                 (self.inline - cross_pb - margin_sum(cross_margin)).max(0.0)
             } else {
-                let (min, max) = sizes.intrinsic(i, None);
+                let (min, max) = sizes.intrinsic(i, None, Intrinsic::Preferred);
                 max.max(0.0).min(self.inline.max(min.max(0.0)))
             };
             cross_pre = clamp_size(width, min_cross, max_cross);
-            if fixed.is_none() || needs_min {
+            if basis.is_none() || needs_min || (info.table && ratio.is_none()) {
                 let size = sizes.at(i, cross_pre, None);
                 *measured = Some(size);
                 let content = (size.block - main_pb).max(0.0);
@@ -166,7 +202,18 @@ impl Container<'_> {
         if needs_min {
             min_main = min_main.max(min.min(max_main).min(preferred.unwrap_or(f32::INFINITY)));
         }
-        let base = fixed.unwrap_or(max.max(0.0));
+        if info.table {
+            let floor = sizes.intrinsic(i, None, Intrinsic::TableFloor).0;
+            if self.row() {
+                min_main = min_main.max(floor);
+            } else {
+                min_cross = min_cross.max(floor);
+                if ratio.is_none() {
+                    min_main = min_main.max(min);
+                }
+            }
+        }
+        let base = basis.unwrap_or(max.max(0.0));
         let hyp = clamp_size(base, min_main, max_main);
         let s = sizes.style(i);
         Ok(Item {
@@ -188,7 +235,7 @@ impl Container<'_> {
             target: hyp,
             cross: 0.0,
             cross_prop,
-            ratio: None,
+            ratio,
             frag: None,
             frozen: false,
             violation: 0.0,
@@ -257,6 +304,9 @@ impl Container<'_> {
     ) -> Result<ItemSize, Refusal> {
         let style = self.style;
         check_style(style)?;
+        if style.aspect_ratio.is_some() && self.block.is_none() {
+            return Err(Refusal::Ratio);
+        }
         if style.has_size_containment() {
             return Err(Refusal::Containment);
         }
@@ -392,7 +442,7 @@ impl Container<'_> {
                         measured[i] = None;
                     }
                 }
-                if !self.row() && stretch(item, style) && style.flex_wrap != FlexWrap::NoWrap {
+                if !self.row() && stretch(item, style) {
                     let content =
                         (line.cross - item.cross_pb - margin_sum(item.cross_margin)).max(0.0);
                     item.cross = clamp_size(content, item.min_cross, item.max_cross);
@@ -407,7 +457,12 @@ impl Container<'_> {
                     && result.first.is_none();
                 if i == 0 || first || i + 1 == count {
                     let (inline, height) = self.axes(item.target, item.cross);
-                    let m = measured[i].unwrap_or_else(|| sizes.at(i, inline, Some(height)));
+                    let given = self.row()
+                        || self.block.is_some()
+                        || item.main_definite
+                        || (item.target - item.base).abs() > EPS;
+                    let m =
+                        measured[i].unwrap_or_else(|| sizes.at(i, inline, given.then_some(height)));
                     let base = rect.y + m.first.unwrap_or(rect.height);
                     fallback.get_or_insert(base);
                     if first {
@@ -430,7 +485,12 @@ impl Container<'_> {
     ) {
         for i in line.start..line.end {
             let item = &mut items[i];
-            item.cross = item.cross_pre;
+            let width = match (item.cross_prop, item.ratio) {
+                (Some(width), _) => width,
+                (_, Some(ratio)) => item.target * ratio,
+                _ => item.cross_pre,
+            };
+            item.cross = clamp_size(width, item.min_cross, item.max_cross);
             item.border_cross = item.cross + item.cross_pb;
             line.cross = line
                 .cross
@@ -441,11 +501,15 @@ impl Container<'_> {
             let given =
                 self.block.is_some() || item.main_definite || (item.target - item.base).abs() > EPS;
             if self.style.flex_wrap == FlexWrap::NoWrap
+                && (item.ratio.is_none() || item.cross_prop.is_some())
                 && item.target == (m.block - item.main_pb).max(0.0)
                 && !sizes.notices_height(i, given)
             {
                 item.border_main = m.block;
-            } else if given || self.style.flex_wrap != FlexWrap::NoWrap {
+            } else if given
+                || self.style.flex_wrap != FlexWrap::NoWrap
+                || item.cross != item.cross_pre
+            {
                 measured[i] = None;
             }
         }
@@ -466,13 +530,25 @@ impl Container<'_> {
             let known = self
                 .block
                 .filter(|_| stretches && self.style.flex_wrap == FlexWrap::NoWrap);
+            let own = sizes.style(i);
+            let floor = sizes.info(i).table
+                && item.ratio.is_none()
+                && (stretches || !own.height.is_auto() || !own.max_height.is_auto());
+            if floor {
+                let size = sizes.at(i, item.target, None);
+                item.min_cross = item.min_cross.max(size.block - item.cross_pb);
+                if item.cross_prop.is_none() && known.is_none() {
+                    measured[i] = Some(size);
+                }
+            }
             let cross = if let Some(value) = item.cross_prop {
                 value
+            } else if let Some(ratio) = item.ratio {
+                item.target / ratio
             } else if let Some(height) = known {
                 (height - item.cross_pb - margin_sum(item.cross_margin)).max(0.0)
             } else {
-                let size = sizes.at(i, item.target, None);
-                measured[i] = Some(size);
+                let size = measured[i].get_or_insert_with(|| sizes.at(i, item.target, None));
                 (size.block - item.cross_pb).max(0.0)
             };
             item.cross = clamp_size(cross, item.min_cross, item.max_cross);
