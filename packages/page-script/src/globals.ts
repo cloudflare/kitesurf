@@ -2127,6 +2127,7 @@ export function installGlobals(
           navigationUrl:
             win && win.location && typeof win.location.href === "string" ? win.location.href : "",
           EventTarget: ksGlobal.EventTarget,
+          ...(win ? { windowTarget: win } : {}),
         },
         options.resourceTimings ?? [],
       );
@@ -5087,6 +5088,7 @@ export function installGlobals(
       "PerformanceEntry",
       "PerformanceMark",
       "PerformanceMeasure",
+      "PerformanceNavigationTiming",
       "PerformanceResourceTiming",
       "queueMicrotask",
       "reportError",

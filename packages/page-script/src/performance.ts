@@ -66,6 +66,8 @@ export interface PerformanceTimelineHost {
   navigationUrl: string;
   /** Page EventTarget constructor, so `performance` is a real EventTarget in the page realm. */
   EventTarget: new () => PerformanceEventTarget;
+  /** Optional Window object so `[Replaceable] performance` is installed on it as an accessor. */
+  windowTarget?: object;
 }
 
 /** A resource entry seeded from an engine prefetch or a startup script descriptor. */
@@ -110,12 +112,44 @@ export function markDocumentPerformanceTiming(phase: DocumentTimingPhase): void 
 type ObserverDeliveryOptions = { droppedEntriesCount?: number };
 
 type EntryJSON = {
+  id: number;
   name: string;
   entryType: string;
   startTime: number;
   duration: number;
+  navigationId: number;
   [field: string]: unknown;
 };
+
+type EntryRecord = {
+  id: number;
+  name: string;
+  entryType: string;
+  startTime: number;
+  duration: number;
+  navigationId: number;
+};
+
+const makeEnumerable = (target: object, names: readonly string[]): void => {
+  for (const name of names) {
+    const descriptor = Object.getOwnPropertyDescriptor(target, name);
+    if (descriptor?.configurable) {
+      Object.defineProperty(target, name, { ...descriptor, enumerable: true });
+    }
+  }
+};
+
+const defineToStringTag = (prototype: object, tag: string): void => {
+  Object.defineProperty(prototype, Symbol.toStringTag, {
+    value: tag,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  (typeof value === "object" && value !== null) || typeof value === "function";
 
 /**
  * Installs PerformanceEntry/Mark/Measure/NavigationTiming, Performance,
@@ -137,29 +171,76 @@ export function installPerformanceTimeline(
   const cloneDetail = (value: unknown): unknown =>
     value === undefined ? null : host.cloneDetail(value);
 
+  const ENTRY_TOKEN = Symbol("kitesurf-performance-entry-token");
+  const entryRecords = new WeakMap<object, EntryRecord>();
+  const entryState = (receiver: unknown): EntryRecord => {
+    const record =
+      typeof receiver === "object" && receiver !== null ? entryRecords.get(receiver) : undefined;
+    if (record === undefined) throw new TypeError("Illegal invocation");
+    return record;
+  };
+  const navigationId = 1;
+  let nextEntryId = 1;
+
   class PerformanceEntry {
-    readonly name: string;
-    readonly entryType: string;
-    readonly startTime: number;
-    readonly duration: number;
-    constructor(name: unknown, entryType: string, startTime: number, duration: number) {
-      this.name = String(name);
-      this.entryType = entryType;
-      this.startTime = Number(startTime);
-      this.duration = Number(duration);
+    constructor(
+      token?: unknown,
+      name?: unknown,
+      entryType?: string,
+      startTime?: number,
+      duration?: number,
+    ) {
+      if (token !== ENTRY_TOKEN) throw new TypeError("Illegal constructor");
+      entryRecords.set(this, {
+        id: nextEntryId++,
+        name: String(name),
+        entryType: String(entryType),
+        startTime: Number(startTime),
+        duration: Number(duration),
+        navigationId,
+      });
+    }
+    get id(): number {
+      return entryState(this).id;
+    }
+    get name(): string {
+      return entryState(this).name;
+    }
+    get entryType(): string {
+      return entryState(this).entryType;
+    }
+    get startTime(): number {
+      return entryState(this).startTime;
+    }
+    get duration(): number {
+      return entryState(this).duration;
+    }
+    get navigationId(): number {
+      return entryState(this).navigationId;
     }
     toJSON(): EntryJSON {
+      const record = entryState(this);
       return {
-        name: this.name,
-        entryType: this.entryType,
-        startTime: this.startTime,
-        duration: this.duration,
+        id: record.id,
+        name: record.name,
+        entryType: record.entryType,
+        startTime: record.startTime,
+        duration: record.duration,
+        navigationId: record.navigationId,
       };
     }
-    get [Symbol.toStringTag](): string {
-      return "PerformanceEntry";
-    }
   }
+  Object.defineProperty(PerformanceEntry, "length", { value: 0, configurable: true });
+  makeEnumerable(PerformanceEntry.prototype, [
+    "id",
+    "name",
+    "entryType",
+    "startTime",
+    "duration",
+    "navigationId",
+    "toJSON",
+  ]);
+  defineToStringTag(PerformanceEntry.prototype, "PerformanceEntry");
 
   const markDetails = new WeakMap<object, unknown>();
   // performance.mark() must stamp the receiver's clock, but the page-facing constructor takes
@@ -180,35 +261,44 @@ export function installPerformanceTimeline(
       const defaultStartTime =
         internalStartTime?.token === MARK_START_TIME_TOKEN ? internalStartTime.startTime : clock();
       const options = readMarkOptions(markOptions, defaultStartTime);
-      super(markName, "mark", options.startTime, 0);
+      super(ENTRY_TOKEN, markName, "mark", options.startTime, 0);
       markDetails.set(this, options.detail);
     }
-    get [Symbol.toStringTag](): string {
-      return "PerformanceMark";
+    get detail(): unknown {
+      if (!markDetails.has(this)) throw new TypeError("Illegal invocation");
+      return markDetails.get(this) ?? null;
     }
   }
+  makeEnumerable(PerformanceMark.prototype, ["detail"]);
+  defineToStringTag(PerformanceMark.prototype, "PerformanceMark");
+  Object.defineProperty(PerformanceMark, "length", { value: 1, configurable: true });
 
   const measureDetails = new WeakMap<object, unknown>();
   // Only measure() may mint a PerformanceMeasure: the interface has no constructor on the page.
   const MEASURE_TOKEN = Symbol("kitesurf-performance-measure-token");
   class PerformanceMeasure extends PerformanceEntry {
     constructor(
-      token: unknown,
-      name: unknown,
-      startTime: number,
-      duration: number,
-      detail: unknown,
+      token?: unknown,
+      name?: unknown,
+      startTime?: number,
+      duration?: number,
+      detail?: unknown,
     ) {
       if (token !== MEASURE_TOKEN) throw new TypeError("Illegal constructor");
       const clonedDetail = cloneDetail(detail);
-      super(name, "measure", startTime, duration);
+      super(ENTRY_TOKEN, name, "measure", startTime, duration);
       measureDetails.set(this, clonedDetail);
     }
-    get [Symbol.toStringTag](): string {
-      return "PerformanceMeasure";
+    get detail(): unknown {
+      if (!measureDetails.has(this)) throw new TypeError("Illegal invocation");
+      return measureDetails.get(this) ?? null;
     }
   }
+  makeEnumerable(PerformanceMeasure.prototype, ["detail"]);
+  defineToStringTag(PerformanceMeasure.prototype, "PerformanceMeasure");
+  Object.defineProperty(PerformanceMeasure, "length", { value: 0, configurable: true });
 
+  const NAVIGATION_TIMING_TOKEN = Symbol("kitesurf-performance-navigation-timing-token");
   class PerformanceNavigationTiming extends PerformanceEntry {
     readonly type: string = "navigate";
     readonly redirectCount: number = 0;
@@ -237,15 +327,13 @@ export function installPerformanceTimeline(
     readonly domComplete: number = 0;
     readonly loadEventStart: number = 0;
     readonly loadEventEnd: number = 0;
-    constructor(name: string) {
-      super(name, "navigation", 0, 0);
+    constructor(token?: unknown, name?: string) {
+      if (token !== NAVIGATION_TIMING_TOKEN) throw new TypeError("Illegal constructor");
+      super(ENTRY_TOKEN, name, "navigation", 0, 0);
     }
     toJSON(): EntryJSON {
       return {
-        name: this.name,
-        entryType: this.entryType,
-        startTime: this.startTime,
-        duration: this.duration,
+        ...super.toJSON(),
         type: this.type,
         redirectCount: this.redirectCount,
         initiatorType: this.initiatorType,
@@ -275,10 +363,10 @@ export function installPerformanceTimeline(
         loadEventEnd: this.loadEventEnd,
       };
     }
-    get [Symbol.toStringTag](): string {
-      return "PerformanceNavigationTiming";
-    }
   }
+  makeEnumerable(PerformanceNavigationTiming.prototype, ["toJSON"]);
+  defineToStringTag(PerformanceNavigationTiming.prototype, "PerformanceNavigationTiming");
+  Object.defineProperty(PerformanceNavigationTiming, "length", { value: 0, configurable: true });
 
   const RESOURCE_TIMING_TOKEN = Symbol("kitesurf-performance-resource-timing-token");
   class PerformanceResourceTiming extends PerformanceEntry {
@@ -302,31 +390,30 @@ export function installPerformanceTimeline(
     readonly responseStatus: number = 0;
     readonly renderBlockingStatus: string = "non-blocking";
     constructor(
-      token: unknown,
-      name: string,
-      startTime: number,
-      duration: number,
-      initiatorType: string,
+      token?: unknown,
+      name?: string,
+      startTime?: number,
+      duration?: number,
+      initiatorType?: string,
     ) {
       if (token !== RESOURCE_TIMING_TOKEN) throw new TypeError("Illegal constructor");
-      super(name, "resource", startTime, duration);
-      this.initiatorType = initiatorType;
-      this.fetchStart = startTime;
-      this.domainLookupStart = startTime;
-      this.domainLookupEnd = startTime;
-      this.connectStart = startTime;
-      this.connectEnd = startTime;
-      this.secureConnectionStart = startTime;
-      this.requestStart = startTime;
-      this.responseStart = startTime;
-      this.responseEnd = startTime + duration;
+      const resolvedStart = Number(startTime);
+      const resolvedDuration = Number(duration);
+      super(ENTRY_TOKEN, name, "resource", resolvedStart, resolvedDuration);
+      this.initiatorType = initiatorType ?? "other";
+      this.fetchStart = resolvedStart;
+      this.domainLookupStart = resolvedStart;
+      this.domainLookupEnd = resolvedStart;
+      this.connectStart = resolvedStart;
+      this.connectEnd = resolvedStart;
+      this.secureConnectionStart = resolvedStart;
+      this.requestStart = resolvedStart;
+      this.responseStart = resolvedStart;
+      this.responseEnd = resolvedStart + resolvedDuration;
     }
     toJSON(): EntryJSON {
       return {
-        name: this.name,
-        entryType: this.entryType,
-        startTime: this.startTime,
-        duration: this.duration,
+        ...super.toJSON(),
         initiatorType: this.initiatorType,
         nextHopProtocol: this.nextHopProtocol,
         workerStart: this.workerStart,
@@ -348,10 +435,10 @@ export function installPerformanceTimeline(
         renderBlockingStatus: this.renderBlockingStatus,
       };
     }
-    get [Symbol.toStringTag](): string {
-      return "PerformanceResourceTiming";
-    }
   }
+  makeEnumerable(PerformanceResourceTiming.prototype, ["toJSON"]);
+  defineToStringTag(PerformanceResourceTiming.prototype, "PerformanceResourceTiming");
+  Object.defineProperty(PerformanceResourceTiming, "length", { value: 0, configurable: true });
 
   // Each Performance instance owns a timeline: the main document and every child frame keep
   // separate entries. Marks and measures append here; observers read the main document's
@@ -371,16 +458,17 @@ export function installPerformanceTimeline(
   });
 
   const byStartTime = (a: PerformanceEntry, b: PerformanceEntry): number =>
-    a.startTime - b.startTime;
+    entryState(a).startTime - entryState(b).startTime;
 
   const appendEntry = (timeline: PerformanceTimeline, entry: PerformanceEntry): void => {
+    const startTime = entryState(entry).startTime;
     timeline.entries.push(entry);
     const sorted = timeline.sorted;
     // Appending at or after the newest start time keeps the cached view sorted. Anything else
     // (an explicit past startTime, a measure that ends before it starts) forces a rebuild.
-    if (sorted !== null && entry.startTime >= timeline.sortedMaxStartTime) {
+    if (sorted !== null && startTime >= timeline.sortedMaxStartTime) {
       sorted.push(entry);
-      timeline.sortedMaxStartTime = entry.startTime;
+      timeline.sortedMaxStartTime = startTime;
       return;
     }
     timeline.sorted = null;
@@ -393,8 +481,8 @@ export function installPerformanceTimeline(
     if (sorted === null) {
       sorted = timeline.entries.slice().sort(byStartTime);
       timeline.sorted = sorted;
-      timeline.sortedMaxStartTime =
-        sorted.length > 0 ? sorted[sorted.length - 1].startTime : -Infinity;
+      const last = sorted[sorted.length - 1];
+      timeline.sortedMaxStartTime = last ? entryState(last).startTime : -Infinity;
     }
     return sorted;
   };
@@ -450,7 +538,9 @@ export function installPerformanceTimeline(
     const timelineEntries = timeline.entries;
     for (let index = timelineEntries.length - 1; index >= 0; index--) {
       const entry = timelineEntries[index];
-      if (entry.entryType === "mark" && entry.name === markName) return entry;
+      if (!entry) continue;
+      const record = entryState(entry);
+      if (record.entryType === "mark" && record.name === markName) return entry;
     }
     return null;
   };
@@ -463,10 +553,10 @@ export function installPerformanceTimeline(
     receiverTiming: Readonly<Record<string, number>>,
   ): number => {
     const mark = findMark(timeline, markName);
-    if (mark) return mark.startTime;
+    if (mark) return entryState(mark).startTime;
     if (NAVIGATION_TIMING_MARKS.has(markName)) {
       const value = receiverTiming[markName];
-      if (value === 0) {
+      if (value === undefined || value === 0) {
         throw new domException(
           "Failed to execute 'measure' on 'Performance': The mark '" +
             markName +
@@ -474,7 +564,7 @@ export function installPerformanceTimeline(
           "InvalidAccessError",
         );
       }
-      return value - receiverTiming.navigationStart;
+      return value - (receiverTiming["navigationStart"] ?? 0);
     }
     throw new domException(
       "Failed to execute 'measure' on 'Performance': The mark '" + markName + "' does not exist.",
@@ -507,13 +597,12 @@ export function installPerformanceTimeline(
     if (markOptions === undefined || markOptions === null) {
       return { startTime: defaultStartTime, detail: null };
     }
-    if (typeof markOptions !== "object" && typeof markOptions !== "function") {
+    if (!isRecord(markOptions)) {
       throw new TypeError(
         "Failed to construct 'PerformanceMark': The provided value is not of type 'PerformanceMarkOptions'.",
       );
     }
-    const options = markOptions as Record<string, unknown>;
-    const rawStartTime = options.startTime;
+    const rawStartTime = markOptions["startTime"];
     let startTime = defaultStartTime;
     if (rawStartTime !== undefined) {
       startTime = Number(rawStartTime);
@@ -523,7 +612,7 @@ export function installPerformanceTimeline(
         );
       }
     }
-    return { startTime, detail: cloneDetail(options.detail) };
+    return { startTime, detail: cloneDetail(markOptions["detail"]) };
   }
 
   const clearEntries = (timeline: PerformanceTimeline, entryType: string, name: unknown): void => {
@@ -531,8 +620,10 @@ export function installPerformanceTimeline(
     let removed = false;
     for (let index = timeline.entries.length - 1; index >= 0; index--) {
       const entry = timeline.entries[index];
-      if (entry.entryType !== entryType) continue;
-      if (wanted !== undefined && entry.name !== wanted) continue;
+      if (!entry) continue;
+      const record = entryState(entry);
+      if (record.entryType !== entryType) continue;
+      if (wanted !== undefined && record.name !== wanted) continue;
       timeline.entries.splice(index, 1);
       removed = true;
     }
@@ -545,65 +636,161 @@ export function installPerformanceTimeline(
   // --- PerformanceObserver --------------------------------------------------
 
   const activeObservers = new Set<PerformanceObserver>();
+  const ENTRY_LIST_TOKEN = Symbol("kitesurf-performance-observer-entry-list-token");
+  const entryListRecords = new WeakMap<object, PerformanceEntry[]>();
+  const entryListState = (receiver: unknown): PerformanceEntry[] => {
+    const entries =
+      typeof receiver === "object" && receiver !== null
+        ? entryListRecords.get(receiver)
+        : undefined;
+    if (entries === undefined) throw new TypeError("Illegal invocation");
+    return entries;
+  };
 
   class PerformanceObserverEntryList {
-    readonly _entries: PerformanceEntry[];
-    constructor(entriesForList: PerformanceEntry[]) {
-      this._entries = entriesForList;
+    constructor(token?: unknown, entriesForList?: PerformanceEntry[]) {
+      if (token !== ENTRY_LIST_TOKEN) throw new TypeError("Illegal constructor");
+      entryListRecords.set(this, entriesForList ?? []);
     }
     getEntries(): PerformanceEntry[] {
-      return this._entries.slice();
+      return entryListState(this).slice();
     }
     getEntriesByType(entryType: unknown): PerformanceEntry[] {
+      const entries = entryListState(this);
+      if (arguments.length < 1) {
+        throw new TypeError(
+          "Failed to execute 'getEntriesByType' on 'PerformanceObserverEntryList': 1 argument required, but only 0 present.",
+        );
+      }
       const wanted = String(entryType);
-      return this._entries.filter((entry) => entry.entryType === wanted);
+      return entries.filter((entry) => entryState(entry).entryType === wanted);
     }
-    getEntriesByName(name: unknown, entryType?: unknown): PerformanceEntry[] {
+    getEntriesByName(name: unknown, entryType: unknown = undefined): PerformanceEntry[] {
+      const entries = entryListState(this);
+      if (arguments.length < 1) {
+        throw new TypeError(
+          "Failed to execute 'getEntriesByName' on 'PerformanceObserverEntryList': 1 argument required, but only 0 present.",
+        );
+      }
       const wantedName = String(name);
       const wantedType = entryType === undefined ? undefined : String(entryType);
-      return this._entries.filter(
-        (entry) =>
-          entry.name === wantedName && (wantedType === undefined || entry.entryType === wantedType),
-      );
-    }
-    get [Symbol.toStringTag](): string {
-      return "PerformanceObserverEntryList";
+      return entries.filter((entry) => {
+        const record = entryState(entry);
+        return (
+          record.name === wantedName && (wantedType === undefined || record.entryType === wantedType)
+        );
+      });
     }
   }
+  Object.defineProperty(PerformanceObserverEntryList, "length", { value: 0, configurable: true });
+  makeEnumerable(PerformanceObserverEntryList.prototype, [
+    "getEntries",
+    "getEntriesByType",
+    "getEntriesByName",
+  ]);
+  defineToStringTag(PerformanceObserverEntryList.prototype, "PerformanceObserverEntryList");
 
   type ObserverCallback = (
+    this: PerformanceObserver,
     list: PerformanceObserverEntryList,
     observer: PerformanceObserver,
     options: ObserverDeliveryOptions,
   ) => void;
 
-  class PerformanceObserver {
-    _callback: ObserverCallback;
-    _entryTypes: Set<string> = new Set();
-    _mode: "entryTypes" | "type" | null = null;
-    _pending: PerformanceEntry[] = [];
-    _scheduled = false;
-    _generation = 0;
-    _delivered = false;
+  type ObserverState = {
+    callback: ObserverCallback;
+    entryTypes: Set<string>;
+    mode: "entryTypes" | "type" | null;
+    pending: PerformanceEntry[];
+    scheduled: boolean;
+    generation: number;
+    delivered: boolean;
+  };
 
+  const observerStates = new WeakMap<object, ObserverState>();
+  const observerState = (receiver: unknown): ObserverState => {
+    const state =
+      typeof receiver === "object" && receiver !== null ? observerStates.get(receiver) : undefined;
+    if (state === undefined) throw new TypeError("Illegal invocation");
+    return state;
+  };
+
+  const scheduleObserverFlush = (observer: PerformanceObserver, state: ObserverState): void => {
+    if (state.scheduled) return;
+    state.scheduled = true;
+    const generation = state.generation;
+    schedule(() => {
+      if (generation !== state.generation) return;
+      state.scheduled = false;
+      if (state.pending.length === 0) return;
+      const snapshot = state.pending.slice().sort(byStartTime);
+      state.pending.length = 0;
+      const deliveryOptions: ObserverDeliveryOptions = state.delivered
+        ? {}
+        : { droppedEntriesCount: 0 };
+      state.delivered = true;
+      try {
+        state.callback.call(
+          observer,
+          new PerformanceObserverEntryList(ENTRY_LIST_TOKEN, snapshot),
+          observer,
+          deliveryOptions,
+        );
+      } catch (error) {
+        // A throwing observer must not become an uncaught timer error: report it to the page
+        // the way a browser does, so window.onerror and error listeners still see it.
+        ksInternals.reportException?.(error);
+      }
+    });
+  };
+
+  const enqueueBufferedEntries = (
+    observer: PerformanceObserver,
+    state: ObserverState,
+    entryType: string,
+  ): void => {
+    for (const entry of pageTimeline.entries) {
+      if (entryState(entry).entryType === entryType) state.pending.push(entry);
+    }
+    scheduleObserverFlush(observer, state);
+  };
+
+  class PerformanceObserver {
     constructor(callback: unknown) {
       if (typeof callback !== "function") {
         throw new TypeError(
           "Failed to construct 'PerformanceObserver': The callback provided as parameter 1 is not a function.",
         );
       }
-      this._callback = callback as ObserverCallback;
+      observerStates.set(this, {
+        callback: callback as ObserverCallback,
+        entryTypes: new Set(),
+        mode: null,
+        pending: [],
+        scheduled: false,
+        generation: 0,
+        delivered: false,
+      });
     }
 
-    observe(init?: unknown): void {
-      if (typeof init !== "object" || init === null) {
+    static get supportedEntryTypes(): readonly string[] {
+      return SUPPORTED_ENTRY_TYPES;
+    }
+
+    observe(init: unknown = undefined): void {
+      const state = observerState(this);
+      if (init === undefined || init === null) {
+        throw new TypeError(
+          "Failed to execute 'observe' on 'PerformanceObserver': Exactly one of 'type' and 'entryTypes' must be provided.",
+        );
+      }
+      if (!isRecord(init)) {
         throw new TypeError(
           "Failed to execute 'observe' on 'PerformanceObserver': The provided value is not of type 'PerformanceObserverInit'.",
         );
       }
-      const options = init as Record<string, unknown>;
-      const type = options.type;
-      const entryTypes = options.entryTypes;
+      const type = init["type"];
+      const entryTypes = init["entryTypes"];
       const wantsType = type !== undefined;
       const wantsEntryTypes = entryTypes !== undefined;
       if (wantsType === wantsEntryTypes) {
@@ -615,21 +802,21 @@ export function installPerformanceTimeline(
       // ignored rather than rejected: observe() succeeds and no past entries are delivered
       // (performance-timeline/buffered-flag-with-entryTypes-observer.tentative.any.js).
       if (wantsType) {
-        if (this._mode === "entryTypes") {
+        if (state.mode === "entryTypes") {
           throw new domException(
             "Failed to execute 'observe' on 'PerformanceObserver': Cannot switch from 'entryTypes' to 'type'.",
             "InvalidModificationError",
           );
         }
-        this._mode = "type";
+        state.mode = "type";
         const entryType = String(type);
         if (!SUPPORTED_ENTRY_TYPES.includes(entryType)) return;
-        this._entryTypes.add(entryType);
+        state.entryTypes.add(entryType);
         activeObservers.add(this);
-        if (options.buffered === true) this._enqueueBuffered(entryType);
+        if (init["buffered"] === true) enqueueBufferedEntries(this, state, entryType);
         return;
       }
-      if (this._mode === "type") {
+      if (state.mode === "type") {
         throw new domException(
           "Failed to execute 'observe' on 'PerformanceObserver': Cannot switch from 'type' to 'entryTypes'.",
           "InvalidModificationError",
@@ -644,87 +831,46 @@ export function installPerformanceTimeline(
           "Failed to execute 'observe' on 'PerformanceObserver': The provided value cannot be converted to a sequence.",
         );
       }
-      this._mode = "entryTypes";
+      state.mode = "entryTypes";
       const nextTypes = new Set<string>();
       for (const value of entryTypes as Iterable<unknown>) {
         const entryType = String(value);
         if (SUPPORTED_ENTRY_TYPES.includes(entryType)) nextTypes.add(entryType);
       }
-      this._entryTypes = nextTypes;
+      state.entryTypes = nextTypes;
       if (nextTypes.size > 0) activeObservers.add(this);
     }
 
     takeRecords(): PerformanceEntry[] {
-      const snapshot = this._pending.slice().sort(byStartTime);
-      this._pending.length = 0;
+      const state = observerState(this);
+      const snapshot = state.pending.slice().sort(byStartTime);
+      state.pending.length = 0;
       return snapshot;
     }
 
     disconnect(): void {
-      this._pending.length = 0;
-      this._entryTypes = new Set();
-      this._mode = null;
-      this._scheduled = false;
-      this._generation++;
+      const state = observerState(this);
+      state.pending.length = 0;
+      state.entryTypes = new Set();
+      state.mode = null;
+      state.scheduled = false;
+      state.generation++;
       activeObservers.delete(this);
-    }
-
-    _enqueueBuffered(entryType: string): void {
-      for (const entry of pageTimeline.entries) {
-        if (entry.entryType === entryType) this._pending.push(entry);
-      }
-      this._schedule();
-    }
-
-    _schedule(): void {
-      if (this._scheduled) return;
-      this._scheduled = true;
-      const generation = this._generation;
-      schedule(() => {
-        if (generation !== this._generation) return;
-        this._scheduled = false;
-        this._flush();
-      });
-    }
-
-    _flush(): void {
-      if (this._pending.length === 0) return;
-      const snapshot = this._pending.slice().sort(byStartTime);
-      this._pending.length = 0;
-      const deliveryOptions: ObserverDeliveryOptions = this._delivered
-        ? {}
-        : { droppedEntriesCount: 0 };
-      this._delivered = true;
-      try {
-        this._callback(new PerformanceObserverEntryList(snapshot), this, deliveryOptions);
-      } catch (error) {
-        // A throwing observer must not become an uncaught timer error: report it to the page
-        // the way a browser does, so window.onerror and error listeners still see it.
-        ksInternals.reportException?.(error);
-      }
     }
   }
 
-  Object.defineProperty(PerformanceObserver, "supportedEntryTypes", {
-    get(): readonly string[] {
-      return SUPPORTED_ENTRY_TYPES;
-    },
-    enumerable: false,
-    configurable: true,
-  });
+  makeEnumerable(PerformanceObserver, ["supportedEntryTypes"]);
+  makeEnumerable(PerformanceObserver.prototype, ["observe", "takeRecords", "disconnect"]);
   Object.defineProperty(PerformanceObserver, "length", { value: 1, configurable: true });
-  Object.defineProperty(PerformanceObserver.prototype, Symbol.toStringTag, {
-    value: "PerformanceObserver",
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
+  defineToStringTag(PerformanceObserver.prototype, "PerformanceObserver");
 
   const notifyObservers = (entry: PerformanceEntry): void => {
+    const entryType = entryState(entry).entryType;
     for (const observer of activeObservers) {
-      if (!observer._entryTypes.has(entry.entryType)) continue;
-      observer._pending.push(entry);
-      observer._schedule();
+      const state = observerStates.get(observer);
+      if (!state || !state.entryTypes.has(entryType)) continue;
+      state.pending.push(entry);
+      scheduleObserverFlush(observer, state);
     }
   };
 
@@ -742,7 +888,10 @@ export function installPerformanceTimeline(
   const performanceClocks = new WeakMap<object, PerformanceClock>();
   // WebIDL brand check: every operation and attribute throws on a foreign receiver.
   const performanceState = (receiver: unknown): PerformanceClock => {
-    const state = performanceClocks.get(receiver as object);
+    const state =
+      typeof receiver === "object" && receiver !== null
+        ? performanceClocks.get(receiver)
+        : undefined;
     if (state === undefined) throw new TypeError("Illegal invocation");
     return state;
   };
@@ -804,10 +953,10 @@ export function installPerformanceTimeline(
       let detail: unknown;
       if (typeof startOrOptions === "object" && startOrOptions !== null) {
         const options = startOrOptions as Record<string, unknown>;
-        const hasStart = options.start !== undefined;
-        const hasEnd = options.end !== undefined;
-        const hasDuration = options.duration !== undefined;
-        const hasDetail = options.detail !== undefined;
+        const hasStart = options["start"] !== undefined;
+        const hasEnd = options["end"] !== undefined;
+        const hasDuration = options["duration"] !== undefined;
+        const hasDetail = options["detail"] !== undefined;
         // Any provided member makes the dictionary the timestamp source, so a positional end
         // mark can no longer be combined with it.
         if (endMark !== undefined && (hasStart || hasEnd || hasDuration || hasDetail)) {
@@ -826,13 +975,18 @@ export function installPerformanceTimeline(
           );
         }
         if (hasStart) {
-          startTime = resolveOptionTimestamp(options.start, "start", state.timeline, state.timing);
+          startTime = resolveOptionTimestamp(
+            options["start"],
+            "start",
+            state.timeline,
+            state.timing,
+          );
         }
         if (hasEnd) {
-          endTime = resolveOptionTimestamp(options.end, "end", state.timeline, state.timing);
+          endTime = resolveOptionTimestamp(options["end"], "end", state.timeline, state.timing);
         }
         if (hasDuration) {
-          const duration = Number(options.duration);
+          const duration = Number(options["duration"]);
           if (!Number.isFinite(duration)) {
             throw new TypeError(
               "Failed to execute 'measure' on 'Performance': The 'duration' option must be a finite number.",
@@ -845,7 +999,7 @@ export function installPerformanceTimeline(
         if (!hasStart && !hasEnd && endMark !== undefined && endMark !== null) {
           endTime = resolveMarkName(String(endMark), state.timeline, state.timing);
         }
-        detail = options.detail;
+        detail = options["detail"];
       } else {
         if (startOrOptions !== undefined && startOrOptions !== null) {
           startTime = resolveMarkName(String(startOrOptions), state.timeline, state.timing);
@@ -869,19 +1023,33 @@ export function installPerformanceTimeline(
     getEntries(): PerformanceEntry[] {
       return sortedEntries(performanceState(this).timeline).slice();
     }
-    getEntriesByType(entryType?: unknown): PerformanceEntry[] {
+    getEntriesByType(entryType: unknown): PerformanceEntry[] {
+      const state = performanceState(this);
+      if (arguments.length < 1) {
+        throw new TypeError(
+          "Failed to execute 'getEntriesByType' on 'Performance': 1 argument required, but only 0 present.",
+        );
+      }
       const wanted = String(entryType);
-      return sortedEntries(performanceState(this).timeline).filter(
-        (entry) => entry.entryType === wanted,
+      return sortedEntries(state.timeline).filter(
+        (entry) => entryState(entry).entryType === wanted,
       );
     }
-    getEntriesByName(name: unknown, entryType?: unknown): PerformanceEntry[] {
+    getEntriesByName(name: unknown, entryType: unknown = undefined): PerformanceEntry[] {
+      const state = performanceState(this);
+      if (arguments.length < 1) {
+        throw new TypeError(
+          "Failed to execute 'getEntriesByName' on 'Performance': 1 argument required, but only 0 present.",
+        );
+      }
       const wantedName = String(name);
       const wantedType = entryType === undefined ? undefined : String(entryType);
-      return sortedEntries(performanceState(this).timeline).filter(
-        (entry) =>
-          entry.name === wantedName && (wantedType === undefined || entry.entryType === wantedType),
-      );
+      return sortedEntries(state.timeline).filter((entry) => {
+        const record = entryState(entry);
+        return (
+          record.name === wantedName && (wantedType === undefined || record.entryType === wantedType)
+        );
+      });
     }
     clearMarks(name: unknown = undefined): void {
       clearEntries(performanceState(this).timeline, "mark", name);
@@ -893,6 +1061,7 @@ export function installPerformanceTimeline(
       clearEntries(performanceState(this).timeline, "resource", undefined);
     }
     setResourceTimingBufferSize(_size: unknown): void {
+      performanceState(this);
       if (arguments.length < 1) {
         throw new TypeError(
           "Failed to execute 'setResourceTimingBufferSize' on 'Performance': 1 argument required, but only 0 present.",
@@ -903,6 +1072,7 @@ export function installPerformanceTimeline(
       return performanceState(this).timing;
     }
     get navigation(): { type: number; redirectCount: number } {
+      performanceState(this);
       return navigation;
     }
     toJSON(): {
@@ -913,52 +1083,28 @@ export function installPerformanceTimeline(
       const state = performanceState(this);
       return { timeOrigin: state.timeOrigin, timing: state.timing, navigation };
     }
-    get [Symbol.toStringTag](): string {
-      return "Performance";
-    }
   }
 
-  const defineDetailAccessor = (prototype: object, details: WeakMap<object, unknown>): void => {
-    Object.defineProperty(prototype, "detail", {
-      get(this: object): unknown {
-        if (!details.has(this)) throw new TypeError("Illegal invocation");
-        return details.get(this) ?? null;
-      },
-      enumerable: true,
-      configurable: true,
-    });
-  };
-  defineDetailAccessor(PerformanceMark.prototype, markDetails);
-  defineDetailAccessor(PerformanceMeasure.prototype, measureDetails);
-  Object.defineProperty(PerformanceMark, "length", { value: 1, configurable: true });
-  // PerformanceMeasure has no page-visible constructor, so its length is 0 as in a browser.
-  Object.defineProperty(PerformanceMeasure, "length", { value: 0, configurable: true });
-
   // WebIDL exposes interface operations and attributes as enumerable properties.
-  for (const name of [
+  makeEnumerable(Performance.prototype, [
+    "timeOrigin",
     "now",
     "toJSON",
+    "getEntries",
+    "getEntriesByType",
+    "getEntriesByName",
     "mark",
     "clearMarks",
     "measure",
     "clearMeasures",
     "clearResourceTimings",
-  ]) {
-    const descriptor = Object.getOwnPropertyDescriptor(Performance.prototype, name);
-    if (descriptor?.configurable) {
-      Object.defineProperty(Performance.prototype, name, { ...descriptor, enumerable: true });
-    }
-  }
-  const timeOriginDescriptor = Object.getOwnPropertyDescriptor(Performance.prototype, "timeOrigin");
-  if (timeOriginDescriptor?.configurable) {
-    Object.defineProperty(Performance.prototype, "timeOrigin", {
-      ...timeOriginDescriptor,
-      enumerable: true,
-    });
-  }
+    "setResourceTimingBufferSize",
+    "timing",
+    "navigation",
+  ]);
+  defineToStringTag(Performance.prototype, "Performance");
   // Performance has no constructor on the page, so the interface object's length is 0.
   Object.defineProperty(Performance, "length", { value: 0, configurable: true });
-  Object.defineProperty(PerformanceResourceTiming, "length", { value: 0, configurable: true });
 
   // A frame's performance keeps its own time origin, legacy timing and timeline, but shares the
   // page realm's Performance class so instanceof and listener registration keep working.
@@ -970,24 +1116,24 @@ export function installPerformanceTimeline(
     }
     __ksMarkLoadEvent(): void {
       const markedAt = Date.now();
-      this.#frameTiming.loadEventStart = markedAt;
-      this.#frameTiming.loadEventEnd = markedAt;
+      this.#frameTiming["loadEventStart"] = markedAt;
+      this.#frameTiming["loadEventEnd"] = markedAt;
     }
   }
 
   markDocumentTimingImpl = (phase: DocumentTimingPhase): void => {
     const now = Math.max(navigationStart, Math.floor(Date.now()));
     if (phase === "domContentLoadedStart") {
-      timing.domInteractive = now;
-      timing.domContentLoadedEventStart = now;
+      timing["domInteractive"] = now;
+      timing["domContentLoadedEventStart"] = now;
     } else if (phase === "domContentLoadedEnd") {
-      timing.domContentLoadedEventEnd = now;
+      timing["domContentLoadedEventEnd"] = now;
     } else if (phase === "domComplete") {
-      timing.domComplete = now;
+      timing["domComplete"] = now;
     } else if (phase === "loadStart") {
-      timing.loadEventStart = Math.max(navigationStart + 1, now);
+      timing["loadEventStart"] = Math.max(navigationStart + 1, now);
     } else if (phase === "loadEnd") {
-      timing.loadEventEnd = Math.max(timing.loadEventStart || navigationStart + 1, now);
+      timing["loadEventEnd"] = Math.max(timing["loadEventStart"] || navigationStart + 1, now);
     }
   };
 
@@ -1006,7 +1152,10 @@ export function installPerformanceTimeline(
     // The frame gets its own entries so its marks and measures never reach the parent timeline.
     const frameTimeline = createTimeline();
     try {
-      appendEntry(frameTimeline, new PerformanceNavigationTiming(host.navigationUrl));
+      appendEntry(
+        frameTimeline,
+        new PerformanceNavigationTiming(NAVIGATION_TIMING_TOKEN, host.navigationUrl),
+      );
     } catch {}
     return new FrameScopedPerformance({
       timeOrigin: frameTimeOrigin,
@@ -1017,7 +1166,10 @@ export function installPerformanceTimeline(
   };
 
   try {
-    appendEntry(pageTimeline, new PerformanceNavigationTiming(host.navigationUrl));
+    appendEntry(
+      pageTimeline,
+      new PerformanceNavigationTiming(NAVIGATION_TIMING_TOKEN, host.navigationUrl),
+    );
   } catch {}
   for (const resourceTiming of resourceTimings) {
     const startTime =
@@ -1044,8 +1196,7 @@ export function installPerformanceTimeline(
 
   const performance = new Performance(PERFORMANCE_TOKEN);
 
-  const publish = (name: string, value: unknown): void => {
-    if (Reflect.set(pageGlobal, name, value)) return;
+  const publishInterface = (name: string, value: unknown): void => {
     try {
       Object.defineProperty(pageGlobal, name, {
         value,
@@ -1053,16 +1204,72 @@ export function installPerformanceTimeline(
         configurable: true,
         enumerable: false,
       });
+      return;
     } catch {}
+    Reflect.set(pageGlobal, name, value);
   };
 
-  publish("PerformanceEntry", PerformanceEntry);
-  publish("PerformanceMark", PerformanceMark);
-  publish("PerformanceMeasure", PerformanceMeasure);
-  publish("PerformanceNavigationTiming", PerformanceNavigationTiming);
-  publish("PerformanceResourceTiming", PerformanceResourceTiming);
-  publish("PerformanceObserver", PerformanceObserver);
-  publish("PerformanceObserverEntryList", PerformanceObserverEntryList);
-  publish("Performance", Performance);
-  publish("performance", performance);
+  publishInterface("PerformanceEntry", PerformanceEntry);
+  publishInterface("PerformanceMark", PerformanceMark);
+  publishInterface("PerformanceMeasure", PerformanceMeasure);
+  publishInterface("PerformanceNavigationTiming", PerformanceNavigationTiming);
+  publishInterface("PerformanceResourceTiming", PerformanceResourceTiming);
+  publishInterface("PerformanceObserver", PerformanceObserver);
+  publishInterface("PerformanceObserverEntryList", PerformanceObserverEntryList);
+  publishInterface("Performance", Performance);
+
+  // [Replaceable] readonly attribute Performance performance on WindowOrWorkerGlobalScope.
+  const acceptedReceivers = new Set<unknown>([pageGlobal]);
+  const defineTargets: object[] = [pageGlobal];
+  if (host.windowTarget) {
+    acceptedReceivers.add(host.windowTarget);
+    defineTargets.push(host.windowTarget);
+    // Reading through the Window Proxy captures its underlying target so window.performance
+    // passes the receiver brand check without exposing the target outside this installer.
+    let proxyTarget: unknown;
+    try {
+      Object.defineProperty(host.windowTarget, "performance", {
+        configurable: true,
+        get(this: unknown) {
+          proxyTarget = this;
+          return undefined;
+        },
+      });
+      void Reflect.get(host.windowTarget, "performance");
+    } catch {}
+    if (typeof proxyTarget === "object" && proxyTarget !== null) {
+      acceptedReceivers.add(proxyTarget);
+    }
+  }
+  const performanceAccessorHolder = {
+    get performance(this: unknown): Performance {
+      if (this !== undefined && this !== null && !acceptedReceivers.has(this)) {
+        throw new TypeError("Illegal invocation");
+      }
+      return performance;
+    },
+    set performance(this: unknown, value: unknown) {
+      if (this !== undefined && this !== null && !acceptedReceivers.has(this)) {
+        throw new TypeError("Illegal invocation");
+      }
+      const receiver = this && typeof this === "object" ? this : pageGlobal;
+      Object.defineProperty(receiver, "performance", {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    },
+  };
+  const performanceDescriptor = Object.getOwnPropertyDescriptor(
+    performanceAccessorHolder,
+    "performance",
+  );
+  if (performanceDescriptor) {
+    for (const target of defineTargets) {
+      try {
+        Object.defineProperty(target, "performance", performanceDescriptor);
+      } catch {}
+    }
+  }
 }
