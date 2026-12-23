@@ -60,6 +60,11 @@ impl Floats {
         self.old
     }
 
+    /// The exclusions of this context, for the line breaker.
+    pub fn space_mut(&mut self) -> &mut ExclusionSpace {
+        &mut self.space
+    }
+
     /// The band of the block whose children are about to be laid out.
     pub fn set_band(&mut self, band: Band) {
         self.band = band;

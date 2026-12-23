@@ -43,6 +43,8 @@ pub(super) enum Reason {
     Cut,
     /// A block beside a float whose band depends on its final height.
     BandHeight,
+    /// A float in the middle of the text of a line.
+    FloatInText,
 }
 
 impl Reason {
@@ -60,6 +62,7 @@ impl Reason {
             Reason::Marker => "marker",
             Reason::Cut => "cut",
             Reason::BandHeight => "bandHeight",
+            Reason::FloatInText => "floatInText",
         };
         match self {
             Reason::Atomic(condition) | Reason::Block(condition) => format!("{base}:{condition}"),

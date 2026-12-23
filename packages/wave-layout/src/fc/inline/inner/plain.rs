@@ -219,27 +219,32 @@ impl<'t> LineFinder<'t> {
         text_style: StyleId,
         nodes: &[NodeId],
         inline: f32,
+        exclusions: Option<(&mut crate::context::ExclusionSpace, f32, f32)>,
     ) -> Lines {
         let (hits, misses) = (
             self.text.shaper.cache_hits(),
             self.text.shaper.cache_misses(),
         );
-        let quick = quick::find(
-            &mut self.quick,
-            self.text,
-            &mut self.boxes,
-            quick::Para {
-                doc,
-                style,
-                style_addr,
-                text_style,
-                nodes,
-                inline,
-                container: None,
-                pieces: &[],
-                buffer: "",
-            },
-        );
+        let quick = if exclusions.is_none() {
+            quick::find(
+                &mut self.quick,
+                self.text,
+                &mut self.boxes,
+                quick::Para {
+                    doc,
+                    style,
+                    style_addr,
+                    text_style,
+                    nodes,
+                    inline,
+                    container: None,
+                    pieces: &[],
+                    buffer: "",
+                },
+            )
+        } else {
+            None
+        };
         self.shaper_hits += self.text.shaper.cache_hits().saturating_sub(hits);
         self.shaper_misses += self.text.shaper.cache_misses().saturating_sub(misses);
         if let Some(lines) = quick {
@@ -271,6 +276,15 @@ impl<'t> LineFinder<'t> {
             false,
             style.direction == Direction::Rtl,
         );
+        let mut local_exclusions = None;
+        let (space, exclusion_inline_origin, block_origin) = match exclusions {
+            Some((space, inline_origin, block_origin)) => (space, inline_origin, block_origin),
+            None => (
+                local_exclusions.get_or_insert_with(crate::context::ExclusionSpace::new),
+                0.0,
+                0.0,
+            ),
+        };
         let end = make_plans(
             PlanInput {
                 items: &s.items,
@@ -278,8 +292,8 @@ impl<'t> LineFinder<'t> {
                 fonts: &ctx.text.fonts,
                 style,
                 inline,
-                block_origin: 0.0,
-                exclusion_inline_origin: 0.0,
+                block_origin,
+                exclusion_inline_origin,
                 indent: style.text_indent.resolve_or_zero(Some(inline)),
                 strut_height: strut_line_height(style, &ctx.text.fonts),
                 first_line_style: None,
@@ -292,7 +306,7 @@ impl<'t> LineFinder<'t> {
             },
             &mut s.alignment,
             &mut s.floats,
-            &mut ExclusionSpace::new(),
+            space,
             &mut s.plans,
         );
         let clamped = clamp(&mut s.plans, style.line_clamp);

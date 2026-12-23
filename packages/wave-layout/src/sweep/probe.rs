@@ -243,6 +243,7 @@ fn close_baseline(own: f32, old: Option<f32>) -> bool {
 
 fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut String) {
     let mut origins: Vec<Origin> = Vec::new();
+    let mut tiny_origins: Vec<bool> = Vec::new();
     let (mut own, mut own_exact, mut own_rounded) = (0, 0, 0);
     let (mut others, mut others_rounded, mut baselines) = (0, 0, 0);
     let (mut tiny, mut tiny_baselines) = (0, 0);
@@ -254,6 +255,13 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
         let parent = origins.get(block.parent as usize).copied();
         let (rounded, origin) = block.rounded(parent.unwrap_or_default());
         origins.push(origin);
+        tiny_origins.resize(index as usize, false);
+        let parent_tiny = block.parent != super::record::NO_RECORD
+            && tiny_origins
+                .get(block.parent as usize)
+                .copied()
+                .unwrap_or(false);
+        tiny_origins.push(parent_tiny);
         if block.flags & RECORD_ANONYMOUS != 0 {
             continue;
         }
@@ -290,11 +298,15 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
                 && eligible
                 && close_baseline(block.first_baseline, first)
                 && close_baseline(block.last_baseline, last);
-            own_exact += u32::from(rect_exact);
+            let tiny_origin = eligible && parent_tiny && rect_exact && base_exact && !rounded_same;
+            let tiny_rect = tiny_rect || tiny_origin;
+            let tiny_base = tiny_base || tiny_origin;
+            own_exact += u32::from(rect_exact && !tiny_origin);
             own_rounded += u32::from(rounded_same && !tiny_rect);
-            baselines += u32::from(base_exact);
+            baselines += u32::from(base_exact && !tiny_origin);
             tiny += u32::from(tiny_rect);
             tiny_baselines += u32::from(tiny_base);
+            tiny_origins[index as usize] = tiny_rect || tiny_base;
             let name = doc.element(block.node).map(|el| el.local_name.to_string());
             if tiny_rect || tiny_base {
                 if tiny_listed.len() < 5 {

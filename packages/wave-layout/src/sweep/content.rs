@@ -81,7 +81,7 @@ impl Sweep<'_, '_> {
                     Some(Role::Block | Role::Island)
                 ));
         let why = if run.has_float {
-            Some(Reason::Floated)
+            Some(Reason::FloatInText)
         } else if !is_all && !run.positioned.is_empty() {
             // Beside blocks the old engine puts these boxes into the block flow, not into a line.
             Some(Reason::Positioned)
@@ -201,12 +201,9 @@ impl Sweep<'_, '_> {
         if !is_plain || frames.any(|frame| self.styles.has_first_styles(frame.node)) {
             return Some(Reason::Lines);
         }
-        let start = frame.bfc_top + frame.cursor + frame.pending.sum();
-        // The exact start is known only once the lines have their place, so this keeps clear of it.
-        self.floats_of(index).and_then(|floats| {
-            ((floats.has_old() || !floats.is_empty()) && floats.end() > start - 1.0)
-                .then_some(Reason::Floated)
-        })
+        self.floats_of(index)
+            .is_some_and(|floats| floats.has_old())
+            .then_some(Reason::Floated)
     }
 
     /// Take the generated text piece of `node`'s `::before` or `::after` for the lines.
@@ -254,6 +251,14 @@ impl Sweep<'_, '_> {
         let frame = &self.state.frames[index];
         let (container, style, width) = (frame.node, frame.style, frame.used.width);
         let edge_top = frame.used.edge_top;
+        let provisional = frame.bfc_top + frame.cursor + frame.pending.sum();
+        let floats_end = self
+            .floats_of(index)
+            .filter(|floats| !floats.is_empty() && !floats.has_old())
+            .map(|floats| floats.end());
+        let placed_early = (run.pieces.is_empty()
+            && floats_end.is_some_and(|end| provisional < end))
+        .then(|| self.place_lines(index));
         self.nodes.clear();
         let mut next = run.first.or(first);
         while let Some(node) = next.filter(|_| next != run.next) {
@@ -276,15 +281,38 @@ impl Sweep<'_, '_> {
             (text, entry.role)
         };
         let lines = if run.pieces.is_empty() {
+            let placed = placed_early.unwrap_or(0.0);
+            let frame = &self.state.frames[index];
+            let block_origin = frame.bfc_top + placed;
+            let inline_origin = frame.bfc_inline;
+            let context = frame.context as usize;
+            let needs = floats_end.is_some_and(|end| block_origin < end);
             let entry = self.styles.get(style);
-            self.finder.find(
-                self.doc,
-                &entry.style,
-                entry.address,
-                text,
-                &self.nodes,
-                width,
-            )
+            if needs {
+                let Some(floats) = self.state.floats.get_mut(context).and_then(|f| f.as_mut())
+                else {
+                    return false;
+                };
+                self.finder.find(
+                    self.doc,
+                    &entry.style,
+                    entry.address,
+                    text,
+                    &self.nodes,
+                    width,
+                    Some((floats.space_mut(), inline_origin, block_origin)),
+                )
+            } else {
+                self.finder.find(
+                    self.doc,
+                    &entry.style,
+                    entry.address,
+                    text,
+                    &self.nodes,
+                    width,
+                    None,
+                )
+            }
         } else {
             let entry = self.styles.get(style);
             let Some(lines) = self.finder.find_pieces(Pieces {
@@ -310,7 +338,7 @@ impl Sweep<'_, '_> {
         if lines.height <= 0.0 {
             return true;
         }
-        let placed = self.place_lines(index);
+        let placed = placed_early.unwrap_or_else(|| self.place_lines(index));
         let frame = &mut self.state.frames[index];
         let y = edge_top + placed;
         // The old engine puts the lines between two blocks into a block of their own.
