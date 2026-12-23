@@ -20,7 +20,7 @@ use crate::fc::flex::Cfg;
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentTree, LayoutCache};
 use crate::geometry::{Direction, PhysicalRect, PhysicalSize, WritingMode};
-use crate::style_extract::{AlignValue, BoxStyle, FlexDirection};
+use crate::style_extract::{AlignValue, BoxStyle, FlexDirection, FlexWrap};
 use crate::{BoxId, FragmentId, LayoutEngine};
 
 struct Child<'a> {
@@ -283,23 +283,43 @@ impl<'a> Probe<'a> {
         let edges = p.top + p.bottom + b.top + b.bottom;
         let inline = (rect.width - (p.right + p.left + b.right + b.left)).max(0.0);
         let block = receives_height(old, node, style).then_some((rect.height - edges).max(0.0));
+        let (inline_origin, block_origin) = if style.direction == Direction::Ltr {
+            (b.left + p.left, b.top + p.top)
+        } else {
+            (b.right + p.right, b.top + p.top)
+        };
+        let main_reverse = matches!(
+            style.flex_direction,
+            FlexDirection::RowReverse | FlexDirection::ColumnReverse
+        );
+        let cross_reverse = style.flex_wrap == FlexWrap::WrapReverse;
         let container = Container {
             style,
             inline,
             block,
-            origin: (b.left + p.left, b.top + p.top),
+            origin: (inline_origin, block_origin),
             edges,
+            physical: PhysicalSize {
+                width: rect.width,
+                height: rect.height,
+            },
+            main_reverse,
+            cross_reverse,
         };
+        let is_row = matches!(
+            style.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        );
         let cfg = Cfg {
             style,
             space,
-            is_row: style.flex_direction == FlexDirection::Row,
-            main_reverse: false,
-            cross_reverse: false,
+            is_row,
+            main_reverse,
+            cross_reverse,
             content_inline: inline,
             content_block: block,
             content_origin_block: container.origin.1,
-            main_gap: if style.flex_direction == FlexDirection::Row {
+            main_gap: if is_row {
                 style.column_gap.resolve(inline)
             } else {
                 style.row_gap.resolve(block.unwrap_or(0.0))

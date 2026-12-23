@@ -12,8 +12,10 @@ use crate::fc::flex::helpers::{
     resolve_box, resolve_len, stretched_row_cross, AxisCtx,
 };
 use crate::fc::flex::{Item, Line, EPS};
-use crate::geometry::{Direction, PhysicalRect};
-use crate::style_extract::{AlignValue, BoxStyle, FlexDirection, FlexWrap, LengthPctAuto, OverflowMode};
+use crate::geometry::{Direction, LogicalPoint, LogicalRect, LogicalSize, PhysicalRect, PhysicalSize};
+use crate::style_extract::{
+    AlignValue, BoxSizing, BoxStyle, FlexDirection, FlexWrap, LengthPctAuto, OverflowMode,
+};
 use crate::BoxId;
 
 #[derive(Clone, Copy, Default)]
@@ -63,6 +65,9 @@ pub(super) struct Container<'a> {
     // Container padding resolves against its parent, not its own content width.
     pub origin: (f32, f32),
     pub edges: f32,
+    pub physical: PhysicalSize,
+    pub main_reverse: bool,
+    pub cross_reverse: bool,
 }
 
 #[derive(Default)]
@@ -75,7 +80,7 @@ pub(super) struct Scratch {
 }
 
 fn check_style(style: &BoxStyle) -> Result<(), Refusal> {
-    if style.direction != Direction::Ltr || style.writing_mode.is_vertical() {
+    if style.writing_mode.is_vertical() {
         return Err(Refusal::Direction);
     }
     Ok(())
@@ -116,7 +121,10 @@ fn stretch(item: &Item, style: &BoxStyle) -> bool {
 
 impl Container<'_> {
     fn row(&self) -> bool {
-        self.style.flex_direction == FlexDirection::Row
+        matches!(
+            self.style.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        )
     }
 
     fn axes<T>(&self, inline: T, block: T) -> (T, T) {
@@ -140,10 +148,17 @@ impl Container<'_> {
         let (main_pb, cross_pb) = self.axes(edge(3) + edge(1), edge(0) + edge(2));
         let margin = logical_margins(
             s.margin.map(|v| resolve_len(v, Some(self.inline))),
-            s.writing_mode,
-            s.direction,
+            self.style.writing_mode,
+            self.style.direction,
         );
-        let (main_margin, cross_margin) = self.axes([margin[0], margin[1]], [margin[2], margin[3]]);
+        let (mut main_margin, mut cross_margin) =
+            self.axes([margin[0], margin[1]], [margin[2], margin[3]]);
+        if self.main_reverse {
+            main_margin.swap(0, 1);
+        }
+        if self.cross_reverse {
+            cross_margin.swap(0, 1);
+        }
         let (main_basis, cross_basis) = self.axes(Some(self.inline), self.block);
         let (main_style, cross_style) = self.axes(s.width, s.height);
         let (main_min, cross_min) = self.axes(s.min_width, s.min_height);
@@ -316,7 +331,7 @@ impl Container<'_> {
         let dir = self.style.direction;
         AxisCtx {
             is_inline: !self.row(),
-            reverse: false,
+            reverse: self.cross_reverse,
             mode,
             dir,
             item_mode: mode,
@@ -344,58 +359,132 @@ impl Container<'_> {
             mode,
             dir,
         );
-        let [left, right, top, bottom] = logical_margins(
+        let margin = logical_margins(
             s.margin.map(|m| resolve_len(m, Some(self.inline))),
             mode,
             dir,
-        )
-        .map(|v| v.unwrap_or(0.0));
-        let pb = edges[0] + edges[1];
-        let height_edges = edges[2] + edges[3];
-        let height = resolve_box(s.height, None, height_edges, s.box_sizing);
-        let inline =
-            resolve_box(s.width, Some(self.inline), pb, s.box_sizing).unwrap_or_else(|| {
-                let (min, max) = sizes.intrinsic(i, None, Intrinsic::Preferred);
-                max.max(min)
-                    .max(0.0)
-                    .min((self.inline - pb - left - right).max(0.0))
-            });
-        let width = inline + pb;
-        let height = height.map_or_else(|| sizes.at(i, inline, None).block, |v| v + height_edges);
-        let own = sizes.style(i);
-        let align = effective_align(own.align_self, self.style.align_items);
-        let (main, cross) = self.axes(
-            self.inline - (width + left + right),
-            block - (height + top + bottom),
         );
-        let cross_axis = self.cross_axis();
-        let rule = self.style.justify_content;
-        let (start, _) = justify(
-            (rule, self.style.justify_content_safe()),
-            main,
+        let m_inline = [margin[0].unwrap_or(0.0), margin[1].unwrap_or(0.0)];
+        let m_block = [margin[2].unwrap_or(0.0), margin[3].unwrap_or(0.0)];
+        let pb_i = edges[0] + edges[1];
+        let pb_b = edges[2] + edges[3];
+        let to_content = |v: f32, inset: f32| match s.box_sizing {
+            BoxSizing::BorderBox => (v.max(0.0) - inset).max(0.0),
+            BoxSizing::ContentBox => v.max(0.0),
+        };
+        let w_prop = resolve_len(s.width, Some(self.inline)).map(|v| to_content(v, pb_i));
+        let h_prop = resolve_len(s.height, None).map(|v| to_content(v, pb_b));
+        let (item_mode, item_dir) = (s.writing_mode, s.direction);
+        let align = effective_align(s.align_self, self.style.align_items);
+        let safe = aligns_safely(s, self.style);
+        let (min, max) = sizes.intrinsic(i, None, Intrinsic::Preferred);
+        let avail = (self.inline - pb_i - m_inline[0] - m_inline[1]).max(0.0);
+        let inline = w_prop.unwrap_or_else(|| max.max(min).max(0.0).min(avail));
+        let border_i = inline + pb_i;
+        let border_b = match h_prop {
+            Some(v) => v + pb_b,
+            None => sizes.at(i, inline, None).block,
+        };
+        let (main_size, cross_size) = self.axes(self.inline, block);
+        let (main_m, cross_m) = self.axes(m_inline, m_block);
+        let (main_border, cross_border) = self.axes(border_i, border_b);
+        let free_main = main_size - (main_border + main_m[0] + main_m[1]);
+        let free_cross = cross_size - (cross_border + cross_m[0] + cross_m[1]);
+        let (justify_offset, _) = justify(
+            (
+                self.style.justify_content,
+                self.style.justify_content_safe(),
+            ),
+            free_main,
             1,
             AxisCtx {
                 is_inline: self.row(),
-                ..cross_axis
+                reverse: self.main_reverse,
+                mode,
+                dir,
+                item_mode,
+                item_dir,
             },
         );
-        let offset = align_offset(
-            (align, aligns_safely(own, self.style)),
-            cross,
+        let cross_offset = align_offset(
+            (align, safe),
+            free_cross,
             0.0,
             0.0,
             0.0,
             false,
-            cross_axis,
+            AxisCtx {
+                is_inline: !self.row(),
+                reverse: self.cross_reverse,
+                mode,
+                dir,
+                item_mode,
+                item_dir,
+            },
         );
-        let (x, y) = self.axes(start, offset);
-        let (horizontal, vertical) = self.axes(rule, align);
+        let main_logical = if self.main_reverse {
+            main_size - (justify_offset + main_border)
+        } else {
+            justify_offset
+        };
+        let cross_logical = if self.cross_reverse {
+            cross_size - (cross_offset + cross_border)
+        } else {
+            cross_offset
+        };
+        let (inline_pos, block_pos) = if self.row() {
+            (main_logical, cross_logical)
+        } else {
+            (cross_logical, main_logical)
+        };
+        let margin_box = LogicalRect {
+            origin: LogicalPoint {
+                inline: self.origin.0 + inline_pos,
+                block: self.origin.1 + block_pos,
+            },
+            size: LogicalSize {
+                inline: border_i + m_inline[0] + m_inline[1],
+                block: border_b + m_block[0] + m_block[1],
+            },
+        };
+        let rect = margin_box.to_physical(self.physical, mode, dir);
+        let main_center = matches!(self.style.justify_content, AlignValue::Center);
+        let cross_center = align == AlignValue::Center;
+        let (center_i, center_b) = if self.row() {
+            (
+                main_center.then_some(self.origin.0 + self.inline * 0.5),
+                cross_center.then_some(self.origin.1 + block * 0.5),
+            )
+        } else {
+            (
+                cross_center.then_some(self.origin.0 + self.inline * 0.5),
+                main_center.then_some(self.origin.1 + block * 0.5),
+            )
+        };
+        let center_phys = LogicalRect {
+            origin: LogicalPoint {
+                inline: center_i.unwrap_or(0.0),
+                block: center_b.unwrap_or(0.0),
+            },
+            size: LogicalSize::default(),
+        }
+        .to_physical(self.physical, mode, dir);
+        let (x_center, y_center) = if mode.is_vertical() {
+            (
+                center_b.map(|_| center_phys.x),
+                center_i.map(|_| center_phys.y),
+            )
+        } else {
+            (
+                center_i.map(|_| center_phys.x),
+                center_b.map(|_| center_phys.y),
+            )
+        };
         OofStaticPosition {
-            x: self.origin.0 + x,
-            y: self.origin.1 + y,
-            x_center: (horizontal == AlignValue::Center)
-                .then_some(self.origin.0 + self.inline * 0.5),
-            y_center: (vertical == AlignValue::Center).then_some(self.origin.1 + block * 0.5),
+            x: rect.x,
+            y: rect.y,
+            x_center,
+            y_center,
             ..OofStaticPosition::default()
         }
     }
@@ -414,15 +503,6 @@ impl Container<'_> {
         }
         if style.has_size_containment() {
             return Err(Refusal::Containment);
-        }
-        if !matches!(
-            style.flex_direction,
-            FlexDirection::Row | FlexDirection::Column
-        ) {
-            return Err(Refusal::Direction);
-        }
-        if style.flex_wrap == FlexWrap::WrapReverse {
-            return Err(Refusal::Direction);
         }
         if self.block.is_none()
             && [style.height, style.min_height, style.max_height]
@@ -517,11 +597,13 @@ impl Container<'_> {
             style.flex_wrap,
             self.cross_axis(),
         );
-        // The offset helper uses the block axis. In horizontal LTR rows only right needs
-        // translating: on a block axis it would fall back to start.
-        let justify = match style.justify_content {
-            AlignValue::Right if self.row() => AlignValue::End,
-            other => other,
+        // The helper uses the block axis. Rows map Left and Right to their physical side.
+        let justify = match (style.justify_content, self.row()) {
+            (AlignValue::Left, true) if style.direction == Direction::Ltr => AlignValue::Start,
+            (AlignValue::Left, true) => AlignValue::End,
+            (AlignValue::Right, true) if style.direction == Direction::Ltr => AlignValue::End,
+            (AlignValue::Right, true) => AlignValue::Start,
+            (other, _) => other,
         };
         assign_column_offsets(
             items,
@@ -529,7 +611,7 @@ impl Container<'_> {
             (justify, style.justify_content_safe()),
             main_size,
             gap,
-            false,
+            self.main_reverse,
             style.writing_mode,
             style.direction,
         );
@@ -561,7 +643,7 @@ impl Container<'_> {
                     item.cross = clamp_size(content, item.min_cross, item.max_cross);
                     item.border_cross = item.cross + item.cross_pb;
                 }
-                let rect = self.place(line, item, sizes.style(i), align);
+                let rect = self.place(line, item, sizes.style(i), align, cross_size);
                 rects.push(rect);
                 let first = self.row()
                     && line.start == 0
@@ -696,7 +778,13 @@ impl Container<'_> {
                     &mut line.has_baseline,
                 )
             };
-            *base = raw.unwrap_or(item.border_cross).max(0.0);
+            let raw = raw.unwrap_or(item.border_cross);
+            *base = (if self.cross_reverse {
+                item.border_cross - raw
+            } else {
+                raw
+            })
+            .max(0.0);
             let ascent = item.cross_margin[0].unwrap_or(0.0) + *base;
             *maximum = maximum.max(ascent);
             *has = true;
@@ -709,7 +797,14 @@ impl Container<'_> {
             .max(line.last_baseline + descent[1]);
     }
 
-    fn place(&self, line: &Line, item: &Item, own: &BoxStyle, align: AlignValue) -> PhysicalRect {
+    fn place(
+        &self,
+        line: &Line,
+        item: &Item,
+        own: &BoxStyle,
+        align: AlignValue,
+        cross_size: f32,
+    ) -> PhysicalRect {
         let free = line.cross - (item.border_cross + margin_sum(item.cross_margin));
         let auto = item.cross_margin.iter().filter(|m| m.is_none()).count();
         let share = if auto > 0 && free > 0.0 {
@@ -737,18 +832,55 @@ impl Container<'_> {
                 start,
                 base,
                 has,
-                self.cross_axis(),
+                AxisCtx {
+                    is_inline: !self.row(),
+                    reverse: self.cross_reverse,
+                    mode: self.style.writing_mode,
+                    dir: self.style.direction,
+                    item_mode: own.writing_mode,
+                    item_dir: own.direction,
+                },
             )
         };
+        let cross_coord = line.origin + offset + start;
+        let cross_logical = if self.cross_reverse {
+            cross_size - (cross_coord + item.border_cross)
+        } else {
+            cross_coord
+        };
+        let (inline_pos, block_pos, inline_size, block_size) = if self.row() {
+            (
+                item.block_offset,
+                cross_logical,
+                item.border_main,
+                item.border_cross,
+            )
+        } else {
+            (
+                cross_logical,
+                item.block_offset,
+                item.border_cross,
+                item.border_main,
+            )
+        };
+        let logical = LogicalRect {
+            origin: LogicalPoint {
+                inline: self.origin.0 + inline_pos,
+                block: self.origin.1 + block_pos,
+            },
+            size: LogicalSize {
+                inline: inline_size,
+                block: block_size,
+            },
+        };
+        let target =
+            logical.to_physical(self.physical, self.style.writing_mode, self.style.direction);
         // Sticky constraints affect scrolling, not the unrounded in-flow rect.
         let (dx, dy) = relative_offset(own, self.inline, self.block);
-        let (x, y) = self.axes(item.block_offset, line.origin + offset + start);
-        let (width, height) = self.axes(item.border_main, item.border_cross);
         PhysicalRect {
-            x: self.origin.0 + x + dx,
-            y: self.origin.1 + y + dy,
-            width,
-            height,
+            x: target.x + dx,
+            y: target.y + dy,
+            ..target
         }
     }
 }
