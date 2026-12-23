@@ -92,14 +92,33 @@ impl<'a> Compiler<'a> {
             .any(|id| matches!(arena.expr(*id).kind, ExprKind::Spread { .. }))
         {
             if !self.is_direct_eval_callee(callee) && !self.window_fits(dst, 1 + argc) {
-                if self.is_method_call(callee) {
-                    let mark = self.temp_mark();
-                    let _ = self.emit_large_method_call(dst, callee, arg_ids, true, span)?;
-                    self.free_temps(mark);
-                    return Ok(());
-                }
-                if !matches!(arena.expr(callee).kind, ExprKind::Member { .. }) {
-                    return self.emit_large_plain_call(dst, callee, arg_ids, span);
+                match arena.expr(callee).kind {
+                    ExprKind::Member {
+                        object,
+                        property,
+                        optional: false,
+                    } => {
+                        if matches!(arena.expr(object).kind, ExprKind::Super) {
+                            return self.emit_super_call_method(dst, property, args, span);
+                        }
+                        return match property {
+                            MemberProp::Ident(_) => {
+                                let mark = self.temp_mark();
+                                let _ =
+                                    self.emit_large_method_call(dst, callee, arg_ids, true, span)?;
+                                self.free_temps(mark);
+                                Ok(())
+                            }
+                            MemberProp::Expr(key_expr) => self.emit_large_computed_method_call(
+                                dst, object, key_expr, arg_ids, span,
+                            ),
+                            MemberProp::Private(raw) => {
+                                self.emit_large_private_method_call(dst, object, raw, arg_ids, span)
+                            }
+                        };
+                    }
+                    ExprKind::Member { .. } => {}
+                    _ => return self.emit_large_plain_call(dst, callee, arg_ids, span),
                 }
             }
             return self.emit_spread_call_into(dst, callee, arg_ids, span);
@@ -149,6 +168,11 @@ impl<'a> Compiler<'a> {
         let dynamic_callee = self.is_dynamic_name(inner)?;
         let mark = self.temp_mark();
         if dynamic_callee {
+            if !self.is_direct_eval_callee(callee) && !self.window_fits(dst, 1 + argc) {
+                let result = self.emit_large_plain_call(dst, callee, arg_ids, span);
+                self.free_temps(mark);
+                return result;
+            }
             let base = self.prepare_window_base(dst, 1 + argc, span)?;
             let result = self.emit_plain_call_window(base, argc, callee, arg_ids, span);
             if result.is_ok() && base != dst {

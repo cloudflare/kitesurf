@@ -29,6 +29,7 @@ mod function_names;
 mod global_tdz;
 mod hoisting;
 mod init_order;
+mod large_calls;
 mod limits;
 mod loop_lexical;
 mod new_class_expr;
