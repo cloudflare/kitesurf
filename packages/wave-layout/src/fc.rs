@@ -284,6 +284,8 @@ impl<'a> LayoutCtx<'a> {
         }
         let hash = self.cache_hash(box_id, node.style_id, space);
         if let Some(sizes) = self.cache.measures.get_intrinsic(box_id, hash) {
+            // Only an answer that read the room is kept under this key.
+            self.reads_room = true;
             return sizes;
         }
         #[cfg(test)]
@@ -312,6 +314,7 @@ impl<'a> LayoutCtx<'a> {
         }
         let hash = self.cache_hash(id, node.style_id, space) ^ CELL_SIZES;
         if let Some(sizes) = self.cache.measures.get_intrinsic(id, hash) {
+            self.reads_room = true;
             return sizes;
         }
         let saved = self.reads_room;

@@ -278,7 +278,6 @@ mod inner {
         explicit_block_size(style, space, pb_block, mode).or(from_space)
     }
 
-    /// Measure the content-box min-content and max-content inline sizes of a block.
     fn style_uses_room(style: &BoxStyle) -> bool {
         let room = |value: LengthPctAuto| {
             value.has_percentage() || matches!(value, LengthPctAuto::CalcSize { .. })
@@ -294,6 +293,7 @@ mod inner {
             || room(style.max_height)
     }
 
+    /// Measure the content-box min-content and max-content inline sizes of a block.
     pub fn measure_block(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
         let boxes = ctx.boxes;
         let Some(node) = boxes.get(box_id) else { return IntrinsicSizes::default() };
