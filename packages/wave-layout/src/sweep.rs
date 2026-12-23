@@ -18,6 +18,7 @@ mod grid;
 mod grid_probe;
 mod intrinsic;
 mod intrinsic_probe;
+pub mod freeze_probe;
 mod island;
 mod lines;
 mod lines_probe;

@@ -37,6 +37,12 @@ impl SweepHandle {
     pub fn result(&self) -> String {
         self.0.result()
     }
+
+    /// Field counts, round trip and timings of frozen record chunks, for the bench.
+    #[wasm_bindgen(js_name = "debugFreeze")]
+    pub fn debug_freeze(&self, mode: u32, reps: u32) -> String {
+        wave_layout::sweep::freeze_probe::probe(&self.0, mode, reps)
+    }
 }
 
 /// The lines of a page on demand, for the bench.
