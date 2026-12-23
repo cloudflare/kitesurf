@@ -1849,6 +1849,7 @@ class DetachedDocument implements Idl.Document {
   declare _cnList: NodeListCls<NodeBase> | undefined;
   declare _baseUrl: string;
   declare _contentType: string;
+  declare _characterSet?: string;
   declare _isHtml: boolean;
   declare _implementation: DOMImplementationCls | undefined;
   // The namespace createDocument() was given; null for createHTMLDocument
@@ -1872,13 +1873,13 @@ class DetachedDocument implements Idl.Document {
     return documentBaseURI(this._baseUrl || "about:blank");
   }
   get characterSet() {
-    return "UTF-8";
+    return this._characterSet || "UTF-8";
   }
   get charset() {
-    return "UTF-8";
+    return this._characterSet || "UTF-8";
   }
   get inputEncoding() {
-    return "UTF-8";
+    return this._characterSet || "UTF-8";
   }
   // A document is a tree root: no parent and no siblings.
   get nextSibling() {

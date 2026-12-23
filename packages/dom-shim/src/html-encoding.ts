@@ -6,7 +6,8 @@
 
 const NativeTextDecoder = TextDecoder;
 const META_CHARSET_SNIFF_BYTES = 1024;
-const REPLACEMENT_LABELS = new Set([
+// WHATWG Encoding §4.2: these labels all select the replacement encoding.
+export const REPLACEMENT_LABELS = new Set([
   "csiso2022kr",
   "hz-gb-2312",
   "iso-2022-cn",
@@ -80,17 +81,91 @@ export function encodingFromContentType(contentType: string): string | null {
   return encoding === "replacement" ? null : encoding;
 }
 
+const SKIP_RAW_ELEMENTS = new Set(["script", "style", "title"]);
+
+// Past META_CHARSET_SNIFF_BYTES the scan continues only while every tag so far belongs in
+// the head, so a long inline script before the declaration does not hide it.
+const HEAD_ELEMENTS = new Set([
+  "html",
+  "head",
+  "meta",
+  "link",
+  "script",
+  "noscript",
+  "style",
+  "title",
+  "base",
+  "object",
+]);
+const MAX_HEAD_SNIFF_BYTES = 64 * 1024;
+
+function findClosingTag(text: string, tag: string, from: number): number {
+  let index = from;
+  while (index < text.length) {
+    const lt = text.indexOf("</", index);
+    if (lt < 0) return -1;
+    const after = lt + 2 + tag.length;
+    const name = text.slice(lt + 2, after).toLowerCase();
+    if (name === tag && (after >= text.length || !/[A-Za-z0-9_]/.test(text.charAt(after)))) {
+      const gt = text.indexOf(">", after);
+      return gt < 0 ? -1 : gt + 1;
+    }
+    index = lt + 2;
+  }
+  return -1;
+}
+
 function sniffMetaEncoding(bytes: Uint8Array): string | null {
-  const prefix = new NativeTextDecoder("latin1").decode(
-    bytes.subarray(0, META_CHARSET_SNIFF_BYTES),
-  );
-  for (const tag of prefix.matchAll(/<meta(?=[\s/])([^>]*)/gi)) {
-    const label = metaCharsetLabel(tag[1] ?? "");
-    const encoding = label === null ? null : getEncoding(label);
-    if (encoding === null) continue;
-    if (encoding === "utf-16le" || encoding === "utf-16be") return "utf-8";
-    if (encoding === "x-user-defined") return "windows-1252";
-    return encoding;
+  const text = new NativeTextDecoder("latin1").decode(bytes.subarray(0, MAX_HEAD_SNIFF_BYTES));
+  let index = 0;
+  let inHead = true;
+  while (index < text.length) {
+    const lt = text.indexOf("<", index);
+    if (lt < 0) break;
+    if (!inHead && lt >= META_CHARSET_SNIFF_BYTES) break;
+    if (text.startsWith("<!--", lt)) {
+      const end = text.indexOf("-->", lt + 4);
+      if (end < 0) break;
+      index = end + 3;
+      continue;
+    }
+    if (text.startsWith("<!", lt) || text.startsWith("<?", lt)) {
+      const gt = text.indexOf(">", lt + 2);
+      if (gt < 0) break;
+      index = gt + 1;
+      continue;
+    }
+    const closing = text[lt + 1] === "/";
+    const nameStart = closing ? lt + 2 : lt + 1;
+    let nameEnd = nameStart;
+    while (nameEnd < text.length && /[A-Za-z0-9-]/.test(text.charAt(nameEnd))) nameEnd++;
+    const gt = text.indexOf(">", nameEnd);
+    if (gt < 0) break;
+    const tag = text.slice(nameStart, nameEnd).toLowerCase();
+    const closesHead = closing && (tag === "head" || tag === "html");
+    if (closesHead || !HEAD_ELEMENTS.has(tag)) inHead = false;
+    if (closing) {
+      index = gt + 1;
+      continue;
+    }
+    if (tag === "meta" && (nameEnd === gt || /[\s/]/.test(text.charAt(nameEnd)))) {
+      const label = metaCharsetLabel(text.slice(nameEnd, gt));
+      const encoding = label === null ? null : getEncoding(label);
+      if (encoding !== null) {
+        if (encoding === "utf-16le" || encoding === "utf-16be") return "utf-8";
+        if (encoding === "x-user-defined") return "windows-1252";
+        return encoding;
+      }
+      index = gt + 1;
+      continue;
+    }
+    if (SKIP_RAW_ELEMENTS.has(tag)) {
+      const close = findClosingTag(text, tag, gt + 1);
+      if (close < 0) break;
+      index = close;
+      continue;
+    }
+    index = gt + 1;
   }
   return null;
 }

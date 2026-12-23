@@ -57,6 +57,8 @@ const blockTags = new Set([
   "summary",
 ]);
 
+const BLOCK_DISPLAYS = new Set(["block", "flex", "grid", "table", "list-item", "flow-root"]);
+
 const CHEAP_LINE_H = 16;
 const CHEAP_CHAR_W = 8;
 const CHEAP_IMG_W = 100;
@@ -64,6 +66,12 @@ const CHEAP_IMG_H = 100;
 
 export const cheapRects = new Map<number, { x: number; y: number; w: number; h: number }>();
 let cheapLayoutSeq = -1;
+
+// Paint metadata is captured once per mutation sequence so hit testing never calls back into wasm.
+type CheapPaintMeta = { hidden: boolean; fixed: boolean; zIndex: number; paintOrder: number };
+
+const cheapMeta = new Map<number, CheapPaintMeta>();
+let cheapPaintOrder = 0;
 
 export function layoutMode(): "full" | "off" {
   try {
@@ -99,17 +107,51 @@ function cheapChildIds(id: number): number[] {
   }
 }
 
-function cheapDisplayFromStyle(style: string) {
-  const value = style.toLowerCase();
-  if (value.includes("display:none") || value.includes("display: none")) return "none";
-  if (value.includes("display:block") || value.includes("display: block")) return "block";
-  if (value.includes("display:inline") || value.includes("display: inline")) return "inline";
-  return null;
-}
-
 function cheapDimension(value: string) {
   const parsed = parseInt(value, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+// What a style attribute contributes to cheapInfo's display and stacking answer.
+interface CheapStyle {
+  display: "block" | "inline" | "none" | "";
+  pointerEvents: string | null;
+  visibility: string | null;
+  zIndex: number | null;
+  position: string | null;
+}
+
+function cheapDisplay(value: string): "block" | "inline" | "none" | null {
+  if (value === "none") return "none";
+  if (value === "inline" || value.startsWith("inline-")) return "inline";
+  return BLOCK_DISPLAYS.has(value) ? "block" : null;
+}
+
+// Applies one style attribute value. A declaration this walker does not know leaves the fields
+// alone, as an earlier declaration in the same attribute already set them.
+function applyCheapStyle(style: string, out: CheapStyle): void {
+  for (const part of style.split(";")) {
+    const colon = part.indexOf(":");
+    if (colon < 0) continue;
+    const name = part.slice(0, colon).trim().toLowerCase();
+    let value = part
+      .slice(colon + 1)
+      .trim()
+      .toLowerCase();
+    const bang = value.indexOf("!");
+    if (bang >= 0) value = value.slice(0, bang).trim();
+    if (value === "") continue;
+    if (name === "display") {
+      const display = cheapDisplay(value);
+      if (display !== null) out.display = display;
+    } else if (name === "pointer-events") out.pointerEvents = value;
+    else if (name === "visibility") out.visibility = value;
+    else if (name === "position") out.position = value;
+    else if (name === "z-index" && value !== "auto") {
+      const z = parseInt(value, 10);
+      if (Number.isFinite(z)) out.zIndex = z;
+    }
+  }
 }
 
 function cheapInfo(id: number): {
@@ -119,13 +161,18 @@ function cheapInfo(id: number): {
   display: "block" | "inline" | "none" | "";
   widthAttr: number;
   heightAttr: number;
+  pointerEvents: string | null;
+  visibility: string | null;
+  zIndex: number | null;
+  position: string | null;
 } {
   try {
     const info = dom.nodeInfo(id);
     const type = (info?.nodeType ?? 0) | 0;
     const tag = info && typeof info.localName === "string" ? info.localName.toLowerCase() : "";
     const text = info && typeof info.nodeValue === "string" ? info.nodeValue : "";
-    let display: "block" | "inline" | "none" | "" = "";
+    // Allocated only when the element has a style attribute, so a plain node pays nothing.
+    let style: CheapStyle | null = null;
     let widthAttr = 0;
     let heightAttr = 0;
     const attrs = info && info.attributes;
@@ -135,7 +182,14 @@ function cheapInfo(id: number): {
         const v = attrs[i + 1];
         if (typeof k !== "string" || typeof v !== "string") continue;
         if (k === "style") {
-          display = cheapDisplayFromStyle(v) ?? display;
+          style ??= {
+            display: "",
+            pointerEvents: null,
+            visibility: null,
+            zIndex: null,
+            position: null,
+          };
+          applyCheapStyle(v, style);
         } else if (k === "width") {
           widthAttr = cheapDimension(v) ?? widthAttr;
         } else if (k === "height") {
@@ -143,13 +197,42 @@ function cheapInfo(id: number): {
         }
       }
     }
-    return { type, tag, text, display, widthAttr, heightAttr };
+    return {
+      type,
+      tag,
+      text,
+      display: style?.display ?? "",
+      widthAttr,
+      heightAttr,
+      pointerEvents: style?.pointerEvents ?? null,
+      visibility: style?.visibility ?? null,
+      zIndex: style?.zIndex ?? null,
+      position: style?.position ?? null,
+    };
   } catch {
-    return { type: 0, tag: "", text: "", display: "", widthAttr: 0, heightAttr: 0 };
+    return {
+      type: 0,
+      tag: "",
+      text: "",
+      display: "",
+      widthAttr: 0,
+      heightAttr: 0,
+      pointerEvents: null,
+      visibility: null,
+      zIndex: null,
+      position: null,
+    };
   }
 }
 
-function cheapLayoutOne(id: number, x: number, y: number, w: number): number {
+function cheapLayoutOne(
+  id: number,
+  x: number,
+  y: number,
+  w: number,
+  inheritedPointerEvents = "auto",
+  inheritedVisibility = "visible",
+): number {
   const info = cheapInfo(id);
   const childIds = cheapChildIds(id);
 
@@ -164,6 +247,18 @@ function cheapLayoutOne(id: number, x: number, y: number, w: number): number {
   if (info.type !== ELEMENT_NODE && info.type !== DOCUMENT_NODE) {
     cheapRects.set(id, { x, y, w: 0, h: 0 });
     return 0;
+  }
+
+  // `pointer-events` and `visibility` inherit; a descendant's own value overrides the parent's.
+  const pointerEvents = info.pointerEvents ?? inheritedPointerEvents;
+  const visibility = info.visibility ?? inheritedVisibility;
+  if (info.type === ELEMENT_NODE) {
+    cheapMeta.set(id, {
+      hidden: pointerEvents === "none" || visibility === "hidden" || visibility === "collapse",
+      fixed: info.position === "fixed",
+      zIndex: info.zIndex ?? 0,
+      paintOrder: cheapPaintOrder++,
+    });
   }
 
   // The page parses with scripting on, so a noscript holds its fallback as raw text that the
@@ -206,7 +301,7 @@ function cheapLayoutOne(id: number, x: number, y: number, w: number): number {
         childW = CHEAP_IMG_W;
         childH = CHEAP_IMG_H;
       } else {
-        childH = cheapLayoutOne(childId, x + lineX, curY, w);
+        childH = cheapLayoutOne(childId, x + lineX, curY, w, pointerEvents, visibility);
         const childRect = cheapRects.get(childId);
         childW = childRect ? childRect.w : 0;
       }
@@ -252,7 +347,7 @@ function cheapLayoutOne(id: number, x: number, y: number, w: number): number {
     const childIsBlock = childInfo.type === ELEMENT_NODE && blockTags.has(childInfo.tag);
     if (childIsBlock) {
       flushInlineLine();
-      const ch = cheapLayoutOne(childId, x, cursorY, w);
+      const ch = cheapLayoutOne(childId, x, cursorY, w, pointerEvents, visibility);
       cursorY += ch;
     } else if (childInfo.type === TEXT_NODE) {
       const tw = childInfo.text.length * CHEAP_CHAR_W;
@@ -274,14 +369,14 @@ function cheapLayoutOne(id: number, x: number, y: number, w: number): number {
         lineH = 0;
       }
     } else if (childInfo.type === ELEMENT_NODE) {
-      const ch = cheapLayoutOne(childId, x + lineX, cursorY, w - lineX);
+      const ch = cheapLayoutOne(childId, x + lineX, cursorY, w - lineX, pointerEvents, visibility);
       const childRect = cheapRects.get(childId);
       const cw = childRect ? childRect.w : 0;
       if (lineX + cw > w && lineX > 0) {
         cursorY += lineH || CHEAP_LINE_H;
         lineX = 0;
         lineH = 0;
-        cheapLayoutOne(childId, x, cursorY, w);
+        cheapLayoutOne(childId, x, cursorY, w, pointerEvents, visibility);
         const r2 = cheapRects.get(childId);
         const cw2 = r2 ? r2.w : 0;
         lineX += cw2;
@@ -302,6 +397,8 @@ export function cheapLayoutEnsure(): void {
   const seq = getInternalState().mutationSeq | 0;
   if (seq === cheapLayoutSeq && cheapRects.size > 0) return;
   cheapRects.clear();
+  cheapMeta.clear();
+  cheapPaintOrder = 0;
   const vp = cheapViewport();
   const docId = (() => {
     try {
@@ -320,22 +417,41 @@ export function cheapLayoutEnsure(): void {
   cheapLayoutSeq = seq;
 }
 
-export function cheapHit(x: number, y: number): number {
+function compareCheapPaintOrder(a: number, b: number): number {
+  const ma = cheapMeta.get(a);
+  const mb = cheapMeta.get(b);
+  return (mb?.zIndex ?? 0) - (ma?.zIndex ?? 0) || (mb?.paintOrder ?? 0) - (ma?.paintOrder ?? 0);
+}
+
+// CSSOM View §6.1: a point outside [0, viewportWidth) x [0, viewportHeight) hits nothing.
+export function isPointInViewport(x: number, y: number): boolean {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+  const vp = cheapViewport();
+  return x >= 0 && y >= 0 && x < vp.w && y < vp.h;
+}
+
+// Every element under the point, front to back, from cached geometry and paint metadata.
+export function cheapHitAll(x: number, y: number): number[] {
   cheapLayoutEnsure();
-  let bestId = -1;
-  let bestArea = Infinity;
-  cheapRects.forEach((r, id) => {
-    if (x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h) return;
-    if (r.w <= 0 || r.h <= 0) return;
-    const info = cheapInfo(id);
-    if (info.type !== ELEMENT_NODE && info.type !== DOCUMENT_NODE) return;
-    const area = r.w * r.h;
-    if (area < bestArea) {
-      bestArea = area;
-      bestId = id;
-    }
+  const scroll = scrollOffset();
+  const hits: number[] = [];
+  cheapRects.forEach((rect, id) => {
+    if (rect.w <= 0 || rect.h <= 0) return;
+    const meta = cheapMeta.get(id);
+    if (!meta || meta.hidden) return;
+    // Fixed boxes are positioned against the viewport, so they do not move with the scroll.
+    const pointX = meta.fixed ? x : x + scroll.x;
+    const pointY = meta.fixed ? y : y + scroll.y;
+    if (pointX < rect.x || pointX >= rect.x + rect.w) return;
+    if (pointY < rect.y || pointY >= rect.y + rect.h) return;
+    hits.push(id);
   });
-  return bestId;
+  hits.sort(compareCheapPaintOrder);
+  return hits;
+}
+
+export function cheapHit(x: number, y: number): number {
+  return cheapHitAll(x, y)[0] ?? -1;
 }
 
 export function hasLayoutBox(nodeId: number): boolean {

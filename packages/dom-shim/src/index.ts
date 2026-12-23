@@ -100,8 +100,10 @@ import {
   DOMRectReadOnly,
   DOMRectList,
 } from "./element/index.js";
+import { installTextEncodingShims } from "./text-encoding.js";
 import { activateLabel, fireChangeOnFocusLoss } from "./element/element.js";
 import { installCoreDomIdlGaps } from "./xml-dom-nodes.js";
+import { VTTCue } from "./element/media.js";
 import {
   ElementInternals,
   CustomStateSet,
@@ -787,6 +789,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     ...HTML_ELEMENT_INTERFACES,
     htmlElementInterfaces: HTML_ELEMENT_INTERFACES,
     ...MEDIA_IDL_INTERFACES,
+    VTTCue,
     Node: NodeBase,
     EventTarget: KsEventTarget,
     Observable,
@@ -817,6 +820,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     MutationRecord,
     DOMParser,
     XMLSerializer,
+    installTextEncodingShims,
     CSSStyleSheet: CSSStyleSheetCtor,
     CSSRule: CSSRuleInterface,
     ...(CSSOM_GLOBALS as Omit<typeof CSSOM_GLOBALS, "CSSStyleSheet" | "CSSRule">),
