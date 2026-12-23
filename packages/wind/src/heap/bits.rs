@@ -21,6 +21,20 @@ impl BitSet {
         self.words.resize(len.div_ceil(64), 0);
     }
 
+    /// Returns `(ptr, old_bytes, new_bytes)` when `resize(len)` will grow `words` to >= 256 KiB,
+    /// letting `Heap` make room below the cell table before a collection grows the mark bitmap.
+    pub(crate) fn next_growth(&self, len: usize) -> Option<(usize, usize, usize)> {
+        let want = len.div_ceil(64);
+        let cap = self.words.capacity();
+        if want <= cap {
+            return None;
+        }
+        let new_cap = want.max(cap.saturating_mul(2));
+        let new_bytes = new_cap.saturating_mul(size_of::<u64>());
+        let old_bytes = cap.saturating_mul(size_of::<u64>());
+        (new_bytes >= 256 * 1024).then_some((self.words.as_ptr() as usize, old_bytes, new_bytes))
+    }
+
     /// The memory behind `len` goes back to the allocator.
     /// Nothing in the set may be that high.
     pub(crate) fn truncate(&mut self, len: usize) {

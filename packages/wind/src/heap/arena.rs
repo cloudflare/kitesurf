@@ -16,6 +16,12 @@ use crate::value::Value;
 /// a fraction of what a small heap may gain between two collections.
 const UNNOTICED_BYTES: usize = 128 * 1024;
 
+/// Backing size at which `Arena::slots` switches from doubling to quarter steps.
+/// Keeps small arenas fast while avoiding huge unused tails and pinning moves in large heaps.
+const QUARTER_GROW_BYTES: usize = 512 * 1024;
+const ROOM_MIN_BYTES: usize = 256 * 1024;
+const ROOM_LOOKAHEAD_BYTES: usize = 256 * 1024;
+
 /// Owned buffers held by a value stored in an arena slot.
 /// The collector adds this to the heap live bytes so garbage with large buffers triggers GC.
 pub trait BufferBytes {
@@ -198,6 +204,50 @@ impl<T: BufferBytes> Arena<T> {
             self.unused = last;
             *slot = Some(value);
             return raw;
+        }
+        if self.slots.len() == self.slots.capacity() {
+            return self.push_slot_cold(value);
+        }
+        self.slots.push(Some(value));
+        (self.slots.len() - 1) as u32
+    }
+
+    /// Fires within 256 KiB of a growth >= 256 KiB for arenas written without `&mut Heap`,
+    /// so safe points and page refills make room before the list grows.
+    #[inline]
+    pub(crate) fn imminent_growth(&self) -> Option<(usize, usize, usize)> {
+        let cap = self.slots.capacity();
+        let old_bytes = cap.saturating_mul(Self::SLOT_BYTES);
+        if old_bytes < ROOM_MIN_BYTES / 2 {
+            return None;
+        }
+        let free_slots = self.unused + (cap - self.slots.len());
+        if free_slots.saturating_mul(Self::SLOT_BYTES) > ROOM_LOOKAHEAD_BYTES {
+            return None;
+        }
+        let add = if old_bytes >= QUARTER_GROW_BYTES {
+            (cap / 4).max(1)
+        } else {
+            cap.max(4)
+        };
+        let new_bytes = cap.saturating_add(add).saturating_mul(Self::SLOT_BYTES);
+        (new_bytes >= ROOM_MIN_BYTES).then_some((
+            self.slots.as_ptr() as usize,
+            old_bytes,
+            new_bytes,
+        ))
+    }
+
+    /// Grows `slots` by a quarter once large so multi-megabyte arenas do not double into holes.
+    /// Kept out of line so the common append path only checks `len == capacity`.
+    #[cold]
+    #[inline(never)]
+    fn push_slot_cold(&mut self, value: T) -> u32 {
+        let len = self.slots.len();
+        if len.saturating_mul(Self::SLOT_BYTES) >= QUARTER_GROW_BYTES {
+            self.slots.reserve_exact((len / 4).max(1));
+        } else {
+            self.slots.reserve(1);
         }
         self.slots.push(Some(value));
         (self.slots.len() - 1) as u32

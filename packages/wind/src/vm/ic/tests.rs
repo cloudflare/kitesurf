@@ -215,3 +215,53 @@ fn a_site_that_alternates_between_kinds_keeps_its_cache() {
     assert_eq!(pic_tables(&engine), tables);
     assert_eq!(run(&mut engine, "sum"), (23 * 8).to_string());
 }
+
+#[cfg(not(feature = "gc_zeal"))]
+struct ForceMoveGuard;
+
+#[cfg(not(feature = "gc_zeal"))]
+impl Drop for ForceMoveGuard {
+    fn drop(&mut self) {
+        crate::heap::room::set_force_move_cells(false);
+    }
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn ic_fast_writes_refresh_cells_pointer_when_record_write_moves_table() {
+    let mut engine = Engine::new().expect("engine");
+    run(
+        &mut engine,
+        "function setOwn(o, v) { o.a = v; } \
+         function setPic(o, v) { o.a = v; } \
+         function setTrans(o, v) { o.b = v; } \
+         var w1 = { a: 1 }, w2 = { a: 1 }, w3 = { b: 1, a: 2 }, w4 = { c: 1 }, w5 = { a: 1 }; \
+         setOwn(w1, 2); setPic(w2, 3); setPic(w3, 4); setPic(w4, 5); setTrans(w5, 6); \
+         setOwn(w1, 7); setPic(w2, 8); setPic(w3, 9); setPic(w4, 10); setTrans(w5, 11); \
+         var ownObj = { a: 1 }, picOwn = { b: 1, a: 2 }, picTrans = { c: 1 }, transObj = { a: 1 };",
+    );
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    crate::heap::room::set_force_move_cells(true);
+    let _guard = ForceMoveGuard;
+    for (call, read, expected) in [
+        ("setOwn(ownObj, 42)", "String(ownObj.a)", "42"),
+        ("setPic(picOwn, 77)", "String(picOwn.a)", "77"),
+        ("setPic(picTrans, 88)", "String(picTrans.a)", "88"),
+        ("setTrans(transObj, 99)", "String(transObj.b)", "99"),
+    ] {
+        {
+            let heap = &mut engine.realm_mut().vm.heap;
+            heap.written = vec![crate::value::ObjectId::from_raw(1024).expect("id"); 32_768];
+            heap.reset_room_request();
+        }
+        let before_ptr = engine.realm().vm.heap.cells.as_ptr();
+        let misses_before = total(Event::WriteMiss);
+        run(&mut engine, call);
+        assert_eq!(total(Event::WriteMiss), misses_before, "{call}");
+        assert_ne!(engine.realm().vm.heap.cells.as_ptr(), before_ptr, "{call}");
+        assert_eq!(run(&mut engine, read), expected, "{call}");
+    }
+}
