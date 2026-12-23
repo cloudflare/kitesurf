@@ -472,6 +472,71 @@ impl ElementsArena {
         Some(())
     }
 
+    /// Appends one dense value in place when the current buffer has spare capacity and matches its
+    /// representation. Growth, promotion and `Empty` fall back to `get_mut_at` for byte accounting.
+    #[inline(always)]
+    pub(crate) fn push_one(&mut self, id: ElementsId, value: Value) -> Option<u32> {
+        let raw = id.raw();
+        let max = MAX_DENSE_ARRAY_LEN as usize;
+        match self.slots.slot_mut(raw)? {
+            ElementsKind::PackedI32(data)
+                if value.is_i32() && data.len() < data.capacity() && data.len() < max =>
+            {
+                data.push(value.as_i32_unchecked());
+                return Some(data.len() as u32);
+            }
+            ElementsKind::PackedF64(data)
+                if value.is_number() && data.len() < data.capacity() && data.len() < max =>
+            {
+                data.push(value.as_f64().unwrap_or(f64::NAN));
+                return Some(data.len() as u32);
+            }
+            ElementsKind::PackedValues(data)
+                if data.len() < data.capacity() && data.len() < max =>
+            {
+                let at = data.len();
+                data.push(value);
+                let len = data.len() as u32;
+                if value.is_gc_managed() {
+                    self.slots.note_write_at(raw, at);
+                }
+                return Some(len);
+            }
+            ElementsKind::Sparse(_) => return None,
+            _ => {}
+        }
+        self.push_one_grow(id, value)
+    }
+
+    #[inline(never)]
+    fn push_one_grow(&mut self, id: ElementsId, value: Value) -> Option<u32> {
+        let len = self.len(id);
+        if len >= MAX_DENSE_ARRAY_LEN {
+            return None;
+        }
+        let mut kind = self.get_mut_at(id, len)?;
+        match &mut *kind {
+            ElementsKind::Sparse(_) => return None,
+            ElementsKind::Empty if value.is_i32() => {
+                let mut data = Vec::with_capacity(4);
+                data.push(value.as_i32_unchecked());
+                *kind = ElementsKind::PackedI32(data);
+            }
+            ElementsKind::Empty if value.is_f64() => {
+                let mut data = Vec::with_capacity(4);
+                data.push(value.as_f64_unchecked());
+                *kind = ElementsKind::PackedF64(data);
+            }
+            ElementsKind::Empty => {
+                let mut data = Vec::with_capacity(4);
+                data.push(value);
+                *kind = ElementsKind::PackedValues(data);
+            }
+            other => other.set(len, value),
+        }
+        Some(len + 1)
+    }
+
     /// Frees the elements buffer at `id`.
     #[inline]
     pub fn free(&mut self, id: ElementsId) -> Option<ElementsKind> {

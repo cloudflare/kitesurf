@@ -61,11 +61,27 @@ const SHORT_ARRAY: u32 = 64;
 pub(crate) fn join_plain(vm: &mut Vm, array: Value, separator: Value) -> Option<Value> {
     let id = array.as_object()?;
     let header = vm.heap.header(id);
-    let len = vm.heap.elements.len(header.elements?);
-    if header.kind != ObjectKind::Array || header.shape != ShapeId::DENSE_ARRAY || len > SHORT_ARRAY
-    {
+    if header.kind != ObjectKind::Array || header.shape != ShapeId::DENSE_ARRAY {
         return None;
     }
+    let elements = header.elements?;
+    let kind = vm.heap.elements.get(elements)?;
+    let len = kind.len();
+    if len > SHORT_ARRAY {
+        return None;
+    }
+    if let Some((result, written)) = vm.heap.strings.join_short_ascii(kind, separator) {
+        if vm.fuel != u64::MAX {
+            let work = u64::from(len) * ELEMENT_ACCESS_WORK + written as u64;
+            vm.charge_work(work).ok()?;
+        }
+        return Some(Value::from_string(result));
+    }
+    join_plain_builder(vm, id, len, separator)
+}
+
+#[inline(never)]
+fn join_plain_builder(vm: &mut Vm, id: ObjectId, len: u32, separator: Value) -> Option<Value> {
     let separator = if separator.is_undefined() {
         COMMA
     } else {
@@ -77,7 +93,9 @@ pub(crate) fn join_plain(vm: &mut Vm, array: Value, separator: Value) -> Option<
     if end != len {
         return None;
     }
-    vm.charge_work(work).ok()?;
+    if vm.fuel != u64::MAX {
+        vm.charge_work(work).ok()?;
+    }
     Some(Value::from_string(out.finish(&mut vm.heap.strings)))
 }
 
@@ -213,6 +231,62 @@ mod tests {
                         Boolean.prototype[0]=o; Boolean.prototype[1]='y'; \
                         Array.prototype.join.call(true,'-')";
         assert_eq!(eval(&format!("{grow} {receiver}")), "a-y");
+    }
+
+    #[test]
+    fn short_ascii_join_matches_every_edge_case() {
+        assert_eq!(eval("['a','b','c','d'].join(',')"), "a,b,c,d");
+        assert_eq!(eval("['a','b','c','d'].join()"), "a,b,c,d");
+        assert_eq!(eval("['a','b','c','d'].join('')"), "abcd");
+        assert_eq!(eval("[].join(',') + '|' + [].join()"), "|");
+        assert_eq!(eval("['only'].join(',')"), "only");
+        assert_eq!(
+            eval("['longer than fourteen chars'].join(',')"),
+            "longer than fourteen chars"
+        );
+        assert_eq!(eval("[null].join(',') + '|' + [undefined].join(',')"), "|");
+        assert_eq!(eval("[null, undefined].join(',')"), ",");
+        assert_eq!(eval("['a', null, undefined, 'b'].join('-')"), "a---b");
+        assert_eq!(eval("[1, -2, 0, true, false].join('')"), "1-20truefalse");
+        assert_eq!(eval("[-2147483648].join(',')"), "-2147483648");
+        assert_eq!(eval("[1, 2, 3, 4].join(',')"), "1,2,3,4");
+        assert_eq!(
+            eval("[1, 2, 3, 4, 5, 6, 7, 8].join(',')"),
+            "1,2,3,4,5,6,7,8"
+        );
+        assert_eq!(eval("['a', 'b'].join('–')"), "a–b");
+        assert_eq!(eval("['a', 'é'].join(',')"), "a,é");
+        assert_eq!(
+            eval(
+                "(function(){ Object.defineProperty(Array.prototype, 0, \
+                 { value: 'p', configurable: true }); var r = [,].join(','); \
+                 delete Array.prototype[0]; return r })()"
+            ),
+            "p"
+        );
+        assert_eq!(
+            eval(
+                "(function(){ try { [].join({ toString: function(){ throw 'sep-err' } }); \
+                 return 'no' } catch (e) { return e } })()"
+            ),
+            "sep-err"
+        );
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script("var a = ['a', 'b', 'c', 'd'];")
+            .expect("setup");
+        let direct = fuel_after(&mut engine, 100, "a.join(',')");
+        let called = fuel_after(
+            &mut engine,
+            100,
+            "Reflect.apply(Array.prototype.join, a, [','])",
+        );
+        assert_eq!(direct, ("a,b,c,d".to_owned(), 99));
+        assert_eq!(direct, called);
+        assert_eq!(
+            fuel_after(&mut engine, 1, "a.join(',')"),
+            ("InternalError".to_owned(), 0)
+        );
     }
 
     #[test]
