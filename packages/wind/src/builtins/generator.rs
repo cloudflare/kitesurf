@@ -11,6 +11,7 @@ pub(crate) mod slots;
 #[cfg(test)]
 mod async_tests;
 
+use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_DYNAMIC_CTOR, ObjectKind, SlabClass};
 use crate::host::HostHooks;
@@ -144,19 +145,6 @@ macro_rules! suspension_record {
 suspension_record!(GeneratorRecord, GeneratorState, "Generator");
 suspension_record!(AsyncGeneratorRecord, AsyncGeneratorState, "AsyncGenerator");
 
-fn prelude_entry(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    result: Value,
-    index: i32,
-    name: &'static str,
-) -> Value {
-    let value = crate::vm::get_element(vm, host, result, Value::from_i32(index))
-        .unwrap_or_else(|_| panic!("iterator prelude entry {name}"));
-    vm.root_temp(value);
-    value
-}
-
 fn native_set_function_source(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -172,23 +160,39 @@ fn native_set_function_source(
     Ok(Value::UNDEFINED)
 }
 
-fn native_mark_non_constructible(
+fn native_try_get(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    if let Some(id) = args.first().and_then(|value| value.as_object()) {
-        let mut header = vm.heap.header(id);
-        header.flags =
-            (header.flags & !crate::heap::FLAG_CTOR) | crate::builtins::FLAG_NON_CONSTRUCTIBLE;
-        vm.heap.set_header(id, &header);
-        let prototype_atom = vm.atoms.intern("prototype");
-        if crate::builtins::object::own_entry(vm, id, prototype_atom).is_some() {
-            crate::vm::property_cold::forget_own_property(vm, id, prototype_atom);
+    with_roots(vm, |vm| {
+        let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+        vm.root_temp(obj);
+        vm.root_temp(key);
+        let key_atom = match key.as_symbol() {
+            Some(symbol) => Atom::from_symbol(symbol),
+            None => match key.as_string() {
+                Some(id) => crate::vm::ops::string_to_atom(vm, id),
+                None => {
+                    let text = crate::builtins::to_text(vm, host, key)?;
+                    vm.atoms.intern(&text)
+                }
+            },
+        };
+        match crate::vm::get_property(vm, host, obj, key_atom) {
+            Ok(value) => {
+                vm.root_temp(value);
+                crate::builtins::make_array(vm, &[Value::TRUE, value])
+            }
+            Err(error) => {
+                let thrown = crate::vm::caught_value(vm, &error);
+                vm.root_temp(thrown);
+                crate::builtins::make_array(vm, &[Value::FALSE, thrown])
+            }
         }
-    }
-    Ok(Value::UNDEFINED)
+    })
 }
 
 fn mark_dynamic_ctor(vm: &mut Vm, value: Value) {
@@ -254,86 +258,54 @@ pub(crate) fn capture_iterator_helpers(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
 ) -> Result<(), JsError> {
-    helpers::capture_helpers(vm, host)
+    helpers::capture_helpers(vm, host)?;
+    let atom = vm.atoms.intern("__ks_set_function_source");
+    vm.remove_global(atom);
+    Ok(())
 }
 
 /// Installs `Iterator`, `Iterator.from`, and ES2025 iterator helpers.
 pub fn install_iterator_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
     let base = vm.enter_roots();
-    let mark_atom = vm.atoms.intern("__ks_mark_non_constructible");
-    let mark_fn = vm.register_native(mark_atom, native_mark_non_constructible);
-    vm.declare_global(mark_atom, mark_fn, true);
-    let slot_get_atom = vm.atoms.intern("__ks_slot_get");
-    let slot_get_fn = vm.register_native(slot_get_atom, slots::native_slot_get);
-    vm.declare_global(slot_get_atom, slot_get_fn, true);
-    let slot_set_atom = vm.atoms.intern("__ks_slot_set");
-    let slot_set_fn = vm.register_native(slot_set_atom, slots::native_slot_set);
-    vm.declare_global(slot_set_atom, slot_set_fn, true);
     let source_atom = vm.atoms.intern("__ks_set_function_source");
     let source_fn = vm.register_native(source_atom, native_set_function_source);
     vm.declare_global(source_atom, source_fn, true);
+    let try_atom = vm.atoms.intern("__ks_try_get");
+    let try_fn = vm.register_native(try_atom, native_try_get);
+    vm.declare_global(try_atom, try_fn, true);
     let build_atom = vm.atoms.intern("__ks_build_dynamic_generator_function");
     let build_fn = vm.register_native(build_atom, helpers::native_build_dynamic_generator_function);
     vm.declare_global(build_atom, build_fn, true);
-    let proposals_atom = vm.atoms.intern("__ks_proposals");
     let proposals = if vm.proposals {
         Value::TRUE
     } else {
         Value::FALSE
     };
-    vm.declare_global(proposals_atom, proposals, true);
-    let result = vm
-        .eval_source(prelude::ITERATOR_PRELUDE, &mut host)
-        .expect("iterator prelude compiles");
-    vm.remove_global(proposals_atom);
-    vm.remove_global(mark_atom);
-    vm.remove_global(slot_get_atom);
-    vm.remove_global(slot_set_atom);
-    vm.root_temp(result);
-    let iterator = prelude_entry(vm, &mut host, result, 0, "Iterator");
-    let proto = prelude_entry(vm, &mut host, result, 1, "iterator proto");
-    let generator_proto = prelude_entry(vm, &mut host, result, 2, "generator proto");
-    let async_gen_proto = prelude_entry(vm, &mut host, result, 3, "async generator proto");
-    let constructor_atom = vm.atoms.intern("constructor");
-    let generator_func_proto =
-        crate::vm::get_property(vm, &mut host, generator_proto, constructor_atom)
-            .expect("generator function prototype");
-    vm.root_temp(generator_func_proto);
-    let async_gen_func_proto =
-        crate::vm::get_property(vm, &mut host, async_gen_proto, constructor_atom)
-            .expect("async generator function prototype");
-    vm.root_temp(async_gen_func_proto);
-    let async_func_proto = crate::builtins::object::get_global(vm, "__ks_async_func_proto")
-        .expect("async function prototype");
-    vm.root_temp(async_func_proto);
-    for proto in [generator_func_proto, async_gen_func_proto, async_func_proto] {
-        let ctor = crate::vm::get_property(vm, &mut host, proto, constructor_atom)
-            .expect("dynamic function constructor");
-        mark_dynamic_ctor(vm, ctor);
-    }
-    let async_from_sync_proto = prelude_entry(vm, &mut host, result, 4, "async from sync proto");
-    let _async_gen_ctor = prelude_entry(vm, &mut host, result, 5, "AsyncGeneratorFunction");
-    let try_get = prelude_entry(vm, &mut host, result, 6, "try get helper");
-    let meta_fn = prelude_entry(vm, &mut host, result, 7, "meta helper");
-    let current_record = prelude_entry(vm, &mut host, result, 8, "current record");
-    let shared = prelude_entry(vm, &mut host, result, 9, "values shared with the methods");
+    let objects =
+        helpers::build_iterator_objects(vm, &mut host, proposals).expect("iterator objects");
+    vm.root_temp(objects.proto);
+    vm.root_temp(objects.generator_proto);
+    vm.root_temp(objects.generator_func_proto);
+    vm.root_temp(objects.async_gen_proto);
+    vm.root_temp(objects.async_gen_func_proto);
+    vm.root_temp(objects.async_func_proto);
+    vm.root_temp(objects.async_from_sync_proto);
+    vm.root_temp(objects.current_record);
+    vm.root_temp(objects.shared);
     let create_atom = vm.atoms.intern("\0ks_async_from_sync_create");
     let create_fn = vm.register_native(create_atom, async_from_sync_create);
     vm.root_temp(create_fn);
-    let iterator_atom = vm.atoms.intern("Iterator");
-    vm.declare_global(iterator_atom, iterator, true);
     let hidden = [
-        (GENERATOR_PROTO_GLOBAL, generator_proto),
-        ("__ks_async_gen_proto", async_gen_proto),
-        ("__ks_generator_func_proto", generator_func_proto),
-        ("__ks_async_gen_func_proto", async_gen_func_proto),
-        ("__ks_async_func_proto", async_func_proto),
-        ("__ks_async_from_sync_proto", async_from_sync_proto),
+        (GENERATOR_PROTO_GLOBAL, objects.generator_proto),
+        ("__ks_async_gen_proto", objects.async_gen_proto),
+        ("__ks_generator_func_proto", objects.generator_func_proto),
+        ("__ks_async_gen_func_proto", objects.async_gen_func_proto),
+        ("__ks_async_func_proto", objects.async_func_proto),
+        ("__ks_async_from_sync_proto", objects.async_from_sync_proto),
         ("\0ks_async_from_sync_create", create_fn),
-        ("__ks_try_get", try_get),
-        (helpers::SHARED_VALUES, shared),
-        (helpers::CURRENT_RECORD, current_record),
+        (helpers::SHARED_VALUES, objects.shared),
+        (helpers::CURRENT_RECORD, objects.current_record),
     ];
     for (name, value) in hidden {
         let atom = vm.atoms.intern(name);
@@ -343,7 +315,7 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
             vm.declare_global(atom, value, true);
         }
     }
-    helpers::install_iterator_natives(vm, &mut host, iterator, proto, meta_fn)
+    helpers::install_iterator_natives(vm, &mut host, objects.proto)
         .expect("iterator native helpers");
     vm.exit_roots(base);
 }
