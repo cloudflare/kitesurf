@@ -441,6 +441,15 @@ impl DomHandle {
         wave_layout::sweep::grid_report(&doc.layout, &doc.dom, &mut doc.text)
     }
 
+    /// Compare replaced element sizes and baselines with the layout of this page.
+    #[wasm_bindgen(js_name = "debugReplacedProbe")]
+    pub fn debug_replaced_probe(&self) -> String {
+        self.ensure_layout();
+        let mut doc = self.doc.borrow_mut();
+        let doc = &mut *doc;
+        wave_layout::sweep::replaced_probe(&doc.layout, &doc.dom, &mut doc.text)
+    }
+
     /// Compare the sweep of `wave_layout::sweep` with the layout of the page.
     #[wasm_bindgen(js_name = "debugSweep")]
     pub fn debug_sweep(&self) -> SweepHandle {

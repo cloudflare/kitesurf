@@ -2227,7 +2227,7 @@ fn textarea_intrinsic(
     (width, height * rows as f32)
 }
 
-fn populate_replaced_metadata(
+pub(crate) fn populate_replaced_metadata(
     doc: &Document,
     node: NodeId,
     el: &ElementData,

@@ -186,29 +186,43 @@ pub(crate) fn control_metadata(
     ctx: &mut LayoutCtx<'_>,
     node: &crate::box_tree::BoxNode,
 ) -> BoxMetadata {
-    let mut meta = *ctx.boxes.meta_of(node);
-    if node.is_marker_image() {
-        let style = ctx.boxes.style_by_id(node.style_id);
-        return marker_image_metadata(meta, style, &ctx.text.fonts);
+    let base = *ctx.boxes.meta_of(node);
+    let style = ctx.boxes.style_by_id(node.style_id);
+    let marker = node.is_marker_image();
+    control_metadata_of(ctx.doc, node.node_id, style, base, marker, ctx.text)
+}
+
+/// The metadata of a replaced box after what its control type changes, from the DOM and its
+/// style. `marker` is a `list-style-image` marker box, which has no element of its own.
+pub(crate) fn control_metadata_of(
+    doc: Option<&Document>,
+    node_id: Option<NodeId>,
+    style: &BoxStyle,
+    base: BoxMetadata,
+    marker: bool,
+    text: &mut wave_text::TextContext,
+) -> BoxMetadata {
+    let mut meta = base;
+    if marker {
+        return marker_image_metadata(meta, style, &text.fonts);
     }
     if !meta.is_form_control {
         return meta;
     }
-    let (Some(doc), Some(id)) = (ctx.doc, node.node_id) else {
+    let (Some(doc), Some(id)) = (doc, node_id) else {
         return meta;
     };
     if doc
         .element(id)
         .is_some_and(|el| &*el.local_name == "select")
     {
-        let style = ctx.boxes.style_by_id(node.style_id);
         let is_listbox = doc
             .element(id)
             .is_some_and(|el| crate::box_builder::listbox_rows(doc, id, el).is_some());
         let mut width = 0.0_f32;
-        let mut height = super::inline::control_text_size(ctx.text, style, "").height;
+        let mut height = super::inline::control_text_size(text, style, "").height;
         for label in select_option_labels(doc, id, !is_listbox) {
-            let size = super::inline::control_text_size(ctx.text, style, &label);
+            let size = super::inline::control_text_size(text, style, &label);
             width = width.max(size.width);
             height = height.max(size.height);
         }
@@ -216,7 +230,7 @@ pub(crate) fn control_metadata(
             width += 16.0;
             // The native look leaves one pixel over and under the font's box and ignores the
             // line height.
-            let (ascent, descent) = super::inline::style_font_box(&ctx.text.fonts, style);
+            let (ascent, descent) = super::inline::style_font_box(&text.fonts, style);
             height = ascent + descent + 2.0;
         }
         meta.natural_width = Some(width.ceil());
@@ -254,12 +268,11 @@ pub(crate) fn control_metadata(
         doc.attr(id, &markup5ever::local_name!("value"))
             .unwrap_or(default)
     };
-    let style = ctx.boxes.style_by_id(node.style_id);
-    let size = super::inline::control_text_size(ctx.text, style, label);
+    let size = super::inline::control_text_size(text, style, label);
     meta.natural_width = Some(size.width);
     meta.natural_height = Some(if super::inline::has_native_look(doc, id) {
         // The native look ignores the line height.
-        super::inline::text_field_metrics(Some(&ctx.text.fonts), style).2
+        super::inline::text_field_metrics(Some(&text.fonts), style).2
     } else {
         size.height
     });
@@ -311,6 +324,15 @@ pub fn measure_replaced(
     };
     let style = ctx.boxes.style_by_id(node.style_id);
     let meta = control_metadata(ctx, node);
+    measure_replaced_of(style, &meta, space)
+}
+
+/// The intrinsic inline size of a replaced box from its style and metadata.
+pub(crate) fn measure_replaced_of(
+    style: &BoxStyle,
+    meta: &BoxMetadata,
+    space: &ConstraintSpace,
+) -> IntrinsicSizes {
     let local_space;
     // A percentage of the size that is being measured counts as `auto`.
     let min_inline = if space.writing_mode.is_vertical() {
@@ -328,7 +350,7 @@ pub fn measure_replaced(
     } else {
         space
     };
-    let size = resolve_replaced_size_inner(style, &meta, space, false);
+    let size = resolve_replaced_size_inner(style, meta, space, false);
     let (ew, eh) = padding_border_extents(style, space.pct_inline);
     let (w, h) = ((size.width - ew).max(0.0), (size.height - eh).max(0.0));
     let inline = if space.writing_mode.is_vertical() {
@@ -345,6 +367,50 @@ pub fn measure_replaced(
         min_content: if cyclic_percent { 0.0 } else { inline },
         max_content: inline,
     }
+}
+
+/// First baseline of a control from its border box top. `inline::control_baseline` reads only the
+/// document, the node id and the fonts from its context, so one box stands in for it.
+pub(crate) fn control_baseline_of(
+    doc: Option<&Document>,
+    node_id: Option<NodeId>,
+    text: &mut wave_text::TextContext,
+    content_top: f32,
+    content_height: f32,
+    style: &BoxStyle,
+) -> Option<f32> {
+    let node_id = node_id?;
+    let mut boxes = crate::box_tree::BoxTree::new();
+    let style_id = boxes.push_style(style.clone());
+    let id = boxes.alloc_box(crate::box_tree::BoxNode::new(
+        BoxKind::Replaced,
+        Some(node_id),
+        style_id,
+    ));
+    let mut fragments = crate::fragment::FragmentTree::new();
+    let mut cache = crate::fragment::LayoutCache::new();
+    let ctx = LayoutCtx::new(doc, &boxes, text, &mut fragments, &mut cache);
+    super::inline::control_baseline(&ctx, id, content_top, content_height, style)
+}
+
+/// First and last baseline of a replaced box from its border box top, as `layout_replaced` writes
+/// them. Only controls have a baseline of their own; another replaced box sits on its end.
+pub(crate) fn replaced_baselines(
+    doc: Option<&Document>,
+    node_id: Option<NodeId>,
+    style: &BoxStyle,
+    meta: &BoxMetadata,
+    space: &ConstraintSpace,
+    text: &mut wave_text::TextContext,
+) -> (Option<f32>, Option<f32>) {
+    let size = resolve_replaced_size(style, meta, space);
+    let (_, extra_h) = padding_border_extents(style, space.pct_inline);
+    let height = (size.height - extra_h).max(0.0);
+    let edge = resolved_border(style);
+    let pad = resolved_padding(style, space.pct_inline);
+    let baseline = control_baseline_of(doc, node_id, text, edge.top + pad.top, height, style)
+        .map_or(size.height, |baseline| baseline.min(size.height));
+    (Some(baseline), Some(size.height))
 }
 
 pub(crate) fn has_percent_inline_size(style: &BoxStyle, mode: WritingMode) -> bool {
