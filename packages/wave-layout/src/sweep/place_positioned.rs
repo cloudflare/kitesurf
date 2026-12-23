@@ -142,16 +142,15 @@ impl Sizes for Answers<'_, '_, '_> {
         let out_of_flow = self.sweep.records.positioned.len();
         let paragraphs = self.sweep.records.paragraphs.len();
         let space = positioned_space(self.cb, self.style, inline, block);
-        let (trial, incomplete) = (self.sweep.work.trial, self.sweep.work.incomplete);
-        self.sweep.work.trial = true;
-        self.sweep.work.incomplete = false;
+        // Asked once per box, and the answer is nearly always its layout on the page. A trial would
+        // leave items without records, and the box would be laid out again.
+        let incomplete = std::mem::take(&mut self.sweep.work.incomplete);
         let result = if self.sweep.depth >= 63 {
             Err("depth".to_string())
         } else {
             self.sweep
                 .nested_space(self.node, self.style_id, self.parent, used, &space)
         };
-        self.sweep.work.trial = trial;
         let complete = !std::mem::replace(&mut self.sweep.work.incomplete, incomplete);
         if let Ok(record) = result {
             let size = self
