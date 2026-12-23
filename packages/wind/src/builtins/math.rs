@@ -6,7 +6,8 @@
 
 use core::f64::consts::{E, FRAC_1_SQRT_2, LN_10, LN_2, LOG10_E, LOG2_E, PI, SQRT_2};
 
-use super::object::{define_data, is_callable};
+use super::number::{BuiltinHost, to_number_arg};
+use super::object::{add_method, define_data, is_callable};
 use super::{arg, err, math_ops, number_ops, sval, to_bool, to_i32, with_roots, R};
 use crate::atom::Atom;
 use crate::error::ErrorKind;
@@ -28,21 +29,6 @@ const CONSTANTS: [(&str, f64); 8] = [
     ("SQRT2", SQRT_2),
 ];
 
-struct BuiltinHost;
-impl HostHooks<Vm> for BuiltinHost {}
-
-#[inline(always)]
-fn fast_number(value: Value) -> Option<f64> {
-    if !value.is_number() {
-        return None;
-    }
-    Some(if value.is_i32() {
-        f64::from(value.as_i32_unchecked())
-    } else {
-        value.as_f64_unchecked()
-    })
-}
-
 #[inline(always)]
 fn number_result(value: f64) -> Value {
     if value == 0.0 {
@@ -52,57 +38,12 @@ fn number_result(value: f64) -> Value {
     }
 }
 
-#[inline(always)]
-fn to_number_arg(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
-    if let Some(number) = fast_number(value) {
-        return Ok(number);
-    }
-    to_number_arg_slow(vm, host, value)
-}
-
-#[cold]
-#[inline(never)]
-fn to_number_arg_slow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
-    if let Some(id) = value.as_string() {
-        let text = vm.heap.strings.to_rust_string_lossy(id);
-        return Ok(number_ops::string_to_number(&text));
-    }
-    super::to_num(vm, host, value)
-}
-
 fn collect_numbers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> R<Vec<f64>> {
     let mut values = Vec::with_capacity(args.len());
     for &value in args {
         values.push(to_number_arg(vm, host, value)?);
     }
     Ok(values)
-}
-
-fn set_function_metadata(
-    vm: &mut Vm,
-    host: &mut BuiltinHost,
-    func: Value,
-    name: &str,
-    length: u32,
-) {
-    super::set_prop(vm, host, func, "length", Value::from_i32(length as i32));
-    let name_value = sval(vm, name);
-    vm.root_temp(name_value);
-    super::set_prop(vm, host, func, "name", name_value);
-}
-
-fn add_method(
-    vm: &mut Vm,
-    host: &mut BuiltinHost,
-    target: Value,
-    name: &str,
-    func: NativeFnPtr,
-    length: u32,
-) {
-    let atom = vm.atoms.intern(name);
-    let native = vm.register_native(atom, func);
-    super::set_prop(vm, host, target, name, native);
-    set_function_metadata(vm, host, native, name, length);
 }
 
 macro_rules! unary_math {
@@ -262,20 +203,11 @@ fn fold_numbers<const MIN: bool>(args: &[Value]) -> Value {
         } else {
             f64::NEG_INFINITY
         }),
-        [value] => {
-            let number = fast_number(*value).unwrap_or(f64::NAN);
-            Value::from_number(number)
-        }
+        [value] => Value::from_number(value.as_f64().unwrap_or(f64::NAN)),
         [first, second] => {
-            let pair = [
-                fast_number(*first).unwrap_or(f64::NAN),
-                fast_number(*second).unwrap_or(f64::NAN),
-            ];
-            Value::from_number(if MIN {
-                math_ops::min(&pair)
-            } else {
-                math_ops::max(&pair)
-            })
+            let a = first.as_f64().unwrap_or(f64::NAN);
+            let b = second.as_f64().unwrap_or(f64::NAN);
+            Value::from_number(math_ops::extreme::<MIN>(a, b))
         }
         _ => {
             let mut accumulator = if MIN {
@@ -284,12 +216,8 @@ fn fold_numbers<const MIN: bool>(args: &[Value]) -> Value {
                 f64::NEG_INFINITY
             };
             for &value in args {
-                let number = fast_number(value).unwrap_or(f64::NAN);
-                accumulator = if MIN {
-                    math_ops::min(&[accumulator, number])
-                } else {
-                    math_ops::max(&[accumulator, number])
-                };
+                let number = value.as_f64().unwrap_or(f64::NAN);
+                accumulator = math_ops::extreme::<MIN>(accumulator, number);
             }
             Value::from_number(accumulator)
         }
@@ -330,7 +258,7 @@ fn min_max<const MIN: bool>(
 fn math_pow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     let base_value = arg(args, 0);
     let exponent_value = arg(args, 1);
-    if let (Some(base), Some(exponent)) = (fast_number(base_value), fast_number(exponent_value)) {
+    if let (Some(base), Some(exponent)) = (base_value.as_f64(), exponent_value.as_f64()) {
         return Ok(Value::from_number(math_ops::pow(base, exponent)));
     }
     let base = to_number_arg(vm, host, base_value)?;
@@ -371,21 +299,16 @@ fn close_sum_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value
 }
 
 fn sum_precise_items(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<Vec<f64>> {
+    const NOT_ITERABLE: &str = "Math.sumPrecise argument must be iterable";
     if source.is_nullish() {
-        return Err(err(
-            ErrorKind::TypeError,
-            "Math.sumPrecise argument must be iterable",
-        ));
+        return Err(err(ErrorKind::TypeError, NOT_ITERABLE));
     }
     with_roots(vm, |vm| {
         vm.root_temp(source);
         let iterator_atom = Atom::from_symbol(super::symbol::SYMBOL_ITERATOR);
         let method = get_property(vm, host, source, iterator_atom)?;
         if !is_callable(vm, method) {
-            return Err(err(
-                ErrorKind::TypeError,
-                "Math.sumPrecise argument must be iterable",
-            ));
+            return Err(err(ErrorKind::TypeError, NOT_ITERABLE));
         }
         let iterator = vm.call_value(method, source, &[], host)?;
         if !iterator.is_object() {
@@ -451,44 +374,50 @@ fn install_constants(vm: &mut Vm, host: &mut BuiltinHost, math: Value) {
     }
 }
 
-fn install_methods(vm: &mut Vm, host: &mut BuiltinHost, math: Value) {
-    add_method(vm, host, math, "abs", math_abs, 1);
-    add_method(vm, host, math, "acos", math_acos, 1);
-    add_method(vm, host, math, "acosh", math_acosh, 1);
-    add_method(vm, host, math, "asin", math_asin, 1);
-    add_method(vm, host, math, "asinh", math_asinh, 1);
-    add_method(vm, host, math, "atan", math_atan, 1);
-    add_method(vm, host, math, "atanh", math_atanh, 1);
-    add_method(vm, host, math, "atan2", math_atan2, 2);
-    add_method(vm, host, math, "cbrt", math_cbrt, 1);
-    add_method(vm, host, math, "ceil", math_ceil, 1);
-    add_method(vm, host, math, "clz32", math_clz32, 1);
-    add_method(vm, host, math, "cos", math_cos, 1);
-    add_method(vm, host, math, "cosh", math_cosh, 1);
-    add_method(vm, host, math, "exp", math_exp, 1);
-    add_method(vm, host, math, "expm1", math_expm1, 1);
-    add_method(vm, host, math, "floor", math_floor, 1);
-    add_method(vm, host, math, "fround", math_fround, 1);
-    add_method(vm, host, math, "f16round", math_f16round, 1);
-    add_method(vm, host, math, "hypot", math_hypot, 2);
-    add_method(vm, host, math, "imul", math_imul, 2);
-    add_method(vm, host, math, "log", math_log, 1);
-    add_method(vm, host, math, "log1p", math_log1p, 1);
-    add_method(vm, host, math, "log10", math_log10, 1);
-    add_method(vm, host, math, "log2", math_log2, 1);
-    add_method(vm, host, math, "max", min_max::<false>, 2);
-    add_method(vm, host, math, "min", min_max::<true>, 2);
-    add_method(vm, host, math, "pow", math_pow, 2);
-    add_method(vm, host, math, "random", math_random, 0);
-    add_method(vm, host, math, "round", math_round, 1);
-    add_method(vm, host, math, "sign", math_sign, 1);
-    add_method(vm, host, math, "sin", math_sin, 1);
-    add_method(vm, host, math, "sinh", math_sinh, 1);
-    add_method(vm, host, math, "sqrt", math_sqrt, 1);
-    add_method(vm, host, math, "sumPrecise", math_sum_precise, 1);
-    add_method(vm, host, math, "tan", math_tan, 1);
-    add_method(vm, host, math, "tanh", math_tanh, 1);
-    add_method(vm, host, math, "trunc", math_trunc, 1);
+const METHODS: [(&str, NativeFnPtr, u32); 37] = [
+    ("abs", math_abs, 1),
+    ("acos", math_acos, 1),
+    ("acosh", math_acosh, 1),
+    ("asin", math_asin, 1),
+    ("asinh", math_asinh, 1),
+    ("atan", math_atan, 1),
+    ("atanh", math_atanh, 1),
+    ("atan2", math_atan2, 2),
+    ("cbrt", math_cbrt, 1),
+    ("ceil", math_ceil, 1),
+    ("clz32", math_clz32, 1),
+    ("cos", math_cos, 1),
+    ("cosh", math_cosh, 1),
+    ("exp", math_exp, 1),
+    ("expm1", math_expm1, 1),
+    ("floor", math_floor, 1),
+    ("fround", math_fround, 1),
+    ("f16round", math_f16round, 1),
+    ("hypot", math_hypot, 2),
+    ("imul", math_imul, 2),
+    ("log", math_log, 1),
+    ("log1p", math_log1p, 1),
+    ("log10", math_log10, 1),
+    ("log2", math_log2, 1),
+    ("max", min_max::<false>, 2),
+    ("min", min_max::<true>, 2),
+    ("pow", math_pow, 2),
+    ("random", math_random, 0),
+    ("round", math_round, 1),
+    ("sign", math_sign, 1),
+    ("sin", math_sin, 1),
+    ("sinh", math_sinh, 1),
+    ("sqrt", math_sqrt, 1),
+    ("sumPrecise", math_sum_precise, 1),
+    ("tan", math_tan, 1),
+    ("tanh", math_tanh, 1),
+    ("trunc", math_trunc, 1),
+];
+
+fn install_methods(vm: &mut Vm, math: Value) {
+    for (name, func, length) in METHODS {
+        add_method(vm, math, name, func, length);
+    }
 }
 
 /// Installs the `Math` object constants and functions.
@@ -511,7 +440,7 @@ pub fn install_math_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         vm.root_temp(math_value);
         vm.declare_global(math_atom, math_value, true);
         install_constants(vm, &mut host, math_value);
-        install_methods(vm, &mut host, math_value);
+        install_methods(vm, math_value);
         let tag_atom = Atom::from_symbol(super::symbol::SYMBOL_TO_STRING_TAG);
         let tag = sval(vm, "Math");
         let _ = define_data(vm, math, tag_atom, tag, PropertyFlags::CONFIGURABLE);

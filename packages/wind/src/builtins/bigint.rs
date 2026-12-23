@@ -7,33 +7,20 @@
 use num_bigint::BigInt;
 
 use super::convert::to_primitive;
+use super::number::{
+    BOX_TAG_BIGINT, BuiltinHost, boxed_payload, is_construct_call, set_prototype_none,
+    to_integer_arg, to_radix_arg,
+};
 use super::{arg, bigint_ops, err, number_ops, sval, with_roots, Host, R};
 use crate::error::ErrorKind;
-use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
-use crate::value::{ShapeId, Value};
-use crate::vm::{NativeFnPtr, Vm};
+use crate::value::Value;
+use crate::vm::Vm;
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
-const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
 const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
-
-struct BuiltinHost;
-impl HostHooks<Vm> for BuiltinHost {}
-
-fn range_error(message: &str) -> crate::error::JsError {
-    err(ErrorKind::RangeError, message)
-}
-
-fn to_number_arg(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
-    if let Some(id) = value.as_string() {
-        let text = vm.heap.strings.to_rust_string_lossy(id);
-        return Ok(number_ops::string_to_number(&text));
-    }
-    super::to_num(vm, host, value)
-}
 
 fn alloc_bigint(vm: &mut Vm, value: BigInt) -> Value {
     Value::from_bigint(vm.heap.alloc_bigint(value))
@@ -41,13 +28,17 @@ fn alloc_bigint(vm: &mut Vm, value: BigInt) -> Value {
 
 fn bigint_from_f64(number: f64) -> R<BigInt> {
     bigint_ops::from_f64_exact(number).ok_or_else(|| {
-        range_error(&format!(
-            "The number {} cannot be converted to a BigInt because it is not an integer",
-            number_ops::number_to_string(number, 10)
-        ))
+        err(
+            ErrorKind::RangeError,
+            &format!(
+                "The number {} cannot be converted to a BigInt because it is not an integer",
+                number_ops::number_to_string(number, 10)
+            ),
+        )
     })
 }
 
+/// Converts a primitive to a BigInt, accepting BigInts, booleans and strings.
 fn to_bigint_primitive(vm: &Vm, value: Value) -> R<BigInt> {
     if let Some(id) = value.as_bigint() {
         return vm
@@ -77,54 +68,27 @@ fn to_bigint_value(vm: &mut Vm, host: Host<'_>, value: Value) -> R<BigInt> {
     to_bigint_primitive(vm, primitive)
 }
 
-fn to_index_arg(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
-    let number = to_number_arg(vm, host, value)?;
-    Ok(number_ops::to_integer_or_infinity(number))
-}
-
-fn is_bigint_construct(vm: &Vm, this: Value) -> bool {
-    let Some(id) = this.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::NativeFn {
-        return false;
-    }
-    vm.natives
-        .get(header.aux_u32 as usize)
-        .is_some_and(|native| core::ptr::fn_addr_eq(native.func, bigint_ctor as NativeFnPtr))
-}
-
 fn bigint_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    if is_bigint_construct(vm, this) {
+    if is_construct_call(vm, this, bigint_ctor) {
         return Err(err(ErrorKind::TypeError, "BigInt is not a constructor"));
     }
     let source = to_primitive(vm, host, arg(args, 0), false)?;
     if source.is_bigint() {
         return Ok(source);
     }
-    let big = if source.is_bool() {
-        BigInt::from(if super::to_bool(vm, source) { 1 } else { 0 })
-    } else if let Some(id) = source.as_string() {
-        let text = vm.heap.strings.to_rust_string_lossy(id);
-        bigint_ops::from_str_ecma(&text).ok_or_else(|| {
-            err(
-                ErrorKind::SyntaxError,
-                &format!("Cannot convert {text} to a BigInt"),
-            )
-        })?
-    } else if let Some(number) = source.as_f64() {
+    let big = if let Some(number) = source.as_f64() {
         bigint_from_f64(number)?
     } else {
-        return Err(err(ErrorKind::TypeError, "cannot convert value to BigInt"));
+        to_bigint_primitive(vm, source)?
     };
     Ok(alloc_bigint(vm, big))
 }
 
 fn parse_as_n_args(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<(u32, BigInt)> {
-    let bits = to_index_arg(vm, host, arg(args, 0))?;
+    let bits = to_integer_arg(vm, host, arg(args, 0))?;
     if !(0.0..=MAX_SAFE_INTEGER).contains(&bits) {
-        return Err(range_error(
+        return Err(err(
+            ErrorKind::RangeError,
             "BigInt.asIntN bits must be between 0 and 2^53-1",
         ));
     }
@@ -139,9 +103,7 @@ fn bigint_as_int_n(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let (width, value) = parse_as_n_args(vm, host, args)?;
-    let result = bigint_ops::as_int_n(width, &value)?;
-    Ok(alloc_bigint(vm, result))
+    wrap_as_n(vm, host, args, true)
 }
 
 fn bigint_as_uint_n(
@@ -150,23 +112,22 @@ fn bigint_as_uint_n(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
+    wrap_as_n(vm, host, args, false)
+}
+
+fn wrap_as_n(vm: &mut Vm, host: Host<'_>, args: &[Value], signed: bool) -> R<Value> {
     let (width, value) = parse_as_n_args(vm, host, args)?;
-    let result = bigint_ops::as_uint_n(width, &value)?;
+    let result = if signed {
+        bigint_ops::as_int_n(width, &value)?
+    } else {
+        bigint_ops::as_uint_n(width, &value)?
+    };
     Ok(alloc_bigint(vm, result))
 }
 
 fn boxed_bigint(vm: &Vm, value: Value) -> Option<BigInt> {
-    let id = value.as_object()?;
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary
-        || header.shape != ShapeId::DICT
-        || header.aux_u32 != BOX_TAG_BIGINT
-    {
-        return None;
-    }
-    let payload = vm.heap.get_inline(id, 0)?;
-    let bigint_id = payload.as_bigint()?;
-    vm.heap.bigint(bigint_id).cloned()
+    let payload = boxed_payload(vm, value, BOX_TAG_BIGINT)?;
+    vm.heap.bigint(payload.as_bigint()?).cloned()
 }
 
 fn this_bigint(vm: &Vm, this: Value) -> R<BigInt> {
@@ -177,13 +138,12 @@ fn this_bigint(vm: &Vm, this: Value) -> R<BigInt> {
             .cloned()
             .ok_or_else(|| err(ErrorKind::TypeError, "invalid BigInt value"));
     }
-    if let Some(big) = boxed_bigint(vm, this) {
-        return Ok(big);
-    }
-    Err(err(
-        ErrorKind::TypeError,
-        "BigInt.prototype method called on non-BigInt",
-    ))
+    boxed_bigint(vm, this).ok_or_else(|| {
+        err(
+            ErrorKind::TypeError,
+            "BigInt.prototype method called on non-BigInt",
+        )
+    })
 }
 
 fn bigint_to_string_method(
@@ -193,19 +153,7 @@ fn bigint_to_string_method(
     args: &[Value],
 ) -> R<Value> {
     let value = this_bigint(vm, this)?;
-    let radix_arg = arg(args, 0);
-    let radix = if radix_arg.is_undefined() {
-        10u8
-    } else {
-        let number = to_number_arg(vm, host, radix_arg)?;
-        let radix = number_ops::to_integer_or_infinity(number);
-        if !(2.0..=36.0).contains(&radix) {
-            return Err(range_error(
-                "toString() radix argument must be between 2 and 36",
-            ));
-        }
-        radix as u8
-    };
+    let radix = to_radix_arg(vm, host, arg(args, 0))?;
     let text = bigint_ops::to_string_radix(&value, radix)?;
     Ok(sval(vm, &text))
 }
@@ -246,25 +194,17 @@ pub fn install_bigint_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         vm.intrinsics.bigint_proto = Some(proto);
         let constructor = super::ctor(vm, &mut host, "BigInt", bigint_ctor, Some(proto));
         let proto_value = Value::from_object(proto);
-        if let Some(id) = constructor.as_object() {
-            let prototype_atom = crate::atom::Atom::PROTOTYPE;
-            let _ = super::object::define_data(
-                vm,
-                id,
-                prototype_atom,
-                proto_value,
-                PropertyFlags::NONE,
-            );
-            // `normalize_native_metadata` treats every native named BigInt as
-            // non-constructible, but the spec makes `new BigInt()` a
-            // constructible call that throws inside the constructor.
-            if let Some(pos) = vm
+        set_prototype_none(vm, constructor, proto_value);
+        // `normalize_native_metadata` treats every native named BigInt as
+        // non-constructible, but the spec makes `new BigInt()` a constructible
+        // call that throws inside the constructor.
+        if let Some(id) = constructor.as_object()
+            && let Some(pos) = vm
                 .native_objects
                 .iter()
                 .position(|value| value.as_object() == Some(id))
-            {
-                vm.native_objects.swap_remove(pos);
-            }
+        {
+            vm.native_objects.swap_remove(pos);
         }
         let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
         let _ = super::object::define_data(vm, proto, ctor_atom, constructor, METHOD_FLAGS);

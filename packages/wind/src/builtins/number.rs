@@ -6,15 +6,15 @@
 
 use super::bigint_ops;
 use super::boxed_string::make_string_wrapper;
-use super::object::{define_data, get_global};
-use super::{arg, err, number_ops, sval, with_roots, FALSE, R, TRUE};
+use super::object::{b, define_data, get_global};
+use super::{Host, arg, err, number_ops, sval, with_roots, R};
 use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{ObjHeader, ObjectKind};
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::{DictObject, PropertyFlags};
-use crate::value::{BigIntId, ObjectId, ShapeId, StringId, SymbolId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property};
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
@@ -23,7 +23,7 @@ pub(crate) const BOX_TAG_STRING: u32 = 0x4b53_6201;
 const BOX_TAG_NUMBER: u32 = 0x4b53_6202;
 const BOX_TAG_BOOLEAN: u32 = 0x4b53_6203;
 const BOX_TAG_SYMBOL: u32 = 0x4b53_6204;
-const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
+pub(super) const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
 /// Whether the tag of an object can mark it as a boxed value. Other kinds of objects use the
 /// same field for something else.
 pub(super) fn may_be_boxed(header: ObjHeader) -> bool {
@@ -70,7 +70,7 @@ pub(super) fn boxed_wrapper(
         Ok(value)
     })
 }
-fn boxed_payload(vm: &Vm, value: Value, tag: u32) -> Option<Value> {
+pub(super) fn boxed_payload(vm: &Vm, value: Value, tag: u32) -> Option<Value> {
     let id = value.as_object()?;
     let header = vm.heap.header(id);
     if !may_be_boxed(header) || header.aux_u32 != tag {
@@ -78,13 +78,11 @@ fn boxed_payload(vm: &Vm, value: Value, tag: u32) -> Option<Value> {
     }
     vm.heap.get_inline(id, 0)
 }
-/// Allocates a `Number` wrapper with the given numeric value.
-pub(crate) fn make_number_wrapper(vm: &mut Vm, proto: Option<ObjectId>, number: f64) -> R<Value> {
-    boxed_wrapper(vm, proto, BOX_TAG_NUMBER, Value::from_number(number))
-}
-/// Allocates a `Boolean` wrapper with the given boolean value.
-fn make_boolean_wrapper(vm: &mut Vm, proto: Option<ObjectId>, flag: bool) -> R<Value> {
-    boxed_wrapper(vm, proto, BOX_TAG_BOOLEAN, if flag { TRUE } else { FALSE })
+/// Defines `constructor.prototype` with the spec's read-only attributes.
+pub(super) fn set_prototype_none(vm: &mut Vm, constructor: Value, proto: Value) {
+    if let Some(id) = constructor.as_object() {
+        let _ = define_data(vm, id, Atom::PROTOTYPE, proto, PropertyFlags::NONE);
+    }
 }
 /// Tags a prototype as a boxed value. The payload takes a slot of the object itself, so none
 /// of its properties may live there.
@@ -94,14 +92,6 @@ pub(crate) fn mark_boxed_prototype(vm: &mut Vm, proto: ObjectId, tag: u32, paylo
     header.aux_u32 = tag;
     vm.heap.set_header(proto, &header);
     let _ = vm.heap.set_inline(proto, 0, payload);
-}
-/// Allocates a `Symbol` wrapper with the given symbol value.
-fn make_symbol_wrapper(vm: &mut Vm, proto: Option<ObjectId>, symbol: SymbolId) -> R<Value> {
-    boxed_wrapper(vm, proto, BOX_TAG_SYMBOL, Value::from_symbol(symbol))
-}
-/// Allocates a `BigInt` wrapper with the given bigint value.
-fn make_bigint_wrapper(vm: &mut Vm, proto: Option<ObjectId>, id: BigIntId) -> R<Value> {
-    boxed_wrapper(vm, proto, BOX_TAG_BIGINT, Value::from_bigint(id))
 }
 /// Returns the boxed string when `value` is a `String` wrapper object.
 pub(crate) fn boxed_string_id(vm: &Vm, value: Value) -> Option<StringId> {
@@ -148,20 +138,19 @@ fn boolean_ctor(
     let flag = super::to_bool(vm, arg(args, 0));
     if is_construct_call(vm, this, boolean_ctor) {
         let proto = new_target_prototype(vm, host, this, vm.intrinsics.boolean_proto)?;
-        return make_boolean_wrapper(vm, proto, flag);
+        return boxed_wrapper(vm, proto, BOX_TAG_BOOLEAN, b(flag));
     }
-    Ok(if flag { TRUE } else { FALSE })
+    Ok(b(flag))
 }
 fn this_boolean(vm: &Vm, this: Value) -> R<bool> {
-    if let Some(flag) = this.as_bool() {
-        return Ok(flag);
-    }
-    boxed_boolean_value(vm, this).ok_or_else(|| {
-        err(
-            ErrorKind::TypeError,
-            "Boolean.prototype method called on non-Boolean",
-        )
-    })
+    this.as_bool()
+        .or_else(|| boxed_boolean_value(vm, this))
+        .ok_or_else(|| {
+            err(
+                ErrorKind::TypeError,
+                "Boolean.prototype method called on non-Boolean",
+            )
+        })
 }
 fn boolean_value_of(
     vm: &mut Vm,
@@ -169,8 +158,7 @@ fn boolean_value_of(
     this: Value,
     _args: &[Value],
 ) -> R<Value> {
-    let flag = this_boolean(vm, this)?;
-    Ok(if flag { TRUE } else { FALSE })
+    Ok(b(this_boolean(vm, this)?))
 }
 fn boolean_to_string(
     vm: &mut Vm,
@@ -178,12 +166,14 @@ fn boolean_to_string(
     this: Value,
     _args: &[Value],
 ) -> R<Value> {
-    let text = if this_boolean(vm, this)? {
-        "true"
-    } else {
-        "false"
-    };
-    Ok(sval(vm, text))
+    Ok(sval(
+        vm,
+        if this_boolean(vm, this)? {
+            "true"
+        } else {
+            "false"
+        },
+    ))
 }
 /// Installs the `Boolean` constructor, prototype methods, and boxed prototype.
 pub(crate) fn install_boolean_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<()> {
@@ -192,23 +182,13 @@ pub(crate) fn install_boolean_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
     };
     let ctor_atom = Atom::CONSTRUCTOR;
     let value = super::ctor(vm, host, "Boolean", boolean_ctor, Some(proto));
-    crate::builtins::object::set_function_meta(vm, value, "Boolean", 1);
     let proto_value = Value::from_object(proto);
-    if let Some(id) = value.as_object() {
-        let prototype_atom = Atom::PROTOTYPE;
-        let _ = crate::builtins::object::define_data(
-            vm,
-            id,
-            prototype_atom,
-            proto_value,
-            PropertyFlags::NONE,
-        );
-    }
+    set_prototype_none(vm, value, proto_value);
     let method_flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
     let _ = crate::builtins::object::define_data(vm, proto, ctor_atom, value, method_flags);
     crate::builtins::object::add_method(vm, proto_value, "toString", boolean_to_string, 0);
     crate::builtins::object::add_method(vm, proto_value, "valueOf", boolean_value_of, 0);
-    mark_boxed_prototype(vm, proto, BOX_TAG_BOOLEAN, FALSE);
+    mark_boxed_prototype(vm, proto, BOX_TAG_BOOLEAN, b(false));
     Ok(())
 }
 /// Converts one primitive value into its boxed wrapper object.
@@ -217,51 +197,87 @@ pub(crate) fn box_primitive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: V
         return make_string_wrapper(vm, vm.intrinsics.string_proto, id);
     }
     if let Some(number) = source.as_f64() {
-        return make_number_wrapper(vm, vm.intrinsics.number_proto, number);
+        let payload = Value::from_number(number);
+        return boxed_wrapper(vm, vm.intrinsics.number_proto, BOX_TAG_NUMBER, payload);
     }
     if let Some(flag) = source.as_bool() {
-        return make_boolean_wrapper(vm, vm.intrinsics.boolean_proto, flag);
+        return boxed_wrapper(vm, vm.intrinsics.boolean_proto, BOX_TAG_BOOLEAN, b(flag));
     }
     if let Some(symbol) = source.as_symbol() {
-        let proto = if let Some(ctor) = get_global(vm, "Symbol") {
-            let atom = Atom::PROTOTYPE;
-            get_property(vm, host, ctor, atom)
+        let proto = get_global(vm, "Symbol").and_then(|ctor| {
+            get_property(vm, host, ctor, Atom::PROTOTYPE)
                 .ok()
                 .and_then(|proto| proto.as_object())
-        } else {
-            None
-        };
-        return make_symbol_wrapper(vm, proto, symbol);
+        });
+        return boxed_wrapper(vm, proto, BOX_TAG_SYMBOL, Value::from_symbol(symbol));
     }
     if let Some(id) = source.as_bigint() {
-        return make_bigint_wrapper(vm, vm.intrinsics.bigint_proto, id);
+        let payload = Value::from_bigint(id);
+        return boxed_wrapper(vm, vm.intrinsics.bigint_proto, BOX_TAG_BIGINT, payload);
     }
     Ok(Value::UNDEFINED)
 }
 
-struct BuiltinHost;
+pub(super) struct BuiltinHost;
 impl HostHooks<Vm> for BuiltinHost {}
 
-fn bigint_f64(vm: &Vm, value: Value) -> f64 {
-    value
-        .as_bigint()
-        .and_then(|id| vm.heap.bigint(id))
-        .map_or(f64::NAN, bigint_ops::to_f64)
+/// Converts an argument to a number, with the common number case inlined.
+#[inline(always)]
+pub(crate) fn to_number_arg(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
+    match value.as_f64() {
+        Some(number) => Ok(number),
+        None => to_number_arg_slow(vm, host, value),
+    }
 }
 
-fn to_number_arg(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
-    if let Some(int) = value.as_i32() {
-        return Ok(f64::from(int));
-    }
+#[cold]
+#[inline(never)]
+fn to_number_arg_slow(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
     super::to_num(vm, host, value)
 }
 
-fn to_integer_arg(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
+pub(crate) fn to_integer_arg(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
     let number = to_number_arg(vm, host, value)?;
     Ok(number_ops::to_integer_or_infinity(number))
 }
 
-fn js_to_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<String> {
+/// Reads the `toString` radix argument, defaulting to ten and rejecting out-of-range values.
+pub(crate) fn to_radix_arg(vm: &mut Vm, host: Host<'_>, value: Value) -> R<u8> {
+    if value.is_undefined() {
+        return Ok(10);
+    }
+    let radix = to_integer_arg(vm, host, value)?;
+    if !(2.0..=36.0).contains(&radix) {
+        return Err(err(
+            ErrorKind::RangeError,
+            "toString() radix argument must be between 2 and 36",
+        ));
+    }
+    Ok(radix as u8)
+}
+
+/// Which formatting method a digit count belongs to, with its lowest allowed value.
+enum DigitRange {
+    Fixed,
+    Exponential,
+    Precision,
+}
+
+/// Fails with the method's RangeError when a digit count is outside its inclusive range.
+fn check_digits(digits: f64, kind: DigitRange) -> R<()> {
+    let (min, message) = match kind {
+        DigitRange::Fixed => (0.0, "toFixed() digits argument must be between 0 and 100"),
+        DigitRange::Exponential => (0.0, "toExponential() argument must be between 0 and 100"),
+        DigitRange::Precision => (1.0, "toPrecision() argument must be between 1 and 100"),
+    };
+    if (min..=100.0).contains(&digits) {
+        Ok(())
+    } else {
+        Err(err(ErrorKind::RangeError, message))
+    }
+}
+
+fn js_to_string(vm: &mut Vm, host: Host<'_>, value: Value) -> R<String> {
     if let Some(number) = value.as_f64() {
         return Ok(number_ops::number_to_string(number, 10));
     }
@@ -269,65 +285,40 @@ fn js_to_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<St
 }
 
 fn this_number(vm: &Vm, this: Value) -> R<f64> {
-    if let Some(number) = this.as_f64() {
-        return Ok(number);
-    }
-    boxed_number_value(vm, this).ok_or_else(|| {
-        err(
-            ErrorKind::TypeError,
-            "Number.prototype method called on non-Number",
-        )
-    })
+    this.as_f64()
+        .or_else(|| boxed_number_value(vm, this))
+        .ok_or_else(|| {
+            err(
+                ErrorKind::TypeError,
+                "Number.prototype method called on non-Number",
+            )
+        })
 }
 
-fn range_error(message: &'static str) -> crate::error::JsError {
-    err(ErrorKind::RangeError, message)
-}
-
-fn set_function_metadata(
-    vm: &mut Vm,
-    host: &mut BuiltinHost,
-    func: Value,
-    name: &str,
-    length: u32,
-) {
-    super::set_prop(vm, host, func, "length", Value::from_i32(length as i32));
-    let name_value = sval(vm, name);
-    vm.root_temp(name_value);
-    super::set_prop(vm, host, func, "name", name_value);
-}
-
-fn add_method(
-    vm: &mut Vm,
-    host: &mut BuiltinHost,
-    target: Value,
-    name: &str,
-    func: NativeFnPtr,
-    length: u32,
-) -> Value {
+fn add_method(vm: &mut Vm, target: Value, name: &str, func: NativeFnPtr, length: u32) -> Value {
     let atom = vm.atoms.intern(name);
     let native = vm.register_native(atom, func);
-    super::set_prop(vm, host, target, name, native);
-    set_function_metadata(vm, host, native, name, length);
+    crate::builtins::object::set_function_meta(vm, native, name, length);
+    super::set_prop(vm, &mut BuiltinHost, target, name, native);
     native
 }
 
 fn number_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let number = if args.is_empty() {
-        0.0
-    } else {
-        let source = args[0];
-        if let Some(number) = source.as_f64() {
-            number
-        } else if source.is_bigint() {
-            bigint_f64(vm, source)
-        } else {
-            super::to_num(vm, host, source)?
-        }
+    let number = match args.first() {
+        None => 0.0,
+        Some(&source) => match source.as_f64() {
+            Some(number) => number,
+            None if source.is_bigint() => source
+                .as_bigint()
+                .and_then(|id| vm.heap.bigint(id))
+                .map_or(f64::NAN, bigint_ops::to_f64),
+            None => super::to_num(vm, host, source)?,
+        },
     };
     if is_construct_call(vm, this, number_ctor) {
         let proto = new_target_prototype(vm, host, this, vm.intrinsics.number_proto)?;
-        return make_number_wrapper(vm, proto, number);
+        let payload = Value::from_number(number);
+        return boxed_wrapper(vm, proto, BOX_TAG_NUMBER, payload);
     }
     Ok(Value::from_number(number))
 }
@@ -338,8 +329,7 @@ fn number_is_finite(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let finite = arg(args, 0).as_f64().is_some_and(f64::is_finite);
-    Ok(if finite { TRUE } else { FALSE })
+    Ok(b(arg(args, 0).as_f64().is_some_and(f64::is_finite)))
 }
 
 fn number_is_integer(
@@ -348,10 +338,9 @@ fn number_is_integer(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let integer = arg(args, 0)
-        .as_f64()
-        .is_some_and(|value| value.is_finite() && value.fract() == 0.0);
-    Ok(if integer { TRUE } else { FALSE })
+    Ok(b(arg(args, 0).as_f64().is_some_and(|value| {
+        value.is_finite() && value.fract() == 0.0
+    })))
 }
 
 fn number_is_nan(
@@ -360,8 +349,7 @@ fn number_is_nan(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let nan = arg(args, 0).as_f64().is_some_and(f64::is_nan);
-    Ok(if nan { TRUE } else { FALSE })
+    Ok(b(arg(args, 0).as_f64().is_some_and(f64::is_nan)))
 }
 
 fn number_is_safe_integer(
@@ -370,10 +358,9 @@ fn number_is_safe_integer(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let safe = arg(args, 0).as_f64().is_some_and(|value| {
+    Ok(b(arg(args, 0).as_f64().is_some_and(|value| {
         value.is_finite() && value.fract() == 0.0 && value.abs() <= MAX_SAFE_INTEGER
-    });
-    Ok(if safe { TRUE } else { FALSE })
+    })))
 }
 
 fn number_parse_float(
@@ -416,8 +403,10 @@ fn number_parse_int(
         radix => radix.as_i32(),
     };
     if let (Some(id), Some(radix)) = (source.as_string(), radix) {
-        let parse = |text: &str| number_ops::parse_int(text, radix);
-        let number = vm.heap.strings.with_text(id, parse);
+        let number = vm
+            .heap
+            .strings
+            .with_text(id, |text| number_ops::parse_int(text, radix));
         return Ok(Value::from_number(number));
     }
     if let (Some(number), Some(0 | 10)) = (whole_part(source), radix) {
@@ -440,18 +429,7 @@ fn number_to_string_method(
     args: &[Value],
 ) -> R<Value> {
     let value = this_number(vm, this)?;
-    let radix_arg = arg(args, 0);
-    let radix = if radix_arg.is_undefined() {
-        10u8
-    } else {
-        let radix = to_integer_arg(vm, host, radix_arg)?;
-        if !(2.0..=36.0).contains(&radix) {
-            return Err(range_error(
-                "toString() radix argument must be between 2 and 36",
-            ));
-        }
-        radix as u8
-    };
+    let radix = to_radix_arg(vm, host, arg(args, 0))?;
     let number = Value::from_number(value);
     if radix == 10
         && let Some(id) = vm.heap.strings.primitive_text(number)
@@ -475,11 +453,7 @@ fn number_to_fixed(
 ) -> R<Value> {
     let value = this_number(vm, this)?;
     let digits = to_integer_arg(vm, host, arg(args, 0))?;
-    if !(0.0..=100.0).contains(&digits) {
-        return Err(range_error(
-            "toFixed() digits argument must be between 0 and 100",
-        ));
-    }
+    check_digits(digits, DigitRange::Fixed)?;
     let mut buffer = [0; number_ops::FIXED_DIGITS];
     if let Some(text) = number_ops::short_fixed(value, digits as u32, &mut buffer) {
         return Ok(Value::from_string(vm.heap.strings.intern_latin1(text)));
@@ -502,16 +476,12 @@ fn number_to_exponential(
         Some(to_integer_arg(vm, host, digits_arg)?)
     };
     let text = match digits {
-        None => number_ops::to_exponential(value, None)?,
-        Some(digits) => {
-            if value.is_finite() && !(0.0..=100.0).contains(&digits) {
-                return Err(range_error(
-                    "toExponential() argument must be between 0 and 100",
-                ));
-            }
-            let digits = if value.is_finite() { digits as u32 } else { 0 };
-            number_ops::to_exponential(value, Some(digits))?
+        Some(digits) if value.is_finite() => {
+            check_digits(digits, DigitRange::Exponential)?;
+            number_ops::to_exponential(value, Some(digits as u32))?
         }
+        None => number_ops::to_exponential(value, None)?,
+        Some(_) => number_ops::number_to_string(value, 10),
     };
     Ok(sval(vm, &text))
 }
@@ -524,21 +494,18 @@ fn number_to_precision(
 ) -> R<Value> {
     let value = this_number(vm, this)?;
     let precision_arg = arg(args, 0);
-    if precision_arg.is_undefined() {
-        let text = number_ops::number_to_string(value, 10);
-        return Ok(sval(vm, &text));
-    }
-    let precision = to_integer_arg(vm, host, precision_arg)?;
-    if !value.is_finite() {
-        let text = number_ops::number_to_string(value, 10);
-        return Ok(sval(vm, &text));
-    }
-    if !(1.0..=100.0).contains(&precision) {
-        return Err(range_error(
-            "toPrecision() argument must be between 1 and 100",
-        ));
-    }
-    let text = number_ops::to_precision(value, precision as u32)?;
+    let precision = if precision_arg.is_undefined() {
+        None
+    } else {
+        Some(to_integer_arg(vm, host, precision_arg)?)
+    };
+    let text = match precision {
+        Some(precision) if value.is_finite() => {
+            check_digits(precision, DigitRange::Precision)?;
+            number_ops::to_precision(value, precision as u32)?
+        }
+        _ => number_ops::number_to_string(value, 10),
+    };
     Ok(sval(vm, &text))
 }
 
@@ -567,97 +534,55 @@ fn number_to_locale_string(
                 "Number.prototype.toLocaleString called on non-Number",
             )
         })?;
-    crate::builtins::locale_number::format_with_intl_number_format(
-        vm,
-        host,
-        Value::from_number(value),
-        args,
-    )
+    let value = Value::from_number(value);
+    crate::builtins::locale_number::format_with_intl_number_format(vm, host, value, args)
 }
 
-fn install_proto_methods(vm: &mut Vm, host: &mut BuiltinHost, proto: Value) {
-    add_method(vm, host, proto, "toString", number_to_string_method, 1);
-    add_method(vm, host, proto, "toFixed", number_to_fixed, 1);
-    add_method(vm, host, proto, "toExponential", number_to_exponential, 1);
-    add_method(vm, host, proto, "toPrecision", number_to_precision, 1);
-    add_method(vm, host, proto, "valueOf", number_value_of, 0);
-    add_method(
-        vm,
-        host,
-        proto,
-        "toLocaleString",
-        number_to_locale_string,
-        0,
-    );
+const PROTO_METHODS: [(&str, NativeFnPtr, u32); 6] = [
+    ("toString", number_to_string_method, 1),
+    ("toFixed", number_to_fixed, 1),
+    ("toExponential", number_to_exponential, 1),
+    ("toPrecision", number_to_precision, 1),
+    ("valueOf", number_value_of, 0),
+    ("toLocaleString", number_to_locale_string, 0),
+];
+
+const STATIC_METHODS: [(&str, NativeFnPtr, u32); 4] = [
+    ("isFinite", number_is_finite, 1),
+    ("isInteger", number_is_integer, 1),
+    ("isNaN", number_is_nan, 1),
+    ("isSafeInteger", number_is_safe_integer, 1),
+];
+
+const CONSTANTS: [(&str, f64); 8] = [
+    ("EPSILON", f64::EPSILON),
+    ("MAX_SAFE_INTEGER", MAX_SAFE_INTEGER),
+    ("MIN_SAFE_INTEGER", -MAX_SAFE_INTEGER),
+    ("MAX_VALUE", f64::MAX),
+    ("MIN_VALUE", f64::from_bits(1)),
+    ("NaN", f64::NAN),
+    ("POSITIVE_INFINITY", f64::INFINITY),
+    ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
+];
+
+fn install_proto_methods(vm: &mut Vm, proto: Value) {
+    for (name, func, length) in PROTO_METHODS {
+        add_method(vm, proto, name, func, length);
+    }
 }
 
 fn install_static_constants(vm: &mut Vm, host: &mut BuiltinHost, constructor: Value) {
-    super::set_prop(
-        vm,
-        host,
-        constructor,
-        "EPSILON",
-        Value::from_f64(f64::EPSILON),
-    );
-    super::set_prop(
-        vm,
-        host,
-        constructor,
-        "MAX_SAFE_INTEGER",
-        Value::from_number(MAX_SAFE_INTEGER),
-    );
-    super::set_prop(
-        vm,
-        host,
-        constructor,
-        "MIN_SAFE_INTEGER",
-        Value::from_number(-MAX_SAFE_INTEGER),
-    );
-    super::set_prop(
-        vm,
-        host,
-        constructor,
-        "MAX_VALUE",
-        Value::from_f64(f64::MAX),
-    );
-    super::set_prop(
-        vm,
-        host,
-        constructor,
-        "MIN_VALUE",
-        Value::from_f64(f64::from_bits(1)),
-    );
-    super::set_prop(vm, host, constructor, "NaN", Value::from_f64(f64::NAN));
-    super::set_prop(
-        vm,
-        host,
-        constructor,
-        "POSITIVE_INFINITY",
-        Value::from_f64(f64::INFINITY),
-    );
-    super::set_prop(
-        vm,
-        host,
-        constructor,
-        "NEGATIVE_INFINITY",
-        Value::from_f64(f64::NEG_INFINITY),
-    );
+    for (name, value) in CONSTANTS {
+        super::set_prop(vm, host, constructor, name, Value::from_f64(value));
+    }
 }
 
-fn install_static_methods(vm: &mut Vm, host: &mut BuiltinHost, constructor: Value) {
-    add_method(vm, host, constructor, "isFinite", number_is_finite, 1);
-    add_method(vm, host, constructor, "isInteger", number_is_integer, 1);
-    add_method(vm, host, constructor, "isNaN", number_is_nan, 1);
-    add_method(
-        vm,
-        host,
-        constructor,
-        "isSafeInteger",
-        number_is_safe_integer,
-        1,
-    );
-    let parse_int = add_method(vm, host, constructor, "parseInt", number_parse_int, 2);
-    let parse_float = add_method(vm, host, constructor, "parseFloat", number_parse_float, 1);
+fn install_static_methods(vm: &mut Vm, constructor: Value) {
+    for (name, func, length) in STATIC_METHODS {
+        add_method(vm, constructor, name, func, length);
+    }
+    let parse_int = add_method(vm, constructor, "parseInt", number_parse_int, 2);
+    let parse_float = add_method(vm, constructor, "parseFloat", number_parse_float, 1);
     let parse_int_atom = vm.atoms.intern("parseInt");
     vm.declare_global(parse_int_atom, parse_int, true);
     let parse_float_atom = vm.atoms.intern("parseFloat");
@@ -673,22 +598,12 @@ pub fn install_number_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         intrinsics.number_proto = Some(proto);
         vm.intrinsics.number_proto = Some(proto);
         let constructor = super::ctor(vm, &mut host, "Number", number_ctor, Some(proto));
-        set_function_metadata(vm, &mut host, constructor, "Number", 1);
         let proto_value = Value::from_object(proto);
-        if let Some(constructor_id) = constructor.as_object() {
-            let prototype_atom = Atom::PROTOTYPE;
-            let _ = define_data(
-                vm,
-                constructor_id,
-                prototype_atom,
-                proto_value,
-                PropertyFlags::NONE,
-            );
-        }
+        set_prototype_none(vm, constructor, proto_value);
         super::set_prop(vm, &mut host, proto_value, "constructor", constructor);
         install_static_constants(vm, &mut host, constructor);
-        install_static_methods(vm, &mut host, constructor);
-        install_proto_methods(vm, &mut host, proto_value);
+        install_static_methods(vm, constructor);
+        install_proto_methods(vm, proto_value);
         mark_boxed_prototype(vm, proto, BOX_TAG_NUMBER, Value::from_i32(0));
         Ok(())
     });

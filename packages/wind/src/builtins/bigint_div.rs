@@ -42,27 +42,22 @@ fn copy_shifted(source: impl Iterator<Item = u32>, shift: u32, out: &mut Vec<u32
 }
 
 pub(crate) fn rem(scratch: &mut DivisionScratch, x: &BigInt, y: &BigInt) -> BigInt {
-    let divisor_len = y.magnitude().iter_u32_digits().len();
-    if divisor_len <= 1 || divisor_len > MAX_DIVISOR_LIMBS {
-        return x % y;
-    }
-    if x.magnitude() < y.magnitude() {
-        return x.clone();
-    }
-    let result = divide::<false>(scratch, x, y, divisor_len);
-    scratch.release_large_buffers();
-    result
+    divide_checked(scratch, x, y, false)
 }
 
 pub(crate) fn div(scratch: &mut DivisionScratch, x: &BigInt, y: &BigInt) -> BigInt {
+    divide_checked(scratch, x, y, true)
+}
+
+fn divide_checked(scratch: &mut DivisionScratch, x: &BigInt, y: &BigInt, quotient: bool) -> BigInt {
     let divisor_len = y.magnitude().iter_u32_digits().len();
     if divisor_len <= 1 || divisor_len > MAX_DIVISOR_LIMBS {
-        return x / y;
+        return if quotient { x / y } else { x % y };
     }
     if x.magnitude() < y.magnitude() {
-        return BigInt::ZERO;
+        return if quotient { BigInt::ZERO } else { x.clone() };
     }
-    let result = divide::<true>(scratch, x, y, divisor_len);
+    let result = divide(scratch, x, y, divisor_len, quotient);
     scratch.release_large_buffers();
     result
 }
@@ -87,11 +82,12 @@ fn div_by_reciprocal(u1: u32, u0: u32, d: u32, v: u64) -> (u32, u32) {
     (q1, r)
 }
 
-fn divide<const QUOTIENT: bool>(
+fn divide(
     scratch: &mut DivisionScratch,
     x: &BigInt,
     y: &BigInt,
     n: usize,
+    quotient_result: bool,
 ) -> BigInt {
     let shift = y
         .magnitude()
@@ -110,7 +106,7 @@ fn divide<const QUOTIENT: bool>(
     let d_top = divisor[n - 1];
     let d_next = divisor[n - 2];
     let reciprocal = (u64::MAX / u64::from(d_top)) - (1u64 << 32);
-    if QUOTIENT {
+    if quotient_result {
         quotient.clear();
         quotient.resize(m + 1, 0);
     }
@@ -150,11 +146,11 @@ fn divide<const QUOTIENT: bool>(
             }
             debug_assert_eq!(borrow - carry, u64::from(*top));
         }
-        if QUOTIENT {
+        if quotient_result {
             quotient[j] = q;
         }
     }
-    if QUOTIENT {
+    if quotient_result {
         let sign = if x.sign() == y.sign() {
             Sign::Plus
         } else {
