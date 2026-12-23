@@ -17,7 +17,7 @@ fn is_wind_error(vm: &Vm, value: Value) -> bool {
     let Some(id) = value.as_object() else {
         return false;
     };
-    if !vm.heap.is_live(id) {
+    if !vm.heap.is_live(id) || vm.heap.kind_of(id) == wind::heap::ObjectKind::Host {
         return false;
     }
     let protos = [
@@ -54,7 +54,7 @@ pub(super) fn result_to_v8(
             Ok(wind_to_v8_in(vm, host, shared, value, 0))
         }
         Err(error) => {
-            // Non-Error throws cross unchanged; recorded V8 errors keep their object.
+            // A thrown V8 object crosses as itself; Wind throws become fresh V8 errors.
             let thrown = wind::module::runtime::take_thrown_value(vm, &error);
             let rt = super::runtime::RuntimeError::from_js(&error, None, Some(shared));
             if rt.v8_error.is_none() && thrown.is_some_and(|value| !is_wind_error(vm, value)) {
