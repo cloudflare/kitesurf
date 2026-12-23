@@ -223,7 +223,27 @@ fn source_for<'a>(
     }
 }
 
+/// Runs one level of a reviver. A reviver can make a cycle, so the depth has no other limit.
 fn internalize(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    holder: Value,
+    name: Value,
+    reviver: Value,
+    sources: &JsonSources,
+) -> R<Value> {
+    if !vm.enter_stack_guard(0) {
+        return Err(err(
+            ErrorKind::RangeError,
+            "Maximum call stack size exceeded",
+        ));
+    }
+    let result = internalize_value(vm, host, holder, name, reviver, sources);
+    vm.leave_stack_guard(0);
+    result
+}
+
+fn internalize_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     holder: Value,
