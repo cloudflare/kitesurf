@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use rustc_hash::FxHashMap;
 
+use crate::box_tree::BoxKind;
 use crate::BoxId;
 
 #[derive(Debug, Default)]
@@ -13,6 +14,8 @@ pub(in crate::sweep) struct Stats {
     pub(super) handled: usize,
     pub(super) leaves: BTreeMap<&'static str, usize>,
     flex: usize,
+    grid: usize,
+    pub(super) live_intrinsic: usize,
     items: usize,
     pub(super) at: usize,
     pub(super) intrinsic: usize,
@@ -29,7 +32,7 @@ pub(in crate::sweep) struct Stats {
 #[derive(Debug, Default)]
 struct Count {
     layouts: usize,
-    flex: bool,
+    container: Option<BoxKind>,
 }
 
 impl Stats {
@@ -43,9 +46,9 @@ impl Stats {
         }
     }
 
-    pub(super) fn container(&mut self, id: BoxId) {
+    pub(super) fn container(&mut self, id: BoxId, kind: BoxKind) {
         if let Some(counts) = &mut self.counts {
-            counts.entry(id).or_default().flex = true;
+            counts.entry(id).or_default().container = Some(kind);
         }
     }
 
@@ -54,7 +57,8 @@ impl Stats {
             return;
         };
         for (_, entry) in counts.drain() {
-            self.flex += usize::from(entry.flex);
+            self.flex += usize::from(entry.container == Some(BoxKind::Flex));
+            self.grid += usize::from(entry.container == Some(BoxKind::Grid));
             let count = entry.layouts;
             if count == 0 {
                 continue;
@@ -70,9 +74,11 @@ impl Stats {
     pub(in crate::sweep) fn json(&self) -> String {
         format!(
             ",\"nested\":{},\"leaves\":{:?},\"flex\":{},\"items\":{},\"at\":{},\"intrinsic\":{},\
-             \"liveAt\":{},\"hits\":{},\"reused\":{},\"layouts\":{},\"max\":{},\"twice\":{},\"more\":{}",
+             \"liveAt\":{},\"hits\":{},\"reused\":{},\"layouts\":{},\"max\":{},\"twice\":{},\"more\":{},\
+             \"grid\":{},\"liveIntrinsic\":{}",
             self.handled, self.leaves, self.flex, self.items, self.at, self.intrinsic, self.live,
-            self.hits, self.reused, self.layouts, self.max, self.twice, self.more
+            self.hits, self.reused, self.layouts, self.max, self.twice, self.more, self.grid,
+            self.live_intrinsic
         )
     }
 }

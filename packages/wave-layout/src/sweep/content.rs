@@ -474,7 +474,7 @@ impl Sweep<'_, '_> {
 
     /// A block in flow that the old engine lays out. Its place still comes from the sweep.
     pub(super) fn island(&mut self, index: usize, node: NodeId, style: u32) {
-        let (record, old) = if let Some(result) = self.flow_flex(index, node, style) {
+        let (record, old) = if let Some(result) = self.flow_container(index, node, style) {
             result
         } else {
             if self.depth != 0 {

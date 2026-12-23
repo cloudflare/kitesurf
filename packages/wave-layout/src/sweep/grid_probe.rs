@@ -4,11 +4,12 @@
 
 use super::grid::{Grid, ItemSize, ItemSizes, Refusal};
 use super::island::OldLayout;
+use super::walk::nested::grid::{intrinsic_space, Question};
 use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentTree, LayoutCache};
-use crate::geometry::{LogicalSize, PhysicalRect, WritingMode};
+use crate::geometry::{PhysicalRect, WritingMode};
 use crate::style_extract::{AlignValue, BoxStyle};
 use crate::{BoxId, LayoutEngine};
 use wave_dom::Document;
@@ -43,12 +44,7 @@ impl ItemSizes for Answers<'_, '_> {
     }
     fn intrinsic(&mut self, n: usize, block: Option<f32>) -> (f32, f32) {
         self.intrinsic += 1;
-        let mut space = self.space.clone();
-        space.pct_inline = None;
-        space.pct_block = block;
-        space.annotation_space = 0.0;
-        space.orthogonal = false;
-        space.ignore_preferred_inline = false;
+        let space = intrinsic_space(&self.space, block);
         let m = self.ctx.measure_intrinsic(self.children[n].0, &space);
         (m.min_content, m.max_content)
     }
@@ -61,47 +57,13 @@ impl ItemSizes for Answers<'_, '_> {
         block_definite: bool,
     ) -> Option<ItemSize> {
         self.at += 1;
-        let mut space = self.space.clone();
-        space.writing_mode = WritingMode::HorizontalTb;
-        space.direction = self.children[n].1.direction;
-        space.annotation_space = 0.0;
-        space.orthogonal = false;
-        space.ignore_preferred_inline = false;
-        space.is_new_bfc = true;
-        space.fragmentainer_offset = 0.0;
-        space.bfc_inline_offset = 0.0;
-        space.subgrid_cols = None;
-        space.subgrid_rows = None;
-        space.subgrid_gaps = None;
-        space.available = LogicalSize {
+        let space = Question {
             inline,
-            block: block.unwrap_or(0.0),
-        };
-        space.pct_inline = Some(area.0);
-        space.fixed_inline = Some(inline);
-        space.used_inline = Some(inline);
-        match block {
-            Some(h) => {
-                space.available.block = h;
-                space.fixed_block = Some(h);
-                if block_definite {
-                    space.pct_block = Some(h);
-                    space.used_block = Some(h);
-                    space.definite_block = true;
-                } else {
-                    space.pct_block = Some(area.1);
-                    space.used_block = None;
-                    space.definite_block = false;
-                }
-            }
-            None => {
-                space.available.block = 0.0;
-                space.pct_block = None;
-                space.fixed_block = None;
-                space.used_block = None;
-                space.definite_block = false;
-            }
+            area,
+            block,
+            block_definite,
         }
+        .space(&self.space, self.children[n].1);
         let id = self
             .ctx
             .layout_child(self.children[n].0, &space, &mut ExclusionSpace::new());

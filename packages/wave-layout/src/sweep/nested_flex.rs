@@ -48,11 +48,27 @@ impl ItemSizes for Answers<'_, '_> {
 
     fn intrinsic(&mut self, item: usize, stretch: Option<f32>, kind: Intrinsic) -> (f32, f32) {
         self.intrinsic += 1;
+        let space = self.measure_space(item, stretch, kind);
+        self.measure(item, kind, &space)
+    }
+
+    fn at(&mut self, item: usize, inline: f32, block: Option<f32>) -> ItemSize {
+        self.at += 1;
+        let space = self.item_space(item, inline, block);
+        super::probe(self.ctx, self.children[item], &space).size
+    }
+
+    fn notices_height(&mut self, item: usize, given: bool) -> bool {
+        notices_height(self.ctx, &self.cfg, self.children[item].id, given)
+    }
+}
+
+impl Answers<'_, '_> {
+    fn measure_space(&self, item: usize, stretch: Option<f32>, kind: Intrinsic) -> ConstraintSpace {
         let child = &self.children[item];
         let mut space = measure_space_cfg(&self.cfg);
         if is_oof(child.style) {
-            let sizes = self.ctx.measure_intrinsic(child.id, &space);
-            return (sizes.min_content, sizes.max_content);
+            return space;
         }
         if is_table(child.node.kind) && kind != Intrinsic::TableFloor {
             space.pct_inline = None;
@@ -81,27 +97,20 @@ impl ItemSizes for Answers<'_, '_> {
                 space.fixed_inline = None;
             }
         }
-        let sizes = if !self.cfg.is_row && kind == Intrinsic::Preferred {
+        space
+    }
+
+    fn measure(&mut self, item: usize, kind: Intrinsic, space: &ConstraintSpace) -> (f32, f32) {
+        let child = self.children[item];
+        let sizes = if !self.cfg.is_row && kind == Intrinsic::Preferred && !is_oof(child.style) {
             self.ctx
-                .measure_for_width(child.id, &space, child.style.width)
+                .measure_for_width(child.id, space, child.style.width)
         } else {
-            self.ctx.measure_intrinsic(child.id, &space)
+            self.ctx.measure_intrinsic(child.id, space)
         };
         (sizes.min_content, sizes.max_content)
     }
 
-    fn at(&mut self, item: usize, inline: f32, block: Option<f32>) -> ItemSize {
-        self.at += 1;
-        let space = self.item_space(item, inline, block);
-        super::probe(self.ctx, self.children[item], &space).size
-    }
-
-    fn notices_height(&mut self, item: usize, given: bool) -> bool {
-        notices_height(self.ctx, &self.cfg, self.children[item].id, given)
-    }
-}
-
-impl Answers<'_, '_> {
     fn item_space(&self, item: usize, inline: f32, block: Option<f32>) -> ConstraintSpace {
         let child = &self.children[item];
         let mut space = item_child_space(
@@ -207,8 +216,10 @@ impl ItemSizes for Flex<'_, '_, '_, '_> {
     }
 
     fn intrinsic(&mut self, item: usize, stretch: Option<f32>, kind: Intrinsic) -> (f32, f32) {
-        self.items.sweep.records.stats.intrinsic += 1;
-        self.ask(|a| a.intrinsic(item, stretch, kind))
+        let space = self.ask(|a| a.measure_space(item, stretch, kind));
+        self.items
+            .widths(item, &space)
+            .unwrap_or_else(|| self.ask(|a| a.measure(item, kind, &space)))
     }
 
     fn notices_height(&mut self, item: usize, given: bool) -> bool {

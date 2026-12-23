@@ -6,6 +6,8 @@
 
 #[path = "nested_flex.rs"]
 mod flex;
+#[path = "nested_grid.rs"]
+pub(in crate::sweep) mod grid;
 #[path = "nested_live.rs"]
 mod live;
 #[path = "nested_stats.rs"]
@@ -27,7 +29,7 @@ use crate::style_extract::{BoxStyle, DisplayMode};
 use crate::sweep::flex::{ItemSize, Scratch};
 use crate::sweep::flow::{resolve, Used, FRAME_PLACED};
 use crate::sweep::island::{Island, Reason, REASONS};
-use crate::sweep::record::{BlockRecord, ParagraphRecord, RECORD_ANONYMOUS, RECORD_DEAD};
+use crate::sweep::record::{BlockRecord, ParagraphRecord, RECORD_DEAD};
 use crate::sweep::styles::is_special;
 use crate::BoxId;
 
@@ -166,6 +168,7 @@ pub(super) struct Work<'a> {
     fragments: FragmentTree,
     cache: LayoutCache,
     memo: FxHashMap<(BoxId, Given), Answer>,
+    widths: crate::sweep::intrinsic::Cache,
     depth: usize,
     trial: bool,
     incomplete: bool,
@@ -251,6 +254,7 @@ impl Records {
 struct Level<'a> {
     children: Vec<Child<'a>>,
     flex: Scratch,
+    grid: grid::Scratch,
     live: Vec<Option<Nested>>,
 }
 
@@ -260,6 +264,7 @@ struct Given {
     block: Height,
     pct_inline: Option<u32>,
     pct_block: Option<u32>,
+    fixed_block: Option<u32>,
     grown: bool,
     definite: bool,
     content_sized: bool,
@@ -277,6 +282,7 @@ impl Given {
         Self {
             block: Height::Any,
             pct_block: None,
+            fixed_block: None,
             grown: false,
             definite: false,
             ..self
@@ -289,6 +295,7 @@ impl Given {
             block: block.map_or(Height::Auto, |h| Height::Assigned(h.to_bits())),
             pct_inline: space.pct_inline.map(f32::to_bits),
             pct_block: space.pct_block.map(f32::to_bits),
+            fixed_block: space.fixed_block.map(f32::to_bits),
             grown: space.grown_box == Some(id),
             definite: space.definite_block,
             content_sized: space.content_sized == Some(id),
@@ -442,8 +449,7 @@ impl<'a> Sweep<'a, '_> {
             match child.node.kind {
                 BoxKind::Block => self.nested(node, style, parent, used),
                 BoxKind::Replaced => Err("replaced"),
-                BoxKind::Flex => self.container(child.id, parent, used, space),
-                BoxKind::Grid => Err("grid"),
+                BoxKind::Flex | BoxKind::Grid => self.container(child.id, parent, used, space),
                 BoxKind::Table => Err("table"),
                 _ => Err("other"),
             }
@@ -458,41 +464,24 @@ impl<'a> Sweep<'a, '_> {
                         first: baseline(root.first_baseline),
                         last: baseline(root.last_baseline),
                     },
-                    reads_height: child.node.kind == BoxKind::Flex
+                    reads_height: matches!(child.node.kind, BoxKind::Flex | BoxKind::Grid)
                         || self.context().reads_own_height(child.id, space),
                 };
             }
             Err(reason) => reason,
         };
         *self.records.stats.leaves.entry(reason).or_default() += 1;
-        self.records.stats.live += 1;
-        let answer = probe(&mut self.context(), child, space);
-        let island = Island {
-            first_baseline: answer.size.first.unwrap_or(NO_BASELINE),
-            last_baseline: answer.size.last.unwrap_or(NO_BASELINE),
-            ..Island::default()
-        };
-        if let Some(root) = self.records.blocks.get(parent) {
-            let node = child.node.node_id.unwrap_or(root.node);
-            let id = self.push_island_at(parent, node, &island);
-            if let Some(leaf) = self.records.blocks.get_mut(id) {
-                leaf.width = answer.inline;
-                if child.node.node_id.is_none() {
-                    leaf.flags |= RECORD_ANONYMOUS;
-                }
-            }
-        }
-        answer
+        self.leaf(child, parent, space)
     }
 
-    pub(in crate::sweep) fn flow_flex(
+    pub(in crate::sweep) fn flow_container(
         &mut self,
         index: usize,
         node: NodeId,
         style: u32,
     ) -> Option<(u32, Island)> {
         let own = &self.styles.get(style).style;
-        if own.display != DisplayMode::Flex || self.has_floats() {
+        if !matches!(own.display, DisplayMode::Flex | DisplayMode::Grid) || self.has_floats() {
             return None;
         }
         let layout = self.islands.layout;
@@ -514,6 +503,7 @@ impl<'a> Sweep<'a, '_> {
         if self.work.depth == 0 {
             self.records.stats.finish();
             self.work.memo.clear();
+            self.work.widths.clear();
         }
         let record = result.ok()?;
         let root = self.records.blocks.get_mut(record)?;
@@ -559,7 +549,11 @@ impl<'a> Sweep<'a, '_> {
             parent: record,
             live: &mut level.live,
         };
-        let adapter: &mut dyn Adapter = &mut level.flex;
+        let adapter: &mut dyn Adapter = if own.kind == BoxKind::Grid {
+            &mut level.grid
+        } else {
+            &mut level.flex
+        };
         let result = adapter.layout(&mut items).and_then(|size| {
             let sweep = &mut items.sweep;
             sweep
@@ -574,7 +568,7 @@ impl<'a> Sweep<'a, '_> {
             self.records.rollback(mark);
             return Err("kernel");
         };
-        self.records.stats.container(id);
+        self.records.stats.container(id, own.kind);
         let end = self.records.blocks.len();
         let root = self.records.blocks.get_mut(record).ok_or("missing")?;
         root.flags = 0;
