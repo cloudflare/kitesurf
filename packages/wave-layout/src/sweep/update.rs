@@ -17,7 +17,8 @@ use super::record::{
     ParagraphRecord, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_CUT, RECORD_DEAD, RECORD_FLOATED,
     RECORD_FLOATS_IN, RECORD_ISLAND, RECORD_POSITIONED, RECORD_THROUGH, NO_RECORD,
 };
-use super::styles::{is_special, Role, Styles, STYLE_MARKER, STYLE_PLACES_ITEMS};
+use super::shift::{self, ChangedParagraph, Patches};
+use super::styles::{is_special, Role, Styles, STYLE_PLACES_ITEMS};
 use super::walk::Records;
 use crate::fc::inline::{computed_unicode_bidi, LineFinder};
 use crate::geometry::Direction;
@@ -39,34 +40,94 @@ struct Prepared {
 }
 
 /// Lay out the paragraphs of the dirty blocks again and write their records if nothing moved.
-pub(super) fn apply(
+pub(super) fn apply<'a>(
     records: &mut Records,
-    doc: &Document,
-    styles: &mut Styles<'_>,
+    doc: &'a Document,
+    styles: &mut Styles<'a>,
     finder: &mut LineFinder<'_>,
     marks: &Marks,
 ) -> Outcome {
-    let changes = match collect(records, doc, styles, finder, marks) {
-        Ok(changes) => changes,
+    let collected = match collect(records, doc, styles, finder, marks) {
+        Ok(collected) => collected,
         Err(reason) => return Outcome::NotCovered(reason),
     };
+    let patches = match collected.height {
+        None => None,
+        Some(changed) => {
+            let root = marks.roots[0];
+            match shift::propagate(records, doc, styles, root, changed) {
+                Ok(patches) => Some(patches),
+                Err(reason) => return Outcome::NotCovered(reason),
+            }
+        }
+    };
+    write(records, collected.changes, patches);
+    Outcome::Covered
+}
+
+struct Collected {
+    changes: Vec<(u32, ParagraphRecord)>,
+    height: Option<ChangedParagraph>,
+}
+
+fn write(records: &mut Records, changes: Vec<(u32, ParagraphRecord)>, patches: Option<Patches>) {
     for (index, paragraph) in changes {
         if let Some(slot) = records.paragraphs.get_mut(index) {
             *slot = paragraph;
         }
     }
-    Outcome::Covered
+    let Some(patches) = patches else {
+        return;
+    };
+    for patch in patches.blocks {
+        let Some(block) = records.blocks.get_mut(patch.index) else {
+            continue;
+        };
+        if let Some(value) = patch.y {
+            block.y = value;
+        }
+        if let Some(value) = patch.height {
+            block.height = value;
+        }
+        if let Some(value) = patch.first_baseline {
+            block.first_baseline = value;
+        }
+        if let Some(value) = patch.last_baseline {
+            block.last_baseline = value;
+        }
+        if let Some(value) = patch.reach_top {
+            block.reach_top = value;
+        }
+        if let Some(value) = patch.reach_bottom {
+            block.reach_bottom = value;
+        }
+    }
+    for (index, y) in patches.paragraphs {
+        if let Some(paragraph) = records.paragraphs.get_mut(index) {
+            paragraph.y = y;
+        }
+    }
+    for (index, y) in patches.positioned {
+        if let Some(position) = records
+            .positioned
+            .get_mut(index)
+            .and_then(|r| r.position.as_mut())
+        {
+            position.y = y;
+        }
+    }
 }
 
-fn collect(
+fn collect<'a>(
     records: &Records,
-    doc: &Document,
-    styles: &mut Styles<'_>,
+    doc: &'a Document,
+    styles: &mut Styles<'a>,
     finder: &mut LineFinder<'_>,
     marks: &Marks,
-) -> Result<Vec<(u32, ParagraphRecord)>, &'static str> {
+) -> Result<Collected, &'static str> {
     check_marks(marks)?;
     let mut changes = Vec::new();
+    let mut height = None;
     for &root in &marks.roots {
         let block = records.blocks.get(root).ok_or("marks")?;
         let prepared = prepare_block(records, doc, styles, root, block)?;
@@ -76,8 +137,20 @@ fn collect(
                 continue;
             }
             found = true;
-            let new = relayout(doc, styles, finder, paragraph, &prepared)?;
-            changes.push((index as u32, new));
+            match relayout(doc, styles, finder, paragraph, &prepared)? {
+                Relaid::Same(new) => changes.push((index as u32, new)),
+                Relaid::Height {
+                    record,
+                    first,
+                    last,
+                } => {
+                    if height.is_some() || marks.roots.len() != 1 {
+                        return Err("multi");
+                    }
+                    height = Some((root, index as u32, *paragraph, record, first, last));
+                    changes.push((index as u32, record));
+                }
+            }
         }
         if !found {
             return Err("noParagraph");
@@ -89,7 +162,57 @@ fn collect(
     {
         return Err("records");
     }
-    Ok(changes)
+    let height = match height {
+        None => None,
+        Some((root, index, old, new, first, last)) => {
+            let is_all = paragraph_is_all(records, root)?;
+            Some(ChangedParagraph {
+                index,
+                old,
+                new,
+                first,
+                last,
+                is_all,
+            })
+        }
+    };
+    Ok(Collected { changes, height })
+}
+
+/// Whether a paragraph of the root block is the only content of the block, so lines are all of it.
+fn paragraph_is_all(records: &Records, root: u32) -> Result<bool, &'static str> {
+    let block = records.blocks.get(root).ok_or("records")?;
+    let mut next = root.checked_add(1).ok_or("records")?;
+    while next < block.end {
+        let child = records.blocks.get(next).ok_or("records")?;
+        let after = child.end.max(next + 1);
+        if child.parent == root
+            && child.flags & RECORD_DEAD == 0
+            && child.flags & RECORD_POSITIONED == 0
+        {
+            if child.flags & RECORD_ATOMIC != 0 {
+                return Err("atomics");
+            }
+            if child.flags & (RECORD_FLOATED | RECORD_ISLAND | RECORD_CUT) != 0 {
+                return Ok(false);
+            }
+            if child.flags == 0 {
+                return Ok(false);
+            }
+            return Err("flags");
+        }
+        next = after;
+    }
+    let count = records
+        .paragraphs
+        .iter()
+        .filter(|paragraph| paragraph.block == root)
+        .count();
+    if count == 1 {
+        Ok(true)
+    } else {
+        Err("lines")
+    }
 }
 
 fn check_marks(marks: &Marks) -> Result<(), &'static str> {
@@ -152,9 +275,6 @@ fn prepare_block(
     if entry.role != Role::Block {
         return Err("block");
     }
-    if entry.flags & STYLE_MARKER != 0 {
-        return Err("marker");
-    }
     if entry.flags & STYLE_PLACES_ITEMS != 0 {
         return Err("items");
     }
@@ -175,7 +295,7 @@ fn prepare_block(
     Ok(Prepared { node, style, width })
 }
 
-fn check_style(
+pub(super) fn check_style(
     doc: &Document,
     styles: &mut Styles<'_>,
     node: NodeId,
@@ -272,13 +392,22 @@ fn content_width(
     Err("records")
 }
 
+enum Relaid {
+    Same(ParagraphRecord),
+    Height {
+        record: ParagraphRecord,
+        first: (f32, f32),
+        last: (f32, f32),
+    },
+}
+
 fn relayout(
     doc: &Document,
     styles: &mut Styles<'_>,
     finder: &mut LineFinder<'_>,
     old: &ParagraphRecord,
     prepared: &Prepared,
-) -> Result<ParagraphRecord, &'static str> {
+) -> Result<Relaid, &'static str> {
     let nodes = collect_run(doc, styles, finder, prepared.node, old.first)?;
     if old.lines == 0 {
         return Err("lines");
@@ -307,10 +436,7 @@ fn relayout(
         && lines.count == old.lines
         && first_baseline.to_bits() == old.first_baseline.to_bits()
         && last_baseline.to_bits() == old.last_baseline.to_bits();
-    if !same {
-        return Err("outputs");
-    }
-    Ok(ParagraphRecord {
+    let record = ParagraphRecord {
         block: old.block,
         first: old.first,
         lines: lines.count,
@@ -319,6 +445,20 @@ fn relayout(
         first_baseline,
         last_baseline,
         widths: lines.widths,
+    };
+    if same {
+        return Ok(Relaid::Same(record));
+    }
+    if lines.height.to_bits() == old.height.to_bits() {
+        return Err("outputs");
+    }
+    if lines.count == 0 {
+        return Err("lines");
+    }
+    Ok(Relaid::Height {
+        record,
+        first: lines.first,
+        last: lines.last,
     })
 }
 

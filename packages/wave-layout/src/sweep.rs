@@ -38,6 +38,7 @@ mod record;
 mod replaced;
 mod replaced_probe;
 pub mod reuse_probe;
+mod shift;
 mod styles;
 mod table;
 mod table_probe;
