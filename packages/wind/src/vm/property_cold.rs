@@ -788,6 +788,9 @@ pub fn own_enumerable_keys(
         let outcome = (|| -> Result<Vec<Value>, JsError> {
             let mut out = Vec::with_capacity(candidates.len());
             for &key in &candidates {
+                if key.is_symbol() {
+                    continue;
+                }
                 if let Some(desc) = get_own_property_desc(vm, host, target, key)?
                     && desc.enumerable.unwrap_or(false)
                 {
@@ -1046,3 +1049,6 @@ pub(crate) fn has_property_full(
     }
     Ok(false)
 }
+#[cfg(test)]
+#[path = "property_key_tests.rs"]
+mod property_key_tests;
