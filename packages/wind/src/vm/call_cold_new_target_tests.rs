@@ -138,3 +138,20 @@ fn deep_default_derived_chain_constructs_without_stack_overflow() {
         [Array.isArray(x), Object.getPrototypeOf(x) === C.prototype, x.length].join('|')";
     assert_eq!(eval(source), "true|true|0");
 }
+
+#[test]
+fn default_derived_ctor_chain_charges_fuel_in_inherited_and_super_calls() {
+    for source in ["new C()", "new Sub()"] {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "class Base {} let C = Base;                  for (let i = 0; i < 200; i++) C = class extends C {};                  class Sub extends C { constructor() { super(); } } 0",
+            )
+            .expect("setup");
+        engine.realm_mut().vm.reset_fuel(1);
+        let error = engine.eval_script(source).expect_err("fuel");
+        assert_eq!(error.kind, crate::error::ErrorKind::InternalError);
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+        assert_eq!(engine.realm().vm.fuel, 0);
+    }
+}

@@ -471,10 +471,7 @@ pub(super) fn set_with_v8_receiver(
             }
             return reflect_set_with_receiver(vm, shared, &v8_target, key, val, receiver);
         }
-        let desc = match get_own_property_desc(vm, &mut *host, Value::from_object(id), key_wind) {
-            Ok(desc) => desc,
-            Err(error) => return Err(error),
-        };
+        let desc = get_own_property_desc(vm, &mut *host, Value::from_object(id), key_wind)?;
         match desc {
             Some(desc) => {
                 if desc.get.is_some() || desc.set.is_some() {

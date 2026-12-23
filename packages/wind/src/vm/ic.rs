@@ -146,9 +146,10 @@ pub(crate) fn fast_pic_set(
                 }
             }
             kind if kind == IcKind::TransitionInline as u32 => {
-                let object_kind = ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8);
-                let object_flags = (word3 as u16) & !FLAG_CLEAN;
-                if !can_transition(vm, object_kind, object_flags, cache.atom) {
+                debug_assert!(super::property_cold::atom_index(vm, cache.atom).is_none());
+                if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Ordinary as u8
+                    && !can_transition_raw(vm, word3, cache.atom)
+                {
                     return false;
                 }
                 let offset = entry.aux >> 8;
@@ -218,9 +219,10 @@ fn fast_transition_set(
     if flags != u64::from(FLAG_EXTENSIBLE) || offset >= ((word3 >> 24) & 0xFF) as u32 {
         return false;
     }
-    let object_kind = ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8);
-    let object_flags = (word3 as u16) & !FLAG_CLEAN;
-    if !can_transition(vm, object_kind, object_flags, cache.atom) {
+    debug_assert!(super::property_cold::atom_index(vm, cache.atom).is_none());
+    if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Ordinary as u8
+        && !can_transition_raw(vm, word3, cache.atom)
+    {
         return false;
     }
     let proto = ObjectId::from_raw((word0 >> 32) as u32);
@@ -240,17 +242,29 @@ fn fast_transition_set(
     true
 }
 
-/// Whether a cached shape transition may store `atom` on an object of this kind.
-#[inline]
+/// Whether a cached shape transition may store `atom` on an object of this kind. Index atoms
+/// are refused when transitions are recorded, so ordinary objects need only a kind check.
+#[inline(always)]
 pub(super) fn can_transition(vm: &Vm, kind: ObjectKind, flags: u16, atom: Atom) -> bool {
+    debug_assert!(super::property_cold::atom_index(vm, atom).is_none());
+    kind == ObjectKind::Ordinary || can_transition_other(vm, kind, flags, atom)
+}
+
+#[inline(never)]
+fn can_transition_raw(vm: &Vm, word3: u64, atom: Atom) -> bool {
+    let kind = ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8);
+    let flags = (word3 as u16) & !FLAG_CLEAN;
+    can_transition_other(vm, kind, flags, atom)
+}
+
+#[inline(never)]
+fn can_transition_other(vm: &Vm, kind: ObjectKind, flags: u16, atom: Atom) -> bool {
     let suited = match kind {
         ObjectKind::Array => atom != Atom::LENGTH,
-        ObjectKind::Ordinary | ObjectKind::Closure | ObjectKind::NativeFn => true,
+        ObjectKind::Closure | ObjectKind::NativeFn => true,
         _ => false,
     };
-    suited
-        && super::property_cold::atom_index(vm, atom).is_none()
-        && !super::upvalue::creates_on_first_use_flags(vm, kind, flags, atom)
+    suited && !super::upvalue::creates_on_first_use_flags(vm, kind, flags, atom)
 }
 
 #[inline]
