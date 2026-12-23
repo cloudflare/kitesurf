@@ -66,6 +66,7 @@ import {
   liveAdoptedWrapper,
   weakAdoptedWrappers,
   elemNs,
+  attrNs,
   noteWasmNameHoldsPrefix,
   xmlOwned,
   elementOwnerIsHtml,
@@ -1093,13 +1094,62 @@ const CLONE_ALL_FLAGS =
   CLONE_HAS_CONTROL |
   CLONE_HAS_TEMPLATE;
 
-function copyNodeRegistries(
-  sourceId: number,
-  cloneId: number,
-  copyComments: boolean,
-  copyNs: boolean,
-): void {
-  if (copyComments) {
+// Shared by NodeBase.cloneNode(true), DocumentFragmentImpl.cloneNode(true), and same-handle
+// DocumentImpl.importNode(node, true) to clone an entire subtree in one core call.
+export function cloneSubtreeNode(source: NodeBase, importToHtml = false): NodeBase | null {
+  let id: number;
+  let flags: number;
+  if (typeof dom.cloneSubtree === "function") {
+    const packed = dom.cloneSubtree(source._id);
+    id = Math.floor(packed / 256);
+    flags = packed & 255;
+  } else {
+    id = dom.deepCloneNode(source._id);
+    flags = CLONE_ALL_FLAGS;
+  }
+  if (id === 0) return null;
+  const isFragment = source.nodeType === DOCUMENT_FRAGMENT_NODE;
+  if (isFragment) fragmentIds.add(id);
+  const hasChildren = (flags & CLONE_HAS_CHILDREN) !== 0;
+  const copyComments = (flags & CLONE_HAS_COMMENT) !== 0 && commentData.size > 0;
+  const copyNs = importToHtml
+    ? elemNs.size > 0
+    : elemNs.size > 0 || xmlOwned.size > 0 || elementOwnerIsHtml.size > 0;
+  const copyAttrNs = attrNs.size > 0;
+  let mask = 0;
+  if (copyComments) mask |= COPY_COMMENT_DATA;
+  if (copyNs) mask |= COPY_ELEM_NS | (importToHtml ? COPY_IMPORT_TO_HTML : 0);
+  if (copyAttrNs) mask |= COPY_ATTR_NS;
+  if (mask !== 0) copySubtreeRegistries(source._id, id, mask, hasChildren);
+  const nt = source._info && source._info.nodeType;
+  let copy: NodeBase | null;
+  if (isFragment) {
+    // Reuse the fragment's frozen element identity to skip a nodeIdentity round-trip.
+    copy = nt === ELEMENT_NODE ? mintedNode(id, DOCUMENT_FRAGMENT_NODE, source._info) : nodeFor(id);
+  } else if (nt === ELEMENT_NODE) {
+    copy = mintedNode(id, ELEMENT_NODE, source._info);
+  } else {
+    copy = nodeFor(id);
+  }
+  if ((flags & CLONE_HAS_TEMPLATE) !== 0 && templateContentFragment.size > 0) {
+    copyTemplateContentsToClone(source._id, id, hasChildren);
+  }
+  const needCloneSteps =
+    (flags & CLONE_HAS_SCRIPT) !== 0 || ((flags & CLONE_HAS_CONTROL) !== 0 && inputState.size > 0);
+  if (copy && needCloneSteps) {
+    if (!isFragment) runCloneSteps(source, copy);
+    if (hasChildren) runCloneStepsDeep(source, copy);
+  }
+  return copy;
+}
+
+const COPY_COMMENT_DATA = 1;
+const COPY_ELEM_NS = 2;
+const COPY_ATTR_NS = 4;
+const COPY_IMPORT_TO_HTML = 8;
+
+function copyNodeRegistries(sourceId: number, cloneId: number, mask: number): void {
+  if ((mask & COPY_COMMENT_DATA) !== 0) {
     // Core deep_clone_node already copies comment text; only JS-side entries need carrying.
     const text = commentData.get(sourceId);
     if (text !== undefined) {
@@ -1109,30 +1159,51 @@ function copyNodeRegistries(
       } catch {}
     }
   }
-  if (!copyNs) return;
-  const entry = elemNs.get(sourceId);
-  if (entry) {
-    elemNs.set(cloneId, { qname: entry.qname, ns: entry.ns, viaNS: entry.viaNS });
-    if (entry.viaNS !== false) fastpathMarkSpecial(cloneId);
+  if ((mask & COPY_ELEM_NS) !== 0) {
+    const entry = elemNs.get(sourceId);
+    if (entry) {
+      elemNs.set(cloneId, { qname: entry.qname, ns: entry.ns, viaNS: entry.viaNS });
+      if (entry.viaNS !== false || (mask & COPY_IMPORT_TO_HTML) !== 0) {
+        fastpathMarkSpecial(cloneId);
+      }
+    }
+    if ((mask & COPY_IMPORT_TO_HTML) === 0) {
+      // XML tagName casing lives in xmlOwned and collection mode in elementOwnerIsHtml.
+      if (xmlOwned.has(sourceId)) {
+        xmlOwned.add(cloneId);
+        fastpathMarkSpecial(cloneId);
+      }
+      const ownerIsHtml = elementOwnerIsHtml.get(sourceId);
+      if (ownerIsHtml !== undefined) elementOwnerIsHtml.set(cloneId, ownerIsHtml);
+    }
   }
-  // XML tagName casing lives in xmlOwned and collection mode in elementOwnerIsHtml.
-  if (xmlOwned.has(sourceId)) {
-    xmlOwned.add(cloneId);
-    fastpathMarkSpecial(cloneId);
+  if ((mask & COPY_ATTR_NS) !== 0) {
+    const srcAttrs = attrNs.get(sourceId);
+    if (srcAttrs) {
+      const copyMap = new Map<
+        string,
+        {
+          ns: string | null;
+          prefix: string | null;
+          localName: string;
+          qname: string;
+          parsed?: boolean;
+        }
+      >();
+      for (const [name, info] of srcAttrs) copyMap.set(name, { ...info });
+      attrNs.set(cloneId, copyMap);
+    }
   }
-  const ownerIsHtml = elementOwnerIsHtml.get(sourceId);
-  if (ownerIsHtml !== undefined) elementOwnerIsHtml.set(cloneId, ownerIsHtml);
 }
 
 function copySubtreeRegistries(
   sourceId: number,
   cloneId: number,
-  copyComments: boolean,
-  copyNs: boolean,
+  mask: number,
   hasChildren: boolean,
 ): void {
   if (typeof sourceId !== "number" || typeof cloneId !== "number") return;
-  copyNodeRegistries(sourceId, cloneId, copyComments, copyNs);
+  copyNodeRegistries(sourceId, cloneId, mask);
   if (!hasChildren) return;
   let srcChildren: ArrayLike<number> = [];
   let cloneChildren: ArrayLike<number> = [];
@@ -1144,17 +1215,17 @@ function copySubtreeRegistries(
   } catch {}
   const n = Math.min(srcChildren?.length || 0, cloneChildren?.length || 0);
   for (let i = 0; i < n; i++) {
-    copySubtreeRegistries(srcChildren[i], cloneChildren[i], copyComments, copyNs, true);
+    copySubtreeRegistries(srcChildren[i], cloneChildren[i], mask, true);
   }
 }
 
 function copyCommentDataToClone(sourceId: number, cloneId: number): void {
-  if (commentData.size > 0) copySubtreeRegistries(sourceId, cloneId, true, false, true);
+  if (commentData.size > 0) copySubtreeRegistries(sourceId, cloneId, COPY_COMMENT_DATA, true);
 }
 
 function copyElemNsToClone(sourceId: number, cloneId: number): void {
   if (elemNs.size > 0 || xmlOwned.size > 0 || elementOwnerIsHtml.size > 0) {
-    copySubtreeRegistries(sourceId, cloneId, false, true, true);
+    copySubtreeRegistries(sourceId, cloneId, COPY_ELEM_NS, true);
   }
 }
 
@@ -1808,44 +1879,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     let cloneNode;
     if (deep === true) {
-      let id: number;
-      let flags: number;
-      if (typeof dom.cloneSubtree === "function") {
-        const packed = dom.cloneSubtree(this._id);
-        id = Math.floor(packed / 256);
-        flags = packed & 255;
-      } else {
-        id = dom.deepCloneNode(this._id);
-        flags = CLONE_ALL_FLAGS;
-      }
-      if (id === 0) return null;
-      const hasChildren = (flags & CLONE_HAS_CHILDREN) !== 0;
-      const copyComments = (flags & CLONE_HAS_COMMENT) !== 0 && commentData.size > 0;
-      const copyNs = elemNs.size > 0 || xmlOwned.size > 0 || elementOwnerIsHtml.size > 0;
-      if (copyComments || copyNs) {
-        try {
-          copySubtreeRegistries(this._id, id, copyComments, copyNs, hasChildren);
-        } catch {}
-      }
-      const nt = this._info && this._info.nodeType;
-      // An element clone keeps the source's frozen identity, skipping a nodeIdentity round-trip.
-      const copy =
-        nt === ELEMENT_NODE && !fragmentIds.has(this._id)
-          ? mintedNode(id, ELEMENT_NODE, this._info)
-          : nodeFor(id);
-      if ((flags & CLONE_HAS_TEMPLATE) !== 0 && templateContentFragment.size > 0) {
-        copyTemplateContentsToClone(this._id, id, hasChildren);
-      }
-      const needCloneSteps =
-        (flags & CLONE_HAS_SCRIPT) !== 0 ||
-        ((flags & CLONE_HAS_CONTROL) !== 0 && inputState.size > 0);
-      if (copy && needCloneSteps) {
-        try {
-          runCloneSteps(this, copy);
-          if (hasChildren) runCloneStepsDeep(this, copy);
-        } catch {}
-      }
-      return copy;
+      return cloneSubtreeNode(this, false);
     } else {
       const nt = this._info && this._info.nodeType;
       if (nt === TEXT_NODE) {

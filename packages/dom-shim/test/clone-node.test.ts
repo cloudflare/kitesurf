@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { MATHML_NS, SVG_NS } from "../src/constants.js";
+import { DOCUMENT_FRAGMENT_NODE, HTML_NS, MATHML_NS, SVG_NS } from "../src/constants.js";
 import type {
   Element,
   HTMLInputElement,
@@ -13,6 +13,8 @@ import type {
 } from "../src/element/index.js";
 import { buildDocument } from "../src/index.js";
 import { KsEvent } from "../src/events/event.js";
+import { type NodeBase } from "../src/node-base.js";
+import { elemNs } from "../src/registries.js";
 import { liveDocument } from "../src/state.js";
 import { FakeDom } from "./fake-dom.js";
 
@@ -294,4 +296,112 @@ it("cloning a mixed tree copies materialized template contents and light childre
   const shallowContent = shallow.content;
   if (!shallowContent) throw new Error("shallow template clone has no content");
   expect(shallowContent.childNodes.length).toBe(0);
+});
+
+it("importing and cloning mixed template contents keeps state and leaves elemNs empty", () => {
+  const doc = liveDocument();
+  const tpl = doc.createElement("template");
+  const content = tpl.content;
+  if (!content) throw new Error("template has no content");
+  const span = doc.createElement("span");
+  span.textContent = "ordinary";
+  span.setAttributeNS("urn:test", "p:name", "yes");
+  const text = doc.createTextNode("text");
+  const lone = doc.createComment("\uD800");
+  const svg = doc.createElementNS(SVG_NS, "svg:rect");
+  const textInput = doc.createElement("input") as HTMLInputElement;
+  textInput.value = "typed";
+  const checkbox = doc.createElement("input") as HTMLInputElement;
+  checkbox.type = "checkbox";
+  checkbox.checked = true;
+  checkbox.indeterminate = true;
+  const area = doc.createElement("textarea") as HTMLTextAreaElement;
+  area.value = "edited";
+  const inner = doc.createElement("template");
+  const innerContent = inner.content;
+  if (!innerContent) throw new Error("inner template has no content");
+  const em = doc.createElement("em");
+  em.textContent = "y";
+  innerContent.append(em);
+  content.append(span, text, lone, svg, textInput, checkbox, area, inner);
+  const htmlEntriesBefore = Array.from(elemNs.values()).filter((entry) => entry.ns === HTML_NS);
+
+  const verify = (frag: Element) => {
+    expect(frag.nodeType).toBe(DOCUMENT_FRAGMENT_NODE);
+    expect(frag.childNodes.length).toBe(8);
+    const kids = Array.from(frag.childNodes);
+    const copiedSpan = kids[0] as Element;
+    expect(copiedSpan.localName).toBe("span");
+    expect(copiedSpan.textContent).toBe("ordinary");
+    expect(copiedSpan.getAttributeNS("urn:test", "name")).toBe("yes");
+    expect(kids[1]?.nodeValue).toBe("text");
+    expect(kids[2]?.nodeValue).toBe("\uD800");
+    const copiedSvg = kids[3] as Element;
+    expect(copiedSvg.namespaceURI).toBe(SVG_NS);
+    expect(copiedSvg.prefix).toBe("svg");
+    expect(copiedSvg.localName).toBe("rect");
+    const copiedText = kids[4] as HTMLInputElement;
+    expect(copiedText.value).toBe("typed");
+    const copiedCheckbox = kids[5] as HTMLInputElement;
+    expect(copiedCheckbox.checked).toBe(true);
+    expect(copiedCheckbox.indeterminate).toBe(true);
+    const copiedArea = kids[6] as HTMLTextAreaElement;
+    expect(copiedArea.value).toBe("edited");
+    const copiedInner = kids[7] as Element;
+    const copiedInnerContent = copiedInner.content;
+    if (!copiedInnerContent) throw new Error("inner template clone has no content");
+    expect(copiedInnerContent.children[0]?.localName).toBe("em");
+    expect(copiedInnerContent.children[0]?.textContent).toBe("y");
+  };
+
+  const imported = doc.importNode(content, true) as Element;
+  verify(imported);
+  expect(imported.ownerDocument).toBe(doc);
+  expect(Array.from(imported.childNodes).every((node) => node.ownerDocument === doc)).toBe(true);
+
+  const cloned = content.cloneNode(true) as Element;
+  verify(cloned);
+
+  const htmlEntriesAfter = Array.from(elemNs.values()).filter((entry) => entry.ns === HTML_NS);
+  expect(htmlEntriesAfter.length).toBe(htmlEntriesBefore.length);
+});
+
+it("importing XML and XHTML elements into the HTML document applies HTML tagName rules", () => {
+  const doc = liveDocument();
+  const asNode = (value: unknown): NodeBase => value as NodeBase;
+  const nullDoc = doc.implementation.createDocument(null, "root");
+  const nullEl = nullDoc.createElement("Foo");
+  const importedNull = doc.importNode(asNode(nullEl), true) as Element;
+  expect(importedNull.namespaceURI).toBeNull();
+  expect(importedNull.localName).toBe("Foo");
+  expect(importedNull.tagName).toBe("Foo");
+  expect(importedNull.ownerDocument).toBe(doc);
+
+  const xhtmlDoc = doc.implementation.createDocument(HTML_NS, "html");
+  const xhtmlEl = xhtmlDoc.createElement("Foo");
+  const importedXhtml = doc.importNode(asNode(xhtmlEl), true) as Element;
+  expect(importedXhtml.namespaceURI).toBe(HTML_NS);
+  expect(importedXhtml.localName).toBe("Foo");
+  expect(importedXhtml.tagName).toBe("FOO");
+  expect(importedXhtml.ownerDocument).toBe(doc);
+
+  const div = xhtmlDoc.createElement("div");
+  const importedDiv = doc.importNode(asNode(div), true) as Element;
+  expect(importedDiv.localName).toBe("div");
+  expect(importedDiv.tagName).toBe("DIV");
+});
+
+it("shallow fragment imports and clones return empty distinct fragments", () => {
+  const doc = liveDocument();
+  const frag = doc.createDocumentFragment();
+  frag.appendChild(doc.createElement("span"));
+  const imported = doc.importNode(frag, false) as Element;
+  expect(imported.nodeType).toBe(DOCUMENT_FRAGMENT_NODE);
+  expect(imported.childNodes.length).toBe(0);
+  expect(imported).not.toBe(frag);
+  const cloned = frag.cloneNode(false) as Element;
+  expect(cloned.nodeType).toBe(DOCUMENT_FRAGMENT_NODE);
+  expect(cloned.childNodes.length).toBe(0);
+  expect(cloned).not.toBe(frag);
+  expect(cloned).not.toBe(imported);
 });

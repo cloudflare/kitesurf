@@ -116,9 +116,20 @@ export function recordParsedChildren(parent: { _id: number }): void {
   parsed.push(Array.from(dom.childIds(parent._id)));
 }
 
+let suppressedCloneUpgrades = 0;
+
+export function enterSuppressedCloneUpgrades(): void {
+  suppressedCloneUpgrades++;
+}
+
+export function leaveSuppressedCloneUpgrades(): void {
+  suppressedCloneUpgrades--;
+}
+
 // A created element is constructed at once, so its constructor has run when the page gets it. An
 // error of the page's own code must not reach the caller.
 export function upgradeCreated(element: object, tagName: string, mayHaveIs = false): void {
+  if (suppressedCloneUpgrades > 0) return;
   const upgrade = ksInternals.upgradeCustomElement;
   if (upgrade) attempt(() => runAsOwnOperation(() => upgrade(element, tagName, mayHaveIs)));
 }
