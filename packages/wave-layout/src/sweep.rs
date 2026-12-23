@@ -12,6 +12,8 @@ mod flex_probe;
 mod flow;
 mod grid;
 mod grid_probe;
+mod intrinsic;
+mod intrinsic_probe;
 mod island;
 mod probe;
 mod record;
@@ -22,5 +24,6 @@ mod walk;
 
 pub use flex_probe::flex_probe;
 pub use grid_probe::grid_report;
+pub use intrinsic_probe::IntrinsicProbe;
 pub use probe::SweepProbe;
 pub use table_probe::TableProbe;

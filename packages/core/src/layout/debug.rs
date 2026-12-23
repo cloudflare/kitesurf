@@ -13,6 +13,7 @@ use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
 use wave_layout::geometry::PhysicalRect;
 use wave_layout::query;
 use wave_layout::style_extract::{BoxStyle, OverflowMode, PositionKind};
+use wave_layout::sweep::IntrinsicProbe;
 use wave_layout::sweep::SweepProbe;
 use wave_layout::sweep::TableProbe;
 use wave_layout::{BoxId, LayoutEngine};
@@ -452,6 +453,15 @@ impl DomHandle {
         let mut doc = self.doc.borrow_mut();
         let doc = &mut *doc;
         TableProbe::new(&mut doc.layout, &doc.dom, &mut doc.text).into_report()
+    }
+
+    /// Compare DOM intrinsic widths with the old engine's measurement.
+    #[wasm_bindgen(js_name = "debugIntrinsicKernel")]
+    pub fn debug_intrinsic_kernel(&self) -> String {
+        self.ensure_layout();
+        let mut doc = self.doc.borrow_mut();
+        let doc = &mut *doc;
+        IntrinsicProbe::new(&mut doc.layout, &doc.dom, &mut doc.text).into_report()
     }
 
     #[wasm_bindgen(js_name = "debugDumpInlineLayouts")]

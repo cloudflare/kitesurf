@@ -31,10 +31,12 @@ use crate::{BoxId, FragmentId};
 pub use inner::{layout_block, measure_block};
 
 pub(crate) use inner::{
-    align_content_shift, cell_block_sizing, establishes_bfc, fits_content,
-    intrinsic_block_basis, clear_flags, logical_place, measure_orthogonal_block,
-    ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, relative_offset,
-    reproject_space, root_effective_mode_dir, solve_auto_margins,
+    align_content_shift, beside_floats, cell_block_sizing, establishes_bfc, explicit_block_size,
+    finalize_intrinsic, fits_content, inline_basis, intrinsic_block_basis, is_oof,
+    logical_block_extent, logical_inline_extent, resolve_edges, IntrinsicAccum, clear_flags,
+    logical_place, measure_orthogonal_block, ratio_block_from_inline, ratio_border_box,
+    ratio_inline_from_block, relative_offset, reproject_space, root_effective_mode_dir,
+    solve_auto_margins,
 };
 
 #[rustfmt::skip]
@@ -94,13 +96,13 @@ mod inner {
     }
 
     #[derive(Clone, Copy, Debug, Default)]
-    struct LogicalMargins { inline_start: Option<f32>, inline_end: Option<f32>, block_start: Option<f32>, block_end: Option<f32> }
+    pub(crate) struct LogicalMargins { pub(crate) inline_start: Option<f32>, pub(crate) inline_end: Option<f32>, pub(crate) block_start: Option<f32>, pub(crate) block_end: Option<f32> }
 
     #[derive(Clone, Copy, Debug, Default)]
-    struct LogicalResolved { padding: LogicalEdges, border: LogicalEdges, margin: LogicalMargins }
+    pub(crate) struct LogicalResolved { pub(crate) padding: LogicalEdges, pub(crate) border: LogicalEdges, pub(crate) margin: LogicalMargins }
 
     #[derive(Clone, Copy, Debug, Default)]
-    struct ResolvedEdges { padding: [f32; 4], border: [f32; 4], logical: LogicalResolved }
+    pub(crate) struct ResolvedEdges { pub(crate) padding: [f32; 4], pub(crate) border: [f32; 4], pub(crate) logical: LogicalResolved }
 
     fn margin_side_indices(mode: WritingMode, dir: Direction) -> (usize, usize, usize, usize) {
         let probe = PhysicalEdges { top: 0.0, right: 1.0, bottom: 2.0, left: 3.0 }.to_logical(mode, dir);
@@ -173,9 +175,9 @@ mod inner {
     const FIT_SLACK: f32 = 1e-3;
 
     #[derive(Clone, Copy, Debug, Default)]
-    struct IntrinsicAccum {
-        min: f32,
-        max: f32,
+    pub(crate) struct IntrinsicAccum {
+        pub(crate) min: f32,
+        pub(crate) max: f32,
         floats: [f32; 2],
         /// Smallest and largest size of the children that span all columns.
         spanning: [f32; 2],
@@ -183,7 +185,7 @@ mod inner {
 
     impl IntrinsicAccum {
         /// Add a child whose content and edges are `min` and `max` wide between its `margins`.
-        fn add(&mut self, style: &BoxStyle, margins: [f32; 2], min: f32, max: f32, beside: BesideFloats, dir: Direction) {
+        pub(crate) fn add(&mut self, style: &BoxStyle, margins: [f32; 2], min: f32, max: f32, beside: BesideFloats, dir: Direction) {
             let outer = margins[0] + margins[1];
             if style.spans_columns() {
                 self.clear(ClearSide::Both);
@@ -234,9 +236,9 @@ mod inner {
     /// How a child of a block sits next to the floats before it: its lines follow them, its own
     /// formatting context keeps clear of them, or its box runs under them.
     #[derive(Clone, Copy)]
-    enum BesideFloats { Line, Context, Overlap }
+    pub(crate) enum BesideFloats { Line, Context, Overlap }
 
-    fn beside_floats(kind: BoxKind, style: &BoxStyle) -> BesideFloats {
+    pub(crate) fn beside_floats(kind: BoxKind, style: &BoxStyle) -> BesideFloats {
         match kind {
             BoxKind::AnonymousBlock => BesideFloats::Line,
             BoxKind::Block if !establishes_bfc(style, style.is_multicol()) => BesideFloats::Overlap,
@@ -258,7 +260,7 @@ mod inner {
         if kind == BoxKind::TableCell && space.quirks_mode { BoxSizing::BorderBox } else { style.box_sizing }
     }
 
-    fn explicit_block_size(style: &BoxStyle, space: &ConstraintSpace, pb_block: f32, mode: WritingMode) -> Option<f32> {
+    pub(crate) fn explicit_block_size(style: &BoxStyle, space: &ConstraintSpace, pb_block: f32, mode: WritingMode) -> Option<f32> {
         let basis = height_basis(space);
         let (size, min, max) = if mode.is_vertical() {
             (style.width, style.min_width, style.max_width)
@@ -1962,12 +1964,12 @@ mod inner {
         (mode, dir)
     }
 
-    fn is_oof(style: &BoxStyle) -> bool { matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) }
+    pub(crate) fn is_oof(style: &BoxStyle) -> bool { matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) }
     fn clips_overflow(style: &BoxStyle) -> bool { style.overflow_x != OverflowMode::Visible || style.overflow_y != OverflowMode::Visible || style.clips_paint_contain() || style.has_contain_cb() }
-    fn inline_basis(space: &ConstraintSpace) -> f32 { space.pct_inline.unwrap_or(space.available.inline).max(0.0) }
+    pub(crate) fn inline_basis(space: &ConstraintSpace) -> f32 { space.pct_inline.unwrap_or(space.available.inline).max(0.0) }
     fn height_basis(space: &ConstraintSpace) -> Option<f32> { if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { space.pct_block } }
 
-    fn resolve_edges(style: &BoxStyle, basis: f32, mode: WritingMode, dir: Direction) -> ResolvedEdges {
+    pub(crate) fn resolve_edges(style: &BoxStyle, basis: f32, mode: WritingMode, dir: Direction) -> ResolvedEdges {
         let padding = style.padding.map(|value| value.resolve_or_zero(Some(basis)).max(0.0));
         let border = style.border.map(|value| value.max(0.0));
         let margin = style.margin.map(|value| value.resolve(Some(basis)));
@@ -1996,10 +1998,10 @@ mod inner {
         PhysicalEdges { top: values[0], right: values[1], bottom: values[2], left: values[3] }
     }
 
-    fn logical_inline_extent(edges: &ResolvedEdges) -> f32 {
+    pub(crate) fn logical_inline_extent(edges: &ResolvedEdges) -> f32 {
         edges.logical.padding.inline_start + edges.logical.padding.inline_end + edges.logical.border.inline_start + edges.logical.border.inline_end
     }
-    fn logical_block_extent(edges: &ResolvedEdges) -> f32 {
+    pub(crate) fn logical_block_extent(edges: &ResolvedEdges) -> f32 {
         edges.logical.padding.block_start + edges.logical.padding.block_end + edges.logical.border.block_start + edges.logical.border.block_end
     }
 
@@ -2237,7 +2239,7 @@ mod inner {
         }
     }
 
-    fn finalize_intrinsic(style: &BoxStyle, basis: Option<f32>, pb_inline: f32, mut accum: IntrinsicAccum, mode: WritingMode, ignore_inline_style: bool) -> IntrinsicSizes {
+    pub(crate) fn finalize_intrinsic(style: &BoxStyle, basis: Option<f32>, pb_inline: f32, mut accum: IntrinsicAccum, mode: WritingMode, ignore_inline_style: bool) -> IntrinsicSizes {
         let inline_style = if mode.is_vertical() { style.height } else { style.width };
         let min_inline = if mode.is_vertical() { style.min_height } else { style.min_width };
         let max_inline = if mode.is_vertical() { style.max_height } else { style.max_width };
