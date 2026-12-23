@@ -194,11 +194,17 @@ impl Sweep<'_, '_> {
         );
         let mut used = resolve_in(&style, inline, height_basis, style.direction, None);
         used.width = width;
+        let flex = style.display == DisplayMode::InlineFlex;
         if matches!(
             style.display,
-            DisplayMode::InlineFlex | DisplayMode::InlineGrid | DisplayMode::InlineTable
+            DisplayMode::InlineGrid | DisplayMode::InlineTable
         ) {
-            return Err("inline-container".to_string());
+            let reason = if style.display == DisplayMode::InlineGrid {
+                "inline-grid"
+            } else {
+                "inline-table"
+            };
+            return Err(reason.to_string());
         }
         let line = &self.styles.get(line_style).style.clone();
         let mut space = self.atomic_space(line, inline, height_basis);
@@ -221,8 +227,17 @@ impl Sweep<'_, '_> {
         space.definite_block = !auto;
         space.replaced_block = None;
         space.annotation_space = 0.0;
-        self.work.roots.push(space);
-        let laid = self.nested(node, style_id, parent, used);
+        self.work.roots.push(space.clone());
+        let laid = if flex {
+            let id = self
+                .islands
+                .layout
+                .box_id(node)
+                .ok_or("missing".to_string())?;
+            self.container(id, parent, used, &space)
+        } else {
+            self.nested(node, style_id, parent, used)
+        };
         self.work.roots.pop();
         let record = laid?;
         let root = self
@@ -322,8 +337,9 @@ impl Sweep<'_, '_> {
             let mark = self.records.mark();
             match self.inline_atomic(node, style_id, parent, inline, height_basis, line_style) {
                 Ok(found) => out.push(found),
-                Err(_) => {
+                Err(reason) => {
                     self.records.rollback(mark);
+                    self.records.stats.leaf(format!("atomic:{reason}"));
                     out.push(self.atomic_leaf(node, parent, inline, height_basis, line_style)?);
                 }
             }
