@@ -50,18 +50,14 @@ impl Request {
     }
 }
 
-/// By box index: the last pass in which something was the case, or zero.
+/// By box id: the last pass in which something was the case.
 /// It counts for as long as the box is clean, like the answers in the measure cache.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Marks(Vec<u32>);
+pub(super) struct Marks(FxHashMap<BoxId, u32>);
 
 impl Marks {
     pub(super) fn set(&mut self, id: BoxId, pass: u32) {
-        let index = id.index() as usize;
-        if self.0.len() <= index {
-            self.0.resize(index + 1, 0);
-        }
-        self.0[index] = pass.max(1);
+        self.0.insert(id, pass.max(1));
     }
 
     pub(super) fn clear(&mut self, id: BoxId) {
@@ -71,8 +67,9 @@ impl Marks {
     }
 
     pub(super) fn is_set(&self, id: BoxId, valid_from: u32) -> bool {
-        let pass = self.0.get(id.index() as usize).copied().unwrap_or(0);
-        pass != 0 && pass >= valid_from
+        self.0
+            .get(&id)
+            .is_some_and(|&pass| pass != 0 && pass >= valid_from)
     }
 
     pub(super) fn keep_boxes(
@@ -80,12 +77,17 @@ impl Marks {
         new_id: impl Fn(BoxId) -> Option<BoxId>,
         valid_from: impl Fn(BoxId) -> u32,
     ) {
-        for (index, pass) in (0u32..).zip(std::mem::take(&mut self.0)) {
-            let id = BoxId::from_index(index).filter(|&id| pass != 0 && pass >= valid_from(id));
-            if let Some(new) = id.and_then(&new_id) {
-                self.set(new, pass);
-            }
-        }
+        let old = std::mem::take(&mut self.0);
+        self.0 = old
+            .into_iter()
+            .filter_map(|(id, pass)| {
+                let pass = pass.max(1);
+                if pass < valid_from(id) {
+                    return None;
+                }
+                Some((new_id(id)?, pass))
+            })
+            .collect();
     }
 }
 
@@ -158,6 +160,21 @@ impl Requests {
             asked.retain(|request| request.pass >= valid_from(id));
             !asked.is_empty()
         });
+    }
+
+    /// Drop questions that a dirty box has made stale, give back SmallVec slack, and shrink the
+    /// map when it holds too much room for its entries.
+    pub(super) fn finish_pass(&mut self, valid_from: impl Fn(BoxId) -> u32) {
+        self.by_box.retain(|&id, asked| {
+            asked.retain(|request| request.pass >= valid_from(id));
+            !asked.is_empty()
+        });
+        for asked in self.by_box.values_mut() {
+            if asked.capacity() > 1 && asked.capacity() > asked.len() {
+                asked.shrink_to_fit();
+            }
+        }
+        super::shrink_map(&mut self.by_box);
     }
 
     /// Move the questions of boxes to their new ids. A box without one is laid out again, and so
