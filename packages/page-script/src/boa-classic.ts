@@ -16,7 +16,8 @@ export function globalizeForBoa(source: string): string {
   const copies = scan.names
     .filter((name) => !skipped.has(name))
     .map(
-      (name) => `try { if (typeof ${name} !== "undefined") window.${name} = ${name}; } catch (e) {}`,
+      (name) =>
+        `try { if (typeof ${name} !== "undefined") window.${name} = ${name}; } catch (e) {}`,
     );
   return copies.length === 0 ? source : `${source}\n${copies.join("\n")}\n`;
 }
