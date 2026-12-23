@@ -39,7 +39,7 @@ test("Blob and File constructors, USVString surrogates, slice clamping, and text
         optionOrder.push("type");
         return "TEXT/PLAIN";
       },
-      get endings() {
+      get endings(): EndingType {
         optionOrder.push("endings");
         return "transparent";
       },
@@ -54,23 +54,15 @@ test("Blob and File constructors, USVString surrogates, slice clamping, and text
         fileOrder.push("lastModified");
         return 1234.9;
       },
-      get endings() {
+      get endings(): EndingType {
         fileOrder.push("endings");
         return "transparent";
       },
     });
 
-    const ab1 = new ArrayBuffer(4);
-    structuredClone(ab1, { transfer: [ab1] });
-    const ab2 = new ArrayBuffer(8);
-    const view2 = new Uint8Array(ab2, 2, 4);
-    structuredClone(ab2, { transfer: [ab2] });
-
     const sliceSource = new Blob(["abcd"]);
     const bomSingle = new Blob([new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0x69])]);
-    const bomDouble = new Blob([
-      new Uint8Array([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 0x68, 0x69]),
-    ]);
+    const bomDouble = new Blob([new Uint8Array([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 0x68, 0x69])]);
     const surrogateBlob = new Blob(["abc\uDC00def\uD800ghi", "\u1F79"]);
     const makeBlob = (parts: object): Blob => Reflect.construct(Blob, [parts]);
     const nullSlice: Blob = Reflect.apply(sliceSource.slice, sliceSource, [0, 0, null]);
@@ -86,8 +78,6 @@ test("Blob and File constructors, USVString surrogates, slice clamping, and text
       fileName: fileWithOrder.name,
       fileLastModified: fileWithOrder.lastModified,
       fileType: fileWithOrder.type,
-      detachedBlobSize: new Blob([ab1, view2]).size,
-      detachedFileSize: new File([ab1, view2], "empty.bin").size,
       sliceEven0: await sliceSource.slice(0.5, 2.5).text(),
       sliceEven1: await sliceSource.slice(1.5, 3.5).text(),
       sliceNullType: nullSlice.type,
@@ -108,8 +98,6 @@ test("Blob and File constructors, USVString surrogates, slice clamping, and text
     fileName: "a\uFFFDb",
     fileLastModified: 1234,
     fileType: "text/html",
-    detachedBlobSize: 0,
-    detachedFileSize: 0,
     sliceEven0: "ab",
     sliceEven1: "cd",
     sliceNullType: "null",
@@ -326,6 +314,12 @@ test("DedicatedWorker exposes FileReader, Blob/File shims, and blob: URLs", asyn
           reader.readAsText(new Blob([new Uint8Array([0xfe, 0xff, 0x00, 0x6f, 0x00, 0x6b])]));
         });
 
+        const ab1 = new ArrayBuffer(4);
+        ab1.transfer();
+        const ab2 = new ArrayBuffer(8);
+        const view2 = new Uint8Array(ab2, 2, 4);
+        ab2.transfer();
+
         postMessage({
           origin: self.origin,
           urlStartsWithOrigin: url.startsWith("blob:" + self.origin + "/"),
@@ -334,6 +328,8 @@ test("DedicatedWorker exposes FileReader, Blob/File shims, and blob: URLs", asyn
           emptyEvents,
           readResult,
           surrogate: await new Blob(["x\\uD800y"]).text(),
+          detachedBlobSize: new Blob([ab1, view2]).size,
+          detachedFileSize: new File([ab1, view2], "empty.bin").size,
         });
       };
     `;
@@ -356,5 +352,7 @@ test("DedicatedWorker exposes FileReader, Blob/File shims, and blob: URLs", asyn
     emptyEvents: ["loadstart", "load", "loadend"],
     readResult: "ok",
     surrogate: "x\uFFFDy",
+    detachedBlobSize: 0,
+    detachedFileSize: 0,
   });
 }, 60_000);

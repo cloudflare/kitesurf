@@ -4140,7 +4140,7 @@ export function installGlobals(
       const constructor: unknown = built ? Reflect.get(built, name) : undefined;
       if (typeof constructor === "function") ksGlobalByKey[name] = constructor;
     }
-    installBlobShim();
+    installBlobShim(ks_bridge_buffer_bytes);
     try {
       installWebSocketFacade();
     } catch {}

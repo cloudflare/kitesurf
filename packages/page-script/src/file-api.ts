@@ -13,8 +13,17 @@ import {
 import { ksEventCtors, ksGlobal, ksGlobalByKey, state } from "./state.ts";
 
 type BlobPartValue = Blob | ArrayBuffer | ArrayBufferView | string;
+type BufferBytesBridge = (value: unknown) => Uint8Array | undefined;
 type FileReaderMode = "text" | "arrayBuffer" | "dataURL" | "binaryString";
-type HandlerSlot = { fn: object; wrapper: (this: EventTarget, event: Event) => void };
+type EventLike = { preventDefault(): void };
+type ShimEventTarget = InstanceType<typeof ksGlobal.EventTarget>;
+
+interface EventTargetLike {
+  addEventListener(type: string, listener: (event: EventLike) => void): void;
+  removeEventListener(type: string, listener: (event: EventLike) => void): void;
+}
+
+type HandlerSlot = { fn: object; wrapper: (this: EventTargetLike, event: EventLike) => void };
 
 interface ParsedBlobOptions {
   endings: "transparent" | "native";
@@ -49,7 +58,7 @@ const eventHandlerSlots = new WeakMap<object, Map<string, HandlerSlot>>();
 // it in registration order with target and currentTarget set. [LegacyTreatNonObjectAsNull] keeps
 // a non-callable object in the slot, which then does nothing when the event fires.
 export function defineEventHandlerAttributes(
-  brand: abstract new (...args: never[]) => EventTarget,
+  brand: abstract new (...args: never[]) => EventTargetLike,
   types: readonly string[],
 ): void {
   for (const type of types) {
@@ -79,7 +88,7 @@ export function defineEventHandlerAttributes(
           slots = new Map();
           eventHandlerSlots.set(this, slots);
         }
-        const wrapper = function (this: EventTarget, event: Event): void {
+        const wrapper = function (this: EventTargetLike, event: EventLike): void {
           const fn = eventHandlerSlots.get(this)?.get(type)?.fn;
           if (typeof fn !== "function") return;
           if (Reflect.apply(fn, this, [event]) === false) event.preventDefault();
@@ -155,7 +164,11 @@ function clampLongLong(value: unknown): number {
   return rounded === 0 ? 0 : rounded;
 }
 
-function convertBlobPart(item: unknown, nativeBlob: typeof Blob): BlobPartValue {
+function convertBlobPart(
+  item: unknown,
+  nativeBlob: typeof Blob,
+  bridgeBufferBytes?: BufferBytesBridge,
+): BlobPartValue {
   if (item instanceof nativeBlob) return item;
   if (item instanceof ArrayBuffer) {
     return item.detached ? new Uint8Array(0) : item;
@@ -166,6 +179,10 @@ function convertBlobPart(item: unknown, nativeBlob: typeof Blob): BlobPartValue 
     }
     return item;
   }
+  if (bridgeBufferBytes && isObjectLike(item)) {
+    const bridged = bridgeBufferBytes(item);
+    if (bridged !== undefined) return bridged;
+  }
   return toUsvString(toDomString(item));
 }
 
@@ -174,6 +191,7 @@ function convertBlobParts(
   input: unknown,
   ctorName: string,
   nativeBlob: typeof Blob,
+  bridgeBufferBytes?: BufferBytesBridge,
 ): BlobPartValue[] {
   if (!isObjectLike(input)) {
     throw new TypeError(
@@ -192,22 +210,18 @@ function convertBlobParts(
   }
   const nextMethod: unknown = Reflect.get(iterator, "next", iterator);
   if (typeof nextMethod !== "function") {
-    throw new TypeError(
-      `Failed to construct '${ctorName}': Iterator has no callable next method.`,
-    );
+    throw new TypeError(`Failed to construct '${ctorName}': Iterator has no callable next method.`);
   }
   const parts: BlobPartValue[] = [];
   let done = false;
   while (!done) {
     const step: unknown = Reflect.apply(nextMethod, iterator, []);
     if (!isObjectLike(step)) {
-      throw new TypeError(
-        `Failed to construct '${ctorName}': Iterator result is not an object.`,
-      );
+      throw new TypeError(`Failed to construct '${ctorName}': Iterator result is not an object.`);
     }
     done = Boolean(Reflect.get(step, "done", step));
     if (!done) {
-      parts.push(convertBlobPart(Reflect.get(step, "value", step), nativeBlob));
+      parts.push(convertBlobPart(Reflect.get(step, "value", step), nativeBlob, bridgeBufferBytes));
     }
   }
   return parts;
@@ -271,7 +285,7 @@ function definePrototypeConstructor(prototype: object, ctor: object, interfaceNa
   }
 }
 
-export function installBlobShim(): void {
+export function installBlobShim(bridgeBufferBytes?: BufferBytesBridge): void {
   const nativeBlob = ksGlobal.Blob;
   if (typeof nativeBlob !== "function") return;
   const nativeFile = ksGlobal.File;
@@ -337,7 +351,7 @@ export function installBlobShim(): void {
     construct(target, args, newTarget): Blob {
       const parts =
         args.length >= 1 && args[0] !== undefined
-          ? convertBlobParts(args[0], "Blob", nativeBlob)
+          ? convertBlobParts(args[0], "Blob", nativeBlob, bridgeBufferBytes)
           : [];
       const options = parseBlobOptions(args[1], "Blob");
       const instance: Blob = Reflect.construct(target, [parts, options], newTarget);
@@ -356,7 +370,7 @@ export function installBlobShim(): void {
             `Failed to construct 'File': 2 arguments required, but only ${args.length} present.`,
           );
         }
-        const parts = convertBlobParts(args[0], "File", nativeBlob);
+        const parts = convertBlobParts(args[0], "File", nativeBlob, bridgeBufferBytes);
         const fileName = toUsvString(toDomString(args[1]));
         const options = parseFileOptions(args[2]);
         const instance: File = Reflect.construct(target, [parts, fileName, options], newTarget);
@@ -456,9 +470,9 @@ export function installFileReader(): void {
     return readerState;
   };
 
-  const fireEvent = (target: EventTarget, type: string, detail?: ProgressDetail): void => {
+  const fireEvent = (target: ShimEventTarget, type: string, detail?: ProgressDetail): void => {
     const EventCtor = ksEventCtors.Event ?? ksGlobal.Event;
-    let event: Event;
+    let event: InstanceType<typeof EventCtor>;
     try {
       event = new EventCtor(type, { bubbles: false, cancelable: false });
       if (detail) Object.assign(event, detail);
@@ -471,7 +485,7 @@ export function installFileReader(): void {
   };
 
   const startRead = (
-    reader: EventTarget,
+    reader: ShimEventTarget,
     readerState: FileReaderState,
     blob: unknown,
     mode: FileReaderMode,
