@@ -3948,6 +3948,20 @@ fn calc_size_value(
         px: value.sum.px,
         pct: value.sum.pct,
     };
+    // `calc-size(<keyword>, size)` is that keyword.
+    if (data.size_coeff, data.px, data.pct) == (1.0, 0.0, 0.0) {
+        let keyword = match basis {
+            CalcSizeBasis::Auto => Some(LengthPctAuto::Auto),
+            CalcSizeBasis::MinContent => Some(LengthPctAuto::MinContent),
+            CalcSizeBasis::MaxContent => Some(LengthPctAuto::MaxContent),
+            CalcSizeBasis::FitContent => Some(LengthPctAuto::FitContent),
+            CalcSizeBasis::Stretch => Some(LengthPctAuto::Stretch),
+            CalcSizeBasis::LengthPct(_) => None,
+        };
+        if let Some(keyword) = keyword {
+            return keyword;
+        }
+    }
     intern_calc_size(data).map_or(LengthPctAuto::Auto, |index| LengthPctAuto::CalcSize {
         index,
     })
