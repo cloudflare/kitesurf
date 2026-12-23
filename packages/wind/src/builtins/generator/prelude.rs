@@ -5,28 +5,21 @@
 //! JS prelude for the Iterator constructor, generator prototypes, and async generator shims.
 
 pub(super) const ITERATOR_PRELUDE: &str = r#"
-var __ks_generator_function_impl;
-var __ks_async_generator_function_impl;
 var __ks_set_iterator_ctor;
 var __ks_async_func_proto;
 (function() {
   "use strict";
-  var functionApply = null;
+  var functionApply = Function.prototype.apply;
   function reflectApply(fn, thisArg, args) {
-    if (functionApply === null) { functionApply = Function.prototype.apply; }
     return functionApply.call(fn, thisArg, args);
   }
   function isObject(v) { return v !== null && (typeof v === "object" || typeof v === "function"); }
   function isCallable(v) { return typeof v === "function"; }
-  var originalGetPrototypeOf = Object.getPrototypeOf;
-  var setFunctionSource = __ks_set_function_source;
   var markNonConstructible = __ks_mark_non_constructible;
   var originalGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   var originalDefineProperty = Object.defineProperty;
   var originalSetPrototypeOf = Object.setPrototypeOf;
-  var originalReflectSet = null;
-  var originalReflectDelete = null;
-  var globalEval = eval;
+  var TypeErrorCtor = TypeError;
   var slotGet = __ks_slot_get;
   var slotSet = __ks_slot_set;
   var intrinsicsKind = 3;
@@ -45,14 +38,9 @@ var __ks_async_func_proto;
     originalDefineProperty(obj, name, {value: fn, writable: true, enumerable: false, configurable: true});
     return fn;
   }
-  function symbolMethod(obj, sym, fn, name, length) {
-    nonCtor(fn, name, length);
-    originalDefineProperty(obj, sym, {value: fn, writable: true, enumerable: false, configurable: true});
-    return fn;
-  }
   function Iterator() {
     if (new.target === undefined || (new.target === Iterator && arguments.length === 0)) {
-      throw new TypeError("Iterator is not callable or constructible");
+      throw new TypeErrorCtor("Iterator is not callable or constructible");
     }
   }
   var proto = {};
@@ -61,9 +49,9 @@ var __ks_async_func_proto;
   meta(Iterator, "Iterator", 0);
   function weirdSetter(home, key) {
     return function(value) {
-      if (!isObject(this)) { throw new TypeError("Iterator prototype setter requires an object"); }
-      if (this === home) { throw new TypeError("cannot set property on Iterator.prototype"); }
-      var d = Object.getOwnPropertyDescriptor(this, key);
+      if (!isObject(this)) { throw new TypeErrorCtor("Iterator prototype setter requires an object"); }
+      if (this === home) { throw new TypeErrorCtor("cannot set property on Iterator.prototype"); }
+      var d = originalGetOwnPropertyDescriptor(this, key);
       if (d === undefined) {
         originalDefineProperty(this, key, {value: value, writable: true, enumerable: true, configurable: true});
       } else { this[key] = value; }
@@ -79,21 +67,12 @@ var __ks_async_func_proto;
     set: nonCtor(weirdSetter(proto, Symbol.toStringTag), "set [Symbol.toStringTag]", 1),
     enumerable: false, configurable: true
   });
-  symbolMethod(proto, Symbol.iterator, function() { return this; }, "[Symbol.iterator]", 0);
-  symbolMethod(proto, Symbol.dispose, function() {
-    var ret = this["return"];
-    if (ret !== undefined && ret !== null) {
-      if (typeof ret !== "function") { throw new TypeError("iterator return is not callable"); }
-      reflectApply(ret, this, []);
-    }
-    return undefined;
-  }, "[Symbol.dispose]", 0);
   var generatorProto = Object.create(proto);
   originalDefineProperty(generatorProto, Symbol.toStringTag, {value: "Generator", writable: false, enumerable: false, configurable: true});
   function tryGet(obj, key) { try { return [true, obj[key]]; } catch (e) { return [false, e]; } }
   var generatorFuncProto = Object.create(Function.prototype);
   function GeneratorFunction() {
-    return buildDynamicGeneratorFunction(1, arguments, new.target);
+    return __ks_build_dynamic_generator_function(1, arguments, new.target);
   }
   meta(GeneratorFunction, "GeneratorFunction", 1);
   originalDefineProperty(GeneratorFunction, "prototype", {value: generatorFuncProto, writable: false, enumerable: false, configurable: false});
@@ -102,26 +81,11 @@ var __ks_async_func_proto;
   originalDefineProperty(generatorFuncProto, Symbol.toStringTag, {value: "GeneratorFunction", writable: false, enumerable: false, configurable: true});
   originalDefineProperty(generatorProto, "constructor", {value: generatorFuncProto, writable: false, enumerable: false, configurable: true});
   var asyncIterProto = {};
-  symbolMethod(asyncIterProto, Symbol.asyncIterator, function() { return this; }, "[Symbol.asyncIterator]", 0);
-  symbolMethod(asyncIterProto, Symbol.asyncDispose, function() {
-    var owner = this;
-    return new Promise(function(resolve, reject) {
-      var method;
-      try { method = owner["return"]; } catch (e) { reject(e); return; }
-      if (method === undefined || method === null) { resolve(undefined); return; }
-      if (typeof method !== "function") { reject(new TypeError("iterator return is not callable")); return; }
-      var result;
-      try { result = reflectApply(method, owner, []); } catch (e) { reject(e); return; }
-      var wrapped;
-      try { wrapped = Promise.resolve(result); } catch (e) { reject(e); return; }
-      wrapped.then(function() { resolve(undefined); }, reject);
-    });
-  }, "[Symbol.asyncDispose]", 0);
   var asyncGenProto = Object.create(asyncIterProto);
   originalDefineProperty(asyncGenProto, Symbol.toStringTag, {value: "AsyncGenerator", writable: false, enumerable: false, configurable: true});
   var asyncGenFuncProto = Object.create(Function.prototype);
   function AsyncGeneratorFunction() {
-    return buildDynamicGeneratorFunction(2, arguments, new.target);
+    return __ks_build_dynamic_generator_function(2, arguments, new.target);
   }
   meta(AsyncGeneratorFunction, "AsyncGeneratorFunction", 1);
   originalDefineProperty(AsyncGeneratorFunction, "prototype", {value: asyncGenFuncProto, writable: false, enumerable: false, configurable: false});
@@ -131,7 +95,7 @@ var __ks_async_func_proto;
   originalDefineProperty(asyncGenProto, "constructor", {value: asyncGenFuncProto, writable: false, enumerable: false, configurable: true});
   var asyncFuncProto = Object.create(Function.prototype);
   function AsyncFunction() {
-    return buildDynamicGeneratorFunction(3, arguments, new.target);
+    return __ks_build_dynamic_generator_function(3, arguments, new.target);
   }
   meta(AsyncFunction, "AsyncFunction", 1);
   originalSetPrototypeOf(AsyncFunction, Function);
@@ -140,6 +104,39 @@ var __ks_async_func_proto;
   originalDefineProperty(asyncFuncProto, Symbol.toStringTag, {value: "AsyncFunction", writable: false, enumerable: false, configurable: true});
   __ks_async_func_proto = asyncFuncProto;
   var asyncFromSyncProto = Object.create(asyncIterProto);
+  var currentRecord = {
+    objectProto: Object.prototype,
+    functionProto: Function.prototype,
+    iteratorProto: proto,
+    generatorProto: generatorProto,
+    generatorFuncProto: generatorFuncProto,
+    asyncIterProto: asyncIterProto,
+    asyncGenProto: asyncGenProto,
+    asyncGenFuncProto: asyncGenFuncProto,
+    asyncFuncProto: asyncFuncProto
+  };
+  slotSet(Function.prototype, intrinsicsKind, currentRecord);
+  __ks_set_iterator_ctor = function(ctor) { Iterator = ctor; };
+  try {
+    var arrayIter = Object.getPrototypeOf([][Symbol.iterator]());
+    if (Object.getPrototypeOf(arrayIter) !== proto) { Object.setPrototypeOf(arrayIter, proto); }
+  } catch (e) {}
+  var shared = [proto, isObject, isCallable, reflectApply, method, slotGet, slotSet, Object.create, __ks_proposals];
+  return [Iterator, proto, generatorProto, asyncGenProto, asyncFromSyncProto, AsyncGeneratorFunction, tryGet, meta, currentRecord, shared];
+})()"#;
+
+/// The helper bodies of the iterator prelude, compiled when one of them is first called.
+pub(super) const ITERATOR_HELPERS: &str = r#"(function(
+  shared, currentRecord, functionApply, getPrototypeOf, getOwnPropertyDescriptor,
+  defineProperty, setPrototypeOf, PromiseCtor, promiseResolveIntrinsic, promiseThenIntrinsic,
+  TypeErrorCtor, ProxyCtor, reflectConstruct, reflectSet, reflectDelete, StringCtor, globalEval,
+  promiseResolve, promiseThen, promiseCapability, setFunctionSource
+) {
+  "use strict";
+  var slotGet = shared[5];
+  var intrinsicsKind = 3;
+  function reflectApply(fn, thisArg, args) { return functionApply.call(fn, thisArg, args); }
+  function isObject(v) { return v !== null && (typeof v === "object" || typeof v === "function"); }
   function afsClose(iterator) {
     try {
       var ret = iterator["return"];
@@ -160,7 +157,7 @@ var __ks_async_func_proto;
       return;
     }
     var valueWrapper;
-    try { valueWrapper = __ks_promise_resolve(value); }
+    try { valueWrapper = promiseResolve(value); }
     catch (e) {
       if (done === false && closeOnRejection) { afsClose(rec.iterator); }
       cap.reject(e);
@@ -171,21 +168,21 @@ var __ks_async_func_proto;
       if (done === false && closeOnRejection) { afsClose(rec.iterator); }
       throw e;
     };
-    __ks_promise_then(valueWrapper, onFulfilled, onRejected, cap);
+    promiseThen(valueWrapper, onFulfilled, onRejected, cap);
   }
   function afsStep(target, op, arg, hasArg) {
     var rec = slotGet(target, 2);
     if (rec === undefined) {
-      var bad = __ks_promise_capability();
-      bad.reject(new TypeError("AsyncFromSyncIterator method called on incompatible receiver"));
+      var bad = promiseCapability();
+      bad.reject(new TypeErrorCtor("AsyncFromSyncIterator method called on incompatible receiver"));
       return bad.promise;
     }
-    var cap = __ks_promise_capability();
+    var cap = promiseCapability();
     var method;
     if (op === "next") {
       method = rec.next;
       if (typeof method !== "function") {
-        cap.reject(new TypeError("iterator next is not callable"));
+        cap.reject(new TypeErrorCtor("iterator next is not callable"));
         return cap.promise;
       }
     } else {
@@ -201,82 +198,61 @@ var __ks_async_func_proto;
         catch (e) { cap.reject(e); return cap.promise; }
         if (close !== undefined && close !== null) {
           if (typeof close !== "function") {
-            cap.reject(new TypeError("iterator return is not callable"));
+            cap.reject(new TypeErrorCtor("iterator return is not callable"));
             return cap.promise;
           }
           var closeResult;
           try { closeResult = reflectApply(close, rec.iterator, []); }
           catch (e) { cap.reject(e); return cap.promise; }
           if (!isObject(closeResult)) {
-            cap.reject(new TypeError("iterator return result is not an object"));
+            cap.reject(new TypeErrorCtor("iterator return result is not an object"));
             return cap.promise;
           }
         }
-        cap.reject(new TypeError("iterator throw is not callable"));
+        cap.reject(new TypeErrorCtor("iterator throw is not callable"));
         return cap.promise;
       }
       if (typeof method !== "function") {
-        cap.reject(new TypeError("iterator method is not callable"));
+        cap.reject(new TypeErrorCtor("iterator method is not callable"));
         return cap.promise;
       }
     }
     var result;
     try { result = reflectApply(method, rec.iterator, hasArg ? [arg] : []); }
     catch (e) { cap.reject(e); return cap.promise; }
-    if (!isObject(result)) { cap.reject(new TypeError("iterator result is not an object")); return cap.promise; }
+    if (!isObject(result)) { cap.reject(new TypeErrorCtor("iterator result is not an object")); return cap.promise; }
     afsContinuation(rec, result, cap, op !== "return");
     return cap.promise;
   }
-  function createAsyncFromSyncIterator(iterator, next) {
-    var wrapper = Object.create(asyncFromSyncProto);
-    slotSet(wrapper, 2, {iterator: iterator, next: next, done: false});
-    return wrapper;
-  }
-  method(asyncFromSyncProto, "next", function() { return afsStep(this, "next", arguments[0], arguments.length > 0); }, 1);
-  method(asyncFromSyncProto, "return", function() { return afsStep(this, "return", arguments[0], arguments.length > 0); }, 1);
-  method(asyncFromSyncProto, "throw", function() { return afsStep(this, "throw", arguments[0], arguments.length > 0); }, 1);
-  var currentRecord = {
-    objectProto: Object.prototype,
-    functionProto: Function.prototype,
-    iteratorProto: proto,
-    generatorProto: generatorProto,
-    generatorFuncProto: generatorFuncProto,
-    asyncIterProto: asyncIterProto,
-    asyncGenProto: asyncGenProto,
-    asyncGenFuncProto: asyncGenFuncProto,
-    asyncFuncProto: asyncFuncProto
-  };
-  slotSet(Function.prototype, intrinsicsKind, currentRecord);
   function realmRecordFor(value) {
-    var proto = originalGetPrototypeOf(value);
+    var proto = getPrototypeOf(value);
     while (proto !== null && proto !== undefined) {
       var rec = slotGet(proto, intrinsicsKind);
       if (rec !== undefined) { return rec; }
-      proto = originalGetPrototypeOf(proto);
+      proto = getPrototypeOf(proto);
     }
     return currentRecord;
   }
   function reflectSetValue(target, key, value) {
-    if (originalReflectSet === null) { originalReflectSet = Reflect.set; }
-    return originalReflectSet(target, key, value);
+    return reflectSet(target, key, value);
   }
   function reflectDeleteKey(target, key) {
-    if (originalReflectDelete === null) { originalReflectDelete = Reflect.deleteProperty; }
-    return originalReflectDelete(target, key);
+    return reflectDelete(target, key);
   }
+  function DummyProxyCtor() {}
   function makeDescriptorProxy(target) {
     var deletedName = false;
     var deletedLength = false;
     function isKey(k) { return k === "name" || k === "length"; }
     function hidden(k) { return (k === "name" && deletedName) || (k === "length" && deletedLength); }
-    return new Proxy(target, {
+    return reflectConstruct(ProxyCtor, [target, {
       get: function(t, k) {
-        if (k === "caller" || k === "arguments") { throw new TypeError("restricted function property access"); }
+        if (k === "caller" || k === "arguments") { throw new TypeErrorCtor("restricted function property access"); }
         return t[k];
       },
       getOwnPropertyDescriptor: function(t, k) {
         if (isKey(k) && hidden(k)) { return undefined; }
-        return originalGetOwnPropertyDescriptor(t, k);
+        return getOwnPropertyDescriptor(t, k);
       },
       deleteProperty: function(t, k) {
         if (k === "name") { deletedName = true; return true; }
@@ -288,20 +264,20 @@ var __ks_async_func_proto;
         return k in t;
       },
       set: function(t, k, v) {
-        if (k === "caller" || k === "arguments") { throw new TypeError("restricted function property access"); }
+        if (k === "caller" || k === "arguments") { throw new TypeErrorCtor("restricted function property access"); }
         if (isKey(k)) { return false; }
         return reflectSetValue(t, k, v);
       }
-    });
+    }], DummyProxyCtor);
   }
   function buildDynamicGeneratorFunction(kind, args, newTarget) {
     var body = "";
     var params = "";
     var count = args.length;
     if (count > 0) {
-      body = String(args[count - 1]);
+      body = StringCtor(args[count - 1]);
       var parts = [];
-      for (var i = 0; i < count - 1; i++) { parts.push(String(args[i])); }
+      for (var i = 0; i < count - 1; i++) { parts.push(StringCtor(args[i])); }
       params = parts.join(",");
     }
     var prefix = kind === 3 ? "async function anonymous(" : kind === 2 ? "async function* anonymous(" : "function* anonymous(";
@@ -318,27 +294,48 @@ var __ks_async_func_proto;
       }
     }
     var genProto = kind === 2 ? currentRecord.asyncGenProto : kind === 1 ? currentRecord.generatorProto : null;
-    originalSetPrototypeOf(fn, genFuncProto);
+    setPrototypeOf(fn, genFuncProto);
     setFunctionSource(fn, source);
-    if (kind !== 3 && isObject(fn.prototype)) { originalSetPrototypeOf(fn.prototype, genProto); }
+    if (kind !== 3 && isObject(fn.prototype)) { setPrototypeOf(fn.prototype, genProto); }
     var paramLength = 0;
     if (params !== "") {
       var probe = globalEval("(function(" + params + "\n){})");
-      var desc = originalGetOwnPropertyDescriptor(probe, "length");
+      var desc = getOwnPropertyDescriptor(probe, "length");
       if (desc !== undefined) { paramLength = desc.value; }
     }
-    originalDefineProperty(fn, "name", {value: "anonymous", writable: false, enumerable: false, configurable: true});
-    originalDefineProperty(fn, "length", {value: paramLength, writable: false, enumerable: false, configurable: true});
+    defineProperty(fn, "name", {value: "anonymous", writable: false, enumerable: false, configurable: true});
+    defineProperty(fn, "length", {value: paramLength, writable: false, enumerable: false, configurable: true});
     var wrapped = makeDescriptorProxy(fn);
     return wrapped;
   }
-  __ks_generator_function_impl = function() { return buildDynamicGeneratorFunction(1, arguments); };
-  __ks_async_generator_function_impl = function() { return buildDynamicGeneratorFunction(2, arguments); };
-  __ks_set_iterator_ctor = function(ctor) { Iterator = ctor; };
-  try {
-    var arrayIter = Object.getPrototypeOf([][Symbol.iterator]());
-    if (Object.getPrototypeOf(arrayIter) !== proto) { Object.setPrototypeOf(arrayIter, proto); }
-  } catch (e) {}
-  var shared = [proto, isObject, isCallable, reflectApply, method, slotGet, slotSet, Object.create, __ks_proposals];
-  return [Iterator, proto, generatorProto, asyncGenProto, asyncFromSyncProto, AsyncGeneratorFunction, tryGet, meta, createAsyncFromSyncIterator, shared];
-})()"#;
+  function asyncFromSyncNext() { return afsStep(this, "next", arguments[0], arguments.length > 0); }
+  function asyncFromSyncReturn() { return afsStep(this, "return", arguments[0], arguments.length > 0); }
+  function asyncFromSyncThrow() { return afsStep(this, "throw", arguments[0], arguments.length > 0); }
+  function symbolIterator() { return this; }
+  function symbolDispose() {
+    var ret = this["return"];
+    if (ret !== undefined && ret !== null) {
+      if (typeof ret !== "function") { throw new TypeErrorCtor("iterator return is not callable"); }
+      reflectApply(ret, this, []);
+    }
+    return undefined;
+  }
+  function asyncIterIterator() { return this; }
+  function asyncIterDispose() {
+    var owner = this;
+    return new PromiseCtor(function(resolve, reject) {
+      var method;
+      try { method = owner["return"]; } catch (e) { reject(e); return; }
+      if (method === undefined || method === null) { resolve(undefined); return; }
+      if (typeof method !== "function") { reject(new TypeErrorCtor("iterator return is not callable")); return; }
+      var result;
+      try { result = reflectApply(method, owner, []); } catch (e) { reject(e); return; }
+      var wrapped;
+      try { wrapped = reflectApply(promiseResolveIntrinsic, PromiseCtor, [result]); } catch (e) { reject(e); return; }
+      reflectApply(promiseThenIntrinsic, wrapped, [function() { resolve(undefined); }, reject]);
+    });
+  }
+  function generatorFunctionImpl() { return buildDynamicGeneratorFunction(1, arguments); }
+  function asyncGeneratorFunctionImpl() { return buildDynamicGeneratorFunction(2, arguments); }
+  return [asyncFromSyncNext, asyncFromSyncReturn, asyncFromSyncThrow, symbolIterator, symbolDispose, asyncIterIterator, asyncIterDispose, generatorFunctionImpl, asyncGeneratorFunctionImpl, buildDynamicGeneratorFunction];
+})"#;
