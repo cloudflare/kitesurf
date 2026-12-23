@@ -5,4 +5,4 @@
 //! The literal URLs a classic worker script passes to `importScripts`, found with Wind's parser
 //! so the engine can fetch them before V8 runs the script.
 
-pub(crate) use crate::js::wind_import_scripts::import_scripts_literals;
+pub(crate) use wind::parser::import_scripts_literals;

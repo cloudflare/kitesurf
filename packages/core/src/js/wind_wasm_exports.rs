@@ -11,7 +11,7 @@ use wind::error::ErrorKind;
 use wind::value::Value;
 
 #[cfg(test)]
-use crate::js::wind_import_scripts::import_scripts_literals;
+use crate::js::import_scripts::import_scripts_literals;
 use crate::js::wind_runtime::{
     CdpValue, CodeStoreCallbacks, PromiseRejectionEvent, RuntimeError, WindRuntime,
 };
