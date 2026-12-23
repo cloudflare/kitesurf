@@ -9,7 +9,7 @@ use wave_dom::NodeId;
 use super::Sweep;
 use crate::box_builder::{is_replaced_tag, shows_alt_text};
 use crate::context::ConstraintSpace;
-use crate::fc::block::{logical_inline_extent, resolve_edges};
+use crate::fc::block::{logical_inline_extent, reproject_space, resolve_edges};
 use crate::fc::inline::{live_atomic, AtomicSpec};
 use crate::geometry::{PhysicalEdges, PhysicalSize, WritingMode};
 use crate::style_extract::{BoxStyle, DisplayMode, OverflowMode};
@@ -162,13 +162,14 @@ impl Sweep<'_, '_> {
     }
 
     /// Lay out one atomic inline box at the width its paragraph gives it.
-    pub(in crate::sweep) fn inline_atomic(
+    fn inline_atomic(
         &mut self,
         node: NodeId,
         style_id: u32,
         parent: u32,
         inline: f32,
         height_basis: Option<f32>,
+        line_style: u32,
     ) -> Result<(u32, AtomicSpec), String> {
         let style = self.styles.get(style_id).style.clone();
         let el = self.doc.element(node).ok_or("missing".to_string())?;
@@ -199,7 +200,31 @@ impl Sweep<'_, '_> {
         ) {
             return Err("inline-container".to_string());
         }
-        let record = self.nested(node, style_id, parent, used)?;
+        let line = &self.styles.get(line_style).style.clone();
+        let mut space = self.atomic_space(line, inline, height_basis);
+        if style.direction != space.direction {
+            space = reproject_space(&space, style.writing_mode, style.direction);
+        }
+        space.fixed_inline = Some(width);
+        space.used_inline = Some(width);
+        space.available.inline = width;
+        let basis = if space.quirks_mode {
+            space.pct_block.or(space.fixed_block)
+        } else {
+            space.pct_block
+        };
+        let auto = style.height.fits_content() || style.height.has_percentage() && basis.is_none();
+        let height = used.height.unwrap_or(0.0);
+        space.fixed_block = None;
+        space.used_block = (!auto).then_some(height);
+        space.available.block = if auto { 0.0 } else { height };
+        space.definite_block = !auto;
+        space.replaced_block = None;
+        space.annotation_space = 0.0;
+        self.work.roots.push(space);
+        let laid = self.nested(node, style_id, parent, used);
+        self.work.roots.pop();
+        let record = laid?;
         let root = self
             .records
             .blocks
@@ -295,7 +320,7 @@ impl Sweep<'_, '_> {
         let mut out = Vec::with_capacity(list.len());
         for &(node, style_id) in list {
             let mark = self.records.mark();
-            match self.inline_atomic(node, style_id, parent, inline, height_basis) {
+            match self.inline_atomic(node, style_id, parent, inline, height_basis, line_style) {
                 Ok(found) => out.push(found),
                 Err(_) => {
                     self.records.rollback(mark);
