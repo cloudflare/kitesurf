@@ -567,9 +567,180 @@ fn mip_dims(header_w: u32, header_h: u32, hint_w: u32, hint_h: u32, ceiling: u32
 }
 
 const DECODE_SRC_RGBA_BUDGET: u64 = 128 * 1024 * 1024;
+const DECODE_MAX_IMAGE_DIM: u32 = 32_768;
 
 fn decoded_size_ok(w: u32, h: u32) -> bool {
-    (w as u128) * (h as u128) * 4 <= DECODE_SRC_RGBA_BUDGET as u128
+    w > 0
+        && h > 0
+        && w <= DECODE_MAX_IMAGE_DIM
+        && h <= DECODE_MAX_IMAGE_DIM
+        && (w as u128) * (h as u128) * 4 <= DECODE_SRC_RGBA_BUDGET as u128
+}
+
+fn decode_limits(max_alloc: u64) -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(DECODE_MAX_IMAGE_DIM);
+    limits.max_image_height = Some(DECODE_MAX_IMAGE_DIM);
+    limits.max_alloc = Some(max_alloc);
+    limits
+}
+
+// Estimates peak working memory across decode, optional resize_exact (Rgba32FImage intermediate),
+// and into_rgba8 conversion so 16-bit formats and large downscales stay inside the budget.
+fn decode_peak_bytes(
+    sw: u32,
+    sh: u32,
+    color_type: image::ColorType,
+    tw: u32,
+    th: u32,
+    format: image::ImageFormat,
+    encoded_len: usize,
+) -> Option<u64> {
+    if sw == 0 || sh == 0 || sw > DECODE_MAX_IMAGE_DIM || sh > DECODE_MAX_IMAGE_DIM {
+        return None;
+    }
+    let bpp = u64::from(color_type.bytes_per_pixel());
+    let src_bytes = u64::from(sw).checked_mul(u64::from(sh))?.checked_mul(bpp)?;
+    let decode_phase = if format == image::ImageFormat::Jpeg {
+        src_bytes.checked_add(encoded_len as u64)?
+    } else {
+        src_bytes
+    };
+    let needs_resize = sw > tw || sh > th;
+    let scaled_bytes = if needs_resize {
+        u64::from(tw).checked_mul(u64::from(th))?.checked_mul(bpp)?
+    } else {
+        src_bytes
+    };
+    let resize_phase = if needs_resize {
+        let tmp_rgba32f = u64::from(sw).checked_mul(u64::from(th))?.checked_mul(16)?;
+        src_bytes
+            .checked_add(tmp_rgba32f)?
+            .checked_add(scaled_bytes)?
+    } else {
+        0
+    };
+    let rgba_out = u64::from(tw).checked_mul(u64::from(th))?.checked_mul(4)?;
+    let convert_phase = if color_type == image::ColorType::Rgba8 {
+        rgba_out
+    } else {
+        scaled_bytes.checked_add(rgba_out)?
+    };
+    Some(decode_phase.max(resize_phase).max(convert_phase))
+}
+
+fn skip_gif_sub_blocks(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let block_len = usize::from(*bytes.get(pos)?);
+        pos = pos.checked_add(1)?;
+        if block_len == 0 {
+            return Some(pos);
+        }
+        pos = pos.checked_add(block_len)?;
+        if pos > bytes.len() {
+            return None;
+        }
+    }
+}
+
+// Validates GIF logical screen and frame descriptor dimensions before decoding so a small
+// logical screen cannot hide an oversized frame allocation.
+fn validate_gif_frames(bytes: &[u8], max_dim: u32, budget: u64) -> bool {
+    if bytes.len() < 13 || (&bytes[..6] != b"GIF87a" && &bytes[..6] != b"GIF89a") {
+        return false;
+    }
+    let ls_w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let ls_h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    if ls_w > max_dim || ls_h > max_dim {
+        return false;
+    }
+    let Some(ls_rgba) = u64::from(ls_w)
+        .checked_mul(u64::from(ls_h))
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return false;
+    };
+    if ls_rgba > budget {
+        return false;
+    }
+    let mut pos = 13usize;
+    let packed = bytes[10];
+    if (packed & 0x80) != 0 {
+        let gct_entries = 1usize << (usize::from(packed & 0x07) + 1);
+        let Some(next) = pos.checked_add(gct_entries * 3) else {
+            return false;
+        };
+        if next > bytes.len() {
+            return false;
+        }
+        pos = next;
+    }
+
+    let mut saw_frame = false;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            0x3b => break,
+            0x21 => {
+                let Some(next) = pos.checked_add(2).and_then(|p| skip_gif_sub_blocks(bytes, p))
+                else {
+                    return false;
+                };
+                pos = next;
+            }
+            0x2c => {
+                if pos + 10 > bytes.len() {
+                    return false;
+                }
+                let left = u32::from(u16::from_le_bytes([bytes[pos + 1], bytes[pos + 2]]));
+                let top = u32::from(u16::from_le_bytes([bytes[pos + 3], bytes[pos + 4]]));
+                let fw = u32::from(u16::from_le_bytes([bytes[pos + 5], bytes[pos + 6]]));
+                let fh = u32::from(u16::from_le_bytes([bytes[pos + 7], bytes[pos + 8]]));
+                let frame_packed = bytes[pos + 9];
+                if fw == 0 || fh == 0 || fw > max_dim || fh > max_dim {
+                    return false;
+                }
+                let Some(frame_rgba) = u64::from(fw)
+                    .checked_mul(u64::from(fh))
+                    .and_then(|n| n.checked_mul(4))
+                else {
+                    return false;
+                };
+                if frame_rgba > budget {
+                    return false;
+                }
+                let direct_write =
+                    left == 0 && fw == ls_w && u64::from(top) + u64::from(fh) <= u64::from(ls_h);
+                if !direct_write
+                    && ls_rgba
+                        .checked_add(frame_rgba)
+                        .is_none_or(|total| total > budget)
+                {
+                    return false;
+                }
+                pos += 10;
+                if (frame_packed & 0x80) != 0 {
+                    let lct_entries = 1usize << (usize::from(frame_packed & 0x07) + 1);
+                    let Some(next) = pos.checked_add(lct_entries * 3) else {
+                        return false;
+                    };
+                    if next > bytes.len() {
+                        return false;
+                    }
+                    pos = next;
+                }
+                // Skip 1-byte LZW minimum code size plus image data sub-blocks.
+                let Some(next) = pos.checked_add(1).and_then(|p| skip_gif_sub_blocks(bytes, p))
+                else {
+                    return false;
+                };
+                pos = next;
+                saw_frame = true;
+            }
+            0x00 if saw_frame => pos += 1,
+            _ => return false,
+        }
+    }
+    saw_frame
 }
 
 pub(crate) fn decode_image_payload(
@@ -579,9 +750,15 @@ pub(crate) fn decode_image_payload(
     hint: (u32, u32),
     bytes: Cow<'_, [u8]>,
 ) -> Option<ImageData> {
+    use image::ImageDecoder as _;
+
     let (rgba, out_w, out_h): (Vec<u8>, u32, u32) = match format {
         0 => {
-            if bytes.len() != (w as usize) * (h as usize) * 4 {
+            let expected = usize::try_from(w)
+                .ok()?
+                .checked_mul(usize::try_from(h).ok()?)?
+                .checked_mul(4)?;
+            if bytes.len() != expected {
                 return None;
             }
             (bytes.into_owned(), w, h)
@@ -590,19 +767,42 @@ pub(crate) fn decode_image_payload(
             if !decoded_size_ok(w, h) {
                 return None;
             }
-            let decoded =
-                image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP).ok()?;
-            let rgba = decoded.to_rgba8();
+            let mut limits = decode_limits(DECODE_SRC_RGBA_BUDGET);
+            let mut reader = image::ImageReader::with_format(
+                Cursor::new(bytes.as_ref()),
+                image::ImageFormat::WebP,
+            );
+            reader.limits(limits.clone());
+            let mut decoder = reader.into_decoder().ok()?;
+            if decoder.dimensions() != (w, h) {
+                return None;
+            }
+            let color_type = decoder.color_type();
+            let peak = decode_peak_bytes(
+                w,
+                h,
+                color_type,
+                w,
+                h,
+                image::ImageFormat::WebP,
+                bytes.len(),
+            )?;
+            if peak > DECODE_SRC_RGBA_BUDGET {
+                return None;
+            }
+            limits.reserve(decoder.total_bytes()).ok()?;
+            decoder.set_limits(limits).ok()?;
+            let decoded = image::DynamicImage::from_decoder(decoder).ok()?;
+            let rgba = decoded.into_rgba8();
             if rgba.width() != w || rgba.height() != h {
                 return None;
             }
             (rgba.into_raw(), w, h)
         }
         2 => {
-            {
-                let mut reader = image::ImageReader::new(Cursor::new(bytes.as_ref()));
-                match reader.with_guessed_format() {
-                    Ok(r) => reader = r,
+            let mut reader =
+                match image::ImageReader::new(Cursor::new(bytes.as_ref())).with_guessed_format() {
+                    Ok(r) => r,
                     Err(e) => {
                         crate::console_warn_str(&format!(
                             "[ks-replay] format sniff failed ({} bytes): {e}",
@@ -610,33 +810,54 @@ pub(crate) fn decode_image_payload(
                         ));
                         return None;
                     }
-                }
-                match reader.into_dimensions() {
-                    Ok((sw, sh)) => {
-                        if !decoded_size_ok(sw, sh) {
-                            crate::console_warn_str(&format!(
-                                "[ks-replay] decode-bomb reject {sw}x{sh}"
-                            ));
-                            return None;
-                        }
-                    }
-                    Err(e) => {
-                        crate::console_warn_str(&format!(
-                            "[ks-replay] dims sniff failed ({} bytes): {e}",
-                            bytes.len()
-                        ));
-                        return None;
-                    }
-                }
+                };
+            let Some(fmt) = reader.format() else {
+                crate::console_warn_str(&format!(
+                    "[ks-replay] unknown image format ({} bytes)",
+                    bytes.len()
+                ));
+                return None;
+            };
+            if fmt == image::ImageFormat::Gif
+                && !validate_gif_frames(
+                    bytes.as_ref(),
+                    DECODE_MAX_IMAGE_DIM,
+                    DECODE_SRC_RGBA_BUDGET,
+                )
+            {
+                crate::console_warn_str("[ks-replay] decode-bomb reject gif frame dimensions");
+                return None;
             }
-            let decoded = image::load_from_memory(&bytes).ok()?;
-            let (tw, th) = mip_dims(
-                decoded.width(),
-                decoded.height(),
-                hint.0,
-                hint.1,
-                REPLAY_DECODE_CEILING,
-            );
+            let mut limits = decode_limits(DECODE_SRC_RGBA_BUDGET);
+            reader.limits(limits.clone());
+            let mut decoder = match reader.into_decoder() {
+                Ok(d) => d,
+                Err(e) => {
+                    crate::console_warn_str(&format!(
+                        "[ks-replay] dims sniff failed ({} bytes): {e}",
+                        bytes.len()
+                    ));
+                    return None;
+                }
+            };
+            let (sw, sh) = decoder.dimensions();
+            let color_type = decoder.color_type();
+            let (tw, th) = mip_dims(sw, sh, hint.0, hint.1, REPLAY_DECODE_CEILING);
+            let peak = decode_peak_bytes(sw, sh, color_type, tw, th, fmt, bytes.len());
+            if peak.is_none_or(|bytes_needed| bytes_needed > DECODE_SRC_RGBA_BUDGET) {
+                crate::console_warn_str(&format!(
+                    "[ks-replay] decode-bomb reject {sw}x{sh} ({color_type:?})"
+                ));
+                return None;
+            }
+            if limits.reserve(decoder.total_bytes()).is_err() || decoder.set_limits(limits).is_err()
+            {
+                crate::console_warn_str(&format!(
+                    "[ks-replay] decode-limit reject {sw}x{sh} ({color_type:?})"
+                ));
+                return None;
+            }
+            let decoded = image::DynamicImage::from_decoder(decoder).ok()?;
             let scaled = if decoded.width() > tw || decoded.height() > th {
                 use image::imageops::FilterType;
                 decoded.resize_exact(tw, th, FilterType::Triangle)
@@ -663,9 +884,10 @@ fn inline_rgba_len(w: u32, h: u32, format: u8, bytes: &[u8]) -> Option<usize> {
         return None;
     }
     if format == 1 {
-        let dims = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::WebP)
-            .into_dimensions()
-            .ok()?;
+        let mut reader =
+            image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::WebP);
+        reader.limits(decode_limits(DECODE_SRC_RGBA_BUDGET));
+        let dims = reader.into_dimensions().ok()?;
         if dims != (w, h) {
             return None;
         }
@@ -6252,6 +6474,163 @@ mod tests {
         assert!(
             decode_image_payload(100_000, 100_000, 1, (0, 0), (&[0u8; 8][..]).into()).is_none()
         );
+    }
+
+    fn png_header_with_idat(w: u32, h: u32, bit_depth: u8, color_type: u8) -> Vec<u8> {
+        let mut png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[bit_depth, color_type, 0, 0, 0]);
+        for (tag, payload) in [(b"IHDR", ihdr.as_slice()), (b"IDAT", &[0u8][..])] {
+            png.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            png.extend_from_slice(tag);
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(tag);
+            hasher.update(payload);
+            png.extend_from_slice(payload);
+            png.extend_from_slice(&hasher.finalize().to_be_bytes());
+        }
+        png
+    }
+
+    fn build_gif_header_with_frame(
+        ls_w: u16,
+        ls_h: u16,
+        left: u16,
+        top: u16,
+        fw: u16,
+        fh: u16,
+    ) -> Vec<u8> {
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&ls_w.to_le_bytes());
+        gif.extend_from_slice(&ls_h.to_le_bytes());
+        // Global color table flag (2 colors = 6 bytes).
+        gif.extend_from_slice(&[0x80, 0x00, 0x00]);
+        gif.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+        // Image descriptor (0x2C) with minimal empty LZW block and trailer.
+        gif.push(0x2c);
+        gif.extend_from_slice(&left.to_le_bytes());
+        gif.extend_from_slice(&top.to_le_bytes());
+        gif.extend_from_slice(&fw.to_le_bytes());
+        gif.extend_from_slice(&fh.to_le_bytes());
+        gif.push(0x00);
+        gif.extend_from_slice(&[0x02, 0x02, 0x4c, 0x01, 0x00, 0x3b]);
+        gif
+    }
+
+    #[test]
+    fn decode_budget_accounts_for_16bit_png_and_resize_intermediates() {
+        use image::ImageDecoder as _;
+
+        // 4096x4096 16-bit RGBA passes naive w*h*4 (64 MiB), but Rgba16 decode (128 MiB)
+        // plus RGBA8 conversion (64 MiB) peaks at 192 MiB and must be rejected before decode.
+        let rgba16_4k = png_header_with_idat(4096, 4096, 16, 6);
+        let mut reader = image::ImageReader::new(Cursor::new(rgba16_4k.as_slice()))
+            .with_guessed_format()
+            .expect("png format");
+        reader.limits(decode_limits(DECODE_SRC_RGBA_BUDGET));
+        let decoder = reader.into_decoder().expect("ihdr + idat opens decoder");
+        assert_eq!(decoder.dimensions(), (4096, 4096));
+        assert_eq!(decoder.color_type(), image::ColorType::Rgba16);
+        assert!(
+            decode_image_payload(4096, 4096, 2, (4096, 4096), rgba16_4k.as_slice().into())
+                .is_none(),
+            "4096x4096 16-bit RGBA PNG must be rejected by peak memory budget"
+        );
+
+        // 5000x5000 8-bit RGB passes naive w*h*4 (100 MiB), but downscaling to 2500x2500
+        // allocates a 5000*2500*16 (200 MiB) Rgba32F intermediate alongside the decoded buffer.
+        let rgb8_5k = png_header_with_idat(5000, 5000, 8, 2);
+        assert!(
+            decode_image_payload(5000, 5000, 2, (0, 0), rgb8_5k.as_slice().into()).is_none(),
+            "5000x5000 RGB8 PNG requiring resize must be rejected by peak memory budget"
+        );
+
+        // Peak estimates for standard in-budget images remain allowed.
+        let peak_rgba8_4k = decode_peak_bytes(
+            4096,
+            4096,
+            image::ColorType::Rgba8,
+            4096,
+            4096,
+            image::ImageFormat::Png,
+            0,
+        )
+        .expect("rgba8 4k peak");
+        assert!(peak_rgba8_4k <= DECODE_SRC_RGBA_BUDGET);
+
+        let peak_rgb8_4k = decode_peak_bytes(
+            4096,
+            4096,
+            image::ColorType::Rgb8,
+            4096,
+            4096,
+            image::ImageFormat::Png,
+            0,
+        )
+        .expect("rgb8 4k peak");
+        assert!(peak_rgb8_4k <= DECODE_SRC_RGBA_BUDGET);
+
+        // A small valid 16-bit RGBA PNG still decodes cleanly.
+        let mut small_16 = Vec::new();
+        image::DynamicImage::ImageRgba16(image::ImageBuffer::from_pixel(
+            4,
+            4,
+            image::Rgba([0xffff, 0x8000, 0x0000, 0xffff]),
+        ))
+        .write_to(&mut Cursor::new(&mut small_16), image::ImageFormat::Png)
+        .expect("encode 16-bit png");
+        let decoded = decode_image_payload(4, 4, 2, (4, 4), small_16.as_slice().into())
+            .expect("small 16-bit png must decode");
+        assert_eq!((decoded.width, decoded.height), (4, 4));
+    }
+
+    #[test]
+    fn gif_frame_dimension_mismatch_rejected_before_decode() {
+        // 1x1 logical screen hiding an 8000x8000 frame (256 MiB RGBA).
+        let huge_frame = build_gif_header_with_frame(1, 1, 0, 0, 8000, 8000);
+        assert!(!validate_gif_frames(
+            &huge_frame,
+            DECODE_MAX_IMAGE_DIM,
+            DECODE_SRC_RGBA_BUDGET,
+        ));
+        assert!(
+            decode_image_payload(1, 1, 2, (1, 1), huge_frame.as_slice().into()).is_none(),
+            "gif with 1x1 screen and 8000x8000 frame must be rejected before decode"
+        );
+
+        // 4096x4096 logical screen (64 MiB) plus non-matching 4500x4500 frame (81 MiB) > 128 MiB.
+        let combined_over = build_gif_header_with_frame(4096, 4096, 1, 0, 4500, 4500);
+        assert!(!validate_gif_frames(
+            &combined_over,
+            DECODE_MAX_IMAGE_DIM,
+            DECODE_SRC_RGBA_BUDGET,
+        ));
+        assert!(
+            decode_image_payload(4096, 4096, 2, (4096, 4096), combined_over.as_slice().into())
+                .is_none(),
+            "gif whose screen + frame buffers exceed budget must be rejected"
+        );
+
+        // Valid small GIF still decodes cleanly.
+        let mut small_gif = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([255, 0, 0, 255]),
+        ))
+        .write_to(&mut Cursor::new(&mut small_gif), image::ImageFormat::Gif)
+        .expect("encode small gif");
+        assert!(validate_gif_frames(
+            &small_gif,
+            DECODE_MAX_IMAGE_DIM,
+            DECODE_SRC_RGBA_BUDGET,
+        ));
+        let decoded = decode_image_payload(2, 2, 2, (2, 2), small_gif.as_slice().into())
+            .expect("small valid gif must decode");
+        assert_eq!((decoded.width, decoded.height), (2, 2));
     }
 
     #[test]
