@@ -15,11 +15,14 @@ use crate::value::{ObjectId, ShapeId, StringId, Value};
 mod members;
 #[path = "json_shape_cache.rs"]
 mod shape_cache;
+#[path = "json_string_cache.rs"]
+mod string_cache;
 #[path = "json_stringify.rs"]
 mod stringify;
 #[path = "json_validator.rs"]
 mod validator;
 use shape_cache::{NO_HINT, ShapeCache, ShapeHint};
+use string_cache::StringCacheSlot;
 pub(crate) use validator::validate_json_primitive;
 pub use stringify::json_stringify_value;
 pub(crate) use stringify::{DirectResult, json_stringify_direct};
@@ -215,6 +218,7 @@ struct Parser<'a> {
     entry_sources: Vec<(usize, String)>,
     array_values: SmallVec<[Value; 8]>,
     shape_cache: Option<Box<ShapeCache>>,
+    string_cache: StringCacheSlot,
     objects_seen: u32,
 }
 enum CacheOutcome {
@@ -378,7 +382,7 @@ impl<'a> Parser<'a> {
     }
     fn parse_string_value(&mut self) -> Result<Value, JsError> {
         let id = match self.parse_string_parts()? {
-            ParsedStr::Ascii(text) => self.heap.strings.intern_ascii_str(text),
+            ParsedStr::Ascii(text) => self.string_cache.intern_ascii(&mut self.heap.strings, text),
             ParsedStr::Plain(text) => self.heap.strings.intern_name(text),
             ParsedStr::Units(units) => self.heap.strings.intern_utf16(&units),
         };
@@ -876,7 +880,8 @@ fn parse_impl(
     let mut parser = Parser {
         input, bytes: input.as_bytes(), pos: 0, heap, atoms, proto_obj, proto_arr, sources,
         entries: SmallVec::new(), entry_sources: Vec::new(), array_values: SmallVec::new(),
-        shape_cache: None, objects_seen: 0,
+        shape_cache: None, string_cache: StringCacheSlot::for_input(input.len()),
+        objects_seen: 0,
     };
     let result = parser.parse_document();
     parser.heap.roots.pop_frame(base);

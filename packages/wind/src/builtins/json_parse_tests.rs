@@ -220,3 +220,61 @@ fn parse_objects_at_shape_table_cap_use_correct_dictionaries() {
     assert_eq!(engine.realm().vm.heap.shapes.len(), before);
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }
+
+#[test]
+fn parse_large_json_shares_repeated_ascii_values_and_preserves_reviver_and_keys() {
+    let mut json = String::from("[");
+    for i in 0..40 {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str(
+            r#"{"kind":"EventDispatch","url":"https://example.com/resource/app-bundle-main.js","esc":"line\nbreak","uni":"café","one":"x","empty":""}"#,
+        );
+    }
+    json.push(']');
+    assert!(json.len() >= 1024);
+
+    let mut heap = Heap::new();
+    let mut atoms = AtomTable::new();
+    let before = heap.strings.iter_dynamic().count();
+    let parsed = json_parse_into_heap(&json, &mut heap, &mut atoms, None, None).expect("json");
+    let after = heap.strings.iter_dynamic().count();
+    assert!(parsed.is_object());
+    assert_eq!(after - before, 82);
+    assert!(heap.miscounted().is_empty());
+
+    let script = r#"
+        var items = [];
+        for (var i = 0; i < 40; i++) {
+            items.push('{"k":"EventDispatch","u":"https://example.com/resource/app-bundle-main.js","e":"\\u0045ventDispatch"}');
+        }
+        var text = '[' + items.join(',') + ']';
+        var parsed = JSON.parse(text);
+        var map = {};
+        for (var j = 0; j < parsed.length; j++) {
+            map[parsed[j].k] = (map[parsed[j].k] || 0) + 1;
+            map[parsed[j].u] = (map[parsed[j].u] || 0) + 1;
+        }
+        var sources = [];
+        JSON.parse(text, function(k, v, ctx) {
+            if (sources.length < 3 && (k === 'k' || k === 'e')) {
+                sources.push(k + ':' + ctx.source);
+            }
+            return v;
+        });
+        [
+            parsed.length,
+            parsed[0].k === parsed[39].k,
+            parsed[0].u === parsed[39].u,
+            parsed[0].k === parsed[0].e,
+            map.EventDispatch,
+            map['https://example.com/resource/app-bundle-main.js'],
+            sources.join('|')
+        ].join(',')
+    "#;
+    assert_eq!(
+        eval(script),
+        r#"40,true,true,true,40,40,k:"EventDispatch"|e:"\u0045ventDispatch"|k:"EventDispatch""#
+    );
+}
