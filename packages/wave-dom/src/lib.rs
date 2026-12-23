@@ -1483,7 +1483,7 @@ impl Document {
                     found = true;
                     break;
                 }
-                if self.is_html_tag(child_id, "template") {
+                if self.is_html_tag(child_id, &local_name!("template")) {
                     continue;
                 }
                 scan.push(child_id);
@@ -1504,12 +1504,12 @@ impl Document {
                     };
                     if !inert
                         && el.ns.is_html()
-                        && &*el.local_name == "base"
+                        && el.local_name == local_name!("base")
                         && el.has_attr(&self.attr_pool, &local_name!("href"))
                     {
                         return true;
                     }
-                    if el.ns.is_html() && &*el.local_name == "template" {
+                    if el.ns.is_html() && el.local_name == local_name!("template") {
                         continue;
                     }
                     if el.ns.is_svg() {
@@ -1726,9 +1726,9 @@ impl Document {
         ns: NamespaceId,
         prefix: Option<Prefix>,
     ) -> NodeId {
-        let is_base = ns.is_html() && &*local_name == "base";
-        let is_style = ns.is_html() && &*local_name == "style";
-        let is_selectedcontent = ns.is_html() && &*local_name == "selectedcontent";
+        let is_base = ns.is_html() && local_name == local_name!("base");
+        let is_style = ns.is_html() && local_name == local_name!("style");
+        let is_selectedcontent = ns.is_html() && local_name == local_name!("selectedcontent");
         let payload_idx = self
             .elements
             .alloc(ElementData::new(local_name, ns, prefix));
@@ -2539,9 +2539,9 @@ impl Document {
         if ns != NamespaceId::None {
             return references.is_some_and(|references| !references.is_empty());
         }
-        (*local == local_name!("value") && self.is_html_tag(node, "li"))
+        (*local == local_name!("value") && self.is_html_tag(node, &local_name!("li")))
             || ((*local == local_name!("start") || *local == local_name!("reversed"))
-                && self.is_html_tag(node, "ol"))
+                && self.is_html_tag(node, &local_name!("ol")))
             || references.is_some_and(|references| references.may_name(local))
     }
 
@@ -2556,7 +2556,8 @@ impl Document {
             return true;
         }
         if matches!(local, "width" | "height") {
-            let is_svg_root = |el: &ElementData| el.ns.is_svg() && &*el.local_name == "svg";
+            let is_svg_root =
+                |el: &ElementData| el.ns.is_svg() && el.local_name == local_name!("svg");
             if self.element(node).is_some_and(is_svg_root) {
                 return true;
             }
@@ -2603,8 +2604,8 @@ impl Document {
         if ns != NamespaceId::None || !(is_placeholder || *local == local_name!("value")) {
             return false;
         }
-        (self.is_html_tag(node, "input") && !self.is_button_input(node))
-            || (is_placeholder && self.is_html_tag(node, "textarea"))
+        (self.is_html_tag(node, &local_name!("input")) && !self.is_button_input(node))
+            || (is_placeholder && self.is_html_tag(node, &local_name!("textarea")))
     }
 
     /// Whether no style can depend on such an attribute. A restyle would look at all siblings of
@@ -2684,7 +2685,7 @@ impl Document {
     }
 
     fn image_without_picture(&self, node: NodeId) -> bool {
-        if !self.is_html_tag(node, "img") {
+        if !self.is_html_tag(node, &local_name!("img")) {
             return false;
         }
         let src = self.attr(node, &local_name!("src"));
@@ -3089,17 +3090,18 @@ impl Document {
                 .is_some_and(|el| el.has_attr(&self.attr_pool, &local));
         let is_disabled_container = ns == NamespaceId::None
             && local == local_name!("disabled")
-            && (self.is_html_tag(node, "fieldset") || self.is_html_tag(node, "optgroup"));
+            && (self.is_html_tag(node, &local_name!("fieldset"))
+                || self.is_html_tag(node, &local_name!("optgroup")));
         let was_disabled_container = is_disabled_container
             && self
                 .element(node)
                 .is_some_and(|el| el.has_attr(&self.attr_pool, &local));
         let is_base_href = ns == NamespaceId::None
             && local == local_name!("href")
-            && self.is_html_tag(node, "base");
+            && self.is_html_tag(node, &local_name!("base"));
         let is_option_selected = ns == NamespaceId::None
             && local == local_name!("selected")
-            && self.is_html_tag(node, "option");
+            && self.is_html_tag(node, &local_name!("option"));
         let had_selected = is_option_selected
             && self
                 .element(node)
@@ -3205,7 +3207,7 @@ impl Document {
         }
         if ns == NamespaceId::None
             && matches!(&*local, "href" | "rel" | "disabled")
-            && self.is_html_tag(node, "link")
+            && self.is_html_tag(node, &local_name!("link"))
         {
             if let Some(rare) = self.rare_doc.as_mut() {
                 rare.linked_stylesheet_urls.remove(&node);
@@ -3243,13 +3245,14 @@ impl Document {
         let is_html = self.is_html_element(node);
         let is_disabled_container = ns == NamespaceId::None
             && local == &local_name!("disabled")
-            && (self.is_html_tag(node, "fieldset") || self.is_html_tag(node, "optgroup"));
+            && (self.is_html_tag(node, &local_name!("fieldset"))
+                || self.is_html_tag(node, &local_name!("optgroup")));
         let is_base_href = ns == NamespaceId::None
             && local == &local_name!("href")
-            && self.is_html_tag(node, "base");
+            && self.is_html_tag(node, &local_name!("base"));
         let is_option_selected = ns == NamespaceId::None
             && local == &local_name!("selected")
-            && self.is_html_tag(node, "option");
+            && self.is_html_tag(node, &local_name!("option"));
         let affects_slots = is_slot_attr(local, ns);
         let affects_generated_content = self.attr_affects_generated_content(node, local, ns);
         let is_shown_text = self.attr_is_shown_text(node, local, ns);
@@ -3342,7 +3345,7 @@ impl Document {
         }
         if ns == NamespaceId::None
             && matches!(&**local, "href" | "rel" | "disabled")
-            && self.is_html_tag(node, "link")
+            && self.is_html_tag(node, &local_name!("link"))
         {
             if let Some(rare) = self.rare_doc.as_mut() {
                 rare.linked_stylesheet_urls.remove(&node);
@@ -3802,7 +3805,7 @@ impl Document {
     }
 
     fn is_text_of_field(&self, parent: NodeId, child: NodeId) -> bool {
-        self.text(child).is_some() && self.is_html_tag(parent, "textarea")
+        self.text(child).is_some() && self.is_html_tag(parent, &local_name!("textarea"))
     }
 
     /// A field shows other text in the box that it has. The next layout does that text and nothing
@@ -3845,7 +3848,7 @@ impl Document {
 
     /// Set the live checkedness of a checkbox or radio input.
     pub fn set_checkbox_checked(&mut self, node: NodeId, checked: bool) -> bool {
-        if !self.is_html_tag(node, "input") {
+        if !self.is_html_tag(node, &local_name!("input")) {
             return false;
         }
         let Some(state) = self.ensure_form_control_state(node) else {
@@ -3897,7 +3900,7 @@ impl Document {
 
     /// Set the live value of a range input.
     pub fn set_range_input_value(&mut self, node: NodeId, value: f64) -> bool {
-        if !value.is_finite() || !self.is_html_tag(node, "input") {
+        if !value.is_finite() || !self.is_html_tag(node, &local_name!("input")) {
             return false;
         }
         let input_type = self.attr(node, &local_name!("type"));
@@ -3924,8 +3927,8 @@ impl Document {
 
     /// Set the live value of a text-like input or textarea.
     pub fn set_text_input_value(&mut self, node: NodeId, value: &str) -> bool {
-        let is_textarea = self.is_html_tag(node, "textarea");
-        let is_input = self.is_html_tag(node, "input")
+        let is_textarea = self.is_html_tag(node, &local_name!("textarea"));
+        let is_input = self.is_html_tag(node, &local_name!("input"))
             && is_text_like_input_type(self.attr(node, &local_name!("type")));
         if !is_textarea && !is_input {
             return false;
@@ -4011,7 +4014,7 @@ impl Document {
 
     /// Set the closed-select label of a select element.
     pub fn set_select_label(&mut self, node: NodeId, label: Option<&str>) -> bool {
-        if !self.is_html_tag(node, "select") {
+        if !self.is_html_tag(node, &local_name!("select")) {
             return false;
         }
         let Some(state) = self.ensure_form_control_state(node) else {
@@ -4047,10 +4050,11 @@ impl Document {
         let is_html = self.is_html_element(node);
         let is_disabled_container = ns == NamespaceId::None
             && local == local_name!("disabled")
-            && (self.is_html_tag(node, "fieldset") || self.is_html_tag(node, "optgroup"));
+            && (self.is_html_tag(node, &local_name!("fieldset"))
+                || self.is_html_tag(node, &local_name!("optgroup")));
         let is_base_href = ns == NamespaceId::None
             && local == local_name!("href")
-            && self.is_html_tag(node, "base");
+            && self.is_html_tag(node, &local_name!("base"));
         let affects_slots = is_slot_attr(&local, ns);
         let slot = {
             let Some(el) = self.elements.get_mut(idx) else {
@@ -4109,7 +4113,7 @@ impl Document {
         if *local == local_name!("id") {
             return Some(FragmentKey::Id);
         }
-        (*local == local_name!("name") && self.is_html_tag(node, "a"))
+        (*local == local_name!("name") && self.is_html_tag(node, &local_name!("a")))
             .then_some(FragmentKey::AnchorName)
     }
 
@@ -4218,9 +4222,9 @@ impl Document {
         self.element(node).is_some_and(|el| el.ns.is_html())
     }
 
-    pub(crate) fn is_html_tag(&self, node: NodeId, tag: &str) -> bool {
+    pub(crate) fn is_html_tag(&self, node: NodeId, tag: &LocalName) -> bool {
         self.element(node)
-            .is_some_and(|el| el.ns.is_html() && &*el.local_name == tag)
+            .is_some_and(|el| el.ns.is_html() && el.local_name == *tag)
     }
 
     fn handle_attr_descendant_state_refresh(
@@ -4355,7 +4359,8 @@ impl Document {
     }
 
     fn is_disabled_form_container(&self, node: NodeId) -> bool {
-        (self.is_html_tag(node, "fieldset") || self.is_html_tag(node, "optgroup"))
+        (self.is_html_tag(node, &local_name!("fieldset"))
+            || self.is_html_tag(node, &local_name!("optgroup")))
             && self.attr(node, &local_name!("disabled")).is_some()
     }
 
@@ -4512,12 +4517,14 @@ impl Document {
     }
 
     fn mark_control_dirty_for_parent(&mut self, parent: NodeId) {
-        let owner = if self.is_html_tag(parent, "select") || self.is_html_tag(parent, "textarea") {
+        let owner = if self.is_html_tag(parent, &local_name!("select"))
+            || self.is_html_tag(parent, &local_name!("textarea"))
+        {
             Some(parent)
-        } else if self.is_html_tag(parent, "optgroup") {
+        } else if self.is_html_tag(parent, &local_name!("optgroup")) {
             self.links(parent)
                 .and_then(|links| links.parent)
-                .filter(|id| self.is_html_tag(*id, "select"))
+                .filter(|id| self.is_html_tag(*id, &local_name!("select")))
         } else {
             None
         };
@@ -4527,7 +4534,8 @@ impl Document {
     }
 
     pub(crate) fn finish_control_parse(&mut self, node: NodeId) {
-        let is_control = self.is_html_tag(node, "select") || self.is_html_tag(node, "textarea");
+        let is_control = self.is_html_tag(node, &local_name!("select"))
+            || self.is_html_tag(node, &local_name!("textarea"));
         if !is_control {
             return;
         }
@@ -4550,11 +4558,11 @@ impl Document {
     }
 
     fn refresh_control_owner(&mut self, node: NodeId) {
-        if self.is_html_tag(node, "select") {
+        if self.is_html_tag(node, &local_name!("select")) {
             self.refresh_select_and_options(node);
-        } else if self.is_html_tag(node, "textarea") {
+        } else if self.is_html_tag(node, &local_name!("textarea")) {
             self.refresh_element_state(node);
-        } else if self.is_html_tag(node, "optgroup") {
+        } else if self.is_html_tag(node, &local_name!("optgroup")) {
             if let Some(select) = select_ancestor(self, node) {
                 self.refresh_select_and_options(select);
             } else {
@@ -4654,7 +4662,7 @@ impl Document {
     fn select_owner_ancestor(&self, node: NodeId) -> Option<NodeId> {
         let mut current = Some(node);
         while let Some(id) = current {
-            if self.is_html_tag(id, "select") {
+            if self.is_html_tag(id, &local_name!("select")) {
                 return Some(id);
             }
             current = self.next_ancestor_for_dirty(id);
@@ -4665,10 +4673,10 @@ impl Document {
     fn has_selectedcontent_ancestor(&self, node: NodeId) -> bool {
         let mut current = Some(node);
         while let Some(id) = current {
-            if self.is_html_tag(id, "selectedcontent") {
+            if self.is_html_tag(id, &local_name!("selectedcontent")) {
                 return true;
             }
-            if self.is_html_tag(id, "select") {
+            if self.is_html_tag(id, &local_name!("select")) {
                 return false;
             }
             current = self.next_ancestor_for_dirty(id);
@@ -4677,7 +4685,7 @@ impl Document {
     }
 
     fn is_selectedcontent_insertion(&self, child: NodeId) -> bool {
-        if self.is_html_tag(child, "selectedcontent") {
+        if self.is_html_tag(child, &local_name!("selectedcontent")) {
             return true;
         }
         self.links(child)
@@ -4810,7 +4818,7 @@ impl Document {
     }
 
     fn subtree_contains_option(&self, root: NodeId) -> bool {
-        if self.is_html_tag(root, "option") {
+        if self.is_html_tag(root, &local_name!("option")) {
             return true;
         }
         if self.element(root).is_none() {
@@ -4821,11 +4829,11 @@ impl Document {
             let mut child = self.links(id).and_then(|links| links.first_child());
             while let Some(child_id) = child {
                 child = self.links(child_id).and_then(|links| links.next_sibling);
-                if self.is_html_tag(child_id, "option") {
+                if self.is_html_tag(child_id, &local_name!("option")) {
                     return true;
                 }
-                if self.is_html_tag(child_id, "selectedcontent")
-                    || self.is_html_tag(child_id, "select")
+                if self.is_html_tag(child_id, &local_name!("selectedcontent"))
+                    || self.is_html_tag(child_id, &local_name!("select"))
                 {
                     continue;
                 }
@@ -4843,7 +4851,7 @@ impl Document {
             let selected = self.select_selected_option(select);
             crate::parse::sync_selectedcontent(self, select, selected);
         }
-        if self.is_html_tag(child, "option") {
+        if self.is_html_tag(child, &local_name!("option")) {
             self.update_select_for_inserted_option(select, child);
         } else if self.subtree_contains_option(child) {
             self.refresh_select_and_options(select);
@@ -4854,7 +4862,7 @@ impl Document {
 
     fn refresh_select_after_child_remove(&mut self, select: NodeId, child: NodeId) {
         let multiple = self.attr(select, &local_name!("multiple")).is_some();
-        if self.is_html_tag(child, "option") {
+        if self.is_html_tag(child, &local_name!("option")) {
             let explicit = self.attr(child, &local_name!("selected")).is_some();
             let current = self.select_selected_option(select);
             if (multiple && explicit) || (!multiple && current == Some(child)) {
@@ -4870,16 +4878,16 @@ impl Document {
     }
 
     fn update_control_after_child_insert(&mut self, parent: NodeId, child: NodeId) {
-        if self.is_html_tag(parent, "select") {
+        if self.is_html_tag(parent, &local_name!("select")) {
             self.refresh_select_after_child_insert(parent, child);
-        } else if self.is_html_tag(parent, "optgroup") {
+        } else if self.is_html_tag(parent, &local_name!("optgroup")) {
             if let Some(select) = select_ancestor(self, parent) {
                 self.refresh_select_after_child_insert(select, child);
             } else {
                 self.refresh_descendant_states(child, true);
                 self.maybe_sync_inserted_selectedcontent(parent, child);
             }
-        } else if self.is_html_tag(parent, "textarea") {
+        } else if self.is_html_tag(parent, &local_name!("textarea")) {
             self.follow_content(parent);
         } else {
             self.maybe_sync_inserted_selectedcontent(parent, child);
@@ -4887,13 +4895,13 @@ impl Document {
     }
 
     fn update_control_after_child_remove(&mut self, parent: NodeId, child: NodeId) {
-        if self.is_html_tag(parent, "select") {
+        if self.is_html_tag(parent, &local_name!("select")) {
             self.refresh_select_after_child_remove(parent, child);
-        } else if self.is_html_tag(parent, "optgroup") {
+        } else if self.is_html_tag(parent, &local_name!("optgroup")) {
             if let Some(select) = select_ancestor(self, parent) {
                 self.refresh_select_after_child_remove(select, child);
             }
-        } else if self.is_html_tag(parent, "textarea") {
+        } else if self.is_html_tag(parent, &local_name!("textarea")) {
             self.follow_content(parent);
         }
     }
@@ -4917,7 +4925,7 @@ impl Document {
     }
 
     fn live_dir_auto_input_value(&self, node: NodeId) -> Option<&str> {
-        if !self.is_html_tag(node, "input") {
+        if !self.is_html_tag(node, &local_name!("input")) {
             return None;
         }
         if stylo_bridge::dir_state(self, node) != Some(stylo_bridge::DirState::Auto) {
@@ -5972,8 +5980,8 @@ impl Document {
         }
         self.refresh_inserted_inherited_states(parent, child);
         let skip_option_refresh = old_parent.is_none()
-            && self.is_html_tag(parent, "select")
-            && self.is_html_tag(child, "option")
+            && self.is_html_tag(parent, &local_name!("select"))
+            && self.is_html_tag(child, &local_name!("option"))
             && !self.node_in_disabled_form_context(parent);
         if !skip_option_refresh && self.element(child).is_some() {
             self.refresh_element_state(child);
@@ -6169,8 +6177,8 @@ impl Document {
         }
         self.refresh_inserted_inherited_states(parent, child);
         let skip_option_refresh = old_parent.is_none()
-            && self.is_html_tag(parent, "select")
-            && self.is_html_tag(child, "option")
+            && self.is_html_tag(parent, &local_name!("select"))
+            && self.is_html_tag(child, &local_name!("option"))
             && !self.node_in_disabled_form_context(parent);
         if !skip_option_refresh && self.element(child).is_some() {
             self.refresh_element_state(child);
@@ -8412,7 +8420,7 @@ impl FontMetricsProvider for DefaultFontMetricsProvider {
 mod tests {
     use super::{Damage, Document, FormControlState, NodeId, NodeKind, TreeLinks, Viewport};
     use crate::element::{CaretHint, NamespaceId, ShadowRootMode};
-    use markup5ever::LocalName;
+    use markup5ever::{local_name, LocalName};
     use std::mem::size_of;
     use stylo_dom::ElementState;
     use url::Url;
@@ -10357,7 +10365,7 @@ mod tests {
             "<!doctype html><html><body><p id='dup'>first</p><div id='dup'>second</div></body></html>",
         );
         let first = doc.get_element_by_id("dup").expect("first");
-        assert!(doc.is_html_tag(first, "p"));
+        assert!(doc.is_html_tag(first, &local_name!("p")));
         let all = doc.query_selector_all(doc.root(), "#dup").expect("query");
         assert_eq!(all.len(), 2);
         let second = all[1];

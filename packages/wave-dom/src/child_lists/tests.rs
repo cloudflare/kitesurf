@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use markup5ever::LocalName;
+use markup5ever::{local_name, LocalName};
 use style::color::AbsoluteColor;
 use stylo_dom::ElementState;
 
@@ -324,7 +324,7 @@ fn random_step(doc: &Document, top: NodeId, detached: &mut Vec<NodeId>, state: &
     let taken = all[random(state, all.len())];
     // Whether what is around a slot can move into something that the slot takes depends on when the
     // slots were last filled, and that differs between the two pages.
-    let has_slot = |&node: &NodeId| doc.is_html_tag(node, "slot");
+    let has_slot = |&node: &NodeId| doc.is_html_tag(node, &local_name!("slot"));
     let op = match random(state, 16) {
         0 => Op::Text,
         1 | 2 if taken != top && !elements(doc, taken).iter().any(has_slot) => Op::Move(taken),

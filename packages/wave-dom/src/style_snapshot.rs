@@ -82,21 +82,23 @@ impl Document {
             return Some("exportparts changes what is a part");
         }
         if local == &local_name!("disabled")
-            && (self.is_html_tag(node, "fieldset") || self.is_html_tag(node, "optgroup"))
+            && (self.is_html_tag(node, &local_name!("fieldset"))
+                || self.is_html_tag(node, &local_name!("optgroup")))
         {
             return Some("disabled container changes descendant state");
         }
-        if local == &local_name!("cellpadding") && self.is_html_tag(node, "table") {
+        if local == &local_name!("cellpadding") && self.is_html_tag(node, &local_name!("table")) {
             return Some("cells take their padding from the table");
         }
-        if self.is_html_tag(node, "select")
+        if self.is_html_tag(node, &local_name!("select"))
             && (local == &local_name!("multiple")
                 || local == &local_name!("disabled")
                 || local == &local_name!("required"))
         {
             return Some("select state changes options");
         }
-        if (self.is_html_tag(node, "optgroup") || self.is_html_tag(node, "option"))
+        if (self.is_html_tag(node, &local_name!("optgroup"))
+            || self.is_html_tag(node, &local_name!("option")))
             && (local == &local_name!("selected") || local == &local_name!("disabled"))
         {
             return Some("option state changes select");

@@ -34,7 +34,7 @@ impl Document {
     /// Note that a link lost its `disabled` attribute. Only that tells a link which a script
     /// enabled from one that nobody touched.
     pub fn note_enabled_link(&mut self, node: NodeId) {
-        if self.is_html_tag(node, "link") {
+        if self.is_html_tag(node, &local_name!("link")) {
             self.rare_doc_mut().enabled_links.insert(node);
         }
     }
@@ -52,7 +52,7 @@ impl Document {
     fn is_alternate_link(&self, node: NodeId) -> bool {
         let rel = self.attr(node, &local_name!("rel")).unwrap_or("");
         let mut tokens = rel.split_ascii_whitespace();
-        self.is_html_tag(node, "link")
+        self.is_html_tag(node, &local_name!("link"))
             && tokens.any(|token| token.eq_ignore_ascii_case("alternate"))
     }
 

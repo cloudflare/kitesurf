@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use markup5ever::LocalName;
+use markup5ever::{local_name, LocalName};
 use style::color::AbsoluteColor;
 use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
@@ -517,7 +517,7 @@ fn random_change(rng: &mut Rng, doc: &Document) -> Change {
 }
 
 fn is_checkbox_like(doc: &Document, node: NodeId) -> bool {
-    if !doc.is_html_tag(node, "input") {
+    if !doc.is_html_tag(node, &local_name!("input")) {
         return false;
     }
     matches!(

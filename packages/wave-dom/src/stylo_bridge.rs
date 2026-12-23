@@ -901,7 +901,7 @@ pub(crate) fn dir_state(doc: &Document, node: NodeId) -> Option<DirState> {
 }
 
 fn is_telephone_input(doc: &Document, node: NodeId) -> bool {
-    doc.is_html_tag(node, "input")
+    doc.is_html_tag(node, &local_name!("input"))
         && crate::input_type_matches(doc.attr(node, &local_name!("type")), "tel")
 }
 
@@ -3465,7 +3465,7 @@ mod tests {
     use super::{computed_style, matches_selector, query_selector, query_selector_all, resolve_styles};
     use crate::element::{NamespaceId, ShadowRootMode};
     use crate::{Damage, Document, NodeId, NodeKind, Viewport};
-    use markup5ever::LocalName;
+    use markup5ever::{local_name, LocalName};
     use servo_arc::Arc as ServoArc;
     use style::color::AbsoluteColor;
     use style::properties::PropertyDeclarationBlock;
@@ -3574,7 +3574,7 @@ mod tests {
         );
         assert_eq!(id_query(&doc, "outer", false), Some(outer));
         let second = id_query(&doc, "dup", true).expect("second");
-        assert!(doc.is_html_tag(second, "div"));
+        assert!(doc.is_html_tag(second, &local_name!("div")));
         doc.append_child(outer, detached);
         assert_eq!(id_query(&doc, "detached", true), Some(detached));
         doc.detach_node(outer);

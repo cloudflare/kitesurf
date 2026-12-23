@@ -994,7 +994,7 @@ fn insert_text_before(doc: &mut Document, sibling: NodeId, text: &str) {
 fn finish_style(doc: &mut Document, node: NodeId) {
     let is_style = doc
         .element(node)
-        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "style");
+        .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("style"));
     if !is_style {
         return;
     }
@@ -1062,7 +1062,7 @@ fn attach_pending_declarative_shadows(doc: &mut Document) {
         if links.kind == NodeKind::Element
             && doc
                 .element(id)
-                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "template")
+                .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("template"))
         {
             templates.push(id);
         }
@@ -1243,7 +1243,7 @@ impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
         if links.kind == NodeKind::Element && !doc.is_xml() {
             let is_template = doc
                 .element(node.id)
-                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "template");
+                .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("template"));
             if is_template
                 && self.root_override.is_none()
                 && doc.scripting()
@@ -1270,7 +1270,7 @@ impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
         }
         finish_style(doc, node.id);
         doc.finish_control_parse(node.id);
-        if doc.is_html_tag(node.id, "option") {
+        if doc.is_html_tag(node.id, &local_name!("option")) {
             on_option_closed(doc, node.id);
         }
     }
@@ -1465,11 +1465,11 @@ fn collect_selectedcontents(doc: &Document, select: NodeId) -> Vec<NodeId> {
             continue;
         };
         let is_html = el.ns.is_html();
-        if is_html && &*el.local_name == "selectedcontent" {
+        if is_html && el.local_name == local_name!("selectedcontent") {
             targets.push(id);
             continue;
         }
-        if is_html && &*el.local_name == "select" {
+        if is_html && el.local_name == local_name!("select") {
             continue;
         }
         let mut child = doc.last_child(id);
@@ -1486,10 +1486,10 @@ pub(crate) fn subtree_contains_selectedcontent(doc: &Document, root: NodeId) -> 
         return false;
     };
     if root_el.ns.is_html() {
-        if &*root_el.local_name == "selectedcontent" {
+        if root_el.local_name == local_name!("selectedcontent") {
             return true;
         }
-        if &*root_el.local_name == "select" {
+        if root_el.local_name == local_name!("select") {
             return false;
         }
     }
@@ -1502,10 +1502,10 @@ pub(crate) fn subtree_contains_selectedcontent(doc: &Document, root: NodeId) -> 
                 continue;
             };
             if el.ns.is_html() {
-                if &*el.local_name == "selectedcontent" {
+                if el.local_name == local_name!("selectedcontent") {
                     return true;
                 }
-                if &*el.local_name == "select" {
+                if el.local_name == local_name!("select") {
                     continue;
                 }
             }
@@ -1654,7 +1654,7 @@ fn push_clone_containers(
         let Some(el) = doc.element(source) else {
             return;
         };
-        let template_contents = if el.ns.is_html() && &*el.local_name == "template" {
+        let template_contents = if el.ns.is_html() && el.local_name == local_name!("template") {
             el.template_contents()
         } else {
             None
@@ -2229,7 +2229,7 @@ mod tests {
         while let Some(id) = stack.pop() {
             if doc
                 .element(id)
-                .is_some_and(|el| &*el.local_name == "option")
+                .is_some_and(|el| el.local_name == local_name!("option"))
                 && doc
                     .element(id)
                     .is_some_and(|el| el.state().contains(stylo_dom::ElementState::CHECKED))
@@ -2444,7 +2444,10 @@ mod tests {
         let mut depth = 0;
         let mut current = doc.links(sc).and_then(|l| l.first_child());
         while let Some(id) = current {
-            if doc.element(id).is_some_and(|el| &*el.local_name == "div") {
+            if doc
+                .element(id)
+                .is_some_and(|el| el.local_name == local_name!("div"))
+            {
                 depth += 1;
             }
             current = doc.links(id).and_then(|l| l.first_child());

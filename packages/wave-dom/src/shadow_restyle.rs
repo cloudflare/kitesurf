@@ -7,6 +7,7 @@
 
 use std::iter::successors;
 
+use markup5ever::local_name;
 use rustc_hash::FxHashSet;
 use style::stylesheets::CustomMediaMap;
 use style::stylist::CascadeDataDifference;
@@ -82,7 +83,7 @@ impl Document {
     }
 
     fn is_slot(&self, node: NodeId) -> bool {
-        self.is_html_tag(node, "slot")
+        self.is_html_tag(node, &local_name!("slot"))
     }
 
     fn holds_slot(&self, root: NodeId) -> bool {
