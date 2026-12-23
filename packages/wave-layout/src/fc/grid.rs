@@ -4870,7 +4870,9 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         && !(has_other_edges || is_subgrid || ratio.is_some() || parent.annotation_space != 0.0)
         && i.tried.is_some_and(|tried| {
             (tried.area_inline, tried.inline) == (ai, wi)
-                && (!stretched_block || tried.outer <= area.size.block)
+                && (!stretched_block
+                    || tried.outer == area.size.block
+                    || (tried.outer < area.size.block && ctx.stretches_blank(i.id, parent)))
         })
         && !ctx.reads_own_height(i.id, parent);
     let mut cs = parent.clone();

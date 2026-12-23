@@ -83,8 +83,24 @@ impl LayoutCtx<'_> {
                     || !is_fixed(&style.row_gap)
                     || children.any(|child| self.reads_height_as_item(child, is_column, space))
             }
+            BoxKind::Grid => {
+                !has_plain_rows(style)
+                    || children
+                        .any(|child| !self.is_placed(child) && self.reads_outer_height(child))
+            }
             _ => true,
         }
+    }
+
+    /// Whether the box can be given a taller height without moving what is in it.
+    pub(super) fn stretches_blank(&self, id: BoxId, space: &ConstraintSpace) -> bool {
+        let Some(node) = self.boxes.get(id) else {
+            return false;
+        };
+        matches!(
+            node.kind,
+            BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::InlineBlock
+        ) && !self.reads_own_height(id, space)
     }
 
     /// Whether an item notices that its flex container got a height. A row then measures its items
