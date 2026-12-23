@@ -244,6 +244,11 @@ impl Native {
     #[inline(always)]
     pub(super) fn find(vm: &Vm, callee: ObjectId) -> Option<Self> {
         let &[payload, word] = vm.heap.cells.get(callee.raw() as usize + 1)?;
+        Self::from_words(callee, payload, word)
+    }
+
+    #[inline(always)]
+    pub(super) fn from_words(callee: ObjectId, payload: u64, word: u64) -> Option<Self> {
         if (word >> 16) & 0xFF != ObjectKind::NativeFn as u64 {
             return None;
         }
@@ -253,6 +258,11 @@ impl Native {
             shortcut: Shortcut((payload >> 32) as u32),
             has_state: word & u64::from(FLAG_EXOTIC) != 0,
         })
+    }
+
+    #[inline(always)]
+    pub(super) fn callee(self) -> ObjectId {
+        self.callee
     }
 
     #[inline(always)]

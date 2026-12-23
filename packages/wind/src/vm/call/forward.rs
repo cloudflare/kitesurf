@@ -5,27 +5,51 @@
 //! Calls that go through `call`, `apply` or a bound function. Rearranging the registers into
 //! those of a direct call lets the target run in the current loop instead of a nested one.
 
+use core::num::NonZeroU32;
+
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::builtins::function::BOUND_CELLS;
+use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
 use crate::builtins::proxy::stored_length;
 use crate::compiler::bytecode::Entry;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ElementsKind, FLAG_CTOR, ObjectKind};
+use crate::heap::{ElementsKind, FLAG_CTOR, ObjHeader, ObjectKind};
 use crate::host::HostHooks;
-use crate::value::{ObjectId, UpvalId, Value};
+use crate::value::{ChunkId, ElementsId, ObjectId, UpvalId, Value};
 
 use super::super::frame::CallFrame;
 use super::super::iter::array_from_registers;
 use super::super::property::is_callable;
 use super::super::indexed_ops::Ran;
 use super::super::{Vm, arguments, plain_object};
-use super::enter::push_call;
+use super::enter::{push_call, push_known};
+use super::native::Native;
 use super::start::closure_parts;
 use super::{CallSite, call_known, current_site, fail_call, settle};
 
 pub(crate) type Args = SmallVec<[Value; 8]>;
+
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Closure {
+        id: ObjectId,
+        index: u32,
+        chunk: ChunkId,
+    },
+    Native(Native),
+    Other(ObjectId),
+}
+
+impl Target {
+    #[inline(always)]
+    fn id(self) -> ObjectId {
+        match self {
+            Self::Closure { id, .. } | Self::Other(id) => id,
+            Self::Native(native) => native.callee(),
+        }
+    }
+}
 
 fn argument(vm: &Vm, site: CallSite, index: u8) -> Value {
     let register = site.window() + 2 + usize::from(index);
@@ -40,10 +64,26 @@ pub(super) fn forwarded(
     vm: &mut Vm,
     callee: ObjectId,
     site: CallSite,
-) -> Option<(ObjectId, CallSite)> {
-    if Some(callee) != vm.intrinsics.function_call {
-        return forwarded_otherwise(vm, callee, site);
+) -> Option<(Target, CallSite)> {
+    if Some(callee) == vm.intrinsics.function_call {
+        return forward_call(vm, site);
     }
+    if Some(callee) == vm.intrinsics.function_apply {
+        return forward_apply(vm, site);
+    }
+    let &[payload, word] = vm.heap.cells.get(callee.raw() as usize + 1)?;
+    let kind = ((word >> 16) & 0xFF) as u8;
+    if kind == ObjectKind::Closure as u8 && (word as u16) & FLAG_BOUND != 0 {
+        return forward_bound(vm, payload as u32, site);
+    }
+    if kind == ObjectKind::Proxy as u8 {
+        return through_proxy(vm, callee, site);
+    }
+    None
+}
+
+#[inline(always)]
+fn forward_call(vm: &mut Vm, site: CallSite) -> Option<(Target, CallSite)> {
     let this = argument(vm, site, 0);
     let receiver = site.window() + 1;
     let target = target_of(vm, *vm.regs.get(receiver)?)?;
@@ -60,66 +100,101 @@ pub(super) fn forwarded(
     Some(enter(vm, target, site, argc.saturating_sub(1)))
 }
 
-#[inline(never)]
-fn forwarded_otherwise(
-    vm: &mut Vm,
-    callee: ObjectId,
-    site: CallSite,
-) -> Option<(ObjectId, CallSite)> {
+#[inline(always)]
+fn forward_apply(vm: &mut Vm, site: CallSite) -> Option<(Target, CallSite)> {
     let window = site.window();
-    if Some(callee) == vm.intrinsics.function_apply {
-        let (this, list) = (argument(vm, site, 0), argument(vm, site, 1));
-        let target = target_of(vm, *vm.regs.get(window + 1)?)?;
-        let count = if list.is_nullish() {
-            0
-        } else {
-            spread_list(vm, list, site)?
-        };
-        vm.regs[window + 1] = this;
-        return Some(enter(vm, target, site, count));
-    }
-    if vm.heap.kind_of(callee) == ObjectKind::Proxy {
-        return through_proxy(vm, callee, site);
-    }
-    forward_bound(vm, callee, site)
+    let (this, list) = (argument(vm, site, 0), argument(vm, site, 1));
+    let target = target_of(vm, *vm.regs.get(window + 1)?)?;
+    let count = if list.is_nullish() {
+        0
+    } else {
+        spread_list(vm, list, site)?
+    };
+    vm.regs[window + 1] = this;
+    Some(enter(vm, target, site, count))
 }
 
 /// Copies the elements of `list` into the registers of the arguments and returns their number.
 /// `None` leaves the registers as they are, because an index could be missing and inherited.
-#[inline(never)]
+#[inline(always)]
 fn spread_list(vm: &mut Vm, list: Value, site: CallSite) -> Option<usize> {
     let id = list.as_object()?;
     let header = vm.heap.header(id);
-    let length = stored_length(vm, id, header)?;
-    if length == 0 {
+    if header.kind != ObjectKind::Array {
+        return spread_array_like(vm, id, header, list, site);
+    }
+    let Some(elements) = header.elements else {
+        return Some(0);
+    };
+    let first = site.window() + 2;
+    let room = usize::from(site.argc);
+    let length = match vm.heap.elements.get(elements)? {
+        ElementsKind::Empty => return Some(0),
+        ElementsKind::PackedI32(items) if items.len() <= room => {
+            let slots = vm.regs.get_mut(first..first + items.len())?;
+            for (slot, &item) in slots.iter_mut().zip(items.iter()) {
+                *slot = Value::from_i32(item);
+            }
+            return Some(items.len());
+        }
+        ElementsKind::PackedValues(items) if items.len() <= room => {
+            return copy_packed_values(vm.regs.get_mut(first..first + items.len())?, items, list);
+        }
+        ElementsKind::PackedF64(items) if items.len() <= room => {
+            let slots = vm.regs.get_mut(first..first + items.len())?;
+            for (slot, &item) in slots.iter_mut().zip(items.iter()) {
+                *slot = Value::from_f64(item);
+            }
+            return Some(items.len());
+        }
+        ElementsKind::PackedI32(items) => items.len(),
+        ElementsKind::PackedValues(items) => items.len(),
+        ElementsKind::PackedF64(items) => items.len(),
+        ElementsKind::Sparse(_) => return None,
+    };
+    spread_long(vm, elements, length, list, site)
+}
+
+fn copy_packed_values(slots: &mut [Value], items: &[Value], list: Value) -> Option<usize> {
+    if items.is_empty() {
         return Some(0);
     }
+    // Looking for holes while copying also keeps the compiler from making this a bulk
+    // copy, which costs a call out of the compiled code even for a single value.
+    let given = [slots[0], list];
+    for (at, &item) in items.iter().enumerate() {
+        if item.is_empty() {
+            slots
+                .iter_mut()
+                .zip(given)
+                .for_each(|(slot, value)| *slot = value);
+            return None;
+        }
+        slots[at] = item;
+    }
+    Some(items.len())
+}
+
+#[inline(never)]
+fn spread_long(
+    vm: &mut Vm,
+    elements: ElementsId,
+    length: usize,
+    list: Value,
+    site: CallSite,
+) -> Option<usize> {
     make_room(vm, site, length)?;
     let first = site.window() + 2;
     let slots = vm.regs.get_mut(first..first + length)?;
-    match vm.heap.elements.get(header.elements?)? {
-        ElementsKind::PackedValues(items) => {
-            let items = items.get(..length)?;
-            // Looking for holes while copying also keeps the compiler from making this a bulk
-            // copy, which costs a call out of the compiled code even for a single value.
-            let given = [slots[0], list];
-            for (at, &item) in items.iter().enumerate() {
-                if item.is_empty() {
-                    slots
-                        .iter_mut()
-                        .zip(given)
-                        .for_each(|(slot, value)| *slot = value);
-                    return None;
-                }
-                slots[at] = item;
-            }
-        }
+    match vm.heap.elements.get(elements)? {
+        ElementsKind::PackedValues(items) => copy_packed_values(slots, items.get(..length)?, list),
         ElementsKind::PackedI32(items) => {
             let items = items.get(..length)?;
             slots
                 .iter_mut()
                 .zip(items)
                 .for_each(|(slot, &item)| *slot = Value::from_i32(item));
+            Some(length)
         }
         ElementsKind::PackedF64(items) => {
             let items = items.get(..length)?;
@@ -127,21 +202,38 @@ fn spread_list(vm: &mut Vm, list: Value, site: CallSite) -> Option<usize> {
                 .iter_mut()
                 .zip(items)
                 .for_each(|(slot, &item)| *slot = Value::from_f64(item));
+            Some(length)
         }
-        ElementsKind::Empty | ElementsKind::Sparse(_) => return None,
+        ElementsKind::Empty | ElementsKind::Sparse(_) => None,
     }
-    Some(length)
+}
+
+#[inline(never)]
+fn spread_array_like(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    list: Value,
+    site: CallSite,
+) -> Option<usize> {
+    let length = stored_length(vm, id, header)?;
+    if length == 0 {
+        return Some(0);
+    }
+    spread_long(vm, header.elements?, length, list, site)
 }
 
 /// Most bound functions have a receiver and no arguments, so only two registers change.
-fn forward_bound(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId, CallSite)> {
-    let (index, chunk, _) = closure_parts(vm, callee)?;
-    vm.chunks.get_mut(chunk)?.enter(Entry::BINDS)?;
-    let cells = &vm.heap.closures.get_raw(index)?.upvalues;
-    let read = |at: usize| Some(vm.heap.upvalues.get_raw(cells.get(at)?.raw())?.value);
-    let (target, this) = (read(0)?, read(1)?);
-    let own = cells.len().checked_sub(BOUND_CELLS)?;
-    let target = target_of(vm, target)?;
+#[inline(always)]
+fn forward_bound(vm: &mut Vm, index: u32, site: CallSite) -> Option<(Target, CallSite)> {
+    let data = vm.heap.closures.get_raw(index)?;
+    let target_id = data.env?;
+    let own = data.upvalues.len().checked_sub(BOUND_CELLS)?;
+    let this = match data.home {
+        Some(object) => Value::from_object(object),
+        None => vm.heap.upvalues.get_raw(data.upvalues.get(1)?.raw())?.value,
+    };
+    let target = target_of_id(vm, target_id)?;
     if own > 0 {
         insert_arguments(vm, index, site, own)?;
     }
@@ -150,6 +242,7 @@ fn forward_bound(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(Objec
 }
 
 /// Puts the arguments that `bind` was given in front of those of the call.
+#[inline(never)]
 fn insert_arguments(vm: &mut Vm, index: u32, site: CallSite, own: usize) -> Option<()> {
     let given = site.window() + 2;
     let argc = usize::from(site.argc);
@@ -169,7 +262,7 @@ fn insert_arguments(vm: &mut Vm, index: u32, site: CallSite, own: usize) -> Opti
 /// Undoes a call of a proxy. An `apply` trap gets the arguments in an array, and its result needs
 /// no check. Without the trap the call goes to the target as it is.
 #[inline(never)]
-fn through_proxy(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId, CallSite)> {
+fn through_proxy(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(Target, CallSite)> {
     let raw = vm.heap.header(callee).payload as u32;
     let data = *vm.heap.proxies.get_raw(raw).filter(|data| !data.revoked)?;
     let target = target_of(vm, data.target)?;
@@ -209,7 +302,13 @@ pub(crate) fn apply_arguments(
     if let Some((target, site)) = forwarded_registers(vm, frame, site, list) {
         argc = site.argc;
         let limit = vm.heap.call_limit();
-        if push_call(vm, limit, target, site).is_some() {
+        let pushed = match target {
+            Target::Closure { id, index, chunk } => {
+                push_known(vm, limit, id, index, chunk, site).is_some()
+            }
+            other => push_call(vm, limit, other.id(), site).is_some(),
+        };
+        if pushed {
             return Ran::Caught;
         }
     } else {
@@ -235,7 +334,7 @@ fn forwarded_registers(
     frame: CallFrame,
     site: CallSite,
     list: usize,
-) -> Option<(ObjectId, CallSite)> {
+) -> Option<(Target, CallSite)> {
     let window = site.caller_base + usize::from(site.a);
     let callee = vm.regs[window].as_object()?;
     if Some(callee) != vm.intrinsics.function_apply || !vm.regs[list].is_undefined() {
@@ -243,16 +342,29 @@ fn forwarded_registers(
     }
     let target = target_of(vm, vm.regs[window + 1])?;
     let argc = usize::from(frame.argc);
-    make_room(vm, site, argc)?;
+    if argc > usize::from(site.argc) {
+        make_room(vm, site, argc)?;
+    }
     let first = site.caller_base + 1;
     vm.regs[window + 1] = vm.regs[window + 2];
-    vm.regs.copy_within(first..first + argc, window + 2);
+    match argc {
+        0 => {}
+        1 => vm.regs[window + 2] = vm.regs[first],
+        2 => {
+            let a0 = vm.regs[first];
+            let a1 = vm.regs[first + 1];
+            vm.regs[window + 2] = a0;
+            vm.regs[window + 3] = a1;
+        }
+        _ => vm.regs.copy_within(first..first + argc, window + 2),
+    }
     Some(enter(vm, target, site, argc))
 }
 
-fn enter(vm: &mut Vm, target: ObjectId, site: CallSite, argc: usize) -> (ObjectId, CallSite) {
+#[inline(always)]
+fn enter(vm: &mut Vm, target: Target, site: CallSite, argc: usize) -> (Target, CallSite) {
     let argc = argc as u8;
-    vm.regs[site.caller_base + usize::from(site.a)] = Value::from_object(target);
+    vm.regs[site.caller_base + usize::from(site.a)] = Value::from_object(target.id());
     (target, CallSite { argc, ..site })
 }
 
@@ -267,16 +379,36 @@ fn make_room(vm: &mut Vm, site: CallSite, argc: usize) -> Option<()> {
     Some(())
 }
 
-/// Leaves everything that throws to the function it was called through, for its message.
-fn target_of(vm: &Vm, value: Value) -> Option<ObjectId> {
-    let id = value.as_object()?;
-    let (kind, _, flags) = vm.heap.callee_words(id);
-    let callable = match kind {
-        ObjectKind::Closure => flags & FLAG_CTOR == 0,
-        ObjectKind::NativeFn => true,
-        _ => is_callable(vm, value),
-    };
-    callable.then_some(id)
+#[inline(always)]
+fn target_of(vm: &Vm, value: Value) -> Option<Target> {
+    target_of_id(vm, value.as_object()?)
+}
+
+#[inline(always)]
+fn target_of_id(vm: &Vm, id: ObjectId) -> Option<Target> {
+    let &[payload, word] = vm.heap.cells.get(id.raw() as usize + 1)?;
+    let kind = ((word >> 16) & 0xFF) as u8;
+    if kind == ObjectKind::Closure as u8 {
+        let flags = word as u16;
+        if flags & FLAG_CTOR != 0 {
+            return None;
+        }
+        if flags & FLAG_BOUND != 0 {
+            return Some(Target::Other(id));
+        }
+        let Some(raw) = NonZeroU32::new((payload >> 32) as u32) else {
+            return Some(Target::Other(id));
+        };
+        return Some(Target::Closure {
+            id,
+            index: payload as u32,
+            chunk: ChunkId::new(raw),
+        });
+    }
+    if kind == ObjectKind::NativeFn as u8 {
+        return Native::from_words(id, payload, word).map(Target::Native);
+    }
+    is_callable(vm, Value::from_object(id)).then_some(Target::Other(id))
 }
 
 pub(crate) struct BoundFunction {
@@ -461,5 +593,123 @@ mod tests {
             .expect("script");
         assert_eq!(total(Event::NestedRun) - before, 1);
         assert_eq!(engine.realm().vm.natives.len(), natives);
+    }
+
+    #[test]
+    fn bound_object_receiver_and_home_guard() {
+        check(&[
+            (
+                "const box = { v: 7 };
+                 function read(a, b) {
+                     const self = this === box ? 'box' : typeof this + ':' + String(this);
+                     return [self, a, b].join();
+                 }
+                 function strictRead(a) {
+                     'use strict';
+                     return [this === box ? 'box' : String(this), a].join();
+                 }
+                 [
+                     read.bind(box)(1, 2),
+                     read.bind(box, 1)(2),
+                     read.bind('s')(3),
+                     strictRead.bind(box)(4),
+                     strictRead.bind(null)(5),
+                 ].join('|')",
+                "box,1,2|box,1,2|object:s,3,|box,4|null,5",
+            ),
+            (
+                "class Base { constructor(x) { this.x = x } }
+                 class Sub extends Base {
+                     constructor(x) {
+                         const init = () => super(x);
+                         init();
+                         this.y = 2;
+                     }
+                 }
+                 const BoundSub = Sub.bind(Sub.prototype, 9);
+                 const inst = new BoundSub();
+                 [inst instanceof Sub, inst instanceof Base, inst.x, inst.y].join()",
+                "true,true,9,2",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn apply_short_long_and_hole_lists_preserve_arguments() {
+        for (call, expected) in [
+            ("strict.apply(5, [])", "5,,,0"),
+            ("strict.apply(5, [1])", "5,1,,1"),
+            ("strict.apply(5, [1, 2])", "5,1,2,2"),
+            ("strict.apply(5, [1.5])", "5,1.5,,1"),
+            ("strict.apply(5, ['a', 'b'])", "5,a,b,2"),
+            ("strict.apply(5, [,])", "5,,,1"),
+            ("strict.apply(5, [1, ,])", "5,1,,2"),
+            ("strict.apply(5, [1, 2, 3, 4])", "5,1,2,4"),
+            ("strict.apply(5, { length: 0 })", "5,,,0"),
+            ("strict.apply(5, { length: 2 })", "5,,,2"),
+            (
+                "(function () { return strict.apply(this, arguments) }).call(5)",
+                "5,,,0",
+            ),
+            (
+                "(function () { return strict.apply(this, arguments) }).call(5, 1)",
+                "5,1,,1",
+            ),
+            (
+                "(function () { return strict.apply(this, arguments) }).call(5, 1, 2, 3, 4)",
+                "5,1,2,4",
+            ),
+            (
+                "(function () { return Math.max.apply(null, arguments) })(3, 9, 4)",
+                "9",
+            ),
+        ] {
+            check(&[(&format!("{SHOW}{call}"), expected)]);
+        }
+    }
+
+    #[test]
+    fn forwarded_proxies_reflect_and_shortcuts() {
+        check(&[
+            (
+                "const trap = new Proxy(function (a, b) { return a + b }, {
+                     apply(t, self, args) { return self.tag + ':' + t(...args) }
+                 });
+                 const recv = new Proxy({ tag: 'p', n: 10 }, {
+                     get(t, k) { return k === 'n' ? t.n * 2 : t[k] }
+                 });
+                 function read(a) { return this.n + a }
+                 [
+                     trap.call(recv, 1, 2),
+                     trap.apply(recv, [3, 4]),
+                     trap.bind(recv, 5)(6),
+                     read.call(recv, 1),
+                     read.apply(recv, [2]),
+                     read.bind(recv)(3),
+                 ].join('|')",
+                "p:3|p:7|p:11|21|22|23",
+            ),
+            (
+                "const box = { base: 4 };
+                 function sum(a, b) { return this.base + a + b }
+                 const dv = new DataView(new ArrayBuffer(16));
+                 const set = DataView.prototype.setFloat64;
+                 const get = DataView.prototype.getFloat64;
+                 const fix = Number.prototype.toFixed;
+                 set.call(dv, 0, 1.5, true);
+                 const a = get.apply(dv, [0, true]);
+                 set.apply(dv, [8, 2.25, false]);
+                 const b = get.call(dv, 8, false);
+                 [
+                     Reflect.apply(sum.bind(box, 1), { base: 99 }, [2]),
+                     Reflect.apply.call(null, sum, box, [3, 4]),
+                     fix.call(1.234, 2),
+                     fix.apply(5.6, [2]),
+                     a,
+                     b,
+                 ].join('|')",
+                "7|11|1.23|5.60|1.5|2.25",
+            ),
+        ]);
     }
 }
