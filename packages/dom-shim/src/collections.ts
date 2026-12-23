@@ -50,6 +50,11 @@ import {
   nodeOwnerDoc,
   registerFinalizationHeld,
   type NodeOwnerDocument,
+  classListCache,
+  relListCache,
+  htmlForCache,
+  sandboxCache,
+  sizesCache,
 } from "./registries.js";
 import { getInternalState, getInternals } from "./internal-state.js";
 import { ATTRIBUTE_NODE, ELEMENT_NODE, DOCUMENT_FRAGMENT_NODE, HTML_NS } from "./constants.js";
@@ -1337,40 +1342,164 @@ const htmlCollectionHandler: ProxyHandler<HtmlCollectionProxyTarget> = {
   },
 };
 
-// ----- DOMTokenList -------------------------------------------------------
-// Live tokenized view for classList and reflected attributes:
-// https://dom.spec.whatwg.org/#interface-domtokenlist
-// Empty removals preserve an absent backing attribute.
-interface TokenListState {
-  el: Element;
-  attr: string;
-  // Undefined for lists without supported tokens (classList), whose
-  // supports() throws.
-  supported: ReadonlySet<string> | undefined;
-}
-const tokenListStates = new WeakMap<object, TokenListState>();
+// ----- DOMTokenList: live tokenized view for classList and reflected attributes.
+// Empty removals preserve absent attributes; expandos pin the list to its element.
+const pinnedTokenLists = new WeakMap<object, Set<DOMTokenListCls>>();
 
-function tokenListState(list: object): TokenListState {
+function tokenListCacheFor(attr: string): WeakMap<object, WeakRef<DOMTokenListCls>> | null {
+  switch (attr) {
+    case "class":
+      return classListCache;
+    case "rel":
+      return relListCache;
+    case "for":
+      return htmlForCache;
+    case "sandbox":
+      return sandboxCache;
+    case "sizes":
+      return sizesCache;
+    default:
+      return null;
+  }
+}
+
+function pinTokenList(el: Element, proxy: DOMTokenListCls): void {
+  let set = pinnedTokenLists.get(el);
+  if (!set) {
+    set = new Set();
+    pinnedTokenLists.set(el, set);
+  }
+  set.add(proxy);
+}
+
+// One-field handler for classList; reflected lists subclass to store attribute and tokens.
+class TokenListHandler implements ProxyHandler<DOMTokenListCls> {
+  readonly el: Element;
+  constructor(el: Element) {
+    this.el = el;
+  }
+  get attr(): string {
+    return "class";
+  }
+  get supported(): ReadonlySet<string> | undefined {
+    return undefined;
+  }
+  readAttr(): string | null {
+    const value = this.el.getAttribute(this.attr);
+    return value == null ? null : value;
+  }
+  writeAttr(value: string): void {
+    this.el.setAttribute(this.attr, value);
+  }
+  tokens(): string[] {
+    return parseTokens(this.readAttr());
+  }
+  get(t: DOMTokenListCls, prop: string | symbol, receiver: unknown): unknown {
+    if (prop === "length") return this.tokens().length;
+    // WPT DOMTokenList-iteration checks these are Array.prototype's own functions.
+    if (prop === "values") return Array.prototype.values;
+    if (prop === "keys") return Array.prototype.keys;
+    if (prop === "entries") return Array.prototype.entries;
+    if (prop === "forEach") return Array.prototype.forEach;
+    if (isIndexKey(prop)) {
+      const index = Number(prop);
+      const tokens = this.tokens();
+      return index < tokens.length ? tokens[index] : undefined;
+    }
+    return Reflect.get(t, prop, receiver);
+  }
+  set(t: DOMTokenListCls, prop: string | symbol, value: unknown, receiver: unknown): boolean {
+    if (isIndexKey(prop)) return false;
+    return Reflect.set(t, prop, value, receiver);
+  }
+  pin(): void {
+    const proxy = tokenListCacheFor(this.attr)?.get(this.el)?.deref();
+    if (proxy) pinTokenList(this.el, proxy);
+  }
+  defineProperty(
+    t: DOMTokenListCls,
+    prop: string | symbol,
+    descriptor: PropertyDescriptor,
+  ): boolean {
+    if (prop === "length" || isIndexKey(prop)) return false;
+    const ok = Reflect.defineProperty(t, prop, descriptor);
+    if (ok) this.pin();
+    return ok;
+  }
+  setPrototypeOf(t: DOMTokenListCls, proto: object | null): boolean {
+    const ok = Reflect.setPrototypeOf(t, proto);
+    if (ok) this.pin();
+    return ok;
+  }
+  preventExtensions(t: DOMTokenListCls): boolean {
+    const ok = Reflect.preventExtensions(t);
+    if (ok) this.pin();
+    return ok;
+  }
+  has(t: DOMTokenListCls, prop: string | symbol): boolean {
+    if (prop === "length") return true;
+    if (prop === "values" || prop === "keys" || prop === "entries" || prop === "forEach") {
+      return true;
+    }
+    if (isIndexKey(prop)) return Number(prop) < this.tokens().length;
+    return prop in t;
+  }
+  ownKeys(t: DOMTokenListCls): Array<string | symbol> {
+    const tokens = this.tokens();
+    const keys: Array<string | symbol> = [];
+    for (let i = 0; i < tokens.length; i++) keys.push(String(i));
+    keys.push("length");
+    for (const key of Reflect.ownKeys(t)) {
+      if (key !== "length" && !(isIndexKey(key) && Number(key) < tokens.length)) {
+        keys.push(key);
+      }
+    }
+    return keys;
+  }
+  getOwnPropertyDescriptor(
+    t: DOMTokenListCls,
+    prop: string | symbol,
+  ): PropertyDescriptor | undefined {
+    if (prop === "length") return hiddenDescriptor(this.tokens().length);
+    if (isIndexKey(prop)) {
+      const index = Number(prop);
+      const tokens = this.tokens();
+      if (index < tokens.length) return indexDescriptor(tokens[index]);
+    }
+    return Reflect.getOwnPropertyDescriptor(t, prop);
+  }
+}
+
+class ReflectedTokenListHandler extends TokenListHandler {
+  readonly #attr: string;
+  readonly #supported: ReadonlySet<string> | undefined;
+  constructor(el: Element, attr: string, supported?: ReadonlySet<string>) {
+    super(el);
+    this.#attr = attr;
+    this.#supported = supported;
+  }
+  override get attr(): string {
+    return this.#attr;
+  }
+  override get supported(): ReadonlySet<string> | undefined {
+    return this.#supported;
+  }
+}
+
+const tokenListStates = new WeakMap<object, TokenListHandler>();
+
+function tokenListState(list: object): TokenListHandler {
   const state = tokenListStates.get(list);
   if (!state) throw new TypeError("Illegal invocation");
   return state;
 }
 
-function readTokenAttr(state: TokenListState): string | null {
-  return state.el.hasAttribute(state.attr) ? state.el.getAttribute(state.attr) || "" : null;
-}
-
-function writeTokenAttr(state: TokenListState, value: string): void {
-  state.el.setAttribute(state.attr, value);
-}
-
 function tokensOf(list: object): string[] {
-  const state = tokenListStates.get(list);
-  return state ? parseTokens(readTokenAttr(state)) : [];
+  return tokenListStates.get(list)?.tokens() ?? [];
 }
 
-function writeTokens(state: TokenListState, tokens: string[]): void {
-  writeTokenAttr(state, tokens.join(" "));
+function writeTokens(state: TokenListHandler, tokens: string[]): void {
+  state.writeAttr(tokens.join(" "));
 }
 
 const ASCII_WHITESPACE = /[\u0009\u000a\u000c\u000d\u0020]/;
@@ -1391,15 +1520,15 @@ class DOMTokenListCls implements Idl.DOMTokenList {
     return tokensOf(this).length;
   }
   get value() {
-    return readTokenAttr(tokenListState(this)) || "";
+    return tokenListState(this).readAttr() || "";
   }
   set value(v: string) {
-    writeTokenAttr(tokenListState(this), String(v ?? ""));
+    tokenListState(this).writeAttr(String(v ?? ""));
   }
   add(...tokens: string[]) {
     const state = tokenListState(this);
     const validated = tokens.map((t) => validateToken(t, "add"));
-    const cur = parseTokens(readTokenAttr(state));
+    const cur = state.tokens();
     const seen = new Set(cur);
     for (const t of validated) {
       if (!seen.has(t)) {
@@ -1412,18 +1541,17 @@ class DOMTokenListCls implements Idl.DOMTokenList {
   remove(...tokens: string[]) {
     const state = tokenListState(this);
     const validated = new Set(tokens.map((t) => validateToken(t, "remove")));
-    const before = readTokenAttr(state);
+    const before = state.readAttr();
     const after = parseTokens(before).filter((t) => !validated.has(t));
-    // An absent attribute stays absent when no tokens remain; otherwise
-    // the write also normalizes the serialization.
+    // An absent attribute stays absent when no tokens remain; otherwise the write normalizes it.
     // https://dom.spec.whatwg.org/#concept-dtl-update
-    if (readTokenAttr(state) === null && after.length === 0) return;
+    if (before === null && after.length === 0) return;
     writeTokens(state, after);
   }
   toggle(token: string, force?: boolean) {
     const state = tokenListState(this);
     const v = validateToken(token, "toggle");
-    const cur = parseTokens(readTokenAttr(state));
+    const cur = state.tokens();
     const has = cur.includes(v);
     const want = typeof force === "boolean" ? force : !has;
     if (want && !has) {
@@ -1452,7 +1580,7 @@ class DOMTokenListCls implements Idl.DOMTokenList {
         "InvalidCharacterError",
       );
     }
-    const cur = parseTokens(readTokenAttr(state));
+    const cur = state.tokens();
     const idx = cur.indexOf(o);
     if (idx < 0) return false;
     // Replace in place; a later copy of newToken is dropped.
@@ -1468,7 +1596,7 @@ class DOMTokenListCls implements Idl.DOMTokenList {
     return supported.has(String(token).toLowerCase());
   }
   toString() {
-    return readTokenAttr(tokenListState(this)) || "";
+    return tokenListState(this).readAttr() || "";
   }
 }
 // WebIDL iterable<DOMString>: WPT DOMTokenList-iteration checks that
@@ -4626,177 +4754,144 @@ function parseTokens(serialized: string | null): string[] {
   }
   return out;
 }
-function readTokenList(target: DOMTokenListCls): string[] {
-  return parseTokens(readTokenAttr(tokenListState(target)));
-}
-
-const tokenListHandler: ProxyHandler<DOMTokenListCls> = {
-  get(t, prop, receiver) {
-    if (prop === "length") return readTokenList(t).length;
-    // WebIDL iterable<DOMString>: WPT DOMTokenList-iteration checks that
-    // these are Array.prototype's own functions. finalizeInterface would
-    // wrap them on the prototype, so the proxy serves them.
-    if (prop === "values") return Array.prototype.values;
-    if (prop === "keys") return Array.prototype.keys;
-    if (prop === "entries") return Array.prototype.entries;
-    if (prop === "forEach") return Array.prototype.forEach;
-    if (isIndexKey(prop)) {
-      const index = Number(prop);
-      const tokens = readTokenList(t);
-      return index < tokens.length ? tokens[index] : undefined;
-    }
-    return Reflect.get(t, prop, receiver);
-  },
-  set(t, prop, value) {
-    // Indexed writes are rejected.
-    if (isIndexKey(prop)) return false;
-    return Reflect.set(t, prop, value);
-  },
-  has(t, prop) {
-    if (prop === "length") return true;
-    if (prop === "values" || prop === "keys" || prop === "entries" || prop === "forEach")
-      return true;
-    if (isIndexKey(prop)) return Number(prop) < readTokenList(t).length;
-    return prop in t;
-  },
-  ownKeys(t) {
-    const tokens = readTokenList(t);
-    const keys: (string | symbol)[] = [];
-    for (let i = 0; i < tokens.length; i++) keys.push(String(i));
-    keys.push("length");
-    return keys;
-  },
-  getOwnPropertyDescriptor(t, prop) {
-    if (prop === "length") return hiddenDescriptor(readTokenList(t).length);
-    if (isIndexKey(prop)) {
-      const index = Number(prop);
-      const tokens = readTokenList(t);
-      if (index < tokens.length) return indexDescriptor(tokens[index]);
-    }
-    return Reflect.getOwnPropertyDescriptor(t, prop);
-  },
-};
-
 function makeDOMTokenList(
   el: Element,
   attr: string,
   supported?: ReadonlySet<string>,
 ): DOMTokenListCls {
+  const handler =
+    attr === "class" && supported === undefined
+      ? new TokenListHandler(el)
+      : new ReflectedTokenListHandler(el, attr, supported);
   const target: DOMTokenListCls = Object.create(DOMTokenListCls.prototype);
-  const proxy = new Proxy(target, tokenListHandler);
-  // Both are registered: a prototype method runs on the proxy, and the
-  // set trap runs the value setter on the target.
-  const state: TokenListState = { el, attr, supported };
-  tokenListStates.set(target, state);
-  tokenListStates.set(proxy, state);
+  const proxy = new Proxy(target, handler);
+  tokenListStates.set(proxy, handler);
   return proxy;
 }
 
 // ----- NamedNodeMap -------------------------------------------------------
 // Prototype methods keep own keys limited to indexes and attribute names.
 
-// The map's backing state. list and byName are the owner's attribute
-// snapshot, mutated in place so a held map sees setNamedItem and
-// removeNamedItem. refresh re-syncs them when the document has mutated
-// since the last read, which keeps the map live.
-interface NamedNodeMapState {
-  list: AttrCls[];
-  byName: Record<string, AttrCls>;
-  owner: Element | null;
-  refresh: (() => void) | null;
-}
-const namedNodeMapStates = new WeakMap<object, NamedNodeMapState>();
-
-// Syncs the map and returns its state, or undefined for a map that
-// makeNamedNodeMap didn't create (NamedNodeMap.prototype itself).
-function syncedNamedNodeMap(map: object): NamedNodeMapState | undefined {
-  const state = namedNodeMapStates.get(map);
-  state?.refresh?.();
-  return state;
+// Skip uppercase attribute names only for an HTML element in an HTML document.
+// https://dom.spec.whatwg.org/#ref-for-dfn-supported-property-names
+function hidesUppercaseNames(owner: Element): boolean {
+  if (hasParsedHandle(owner)) return false;
+  const ownerNsEntry = elemNs.get(owner._id);
+  const isHtmlElement = !ownerNsEntry || ownerNsEntry.ns === HTML_NS;
+  const isHtmlDoc = elementOwnerIsHtml.get(owner._id) !== false;
+  return isHtmlElement && isHtmlDoc;
 }
 
-function ownerOrThrow(map: object, method: string): { state: NamedNodeMapState; owner: Element } {
-  const state = namedNodeMapStates.get(map);
-  if (!state?.owner) {
+// One small handler per element; attributes are read from the owner without a snapshot.
+class LiveNamedNodeMap implements ProxyHandler<NamedNodeMapCls> {
+  readonly owner: Element;
+  constructor(owner: Element) {
+    this.owner = owner;
+  }
+  get(t: NamedNodeMapCls, prop: string | symbol, receiver: unknown): unknown {
+    if (typeof prop !== "string") return Reflect.get(t, prop, receiver);
+    if (isIndexKey(prop)) return this.owner._attrAt(Number(prop)) ?? undefined;
+    // Prototype members (`item`, `length`, `toString`) win over same-named attributes.
+    if (prop in t) return Reflect.get(t, prop, receiver);
+    return this.owner._attrByName(prop) ?? undefined;
+  }
+  set(): boolean {
+    return false;
+  }
+  has(t: NamedNodeMapCls, prop: string | symbol): boolean {
+    if (typeof prop !== "string") return prop in t;
+    if (isIndexKey(prop)) return Number(prop) < this.owner._attrCount();
+    return prop in t || this.owner._hasExposedAttr(prop);
+  }
+  ownKeys(): Array<string | symbol> {
+    const names = this.owner._attrExposedNames();
+    const keys: Array<string | symbol> = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < names.length; i++) {
+      const idx = String(i);
+      keys.push(idx);
+      seen.add(idx);
+    }
+    const hideUppercase = hidesUppercaseNames(this.owner);
+    for (let i = 0; i < names.length; i++) {
+      const k = names[i];
+      if (seen.has(k)) continue;
+      seen.add(k);
+      if (hideUppercase && /[A-Z]/.test(k)) continue;
+      keys.push(k);
+    }
+    return keys;
+  }
+  getOwnPropertyDescriptor(
+    t: NamedNodeMapCls,
+    prop: string | symbol,
+  ): PropertyDescriptor | undefined {
+    if (typeof prop === "string") {
+      if (isIndexKey(prop)) {
+        const attr = this.owner._attrAt(Number(prop));
+        if (attr) return indexDescriptor(attr);
+      }
+      if (!(hidesUppercaseNames(this.owner) && /[A-Z]/.test(prop))) {
+        const attr = this.owner._attrByName(prop);
+        if (attr) return hiddenDescriptor(attr);
+      }
+    }
+    return Reflect.getOwnPropertyDescriptor(t, prop);
+  }
+}
+
+const namedNodeMapStates = new WeakMap<object, LiveNamedNodeMap>();
+
+function ownerOrThrow(map: object, method: string): Element {
+  const live = namedNodeMapStates.get(map);
+  if (!live) {
     throw new DOMException(
       method + ": NamedNodeMap is detached from an Element",
       "InvalidStateError",
     );
   }
-  return { state, owner: state.owner };
-}
-
-function forgetAttr(state: NamedNodeMapState, attr: AttrCls): void {
-  const idx = state.list.indexOf(attr);
-  if (idx >= 0) state.list.splice(idx, 1);
-  if (state.byName[attr.name] === attr) delete state.byName[attr.name];
-}
-
-// The supported property names skip names with uppercase letters only
-// for an HTML element in an HTML document.
-// https://dom.spec.whatwg.org/#ref-for-dfn-supported-property-names
-function hidesUppercaseNames(list: AttrCls[]): boolean {
-  const owner = list[0] && list[0]._ownerElement;
-  // The parser has folded the names that HTML folds.
-  // The registries below know only elements of the page.
-  if (owner && hasParsedHandle(owner)) return false;
-  const ownerNsEntry = owner && elemNs.get(owner._id);
-  const isHtmlElement = !ownerNsEntry || ownerNsEntry.ns === "http://www.w3.org/1999/xhtml";
-  const isHtmlDoc = !owner || elementOwnerIsHtml.get(owner._id) !== false;
-  return isHtmlElement && isHtmlDoc;
+  return live.owner;
 }
 
 // The proxy in makeNamedNodeMap serves the indexed and named reads.
 class NamedNodeMapCls implements Idl.NamedNodeMap {
   readonly [index: number]: AttrCls | null;
   item(index: number) {
-    const list = syncedNamedNodeMap(this)?.list;
-    if (!list) return null;
-    const idx = Number(index) >>> 0;
-    return idx >= 0 && idx < list.length ? list[idx] : null;
+    const live = namedNodeMapStates.get(this);
+    if (!live) return null;
+    return live.owner._attrAt(Number(index) >>> 0);
   }
   getNamedItem(name: string) {
-    const byName = syncedNamedNodeMap(this)?.byName;
-    if (!byName || typeof name !== "string") return null;
-    return byName[name] || null;
+    const live = namedNodeMapStates.get(this);
+    if (!live || typeof name !== "string") return null;
+    return live.owner._attrByName(name);
   }
   getNamedItemNS(ns: string | null, localName: string) {
-    const list = syncedNamedNodeMap(this)?.list;
-    if (!list || typeof localName !== "string") return null;
+    const live = namedNodeMapStates.get(this);
+    if (!live || typeof localName !== "string") return null;
     const targetNs = ns === null || ns === undefined || ns === "" ? null : String(ns);
-    for (const a of list) {
-      const aNs = a.namespaceURI || null;
-      if (aNs === targetNs && a.localName === localName) return a;
-    }
-    return null;
+    return live.owner._attrByNS(targetNs, localName);
   }
-  // The owner element does the work; the snapshot is then patched so a
-  // held map sees the change without a re-read (WPT attributes.html).
   setNamedItem(attr: Idl.Attr) {
-    const { state, owner } = ownerOrThrow(this, "setNamedItem");
+    const owner = ownerOrThrow(this, "setNamedItem");
     // SAFETY: page-visible Attr objects are created by this DOM shim as AttrCls.
-    const localAttr = attr as AttrCls;
-    const previous: AttrCls | null = owner.setAttributeNode(localAttr);
-    if (previous && previous !== localAttr) forgetAttr(state, previous);
-    if (state.list.indexOf(localAttr) === -1) state.list.push(localAttr);
-    state.byName[localAttr.name] = localAttr;
-    return previous || null;
+    return owner.setAttributeNode(attr as AttrCls) || null;
   }
   setNamedItemNS(attr: Idl.Attr) {
     return this.setNamedItem(attr);
   }
   removeNamedItem(name: string) {
-    const { state, owner } = ownerOrThrow(this, "removeNamedItem");
-    const attr: AttrCls | null = state.byName[String(name)] || owner.getAttributeNode(String(name));
+    const owner = ownerOrThrow(this, "removeNamedItem");
+    const key = String(name);
+    const attr: AttrCls | null = owner._attrByName(key) || owner.getAttributeNode(key);
     if (!attr) {
       throw new DOMException(`removeNamedItem: no attribute named '${name}'`, "NotFoundError");
     }
     owner.removeAttributeNode(attr);
-    forgetAttr(state, attr);
     return attr;
   }
   removeNamedItemNS(ns: string | null, localName: string) {
-    const { state, owner } = ownerOrThrow(this, "removeNamedItemNS");
+    const owner = ownerOrThrow(this, "removeNamedItemNS");
     const attr = this.getNamedItemNS(ns, localName);
     if (!attr) {
       throw new DOMException(
@@ -4805,101 +4900,22 @@ class NamedNodeMapCls implements Idl.NamedNodeMap {
       );
     }
     owner.removeAttributeNode(attr);
-    forgetAttr(state, attr);
     return attr;
   }
   get length() {
-    return syncedNamedNodeMap(this)?.list.length ?? 0;
+    return namedNodeMapStates.get(this)?.owner._attrCount() ?? 0;
   }
   [Symbol.iterator](): ArrayIterator<AttrCls> {
-    return (syncedNamedNodeMap(this)?.list ?? [])[Symbol.iterator]();
+    const live = namedNodeMapStates.get(this);
+    return (live ? live.owner._attrSnapshot() : [])[Symbol.iterator]();
   }
 }
 
-function makeNamedNodeMap(
-  list: AttrCls[],
-  byName: Record<string, AttrCls>,
-  owner: Element | null = null,
-  refresh: (() => void) | null = null,
-): NamedNodeMapCls {
+function makeNamedNodeMap(owner: Element): NamedNodeMapCls {
+  const live = new LiveNamedNodeMap(owner);
   const target: NamedNodeMapCls = Object.create(NamedNodeMapCls.prototype);
-  // Without an explicit owner, take the first attribute's owner element.
-  if (!owner && list.length > 0 && list[0]._ownerElement) {
-    owner = list[0]._ownerElement;
-  }
-  const state: NamedNodeMapState = { list, byName, owner, refresh };
-  const sync = () => {
-    refresh?.();
-  };
-  const proxy = new Proxy(target, {
-    get(t, prop, receiver) {
-      sync();
-      if (typeof prop === "string" && /^\d+$/.test(prop)) {
-        const i = +prop;
-        return i < list.length ? list[i] : undefined;
-      }
-      // An attribute named like a prototype member (`item`, `length`,
-      // `toString`) doesn't shadow it (WPT attributes-namednodemap.html).
-      if (typeof prop === "string" && byName[prop] !== undefined && !(prop in t)) {
-        return byName[prop];
-      }
-      return Reflect.get(t, prop, receiver);
-    },
-    set() {
-      return false;
-    },
-    has(t, prop) {
-      sync();
-      if (typeof prop === "string" && /^\d+$/.test(prop)) {
-        return +prop < list.length;
-      }
-      if (typeof prop === "string" && prop in byName) return true;
-      return prop in t;
-    },
-    ownKeys() {
-      sync();
-      const keys: (string | symbol)[] = [];
-      for (let i = 0; i < list.length; i++) keys.push(String(i));
-      const hideUppercase = hidesUppercaseNames(list);
-      for (const k of Object.keys(byName)) {
-        if (hideUppercase && /[A-Z]/.test(k)) continue;
-        keys.push(k);
-      }
-      return keys;
-    },
-    getOwnPropertyDescriptor(t, prop) {
-      sync();
-      if (typeof prop === "string" && /^\d+$/.test(prop)) {
-        const i = +prop;
-        if (i < list.length) {
-          return {
-            value: list[i],
-            writable: false,
-            enumerable: true,
-            configurable: true,
-          };
-        }
-      }
-      // Agree with ownKeys on which names are own.
-      if (
-        typeof prop === "string" &&
-        byName[prop] !== undefined &&
-        !(hidesUppercaseNames(list) && /[A-Z]/.test(prop))
-      ) {
-        return {
-          value: byName[prop],
-          writable: false,
-          enumerable: false,
-          configurable: true,
-        };
-      }
-      return Reflect.getOwnPropertyDescriptor(t, prop);
-    },
-  });
-  // Prototype methods run with the proxy as `this`; internal code may
-  // hold the target.
-  namedNodeMapStates.set(target, state);
-  namedNodeMapStates.set(proxy, state);
+  const proxy = new Proxy(target, live);
+  namedNodeMapStates.set(proxy, live);
   return proxy;
 }
 

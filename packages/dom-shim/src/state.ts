@@ -10,7 +10,6 @@ import type { HistoryHandling } from "@kitesurf/jsrpc-types/page-script";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
 import type { ShimWindow } from "./window.js";
 import type {
-  AttrCls as Attr,
   DOMTokenListCls,
   DocumentFragmentImpl,
   HtmlCollectionCls,
@@ -543,12 +542,7 @@ type MakeDOMTokenList = (
   supported?: ReadonlySet<string>,
 ) => DOMTokenListCls;
 let makeDOMTokenListFn: MakeDOMTokenList | null = null;
-type MakeNamedNodeMap = (
-  list: Attr[],
-  byName: Record<string, Attr>,
-  owner?: Element | null,
-  refresh?: (() => void) | null,
-) => NamedNodeMapCls;
+type MakeNamedNodeMap = (owner: Element) => NamedNodeMapCls;
 let makeNamedNodeMapFn: MakeNamedNodeMap | null = null;
 export function setMakeNodeList(fn: MakeNodeList): void {
   makeNodeListFn = fn;
@@ -604,13 +598,8 @@ export function makeDOMTokenList(
 ): DOMTokenListCls {
   return makeDOMTokenListFn!(el, attr, supported);
 }
-export function makeNamedNodeMap(
-  list: Attr[],
-  byName: Record<string, Attr>,
-  owner?: Element | null,
-  refresh?: (() => void) | null,
-): NamedNodeMapCls {
-  return makeNamedNodeMapFn!(list, byName, owner, refresh);
+export function makeNamedNodeMap(owner: Element): NamedNodeMapCls {
+  return makeNamedNodeMapFn!(owner);
 }
 
 function wired<T>(slot: T | null, name: string): T {
