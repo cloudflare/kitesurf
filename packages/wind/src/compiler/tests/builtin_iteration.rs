@@ -232,3 +232,125 @@ fn loops_over_arrays_create_no_objects() {
     let grown = engine.realm().vm.heap.live_bytes().saturating_sub(live);
     assert!(grown < 1000 * 32, "{grown} bytes for 1000 steps");
 }
+
+#[test]
+fn map_pair_loops_handle_mutations_exits_and_patterns() {
+    check(&[
+        (
+            "const m = new Map([[1, 'a']]); for (const [k, v] of m) { log.push(k + v); if (k === 1) { m.set(2, 'b'); m.set(3, 'c') } }",
+            "1a,2b,3c",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b'], [3, 'c']]); for (const [k, v] of m) { log.push(k + v); if (k === 1) { m.delete(2); m.delete(1) } }",
+            "1a,3c",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b']]); for (const [k, v] of m) { log.push(k + v); m.clear() }",
+            "1a",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b']]); for (const [k, v] of m) { log.push(k + v); m.clear(); if (k === 1) m.set(9, 'z') }",
+            "1a,9z",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b'], [3, 'c']]); for (const [k, v] of m) { log.push(k + v); break }",
+            "1a",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b']]); outer: for (const [k, v] of m) { for (const x of [1, 2]) { log.push(k + v + x); break outer } }",
+            "1a1",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b'], [3, 'c']]); for (const [k, v] of m) { if (k === 2) continue; log.push(k + v) }",
+            "1a,3c",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b']]); const f = () => { for (const [k, v] of m) { log.push(k + v); return k } }; log.push(f())",
+            "1a,1",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b']]); try { for (const [k, v] of m) { log.push(k + v); throw 'boom' } } catch (e) { log.push(e) }",
+            "1a,boom",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b'], [3, 'c']]); const mapIter = Object.getPrototypeOf(m.entries()); for (const [k, v] of m) { log.push(k + v); if (k === 1) { mapIter.return = function () { log.push(this.next().value.join('')); return {} }; break } } delete mapIter.return",
+            "1a,2b",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b'], [3, 'c']]); const mapIter = Object.getPrototypeOf(m.entries()); try { for (const [k, v] of m) { log.push(k + v); if (k === 1) { mapIter.return = function () { log.push(this.next().value.join('')); return {} }; throw 'boom' } } } catch (e) { log.push(e) } delete mapIter.return",
+            "1a,2b,boom",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b']]); function* g() { for (let [k, v] of m) yield k + ':' + v } const it = g(); log.push(it.next().value, it.next().value, it.next().done)",
+            "1:a,2:b,true",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b'], [3, 'c']]); const mapIter = Object.getPrototypeOf(m.entries()); let closedWith = ''; function* g() { for (let [k, v] of m) yield k + ':' + v } const it = g(); log.push(it.next().value); mapIter.return = function () { closedWith = this.next().value.join(''); return {} }; log.push(it.return(9).value); log.push(closedWith); log.push(it.next().done); delete mapIter.return",
+            "1:a,9,2b,true",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b']]); const fs = []; for (const [k, v] of m) fs.push(() => k + ':' + v); log.push(...fs.map((f) => f()))",
+            "1:a,2:b",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b']]); const out = []; for (let [k, v] of m) { k += 10; v += '!'; out.push(k + v) } log.push(out.join())",
+            "11a!,12b!",
+        ),
+        (
+            "const m = new Map([[1, undefined], [2, 3]]); for (const [k, v = 9] of m) log.push(k + ':' + v)",
+            "1:9,2:3",
+        ),
+        (
+            "const m = new Map([[undefined, 'u'], [2, 'b']]); for (const [k = 7, v] of m) log.push(k + ':' + v)",
+            "7:u,2:b",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b']]); for (const [, v] of m) log.push(v)",
+            "a,b",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b']]); for (const [k, ] of m) log.push(k)",
+            "1,2",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b']]); for (const [k, ...r] of m) log.push(k + r.join(''))",
+            "1a,2b",
+        ),
+        (
+            "const m = new Map([[[1], 'x'], [[2], 'y']]); for (const [[a], v] of m) log.push(a + v)",
+            "1x,2y",
+        ),
+        (
+            "const m = new Map([[1, { x: 'a' }], [2, { x: 'b' }]]); for (const [k, { x }] of m) log.push(k + x)",
+            "1a,2b",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b']]); for (const [k] of m) log.push(k)",
+            "1,2",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b']]); for (const [k, v, w] of m) log.push(k + v + w)",
+            "1aundefined,2bundefined",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b']]); for (var [k, v] of m) log.push(k + v); log.push(k + v)",
+            "1a,2b,2b",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b']]); let k, v; for ([k, v] of m) log.push(k + v); log.push(k + v)",
+            "1a,2b,2b",
+        ),
+        (
+            "for (const [k, v] of [[1, 2], [3, 4]]) log.push(k + v)",
+            "3,7",
+        ),
+        (
+            "function* g() { yield [1, 2]; yield [3, 4] } for (const [k, v] of g()) log.push(k + v)",
+            "3,7",
+        ),
+        (
+            "const m = new Map([[1, 'a'], [2, 'b']]); for (const [k, v] of m.entries()) log.push(k + v)",
+            "1a,2b",
+        ),
+    ]);
+}

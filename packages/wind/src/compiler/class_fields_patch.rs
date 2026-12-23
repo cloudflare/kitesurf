@@ -64,7 +64,7 @@ fn jump_target(old_code: &[u32], pc: usize, word: u32) -> Option<i64> {
         | Opcode::CmpConstJmp => Some(pc as i64 + 2 + sign_extend_24(old_code[pc + 1])),
         Opcode::Ext => {
             let sub = decode_a(word);
-            if (ExtOp::IterOpen as u8..=ExtOp::IterSkipClose as u8).contains(&sub)
+            if (ExtOp::IterOpen as u8..=ExtOp::IterStepPair as u8).contains(&sub)
                 || sub == ExtOp::IterNext as u8
                 || sub == ExtOp::ForInNext as u8
                 || sub == ExtOp::JmpIfNullish as u8
