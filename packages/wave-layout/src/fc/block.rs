@@ -36,9 +36,9 @@ pub(crate) use inner::{
     align_content_shift, align_inline_margins, beside_floats_of, bound_content, cell_block_sizing,
     establishes_bfc, explicit_block_size, finalize_intrinsic, fits_content, inline_basis,
     intrinsic_block_basis, is_oof, logical_block_extent, logical_inline_extent, resolve_edges,
-    IntrinsicAccum, clear_flags, logical_place, measure_orthogonal_block, ratio_block_from_inline,
-    ratio_border_box, ratio_inline_from_block, relative_offset, reproject_space,
-    root_effective_mode_dir, solve_auto_margins,
+    IntrinsicAccum, ResolvedEdges, clear_flags, finished_block_init, logical_place,
+    measure_orthogonal_block, ratio_block_from_inline, ratio_border_box, ratio_inline_from_block,
+    record_sticky, relative_offset, reproject_space, root_effective_mode_dir, solve_auto_margins,
 };
 
 /// How long the lines of a box on the other axis are. `room` is what its container has there.
@@ -662,20 +662,9 @@ mod inner {
         }, mode, cb_dir);
         let stacking = ctx.creates_stacking_context(box_id);
         let (known_fragment, flow_start) = ctx.take_flow_start(box_id).unzip();
+        let clips = clips_overflow_ctx(ctx, box_id, style);
         let fragment_id = known_fragment.unwrap_or_else(|| ctx.fragments.alloc_fragment(
-            FragmentInit::new(
-                box_id,
-                node_id,
-                PhysicalRect::default(),
-            )
-            .padding(edges_to_physical(padding))
-            .border(edges_to_physical(border))
-            .margin(margin)
-            .z_index(style.z_index)
-            .stacking_context(stacking)
-            .positioned(style.position != PositionKind::Static)
-            .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style))
-            .clips_overflow(clips_overflow_ctx(ctx, box_id, style)),
+            finished_block_init(box_id, node_id, PhysicalRect::default(), padding, border, margin, style, stacking, clips),
         ));
         if known_fragment.is_some() {
             ctx.fragments.clear_collapsed_margin(fragment_id);
@@ -999,7 +988,7 @@ mod inner {
     }
 
     #[inline(never)]
-    fn record_sticky(ctx: &mut LayoutCtx<'_>, box_id: BoxId, fragment_id: FragmentId, style: &BoxStyle, content: PhysicalSize) {
+    pub(crate) fn record_sticky(ctx: &mut LayoutCtx<'_>, box_id: BoxId, fragment_id: FragmentId, style: &BoxStyle, content: PhysicalSize) {
         let cb_frag = ctx.ancestor_fragment(box_id);
         let cb_rect = cb_frag.and_then(|id| ctx.fragments.get(id).map(|f| { let b = f.border(ctx.fragments); let p = f.padding_rect(ctx.fragments); PhysicalRect { x: b.left, y: b.top, width: p.width, height: p.height } })).unwrap_or(PhysicalRect { x: 0.0, y: 0.0, width: content.width, height: content.height });
         let scroll = ctx.scroll_container_fragment(box_id);
@@ -2257,6 +2246,29 @@ mod inner {
     fn clips_overflow(style: &BoxStyle) -> bool { style.overflow_x != OverflowMode::Visible || style.overflow_y != OverflowMode::Visible || style.clips_paint_contain() || style.has_contain_cb() }
     pub(crate) fn inline_basis(space: &ConstraintSpace) -> f32 { space.pct_inline.unwrap_or(space.available.inline).max(0.0) }
     fn height_basis(space: &ConstraintSpace) -> Option<f32> { if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { space.pct_block } }
+
+    /// The fragment of a block whose geometry is already final, from its edges, margins and flags.
+    pub(crate) fn finished_block_init(
+        box_id: BoxId,
+        node_id: Option<wave_dom::NodeId>,
+        border_rect: PhysicalRect,
+        padding: [f32; 4],
+        border: [f32; 4],
+        margin: PhysicalEdges,
+        style: &BoxStyle,
+        stacking: bool,
+        clips_overflow: bool,
+    ) -> FragmentInit {
+        FragmentInit::new(box_id, node_id, border_rect)
+            .padding(edges_to_physical(padding))
+            .border(edges_to_physical(border))
+            .margin(margin)
+            .z_index(style.z_index)
+            .stacking_context(stacking)
+            .positioned(style.position != PositionKind::Static)
+            .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style))
+            .clips_overflow(clips_overflow)
+    }
 
     pub(crate) fn resolve_edges(style: &BoxStyle, basis: f32, mode: WritingMode, dir: Direction) -> ResolvedEdges {
         let padding = style.padding.map(|value| value.resolve_or_zero(Some(basis)).max(0.0));
