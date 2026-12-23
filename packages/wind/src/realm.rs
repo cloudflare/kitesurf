@@ -289,20 +289,32 @@ mod tests {
 
     #[test]
     fn proposals_option_controls_proposal_builtins_and_syntax() {
-        let probe = "['ArrayBuffer.prototype.sliceToImmutable', \
-                      'FinalizationRegistry.prototype.cleanupSome', \
-                      'Iterator.prototype.chunks', 'Iterator.prototype.windows', \
-                      'Promise.allKeyed', 'Promise.allSettledKeyed', \
-                      'Temporal.Duration.prototype[Symbol.toPrimitive]'] \
-                      .map(function (path) { return typeof eval(path) }).join(',')";
-        assert_eq!(
-            crate::eval_fresh(probe).expect("default realm"),
-            "undefined,undefined,undefined,undefined,undefined,undefined,undefined"
+        #[cfg(feature = "temporal")]
+        let (probe, off, on) = (
+            "['ArrayBuffer.prototype.sliceToImmutable', \
+              'FinalizationRegistry.prototype.cleanupSome', \
+              'Iterator.prototype.chunks', 'Iterator.prototype.windows', \
+              'Promise.allKeyed', 'Promise.allSettledKeyed', \
+              'Temporal.Duration.prototype[Symbol.toPrimitive]'] \
+              .map(function (path) { return typeof eval(path) }).join(',')",
+            "undefined,undefined,undefined,undefined,undefined,undefined,undefined",
+            "function,function,function,function,function,function,function",
         );
+        #[cfg(not(feature = "temporal"))]
+        let (probe, off, on) = (
+            "['ArrayBuffer.prototype.sliceToImmutable', \
+              'FinalizationRegistry.prototype.cleanupSome', \
+              'Iterator.prototype.chunks', 'Iterator.prototype.windows', \
+              'Promise.allKeyed', 'Promise.allSettledKeyed'] \
+              .map(function (path) { return typeof eval(path) }).join(',')",
+            "undefined,undefined,undefined,undefined,undefined,undefined",
+            "function,function,function,function,function,function",
+        );
+        assert_eq!(crate::eval_fresh(probe).expect("default realm"), off);
         assert_eq!(
             crate::eval_fresh_with_options(probe, RealmOptions::with_proposals())
                 .expect("proposals realm"),
-            "function,function,function,function,function,function,function"
+            on
         );
         let error = crate::Realm::new()
             .expect("realm")

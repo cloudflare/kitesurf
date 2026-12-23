@@ -160,6 +160,7 @@ fn builtin_error_messages_match_v8() {
             "({[Symbol.toPrimitive]:1})+''",
             "TypeError: number 1 is not a function",
         ),
+        #[cfg(feature = "intl")]
         (
             "new Intl.NumberFormat('xx-invalid-locale-zzzzzzzzzzz')",
             "RangeError: Invalid language tag: xx-invalid-locale-zzzzzzzzzzz",

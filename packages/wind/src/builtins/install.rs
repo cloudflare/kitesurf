@@ -316,6 +316,97 @@ mod tests {
     }
 
     #[test]
+    fn no_bootstrap_placeholder_remains_in_finished_realm() {
+        use crate::heap::{ElementsKind, ObjectKind};
+        use crate::value::{ObjectId, ShapeId, Value};
+        use crate::vm::NativeFnPtr;
+        use crate::vm::property::read_own_slot;
+        use rustc_hash::FxHashSet;
+
+        let engine = Engine::new().expect("engine");
+        let vm = &engine.realm().vm;
+        let placeholder: NativeFnPtr = super::super::bootstrap::bootstrap_placeholder;
+        assert!(core::ptr::fn_addr_eq(placeholder, placeholder));
+
+        let mut seen: FxHashSet<ObjectId> = FxHashSet::default();
+        let mut queue: Vec<ObjectId> = Vec::new();
+        let enqueue = |value: Value, seen: &mut FxHashSet<ObjectId>, queue: &mut Vec<ObjectId>| {
+            if let Some(id) = value.as_object()
+                && seen.insert(id)
+            {
+                queue.push(id);
+            }
+        };
+        if let Some(global) = vm.global_object {
+            enqueue(Value::from_object(global), &mut seen, &mut queue);
+        }
+        for binding in &vm.globals {
+            enqueue(binding.value, &mut seen, &mut queue);
+        }
+        for &value in vm.hidden_globals.values() {
+            enqueue(value, &mut seen, &mut queue);
+        }
+
+        let mut checked_natives = 0usize;
+        while let Some(id) = queue.pop() {
+            let header = vm.heap.header(id);
+            if header.kind == ObjectKind::NativeFn {
+                let native = &vm.natives[header.aux_u32 as usize];
+                checked_natives += 1;
+                assert!(
+                    !core::ptr::fn_addr_eq(native.func, placeholder),
+                    "bootstrap_placeholder remained reachable at native {}",
+                    vm.atoms.resolve(native.name).unwrap_or("<unnamed>")
+                );
+            }
+            if let Some(proto) = header.proto {
+                enqueue(Value::from_object(proto), &mut seen, &mut queue);
+            }
+            if header.shape == ShapeId::DICT {
+                if let Some(dict) = vm.heap.dicts.get_raw(header.aux) {
+                    for entry in dict.iter() {
+                        enqueue(entry.value, &mut seen, &mut queue);
+                        enqueue(entry.setter, &mut seen, &mut queue);
+                    }
+                }
+            } else {
+                let mut cursor = header.shape;
+                while cursor.is_dynamic() {
+                    let Some(data) = vm.heap.shapes.shape(cursor) else {
+                        break;
+                    };
+                    let val = read_own_slot(vm, id, header, data.last_slot().offset);
+                    enqueue(val, &mut seen, &mut queue);
+                    cursor = data.parent().unwrap_or(ShapeId::EMPTY);
+                }
+            }
+            if let Some(elements) = header.elements
+                && let Some(kind) = vm.heap.elements.get(elements)
+            {
+                match kind {
+                    ElementsKind::PackedValues(vals) => {
+                        for &val in vals {
+                            enqueue(val, &mut seen, &mut queue);
+                        }
+                    }
+                    ElementsKind::Sparse(map) => {
+                        for &val in map.values() {
+                            enqueue(val, &mut seen, &mut queue);
+                        }
+                    }
+                    ElementsKind::Empty
+                    | ElementsKind::PackedI32(_)
+                    | ElementsKind::PackedF64(_) => {}
+                }
+            }
+        }
+        assert!(
+            checked_natives > 100,
+            "walked too few natives: {checked_natives}"
+        );
+    }
+
+    #[test]
     fn eval_length_and_metadata() {
         let rows: &[(&str, &str)] = &[
             ("eval.length", "1"),

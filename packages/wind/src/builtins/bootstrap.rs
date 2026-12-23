@@ -11,7 +11,7 @@ use crate::realm::Intrinsics;
 use crate::value::{ShapeId, Value};
 use crate::vm::Vm;
 
-fn bootstrap_placeholder(
+pub(super) fn bootstrap_placeholder(
     _vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
     _this: Value,

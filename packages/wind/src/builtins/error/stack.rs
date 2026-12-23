@@ -842,6 +842,7 @@ mod tests {
         assert_eq!(text, expected);
     }
 
+    #[cfg(feature = "temporal")]
     #[test]
     fn a_foreign_payload_is_never_taken_for_a_trace() {
         let source = "var saved = new Error('kept'); saved.stack; \

@@ -250,11 +250,13 @@ fn every_builtin_group_converts_a_host_object_once() {
         "2",
     );
     assert_single_conversion("Uint8Array.of(hostObj)[0]", ProbeResult::Number(2), "2");
+    #[cfg(feature = "intl")]
     assert_single_conversion(
         "new Intl.NumberFormat(\"en\", { style: hostObj }).format(1)",
         ProbeResult::Text("decimal"),
         "1",
     );
+    #[cfg(feature = "temporal")]
     assert_single_conversion(
         "Temporal.Duration.from({ days: hostObj }).days",
         ProbeResult::Number(2),
