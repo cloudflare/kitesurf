@@ -845,3 +845,128 @@ fn to_fixed_shortcut_matches_reflect_apply() {
     );
     assert_eq!(run(&mut engine, "call(2)"), "x2");
 }
+#[test]
+fn code_point_at_slice_parse_int_and_number_to_string_match_builtins() {
+    compare(
+        r#"
+        const cpValues = ['abc', 'caf\u00e9', '\u{1F0A1}x\uD83D', 'a'.repeat(20) + '\u{1F0A1}',
+            new String('ab'), 123, null];
+        const cpArgs = [[], [undefined], [0], [1], [2], [3], [-1], [1.5], ['0'], [NaN],
+            [{ valueOf() { return 1 } }]];
+        for (const v of cpValues) for (const a of cpArgs)
+            same(String.prototype.codePointAt, v, v, a);
+        const sliceValues = ['abcdef', '0123456789abcdef'.repeat(6), '\u{1F0A1}ab',
+            new String('abcd')];
+        const sliceArgs = [[], [undefined], [1], [-2], [1, 4], [-4, -1], [4, 2],
+            [-2147483648, 3], [0, 1], [95, 99], [1.5, '4'],
+            [{ valueOf() { return 1 } }, undefined]];
+        for (const v of sliceValues) for (const a of sliceArgs)
+            same(String.prototype.slice, v, v, a);
+        const numValues = [0, -0, 42, -255, 1.5, NaN, Infinity, new Number(42), 'x'];
+        const radixArgs = [[], [undefined], [10], [16], [2], [36], [1], [37], [NaN], ['16'],
+            [{ valueOf() { return 16 } }]];
+        for (const v of numValues) for (const a of radixArgs)
+            same(Number.prototype.toString, v, v, a);
+        const parseValues = ['42', '  -0x1f', '101', '', 42, -3.9, null,
+            { toString() { return '77' } }];
+        const parseRadices = [undefined, 0, 10, 16, 2, 36, 1, 37, '16'];
+        for (const v of parseValues) for (const r of parseRadices)
+            same(parseInt, undefined, undefined, [v, r]);
+        "#,
+    );
+    let spot = r#"(() => {
+        const long = "0123456789abcdef".repeat(6);
+        return [
+            "\u{1F0A1}x\uD83D".codePointAt(0), "\u{1F0A1}x\uD83D".codePointAt(1),
+            "\u{1F0A1}x\uD83D".codePointAt(2), "\u{1F0A1}x\uD83D".codePointAt(3),
+            "\u{1F0A1}x\uD83D".codePointAt(-1), "\u{1F0A1}x\uD83D".codePointAt(),
+            long.slice(1, 5), long.slice(95, 99), long.slice(-2147483648, 3), long.slice(4, 2),
+            (-0).toString(), (-0).toString(16), (-255).toString(16),
+            parseInt("  -0x1f"), parseInt("101", 2), parseInt("z", 36),
+        ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(spot).expect("spot"),
+        "127137|56481|120|55357||127137|1234|f|012||0|0|-ff|-31|5|35"
+    );
+    let mut engine = Engine::new().expect("engine");
+    run(
+        &mut engine,
+        r#"var long = "0123456789abcdef".repeat(6);
+           function spin(n) { for (let i = 0; i < n; i++) {
+               "\u{1F0A1}x".codePointAt(0); long.slice(1, 5); (42).toString(16);
+               parseInt("42", 10); Math.random();
+           } } spin(3)"#,
+    );
+    let before = total(Event::BuiltinCall);
+    run(&mut engine, "spin(10)");
+    assert_eq!(total(Event::BuiltinCall) - before, 0);
+}
+
+#[test]
+fn regexp_exec_and_test_shortcuts_match_spec_and_guards() {
+    let source = r#"(() => {
+        const out = [], log = [];
+        const re = /([a-z]+)(\d*)/g, m = re.exec("ab12 cd");
+        out.push([m[0], m[1], m[2], m.index, m.input, m.groups, re.lastIndex, m[3],
+            RegExp.lastMatch].join(","));
+        out.push([RegExp.$1, RegExp.$2, RegExp.lastMatch].join(","));
+        const sticky = /a/y, st = sticky.test("ab"), stickyIndex = sticky.lastIndex;
+        const global = /a/g, g1 = global.test("aba"), g2 = global.test("aba");
+        const globalIndex = global.lastIndex, g3 = global.test("aba");
+        out.push([st, stickyIndex, g1, globalIndex, g3, global.lastIndex].join(","));
+        const objRe = /abc/g;
+        objRe.lastIndex = { valueOf() { log.push("li"); return 1; } };
+        const om = objRe.exec("xabc");
+        out.push([om[0], om.index, objRe.lastIndex, log.join("|")].join(","));
+        let frozenError;
+        try { Object.freeze(/a/g).exec("a"); } catch (e) { frozenError = e.name; }
+        out.push(frozenError);
+        const dm = /(?<k>a)/d.exec("ba");
+        out.push([dm[0], dm.groups.k, dm.indices[0].join("-")].join(","));
+        const cr = /a/g;
+        cr.compile("b", "g");
+        const cm = cr.exec("ab");
+        out.push([cm[0], cm.index, cr.lastIndex].join(","));
+        class SubRx extends RegExp {
+            exec(s) { log.push("sub"); return super.exec(s); }
+        }
+        const sub = new SubRx("a", "g");
+        out.push([sub.test("a"), log.join("|")].join(","));
+        let calls = 0;
+        const original = RegExp.prototype.exec;
+        RegExp.prototype.exec = function(s) { calls++; return original.call(this, s); };
+        const patched = /a/, patchedResult = patched.test("a");
+        RegExp.prototype.exec = original;
+        out.push([patchedResult, calls].join(","));
+        return out.join(" ; ");
+    })()"#;
+    assert_eq!(
+        eval_fresh(source).expect("regexp"),
+        concat!(
+            "ab12,ab,12,0,ab12 cd,,4,,ab12 ; ab,12,ab12 ; true,1,true,3,false,0 ; ",
+            "abc,1,4,li ; TypeError ; a,a,1-2 ; b,1,2 ; true,li|sub ; true,1"
+        )
+    );
+    let mut engine = Engine::new().expect("engine");
+    run(
+        &mut engine,
+        r#"const re = /([a-z]+)(\d*)/y; const rt = /[a-z]+/g;
+           function spin(n) { for (let i = 0; i < n; i++) {
+               re.lastIndex = 0; re.exec("ab12"); rt.lastIndex = 0; rt.test("ab12");
+           } } spin(3)"#,
+    );
+    let before = total(Event::BuiltinCall);
+    run(&mut engine, "spin(10)");
+    assert_eq!(total(Event::BuiltinCall) - before, 0);
+    run(
+        &mut engine,
+        r#"var s = "a".repeat(80) + "!", rx = /(?:a|a)*$/y; rx.exec("a");"#,
+    );
+    run(&mut engine, "rx.lastIndex = 1");
+    engine.realm_mut().vm.reset_fuel(2_000);
+    let error = engine.eval_script("rx.exec(s)").expect_err("fuel");
+    assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    engine.realm_mut().vm.reset_fuel(u64::MAX);
+    assert_eq!(run(&mut engine, "rx.lastIndex"), "1");
+}

@@ -41,7 +41,7 @@ mod legacy;
 mod plain;
 mod split;
 
-pub(crate) use plain::{match_text, replace_text, search_text};
+pub(crate) use plain::{exec_shortcut, match_text, replace_text, search_text, test_shortcut};
 pub(crate) use split::split_text;
 
 type H<'a> = &'a mut dyn HostHooks<Vm>;

@@ -395,6 +395,17 @@ impl StringArena {
                     };
                     return self.alloc_with_ascii(kind, ascii);
                 }
+                if small
+                    && clamped > 1
+                    && clamped as usize <= ascii::SHORT
+                    && let StringKind::Ascii(text) = &data.kind
+                    && let Some(bytes) = text
+                        .as_bytes()
+                        .get(start as usize..start as usize + clamped as usize)
+                    && let Some(short) = ascii::AsciiText::short_ascii(bytes)
+                {
+                    return self.alloc_with_ascii(StringKind::Ascii(short), true);
+                }
             }
         }
         self.slice_within(parent, start, len, true)

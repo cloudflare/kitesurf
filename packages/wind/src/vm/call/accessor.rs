@@ -907,4 +907,67 @@ mod tests {
             check(source);
         }
     }
+    #[test]
+    fn fast_native_getters_hit_ic_and_respect_guards() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "const ab = new ArrayBuffer(16), dv = new DataView(ab, 2, 8);
+                 const mp = new Map([[1, 2], [3, 4]]), st = new Set([1, 2, 3]);
+                 function spin(n) { let sum = 0; for (let i = 0; i < n; i++)
+                     sum += dv.byteLength + ab.byteLength + mp.size + st.size; return sum }
+                 spin(3);",
+            )
+            .expect("setup");
+        let misses = total(Event::ReadMiss);
+        let calls = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("spin(20)").expect("spin"), "580");
+        assert_eq!(total(Event::ReadMiss) - misses, 0);
+        assert_eq!(total(Event::BuiltinCall) - calls, 0);
+        let source = r#"(() => {
+            const out = [];
+            const ab = new ArrayBuffer(16), dv = new DataView(ab, 2, 8);
+            const mp = new Map([[1, 2], [3, 4]]), st = new Set([1, 2, 3]);
+            const readLen = (o) => o.byteLength, readSize = (o) => o.size;
+            const u8 = new Uint8Array(6), plainLen = { byteLength: 99 }, plainSize = { size: 7 };
+            for (let i = 0; i < 3; i++) {
+                readLen(dv); readLen(ab); readLen(u8); readLen(plainLen);
+                readSize(mp); readSize(st); readSize(plainSize);
+            }
+            out.push([readLen(dv), readLen(ab), readLen(u8), readLen(plainLen)].join(","));
+            out.push([readSize(mp), readSize(st), readSize(plainSize)].join(","));
+            mp.delete(1); st.add(4);
+            out.push([readSize(mp), readSize(st)].join(","));
+            const rab = new ArrayBuffer(8, { maxByteLength: 16 });
+            const rdv = new DataView(rab, 1);
+            rab.resize(10);
+            out.push([readLen(rab), readLen(rdv)].join(","));
+            const shadow = new DataView(new ArrayBuffer(8));
+            out.push(String(readLen(shadow)));
+            Object.defineProperty(shadow, "byteLength", { value: 99, configurable: true });
+            out.push(String(readLen(shadow)));
+            const ab2 = new ArrayBuffer(8), dv2 = new DataView(ab2);
+            out.push([readLen(dv2), readLen(ab2)].join(","));
+            ab2.transfer();
+            let det;
+            try { det = String(readLen(dv2)); } catch (e) { det = e.name; }
+            out.push([readLen(ab2), det].join(","));
+            const dvWrong = new DataView(new ArrayBuffer(8));
+            readLen(dvWrong);
+            Object.setPrototypeOf(dvWrong, ArrayBuffer.prototype);
+            let wrong;
+            try { wrong = String(readLen(dvWrong)); } catch (e) { wrong = e.name; }
+            out.push(wrong);
+            out.push(String(readLen(dv)));
+            Object.defineProperty(DataView.prototype, "byteLength", {
+                configurable: true, get() { return 777; },
+            });
+            out.push(String(readLen(dv)));
+            return out.join(" | ");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("guards"),
+            "8,16,6,99 | 2,3,7 | 1,4 | 10,9 | 8 | 99 | 8,8 | 0,TypeError | TypeError | 8 | 777"
+        );
+    }
 }

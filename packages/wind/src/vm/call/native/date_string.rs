@@ -3,18 +3,21 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use crate::builtins::date::cache as date_cache;
+use crate::builtins::regexp;
 use crate::builtins::typed_array::view::{buffer_info, buffer_is_immutable, view_parts};
 use crate::builtins::typed_array_ops::TypedArrayKind;
 use crate::builtins::{math_ops, number_ops, string_ops};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
-use crate::string::Text;
-use crate::value::{ObjectId, Value};
+use crate::string::{StringKind, Text};
+use crate::value::{ObjectId, StringId, Value};
+use crate::vm::exception;
+use crate::vm::packed::Packed;
 use crate::vm::Vm;
 
 use crate::vm::ops;
 
-use super::{bool_value, number, weak_map_value};
+use super::{Native, Shortcut, bool_value, number, weak_map_value};
 
 #[inline(never)]
 pub(super) fn string_case(vm: &mut Vm, this: Value, to_upper: bool) -> Value {
@@ -273,4 +276,318 @@ pub(super) fn to_fixed_short(vm: &mut Vm, this: Value, digits: Value) -> Value {
         return Value::EMPTY;
     };
     Value::from_string(vm.heap.strings.intern_ascii(text))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(super) fn special_shortcut(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shortcut: Shortcut,
+    window: usize,
+    a: u8,
+    argc: u8,
+    instr_pc: u32,
+    resume_pc: u32,
+    this: Value,
+    first: Value,
+) -> u64 {
+    if let Some(method) = super::super::rounds::Method::of(shortcut.0) {
+        return super::super::rounds::start(vm, host, method, window, a, argc, instr_pc, resume_pc);
+    }
+    regexp_packed(vm, shortcut, this, first, instr_pc, resume_pc)
+}
+
+#[inline(never)]
+pub(super) fn regexp_packed(
+    vm: &mut Vm,
+    shortcut: Shortcut,
+    this: Value,
+    first: Value,
+    instr_pc: u32,
+    resume_pc: u32,
+) -> u64 {
+    let result = if shortcut == Shortcut::REGEXP_EXEC {
+        regexp::exec_shortcut(vm, this, first)
+    } else {
+        regexp::test_shortcut(vm, this, first)
+    };
+    match result {
+        Ok(value) => value.to_bits(),
+        Err(error) => {
+            super::super::store_pc(vm, resume_pc);
+            Packed::from(exception::raise_error(vm, instr_pc, error)).to_bits()
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn is_fast_getter(vm: &Vm, callee: ObjectId) -> bool {
+    Native::find(vm, callee).is_some_and(|native| {
+        matches!(
+            native.shortcut,
+            Shortcut::DV_BYTE_LENGTH
+                | Shortcut::AB_BYTE_LENGTH
+                | Shortcut::MAP_SIZE
+                | Shortcut::SET_SIZE
+        )
+    })
+}
+
+#[inline(never)]
+pub(crate) fn run_fast_getter(vm: &Vm, callee: ObjectId, id: ObjectId) -> Value {
+    let Some(native) = Native::find(vm, callee) else {
+        return Value::EMPTY;
+    };
+    match native.shortcut {
+        Shortcut::DV_BYTE_LENGTH => dv_byte_length_id(vm, id),
+        Shortcut::AB_BYTE_LENGTH => ab_byte_length_id(vm, id),
+        Shortcut::MAP_SIZE => map_size_id(vm, id),
+        Shortcut::SET_SIZE => set_size_id(vm, id),
+        _ => Value::EMPTY,
+    }
+}
+
+#[inline]
+fn dv_byte_length_id(vm: &Vm, id: ObjectId) -> Value {
+    let Some((_, _, length)) = fast_data_view(vm, Value::from_object(id)) else {
+        return Value::EMPTY;
+    };
+    Value::from_u32(length as u32)
+}
+
+#[inline]
+fn ab_byte_length_id(vm: &Vm, id: ObjectId) -> Value {
+    let Some(info) = buffer_info(vm, id) else {
+        return Value::EMPTY;
+    };
+    if info.shared || info.external.is_some() {
+        return Value::EMPTY;
+    }
+    if info.detached {
+        Value::ZERO
+    } else {
+        Value::from_u32(info.len)
+    }
+}
+
+#[inline]
+fn map_size_id(vm: &Vm, id: ObjectId) -> Value {
+    let (kind, payload) = vm.heap.kind_payload_of(id);
+    if kind != ObjectKind::Map {
+        return Value::EMPTY;
+    }
+    let Some(table) = vm.heap.maps.get_raw(payload) else {
+        return Value::EMPTY;
+    };
+    Value::from_u32(table.len() as u32)
+}
+
+#[inline]
+fn set_size_id(vm: &Vm, id: ObjectId) -> Value {
+    let (kind, payload) = vm.heap.kind_payload_of(id);
+    if kind != ObjectKind::Set {
+        return Value::EMPTY;
+    }
+    let Some(table) = vm.heap.sets.get_raw(payload) else {
+        return Value::EMPTY;
+    };
+    Value::from_u32(table.len() as u32)
+}
+
+#[inline(never)]
+pub(super) fn extra_shortcut(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shortcut: Shortcut,
+    this: Value,
+    first: Value,
+    second: Value,
+    count: usize,
+) -> Value {
+    match shortcut {
+        Shortcut::DV_BYTE_LENGTH => this
+            .as_object()
+            .map_or(Value::EMPTY, |id| dv_byte_length_id(vm, id)),
+        Shortcut::AB_BYTE_LENGTH => this
+            .as_object()
+            .map_or(Value::EMPTY, |id| ab_byte_length_id(vm, id)),
+        Shortcut::MAP_SIZE => this
+            .as_object()
+            .map_or(Value::EMPTY, |id| map_size_id(vm, id)),
+        Shortcut::SET_SIZE => this
+            .as_object()
+            .map_or(Value::EMPTY, |id| set_size_id(vm, id)),
+        Shortcut::CODE_POINT_AT => code_point_at(vm, this, first, count),
+        Shortcut::RANDOM => math_random(host),
+        Shortcut::NUMBER_TO_STRING => number_to_string(vm, this, first, count),
+        Shortcut::PARSE_INT => parse_int_short(vm, first, second, count),
+        Shortcut::STRING_SLICE => string_slice(vm, this, first, second, count),
+        _ => Value::EMPTY,
+    }
+}
+
+#[inline(never)]
+fn code_point_at(vm: &mut Vm, this: Value, first: Value, count: usize) -> Value {
+    let Some(id) = this.as_string() else {
+        return Value::EMPTY;
+    };
+    let index = if count == 0 || first.is_undefined() {
+        0
+    } else {
+        let Some(index) = first.as_i32() else {
+            return Value::EMPTY;
+        };
+        index
+    };
+    if index < 0 {
+        return Value::UNDEFINED;
+    }
+    let at = index as u32;
+    if let Some(data) = vm.heap.strings.get(id) {
+        match &data.kind {
+            StringKind::Ascii(text) => {
+                return text
+                    .as_bytes()
+                    .get(at as usize)
+                    .map_or(Value::UNDEFINED, |&byte| Value::from_i32(i32::from(byte)));
+            }
+            StringKind::Latin1(bytes) => {
+                return bytes
+                    .get(at as usize)
+                    .map_or(Value::UNDEFINED, |&byte| Value::from_i32(i32::from(byte)));
+            }
+            StringKind::Utf16(units) => {
+                let Some(&unit) = units.get(at as usize) else {
+                    return Value::UNDEFINED;
+                };
+                if (0xD800..=0xDBFF).contains(&unit)
+                    && let Some(&second) = units.get(at as usize + 1)
+                    && (0xDC00..=0xDFFF).contains(&second)
+                {
+                    let code = 0x1_0000
+                        + ((u32::from(unit) - 0xD800) << 10)
+                        + (u32::from(second) - 0xDC00);
+                    return Value::from_i32(code as i32);
+                }
+                return Value::from_i32(i32::from(unit));
+            }
+            _ => {}
+        }
+    }
+    let Some(unit) = vm.heap.strings.unit_at(id, at) else {
+        return Value::UNDEFINED;
+    };
+    if (0xD800..=0xDBFF).contains(&unit)
+        && let Some(second) = vm.heap.strings.unit_at(id, at + 1)
+        && (0xDC00..=0xDFFF).contains(&second)
+    {
+        let code = 0x1_0000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(second) - 0xDC00);
+        return Value::from_i32(code as i32);
+    }
+    Value::from_i32(i32::from(unit))
+}
+
+fn math_random(host: &mut dyn HostHooks<Vm>) -> Value {
+    let value = host.random_f64();
+    Value::from_f64(
+        if value.is_finite() && (0.0..1.0).contains(&value) && value != 0.0 {
+            value
+        } else {
+            0.0
+        },
+    )
+}
+
+#[inline(never)]
+fn number_to_string(vm: &mut Vm, this: Value, first: Value, count: usize) -> Value {
+    if !this.is_number() {
+        return Value::EMPTY;
+    }
+    let radix = if count == 0 || first.is_undefined() {
+        10u32
+    } else {
+        let Some(radix) = first.as_i32() else {
+            return Value::EMPTY;
+        };
+        if !(2..=36).contains(&radix) {
+            return Value::EMPTY;
+        }
+        radix as u32
+    };
+    if radix == 10 {
+        return vm
+            .heap
+            .strings
+            .primitive_text(this)
+            .map_or(Value::EMPTY, Value::from_string);
+    }
+    let Some(int) = this.as_i32() else {
+        return Value::EMPTY;
+    };
+    let mut buffer = [0; number_ops::INT_DIGITS];
+    let text = number_ops::int_digits(int, radix, &mut buffer);
+    Value::from_string(vm.heap.strings.intern_latin1(text))
+}
+
+#[inline(never)]
+fn parse_int_short(vm: &mut Vm, first: Value, second: Value, count: usize) -> Value {
+    let radix = if count < 2 || second.is_undefined() {
+        0
+    } else {
+        let Some(radix) = second.as_i32() else {
+            return Value::EMPTY;
+        };
+        radix
+    };
+    let Some(id) = first.as_string() else {
+        return Value::EMPTY;
+    };
+    let number = vm
+        .heap
+        .strings
+        .with_text(id, |text| number_ops::parse_int(text, radix));
+    Value::from_number(number)
+}
+
+#[inline(never)]
+fn string_slice(vm: &mut Vm, this: Value, first: Value, second: Value, count: usize) -> Value {
+    let Some(id) = this.as_string() else {
+        return Value::EMPTY;
+    };
+    let len = i64::from(vm.heap.strings.len(id));
+    let raw_start = if count == 0 || first.is_undefined() {
+        0
+    } else {
+        let Some(start) = first.as_i32() else {
+            return Value::EMPTY;
+        };
+        i64::from(start)
+    };
+    let raw_end = if count < 2 || second.is_undefined() {
+        len
+    } else {
+        let Some(end) = second.as_i32() else {
+            return Value::EMPTY;
+        };
+        i64::from(end)
+    };
+    let start = if raw_start < 0 {
+        (len + raw_start).max(0)
+    } else {
+        raw_start.min(len)
+    };
+    let end = if raw_end < 0 {
+        (len + raw_end).max(0)
+    } else {
+        raw_end.min(len)
+    };
+    if end <= start {
+        return Value::from_string(StringId::EMPTY);
+    }
+    let piece = vm
+        .heap
+        .strings
+        .slice(id, start as u32, (end - start) as u32);
+    Value::from_string(piece)
 }

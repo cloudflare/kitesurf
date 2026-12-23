@@ -21,7 +21,7 @@ use super::super::fast_ops::{pop_array_element, push_array_element};
 use super::super::indexed_ops::Ran;
 use super::super::packed::Packed;
 use super::super::{CallOutcome, NativeFnPtr, OpResult, Vm, exception, iter, ops, plain_object};
-use super::rounds::{self, Method};
+use super::rounds::Method;
 use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args, settle, store_pc};
 
 #[cfg(test)]
@@ -99,6 +99,17 @@ impl Shortcut {
     const TO_UPPER_CASE: Self = Self(50);
     const REPLACE: Self = Self(51);
     const LAST_INDEX_OF: Self = Self(52);
+    const DV_BYTE_LENGTH: Self = Self(53);
+    const AB_BYTE_LENGTH: Self = Self(54);
+    const MAP_SIZE: Self = Self(55);
+    const SET_SIZE: Self = Self(56);
+    const CODE_POINT_AT: Self = Self(57);
+    const RANDOM: Self = Self(58);
+    const NUMBER_TO_STRING: Self = Self(59);
+    const PARSE_INT: Self = Self(60);
+    const STRING_SLICE: Self = Self(61);
+    const REGEXP_EXEC: Self = Self(62);
+    const REGEXP_TEST: Self = Self(63);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -116,8 +127,14 @@ enum Owner {
     Prototype(&'static str),
 }
 
-const MARKS: [(Owner, &[(&str, Shortcut)]); 17] = [
-    (Owner::Global, &[("String", Shortcut::STRING_CALL)]),
+const MARKS: [(Owner, &[(&str, Shortcut)]); 19] = [
+    (
+        Owner::Global,
+        &[
+            ("String", Shortcut::STRING_CALL),
+            ("parseInt", Shortcut::PARSE_INT),
+        ],
+    ),
     (
         Owner::Prototype("Function"),
         &[("call", Shortcut::FORWARD), ("apply", Shortcut::FORWARD)],
@@ -134,6 +151,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 17] = [
             ("min", Shortcut::MIN),
             ("max", Shortcut::MAX),
             ("imul", Shortcut::IMUL),
+            ("random", Shortcut::RANDOM),
         ],
     ),
     (
@@ -144,6 +162,8 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 17] = [
             ("toLowerCase", Shortcut::TO_LOWER_CASE),
             ("toUpperCase", Shortcut::TO_UPPER_CASE),
             ("replace", Shortcut::REPLACE),
+            ("codePointAt", Shortcut::CODE_POINT_AT),
+            ("slice", Shortcut::STRING_SLICE),
         ],
     ),
     (
@@ -181,6 +201,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 17] = [
             ("get", Shortcut::MAP_GET),
             ("has", Shortcut::MAP_HAS),
             ("set", Shortcut::MAP_SET),
+            ("size", Shortcut::MAP_SIZE),
             ("forEach", Shortcut::round(Method::FOR_EACH_ENTRY)),
         ],
     ),
@@ -189,6 +210,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 17] = [
         &[
             ("has", Shortcut::SET_HAS),
             ("add", Shortcut::SET_ADD),
+            ("size", Shortcut::SET_SIZE),
             ("forEach", Shortcut::round(Method::FOR_EACH_MEMBER)),
         ],
     ),
@@ -205,6 +227,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 17] = [
         &[
             ("getFloat64", Shortcut::DV_GET_F64),
             ("setFloat64", Shortcut::DV_SET_F64),
+            ("byteLength", Shortcut::DV_BYTE_LENGTH),
         ],
     ),
     (Owner::Object("Date"), &[("now", Shortcut::DATE_NOW)]),
@@ -233,7 +256,21 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 17] = [
     ),
     (
         Owner::Prototype("Number"),
-        &[("toFixed", Shortcut::TO_FIXED)],
+        &[
+            ("toFixed", Shortcut::TO_FIXED),
+            ("toString", Shortcut::NUMBER_TO_STRING),
+        ],
+    ),
+    (
+        Owner::Prototype("RegExp"),
+        &[
+            ("exec", Shortcut::REGEXP_EXEC),
+            ("test", Shortcut::REGEXP_TEST),
+        ],
+    ),
+    (
+        Owner::Prototype("ArrayBuffer"),
+        &[("byteLength", Shortcut::AB_BYTE_LENGTH)],
     ),
 ];
 
@@ -575,8 +612,10 @@ fn take_shortcut(
     if shortcut == Shortcut::NEXT {
         return call_next_packed(vm, host, window, argc, resume_pc);
     }
-    if let Some(method) = Method::of(shortcut.0) {
-        return rounds::start(vm, host, method, window, a, argc, instr_pc, resume_pc);
+    if shortcut.0 >= Shortcut::REGEXP_EXEC.0 {
+        return date_string::special_shortcut(
+            vm, host, shortcut, window, a, argc, instr_pc, resume_pc, this, first,
+        );
     }
     #[cfg(test)]
     let before = footprint(vm);
@@ -786,6 +825,9 @@ fn answer(
         Shortcut::TO_LOWER_CASE => date_string::string_case(vm, this, false),
         Shortcut::TO_UPPER_CASE => date_string::string_case(vm, this, true),
         Shortcut::REPLACE => date_string::string_replace(vm, this, first, second),
+        _ if shortcut.0 >= Shortcut::DV_BYTE_LENGTH.0 => {
+            date_string::extra_shortcut(vm, host, shortcut, this, first, second, count)
+        }
         _ => Value::EMPTY,
     }
 }
@@ -841,6 +883,7 @@ fn unit_at(vm: &mut Vm, id: StringId, index: i32) -> Option<u16> {
 }
 
 mod date_string;
+pub(crate) use date_string::{is_fast_getter, run_fast_getter};
 
 /// A proxy is an array if its target is one, and only the host knows about its own objects.
 /// Both can also throw, which `Value::EMPTY` leaves to the function itself.

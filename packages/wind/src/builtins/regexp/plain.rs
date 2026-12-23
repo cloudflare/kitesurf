@@ -238,6 +238,144 @@ pub(super) fn length_of(number: f64) -> u64 {
     number.min(MAX_LEN as f64) as u64
 }
 
+struct FastRx {
+    id: Oid,
+    input: Sid,
+    data: RegExpData,
+    flags: Flags,
+    raw_li: V,
+    start: u32,
+    tracked: bool,
+    intrinsic_proto: bool,
+}
+
+#[inline(always)]
+fn store_inline_li(vm: &mut Vm, id: Oid, current: V, next_index: u32) {
+    let next = num(next_index);
+    if current.0 != next.0 {
+        vm.heap.set_inline_primitive(id, 0, next);
+    }
+}
+
+fn fast_rx(vm: &mut Vm, rx: V, input_val: V, check_protocol: bool) -> Option<FastRx> {
+    let input = input_val.as_string()?;
+    let id = rx.as_object()?;
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::RegExp
+        || header.flags & FLAG_IS_PROTO != 0
+        || header.inline_cap == 0
+        || Some(header.shape) != vm.heap.regexp_lookups.object_shape
+    {
+        return None;
+    }
+    let intrinsic_proto =
+        vm.intrinsics.regexp_proto.is_some() && header.proto == vm.intrinsics.regexp_proto;
+    if check_protocol && (!intrinsic_proto || !protocol(vm).has(RegExpProtocol::EXEC)) {
+        return None;
+    }
+    let raw_li = vm.heap.inline_value(id, 0);
+    let start_u32 = if let Some(int) = raw_li.as_i32() {
+        int.max(0) as u32
+    } else {
+        u32::try_from(length_of(raw_li.as_f64()?)).ok()?
+    };
+    let &data = vm.heap.regexps.get_raw(header.payload as u32)?;
+    if data.flags_bits & RegExpData::PARSED == 0 {
+        return None;
+    }
+    let flags = Flags(data.flags_bits as u16);
+    let tracked = flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0;
+    let start = if tracked { start_u32 } else { 0 };
+    Some(FastRx {
+        id,
+        input,
+        data,
+        flags,
+        raw_li,
+        start,
+        tracked,
+        intrinsic_proto,
+    })
+}
+
+/// Fast path for `RegExp.prototype.exec` called from the native shortcut.
+/// Returns `Value::EMPTY` for non-plain receivers, non-string inputs, or complex patterns.
+pub(crate) fn exec_shortcut(vm: &mut Vm, rx: V, input_val: V) -> R<V> {
+    let Some(fast) = fast_rx(vm, rx, input_val, false) else {
+        return Ok(V::EMPTY);
+    };
+    if fast.start > vm.heap.strings.len(fast.input) {
+        if fast.tracked {
+            store_inline_li(vm, fast.id, fast.raw_li, 0);
+        }
+        return Ok(V::NULL);
+    }
+    let out = engine::exec_simple_cached(
+        vm,
+        fast.id,
+        &fast.data,
+        fast.flags,
+        fast.input,
+        fast.start,
+        |vm, range, captures| match range {
+            None => {
+                if fast.tracked {
+                    store_inline_li(vm, fast.id, fast.raw_li, 0);
+                }
+                Ok(V::NULL)
+            }
+            Some(range) => {
+                if fast.tracked {
+                    store_inline_li(vm, fast.id, fast.raw_li, range.end as u32);
+                }
+                if fast.intrinsic_proto {
+                    legacy::record_scratch(vm, fast.input, &range, captures);
+                }
+                build_simple_match_array(vm, fast.input, &range, captures)
+            }
+        },
+    )?;
+    Ok(out.unwrap_or(V::EMPTY))
+}
+
+/// Fast path for `RegExp.prototype.test` called from the native shortcut.
+/// Returns `Value::EMPTY` when `RegExp.prototype.exec` may be overridden or pattern is complex.
+pub(crate) fn test_shortcut(vm: &mut Vm, rx: V, input_val: V) -> R<V> {
+    let Some(fast) = fast_rx(vm, rx, input_val, true) else {
+        return Ok(V::EMPTY);
+    };
+    if fast.start > vm.heap.strings.len(fast.input) {
+        if fast.tracked {
+            store_inline_li(vm, fast.id, fast.raw_li, 0);
+        }
+        return Ok(FALSE);
+    }
+    let out = engine::exec_simple_cached(
+        vm,
+        fast.id,
+        &fast.data,
+        fast.flags,
+        fast.input,
+        fast.start,
+        |vm, range, captures| match range {
+            None => {
+                if fast.tracked {
+                    store_inline_li(vm, fast.id, fast.raw_li, 0);
+                }
+                Ok(FALSE)
+            }
+            Some(range) => {
+                if fast.tracked {
+                    store_inline_li(vm, fast.id, fast.raw_li, range.end as u32);
+                }
+                legacy::record_scratch(vm, fast.input, &range, captures);
+                Ok(TRUE)
+            }
+        },
+    )?;
+    Ok(out.unwrap_or(V::EMPTY))
+}
+
 pub(super) fn test_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<bool> {
     let tracked = plain.flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0;
     let start = if tracked {
@@ -370,12 +508,11 @@ fn build_simple_match_array(
         );
     }
     let elements_id = vm.heap.alloc_elements(ElementsKind::PackedValues(elements));
-    let mut header = vm.heap.header(id);
-    header.elements = Some(elements_id);
-    vm.heap.set_header(id, &header);
-    vm.heap.set_inline_value(id, 0, num(range.start as u32));
-    vm.heap.set_inline_value(id, 1, input_value);
-    vm.heap.set_inline_value(id, 2, V::UNDEFINED);
+    let start = id.raw() as usize;
+    if let Some(cell) = vm.heap.cells.get_mut(start..start + 3) {
+        cell[0][1] = u64::from(elements_id.raw());
+        cell[2] = [num(range.start as u32).to_bits(), input_value.to_bits()];
+    }
     Ok(V::from_object(id))
 }
 

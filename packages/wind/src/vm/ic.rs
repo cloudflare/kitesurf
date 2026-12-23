@@ -549,6 +549,24 @@ pub(super) fn typed_length_fill(vm: &mut Vm, id: ObjectId) -> bool {
     }
 }
 
+/// Checks whether `(proto, atom)` currently caches a stateless getter with a direct shortcut.
+/// `describe` has already watched the prototype chain, so epoch checks keep the site sound.
+pub(super) fn fast_native_getter_ready(vm: &Vm, proto: ObjectId, atom: Atom) -> bool {
+    proto_cache::probe_getter(vm, proto, atom)
+        .and_then(Value::as_object)
+        .is_some_and(|callee| super::call::is_fast_getter(vm, callee))
+}
+
+fn fast_native_getter(vm: &Vm, id: ObjectId, atom: Atom) -> Value {
+    let Some(proto) = vm.heap.header(id).proto else {
+        return Value::EMPTY;
+    };
+    let Some(callee) = proto_cache::probe_getter(vm, proto, atom).and_then(Value::as_object) else {
+        return Value::EMPTY;
+    };
+    super::call::run_fast_getter(vm, callee, id)
+}
+
 /// Reads what the cell of the object says little about. One call for all of these keeps the
 /// main loop small. It gets the parts of the cache, which as a whole would go through memory.
 #[inline(never)]
@@ -556,8 +574,14 @@ fn view_elsewhere(vm: &mut Vm, aux: u32, shape: ShapeId, atom: Atom, id: ObjectI
     let kind = aux & 0xFF;
     let current = vm.heap.shape_of(id);
     if kind == IcKind::TypedLength as u32 {
-        let length = (current == shape).then(|| typed_length(vm, id));
-        return length.flatten().unwrap_or(Value::EMPTY);
+        if current != shape {
+            return Value::EMPTY;
+        }
+        return if aux >> 8 == 0 {
+            typed_length(vm, id).unwrap_or(Value::EMPTY)
+        } else {
+            fast_native_getter(vm, id, atom)
+        };
     }
     if kind == IcKind::Megamorphic as u32 && aux >> 8 != 0 {
         proto_cache::find_by_name(vm, id, atom)
@@ -626,8 +650,13 @@ fn view_pic_get(view: RawView, vm: &mut Vm, cache: &InlineCache, id: ObjectId) -
                 return Some(Value::from_u32(length));
             }
             kind if kind == IcKind::TypedLength as u32 => {
-                if let Some(length) = typed_length(vm, id) {
-                    return Some(length);
+                let value = if entry.aux >> 8 == 0 {
+                    typed_length(vm, id)
+                } else {
+                    answer(fast_native_getter(vm, id, cache.atom))
+                };
+                if value.is_some() {
+                    return value;
                 }
             }
             _ => {}

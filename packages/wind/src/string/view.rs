@@ -112,6 +112,13 @@ impl StringArena {
         wide: bool,
         read: impl FnOnce(TextView<'_>) -> T,
     ) -> T {
+        if let Some(data) = self.get(id) {
+            match &data.kind {
+                StringKind::Ascii(text) if !wide => return read(TextView::Ascii(text.as_str())),
+                StringKind::Utf16(units) => return read(TextView::Wide(units)),
+                _ => {}
+            }
+        }
         let widened = self.view.id == id;
         let bytes = match self.stored(id) {
             Stored::Ascii(text) if !wide => return read(TextView::Ascii(text)),
