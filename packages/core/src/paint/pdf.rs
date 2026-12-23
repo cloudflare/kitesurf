@@ -135,7 +135,7 @@ pub(crate) fn record_doc_pdf_page(
             x: 0.0,
             y: 0.0,
             width: page.width as f32,
-            height: stripe_h as f32,
+            height: page.height() as f32,
         };
         doc.paint_page(scene, clip);
     }

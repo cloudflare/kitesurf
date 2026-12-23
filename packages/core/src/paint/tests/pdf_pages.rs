@@ -131,8 +131,8 @@ fn each_page_is_laid_out_at_its_own_width() {
     assert_eq!((width("#half"), width("#vw")), (408.0, 208.0));
 }
 
-/// Number of glyphs that each page draws.
-fn glyphs_of(html: &str, sizes: PageSizes) -> Vec<u64> {
+/// Number of glyphs and of filled shapes, such as images, that each page draws.
+fn drawn_on(html: &str, sizes: PageSizes) -> Vec<(u64, u32)> {
     let (dom, pages) = print(html, sizes);
     let (mut fonts, mut images) = Default::default();
     let mut scene = RecordingScene::for_pdf();
@@ -143,9 +143,28 @@ fn glyphs_of(html: &str, sizes: PageSizes) -> Vec<u64> {
             out: &mut Vec::new(),
         };
         record_doc_pdf_page(&mut doc, page, &mut fonts, &mut images, &mut Vec::new(), buffer);
-        scene.glyph_count()
+        (scene.glyph_count(), scene.fill_count())
     };
     pages.iter().map(count).collect()
+}
+
+fn glyphs_of(html: &str, sizes: PageSizes) -> Vec<u64> {
+    let pages = drawn_on(html, sizes);
+    pages.into_iter().map(|(glyphs, _)| glyphs).collect()
+}
+
+#[test]
+fn an_image_that_starts_a_page_is_not_on_the_page_before() {
+    let one_size = PageSizes {
+        first: PAGE,
+        later: None,
+    };
+    let image = "<img style='display:block;width:512px;height:512px' src='data:image/png;base64,\
+                 iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='>";
+    for above in ["0", "80.25px"] {
+        let html = format!("<div style='height:{above}'></div>{}", image.repeat(2));
+        assert_eq!(drawn_on(&html, one_size), [(0, 1), (0, 1)], "{above}");
+    }
 }
 
 #[test]
