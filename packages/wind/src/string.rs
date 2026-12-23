@@ -292,6 +292,22 @@ impl StringArena {
         self.alloc_latin1(bytes.to_vec())
     }
 
+    /// Interns bytes that the caller already knows are ASCII, skipping the
+    /// high-bit scan on short formatted numbers and templates.
+    pub fn intern_ascii(&mut self, bytes: &[u8]) -> StringId {
+        if bytes.is_empty() {
+            return StringId::EMPTY;
+        }
+        if bytes.len() == 1 {
+            debug_assert!(bytes[0] < 128);
+            return StringId(u32::from(bytes[0]) + 1);
+        }
+        if let Some(text) = AsciiText::short_ascii(bytes) {
+            return self.alloc_with_ascii(StringKind::Ascii(text), true);
+        }
+        self.alloc_latin1(bytes.to_vec())
+    }
+
     /// Interns UTF-16 code units, narrowing to Latin-1 when every unit fits.
     pub fn intern_utf16(&mut self, units: &[u16]) -> StringId {
         if units.is_empty() {

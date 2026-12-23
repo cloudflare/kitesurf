@@ -10,7 +10,7 @@ use crate::builtins::array::join;
 use crate::builtins::array_ops::{IndexEqMode, index_of_dense};
 use crate::builtins::collections::{keyed, weak};
 use crate::builtins::object::{get_global, own_entry};
-use crate::builtins::{date_math, math_ops};
+use crate::builtins::{date_math, math_ops, number_ops};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{
     ElementsKind, FLAG_EXOTIC, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind,
@@ -72,6 +72,7 @@ impl Shortcut {
     const REFLECT_GET: Self = Self(32);
     const REFLECT_HAS: Self = Self(33);
     const REFLECT_SET: Self = Self(34);
+    const TO_FIXED: Self = Self(35);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -88,7 +89,7 @@ enum Owner {
     Prototype(&'static str),
 }
 
-const MARKS: [(Owner, &[(&str, Shortcut)]); 13] = [
+const MARKS: [(Owner, &[(&str, Shortcut)]); 14] = [
     (
         Owner::Prototype("Function"),
         &[("call", Shortcut::FORWARD), ("apply", Shortcut::FORWARD)],
@@ -175,6 +176,10 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 13] = [
             ("has", Shortcut::REFLECT_HAS),
             ("set", Shortcut::REFLECT_SET),
         ],
+    ),
+    (
+        Owner::Prototype("Number"),
+        &[("toFixed", Shortcut::TO_FIXED)],
     ),
 ];
 
@@ -366,7 +371,11 @@ fn take_shortcut(
     }
     #[cfg(test)]
     let before = footprint(vm);
-    let value = if shortcut.0 >= Shortcut::REFLECT_GET.0 {
+    let reflect = matches!(
+        shortcut,
+        Shortcut::REFLECT_GET | Shortcut::REFLECT_HAS | Shortcut::REFLECT_SET
+    );
+    let value = if reflect {
         reflect_shortcut(vm, shortcut, site, operands)?
     } else {
         answer(vm, host, shortcut, operands)?
@@ -480,6 +489,7 @@ fn answer(
             Some(this)
         }
         Shortcut::DATE_NOW => Some(number(date_math::time_clip(host.now_ms()))),
+        Shortcut::TO_FIXED => to_fixed_short(vm, this, first),
         _ => None,
     }
 }
@@ -661,4 +671,19 @@ fn weak_map_value(vm: &Vm, this: Value, key: Value) -> Option<Option<Value>> {
     key.as_object()?;
     let data = vm.heap.weak_maps.get_raw(map)?;
     Some(data.entries.get(&key).copied())
+}
+
+/// Formats primitive numbers with small integer digit counts without a full
+/// builtin call, leaving boxing, large magnitudes and errors to `number_to_fixed`.
+#[inline(never)]
+fn to_fixed_short(vm: &mut Vm, this: Value, digits: Value) -> Option<Value> {
+    let value = this.as_f64()?;
+    let digits = if digits.is_undefined() {
+        0
+    } else {
+        u32::try_from(digits.as_i32()?).ok()?
+    };
+    let mut buffer = [0; number_ops::FIXED_DIGITS];
+    let text = number_ops::short_fixed(value, digits, &mut buffer)?;
+    Some(Value::from_string(vm.heap.strings.intern_ascii(text)))
 }
