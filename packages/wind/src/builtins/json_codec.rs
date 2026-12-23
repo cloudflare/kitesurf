@@ -3,17 +3,21 @@
 // https://opensource.org/licenses/Apache-2.0
 //! Direct-to-heap JSON parsing and SWAR/SIMD-escaped JSON serialization.
 use memchr::memchr2;
+use rustc_hash::FxHashSet;
+
 use crate::atom::{Atom, AtomTable};
 use crate::error::{ErrorKind, JsError};
 
+use super::json::scan;
 use super::json_errors::{fault, unexpected_token};
 use crate::heap::{ElementsKind, FLAG_CALLABLE, Heap, ObjHeader, ObjectKind, SlabClass};
 use crate::shape::{DictObject, MAX_SHAPE_PROPS, PropertyFlags};
 use crate::string::StringKind;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
+use crate::vm::Vm;
 #[path = "json_members.rs"]
 mod members;
-pub(crate) use members::{needs_lookup, read_plain_property};
+pub(crate) use members::needs_lookup;
 
 /// Maximum object/array nesting accepted by [`json_parse_into_heap`].
 pub const MAX_JSON_DEPTH: usize = 512;
@@ -605,11 +609,23 @@ struct Ctx<'a> {
     heap: &'a Heap,
     atoms: &'a AtomTable,
 }
+pub(crate) enum FastError {
+    Slow,
+    Js(JsError),
+}
+impl From<JsError> for FastError {
+    fn from(error: JsError) -> Self {
+        Self::Js(error)
+    }
+}
 struct Serializer<'a> {
     out: String,
     gap: &'a str,
     stack: Vec<ObjectId>,
     layouts: members::Layouts,
+    plain_protos: FxHashSet<ObjectId>,
+    plain_shapes: FxHashSet<ShapeId>,
+    fast: bool,
 }
 pub(crate) fn newline_indent(out: &mut String, gap: &str, depth: usize) {
     if gap.is_empty() {
@@ -627,7 +643,26 @@ pub(crate) fn member_separator(out: &mut String, gap: &str, first: bool, depth: 
     newline_indent(out, gap, depth + 1);
 }
 impl Serializer<'_> {
-    fn write_value(&mut self, value: Value, ctx: &Ctx<'_>, depth: usize) -> Result<bool, JsError> {
+    fn check_object(&mut self, header: &ObjHeader, ctx: &Ctx<'_>) -> Result<(), FastError> {
+        let plain = scan::plain_object(header)
+            && scan::plain_proto(ctx.heap, header.proto, &mut self.plain_protos);
+        if !plain {
+            return Err(FastError::Slow);
+        }
+        let special = is_callable(header) || header.kind == ObjectKind::Array;
+        let ok = if special {
+            !scan::has_own(ctx.heap, header, Atom::TO_JSON)
+        } else {
+            members::plain_members(ctx.heap, header, &mut self.plain_shapes)
+        };
+        if ok { Ok(()) } else { Err(FastError::Slow) }
+    }
+    fn write_value(
+        &mut self,
+        value: Value,
+        ctx: &Ctx<'_>,
+        depth: usize,
+    ) -> Result<bool, FastError> {
         super::check_json_depth(depth)?;
         if value.is_undefined() || value.is_symbol() {
             return Ok(false);
@@ -649,17 +684,23 @@ impl Serializer<'_> {
             return Ok(true);
         }
         if value.is_bigint() {
-            return Err(type_error("Do not know how to serialize a BigInt"));
+            if self.fast {
+                return Err(FastError::Slow);
+            }
+            return Err(type_error("Do not know how to serialize a BigInt").into());
         }
         let Some(id) = value.as_object() else {
             return Ok(false);
         };
         let header = ctx.heap.header(id);
+        if self.fast {
+            self.check_object(&header, ctx)?;
+        }
         if is_callable(&header) {
             return Ok(false);
         }
         if self.stack.contains(&id) {
-            return Err(type_error("Converting circular structure to JSON"));
+            return Err(type_error("Converting circular structure to JSON").into());
         }
         self.stack.push(id);
         let result = if header.kind == ObjectKind::Array {
@@ -675,7 +716,7 @@ impl Serializer<'_> {
         header: &ObjHeader,
         ctx: &Ctx<'_>,
         depth: usize,
-    ) -> Result<(), JsError> {
+    ) -> Result<(), FastError> {
         let length = header
             .elements
             .map_or(0, |elements| ctx.heap.elements.len(elements));
@@ -686,7 +727,9 @@ impl Serializer<'_> {
                 .elements
                 .and_then(|elements| ctx.heap.elements.get_elem(elements, index));
             let wrote = match value {
+                Some(value) if self.fast && value.is_empty() => return Err(FastError::Slow),
                 Some(value) => self.write_value(value, ctx, depth + 1)?,
+                None if self.fast => return Err(FastError::Slow),
                 None => false,
             };
             if !wrote {
@@ -844,6 +887,27 @@ fn write_json_key(out: &mut String, key: &str) {
         write_utf16_json(out, &crate::names::to_units(key));
     }
 }
+fn serialize(
+    value: Value,
+    heap: &Heap,
+    atoms: &AtomTable,
+    space: Option<&str>,
+    fast: bool,
+) -> Result<Option<String>, FastError> {
+    let mut serializer = Serializer {
+        out: String::new(),
+        gap: space.unwrap_or(""),
+        stack: Vec::new(),
+        layouts: members::Layouts::default(),
+        plain_protos: FxHashSet::default(),
+        plain_shapes: FxHashSet::default(),
+        fast,
+    };
+    let ctx = Ctx { heap, atoms };
+    let wrote = serializer.write_value(value, &ctx, 0)?;
+    Ok(wrote.then_some(serializer.out))
+}
+
 /// Serializes `value` as JSON, returning `None` for top-level omitted values.
 pub fn json_stringify_value(
     value: Value,
@@ -851,15 +915,23 @@ pub fn json_stringify_value(
     atoms: &AtomTable,
     space: Option<&str>,
 ) -> Result<Option<String>, JsError> {
-    let mut serializer = Serializer {
-        out: String::new(),
-        gap: space.unwrap_or(""),
-        stack: Vec::new(),
-        layouts: members::Layouts::default(),
-    };
-    let ctx = Ctx { heap, atoms };
-    let wrote = serializer.write_value(value, &ctx, 0)?;
-    Ok(wrote.then_some(serializer.out))
+    serialize(value, heap, atoms, space, false).map_err(|error| match error {
+        FastError::Js(error) => error,
+        FastError::Slow => unreachable!("the direct serializer only bails in fast mode"),
+    })
+}
+
+/// Serializes plain data in one pass, or returns `None` when the slow path is needed.
+pub(crate) fn try_fast_stringify(
+    vm: &Vm,
+    value: Value,
+    space: Option<&str>,
+) -> Result<Option<Option<String>>, JsError> {
+    match serialize(value, &vm.heap, &vm.atoms, space, true) {
+        Ok(text) => Ok(Some(text)),
+        Err(FastError::Slow) => Ok(None),
+        Err(FastError::Js(error)) => Err(error),
+    }
 }
 
 #[cfg(test)]

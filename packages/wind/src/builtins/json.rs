@@ -6,8 +6,8 @@
 
 use super::array::is_array_value;
 use super::json_codec::{
-    JsonSources, json_parse_impl, json_parse_into_heap, json_stringify_value, member_separator,
-    newline_indent, type_error, write_number_json, write_string_json,
+    JsonSources, json_parse_impl, json_parse_into_heap, member_separator, newline_indent,
+    try_fast_stringify, type_error, write_number_json, write_string_json,
 };
 use super::object::{define_data, is_callable, is_proxy_header};
 use super::{R, arg, err, fresh_object, method, sval, to_num, to_str, to_text, with_roots};
@@ -23,7 +23,7 @@ use crate::vm::{
 };
 
 #[path = "json_scan.rs"]
-mod scan;
+pub(super) mod scan;
 
 const RAW_JSON_TAG: u32 = 0x4b53_6a01;
 const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
@@ -599,20 +599,18 @@ fn stringify_native(
         } else {
             (None, build_property_list(vm, host, replacer)?)
         };
-        let fast = replacer_fn.is_none()
-            && property_list.is_none()
-            && !scan::needs_full_serializer(vm, value)?;
-        if fast {
+        if replacer_fn.is_none() && property_list.is_none() {
             let space = if gap.is_empty() {
                 None
             } else {
                 Some(gap.as_str())
             };
-            let text = json_stringify_value(value, &vm.heap, &vm.atoms, space)?;
-            return Ok(match text {
-                Some(text) => sval(vm, &text),
-                None => Value::UNDEFINED,
-            });
+            if let Some(text) = try_fast_stringify(vm, value, space)? {
+                return Ok(match text {
+                    Some(text) => sval(vm, &text),
+                    None => Value::UNDEFINED,
+                });
+            }
         }
         let (_, holder, empty) = root_holder(vm, value)?;
         let mut state = StringifyState {
@@ -762,7 +760,7 @@ mod tests {
         );
     }
 
-    use crate::builtins::json_codec::MAX_JSON_DEPTH;
+    use crate::builtins::json_codec::{MAX_JSON_DEPTH, json_stringify_value};
     use crate::heap::{ElementsKind, ObjHeader};
     struct Fixture { heap: Heap, atoms: AtomTable }
     fn fixture() -> Fixture { Fixture { heap: Heap::new(), atoms: AtomTable::new() } }

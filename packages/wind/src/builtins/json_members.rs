@@ -7,14 +7,13 @@
 
 use std::rc::Rc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    Ctx, Serializer, is_callable, member_separator, newline_indent, write_json_key,
+    Ctx, FastError, Serializer, is_callable, member_separator, newline_indent, write_json_key,
     write_utf16_json,
 };
 use crate::atom::Atom;
-use crate::error::JsError;
 use crate::heap::{ElementsKind, Heap, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -30,7 +29,7 @@ impl Serializer<'_> {
         header: &ObjHeader,
         ctx: &Ctx<'_>,
         depth: usize,
-    ) -> Result<(), JsError> {
+    ) -> Result<(), FastError> {
         self.out.push('{');
         let mut first = true;
         if header.elements.is_none()
@@ -90,13 +89,17 @@ impl Serializer<'_> {
         ctx: &Ctx<'_>,
         depth: usize,
         first: &mut bool,
-    ) -> Result<(), JsError> {
+    ) -> Result<(), FastError> {
         if value.is_undefined() || value.is_symbol() {
             return Ok(());
         }
-        if let Some(id) = value.as_object()
-            && is_callable(&ctx.heap.header(id))
+        if let Some(header) = value.as_object().map(|id| ctx.heap.header(id))
+            && is_callable(&header)
         {
+            if self.fast {
+                crate::builtins::check_json_depth(depth + 1)?;
+                self.check_object(&header, ctx)?;
+            }
             return Ok(());
         }
         self.write_quoted_key(key, depth, first);
@@ -131,6 +134,38 @@ pub(crate) fn needs_lookup(header: &ObjHeader) -> bool {
     header.kind == ObjectKind::Arguments
         || header.kind == ObjectKind::TypedArray
         || (header.kind == ObjectKind::Array && header.shape == ShapeId::DICT)
+}
+
+pub(super) fn plain_members(
+    heap: &Heap,
+    header: &ObjHeader,
+    shapes: &mut FxHashSet<ShapeId>,
+) -> bool {
+    if header.shape == ShapeId::DICT {
+        let Some(dict) = heap.dicts.get_raw(header.aux) else {
+            return true;
+        };
+        return !dict.contains_key(Atom::TO_JSON)
+            && dict.iter().all(|entry| {
+                !entry.flags.contains(PropertyFlags::ENUMERABLE) || !entry.flags.is_accessor()
+            });
+    }
+    if shapes.contains(&header.shape) {
+        return true;
+    }
+    let mut cursor = header.shape;
+    while cursor.is_dynamic()
+        && let Some(shape) = heap.shapes.shape(cursor)
+    {
+        let slot = shape.last_slot();
+        let accessor = slot.flags.is_accessor() && slot.flags.contains(PropertyFlags::ENUMERABLE);
+        if shape.last_atom() == Atom::TO_JSON || accessor {
+            return false;
+        }
+        cursor = shape.parent().unwrap_or(ShapeId::EMPTY);
+    }
+    shapes.insert(header.shape);
+    true
 }
 
 fn array_index(key: &str) -> Option<u32> {
