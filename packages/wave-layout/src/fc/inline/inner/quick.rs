@@ -389,12 +389,6 @@ fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8>
     if style.writing_mode != WritingMode::HorizontalTb {
         return fail(fails, 1);
     }
-    if style.letter_spacing != 0.0 {
-        return fail(fails, 2);
-    }
-    if style.word_spacing != 0.0 {
-        return fail(fails, 3);
-    }
     if style.text_transform_uppercase()
         || style.text_transform_lowercase()
         || style.text_transform_capitalize()
@@ -749,8 +743,8 @@ fn measure_segment(
         source_offset: 0,
         is_rtl: false,
         is_vertical: false,
-        letter_spacing: 0.0,
-        word_spacing: 0.0,
+        letter_spacing: style.letter_spacing,
+        word_spacing: style.word_spacing,
         options: ShapeRunOptions {
             weight,
             optical_size: true,
