@@ -18,6 +18,8 @@ const AHEAD: u32 = 8;
 const PER_CHUNK: usize = 64 * 1024 / std::mem::size_of::<ParagraphRecord>();
 /// Marks a paragraph whose old record was already taken.
 const TAKEN: u32 = 1 << 31;
+/// Pages with at most this many paragraph chunks keep every record for repeat hits.
+const FREE_CHUNKS: usize = 4;
 
 /// A 32-bit hash of the block node, its style hash and whether the block is live.
 fn block_hash(node: NodeId, hash: u64, live: bool) -> u32 {
@@ -155,7 +157,7 @@ impl Kept {
         }
         let at = match at {
             Some(at) => at,
-            None if failure != 0 => {
+            None if failure != 0 && self.records.paragraphs.chunks_len() > FREE_CHUNKS => {
                 if let Some(index) = failed_at {
                     self.take(index, total);
                 }
@@ -192,6 +194,9 @@ impl Kept {
 
     /// Mark one old paragraph as taken and free its chunk once every paragraph in it was taken.
     fn take(&mut self, at: u32, total: u32) {
+        if self.records.paragraphs.chunks_len() <= FREE_CHUNKS {
+            return;
+        }
         let chunk = at as usize / PER_CHUNK;
         let Some(slot) = self.records.paragraphs.get_mut(at) else {
             return;
@@ -272,7 +277,7 @@ impl Kept {
             if reason != 9 {
                 self.take(at, total);
             }
-            if reason == 4 {
+            if reason == 4 && self.records.paragraphs.chunks_len() > FREE_CHUNKS {
                 return None;
             }
             slot = (slot + 1) & mask;
