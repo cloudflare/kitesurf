@@ -9,7 +9,8 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
@@ -681,27 +682,38 @@ pub(crate) fn take_steps_spent() -> u64 {
 thread_local! {
     /// Literals without errors. The same code is often parsed again, when a function is called
     /// for the first time or a script runs twice, and checking a pattern is slow.
-    static VALID_LITERALS: RefCell<FxHashSet<(Box<str>, u16)>> = RefCell::default();
+    static VALID_LITERALS: RefCell<FxHashMap<Box<str>, SmallVec<[u16; 4]>>> = RefCell::default();
 }
 
 const MAX_VALID_LITERALS: usize = 1024;
-const MAX_REMEMBERED_BYTES: usize = 512;
+const MAX_REMEMBERED_BYTES: usize = 4096;
 
 pub(crate) fn validate_literal(pattern: &str, flags: RegExpFlags) -> Result<(), JsError> {
     let units = || pattern.encode_utf16().collect::<Vec<u16>>();
     if pattern.len() > MAX_REMEMBERED_BYTES {
         return validate_regexp(&units(), flags);
     }
-    let key = (Box::from(pattern), flags.0);
-    if VALID_LITERALS.with_borrow(|known| known.contains(&key)) {
+    if VALID_LITERALS.with_borrow(|known| {
+        known
+            .get(pattern)
+            .is_some_and(|seen| seen.contains(&flags.0))
+    }) {
         return Ok(());
     }
     validate_regexp(&units(), flags)?;
     VALID_LITERALS.with_borrow_mut(|known| {
+        if let Some(seen) = known.get_mut(pattern) {
+            if !seen.contains(&flags.0) {
+                seen.push(flags.0);
+            }
+            return;
+        }
         if known.len() >= MAX_VALID_LITERALS {
             known.clear();
         }
-        known.insert(key);
+        let mut seen = SmallVec::new();
+        seen.push(flags.0);
+        known.insert(Box::from(pattern), seen);
     });
     Ok(())
 }
@@ -750,6 +762,12 @@ fn compile_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<CompiledRegExp,
 }
 
 fn scan_named_groups(pattern: &[u16], unicode_sets: bool) -> Vec<(Box<str>, u32)> {
+    let has_named = pattern
+        .windows(3)
+        .any(|w| w == [u16::from(b'('), u16::from(b'?'), u16::from(b'<')]);
+    if !has_named {
+        return Vec::new();
+    }
     let mut groups = Vec::new();
     let mut index = 0usize;
     let mut group_index = 0u32;
