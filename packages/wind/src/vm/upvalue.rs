@@ -5,7 +5,7 @@
 //! Lua-style open and closed upvalues with stack-slot indirection.
 
 use crate::atom::Atom;
-use crate::builtins::function::BOUND_CELLS;
+use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
 use crate::builtins::object::{CLOSURE_META_FLAG, own_entry};
 use crate::compiler::bytecode::{
     ChunkBody, ChunkFlags, ExtOp, UpvalueDesc, WIDE_SLOT_BASE, decode_a, decode_bx,
@@ -143,7 +143,7 @@ fn closure_upvalue(vm: &Vm, frame_index: usize, index: usize) -> Option<UpvalId>
 
 pub(crate) fn closure_home(vm: &Vm, closure: ObjectId) -> Option<ObjectId> {
     let header = vm.heap.header(closure);
-    if header.kind != ObjectKind::Closure {
+    if header.kind != ObjectKind::Closure || header.flags & FLAG_BOUND != 0 {
         return None;
     }
     vm.heap.closures.get_raw(header.payload as u32)?.home

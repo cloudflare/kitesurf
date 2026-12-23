@@ -8,13 +8,13 @@
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::Entry;
 use crate::heap::FLAG_CTOR;
-use crate::value::{ObjectId, Value};
+use crate::value::{ChunkId, ObjectId, Value};
 
 use super::super::Vm;
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_SAMPLED};
 use super::super::instance_of::constructor_prototype;
-use super::start::{Place, closure_parts, find, find_plain, push};
+use super::start::{Place, Target, closure_parts, find, find_plain, push};
 use super::{CallSite, instance};
 
 /// Pushes a plain JS closure frame when the callee needs no cold state, and tells the loop where
@@ -52,6 +52,11 @@ pub(super) fn push_call(
         return None;
     }
     let target = find_plain(vm, callee)?;
+    push_target(vm, &target, site)
+}
+
+#[inline(always)]
+fn push_target(vm: &mut Vm, target: &Target, site: CallSite) -> Option<CallFrame> {
     let base = site.caller_base + usize::from(site.a) + 1;
     if target.entry.has(Entry::CONVERTS_THIS) {
         let this = vm.regs.get_mut(base)?;
@@ -68,7 +73,23 @@ pub(super) fn push_call(
         ret_dst: u16::from(site.a),
         ..Place::new(base, usize::from(site.argc))
     };
-    Some(push(vm, &target, place))
+    Some(push(vm, target, place))
+}
+
+#[inline(always)]
+pub(super) fn push_known(
+    vm: &mut Vm,
+    limit: usize,
+    callee: ObjectId,
+    index: u32,
+    chunk: ChunkId,
+    site: CallSite,
+) -> Option<CallFrame> {
+    if vm.frames.len() >= vm.top_frame()?.call_depth(limit) {
+        return None;
+    }
+    let target = find(vm, callee, index, chunk, Entry::CALLS)?;
+    push_target(vm, &target, site)
 }
 
 /// Pushes a constructor frame with a fast prototype lookup and allocation. `false` leaves
