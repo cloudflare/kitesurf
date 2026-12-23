@@ -977,6 +977,7 @@ fn newline_item() -> QItem {
 }
 
 /// The paragraph that `find` lays out.
+#[derive(Clone, Copy)]
 pub(super) struct Para<'a> {
     pub(super) doc: &'a Document,
     pub(super) style: &'a BoxStyle,

@@ -22,6 +22,9 @@ pub(crate) struct Request<'a, 'b> {
     pub(crate) style_addr: usize,
     pub(crate) text_style: StyleId,
     pub(crate) nodes: &'a [NodeId],
+    pub(crate) container: Option<NodeId>,
+    pub(crate) pieces: &'a [Piece],
+    pub(crate) buffer: &'a str,
     pub(crate) space: &'a ConstraintSpace,
     pub(crate) answer: Answer<'b>,
     pub(crate) is_atomic: IsAtomic<'b>,
@@ -44,28 +47,21 @@ pub(super) fn widths(
     para: Para<'_>,
     full: Full<'_, '_>,
 ) -> Option<(IntrinsicSizes, Option<Lines>)> {
-    let quick_para = Para {
-        doc: para.doc,
-        style: para.style,
-        style_addr: para.style_addr,
-        text_style: para.text_style,
-        nodes: para.nodes,
-        inline: para.inline,
-        container: None,
-        pieces: &[],
-        buffer: "",
-    };
-    if let Some(result) = quick_widths(quick, text, boxes, quick_para) {
+    if let Some(result) = quick_widths(quick, text, boxes, para) {
         return Some(result);
     }
+    let Para {
+        doc,
+        style,
+        text_style,
+        nodes,
+        container,
+        pieces,
+        buffer,
+        ..
+    } = para;
     full_widths(
-        text,
-        boxes,
-        para.doc,
-        para.style,
-        para.text_style,
-        para.nodes,
-        full,
+        text, boxes, doc, style, text_style, nodes, container, pieces, buffer, full,
     )
     .map(|sizes| (sizes, None))
 }
@@ -83,7 +79,9 @@ fn quick_widths(
         text_style,
         nodes,
         inline,
-        ..
+        container,
+        pieces,
+        buffer,
     } = para;
     let block_qs = match quick::ensure_style(
         quick,
@@ -122,9 +120,9 @@ fn quick_widths(
         text_style,
         text_qs,
         inline,
-        container: None,
-        pieces: &[],
-        buffer: "",
+        container,
+        pieces,
+        buffer,
     };
     let outcome = (|| -> Result<u64, u8> {
         let bytes = quick::collect_events(quick, text, boxes, &walk, &mut flow, &mut events)?;
@@ -210,6 +208,9 @@ fn full_widths(
     style: &BoxStyle,
     text_style: StyleId,
     nodes: &[NodeId],
+    container: Option<NodeId>,
+    pieces: &[Piece],
+    buffer: &str,
     full: Full<'_, '_>,
 ) -> Option<IntrinsicSizes> {
     let Full {
@@ -226,31 +227,35 @@ fn full_widths(
     let root = nodes
         .first()
         .and_then(|&node| doc.links(node))
-        .and_then(|links| links.parent);
+        .and_then(|links| links.parent)
+        .or(container);
     let plaintext = matches!(
         computed_unicode_bidi(Some(doc), root),
         UnicodeBidi::Plaintext
     );
     let mut ctx = LayoutCtx::new(Some(doc), boxes, text, fragments, cache);
+    for (index, piece) in pieces.iter().enumerate() {
+        if Some(piece.node) == container && piece.after {
+            let sid = ctx.boxes.style_id_for_computed(piece.style)?;
+            s.dom_stack.push(DomVisit::Piece(index as u32, sid));
+        }
+    }
     s.dom_stack.extend(
         nodes
             .iter()
             .rev()
             .map(|&node| DomVisit::Enter(node, text_style, 0.0, 0.0, BaselineShift::default())),
     );
+    for (index, piece) in pieces.iter().enumerate().rev() {
+        if Some(piece.node) == container && !piece.after {
+            let sid = ctx.boxes.style_id_for_computed(piece.style)?;
+            s.dom_stack.push(DomVisit::Piece(index as u32, sid));
+        }
+    }
     let mode = WritingMode::HorizontalTb;
     let quirks = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
     collect_direct_dom(
-        &mut ctx,
-        doc,
-        0.0,
-        None,
-        mode,
-        quirks,
-        is_atomic,
-        &[],
-        "",
-        &mut s,
+        &mut ctx, doc, 0.0, None, mode, quirks, is_atomic, pieces, buffer, &mut s,
     );
     shape_items(
         &mut ctx,

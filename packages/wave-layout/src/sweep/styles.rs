@@ -69,6 +69,14 @@ pub(super) struct SweepStyle {
     pub(super) style: BoxStyle,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PseudoInfo {
+    pub(super) role: Role,
+    pub(super) display: DisplayMode,
+    pub(super) edges: bool,
+    pub(super) image: bool,
+}
+
 /// One remembered lookup, by the address of a computed style and its pseudo bits.
 #[derive(Clone, Copy, Default)]
 struct Slot {
@@ -87,8 +95,7 @@ pub(super) struct Styles<'a> {
     /// A direct-mapped cache in front of `ids`, since neighbouring elements mostly share a style.
     slots: [Slot; SLOTS],
     list: Vec<SweepStyle>,
-    /// Role of a `::before` or `::after` box, by the address of that pseudo's computed style.
-    pseudo_roles: FxHashMap<usize, Option<Role>>,
+    pseudo_infos: FxHashMap<usize, Option<PseudoInfo>>,
     /// The generated text walker, made on the first pseudo that needs its text.
     generated: Option<GeneratedText<'a>>,
     /// Styles of anonymous boxes, by the style they inherit from and their box tree style.
@@ -102,7 +109,7 @@ impl<'a> Styles<'a> {
             ids: FxHashMap::default(),
             slots: [Slot::default(); SLOTS],
             list: Vec::new(),
-            pseudo_roles: FxHashMap::default(),
+            pseudo_infos: FxHashMap::default(),
             generated: None,
             anonymous: FxHashMap::default(),
         }
@@ -160,6 +167,14 @@ impl<'a> Styles<'a> {
             return piece;
         }
         generated.piece(node, before)
+    }
+
+    pub(super) fn marker_piece(&mut self, node: NodeId) -> Result<Option<PieceText>, ()> {
+        let doc = self.doc;
+        let generated = self
+            .generated
+            .get_or_insert_with(|| GeneratedText::new(doc));
+        generated.marker_piece(node)
     }
 
     /// The style of a generated text piece.
@@ -286,6 +301,15 @@ impl<'a> Styles<'a> {
         node: NodeId,
         pseudo: PseudoElement,
     ) -> Option<Role> {
+        self.pseudo_box(style, node, pseudo).map(|info| info.role)
+    }
+
+    pub(super) fn pseudo_box(
+        &mut self,
+        style: u32,
+        node: NodeId,
+        pseudo: PseudoElement,
+    ) -> Option<PseudoInfo> {
         let bit = match pseudo {
             PseudoElement::Before => HAS_BEFORE,
             PseudoElement::After => HAS_AFTER,
@@ -294,17 +318,21 @@ impl<'a> Styles<'a> {
         if self.list[style as usize].pseudos & bit == 0 {
             return None;
         }
-        self.pseudo(node, pseudo)
+        self.pseudo_info(node, pseudo)
     }
 
     /// The style of a box that `::before` or `::after` makes, or `None` if there is no such box.
     pub(super) fn pseudo(&mut self, node: NodeId, pseudo: PseudoElement) -> Option<Role> {
+        self.pseudo_info(node, pseudo).map(|info| info.role)
+    }
+
+    fn pseudo_info(&mut self, node: NodeId, pseudo: PseudoElement) -> Option<PseudoInfo> {
         let el = self.doc.element(node)?;
         let data = el.stylo_data.borrow();
         let computed = data.styles.pseudos.get(&pseudo)?;
         let key: *const style::properties::ComputedValues = &**computed;
-        if let Some(&role) = self.pseudo_roles.get(&(key as usize)) {
-            return role;
+        if let Some(&info) = self.pseudo_infos.get(&(key as usize)) {
+            return info;
         }
         let doc = self.doc;
         let generated = self
@@ -312,9 +340,14 @@ impl<'a> Styles<'a> {
             .get_or_insert_with(|| GeneratedText::new(doc));
         let style = generated.style_of(computed);
         let is_shown = style.display != DisplayMode::None && !style.content_none();
-        let role = is_shown.then(|| box_role(&style));
-        self.pseudo_roles.insert(key as usize, role);
-        role
+        let info = is_shown.then(|| PseudoInfo {
+            role: box_role(&style),
+            display: style.display,
+            edges: style.has_inline_edges(),
+            image: style.content_image(),
+        });
+        self.pseudo_infos.insert(key as usize, info);
+        info
     }
 }
 

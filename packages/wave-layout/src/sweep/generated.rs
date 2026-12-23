@@ -11,8 +11,8 @@ use std::rc::Rc;
 use rustc_hash::FxHashMap;
 use style::properties::LonghandId;
 use style::selector_parser::PseudoElement;
-use style::values::computed::{Display as StyloDisplay, Quotes};
-use style::values::specified::box_::DisplayInside;
+use style::values::computed::{Display as StyloDisplay, ListStylePosition, Quotes};
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use wave_dom::element::NamespaceId;
 use wave_dom::flat_tree::{flat_parent, for_each_flat_child};
 use wave_dom::{Document, NaturalSize, NodeId};
@@ -41,6 +41,9 @@ pub(crate) const HAS_AFTER: u8 = 2;
 pub(crate) const HAS_MARKER: u8 = 4;
 /// The element is `display: none`, so it has no generated boxes or counters.
 pub(crate) const HAS_NONE: u8 = 8;
+pub(crate) const HAS_MARKER_INSIDE: u8 = 16;
+/// In `Walker::primary_bits`: the style puts its list marker inside of the text.
+const MARKER_INSIDE_BIT: u8 = 16;
 
 /// Why the walker refused a generated item.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -285,6 +288,12 @@ impl<'a> Walker<'a> {
                             bits |= 2;
                         } else if display.is_list_item() {
                             bits |= 4;
+                            if matches!(cv.get_list().list_style_position, ListStylePosition::Inside)
+                                || (display.outside() == DisplayOutside::Inline
+                                    && display.inside() != DisplayInside::FlowRoot)
+                            {
+                                bits |= MARKER_INSIDE_BIT;
+                            }
                         } else if matches!(display, StyloDisplay::Contents) {
                             bits |= 8;
                         }
@@ -342,6 +351,9 @@ impl<'a> Walker<'a> {
         self.current_ordinal = ordinal.unwrap_or(0);
         if is_list_item {
             flags |= HAS_MARKER;
+            if bits & MARKER_INSIDE_BIT != 0 {
+                flags |= HAS_MARKER_INSIDE;
+            }
         }
         flags
     }
@@ -743,6 +755,7 @@ pub(crate) struct PieceText {
 struct Entry {
     before: Option<PieceText>,
     after: Option<PieceText>,
+    marker: Option<Result<Option<PieceText>, ()>>,
 }
 
 /// What one step of the walk did to the node that was asked for.
@@ -892,6 +905,14 @@ impl<'a> GeneratedText<'a> {
         }
     }
 
+    pub(crate) fn marker_piece(&mut self, node: NodeId) -> Result<Option<PieceText>, ()> {
+        self.advance_to(node, true);
+        self.entries
+            .get(&node.raw())
+            .and_then(|entry| entry.marker)
+            .unwrap_or(Ok(None))
+    }
+
     pub(crate) fn style(&self, id: u32) -> &BoxStyle {
         &self.walker.styles[id as usize]
     }
@@ -990,7 +1011,7 @@ impl<'a> GeneratedText<'a> {
         }
         let flags = self.walker.enter(node);
         // Only nodes that can have a piece need a place in the table.
-        if flags & (HAS_BEFORE | HAS_AFTER) != 0 {
+        if flags & (HAS_BEFORE | HAS_AFTER | HAS_MARKER_INSIDE) != 0 {
             self.entries.entry(node.raw()).or_default();
         }
         if flags & HAS_NONE != 0 {
@@ -1003,6 +1024,9 @@ impl<'a> GeneratedText<'a> {
                 .is_some_and(|entry| entry.before.is_some())
         {
             self.take_pseudo(node, PseudoElement::Before);
+        }
+        if flags & HAS_MARKER_INSIDE != 0 {
+            self.take_marker(node);
         }
         let is_textarea = doc
             .element(node)
@@ -1033,6 +1057,26 @@ impl<'a> GeneratedText<'a> {
         } else {
             entry.after = Some(piece);
         }
+    }
+
+    fn take_marker(&mut self, node: NodeId) {
+        let result = match self.walker.marker(node, &mut self.buffer) {
+            Marker::Text {
+                text,
+                style,
+                inside: true,
+                ..
+            } => Ok(Some(PieceText {
+                start: text.start,
+                end: text.end,
+                style,
+                address: usize::MAX - style as usize,
+                reads_counter: false,
+            })),
+            Marker::Image { .. } | Marker::Refuse(_) => Err(()),
+            _ => Ok(None),
+        };
+        self.entries.entry(node.raw()).or_default().marker = Some(result);
     }
 }
 

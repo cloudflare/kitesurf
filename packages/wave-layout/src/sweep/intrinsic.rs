@@ -10,9 +10,10 @@ use style::values::computed::UnicodeBidi;
 use wave_dom::{Document, NodeId};
 
 use super::flat;
+use super::generated::PieceText;
 use super::island::OldLayout;
 use super::replaced;
-use super::styles::{is_special, nested_key, Styles};
+use super::styles::{is_special, nested_key, Role, Styles};
 use crate::box_builder::{is_replaced_tag, shows_alt_text};
 use crate::box_tree::BoxKind;
 use crate::fc::table::Columns;
@@ -22,7 +23,7 @@ use crate::fc::block::{
     is_oof, logical_block_extent, logical_inline_extent, ratio_border_box, ratio_inline_from_block,
     reproject_space, resolve_edges, IntrinsicAccum,
 };
-use crate::fc::inline::{computed_unicode_bidi, LineFinder, Lines, WidthsRequest};
+use crate::fc::inline::{computed_unicode_bidi, LineFinder, Lines, Piece, WidthsRequest};
 use crate::geometry::{Direction, IntrinsicSizes, WritingMode};
 use crate::style_extract::{
     AlignValue, BoxStyle, DisplayMode, FloatSide, LengthPct, LengthPctAuto, OverflowWrap,
@@ -126,6 +127,7 @@ pub(super) struct Walk<'a, 's, 'f, 'c, 'd> {
 }
 
 struct BlockInfo<'a> {
+    node: NodeId,
     style_id: u32,
     address: usize,
     basis: f32,
@@ -414,9 +416,130 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         result
     }
 
-    fn has_pseudos(&mut self, node: NodeId) -> bool {
-        self.styles.pseudo(node, PseudoElement::Before).is_some()
-            || self.styles.pseudo(node, PseudoElement::After).is_some()
+    fn has_shown_pseudo(&mut self, node: NodeId, style_id: u32) -> bool {
+        [PseudoElement::Before, PseudoElement::After]
+            .into_iter()
+            .any(|pseudo| self.styles.pseudo_box(style_id, node, pseudo).is_some())
+    }
+
+    fn push_piece(
+        &mut self,
+        piece: PieceText,
+        node: NodeId,
+        after: bool,
+        pieces: &mut Vec<Piece>,
+    ) -> Result<(), Reason> {
+        let Walk { styles, finder, .. } = self;
+        let Some(text_style) = styles.generated_style(piece.style) else {
+            return Err(Reason::Generated);
+        };
+        finder.note_style(piece.address, text_style);
+        pieces.push(Piece {
+            node,
+            after,
+            start: piece.start,
+            end: piece.end,
+            style: piece.address,
+        });
+        Ok(())
+    }
+
+    fn add_pseudo_piece(
+        &mut self,
+        node: NodeId,
+        style_id: u32,
+        pseudo: PseudoElement,
+        pieces: &mut Vec<Piece>,
+    ) -> Result<(), Reason> {
+        let Some(info) = self.styles.pseudo_box(style_id, node, pseudo) else {
+            return Ok(());
+        };
+        match info.role {
+            Role::OutOfFlow => return Ok(()),
+            Role::Inline => {}
+            _ => return Err(Reason::Generated),
+        }
+        if info.edges || !matches!(info.display, DisplayMode::Inline | DisplayMode::InlineBlock) {
+            return Err(Reason::Generated);
+        }
+        let after = pseudo == PseudoElement::After;
+        let Some(piece) = self.styles.piece(style_id, node, !after) else {
+            return if info.image {
+                Err(Reason::Generated)
+            } else {
+                Ok(())
+            };
+        };
+        if piece.reads_counter {
+            return Err(Reason::Generated);
+        }
+        self.push_piece(piece, node, after, pieces)
+    }
+
+    fn add_marker_piece(
+        &mut self,
+        node: NodeId,
+        style_id: u32,
+        pieces: &mut Vec<Piece>,
+    ) -> Result<(), Reason> {
+        let (list_item, inside) = {
+            let style = &self.styles.get(style_id).style;
+            (
+                style.display == DisplayMode::ListItem || style.is_inline_list_item(),
+                style.list_style_inside
+                    || (style.is_inline_list_item() && style.display != DisplayMode::InlineBlock),
+            )
+        };
+        if !list_item || !inside {
+            return Ok(());
+        }
+        let piece = self
+            .styles
+            .marker_piece(node)
+            .map_err(|_| Reason::Generated)?;
+        piece.map_or(Ok(()), |piece| self.push_piece(piece, node, false, pieces))
+    }
+
+    fn container_pieces(
+        &mut self,
+        node: NodeId,
+        style_id: u32,
+        before: bool,
+    ) -> Result<Vec<Piece>, Reason> {
+        let mut pieces = Vec::new();
+        if before {
+            self.add_pseudo_piece(node, style_id, PseudoElement::Before, &mut pieces)?;
+            self.add_marker_piece(node, style_id, &mut pieces)?;
+        } else {
+            self.add_pseudo_piece(node, style_id, PseudoElement::After, &mut pieces)?;
+        }
+        Ok(pieces)
+    }
+
+    fn collect_inline_element(
+        &mut self,
+        node: NodeId,
+        style_id: u32,
+        pieces: &mut Vec<Piece>,
+    ) -> Result<(), Reason> {
+        let (display, flat) = {
+            let entry = self.styles.get(style_id);
+            (entry.style.display, entry.flat)
+        };
+        if display != DisplayMode::Inline {
+            return Ok(());
+        }
+        self.add_pseudo_piece(node, style_id, PseudoElement::Before, pieces)?;
+        let mut next = flat::first_child(self.doc, node, flat);
+        while let Some(child) = next {
+            next = flat::after(self.doc, node, child, flat);
+            let Some(el) = self.doc.element(child) else {
+                continue;
+            };
+            let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
+            self.collect_inline_element(child, child_id, pieces)?;
+        }
+        self.add_pseudo_piece(node, style_id, PseudoElement::After, pieces)
     }
 
     fn replaced(
@@ -571,7 +694,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 if is_replaced_tag(el) && shows_alt_text(self.doc, current, el) {
                     return Err(Reason::Replaced);
                 }
-                if self.has_pseudos(current) || self.styles.has_first_styles(current) {
+                if self.styles.has_first_styles(current) {
                     return Err(Reason::Generated);
                 }
                 if is_replaced_tag(el) {
@@ -601,12 +724,14 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         block: &BlockInfo<'_>,
         has_block: bool,
         accum: &mut IntrinsicAccum,
+        start: &[Piece],
+        end: &[Piece],
     ) -> Result<(), Reason> {
         let mut nodes = std::mem::take(&mut self.run);
-        if nodes.is_empty() {
+        if nodes.is_empty() && start.is_empty() && end.is_empty() {
             return Ok(());
         }
-        let only_ws = {
+        let only_ws = start.is_empty() && end.is_empty() && {
             let style = &self.styles.get(block.style_id).style;
             nodes.iter().all(|&child| {
                 self.doc
@@ -617,6 +742,16 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         if has_block && only_ws {
             return Ok(());
         }
+        let mut pieces = Vec::with_capacity(start.len() + end.len());
+        pieces.extend_from_slice(start);
+        for &node in &nodes {
+            let Some(el) = self.doc.element(node) else {
+                continue;
+            };
+            let style_id = self.styles.of(el).ok_or(Reason::Missing)?;
+            self.collect_inline_element(node, style_id, &mut pieces)?;
+        }
+        pieces.extend_from_slice(end);
         let mut atomic_space = block.child_space.clone();
         atomic_space.pct_inline = None;
         atomic_space.available.inline = f32::INFINITY;
@@ -651,12 +786,16 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             }
         };
         let style = &styles.get(block.style_id).style;
+        let buffer = styles.generated_buffer();
         let request = WidthsRequest {
             doc,
             style,
             style_addr: block.address,
             text_style,
             nodes: &nodes,
+            container: Some(block.node),
+            pieces: &pieces,
+            buffer,
             space: block.child_space,
             answer: &mut answer,
             is_atomic: &mut is_atomic,
@@ -748,17 +887,23 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
     fn compute(&mut self, node: NodeId, space: &ConstraintSpace) -> Result<IntrinsicSizes, Reason> {
         let el = self.doc.element(node).ok_or(Reason::Unsupported)?;
         let style_id = self.styles.of(el).ok_or(Reason::Missing)?;
-        if self.has_pseudos(node) || self.styles.has_first_styles(node) {
+        if self.styles.has_first_styles(node) {
             return Err(Reason::Generated);
         }
         if is_replaced_tag(el) {
             if shows_alt_text(self.doc, node, el) {
                 return Err(Reason::Replaced);
             }
+            if self.has_shown_pseudo(node, style_id) {
+                return Err(Reason::Generated);
+            }
             return self.replaced(node, style_id, space);
         }
         let display = self.styles.get(style_id).style.display;
         if matches!(display, DisplayMode::Flex | DisplayMode::InlineFlex) {
+            if self.has_shown_pseudo(node, style_id) {
+                return Err(Reason::Generated);
+            }
             return self.flex_widths(node, style_id, space);
         }
         if matches!(
@@ -768,6 +913,9 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 | DisplayMode::Grid
                 | DisplayMode::InlineGrid
         ) {
+            if self.has_shown_pseudo(node, style_id) {
+                return Err(Reason::Generated);
+            }
             let mut containers = self.containers.take();
             let result = match containers.as_deref_mut() {
                 Some(c) => {
@@ -845,13 +993,23 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         child_space.orthogonal = false;
         child_space.ignore_preferred_inline = false;
         let mut accum = IntrinsicAccum::default();
-        let (mut has_block, mut has_inline) = (false, false);
+        let (start_pieces, end_pieces) = if containment.is_some() {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                self.container_pieces(node, style_id, true)?,
+                self.container_pieces(node, style_id, false)?,
+            )
+        };
+        let (mut has_block, mut has_inline) =
+            (false, !start_pieces.is_empty() || !end_pieces.is_empty());
         if let Some(intrinsic) = containment {
             accum.min = intrinsic;
             accum.max = intrinsic;
         } else {
             let flat = self.styles.get(style_id).flat;
             let mut next = flat::first_child(self.doc, node, flat);
+            let mut first = true;
             while let Some(child) = next {
                 next = flat::after(self.doc, node, child, flat);
                 if self.doc.text(child).is_some() {
@@ -896,6 +1054,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                     | DisplayMode::Table => {
                         has_block = true;
                         let block = BlockInfo {
+                            node,
                             style_id,
                             address,
                             basis,
@@ -903,7 +1062,9 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                             dir,
                             child_space: &child_space,
                         };
-                        self.flush(&block, has_block, &mut accum)?;
+                        let start = if first { start_pieces.as_slice() } else { &[] };
+                        first = false;
+                        self.flush(&block, has_block, &mut accum, start, &[])?;
                         let intrinsic = self.nested(child, &child_space)?;
                         let style = &self.styles.get(child_id).style;
                         // Percentages count from the width being measured, so they add nothing.
@@ -941,6 +1102,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 }
             }
             let block = BlockInfo {
+                node,
                 style_id,
                 address,
                 basis,
@@ -948,7 +1110,8 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 dir,
                 child_space: &child_space,
             };
-            self.flush(&block, has_block, &mut accum)?;
+            let start = if first { start_pieces.as_slice() } else { &[] };
+            self.flush(&block, has_block, &mut accum, start, &end_pieces)?;
         }
         let style = &self.styles.get(style_id).style;
         let inline_only = !has_block && has_inline;
