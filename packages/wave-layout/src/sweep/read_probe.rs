@@ -153,10 +153,16 @@ fn show_rect(rect: PhysicalRect) -> String {
 }
 
 fn own_blocks(records: &Records, index: &NodeIndex) -> Vec<(u32, NodeId)> {
+    let positioned: std::collections::HashSet<NodeId> = records
+        .positioned
+        .iter()
+        .map(|record| record.node)
+        .collect();
     records
         .blocks
         .live()
         .filter(|(_, block)| block.flags & (RECORD_ISLAND | RECORD_ANONYMOUS) == 0)
+        .filter(|(_, block)| !positioned.contains(&block.node))
         .filter(|(id, block)| index.get(records, block.node) == Some(*id))
         .map(|(id, block)| (id, block.node))
         .collect()
@@ -548,10 +554,12 @@ fn compare(
     let mut report = String::from("{");
     let _ = write!(
         report,
-        "\"records\":{},\"indexBytes\":{},\"indexSlots\":{},\"own\":{},\"pageHeight\":{},\"visited\":{},\"questions\":",
+        "\"records\":{},\"indexBytes\":{},\"indexSlots\":{},\"indexEntries\":{},\"positioned\":{},\"own\":{},\"pageHeight\":{},\"visited\":{},\"questions\":",
         records.blocks.len(),
         index.bytes(),
+        index.slots(),
         index.len(),
+        records.positioned.len(),
         own.len(),
         page_height,
         format!("{:?}", visited)

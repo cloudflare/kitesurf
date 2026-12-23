@@ -132,6 +132,10 @@ impl NodeIndex {
         self.slots.len() * size_of::<u32>()
     }
 
+    pub(crate) fn slots(&self) -> usize {
+        self.slots.len()
+    }
+
     pub(crate) fn len(&self) -> u32 {
         self.len
     }
@@ -373,12 +377,21 @@ impl<'a> RecordView<'a> {
                 .map_or(style.direction, |style| style.direction)
         };
         let used = resolve_in(style, basis, None, dir);
-        let right = basis - (used.width + used.edges_x) - used.margin_left;
+        let margins = style.margin.map(|value| value.resolve(Some(basis)));
+        let (left, right) = if style.width.is_auto() && margins[1].is_some() && margins[3].is_some()
+        {
+            (margins[3].unwrap_or(0.0), margins[1].unwrap_or(0.0))
+        } else {
+            (
+                used.margin_left,
+                basis - (used.width + used.edges_x) - used.margin_left,
+            )
+        };
         Some(PhysicalEdges {
             top: block.margin_top,
             right,
             bottom: block.margin_bottom,
-            left: used.margin_left,
+            left,
         })
     }
 
