@@ -296,9 +296,13 @@ pub fn hypot(values: &[f64]) -> f64 {
         return 0.0;
     }
     let mut sum = 0.0_f64;
+    let mut compensation = 0.0;
     for &value in values {
         let scaled = value / max;
-        sum += scaled * scaled;
+        let term = scaled * scaled - compensation;
+        let next = sum + term;
+        compensation = (next - sum) - term;
+        sum = next;
     }
     max * sum.sqrt()
 }
@@ -839,6 +843,20 @@ mod tests {
 
     #[test]
     fn min_max_and_hypot_handle_zero_and_nonfinite() {
+        let triple = [
+            0.000061005353927612305,
+            0.00004202219187282026,
+            0.000026232302188873292,
+        ];
+        assert_eq!(hypot(&triple).to_bits(), 0x3f14_99c5_67cd_8cde);
+        assert_eq!(
+            hypot(&[-0.5, 1526.8140296446397, -0.215, -0.165]).to_bits(),
+            0x4097_db41_acc1_1927
+        );
+        assert_eq!(
+            hypot(&[f64::INFINITY, f64::NAN, 1.0]).to_bits(),
+            0x7ff0_0000_0000_0000
+        );
         assert_eq!(max(&[]), f64::NEG_INFINITY);
         assert_eq!(min(&[]), f64::INFINITY);
         assert_eq!(max(&[1.0, -2.0, 3.0]), 3.0);
