@@ -13,6 +13,7 @@ use rustc_hash::FxHashMap;
 use super::{BodyScanner, FoundNames, LexDecl, RefTracker};
 use crate::atom::Atom;
 use crate::compiler::scope::BindingKind;
+use crate::parser::ast::visit::AstVisitor;
 use crate::parser::ast::*;
 
 /// Keeps the checks of a declaration until its block ends when a function that refers to it
@@ -35,18 +36,18 @@ pub(super) fn keep_checks(
     if functions.is_empty() {
         return;
     }
-    let mut first = BodyScanner {
+    let mut first = BodyScanner::new(
         arena,
-        tracker: RefTracker::new(functions.keys().copied()),
-        max_pos: max_init,
+        RefTracker::new(functions.keys().copied()),
+        max_init,
         eval_atom,
-    };
+    );
     for &stmt in stmts {
         if arena.stmt(stmt).span.start >= max_init {
             break;
         }
         if function_name(stmt).is_none() {
-            first.stmt(stmt);
+            first.visit_stmt(arena, stmt);
         }
     }
     let mut start_of = first.tracker;
@@ -66,15 +67,15 @@ pub(super) fn keep_checks(
         .collect();
     let end = stmts.last().map_or(0, |&last| arena.stmt(last).span.end);
     let names = functions.keys().chain(lexical.keys());
-    let mut bodies = BodyScanner {
+    let mut bodies = BodyScanner::new(
         arena,
-        tracker: RefTracker::Found(FoundNames {
+        RefTracker::Found(FoundNames {
             last: names.map(|&name| (name, 0)).collect(),
             ..FoundNames::default()
         }),
-        max_pos: u32::MAX,
+        u32::MAX,
         eval_atom,
-    };
+    );
     // The earliest one comes first, so no function needs a second look.
     while let Some(Reverse((start, name))) = waiting.pop() {
         let Some(&function) = functions.get(&Atom(name)) else {
@@ -100,7 +101,8 @@ impl BodyScanner<'_, RefTracker> {
         if let RefTracker::Found(names) = &mut self.tracker {
             names.piece += 1;
         }
-        self.stmt(function);
+        let arena = self.arena;
+        self.visit_stmt(arena, function);
         match &mut self.tracker {
             RefTracker::Found(names) => std::mem::take(&mut names.found),
             _ => Vec::new(),

@@ -87,9 +87,9 @@ impl Compiler<'_> {
             |span: crate::error::Span| func.span.start <= span.start && span.end <= func.span.end;
         // The parser finishes inner functions and classes first, so the arena has them in front,
         // ordered by where they end.
-        let last = (id.0 as usize)
-            .checked_sub(1)
-            .map(|index| &arena.functions[index]);
+        let last =
+            id.0.checked_sub(1)
+                .and_then(|i| arena.functions.get(i as usize));
         let class = arena
             .classes
             .partition_point(|class| class.span.end <= func.span.start);
@@ -117,34 +117,27 @@ impl Compiler<'_> {
     /// Variables only have one in a function that keeps them private.
     pub(crate) fn expr_kind(&mut self, expr: ExprId) -> Kind {
         let arena = self.arena;
-        let kind = kind_of(arena, expr, &|_, _| Kind::Any, 0);
-        let Some(owner) = self.ctx().locals.owner.filter(|_| kind != Kind::Int) else {
+        let kind = kind_of(arena, expr, &Read::Any, 0);
+        let Some(owner) = self.ctx().locals.owner else {
             return kind;
         };
-        // Looking at the whole function is not worth it for a value that no variable changes, such
-        // as the result of a call.
-        if self.ctx().locals.kinds.is_none() && kind_of(arena, expr, &|_, _| Kind::Int, 0) == kind {
+        if kind == Kind::Int {
             return kind;
         }
+        // Looking at the whole function is not worth it for a value that no variable changes, such
+        // as the result of a call.
         if self.ctx().locals.kinds.is_none() {
+            if kind_of(arena, expr, &Read::Int, 0) == kind {
+                return kind;
+            }
             let kinds = collect(arena, owner, self.atom_eval, self.atom_arguments);
             self.ctx_mut().locals.kinds = Some(kinds);
         }
-        kind_of(arena, expr, &|atom, at| self.local_kind(atom, at), 0)
-    }
-
-    fn local_kind(&self, atom: Atom, at: u32) -> Kind {
-        let known = self.ctx().locals.kinds.as_ref();
-        let Some(fact) = known.and_then(|kinds| kinds.get(&atom)) else {
-            return Kind::Any;
+        let read = match self.ctx().locals.kinds.as_ref() {
+            Some(facts) => Read::Facts(facts, Some(self)),
+            None => Read::Any,
         };
-        let variable = self.local_binding(atom).is_some_and(|binding| {
-            matches!(
-                binding.kind,
-                BindingKind::Var | BindingKind::Let | BindingKind::Const | BindingKind::Param
-            ) && !binding.global
-        });
-        if variable { fact.at(at) } else { Kind::Any }
+        kind_of(arena, expr, &read, 0)
     }
 
     /// Whether evaluating `expr` runs no code of the page and cannot throw, so that nothing can
@@ -275,6 +268,38 @@ struct Collector {
     eval_atom: Atom,
 }
 
+/// Where `kind_of` reads the kind of a variable. An enum keeps one copy of the recursive walk.
+enum Read<'a, 'b> {
+    Any,
+    Int,
+    Facts(&'a FxHashMap<Atom, Fact>, Option<&'a Compiler<'b>>),
+}
+
+impl Read<'_, '_> {
+    fn get(&self, atom: Atom, at: u32) -> Kind {
+        let (facts, filter) = match self {
+            Self::Any => return Kind::Any,
+            Self::Int => return Kind::Int,
+            Self::Facts(facts, filter) => (*facts, *filter),
+        };
+        let Some(fact) = facts.get(&atom) else {
+            return Kind::Any;
+        };
+        if let Some(compiler) = filter {
+            let variable = compiler.local_binding(atom).is_some_and(|binding| {
+                matches!(
+                    binding.kind,
+                    BindingKind::Var | BindingKind::Let | BindingKind::Const | BindingKind::Param
+                ) && !binding.global
+            });
+            if !variable {
+                return Kind::Any;
+            }
+        }
+        fact.at(at)
+    }
+}
+
 impl Collector {
     fn unknown_pattern(&mut self, arena: &AstArena, pat: PatId) {
         let mut names = NameList::new();
@@ -387,8 +412,7 @@ fn settle(
             if old == Kind::Any {
                 continue;
             }
-            let read = |atom: Atom, at: u32| facts.get(&atom).map_or(Kind::Any, |fact| fact.at(at));
-            let kind = old.max(kind_of(arena, value, &read, 0));
+            let kind = old.max(kind_of(arena, value, &Read::Facts(&facts, None), 0));
             if let Some(fact) = facts.get_mut(&atom).filter(|_| kind != old) {
                 fact.kind = kind;
                 changed = true;
@@ -410,20 +434,22 @@ fn mark_ready(arena: &AstArena, stmts: &[StmtId], facts: &mut FxHashMap<Atom, Fa
             | StmtKind::For {
                 init: ForInit::Var(VarKind::Var, decls),
                 ..
-            } => {
-                for decl in arena.declarators(*decls) {
-                    mark_assigned(arena, decl.init, facts);
-                    if let PatKind::Ident(atom) = arena.pat(decl.pat).kind {
-                        mark_from(arena, atom, decl.init, facts);
-                    }
-                }
-            }
+            } => mark_decls(arena, *decls, facts),
             StmtKind::Expr { expr }
             | StmtKind::For {
                 init: ForInit::Expr(expr),
                 ..
             } => mark_assigned(arena, *expr, facts),
             _ => {}
+        }
+    }
+}
+
+fn mark_decls(arena: &AstArena, decls: Range, facts: &mut FxHashMap<Atom, Fact>) {
+    for decl in arena.declarators(decls) {
+        mark_assigned(arena, decl.init, facts);
+        if let PatKind::Ident(atom) = arena.pat(decl.pat).kind {
+            mark_from(arena, atom, decl.init, facts);
         }
     }
 }
@@ -493,7 +519,7 @@ fn binary_kind(op: BinaryOp, left: Kind, right: Kind) -> Kind {
     }
 }
 
-fn kind_of(arena: &AstArena, expr: ExprId, read: &impl Fn(Atom, u32) -> Kind, depth: u32) -> Kind {
+fn kind_of(arena: &AstArena, expr: ExprId, read: &Read<'_, '_>, depth: u32) -> Kind {
     if expr.is_none() || depth > MAX_DEPTH {
         return Kind::Any;
     }
@@ -512,7 +538,7 @@ fn kind_of(arena: &AstArena, expr: ExprId, read: &impl Fn(Atom, u32) -> Kind, de
             Kind::Plain
         }
         ExprKind::BigInt(_) => Kind::Primitive,
-        ExprKind::Identifier(atom) => read(*atom, node.span.start),
+        ExprKind::Identifier(atom) => read.get(*atom, node.span.start),
         ExprKind::Paren { inner } => kind(*inner),
         ExprKind::Unary { op, arg } => match op {
             UnaryOp::Plus => Kind::Number,
