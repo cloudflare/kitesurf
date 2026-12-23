@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 21:32:17 +0000
+Subject: [PATCH] Keep byte ranges of shared stylesheet text for lazy
+ declarations
+
+cssparser already returns a slice of its input for each flat body. Retain that immutable input with the rule context instead of copying each body into a new buffer.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ properties/declaration_block.rs | 56 ++++++++++---------------
+ stylesheets/stylesheet.rs       | 74 ++++++++++++++++++++++++++++++---
+ 2 files changed, 91 insertions(+), 39 deletions(-)
+
+diff --git a/properties/declaration_block.rs b/properties/declaration_block.rs
+index d379584..3cac105 100644
+--- a/properties/declaration_block.rs
++++ b/properties/declaration_block.rs
+@@ -223,14 +223,10 @@ impl<'a> Iterator for PropertyDeclarationIdSetIterator<'a> {
+     }
+ }
+
+-struct LazyCssBuffer {
+-    css: Box<str>,
+-    namespaces: Namespaces,
+-}
+-
+ /// Shared source text and stylesheet parse context for deferred flat declaration blocks.
+ pub(crate) struct LazyCssSource {
+-    buffer: OnceLock<LazyCssBuffer>,
++    css: std::sync::Arc<str>,
++    namespaces: OnceLock<Namespaces>,
+     url_data: UrlExtraData,
+     origin: Origin,
+     quirks_mode: QuirksMode,
+@@ -251,20 +247,19 @@ pub(crate) struct LazyDeclarationBlock {
+ impl LazyDeclarationBlock {
+     fn parse(&self) -> PropertyDeclarationBlock {
+         let source = &self.context.source;
+-        let buf = source
+-            .buffer
+-            .get()
+-            .expect("LazyCssSource finalized before any rule is exposed");
++        let Some(namespaces) = source.namespaces.get() else {
++            unreachable!("stylesheet namespaces are finalized before exposing rules")
++        };
+         let start = self.start as usize;
+         let end = start + self.len as usize;
+-        let slice = &buf.css[start..end];
++        let slice = &source.css[start..end];
+         let mut context = ParserContext::new(
+             source.origin,
+             &source.url_data,
+             Some(CssRuleType::Style),
+             ParsingMode::DEFAULT,
+             source.quirks_mode,
+-            Cow::Borrowed(&buf.namespaces),
++            Cow::Borrowed(namespaces),
+             None,
+             None,
+             Default::default(),
+@@ -275,24 +270,28 @@ impl LazyDeclarationBlock {
+     }
+ }
+
+-/// Accumulates flat style-rule declaration bodies during a single `Stylesheet::parse_rules` call.
++/// Interns nesting contexts for the flat rules of one stylesheet.
+ pub(crate) struct LazyParseState {
+     source: Arc<LazyCssSource>,
+     contexts: crate::FxHashMap<CssRuleTypes, Arc<LazyRuleContext>>,
+-    buf: String,
+ }
+
+ impl LazyParseState {
+-    pub(crate) fn new(url_data: &UrlExtraData, origin: Origin, quirks_mode: QuirksMode) -> Self {
++    pub(crate) fn new(
++        css: std::sync::Arc<str>,
++        url_data: &UrlExtraData,
++        origin: Origin,
++        quirks_mode: QuirksMode,
++    ) -> Self {
+         Self {
+             source: Arc::new(LazyCssSource {
+-                buffer: OnceLock::new(),
++                css,
++                namespaces: OnceLock::new(),
+                 url_data: url_data.clone(),
+                 origin,
+                 quirks_mode,
+             }),
+             contexts: Default::default(),
+-            buf: String::new(),
+         }
+     }
+
+@@ -301,14 +300,9 @@ impl LazyParseState {
+         body: &str,
+         rule_types: CssRuleTypes,
+     ) -> LazyDeclarationBlock {
+-        // Disjoint subslices of `css` (checked `<= u32::MAX` in `Stylesheet::parse_rules`).
+-        debug_assert!(self.buf.len().saturating_add(body.len()) <= u32::MAX as usize);
+-        let start = self.buf.len() as u32;
+-        let len = body.len() as u32;
+-        if self.buf.is_empty() {
+-            self.buf.reserve(4096.max(body.len()));
+-        }
+-        self.buf.push_str(body);
++        // cssparser returns a subslice of the original input, not decoded token text.
++        let start = body.as_ptr().addr() - self.source.css.as_ptr().addr();
++        debug_assert_eq!(&self.source.css[start..start + body.len()], body);
+         let context = self.contexts.entry(rule_types).or_insert_with(|| {
+             Arc::new(LazyRuleContext {
+                 source: self.source.clone(),
+@@ -317,19 +311,15 @@ impl LazyParseState {
+         });
+         LazyDeclarationBlock {
+             context: context.clone(),
+-            start,
+-            len,
++            start: start as u32,
++            len: body.len() as u32,
+         }
+     }
+
+     pub(crate) fn finish(self, namespaces: &Namespaces) {
+-        if self.buf.is_empty() {
+-            return;
++        if !self.contexts.is_empty() {
++            let _ = self.source.namespaces.set(namespaces.clone());
+         }
+-        let _ = self.source.buffer.set(LazyCssBuffer {
+-            css: self.buf.into_boxed_str(),
+-            namespaces: namespaces.clone(),
+-        });
+     }
+ }
+
+diff --git a/stylesheets/stylesheet.rs b/stylesheets/stylesheet.rs
+index 39676d9..2af57d9 100644
+--- a/stylesheets/stylesheet.rs
++++ b/stylesheets/stylesheet.rs
+@@ -81,10 +81,37 @@ impl StylesheetContents {
+         quirks_mode: QuirksMode,
+         allow_import_rules: AllowImportRules,
+         sanitization_data: Option<&mut SanitizationData>,
++    ) -> Arc<Self> {
++        Self::from_shared(
++            css.into(),
++            0..css.len(),
++            url_data,
++            origin,
++            shared_lock,
++            stylesheet_loader,
++            error_reporter,
++            quirks_mode,
++            allow_import_rules,
++            sanitization_data,
++        )
++    }
++
++    fn from_shared(
++        source: std::sync::Arc<str>,
++        range: std::ops::Range<usize>,
++        url_data: UrlExtraData,
++        origin: Origin,
++        shared_lock: &SharedRwLock,
++        stylesheet_loader: Option<&dyn StylesheetLoader>,
++        error_reporter: Option<&dyn ParseErrorReporter>,
++        quirks_mode: QuirksMode,
++        allow_import_rules: AllowImportRules,
++        sanitization_data: Option<&mut SanitizationData>,
+     ) -> Arc<Self> {
+         let use_counters = UseCounters::default();
+         let (namespaces, rules, source_map_url, source_url) = Stylesheet::parse_rules(
+-            css,
++            source,
++            range,
+             &url_data,
+             origin,
+             shared_lock,
+@@ -423,7 +450,8 @@ impl SanitizationData {
+
+ impl Stylesheet {
+     fn parse_rules(
+-        css: &str,
++        source: std::sync::Arc<str>,
++        range: std::ops::Range<usize>,
+         url_data: &UrlExtraData,
+         origin: Origin,
+         shared_lock: &SharedRwLock,
+@@ -434,6 +462,7 @@ impl Stylesheet {
+         allow_import_rules: AllowImportRules,
+         mut sanitization_data: Option<&mut SanitizationData>,
+     ) -> (Namespaces, Vec<CssRule>, Option<String>, Option<String>) {
++        let css = &source[range];
+         let mut input = Parser::new(css);
+
+         let context = ParserContext::new(
+@@ -449,12 +478,17 @@ impl Stylesheet {
+         );
+
+         let lazy_parse = if css.len() >= 256
+-            && u32::try_from(css.len()).is_ok()
++            && u32::try_from(source.len()).is_ok()
+             && error_reporter.is_none()
+             && use_counters.is_none()
+             && sanitization_data.is_none()
+         {
+-            Some(LazyParseState::new(url_data, origin, quirks_mode))
++            Some(LazyParseState::new(
++                source.clone(),
++                url_data,
++                origin,
++                quirks_mode,
++            ))
+         } else {
+             None
+         };
+@@ -526,10 +560,38 @@ impl Stylesheet {
+         error_reporter: Option<&dyn ParseErrorReporter>,
+         quirks_mode: QuirksMode,
+         allow_import_rules: AllowImportRules,
++    ) -> Self {
++        Self::from_shared(
++            css.into(),
++            0..css.len(),
++            url_data,
++            origin,
++            media,
++            shared_lock,
++            stylesheet_loader,
++            error_reporter,
++            quirks_mode,
++            allow_import_rules,
++        )
++    }
++
++    /// Parse the given byte range of an immutable text buffer shared with the DOM.
++    pub fn from_shared(
++        source: std::sync::Arc<str>,
++        range: std::ops::Range<usize>,
++        url_data: UrlExtraData,
++        origin: Origin,
++        media: Arc<Locked<MediaList>>,
++        shared_lock: SharedRwLock,
++        stylesheet_loader: Option<&dyn StylesheetLoader>,
++        error_reporter: Option<&dyn ParseErrorReporter>,
++        quirks_mode: QuirksMode,
++        allow_import_rules: AllowImportRules,
+     ) -> Self {
+         // FIXME: Consider adding use counters to Servo?
+-        let contents = StylesheetContents::from_str(
+-            css,
++        let contents = StylesheetContents::from_shared(
++            source,
++            range,
+             url_data,
+             origin,
+             &shared_lock,

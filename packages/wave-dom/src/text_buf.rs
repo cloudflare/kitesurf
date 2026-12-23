@@ -7,6 +7,8 @@
 use std::hash::{Hash, Hasher};
 use std::mem::{size_of, size_of_val};
 use std::num::NonZeroU32;
+use std::ops::Range;
+use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHasher};
 
@@ -50,6 +52,11 @@ impl TextSpan {
 #[derive(Debug, Default)]
 pub struct TextBuffer {
     chunks: Vec<String>,
+    // An empty chunk is a frozen stylesheet source. Appends copy out of it, leaving old
+    // spans valid for rule comparison until the next compaction.
+    frozen: FxHashMap<u16, Arc<str>>,
+    // Order by length first so unique sizes need no scan of the sheet text.
+    sheets: std::collections::BTreeSet<(usize, Arc<str>)>,
 }
 
 impl TextBuffer {
@@ -92,10 +99,77 @@ impl TextBuffer {
         if span.is_empty() {
             return "";
         }
-        let chunk = &self.chunks[span.chunk as usize];
+        let chunk = self.chunk(span.chunk);
         let start = span.offset as usize;
         let end = start + span.len as usize;
         &chunk[start..end]
+    }
+
+    #[inline]
+    fn chunk(&self, index: u16) -> &str {
+        let chunk = &self.chunks[index as usize];
+        if chunk.is_empty() {
+            return &self.frozen[&index];
+        }
+        chunk
+    }
+
+    /// The parser and DOM share a chunk. A compatibility rewrite may append rules after
+    /// the DOM span, but must never change text visible through any existing span.
+    pub(crate) fn sheet_source(
+        &mut self,
+        span: TextSpan,
+        rewritten: Option<String>,
+    ) -> (Arc<str>, Range<usize>) {
+        let start = span.offset as usize;
+        let range = start..start + span.len as usize;
+        // Keep the active small-text chunk writable. Otherwise interleaved inserts and
+        // style reads could consume a chunk index per node.
+        if span.chunk as usize + 1 == self.chunks.len() && span.len < TEXT_CHUNK_BYTES as u32 / 2 {
+            let css = rewritten.as_deref().unwrap_or_else(|| self.get(span));
+            return (Arc::from(css), 0..css.len());
+        }
+        let chunk = self.chunk(span.chunk);
+        let range = if let Some(css) = &rewritten {
+            let len = css.len();
+            if range != (0..chunk.len()) || !css.starts_with(chunk) {
+                return (Arc::from(css.as_str()), 0..len);
+            }
+            0..len
+        } else {
+            if let Some(source) = self.frozen.get(&span.chunk) {
+                return (source.clone(), range);
+            }
+            range
+        };
+        let text = rewritten.as_deref().unwrap_or(chunk);
+        let key = (text.len(), Arc::<str>::from(text));
+        let source = match self.sheets.get(&key) {
+            Some((_, shared)) => shared.clone(),
+            None => {
+                let source = key.1.clone();
+                self.sheets.insert(key);
+                source
+            }
+        };
+        self.chunks[span.chunk as usize] = String::new();
+        self.frozen.insert(span.chunk, source.clone());
+        (source, range)
+    }
+
+    pub(crate) fn compact_from(&mut self, old: &Self, span: TextSpan) -> TextSpan {
+        // Repack small mixed chunks so a live node cannot pin unrelated dead text.
+        let source = old
+            .frozen
+            .get(&span.chunk)
+            .filter(|text| span.len as usize > TEXT_CHUNK_BYTES || span.len as usize == text.len());
+        let (Some(source), Ok(chunk)) = (source, u16::try_from(self.chunks.len())) else {
+            return self.push(old.get(span));
+        };
+        self.chunks.push(String::new());
+        self.frozen.insert(chunk, source.clone());
+        self.sheets.insert((source.len(), source.clone()));
+        TextSpan { chunk, ..span }
     }
 
     /// Replace `_old` by appending `new_text` and returning its new span.
@@ -110,13 +184,17 @@ impl TextBuffer {
 
     /// Total number of stored text bytes across all chunks.
     pub fn total_bytes(&self) -> usize {
-        self.chunks.iter().map(String::len).sum()
+        self.chunks.iter().map(String::len).sum::<usize>() + self.frozen_bytes()
     }
 
     /// Bytes that all chunks reserve. A joined text gets a chunk of its own, so this can be far
     /// more than the stored bytes.
     pub fn reserved_bytes(&self) -> usize {
-        self.chunks.iter().map(String::capacity).sum()
+        self.chunks.iter().map(String::capacity).sum::<usize>() + self.frozen_bytes()
+    }
+
+    fn frozen_bytes(&self) -> usize {
+        self.frozen.values().map(|chunk| chunk.len()).sum()
     }
 
     /// Bytes that a live text holds. One that outgrew the shared chunks has a chunk of its own, and
@@ -157,6 +235,8 @@ impl TextBuffer {
     /// Drop all chunks and stored text.
     pub fn clear(&mut self) {
         self.chunks.clear();
+        self.frozen.clear();
+        self.sheets.clear();
     }
 
     fn append_to_current_chunk(&mut self, text: &str) -> Option<TextSpan> {
@@ -164,6 +244,9 @@ impl TextBuffer {
         let chunk_u16 = u16::try_from(chunk_index).ok()?;
         let grows_first_chunk = self.chunks.len() == 1;
         let chunk = &mut self.chunks[chunk_index];
+        if chunk.is_empty() {
+            return None;
+        }
         let offset = u16::try_from(chunk.len()).ok()?;
         let needed = chunk.len().checked_add(text.len())?;
         if grows_first_chunk && chunk.capacity() < TEXT_CHUNK_BYTES {
