@@ -128,3 +128,86 @@ documents.all("/euckr-child.html", (c) =>
 documents.all("/euckr-form.html", (c) =>
   c.body(euckrFormHtml, 200, { "content-type": "text/html; charset=euc-kr" }),
 );
+
+const META_REFRESH_CASES: Record<string, string> = {
+  relative: `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="refresh" content="0; url=/__fixtures/keyboard.html?from=relative" />
+  <title>meta-refresh-relative</title>
+</head>
+<body><p id="stub">redirecting...</p></body>
+</html>`,
+  "first-wins": `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="refresh" content="not-a-delay; url=/__fixtures/events.html" />
+  <meta http-equiv="refresh" content="0; url=/__fixtures/keyboard.html?from=first" />
+  <meta http-equiv="refresh" content="0; url=/__fixtures/events.html" />
+  <title>meta-refresh-first-wins</title>
+</head>
+<body><p id="stub">first-wins</p></body>
+</html>`,
+  "self-loop": `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="refresh" content="0" />
+  <title>meta-refresh-loop</title>
+</head>
+<body><h1 id="hdr">meta-refresh-loop</h1></body>
+</html>`,
+  ignored: `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="refresh" content="0; url=/__fixtures/keyboard.html" />
+  <meta http-equiv="refresh" content="" />
+  <meta http-equiv="refresh" content="invalid; url=/__fixtures/keyboard.html" />
+  <meta http-equiv="refresh" content="0; url=javascript:window.__ks_meta_js=1" />
+  <title>meta-refresh-ignored</title>
+</head>
+<body><h1 id="hdr">stayed</h1></body>
+</html>`,
+  dynamic: `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>meta-refresh-dynamic</title>
+</head>
+<body>
+  <h1 id="hdr">dynamic</h1>
+  <script>
+    window.addEventListener("load", function () {
+      setTimeout(function () {
+        var meta = document.createElement("meta");
+        meta.setAttribute("http-equiv", "refresh");
+        meta.setAttribute("content", '0; url="/__fixtures/keyboard.html?from=dynamic"');
+        document.head.appendChild(meta);
+      }, 20);
+    });
+  </script>
+</body>
+</html>`,
+};
+
+documents.all("/meta-refresh", (c) => {
+  const html = META_REFRESH_CASES[c.req.query("case") ?? ""];
+  if (html === undefined) return c.notFound();
+  return c.html(html);
+});
+
+documents.all("/meta-refresh/nested/page", (c) =>
+  c.html(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <base href="https://ks.invalid/__fixtures/" />
+  <meta http-equiv="REFRESH" content="0; URL='keyboard.html?from=base'" />
+  <title>meta-refresh-base</title>
+</head>
+<body><p id="stub">base redirecting...</p></body>
+</html>`),
+);

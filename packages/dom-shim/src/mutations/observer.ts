@@ -81,6 +81,16 @@ function notifyTrackInserts(insertedNode: LinkishNode, nested: LinkishNode[]): v
   } catch {}
 }
 
+function notifyMetaInsert(insertedNode: LinkishNode): void {
+  const hook = getInternalState().afterMetaInsert;
+  if (typeof hook !== "function") return;
+  try {
+    if (String(insertedNode.tagName ?? "").toUpperCase() === "META") {
+      hook(insertedNode);
+    }
+  } catch {}
+}
+
 function notifyLinkInserts(insertedNode: LinkishNode, nested: LinkishNode[]): void {
   const fire = (el: LinkishNode): void => {
     try {
@@ -685,6 +695,7 @@ export function notifySubtreeInserts(insertedNode: LinkishNode): void {
   notifyScriptInserts(insertedNode, scripts);
   notifyLinkInserts(insertedNode, links);
   notifyTrackInserts(insertedNode, tracks);
+  notifyMetaInsert(insertedNode);
 }
 
 export function recordCharacterDataMutation(node: NodeBase, oldValue: string): void {

@@ -462,6 +462,7 @@ node_test(
             "page-renderer-pdf-stream.test.mjs",
             "page-script-startup-input.test.mjs",
             "page-script-frame-bitmap-gate.test.mjs",
+            "page-script-meta-refresh.test.mjs",
             "wpt-compare.test.mjs",
         ],
     ),
@@ -519,6 +520,16 @@ node_test(
         "page-script-frame-bitmap-gate.test.mjs",
         "//:node_modules/typescript",
         "//packages/page-script:frame_bitmap_gate_source",
+    ],
+)
+
+node_test(
+    name = "page_script_meta_refresh_test",
+    args = ["page-script-meta-refresh.test.mjs"],
+    data = [
+        "page-script-meta-refresh.test.mjs",
+        "//:node_modules/typescript",
+        "//packages/page-script:meta_refresh_source",
     ],
 )
 

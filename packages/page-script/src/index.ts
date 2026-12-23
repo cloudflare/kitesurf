@@ -10,6 +10,7 @@ import { WorkerEntrypoint, RpcTarget, abortIsolate } from "cloudflare:workers";
 import { pdfScenePages } from "./pdf-stream.ts";
 import { resolveInitialLayoutAtDcl } from "./initial-layout.ts";
 import { createFrameBitmapDeliveryGate } from "./frame-bitmap-gate.ts";
+import { createMetaRefreshController, type MetaElementLike } from "./meta-refresh.ts";
 import type {
   ArgSpec,
   CallFunctionOnOptions,
@@ -258,6 +259,13 @@ const sessionClosingSignal = new NativePromise<void>((resolve) => {
 });
 
 const frameBitmapDeliveryGate = createFrameBitmapDeliveryGate(applyFrameBitmap);
+let triggerCrossDocumentNavigate: ((url: string) => void) | null = null;
+const metaRefresh = createMetaRefreshController({
+  scheduleTimer: (callback, delayMs) => nativeSetTimeout(callback, delayMs),
+  clearTimer: (handle) => nativeClearTimeout(handle as ReturnType<typeof setTimeout>),
+  onNavigate: (url) => triggerCrossDocumentNavigate?.(url),
+  isClosed: () => sessionClosing,
+});
 
 // A navigation's request must carry the cookies its document stored first, and a document still
 // being navigated to has no published stub for the engine to drain them from.
@@ -266,6 +274,7 @@ function withNavigationCookies(message: UpstreamMessage): UpstreamMessage {
     message.event === "kitesurf.formSubmitNavigate" ||
     (message.event === "kitesurf.navigatedWithinDocument" && message.params.kind === "navigate");
   if (!navigates) return message;
+  metaRefresh.cancel(true);
   const cookieWrites = state.drainCookieWrites();
   if (cookieWrites.length === 0) return message;
   return { ...message, params: { ...message.params, cookieWrites } } as UpstreamMessage;
@@ -4358,9 +4367,109 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     emitNavigateDiagnostic("start", "shim");
 
     installNativeToString();
+    metaRefresh.reset();
     const MAX_BUFFERED_SAME_DOCUMENT_NAVIGATIONS = 256;
     const navigateSameDocumentEvents: SameDocumentNavigationEvent[] = [];
     let bufferingSameDocumentNavigations = true;
+    const handleSetCurrentUrl = (
+      newUrl: string,
+      kind: "hash" | "navigate" | "pushState" | "replaceState" | "historyApi",
+    ): void => {
+      if (typeof newUrl !== "string" || newUrl.length === 0) return;
+      const previous = state.pageUrl;
+      if (startupCdpDebug) {
+        try {
+          console.log(
+            "[kitesurf-debug] setCurrentUrl",
+            JSON.stringify({
+              kind,
+              previous,
+              newUrl,
+              same: previous === newUrl,
+            }),
+          );
+        } catch {}
+      }
+      state.pageUrl = newUrl;
+      // A same-document change, including a history traversal, commits now;
+      // a cross-document one waits for the new document, so the current one
+      // keeps its URL until then.
+      if (kind !== "navigate") state.documentUrl = newUrl;
+      if (kind === "hash" && previous !== newUrl && state.window) {
+        const stateForPopstate = state.window.history?.state ?? null;
+        queuePageTask(() => {
+          try {
+            const event: any = new (shimEventCtor("HashChangeEvent"))("hashchange", {
+              bubbles: false,
+              cancelable: false,
+              oldURL: previous,
+              newURL: newUrl,
+            });
+            __ks_dispatchTrusted(state.window, event);
+          } catch {}
+        });
+        queuePageTask(() => {
+          try {
+            const event: any = new (shimEventCtor("PopStateEvent"))("popstate", {
+              bubbles: false,
+              cancelable: false,
+              state: stateForPopstate,
+            });
+            __ks_dispatchTrusted(state.window, event);
+          } catch {}
+        });
+        scrollToFragment(newUrl);
+      }
+      if (previous !== newUrl || kind === "navigate") {
+        const navigationType =
+          kind === "hash"
+            ? "fragment"
+            : kind === "pushState" || kind === "replaceState"
+              ? "historyApi"
+              : "other";
+        const sendNavEvent = (nav: SameDocumentNavigationEvent): void => {
+          try {
+            sendUpstreamEvent({
+              event: "kitesurf.navigatedWithinDocument",
+              params: {
+                url: nav.url,
+                navigationType: nav.navigationType,
+                kind: nav.kind,
+                previousUrl: nav.previousUrl,
+              },
+            });
+          } catch {}
+        };
+        const navEvent: SameDocumentNavigationEvent = {
+          url: newUrl,
+          navigationType,
+          kind,
+          previousUrl: previous,
+        };
+        // A cross-document navigation retires this isolate, so report it after the running
+        // script: the evaluate that initiated navigation must reply first.
+        if (kind === "navigate") {
+          metaRefresh.cancel(true);
+          nativeSetTimeout(() => runAfterPendingReply(() => sendNavEvent(navEvent)), 0);
+        } else if (bufferingSameDocumentNavigations) {
+          if (navigateSameDocumentEvents.length < MAX_BUFFERED_SAME_DOCUMENT_NAVIGATIONS) {
+            navigateSameDocumentEvents.push(navEvent);
+          } else {
+            // Overflow: flush buffered entries in order so page loops stay bounded in memory
+            // and below workerd's RPC reply size cap, then stream live.
+            bufferingSameDocumentNavigations = false;
+            for (const buffered of navigateSameDocumentEvents) sendNavEvent(buffered);
+            navigateSameDocumentEvents.length = 0;
+            sendNavEvent(navEvent);
+          }
+        } else {
+          sendNavEvent(navEvent);
+        }
+      }
+    };
+    triggerCrossDocumentNavigate = (targetUrl: string): void => {
+      handleSetCurrentUrl(targetUrl, "navigate");
+    };
     const built = ksSpan("dom.build_document", null, () =>
       buildDocument(navigateDom, {
         pageUrl: safeUrl,
@@ -4439,98 +4548,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         // History and origin checks use the committed document URL, not the
         // page URL a cross-document navigation may already have advanced.
         getDocumentUrl: () => state.documentUrl || state.pageUrl,
-        setCurrentUrl: (newUrl, kind) => {
-          if (typeof newUrl !== "string" || newUrl.length === 0) return;
-          const previous = state.pageUrl;
-          if (startupCdpDebug) {
-            try {
-              console.log(
-                "[kitesurf-debug] setCurrentUrl",
-                JSON.stringify({
-                  kind,
-                  previous,
-                  newUrl,
-                  same: previous === newUrl,
-                }),
-              );
-            } catch {}
-          }
-          state.pageUrl = newUrl;
-          // A same-document change, including a history traversal, commits now;
-          // a cross-document one waits for the new document, so the current one
-          // keeps its URL until then.
-          if (kind !== "navigate") state.documentUrl = newUrl;
-          if (kind === "hash" && previous !== newUrl && state.window) {
-            const stateForPopstate = state.window.history?.state ?? null;
-            queuePageTask(() => {
-              try {
-                const event: any = new (shimEventCtor("HashChangeEvent"))("hashchange", {
-                  bubbles: false,
-                  cancelable: false,
-                  oldURL: previous,
-                  newURL: newUrl,
-                });
-                __ks_dispatchTrusted(state.window, event);
-              } catch {}
-            });
-            queuePageTask(() => {
-              try {
-                const event: any = new (shimEventCtor("PopStateEvent"))("popstate", {
-                  bubbles: false,
-                  cancelable: false,
-                  state: stateForPopstate,
-                });
-                __ks_dispatchTrusted(state.window, event);
-              } catch {}
-            });
-            scrollToFragment(newUrl);
-          }
-          if (previous !== newUrl || kind === "navigate") {
-            const navigationType =
-              kind === "hash"
-                ? "fragment"
-                : kind === "pushState" || kind === "replaceState"
-                  ? "historyApi"
-                  : "other";
-            const sendNavEvent = (nav: SameDocumentNavigationEvent) => {
-              try {
-                sendUpstreamEvent({
-                  event: "kitesurf.navigatedWithinDocument",
-                  params: {
-                    url: nav.url,
-                    navigationType: nav.navigationType,
-                    kind: nav.kind,
-                    previousUrl: nav.previousUrl,
-                  },
-                });
-              } catch {}
-            };
-            const navEvent: SameDocumentNavigationEvent = {
-              url: newUrl,
-              navigationType,
-              kind,
-              previousUrl: previous,
-            };
-            // A cross-document navigation retires this isolate, so report it after the running
-            // script, as Chrome does: the evaluate that set the location must reply first.
-            if (kind === "navigate") {
-              nativeSetTimeout(() => runAfterPendingReply(() => sendNavEvent(navEvent)), 0);
-            } else if (bufferingSameDocumentNavigations) {
-              if (navigateSameDocumentEvents.length < MAX_BUFFERED_SAME_DOCUMENT_NAVIGATIONS) {
-                navigateSameDocumentEvents.push(navEvent);
-              } else {
-                // Overflow: flush buffered entries in order so page loops stay bounded in memory
-                // and below workerd's RPC reply size cap, then stream live.
-                bufferingSameDocumentNavigations = false;
-                for (const buffered of navigateSameDocumentEvents) sendNavEvent(buffered);
-                navigateSameDocumentEvents.length = 0;
-                sendNavEvent(navEvent);
-              }
-            } else {
-              sendNavEvent(navEvent);
-            }
-          }
-        },
+        setCurrentUrl: handleSetCurrentUrl,
         getRectByAuthId: (authId: number) => {
           if (typeof authId !== "number" || authId <= 0) return null;
           const paint = geometryDom();
@@ -4655,6 +4673,14 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         built.namedPropertiesObject ? [built.namedPropertiesObject] : [],
       ),
     );
+    getInternalState().afterMetaInsert = (metaEl: unknown) => {
+      if (!state.loadEventFired || !metaEl || typeof metaEl !== "object") return;
+      metaRefresh.processElement(
+        metaEl as MetaElementLike,
+        state.document,
+        state.documentUrl || state.pageUrl,
+      );
+    };
     getInternalState().afterIframeInsert = (iframeEl: unknown) => {
       try {
         handleDynamicIframeInsert(iframeEl);
@@ -5294,6 +5320,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
       markLoadPhase("postLoadDrainMs");
 
+      if (!sessionClosing) {
+        metaRefresh.processDocument(state.document, state.documentUrl || state.pageUrl);
+      }
+
       return {
         console: drainConsole(),
         cookieWrites: state.drainCookieWrites(),
@@ -5403,6 +5433,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     const closeSession = () => {
       if (closed) return;
       closed = true;
+      metaRefresh.cancel(true);
       clearUpstreamSender();
       if (upstream) {
         try {
@@ -5452,6 +5483,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
   }
 
   async unload(): Promise<UnloadReply> {
+    metaRefresh.cancel(true);
+    triggerCrossDocumentNavigate = null;
+    getInternalState().afterMetaInsert = null;
     dispatchWindowUnload();
     if (state.dom) {
       try {

@@ -87,6 +87,9 @@ export interface KitesurfInternalState {
   // Starts a <track> load when the element joins the document; installed by dom-shim.
   afterTrackInsert: ((trackEl: unknown) => void) | null;
 
+  // Handles a dynamically inserted <meta> element; installed by page-script.
+  afterMetaInsert: ((metaEl: unknown) => void) | null;
+
   // Fetches a <track> resource's text; installed by page-script.
   fetchTextTrack: ((url: string) => Promise<string | null>) | null;
 
@@ -170,6 +173,7 @@ export function createInternalState(): KitesurfInternalState {
     afterScriptInsert: null,
     afterIframeSrcChange: null,
     afterTrackInsert: null,
+    afterMetaInsert: null,
     fetchTextTrack: null,
     navigateIframe: null,
     markNative: null,

@@ -42,6 +42,12 @@ js_library(
 )
 
 js_library(
+    name = "meta_refresh_source",
+    srcs = ["src/meta-refresh.ts"],
+    visibility = ["//scripts:__pkg__"],
+)
+
+js_library(
     name = "srcs",
     srcs = ["package.json", "tsconfig.json"] + glob(["src/**"]),
     deps = [
