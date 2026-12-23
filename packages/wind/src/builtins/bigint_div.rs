@@ -204,6 +204,30 @@ mod tests {
         }
     }
 
+    fn check_division_pair(
+        rng: &mut XorShift,
+        scratch: &mut DivisionScratch,
+        dividend_limbs: usize,
+        divisor_limbs: usize,
+        signs: &[Sign; 2],
+        pairs: &mut usize,
+    ) {
+        for &x_sign in signs {
+            for &y_sign in signs {
+                let x_digits: Vec<u32> = (0..dividend_limbs).map(|_| rng.limb()).collect();
+                let mut y_digits: Vec<u32> = (0..divisor_limbs).map(|_| rng.limb()).collect();
+                if y_digits.iter().all(|&digit| digit == 0) {
+                    y_digits[0] = 1;
+                }
+                let x = BigInt::new(x_sign, x_digits);
+                let y = BigInt::new(y_sign, y_digits);
+                assert_eq!(rem(scratch, &x, &y), &x % &y, "rem {x} % {y}");
+                assert_eq!(div(scratch, &x, &y), &x / &y, "div {x} / {y}");
+                *pairs += 1;
+            }
+        }
+    }
+
     #[test]
     fn division_matches_num_bigint() {
         let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
@@ -213,22 +237,14 @@ mod tests {
         for _ in 0..2 {
             for dividend_limbs in 1..=70 {
                 for divisor_limbs in 1..=66 {
-                    for &x_sign in &signs {
-                        for &y_sign in &signs {
-                            let x_digits: Vec<u32> =
-                                (0..dividend_limbs).map(|_| rng.limb()).collect();
-                            let mut y_digits: Vec<u32> =
-                                (0..divisor_limbs).map(|_| rng.limb()).collect();
-                            if y_digits.iter().all(|&digit| digit == 0) {
-                                y_digits[0] = 1;
-                            }
-                            let x = BigInt::new(x_sign, x_digits);
-                            let y = BigInt::new(y_sign, y_digits);
-                            assert_eq!(rem(&mut scratch, &x, &y), &x % &y, "rem {x} % {y}");
-                            assert_eq!(div(&mut scratch, &x, &y), &x / &y, "div {x} / {y}");
-                            pairs += 1;
-                        }
-                    }
+                    check_division_pair(
+                        &mut rng,
+                        &mut scratch,
+                        dividend_limbs,
+                        divisor_limbs,
+                        &signs,
+                        &mut pairs,
+                    );
                 }
             }
         }
