@@ -39,6 +39,8 @@ pub struct SweepProbe {
     stops: u32,
     state_bytes: usize,
     generation: u32,
+    /// Width and first stopping point of a run that finished in one step.
+    complete: Option<(u32, f32)>,
 }
 
 fn bits(rect: PhysicalRect) -> [u32; 4] {
@@ -99,6 +101,7 @@ impl SweepProbe {
 
     /// The records of the last run, replaced after a fresh sweep.
     pub(super) fn records_mut(&mut self) -> &mut Records {
+        self.complete = None;
         self.records.reuse = Default::default();
         &mut self.records
     }
@@ -114,9 +117,24 @@ impl SweepProbe {
         root_width: Option<f32>,
         since: Since<'_>,
     ) {
-        let last = std::mem::take(&mut self.records);
         let can_keep =
             !matches!(since, Since::Unknown) && self.generation == text.fonts.generation();
+        let width = root_width.unwrap_or_else(|| doc.viewport().width).to_bits();
+        // A completed page owns all containing blocks, generated text and live answers.
+        // A shorter step can stop inside it. Zero stops explicitly discards the result.
+        if can_keep
+            && matches!(since, Since::Unchanged)
+            && stops > 0
+            && self
+                .complete
+                .is_some_and(|(old, limit)| old == width && step >= limit)
+        {
+            self.kept.start(Records::default(), self.generation);
+            self.records.skipped = self.records.blocks.len();
+            return;
+        }
+        self.complete = None;
+        let last = std::mem::take(&mut self.records);
         self.kept.start(
             if can_keep { last } else { Records::default() },
             self.generation,
@@ -146,6 +164,9 @@ impl SweepProbe {
                 sweep.marks = Some(marks);
             }
             if sweep.run(bottom) {
+                if self.stops == 0 {
+                    self.complete = Some((width, step));
+                }
                 break;
             }
             self.stops += 1;
