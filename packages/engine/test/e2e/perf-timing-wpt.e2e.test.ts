@@ -16,8 +16,26 @@ test("Window Performance interfaces match WebIDL descriptors and brand checks", 
       "<p>perf idl</p>",
       "<script>",
       "window.__supportedFrozen = Object.isFrozen(PerformanceObserver.supportedEntryTypes);",
+      "window.__toStringTags = JSON.stringify([",
+      "  Performance.prototype,",
+      "  PerformanceEntry.prototype,",
+      "  PerformanceMark.prototype,",
+      "  PerformanceMeasure.prototype,",
+      "  PerformanceNavigationTiming.prototype,",
+      "  PerformanceResourceTiming.prototype,",
+      "  PerformanceObserver.prototype,",
+      "  PerformanceObserverEntryList.prototype,",
+      "].map((proto) => {",
+      "  const desc = Object.getOwnPropertyDescriptor(proto, Symbol.toStringTag);",
+      "  return {",
+      "    hasValue: typeof (desc && desc.value) === 'string',",
+      "    writable: Boolean(desc && desc.writable),",
+      "    enumerable: Boolean(desc && desc.enumerable),",
+      "    configurable: Boolean(desc && desc.configurable),",
+      "  };",
+      "}));",
       "</script>",
-    ].join(""),
+    ].join("\n"),
   );
   const result = await page.evaluate(() => {
     const throwsTypeError = (fn: () => void): boolean => {
@@ -75,25 +93,6 @@ test("Window Performance interfaces match WebIDL descriptors and brand checks", 
       "supportedEntryTypes",
     );
     const toJson = mark.toJSON();
-
-    const toStringTags = [
-      Performance.prototype,
-      PerformanceEntry.prototype,
-      PerformanceMark.prototype,
-      PerformanceMeasure.prototype,
-      PerformanceNavigationTiming.prototype,
-      PerformanceResourceTiming.prototype,
-      PerformanceObserver.prototype,
-      PerformanceObserverEntryList.prototype,
-    ].map((proto) => {
-      const desc = Object.getOwnPropertyDescriptor(proto, Symbol.toStringTag);
-      return {
-        hasValue: typeof desc?.value === "string",
-        writable: desc?.writable === true,
-        enumerable: desc?.enumerable === true,
-        configurable: desc?.configurable === true,
-      };
-    });
 
     const perfToJsonDesc = Object.getOwnPropertyDescriptor(PerformanceEntry.prototype, "toJSON");
     const observeDesc = Object.getOwnPropertyDescriptor(PerformanceObserver.prototype, "observe");
@@ -178,7 +177,7 @@ test("Window Performance interfaces match WebIDL descriptors and brand checks", 
         listByNameLen: listByNameDesc?.value?.length,
         listByNameEnum: listByNameDesc?.enumerable === true,
       },
-      toStringTags,
+      toStringTagsJson: String(Reflect.get(window, "__toStringTags")),
     };
   });
 
@@ -251,7 +250,14 @@ test("Window Performance interfaces match WebIDL descriptors and brand checks", 
     listByNameLen: 1,
     listByNameEnum: true,
   });
-  for (const tag of result.toStringTags) {
+  const toStringTags = JSON.parse(result.toStringTagsJson) as Array<{
+    hasValue: boolean;
+    writable: boolean;
+    enumerable: boolean;
+    configurable: boolean;
+  }>;
+  expect(toStringTags).toHaveLength(8);
+  for (const tag of toStringTags) {
     expect(tag).toEqual({
       hasValue: true,
       writable: false,
