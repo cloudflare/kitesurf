@@ -133,6 +133,7 @@ fn unbase_time(host: &dyn HostHooks<Vm>, base: f64, local: bool) -> f64 {
     base - f64::from(host.local_tz_offset_ms(guess))
 }
 
+#[cfg(feature = "local-date-parse")]
 fn parse_with_host(host: &dyn HostHooks<Vm>, text: &str) -> f64 {
     let initial = host.local_tz_offset_ms(0.0);
     let first = dm::parse_date_with_offset(text, initial);
@@ -145,6 +146,23 @@ fn parse_with_host(host: &dyn HostHooks<Vm>, text: &str) -> f64 {
     }
     let second = dm::parse_date_with_offset(text, actual);
     if second.is_finite() { second } else { first }
+}
+
+fn parse_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, text: String) -> R<f64> {
+    #[cfg(feature = "local-date-parse")]
+    {
+        let _ = vm;
+        Ok(parse_with_host(host, &text))
+    }
+    #[cfg(not(feature = "local-date-parse"))]
+    {
+        let text_id = vm.heap.strings.intern_str(&text);
+        let call_args = [Value::from_string(text_id)];
+        let result = host
+            .host_call_builtin(vm, "Date", "parse", Value::UNDEFINED, &call_args)
+            .unwrap_or_else(|| Err(err(ErrorKind::TypeError, "Date.parse requires a host")))?;
+        Ok(result.as_f64().unwrap_or(f64::NAN))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -204,7 +222,7 @@ fn single_arg_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R
     let primitive = to_primitive_impl(vm, host, value, Some("default"), false)?;
     if primitive.is_string() {
         let text = to_text(vm, host, primitive)?;
-        return Ok(parse_with_host(host, &text));
+        return parse_text(vm, host, text);
     }
     to_num(vm, host, primitive)
 }
@@ -241,7 +259,7 @@ fn date_now(_vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[V
 
 fn date_parse(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     let text = to_text(vm, host, arg(args, 0))?;
-    Ok(Value::from_number(parse_with_host(host, &text)))
+    Ok(Value::from_number(parse_text(vm, host, text)?))
 }
 
 fn date_utc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {

@@ -4,16 +4,24 @@
 
 //! Pure ECMA-262 Number formatting, parsing, and coercion kernels.
 
-use num_bigint::{BigInt, BigUint};
+#[cfg(not(any(feature = "local-number-formatters", feature = "host-delegation")))]
+compile_error!("Number formatting needs local-number-formatters or host-delegation");
+
+use num_bigint::BigInt;
+#[cfg(feature = "local-number-formatters")]
+use num_bigint::BigUint;
 
 use super::bigint_ops::to_f64;
+#[cfg(feature = "local-number-formatters")]
 use crate::error::{ErrorKind, JsError};
 
 mod digits;
 pub(crate) use digits::{FIXED_DIGITS, INT_DIGITS, int_digits, short_fixed};
 
+#[cfg(feature = "local-number-formatters")]
 const MAX_DIGITS: u32 = 100;
 
+#[cfg(feature = "local-number-formatters")]
 fn range_error(message: &'static str) -> JsError {
     JsError::new(ErrorKind::RangeError, message)
 }
@@ -54,6 +62,12 @@ pub fn number_to_string(value: f64, radix: u8) -> String {
     format_radix(value, radix)
 }
 
+#[cfg(not(feature = "local-number-formatters"))]
+fn format_radix(_value: f64, _radix: u8) -> String {
+    unreachable!("radix formatting needs local-number-formatters or host-delegation")
+}
+
+#[cfg(feature = "local-number-formatters")]
 fn format_radix(value: f64, radix: u8) -> String {
     let negative = value.is_sign_negative();
     let value = value.abs();
@@ -85,6 +99,7 @@ fn format_radix(value: f64, radix: u8) -> String {
     out
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn next_up(value: f64) -> f64 {
     if value == f64::MAX {
         return value;
@@ -92,6 +107,7 @@ fn next_up(value: f64) -> f64 {
     f64::from_bits(value.to_bits() + 1)
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn format_fraction(radix: u8, mut fraction: f64, mut delta: f64) -> (Vec<u8>, bool) {
     let radix_f = f64::from(radix);
     let mut digits = Vec::new();
@@ -116,6 +132,7 @@ fn format_fraction(radix: u8, mut fraction: f64, mut delta: f64) -> (Vec<u8>, bo
     }
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn round_up_fraction(digits: &mut Vec<u8>, radix: u8) -> bool {
     loop {
         let Some(last) = digits.last_mut() else {
@@ -129,6 +146,7 @@ fn round_up_fraction(digits: &mut Vec<u8>, radix: u8) -> bool {
     }
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn format_integer_digits(mut integer: f64, radix: u8) -> Vec<u8> {
     let radix_f = f64::from(radix);
     let mut digits = Vec::new();
@@ -148,6 +166,7 @@ fn format_integer_digits(mut integer: f64, radix: u8) -> Vec<u8> {
     digits
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn exponent_field(value: f64) -> u32 {
     ((value.to_bits() >> 52) & 0x7ff) as u32
 }
@@ -161,6 +180,7 @@ fn digit_char(digit: u8) -> u8 {
 }
 
 /// The shortest decimal digits of a positive finite number and their leading exponent.
+#[cfg(feature = "local-number-formatters")]
 fn shortest_digits(value: f64) -> (String, i32) {
     let mut buffer = ryu_js::Buffer::new();
     let text = buffer.format_finite(value);
@@ -182,6 +202,7 @@ fn shortest_digits(value: f64) -> (String, i32) {
     (digits.to_owned(), exponent)
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn pow10(exponent: u32) -> BigUint {
     BigUint::from(10u8).pow(exponent)
 }
@@ -198,6 +219,7 @@ pub(super) fn decode_positive(value: f64) -> (u64, i32) {
     }
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn decimal_exponent(num: &BigUint, den: &BigUint) -> i32 {
     let mut exponent = num.to_str_radix(10).len() as i32 - den.to_str_radix(10).len() as i32;
     let at_least = if exponent >= 0 {
@@ -212,6 +234,7 @@ fn decimal_exponent(num: &BigUint, den: &BigUint) -> i32 {
 }
 
 /// Returns exactly `precision` significant decimal digits and the leading exponent.
+#[cfg(feature = "local-number-formatters")]
 fn significant_digits(value: f64, precision: u32) -> (String, i32) {
     let (mantissa, e2) = decode_positive(value);
     let numerator = BigUint::from(mantissa);
@@ -246,6 +269,7 @@ fn significant_digits(value: f64, precision: u32) -> (String, i32) {
     (digits, exponent)
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn push_mantissa(out: &mut String, digits: &str) {
     out.push(char::from(digits.as_bytes()[0]));
     if digits.len() > 1 {
@@ -254,12 +278,14 @@ fn push_mantissa(out: &mut String, digits: &str) {
     }
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn push_exponent(out: &mut String, exponent: i32) {
     out.push('e');
     out.push(if exponent >= 0 { '+' } else { '-' });
     out.push_str(&exponent.unsigned_abs().to_string());
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn format_exponential(negative: bool, digits: &str, exponent: i32) -> String {
     let mut out = String::new();
     if negative {
@@ -271,6 +297,7 @@ fn format_exponential(negative: bool, digits: &str, exponent: i32) -> String {
 }
 
 /// Formats `Number.prototype.toFixed(digits)`.
+#[cfg(feature = "local-number-formatters")]
 pub fn to_fixed(value: f64, digits: u32) -> Result<String, JsError> {
     if digits > MAX_DIGITS {
         return Err(range_error(
@@ -300,6 +327,7 @@ pub fn to_fixed(value: f64, digits: u32) -> Result<String, JsError> {
 }
 
 /// Formats `Number.prototype.toExponential(fractionDigits)`.
+#[cfg(feature = "local-number-formatters")]
 pub fn to_exponential(value: f64, fraction_digits: Option<u32>) -> Result<String, JsError> {
     if !value.is_finite() {
         return Ok(number_to_string(value, 10));
@@ -323,6 +351,7 @@ pub fn to_exponential(value: f64, fraction_digits: Option<u32>) -> Result<String
 }
 
 /// Formats `Number.prototype.toPrecision(precision)`.
+#[cfg(feature = "local-number-formatters")]
 pub fn to_precision(value: f64, precision: u32) -> Result<String, JsError> {
     if !value.is_finite() {
         return Ok(number_to_string(value, 10));
@@ -342,6 +371,7 @@ pub fn to_precision(value: f64, precision: u32) -> Result<String, JsError> {
     Ok(format_precision(negative, &digits, exponent, precision))
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn format_precision(negative: bool, digits: &str, exponent: i32, precision: u32) -> String {
     let p = precision as i32;
     let mut out = String::new();
@@ -484,7 +514,7 @@ pub fn string_to_number(raw: &str) -> f64 {
     if rest.is_empty() || !is_valid_decimal(s) {
         return f64::NAN;
     }
-    fast_float2::parse::<f64, _>(s).unwrap_or(f64::NAN)
+    s.parse::<f64>().unwrap_or(f64::NAN)
 }
 
 /// Implements `parseInt(string, radix)` with an already-converted `ToInt32` radix.
@@ -545,7 +575,7 @@ pub fn parse_float(raw: &str) -> f64 {
     let Some(end) = scan_decimal(bytes, start, false) else {
         return f64::NAN;
     };
-    fast_float2::parse::<f64, _>(&s[..end]).unwrap_or(f64::NAN)
+    s[..end].parse::<f64>().unwrap_or(f64::NAN)
 }
 
 /// Implements `ToInt32` over an already-converted Number.
@@ -628,6 +658,7 @@ mod tests {
         assert_eq!(number_to_string(123456789.0, 10), "123456789");
     }
 
+    #[cfg(feature = "local-number-formatters")]
     #[test]
     fn number_to_string_radix_matches_node() {
         assert_eq!(number_to_string(255.0, 16), "ff");
@@ -653,6 +684,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "local-number-formatters")]
     #[test]
     fn number_to_string_large_binary_matches_node() {
         let expected = format!(
@@ -662,6 +694,7 @@ mod tests {
         assert_eq!(number_to_string(1e308, 2), expected);
     }
 
+    #[cfg(feature = "local-number-formatters")]
     #[test]
     fn to_fixed_cases_and_range_errors() {
         assert_eq!(to_fixed(0.0, 0).unwrap(), "0");
@@ -702,6 +735,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "local-number-formatters")]
     #[test]
     fn to_exponential_default_and_fixed_digits() {
         assert_eq!(to_exponential(0.0, None).unwrap(), "0e+0");
@@ -730,6 +764,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "local-number-formatters")]
     #[test]
     fn to_precision_cases_and_range_errors() {
         assert_eq!(to_precision(123456789.0, 1).unwrap(), "1e+8");

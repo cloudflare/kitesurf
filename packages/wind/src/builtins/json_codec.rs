@@ -366,8 +366,7 @@ impl<'a> Parser<'a> {
             self.consume_digits();
         }
         let text = &self.input[start..self.pos];
-        fast_float2::parse::<f64, _>(text)
-            .or_else(|_| text.parse::<f64>())
+        text.parse::<f64>()
             .map(Value::from_number)
             .map_err(|_| fault(self.input, "No number after minus sign", start))
     }

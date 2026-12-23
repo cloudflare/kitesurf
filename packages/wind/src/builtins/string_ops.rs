@@ -4,7 +4,12 @@
 
 //! ECMA-262 string kernels with SWAR/SIMD byte search and Latin-1 preservation.
 
+#[cfg(not(any(feature = "local-unicode-normalize", feature = "host-delegation")))]
+compile_error!("String normalization needs local-unicode-normalize or host-delegation");
+
+#[cfg(feature = "local-unicode-normalize")]
 use std::borrow::Cow;
+#[cfg(feature = "local-unicode-normalize")]
 use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 use icu_properties::props::{CaseIgnorable, Cased};
 use icu_properties::CodePointSetData;
@@ -372,6 +377,7 @@ pub enum NormalizationForm {
     Nfkc,
     Nfkd,
 }
+#[cfg(feature = "local-unicode-normalize")]
 fn normalize_segment<'a>(segment: &'a [u16], form: NormalizationForm) -> Cow<'a, [u16]> {
     match form {
         NormalizationForm::Nfc => ComposingNormalizerBorrowed::new_nfc().normalize_utf16(segment),
@@ -389,6 +395,7 @@ fn scalar_span(units: &[u16], index: usize) -> (usize, bool) {
     }
     (index + 1, is_lead(unit) || is_trail(unit))
 }
+#[cfg(feature = "local-unicode-normalize")]
 fn normalize_units(units: &[u16], form: NormalizationForm) -> Vec<u16> {
     let mut out = Vec::with_capacity(units.len());
     let mut segment_start = 0usize;
@@ -411,6 +418,7 @@ fn normalize_units(units: &[u16], form: NormalizationForm) -> Vec<u16> {
     }
     out
 }
+#[cfg(feature = "local-unicode-normalize")]
 pub fn normalize(heap: &mut Heap, id: StringId, form: NormalizationForm) -> StringId {
     let text = heap.strings.read(id);
     if matches!(text, Text::Latin1(bytes) if bytes.is_ascii()) {

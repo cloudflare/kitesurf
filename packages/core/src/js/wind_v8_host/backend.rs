@@ -435,18 +435,28 @@ impl V8HostCallbacks for V8Host {
         this: Value,
         args: &[Value],
     ) -> Option<Result<Value, JsError>> {
-        let proto = {
+        let (proto, ctor) = {
             let state = self.shared.borrow();
-            match class {
+            let proto = match class {
                 "Object" => state.v8_object_proto.clone(),
                 _ => state.v8_classes.proto(class)?.clone(),
-            }
+            };
+            let ctor = match class {
+                "Object" => None,
+                _ => state.v8_classes.ctor(class).cloned(),
+            };
+            (proto, ctor)
         };
-        let desc = {
+        let method = {
             let _swap = VmSwap::enter(vm, self.shared.clone());
-            own_descriptor(&proto, &JsValue::from_str(key))
-        }?;
-        let method = field_js(&desc, &FIELD_GET).or_else(|| field_js(&desc, &FIELD_VALUE))?;
+            let key_js = JsValue::from_str(key);
+            let own = own_descriptor(&proto, &key_js);
+            let desc = match own {
+                Some(desc) => Some(desc),
+                None => ctor.as_ref().and_then(|ctor| own_descriptor(ctor, &key_js)),
+            }?;
+            field_js(&desc, &FIELD_GET).or_else(|| field_js(&desc, &FIELD_VALUE))?
+        };
         let method: Function = method.dyn_into().ok()?;
         let this_js = wind_to_v8(vm, &self.shared, this);
         Some(self.apply(vm, &method, &this_js, args))

@@ -295,6 +295,23 @@ fn this_number(vm: &Vm, this: Value) -> R<f64> {
         })
 }
 
+#[cfg(not(feature = "local-number-formatters"))]
+fn host_number_builtin(
+    vm: &mut Vm,
+    host: Host<'_>,
+    key: &str,
+    value: f64,
+    args: &[Value],
+) -> R<Value> {
+    host.host_call_builtin(vm, "Number", key, Value::from_number(value), args)
+        .unwrap_or_else(|| {
+            Err(err(
+                ErrorKind::TypeError,
+                "Number formatting requires a host",
+            ))
+        })
+}
+
 fn add_method(vm: &mut Vm, target: Value, name: &str, func: NativeFnPtr, length: u32) -> Value {
     let atom = vm.atoms.intern(name);
     let native = vm.register_native(atom, func);
@@ -441,8 +458,16 @@ fn number_to_string_method(
         let text = number_ops::int_digits(int, u32::from(radix), &mut buffer);
         return Ok(Value::from_string(vm.heap.strings.intern_latin1(text)));
     }
-    let text = number_ops::number_to_string(value, radix);
-    Ok(sval(vm, &text))
+    #[cfg(feature = "local-number-formatters")]
+    {
+        let text = number_ops::number_to_string(value, radix);
+        Ok(sval(vm, &text))
+    }
+    #[cfg(not(feature = "local-number-formatters"))]
+    {
+        let call_args = [Value::from_number(f64::from(radix))];
+        host_number_builtin(vm, host, "toString", value, &call_args)
+    }
 }
 
 fn number_to_fixed(
@@ -458,8 +483,16 @@ fn number_to_fixed(
     if let Some(text) = number_ops::short_fixed(value, digits as u32, &mut buffer) {
         return Ok(Value::from_string(vm.heap.strings.intern_latin1(text)));
     }
-    let text = number_ops::to_fixed(value, digits as u32)?;
-    Ok(sval(vm, &text))
+    #[cfg(feature = "local-number-formatters")]
+    {
+        let text = number_ops::to_fixed(value, digits as u32)?;
+        Ok(sval(vm, &text))
+    }
+    #[cfg(not(feature = "local-number-formatters"))]
+    {
+        let call_args = [Value::from_number(digits)];
+        host_number_builtin(vm, host, "toFixed", value, &call_args)
+    }
 }
 
 fn number_to_exponential(
@@ -475,15 +508,34 @@ fn number_to_exponential(
     } else {
         Some(to_integer_arg(vm, host, digits_arg)?)
     };
-    let text = match digits {
-        Some(digits) if value.is_finite() => {
-            check_digits(digits, DigitRange::Exponential)?;
-            number_ops::to_exponential(value, Some(digits as u32))?
+    #[cfg(feature = "local-number-formatters")]
+    {
+        let text = match digits {
+            Some(digits) if value.is_finite() => {
+                check_digits(digits, DigitRange::Exponential)?;
+                number_ops::to_exponential(value, Some(digits as u32))?
+            }
+            None => number_ops::to_exponential(value, None)?,
+            Some(_) => number_ops::number_to_string(value, 10),
+        };
+        Ok(sval(vm, &text))
+    }
+    #[cfg(not(feature = "local-number-formatters"))]
+    {
+        if !value.is_finite() {
+            return Ok(sval(vm, &number_ops::number_to_string(value, 10)));
         }
-        None => number_ops::to_exponential(value, None)?,
-        Some(_) => number_ops::number_to_string(value, 10),
-    };
-    Ok(sval(vm, &text))
+        let mut buffer = [Value::UNDEFINED; 1];
+        let call_args: &[Value] = match digits {
+            Some(digits) => {
+                check_digits(digits, DigitRange::Exponential)?;
+                buffer[0] = Value::from_number(digits);
+                &buffer[..]
+            }
+            None => &[],
+        };
+        host_number_builtin(vm, host, "toExponential", value, call_args)
+    }
 }
 
 fn number_to_precision(
@@ -499,14 +551,26 @@ fn number_to_precision(
     } else {
         Some(to_integer_arg(vm, host, precision_arg)?)
     };
-    let text = match precision {
-        Some(precision) if value.is_finite() => {
-            check_digits(precision, DigitRange::Precision)?;
-            number_ops::to_precision(value, precision as u32)?
-        }
-        _ => number_ops::number_to_string(value, 10),
-    };
-    Ok(sval(vm, &text))
+    #[cfg(feature = "local-number-formatters")]
+    {
+        let text = match precision {
+            Some(precision) if value.is_finite() => {
+                check_digits(precision, DigitRange::Precision)?;
+                number_ops::to_precision(value, precision as u32)?
+            }
+            _ => number_ops::number_to_string(value, 10),
+        };
+        Ok(sval(vm, &text))
+    }
+    #[cfg(not(feature = "local-number-formatters"))]
+    {
+        let Some(precision) = precision.filter(|_| value.is_finite()) else {
+            return Ok(sval(vm, &number_ops::number_to_string(value, 10)));
+        };
+        check_digits(precision, DigitRange::Precision)?;
+        let call_args = [Value::from_number(precision)];
+        host_number_builtin(vm, host, "toPrecision", value, &call_args)
+    }
 }
 
 fn number_value_of(

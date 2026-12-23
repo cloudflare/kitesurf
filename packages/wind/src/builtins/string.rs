@@ -384,38 +384,81 @@ fn s_to_well(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value>
 fn s_locale(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
     let that = to_str(vm, host, arg(args, 0))?;
-    let id = string_ops::normalize(&mut vm.heap, id, NormalizationForm::Nfc);
-    let that = string_ops::normalize(&mut vm.heap, that, NormalizationForm::Nfc);
-    let left = vm.heap.strings.code_units(id);
-    let right = vm.heap.strings.code_units(that);
-    Ok(Value::from_i32(left.cmp(&right) as i32))
+    #[cfg(feature = "local-unicode-normalize")]
+    {
+        let id = string_ops::normalize(&mut vm.heap, id, NormalizationForm::Nfc);
+        let that = string_ops::normalize(&mut vm.heap, that, NormalizationForm::Nfc);
+        let left = vm.heap.strings.code_units(id);
+        let right = vm.heap.strings.code_units(that);
+        Ok(Value::from_i32(left.cmp(&right) as i32))
+    }
+    #[cfg(not(feature = "local-unicode-normalize"))]
+    {
+        let call_args = [Value::from_string(that)];
+        if let Some(result) = host.host_call_builtin(
+            vm,
+            "String",
+            "localeCompare",
+            Value::from_string(id),
+            &call_args,
+        ) {
+            return result;
+        }
+        let left = vm.heap.strings.code_units(id);
+        let right = vm.heap.strings.code_units(that);
+        Ok(Value::from_i32(left.cmp(&right) as i32))
+    }
 }
 
 fn s_norm(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
-    let form = if arg(args, 0).is_undefined() {
-        NormalizationForm::Nfc
+    let form_id = if arg(args, 0).is_undefined() {
+        vm.heap.strings.intern_latin1(b"NFC")
     } else {
-        let form_id = to_str(vm, host, arg(args, 0))?;
-        let name = vm.heap.strings.to_rust_string_lossy(form_id);
-        match name.as_str() {
-            "NFC" => NormalizationForm::Nfc,
-            "NFD" => NormalizationForm::Nfd,
-            "NFKC" => NormalizationForm::Nfkc,
-            "NFKD" => NormalizationForm::Nfkd,
-            _ => {
-                return Err(err(
-                    ErrorKind::RangeError,
-                    "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
-                ));
-            }
+        to_str(vm, host, arg(args, 0))?
+    };
+    let name = vm.heap.strings.to_rust_string_lossy(form_id);
+    let form = match name.as_str() {
+        "NFC" => NormalizationForm::Nfc,
+        "NFD" => NormalizationForm::Nfd,
+        "NFKC" => NormalizationForm::Nfkc,
+        "NFKD" => NormalizationForm::Nfkd,
+        _ => {
+            return Err(err(
+                ErrorKind::RangeError,
+                "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
+            ));
         }
     };
-    Ok(Value::from_string(string_ops::normalize(
-        &mut vm.heap,
-        id,
-        form,
-    )))
+    if vm.heap.strings.is_ascii(id) {
+        return Ok(Value::from_string(id));
+    }
+    #[cfg(feature = "local-unicode-normalize")]
+    {
+        Ok(Value::from_string(string_ops::normalize(
+            &mut vm.heap,
+            id,
+            form,
+        )))
+    }
+    #[cfg(not(feature = "local-unicode-normalize"))]
+    {
+        let _ = form;
+        let call_args = [Value::from_string(form_id)];
+        host.host_call_builtin(
+            vm,
+            "String",
+            "normalize",
+            Value::from_string(id),
+            &call_args,
+        )
+        .unwrap_or_else(|| {
+            Err(err(
+                ErrorKind::TypeError,
+                "String.prototype.normalize requires a host",
+            ))
+        })
+    }
 }
 
 fn s_pad(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], at_start: bool) -> R<Value> {

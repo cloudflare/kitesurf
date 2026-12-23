@@ -149,7 +149,7 @@ fn parse_decimal_slice(slice: &[u8], start: usize) -> Result<f64, JsError> {
     }
     let text = std::str::from_utf8(&clean)
         .map_err(|_| syntax_at("Invalid or unexpected token", start, start + slice.len()))?;
-    fast_float2::parse::<f64, _>(text)
+    text.parse::<f64>()
         .map_err(|_| syntax_at("Invalid or unexpected token", start, start + slice.len()))
 }
 
