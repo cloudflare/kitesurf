@@ -5,6 +5,7 @@
 //! Lines of plain ASCII text from word widths alone: no items, no parts, no plans.
 //! Anything the quick path does not know returns `None`, and the caller runs the full path.
 
+use rustc_hash::FxHashMap;
 use wave_dom::Document;
 use wave_text::bidi_segment::{BreakOpportunity, WhiteSpaceMode};
 use wave_text::fonts::{FontId, FontRegistry};
@@ -159,10 +160,12 @@ const UNRESOLVED: FontPick = FontPick {
     weight: 0.0,
 };
 
-/// What the quick path needs of one style, worked out once per style.
+/// What the quick path needs of one style, worked out once per computed style.
 struct QuickStyle {
     ok: bool,
     font_key: u64,
+    /// Hash of every field that decides the width of a segment, as `shapes_alike` checks them.
+    shape_key: u64,
     /// Rounded font metrics of the font that the style resolves with no text.
     ascent: f32,
     descent: f32,
@@ -232,8 +235,8 @@ enum Event {
 /// State that the quick path keeps across paragraphs of one sweep.
 pub(super) struct Quick {
     table: Table,
-    /// Style id to index in `style_list`.
-    styles: Vec<Option<u32>>,
+    /// Computed style address to index in `style_list`.
+    styles: FxHashMap<usize, u32>,
     style_list: Vec<QuickStyle>,
     flow: String,
     events: Vec<Event>,
@@ -257,7 +260,7 @@ impl Quick {
     pub(super) fn new() -> Self {
         Self {
             table: Table::new(),
-            styles: Vec::new(),
+            styles: FxHashMap::default(),
             style_list: Vec::new(),
             flow: String::new(),
             events: Vec::new(),
@@ -335,6 +338,7 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
         return QuickStyle {
             ok: false,
             font_key: 0,
+            shape_key: 0,
             ascent: 0.0,
             descent: 0.0,
             x_height: 0.0,
@@ -358,9 +362,32 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
     let metrics = rounded_metrics(fonts, primary, style.font_size);
     let extents = leading_extents(&metrics, style);
     let primary_key = primary.map_or(0, |id| id.index() + 1);
+    let mut shape_key = wave_text::font_choice::fnv1a(
+        0xcbf2_9ce4_8422_2325,
+        style.font_size.to_bits().to_le_bytes().into_iter(),
+    );
+    shape_key = wave_text::font_choice::fnv1a(
+        shape_key,
+        style.letter_spacing.to_bits().to_le_bytes().into_iter(),
+    );
+    shape_key = wave_text::font_choice::fnv1a(
+        shape_key,
+        style.word_spacing.to_bits().to_le_bytes().into_iter(),
+    );
+    shape_key = wave_text::font_choice::fnv1a(
+        shape_key,
+        [style.font_kerning as u8, style.font_ligatures as u8].into_iter(),
+    );
+    for (tag, value) in style.font_feature_settings() {
+        shape_key = wave_text::font_choice::fnv1a(
+            shape_key,
+            tag.iter().copied().chain(value.to_le_bytes()),
+        );
+    }
     QuickStyle {
         ok: true,
         font_key: style.font_choice_key(),
+        shape_key,
         ascent: metrics.ascent,
         descent: metrics.descent,
         x_height: metrics.x_height,
@@ -380,30 +407,30 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
     }
 }
 
+/// The style record of `address`, built on first use. `address` is a computed style pointer, or
+/// the block's text style key, which is the same pointer with its aligned low bit set.
 fn ensure_style(
     quick: &mut Quick,
-    boxes: &BoxTree,
-    style_id: StyleId,
+    boxes: &mut BoxTree,
+    address: usize,
+    make_id: impl FnOnce(&mut BoxTree) -> StyleId,
     fonts: &FontRegistry,
     bad: u8,
 ) -> Result<u32, u8> {
-    let index = style_id.0 as usize;
-    if index >= quick.styles.len() {
-        quick.styles.resize(index + 1, None);
-    }
-    if let Some(existing) = quick.styles[index] {
+    if let Some(&existing) = quick.styles.get(&address) {
         return if quick.style_list[existing as usize].ok {
             Ok(existing)
         } else {
             Err(bad)
         };
     }
+    let style_id = make_id(boxes);
     let style = boxes.style_by_id(style_id);
     let reason = style_reason(style);
     let built = build_style(style, fonts, reason.is_none());
     let position = quick.style_list.len() as u32;
     quick.style_list.push(built);
-    quick.styles[index] = Some(position);
+    quick.styles.insert(address, position);
     match reason {
         Some(_) => Err(bad),
         None => Ok(position),
@@ -419,18 +446,17 @@ fn block_style_id(boxes: &mut BoxTree, style: &BoxStyle) -> StyleId {
 }
 
 /// Resolve the style of an inline element, once per computed style.
-fn element_style(boxes: &mut BoxTree, doc: &Document, node: NodeId) -> Option<StyleId> {
+fn element_style(boxes: &mut BoxTree, doc: &Document, node: NodeId) -> Option<(StyleId, usize)> {
     doc.with_computed_style(node, |computed| {
         let address = computed as *const _ as usize;
         if let Some(id) = boxes.style_id_for_computed(address) {
-            return Some(id);
+            return (id, address);
         }
         let style = extract_box_style(computed);
         let id = boxes.push_style(style);
         boxes.cache_computed_style(address, id);
-        Some(id)
+        (id, address)
     })
-    .flatten()
 }
 
 /// The font and weight of a segment whose first byte is `byte`, cached per style.
@@ -694,6 +720,8 @@ fn push_item(quick: &mut Quick, item: QItem) {
 pub(super) struct Para<'a> {
     pub(super) doc: &'a Document,
     pub(super) style: &'a BoxStyle,
+    /// Where the computed style of the block is.
+    pub(super) style_addr: usize,
     pub(super) text_style: StyleId,
     pub(super) nodes: &'a [NodeId],
     pub(super) inline: f32,
@@ -809,7 +837,7 @@ fn collect_events(
                             quick.stack = stack;
                             return Err(R_ELEMENT);
                         }
-                        let Some(style_id) = element_style(boxes, doc, node) else {
+                        let Some((style_id, style_addr)) = element_style(boxes, doc, node) else {
                             quick.stack = stack;
                             return Err(R_ELEMENT);
                         };
@@ -821,8 +849,14 @@ fn collect_events(
                             quick.stack = stack;
                             return Err(R_ELEMENT);
                         }
-                        let qs_index =
-                            ensure_style(quick, boxes, style_id, &text.fonts, R_INLINE_STYLE)?;
+                        let qs_index = ensure_style(
+                            quick,
+                            boxes,
+                            style_addr,
+                            |_| style_id,
+                            &text.fonts,
+                            R_INLINE_STYLE,
+                        )?;
                         let (extents, valign, ascent, descent) = {
                             let qs = &quick.style_list[qs_index as usize];
                             let style = boxes.style_by_id(style_id);
@@ -890,6 +924,7 @@ struct PrevText {
     start: u32,
     len: u32,
     style_id: StyleId,
+    qs: u32,
     font: i32,
     weight: f32,
 }
@@ -971,7 +1006,9 @@ fn segment_events(
                         &flow[prev.start as usize..prev.start as usize + prev.len as usize];
                     if !prev_source.ends_with(' ') && !source.starts_with(' ') && !opaque_between {
                         let prev_style = boxes.style_by_id(prev.style_id);
-                        if shapes_alike(prev_style, style) {
+                        let alike = quick.style_list[prev.qs as usize].shape_key
+                            == quick.style_list[qs as usize].shape_key;
+                        if alike {
                             let first = source.as_bytes()[0];
                             let (font, weight) =
                                 resolve_pick(quick, text, boxes, style_id, qs, first);
@@ -1133,6 +1170,7 @@ fn segment_events(
                     start: start as u32,
                     len,
                     style_id,
+                    qs,
                     font,
                     weight,
                 });
@@ -1307,19 +1345,33 @@ pub(super) fn find(
     let Para {
         doc,
         style,
+        style_addr,
         text_style,
         nodes,
         inline,
     } = para;
-    let block_id = block_style_id(boxes, style);
-    let block_qs = match ensure_style(quick, boxes, block_id, &text.fonts, R_BLOCK_STYLE) {
+    let block_qs = match ensure_style(
+        quick,
+        boxes,
+        style_addr,
+        |boxes| block_style_id(boxes, style),
+        &text.fonts,
+        R_BLOCK_STYLE,
+    ) {
         Ok(index) => index,
         Err(reason) => {
             quick.fail(doc, nodes, reason);
             return None;
         }
     };
-    let text_qs = match ensure_style(quick, boxes, text_style, &text.fonts, R_INLINE_STYLE) {
+    let text_qs = match ensure_style(
+        quick,
+        boxes,
+        style_addr | 1,
+        |_| text_style,
+        &text.fonts,
+        R_INLINE_STYLE,
+    ) {
         Ok(index) => index,
         Err(reason) => {
             quick.fail(doc, nodes, reason);

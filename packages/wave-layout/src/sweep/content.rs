@@ -200,9 +200,14 @@ impl Sweep<'_, '_> {
         let text = *entry
             .text
             .get_or_insert_with(|| self.finder.text_style(&entry.style));
-        let lines = self
-            .finder
-            .find(self.doc, &entry.style, text, &self.nodes, width);
+        let lines = self.finder.find(
+            self.doc,
+            &entry.style,
+            entry.address,
+            text,
+            &self.nodes,
+            width,
+        );
         if lines.height <= 0.0 {
             return;
         }

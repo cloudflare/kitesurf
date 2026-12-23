@@ -113,6 +113,7 @@ impl<'t> LineFinder<'t> {
         &mut self,
         doc: &Document,
         style: &BoxStyle,
+        style_addr: usize,
         text_style: StyleId,
         nodes: &[NodeId],
         inline: f32,
@@ -128,6 +129,7 @@ impl<'t> LineFinder<'t> {
             quick::Para {
                 doc,
                 style,
+                style_addr,
                 text_style,
                 nodes,
                 inline,
