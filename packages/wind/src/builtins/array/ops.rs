@@ -344,14 +344,8 @@ pub(super) fn sort_array_like(
     comparator: Value,
     len: u64,
 ) -> R<()> {
-    if !comparator.is_undefined() && !is_callable(vm, comparator) {
-        return Err(err(
-            ErrorKind::TypeError,
-            &format!(
-                "The comparison function must be either a function or undefined: {}",
-                crate::builtins::describe::value_text(vm, comparator)
-            ),
-        ));
+    if len < 2 {
+        return Ok(());
     }
     if comparator.is_undefined()
         && let Some(id) = charged_dense(vm, target, len * u64::from(64 - len.leading_zeros()))?
@@ -370,7 +364,7 @@ pub(super) fn sort_array_like(
             }
         }
     }
-    sort_generic(vm, host, target, comparator)
+    sort_generic(vm, host, target, comparator, len)
 }
 
 pub(super) fn sort(
