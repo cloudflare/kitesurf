@@ -394,7 +394,7 @@ pub(super) fn get_primitive_property(
             return Ok(crate::builtins::object::str_idx(vm, id, index));
         }
     }
-    match super::inherited_set::primitive_proto(vm, host, recv)? {
+    match super::inherited_set::primitive_proto(vm, recv)? {
         Some(proto) => get_on_proto_chain(vm, host, proto, recv, atom),
         None => Ok(Value::UNDEFINED),
     }
@@ -817,19 +817,6 @@ pub fn own_enumerable_keys(
     }
     present.sort_unstable();
     present.dedup();
-    for index in present {
-        let enumerable = if header.kind == ObjectKind::Arguments {
-            super::arguments::mapped_props(vm, id, index)
-                .is_none_or(|(flags, _)| flags.contains(PropertyFlags::ENUMERABLE))
-        } else {
-            true
-        };
-        if enumerable {
-            let text = index.to_string();
-            let id = vm.heap.strings.intern_latin1(text.as_bytes());
-            keys.push(Value::from_string(id));
-        }
-    }
     let props = if header.shape == ShapeId::DICT {
         vm.heap
             .dicts
@@ -848,16 +835,72 @@ pub fn own_enumerable_keys(
             .map(|(atom, _, _)| atom)
             .collect()
     };
+    let mut named_indices: Vec<(u32, Atom)> = Vec::new();
+    for &atom in &props {
+        if atom.is_symbol() || super::call_cold::is_private_atom(atom) {
+            continue;
+        }
+        if let Some(index) = atom_index(vm, atom)
+            && !super::arguments::is_mapped(vm, id, index)
+        {
+            named_indices.push((index, atom));
+        }
+    }
+    if named_indices.is_empty() {
+        for index in present {
+            let enumerable = if header.kind == ObjectKind::Arguments {
+                super::arguments::mapped_props(vm, id, index)
+                    .is_none_or(|(flags, _)| flags.contains(PropertyFlags::ENUMERABLE))
+            } else {
+                true
+            };
+            if enumerable {
+                let text = index.to_string();
+                let id = vm.heap.strings.intern_latin1(text.as_bytes());
+                keys.push(Value::from_string(id));
+            }
+        }
+    } else {
+        named_indices.sort_unstable_by_key(|&(index, _)| index);
+        let mut next_present = 0;
+        let mut next_named = 0;
+        while next_present < present.len() || next_named < named_indices.len() {
+            let present_index = present.get(next_present).copied();
+            let named_index = named_indices.get(next_named).map(|&(index, _)| index);
+            let take_present = match (present_index, named_index) {
+                (Some(p), Some(n)) => p <= n,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if take_present {
+                let index = present[next_present];
+                next_present += 1;
+                if named_index == Some(index) {
+                    next_named += 1;
+                }
+                let enumerable = if header.kind == ObjectKind::Arguments {
+                    super::arguments::mapped_props(vm, id, index)
+                        .is_none_or(|(flags, _)| flags.contains(PropertyFlags::ENUMERABLE))
+                } else {
+                    true
+                };
+                if enumerable {
+                    let text = index.to_string();
+                    let id = vm.heap.strings.intern_latin1(text.as_bytes());
+                    keys.push(Value::from_string(id));
+                }
+            } else {
+                keys.push(atom_key_value(vm, named_indices[next_named].1));
+                next_named += 1;
+            }
+        }
+    }
     for atom in props {
-        if !atom.is_symbol() {
-            if let Some(index) = atom_index(vm, atom)
-                && super::arguments::is_mapped(vm, id, index)
-            {
-                continue;
-            }
-            if !super::call_cold::is_private_atom(atom) {
-                keys.push(atom_key_value(vm, atom));
-            }
+        if atom.is_symbol() || super::call_cold::is_private_atom(atom) {
+            continue;
+        }
+        if atom_index(vm, atom).is_none() {
+            keys.push(atom_key_value(vm, atom));
         }
     }
     Ok(keys)

@@ -95,7 +95,7 @@ pub(crate) fn value_is_constructor(vm: &Vm, value: Value) -> bool {
             .heap
             .proxies
             .get_raw(header.payload as u32)
-            .is_some_and(|proxy| !proxy.revoked && value_is_constructor(vm, proxy.target)),
+            .is_some_and(|proxy| value_is_constructor(vm, proxy.target)),
         _ => false,
     }
 }
@@ -576,6 +576,9 @@ fn apply_new_target_prototype(
         let Some(proxy) = vm.heap.proxies.get_raw(header.payload as u32) else {
             break;
         };
+        if proxy.revoked {
+            break;
+        }
         let Some(target) = proxy.target.as_object() else {
             break;
         };

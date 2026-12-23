@@ -91,9 +91,6 @@ fn callable_target(vm: &Vm, value: Value, construct: bool) -> bool {
             let Some(data) = vm.heap.proxies.get_raw(header.payload as u32) else {
                 return false;
             };
-            if data.revoked {
-                return false;
-            }
             current = data.target;
             continue;
         }
@@ -384,7 +381,6 @@ fn revoke_proxy_native(
     let header = vm.heap.header(id);
     if let Some(mut data) = vm.heap.proxies.get_raw_mut(header.payload as u32) {
         data.revoked = true;
-        data.target = Value::NULL;
         data.handler = Value::NULL;
         data.get_kind = 0;
     }

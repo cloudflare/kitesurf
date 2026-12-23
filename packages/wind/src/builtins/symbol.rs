@@ -306,17 +306,20 @@ fn symbol_to_primitive(
 
 /// Installs the `Symbol` constructor, well-known symbols, and prototype methods.
 pub fn install_symbol_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
-    let intrinsics = if intrinsics.object_proto.is_some() {
+    let current = if intrinsics.object_proto.is_some() {
         *intrinsics
     } else {
         vm.intrinsics
     };
-    let Some(object_proto) = intrinsics.object_proto.or(vm.intrinsics.object_proto) else {
+    let Some(object_proto) = current.object_proto.or(vm.intrinsics.object_proto) else {
         return;
     };
+    let proto = current.symbol_proto.or(vm.intrinsics.symbol_proto);
     let _ = with_roots(vm, |vm| -> R<()> {
         let mut host = crate::DefaultHost;
-        let symbol_proto = super::alloc_proto(vm, Some(object_proto));
+        let symbol_proto = proto.unwrap_or_else(|| super::alloc_proto(vm, Some(object_proto)));
+        intrinsics.symbol_proto = Some(symbol_proto);
+        vm.intrinsics.symbol_proto = Some(symbol_proto);
         let proto_value = Value::from_object(symbol_proto);
         vm.root_temp(proto_value);
         let symbol_value = ctor(vm, &mut host, "Symbol", symbol_ctor, Some(symbol_proto));

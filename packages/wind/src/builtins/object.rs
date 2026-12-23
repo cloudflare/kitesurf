@@ -695,9 +695,16 @@ fn object_proto_value(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
         return Ok(header.proto.map_or(Value::NULL, Value::from_object));
     }
     nn(value)?;
-    let proto = if value.is_string() { vm.intrinsics.string_proto } else if value.is_number() { vm.intrinsics.number_proto } else if value.is_bool() { vm.intrinsics.boolean_proto } else if value.is_bigint() { vm.intrinsics.bigint_proto } else {
-        if let Some(ctor_value) = get_global(vm, "Symbol") { let atom = Atom::PROTOTYPE; return get_property(vm, host, ctor_value, atom); }
-        None
+    let proto = if value.is_string() {
+        vm.intrinsics.string_proto
+    } else if value.is_number() {
+        vm.intrinsics.number_proto
+    } else if value.is_bool() {
+        vm.intrinsics.boolean_proto
+    } else if value.is_bigint() {
+        vm.intrinsics.bigint_proto
+    } else {
+        vm.intrinsics.symbol_proto
     };
     Ok(proto.map_or(Value::NULL, Value::from_object))
 }

@@ -6,7 +6,7 @@
 
 use super::bigint_ops;
 use super::boxed_string::make_string_wrapper;
-use super::object::{define_data, get_global};
+use super::object::define_data;
 use super::{arg, err, number_ops, sval, with_roots, FALSE, R, TRUE};
 use crate::atom::Atom;
 use crate::error::ErrorKind;
@@ -212,7 +212,7 @@ pub(crate) fn install_boolean_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
     Ok(())
 }
 /// Converts one primitive value into its boxed wrapper object.
-pub(crate) fn box_primitive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<Value> {
+pub(crate) fn box_primitive(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, source: Value) -> R<Value> {
     if let Some(id) = source.as_string() {
         return make_string_wrapper(vm, vm.intrinsics.string_proto, id);
     }
@@ -223,15 +223,7 @@ pub(crate) fn box_primitive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: V
         return make_boolean_wrapper(vm, vm.intrinsics.boolean_proto, flag);
     }
     if let Some(symbol) = source.as_symbol() {
-        let proto = if let Some(ctor) = get_global(vm, "Symbol") {
-            let atom = Atom::PROTOTYPE;
-            get_property(vm, host, ctor, atom)
-                .ok()
-                .and_then(|proto| proto.as_object())
-        } else {
-            None
-        };
-        return make_symbol_wrapper(vm, proto, symbol);
+        return make_symbol_wrapper(vm, vm.intrinsics.symbol_proto, symbol);
     }
     if let Some(id) = source.as_bigint() {
         return make_bigint_wrapper(vm, vm.intrinsics.bigint_proto, id);

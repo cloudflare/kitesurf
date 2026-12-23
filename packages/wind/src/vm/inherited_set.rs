@@ -211,11 +211,7 @@ fn invoke_proto_setter(
 }
 
 /// The prototype a string, number or other primitive reads its properties from.
-pub(super) fn primitive_proto(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-) -> Result<Option<ObjectId>, JsError> {
+pub(super) fn primitive_proto(vm: &mut Vm, value: Value) -> Result<Option<ObjectId>, JsError> {
     if value.is_string() {
         return Ok(vm.intrinsics.string_proto);
     }
@@ -228,12 +224,10 @@ pub(super) fn primitive_proto(
     if value.is_bigint() {
         return Ok(vm.intrinsics.bigint_proto);
     }
-    let symbol = vm.atoms.intern("Symbol");
-    let Some(binding) = vm.global_binding(symbol).filter(|_| value.is_symbol()) else {
-        return Ok(None);
-    };
-    let proto = super::property::get_property(vm, host, binding.value, vm.atom_prototype)?;
-    Ok(proto.as_object())
+    if value.is_symbol() {
+        return Ok(vm.intrinsics.symbol_proto);
+    }
+    Ok(None)
 }
 
 /// Assigns to a property of a string, number or other primitive. Only a setter or a Proxy on the
@@ -252,7 +246,7 @@ pub(super) fn set_on_primitive(
             || super::property_cold::atom_index(vm, atom).is_some_and(|index| index < length)
     });
     let mut stored = false;
-    if !own && let Some(proto) = primitive_proto(vm, host, target)? {
+    if !own && let Some(proto) = primitive_proto(vm, target)? {
         let proto = Value::from_object(proto);
         stored = crate::builtins::reflect::object_set(vm, host, proto, atom, value, target)?;
     }

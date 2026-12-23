@@ -113,30 +113,8 @@ pub fn is_callable(vm: &Vm, value: Value) -> bool {
     is_callable_inner(vm, value)
 }
 
-/// Follows a Proxy chain iteratively up to `MAX_PROXY_HOPS`.
-pub(crate) fn unwrap_proxy(vm: &Vm, value: Value) -> Option<ObjHeader> {
-    let mut current = value;
-    for _ in 0..MAX_PROXY_HOPS {
-        let id = current.as_object()?;
-        let header = vm.heap.header(id);
-        if header.kind != ObjectKind::Proxy {
-            return Some(header);
-        }
-        let data = vm.heap.proxies.get_raw(header.payload as u32)?;
-        if data.revoked {
-            return None;
-        }
-        current = data.target;
-    }
-    None
-}
-
 pub(crate) fn is_callable_inner(vm: &Vm, value: Value) -> bool {
-    let Some(header) = unwrap_proxy(vm, value) else {
-        return false;
-    };
-    matches!(header.kind, ObjectKind::Closure | ObjectKind::NativeFn)
-        || (header.kind == ObjectKind::Host && header.flags & crate::heap::FLAG_CALLABLE != 0)
+    crate::builtins::proxy::is_callable_value(vm, value)
 }
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -153,8 +131,6 @@ use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 pub const TIER_UP_BACK_EDGES: u32 = 4096;
 /// Largest number of back-edges between two tier-up yields, once the interval stops doubling.
 pub const MAX_TIER_UP_INTERVAL: u32 = 65_536;
-/// Maximum Proxy hops followed by one iterative property or callability walk.
-pub(crate) const MAX_PROXY_HOPS: usize = 1024;
 /// Maximum dense element slots materialized by array length growth.
 pub(crate) const MAX_DENSE_ARRAY_LEN: u32 = crate::builtins::MAX_DENSE_ARRAY_LEN;
 pub const FUEL_EXHAUSTED_MESSAGE: &str =
@@ -702,6 +678,7 @@ impl Vm {
             self.intrinsics.uri_error_proto,
             self.intrinsics.regexp_proto,
             self.intrinsics.bigint_proto,
+            self.intrinsics.symbol_proto,
             self.intrinsics.array_buffer_proto,
             self.intrinsics.shared_array_buffer_proto,
             self.intrinsics.array_buffer_ctor,

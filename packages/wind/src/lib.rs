@@ -5,6 +5,8 @@
 //! Kitesurf-native pure-Rust ECMAScript engine.
 
 pub mod atom;
+#[cfg(test)]
+mod browser_parity_tests;
 pub mod builtins;
 pub mod compiler;
 #[cfg(test)]
