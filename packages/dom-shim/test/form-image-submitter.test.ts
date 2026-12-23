@@ -125,6 +125,9 @@ class FakeDom {
   elementChildIdAt(id: number, index: number): number {
     return this.elementChildIds(id)[index] ?? -1;
   }
+  childElementCount(id: number): number {
+    return this.elementChildIds(id).length;
+  }
   adjacentSiblingId(id: number, forward: boolean): number {
     const siblings = this.nodes[this.parentId(id)]?.childIds ?? [];
     const index = siblings.indexOf(id);

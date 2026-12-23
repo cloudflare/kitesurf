@@ -139,8 +139,10 @@ function ksFireControlSelectionchange(control: TextControl) {
 // caret too, but fires nothing, as the page cannot read where the caret went.
 function ksCollapseSelectionTo(control: TextControl, offset: number, direction = "none") {
   const position = Math.min(Math.max(offset, 0), String(control.value).length);
+  // A shorter value moves the caret too, so compare before the offsets are cut to its length.
+  const before = selectionState.get(control._id);
+  const changed = (before?.start ?? 0) !== position || (before?.end ?? 0) !== position;
   const s = selectionStateOf(control);
-  const changed = s.start !== position || s.end !== position;
   s.start = position;
   s.end = position;
   s.direction = direction;

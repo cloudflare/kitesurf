@@ -1040,6 +1040,12 @@ export function installGlobals(
           }
           return false;
         };
+        // The wrapper of a date has no internal slot to tell it by, only the methods.
+        const isBridgedDate = (value: object): value is { getTime(): unknown } => {
+          if (typeof Reflect.get(value, "getTime") !== "function") return false;
+          const constructor: unknown = Reflect.get(value, "constructor");
+          return typeof constructor === "function" && constructor.name === "Date";
+        };
         const materialize = (value: unknown, seen: WeakMap<object, unknown>): unknown => {
           if (value === null || typeof value !== "object") return value;
           const objectValue = value as Record<string, unknown>;
@@ -1053,6 +1059,11 @@ export function installGlobals(
             return out;
           }
           const proto: object | null = Object.getPrototypeOf(objectValue);
+          if (isBridged(objectValue) && isBridgedDate(objectValue)) {
+            const copy = new Date(Number(objectValue.getTime()));
+            seen.set(objectValue, copy);
+            return copy;
+          }
           if (
             proto === Object.prototype ||
             proto === null ||

@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-import { beforeEach, expect, it } from "vitest";
+import { beforeAll, beforeEach, expect, it } from "vitest";
 import { DOMMatrix, DOMPoint } from "../src/css-typed-om.js";
 import { DOMRect } from "../src/element/rect.js";
 import {
@@ -60,9 +60,9 @@ class SvgDom extends FakeDom {
 
 let hasLayout = true;
 
-beforeEach(() => {
-  reads = [];
-  hasLayout = true;
+// The shim binds the attribute calls to the first document of the process, so the file has one
+// page.
+beforeAll(() => {
   // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- partial DomHandle fixture.
   const handle = new SvgDom() as unknown as Parameters<typeof buildDocument>[0];
   buildDocument(handle, {
@@ -71,6 +71,11 @@ beforeEach(() => {
     getScrollOffset: () => ({ x: 0, y: 100 }),
     readGeometry: (read) => (hasLayout ? read(handle) : null),
   });
+});
+
+beforeEach(() => {
+  reads = [];
+  hasLayout = true;
 });
 
 function create<T>(name: string, cls: abstract new (...args: never[]) => T): T {
