@@ -12,24 +12,34 @@ use crate::error::Span;
 
 pub(super) const BAD_TARGET: &str = "Invalid left-hand side in assignment";
 
+/// Joins string parts into one message without `core::fmt`.
+#[cold]
+fn join_parts(parts: &[&str]) -> String {
+    let mut message = String::with_capacity(parts.iter().map(|part| part.len()).sum());
+    for part in parts {
+        message.push_str(part);
+    }
+    message
+}
+
 /// The error for a second declaration of `name` in one scope.
 #[cold]
 pub(super) fn redeclared(atoms: &AtomTable, name: Atom, span: Span) -> PError {
     let name = atoms.resolve(name).unwrap_or("");
-    PError::syntax(
-        format!("Identifier '{name}' has already been declared"),
-        span,
-    )
+    let message = join_parts(&["Identifier '", name, "' has already been declared"]);
+    PError::syntax(message, span)
 }
 
 /// The error for a private name that no class around it declares.
 #[cold]
 pub(super) fn undeclared_private(atoms: &AtomTable, name: Atom, span: Span) -> PError {
     let name = atoms.resolve(name).unwrap_or("").trim_start_matches('#');
-    PError::syntax(
-        format!("Private field '#{name}' must be declared in an enclosing class"),
-        span,
-    )
+    let parts = [
+        "Private field '#",
+        name,
+        "' must be declared in an enclosing class",
+    ];
+    PError::syntax(join_parts(&parts), span)
 }
 
 impl Parser<'_> {
@@ -51,10 +61,10 @@ impl Parser<'_> {
         let text = self.slice(token.span);
         let message = match token.kind {
             TokenKind::Eof => "Unexpected end of input".to_owned(),
-            TokenKind::Ident { .. } => format!("Unexpected identifier '{text}'"),
-            TokenKind::PrivateIdent { .. } => format!("Unexpected identifier '{text}'"),
+            TokenKind::Ident { .. } => join_parts(&["Unexpected identifier '", text, "'"]),
+            TokenKind::PrivateIdent { .. } => join_parts(&["Unexpected identifier '", text, "'"]),
             TokenKind::Keyword(Kw::Enum) => "Unexpected reserved word".to_owned(),
-            TokenKind::Keyword(word) => format!("Unexpected token '{}'", kw_name(word)),
+            TokenKind::Keyword(word) => join_parts(&["Unexpected token '", kw_name(word), "'"]),
             TokenKind::Number { .. } | TokenKind::BigInt => "Unexpected number".to_owned(),
             TokenKind::String => "Unexpected string".to_owned(),
             TokenKind::TemplateNoSub
@@ -62,7 +72,7 @@ impl Parser<'_> {
             | TokenKind::TemplateMiddle
             | TokenKind::TemplateTail => "Unexpected template string".to_owned(),
             TokenKind::RegExp { .. } => "Unexpected regular expression".to_owned(),
-            TokenKind::Punct(sign) => format!("Unexpected token '{}'", punct_name(sign)),
+            TokenKind::Punct(sign) => join_parts(&["Unexpected token '", punct_name(sign), "'"]),
         };
         PError::syntax(message, token.span)
     }

@@ -5,7 +5,7 @@
 //! Direct eval runtime execution and arguments object construction.
 
 use crate::atom::Atom;
-use crate::error::{ErrorKind, JsError};
+use crate::error::{ErrorKind, JsError, error_parts, error_wrap};
 use crate::heap::{ClosureData, FLAG_CALLABLE, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
@@ -46,16 +46,21 @@ fn global_name(vm: &Vm, atom: Atom) -> String {
 #[optimize(size)]
 pub(crate) fn tdz_error(vm: &Vm, atom: Atom) -> JsError {
     let name = global_name(vm, atom);
-    JsError::new(
+    error_wrap(
         ErrorKind::ReferenceError,
-        format!("Cannot access '{name}' before initialization"),
+        "Cannot access '",
+        &name,
+        "' before initialization",
     )
 }
 
 #[optimize(size)]
 fn not_defined_error(vm: &Vm, atom: Atom) -> JsError {
     let name = global_name(vm, atom);
-    JsError::new(ErrorKind::ReferenceError, format!("{name} is not defined"))
+    error_parts(
+        ErrorKind::ReferenceError,
+        &[name.as_str(), " is not defined"],
+    )
 }
 
 pub(crate) enum GlobalLookup {
@@ -104,9 +109,11 @@ pub(crate) fn is_global_object(vm: &Vm, value: Value) -> bool {
 #[optimize(size)]
 pub(super) fn already_declared(vm: &Vm, atom: Atom) -> JsError {
     let name = global_name(vm, atom);
-    JsError::new(
+    error_wrap(
         ErrorKind::SyntaxError,
-        format!("Identifier '{name}' has already been declared"),
+        "Identifier '",
+        &name,
+        "' has already been declared",
     )
 }
 /// Whether `atom` is a global `const` that has its value. The write that gives it one looks like

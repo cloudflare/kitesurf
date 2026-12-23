@@ -199,11 +199,17 @@ fn coerce_this_argument(
 
 /// Text for `Function.prototype.call`/`apply` or `Reflect.apply` on a non-callable value.
 pub(crate) fn non_callable_message(vm: &Vm, method: &str, value: Value) -> String {
-    format!(
-        "Function.prototype.{method} was called on {}, which is a {} and not a function",
-        super::describe::value_text(vm, value),
-        crate::vm::ops::type_of(value)
-    )
+    let text = super::describe::value_text(vm, value);
+    let parts = [
+        "Function.prototype.",
+        method,
+        " was called on ",
+        text.as_str(),
+        ", which is a ",
+        crate::vm::ops::type_of(value),
+        " and not a function",
+    ];
+    super::describe::joined(&parts)
 }
 
 #[derive(Clone, Copy)]

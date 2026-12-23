@@ -4,7 +4,7 @@
 
 //! ECMAScript `Object` builtins and shared property-descriptor helpers.
 use crate::atom::Atom;
-use crate::error::ErrorKind;
+use crate::error::{ErrorKind, error_parts};
 use crate::heap::{
     ElementsKind, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_SEALED, ObjHeader, ObjectKind, SlabClass,
 };
@@ -32,6 +32,9 @@ pub(super) const WRITE: PropertyFlags = PropertyFlags::WRITABLE;
 const METHOD_FLAGS: PropertyFlags = WRITE.union(CONF);
 const META_FLAGS: PropertyFlags = CONF;
 const DATA_DEFAULT: PropertyFlags = PropertyFlags::DEFAULT;
+const PROTO_PREFIX: &str = "Object prototype may only be an Object or null: ";
+const NOT_ITERABLE_SUFFIX: &str =
+    " is not iterable (cannot read property Symbol(Symbol.iterator))";
 pub(crate) type Host<'a> = &'a mut dyn HostHooks<Vm>;
 /// Partial property descriptor used by `Object.defineProperty` and friends.
 #[derive(Clone, Copy, Default)]
@@ -453,9 +456,16 @@ fn define_error(vm: &mut Vm, host: Host<'_>, id: ObjectId, key: KeyKind) -> R<cr
     let opaque = header.kind == ObjectKind::Proxy || header.kind == ObjectKind::Host || header.shape == ShapeId::PROXY;
     let missing = !opaque && own_lookup(vm, host, Value::from_object(id), key)?.is_none();
     if missing && header.flags & FLAG_EXTENSIBLE == 0 {
-        return Ok(err(ErrorKind::TypeError, &format!("Cannot define property {name}, object is not extensible")));
+        return Ok(error_parts(
+            ErrorKind::TypeError,
+            &[
+                "Cannot define property ",
+                name.as_str(),
+                ", object is not extensible",
+            ],
+        ));
     }
-    Ok(err(ErrorKind::TypeError, &format!("Cannot redefine property: {name}")))
+    Ok(error_parts(ErrorKind::TypeError, &["Cannot redefine property: ", name.as_str()]))
 }
 fn define_props(vm: &mut Vm, host: Host<'_>, target: ObjectId, props: Value) -> R<()> {
     let props = nn(props)?;
@@ -479,8 +489,13 @@ fn define_props(vm: &mut Vm, host: Host<'_>, target: ObjectId, props: Value) -> 
 }
 fn create(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
     let proto_value = arg(args, 0);
-    let proto = if proto_value.is_null() { None } else {
-        Some(require_object(proto_value, &format!("Object prototype may only be an Object or null: {}", crate::builtins::describe::value_text(vm, proto_value)))?)
+    let proto = if proto_value.is_null() {
+        None
+    } else if let Some(id) = proto_value.as_object() {
+        Some(id)
+    } else {
+        let text = crate::builtins::describe::value_text(vm, proto_value);
+        return Err(error_parts(ErrorKind::TypeError, &[PROTO_PREFIX, text.as_str()]));
     };
     with_roots(vm, |vm| {
         let value = Value::from_object(fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, proto));
@@ -503,18 +518,27 @@ fn object_define_properties(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[V
 }
 fn object_from_entries(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let iterable = arg(args, 0);
-    let not_iterable = format!(
-        "{} is not iterable (cannot read property Symbol(Symbol.iterator))",
-        crate::builtins::describe::call_site_text(vm, iterable)
-    );
-    let _ = require_object(iterable, &not_iterable)?;
+    if iterable.as_object().is_none() {
+        let text = crate::builtins::describe::call_site_text(vm, iterable);
+        return Err(error_parts(ErrorKind::TypeError, &[text.as_str(), NOT_ITERABLE_SUFFIX]));
+    }
     with_roots(vm, |vm| {
         vm.root_temp(iterable);
         let id = fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, vm.intrinsics.object_proto);
         let result = Value::from_object(id); vm.root_temp(result);
         crate::builtins::collections::for_each_iterable(vm, &mut *host, iterable, |vm, host, entry| {
             vm.root_temp(entry);
-            if !entry.is_object() { return Err(err(ErrorKind::TypeError, &format!("Iterator value {} is not an entry object", crate::builtins::describe::value_text(vm, entry)))); }
+            if !entry.is_object() {
+                let text = crate::builtins::describe::value_text(vm, entry);
+                return Err(error_parts(
+                    ErrorKind::TypeError,
+                    &[
+                        "Iterator value ",
+                        text.as_str(),
+                        " is not an entry object",
+                    ],
+                ));
+            }
             let key_value = crate::vm::get_element(vm, host, entry, Value::from_i32(0))?; vm.root_temp(key_value);
             let item = crate::vm::get_element(vm, host, entry, Value::from_i32(1))?; vm.root_temp(item);
             let key = key_kind(vm, host, key_value)?;
@@ -726,7 +750,10 @@ fn object_is_extensible(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value
 }
 pub(super) fn parse_proto(vm: &Vm, value: Value) -> R<Option<ObjectId>> {
     if value.is_null() { return Ok(None); }
-    value.as_object().map(Some).ok_or_else(|| err(ErrorKind::TypeError, &format!("Object prototype may only be an Object or null: {}", crate::builtins::describe::value_text(vm, value))))
+    value.as_object().map(Some).ok_or_else(|| {
+        let text = crate::builtins::describe::value_text(vm, value);
+        error_parts(ErrorKind::TypeError, &[PROTO_PREFIX, text.as_str()])
+    })
 }
 fn object_get_prototype_of(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { object_proto_value(vm, host, arg(args, 0)) }
 fn proto_proto_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> { object_proto_value(vm, host, this) }

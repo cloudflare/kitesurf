@@ -6,7 +6,7 @@
 
 use crate::builtins::describe::{call_site_text, value_text};
 use crate::compiler::bytecode::{CHECK_ASYNC_ITERATOR, CHECK_ITERATOR, KnownError};
-use crate::error::{ErrorKind, JsError};
+use crate::error::{ErrorKind, JsError, error_parts, error_wrap};
 use crate::parser::ast::ExprKind;
 use crate::value::Value;
 
@@ -37,7 +37,10 @@ pub(super) fn known_error(
         KnownError::NotAsyncIterable => {
             let text = site_text(vm, instr_pc, |_| false);
             let text = text.unwrap_or_else(|| call_site_text(vm, value));
-            type_error(&format!("{text} is not async iterable"))
+            error_parts(
+                ErrorKind::TypeError,
+                &[text.as_str(), " is not async iterable"],
+            )
         }
         KnownError::NullPattern => null_pattern(vm, instr_pc, value, payload >> 16),
         KnownError::NotDisposable => type_error("An object is expected with `using` declarations"),
@@ -66,9 +69,11 @@ pub(super) fn uninitialized(vm: &mut Vm, instr_pc: u32) -> JsError {
         }
     });
     match name {
-        Some(Some(name)) => JsError::new(
+        Some(Some(name)) => error_wrap(
             ErrorKind::ReferenceError,
-            format!("Cannot access '{name}' before initialization"),
+            "Cannot access '",
+            &name,
+            "' before initialization",
         ),
         Some(None) => missing_super(),
         None => crate::error::error(
@@ -82,7 +87,7 @@ pub(super) fn uninitialized(vm: &mut Vm, instr_pc: u32) -> JsError {
 pub(super) fn not_iterable(vm: &mut Vm, instr_pc: u32, value: Value) -> JsError {
     let is_pattern = |kind: &ExprKind| matches!(kind, ExprKind::Array { .. });
     match site_text(vm, instr_pc, is_pattern) {
-        Some(text) => type_error(&format!("{text} is not iterable")),
+        Some(text) => error_parts(ErrorKind::TypeError, &[text.as_str(), " is not iterable"]),
         None => value_not_iterable(vm, value),
     }
 }
@@ -90,9 +95,13 @@ pub(super) fn not_iterable(vm: &mut Vm, instr_pc: u32, value: Value) -> JsError 
 /// The error for a `value` that native code cannot iterate.
 pub(crate) fn value_not_iterable(vm: &Vm, value: Value) -> JsError {
     let text = call_site_text(vm, value);
-    type_error(&format!(
-        "{text} is not iterable (cannot read property Symbol(Symbol.iterator))"
-    ))
+    error_parts(
+        ErrorKind::TypeError,
+        &[
+            text.as_str(),
+            " is not iterable (cannot read property Symbol(Symbol.iterator))",
+        ],
+    )
 }
 
 pub(super) fn not_an_object(vm: &Vm, value: Value, what: u32) -> JsError {
@@ -101,10 +110,12 @@ pub(super) fn not_an_object(vm: &Vm, value: Value, what: u32) -> JsError {
         CHECK_ASYNC_ITERATOR => {
             type_error("Result of the Symbol.asyncIterator method is not an object")
         }
-        _ => type_error(&format!(
-            "Iterator result {} is not an object",
-            value_text(vm, value)
-        )),
+        _ => error_wrap(
+            ErrorKind::TypeError,
+            "Iterator result ",
+            &value_text(vm, value),
+            " is not an object",
+        ),
     }
 }
 
@@ -115,19 +126,44 @@ fn null_pattern(vm: &mut Vm, instr_pc: u32, value: Value, key: u32) -> JsError {
     if let Some(key) = &key
         && !site_has_text(vm, instr_pc)
     {
-        return type_error(&format!(
-            "Cannot read properties of {what} (reading '{key}')"
-        ));
+        return error_parts(
+            ErrorKind::TypeError,
+            &[
+                "Cannot read properties of ",
+                what.as_str(),
+                " (reading '",
+                key.as_str(),
+                "')",
+            ],
+        );
     }
     let is_pattern =
         |kind: &ExprKind| matches!(kind, ExprKind::Array { .. } | ExprKind::Object { .. });
     let source = site_text(vm, instr_pc, is_pattern);
     let source = source.unwrap_or_else(|| call_site_text(vm, value));
     match key {
-        Some(key) => type_error(&format!(
-            "Cannot destructure property '{key}' of '{source}' as it is {what}."
-        )),
-        None => type_error(&format!("Cannot destructure '{source}' as it is {what}.")),
+        Some(key) => error_parts(
+            ErrorKind::TypeError,
+            &[
+                "Cannot destructure property '",
+                key.as_str(),
+                "' of '",
+                source.as_str(),
+                "' as it is ",
+                what.as_str(),
+                ".",
+            ],
+        ),
+        None => error_parts(
+            ErrorKind::TypeError,
+            &[
+                "Cannot destructure '",
+                source.as_str(),
+                "' as it is ",
+                what.as_str(),
+                ".",
+            ],
+        ),
     }
 }
 

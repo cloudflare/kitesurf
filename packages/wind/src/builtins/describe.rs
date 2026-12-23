@@ -15,6 +15,16 @@ use crate::vm::Vm;
 
 const MAX_VALUE_TEXT: usize = 100;
 
+/// Joins string parts into one text without `core::fmt`.
+#[optimize(size)]
+pub(crate) fn joined(parts: &[&str]) -> String {
+    let mut text = String::with_capacity(parts.iter().map(|part| part.len()).sum());
+    for part in parts {
+        text.push_str(part);
+    }
+    text
+}
+
 /// Formats a value the way V8 prints it inside a builtin's error message.
 #[optimize(size)]
 pub(crate) fn value_text(vm: &Vm, value: Value) -> String {
@@ -48,19 +58,19 @@ pub(crate) fn call_site_text(vm: &Vm, value: Value) -> String {
         return "object null".to_owned();
     }
     if let Some(flag) = value.as_bool() {
-        return format!("boolean {flag}");
+        return joined(&["boolean ", if flag { "true" } else { "false" }]);
     }
     if value.is_number() {
-        return format!("number {}", number_text(value));
+        return joined(&["number ", number_text(value).as_str()]);
     }
     if value.is_bigint() {
-        return format!("bigint {}", bigint_text(vm, value));
+        return joined(&["bigint ", bigint_text(vm, value).as_str()]);
     }
     if value.is_string() {
-        return format!("string \"{}\"", string_text(vm, value));
+        return joined(&["string \"", string_text(vm, value).as_str(), "\""]);
     }
     if value.is_symbol() {
-        return format!("symbol {}", symbol_text(vm, value));
+        return joined(&["symbol ", symbol_text(vm, value).as_str()]);
     }
     if is_callable_value(vm, value) {
         return "function".to_owned();
@@ -74,7 +84,11 @@ pub(crate) fn source_text(vm: &Vm, value: Value) -> Option<String> {
     let header = vm.heap.header(value.as_object()?);
     if header.kind == ObjectKind::NativeFn {
         let name = native_name(vm, header)?;
-        return Some(format!("function {name}() {{ [native code] }}"));
+        return Some(joined(&[
+            "function ",
+            name.as_str(),
+            "() { [native code] }",
+        ]));
     }
     if header.kind != ObjectKind::Closure {
         return None;
@@ -124,7 +138,7 @@ fn object_text(vm: &Vm, value: Value) -> String {
     if vm.heap.kind_of(id) == ObjectKind::Array {
         return "[object Array]".to_owned();
     }
-    format!("#<{}>", constructor_name(vm, id))
+    joined(&["#<", constructor_name(vm, id).as_str(), ">"])
 }
 
 #[optimize(size)]

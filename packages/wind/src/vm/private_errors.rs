@@ -6,10 +6,9 @@
 
 use super::Vm;
 use super::call_text::with_site;
-use super::property::type_error;
 use crate::atom::{Atom, AtomTable};
 use crate::builtins::describe::value_text;
-use crate::error::JsError;
+use crate::error::{ErrorKind, JsError, error, error_parts, error_wrap};
 use crate::parser::ast::{BinaryOp, ExprKind, MemberProp};
 use crate::value::Value;
 
@@ -43,7 +42,9 @@ pub(super) fn present_failure(failure: PrivateFailure, verb: Verb) -> JsError {
     match failure {
         PrivateFailure::MissingSuper => super::known_error::missing_super(),
         PrivateFailure::Thrown(error) => error,
-        PrivateFailure::Fault(fault) => type_error(present_fault_text(fault, verb)),
+        PrivateFailure::Fault(fault) => {
+            error(ErrorKind::TypeError, present_fault_text(fault, verb))
+        }
     }
 }
 
@@ -78,42 +79,70 @@ pub(super) fn named(
     if target.is_empty() {
         return super::known_error::missing_super();
     }
-    type_error(&fault_message(vm, instr_pc, fault, verb, target))
+    fault_error(vm, instr_pc, fault, verb, target)
 }
 
-fn fault_message(
+fn fault_error(
     vm: &mut Vm,
     instr_pc: u32,
     fault: PrivateFault,
     verb: Verb,
     target: Value,
-) -> String {
+) -> JsError {
     let name = member_name(vm, instr_pc);
     match (verb, fault, name) {
-        (Verb::Read, PrivateFault::NoBrand, Some(name)) => format!(
-            "Cannot read private member {name} from an object whose class did not declare it"
+        (Verb::Read, PrivateFault::NoBrand, Some(name)) => error_wrap(
+            ErrorKind::TypeError,
+            "Cannot read private member ",
+            &name,
+            " from an object whose class did not declare it",
         ),
-        (Verb::Write, PrivateFault::NoBrand, Some(name)) => format!(
-            "Cannot write private member {name} to an object whose class did not declare it"
+        (Verb::Write, PrivateFault::NoBrand, Some(name)) => error_wrap(
+            ErrorKind::TypeError,
+            "Cannot write private member ",
+            &name,
+            " to an object whose class did not declare it",
         ),
-        (Verb::Read, PrivateFault::NoGetter, Some(name)) => {
-            format!("'{name}' was defined without a getter")
+        (Verb::Read, PrivateFault::NoGetter, Some(name)) => error_wrap(
+            ErrorKind::TypeError,
+            "'",
+            &name,
+            "' was defined without a getter",
+        ),
+        (Verb::Write, PrivateFault::NoSetter, Some(name)) => error_wrap(
+            ErrorKind::TypeError,
+            "'",
+            &name,
+            "' was defined without a setter",
+        ),
+        (Verb::Write, PrivateFault::NotWritable, Some(name)) => error_wrap(
+            ErrorKind::TypeError,
+            "Private method '",
+            &name,
+            "' is not writable",
+        ),
+        (Verb::Has, PrivateFault::NoBrand, Some(name)) => {
+            let text = value_text(vm, target);
+            error_parts(
+                ErrorKind::TypeError,
+                &[
+                    "Cannot use 'in' operator to search for '",
+                    name.as_str(),
+                    "' in ",
+                    text.as_str(),
+                ],
+            )
         }
-        (Verb::Write, PrivateFault::NoSetter, Some(name)) => {
-            format!("'{name}' was defined without a setter")
+        (Verb::Has, PrivateFault::NoBrand, None) => {
+            let text = value_text(vm, target);
+            error_wrap(
+                ErrorKind::TypeError,
+                "Cannot use 'in' operator to search for a private name in ",
+                &text,
+                "",
+            )
         }
-        (Verb::Write, PrivateFault::NotWritable, Some(name)) => {
-            format!("Private method '{name}' is not writable")
-        }
-        (Verb::Has, PrivateFault::NoBrand, Some(name)) => format!(
-            "Cannot use 'in' operator to search for '{name}' in {}",
-            value_text(vm, target)
-        ),
-        (Verb::Has, PrivateFault::NoBrand, None) => format!(
-            "Cannot use 'in' operator to search for a private name in {}",
-            value_text(vm, target)
-        ),
-        (verb, fault, _) => present_fault_text(fault, verb).to_owned(),
+        (verb, fault, _) => error(ErrorKind::TypeError, present_fault_text(fault, verb)),
     }
 }
 
@@ -145,8 +174,11 @@ fn member_name(vm: &mut Vm, instr_pc: u32) -> Option<String> {
 }
 
 fn private_name_text(atoms: &AtomTable, atom: Atom) -> String {
-    let raw = atoms.resolve(atom).unwrap_or("");
-    format!("#{}", raw.trim_start_matches('#'))
+    let raw = atoms.resolve(atom).unwrap_or("").trim_start_matches('#');
+    let mut text = String::with_capacity(raw.len() + 1);
+    text.push('#');
+    text.push_str(raw);
+    text
 }
 
 #[cfg(test)]

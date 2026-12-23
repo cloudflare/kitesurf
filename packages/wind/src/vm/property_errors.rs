@@ -7,32 +7,52 @@
 use crate::atom::Atom;
 use crate::builtins::describe::{source_text, value_text};
 use crate::builtins::object::own_entry;
-use crate::error::JsError;
+use crate::error::{ErrorKind, JsError, error_parts, error_wrap};
 use crate::value::Value;
 
 use super::Vm;
-use super::property::type_error;
 
 /// The error for a write to a property that `target` has or inherits and that takes no value.
 pub(crate) fn read_only(vm: &Vm, target: Value, atom: Atom) -> JsError {
     let key = key_text(vm, atom);
     let text = owner_text(vm, target);
     if has_only_getter(vm, target, atom) {
-        return type_error(&format!(
-            "Cannot set property {key} of {text} which has only a getter"
-        ));
+        return error_parts(
+            ErrorKind::TypeError,
+            &[
+                "Cannot set property ",
+                key.as_str(),
+                " of ",
+                text.as_str(),
+                " which has only a getter",
+            ],
+        );
     }
     let kind = type_name(vm, target);
-    type_error(&format!(
-        "Cannot assign to read only property '{key}' of {kind} '{text}'"
-    ))
+    error_parts(
+        ErrorKind::TypeError,
+        &[
+            "Cannot assign to read only property '",
+            key.as_str(),
+            "' of ",
+            kind,
+            " '",
+            text.as_str(),
+            "'",
+        ],
+    )
 }
 
 pub(crate) fn not_extensible(vm: &Vm, atom: Atom) -> JsError {
     let key = key_text(vm, atom);
-    type_error(&format!(
-        "Cannot add property {key}, object is not extensible"
-    ))
+    error_parts(
+        ErrorKind::TypeError,
+        &[
+            "Cannot add property ",
+            key.as_str(),
+            ", object is not extensible",
+        ],
+    )
 }
 
 pub(crate) fn not_deletable(vm: &Vm, target: Value, atom: Atom) -> JsError {
@@ -43,39 +63,69 @@ pub(crate) fn not_deletable(vm: &Vm, target: Value, atom: Atom) -> JsError {
         return refused_by_proxy(vm, "deleteProperty", atom);
     }
     let (key, text) = (key_text(vm, atom), owner_text(vm, target));
-    type_error(&format!("Cannot delete property '{key}' of {text}"))
+    error_parts(
+        ErrorKind::TypeError,
+        &[
+            "Cannot delete property '",
+            key.as_str(),
+            "' of ",
+            text.as_str(),
+        ],
+    )
 }
 
 pub(crate) fn refused_by_proxy(vm: &Vm, trap: &str, atom: Atom) -> JsError {
     let key = key_text(vm, atom);
-    type_error(&format!(
-        "'{trap}' on proxy: trap returned falsish for property '{key}'"
-    ))
+    error_parts(
+        ErrorKind::TypeError,
+        &[
+            "'",
+            trap,
+            "' on proxy: trap returned falsish for property '",
+            key.as_str(),
+            "'",
+        ],
+    )
 }
 
 /// The error for a new property on a string, number or other primitive.
 pub(super) fn on_primitive(vm: &Vm, target: Value, atom: Atom) -> JsError {
     let (key, kind) = (key_text(vm, atom), type_name(vm, target));
     let text = value_text(vm, target);
-    type_error(&format!(
-        "Cannot create property '{key}' on {kind} '{text}'"
-    ))
+    error_parts(
+        ErrorKind::TypeError,
+        &[
+            "Cannot create property '",
+            key.as_str(),
+            "' on ",
+            kind,
+            " '",
+            text.as_str(),
+            "'",
+        ],
+    )
 }
 
 /// The error for a class that extends `heritage`, which cannot construct.
 pub(super) fn not_a_base_class(vm: &Vm, heritage: Value) -> JsError {
     let text = owner_text(vm, heritage);
-    type_error(&format!(
-        "Class extends value {text} is not a constructor or null"
-    ))
+    error_wrap(
+        ErrorKind::TypeError,
+        "Class extends value ",
+        &text,
+        " is not a constructor or null",
+    )
 }
 
 /// The error for a class whose base has the `prototype` that is no object.
 pub(super) fn base_without_prototype(vm: &Vm, prototype: Value) -> JsError {
     let text = value_text(vm, prototype);
-    type_error(&format!(
-        "Class extends value does not have valid prototype property {text}"
-    ))
+    error_wrap(
+        ErrorKind::TypeError,
+        "Class extends value does not have valid prototype property ",
+        &text,
+        "",
+    )
 }
 
 fn key_text(vm: &Vm, atom: Atom) -> String {
