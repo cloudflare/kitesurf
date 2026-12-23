@@ -24,6 +24,7 @@ async function bootBundleAndCollectGlobals(
 ): Promise<Record<string, unknown>> {
   const bundle = buildScriptBundle(descriptors, { cdpDebug: options.cdpDebug === true });
   const moduleUrls = bundle.moduleScriptUrls;
+  const deferAfterModule = bundle.deferAfterModule;
   const hasPreNav = !!bundle.preNavSource;
   const hasRegular = !!bundle.classicRegularSource;
   const hasAsync = !!bundle.classicAsyncSource;
@@ -63,6 +64,7 @@ __ks_is.pushException = function (err, opts) {
 
 const globalsToCollect = ${JSON.stringify(globalsToCollect)};
 const moduleUrls = ${JSON.stringify(moduleUrls)};
+const deferAfterModule = ${JSON.stringify(deferAfterModule)};
 const hasPreNav = ${JSON.stringify(hasPreNav)};
 const hasRegular = ${JSON.stringify(hasRegular)};
 const hasAsync = ${JSON.stringify(hasAsync)};
@@ -84,17 +86,24 @@ const runPromise = (async () => {
     await run();
   }
   // Run regular classic scripts.
+  let deferSteps = [];
   if (hasRegular) {
     const mod = await import("./__ks_user_classic_regular.js");
+    const rawDeferSteps = (mod && mod.default && mod.default.deferSteps) || mod.deferSteps;
+    if (Array.isArray(rawDeferSteps)) deferSteps = rawDeferSteps;
     const run = (mod && mod.default && mod.default.run) || mod.run;
     if (typeof run !== "function") {
       throw new Error("classic-regular: no run() export");
     }
     await run();
   }
-  // Run module scripts in document order.
-  for (const url of moduleUrls) {
-    await dynamicImport(url);
+  // Run module scripts and interleaved defer classic batches in document order.
+  for (let i = 0; i < moduleUrls.length; i++) {
+    await dynamicImport(moduleUrls[i]);
+    const stepIndex = deferAfterModule[i];
+    if (stepIndex !== undefined && typeof deferSteps[stepIndex] === "function") {
+      await deferSteps[stepIndex]();
+    }
   }
   // Run async classic scripts.
   if (hasAsync) {
@@ -521,5 +530,159 @@ describe("classic script lifecycle and scan edge cases", () => {
     );
     expect(globals.__helper).toEqual({ kind: "number", value: 1 });
     expect(globals.__afterDesync).toEqual({ kind: "number", value: 1 });
+  });
+});
+
+describe("interleaved defer and module runtime order", () => {
+  it("runs a module script before a following defer classic script", async () => {
+    const globals = await bootBundleAndCollectGlobals(
+      [
+        module_(`
+          globalThis.__log = (globalThis.__log || []).concat(["module-boot"]);
+          globalThis.__bootApi = { label: () => "ready" };
+        `),
+        classic("", {
+          src: "/bridge.js",
+          defer: true,
+          prefetchedSource: `
+            globalThis.__log.push("defer-bridge:" + globalThis.__bootApi.label());
+          `,
+        }),
+      ],
+      ["__log"],
+    );
+    expect(globals.__log).toEqual({
+      kind: "object",
+      value: ["module-boot", "defer-bridge:ready", "load:/bridge.js"],
+    });
+  });
+
+  it("runs blocking classics first, then interleaved defer and module scripts", async () => {
+    const globals = await bootBundleAndCollectGlobals(
+      [
+        classic('globalThis.__log = ["classic-1"];'),
+        classic("", {
+          src: "/d1.js",
+          defer: true,
+          prefetchedSource: 'globalThis.__log.push("defer-1");',
+        }),
+        module_('globalThis.__log.push("module-1");'),
+        classic('globalThis.__log.push("classic-2");'),
+        classic("", {
+          src: "/d2.js",
+          defer: true,
+          prefetchedSource: 'globalThis.__log.push("defer-2");',
+        }),
+        classic("", {
+          src: "/d3.js",
+          defer: true,
+          prefetchedSource: 'globalThis.__log.push("defer-3");',
+        }),
+        module_('globalThis.__log.push("module-2");'),
+        classic("", {
+          src: "/d4.js",
+          defer: true,
+          prefetchedSource: 'globalThis.__log.push("defer-4");',
+        }),
+      ],
+      ["__log"],
+    );
+    expect(globals.__log).toEqual({
+      kind: "object",
+      value: [
+        "classic-1",
+        "classic-2",
+        "defer-1",
+        "load:/d1.js",
+        "module-1",
+        "defer-2",
+        "load:/d2.js",
+        "defer-3",
+        "load:/d3.js",
+        "module-2",
+        "defer-4",
+        "load:/d4.js",
+      ],
+    });
+  });
+
+  it("shares top-level lexical bindings across regular and interleaved defer scripts", async () => {
+    const globals = await bootBundleAndCollectGlobals(
+      [
+        classic(`
+          let sharedLet = 10;
+          const sharedConst = "ok";
+          function sharedFn(n) { return sharedLet + n; }
+        `),
+        module_(`
+          globalThis.__sawBeforeDefer = {
+            sharedLet: globalThis.sharedLet,
+            deferLetType: typeof globalThis.deferLet,
+          };
+        `),
+        classic("", {
+          src: "/d.js",
+          defer: true,
+          prefetchedSource: `
+            let deferLet = sharedFn(5);
+            sharedLet = 20;
+            globalThis.__fromDefer = { sharedLet, sharedConst, deferLet };
+          `,
+        }),
+        module_(`
+          globalThis.__sawAfterDefer = {
+            sharedLet: globalThis.sharedLet,
+            deferLet: globalThis.deferLet,
+          };
+        `),
+      ],
+      ["__sawBeforeDefer", "__fromDefer", "__sawAfterDefer"],
+    );
+    expect(globals.__sawBeforeDefer).toEqual({
+      kind: "object",
+      value: { sharedLet: 10, deferLetType: "undefined" },
+    });
+    expect(globals.__fromDefer).toEqual({
+      kind: "object",
+      value: { sharedLet: 20, sharedConst: "ok", deferLet: 15 },
+    });
+    expect(globals.__sawAfterDefer).toEqual({
+      kind: "object",
+      value: { sharedLet: 20, deferLet: 15 },
+    });
+  });
+
+  it("isolates a throwing interleaved defer script from later modules and defers", async () => {
+    const globals = await bootBundleAndCollectGlobals(
+      [
+        module_('globalThis.__log = ["m1"];'),
+        classic("", {
+          src: "/boom.js",
+          defer: true,
+          prefetchedSource: 'globalThis.__log.push("boom"); throw new Error("defer boom");',
+        }),
+        module_('globalThis.__log.push("m2");'),
+        classic("", {
+          src: "/after.js",
+          defer: true,
+          prefetchedSource: 'globalThis.__log.push("after");',
+        }),
+      ],
+      ["__log", "__pushedExceptions"],
+    );
+    expect(globals.__log).toEqual({
+      kind: "object",
+      value: ["m1", "boom", "load:/boom.js", "m2", "after", "load:/after.js"],
+    });
+    expect(globals.__pushedExceptions).toEqual({
+      kind: "object",
+      value: [
+        {
+          message: "defer boom",
+          scriptId: "bundle:classic-regular",
+          url: "/boom.js",
+        },
+      ],
+    });
   });
 });
