@@ -5,9 +5,8 @@
 //! The painted box and legend gap of an HTML `<fieldset>` with a rendered `<legend>`.
 
 use wave_dom::Document;
-use wave_layout::fragment::{Fragment, FragmentTree};
 use wave_layout::geometry::PhysicalRect;
-use wave_layout::FragmentId;
+use wave_layout::view::{LayoutView, Piece, Rounded};
 
 /// The fieldset's adjusted paint bounds and the rectangle the border skips for the legend.
 pub struct FieldsetPaint {
@@ -15,22 +14,20 @@ pub struct FieldsetPaint {
     pub gap: PhysicalRect,
 }
 
-/// Compute the fieldset paint bounds and legend gap from its own child fragments.
+/// Compute the fieldset paint bounds and legend gap from its own child pieces.
 pub fn fieldset_paint(
     doc: &Document,
-    fragments: &FragmentTree,
-    fieldset_frag: FragmentId,
-    frag: &Fragment,
+    view: LayoutView,
+    piece: Piece,
     bounds: PhysicalRect,
 ) -> Option<FieldsetPaint> {
-    let node = frag.node_id?;
+    let node = view.node(piece)?;
     let el = doc.element(node)?;
     if !el.ns.is_html() || &*el.local_name != "fieldset" {
         return None;
     }
-    let legend = fragments.children(fieldset_frag).find_map(|child_id| {
-        let child = fragments.get(child_id)?;
-        let legend_node = child.node_id?;
+    let legend = view.children(piece).find_map(|child| {
+        let legend_node = view.node(child)?;
         let legend_el = doc.element(legend_node)?;
         if !legend_el.ns.is_html() || &*legend_el.local_name != "legend" {
             return None;
@@ -43,13 +40,14 @@ pub fn fieldset_paint(
             .unwrap_or(true);
         in_flow.then_some(child)
     })?;
+    let Rounded(legend_border) = view.border_box(legend)?;
     let legend_rect = PhysicalRect {
-        x: bounds.x + legend.border_rect.x,
-        y: bounds.y + legend.border_rect.y,
-        width: legend.border_rect.width,
-        height: legend.border_rect.height,
+        x: bounds.x + legend_border.x,
+        y: bounds.y + legend_border.y,
+        width: legend_border.width,
+        height: legend_border.height,
     };
-    let border_top = frag.border(fragments).top;
+    let border_top = view.edges(piece)?.border.top;
     let inset = ((legend_rect.height - border_top) * 0.5).max(0.0);
     let painted = PhysicalRect {
         x: bounds.x,

@@ -1305,8 +1305,9 @@ fn paint_fragment_entry<S: PaintSink>(
         }
         return;
     }
-    let fieldset_paint =
-        fieldset::fieldset_paint(doc, fragments, entry.fragment_id, frag, full_bounds);
+    let view = LayoutView::for_paint(fragments);
+    let piece = view.piece(entry.fragment_id);
+    let fieldset_paint = fieldset::fieldset_paint(doc, view, piece, full_bounds);
     let bounds = fieldset_paint
         .as_ref()
         .map_or(full_bounds, |paint| paint.bounds);
