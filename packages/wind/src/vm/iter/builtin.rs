@@ -5,11 +5,13 @@
 //! Built-in iterators, advanced without a call of `next` and without a result object. A loop
 //! over an array has no iterator at all: it keeps a position where others keep an object.
 
+use core::num::NonZeroI32;
+
 use super::resume::Step;
 use super::*;
 use crate::builtins::object::own_entry;
 use crate::builtins::{array, collections};
-use crate::compiler::bytecode::ExtOp;
+use crate::compiler::bytecode::{ExtOp, decode_bx};
 use crate::realm::IteratorIds;
 use crate::vm::ic;
 
@@ -100,7 +102,7 @@ fn open(vm: &mut Vm, regs: BuiltinIter) -> bool {
 
 fn open_array(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> bool {
     header.proto == vm.intrinsics.array_proto
-        && own_entry(vm, id, iterator_atom()).is_none()
+        && (header.shape == ShapeId::DENSE_ARRAY || own_entry(vm, id, iterator_atom()).is_none())
         && (is_intact(vm)
             || (creates_iterators(vm)
                 && inherits_no_return(vm, vm.intrinsics.array_iterator.proto)))
@@ -156,7 +158,7 @@ pub(super) fn is_plain_array(vm: &mut Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
     header.kind == ObjectKind::Array
         && header.proto == vm.intrinsics.array_proto
-        && own_entry(vm, id, iterator_atom()).is_none()
+        && (header.shape == ShapeId::DENSE_ARRAY || own_entry(vm, id, iterator_atom()).is_none())
         && (is_intact(vm) || creates_iterators(vm))
 }
 
@@ -441,4 +443,103 @@ pub(crate) fn iterator_ids(vm: &Vm, proto: ObjectId) -> IteratorIds {
         proto: Some(proto),
         next,
     }
+}
+
+/// Opens an untouched dense array cursor without `exec_ext` or `own_entry` lookup.
+/// Returns the jump distance past the fallback, or `None` for any other iterable.
+#[inline]
+pub(in crate::vm) fn open_array_fast(
+    vm: &mut Vm,
+    base: usize,
+    word: u32,
+    payload: u32,
+) -> Option<NonZeroI32> {
+    let arg0 = decode_bx(word);
+    let source = *vm.regs.get(base + usize::from(arg0 as u8))?;
+    let id = source.as_object()?;
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Array
+        || header.shape != ShapeId::DENSE_ARRAY
+        || header.proto != vm.intrinsics.array_proto
+        || !is_intact(vm)
+    {
+        return None;
+    }
+    let iter_slot = base + usize::from(arg0 >> 8);
+    let step = NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32)?;
+    if iter_slot + 1 >= vm.regs.len() {
+        return None;
+    }
+    vm.regs[iter_slot] = Value::from_i32(0);
+    vm.regs[iter_slot + 1] = source;
+    Some(step)
+}
+
+/// Skips `IteratorClose` for an active array cursor when no `return` method exists.
+/// Falls back to `exec_ext` when prototypes changed or the iterator is not an array.
+#[inline]
+pub(in crate::vm) fn skip_close_array_fast(
+    vm: &mut Vm,
+    base: usize,
+    word: u32,
+    payload: u32,
+) -> Option<NonZeroI32> {
+    let iter_slot = base + usize::from(decode_bx(word) >> 8);
+    let pos = vm.regs.get(iter_slot)?.as_i32()?;
+    if pos < 0 || !is_intact(vm) {
+        return None;
+    }
+    NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32)
+}
+
+/// Steps a packed array cursor straight from dispatch without `exec_ext` or `Result`.
+/// Holes, sparse arrays, dict-shaped lengths, and other iterators fall back to `exec_ext`.
+#[inline(never)]
+pub(in crate::vm) fn step_array_iter(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
+    let arg0 = decode_bx(word);
+    let base = vm.top_reg_base();
+    let iter_slot = base + usize::from(arg0 >> 8);
+    let pair = vm.regs.get(iter_slot..iter_slot + 2)?;
+    let pos = pair[0].as_i32()?;
+    if pos < 0 {
+        return None;
+    }
+    let id = pair[1].as_object()?;
+    let index = pos as usize;
+    let item = match vm
+        .heap
+        .elements_of(id)
+        .and_then(|eid| vm.heap.elements.get(eid))
+    {
+        Some(ElementsKind::PackedI32(data)) => data.get(index).map(|&v| Value::from_i32(v)),
+        Some(ElementsKind::PackedF64(data)) => data.get(index).map(|&v| Value::from_f64(v)),
+        Some(ElementsKind::PackedValues(data)) => match data.get(index) {
+            Some(&v) if !v.is_empty() => Some(v),
+            Some(_) => return None,
+            None => None,
+        },
+        Some(ElementsKind::Empty) | None => None,
+        Some(ElementsKind::Sparse(_)) => return None,
+    };
+    let val_slot = base + usize::from(arg0 as u8);
+    let step = NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32)?;
+    if let Some(value) = item {
+        if val_slot >= vm.regs.len() {
+            return None;
+        }
+        vm.regs[iter_slot] = Value::from_i32(pos.saturating_add(1));
+        vm.regs[val_slot] = value;
+        return Some(step);
+    }
+    if vm.heap.kind_of(id) != ObjectKind::Array
+        || vm.heap.shape_of(id) == ShapeId::DICT
+        || val_slot >= vm.regs.len()
+        || iter_slot + 2 >= vm.regs.len()
+    {
+        return None;
+    }
+    vm.regs[iter_slot] = Value::from_i32(pos.saturating_add(1));
+    vm.regs[val_slot] = Value::UNDEFINED;
+    vm.regs[iter_slot + 2] = Value::TRUE;
+    Some(step)
 }

@@ -1093,6 +1093,12 @@ impl Vm {
                             }
                             _ => {}
                         }
+                    } else if op_byte == ExtOp::IterStep as u8
+                        && let Some(step) =
+                            super::iter::builtin::step_array_iter(self, word, payload)
+                    {
+                        pc = ipc.wrapping_offset(step.get() as isize);
+                        continue;
                     }
                     let at = pin.index(ipc);
                     match with_registers!(

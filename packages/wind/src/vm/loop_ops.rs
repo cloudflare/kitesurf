@@ -37,7 +37,9 @@ const fn set_of(ops: &[ExtOp]) -> u64 {
 /// takes the same code there however many it has.
 #[inline(always)]
 pub(super) fn runs_in_loop(op: u8) -> bool {
-    op < 64 && (IN_LOOP >> op) & 1 != 0
+    (op < 64 && (IN_LOOP >> op) & 1 != 0)
+        || op == ExtOp::IterOpen as u8
+        || op == ExtOp::IterSkipClose as u8
 }
 
 /// Runs an instruction without the way through `exec_ext`, which does more than most of these.
@@ -46,6 +48,12 @@ pub(super) fn runs_in_loop(op: u8) -> bool {
 pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
     let op = decode_a(word);
     let base = vm.top_reg_base();
+    if op == ExtOp::IterOpen as u8 {
+        return iter::builtin::open_array_fast(vm, base, word, payload);
+    }
+    if op == ExtOp::IterSkipClose as u8 {
+        return iter::builtin::skip_close_array_fast(vm, base, word, payload);
+    }
     if op == ExtOp::ForInStart as u8 {
         let dst = decode_bx(word) as u8;
         return iter::for_in_start_fast(vm, base, dst, payload as u8).then_some(STEP_TWO);

@@ -54,7 +54,7 @@ fn state_root_values(state: &IteratorState) -> Vec<Value> {
 }
 mod async_fn;
 mod async_gen;
-mod builtin;
+pub(super) mod builtin;
 pub(crate) use builtin::{
     ARRAY_CONCAT_INTACT, ARRAY_SPECIES_INTACT, advance_builtin, array_concat_intact,
     array_species_intact, is_intact as arrays_are_intact, iterator_ids,
