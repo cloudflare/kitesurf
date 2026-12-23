@@ -765,8 +765,9 @@ impl Vm {
         for &arg in args {
             self.root_temp(arg);
         }
-        call::push_entry_frame(self, chunk, this, args)?;
+        let outcome = call::push_entry_frame(self, chunk, this, args);
         self.exit_roots(base);
+        outcome?;
         self.run_to_completion(host)
     }
 
@@ -910,16 +911,22 @@ pub struct VmRunGuard<'a> {
     vm: &'a mut Vm,
     frames_len: usize, // without the frames that the guarded code pushes
     handle_len: usize,
+    root_len: usize,
+    root_frames: usize,
     armed: bool,
 }
 
 impl<'a> VmRunGuard<'a> {
     fn new(vm: &'a mut Vm, frames_len: usize) -> Self {
         let handle_len = vm.handle_stack.len();
+        let root_len = vm.heap.roots.len();
+        let root_frames = vm.heap.roots.frame_len();
         Self {
             vm,
             frames_len,
             handle_len,
+            root_len,
+            root_frames,
             armed: true,
         }
     }
@@ -947,6 +954,7 @@ impl Drop for VmRunGuard<'_> {
         // got its own in the middle of those.
         self.vm.drop_unused_registers();
         self.vm.handle_stack.truncate(self.handle_len);
+        self.vm.heap.roots.restore(self.root_len, self.root_frames);
         self.vm.clear_pending();
     }
 }

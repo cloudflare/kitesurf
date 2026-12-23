@@ -228,6 +228,7 @@ pub(super) fn for_each_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value, f:
     vm.root_temp(iterator);
     let outcome = (|| -> R<()> {
         let next = iterator_next(vm, host, iterator)?;
+        vm.root_temp(next);
         loop {
             vm.charge_work(NATIVE_WORK_PER_STEP)?;
             let Some(value) = iterator_step_value(vm, host, iterator, next)? else { return Ok(()); };
@@ -337,6 +338,7 @@ fn weak_map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
                 "WeakMap set method is not callable",
             ));
         }
+        vm.root_temp(adder);
         for_each_iterable(vm, host, iterable, |vm, host, entry| {
             if entry.as_object().is_none() {
                 return Err(err(
@@ -431,6 +433,7 @@ fn weak_set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
                 "WeakSet add method is not callable",
             ));
         }
+        vm.root_temp(adder);
         for_each_iterable(vm, host, iterable, |vm, host, value| {
             vm.call_value(adder, set, &[value], host)?;
             Ok(())

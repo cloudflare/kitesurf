@@ -195,6 +195,7 @@ pub(super) fn fill_set(
     if !is_callable_value(vm, adder) {
         return Err(err(ErrorKind::TypeError, "Set add method is not callable"));
     }
+    vm.root_temp(adder);
     if !is_native_fn(vm, adder, native_add) {
         return for_each_iterable(vm, host, iterable, |vm, host, value| {
             vm.call_value(adder, set, &[value], host)?;
@@ -290,6 +291,7 @@ pub(super) fn fill_map(
     if !is_callable_value(vm, adder) {
         return Err(err(ErrorKind::TypeError, "Map set method is not callable"));
     }
+    vm.root_temp(adder);
     let direct = is_native_fn(vm, adder, native_set)
         .then(|| map.as_object().map(|id| vm.heap.header(id).payload as u32))
         .flatten();

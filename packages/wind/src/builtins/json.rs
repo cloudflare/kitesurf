@@ -271,6 +271,10 @@ fn internalize_value(
             }
         } else {
             let raw_keys = own_enumerable_keys(vm, host, value)?;
+            // key_string and the reviver can collect, so root the keys first.
+            for &key in &raw_keys {
+                vm.root_temp(key);
+            }
             let proxy = value.as_object().is_some_and(|id| {
                 let header = vm.heap.header(id);
                 header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY
@@ -619,15 +623,20 @@ fn serialize_object(
         list
     } else {
         let raw = own_enumerable_keys(vm, host, value)?;
+        // Getters, toJSON and the replacer can collect, so root every key first.
+        for &key in &raw {
+            vm.root_temp(key);
+        }
         let mut keys = Vec::with_capacity(raw.len());
         for key in raw {
-            keys.push(key_string(vm, host, key)?);
+            let key = key_string(vm, host, key)?;
+            vm.root_temp(key);
+            keys.push(key);
         }
         keys
     };
     let mut members: Vec<String> = Vec::new();
     for key in keys {
-        vm.root_temp(key);
         let Some(serialized) = serialize_property(vm, host, state, key, value, depth + 1)? else {
             continue;
         };

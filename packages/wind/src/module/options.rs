@@ -49,24 +49,34 @@ fn module_options_type(vm: &mut Vm, host: Host<'_>, options: Value) -> Res<Optio
         ));
     }
     let keys = own_enumerable_keys(vm, host, with)?;
-    let mut mod_type = None;
-    for key in keys {
-        let Some(key_id) = key.as_string() else {
-            continue;
-        };
-        let key_text = vm.heap.strings.to_rust_string_lossy(key_id);
-        let atom = vm.atoms.intern(&key_text);
-        let value = get_property(vm, host, with, atom)?;
-        let Some(value_id) = value.as_string() else {
-            return Err(JsError::new(
-                ErrorKind::TypeError,
-                "import attribute value must be a string",
-            ));
-        };
-        let value_text = vm.heap.strings.to_rust_string_lossy(value_id);
-        if key_text == "type" {
-            mod_type = Some(value_text);
-        }
+    let base = vm.enter_roots();
+    vm.root_temp(with);
+    // A getter on the attributes can collect, so root the keys before reading them.
+    for &key in &keys {
+        vm.root_temp(key);
     }
-    Ok(mod_type)
+    let outcome = (|| -> Res<Option<String>> {
+        let mut mod_type = None;
+        for &key in &keys {
+            let Some(key_id) = key.as_string() else {
+                continue;
+            };
+            let key_text = vm.heap.strings.to_rust_string_lossy(key_id);
+            let atom = vm.atoms.intern(&key_text);
+            let value = get_property(vm, host, with, atom)?;
+            let Some(value_id) = value.as_string() else {
+                return Err(JsError::new(
+                    ErrorKind::TypeError,
+                    "import attribute value must be a string",
+                ));
+            };
+            let value_text = vm.heap.strings.to_rust_string_lossy(value_id);
+            if key_text == "type" {
+                mod_type = Some(value_text);
+            }
+        }
+        Ok(mod_type)
+    })();
+    vm.exit_roots(base);
+    outcome
 }

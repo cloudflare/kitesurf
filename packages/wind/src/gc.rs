@@ -93,6 +93,17 @@ impl RootStack {
         crate::heap::trim_list(&mut self.values);
     }
 
+    /// Returns the number of open root frames.
+    pub fn frame_len(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Restores the values and frames to a snapshot taken at `len` values and `frames` frames.
+    pub fn restore(&mut self, len: usize, frames: usize) {
+        self.values.truncate(len);
+        self.frames.truncate(frames);
+    }
+
     /// Records a new root frame and returns its base depth.
     pub fn push_frame(&mut self) -> usize {
         let base = self.values.len();

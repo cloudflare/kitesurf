@@ -780,16 +780,24 @@ pub fn own_enumerable_keys(
     if is_proxy_object(header) {
         normalize_proxy(vm, id, header);
         let candidates = proxy::proxy_own_keys(vm, host, id)?;
-        let mut out = Vec::with_capacity(candidates.len());
-        for key in candidates {
+        let base = vm.enter_roots();
+        // get_own_property_desc runs proxy traps, so every candidate must stay alive.
+        for &key in &candidates {
             vm.root_temp(key);
-            if let Some(desc) = get_own_property_desc(vm, host, target, key)?
-                && desc.enumerable.unwrap_or(false)
-            {
-                out.push(key);
-            }
         }
-        return Ok(out);
+        let outcome = (|| -> Result<Vec<Value>, JsError> {
+            let mut out = Vec::with_capacity(candidates.len());
+            for &key in &candidates {
+                if let Some(desc) = get_own_property_desc(vm, host, target, key)?
+                    && desc.enumerable.unwrap_or(false)
+                {
+                    out.push(key);
+                }
+            }
+            Ok(out)
+        })();
+        vm.exit_roots(base);
+        return outcome;
     }
     boxed_string::store_characters(vm, id);
     let header = vm.heap.header(id);
@@ -907,9 +915,11 @@ pub fn own_enumerable_keys(
 }
 #[rustfmt::skip]
 fn host_enumerable_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, header: ObjHeader) -> Result<Vec<Value>, JsError> {
-    let handle = header.host_handle(); let all_keys = host.host_own_keys(vm, handle)?; let base = vm.enter_roots(); let mut out = Vec::new();
-    for key in all_keys { if !key.is_string() { continue; } vm.root_temp(key); if let Some(desc) = host.host_get_own_prop_desc(vm, handle, key)? && desc.enumerable == Some(true) { out.push(key); } }
-    vm.exit_roots(base); Ok(out)
+    let handle = header.host_handle(); let all_keys = host.host_own_keys(vm, handle)?; let base = vm.enter_roots(); for &key in &all_keys { vm.root_temp(key); }
+    let outcome = (|| -> Result<Vec<Value>, JsError> { let mut out = Vec::new();
+        for &key in &all_keys { if !key.is_string() { continue; }
+            if let Some(desc) = host.host_get_own_prop_desc(vm, handle, key)? && desc.enumerable == Some(true) { out.push(key); } }
+        Ok(out) })(); vm.exit_roots(base); outcome
 }
 #[rustfmt::skip]
 pub(super) fn closure_has_prototype(vm: &Vm, header: ObjHeader) -> bool {

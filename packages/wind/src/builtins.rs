@@ -535,8 +535,10 @@ fn object_assign(
                 continue;
             }
             let keys = crate::vm::own_enumerable_keys(vm, host, source)?;
-            for key in keys {
+            for &key in &keys {
                 vm.root_temp(key);
+            }
+            for key in keys {
                 let value = crate::vm::get_element(vm, host, source, key)?;
                 vm.root_temp(value);
                 let atom = ops::value_to_atom(vm, host, key)?;

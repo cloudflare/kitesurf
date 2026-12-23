@@ -676,6 +676,8 @@ fn concat_store(
             if hole {
                 values.push(Value::EMPTY);
             } else {
+                // A later getter can collect before make_array_owned roots the list.
+                vm.root_temp(value);
                 values.push(value);
             }
         }

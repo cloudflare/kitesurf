@@ -29,6 +29,9 @@ pub(crate) fn prepare_namespace(
         }
     };
     let mut info = ModuleStaticInfo::default();
+    for &key in &keys {
+        vm.root_temp(key);
+    }
     for key in keys {
         let Some(id) = key.as_string() else { continue };
         let name = vm.heap.strings.to_rust_string_lossy(id);
