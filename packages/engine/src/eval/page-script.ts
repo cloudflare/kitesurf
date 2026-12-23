@@ -97,6 +97,7 @@ export const PAGE_SCRIPT_COMPAT_FLAGS: readonly string[] = [
   "no_nodejs_compat",
   "no_nodejs_compat_v2",
   "pipe_to_backward_propagation",
+  "pedantic_wpt",
 ];
 
 // workerd's local-only, experimental flag that lets a Worker generate code from strings. The
