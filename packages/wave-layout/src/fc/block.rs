@@ -1355,8 +1355,8 @@ mod inner {
             has_lines && self.exclusions.settle(plan.top_strut.sum())
         }
 
-        /// Before a child that a forced break puts in a new column: the margins above stay behind in
-        /// the last column, and only the ones of the child count at the top of the new one.
+        /// Before a child that a forced break puts in a new column: the margins above stay in the
+        /// last column, and only the ones of the child count at the top of the new one.
         fn start_forced_column(&mut self, child: BoxId) {
             let is_first = self.cursor == 0.0 && self.pending.sum() == 0.0;
             if self.span_inline.is_none() || self.collapse_top_open || is_first {

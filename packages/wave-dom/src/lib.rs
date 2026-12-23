@@ -2720,7 +2720,7 @@ impl Document {
         let old_name = fragment_key
             .and_then(|_| self.attr(node, &local))
             .map(str::to_owned);
-        // A link that gets the value it has keeps its sheet, or its load handler would load it again.
+        // A link that gets the value it has keeps its sheet: its load handler may set rel again.
         let changes_sheet = ns == NamespaceId::None
             && matches!(&*local, "href" | "rel" | "disabled")
             && self.is_html_tag(node, "link")

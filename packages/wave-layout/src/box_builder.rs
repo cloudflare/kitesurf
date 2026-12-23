@@ -899,17 +899,15 @@ impl Builder<'_> {
             if let Some(id) = self.tree.style_id_for_computed(key) {
                 return id;
             }
-            let style = element_box_style(el, computed);
-            // Elements that were styled one at a time have equal styles at other addresses.
-            let hash = style.hash64();
-            let known = self.tree.find_style_with_hash(&style, hash);
-            let id = known.unwrap_or_else(|| self.tree.push_style_hashed(style, hash));
-            self.tree.cache_computed_style(key, id);
-            id
+            add_element_style(&mut self.tree, el, computed)
         }) {
             return id;
         }
-        let display = default_display_for_element(el);
+        self.default_display_style(default_display_for_element(el))
+    }
+
+    #[inline(never)]
+    fn default_display_style(&mut self, display: DisplayMode) -> StyleId {
         if let Some(&id) = self.default_display_cache.get(&display) {
             return id;
         }
@@ -923,6 +921,7 @@ impl Builder<'_> {
 
     /// An inline image that shows text is an inline-block so its icon can float beside the text,
     /// and its width and height attributes no longer size the box. The text is never in columns.
+    #[inline(never)]
     fn alt_text_style(&mut self, base: StyleId) -> StyleId {
         if let Some(&cached) = self.alt_text_style_cache.get(&base) {
             return cached;
@@ -2451,6 +2450,18 @@ pub(crate) fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> Styl
     cloned.aspect_ratio = None;
     let id = tree.push_style(cloned);
     tree.cache_inline_text_style(base_id, id);
+    id
+}
+
+/// Kept out of the recursion over the elements, so deep trees use less stack.
+#[inline(never)]
+fn add_element_style(tree: &mut BoxTree, el: &ElementData, computed: &ComputedValues) -> StyleId {
+    let style = element_box_style(el, computed);
+    // Elements that were styled one at a time have equal styles at other addresses.
+    let hash = style.hash64();
+    let known = tree.find_style_with_hash(&style, hash);
+    let id = known.unwrap_or_else(|| tree.push_style_hashed(style, hash));
+    tree.cache_computed_style(computed as *const _ as usize, id);
     id
 }
 

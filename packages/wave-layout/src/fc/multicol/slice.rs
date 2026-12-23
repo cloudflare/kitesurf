@@ -1095,9 +1095,15 @@ pub(super) fn split_fragment(
             bottom_children.push(child_id);
         } else {
             top_children.push(child_id);
-            if let Some(continuation) =
-                split_fragment(boxes, tree, (overflow, made), child_id, child_top, cut, axis)
-            {
+            if let Some(continuation) = split_fragment(
+                boxes,
+                tree,
+                (overflow, made),
+                child_id,
+                child_top,
+                cut,
+                axis,
+            ) {
                 if let Some(child) = tree.get_mut(continuation) {
                     axis.shift_continuation(&mut child.border_rect, cut_local);
                 }

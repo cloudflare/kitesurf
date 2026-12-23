@@ -968,6 +968,17 @@ impl FontRegistry {
                 return Some(id);
             }
         }
+        // A face for symbols may have a percent sign or an asterisk, but text takes the one of a
+        // face that has letters too.
+        if ch.is_some_and(|ch| ch.is_ascii_graphic()) {
+            let text_face = self.fallback_families.iter().find_map(|name| {
+                self.best_in_family(name, weight, style, stretch, Some('a'))?;
+                self.best_in_family(name, weight, style, stretch, ch)
+            });
+            if text_face.is_some() {
+                return text_face;
+            }
+        }
         let skip_emoji = options.emoji_presentation == Some(false);
         if let Some(id) = self.fallback_in_list_filtered(
             &self.fallback_families,

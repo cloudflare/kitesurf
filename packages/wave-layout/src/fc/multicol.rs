@@ -10,9 +10,7 @@ use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::OofCandidate;
 use crate::fragment::{ColumnInfo, FragmentPayload, FragmentTree};
 use crate::geometry::{Direction, WritingMode};
-use crate::style_extract::{
-    BoxStyle, BreakValue, ColumnFill, ColumnWrap, FloatSide, PositionKind,
-};
+use crate::style_extract::{BoxStyle, BreakValue, ColumnFill, ColumnWrap, FloatSide, PositionKind};
 use crate::{BoxId, FragmentId};
 
 mod slice;
