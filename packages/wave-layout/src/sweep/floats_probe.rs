@@ -120,6 +120,31 @@ struct Context {
     floats: Floats,
 }
 
+/// The box whose children are being walked.
+struct Parent<'a> {
+    id: BoxId,
+    style: &'a BoxStyle,
+    abs: (f32, f32),
+    content_abs: (f32, f32),
+    inline_bfc: f32,
+    block_bfc: f32,
+    inline: f32,
+    has_lines: bool,
+}
+
+/// One child box with the geometry of the finished layout.
+struct Child<'a> {
+    id: BoxId,
+    style: &'a BoxStyle,
+    frag: FragmentId,
+    rect: PhysicalRect,
+    margin: PhysicalEdges,
+    used: Used,
+    logical_x: f32,
+    logical_y: f32,
+    abs: (f32, f32),
+}
+
 struct Walk<'a> {
     old: OldLayout<'a>,
     by_box: FxHashMap<BoxId, FragmentId>,
@@ -244,43 +269,39 @@ impl<'a> Walk<'a> {
             .fragments
             .get(parent_frag)
             .is_some_and(|f| !self.old.fragments.lines_for(f).is_empty());
+        let parent = Parent {
+            id: parent,
+            style: parent_style,
+            abs: parent_abs,
+            content_abs: parent_content_abs,
+            inline_bfc: parent_inline_bfc,
+            block_bfc: parent_block_bfc,
+            inline: content_inline,
+            has_lines: parent_has_lines,
+        };
         let (mut cursor, mut pending) = (0.0f32, MarginStrut::default());
-        let mut child = self.old.boxes.get(parent).and_then(|node| node.first_child);
+        let mut child = self
+            .old
+            .boxes
+            .get(parent.id)
+            .and_then(|node| node.first_child);
         while let Some(id) = child {
             let next = self.old.boxes.get(id).and_then(|node| node.next_sibling);
             child = next;
-            self.visit(
-                id,
-                parent_style,
-                parent_abs,
-                parent_content_abs,
-                parent_inline_bfc,
-                parent_block_bfc,
-                content_inline,
-                parent_has_lines,
-                &mut cursor,
-                &mut pending,
-                ctx,
-            );
+            self.visit(id, &parent, &mut cursor, &mut pending, ctx);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn visit(
         &mut self,
         id: BoxId,
-        parent_style: &BoxStyle,
-        parent_abs: (f32, f32),
-        parent_content_abs: (f32, f32),
-        parent_inline_bfc: f32,
-        parent_block_bfc: f32,
-        parent_inline: f32,
-        parent_has_lines: bool,
+        parent: &Parent,
         cursor: &mut f32,
         pending: &mut MarginStrut,
         ctx: &mut Context,
     ) {
-        let Some(node) = self.old.boxes.get(id) else {
+        let old = self.old;
+        let Some(node) = old.boxes.get(id) else {
             return;
         };
         if matches!(node.kind, BoxKind::Inline | BoxKind::Text | BoxKind::Ruby) {
@@ -289,10 +310,10 @@ impl<'a> Walk<'a> {
         let Some(frag) = self.by_box.get(&id).copied() else {
             return;
         };
-        let Some(rect) = self.old.exact_rect(frag) else {
+        let Some(rect) = old.exact_rect(frag) else {
             return;
         };
-        let Some(style) = self.old.boxes.style(id) else {
+        let Some(style) = old.boxes.style(id) else {
             return;
         };
         if style.writing_mode != WritingMode::HorizontalTb {
@@ -302,49 +323,44 @@ impl<'a> Walk<'a> {
         if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) {
             return;
         }
-        let abs = (parent_abs.0 + rect.x, parent_abs.1 + rect.y);
-        let used = resolve(style, parent_inline.max(0.0), None);
-        let physical_x = abs.0 - parent_content_abs.0;
-        let local_y = abs.1 - parent_content_abs.1;
-        let local_x = match parent_style.direction {
+        let abs = (parent.abs.0 + rect.x, parent.abs.1 + rect.y);
+        let used = resolve(style, parent.inline.max(0.0), None);
+        let physical_x = abs.0 - parent.content_abs.0;
+        let local_y = abs.1 - parent.content_abs.1;
+        let local_x = match parent.style.direction {
             Direction::Ltr => physical_x,
-            Direction::Rtl => parent_inline - physical_x - rect.width,
+            Direction::Rtl => parent.inline - physical_x - rect.width,
         };
-        let logical_x = parent_inline_bfc + local_x;
-        let logical_y = parent_block_bfc + local_y;
-        let margin = self
-            .old
+        let logical_x = parent.inline_bfc + local_x;
+        let logical_y = parent.block_bfc + local_y;
+        let margin = old
             .fragments
             .get(frag)
-            .map_or_else(Default::default, |f| f.margin(self.old.fragments));
+            .map_or_else(Default::default, |f| f.margin(old.fragments));
         if matches!(style.float, FloatSide::Left | FloatSide::Right) {
-            if parent_has_lines {
+            if parent.has_lines {
                 self.report.floats.refuse("inline");
                 return;
             }
-            self.float(
+            let child = Child {
                 id,
                 style,
                 frag,
-                &rect,
-                &margin,
-                &used,
+                rect,
+                margin,
+                used,
                 logical_x,
                 logical_y,
-                parent_inline_bfc,
-                parent_block_bfc,
-                cursor,
-                pending,
                 abs,
-                ctx,
-            );
+            };
+            self.float(&child, parent, cursor, pending, ctx);
             return;
         }
         let margin_top = margin.top;
         let margin_bottom = margin.bottom;
         let combined = Strut::from(*pending).with(Strut::of(margin_top));
         let flow_before = *cursor + combined.sum();
-        let pre_y_bfc = parent_block_bfc + flow_before;
+        let pre_y_bfc = parent.block_bfc + flow_before;
         let shift_y = used.shift.1;
         let old_y_bfc = logical_y - shift_y;
         let is_bfc = crate::fc::block::establishes_bfc(style, style.is_multicol());
@@ -372,11 +388,11 @@ impl<'a> Walk<'a> {
             } else {
                 pre_y_bfc
             };
-            let start_margin = match parent_style.direction {
+            let start_margin = match parent.style.direction {
                 Direction::Ltr => margin.left,
                 Direction::Rtl => margin.right,
             };
-            let end_margin = match parent_style.direction {
+            let end_margin = match parent.style.direction {
                 Direction::Ltr => margin.right,
                 Direction::Rtl => margin.left,
             };
@@ -389,7 +405,7 @@ impl<'a> Walk<'a> {
             );
             let auto_margins = matches!(style.margin[1], LengthPctAuto::Auto)
                 || matches!(style.margin[3], LengthPctAuto::Auto);
-            let shift_x = match parent_style.direction {
+            let shift_x = match parent.style.direction {
                 Direction::Ltr => used.shift.0,
                 Direction::Rtl => -used.shift.0,
             };
@@ -412,7 +428,7 @@ impl<'a> Walk<'a> {
                 self.report.lines.finish(equal_line);
             }
         }
-        let all = self.old.fragments.collapsed_margin(frag);
+        let all = old.fragments.collapsed_margin(frag);
         if all.is_empty() {
             *cursor = (local_y - shift_y) + rect.height.max(0.0);
             *pending = MarginStrut::default();
@@ -443,24 +459,22 @@ impl<'a> Walk<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn float(
         &mut self,
-        id: BoxId,
-        style: &BoxStyle,
-        frag: FragmentId,
-        rect: &PhysicalRect,
-        margin: &PhysicalEdges,
-        used: &Used,
-        logical_x: f32,
-        logical_y: f32,
-        parent_inline_bfc: f32,
-        parent_block_bfc: f32,
+        child: &Child,
+        parent: &Parent,
         cursor: &f32,
         pending: &MarginStrut,
-        abs: (f32, f32),
         ctx: &mut Context,
     ) {
+        let (id, style, frag, rect, margin, used) = (
+            child.id,
+            child.style,
+            child.frag,
+            &child.rect,
+            &child.margin,
+            &child.used,
+        );
         let margin_box = MarginBox {
             inline: rect.width + margin.left + margin.right,
             block: rect.height + margin.top + margin.bottom,
@@ -471,14 +485,14 @@ impl<'a> Walk<'a> {
             block_start: margin.top,
         };
         let asked = self.report.floats.ask();
-        let flow = parent_block_bfc + *cursor + pending.sum();
+        let flow = parent.block_bfc + *cursor + pending.sum();
         let (x, y) = ctx.floats.place(style, margin_box, flow, 0.0);
         let shift_x = match ctx.direction {
             Direction::Ltr => used.shift.0,
             Direction::Rtl => -used.shift.0,
         };
-        let got = (parent_inline_bfc + x, y);
-        let expected = (logical_x - shift_x, logical_y - used.shift.1);
+        let got = (parent.inline_bfc + x, y);
+        let expected = (child.logical_x - shift_x, child.logical_y - used.shift.1);
         let equal = bits(got.0, expected.0) && bits(got.1, expected.1);
         if asked {
             self.report.floats.finish(equal);
@@ -498,7 +512,7 @@ impl<'a> Walk<'a> {
             return;
         };
         if node.first_child.is_some() {
-            let content_abs = (abs.0 + used.edge_left, abs.1 + used.edge_top);
+            let content_abs = (child.abs.0 + used.edge_left, child.abs.1 + used.edge_top);
             let content_inline = (rect.width - used.edges_x).max(0.0);
             let mut inner = Context {
                 direction: style.direction,
