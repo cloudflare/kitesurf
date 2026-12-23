@@ -62,11 +62,12 @@ export function processCloseWatcherCloseRequest(): void {
   if (manager.groups.length === 0) return;
   const canPreventClose = manager.groups.length < manager.allowed && manager.activated;
   const group = manager.groups[manager.groups.length - 1];
+  if (!group) return;
   // A cancel listener can close or destroy another watcher in this group.
   const pending = group.slice();
   for (let index = pending.length - 1; index >= 0; index--) {
     const watcher = pending[index];
-    if (group.includes(watcher) && watcher._requestToClose(canPreventClose)) {
+    if (watcher && group.includes(watcher) && watcher._requestToClose(canPreventClose)) {
       manager.activated = false;
       break;
     }
@@ -92,7 +93,7 @@ class CloseWatcher extends KsEventTarget {
     if (signal?.aborted) return;
     this.#active = true;
     if (manager.groups.length < manager.allowed) manager.groups.push([]);
-    manager.groups[manager.groups.length - 1].push(this);
+    manager.groups[manager.groups.length - 1]?.push(this);
     manager.nextAllows = true;
     if (!signal) return;
     const onAbort = (): void => this.destroy();

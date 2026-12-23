@@ -649,15 +649,15 @@ class TextTrackList extends KsEventTarget {
     this.#eventTarget = target;
   }
 
-  addEventListener(...args: Parameters<KsEventTarget["addEventListener"]>): void {
+  override addEventListener(...args: Parameters<KsEventTarget["addEventListener"]>): void {
     Reflect.apply(KsEventTarget.prototype.addEventListener, this.#eventTarget, args);
   }
 
-  removeEventListener(...args: Parameters<KsEventTarget["removeEventListener"]>): void {
+  override removeEventListener(...args: Parameters<KsEventTarget["removeEventListener"]>): void {
     Reflect.apply(KsEventTarget.prototype.removeEventListener, this.#eventTarget, args);
   }
 
-  dispatchEvent(...args: Parameters<KsEventTarget["dispatchEvent"]>): boolean {
+  override dispatchEvent(...args: Parameters<KsEventTarget["dispatchEvent"]>): boolean {
     return Reflect.apply(KsEventTarget.prototype.dispatchEvent, this.#eventTarget, args) as boolean;
   }
 
@@ -1173,7 +1173,7 @@ class HTMLMediaElement extends HTMLElement implements Idl.HTMLMediaElement {
     mediaPlaybackStarted.delete(this);
     queueMediaLoadstart(this);
   }
-  [attributeChangeSteps](localName: string, value: string | null): void {
+  override [attributeChangeSteps](localName: string, value: string | null): void {
     super[attributeChangeSteps](localName, value);
     if (localName === "src") {
       mediaPlaybackStarted.delete(this);

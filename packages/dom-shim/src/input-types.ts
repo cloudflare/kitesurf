@@ -111,19 +111,19 @@ function isValidYMD(y: number, m: number, d: number): boolean {
 export function parseDate(value: string): number | null {
   const m = RX_DATE.exec(value);
   if (!m) return null;
-  const y = +m[1],
-    mo = +m[2],
-    d = +m[3];
-  if (m[1].length < 4 || !isValidYMD(y, mo, d)) return null;
+  const y = +(m[1] ?? 0),
+    mo = +(m[2] ?? 0),
+    d = +(m[3] ?? 0);
+  if ((m[1] ?? "").length < 4 || !isValidYMD(y, mo, d)) return null;
   return utcMs(y, mo - 1, d);
 }
 
 export function parseMonth(value: string): number | null {
   const m = RX_MONTH.exec(value);
   if (!m) return null;
-  const y = +m[1],
-    mo = +m[2];
-  if (m[1].length < 4 || y < 1 || mo < 1 || mo > 12) return null;
+  const y = +(m[1] ?? 0),
+    mo = +(m[2] ?? 0);
+  if ((m[1] ?? "").length < 4 || y < 1 || mo < 1 || mo > 12) return null;
   return (y - MONTH_VALUE_EPOCH_YEAR) * 12 + (mo - 1);
 }
 
@@ -145,9 +145,9 @@ function isoWeekMondayUTC(year: number, week: number): number {
 export function parseWeek(value: string): number | null {
   const m = RX_WEEK.exec(value);
   if (!m) return null;
-  const y = +m[1],
-    w = +m[2];
-  if (m[1].length < 4 || y < 1) return null;
+  const y = +(m[1] ?? 0),
+    w = +(m[2] ?? 0);
+  if ((m[1] ?? "").length < 4 || y < 1) return null;
   if (w < 1 || w > weeksInISOYear(y)) return null;
   return isoWeekMondayUTC(y, w);
 }
@@ -155,10 +155,10 @@ export function parseWeek(value: string): number | null {
 export function parseTime(value: string): number | null {
   const m = RX_TIME.exec(value);
   if (!m) return null;
-  const h = +m[1],
-    mi = +m[2],
-    s = m[3] ? +m[3] : 0;
-  const ms = m[4] ? +m[4].padEnd(3, "0") : 0;
+  const h = +(m[1] ?? 0),
+    mi = +(m[2] ?? 0),
+    s = m[3] ? +(m[3] ?? 0) : 0;
+  const ms = m[4] ? +(m[4] ?? 0).padEnd(3, "0") : 0;
   if (h > 23 || mi > 59 || s > 59) return null;
   return h * MS_PER_HOUR + mi * MS_PER_MINUTE + s * MS_PER_SECOND + ms;
 }
@@ -166,14 +166,14 @@ export function parseTime(value: string): number | null {
 export function parseDateTimeLocal(value: string): number | null {
   const m = RX_DATETIME_LOCAL.exec(value);
   if (!m) return null;
-  const y = +m[1],
-    mo = +m[2],
-    d = +m[3],
-    h = +m[4],
-    mi = +m[5];
-  const s = m[6] ? +m[6] : 0;
-  const ms = m[7] ? +m[7].padEnd(3, "0") : 0;
-  if (m[1].length < 4 || !isValidYMD(y, mo, d)) return null;
+  const y = +(m[1] ?? 0),
+    mo = +(m[2] ?? 0),
+    d = +(m[3] ?? 0),
+    h = +(m[4] ?? 0),
+    mi = +(m[5] ?? 0);
+  const s = m[6] ? +(m[6] ?? 0) : 0;
+  const ms = m[7] ? +(m[7] ?? 0).padEnd(3, "0") : 0;
+  if ((m[1] ?? "").length < 4 || !isValidYMD(y, mo, d)) return null;
   if (h > 23 || mi > 59 || s > 59) return null;
   return utcMs(y, mo - 1, d, h, mi, s, ms);
 }
@@ -406,13 +406,13 @@ function hexFromSrgb(r: number, g: number, b: number): string {
 
 // Three linear-light sRGB channels encoded as an opaque hex value.
 function hexFromLinearSrgb(channels: readonly number[]): string {
-  const [r, g, b] = channels.map((channel) => linearToSrgb(clamp01(channel)));
+  const [r = 0, g = 0, b = 0] = channels.map((channel) => linearToSrgb(clamp01(channel)));
   return hexFromSrgb(r, g, b);
 }
 
 // CSS Color 4 §"Converting display-p3 to sRGB": clamp in linear space, then encode.
 function displayP3ToLinearSrgb(r: number, g: number, b: number): number[] {
-  const [lr, lg, lb] = [r, g, b].map(srgbToLinear);
+  const [lr = 0, lg = 0, lb = 0] = [r, g, b].map(srgbToLinear);
   return [
     1.22494017628056 * lr - 0.22494017628056 * lg,
     -0.042056954709688177 * lr + 1.0420569547096883 * lg,
@@ -422,12 +422,12 @@ function displayP3ToLinearSrgb(r: number, g: number, b: number): number[] {
 
 // CSS Color 4 §"Lab to XYZ" against the D50 white point, then §"Converting XYZ D50 to linear
 // sRGB" (Bradford adaptation to D65 and the XYZ D65 matrix) composed into one matrix.
-const XYZ_D50_TO_LINEAR_SRGB: readonly (readonly number[])[] = [
+const XYZ_D50_TO_LINEAR_SRGB: readonly (readonly [number, number, number])[] = [
   [3.1341359569958707, -1.6173863321612538, -0.4906619460083532],
   [-0.978795502912089, 1.916254567259524, 0.03344273116131949],
   [0.07195537988411677, -0.2289768264158322, 1.405386058324125],
 ];
-const LAB_D50_WHITE = [0.3457 / 0.3585, 1, (1 - 0.3457 - 0.3585) / 0.3585];
+const LAB_D50_WHITE: readonly [number, number, number] = [0.3457 / 0.3585, 1, (1 - 0.3457 - 0.3585) / 0.3585];
 const LAB_EPSILON = 216 / 24389;
 const LAB_KAPPA = 24389 / 27;
 
@@ -437,7 +437,7 @@ function labChannel(f: number): number {
 
 function labToLinearSrgb(lightness: number, a: number, b: number): number[] {
   const f1 = (lightness + 16) / 116;
-  const xyz = [
+  const xyz: [number, number, number] = [
     LAB_D50_WHITE[0] * labChannel(a / 500 + f1),
     LAB_D50_WHITE[1] * labChannel(f1),
     LAB_D50_WHITE[2] * labChannel(f1 - b / 200),
@@ -472,7 +472,7 @@ function modernColorToHex(css: string): string | null {
   const space = name === "color" ? (tokens.shift() ?? "") : name;
   const channels = tokens.map(Number);
   if (channels.length !== 3 || channels.some((value) => !Number.isFinite(value))) return null;
-  const [first, second, third] = channels;
+  const [first = 0, second = 0, third = 0] = channels;
   switch (space) {
     case "srgb":
       return hexFromSrgb(first, second, third);
@@ -490,7 +490,7 @@ function modernColorToHex(css: string): string | null {
 function hexFromRgba(css: string): string | null {
   const channels = css.slice("rgba(".length, -1).split(",").map(Number);
   if (channels.length !== 4 || channels.some((value) => !Number.isFinite(value))) return null;
-  return hexFromSrgb(channels[0] / 255, channels[1] / 255, channels[2] / 255);
+  return hexFromSrgb((channels[0] ?? 0) / 255, (channels[1] ?? 0) / 255, (channels[2] ?? 0) / 255);
 }
 
 // https://html.spec.whatwg.org/#the-input-element:attr-input-type-color

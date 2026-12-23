@@ -86,7 +86,7 @@ const nonceSlots = new WeakMap<object, string>();
 
 class HTMLElement extends Element implements Idl.HTMLElement {
   declare attachInternals: () => object;
-  static [Symbol.hasInstance](v: unknown): boolean {
+  static override [Symbol.hasInstance](v: unknown): boolean {
     return v != null && this.prototype.isPrototypeOf(v);
   }
   get accessKey() {
@@ -100,7 +100,7 @@ class HTMLElement extends Element implements Idl.HTMLElement {
     if (!raw) return "";
     const tokens = String(raw).trim().split(/\s+/).filter(Boolean);
     if (tokens.length !== 1) return "";
-    const t = tokens[0];
+    const t = tokens[0] ?? "";
     if (t.length !== 1) return "";
     return "Alt+" + t.toUpperCase();
   }
@@ -322,7 +322,7 @@ if (Object.getOwnPropertyDescriptor(globalThis, "customElements") === undefined)
 // A subclass of an HTML interface is constructible only when define() registered it as a
 // customized built-in whose extends tag names that same interface.
 function customizedBuiltinElement(
-  interfaceCtor: { readonly prototype: object },
+  interfaceCtor: { readonly prototype: object } | undefined,
   newTarget: Function,
 ): HTMLElement | null {
   const definition = customizedBuiltinDefinitions.get(newTarget);
@@ -331,7 +331,7 @@ function customizedBuiltinElement(
     const element = liveDocument().createElement(definition.extendsTag, {
       is: definition.name,
     }) as HTMLElement;
-    if (!interfaceCtor.prototype.isPrototypeOf(element)) return null;
+    if (!interfaceCtor || !interfaceCtor.prototype.isPrototypeOf(element)) return null;
     element.setAttribute("is", definition.name);
     Object.setPrototypeOf(element, newTarget.prototype);
     return element;

@@ -205,7 +205,7 @@ function invalidateImageLoadStateFor(el: HTMLImageElement): void {
 function imageNaturalSizeFor(el: Element): [number, number] | null {
   try {
     const imageSize = dom.imageNaturalSize(el._id);
-    if (imageSize.length >= 2) return [imageSize[0], imageSize[1]];
+    if (imageSize.length >= 2) return [imageSize[0] ?? 0, imageSize[1] ?? 0];
   } catch {}
   return null;
 }

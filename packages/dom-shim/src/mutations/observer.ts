@@ -684,7 +684,9 @@ export function notifySubtreeInserts(insertedNode: LinkishNode): void {
   ) {
     const resources = dom.insertedResourceDescendants(insertedNode._id);
     for (let i = 0; i < resources.length; i += 2) {
-      const el = nodeFor(resources[i]);
+      const nodeId = resources[i];
+      if (nodeId === undefined) continue;
+      const el = nodeFor(nodeId);
       if (!el) continue;
       const kind = resources[i + 1];
       if (kind === 0) iframes.push(el);
@@ -825,8 +827,7 @@ export class MutationObserverImpl implements Idl.MutationObserver {
         : undefined,
     };
     // An existing registration for this target only gets new options.
-    for (let i = 0; i < mutationObservers.length; i++) {
-      const e = mutationObservers[i];
+    for (const e of mutationObservers) {
       if (e.observer === this && e.targetId === observed._id) {
         clearTransientSource(e);
         e.options = normalized;
@@ -842,7 +843,7 @@ export class MutationObserverImpl implements Idl.MutationObserver {
   disconnect() {
     clearTransientObservers(this);
     for (let i = mutationObservers.length - 1; i >= 0; i--) {
-      if (mutationObservers[i].observer === this) {
+      if (mutationObservers[i]?.observer === this) {
         mutationObservers.splice(i, 1);
       }
     }

@@ -261,16 +261,24 @@ function toList(value: unknown): unknown[] {
 function computeMissingOffsets(frames: Keyframe[]): void {
   if (frames.length === 0) return;
   for (const f of frames) f.computedOffset = f.offset ?? NaN;
-  if (frames.length > 1 && Number.isNaN(frames[0].computedOffset)) frames[0].computedOffset = 0;
+  const first = frames[0];
+  if (first !== undefined && frames.length > 1 && Number.isNaN(first.computedOffset)) {
+    first.computedOffset = 0;
+  }
   const last = frames[frames.length - 1];
+  if (last === undefined) return;
   if (Number.isNaN(last.computedOffset)) last.computedOffset = 1;
   let prev = 0;
   for (let i = 1; i < frames.length; i++) {
-    if (Number.isNaN(frames[i].computedOffset)) continue;
+    const frame = frames[i];
+    if (frame === undefined || Number.isNaN(frame.computedOffset)) continue;
     const span = i - prev;
+    const start = frames[prev];
+    const a = start === undefined ? 0 : start.computedOffset;
     for (let j = prev + 1; j < i; j++) {
-      const a = frames[prev].computedOffset;
-      frames[j].computedOffset = a + ((frames[i].computedOffset - a) * (j - prev)) / span;
+      const target = frames[j];
+      if (target === undefined) continue;
+      target.computedOffset = a + ((frame.computedOffset - a) * (j - prev)) / span;
     }
     prev = i;
   }
@@ -339,13 +347,14 @@ function processKeyframes(input: unknown): Keyframe[] {
       throw new TypeError("Offsets must not have more items than the keyframes they apply to.");
     }
     offsets.forEach((o, i) => {
-      frames[i].offset = keyframeOffset(o);
+      const frame = frames[i];
+      if (frame !== undefined) frame.offset = keyframeOffset(o);
     });
     const easing: unknown = Reflect.get(input, "easing");
     const easings = easing === undefined ? [] : toList(easing).map(String);
     if (easings.length)
       frames.forEach((f, i) => {
-        f.easing = easings[i % easings.length];
+        f.easing = easings[i % easings.length] ?? "";
       });
     const composite: unknown = Reflect.get(input, "composite");
     const composites = composite === undefined ? [] : toList(composite);
@@ -490,8 +499,8 @@ export class KsAnimationEffect implements Idl.AnimationEffect {
       activeDuration: this._activeDuration(),
       endTime: this._endTime(),
       localTime,
-      progress: orNull(out[3]),
-      currentIteration: orNull(out[4]),
+      progress: orNull(out[3] ?? Number.NaN),
+      currentIteration: orNull(out[4] ?? Number.NaN),
     };
   }
   updateTiming(timing?: Idl.OptionalEffectTiming): void {

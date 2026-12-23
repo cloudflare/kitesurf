@@ -362,7 +362,10 @@ function walk(root: NodeLike, visit: (node: NodeLike) => void): void {
         if (children.length >= MAX_TREE_WALK_NODES) break;
         if (isNodeLike(child)) children.push(child);
       }
-      for (let index = children.length - 1; index >= 0; index--) stack.push(children[index]);
+      for (let index = children.length - 1; index >= 0; index--) {
+        const child = children[index];
+        if (child) stack.push(child);
+      }
     }
     const shadowRoot: unknown = Reflect.get(node, "shadowRoot");
     if (isNodeLike(shadowRoot)) stack.push(shadowRoot);

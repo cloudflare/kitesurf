@@ -273,6 +273,12 @@ function adoptState(target: MatrixState, source: MatrixState): void {
   target.is2D = source.is2D;
 }
 
+// Matrix storage always holds 16 elements, so a read inside it is never absent; an absent
+// slot reads as 0, the identity value for the off-diagonal entries.
+function at(values: ArrayLike<number>, index: number): number {
+  return values[index] ?? 0;
+}
+
 function stateFromValues(values: ArrayLike<number>, is2D: boolean): MatrixState {
   const copy = identityValues();
   const count = Math.min(values.length, 16);
@@ -285,19 +291,19 @@ function multiplyStates(left: MatrixState, right: MatrixState): MatrixState {
   const b = right.values;
   if (left.is2D && right.is2D) {
     const values = identityValues();
-    values[0] = a[0] * b[0] + a[4] * b[1];
-    values[1] = a[1] * b[0] + a[5] * b[1];
-    values[4] = a[0] * b[4] + a[4] * b[5];
-    values[5] = a[1] * b[4] + a[5] * b[5];
-    values[12] = a[0] * b[12] + a[4] * b[13] + a[12];
-    values[13] = a[1] * b[12] + a[5] * b[13] + a[13];
+    values[0] = at(a, 0) * at(b, 0) + at(a, 4) * at(b, 1);
+    values[1] = at(a, 1) * at(b, 0) + at(a, 5) * at(b, 1);
+    values[4] = at(a, 0) * at(b, 4) + at(a, 4) * at(b, 5);
+    values[5] = at(a, 1) * at(b, 4) + at(a, 5) * at(b, 5);
+    values[12] = at(a, 0) * at(b, 12) + at(a, 4) * at(b, 13) + at(a, 12);
+    values[13] = at(a, 1) * at(b, 12) + at(a, 5) * at(b, 13) + at(a, 13);
     return { values, is2D: true };
   }
   const values = new Float64Array(16);
   for (let column = 0; column < 4; column++) {
     for (let row = 0; row < 4; row++) {
       let sum = 0;
-      for (let k = 0; k < 4; k++) sum += a[k * 4 + row] * b[column * 4 + k];
+      for (let k = 0; k < 4; k++) sum += at(a, k * 4 + row) * at(b, column * 4 + k);
       values[column * 4 + row] = sum;
     }
   }
@@ -310,13 +316,13 @@ function cofactor4x4(values: Float64Array, row: number, column: number): number 
     if (r === row) continue;
     for (let c = 0; c < 4; c++) {
       if (c === column) continue;
-      minor.push(values[c * 4 + r]);
+      minor.push(at(values, c * 4 + r));
     }
   }
   const determinant =
-    minor[0] * (minor[4] * minor[8] - minor[5] * minor[7]) -
-    minor[1] * (minor[3] * minor[8] - minor[5] * minor[6]) +
-    minor[2] * (minor[3] * minor[7] - minor[4] * minor[6]);
+    at(minor, 0) * (at(minor, 4) * at(minor, 8) - at(minor, 5) * at(minor, 7)) -
+    at(minor, 1) * (at(minor, 3) * at(minor, 8) - at(minor, 5) * at(minor, 6)) +
+    at(minor, 2) * (at(minor, 3) * at(minor, 7) - at(minor, 4) * at(minor, 6));
   return (row + column) % 2 === 0 ? determinant : -determinant;
 }
 
@@ -329,12 +335,12 @@ function nonFiniteState(): MatrixState {
 function invertedState(state: MatrixState): MatrixState {
   const v = state.values;
   if (state.is2D) {
-    const a = v[0];
-    const b = v[1];
-    const c = v[4];
-    const d = v[5];
-    const e = v[12];
-    const f = v[13];
+    const a = at(v, 0);
+    const b = at(v, 1);
+    const c = at(v, 4);
+    const d = at(v, 5);
+    const e = at(v, 12);
+    const f = at(v, 13);
     const determinant = a * d - b * c;
     if (determinant === 0 || !Number.isFinite(determinant)) return nonFiniteState();
     const values = identityValues();
@@ -348,7 +354,7 @@ function invertedState(state: MatrixState): MatrixState {
   }
   let determinant = 0;
   for (let column = 0; column < 4; column++) {
-    determinant += v[column * 4] * cofactor4x4(v, 0, column);
+    determinant += at(v, column * 4) * cofactor4x4(v, 0, column);
   }
   if (determinant === 0 || !Number.isFinite(determinant)) return nonFiniteState();
   const values = new Float64Array(16);
@@ -364,13 +370,13 @@ function transformPointValues(matrix: MatrixState, point: PointState): PointStat
   const v = matrix.values;
   const { x, y, z, w } = point;
   if (matrix.is2D && z === 0 && w === 1) {
-    return { x: x * v[0] + y * v[4] + v[12], y: x * v[1] + y * v[5] + v[13], z: 0, w: 1 };
+    return { x: x * at(v, 0) + y * at(v, 4) + at(v, 12), y: x * at(v, 1) + y * at(v, 5) + at(v, 13), z: 0, w: 1 };
   }
   return {
-    x: x * v[0] + y * v[4] + z * v[8] + w * v[12],
-    y: x * v[1] + y * v[5] + z * v[9] + w * v[13],
-    z: x * v[2] + y * v[6] + z * v[10] + w * v[14],
-    w: x * v[3] + y * v[7] + z * v[11] + w * v[15],
+    x: x * at(v, 0) + y * at(v, 4) + z * at(v, 8) + w * at(v, 12),
+    y: x * at(v, 1) + y * at(v, 5) + z * at(v, 9) + w * at(v, 13),
+    z: x * at(v, 2) + y * at(v, 6) + z * at(v, 10) + w * at(v, 14),
+    w: x * at(v, 3) + y * at(v, 7) + z * at(v, 11) + w * at(v, 15),
   };
 }
 
@@ -514,8 +520,8 @@ function syntaxError(message: string): Error {
 function trimAsciiWhitespace(value: string): string {
   let start = 0;
   let end = value.length;
-  while (start < end && ASCII_WHITESPACE.includes(value[start])) start++;
-  while (end > start && ASCII_WHITESPACE.includes(value[end - 1])) end--;
+  while (start < end && ASCII_WHITESPACE.includes(value[start] ?? "")) start++;
+  while (end > start && ASCII_WHITESPACE.includes(value[end - 1] ?? "")) end--;
   return value.slice(start, end);
 }
 
@@ -547,11 +553,11 @@ function parseDimension(token: string): Dimension | null {
   if (match === null) return null;
   const value = Number(match[1]);
   if (!Number.isFinite(value)) return null;
-  return { value, unit: match[2].toLowerCase() };
+  return { value, unit: (match[2] ?? "").toLowerCase() };
 }
 
 function unitFactor(table: Readonly<Record<string, number>>, unit: string): number | null {
-  return Object.hasOwn(table, unit) ? table[unit] : null;
+  return Object.hasOwn(table, unit) ? (table[unit] ?? null) : null;
 }
 
 function lengthValue(token: string): number | null {
@@ -583,38 +589,41 @@ function expectArity(name: string, args: string[], min: number, max: number = mi
   }
 }
 
-function numbers(args: string[], name: string): number[] {
+// expectArity() has already checked the argument count, so the leading six entries exist.
+type ParsedNumbers = [number, number, number, number, number, number, ...number[]];
+
+function numbers(args: string[], name: string): ParsedNumbers {
   return args.map((arg) => {
     const dimension = parseDimension(arg);
     if (dimension === null || dimension.unit !== "") {
       throw syntaxError(`Invalid number in ${name}()`);
     }
     return dimension.value;
-  });
+  }) as ParsedNumbers;
 }
 
-function lengths(args: string[], name: string): number[] {
+function lengths(args: string[], name: string): ParsedNumbers {
   return args.map((arg) => {
     const value = lengthValue(arg);
     if (value === null) throw syntaxError(`Invalid length in ${name}()`);
     return value;
-  });
+   }) as ParsedNumbers;
 }
 
-function angles(args: string[], name: string): number[] {
+function angles(args: string[], name: string): ParsedNumbers {
   return args.map((arg) => {
     const value = angleValue(arg);
     if (value === null) throw syntaxError(`Invalid angle in ${name}()`);
     return value;
-  });
+   }) as ParsedNumbers;
 }
 
-function scales(args: string[], name: string): number[] {
+function scales(args: string[], name: string): ParsedNumbers {
   return args.map((arg) => {
     const value = scaleValue(arg);
     if (value === null) throw syntaxError(`Invalid scale factor in ${name}()`);
     return value;
-  });
+   }) as ParsedNumbers;
 }
 
 function translationState(tx: number, ty: number, tz: number, is2D: boolean): MatrixState {
@@ -783,7 +792,7 @@ function parseTransformFunction(name: string, args: string[]): MatrixState {
     }
     case "perspective": {
       expectArity(name, args, 1);
-      if (args[0].toLowerCase() === "none") {
+      if ((args[0] ?? "").toLowerCase() === "none") {
         return { values: identityValues(), is2D: false };
       }
       const [distance] = lengths(args, name);
@@ -807,7 +816,7 @@ function parseTransformList(input: string): MatrixState {
   let index = 0;
   let functions = 0;
   while (index < text.length) {
-    while (index < text.length && ASCII_WHITESPACE.includes(text[index])) index++;
+    while (index < text.length && ASCII_WHITESPACE.includes(text[index] ?? "")) index++;
     if (index >= text.length) break;
     IDENT_PATTERN.lastIndex = index;
     const nameMatch = IDENT_PATTERN.exec(text);
@@ -839,7 +848,7 @@ function sequenceState(init: unknown): MatrixState {
   }
   const input = Array.from(init as Iterable<unknown>, unrestrictedDouble);
   if (input.length === 6) {
-    const [a, b, c, d, e, f] = input;
+    const [a = 0, b = 0, c = 0, d = 0, e = 0, f = 0] = input;
     return stateFromValues([a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1], true);
   }
   if (input.length === 16) return { values: Float64Array.from(input), is2D: false };
@@ -1031,70 +1040,70 @@ export class DOMMatrixReadOnly implements Idl.DOMMatrixReadOnly {
   }
 
   get a(): number {
-    return matrixState(this).values[0];
+    return at(matrixState(this).values, 0);
   }
   get b(): number {
-    return matrixState(this).values[1];
+    return at(matrixState(this).values, 1);
   }
   get c(): number {
-    return matrixState(this).values[4];
+    return at(matrixState(this).values, 4);
   }
   get d(): number {
-    return matrixState(this).values[5];
+    return at(matrixState(this).values, 5);
   }
   get e(): number {
-    return matrixState(this).values[12];
+    return at(matrixState(this).values, 12);
   }
   get f(): number {
-    return matrixState(this).values[13];
+    return at(matrixState(this).values, 13);
   }
   get m11(): number {
-    return matrixState(this).values[0];
+    return at(matrixState(this).values, 0);
   }
   get m12(): number {
-    return matrixState(this).values[1];
+    return at(matrixState(this).values, 1);
   }
   get m13(): number {
-    return matrixState(this).values[2];
+    return at(matrixState(this).values, 2);
   }
   get m14(): number {
-    return matrixState(this).values[3];
+    return at(matrixState(this).values, 3);
   }
   get m21(): number {
-    return matrixState(this).values[4];
+    return at(matrixState(this).values, 4);
   }
   get m22(): number {
-    return matrixState(this).values[5];
+    return at(matrixState(this).values, 5);
   }
   get m23(): number {
-    return matrixState(this).values[6];
+    return at(matrixState(this).values, 6);
   }
   get m24(): number {
-    return matrixState(this).values[7];
+    return at(matrixState(this).values, 7);
   }
   get m31(): number {
-    return matrixState(this).values[8];
+    return at(matrixState(this).values, 8);
   }
   get m32(): number {
-    return matrixState(this).values[9];
+    return at(matrixState(this).values, 9);
   }
   get m33(): number {
-    return matrixState(this).values[10];
+    return at(matrixState(this).values, 10);
   }
   get m34(): number {
-    return matrixState(this).values[11];
+    return at(matrixState(this).values, 11);
   }
   get m41(): number {
-    return matrixState(this).values[12];
+    return at(matrixState(this).values, 12);
   }
   get m42(): number {
-    return matrixState(this).values[13];
+    return at(matrixState(this).values, 13);
   }
   get m43(): number {
-    return matrixState(this).values[14];
+    return at(matrixState(this).values, 14);
   }
   get m44(): number {
-    return matrixState(this).values[15];
+    return at(matrixState(this).values, 15);
   }
   get is2D(): boolean {
     return matrixState(this).is2D;
@@ -1220,28 +1229,28 @@ export class DOMMatrixReadOnly implements Idl.DOMMatrixReadOnly {
   toJSON(): Record<string, number | boolean> {
     const v = matrixState(this).values;
     return {
-      a: v[0],
-      b: v[1],
-      c: v[4],
-      d: v[5],
-      e: v[12],
-      f: v[13],
-      m11: v[0],
-      m12: v[1],
-      m13: v[2],
-      m14: v[3],
-      m21: v[4],
-      m22: v[5],
-      m23: v[6],
-      m24: v[7],
-      m31: v[8],
-      m32: v[9],
-      m33: v[10],
-      m34: v[11],
-      m41: v[12],
-      m42: v[13],
-      m43: v[14],
-      m44: v[15],
+      a: at(v, 0),
+      b: at(v, 1),
+      c: at(v, 4),
+      d: at(v, 5),
+      e: at(v, 12),
+      f: at(v, 13),
+      m11: at(v, 0),
+      m12: at(v, 1),
+      m13: at(v, 2),
+      m14: at(v, 3),
+      m21: at(v, 4),
+      m22: at(v, 5),
+      m23: at(v, 6),
+      m24: at(v, 7),
+      m31: at(v, 8),
+      m32: at(v, 9),
+      m33: at(v, 10),
+      m34: at(v, 11),
+      m41: at(v, 12),
+      m42: at(v, 13),
+      m43: at(v, 14),
+      m44: at(v, 15),
       is2D: this.is2D,
       isIdentity: this.isIdentity,
     };
@@ -1249,136 +1258,136 @@ export class DOMMatrixReadOnly implements Idl.DOMMatrixReadOnly {
 }
 
 export class DOMMatrix extends DOMMatrixReadOnly implements Idl.DOMMatrix {
-  get a(): number {
-    return matrixState(this).values[0];
+  override get a(): number {
+    return at(matrixState(this).values, 0);
   }
-  set a(value: number) {
+  override set a(value: number) {
     setComponent(this, 0, value);
   }
-  get b(): number {
-    return matrixState(this).values[1];
+  override get b(): number {
+    return at(matrixState(this).values, 1);
   }
-  set b(value: number) {
+  override set b(value: number) {
     setComponent(this, 1, value);
   }
-  get c(): number {
-    return matrixState(this).values[4];
+  override get c(): number {
+    return at(matrixState(this).values, 4);
   }
-  set c(value: number) {
+  override set c(value: number) {
     setComponent(this, 4, value);
   }
-  get d(): number {
-    return matrixState(this).values[5];
+  override get d(): number {
+    return at(matrixState(this).values, 5);
   }
-  set d(value: number) {
+  override set d(value: number) {
     setComponent(this, 5, value);
   }
-  get e(): number {
-    return matrixState(this).values[12];
+  override get e(): number {
+    return at(matrixState(this).values, 12);
   }
-  set e(value: number) {
+  override set e(value: number) {
     setComponent(this, 12, value);
   }
-  get f(): number {
-    return matrixState(this).values[13];
+  override get f(): number {
+    return at(matrixState(this).values, 13);
   }
-  set f(value: number) {
+  override set f(value: number) {
     setComponent(this, 13, value);
   }
-  get m11(): number {
-    return matrixState(this).values[0];
+  override get m11(): number {
+    return at(matrixState(this).values, 0);
   }
-  set m11(value: number) {
+  override set m11(value: number) {
     setComponent(this, 0, value);
   }
-  get m12(): number {
-    return matrixState(this).values[1];
+  override get m12(): number {
+    return at(matrixState(this).values, 1);
   }
-  set m12(value: number) {
+  override set m12(value: number) {
     setComponent(this, 1, value);
   }
-  get m13(): number {
-    return matrixState(this).values[2];
+  override get m13(): number {
+    return at(matrixState(this).values, 2);
   }
-  set m13(value: number) {
+  override set m13(value: number) {
     setComponent(this, 2, value, 0);
   }
-  get m14(): number {
-    return matrixState(this).values[3];
+  override get m14(): number {
+    return at(matrixState(this).values, 3);
   }
-  set m14(value: number) {
+  override set m14(value: number) {
     setComponent(this, 3, value, 0);
   }
-  get m21(): number {
-    return matrixState(this).values[4];
+  override get m21(): number {
+    return at(matrixState(this).values, 4);
   }
-  set m21(value: number) {
+  override set m21(value: number) {
     setComponent(this, 4, value);
   }
-  get m22(): number {
-    return matrixState(this).values[5];
+  override get m22(): number {
+    return at(matrixState(this).values, 5);
   }
-  set m22(value: number) {
+  override set m22(value: number) {
     setComponent(this, 5, value);
   }
-  get m23(): number {
-    return matrixState(this).values[6];
+  override get m23(): number {
+    return at(matrixState(this).values, 6);
   }
-  set m23(value: number) {
+  override set m23(value: number) {
     setComponent(this, 6, value, 0);
   }
-  get m24(): number {
-    return matrixState(this).values[7];
+  override get m24(): number {
+    return at(matrixState(this).values, 7);
   }
-  set m24(value: number) {
+  override set m24(value: number) {
     setComponent(this, 7, value, 0);
   }
-  get m31(): number {
-    return matrixState(this).values[8];
+  override get m31(): number {
+    return at(matrixState(this).values, 8);
   }
-  set m31(value: number) {
+  override set m31(value: number) {
     setComponent(this, 8, value, 0);
   }
-  get m32(): number {
-    return matrixState(this).values[9];
+  override get m32(): number {
+    return at(matrixState(this).values, 9);
   }
-  set m32(value: number) {
+  override set m32(value: number) {
     setComponent(this, 9, value, 0);
   }
-  get m33(): number {
-    return matrixState(this).values[10];
+  override get m33(): number {
+    return at(matrixState(this).values, 10);
   }
-  set m33(value: number) {
+  override set m33(value: number) {
     setComponent(this, 10, value, 1);
   }
-  get m34(): number {
-    return matrixState(this).values[11];
+  override get m34(): number {
+    return at(matrixState(this).values, 11);
   }
-  set m34(value: number) {
+  override set m34(value: number) {
     setComponent(this, 11, value, 0);
   }
-  get m41(): number {
-    return matrixState(this).values[12];
+  override get m41(): number {
+    return at(matrixState(this).values, 12);
   }
-  set m41(value: number) {
+  override set m41(value: number) {
     setComponent(this, 12, value);
   }
-  get m42(): number {
-    return matrixState(this).values[13];
+  override get m42(): number {
+    return at(matrixState(this).values, 13);
   }
-  set m42(value: number) {
+  override set m42(value: number) {
     setComponent(this, 13, value);
   }
-  get m43(): number {
-    return matrixState(this).values[14];
+  override get m43(): number {
+    return at(matrixState(this).values, 14);
   }
-  set m43(value: number) {
+  override set m43(value: number) {
     setComponent(this, 14, value, 0);
   }
-  get m44(): number {
-    return matrixState(this).values[15];
+  override get m44(): number {
+    return at(matrixState(this).values, 15);
   }
-  set m44(value: number) {
+  override set m44(value: number) {
     setComponent(this, 15, value, 1);
   }
 

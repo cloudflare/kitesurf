@@ -89,12 +89,7 @@ import { recordAttributeMutation } from "./mutations/observer.js";
 import { scrollOffset } from "./layout/scroll.js";
 import { cheapHit, cheapHitAll, isPointInViewport, layoutMode } from "./layout/cheap.js";
 import { Element, getHTMLOf, HTMLInputElement } from "./element/index.js";
-import type {
-  HTMLOptGroupElement,
-  HTMLOptionElement,
-  HTMLSelectElement,
-} from "./element/forms/select.js";
-import type { HTMLElement } from "./element/html-element.js";
+import type { HTMLOptionElement, HTMLSelectElement } from "./element/forms/select.js";
 import type { NodeBase, WrapperInfo } from "./node-base.js";
 import type { ParsedElement } from "./parser.js";
 import { cloneWrapper, dropUnwrappedSubtrees, stampOwnerDocument } from "./node-base.js";
@@ -273,7 +268,7 @@ class NodeListCls<T extends Idl.Node = Idl.Node> implements Idl.NodeList {
     if (!list) return null;
     const arr = list();
     const idx = Number(index) >>> 0;
-    return idx >= 0 && idx < arr.length ? arr[idx] : null;
+    return idx >= 0 && idx < arr.length ? (arr[idx] ?? null) : null;
   }
 }
 NodeListCls.prototype[Symbol.iterator] = Array.prototype[Symbol.iterator];
@@ -425,13 +420,13 @@ class DocumentFragmentImpl extends Element implements Idl.DocumentFragment {
       super(id, created);
     }
   }
-  get nodeType() {
+  override get nodeType() {
     return DOCUMENT_FRAGMENT_NODE;
   }
-  get nodeName() {
+  override get nodeName() {
     return "#document-fragment";
   }
-  cloneNode(deep?: boolean) {
+  override cloneNode(deep?: boolean) {
     const clone = createDocumentFragmentInternal();
     if (deep) {
       for (const child of Array.from(this.childNodes)) {
@@ -632,18 +627,14 @@ export function elementsFromPointForRoot(x: number, y: number, contextRoot: Node
   };
   if (layoutMode() === "off") {
     const ids = cheapHitAll(px, py);
-    for (let i = 0; i < ids.length; i++) {
-      pushRetargeted(elementFor(ids[i]));
-    }
+    for (const id of ids) pushRetargeted(elementFor(id));
     return out;
   }
   if (layoutMode() !== "off" && hitTestElementsViaPaint) {
     try {
       const ids = hitTestElementsViaPaint(px, py);
       if (ids !== null) {
-        for (let i = 0; i < ids.length; i++) {
-          pushRetargeted(elementFor(ids[i]));
-        }
+        for (const id of ids) pushRetargeted(elementFor(id));
         return out;
       }
     } catch {}
@@ -652,7 +643,8 @@ export function elementsFromPointForRoot(x: number, y: number, contextRoot: Node
     try {
       const ids = dom.elementsFromPoint(dx, dy);
       for (let i = 0; i < ids.length; i++) {
-        const el = elementFor(ids[i]);
+        const id = ids[i];
+        const el = id === undefined ? null : elementFor(id);
         if (el) pushRetargeted(el);
       }
       return out;
@@ -706,14 +698,14 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
     return shadowRootModes.get(this._id) || "open";
   }
   // wasm keeps the host as the parent for traversal; the DOM shows none.
-  get parentNode() {
+  override get parentNode() {
     return null;
   }
-  get parentElement() {
+  override get parentElement() {
     return null;
   }
   // https://dom.spec.whatwg.org/#concept-node-clone
-  cloneNode(_deep?: boolean): never {
+  override cloneNode(_deep?: boolean): never {
     throw new DOMException("ShadowRoot nodes are not clonable", "NotSupportedError");
   }
   // Only named slot assignment is implemented. clonable is reported, but cloning a host does
@@ -730,7 +722,7 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   get serializable() {
     return shadowRootOptions.get(this._id)?.serializable ?? false;
   }
-  getHTML(options: unknown = undefined): string {
+  override getHTML(options: unknown = undefined): string {
     return getHTMLOf(this, options);
   }
   declare setHTMLUnsafe: Idl.ShadowRoot["setHTMLUnsafe"];
@@ -766,23 +758,23 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   }
   // Replacing the root's children removes the adopted-sheet mirrors with them.
   // DocumentFragment inherits Node (not Element), so delegate directly to Element's innerHTML.
-  get innerHTML(): string {
+  override get innerHTML(): string {
     const desc = elementInnerHtmlDescriptor();
     return desc && typeof desc.get === "function" ? String(desc.get.call(this) ?? "") : "";
   }
-  set innerHTML(value: string) {
+  override set innerHTML(value: string) {
     const desc = elementInnerHtmlDescriptor();
     if (desc && typeof desc.set === "function") desc.set.call(this, value);
     shadowAdoptedStyleSheets.get(this)?.reattach();
   }
-  get textContent(): string | null {
+  override get textContent(): string | null {
     return super.textContent;
   }
-  set textContent(value: string | null) {
+  override set textContent(value: string | null) {
     super.textContent = value;
     shadowAdoptedStyleSheets.get(this)?.reattach();
   }
-  replaceChildren(...nodes: Array<NodeBase | string>): void {
+  override replaceChildren(...nodes: Array<Idl.Node | string>): void {
     super.replaceChildren(...nodes);
     shadowAdoptedStyleSheets.get(this)?.reattach();
   }
@@ -836,7 +828,7 @@ class HtmlCollectionCls implements Idl.HTMLCollection {
     const list = htmlCollectionList(this, "item");
     // WebIDL unsigned long: NaN and other non-numbers become 0.
     const idx = Number(index) >>> 0;
-    return idx >= 0 && idx < list.length ? list[idx] : null;
+    return idx >= 0 && idx < list.length ? (list[idx] ?? null) : null;
   }
   // The first element whose id is name, else the first exposing that name.
   // The empty string is never a supported name.
@@ -887,22 +879,22 @@ class HTMLFormControlsCollectionCls
   extends HtmlCollectionCls
   implements Idl.HTMLFormControlsCollection
 {
-  get [Symbol.toStringTag](): string {
+  override get [Symbol.toStringTag](): string {
     return "HTMLFormControlsCollection";
   }
   // https://html.spec.whatwg.org/#dom-htmlformcontrolscollection-nameditem
   // The IDL widens HTMLCollection's return type, which a TypeScript override
   // can't do; the first signature repeats the base one so the class still
   // extends it.
-  namedItem(name: string): Element | null;
-  namedItem(name: string): Idl.RadioNodeList | Element | null;
-  namedItem(name: string): Idl.RadioNodeList | Element | null {
+  override namedItem(name: string): Element | null;
+  override namedItem(name: string): Idl.RadioNodeList | Element | null;
+  override namedItem(name: string): Idl.RadioNodeList | Element | null {
     const key = String(name);
     if (key === "") return null;
     const state = htmlCollectionState(this, "namedItem");
     const matches = namedMatches(memoGetList(state), key);
     if (matches.length === 0) return null;
-    if (matches.length === 1) return matches[0];
+    if (matches.length === 1) return matches[0] ?? null;
     // A RadioNodeList even when the matches aren't all radios.
     return makeNodeList(
       () => namedMatches(memoGetList(state), key),
@@ -921,15 +913,15 @@ class HTMLOptionsCollectionCls extends HtmlCollectionCls implements Idl.HTMLOpti
   declare readonly [OPTIONS_OWNER_SYM]?: HTMLSelectElement;
   // The owner <select>'s list holds only its options.
   readonly [index: number]: HTMLOptionElement;
-  get [Symbol.toStringTag](): string {
+  override get [Symbol.toStringTag](): string {
     return "HTMLOptionsCollection";
   }
   // The IDL redeclares length with a setter. The proxy's traps answer
   // reads and writes on a collection; these serve the prototype.
-  get length() {
+  override get length() {
     return htmlCollectionList(this, "length").length;
   }
-  set length(v: number) {
+  override set length(v: number) {
     const select = this[OPTIONS_OWNER_SYM];
     if (select) optionsCollectionSet(select, "length", v, htmlCollectionList(this, "length"));
   }
@@ -942,7 +934,10 @@ class HTMLOptionsCollectionCls extends HtmlCollectionCls implements Idl.HTMLOpti
     if (select) select.selectedIndex = v;
   }
   // Keep the WebIDL signature; runtime compatibility is based on tagName, not a brand check.
-  add(item: HTMLOptionElement | HTMLOptGroupElement, before?: HTMLElement | number | null): void {
+  add(
+    item: Idl.HTMLOptionElement | Idl.HTMLOptGroupElement,
+    before?: Idl.HTMLElement | number | null,
+  ): void {
     const select = this[OPTIONS_OWNER_SYM];
     if (!select) {
       throw new TypeError("HTMLOptionsCollection.add: missing owner select");
@@ -962,7 +957,7 @@ class HTMLOptionsCollectionCls extends HtmlCollectionCls implements Idl.HTMLOpti
       const state = htmlCollectionStates.get(this);
       const list = state ? memoGetList(state) : undefined;
       if (Array.isArray(list) && idx >= 0 && idx < list.length) {
-        refNode = list[idx];
+        refNode = list[idx] ?? null;
       }
     } else {
       refNode = before;
@@ -1234,7 +1229,8 @@ function elementChildrenList(parentId: number): Element[] {
   const ids = dom.elementChildIds(parentId);
   const out: Element[] = [];
   for (let i = 0; i < ids.length; i++) {
-    const n = elementFor(ids[i]);
+    const id = ids[i];
+    const n = id === undefined ? null : elementFor(id);
     if (n) out.push(n);
   }
   return out;
@@ -1441,10 +1437,10 @@ const ASCII_WHITESPACE = /[\u0009\u000a\u000c\u000d\u0020]/;
 class DOMTokenListCls implements Idl.DOMTokenList {
   readonly [index: number]: string;
   declare [Symbol.iterator]: () => ArrayIterator<string>;
-  item(index: number) {
+  item(index: number): string | null {
     const tokens = tokensOf(this);
     const idx = Number(index) >>> 0;
-    return idx >= 0 && idx < tokens.length ? tokens[idx] : null;
+    return idx >= 0 && idx < tokens.length ? (tokens[idx] ?? null) : null;
   }
   contains(token: string) {
     return tokensOf(this).includes(String(token));
@@ -1653,7 +1649,7 @@ function extractImportSupports(raw: string): { rest: string; supportsText: strin
       continue;
     }
     if ((c === "s" || c === "S") && /^supports\(/i.test(raw.slice(i, i + 9))) {
-      const prev = i > 0 ? raw[i - 1] : " ";
+      const prev = (i > 0 ? raw[i - 1] : " ") ?? " ";
       if (!/[\s)]/.test(prev)) continue;
       const open = i + 8;
       const close = matchingSupportsParen(raw, open);
@@ -1921,7 +1917,7 @@ class CSSMediaRuleCls extends CSSConditionRuleCls {
   set media(v: string) {
     rs<"media">(this).media.mediaText = v == null ? "" : String(v);
   }
-  get conditionText(): string {
+  override get conditionText(): string {
     return rs<"media">(this).media.mediaText;
   }
 }
@@ -1968,13 +1964,13 @@ function atKeywordNameOf(text: unknown): string | null {
   if (s[0] !== "@") return null;
   let name = "";
   for (let i = 1; i < s.length;) {
-    const ch = s[i];
+    const ch = s[i] ?? "";
     if (/[a-zA-Z0-9_-]/.test(ch)) {
       name += ch;
       i++;
       continue;
     }
-    if (ch !== "\\" || i + 1 >= s.length || /[\n\r\f]/.test(s[i + 1])) return null;
+    if (ch !== "\\" || i + 1 >= s.length || /[\n\r\f]/.test(s[i + 1] ?? "")) return null;
     i++;
     const hex = s.slice(i).match(/^[0-9a-fA-F]{1,6}/)?.[0];
     if (hex) {
@@ -2025,7 +2021,7 @@ class CSSPageRuleCls extends CSSGroupingRuleCls implements Idl.CSSPageRule {
   // not the generic grouping-rule grammar CSSGroupingRuleCls.insertRule
   // implements, so this overrides rather than extends it. Duplicates
   // are allowed and document order is kept (WPT cssom/margin-003.html).
-  insertRule(text: string, index?: number) {
+  override insertRule(text: string, index?: number) {
     if (arguments.length === 0) {
       throw new TypeError(
         "Failed to execute 'insertRule': 1 argument required, but only 0 present.",
@@ -2041,14 +2037,16 @@ class CSSPageRuleCls extends CSSGroupingRuleCls implements Idl.CSSPageRule {
     if (split.unbalanced || split.length !== 1 || split.trailingGarbage) {
       throw ruleSyntaxError(text);
     }
-    const name = marginRuleNameOf(split[0].selectorText);
+    const chunk = split[0];
+    if (chunk === undefined) throw ruleSyntaxError(text);
+    const name = marginRuleNameOf(chunk.selectorText);
     if (!name) {
       throw new DOMException(
         "Only margin at-rules may be inserted into a @page rule",
         "SyntaxError",
       );
     }
-    const rule = constructMarginRule(split[0], name, s.parentSheet, this, s.onMutate);
+    const rule = constructMarginRule(chunk, name, s.parentSheet, this, s.onMutate);
     rules.splice(i, 0, rule);
     if (s.onMutate) s.onMutate();
     return i;
@@ -2189,22 +2187,22 @@ class CSSFontFeatureValuesRuleCls extends CSSRuleInterface {
     rs(this).name = String(v == null ? "" : v);
   }
   get annotation(): FeatureValuesMap {
-    return rs<"features">(this).features.annotation;
+    return featureMap(rs<"features">(this), "annotation");
   }
   get ornaments(): FeatureValuesMap {
-    return rs<"features">(this).features.ornaments;
+    return featureMap(rs<"features">(this), "ornaments");
   }
   get stylistic(): FeatureValuesMap {
-    return rs<"features">(this).features.stylistic;
+    return featureMap(rs<"features">(this), "stylistic");
   }
   get swash(): FeatureValuesMap {
-    return rs<"features">(this).features.swash;
+    return featureMap(rs<"features">(this), "swash");
   }
   get characterVariant(): FeatureValuesMap {
-    return rs<"features">(this).features["character-variant"];
+    return featureMap(rs<"features">(this), "character-variant");
   }
   get styleset(): FeatureValuesMap {
-    return rs<"features">(this).features.styleset;
+    return featureMap(rs<"features">(this), "styleset");
   }
 }
 class CSSNamespaceRuleCls extends CSSRuleInterface implements Idl.CSSNamespaceRule {
@@ -2254,7 +2252,7 @@ class CSSKeyframesRuleCls extends CSSRuleInterface implements Idl.CSSKeyframesRu
     // ignored, as CSSOM specifies.
     if (split.unbalanced || split.length !== 1 || split.trailingGarbage) return;
     const parsed = split[0];
-    if (!parsed.selectorText) return;
+    if (parsed === undefined || !parsed.selectorText) return;
     s.childRules.push(constructKeyframe(parsed, s.parentSheet, this, s.onMutate));
     syncKeyframeIndexes(this, s.childRules);
     if (s.onMutate) s.onMutate();
@@ -2278,7 +2276,8 @@ class CSSKeyframesRuleCls extends CSSRuleInterface implements Idl.CSSKeyframesRu
 function findKeyframeIndex(rules: AnyCssRule[], select: unknown): number {
   const want = String(select == null ? "" : select).replace(/\s+/g, "");
   for (let i = rules.length - 1; i >= 0; i--) {
-    if (String(rules[i].keyText).replace(/\s+/g, "") === want) return i;
+    const rule = rules[i];
+    if (rule !== undefined && String(rule.keyText).replace(/\s+/g, "") === want) return i;
   }
   return -1;
 }
@@ -2378,7 +2377,7 @@ defineCounterStyleAttribute(
   },
 );
 for (const idlName of Object.keys(COUNTER_STYLE_IDL_TO_DESC)) {
-  const descName = COUNTER_STYLE_IDL_TO_DESC[idlName];
+  const descName = COUNTER_STYLE_IDL_TO_DESC[idlName] ?? "";
   defineCounterStyleAttribute(
     idlName,
     (self) => {
@@ -2530,6 +2529,7 @@ function parseSingleRuleOrThrow(text: unknown): ParsedRuleChunk {
     throw ruleSyntaxError(t);
   }
   const parsed = split[0];
+  if (parsed === undefined) throw ruleSyntaxError(t);
   const kind = classifyRuleKind(parsed);
   if (kind === "charset" || kind === "invalid" || kind === "margin") {
     throw ruleSyntaxError(t);
@@ -2775,7 +2775,7 @@ function classifyRuleKind(parsed: ParsedRuleChunk): string {
   if (marginRuleNameOf(sel)) return "margin";
   const at = (sel || raw).match(/^@([a-zA-Z-]+)/);
   if (!at) return sel ? "style" : "invalid";
-  const name = at[1].toLowerCase();
+  const name = (at[1] ?? "").toLowerCase();
   switch (name) {
     case "media":
       return "media";
@@ -2900,13 +2900,13 @@ function cssStringEnd(text: string, start: number): number {
 // `start`, or null when the token is malformed.
 function cssUrlTokenEnd(text: string, start: number): number | null {
   let i = start;
-  while (i < text.length && CSS_WHITESPACE.test(text[i])) i++;
+  while (i < text.length && CSS_WHITESPACE.test(text[i] ?? "")) i++;
   const quote = text[i];
   if (quote === '"' || quote === "'") {
     const end = cssStringEnd(text, i);
     if (text[end - 1] !== quote) return null;
     let j = end;
-    while (j < text.length && CSS_WHITESPACE.test(text[j])) j++;
+    while (j < text.length && CSS_WHITESPACE.test(text[j] ?? "")) j++;
     return text[j] === ")" ? j : null;
   }
   const close = text.indexOf(")", i);
@@ -2958,7 +2958,7 @@ function cssTextWithResolvedUrls(cssText: string, baseUrl: string): string {
     if (
       (ch === "u" || ch === "U") &&
       cssText.slice(i, i + 4).toLowerCase() === "url(" &&
-      !/[\w-]/.test(i > 0 ? cssText[i - 1] : "")
+      !/[\w-]/.test(i > 0 ? (cssText[i - 1] ?? "") : "")
     ) {
       const end = cssUrlTokenEnd(cssText, i + 4);
       if (end !== null) {
@@ -3056,6 +3056,14 @@ function makeFeatureValuesMap(onMutateRef: { fn: (() => void) | null }) {
     },
   };
   return { api, map: m };
+}
+
+// Every FEATURE_TYPES key is filled when a @font-feature-values rule is built, so a feature
+// map is always present for its own getters.
+function featureMap(state: RuleStateWith<"features">, name: string): FeatureValuesMap {
+  const map = state.features[name];
+  if (map === undefined) throw new TypeError("Illegal invocation");
+  return map;
 }
 
 const FEATURE_TYPES = [
@@ -3397,8 +3405,10 @@ function constructRule(
     for (const t of FEATURE_TYPES) features[t] = makeFeatureValuesMap(onMutateRef).api;
     for (const p of splitStylesheetRules(String(parsed.declText || ""))) {
       const fm = String(p.selectorText || "").match(/^@([a-zA-Z-]+)$/);
-      if (!fm || !FEATURE_TYPES.includes(fm[1].toLowerCase())) continue;
-      const target = features[fm[1].toLowerCase()];
+      const featureType = fm?.[1]?.toLowerCase();
+      if (!featureType || !FEATURE_TYPES.includes(featureType)) continue;
+      const target = features[featureType];
+      if (!target) continue;
       for (const decl of String(p.declText || "").split(";")) {
         const colon = decl.indexOf(":");
         if (colon <= 0) continue;
@@ -3422,7 +3432,7 @@ function constructRule(
         const blocks: string[] = [];
         for (const t of FEATURE_TYPES) {
           const map = features[t];
-          if (!map.size) continue;
+          if (!map?.size) continue;
           const entries: string[] = [];
           map.forEach((v: number[], k: string) => entries.push(k + ": " + v.join(" ") + ";"));
           blocks.push("@" + t + " { " + entries.join(" ") + " }");
@@ -3559,7 +3569,8 @@ function securityError(message: string): Error {
 // there, or null when the position is valid.
 function ruleKindBefore(rules: AnyCssRule[], end: number, kind: string): string | null {
   for (let j = 0; j < end; j++) {
-    const k = ruleState.get(rules[j])?.kind;
+    const rule = rules[j];
+    const k = rule ? ruleState.get(rule)?.kind : undefined;
     if (!k) continue;
     if (kind === "import" && (k === "import" || k === "charset" || k === "layer-statement")) {
       continue;
@@ -3680,9 +3691,7 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
   }
   function remirror() {
     if (!(isStyleEl && id >= 0)) return;
-    for (let idx = 0; idx < rules.length; idx++) {
-      ruleTexts[idx] = ruleTextForCascade(rules[idx]);
-    }
+    for (const [idx, rule] of rules.entries()) ruleTexts[idx] = ruleTextForCascade(rule);
     ruleTexts.length = rules.length;
     mirrorRuleTexts();
   }
@@ -4075,9 +4084,7 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
       }
     };
     const rerender = () => {
-      for (let idx = 0; idx < rules.length; idx++) {
-        ruleTexts[idx] = rules[idx].cssText;
-      }
+      for (const [idx, rule] of rules.entries()) ruleTexts[idx] = rule.cssText;
       ruleTexts.length = rules.length;
       syncMirrors();
     };
@@ -4705,11 +4712,11 @@ function hidesUppercaseNames(list: AttrCls[]): boolean {
 // The proxy in makeNamedNodeMap serves the indexed and named reads.
 class NamedNodeMapCls implements Idl.NamedNodeMap {
   readonly [index: number]: AttrCls | null;
-  item(index: number) {
+  item(index: number): AttrCls | null {
     const list = syncedNamedNodeMap(this)?.list;
     if (!list) return null;
     const idx = Number(index) >>> 0;
-    return idx >= 0 && idx < list.length ? list[idx] : null;
+    return idx >= 0 && idx < list.length ? (list[idx] ?? null) : null;
   }
   getNamedItem(name: string) {
     const byName = syncedNamedNodeMap(this)?.byName;
@@ -4780,9 +4787,8 @@ function makeNamedNodeMap(
 ): NamedNodeMapCls {
   const target: NamedNodeMapCls = Object.create(NamedNodeMapCls.prototype);
   // Without an explicit owner, take the first attribute's owner element.
-  if (!owner && list.length > 0 && list[0]._ownerElement) {
-    owner = list[0]._ownerElement;
-  }
+  const firstOwner = list[0]?._ownerElement;
+  if (!owner && firstOwner) owner = firstOwner;
   const state: NamedNodeMapState = { list, byName, owner, refresh };
   const sync = () => {
     refresh?.();
@@ -4877,7 +4883,7 @@ function filterByQualifiedName(candidates: Element[], qname: string): Element[] 
 
 function scopedQuerySelector(rootId: number, selector: unknown): Element | null {
   const all = scopedQuerySelectorAll(rootId, selector);
-  return all.length > 0 ? all[0] : null;
+  return all[0] ?? null;
 }
 
 const pseudoElementRegex =
@@ -4907,8 +4913,7 @@ function unsettledTemplatesUnder(rootId: number): Set<number> | null {
   }
   if (tplIds.length === 0) return null;
   let set: Set<number> | null = null;
-  for (let i = 0; i < tplIds.length; i++) {
-    const tid = tplIds[i];
+  for (const tid of tplIds) {
     if (templateContentFragment.has(tid)) continue;
     if (!set) set = new Set();
     set.add(tid);
@@ -5017,7 +5022,7 @@ function makeStaticNodeList<T extends NodeBase>(items: ArrayLike<T>): NodeListCl
   const writable = Object.create(NodeListCls.prototype) as WritableNodeList;
   const snapshot = Array.from(items);
   const n = snapshot.length;
-  for (let i = 0; i < n; i++) writable[i] = snapshot[i];
+  for (const [i, item] of snapshot.entries()) writable[i] = item;
   writable[nodeListLenSym] = n;
   // item() reads the list through this getter, so give the static list one.
   nodeListGetters.set(writable, () => snapshot);

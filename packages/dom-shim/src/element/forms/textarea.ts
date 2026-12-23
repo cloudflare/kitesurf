@@ -54,14 +54,14 @@ class HTMLTextAreaElement extends HTMLElement implements Idl.HTMLTextAreaElement
   declare rows: number;
   declare maxLength: number;
   declare minLength: number;
-  get type() {
+  override get type() {
     return "textarea";
   }
-  get value() {
+  override get value() {
     const s = inputStateOf(this);
     return normalizeLf(s.valueDirty ? s.value : childTextContent(this));
   }
-  set value(v) {
+  override set value(v) {
     const s = inputStateOf(this);
     // [LegacyNullToEmptyString]: null clears the value instead of writing "null".
     const str = v === null ? "" : String(v);
@@ -84,10 +84,10 @@ class HTMLTextAreaElement extends HTMLElement implements Idl.HTMLTextAreaElement
   set name(v) {
     this.setAttribute("name", String(v));
   }
-  get placeholder() {
+  override get placeholder() {
     return this.getAttribute("placeholder") || "";
   }
-  set placeholder(v) {
+  override set placeholder(v) {
     this.setAttribute("placeholder", String(v));
   }
   get autocomplete() {
@@ -109,10 +109,10 @@ class HTMLTextAreaElement extends HTMLElement implements Idl.HTMLTextAreaElement
     if (v) this.setAttribute("required", "");
     else this.removeAttribute("required");
   }
-  get disabled() {
+  override get disabled() {
     return this.hasAttribute("disabled");
   }
-  set disabled(v) {
+  override set disabled(v) {
     if (v) this.setAttribute("disabled", "");
     else this.removeAttribute("disabled");
   }
@@ -123,24 +123,24 @@ class HTMLTextAreaElement extends HTMLElement implements Idl.HTMLTextAreaElement
     if (v) this.setAttribute("readonly", "");
     else this.removeAttribute("readonly");
   }
-  get autofocus() {
+  override get autofocus() {
     return this.hasAttribute("autofocus");
   }
-  set autofocus(v) {
+  override set autofocus(v) {
     if (v) this.setAttribute("autofocus", "");
     else this.removeAttribute("autofocus");
   }
   get textLength() {
     return this.value.length;
   }
-  get form(): HTMLFormElement | null {
+  override get form(): HTMLFormElement | null {
     return resolveFormOwner(this);
   }
   get labels() {
     return labelsForControl(this);
   }
-  select() {}
-  setSelectionRange(_start: number, _end: number, _dir?: string) {}
+  override select() {}
+  override setSelectionRange(_start: number, _end: number, _dir?: string) {}
   ksMarkUserEdited(): void {
     inputStateOf(this).userEdited = true;
     editedSinceFocus.add(this);

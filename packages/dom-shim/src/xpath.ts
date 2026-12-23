@@ -909,7 +909,10 @@ function numberToString(x: number): string {
 }
 
 function toStringValue(v: Value): string {
-  if (isNodeSet(v)) return v.length ? stringValue(v[0]) : "";
+  if (isNodeSet(v)) {
+    const first = v[0];
+    return first ? stringValue(first) : "";
+  }
   if (typeof v === "number") return numberToString(v);
   if (typeof v === "boolean") return v ? "true" : "false";
   return v;

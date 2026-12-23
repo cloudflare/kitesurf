@@ -56,26 +56,27 @@ export function parseWebVtt(source: string): ParsedWebVttCue[] | null {
   const lines = body.replace(/\r\n?/g, "\n").split("\n");
   if (!/^WEBVTT(?:[ \t]|$)/.test((lines[0] ?? "").trim())) return null;
 
+  const lineAt = (i: number): string => lines[i] ?? "";
   const cues: ParsedWebVttCue[] = [];
   let index = 1;
   let scanned = 0;
   while (index < lines.length && cues.length < MAX_VTT_CUES && scanned < MAX_VTT_LINES) {
-    if (lines[index].trim() === "") {
+    if (lineAt(index).trim() === "") {
       index++;
       scanned++;
       continue;
     }
     let id = "";
     let timingIndex = index;
-    if (!lines[timingIndex].includes("-->")) {
-      id = lines[timingIndex].trim();
+    if (!lineAt(timingIndex).includes("-->")) {
+      id = lineAt(timingIndex).trim();
       timingIndex++;
       if (timingIndex >= lines.length) break;
     }
-    const timing = parseTiming(lines[timingIndex]);
+    const timing = parseTiming(lineAt(timingIndex));
     if (timing === null) {
       index = timingIndex + 1;
-      while (index < lines.length && lines[index].trim() !== "" && scanned < MAX_VTT_LINES) {
+      while (index < lines.length && lineAt(index).trim() !== "" && scanned < MAX_VTT_LINES) {
         index++;
         scanned++;
       }
@@ -86,8 +87,8 @@ export function parseWebVtt(source: string): ParsedWebVttCue[] | null {
     while (cursor < lines.length && scanned < MAX_VTT_LINES) {
       // Only an empty line ends a cue; a whitespace-only line is payload text. A missing
       // blank line between cues ends this cue where the next timing line starts.
-      if (lines[cursor] === "" || lines[cursor].includes("-->")) break;
-      text.push(lines[cursor]);
+      if (lineAt(cursor) === "" || lineAt(cursor).includes("-->")) break;
+      text.push(lineAt(cursor));
       cursor++;
       scanned++;
     }

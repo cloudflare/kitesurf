@@ -216,7 +216,7 @@ describe("fetch forbidden and CORS-safelisted headers", () => {
         ["content-type", "text/plain"],
       ],
     });
-    for (const [name, value] of [
+    for (const [name = "", value = ""] of [
       ["accept", "a".repeat(128)],
       ["accept-language", "b".repeat(128)],
       ["content-language", "c".repeat(128)],

@@ -12,10 +12,19 @@ import {
 } from "../../page-script/src/browser-env-idl.ts";
 import { runtimeInvokesHandlerProperties } from "../../page-script/src/event-handler-attributes.ts";
 
-const INTERFACES =
-  "BarProp External History MimeType MimeTypeArray Navigator Plugin PluginArray Screen UserActivation VisualViewport".split(
-    " ",
-  );
+const INTERFACES = [
+  "BarProp",
+  "External",
+  "History",
+  "MimeType",
+  "MimeTypeArray",
+  "Navigator",
+  "Plugin",
+  "PluginArray",
+  "Screen",
+  "UserActivation",
+  "VisualViewport",
+] as const;
 const ATTRIBUTES: Record<string, string> = {
   BarProp: "visible",
   External: "",
@@ -174,7 +183,7 @@ describe("browser environment IDL", () => {
         );
       }
       for (const entry of (OPERATIONS[name] ?? "").split(" ").filter(Boolean)) {
-        const [operation, length] = entry.split(":");
+        const [operation = "", length = ""] = entry.split(":");
         const method = methodOf(proto, operation);
         expect(method.length, `${name}.${operation}`).toBe(Number(length));
         expect(method.name, `${name}.${operation}`).toBe(operation);

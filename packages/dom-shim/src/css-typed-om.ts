@@ -184,6 +184,14 @@ function invertType(type: NumericType): NumericType {
   return out;
 }
 
+// Parse helpers always return a non-empty list; an absent entry is a defect, so reading the
+// first one is total.
+function firstOf<T>(values: readonly T[], what: string): T {
+  const first = values[0];
+  if (first === undefined) throw new TypeError(`${what}: no value`);
+  return first;
+}
+
 function formatNumber(value: number): string {
   if (Object.is(value, -0)) return "0";
   return String(value);
@@ -194,7 +202,7 @@ function formatNumber(value: number): string {
 function escapeCustomPropertyName(name: string): string {
   let out = "";
   for (let i = 0; i < name.length; i++) {
-    const char = name[i];
+    const char = name[i] ?? "";
     if (char === "\\") {
       out += char;
       if (i + 1 < name.length) out += name[++i];
@@ -229,7 +237,7 @@ export class CSSStyleValue implements Idl.CSSStyleValue {
   }
 
   static parse(propertyName: string, cssText: string): CSSStyleValue {
-    return CSSStyleValue.parseAll(propertyName, cssText)[0];
+    return firstOf(CSSStyleValue.parseAll(propertyName, cssText), "CSSStyleValue.parse");
   }
 
   static parseAll(propertyName: string, cssText: string): CSSStyleValue[] {
@@ -290,7 +298,7 @@ export class CSSKeywordValue extends CSSStyleValue implements Idl.CSSKeywordValu
 }
 
 export class CSSNumericValue extends CSSStyleValue implements Idl.CSSNumericValue {
-  static parse(cssText: string): CSSNumericValue {
+  static override parse(cssText: string): CSSNumericValue {
     const text = String(cssText);
     const parsed = typedValueFromDto(callTypedParser("parseTypedNumericValue", text));
     if (!(parsed instanceof CSSNumericValue)) {
@@ -372,20 +380,28 @@ export class CSSNumericValue extends CSSStyleValue implements Idl.CSSNumericValu
           .map(([unit, value]) => new CSSUnitValue(value, unit)),
       );
     }
-    units.slice(1).reduce((type, unit) => addTypes(type, numericType(unit)), numericType(units[0]));
+    units
+      .slice(1)
+      .reduce(
+        (type, unit) => addTypes(type, numericType(unit)),
+        numericType(firstOf(units, "math sum")),
+      );
     const totals = units.map(() => 0);
     for (const term of terms) {
       let converted = false;
       for (let i = 0; i < units.length; i++) {
         try {
-          totals[i] += term.to(units[i]).value;
+          const unit = units[i];
+          const total = totals[i];
+          if (unit === undefined || total === undefined) continue;
+          totals[i] = total + term.to(unit).value;
           converted = true;
           break;
         } catch {}
       }
       if (!converted) throw new TypeError("Value has units not present in the sum");
     }
-    return new CSSMathSum(...units.map((unit, i) => new CSSUnitValue(totals[i], unit)));
+    return new CSSMathSum(...units.map((unit, i) => new CSSUnitValue(totals[i] ?? 0, unit)));
   }
 }
 
@@ -426,10 +442,10 @@ export class CSSUnitValue extends CSSNumericValue implements Idl.CSSUnitValue {
   get unit(): string {
     return this._unit;
   }
-  type() {
+  override type() {
     return numericType(this._unit);
   }
-  toString() {
+  override toString() {
     const suffix = this._unit === "number" ? "" : this._unit === "percent" ? "%" : this._unit;
     return `${formatNumber(this._value)}${suffix}`;
   }
@@ -491,7 +507,10 @@ export class CSSNumericArray implements Idl.CSSNumericArray {
     return this._values.length;
   }
   *entries(): IterableIterator<[number, CSSNumericValue]> {
-    for (let i = 0; i < this.length; i++) yield [i, this._values[i]];
+    for (let i = 0; i < this.length; i++) {
+      const value = this._values[i];
+      if (value !== undefined) yield [i, value];
+    }
   }
   *keys(): IterableIterator<number> {
     for (let i = 0; i < this.length; i++) yield i;
@@ -503,7 +522,10 @@ export class CSSNumericArray implements Idl.CSSNumericArray {
     callback: (value: CSSNumericValue, index: number, array: CSSNumericArray) => void,
     thisArg?: unknown,
   ): void {
-    for (let i = 0; i < this.length; i++) callback.call(thisArg, this._values[i], i, this);
+    for (let i = 0; i < this.length; i++) {
+      const value = this._values[i];
+      if (value !== undefined) callback.call(thisArg, value, i, this);
+    }
   }
   [Symbol.iterator](): IterableIterator<CSSNumericValue> {
     return this.values();
@@ -518,7 +540,12 @@ function initializeVariadic(
   if (!values.length) throw new DOMException("At least one value is required", "SyntaxError");
   setMathOperator(self, operator);
   const numeric = values.map(toNumericValue);
-  numeric.slice(1).reduce((type, value) => addTypes(type, value.type()), numeric[0].type());
+  numeric
+    .slice(1)
+    .reduce(
+      (type, value) => addTypes(type, value.type()),
+      firstOf(numeric, "math operator").type(),
+    );
   self._values = new CSSNumericArray(numeric);
   lockSlot(self, "_values");
 }
@@ -526,7 +553,10 @@ function initializeVariadic(
 function variadicType(values: CSSNumericArray): NumericType {
   return values._values
     .slice(1)
-    .reduce((type, value) => addTypes(type, value.type()), values._values[0].type());
+    .reduce(
+      (type, value) => addTypes(type, value.type()),
+      firstOf(values._values, "variadicType").type(),
+    );
 }
 
 // How a nested math expression is being serialized, which decides whether it needs its own
@@ -534,7 +564,7 @@ function variadicType(values: CSSNumericArray): NumericType {
 type MathContext = "top" | "func" | "sum" | "product" | "unary";
 
 function serializeSum(values: CSSNumericValue[]): string {
-  let text = serializeMathNode(values[0], "sum");
+  let text = serializeMathNode(firstOf(values, "serializeSum"), "sum");
   for (const value of values.slice(1)) {
     text +=
       value instanceof CSSMathNegate
@@ -545,7 +575,7 @@ function serializeSum(values: CSSNumericValue[]): string {
 }
 
 function serializeProduct(values: CSSNumericValue[]): string {
-  let text = serializeMathNode(values[0], "product");
+  let text = serializeMathNode(firstOf(values, "serializeProduct"), "product");
   for (const value of values.slice(1)) {
     text +=
       value instanceof CSSMathInvert
@@ -600,10 +630,10 @@ export class CSSMathSum extends CSSMathValue implements Idl.CSSMathSum {
   get values() {
     return this._values;
   }
-  type() {
+  override type() {
     return variadicType(this._values);
   }
-  toString() {
+  override toString() {
     return serializeMathNode(this, "top");
   }
 }
@@ -622,12 +652,15 @@ export class CSSMathProduct extends CSSMathValue implements Idl.CSSMathProduct {
   get values() {
     return this._values;
   }
-  type() {
+  override type() {
     return this._values._values
       .slice(1)
-      .reduce((type, value) => multiplyTypes(type, value.type()), this._values._values[0].type());
+      .reduce(
+        (type, value) => multiplyTypes(type, value.type()),
+        firstOf(this._values._values, "CSSMathProduct").type(),
+      );
   }
-  toString() {
+  override toString() {
     return serializeMathNode(this, "top");
   }
 }
@@ -644,10 +677,10 @@ export class CSSMathNegate extends CSSMathValue implements Idl.CSSMathNegate {
   get value() {
     return this._value;
   }
-  type() {
+  override type() {
     return cloneType(this._value.type());
   }
-  toString() {
+  override toString() {
     return serializeMathNode(this, "top");
   }
 }
@@ -664,10 +697,10 @@ export class CSSMathInvert extends CSSMathValue implements Idl.CSSMathInvert {
   get value() {
     return this._value;
   }
-  type() {
+  override type() {
     return invertType(this._value.type());
   }
-  toString() {
+  override toString() {
     return serializeMathNode(this, "top");
   }
 }
@@ -682,10 +715,10 @@ export class CSSMathMin extends CSSMathValue implements Idl.CSSMathMin {
   get values() {
     return this._values;
   }
-  type() {
+  override type() {
     return variadicType(this._values);
   }
-  toString() {
+  override toString() {
     return serializeMathNode(this, "top");
   }
 }
@@ -700,10 +733,10 @@ export class CSSMathMax extends CSSMathValue implements Idl.CSSMathMax {
   get values() {
     return this._values;
   }
-  type() {
+  override type() {
     return variadicType(this._values);
   }
-  toString() {
+  override toString() {
     return serializeMathNode(this, "top");
   }
 }
@@ -733,10 +766,10 @@ export class CSSMathClamp extends CSSMathValue implements Idl.CSSMathClamp {
   get upper() {
     return this._upper;
   }
-  type() {
+  override type() {
     return addTypes(addTypes(this._lower.type(), this._value.type()), this._upper.type());
   }
-  toString() {
+  override toString() {
     return serializeMathNode(this, "top");
   }
 }
@@ -768,9 +801,10 @@ function representativeUnit(value: CSSNumericValue): string | null {
   if (value instanceof CSSMathNegate || value instanceof CSSMathInvert)
     return representativeUnit(value.value);
   if (value instanceof CSSMathSum || value instanceof CSSMathMin || value instanceof CSSMathMax) {
-    return representativeUnit(value.values._values[0]);
+    return representativeUnit(firstOf(value.values._values, "representativeUnit"));
   }
-  if (value instanceof CSSMathProduct) return representativeUnit(value.values._values[0]);
+  if (value instanceof CSSMathProduct)
+    return representativeUnit(firstOf(value.values._values, "representativeUnit"));
   if (value instanceof CSSMathClamp) return representativeUnit(value.lower);
   return null;
 }
@@ -797,7 +831,8 @@ function simplifyAddLike(
         : new CSSMathMax(...flat);
   if (!flat.every((value) => value instanceof CSSUnitValue)) return result;
   const units = flat as CSSUnitValue[];
-  if (units.some((value) => value.unit !== units[0].unit)) return result;
+  const firstUnit = firstOf(units, "simplifyAddLike").unit;
+  if (units.some((value) => value.unit !== firstUnit)) return result;
   const numbers = units.map((value) => value.value);
   const simplified =
     operator === "sum"
@@ -805,7 +840,7 @@ function simplifyAddLike(
       : operator === "min"
         ? Math.min(...numbers)
         : Math.max(...numbers);
-  return new CSSUnitValue(simplified, units[0].unit);
+  return new CSSUnitValue(simplified, firstUnit);
 }
 
 function simplifyProduct(values: CSSNumericValue[]): CSSNumericValue {
@@ -838,7 +873,13 @@ function numericEquals(a: CSSNumericValue, b: CSSNumericValue): boolean {
   ) {
     const left = a.values._values;
     const right = b.values._values;
-    return left.length === right.length && left.every((value, i) => numericEquals(value, right[i]));
+    return (
+      left.length === right.length &&
+      left.every((value, i) => {
+        const other = right[i];
+        return other !== undefined && numericEquals(value, other);
+      })
+    );
   }
   if (
     (a instanceof CSSMathNegate && b instanceof CSSMathNegate) ||
@@ -885,14 +926,14 @@ function evaluateNumeric(value: CSSNumericValue): EvaluatedNumeric {
   if (value instanceof CSSMathInvert) {
     const inner = evaluateNumeric(value.value);
     const atoms: Record<string, number> = {};
-    for (const unit of Object.keys(inner.atoms)) atoms[unit] = -inner.atoms[unit];
+    for (const unit of Object.keys(inner.atoms)) atoms[unit] = -(inner.atoms[unit] ?? 0);
     return { value: 1 / inner.value, type: invertType(inner.type), atoms };
   }
   if (value instanceof CSSMathProduct) {
     return value.values._values.map(evaluateNumeric).reduce((left, right) => {
       const atoms = { ...left.atoms };
       for (const unit of Object.keys(right.atoms)) {
-        const exponent = (atoms[unit] || 0) + right.atoms[unit];
+        const exponent = (atoms[unit] || 0) + (right.atoms[unit] ?? 0);
         if (exponent) atoms[unit] = exponent;
         else delete atoms[unit];
       }
@@ -915,7 +956,7 @@ function evaluateNumeric(value: CSSNumericValue): EvaluatedNumeric {
   }
   if (value instanceof CSSMathSum || value instanceof CSSMathMin || value instanceof CSSMathMax) {
     const evaluated = value.values._values.map(evaluateNumeric);
-    const first = evaluated[0];
+    const first = firstOf(evaluated, "evaluateNumeric");
     if (
       evaluated.some(
         (part) => !typeEquals(first.type, part.type) || !atomsEqual(first.atoms, part.atoms),
@@ -1028,8 +1069,9 @@ function simpleColorNumeric(
 function splitColorFunction(body: string): { channels: string[]; alpha?: string } {
   const slash = body.split("/");
   if (slash.length > 2) return { channels: [] };
-  const commaSyntax = slash[0].includes(",");
-  let channels = commaSyntax ? slash[0].split(",") : slash[0].trim().split(/\s+/);
+  const firstSlash = slash[0] ?? "";
+  const commaSyntax = firstSlash.includes(",");
+  let channels = commaSyntax ? firstSlash.split(",") : firstSlash.trim().split(/\s+/);
   let alpha: string | undefined = slash[1]?.trim();
   if (commaSyntax && !alpha && channels.length === 4) alpha = channels.pop()?.trim();
   channels = channels.map((value) => value.trim()).filter(Boolean);
@@ -1093,28 +1135,32 @@ function parseColorValue(cssText: unknown): CSSStyleValue {
   if (CSS_COLOR_KEYWORDS.has(lower)) return new CSSKeywordValue(lower);
   const hex = /^#([\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i.exec(text);
   if (hex) {
+    const digits = hex[1] ?? "";
     const expanded =
-      hex[1].length <= 4 ? [...hex[1]].map((digit) => digit + digit).join("") : hex[1];
+      digits.length <= 4 ? [...digits].map((digit) => digit + digit).join("") : digits;
     const channels = [0, 2, 4].map((index) => parseInt(expanded.slice(index, index + 2), 16));
     const alpha = expanded.length === 8 ? (parseInt(expanded.slice(6), 16) / 255) * 100 : 100;
     return new CSSRGB(
-      new CSSUnitValue(channels[0], "number"),
-      new CSSUnitValue(channels[1], "number"),
-      new CSSUnitValue(channels[2], "number"),
+      new CSSUnitValue(channels[0] ?? 0, "number"),
+      new CSSUnitValue(channels[1] ?? 0, "number"),
+      new CSSUnitValue(channels[2] ?? 0, "number"),
       new CSSUnitValue(alpha, "percent"),
     );
   }
   const fn = /^([a-z]+)\((.*)\)$/i.exec(text);
   if (!fn) return colorSyntaxError("Invalid color");
-  const name = fn[1].toLowerCase();
-  const parts = splitColorFunction(fn[2]);
+  const name = (fn[1] ?? "").toLowerCase();
+  const parts = splitColorFunction(fn[2] ?? "");
   const alpha =
     parts.alpha === undefined
       ? new CSSUnitValue(100, "percent")
       : simpleColorNumeric(parts.alpha, "percent");
   if (!alpha || parts.channels.length !== 3) return colorSyntaxError("Invalid color");
   const parsed = (kinds: Array<"rgb" | "percent" | "number" | "angle">) =>
-    parts.channels.map((channel, index) => simpleColorNumeric(channel, kinds[index]));
+    parts.channels.map((channel, index) => {
+      const kind = kinds[index];
+      return kind === undefined ? null : simpleColorNumeric(channel, kind);
+    });
   let channels: Array<CSSColorChannel | null>;
   if (name === "rgb" || name === "rgba") {
     channels = parsed(["rgb", "rgb", "rgb"]);
@@ -1154,7 +1200,7 @@ function parseColorValue(cssText: unknown): CSSStyleValue {
 }
 
 export class CSSColorValue extends CSSStyleValue implements Idl.CSSColorValue {
-  static parse(cssText: string): CSSStyleValue {
+  static override parse(cssText: string): CSSStyleValue {
     return parseColorValue(cssText);
   }
 }
@@ -1200,7 +1246,7 @@ export class CSSRGB extends CSSColorValue implements Idl.CSSRGB {
   set alpha(value: Idl.CSSColorPercent) {
     this._alpha = colorPercent(value, "alpha");
   }
-  toString() {
+  override toString() {
     return serializeColorFunction("rgb", [this.r, this.g, this.b], this.alpha);
   }
 }
@@ -1246,7 +1292,7 @@ export class CSSHSL extends CSSColorValue implements Idl.CSSHSL {
   set alpha(value: Idl.CSSColorPercent) {
     this._alpha = colorPercent(value, "alpha");
   }
-  toString() {
+  override toString() {
     return serializeColorFunction("hsl", [this.h, this.s, this.l], this.alpha);
   }
 }
@@ -1295,7 +1341,7 @@ export class CSSHWB extends CSSColorValue implements Idl.CSSHWB {
   set alpha(value: Idl.CSSColorPercent) {
     this._alpha = colorPercent(value, "alpha");
   }
-  toString() {
+  override toString() {
     return serializeColorFunction("hwb", [this.h, this.w, this.b], this.alpha);
   }
 }
@@ -1342,7 +1388,7 @@ abstract class CSSCartesianColor extends CSSColorValue {
   set alpha(value: Idl.CSSColorPercent) {
     this._alpha = colorPercent(value, "alpha");
   }
-  toString(): string {
+  override toString(): string {
     return serializeColorFunction(this._functionName, [this.l, this.a, this.b], this.alpha);
   }
 }
@@ -1394,7 +1440,7 @@ abstract class CSSPolarColor extends CSSColorValue {
   set alpha(value: Idl.CSSColorPercent) {
     this._alpha = colorPercent(value, "alpha");
   }
-  toString(): string {
+  override toString(): string {
     return serializeColorFunction(this._functionName, [this.l, this.c, this.h], this.alpha);
   }
 }
@@ -1484,7 +1530,7 @@ export class CSSColor extends CSSColorValue implements Idl.CSSColor {
   set alpha(value: Idl.CSSNumberish) {
     this._alpha = colorAlpha(value);
   }
-  toString() {
+  override toString() {
     const alpha =
       this.alpha instanceof CSSUnitValue && this.alpha.unit === "number" && this.alpha.value === 1
         ? ""
@@ -1666,8 +1712,8 @@ const CSS_IDENT_CHAR = /[A-Za-z0-9_\-\u0080-\uFFFF\\]/;
 // between them, so 'lem' + 'on' serializes as 'lem/**/on'.
 function needsCommentSeparator(previous: string, next: string): boolean {
   if (!previous || !next) return false;
-  const left = previous[previous.length - 1];
-  const right = next[0];
+  const left = previous[previous.length - 1] ?? "";
+  const right = next[0] ?? "";
   if (left === "/" && right === "*") return true;
   if ((left === "@" || left === "#") && CSS_IDENT_CHAR.test(right)) return true;
   if (CSS_IDENT_CHAR.test(left) && CSS_IDENT_CHAR.test(right)) return true;
@@ -1892,12 +1938,12 @@ export class CSSTranslate extends CSSTransformComponent implements Idl.CSSTransl
   set z(value: Idl.CSSNumericValue) {
     this._z = asLength(value, "z");
   }
-  toMatrix() {
+  override toMatrix() {
     const x = numericIn(this.x, "px"),
       y = numericIn(this.y, "px");
     return new DOMMatrix().translate(x, y, this.is2D ? 0 : numericIn(this.z, "px"));
   }
-  toString() {
+  override toString() {
     const x = serializeTransformNumeric(this._x),
       y = serializeTransformNumeric(this._y);
     return this.is2D
@@ -1955,7 +2001,7 @@ export class CSSRotate extends CSSTransformComponent implements Idl.CSSRotate {
   set angle(value: Idl.CSSNumericValue) {
     this._angle = asAngle(value, "angle");
   }
-  toMatrix() {
+  override toMatrix() {
     const angle = numericIn(this.angle, "deg");
     if (this.is2D) return new DOMMatrix().rotate(angle);
     return new DOMMatrix().rotateAxisAngle(
@@ -1965,7 +2011,7 @@ export class CSSRotate extends CSSTransformComponent implements Idl.CSSRotate {
       angle,
     );
   }
-  toString() {
+  override toString() {
     const angle = serializeTransformNumeric(this._angle);
     return this.is2D
       ? `rotate(${angle})`
@@ -2002,14 +2048,14 @@ export class CSSScale extends CSSTransformComponent implements Idl.CSSScale {
   set z(value: Idl.CSSNumberish) {
     this._z = asNumberish(value, "z");
   }
-  toMatrix() {
+  override toMatrix() {
     return new DOMMatrix().scale(
       numericIn(this._x, "number"),
       numericIn(this._y, "number"),
       this.is2D ? 1 : numericIn(this._z, "number"),
     );
   }
-  toString() {
+  override toString() {
     const x = serializeTransformNumeric(this._x),
       y = serializeTransformNumeric(this._y);
     return this.is2D
@@ -2042,12 +2088,12 @@ export class CSSSkew extends CSSTransformComponent implements Idl.CSSSkew {
   override get is2D() {
     return true;
   }
-  toMatrix() {
+  override toMatrix() {
     const ax = Math.tan(numericIn(this.ax, "rad")),
       ay = Math.tan(numericIn(this.ay, "rad"));
     return new DOMMatrix([1, ay, ax, 1, 0, 0]);
   }
-  toString() {
+  override toString() {
     const ax = serializeTransformNumeric(this._ax);
     return numericIn(this._ay, "deg") === 0
       ? `skew(${ax})`
@@ -2070,10 +2116,10 @@ export class CSSSkewX extends CSSTransformComponent implements Idl.CSSSkewX {
   override get is2D() {
     return true;
   }
-  toMatrix() {
+  override toMatrix() {
     return new DOMMatrix().skewX(numericIn(this.ax, "deg"));
   }
-  toString() {
+  override toString() {
     return `skewX(${serializeTransformNumeric(this._ax)})`;
   }
 }
@@ -2093,10 +2139,10 @@ export class CSSSkewY extends CSSTransformComponent implements Idl.CSSSkewY {
   override get is2D() {
     return true;
   }
-  toMatrix() {
+  override toMatrix() {
     return new DOMMatrix().skewY(numericIn(this.ay, "deg"));
   }
-  toString() {
+  override toString() {
     return `skewY(${serializeTransformNumeric(this._ay)})`;
   }
 }
@@ -2119,12 +2165,12 @@ export class CSSPerspective extends CSSTransformComponent implements Idl.CSSPers
   override get is2D() {
     return false;
   }
-  toMatrix() {
+  override toMatrix() {
     if (this._length instanceof CSSKeywordValue) return new DOMMatrix();
     const length = Math.max(1, numericIn(this._length, "px"));
     return new DOMMatrix([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1 / length, 0, 0, 0, 1]);
   }
-  toString() {
+  override toString() {
     const value =
       this._length instanceof CSSUnitValue && this._length.value < 0
         ? `calc(${serializeTransformNumeric(this._length)})`
@@ -2154,13 +2200,13 @@ export class CSSMatrixComponent extends CSSTransformComponent implements Idl.CSS
     if (!(value instanceof DOMMatrix)) throw new TypeError("matrix must be a DOMMatrix");
     this._matrix = value;
   }
-  toMatrix() {
+  override toMatrix() {
     const m = this.matrix;
     return this.is2D
       ? new DOMMatrix([m.a, m.b, m.c, m.d, m.e, m.f])
       : new DOMMatrix(Array.from(m.toFloat64Array()));
   }
-  toString() {
+  override toString() {
     return String(this.toMatrix());
   }
 }
@@ -2286,7 +2332,10 @@ export class CSSTransformValue extends CSSStyleValue implements Idl.CSSTransform
   }
   *entries(): IterableIterator<[number, CSSTransformComponent]> {
     const components = componentsFor(this);
-    for (let i = 0; i < components.length; i++) yield [i, components[i]];
+    for (let i = 0; i < components.length; i++) {
+      const component = components[i];
+      if (component !== undefined) yield [i, component];
+    }
   }
   *keys(): IterableIterator<number> {
     for (let i = 0; i < this.length; i++) yield i;
@@ -2299,7 +2348,10 @@ export class CSSTransformValue extends CSSStyleValue implements Idl.CSSTransform
     thisArg?: unknown,
   ): void {
     const components = componentsFor(this);
-    for (let i = 0; i < components.length; i++) callback.call(thisArg, components[i], i, this);
+    for (let i = 0; i < components.length; i++) {
+      const component = components[i];
+      if (component !== undefined) callback.call(thisArg, component, i, this);
+    }
   }
   [Symbol.iterator](): IterableIterator<CSSTransformComponent> {
     return this.values();
@@ -2310,7 +2362,7 @@ export class CSSTransformValue extends CSSStyleValue implements Idl.CSSTransform
       new DOMMatrix(),
     );
   }
-  toString() {
+  override toString() {
     return componentsFor(this).map(String).join(" ");
   }
 }
@@ -2542,7 +2594,7 @@ function isVarFunctionAt(text: string, index: number): boolean {
   return (
     (text[index] === "v" || text[index] === "V") &&
     /^var\(/i.test(text.slice(index, index + 4)) &&
-    (index === 0 || !CSS_IDENT_CHAR.test(text[index - 1]))
+    (index === 0 || !CSS_IDENT_CHAR.test(text[index - 1] ?? ""))
   );
 }
 
@@ -2653,7 +2705,7 @@ function reify(property: string, cssText: string): CSSStyleValue | undefined {
   }
   const calc = /^calc\((.*)\)$/i.exec(text);
   if (calc) {
-    const terms = calc[1].split(/\s+\+\s+/).map((term) => reifyNumeric(term));
+    const terms = (calc[1] ?? "").split(/\s+\+\s+/).map((term) => reifyNumeric(term));
     if (terms.every((term) => term !== null))
       return new CSSMathSum(...(terms as CSSNumericValue[]));
   }
@@ -2779,7 +2831,7 @@ export class StylePropertyMapReadOnly
 export class StylePropertyMap extends StylePropertyMapReadOnly implements Idl.StylePropertyMap {
   _associatedValues = new Map<string, { declarationValue: string; value: CSSStyleValue }>();
 
-  get(propertyName: string) {
+  override get(propertyName: string) {
     const property = normalizeProperty(propertyName);
     assertSupportedProperty(property);
     const associated = this._associatedValues.get(property);

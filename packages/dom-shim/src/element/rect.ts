@@ -86,32 +86,32 @@ export class DOMRectReadOnly implements Idl.DOMRectReadOnly {
   }
 }
 export class DOMRect extends DOMRectReadOnly implements Idl.DOMRect {
-  static fromRect(other?: Idl.DOMRectInit | null): DOMRect {
+  static override fromRect(other?: Idl.DOMRectInit | null): DOMRect {
     const state = rectInitState(other);
     return new this(state.x, state.y, state.width, state.height);
   }
-  get x() {
+  override get x() {
     return rectState(this).x;
   }
-  set x(v: number) {
+  override set x(v: number) {
     rectState(this).x = Number(v);
   }
-  get y() {
+  override get y() {
     return rectState(this).y;
   }
-  set y(v: number) {
+  override set y(v: number) {
     rectState(this).y = Number(v);
   }
-  get width() {
+  override get width() {
     return rectState(this).width;
   }
-  set width(v: number) {
+  override set width(v: number) {
     rectState(this).width = Number(v);
   }
-  get height() {
+  override get height() {
     return rectState(this).height;
   }
-  set height(v: number) {
+  override set height(v: number) {
     rectState(this).height = Number(v);
   }
 }

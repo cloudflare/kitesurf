@@ -126,7 +126,7 @@ class HTMLImageElement extends HTMLElement implements Idl.HTMLImageElement {
       });
     });
   }
-  [attributeChangeSteps](localName: string, value: string | null): void {
+  override [attributeChangeSteps](localName: string, value: string | null): void {
     super[attributeChangeSteps](localName, value);
     // https://html.spec.whatwg.org/#relevant-mutations
     if (localName === "src" || localName === "srcset" || localName === "sizes") {
@@ -241,7 +241,8 @@ function selectedImageSource(el: HTMLImageElement): string {
         const media = child.getAttribute("media");
         if (media && !mediaMatches(media)) continue;
         const type = child.getAttribute("type");
-        if (type && !SUPPORTED_IMAGE_TYPES.has(type.split(";")[0].trim().toLowerCase())) continue;
+        if (type && !SUPPORTED_IMAGE_TYPES.has((type.split(";")[0] ?? "").trim().toLowerCase()))
+          continue;
         const parsed = parseSrcsetAttribute(child.getAttribute("srcset") ?? "");
         if (parsed.length > 0) {
           candidates = parsed;
@@ -436,7 +437,7 @@ function parseSizesLength(text: string, depth = 0): number | null {
   const match = SIZES_LENGTH.exec(trimmed);
   if (!match) return null;
   const n = Number(match[1]);
-  return Number.isFinite(n) ? lengthToPx(match[1], match[2].toLowerCase()) : null;
+  return Number.isFinite(n) ? lengthToPx(match[1] ?? "", (match[2] ?? "").toLowerCase()) : null;
 }
 
 // Left-to-right + and - inside calc(); clamp only the final result.

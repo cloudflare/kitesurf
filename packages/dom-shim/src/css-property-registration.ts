@@ -67,7 +67,7 @@ function unescapeCss(text: string): string | null {
 
 export function readIdent(text: string): string | null {
   const match = CSS_IDENT_COMPONENT.exec(text);
-  return match !== null && match[2] === "" ? unescapeCss(match[1]) : null;
+  return match !== null && match[2] === "" ? unescapeCss(match[1] ?? "") : null;
 }
 
 // --- Syntax string validation ----------------------------------------------
@@ -75,11 +75,13 @@ export function readIdent(text: string): string | null {
 function isValidSyntaxComponent(text: string): boolean {
   const type = /^<([a-z-]+)>([+#]?)$/.exec(text);
   if (type !== null) {
-    return SUPPORTED_SYNTAX_TYPES.has(type[1]) && (type[1] !== "transform-list" || type[2] === "");
+    return (
+      SUPPORTED_SYNTAX_TYPES.has(type[1] ?? "") && (type[1] !== "transform-list" || type[2] === "")
+    );
   }
   const match = CSS_IDENT_COMPONENT.exec(text);
   if (match === null) return false;
-  const ident = unescapeCss(match[1]);
+  const ident = unescapeCss(match[1] ?? "");
   return ident !== null && !WIDE_KEYWORDS.has(asciiLowercase(ident));
 }
 

@@ -314,6 +314,7 @@ export function removeListener(
   if (!list) return;
   for (let i = 0; i < list.length; i++) {
     const e = list[i];
+    if (e === undefined) continue;
     if (e.listener === listener && e.capture === capture) {
       e.detachAbort?.();
       e.detachAbort = undefined;
@@ -459,7 +460,8 @@ export function propagationPath(
     }
   }
   // Window is only in the path of a tree that reaches the page document.
-  if (eventType !== "load" && path[path.length - 1].key === DOCUMENT_ID) {
+  const lastEntry = path[path.length - 1];
+  if (eventType !== "load" && lastEntry !== undefined && lastEntry.key === DOCUMENT_ID) {
     path.push({
       key: WINDOW_KEY,
       target: retargetId(targetKey, WINDOW_KEY),
@@ -807,6 +809,7 @@ function dispatchOnKeyInnerUnsafe(
   for (let i = path.length - 1; i >= 0; i--) {
     if (state.stopPropagation) break;
     const entry = path[i];
+    if (entry === undefined) continue;
     state.eventPhase = entry.target === entry.key ? 2 : 1;
     const list = listenersFor(entry.key, metadata.type, false);
     if (!list || list.length === 0) continue;
@@ -818,6 +821,7 @@ function dispatchOnKeyInnerUnsafe(
   for (let i = 0; i < path.length; i++) {
     if (state.stopPropagation) break;
     const entry = path[i];
+    if (entry === undefined) continue;
     const isAtTarget = entry.target === entry.key;
     if (!isAtTarget && !metadata.bubbles) continue;
     state.eventPhase = isAtTarget ? 2 : 3;

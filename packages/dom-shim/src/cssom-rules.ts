@@ -523,7 +523,7 @@ function parseCssIdent(raw: string, caseSensitive: boolean): string | null {
   let unescaped = "";
   let i = 0;
   while (i < raw.length) {
-    const ch = raw[i];
+    const ch = raw[i] ?? "";
     if (ch === "\\") {
       i++;
       if (i >= raw.length || raw[i] === "\n" || raw[i] === "\r" || raw[i] === "\f") return null;
@@ -638,13 +638,14 @@ function parseMediaFeature(inner: string): MediaFeature {
     const name = parseMediaFeatureName(text);
     return name === null ? { kind: "invalid" } : { kind: "named", name, value: null };
   }
-  if (parts.length === 3) return singleComparison(parts[0], parts[1], parts[2]);
+  if (parts.length === 3) return singleComparison(parts[0] ?? "", parts[1] ?? "", parts[2] ?? "");
   if (parts.length === 5) return parseRangePair(parts);
   return { kind: "invalid" };
 }
 
 function parseRangePair(parts: readonly string[]): MediaFeature {
-  const [lowerValue, lowerOperator, nameText, upperOperator, upperValue] = parts;
+  const [lowerValue = "", lowerOperator = "", nameText = "", upperOperator = "", upperValue = ""] =
+    parts;
   const name = parseMediaFeatureName(nameText);
   const lower = normalizeFeatureText(lowerValue);
   const upper = normalizeFeatureText(upperValue);

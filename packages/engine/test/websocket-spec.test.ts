@@ -182,7 +182,9 @@ beforeAll(async () => {
   }) as typeof fetch;
   installWebSocketFacade = websocketModule.installWebSocketFacade;
   installWebSocketFacade();
-  WebSocketCtor = Reflect.get(globalThis, "WebSocket") as WsConstructor;
+  const installed: unknown = Reflect.get(globalThis, "WebSocket");
+  if (typeof installed !== "function") throw new Error("WebSocket facade was not installed");
+  WebSocketCtor = installed as WsConstructor;
 });
 
 afterEach(() => {

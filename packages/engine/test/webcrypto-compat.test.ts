@@ -35,7 +35,7 @@ async function generateHmac(extractable = true): Promise<CryptoKey> {
   );
 }
 
-async function generateEcPair(name: "ECDSA" | "ECDH", usages: KeyUsage[]): Promise<CryptoKeyPair> {
+async function generateEcPair(name: "ECDSA" | "ECDH", usages: string[]): Promise<CryptoKeyPair> {
   return pairOf(await crypto.subtle.generateKey({ name, namedCurve: "P-256" }, true, usages));
 }
 
@@ -142,16 +142,10 @@ describe("CryptoKey structured cloning", () => {
     const bob = await generateEcPair("ECDH", ["deriveBits"]);
     const clonedBobPublic = structuredClone({ key: bob.publicKey }).key;
     const clonedAlicePrivate = structuredClone({ key: alice.privateKey }).key;
-    const expected = await crypto.subtle.deriveBits(
-      { name: "ECDH", public: bob.publicKey },
-      alice.privateKey,
-      256,
-    );
-    const actual = await crypto.subtle.deriveBits(
-      { name: "ECDH", public: clonedBobPublic },
-      clonedAlicePrivate,
-      256,
-    );
+    const expectedAlgorithm = { name: "ECDH", public: bob.publicKey };
+    const expected = await crypto.subtle.deriveBits(expectedAlgorithm, alice.privateKey, 256);
+    const actualAlgorithm = { name: "ECDH", public: clonedBobPublic };
+    const actual = await crypto.subtle.deriveBits(actualAlgorithm, clonedAlicePrivate, 256);
     expect(new Uint8Array(actual)).toEqual(new Uint8Array(expected));
   });
 });

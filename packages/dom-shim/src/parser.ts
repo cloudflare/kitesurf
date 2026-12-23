@@ -281,7 +281,7 @@ class ParsedElement {
         ? handle.elementName(id)
         : undefined;
     if (exact) {
-      const [ns, prefix, local] = exact;
+      const [ns = "", prefix = "", local = ""] = exact;
       this.namespaceURI = ns || null;
       this.prefix = prefix || null;
       this.localName = local;
@@ -444,23 +444,24 @@ class ParsedElement {
   }
   get firstChild(): ParsedElement | null {
     const ids = this._childIds();
-    return ids.length > 0
+    return ids[0] !== undefined
       ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this.ownerDocument)
       : null;
   }
   get lastChild(): ParsedElement | null {
     const ids = this._childIds();
-    return ids.length > 0
-      ? getOrCreateParsedNode(requireParsedHandle(this), ids[ids.length - 1], this.ownerDocument)
+    const last = ids[ids.length - 1];
+    return last !== undefined
+      ? getOrCreateParsedNode(requireParsedHandle(this), last, this.ownerDocument)
       : null;
   }
   get firstElementChild(): ParsedElement | null {
     const kids = this.children;
-    return kids.length > 0 ? kids[0] : null;
+    return kids[0] ?? null;
   }
   get lastElementChild(): ParsedElement | null {
     const kids = this.children;
-    return kids.length > 0 ? kids[kids.length - 1] : null;
+    return kids[kids.length - 1] ?? null;
   }
   get parentNode(): ParsedOwnerDocumentValue | ParsedElement | null {
     let pid;
@@ -521,7 +522,7 @@ class ParsedElement {
       throw new TypeError("querySelector: 1 argument required");
     }
     const ids = this._scopedQS(selector);
-    return ids.length > 0
+    return ids[0] !== undefined
       ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this.ownerDocument)
       : null;
   }
@@ -788,11 +789,11 @@ class ParsedFragment {
   }
   get firstChild(): ParsedElement | null {
     const k = this.childNodes;
-    return k.length > 0 ? k[0] : null;
+    return k[0] ?? null;
   }
   get lastChild(): ParsedElement | null {
     const k = this.childNodes;
-    return k.length > 0 ? k[k.length - 1] : null;
+    return k[k.length - 1] ?? null;
   }
   normalize(): void {
     normalizeParsedSubtree(this);
@@ -854,7 +855,7 @@ class ParsedFragment {
         "SyntaxError",
       );
     }
-    return ids.length > 0
+    return ids[0] !== undefined
       ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this.ownerDocument)
       : null;
   }
@@ -890,7 +891,7 @@ class ParsedFragment {
   }
   getElementById(id: unknown): ParsedElement | null {
     const ids = this.querySelectorAll("#" + String(id).replace(/[^a-zA-Z0-9_-]/g, "\\$&"));
-    return ids.length > 0 ? ids[0] : null;
+    return ids[0] ?? null;
   }
   addEventListener(): void {}
   removeEventListener(): void {}
@@ -1162,7 +1163,7 @@ class ParsedDocument {
     } catch {
       return null;
     }
-    return ids.length > 0 ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this) : null;
+    return ids[0] !== undefined ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this) : null;
   }
   get head(): ParsedElement | null {
     let ids;
@@ -1171,7 +1172,7 @@ class ParsedDocument {
     } catch {
       return null;
     }
-    return ids.length > 0 ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this) : null;
+    return ids[0] !== undefined ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this) : null;
   }
   get children(): ParsedElement[] {
     const docEl = this.documentElement;

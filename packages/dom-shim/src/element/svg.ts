@@ -111,6 +111,7 @@ const SVG_INTERFACE_TABLE: ReadonlyArray<readonly [string, string, string]> = [
 
 for (const [name, parentName, localName] of SVG_INTERFACE_TABLE) {
   const base = SVG_ELEMENT_INTERFACES[parentName];
+  if (base === undefined) throw new TypeError(`Unknown SVG parent interface ${parentName}`);
   const cls = class extends base {
     constructor(nodeId?: number, info?: WrapperInfo, token?: symbol) {
       super(nodeId, info, token);
@@ -128,7 +129,7 @@ for (const [name, parentName, localName] of SVG_INTERFACE_TABLE) {
   if (localName !== "") SVG_ELEMENT_CLASSES[localName] = cls;
 }
 
-const svgClass = (name: string): SvgElementCtor => SVG_ELEMENT_INTERFACES[name];
+const svgClass = (name: string): SvgElementCtor => SVG_ELEMENT_INTERFACES[name] ?? SVGElement;
 
 // The interface nodeFor builds for an SVG-namespace element, falling back to SVGElement.
 function resolveSvgElementClass(localName: string): SvgElementCtor {
@@ -475,17 +476,23 @@ Object.defineProperty(svgClass("SVGGeometryElement").prototype, "getTotalLength"
       for (let i = 0; i + 1 < parts.length; i += 2) {
         const x = parts[i];
         const y = parts[i + 1];
-        if (Number.isFinite(x) && Number.isFinite(y)) out.push([x, y]);
+        if (x !== undefined && y !== undefined && Number.isFinite(x) && Number.isFinite(y))
+          out.push([x, y]);
       }
       return out;
     };
     const polylineLength = (pts: Array<[number, number]>, close: boolean): number => {
       let total = 0;
       for (let i = 1; i < pts.length; i++) {
-        total += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+        const point = pts[i];
+        const before = pts[i - 1];
+        if (point === undefined || before === undefined) continue;
+        total += Math.hypot(point[0] - before[0], point[1] - before[1]);
       }
-      if (close && pts.length > 2) {
-        total += Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]);
+      const firstPoint = pts[0];
+      const lastPoint = pts[pts.length - 1];
+      if (close && pts.length > 2 && firstPoint !== undefined && lastPoint !== undefined) {
+        total += Math.hypot(firstPoint[0] - lastPoint[0], firstPoint[1] - lastPoint[1]);
       }
       return total;
     };

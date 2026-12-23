@@ -169,7 +169,7 @@ function insertChildAt<T extends Element>(
   if (index < -1 || index > items.length) throw rangeError(method, index);
   const el = make();
   if (index === -1 || index === items.length) parent.appendChild(el);
-  else parent.insertBefore(el, items[index]);
+  else parent.insertBefore(el, items[index] ?? null);
   return el;
 }
 
@@ -330,9 +330,10 @@ class HTMLTableElement extends HTMLElement implements Idl.HTMLTableElement {
         this.appendChild(tbody);
       }
     } else if (idx === -1 || idx === rows.length) {
-      rows[rows.length - 1].parentNode?.appendChild(tr);
+      rows[rows.length - 1]?.parentNode?.appendChild(tr);
     } else {
-      rows[idx].parentNode?.insertBefore(tr, rows[idx]);
+      const ref = rows[idx];
+      if (ref) ref.parentNode?.insertBefore(tr, ref);
     }
     return tr;
   }
@@ -420,6 +421,7 @@ class HTMLTableCellElement extends HTMLElement implements Idl.HTMLTableCellEleme
     let idx = 0;
     for (let i = 0; i < kids.length; i++) {
       const c = kids[i];
+      if (!c) continue;
       if (c === this) return idx;
       if (isHtml(c, "td") || isHtml(c, "th")) idx++;
     }

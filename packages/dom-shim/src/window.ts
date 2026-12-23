@@ -268,6 +268,7 @@ export function applyLocalCookieWrite(raw: unknown): void {
     .filter(Boolean);
   if (segs.length === 0) return;
   const first = segs[0];
+  if (first === undefined) return;
   const eq = first.indexOf("=");
   if (eq < 0) return;
   const name = first.slice(0, eq).trim();
@@ -279,6 +280,7 @@ export function applyLocalCookieWrite(raw: unknown): void {
   let expiresAt: number | null = null;
   for (let i = 1; i < segs.length; i++) {
     const seg = segs[i];
+    if (seg === undefined) continue;
     const seqEq = seg.indexOf("=");
     if (seqEq < 0) continue;
     const attrName = seg.slice(0, seqEq).trim().toLowerCase();
@@ -296,8 +298,10 @@ export function applyLocalCookieWrite(raw: unknown): void {
   const parts = cookieString ? cookieString.split("; ").filter(Boolean) : [];
   let replaced = false;
   for (let i = 0; i < parts.length; i++) {
-    const peq = parts[i].indexOf("=");
-    const pname = peq < 0 ? parts[i] : parts[i].slice(0, peq);
+    const part = parts[i];
+    if (part === undefined) continue;
+    const peq = part.indexOf("=");
+    const pname = peq < 0 ? part : part.slice(0, peq);
     if (pname === name) {
       if (isDelete) {
         parts.splice(i, 1);
@@ -1836,7 +1840,7 @@ function attributeValueOf(nodeId: number, name: string): string | null {
     const flat = dom.attributeList(nodeId)?.attributes;
     if (!flat) return null;
     for (let i = 0; i < flat.length; i += 2) {
-      if (flat[i] === name) return flat[i + 1];
+      if (flat[i] === name) return flat[i + 1] ?? null;
     }
   } catch {}
   return null;

@@ -357,8 +357,8 @@ function indexPosition(clusters: EngineTextCluster[], index: number): number {
       return cluster.x + (length > 0 ? (cluster.width * (index - cluster.start)) / length : 0);
     }
   }
-  if (clusters.length > 0 && index >= clusters[clusters.length - 1].end) {
-    const last = clusters[clusters.length - 1];
+  const last = clusters[clusters.length - 1];
+  if (last !== undefined && index >= last.end) {
     return last.x + last.width;
   }
   return 0;
@@ -859,7 +859,7 @@ function snapshotBatchValue(value: unknown, depth = 0): unknown {
   >;
   const keys = ownKeys(value);
   for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
+    const key = keys[i] ?? "";
     const descriptor = ownDescriptor(value, key);
     if (!descriptor || !("value" in descriptor)) {
       throw new TypeError("canvas operation contains an accessor");
@@ -1221,7 +1221,7 @@ function normalizeCssLength(
   if (!m) {
     return CSS_NUMBER_PATTERN.test(s) && Number(s) === 0 ? "0px" : null;
   }
-  const unit = m[2];
+  const unit = m[2] ?? "";
   if (unit === "%" ? !allowPercentage : arrayIndexOf(CSS_LENGTH_UNITS, unit) < 0) return null;
   const n = Number(m[1]);
   if (!Number.isFinite(n) || (!allowNegative && n < 0)) return null;
@@ -1259,7 +1259,7 @@ export function parseFontSizePx(font: string): number {
       if (!match) return 10;
       const value = Number(match[1]);
       if (!Number.isFinite(value)) return 10;
-      const px = spacingUnitToPx(match[2], value, 10, 16);
+      const px = spacingUnitToPx(match[2] ?? "", value, 10, 16);
       return Number.isFinite(px) && px > 0 ? px : 10;
     }
     pos = next.end;
@@ -1569,7 +1569,7 @@ function pathBuilders(emit: (op: CanvasOp) => void) {
     },
     arc(x: number, y: number, r: number, a0: number, a1: number, ccw?: boolean) {
       const rr = Number(r);
-      const a = [Number(x), Number(y), rr, Number(a0), Number(a1)];
+      const a: [number, number, number, number, number] = [Number(x), Number(y), rr, Number(a0), Number(a1)];
       if (!allFinite(a)) return;
       if (rr < 0) throw domExc("negative radius", "IndexSizeError");
       emit({ o: "arc", a: [a[0], a[1], rr, a[3], a[4], ccw ? 1 : 0] });
@@ -1594,7 +1594,7 @@ function pathBuilders(emit: (op: CanvasOp) => void) {
     ) {
       const nrx = Number(rx);
       const nry = Number(ry);
-      const a = [Number(x), Number(y), nrx, nry, Number(rot), Number(a0), Number(a1)];
+      const a: [number, number, number, number, number, number, number] = [Number(x), Number(y), nrx, nry, Number(rot), Number(a0), Number(a1)];
       if (!allFinite(a)) return;
       if (nrx < 0 || nry < 0) throw domExc("negative radius", "IndexSizeError");
       emit({ o: "ellipse", a: [a[0], a[1], nrx, nry, a[4], a[5], a[6], ccw ? 1 : 0] });
@@ -1797,7 +1797,6 @@ export function makeCanvas2DContext(
   });
   return ctx;
 }
-
 // The context's creation-time attributes never change, so they are normalized
 // once and reported by getContextAttributes.
 const VALID_COLOR_TYPES: ReadonlySet<string> = new Set(["unorm8", "float16"]);
@@ -1968,9 +1967,13 @@ function buildContextImpl(
     // loop so a page-replaced Array.prototype.map never sees the batch.
     let prepared = batch;
     for (let i = 0; i < batch.length; i++) {
-      if (!batch[i].grad) continue;
+      const op = batch[i];
+      if (op === undefined || !op.grad) continue;
       prepared = [];
-      for (let j = 0; j < batch.length; j++) appendPrivate(prepared, resolveGradientOp(batch[j]));
+      for (let j = 0; j < batch.length; j++) {
+        const inner = batch[j];
+        if (inner !== undefined) appendPrivate(prepared, resolveGradientOp(inner));
+      }
       break;
     }
     try {
@@ -2006,7 +2009,10 @@ function buildContextImpl(
   function withPath2D(path: Path2D, op: CanvasOp): void {
     enqueue({ o: "pathPush" });
     const ops = opsOf(path, op.o);
-    for (let i = 0; i < ops.length; i++) enqueue(ops[i]);
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      if (op !== undefined) enqueue(op);
+    }
     enqueue(op);
     enqueue({ o: "pathPop" });
   }
@@ -2156,13 +2162,15 @@ function buildContextImpl(
     return st.transform;
   }
   function matMul(m: number[], n: number[]): number[] {
+    const [m0 = 0, m1 = 0, m2 = 0, m3 = 0, m4 = 0, m5 = 0] = m;
+    const [n0 = 0, n1 = 0, n2 = 0, n3 = 0, n4 = 0, n5 = 0] = n;
     return [
-      m[0] * n[0] + m[2] * n[1],
-      m[1] * n[0] + m[3] * n[1],
-      m[0] * n[2] + m[2] * n[3],
-      m[1] * n[2] + m[3] * n[3],
-      m[0] * n[4] + m[2] * n[5] + m[4],
-      m[1] * n[4] + m[3] * n[5] + m[5],
+      m0 * n0 + m2 * n1,
+      m1 * n0 + m3 * n1,
+      m0 * n2 + m2 * n3,
+      m1 * n2 + m3 * n3,
+      m0 * n4 + m2 * n5 + m4,
+      m1 * n4 + m3 * n5 + m5,
     ];
   }
 
@@ -2657,7 +2665,8 @@ function buildContextImpl(
         appendPrivate(arr, normalizeZero(unrestrictedDouble(item)));
       }
       for (let i = 0; i < arr.length; i++) {
-        if (!Number.isFinite(arr[i]) || arr[i] < 0) return;
+        const dash = arr[i];
+        if (dash === undefined || !Number.isFinite(dash) || dash < 0) return;
       }
       st.lineDash = arr.length % 2 === 1 ? arr.concat(arr) : arr;
       enqueue({ o: "lineDash", a: st.lineDash });
@@ -2885,12 +2894,12 @@ function buildContextImpl(
       }
       if (!allFinite(m)) return;
       const clean = [
-        normalizeZero(m[0]),
-        normalizeZero(m[1]),
-        normalizeZero(m[2]),
-        normalizeZero(m[3]),
-        normalizeZero(m[4]),
-        normalizeZero(m[5]),
+        normalizeZero(m[0] ?? 0),
+        normalizeZero(m[1] ?? 0),
+        normalizeZero(m[2] ?? 0),
+        normalizeZero(m[3] ?? 0),
+        normalizeZero(m[4] ?? 0),
+        normalizeZero(m[5] ?? 0),
       ];
       st.transform = clean;
       enqueue({ o: "setTransform", a: clean });
@@ -2915,13 +2924,13 @@ function buildContextImpl(
     translate(x: number, y: number) {
       const m = [unrestrictedDouble(x), unrestrictedDouble(y)];
       if (!allFinite(m)) return;
-      st.transform = matMul(mat(), [1, 0, 0, 1, m[0], m[1]]);
+      st.transform = matMul(mat(), [1, 0, 0, 1, m[0] ?? 0, m[1] ?? 0]);
       enqueue({ o: "translate", a: m });
     },
     scale(x: number, y: number) {
       const m = [unrestrictedDouble(x), unrestrictedDouble(y)];
       if (!allFinite(m)) return;
-      st.transform = matMul(mat(), [m[0], 0, 0, m[1], 0, 0]);
+      st.transform = matMul(mat(), [m[0] ?? 0, 0, 0, m[1] ?? 0, 0, 0]);
       enqueue({ o: "scale", a: m });
     },
     rotate(angle: number) {
@@ -3034,7 +3043,10 @@ function buildContextImpl(
       if (path) {
         enqueue({ o: "pathPush" });
         const pathOps = opsOf(path, "isPointInPath");
-        for (let i = 0; i < pathOps.length; i++) enqueue(pathOps[i]);
+        for (let i = 0; i < pathOps.length; i++) {
+          const op = pathOps[i];
+          if (op !== undefined) enqueue(op);
+        }
       }
       flushOps(true);
       try {
@@ -3060,7 +3072,10 @@ function buildContextImpl(
       if (path) {
         enqueue({ o: "pathPush" });
         const pathOps = opsOf(path, "isPointInStroke");
-        for (let i = 0; i < pathOps.length; i++) enqueue(pathOps[i]);
+        for (let i = 0; i < pathOps.length; i++) {
+          const op = pathOps[i];
+          if (op !== undefined) enqueue(op);
+        }
       }
       flushOps(true);
       try {
@@ -3251,7 +3266,7 @@ function buildContextImpl(
         unrestrictedDouble(r1),
       ];
       if (!allFinite(v)) throw new TypeError("gradient coordinates must be finite");
-      if (v[2] < 0 || v[5] < 0) throw domExc("negative radius", "IndexSizeError");
+      if ((v[2] ?? 0) < 0 || (v[5] ?? 0) < 0) throw domExc("negative radius", "IndexSizeError");
       return new CanvasGradientShim(CANVAS_STYLE_TOKEN, { k: "radial", v, stops: [] });
     },
     createConicGradient(startAngle: number, x: number, y: number) {
@@ -3579,7 +3594,7 @@ function buildContextImpl(
           } else {
             // The surface stores unorm8 sRGB; float16 components are 0..1.
             const count = Math.min(data.length, bytes.length);
-            for (let i = 0; i < count; i++) data[i] = bytes[i] / 255;
+            for (let i = 0; i < count; i++) data[i] = (bytes[i] ?? 0) / 255;
           }
         }
       } catch (e) {
@@ -3964,10 +3979,10 @@ function resizeBitmapPixels(
       const sx = Math.min(width - 1, Math.floor((x * width) / outWidth));
       const src = (sy * width + sx) * 4;
       const dst = (y * outWidth + x) * 4;
-      out[dst] = data[src];
-      out[dst + 1] = data[src + 1];
-      out[dst + 2] = data[src + 2];
-      out[dst + 3] = data[src + 3];
+      out[dst] = data[src] ?? 0;
+      out[dst + 1] = data[src + 1] ?? 0;
+      out[dst + 2] = data[src + 2] ?? 0;
+      out[dst + 3] = data[src + 3] ?? 0;
     }
   }
   return out;

@@ -228,7 +228,7 @@ const ariaSpecs: Array<[AriaAttribute, AriaSpec?]> = [
 ];
 function resolveEnumeratedAriaValue(spec: AriaSpec, raw: string): string | null {
   if (spec.nonCanon && Object.prototype.hasOwnProperty.call(spec.nonCanon, raw)) {
-    return spec.nonCanon[raw];
+    return spec.nonCanon[raw] ?? null;
   }
   const lower = asciiLowercaseFast(raw);
   for (const keyword of spec.keywords) {

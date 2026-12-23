@@ -329,7 +329,7 @@ function resyncSelectLabel(select: Element | null, precomputedOpts?: HTMLOptionE
   const opts = precomputedOpts ?? selectOptions(select);
   let chosen: HTMLOptionElement | null = null;
   chosen = selectedOptionsOf(select, opts)[0] ?? null;
-  if (!chosen && opts.length > 0) chosen = opts[0];
+  if (!chosen && opts.length > 0) chosen = opts[0] ?? null;
   const text = chosen ? chosen.textContent || "" : null;
   let removedLabelId = -1;
   if (!text) {

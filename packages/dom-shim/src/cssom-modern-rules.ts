@@ -119,7 +119,7 @@ function storedListReader<T>(
 
 function listItemAt<T>(items: readonly T[], index: number): T | null {
   const position = Number(index) >>> 0;
-  return position < items.length ? items[position] : null;
+  return items[position] ?? null;
 }
 
 // Both list interfaces are constructible here for the shim's own wiring; the global
@@ -265,7 +265,7 @@ function isStructurallyValidScopeSelector(selector: string): boolean {
       lastSignificant = "x";
       continue;
     }
-    const ch = selector[index];
+    const ch = selector[index] ?? "";
     if (ch === ":" && selector[index + 1] === ":") return false;
     if ((ch === "<" || ch === ">") && selector[index + 1] === ">") return false;
     if (ch === "(" && identBefore(selector, index) === "slotted") return false;
@@ -684,7 +684,7 @@ export function parseContainerPrelude(rawPrelude: string): ParsedContainerPrelud
   if (branches.length > MAX_CONTAINER_CONDITIONS) return null;
   const conditions = branches.map(parseContainerBranch);
   const first = conditions[0];
-  if (first === null) return null;
+  if (!first) return null;
   if (conditions.includes(null)) return null;
   return Object.freeze({ containerName: first.name, containerQuery: first.query });
 }

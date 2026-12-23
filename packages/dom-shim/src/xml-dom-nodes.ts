@@ -201,10 +201,10 @@ class ProcessingInstructionNode extends CharacterDataNode {
     });
     piTargets.set(this, nodeTarget);
   }
-  get nodeType(): number {
+  override get nodeType(): number {
     return PROCESSING_INSTRUCTION_NODE;
   }
-  get nodeName(): string {
+  override get nodeName(): string {
     return piTargets.get(this) ?? "";
   }
   get target(): string {
@@ -214,42 +214,42 @@ class ProcessingInstructionNode extends CharacterDataNode {
   get sheet(): Idl.CSSStyleSheet | null {
     return null;
   }
-  get data(): string {
+  override get data(): string {
     return piText(this);
   }
-  set data(value: unknown) {
+  override set data(value: unknown) {
     setPiData(this, value);
   }
-  get nodeValue(): string {
+  override get nodeValue(): string {
     return piText(this);
   }
-  set nodeValue(value: string | null) {
+  override set nodeValue(value: string | null) {
     setPiData(this, value == null ? "" : value);
   }
-  get textContent(): string {
+  override get textContent(): string {
     return piText(this);
   }
-  set textContent(value: string | null) {
+  override set textContent(value: string | null) {
     setPiData(this, value == null ? "" : value);
   }
-  get length(): number {
+  override get length(): number {
     return piText(this).length;
   }
-  substringData(offset: number, count: number): string {
+  override substringData(offset: number, count: number): string {
     const text = piText(this);
     const index = piOffset(text, offset);
     return text.slice(index, index + (count >>> 0));
   }
-  appendData(data: string): void {
+  override appendData(data: string): void {
     setPiData(this, piText(this) + String(data));
   }
-  insertData(offset: number, data: string): void {
+  override insertData(offset: number, data: string): void {
     piReplace(this, offset, 0, String(data));
   }
-  deleteData(offset: number, count: number): void {
+  override deleteData(offset: number, count: number): void {
     piReplace(this, offset, count);
   }
-  replaceData(offset: number, count: number, data: string): void {
+  override replaceData(offset: number, count: number, data: string): void {
     piReplace(this, offset, count, String(data));
   }
   hasAttributes(): boolean {
@@ -333,10 +333,10 @@ class CDATASectionNode extends TextNode {
     if (token !== CDATA_INTERNAL) throw new TypeError("Illegal constructor");
     super();
   }
-  get nodeType(): number {
+  override get nodeType(): number {
     return CDATA_SECTION_NODE;
   }
-  get nodeName(): string {
+  override get nodeName(): string {
     return "#cdata-section";
   }
 }
@@ -424,7 +424,7 @@ function namedItemIn(
   if (key.length === 0) return null;
   const matches = elements.filter((element) => matchesName(element, key));
   if (matches.length === 0) return null;
-  if (matches.length === 1) return matches[0];
+  if (matches.length === 1) return matches[0] ?? null;
   return makeHtmlCollection(() => matches);
 }
 

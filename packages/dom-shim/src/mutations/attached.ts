@@ -62,7 +62,7 @@ export function previousSiblingNodeId(parentId: number, childId: number): number
     if (!ids) return 0;
     for (let i = 0; i < ids.length; i++) {
       if (ids[i] === childId) {
-        return i === 0 ? 0 : ids[i - 1];
+        return i === 0 ? 0 : (ids[i - 1] ?? 0);
       }
     }
     return 0;

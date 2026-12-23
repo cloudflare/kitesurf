@@ -76,7 +76,7 @@ class HTMLAnchorElement extends HTMLElement implements Idl.HTMLAnchorElement {
     super(nodeId, info);
     checkInternalConstruct(token, "HTMLAnchorElement");
   }
-  toString(): string {
+  override toString(): string {
     return this.href;
   }
   get text(): string {
@@ -104,7 +104,7 @@ class HTMLAreaElement extends HTMLElement implements Idl.HTMLAreaElement {
     super(nodeId, info);
     checkInternalConstruct(token, "HTMLAreaElement");
   }
-  toString(): string {
+  override toString(): string {
     return this.href;
   }
 }
@@ -132,7 +132,7 @@ class HTMLBaseElement extends HTMLElement implements Idl.HTMLBaseElement {
     super(nodeId, info);
     checkInternalConstruct(token, "HTMLBaseElement");
   }
-  get href(): string {
+  override get href(): string {
     const raw = elementAttributes.get.call(this, "href");
     const docUrl = this.ownerDocument?.URL || pageUrl || "";
     if (raw == null) return docUrl;
@@ -142,7 +142,7 @@ class HTMLBaseElement extends HTMLElement implements Idl.HTMLBaseElement {
       return raw;
     }
   }
-  set href(value: string) {
+  override set href(value: string) {
     elementAttributes.set.call(this, "href", String(value));
   }
 }

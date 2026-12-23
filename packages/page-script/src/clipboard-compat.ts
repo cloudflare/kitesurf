@@ -79,7 +79,12 @@ function parseType(
   const match = MIME_PATTERN.exec(body);
   return match === null
     ? null
-    : { type: match[1], subtype: match[2], hasParams: match[3] !== undefined, isWebCustom };
+    : {
+        type: match[1] ?? "",
+        subtype: match[2] ?? "",
+        hasParams: match[3] !== undefined,
+        isWebCustom,
+      };
 }
 
 function isBinaryType(raw: string): boolean {

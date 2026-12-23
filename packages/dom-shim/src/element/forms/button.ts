@@ -47,7 +47,7 @@ interface HTMLButtonElement extends Pick<
 > {}
 
 class HTMLButtonElement extends HTMLElement implements Idl.HTMLButtonElement {
-  get type() {
+  override get type() {
     const raw = (this.getAttribute("type") || "").toLowerCase();
     if (BUTTON_TYPES.has(raw)) return raw;
     // The Auto state is a submit button only without command or commandfor and outside <select>.
@@ -59,7 +59,7 @@ class HTMLButtonElement extends HTMLElement implements Idl.HTMLButtonElement {
     if (parent instanceof HTMLSelectElement) return "button";
     return "submit";
   }
-  set type(v) {
+  override set type(v) {
     this.setAttribute("type", String(v));
   }
   get command() {
@@ -106,10 +106,10 @@ class HTMLButtonElement extends HTMLElement implements Idl.HTMLButtonElement {
     this.setAttribute("commandfor", "");
     setExplicitElement(this, "commandfor", target);
   }
-  get value() {
+  override get value() {
     return this.getAttribute("value") || "";
   }
-  set value(v) {
+  override set value(v) {
     this.setAttribute("value", String(v));
   }
   get name() {
@@ -118,27 +118,27 @@ class HTMLButtonElement extends HTMLElement implements Idl.HTMLButtonElement {
   set name(v) {
     this.setAttribute("name", String(v));
   }
-  get disabled() {
+  override get disabled() {
     return this.hasAttribute("disabled");
   }
-  set disabled(v) {
+  override set disabled(v) {
     if (v) this.setAttribute("disabled", "");
     else this.removeAttribute("disabled");
   }
-  get autofocus() {
+  override get autofocus() {
     return this.hasAttribute("autofocus");
   }
-  set autofocus(v) {
+  override set autofocus(v) {
     if (v) this.setAttribute("autofocus", "");
     else this.removeAttribute("autofocus");
   }
-  get form(): HTMLFormElement | null {
+  override get form(): HTMLFormElement | null {
     return resolveFormOwner(this);
   }
   get labels() {
     return labelsForControl(this);
   }
-  [activationBehavior](): void {
+  override [activationBehavior](): void {
     const type = this.type;
     if (type === "submit" || type === "reset") activateFormButton(this, type);
   }

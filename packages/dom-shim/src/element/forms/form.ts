@@ -256,10 +256,10 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
   get length() {
     return formBehindProxy(this).elements.length;
   }
-  get relList(): Idl.DOMTokenList {
+  override get relList(): Idl.DOMTokenList {
     return reflectedTokenList(formBehindProxy(this), formRelListCache, "rel", FORM_REL_SUPPORTED);
   }
-  set relList(value: string) {
+  override set relList(value: string) {
     elementAttributes.set.call(formBehindProxy(this), "rel", String(value));
   }
   namedItem(name: string): Element | NodeListCls | null {
@@ -268,18 +268,19 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
     const matches: Element[] = [];
     for (let i = 0; i < els.length; i++) {
       const e = els[i];
+      if (!e) continue;
       if (e.id === name || e.getAttribute("name") === name) {
         matches.push(e);
       }
     }
     if (matches.length === 0) return null;
-    if (matches.length === 1) return matches[0];
+    if (matches.length === 1) return matches[0] ?? null;
     return makeNodeList(() => matches);
   }
   item(index: number): Element | null {
     const els = formBehindProxy(this).elements;
     const i = Number(index) | 0;
-    return i >= 0 && i < els.length ? els[i] : null;
+    return els[i] ?? null;
   }
   get action() {
     const raw = elementAttributes.get.call(this, "action");

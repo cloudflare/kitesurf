@@ -67,7 +67,7 @@ export function imageDataBytes(image: {
   const bytes = new Uint8ClampedArray(image.width * image.height * 4);
   if (isFloat16Pixels(data)) {
     const count = Math.min(bytes.length, data.length);
-    for (let i = 0; i < count; i++) bytes[i] = data[i] * 255;
+    for (let i = 0; i < count; i++) bytes[i] = (data[i] ?? 0) * 255;
   }
   return bytes;
 }

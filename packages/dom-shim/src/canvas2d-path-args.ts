@@ -29,8 +29,10 @@ export function parseMatrix2DInit(transform: unknown): number[] {
   }
   const out: number[] = [];
   for (let i = 0; i < MATRIX2D_ALIASES.length; i++) {
-    const shortRaw = Reflect.get(transform, MATRIX2D_ALIASES[i][0]);
-    const longRaw = Reflect.get(transform, MATRIX2D_ALIASES[i][1]);
+    const alias = MATRIX2D_ALIASES[i];
+    if (alias === undefined) continue;
+    const shortRaw = Reflect.get(transform, alias[0]);
+    const longRaw = Reflect.get(transform, alias[1]);
     const shortVal = shortRaw !== undefined ? unrestrictedDouble(shortRaw) : undefined;
     const longVal = longRaw !== undefined ? unrestrictedDouble(longRaw) : undefined;
     if (
@@ -41,7 +43,7 @@ export function parseMatrix2DInit(transform: unknown): number[] {
     ) {
       throw new TypeError("conflicting matrix members");
     }
-    out.push(shortVal ?? longVal ?? defaults[i]);
+    out.push(shortVal ?? longVal ?? defaults[i] ?? 0);
   }
   return out;
 }
@@ -115,13 +117,19 @@ export function parseRoundRectRadii(
     if (!Number.isFinite(rx) || !Number.isFinite(ry)) return null;
     if (rx < 0 || ry < 0) throw new RangeError("roundRect: negative radius");
   }
+  const [r0, r1, r2] = converted;
+  if (r0 === undefined) throw new RangeError("roundRect: 1 to 4 radii required");
+  const second = r1 ?? r0;
+  const third = r2 ?? r0;
   let corners: { x: number; y: number }[];
-  if (converted.length === 1) corners = [converted[0], converted[0], converted[0], converted[0]];
-  else if (converted.length === 2)
-    corners = [converted[0], converted[1], converted[0], converted[1]];
-  else if (converted.length === 3)
-    corners = [converted[0], converted[1], converted[2], converted[1]];
+  if (converted.length === 1) corners = [r0, r0, r0, r0];
+  else if (converted.length === 2) corners = [r0, second, r0, second];
+  else if (converted.length === 3) corners = [r0, second, third, second];
   else corners = converted;
-  for (let i = 0; i < 4; i++) origin.push(corners[i].x, corners[i].y);
+  for (let i = 0; i < 4; i++) {
+    const corner = corners[i];
+    if (corner === undefined) continue;
+    origin.push(corner.x, corner.y);
+  }
   return origin;
 }

@@ -208,7 +208,12 @@ export function adoptSubtree(doc: NodeOwnerDocument, node: NodeBase): void {
     } catch {
       kids = null;
     }
-    if (kids) for (let i = 0; i < kids.length; i++) stamp(kids[i]);
+    if (kids) {
+      for (let i = 0; i < kids.length; i++) {
+        const kid = kids[i];
+        if (kid !== undefined) stamp(kid);
+      }
+    }
   };
   stamp(node);
 }
@@ -279,7 +284,9 @@ function unlistedChildIds(parent: NodeBase | DetachedDocument): Uint32Array | nu
 // exactly as the built list filters them.
 function wrapperFrom(ids: Uint32Array, start: number, step: number): NodeBase | null {
   for (let i = start; i >= 0 && i < ids.length; i += step) {
-    const child = cache.get(ids[i]) || nodeFor(ids[i]);
+    const id = ids[i];
+    if (id === undefined) continue;
+    const child = cache.get(id) || nodeFor(id);
     if (child) return child;
   }
   return null;
@@ -331,7 +338,7 @@ function edgeChild(node: NodeBase, edge: "first" | "last"): NodeBase | null {
   }
   const kids = ownChildArray(node);
   if (kids.length === 0) return null;
-  return edge === "first" ? kids[0] : kids[kids.length - 1];
+  return (edge === "first" ? kids[0] : kids[kids.length - 1]) ?? null;
 }
 
 function adjacentSibling(node: NodeBase, side: "next" | "previous"): NodeBase | null {
@@ -411,7 +418,7 @@ function importXmlSubtree(sourceDom: DomHandle, sourceId: number): number | null
   for (const id of ids) {
     const name = dom.elementName(id);
     if (!name) continue;
-    const [ns, prefix, local] = name;
+    const [ns = "", prefix = "", local = ""] = name;
     if (ns === HTML_NS && !prefix) continue;
     elemNs.set(id, { qname: prefix ? prefix + ":" + local : local, ns: ns || null, viaNS: true });
     fastpathMarkSpecial(id);
@@ -559,7 +566,9 @@ function copyCommentDataToClone(sourceId: number, cloneId: number): void {
   } catch {}
   const n = Math.min(srcChildren?.length || 0, cloneChildren?.length || 0);
   for (let i = 0; i < n; i++) {
-    copyCommentDataToClone(srcChildren[i], cloneChildren[i]);
+    const src = srcChildren?.[i];
+    const clone = cloneChildren?.[i];
+    if (src !== undefined && clone !== undefined) copyCommentDataToClone(src, clone);
   }
 }
 function copyElemNsToClone(sourceId: number, cloneId: number): void {
@@ -589,7 +598,9 @@ function copyElemNsToClone(sourceId: number, cloneId: number): void {
   } catch {}
   const n = Math.min(srcChildren?.length || 0, cloneChildren?.length || 0);
   for (let i = 0; i < n; i++) {
-    copyElemNsToClone(srcChildren[i], cloneChildren[i]);
+    const src = srcChildren?.[i];
+    const clone = cloneChildren?.[i];
+    if (src !== undefined && clone !== undefined) copyElemNsToClone(src, clone);
   }
 }
 
@@ -649,7 +660,10 @@ function collectTextContent(rootId: number): string {
     }
     if (info.nodeType !== ELEMENT_NODE && info.nodeType !== DOCUMENT_FRAGMENT_NODE) continue;
     const kids = Array.from(dom.childIds(id));
-    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    for (let i = kids.length - 1; i >= 0; i--) {
+      const kid = kids[i];
+      if (kid !== undefined) stack.push(kid);
+    }
   }
   return out;
 }
@@ -669,11 +683,22 @@ function isNodeLike(v: unknown): v is NodeBase {
 // DOM §4.2.5 "convert nodes into a node": one node goes straight through, and
 // several become one fragment so a batch insertion sees the whole set at once.
 // https://dom.spec.whatwg.org/#converting-nodes-into-a-node
+// Page-visible nodes are created by this DOM shim as NodeBase subclasses, so an Idl.Node
+// coming back through a public signature is one. The cast goes through Idl.Node because a
+// type parameter constrained to Idl.Node is not comparable to NodeBase directly.
+export function asNodeBase(node: Idl.Node): NodeBase {
+  return node as NodeBase;
+}
+// The public variadic signatures take Idl.Node; the shim's own nodes are NodeBase instances.
+export function nodesToBase(nodes: Array<Idl.Node | string>): Array<NodeBase | string> {
+  return nodes.map((node) => (typeof node === "string" ? node : (node as NodeBase)));
+}
 function convertNodesIntoNode(nodes: Array<NodeBase | string>): NodeBase {
   const converted = nodes.map((node) =>
     isNodeLike(node) ? node : createTextNodeInternal(String(node)),
   );
-  if (converted.length === 1) return converted[0];
+  const [only] = converted;
+  if (converted.length === 1 && only !== undefined) return only;
   const fragment = createDocumentFragmentInternal();
   for (const node of converted) fragment.appendChild(node);
   return fragment;
@@ -1108,7 +1133,7 @@ export type WrapperInfo = Pick<KsNodeInfo, "nodeType" | "nodeName" | "localName"
 class NodeBase extends KsEventTarget implements Idl.Node {
   // Installed on the prototype below the class.
   declare baseURI: string;
-  _id: number;
+  override _id: number;
   _parentIdCache: number;
   _parentIdSeq: number;
   declare _typeCheckSeq?: number;
@@ -1141,7 +1166,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     this._parentIdCache = -2;
     this._parentIdSeq = -1;
   }
-  static [Symbol.hasInstance](v: unknown): boolean {
+  static override [Symbol.hasInstance](v: unknown): boolean {
     if (v == null) return false;
     if (typeof v !== "object" && typeof v !== "function") return false;
     if (NodeBase.prototype.isPrototypeOf(v)) return true;
@@ -1207,7 +1232,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         const attrs = this._attrFlat ? this._attrFlat() : [];
         for (let i = 0; i < attrs.length - 1; i += 2) {
           try {
-            clone.setAttribute(attrs[i], attrs[i + 1]);
+            clone.setAttribute(attrs[i] ?? "", attrs[i + 1] ?? "");
           } catch {}
         }
         cloneNode = clone;
@@ -1365,11 +1390,11 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         let removed = 0;
         for (let i = 0; i < children.length; i++) {
           const child = children[i];
-          if (child.nodeType !== TEXT_NODE) continue;
+          if (child === undefined || child.nodeType !== TEXT_NODE) continue;
           const primary = child as TextNode;
           let merged = primary.data;
           let j = i + 1;
-          for (; j < children.length && children[j].nodeType === TEXT_NODE; j++) {
+          for (; j < children.length && children[j]?.nodeType === TEXT_NODE; j++) {
             const abs = children[j] as TextNode;
             rangeBeforeNormalizeAbsorb(parent, primary, abs, j - removed, merged.length);
             merged += abs.data;
@@ -1377,7 +1402,8 @@ class NodeBase extends KsEventTarget implements Idl.Node {
           if (merged !== primary.data) writeCharacterData(primary, merged);
           for (let k = i + 1; k < j; k++) {
             try {
-              parent.removeChild(children[k]);
+              const absorbed = children[k];
+              if (absorbed !== undefined) parent.removeChild(absorbed);
             } catch {}
           }
           removed += j - i - 1;
@@ -1463,7 +1489,12 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (owner) return owner;
     return liveWindow().document;
   }
-  appendChild<T extends NodeBase>(child: T): T {
+  appendChild<T extends Idl.Node>(child: T): T {
+    // SAFETY: page-visible nodes are created by this DOM shim as NodeBase subclasses.
+    this._appendChild(asNodeBase(child));
+    return child;
+  }
+  _appendChild<T extends NodeBase>(child: T): T {
     maybeScheduleSlotchange(this._id);
     if (!child) throw notSupported("appendChild: null/undefined child");
     settleTemplateContent(this);
@@ -1599,7 +1630,12 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     throw notSupported("appendChild: unsupported child node");
   }
-  insertBefore(newChild: NodeBase, refChild: NodeBase | null, mode: symbol | null = null) {
+  insertBefore(newChild: Idl.Node, refChild: Idl.Node | null, mode: symbol | null = null) {
+    // SAFETY: page-visible nodes are created by this DOM shim as NodeBase subclasses.
+    this._insertBefore(newChild as NodeBase, refChild as NodeBase | null, mode);
+    return newChild;
+  }
+  _insertBefore(newChild: NodeBase, refChild: NodeBase | null, mode: symbol | null = null) {
     const isMove = mode === MOVE_MODE;
     maybeScheduleSlotchange(this._id);
     settleTemplateContent(this);
@@ -1794,7 +1830,12 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     ksInternals.documentRootChildrenChanged?.(this);
     return newChild;
   }
-  removeChild<T extends NodeBase>(child: T): T {
+  removeChild<T extends Idl.Node>(child: T): T {
+    // SAFETY: page-visible nodes are created by this DOM shim as NodeBase subclasses.
+    this._removeChild(asNodeBase(child));
+    return child;
+  }
+  _removeChild<T extends NodeBase>(child: T): T {
     maybeScheduleSlotchange(this._id);
     if (child == null || (typeof child !== "object" && typeof child !== "function")) {
       throw new TypeError("removeChild: argument must be a Node");
@@ -1845,7 +1886,12 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     ksInternals.documentRootChildrenChanged?.(this, child);
     return child;
   }
-  replaceChild<T extends NodeBase>(newChild: NodeBase, oldChild: T): T {
+  replaceChild<T extends Idl.Node>(newChild: Idl.Node, oldChild: T): T {
+    // SAFETY: page-visible nodes are created by this DOM shim as NodeBase subclasses.
+    this._replaceChild(asNodeBase(newChild), asNodeBase(oldChild));
+    return oldChild;
+  }
+  _replaceChild<T extends NodeBase>(newChild: NodeBase, oldChild: T): T {
     maybeScheduleSlotchange(this._id);
     settleTemplateContent(this);
     assertCanHaveChildren(this, "replaceChild");
@@ -1972,7 +2018,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     ksInternals.documentRootChildrenChanged?.(this, isSelfReplace ? undefined : oldChild);
     return oldChild;
   }
-  before(...nodes: Array<NodeBase | string>): void {
+  before(...nodes: Array<Idl.Node | string>): void {
     const parent = this.parentNode;
     if (!parent) return;
     const argSet = new Set(nodes.filter(isNodeLike));
@@ -1982,7 +2028,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     // The conversion moves the argument nodes out of `parent`, so the anchor is
     // read from the surviving sibling afterwards.
-    const node = convertNodesIntoNode(nodes);
+    const node = convertNodesIntoNode(nodesToBase(nodes));
     let anchor = viablePrev ? viablePrev.nextSibling : parent.firstChild;
     while (anchor && argSet.has(anchor)) {
       anchor = anchor.nextSibling;
@@ -1991,7 +2037,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (anchor) parent.insertBefore(node, anchor);
     else parent.appendChild(node);
   }
-  after(...nodes: Array<NodeBase | string>): void {
+  after(...nodes: Array<Idl.Node | string>): void {
     const parent = this.parentNode;
     if (!parent) return;
     const argSet = new Set(nodes.filter(isNodeLike));
@@ -1999,13 +2045,13 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     while (viableNext && argSet.has(viableNext)) {
       viableNext = viableNext.nextSibling;
     }
-    const node = convertNodesIntoNode(nodes);
+    const node = convertNodesIntoNode(nodesToBase(nodes));
     let anchor = viableNext;
     if (node === anchor) anchor = anchor.nextSibling;
     if (anchor) parent.insertBefore(node, anchor);
     else parent.appendChild(node);
   }
-  replaceWith(...nodes: Array<NodeBase | string>): void {
+  replaceWith(...nodes: Array<Idl.Node | string>): void {
     const parent = this.parentNode;
     if (!parent) return;
     const argSet = new Set(nodes.filter(isNodeLike));
@@ -2014,7 +2060,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       viableNext = viableNext.nextSibling;
     }
     const selfInArgs = argSet.has(this);
-    const node = convertNodesIntoNode(nodes);
+    const node = convertNodesIntoNode(nodesToBase(nodes));
     if (viableNext) parent.insertBefore(node, viableNext);
     else parent.appendChild(node);
     if (!selfInArgs) parent.removeChild(this);
@@ -2023,16 +2069,16 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     const parent = this.parentNode;
     if (parent) parent.removeChild(this);
   }
-  append(...nodes: Array<NodeBase | string>): void {
-    this.appendChild(convertNodesIntoNode(nodes));
+  append(...nodes: Array<Idl.Node | string>): void {
+    this.appendChild(convertNodesIntoNode(nodesToBase(nodes)));
   }
-  prepend(...nodes: Array<NodeBase | string>): void {
-    const node = convertNodesIntoNode(nodes);
+  prepend(...nodes: Array<Idl.Node | string>): void {
+    const node = convertNodesIntoNode(nodesToBase(nodes));
     const first = this.firstChild;
     if (first) this.insertBefore(node, first);
     else this.appendChild(node);
   }
-  replaceChildren(...nodes: Array<NodeBase | string>): void {
+  replaceChildren(...nodes: Array<Idl.Node | string>): void {
     settleTemplateContent(this);
     const converted = nodes.map((n) => (isNodeLike(n) ? n : createTextNodeInternal(String(n))));
     const prospective: NodeBase[] = [];
@@ -2077,13 +2123,15 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     ksInternals.documentChildrenReplaced?.(this);
   }
 
-  insertAdjacentElement(position: string, element: Element): Idl.Element | null {
-    if (!element || typeof element._id !== "number") {
+  insertAdjacentElement(position: string, element: Idl.Element): Idl.Element | null {
+    // SAFETY: page-visible Element objects are created by this DOM shim as ElementImpl.
+    const node = element as Element | null;
+    if (!node || typeof node._id !== "number") {
       throw notSupported("insertAdjacentElement: unsupported element");
     }
     let elNT;
     try {
-      elNT = element.nodeType;
+      elNT = node.nodeType;
     } catch {
       elNT = null;
     }
@@ -2104,26 +2152,26 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (pos === "beforebegin") {
       const parent = this.parentNode;
       if (!parent) return null;
-      parent.insertBefore(element, this);
-      return element;
+      parent.insertBefore(node, this);
+      return node;
     }
     if (pos === "afterbegin") {
       const first = this.firstChild;
-      if (first) this.insertBefore(element, first);
-      else this.appendChild(element);
-      return element;
+      if (first) this.insertBefore(node, first);
+      else this.appendChild(node);
+      return node;
     }
     if (pos === "beforeend") {
-      this.appendChild(element);
-      return element;
+      this.appendChild(node);
+      return node;
     }
     const parent = this.parentNode;
     if (!parent) return null;
     const sibs = parent.childNodes;
     const idx = sibs.findIndex((c) => c === this);
     const next = idx >= 0 ? sibs[idx + 1] : null;
-    parent.insertBefore(element, next || null);
-    return element;
+    parent.insertBefore(node, next || null);
+    return node;
   }
   insertAdjacentText(position: string, data: string): void {
     const pos = typeof position === "string" ? position.toLowerCase() : "";
@@ -2303,6 +2351,7 @@ function notifyMovedCallbacks(node: NodeBase): void {
   }
   for (let i = 0; i < ids.length; i++) {
     const id = ids[i];
+    if (id === undefined) continue;
     const el = nodeFor(id);
     const tag = el ? Reflect.get(el, "localName") : null;
     if (!el || typeof tag !== "string") continue;
@@ -2604,11 +2653,13 @@ function isEqualNode(
       const aMap = new Map<string, string>();
       for (let i = 0; i < aa.length; i++) {
         const at = aa[i];
+        if (at === undefined) continue;
         const k = (at.namespaceURI || "") + "|" + at.localName;
         aMap.set(k, at.value);
       }
       for (let i = 0; i < bb.length; i++) {
         const at = bb[i];
+        if (at === undefined) continue;
         const k = (at.namespaceURI || "") + "|" + at.localName;
         if (!aMap.has(k) || aMap.get(k) !== at.value) return false;
       }
@@ -2665,11 +2716,13 @@ function compareDocumentPosition(self: Idl.Node, other: Idl.Node): number {
   }
   const a = chain(self);
   const b = chain(other);
-  if (a[0] !== b[0]) {
+  const aRoot = a[0];
+  const bRoot = b[0];
+  if (aRoot !== undefined && bRoot !== undefined && aRoot !== bRoot) {
     const flag = DOCUMENT_POSITION_DISCONNECTED | DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC;
     return (
       flag |
-      (rootOrder(a[0]) < rootOrder(b[0])
+      (rootOrder(aRoot) < rootOrder(bRoot)
         ? DOCUMENT_POSITION_FOLLOWING
         : DOCUMENT_POSITION_PRECEDING)
     );
@@ -2683,16 +2736,17 @@ function compareDocumentPosition(self: Idl.Node, other: Idl.Node): number {
     return DOCUMENT_POSITION_PRECEDING | DOCUMENT_POSITION_CONTAINS;
   }
   const parent = a[i - 1];
+  if (parent === undefined) return DOCUMENT_POSITION_DISCONNECTED;
   const kids = parent.childNodes;
   const aChild = a[i];
   const bChild = b[i];
   for (let k = 0; k < kids.length; k++) {
     const kid = kids[k];
     const kidId = kid ? treeId(kid) : undefined;
-    if (kids[k] === aChild || (kidId != null && kidId === treeId(aChild))) {
+    if (kid === aChild || (kidId != null && aChild !== undefined && kidId === treeId(aChild))) {
       return DOCUMENT_POSITION_FOLLOWING;
     }
-    if (kids[k] === bChild || (kidId != null && kidId === treeId(bChild))) {
+    if (kid === bChild || (kidId != null && bChild !== undefined && kidId === treeId(bChild))) {
       return DOCUMENT_POSITION_PRECEDING;
     }
   }
@@ -2845,7 +2899,7 @@ function applyNodeInfo(node: NodeBase, info: WrapperInfo): void {
 class TextNode extends CharacterDataNode implements Idl.Text {
   // NodeBase.prototype installs the Slottable mixin's assignedSlot.
   declare readonly assignedSlot: Idl.HTMLSlotElement | null;
-  _typeCheckSeq?: number;
+  declare _typeCheckSeq?: number;
   _textData: string;
   constructor(arg?: unknown, info?: unknown) {
     if (
@@ -2884,25 +2938,25 @@ class TextNode extends CharacterDataNode implements Idl.Text {
     } catch {}
     this._typeCheckSeq = curSeq;
   }
-  get data() {
+  override get data() {
     this._refreshTextInfo();
     return this._textData;
   }
-  set data(v) {
+  override set data(v) {
     writeCharacterData(this, v);
   }
-  get textContent() {
+  override get textContent() {
     this._refreshTextInfo();
     return this._textData;
   }
-  set textContent(v) {
+  override set textContent(v) {
     writeCharacterData(this, v);
   }
-  get nodeValue() {
+  override get nodeValue() {
     this._refreshTextInfo();
     return this._textData;
   }
-  set nodeValue(v) {
+  override set nodeValue(v) {
     writeCharacterData(this, v);
   }
 
@@ -2953,7 +3007,7 @@ class TextNode extends CharacterDataNode implements Idl.Text {
 }
 
 class CommentNode extends CharacterDataNode implements Idl.Comment {
-  _typeCheckSeq?: number;
+  declare _typeCheckSeq?: number;
   constructor(arg?: unknown, info?: unknown) {
     if (
       typeof arg === "number" &&
@@ -2979,24 +3033,24 @@ class CommentNode extends CharacterDataNode implements Idl.Comment {
     this._typeCheckSeq = ksState().mutationSeq | 0;
     cache.set(id, this);
   }
-  get data() {
+  override get data() {
     const v = commentData.get(this._id);
     if (v != null) return v;
     return this._info.nodeValue || "";
   }
-  set data(v) {
+  override set data(v) {
     writeCharacterData(this, v);
   }
-  get textContent() {
+  override get textContent() {
     return this.data;
   }
-  set textContent(v) {
+  override set textContent(v) {
     writeCharacterData(this, v);
   }
-  get nodeValue() {
+  override get nodeValue() {
     return this.data;
   }
-  set nodeValue(v) {
+  override set nodeValue(v) {
     writeCharacterData(this, v);
   }
 }
@@ -3010,23 +3064,23 @@ class DocumentTypeNode extends NodeBase implements Idl.DocumentType {
   get name() {
     return this._info.nodeName;
   }
-  get textContent() {
+  override get textContent() {
     return null;
   }
-  set textContent(_v: string | null) {}
-  get parentNode(): NodeBase | DetachedDocument | null {
+  override set textContent(_v: string | null) {}
+  override get parentNode(): NodeBase | DetachedDocument | null {
     const sp = syntheticParent.get(this);
     if (sp) return sp;
     return super.parentNode;
   }
-  get ownerDocument() {
+  override get ownerDocument() {
     const sp = syntheticParent.get(this);
     if (sp) return sp;
     const owner = nodeOwnerDoc.get(this);
     if (owner) return owner;
     return super.ownerDocument;
   }
-  cloneNode(_deep?: boolean): DocumentTypeNode {
+  override cloneNode(_deep?: boolean): DocumentTypeNode {
     const synth: DocumentTypeNode = Object.create(DocumentTypeNode.prototype);
     Object.defineProperty(synth, "_info", {
       value: {

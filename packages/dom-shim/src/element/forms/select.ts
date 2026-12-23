@@ -46,7 +46,7 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
     super(nodeId, info);
     markSelectPresent();
   }
-  get type() {
+  override get type() {
     return this.hasAttribute("multiple") ? "select-multiple" : "select-one";
   }
   get multiple() {
@@ -71,10 +71,10 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
   set name(v) {
     this.setAttribute("name", String(v));
   }
-  get disabled() {
+  override get disabled() {
     return this.hasAttribute("disabled");
   }
-  set disabled(v) {
+  override set disabled(v) {
     if (v) this.setAttribute("disabled", "");
     else this.removeAttribute("disabled");
   }
@@ -120,10 +120,10 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
     }
     resyncSelectLabel(this);
   }
-  item(index: number) {
+  item(index: number): HTMLOptionElement | null {
     const opts = selectOptions(this);
     const i = Number(index) >>> 0;
-    return i < opts.length ? opts[i] : null;
+    return i < opts.length ? (opts[i] ?? null) : null;
   }
   namedItem(name: string) {
     if (!name) return null;
@@ -149,11 +149,11 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
     selectedOptionsCache.set(this, coll);
     return coll;
   }
-  get value() {
+  override get value() {
     const first = selectedOptionsOf(this)[0];
     return first ? first.value : "";
   }
-  set value(v) {
+  override set value(v) {
     const str = String(v);
     selectOptionAt(this, (o) => o.value === str);
   }
@@ -168,7 +168,7 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
     if (typeof before === "number") {
       const opts = selectOptions(this);
       const index = before | 0;
-      if (index >= 0 && index < opts.length) reference = opts[index];
+      if (index >= 0 && index < opts.length) reference = opts[index] ?? null;
     } else if (before != null) {
       if (!(before instanceof NodeBase)) {
         throw new TypeError("HTMLSelectElement.add: before must be an element or an index");
@@ -189,9 +189,9 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
     else this.appendChild(item);
     resyncSelectLabel(this);
   }
-  remove(): void;
-  remove(index: number): void;
-  remove(index?: number): void {
+  override remove(): void;
+  override remove(index: number): void;
+  override remove(index?: number): void {
     if (index === undefined) {
       if (this.parentNode) this.parentNode.removeChild(this);
       return;
@@ -200,11 +200,12 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
     const i = Number(index) | 0;
     if (i >= 0 && i < opts.length) {
       const o = opts[i];
+      if (!o) return;
       if (o.parentNode) o.parentNode.removeChild(o);
       resyncSelectLabel(this);
     }
   }
-  get form(): HTMLFormElement | null {
+  override get form(): HTMLFormElement | null {
     return resolveFormOwner(this);
   }
   get labels() {
@@ -218,7 +219,7 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
       );
     }
   }
-  [attributeChangeSteps](localName: string, value: string | null): void {
+  override [attributeChangeSteps](localName: string, value: string | null): void {
     super[attributeChangeSteps](localName, value);
     if (localName === "size") {
       resetSelectSelectedness(this);
@@ -242,8 +243,7 @@ function selectOptionAt(
 ): void {
   const opts = selectOptions(select);
   let matched: HTMLOptionElement | null = null;
-  for (let i = 0; i < opts.length; i++) {
-    const o = opts[i];
+  for (const [i, o] of opts.entries()) {
     setOptionSelectedness(o, false);
     if (!matched && matches(o, i)) matched = o;
   }
@@ -300,11 +300,11 @@ function stripAndCollapseAsciiWhitespace(text: string): string {
 }
 
 class HTMLOptionElement extends HTMLElement implements Idl.HTMLOptionElement {
-  get value() {
+  override get value() {
     const attr = this.getAttributeNS(null, "value");
     return attr !== null ? attr : this.text;
   }
-  set value(v) {
+  override set value(v) {
     // HTML reflection sets the null-namespace attribute; setAttribute would change a
     // namespaced attribute that shares the qualified name.
     this.setAttributeNS(null, "value", String(v));
@@ -354,10 +354,10 @@ class HTMLOptionElement extends HTMLElement implements Idl.HTMLOptionElement {
       dirty: false,
     });
   }
-  get disabled() {
+  override get disabled() {
     return isOptionEffectivelyDisabled(this);
   }
-  set disabled(v) {
+  override set disabled(v) {
     if (v) this.setAttribute("disabled", "");
     else this.removeAttribute("disabled");
   }
@@ -367,10 +367,10 @@ class HTMLOptionElement extends HTMLElement implements Idl.HTMLOptionElement {
     const i = selectOptions(select).indexOf(this);
     return i >= 0 ? i : 0;
   }
-  get form(): HTMLFormElement | null {
+  override get form(): HTMLFormElement | null {
     return resolveFormOwner(this);
   }
-  [attributeChangeSteps](localName: string, value: string | null): void {
+  override [attributeChangeSteps](localName: string, value: string | null): void {
     super[attributeChangeSteps](localName, value);
     if (localName !== "selected" && localName !== "disabled") return;
     let becameSelected = false;
@@ -407,14 +407,14 @@ class HTMLOptGroupElement extends HTMLElement implements Idl.HTMLOptGroupElement
   set label(v) {
     this.setAttribute("label", String(v));
   }
-  get disabled() {
+  override get disabled() {
     return this.hasAttribute("disabled");
   }
-  set disabled(v) {
+  override set disabled(v) {
     if (v) this.setAttribute("disabled", "");
     else this.removeAttribute("disabled");
   }
-  [attributeChangeSteps](localName: string, value: string | null): void {
+  override [attributeChangeSteps](localName: string, value: string | null): void {
     super[attributeChangeSteps](localName, value);
     if (localName !== "disabled" || value !== null) return;
     const select = ownerSelectOf(this);

@@ -123,7 +123,7 @@ export function isDialogModal(el: unknown): boolean {
 export function getTopModalDialog(): Element | null {
   for (let i = openModalDialogs.length - 1; i >= 0; i--) {
     const dialog = openModalDialogs[i];
-    if (dialog.isConnected && modalDialogs.get(dialog) === true) return dialog;
+    if (dialog?.isConnected && modalDialogs.get(dialog) === true) return dialog;
   }
   return null;
 }

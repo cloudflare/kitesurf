@@ -50,7 +50,7 @@ import {
 } from "./constants.js";
 import type { DetachedDocument } from "./document.js";
 import type { ParsedDocument } from "./parser.js";
-import type { DocumentFragmentImpl, ShadowRootImpl } from "./collections.js";
+import type { DocumentFragmentImpl, NodeListCls, ShadowRootImpl } from "./collections.js";
 import type { Element } from "./element/element.js";
 import { parseDeclarationText, splitDeclarations } from "./util/strings.js";
 import { paragraphRtl, stepText, type ModifyDirection } from "./selection-modify.js";
@@ -118,7 +118,7 @@ function nodeIndexOf(node: BoundaryNode | null | undefined): number {
 }
 
 function childArray(node: NodeBase | DetachedDocument): ArrayLike<NodeBase> {
-  const kids = node.childNodes;
+  const kids = node.childNodes as NodeListCls<NodeBase>;
   const get = nodeListGetters.get(kids);
   return get ? get() : kids;
 }
@@ -292,10 +292,11 @@ function rangePartiallyContainedNonTextNodes(range: object) {
     ) {
       return true;
     }
-    const kids = node.childNodes;
+    const kids = childArray(node);
     if (kids) {
       for (let i = 0; i < kids.length; i++) {
-        if (walk(kids[i])) return true;
+        const kid = kids[i];
+        if (kid !== undefined && walk(kid)) return true;
       }
     }
     return false;
@@ -405,20 +406,22 @@ function rangeCloneOrExtract(
 
   let firstPartiallyContainedChild: NodeBase | null = null;
   if (!isInclusiveAncestorOf(origStartN, origEndN)) {
-    const kids = commonAncestor.childNodes;
+    const kids = childArray(commonAncestor);
     for (let i = 0; i < kids.length; i++) {
-      if (nodeIsPartiallyContained(kids[i], range)) {
-        firstPartiallyContainedChild = kids[i];
+      const kid = kids[i];
+      if (kid !== undefined && nodeIsPartiallyContained(kid, range)) {
+        firstPartiallyContainedChild = kid;
         break;
       }
     }
   }
   let lastPartiallyContainedChild: NodeBase | null = null;
   if (!isInclusiveAncestorOf(origEndN, origStartN)) {
-    const kids = commonAncestor.childNodes;
+    const kids = childArray(commonAncestor);
     for (let i = kids.length - 1; i >= 0; i--) {
-      if (nodeIsPartiallyContained(kids[i], range)) {
-        lastPartiallyContainedChild = kids[i];
+      const kid = kids[i];
+      if (kid !== undefined && nodeIsPartiallyContained(kid, range)) {
+        lastPartiallyContainedChild = kid;
         break;
       }
     }
@@ -426,9 +429,10 @@ function rangeCloneOrExtract(
 
   const containedChildren: NodeBase[] = [];
   {
-    const kids = commonAncestor.childNodes;
+    const kids = childArray(commonAncestor);
     for (let i = 0; i < kids.length; i++) {
-      if (nodeIsContainedBy(kids[i], range)) containedChildren.push(kids[i]);
+      const kid = kids[i];
+      if (kid !== undefined && nodeIsContainedBy(kid, range)) containedChildren.push(kid);
     }
   }
   for (const c of containedChildren) {
@@ -909,7 +913,7 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
     return aStart < 0 && bEnd > 0;
   }
 
-  toString() {
+  override toString() {
     const sN = rangeBounds(this).startContainer;
     const sO = rangeBounds(this).startOffset;
     const eN = rangeBounds(this).endContainer;
@@ -926,21 +930,26 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
     const ca = this.commonAncestorContainer;
     function* dfs(root: BoundaryNode): Generator<BoundaryNode> {
       yield root;
-      const kids = root.childNodes;
-      if (kids) for (let i = 0; i < kids.length; i++) yield* dfs(kids[i]);
+      const kids = childArray(root);
+      if (kids) {
+        for (let i = 0; i < kids.length; i++) {
+          const kid = kids[i];
+          if (kid !== undefined) yield* dfs(kid);
+        }
+      }
     }
     // An Attr has no children, so both anchors stay null and nothing is collected.
-    const startKids = sN.childNodes;
+    const startKids = childArray(sN);
     const startAnchor: BoundaryNode | null = isText(sN)
       ? sN
       : startKids && sO < startKids.length
-        ? startKids[sO]
+        ? (startKids[sO] ?? null)
         : null;
-    const endKids = eN.childNodes;
+    const endKids = childArray(eN);
     const endAnchor: BoundaryNode | null = isText(eN)
       ? eN
       : endKids && eO < endKids.length
-        ? endKids[eO]
+        ? (endKids[eO] ?? null)
         : null;
     let collecting = false;
     for (const n of dfs(ca)) {
@@ -1009,8 +1018,8 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
       referenceChild = sN;
     } else {
       parent = sN;
-      const kids = sN.childNodes;
-      referenceChild = kids && sO < kids.length ? kids[sO] : null;
+      const kids = childArray(sN);
+      referenceChild = kids && sO < kids.length ? (kids[sO] ?? null) : null;
     }
     // Validate before splitting the Text or detaching the node, so a rejected
     // insert leaves both trees as they were.
@@ -1131,11 +1140,17 @@ function compareComposed(
   if (A.root !== B.root) return NaN;
   const n = Math.min(A.steps.length, B.steps.length);
   for (let i = 0; i < n; i++) {
-    if (A.steps[i] !== B.steps[i]) return A.steps[i] < B.steps[i] ? -1 : 1;
+    const aStep = A.steps[i] ?? 0;
+    const bStep = B.steps[i] ?? 0;
+    if (aStep !== bStep) return aStep < bStep ? -1 : 1;
   }
   if (A.steps.length === B.steps.length) return 0;
-  if (A.steps.length < B.steps.length) return aO <= B.steps[n] ? -1 : 1;
-  return bO <= A.steps[n] ? 1 : -1;
+  if (A.steps.length < B.steps.length) {
+    const bStep = B.steps[n];
+    return bStep !== undefined && aO <= bStep ? -1 : 1;
+  }
+  const aStep = A.steps[n];
+  return aStep !== undefined && bO <= aStep ? 1 : -1;
 }
 
 // A shadow root whose host is still there.
@@ -1615,7 +1630,10 @@ function selRenderedRangeText(range: AbstractRangeImpl): string {
     }
     if (!isElementNode(node)) {
       const kids = node.childNodes;
-      for (let i = 0; kids && i < kids.length && !done; i++) walk(kids[i], selectable, mode);
+      for (let i = 0; kids && i < kids.length && !done; i++) {
+        const kid = kids[i];
+        if (kid !== undefined) walk(kid, selectable, mode);
+      }
       return;
     }
     const el = node;
@@ -1634,16 +1652,18 @@ function selRenderedRangeText(range: AbstractRangeImpl): string {
     if (collecting && block) blockBreak(blockCount);
     const kids = el.childNodes;
     for (let i = 0; kids && i < kids.length && !done; i++) {
-      walk(kids[i], childSelectable, childMode);
+      const kid = kids[i];
+      if (kid !== undefined) walk(kid, childSelectable, childMode);
     }
     if (collecting && block) blockBreak(blockCount);
     if (node === sN) collecting = true;
     if (node === eN) done = true;
   };
 
-  const kids = ca.childNodes;
+  const kids = childArray(ca);
   for (let i = 0; kids && i < kids.length && !done; i++) {
-    walk(kids[i], rootState.selectable, rootState.mode);
+    const kid = kids[i];
+    if (kid !== undefined) walk(kid, rootState.selectable, rootState.mode);
   }
   return out;
 }
@@ -1800,9 +1820,10 @@ function selRunPositionOf(run: TextRun, node: BoundaryNode | null, offset: numbe
     const s = run.starts.get(node);
     return s === undefined ? -1 : s + Math.min(offset, nodeLength(node));
   }
-  const kids = node.childNodes;
+  const kids = childArray(node);
   if (kids && offset < kids.length) {
-    const s = run.starts.get(kids[offset]);
+    const kid = kids[offset];
+    const s = kid === undefined ? undefined : run.starts.get(kid);
     if (s !== undefined) return s;
   }
   const self = run.starts.get(node);
@@ -1828,7 +1849,7 @@ function selRunResolve(run: TextRun, p: number, forward: boolean): [NodeBase, nu
   if (after) return [after.node, 0];
   for (let i = run.entries.length - 1; i >= 0; i--) {
     const e = run.entries[i];
-    if (e.text) return [e.node, e.len];
+    if (e !== undefined && e.text) return [e.node, e.len];
   }
   return null;
 }
@@ -2718,7 +2739,11 @@ class SelectionImpl implements Idl.Selection {
 
     const host = selEditingHostOf(fN);
     const extent = host && run.extents.get(host);
-    if (extent) p = Math.min(Math.max(p, extent[0]), extent[1]);
+    if (extent) {
+      const lo = extent[0] ?? p;
+      const hi = extent[1] ?? p;
+      p = Math.min(Math.max(p, lo), hi);
+    }
 
     // Paragraph movement lands at the previous block's end, so resolve at the
     // boundary toward the preceding text.

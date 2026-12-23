@@ -530,8 +530,8 @@ export function applyDeclarativeShadowRoots(
     // The caller already scanned the subtree, so the raw wasm query is skipped.
     if (preScannedTemplateIds.length === 0) return;
     const wrapped: Element[] = [];
-    for (let i = 0; i < preScannedTemplateIds.length; i++) {
-      const el = nodeFor(preScannedTemplateIds[i]);
+    for (const id of preScannedTemplateIds) {
+      const el = nodeFor(id);
       if (isElementNode(el)) wrapped.push(el);
     }
     tpls = wrapped;
@@ -595,7 +595,9 @@ export function applyDeclarativeShadowRoots(
   if (rawMatches.length <= tplCount) return;
   const nestedTemplates = new Set<number>();
   for (let match = 0; match < rawMatches.length; match++) {
-    let cur = rawMatches[match];
+    const matchId = rawMatches[match];
+    if (matchId === undefined) continue;
+    let cur = matchId;
     for (let depth = 0; depth < 256; depth++) {
       const parent = domNumber(dom.parentId, cur);
       if (parent < 0 || parent === rootId) break;

@@ -33,7 +33,7 @@ function svgDocumentOf(
   if (!d) return null;
   try {
     const type = String(d.contentType ?? "").toLowerCase();
-    if (type.split(";")[0].trim() === "image/svg+xml") return d;
+    if ((type.split(";")[0] ?? "").trim() === "image/svg+xml") return d;
     const root = d.documentElement;
     return root?.namespaceURI === SVG_NS && root.localName === "svg" ? d : null;
   } catch {
@@ -132,7 +132,7 @@ class HTMLObjectElement extends HTMLElement implements Idl.HTMLObjectElement {
     super(nodeId, info);
     checkInternalConstruct(token, "HTMLObjectElement");
   }
-  get form(): HTMLFormElement | null {
+  override get form(): HTMLFormElement | null {
     return resolveFormOwner(this);
   }
   get validity(): Idl.ValidityState {

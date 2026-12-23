@@ -417,6 +417,7 @@ function pushFormEntries(
   const appendAssociatedBefore = (control: Element) => {
     while (nextAssociated < associated.length) {
       const candidate = associated[nextAssociated];
+      if (!candidate) return;
       if (compareTreeOrder(candidate, control) >= 0) return;
       for (const [name, value] of formAssociatedEntriesFor(candidate)) push(name, value);
       nextAssociated++;
@@ -439,7 +440,9 @@ function pushFormEntries(
     pushControlEntries(push, control, toUsvString(rawName), submitter, charset);
   }
   while (nextAssociated < associated.length) {
-    for (const [name, value] of formAssociatedEntriesFor(associated[nextAssociated])) {
+    const candidate = associated[nextAssociated];
+    if (!candidate) break;
+    for (const [name, value] of formAssociatedEntriesFor(candidate)) {
       push(name, value);
     }
     nextAssociated++;
@@ -485,8 +488,8 @@ function generateMultipartBoundary() {
   const bytes = new Uint8Array(18);
   if (_KsGetRandomValues) _KsGetRandomValues(bytes);
   let hex = "";
-  for (let i = 0; i < bytes.length; i++) {
-    hex += bytes[i].toString(16).padStart(2, "0");
+  for (const byte of bytes) {
+    hex += byte.toString(16).padStart(2, "0");
   }
   return "----kitesurfFormBoundary" + hex;
 }

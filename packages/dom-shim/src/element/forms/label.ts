@@ -23,10 +23,10 @@ function firstLabelableDescendant(label: HTMLLabelElement): HTMLElement | null {
 }
 
 class HTMLLabelElement extends HTMLElement implements Idl.HTMLLabelElement {
-  get htmlFor() {
+  override get htmlFor() {
     return this.getAttribute("for") || "";
   }
-  set htmlFor(v) {
+  override set htmlFor(v) {
     this.setAttribute("for", String(v));
   }
   get control() {
@@ -39,7 +39,7 @@ class HTMLLabelElement extends HTMLElement implements Idl.HTMLLabelElement {
     const el = elementWithIdInTree(this, forId);
     return isLabelable(el) ? el : null;
   }
-  get form(): HTMLFormElement | null {
+  override get form(): HTMLFormElement | null {
     const control = this.control;
     if (!control) return null;
     // <progress> and <meter> are labelable but not form-associated: they have no form property.

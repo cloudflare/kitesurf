@@ -56,7 +56,7 @@ export function resolveSpacingPx(
   if (!match) return 0;
   const value = Number(match[1]);
   if (!Number.isFinite(value) || value === 0) return 0;
-  const px = spacingUnitToPx(match[2], value, fontSizePx, rootFontSizePx);
+  const px = spacingUnitToPx(match[2] ?? "", value, fontSizePx, rootFontSizePx);
   return Number.isFinite(px) ? px : 0;
 }
 
@@ -206,9 +206,9 @@ export function drawCanvasText(
     if (scaleX !== 1) context.scale(scaleX, 1);
     Reflect.set(context, "textAlign", "left");
     let cursorX = offsetX;
-    for (let i = 0; i < clusters.length; i++) {
-      target.enqueue(op, clusters[i], cursorX, 0);
-      cursorX += advances[i];
+    for (const [i, cluster] of clusters.entries()) {
+      target.enqueue(op, cluster, cursorX, 0);
+      cursorX += advances[i] ?? 0;
     }
   } finally {
     context.restore();

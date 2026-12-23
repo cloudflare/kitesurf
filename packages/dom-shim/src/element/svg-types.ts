@@ -296,7 +296,7 @@ const parseUnitText = (
   const match = UNIT_TEXT.exec(trimCssWhitespace(raw));
   if (match === null) return null;
   const value = Number(match[1]);
-  const unit = units.get(match[2].toLowerCase());
+  const unit = units.get((match[2] ?? "").toLowerCase());
   if (!Number.isFinite(value) || unit === undefined) return null;
   return { value: Math.fround(value), unit };
 };
@@ -416,9 +416,9 @@ const parsePreserveAspectRatioText = (raw: string | null): PreserveAspectRatioVa
     .split(/[ \t\n\r\f]+/u)
     .filter(Boolean);
   if (parts.length < 1 || parts.length > 2) return null;
-  const align = ALIGN_BY_KEYWORD.get(parts[0]);
+  const align = ALIGN_BY_KEYWORD.get(parts[0] ?? "");
   if (align === undefined) return null;
-  const meetOrSlice = parts.length === 2 ? MEET_OR_SLICE_BY_KEYWORD.get(parts[1]) : 1;
+  const meetOrSlice = parts.length === 2 ? MEET_OR_SLICE_BY_KEYWORD.get(parts[1] ?? "") : 1;
   if (meetOrSlice === undefined) return null;
   return { align, meetOrSlice };
 };
@@ -486,7 +486,7 @@ const parseRectText = (raw: string | null): RectValue | null => {
   if (raw === null) return null;
   const numbers = parseNumberSequence(raw);
   if (numbers === null || numbers.length !== 4) return null;
-  return { x: numbers[0], y: numbers[1], width: numbers[2], height: numbers[3] };
+  return { x: numbers[0] ?? 0, y: numbers[1] ?? 0, width: numbers[2] ?? 0, height: numbers[3] ?? 0 };
 };
 
 const serializeRect = (value: RectValue): string =>
@@ -499,7 +499,7 @@ const parsePointList = (raw: string | null): readonly SvgPointValue[] => {
   if (numbers === null) return [];
   const points: SvgPointValue[] = [];
   for (let index = 0; index + 1 < numbers.length; index += 2) {
-    points.push({ x: numbers[index], y: numbers[index + 1] });
+    points.push({ x: numbers[index] ?? 0, y: numbers[index + 1] ?? 0 });
   }
   return points;
 };
@@ -577,25 +577,25 @@ const makeTransformValue = (name: string, args: readonly number[]): TransformVal
   const count = args.length;
   if (name === "matrix") {
     if (count !== 6) return null;
-    const [a, b, c, d, e, f] = args;
+    const [a = 0, b = 0, c = 0, d = 0, e = 0, f = 0] = args;
     return transformValue(TRANSFORM_TYPES.matrix, { a, b, c, d, e, f });
   }
   if (name === "translate") {
     if (count < 1 || count > 2) return null;
-    const e = args[0];
-    const f = count === 2 ? args[1] : 0;
+    const e = args[0] ?? 0;
+    const f = count === 2 ? (args[1] ?? 0) : 0;
     return transformValue(TRANSFORM_TYPES.translate, { a: 1, b: 0, c: 0, d: 1, e, f });
   }
   if (name === "scale") {
     if (count < 1 || count > 2) return null;
-    const a = args[0];
-    const d = count === 2 ? args[1] : a;
+    const a = args[0] ?? 0;
+    const d = count === 2 ? (args[1] ?? a) : a;
     return transformValue(TRANSFORM_TYPES.scale, { a, b: 0, c: 0, d, e: 0, f: 0 });
   }
   if (name === "rotate") {
     if (count !== 1 && count !== 3) return null;
-    const angle = args[0];
-    const center = count === 3 ? { x: args[1], y: args[2] } : null;
+    const angle = args[0] ?? 0;
+    const center = count === 3 ? { x: args[1] ?? 0, y: args[2] ?? 0 } : null;
     return transformValue(
       TRANSFORM_TYPES.rotate,
       rotateMatrix(angle, center?.x ?? 0, center?.y ?? 0),
@@ -605,11 +605,11 @@ const makeTransformValue = (name: string, args: readonly number[]): TransformVal
   }
   if (name === "skewX") {
     if (count !== 1) return null;
-    return transformValue(TRANSFORM_TYPES.skewX, skewXMatrix(args[0]), args[0]);
+    return transformValue(TRANSFORM_TYPES.skewX, skewXMatrix(args[0] ?? 0), args[0] ?? 0);
   }
   if (name === "skewY") {
     if (count !== 1) return null;
-    return transformValue(TRANSFORM_TYPES.skewY, skewYMatrix(args[0]), args[0]);
+    return transformValue(TRANSFORM_TYPES.skewY, skewYMatrix(args[0] ?? 0), args[0] ?? 0);
   }
   return null;
 };
@@ -1139,7 +1139,8 @@ const makeItemSlot = <T>(initial: T): ItemSlot<T> => {
       if (owner === null) return slot.value;
       owner.sync();
       const values = owner.values;
-      if (slot.index >= 0 && slot.index < values.length) slot.value = values[slot.index];
+      const value = values[slot.index];
+      if (slot.index >= 0 && value !== undefined) slot.value = value;
       return slot.value;
     },
     write(value: T): void {
@@ -1182,7 +1183,7 @@ const syncList = <T, I>(state: ListState<T, I>): void => {
     if (item === undefined) continue;
     const slot = state.slotForItem(item);
     if (slot === null) continue;
-    slot.value = previous[index];
+    slot.value = previous[index] ?? slot.value;
     slot.owner = null;
     slot.index = -1;
   }
@@ -1215,7 +1216,7 @@ const detachItemAt = <T, I>(state: ListState<T, I>, at: number): I | null => {
   if (item === undefined) return null;
   const slot = state.slotForItem(item);
   if (slot !== null) {
-    slot.value = state.values[at];
+    slot.value = state.values[at] ?? slot.value;
     slot.owner = null;
     slot.index = -1;
   }
@@ -1272,13 +1273,19 @@ const itemAt = <T, I>(state: ListState<T, I>, index: number): I => {
   if (!state.objectItems) {
     return state.makeItem({
       readOnly: state.readOnly,
-      read: () => state.values[index],
+      read: () => {
+        const current = state.values[index];
+        if (current === undefined) throw indexSizeError();
+        return current;
+      },
       write: () => undefined,
     });
   }
   const existing = state.items[index];
   if (existing !== undefined) return existing;
-  const item = createItem(state, values[index], index);
+  const value = values[index];
+  if (value === undefined) throw indexSizeError();
+  const item = createItem(state, value, index);
   state.items[index] = item;
   return item;
 };
@@ -1397,6 +1404,7 @@ abstract class SvgListBase<T, I> {
     if (at >= state.values.length) throw indexSizeError();
     const values = [...state.values];
     const removedValue = values[at];
+    if (removedValue === undefined) throw indexSizeError();
     // Capture the removed value before the splice: the returned item is detached
     // and must keep the value it had, not read through to its successor.
     const removed = detachItemAt(state, at) ?? state.makeItem(makeItemSlot(removedValue));
@@ -1449,9 +1457,12 @@ export class SVGTransformList extends SvgListBase<TransformValue, SVGTransform> 
     const state = writableState(this[LIST_STATE]);
     const values = state.values;
     if (values.length === 0) return null;
-    let matrix = values[0].matrix;
+    const first = values[0];
+    if (first === undefined) return null;
+    let matrix = first.matrix;
     for (let index = 1; index < values.length; index += 1) {
-      matrix = multiplyMatrix(matrix, values[index].matrix);
+      const next = values[index];
+      if (next !== undefined) matrix = multiplyMatrix(matrix, next.matrix);
     }
     detachAllItems(state);
     const consolidated = transformValue(TRANSFORM_TYPES.matrix, matrix);

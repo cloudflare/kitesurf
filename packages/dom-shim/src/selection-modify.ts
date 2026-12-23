@@ -83,7 +83,7 @@ function resolveDirections(text: string, paraRtl: boolean): Array<boolean | null
   let previous: boolean | null = null;
   for (let i = 0; i < dir.length; i++) {
     if (dir[i] !== null) {
-      previous = dir[i];
+      previous = dir[i] ?? null;
       continue;
     }
 
@@ -96,7 +96,7 @@ function resolveDirections(text: string, paraRtl: boolean): Array<boolean | null
     // so this is a direct read. Every neutral character is visited once while
     // finding end and once while filling, and all-neutral text is one run: the
     // whole pass stays linear.
-    const next: boolean | null = end < dir.length ? dir[end] : null;
+    const next: boolean | null = end < dir.length ? (dir[end] ?? null) : null;
     const fill = previous !== null && previous === next ? previous : paraRtl;
 
     for (let k = i; k < end; k++) {
@@ -150,12 +150,12 @@ function visualOrder(text: string, paraRtl: boolean): VisualOrder {
 }
 
 function leftEdge(order: VisualOrder, slot: number): number {
-  const char = order.chars[slot];
+  const char = order.chars[slot] ?? 0;
   return order.rtl[slot] ? char + 1 : char;
 }
 
 function rightEdge(order: VisualOrder, slot: number): number {
-  const char = order.chars[slot];
+  const char = order.chars[slot] ?? 0;
   return order.rtl[slot] ? char : char + 1;
 }
 
@@ -226,7 +226,8 @@ function wordBoundary(text: string, offset: number, forward: boolean): number {
     index = segments.findIndex((segment) => segment.end > pos);
   } else {
     for (let k = segments.length - 1; k >= 0; k--) {
-      if (segments[k].start < pos) {
+      const segment = segments[k];
+      if (segment !== undefined && segment.start < pos) {
         index = k;
         break;
       }
@@ -236,7 +237,11 @@ function wordBoundary(text: string, offset: number, forward: boolean): number {
     return forward ? text.length : 0;
   }
 
-  if (segments[index].kind === "whitespace") {
+  const current = segments[index];
+  if (current === undefined) {
+    return forward ? text.length : 0;
+  }
+  if (current.kind === "whitespace") {
     while (segments[index]?.kind === "whitespace") {
       index += step;
     }
@@ -244,15 +249,22 @@ function wordBoundary(text: string, offset: number, forward: boolean): number {
       return forward ? text.length : 0;
     }
   }
-
-  if (segments[index].kind === "word") {
-    return forward ? segments[index].end : segments[index].start;
+  const next = segments[index];
+  if (next === undefined) {
+    return forward ? text.length : 0;
+  }
+  if (next.kind === "word") {
+    return forward ? next.end : next.start;
   }
 
   while (segments[index + step]?.kind === "symbol") {
     index += step;
   }
-  return forward ? segments[index].end : segments[index].start;
+  const edge = segments[index];
+  if (edge === undefined) {
+    return forward ? text.length : 0;
+  }
+  return forward ? edge.end : edge.start;
 }
 
 export function stepText(

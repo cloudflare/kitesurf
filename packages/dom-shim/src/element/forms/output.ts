@@ -16,7 +16,7 @@ interface HTMLOutputElement extends Pick<Idl.HTMLOutputElement, ValidityMember> 
   get htmlFor(): Idl.HTMLOutputElement["htmlFor"];
 }
 class HTMLOutputElement extends HTMLElement implements Idl.HTMLOutputElement {
-  get type() {
+  override get type() {
     return "output";
   }
   get name() {
@@ -25,12 +25,12 @@ class HTMLOutputElement extends HTMLElement implements Idl.HTMLOutputElement {
   set name(v) {
     this.setAttribute("name", String(v));
   }
-  get value() {
+  override get value() {
     const s = inputStateOf(this);
     if (s.valueDirty) return s.value;
     return this.textContent || "";
   }
-  set value(v) {
+  override set value(v) {
     const s = inputStateOf(this);
     s.valueDirty = true;
     s.value = String(v);
@@ -42,7 +42,7 @@ class HTMLOutputElement extends HTMLElement implements Idl.HTMLOutputElement {
   set defaultValue(v) {
     this.textContent = String(v);
   }
-  get form(): HTMLFormElement | null {
+  override get form(): HTMLFormElement | null {
     return resolveFormOwner(this);
   }
   get labels() {

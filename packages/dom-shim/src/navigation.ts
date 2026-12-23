@@ -868,9 +868,9 @@ export class Navigation extends KsEventTarget {
   }
   #step(delta: number, message: string, options?: Idl.NavigationOptions): NavigationResult {
     const index = this.#index + delta;
-    if (index < 0 || index >= this.#entries.length)
-      return errorResult(message, "InvalidStateError");
-    return this.traverseTo(this.#entries[index].key, options);
+    const entry = this.#entries[index];
+    if (index < 0 || !entry) return errorResult(message, "InvalidStateError");
+    return this.traverseTo(entry.key, options);
   }
 
   // window.history keeps the entry list in sync through these; they never dispatch navigate.
@@ -883,7 +883,7 @@ export class Navigation extends KsEventTarget {
   _syncTraverse(index: number): NavigationHistoryEntry | null {
     if (!Number.isInteger(index) || index < 0 || index >= this.#entries.length) return null;
     this.#index = index;
-    return this.#entries[index];
+    return this.#entries[index] ?? null;
   }
   // window.stop() aborts only an in-flight navigation.
   _abortOngoingByStop(): void {
@@ -912,9 +912,9 @@ export class Navigation extends KsEventTarget {
   }
   #replace(url: string, state: unknown): NavigationHistoryEntry {
     const previous = this.#entries[this.#index];
-    const entry = entryFor(url, state, this.#index, previous.key);
+    const entry = entryFor(url, state, this.#index, previous?.key);
     this.#entries[this.#index] = entry;
-    previous._dispose();
+    previous?._dispose();
     return entry;
   }
   #run(

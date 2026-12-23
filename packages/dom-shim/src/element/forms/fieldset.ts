@@ -17,13 +17,13 @@ const elementsCollections = new WeakMap<object, HtmlCollectionCls>();
 
 interface HTMLFieldSetElement extends Pick<Idl.HTMLFieldSetElement, ValidityMember> {}
 class HTMLFieldSetElement extends HTMLElement implements Idl.HTMLFieldSetElement {
-  get type() {
+  override get type() {
     return "fieldset";
   }
-  get disabled() {
+  override get disabled() {
     return this.hasAttribute("disabled");
   }
-  set disabled(v) {
+  override set disabled(v) {
     if (v) this.setAttribute("disabled", "");
     else this.removeAttribute("disabled");
   }
@@ -33,7 +33,7 @@ class HTMLFieldSetElement extends HTMLElement implements Idl.HTMLFieldSetElement
   set name(v) {
     this.setAttribute("name", String(v));
   }
-  get form(): HTMLFormElement | null {
+  override get form(): HTMLFormElement | null {
     return resolveFormOwner(this);
   }
   get elements() {
@@ -47,7 +47,7 @@ class HTMLFieldSetElement extends HTMLElement implements Idl.HTMLFieldSetElement
 }
 interface HTMLLegendElement extends Pick<Idl.HTMLLegendElement, "align"> {}
 class HTMLLegendElement extends HTMLElement implements Idl.HTMLLegendElement {
-  get form() {
+  override get form() {
     const parent = this.parentNode;
     if (parent && parent instanceof HTMLFieldSetElement) {
       return parent.form;

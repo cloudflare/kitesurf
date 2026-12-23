@@ -692,7 +692,8 @@ function runClickSteps(el: Element, forwarded: ForwardedClick | null): void {
 
   if (!ev.defaultPrevented) {
     for (let i = 0; i < elementClickHooks.length; i++) {
-      elementClickHooks[i](el);
+      const hook = elementClickHooks[i];
+      if (hook !== undefined) hook(el);
     }
   }
   if (!ev.defaultPrevented) activateLabel(el);
@@ -915,12 +916,12 @@ function checkXmlText(text: string): void {
 // Consumes one `name="value"` attribute at `start` and returns the index after it.
 function readXmlAttribute(text: string, start: number): number {
   let i = start;
-  while (i < text.length && !/[\s=/>]/.test(text[i])) i++;
+  while (i < text.length && !/[\s=/>]/.test(text[i] ?? "")) i++;
   if (!isXmlQualifiedName(text.slice(start, i))) xmlFragmentError();
-  while (i < text.length && /\s/.test(text[i])) i++;
+  while (i < text.length && /\s/.test(text[i] ?? "")) i++;
   if (text[i] !== "=") xmlFragmentError();
   i++;
-  while (i < text.length && /\s/.test(text[i])) i++;
+  while (i < text.length && /\s/.test(text[i] ?? "")) i++;
   const quote = text[i];
   if (quote !== '"' && quote !== "'") xmlFragmentError();
   i++;
@@ -940,11 +941,11 @@ function readXmlStartTag(
 ): { name: string; end: number; selfClosing: boolean } {
   let i = start + 1;
   const nameStart = i;
-  while (i < text.length && !/[\s/>]/.test(text[i])) i++;
+  while (i < text.length && !/[\s/>]/.test(text[i] ?? "")) i++;
   const name = text.slice(nameStart, i);
   if (!isXmlQualifiedName(name)) xmlFragmentError();
   for (;;) {
-    while (i < text.length && /\s/.test(text[i])) i++;
+    while (i < text.length && /\s/.test(text[i] ?? "")) i++;
     if (i >= text.length) xmlFragmentError();
     if (text[i] === ">") return { name, end: i + 1, selfClosing: false };
     if (text[i] === "/") {
@@ -1114,7 +1115,7 @@ function serializeXmlChildren(node: NodeBase): string {
 }
 
 class Element extends NodeBase implements Idl.Element {
-  static [Symbol.hasInstance](v: unknown): boolean {
+  static override [Symbol.hasInstance](v: unknown): boolean {
     if (v == null) return false;
     if (this.prototype.isPrototypeOf(v)) return true;
     // ParsedDocument wrappers use this marker instead of the Element prototype.
@@ -1162,7 +1163,7 @@ class Element extends NodeBase implements Idl.Element {
     if (isXmlDoc) return this._info.localName || this._info.nodeName;
     return this._info.nodeName;
   }
-  get nodeName() {
+  override get nodeName() {
     return this.tagName;
   }
   get localName() {
@@ -1232,7 +1233,7 @@ class Element extends NodeBase implements Idl.Element {
     return null;
   }
 
-  _attrFlat(): string[] {
+  override _attrFlat(): string[] {
     const curSeqEarly = ksState().attrSeq | 0;
     if (this._attrFlatCache !== null && this._attrFlatCacheSeq === curSeqEarly) {
       return this._attrFlatCache;
@@ -1307,7 +1308,7 @@ class Element extends NodeBase implements Idl.Element {
     this.setAttribute("sizes", String(v));
   }
 
-  getAttribute(name: string) {
+  getAttribute(name: string): string | null {
     if (typeof name !== "string") return null;
     // Only an HTML element lowercases the name. The namespace is read only
     // for a name that lowercasing would change, which keeps this path cheap.
@@ -1318,7 +1319,7 @@ class Element extends NodeBase implements Idl.Element {
     const flat = this._attrFlat();
     const nsMap = attrNs.get(this._id);
     for (let i = 0; i < flat.length; i += 2) {
-      const wasmKey = flat[i];
+      const wasmKey = flat[i] ?? "";
       let exposed = wasmKey;
       if (nsMap) {
         const info = nsMap.get(wasmKey);
@@ -1326,7 +1327,7 @@ class Element extends NodeBase implements Idl.Element {
       }
       if (exposed === lookup) {
         const exact = exactAttributeValue(this, lookup);
-        return exact !== undefined ? exact : flat[i + 1];
+        return exact !== undefined ? exact : (flat[i + 1] ?? null);
       }
     }
     return null;
@@ -1436,7 +1437,7 @@ class Element extends NodeBase implements Idl.Element {
     const nsMap = attrNs.get(this._id);
     let wasmKey: string | null = null;
     for (let i = 0; i < flat.length; i += 2) {
-      const k = flat[i];
+      const k = flat[i] ?? "";
       let exposed = k;
       if (nsMap) {
         const info = nsMap.get(k);
@@ -1466,7 +1467,7 @@ class Element extends NodeBase implements Idl.Element {
         : (() => {
             const flat2 = this._attrFlat();
             for (let j = 0; j < flat2.length; j += 2) {
-              if (flat2[j] === wasmKey) return flat2[j + 1];
+              if (flat2[j] === wasmKey) return flat2[j + 1] ?? null;
             }
             return null;
           })();
@@ -1493,7 +1494,7 @@ class Element extends NodeBase implements Idl.Element {
         name: wasmKey,
       });
     }
-    const exposedName = removingNs ? removingNs.qname : lookup;
+    const exposedName = (removingNs ? removingNs.qname : lookup) ?? null;
     const exposedNs = removingNs ? removingNs.ns : null;
     recordAttributeMutation(this._id, exposedName, exposedNs, oldValue);
     if (clearsExplicitElementRef(lookup)) clearExplicitElement(this, lookup);
@@ -1649,7 +1650,7 @@ class Element extends NodeBase implements Idl.Element {
     if (existingKey) {
       for (let i = 0; i < flat.length; i += 2) {
         if (flat[i] === existingKey) {
-          oldValue = flat[i + 1];
+          oldValue = flat[i + 1] ?? null;
           break;
         }
       }
@@ -1680,7 +1681,7 @@ class Element extends NodeBase implements Idl.Element {
       customAttributeHook(this, localName, oldValue, strValue, ns);
     }
   }
-  getAttributeNS(namespace: string | null, localName: string) {
+  getAttributeNS(namespace: string | null, localName: string): string | null {
     if (typeof localName !== "string") return null;
     const ns = namespace ? String(namespace) : null;
     // Parsed namespaces live in a sidecar that only `_attrFlat` fills, and this reads the
@@ -1692,7 +1693,7 @@ class Element extends NodeBase implements Idl.Element {
         if (info.ns !== ns || info.localName !== localName) continue;
         const flat = this._attrFlat();
         for (let i = 0; i < flat.length; i += 2) {
-          if (flat[i] === qname) return flat[i + 1];
+          if (flat[i] === qname) return flat[i + 1] ?? null;
         }
         return null;
       }
@@ -1701,7 +1702,7 @@ class Element extends NodeBase implements Idl.Element {
       const flat = this._attrFlat();
       for (let i = 0; i < flat.length; i += 2) {
         if (flat[i] === localName && (!nsMap || !nsMap.has(localName))) {
-          return flat[i + 1];
+          return flat[i + 1] ?? null;
         }
       }
     }
@@ -1736,7 +1737,7 @@ class Element extends NodeBase implements Idl.Element {
         const flat = this._attrFlat();
         for (let i = 0; i < flat.length; i += 2) {
           if (flat[i] === wasmKey) {
-            oldValue = flat[i + 1];
+            oldValue = flat[i + 1] ?? null;
             break;
           }
         }
@@ -1766,7 +1767,7 @@ class Element extends NodeBase implements Idl.Element {
           releaseAttr(attr);
           cache?.delete(localName);
         }
-        const oldValue = flat[i + 1];
+        const oldValue = flat[i + 1] ?? null;
         this._attrFlatCache = null;
         forgetExactAttribute(this, localName);
         recordOp({
@@ -1798,8 +1799,8 @@ class Element extends NodeBase implements Idl.Element {
     }
     const seenNames = new Set();
     for (let i = 0; i < flat.length; i += 2) {
-      const wasmKey = flat[i];
-      const value = flat[i + 1];
+      const wasmKey = flat[i] ?? "";
+      const value = flat[i + 1] ?? "";
       seenNames.add(wasmKey);
       let namespaceURI: string | null = null;
       let prefix: string | null = null;
@@ -1875,61 +1876,65 @@ class Element extends NodeBase implements Idl.Element {
         : null;
     return named || null;
   }
-  setAttributeNode(attr: AttrImpl) {
+  setAttributeNode(attr: Idl.Attr) {
     if (!attr || typeof attr !== "object") {
       throw new (ksGlobal.DOMException || Error)(
         "setAttributeNode: argument must be an Attr",
         "TypeError",
       );
     }
-    const owner = attr._ownerElement;
+    // SAFETY: page-visible Attr objects are created by this DOM shim as AttrCls.
+    const impl = attr as AttrImpl;
+    const owner = impl._ownerElement;
     if (owner && owner !== this) {
       throw new DOMException(
         "setAttributeNode: attribute is already in use by another element",
         "InUseAttributeError",
       );
     }
-    const previous = this.getAttributeNode(attr.name);
-    if (previous && previous !== attr) {
+    const previous = this.getAttributeNode(impl.name);
+    if (previous && previous !== impl) {
       releaseAttr(previous);
     }
-    const ns = attr.namespaceURI;
+    const ns = impl.namespaceURI;
     if (ns) {
-      this.setAttributeNS(ns, attr.name, attr.value || "");
+      this.setAttributeNS(ns, impl.name, impl.value || "");
     } else {
-      this.setAttribute(attr.name, attr.value || "");
+      this.setAttribute(impl.name, impl.value || "");
     }
     let cache = attrInstances.get(this);
     if (!cache) {
       cache = new Map();
       attrInstances.set(this, cache);
     }
-    attr._ownerElement = this;
-    stampOwnerDocument(attr, this.ownerDocument);
-    cache.set(attr.name, attr);
+    impl._ownerElement = this;
+    stampOwnerDocument(impl, this.ownerDocument);
+    cache.set(impl.name, impl);
     return previous;
   }
-  setAttributeNodeNS(attr: AttrImpl) {
+  setAttributeNodeNS(attr: Idl.Attr) {
     return this.setAttributeNode(attr);
   }
-  removeAttributeNode(attr: AttrImpl) {
+  removeAttributeNode(attr: Idl.Attr) {
     if (!attr) {
       throw new DOMException("removeAttributeNode: argument is null", "NotFoundError");
     }
-    if (attr._ownerElement !== this) {
+    // SAFETY: page-visible Attr objects are created by this DOM shim as AttrCls.
+    const impl = attr as AttrImpl;
+    if (impl._ownerElement !== this) {
       throw new DOMException(
         "removeAttributeNode: attribute is not owned by this element",
         "NotFoundError",
       );
     }
-    const ns = attr.namespaceURI;
+    const ns = impl.namespaceURI;
     if (ns) {
-      this.removeAttributeNS(ns, attr.localName || attr.name);
+      this.removeAttributeNS(ns, impl.localName || impl.name);
     } else {
-      this.removeAttribute(attr.name);
+      this.removeAttribute(impl.name);
     }
-    releaseAttr(attr);
-    return attr;
+    releaseAttr(impl);
+    return impl;
   }
 
   getAttributeNames() {
@@ -1937,21 +1942,21 @@ class Element extends NodeBase implements Idl.Element {
     const nsMap = attrNs.get(this._id);
     const out: string[] = [];
     for (let i = 0; i < flat.length; i += 2) {
-      const wasmKey = flat[i];
+      const wasmKey = flat[i] ?? "";
       const info = nsMap && nsMap.get(wasmKey);
       out.push(info && info.qname ? info.qname : wasmKey);
     }
     return out;
   }
 
-  get innerHTML(): string {
+  override get innerHTML(): string {
     const content = isTemplateElement(this._id) ? ensureTemplateContent(this._id) : null;
     // An XML document serializes its children as an XML fragment.
     if (isXmlDocument(this)) return serializeXmlChildren(content ?? this);
     const id = content ? content._id : this._id;
     return inScriptlessDocument(this) ? dom.innerHTMLWithoutScripting(id) : dom.innerHTML(id);
   }
-  set innerHTML(value) {
+  override set innerHTML(value) {
     // [LegacyNullToEmptyString]: null becomes "", but undefined stays "undefined".
     // https://webidl.spec.whatwg.org/#LegacyNullToEmptyString
     const htmlText = value === null ? "" : String(value);
@@ -2765,7 +2770,8 @@ class Element extends NodeBase implements Idl.Element {
             const longKey = cssPropToCamel(decl.name);
             data[longKey] = decl.important ? `${decl.value} !important` : decl.value;
           }
-          const isLonghandWrite = parsed.length === 1 && cssPropToCamel(parsed[0].name) === k;
+          const isLonghandWrite =
+            parsed.length === 1 && cssPropToCamel(parsed[0]?.name ?? "") === k;
           if (isLonghandWrite) {
             delete shorthandValues[k];
           } else {
@@ -2789,7 +2795,7 @@ class Element extends NodeBase implements Idl.Element {
         let quote: string | null = null;
         let comment = false;
         for (let i = 0; i < v.length; i++) {
-          const c = v[i];
+          const c = v[i] ?? "";
           if (comment) {
             if (c === "*" && v[i + 1] === "/") {
               comment = false;
@@ -2820,7 +2826,7 @@ class Element extends NodeBase implements Idl.Element {
         const parts: string[] = [];
         for (const k of Object.keys(rawValues)) {
           const dashName = cssPropCamelToKebab(k);
-          parts.push(dashName + ": " + closeRawValue(rawValues[k]) + ";");
+          parts.push(dashName + ": " + closeRawValue(rawValues[k] ?? "") + ";");
         }
         return parts.join(" ");
       };

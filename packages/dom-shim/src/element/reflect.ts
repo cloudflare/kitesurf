@@ -177,7 +177,7 @@ function defineReflectedNullableEnum<P extends Element>(
 function htmlParseInteger(raw: string): number | null {
   const m = /^[\t\n\f\r ]*([+-]?\d+)/.exec(raw);
   if (!m) return null;
-  const n = parseInt(m[1], 10);
+  const n = parseInt(m[1] ?? "", 10);
   if (!Number.isFinite(n) || n < -2147483648 || n > 2147483647) {
     return null;
   }
@@ -221,7 +221,7 @@ function defineClampedLong<P extends Element>(
       if (raw == null) return def;
       const m = /^[\t\n\f\r ]*([+-]?\d+)/.exec(raw);
       if (!m) return def;
-      let n = parseInt(m[1], 10);
+      let n = parseInt(m[1] ?? "", 10);
       if (!Number.isFinite(n)) return def;
       if (n === 0) n = 0;
       if (n < min) return def;

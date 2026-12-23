@@ -35,13 +35,15 @@ export class KsFileList implements Idl.FileList {
   }
   item(index: number): File | null {
     const i = Number(index) >>> 0;
-    return i < this.length ? this[i] : null;
+    return this[i] ?? null;
   }
   [Symbol.iterator](): Iterator<File, undefined> {
     let i = 0;
     return {
-      next: () =>
-        i < this.length ? { value: this[i++], done: false } : { value: undefined, done: true },
+      next: () => {
+        const value = this[i++];
+        return value === undefined ? { value: undefined, done: true } : { value, done: false };
+      },
     };
   }
   get [Symbol.toStringTag](): string {
@@ -87,7 +89,7 @@ export const fileInputLists = new Map<number, KsFileList>();
 
 export function setInputFileList(nodeId: number, list: KsFileList): void {
   const files: File[] = [];
-  for (let i = 0; i < list.length; i++) files.push(list[i]);
+  for (const file of list) files.push(file);
   fileInputFiles.set(nodeId, files);
   fileInputLists.set(nodeId, list);
 }
@@ -151,7 +153,7 @@ export class KsFile extends NativeFile {
   declare readonly __ksBits: string | null;
   // A File minted by the runtime itself must still pass `instanceof File`
   // in page code.
-  static [Symbol.hasInstance](v: unknown): boolean {
+  static override [Symbol.hasInstance](v: unknown): boolean {
     return v instanceof NativeFile;
   }
   constructor(bits: BlobParts, name: string, options?: ConstructorParameters<typeof File>[2]) {
@@ -193,8 +195,8 @@ const EFFECT_ALLOWED_SET: ReadonlySet<string> = new Set<string>(EFFECT_ALLOWEDS)
 function trimAsciiWhitespace(value: string): string {
   let start = 0;
   let end = value.length;
-  while (start < end && ASCII_WHITESPACE.includes(value[start])) start++;
-  while (end > start && ASCII_WHITESPACE.includes(value[end - 1])) end--;
+  while (start < end && ASCII_WHITESPACE.includes(value.charAt(start))) start++;
+  while (end > start && ASCII_WHITESPACE.includes(value.charAt(end - 1))) end--;
   return value.slice(start, end);
 }
 

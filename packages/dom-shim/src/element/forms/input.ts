@@ -123,13 +123,13 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     callActivationHook("consumeTransientUserActivation");
     // The picker is a no-op here, and it must not move focus.
   }
-  get type() {
+  override get type() {
     return inputTypeOf(this);
   }
-  set type(v) {
+  override set type(v) {
     this.setAttribute("type", String(v));
   }
-  get value() {
+  override get value() {
     const s = inputStateOf(this);
     const t = inputTypeOf(this);
     const mode = inputValueMode(t);
@@ -142,11 +142,11 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     if (mode === "default/on") return attr == null ? "on" : attr;
     const files = fileInputFiles.get(this._id);
     if (files && files.length > 0) {
-      return "C:\\fakepath\\" + (files[0].name || "");
+      return "C:\\fakepath\\" + (files[0]?.name || "");
     }
     return "";
   }
-  set value(v) {
+  override set value(v) {
     const s = inputStateOf(this);
     const t = inputTypeOf(this);
     const mode = inputValueMode(t);
@@ -200,12 +200,12 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
   __ksSetBadInput(flag: boolean): void {
     this.ksSetUserBadInput(flag);
   }
-  get checked() {
+  override get checked() {
     const s = inputStateOf(this);
     if (s.checkedDirty) return s.checked;
     return this.hasAttribute("checked");
   }
-  set checked(v) {
+  override set checked(v) {
     const s = inputStateOf(this);
     const bool = !!v;
     if (s.checkedDirty && s.checked === bool) return;
@@ -244,10 +244,10 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
   set name(v) {
     this.setAttribute("name", String(v));
   }
-  get placeholder() {
+  override get placeholder() {
     return this.getAttribute("placeholder") || "";
   }
-  set placeholder(v) {
+  override set placeholder(v) {
     this.setAttribute("placeholder", String(v));
   }
   get autocomplete() {
@@ -287,10 +287,10 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     if (v) this.setAttribute("required", "");
     else this.removeAttribute("required");
   }
-  get disabled() {
+  override get disabled() {
     return this.hasAttribute("disabled");
   }
-  set disabled(v) {
+  override set disabled(v) {
     if (v) this.setAttribute("disabled", "");
     else this.removeAttribute("disabled");
   }
@@ -301,10 +301,10 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     if (v) this.setAttribute("readonly", "");
     else this.removeAttribute("readonly");
   }
-  get autofocus() {
+  override get autofocus() {
     return this.hasAttribute("autofocus");
   }
-  set autofocus(v) {
+  override set autofocus(v) {
     if (v) this.setAttribute("autofocus", "");
     else this.removeAttribute("autofocus");
   }
@@ -386,7 +386,7 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     const s = valueAsDateToString(t, v);
     this.value = s == null ? "" : s;
   }
-  get form(): HTMLFormElement | null {
+  override get form(): HTMLFormElement | null {
     return resolveFormOwner(this);
   }
   get list() {
@@ -417,13 +417,13 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     setInputFileList(this._id, v);
     bumpMutationSeq();
   }
-  select() {
+  override select() {
     /* no-op stub */
   }
-  setSelectionRange(_start: number, _end: number, _dir?: string) {
+  override setSelectionRange(_start: number, _end: number, _dir?: string) {
     /* no-op stub */
   }
-  [attributeChangeSteps](localName: string, value: string | null): void {
+  override [attributeChangeSteps](localName: string, value: string | null): void {
     super[attributeChangeSteps](localName, value);
     if (localName === "type") {
       // The user's text was typed for the old type, so it cannot stay bad input.
@@ -445,7 +445,7 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
       if (name) uncheckSiblingRadios(this, name);
     }
   }
-  [activationBehavior](): void {
+  override [activationBehavior](): void {
     const type = inputTypeOf(this);
     if (type === "submit" || type === "image") activateFormButton(this, "submit");
     else if (type === "reset") activateFormButton(this, "reset");
