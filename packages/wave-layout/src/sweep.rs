@@ -32,6 +32,7 @@ mod positioned;
 mod positioned_probe;
 mod probe;
 pub(crate) mod read;
+mod read_ink;
 mod read_probe;
 mod read_transform;
 mod read_transform_probe;

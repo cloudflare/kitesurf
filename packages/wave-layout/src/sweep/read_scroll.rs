@@ -9,6 +9,7 @@ use wave_dom::Document;
 
 use super::lines::Band;
 use super::read::{RecordPiece, RecordView};
+use super::read_ink::InkAnswers;
 use super::record::{
     BlockRecord, ParagraphRecord, NO_RECORD, RECORD_ATOMIC, RECORD_CUT, RECORD_DEAD, RECORD_ISLAND,
     RECORD_POSITIONED,
@@ -53,6 +54,7 @@ pub(crate) struct ScrollView<'a, 't> {
     styles: Styles<'a>,
     finder: LineFinder<'t>,
     band: Band,
+    ink: InkAnswers<'a>,
 }
 
 fn refused(block: &BlockRecord) -> bool {
@@ -111,15 +113,19 @@ impl<'a, 't> ScrollView<'a, 't> {
         doc: &'a Document,
         records: &'a Records,
         view: RecordView<'a>,
-        finder: LineFinder<'t>,
+        mut finder: LineFinder<'t>,
     ) -> Self {
+        let mut styles = Styles::new(doc);
+        let mut band = Band::default();
+        let ink = InkAnswers::new(doc, records, view, &mut styles, &mut finder, &mut band);
         Self {
             doc,
             records,
             view,
-            styles: Styles::new(doc),
+            styles,
             finder,
-            band: Band::default(),
+            band,
+            ink,
         }
     }
 
@@ -324,72 +330,6 @@ impl<'a, 't> ScrollView<'a, 't> {
             - facts.padding.right)
             .max(0.0);
         (x, width)
-    }
-
-    fn ink_unrounded(&mut self, piece: RecordPiece) -> Option<PhysicalRect> {
-        let id = piece.0;
-        let block = *self.records.blocks.get(id)?;
-        if let Some((fragment, tree)) = self.live_fragment(piece) {
-            let live = tree.get(fragment)?;
-            if live.node_id == Some(block.node) && live.has_custom_ink() {
-                return Some(live.ink_overflow(tree));
-            }
-            return Some(PhysicalRect {
-                x: 0.0,
-                y: 0.0,
-                width: block.width,
-                height: block.height,
-            });
-        }
-        let mut ink = PhysicalRect {
-            x: 0.0,
-            y: 0.0,
-            width: block.width,
-            height: block.height,
-        };
-        let facts = match self.facts(id) {
-            Some(facts) => facts,
-            None => return Some(ink),
-        };
-        for (index, paragraph) in self.paragraphs(id) {
-            if let Some((_, rect)) = self.paragraph_extent(index, &paragraph, &block, &facts) {
-                ink = union_rect(ink, rect);
-            } else {
-                let (content_x, content_w) = self.content_rect(&block, &facts);
-                ink = union_rect(
-                    ink,
-                    PhysicalRect {
-                        x: content_x,
-                        y: paragraph.y,
-                        width: content_w,
-                        height: paragraph.height,
-                    },
-                );
-            }
-        }
-        if let Some((children, positioned)) = self.direct_children(id) {
-            for child in children.into_iter().chain(positioned) {
-                let Some(child_block) = self.records.blocks.get(child) else {
-                    continue;
-                };
-                let child_ink = self.ink_unrounded(RecordPiece(child)).unwrap_or(PhysicalRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: child_block.width,
-                    height: child_block.height,
-                });
-                ink = union_rect(
-                    ink,
-                    PhysicalRect {
-                        x: child_block.x + child_ink.x,
-                        y: child_block.y + child_ink.y,
-                        width: child_ink.width,
-                        height: child_ink.height,
-                    },
-                );
-            }
-        }
-        Some(ink)
     }
 
     fn paragraph_plain(&mut self, container: NodeId, first: NodeId) -> bool {
@@ -607,7 +547,7 @@ impl<'a, 't> ScrollView<'a, 't> {
             (margin_x, margin_y),
             shift,
         );
-        let ink = self.ink_unrounded(RecordPiece(child))?;
+        let ink = self.ink.ink(RecordPiece(child))?;
         let ink_parent = PhysicalRect {
             x: child_block.x + ink.x,
             y: child_block.y + ink.y,
@@ -834,7 +774,7 @@ impl<'a, 't> ScrollView<'a, 't> {
         if let Some((id, tree)) = self.live_fragment(piece) {
             return tree.get(id).map(|fragment| fragment.ink_overflow(tree));
         }
-        let ink = self.ink_unrounded(piece)?;
+        let ink = self.ink.ink(piece)?;
         let block = self.records.blocks.get(piece.0)?;
         let border_local = PhysicalRect {
             x: 0.0,
@@ -852,6 +792,10 @@ impl<'a, 't> ScrollView<'a, 't> {
             });
         }
         Some(ink)
+    }
+
+    pub(crate) fn ink_bytes(&self) -> usize {
+        self.ink.bytes()
     }
 
     pub(crate) fn scroll_overflow(&mut self, piece: RecordPiece) -> Option<PhysicalSize> {

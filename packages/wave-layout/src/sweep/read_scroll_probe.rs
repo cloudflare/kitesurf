@@ -122,6 +122,8 @@ struct InkStats {
     larger: u32,
     smaller: u32,
     big: u32,
+    bytes: usize,
+    examples: Vec<String>,
 }
 
 fn sticks_out(old: PhysicalRect, ours: PhysicalRect) -> bool {
@@ -132,18 +134,89 @@ fn sticks_out(old: PhysicalRect, ours: PhysicalRect) -> bool {
         || old.y + old.height > ours.y + ours.height + eps
 }
 
+fn clipped(rect: PhysicalRect, clip: Option<PhysicalRect>) -> PhysicalRect {
+    let Some(clip) = clip else {
+        return rect;
+    };
+    let x0 = rect.x.max(clip.x);
+    let y0 = rect.y.max(clip.y);
+    let x1 = (rect.x + rect.width).min(clip.x + clip.width);
+    let y1 = (rect.y + rect.height).min(clip.y + clip.height);
+    PhysicalRect {
+        x: x0,
+        y: y0,
+        width: (x1 - x0).max(0.0),
+        height: (y1 - y0).max(0.0),
+    }
+}
+
+fn intersect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+    clipped(a, Some(b))
+}
+
+fn clips_fragment(doc: &Document, fragment: &crate::fragment::Fragment) -> bool {
+    if fragment.clips_overflow() {
+        return true;
+    }
+    fragment
+        .node_id
+        .and_then(|node| {
+            doc.with_computed_style(node, |cv| {
+                let style = crate::style_extract::extract_box_style(cv);
+                style.overflow_x != crate::style_extract::OverflowMode::Visible
+                    || style.overflow_y != crate::style_extract::OverflowMode::Visible
+                    || style.clips_paint_contain()
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn has_glyphs(
+    tree: &crate::fragment::FragmentTree,
+    fragment: &crate::fragment::Fragment,
+) -> bool {
+    tree.lines_for(fragment).iter().any(|line| {
+        tree.line_items(line).iter().any(|item| {
+            matches!(
+                item,
+                crate::fragment::LineItem::TextRun { glyph_len, .. } if *glyph_len > 0
+            )
+        })
+    })
+}
+
+fn paints_fragment(doc: &Document, fragment: &crate::fragment::Fragment) -> bool {
+    let Some(node) = fragment.node_id else {
+        return false;
+    };
+    if let Some(el) = doc.element(node) {
+        if matches!(
+            &*el.local_name,
+            "img" | "svg" | "canvas" | "video" | "iframe" | "input" | "textarea" | "select"
+                | "object" | "embed"
+        ) {
+            return true;
+        }
+    }
+    doc.with_computed_style(node, |cv| {
+        crate::style_extract::paints_own_box(cv)
+            || crate::style_extract::extract_box_style(cv)
+                .border
+                .iter()
+                .any(|width| *width > 0.0)
+    })
+    .unwrap_or(false)
+}
+
 fn ink_smaller(
     engine: &LayoutEngine,
+    doc: &Document,
     old_view: &crate::view::LayoutView<'_>,
     old_piece: crate::view::Piece,
     ours: PhysicalRect,
-) -> bool {
-    let Some(root) = old_view.piece_id(old_piece) else {
-        return false;
-    };
-    let Some(origin) = old_view.absolute_layout_rect(old_piece) else {
-        return false;
-    };
+) -> Option<String> {
+    let root = old_view.piece_id(old_piece)?;
+    let origin = old_view.absolute_layout_rect(old_piece)?;
     let our_abs = PhysicalRect {
         x: origin.x + ours.x,
         y: origin.y + ours.y,
@@ -151,17 +224,54 @@ fn ink_smaller(
         height: ours.height,
     };
     let tree = engine.fragments();
-    let mut stack = vec![(root, origin.x, origin.y)];
-    while let Some((id, abs_x, abs_y)) = stack.pop() {
+    let mut clip: Option<PhysicalRect> = None;
+    let mut up_id = root;
+    let mut up_abs = (origin.x, origin.y);
+    while let Some(fragment) = tree.get(up_id) {
+        let Some(parent_id) = fragment.parent else {
+            break;
+        };
+        let Some(parent) = tree.get(parent_id) else {
+            break;
+        };
+        let parent_abs = (
+            up_abs.0 - fragment.border_rect.x,
+            up_abs.1 - fragment.border_rect.y,
+        );
+        if clips_fragment(doc, parent) {
+            let border = parent.border(tree);
+            let padding = PhysicalRect {
+                x: parent_abs.0 + border.left,
+                y: parent_abs.1 + border.top,
+                width: (parent.border_rect.width - border.left - border.right).max(0.0),
+                height: (parent.border_rect.height - border.top - border.bottom).max(0.0),
+            };
+            clip = Some(clip.map_or(padding, |clip| intersect(clip, padding)));
+        }
+        up_id = parent_id;
+        up_abs = parent_abs;
+    }
+    let mut stack = vec![(root, origin.x, origin.y, clip)];
+    while let Some((id, abs_x, abs_y, clip)) = stack.pop() {
         let Some(fragment) = tree.get(id) else {
             continue;
         };
+        if fragment.skips_contents() {
+            continue;
+        }
         let has_lines = matches!(
             fragment.payload(),
             crate::fragment::FragmentPayload::LineRange { .. }
                 | crate::fragment::FragmentPayload::EvictedInline { .. }
         );
-        let old_abs = if has_lines {
+        let is_element = fragment
+            .node_id
+            .and_then(|node| doc.element(node))
+            .is_some();
+        let painted = !fragment.visibility_hidden()
+            && (paints_fragment(doc, fragment)
+                || (has_lines && is_element && has_glyphs(tree, fragment)));
+        let raw = if has_lines {
             let ink = fragment.ink_overflow(tree);
             PhysicalRect {
                 x: abs_x + ink.x,
@@ -177,23 +287,65 @@ fn ink_smaller(
                 height: fragment.border_rect.height,
             }
         };
-        if (fragment.node_id.is_some() || has_lines)
+        let padding = if clips_fragment(doc, fragment) {
+            let border = fragment.border(tree);
+            Some(PhysicalRect {
+                x: abs_x + border.left,
+                y: abs_y + border.top,
+                width: (fragment.border_rect.width - border.left - border.right).max(0.0),
+                height: (fragment.border_rect.height - border.top - border.bottom).max(0.0),
+            })
+        } else {
+            None
+        };
+        let own_clip = if has_lines {
+            match (clip, padding) {
+                (Some(clip), Some(padding)) => Some(intersect(clip, padding)),
+                (None, Some(padding)) => Some(padding),
+                (clip, None) => clip,
+            }
+        } else {
+            clip
+        };
+        let old_abs = clipped(raw, own_clip);
+        if painted
             && old_abs.width > 0.0
             && old_abs.height > 0.0
             && sticks_out(old_abs, our_abs)
         {
-            return true;
+            let tag = fragment
+                .node_id
+                .and_then(|node| doc.element(node))
+                .map(|el| el.local_name.to_string())
+                .unwrap_or_default();
+            return Some(format!(
+                "node {:?} tag {} payload {:?} border {} old {} ours {}",
+                fragment.node_id.map(|node| node.raw()),
+                tag,
+                fragment.payload(),
+                show_rect(fragment.border_rect),
+                show_rect(old_abs),
+                show_rect(our_abs)
+            ));
         }
+        let child_clip = padding.map_or(clip, |padding| {
+            Some(clip.map_or(padding, |clip| intersect(clip, padding)))
+        });
         let mut child = fragment.first_child;
         while let Some(child_id) = child {
             let Some(c) = tree.get(child_id) else {
                 break;
             };
-            stack.push((child_id, abs_x + c.border_rect.x, abs_y + c.border_rect.y));
+            stack.push((
+                child_id,
+                abs_x + c.border_rect.x,
+                abs_y + c.border_rect.y,
+                child_clip,
+            ));
             child = c.next_sibling;
         }
     }
-    false
+    None
 }
 
 fn own_blocks(records: &Records, index: &NodeIndex) -> Vec<(u32, wave_dom::NodeId)> {
@@ -255,6 +407,7 @@ fn compare(
     let own = own_blocks(records, index);
     let mut tallies = Tallies::new();
     let mut ink_stats = InkStats::default();
+    ink_stats.bytes = scroll_view.ink_bytes();
     for &(id, node) in &own {
         let name = doc
             .element(node)
@@ -362,12 +515,26 @@ fn compare(
         let ours = scroll_view.ink_overflow(piece);
         let expected = old_view.ink_overflow(old_piece);
         ink_stats.asked += 1;
-        let smaller = ours.is_some_and(|ours| ink_smaller(engine, &old_view, old_piece, ours));
+        let smaller = ours
+            .and_then(|ours| ink_smaller(engine, doc, &old_view, old_piece, ours));
         let mut bigger = 0.0f32;
         if let Some(ours) = ours {
             ink_stats.answered += 1;
-            if smaller {
+            if let Some(cause) = &smaller {
                 ink_stats.smaller += 1;
+                if ink_stats.examples.len() < 20 {
+                    let tag = doc
+                        .element(node)
+                        .map(|el| el.local_name.to_string())
+                        .unwrap_or_default();
+                    ink_stats.examples.push(format!(
+                        "node {} tag {} old {} ours {}: {cause}",
+                        node.raw(),
+                        tag,
+                        show_rect(expected.unwrap_or_default()),
+                        show_rect(ours)
+                    ));
+                }
             } else if let Some(expected) = expected {
                 if bits_rect(ours) == bits_rect(expected) {
                     ink_stats.equal += 1;
@@ -384,7 +551,7 @@ fn compare(
             }
         }
         let ok = match (ours, expected) {
-            (Some(ours), Some(expected)) => !smaller && bits_rect(ours) == bits_rect(expected),
+            (Some(ours), Some(expected)) => smaller.is_none() && bits_rect(ours) == bits_rect(expected),
             _ => false,
         };
         tallies.ask("ink_overflow", ours.is_some(), ok, || {
@@ -447,13 +614,15 @@ fn compare(
     report.push_str(&tallies.json());
     let _ = write!(
         report,
-        ",\"ink_stats\":{{\"asked\":{},\"answered\":{},\"equal\":{},\"larger\":{},\"smaller\":{},\"big\":{}}}",
+        ",\"ink_stats\":{{\"asked\":{},\"answered\":{},\"equal\":{},\"larger\":{},\"smaller\":{},\"big\":{},\"bytes\":{},\"examples\":{:?}}}",
         ink_stats.asked,
         ink_stats.answered,
         ink_stats.equal,
         ink_stats.larger,
         ink_stats.smaller,
-        ink_stats.big
+        ink_stats.big,
+        ink_stats.bytes,
+        ink_stats.examples
     );
     report.push('}');
     report
