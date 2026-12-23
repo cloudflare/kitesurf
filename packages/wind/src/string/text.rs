@@ -100,13 +100,9 @@ impl StringArena {
         }
     }
 
-    /// Reads one unit. Text that a loop appends to is a new rope each time, so putting a long
-    /// one together for every read would copy all of it again and again.
+    /// Reads one unit, walking shallow ropes in place and flattening deeper ones on demand.
+    /// Avoiding eager flattening keeps short concatenated strings from copying on one-off reads.
     pub(crate) fn unit_at(&mut self, id: StringId, index: u32) -> Option<u16> {
-        const SHORT: u32 = 256;
-        if self.len(id) <= SHORT {
-            self.join_rope(id);
-        }
         match self.text(id) {
             Some(Text::Latin1(bytes)) => bytes.get(index as usize).copied().map(u16::from),
             Some(Text::Utf16(units)) => units.get(index as usize).copied(),
@@ -312,6 +308,31 @@ mod tests {
         for id in samples {
             assert_eq!(read(&arena, id), arena.name_text(id).as_bytes());
         }
+    }
+
+    fn rope_of_pieces(arena: &mut StringArena, pieces: usize) -> StringId {
+        let first = arena.intern_latin1(b"aa");
+        let mut rope = first;
+        for index in 1..pieces {
+            let unit = b'a' + index as u8;
+            let leaf = arena.intern_latin1(&[unit, unit]);
+            rope = arena.rope(rope, leaf);
+        }
+        rope
+    }
+
+    #[test]
+    fn shallow_rope_unit_at_does_not_flatten_and_deep_rope_flattens() {
+        let mut arena = StringArena::new();
+        let shallow = rope_of_pieces(&mut arena, 13);
+        assert_eq!(arena.unit_at(shallow, 0), Some(u16::from(b'a')));
+        assert_eq!(arena.unit_at(shallow, 10), Some(u16::from(b'f')));
+        assert_eq!(arena.unit_at(shallow, 25), Some(u16::from(b'm')));
+        assert_eq!(arena.unit_at(shallow, 26), None);
+        assert!(matches!(arena.pending_of(shallow), Pending::Rope(..)));
+        let deep = rope_of_pieces(&mut arena, 30);
+        assert_eq!(arena.unit_at(deep, 0), Some(u16::from(b'a')));
+        assert!(!matches!(arena.pending_of(deep), Pending::Rope(..)));
     }
 
     #[test]

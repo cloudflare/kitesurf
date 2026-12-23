@@ -158,6 +158,9 @@ pub const FLAG_IS_PROTO: u16 = 1 << 7;
 pub const FLAG_TRACE: u16 = 1 << 9;
 /// Header flag: object is an ECMAScript Error instance.
 pub const FLAG_ERROR: u16 = 1 << 10;
+/// Header flag on `ObjectKind::Ordinary`: internal direct-eval variable object.
+/// Pairs with `ObjectKind::Ordinary` because bit 11 is `VIEW_TRACKING` on typed arrays.
+pub(crate) const FLAG_VAR_OBJECT: u16 = 1 << 11;
 /// Header flag: dynamic function constructor that reads `newTarget.prototype` itself.
 pub const FLAG_DYNAMIC_CTOR: u16 = 1 << 15;
 
