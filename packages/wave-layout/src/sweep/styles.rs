@@ -44,6 +44,10 @@ pub(super) const STYLE_CLEARS: u8 = 1 << 2;
 pub(super) const STYLE_MARKER: u8 = 1 << 3;
 /// The children are not stretched to the width of the block.
 pub(super) const STYLE_PLACES_ITEMS: u8 = 1 << 4;
+/// A first-line or first-letter pseudo changes the lines of the block.
+pub(super) const STYLE_FIRST: u8 = 1 << 5;
+/// The unicode-bidi value is not plain normal or isolate.
+pub(super) const STYLE_BIDI: u8 = 1 << 6;
 
 #[derive(Debug)]
 pub(super) struct SweepStyle {
@@ -116,7 +120,7 @@ impl<'a> Styles<'a> {
             auto_visibility: false,
             role: box_role(style),
             flat: false,
-            flags: flags_of(style),
+            flags: flags_of(style) | (parent.flags & STYLE_FIRST),
             hash: style.hash64(),
             address: parent.address,
             pseudos: 0,
@@ -162,6 +166,7 @@ impl<'a> Styles<'a> {
         let key: *const style::properties::ComputedValues = &**computed;
         let pseudos = &data.styles.pseudos;
         let mut bits = 0;
+        let mut first = false;
         if !pseudos.is_empty() {
             if pseudos.get(&PseudoElement::Before).is_some() {
                 bits |= HAS_BEFORE;
@@ -169,7 +174,14 @@ impl<'a> Styles<'a> {
             if pseudos.get(&PseudoElement::After).is_some() {
                 bits |= HAS_AFTER;
             }
+            first = pseudos.get(&PseudoElement::FirstLine).is_some()
+                || pseudos.get(&PseudoElement::FirstLetter).is_some();
         }
+        let bidi = !matches!(
+            *computed.get_unicode_bidi(),
+            style::values::computed::UnicodeBidi::Normal
+                | style::values::computed::UnicodeBidi::Isolate
+        );
         let next = self.list.len() as u32;
         let address = key as usize;
         let slot = (address.wrapping_mul(0x9E37_79B9) >> 2) & (SLOTS - 1);
@@ -203,12 +215,19 @@ impl<'a> Styles<'a> {
             } else {
                 role_of(el, &style)
             };
+            let mut flags = flags_of(&style);
+            if first {
+                flags |= STYLE_FIRST;
+            }
+            if bidi {
+                flags |= STYLE_BIDI;
+            }
             self.list.push(SweepStyle {
                 tag: el.local_name.clone(),
                 auto_visibility,
                 role,
                 flat: flat::needs_flat(el),
-                flags: flags_of(&style),
+                flags,
                 hash: style.hash64(),
                 address: key as usize,
                 pseudos: bits,

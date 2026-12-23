@@ -5,7 +5,6 @@
 //! What is in a block besides blocks that the sweep lays out: lines, floats, and islands.
 
 use style::selector_parser::PseudoElement;
-use style::values::computed::UnicodeBidi;
 use wave_dom::{NodeId, NodeKind};
 use wave_text::bidi_segment::WhiteSpaceMode;
 
@@ -20,13 +19,13 @@ use super::kept::Ask;
 use super::lines::{AtomicRange, ExclusionRange};
 use super::record::{BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_ISLAND};
 use super::replaced;
-use super::styles::{block_key, inline_key, is_special, Role, Styles, STYLE_CLEARS};
+use super::styles::{
+    block_key, inline_key, is_special, Role, STYLE_BIDI, STYLE_CLEARS, STYLE_FIRST,
+};
 use super::walk::{Sweep, Top};
 use crate::context::{overlaps_band, ConstraintSpace};
 use crate::fc::block::{bound_content, logical_inline_extent, resolve_edges};
-use crate::fc::inline::{
-    computed_unicode_bidi, AtomicLayout, AtomicPos, AtomicSpec, LineOof, Piece, Pieces,
-};
+use crate::fc::inline::{AtomicLayout, AtomicPos, AtomicSpec, LineOof, Piece, Pieces};
 use crate::geometry::Direction;
 use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
 
@@ -64,10 +63,6 @@ fn is_blank(text: &str, white_space: WhiteSpaceMode) -> bool {
             b'\n' | b'\r' => !keeps_newlines,
             _ => false,
         })
-}
-
-fn looks_inside(styles: &Styles<'_>, style: Option<u32>) -> bool {
-    style.is_some_and(|style| styles.get(style).style.display == DisplayMode::Inline)
 }
 
 impl Sweep<'_, '_> {
@@ -190,10 +185,10 @@ impl Sweep<'_, '_> {
         let Some(el) = self.doc.element(node) else {
             return false;
         };
-        if self.styles.has_first_styles(node) {
+        let own = &self.styles.get(style_id).style;
+        if self.styles.get(style_id).flags & STYLE_FIRST != 0 {
             return false;
         }
-        let own = &self.styles.get(style_id).style;
         let replaced = replaced::is_replaced(self.doc, node, own);
         let button = el.ns.is_html() && &*el.local_name == "button";
         if is_special(el) && !replaced && !button {
@@ -276,10 +271,14 @@ impl Sweep<'_, '_> {
     /// What keeps the sweep from laying out lines in a block, whatever they hold.
     fn line_obstacle(&self, index: usize) -> Option<Reason> {
         let frame = &self.state.frames[index];
-        let bidi = computed_unicode_bidi(Some(self.doc), Some(frame.node));
-        let is_plain = matches!(bidi, UnicodeBidi::Normal | UnicodeBidi::Isolate);
-        let mut frames = self.state.frames.iter();
-        if !is_plain || frames.any(|frame| self.styles.has_first_styles(frame.node)) {
+        let is_plain = self.styles.get(frame.style).flags & STYLE_BIDI == 0;
+        if !is_plain
+            || self
+                .state
+                .frames
+                .iter()
+                .any(|frame| self.styles.get(frame.style).flags & STYLE_FIRST != 0)
+        {
             return Some(Reason::Lines);
         }
         self.floats_of(index)
@@ -827,7 +826,8 @@ impl Sweep<'_, '_> {
 
     /// Look for blocks and floats in an inline element.
     fn scan_inline(&mut self, root: NodeId, style: Option<u32>, run: &mut Run) {
-        if !looks_inside(self.styles, style) || self.atomic_candidate(root, style) {
+        let display = style.map(|id| self.styles.get(id).style.display);
+        if display != Some(DisplayMode::Inline) || self.atomic_candidate(root, style) {
             self.inline_atomic_candidate(root, style, run);
             run.joins = true;
             return;
@@ -843,16 +843,23 @@ impl Sweep<'_, '_> {
             let mut child_flat = false;
             if let Some(el) = self.doc.element(node) {
                 let style = self.styles.of(el);
-                child_flat = style.is_some_and(|id| self.styles.get(id).flat);
+                let (role, child_display) = match style {
+                    Some(id) => {
+                        let entry = self.styles.get(id);
+                        child_flat = entry.flat;
+                        (entry.role, entry.style.display)
+                    }
+                    None => (Role::None, DisplayMode::Inline),
+                };
                 run.flat |= child_flat;
-                match style.map_or(Role::None, |style| self.styles.get(style).role) {
+                match role {
                     Role::Contents => {
                         goes_inside = true;
                         run.obstacle = run.obstacle.or(Some(Reason::Lines));
                     }
                     Role::Inline => {
-                        goes_inside =
-                            looks_inside(self.styles, style) && !self.atomic_candidate(node, style);
+                        goes_inside = child_display == DisplayMode::Inline
+                            && !self.atomic_candidate(node, style);
                         if goes_inside {
                             let obstacle = self.inline_obstacle(node, style, run);
                             run.obstacle = run.obstacle.or(obstacle);
@@ -887,12 +894,14 @@ impl Sweep<'_, '_> {
         run: &mut Run,
     ) -> Option<Reason> {
         let el = self.doc.element(node);
-        let display = style.map(|id| self.styles.get(id).style.display);
-        let is_text = looks_inside(self.styles, style)
-            && style.is_none_or(|id| !self.styles.get(id).flat)
-            && el.is_some_and(|el| !is_special(el));
+        let (display, flat) = style.map_or((DisplayMode::Inline, false), |id| {
+            let entry = self.styles.get(id);
+            (entry.style.display, entry.flat)
+        });
+        let is_text =
+            display == DisplayMode::Inline && !flat && el.is_some_and(|el| !is_special(el));
         let Some(style) = style.filter(|_| is_text) else {
-            return Some(Reason::Atomic(inline_key(el, display)));
+            return Some(Reason::Atomic(inline_key(el, Some(display))));
         };
         // Both roles at once: with none there is nothing to ask the walker for.
         let before = self.styles.pseudo_of(style, node, PseudoElement::Before);
