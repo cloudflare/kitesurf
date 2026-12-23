@@ -16,7 +16,8 @@ use wind::value::{ObjectId, StringId, Value};
 use wind::vm::Vm;
 
 use super::convert::{
-    host_object_for_slot, v8_kind_to_wind, v8_to_wind, wind_to_v8, wind_to_v8_in, with_nested_host,
+    copy_plain_list, host_object_for_slot, v8_kind_to_wind, v8_to_wind, wind_to_v8, wind_to_v8_in,
+    with_nested_host,
 };
 use super::glue::{self, V8Kind};
 use super::handles::{Shared, SharedRef, VmSwap, crossing_error};
@@ -468,9 +469,14 @@ impl V8HostCallbacks for V8Host {
             .clone()
             .dyn_into()
             .map_err(|_| type_error("host value is not a constructor"))?;
+        let copies_lists = js_sys::Object::is(&callee, &self.shared.borrow().v8_url_search_params);
         let array = Array::new();
         for &arg in args {
-            array.push(&wind_to_v8(vm, &self.shared, arg));
+            let copy = copies_lists.then(|| copy_plain_list(vm, &self.shared, arg, 1));
+            let arg = copy
+                .flatten()
+                .unwrap_or_else(|| wind_to_v8(vm, &self.shared, arg));
+            array.push(&arg);
         }
         let new_target_js = if !new_target.is_undefined() && new_target.is_object() {
             let shared = self.shared.clone();

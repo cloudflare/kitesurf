@@ -19,6 +19,7 @@ impl Vm {
     /// while they are installed, so nothing is known about their code until then.
     pub(super) fn collect_all(&mut self, host: &mut dyn HostHooks<Vm>, asked: bool) -> GcStats {
         host.before_gc(self);
+        self.source_tables.drop_unused();
         self.drop_unused_registers();
         if self.installing_builtins {
             let roots = self.collect_roots();

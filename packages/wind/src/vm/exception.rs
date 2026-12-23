@@ -53,17 +53,26 @@ fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
     let value = Value::from_object(id);
     vm.root_temp(value);
     crate::builtins::error::stack::capture(vm, id);
-    let label = error_label(error.kind);
-    let name_atom = vm.atoms.intern("name");
-    let name = Value::from_string(vm.heap.strings.intern_latin1(label.as_bytes()));
-    vm.root_temp(name);
-    let _ = crate::builtins::object::define_data(vm, id, name_atom, name, HIDDEN);
+    // The prototype of the other kinds has their name.
+    if matches!(
+        error.kind,
+        ErrorKind::AggregateError | ErrorKind::InternalError
+    ) {
+        let label = error_label(error.kind);
+        let name_atom = vm.atoms.intern("name");
+        let name = Value::from_string(vm.heap.strings.intern_latin1(label.as_bytes()));
+        vm.root_temp(name);
+        let _ = crate::builtins::object::define_data(vm, id, name_atom, name, HIDDEN);
+    }
     if !error.message.is_empty() {
         let atom = vm.atoms.intern("message");
         let text = error.message.clone();
         let message = Value::from_string(vm.heap.strings.intern_str(&text));
         vm.root_temp(message);
         let _ = crate::builtins::object::define_data(vm, id, atom, message, HIDDEN);
+        if let Some(text) = message.as_string() {
+            crate::builtins::error::stack::set_message(vm, id, text);
+        }
     }
     vm.exit_roots(base);
     value

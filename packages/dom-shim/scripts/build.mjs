@@ -9,6 +9,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { materializeEditingImplementation } from "./editing-implementation.mjs";
 import { rollupTwinGuard } from "../../../scripts/declaration-twin-guard.mjs";
+import { CAPTURED_BUILTINS } from "../../../scripts/captured-builtins.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, "..");
@@ -64,6 +65,7 @@ async function run() {
     target: "esnext",
     format: "esm",
     legalComments: "none",
+    banner: CAPTURED_BUILTINS,
   });
   await writeFile(BUNDLE_OUT, minified.code);
 

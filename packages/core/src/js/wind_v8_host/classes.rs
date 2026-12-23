@@ -18,6 +18,7 @@ use super::handles::{SharedRef, global_value, prop_of};
 pub(crate) struct V8Classes {
     values: Vec<JsValue>,
     positions: ObjectIds,
+    intrinsics_start: usize,
 }
 
 impl V8Classes {
@@ -34,12 +35,17 @@ impl V8Classes {
                 values.push(value);
             }
         }
+        let intrinsics_start = values.len();
         for (index, value) in intrinsics.iter().enumerate() {
             if value.is_object() || value.is_function() {
                 positions.set(value, &JsValue::from_f64((values.len() + index) as f64));
             }
         }
-        Self { values, positions }
+        Self {
+            values,
+            positions,
+            intrinsics_start,
+        }
     }
 
     pub(super) fn positions(&self) -> &ObjectIds {
@@ -48,7 +54,12 @@ impl V8Classes {
 
     /// Returns the index in the list of intrinsics that `capture` got.
     pub(super) fn intrinsic_index(&self, position: u32) -> Option<usize> {
-        (position as usize).checked_sub(self.values.len())
+        (position as usize).checked_sub(self.intrinsics_start)
+    }
+
+    /// Returns the V8 value at `index` in the list of intrinsics that `capture` got.
+    pub(super) fn intrinsic_value(&self, index: usize) -> Option<&JsValue> {
+        self.values.get(self.intrinsics_start + index)
     }
 
     pub(super) fn proto(&self, class: &str) -> Option<&JsValue> {

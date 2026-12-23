@@ -8,6 +8,7 @@
 // boa. Classic and inline parser scripts pass the gate as parser inserts, not runtime inserts.
 
 import { globalizeForBoa } from "./boa-classic.ts";
+import { getInternalState } from "./internal-state.js";
 import { fetchInsertedScript } from "./resource-fetch.ts";
 import {
   importHitFailedFetch,
@@ -19,7 +20,7 @@ import {
 } from "./script-policy.ts";
 import { ksEventCtors, state } from "./state.ts";
 import type { ShimElement } from "./types.ts";
-import { ks_eval_page, ks_import } from "./wasm-glue.js";
+import { ks_eval_page, ks_eval_page_at, ks_import } from "./wasm-glue.js";
 
 export interface ScriptDescriptor {
   src: string | null;
@@ -184,14 +185,20 @@ async function fetchScriptSource(script: ScriptDescriptor, url: string): Promise
   return response.source;
 }
 
-// The loaded worker refuses native code generation after startup, so the body runs on boa,
-// globalized like a runtime insert so its top-level declarations land on window.
-async function runOneClassic(source: string, label: string): Promise<void> {
+// The loaded worker refuses native code generation after startup, so the body runs in Wind, like
+// that of a script the page inserts.
+async function runOneClassic(source: string, script: ScriptDescriptor): Promise<void> {
   if (!source) return;
+  const internals = getInternalState();
+  const url = script.src ? (script._resolvedUrl ?? "") : "";
+  internals.setCurrentScript?.(url, -1, "", script.src ?? "", script.nodeId);
   try {
-    ks_eval_page(globalizeForBoa(source));
+    if (url) ks_eval_page_at(globalizeForBoa(source), url);
+    else ks_eval_page(globalizeForBoa(source));
   } catch (err) {
-    console.error("[" + label + "]", err);
+    console.error(`[${url || "<inline>"}]`, err);
+  } finally {
+    await internals.endClassicScript?.();
   }
 }
 
@@ -274,7 +281,7 @@ export async function runRegularPhase(plan: ScriptPlan): Promise<void> {
         fireScriptLifecycle(script, false);
         continue;
       }
-      await runOneClassic(fetchResult.source, url);
+      await runOneClassic(fetchResult.source, script);
       fireScriptLifecycle(script, true);
     } else {
       const pre = await parserScriptAllowed({
@@ -283,7 +290,7 @@ export async function runRegularPhase(plan: ScriptPlan): Promise<void> {
         body: script.body,
       });
       reportOnly(pre);
-      if (pre.allowed) await runOneClassic(script.body, "<inline>");
+      if (pre.allowed) await runOneClassic(script.body, script);
       else reportBlocked(pre);
     }
   }
@@ -304,7 +311,7 @@ export async function runRegularPhase(plan: ScriptPlan): Promise<void> {
       fireScriptLifecycle(script, false);
       continue;
     }
-    await runOneClassic(fetchResult.source, url);
+    await runOneClassic(fetchResult.source, script);
     fireScriptLifecycle(script, true);
   }
 }
@@ -334,7 +341,7 @@ export async function runAsyncPhase(plan: ScriptPlan): Promise<void> {
         fireScriptLifecycle(s, false);
         return;
       }
-      await runOneClassic(fetchResult.source, url);
+      await runOneClassic(fetchResult.source, s);
       fireScriptLifecycle(s, true);
     }),
   );

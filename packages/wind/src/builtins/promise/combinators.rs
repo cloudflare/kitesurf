@@ -140,6 +140,9 @@ fn aggregate_error(vm: &mut Vm, errors: Value) -> R<Value> {
     error::stack::capture(vm, id);
     let message = sval(vm, "All promises were rejected");
     vm.root_temp(message);
+    if let Some(text) = message.as_string() {
+        error::stack::set_message(vm, id, text);
+    }
     for (name, value) in [("message", message), ("errors", errors)] {
         let atom = vm.atoms.intern(name);
         define_data(vm, id, atom, value, HIDDEN)?;

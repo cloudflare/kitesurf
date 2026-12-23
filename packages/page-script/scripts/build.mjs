@@ -8,6 +8,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { esbuildTwinGuard } from "../../../scripts/declaration-twin-guard.mjs";
+import { CAPTURED_BUILTINS } from "../../../scripts/captured-builtins.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, "..");
@@ -186,7 +187,7 @@ async function run() {
       "./__ks_user_classic_async.js",
       "./__ks_wasm_registry.js",
     ],
-    banner: { js: memprofBanner() },
+    banner: { js: CAPTURED_BUILTINS + memprofBanner() },
     minify: true,
     keepNames: true,
     sourcemap: false,

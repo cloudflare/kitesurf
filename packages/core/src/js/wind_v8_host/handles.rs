@@ -117,6 +117,7 @@ pub(crate) struct Shared {
     pub v8_error_proto: JsValue,
     pub v8_error_protos: [JsValue; 6],
     pub v8_queue_microtask: JsValue,
+    pub v8_url_search_params: JsValue,
     pub job_callback: JsValue,
     pub v8_classes: Rc<V8Classes>,
     pub v8_errors: Vec<(JsError, JsValue)>,
@@ -148,6 +149,7 @@ struct V8IntrinsicSnapshot {
     error_proto: JsValue,
     error_protos: [JsValue; 6],
     queue_microtask: JsValue,
+    url_search_params: JsValue,
     classes: Rc<V8Classes>,
     binary: Option<Rc<BinaryIntrinsics>>,
 }
@@ -201,6 +203,7 @@ impl V8IntrinsicSnapshot {
         let classes = Rc::new(V8Classes::capture(&intrinsics));
         Self {
             queue_microtask,
+            url_search_params: global_value("URLSearchParams"),
             object_proto,
             array_proto,
             function_call: prop_of(&function_proto, "call"),
@@ -298,6 +301,7 @@ impl Shared {
             v8_error_proto: snap.error_proto,
             v8_error_protos: snap.error_protos,
             v8_queue_microtask: snap.queue_microtask,
+            v8_url_search_params: snap.url_search_params,
             job_callback: JsValue::UNDEFINED,
             v8_classes: snap.classes,
             v8_errors: Vec::new(),

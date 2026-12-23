@@ -104,6 +104,8 @@ pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, Runtime
     let mut header = vm.heap.header(global);
     header.proto = Some(platform);
     vm.heap.set_header(global, &header);
+    super::locale::install(vm, &mut host, &shared, global)
+        .map_err(|error| RuntimeError::from_js(&error, None, None))?;
     if is_frame {
         let value = Value::from_object(global);
         for name in ["window", "self"] {
