@@ -537,6 +537,70 @@ impl ElementsArena {
         Some(len + 1)
     }
 
+    /// Fills a slot below `len` or appends at `len` without `ArenaMut` when capacity and kind
+    /// already fit. Growth, promotion, and sparse writes below `len` fall back to the slow path.
+    #[inline(always)]
+    pub(crate) fn fill_or_append(
+        &mut self,
+        id: ElementsId,
+        index: u32,
+        value: Value,
+    ) -> Option<bool> {
+        let raw = id.raw();
+        let pos = index as usize;
+        let max = MAX_DENSE_ARRAY_LEN as usize;
+        match self.slots.slot_mut(raw)? {
+            ElementsKind::PackedValues(data) if pos < data.len() => {
+                data[pos] = value;
+                if value.is_gc_managed() {
+                    self.slots.note_write_at(raw, pos);
+                }
+                return Some(true);
+            }
+            ElementsKind::PackedValues(data)
+                if pos == data.len() && data.len() < data.capacity() && data.len() < max =>
+            {
+                data.push(value);
+                if value.is_gc_managed() {
+                    self.slots.note_write_at(raw, pos);
+                }
+                return Some(true);
+            }
+            ElementsKind::PackedI32(data)
+                if pos == data.len()
+                    && value.is_i32()
+                    && data.len() < data.capacity()
+                    && data.len() < max =>
+            {
+                data.push(value.as_i32_unchecked());
+                return Some(true);
+            }
+            ElementsKind::PackedF64(data)
+                if pos == data.len()
+                    && value.is_number()
+                    && data.len() < data.capacity()
+                    && data.len() < max =>
+            {
+                data.push(value.as_f64().unwrap_or(f64::NAN));
+                return Some(true);
+            }
+            _ => {}
+        }
+        self.fill_or_append_slow(id, index, value)
+    }
+
+    #[inline(never)]
+    fn fill_or_append_slow(&mut self, id: ElementsId, index: u32, value: Value) -> Option<bool> {
+        let len = self.len(id);
+        if index > len {
+            return None;
+        }
+        if index == len {
+            return self.push_one_grow(id, value).map(|_| true);
+        }
+        Some(self.set_elem(id, index, value))
+    }
+
     /// Frees the elements buffer at `id`.
     #[inline]
     pub fn free(&mut self, id: ElementsId) -> Option<ElementsKind> {

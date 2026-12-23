@@ -119,3 +119,100 @@ fn array_iterator_next_checks_typed_array_bounds() {
         assert_eq!(eval(src), expected, "{src}");
     }
 }
+
+#[test]
+fn array_ctor_fast_path_handles_lengths_subclasses_and_reflect() {
+    let plain = "(() => {
+        const empty = new Array();
+        const zero = new Array(0);
+        const negZero = new Array(-0);
+        const small = new Array(4);
+        const callForm = Array(3);
+        const oneStr = new Array('x');
+        const multi = new Array(1, 2, 3);
+        const huge = new Array(2000000);
+        const bigU32 = new Array(2147483648);
+        huge[5] = 42;
+        return [
+            empty.length,
+            zero.length,
+            negZero.length,
+            small.length,
+            0 in small,
+            Object.getPrototypeOf(small) === Array.prototype,
+            callForm.length,
+            0 in callForm,
+            oneStr.length,
+            oneStr[0],
+            multi.join(),
+            huge.length,
+            huge[5],
+            0 in huge,
+            bigU32.length,
+        ].join('|');
+    })()";
+    assert_eq!(
+        eval(plain),
+        "0|0|0|4|false|true|3|false|1|x|1,2,3|2000000|42|false|2147483648"
+    );
+
+    for src in [
+        "new Array(-1)",
+        "new Array(1.5)",
+        "new Array(NaN)",
+        "new Array(Infinity)",
+        "new Array(4294967296)",
+        "Array(-1)",
+    ] {
+        assert_eq!(failure(src), ErrorKind::RangeError, "{src}");
+    }
+
+    let custom = "(() => {
+        class Sub extends Array {}
+        const sub = new Sub(4);
+        const subMulti = new Sub('a', 'b');
+        const customProto = { tag: 7 };
+        function Custom() {}
+        Custom.prototype = customProto;
+        const rc = Reflect.construct(Array, [3], Custom);
+        function PrimitiveProto() {}
+        PrimitiveProto.prototype = 42;
+        const fallback = Reflect.construct(Array, [2], PrimitiveProto);
+        const same = Reflect.construct(Array, [5], Array);
+        const log = [];
+        const Spy = new Proxy(function () {}, {
+            get(t, key, receiver) {
+                if (key === 'prototype') {
+                    log.push('proto');
+                    return customProto;
+                }
+                return Reflect.get(t, key, receiver);
+            },
+        });
+        try { Reflect.construct(Array, [-1], Spy); } catch (e) { log.push(e.name); }
+        const p = new Proxy(Array, {});
+        const fromProxy = new p(2);
+        return [
+            sub instanceof Sub,
+            Object.getPrototypeOf(sub) === Sub.prototype,
+            sub.length,
+            0 in sub,
+            Object.getPrototypeOf(subMulti) === Sub.prototype,
+            subMulti.join(),
+            Object.getPrototypeOf(rc) === customProto,
+            rc.length,
+            rc.tag,
+            Object.getPrototypeOf(fallback) === Array.prototype,
+            fallback.length,
+            Object.getPrototypeOf(same) === Array.prototype,
+            same.length,
+            log.join(),
+            Object.getPrototypeOf(fromProxy) === Array.prototype,
+            fromProxy.length,
+        ].join('|');
+    })()";
+    assert_eq!(
+        eval(custom),
+        "true|true|4|false|true|a,b|true|3|7|true|2|true|5|proto,RangeError|true|2"
+    );
+}

@@ -5,6 +5,7 @@
 //! `Array.from` and `Array.of` constructors over iterables and array-likes.
 
 use super::*;
+use crate::builtins::array_with_len;
 use crate::vm::{NATIVE_WORK_PER_STEP, advance_builtin, construct_value_inner, value_is_constructor};
 
 pub(super) fn array_of(

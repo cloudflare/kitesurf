@@ -10,7 +10,9 @@ use crate::builtins::object::{Desc, KeyKind, define_data, define_own, element_va
 use crate::builtins::number::is_construct_call;
 use crate::builtins::{boxed_string, proxy};
 use crate::builtins::symbol::SYMBOL_SPECIES;
-use crate::builtins::{R, array_len, ensure_elements, err};
+use crate::builtins::{
+    R, array_len, array_with_len_proto, ensure_elements, err, make_array_owned_proto,
+};
 use crate::error::ErrorKind;
 use crate::heap::{ElementsKind, FLAG_FROZEN, FLAG_SEALED, ObjectKind, ObjHeader};
 use crate::host::{HostHooks, PropDesc};
@@ -815,4 +817,29 @@ pub(super) fn define_values(
         create_data_property_or_throw(vm, host, target, start + offset as u64, value)?;
     }
     Ok(())
+}
+
+pub(super) fn array_from_args(vm: &mut Vm, args: &[Value], proto: Option<ObjectId>) -> R<Value> {
+    if args.is_empty() {
+        return Ok(array_with_len_proto(vm, 0, proto));
+    }
+    if args.len() == 1 {
+        if let Some(len) = args[0].as_i32() {
+            if len < 0 {
+                return Err(err(ErrorKind::RangeError, "Invalid array length"));
+            }
+            return Ok(array_with_len_proto(vm, len as u32, proto));
+        }
+        if let Some(number) = args[0].as_f64() {
+            if !number.is_finite()
+                || number < 0.0
+                || number.fract() != 0.0
+                || number > f64::from(u32::MAX)
+            {
+                return Err(err(ErrorKind::RangeError, "Invalid array length"));
+            }
+            return Ok(array_with_len_proto(vm, number as u32, proto));
+        }
+    }
+    make_array_owned_proto(vm, args.to_vec(), proto)
 }

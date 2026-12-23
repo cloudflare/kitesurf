@@ -586,6 +586,22 @@ fn construct_any(
         return fail_constructor(vm, instr_pc, callee);
     };
     vm.safe_point(host);
+    // Direct `new Array(n)` cannot throw for non-negative i32 lengths and uses the fixed
+    // Array.prototype, so skip SmallVec arg copying and native dispatch.
+    if Some(callee_id) == vm.intrinsics.array_ctor && argc <= 1 {
+        let len = if argc == 0 {
+            Some(0u32)
+        } else {
+            vm.regs
+                .get(callee_slot + 1)
+                .and_then(|v| v.as_i32())
+                .and_then(|n| u32::try_from(n).ok())
+        };
+        if let Some(len) = len {
+            let value = crate::builtins::array_with_len_proto(vm, len, vm.intrinsics.array_proto);
+            return CallOutcome::Value(value);
+        }
+    }
     if enter::push_construct(vm, MAX_CALL_DEPTH, callee_id, site).is_some() {
         return CallOutcome::Pushed;
     }

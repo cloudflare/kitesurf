@@ -68,6 +68,7 @@ pub struct Intrinsics {
     pub function_apply: Option<ObjectId>,
     pub bound_template: Option<ObjectId>,
     pub array_proto: Option<ObjectId>,
+    pub array_ctor: Option<ObjectId>,
     pub string_proto: Option<ObjectId>,
     pub number_proto: Option<ObjectId>,
     pub boolean_proto: Option<ObjectId>,

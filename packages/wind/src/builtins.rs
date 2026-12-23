@@ -375,56 +375,53 @@ pub(crate) fn dataview_offset(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<
     Ok(offset as usize)
 }
 
-pub(crate) fn make_array_owned(vm: &mut Vm, values: Vec<Value>) -> R<Value> {
+pub(crate) fn make_array_owned_proto(
+    vm: &mut Vm,
+    values: Vec<Value>,
+    proto: Option<ObjectId>,
+) -> R<Value> {
     with_roots(vm, |vm| {
         for &value in &values {
             vm.root_temp(value);
         }
-        let id = fresh_object(
-            vm,
-            ObjectKind::Array,
-            SlabClass::Class0,
-            ShapeId::DENSE_ARRAY,
-            vm.intrinsics.array_proto,
-        );
-        let value = Value::from_object(id);
-        vm.root_temp(value);
         let elements = vm.heap.alloc_elements(elements_from_owned(values));
-        let mut header = vm.heap.header(id);
-        header.elements = Some(elements);
-        vm.heap.set_header(id, &header);
-        Ok(value)
+        Ok(new_dense_array(vm, proto, elements))
     })
+}
+
+pub(crate) fn make_array_owned(vm: &mut Vm, values: Vec<Value>) -> R<Value> {
+    make_array_owned_proto(vm, values, vm.intrinsics.array_proto)
 }
 
 pub(crate) fn make_array(vm: &mut Vm, values: &[Value]) -> R<Value> {
     make_array_owned(vm, values.to_vec())
 }
 
+pub(crate) fn array_with_len_proto(vm: &mut Vm, len: u32, proto: Option<ObjectId>) -> Value {
+    let kind = if len == 0 {
+        ElementsKind::Empty
+    } else if len > MAX_DENSE_ARRAY_LEN {
+        ElementsKind::Sparse(SparseElements::with_len(len))
+    } else {
+        ElementsKind::PackedValues(vec![Value::EMPTY; len as usize])
+    };
+    let elements = vm.heap.alloc_elements(kind);
+    new_dense_array(vm, proto, elements)
+}
+
 pub(crate) fn array_with_len(vm: &mut Vm, len: u32) -> R<Value> {
-    with_roots(vm, |vm| {
-        let id = fresh_object(
-            vm,
-            ObjectKind::Array,
-            SlabClass::Class0,
-            ShapeId::DENSE_ARRAY,
-            vm.intrinsics.array_proto,
-        );
-        let value = Value::from_object(id);
-        vm.root_temp(value);
-        let kind = if len == 0 {
-            ElementsKind::Empty
-        } else if len > MAX_DENSE_ARRAY_LEN {
-            ElementsKind::Sparse(SparseElements::with_len(len))
-        } else {
-            ElementsKind::PackedValues(vec![Value::EMPTY; len as usize])
-        };
-        let elements = vm.heap.alloc_elements(kind);
-        let mut header = vm.heap.header(id);
-        header.elements = Some(elements);
-        vm.heap.set_header(id, &header);
-        Ok(value)
-    })
+    Ok(array_with_len_proto(vm, len, vm.intrinsics.array_proto))
+}
+
+/// Builds a dense array with its final prototype and elements in one header write.
+/// Callers must already keep `proto` and any GC values inside `elements` rooted.
+#[inline(always)]
+fn new_dense_array(vm: &mut Vm, proto: Option<ObjectId>, elements: ElementsId) -> Value {
+    let mut header = ObjHeader::new(ObjectKind::Array);
+    header.shape = ShapeId::DENSE_ARRAY;
+    header.proto = proto;
+    header.elements = Some(elements);
+    Value::from_object(vm.rooted_alloc_object(SlabClass::Class0, header))
 }
 
 pub(crate) fn normalize_index(
