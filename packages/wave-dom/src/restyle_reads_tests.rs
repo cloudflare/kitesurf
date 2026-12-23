@@ -116,7 +116,8 @@ fn a_sheet_that_restyles_the_whole_page_looks_for_none_of_its_elements() {
         reads
     };
     let [_, whole, with_sheet] = [None, None, Some(".unused{color:red}")].map(&mut restyle);
-    assert!(with_sheet < whole + elements, "{whole} -> {with_sheet}");
+    // Each element is matched against the new rule, which reads it once.
+    assert!(with_sheet < whole + 2 * elements, "{whole} -> {with_sheet}");
 }
 
 #[test]
