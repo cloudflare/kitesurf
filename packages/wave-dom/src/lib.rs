@@ -2133,13 +2133,17 @@ impl Document {
                 self.mark_slot_style_path_dirty(slot);
             }
             self.mark_node_dirty(id, true, false);
-            if self.is_auto_dir_scope(id) {
-                self.mark_style_subtree_dirty(id);
-            }
             if tree == Some(id) {
                 tree = self.containing_shadow_root_for(id);
             }
-            if self.tree_has_sibling_selector(tree) {
+            let is_auto_dir = self.is_auto_dir_scope(id);
+            if is_auto_dir {
+                self.mark_style_subtree_dirty(id);
+            }
+            let descendant_state_owner = is_auto_dir
+                || self.is_html_tag(id, &local_name!("select"))
+                || self.is_html_tag(id, &local_name!("textarea"));
+            if descendant_state_owner && self.tree_has_sibling_selector(tree) {
                 self.mark_sibling_subtrees_dirty(id);
             }
             ancestor = self.next_ancestor_for_dirty(id);
