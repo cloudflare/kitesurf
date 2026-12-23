@@ -15,6 +15,7 @@ use super::flow::Frame;
 use super::island::{Island, Islands, OldLayout};
 use super::record::{
     BlockRecord, Origin, ParagraphRecord, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_ISLAND,
+    RECORD_POSITIONED,
 };
 use super::styles::Styles;
 use super::walk::{Records, State, Sweep};
@@ -401,6 +402,14 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
     let (mut own, mut own_exact, mut own_rounded) = (0, 0, 0);
     let (mut others, mut others_rounded, mut baselines) = (0, 0, 0);
     let (mut tiny_count, mut tiny_baselines) = (0, 0);
+    let (mut pos_placed, mut pos_equal) = (0, 0);
+    for raw in &raws {
+        if raw.block.flags & RECORD_POSITIONED == 0 || raw.block.flags & RECORD_ISLAND != 0 {
+            continue;
+        }
+        pos_placed += 1;
+        pos_equal += u32::from(raw.rect_exact && raw.base_exact);
+    }
     let mut tiny_listed = Vec::new();
     let mut listed = Vec::new();
     for (i, raw) in raws.iter().enumerate() {
@@ -481,7 +490,7 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
         ",\"own\":{own},\"ownExact\":{own_exact},\"ownRounded\":{own_rounded},\
          \"baselines\":{baselines},\"tiny\":{tiny_count},\"tinyBaselines\":{tiny_baselines},\"tinyListed\":{tiny_listed:?},\
          \"islandBlocks\":{others},\"islandRounded\":{others_rounded},\"oldBlocks\":{old_blocks},\
-         \"oldBoxes\":{},\"differences\":{listed:?}",
+         \"oldBoxes\":{},\"differences\":{listed:?},\"posPlaced\":{pos_placed},\"posEqual\":{pos_equal}",
         old.boxes.len(),
     );
 }

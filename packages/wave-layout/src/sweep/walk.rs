@@ -91,10 +91,10 @@ pub(super) struct Sweep<'a, 'r> {
     pub(super) state: &'r mut State,
     pub(super) depth: usize,
     pub(super) refusal: Option<Reason>,
-    pool: Vec<Vec<Frame>>,
+    pub(super) pool: Vec<Vec<Frame>>,
     float_pool: Vec<Vec<Option<Floats>>>,
     pub(super) intrinsic: super::intrinsic::Cache,
-    work: nested::Work<'a>,
+    pub(super) work: nested::Work<'a>,
 }
 
 impl<'a, 'r> Sweep<'a, 'r> {
@@ -1047,6 +1047,12 @@ impl<'a, 'r> Sweep<'a, 'r> {
             record.last_baseline = frame.last_baseline;
             record.reach_top = frame.reach.0;
             record.reach_bottom = frame.reach.1.max(ending.height);
+        }
+        let establishes = self.styles.get(frame.style).style.is_abs_cb();
+        self.place_in_cb(frame.record, establishes);
+        let end = self.records.blocks.len();
+        if let Some(record) = self.records.blocks.get_mut(frame.record) {
+            record.end = end;
         }
     }
 }

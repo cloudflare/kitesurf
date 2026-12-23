@@ -12,7 +12,7 @@ use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::table::{edges, padding_edges, table_edges, CellPlan, Run};
 use crate::geometry::{PhysicalRect, WritingMode};
 use crate::style_extract::{BoxStyle, VerticalAlign};
-use crate::sweep::record::{BlockRecord, NO_BASELINE, RECORD_ISLAND};
+use crate::sweep::record::{BlockRecord, NO_BASELINE, RECORD_POSITIONED};
 use crate::sweep::table::{
     ask, layout, refusal_name, ItemSize as KernelSize, ItemSizes, Kind, TableOut, TableParts,
     TableScratch,
@@ -383,7 +383,7 @@ fn emit(
             // Only the direct children of the cell move: their y is relative to the cell.
             let end = (at + range).min(sorted.blocks.len());
             for block in sorted.blocks[at + 1..end].iter_mut() {
-                if block.parent == base {
+                if block.parent == base && block.flags & RECORD_POSITIONED == 0 {
                     block.y += shift_y;
                 }
             }

@@ -16,7 +16,7 @@ use super::flow::{
     FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
 };
 use super::island::{Island, Reason};
-use super::record::{BlockRecord, ParagraphRecord, PositionedRecord, RECORD_CUT, RECORD_ISLAND};
+use super::record::{BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_ISLAND};
 use super::styles::{block_key, inline_key, is_special, Role, Styles, STYLE_CLEARS};
 use super::walk::{Sweep, Top};
 use crate::context::ConstraintSpace;
@@ -243,27 +243,7 @@ impl Sweep<'_, '_> {
         }
     }
 
-    /// The record of the nearest open block that gives an out-of-flow box its containing block.
-    fn containing_block(&self, style: u32) -> Option<(u32, NodeId)> {
-        let is_fixed = self.styles.get(style).style.position == PositionKind::Fixed;
-        for frame in self.state.frames.iter().rev() {
-            let entry = &self.styles.get(frame.style).style;
-            let establishes = if is_fixed {
-                entry.is_fixed_cb()
-            } else {
-                entry.is_abs_cb()
-            };
-            if establishes {
-                return Some((frame.record, frame.node));
-            }
-        }
-        self.state
-            .frames
-            .first()
-            .map(|root| (root.record, root.node))
-    }
-
-    /// Record the out-of-flow boxes of a run as islands until their own layout can be done.
+    /// Record the out-of-flow boxes of a run until their containing block has its size.
     fn position_run(&mut self, run: &Run, paragraph: u32) {
         for &node in &run.positioned {
             let Some(el) = self.doc.element(node) else {
@@ -277,21 +257,7 @@ impl Sweep<'_, '_> {
     }
 
     pub(super) fn position_box(&mut self, node: NodeId, style: u32, paragraph: u32) {
-        let Some((block, container)) = self.containing_block(style) else {
-            return;
-        };
-        if self.depth == 0 {
-            let old = self.islands.positioned(node, container, Reason::Positioned);
-            self.outer(block, node, &old);
-        }
-        self.records.positioned.push(PositionedRecord {
-            node,
-            block,
-            paragraph,
-            line: 0,
-            offset: 0.0,
-            position: None,
-        });
+        self.note_positioned(node, style, paragraph);
     }
 
     /// What keeps the sweep from laying out lines in a block, whatever they hold.
