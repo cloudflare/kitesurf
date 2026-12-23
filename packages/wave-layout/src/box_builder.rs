@@ -29,10 +29,11 @@ use crate::box_tree::{
 };
 use crate::geometry::LogicalEdges;
 use crate::style_extract::{
-    extract_box_style, AlignValue, BorderCollapse, BoxSizing, BoxStyle, ContentPiece, DisplayMode,
-    FlexDirection, FloatSide, GridLine, GridTrackList, LengthPct, LengthPctAuto, ListStyleType,
-    OverflowMode, PositionKind, TextAlign, TrackSize, VerticalAlign, FLAG_HAS_CONTAIN_CB,
-    FLAG_HAS_INLINE_SIZE_CONTAINMENT, FLAG_HAS_SIZE_CONTAINMENT, FLAG_SKIPS_CONTENTS,
+    extract_box_style, layout_length, AlignValue, BorderCollapse, BoxSizing, BoxStyle,
+    ContentPiece, DisplayMode, FlexDirection, FloatSide, GridLine, GridTrackList, LengthPct,
+    LengthPctAuto, ListStyleType, OverflowMode, PositionKind, TextAlign, TrackSize, VerticalAlign,
+    FLAG_HAS_CONTAIN_CB, FLAG_HAS_INLINE_SIZE_CONTAINMENT, FLAG_HAS_SIZE_CONTAINMENT,
+    FLAG_SKIPS_CONTENTS,
 };
 use crate::BoxId;
 use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
@@ -586,7 +587,7 @@ impl Builder<'_> {
         let mut label_style = BoxStyle::inherited_for_anonymous(parent, DisplayMode::Block);
         label_style.font_weight = 700.0;
         label_style.line_height = None;
-        label_style.min_height = LengthPctAuto::Px(parent.font_size * 1.2);
+        label_style.min_height = LengthPctAuto::Px(layout_length(parent.font_size * 1.2));
         label_style.padding = [
             LengthPct::Px(0.0),
             LengthPct::Px(2.0),
@@ -793,7 +794,7 @@ impl Builder<'_> {
         if base.box_sizing == crate::style_extract::BoxSizing::BorderBox {
             height += base.border[0] + base.border[2];
         }
-        listbox.height = LengthPctAuto::Px(height);
+        listbox.height = LengthPctAuto::Px(layout_length(height));
         self.tree.push_style(listbox)
     }
 

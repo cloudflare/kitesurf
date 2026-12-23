@@ -16,8 +16,8 @@ use crate::fc::LayoutCtx;
 use crate::fragment::FragmentTree;
 use crate::geometry::{Direction, PhysicalRect, PhysicalSize, WritingMode};
 use crate::style_extract::{
-    AlignValue, AnchorArea, AnchorFn, AnchorFnKind, AnchorRare, AnchorSide, AnchorSizeKind,
-    AreaTrack, BoxStyle, LengthPctAuto,
+    layout_length, AlignValue, AnchorArea, AnchorFn, AnchorFnKind, AnchorRare, AnchorSide,
+    AnchorSizeKind, AreaTrack, BoxStyle, LengthPctAuto,
 };
 use crate::{BoxId, FragmentId};
 
@@ -572,7 +572,7 @@ fn size_value(
     let (AnchorFnKind::Size(kind), Some(anchor)) = (f.kind, anchor) else {
         return fallback;
     };
-    LengthPctAuto::Px(anchor_size(anchor, kind, horizontal, mode))
+    LengthPctAuto::Px(layout_length(anchor_size(anchor, kind, horizontal, mode)))
 }
 
 fn anchor_size(a: &AnchorBox, kind: AnchorSizeKind, horizontal: bool, mode: WritingMode) -> f32 {

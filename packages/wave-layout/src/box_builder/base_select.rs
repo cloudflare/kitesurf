@@ -17,7 +17,9 @@ use super::{listbox_rows, Builder};
 use crate::box_tree::{BoxKind, BoxNode, BoxTree, StyleId};
 use crate::fc::inline::text_field_box;
 use crate::fc::DISCLOSURE_MARKER_EM;
-use crate::style_extract::{extract_box_style, BoxStyle, DisplayMode, LengthPctAuto, ListStyleType};
+use crate::style_extract::{
+    extract_box_style, layout_length, BoxStyle, DisplayMode, LengthPctAuto, ListStyleType,
+};
 use crate::BoxId;
 
 const MIN_SIZE: f32 = 24.0;
@@ -87,13 +89,13 @@ impl Builder<'_> {
         }
         let mut style = computed.clone();
         if floors[0] {
-            style.min_width = LengthPctAuto::Px(MIN_SIZE);
+            style.min_width = LengthPctAuto::Px(layout_length(MIN_SIZE));
         }
         if floors[1] {
             let line = style
                 .line_height
                 .unwrap_or_else(|| text_field_box(self.fonts, &style).3);
-            style.min_height = LengthPctAuto::Px(line.max(MIN_SIZE));
+            style.min_height = LengthPctAuto::Px(layout_length(line.max(MIN_SIZE)));
         }
         style.set_keeps_auto_min(floors);
         self.tree.push_style(style)
@@ -144,7 +146,7 @@ impl Builder<'_> {
         let own_text = icon.content_text().map(str::to_owned);
         if own_text.is_none() {
             let is_vertical = icon.writing_mode.is_vertical();
-            let advance = LengthPctAuto::Px(icon.font_size * DISCLOSURE_MARKER_EM);
+            let advance = LengthPctAuto::Px(layout_length(icon.font_size * DISCLOSURE_MARKER_EM));
             let size = if is_vertical {
                 &mut icon.height
             } else {
