@@ -112,12 +112,33 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
 
     fn intrinsic(&mut self, item: usize) -> (f32, f32) {
         let id = self.parts.items[item];
-        let mut ctx = self.items.sweep.context();
-        let sizes = if item < self.cells {
-            ctx.measure_cell(id, &self.parent)
-        } else {
-            ctx.measure_intrinsic(id, &self.parent)
+        let node = self.items.children[item].node.node_id;
+        let fast = {
+            let sweep = &mut *self.items.sweep;
+            node.and_then(|node| {
+                if item < self.cells {
+                    crate::sweep::intrinsic::cell_widths(
+                        sweep.doc,
+                        sweep.styles,
+                        sweep.finder,
+                        &mut sweep.intrinsic,
+                        node,
+                        &self.parent,
+                    )
+                    .ok()
+                } else {
+                    Some(sweep.intrinsic_widths(node, &self.parent))
+                }
+            })
         };
+        let sizes = fast.unwrap_or_else(|| {
+            let mut ctx = self.items.sweep.context();
+            if item < self.cells {
+                ctx.measure_cell(id, &self.parent)
+            } else {
+                ctx.measure_intrinsic(id, &self.parent)
+            }
+        });
         (sizes.min_content, sizes.max_content)
     }
 
@@ -134,7 +155,11 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
         let settled = self.items.live[item]
             .as_ref()
             .is_some_and(|live| live.complete && live.given == given);
-        self.last[item] = Some(Question { inline, block, settled });
+        self.last[item] = Some(Question {
+            inline,
+            block,
+            settled,
+        });
         KernelSize {
             block: answer.size.block,
             first_baseline: answer.size.first,
@@ -277,7 +302,14 @@ impl Adapter for Scratch {
             let content = (question.inline - inset).max(0.0);
             items.answer(i, content, question.block, &space, true);
         }
-        emit(items, &parts, &self.out, &laid, &self.natural, &mut self.emit);
+        emit(
+            items,
+            &parts,
+            &self.out,
+            &laid,
+            &self.natural,
+            &mut self.emit,
+        );
         self.chosen = Some(self.out.inline_size);
         self.parts = Some(parts);
         Some(ItemSize {

@@ -21,7 +21,7 @@ use crate::fc::block::{
 };
 use crate::fc::inline::{LineFinder, WidthsRequest};
 use crate::geometry::{Direction, IntrinsicSizes, WritingMode};
-use crate::style_extract::{BoxStyle, DisplayMode, FloatSide, LengthPctAuto};
+use crate::style_extract::{BoxStyle, DisplayMode, FloatSide, LengthPct, LengthPctAuto};
 
 const MAX_DEPTH: u32 = 64;
 
@@ -130,6 +130,124 @@ pub(super) fn widths<'a>(
         depth: 0,
     }
     .at(node, space)
+}
+
+/// Content-box min-content and max-content inline widths of a table cell, as
+/// `fc::table::measure_cell_content` finds them: a px width does not replace the content size.
+/// Text and inline children, or plain in-flow block children, answer; the rest refuse.
+pub(super) fn cell_widths<'a>(
+    doc: &'a Document,
+    styles: &mut Styles<'a>,
+    finder: &mut LineFinder<'_>,
+    cache: &mut Cache,
+    node: NodeId,
+    space: &ConstraintSpace,
+) -> Result<IntrinsicSizes, Reason> {
+    if space.quirks_mode {
+        return Err(Reason::Unsupported);
+    }
+    let el = doc.element(node).ok_or(Reason::Unsupported)?;
+    if is_special(el) && !is_replaced_tag(el) {
+        return Err(special_reason(el));
+    }
+    if is_replaced_tag(el) {
+        return Err(Reason::Replaced);
+    }
+    let style_id = styles.of(el).ok_or(Reason::Missing)?;
+    let (display, mode, width, bounds, flat, height_auto, aspect, contain) = {
+        let style = &styles.get(style_id).style;
+        (
+            style.display,
+            style.writing_mode,
+            style.width,
+            style.min_width.is_auto() && style.max_width.is_auto(),
+            styles.get(style_id).flat,
+            style.height.is_auto(),
+            style.aspect_ratio.is_some(),
+            style.has_inline_size_containment(),
+        )
+    };
+    if display != DisplayMode::TableCell || !bounds || aspect || contain {
+        return Err(Reason::Unsupported);
+    }
+    if mode.is_vertical() {
+        return Err(Reason::Vertical);
+    }
+    // A percentage width takes the old child loop, which holds no children for a cell of inline
+    // content.
+    let ignore = match width {
+        LengthPctAuto::Auto => false,
+        LengthPctAuto::Px(_) => true,
+        _ => return Err(Reason::Width),
+    };
+    let (mut inline, mut block) = (false, false);
+    let mut next = flat::first_child(doc, node, flat);
+    while let Some(child) = next {
+        next = flat::after(doc, node, child, flat);
+        if doc.text(child).is_some() {
+            inline = true;
+            continue;
+        }
+        let Some(child_el) = doc.element(child) else {
+            continue;
+        };
+        if is_special(child_el) && !is_replaced_tag(child_el) {
+            return Err(special_reason(child_el));
+        }
+        if is_replaced_tag(child_el) {
+            return Err(Reason::Replaced);
+        }
+        let child_id = styles.of(child_el).ok_or(Reason::Missing)?;
+        if styles.get(child_id).flat {
+            return Err(Reason::Unsupported);
+        }
+        let (child_display, child_float, child_vertical, child_block_bad) = {
+            let style = &styles.get(child_id).style;
+            (
+                style.display,
+                style.float,
+                style.writing_mode.is_vertical(),
+                style.margin.iter().any(|value| value.has_percentage())
+                    || style
+                        .padding
+                        .iter()
+                        .any(|value| !matches!(value, LengthPct::Px(_)))
+                    || style.aspect_ratio.is_some(),
+            )
+        };
+        if child_display == DisplayMode::None || is_oof(&styles.get(child_id).style) {
+            continue;
+        }
+        if child_float != FloatSide::None {
+            return Err(Reason::Float);
+        }
+        if child_vertical {
+            return Err(Reason::Vertical);
+        }
+        match child_display {
+            DisplayMode::Inline | DisplayMode::InlineBlock | DisplayMode::InlineFlex => {
+                inline = true;
+            }
+            DisplayMode::Block | DisplayMode::FlowRoot | DisplayMode::ListItem => {
+                // Percentages of a child count from the table, not from the cell.
+                if child_block_bad {
+                    return Err(Reason::Unsupported);
+                }
+                block = true;
+            }
+            DisplayMode::Flex => return Err(Reason::Flex),
+            DisplayMode::Grid => return Err(Reason::Grid),
+            DisplayMode::Contents => return Err(Reason::Contents),
+            _ => return Err(Reason::Table),
+        }
+    }
+    // Mixed content gets an anonymous block from the old engine, which this walk cannot see.
+    if inline == block || (!inline && !height_auto) {
+        return Err(Reason::Unsupported);
+    }
+    let mut own = space.clone();
+    own.ignore_preferred_inline |= ignore;
+    widths(doc, styles, finder, cache, node, &own)
 }
 
 impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
