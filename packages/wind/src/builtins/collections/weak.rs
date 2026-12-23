@@ -50,6 +50,7 @@ pub(super) fn bool_value(flag: bool) -> Value {
     if flag { TRUE } else { FALSE }
 }
 
+#[optimize(size)]
 pub(super) fn create_dict_proto(vm: &mut Vm, proto: Option<ObjectId>) -> ObjectId {
     let raw = vm.heap.dicts.alloc_raw(DictObject::new());
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
@@ -65,6 +66,7 @@ fn dict_raw(vm: &Vm, id: ObjectId) -> Option<u32> {
     (header.shape == ShapeId::DICT).then_some(header.aux)
 }
 
+#[optimize(size)]
 pub(super) fn set_dict_entry(
     vm: &mut Vm,
     id: ObjectId,
@@ -79,6 +81,7 @@ pub(super) fn set_dict_entry(
     }
 }
 
+#[optimize(size)]
 pub(super) fn this_payload(vm: &Vm, this: Value, kind: ObjectKind, method: &'static str) -> R<u32> {
     this.as_object()
         .filter(|&id| vm.heap.kind_of(id) == kind)
@@ -92,6 +95,7 @@ pub(super) fn this_payload(vm: &Vm, this: Value, kind: ObjectKind, method: &'sta
         })
 }
 
+#[optimize(size)]
 pub(super) fn require_new(vm: &Vm, this: Value, name: &str) -> R<()> {
     let ok = this
         .as_object()
@@ -105,6 +109,7 @@ pub(super) fn require_new(vm: &Vm, this: Value, name: &str) -> R<()> {
     ))
 }
 
+#[optimize(size)]
 pub(super) fn global_proto(vm: &mut Vm, host: Host<'_>, name: &str) -> R<ObjectId> {
     let atom = vm.atoms.intern(name);
     let ctor = vm
@@ -118,6 +123,7 @@ pub(super) fn global_proto(vm: &mut Vm, host: Host<'_>, name: &str) -> R<ObjectI
         .ok_or_else(|| err(ErrorKind::TypeError, "prototype missing"))
 }
 
+#[optimize(size)]
 pub(super) fn ctor_proto(vm: &mut Vm, host: Host<'_>, this: Value, name: &str) -> R<ObjectId> {
     let proto_atom = Atom::PROTOTYPE;
     if let Some(id) = get_property(vm, host, this, proto_atom)?.as_object() {
@@ -126,6 +132,7 @@ pub(super) fn ctor_proto(vm: &mut Vm, host: Host<'_>, this: Value, name: &str) -
     global_proto(vm, host, name)
 }
 
+#[optimize(size)]
 pub(super) fn current_iterator_symbol(vm: &mut Vm, host: Host<'_>) -> SymbolId {
     let symbol_atom = vm.atoms.intern("Symbol");
     let Some(binding) = vm.global_binding(symbol_atom) else {
@@ -138,6 +145,7 @@ pub(super) fn current_iterator_symbol(vm: &mut Vm, host: Host<'_>) -> SymbolId {
         .unwrap_or(SYMBOL_ITERATOR)
 }
 
+#[optimize(size)]
 fn iterator_method(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     let primary = get_property(vm, host, value, Atom::from_symbol(SYMBOL_ITERATOR))?;
     if !primary.is_undefined() {
@@ -150,6 +158,7 @@ fn iterator_method(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     get_property(vm, host, value, Atom::from_symbol(alt))
 }
 
+#[optimize(size)]
 pub(super) fn close_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<()> {
     if iterator.as_object().is_none() {
         return Err(err(ErrorKind::TypeError, "iterator is not an object"));
@@ -171,6 +180,7 @@ pub(super) fn close_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<
     Ok(())
 }
 
+#[optimize(size)]
 fn close_on_error(vm: &mut Vm, host: Host<'_>, iterator: Value, error: JsError) -> JsError {
     let thrown = vm.take_thrown_value(&error);
     let base = vm.enter_roots();
@@ -186,6 +196,7 @@ fn close_on_error(vm: &mut Vm, host: Host<'_>, iterator: Value, error: JsError) 
     error
 }
 
+#[optimize(size)]
 pub(super) fn iterator_next(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<Value> {
     let next = get_property(vm, host, iterator, Atom::NEXT)?;
     if !is_callable_value(vm, next) {
@@ -194,6 +205,7 @@ pub(super) fn iterator_next(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<V
     Ok(next)
 }
 
+#[optimize(size)]
 pub(super) fn iterator_step_value(
     vm: &mut Vm,
     host: Host<'_>,
@@ -214,6 +226,7 @@ pub(super) fn iterator_step_value(
     Ok(Some(get_property(vm, host, result, Atom::VALUE)?))
 }
 
+#[optimize(size)]
 pub(crate) fn for_each_iterable(
     vm: &mut Vm,
     host: Host<'_>,
@@ -277,6 +290,7 @@ pub(super) enum CollectionKind {
 }
 
 impl CollectionKind {
+    #[optimize(size)]
     fn spec(self) -> (&'static str, &'static str) {
         match self {
             Self::Map => ("Map", "set"),
@@ -290,6 +304,7 @@ impl CollectionKind {
         matches!(self, Self::Map | Self::WeakMap)
     }
 
+    #[optimize(size)]
     fn alloc(self, vm: &mut Vm, proto: ObjectId) -> Value {
         match self {
             Self::Map => super::alloc_map_instance(vm, proto),
@@ -301,6 +316,7 @@ impl CollectionKind {
 }
 
 /// Builds a collection from the iterable in args[0] through the target's adder method.
+#[optimize(size)]
 pub(super) fn construct_collection(
     vm: &mut Vm,
     host: Host<'_>,
@@ -357,6 +373,7 @@ pub(super) fn construct_collection(
     outcome.map(|()| target)
 }
 
+#[optimize(size)]
 pub(super) fn can_be_held_weakly(vm: &Vm, value: Value) -> bool {
     if value.as_object().is_some() {
         return true;
@@ -380,6 +397,7 @@ pub(crate) fn weak_map_store(vm: &mut Vm, payload: u32, key: Value, value: Value
     }
 }
 
+#[optimize(size)]
 pub(super) fn weak_map_get_value(vm: &Vm, payload: u32, key: Value) -> Option<Value> {
     vm.heap
         .weak_maps
@@ -390,6 +408,7 @@ pub(super) fn weak_map_get_value(vm: &Vm, payload: u32, key: Value) -> Option<Va
 }
 
 /// Allocates a collection object whose state lives in an arena at `raw`.
+#[optimize(size)]
 pub(super) fn alloc_payload_object(
     vm: &mut Vm,
     kind: ObjectKind,
@@ -416,6 +435,7 @@ fn weak_map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
     construct_collection(vm, host, CollectionKind::WeakMap, this, args)
 }
 
+#[optimize(size)]
 fn weak_map_get(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap.prototype.get")?;
     let key = arg(args, 0);
@@ -425,6 +445,7 @@ fn weak_map_get(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
     Ok(weak_map_get_value(vm, payload, key).unwrap_or(Value::UNDEFINED))
 }
 
+#[optimize(size)]
 fn weak_map_set(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap.prototype.set")?;
     let key = arg(args, 0);
@@ -435,6 +456,7 @@ fn weak_map_set(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
     Ok(this)
 }
 
+#[optimize(size)]
 fn weak_map_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap.prototype.has")?;
     let key = arg(args, 0);
@@ -442,6 +464,7 @@ fn weak_map_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
     Ok(bool_value(found))
 }
 
+#[optimize(size)]
 fn weak_map_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap.prototype.delete")?;
     let key = arg(args, 0);
@@ -457,6 +480,7 @@ fn weak_set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
     construct_collection(vm, host, CollectionKind::WeakSet, this, args)
 }
 
+#[optimize(size)]
 fn weak_set_add(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(vm, this, ObjectKind::WeakSet, "WeakSet.prototype.add")?;
     let value = arg(args, 0);
@@ -469,6 +493,7 @@ fn weak_set_add(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
     Ok(this)
 }
 
+#[optimize(size)]
 fn weak_set_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(vm, this, ObjectKind::WeakSet, "WeakSet.prototype.has")?;
     let value = arg(args, 0);
@@ -481,6 +506,7 @@ fn weak_set_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
     ))
 }
 
+#[optimize(size)]
 fn weak_set_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(vm, this, ObjectKind::WeakSet, "WeakSet.prototype.delete")?;
     let value = arg(args, 0);
@@ -493,6 +519,7 @@ fn weak_set_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<
     ))
 }
 
+#[optimize(size)]
 fn weak_ref_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     require_new(vm, this, "WeakRef")?;
     let target = arg(args, 0);
@@ -507,6 +534,7 @@ fn weak_ref_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
     Ok(alloc_payload_object(vm, ObjectKind::WeakRef, proto, raw))
 }
 
+#[optimize(size)]
 fn weak_ref_deref(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let payload = this_payload(vm, this, ObjectKind::WeakRef, "WeakRef.prototype.deref")?;
     let Some(value) = vm.heap.weak_refs.get_raw(payload).and_then(|d| d.target) else {
@@ -516,6 +544,7 @@ fn weak_ref_deref(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<
     Ok(value)
 }
 
+#[optimize(size)]
 fn finalization_registry_ctor(
     vm: &mut Vm,
     host: Host<'_>,
@@ -545,6 +574,7 @@ fn finalization_registry_ctor(
     Ok(value)
 }
 
+#[optimize(size)]
 fn finalization_register(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(
         vm,
@@ -577,6 +607,7 @@ fn finalization_register(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value])
     Ok(Value::UNDEFINED)
 }
 
+#[optimize(size)]
 fn finalization_unregister(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(
         vm,
@@ -628,6 +659,7 @@ const FINALIZATION_METHODS: [MethodSpec; 2] = [
 ];
 
 #[rustfmt::skip]
+#[optimize(size)]
 pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
     capture_array_iterator_originals(vm, host);
     let object_proto = vm.intrinsics.object_proto;

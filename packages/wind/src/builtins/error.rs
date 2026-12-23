@@ -32,6 +32,7 @@ fn atom(vm: &mut Vm, name: &str) -> Atom {
     vm.atoms.intern(name)
 }
 
+#[optimize(size)]
 fn hidden_data_own(vm: &mut Vm, id: ObjectId, name: &str) -> bool {
     let key = atom(vm, name);
     own_entry(vm, id, key).is_some_and(|entry| {
@@ -39,6 +40,7 @@ fn hidden_data_own(vm: &mut Vm, id: ObjectId, name: &str) -> bool {
     })
 }
 
+#[optimize(size)]
 fn raw_error_mark(vm: &mut Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Ordinary {
@@ -51,6 +53,7 @@ fn raw_error_mark(vm: &mut Vm, id: ObjectId) -> bool {
 }
 
 /// Returns whether `id` is an ECMAScript error object for `Error.isError` and `toString`.
+#[optimize(size)]
 pub(crate) fn is_error_object(vm: &mut Vm, id: ObjectId) -> bool {
     if raw_error_mark(vm, id) {
         return true;
@@ -70,6 +73,7 @@ pub(crate) fn is_error_object(vm: &mut Vm, id: ObjectId) -> bool {
     !raw_error_mark(vm, parent) && inherits_error_proto(vm, id)
 }
 
+#[optimize(size)]
 fn inherits_error_proto(vm: &Vm, id: ObjectId) -> bool {
     let Some(target) = vm.intrinsics.error_proto else {
         return false;
@@ -92,6 +96,7 @@ fn prototype_of(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Option<ObjectId>
     Ok(get_property(vm, host, value, Atom::PROTOTYPE)?.as_object())
 }
 
+#[optimize(size)]
 fn proto_of(vm: &mut Vm, host: Host<'_>, this: Value, label: &str) -> R<ObjectId> {
     if let Some(id) = this.as_object()
         && matches!(vm.heap.kind_of(id), ObjectKind::NativeFn | ObjectKind::Closure)
@@ -113,6 +118,7 @@ type Host<'a> = &'a mut dyn HostHooks<Vm>;
 
 /// Called without `new`, an error constructor ignores `this`, which old class code passes along.
 /// With `new` it is the constructor, or stands for the class that extends it.
+#[optimize(size)]
 fn make_error(
     vm: &mut Vm,
     host: Host<'_>,
@@ -149,6 +155,7 @@ fn make_error(
 
 
 
+#[optimize(size)]
 fn build(
     vm: &mut Vm,
     host: Host<'_>,
@@ -179,6 +186,7 @@ error_ctor!(syntax_error_ctor, "SyntaxError");
 error_ctor!(eval_error_ctor, "EvalError");
 error_ctor!(uri_error_ctor, "URIError");
 
+#[optimize(size)]
 fn iterable_array(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     let not_iterable = || err(ErrorKind::TypeError, "AggregateError errors is not iterable");
     if value.is_nullish() {
@@ -227,6 +235,7 @@ fn iterable_array(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     make_array_owned(vm, values)
 }
 
+#[optimize(size)]
 fn aggregate_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_roots(vm, |vm| {
         let errors_arg = arg(args, 0);
@@ -245,6 +254,7 @@ fn error_is_error(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) ->
     Ok(if marked { TRUE } else { FALSE })
 }
 
+#[optimize(size)]
 pub(crate) fn property_text(
     vm: &mut Vm,
     host: Host<'_>,
@@ -260,6 +270,7 @@ pub(crate) fn property_text(
     to_text(vm, host, value)
 }
 
+#[optimize(size)]
 fn proto_to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     if !this.is_object() {
         return Err(err(ErrorKind::TypeError, "Error.prototype.toString requires an object"));
@@ -276,6 +287,7 @@ fn proto_to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) ->
     Ok(sval(vm, &text))
 }
 
+#[optimize(size)]
 fn install_ctor(
     vm: &mut Vm,
     host: Host<'_>,
@@ -296,6 +308,7 @@ fn install_ctor(
 }
 
 /// Installs the `Error` family, `AggregateError`, and `isError`.
+#[optimize(size)]
 pub fn install_error_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let current = if intrinsics.error_proto.is_some() { *intrinsics } else { vm.intrinsics };
     let _ = with_roots(vm, |vm| -> R<()> {

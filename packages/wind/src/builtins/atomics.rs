@@ -63,6 +63,7 @@ struct Target {
     shared: bool,
 }
 
+#[optimize(size)]
 fn validate_target(
     vm: &mut Vm,
     host: Host<'_>,
@@ -111,6 +112,7 @@ fn validate_target(
     })
 }
 
+#[optimize(size)]
 fn access_index(vm: &mut Vm, host: Host<'_>, target: &Target, value: Value) -> R<usize> {
     let number = if let Some(int) = value.as_i32() {
         f64::from(int)
@@ -127,6 +129,7 @@ fn access_index(vm: &mut Vm, host: Host<'_>, target: &Target, value: Value) -> R
     Ok(trunc as usize)
 }
 
+#[optimize(size)]
 fn mask_for(kind: TypedArrayKind) -> u64 {
     let size = kind.elem_size();
     if size == 8 {
@@ -136,6 +139,7 @@ fn mask_for(kind: TypedArrayKind) -> u64 {
     }
 }
 
+#[optimize(size)]
 fn read_raw(vm: &mut Vm, host: Host<'_>, target: &Target, index: usize) -> R<u64> {
     let size = target.kind.elem_size() as usize;
     let start = target.offset + index * size;
@@ -153,6 +157,7 @@ fn read_raw(vm: &mut Vm, host: Host<'_>, target: &Target, index: usize) -> R<u64
     Ok(read_le(bytes))
 }
 
+#[optimize(size)]
 fn write_raw(vm: &mut Vm, host: Host<'_>, target: &Target, index: usize, raw: u64) -> R<()> {
     let size = target.kind.elem_size() as usize;
     let start = target.offset + index * size;
@@ -175,6 +180,7 @@ fn element_value(vm: &mut Vm, kind: TypedArrayKind, raw: u64) -> R<Value> {
     view::element_to_value(vm, kind, element_from_bits(kind, raw))
 }
 
+#[optimize(size)]
 fn to_bigint_primitive(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     let primitive = to_primitive(vm, host, value, false)?;
     if primitive.is_bigint() {
@@ -195,6 +201,7 @@ fn to_bigint_primitive(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     Ok(Value::from_bigint(id))
 }
 
+#[optimize(size)]
 fn bigint_bits(vm: &Vm, value: Value) -> R<u64> {
     let id = value
         .as_bigint()
@@ -206,6 +213,7 @@ fn bigint_bits(vm: &Vm, value: Value) -> R<u64> {
     Ok(view::bigint_low_bits(big))
 }
 
+#[optimize(size)]
 fn value_bits(vm: &mut Vm, host: Host<'_>, kind: TypedArrayKind, value: Value) -> R<u64> {
     if kind.is_bigint() {
         let converted = to_bigint_primitive(vm, host, value)?;
@@ -226,6 +234,7 @@ enum ModifyOp {
     Exchange,
 }
 
+#[optimize(size)]
 fn apply_op(op: ModifyOp, old: u64, operand: u64, mask: u64) -> u64 {
     let result = match op {
         ModifyOp::Add => old.wrapping_add(operand),
@@ -238,6 +247,7 @@ fn apply_op(op: ModifyOp, old: u64, operand: u64, mask: u64) -> u64 {
     result & mask
 }
 
+#[optimize(size)]
 fn atomics_load(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = validate_target(vm, host, arg(args, 0), false, false)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
@@ -245,6 +255,7 @@ fn atomics_load(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
     element_value(vm, target.kind, raw)
 }
 
+#[optimize(size)]
 fn atomics_store(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = validate_target(vm, host, arg(args, 0), false, true)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
@@ -261,6 +272,7 @@ fn atomics_store(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R
     Ok(Value::from_number(integer))
 }
 
+#[optimize(size)]
 fn atomic_modify(vm: &mut Vm, host: Host<'_>, args: &[Value], op: ModifyOp) -> R<Value> {
     let target = validate_target(vm, host, arg(args, 0), false, true)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
@@ -295,6 +307,7 @@ atomics_modify! {
     atomics_exchange => Exchange,
 }
 
+#[optimize(size)]
 fn atomics_compare_exchange(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = validate_target(vm, host, arg(args, 0), false, true)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
@@ -307,6 +320,7 @@ fn atomics_compare_exchange(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[V
     element_value(vm, target.kind, old)
 }
 
+#[optimize(size)]
 fn atomics_is_lock_free(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let number = to_num(vm, host, arg(args, 0))?;
     let size = number_ops::to_integer_or_infinity(number);
@@ -321,6 +335,7 @@ struct WaitParams {
     timeout: f64,
 }
 
+#[optimize(size)]
 fn prepare_wait(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<WaitParams> {
     let target = validate_target(vm, host, arg(args, 0), true, false)?;
     if !target.shared {
@@ -344,6 +359,7 @@ fn prepare_wait(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<WaitParams> {
 }
 
 #[rustfmt::skip]
+#[optimize(size)]
 fn call_wait_helper(vm: &mut Vm, host: Host<'_>, method: &str, args: &[Value]) -> R<Value> {
     with_roots(vm, |vm| {
         for &value in args {
@@ -364,6 +380,7 @@ fn call_wait_helper(vm: &mut Vm, host: Host<'_>, method: &str, args: &[Value]) -
     })
 }
 
+#[optimize(size)]
 fn atomics_wait(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let wait = prepare_wait(vm, host, args)?;
     let outcome = if wait.equal { "timed-out" } else { "not-equal" };
@@ -372,6 +389,7 @@ fn atomics_wait(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
         .ok_or_else(|| type_error("Atomics.wait cannot be called in this context"))
 }
 
+#[optimize(size)]
 fn wait_async_result(vm: &mut Vm, host: Host<'_>, is_async: bool, value: Value) -> R<Value> {
     with_roots(vm, |vm| {
         vm.root_temp(value);
@@ -396,6 +414,7 @@ fn wait_async_result(vm: &mut Vm, host: Host<'_>, is_async: bool, value: Value) 
     })
 }
 
+#[optimize(size)]
 fn atomics_wait_async(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let wait = prepare_wait(vm, host, args)?;
     if !wait.equal || wait.timeout == 0.0 {
@@ -410,6 +429,7 @@ fn atomics_wait_async(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value])
     wait_async_result(vm, host, true, promise)
 }
 
+#[optimize(size)]
 fn atomics_notify(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = validate_target(vm, host, arg(args, 0), true, false)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
@@ -429,6 +449,7 @@ fn atomics_notify(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> 
     call_wait_helper(vm, host, "notify", &[buffer, index, count])
 }
 
+#[optimize(size)]
 fn atomics_pause(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let count = arg(args, 0);
     if count.is_undefined() {
@@ -462,6 +483,7 @@ const ATOMICS_METHODS: [MethodSpec; 14] = [
 
 /// Installs the global `Atomics` object and its static methods.
 #[rustfmt::skip]
+#[optimize(size)]
 pub(crate) fn install_atomics_builtins(vm: &mut Vm) {
     let atomics_atom = vm.atoms.intern("Atomics");
     let existing = vm.global_binding(atomics_atom).map(|binding| binding.value);

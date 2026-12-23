@@ -19,6 +19,7 @@ fn corrupt(message: impl Into<String>) -> JsError {
 }
 
 /// CRC-32 (IEEE 802.3, reflected polynomial `0xEDB88320`).
+#[optimize(size)]
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in bytes {
@@ -62,6 +63,7 @@ impl Writer {
         self.slice(&value.to_le_bytes());
     }
 
+    #[optimize(size)]
     fn list<T>(&mut self, items: &[T], mut write: impl FnMut(&mut Self, &T)) {
         self.u32(items.len() as u32);
         for item in items {
@@ -80,6 +82,7 @@ impl<'a> Reader<'a> {
         Self { bytes, pos: 0 }
     }
 
+    #[optimize(size)]
     fn take(&mut self, len: usize) -> Result<&'a [u8], JsError> {
         let end = self
             .pos
@@ -120,6 +123,7 @@ impl<'a> Reader<'a> {
     }
 }
 
+#[optimize(size)]
 fn read_vec<T>(
     r: &mut Reader<'_>,
     cap: usize,
@@ -133,6 +137,7 @@ fn read_vec<T>(
     Ok(out)
 }
 
+#[optimize(size)]
 fn write_body(body: &ChunkBody, w: &mut Writer) {
     w.u32(body.name.0);
     w.u32(body.inferred_name.0);
@@ -177,6 +182,7 @@ fn write_body(body: &ChunkBody, w: &mut Writer) {
     w.u8(body.ctor_samples);
 }
 
+#[optimize(size)]
 fn write_spans(spans: &SpanTable, w: &mut Writer) {
     w.u32(spans.words);
     w.u32(spans.origin);
@@ -190,6 +196,7 @@ fn write_spans(spans: &SpanTable, w: &mut Writer) {
 }
 
 /// Serializes `body` deterministically with header, length, and trailing CRC-32.
+#[optimize(size)]
 pub fn serialize_chunk(body: &ChunkBody) -> Vec<u8> {
     let mut payload = Writer::new(1024);
     write_body(body, &mut payload);
@@ -204,6 +211,7 @@ pub fn serialize_chunk(body: &ChunkBody) -> Vec<u8> {
     out.out
 }
 
+#[optimize(size)]
 fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
     let mut r = Reader::new(body_bytes);
     let name = Atom(r.u32()?);
@@ -290,6 +298,7 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
     })
 }
 
+#[optimize(size)]
 fn read_spans(r: &mut Reader<'_>) -> Result<SpanTable, JsError> {
     let words = r.u32()?;
     let origin = r.u32()?;
@@ -311,6 +320,7 @@ fn read_spans(r: &mut Reader<'_>) -> Result<SpanTable, JsError> {
 }
 
 /// Deserializes a chunk serialized by [`serialize_chunk`], validating CRC and bounds.
+#[optimize(size)]
 pub fn deserialize_chunk(bytes: &[u8]) -> Result<ChunkBody, JsError> {
     if bytes.len() < 14 {
         return Err(corrupt("swapped chunk is shorter than header"));
@@ -345,6 +355,7 @@ pub fn deserialize_chunk(bytes: &[u8]) -> Result<ChunkBody, JsError> {
 
 /// Evicts a resident chunk into `store` when it is large enough and none of `frames` runs it.
 /// Those hold addresses into its code, and they are the only record of what is running.
+#[optimize(size)]
 pub fn evict_chunk(
     chunks: &mut ChunkArena,
     frames: &[CallFrame],
@@ -401,6 +412,7 @@ pub fn evict_chunk(
 }
 
 /// Restores a swapped chunk from `store`, returning `InternalError` on missing or corrupt data.
+#[optimize(size)]
 pub fn restore_chunk(
     chunks: &mut ChunkArena,
     id: ChunkId,

@@ -24,6 +24,7 @@ use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
 use crate::vm::call_text::not_constructible;
 
+#[optimize(size)]
 fn active_proxy(vm: &Vm, id: ObjectId) -> R<ProxyData> {
     let header = vm.heap.header(id);
     let Some(data) = vm.heap.proxies.get_raw(header.payload as u32).copied() else {
@@ -41,6 +42,7 @@ fn rooted_proxy(vm: &mut Vm, id: ObjectId) -> R<ProxyData> {
 }
 
 /// Reads the handler's trap `atom` and roots it. `None` means the handler has no trap.
+#[optimize(size)]
 fn trap_for(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -567,6 +569,7 @@ pub fn proxy_define_own_property(
 }
 
 /// Fails unless every key of `required` appears in `unchecked`, removing each one found.
+#[optimize(size)]
 fn require_included(vm: &Vm, required: &[Value], unchecked: &mut Vec<Value>) -> R<()> {
     for &key in required {
         let Some(position) = unchecked

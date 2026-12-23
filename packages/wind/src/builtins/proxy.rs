@@ -33,6 +33,7 @@ const CTOR_FLAGS: u16 = FLAG_CTOR | FLAG_NON_CONSTRUCTIBLE;
 fn type_error(message: &str) -> JsError {
     err(ErrorKind::TypeError, message)
 }
+#[optimize(size)]
 fn key_text(vm: &Vm, atom: Atom) -> String {
     let text = match atom.symbol_id() {
         Some(symbol) => value_text(vm, Value::from_symbol(symbol)),
@@ -43,6 +44,7 @@ fn key_text(vm: &Vm, atom: Atom) -> String {
 fn quoted_value(vm: &Vm, value: Value) -> String {
     format!("'{}'", value_text(vm, value))
 }
+#[optimize(size)]
 pub(crate) fn same_value(vm: &Vm, left: Value, right: Value) -> bool {
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
         return vm.heap.strings.code_units(a) == vm.heap.strings.code_units(b);
@@ -53,6 +55,7 @@ pub(crate) fn same_value(vm: &Vm, left: Value, right: Value) -> bool {
     Value::same_value(left, right)
 }
 pub(crate) use crate::vm::ops::value_to_atom as key_to_atom;
+#[optimize(size)]
 fn closure_constructible(vm: &Vm, header: ObjHeader) -> bool {
     let body = vm
         .heap
@@ -65,6 +68,7 @@ fn closure_constructible(vm: &Vm, header: ObjHeader) -> bool {
         ChunkFlags::ARROW | ChunkFlags::GENERATOR | ChunkFlags::ASYNC | ChunkFlags::METHOD;
     header.flags & FLAG_NON_CONSTRUCTIBLE == 0 && body.is_some_and(|b| b.flags.0 & non_ctor == 0)
 }
+#[optimize(size)]
 fn callable_target(vm: &Vm, value: Value, construct: bool) -> bool {
     let Some(header) = unwrap_proxy(vm, value) else {
         return false;
@@ -85,6 +89,7 @@ pub(crate) fn is_callable_value(vm: &Vm, value: Value) -> bool {
 pub(crate) fn is_constructor_value(vm: &Vm, value: Value) -> bool {
     callable_target(vm, value, true)
 }
+#[optimize(size)]
 pub(crate) fn call_function(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -94,6 +99,7 @@ pub(crate) fn call_function(
 ) -> R<Value> {
     call_function_weighted(vm, host, callee, this, args, 1)
 }
+#[optimize(size)]
 fn call_function_weighted(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -109,6 +115,7 @@ fn call_function_weighted(
     }
     vm.call_value_weighted(callee, this, args, host, weight)
 }
+#[optimize(size)]
 fn call_trap(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -118,6 +125,7 @@ fn call_trap(
 ) -> R<Value> {
     call_function_weighted(vm, host, trap, handler, args, 2)
 }
+#[optimize(size)]
 pub(crate) fn construct_function(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -130,6 +138,7 @@ pub(crate) fn construct_function(
 fn same_optional(vm: &Vm, incoming: Option<Value>, current: Value) -> bool {
     incoming.is_none_or(|value| same_value(vm, value, current))
 }
+#[optimize(size)]
 pub(crate) fn is_compatible_descriptor(
     vm: &Vm,
     extensible: bool,
@@ -171,6 +180,7 @@ pub(crate) fn is_compatible_descriptor(
     }
     true
 }
+#[optimize(size)]
 pub(crate) fn merge_descriptor(current: &PropDesc, desc: &PropDesc) -> PropDesc {
     let mut merged = *current;
     merged.enumerable = desc.enumerable.or(merged.enumerable);
@@ -208,6 +218,7 @@ pub(crate) fn merge_descriptor(current: &PropDesc, desc: &PropDesc) -> PropDesc 
     }
     merged
 }
+#[optimize(size)]
 fn fresh_ordinary(vm: &mut Vm) -> ObjectId {
     fresh_object(
         vm,
@@ -217,6 +228,7 @@ fn fresh_ordinary(vm: &mut Vm) -> ObjectId {
         vm.intrinsics.object_proto,
     )
 }
+#[optimize(size)]
 pub(crate) fn from_property_descriptor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -243,6 +255,7 @@ pub(crate) fn from_property_descriptor(
         Ok(object)
     })
 }
+#[optimize(size)]
 pub(crate) fn create_list_from_array_like(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -297,6 +310,7 @@ pub(crate) fn create_list_from_array_like(
 }
 /// Whether a definition on `receiver` goes straight to `target`. It does for a proxy that only
 /// watches reads and assignments, whose `set` trap mostly ends with `Reflect.set`.
+#[optimize(size)]
 pub(crate) fn defines_on(vm: &Vm, receiver: Value, target: ObjectId) -> bool {
     let proxy = receiver.as_object().map(|id| vm.heap.kind_payload_of(id));
     let Some((ObjectKind::Proxy, raw)) = proxy else {
@@ -315,6 +329,7 @@ pub(crate) fn defines_on(vm: &Vm, receiver: Value, target: ObjectId) -> bool {
         && has_no_trap(Atom::GET_OWN_PROPERTY_DESCRIPTOR)
         && has_no_trap(Atom::DEFINE_PROPERTY)
 }
+#[optimize(size)]
 fn target_has_call(vm: &Vm, target: Value) -> bool {
     match target.as_object() {
         Some(id) if vm.heap.kind_of(id) == ObjectKind::Proxy => {
@@ -323,6 +338,7 @@ fn target_has_call(vm: &Vm, target: Value) -> bool {
         _ => is_callable_value(vm, target),
     }
 }
+#[optimize(size)]
 fn create_proxy(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -354,6 +370,7 @@ fn create_proxy(
         Ok(Value::from_object(id))
     })
 }
+#[optimize(size)]
 fn revoke_proxy_native(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -371,6 +388,7 @@ fn revoke_proxy_native(
     }
     Ok(Value::UNDEFINED)
 }
+#[optimize(size)]
 fn reset_fn_meta(vm: &mut Vm, value: Value, name: &str, length: u32, non_ctor: bool) -> R<()> {
     let Some(id) = value.as_object() else {
         return Ok(());
@@ -399,6 +417,7 @@ fn reset_fn_meta(vm: &mut Vm, value: Value, name: &str, length: u32, non_ctor: b
     }
     Ok(())
 }
+#[optimize(size)]
 fn proxy_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let proxy =
         super::object::get_global(vm, "Proxy").ok_or_else(|| type_error("uninitialized"))?;
@@ -410,6 +429,7 @@ fn proxy_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
     }
     create_proxy(vm, host, arg(args, 0), arg(args, 1))
 }
+#[optimize(size)]
 fn proxy_revocable(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -434,6 +454,7 @@ fn proxy_revocable(
     })
 }
 /// Installs the global `Proxy` constructor and `Proxy.revocable`.
+#[optimize(size)]
 pub fn install_proxy_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let base = vm.enter_roots();
     let proxy = ctor(vm, host, "Proxy", proxy_ctor, None);

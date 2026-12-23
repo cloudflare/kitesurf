@@ -54,6 +54,7 @@ fn installing() -> bool {
 }
 
 /// Sets the constructor flags of `value`, replacing both flags.
+#[optimize(size)]
 pub(crate) fn set_flags(vm: &mut Vm, value: Value, flags: u16) {
     let Some(id) = value.as_object() else {
         return;
@@ -63,6 +64,7 @@ pub(crate) fn set_flags(vm: &mut Vm, value: Value, flags: u16) {
     vm.heap.set_header(id, &header);
 }
 
+#[optimize(size)]
 fn set_function_metadata(vm: &mut Vm, func: Value, name: &str, length: u32) {
     let Some(id) = func.as_object() else {
         return;
@@ -83,6 +85,7 @@ fn set_function_metadata(vm: &mut Vm, func: Value, name: &str, length: u32) {
 }
 
 /// Defines a property on a builtin object with spec attributes during install.
+#[optimize(size)]
 pub(crate) fn set_builtin_prop(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -111,6 +114,7 @@ pub(crate) fn set_builtin_prop(
     let _ = define_data(vm, id, atom, value, flags);
 }
 
+#[optimize(size)]
 fn new_native(
     vm: &mut Vm,
     atom: Atom,
@@ -138,6 +142,7 @@ fn new_native(
 }
 
 /// Registers a non-constructor builtin method and installs its attributes.
+#[optimize(size)]
 pub(crate) fn install_method(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -161,6 +166,7 @@ pub(crate) enum MethodKey {
 }
 
 impl MethodKey {
+    #[optimize(size)]
     fn atom(self, vm: &mut Vm) -> Atom {
         match self {
             Self::Name(name) => vm.atoms.intern(name),
@@ -240,6 +246,7 @@ impl MethodSpec {
 
 /// Creates a non-constructible builtin function with its name and length metadata.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn define_method_native(
     vm: &mut Vm,
     key: Atom,
@@ -258,6 +265,7 @@ pub(crate) fn define_method_native(
 
 /// Installs one declarative method on `target`.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn install_method_one(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -295,6 +303,7 @@ pub(crate) fn install_method_one(
 
 /// Installs a table of methods, ignoring property definition failures.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn install_methods(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -307,6 +316,7 @@ pub(crate) fn install_methods(
 }
 
 /// Registers a builtin constructor and declares its global binding.
+#[optimize(size)]
 pub(crate) fn install_ctor(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -322,6 +332,7 @@ pub(crate) fn install_ctor(
 }
 
 /// Registers a non-constructor global function binding.
+#[optimize(size)]
 pub(crate) fn install_global_fn(vm: &mut Vm, name: &str, func: NativeFnPtr) -> Value {
     let atom = vm.atoms.intern(name);
     let length = length_by_name(name).unwrap_or(0);
@@ -330,6 +341,7 @@ pub(crate) fn install_global_fn(vm: &mut Vm, name: &str, func: NativeFnPtr) -> V
     native
 }
 
+#[optimize(size)]
 fn symbol_name(id: SymbolId) -> Option<&'static str> {
     match id {
         SYMBOL_ITERATOR => Some("iterator"),
@@ -352,6 +364,7 @@ fn has_own(vm: &mut Vm, id: ObjectId, name: &str) -> bool {
     own_entry(vm, id, atom).is_some()
 }
 
+#[optimize(size)]
 fn method_length(vm: &mut Vm, target: Value, name: &str) -> u32 {
     let Some(target_id) = target.as_object() else {
         return length_by_name(name).unwrap_or(0);
@@ -412,6 +425,7 @@ const fn row_offsets() -> [u16; ROW_COUNT] {
 
 const ROW_OFFSETS: [u16; ROW_COUNT] = row_offsets();
 
+#[optimize(size)]
 fn row(index: usize) -> &'static str {
     let start = ROW_OFFSETS[index] as usize;
     let end = if index + 1 < ROW_COUNT {
@@ -422,6 +436,7 @@ fn row(index: usize) -> &'static str {
     &NAME_LENGTHS[start..end]
 }
 
+#[optimize(size)]
 fn length_by_name(name: &str) -> Option<u32> {
     let mut low = 0usize;
     let mut high = ROW_COUNT;
@@ -437,6 +452,7 @@ fn length_by_name(name: &str) -> Option<u32> {
     None
 }
 
+#[optimize(size)]
 fn native_name(vm: &Vm, atom: Atom) -> String {
     if let Some(id) = atom.symbol_id() {
         return symbol_name(id)
@@ -452,6 +468,7 @@ fn existing_name(vm: &Vm, id: ObjectId) -> Option<String> {
     Some(vm.heap.strings.to_rust_string_lossy(string_id))
 }
 
+#[optimize(size)]
 fn existing_length(vm: &Vm, id: ObjectId) -> Option<u32> {
     let value = own_entry(vm, id, Atom::LENGTH)?.value;
     if let Some(int) = value.as_i32() {
@@ -462,6 +479,7 @@ fn existing_length(vm: &Vm, id: ObjectId) -> Option<u32> {
     valid.then_some(number as u32)
 }
 
+#[optimize(size)]
 fn is_constructible(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     if atom.symbol_id().is_none() {
         match vm.atoms.resolve(atom) {
@@ -473,6 +491,7 @@ fn is_constructible(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     own_entry(vm, id, Atom::PROTOTYPE).is_some()
 }
 
+#[optimize(size)]
 fn normalize_native(vm: &mut Vm, id: ObjectId, atom: Atom) {
     let has_metadata = [Atom::NAME, Atom::LENGTH]
         .iter()
@@ -492,6 +511,7 @@ fn normalize_native(vm: &mut Vm, id: ObjectId, atom: Atom) {
 }
 
 /// Installs own `name`/`length` and constructor flags on every native function.
+#[optimize(size)]
 pub(crate) fn normalize_native_metadata(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>) {
     for index in 0..vm.native_objects.len() {
         let Some(id) = vm

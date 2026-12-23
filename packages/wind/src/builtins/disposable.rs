@@ -114,6 +114,7 @@ const DISPOSABLE_SPEC: PreludeSpec = PreludeSpec {
 
 fn atom(vm: &mut Vm, name: &str) -> Atom { vm.atoms.intern(name) }
 
+#[optimize(size)]
 fn hidden_key(vm: &mut Vm, global: &str) -> R<Atom> {
     let name = atom(vm, global);
     let symbol = vm.global_binding(name).and_then(|binding| binding.value.as_symbol())
@@ -121,6 +122,7 @@ fn hidden_key(vm: &mut Vm, global: &str) -> R<Atom> {
     Ok(Atom::from_symbol(symbol))
 }
 
+#[optimize(size)]
 fn hidden_fn(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, global: &str) -> R<Value> {
     let name = atom(vm, global);
     if let Some(binding) = vm.global_binding(name) {
@@ -137,6 +139,7 @@ fn hidden_symbol(vm: &mut Vm, description: &str) -> Value {
 }
 
 /// The prelude is long and few pages dispose anything, so the first dispose compiles it.
+#[optimize(size)]
 fn ensure_prelude(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<()> {
     let dispose_atom = atom(vm, HELPER_DISPOSE);
     if vm.global_binding(dispose_atom).is_some() {
@@ -151,6 +154,7 @@ fn root_call_args(vm: &mut Vm, this: Value, args: &[Value]) {
     for &arg in args { vm.root_temp(arg); }
 }
 
+#[optimize(size)]
 fn sync_dispose_entry(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     with_roots(vm, |vm| {
         root_call_args(vm, this, args);
@@ -160,6 +164,7 @@ fn sync_dispose_entry(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, ar
     })
 }
 
+#[optimize(size)]
 fn async_dispose_entry(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     with_roots(vm, |vm| {
         root_call_args(vm, this, args);
@@ -174,6 +179,7 @@ fn intrinsic_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, name: &str) -> R<O
     Ok(get_property(vm, host, ctor, proto_atom)?.as_object())
 }
 
+#[optimize(size)]
 fn ctor_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callee: Value, name: &str) -> R<ObjectId> {
     let proto_atom = atom(vm, "prototype");
     if let Some(id) = callee.as_object()
@@ -191,6 +197,7 @@ fn state_slot(vm: &mut Vm, this: Value, key_global: &str) -> R<Option<ObjectId>>
     Ok(own_entry(vm, id, key).and_then(|entry| entry.value.as_object()))
 }
 
+#[optimize(size)]
 fn attach_state(vm: &mut Vm, object: ObjectId, key_global: &str) -> R<ObjectId> {
     with_roots(vm, |vm| {
         let resources = make_array(vm, &[])?;
@@ -203,6 +210,7 @@ fn attach_state(vm: &mut Vm, object: ObjectId, key_global: &str) -> R<ObjectId> 
     })
 }
 
+#[optimize(size)]
 fn require_state(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, key_global: &str, ctor_name: &str) -> R<ObjectId> {
     if let Some(state) = state_slot(vm, this, key_global)? { return Ok(state); }
     let Some(id) = this.as_object() else {
@@ -229,6 +237,7 @@ fn resources_of(vm: &mut Vm, state: ObjectId) -> R<ObjectId> {
     array_get(vm, state, 1).as_object().ok_or_else(|| err(ErrorKind::InternalError, "invalid disposable resource list"))
 }
 
+#[optimize(size)]
 fn mark_disposed(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, state: ObjectId) -> R<()> {
     with_roots(vm, |vm| {
         let value = Value::from_object(state);
@@ -246,6 +255,7 @@ struct Resource {
     key: Value,
 }
 
+#[optimize(size)]
 fn push_resource(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, resources: ObjectId, resource: Resource) -> R<()> {
     with_roots(vm, |vm| {
         let Resource { receiver, method, adopted, value, key } = resource;
@@ -260,6 +270,7 @@ fn push_resource(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, resources: ObjectId,
     })
 }
 
+#[optimize(size)]
 fn get_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, symbol: SymbolId) -> R<Option<Value>> {
     let method = get_property(vm, host, value, Atom::from_symbol(symbol))?;
     if method.is_nullish() { return Ok(None); }
@@ -269,6 +280,7 @@ fn get_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, symbol: S
     Ok(Some(method))
 }
 
+#[optimize(size)]
 fn live_state(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, kind: StackKind) -> R<ObjectId> {
     let state = require_state(vm, host, this, kind.key(), kind.name())?;
     if disposed_flag(vm, state) {
@@ -277,6 +289,7 @@ fn live_state(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, kind: Stac
     Ok(state)
 }
 
+#[optimize(size)]
 fn alloc_stack(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, kind: StackKind) -> R<Value> {
     with_roots(vm, |vm| {
         if let Some(id) = this.as_object() {
@@ -307,6 +320,7 @@ fn disposed_getter(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args
     Ok(if disposed_flag(vm, state) { TRUE } else { FALSE })
 }
 
+#[optimize(size)]
 fn use_common(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value], kind: StackKind) -> R<Value> {
     with_roots(vm, |vm| {
         let state = live_state(vm, host, this, kind)?;
@@ -340,6 +354,7 @@ fn use_common(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
     })
 }
 
+#[optimize(size)]
 fn defer_or_adopt(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value], kind: StackKind, adopted: bool) -> R<Value> {
     with_roots(vm, |vm| {
         let state = live_state(vm, host, this, kind)?;
@@ -367,6 +382,7 @@ fn defer_common(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[
     defer_or_adopt(vm, host, this, args, kind, false)
 }
 
+#[optimize(size)]
 fn move_common(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -417,6 +433,7 @@ stack_entry!(async_defer, Async, defer_common);
 stack_entry!(sync_move, Sync, move_common);
 stack_entry!(async_move, Async, move_common);
 
+#[optimize(size)]
 fn async_dispose_async(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> R<Value> {
     with_roots(vm, |vm| {
         let state = match require_state(vm, host, this, KEY_ASYNC, "AsyncDisposableStack") {
@@ -442,6 +459,7 @@ fn async_dispose_async(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _
     })
 }
 
+#[optimize(size)]
 fn suppressed_error_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     with_roots(vm, |vm| {
         let error = arg(args, 0); let suppressed = arg(args, 1); let message = arg(args, 2);
@@ -469,6 +487,7 @@ fn suppressed_error_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value,
     })
 }
 
+#[optimize(size)]
 fn install_suppressed_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let Some(object_proto) = vm.intrinsics.object_proto else { return; };
     let error_proto = vm.intrinsics.error_proto.unwrap_or(object_proto);
@@ -514,6 +533,7 @@ const STACK_DISPOSE: [(&str, NativeFnPtr, SymbolId, NativeFnPtr); 2] = [
     ("disposeAsync", async_dispose_entry, SYMBOL_ASYNC_DISPOSE, async_disposed),
 ];
 
+#[optimize(size)]
 fn install_stack(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kind: StackKind) {
     let Some(object_proto) = vm.intrinsics.object_proto else { return; };
     let proto = alloc_proto(vm, Some(object_proto));
@@ -549,6 +569,7 @@ fn install_stack(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kind: StackKind) {
 }
 
 /// Installs `SuppressedError`, `DisposableStack`, and `AsyncDisposableStack`.
+#[optimize(size)]
 pub(crate) fn install_disposable_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
     let base = vm.enter_roots();

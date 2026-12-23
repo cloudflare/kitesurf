@@ -59,6 +59,7 @@ pub(crate) struct PreludeSpec {
 
 impl PreludeSpec {
     /// Captures the prelude arguments while the realm is still being installed.
+    #[optimize(size)]
     pub(crate) fn capture(&self, vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<()> {
         with_roots(vm, |vm| {
             let value = match self.capture {
@@ -79,6 +80,7 @@ impl PreludeSpec {
     }
 
     /// Compiles the prelude once and installs its outputs.
+    #[optimize(size)]
     pub(crate) fn ensure(&self, vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<Value> {
         with_roots(vm, |vm| {
             if let Some(value) = cached(vm, self.result_name) {
@@ -98,6 +100,7 @@ impl PreludeSpec {
         })
     }
 
+    #[optimize(size)]
     fn arguments(&self, vm: &mut Vm) -> R<Vec<Value>> {
         let mut args = Vec::new();
         for &name in self.prefix {
@@ -117,6 +120,7 @@ impl PreludeSpec {
         Ok(args)
     }
 
+    #[optimize(size)]
     fn store_outputs(&self, vm: &mut Vm, host: &mut dyn HostHooks<Vm>, result: Value) -> R<()> {
         for output in self.outputs {
             match *output {
@@ -149,6 +153,7 @@ impl PreludeSpec {
     }
 }
 
+#[optimize(size)]
 fn capture_paths(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -175,6 +180,7 @@ fn capture_paths(
     make_array_owned(vm, values)
 }
 
+#[optimize(size)]
 fn push_captured(vm: &mut Vm, captured: Value, args: &mut Vec<Value>) -> R<()> {
     let Some(id) = captured.as_object() else {
         return Err(err(
@@ -190,6 +196,7 @@ fn push_captured(vm: &mut Vm, captured: Value, args: &mut Vec<Value>) -> R<()> {
     Ok(())
 }
 
+#[optimize(size)]
 fn resolve_path(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, path: &[&str]) -> R<Value> {
     let Some((first, rest)) = path.split_first() else {
         return Err(err(ErrorKind::InternalError, "empty prelude capture path"));
@@ -211,6 +218,7 @@ fn global_value(vm: &mut Vm, name: &str) -> Value {
         .map_or(Value::UNDEFINED, |binding| binding.value)
 }
 
+#[optimize(size)]
 fn cached(vm: &mut Vm, name: &str) -> Option<Value> {
     if name.is_empty() {
         return None;
@@ -219,6 +227,7 @@ fn cached(vm: &mut Vm, name: &str) -> Option<Value> {
     vm.global_binding(atom).map(|binding| binding.value)
 }
 
+#[optimize(size)]
 fn store_output(vm: &mut Vm, name: &str, value: Value, hidden: bool) {
     let atom = vm.atoms.intern(name);
     if hidden {

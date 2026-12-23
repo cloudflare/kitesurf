@@ -71,6 +71,7 @@ impl DerefMut for JsError {
 }
 
 impl fmt::Debug for JsError {
+    #[optimize(size)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JsError")
             .field("kind", &self.0.kind)
@@ -96,6 +97,7 @@ impl JsError {
     }
 
     /// Creates an error from all of its fields.
+    #[optimize(size)]
     pub fn with_details(
         kind: ErrorKind,
         message: impl Into<String>,
@@ -116,6 +118,7 @@ impl JsError {
     }
 
     /// Consumes the error and returns all of its fields.
+    #[optimize(size)]
     pub fn into_parts(self) -> (ErrorKind, String, Option<Span>, Option<String>) {
         let JsErrorInner {
             kind,
@@ -137,6 +140,7 @@ pub(crate) fn error(kind: ErrorKind, text: &'static str) -> JsError {
 /// Builds an error by joining static/runtime string parts without `core::fmt`.
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn error_parts(kind: ErrorKind, parts: &[&str]) -> JsError {
     let cap = parts.iter().map(|part| part.len()).sum();
     let mut message = String::with_capacity(cap);
@@ -149,6 +153,7 @@ pub(crate) fn error_parts(kind: ErrorKind, parts: &[&str]) -> JsError {
 /// Builds an error from a static prefix, a runtime middle and a static suffix.
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn error_wrap(
     kind: ErrorKind,
     prefix: &'static str,
