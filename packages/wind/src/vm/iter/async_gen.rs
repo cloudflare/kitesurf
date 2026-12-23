@@ -11,7 +11,7 @@ use crate::builtins::promise::{await_value, new_promise, reject_promise, resolve
 use crate::builtins::with_roots;
 use crate::heap::data::GEN_FLAG_ASYNC;
 use crate::heap::{AsyncQueue, AsyncRequest, AsyncStage, AsyncState, Completion, Reaction};
-use crate::vm::{VmRunGuard, caught_value};
+use crate::vm::{NATIVE_WORK_PER_STEP, VmRunGuard, caught_value};
 
 /// Why the body stopped. Values that `yield*` passes on are kept apart, because only an
 /// ordinary `yield` awaits its operand.
@@ -133,29 +133,127 @@ fn wait_for(
     })
 }
 
+/// One round of the loop: either resume the body or answer a `yield`.
+enum Round {
+    Body(GenOp, Value),
+    Yield(Value),
+}
+
+/// What a waited request is doing when the loop looks at the queue again.
+enum Waiting {
+    Resume(GenOp, Value),
+    Wait,
+    Done,
+    Failed(Value),
+}
+
+/// Takes the next waiting request after a settled yield. The promise for it stays queued
+/// until the body yields again or ends, so a nested call still sees it at the front.
+fn next_waiting(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) -> Waiting {
+    let Some(completion) = first_completion(vm, generator) else {
+        return Waiting::Done;
+    };
+    if let Err(error) = vm.charge_work(NATIVE_WORK_PER_STEP) {
+        let reason = caught_value(vm, &error);
+        vm.root_temp(reason);
+        return Waiting::Failed(reason);
+    }
+    set_state(vm, generator, AsyncState::Executing);
+    match completion {
+        Completion::Normal(value) => Waiting::Resume(GenOp::Next, value),
+        Completion::Throw(reason) => Waiting::Resume(GenOp::Throw, reason),
+        Completion::Return(value) => {
+            match wait_for(vm, host, generator, AsyncStage::Return, value) {
+                Ok(()) => Waiting::Wait,
+                Err(reason) => Waiting::Resume(GenOp::Throw, reason),
+            }
+        }
+    }
+}
+
+/// Runs the body and the requests it answers in one loop, so a delegation that yields
+/// through many queued requests uses no stack for them. Each round has its own roots.
+fn drive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, mut round: Round) {
+    loop {
+        let base = vm.enter_roots();
+        vm.root_temp(Value::from_object(generator));
+        let next = match round {
+            Round::Yield(value) => {
+                vm.root_temp(value);
+                settle_request(vm, host, generator, Ok(value), false);
+                match next_waiting(vm, host, generator) {
+                    Waiting::Resume(op, sent) => Some(Round::Body(op, sent)),
+                    Waiting::Wait => None,
+                    Waiting::Done => {
+                        set_state(vm, generator, AsyncState::SuspendedYield);
+                        None
+                    }
+                    Waiting::Failed(reason) => {
+                        finish_body(vm, host, generator, Err(reason));
+                        None
+                    }
+                }
+            }
+            Round::Body(op, sent) => {
+                vm.root_temp(sent);
+                match advance(vm, host, generator, op, sent) {
+                    Stop::Await(value) => {
+                        match wait_for(vm, host, generator, AsyncStage::Body, value) {
+                            Ok(()) => None,
+                            Err(reason) => Some(Round::Body(GenOp::Throw, reason)),
+                        }
+                    }
+                    Stop::Yield(value) => {
+                        match wait_for(vm, host, generator, AsyncStage::Yield, value) {
+                            Ok(()) => None,
+                            Err(reason) => Some(Round::Body(GenOp::Throw, reason)),
+                        }
+                    }
+                    Stop::Delegated(value) => {
+                        vm.root_temp(value);
+                        settle_request(vm, host, generator, Ok(value), false);
+                        match next_waiting(vm, host, generator) {
+                            Waiting::Resume(op, sent) => Some(Round::Body(op, sent)),
+                            Waiting::Wait => None,
+                            Waiting::Done => {
+                                set_state(vm, generator, AsyncState::SuspendedYield);
+                                None
+                            }
+                            Waiting::Failed(reason) => {
+                                finish_body(vm, host, generator, Err(reason));
+                                None
+                            }
+                        }
+                    }
+                    Stop::Return(value) => {
+                        vm.root_temp(value);
+                        finish_body(vm, host, generator, Ok(value));
+                        None
+                    }
+                    Stop::Throw(reason) => {
+                        vm.root_temp(reason);
+                        finish_body(vm, host, generator, Err(reason));
+                        None
+                    }
+                }
+            }
+        };
+        vm.exit_roots(base);
+        match next {
+            Some(next_round) => round = next_round,
+            None => return,
+        }
+    }
+}
+
 fn run_body(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     generator: ObjectId,
-    mut op: GenOp,
-    mut sent: Value,
+    op: GenOp,
+    sent: Value,
 ) {
-    loop {
-        let (stage, value) = match advance(vm, host, generator, op, sent) {
-            Stop::Await(value) => (AsyncStage::Body, value),
-            Stop::Yield(value) => (AsyncStage::Yield, value),
-            Stop::Delegated(value) => {
-                vm.root_temp(value);
-                return finish_yield(vm, host, generator, value);
-            }
-            Stop::Return(value) => return finish_body(vm, host, generator, Ok(value)),
-            Stop::Throw(reason) => return finish_body(vm, host, generator, Err(reason)),
-        };
-        let Err(reason) = wait_for(vm, host, generator, stage, value) else {
-            return;
-        };
-        (op, sent) = (GenOp::Throw, reason);
-    }
+    drive(vm, host, generator, Round::Body(op, sent));
 }
 
 fn resume(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, completion: Completion) {
@@ -174,11 +272,7 @@ fn resume(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, comple
 /// Answers the request that led to a `yield`. If another one is waiting, the body goes on
 /// with it at once, before any other job runs.
 fn finish_yield(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, value: Value) {
-    settle_request(vm, host, generator, Ok(value), false);
-    match first_completion(vm, generator) {
-        Some(completion) => resume(vm, host, generator, completion),
-        None => set_state(vm, generator, AsyncState::SuspendedYield),
-    }
+    drive(vm, host, generator, Round::Yield(value));
 }
 
 fn finish_body(
@@ -197,23 +291,45 @@ fn finish_body(
 /// Answers what is left once the body has ended. Only `return` can wait here, because its
 /// operand is awaited even though no code is left to see it.
 fn drain(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) {
-    while let Some(completion) = first_completion(vm, generator) {
-        let outcome = match completion {
-            Completion::Normal(_) => Ok(Value::UNDEFINED),
-            Completion::Throw(reason) => Err(reason),
-            Completion::Return(value) => {
-                match wait_for(vm, host, generator, AsyncStage::Drain, value) {
-                    Ok(()) => return,
-                    Err(reason) => Err(reason),
-                }
+    loop {
+        let base = vm.enter_roots();
+        vm.root_temp(Value::from_object(generator));
+        let Some(completion) = first_completion(vm, generator) else {
+            set_state(vm, generator, AsyncState::Completed);
+            let payload = vm.heap.header(generator).payload as u32;
+            if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
+                data.saved = Vec::new();
+                data.extra = None;
             }
+            vm.exit_roots(base);
+            return;
+        };
+        let outcome = match vm.charge_work(NATIVE_WORK_PER_STEP) {
+            Err(error) => {
+                let reason = caught_value(vm, &error);
+                vm.root_temp(reason);
+                Err(reason)
+            }
+            Ok(()) => match completion {
+                Completion::Normal(_) => Ok(Value::UNDEFINED),
+                Completion::Throw(reason) => {
+                    vm.root_temp(reason);
+                    Err(reason)
+                }
+                Completion::Return(value) => {
+                    vm.root_temp(value);
+                    match wait_for(vm, host, generator, AsyncStage::Drain, value) {
+                        Ok(()) => {
+                            vm.exit_roots(base);
+                            return;
+                        }
+                        Err(reason) => Err(reason),
+                    }
+                }
+            },
         };
         settle_request(vm, host, generator, outcome, true);
-    }
-    let payload = vm.heap.header(generator).payload as u32;
-    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
-        data.saved = Vec::new();
-        data.extra = None;
+        vm.exit_roots(base);
     }
 }
 

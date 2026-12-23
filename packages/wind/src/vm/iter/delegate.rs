@@ -268,13 +268,31 @@ fn yield_delegate(
     Ok(Ok(Value::UNDEFINED))
 }
 
+fn internal_error(message: &str) -> JsError {
+    JsError::new(ErrorKind::InternalError, message)
+}
+
+/// Takes the saved registers only when the body resumes or ends. While a result getter runs,
+/// the generator still owns them, so a collection keeps them alive.
+fn take_saved(vm: &mut Vm, payload: u32) -> Vec<Value> {
+    vm.heap
+        .generators
+        .get_raw_mut(payload)
+        .map(|mut data| core::mem::take(&mut data.saved))
+        .unwrap_or_default()
+}
+
+fn fail_generator(vm: &mut Vm, payload: u32, message: &str) -> JsError {
+    complete_generator(vm, payload);
+    internal_error(message)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resume_phase(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     gen_id: ObjectId,
     payload: u32,
-    saved: Vec<Value>,
     body: GenBody,
     mut meta: GenMeta,
     op: GenOp,
@@ -287,6 +305,7 @@ pub(super) fn resume_phase(
         meta.phase = DelegatePhase::None;
         meta.awaiting = false;
         if op == GenOp::Throw {
+            let saved = take_saved(vm, payload);
             return inject_error(
                 vm,
                 host,
@@ -303,23 +322,40 @@ pub(super) fn resume_phase(
                 match process_result(vm, host, sent) {
                     Ok(StepResult::Done(value)) => {
                         vm.root_temp(value);
+                        let saved = take_saved(vm, payload);
                         resume_with_value(vm, host, gen_id, payload, saved, body, meta, value)
                     }
                     Ok(StepResult::Yield(value)) => yield_delegate(vm, payload, value),
-                    Ok(StepResult::Raw(_)) => unreachable!(),
-                    Err(error) => inject_error(vm, host, gen_id, payload, saved, body, meta, error),
+                    Ok(StepResult::Raw(_)) => Err(fail_generator(
+                        vm,
+                        payload,
+                        "async delegation result is raw",
+                    )),
+                    Err(error) => {
+                        let saved = take_saved(vm, payload);
+                        inject_error(vm, host, gen_id, payload, saved, body, meta, error)
+                    }
                 }
             }
             DelegatePhase::ReturnResult => match process_result(vm, host, sent) {
                 Ok(StepResult::Done(value)) => {
                     vm.root_temp(value);
+                    let saved = take_saved(vm, payload);
                     finish_return(vm, host, gen_id, payload, saved, body, meta, value)
                 }
                 Ok(StepResult::Yield(value)) => yield_delegate(vm, payload, value),
-                Ok(StepResult::Raw(_)) => unreachable!(),
-                Err(error) => inject_error(vm, host, gen_id, payload, saved, body, meta, error),
+                Ok(StepResult::Raw(_)) => Err(fail_generator(
+                    vm,
+                    payload,
+                    "async delegation result is raw",
+                )),
+                Err(error) => {
+                    let saved = take_saved(vm, payload);
+                    inject_error(vm, host, gen_id, payload, saved, body, meta, error)
+                }
             },
             DelegatePhase::ReturnMissing => {
+                let saved = take_saved(vm, payload);
                 finish_return(vm, host, gen_id, payload, saved, body, meta, sent)
             }
             DelegatePhase::ThrowCloseResult => {
@@ -328,6 +364,7 @@ pub(super) fn resume_phase(
                 } else {
                     type_error("iterator return result is not an object")
                 };
+                let saved = take_saved(vm, payload);
                 inject_error(
                     vm,
                     host,
@@ -339,7 +376,11 @@ pub(super) fn resume_phase(
                     StepError::Error(error),
                 )
             }
-            DelegatePhase::None => unreachable!(),
+            DelegatePhase::None => Err(fail_generator(
+                vm,
+                payload,
+                "async delegation phase is missing",
+            )),
         }
     })();
     vm.exit_roots(base);

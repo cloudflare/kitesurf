@@ -759,3 +759,182 @@ fn abandoned_generator_waiting_in_delegation_is_collected() {
         "undefined,undefined,undefined"
     );
 }
+
+#[test]
+fn queued_requests_through_delegation_use_one_loop() {
+    let mut engine = Engine::new().expect("engine");
+    let source = r#"
+        var out = "pending";
+        var last = "";
+        var ps = [];
+        async function* inner() { for (let i = 0; i < 3000; i++) yield i; }
+        async function* outer() { yield* inner(); }
+        var g = outer();
+        for (let i = 0; i < 3000; i++) {
+          var p = g.next();
+          ps.push(p);
+          if (i === 2999) p.then(function (r) { last = r.value + ":" + r.done; });
+        }
+        Promise.all(ps).then(function (rs) { out = rs.length + ":" + last; });
+    "#;
+    engine.eval_script(source).expect("setup");
+    let mut result = String::from("pending");
+    for _ in 0..16 {
+        result = engine.eval_script("String(out)").expect("out");
+        if result != "pending" {
+            break;
+        }
+    }
+    assert_eq!(result, "3000:2999:false");
+}
+
+#[test]
+fn for_await_over_delegation_keeps_item_order() {
+    let source = r#"
+    var out = "pending";
+    async function* inner() { yield 1; yield 2; yield 3; }
+    async function* outer() { yield* inner(); }
+    (async function () {
+      var items = [];
+      for await (var value of outer()) items.push(value);
+      out = items.join(",");
+    })();
+    "#;
+    assert_eq!(run_case(source), "1,2,3");
+}
+
+#[test]
+fn queued_next_throw_return_next_order_matches_node() {
+    let source = r#"
+    var log = [];
+    var out = "pending";
+    async function* inner() {
+      log.push("inner-start");
+      try {
+        log.push("inner-yield-a");
+        yield "a";
+        log.push("inner-yield-b");
+        yield "b";
+      } catch (e) {
+        log.push("inner-caught:" + e);
+        yield "c";
+      }
+      log.push("inner-end");
+      return "inner-ret";
+    }
+    async function* outer() {
+      log.push("outer-start");
+      try {
+        var r = yield* inner();
+        log.push("outer-after:" + r);
+      } catch (e) {
+        log.push("outer-caught:" + e);
+      }
+      log.push("outer-end");
+      return "outer-ret";
+    }
+    var g = outer();
+    var ps = [g.next(), g.throw("boom"), g.return("ret"), g.next()];
+    ps.forEach(function (p, i) {
+      p.then(function (r) { log.push("p" + (i + 1) + ":" + r.value + ":" + r.done); },
+             function (e) { log.push("p" + (i + 1) + "rej:" + e); });
+    });
+    (async function () {
+      await Promise.allSettled(ps);
+      for (var i = 0; i < 4; i++) await Promise.resolve();
+      out = log.join("|");
+    })();
+    "#;
+    assert_eq!(
+        run_case(source),
+        "outer-start|inner-start|inner-yield-a|inner-caught:boom|p1:a:false|p2:c:false|p3:ret:true|p4:undefined:true"
+    );
+}
+
+#[test]
+fn sync_inner_done_getter_cannot_reenter_while_outer_runs() {
+    let source = r#"
+    var log = [];
+    var out = "pending";
+    var g;
+    var attempted = false;
+    var it = {
+      [Symbol.iterator]() {
+        var n = 0;
+        return {
+          next: function () {
+            n++;
+            if (n > 1) return { done: true };
+            return {
+              get done() {
+                if (!attempted) {
+                  attempted = true;
+                  try { g.next(); log.push("next-ok"); }
+                  catch (e) { log.push("next:" + e.name + ":" + e.message); }
+                  try { g.return(); log.push("return-ok"); }
+                  catch (e) { log.push("return:" + e.name + ":" + e.message); }
+                }
+                return false;
+              },
+              get value() { return 1; }
+            };
+          }
+        };
+      }
+    };
+    function* outer() { yield* it; }
+    g = outer();
+    var r1 = g.next();
+    var r2 = g.next();
+    out = [r1.value, r1.done, r2.value, r2.done, log.join("|")].join(",");
+    "#;
+    assert_eq!(
+        run_case(source),
+        "1,false,,true,next:TypeError:Generator is already running|return:TypeError:Generator is already running"
+    );
+}
+
+#[test]
+fn async_inner_done_getter_queues_calls_on_outer() {
+    let source = r#"
+    var log = [];
+    var out = "pending";
+    var g;
+    var it = {
+      [Symbol.asyncIterator]() {
+        var n = 0;
+        return {
+          next: function () {
+            n++;
+            if (n > 1) return Promise.resolve({ done: true });
+            return Promise.resolve({
+              get done() {
+                var p1 = g.next();
+                var p2 = g.return();
+                log.push("queued");
+                p1.then(function (r) { log.push("p1:" + r.value + ":" + r.done); },
+                        function (e) { log.push("p1rej:" + e); });
+                p2.then(function (r) { log.push("p2:" + r.value + ":" + r.done); },
+                        function (e) { log.push("p2rej:" + e); });
+                return false;
+              },
+              get value() { return 1; }
+            });
+          }
+        };
+      }
+    };
+    async function* outer() { yield* it; }
+    g = outer();
+    (async function () {
+      var r = await g.next();
+      log.push("first:" + r.value + ":" + r.done);
+      for (var i = 0; i < 4; i++) await Promise.resolve();
+      out = log.join("|");
+    })();
+    "#;
+    assert_eq!(
+        run_case(source),
+        "queued|first:1:false|p1:undefined:true|p2:undefined:true"
+    );
+}

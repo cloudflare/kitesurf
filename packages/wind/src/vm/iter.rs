@@ -907,8 +907,10 @@ pub(super) fn step_frame(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: Obje
     if state == GeneratorState::Executing { return Err(type_error("Generator is already running")); }
     let async_gen = closure_is_async(vm, body.closure);
     if async_gen && meta.phase != DelegatePhase::None {
-        let saved = vm.heap.generators.get_raw(payload).map(|d| d.saved.clone()).unwrap_or_default();
-        return delegate::resume_phase(vm, host, gen_id, payload, saved, body, meta, op, sent);
+        // The result getters can call this generator, which is running as far as the page can tell.
+        // All ways to go on from here set another state.
+        if let Some(mut d) = vm.heap.generators.get_raw_mut_same_bytes(payload) { d.state = GeneratorState::Executing; }
+        return delegate::resume_phase(vm, host, gen_id, payload, body, meta, op, sent);
     }
     if meta.initial {
         return match op {
