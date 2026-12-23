@@ -20,6 +20,31 @@ test("replacing a host method on the global replaces it on the window", async ({
   ).toEqual({ replaced: [true, true, true], restored: [true, true, true] });
 });
 
+test("assigning window.globalThis keeps the realm global and window working", async ({ page }) => {
+  await setContent(
+    page,
+    `<script>
+      window.__r = {};
+      window.globalThis = window;
+      __r.windowGlobalThis = window.globalThis === window;
+      __r.storeIsWindow = globalThis.window === window;
+      __r.missingInWindow = "missingGlobalThisProbe" in window;
+      __r.missingInGlobal = "missingGlobalThisProbe" in globalThis;
+      window.normalMirrorProbe = 7;
+      __r.mirrored = normalMirrorProbe === 7;
+    </script>`,
+    { waitUntil: "domcontentloaded" },
+  );
+
+  expect(await page.evaluate(() => (globalThis as any).__r)).toEqual({
+    windowGlobalThis: true,
+    storeIsWindow: true,
+    missingInWindow: false,
+    missingInGlobal: false,
+    mirrored: true,
+  });
+});
+
 test("assigning an unforgeable window property no-ops instead of throwing", async ({ page }) => {
   await setContent(
     page,

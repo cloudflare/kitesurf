@@ -642,7 +642,7 @@ function buildWindow(document: DocumentImpl) {
       });
     },
     get fetch() {
-      return globalThis.fetch;
+      return ksGlobal.fetch;
     },
     getComputedStyle(element: Idl.Element, pseudoArg?: string | null) {
       return windowObj[GET_COMPUTED_STYLE_INTERNAL](element, pseudoArg, false);
@@ -1090,7 +1090,7 @@ function buildWindow(document: DocumentImpl) {
     __ksTransfer?: () => object;
   }
   const pmDomException = (msg: string, name: string): Error => {
-    const DE = (globalThis as { DOMException?: PmDomExceptionCtor }).DOMException;
+    const DE = (ksGlobal as { DOMException?: PmDomExceptionCtor }).DOMException;
     return typeof DE === "function" ? new DE(msg, name) : Object.assign(new Error(msg), { name });
   };
   const pmDataCloneError = (msg: string): Error => pmDomException(msg, "DataCloneError");
@@ -1164,7 +1164,7 @@ function buildWindow(document: DocumentImpl) {
     message: unknown,
     transfer: readonly object[],
   ): { cloned: unknown; ports: Idl.MessagePort[] } => {
-    const MP = (globalThis as { MessagePort?: unknown }).MessagePort;
+    const MP = (ksGlobal as { MessagePort?: unknown }).MessagePort;
     const seen = new Set<object>();
     const buffers: ArrayBuffer[] = [];
     const ports: PmTransferablePort[] = [];
@@ -1185,7 +1185,7 @@ function buildWindow(document: DocumentImpl) {
         throw pmDataCloneError("Value is not transferable.");
       }
     }
-    const SC = (globalThis as { structuredClone?: PmStructuredClone }).structuredClone;
+    const SC = (ksGlobal as { structuredClone?: PmStructuredClone }).structuredClone;
     let cloned: unknown;
     if (typeof SC === "function") {
       cloned = buffers.length ? SC(message, { transfer: buffers }) : SC(message);
@@ -1341,7 +1341,7 @@ function buildWindow(document: DocumentImpl) {
   // Preserve target descriptors before global fallback to satisfy Window's Proxy invariants.
   const window: WindowObj = new Proxy(windowObj, {
     has(_t, prop) {
-      if (prop in windowObj || prop in globalThis) return true;
+      if (prop in windowObj || prop in ksGlobal) return true;
       return namedAccess(prop) !== undefined;
     },
     get(_t, prop) {
@@ -1361,7 +1361,7 @@ function buildWindow(document: DocumentImpl) {
         return own;
       }
       const v = ksGlobalByKey[prop];
-      if (v === undefined && !(prop in globalThis)) {
+      if (v === undefined && !(prop in ksGlobal)) {
         const named = namedAccess(prop);
         if (named !== undefined) return named;
         return undefined;
@@ -1376,8 +1376,8 @@ function buildWindow(document: DocumentImpl) {
       const cached = boundFromGlobal.get(v);
       if (cached) return cached;
       if (!isRuntimeNative(v)) return v;
-      // Preserve globalThis as receiver for runtime-native functions exposed through this fallback.
-      const bound = bindKeepingIdlShape(v, globalThis);
+      // Keep the realm global as receiver for runtime-native functions exposed through this fallback.
+      const bound = bindKeepingIdlShape(v, ksGlobal);
       getInternalState().markNative?.(bound, typeof prop === "string" ? prop : "");
       boundFromGlobal.set(v, bound);
       return bound;
@@ -1417,6 +1417,17 @@ function buildWindow(document: DocumentImpl) {
         ) {
           return false;
         }
+      }
+      if (prop === "globalThis") {
+        try {
+          Object.defineProperty(windowObj, prop, {
+            value,
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        } catch {}
+        return true;
       }
       const onWindow = prop in windowObj;
       const onGlobal = prop in ksGlobal;
@@ -1890,6 +1901,6 @@ function markNoBind<F extends object>(fn: F, idlName?: string): F {
 
 function assertWindowReceiver(self: unknown) {
   if (self === null || self === undefined) return;
-  if (self === stateWindowObj || self === windowProxy || self === globalThis) return;
+  if (self === stateWindowObj || self === windowProxy || self === ksGlobal) return;
   throw new TypeError("Illegal invocation");
 }
