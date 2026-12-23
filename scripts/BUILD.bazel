@@ -139,6 +139,12 @@ js_library(
     visibility = ["//visibility:public"],
 )
 
+js_library(
+    name = "captured_builtins",
+    srcs = ["captured-builtins.mjs"],
+    visibility = ["//visibility:public"],
+)
+
 js_binary(
     name = "build_wasm",
     data = [":wasm_build_helpers"],

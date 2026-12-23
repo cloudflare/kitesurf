@@ -11333,6 +11333,57 @@ console.log("[build-wasm] post-pass: let wasm catch a stack overflow in JavaScri
   }
 }
 
+// The imports call built-ins by their global names, and the page owns those: a page that replaces
+// `Array.isArray` made an import throw, which unwinds Rust without its destructors. Date stays as
+// it is, because page-script itself installs the clock of an emulated page there.
+console.log("[build-wasm] post-pass: capture the built-ins that imports call");
+{
+  const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
+  const original = readFileSync(gluePath, "utf8");
+  const START = "    const import0 = {";
+  const at = original.indexOf(START);
+  if (original.includes("// CAPTURED-BUILTINS-MARKER-v1")) {
+    console.log("[build-wasm]   marker present; skipping");
+  } else if (at < 0 || original.indexOf(START, at + 1) >= 0) {
+    console.error("[build-wasm] FATAL: expected one import object; revisit the post-pass.");
+    process.exit(1);
+  } else {
+    const NAMES =
+      "Array|ArrayBuffer|BigInt|JSON|Map|Object|Promise|Proxy|RegExp|String|Symbol|Uint8Array|" +
+      "WeakMap|WeakRef|(?:Aggregate|Eval|Range|Reference|Syntax|Type|URI)?Error";
+    const captured = new Map();
+    const capture = (name, value) => {
+      captured.set(name, value);
+      return name;
+    };
+    const replaced = original
+      .slice(at)
+      .replace(
+        new RegExp(`(?<![\\w.$])(${NAMES})\\.(\\w+)\\(`, "g"),
+        (_, owner, method) =>
+          `${capture(`__ksCaptured_${owner}_${method}`, `${owner}.${method}.bind(${owner})`)}(`,
+      )
+      .replace(
+        new RegExp(`(new |instanceof |= )(${NAMES})(?![\\w.])`, "g"),
+        (_, before, owner) => before + capture(`__ksCaptured_${owner}`, owner),
+      )
+      .replace(
+        /(?<![\w.$])arg0\.push\(/g,
+        () =>
+          `${capture("__ksCaptured_push", "Function.prototype.call.bind(Array.prototype.push)")}(arg0, `,
+      );
+    if (!captured.has("__ksCaptured_Array_isArray")) {
+      console.error("[build-wasm] FATAL: found no Array.isArray import; revisit the post-pass.");
+      process.exit(1);
+    }
+    const preamble =
+      "// CAPTURED-BUILTINS-MARKER-v1 — see scripts/build-wasm.mjs post-pass\n" +
+      [...captured].map(([name, value]) => `const ${name} = ${value};\n`).join("");
+    writeFileSync(gluePath, preamble + original.slice(0, at) + replaced);
+    console.log(`[build-wasm]   captured ${captured.size} built-ins`);
+  }
+}
+
 console.log("[build-wasm] cp kitesurf_core.js → kitesurf_core.glue.js");
 copyFileSync(resolve(PKG_DIR, "kitesurf_core.js"), resolve(PKG_DIR, "kitesurf_core.glue.js"));
 
