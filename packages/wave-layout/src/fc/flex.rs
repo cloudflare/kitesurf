@@ -1455,7 +1455,7 @@ pub(crate) mod helpers {
         true
     }
 
-    pub(super) fn scroll_size(
+    pub(crate) fn scroll_size(
         border_rect: PhysicalRect, padding: E4, mode: WritingMode, dir: Direction,
         is_row: bool, cross_reverse: bool, max_x: f32, max_y: f32, min_x: f32, min_y: f32,
     ) -> PhysicalSize {

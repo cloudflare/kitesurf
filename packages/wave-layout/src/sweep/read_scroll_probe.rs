@@ -177,6 +177,55 @@ fn compare(
             .element(node)
             .map(|el| el.local_name.to_string())
             .unwrap_or_default();
+        let detail = || {
+            let block = records.blocks.get(id);
+            let paras: Vec<String> = records
+                .paragraphs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.block == id)
+                .map(|(i, p)| {
+                    let o = records.paragraph_overflow(i as u32);
+                    format!(
+                        "p{i} y={} h={} o={:?}",
+                        p.y,
+                        p.height,
+                        o.map(|o| (show_rect(o.scroll), show_rect(o.ink)))
+                    )
+                })
+                .collect();
+            let kids: Vec<String> = records
+                .blocks
+                .get(id)
+                .map(|b| {
+                    let mut out = Vec::new();
+                    let mut next = id + 1;
+                    while next < b.end {
+                        let c = records.blocks.get(next).unwrap();
+                        out.push(format!(
+                            "{next}:{}:{}:({},{},{},{})",
+                            doc.element(c.node)
+                                .map(|el| el.local_name.to_string())
+                                .unwrap_or_default(),
+                            c.flags,
+                            c.x,
+                            c.y,
+                            c.width,
+                            c.height
+                        ));
+                        next = c.end.max(next + 1);
+                    }
+                    out
+                })
+                .unwrap_or_default();
+            format!(
+                "{} block={:?} paras={:?} kids={:?}",
+                name,
+                block.map(|b| (b.x, b.y, b.width, b.height, b.flags)),
+                paras,
+                kids
+            )
+        };
         let label = || format!("{name} {} record {id}", node.raw());
         let Some(old_piece) = old_view.first_piece(node) else {
             for question in QUESTIONS {
@@ -206,10 +255,11 @@ fn compare(
         };
         tallies.ask("ink_overflow", ours.is_some(), ok, || {
             format!(
-                "{} ink {} instead of {}",
+                "{} ink {} instead of {} [{}]",
                 label(),
                 show_rect(ours.unwrap_or_default()),
-                show_rect(expected.unwrap_or_default())
+                show_rect(expected.unwrap_or_default()),
+                detail()
             )
         });
 
@@ -221,10 +271,11 @@ fn compare(
         };
         tallies.ask("scroll_overflow", ours.is_some(), ok, || {
             format!(
-                "{} scroll {} instead of {}",
+                "{} scroll {} instead of {} [{}]",
                 label(),
                 show_size(ours.unwrap_or_default()),
-                show_size(expected.unwrap_or_default())
+                show_size(expected.unwrap_or_default()),
+                detail()
             )
         });
 

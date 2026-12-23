@@ -17,9 +17,15 @@ use crate::FragmentId;
 use super::styles::Styles;
 use super::walk::Records;
 use crate::box_builder::{is_replaced_tag, shows_alt_text};
+use crate::fc::block::relative_offset;
+use crate::fc::flex::helpers::scroll_size as flex_scroll_size;
+use crate::fc::ScrollEnd;
 use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, PhysicalSize};
 use crate::query;
-use crate::style_extract::{FloatSide, LengthPctAuto, OverflowMode, PositionKind};
+use crate::style_extract::{
+    BoxStyle, DisplayMode, FlexDirection, FlexWrap, FloatSide, LengthPctAuto, OverflowMode,
+    PositionKind,
+};
 
 #[derive(Clone, Copy)]
 struct Facts {
@@ -84,15 +90,19 @@ impl ScrollView<'_> {
         }
     }
 
-    fn paragraph_scroll(&self, content_w: f32, index: u32, paragraph: &ParagraphRecord) -> (f32, f32) {
-        match self.records.paragraph_overflow(index) {
-            Some(overflow) => (
-                overflow.scroll.x + overflow.scroll.width,
-                overflow.scroll.y + overflow.scroll.height,
-            ),
-            None => (content_w, paragraph.height),
-        }
-    }
+}
+
+fn has_percent_inset(style: &BoxStyle) -> bool {
+    style.inset.iter().any(|value| {
+        matches!(
+            value,
+            LengthPctAuto::Percent(_)
+                | LengthPctAuto::Calc { .. }
+                | LengthPctAuto::MinConstPct { .. }
+                | LengthPctAuto::MaxConstPct { .. }
+                | LengthPctAuto::CalcExpr(_)
+        )
+    })
 }
 
 fn overflow_bfc(mode: OverflowMode) -> bool {
@@ -114,22 +124,6 @@ fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
         width: (x1 - x0).max(0.0),
         height: (y1 - y0).max(0.0),
     }
-}
-
-fn shift_of(facts: &Facts, inline: f32, block: Option<f32>) -> (f32, f32) {
-    if facts.position != PositionKind::Relative {
-        return (0.0, 0.0);
-    }
-    let [top, right, bottom, left] = facts.inset;
-    let (left, right) = (left.resolve(Some(inline)), right.resolve(Some(inline)));
-    let (top, bottom) = (top.resolve(block), bottom.resolve(block));
-    let x = match facts.direction {
-        Direction::Ltr => left.or(right.map(|value| -value)),
-        Direction::Rtl => right.map(|value| -value).or(left),
-    }
-    .unwrap_or(0.0);
-    let y = top.or(bottom.map(|value| -value)).unwrap_or(0.0);
-    (x, y)
 }
 
 impl<'a> ScrollView<'a> {
@@ -348,11 +342,20 @@ impl<'a> ScrollView<'a> {
     }
 
     fn ink_unrounded(&mut self, piece: RecordPiece) -> Option<PhysicalRect> {
-        if let Some((fragment, tree)) = self.live_fragment(piece) {
-            return tree.get(fragment).map(|f| f.ink_overflow(tree));
-        }
         let id = piece.0;
         let block = *self.records.blocks.get(id)?;
+        if let Some((fragment, tree)) = self.live_fragment(piece) {
+            let live = tree.get(fragment)?;
+            if live.has_custom_ink() {
+                return Some(live.ink_overflow(tree));
+            }
+            return Some(PhysicalRect {
+                x: 0.0,
+                y: 0.0,
+                width: block.width,
+                height: block.height,
+            });
+        }
         if refused(&block) {
             return None;
         }
@@ -404,18 +407,6 @@ impl<'a> ScrollView<'a> {
         Some(ink)
     }
 
-    fn parent_content(&self, id: u32, facts: &Facts) -> f32 {
-        let block = self.records.blocks.get(id);
-        block.map_or(0.0, |block| {
-            (block.width
-                - facts.border.left
-                - facts.border.right
-                - facts.padding.left
-                - facts.padding.right)
-                .max(0.0)
-        })
-    }
-
     fn parent_height_basis(&mut self, id: u32, facts: &Facts) -> Option<f32> {
         let block = self.records.blocks.get(id)?;
         let el = self.doc.element(block.node)?;
@@ -437,6 +428,9 @@ impl<'a> ScrollView<'a> {
     ) -> Option<()> {
         let is_root = self.records.blocks.get(id)?.parent == NO_RECORD;
         for &child in positioned {
+            if self.live_fragment(RecordPiece(child)).is_none() {
+                return None;
+            }
             let block = *self.records.blocks.get(child)?;
             let facts = self.facts(child)?;
             let viewport_fixed = facts.position == PositionKind::Fixed && is_root;
@@ -487,12 +481,203 @@ impl<'a> ScrollView<'a> {
         Some(())
     }
 
-    fn scroll_unrounded(&mut self, piece: RecordPiece) -> Option<PhysicalSize> {
-        if let Some((fragment, tree)) = self.live_fragment(piece) {
-            return tree.get(fragment).map(|f| f.scroll_overflow(tree));
+    fn flow_child_extent(
+        &mut self,
+        child: u32,
+        scroll_end: ScrollEnd,
+        reverse: (bool, bool),
+        basis: (f32, Option<f32>),
+        content_w: f32,
+    ) -> Option<(PhysicalSize, (f32, f32), PhysicalRect)> {
+        let child_block = *self.records.blocks.get(child)?;
+        let style = self.view.style(child)?.clone();
+        let margin = self.view.margin(RecordPiece(child))?;
+        let rel = relative_offset(&style, basis.0, basis.1);
+        let clips = self.clips_overflow(RecordPiece(child))?;
+        let child_scroll = self.scroll_unrounded(RecordPiece(child))?;
+        let margin_x = if reverse.0 { margin.left } else { margin.right };
+        let margin_y = if reverse.1 { margin.top } else { margin.bottom };
+        let shift = (
+            if reverse.0 { -rel.0 } else { rel.0 },
+            if reverse.1 { -rel.1 } else { rel.1 },
+        );
+        let size = scroll_end.extent(
+            clips,
+            child_scroll,
+            child_block.width,
+            child_block.height,
+            margin_x,
+            margin_y,
+            shift,
+        );
+        let ink = self.ink_unrounded(RecordPiece(child))?;
+        let ink_parent = PhysicalRect {
+            x: child_block.x + ink.x,
+            y: child_block.y + ink.y,
+            width: ink.width,
+            height: ink.height,
+        };
+        let _ = content_w;
+        Some((size, rel, ink_parent))
+    }
+
+    fn scroll_grid(&mut self, id: u32, block: &BlockRecord, facts: &Facts, style: &BoxStyle) -> Option<PhysicalSize> {
+        let (flow, positioned) = self.direct_children(id)?;
+        let (content_x, content_w) = self.content_rect(block, facts);
+        let _ = content_x;
+        let vertical = style.writing_mode.is_vertical();
+        let reverse_x = if vertical {
+            matches!(style.writing_mode, crate::geometry::WritingMode::VerticalRl | crate::geometry::WritingMode::SidewaysRl)
+        } else {
+            style.direction == Direction::Rtl
+        };
+        let reverse_y = vertical && ((style.direction == Direction::Rtl) != (style.writing_mode == crate::geometry::WritingMode::SidewaysLr));
+        let end_x_padding = if reverse_x { facts.padding.left } else { facts.padding.right };
+        let end_y_padding = if reverse_y { facts.padding.top } else { facts.padding.bottom };
+        let scroll_end = ScrollEnd::new(style, end_x_padding, end_y_padding);
+        let (end_x, end_y) = if scroll_end.include_margins {
+            (end_x_padding, end_y_padding)
+        } else {
+            (0.0, 0.0)
+        };
+        let (mut max_x, mut max_y) = (block.width, block.height);
+        for child in flow {
+            let cb = *self.records.blocks.get(child)?;
+            let child_style = self.view.style(child)?;
+            if child_style.position == PositionKind::Relative && has_percent_inset(child_style) {
+                return None;
+            }
+            let rel = relative_offset(child_style, 0.0, Some(0.0));
+            let margin = self.view.margin(RecordPiece(child))?;
+            let right = cb.x + cb.width;
+            let bottom = cb.y + cb.height;
+            max_x = max_x.max(right.max(right - rel.0 + margin.right + end_x));
+            max_y = max_y.max(bottom.max(bottom - rel.1 + margin.bottom + end_y));
         }
+        let _ = content_w;
+        let mut scroll = PhysicalSize { width: max_x, height: max_y };
+        self.expand_positioned(id, &mut scroll, &positioned)?;
+        Some(scroll)
+    }
+
+    fn scroll_flex(&mut self, id: u32, block: &BlockRecord, facts: &Facts, style: &BoxStyle) -> Option<PhysicalSize> {
+        let (flow, positioned) = self.direct_children(id)?;
+        let (_content_x, content_w) = self.content_rect(block, facts);
+        let is_row = matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+        let cross_reverse = style.flex_wrap == FlexWrap::WrapReverse;
+        let scroll_end = ScrollEnd::new(style, facts.padding.right, facts.padding.bottom);
+        let height_basis = self.parent_height_basis(id, facts);
+        let (mut max_x, mut max_y, mut min_x, mut min_y) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for child in flow {
+            let (size, _rel, ink) = self.flow_child_extent(
+                child,
+                scroll_end,
+                (false, false),
+                (content_w, height_basis),
+                content_w,
+            )?;
+            let cb = *self.records.blocks.get(child)?;
+            max_x = max_x.max(cb.x + size.width);
+            max_y = max_y.max(cb.y + size.height);
+            min_x = min_x.min(ink.x).min(cb.x);
+            min_y = min_y.min(ink.y).min(cb.y);
+        }
+        for child in positioned {
+            let cb = *self.records.blocks.get(child)?;
+            let margin = self.view.margin(RecordPiece(child))?;
+            max_x = max_x.max(cb.x + cb.width + margin.right);
+            max_y = max_y.max(cb.y + cb.height + margin.bottom);
+            min_x = min_x.min(cb.x);
+            min_y = min_y.min(cb.y);
+        }
+        let border = PhysicalRect { x: 0.0, y: 0.0, width: block.width, height: block.height };
+        let padding = [
+            facts.padding.top,
+            facts.padding.right,
+            facts.padding.bottom,
+            facts.padding.left,
+        ];
+        Some(flex_scroll_size(
+            border,
+            padding,
+            style.writing_mode,
+            style.direction,
+            is_row,
+            cross_reverse,
+            max_x,
+            max_y,
+            min_x,
+            min_y,
+        ))
+    }
+
+    fn scroll_flow(&mut self, id: u32, block: &BlockRecord, facts: &Facts, style: &BoxStyle) -> Option<PhysicalSize> {
+        let inline = self.inline_mode(id)?;
+        let (flow, positioned) = self.direct_children(id)?;
+        let paragraphs = self.paragraphs(id);
+        if !paragraphs.is_empty() || (flow.is_empty() && !positioned.is_empty()) {
+            return None;
+        }
+        let (content_x, content_w) = self.content_rect(block, facts);
+        let mut scroll = PhysicalSize { width: block.width, height: block.height };
+        if inline {
+            for child in flow {
+                let child_block = *self.records.blocks.get(child)?;
+                scroll.width = scroll.width.max(child_block.x + child_block.width);
+                scroll.height = scroll.height.max(child_block.y + child_block.height);
+            }
+            self.expand_positioned(id, &mut scroll, &positioned)?;
+            return Some(scroll);
+        }
+        let body = self.body_propagates(id);
+        let reverse_x = facts.direction == Direction::Rtl;
+        let reverse_y = false;
+        let padding_x = if reverse_x { facts.padding.left } else { facts.padding.right };
+        let padding_y = if reverse_y { facts.padding.top } else { facts.padding.bottom };
+        let scroll_end = if body {
+            ScrollEnd::default()
+        } else {
+            ScrollEnd::new(style, padding_x, padding_y)
+        };
+        let height_basis = self.parent_height_basis(id, facts);
+        let (mut max_x, mut max_y, mut min_x, mut min_y) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let _ = content_x;
+        for child in flow {
+            let (size, _rel, _ink) = self.flow_child_extent(
+                child,
+                scroll_end,
+                (reverse_x, reverse_y),
+                (content_w, height_basis),
+                content_w,
+            )?;
+            let cb = *self.records.blocks.get(child)?;
+            if reverse_x {
+                min_x = min_x.min(cb.x + cb.width - size.width);
+            } else {
+                max_x = max_x.max(cb.x + size.width);
+            }
+            if reverse_y {
+                min_y = min_y.min(cb.y + cb.height - size.height);
+            } else {
+                max_y = max_y.max(cb.y + size.height);
+            }
+        }
+        scroll.width = max_x.max(block.width) - min_x.min(0.0);
+        scroll.height = max_y.max(block.height) - min_y.min(0.0);
+        self.expand_positioned(id, &mut scroll, &positioned)?;
+        Some(scroll)
+    }
+
+    fn scroll_unrounded(&mut self, piece: RecordPiece) -> Option<PhysicalSize> {
         let id = piece.0;
         let block = *self.records.blocks.get(id)?;
+        if let Some((fragment, tree)) = self.live_fragment(piece) {
+            let live = tree.get(fragment)?;
+            if live.has_custom_scroll() {
+                return Some(live.scroll_overflow(tree));
+            }
+            return Some(PhysicalSize { width: block.width, height: block.height });
+        }
         if refused(&block) {
             return None;
         }
@@ -505,132 +690,29 @@ impl<'a> ScrollView<'a> {
                 height: block.height,
             });
         }
+        if block.width <= 0.0 || block.height <= 0.0 {
+            return None;
+        }
         let facts = self.facts(id)?;
-        let inline = self.inline_mode(id)?;
-        let (flow, positioned) = self.direct_children(id)?;
-        let paragraphs = self.paragraphs(id);
-        let (content_x, content_w) = self.content_rect(&block, &facts);
-        let mut scroll = PhysicalSize {
-            width: block.width,
-            height: block.height,
-        };
-        if inline {
-            for (index, paragraph) in paragraphs {
-                let (right, bottom) = self.paragraph_scroll(content_w, index, &paragraph);
-                scroll.width = scroll.width.max(content_x + right);
-                scroll.height = scroll.height.max(paragraph.y + bottom);
-            }
-            for child in flow {
-                let child_block = *self.records.blocks.get(child)?;
-                scroll.width = scroll.width.max(child_block.x + child_block.width);
-                scroll.height = scroll.height.max(child_block.y + child_block.height);
-            }
-            self.expand_positioned(id, &mut scroll, &positioned)?;
-            return Some(scroll);
+        let style = self.view.style(id)?.clone();
+        if matches!(
+            style.display,
+            DisplayMode::Inline
+                | DisplayMode::Ruby
+                | DisplayMode::Contents
+                | DisplayMode::None
+        ) {
+            return None;
         }
-        let body = self.body_propagates(id);
-        let include_margins = !body
-            && (overflow_bfc(facts.overflow_x)
-                || overflow_bfc(facts.overflow_y)
-                || facts.contain_cb);
-        let reverse_x = facts.direction == Direction::Rtl;
-        let reverse_y = false;
-        let padding_x = if reverse_x {
-            facts.padding.left
-        } else {
-            facts.padding.right
-        };
-        let padding_y = if reverse_y {
-            facts.padding.top
-        } else {
-            facts.padding.bottom
-        };
-        let (pad_x, pad_y) = if include_margins {
-            (padding_x, padding_y)
-        } else {
-            (0.0, 0.0)
-        };
-        let (mut max_x, mut max_y, mut min_x, mut min_y) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        let margin = |value: f32| {
-            if include_margins {
-                value
-            } else {
-                value.min(0.0)
+        match style.display {
+            DisplayMode::Grid | DisplayMode::InlineGrid => {
+                self.scroll_grid(id, &block, &facts, &style)
             }
-        };
-        let content_inline = self.parent_content(id, &facts);
-        let height_basis = self.parent_height_basis(id, &facts);
-        for (index, paragraph) in paragraphs {
-            let (right, bottom) = self.paragraph_scroll(content_w, index, &paragraph);
-            let width = right.max(content_w + pad_x);
-            let height = bottom.max(paragraph.height + pad_y);
-            let x = content_x;
-            let y = paragraph.y;
-            if reverse_x {
-                min_x = min_x.min(x + content_w - width);
-            } else {
-                max_x = max_x.max(x + width);
+            DisplayMode::Flex | DisplayMode::InlineFlex => {
+                self.scroll_flex(id, &block, &facts, &style)
             }
-            if reverse_y {
-                min_y = min_y.min(y + paragraph.height - height);
-            } else {
-                max_y = max_y.max(y + height);
-            }
+            _ => self.scroll_flow(id, &block, &facts, &style),
         }
-        for child in flow {
-            let child_block = *self.records.blocks.get(child)?;
-            if child_block.flags & RECORD_ATOMIC != 0 {
-                if reverse_x {
-                    min_x = min_x.min(child_block.x + child_block.width);
-                } else {
-                    max_x = max_x.max(child_block.x + child_block.width);
-                }
-                if reverse_y {
-                    min_y = min_y.min(child_block.y + child_block.height);
-                } else {
-                    max_y = max_y.max(child_block.y + child_block.height);
-                }
-                continue;
-            }
-            let child_facts = self.facts(child)?;
-            let clips = self.clips_overflow(RecordPiece(child))?;
-            let mut size = PhysicalSize {
-                width: child_block.width,
-                height: child_block.height,
-            };
-            if !clips {
-                let child_scroll = self.scroll_unrounded(RecordPiece(child))?;
-                size.width = size.width.max(child_scroll.width);
-                size.height = size.height.max(child_scroll.height);
-            }
-            let margin_x = child_facts.margin[if reverse_x { 3 } else { 1 }]
-                .resolve(Some(content_inline))
-                .unwrap_or(0.0);
-            let margin_y = child_facts.margin[if reverse_y { 0 } else { 2 }]
-                .resolve(Some(content_inline))
-                .unwrap_or(0.0);
-            let (shift_x, shift_y) = shift_of(&child_facts, content_inline, height_basis);
-            size.width = size
-                .width
-                .max(child_block.width + margin(margin_x) + pad_x - shift_x);
-            size.height = size
-                .height
-                .max(child_block.height + margin(margin_y) + pad_y - shift_y);
-            if reverse_x {
-                min_x = min_x.min(child_block.x + child_block.width - size.width);
-            } else {
-                max_x = max_x.max(child_block.x + size.width);
-            }
-            if reverse_y {
-                min_y = min_y.min(child_block.y + child_block.height - size.height);
-            } else {
-                max_y = max_y.max(child_block.y + size.height);
-            }
-        }
-        scroll.width = max_x.max(block.width) - min_x.min(0.0);
-        scroll.height = max_y.max(block.height) - min_y.min(0.0);
-        self.expand_positioned(id, &mut scroll, &positioned)?;
-        Some(scroll)
     }
 
     fn rounded_size(&self, piece: RecordPiece) -> Option<PhysicalSize> {
