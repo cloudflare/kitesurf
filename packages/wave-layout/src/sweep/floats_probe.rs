@@ -1,0 +1,445 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Runs the float placement of `sweep::floats` beside the finished layout of a page and compares
+//! each float place, each cleared block and each band. Read only.
+
+use rustc_hash::FxHashMap;
+use wave_dom::Document;
+
+use super::floats::{Band, Floats, MarginBox};
+use super::flow::{resolve, Strut, Used};
+use super::island::OldLayout;
+use crate::box_tree::BoxKind;
+use crate::context::MarginStrut;
+use crate::fragment::FragmentTree;
+use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, WritingMode};
+use crate::style_extract::{BoxStyle, FloatSide, PositionKind};
+use crate::{BoxId, FragmentId, LayoutEngine};
+
+const MAX_LISTED: usize = 8;
+
+/// The comparison of the float arithmetic with the old layout of one page.
+pub struct FloatsProbe {
+    report: String,
+}
+
+#[derive(Default)]
+struct Counts {
+    asked: u32,
+    handled: u32,
+    equal: u32,
+    reasons: FxHashMap<&'static str, u32>,
+}
+
+#[derive(Default)]
+struct Report {
+    floats: Counts,
+    cleared: Counts,
+    differences: Vec<String>,
+}
+
+impl Counts {
+    fn ask(&mut self) -> bool {
+        self.asked += 1;
+        true
+    }
+
+    fn refuse(&mut self, reason: &'static str) {
+        *self.reasons.entry(reason).or_default() += 1;
+    }
+
+    fn finish(&mut self, equal: bool) {
+        self.handled += 1;
+        self.equal += u32::from(equal);
+    }
+}
+
+impl Report {
+    fn note(&mut self, text: String) {
+        if self.differences.len() < MAX_LISTED {
+            self.differences.push(text);
+        }
+    }
+
+    fn json(&self) -> String {
+        let counts = |counts: &Counts| {
+            let reasons = counts
+                .reasons
+                .iter()
+                .map(|(k, v)| format!("\"{k}\":{v}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "{{\"asked\":{},\"handled\":{},\"equal\":{},\"reasons\":{{{reasons}}}}}",
+                counts.asked, counts.handled, counts.equal
+            )
+        };
+        format!(
+            "{{\"floats\":{},\"cleared\":{},\"differences\":{:?}}}",
+            counts(&self.floats),
+            counts(&self.cleared),
+            self.differences
+        )
+    }
+}
+
+fn bits(a: f32, b: f32) -> bool {
+    (a + 0.0).to_bits() == (b + 0.0).to_bits()
+}
+
+fn fragments_by_box(fragments: &FragmentTree) -> FxHashMap<BoxId, FragmentId> {
+    let mut out = FxHashMap::default();
+    let mut stack = Vec::new();
+    if let Some(root) = fragments.root() {
+        stack.push(root);
+    }
+    while let Some(id) = stack.pop() {
+        let Some(fragment) = fragments.get(id) else {
+            continue;
+        };
+        out.entry(fragment.box_id).or_insert(id);
+        for child in fragments.children(id) {
+            stack.push(child);
+        }
+    }
+    out
+}
+
+/// The formatting context of the boxes being walked.
+struct Context {
+    direction: Direction,
+    /// The content box origin of the context root in physical coordinates.
+    content_abs: (f32, f32),
+    content_inline: f32,
+    floats: Floats,
+}
+
+struct Walk<'a> {
+    old: OldLayout<'a>,
+    by_box: FxHashMap<BoxId, FragmentId>,
+    report: Report,
+}
+
+impl FloatsProbe {
+    /// Run the comparison over a page that `engine` has laid out.
+    pub fn new(engine: &LayoutEngine, doc: &Document) -> Self {
+        let old = OldLayout {
+            boxes: &engine.boxes,
+            fragments: &engine.fragments,
+            backup: &engine.round_backup,
+        };
+        let mut walk = Walk {
+            old,
+            by_box: fragments_by_box(old.fragments),
+            report: Report::default(),
+        };
+        if let Some(root) = old.boxes.root() {
+            walk.root(root, doc.viewport().width);
+        }
+        Self {
+            report: walk.report.json(),
+        }
+    }
+
+    /// The comparison as JSON.
+    pub fn report(&self) -> &str {
+        &self.report
+    }
+
+    /// The comparison as an owned JSON string.
+    pub fn into_report(self) -> String {
+        self.report
+    }
+}
+
+impl<'a> Walk<'a> {
+    fn root(&mut self, root: BoxId, viewport_width: f32) {
+        let Some(frag) = self.by_box.get(&root).copied() else {
+            return;
+        };
+        let Some(rect) = self.old.exact_rect(frag) else {
+            return;
+        };
+        let Some(style) = self.old.boxes.style(root) else {
+            return;
+        };
+        if style.writing_mode != WritingMode::HorizontalTb {
+            self.report.floats.refuse("vertical");
+            return;
+        }
+        let used = resolve(style, viewport_width.max(0.0), None);
+        let content_abs = (rect.x + used.edge_left, rect.y + used.edge_top);
+        let content_inline = (rect.width - used.edges_x).max(0.0);
+        let mut ctx = Context {
+            direction: style.direction,
+            content_abs,
+            content_inline,
+            floats: Floats::new(
+                Band {
+                    origin: 0.0,
+                    inline: content_inline,
+                },
+                style.direction,
+            ),
+        };
+        let abs = (rect.x, rect.y);
+        self.children(root, frag, style, abs, &used, content_abs, &mut ctx);
+    }
+
+    /// Walk the children of `parent` in document order inside `ctx`.
+    fn children(
+        &mut self,
+        parent: BoxId,
+        parent_frag: FragmentId,
+        parent_style: &BoxStyle,
+        parent_abs: (f32, f32),
+        parent_used: &Used,
+        parent_content_abs: (f32, f32),
+        ctx: &mut Context,
+    ) {
+        let content_inline = (self.old.exact_rect(parent_frag).map_or(0.0, |r| r.width)
+            - parent_used.edges_x)
+            .max(0.0);
+        let parent_inline_bfc = match ctx.direction {
+            Direction::Ltr => parent_content_abs.0 - ctx.content_abs.0,
+            Direction::Rtl => {
+                ctx.content_inline - (parent_content_abs.0 - ctx.content_abs.0) - content_inline
+            }
+        };
+        let parent_block_bfc = parent_content_abs.1 - ctx.content_abs.1;
+        ctx.floats.set_band(Band {
+            origin: parent_inline_bfc,
+            inline: content_inline,
+        });
+        let parent_has_lines = self
+            .old
+            .fragments
+            .get(parent_frag)
+            .is_some_and(|f| !self.old.fragments.lines_for(f).is_empty());
+        let (mut cursor, mut pending) = (0.0f32, MarginStrut::default());
+        let mut child = self.old.boxes.get(parent).and_then(|node| node.first_child);
+        while let Some(id) = child {
+            let next = self.old.boxes.get(id).and_then(|node| node.next_sibling);
+            child = next;
+            self.visit(
+                id,
+                parent_style,
+                parent_abs,
+                parent_content_abs,
+                parent_inline_bfc,
+                parent_block_bfc,
+                content_inline,
+                parent_has_lines,
+                &mut cursor,
+                &mut pending,
+                ctx,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        &mut self,
+        id: BoxId,
+        parent_style: &BoxStyle,
+        parent_abs: (f32, f32),
+        parent_content_abs: (f32, f32),
+        parent_inline_bfc: f32,
+        parent_block_bfc: f32,
+        parent_inline: f32,
+        parent_has_lines: bool,
+        cursor: &mut f32,
+        pending: &mut MarginStrut,
+        ctx: &mut Context,
+    ) {
+        let Some(node) = self.old.boxes.get(id) else {
+            return;
+        };
+        if matches!(node.kind, BoxKind::Inline | BoxKind::Text | BoxKind::Ruby) {
+            return;
+        }
+        let Some(frag) = self.by_box.get(&id).copied() else {
+            return;
+        };
+        let Some(rect) = self.old.exact_rect(frag) else {
+            return;
+        };
+        let Some(style) = self.old.boxes.style(id) else {
+            return;
+        };
+        if style.writing_mode != WritingMode::HorizontalTb {
+            self.report.floats.refuse("vertical");
+            return;
+        }
+        if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) {
+            return;
+        }
+        let abs = (parent_abs.0 + rect.x, parent_abs.1 + rect.y);
+        let used = resolve(style, parent_inline.max(0.0), None);
+        let physical_x = abs.0 - parent_content_abs.0;
+        let local_y = abs.1 - parent_content_abs.1;
+        let local_x = match parent_style.direction {
+            Direction::Ltr => physical_x,
+            Direction::Rtl => parent_inline - physical_x - rect.width,
+        };
+        let logical_x = parent_inline_bfc + local_x;
+        let logical_y = parent_block_bfc + local_y;
+        let margin = self
+            .old
+            .fragments
+            .get(frag)
+            .map_or_else(Default::default, |f| f.margin(self.old.fragments));
+        if matches!(style.float, FloatSide::Left | FloatSide::Right) {
+            if parent_has_lines {
+                self.report.floats.refuse("inline");
+                return;
+            }
+            self.float(
+                id,
+                style,
+                frag,
+                &rect,
+                &margin,
+                &used,
+                logical_x,
+                logical_y,
+                parent_inline_bfc,
+                parent_block_bfc,
+                cursor,
+                pending,
+                abs,
+                ctx,
+            );
+            return;
+        }
+        let margin_top = margin.top;
+        let margin_bottom = margin.bottom;
+        let combined = Strut::from(*pending).with(Strut::of(margin_top));
+        let flow_before = *cursor + combined.sum();
+        let pre_y_bfc = parent_block_bfc + flow_before;
+        let shift_y = used.shift.1;
+        let old_y_bfc = logical_y - shift_y;
+        let is_bfc = crate::fc::block::establishes_bfc(style, style.is_multicol());
+        let clears = style.clear != crate::style_extract::ClearSide::None;
+        if clears {
+            let asked = self.report.cleared.ask();
+            let cleared = ctx.floats.clearance(style, pre_y_bfc);
+            let equal = bits(cleared, old_y_bfc);
+            if asked {
+                self.report.cleared.finish(equal);
+            }
+            if !equal {
+                self.report.note(format!(
+                    "clear {} node {:?} {} instead of {}",
+                    id.index(),
+                    node.node_id,
+                    cleared,
+                    old_y_bfc
+                ));
+            }
+        }
+        let all = self.old.fragments.collapsed_margin(frag);
+        if all.is_empty() {
+            *cursor = (local_y - shift_y) + rect.height.max(0.0);
+            *pending = MarginStrut::default();
+            pending.append(margin_bottom);
+        } else {
+            pending.combine(all);
+        }
+        if is_bfc {
+            let content_abs = (abs.0 + used.edge_left, abs.1 + used.edge_top);
+            let content_inline = (rect.width - used.edges_x).max(0.0);
+            let mut inner = Context {
+                direction: style.direction,
+                content_abs,
+                content_inline,
+                floats: Floats::new(
+                    Band {
+                        origin: 0.0,
+                        inline: content_inline,
+                    },
+                    style.direction,
+                ),
+            };
+            self.children(id, frag, style, abs, &used, content_abs, &mut inner);
+        } else {
+            let content_abs = (abs.0 + used.edge_left, abs.1 + used.edge_top);
+            self.children(id, frag, style, abs, &used, content_abs, ctx);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn float(
+        &mut self,
+        id: BoxId,
+        style: &BoxStyle,
+        frag: FragmentId,
+        rect: &PhysicalRect,
+        margin: &PhysicalEdges,
+        used: &Used,
+        logical_x: f32,
+        logical_y: f32,
+        parent_inline_bfc: f32,
+        parent_block_bfc: f32,
+        cursor: &f32,
+        pending: &MarginStrut,
+        abs: (f32, f32),
+        ctx: &mut Context,
+    ) {
+        let margin_box = MarginBox {
+            inline: rect.width + margin.left + margin.right,
+            block: rect.height + margin.top + margin.bottom,
+            inline_start: match ctx.direction {
+                Direction::Ltr => margin.left,
+                Direction::Rtl => margin.right,
+            },
+            block_start: margin.top,
+        };
+        let asked = self.report.floats.ask();
+        let flow = parent_block_bfc + *cursor + pending.sum();
+        let (x, y) = ctx.floats.place(style, margin_box, flow, 0.0);
+        let shift_x = match ctx.direction {
+            Direction::Ltr => used.shift.0,
+            Direction::Rtl => -used.shift.0,
+        };
+        let got = (parent_inline_bfc + x, y);
+        let expected = (logical_x - shift_x, logical_y - used.shift.1);
+        let equal = bits(got.0, expected.0) && bits(got.1, expected.1);
+        if asked {
+            self.report.floats.finish(equal);
+        }
+        if !equal {
+            self.report.note(format!(
+                "float {} node {:?} at ({}, {}) instead of ({}, {})",
+                id.index(),
+                self.old.boxes.get(id).and_then(|n| n.node_id),
+                got.0,
+                got.1,
+                expected.0,
+                expected.1
+            ));
+        }
+        let Some(node) = self.old.boxes.get(id) else {
+            return;
+        };
+        if node.first_child.is_some() {
+            let content_abs = (abs.0 + used.edge_left, abs.1 + used.edge_top);
+            let content_inline = (rect.width - used.edges_x).max(0.0);
+            let mut inner = Context {
+                direction: style.direction,
+                content_abs,
+                content_inline,
+                floats: Floats::new(
+                    Band {
+                        origin: 0.0,
+                        inline: content_inline,
+                    },
+                    style.direction,
+                ),
+            };
+            self.children(id, frag, style, abs, used, content_abs, &mut inner);
+        }
+    }
+}

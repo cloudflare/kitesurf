@@ -13,6 +13,7 @@ use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
 use wave_layout::geometry::PhysicalRect;
 use wave_layout::query;
 use wave_layout::style_extract::{BoxStyle, OverflowMode, PositionKind};
+use wave_layout::sweep::FloatsProbe;
 use wave_layout::sweep::GeneratedProbe;
 use wave_layout::sweep::IntrinsicProbe;
 use wave_layout::sweep::LinesProbe;
@@ -457,6 +458,15 @@ impl DomHandle {
         sweep
             .0
             .run(&doc.layout, &doc.dom, &mut doc.text, step, stops);
+    }
+
+    /// Compare the float arithmetic of `wave_layout::sweep` with the layout of the page.
+    #[wasm_bindgen(js_name = "debugFloatsProbe")]
+    pub fn debug_floats_probe(&self) -> String {
+        self.ensure_layout();
+        let mut doc = self.doc.borrow_mut();
+        let doc = &mut *doc;
+        FloatsProbe::new(&doc.layout, &doc.dom).into_report()
     }
 
     /// Compare the table kernel of `wave_layout::sweep` with the layout of the page.
