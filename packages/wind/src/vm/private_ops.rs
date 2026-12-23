@@ -383,9 +383,7 @@ fn with_key(
         ExtOp::HasPrivateKey => {
             members::finds_private(vm, object, key).map(|found| Some(bool_value(found)))
         }
-        ExtOp::SetPrivateKey => {
-            members::assign_private(vm, host, object, key, value).map(|_| None)
-        }
+        ExtOp::SetPrivateKey => members::assign_private(vm, host, object, key, value).map(|_| None),
         ExtOp::DefinePrivateKey => {
             let id = object
                 .as_object()
@@ -401,11 +399,7 @@ fn internal(message: &str) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
 }
 
-fn has_through_cache(
-    vm: &mut Vm,
-    object: Value,
-    index: usize,
-) -> Result<Value, PrivateFailure> {
+fn has_through_cache(vm: &mut Vm, object: Value, index: usize) -> Result<Value, PrivateFailure> {
     let chunk = vm.frames.last().map(|frame| frame.chunk);
     let site = chunk
         .and_then(|chunk| PrivateSite::of(load_ic(vm, chunk, index)?, chunk, index, 0))

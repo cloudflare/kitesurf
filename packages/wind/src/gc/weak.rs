@@ -44,7 +44,10 @@ fn read_map(heap: &Heap, work: &mut Work, raw: u32) {
         if heap.is_settled(key) {
             work.value(value);
         } else {
-            work.waiting.entry(waiting_key(key)).or_default().push(value);
+            work.waiting
+                .entry(waiting_key(key))
+                .or_default()
+                .push(value);
         }
     }
 }

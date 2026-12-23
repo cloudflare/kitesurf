@@ -11,9 +11,7 @@ use smallvec::SmallVec;
 use super::*;
 use crate::builtins::array_ops::kind_from_values;
 use crate::error::{ErrorKind, JsError};
-use crate::compiler::bytecode::{
-    ChunkBody, ChunkFlags, ExtOp, Opcode, Prologue, SpanTable, encode_abx,
-};
+use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ExtOp, Opcode, Prologue, SpanTable, encode_abx};
 use crate::error::Span;
 use crate::shape::PropertyFlags;
 

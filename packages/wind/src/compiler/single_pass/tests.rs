@@ -704,10 +704,7 @@ fn single_pass_names_anonymous_functions_after_their_binding() {
             "const a = (x) => { return x; }, b = function () {}; a.name + b.name",
             "ab",
         ),
-        (
-            "var a = () => 1, b = function () {}; a.name + b.name",
-            "ab",
-        ),
+        ("var a = () => 1, b = function () {}; a.name + b.name", "ab"),
         (
             "function t() { let a = () => 1; const b = function () {}; var c = x => x; \
                 return a.name + b.name + c.name; } t()",
@@ -728,10 +725,7 @@ fn single_pass_names_anonymous_functions_after_their_binding() {
             "fset",
         ),
         ("var f = 0; f = () => 1; f.name", "f"),
-        (
-            "undeclared = function () {}; undeclared.name",
-            "undeclared",
-        ),
+        ("undeclared = function () {}; undeclared.name", "undeclared"),
         ("var a, b; a = b = () => 1; a.name + b.name", "bb"),
         ("var f; (f = () => 1).name", "f"),
         (
@@ -739,10 +733,7 @@ fn single_pass_names_anonymous_functions_after_their_binding() {
                 a.name + b.name + c.name",
             "abc",
         ),
-        (
-            "function t(p) { p = ((() => 1)); return p.name; } t()",
-            "p",
-        ),
+        ("function t(p) { p = ((() => 1)); return p.name; } t()", "p"),
         (
             "var seen; Object.defineProperty(globalThis, 'g', \
                 { set: function (f) { seen = f.name; } }); g = () => 1; seen",

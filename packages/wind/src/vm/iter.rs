@@ -17,8 +17,8 @@ use crate::value::{ChunkId, ObjectId, ShapeId, StringId, SymbolId, Value};
 
 use super::{
     call_text, known_error, CallFrame, CallFrameCold, ExtOutcome, FRAME_HAS_COLD,
-    FRAME_IS_GENERATOR, FRAME_IS_GUARDED, FRAME_IS_INVOKE, OpResult, RunStep, Vm,
-    ops, property, property_cold,
+    FRAME_IS_GENERATOR, FRAME_IS_GUARDED, FRAME_IS_INVOKE, OpResult, RunStep, Vm, ops, property,
+    property_cold,
 };
 use super::call::Place;
 
