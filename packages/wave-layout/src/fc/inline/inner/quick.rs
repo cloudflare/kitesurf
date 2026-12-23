@@ -1836,10 +1836,14 @@ fn break_lines(
             } else {
                 last_break
             };
-            let prev_break = wrap_at_previous_break(previous, start, index);
-            let breaks =
-                eligible && shown && index > start && (breaks_at_prev || prev_break.is_some());
-            if over && shown && index > start {
+            // An item below the known lower end that fits changes nothing here.
+            let matters = eligible && shown && index > start && (over || threshold > lo);
+            let prev_break = if matters {
+                wrap_at_previous_break(previous, start, index)
+            } else {
+                None
+            };
+            if over && matters {
                 if breaks_at_prev {
                     let (at, open_height) =
                         open_edge.map_or((index, plan_height), |(i, _, h)| (i, h));
@@ -1861,7 +1865,7 @@ fn break_lines(
                     break;
                 }
             }
-            if !over && breaks && threshold > lo {
+            if !over && matters && (breaks_at_prev || prev_break.is_some()) {
                 lo = threshold;
             }
             has_opened |= item.kind == Kind::EdgeStart;
@@ -1950,7 +1954,7 @@ pub(super) fn line_from_items(
         indent,
         strut_height,
         style.white_space.allows_wrap(),
-        matches!(style.overflow_wrap, OverflowWrap::BreakWord),
+        style.overflow_wrap != OverflowWrap::Normal,
         (extents.over, extents.under, extents.line_height),
     )
 }
@@ -2001,7 +2005,7 @@ pub(super) fn saved_lines(
         indent,
         strut_height,
         style.white_space.allows_wrap(),
-        matches!(style.overflow_wrap, OverflowWrap::BreakWord),
+        style.overflow_wrap != OverflowWrap::Normal,
         (extents.over, extents.under, extents.line_height),
     ))
 }
@@ -2114,7 +2118,7 @@ pub(super) fn find(
         indent,
         strut_height,
         style.white_space.allows_wrap(),
-        matches!(style.overflow_wrap, OverflowWrap::BreakWord),
+        style.overflow_wrap != OverflowWrap::Normal,
         (extents.over, extents.under, extents.line_height),
     );
     Some(lines)
