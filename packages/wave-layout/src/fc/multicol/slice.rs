@@ -442,6 +442,60 @@ pub(super) fn sort_breaks(breaks: &mut Breaks) {
     breaks.margins.sort_by(|a, b| a.0.total_cmp(&b.0));
 }
 
+/// Where the rows of a table are, in order, with the space around them left out.
+fn row_spans(
+    boxes: &BoxTree,
+    tree: &FragmentTree,
+    id: FragmentId,
+    top: f32,
+    axis: BlockAxis,
+    spans: &mut Vec<(f32, f32)>,
+) {
+    let Some(extent) = tree.get(id).map(|parent| axis.extent(parent.border_rect)) else {
+        return;
+    };
+    for child in tree.children(id) {
+        let Some(fragment) = tree.get(child) else {
+            continue;
+        };
+        let child_top = top + axis.child_offset(extent, fragment.border_rect);
+        match boxes.get(fragment.box_id).map(|node| node.kind) {
+            Some(BoxKind::TableRow) => {
+                spans.push((child_top, child_top + axis.extent(fragment.border_rect)));
+            }
+            Some(
+                BoxKind::TableRowGroup | BoxKind::TableHeaderGroup | BoxKind::TableFooterGroup,
+            ) => row_spans(boxes, tree, child, child_top, axis, spans),
+            _ => {}
+        }
+    }
+}
+
+/// The space above the first row of a table stays with that row. The space between rows and after
+/// the last one is dropped at a cut, like a margin. Returns the end of the last row.
+fn note_row_spacing(
+    boxes: &BoxTree,
+    tree: &FragmentTree,
+    id: FragmentId,
+    (top, bottom): (f32, f32),
+    axis: BlockAxis,
+    breaks: &mut Breaks,
+) -> Option<f32> {
+    let mut spans = Vec::new();
+    row_spans(boxes, tree, id, top, axis, &mut spans);
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (first, last) = (spans.first()?.0, spans.last()?.1);
+    if first > top + EPS {
+        breaks.edges.push((top, first));
+        breaks.avoid_before.push(first);
+    }
+    for pair in spans.windows(2) {
+        breaks.note_margin(Some(pair[0].1), pair[1].0);
+    }
+    breaks.note_margin(Some(last), bottom);
+    Some(last)
+}
+
 /// Collect break opportunities in block flow coordinates relative to `origin_flow`.
 pub(super) fn collect_breaks(
     boxes: &BoxTree,
@@ -607,6 +661,10 @@ fn visit_breaks(
                 .push((top - margin.block_start, margin_bottom));
         }
     }
+    let is_table = node.is_some_and(|n| n.kind == BoxKind::Table);
+    let last_row_end = (is_table && height > EPS && block_end_bp <= EPS)
+        .then(|| note_row_spacing(boxes, tree, id, (top, bottom), axis, breaks))
+        .flatten();
     let mut is_uncut = false;
     if let Some(style) = style {
         if style.break_after.is_forced_in_columns() {
@@ -632,6 +690,7 @@ fn visit_breaks(
     let bottoms_before = breaks.bottoms.len();
     // Start of the first and end of the last piece of content.
     let mut content: Option<(f32, f32)> = None;
+    let paragraphs_before = breaks.paragraphs.len();
     let mut tops = Vec::new();
     let mut lines_end = top;
     for line in tree.lines_for(fragment) {
@@ -714,6 +773,10 @@ fn visit_breaks(
     if is_auto && tree.children(id).next().is_some() {
         breaks.note_margin(previous, bottom - block_end_bp);
     }
+    // Columns share out their own lines, for whatever height they get here.
+    if matches!(fragment.payload(), FragmentPayload::Columns(_)) {
+        breaks.paragraphs.truncate(paragraphs_before);
+    }
     if deepest > bottom + EPS {
         breaks.overflow.0.insert(id, deepest);
     }
@@ -725,6 +788,10 @@ fn visit_breaks(
         breaks.tallest = breaks.tallest.max(block_start_bp).max(block_end_bp);
         if content.is_some_and(|content| block_start_bp > EPS && content.0 <= content_top + EPS) {
             breaks.glued.push(content_top);
+            if node.is_some_and(|n| n.kind == BoxKind::TableCell) {
+                // The row moves on as a whole instead.
+                breaks.avoid_before.push(content_top);
+            }
         }
         if content.is_some_and(|content| block_end_bp > EPS && content.1 >= content_end - EPS) {
             breaks.glued.push(content_end);
@@ -732,7 +799,7 @@ fn visit_breaks(
         }
     }
     if height > EPS {
-        breaks.bottoms.push(bottom);
+        breaks.bottoms.push(last_row_end.unwrap_or(bottom));
     }
     deepest
 }

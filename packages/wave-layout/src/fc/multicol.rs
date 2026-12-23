@@ -125,6 +125,16 @@ fn balance_height(breaks: &Breaks, count: usize, upper: f32) -> f32 {
     })
 }
 
+/// A balanced multi-column box laid out again because it has other columns in it.
+#[derive(Clone, Copy)]
+pub(crate) struct ColumnTrial {
+    pub(crate) box_id: BoxId,
+    /// The column height that its content is laid out for.
+    pub(crate) height: f32,
+    /// The highest column height that did not hold the content laid out for it.
+    pub(crate) too_low: f32,
+}
+
 /// How columns are arranged in rows (`column-height`, `column-wrap`).
 #[derive(Clone, Copy)]
 struct RowSpec {
@@ -313,7 +323,7 @@ fn place_segment_columns(
     axis: BlockAxis,
     seg_origin_flow: f32,
     seg_output: f32,
-    end_margin: f32,
+    margin_end: f32,
     inline_size: f32,
     inline_reversed: bool,
     fill: ColumnFill,
@@ -321,6 +331,7 @@ fn place_segment_columns(
     min_height: f32,
     max_height: f32,
     mut rows: RowSpec,
+    trial: Option<ColumnTrial>,
     slice_budget: &mut usize,
 ) -> (RowPlace, u32, Vec<FragmentId>) {
     if remaining.is_empty() {
@@ -329,7 +340,8 @@ fn place_segment_columns(
     let mut breaks = Breaks::default();
     collect_breaks(boxes, tree, &remaining, axis, seg_origin_flow, &mut breaks);
     sort_breaks(&mut breaks);
-    breaks.end_margin = end_margin.max(0.0);
+    // An empty box at the end already sits below the margin before it.
+    breaks.end_margin = (margin_end - seg_origin_flow - breaks.end).max(0.0);
     let set_height = rows.height.or(definite);
     let mut height = choose_column_height(
         &breaks,
@@ -343,6 +355,13 @@ fn place_segment_columns(
         max_height,
         None,
     );
+    // The columns inside may take less room in the height tried now than in a lower one, which
+    // was too low all the same.
+    if let Some(trial) = trial.filter(|_| breaks.holds_columns && !rows.wraps) {
+        if height <= trial.too_low + EPS {
+            height = trial.height;
+        }
+    }
     let mut source_of: FxHashMap<FragmentId, usize> = FxHashMap::default();
     let mut ordered: Vec<(usize, usize, FragmentId)> = Vec::with_capacity(remaining.len());
     let mut next_seq = remaining.len();
@@ -483,6 +502,9 @@ fn place_segment_columns(
             }
             let deepest = breaks.overflow.bottom_of(child_id, child_bottom);
             let at_break = forced && continues_after(tree, child_id, child_top, cut, axis);
+            let is_table = boxes
+                .get(child.box_id)
+                .is_some_and(|node| node.kind == BoxKind::Table);
             if (deepest <= cut + EPS && !at_break) || hit_budget {
                 if !hit_budget {
                     end_with_column(boxes, tree, child_id, child_top, column_cut, axis);
@@ -752,12 +774,14 @@ pub(crate) fn layout_columns(
     fill: ColumnFill,
     spec: ColumnSpec,
     definite_height: Option<f32>,
-    end_margin: f32,
+    // Where the margin after the last box ends, from the start of the content.
+    margin_end: f32,
     min_height: f32,
     max_height: f32,
     content_origin_x: f32,
     content_origin_y: f32,
     fragmentainer: Option<(f32, f32)>,
+    trial: Option<ColumnTrial>,
 ) -> (f32, u32) {
     let mode = style.writing_mode;
     let dir = style.direction;
@@ -830,9 +854,9 @@ pub(crate) fn layout_columns(
                     .filter_map(|&id| tree.get(id))
                     .map(|f| axis.flow(f.border_rect) + axis.extent(f.border_rect))
                     .fold(tall_cursor, f32::max);
-                let end_margin = match segments.peek() {
-                    Some(Segment::Spanner(spanner)) => spanner.top - tall_end,
-                    _ => end_margin,
+                let margin_end = match segments.peek() {
+                    Some(Segment::Spanner(spanner)) => spanner.top,
+                    _ => margin_end,
                 };
                 let row_height = rows.height.filter(|_| rows.wraps);
                 if let Some(height) = row_height {
@@ -860,7 +884,7 @@ pub(crate) fn layout_columns(
                     axis,
                     tall_cursor,
                     seg_output,
-                    end_margin,
+                    margin_end,
                     inline_size,
                     inline_reversed,
                     fill,
@@ -868,6 +892,7 @@ pub(crate) fn layout_columns(
                     (min_height - taken).max(0.0),
                     (max_height - taken).max(0.0),
                     rows,
+                    trial.filter(|_| is_single),
                     &mut slice_budget,
                 );
                 if last_row.restarted && final_children.is_empty() {

@@ -11,6 +11,7 @@ use crate::context::{
 };
 use crate::fc::block_flow::{FlowEnds, FlowStart, FlowState, FEW_CHILDREN};
 use crate::fc::inline_block_baseline::{baseline_source, BaselineSource};
+use crate::fc::multicol::ColumnTrial;
 use crate::fc::waiting::{Waiting, MAX_WAITING};
 use crate::fc::{LayoutCtx, LayoutMark};
 use crate::fragment::{FragmentInit, FragmentPayload};
@@ -347,7 +348,7 @@ mod inner {
                 {
                     ctx.reads_room = true;
                 }
-                // Their percentages count from the width that is being measured, so they add nothing.
+                // Their percentages count from the width being measured, so they add nothing.
                 let child_edges = resolve_edges(child_style, 0.0, mode, dir);
                 let outer_pb = logical_inline_extent(&child_edges);
                 let margin = child_edges.logical.margin;
@@ -422,24 +423,27 @@ mod inner {
         let mark = ctx.fragments.mark();
         let oof_mark = ctx.oof_candidates.len();
         ctx.ignored_column_fill = false;
-        ctx.column_trial = Some((box_id, f32::INFINITY));
+        let mut trial = ColumnTrial { box_id, height: f32::INFINITY, too_low: 0.0 };
+        ctx.column_trial = Some(trial);
         let mut fragment = layout_block_inner(ctx, box_id, space, exclusions, None).0;
         ctx.column_trial = None;
-        let mut tried = f32::INFINITY;
         for _ in 0..MAX_COLUMN_TRIALS {
             let height = match around_columns(ctx, fragment) {
                 height if height > 0.0 => height,
                 _ if std::mem::take(&mut ctx.ignored_column_fill) => f32::NEG_INFINITY,
                 _ => break,
             };
-            if (height - tried).abs() < 1.0 / 32.0 {
+            if (height - trial.height).abs() < 1.0 / 32.0 {
                 break;
             }
-            tried = height;
+            if height > trial.height {
+                trial.too_low = trial.too_low.max(trial.height);
+            }
+            trial.height = height;
             ctx.fragments.rollback(mark);
             ctx.oof_candidates.truncate(oof_mark);
             forget_layouts(ctx, box_id);
-            ctx.column_trial = Some((box_id, height));
+            ctx.column_trial = Some(trial);
             fragment = layout_block_inner(ctx, box_id, space, exclusions, None).0;
             ctx.column_trial = None;
         }
@@ -713,7 +717,7 @@ mod inner {
         let own_padding = physical_edges_to_logical(edges_to_physical(padding), mode, box_dir);
         let content_block_origin = edges.logical.border.block_start + own_padding.block_start;
         let column_block = match ctx.column_trial {
-            Some((id, height)) if id == box_id => Some(height).filter(|height| height.is_finite()),
+            Some(trial) if trial.box_id == box_id => Some(trial.height).filter(|height| height.is_finite()),
             _ => explicit_content,
         };
         let mut walker = Walker {
@@ -824,7 +828,7 @@ mod inner {
             (block, space.fragmentainer_offset.rem_euclid(block.max(1.0)))
         });
         let is_measured = multicol_spec.is_some() && style.column_fill() != ColumnFill::Balance
-            && ctx.column_trial.is_some_and(|(id, height)| id != box_id && height == f32::INFINITY);
+            && ctx.column_trial.is_some_and(|trial| trial.box_id != box_id && trial.height == f32::INFINITY);
         ctx.ignored_column_fill |= is_measured;
         let fill = if is_measured { ColumnFill::Balance } else { style.column_fill() };
         let multicol_height = multicol_spec.map(|spec| {
@@ -838,12 +842,13 @@ mod inner {
                 fill,
                 spec,
                 explicit_content.map(|height| (height - legend_inset).max(0.0)),
-                pending.sum(),
+                cursor - legend_inset + pending.sum(),
                 (min_h - legend_inset).max(0.0),
                 (max_h - legend_inset).max(0.0),
                 content_origin_x,
                 content_origin_y + legend_inset,
                 fragmentainer,
+                ctx.column_trial.filter(|trial| trial.box_id == box_id),
             );
             height + legend_inset
         });

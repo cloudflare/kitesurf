@@ -41,6 +41,7 @@ use crate::round_grid::LAYOUT_UNIT;
 use crate::style_extract::{BoxStyle, DisplayMode, ListStyleType, OverflowMode, PositionKind};
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 use measure_cache::Question;
+use multicol::ColumnTrial;
 
 const MAX_FLEX_SCRATCH_DEPTH: usize = 16;
 
@@ -99,8 +100,7 @@ pub struct LayoutCtx<'a> {
     flex_scratch_pool: Vec<flex::FlexScratch>,
     /// Anchor names of the box tree, built on the first anchor query of a pass.
     pub(crate) anchors: std::cell::OnceCell<anchor::AnchorMap>,
-    /// A multi-column box laid out again, and the column height its content is laid out for.
-    pub(crate) column_trial: Option<(BoxId, f32)>,
+    pub(crate) column_trial: Option<ColumnTrial>,
     /// Whether that layout balanced columns that ask to be filled one after the other.
     pub(crate) ignored_column_fill: bool,
     /// Columns of tables measured or laid out in this pass, by table and inputs.
