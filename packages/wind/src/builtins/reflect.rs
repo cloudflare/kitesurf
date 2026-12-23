@@ -749,7 +749,7 @@ fn decimal_key(vm: &mut Vm, index: u32) -> Value {
     }
     Value::from_string(vm.heap.strings.intern_latin1(&digits[start..]))
 }
-pub(crate) fn object_get_proto(
+pub fn object_get_proto(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
