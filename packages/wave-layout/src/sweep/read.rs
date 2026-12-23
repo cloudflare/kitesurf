@@ -228,6 +228,30 @@ impl<'a> ReadStyles<'a> {
         }
         Some(&self.styles.get(id).style)
     }
+
+    pub(super) fn style_index(&self, record: u32) -> Option<usize> {
+        let id = *self.ids.get(record as usize)?;
+        if id == u32::MAX {
+            return None;
+        }
+        Some(if id & EXTRA != 0 {
+            self.styles.len() + (id & !EXTRA) as usize
+        } else {
+            id as usize
+        })
+    }
+
+    pub(super) fn style_count(&self) -> usize {
+        self.styles.len() + self.extra.len()
+    }
+
+    pub(super) fn style_at(&self, index: usize) -> Option<&BoxStyle> {
+        if index < self.styles.len() {
+            Some(&self.styles.get(index as u32).style)
+        } else {
+            self.extra.get(index - self.styles.len())
+        }
+    }
 }
 
 fn text_style(base: &BoxStyle) -> BoxStyle {
@@ -287,6 +311,18 @@ impl<'a> RecordView<'a> {
 
     pub(super) fn style(&self, record: u32) -> Option<&BoxStyle> {
         self.styles.style(record)
+    }
+
+    pub(super) fn style_index(&self, record: u32) -> Option<usize> {
+        self.styles.style_index(record)
+    }
+
+    pub(super) fn style_count(&self) -> usize {
+        self.styles.style_count()
+    }
+
+    pub(super) fn style_at(&self, index: usize) -> Option<&BoxStyle> {
+        self.styles.style_at(index)
     }
 
     pub(crate) fn first_piece(&self, node: NodeId) -> Option<RecordPiece> {

@@ -115,9 +115,9 @@ impl<'a, 't> ScrollView<'a, 't> {
         view: RecordView<'a>,
         mut finder: LineFinder<'t>,
     ) -> Self {
-        let mut styles = Styles::new(doc);
-        let mut band = Band::default();
-        let ink = InkAnswers::new(doc, records, view, &mut styles, &mut finder, &mut band);
+        let styles = Styles::new(doc);
+        let band = Band::default();
+        let ink = InkAnswers::new(doc, records, view, &mut finder);
         Self {
             doc,
             records,
@@ -796,6 +796,10 @@ impl<'a, 't> ScrollView<'a, 't> {
 
     pub(crate) fn ink_bytes(&self) -> usize {
         self.ink.bytes()
+    }
+
+    pub(crate) fn ink_refused(&self) -> u32 {
+        self.ink.refused()
     }
 
     pub(crate) fn scroll_overflow(&mut self, piece: RecordPiece) -> Option<PhysicalSize> {

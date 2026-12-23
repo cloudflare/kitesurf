@@ -122,7 +122,10 @@ struct InkStats {
     larger: u32,
     smaller: u32,
     big: u32,
+    refused: u32,
     bytes: usize,
+    median_larger: f32,
+    p99_larger: f32,
     examples: Vec<String>,
 }
 
@@ -427,9 +430,11 @@ fn compare(
     let own = own_blocks(records, index);
     let mut tallies = Tallies::new();
     let mut ink_stats = InkStats {
+        refused: scroll_view.ink_refused(),
         bytes: scroll_view.ink_bytes(),
         ..InkStats::default()
     };
+    let mut larger_values: Vec<f32> = Vec::new();
     for &(id, node) in &own {
         let name = doc
             .element(node)
@@ -565,7 +570,9 @@ fn compare(
                     bigger = (ours.x - expected.x)
                         .max(ours.y - expected.y)
                         .max((ours.x + ours.width) - (expected.x + expected.width))
-                        .max((ours.y + ours.height) - (expected.y + expected.height));
+                        .max((ours.y + ours.height) - (expected.y + expected.height))
+                        .max(0.0);
+                    larger_values.push(bigger);
                     if bigger > 32.0 {
                         ink_stats.big += 1;
                     }
@@ -628,6 +635,12 @@ fn compare(
             show_size(expected.unwrap_or_default())
         )
     });
+    larger_values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    if !larger_values.is_empty() {
+        ink_stats.median_larger = larger_values[larger_values.len() / 2];
+        ink_stats.p99_larger =
+            larger_values[(larger_values.len() * 99 / 100).min(larger_values.len() - 1)];
+    }
     let mut report = String::from("{");
     let _ = write!(
         report,
@@ -638,14 +651,17 @@ fn compare(
     report.push_str(&tallies.json());
     let _ = write!(
         report,
-        ",\"ink_stats\":{{\"asked\":{},\"answered\":{},\"equal\":{},\"larger\":{},\"smaller\":{},\"big\":{},\"bytes\":{},\"examples\":{:?}}}",
+        ",\"ink_stats\":{{\"asked\":{},\"answered\":{},\"equal\":{},\"larger\":{},\"smaller\":{},\"big\":{},\"refused\":{},\"bytes\":{},\"medianLarger\":{},\"p99Larger\":{},\"examples\":{:?}}}",
         ink_stats.asked,
         ink_stats.answered,
         ink_stats.equal,
         ink_stats.larger,
         ink_stats.smaller,
         ink_stats.big,
+        ink_stats.refused,
         ink_stats.bytes,
+        ink_stats.median_larger,
+        ink_stats.p99_larger,
         ink_stats.examples
     );
     report.push('}');
