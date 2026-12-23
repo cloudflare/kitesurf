@@ -7,6 +7,8 @@
 //! Nothing in the product uses it yet: `probe` compares it with the engine that does the layout.
 
 mod content;
+mod flex;
+mod flex_probe;
 mod flow;
 mod island;
 mod probe;
@@ -14,4 +16,5 @@ mod record;
 mod styles;
 mod walk;
 
+pub use flex_probe::flex_probe;
 pub use probe::SweepProbe;

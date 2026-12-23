@@ -1,0 +1,304 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Compare the flex kernel with live placements. Trials use separate fragments and caches.
+
+use std::collections::BTreeMap;
+use wave_dom::Document;
+use wave_text::TextContext;
+use super::flex::{Container, ItemSize, ItemSizes, Refusal, Scratch};
+use super::island::OldLayout;
+use crate::box_tree::{BoxKind, BoxNode};
+use crate::context::ConstraintSpace;
+use crate::fc::flex::helpers::{
+    effective_align, is_oof, item_child_space, measure_space_cfg, notices_height,
+    set_item_block_basis,
+};
+use crate::fc::flex::Cfg;
+use crate::fc::LayoutCtx;
+use crate::fragment::{FragmentTree, LayoutCache};
+use crate::geometry::{Direction, PhysicalRect, WritingMode};
+use crate::style_extract::{AlignValue, BoxStyle, FlexDirection};
+use crate::{BoxId, FragmentId, LayoutEngine};
+
+struct Child<'a> {
+    id: BoxId,
+    node: &'a BoxNode,
+    style: &'a BoxStyle,
+}
+
+struct Answers<'a, 'b> {
+    ctx: &'a mut LayoutCtx<'b>,
+    children: &'a [Child<'a>],
+    cfg: Cfg<'a>,
+    intrinsic: usize,
+    at: usize,
+}
+
+impl ItemSizes for Answers<'_, '_> {
+    fn style(&self, item: usize) -> &BoxStyle {
+        self.children[item].style
+    }
+
+    fn intrinsic(&mut self, item: usize, stretch: Option<f32>) -> (f32, f32) {
+        self.intrinsic += 1;
+        let child = &self.children[item];
+        let mut space = measure_space_cfg(&self.cfg);
+        if let Some(height) = stretch {
+            space.pct_block = stretch;
+            space.fixed_block = stretch;
+            space.available.block = height;
+        }
+        set_item_block_basis(
+            &mut space,
+            child.node.kind,
+            child.style,
+            self.cfg.content_block,
+            stretch,
+        );
+        space.ignore_preferred_inline = true;
+        let sizes = self.ctx.measure_intrinsic(child.id, &space);
+        (sizes.min_content, sizes.max_content)
+    }
+
+    fn at(&mut self, item: usize, inline: f32, block: Option<f32>) -> ItemSize {
+        self.at += 1;
+        let child = &self.children[item];
+        let mut space = item_child_space(
+            self.ctx,
+            &self.cfg,
+            child.id,
+            inline,
+            block.unwrap_or(0.0),
+            block.is_some(),
+        );
+        space.definite_block = block.is_some() && child.style.height.is_auto();
+        let m = self.ctx.probe(child.id, &space);
+        let mode = self.cfg.style.writing_mode;
+        ItemSize {
+            block: m.block_size(mode),
+            first: m.block_baseline(mode, false),
+            last: m.block_baseline(mode, true),
+        }
+    }
+
+    fn notices_height(&self, item: usize, given: bool) -> bool {
+        notices_height(self.ctx, &self.cfg, self.children[item].id, given)
+    }
+}
+
+#[derive(Default)]
+struct Report {
+    handled: usize,
+    equal: usize,
+    items: usize,
+    intrinsic: usize,
+    at: usize,
+    refused: BTreeMap<Refusal, usize>,
+    differences: Vec<String>,
+}
+
+fn values(rect: PhysicalRect) -> [f32; 4] {
+    [rect.x, rect.y, rect.width, rect.height]
+}
+
+impl Report {
+    fn difference(&mut self, id: FragmentId, message: impl FnOnce() -> String) {
+        if self.differences.len() < 5 {
+            self.differences
+                .push(format!("fragment {}: {}", id.index(), message()));
+        }
+    }
+
+    fn json(self) -> String {
+        let containers = self.handled + self.refused.values().sum::<usize>();
+        let reasons = self
+            .refused
+            .iter()
+            .map(|(k, v)| format!("\"{k:?}\":{v}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let per = |n: usize| n as f64 / self.items.max(1) as f64;
+        format!("{{\"containers\":{containers},\"handled\":{},\"equal\":{},\"items\":{},\"intrinsic\":{},\"at\":{},\"intrinsicPerItem\":{},\"atPerItem\":{},\"refusals\":{{{reasons}}},\"differences\":{:?}}}", self.handled, self.equal, self.items, self.intrinsic, self.at, per(self.intrinsic), per(self.at), self.differences)
+    }
+}
+
+fn receives_height(old: OldLayout<'_>, node: &BoxNode, style: &BoxStyle) -> bool {
+    if style.height.resolve(None).is_some() {
+        return true;
+    }
+    let Some(parent) = node.parent.and_then(|id| old.boxes.get(id)) else {
+        return false;
+    };
+    let p = old.boxes.style_by_id(parent.style_id);
+    if parent.kind != BoxKind::Flex {
+        return false;
+    }
+    if matches!(
+        p.flex_direction,
+        FlexDirection::Column | FlexDirection::ColumnReverse
+    ) {
+        return p.height.resolve(None).is_some() || style.flex_basis.resolve(None).is_some();
+    }
+    effective_align(style.align_self, p.align_items) == AlignValue::Stretch
+        && style.height.is_auto()
+        && !style.margin[0].is_auto()
+        && !style.margin[2].is_auto()
+}
+
+#[derive(Default)]
+struct Probe<'a> {
+    children: Vec<Child<'a>>,
+    scratch: Scratch,
+    report: Report,
+}
+
+impl<'a> Probe<'a> {
+    fn compare(
+        &mut self,
+        old: OldLayout<'a>,
+        ctx: &mut LayoutCtx<'_>,
+        id: FragmentId,
+        space: &ConstraintSpace,
+    ) -> Result<(), Refusal> {
+        let fragment = old.fragments.get(id).ok_or(Refusal::Missing)?;
+        let node = old.boxes.get(fragment.box_id).ok_or(Refusal::Missing)?;
+        let style = old.boxes.style_by_id(node.style_id);
+        self.children.clear();
+        for child in old.boxes.children(fragment.box_id) {
+            let node = old.boxes.get(child).ok_or(Refusal::Missing)?;
+            let s = old.boxes.style_by_id(node.style_id);
+            if is_oof(s) {
+                return Err(Refusal::Positioned);
+            }
+            if matches!(
+                node.kind,
+                BoxKind::Replaced | BoxKind::Table | BoxKind::AnonymousTableWrapper
+            ) || old.boxes.meta_of(node).aspect_ratio.is_some()
+            {
+                return Err(Refusal::SpecialItem);
+            }
+            self.children.push(Child {
+                id: child,
+                node,
+                style: s,
+            });
+        }
+        self.children.sort_by_key(|c| c.style.order);
+        let rect = old.exact_rect(id).ok_or(Refusal::Missing)?;
+        let p = fragment.padding(old.fragments);
+        let b = fragment.border(old.fragments);
+        let edges = p.top + p.bottom + b.top + b.bottom;
+        let inline = (rect.width - (p.right + p.left + b.right + b.left)).max(0.0);
+        let block = receives_height(old, node, style).then_some((rect.height - edges).max(0.0));
+        let container = Container {
+            style,
+            inline,
+            block,
+            origin: (b.left + p.left, b.top + p.top),
+            edges,
+        };
+        let cfg = Cfg {
+            style,
+            space,
+            is_row: true,
+            main_reverse: false,
+            cross_reverse: false,
+            content_inline: inline,
+            content_block: block,
+            content_origin_block: container.origin.1,
+            main_gap: style.column_gap.resolve(inline),
+            is_grown: false,
+        };
+        let mut answers = Answers {
+            ctx,
+            children: &self.children,
+            cfg,
+            intrinsic: 0,
+            at: 0,
+        };
+        let result = container.layout(self.children.len(), &mut answers, &mut self.scratch)?;
+        let report = &mut self.report;
+        report.handled += 1;
+        report.items += self.children.len();
+        report.intrinsic += answers.intrinsic;
+        report.at += answers.at;
+        let expected = [
+            Some(rect.height),
+            fragment.first_baseline(),
+            fragment.last_baseline(),
+        ];
+        let got = [Some(result.block), result.first, result.last];
+        let bits = |v: Option<f32>| v.map(f32::to_bits);
+        let mut equal = expected.map(bits) == got.map(bits);
+        if !equal {
+            report.difference(id, || {
+                format!("height/first/last {got:?} expected {expected:?}")
+            });
+        }
+        let mut placed = old.fragments.children(id).filter_map(|fid| {
+            let child = old.fragments.get(fid)?;
+            if old.boxes.style(child.box_id).is_some_and(is_oof) {
+                return None;
+            }
+            Some((child.box_id, old.exact_rect(fid)))
+        });
+        for (child, actual) in self.children.iter().zip(&self.scratch.rects) {
+            let expected = placed
+                .next()
+                .filter(|(box_id, _)| *box_id == child.id)
+                .and_then(|(_, rect)| rect)
+                .map(values);
+            let got = values(*actual);
+            if expected.map(|r| r.map(f32::to_bits)) != Some(got.map(f32::to_bits)) {
+                equal = false;
+                report.difference(id, || {
+                    format!("item {} {got:?} expected {expected:?}", child.id.index())
+                });
+            }
+        }
+        if placed.next().is_some() || self.children.len() != self.scratch.rects.len() {
+            equal = false;
+            report.difference(id, || "item count differs".into());
+        }
+        report.equal += usize::from(equal);
+        Ok(())
+    }
+}
+
+/// Check every flex placement reachable from the finished layout root.
+pub fn flex_probe(engine: &LayoutEngine, doc: &Document, text: &mut TextContext) -> String {
+    let old = OldLayout {
+        boxes: &engine.boxes,
+        fragments: &engine.fragments,
+        backup: &engine.round_backup,
+    };
+    let mut fragments = FragmentTree::new();
+    let mut cache = LayoutCache::new();
+    let mut ctx = LayoutCtx::new(Some(doc), old.boxes, text, &mut fragments, &mut cache);
+    let mut space = ConstraintSpace::for_viewport(
+        doc.viewport().width,
+        doc.viewport().height,
+        WritingMode::HorizontalTb,
+        Direction::Ltr,
+        doc.is_quirks_mode(),
+    );
+    space.pct_block = None;
+    space.fixed_block = None;
+    let mut probe = Probe::default();
+    let mut stack: Vec<_> = old.fragments.root().into_iter().collect();
+    while let Some(id) = stack.pop() {
+        stack.extend(old.fragments.children(id));
+        let Some(node) = old.fragments.get(id).and_then(|f| old.boxes.get(f.box_id)) else {
+            continue;
+        };
+        if node.kind != BoxKind::Flex {
+            continue;
+        }
+        if let Err(reason) = probe.compare(old, &mut ctx, id, &space) {
+            *probe.report.refused.entry(reason).or_default() += 1;
+        }
+    }
+    probe.report.json()
+}

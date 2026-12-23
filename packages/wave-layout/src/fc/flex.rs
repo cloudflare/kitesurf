@@ -22,25 +22,25 @@ use crate::{BoxId, FragmentId};
 
 type Ctx<'a> = LayoutCtx<'a>;
 type E4 = [f32; 4];
-const EPS: f32 = 1e-4;
+pub(crate) const EPS: f32 = 1e-4;
 
 #[rustfmt::skip]
 #[derive(Clone, Copy, Debug)]
-struct Item {
-    box_id: BoxId, pad: E4, border: E4, main_pb: f32, cross_pb: f32,
-    main_margin: [Option<f32>; 2], cross_margin: [Option<f32>; 2],
-    base: f32, hyp: f32, min_main: f32, max_main: f32, min_cross: f32, max_cross: f32,
-    grow: f32, shrink: f32, target: f32, cross: f32, cross_prop: Option<f32>, ratio: Option<f32>,
-    frag: Option<FragmentId>, frozen: bool, violation: f32, align_self: AlignValue,
-    border_main: f32, border_cross: f32, baseline: f32, last_baseline: f32, cross_pre: f32,
-    block_offset: f32, cross_auto: bool, main_definite: bool, ortho_cross: Option<f32>,
-    tried: Tried, keeps_own: bool, waiting: (usize, usize),
+pub(crate) struct Item {
+    pub(crate) box_id: BoxId, pub(crate) pad: E4, pub(crate) border: E4, pub(crate) main_pb: f32, pub(crate) cross_pb: f32,
+    pub(crate) main_margin: [Option<f32>; 2], pub(crate) cross_margin: [Option<f32>; 2],
+    pub(crate) base: f32, pub(crate) hyp: f32, pub(crate) min_main: f32, pub(crate) max_main: f32, pub(crate) min_cross: f32, pub(crate) max_cross: f32,
+    pub(crate) grow: f32, pub(crate) shrink: f32, pub(crate) target: f32, pub(crate) cross: f32, pub(crate) cross_prop: Option<f32>, pub(crate) ratio: Option<f32>,
+    pub(crate) frag: Option<FragmentId>, pub(crate) frozen: bool, pub(crate) violation: f32, pub(crate) align_self: AlignValue,
+    pub(crate) border_main: f32, pub(crate) border_cross: f32, pub(crate) baseline: f32, pub(crate) last_baseline: f32, pub(crate) cross_pre: f32,
+    pub(crate) block_offset: f32, pub(crate) cross_auto: bool, pub(crate) main_definite: bool, pub(crate) ortho_cross: Option<f32>,
+    pub(crate) tried: Tried, pub(crate) keeps_own: bool, pub(crate) waiting: (usize, usize),
 }
 
 /// What a trial layout at the height of the content found: the height of the border box, and where
 /// it was. A trial that is still there can become the layout of the item.
 #[derive(Clone, Copy, Debug, Default)]
-struct Tried {
+pub(crate) struct Tried {
     own: Option<f32>,
     abs_block_y: f32,
     trial: Option<Trial>,
@@ -48,9 +48,9 @@ struct Tried {
 
 #[rustfmt::skip]
 #[derive(Clone, Debug, Default)]
-struct Line {
-    start: usize, end: usize, cross: f32, origin: f32, baseline: f32, has_baseline: bool,
-    last_baseline: f32, has_last_baseline: bool, main_size: f32,
+pub(crate) struct Line {
+    pub(crate) start: usize, pub(crate) end: usize, pub(crate) cross: f32, pub(crate) origin: f32, pub(crate) baseline: f32, pub(crate) has_baseline: bool,
+    pub(crate) last_baseline: f32, pub(crate) has_last_baseline: bool, pub(crate) main_size: f32,
 }
 
 /// Reusable per-container flex scratch buffers pooled on [`LayoutCtx`].
@@ -71,12 +71,12 @@ impl FlexScratch {
 }
 
 #[rustfmt::skip]
-struct Cfg<'a> {
-    style: &'a BoxStyle, space: &'a ConstraintSpace, is_row: bool, main_reverse: bool,
-    cross_reverse: bool, content_inline: f32, content_block: Option<f32>,
-    content_origin_block: f32, main_gap: f32,
+pub(crate) struct Cfg<'a> {
+    pub(crate) style: &'a BoxStyle, pub(crate) space: &'a ConstraintSpace, pub(crate) is_row: bool, pub(crate) main_reverse: bool,
+    pub(crate) cross_reverse: bool, pub(crate) content_inline: f32, pub(crate) content_block: Option<f32>,
+    pub(crate) content_origin_block: f32, pub(crate) main_gap: f32,
     /// The container itself is only grown, so percentages of its items have no height to refer to.
-    is_grown: bool,
+    pub(crate) is_grown: bool,
 }
 
 fn measure_space(
@@ -736,7 +736,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
 }
 
 #[rustfmt::skip]
-mod helpers {
+pub(crate) mod helpers {
     use super::*;
 
     pub(super) fn resolve_item(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, running_col_y: &mut f32, items: &mut Vec<Item>) {
@@ -928,7 +928,7 @@ mod helpers {
 
     /// The content size of an item that stretches to the definite cross size of a row. Only a
     /// container with a single line knows that size before its lines are laid out.
-    pub(super) fn stretched_row_cross(container: &BoxStyle, item: &BoxStyle, content_block: Option<f32>, cross_pb: f32, cross_margin: [Option<f32>; 2]) -> Option<f32> {
+    pub(crate) fn stretched_row_cross(container: &BoxStyle, item: &BoxStyle, content_block: Option<f32>, cross_pb: f32, cross_margin: [Option<f32>; 2]) -> Option<f32> {
         let content = (content_block? - cross_pb - margin_sum(cross_margin)).max(0.0);
         let (size, min, max) = if container.writing_mode.is_vertical() {
             (item.width, item.min_width, item.max_width)
@@ -947,7 +947,7 @@ mod helpers {
 
     /// Percentages below a flex item need its own height while its width is measured. Grids and
     /// tables would hand that height on to items of any height, so their space stays as it is.
-    pub(super) fn set_item_block_basis(space: &mut ConstraintSpace, kind: BoxKind, item: &BoxStyle, content_block: Option<f32>, stretched: Option<f32>) {
+    pub(crate) fn set_item_block_basis(space: &mut ConstraintSpace, kind: BoxKind, item: &BoxStyle, content_block: Option<f32>, stretched: Option<f32>) {
         let vertical = space.writing_mode.is_vertical();
         let block_style = if vertical { item.width } else { item.height };
         let container_block = content_block.or(space.pct_block);
@@ -1035,7 +1035,7 @@ mod helpers {
 
     /// Whether the item notices the difference between its trial layout and the one that it would
     /// get. The first has no height, and the second has the same one if `is_given` says so.
-    fn notices_height(ctx: &Ctx<'_>, cfg: &Cfg<'_>, id: BoxId, is_given: bool) -> bool {
+    pub(crate) fn notices_height(ctx: &Ctx<'_>, cfg: &Cfg<'_>, id: BoxId, is_given: bool) -> bool {
         #[cfg(test)]
         {
             if crate::fc::given_height::ALWAYS_NOTICED.get() { return true; }
@@ -1103,7 +1103,7 @@ mod helpers {
         space
     }
 
-    pub(super) fn build_lines(items: &[Item], wrap: FlexWrap, definite: bool, container_main: f32, gap: f32, lines: &mut Vec<Line>) {
+    pub(crate) fn build_lines(items: &[Item], wrap: FlexWrap, definite: bool, container_main: f32, gap: f32, lines: &mut Vec<Line>) {
         if items.is_empty() { return; }
         if !definite || wrap == FlexWrap::NoWrap {
             lines.push(Line { start: 0, end: items.len(), ..Line::default() });
@@ -1123,7 +1123,7 @@ mod helpers {
         if start < items.len() { lines.push(Line { start, end: items.len(), ..Line::default() }); }
     }
 
-    pub(super) fn flex_line(items: &mut [Item], start: usize, end: usize, container_main: f32, gap: f32) {
+    pub(crate) fn flex_line(items: &mut [Item], start: usize, end: usize, container_main: f32, gap: f32) {
         let count = end - start;
         let gaps = gap * count.saturating_sub(1) as f32;
         let sum_hyp = (start..end).map(|i| outer_main(&items[i], items[i].hyp)).sum::<f32>() + gaps;
@@ -1189,10 +1189,10 @@ mod helpers {
 
     pub(super) fn freeze_all(items: &mut [Item], start: usize, end: usize) { for item in &mut items[start..end] { item.frozen = true; } }
     pub(super) fn outer_main(item: &Item, content: f32) -> f32 { content + item.main_pb + margin_sum(item.main_margin) }
-    pub(super) fn line_hyp_extent(items: &[Item], start: usize, end: usize, gap: f32) -> f32 {
+    pub(crate) fn line_hyp_extent(items: &[Item], start: usize, end: usize, gap: f32) -> f32 {
         (start..end).map(|i| outer_main(&items[i], items[i].hyp)).sum::<f32>() + gap * (end - start).saturating_sub(1) as f32
     }
-    pub(super) fn line_extent(items: &[Item], start: usize, end: usize, gap: f32) -> f32 {
+    pub(crate) fn line_extent(items: &[Item], start: usize, end: usize, gap: f32) -> f32 {
         (start..end).map(|i| outer_main(&items[i], items[i].target)).sum::<f32>() + gap * (end - start).saturating_sub(1) as f32
     }
 
@@ -1211,9 +1211,9 @@ mod helpers {
     #[derive(Clone, Copy, PartialEq)]
     pub(super) enum AlignSide { Start, End }
     #[derive(Clone, Copy)]
-    pub(super) struct AxisCtx {
-        pub(super) is_inline: bool, pub(super) reverse: bool, pub(super) mode: WritingMode,
-        pub(super) dir: Direction, pub(super) item_mode: WritingMode, pub(super) item_dir: Direction,
+    pub(crate) struct AxisCtx {
+        pub(crate) is_inline: bool, pub(crate) reverse: bool, pub(crate) mode: WritingMode,
+        pub(crate) dir: Direction, pub(crate) item_mode: WritingMode, pub(crate) item_dir: Direction,
     }
     pub(super) fn inline_start_side(mode: WritingMode, dir: Direction) -> PhysSide {
         match (mode, dir) {
@@ -1282,7 +1282,7 @@ mod helpers {
         !matches!(axis_side(align, ctx), Some(AlignSide::End))
     }
 
-    pub(super) fn assign_column_offsets(items: &mut [Item], lines: &[Line], justify_content: (AlignValue, bool), container_main: f32, gap: f32, main_reverse: bool, mode: WritingMode, dir: Direction) {
+    pub(crate) fn assign_column_offsets(items: &mut [Item], lines: &[Line], justify_content: (AlignValue, bool), container_main: f32, gap: f32, main_reverse: bool, mode: WritingMode, dir: Direction) {
         let ctx = AxisCtx { is_inline: false, reverse: main_reverse, mode, dir, item_mode: mode, item_dir: dir };
         for line in lines {
             let count = line.end - line.start;
@@ -1310,11 +1310,11 @@ mod helpers {
         is_safe || matches!(align, AlignValue::SpaceAround | AlignValue::SpaceEvenly)
     }
 
-    pub(super) fn aligns_safely(own: &BoxStyle, container: &BoxStyle) -> bool {
+    pub(crate) fn aligns_safely(own: &BoxStyle, container: &BoxStyle) -> bool {
         if own.align_self == AlignValue::Auto { container.align_items_safe() } else { own.align_self_safe() }
     }
 
-    pub(super) fn align_lines(lines: &mut [Line], rule: (AlignValue, bool), container_cross: f32, gap: f32, wrap: FlexWrap, ctx: AxisCtx) {
+    pub(crate) fn align_lines(lines: &mut [Line], rule: (AlignValue, bool), container_cross: f32, gap: f32, wrap: FlexWrap, ctx: AxisCtx) {
         let align = rule.0;
         if lines.is_empty() { return; }
         if wrap == FlexWrap::NoWrap { lines[0].origin = 0.0; return; }
@@ -1348,7 +1348,7 @@ mod helpers {
             _ => (side_offset(axis_side(align, ctx).unwrap_or(AlignSide::Start), ctx.reverse, free), 0.0),
         }
     }
-    pub(super) fn align_offset((align, is_safe): (AlignValue, bool), free: f32, line_baseline: f32, margin_start: f32, baseline: f32, has_baseline: bool, ctx: AxisCtx) -> f32 {
+    pub(crate) fn align_offset((align, is_safe): (AlignValue, bool), free: f32, line_baseline: f32, margin_start: f32, baseline: f32, has_baseline: bool, ctx: AxisCtx) -> f32 {
         match align {
             AlignValue::Baseline | AlignValue::LastBaseline if has_baseline => line_baseline - margin_start - baseline,
             _ if is_safe && free < 0.0 => side_offset(AlignSide::Start, ctx.reverse, free),
@@ -1356,16 +1356,16 @@ mod helpers {
             _ => side_offset(axis_side(align, ctx).unwrap_or(AlignSide::Start), ctx.reverse, free),
         }
     }
-    pub(super) fn effective_align(self_align: AlignValue, items_align: AlignValue) -> AlignValue {
+    pub(crate) fn effective_align(self_align: AlignValue, items_align: AlignValue) -> AlignValue {
         let value = match self_align { AlignValue::Auto => items_align, other => other };
         match value { AlignValue::Auto | AlignValue::Normal => AlignValue::Stretch, other => other }
     }
-    pub(super) fn aligns_by_baseline(item: &Item, align: AlignValue) -> bool {
+    pub(crate) fn aligns_by_baseline(item: &Item, align: AlignValue) -> bool {
         matches!(align, AlignValue::Baseline | AlignValue::LastBaseline)
             && item.cross_margin[0].is_some()
             && item.cross_margin[1].is_some()
     }
-    pub(super) fn is_oof(style: &BoxStyle) -> bool { matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) }
+    pub(crate) fn is_oof(style: &BoxStyle) -> bool { matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) }
 
     pub(super) fn take_flex_oof(
         ctx: &mut Ctx<'_>, box_id: BoxId, style: &BoxStyle, oof_mark: usize,
@@ -1410,7 +1410,7 @@ mod helpers {
         PhysicalSize { width: width.max(border_rect.width), height: height.max(border_rect.height) }
     }
 
-    pub(super) fn measure_space_cfg(cfg: &Cfg<'_>) -> ConstraintSpace {
+    pub(crate) fn measure_space_cfg(cfg: &Cfg<'_>) -> ConstraintSpace {
         measure_space(cfg.space, cfg.content_inline.max(0.0), cfg.content_inline.max(0.0))
     }
 
@@ -1424,7 +1424,7 @@ mod helpers {
             is_new_bfc: true, definite_block: false, stretch_collapses: (false, false), quirk_pct_block: false, orthogonal: false, ignore_preferred_inline: false, annotation_space: 0.0, subgrid_cols: None, subgrid_rows: None, subgrid_gaps: None, ..cfg.space.clone()
         }
     }
-    pub(super) fn item_child_space(ctx: &Ctx<'_>, cfg: &Cfg<'_>, box_id: BoxId, inline: f32, block: f32, block_known: bool) -> ConstraintSpace {
+    pub(crate) fn item_child_space(ctx: &Ctx<'_>, cfg: &Cfg<'_>, box_id: BoxId, inline: f32, block: f32, block_known: bool) -> ConstraintSpace {
         let mut cs = child_space(cfg, inline, block, block_known);
         let is_table = ctx.boxes.get(box_id).is_some_and(|node| matches!(node.kind, BoxKind::Table | BoxKind::AnonymousTableWrapper));
         let pct_table = is_table && ctx.boxes.style(box_id).is_some_and(|style| matches!(style.width, LengthPctAuto::Percent(_)) || matches!(style.height, LengthPctAuto::Percent(_)) || matches!(style.width, LengthPctAuto::Calc { pct, .. } if pct != 0.0) || matches!(style.height, LengthPctAuto::Calc { pct, .. } if pct != 0.0));
@@ -1535,7 +1535,7 @@ mod helpers {
             ..OofStaticPosition::default()
         }
     }
-    pub(super) fn relative_offset(style: &BoxStyle, cb_inline: f32, cb_block: Option<f32>) -> (f32, f32) {
+    pub(crate) fn relative_offset(style: &BoxStyle, cb_inline: f32, cb_block: Option<f32>) -> (f32, f32) {
         if style.position != PositionKind::Relative { return (0.0, 0.0); }
         let [top, right, bottom, left] = style.inset;
         let (left, right) = (left.resolve(Some(cb_inline)), right.resolve(Some(cb_inline)));
@@ -1563,14 +1563,14 @@ mod helpers {
         ctx.fragments.set_ink_overflow(frag_id, union_rect(border_local, old_ink));
         ctx.fragments.set_scroll_overflow(frag_id, PhysicalSize { width: old_scroll.width.max(target.width), height: old_scroll.height.max(target.height) });
     }
-    pub(super) fn resolve_len(value: LengthPctAuto, basis: Option<f32>) -> Option<f32> { value.resolve(basis).filter(|v| v.is_finite()) }
-    pub(super) fn resolve_box(value: LengthPctAuto, basis: Option<f32>, pb: f32, sizing: BoxSizing) -> Option<f32> {
+    pub(crate) fn resolve_len(value: LengthPctAuto, basis: Option<f32>) -> Option<f32> { value.resolve(basis).filter(|v| v.is_finite()) }
+    pub(crate) fn resolve_box(value: LengthPctAuto, basis: Option<f32>, pb: f32, sizing: BoxSizing) -> Option<f32> {
         resolve_len(value, basis).map(|v| match sizing { BoxSizing::BorderBox => (v.max(0.0) - pb).max(0.0), BoxSizing::ContentBox => v.max(0.0) })
     }
-    pub(super) fn box_border_size(style: &BoxStyle, value: f32, inset: f32) -> f32 {
+    pub(crate) fn box_border_size(style: &BoxStyle, value: f32, inset: f32) -> f32 {
         match style.box_sizing { BoxSizing::BorderBox => value.max(inset), BoxSizing::ContentBox => value + inset }
     }
-    pub(super) fn clamp_size(value: f32, min: f32, max: f32) -> f32 { value.max(min).min(max.max(min)) }
+    pub(crate) fn clamp_size(value: f32, min: f32, max: f32) -> f32 { value.max(min).min(max.max(min)) }
     pub(super) fn clamp_border(value: f32, min: Option<f32>, max: Option<f32>, floor: f32) -> f32 {
         let min = min.unwrap_or(floor).max(floor); value.max(min).min(max.unwrap_or(f32::INFINITY).max(min))
     }
@@ -1578,14 +1578,14 @@ mod helpers {
         let e = PhysicalEdges { top: values[0], right: values[1], bottom: values[2], left: values[3] }.to_logical(mode, dir);
         [e.inline_start, e.inline_end, e.block_start, e.block_end]
     }
-    pub(super) fn logical_margins(values: [Option<f32>; 4], mode: WritingMode, dir: Direction) -> [Option<f32>; 4] {
+    pub(crate) fn logical_margins(values: [Option<f32>; 4], mode: WritingMode, dir: Direction) -> [Option<f32>; 4] {
         let v = PhysicalEdges { top: values[0].unwrap_or(0.0), right: values[1].unwrap_or(0.0), bottom: values[2].unwrap_or(0.0), left: values[3].unwrap_or(0.0) }.to_logical(mode, dir);
         let f = PhysicalEdges { top: flag(values[0]), right: flag(values[1]), bottom: flag(values[2]), left: flag(values[3]) }.to_logical(mode, dir);
         let (va, fa) = ([v.inline_start, v.inline_end, v.block_start, v.block_end], [f.inline_start, f.inline_end, f.block_start, f.block_end]);
         std::array::from_fn(|i| if fa[i] > 0.5 { None } else { Some(va[i]) })
     }
     pub(super) fn flag(value: Option<f32>) -> f32 { if value.is_none() { 1.0 } else { 0.0 } }
-    pub(super) fn margin_sum(margin: [Option<f32>; 2]) -> f32 { margin[0].unwrap_or(0.0) + margin[1].unwrap_or(0.0) }
+    pub(crate) fn margin_sum(margin: [Option<f32>; 2]) -> f32 { margin[0].unwrap_or(0.0) + margin[1].unwrap_or(0.0) }
     pub(super) fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect { PhysicalRect { x, y, width, height } }
     pub(super) fn pe([top, right, bottom, left]: E4) -> PhysicalEdges { PhysicalEdges { top, right, bottom, left } }
     pub(super) fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
