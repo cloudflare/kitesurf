@@ -52,12 +52,6 @@ impl Marks {
             .is_some_and(|byte| byte & ANY != 0)
     }
 
-    pub(super) fn has(&self, index: u32, mark: u8) -> bool {
-        self.bytes
-            .get(index as usize)
-            .is_some_and(|byte| byte & mark != 0)
-    }
-
     fn mark_node(
         &mut self,
         doc: &Document,

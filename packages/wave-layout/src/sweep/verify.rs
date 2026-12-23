@@ -118,10 +118,26 @@ pub(super) fn compare(old: &Records, new: &Records) -> Vec<Difference> {
         old_positioned: group_positioned(old),
         new_positioned: group_positioned(new),
         paragraphs: FxHashMap::default(),
+        positioned_pairs: Vec::new(),
     };
     let old_roots = roots(old);
     let new_roots = roots(new);
     differ.compare_children(&old_roots, &new_roots);
+    let pairs = std::mem::take(&mut differ.positioned_pairs);
+    for (old_index, new_index) in pairs {
+        if differ.full() {
+            break;
+        }
+        let pair = differ
+            .old
+            .positioned
+            .get(old_index as usize)
+            .copied()
+            .zip(differ.new.positioned.get(new_index as usize).copied());
+        if let Some((old, new)) = pair {
+            differ.compare_positioned_record(&old, &new);
+        }
+    }
     differ.out
 }
 
@@ -135,6 +151,8 @@ struct Differ<'a> {
     new_positioned: FxHashMap<u32, Vec<u32>>,
     /// Old paragraph record index to its counterpart in the new result.
     paragraphs: FxHashMap<u32, u32>,
+    /// Positioned records matched to a counterpart, compared once the whole tree is matched.
+    positioned_pairs: Vec<(u32, u32)>,
 }
 
 impl Differ<'_> {
@@ -233,6 +251,9 @@ impl Differ<'_> {
     }
 
     fn compare_block(&mut self, old_index: u32, new_index: u32) {
+        if self.full() {
+            return;
+        }
         let (Some(old), Some(new)) = (
             self.old.blocks.get(old_index).copied(),
             self.new.blocks.get(new_index).copied(),
@@ -339,17 +360,16 @@ impl Differ<'_> {
     }
 
     fn compare_positioned(&mut self, old_block: u32, new_block: u32) {
-        let empty = Vec::new();
         let old_list = self
             .old_positioned
             .get(&old_block)
-            .unwrap_or(&empty)
-            .clone();
+            .cloned()
+            .unwrap_or_default();
         let new_list = self
             .new_positioned
             .get(&new_block)
-            .unwrap_or(&empty)
-            .clone();
+            .cloned()
+            .unwrap_or_default();
         let mut positions: FxHashMap<u32, VecDeque<usize>> = FxHashMap::default();
         for (position, &index) in new_list.iter().enumerate() {
             if let Some(record) = self.new.positioned.get(index as usize) {
@@ -373,10 +393,7 @@ impl Differ<'_> {
             match matched {
                 Some(position) => {
                     used[position] = true;
-                    let new_index = new_list[position];
-                    if let Some(new) = self.new.positioned.get(new_index as usize).copied() {
-                        self.compare_positioned_record(&old, &new);
-                    }
+                    self.positioned_pairs.push((old_index, new_list[position]));
                 }
                 None => {
                     let summary = positioned_summary(&old);
@@ -399,6 +416,9 @@ impl Differ<'_> {
     }
 
     fn compare_positioned_record(&mut self, old: &PositionedRecord, new: &PositionedRecord) {
+        if self.full() {
+            return;
+        }
         let node = old.node;
         self.u32_field(node, "positioned.node", old.node.raw(), new.node.raw());
         let old_paragraph = old.paragraph;

@@ -167,8 +167,9 @@ fn check_records(
     let differences = verify::compare(old, new);
     let n = old.blocks.len() as usize;
     let mut marked = vec![false; n];
+    // A BELOW mark names a changed record below, so a sibling branch's shifts are explained.
     for (index, byte) in marks.marks.bytes.iter().enumerate() {
-        marked[index] = byte & (dirty::DIRTY | dirty::TEXT | dirty::CHILDREN) != 0;
+        marked[index] = *byte != 0;
     }
     let mut ancestor = vec![false; n];
     for index in 0..old.blocks.len() {
@@ -198,10 +199,18 @@ fn check_records(
         }
     }
     let mut missing = Vec::new();
-    let mut changed: FxHashSet<u32> = FxHashSet::default();
+    let mut changed_blocks: FxHashSet<u32> = FxHashSet::default();
+    let mut changed_other: FxHashSet<u32> = FxHashSet::default();
     for difference in &differences {
-        changed.insert(difference.node.raw());
         let index = old_block_of(difference, &marks.index_of, doc);
+        match index {
+            Some(index) => {
+                changed_blocks.insert(index);
+            }
+            None => {
+                changed_other.insert(difference.node.raw());
+            }
+        }
         let explained =
             index.is_some_and(|index| covered(&marked, &ancestor, &descendant, old, index));
         if !explained {
@@ -214,6 +223,7 @@ fn check_records(
             ));
         }
     }
+    let changed = changed_blocks.len() + changed_other.len();
     let (mut any_marks, mut dirty_marks, mut text_marks, mut children_marks, mut below_marks) =
         (0u32, 0u32, 0u32, 0u32, 0u32);
     for &byte in &marks.marks.bytes {
@@ -230,11 +240,10 @@ fn check_records(
         out,
         ",\"marks\":{any_marks},\"dirty\":{dirty_marks},\"text\":{text_marks},\
          \"children\":{children_marks},\"below\":{below_marks},\
-         \"roots\":{},\"counters\":{},\"changed\":{},\"differences\":{},\
+         \"roots\":{},\"counters\":{},\"changed\":{changed},\"differences\":{},\
          \"capped\":{},\"missing\":[",
         marks.marks.roots.len(),
         marks.marks.counters,
-        changed.len(),
         differences.len(),
         differences.len() >= 50,
     );
