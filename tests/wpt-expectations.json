@@ -19772,8 +19772,8 @@
     "reason": "Shadow-DOM gap without a categorized reason yet."
   },
   "/shadow-dom/Element-interface-attachShadow-custom-element.html": {
-    "expected": "FAIL",
-    "reason": "3/6 subtests. attachShadow on a custom element in the \"not yet defined\" state doesn't throw NotSupportedError; also the disabledFeatures check isn't wired to attachShadow."
+    "expected": "PASS",
+    "reason": null
   },
   "/shadow-dom/Element-interface-attachShadow.html": {
     "expected": "FAIL",
@@ -31821,8 +31821,9 @@
     "reason": "2/5 subtests. Kitesurf parses the whole document before any script runs, so the constructor, attributeChangedCallback and connectedCallback all see the parsed attributes and children."
   },
   "/custom-elements/parser/parser-uses-constructed-element.html": {
-    "expected": "FAIL",
-    "reason": "0/2 subtests. The parser keeps its own element instead of the one the constructor returns."
+    "expected": "ERROR",
+    "reason": "0/2 subtests. Kitesurf parses the whole document before scripts run, so elements after customElements.define() are upgraded instead of synchronously constructed by the parser; enforcing AlreadyConstructed and SameValue checks on upgrade now reports TypeError to window.onerror, which testharness turns into a harness ERROR. -- acceptedRegression: the upgrade checks are spec-correct and fix upgrading-parser-created-element.html; the parser limitation is unchanged.",
+    "acceptedRegression": true
   },
   "/custom-elements/parser/parser-uses-registry-of-owner-document.html": {
     "expected": "FAIL",
@@ -31833,8 +31834,8 @@
     "reason": null
   },
   "/custom-elements/range-and-constructors.html": {
-    "expected": "FAIL",
-    "reason": "0/2 subtests. The constructors that cloneContents and extractContents run see no id attribute and miss a descendant."
+    "expected": "PASS",
+    "reason": null
   },
   "/custom-elements/reaction-timing.html": {
     "expected": "PASS",
@@ -31885,8 +31886,8 @@
     "reason": "0/5 subtests. Every case writes into an iframe's document, and iframes run no script (contentDocument.write is missing)."
   },
   "/custom-elements/upgrading/upgrading-parser-created-element.html": {
-    "expected": "FAIL",
-    "reason": "1/6 subtests. Upgrades do not throw when the constructor returns another object or constructs the element twice: there is no SameValue or AlreadyConstructed check."
+    "expected": "PASS",
+    "reason": null
   },
   "/custom-elements/when-defined-reentry-crash.html": {
     "expected": "PASS",
