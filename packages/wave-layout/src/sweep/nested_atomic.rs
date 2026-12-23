@@ -374,6 +374,7 @@ impl Sweep<'_, '_> {
         let id = self.islands.layout.box_id(node).ok_or("missing")?;
         let line_style = &self.styles.get(line_style).style.clone();
         let space = self.atomic_space(line_style, inline, height_basis);
+        self.tally_old("atomic", id, || "leaf".to_string());
         let mut ctx = self.context();
         let mark = ctx.mark();
         ctx.suppress_cache = true;

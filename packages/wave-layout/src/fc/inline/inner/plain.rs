@@ -5,6 +5,7 @@
 //! Heights and baselines of lines that hold only text and inline elements, straight from the DOM.
 //! It makes no boxes, no fragments and no glyphs.
 
+use rustc_hash::FxHashMap;
 use wave_dom::Document;
 use wave_text::TextContext;
 
@@ -93,7 +94,15 @@ pub(crate) struct LineFinder<'t> {
     last_saved: (u32, u32),
     shaper_hits: u64,
     shaper_misses: u64,
+    /// How often each paragraph was prepared for its lines and for its widths, by its first node.
+    /// Only a counted run has them.
+    prepared: Option<Box<FxHashMap<NodeId, [u32; 2]>>>,
+    /// Paragraphs that never got to the quick path: with an out-of-flow box, an atomic, or quirks.
+    guards: [u32; 3],
 }
+
+const FOR_LINES: usize = 0;
+const FOR_WIDTHS: usize = 1;
 
 impl<'t> LineFinder<'t> {
     pub(crate) fn new(text: &'t mut TextContext) -> Self {
@@ -112,6 +121,20 @@ impl<'t> LineFinder<'t> {
             last_saved: (0, 0),
             shaper_hits: 0,
             shaper_misses: 0,
+            prepared: None,
+            guards: [0; 3],
+        }
+    }
+
+    pub(crate) fn count_work(&mut self) {
+        self.prepared = Some(Box::default());
+        self.quick.table.evicted = 0;
+    }
+
+    fn note_prepared(&mut self, nodes: &[NodeId], container: Option<NodeId>, purpose: usize) {
+        let first = nodes.first().copied().or(container);
+        if let (Some(prepared), Some(first)) = (&mut self.prepared, first) {
+            prepared.entry(first).or_default()[purpose] += 1;
         }
     }
 
@@ -123,6 +146,7 @@ impl<'t> LineFinder<'t> {
     /// The lines of a paragraph that has generated text, from the quick path only. `None` when
     /// the quick path refuses it and the caller leaves the paragraph to the old engine.
     pub(crate) fn find_pieces(&mut self, para: Pieces<'_>) -> Option<Lines> {
+        self.note_prepared(para.nodes, para.container, FOR_LINES);
         let (hits, misses) = (
             self.text.shaper.cache_hits(),
             self.text.shaper.cache_misses(),
@@ -205,6 +229,18 @@ impl<'t> LineFinder<'t> {
             let _ = write!(out, "[\"{}\",{}]", name, quick.span_causes[index]);
         }
         out.push(']');
+        let prepared = self.prepared.iter().flat_map(|counts| counts.values());
+        let (mut paragraphs, mut purposes) = (0, [0; 2]);
+        for counts in prepared {
+            paragraphs += 1;
+            purposes[FOR_LINES] += counts[FOR_LINES];
+            purposes[FOR_WIDTHS] += counts[FOR_WIDTHS];
+        }
+        let _ = write!(
+            out,
+            ",\"evicted\":{},\"guards\":{:?},\"paragraphs\":{paragraphs},\"prepared\":{purposes:?}",
+            quick.table.evicted, self.guards,
+        );
         out
     }
 
@@ -286,7 +322,12 @@ impl<'t> LineFinder<'t> {
             self.text.shaper.cache_hits(),
             self.text.shaper.cache_misses(),
         );
+        self.note_prepared(nodes, container, FOR_LINES);
         let quirks = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
+        let guards = [!positioned.is_empty(), atomics.is_some(), quirks];
+        if let Some(guard) = guards.iter().position(|&guard| guard) {
+            self.guards[guard] += 1;
+        }
         let quick = if !quirks && positioned.is_empty() {
             let floats = exclusions
                 .as_mut()
@@ -546,6 +587,7 @@ impl<'t> LineFinder<'t> {
             self.text.shaper.cache_hits(),
             self.text.shaper.cache_misses(),
         );
+        self.note_prepared(nodes, container, FOR_WIDTHS);
         let inline = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
         let result = super::widths::widths(
             &mut self.quick,

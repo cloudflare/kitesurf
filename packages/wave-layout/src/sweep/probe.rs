@@ -45,6 +45,8 @@ pub struct SweepProbe {
     generation: u32,
     /// Width and first stopping point of a run that finished in one step.
     complete: Option<(u32, f32)>,
+    /// What a counted run did, as JSON.
+    work: Option<String>,
 }
 
 fn bits(rect: PhysicalRect) -> [u32; 4] {
@@ -115,6 +117,7 @@ impl SweepProbe {
     }
 
     /// Replay outer islands and answer nested questions live, stopping every `step` pixels.
+    /// With `counted` the work is counted too, which makes the run slower.
     pub fn run(
         &mut self,
         engine: &LayoutEngine,
@@ -124,6 +127,7 @@ impl SweepProbe {
         stops: u32,
         root_width: Option<f32>,
         since: Since<'_>,
+        counted: bool,
     ) {
         let can_keep =
             !matches!(since, Since::Unknown) && self.generation == text.fonts.generation();
@@ -133,6 +137,7 @@ impl SweepProbe {
         if can_keep
             && matches!(since, Since::Unchanged)
             && stops > 0
+            && !counted
             && self
                 .complete
                 .is_some_and(|(old, limit)| old == width && step >= limit)
@@ -166,6 +171,10 @@ impl SweepProbe {
         };
         let mut islands = Islands::replay(old, std::mem::take(&mut self.islands), 0);
         let mut finder = LineFinder::with_widths(text, std::mem::take(&mut self.widths));
+        if counted {
+            self.records.count_work();
+            finder.count_work();
+        }
         let mut bottom = step;
         while self.stops < stops {
             let mut sweep = Sweep::new(
@@ -192,6 +201,10 @@ impl SweepProbe {
             self.state_bytes = self.state_bytes.max(state.bytes());
             bottom += step;
         }
+        self.work = counted.then(|| {
+            let (replayed, own) = (&islands.counts, self.records.tally_json(old));
+            format!("{{\"replayed\":{replayed:?}{own}{}}}", finder.stats_json())
+        });
         self.islands = islands.into_list();
         self.widths = finder.into_widths();
         self.width_store = width_store;
@@ -257,7 +270,7 @@ impl SweepProbe {
             "{{\"hash\":\"{:016x}\",\"ownParagraphs\":{own},\"ownLines\":{lines},\"blocks\":{},\"paragraphs\":{},\"blockBytes\":{},\
              \"paragraphBytes\":{},\"skipped\":{},\"equalInputs\":{},\"keptHits\":{},\"keptAsked\":{},\"keptMiss\":{miss},\
              \"widthBytes\":{},\"widthHits\":{},\"widthMisses\":{},\"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\
-             \"sizes\":[{},{},{}]}}",
+             \"sizes\":[{},{},{}],\"work\":{}}}",
             hash,
             self.records.blocks.len(),
             self.records.paragraphs.len(),
@@ -276,6 +289,7 @@ impl SweepProbe {
             size_of::<BlockRecord>(),
             size_of::<ParagraphRecord>(),
             size_of::<Frame>(),
+            self.work.as_deref().unwrap_or("null"),
         )
     }
 }

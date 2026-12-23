@@ -199,6 +199,7 @@ pub(crate) struct WordWidths {
     slots: Vec<Slot>,
     len: usize,
     rare: RareWidths,
+    pub(super) evicted: u32,
 }
 
 impl WordWidths {
@@ -239,6 +240,7 @@ impl WordWidths {
                 } else if self.slots[high].key == key {
                     self.slots[high] = slot;
                 } else {
+                    self.evicted += 1;
                     self.slots[high] = self.slots[low];
                     self.slots[low] = slot;
                 }

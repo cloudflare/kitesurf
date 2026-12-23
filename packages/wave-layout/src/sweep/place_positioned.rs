@@ -82,6 +82,7 @@ struct OldProbe {
 }
 
 fn probe_old(sweep: &mut Sweep<'_, '_>, id: BoxId, space: &ConstraintSpace) -> Option<OldProbe> {
+    sweep.tally_old("positioned", id, || "probe".to_string());
     let mut fragments = FragmentTree::new();
     let mut cache = LayoutCache::new();
     let mut ctx = LayoutCtx::new(
