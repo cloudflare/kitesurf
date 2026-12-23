@@ -410,15 +410,25 @@ pub(crate) fn compile_script_source(
     vm: &mut crate::vm::Vm,
     source: &str,
 ) -> Result<ChunkId, JsError> {
-    let first = vm.chunks.mark();
     let program =
         crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
+    compile_script_program(vm, &program, source)
+}
+
+/// Compiles an already-parsed classic script with the VM lazy store attached.
+/// Callers that already validated the AST reuse it instead of parsing twice.
+pub(crate) fn compile_script_program(
+    vm: &mut crate::vm::Vm,
+    program: &crate::parser::ast::Program,
+    source: &str,
+) -> Result<ChunkId, JsError> {
+    let first = vm.chunks.mark();
     let mut store = std::mem::take(&mut vm.lazy_store);
     store.proposals = vm.proposals;
     let text: Arc<str> = Arc::from(source);
     let script = store.add_script(Arc::clone(&text));
     let result = crate::compiler::compile_script_in_vm(
-        &program,
+        program,
         &mut vm.heap,
         &mut vm.atoms,
         &mut vm.chunks,

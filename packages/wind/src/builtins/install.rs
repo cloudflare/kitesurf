@@ -31,13 +31,43 @@ pub(super) fn global_eval(
     crate::vm::cold_ops::indirect_eval(vm, host, &source, decode_surrogates)
 }
 
-/// Compiles and runs a script while caller frames may still be active.
-pub(super) fn evaluate_script_source(
+/// Compiles and runs an already-parsed script while caller frames may still be active.
+/// Keeps the 4 KB deferral threshold so large `new Function` bodies stay lazy until called.
+pub(super) fn evaluate_parsed_script(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
+    program: &crate::parser::ast::Program,
     source: &str,
 ) -> R<Value> {
-    evaluate(vm, host, source, false)
+    let first = vm.chunks.mark();
+    let lazy = vm.lazy_enabled
+        && !vm.installing_builtins
+        && source.len() >= crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE;
+    let chunk = if lazy {
+        crate::compiler::lazy_store::compile_script_program(vm, program, source)?
+    } else {
+        let chunk = crate::compiler::compile_script(
+            program,
+            &mut vm.heap,
+            &mut vm.atoms,
+            &mut vm.chunks,
+            false,
+        )?;
+        vm.attach_source(first, source);
+        chunk
+    };
+    run_script_chunk(vm, host, chunk)
+}
+
+fn run_script_chunk(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, chunk: ChunkId) -> R<Value> {
+    with_roots(vm, |vm| {
+        let closure = alloc_script_closure(vm, chunk);
+        vm.root_temp(closure);
+        let this = vm
+            .global_object
+            .map_or(Value::UNDEFINED, Value::from_object);
+        vm.call_value(closure, this, &[], host)
+    })
 }
 
 fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bool) -> R<Value> {
