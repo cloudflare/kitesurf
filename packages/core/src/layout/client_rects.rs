@@ -16,7 +16,7 @@ use crate::layout::geometry::{
     bounding_rect_for_node, client_rects, ensure_node_inline_shaped, is_br_element,
     rect_from_viewport, Rect,
 };
-use crate::layout::scroll::{node_fragment, page_scroll};
+use crate::layout::scroll::page_scroll;
 use crate::wave_doc::WaveDoc;
 use crate::{DomHandle, LayoutMode};
 
@@ -28,8 +28,8 @@ pub(crate) type Boundary = (NodeId, usize);
 /// The bounding rect knows the boxes that are not fragments, such as those in an SVG.
 pub(crate) fn element_rects(doc: &mut WaveDoc, node: NodeId) -> Vec<Rect> {
     ensure_node_inline_shaped(doc, node);
-    let is_split = !doc.layout.fragments().split_parts(node).is_empty();
-    let has_fragments = is_split || node_fragment(doc, node).is_some();
+    let view = doc.layout.view();
+    let has_fragments = view.has_split_parts(node) || view.first_piece(node).is_some();
     if has_fragments && !is_br_element(&doc.dom, node) {
         let rects = client_rects(doc, node);
         if !rects.is_empty() {

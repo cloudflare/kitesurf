@@ -32,6 +32,7 @@ pub mod round_grid;
 mod sibling_visits;
 pub mod style_extract;
 pub mod sweep;
+pub mod view;
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
