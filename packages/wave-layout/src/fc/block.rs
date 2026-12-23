@@ -221,7 +221,10 @@ mod inner {
             let [start, end] = if dir == Direction::Rtl { [right, left] } else { [left, right] };
             let width = match beside {
                 BesideFloats::Line => start + end + max,
-                BesideFloats::Context => margins[0].max(start) + margins[1].max(end) + max,
+                BesideFloats::Context => {
+                    let negative = margins[0].min(0.0) + margins[1].min(0.0);
+                    margins[0].max(start) + margins[1].max(end) + negative + max
+                }
                 BesideFloats::Overlap => max + outer,
             };
             self.max = self.max.max(width);
@@ -1979,7 +1982,14 @@ mod inner {
             } else {
                 self.ctx.fragments.get(fragment_id).and_then(|f| {
                     let (first, last, y) = (f.first_baseline(), f.last_baseline(), f.border_rect.y);
-                    Some((y + first.or(last)?, last.or(first).map(|value| y + value)))
+                    let first = first.or(last)?;
+                    let kind = self.ctx.boxes.get(f.box_id).map(|node| node.kind);
+                    // A line around the block meets the first line of a flex or grid container.
+                    let last = match kind {
+                        Some(BoxKind::Flex | BoxKind::Grid) => first,
+                        _ => last.unwrap_or(first),
+                    };
+                    Some((y + first, Some(y + last)))
                 })
             };
             if let Some((first, last)) = base {

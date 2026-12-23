@@ -25,7 +25,9 @@ pub(super) fn is_table(ctx: &LayoutCtx<'_>, id: BoxId) -> bool {
 }
 
 pub(super) fn hides_baselines(ctx: &LayoutCtx<'_>, id: BoxId) -> bool {
-    ctx.boxes.style(id).is_some_and(BoxStyle::hides_baselines)
+    ctx.boxes
+        .style(id)
+        .is_some_and(|style| style.hides_baselines() || style.skips_contents())
 }
 
 fn scrolls(ctx: &LayoutCtx<'_>, id: BoxId) -> bool {
