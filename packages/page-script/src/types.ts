@@ -163,6 +163,7 @@ export interface PageScriptGlobals extends DomShimGlobals {
   Animation?: BuildDocumentResult["Animation"];
   AnimationEffect?: BuildDocumentResult["AnimationEffect"];
   KeyframeEffect?: BuildDocumentResult["KeyframeEffect"];
+  CloseWatcher?: BuildDocumentResult["CloseWatcher"];
   UserActivation?: BuildDocumentResult["UserActivation"];
   AnimationTimeline?: BuildDocumentResult["AnimationTimeline"];
   DocumentTimeline?: BuildDocumentResult["DocumentTimeline"];

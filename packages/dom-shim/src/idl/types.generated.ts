@@ -485,11 +485,11 @@ export interface CharacterData extends Node {
   remove(): void;
 }
 export interface CloseWatcher extends EventTarget {
-  // requestClose(): void;
-  // close(): void;
-  // destroy(): void;
-  // oncancel: EventHandler;
-  // onclose: EventHandler;
+  requestClose(): void;
+  close(): void;
+  destroy(): void;
+  oncancel: EventHandler;
+  onclose: EventHandler;
 }
 export interface CommandEvent extends Event {
   // readonly source: Element | null;
@@ -1443,7 +1443,7 @@ export interface HTMLDetailsElement extends HTMLElement {
 export interface HTMLDialogElement extends HTMLElement {
   open: boolean;
   returnValue: string;
-  // closedBy: string;
+  closedBy: string;
   show(): void;
   showModal(): void;
   close(returnValue?: string): void;

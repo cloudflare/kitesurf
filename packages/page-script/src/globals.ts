@@ -1846,6 +1846,7 @@ export function installGlobals(
     if (built.DocumentTimeline) ksGlobal.DocumentTimeline = built.DocumentTimeline;
     if (built.AnimationPlaybackEvent)
       ksGlobal.AnimationPlaybackEvent = built.AnimationPlaybackEvent;
+    if (built.CloseWatcher) ksGlobal.CloseWatcher = built.CloseWatcher;
     if (built.UserActivation) ksGlobal.UserActivation = built.UserActivation;
     if (built.BeforeUnloadEvent) globalThis.BeforeUnloadEvent = built.BeforeUnloadEvent;
     if (built.DeviceMotionEvent) globalThis.DeviceMotionEvent = built.DeviceMotionEvent;

@@ -547,6 +547,7 @@ let __ks_dispatchTrustedEvent: ((target: any, event: any) => boolean) | null = n
 let __ks_activateLabel: BuildDocumentResult["__ks_activateLabel"] | null = null;
 let __ks_commitTextChange: BuildDocumentResult["__ks_commitTextChange"] | null = null;
 let __ks_notifyUserActivation: (() => void) | null = null;
+let __ks_processCloseWatchers: BuildDocumentResult["__ks_processCloseWatchers"] | null = null;
 
 let __ksRangeDrag: { el: any; changed: boolean } | null = null;
 
@@ -4633,6 +4634,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     __ks_activateLabel = built.__ks_activateLabel;
     __ks_commitTextChange = built.__ks_commitTextChange;
     __ks_notifyUserActivation = built.__ks_notifyUserActivation;
+    __ks_processCloseWatchers = built.__ks_processCloseWatchers;
     state.dispatchTrustedEvent = __ks_dispatchTrusted;
     const resourceTimings: ResourceTimingSeed[] = [];
     {
@@ -6453,6 +6455,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         __ksSuppressChar = true;
       }
       if (eventType === "keydown" && !defaultPrevented) {
+        if (init?.key === "Escape") {
+          __ks_processCloseWatchers?.();
+        }
         scrollForKey(init?.key || "", init);
       }
 
