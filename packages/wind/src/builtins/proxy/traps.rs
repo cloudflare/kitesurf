@@ -17,6 +17,7 @@ use super::{
 };
 use crate::atom::Atom;
 use crate::builtins::{R, make_array_owned, to_bool, with_roots};
+use crate::error::{ErrorKind, error_parts, error_wrap};
 use crate::heap::ProxyData;
 use crate::host::{HostHooks, PropDesc};
 use crate::value::{ObjectId, Value};
@@ -52,9 +53,12 @@ fn trap_for(
     }
     if !is_callable_value(vm, trap) {
         let name = vm.atoms.resolve(atom).unwrap_or("");
-        return Err(type_error(&format!(
-            "proxy handler trap {name} is not a function"
-        )));
+        return Err(error_wrap(
+            ErrorKind::TypeError,
+            "proxy handler trap ",
+            name,
+            " is not a function",
+        ));
     }
     vm.root_temp(trap);
     Ok(Some(trap))
@@ -264,14 +268,20 @@ pub fn proxy_delete_property(
         };
         let key_name = key_text(vm, atom);
         if !target_desc.configurable.unwrap_or(false) {
-            return Err(type_error(&format!(
-                "'deleteProperty' on proxy: trap returned truish for property {key_name} which is non-configurable in the proxy target"
-            )));
+            return Err(error_wrap(
+                ErrorKind::TypeError,
+                "'deleteProperty' on proxy: trap returned truish for property ",
+                key_name.as_str(),
+                " which is non-configurable in the proxy target",
+            ));
         }
         if !object_is_extensible(vm, host, data.target)? {
-            return Err(type_error(&format!(
-                "'deleteProperty' on proxy: trap returned truish for property {key_name} but the proxy target is non-extensible"
-            )));
+            return Err(error_wrap(
+                ErrorKind::TypeError,
+                "'deleteProperty' on proxy: trap returned truish for property ",
+                key_name.as_str(),
+                " but the proxy target is non-extensible",
+            ));
         }
         Ok(true)
     })
@@ -353,9 +363,13 @@ pub fn proxy_is_extensible(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: Object
         };
         let target_extensible = object_is_extensible(vm, host, data.target)?;
         if trap_result != target_extensible {
-            return Err(type_error(&format!(
-                "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is '{target_extensible}')"
-            )));
+            let ext = if target_extensible { "true" } else { "false" };
+            return Err(error_wrap(
+                ErrorKind::TypeError,
+                "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is '",
+                ext,
+                "')",
+            ));
         }
         Ok(trap_result)
     })
@@ -403,9 +417,13 @@ pub fn proxy_get_own_property_descriptor(
         } else if result.is_object() {
             Some(to_property_descriptor(vm, host, result)?)
         } else {
-            return Err(type_error(&format!(
-                "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined for property {key_name}"
-            )));
+            return Err(error_parts(
+                ErrorKind::TypeError,
+                &[
+                    "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined for property ",
+                    key_name.as_str(),
+                ],
+            ));
         };
         let target_desc = object_get_own_descriptor(vm, host, data.target, atom)?;
         let extensible = object_is_extensible(vm, host, data.target)?;
@@ -414,39 +432,54 @@ pub fn proxy_get_own_property_descriptor(
                 return Ok(None);
             };
             if !target_desc.configurable.unwrap_or(false) {
-                return Err(type_error(&format!(
-                    "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property {key_name} which is non-configurable in the proxy target"
-                )));
+                return Err(error_wrap(
+                    ErrorKind::TypeError,
+                    "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property ",
+                    key_name.as_str(),
+                    " which is non-configurable in the proxy target",
+                ));
             }
             if !extensible {
-                return Err(type_error(&format!(
-                    "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property {key_name} which exists in the non-extensible proxy target"
-                )));
+                return Err(error_wrap(
+                    ErrorKind::TypeError,
+                    "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property ",
+                    key_name.as_str(),
+                    " which exists in the non-extensible proxy target",
+                ));
             }
             return Ok(None);
         };
         let full = complete_descriptor(trap_desc);
         if !is_compatible_descriptor(vm, extensible, &full, target_desc.as_ref()) {
-            return Err(type_error(&format!(
-                "'getOwnPropertyDescriptor' on proxy: trap returned descriptor for property {key_name} that is incompatible with the existing property in the proxy target"
-            )));
+            return Err(error_wrap(
+                ErrorKind::TypeError,
+                "'getOwnPropertyDescriptor' on proxy: trap returned descriptor for property ",
+                key_name.as_str(),
+                " that is incompatible with the existing property in the proxy target",
+            ));
         }
         let target_config = target_desc
             .as_ref()
             .map(|d| d.configurable.unwrap_or(false));
         if !full.configurable.unwrap_or(false) && target_config != Some(false) {
-            return Err(type_error(&format!(
-                "'getOwnPropertyDescriptor' on proxy: trap reported non-configurability for property {key_name} which is either non-existent or configurable in the proxy target"
-            )));
+            return Err(error_wrap(
+                ErrorKind::TypeError,
+                "'getOwnPropertyDescriptor' on proxy: trap reported non-configurability for property ",
+                key_name.as_str(),
+                " which is either non-existent or configurable in the proxy target",
+            ));
         }
         let drops_writable = !desc_is_accessor(&full) && full.writable == Some(false);
         let target_writable = target_desc
             .as_ref()
             .is_some_and(|d| !desc_is_accessor(d) && d.writable == Some(true));
         if drops_writable && target_writable && full.configurable != Some(true) {
-            return Err(type_error(&format!(
-                "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable and non-writable for property {key_name} which is non-configurable, writable in the proxy target"
-            )));
+            return Err(error_wrap(
+                ErrorKind::TypeError,
+                "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable and non-writable for property ",
+                key_name.as_str(),
+                " which is non-configurable, writable in the proxy target",
+            ));
         }
         Ok(Some(full))
     })
@@ -484,35 +517,50 @@ pub fn proxy_define_own_property(
         let key_name = key_text(vm, atom);
         let Some(target_desc) = target_desc else {
             if !extensible {
-                return Err(type_error(&format!(
-                    "'defineProperty' on proxy: trap returned truish for adding property {key_name}  to the non-extensible proxy target"
-                )));
+                return Err(error_wrap(
+                    ErrorKind::TypeError,
+                    "'defineProperty' on proxy: trap returned truish for adding property ",
+                    key_name.as_str(),
+                    "  to the non-extensible proxy target",
+                ));
             }
             if setting_config_false {
-                return Err(type_error(&format!(
-                    "'defineProperty' on proxy: trap returned truish for defining non-configurable property {key_name} which is either non-existent or configurable in the proxy target"
-                )));
+                return Err(error_wrap(
+                    ErrorKind::TypeError,
+                    "'defineProperty' on proxy: trap returned truish for defining non-configurable property ",
+                    key_name.as_str(),
+                    " which is either non-existent or configurable in the proxy target",
+                ));
             }
             return Ok(true);
         };
         if !is_compatible_descriptor(vm, extensible, desc, Some(&target_desc)) {
-            return Err(type_error(&format!(
-                "'defineProperty' on proxy: trap returned truish for adding property {key_name}  that is incompatible with the existing property in the proxy target"
-            )));
+            return Err(error_wrap(
+                ErrorKind::TypeError,
+                "'defineProperty' on proxy: trap returned truish for adding property ",
+                key_name.as_str(),
+                "  that is incompatible with the existing property in the proxy target",
+            ));
         }
         let drops_writable = !desc_is_accessor(&target_desc)
             && target_desc.writable == Some(true)
             && desc.writable == Some(false);
         let target_configurable = target_desc.configurable.unwrap_or(false);
         if setting_config_false && target_configurable {
-            return Err(type_error(&format!(
-                "'defineProperty' on proxy: trap returned truish for defining non-configurable property {key_name} which is either non-existent or configurable in the proxy target"
-            )));
+            return Err(error_wrap(
+                ErrorKind::TypeError,
+                "'defineProperty' on proxy: trap returned truish for defining non-configurable property ",
+                key_name.as_str(),
+                " which is either non-existent or configurable in the proxy target",
+            ));
         }
         if !target_configurable && drops_writable {
-            return Err(type_error(&format!(
-                "'defineProperty' on proxy: trap returned truish for defining non-configurable property {key_name} which cannot be non-writable, unless there exists a corresponding non-configurable, non-writable own property of the target object."
-            )));
+            return Err(error_wrap(
+                ErrorKind::TypeError,
+                "'defineProperty' on proxy: trap returned truish for defining non-configurable property ",
+                key_name.as_str(),
+                " which cannot be non-writable, unless there exists a corresponding non-configurable, non-writable own property of the target object.",
+            ));
         }
         Ok(true)
     })
@@ -525,10 +573,14 @@ fn require_included(vm: &Vm, required: &[Value], unchecked: &mut Vec<Value>) -> 
             .iter()
             .position(|&other| same_value(vm, other, key))
         else {
-            return Err(type_error(&format!(
-                "'ownKeys' on proxy: trap result did not include {}",
-                quoted_value(vm, key)
-            )));
+            let quoted = quoted_value(vm, key);
+            return Err(error_parts(
+                ErrorKind::TypeError,
+                &[
+                    "'ownKeys' on proxy: trap result did not include ",
+                    quoted.as_str(),
+                ],
+            ));
         };
         unchecked.remove(position);
     }

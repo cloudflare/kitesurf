@@ -134,6 +134,30 @@ pub(crate) fn error(kind: ErrorKind, text: &'static str) -> JsError {
     JsError::new(kind, text)
 }
 
+/// Builds an error by joining static/runtime string parts without `core::fmt`.
+#[cold]
+#[inline(never)]
+pub(crate) fn error_parts(kind: ErrorKind, parts: &[&str]) -> JsError {
+    let cap = parts.iter().map(|part| part.len()).sum();
+    let mut message = String::with_capacity(cap);
+    for part in parts {
+        message.push_str(part);
+    }
+    JsError::new(kind, message)
+}
+
+/// Builds an error from a static prefix, a runtime middle and a static suffix.
+#[cold]
+#[inline(never)]
+pub(crate) fn error_wrap(
+    kind: ErrorKind,
+    prefix: &'static str,
+    middle: &str,
+    suffix: &'static str,
+) -> JsError {
+    error_parts(kind, &[prefix, middle, suffix])
+}
+
 impl fmt::Display for JsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}: {}", self.kind, self.message)

@@ -6,7 +6,7 @@
 
 use core::cmp::Ordering;
 
-use crate::error::{ErrorKind, JsError};
+use crate::error::{ErrorKind, JsError, error};
 use crate::heap::{ElementsKind, Heap};
 use crate::string::{StringArena, StringKind};
 use crate::value::{StringId, Value};
@@ -367,10 +367,7 @@ fn lex_key(value: Value, heap: &mut Heap) -> Result<Option<SortKey>, JsError> {
         "null".to_owned()
     } else if let Some(id) = value.as_bigint() {
         let Some(big) = heap.bigint(id) else {
-            return Err(JsError::new(
-                ErrorKind::InternalError,
-                "bigint handle is not live",
-            ));
+            return Err(error(ErrorKind::InternalError, "bigint handle is not live"));
         };
         big.to_string()
     } else {

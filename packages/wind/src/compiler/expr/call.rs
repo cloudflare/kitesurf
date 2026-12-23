@@ -11,7 +11,7 @@ use crate::compiler::expr::unwrap_paren;
 use crate::compiler::ic_slots::OWNED_IC_SLOT_LIMIT;
 use crate::compiler::private_names::PRIVATE_ACCESS;
 use crate::compiler::scope::BindingKind;
-use crate::error::{ErrorKind, Span};
+use crate::error::{ErrorKind, Span, error};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
@@ -203,10 +203,10 @@ impl<'a> Compiler<'a> {
     fn emit_empty_array(&mut self, dst: u8, span: Span) -> Result<(), JsError> {
         let start = self.ctx().locals_next + self.ctx().temp_live;
         let start = u8::try_from(start).map_err(|_| {
-            JsError::new(
+            JsError::from(error(
                 ErrorKind::SyntaxError,
                 crate::compiler::spill::OUT_OF_REGISTERS,
-            )
+            ))
         })?;
         self.emit_ext(ExtOp::NewArray, u16::from(dst), u32::from(start), span);
         Ok(())
@@ -508,7 +508,7 @@ impl<'a> Compiler<'a> {
             ..
         } = self.arena.expr(callee).kind
         else {
-            return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
+            return Err(error(ErrorKind::InternalError, "not a method call").into());
         };
         let window = self.alloc_temps(3, span)?;
         debug_assert_eq!(window, base + 1);
@@ -537,10 +537,10 @@ impl<'a> Compiler<'a> {
             object, property, ..
         } = self.arena.expr(callee).kind
         else {
-            return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
+            return Err(error(ErrorKind::InternalError, "not a method call").into());
         };
         let MemberProp::Ident(atom) = property else {
-            return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
+            return Err(error(ErrorKind::InternalError, "not a method call").into());
         };
         let call = super::LargeCall::Method { object, atom };
         self.emit_large_call(dst, call, arg_ids, want_result, span)
