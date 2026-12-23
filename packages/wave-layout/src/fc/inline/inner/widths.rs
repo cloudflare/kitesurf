@@ -10,22 +10,34 @@ use wave_text::TextContext;
 use super::*;
 use super::quick::{self, Kind, Para, Quick};
 use crate::fragment::{FragmentTree, LayoutCache};
+/// What `LineFinder::widths` is asked for one paragraph.
+pub(crate) struct Request<'a, 'b> {
+    pub(crate) doc: &'a Document,
+    pub(crate) style: &'a BoxStyle,
+    pub(crate) style_addr: usize,
+    pub(crate) text_style: StyleId,
+    pub(crate) nodes: &'a [NodeId],
+    pub(crate) space: &'a ConstraintSpace,
+    pub(crate) answer: &'b mut dyn FnMut(NodeId, &ConstraintSpace) -> Option<(f32, f32)>,
+    pub(crate) is_atomic: &'b mut dyn FnMut(NodeId, &BoxStyle) -> bool,
+}
 
 /// Buffers that the full path uses for one paragraph.
-pub(super) struct Full<'a> {
+pub(super) struct Full<'a, 'b> {
     pub(super) scratch: &'a mut Option<Box<InlineScratch>>,
     pub(super) fragments: &'a mut FragmentTree,
     pub(super) cache: &'a mut LayoutCache,
-    pub(super) indent_basis: Option<f32>,
+    pub(super) space: &'a ConstraintSpace,
+    pub(super) answer: &'b mut dyn FnMut(NodeId, &ConstraintSpace) -> Option<(f32, f32)>,
+    pub(super) is_atomic: &'b mut dyn FnMut(NodeId, &BoxStyle) -> bool,
 }
-
 /// Measure the content widths of a paragraph. `None` means it holds a box of its own.
 pub(super) fn widths(
     quick: &mut Quick,
     text: &mut TextContext,
     boxes: &mut BoxTree,
     para: Para<'_>,
-    full: Full<'_>,
+    full: Full<'_, '_>,
 ) -> Option<IntrinsicSizes> {
     let quick_para = Para {
         doc: para.doc,
@@ -192,13 +204,15 @@ fn full_widths(
     style: &BoxStyle,
     text_style: StyleId,
     nodes: &[NodeId],
-    full: Full<'_>,
+    full: Full<'_, '_>,
 ) -> Option<IntrinsicSizes> {
     let Full {
         scratch,
         fragments,
         cache,
-        indent_basis,
+        space,
+        answer,
+        is_atomic,
     } = full;
     let mut s = scratch.take().unwrap_or_else(new_inline_scratch);
     s.clear_for_pass();
@@ -219,7 +233,7 @@ fn full_widths(
             .map(|&node| DomVisit::Enter(node, text_style, 0.0, 0.0, BaselineShift::default())),
     );
     let mode = WritingMode::HorizontalTb;
-    collect_direct_dom(&mut ctx, doc, 0.0, None, mode, false, &mut s);
+    collect_direct_dom(&mut ctx, doc, 0.0, None, mode, false, is_atomic, &mut s);
     shape_items(
         &mut ctx,
         &mut s,
@@ -228,14 +242,44 @@ fn full_widths(
         plaintext,
         style.direction == Direction::Rtl,
     );
+    let atomic_space = ConstraintSpace {
+        pct_inline: None,
+        available: crate::geometry::LogicalSize {
+            inline: f32::INFINITY,
+            ..space.available
+        },
+        ..space.clone()
+    };
+    for item in s.items.iter_mut() {
+        if let Item::Pending(_, owner, _, _, _) = *item {
+            let Some(node) = owner else {
+                *scratch = Some(s);
+                return None;
+            };
+            let Some((min, max)) = answer(node, &atomic_space) else {
+                *scratch = Some(s);
+                return None;
+            };
+            let break_after = doc
+                .links(node)
+                .and_then(|links| links.parent)
+                .and_then(|parent| {
+                    doc.with_computed_style(parent, |cv| {
+                        extract_box_style(cv).white_space.allows_wrap()
+                    })
+                })
+                .unwrap_or_else(|| style.white_space.allows_wrap());
+            *item = super::atomic_item(min, max, break_after);
+        }
+    }
     if s.items
         .iter()
-        .any(|item| !matches!(item, Item::Text(_) | Item::Edge(_)))
+        .any(|item| !matches!(item, Item::Text(_) | Item::Edge(_) | Item::Atomic(_)))
     {
         *scratch = Some(s);
         return None;
     }
-    let indent = style.text_indent.resolve_or_zero(indent_basis);
+    let indent = style.text_indent.resolve_or_zero(space.pct_inline);
     let wrap = style.white_space.allows_wrap();
     let (sizes, _) = measure_items(
         &s.items,

@@ -267,7 +267,16 @@ impl<'t> LineFinder<'t> {
                 .map(|&node| DomVisit::Enter(node, text_style, 0.0, 0.0, BaselineShift::default())),
         );
         let mode = WritingMode::HorizontalTb;
-        collect_direct_dom(&mut ctx, doc, inline, None, mode, false, &mut s);
+        collect_direct_dom(
+            &mut ctx,
+            doc,
+            inline,
+            None,
+            mode,
+            false,
+            &mut |_, _| false,
+            &mut s,
+        );
         shape_items(
             &mut ctx,
             &mut s,
@@ -317,7 +326,7 @@ impl<'t> LineFinder<'t> {
             last: (f32::NAN, f32::NAN),
             widths: [inline, inline],
         };
-        for plan in s.plans.iter().filter(|plan| plan.visible) {
+        for plan in s.plans.iter().filter(|plan| plan.visible && !plan.hidden) {
             lines.height = lines.height.max(plan.block + plan.height);
             lines.last = (plan.block, plan.ascent);
             if lines.count == 0 {
@@ -333,18 +342,23 @@ impl<'t> LineFinder<'t> {
     /// that the quick path refused it.
     pub(crate) fn widths(
         &mut self,
-        doc: &Document,
-        style: &BoxStyle,
-        style_addr: usize,
-        text_style: StyleId,
-        nodes: &[NodeId],
-        inline: f32,
-        indent_basis: Option<f32>,
+        request: super::widths::Request<'_, '_>,
     ) -> Option<IntrinsicSizes> {
+        let super::widths::Request {
+            doc,
+            style,
+            style_addr,
+            text_style,
+            nodes,
+            space,
+            answer,
+            is_atomic,
+        } = request;
         let (hits, misses) = (
             self.text.shaper.cache_hits(),
             self.text.shaper.cache_misses(),
         );
+        let inline = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
         let result = super::widths::widths(
             &mut self.quick,
             self.text,
@@ -364,7 +378,9 @@ impl<'t> LineFinder<'t> {
                 scratch: &mut self.scratch,
                 fragments: &mut self.fragments,
                 cache: &mut self.cache,
-                indent_basis,
+                space,
+                answer,
+                is_atomic,
             },
         );
         self.shaper_hits += self.text.shaper.cache_hits().saturating_sub(hits);

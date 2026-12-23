@@ -8,7 +8,9 @@ use rustc_hash::FxHashMap;
 use style::selector_parser::PseudoElement;
 use wave_dom::{Document, NodeId};
 
+use super::replaced;
 use super::styles::{is_special, Styles};
+use crate::box_builder::is_replaced_tag;
 use crate::box_tree::BoxKind;
 use crate::context::ConstraintSpace;
 use crate::fc::block::{
@@ -16,7 +18,7 @@ use crate::fc::block::{
     is_oof, logical_block_extent, logical_inline_extent, ratio_border_box, ratio_inline_from_block,
     reproject_space, resolve_edges, IntrinsicAccum,
 };
-use crate::fc::inline::LineFinder;
+use crate::fc::inline::{LineFinder, WidthsRequest};
 use crate::geometry::{Direction, IntrinsicSizes, WritingMode};
 use crate::style_extract::{BoxStyle, DisplayMode, FloatSide, LengthPctAuto};
 
@@ -88,6 +90,7 @@ struct Walk<'a, 's, 'f, 'c> {
     finder: &'f mut LineFinder<'c>,
     cache: &'f mut Cache,
     run: Vec<NodeId>,
+    inline_stack: Vec<NodeId>,
     depth: u32,
 }
 
@@ -103,7 +106,7 @@ struct BlockInfo<'a> {
 struct FlexItems<'w, 'a, 's, 'f, 'c> {
     walk: &'w mut Walk<'a, 's, 'f, 'c>,
     nodes: Vec<NodeId>,
-    item_styles: Vec<BoxStyle>,
+    ids: Vec<u32>,
     kinds: Vec<BoxKind>,
 }
 
@@ -122,6 +125,7 @@ pub(super) fn widths<'a>(
         finder,
         cache,
         run: Vec::new(),
+        inline_stack: Vec::new(),
         depth: 0,
     }
     .at(node, space)
@@ -153,33 +157,166 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
             || self.styles.pseudo(node, PseudoElement::After).is_some()
     }
 
-    fn check_inline(&mut self, node: NodeId) -> Result<(), Reason> {
-        let Some(el) = self.doc.element(node) else {
-            return Ok(());
-        };
-        let style_id = self.styles.of(el).ok_or(Reason::Missing)?;
-        let (display, oof) = {
-            let style = &self.styles.get(style_id).style;
-            (style.display, is_oof(style))
-        };
-        if display == DisplayMode::None {
-            return Ok(());
+    fn replaced(
+        &mut self,
+        node: NodeId,
+        style_id: u32,
+        space: &ConstraintSpace,
+    ) -> Result<IntrinsicSizes, Reason> {
+        let Walk {
+            doc,
+            styles,
+            finder,
+            ..
+        } = self;
+        let style = &styles.get(style_id).style;
+        let meta = replaced::meta(doc, node, style, finder.text).map_err(|_| Reason::Missing)?;
+        let (min, max) = replaced::intrinsic(style, &meta, space);
+        Ok(IntrinsicSizes {
+            min_content: min,
+            max_content: max,
+        })
+    }
+
+    fn atomic_content(
+        &mut self,
+        node: NodeId,
+        style_id: u32,
+        space: &ConstraintSpace,
+    ) -> Result<IntrinsicSizes, Reason> {
+        if self.doc.element(node).is_some_and(is_replaced_tag) {
+            self.replaced(node, style_id, space)
+        } else {
+            self.nested(node, space)
         }
-        if display != DisplayMode::Inline || oof {
-            return Err(Reason::Unsupported);
+    }
+
+    fn atomic_margin_box(
+        &mut self,
+        node: NodeId,
+        style_id: u32,
+        space: &ConstraintSpace,
+        mode: WritingMode,
+        dir: Direction,
+    ) -> Result<(f32, f32), Reason> {
+        if self.doc.element(node).is_some_and(is_replaced_tag) {
+            let Walk {
+                doc,
+                styles,
+                finder,
+                ..
+            } = self;
+            let style = &styles.get(style_id).style;
+            let meta =
+                replaced::meta(doc, node, style, finder.text).map_err(|_| Reason::Missing)?;
+            let size = crate::fc::replaced_oof::natural_size_in(style, &meta, space);
+            let logical = size.to_logical(mode);
+            let edges = resolve_edges(style, 0.0, mode, dir);
+            let outer_pb = logical_inline_extent(&edges);
+            let margin = edges.logical.margin;
+            let outer_m = margin.inline_start.unwrap_or(0.0) + margin.inline_end.unwrap_or(0.0);
+            let max = logical.inline + outer_m;
+            let saved = if crate::fc::replaced_oof::has_percent_inline_size(style, mode) {
+                (logical.inline - outer_pb).max(0.0)
+            } else {
+                0.0
+            };
+            return Ok((max - saved, max));
         }
-        if is_special(el) {
-            return Err(special_reason(el));
-        }
-        if self.has_pseudos(node) || self.styles.has_first_styles(node) {
-            return Err(Reason::Generated);
-        }
-        let mut next = self.doc.links(node).and_then(|links| links.first_child());
-        while let Some(child) = next {
-            self.check_inline(child)?;
-            next = self.doc.links(child).and_then(|links| links.next_sibling);
+        let intrinsic = self.atomic_content(node, style_id, space)?;
+        let style = &self.styles.get(style_id).style;
+        let edges = resolve_edges(style, 0.0, mode, dir);
+        let outer_pb = logical_inline_extent(&edges);
+        let margin = edges.logical.margin;
+        let outer_m = margin.inline_start.unwrap_or(0.0) + margin.inline_end.unwrap_or(0.0);
+        let min = intrinsic.min_content.max(0.0) + outer_pb + outer_m;
+        let max = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb + outer_m;
+        Ok((min, max))
+    }
+
+    fn collect_atomics(
+        &mut self,
+        nodes: &[NodeId],
+        space: &ConstraintSpace,
+        mode: WritingMode,
+        dir: Direction,
+        out: &mut Vec<(NodeId, f32, f32)>,
+    ) -> Result<(), Reason> {
+        let mut stack: Vec<NodeId> = nodes.to_vec();
+        while let Some(node) = stack.pop() {
+            let Some(el) = self.doc.element(node) else {
+                continue;
+            };
+            let style_id = self.styles.of(el).ok_or(Reason::Missing)?;
+            let display = self.styles.get(style_id).style.display;
+            if display == DisplayMode::None {
+                continue;
+            }
+            if is_replaced_tag(el)
+                || matches!(display, DisplayMode::InlineBlock | DisplayMode::InlineFlex)
+            {
+                let (min, max) = self.atomic_margin_box(node, style_id, space, mode, dir)?;
+                out.push((node, min, max));
+                continue;
+            }
+            if display == DisplayMode::Inline {
+                let mut child = self.doc.links(node).and_then(|links| links.first_child());
+                while let Some(c) = child {
+                    child = self.doc.links(c).and_then(|links| links.next_sibling);
+                    stack.push(c);
+                }
+            }
         }
         Ok(())
+    }
+
+    fn check_inline(&mut self, node: NodeId) -> Result<(), Reason> {
+        let mut stack = std::mem::take(&mut self.inline_stack);
+        stack.clear();
+        stack.push(node);
+        let result = (|| -> Result<(), Reason> {
+            while let Some(current) = stack.pop() {
+                let Some(el) = self.doc.element(current) else {
+                    continue;
+                };
+                let style_id = self.styles.of(el).ok_or(Reason::Missing)?;
+                let (display, oof) = {
+                    let style = &self.styles.get(style_id).style;
+                    (style.display, is_oof(style))
+                };
+                if display == DisplayMode::None {
+                    continue;
+                }
+                if oof {
+                    return Err(Reason::Unsupported);
+                }
+                if is_special(el) && !is_replaced_tag(el) {
+                    return Err(special_reason(el));
+                }
+                if self.has_pseudos(current) || self.styles.has_first_styles(current) {
+                    return Err(Reason::Generated);
+                }
+                if is_replaced_tag(el)
+                    || matches!(display, DisplayMode::InlineBlock | DisplayMode::InlineFlex)
+                {
+                    continue;
+                }
+                if display != DisplayMode::Inline {
+                    return Err(Reason::Unsupported);
+                }
+                let mut next = self
+                    .doc
+                    .links(current)
+                    .and_then(|links| links.first_child());
+                while let Some(child) = next {
+                    next = self.doc.links(child).and_then(|links| links.next_sibling);
+                    stack.push(child);
+                }
+            }
+            Ok(())
+        })();
+        self.inline_stack = stack;
+        result
     }
 
     fn flush(
@@ -188,56 +325,59 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
         has_block: bool,
         accum: &mut IntrinsicAccum,
     ) -> Result<(), Reason> {
-        if self.run.is_empty() {
+        let mut nodes = std::mem::take(&mut self.run);
+        if nodes.is_empty() {
             return Ok(());
         }
+        let only_ws = {
+            let style = &self.styles.get(block.style_id).style;
+            nodes.iter().all(|&child| {
+                self.doc
+                    .text(child)
+                    .is_some_and(|text| is_collapsible_ws(text, style))
+            })
+        };
+        if has_block && only_ws {
+            return Ok(());
+        }
+        let mut atomic_space = block.child_space.clone();
+        atomic_space.pct_inline = None;
+        atomic_space.available.inline = f32::INFINITY;
+        atomic_space.ignore_preferred_inline = false;
+        atomic_space.definite_block = false;
+        let mut atomics = Vec::new();
+        self.collect_atomics(&nodes, &atomic_space, block.mode, block.dir, &mut atomics)?;
+        let mut answer = |node: NodeId, _space: &ConstraintSpace| {
+            atomics
+                .iter()
+                .find(|(known, _, _)| *known == node)
+                .map(|(_, min, max)| (*min, *max))
+        };
+        let mut is_atomic =
+            |node: NodeId, _style: &BoxStyle| atomics.iter().any(|(known, _, _)| *known == node);
         let Walk {
             doc,
             styles,
             finder,
-            run,
             ..
         } = self;
         let style = &styles.get(block.style_id).style;
-        let only_ws = run.iter().all(|&child| {
-            doc.text(child)
-                .is_some_and(|text| is_collapsible_ws(text, style))
-        });
-        if has_block && only_ws {
-            run.clear();
-            return Ok(());
-        }
         let text_style = finder.text_style(style);
-        let sizes = finder
-            .widths(
-                doc,
-                style,
-                block.address,
-                text_style,
-                run,
-                inline_basis(block.child_space),
-                block.child_space.pct_inline,
-            )
-            .ok_or(Reason::Paragraph)?;
-        run.clear();
-        let anon = BoxStyle::inherited_for_anonymous(style, DisplayMode::Block);
-        let edges = resolve_edges(&anon, block.basis, block.mode, block.dir);
-        let outer_pb = logical_inline_extent(&edges);
-        let margin = edges.logical.margin;
-        let margins = [
-            margin.inline_start.unwrap_or(0.0),
-            margin.inline_end.unwrap_or(0.0),
-        ];
-        let min = sizes.min_content.max(0.0) + outer_pb;
-        let max = sizes.max_content.max(sizes.min_content).max(0.0) + outer_pb;
-        accum.add(
-            &anon,
-            margins,
-            min,
-            max,
-            beside_floats(BoxKind::AnonymousBlock, &anon),
-            block.dir,
-        );
+        let request = WidthsRequest {
+            doc,
+            style,
+            style_addr: block.address,
+            text_style,
+            nodes: &nodes,
+            space: block.child_space,
+            answer: &mut answer,
+            is_atomic: &mut is_atomic,
+        };
+        let sizes = finder.widths(request).ok_or(Reason::Paragraph)?;
+        nodes.clear();
+        let min = sizes.min_content.max(0.0);
+        let max = sizes.max_content.max(sizes.min_content).max(0.0);
+        accum.add_anonymous(min, max);
         Ok(())
     }
 
@@ -249,7 +389,7 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
     ) -> Result<IntrinsicSizes, Reason> {
         let style = self.styles.get(style_id).style.clone();
         let mut nodes = Vec::new();
-        let mut item_styles = Vec::new();
+        let mut ids = Vec::new();
         let mut kinds = Vec::new();
         let mut next = self.doc.links(node).and_then(|links| links.first_child());
         while let Some(child) = next {
@@ -263,17 +403,23 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
             let Some(el) = self.doc.element(child) else {
                 continue;
             };
-            let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
-            let child_style = self.styles.get(child_id).style.clone();
-            if child_style.display == DisplayMode::None || is_oof(&child_style) {
-                continue;
-            }
-            if is_special(el) {
+            if is_special(el) && !is_replaced_tag(el) {
                 return Err(special_reason(el));
             }
-            let kind = flex_kind(&child_style)?;
+            let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
+            let kind = {
+                let child_style = &self.styles.get(child_id).style;
+                if child_style.display == DisplayMode::None || is_oof(child_style) {
+                    continue;
+                }
+                if is_replaced_tag(el) {
+                    BoxKind::Replaced
+                } else {
+                    flex_kind(child_style)?
+                }
+            };
             nodes.push(child);
-            item_styles.push(child_style);
+            ids.push(child_id);
             kinds.push(kind);
         }
         let container = super::flex::Container {
@@ -291,7 +437,7 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
         let mut items = FlexItems {
             walk: self,
             nodes,
-            item_styles,
+            ids,
             kinds,
         };
         let (min, max) = container.intrinsic(&mut items, space)?;
@@ -306,6 +452,9 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
         let style_id = self.styles.of(el).ok_or(Reason::Missing)?;
         if self.has_pseudos(node) || self.styles.has_first_styles(node) {
             return Err(Reason::Generated);
+        }
+        if is_replaced_tag(el) {
+            return self.replaced(node, style_id, space);
         }
         if matches!(
             self.styles.get(style_id).style.display,
@@ -370,7 +519,7 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
         child_space.orthogonal = false;
         child_space.ignore_preferred_inline = false;
         let mut accum = IntrinsicAccum::default();
-        let (mut has_block, mut has_inline, mut has_atomic) = (false, false, false);
+        let (mut has_block, mut has_inline) = (false, false);
         if let Some(intrinsic) = containment {
             accum.min = intrinsic;
             accum.max = intrinsic;
@@ -378,13 +527,7 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
             let mut next = self.doc.links(node).and_then(|links| links.first_child());
             while let Some(child) = next {
                 next = self.doc.links(child).and_then(|links| links.next_sibling);
-                if let Some(text) = self.doc.text(child) {
-                    if has_atomic {
-                        if is_collapsible_ws(text, &self.styles.get(style_id).style) {
-                            continue;
-                        }
-                        return Err(Reason::InlineBlock);
-                    }
+                if self.doc.text(child).is_some() {
                     self.run.push(child);
                     has_inline = true;
                     continue;
@@ -392,6 +535,9 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
                 let Some(el) = self.doc.element(child) else {
                     continue;
                 };
+                if is_special(el) && !is_replaced_tag(el) {
+                    return Err(special_reason(el));
+                }
                 let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
                 let (display, float, oof) = {
                     let style = &self.styles.get(child_id).style;
@@ -403,14 +549,8 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
                 if float != FloatSide::None {
                     return Err(Reason::Float);
                 }
-                if is_special(el) {
-                    return Err(special_reason(el));
-                }
                 match display {
-                    DisplayMode::Inline => {
-                        if has_atomic {
-                            return Err(Reason::InlineBlock);
-                        }
+                    DisplayMode::Inline | DisplayMode::InlineBlock | DisplayMode::InlineFlex => {
                         self.check_inline(child)?;
                         self.run.push(child);
                         has_inline = true;
@@ -419,9 +559,6 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
                     | DisplayMode::FlowRoot
                     | DisplayMode::ListItem
                     | DisplayMode::Flex => {
-                        if has_atomic {
-                            return Err(Reason::InlineBlock);
-                        }
                         has_block = true;
                         let block = BlockInfo {
                             style_id,
@@ -453,36 +590,6 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
                             dir,
                         );
                     }
-                    DisplayMode::InlineBlock => {
-                        if has_block || has_inline || has_atomic || !self.run.is_empty() {
-                            return Err(Reason::InlineBlock);
-                        }
-                        let mut atomic_space = child_space.clone();
-                        atomic_space.pct_inline = None;
-                        atomic_space.available.inline = f32::INFINITY;
-                        let intrinsic = self.nested(child, &atomic_space)?;
-                        let style = &self.styles.get(child_id).style;
-                        let child_edges = resolve_edges(style, 0.0, mode, dir);
-                        let outer_pb = logical_inline_extent(&child_edges);
-                        let margin = child_edges.logical.margin;
-                        let outer_m =
-                            margin.inline_start.unwrap_or(0.0) + margin.inline_end.unwrap_or(0.0);
-                        let min = intrinsic.min_content.max(0.0) + outer_pb + outer_m;
-                        let max = intrinsic.max_content.max(intrinsic.min_content).max(0.0)
-                            + outer_pb
-                            + outer_m;
-                        accum.add(
-                            style,
-                            [0.0, 0.0],
-                            min,
-                            max,
-                            beside_floats(BoxKind::InlineBlock, style),
-                            dir,
-                        );
-                        has_atomic = true;
-                        has_inline = true;
-                    }
-                    DisplayMode::InlineFlex => return Err(Reason::Flex),
                     DisplayMode::Grid | DisplayMode::InlineGrid => return Err(Reason::Grid),
                     DisplayMode::Table
                     | DisplayMode::InlineTable
@@ -548,7 +655,7 @@ impl super::flex_intrinsic::Items for FlexItems<'_, '_, '_, '_, '_> {
     }
 
     fn style(&self, item: usize) -> &BoxStyle {
-        &self.item_styles[item]
+        &self.walk.styles.get(self.ids[item]).style
     }
 
     fn kind(&self, item: usize) -> BoxKind {

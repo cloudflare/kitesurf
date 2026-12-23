@@ -231,6 +231,13 @@ mod inner {
 
         /// Add inline content that was measured beside the floats before it. `run` is how wide
         /// the floats are that share a line with what comes next.
+        /// Add an anonymous block, whose edges and margins are always zero.
+        pub(crate) fn add_anonymous(&mut self, min: f32, max: f32) {
+            self.min = self.min.max(min);
+            self.max = self.max.max(max);
+            self.floats = [0.0; 2];
+        }
+
         fn add_lines(&mut self, sizes: IntrinsicSizes, run: f32) {
             self.min = self.min.max(sizes.min_content);
             self.max = self.max.max(sizes.max_content);

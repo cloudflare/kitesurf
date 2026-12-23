@@ -16,7 +16,7 @@ mod prepared;
 mod quick;
 mod ruby_lines;
 mod spacing_trim;
-mod widths;
+pub(super) mod widths;
 mod wrap_style;
 use ellipsis::{Cut, Room, Shown, ShownGlyphs};
 pub(crate) use plain::{LineFinder, Piece, Pieces};
@@ -1642,7 +1642,7 @@ fn collect_root(ctx: &mut LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, r
                 let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
                 let block_basis = space.pct_block.or(space.fixed_block);
                 push_dom_children_rev(doc, root_node, root_box.style_id, 0.0, 0.0, BaselineShift::default(), s);
-                collect_direct_dom(ctx, doc, basis, block_basis, space.writing_mode, quirks, s);
+                collect_direct_dom(ctx, doc, basis, block_basis, space.writing_mode, quirks, &mut |_, _| false, s);
                 return;
             }
         }
@@ -2073,6 +2073,7 @@ fn collect_direct_dom(
     block_basis: Option<f32>,
     mode: WritingMode,
     quirks: bool,
+    atomic: &mut dyn FnMut(NodeId, &BoxStyle) -> bool,
     s: &mut InlineScratch,
 ) {
     let boxes = ctx.boxes;
@@ -2119,6 +2120,20 @@ fn collect_direct_dom(
                 let display = style_by_id(boxes, &s.dom_styles, sid).display;
                 if display != DisplayMode::None && doc.element(nid).is_some_and(|el| &*el.local_name == "wbr") {
                     push_break_chance(s);
+                    continue;
+                }
+                let is_atomic = display != DisplayMode::None && {
+                    let st = style_by_id(boxes, &s.dom_styles, sid);
+                    doc.element(nid).is_some_and(|el| atomic(nid, st))
+                };
+                if is_atomic {
+                    let Some(dummy) = crate::BoxId::from_index(0) else {
+                        continue;
+                    };
+                    seen = true;
+                    prior_space = false;
+                    s.raw
+                        .push(Raw::Atomic(dummy, Some(nid), base, 0, (0.0, 0.0)));
                     continue;
                 }
                 let offset = u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX);
@@ -3793,6 +3808,36 @@ fn meets_ruby_edge(items: &[Item], pool: &[Part], index: usize) -> bool {
             .iter()
             .take_while(|item| matches!(item, Item::Edge(_)) || item.is_bidi_marker(pool))
             .any(|item| matches!(item, Item::Edge(edge) if edge.is_ruby))
+}
+/// An atomic item whose margin box is `min` to `max` wide.
+pub(super) fn atomic_item(min: f32, max: f32, break_after: bool) -> Item {
+    Item::Atomic(Atomic {
+        saved: (max - min).max(0.0),
+        fragment: None,
+        size: PhysicalSize::default(),
+        padding: PhysicalEdges::default(),
+        border: PhysicalEdges::default(),
+        margin: PhysicalEdges::default(),
+        inline: max,
+        block: 0.0,
+        margin_start: 0.0,
+        margin_end: 0.0,
+        margin_before: 0.0,
+        margin_after: 0.0,
+        baseline: 0.0,
+        level: 0,
+        bidi_offset: 0,
+        break_after,
+        valign: VerticalAlign::Baseline,
+        line_height: 0.0,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        span_owner: None,
+        parent: ParentMetrics::default(),
+        base: BaselineShift::default(),
+        ruby: None,
+        over_end: 0.0,
+    })
 }
 /// The min-content and max-content size of the margin box of a float.
 fn float_contribution(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace, mode: WritingMode) -> IntrinsicSizes {
@@ -6888,6 +6933,7 @@ mod tests {
 }
 }
 pub(crate) use inner::{LineFinder, Piece, Pieces, PreparedInlines};
+pub(crate) use inner::widths::Request as WidthsRequest;
 pub(crate) use inner::{
     central_split, computed_unicode_bidi, control_baseline, control_text_size, file_line_metrics,
     has_native_look, leading_extents, node_language, rounded_metrics, run_font_box,

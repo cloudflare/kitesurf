@@ -59,7 +59,16 @@ pub(crate) fn shape(
     let raw_edges = edges(style, border_inline, mode, style.direction);
     let inline =
         (border_inline - raw_edges.logical.inline_start - raw_edges.logical.inline_end).max(0.0);
-    collect_direct_dom(&mut ctx, doc, inline, None, mode, false, &mut s);
+    collect_direct_dom(
+        &mut ctx,
+        doc,
+        inline,
+        None,
+        mode,
+        false,
+        &mut |_, _| false,
+        &mut s,
+    );
     shape_items(
         &mut ctx,
         &mut s,

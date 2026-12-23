@@ -63,55 +63,85 @@ impl Container<'_> {
         let (mut line_used, mut line_min, mut line_max, mut has_line) =
             (0.0f32, 0.0f32, 0.0f32, false);
         for i in 0..items.len() {
-            let s = items.style(i).clone();
-            if is_oof(&s) {
-                continue;
-            }
             let node_kind = items.kind(i);
-            let (pad, border) = (
-                s.padding.map(|v| v.resolve(basis).max(0.0)),
-                s.border.map(|v| v.max(0.0)),
-            );
-            let margin = s.margin.map(|v| resolve_len(v, Some(basis)).unwrap_or(0.0));
-            let (inline_pb, inline_m) = (
-                pad[1] + pad[3] + border[1] + border[3],
-                margin[1] + margin[3],
-            );
-            let mut child_space = space.clone();
-            child_space.pct_inline = None;
-            child_space.orthogonal = false;
-            child_space.ignore_preferred_inline = false;
-            let stretched = if is_row {
-                let cross_pb = block_sides
-                    .map(|side| pad[side] + border[side])
-                    .iter()
-                    .sum();
-                let cross_margin = block_sides.map(|side| resolve_len(s.margin[side], Some(basis)));
-                stretched_row_cross(style, &s, own_block, cross_pb, cross_margin)
-            } else {
-                None
+            let (inline_pb, inline_m, child_space, min_w, max_w, preferred, is_table, wrap_line) = {
+                let s = items.style(i);
+                if is_oof(s) {
+                    continue;
+                }
+                let (pad, border) = (
+                    s.padding.map(|v| v.resolve(basis).max(0.0)),
+                    s.border.map(|v| v.max(0.0)),
+                );
+                let margin = s.margin.map(|v| resolve_len(v, Some(basis)).unwrap_or(0.0));
+                let (inline_pb, inline_m) = (
+                    pad[1] + pad[3] + border[1] + border[3],
+                    margin[1] + margin[3],
+                );
+                let mut child_space = space.clone();
+                child_space.pct_inline = None;
+                child_space.orthogonal = false;
+                child_space.ignore_preferred_inline = false;
+                let stretched = if is_row {
+                    let cross_pb = block_sides
+                        .map(|side| pad[side] + border[side])
+                        .iter()
+                        .sum();
+                    let cross_margin =
+                        block_sides.map(|side| resolve_len(s.margin[side], Some(basis)));
+                    stretched_row_cross(style, s, own_block, cross_pb, cross_margin)
+                } else {
+                    None
+                };
+                set_item_block_basis(&mut child_space, node_kind, s, own_block, stretched);
+                let (child_inline, child_min, child_max) = if vertical {
+                    (s.height, s.min_height, s.max_height)
+                } else {
+                    (s.width, s.min_width, s.max_width)
+                };
+                let min_w = resolve_box(child_min, Some(basis), inline_pb, s.box_sizing);
+                let max_w = resolve_box(child_max, Some(basis), inline_pb, s.box_sizing);
+                let explicit = if node_kind == BoxKind::Replaced {
+                    resolve_box(child_inline, Some(basis), inline_pb, s.box_sizing)
+                } else {
+                    non_pct_box(child_inline, Some(basis), inline_pb, s.box_sizing)
+                };
+                let flex_basis = if is_row && s.flex_shrink == 0.0 {
+                    non_pct_box(s.flex_basis, Some(basis), inline_pb, s.box_sizing)
+                } else {
+                    None
+                };
+                let preferred = flex_basis.or(explicit);
+                let is_table = matches!(node_kind, BoxKind::Table | BoxKind::AnonymousTableWrapper);
+                let wrap_line =
+                    if !is_row && style.flex_wrap != FlexWrap::NoWrap && block_basis.is_some() {
+                        let block_pb = pad[0] + pad[2] + border[0] + border[2];
+                        let block_m = margin[0] + margin[2];
+                        let main_prop = non_pct_box(s.height, block_basis, block_pb, s.box_sizing);
+                        let main_basis =
+                            non_pct_box(s.flex_basis, block_basis, block_pb, s.box_sizing)
+                                .or(main_prop)
+                                .unwrap_or(0.0);
+                        let main_outer = (main_basis + block_pb + block_m).max(0.0);
+                        let limit = block_basis.map_or(0.0, |v| {
+                            (box_border_size(style, v.max(0.0), block_pb) - block_pb).max(0.0)
+                        });
+                        Some((main_outer, limit))
+                    } else {
+                        None
+                    };
+                (
+                    inline_pb,
+                    inline_m,
+                    child_space,
+                    min_w,
+                    max_w,
+                    preferred,
+                    is_table,
+                    wrap_line,
+                )
             };
-            set_item_block_basis(&mut child_space, node_kind, &s, own_block, stretched);
             let (intrinsic_min, intrinsic_max) = items.intrinsic(i, &child_space)?;
-            let (child_inline, child_min, child_max) = if vertical {
-                (s.height, s.min_height, s.max_height)
-            } else {
-                (s.width, s.min_width, s.max_width)
-            };
-            let min_w = resolve_box(child_min, Some(basis), inline_pb, s.box_sizing);
-            let max_w = resolve_box(child_max, Some(basis), inline_pb, s.box_sizing);
-            let explicit = if node_kind == BoxKind::Replaced {
-                resolve_box(child_inline, Some(basis), inline_pb, s.box_sizing)
-            } else {
-                non_pct_box(child_inline, Some(basis), inline_pb, s.box_sizing)
-            };
-            let flex_basis = if is_row && s.flex_shrink == 0.0 {
-                non_pct_box(s.flex_basis, Some(basis), inline_pb, s.box_sizing)
-            } else {
-                None
-            };
-            let preferred = flex_basis.or(explicit);
-            let is_table = matches!(node_kind, BoxKind::Table | BoxKind::AnonymousTableWrapper);
             let table_floor = if is_table {
                 intrinsic_min.max(0.0)
             } else {
@@ -136,17 +166,7 @@ impl Container<'_> {
                     min.max(outer_lo)
                 };
                 max += outer_hi;
-            } else if style.flex_wrap != FlexWrap::NoWrap && block_basis.is_some() {
-                let block_pb = pad[0] + pad[2] + border[0] + border[2];
-                let block_m = margin[0] + margin[2];
-                let main_prop = non_pct_box(s.height, block_basis, block_pb, s.box_sizing);
-                let main_basis = non_pct_box(s.flex_basis, block_basis, block_pb, s.box_sizing)
-                    .or(main_prop)
-                    .unwrap_or(0.0);
-                let main_outer = (main_basis + block_pb + block_m).max(0.0);
-                let limit = block_basis.map_or(0.0, |v| {
-                    (box_border_size(style, v.max(0.0), block_pb) - block_pb).max(0.0)
-                });
+            } else if let Some((main_outer, limit)) = wrap_line {
                 if has_line && line_used + gap + main_outer > limit + crate::fc::flex::EPS {
                     min += line_min;
                     max += line_max;

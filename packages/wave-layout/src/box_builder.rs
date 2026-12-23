@@ -2073,7 +2073,7 @@ fn box_kind_for_element(
     BoxKind::from_display(display)
 }
 
-fn is_replaced_tag(el: &ElementData) -> bool {
+pub(crate) fn is_replaced_tag(el: &ElementData) -> bool {
     let name: &str = &el.local_name;
     matches!(
         name,

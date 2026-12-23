@@ -145,14 +145,19 @@ fn compare(
                         .doc
                         .and_then(|d| d.element(target.node))
                         .map_or(String::new(), |e| e.local_name.to_string());
+                    let mut kids = String::new();
+                    if let Some(doc) = ctx.doc {
+                        kids = brief(doc, target.node, 4);
+                    }
                     differences.push(format!(
-                        "box {} node {:?} <{tag}> kind {:?} display {:?} ws {:?} w {:?}: min {:?} max {:?} instead of min {:?} max {:?}",
+                        "box {} node {:?} <{tag}> kind {:?} display {:?} ws {:?} w {:?} kids [{}]: min {:?} max {:?} instead of min {:?} max {:?}",
                         target.box_id.raw(),
                         target.node,
                         ctx.boxes.get(target.box_id).map(|n| n.kind),
                         style.display,
                         style.white_space,
                         style.width,
+                        kids,
                         ours.min_content,
                         ours.max_content,
                         old.min_content,
@@ -170,6 +175,29 @@ fn compare(
         .collect::<Vec<_>>()
         .join(",");
     (targets.len(), handled, equal, refused, differences)
+}
+
+fn brief(doc: &Document, node: NodeId, depth: usize) -> String {
+    let mut out = String::new();
+    if depth == 0 {
+        return out;
+    }
+    if let Some(el) = doc.element(node) {
+        let display = doc
+            .with_computed_style(node, |cv| format!("{:?}", cv.get_box().get_display()))
+            .unwrap_or_default();
+        out.push_str(&format!("<{}:{}> ", el.local_name, display));
+        let mut next = doc.links(node).and_then(|l| l.first_child());
+        while let Some(c) = next {
+            next = doc.links(c).and_then(|l| l.next_sibling);
+            if doc.element(c).is_some() {
+                out.push_str(&brief(doc, c, depth - 1));
+            } else if let Some(t) = doc.text(c) {
+                out.push_str(&format!("t({:?}) ", &t[..t.len().min(8)]));
+            }
+        }
+    }
+    out
 }
 
 impl IntrinsicProbe {
