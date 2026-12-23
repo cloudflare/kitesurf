@@ -4047,7 +4047,6 @@ fn para_base_rtl(para_base: &[(u32, bool)], offset: u32) -> bool {
     para_base.get(index.saturating_sub(1)).is_some_and(|(_, rtl)| *rtl)
 }
 
-#[cfg_attr(hotpath_wasm, hotpath::measure)]
 /// The spaces at the end of a line, which can stand on both sides of an inline edge.
 #[derive(Default)]
 struct TailSpaces {
@@ -4075,6 +4074,7 @@ impl TailSpaces {
     }
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [LineFloat], exclusions: &mut ExclusionSpace, plans: &mut Vec<Plan>) -> f32 {
     let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby, holds_annotations, line_ends, trim_start, trim_end: _ } = input;
     plans.clear();
