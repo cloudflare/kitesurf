@@ -6,16 +6,13 @@ use crate::sweep::width_store::{self, WidthStore};
 use super::{Adapter, Child, Items};
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::ConstraintSpace;
-use crate::fc::flex::helpers::{
-    child_space, is_oof, is_table, item_child_space, measure_space_cfg, notices_height,
-    set_item_block_basis,
-};
+use crate::fc::flex::helpers::{is_oof, is_table, notices_height, set_item_block_basis};
 use crate::fc::flex::Cfg;
 use crate::fc::replaced_oof::fills_available;
 use crate::fc::LayoutCtx;
-use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, PhysicalSize};
+use crate::geometry::{Direction, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize};
 use crate::style_extract::{BoxStyle, FlexDirection, FlexWrap, LengthPctAuto};
-use crate::sweep::flex::{Container, Intrinsic, ItemInfo, ItemSize, ItemSizes, Scratch, Space};
+use crate::sweep::flex::{Container, Intrinsic, ItemInfo, ItemSize, ItemSizes, Scratch, SpaceKey};
 
 impl Child<'_> {
     fn info(&self, boxes: &BoxTree) -> ItemInfo {
@@ -65,53 +62,159 @@ impl ItemSizes for Answers<'_, '_> {
     }
 }
 
-impl Answers<'_, '_> {
-    fn measure_space(&self, item: usize, stretch: Option<f32>, kind: Intrinsic) -> ConstraintSpace {
-        let child = &self.children[item];
-        let mut space = measure_space_cfg(self.cfg);
-        if is_oof(child.style) {
-            return space;
+/// Fill `space` with the child space of one item. `space` starts as a clone of `cfg.space`,
+/// and every field these rules touch is reset, so it can be reused for the next item.
+fn write_item_space(
+    space: &mut ConstraintSpace,
+    cfg: &Cfg<'_>,
+    child: &Child<'_>,
+    inline: f32,
+    block: Option<f32>,
+) {
+    let style = cfg.style;
+    let known = block.is_some();
+    let inline = inline.max(0.0);
+    let block = block.unwrap_or(0.0).max(0.0);
+    space.writing_mode = style.writing_mode;
+    space.direction = style.direction;
+    space.available = LogicalSize { inline, block };
+    space.pct_inline = Some(cfg.content_inline.max(0.0));
+    space.pct_block = known.then_some(block);
+    space.fixed_inline = Some(inline);
+    space.fixed_block = known.then_some(block);
+    space.used_inline = Some(inline);
+    space.used_block = known.then_some(block);
+    space.is_new_bfc = true;
+    space.definite_block = false;
+    space.stretch_collapses = (false, false);
+    space.quirk_pct_block = false;
+    space.orthogonal = false;
+    space.ignore_preferred_inline = false;
+    space.annotation_space = 0.0;
+    space.trim_start = false;
+    space.trim_end = false;
+    space.subgrid_cols = None;
+    space.subgrid_rows = None;
+    space.subgrid_gaps = None;
+    space.content_sized = cfg.space.content_sized;
+    space.grown_box = cfg.space.grown_box;
+    let s = child.style;
+    let kind = child.node.kind;
+    if is_oof(s) {
+        space.available.block = 0.0;
+        space.pct_block = None;
+        space.fixed_block = None;
+        space.used_block = None;
+        return;
+    }
+    let pct_table = is_table(kind)
+        && (matches!(s.width, LengthPctAuto::Percent(_))
+            || matches!(s.height, LengthPctAuto::Percent(_))
+            || matches!(s.width, LengthPctAuto::Calc { pct, .. } if pct != 0.0)
+            || matches!(s.height, LengthPctAuto::Calc { pct, .. } if pct != 0.0));
+    if pct_table {
+        space.pct_inline = None;
+    }
+    if cfg.is_row {
+        if !known
+            && (is_table(kind) || matches!(kind, BoxKind::Grid | BoxKind::Flex))
+            && [s.height, s.min_height, s.max_height]
+                .iter()
+                .any(|v| v.has_percentage())
+        {
+            space.pct_block = cfg.content_block;
         }
-        if is_table(child.node.kind) && kind != Intrinsic::TableFloor {
+        space.definite_block = known && s.height.is_auto();
+    } else if !known {
+        if !s.height.is_auto() || s.aspect_ratio.is_some() || is_table(kind) {
+            space.content_sized = Some(child.id);
+        }
+    } else {
+        let has_basis = s.flex_basis.resolve(cfg.content_block).is_some()
+            || s.height.resolve(cfg.content_block).is_some();
+        let grown = cfg.content_block.is_none() && (!has_basis || s.flex_basis.has_percentage());
+        space.grown_box = grown.then_some(child.id);
+        space.definite_block = !grown;
+    }
+}
+
+/// Fill `space` with the measure space of one item, resetting what measure asks can change.
+fn write_measure_space(
+    space: &mut ConstraintSpace,
+    cfg: &Cfg<'_>,
+    child: &Child<'_>,
+    boxes: &BoxTree,
+    stretch: Option<f32>,
+    kind: Intrinsic,
+) {
+    let inline = cfg.content_inline.max(0.0);
+    space.pct_inline = Some(inline);
+    space.fixed_inline = Some(inline);
+    space.available.inline = inline;
+    space.orthogonal = false;
+    space.ignore_preferred_inline = false;
+    space.trim_start = false;
+    space.trim_end = false;
+    space.pct_block = cfg.space.pct_block;
+    space.fixed_block = cfg.space.fixed_block;
+    space.available.block = cfg.space.available.block;
+    space.definite_block = cfg.space.definite_block;
+    let s = child.style;
+    if is_oof(s) {
+        return;
+    }
+    if is_table(child.node.kind) && kind != Intrinsic::TableFloor {
+        space.pct_inline = None;
+        space.fixed_inline = None;
+    }
+    if let Some(height) = stretch {
+        space.pct_block = stretch;
+        space.fixed_block = stretch;
+        space.available.block = height;
+    }
+    if cfg.is_row && kind != Intrinsic::TableFloor {
+        set_item_block_basis(space, child.node.kind, s, cfg.content_block, stretch);
+        space.ignore_preferred_inline = kind == Intrinsic::Content;
+        if space.ignore_preferred_inline
+            && child.node.kind == BoxKind::Replaced
+            && s.width.has_percentage()
+            && boxes.meta_of(child.node).is_form_control
+        {
             space.pct_inline = None;
             space.fixed_inline = None;
         }
-        if let Some(height) = stretch {
-            space.pct_block = stretch;
-            space.fixed_block = stretch;
-            space.available.block = height;
-        }
-        if self.cfg.is_row && kind != Intrinsic::TableFloor {
-            set_item_block_basis(
-                &mut space,
-                child.node.kind,
-                child.style,
-                self.cfg.content_block,
-                stretch,
-            );
-            space.ignore_preferred_inline = kind == Intrinsic::Content;
-            if space.ignore_preferred_inline
-                && child.node.kind == BoxKind::Replaced
-                && child.style.width.has_percentage()
-                && self.ctx.boxes.meta_of(child.node).is_form_control
-            {
-                space.pct_inline = None;
-                space.fixed_inline = None;
-            }
-        }
+    }
+}
+
+/// A column item measured at its preferred width: the rare case that measures it again.
+#[cold]
+#[inline(never)]
+fn measure_calc(
+    store: &mut WidthStore,
+    ctx: &mut LayoutCtx<'_>,
+    child: Child<'_>,
+    space: &ConstraintSpace,
+) -> (f32, f32) {
+    let mut changed = space.clone();
+    changed.ignore_preferred_inline = true;
+    let sizes = width_store::old_measure(store, ctx, child.id, child.node.node_id, &changed, false);
+    (sizes.min_content, sizes.max_content)
+}
+
+impl Answers<'_, '_> {
+    fn measure_space(&self, item: usize, stretch: Option<f32>, kind: Intrinsic) -> ConstraintSpace {
+        let mut space = self.cfg.space.clone();
+        let child = &self.children[item];
+        write_measure_space(&mut space, self.cfg, child, self.ctx.boxes, stretch, kind);
         space
     }
 
     fn measure(&mut self, item: usize, kind: Intrinsic, space: &ConstraintSpace) -> (f32, f32) {
         let child = self.children[item];
         let preferred = !self.cfg.is_row && kind == Intrinsic::Preferred && !is_oof(child.style);
-        let changed = (preferred && matches!(child.style.width, LengthPctAuto::CalcSize { .. }))
-            .then(|| {
-                let mut space = space.clone();
-                space.ignore_preferred_inline = true;
-                space
-            });
-        let space = changed.as_ref().unwrap_or(space);
+        if preferred && matches!(child.style.width, LengthPctAuto::CalcSize { .. }) {
+            return measure_calc(self.store, self.ctx, child, space);
+        }
         let sizes = width_store::old_measure(
             self.store,
             self.ctx,
@@ -124,51 +227,8 @@ impl Answers<'_, '_> {
     }
 
     fn item_space(&self, item: usize, inline: f32, block: Option<f32>) -> ConstraintSpace {
-        let child = &self.children[item];
-        let mut space = item_child_space(
-            self.ctx,
-            self.cfg,
-            child.id,
-            inline,
-            block.unwrap_or(0.0),
-            block.is_some(),
-        );
-        if is_oof(child.style) {
-            space = child_space(self.cfg, inline, 0.0, false);
-        } else if self.cfg.is_row {
-            if block.is_none()
-                && (is_table(child.node.kind)
-                    || matches!(child.node.kind, BoxKind::Grid | BoxKind::Flex))
-                && [
-                    child.style.height,
-                    child.style.min_height,
-                    child.style.max_height,
-                ]
-                .iter()
-                .any(|v| v.has_percentage())
-            {
-                space.pct_block = self.cfg.content_block;
-            }
-            space.definite_block = block.is_some() && child.style.height.is_auto();
-        } else if block.is_none() {
-            if !child.style.height.is_auto()
-                || child.style.aspect_ratio.is_some()
-                || is_table(child.node.kind)
-            {
-                space.content_sized = Some(child.id);
-            }
-        } else {
-            let has_basis = child
-                .style
-                .flex_basis
-                .resolve(self.cfg.content_block)
-                .is_some()
-                || child.style.height.resolve(self.cfg.content_block).is_some();
-            let grown = self.cfg.content_block.is_none()
-                && (!has_basis || child.style.flex_basis.has_percentage());
-            space.grown_box = grown.then_some(child.id);
-            space.definite_block = !grown;
-        }
+        let mut space = self.cfg.space.clone();
+        write_item_space(&mut space, self.cfg, &self.children[item], inline, block);
         space
     }
 }
@@ -204,7 +264,10 @@ pub(in crate::sweep) fn config<'a>(
 struct Flex<'s, 'i, 'a, 'r, 'c> {
     items: &'s mut Items<'i, 'a, 'r>,
     cfg: &'s Cfg<'c>,
-    spaces: &'s mut Vec<Space>,
+    keys: &'s mut Vec<SpaceKey>,
+    generation: u32,
+    space: ConstraintSpace,
+    measure: ConstraintSpace,
 }
 
 impl Flex<'_, '_, '_, '_, '_> {
@@ -228,43 +291,45 @@ impl Flex<'_, '_, '_, '_, '_> {
         rect: PhysicalRect,
         margins: Option<PhysicalEdges>,
     ) -> Option<bool> {
-        let space = cached_space(self.items, self.cfg, self.spaces, i, inline, block);
-        self.items.place(i, inline, block, space, rect, margins)
+        let Self {
+            items,
+            cfg,
+            keys,
+            generation,
+            space,
+            ..
+        } = self;
+        let (items, cfg, keys, generation, space) =
+            (&mut **items, &**cfg, &mut **keys, *generation, &mut *space);
+        let space = cached_space(items, cfg, keys, generation, space, i, inline, block);
+        items.place(i, inline, block, space, rect, margins)
     }
 }
 
-/// The item's space for `(inline, block)`, rebuilt only when it differs from the last ask.
+/// The item's space for `(inline, block)`, rewritten only when it differs from the last ask.
 fn cached_space<'s>(
     items: &mut Items<'_, '_, '_>,
     cfg: &Cfg<'_>,
-    spaces: &'s mut Vec<Space>,
+    keys: &mut Vec<SpaceKey>,
+    generation: u32,
+    space: &'s mut ConstraintSpace,
     item: usize,
     inline: f32,
     block: Option<f32>,
 ) -> &'s ConstraintSpace {
-    if spaces.len() <= item {
-        spaces.resize_with(item + 1, || Space {
-            inline: f32::NAN,
-            block: None,
-            space: cfg.space.clone(),
-        });
+    if keys.len() <= item {
+        keys.resize(item + 1, SpaceKey::default());
     }
-    let slot = &mut spaces[item];
-    if slot.inline != inline || slot.block != block {
-        let (mut ctx, store) = items.sweep.context_and_store();
-        let mut answers = Answers {
-            ctx: &mut ctx,
-            store,
-            children: items.children,
-            cfg,
-            intrinsic: 0,
-            at: 0,
+    let key = &mut keys[item];
+    if key.generation != generation || key.inline != inline || key.block != block {
+        write_item_space(space, cfg, &items.children[item], inline, block);
+        *key = SpaceKey {
+            generation,
+            inline,
+            block,
         };
-        slot.space = answers.item_space(item, inline, block);
-        slot.inline = inline;
-        slot.block = block;
     }
-    &spaces[item].space
+    space
 }
 
 impl ItemSizes for Flex<'_, '_, '_, '_, '_> {
@@ -277,10 +342,35 @@ impl ItemSizes for Flex<'_, '_, '_, '_, '_> {
     }
 
     fn intrinsic(&mut self, item: usize, stretch: Option<f32>, kind: Intrinsic) -> (f32, f32) {
-        let space = self.ask(|a| a.measure_space(item, stretch, kind));
-        self.items
-            .widths(item, &space)
-            .unwrap_or_else(|| self.ask(|a| a.measure(item, kind, &space)))
+        let Self {
+            items,
+            cfg,
+            measure,
+            ..
+        } = self;
+        let (items, cfg, measure) = (&mut **items, &**cfg, &mut *measure);
+        let child = &items.children[item];
+        write_measure_space(
+            measure,
+            cfg,
+            child,
+            items.sweep.islands.layout.boxes,
+            stretch,
+            kind,
+        );
+        if let Some(size) = items.widths(item, measure) {
+            return size;
+        }
+        let (mut ctx, store) = items.sweep.context_and_store();
+        let mut answers = Answers {
+            ctx: &mut ctx,
+            store,
+            children: items.children,
+            cfg,
+            intrinsic: 0,
+            at: 0,
+        };
+        answers.measure(item, kind, measure)
     }
 
     fn notices_height(&mut self, item: usize, given: bool) -> bool {
@@ -302,8 +392,18 @@ impl ItemSizes for Flex<'_, '_, '_, '_, '_> {
             sweep.tally_old("item", id, || "outOfFlow".to_string());
             return self.ask(|a| a.at(item, inline, block));
         }
-        let space = cached_space(self.items, self.cfg, self.spaces, item, inline, block);
-        self.items.answer(item, inline, block, space, false).size
+        let Self {
+            items,
+            cfg,
+            keys,
+            generation,
+            space,
+            ..
+        } = self;
+        let (items, cfg, keys, generation, space) =
+            (&mut **items, &**cfg, &mut **keys, *generation, &mut *space);
+        let space = cached_space(items, cfg, keys, generation, space, item, inline, block);
+        items.answer(item, inline, block, space, false).size
     }
 }
 
@@ -337,15 +437,23 @@ impl Adapter for Scratch {
         let count = items.children.len();
         let space = items.space;
         let cfg = config(&container, space);
-        let mut spaces = std::mem::take(&mut self.spaces);
-        for slot in &mut spaces {
-            slot.inline = f32::NAN;
+        let mut keys = std::mem::take(&mut self.keys);
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            keys.clear();
+            self.generation = 1;
         }
+        let generation = self.generation;
+        let space = cfg.space.clone();
+        let measure = cfg.space.clone();
         let result = (|| {
             let mut flex = Flex {
                 items,
                 cfg: &cfg,
-                spaces: &mut spaces,
+                keys: &mut keys,
+                generation,
+                space,
+                measure,
             };
             let size = container.layout(count, &mut flex, self).ok()?;
             for (i, &rect) in self.rects.iter().enumerate() {
@@ -357,7 +465,7 @@ impl Adapter for Scratch {
             }
             Some(size)
         })();
-        self.spaces = spaces;
+        self.keys = keys;
         result
     }
 
