@@ -22,7 +22,10 @@ export class EarlyDocumentScan {
   private bufferedBytes = 0;
   private stream: DocumentScanStream | null = null;
 
-  constructor(contentType: string) {
+  constructor(
+    contentType: string,
+    private readonly onScanBytes?: (chunk: Uint8Array) => void,
+  ) {
     this.contentType = contentType;
     const mime = (contentType.split(";")[0] ?? "").trim().toLowerCase();
     this.headerEncoding = encodingFromContentType(contentType);
@@ -39,6 +42,7 @@ export class EarlyDocumentScan {
     if (this.state === "disabled") return;
     if (this.state === "scanning") {
       this.stream?.push(chunk);
+      this.onScanBytes?.(chunk);
       return;
     }
     this.buffered.push(chunk);
@@ -89,10 +93,13 @@ export class EarlyDocumentScan {
   private startScanning(): void {
     const stream = new DocumentScanStream();
     this.stream = stream;
-    for (const chunk of this.buffered) stream.push(chunk);
+    this.state = "scanning";
+    for (const chunk of this.buffered) {
+      stream.push(chunk);
+      this.onScanBytes?.(chunk);
+    }
     this.buffered = [];
     this.bufferedBytes = 0;
-    this.state = "scanning";
   }
 
   private hasBom(): boolean {

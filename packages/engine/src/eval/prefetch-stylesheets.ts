@@ -33,6 +33,12 @@ export interface PrefetchedStylesheets {
   cancel(): void;
 }
 
+export interface EarlyStylesheetPrefetch extends PrefetchedStylesheets {
+  addLinks(links: readonly ScannedStylesheetLink[]): void;
+  /** Adopts the final list, cancels other entries and stops deferring Network events. */
+  finalize(links: readonly ScannedStylesheetLink[], cspHeaders: readonly string[]): boolean;
+}
+
 type CachedStylesheet =
   | {
       status: number;
@@ -85,9 +91,9 @@ function decodeHtmlAttr(raw: string): string {
   );
 }
 
-function parseLinkAttributes(tag: string): Map<string, string> {
+function parseTagAttributes(tag: string, nameLength: number): Map<string, string> {
   const attrs = new Map<string, string>();
-  let pos = 5; // skip "<link"
+  let pos = nameLength; // skip "<link" or "<meta"
   const len = tag.length;
   while (pos < len) {
     while (pos < len && /[\s/]/.test(tag[pos] ?? "")) pos++;
@@ -242,38 +248,131 @@ function advancePastMarkupAt(html: string, lt: number, limit: number): number {
   return gt < 0 ? -1 : gt + 1;
 }
 
-const LINK_OPEN_RE = /<link(?=[\t\n\f\r />])/gi;
+const TAG_OPEN_RE = /<(link|meta)(?=[\t\n\f\r />])/gi;
 
-function forEachLinkTag(html: string, visit: (attrs: Map<string, string>) => boolean | void): void {
-  const limit = Math.min(html.length, MAX_SCAN_HTML_CHARS);
-  if (limit === 0) return;
+/**
+ * Walks `<link>` and `<meta>` tags over text that arrives in pieces. An unfinished tag, comment
+ * or raw block waits in the buffer for the next push.
+ */
+export class LinkTagScanner {
+  private html = "";
+  private cursor = 0;
+  private searchFrom = 0;
+  private stopped = false;
+  private metaCspSeen = false;
 
-  // Advance the full-markup cursor only up to each `<link` match so body markup after the
-  // last `<link>` is skipped by V8's regex engine with zero lowercase string allocation.
-  let cursor = 0;
-  LINK_OPEN_RE.lastIndex = 0;
-  for (let match = LINK_OPEN_RE.exec(html); match !== null; match = LINK_OPEN_RE.exec(html)) {
-    const pos = match.index;
-    if (pos >= limit) break;
-    if (pos < cursor) continue;
+  constructor(
+    private readonly visit: (attrs: Map<string, string>) => boolean | void,
+    private readonly onMetaCsp?: () => boolean | void,
+  ) {}
 
-    while (cursor < pos) {
-      const lt = html.indexOf("<", cursor);
-      if (lt < 0 || lt >= pos) {
-        cursor = pos;
+  get sawMetaCsp(): boolean {
+    return this.metaCspSeen;
+  }
+
+  stop(): void {
+    this.stopped = true;
+  }
+
+  push(chunk: string): void {
+    if (this.stopped || chunk.length === 0) return;
+    this.html += chunk;
+    this.process(false);
+  }
+
+  finish(): void {
+    if (this.stopped) return;
+    this.process(true);
+  }
+
+  private process(final: boolean): void {
+    const html = this.html;
+    const capped = html.length >= MAX_SCAN_HTML_CHARS;
+    const limit = Math.min(html.length, MAX_SCAN_HTML_CHARS);
+    if (limit === 0) return;
+    let cursor = this.cursor;
+    if (cursor >= limit) {
+      this.cursor = limit;
+      return;
+    }
+    let searchFrom = Math.min(Math.max(this.searchFrom, cursor), limit);
+    const done = final || capped;
+    const re = TAG_OPEN_RE;
+    re.lastIndex = searchFrom;
+    for (let match = re.exec(html); match !== null; match = re.exec(html)) {
+      const pos = match.index;
+      if (pos >= limit) break;
+      if (pos < cursor) continue;
+
+      while (cursor < pos) {
+        const lt = html.indexOf("<", cursor);
+        if (lt < 0 || lt >= pos) {
+          cursor = pos;
+          break;
+        }
+        const next = advancePastMarkupAt(html, lt, limit);
+        if (next < 0) {
+          if (!done) {
+            this.cursor = lt;
+            this.searchFrom = lt;
+            return;
+          }
+          this.cursor = limit;
+          this.searchFrom = limit;
+          this.stopped = true;
+          return;
+        }
+        if (next >= limit && !done) {
+          this.cursor = lt;
+          this.searchFrom = lt;
+          return;
+        }
+        cursor = next;
+      }
+
+      if (cursor !== pos) continue;
+      const rawName = (match[1] ?? "").toLowerCase();
+      const nameLength = rawName === "meta" ? 6 : 5;
+      const gt = findTagEnd(html, pos + nameLength, limit);
+      if (gt < 0) {
+        if (!done) {
+          this.cursor = pos;
+          this.searchFrom = pos;
+          return;
+        }
         break;
       }
-      const next = advancePastMarkupAt(html, lt, limit);
-      if (next < 0) return;
-      cursor = next;
+      cursor = gt + 1;
+      const attrs = parseTagAttributes(html.slice(pos, gt + 1), nameLength);
+      if (rawName === "meta") {
+        if ((attrs.get("http-equiv") ?? "").trim().toLowerCase() === "content-security-policy") {
+          this.metaCspSeen = true;
+          if (this.onMetaCsp?.() === false) {
+            this.stopped = true;
+            this.cursor = cursor;
+            this.searchFrom = cursor;
+            return;
+          }
+        }
+      } else if (this.visit(attrs) === false) {
+        this.stopped = true;
+        this.cursor = cursor;
+        this.searchFrom = cursor;
+        return;
+      }
+      re.lastIndex = cursor;
+      searchFrom = cursor;
     }
-
-    if (cursor !== pos) continue;
-    const gt = findTagEnd(html, pos + 5, limit);
-    if (gt < 0) break;
-    cursor = gt + 1;
-    if (visit(parseLinkAttributes(html.slice(pos, gt + 1))) === false) break;
+    this.cursor = cursor;
+    this.searchFrom = done ? limit : Math.max(cursor, Math.min(limit, html.length - 5));
+    if (done && limit === MAX_SCAN_HTML_CHARS) this.stopped = true;
   }
+}
+
+function forEachLinkTag(html: string, visit: (attrs: Map<string, string>) => boolean | void): void {
+  const scanner = new LinkTagScanner(visit);
+  scanner.push(html);
+  scanner.finish();
 }
 
 export interface ScannedLinkPrefetches {
@@ -281,53 +380,64 @@ export interface ScannedLinkPrefetches {
   preloadScripts: string[];
 }
 
-/**
- * Extracts render-blocking stylesheets and `<link rel="preload" as="script">` URLs in document
- * order, skipping comments, quoted attributes, and rawtext/RCDATA/template/noscript blocks.
- */
-export function scanLinkPrefetches(html: string, baseUrl: string): ScannedLinkPrefetches {
-  const stylesheets: ScannedStylesheetLink[] = [];
-  const preloadScripts: string[] = [];
-  const seenStylesheets = new Set<string>();
-  const seenPreloads = new Set<string>();
-  forEachLinkTag(html, (attrs) => {
+export class LinkPrefetchCollector {
+  readonly stylesheets: ScannedStylesheetLink[] = [];
+  readonly preloadScripts: string[] = [];
+  private readonly seenStylesheets = new Set<string>();
+  private readonly seenPreloads = new Set<string>();
+
+  constructor(
+    private readonly baseUrl: string,
+    private readonly onStylesheet?: (link: ScannedStylesheetLink) => void,
+  ) {}
+
+  visit(attrs: Map<string, string>): boolean {
     const relTokens = (attrs.get("rel") ?? "").trim().toLowerCase().split(/\s+/);
     if (
-      stylesheets.length < MAX_PREFETCH_STYLESHEETS &&
+      this.stylesheets.length < MAX_PREFETCH_STYLESHEETS &&
       !attrs.has("disabled") &&
       relTokens.includes("stylesheet") &&
       !relTokens.includes("alternate") &&
       isRenderBlockingMedia(attrs.get("media"))
     ) {
-      const resolved = resolveHttpLinkUrl(attrs.get("href"), baseUrl);
+      const resolved = resolveHttpLinkUrl(attrs.get("href"), this.baseUrl);
       if (resolved) {
         const corsMode = normalizeCrossOrigin(attrs.get("crossorigin"));
         const key = `${resolved}\0${corsMode}`;
-        if (!seenStylesheets.has(key)) {
-          seenStylesheets.add(key);
-          stylesheets.push({ url: resolved, corsMode });
+        if (!this.seenStylesheets.has(key)) {
+          this.seenStylesheets.add(key);
+          const link = { url: resolved, corsMode };
+          this.stylesheets.push(link);
+          this.onStylesheet?.(link);
         }
       }
     }
     if (
-      preloadScripts.length < MAX_PRELOAD_SCRIPTS &&
+      this.preloadScripts.length < MAX_PRELOAD_SCRIPTS &&
       relTokens.includes("preload") &&
       (attrs.get("as") ?? "").trim().toLowerCase() === "script"
     ) {
-      const resolved = resolveHttpLinkUrl(attrs.get("href"), baseUrl);
-      if (resolved && !seenPreloads.has(resolved)) {
-        seenPreloads.add(resolved);
-        preloadScripts.push(resolved);
+      const resolved = resolveHttpLinkUrl(attrs.get("href"), this.baseUrl);
+      if (resolved && !this.seenPreloads.has(resolved)) {
+        this.seenPreloads.add(resolved);
+        this.preloadScripts.push(resolved);
       }
     }
-    if (
-      stylesheets.length >= MAX_PREFETCH_STYLESHEETS &&
-      preloadScripts.length >= MAX_PRELOAD_SCRIPTS
-    ) {
-      return false;
-    }
-  });
-  return { stylesheets, preloadScripts };
+    return !(
+      this.stylesheets.length >= MAX_PREFETCH_STYLESHEETS &&
+      this.preloadScripts.length >= MAX_PRELOAD_SCRIPTS
+    );
+  }
+}
+
+/**
+ * Extracts render-blocking stylesheets and `<link rel="preload" as="script">` URLs in document
+ * order, skipping comments, quoted attributes, and rawtext/RCDATA/template/noscript blocks.
+ */
+export function scanLinkPrefetches(html: string, baseUrl: string): ScannedLinkPrefetches {
+  const collector = new LinkPrefetchCollector(baseUrl);
+  forEachLinkTag(html, (attrs) => collector.visit(attrs));
+  return { stylesheets: collector.stylesheets, preloadScripts: collector.preloadScripts };
 }
 
 function resolveHttpLinkUrl(href: string | undefined, baseUrl: string): string | null {
@@ -348,7 +458,7 @@ function resolveHttpLinkUrl(href: string | undefined, baseUrl: string): string |
   return resolved.href;
 }
 
-function cspMayRestrictStyles(cspHeaders: readonly string[]): boolean {
+export function cspMayRestrictStyles(cspHeaders: readonly string[]): boolean {
   for (const policy of cspHeaders) {
     if (/\b(?:style-src|style-src-elem|default-src)\b/i.test(policy)) return true;
   }
@@ -363,9 +473,7 @@ function requestHeader(headers: Array<[string, string]>, name: string): string {
   return "";
 }
 
-export interface StartStylesheetPrefetchOptions {
-  /** The caller's `scanLinkPrefetches(html, baseUrl).stylesheets` from its single source scan. */
-  scannedLinks: readonly ScannedStylesheetLink[];
+export interface StylesheetPrefetchOptions {
   pageUrl: string;
   pageOrigin: string;
   connectionId: string;
@@ -376,7 +484,16 @@ export interface StartStylesheetPrefetchOptions {
   referrerPolicy?: string;
   cspHeaders: readonly string[];
   sandboxOutbound: SandboxOutboundOverride;
+  /** Holds this navigation's early Network events until the document is announced. */
+  networkHoldKey?: string;
 }
+
+export interface StartStylesheetPrefetchOptions extends StylesheetPrefetchOptions {
+  /** The caller's `scanLinkPrefetches(html, baseUrl).stylesheets` from its single source scan. */
+  scannedLinks: readonly ScannedStylesheetLink[];
+}
+
+type PrefetcherInternal = EarlyStylesheetPrefetch & { hasEntries(): boolean };
 
 /**
  * Starts best-effort fetches for render-blocking `<link rel="stylesheet">` tags in parallel
@@ -395,7 +512,24 @@ export function startStylesheetPrefetch(
     : links;
   if (eligible.length === 0) return null;
 
-  const outbound = opts.sandboxOutbound.parent({
+  const prefetcher = createStylesheetPrefetcher({ ...opts, networkHoldKey: undefined });
+  prefetcher.addLinks(eligible);
+  if (!prefetcher.hasEntries()) {
+    prefetcher.cancel();
+    return null;
+  }
+  return prefetcher;
+}
+
+export function createEarlyStylesheetPrefetch(
+  opts: StylesheetPrefetchOptions,
+): EarlyStylesheetPrefetch {
+  return createStylesheetPrefetcher(opts);
+}
+
+function createStylesheetPrefetcher(opts: StylesheetPrefetchOptions): PrefetcherInternal {
+  const connectionId = opts.connectionId;
+  const baseProps = {
     pageOrigin: opts.pageOrigin,
     pageUrl: opts.pageUrl,
     referrerPolicy: opts.referrerPolicy,
@@ -404,14 +538,28 @@ export function startStylesheetPrefetch(
     extraHeaders: opts.extraHeaders,
     connectionId: opts.connectionId,
     cookieKey: opts.cookieKey,
-  });
+  };
+  let deferEvents = opts.networkHoldKey !== undefined;
+  let outboundDeferred: ReturnType<SandboxOutboundOverride["parent"]> | null = null;
+  let outboundNormal: ReturnType<SandboxOutboundOverride["parent"]> | null = null;
+  const getOutbound = () => {
+    if (deferEvents) {
+      return (outboundDeferred ??= opts.sandboxOutbound.parent({
+        ...baseProps,
+        networkHoldKey: opts.networkHoldKey,
+      }));
+    }
+    return (outboundNormal ??= opts.sandboxOutbound.parent(baseProps));
+  };
 
   const controller = new AbortController();
   const entries = new Map<string, Promise<CachedStylesheet | null>>();
+  const entryAborts = new Map<string, AbortController>();
   const liveStreams = new Set<() => void>();
   let cancelled = false;
   let batchBytes = 0;
   let active = 0;
+  let started = 0;
   const waiters: Array<() => void> = [];
 
   // Own every handed-off stream: enforce a read deadline, keep its buffered head
@@ -477,8 +625,8 @@ export function startStylesheetPrefetch(
     );
   };
 
-  const acquireSlot = async (): Promise<boolean> => {
-    if (controller.signal.aborted) return false;
+  const acquireSlot = async (signal: AbortSignal): Promise<boolean> => {
+    if (controller.signal.aborted || signal.aborted) return false;
     if (active < MAX_PREFETCH_CONCURRENCY) {
       active++;
       return true;
@@ -486,12 +634,14 @@ export function startStylesheetPrefetch(
     await new Promise<void>((resolve) => {
       const onAbort = () => resolve();
       controller.signal.addEventListener("abort", onAbort, { once: true });
+      signal.addEventListener("abort", onAbort, { once: true });
       waiters.push(() => {
         controller.signal.removeEventListener("abort", onAbort);
+        signal.removeEventListener("abort", onAbort);
         resolve();
       });
     });
-    if (controller.signal.aborted) return false;
+    if (controller.signal.aborted || signal.aborted) return false;
     active++;
     return true;
   };
@@ -501,8 +651,45 @@ export function startStylesheetPrefetch(
     if (next) next();
   };
 
-  for (const { url, corsMode } of eligible) {
+  const cancelEntry = (key: string): void => {
+    const pending = entries.get(key);
+    if (!pending) return;
+    entries.delete(key);
+    entryAborts.get(key)?.abort();
+    entryAborts.delete(key);
+    void pending.then((cached) => {
+      if (cached?.stream) void cached.stream.cancel().catch(() => {});
+    });
+  };
+
+  const cancelAll = (): void => {
+    cancelled = true;
+    for (const abort of entryAborts.values()) abort.abort();
+    entryAborts.clear();
+    for (const abortStream of [...liveStreams]) {
+      abortStream();
+    }
+    liveStreams.clear();
+    for (const pending of entries.values()) {
+      void pending.then((cached) => {
+        if (cached?.stream) void cached.stream.cancel().catch(() => {});
+      });
+    }
+    entries.clear();
+    controller.abort();
+  };
+
+  const addLink = (link: ScannedStylesheetLink): void => {
+    if (cancelled) return;
+    if (cspMayRestrictStyles(opts.cspHeaders)) return;
+    if (started >= MAX_PREFETCH_STYLESHEETS) return;
+    const { url, corsMode } = link;
     const key = `${url}\0${corsMode}`;
+    if (entries.has(key)) return;
+    if (connectionId && anyInterceptionMatches(connectionId, url, "Stylesheet")) return;
+    started += 1;
+    const entryAbort = new AbortController();
+    entryAborts.set(key, entryAbort);
     const headers: Record<string, string> = {
       "x-kitesurf-resource-type": "Stylesheet",
       "x-kitesurf-initiator": "parser",
@@ -517,21 +704,25 @@ export function startStylesheetPrefetch(
     if (opts.cookieKey) headers["x-kitesurf-cookie-key"] = opts.cookieKey;
 
     const promise = (async (): Promise<CachedStylesheet | null> => {
-      if (!(await acquireSlot())) return null;
-      const reqCtrl = new AbortController();
-      const onParentAbort = () => reqCtrl.abort();
+      if (!(await acquireSlot(entryAbort.signal))) return null;
+      const onParentAbort = () => entryAbort.abort();
       controller.signal.addEventListener("abort", onParentAbort, { once: true });
-      const timer = setTimeout(() => reqCtrl.abort(), PREFETCH_TIMEOUT_MS);
+      const timer = setTimeout(() => entryAbort.abort(), PREFETCH_TIMEOUT_MS);
       let chargedBatch = 0;
       let kept = false;
       try {
-        const resp = await outbound.fetch(
-          new Request(url, { method: "GET", headers, redirect: "manual", signal: reqCtrl.signal }),
+        const resp = await getOutbound().fetch(
+          new Request(url, {
+            method: "GET",
+            headers,
+            redirect: "manual",
+            signal: entryAbort.signal,
+          }),
         );
         const respHeaders = extractStylesheetHeaders(resp);
         const readCap = Math.min(MAX_STYLESHEET_BYTES, MAX_PREFETCH_TOTAL_BYTES);
         if (declaredOverCap(resp.headers, readCap) || batchBytes >= MAX_PREFETCH_TOTAL_BYTES) {
-          if (cancelled) {
+          if (cancelled || entryAbort.signal.aborted) {
             await resp.body?.cancel().catch(() => {});
             return null;
           }
@@ -571,7 +762,7 @@ export function startStylesheetPrefetch(
         }
         // Over readCap, batch budget, or connection budget: hand the page the in-flight response
         // as a stream (replayed chunks plus unread tail) so it is never fetched a second time.
-        if (cancelled) {
+        if (cancelled || entryAbort.signal.aborted) {
           await got.rest.cancel().catch(() => {});
           return null;
         }
@@ -588,13 +779,41 @@ export function startStylesheetPrefetch(
         if (!kept && chargedBatch > 0) batchBytes -= chargedBatch;
         clearTimeout(timer);
         controller.signal.removeEventListener("abort", onParentAbort);
+        if (entryAborts.get(key) === entryAbort) entryAborts.delete(key);
         releaseSlot();
       }
     })();
     entries.set(key, promise);
-  }
+  };
+
+  const addLinks = (links: readonly ScannedStylesheetLink[]): void => {
+    for (const link of links) addLink(link);
+  };
 
   return {
+    hasEntries(): boolean {
+      return entries.size > 0;
+    },
+    addLinks,
+    finalize(links: readonly ScannedStylesheetLink[], cspHeaders: readonly string[]): boolean {
+      deferEvents = false;
+      if (cspMayRestrictStyles(cspHeaders)) {
+        cancelAll();
+        return false;
+      }
+      const keep = new Set<string>();
+      for (const link of links) {
+        if (connectionId && anyInterceptionMatches(connectionId, link.url, "Stylesheet")) continue;
+        keep.add(`${link.url}\0${link.corsMode}`);
+      }
+      for (const key of [...entries.keys()]) {
+        if (!keep.has(key)) cancelEntry(key);
+      }
+      for (const link of links) {
+        if (keep.has(`${link.url}\0${link.corsMode}`)) addLink(link);
+      }
+      return entries.size > 0;
+    },
     take(req: SessionOutboundRequest): Promise<Response | null> | null {
       if (req.method !== "GET") return null;
       if (requestHeader(req.headers, "x-kitesurf-resource-type") !== "Stylesheet") return null;
@@ -615,18 +834,7 @@ export function startStylesheetPrefetch(
       });
     },
     cancel(): void {
-      cancelled = true;
-      for (const abortStream of [...liveStreams]) {
-        abortStream();
-      }
-      liveStreams.clear();
-      for (const pending of entries.values()) {
-        void pending.then((cached) => {
-          if (cached?.stream) void cached.stream.cancel().catch(() => {});
-        });
-      }
-      entries.clear();
-      controller.abort();
+      cancelAll();
     },
   };
 }

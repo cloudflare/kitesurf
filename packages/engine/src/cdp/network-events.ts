@@ -26,6 +26,8 @@ export interface BeginRequestOpts {
   sessionIds?: Array<string | undefined>;
   timestamp?: Protocol.Network.MonotonicTime;
   requestId?: Protocol.Network.RequestId;
+  /** Holds this request's events under a group until that group is released. */
+  deferKey?: string;
 }
 
 export interface CompleteRequestOpts {
@@ -95,6 +97,9 @@ export class NetworkEventTracker {
   private disposed = false;
 
   private pending: CdpEvent[] = [];
+  private heldGroups = new Set<string>();
+  private heldRequests = new Map<string, string>();
+  private heldEvents = new Map<string, CdpEvent[]>();
 
   private inFlightCount = 0;
 
@@ -227,6 +232,55 @@ export class NetworkEventTracker {
     }
   }
 
+  beginHold(key: string): void {
+    this.heldGroups.add(key);
+  }
+
+  releaseHeld(key: string): void {
+    this.heldGroups.delete(key);
+    const held = this.heldEvents.get(key);
+    this.heldEvents.delete(key);
+    if (held && held.length > 0) this.pending.push(...held);
+    for (const [requestId, heldKey] of this.heldRequests) {
+      if (heldKey === key) this.heldRequests.delete(requestId);
+    }
+  }
+
+  discardHeld(key: string): void {
+    this.heldGroups.delete(key);
+    for (const [requestId, heldKey] of this.heldRequests) {
+      if (heldKey !== key) continue;
+      this.heldRequests.delete(requestId);
+      const rec = this.records.get(requestId);
+      if (!rec) continue;
+      if (!rec.completed) this.inFlightCount--;
+      this.dropBody(rec);
+      this.records.delete(requestId);
+      const idx = this.order.indexOf(requestId);
+      if (idx >= 0) this.order.splice(idx, 1);
+    }
+    this.heldEvents.delete(key);
+  }
+
+  private pushPending(ev: CdpEvent): void {
+    const params = (ev as { params?: unknown }).params;
+    const requestId =
+      typeof params === "object" && params !== null && "requestId" in params
+        ? (params as { requestId?: unknown }).requestId
+        : undefined;
+    const key = typeof requestId === "string" ? this.heldRequests.get(requestId) : undefined;
+    if (key !== undefined) {
+      let list = this.heldEvents.get(key);
+      if (!list) {
+        list = [];
+        this.heldEvents.set(key, list);
+      }
+      list.push(ev);
+      return;
+    }
+    this.pending.push(ev);
+  }
+
   private enqueue(ev: CdpEvent, sessionIds: Array<string | undefined>): void {
     this.enqueueTo((sessionId) => this.isEnabled(sessionId), ev, sessionIds);
   }
@@ -238,16 +292,16 @@ export class NetworkEventTracker {
     sessionIds: Array<string | undefined>,
   ): void {
     if (sessionIds.length === 0) {
-      if (enabled(undefined)) this.pending.push(ev);
+      if (enabled(undefined)) this.pushPending(ev);
       return;
     }
     let delivered = false;
     for (const sid of sessionIds) {
       if (!enabled(sid)) continue;
-      this.pending.push({ ...ev, sessionId: sid } as CdpEvent);
+      this.pushPending({ ...ev, sessionId: sid } as CdpEvent);
       delivered = true;
     }
-    if (!delivered && enabled(undefined)) this.pending.push(ev);
+    if (!delivered && enabled(undefined)) this.pushPending(ev);
   }
 
   /** Queues a Log entry for the owning target's sessions; the page never sees it. */
@@ -273,6 +327,9 @@ export class NetworkEventTracker {
 
   beginRequest(opts: BeginRequestOpts): Protocol.Network.RequestId {
     const requestId = opts.requestId ?? this.newRequestId();
+    if (opts.deferKey !== undefined && this.heldGroups.has(opts.deferKey)) {
+      this.heldRequests.set(requestId, opts.deferKey);
+    }
     const ts = opts.timestamp ?? this.monotonicSeconds();
     // Snapshot recipients at request start; later target changes cannot retarget its events.
     const sessionIds = opts.sessionIds
@@ -698,6 +755,9 @@ export class NetworkEventTracker {
     this.order.length = 0;
     this.targetAttributions.clear();
     this.logEnabledSessions.clear();
+    this.heldGroups.clear();
+    this.heldRequests.clear();
+    this.heldEvents.clear();
   }
 
   retainedBodyBytes(): number {
