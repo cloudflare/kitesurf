@@ -198,6 +198,8 @@ struct PatternCache {
     slots: FxHashMap<PatternKey, u32>,
     tick: u64,
     total_units: usize,
+    last_slot: u32,
+    scratch: regress::MatchScratch,
 }
 
 struct PatternEntry {
@@ -218,6 +220,27 @@ impl PatternCache {
         self.tick += 1;
         entry.used = self.tick;
         Some(slot)
+    }
+
+    fn resolve_cached(
+        &mut self,
+        vm: &mut Vm,
+        data: &RegExpData,
+        flags: RegExpFlags,
+    ) -> Option<(usize, CompiledHandle, bool)> {
+        let handle = data.compiled;
+        if handle.stamp != 0
+            && let Some(entry) = self
+                .entries
+                .get(handle.slot as usize)
+                .and_then(Option::as_ref)
+            && entry.stamp == handle.stamp
+        {
+            return Some((handle.slot as usize, handle, true));
+        }
+        let key = (vm.heap.strings.hash_of(data.source), flags.0);
+        let found = self.by_source(&mut vm.heap, key, data.source)?;
+        Some((found.slot as usize, found, false))
     }
 
     fn by_handle(&mut self, handle: CompiledHandle) -> Option<Rc<CompiledPattern>> {
@@ -401,6 +424,63 @@ pub(super) fn with_compiled<T>(
     });
     remember_handle(vm, regexp, handle);
     run(vm, &compiled)
+}
+
+/// Runs a simple match using the pattern cache's reusable scratch in one TLS borrow.
+/// Returns `Ok(None)` when the pattern needs compilation, has named groups, `d`, or own engine.
+pub(super) fn exec_simple_cached<T>(
+    vm: &mut Vm,
+    regexp: ObjectId,
+    data: &RegExpData,
+    flags: RegExpFlags,
+    input: StringId,
+    start: u32,
+    on_result: impl FnOnce(&mut Vm, Option<Range<usize>>, &[Option<Range<usize>>]) -> R<T>,
+) -> R<Option<T>> {
+    let mut resolved: Option<CompiledHandle> = None;
+    let outcome = PATTERN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let Some((slot, handle, was_cached)) = cache.resolve_cached(vm, data, flags) else {
+            return Ok(None);
+        };
+        if !was_cached {
+            resolved = Some(handle);
+        }
+        if cache.last_slot != slot as u32 {
+            cache.tick += 1;
+            cache.last_slot = slot as u32;
+            let tick = cache.tick;
+            if let Some(entry) = cache.entries[slot].as_mut() {
+                entry.used = tick;
+            }
+        }
+        let PatternCache {
+            entries, scratch, ..
+        } = &mut *cache;
+        let Some(entry) = entries[slot].as_ref() else {
+            return Ok(None);
+        };
+        let compiled = &entry.compiled;
+        if compiled.own.is_some() || compiled.has_named_groups || compiled.regress.has_indices() {
+            return Ok(None);
+        }
+        let mut steps = Steps::of(vm);
+        let range = vm.heap.strings.with_view(input, false, |text| {
+            compiled
+                .regress
+                .exec_view_into(text, start, &mut steps, scratch)
+        });
+        steps.charge(vm)?;
+        let value = on_result(vm, range, scratch.captures())?;
+        if scratch.captures().len() > 128 {
+            *scratch = regress::MatchScratch::default();
+        }
+        Ok(Some(value))
+    })?;
+    if let Some(handle) = resolved {
+        remember_handle(vm, regexp, handle);
+    }
+    Ok(outcome)
 }
 
 fn has_possible_named_group(units: &[u16]) -> bool {

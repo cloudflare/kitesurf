@@ -405,28 +405,8 @@ impl StringArena {
                 return unit.map_or(StringId::EMPTY, |unit| self.unit_text(unit));
             }
         }
-        if let Some(data) = self.get(parent)
-            && !matches!(
-                data.kind,
-                StringKind::Slice { .. } | StringKind::Rope { .. }
-            )
-        {
-            let parent_len = data.kind.len();
-            if start < parent_len && len > 0 {
-                let clamped = len.min(parent_len - start);
-                let small = !matches!(data.kind, StringKind::Utf16(_))
-                    && parent_len > 64
-                    && (clamped < 64 || (clamped as usize) * 16 < parent_len as usize);
-                if !small && !(start == 0 && clamped == parent_len) {
-                    let ascii = data.traits.is_ascii();
-                    let kind = StringKind::Slice {
-                        parent,
-                        start,
-                        len: clamped,
-                    };
-                    return self.alloc_with_ascii(kind, ascii);
-                }
-            }
+        if let Some(id) = self.fast_flat_slice(parent, start, len) {
+            return id;
         }
         self.slice_within(parent, start, len, true)
     }

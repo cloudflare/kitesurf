@@ -569,21 +569,66 @@ pub(super) fn typed_length_fill(vm: &mut Vm, id: ObjectId) -> bool {
     }
 }
 
+/// Checks whether `(proto, atom)` currently caches a stateless getter with a direct shortcut.
+/// `describe` has already watched the prototype chain, so epoch checks keep the site sound.
+pub(super) fn fast_native_getter_ready(vm: &Vm, proto: ObjectId, atom: Atom) -> bool {
+    proto_cache::probe_getter(vm, proto, atom)
+        .and_then(Value::as_object)
+        .is_some_and(|callee| super::call::is_fast_getter(vm, callee))
+}
+
+#[inline(always)]
+fn fast_native_getter(vm: &Vm, id: ObjectId, proto: Option<ObjectId>, atom: Atom) -> Value {
+    let Some(proto) = proto else {
+        return Value::EMPTY;
+    };
+    let Some(callee) = proto_cache::probe_getter(vm, proto, atom).and_then(Value::as_object) else {
+        return Value::EMPTY;
+    };
+    super::call::run_fast_getter(vm, callee, id)
+}
+
+#[inline(always)]
+fn read_typed_length_inline(
+    vm: &Vm,
+    aux: u32,
+    atom: Atom,
+    id: ObjectId,
+    proto: Option<ObjectId>,
+) -> Value {
+    if aux >> 8 != 0 {
+        return fast_native_getter(vm, id, proto, atom);
+    }
+    let header = vm.heap.header(id);
+    if let Some(length) = super::upvalue::unasked_length(vm, header) {
+        return length;
+    }
+    typed_length(vm, id).unwrap_or(Value::EMPTY)
+}
+
+#[inline(never)]
+fn pic_typed_length(vm: &Vm, entry: &PicEntry, cache: &InlineCache, id: ObjectId) -> Option<Value> {
+    let proto = (entry.aux >> 8 != 0)
+        .then(|| vm.heap.proto_of(id))
+        .flatten();
+    answer(read_typed_length_inline(
+        vm, entry.aux, cache.atom, id, proto,
+    ))
+}
+
 /// Reads what the cell of the object says little about. One call for all of these keeps the
 /// main loop small. It gets the parts of the cache, which as a whole would go through memory.
 #[inline(never)]
 fn view_elsewhere(vm: &mut Vm, aux: u32, shape: ShapeId, atom: Atom, id: ObjectId) -> Value {
     let kind = aux & 0xFF;
-    let current = vm.heap.shape_of(id);
+    let word0 = vm.heap.get_word(id.raw(), 0);
+    let current = ShapeId(word0 as u32);
     if kind == IcKind::TypedLength as u32 {
-        if current == shape {
-            let header = vm.heap.header(id);
-            if let Some(length) = super::upvalue::unasked_length(vm, header) {
-                return length;
-            }
-            return typed_length(vm, id).unwrap_or(Value::EMPTY);
+        if current != shape {
+            return Value::EMPTY;
         }
-        return Value::EMPTY;
+        let proto = ObjectId::from_raw((word0 >> 32) as u32);
+        return read_typed_length_inline(vm, aux, atom, id, proto);
     }
     if kind == IcKind::Megamorphic as u32 && aux >> 8 != 0 {
         proto_cache::find_by_name(vm, id, atom)
@@ -652,8 +697,8 @@ fn view_pic_get(view: RawView, vm: &mut Vm, cache: &InlineCache, id: ObjectId) -
                 return Some(Value::from_u32(length));
             }
             kind if kind == IcKind::TypedLength as u32 => {
-                if let Some(length) = typed_length(vm, id) {
-                    return Some(length);
+                if let Some(value) = pic_typed_length(vm, entry, cache, id) {
+                    return Some(value);
                 }
             }
             _ => {}

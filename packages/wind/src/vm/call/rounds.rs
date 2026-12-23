@@ -36,16 +36,16 @@ mod tests;
 pub(super) struct Method(u32);
 
 impl Method {
-    pub(super) const FOR_EACH: Self = Self(64);
-    pub(super) const MAP: Self = Self(65);
-    pub(super) const FILTER: Self = Self(66);
-    pub(super) const FIND: Self = Self(67);
-    pub(super) const FIND_INDEX: Self = Self(68);
-    pub(super) const SOME: Self = Self(69);
-    pub(super) const EVERY: Self = Self(70);
-    pub(super) const REDUCE: Self = Self(71);
-    pub(super) const FOR_EACH_ENTRY: Self = Self(72);
-    pub(super) const FOR_EACH_MEMBER: Self = Self(73);
+    pub(super) const FOR_EACH: Self = Self(65);
+    pub(super) const MAP: Self = Self(66);
+    pub(super) const FILTER: Self = Self(67);
+    pub(super) const FIND: Self = Self(68);
+    pub(super) const FIND_INDEX: Self = Self(69);
+    pub(super) const SOME: Self = Self(70);
+    pub(super) const EVERY: Self = Self(71);
+    pub(super) const REDUCE: Self = Self(72);
+    pub(super) const FOR_EACH_ENTRY: Self = Self(73);
+    pub(super) const FOR_EACH_MEMBER: Self = Self(74);
 
     pub(super) const fn number(self) -> u32 {
         self.0
