@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Writes the file that holds the functions of a classic script.
+//! Writes the file that holds the functions of a script or a module.
 
 use rustc_hash::FxHashMap;
 
@@ -21,6 +21,7 @@ use super::format::{
     LITERAL_UTF16, LITERAL_WORDS, NAME_INDEX, NAME_LITERAL, NAME_PRIVATE, NO_NAME, RECORD_EAGER,
     RECORD_WORDS, Record, Source,
 };
+use super::module::Module;
 
 /// Functions up to this many words are loaded with their parent.
 const EAGER_WORDS: usize = 3;
@@ -34,19 +35,23 @@ pub struct WriteOptions<'a> {
     pub only: Option<&'a dyn Fn(Span) -> bool>,
 }
 
-/// Compiles a script completely and writes the file that holds its functions. Equal input gives
-/// equal bytes. A script that does not compile has no file.
+/// Compiles a script or a module completely and writes the file that holds its functions. Equal
+/// input gives equal bytes. A source that does not compile has no file.
 pub fn write(source: &Source<'_>, options: WriteOptions<'_>) -> Result<Vec<u8>, JsError> {
     // A VM of its own, which never runs the code.
     let mut vm = Vm::new();
     vm.proposals = options.proposals;
-    let root = compile_without_deferring(&mut vm, source)?;
-    let mut first_child = 1;
-    let mut writer = Writer::new(&vm.atoms, &vm.heap);
-    for (index, id) in breadth_first(&vm.chunks, root).into_iter().enumerate() {
+    let (module, roots) = compile_without_deferring(&mut vm, source)?;
+    let mut first_child = roots.len() as u32;
+    let mut writer = Writer::new(&mut vm.atoms, &vm.heap);
+    if let Some(module) = &module {
+        writer.module(module);
+    }
+    let first_function = roots.len();
+    for (index, id) in breadth_first(&vm.chunks, roots).into_iter().enumerate() {
         let body = body_of(&vm.chunks, id);
-        // The top level always runs, and short functions have no stub.
-        let always = index == 0 || is_short(body);
+        // The roots always run, and short functions have no stub.
+        let always = index < first_function || is_short(body);
         let wanted = always || options.only.is_none_or(|only| only(body.source_span));
         writer.function(body, first_child, wanted);
         first_child += body.child_chunks.len() as u32;
@@ -56,18 +61,27 @@ pub fn write(source: &Source<'_>, options: WriteOptions<'_>) -> Result<Vec<u8>, 
 
 /// The only place where the writer parses and compiles. Pages defer functions, but a file needs
 /// all of them. So deferring has to be off here, in the parser as well as in the compiler.
-fn compile_without_deferring(vm: &mut Vm, source: &Source<'_>) -> Result<ChunkId, JsError> {
+fn compile_without_deferring(
+    vm: &mut Vm,
+    source: &Source<'_>,
+) -> Result<(Option<Module>, Vec<ChunkId>), JsError> {
     vm.lazy_enabled = false;
-    let (text, proposals) = (source.text, vm.proposals);
-    let program =
-        crate::parser::parse_script_with_proposals(text, &mut vm.atoms, false, proposals)?;
-    let (heap, atoms, chunks) = (&mut vm.heap, &mut vm.atoms, &mut vm.chunks);
-    let root = crate::compiler::compile_script(&program, heap, atoms, chunks, false)?;
+    let compiled = if source.module {
+        let (module, chunks) = Module::compile(vm, source.text)?;
+        (Some(module), vec![chunks.link, chunks.body])
+    } else {
+        let (text, proposals) = (source.text, vm.proposals);
+        let program =
+            crate::parser::parse_script_with_proposals(text, &mut vm.atoms, false, proposals)?;
+        let (heap, atoms, chunks) = (&mut vm.heap, &mut vm.atoms, &mut vm.chunks);
+        let root = crate::compiler::compile_script(&program, heap, atoms, chunks, false)?;
+        (None, vec![root])
+    };
     assert!(
         !has_deferred(vm),
         "a function was deferred, see `compile_without_deferring`"
     );
-    Ok(root)
+    Ok(compiled)
 }
 
 /// Whether a function still waits for its first call. In a file, its stub would name an entry in
@@ -82,8 +96,8 @@ pub(super) fn has_deferred(vm: &Vm) -> bool {
 }
 
 /// Orders all chunks so that siblings are neighbors.
-fn breadth_first(chunks: &ChunkArena, root: ChunkId) -> Vec<ChunkId> {
-    let mut order = vec![root];
+fn breadth_first(chunks: &ChunkArena, roots: Vec<ChunkId>) -> Vec<ChunkId> {
+    let mut order = roots;
     let mut next = 0;
     while let Some(&id) = order.get(next) {
         next += 1;
@@ -122,8 +136,8 @@ fn unused_cache(ic: &InlineCache) -> (Atom, bool) {
     (atom, literal)
 }
 
-struct Writer<'a> {
-    atoms: &'a AtomTable,
+pub(super) struct Writer<'a> {
+    pub(super) atoms: &'a mut AtomTable,
     heap: &'a Heap,
     records: Vec<u32>,
     upvalues: Vec<u32>,
@@ -136,10 +150,11 @@ struct Writer<'a> {
     code: Vec<u32>,
     data: Vec<u32>,
     spans: Vec<u8>,
+    pub(super) module: Vec<u32>,
 }
 
 impl<'a> Writer<'a> {
-    fn new(atoms: &'a AtomTable, heap: &'a Heap) -> Self {
+    fn new(atoms: &'a mut AtomTable, heap: &'a Heap) -> Self {
         Self {
             atoms,
             heap,
@@ -154,6 +169,7 @@ impl<'a> Writer<'a> {
             code: Vec::new(),
             data: Vec::new(),
             spans: Vec::new(),
+            module: Vec::new(),
         }
     }
 
@@ -282,7 +298,13 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn name(&mut self, atom: Atom) -> u32 {
+    /// Adds a name without a text for an atom that stands for something else.
+    pub(super) fn placeholder(&mut self, atom: Atom) {
+        self.name_of.insert(atom, self.names.len() as u32);
+        self.names.push(self.name_bytes.len() as u32);
+    }
+
+    pub(super) fn name(&mut self, atom: Atom) -> u32 {
         if atom.is_invalid() {
             return NO_NAME;
         }
@@ -354,6 +376,7 @@ impl<'a> Writer<'a> {
             code_words: self.code.len() as u32,
             data_words: self.data.len() as u32,
             span_bytes: self.spans.len() as u32,
+            module_words: self.module.len() as u32,
         };
         let header = Header {
             proposals,
@@ -368,6 +391,7 @@ impl<'a> Writer<'a> {
             &self.upvalues,
             &self.names,
             &self.literals,
+            &self.module,
             &self.code,
             &self.data,
         ];

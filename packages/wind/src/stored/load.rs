@@ -43,7 +43,7 @@ pub enum Refused {
     Format,
     /// Another build of the engine wrote it, or this build has no name.
     Build,
-    /// It belongs to another source text.
+    /// It belongs to another source text, or to a module instead of a script.
     Source,
     /// It was written with other options.
     Options,
@@ -63,7 +63,7 @@ pub struct StoredCounts {
 
 /// One stored script of a page.
 #[derive(Clone, Debug)]
-struct Script {
+pub(super) struct Script {
     file: StoredFile,
     layout: Layout,
     text: Arc<str>,
@@ -75,6 +75,10 @@ struct Script {
     literal_bytes: Vec<u8>,
     /// The atom of each name that was needed so far. `visit_atoms` keeps them alive.
     names: Vec<Atom>,
+    /// The bindings of a module, each with whether it is a `var`.
+    pub(super) bindings: Vec<(Atom, bool)>,
+    /// How many names at the start of the file linking has filled in.
+    linked: usize,
 }
 
 /// The stored scripts of one VM.
@@ -86,7 +90,11 @@ pub(crate) struct StoredScripts {
 }
 
 impl StoredScripts {
-    fn script_mut(&mut self, id: u32) -> Option<&mut Script> {
+    pub(super) fn script(&self, id: u32) -> Option<&Script> {
+        self.scripts.get(id as usize)?.as_ref()
+    }
+
+    pub(super) fn script_mut(&mut self, id: u32) -> Option<&mut Script> {
         self.scripts.get_mut(id as usize)?.as_mut()
     }
 
@@ -138,7 +146,7 @@ impl StoredScripts {
 }
 
 impl Script {
-    fn open(file: StoredFile, text: Arc<str>) -> Option<Self> {
+    pub(super) fn open(file: StoredFile, text: Arc<str>) -> Option<Self> {
         let header = Header::from_words(&file.read(0, HEADER_WORDS))?;
         let counts = header.counts;
         let layout = Layout::new(&counts);
@@ -149,6 +157,8 @@ impl Script {
             literal_places: file.read(layout.literals, counts.literals as usize * LITERAL_WORDS),
             literal_bytes: file.read(layout.literal_bytes, counts.literal_bytes as usize),
             names: vec![Atom::INVALID; counts.names as usize],
+            bindings: Vec::new(),
+            linked: 0,
             file,
             layout,
             text,
@@ -162,12 +172,23 @@ impl Script {
         records.iter().map(Record::from_words).collect()
     }
 
-    fn text(&self, name: u32) -> &str {
+    pub(super) fn module_words(&self) -> Vec<u32> {
+        let len = self.layout.code - self.layout.module;
+        self.file.read(self.layout.module, len / 4)
+    }
+
+    /// Fills in the names of the placeholders.
+    pub(super) fn link(&mut self, names: &[Atom]) {
+        self.linked = names.len();
+        self.names[..names.len()].copy_from_slice(names);
+    }
+
+    pub(super) fn text(&self, name: u32) -> &str {
         let index = name as usize;
         &self.name_text[self.name_starts[index] as usize..self.name_starts[index + 1] as usize]
     }
 
-    fn atom(&mut self, name: u32, atoms: &mut AtomTable) -> Atom {
+    pub(super) fn atom(&mut self, name: u32, atoms: &mut AtomTable) -> Atom {
         if name == NO_NAME {
             return Atom::INVALID;
         }
@@ -320,7 +341,7 @@ fn stub_place(body: &ChunkBody) -> Option<(u32, u32)> {
     stub.then(|| (u32::from(decode_bx(word)), body.code[1]))
 }
 
-fn place_of(vm: &Vm, chunk: ChunkId) -> Option<(u32, u32)> {
+pub(super) fn place_of(vm: &Vm, chunk: ChunkId) -> Option<(u32, u32)> {
     stub_place(vm.chunks.get(chunk)?.as_resident()?)
 }
 
@@ -423,17 +444,22 @@ fn compile_again(script: &Script, proposals: bool) -> Result<Script, JsError> {
     let source = Source {
         text: &script.text,
         hash: [0; 32],
+        module: script.linked != 0,
     };
     let options = WriteOptions {
         proposals,
         only: None,
     };
     let file = StoredFile::from_bytes(write(&source, options)?);
-    Ok(Script::open(file, Arc::clone(&script.text)).expect("`write` returns a stored script"))
+    let complete = Script::open(file, Arc::clone(&script.text));
+    let mut complete = complete.expect("`write` returns a stored script");
+    // The placeholders are the same in any file of a module.
+    complete.link(&script.names[..script.linked]);
+    Ok(complete)
 }
 
 /// Whether `file` was written for `source` by this build, whatever the options.
-fn check_source(source: &Source<'_>, file: &StoredFile) -> Result<Header, Refused> {
+pub(super) fn check_source(source: &Source<'_>, file: &StoredFile) -> Result<Header, Refused> {
     if file.len() < HEADER_WORDS * 4 {
         return Err(Refused::Format);
     }
@@ -442,7 +468,10 @@ fn check_source(source: &Source<'_>, file: &StoredFile) -> Result<Header, Refuse
         return Err(Refused::Build);
     }
     let counts = header.counts;
-    if header.source != source.hash || counts.source_len as usize != source.text.len() {
+    if header.source != source.hash
+        || counts.source_len as usize != source.text.len()
+        || source.module != (counts.module_words != 0)
+    {
         return Err(Refused::Source);
     }
     if Layout::new(&counts).end != file.len() {
@@ -471,11 +500,12 @@ impl Vm {
         file: StoredFile,
         url: Option<&str>,
     ) -> Result<ChunkId, JsError> {
+        assert!(!source.module, "a `ModuleRuntime` loads modules");
         let first = self.chunks.mark();
         let fits = self.takes_stored(source, &file);
         let script = fits.then(|| Script::open(file, Arc::from(source.text)));
         let chunk = match script.flatten() {
-            Some(script) => self.add_root(script),
+            Some(script) => self.add_roots(script, 1)[0],
             None => crate::vm::lazy::compile_script_chunk(self, source.text)?,
         };
         if let Some(url) = url {
@@ -494,20 +524,26 @@ impl Vm {
         Ok(chunk)
     }
 
-    fn takes_stored(&self, source: &Source<'_>, file: &StoredFile) -> bool {
+    pub(super) fn takes_stored(&self, source: &Source<'_>, file: &StoredFile) -> bool {
         self.stored.free_place().is_some() && self.check_stored(source, file).is_ok()
     }
 
-    /// Takes a script and makes the stub of its top level.
-    fn add_root(&mut self, mut script: Script) -> ChunkId {
+    /// Takes a script and makes stubs for its first `count` functions, which are in no other.
+    pub(super) fn add_roots(&mut self, mut script: Script, count: u32) -> Vec<ChunkId> {
         let stored = &mut self.stored;
         let place = stored.free_place().expect("`takes_stored` found one");
-        let record = script.records(0, 1)[0];
-        let stub = script.make_stub(&record, (place as u32, 0), &[], &mut self.atoms);
-        let root = self.chunks.push(stub);
-        let keeps_text = record.children != 0 || script.text.len() <= MAX_LONE_SOURCE_BYTES;
-        if let Some(entry) = self.chunks.get_mut(root).filter(|_| keeps_text) {
-            entry.text = Some((Arc::clone(&script.text), Span::default()));
+        let records = script.records(0, count);
+        let has_functions = records.iter().any(|record| record.children != 0);
+        let keeps_text = has_functions || script.text.len() <= MAX_LONE_SOURCE_BYTES;
+        let mut roots = Vec::with_capacity(records.len());
+        for (function, record) in (0..).zip(&records) {
+            let place = (place as u32, function);
+            let stub = script.make_stub(record, place, &[], &mut self.atoms);
+            let root = self.chunks.push(stub);
+            if let Some(entry) = self.chunks.get_mut(root).filter(|_| keeps_text) {
+                entry.text = Some((Arc::clone(&script.text), Span::default()));
+            }
+            roots.push(root);
         }
         self.chunks.add_text(&script.text);
         if place == stored.scripts.len() {
@@ -515,7 +551,7 @@ impl Vm {
         }
         stored.scripts[place] = Some(script);
         stored.counts.scripts += 1;
-        root
+        roots
     }
 
     pub fn stored_counts(&self) -> StoredCounts {

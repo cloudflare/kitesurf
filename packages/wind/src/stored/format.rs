@@ -2,20 +2,23 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! The layout of a stored script. Everything is a little-endian 32-bit word except the text at
-//! the end. The sections follow each other in the order of `Layout`, so the header only counts.
+//! The layout of a stored script or module. Everything is a little-endian 32-bit word except the
+//! text at the end. The sections follow each other in the order of `Layout`, so the header only
+//! counts.
 
 use crate::error::Span;
 
 /// A digest of a source text.
 pub type SourceHash = [u8; 32];
 
-/// The text of a classic script. The embedder has the digest from its cache, so Wind does not
+/// The text of a script or a module. The embedder has the digest from its cache, so Wind does not
 /// spend time on one for each page. A file is only used for the digest it was written with.
 #[derive(Clone, Copy, Debug)]
 pub struct Source<'a> {
     pub text: &'a str,
     pub hash: SourceHash,
+    /// Whether it is a module. The same text can be both, and then it has two files.
+    pub module: bool,
 }
 
 /// Names the Wind sources that this engine was built from, because bytecode fits only those. It
@@ -43,7 +46,7 @@ const fn parse_hex(text: &[u8]) -> [u8; 32] {
 }
 
 const MAGIC: u32 = u32::from_le_bytes(*b"WSF1");
-pub(super) const HEADER_WORDS: usize = 28;
+pub(super) const HEADER_WORDS: usize = 29;
 
 /// How many of everything a file holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,6 +61,8 @@ pub(super) struct Counts {
     pub(super) code_words: u32,
     pub(super) data_words: u32,
     pub(super) span_bytes: u32,
+    /// Zero for a classic script.
+    pub(super) module_words: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +105,7 @@ impl Header {
             counts.code_words,
             counts.data_words,
             counts.span_bytes,
+            counts.module_words,
         ]);
         debug_assert_eq!(words.len(), HEADER_WORDS);
         words
@@ -126,6 +132,7 @@ impl Header {
                 code_words: counts[7],
                 data_words: counts[8],
                 span_bytes: counts[9],
+                module_words: counts[10],
             },
         })
     }
@@ -138,6 +145,8 @@ pub(super) struct Layout {
     pub(super) upvalues: usize,
     pub(super) names: usize,
     pub(super) literals: usize,
+    /// The tables of a module, see `Writer::module`.
+    pub(super) module: usize,
     pub(super) code: usize,
     pub(super) data: usize,
     pub(super) name_bytes: usize,
@@ -161,6 +170,7 @@ impl Layout {
             // One more than names, so that each name ends where the next one starts.
             names: section(counts.names + 1, 4),
             literals: section(counts.literals, LITERAL_WORDS * 4),
+            module: section(counts.module_words, 4),
             code: section(counts.code_words, 4),
             data: section(counts.data_words, 4),
             name_bytes: section(counts.name_bytes, 1),

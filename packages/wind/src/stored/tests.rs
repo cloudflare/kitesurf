@@ -8,6 +8,7 @@ use super::format::{HEADER_WORDS, Header, Layout, RECORD_EAGER, RECORD_WORDS, Re
 use super::*;
 use crate::compiler::bytecode::{ChunkBody, InlineCache};
 use crate::error::{JsError, Span};
+use crate::module::runtime::{ModuleRuntime, ModuleSource, ModuleSourceLoader};
 use crate::realm::{Realm, RealmOptions};
 use crate::value::{ChunkId, Value};
 use crate::vm::Vm;
@@ -182,7 +183,11 @@ const SCRIPTS: &[(&str, &str)] = &[
 ];
 
 fn source(text: &str) -> Source<'_> {
-    Source { text, hash: HASH }
+    Source {
+        text,
+        hash: HASH,
+        module: false,
+    }
 }
 
 fn stored(text: &str) -> StoredFile {
@@ -712,6 +717,321 @@ fn records_and_headers_survive_their_words() {
     assert_eq!(header.to_words(), words);
     assert_eq!(header.build, BUILD);
     assert_eq!(Layout::new(&header.counts).end, bytes.len());
+}
+
+/// Hands out modules, with files if there are any.
+#[derive(Default)]
+struct Modules(Vec<(String, ModuleSource)>);
+
+impl Modules {
+    fn new(modules: &[(&str, &str)], file: impl Fn(&str) -> Option<StoredFile>) -> Self {
+        let modules = modules.iter().map(|&(url, text)| {
+            let source = match file(text) {
+                // SAFETY: `write` made the file.
+                Some(file) => ModuleSource::Stored(unsafe { StoredModule::new(text, HASH, file) }),
+                None => ModuleSource::Source(text.to_owned()),
+            };
+            (url.to_owned(), source)
+        });
+        Self(modules.collect())
+    }
+}
+
+impl ModuleSourceLoader for Modules {
+    fn resolve_specifier(
+        &mut self,
+        specifier: &str,
+        _referrer: Option<&str>,
+        _mod_type: Option<&str>,
+    ) -> Result<String, JsError> {
+        Ok(specifier.to_owned())
+    }
+
+    fn load_source(&mut self, url: &str, _mod_type: Option<&str>) -> Result<ModuleSource, JsError> {
+        let found = self.0.iter().find(|(name, _)| name == url);
+        found.map(|(_, source)| source.clone()).ok_or_else(|| {
+            JsError::new(
+                crate::error::ErrorKind::TypeError,
+                format!("no module {url}"),
+            )
+        })
+    }
+}
+
+fn module_file(text: &str, only: Option<&dyn Fn(Span) -> bool>) -> Option<StoredFile> {
+    let source = Source {
+        module: true,
+        ..source(text)
+    };
+    let options = WriteOptions {
+        only,
+        ..WriteOptions::default()
+    };
+    write(&source, options).ok().map(StoredFile::from_bytes)
+}
+
+/// Runs the first module and returns the global `out`, and how many modules came from files and
+/// were compiled after all.
+fn run_modules(mut modules: Modules) -> (String, usize, usize) {
+    let mut vm = fresh_vm();
+    vm.eval_source("var out = []", &mut DefaultHost)
+        .expect("setup");
+    let entry = modules.0[0].0.clone();
+    let before = vm.stored_counts();
+    let result = ModuleRuntime::new().load_and_evaluate_vm_with_host_typed(
+        &mut vm,
+        None,
+        &entry,
+        None,
+        &mut modules,
+    );
+    let after = vm.stored_counts();
+    if let Err(error) = result {
+        let at = error.span;
+        vm.eval_source(
+            &format!("out.push({:?})", format!("{error} {at:?}")),
+            &mut DefaultHost,
+        )
+        .expect("error");
+    }
+    let value = vm.eval_source("out.join()", &mut DefaultHost).expect("out");
+    let text = text_of(&mut vm, value).expect("text");
+    let loaded = after.scripts - before.scripts;
+    let compiled = after.compiled - before.compiled;
+    (text, loaded as usize, compiled as usize)
+}
+
+/// Graphs of modules. The first one is the entry, and all of them tell `out` what happened.
+const GRAPHS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "imports and exports",
+        &[
+            (
+                "main",
+                "import d, { a, b as c, inc, 'odd name' as odd } from 'x'; import * as ns from 'x';\
+                 import { all, again, renamed } from 'y'; export { a }; export const own = 1;\
+                 out.push(d, a, c, odd, typeof ns, Object.keys(ns)); inc(); out.push(a, ns.a, all.a);\
+                 const o = { a, d }; const { a: q } = o; out.push(q, o.d, (() => a)(), again, renamed)",
+            ),
+            (
+                "x",
+                "export let a = 1; export const b = 'b'; export function inc() { a++; return a }\
+                 export default 'default'; let hidden = 5; export { hidden as 'odd name' }",
+            ),
+            (
+                "y",
+                "export * from 'x'; export * as all from 'x'; export { b as again } from 'x';\
+                 export { default as renamed } from 'x'",
+            ),
+        ],
+    ),
+    (
+        "cycles",
+        &[
+            (
+                "main",
+                "import { odd, table } from 'b'; export function even(n) { return n ? odd(n - 1) : 0 }\
+                 out.push(even(4), even(5), table.a)",
+            ),
+            (
+                "b",
+                "import { even } from 'main'; export function odd(n) { return n ? even(n - 1) : 1 }\
+                 out.push(even(2)); export var table = { a: even.name };",
+            ),
+        ],
+    ),
+    (
+        "use before the start",
+        &[
+            (
+                "main",
+                "import 'b'; export let late = 1; export default class {}",
+            ),
+            (
+                "b",
+                "import { late } from 'main'; import D from 'main'; try { late } catch (e) {\
+                 out.push(e.name) } try { D } catch (e) { out.push(e.name) }\
+                 out.push(typeof (() => late))",
+            ),
+        ],
+    ),
+    (
+        "constants",
+        &[
+            (
+                "main",
+                "import { v } from 'x'; const c = 1; let l = 1; function f() { c = 2 }\
+                 for (const g of [f, () => { v = 3 }, () => { c++ }, () => { ({ a: c } = { a: 1 }) },\
+                 () => { l = 2 }]) try { g(); out.push('ok') } catch (e) { out.push(e.message) }\
+                 out.push(c, l, v)",
+            ),
+            ("x", "export let v = 'v'"),
+        ],
+    ),
+    (
+        "top-level await",
+        &[
+            (
+                "main",
+                "import { v } from 'x'; import 'y'; out.push('main ' + v);\
+                 for await (const n of [1, Promise.resolve(2)]) out.push(n);\
+                 try { await Promise.reject('no') } catch (e) { out.push(e) }",
+            ),
+            (
+                "x",
+                "out.push('x'); export const v = await new Promise(r => r('awaited'))",
+            ),
+            ("y", "out.push('y')"),
+        ],
+    ),
+    (
+        "import.meta and default names",
+        &[
+            (
+                "main",
+                "import f from 'f'; import C from 'c'; import a from 'a'; const m = import.meta;\
+                 out.push(import.meta.url, (() => import.meta === m)(), f.name, new C().k, C.name,\
+                 a.name, a.toString(), String(this))",
+            ),
+            ("f", "export default function() { return import.meta.url }"),
+            (
+                "c",
+                "export default class { k = import.meta.url; static #p = 1 }",
+            ),
+            ("a", "export default /* é */ (x) => x"),
+        ],
+    ),
+    (
+        "names that are bindings and properties",
+        &[
+            (
+                "main",
+                "import { a as x } from 'x'; var a = 'own', undefinedLater; let o = { a: 1, x: 2 };\
+                 class a2 { a() { return a + this.a.name } } function placeholder() { return x }\
+                 out.push(o.a, o.x, x, new a2().a(), placeholder(), typeof missing, typeof a,\
+                 [undefinedLater]); { let a = 3; out.push((() => a)()) }",
+            ),
+            ("x", "export var a = 'x'; a += '!'"),
+        ],
+    ),
+    (
+        "errors",
+        &[
+            (
+                "main",
+                "import { boom } from 'x';\n\ntry { boom() } catch (e) { out.push(e.stack) }\n  boom()",
+            ),
+            (
+                "x",
+                "let o = {};\nexport function boom() {\n return [1].map(() => o.nothing.here()) }",
+            ),
+        ],
+    ),
+    (
+        "missing export",
+        &[
+            ("main", "import { nothing } from 'x'"),
+            ("x", "export let a"),
+        ],
+    ),
+    (
+        "using and nested functions",
+        &[(
+            "main",
+            "{ using r = { [Symbol.dispose]() { out.push('disposed') } }; out.push('used') }\
+             export default function named() { return function* () { yield named.name } }\
+             out.push(...named()()); if (true) { function inner() { return typeof inner } out.push(inner()) }\
+             label: for (var i = 0; ; i++) { for (;;) break label } out.push(i, typeof inner)",
+        )],
+    ),
+];
+
+#[test]
+fn stored_modules_give_the_usual_results() {
+    for &(name, modules) in GRAPHS {
+        let (usual, ..) = run_modules(Modules::new(modules, |_| None));
+        let (all, loaded, compiled) =
+            run_modules(Modules::new(modules, |text| module_file(text, None)));
+        assert_eq!(all, usual, "{name}");
+        assert_eq!((loaded, compiled), (modules.len(), 0), "{name}");
+        // Without its functions in the file, a linked module is compiled in the middle of a run.
+        let nothing = |_: Span| false;
+        let roots = |text: &str| module_file(text, Some(&nothing));
+        let (part, _, compiled) = run_modules(Modules::new(modules, roots));
+        assert_eq!(part, usual, "{name}");
+        assert!(compiled <= modules.len(), "{name}");
+        // Any module of a graph can be without a file.
+        let first = modules[0].1;
+        let some = |text: &str| module_file(text, None).filter(|_| text != first);
+        assert_eq!(run_modules(Modules::new(modules, some)).0, usual, "{name}");
+    }
+}
+
+/// Loading a graph can stop between a module and its linking. Its names have to stay then.
+#[test]
+fn a_module_can_be_linked_long_after_it_was_loaded() {
+    let texts = [
+        ("main", "import 'x'; import 'gone'"),
+        (
+            "x",
+            "import { w } from 'w'; export let own = 'own ' + w; let hidden = own; \
+             out = Object.keys({ own, hidden, w }) + ' ' + hidden",
+        ),
+        ("w", "export const w = 'w'"),
+    ];
+    let mut modules = Modules::new(&texts, |text| module_file(text, None));
+    let mut vm = fresh_vm();
+    vm.pin_bootstrap_atoms();
+    vm.eval_source("var out = 'nothing'", &mut DefaultHost)
+        .expect("setup");
+    let mut runtime = ModuleRuntime::new();
+    let mut import = |vm: &mut Vm, url: &str| {
+        let result =
+            runtime.load_and_evaluate_vm_with_host_typed(vm, None, url, None, &mut modules);
+        result.map(|_| ())
+    };
+    let error = import(&mut vm, "main").expect_err("a module is missing");
+    assert_eq!(error.message, "no module gone");
+    vm.heap.clear_keep_during_job();
+    vm.collect_garbage(&mut DefaultHost);
+    vm.reclaim_atoms(0);
+    for index in 0..200 {
+        vm.intern(&format!("reuses the slots {index}"));
+    }
+    import(&mut vm, "x").expect("the rest of the graph");
+    let value = vm.eval_source("out", &mut DefaultHost).expect("out");
+    assert_eq!(text_of(&mut vm, value).expect("text"), "own,hidden,w own w");
+}
+
+#[test]
+fn a_module_tells_its_imports_and_is_no_script() {
+    let text = "import a from 'x'; export * from 'y'; import { b } from 'x'; \
+                import j from './j' with { type: 'json', other: 'é' }";
+    let file = module_file(text, None).expect("write");
+    let vm = fresh_vm();
+    // SAFETY: `write` made both files.
+    let module = |file| unsafe { StoredModule::new(text, HASH, file) };
+    let requests = module(file.clone()).requests().expect("requests");
+    let names = requests
+        .iter()
+        .map(|r| (r.specifier.as_str(), r.mod_type.as_deref()));
+    let expected = [("x", None), ("y", None), ("./j", Some("json"))];
+    assert_eq!(names.collect::<Vec<_>>(), expected);
+
+    let both = "var a = 1";
+    let (script, module) = (stored(both), module_file(both, None).expect("write"));
+    let refused = Err(Refused::Source);
+    assert_eq!(vm.check_stored(&source(both), &module), refused);
+    let as_module = Source {
+        module: true,
+        ..source(both)
+    };
+    assert_eq!(vm.check_stored(&as_module, &script), refused);
+    assert_eq!(vm.check_stored(&as_module, &module), Ok(()));
+    let modules = Modules::new(&[("main", "out.push('compiled')")], |_| {
+        Some(script.clone())
+    });
+    assert_eq!(run_modules(modules).0, "compiled");
 }
 
 /// The code of a stub that can still be called, and the script it is in.

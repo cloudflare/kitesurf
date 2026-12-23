@@ -9,6 +9,7 @@ use crate::atom::Atom;
 use crate::builtins::json_codec::json_parse_into_heap;
 use crate::builtins::promise::{Job, module_url_resolver};
 use crate::builtins::sval;
+use crate::compiler::bytecode::ChunkMark;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ObjHeader, ObjectKind, PromiseState, SlabClass};
 use crate::host::{BufferViewSpec, HostHandle, HostHooks, RejectionOp};
@@ -23,10 +24,12 @@ use crate::module::namespace::{
     mangle_atom, ns_atom, run_chunk,
 };
 use crate::module::rewrite::{
-    ImmutableBinding, SourceChunks, compile_source, predeclare_source, rewrite_chunks,
+    CompiledModule, ImmutableBinding, SourceChunks, compile_source, predeclare_source,
+    rewrite_chunks,
 };
 use crate::parser::parse_script_with_proposals;
 use crate::realm::{Intrinsics, Realm};
+use crate::stored::StoredModule;
 use crate::value::Value;
 use crate::vm::{Vm, get_property, set_property};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -55,6 +58,8 @@ fn internal(message: &str) -> JsError {
 #[derive(Clone, Debug)]
 pub enum ModuleSource {
     Source(String),
+    /// A module with the file that `stored::write` made of it.
+    Stored(StoredModule),
     Json(String),
     Text(String),
     Namespace(Value),
@@ -127,6 +132,19 @@ fn set_prop(vm: &mut Vm, object: Value, atom: Atom, value: Value) -> Res<()> {
     set_property(vm, &mut crate::DefaultHost, object, atom, value, false).map(|_| ())
 }
 
+fn source_module(
+    vm: &mut Vm,
+    first: ChunkMark,
+    url: Option<&str>,
+    (info, chunks, immutable): CompiledModule,
+) -> (ModuleStaticInfo, PreparedModule) {
+    if let Some(url) = url {
+        vm.chunks.set_source_url(first, url);
+    }
+    let kind = ModuleKind::Source(chunks);
+    (info, PreparedModule { kind, immutable })
+}
+
 fn prepare_module(
     vm: &mut Vm,
     intrinsics: Intrinsics,
@@ -163,19 +181,15 @@ fn prepare_module(
         }
         (ModuleSource::Source(text), None) => {
             let first = vm.chunks.mark();
-            let (info, chunks, immutable) = compile_source(vm, &text)?;
-            if let Some(url) = url {
-                vm.chunks.set_source_url(first, url);
-            }
-            return Ok((
-                info,
-                PreparedModule {
-                    kind: ModuleKind::Source(chunks),
-                    immutable,
-                },
-            ));
+            let module = compile_source(vm, &text)?;
+            return Ok(source_module(vm, first, url, module));
         }
-        (ModuleSource::Source(_), Some(other)) => {
+        (ModuleSource::Stored(module), None) => {
+            let first = vm.chunks.mark();
+            let module = module.load(vm)?;
+            return Ok(source_module(vm, first, url, module));
+        }
+        (ModuleSource::Source(_) | ModuleSource::Stored(_), Some(other)) => {
             return Err(err(
                 ErrorKind::SyntaxError,
                 &format!("Unsupported module type '{other}'"),
@@ -194,7 +208,7 @@ fn prepare_module(
     ))
 }
 
-const IMMUTABLE_ASSIGN_HELPER: &str = "$ks_immutable_assign";
+pub(crate) const IMMUTABLE_ASSIGN_HELPER: &str = "$ks_immutable_assign";
 
 fn ensure_helpers(vm: &mut Vm) -> Res<()> {
     let atom = vm.atoms.intern(IMMUTABLE_ASSIGN_HELPER);

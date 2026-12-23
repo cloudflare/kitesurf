@@ -14,6 +14,7 @@ use crate::module::graph::{BindingName, ModuleGraph, ModuleId, ModuleStaticInfo,
 use crate::module::namespace::mangle_atom;
 use crate::parser::ast::{ExportDecl, ImportSpecifier, ModuleItem, Program, StmtKind, VarKind};
 use crate::parser::parse_module_with_proposals;
+use crate::stored;
 use crate::value::{ChunkId, Value};
 use crate::vm::{Vm, decode_extop};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -88,10 +89,9 @@ pub(crate) fn collect_immutable(program: &Program) -> Vec<ImmutableBinding> {
     out
 }
 
-pub(crate) fn compile_source(
-    vm: &mut Vm,
-    source: &str,
-) -> Res<(ModuleStaticInfo, SourceChunks, Vec<ImmutableBinding>)> {
+pub(crate) type CompiledModule = (ModuleStaticInfo, SourceChunks, Vec<ImmutableBinding>);
+
+pub(crate) fn compile_source(vm: &mut Vm, source: &str) -> Res<CompiledModule> {
     let first = vm.chunks.mark();
     let program = parse_module_with_proposals(source, &mut vm.atoms, vm.proposals)?;
     let info = extract_module_info(&program, &mut vm.atoms)?;
@@ -106,7 +106,10 @@ pub(crate) fn compile_source(
     Ok((info, SourceChunks { link, body }, immutable))
 }
 
-fn collect_root_bindings(vm: &Vm, chunk: ChunkId) -> Res<Vec<(Atom, bool)>> {
+pub(crate) fn collect_root_bindings(vm: &Vm, chunk: ChunkId) -> Res<Vec<(Atom, bool)>> {
+    if let Some(bindings) = stored::module_bindings(vm, chunk) {
+        return Ok(bindings);
+    }
     let body = vm
         .chunks
         .get(chunk)
@@ -233,6 +236,9 @@ pub(crate) fn rewrite_chunks(
     immutable: &[ImmutableBinding],
     throw_helper: Atom,
 ) -> Res<()> {
+    if stored::link_module(vm, source.link, rename, meta) {
+        return Ok(());
+    }
     let (mut stack, mut seen) = (vec![source.link, source.body], FxHashSet::default());
     while let Some(chunk) = stack.pop() {
         if !seen.insert(chunk) {
