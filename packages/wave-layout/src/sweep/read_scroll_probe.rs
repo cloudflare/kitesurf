@@ -145,9 +145,15 @@ impl ReadScrollProbe {
         .run(f32::INFINITY);
         let index = NodeIndex::build(&records);
         let read_styles = ReadStyles::new(styles, doc, &records);
-        let view = RecordView::new(doc, &read_styles, &records, &index);
+        let view = RecordView::new(
+            doc,
+            &read_styles,
+            &records,
+            &index,
+            Some(&engine.fragments),
+        );
         let mut scroll_view = ScrollView::new(doc, &records, view);
-        let report = compare(engine, doc, &records, &index, &mut scroll_view);
+        let report = compare(&*engine, doc, &records, &index, &mut scroll_view);
         Self { report }
     }
 

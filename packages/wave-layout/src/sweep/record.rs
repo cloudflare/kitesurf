@@ -113,6 +113,14 @@ impl CounterPieces {
     }
 }
 
+/// Overflow of a paragraph's lines, relative to the top left of its content box.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ParagraphOverflow {
+    pub(super) paragraph: u32,
+    pub(super) scroll: PhysicalRect,
+    pub(super) ink: PhysicalRect,
+}
+
 /// Lines of one block. The text starts at `first`, and ends at the next block or with the parent.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ParagraphRecord {

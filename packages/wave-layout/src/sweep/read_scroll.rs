@@ -12,6 +12,8 @@ use super::record::{
     BlockRecord, ParagraphRecord, NO_RECORD, RECORD_ATOMIC, RECORD_CUT, RECORD_DEAD, RECORD_ISLAND,
     RECORD_POSITIONED,
 };
+use crate::fragment::FragmentTree;
+use crate::FragmentId;
 use super::styles::Styles;
 use super::walk::Records;
 use crate::box_builder::{is_replaced_tag, shows_alt_text};
@@ -46,6 +48,51 @@ pub(crate) struct ScrollView<'a> {
 
 fn refused(block: &BlockRecord) -> bool {
     block.flags & (RECORD_ISLAND | RECORD_CUT | RECORD_DEAD) != 0
+}
+
+impl ScrollView<'_> {
+    fn live_fragment(&self, piece: RecordPiece) -> Option<(FragmentId, &FragmentTree)> {
+        let block = self.records.blocks.get(piece.0)?;
+        if block.flags & (RECORD_ISLAND | RECORD_CUT) == 0 {
+            return None;
+        }
+        let tree = self.view.old_fragments()?;
+        let id = self.view.old_fragment(piece)?;
+        Some((id, tree))
+    }
+
+    fn paragraph_ink(
+        &self,
+        content_x: f32,
+        content_w: f32,
+        index: u32,
+        paragraph: &ParagraphRecord,
+    ) -> PhysicalRect {
+        match self.records.paragraph_overflow(index) {
+            Some(overflow) => PhysicalRect {
+                x: content_x + overflow.ink.x,
+                y: paragraph.y + overflow.ink.y,
+                width: overflow.ink.width,
+                height: overflow.ink.height,
+            },
+            None => PhysicalRect {
+                x: content_x,
+                y: paragraph.y,
+                width: content_w,
+                height: paragraph.height,
+            },
+        }
+    }
+
+    fn paragraph_scroll(&self, content_w: f32, index: u32, paragraph: &ParagraphRecord) -> (f32, f32) {
+        match self.records.paragraph_overflow(index) {
+            Some(overflow) => (
+                overflow.scroll.x + overflow.scroll.width,
+                overflow.scroll.y + overflow.scroll.height,
+            ),
+            None => (content_w, paragraph.height),
+        }
+    }
 }
 
 fn overflow_bfc(mode: OverflowMode) -> bool {
@@ -161,12 +208,13 @@ impl<'a> ScrollView<'a> {
         Some((flow, positioned))
     }
 
-    fn paragraphs(&self, id: u32) -> SmallVec<[ParagraphRecord; 4]> {
+    fn paragraphs(&self, id: u32) -> SmallVec<[(u32, ParagraphRecord); 4]> {
         self.records
             .paragraphs
             .iter()
-            .filter(|paragraph| paragraph.block == id)
-            .copied()
+            .enumerate()
+            .filter(|(_, paragraph)| paragraph.block == id)
+            .map(|(index, paragraph)| (index as u32, *paragraph))
             .collect()
     }
 
@@ -240,6 +288,9 @@ impl<'a> ScrollView<'a> {
     }
 
     pub(crate) fn clips_overflow(&mut self, piece: RecordPiece) -> Option<bool> {
+        if let Some((id, tree)) = self.live_fragment(piece) {
+            return tree.get(id).map(|fragment| fragment.clips_overflow());
+        }
         let block = *self.records.blocks.get(piece.0)?;
         if refused(&block) {
             return None;
@@ -267,6 +318,9 @@ impl<'a> ScrollView<'a> {
     }
 
     pub(crate) fn is_fixed_position(&mut self, piece: RecordPiece) -> Option<bool> {
+        if let Some((id, tree)) = self.live_fragment(piece) {
+            return tree.get(id).map(|fragment| fragment.is_fixed_position());
+        }
         let block = *self.records.blocks.get(piece.0)?;
         if refused(&block) {
             return None;
@@ -294,6 +348,9 @@ impl<'a> ScrollView<'a> {
     }
 
     fn ink_unrounded(&mut self, piece: RecordPiece) -> Option<PhysicalRect> {
+        if let Some((fragment, tree)) = self.live_fragment(piece) {
+            return tree.get(fragment).map(|f| f.ink_overflow(tree));
+        }
         let id = piece.0;
         let block = *self.records.blocks.get(id)?;
         if refused(&block) {
@@ -311,8 +368,7 @@ impl<'a> ScrollView<'a> {
             });
         }
         let facts = self.facts(id)?;
-        let inline = self.inline_mode(id)?;
-        if !inline && self.is_scroll_container(id, &block, &facts) {
+        if self.is_scroll_container(id, &block, &facts) {
             return Some(PhysicalRect {
                 x: 0.0,
                 y: 0.0,
@@ -329,13 +385,8 @@ impl<'a> ScrollView<'a> {
         let mut ink = border_local;
         let (content_x, content_w) = self.content_rect(&block, &facts);
         let paragraphs = self.paragraphs(id);
-        for paragraph in paragraphs {
-            let rect = PhysicalRect {
-                x: content_x,
-                y: paragraph.y,
-                width: content_w,
-                height: paragraph.height,
-            };
+        for (index, paragraph) in paragraphs {
+            let rect = self.paragraph_ink(content_x, content_w, index, &paragraph);
             ink = union_rect(ink, rect);
         }
         let (children, _) = self.direct_children(id)?;
@@ -437,6 +488,9 @@ impl<'a> ScrollView<'a> {
     }
 
     fn scroll_unrounded(&mut self, piece: RecordPiece) -> Option<PhysicalSize> {
+        if let Some((fragment, tree)) = self.live_fragment(piece) {
+            return tree.get(fragment).map(|f| f.scroll_overflow(tree));
+        }
         let id = piece.0;
         let block = *self.records.blocks.get(id)?;
         if refused(&block) {
@@ -461,8 +515,10 @@ impl<'a> ScrollView<'a> {
             height: block.height,
         };
         if inline {
-            for paragraph in paragraphs {
-                scroll.height = scroll.height.max(paragraph.y + paragraph.height);
+            for (index, paragraph) in paragraphs {
+                let (right, bottom) = self.paragraph_scroll(content_w, index, &paragraph);
+                scroll.width = scroll.width.max(content_x + right);
+                scroll.height = scroll.height.max(paragraph.y + bottom);
             }
             for child in flow {
                 let child_block = *self.records.blocks.get(child)?;
@@ -504,9 +560,10 @@ impl<'a> ScrollView<'a> {
         };
         let content_inline = self.parent_content(id, &facts);
         let height_basis = self.parent_height_basis(id, &facts);
-        for paragraph in paragraphs {
-            let width = content_w + pad_x;
-            let height = paragraph.height + pad_y;
+        for (index, paragraph) in paragraphs {
+            let (right, bottom) = self.paragraph_scroll(content_w, index, &paragraph);
+            let width = right.max(content_w + pad_x);
+            let height = bottom.max(paragraph.height + pad_y);
             let x = content_x;
             let y = paragraph.y;
             if reverse_x {
@@ -585,6 +642,9 @@ impl<'a> ScrollView<'a> {
     }
 
     pub(crate) fn ink_overflow(&mut self, piece: RecordPiece) -> Option<PhysicalRect> {
+        if let Some((id, tree)) = self.live_fragment(piece) {
+            return tree.get(id).map(|fragment| fragment.ink_overflow(tree));
+        }
         let ink = self.ink_unrounded(piece)?;
         let block = self.records.blocks.get(piece.0)?;
         let border_local = PhysicalRect {
@@ -606,6 +666,9 @@ impl<'a> ScrollView<'a> {
     }
 
     pub(crate) fn scroll_overflow(&mut self, piece: RecordPiece) -> Option<PhysicalSize> {
+        if let Some((id, tree)) = self.live_fragment(piece) {
+            return tree.get(id).map(|fragment| fragment.scroll_overflow(tree));
+        }
         let scroll = self.scroll_unrounded(piece)?;
         let block = self.records.blocks.get(piece.0)?;
         if scroll.width == block.width && scroll.height == block.height {
@@ -620,6 +683,13 @@ impl<'a> ScrollView<'a> {
             .blocks
             .live()
             .find(|(_, block)| block.parent == NO_RECORD)?;
+        if let Some(tree) = self.view.old_fragments() {
+            if let Some(id) = self.view.old_fragment(RecordPiece(root)) {
+                if let Some(fragment) = tree.get(id) {
+                    return Some(fragment.scroll_overflow(tree));
+                }
+            }
+        }
         self.scroll_unrounded(RecordPiece(root))
     }
 }

@@ -4635,6 +4635,39 @@ fn extend_scroll_for_plan(scroll: &mut PhysicalSize, plan: Plan, style: &BoxStyl
     scroll.height = scroll.height.max(rect.y + rect.height);
 }
 
+/// Overflow of one line, relative to the content box of its block.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LineOverflow {
+    pub(crate) scroll: PhysicalRect,
+    pub(crate) ink: PhysicalRect,
+}
+
+pub(crate) fn plan_overflow(style: &BoxStyle, inline: f32, plan: Plan) -> LineOverflow {
+    let container = PhysicalSize { width: inline, height: 0.0 };
+    let direction = if plan.base_rtl { Direction::Rtl } else { Direction::Ltr };
+    let origin = plan.band.0 + plan.indent + align(style, plan);
+    let used = (plan.used - plan.trailing).max(0.0);
+    LineOverflow {
+        scroll: logical_rect(origin, plan.block, used, plan.height, container, style.writing_mode, direction),
+        ink: logical_rect(plan.band.0, plan.block, plan.band.1 - plan.band.0, plan.height, container, style.writing_mode, direction),
+    }
+}
+
+pub(crate) fn lines_overflow(plans: &[Plan], style: &BoxStyle, inline: f32) -> LineOverflow {
+    let mut scroll: Option<PhysicalRect> = None;
+    let mut ink: Option<PhysicalRect> = None;
+    for plan in plans {
+        if plan.hidden { continue; }
+        let one = plan_overflow(style, inline, *plan);
+        scroll = Some(scroll.map_or(one.scroll, |a| union_rect(a, one.scroll)));
+        if plan.visible {
+            ink = Some(ink.map_or(one.ink, |a| union_rect(a, one.ink)));
+        }
+    }
+    let zero = PhysicalRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+    LineOverflow { scroll: scroll.unwrap_or(zero), ink: ink.unwrap_or(zero) }
+}
+
 #[derive(Clone, Copy)]
 struct EllipsisShape {
     glyph_start: u32,

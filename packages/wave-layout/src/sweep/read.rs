@@ -18,7 +18,8 @@ use super::record::{
 use super::styles::Styles;
 use super::walk::Records;
 use crate::fc::block::resolve_edges;
-use crate::fragment::inset_rect;
+use crate::fragment::{inset_rect, FragmentTree};
+use crate::FragmentId;
 use crate::geometry::{Direction, PhysicalEdges, PhysicalPoint, PhysicalRect, WritingMode};
 use crate::round_grid::LAYOUT_UNIT;
 use crate::style_extract::{extract_box_style, BoxStyle, DisplayMode, FloatSide, PositionKind};
@@ -246,6 +247,7 @@ pub(crate) struct RecordView<'a> {
     styles: &'a ReadStyles<'a>,
     records: &'a Records,
     index: &'a NodeIndex,
+    fragments: Option<&'a FragmentTree>,
 }
 
 impl<'a> RecordView<'a> {
@@ -254,13 +256,29 @@ impl<'a> RecordView<'a> {
         styles: &'a ReadStyles<'a>,
         records: &'a Records,
         index: &'a NodeIndex,
+        fragments: Option<&'a FragmentTree>,
     ) -> Self {
         Self {
             doc,
             styles,
             records,
             index,
+            fragments,
         }
+    }
+
+    pub(crate) fn old_fragments(&self) -> Option<&'a FragmentTree> {
+        self.fragments
+    }
+
+    pub(crate) fn old_fragment(&self, piece: RecordPiece) -> Option<FragmentId> {
+        let node = self.block(piece)?.node;
+        let fragments = self.fragments?;
+        fragments
+            .fragments_for_node(node)
+            .first()
+            .copied()
+            .or_else(|| fragments.inline_fragment_for_node(node))
     }
 
     pub(super) fn block(&self, piece: RecordPiece) -> Option<&'a BlockRecord> {

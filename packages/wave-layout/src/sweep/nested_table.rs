@@ -667,6 +667,7 @@ fn emit(
     let mut sorted = std::mem::take(&mut sweep.work.sorted);
     sorted.blocks.clear();
     sorted.paragraphs.clear();
+    sorted.paragraph_overflows.clear();
     sorted.atomics.clear();
     sorted.atomic_ranges.clear();
     sorted.exclusions.clear();
@@ -849,6 +850,10 @@ fn emit(
     for text in sorted.paragraphs.drain(..) {
         sweep.records.paragraphs.push(text);
     }
+    sweep
+        .records
+        .paragraph_overflows
+        .append(&mut sorted.paragraph_overflows);
     sweep.records.atomics.append(&mut sorted.atomics);
     sweep
         .records
