@@ -515,13 +515,8 @@ fn locale_case(
     };
     let result = match mapped {
         Some(out) => vm.heap.strings.intern_utf16(&out),
-        None => {
-            if lower {
-                string_ops::to_lower_case(&mut vm.heap, id)
-            } else {
-                string_ops::to_upper_case(&mut vm.heap, id)
-            }
-        }
+        None if lower => string_ops::to_lower_case(&mut vm.heap, id)?,
+        None => string_ops::to_upper_case(&mut vm.heap, id)?,
     };
     Ok(Value::from_string(result))
 }

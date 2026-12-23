@@ -235,7 +235,7 @@ fn format_parsed_duration(
             "never"
         };
         let number = match &combined_text {
-            Some(text) => ParsedValue::of_text(text),
+            Some(text) => ParsedValue::of_text(text)?,
             None => Some(ParsedValue::of(value)),
         };
         let number = number.unwrap_or_else(|| ParsedValue::of(f64::NAN));

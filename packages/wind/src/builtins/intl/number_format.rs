@@ -711,6 +711,153 @@ mod tests {
         );
     }
     #[test]
+    fn extreme_decimal_exponents_format_without_building_digits() {
+        let rows: &[(&str, &str)] = &[
+            (
+                "new Intl.NumberFormat('en').format('1e1000000000')",
+                "\u{221e}",
+            ),
+            (
+                "new Intl.NumberFormat('en').format('1e2147483647')",
+                "\u{221e}",
+            ),
+            (
+                "new Intl.NumberFormat('en').format('1e2147483648')",
+                "\u{221e}",
+            ),
+            (
+                "(function(){try{new Intl.NumberFormat('en').format('1e-1000000000');return 'no error'}catch(e){return e.name+': '+e.message}})()",
+                "TypeError: Internal error. Icu error.",
+            ),
+            ("new Intl.NumberFormat('en').format('1e-324')", "0"),
+            ("new Intl.NumberFormat('en').format('1e-999999999')", "0"),
+            ("new Intl.NumberFormat('en').format('1e309')", "\u{221e}"),
+            ("new Intl.NumberFormat('en').format('1e308').length", "411"),
+            (
+                "new Intl.NumberFormat('en',{notation:'scientific'}).format('1e310')",
+                "\u{221e}",
+            ),
+            (
+                "new Intl.NumberFormat('en',{notation:'scientific'}).format('1e308')",
+                "1E308",
+            ),
+            (
+                "new Intl.NumberFormat('en',{notation:'scientific'}).format('1e-400')",
+                "1E-400",
+            ),
+            (
+                "new Intl.NumberFormat('en',{notation:'scientific'}).format(10n**400n)",
+                "1E400",
+            ),
+            (
+                "new Intl.NumberFormat('en',{notation:'scientific'}).format(10n**30n)",
+                "1E30",
+            ),
+            (
+                "new Intl.NumberFormat('en',{notation:'engineering'}).format(10n**400n)",
+                "10E399",
+            ),
+            (
+                "new Intl.NumberFormat('en',{notation:'compact'}).format(10n**30n)",
+                "1,000,000,000,000,000,000T",
+            ),
+            (
+                "new Intl.NumberFormat('en').format(10n**400n).length",
+                "534",
+            ),
+            ("new Intl.NumberFormat('en').format(9876)", "9,876"),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval(source), *expected, "{source}");
+        }
+    }
+    #[test]
+    fn icu_decimal_exponent_limits_match_v8() {
+        let caught = |source: &str| {
+            let script = format!(
+                "(function(){{try{{{source};return 'no error'}}catch(e){{return e.name+': '+e.message}}}})()"
+            );
+            eval(&script)
+        };
+        let rows: &[(&str, &str)] = &[
+            ("new Intl.NumberFormat('en').format('1e-400')", "0"),
+            (
+                "new Intl.NumberFormat('en',{notation:'scientific'}).format('1e-400')",
+                "1E-400",
+            ),
+            ("new Intl.NumberFormat('en').format('1e-10000')", "0"),
+            (
+                "new Intl.NumberFormat('en',{notation:'scientific'}).format('1e-10000')",
+                "1E-10000",
+            ),
+            ("new Intl.NumberFormat('en').format('1e-1000000')", "0"),
+            (
+                "new Intl.NumberFormat('en',{notation:'scientific'}).format('1e-1000000')",
+                "1E-1000000",
+            ),
+            ("new Intl.NumberFormat('en').format('1e-100000000')", "0"),
+            (
+                "new Intl.NumberFormat('en',{notation:'scientific'}).format('1e-100000000')",
+                "1E-100000000",
+            ),
+            (
+                "new Intl.NumberFormat('en',{notation:'scientific'}).format('1e-999999999')",
+                "1E-999999999",
+            ),
+            ("new Intl.NumberFormat('en').format('1.5e-999999999')", "0"),
+            (
+                "new Intl.NumberFormat('en',{notation:'scientific'}).format('1.5e-999999999')",
+                "1.5E-999999999",
+            ),
+            ("new Intl.NumberFormat('en').format('123e-1000000001')", "0"),
+            (
+                "new Intl.NumberFormat('en',{notation:'scientific'}).format('123e-1000000001')",
+                "1.23E-999999999",
+            ),
+            (
+                "new Intl.NumberFormat('en').format('1e1000000000')",
+                "\u{221e}",
+            ),
+            (
+                "new Intl.NumberFormat('en',{notation:'scientific'}).format('1e1000000000')",
+                "\u{221e}",
+            ),
+            (
+                "new Intl.NumberFormat('en').formatToParts('1e-100000000').length",
+                "1",
+            ),
+            (
+                "new Intl.NumberFormat('en').formatRange('1e-100000000', 1)",
+                "0\u{2013}1",
+            ),
+            ("new Intl.NumberFormat('en').format('0.0e1000000000')", "0"),
+            ("new Intl.NumberFormat('en').format('0e-1000000032')", "0"),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval(source), *expected, "{source}");
+        }
+        let errors = [
+            "new Intl.NumberFormat('en').format('1e-1000000000')",
+            "new Intl.NumberFormat('en',{notation:'scientific'}).format('1e-1000000000')",
+            "new Intl.NumberFormat('en').format('1.5e-1000000000')",
+            "new Intl.NumberFormat('en').format('123e-1000000002')",
+            "new Intl.NumberFormat('en').format('0.1e-999999999')",
+            "new Intl.NumberFormat('en').format('0e1000000000')",
+            "new Intl.NumberFormat('en').format('0.0e1000000001')",
+            "new Intl.NumberFormat('en').format('0e-1000000033')",
+            "new Intl.NumberFormat('en',{maximumSignificantDigits:21}).format('1e-1000000000')",
+            "new Intl.NumberFormat('en').formatToParts('1e-1000000000')",
+            "new Intl.NumberFormat('en').formatRange('1e-1000000000', 1)",
+        ];
+        for source in errors {
+            assert_eq!(
+                caught(source),
+                "TypeError: Internal error. Icu error.",
+                "{source}"
+            );
+        }
+    }
+    #[test]
     fn locale_string_uses_intrinsic_constructors() {
         let rows: &[(&str, &str)] = &[
             (

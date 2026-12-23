@@ -9,12 +9,19 @@ use smallvec::{SmallVec, smallvec};
 
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};
 
+const MAX_POINT: i64 = 1_000_000_000_000_000;
+const MIN_POINT: i64 = -323;
+// V8 15.9 and ICU report an ICU error outside these decimal exponents.
+const ICU_MIN_POINT: i64 = -999_999_999;
+const ICU_ZERO_MAX_SCALE: i64 = 999_999_999;
+const ICU_ZERO_MIN_SCALE: i64 = -1_000_000_032;
+
 /// Digits without leading or trailing zeros, and how many of them are before the point. The
 /// shortest text of a Number has at most 17, so only other numbers need memory for them.
 #[derive(Clone, Debug)]
 pub(in crate::builtins::intl) struct Decimal {
     pub(crate) digits: SmallVec<[u8; 24]>,
-    pub(crate) point: i32,
+    pub(crate) point: i64,
 }
 
 impl Decimal {
@@ -45,9 +52,48 @@ impl Decimal {
                 .iter()
                 .map(|digit| digit - b'0')
                 .collect(),
-            point: text.len() as i32,
+            point: text.len() as i64,
         }
     }
+}
+
+fn parse_exponent(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    let (negative, digits) = match bytes.first() {
+        Some(b'+') => (false, &bytes[1..]),
+        Some(b'-') => (true, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    if digits.is_empty() || !digits.iter().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let mut value = 0i64;
+    for &byte in digits {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i64::from(byte - b'0'))
+            .min(MAX_POINT);
+    }
+    Some(if negative { -value } else { value })
+}
+
+fn zero_exponent_out_of_range(text: &str) -> bool {
+    let (mantissa, exponent) = match text.find(['e', 'E']) {
+        Some(pos) => (&text[..pos], parse_exponent(&text[pos + 1..]).unwrap_or(0)),
+        None => (text, 0),
+    };
+    let fraction = mantissa
+        .split_once('.')
+        .map_or(0, |(_, after)| after.len() as i64);
+    let scale = exponent.saturating_sub(fraction);
+    scale > ICU_ZERO_MAX_SCALE || scale < ICU_ZERO_MIN_SCALE
+}
+
+pub(super) fn icu_exponent_error(dec: &Decimal, text: &str) -> bool {
+    if dec.is_zero() {
+        return zero_exponent_out_of_range(text);
+    }
+    dec.point <= ICU_MIN_POINT
 }
 
 pub(super) fn parse_decimal_text(text: &str) -> Option<Decimal> {
@@ -57,7 +103,7 @@ pub(super) fn parse_decimal_text(text: &str) -> Option<Decimal> {
         .or_else(|| text.strip_prefix('+'))
         .unwrap_or(text);
     let (mantissa, exponent) = match rest.find(['e', 'E']) {
-        Some(pos) => (&rest[..pos], rest[pos + 1..].parse::<i32>().ok()?),
+        Some(pos) => (&rest[..pos], parse_exponent(&rest[pos + 1..])?),
         None => (rest, 0),
     };
     let mut digits = SmallVec::new();
@@ -67,30 +113,34 @@ pub(super) fn parse_decimal_text(text: &str) -> Option<Decimal> {
             if point.is_some() {
                 return None;
             }
-            point = Some(digits.len() as i32);
+            point = Some(digits.len() as i64);
         } else if ch.is_ascii_digit() {
             digits.push(ch as u8 - b'0');
         } else {
             return None;
         }
     }
-    let mut point = point.unwrap_or(digits.len() as i32) + exponent;
+    let mut point = point
+        .unwrap_or(digits.len() as i64)
+        .saturating_add(exponent);
     let first = digits.iter().position(|&d| d != 0).unwrap_or(digits.len());
     if first == digits.len() {
         return Some(Decimal::zero());
     }
     digits.drain(..first);
-    point -= first as i32;
+    point = point
+        .saturating_sub(first as i64)
+        .clamp(-MAX_POINT, MAX_POINT);
     while digits.len() > 1 && digits.last() == Some(&0) {
         digits.pop();
     }
     Some(Decimal { digits, point })
 }
-fn round_decimal(dec: &mut Decimal, keep: i32, mode: &str, positive: bool) {
+fn round_decimal(dec: &mut Decimal, keep: i64, mode: &str, positive: bool) {
     if dec.is_zero() {
         return;
     }
-    let len = dec.digits.len() as i32;
+    let len = dec.digits.len() as i64;
     if keep >= len {
         return;
     }
@@ -206,18 +256,21 @@ type Text = SmallVec<[u8; 24]>;
 pub(in crate::builtins::intl) struct Rounded {
     pub(crate) integer: Text,
     pub(crate) fraction: Text,
-    pub(crate) magnitude: i32,
+    pub(crate) magnitude: i64,
     pub(crate) is_zero: bool,
 }
 
 impl Rounded {
     pub(crate) fn new(mut dec: Decimal, limits: &Limits, negative: bool) -> Self {
+        if dec.is_zero() || dec.point < MIN_POINT {
+            dec = Decimal::zero();
+        }
         if dec.is_zero() {
             dec.point = 1;
         }
         let by_significance = round_to_limits(&mut dec, limits, negative);
         let is_zero = dec.is_zero();
-        let len = dec.digits.len() as i32;
+        let len = dec.digits.len() as i64;
         let (whole, rest) = dec.digits.split_at(dec.point.clamp(0, len) as usize);
         let ascii = |digit: &u8| b'0' + digit;
         let mut integer: Text = whole.iter().map(ascii).collect();
@@ -232,22 +285,22 @@ impl Rounded {
         } else {
             limits.min_frac as i32 - fraction.len() as i32
         };
-        fraction.extend(zeros(missing));
+        fraction.extend(zeros(i64::from(missing)));
         if limits.trailing_zero == "stripIfInteger" && fraction.iter().all(|&digit| digit == b'0') {
             fraction.clear();
         }
-        let padding = zeros(limits.min_int as i32 - integer.len() as i32);
+        let padding = zeros(i64::from(limits.min_int) - integer.len() as i64);
         integer.insert_many(0, padding);
         Self {
             integer,
             fraction,
-            magnitude: if is_zero { i32::MIN } else { dec.point - 1 },
+            magnitude: if is_zero { i64::MIN } else { dec.point - 1 },
             is_zero,
         }
     }
 }
 
-pub(in crate::builtins::intl) fn zeros(count: i32) -> impl Iterator<Item = u8> {
+pub(in crate::builtins::intl) fn zeros(count: i64) -> impl Iterator<Item = u8> {
     core::iter::repeat_n(b'0', count.max(0) as usize)
 }
 
@@ -267,8 +320,8 @@ fn significant_count(integer: &[u8], fraction: &[u8]) -> i32 {
 /// Rounds the number, and tells whether the limits for significant digits decided how.
 /// With a priority other than `auto`, that depends on the number.
 fn round_to_limits(dec: &mut Decimal, limits: &Limits, negative: bool) -> bool {
-    let by_fraction = dec.point + limits.max_frac as i32;
-    let by_digits = limits.max_sig as i32;
+    let by_fraction = dec.point + i64::from(limits.max_frac);
+    let by_digits = i64::from(limits.max_sig);
     let by_significance = limits.max_sig > 0
         && match limits.priority {
             "morePrecision" => by_digits >= by_fraction,
@@ -314,10 +367,16 @@ fn quantize_increment(
         };
         digits = next;
     }
-    let k = dec.point - dec.digits.len() as i32 + max_frac as i32;
+    let k = dec.point - dec.digits.len() as i64 + i64::from(max_frac);
     let inc = i128::from(increment);
     let (numerator, denominator) = if k >= 0 {
-        let Some(pow) = 10i128.checked_pow(k as u32) else {
+        let Ok(power) = u32::try_from(k) else {
+            return;
+        };
+        if power > 38 {
+            return;
+        }
+        let Some(pow) = 10i128.checked_pow(power) else {
             return;
         };
         let Some(numerator) = digits.checked_mul(pow) else {
@@ -369,9 +428,22 @@ fn quantize_increment(
     }
 }
 pub(super) fn decimal_to_f64(dec: &Decimal) -> f64 {
+    if dec.is_zero() {
+        return 0.0;
+    }
     let mut out = 0.0;
     for (index, digit) in dec.digits.iter().enumerate() {
-        out += f64::from(*digit) * 10f64.powi(dec.point - 1 - index as i32);
+        if *digit == 0 {
+            continue;
+        }
+        let exponent = dec.point - 1 - index as i64;
+        if exponent > 308 {
+            return f64::INFINITY;
+        }
+        if exponent < -324 {
+            continue;
+        }
+        out += f64::from(*digit) * 10f64.powi(exponent as i32);
     }
     out
 }

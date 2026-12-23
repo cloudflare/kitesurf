@@ -508,4 +508,61 @@ mod tests {
             assert_eq!(eval(source), *expected, "{source}");
         }
     }
+
+    #[test]
+    fn segmenter_offsets_and_boundaries_match_node() {
+        let rows: &[(&str, &str)] = &[
+            (
+                r#"Array.from(new Intl.Segmenter('en').segment('😀abc'),function(s){return s.segment+':'+s.index}).join('|')"#,
+                "😀:0|a:2|b:3|c:4",
+            ),
+            (
+                r#"Array.from(new Intl.Segmenter('en').segment('éab'),function(s){return s.segment+':'+s.index}).join('|')"#,
+                "é:0|a:1|b:2",
+            ),
+            (
+                r#"Array.from(new Intl.Segmenter('en').segment('éa'),function(s){return s.segment+':'+s.index}).join('|')"#,
+                "e\u{301}:0|a:2",
+            ),
+            (
+                r#"Array.from(new Intl.Segmenter('en').segment('👨‍👩‍👧‍👦a'),function(s){return s.segment+':'+s.index}).join('|')"#,
+                "👨‍👩‍👧‍👦:0|a:11",
+            ),
+            (
+                r#"Array.from(new Intl.Segmenter('en').segment('🇺🇸a'),function(s){return s.segment+':'+s.index}).join('|')"#,
+                "🇺🇸:0|a:4",
+            ),
+            (
+                r#"Array.from(new Intl.Segmenter('en').segment('\r\na'),function(s){return s.segment+':'+s.index}).join('|')"#,
+                "\r\n:0|a:2",
+            ),
+            (
+                r#"Array.from(new Intl.Segmenter('en',{granularity:'word'}).segment('hello 😀 world'),function(s){return s.segment+':'+s.isWordLike+':'+s.index}).join('|')"#,
+                "hello:true:0| :false:5|😀:false:6| :false:8|world:true:9",
+            ),
+            (
+                r#"Array.from(new Intl.Segmenter('en',{granularity:'word'}).segment('hi there'),function(s){return s.segment+':'+s.isWordLike+':'+s.index}).join('|')"#,
+                "hi:true:0| :false:2|there:true:3",
+            ),
+            (
+                r#"Array.from(new Intl.Segmenter('en',{granularity:'sentence'}).segment('Hello 😀 world. Done! 😀'),function(s){return s.segment+':'+s.index}).join('|')"#,
+                "Hello 😀 world. :0|Done! :16|😀:22",
+            ),
+            (
+                r#"Array.from(new Intl.Segmenter('en',{granularity:'sentence'}).segment('Hi. 😀 Bye!'),function(s){return s.segment+':'+s.index}).join('|')"#,
+                "Hi. :0|😀 Bye!:4",
+            ),
+            (
+                r#"var s = new Intl.Segmenter('en').segment('😀abc'); var c = s.containing(1); c.segment + ':' + c.index"#,
+                "😀:0",
+            ),
+            (
+                r#"var s = new Intl.Segmenter('en').segment('😀abc'); var c = s.containing(2); c.segment + ':' + c.index"#,
+                "a:2",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval(source), *expected, "{source}");
+        }
+    }
 }

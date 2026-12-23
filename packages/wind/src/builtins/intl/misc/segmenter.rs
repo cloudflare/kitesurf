@@ -51,74 +51,130 @@ fn is_combining(ch: char) -> bool {
         | 0x0F71..=0x0F84 | 0x0F86..=0x0F87 | 0x0F8D..=0x0FBC | 0x1F3FB..=0x1F3FF
         | 0x1100..=0x11FF | 0xA960..=0xA97F | 0xD7B0..=0xD7FF)
 }
+fn is_regional_indicator(ch: char) -> bool {
+    matches!(ch as u32, 0x1F1E6..=0x1F1FF)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordKind {
+    Word,
+    Space,
+    Other,
+}
+
+impl WordKind {
+    fn is_word_like(self) -> bool {
+        self == Self::Word
+    }
+}
+
+fn word_kind(ch: char, index: usize, chars: &[(usize, char)]) -> WordKind {
+    if ch.is_alphanumeric()
+        || ch == '_'
+        || (ch == '.'
+            && index > 0
+            && index + 1 < chars.len()
+            && chars[index - 1].1.is_ascii_digit()
+            && chars[index + 1].1.is_ascii_digit())
+    {
+        WordKind::Word
+    } else if ch == ' ' {
+        WordKind::Space
+    } else {
+        WordKind::Other
+    }
+}
+
+fn char_positions(text: &str) -> (Vec<(usize, char)>, usize) {
+    let mut positions = Vec::new();
+    let mut offset = 0usize;
+    for ch in text.chars() {
+        positions.push((offset, ch));
+        offset += ch.len_utf16();
+    }
+    (positions, offset)
+}
+
 fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, bool)> {
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let (chars, total) = char_positions(text);
     let mut out = Vec::new();
-    let utf16_len = |byte: usize| text[..byte].encode_utf16().count();
     match granularity {
         "grapheme" => {
-            let mut start = 0usize;
+            let mut start_index = 0usize;
+            let mut start_utf16 = 0usize;
             let mut prev_zwj = false;
-            let mut index = 0usize;
-            while index < chars.len() {
-                let (byte, ch) = chars[index];
-                let join = index > start && (is_combining(ch) || prev_zwj || ch == '\u{200d}');
-                if !join && index > start {
-                    out.push((utf16_len(start), utf16_len(byte), false));
-                    start = byte;
+            let mut prev_cr = false;
+            let mut ri_run = 0usize;
+            for (index, &(at, ch)) in chars.iter().enumerate() {
+                if index > start_index {
+                    let join = is_combining(ch)
+                        || prev_zwj
+                        || ch == '\u{200d}'
+                        || (prev_cr && ch == '\n')
+                        || (is_regional_indicator(ch) && ri_run % 2 == 1);
+                    if !join {
+                        out.push((start_utf16, at, false));
+                        start_utf16 = at;
+                        start_index = index;
+                    }
                 }
                 prev_zwj = ch == '\u{200d}';
-                index += 1;
+                prev_cr = ch == '\r';
+                if is_regional_indicator(ch) {
+                    ri_run += 1;
+                } else {
+                    ri_run = 0;
+                }
             }
-            if start < text.len() {
-                out.push((utf16_len(start), utf16_len(text.len()), false));
+            if start_index < chars.len() {
+                out.push((start_utf16, total, false));
             }
         }
         "word" => {
-            let mut start = 0usize;
-            let mut current_kind: Option<bool> = None;
+            let mut start_index = 0usize;
+            let mut start_utf16 = 0usize;
+            let mut current_kind: Option<WordKind> = None;
             let mut leading_combining = false;
             let mut index = 0usize;
             while index < chars.len() {
-                let (byte, ch) = chars[index];
+                let (at, ch) = chars[index];
+                let next_utf16 = at + ch.len_utf16();
                 if ch == '\u{FFFD}' {
-                    if byte > start {
+                    if index > start_index {
                         out.push((
-                            utf16_len(start),
-                            utf16_len(byte),
-                            current_kind.unwrap_or(false),
+                            start_utf16,
+                            at,
+                            current_kind.map_or(false, WordKind::is_word_like),
                         ));
                     }
-                    let end_byte = byte + ch.len_utf8();
-                    out.push((utf16_len(byte), utf16_len(end_byte), false));
-                    start = end_byte;
+                    out.push((at, next_utf16, false));
+                    start_index = index + 1;
+                    start_utf16 = next_utf16;
                     current_kind = None;
                     leading_combining = false;
                     index += 1;
                     continue;
                 }
                 let combining = is_combining(ch);
-                if leading_combining && !combining && byte > start {
-                    out.push((utf16_len(start), utf16_len(byte), false));
-                    start = byte;
+                if leading_combining && !combining && index > start_index {
+                    out.push((start_utf16, at, false));
+                    start_index = index;
+                    start_utf16 = at;
                     current_kind = None;
                     leading_combining = false;
                 }
                 let kind = if combining {
-                    current_kind.unwrap_or(false)
+                    current_kind.unwrap_or(WordKind::Other)
                 } else {
-                    ch.is_alphanumeric()
-                        || ch == '_'
-                        || (ch == '.'
-                            && index > 0
-                            && index + 1 < chars.len()
-                            && chars[index - 1].1.is_ascii_digit()
-                            && chars[index + 1].1.is_ascii_digit())
+                    word_kind(ch, index, &chars)
                 };
                 if let Some(prev) = current_kind {
-                    if prev != kind && byte > start {
-                        out.push((utf16_len(start), utf16_len(byte), prev));
-                        start = byte;
+                    if (prev != kind || (kind == WordKind::Other && !combining))
+                        && index > start_index
+                    {
+                        out.push((start_utf16, at, prev.is_word_like()));
+                        start_index = index;
+                        start_utf16 = at;
                     }
                 } else if combining {
                     leading_combining = true;
@@ -126,34 +182,34 @@ fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, bool)> {
                 current_kind = Some(kind);
                 index += 1;
             }
-            if start < text.len() {
+            if start_index < chars.len() {
                 out.push((
-                    utf16_len(start),
-                    utf16_len(text.len()),
-                    current_kind.unwrap_or(false),
+                    start_utf16,
+                    total,
+                    current_kind.map_or(false, WordKind::is_word_like),
                 ));
             }
         }
         _ => {
-            let mut start = 0usize;
+            let mut start_utf16 = 0usize;
             let mut index = 0usize;
             while index < chars.len() {
-                let (_byte, ch) = chars[index];
+                let (_at, ch) = chars[index];
                 if matches!(ch, '.' | '!' | '?') {
                     let mut next = index + 1;
                     while next < chars.len() && chars[next].1 == ' ' {
-                        next += 1
+                        next += 1;
                     }
-                    let end_byte = chars.get(next).map_or(text.len(), |(b, _)| *b);
-                    out.push((utf16_len(start), utf16_len(end_byte), false));
-                    start = end_byte;
+                    let end_utf16 = chars.get(next).map_or(total, |&(at, _)| at);
+                    out.push((start_utf16, end_utf16, false));
+                    start_utf16 = end_utf16;
                     index = next;
                     continue;
                 }
                 index += 1;
             }
-            if start < text.len() {
-                out.push((utf16_len(start), utf16_len(text.len()), false));
+            if start_utf16 < total {
+                out.push((start_utf16, total, false));
             }
         }
     }
@@ -167,6 +223,7 @@ fn segment_create(vm: &mut Vm, input_id: StringId, text: &str, granularity: &str
         let mut values = Vec::with_capacity(raw.len());
         let is_word = granularity == "word";
         for (start, end, word_like) in raw {
+            vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
             let id = new_object(vm, object_proto(vm));
             let object = Value::from_object(id);
             vm.root_temp(object);
@@ -256,6 +313,7 @@ fn segment_containing(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
         return Ok(Value::UNDEFINED);
     }
     for (start, end, word_like) in split_segments(&text, &granularity) {
+        vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
         if index >= start as i64 && index < end as i64 {
             return with_roots(vm, |vm| {
                 let object_id = new_object(vm, object_proto(vm));

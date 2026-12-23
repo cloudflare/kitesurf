@@ -10,7 +10,9 @@ use super::bigint_ops::to_f64;
 use crate::error::{ErrorKind, JsError};
 
 mod digits;
+mod radix;
 pub(crate) use digits::{FIXED_DIGITS, INT_DIGITS, int_digits, short_fixed};
+use radix::{RadixAccumulator, radix_digit_limit};
 
 const MAX_DIGITS: u32 = 100;
 
@@ -453,7 +455,18 @@ fn parse_radix_digits(digits: &str, radix: u8) -> Option<f64> {
     {
         return None;
     }
-    let value = BigInt::parse_bytes(digits.as_bytes(), u32::from(radix))?;
+    let start = digits
+        .bytes()
+        .position(|byte| byte != b'0')
+        .unwrap_or(digits.len());
+    if start == digits.len() {
+        return Some(0.0);
+    }
+    let significant = &digits[start..];
+    if significant.len() > radix_digit_limit(radix) {
+        return Some(f64::INFINITY);
+    }
+    let value = BigInt::parse_bytes(significant.as_bytes(), u32::from(radix))?;
     Some(to_f64(&value))
 }
 
@@ -537,12 +550,18 @@ pub fn parse_int(raw: &str, radix: i32) -> f64 {
         small: Some(0),
         big: None,
         count: 0,
+        significant: 0,
+        limit: radix_digit_limit(base),
+        infinite: false,
     };
     for &byte in digits.as_bytes() {
         let Some(digit) = digit_value(byte, base) else {
             break;
         };
         acc.push(base, digit);
+        if acc.infinite {
+            break;
+        }
     }
     if acc.count == 0 {
         return f64::NAN;
@@ -552,44 +571,6 @@ pub fn parse_int(raw: &str, radix: i32) -> f64 {
         return if negative { -0.0 } else { 0.0 };
     }
     if negative { -magnitude } else { magnitude }
-}
-
-struct RadixAccumulator {
-    small: Option<u64>,
-    big: Option<BigInt>,
-    count: usize,
-}
-
-impl RadixAccumulator {
-    fn push(&mut self, base: u8, digit: u32) {
-        self.count += 1;
-        if let Some(value) = self.small {
-            let next = value
-                .checked_mul(u64::from(base))
-                .and_then(|v| v.checked_add(u64::from(digit)));
-            if let Some(next) = next {
-                self.small = Some(next);
-                return;
-            }
-            self.small = None;
-            self.big = Some(BigInt::from(value) * BigInt::from(base) + BigInt::from(digit));
-            return;
-        }
-        if let Some(big) = self.big.as_mut() {
-            *big *= BigInt::from(base);
-            *big += BigInt::from(digit);
-        }
-    }
-
-    fn magnitude(&self) -> f64 {
-        if let Some(big) = &self.big {
-            return to_f64(big);
-        }
-        match self.small {
-            Some(value) => value as f64,
-            None => 0.0,
-        }
-    }
 }
 
 /// Implements `parseFloat(string)`.
@@ -982,5 +963,33 @@ mod tests {
         assert_eq!(to_integer_or_infinity(2.9), 2.0);
         assert!(to_integer_or_infinity(-0.5).is_sign_positive());
         assert_eq!(to_integer_or_infinity(1e300), 1e300);
+    }
+
+    #[test]
+    fn radix_parsing_stops_after_infinite_digit_counts() {
+        let huge_hex = format!("0x{}", "f".repeat(1000));
+        assert_eq!(string_to_number(&huge_hex), f64::INFINITY);
+        let huge_binary = format!("0b{}", "1".repeat(2000));
+        assert_eq!(string_to_number(&huge_binary), f64::INFINITY);
+        let invalid_hex = format!("0x{}g", "f".repeat(1000));
+        assert!(string_to_number(&invalid_hex).is_nan());
+        let leading = format!("0x{}1", "0".repeat(5000));
+        assert_eq!(string_to_number(&leading), 1.0);
+        let all_zeros = format!("0x{}", "0".repeat(5000));
+        assert_eq!(string_to_number(&all_zeros), 0.0);
+        let decimal = format!("1{}", "0".repeat(308));
+        assert_eq!(parse_int(&decimal, 10), 1e308);
+        assert_eq!(parse_int(&format!("{decimal}1"), 10), f64::INFINITY);
+        assert_eq!(
+            parse_int(&format!("1{}", "0".repeat(309)), 10),
+            f64::INFINITY
+        );
+        assert_eq!(
+            parse_int(&format!("0x{}g", "f".repeat(1000)), 16),
+            f64::INFINITY
+        );
+        assert_eq!(parse_int(&format!("{}1", "0".repeat(5000)), 10), 1.0);
+        assert_eq!(parse_int("zzzzzzzzzz", 36), 3_656_158_440_062_975.0);
+        assert_eq!(parse_int("1000", 2), 8.0);
     }
 }

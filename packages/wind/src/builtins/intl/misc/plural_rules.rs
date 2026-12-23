@@ -375,4 +375,23 @@ mod tests {
             "1 meter|2 meters"
         );
     }
+
+    #[test]
+    fn plural_rules_handle_extreme_exponents() {
+        let rows = [
+            ("new Intl.PluralRules('en').select('1e1000000000')", "other"),
+            (
+                "new Intl.PluralRules('en').select('1e-1000000000')",
+                "other",
+            ),
+            (
+                "new Intl.PluralRules('en',{notation:'scientific'}).select('1e310')",
+                "other",
+            ),
+            ("new Intl.PluralRules('en').select(1)", "one"),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval(source), expected, "{source}");
+        }
+    }
 }

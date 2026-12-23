@@ -11,9 +11,10 @@ use std::rc::Rc;
 use super::super::misc::{PluralOptions, Rules};
 use super::super::parts::{Digits, Parts, digits_of};
 use super::super::{LocaleId, formatter, parsed_locale};
-use super::decimal::{Decimal, Limits, Rounded, decimal_to_f64, parse_decimal_text};
+use super::decimal::{Decimal, Limits, Rounded, decimal_to_f64, icu_exponent_error, parse_decimal_text};
 use super::{Config, DIGITS};
-use crate::builtins::{R, to_num, to_text};
+use crate::builtins::{R, err, to_num, to_text};
+use crate::error::ErrorKind;
 use crate::host::HostHooks;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -102,10 +103,10 @@ impl ParsedValue {
 
     /// Reads text in decimal notation, which can have more digits than a Number keeps.
     /// Everything else, such as hexadecimal numbers, has to be converted to a Number.
-    pub(super) fn of_text(text: &str) -> Option<Self> {
+    pub(super) fn of_text(text: &str) -> R<Option<Self>> {
         let text = text.trim();
         if text == "NaN" {
-            return Some(Self::of(f64::NAN));
+            return Ok(Some(Self::of(f64::NAN)));
         }
         let (negative, body) = match text.strip_prefix('-') {
             Some(rest) => (true, rest),
@@ -113,9 +114,23 @@ impl ParsedValue {
         };
         if body == "Infinity" {
             let infinity = f64::INFINITY;
-            return Some(Self::of(if negative { -infinity } else { infinity }));
+            return Ok(Some(Self::of(if negative { -infinity } else { infinity })));
         }
-        parse_decimal_text(body).map(|dec| Self::of_decimal(negative, dec))
+        let Some(dec) = parse_decimal_text(body) else {
+            return Ok(None);
+        };
+        if icu_exponent_error(&dec, body) {
+            return Err(err(ErrorKind::TypeError, "Internal error. Icu error."));
+        }
+        if decimal_to_f64(&dec).is_infinite() {
+            let infinity = if negative {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+            return Ok(Some(Self::of(infinity)));
+        }
+        Ok(Some(Self::of_decimal(negative, dec)))
     }
 }
 
@@ -131,10 +146,11 @@ pub(super) fn parse_math_value(
         let dec = parse_decimal_text(text).unwrap_or_else(Decimal::zero);
         return Ok(ParsedValue::of_decimal(negative, dec));
     }
-    if value.is_string()
-        && let Some(parsed) = ParsedValue::of_text(&to_text(vm, host, value)?)
-    {
-        return Ok(parsed);
+    if value.is_string() {
+        let text = to_text(vm, host, value)?;
+        if let Some(parsed) = ParsedValue::of_text(&text)? {
+            return Ok(parsed);
+        }
     }
     to_num(vm, host, value).map(ParsedValue::of)
 }
@@ -294,9 +310,10 @@ impl NumberFormatter {
 
     /// Finds the word for a large number in compact notation. `size` is the number to write, and
     /// `original` the one before it became a percentage.
-    fn compact_scale(&self, size: f64, original: f64) -> Option<Scale> {
+    fn compact_scale(&self, size: f64, original: f64, magnitude: i64) -> Option<Scale> {
         let long = self.config.compact_display == "long";
-        let thousands = |least: i32| ((size.log10() / 3.0).floor() as i32 * 3).clamp(least, 12);
+        let thousands =
+            |least: i32| (magnitude.div_euclid(3) * 3).clamp(i64::from(least), 12) as i32;
         let scale = |exponent, gap, word| {
             Some(Scale {
                 exponent,
@@ -353,11 +370,13 @@ impl NumberFormatter {
         }
     }
 
-    fn exponent_of(&self, size: f64) -> i32 {
+    fn exponent_of(&self, number: &Decimal) -> i64 {
+        if number.is_zero() {
+            return 0;
+        }
         match self.config.notation {
-            _ if size == 0.0 => 0,
-            "engineering" => (size.log10() / 3.0).floor() as i32 * 3,
-            _ => size.log10().floor() as i32,
+            "engineering" => (number.point - 1).div_euclid(3) * 3,
+            _ => number.point - 1,
         }
     }
 
@@ -418,16 +437,15 @@ impl NumberFormatter {
         match config.notation {
             "compact" => {
                 if size >= 1000.0 {
-                    scale = self.compact_scale(size, value.approx.abs());
+                    scale = self.compact_scale(size, value.approx.abs(), number.point - 1);
                 }
                 if let Some(scale) = &scale {
-                    number.point -= scale.exponent;
-                    size /= 10f64.powi(scale.exponent);
+                    number.point -= i64::from(scale.exponent);
                 }
-                limits = limits.with_fraction(compact_max_frac(size));
+                limits = limits.with_fraction(compact_max_frac(&number));
             }
             "scientific" | "engineering" => {
-                let power = self.exponent_of(size);
+                let power = self.exponent_of(&number);
                 number.point -= power;
                 exponent = Some(power);
                 if limits.min_sig == 0 && limits.max_sig == 0 {
@@ -455,7 +473,13 @@ impl NumberFormatter {
             if exponent < 0 {
                 out.push("exponentMinusSign", "-");
             }
-            out.push_number("exponentInteger", i64::from(exponent.abs()), 1, &None);
+            let magnitude = exponent.unsigned_abs();
+            if let Ok(small) = i32::try_from(magnitude) {
+                out.push_number("exponentInteger", i64::from(small), 1, &None);
+            } else {
+                let text = magnitude.to_string();
+                out.push_ascii("exponentInteger", text.as_bytes(), &None);
+            }
         }
         out.append(&self.after);
         self.push_percent(&mut out);
@@ -521,11 +545,11 @@ fn localized_speed(
         _ => return None,
     })
 }
-fn compact_max_frac(value: f64) -> u32 {
-    if value <= 0.0 {
+fn compact_max_frac(number: &Decimal) -> u32 {
+    if number.is_zero() {
         return 0;
     }
-    (1 - value.log10().floor() as i32).clamp(0, 100) as u32
+    (2 - number.point).clamp(0, 100) as u32
 }
 /// The text for the currency of a formatter, and whether that is its code.
 /// Unknown currencies always use the code.

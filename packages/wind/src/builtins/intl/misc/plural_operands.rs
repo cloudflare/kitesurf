@@ -35,21 +35,25 @@ fn compact_exponent(locale: &LocaleId, value: &Decimal) -> i32 {
         "ja" | "ko" | "zh" if magnitude >= 4 => 4,
         "ja" | "ko" | "zh" => 3,
         "en" if magnitude >= 5 && locale.region.as_deref() == Some("IN") => 5,
-        _ => (magnitude.div_euclid(3) * 3).clamp(0, 12),
+        _ => (magnitude.div_euclid(3) * 3).clamp(0, 12) as i32,
     }
+}
+
+fn saturate_i32(value: i64) -> i32 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /// The operands of `number` times ten to the power of `exponent`.
 /// Compact and scientific notation round a smaller number, but rules look at the full one.
 fn scaled(number: Rounded, exponent: i32) -> Operands {
     let mut digits = number.integer;
-    let point = digits.len() as i32 + exponent;
+    let point = digits.len() as i64 + i64::from(exponent);
     digits.extend(number.fraction);
     if point <= 0 {
         digits.insert_many(0, zeros(-point));
         return Operands::of_digits(b"0", &digits, exponent);
     }
-    digits.extend(zeros(point - digits.len() as i32));
+    digits.extend(zeros(point - digits.len() as i64));
     let (integer, fraction) = digits.split_at(point as usize);
     Operands::of_digits(integer, fraction, exponent)
 }
@@ -87,13 +91,16 @@ impl PluralOptions {
         // is rounded again for each larger exponent until its digits fit.
         let (mut exponent, digits, step, largest) = match self.notation {
             "compact" => (compact_exponent(locale, &number), 3, 3, 12),
-            "engineering" => ((number.point - 1).div_euclid(3) * 3, 3, 3, i32::MAX),
-            "scientific" => (number.point - 1, 1, 1, i32::MAX),
+            "engineering" => {
+                let power = (number.point - 1).div_euclid(3) * 3;
+                (saturate_i32(power), 3, 3, i32::MAX)
+            }
+            "scientific" => (saturate_i32(number.point - 1), 1, 1, i32::MAX),
             _ => (0, i32::MAX, 0, 0),
         };
         loop {
             let rounded = self.rounded(&number, exponent, negative);
-            if rounded.magnitude < digits || exponent >= largest {
+            if rounded.magnitude < i64::from(digits) || exponent >= largest {
                 return scaled(rounded, exponent);
             }
             exponent += step;
@@ -102,7 +109,7 @@ impl PluralOptions {
 
     fn rounded(&self, number: &Decimal, exponent: i32, negative: bool) -> Rounded {
         let mut number = number.clone();
-        number.point -= exponent;
+        number.point -= i64::from(exponent);
         let limits = if self.compact_auto && self.notation == "compact" {
             let places = if number.is_zero() {
                 0
