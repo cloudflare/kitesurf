@@ -67,6 +67,7 @@ pub(crate) fn run_builtin(
 ) -> Result<Advanced, JsError> {
     let done = match op {
         ExtOp::IterOpen => open(vm, regs),
+        ExtOp::IterStepPair => step_pair(vm, regs),
         ExtOp::IterStep => return step(vm, host, regs, instr_pc + 2),
         _ => skip_close(vm, host, regs)?,
     };
@@ -75,11 +76,19 @@ pub(crate) fn run_builtin(
 
 fn open(vm: &mut Vm, regs: BuiltinIter) -> bool {
     let source = read(vm, regs.value);
-    let plain = source.as_object().is_some_and(|id| is_plain_array(vm, id));
-    if plain && has_no_return(vm) {
-        write(vm, regs.iter, Value::from_i32(0));
-        write(vm, regs.iter + 1, source);
-        return true;
+    if let Some(id) = source.as_object() {
+        let header = vm.heap.header(id);
+        if header.kind == ObjectKind::Array {
+            if open_array(vm, id, header) {
+                write(vm, regs.iter, Value::from_i32(0));
+                write(vm, regs.iter + 1, source);
+                return true;
+            }
+            return false;
+        }
+        if header.kind == ObjectKind::Map {
+            return open_map(vm, id, header, regs);
+        }
     }
     let Some(next) = resume::iterates_itself(vm, source) else {
         return false;
@@ -89,9 +98,55 @@ fn open(vm: &mut Vm, regs: BuiltinIter) -> bool {
     true
 }
 
-/// When loops over arrays were last checked, for which prototype, and whether everything they
-/// use was still the original. Any change of a prototype moves the epoch, which ends this.
-pub(crate) type KnownIteration = Option<(u64, ObjectId, bool)>;
+fn open_array(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> bool {
+    header.proto == vm.intrinsics.array_proto
+        && own_entry(vm, id, iterator_atom()).is_none()
+        && (is_intact(vm)
+            || (creates_iterators(vm)
+                && inherits_no_return(vm, vm.intrinsics.array_iterator.proto)))
+}
+
+#[inline(never)]
+fn open_map(vm: &mut Vm, id: ObjectId, header: ObjHeader, regs: BuiltinIter) -> bool {
+    let plain = header.proto == vm.intrinsics.map_proto
+        && own_entry(vm, id, iterator_atom()).is_none()
+        && map_is_intact(vm);
+    if plain {
+        write(vm, regs.iter, encode_map_cursor(0));
+        write(vm, regs.iter + 1, Value::from_object(id));
+    }
+    plain
+}
+
+pub(super) const ARRAY_INTACT: u8 = 1;
+pub(super) const MAP_INTACT: u8 = 2;
+
+/// Cached epoch and bitmask for unchanged built-in array and map iteration prototypes.
+/// Any write to a watched prototype bumps the epoch and invalidates this entry.
+pub(crate) type KnownIteration = Option<(u64, ObjectId, u8)>;
+
+/// Encodes a `Map` sequence cursor as a negative number so `Array` positions (`>= 0`)
+/// stay distinguishable without loading the iterable's heap header on every step.
+#[inline(always)]
+fn encode_map_cursor(cursor: u64) -> Value {
+    if let Ok(int) = i32::try_from(cursor) {
+        Value::from_i32(!int)
+    } else {
+        Value::from_f64(-((cursor + 1) as f64))
+    }
+}
+
+#[inline(always)]
+fn decode_map_cursor(value: Value) -> Option<u64> {
+    if let Some(int) = value.as_i32() {
+        (int < 0).then_some((!int) as u64)
+    } else if value.is_f64() {
+        let num = value.as_f64_unchecked();
+        (num < 0.0).then_some((-num) as u64 - 1)
+    } else {
+        None
+    }
+}
 
 /// Whether nothing has changed how `id` iterates: a page may replace the method that creates
 /// the iterator, on the array or its prototype, or the `next` method of all array iterators.
@@ -106,60 +161,89 @@ pub(super) fn is_plain_array(vm: &mut Vm, id: ObjectId) -> bool {
 /// Whether leaving a loop over an array early calls nothing. Array iterators inherit no
 /// `return` method unless a page adds one.
 fn has_no_return(vm: &mut Vm) -> bool {
-    is_intact(vm) || inherits_no_return(vm)
+    let start = vm.intrinsics.array_iterator.proto;
+    is_intact(vm) || inherits_no_return(vm, start)
 }
 
-/// Whether both of these are true. Short patterns such as `[key, value]` ask three times for each
-/// pair, and looking everything up again took longer than reading the values.
+/// Whether built-in array and map iteration prototypes are unchanged since the last check.
+/// Returns a `u8` bitmask so the cold check stays in one Wasm register without a stack slot.
 #[inline]
-fn is_intact(vm: &mut Vm) -> bool {
+fn iteration_flags(vm: &mut Vm) -> u8 {
     let epoch = vm.heap.shapes.global_proto_epoch();
     match vm.array_iteration {
-        Some((seen, proto, intact))
-            if seen == epoch && Some(proto) == vm.intrinsics.array_proto =>
-        {
-            intact
+        Some((seen, proto, flags)) if seen == epoch && Some(proto) == vm.intrinsics.array_proto => {
+            flags
         }
         _ => check(vm),
     }
 }
 
+#[inline]
+fn is_intact(vm: &mut Vm) -> bool {
+    iteration_flags(vm) & ARRAY_INTACT != 0
+}
+
+#[inline]
+fn map_is_intact(vm: &mut Vm) -> bool {
+    iteration_flags(vm) & MAP_INTACT != 0
+}
+
 #[inline(never)]
-fn check(vm: &mut Vm) -> bool {
-    let (Some(arrays), Some(iterators)) = (
+fn check(vm: &mut Vm) -> u8 {
+    let (Some(arrays), Some(array_iter)) = (
         vm.intrinsics.array_proto,
         vm.intrinsics.array_iterator.proto,
     ) else {
-        return false;
+        return 0;
     };
-    let intact = creates_iterators(vm) && inherits_no_return(vm);
-    if intact {
-        ic::watch(vm, arrays, Some(arrays));
-        ic::watch(vm, iterators, None);
+    let mut flags = 0u8;
+    if creates_iterators(vm) && inherits_no_return(vm, Some(array_iter)) {
+        flags |= ARRAY_INTACT;
+    }
+    let map_iter = vm.intrinsics.map_iterator.proto;
+    if creates_map_iterators(vm) && inherits_no_return(vm, map_iter) {
+        flags |= MAP_INTACT;
+    }
+    ic::watch(vm, arrays, Some(arrays));
+    ic::watch(vm, array_iter, None);
+    if let Some(map_proto) = vm.intrinsics.map_proto {
+        ic::watch(vm, map_proto, Some(map_proto));
+    }
+    if let Some(iter) = map_iter {
+        ic::watch(vm, iter, None);
     }
     let epoch = vm.heap.shapes.global_proto_epoch();
-    vm.array_iteration = Some((epoch, arrays, intact));
-    intact
+    vm.array_iteration = Some((epoch, arrays, flags));
+    flags
+}
+
+fn holds_method(vm: &Vm, owner: ObjectId, name: Atom, expected: Option<ObjectId>) -> bool {
+    own_entry(vm, owner, name).is_some_and(|entry| {
+        !entry.flags.is_accessor() && entry.value.is_object() && entry.value.as_object() == expected
+    })
 }
 
 fn creates_iterators(vm: &Vm) -> bool {
     let Some(array_proto) = vm.intrinsics.array_proto else {
         return false;
     };
-    let holds = |owner: ObjectId, name: Atom, expected: Option<ObjectId>| {
-        own_entry(vm, owner, name).is_some_and(|entry| {
-            !entry.flags.is_accessor()
-                && entry.value.is_object()
-                && entry.value.as_object() == expected
-        })
-    };
     let IteratorIds { proto, next } = vm.intrinsics.array_iterator;
-    holds(array_proto, iterator_atom(), vm.intrinsics.array_values)
-        && proto.is_some_and(|proto| holds(proto, Atom::NEXT, next))
+    holds_method(vm, array_proto, iterator_atom(), vm.intrinsics.array_values)
+        && proto.is_some_and(|proto| holds_method(vm, proto, Atom::NEXT, next))
 }
 
-fn inherits_no_return(vm: &Vm) -> bool {
-    let mut current = vm.intrinsics.array_iterator.proto;
+fn creates_map_iterators(vm: &Vm) -> bool {
+    let Some(map_proto) = vm.intrinsics.map_proto else {
+        return false;
+    };
+    holds_method(vm, map_proto, iterator_atom(), vm.intrinsics.map_entries)
+        && vm.intrinsics.map_iterator.proto.is_some_and(|proto| {
+            holds_method(vm, proto, Atom::NEXT, vm.intrinsics.map_iterator.next)
+        })
+}
+
+fn inherits_no_return(vm: &Vm, start: Option<ObjectId>) -> bool {
+    let mut current = start;
     while let Some(id) = current {
         let header = vm.heap.header(id);
         if header.kind != ObjectKind::Ordinary || own_entry(vm, id, Atom::RETURN).is_some() {
@@ -170,6 +254,54 @@ fn inherits_no_return(vm: &Vm) -> bool {
     true
 }
 
+/// Steps a register-backed `Map` or `Map.prototype.entries()` iterator into `(k, v)`.
+/// Returns `true` when a pair was written; `false` falls back or marks exhaustion.
+#[inline(never)]
+pub(crate) fn step_pair(vm: &mut Vm, regs: BuiltinIter) -> bool {
+    let (iterator, source) = (read(vm, regs.iter), read(vm, regs.iter + 1));
+    let pair = if let Some(mut cursor) = decode_map_cursor(iterator) {
+        if !is_intact(vm) {
+            return false;
+        }
+        let Some(id) = source.as_object() else {
+            return false;
+        };
+        let (kind, payload) = vm.heap.kind_payload_of(id);
+        if kind != ObjectKind::Map {
+            return false;
+        }
+        let entry = collections::keyed::next_entry(vm, payload, &mut cursor);
+        write(vm, regs.iter, encode_map_cursor(cursor));
+        entry
+    } else if source.as_object() == vm.intrinsics.map_iterator.next && is_intact(vm) {
+        let Some(entry) = collections::keyed::map_entries_pair_step(vm, iterator) else {
+            return false;
+        };
+        entry
+    } else {
+        return false;
+    };
+    let Some((key, value)) = pair else {
+        write(vm, regs.iter + 2, Value::TRUE);
+        return false;
+    };
+    write(vm, regs.value, key);
+    write(vm, regs.value + 1, value);
+    true
+}
+
+#[inline(never)]
+fn step_map_cursor(vm: &mut Vm, iter_slot: usize, source: Value, mut cursor: u64) -> Option<Value> {
+    let id = source.as_object()?;
+    let (kind, payload) = vm.heap.kind_payload_of(id);
+    if kind != ObjectKind::Map {
+        return None;
+    }
+    let entry = collections::keyed::next_entry(vm, payload, &mut cursor);
+    write(vm, iter_slot, encode_map_cursor(cursor));
+    entry.map(|(k, v)| array_from_values(vm, &[k, v]))
+}
+
 fn step(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -178,9 +310,11 @@ fn step(
 ) -> Result<Advanced, JsError> {
     let (iterator, next) = (read(vm, regs.iter), read(vm, regs.iter + 1));
     // An iterator from a page is always an object, so only a loop over an array has a number.
-    let item = if let Some(position) = iterator.as_i32() {
+    let item = if let Some(position) = iterator.as_i32().filter(|&pos| pos >= 0) {
         write(vm, regs.iter, Value::from_i32(position.saturating_add(1)));
         array_item(vm, host, next, position)?
+    } else if let Some(cursor) = decode_map_cursor(iterator) {
+        step_map_cursor(vm, regs.iter, next, cursor)
     } else if let Some(generator) = resume::original(vm, iterator, next) {
         match resume::step_loop(vm, host, generator, resume_pc)? {
             Step::Item(item) => item,
@@ -251,16 +385,32 @@ fn skip_close(
     host: &mut dyn HostHooks<Vm>,
     regs: BuiltinIter,
 ) -> Result<bool, JsError> {
-    let Some(position) = read(vm, regs.iter).as_i32() else {
+    let raw = read(vm, regs.iter);
+    if let Some(position) = raw.as_i32().filter(|&pos| pos >= 0) {
+        if has_no_return(vm) {
+            return Ok(true);
+        }
+        let array = read(vm, regs.iter + 1);
+        let iterator = array::iterator_at(vm, host, array, position)?;
+        write(vm, regs.iter, iterator);
         return Ok(false);
-    };
-    if has_no_return(vm) {
-        return Ok(true);
     }
-    let array = read(vm, regs.iter + 1);
-    let iterator = array::iterator_at(vm, host, array, position)?;
+    Ok(skip_close_map(vm, raw, regs))
+}
+
+#[inline(never)]
+fn skip_close_map(vm: &mut Vm, raw: Value, regs: BuiltinIter) -> bool {
+    let Some(cursor) = decode_map_cursor(raw) else {
+        return false;
+    };
+    let map_iter_proto = vm.intrinsics.map_iterator.proto;
+    if map_is_intact(vm) || inherits_no_return(vm, map_iter_proto) {
+        return true;
+    }
+    let map = read(vm, regs.iter + 1);
+    let iterator = collections::keyed::map_iterator_at(vm, map, cursor);
     write(vm, regs.iter, iterator);
-    Ok(false)
+    false
 }
 
 /// Remembers an iterator prototype while its `next` method is still the original.

@@ -411,6 +411,12 @@ fn verify_ext(
             }
             jumps.push((pc, (pc as i64) + 2 + sign_extend_24(payload)));
         }
+        ExtOp::IterStepPair => {
+            if u16::from(arg0 as u8) + 1 >= max || (arg0 >> 8) + 2 >= max {
+                return Err(invalid("iterator registers out of range"));
+            }
+            jumps.push((pc, (pc as i64) + 2 + sign_extend_24(payload)));
+        }
         ExtOp::DefineDataProp | ExtOp::DefineGetter | ExtOp::DefineSetter => {
             check_reg2(b0, b1, max)?;
             check_index(payload >> 16, body.atoms.len(), "atom")?;

@@ -313,6 +313,7 @@ impl ExtOp {
             82 => Self::IterOpen,
             83 => Self::IterStep,
             84 => Self::IterSkipClose,
+            85 => Self::IterStepPair,
             _ => return None,
         })
     }
@@ -484,11 +485,12 @@ pub enum ExtOp {
     GetTemplate = 78,
     LoadConstWide = 80,
     NewRegExpRegs = 81,
-    /// These three jump when a built-in iterator needs no call. The registers after the
+    /// These four jump when a built-in iterator needs no call. The registers after the
     /// iterator hold its `next` method and whether it is done.
     IterOpen = 82,
     IterStep = 83,
     IterSkipClose = 84,
+    IterStepPair = 85,
 }
 
 /// Operand of `CmpPrimJmp` that matches `undefined` and `null`, as `== null` does.

@@ -274,6 +274,16 @@ fn step_ext(
     {
         return ExtOutcome::Caught;
     }
+    if op_byte == ExtOp::IterStepPair as u8 {
+        let regs = iter::BuiltinIter {
+            value: base + usize::from(args.reg0()),
+            iter: base + usize::from(args.arg0 >> 8),
+        };
+        if iter::step_pair(vm, regs) {
+            *pc = (i64::from(instr_pc) + 2 + sign_extend_24(payload)) as u32;
+        }
+        return ExtOutcome::Continue;
+    }
     let Some(op) = decode_extop(op_byte) else {
         return error_outcome(
             vm,
@@ -654,7 +664,7 @@ fn run_ext(
                 Err(error) => error_outcome(vm, instr_pc, error),
             }
         }
-        ExtOp::IterOpen | ExtOp::IterStep | ExtOp::IterSkipClose => {
+        ExtOp::IterOpen | ExtOp::IterStep | ExtOp::IterSkipClose | ExtOp::IterStepPair => {
             iterator_op(vm, host, op, args, instr_pc, pc, base)
         }
         ExtOp::IterClose => {

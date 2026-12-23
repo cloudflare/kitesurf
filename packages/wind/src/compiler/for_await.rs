@@ -11,7 +11,7 @@ use crate::compiler::emit::{Compiler, PendingHandler};
 use crate::compiler::scope::{pattern_names, BindingKind, NameList};
 use crate::error::Span;
 use crate::parser::PError as JsError;
-use crate::parser::ast::{ExprId, ExprKind, ForHead, PatId, StmtId, VarKind};
+use crate::parser::ast::{ExprId, ExprKind, ForHead, PatId, PatKind, StmtId, VarKind};
 use crate::value::Value;
 
 use super::{
@@ -186,11 +186,19 @@ impl<'a> Compiler<'a> {
             is_finally: false,
         });
 
+        let pair_target = (kind == IterKind::Sync)
+            .then(|| self.simple_pair_target(left))
+            .flatten();
+        let pair_ready = pair_target.map(|_| self.new_label());
         self.bind_label(loop_label);
         self.reset_prepared_using(using.as_ref(), span);
         let iter_mark = self.temp_mark();
         let val = self.alloc_temp(span)?;
         let stepped = self.new_label();
+        if let (Some(pair_reg), Some(ready)) = (pair_target, pair_ready) {
+            self.emit_iter_jump(ExtOp::IterStepPair, pair_reg, iter, ready, span);
+            self.emit_jmp_if_true_label(exhausted, loop_exit, span);
+        }
         if kind == IterKind::Sync {
             self.emit_iter_jump(ExtOp::IterStep, val, iter, stepped, span);
         }
@@ -243,6 +251,9 @@ impl<'a> Compiler<'a> {
             self.pop_finalizer(ctx);
             return Err(err);
         }
+        if let Some(ready) = pair_ready {
+            self.bind_label(ready);
+        }
         self.push_loop_targets(labels, break_label, cont_label);
         let body_locals = self.ctx().locals_next;
         let body_wide = self.ctx().wide_locals_next;
@@ -285,6 +296,37 @@ impl<'a> Compiler<'a> {
         self.emit_finalizer_dispatch(ctx, &frame, span)?;
         self.bind_label(loop_exit);
         Ok(())
+    }
+
+    /// Returns the first register when `left` is `let`/`const [k, v]` in two adjacent locals.
+    /// Anything else (defaults, holes, rest, nested, wide, or dynamic) returns `None`.
+    fn simple_pair_target(&self, left: &ForHead) -> Option<u8> {
+        let ForHead::Var(VarKind::Let | VarKind::Const, decls) = left else {
+            return None;
+        };
+        let [decl] = self.arena.declarators(*decls) else {
+            return None;
+        };
+        let PatKind::Array { elems } = self.arena.pat(decl.pat).kind else {
+            return None;
+        };
+        let &[first, second] = self.arena.pat_items(elems) else {
+            return None;
+        };
+        if first.is_none() || second.is_none() {
+            return None;
+        }
+        let (PatKind::Ident(k), PatKind::Ident(v)) =
+            (&self.arena.pat(first).kind, &self.arena.pat(second).kind)
+        else {
+            return None;
+        };
+        let (k_bind, v_bind) = (self.local_binding(*k)?, self.local_binding(*v)?);
+        let plain = !k_bind.global
+            && !v_bind.global
+            && k_bind.wide_slot.is_none()
+            && v_bind.wide_slot.is_none();
+        (plain && v_bind.reg == k_bind.reg.checked_add(1)?).then_some(k_bind.reg)
     }
 
     fn assign_for_of_head(
