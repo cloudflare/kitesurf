@@ -162,6 +162,21 @@ pub(crate) fn has_cached(vm: &Vm, id: ObjectId, atom: Atom) -> Option<bool> {
     Some(false)
 }
 
+/// Looks up own property flags through the shape slot cache without reading the slot value.
+/// Dictionary objects probe their own table directly.
+#[inline(always)]
+fn own_flags_cached(vm: &mut Vm, header: ObjHeader, atom: Atom) -> Option<PropertyFlags> {
+    if header.shape == ShapeId::DICT {
+        return vm
+            .heap
+            .dicts
+            .get_raw(header.aux)?
+            .get(atom)
+            .map(|entry| entry.flags);
+    }
+    place(vm, header.shape, atom).map(|slot| slot.flags)
+}
+
 /// Whether `target` has a property of its own called `key`, or `None` when it is not plain or
 /// the key needs a conversion.
 pub(crate) fn has_own(vm: &mut Vm, target: Value, key: Value) -> Option<bool> {
@@ -181,7 +196,7 @@ pub(crate) fn has_own(vm: &mut Vm, target: Value, key: Value) -> Option<bool> {
         let named_only = header.elements.is_none() && holds_by_name(vm, header, Atom::VALUE);
         return named_only.then_some(false);
     };
-    holds_by_name(vm, header, atom).then(|| own_private(vm, id, atom).is_some())
+    holds_by_name(vm, header, atom).then(|| own_flags_cached(vm, header, atom).is_some())
 }
 
 /// Whether the own property `atom` of `target` leaves a proxy trap free to answer anything.
