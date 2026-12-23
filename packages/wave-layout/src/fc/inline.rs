@@ -67,7 +67,7 @@ fn new_inline_scratch() -> Box<InlineScratch> {
 }
 
 #[derive(Clone, Copy)]
-struct ActiveSpan { node: Option<NodeId>, generated_by: Option<BoxId>, min_x: f32, max_x: f32, opacity: f32, offset_x: f32, offset_y: f32, ascent: f32, descent: f32, base: BaselineShift, shift: f32, cut_start: bool, clone: bool, clone_start: f32, clone_end: f32, carried_start: f32, carried_end: f32, carried: bool, before: f32, plain: bool, counts_up: bool, union_ok: bool, top: f32, bottom: f32 }
+struct ActiveSpan { node: Option<NodeId>, generated_by: Option<BoxId>, min_x: f32, max_x: f32, opacity: f32, offset_x: f32, offset_y: f32, ascent: f32, descent: f32, base: BaselineShift, shift: f32, cut_start: bool, clone: bool, clone_start: f32, clone_end: f32, carried_start: f32, carried_end: f32, carried: bool, before: f32, plain: bool, counts_up: bool, has_margin: bool, union_ok: bool, top: f32, bottom: f32 }
 /// Containing block that a positioned inline element forms, grown as its lines are placed so a
 /// box anchored to it does not search the fragments of every other inline element.
 #[derive(Clone)]
@@ -295,6 +295,8 @@ pub(super) struct Edge {
     plain: bool,
     /// This element's border box joins its parent's rect on this line.
     counts_up: bool,
+    /// A box with a margin keeps its parent from reporting more than its own box.
+    has_margin: bool,
 }
 impl Edge {
     #[inline]
@@ -1649,7 +1651,7 @@ fn inline_is_plain(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, style: &BoxStyl
 /// Whether a direct inline child element's border box joins its parent's rect on a line: it is an
 /// element on the baseline that, outside quirks mode, shares its parent's font ascent and descent.
 fn child_counts_up(fonts: &wave_text::fonts::FontRegistry, node_id: Option<NodeId>, style: &BoxStyle, parent: Option<&BoxStyle>, quirks: bool) -> bool {
-    if node_id.is_none() || !matches!(style.vertical_align, VerticalAlign::Baseline) {
+    if node_id.is_none() || !matches!(style.vertical_align, VerticalAlign::Baseline) || style.has_margin() {
         return false;
     }
     let Some(parent) = parent else { return false };
@@ -5056,7 +5058,7 @@ fn push_span_up(spans: &mut [ActiveSpan], index: usize, span: &ActiveSpan, range
     if span.counts_up {
         parent.top = parent.top.min(range.0);
         parent.bottom = parent.bottom.max(range.1);
-    } else if span.node.is_some() {
+    } else if span.node.is_some() || span.has_margin {
         parent.union_ok = false;
     }
 }
@@ -5083,7 +5085,7 @@ fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, li
         match s.items.get(plan.start + index).copied() {
             Some(Item::Edge(edge)) if edge.start => {
                 absorb_span_extents(&mut s.active_spans, x0, x1);
-                let mut span = ActiveSpan { node: edge.node_id, generated_by: edge.generated_by, min_x: x0, max_x: x1, opacity: edge.opacity, offset_x: edge.offset_x, offset_y: edge.offset_y, ascent: edge.ascent, descent: edge.descent, base: edge.base, shift: s.alignment.resolve(edge.base), cut_start: edge.cut_start, clone: edge.clone, clone_start: edge.width, clone_end: edge.other_width, carried_start: 0.0, carried_end: 0.0, carried: false, before: 0.0, plain: edge.plain, counts_up: edge.counts_up, union_ok: true, top: 0.0, bottom: 0.0 };
+                let mut span = ActiveSpan { node: edge.node_id, generated_by: edge.generated_by, min_x: x0, max_x: x1, opacity: edge.opacity, offset_x: edge.offset_x, offset_y: edge.offset_y, ascent: edge.ascent, descent: edge.descent, base: edge.base, shift: s.alignment.resolve(edge.base), cut_start: edge.cut_start, clone: edge.clone, clone_start: edge.width, clone_end: edge.other_width, carried_start: 0.0, carried_end: 0.0, carried: false, before: 0.0, plain: edge.plain, counts_up: edge.counts_up, has_margin: edge.has_margin, union_ok: true, top: 0.0, bottom: 0.0 };
                 (span.top, span.bottom) = span_own_range(&span, block, line_ascent, line_descent, mode);
                 s.active_spans.push(span);
             }
@@ -6089,7 +6091,7 @@ fn inline_edge(node_id: Option<NodeId>, s: &BoxStyle, basis: f32, start: bool, o
     let pb_under = block_baseline(s.writing_mode, p.block_end + b.block_end, p.block_start + b.block_start);
     over += pb_over;
     under += pb_under;
-    Edge { node_id, is_ruby: false, generated_by: None, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, border: if start { b.inline_start } else { b.inline_end }, clone: s.clones_decoration(), other_width, extents: BoxExtents::default(), base: BaselineShift::default(), ascent: over, descent: under, cut_start: false, cut_end: false, plain: false, counts_up: false }
+    Edge { node_id, is_ruby: false, generated_by: None, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, border: if start { b.inline_start } else { b.inline_end }, clone: s.clones_decoration(), other_width, extents: BoxExtents::default(), base: BaselineShift::default(), ascent: over, descent: under, cut_start: false, cut_end: false, plain: false, counts_up: false, has_margin: s.has_margin() }
 }
 
 fn phys_extent(padding: PhysicalEdges, border: PhysicalEdges, mode: WritingMode, direction: Direction) -> LogicalEdges {

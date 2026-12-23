@@ -1624,6 +1624,11 @@ impl BoxStyle {
 
     /// Whether the rect of an inline box takes in the border boxes of its children, as long as it
     /// paints nothing. Edges, a position or a stacking context of its own rule that out.
+    /// Whether a side has a margin other than zero.
+    pub(crate) fn has_margin(&self) -> bool {
+        self.margin.iter().any(|value| margin_nonzero(*value))
+    }
+
     pub(crate) fn joins_children(&self) -> bool {
         !self.has_inline_edges()
             && self.position == PositionKind::Static
