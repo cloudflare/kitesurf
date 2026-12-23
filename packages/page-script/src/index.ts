@@ -2179,7 +2179,8 @@ async function loadDynamicIframe(
   let newDoc: Record<string, unknown> | null = null;
   if (decodedResponse) {
     try {
-      const parsedDocument: unknown = parseFrameDocument(html, pickDomParserMime(contentType));
+      const mime = pickDomParserMime(contentType);
+      const parsedDocument: unknown = parseFrameDocument(html, mime, true);
       if (isObjectRecord(parsedDocument)) {
         parsedDocument._mutable = true;
         parsedDocument._characterSet = characterSet;

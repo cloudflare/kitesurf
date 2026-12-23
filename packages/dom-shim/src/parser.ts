@@ -1813,17 +1813,23 @@ function parseXml(input: string, baseUrl: string): XmlDocument {
 
 // A frame's document comes here as the HTML form of its tree, which is seldom well-formed XML. The
 // frame has no error for that, so the HTML parser reads it, and its handle has no exact names.
-function parseFrameDocument(markup: string, mime: Idl.DOMParserSupportedType): ParsedDocument {
+// With `isSource` it is what the server sent, and shows its own errors.
+function parseFrameDocument(
+  markup: string,
+  mime: Idl.DOMParserSupportedType,
+  isSource = false,
+): ParsedDocument {
   return ksSpan("dom.parseFromString", { html_bytes: markup.length }, () => {
-    if (mime === "text/html") return parseDocument(markup, mime);
+    if (isSource || mime === "text/html") return parseDocument(markup, mime);
     const baseUrl = parserBaseUrl();
     const parsed = parseXml(markup, baseUrl);
     if (parsed.error === undefined) return wrapXmlDocument(parsed, baseUrl, mime);
     parsed.free();
-    const doc = makeParseErrorDocument("XML Parsing Error", baseUrl);
-    doc._contentType = mime;
-    doc._isXml = true;
-    doc._doctypeInfo = null;
+    const handle = DomHandleCtor(markup, baseUrl);
+    weakSetInsert(parsedHandleXml, handle);
+    const doc = new ParsedDocument(handle, baseUrl, mime, "CSS1Compat");
+    const body = markup.replace(/^\uFEFF/, "").replace(/^\s*<\?xml[^>]*\?>/, "");
+    doc._doctypeInfo = leadingDoctype(body.trim(), false);
     return doc;
   });
 }
