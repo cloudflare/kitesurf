@@ -15,10 +15,7 @@ use crate::geometry::{PhysicalEdges, PhysicalSize, WritingMode};
 use crate::style_extract::{BoxStyle, DisplayMode, OverflowMode};
 use crate::sweep::flow::resolve_in;
 use crate::sweep::island::{Island, Reason};
-use crate::sweep::record::{
-    BlockRecord, NO_BASELINE, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_DEAD, RECORD_FLOATED,
-    RECORD_ISLAND, RECORD_POSITIONED,
-};
+use crate::sweep::record::{BlockRecord, RECORD_ATOMIC, NO_BASELINE};
 use crate::sweep::replaced;
 
 fn margins_of(style: &BoxStyle, basis: f32) -> PhysicalEdges {
@@ -79,62 +76,6 @@ fn container_baseline(
 }
 
 impl Sweep<'_, '_> {
-    /// The bottom margin edge of the last in-flow scroll container child, as the old
-    /// `inline_block_baseline` gives an inline-block whose child scrolls.
-    fn scroll_child_baseline(&mut self, root: u32) -> Option<f32> {
-        let end = self.records.blocks.get(root)?.end;
-        let mut best = None;
-        for index in root + 1..end {
-            let Some(block) = self.records.blocks.get(index).copied() else {
-                continue;
-            };
-            if block.flags
-                & (RECORD_POSITIONED
-                    | RECORD_DEAD
-                    | RECORD_ISLAND
-                    | RECORD_FLOATED
-                    | RECORD_ANONYMOUS)
-                != 0
-            {
-                continue;
-            }
-            let mut y = block.y;
-            let mut at = block.parent;
-            let mut ok = false;
-            for _ in 0..64 {
-                if at == root {
-                    ok = true;
-                    break;
-                }
-                let Some(parent) = self.records.blocks.get(at) else {
-                    break;
-                };
-                if parent.flags & (RECORD_POSITIONED | RECORD_DEAD | RECORD_ISLAND | RECORD_FLOATED)
-                    != 0
-                {
-                    break;
-                }
-                y += parent.y;
-                at = parent.parent;
-            }
-            if !ok {
-                continue;
-            }
-            let Some(el) = self.doc.element(block.node) else {
-                continue;
-            };
-            let Some(id) = self.styles.of(el) else {
-                continue;
-            };
-            let style = &self.styles.get(id).style;
-            let scrolls = |mode| !matches!(mode, OverflowMode::Visible | OverflowMode::Clip);
-            if scrolls(style.overflow_x) || scrolls(style.overflow_y) {
-                best = Some(y + block.height + block.margin_bottom);
-            }
-        }
-        best
-    }
-
     fn atomic_space(
         &self,
         style: &BoxStyle,
@@ -317,11 +258,6 @@ impl Sweep<'_, '_> {
             .get(record)
             .copied()
             .ok_or("missing".to_string())?;
-        let scroll_baseline = if display == DisplayMode::InlineBlock {
-            self.scroll_child_baseline(record)
-        } else {
-            None
-        };
         let style = &self.styles.get(style_id).style;
         let margins = margins_of(style, inline);
         let content_bottom = control.then(|| {
@@ -334,17 +270,15 @@ impl Sweep<'_, '_> {
         } else {
             (root.first_baseline, root.last_baseline)
         };
-        let baseline = scroll_baseline.unwrap_or_else(|| {
-            container_baseline(
-                root.height,
-                first,
-                last,
-                display,
-                style,
-                margins.bottom,
-                content_bottom,
-            )
-        });
+        let baseline = container_baseline(
+            root.height,
+            first,
+            last,
+            display,
+            style,
+            margins.bottom,
+            content_bottom,
+        );
         if let Some(root) = self.records.blocks.get_mut(record) {
             root.flags |= RECORD_ATOMIC;
         }
