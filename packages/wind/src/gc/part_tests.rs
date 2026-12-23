@@ -139,3 +139,20 @@ fn large_dictionaries_keep_what_is_written_to_them() {
         assert_kept(global, write, values);
     }
 }
+
+#[test]
+fn large_dictionaries_keep_young_symbol_keys() {
+    let script = "{
+        const o = {};
+        for (let i = 0; i < 600; i++) o['key' + i] = i;
+        full();
+        (() => { o[Symbol(['k', 'ept'].join(''))] = 1; })();
+        young();
+        churn();
+        young();
+        const other = Symbol('other');
+        const own = Object.getOwnPropertySymbols(o);
+        [own.length, own[0].description, o[own[0]], other in o].join()
+    }";
+    assert_eq!(run(&mut engine(), script), "1,kept,1,false");
+}

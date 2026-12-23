@@ -68,6 +68,9 @@ impl TraceEntries for DictObject {
         for entry in clip(self.slots(), range) {
             edges.value(entry.value);
             edges.value(entry.setter);
+            if let Some(name) = crate::shape::collectable_symbol(entry.atom) {
+                edges.value(Value::from_symbol(name));
+            }
         }
     }
 }
