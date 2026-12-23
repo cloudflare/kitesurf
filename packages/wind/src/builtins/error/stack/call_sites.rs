@@ -72,7 +72,7 @@ pub(super) fn prepare(
 }
 
 fn call_site_array(vm: &mut Vm, ctor_id: ObjectId, frames: &[StackFrame]) -> R<Value> {
-    let rows: Vec<FrameInfo> = frame_infos(vm, frames).collect();
+    let rows = frame_infos(vm, frames);
     with_roots(vm, |vm| {
         let proto = call_site_prototype(vm, ctor_id)?;
         vm.root_temp(Value::from_object(proto));

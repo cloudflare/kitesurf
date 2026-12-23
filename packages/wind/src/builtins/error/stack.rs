@@ -24,6 +24,8 @@ mod call_sites;
 mod header_tests;
 mod position;
 
+pub(crate) use position::SourceTables;
+
 type Frames = SmallVec<[StackFrame; 4]>;
 
 const MAX_STACK_FRAMES: usize = 64;
@@ -471,41 +473,35 @@ struct FrameInfo {
     offset: u32,
 }
 
-/// The name that a script gives itself with `//# sourceURL=` near its end.
-fn source_url_comment(source: &str) -> Option<&str> {
-    let tail = &source[source.ceil_char_boundary(source.len().saturating_sub(1024))..];
-    let start = ["//# sourceURL=", "//@ sourceURL="]
+fn frame_infos(vm: &mut Vm, frames: &[StackFrame]) -> Vec<FrameInfo> {
+    let mut tables = core::mem::take(&mut vm.source_tables);
+    let infos = frames
         .iter()
-        .filter_map(|mark| tail.rfind(mark).map(|at| at + mark.len()))
-        .max()?;
-    let name = tail[start..].lines().next()?.trim();
-    let valid = !name.is_empty() && !name.contains(['"', '\'', ' ', '\t']);
-    valid.then_some(name)
+        .filter_map(|frame| frame_info(vm, &mut tables, frame))
+        .collect();
+    vm.source_tables = tables;
+    infos
 }
 
-fn frame_infos<'a>(vm: &'a Vm, frames: &'a [StackFrame]) -> impl Iterator<Item = FrameInfo> + 'a {
-    let mut lines = position::Lines::default();
-    frames.iter().filter_map(move |frame| {
-        let chunk = vm.chunks.get(frame.chunk)?;
-        let name = vm.atoms.resolve(chunk.name()).unwrap_or("");
-        let named = !matches!(name, "" | "script" | "module");
-        let source = chunk.text.as_ref().map(|(source, _)| &**source);
-        let own_name = source.and_then(source_url_comment).map(str::to_owned);
-        let url = own_name.or_else(|| chunk.source_url.clone());
-        let (line, column) = lines.locate(source.unwrap_or(""), frame.offset);
-        Some(FrameInfo {
-            name: named.then(|| name.to_owned()),
-            url,
-            line,
-            column,
-            construct: frame.construct,
-            offset: frame.offset,
-        })
+fn frame_info(vm: &Vm, tables: &mut SourceTables, frame: &StackFrame) -> Option<FrameInfo> {
+    let chunk = vm.chunks.get(frame.chunk)?;
+    let name = vm.atoms.resolve(chunk.name()).unwrap_or("");
+    let named = !matches!(name, "" | "script" | "module");
+    let table = chunk.text.as_ref().map(|(source, _)| tables.of(source));
+    let own_url = table.and_then(|table| table.own_url.clone());
+    let (line, column) = table.map_or((1, 1), |table| table.locate(frame.offset));
+    Some(FrameInfo {
+        name: named.then(|| name.to_owned()),
+        url: own_url.or_else(|| chunk.source_url.clone()),
+        line,
+        column,
+        construct: frame.construct,
+        offset: frame.offset,
     })
 }
 
 /// Writes the frames as V8 does, because pages and error reporters parse this text.
-fn append_frames(vm: &Vm, frames: &[StackFrame], text: &mut String) {
+fn append_frames(vm: &mut Vm, frames: &[StackFrame], text: &mut String) {
     for frame in frame_infos(vm, frames) {
         let url = frame.url.as_deref().unwrap_or("<anonymous>");
         text.push_str("\n    at ");

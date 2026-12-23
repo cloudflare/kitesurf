@@ -277,6 +277,7 @@ pub struct Vm {
     pub global_index: FxHashMap<Atom, u32>,
     /// Engine-internal globals (`__ks*`) are kept out of the global object and page lookup.
     pub(crate) hidden_globals: FxHashMap<Atom, Value>,
+    pub(crate) source_tables: crate::builtins::error::stack::SourceTables,
     pub(crate) installing_builtins: bool,
     /// Mangled module binding atom -> (namespace global atom, export atom).
     pub live_globals: FxHashMap<Atom, (Atom, Atom)>,
@@ -352,6 +353,7 @@ impl Vm {
             globals: Vec::new(),
             global_index: FxHashMap::default(),
             hidden_globals: FxHashMap::default(),
+            source_tables: Default::default(),
             installing_builtins: false,
             live_globals: FxHashMap::default(),
             global_cache: global_cache::GlobalCache::default(),
@@ -684,6 +686,7 @@ impl Vm {
     /// Runs a full mark-sweep collection rooted at VM state.
     pub fn collect_garbage(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
         host.before_gc(self);
+        self.source_tables.drop_unused();
         let roots = self.collect_roots();
         crate::gc::collect(&mut self.heap, &roots, host)
     }
