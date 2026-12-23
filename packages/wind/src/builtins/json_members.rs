@@ -9,7 +9,10 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
-use super::{Ctx, Serializer, is_callable, write_json_key, write_utf16_json};
+use super::{
+    Ctx, Serializer, is_callable, member_separator, newline_indent, write_json_key,
+    write_utf16_json,
+};
 use crate::atom::Atom;
 use crate::error::JsError;
 use crate::heap::{ElementsKind, Heap, ObjHeader, ObjectKind};
@@ -38,28 +41,26 @@ impl Serializer<'_> {
                 let value = read_plain_property(ctx.heap, id, header, *offset);
                 self.write_quoted_entry(key, value, ctx, depth, &mut first)?;
             }
-            if !first {
-                self.newline_indent(depth);
+        } else {
+            if header.kind == ObjectKind::BoxedString {
+                self.write_characters(id, ctx, depth, &mut first);
             }
-            self.out.push('}');
-            return Ok(());
-        }
-        if header.kind == ObjectKind::BoxedString {
-            self.write_characters(id, ctx, depth, &mut first);
-        }
-        let named = named_members(ctx.heap, id, header);
-        for (index, value) in indexed_members(ctx, header, &named) {
-            self.write_entry(&index.to_string(), value, ctx, depth, &mut first)?;
-        }
-        for (atom, value) in named {
-            if let Some(key) = ctx.atoms.resolve(atom)
-                && array_index(key).is_none()
-            {
-                self.write_entry(key, value, ctx, depth, &mut first)?;
+            let named = named_members(ctx.heap, id, header);
+            for (index, value) in indexed_members(ctx, header, &named) {
+                let key = quoted_key(&index.to_string());
+                self.write_quoted_entry(&key, value, ctx, depth, &mut first)?;
+            }
+            for (atom, value) in named {
+                if let Some(key) = ctx.atoms.resolve(atom)
+                    && array_index(key).is_none()
+                {
+                    let key = quoted_key(key);
+                    self.write_quoted_entry(&key, value, ctx, depth, &mut first)?;
+                }
             }
         }
         if !first {
-            self.newline_indent(depth);
+            newline_indent(&mut self.out, self.gap, depth);
         }
         self.out.push('}');
         Ok(())
@@ -80,17 +81,6 @@ impl Serializer<'_> {
             Some(layout.into())
         };
         self.layouts.entry(shape).or_insert_with(build).clone()
-    }
-
-    fn write_entry(
-        &mut self,
-        key: &str,
-        value: Value,
-        ctx: &Ctx<'_>,
-        depth: usize,
-        first: &mut bool,
-    ) -> Result<(), JsError> {
-        self.write_quoted_entry(&quoted_key(key), value, ctx, depth, first)
     }
 
     fn write_quoted_entry(
@@ -115,7 +105,7 @@ impl Serializer<'_> {
     }
 
     fn write_quoted_key(&mut self, key: &str, depth: usize, first: &mut bool) {
-        self.write_member_separator(*first, depth);
+        member_separator(&mut self.out, self.gap, *first, depth);
         *first = false;
         self.out.push_str(key);
         if !self.gap.is_empty() {
@@ -193,9 +183,7 @@ fn quoted_key(key: &str) -> Box<str> {
 
 fn named_members(heap: &Heap, id: ObjectId, header: &ObjHeader) -> Vec<(Atom, Value)> {
     if header.shape == ShapeId::DICT {
-        let dict = heap
-            .dict_of(header)
-            .and_then(|dict| heap.dicts.get_raw(dict.raw()));
+        let dict = heap.dicts.get_raw(header.aux);
         return dict.map_or_else(Vec::new, |dict| {
             let entries = dict.iter().filter(|entry| is_written(entry.flags));
             entries.map(|entry| (entry.atom, entry.value)).collect()

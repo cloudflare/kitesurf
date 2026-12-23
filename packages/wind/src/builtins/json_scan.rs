@@ -11,7 +11,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::{is_boxed_wrapper, is_raw_json};
 use crate::atom::Atom;
 use crate::builtins::json_codec::{is_callable, needs_lookup, read_plain_property};
-use crate::builtins::{R, check_json_depth, number};
+use crate::builtins::object::own_entry;
+use crate::builtins::{R, check_json_depth};
 use crate::heap::{ElementsKind, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -20,6 +21,7 @@ use crate::vm::Vm;
 /// Where the enumerable properties of a shape are, or `None` when one of them needs the slow path.
 type Offsets = Option<Rc<[u16]>>;
 
+#[derive(Default)]
 struct Scan {
     visited: FxHashSet<ObjectId>,
     pending: Vec<(ObjectId, usize)>,
@@ -31,12 +33,7 @@ struct Scan {
 /// Returns true when writing `value` can run a script or needs more than its stored properties.
 /// Nothing here runs a script, so what is known about a shape or prototype holds for the scan.
 pub(super) fn needs_full_serializer(vm: &Vm, value: Value) -> R<bool> {
-    let mut scan = Scan {
-        visited: FxHashSet::default(),
-        pending: Vec::new(),
-        shapes: FxHashMap::default(),
-        plain_protos: FxHashSet::default(),
-    };
+    let mut scan = Scan::default();
     if !scan.add(value, 0) {
         return Ok(true);
     }
@@ -62,16 +59,15 @@ impl Scan {
     fn object(&mut self, vm: &Vm, id: ObjectId, depth: usize) -> bool {
         let header = vm.heap.header(id);
         if is_exotic(&header)
-            || is_raw_json(vm, id)
-            || is_boxed_wrapper(vm, id)
-            || number::boxed_tag_name(vm, id).is_some()
+            || is_raw_json(&header)
+            || is_boxed_wrapper(&header)
             || needs_lookup(&header)
             || !self.is_plain_chain(vm, header.proto)
         {
             return false;
         }
         if is_callable(&header) || header.kind == ObjectKind::Array {
-            return !has_own(vm, &header, Atom::TO_JSON)
+            return own_entry(vm, id, Atom::TO_JSON).is_none()
                 && (is_callable(&header) || self.elements(vm, &header, depth));
         }
         self.named(vm, id, &header, depth) && self.elements(vm, &header, depth)
@@ -87,7 +83,7 @@ impl Scan {
         let mut current = proto;
         while let Some(id) = current {
             let header = vm.heap.header(id);
-            if is_exotic(&header) || has_own(vm, &header, Atom::TO_JSON) {
+            if is_exotic(&header) || own_entry(vm, id, Atom::TO_JSON).is_some() {
                 return false;
             }
             current = header.proto;
@@ -117,8 +113,7 @@ impl Scan {
 
     fn named(&mut self, vm: &Vm, id: ObjectId, header: &ObjHeader, depth: usize) -> bool {
         if header.shape == ShapeId::DICT {
-            let dict = vm.heap.dict_of(header);
-            let Some(dict) = dict.and_then(|dict| vm.heap.dicts.get_raw(dict.raw())) else {
+            let Some(dict) = vm.heap.dicts.get_raw(header.aux) else {
                 return true;
             };
             return !dict.contains_key(Atom::TO_JSON)
@@ -142,17 +137,6 @@ impl Scan {
 
 fn is_exotic(header: &ObjHeader) -> bool {
     matches!(header.kind, ObjectKind::Proxy | ObjectKind::Host) || header.shape == ShapeId::PROXY
-}
-
-fn has_own(vm: &Vm, header: &ObjHeader, atom: Atom) -> bool {
-    if header.shape == ShapeId::DICT {
-        return vm
-            .heap
-            .dict_of(header)
-            .and_then(|dict| vm.heap.dicts.get_raw(dict.raw()))
-            .is_some_and(|dict| dict.contains_key(atom));
-    }
-    vm.heap.shapes.lookup(header.shape, atom).is_some()
 }
 
 fn enumerable_offsets(vm: &Vm, shape: ShapeId) -> Offsets {

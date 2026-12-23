@@ -19,39 +19,25 @@ pub(crate) use members::{needs_lookup, read_plain_property};
 pub const MAX_JSON_DEPTH: usize = 512;
 /// Source text recorded for one parsed primitive property value.
 pub struct JsonSource {
-    pub owner: ObjectId,
-    pub key: String,
     pub value: Value,
     pub source: String,
 }
-#[rustfmt::skip]
-impl JsonSource {
-    fn new(owner: ObjectId, key: String, value: Value, source: String) -> Self {
-        Self { owner, key, value, source } }
-}
-/// Source text table collected by [`json_parse_into_heap_with_sources`].
+/// Source text table collected by [`json_parse_impl`].
 #[derive(Default)]
 pub struct JsonSources {
     pub entries: Vec<JsonSource>,
-    pub root: Option<(Value, String)>,
+    root: Option<(Value, String)>,
     index: rustc_hash::FxHashMap<ObjectId, rustc_hash::FxHashMap<String, usize>>,
 }
 impl JsonSources {
-    fn push_entry(&mut self, entry: JsonSource) {
+    fn push_entry(&mut self, owner: ObjectId, key: String, value: Value, source: String) {
         let position = self.entries.len();
-        self.index
-            .entry(entry.owner)
-            .or_default()
-            .insert(entry.key.clone(), position);
-        self.entries.push(entry);
+        self.index.entry(owner).or_default().insert(key, position);
+        self.entries.push(JsonSource { value, source });
     }
-    #[rustfmt::skip]
-    fn record(&mut self, owner: ObjectId, key: String, value: Value, source: String) {
-        self.push_entry(JsonSource::new(owner, key, value, source)); }
-    #[rustfmt::skip]
     pub fn attach_root(&mut self, owner: ObjectId, key: String) {
         if let Some((value, source)) = self.root.take() {
-            self.push_entry(JsonSource::new(owner, key, value, source));
+            self.push_entry(owner, key, value, source);
         }
     }
     pub fn find(&self, owner: ObjectId, key: &str) -> Option<&JsonSource> {
@@ -66,7 +52,7 @@ const SWAR16_ONES: u64 = 0x0001_0001_0001_0001;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 #[cold]
 #[inline(never)]
-fn type_error(message: &str) -> JsError {
+pub(crate) fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
 }
 fn load_u64(chunk: &[u8]) -> u64 {
@@ -189,13 +175,15 @@ struct Parser<'a> {
 }
 impl<'a> Parser<'a> {
     fn record_source(&mut self, owner: ObjectId, key: String, value: Value, start: usize) {
-        if value.is_object() || self.sources.is_none() {
-            return;
+        if !value.is_object()
+            && let Some(sources) = self.sources.as_deref_mut()
+        {
+            let source = self.input[start..self.pos].to_owned();
+            sources.push_entry(owner, key, value, source);
         }
-        let source = self.input[start..self.pos].to_owned();
-        if let Some(sources) = self.sources.as_deref_mut() {
-            sources.record(owner, key, value, source);
-        }
+    }
+    fn fault(&self, what: &str) -> JsError {
+        fault(self.input, what, self.pos)
     }
     #[inline]
     fn root_value(&mut self, _value: Value) {
@@ -203,10 +191,7 @@ impl<'a> Parser<'a> {
         self.heap.roots.push(_value);
     }
     fn skip_ws(&mut self) {
-        while let Some(&byte) = self.bytes.get(self.pos) {
-            if !matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
-                break;
-            }
+        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.pos += 1;
         }
     }
@@ -230,19 +215,15 @@ impl<'a> Parser<'a> {
         }
         let start = self.pos;
         let value = self.parse_value(0)?;
-        if !value.is_object() && self.sources.is_some() {
+        if !value.is_object()
+            && let Some(sources) = self.sources.as_deref_mut()
+        {
             let source = self.input[start..self.pos].to_owned();
-            if let Some(sources) = self.sources.as_deref_mut() {
-                sources.root = Some((value, source));
-            }
+            sources.root = Some((value, source));
         }
         self.skip_ws();
         if self.pos != self.bytes.len() {
-            return Err(fault(
-                self.input,
-                "Unexpected non-whitespace character after JSON",
-                self.pos,
-            ));
+            return Err(self.fault("Unexpected non-whitespace character after JSON"));
         }
         Ok(value)
     }
@@ -305,11 +286,7 @@ impl<'a> Parser<'a> {
                 }
                 b'\\' => self.decode_escape(&mut units)?,
                 0..=0x1F => {
-                    return Err(fault(
-                        self.input,
-                        "Bad control character in string literal",
-                        self.pos,
-                    ));
+                    return Err(self.fault("Bad control character in string literal"));
                 }
                 _ => {
                     let run = scan_ascii_stop::<false>(&self.bytes[self.pos..]);
@@ -325,8 +302,7 @@ impl<'a> Parser<'a> {
             .peek()
             .ok_or_else(|| unexpected_token(self.input, self.pos))?;
         if escape != b'u' {
-            let value = simple_escape(escape)
-                .ok_or_else(|| fault(self.input, "Bad escaped character", self.pos))?;
+            let value = simple_escape(escape).ok_or_else(|| self.fault("Bad escaped character"))?;
             self.pos += 1;
             units.push(value);
             return Ok(());
@@ -337,7 +313,7 @@ impl<'a> Parser<'a> {
             let nibble = self
                 .peek()
                 .and_then(hex_value)
-                .ok_or_else(|| fault(self.input, "Bad Unicode escape", self.pos))?;
+                .ok_or_else(|| self.fault("Bad Unicode escape"))?;
             value = value * 16 + nibble;
         }
         self.pos += 1;
@@ -345,22 +321,17 @@ impl<'a> Parser<'a> {
         Ok(())
     }
     fn parse_string_value(&mut self) -> Result<Value, JsError> {
-        let id = match self.parse_string_parts()? {
+        Ok(Value::from_string(match self.parse_string_parts()? {
             ParsedStr::Plain(text) if text.is_ascii() => self.heap.alloc_latin1(text.as_bytes()),
             ParsedStr::Plain(text) => self.heap.strings.intern_name(text),
             ParsedStr::Units(units) => self.heap.strings.intern_utf16(&units),
-        };
-        Ok(Value::from_string(id))
+        }))
     }
     fn parse_key_atom(&mut self) -> Result<Atom, JsError> {
-        let atom = match self.parse_string_parts()? {
+        Ok(match self.parse_string_parts()? {
             ParsedStr::Plain(text) => self.atoms.intern(text),
-            ParsedStr::Units(units) => {
-                let text = crate::names::from_units(&units);
-                self.atoms.intern(&text)
-            }
-        };
-        Ok(atom)
+            ParsedStr::Units(units) => self.atoms.intern(&crate::names::from_units(&units)),
+        })
     }
     fn parse_number(&mut self) -> Result<Value, JsError> {
         let start = self.pos;
@@ -370,21 +341,17 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'0') {
             self.pos += 1;
             if self.digit_at() {
-                return Err(fault(self.input, "Unexpected number", self.pos));
+                return Err(self.fault("Unexpected number"));
             }
         } else if self.digit_at() {
             self.consume_digits();
         } else {
-            return Err(fault(self.input, "No number after minus sign", self.pos));
+            return Err(self.fault("No number after minus sign"));
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
             if !self.digit_at() {
-                return Err(fault(
-                    self.input,
-                    "Unterminated fractional number",
-                    self.pos,
-                ));
+                return Err(self.fault("Unterminated fractional number"));
             }
             self.consume_digits();
         }
@@ -394,11 +361,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
             if !self.digit_at() {
-                return Err(fault(
-                    self.input,
-                    "Exponent part is missing a number",
-                    self.pos,
-                ));
+                return Err(self.fault("Exponent part is missing a number"));
             }
             self.consume_digits();
         }
@@ -413,22 +376,17 @@ impl<'a> Parser<'a> {
         let (mut index, mut depth, mut count) = (start, 0usize, 1usize);
         while index < bytes.len() {
             match bytes[index] {
-                b'"' => index = skip_string_raw(bytes, index + 1).unwrap_or(bytes.len()),
-                b'{' | b'[' => {
-                    depth += 1;
-                    index += 1;
+                b'"' => {
+                    index = skip_string_raw(bytes, index + 1).unwrap_or(bytes.len());
+                    continue;
                 }
+                b'{' | b'[' => depth += 1,
                 b'}' | b']' if depth == 0 => break,
-                b'}' | b']' => {
-                    depth -= 1;
-                    index += 1;
-                }
-                b',' if depth == 0 => {
-                    count += 1;
-                    index += 1;
-                }
-                _ => index += 1,
+                b'}' | b']' => depth -= 1,
+                b',' if depth == 0 => count += 1,
+                _ => {}
             }
+            index += 1;
         }
         count
     }
@@ -447,7 +405,7 @@ impl<'a> Parser<'a> {
     }
     fn parse_object(&mut self, depth: usize) -> Result<Value, JsError> {
         if depth > MAX_JSON_DEPTH {
-            return Err(fault(self.input, "Too much nesting", self.pos));
+            return Err(self.fault("Too much nesting"));
         }
         self.pos += 1;
         self.skip_ws();
@@ -483,18 +441,14 @@ impl<'a> Parser<'a> {
                 } else {
                     "Expected double-quoted property name"
                 };
-                return Err(fault(self.input, what, self.pos));
+                return Err(self.fault(what));
             }
             is_first = false;
             let atom = self.parse_key_atom()?;
             let source_key = self.atoms.resolve(atom).unwrap_or("").to_owned();
             self.skip_ws();
             if self.peek() != Some(b':') {
-                return Err(fault(
-                    self.input,
-                    "Expected ':' after property name",
-                    self.pos,
-                ));
+                return Err(self.fault("Expected ':' after property name"));
             }
             self.pos += 1;
             self.skip_ws();
@@ -516,15 +470,10 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 _ => {
-                    return Err(fault(
-                        self.input,
-                        "Expected ',' or '}' after property value",
-                        self.pos,
-                    ));
+                    return Err(self.fault("Expected ',' or '}' after property value"));
                 }
             }
         }
-        self.heap.set_header(id, &header);
         Ok(Value::from_object(id))
     }
     fn store_property(
@@ -561,7 +510,7 @@ impl<'a> Parser<'a> {
     }
     fn parse_array(&mut self, depth: usize) -> Result<Value, JsError> {
         if depth > MAX_JSON_DEPTH {
-            return Err(fault(self.input, "Too much nesting", self.pos));
+            return Err(self.fault("Too much nesting"));
         }
         self.pos += 1;
         self.skip_ws();
@@ -593,11 +542,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 _ => {
-                    return Err(fault(
-                        self.input,
-                        "Expected ',' or ']' after array element",
-                        self.pos,
-                    ));
+                    return Err(self.fault("Expected ',' or ']' after array element"));
                 }
             }
         }
@@ -613,10 +558,10 @@ fn pack_array(values: Vec<Value>) -> ElementsKind {
         let packed = values.iter().map(|v| v.as_i32_unchecked()).collect();
         ElementsKind::PackedI32(packed)
     } else if values.iter().all(|value| value.is_number()) {
-        let mut packed = Vec::with_capacity(values.len());
-        for value in &values {
-            packed.push(value.as_f64().unwrap_or(f64::NAN));
-        }
+        let packed = values
+            .iter()
+            .map(|value| value.as_f64().unwrap_or(f64::NAN))
+            .collect();
         ElementsKind::PackedF64(packed)
     } else {
         ElementsKind::PackedValues(values)
@@ -631,21 +576,10 @@ pub fn json_parse_into_heap(
     proto_obj: Option<ObjectId>,
     proto_arr: Option<ObjectId>,
 ) -> Result<Value, JsError> {
-    parse_impl(input, heap, atoms, proto_obj, proto_arr, None)
+    json_parse_impl(input, heap, atoms, proto_obj, proto_arr, None)
 }
-/// Parses JSON and records source text for every primitive value.
-pub fn json_parse_into_heap_with_sources(
-    input: &str,
-    heap: &mut Heap,
-    atoms: &mut AtomTable,
-    proto_obj: Option<ObjectId>,
-    proto_arr: Option<ObjectId>,
-) -> Result<(Value, JsonSources), JsError> {
-    let mut sources = JsonSources::default();
-    let value = parse_impl(input, heap, atoms, proto_obj, proto_arr, Some(&mut sources))?;
-    Ok((value, sources))
-}
-fn parse_impl(
+/// Parses JSON and records source text for every primitive value in `sources`.
+pub(crate) fn json_parse_impl(
     input: &str,
     heap: &mut Heap,
     atoms: &mut AtomTable,
@@ -678,22 +612,22 @@ struct Serializer<'a> {
     stack: Vec<ObjectId>,
     layouts: members::Layouts,
 }
+pub(crate) fn newline_indent(out: &mut String, gap: &str, depth: usize) {
+    if gap.is_empty() {
+        return;
+    }
+    out.push('\n');
+    for _ in 0..depth {
+        out.push_str(gap);
+    }
+}
+pub(crate) fn member_separator(out: &mut String, gap: &str, first: bool, depth: usize) {
+    if !first {
+        out.push(',');
+    }
+    newline_indent(out, gap, depth + 1);
+}
 impl Serializer<'_> {
-    fn newline_indent(&mut self, depth: usize) {
-        if self.gap.is_empty() {
-            return;
-        }
-        self.out.push('\n');
-        for _ in 0..depth {
-            self.out.push_str(self.gap);
-        }
-    }
-    fn write_member_separator(&mut self, first: bool, depth: usize) {
-        if !first {
-            self.out.push(',');
-        }
-        self.newline_indent(depth + 1);
-    }
     fn write_value(&mut self, value: Value, ctx: &Ctx<'_>, depth: usize) -> Result<bool, JsError> {
         super::check_json_depth(depth)?;
         if value.is_undefined() || value.is_symbol() {
@@ -708,28 +642,19 @@ impl Serializer<'_> {
             self.out.push_str(text);
             return Ok(true);
         }
-        if value.is_i32() {
-            push_i32(&mut self.out, value.as_i32_unchecked());
-            return Ok(true);
-        }
-        if value.is_f64() {
-            push_f64(&mut self.out, value.as_f64_unchecked());
+        if write_number_json(&mut self.out, value) {
             return Ok(true);
         }
         if let Some(id) = value.as_string() {
-            self.write_string(id, ctx.heap);
+            write_string_json(&mut self.out, ctx.heap, id);
             return Ok(true);
         }
         if value.is_bigint() {
             return Err(type_error("Do not know how to serialize a BigInt"));
         }
-        match value.as_object() {
-            Some(id) => self.write_object(id, ctx, depth),
-            None => Ok(false),
-        }
-    }
-    fn write_object(&mut self, id: ObjectId, ctx: &Ctx<'_>, depth: usize) -> Result<bool, JsError> {
-        super::check_json_depth(depth)?;
+        let Some(id) = value.as_object() else {
+            return Ok(false);
+        };
         let header = ctx.heap.header(id);
         if is_callable(&header) {
             return Ok(false);
@@ -738,7 +663,7 @@ impl Serializer<'_> {
             return Err(type_error("Converting circular structure to JSON"));
         }
         self.stack.push(id);
-        let result = if header.kind == ObjectKind::Array || header.shape == ShapeId::DENSE_ARRAY {
+        let result = if header.kind == ObjectKind::Array {
             self.write_array(&header, ctx, depth)
         } else {
             self.write_plain_object(id, &header, ctx, depth)
@@ -757,46 +682,54 @@ impl Serializer<'_> {
             .map_or(0, |elements| ctx.heap.elements.len(elements));
         self.out.push('[');
         for index in 0..length {
-            if index > 0 {
-                self.out.push(',');
-            }
-            self.newline_indent(depth + 1);
+            member_separator(&mut self.out, self.gap, index == 0, depth);
             let value = header
                 .elements
                 .and_then(|elements| ctx.heap.elements.get_elem(elements, index));
-            if let Some(value) = value {
-                if !self.write_value(value, ctx, depth + 1)? {
-                    self.out.push_str("null");
-                }
-            } else {
+            let wrote = match value {
+                Some(value) => self.write_value(value, ctx, depth + 1)?,
+                None => false,
+            };
+            if !wrote {
                 self.out.push_str("null");
             }
         }
         if length > 0 {
-            self.newline_indent(depth);
+            newline_indent(&mut self.out, self.gap, depth);
         }
         self.out.push(']');
         Ok(())
     }
-    fn write_string(&mut self, id: StringId, heap: &Heap) {
-        if !id.is_gc_managed() {
-            self.out.push('"');
-            if id.0 > 0 && id.0 <= 128 {
-                push_ascii_escape(&mut self.out, (id.0 - 1) as u8);
-            }
-            self.out.push('"');
-            return;
+}
+pub(crate) fn write_string_json(out: &mut String, heap: &Heap, id: StringId) {
+    if !id.is_gc_managed() {
+        out.push('"');
+        if id.0 > 0 && id.0 <= 128 {
+            push_ascii_escape(out, (id.0 - 1) as u8);
         }
-        match heap.strings.get(id).map(|data| &data.kind) {
-            Some(StringKind::Ascii(text)) => write_latin1_json(&mut self.out, text.as_bytes()),
-            Some(StringKind::Latin1(bytes)) => write_latin1_json(&mut self.out, bytes),
-            Some(StringKind::Utf16(units)) => write_utf16_json(&mut self.out, units),
-            _ => {
-                let units = heap.strings.code_units(id);
-                write_utf16_json(&mut self.out, &units);
-            }
+        out.push('"');
+        return;
+    }
+    match heap.strings.get(id).map(|data| &data.kind) {
+        Some(StringKind::Ascii(text)) => write_latin1_json(out, text.as_bytes()),
+        Some(StringKind::Latin1(bytes)) => write_latin1_json(out, bytes),
+        Some(StringKind::Utf16(units)) => write_utf16_json(out, units),
+        _ => {
+            let units = heap.strings.code_units(id);
+            write_utf16_json(out, &units);
         }
     }
+}
+pub(crate) fn write_number_json(out: &mut String, value: Value) -> bool {
+    if value.is_i32() {
+        push_i32(out, value.as_i32_unchecked());
+        return true;
+    }
+    if value.is_f64() {
+        push_f64(out, value.as_f64_unchecked());
+        return true;
+    }
+    false
 }
 pub(crate) fn is_callable(header: &ObjHeader) -> bool {
     header.flags & FLAG_CALLABLE != 0
@@ -861,12 +794,7 @@ fn write_latin1_json(out: &mut String, bytes: &[u8]) {
         if index >= bytes.len() {
             break;
         }
-        let byte = bytes[index];
-        match byte {
-            b'"' | b'\\' => push_ascii_escape(out, byte),
-            0..=0x1F => push_control_escape(out, byte),
-            _ => out.push(char::from(byte)),
-        }
+        push_ascii_escape(out, bytes[index]);
         index += 1;
     }
     out.push('"');
@@ -886,11 +814,8 @@ fn write_utf16_json(out: &mut String, units: &[u16]) {
             break;
         }
         let unit = units[index];
-        if unit == 0x22 || unit == 0x5C {
+        if unit < 0x20 || unit == 0x22 || unit == 0x5C {
             push_ascii_escape(out, unit as u8);
-            index += 1;
-        } else if unit < 0x20 {
-            push_control_escape(out, unit as u8);
             index += 1;
         } else {
             index += write_surrogate(out, units, index);
