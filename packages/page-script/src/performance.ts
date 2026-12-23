@@ -22,6 +22,9 @@ const WORKER_SUPPORTED_ENTRY_TYPES: readonly string[] = Object.freeze([
   "resource",
 ]);
 
+/** Default Resource Timing buffer limit per Resource Timing Level 2. */
+const DEFAULT_RESOURCE_TIMING_BUFFER_SIZE = 250;
+
 // Names reserved by the legacy PerformanceTiming interface: a mark may not use
 // them, and measure() reads them as timestamps instead of mark names.
 const NAVIGATION_TIMING_MARKS: ReadonlySet<string> = new Set([
@@ -82,12 +85,13 @@ export interface PerformanceTimelineHost {
   reportException?: (error: unknown) => void;
 }
 
-/** A resource entry seeded from an engine prefetch or a startup script descriptor. */
+/** A resource entry seeded from an engine prefetch or recorded at runtime. */
 export interface ResourceTimingSeed {
   name: string;
   startTime?: number;
   duration?: number;
   initiatorType?: string;
+  responseStatus?: number;
 }
 
 /** The frame-scoped subset of Performance that index.ts installs on a child window. */
@@ -415,7 +419,7 @@ export function installPerformanceTimeline(
     readonly transferSize: number = 0;
     readonly encodedBodySize: number = 0;
     readonly decodedBodySize: number = 0;
-    readonly responseStatus: number = 0;
+    readonly responseStatus: number;
     readonly renderBlockingStatus: string = "non-blocking";
     constructor(
       token?: unknown,
@@ -423,12 +427,15 @@ export function installPerformanceTimeline(
       startTime?: number,
       duration?: number,
       initiatorType?: string,
+      responseStatus?: number,
     ) {
       if (token !== RESOURCE_TIMING_TOKEN) throw new TypeError("Illegal constructor");
       const resolvedStart = Number(startTime);
       const resolvedDuration = Number(duration);
       super(ENTRY_TOKEN, name, "resource", resolvedStart, resolvedDuration);
       this.initiatorType = initiatorType ?? "other";
+      this.responseStatus =
+        typeof responseStatus === "number" && Number.isFinite(responseStatus) ? responseStatus : 0;
       this.fetchStart = resolvedStart;
       this.domainLookupStart = resolvedStart;
       this.domainLookupEnd = resolvedStart;
@@ -477,13 +484,25 @@ export function installPerformanceTimeline(
     sorted: PerformanceEntry[] | null;
     /** startTime of the last entry in `sorted`, or -Infinity while `sorted` is null. */
     sortedMaxStartTime: number;
+    resourceTimingBufferSize: number;
+    droppedEntriesByType: Map<string, number>;
   };
 
   const createTimeline = (): PerformanceTimeline => ({
     entries: [],
     sorted: [],
     sortedMaxStartTime: -Infinity,
+    resourceTimingBufferSize: DEFAULT_RESOURCE_TIMING_BUFFER_SIZE,
+    droppedEntriesByType: new Map(),
   });
+
+  const countEntriesByType = (timeline: PerformanceTimeline, entryType: string): number => {
+    let count = 0;
+    for (const entry of timeline.entries) {
+      if (entryState(entry).entryType === entryType) count++;
+    }
+    return count;
+  };
 
   const byStartTime = (a: PerformanceEntry, b: PerformanceEntry): number =>
     entryState(a).startTime - entryState(b).startTime;
@@ -732,7 +751,7 @@ export function installPerformanceTimeline(
     pending: PerformanceEntry[];
     scheduled: boolean;
     generation: number;
-    delivered: boolean;
+    requiresDroppedEntries: boolean;
   };
 
   const observerStates = new WeakMap<object, ObserverState>();
@@ -753,10 +772,15 @@ export function installPerformanceTimeline(
       if (state.pending.length === 0) return;
       const snapshot = state.pending.slice().sort(byStartTime);
       state.pending.length = 0;
-      const deliveryOptions: ObserverDeliveryOptions = state.delivered
-        ? {}
-        : { droppedEntriesCount: 0 };
-      state.delivered = true;
+      let deliveryOptions: ObserverDeliveryOptions = {};
+      if (state.requiresDroppedEntries) {
+        let droppedEntriesCount = 0;
+        for (const entryType of state.entryTypes) {
+          droppedEntriesCount += pageTimeline.droppedEntriesByType.get(entryType) ?? 0;
+        }
+        deliveryOptions = { droppedEntriesCount };
+        state.requiresDroppedEntries = false;
+      }
       try {
         state.callback.call(
           observer,
@@ -797,7 +821,7 @@ export function installPerformanceTimeline(
         pending: [],
         scheduled: false,
         generation: 0,
-        delivered: false,
+        requiresDroppedEntries: true,
       });
     }
 
@@ -840,6 +864,7 @@ export function installPerformanceTimeline(
         const entryType = String(type);
         if (!supportedEntryTypes.includes(entryType)) return;
         state.entryTypes.add(entryType);
+        state.requiresDroppedEntries = true;
         activeObservers.add(this);
         if (init["buffered"] === true) enqueueBufferedEntries(this, state, entryType);
         return;
@@ -866,6 +891,7 @@ export function installPerformanceTimeline(
         if (supportedEntryTypes.includes(entryType)) nextTypes.add(entryType);
       }
       state.entryTypes = nextTypes;
+      state.requiresDroppedEntries = true;
       if (nextTypes.size > 0) activeObservers.add(this);
     }
 
@@ -883,6 +909,7 @@ export function installPerformanceTimeline(
       state.mode = null;
       state.scheduled = false;
       state.generation++;
+      state.requiresDroppedEntries = true;
       activeObservers.delete(this);
     }
   }
@@ -1088,13 +1115,14 @@ export function installPerformanceTimeline(
     clearResourceTimings(): void {
       clearEntries(performanceState(this).timeline, "resource", undefined);
     }
-    setResourceTimingBufferSize(_size: unknown): void {
-      performanceState(this);
+    setResourceTimingBufferSize(size: unknown): void {
+      const state = performanceState(this);
       if (arguments.length < 1) {
         throw new TypeError(
           "Failed to execute 'setResourceTimingBufferSize' on 'Performance': 1 argument required, but only 0 present.",
         );
       }
+      state.timeline.resourceTimingBufferSize = Number(size) >>> 0;
     }
     toJSON():
       | { timeOrigin: number }
@@ -1226,8 +1254,16 @@ export function installPerformanceTimeline(
         startTime,
         duration,
         seed.initiatorType || "other",
+        seed.responseStatus,
       );
-      appendEntry(pageTimeline, entry);
+      if (countEntriesByType(pageTimeline, "resource") < pageTimeline.resourceTimingBufferSize) {
+        appendEntry(pageTimeline, entry);
+      } else {
+        pageTimeline.droppedEntriesByType.set(
+          "resource",
+          (pageTimeline.droppedEntriesByType.get("resource") ?? 0) + 1,
+        );
+      }
       if (notify) notifyObservers(entry);
     } catch {}
   };

@@ -29,6 +29,7 @@ import {
   streamGetReader,
 } from "./native-http.ts";
 import { ksGlobal, ksGlobalByKey, state } from "./state.ts";
+import { getPerformanceNow, recordResourceTiming } from "./performance.ts";
 import { takeTrustedRequestMeta } from "./trusted-fetch.ts";
 import { routeViaSession } from "./session-outbound.ts";
 import { extractMimeType, serializeMimeType, setBlobMimeType } from "./mime-type.ts";
@@ -2850,6 +2851,22 @@ export function installFetchShim(): void {
       mergedInit.body = snap.body;
       if (snap.replayable === null) mergedInit.duplex = "half";
     }
+    const fetchStartTime = getPerformanceNow();
+    const recordFetchTiming = (url: string, status: number): void => {
+      const initiatorType = !trustedMeta
+        ? "fetch"
+        : trustedMeta.resourceType === "XHR"
+          ? "xmlhttprequest"
+          : null;
+      if (initiatorType === null) return;
+      recordResourceTiming({
+        name: url,
+        startTime: fetchStartTime,
+        duration: Math.max(0, getPerformanceNow() - fetchStartTime),
+        initiatorType,
+        responseStatus: status,
+      });
+    };
     let response: Response;
     try {
       response = await realFetch(resolved, mergedInit);
@@ -2922,9 +2939,12 @@ export function installFetchShim(): void {
         });
       } catch {}
     }
+    const finalRequestUrl = followed.url || requestUrlString(resolved, inputRequest);
     try {
-      if ((response.type as string) === "opaqueredirect") return response;
-      const finalRequestUrl = followed.url || requestUrlString(resolved, inputRequest);
+      if ((response.type as string) === "opaqueredirect") {
+        recordFetchTiming(finalRequestUrl, 0);
+        return response;
+      }
       let computedType: "basic" | "cors" | "opaque" = "basic";
       if (DATA_URL_PATTERN.test(finalRequestUrl)) {
         // Fetch taints a data: response "basic": there is no network origin to compare.
@@ -2958,6 +2978,7 @@ export function installFetchShim(): void {
           ]);
         } catch {}
         setResponseStatusText(opaque, "");
+        recordFetchTiming(finalRequestUrl, 0);
         return opaque;
       }
       Object.defineProperty(response, "type", {
@@ -2967,6 +2988,7 @@ export function installFetchShim(): void {
         writable: false,
       });
     } catch {}
+    recordFetchTiming(finalRequestUrl, responseStatus(response));
     return response;
   };
 
