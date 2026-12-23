@@ -106,8 +106,8 @@ fn seeded_handles_keep_tree_iteration_order_with_dense_storage() {
         assert_eq!(handles.resolve(external as u32), Some(id));
         assert_eq!(handles.existing_external(id), Some(external as u32));
     }
-    assert_eq!(handles.seeded_versions.len(), doc.node_count());
-    assert!(handles.latest_beyond.is_empty() && handles.sparse_latest.is_empty());
+    assert_eq!(handles.identity.len(), doc.node_count());
+    assert!(handles.dynamic_forward.is_empty() && handles.latest_dynamic.is_empty());
 }
 
 #[test]
@@ -131,7 +131,8 @@ fn seeded_handles_name_their_slots_across_freed_slots() {
         assert_eq!(external, id.index());
         assert_eq!(handles.resolve(external), Some(id));
     }
-    assert!(handles.next_external as usize >= handles.seeded_versions.len());
+    assert_eq!(handles.next_dynamic, NodeHandleMap::DYNAMIC_BASE);
+    assert!(handles.identity.len() > doc.node_count());
     drop(doc);
 }
 
@@ -156,14 +157,14 @@ fn seeding_a_slot_past_its_first_version_names_that_version() {
         assert_eq!(handles.resolve(external), Some(id));
     }
     assert_eq!(
-        handles.seeded_versions.other.len(),
+        handles.identity.other.len(),
         1,
         "only the reused slot is stored apart"
     );
 
     handles.retire(reused_id);
     assert_eq!(handles.resolve(gap), None);
-    assert!(handles.seeded_versions.other.is_empty());
+    assert!(handles.identity.other.is_empty());
     let next = doc
         .iter_nodes()
         .map(|(id, _)| id)
@@ -198,56 +199,96 @@ fn a_reused_seeded_slot_keeps_both_generations_apart() {
     assert_eq!(handles.resolve(old), Some(old_id));
     assert_eq!(handles.existing_external(old_id), Some(old));
     assert_eq!(
-        handles.latest(old_id.index() as usize),
+        handles.latest_dynamic(old_id.index() as usize),
         None,
         "the displaced seeded handle does not become the slot's latest again"
     );
 
     handles.retire(old_id);
     assert_eq!(handles.resolve(old), None);
-    assert!(handles.sparse_latest.is_empty() && handles.displaced.is_empty());
+    assert!(
+        handles.latest_dynamic.is_empty()
+            && handles.dynamic_forward.is_empty()
+            && handles.displaced.is_empty()
+    );
 }
 
 #[test]
-fn new_slots_past_the_seeded_range_grow_a_small_reverse_vector() {
-    let dom = DomHandle::new(&"<span>x</span>".repeat(512), "https://example.test/");
-    let seeded = dom.node_handles.borrow().seeded_versions.len();
-    let created: Vec<_> = (0..64).map(|_| dom.create_element("b")).collect();
-    let handles = dom.node_handles.borrow();
-    assert_eq!(handles.latest_beyond.len(), 64);
-    assert!(handles.latest_beyond.capacity() < seeded / 4);
-    for external in created {
-        let id = handles.resolve(external).expect("created node");
-        assert!(id.index() as usize >= seeded);
+fn untouched_cloned_nodes_return_none_and_touched_gen1_use_identity() {
+    let dom = DomHandle::new(
+        "<div id=row><span>a</span><b>b</b></div>",
+        "https://example.test/",
+    );
+    let row = dom.query_selector("#row").expect("row") as u32;
+    let clone = dom.deep_clone_node(row);
+    let clone_id = dom.resolve_node_id(clone).expect("mapped clone");
+    let doc = dom.doc.borrow();
+    let child = doc
+        .links(clone_id)
+        .and_then(|links| links.first_child())
+        .expect("cloned child");
+    let mut handles = dom.node_handles.borrow_mut();
+    let seeded = handles.identity.len();
+
+    assert_eq!(handles.existing_external(child), None);
+    assert_eq!(handles.resolve(child.index()), None);
+
+    let external = handles.external_for(child);
+    assert_eq!(external, child.index());
+    assert!(external < NodeHandleMap::DYNAMIC_BASE);
+    assert_eq!(handles.resolve(external), Some(child));
+    assert_eq!(handles.existing_external(child), Some(external));
+
+    for i in 0..64 {
+        let slot = seeded + i * 10;
+        let id = NodeId::from_parts(slot as u32, 1).expect("gapped gen-1 id");
+        let external = handles.external_for(id);
+        assert_eq!(external as usize, slot);
+        assert!(external < NodeHandleMap::DYNAMIC_BASE);
+        assert_eq!(handles.resolve(external), Some(id));
         assert_eq!(handles.existing_external(id), Some(external));
     }
+    assert!(handles.dynamic_forward.is_empty() && handles.latest_dynamic.is_empty());
 }
 
 #[test]
-fn reverse_vector_consumes_headroom_before_growing_again() {
+fn rolling_million_dynamic_handles_stays_bounded_with_pinned_old_node() {
     let dom = DomHandle::new("", "https://example.test/");
     let mut handles = dom.node_handles.borrow_mut();
-    let seeded = handles.seeded_versions.len();
-    let mut used_headroom = false;
+    let seeded = handles.identity.len();
+    let pinned = NodeId::from_parts(seeded as u32, 2).expect("pinned node id");
+    let pinned_ext = handles.external_for(pinned);
+    assert_eq!(handles.resolve(pinned_ext), Some(pinned));
+    assert_eq!(handles.existing_external(pinned), Some(pinned_ext));
 
-    for _ in 0..1024 {
-        let len = handles.latest_beyond.len();
-        let capacity = handles.latest_beyond.capacity();
-        let id = NodeId::from_parts((seeded + len) as u32, 1).expect("node id");
-        let external = handles.external_for(id);
-        assert_eq!(handles.resolve(external), Some(id));
-        if len < capacity {
-            used_headroom = true;
-            assert_eq!(
-                handles.latest_beyond.capacity(),
-                capacity,
-                "an existing spare slot must be used before reserving again"
-            );
+    const RING: usize = 1000;
+    let mut active: Vec<Option<(NodeId, u32)>> = vec![None; RING];
+    for i in 0..1_000_000usize {
+        let index = i % RING;
+        if let Some((old_id, old_ext)) = active[index] {
+            handles.retire(old_id);
+            assert_eq!(handles.resolve(old_ext), None);
         }
+        let slot = seeded + 1 + index;
+        let generation = (i % 254 + 2) as u8;
+        let id = NodeId::from_parts(slot as u32, generation).expect("node id");
+        let ext = handles.external_for(id);
+        assert!((NodeHandleMap::DYNAMIC_BASE..=NodeHandleMap::MAX_EXTERNAL).contains(&ext));
+        assert_eq!(handles.resolve(ext), Some(id));
+        assert_eq!(handles.existing_external(id), Some(ext));
+        active[index] = Some((id, ext));
+    }
+
+    assert_eq!(handles.resolve(pinned_ext), Some(pinned));
+    assert_eq!(handles.existing_external(pinned), Some(pinned_ext));
+    for (id, ext) in active.into_iter().flatten() {
+        assert_eq!(handles.resolve(ext), Some(id));
+        assert_eq!(handles.existing_external(id), Some(ext));
     }
     assert!(
-        used_headroom,
-        "the fixture must exercise reserved spare slots"
+        handles.dynamic_bytes() <= 32 * 1024,
+        "dynamic handles held {} bytes",
+        handles.dynamic_bytes()
     );
 }
 
@@ -270,14 +311,14 @@ fn unseeded_internal_id_is_a_dynamic_mapping_not_a_seed_tombstone() {
 fn out_of_range_slots_do_not_expand_the_dense_reverse_index() {
     let dom = DomHandle::new("", "https://example.test/");
     let mut handles = dom.node_handles.borrow_mut();
-    let dense_len = handles.latest_beyond.len();
+    let identity_len = handles.identity.len();
     let slot = (1u32 << 24) - 2;
     let older = NodeId::from_parts(slot, 1).expect("older node id");
     let newer = NodeId::from_parts(slot, 2).expect("newer node id");
 
     let old_external = handles.external_for(older);
     let new_external = handles.external_for(newer);
-    assert_eq!(handles.latest_beyond.len(), dense_len);
+    assert_eq!(handles.identity.len(), identity_len);
     assert_eq!(handles.resolve(old_external), Some(older));
     assert_eq!(handles.existing_external(older), Some(old_external));
     assert_eq!(handles.existing_external(newer), Some(new_external));
@@ -286,7 +327,8 @@ fn out_of_range_slots_do_not_expand_the_dense_reverse_index() {
     assert_eq!(handles.resolve(old_external), Some(older));
     assert_eq!(handles.external_for_opaque(slot as usize), None);
     handles.retire(older);
-    assert!(handles.sparse_latest.is_empty());
+    assert!(handles.latest_dynamic.is_empty());
+    assert!(handles.dynamic_forward.is_empty());
     assert!(handles.displaced.is_empty());
 }
 
