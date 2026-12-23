@@ -6,12 +6,13 @@
 
 use super::json_codec::{
     JsonSources, json_parse_into_heap, json_parse_into_heap_with_sources, json_stringify_value,
+    validate_json_primitive,
 };
 use super::object::{define_data, is_callable};
 use super::{R, arg, err, fresh_object, method, sval, to_num, to_str, to_text, with_roots};
-use crate::atom::{Atom, AtomTable};
-use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, Heap, ObjectKind, SlabClass};
+use crate::atom::Atom;
+use crate::error::ErrorKind;
+use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
@@ -166,21 +167,7 @@ fn delete_json_property(
 }
 
 fn validate_raw_json(text: &str) -> R<()> {
-    let trimmed = text.trim_matches(|character| matches!(character, ' ' | '\t' | '\n' | '\r'));
-    if text.is_empty() || trimmed != text {
-        return Err(err(ErrorKind::SyntaxError, "invalid JSON.rawJSON text"));
-    }
-    let mut heap = Heap::new();
-    let mut atoms = AtomTable::new();
-    let value = json_parse_into_heap(text, &mut heap, &mut atoms, None, None)
-        .map_err(|error| JsError::new(ErrorKind::SyntaxError, error.message))?;
-    if value.is_object() {
-        return Err(err(
-            ErrorKind::SyntaxError,
-            "JSON.rawJSON requires a primitive value",
-        ));
-    }
-    Ok(())
+    validate_json_primitive(text)
 }
 
 fn raw_json_native(
@@ -860,8 +847,10 @@ mod tests {
         );
     }
 
+    use crate::atom::AtomTable;
     use crate::builtins::json_codec::MAX_JSON_DEPTH;
-    use crate::heap::{ElementsKind, ObjHeader};
+    use crate::heap::{ElementsKind, Heap, ObjHeader};
+    use crate::shape::MAX_SHAPE_PROPS;
     struct Fixture { heap: Heap, atoms: AtomTable }
     fn fixture() -> Fixture { Fixture { heap: Heap::new(), atoms: AtomTable::new() } }
     fn parse(f: &mut Fixture, input: &str) -> Value { let value = json_parse_into_heap(input, &mut f.heap, &mut f.atoms, None, None).expect("json"); f.heap.roots.push(value); value }
@@ -940,5 +929,73 @@ mod tests {
         let atom = f.atoms.intern("self"); let mut header = f.heap.header(self_ref);
         header.shape = f.heap.shapes.transition(ShapeId::EMPTY, atom, PropertyFlags::DEFAULT); f.heap.set_header(self_ref, &header);
         let error = json_stringify_value(Value::from_object(self_ref), &f.heap, &f.atoms, None).expect_err("cycle"); assert_eq!(error.kind, ErrorKind::TypeError);
+    }
+    #[test]
+    fn nested_objects_roots_duplicates_proto_and_dict_layout() {
+        let mut f = fixture();
+        let mut nested = String::new();
+        for _ in 0..100 { nested.push_str("{\"a\":"); } nested.push('1');
+        for _ in 0..100 { nested.push('}'); }
+        let value = parse(&mut f, &nested);
+        assert_eq!(stringify(&f, value, None).as_deref(), Some(nested.as_str()));
+        let duplicate = parse(&mut f, "{\"a\":1,\"a\":2,\"b\":3}");
+        assert_eq!(stringify(&f, duplicate, None).as_deref(), Some("{\"a\":2,\"b\":3}"));
+        let mut wide = String::from("{");
+        for index in 0..=MAX_SHAPE_PROPS { if index > 0 { wide.push(','); } wide.push_str(&format!("\"w{index}\":{index}")); }
+        wide.push('}');
+        let dict = parse(&mut f, &wide);
+        assert_eq!(f.heap.shape_of(dict.as_object().expect("object")), ShapeId::DICT);
+        assert_eq!(stringify(&f, dict, None).as_deref(), Some(wide.as_str()));
+        assert_eq!(eval("JSON.stringify(JSON.parse('{\"__proto__\":{\"x\":1}}'))"), "{\"__proto__\":{\"x\":1}}");
+        assert_eq!(eval("var o = JSON.parse('{\"__proto__\":{\"x\":1}}'); Object.getPrototypeOf(o) === Object.prototype && ({}).x === undefined && o.__proto__.x === 1"), "true");
+    }
+    #[test]
+    fn reviver_sources_follow_overwritten_and_nested_primitives() {
+        assert_eq!(eval("var log=[]; JSON.parse('{\"a\":[1,2],\"a\":3}', function(k,v,c){ log.push(k+':'+String(c&&c.source)); return v }); log.join(',')"), "a:3,:undefined");
+        assert_eq!(eval("var log=[]; JSON.parse('{\"x\":{\"y\":true}}', function(k,v,c){ log.push((k||'root')+':'+String(c&&c.source)); return v }); log.join(',')"), "y:true,x:undefined,root:undefined");
+    }
+    #[test]
+    fn raw_json_primitives_and_rejections_match_parse_errors() {
+        for source in ["true", "false", "null", "0", "-1.5e3"] {
+            assert_eq!(eval(&format!("JSON.stringify(JSON.rawJSON('{source}'))")), source);
+        }
+        assert_eq!(eval("JSON.stringify(JSON.rawJSON('\"raw\"'))"), "\"raw\"");
+        assert_eq!(eval("JSON.stringify(JSON.rawJSON(7))"), "7");
+        for input in ["true", "false", "null", "0", "-1.5e3", "\"text\"", "\"a\\nb\""] {
+            assert!(validate_json_primitive(input).is_ok(), "{input}");
+        }
+        let cases = [("", "invalid JSON.rawJSON text"), (" 1", "invalid JSON.rawJSON text"), ("1 ", "invalid JSON.rawJSON text"),
+            ("{}", "JSON.rawJSON requires a primitive value"), ("[1]", "JSON.rawJSON requires a primitive value"), ("tru", "Unexpected end of JSON input"),
+            ("01", "Unexpected number in JSON at position 1 (line 1 column 2)"),
+            ("1 2", "Unexpected non-whitespace character after JSON at position 2 (line 1 column 3)"),
+            ("\"\\x\"", "Bad escaped character in JSON at position 2 (line 1 column 3)"),
+            ("\"\\u12\"", "Bad Unicode escape in JSON at position 5 (line 1 column 6)")];
+        for (input, message) in cases {
+            let error = validate_json_primitive(input).expect_err(input);
+            assert_eq!((error.kind, error.message.as_str()), (ErrorKind::SyntaxError, message), "{input}");
+        }
+        assert_eq!(eval_err("JSON.rawJSON('[1]')"), ErrorKind::SyntaxError);
+        assert_eq!(eval_err("JSON.rawJSON('')"), ErrorKind::SyntaxError);
+        assert_eq!(eval_err("JSON.rawJSON(' 1')"), ErrorKind::SyntaxError);
+    }
+    #[test]
+    #[ignore]
+    fn bench_double_parse_json() {
+        use std::time::Instant;
+        let mut nested = String::from("{\"k\":");
+        for level in 0..30 {
+            nested.push_str(&format!("{{\"level{level}\":["));
+            for item in 0..40 { if item > 0 { nested.push(','); } nested.push_str(&format!("{{\"v\":{item},\"s\":\"abcdefghijklmnopqrstuvwxyz\"}}")); }
+            nested.push_str("],\"next\":");
+        }
+        nested.push_str("null"); for _ in 0..31 { nested.push('}'); }
+        let t0 = Instant::now();
+        let mut heap = Heap::new(); let mut atoms = AtomTable::new();
+        for _ in 0..50 { let _ = json_parse_into_heap(&nested, &mut heap, &mut atoms, None, None).expect("parse"); }
+        let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        eval("for (var i = 0; i < 5000; i++) JSON.rawJSON('\"raw\"'); 0");
+        let raw_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!("bench_double_parse_json: parse={parse_ms:.2} ms rawJSON={raw_ms:.2} ms total={:.2} ms for {} bytes", parse_ms + raw_ms, nested.len());
     }
 }
