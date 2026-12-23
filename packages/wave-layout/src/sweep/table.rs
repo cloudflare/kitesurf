@@ -8,11 +8,15 @@
 
 use crate::fc::table::{
     apply_fixed_single_cell, axis_positions, baseline_aligned, box_border_size, caption_extra,
-    cell_block_edges, cell_border, distribute_fixed_span, distribute_row_extra, edges,
-    fixed_cell_target, margin_edges, padding_edges, relative_offset_dir, relative_offset_table,
-    resolve_fixed_columns, spanned_size, specified_px, table_edges, track_spacing,
-    width_is_definite, Cell, Collapsed, Columns, FixedColumn,
+    cell_block_edges, cell_border, collect_structure, column_width, distribute_fixed_span,
+    distribute_row_extra, edges, effective_table, fixed_cell_target, margin_edges, padding_edges,
+    relative_offset_dir, relative_offset_table, resolve_fixed_columns, spanned_size, specified_px,
+    table_edges, track_spacing, width_is_definite, Cell, Collapsed, Columns, FixedColumn,
+    Structure,
 };
+use crate::box_tree::{BoxKind, BoxTree};
+use crate::context::ConstraintSpace;
+use wave_dom::Document;
 use crate::geometry::{LogicalPoint, LogicalRect, LogicalSize, PhysicalRect, PhysicalSize};
 use crate::style_extract::{BorderCollapse, BoxStyle, LengthPctAuto, TableLayoutMode};
 use crate::BoxId;
@@ -195,11 +199,12 @@ pub(super) fn layout(
     if style.border_collapse == BorderCollapse::Collapse && input.collapsed.is_none() {
         return Err(Refusal::CollapsedBorders);
     }
-    // The probe cannot know the block basis of a percentage table height, so it stays refused.
+    // A percentage height of the table needs its block basis, which the probe does not know.
     if matches!(
         style.height,
         LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }
-    ) {
+    ) && input.pct_block.is_none()
+    {
         return Err(Refusal::PercentHeight);
     }
     if padding_edges(style, 0.0) != padding_edges(style, 100.0) {
@@ -890,4 +895,218 @@ pub(super) fn intrinsic(
 ) -> (f32, f32) {
     let mut out = TableOut::default();
     measure_columns(input, sizes, scratch, &mut out)
+}
+
+/// The name of a refusal, for the leaf reasons of the sweep.
+pub(in crate::sweep) fn refusal_name(reason: Refusal) -> &'static str {
+    REFUSALS
+        .iter()
+        .find(|(r, _)| *r == reason)
+        .map_or("refused", |(_, name)| name)
+}
+
+/// The grid of one table in the index order of the kernel: cells, rows, groups, captions.
+pub(in crate::sweep) struct TableParts {
+    pub table: BoxId,
+    pub structure: Structure,
+    pub collapsed: Option<Collapsed>,
+    pub col_auto: Vec<LengthPctAuto>,
+    pub col_fixed: Vec<LengthPctAuto>,
+    pub cells: Vec<CellPart>,
+    pub rows: Vec<RowPart>,
+    pub captions: Vec<CaptionPart>,
+    pub items: Vec<BoxId>,
+    pub kinds: Vec<&'static str>,
+    /// Document order of each item, for the record order of the sweep.
+    pub order: Vec<usize>,
+}
+
+/// What the kernel is asked besides the style of the table.
+#[derive(Clone, Copy)]
+pub(in crate::sweep) struct Ask {
+    pub available: f32,
+    pub basis: f32,
+    pub pct_block: Option<f32>,
+    pub imposed: Option<f32>,
+    pub quirks: bool,
+}
+
+/// The question a table is asked in a parent's constraint space, as `layout_table` asks it.
+pub(in crate::sweep) fn ask(space: &ConstraintSpace, style: &BoxStyle, is_item: bool) -> Ask {
+    let available = space.fixed_inline.unwrap_or(space.available.inline).max(0.0);
+    let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
+    let collapse = style.border_collapse == BorderCollapse::Collapse;
+    let imposed = space
+        .used_inline
+        .filter(|_| {
+            matches!(style.width, LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }) || is_item
+        })
+        .map(|used| {
+            let edges = if collapse && is_item {
+                let own = edges(style.border);
+                let p = padding_edges(style, basis);
+                own[1] + own[3] + p[1] + p[3]
+            } else {
+                let (border, padding, ..) = table_edges(style, None, basis);
+                border[1] + border[3] + padding[1] + padding[3]
+            };
+            used.max(0.0) + edges
+        });
+    Ask {
+        available,
+        basis,
+        pct_block: space.pct_block,
+        imposed,
+        quirks: space.quirks_mode,
+    }
+}
+
+impl TableParts {
+    /// Gather the grid of `table`. `None` when a part has no style or the table has no grid.
+    pub(in crate::sweep) fn new(
+        boxes: &BoxTree,
+        doc: Option<&Document>,
+        table: BoxId,
+    ) -> Option<Self> {
+        let table = effective_table(boxes, table);
+        let style = boxes.style(table)?;
+        let structure = collect_structure(boxes, doc, table, false);
+        let collapsed = (style.border_collapse == BorderCollapse::Collapse)
+            .then(|| Collapsed::build(boxes, doc, table, &structure));
+        let mut col_auto = Vec::with_capacity(structure.cols);
+        let mut col_fixed = Vec::with_capacity(structure.cols);
+        for i in 0..structure.cols {
+            col_auto.push(column_width(boxes, &structure, i));
+            let fixed = structure
+                .col_specs
+                .iter()
+                .filter(|(col, _)| *col == i)
+                .filter_map(|(_, id)| boxes.style(*id))
+                .map(|s| s.width)
+                .find(|w| {
+                    matches!(
+                        w,
+                        LengthPctAuto::Px(_)
+                            | LengthPctAuto::Percent(_)
+                            | LengthPctAuto::Calc { .. }
+                    )
+                })
+                .unwrap_or(LengthPctAuto::Auto);
+            col_fixed.push(fixed);
+        }
+        let mut items: Vec<BoxId> = Vec::new();
+        let mut kinds: Vec<&'static str> = Vec::new();
+        let mut cells = Vec::with_capacity(structure.cells.len());
+        for cell in &structure.cells {
+            boxes.style(cell.box_id)?;
+            cells.push(CellPart {
+                item: items.len(),
+                row: cell.row,
+                col: cell.col,
+                row_span: cell.row_span,
+                col_span: cell.col_span,
+            });
+            items.push(cell.box_id);
+            kinds.push("cell");
+        }
+        let mut rows = Vec::with_capacity(structure.rows.len());
+        let mut groups: rustc_hash::FxHashMap<BoxId, usize> = rustc_hash::FxHashMap::default();
+        for &(rid, gid) in &structure.rows {
+            let rid = rid.filter(|id| boxes.style(*id).is_some())?;
+            let row_item = items.len();
+            items.push(rid);
+            kinds.push("row");
+            let group = match gid.filter(|id| boxes.style(*id).is_some()) {
+                Some(gid) => {
+                    let next = items.len();
+                    let item = *groups.entry(gid).or_insert(next);
+                    if item == next {
+                        items.push(gid);
+                        kinds.push("group");
+                    }
+                    Some(item)
+                }
+                None => None,
+            };
+            rows.push(RowPart {
+                item: row_item,
+                group,
+            });
+        }
+        let mut captions = Vec::new();
+        let sides = structure
+            .top_caps
+            .iter()
+            .map(|id| (*id, false))
+            .chain(structure.bottom_caps.iter().map(|id| (*id, true)));
+        for (id, bottom) in sides {
+            boxes.style(id)?;
+            captions.push(CaptionPart {
+                item: items.len(),
+                bottom,
+            });
+            items.push(id);
+            kinds.push("caption");
+        }
+        let mut seen = rustc_hash::FxHashMap::default();
+        let mut stack = vec![table];
+        let mut counter = 0usize;
+        while let Some(id) = stack.pop() {
+            seen.insert(id, counter);
+            counter += 1;
+            let mut kids: Vec<BoxId> = boxes.children(id).collect();
+            kids.reverse();
+            stack.extend(kids);
+        }
+        let order = items
+            .iter()
+            .enumerate()
+            .map(|(i, id)| seen.get(id).copied().unwrap_or(i))
+            .collect();
+        Some(Self {
+            table,
+            structure,
+            collapsed,
+            col_auto,
+            col_fixed,
+            cells,
+            rows,
+            captions,
+            items,
+            kinds,
+            order,
+        })
+    }
+
+    pub(in crate::sweep) fn input<'a>(
+        &'a self,
+        style: &'a BoxStyle,
+        ask: Ask,
+    ) -> TableInput<'a> {
+        TableInput {
+            style,
+            available: ask.available,
+            content_block: None,
+            pct_block: ask.pct_block,
+            basis: ask.basis,
+            imposed: ask.imposed,
+            quirks: ask.quirks,
+            cols: self.structure.cols,
+            items: self.items.len(),
+            cells: &self.cells,
+            rows: &self.rows,
+            captions: &self.captions,
+            collapsed: self.collapsed.as_ref(),
+            table: self.table,
+            col_auto: &self.col_auto,
+            col_fixed: &self.col_fixed,
+            collapsed_tracks: self.structure.collapsed_rows.iter().any(|&v| v)
+                || self.structure.collapsed_cols.iter().any(|&v| v),
+        }
+    }
+
+    pub(in crate::sweep) fn kind_of(id: BoxId, boxes: &BoxTree) -> BoxKind {
+        let table = effective_table(boxes, id);
+        boxes.get(table).map_or(BoxKind::Block, |node| node.kind)
+    }
 }

@@ -1194,7 +1194,7 @@ fn percentages_widen(boxes: &BoxTree, table: BoxId) -> bool {
 }
 
 #[rustfmt::skip]
-fn effective_table(boxes: &BoxTree, box_id: BoxId) -> BoxId {
+pub(crate) fn effective_table(boxes: &BoxTree, box_id: BoxId) -> BoxId {
     if !boxes.get(box_id).is_some_and(|n| n.kind == BoxKind::AnonymousTableWrapper) { return box_id; }
     boxes.children(box_id).find(|child| boxes.get(*child).is_some_and(|n| n.kind == BoxKind::Table)).unwrap_or(box_id)
 }

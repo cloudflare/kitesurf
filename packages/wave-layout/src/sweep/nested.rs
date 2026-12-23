@@ -12,6 +12,8 @@ pub(in crate::sweep) mod grid;
 mod live;
 #[path = "nested_stats.rs"]
 mod stats;
+#[path = "nested_table.rs"]
+mod table;
 
 use rustc_hash::FxHashMap;
 use wave_dom::NodeId;
@@ -123,7 +125,10 @@ impl Sweep<'_, '_> {
         }
         if !matches!(
             own.display,
-            DisplayMode::Block | DisplayMode::FlowRoot | DisplayMode::InlineBlock
+            DisplayMode::Block
+                | DisplayMode::FlowRoot
+                | DisplayMode::InlineBlock
+                | DisplayMode::TableCell
         ) || own.is_multicol()
             || own.writing_mode.is_vertical()
             || own.has_size_containment()
@@ -195,6 +200,39 @@ impl Records {
     }
 
     // Only when trials left holes or order differs, gather the live ranges in tree order.
+    fn copy(
+        &self,
+        item: &Nested,
+        base: u32,
+        paragraph_base: u32,
+        sorted: &mut Sorted,
+    ) -> Option<()> {
+        let shift = |id| base + (id - item.start.block);
+        for index in item.start.block..item.end.block {
+            let mut block = *self.blocks.get(index)?;
+            if index != item.start.block {
+                block.parent = shift(block.parent);
+            }
+            block.end = shift(block.end);
+            sorted.blocks.push(block);
+        }
+        for index in item.start.paragraph..item.end.paragraph {
+            let mut text = *self.paragraphs.get(index)?;
+            text.block = shift(text.block);
+            sorted.paragraphs.push(text);
+        }
+        let range = item.start.positioned..item.end.positioned;
+        for &pos in self.positioned.get(range)? {
+            let mut pos = pos;
+            pos.block = shift(pos.block);
+            if pos.paragraph != NO_RECORD {
+                pos.paragraph = paragraph_base + (pos.paragraph - item.start.paragraph);
+            }
+            sorted.positioned.push(pos);
+        }
+        Some(())
+    }
+
     fn order(
         &mut self,
         start: Mark,
@@ -217,29 +255,7 @@ impl Records {
         for item in live.iter().flatten() {
             let base = start.block + sorted.blocks.len() as u32;
             let paragraph = start.paragraph + sorted.paragraphs.len() as u32;
-            let shift = |id| base + (id - item.start.block);
-            for index in item.start.block..item.end.block {
-                let mut block = *self.blocks.get(index)?;
-                if index != item.start.block {
-                    block.parent = shift(block.parent);
-                }
-                block.end = shift(block.end);
-                sorted.blocks.push(block);
-            }
-            for index in item.start.paragraph..item.end.paragraph {
-                let mut text = *self.paragraphs.get(index)?;
-                text.block = shift(text.block);
-                sorted.paragraphs.push(text);
-            }
-            let range = item.start.positioned..item.end.positioned;
-            for &pos in self.positioned.get(range)? {
-                let mut pos = pos;
-                pos.block = shift(pos.block);
-                if pos.paragraph != NO_RECORD {
-                    pos.paragraph = paragraph + (pos.paragraph - item.start.paragraph);
-                }
-                sorted.positioned.push(pos);
-            }
+            self.copy(item, base, paragraph, sorted)?;
         }
         self.rollback(start);
         for block in sorted.blocks.drain(..) {
@@ -258,6 +274,7 @@ struct Level<'a> {
     children: Vec<Child<'a>>,
     flex: Scratch,
     grid: grid::Scratch,
+    table: table::Scratch,
     live: Vec<Option<Nested>>,
 }
 
@@ -268,6 +285,9 @@ struct Given {
     pct_inline: Option<u32>,
     pct_block: Option<u32>,
     fixed_block: Option<u32>,
+    /// The edges a collapsed border hands a cell, and whether its height came from the cell.
+    border: Option<[u32; 4]>,
+    from_cell: bool,
     grown: bool,
     definite: bool,
     content_sized: bool,
@@ -299,6 +319,8 @@ impl Given {
             pct_inline: space.pct_inline.map(f32::to_bits),
             pct_block: space.pct_block.map(f32::to_bits),
             fixed_block: space.fixed_block.map(f32::to_bits),
+            border: space.border_override.map(|b| b.map(f32::to_bits)),
+            from_cell: space.pct_block_from_cell,
             grown: space.grown_box == Some(id),
             definite: space.definite_block,
             content_sized: space.content_sized == Some(id),
@@ -323,8 +345,30 @@ struct Nested {
 }
 
 trait Adapter {
+    /// Fill `out` with the items of the container and return how many there are.
+    fn prepare<'a>(
+        &mut self,
+        boxes: &'a crate::box_tree::BoxTree,
+        _doc: Option<&wave_dom::Document>,
+        id: BoxId,
+        out: &mut Vec<Child<'a>>,
+    ) -> Option<usize> {
+        children(boxes, id, out)
+    }
     fn layout(&mut self, items: &mut Items<'_, '_, '_>) -> Option<ItemSize>;
     fn positioned(&self, _items: &mut Items<'_, '_, '_>) {}
+    /// Whether the shared order step sorts the live ranges. A table writes its own records.
+    fn orders(&self) -> bool {
+        true
+    }
+    /// The border-box inline size that the container chose, when it is not `used.width`.
+    fn inline(&self) -> Option<f32> {
+        None
+    }
+    /// Why the kernel gave up, for the leaf reasons.
+    fn refused(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 struct Items<'s, 'a, 'r> {
@@ -334,6 +378,7 @@ struct Items<'s, 'a, 'r> {
     used: Used,
     space: &'s ConstraintSpace,
     parent: u32,
+    start: Mark,
     live: &'s mut [Option<Nested>],
 }
 
@@ -453,10 +498,26 @@ impl<'a> Sweep<'a, '_> {
             let el = self.doc.element(node).ok_or("text")?;
             let style = self.styles.of(el).ok_or("style")?;
             match child.node.kind {
-                BoxKind::Block => self.block_item(node, style, parent, used, space),
+                BoxKind::Block | BoxKind::TableCell => {
+                    let mut used = used;
+                    // A cell takes the edges of its collapsed borders from the constraint space.
+                    if child.node.kind == BoxKind::TableCell {
+                        if let Some(b) = space.border_override {
+                            let border = child.style.border.map(|v| v.max(0.0));
+                            used.edge_left += b[3] - border[3];
+                            used.edge_top += b[0] - border[0];
+                            used.top_parts = (b[0], used.top_parts.1);
+                            used.edges_x += (b[3] + b[1]) - (border[3] + border[1]);
+                            used.edges_y += (b[0] + b[2]) - (border[0] + border[2]);
+                        }
+                    }
+                    self.block_item(node, style, parent, used, space)
+                }
                 BoxKind::Replaced => Err("replaced"),
                 BoxKind::Flex | BoxKind::Grid => self.container(child.id, parent, used, space),
-                BoxKind::Table => Err("table"),
+                BoxKind::Table | BoxKind::AnonymousTableWrapper => {
+                    self.container(child.id, parent, used, space)
+                }
                 _ => Err("other"),
             }
         })();
@@ -487,7 +548,14 @@ impl<'a> Sweep<'a, '_> {
         style: u32,
     ) -> Option<(u32, Island)> {
         let own = &self.styles.get(style).style;
-        if !matches!(own.display, DisplayMode::Flex | DisplayMode::Grid) || self.has_floats() {
+        if !matches!(
+            own.display,
+            DisplayMode::Flex
+                | DisplayMode::Grid
+                | DisplayMode::Table
+                | DisplayMode::InlineTable
+        ) || self.has_floats()
+        {
             return None;
         }
         let layout = self.islands.layout;
@@ -504,6 +572,11 @@ impl<'a> Sweep<'a, '_> {
         space.pct_inline = Some(parent.used.width);
         space.pct_block = parent.used.height;
         space.fixed_block = None;
+        if matches!(own.display, DisplayMode::Table | DisplayMode::InlineTable) {
+            space.available.inline = parent.used.width;
+            space.available.block = parent.used.height.unwrap_or(0.0);
+            space.fixed_inline = Some(parent.used.width);
+        }
         let x = parent.used.edge_left + used.margin_left + used.shift.0;
         let result = self.container(id, parent.record, used, &space);
         if self.work.depth == 0 {
@@ -539,7 +612,15 @@ impl<'a> Sweep<'a, '_> {
         let own = boxes.get(id).ok_or("missing")?;
         let node = own.node_id.ok_or("anonymous")?;
         let mut level = self.work.levels.pop().unwrap_or_default();
-        let count = children(boxes, id, &mut level.children).ok_or("missing")?;
+        let kind = crate::sweep::table::TableParts::kind_of(id, boxes);
+        let adapter: &mut dyn Adapter = match kind {
+            BoxKind::Grid => &mut level.grid,
+            BoxKind::Table => &mut level.table,
+            _ => &mut level.flex,
+        };
+        let count = adapter
+            .prepare(boxes, Some(self.doc), id, &mut level.children)
+            .ok_or("missing")?;
         level.live.clear();
         level.live.resize_with(count, || None);
         let mark = self.records.mark();
@@ -553,33 +634,33 @@ impl<'a> Sweep<'a, '_> {
             used,
             space,
             parent: record,
+            start,
             live: &mut level.live,
         };
-        let adapter: &mut dyn Adapter = if own.kind == BoxKind::Grid {
-            &mut level.grid
-        } else {
-            &mut level.flex
-        };
         let result = adapter.layout(&mut items).and_then(|size| {
-            let sweep = &mut items.sweep;
-            sweep
-                .records
-                .order(start, items.live, &mut sweep.work.sorted)?;
+            if adapter.orders() {
+                let sweep = &mut items.sweep;
+                sweep
+                    .records
+                    .order(start, items.live, &mut sweep.work.sorted)?;
+            }
             adapter.positioned(&mut items);
             Some(size)
         });
+        let chosen = adapter.inline();
+        let refused = adapter.refused();
         self.work.depth -= 1;
         self.work.levels.push(level);
         let Some(size) = result else {
             self.records.rollback(mark);
-            return Err("kernel");
+            return Err(refused.unwrap_or("kernel"));
         };
         self.records.stats.container(id, own.kind);
         let end = self.records.blocks.len();
         let root = self.records.blocks.get_mut(record).ok_or("missing")?;
         root.flags = 0;
         root.end = end;
-        root.width = used.width + used.edges_x;
+        root.width = chosen.unwrap_or(used.width + used.edges_x);
         root.height = size.block;
         root.reach_bottom = size.block;
         root.margin_top = used.margin_top;

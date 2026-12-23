@@ -1,0 +1,450 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! A table lays out its cells, rows, groups and captions as items of the table kernel. Cells and
+//! captions are asked through `Items::answer`; rows and groups get records of their own from the
+//! kernel's rectangles. The records are written in one pass in document order by `emit`.
+
+use super::{Adapter, Child, ItemSize, Items, Nested};
+use crate::box_tree::BoxTree;
+use crate::context::{ConstraintSpace, ExclusionSpace};
+use crate::fc::table::{edges, padding_edges, table_edges, CellPlan, Run};
+use crate::geometry::{PhysicalRect, WritingMode};
+use crate::style_extract::{BoxStyle, VerticalAlign};
+use crate::sweep::record::{BlockRecord, NO_BASELINE, RECORD_ISLAND};
+use crate::sweep::table::{
+    ask, layout, refusal_name, ItemSize as KernelSize, ItemSizes, TableOut, TableParts,
+    TableScratch,
+};
+use crate::BoxId;
+use wave_dom::Document;
+
+#[derive(Default)]
+pub(super) struct Scratch {
+    parts: Option<TableParts>,
+    kernel: TableScratch,
+    out: TableOut,
+    last: Vec<Option<Question>>,
+    chosen: Option<f32>,
+    refused: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+struct Question {
+    inline: f32,
+    block: Option<f32>,
+}
+
+struct Questions<'s, 'i, 'a, 'r> {
+    items: &'s mut Items<'i, 'a, 'r>,
+    parts: &'s TableParts,
+    laid: &'s [CellPlan],
+    last: &'s mut [Option<Question>],
+    parent: ConstraintSpace,
+    cells: usize,
+    caption_basis: f32,
+}
+
+impl Questions<'_, '_, '_, '_> {
+    fn edges(&self, item: usize) -> (BoxId, [f32; 4], [f32; 4], bool) {
+        if item < self.cells {
+            let laid = &self.laid[item];
+            (
+                laid.cell.box_id,
+                laid.padding,
+                laid.border,
+                laid.force_content,
+            )
+        } else {
+            let id = self.parts.items[item];
+            let style = self.items.children[item].style;
+            (
+                id,
+                padding_edges(style, self.caption_basis),
+                edges(style.border),
+                true,
+            )
+        }
+    }
+
+    fn leaf(&mut self, item: usize, inline: f32) -> ConstraintSpace {
+        let (id, padding, border, force_content) = self.edges(item);
+        let style = self.items.children[item].style;
+        let boxes = self.items.sweep.islands.layout.boxes;
+        let mut ctx = self.items.sweep.context();
+        let mut run = Run {
+            ctx: &mut ctx,
+            boxes,
+            space: &self.parent,
+            table_mode: WritingMode::HorizontalTb,
+            table_dir: style.direction,
+            percent_basis: self.caption_basis,
+            exclusions: ExclusionSpace::new(),
+        };
+        run.leaf_space(id, inline, padding, border, force_content)
+    }
+}
+
+impl ItemSizes for Questions<'_, '_, '_, '_> {
+    fn style(&self, item: usize) -> &BoxStyle {
+        self.items.children[item].style
+    }
+
+    fn intrinsic(&mut self, item: usize) -> (f32, f32) {
+        let id = self.parts.items[item];
+        let mut ctx = self.items.sweep.context();
+        let sizes = if item < self.cells {
+            ctx.measure_cell(id, &self.parent)
+        } else {
+            ctx.measure_intrinsic(id, &self.parent)
+        };
+        (sizes.min_content, sizes.max_content)
+    }
+
+    fn at(&mut self, item: usize, inline: f32, block: Option<f32>) -> KernelSize {
+        let space = self.leaf(item, inline);
+        let answer = self.items.answer(item, inline, block, &space, false);
+        self.last[item] = Some(Question { inline, block });
+        KernelSize {
+            block: answer.size.block,
+            first_baseline: answer.size.first,
+            last_baseline: answer.size.last,
+        }
+    }
+}
+
+impl Adapter for Scratch {
+    fn prepare<'a>(
+        &mut self,
+        boxes: &'a BoxTree,
+        doc: Option<&Document>,
+        id: BoxId,
+        out: &mut Vec<Child<'a>>,
+    ) -> Option<usize> {
+        let parts = TableParts::new(boxes, doc, id)?;
+        out.clear();
+        for (i, &item) in parts.items.iter().enumerate() {
+            let node = boxes.get(item)?;
+            out.push(Child {
+                id: item,
+                node,
+                style: boxes.style_by_id(node.style_id),
+                order: parts.order[i],
+            });
+        }
+        self.parts = Some(parts);
+        Some(out.len())
+    }
+
+    fn orders(&self) -> bool {
+        false
+    }
+
+    fn inline(&self) -> Option<f32> {
+        self.chosen
+    }
+
+    fn refused(&self) -> Option<&'static str> {
+        self.refused
+    }
+
+    fn layout(&mut self, items: &mut Items<'_, '_, '_>) -> Option<ItemSize> {
+        let parts = self.parts.take()?;
+        let style = items.style;
+        let is_item = items.space.used_inline.is_some();
+        let ask = ask(items.space, style, is_item);
+        let input = parts.input(style, ask);
+        let (border, padding, sx, _) = table_edges(style, parts.collapsed.as_ref(), ask.basis);
+        let bp = border[1] + border[3] + padding[1] + padding[3];
+        let caption_basis = ask.available + bp;
+        let mut parent = ConstraintSpace::for_viewport(
+            ask.basis.max(0.0),
+            ask.pct_block.unwrap_or(0.0),
+            WritingMode::HorizontalTb,
+            style.direction,
+            ask.quirks,
+        );
+        parent.pct_inline = Some(ask.basis);
+        parent.pct_block = ask.pct_block;
+        parent.fixed_inline = Some(ask.available);
+        parent.available.inline = ask.available;
+        let zeros = vec![0.0f32; parts.structure.cols];
+        let laid = {
+            let boxes = items.sweep.islands.layout.boxes;
+            let mut ctx = items.sweep.context();
+            let mut run = Run {
+                ctx: &mut ctx,
+                boxes,
+                space: &parent,
+                table_mode: WritingMode::HorizontalTb,
+                table_dir: style.direction,
+                percent_basis: caption_basis,
+                exclusions: ExclusionSpace::new(),
+            };
+            run.plan_cells(&parts.structure, parts.collapsed.as_ref(), &zeros, sx)
+        };
+        let count = parts.items.len();
+        self.last.clear();
+        self.last.resize(count, None);
+        let result = {
+            let mut q = Questions {
+                items,
+                parts: &parts,
+                laid: &laid,
+                last: &mut self.last,
+                parent: parent.clone(),
+                cells: parts.cells.len(),
+                caption_basis,
+            };
+            layout(&input, &mut q, &mut self.kernel, &mut self.out)
+        };
+        if let Err(reason) = result {
+            self.refused = Some(refusal_name(reason));
+            return None;
+        }
+        // Final placement of the cells and captions: the same question, now with its records.
+        for (i, question) in self.last.iter().enumerate() {
+            let Some(question) = question else { continue };
+            let space = {
+                let (id, padding, border, force_content) = if i < parts.cells.len() {
+                    let laid = &laid[i];
+                    (laid.cell.box_id, laid.padding, laid.border, laid.force_content)
+                } else {
+                    let s = items.children[i].style;
+                    (
+                        parts.items[i],
+                        padding_edges(s, caption_basis),
+                        edges(s.border),
+                        true,
+                    )
+                };
+                let style = items.children[i].style;
+                let boxes = items.sweep.islands.layout.boxes;
+                let mut ctx = items.sweep.context();
+                let mut run = Run {
+                    ctx: &mut ctx,
+                    boxes,
+                    space: &parent,
+                    table_mode: WritingMode::HorizontalTb,
+                    table_dir: style.direction,
+                    percent_basis: caption_basis,
+                    exclusions: ExclusionSpace::new(),
+                };
+                run.leaf_space(id, question.inline, padding, border, force_content)
+            };
+            items.answer(i, question.inline, question.block, &space, true);
+        }
+        emit(items, &parts, &self.out, &laid);
+        self.chosen = Some(self.out.inline_size);
+        self.parts = Some(parts);
+        Some(ItemSize {
+            block: self.out.block_size,
+            first: self.out.first_baseline,
+            last: self.out.last_baseline,
+        })
+    }
+}
+
+/// Write the table's records in document order: new ones for groups and rows, and a copy of the
+/// live range for a cell or a caption, with its parent and rectangle relative to its row.
+fn emit(items: &mut Items<'_, '_, '_>, parts: &TableParts, out: &TableOut, laid: &[CellPlan]) {
+    let start = items.start;
+    let table = items.parent;
+    let children = items.children;
+    let live: &[Option<Nested>] = items.live;
+    let shifts = cell_shifts(items, parts, laid, out);
+    let sweep = &mut *items.sweep;
+    let mut order: Vec<usize> = (0..parts.items.len()).collect();
+    order.sort_by_key(|&i| parts.order[i]);
+    let table_node = sweep.records.blocks.get(table).map(|b| b.node);
+    let rects = &out.rects;
+    let mut index = vec![u32::MAX; parts.items.len()];
+    let mut ends = vec![0u32; parts.items.len()];
+    let mut sorted = std::mem::take(&mut sweep.work.sorted);
+    sorted.blocks.clear();
+    sorted.paragraphs.clear();
+    sorted.positioned.clear();
+    let mut rows_of = vec![usize::MAX; parts.items.len()];
+    for &i in &order {
+        let rect = rects.get(i).copied().unwrap_or_default();
+        let kind = parts.kinds[i];
+        if kind == "row" || kind == "group" {
+            let child = children[i];
+            let Some(node) = child.node.node_id.or(table_node) else {
+                continue;
+            };
+            let (parent, origin) = if kind == "group" {
+                (table, PhysicalRect::default())
+            } else {
+                let group = parts
+                    .rows
+                    .iter()
+                    .find(|row| row.item == i)
+                    .and_then(|row| row.group);
+                match group {
+                    Some(g) if index[g] != u32::MAX => {
+                        (index[g], rects.get(g).copied().unwrap_or_default())
+                    }
+                    _ => (table, PhysicalRect::default()),
+                }
+            };
+            let record = start.block + sorted.blocks.len() as u32;
+            index[i] = record;
+            ends[i] = record + 1;
+            sorted.blocks.push(BlockRecord {
+                node,
+                parent,
+                end: record + 1,
+                flags: 0,
+                x: rect.x - origin.x,
+                y: rect.y - origin.y,
+                width: rect.width,
+                height: rect.height,
+                first_baseline: NO_BASELINE,
+                last_baseline: NO_BASELINE,
+                margin_top: 0.0,
+                margin_bottom: 0.0,
+                reach_top: 0.0,
+                reach_bottom: rect.height,
+                key: [0; 2],
+            });
+            continue;
+        }
+        let Some(live) = live[i].as_ref() else {
+            continue;
+        };
+        let base = start.block + sorted.blocks.len() as u32;
+        let paragraph = start.paragraph + sorted.paragraphs.len() as u32;
+        let at = sorted.blocks.len();
+        if sweep
+            .records
+            .copy(live, base, paragraph, &mut sorted)
+            .is_none()
+        {
+            break;
+        }
+        index[i] = base;
+        ends[i] = base + (live.end.block - live.start.block);
+        let (parent, origin) = if kind == "cell" {
+            let row_item = parts
+                .cells
+                .iter()
+                .find(|c| c.item == i)
+                .and_then(|c| parts.rows.get(c.row))
+                .map(|row| row.item)
+                .unwrap_or(usize::MAX);
+            rows_of[i] = row_item;
+            match (row_item < parts.items.len()).then(|| index[row_item]) {
+                Some(parent) if parent != u32::MAX => {
+                    (parent, rects.get(row_item).copied().unwrap_or_default())
+                }
+                _ => (table, PhysicalRect::default()),
+            }
+        } else {
+            (table, PhysicalRect::default())
+        };
+        let shift_y = shifts.get(i).copied().unwrap_or(0.0);
+        if let Some(root) = sorted.blocks.get_mut(at) {
+            root.parent = parent;
+            root.x = rect.x - origin.x;
+            root.y = rect.y - origin.y + shift_y;
+            root.width = rect.width;
+            root.height = rect.height;
+            root.reach_bottom = root.reach_bottom.max(rect.height);
+            if shift_y != 0.0 {
+                for block in sorted.blocks[at + 1..].iter_mut() {
+                    block.y += shift_y;
+                }
+            }
+        }
+        if kind == "cell" {
+            let row_item = rows_of[i];
+            if row_item < parts.items.len() && ends[i] > ends[row_item] {
+                ends[row_item] = ends[i];
+            }
+        }
+    }
+    for row in &parts.rows {
+        if let Some(group) = row.group {
+            let end = ends[row.item].max(ends[group]);
+            if end > ends[group] {
+                ends[group] = end;
+            }
+        }
+    }
+    for (i, kind) in parts.kinds.iter().enumerate() {
+        if *kind == "row" || *kind == "group" {
+            if index[i] == u32::MAX {
+                continue;
+            }
+            let at = (index[i] - start.block) as usize;
+            if let Some(record) = sorted.blocks.get_mut(at) {
+                record.end = ends[i];
+            }
+        }
+    }
+    sweep.records.rollback(start);
+    for block in sorted.blocks.drain(..) {
+        sweep.records.blocks.push(block);
+    }
+    for text in sorted.paragraphs.drain(..) {
+        sweep.records.paragraphs.push(text);
+    }
+    sweep.records.positioned.append(&mut sorted.positioned);
+    sweep.work.sorted = sorted;
+}
+
+/// How far the content of each cell moves inside it for `vertical-align`.
+fn cell_shifts(
+    items: &Items<'_, '_, '_>,
+    parts: &TableParts,
+    laid: &[CellPlan],
+    out: &TableOut,
+) -> Vec<f32> {
+    let mut shifts = vec![0.0f32; parts.items.len()];
+    let mut baseline_of = vec![0.0f32; parts.items.len()];
+    let mut row_baseline: Vec<f32> = Vec::new();
+    for cell in &parts.cells {
+        let Some(live) = items.live[cell.item].as_ref() else {
+            continue;
+        };
+        let Some(root) = items.sweep.records.blocks.get(live.start.block) else {
+            continue;
+        };
+        let Some(plan) = laid.get(cell.item) else {
+            continue;
+        };
+        let (p, b) = (plan.padding, plan.border);
+        let pb = p[0] + p[2] + b[0] + b[2];
+        let natural = (root.height - pb).max(0.0);
+        let baseline = if root.first_baseline.is_nan() {
+            (natural - (b[2] + p[2])).max(b[0] + p[0])
+        } else {
+            root.first_baseline
+        };
+        baseline_of[cell.item] = baseline;
+        let h = out.rects.get(cell.item).map_or(0.0, |r| r.height);
+        let content_h = (h - pb).max(0.0);
+        let style = items.children[cell.item].style;
+        shifts[cell.item] = match style.vertical_align {
+            VerticalAlign::Middle => (content_h - natural).max(0.0) / 2.0,
+            VerticalAlign::Bottom => (content_h - natural).max(0.0),
+            VerticalAlign::Top => 0.0,
+            _ => f32::NAN,
+        };
+        if row_baseline.len() <= cell.row {
+            row_baseline.resize(cell.row + 1, 0.0);
+        }
+        if shifts[cell.item].is_nan() {
+            row_baseline[cell.row] = row_baseline[cell.row].max(baseline);
+        }
+    }
+    for cell in &parts.cells {
+        if shifts[cell.item].is_nan() {
+            shifts[cell.item] = row_baseline[cell.row] - baseline_of[cell.item];
+        }
+    }
+    shifts
+}
+
