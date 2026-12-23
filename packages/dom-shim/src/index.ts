@@ -22,6 +22,7 @@ import { installCurrentScriptHook } from "./current-script.js";
 import { initState } from "./state.js";
 import { installFastpath } from "./fastpath.js";
 import { fileInputFiles, fileInputLists } from "./file-input.js";
+import { markPageProxy } from "./page-proxy-hooks.js";
 
 import {
   cdpMutations,
@@ -373,6 +374,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
         return undefined;
       },
     });
+    markPageProxy(proxy);
     if (isForm) registerFormProxy(proxy, node);
     return proxy;
   }

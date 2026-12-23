@@ -8,6 +8,7 @@ import type { KsAttributeNamespace } from "../../../core/pkg/kitesurf_core";
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import { makeStyleDeclaration, type StyleDeclarationBackend } from "../style-declaration.js";
+import { markPageProxy } from "../page-proxy-hooks.js";
 import type { EventHandlerName } from "../event-handler-names.js";
 import type { AttrCls as AttrImpl, DOMTokenListCls, DocumentFragmentImpl } from "../collections.js";
 import {
@@ -3167,7 +3168,7 @@ class Element extends NodeBase implements Idl.Element {
     const backing: Record<string, string> = Object.create(
       DSM && DSM.prototype ? DSM.prototype : Object.prototype,
     );
-    return new Proxy(backing, {
+    const proxy = new Proxy(backing, {
       get(t, prop, receiver) {
         if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
           const v = target.getAttribute("data-" + camelToDash(prop));
@@ -3212,6 +3213,7 @@ class Element extends NodeBase implements Idl.Element {
         };
       },
     });
+    return markPageProxy(proxy);
   }
   // Fires blur, focusout, focus, then focusin. Limitation: this does not check whether
   // the element can take focus or scroll it into view.

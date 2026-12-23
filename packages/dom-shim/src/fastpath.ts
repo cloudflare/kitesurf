@@ -16,6 +16,7 @@ import {
 import { ELEMENT_NODE } from "./constants.js";
 import { Element } from "./element/index.js";
 import { makeStaticNodeList } from "./collections.js";
+import { isPageProxy } from "./page-proxy-hooks.js";
 
 const gopd = Object.getOwnPropertyDescriptor;
 const getProto = Object.getPrototypeOf;
@@ -92,6 +93,7 @@ function findHolder(
   let o: object | null = root;
   let guard = 0;
   while (o && guard++ < MAX_PROTOTYPE_CHAIN_HOPS) {
+    if (isPageProxy(o)) return null;
     const desc = gopd(o, prop);
     if (desc) return { holder: o, desc };
     o = getProto(o);

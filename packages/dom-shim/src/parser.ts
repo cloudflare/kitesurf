@@ -33,6 +33,7 @@ import { ksSpan } from "./otel.js";
 import { validateXMLName, validateAndExtract, XML_NS, XMLNS_NS } from "./util/validation.js";
 import { camelToDash } from "./util/strings.js";
 import { DOMImplementationCls } from "./document.js";
+import { markPageProxy } from "./page-proxy-hooks.js";
 import { inlineStyleOf } from "./element/element.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
 import {
@@ -365,7 +366,7 @@ class ParsedElement {
   }
   get dataset(): Record<string, string | undefined> {
     const element = this;
-    return new Proxy(Object.create(null), {
+    const proxy = new Proxy(Object.create(null), {
       get(_target, property) {
         if (typeof property !== "string") return undefined;
         return element.getAttribute("data-" + camelToDash(property)) ?? undefined;
@@ -376,6 +377,7 @@ class ParsedElement {
         );
       },
     });
+    return markPageProxy(proxy);
   }
   get classList(): string[] & { contains(token: string): boolean } {
     const cls = this.className;

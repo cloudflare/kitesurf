@@ -10,6 +10,7 @@ const __ksWeakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
 const __ksMapGet = Function.prototype.call.bind(Map.prototype.get);
 const __ksMapSet = Function.prototype.call.bind(Map.prototype.set);
 const __ksMapClear = Function.prototype.call.bind(Map.prototype.clear);
+const __ksOwnDescriptor = Object.getOwnPropertyDescriptor;
 function __ks_bridge_id(map, value) {
   const id = __ksWeakMapGet(map, value);
   return id === undefined ? -1 : id;
@@ -41,6 +42,23 @@ function __ks_bridge_classify(proxies, intrinsics, handles, value) {
 const __ksPageProxies = new WeakSet();
 const __ksIsPageProxy = Function.prototype.call.bind(WeakSet.prototype.has, __ksPageProxies);
 const __ksAddPageProxy = Function.prototype.call.bind(WeakSet.prototype.add, __ksPageProxies);
+const __ksPageProxyHookKey = Symbol.for("kitesurf.bridge.pageProxies");
+const __ksPageProxyHooks = Object.freeze({
+  mark(proxy) {
+    __ksAddPageProxy(proxy);
+  },
+  isProxy(value) {
+    return __ksIsPageProxy(value);
+  },
+});
+try {
+  __ksReflectDefine(globalThis, __ksPageProxyHookKey, {
+    value: __ksPageProxyHooks,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+} catch {}
 export function __ks_wrap_proxy_constructor(NativeProxy) {
   const revocable = NativeProxy.revocable;
   const wrapped = new NativeProxy(NativeProxy, {
@@ -79,7 +97,6 @@ function __ks_bridge_runs_traps(target, inherited) {
     if (target === null) return false;
   }
 }
-const __ksOwnDescriptor = Object.getOwnPropertyDescriptor;
 let __ksReadFlags = 0;
 function __ks_bridge_own_flags(target, key) {
   if (__ksIsPageProxy(target)) return 0;
@@ -95,6 +112,17 @@ function __ks_bridge_own_flags(target, key) {
     );
   } catch {
     return 0;
+  }
+}
+function __ks_bridge_gopd(target, key) {
+  return __ksOwnDescriptor(target, key);
+}
+function __ks_bridge_has_own(target, key) {
+  if (__ksIsPageProxy(target)) return true;
+  try {
+    return __ksOwnDescriptor(target, key) !== undefined;
+  } catch {
+    return true;
   }
 }
 function __ks_bridge_get(target, key, receiver, hasReceiver, wantsFlags) {

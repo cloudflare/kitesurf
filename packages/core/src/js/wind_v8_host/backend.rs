@@ -241,13 +241,13 @@ fn field_js(desc: &JsValue, name: &'static LocalKey<JsValue>) -> Option<JsValue>
 }
 
 fn own_descriptor(target: &JsValue, key: &JsValue) -> Result<Option<JsValue>, JsValue> {
-    let Some(object) = js_object(target) else {
+    if js_object(target).is_none() {
         return Ok(None);
-    };
-    Reflect::get_own_property_descriptor(object, key).map(|desc| desc.is_object().then_some(desc))
+    }
+    glue::gopd(target, key).map(|desc| desc.is_object().then_some(desc))
 }
 
-struct ArmV8Ran;
+pub(super) struct ArmV8Ran;
 
 impl Drop for ArmV8Ran {
     fn drop(&mut self) {
@@ -262,6 +262,7 @@ fn get_v8_property(
     key: &JsValue,
     receiver: Option<&JsValue>,
 ) -> Result<JsValue, JsError> {
+    let _arm = ArmV8Ran;
     let value = {
         let _swap = VmSwap::enter_unchecked(vm, shared.clone());
         glue::get(target, key, receiver)
@@ -325,22 +326,22 @@ impl V8HostCallbacks for V8Host {
         let Some(key_js) = self.shared.borrow_mut().key_string(key_id) else {
             return Ok((Value::UNDEFINED, HostPropInfo::default()));
         };
+        let _arm = ArmV8Ran;
         let (value_js, mut info) = {
             let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             glue::get_with_info(&target, &key_js, recv_js.as_ref())
         };
         let value_js = read_result(vm, &self.shared, value_js)?;
-        if info.ran_js {
-            crate::js::wind_dom_fastpath::arm_v8_ran();
-        }
         let receiver = recv_js.as_ref().unwrap_or(&target);
         let value = self.property_value(vm, slot, receiver, &key, &value_js);
         if wind::vm::is_callable(vm, value) {
             if let Some(id) = value.as_object() {
-                let header = vm.heap.header(id);
-                if header.kind == wind::heap::ObjectKind::Host {
-                    info.is_fn = true;
-                    info.fn_slot = header.host_handle().raw();
+                if vm.heap.is_live(id) {
+                    let header = vm.heap.header(id);
+                    if header.kind == wind::heap::ObjectKind::Host {
+                        info.is_fn = true;
+                        info.fn_slot = header.host_handle().raw();
+                    }
                 }
                 info.leaseable = !info.ran_js;
             }
@@ -463,6 +464,7 @@ impl V8HostCallbacks for V8Host {
             }
         };
         let desc = {
+            let _arm = ArmV8Ran;
             let _swap = VmSwap::enter(vm, self.shared.clone());
             own_descriptor(&proto, &JsValue::from_str(key))
         };
@@ -604,6 +606,7 @@ impl V8HostCallbacks for V8Host {
         let Some(target) = self.value(slot) else {
             return false;
         };
+        let _arm = ArmV8Ran;
         glue::runs_traps(&target, true)
     }
 
@@ -630,6 +633,7 @@ impl V8HostCallbacks for V8Host {
                 ran_js: false,
             });
         };
+        let _arm = ArmV8Ran;
         let (keys, ran_js) = {
             let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             let keys = Reflect::own_keys(&target);
@@ -637,9 +641,6 @@ impl V8HostCallbacks for V8Host {
             (keys, ran_js)
         };
         let keys = keys.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))?;
-        if ran_js {
-            crate::js::wind_dom_fastpath::arm_v8_ran();
-        }
         let shared = self.shared.clone();
         let mut out = Vec::with_capacity(keys.length() as usize);
         for index in 0..keys.length() {
@@ -656,15 +657,13 @@ impl V8HostCallbacks for V8Host {
             });
         };
         let key_js = wind_key_value(vm, &self.shared, key);
+        let _arm = ArmV8Ran;
         let (desc, ran_js) = {
             let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             let desc = own_descriptor(&target, &key_js);
             let ran_js = glue::runs_traps(&target, false);
             (desc, ran_js)
         };
-        if ran_js {
-            crate::js::wind_dom_fastpath::arm_v8_ran();
-        }
         let desc = match desc {
             Ok(desc) => desc,
             Err(error) => return Err(v8_error_to_wind(vm, &self.shared, &error)),
@@ -792,6 +791,7 @@ impl V8HostCallbacks for V8Host {
         let Some(target) = self.value(slot) else {
             return Ok(false);
         };
+        let _arm = ArmV8Ran;
         let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
         Ok(js_sys::Array::is_array(&target))
     }
@@ -858,7 +858,16 @@ impl V8HostCallbacks for V8Host {
 
     fn dom_fast_get(&mut self, vm: &mut Vm, slot: u32, key_id: u32) -> Option<Value> {
         let key = self.shared.borrow().fast_key(key_id)?;
+        let target = self.value(slot)?;
+        let key_js = self.shared.borrow_mut().key_string(key_id)?;
         let shared = self.shared.clone();
+        let shadowed = {
+            let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+            glue::has_own(&target, &key_js)
+        };
+        if shadowed {
+            return None;
+        }
         super::dom::with_shared(shared, || {
             crate::js::wind_dom_fastpath::try_fast_get(vm, HostHandle::new(slot), &key)
         })
@@ -882,7 +891,16 @@ impl V8HostCallbacks for V8Host {
         }
         let slot = header.host_handle().raw();
         let handle = HostHandle::new(slot);
+        let target = self.value(slot)?;
+        let key_js = self.shared.borrow_mut().key_string(key_id)?;
         let shared = self.shared.clone();
+        let shadowed = {
+            let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+            glue::has_own(&target, &key_js)
+        };
+        if shadowed {
+            return None;
+        }
         super::dom::with_shared(shared, || {
             crate::js::wind_dom_fastpath::try_fast_call(vm, handle, &key, args)
         })
@@ -954,6 +972,7 @@ impl V8HostCallbacks for V8Host {
             return false;
         }
         vm.push_host_microtask(job);
+        let _arm = ArmV8Ran;
         let result = {
             let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             queue.call1(&JsValue::UNDEFINED, &callback)

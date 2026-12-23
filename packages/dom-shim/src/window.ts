@@ -8,6 +8,7 @@
 // Named-globals helpers live at module scope.
 
 import { makeStyleDeclaration, type StyleDeclarationBackend } from "./style-declaration.js";
+import { markPageProxy } from "./page-proxy-hooks.js";
 import {
   ksGlobal,
   ksGlobalByKey,
@@ -1490,6 +1491,7 @@ function buildWindow(document: DocumentImpl) {
     },
   });
 
+  markPageProxy(window);
   setWindowObj(windowObj);
   setWindowProxy(window);
 

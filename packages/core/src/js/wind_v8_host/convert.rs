@@ -301,15 +301,14 @@ pub(crate) fn host_object_value(
     let raw = shared.borrow_mut().intern(value);
     let cached = shared.borrow().wind_objs.get(&raw).copied();
     if let Some(id) = cached {
-        let header = vm.heap.header(id);
-        if vm.heap.is_live(id)
-            && header.kind == wind::heap::ObjectKind::Host
-            && header.host_handle().raw() == raw
-        {
-            if !callable && header.proto.is_none() {
-                attach_host_proto(vm, shared, value, id);
+        if vm.heap.is_live(id) {
+            let header = vm.heap.header(id);
+            if header.kind == wind::heap::ObjectKind::Host && header.host_handle().raw() == raw {
+                if !callable && header.proto.is_none() {
+                    attach_host_proto(vm, shared, value, id);
+                }
+                return Value::from_object(id);
             }
-            return Value::from_object(id);
         }
     }
     let wrapper = vm.alloc_host_object(HostHandle::new(raw), callable);
@@ -360,9 +359,11 @@ fn known_host_object(vm: &Vm, shared: &SharedRef, raw: u32) -> Option<Value> {
     let state = shared.borrow();
     state.entries.get(raw as usize)?.as_ref()?;
     let id = state.wind_objs.get(&raw).copied()?;
+    if !vm.heap.is_live(id) {
+        return None;
+    }
     let header = vm.heap.header(id);
-    let known = vm.heap.is_live(id)
-        && header.kind == wind::heap::ObjectKind::Host
+    let known = header.kind == wind::heap::ObjectKind::Host
         && header.host_handle().raw() == raw
         && (header.proto.is_some() || header.flags & wind::heap::FLAG_CALLABLE != 0);
     known.then(|| Value::from_object(id))
@@ -473,6 +474,9 @@ fn wind_fast_to_v8(vm: &mut Vm, shared: &SharedRef, value: Value) -> Option<JsVa
         return Some(wind_bigint_to_v8(vm, id));
     }
     let id = value.as_object()?;
+    if !vm.heap.is_live(id) {
+        return None;
+    }
     let header = vm.heap.header(id);
     if header.kind != wind::heap::ObjectKind::Host {
         return None;
@@ -494,6 +498,9 @@ pub(super) fn wind_to_v8_in(
     let Some(id) = value.as_object() else {
         return JsValue::UNDEFINED;
     };
+    if !vm.heap.is_live(id) {
+        return JsValue::UNDEFINED;
+    }
     let kind = vm.heap.header(id).kind;
     if kind == wind::heap::ObjectKind::Date {
         let ms = f64::from_bits(vm.heap.header(id).payload);
@@ -602,13 +609,6 @@ where
     .into_js_value()
 }
 
-fn make_closure1<F>(f: F) -> JsValue
-where
-    F: Fn(JsValue) -> JsValue + 'static,
-{
-    Closure::<dyn Fn(JsValue) -> JsValue>::own_aborting(f).into_js_value()
-}
-
 pub(super) fn set_trap(handler: &Object, name: &str, trap: &JsValue) {
     let _ = Reflect::set(handler, &JsValue::from_str(name), trap);
 }
@@ -667,9 +667,9 @@ fn ensure_proxy_handler(shared: &SharedRef) -> JsValue {
     let s = shared.clone();
     let delete = make_fallible_closure2(move |t, k| proxy_traps::proxy_delete_property(&s, &t, &k));
     let s = shared.clone();
-    let is_ext = make_closure1(move |t| proxy_traps::proxy_is_extensible(&s, &t));
+    let is_ext = make_fallible_closure1(move |t| proxy_traps::proxy_is_extensible(&s, &t));
     let s = shared.clone();
-    let prev_ext = make_closure1(move |t| proxy_traps::proxy_prevent_extensions(&s, &t));
+    let prev_ext = make_fallible_closure1(move |t| proxy_traps::proxy_prevent_extensions(&s, &t));
     let s = shared.clone();
     let get_proto = make_fallible_closure1(move |t| proxy_get_proto(&s, &t));
     let s = shared.clone();
@@ -768,6 +768,9 @@ fn proxy_get_named(shared: &SharedRef, id: u32, n: u32) -> Result<JsValue, JsVal
 
 fn v8_intrinsic_constructor(vm: &Vm, value: Value) -> Option<JsValue> {
     let id = value.as_object()?;
+    if !vm.heap.is_live(id) {
+        return None;
+    }
     if vm.heap.kind_of(id) != wind::heap::ObjectKind::NativeFn {
         return None;
     }
@@ -842,7 +845,7 @@ fn proxy_set(
                 )
                 .map(|result| result.and_then(|value| value.as_bool()).unwrap_or(false))
             } else {
-                Ok(proxy_traps::set_with_v8_receiver(
+                proxy_traps::set_with_v8_receiver(
                     vm,
                     host,
                     shared,
@@ -853,7 +856,7 @@ fn proxy_set(
                     val_wind,
                     receiver,
                     receiver_wind,
-                ))
+                )
             }
         } else {
             proxy_traps::reflect_call(vm, host, "set", &[value, key_wind, val_wind, receiver_wind])

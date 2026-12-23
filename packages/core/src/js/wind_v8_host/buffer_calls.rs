@@ -10,7 +10,7 @@ use wind::host::{BufferViewSpec, HostHandle};
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
-use super::backend::{enter_crossing, js_error_from_v8, v8_error_to_wind};
+use super::backend::{ArmV8Ran, enter_crossing, js_error_from_v8, v8_error_to_wind};
 use super::buffers::BinaryIntrinsics;
 use super::convert::{v8_to_wind, wind_to_v8};
 use super::handles::SharedRef;
@@ -81,6 +81,7 @@ pub(crate) fn host_buffer_op(
     args: &[Value],
 ) -> Option<Result<Value, JsError>> {
     let intrinsics = shared.borrow().binary.intrinsics.clone()?;
+    let _arm = ArmV8Ran;
     let buffer = match shared.borrow().lookup(handle.raw()) {
         Some(value) => value,
         None => return Some(Err(type_error("missing host buffer"))),

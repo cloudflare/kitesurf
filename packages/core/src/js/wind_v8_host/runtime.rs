@@ -335,6 +335,9 @@ enum WaitKind {
 }
 
 fn host_promise(vm: &Vm, shared: &SharedRef, id: wind::value::ObjectId) -> Option<JsValue> {
+    if !vm.heap.is_live(id) {
+        return None;
+    }
     let raw = vm.heap.header(id).host_handle().raw();
     let stored = shared.borrow().lookup(raw)?;
     stored.is_instance_of::<Promise>().then_some(stored)
@@ -347,6 +350,9 @@ fn wait_kind(
     value: Value,
 ) -> Option<WaitKind> {
     let id = value.as_object()?;
+    if !vm.heap.is_live(id) {
+        return None;
+    }
     if vm.heap.kind_of(id) == wind::heap::ObjectKind::Host {
         if let Some(promise) = host_promise(vm, shared, id) {
             return Some(WaitKind::V8(promise));

@@ -5,6 +5,7 @@
 // Implements CSS Typed OM values, property maps, and style-value conversion.
 
 import type * as Idl from "./idl/types.generated.js";
+import { markPageProxy } from "./page-proxy-hooks.js";
 import { opts } from "./state.js";
 
 const NUMERIC_TYPES = [
@@ -2401,6 +2402,7 @@ export class CSSTransformValue extends CSSStyleValue implements Idl.CSSTransform
         return Reflect.getOwnPropertyDescriptor(target, property);
       },
     });
+    markPageProxy(proxy);
     transformComponents.set(proxy, values);
     return proxy;
   }

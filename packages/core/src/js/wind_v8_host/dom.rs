@@ -119,15 +119,18 @@ impl DomSource {
         self.with_doc(|doc| run(doc, internal))
     }
 
-    fn brand_handle(&self, handle: HostHandle) -> i32 {
+    fn brand_handle(&self, vm: &mut Vm, handle: HostHandle) -> i32 {
         let Some(shared) = current_shared() else {
             return -1;
         };
         let Some(object) = shared.borrow().lookup(handle.raw()) else {
             return -1;
         };
-        self.brand
-            .call1(&JsValue::NULL, &object)
+        let outcome = {
+            let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+            self.brand.call1(&JsValue::NULL, &object)
+        };
+        outcome
             .ok()
             .and_then(|value| value.as_f64())
             .map(|value| value as i32)
@@ -255,13 +258,20 @@ fn sibling_of(doc: &HtmlDocument, nid: NodeId, next: bool) -> Option<Option<Node
 }
 
 impl crate::js::wind_dom_fastpath::FastPathSource for DomSource {
-    fn brand(&mut self, handle: HostHandle) -> i32 {
-        self.brand_handle(handle)
+    fn brand(&mut self, vm: &mut Vm, handle: HostHandle) -> i32 {
+        self.brand_handle(vm, handle)
     }
 
-    fn revalidate(&mut self, op: u8) -> u32 {
-        self.revalidate
-            .call1(&JsValue::NULL, &JsValue::from_f64(f64::from(op)))
+    fn revalidate(&mut self, vm: &mut Vm, op: u8) -> u32 {
+        let Some(shared) = current_shared() else {
+            return u32::MAX;
+        };
+        let outcome = {
+            let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+            self.revalidate
+                .call1(&JsValue::NULL, &JsValue::from_f64(f64::from(op)))
+        };
+        outcome
             .ok()
             .and_then(|value| value.as_f64())
             .map(|value| value as u32)
@@ -311,19 +321,24 @@ impl crate::js::wind_dom_fastpath::FastPathSource for DomSource {
     fn wrap_node(&mut self, vm: &mut Vm, node: u32) -> Option<Value> {
         let shared = current_shared()?;
         let id = JsValue::from_f64(f64::from(node));
-        let minted = self.peek.as_ref().and_then(|peek| {
-            peek.call1(&JsValue::NULL, &id)
-                .ok()
-                .filter(JsValue::is_object)
-        });
+        let minted = match self.peek.as_ref() {
+            Some(peek) => {
+                let outcome = {
+                    let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+                    peek.call1(&JsValue::NULL, &id)
+                };
+                outcome.ok().filter(JsValue::is_object)
+            }
+            None => None,
+        };
         let v8 = match minted {
             Some(value) => value,
             None => {
-                let _swap = VmSwap::enter_unchecked(vm, shared.clone());
-                self.wrapper
-                    .call1(&JsValue::NULL, &id)
-                    .ok()
-                    .filter(JsValue::is_object)?
+                let outcome = {
+                    let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+                    self.wrapper.call1(&JsValue::NULL, &id)
+                };
+                outcome.ok().filter(JsValue::is_object)?
             }
         };
         Some(v8_to_wind(vm, &shared, &v8))

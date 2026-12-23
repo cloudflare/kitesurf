@@ -52,9 +52,9 @@ const DOCUMENT_NID: u32 = 0;
 /// Reads return `None` when the source cannot answer certainly.
 pub trait FastPathSource {
     /// Returns the node id branded by `handle`, or a negative non-node verdict.
-    fn brand(&mut self, handle: HostHandle) -> i32;
+    fn brand(&mut self, vm: &mut Vm, handle: HostHandle) -> i32;
     /// Revalidates `op` and returns the deopt mask for its watched properties.
-    fn revalidate(&mut self, _op: u8) -> u32 {
+    fn revalidate(&mut self, _vm: &mut Vm, _op: u8) -> u32 {
         0
     }
     /// Returns the DOM node type, or `None` when the node is gone.
@@ -196,6 +196,11 @@ pub fn arm_v8_ran() {
     }
 }
 
+/// Returns the epoch that changes whenever host code may have run.
+pub(crate) fn fastpath_epoch() -> u64 {
+    EPOCH.with(Cell::get)
+}
+
 /// Returns the cached brand verdict for `handle` in the realm `realm_id`.
 #[inline]
 pub fn brand_verdict(realm_id: usize, handle: HostHandle) -> Option<i32> {
@@ -259,14 +264,16 @@ fn op_for_key(key: &str) -> Option<u8> {
     })
 }
 
-fn brand_check(handle: HostHandle) -> i32 {
+fn brand_check(vm: &mut Vm, handle: HostHandle) -> i32 {
     let realm = current_realm();
     let verdict = {
         let mut guard = BindingGuard::take();
         match guard.source.as_mut() {
             Some(source) => {
                 STAT_BRANDS.with(|count| count.set(count.get() + 1));
-                Some(source.brand(handle))
+                let verdict = source.brand(vm, handle);
+                arm_v8_ran();
+                Some(verdict)
             }
             None => None,
         }
@@ -280,25 +287,29 @@ fn brand_check(handle: HostHandle) -> i32 {
     verdict
 }
 
-fn revalidate(op: u8) -> Option<u32> {
+fn revalidate(vm: &mut Vm, op: u8) -> Option<u32> {
     STAT_REVALIDATIONS.with(|count| count.set(count.get() + 1));
     let mask = {
         let mut guard = BindingGuard::take();
-        guard.source.as_mut()?.revalidate(op)
+        let source = guard.source.as_mut()?;
+        let mask = source.revalidate(vm, op);
+        arm_v8_ran();
+        mask
     };
     DEOPT_MASK.with(|deopt| deopt.set(deopt.get() | mask));
     Some(mask)
 }
 
-fn ensure_valid(op: u8) -> bool {
+fn ensure_valid(vm: &mut Vm, op: u8) -> bool {
     let epoch = EPOCH.with(Cell::get);
     let valid = OP_EPOCH.with(|epochs| epochs.borrow()[op as usize] == epoch);
     if valid {
         return true;
     }
-    if revalidate(op).is_none() {
+    if revalidate(vm, op).is_none() {
         return false;
     }
+    let epoch = EPOCH.with(Cell::get);
     OP_EPOCH.with(|epochs| epochs.borrow_mut()[op as usize] = epoch);
     true
 }
@@ -331,20 +342,20 @@ fn with_source<R>(f: impl FnOnce(&mut dyn FastPathSource) -> R) -> Option<R> {
     Some(f(source.as_mut()))
 }
 
-fn node_for(handle: HostHandle) -> Option<u32> {
+fn node_for(vm: &mut Vm, handle: HostHandle) -> Option<u32> {
     let verdict = match brand_verdict(current_realm(), handle) {
         Some(verdict) => verdict,
-        None => brand_check(handle),
+        None => brand_check(vm, handle),
     };
     (verdict >= 0).then_some(verdict as u32)
 }
 
-fn resolve_node_op(handle: HostHandle, op: u8) -> Option<u32> {
-    let nid = node_for(handle)?;
+fn resolve_node_op(vm: &mut Vm, handle: HostHandle, op: u8) -> Option<u32> {
+    let nid = node_for(vm, handle)?;
     if nid == DOCUMENT_NID {
         return None;
     }
-    if !ensure_valid(op) || deopted(op) || is_special(nid) {
+    if !ensure_valid(vm, op) || deopted(op) || is_special(nid) {
         return None;
     }
     Some(nid)
@@ -361,7 +372,11 @@ fn string_value(heap: &mut Heap, text: &str) -> Value {
 }
 
 fn mint_node(vm: &mut Vm, node: u32) -> Option<Value> {
-    with_source(|source| source.wrap_node(vm, node)).flatten()
+    let out = with_source(|source| source.wrap_node(vm, node));
+    if out.is_some() {
+        arm_v8_ran();
+    }
+    out.flatten()
 }
 
 fn read_parent(vm: &mut Vm, nid: u32, op: u8) -> Option<Value> {
@@ -499,13 +514,13 @@ fn read_document_part(vm: &mut Vm, op: u8) -> Option<Value> {
 }
 
 fn fast_get_inner(vm: &mut Vm, handle: HostHandle, key: &str) -> Option<Value> {
-    let nid = node_for(handle)?;
+    let nid = node_for(vm, handle)?;
     let op = if nid == DOCUMENT_NID {
         doc_op_for_key(key)?
     } else {
         op_for_key(key)?
     };
-    if !ensure_valid(op) || deopted(op) || (nid != DOCUMENT_NID && is_special(nid)) {
+    if !ensure_valid(vm, op) || deopted(op) || (nid != DOCUMENT_NID && is_special(nid)) {
         return None;
     }
     let value = read_property(vm, nid, op)?;
@@ -532,7 +547,7 @@ pub fn try_fast_get_attribute(vm: &mut Vm, handle: HostHandle, name: &str) -> Op
 }
 
 fn attribute_get_inner(vm: &mut Vm, handle: HostHandle, name: &str) -> Option<Value> {
-    let nid = resolve_node_op(handle, OP_GET_ATTRIBUTE)?;
+    let nid = resolve_node_op(vm, handle, OP_GET_ATTRIBUTE)?;
     let found = with_source(|source| source.attribute(nid, name)).flatten()?;
     count_hit(OP_GET_ATTRIBUTE);
     Some(match found {
@@ -542,16 +557,16 @@ fn attribute_get_inner(vm: &mut Vm, handle: HostHandle, name: &str) -> Option<Va
 }
 
 /// Reads `hasAttribute(name)` for a bound node.
-pub fn try_fast_has_attribute(handle: HostHandle, name: &str) -> Option<bool> {
-    let out = attribute_has_inner(handle, name);
+pub fn try_fast_has_attribute(vm: &mut Vm, handle: HostHandle, name: &str) -> Option<bool> {
+    let out = attribute_has_inner(vm, handle, name);
     if out.is_none() {
         count_fallback();
     }
     out
 }
 
-fn attribute_has_inner(handle: HostHandle, name: &str) -> Option<bool> {
-    let nid = resolve_node_op(handle, OP_HAS_ATTRIBUTE)?;
+fn attribute_has_inner(vm: &mut Vm, handle: HostHandle, name: &str) -> Option<bool> {
+    let nid = resolve_node_op(vm, handle, OP_HAS_ATTRIBUTE)?;
     let found = with_source(|source| source.attribute(nid, name)).flatten()?;
     count_hit(OP_HAS_ATTRIBUTE);
     Some(found.is_some())
@@ -637,13 +652,13 @@ fn contains_walk(source: &mut dyn FastPathSource, root: u32, start: u32) -> Opti
 
 fn read_contains(vm: &mut Vm, handle: HostHandle, args: &[Value]) -> Option<Value> {
     let arg = *args.first()?;
-    let nid = resolve_node_op(handle, OP_CONTAINS)?;
+    let nid = resolve_node_op(vm, handle, OP_CONTAINS)?;
     if arg.is_nullish() {
         count_hit(OP_CONTAINS);
         return Some(Value::FALSE);
     }
     let other = host_handle_of(vm, arg)?;
-    let verdict = brand_verdict(current_realm(), other).unwrap_or_else(|| brand_check(other));
+    let verdict = brand_verdict(current_realm(), other).unwrap_or_else(|| brand_check(vm, other));
     if verdict < 0 {
         return None;
     }
@@ -657,10 +672,10 @@ fn read_contains(vm: &mut Vm, handle: HostHandle, args: &[Value]) -> Option<Valu
 }
 
 fn read_get_element_by_id(vm: &mut Vm, handle: HostHandle, id: &str) -> Option<Value> {
-    if node_for(handle)? != DOCUMENT_NID {
+    if node_for(vm, handle)? != DOCUMENT_NID {
         return None;
     }
-    if !ensure_valid(OP_DOC_GET_ELEMENT_BY_ID) || deopted(OP_DOC_GET_ELEMENT_BY_ID) {
+    if !ensure_valid(vm, OP_DOC_GET_ELEMENT_BY_ID) || deopted(OP_DOC_GET_ELEMENT_BY_ID) {
         return None;
     }
     let found = if id.is_empty() {
@@ -707,7 +722,7 @@ pub fn try_fast_call(vm: &mut Vm, handle: HostHandle, key: &str, args: &[Value])
             }
         },
         "hasAttribute" => match arg_string(vm, args) {
-            Some(name) => try_fast_has_attribute(handle, &name).map(|found| {
+            Some(name) => try_fast_has_attribute(vm, handle, &name).map(|found| {
                 if found {
                     Value::TRUE
                 } else {
@@ -758,22 +773,22 @@ mod tests {
     }
 
     impl FastPathSource for FakeDoc {
-        fn brand(&mut self, handle: HostHandle) -> i32 {
+        fn brand(&mut self, vm: &mut Vm, handle: HostHandle) -> i32 {
             if self.reenter_brand {
                 self.reenter_brand = false;
                 self.reentered.set(true);
                 assert!(with_source(|_| ()).is_none());
-                assert_eq!(brand_check(HostHandle::new(77)), -1);
+                assert_eq!(brand_check(vm, HostHandle::new(77)), -1);
             }
             *self.brands.get(&handle.raw()).unwrap_or(&-1)
         }
 
-        fn revalidate(&mut self, op: u8) -> u32 {
+        fn revalidate(&mut self, vm: &mut Vm, op: u8) -> u32 {
             if self.reenter_revalidate {
                 self.reenter_revalidate = false;
                 self.reentered.set(true);
                 assert!(with_source(|_| ()).is_none());
-                assert!(revalidate(OP_TAG_NAME).is_none());
+                assert!(revalidate(vm, OP_TAG_NAME).is_none());
             }
             self.revalidations.push(op);
             self.deopt
@@ -921,8 +936,8 @@ mod tests {
             try_fast_get_attribute(&mut vm, h1, "missing").unwrap(),
             Value::NULL
         );
-        assert_eq!(try_fast_has_attribute(h1, "title"), Some(true));
-        assert_eq!(try_fast_has_attribute(h1, "missing"), Some(false));
+        assert_eq!(try_fast_has_attribute(&mut vm, h1, "title"), Some(true));
+        assert_eq!(try_fast_has_attribute(&mut vm, h1, "missing"), Some(false));
         assert_eq!(get_node(&mut vm, h1, "firstChild"), 11);
         assert_eq!(get_node(&mut vm, h1, "lastChild"), 11);
         assert_eq!(get_node(&mut vm, h2, "parentNode"), 10);

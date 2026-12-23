@@ -5,6 +5,7 @@
 // CSSStyleDeclaration is a Proxy over a bare target: prototype members route
 // to the backend, while CSS property names route to the handler.
 import type * as Idl from "./idl/types.generated.js";
+import { markPageProxy } from "./page-proxy-hooks.js";
 
 export interface StyleDeclarationBackend {
   cssText(): string;
@@ -124,6 +125,7 @@ export function makeStyleDeclaration(
       return false;
     },
   });
+  markPageProxy(proxy);
   backends.set(proxy, backend);
   backends.set(target, backend);
   return proxy;

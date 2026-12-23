@@ -5,6 +5,7 @@
 // Implements DOM collections, scoped query results, and the CSSOM wrappers used by the shim.
 
 import type * as Idl from "./idl/types.generated.js";
+import { markPageProxy } from "./page-proxy-hooks.js";
 import {
   CSSStyleDeclarationCls,
   makeStyleDeclaration,
@@ -373,6 +374,7 @@ function makeNodeList(
       return prop in t;
     },
   });
+  markPageProxy(proxy);
   nodeListGetters.set(target, memoGetList);
   nodeListGetters.set(proxy, memoGetList);
   return proxy;
@@ -1051,7 +1053,7 @@ function makeHtmlCollectionFromState(
     cachedNamesSeq: -1,
   };
   htmlCollectionStates.set(target, state);
-  const proxy = new Proxy(target, htmlCollectionHandler);
+  const proxy = markPageProxy(new Proxy(target, htmlCollectionHandler));
   state.proxy = proxy;
   htmlCollectionStates.set(proxy, state);
   return proxy;
@@ -4296,6 +4298,7 @@ function makeAdoptedStyleSheets(root?: ShadowRootImpl): AdoptedStyleSheets {
       },
     } satisfies ProxyHandler<Idl.CSSStyleSheet[]>),
   );
+  markPageProxy(proxy);
   return {
     sheets: proxy,
     hasSheets: () => arr.length > 0,
@@ -4384,6 +4387,7 @@ function makeStyleSheetList(): ItemList<CSSStyleSheetCtor> {
       return Reflect.getOwnPropertyDescriptor(t, prop);
     },
   });
+  markPageProxy(proxy);
   // SAFETY: item is installed on the proxied Array. Verified by cssom-rule-interfaces.e2e.test.ts.
   return proxy as ItemList<CSSStyleSheetCtor>;
 }
@@ -4504,7 +4508,7 @@ function makeDOMTokenList(
   supported?: ReadonlySet<string>,
 ): DOMTokenListCls {
   const target: DOMTokenListCls = Object.create(DOMTokenListCls.prototype);
-  const proxy = new Proxy(target, tokenListHandler);
+  const proxy = markPageProxy(new Proxy(target, tokenListHandler));
   // Both are registered: a prototype method runs on the proxy, and the
   // set trap runs the value setter on the target.
   const state: TokenListState = { el, attr, supported };
@@ -4714,6 +4718,7 @@ function makeNamedNodeMap(
       return Reflect.getOwnPropertyDescriptor(t, prop);
     },
   });
+  markPageProxy(proxy);
   // Prototype methods run with the proxy as `this`; internal code may
   // hold the target.
   namedNodeMapStates.set(target, state);

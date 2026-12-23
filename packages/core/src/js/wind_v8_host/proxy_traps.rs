@@ -14,6 +14,7 @@ use wind::vm::{
     own_property_keys, prevent_extensions,
 };
 
+use super::backend::v8_error_to_wind;
 use super::construct_result::result_to_v8;
 use super::convert::{
     global_value, key_to_wind, prop_named, proxy_value_for_target, v8_to_wind_in, wind_to_v8_in,
@@ -308,13 +309,13 @@ fn close_shell(
     shared: &SharedRef,
     value: Value,
     shell: &Object,
-) {
+) -> Result<(), JsError> {
     if !Reflect::is_extensible(shell).unwrap_or(false) {
-        return;
+        return Ok(());
     }
-    let keys = own_property_keys(vm, host, value).unwrap_or_default();
+    let keys = own_property_keys(vm, host, value)?;
     for key in keys {
-        let Some(desc) = get_own_property_desc(vm, host, value, key).ok().flatten() else {
+        let Some(desc) = get_own_property_desc(vm, host, value, key)? else {
             continue;
         };
         let key_js = wind_to_v8_in(vm, host, shared, key, 0);
@@ -324,6 +325,7 @@ fn close_shell(
         }
     }
     let _ = Reflect::prevent_extensions(shell);
+    Ok(())
 }
 
 fn prune_stale_shell_key(shell: &Object, key: &JsValue) {
@@ -347,16 +349,19 @@ fn call_v8_setter(
     setter: &JsValue,
     receiver: &JsValue,
     val: &JsValue,
-) -> bool {
+) -> Result<bool, JsError> {
     let Some(setter) = setter.dyn_ref::<Function>() else {
-        return false;
+        return Ok(false);
     };
     let args = Array::of1(val);
     let result = {
         let _swap = VmSwap::enter_unchecked(vm, shared.clone());
         Reflect::apply(setter, receiver, &args)
     };
-    result.is_ok()
+    crate::js::wind_dom_fastpath::arm_v8_ran();
+    result
+        .map(|_| true)
+        .map_err(|error| v8_error_to_wind(vm, shared, &error))
 }
 
 fn define_on_v8_receiver(
@@ -365,14 +370,19 @@ fn define_on_v8_receiver(
     receiver: &JsValue,
     key: &JsValue,
     val: &JsValue,
-) -> bool {
+) -> Result<bool, JsError> {
     if !v8_object(receiver) {
-        return false;
+        return Ok(false);
     }
     let existing = {
         let _swap = VmSwap::enter_unchecked(vm, shared.clone());
         let object: &Object = receiver.unchecked_ref();
-        Reflect::get_own_property_descriptor(object, key).unwrap_or(JsValue::UNDEFINED)
+        Reflect::get_own_property_descriptor(object, key)
+    };
+    crate::js::wind_dom_fastpath::arm_v8_ran();
+    let existing = match existing {
+        Ok(desc) => desc,
+        Err(error) => return Err(v8_error_to_wind(vm, shared, &error)),
     };
     if existing.is_object() {
         if Reflect::has(&existing, &JsValue::from_str("get")).unwrap_or(false)
@@ -382,7 +392,7 @@ fn define_on_v8_receiver(
             return call_v8_setter(vm, shared, &setter, receiver, val);
         }
         if !v8_desc_field(&existing, "writable").is_truthy() {
-            return false;
+            return Ok(false);
         }
         let value_descriptor = Object::new();
         let _ = Reflect::set(&value_descriptor, &JsValue::from_str("value"), val);
@@ -391,7 +401,8 @@ fn define_on_v8_receiver(
             let _swap = VmSwap::enter_unchecked(vm, shared.clone());
             Reflect::define_property(object, key, &value_descriptor)
         };
-        return result.unwrap_or(false);
+        crate::js::wind_dom_fastpath::arm_v8_ran();
+        return result.map_err(|error| v8_error_to_wind(vm, shared, &error));
     }
     let descriptor = Object::new();
     let _ = Reflect::set(&descriptor, &JsValue::from_str("value"), val);
@@ -411,7 +422,8 @@ fn define_on_v8_receiver(
         let _swap = VmSwap::enter_unchecked(vm, shared.clone());
         Reflect::define_property(object, key, &descriptor)
     };
-    result.unwrap_or(false)
+    crate::js::wind_dom_fastpath::arm_v8_ran();
+    result.map_err(|error| v8_error_to_wind(vm, shared, &error))
 }
 
 fn reflect_set_with_receiver(
@@ -421,13 +433,13 @@ fn reflect_set_with_receiver(
     key: &JsValue,
     val: &JsValue,
     receiver: &JsValue,
-) -> bool {
+) -> Result<bool, JsError> {
     let result = {
         let _swap = VmSwap::enter_unchecked(vm, shared.clone());
         Reflect::set_with_receiver(target, key, val, receiver)
     };
     crate::js::wind_dom_fastpath::arm_v8_ran();
-    result.unwrap_or(false)
+    result.map_err(|error| v8_error_to_wind(vm, shared, &error))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -442,38 +454,42 @@ pub(super) fn set_with_v8_receiver(
     val_wind: Value,
     receiver: &JsValue,
     receiver_wind: Value,
-) -> bool {
+) -> Result<bool, JsError> {
     let mut current = value.as_object();
     while let Some(id) = current {
+        if !vm.heap.is_live(id) {
+            return Ok(false);
+        }
         if vm.heap.kind_of(id) == wind::heap::ObjectKind::Host {
             let raw = vm.heap.header(id).host_handle().raw();
             let v8_target = shared.borrow().lookup(raw);
             let Some(v8_target) = v8_target else {
-                return false;
+                return Ok(false);
             };
             if !v8_object(&v8_target) {
-                return false;
+                return Ok(false);
             }
             return reflect_set_with_receiver(vm, shared, &v8_target, key, val, receiver);
         }
-        match get_own_property_desc(vm, &mut *host, Value::from_object(id), key_wind)
-            .ok()
-            .flatten()
-        {
+        let desc = match get_own_property_desc(vm, &mut *host, Value::from_object(id), key_wind) {
+            Ok(desc) => desc,
+            Err(error) => return Err(error),
+        };
+        match desc {
             Some(desc) => {
                 if desc.get.is_some() || desc.set.is_some() {
                     let Some(setter) = desc.set else {
-                        return false;
+                        return Ok(false);
                     };
                     if !wind::vm::is_callable(vm, setter) {
-                        return false;
+                        return Ok(false);
                     }
                     return vm
                         .call_value(setter, receiver_wind, &[val_wind], &mut *host)
-                        .is_ok();
+                        .map(|_| true);
                 }
                 if desc.writable == Some(false) {
-                    return false;
+                    return Ok(false);
                 }
                 return define_on_v8_receiver(vm, shared, receiver, key, val);
             }
@@ -523,7 +539,9 @@ pub(super) fn proxy_own_keys(shared: &SharedRef, target: &JsValue) -> Result<JsV
                     Err(error) => return result_to_v8(vm, host, shared, Err(error)),
                 };
                 if !extensible {
-                    close_shell(vm, host, shared, value, shell);
+                    if let Err(error) = close_shell(vm, host, shared, value, shell) {
+                        return result_to_v8(vm, host, shared, Err(error));
+                    }
                 }
             }
         }
@@ -652,7 +670,9 @@ pub(super) fn proxy_gopd(
                     Err(error) => return result_to_v8(vm, host, shared, Err(error)),
                 };
                 if !extensible {
-                    close_shell(vm, host, shared, value, shell);
+                    if let Err(error) = close_shell(vm, host, shared, value, shell) {
+                        return result_to_v8(vm, host, shared, Err(error));
+                    }
                 }
             }
         }
@@ -739,35 +759,57 @@ pub(super) fn proxy_delete_property(
     })
 }
 
-pub(super) fn proxy_is_extensible(shared: &SharedRef, target: &JsValue) -> JsValue {
+pub(super) fn proxy_is_extensible(
+    shared: &SharedRef,
+    target: &JsValue,
+) -> Result<JsValue, JsValue> {
     let Some(shell) = target.dyn_ref::<Object>() else {
-        return JsValue::FALSE;
+        return Ok(JsValue::FALSE);
     };
-    if Reflect::is_extensible(shell).unwrap_or(false) {
-        if let Some(value) = proxy_value_for_target(shared, target) {
-            with_active_host(shared, (), |vm, host| {
-                if !is_extensible(vm, host, value).unwrap_or(true) {
-                    close_shell(vm, host, shared, value, shell);
-                }
-            });
-        }
+    if !Reflect::is_extensible(shell).unwrap_or(false) {
+        return Ok(JsValue::FALSE);
     }
-    JsValue::from_bool(Reflect::is_extensible(shell).unwrap_or(false))
+    let Some(value) = proxy_value_for_target(shared, target) else {
+        return Ok(JsValue::TRUE);
+    };
+    with_active_host(shared, Ok(JsValue::TRUE), |vm, host| {
+        let extensible = match is_extensible(vm, host, value) {
+            Ok(extensible) => extensible,
+            Err(error) => return result_to_v8(vm, host, shared, Err(error)),
+        };
+        if !extensible {
+            if let Err(error) = close_shell(vm, host, shared, value, shell) {
+                return result_to_v8(vm, host, shared, Err(error));
+            }
+        }
+        Ok(JsValue::from_bool(
+            Reflect::is_extensible(shell).unwrap_or(false),
+        ))
+    })
 }
 
-pub(super) fn proxy_prevent_extensions(shared: &SharedRef, target: &JsValue) -> JsValue {
+pub(super) fn proxy_prevent_extensions(
+    shared: &SharedRef,
+    target: &JsValue,
+) -> Result<JsValue, JsValue> {
     let (Some(value), Some(shell)) = (
         proxy_value_for_target(shared, target),
         target.dyn_ref::<Object>(),
     ) else {
-        return JsValue::FALSE;
+        return Ok(JsValue::FALSE);
     };
-    let closed = with_active_host(shared, false, |vm, host| {
-        let ok = prevent_extensions(vm, host, value).unwrap_or(false);
+    with_active_host(shared, Ok(JsValue::FALSE), |vm, host| {
+        let ok = match prevent_extensions(vm, host, value) {
+            Ok(ok) => ok,
+            Err(error) => return result_to_v8(vm, host, shared, Err(error)),
+        };
         if ok {
-            close_shell(vm, host, shared, value, shell);
+            if let Err(error) = close_shell(vm, host, shared, value, shell) {
+                return result_to_v8(vm, host, shared, Err(error));
+            }
         }
-        ok
-    });
-    JsValue::from_bool(closed && !Reflect::is_extensible(shell).unwrap_or(true))
+        Ok(JsValue::from_bool(
+            ok && !Reflect::is_extensible(shell).unwrap_or(true),
+        ))
+    })
 }

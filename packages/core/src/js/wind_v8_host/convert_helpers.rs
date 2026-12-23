@@ -32,6 +32,9 @@ pub(super) fn attach_host_proto(vm: &mut Vm, shared: &SharedRef, value: &JsValue
     let Some(proto_id) = proto_id else {
         return;
     };
+    if !vm.heap.is_live(id) {
+        return;
+    }
     let mut header = vm.heap.header(id);
     header.proto = Some(proto_id);
     vm.heap.set_header(id, &header);
@@ -69,7 +72,11 @@ const ERROR_CTOR: usize = 19;
 /// The constructor of V8 for one of Wind's, while the page has not replaced the global of that
 /// name. `Function` stays Wind's own, because it compiles code.
 pub(super) fn shared_constructor(vm: &Vm, shared: &SharedRef, value: Value) -> Option<JsValue> {
-    let header = vm.heap.header(value.as_object()?);
+    let id = value.as_object()?;
+    if !vm.heap.is_live(id) {
+        return None;
+    }
+    let header = vm.heap.header(id);
     let name = vm.natives.get(header.aux_u32 as usize)?.name;
     let binding = vm.global_binding(name)?;
     if binding.value.to_bits() != value.to_bits() {

@@ -26,6 +26,9 @@ extern "C" {
         value: &JsValue,
     ) -> f64;
     #[wasm_bindgen(catch)]
+    fn __ks_bridge_gopd(target: &JsValue, key: &JsValue) -> Result<JsValue, JsValue>;
+    fn __ks_bridge_has_own(target: &JsValue, key: &JsValue) -> bool;
+    #[wasm_bindgen(catch)]
     fn __ks_bridge_get(
         target: &JsValue,
         key: &JsValue,
@@ -105,6 +108,16 @@ pub(super) fn classify(
 /// inherits.
 pub(super) fn runs_traps(target: &JsValue, inherited: bool) -> bool {
     __ks_bridge_runs_traps(target, inherited)
+}
+
+/// Reads the own descriptor of `target`, propagating a Proxy trap exception.
+pub(super) fn gopd(target: &JsValue, key: &JsValue) -> Result<JsValue, JsValue> {
+    __ks_bridge_gopd(target, key)
+}
+
+/// Tells if `target` has an own property at `key`, conservatively for proxies.
+pub(super) fn has_own(target: &JsValue, key: &JsValue) -> bool {
+    __ks_bridge_has_own(target, key)
 }
 
 /// Reads a property. `receiver` is what a getter gets as `this`, if it is not `target`.

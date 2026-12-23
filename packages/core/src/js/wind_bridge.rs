@@ -671,7 +671,12 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         let slot = h.raw();
         self.flush_dirty_leases(vm)?;
         if receiver_is_target(vm, h, recv) {
-            if let Some(fast) = self.backend.dom_fast_get(vm, slot, key_id) {
+            let fastpath_epoch = crate::js::wind_dom_fastpath::fastpath_epoch();
+            let fast = self.backend.dom_fast_get(vm, slot, key_id);
+            if crate::js::wind_dom_fastpath::fastpath_epoch() != fastpath_epoch {
+                self.invalidate_leases();
+            }
+            if let Some(fast) = fast {
                 return Ok(fast);
             }
         }
@@ -805,7 +810,12 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         if let Err(error) = self.flush_dirty_leases(vm) {
             return Some(Err(error));
         }
-        if let Some(fast) = self.backend.dom_fast_call(vm, key_id, recv, args) {
+        let fastpath_epoch = crate::js::wind_dom_fastpath::fastpath_epoch();
+        let fast = self.backend.dom_fast_call(vm, key_id, recv, args);
+        if crate::js::wind_dom_fastpath::fastpath_epoch() != fastpath_epoch {
+            self.invalidate_leases();
+        }
+        if let Some(fast) = fast {
             return Some(self.finish_v8(vm, Ok(MethodCall::Returned(fast))));
         }
         let result = match self.caches.dom.lookup(h.raw(), key_id, self.caches.epoch) {
