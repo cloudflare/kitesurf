@@ -195,14 +195,14 @@ impl ArenaMeta {
         recent
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn sweep_candidates(
         clean: &BitSet,
         swept_len: usize,
         recent: Vec<u32>,
         slots_len: usize,
         full: bool,
-        visit: &mut dyn FnMut(u32),
+        mut visit: impl FnMut(u32),
     ) {
         if full {
             clean.each_absent(slots_len, |raw| {
@@ -524,14 +524,14 @@ impl<T: BufferBytes> Arena<T> {
             let ArenaMeta {
                 free, clean, bytes, ..
             } = meta;
-            let mut release = |raw: u32| {
+            let release = |raw: u32| {
                 if let Some(value) = slots.get_mut(raw as usize).and_then(Option::take) {
                     *bytes = bytes.saturating_sub(value.buffer_bytes() + Self::SLOT_BYTES);
                     freed(value);
                 }
                 free.push(raw);
             };
-            ArenaMeta::sweep_candidates(clean, swept_len, recent, len, full, &mut release);
+            ArenaMeta::sweep_candidates(clean, swept_len, recent, len, full, release);
         }
         meta.finish_sweep(len);
         before - meta.live_len(len)
