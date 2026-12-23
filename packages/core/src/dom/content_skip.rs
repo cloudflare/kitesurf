@@ -66,7 +66,7 @@ impl DomHandle {
         let Some(internal) = self.resolve_node_id(node_id) else {
             return false;
         };
-        self.ensure_layout();
+        self.ensure_style();
         let Ok(doc) = self.doc.try_borrow() else {
             return false;
         };

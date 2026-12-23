@@ -42,7 +42,12 @@ pub(super) struct StyleTable {
 }
 
 impl StyleTable {
+    /// Add a style, or return the equal one that is there. Most boxes that no element has, and
+    /// elements whose computed styles differ in what layout does not read, come to a known style.
     pub(super) fn push(&mut self, style: BoxStyle, hash: u64) -> StyleId {
+        if let Some(known) = self.find(&style, hash) {
+            return known;
+        }
         self.with_anchors += usize::from(refers_to_anchor(&style));
         self.with_vertical_text += usize::from(style.writing_mode.is_vertical());
         let entry = Some(Box::new(StyleEntry {
@@ -120,9 +125,14 @@ impl StyleTable {
         self.inline_text.get(&base).copied()
     }
 
+    /// The text of a plain inline element has the same style as the element. That one must not hold
+    /// itself, or nothing would ever free it.
     pub(super) fn set_inline_text(&mut self, base: StyleId, text: StyleId) {
-        self.hold(text);
-        if let Some(old) = self.inline_text.insert(base, text) {
+        if text != base {
+            self.hold(text);
+        }
+        let old = self.inline_text.insert(base, text);
+        if let Some(old) = old.filter(|&old| old != base) {
             self.release(old);
         }
     }
@@ -197,7 +207,8 @@ impl StyleTable {
             self.with_anchors -= usize::from(refers_to_anchor(&entry.style));
             self.with_vertical_text -= usize::from(entry.style.writing_mode.is_vertical());
             self.vacant.push(id);
-            if let Some(text) = self.inline_text.remove(&id) {
+            let text = self.inline_text.remove(&id);
+            if let Some(text) = text.filter(|&text| text != id) {
                 self.release(text);
             }
         }

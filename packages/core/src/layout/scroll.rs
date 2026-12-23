@@ -502,9 +502,8 @@ impl DomHandle {
         doc.layout.set_page_scroll(scroll.x, scroll.y);
         let doc_ref: &WaveDoc = &doc;
         if matches!(mode, StickyResolve::RescanAndApply) {
-            *nodes = crate::layout::sticky::collect_sticky_nodes(doc_ref);
             insets.clear();
-            crate::layout::sticky::apply_sticky_positions(doc_ref, &mut insets);
+            *nodes = crate::layout::sticky::collect_sticky_nodes_and_insets(doc_ref, &mut insets);
             self.sticky_collected.set(true);
         } else {
             crate::layout::sticky::apply_sticky_offsets(doc_ref, nodes.as_slice(), &mut insets);

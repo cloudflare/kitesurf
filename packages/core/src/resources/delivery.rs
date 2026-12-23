@@ -72,6 +72,47 @@ impl DomHandle {
             .is_ok_and(|mut d| d.text_uses_codepoints(&pairs))
     }
 
+    #[wasm_bindgen(js_name = "textUsesCodepointGroups")]
+    pub fn text_uses_codepoint_groups(&self, encoded: Vec<u32>) -> Vec<u8> {
+        let Some(&group_count) = encoded.first() else {
+            return Vec::new();
+        };
+        let group_count = group_count as usize;
+        let mut cursor = 1usize;
+        let Some(sizes) = encoded.get(cursor..cursor.saturating_add(group_count)) else {
+            return Vec::new();
+        };
+        let mut groups = Vec::with_capacity(group_count);
+        let mut pair_counts = Vec::with_capacity(group_count);
+        for &pairs in sizes {
+            pair_counts.push(pairs as usize);
+        }
+        cursor += group_count;
+        for pairs in pair_counts {
+            let len = pairs.saturating_mul(2);
+            let Some(values) = encoded.get(cursor..cursor.saturating_add(len)) else {
+                return Vec::new();
+            };
+            let group: Vec<(u32, u32)> = values
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[start, end]| (*start, *end))
+                .collect();
+            groups.push(group);
+            cursor += len;
+        }
+        self.doc.try_borrow_mut().map_or_else(
+            |_| vec![0; group_count],
+            |mut d| {
+                d.text_uses_codepoint_groups(&groups)
+                    .into_iter()
+                    .map(u8::from)
+                    .collect()
+            },
+        )
+    }
+
     #[wasm_bindgen(js_name = "deliverResource")]
     pub fn deliver_resource(&self, request_id: u32, bytes: Vec<u8>) -> bool {
         self.deliver_inner(request_id, bytes, 0, None)

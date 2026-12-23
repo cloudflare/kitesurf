@@ -225,6 +225,8 @@ impl MeasureCache {
         }
     }
 
+    /// `invalidate` has marked a restyled box already, but not the boxes around it. An anonymous
+    /// one has no node that would tell, so the walk never stops at the box that it starts from.
     fn mark_valid(&mut self, boxes: &BoxTree, box_id: BoxId) {
         let pass = self.pass;
         let mut current = Some(box_id);
@@ -233,7 +235,7 @@ impl MeasureCache {
             if self.valid_from.len() <= index {
                 self.valid_from.resize(index + 1, 0);
             }
-            if self.valid_from[index] == pass {
+            if id != box_id && self.valid_from[index] == pass {
                 break;
             }
             self.valid_from[index] = pass;
@@ -649,6 +651,21 @@ mod tests {
             case.restore_container_width();
             case.assert_matches_fresh("width restored again");
         }
+    }
+
+    /// The block is in an anonymous box, which is in the box that takes the width of its content.
+    #[test]
+    fn a_restyled_block_in_an_inline_element_widens_the_box_around_it() {
+        let html = "<!doctype html><html><body><div id='outer' style='float:left'><span>\
+                    <strong id='block' style='display:block'>a</strong></span></div></body></html>";
+        let (mut doc, mut text, mut engine) = incremental_layout(html);
+        let (outer, block) = (by_id(&doc, "outer"), by_id(&doc, "block"));
+        let style = "display:block;width:300px";
+        assert!(doc.set_attr(block, style_attr(), NamespaceId::None, None, style));
+        doc.resolve_styles();
+        let fragments = engine.layout_document_incremental(&mut doc, &mut text);
+        let outer = fragments.get(fragments.fragments_for_node(outer)[0]);
+        assert_eq!(outer.expect("fragment").border_rect.width, 300.0);
     }
 
     #[test]

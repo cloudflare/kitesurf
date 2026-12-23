@@ -707,6 +707,7 @@ interface ScriptTextProbe {
   nonLatinTextWrites?(): number;
   svgNonLatinTextWrites?(): number;
   textUsesCodepoints?(ranges: Uint32Array): boolean;
+  textUsesCodepointGroups?(encoded: Uint32Array): Uint8Array;
 }
 
 let nonLatinWritesSeen = 0;
@@ -740,6 +741,45 @@ const SCRIPT_FACE_RANGES = SCRIPT_FONTS.map((scriptFont) => ({
   ranges: classRanges(scriptFont.range),
 }));
 
+const PROBE_GROUPS: Uint32Array[] = [];
+const probeGroup = (ranges: Uint32Array): number => {
+  PROBE_GROUPS.push(ranges);
+  return PROBE_GROUPS.length - 1;
+};
+const CJK_PROBE = probeGroup(CJK_RANGES);
+const CJK_REGION_PROBES = CJK_REGION_RANGES.map(({ ranges }) => probeGroup(ranges));
+const EMOJI_PROBE = probeGroup(EMOJI_RANGES);
+const SCRIPT_PROBES = SCRIPT_FACE_RANGES.map(({ ranges }) => probeGroup(ranges));
+const SYMBOL_PROBE = probeGroup(SYMBOL_RANGES);
+const SYMBOLS2_PROBE = probeGroup(SYMBOLS2_RANGES);
+const MATH_PROBE = probeGroup(MATH_RANGES);
+
+function encodeProbeGroups(groups: Uint32Array[]): Uint32Array {
+  let total = 0;
+  for (const group of groups) total += group.length;
+  const encoded = new Uint32Array(1 + groups.length + total);
+  encoded[0] = groups.length;
+  let at = 1 + groups.length;
+  for (const [index, group] of groups.entries()) {
+    encoded[1 + index] = group.length / 2;
+    encoded.set(group, at);
+    at += group.length;
+  }
+  return encoded;
+}
+
+const PROBE_ENCODED = encodeProbeGroups(PROBE_GROUPS);
+
+function probeCodepointGroups(dom: ScriptTextProbe): boolean[] {
+  if (dom.textUsesCodepointGroups) {
+    const result = dom.textUsesCodepointGroups(PROBE_ENCODED);
+    return Array.from(result, (value) => value !== 0);
+  }
+  if (!dom.textUsesCodepoints) return [];
+  const probe = dom.textUsesCodepoints.bind(dom);
+  return PROBE_GROUPS.map((ranges) => probe(ranges));
+}
+
 // Parsed text normally counts as seen, since the source scan already chose its faces. Text
 // written as named references is the exception: the next paint probes it.
 export function noteNavigateText(dom: ScriptTextProbe): void {
@@ -749,7 +789,7 @@ export function noteNavigateText(dom: ScriptTextProbe): void {
 }
 
 export function demandFacesForScriptText(dom: ScriptTextProbe): void {
-  if (!dom.nonLatinTextWrites || !dom.textUsesCodepoints) return;
+  if (!dom.nonLatinTextWrites || (!dom.textUsesCodepoints && !dom.textUsesCodepointGroups)) return;
   const writes = dom.nonLatinTextWrites();
   const svgWrites = dom.svgNonLatinTextWrites?.() ?? 0;
   const needsSvgUpgrade =
@@ -757,6 +797,7 @@ export function demandFacesForScriptText(dom: ScriptTextProbe): void {
   if (writes === nonLatinWritesSeen && !needsSvgUpgrade) return;
   nonLatinWritesSeen = writes;
   const tasks: Promise<void>[] = [];
+  const uses = probeCodepointGroups(dom);
   // A page with static Latin `<svg><text>` stayed in Lazy mode for non-Latin faces; promote to
   // Full once if scripts write non-Latin text inside an `<svg>` subtree so usvg gets outlines.
   if (needsSvgUpgrade) {
@@ -764,44 +805,44 @@ export function demandFacesForScriptText(dom: ScriptTextProbe): void {
     const upgrade = upgradeToFullFonts();
     if (upgrade) tasks.push(upgrade);
   }
-  if (!cjkPending && !stashOwns("cjk") && dom.textUsesCodepoints(CJK_RANGES)) {
+  if (!cjkPending && !stashOwns("cjk") && uses[CJK_PROBE] === true) {
     tasks.push(registerCjkIfNeeded());
   }
-  for (const { font, ranges } of CJK_REGION_RANGES) {
+  for (const [index, { font }] of CJK_REGION_RANGES.entries()) {
     if (
       !cjkRegionPending.has(font.region) &&
       !deferWants?.cjkRegions.includes(font) &&
-      dom.textUsesCodepoints(ranges)
+      uses[CJK_REGION_PROBES[index] ?? -1] === true
     ) {
       tasks.push(registerCjkRegionIfNeeded(font));
     }
   }
-  if (!emojiPending && !stashOwns("emoji") && dom.textUsesCodepoints(EMOJI_RANGES)) {
+  if (!emojiPending && !stashOwns("emoji") && uses[EMOJI_PROBE] === true) {
     tasks.push(registerEmojiIfNeeded());
   }
-  for (const { scriptFont, ranges } of SCRIPT_FACE_RANGES) {
+  for (const [index, { scriptFont }] of SCRIPT_FACE_RANGES.entries()) {
     if (
       !scriptPending.has(scriptFont.tag) &&
       !deferWants?.scripts.includes(scriptFont) &&
       scriptFontActive(scriptFont) &&
-      dom.textUsesCodepoints(ranges)
+      uses[SCRIPT_PROBES[index] ?? -1] === true
     ) {
       tasks.push(registerScriptIfNeeded(scriptFont));
     }
   }
   // The symbol tier: the source scan misses text written as named references or built by
   // scripts, so the probe demands the faces from the document's own codepoints.
-  if (!symbolPending && !stashOwns("symbols") && dom.textUsesCodepoints(SYMBOL_RANGES)) {
-    tasks.push(registerSymbolsIfNeeded(dom.textUsesCodepoints(SYMBOLS2_RANGES)));
+  if (!symbolPending && !stashOwns("symbols") && uses[SYMBOL_PROBE] === true) {
+    tasks.push(registerSymbolsIfNeeded(uses[SYMBOLS2_PROBE] === true));
   } else if (
     !symbols2Demanded &&
     !symbols2Pending &&
     !stashOwns("symbols2") &&
-    dom.textUsesCodepoints(SYMBOLS2_RANGES)
+    uses[SYMBOLS2_PROBE] === true
   ) {
     tasks.push(registerSymbols2IfNeeded());
   }
-  if (!mathPending && !stashOwns("math") && dom.textUsesCodepoints(MATH_RANGES)) {
+  if (!mathPending && !stashOwns("math") && uses[MATH_PROBE] === true) {
     tasks.push(registerMathIfNeeded());
   }
   if (tasks.length === 0) return;
