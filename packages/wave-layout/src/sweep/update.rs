@@ -294,6 +294,12 @@ fn relayout(
         prepared.width,
         None,
         None,
+        &[],
+        (0.0, 0.0, 0.0),
+        &mut Vec::new(),
+        None,
+        &[],
+        "",
     );
     let first_baseline = lines.first.0 + lines.first.1;
     let last_baseline = lines.last.0 + lines.last.1;

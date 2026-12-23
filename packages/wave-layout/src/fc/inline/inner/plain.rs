@@ -422,8 +422,10 @@ impl<'t> LineFinder<'t> {
                 let block = block_start + plan.block;
                 let line_height = (plan.ascent + plan.descent).max(plan.height);
                 let before = s.oofs.len();
+                let share = justify::share_of_gaps(&mut s, style, plan);
                 collect_line_oofs(
                     &mut s,
+                    &self.boxes,
                     plan,
                     origin,
                     block,
@@ -432,7 +434,7 @@ impl<'t> LineFinder<'t> {
                     container,
                     WritingMode::HorizontalTb,
                     style.direction,
-                    trims,
+                    (trims, share),
                 );
                 for entry in &s.oofs[before..] {
                     let Some(&node) = s.dom_oof_nodes.get(seen) else {
