@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Justin <26375175+zhangjustin@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 11:19:51 +0800
+Subject: [PATCH] lexer: fall back for leading-dot decimal literals
+
+When the ASCII number scanner declines a dot followed by a digit, run the general lexer instead of emitting a dot punctuator. Test long decimals and numeric separators against the reader path.
+
+Signed-off-by: Justin <26375175+zhangjustin@users.noreply.github.com>
+---
+ src/lexer/mod.rs   | 3 ++-
+ src/lexer/tests.rs | 8 ++++++++
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/lexer/mod.rs b/src/lexer/mod.rs
+index c23aeb5..a82e50e 100644
+--- a/src/lexer/mod.rs
++++ b/src/lexer/mod.rs
+@@ -473,7 +473,8 @@ impl<R> Lexer<R> {
+         } else if byte == b'.' {
+             if let Some(found) = NumberLiteral::lex_ascii_start(rest) {
+                 found
+-            } else if rest.get(1).is_some_and(|&b| b == b'.') {
++            } else if matches!(rest.get(1).copied(), Some(b'.' | b'0'..=b'9')) {
++                // The short numeric path can decline a valid leading-dot decimal.
+                 if skip != 0 {
+                     self.commit_ascii(skip);
+                 }
+diff --git a/src/lexer/tests.rs b/src/lexer/tests.rs
+index 5bf2a94..0e0303c 100644
+--- a/src/lexer/tests.rs
++++ b/src/lexer/tests.rs
+@@ -2587,6 +2587,14 @@ mod number_literals {
+         let cases = [
+             ("0.", TokenKind::NumericLiteral(Numeric::Integer(0))),
+             (".5", TokenKind::NumericLiteral(Numeric::Rational(0.5.into()))),
++            (
++                ".12345678912345678",
++                TokenKind::NumericLiteral(Numeric::Rational(0.12345678912345678.into())),
++            ),
++            (
++                ".1_25",
++                TokenKind::NumericLiteral(Numeric::Rational(0.125.into())),
++            ),
+             ("1e-5", TokenKind::NumericLiteral(Numeric::Rational(1e-5.into()))),
+             ("1e308", TokenKind::NumericLiteral(Numeric::Rational(1e308.into()))),
+         ];
