@@ -12,7 +12,7 @@ use crate::BoxId;
 #[derive(Debug, Default)]
 pub(in crate::sweep) struct Stats {
     pub(super) handled: usize,
-    pub(super) leaves: BTreeMap<&'static str, usize>,
+    pub(super) leaves: BTreeMap<String, usize>,
     flex: usize,
     grid: usize,
     pub(super) live_intrinsic: usize,

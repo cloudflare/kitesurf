@@ -12,7 +12,6 @@ use wave_dom::{Document, NodeId};
 
 use super::generated::{GeneratedText, PieceText};
 use crate::box_tree::StyleId;
-use crate::geometry::WritingMode;
 use crate::style_extract::{
     extract_box_style, AlignValue, BoxStyle, ClearSide, DisplayMode, FloatSide, LengthPctAuto,
     ListStyleType, OverflowMode, PositionKind,
@@ -191,6 +190,67 @@ pub(super) fn is_special(el: &ElementData) -> bool {
         )
 }
 
+/// The element kind that made a box an island, as a condition key for the counts.
+pub(super) fn special_key(el: &ElementData) -> &'static str {
+    if !el.ns.is_html() {
+        return "special=foreign";
+    }
+    if el.shadow_root().is_some() {
+        return "special=shadow";
+    }
+    match &*el.local_name {
+        "img" => "special=img",
+        "svg" => "special=svg",
+        "canvas" => "special=canvas",
+        "video" | "audio" => "special=media",
+        "iframe" => "special=iframe",
+        "input" => "special=input",
+        "textarea" => "special=textarea",
+        "select" => "special=select",
+        "object" | "embed" => "special=embed",
+        "button" => "special=button",
+        "details" => "special=details",
+        "fieldset" => "special=fieldset",
+        "optgroup" | "option" => "special=option",
+        "slot" => "special=slot",
+        "rt" | "rp" => "special=ruby",
+        _ => "special=other",
+    }
+}
+
+/// A display mode as a condition key for the counts.
+pub(super) fn display_key(display: DisplayMode) -> &'static str {
+    match display {
+        DisplayMode::None => "display=none",
+        DisplayMode::Contents => "display=contents",
+        DisplayMode::Block => "display=block",
+        DisplayMode::Inline => "display=inline",
+        DisplayMode::InlineBlock => "display=inline-block",
+        DisplayMode::Flex => "display=flex",
+        DisplayMode::InlineFlex => "display=inline-flex",
+        DisplayMode::Grid => "display=grid",
+        DisplayMode::InlineGrid => "display=inline-grid",
+        DisplayMode::Table => "display=table",
+        DisplayMode::InlineTable => "display=inline-table",
+        DisplayMode::TableRowGroup => "display=table-row-group",
+        DisplayMode::TableHeaderGroup => "display=table-header-group",
+        DisplayMode::TableFooterGroup => "display=table-footer-group",
+        DisplayMode::TableRow => "display=table-row",
+        DisplayMode::TableCell => "display=table-cell",
+        DisplayMode::TableColumn => "display=table-column",
+        DisplayMode::TableColumnGroup => "display=table-column-group",
+        DisplayMode::TableCaption => "display=table-caption",
+        DisplayMode::ListItem => "display=list-item",
+        DisplayMode::FlowRoot => "display=flow-root",
+        DisplayMode::Ruby => "display=ruby",
+        DisplayMode::BlockRuby => "display=block-ruby",
+        DisplayMode::RubyBase => "display=ruby-base",
+        DisplayMode::RubyBaseContainer => "display=ruby-base-container",
+        DisplayMode::RubyText => "display=ruby-text",
+        DisplayMode::RubyTextContainer => "display=ruby-text-container",
+    }
+}
+
 fn role_of(el: &ElementData, style: &BoxStyle) -> Role {
     match box_role(style) {
         Role::Block if is_special(el) => Role::Island,
@@ -235,10 +295,18 @@ fn box_role(style: &BoxStyle) -> Role {
     }
 }
 
-/// Whether width and height follow from the containing block and the content in the usual way.
-fn is_plain_block(style: &BoxStyle) -> bool {
-    let is_length = |value: LengthPctAuto| {
-        !matches!(
+/// The size property whose keyword value keeps a block from being a plain block.
+fn size_key(style: &BoxStyle) -> Option<&'static str> {
+    let sizes = [
+        (style.width, "size=width"),
+        (style.height, "size=height"),
+        (style.min_width, "size=min-width"),
+        (style.min_height, "size=min-height"),
+        (style.max_width, "size=max-width"),
+        (style.max_height, "size=max-height"),
+    ];
+    sizes.into_iter().find_map(|(value, key)| {
+        matches!(
             value,
             LengthPctAuto::MinContent
                 | LengthPctAuto::MaxContent
@@ -246,31 +314,118 @@ fn is_plain_block(style: &BoxStyle) -> bool {
                 | LengthPctAuto::Stretch
                 | LengthPctAuto::CalcSize { .. }
         )
-    };
-    let sizes = [
-        style.width,
-        style.height,
-        style.min_width,
-        style.min_height,
-        style.max_width,
-        style.max_height,
-    ];
-    let has_plain_alignment = matches!(style.justify_self, AlignValue::Auto | AlignValue::Normal)
-        && matches!(
-            style.align_content,
-            AlignValue::Normal | AlignValue::LastBaseline
-        );
-    sizes.into_iter().all(is_length)
-        && has_plain_alignment
-        && style.writing_mode == WritingMode::HorizontalTb
-        && style.aspect_ratio.is_none()
-        && style.line_clamp.is_none()
-        && !style.is_multicol()
-        && !style.spans_columns()
-        && !style.has_size_containment()
-        && !style.has_inline_size_containment()
-        && !style.skips_contents()
-        && !style.content_image()
+        .then_some(key)
+    })
+}
+
+/// A condition on the style that keeps the sweep from laying out a block itself.
+fn style_key(style: &BoxStyle) -> Option<&'static str> {
+    if style.is_multicol() {
+        return Some("multicol");
+    }
+    if style.writing_mode.is_vertical() {
+        return Some("vertical");
+    }
+    if style.has_size_containment() || style.has_inline_size_containment() {
+        return Some("contain");
+    }
+    if style.skips_contents() {
+        return Some("skips");
+    }
+    if style.aspect_ratio.is_some() {
+        return Some("aspect");
+    }
+    if style.line_clamp.is_some() {
+        return Some("clamp");
+    }
+    if style.spans_columns() {
+        return Some("spans");
+    }
+    if style.content_image() {
+        return Some("image");
+    }
+    None
+}
+
+/// The condition that keeps a block in flow from being a plain block, for the counts.
+fn block_condition(style: &BoxStyle) -> Option<&'static str> {
+    if !matches!(
+        style.display,
+        DisplayMode::Block | DisplayMode::FlowRoot | DisplayMode::ListItem
+    ) {
+        return Some(display_key(style.display));
+    }
+    if let Some(key) = size_key(style) {
+        return Some(key);
+    }
+    if !matches!(style.justify_self, AlignValue::Auto | AlignValue::Normal) {
+        return Some("justify-self");
+    }
+    if !matches!(
+        style.align_content,
+        AlignValue::Normal | AlignValue::LastBaseline
+    ) {
+        return Some("align-content");
+    }
+    style_key(style)
+}
+
+/// Whether width and height follow from the containing block and the content in the usual way.
+fn is_plain_block(style: &BoxStyle) -> bool {
+    block_condition(style).is_none()
+}
+
+/// The condition that made a block in flow an island, for the counts.
+pub(super) fn block_key(el: &ElementData, style: &BoxStyle) -> &'static str {
+    block_condition(style).unwrap_or_else(|| special_key(el))
+}
+
+/// The condition on a nested block's style that makes the sweep refuse it.
+pub(super) fn nested_key(style: &BoxStyle) -> Option<&'static str> {
+    if !matches!(
+        style.display,
+        DisplayMode::Block
+            | DisplayMode::FlowRoot
+            | DisplayMode::InlineBlock
+            | DisplayMode::TableCell
+    ) {
+        return Some(display_key(style.display));
+    }
+    if style.is_multicol() {
+        return Some("multicol");
+    }
+    if style.writing_mode.is_vertical() {
+        return Some("vertical");
+    }
+    if style.has_size_containment() {
+        return Some("contain");
+    }
+    if style.skips_contents() {
+        return Some("skips");
+    }
+    if style.aspect_ratio.is_some() {
+        return Some("aspect");
+    }
+    style.line_clamp.is_some().then_some("clamp")
+}
+
+/// The condition in an inline element that makes the sweep leave the lines to the old engine.
+pub(super) fn inline_key(el: Option<&ElementData>, display: Option<DisplayMode>) -> &'static str {
+    match display {
+        Some(DisplayMode::InlineBlock) => "inline-block",
+        Some(DisplayMode::InlineFlex) => "inline-flex",
+        Some(DisplayMode::InlineGrid) => "inline-grid",
+        Some(DisplayMode::InlineTable) => "inline-table",
+        Some(DisplayMode::Ruby)
+        | Some(DisplayMode::BlockRuby)
+        | Some(DisplayMode::RubyBase)
+        | Some(DisplayMode::RubyBaseContainer)
+        | Some(DisplayMode::RubyText)
+        | Some(DisplayMode::RubyTextContainer) => "ruby",
+        Some(DisplayMode::Inline) => el.map_or("inline", special_key),
+        Some(other) => display_key(other),
+        None => "unstyled",
+    }
 }
 
 fn flags_of(style: &BoxStyle) -> u8 {

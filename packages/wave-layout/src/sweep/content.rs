@@ -15,7 +15,7 @@ use super::flow::{
 };
 use super::island::{Island, Reason};
 use super::record::{BlockRecord, ParagraphRecord, PositionedRecord, RECORD_CUT, RECORD_ISLAND};
-use super::styles::{is_special, Role, Styles, STYLE_CLEARS};
+use super::styles::{block_key, inline_key, is_special, Role, Styles, STYLE_CLEARS};
 use super::walk::{Sweep, Top};
 use crate::fc::inline::{computed_unicode_bidi, Piece, Pieces};
 use crate::style_extract::{DisplayMode, PositionKind};
@@ -491,10 +491,11 @@ impl Sweep<'_, '_> {
         style: Option<u32>,
         pieces: &mut Vec<Piece>,
     ) -> Option<Reason> {
-        let is_text = looks_inside(self.styles, style)
-            && self.doc.element(node).is_some_and(|el| !is_special(el));
+        let el = self.doc.element(node);
+        let display = style.map(|id| self.styles.get(id).style.display);
+        let is_text = looks_inside(self.styles, style) && el.is_some_and(|el| !is_special(el));
         let Some(style) = style.filter(|_| is_text) else {
-            return Some(Reason::Atomic);
+            return Some(Reason::Atomic(inline_key(el, display)));
         };
         // Both roles at once: with none there is nothing to ask the walker for.
         let before = self.styles.pseudo(node, PseudoElement::Before);
@@ -602,12 +603,18 @@ impl Sweep<'_, '_> {
         let (record, old) = if let Some(result) = self.flow_container(index, node, style) {
             result
         } else {
+            let key = {
+                let own = &self.styles.get(style).style;
+                self.doc
+                    .element(node)
+                    .map_or("other", |el| block_key(el, own))
+            };
             let old = if self.depth == 0 {
-                self.islands.block(node, Reason::Block)
-            } else if let Some(old) = self.live_block(index, node) {
+                self.islands.block(node, Reason::Block(key))
+            } else if let Some(old) = self.live_block(index, node, key) {
                 old
             } else {
-                self.cut_for(index, Reason::Block);
+                self.cut_for(index, Reason::Block(key));
                 return;
             };
             (self.push_island(index, node, &old), old)

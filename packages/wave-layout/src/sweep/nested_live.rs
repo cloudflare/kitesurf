@@ -16,7 +16,7 @@ use crate::geometry::{Direction, WritingMode};
 use crate::style_extract::{BoxStyle, ClearSide};
 use crate::sweep::flow::{resolve, Strut, Used, FRAME_HAS_BLOCKS};
 use crate::sweep::intrinsic;
-use crate::sweep::island::{Island, Reason, REASONS};
+use crate::sweep::island::{Island, Reason};
 use crate::sweep::record::{ParagraphRecord, NO_BASELINE, RECORD_ANONYMOUS, RECORD_ISLAND};
 use crate::sweep::walk::Top;
 use crate::BoxId;
@@ -100,7 +100,7 @@ impl Sweep<'_, '_> {
         drop(ctx);
         let stats = &mut self.records.stats;
         stats.live += 1;
-        *stats.leaves.entry(REASONS[why as usize].1).or_default() += 1;
+        *stats.leaves.entry(why.key()).or_default() += 1;
         result
     }
 
@@ -150,9 +150,14 @@ impl Sweep<'_, '_> {
         Some(())
     }
 
-    pub(in crate::sweep) fn live_block(&mut self, index: usize, node: NodeId) -> Option<Island> {
+    pub(in crate::sweep) fn live_block(
+        &mut self,
+        index: usize,
+        node: NodeId,
+        key: &'static str,
+    ) -> Option<Island> {
         let id = self.islands.layout.box_id(node)?;
-        let mut old = self.live_flow(index, id, Reason::Block)?;
+        let mut old = self.live_flow(index, id, Reason::Block(key))?;
         let parent = &self.state.frames[index];
         let style = self.islands.layout.boxes.style(id)?;
         let used = resolve(style, parent.used.width, parent.used.height);
@@ -278,7 +283,7 @@ impl Sweep<'_, '_> {
         parent: u32,
         used: Used,
         space: &ConstraintSpace,
-    ) -> Result<u32, &'static str> {
+    ) -> Result<u32, String> {
         self.work.roots.push(space.clone());
         let result = self.nested(node, style, parent, used);
         self.work.roots.pop();
@@ -293,7 +298,12 @@ impl Sweep<'_, '_> {
         space: &ConstraintSpace,
     ) -> Answer {
         let block = self.records.blocks.len();
-        *self.records.stats.leaves.entry("text").or_default() += 1;
+        *self
+            .records
+            .stats
+            .leaves
+            .entry("text".to_string())
+            .or_default() += 1;
         let answer = self.leaf(child, parent, space);
         if let Some(root) = self.records.blocks.get_mut(block) {
             if let Some(first) = child.node.node_id {

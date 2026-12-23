@@ -12,7 +12,7 @@ use wave_text::font_choice::fnv1a;
 use wave_text::TextContext;
 
 use super::flow::Frame;
-use super::island::{Island, Islands, OldLayout, REASONS};
+use super::island::{Island, Islands, OldLayout};
 use super::record::{BlockRecord, Origin, ParagraphRecord, RECORD_ANONYMOUS, RECORD_ISLAND};
 use super::styles::Styles;
 use super::walk::{Records, State, Sweep};
@@ -61,8 +61,8 @@ impl SweepProbe {
         let mut report = String::from("{");
         let _ = write!(report, "\"quirks\":{}", doc.is_quirks_mode());
         let _ = write!(report, ",\"missing\":{}", islands.missing);
-        for (reason, name) in REASONS {
-            let _ = write!(report, ",\"{name}\":{}", islands.counts[reason as usize]);
+        for (name, count) in &islands.counts {
+            let _ = write!(report, ",\"{name}\":{count}");
         }
         compare(doc, old, &records, &mut report);
         report.push_str(&records.stats.json());

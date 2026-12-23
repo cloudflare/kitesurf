@@ -5,6 +5,8 @@
 //! Sizes and effects of what the sweep does not lay out itself, from the finished layout of the
 //! same page. They are looked up once and then played back, so a timed sweep does no lookups.
 
+use std::collections::BTreeMap;
+
 use rustc_hash::FxHashMap;
 use wave_dom::NodeId;
 
@@ -15,7 +17,8 @@ use crate::geometry::PhysicalRect;
 use crate::round_grid::RoundBackup;
 use crate::FragmentId;
 
-/// Why something is an island.
+/// Why something is an island. The last field is the condition that refused, when the reason is
+/// one of the kinds that a style property decides.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Reason {
     /// Lines with something in them that the sweep does not handle: a first letter or line, an
@@ -24,13 +27,13 @@ pub(super) enum Reason {
     /// Lines with text from `::before` or `::after`.
     Generated,
     /// Lines with an image, a control, an inline block and the like.
-    Atomic,
+    Atomic(&'static str),
     /// Lines with an out-of-flow box.
     Positioned,
     /// Lines with floats in them or beside them.
     Floated,
     /// A table, flex box, grid, replaced element and the like.
-    Block,
+    Block(&'static str),
     Float,
     /// The place of a block that clears or avoids a float.
     BesideFloat,
@@ -40,18 +43,27 @@ pub(super) enum Reason {
     Cut,
 }
 
-pub(super) const REASONS: [(Reason, &str); 10] = [
-    (Reason::Lines, "lines"),
-    (Reason::Generated, "generated"),
-    (Reason::Atomic, "atomic"),
-    (Reason::Positioned, "positioned"),
-    (Reason::Floated, "floated"),
-    (Reason::Block, "blocks"),
-    (Reason::Float, "floats"),
-    (Reason::BesideFloat, "besideFloat"),
-    (Reason::Marker, "marker"),
-    (Reason::Cut, "cut"),
-];
+impl Reason {
+    /// The name of the reason, with the condition that refused behind a colon.
+    pub(super) fn key(self) -> String {
+        let base = match self {
+            Reason::Lines => "lines",
+            Reason::Generated => "generated",
+            Reason::Atomic(_) => "atomic",
+            Reason::Positioned => "positioned",
+            Reason::Floated => "floated",
+            Reason::Block(_) => "blocks",
+            Reason::Float => "floats",
+            Reason::BesideFloat => "besideFloat",
+            Reason::Marker => "marker",
+            Reason::Cut => "cut",
+        };
+        match self {
+            Reason::Atomic(condition) | Reason::Block(condition) => format!("{base}:{condition}"),
+            _ => base.to_string(),
+        }
+    }
+}
 
 /// A box as the old engine laid it out, not rounded and relative to its parent.
 #[derive(Clone, Copy, Debug, Default)]
@@ -137,7 +149,7 @@ pub(super) struct Islands<'a> {
     next_run: FxHashMap<NodeId, Option<FragmentId>>,
     list: Vec<Island>,
     pub(super) used: usize,
-    pub(super) counts: [u32; REASONS.len()],
+    pub(super) counts: BTreeMap<String, usize>,
     /// Questions that the old layout had no answer to, which make the comparison worthless.
     pub(super) missing: u32,
 }
@@ -150,7 +162,7 @@ impl<'a> Islands<'a> {
             next_run: FxHashMap::default(),
             list: Vec::new(),
             used: 0,
-            counts: [0; REASONS.len()],
+            counts: BTreeMap::new(),
             missing: 0,
         }
     }
@@ -162,7 +174,7 @@ impl<'a> Islands<'a> {
             next_run: FxHashMap::default(),
             list,
             used,
-            counts: [0; REASONS.len()],
+            counts: BTreeMap::new(),
             missing: 0,
         }
     }
@@ -223,7 +235,7 @@ impl<'a> Islands<'a> {
     }
 
     fn next(&mut self, why: Reason, find: impl FnOnce(&mut Self) -> Option<Island>) -> Island {
-        self.counts[why as usize] += 1;
+        *self.counts.entry(why.key()).or_default() += 1;
         if self.recording {
             let found = find(self);
             self.missing += u32::from(found.is_none());

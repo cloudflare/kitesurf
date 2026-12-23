@@ -30,9 +30,9 @@ use crate::geometry::{Direction, PhysicalRect, WritingMode};
 use crate::style_extract::{BoxStyle, DisplayMode};
 use crate::sweep::flex::{ItemSize, Scratch};
 use crate::sweep::flow::{resolve, Used, FRAME_PLACED};
-use crate::sweep::island::{Island, Reason, REASONS};
+use crate::sweep::island::{Island, Reason};
 use crate::sweep::record::{BlockRecord, ParagraphRecord, RECORD_DEAD};
-use crate::sweep::styles::is_special;
+use crate::sweep::styles::{inline_key, is_special, nested_key};
 use crate::BoxId;
 
 #[derive(Clone, Copy)]
@@ -70,7 +70,9 @@ impl Sweep<'_, '_> {
             return;
         };
         let parent = parent.record;
-        let old = self.islands.block(node, Reason::Atomic);
+        let display = style.map(|id| self.styles.get(id).style.display);
+        let key = inline_key(self.doc.element(node), display);
+        let old = self.islands.block(node, Reason::Atomic(key));
         self.outer(parent, node, &old);
     }
 
@@ -112,31 +114,12 @@ impl Sweep<'_, '_> {
         }
     }
 
-    fn nested(
-        &mut self,
-        node: NodeId,
-        style: u32,
-        parent: u32,
-        used: Used,
-    ) -> Result<u32, &'static str> {
-        let own = &self.styles.get(style).style;
+    fn nested(&mut self, node: NodeId, style: u32, parent: u32, used: Used) -> Result<u32, String> {
         if self.doc.element(node).is_none_or(is_special) {
-            return Err("special");
+            return Err("special".to_string());
         }
-        if !matches!(
-            own.display,
-            DisplayMode::Block
-                | DisplayMode::FlowRoot
-                | DisplayMode::InlineBlock
-                | DisplayMode::TableCell
-        ) || own.is_multicol()
-            || own.writing_mode.is_vertical()
-            || own.has_size_containment()
-            || own.skips_contents()
-            || own.aspect_ratio.is_some()
-            || own.line_clamp.is_some()
-        {
-            return Err("style");
+        if let Some(key) = nested_key(&self.styles.get(style).style) {
+            return Err(format!("style:{key}"));
         }
         let mark = self.records.mark();
         let open = self.work.open.len();
@@ -161,7 +144,7 @@ impl Sweep<'_, '_> {
             .push(std::mem::replace(&mut self.state.frames, saved));
         if let Some(reason) = self.refusal.take() {
             self.records.rollback(mark);
-            return Err(REASONS[reason as usize].1);
+            return Err(reason.key());
         }
         self.records.stats.handled += 1;
         Ok(mark.block)
@@ -533,7 +516,7 @@ impl<'a> Sweep<'a, '_> {
         let result = (|| {
             let node = child.node.node_id.ok_or("anonymous")?;
             let el = self.doc.element(node).ok_or("text")?;
-            let style = self.styles.of(el).ok_or("style")?;
+            let style = self.styles.of(el).ok_or("unstyled")?;
             match child.node.kind {
                 BoxKind::Block | BoxKind::TableCell => {
                     let mut used = used;
@@ -542,7 +525,7 @@ impl<'a> Sweep<'a, '_> {
                         // In quirks mode the old engine drops the default margins of the first and
                         // last child of a cell; the sweep's strut has no quirky part yet.
                         if quirky_cell(self.doc, self.islands.layout.boxes, child.id) {
-                            return Err("quirky");
+                            return Err("quirky".to_string());
                         }
                         if let Some(b) = space.border_override {
                             let border = child.style.border.map(|v| v.max(0.0));
@@ -555,30 +538,31 @@ impl<'a> Sweep<'a, '_> {
                     }
                     self.block_item(node, style, parent, used, space)
                 }
-                BoxKind::Replaced => Err("replaced"),
+                BoxKind::Replaced => Err("replaced".to_string()),
                 BoxKind::Flex | BoxKind::Grid => self.container(child.id, parent, used, space),
                 BoxKind::Table | BoxKind::AnonymousTableWrapper => {
                     self.container(child.id, parent, used, space)
                 }
-                _ => Err("other"),
+                _ => Err("other".to_string()),
             }
         })();
-        let reason = match result.and_then(|id| self.records.blocks.get(id).ok_or("missing")) {
-            Ok(root) => {
-                let baseline = |v: f32| (!v.is_nan()).then_some(v);
-                return Answer {
-                    inline: root.width,
-                    size: ItemSize {
-                        block: root.height,
-                        first: baseline(root.first_baseline),
-                        last: baseline(root.last_baseline),
-                    },
-                    reads_height: matches!(child.node.kind, BoxKind::Flex | BoxKind::Grid)
-                        || self.context().reads_own_height(child.id, space),
-                };
-            }
-            Err(reason) => reason,
-        };
+        let reason =
+            match result.and_then(|id| self.records.blocks.get(id).ok_or("missing".to_string())) {
+                Ok(root) => {
+                    let baseline = |v: f32| (!v.is_nan()).then_some(v);
+                    return Answer {
+                        inline: root.width,
+                        size: ItemSize {
+                            block: root.height,
+                            first: baseline(root.first_baseline),
+                            last: baseline(root.last_baseline),
+                        },
+                        reads_height: matches!(child.node.kind, BoxKind::Flex | BoxKind::Grid)
+                            || self.context().reads_own_height(child.id, space),
+                    };
+                }
+                Err(reason) => reason,
+            };
         *self.records.stats.leaves.entry(reason).or_default() += 1;
         self.leaf(child, parent, space)
     }
@@ -643,9 +627,9 @@ impl<'a> Sweep<'a, '_> {
         parent: u32,
         used: Used,
         space: &ConstraintSpace,
-    ) -> Result<u32, &'static str> {
+    ) -> Result<u32, String> {
         if self.work.depth >= 64 {
-            return Err("depth");
+            return Err("depth".to_string());
         }
         let boxes = self.islands.layout.boxes;
         let own = boxes.get(id).ok_or("missing")?;
@@ -692,7 +676,7 @@ impl<'a> Sweep<'a, '_> {
         self.work.levels.push(level);
         let Some(size) = result else {
             self.records.rollback(mark);
-            return Err(refused.unwrap_or("kernel"));
+            return Err(refused.unwrap_or("kernel").to_string());
         };
         self.records.stats.container(id, own.kind);
         let end = self.records.blocks.len();
