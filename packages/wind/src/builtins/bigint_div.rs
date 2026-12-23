@@ -73,6 +73,12 @@ fn div_or_rem(
     if divisor_len > MAX_DIVISOR_LIMBS {
         return if want_quotient { x / y } else { x % y };
     }
+    if !want_quotient
+        && divisor_len >= 2
+        && let Some(rem) = crate::builtins::bigint_mod::rem(x, y)
+    {
+        return rem;
+    }
     let result = if divisor_len == 1 {
         let d = y_digits.next().expect("single limb");
         div_rem_by_u64(scratch, x, y, d, want_quotient)
