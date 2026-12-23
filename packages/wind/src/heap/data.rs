@@ -282,14 +282,14 @@ pub struct ArgumentsData {
     pub map: Vec<Option<UpvalId>>,
 }
 
-/// One frame of a kept stack. The position is taken at construction, because the code can be
-/// stored away before something reads the stack.
+/// One frame of a kept stack. `offset` holds a bytecode pc until resolved to a source byte
+/// offset on read or before the chunk body is freed.
 #[derive(Clone, Copy, Debug)]
 pub struct StackFrame {
     pub chunk: ChunkId,
-    /// Byte offset in the source of the script.
     pub offset: u32,
     pub construct: bool,
+    pub resolved: bool,
 }
 
 /// Stack of an error object: compact until something reads it, since most are never read.
