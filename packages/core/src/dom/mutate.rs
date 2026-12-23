@@ -127,7 +127,7 @@ fn refresh_image_attr(doc: &mut WaveDoc, node: NodeId, name: &str) {
             .map_or((false, false), |el| {
                 let local = &*el.local_name;
                 (
-                    local == "img" && matches!(name, "src" | "srcset" | "sizes"),
+                    local == "img" && matches!(name, "src" | "srcset" | "sizes" | "loading"),
                     local == "source" && matches!(name, "srcset" | "sizes" | "media" | "type"),
                 )
             });

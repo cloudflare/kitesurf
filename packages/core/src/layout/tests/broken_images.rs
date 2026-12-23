@@ -290,3 +290,100 @@ fn unfetched_lazy_image_reserves_attribute_box_and_zero_without_sizes() {
     assert_size(&dom, "#d16", [192.0, 108.0], "still unfetched");
     assert_size(&dom, "#d17", [300.0, 0.0], "still unfetched");
 }
+
+#[test]
+fn lazy_viewport_margin_matches_distance_rule() {
+    use crate::wave_doc::{rect_within_lazy_viewport, LAZY_IMAGE_MARGIN_PX};
+    use wave_layout::geometry::PhysicalRect;
+
+    let rect = |x, y, width, height| PhysicalRect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let (vw, vh) = (800.0, 600.0);
+    assert!(rect_within_lazy_viewport(rect(0.0, 0.0, 10.0, 10.0), vw, vh));
+    assert!(rect_within_lazy_viewport(
+        rect(0.0, vh + LAZY_IMAGE_MARGIN_PX, 0.0, 0.0),
+        vw,
+        vh
+    ));
+    assert!(!rect_within_lazy_viewport(
+        rect(0.0, vh + LAZY_IMAGE_MARGIN_PX + 1.0, 0.0, 0.0),
+        vw,
+        vh
+    ));
+    assert!(rect_within_lazy_viewport(
+        rect(0.0, -LAZY_IMAGE_MARGIN_PX - 10.0, 10.0, 10.0),
+        vw,
+        vh
+    ));
+    assert!(!rect_within_lazy_viewport(
+        rect(0.0, -LAZY_IMAGE_MARGIN_PX - 11.0, 10.0, 10.0),
+        vw,
+        vh
+    ));
+    assert!(rect_within_lazy_viewport(
+        rect(vw + LAZY_IMAGE_MARGIN_PX, 0.0, 0.0, 0.0),
+        vw,
+        vh
+    ));
+    assert!(!rect_within_lazy_viewport(
+        rect(vw + LAZY_IMAGE_MARGIN_PX + 1.0, 0.0, 0.0, 0.0),
+        vw,
+        vh
+    ));
+    assert!(!rect_within_lazy_viewport(
+        rect(0.0, f32::NAN, 0.0, 0.0),
+        vw,
+        vh
+    ));
+}
+
+#[test]
+fn far_lazy_image_is_deferred_until_near_viewport() {
+    let dom = laid_out(concat!(
+        "<div style='width:300px'>",
+        "<img id=near src='/near.png' loading=lazy alt='tt' width=192 height=108 style='width:100%;height:auto'>",
+        "</div>",
+        "<div style='width:300px;margin-top:9000px'>",
+        "<img id=far src='/far.png' loading=lazy alt='tt' width=192 height=108 style='width:100%;height:auto'>",
+        "</div>",
+        "<div style='width:300px'>",
+        "<img id=far_eager src='/far_eager.png' loading=eager alt='tt' width=192 height=108 style='width:100%;height:auto'>",
+        "</div>",
+        "<div style='width:300px'>",
+        "<img id=far_nosrc loading=lazy alt='tt' width=192 height=108 style='width:100%;height:auto'>",
+        "</div>",
+        "<div style='width:300px'>",
+        "<img id=far_emptysrc src='' loading=lazy alt='tt' width=192 height=108 style='width:100%;height:auto'>",
+        "</div>",
+    ));
+    {
+        let doc = dom.doc_for_test();
+        let doc = doc.borrow();
+        assert_eq!(doc.pending_image_nodes("https://test.example/near.png").len(), 1);
+        assert_eq!(doc.pending_image_nodes("https://test.example/far_eager.png").len(), 1);
+        assert!(doc.pending_image_nodes("https://test.example/far.png").is_empty());
+    }
+    assert_size(&dom, "#far", [300.0, 168.75], "deferred far lazy image");
+    for sel in ["#far_nosrc", "#far_emptysrc"] {
+        let box_rect = rect(&dom, sel);
+        assert!(
+            (box_rect[3] - 20.0).abs() < 0.1 && box_rect[2] > 0.0 && box_rect[2] < 300.0,
+            "{sel} box {box_rect:?}, want alt text line"
+        );
+    }
+
+    dom.set_page_scroll(0.0, 8000.0);
+    {
+        let doc = dom.doc_for_test();
+        let doc = doc.borrow();
+        assert_eq!(
+            doc.pending_image_nodes("https://test.example/far.png").len(),
+            1,
+            "scrolling within the lazy margin enqueues the deferred image"
+        );
+    }
+}

@@ -57,6 +57,24 @@ const DEFAULT_BASE_URL: &str = "https://kitesurf.local/";
 const MAX_IMAGE_RGBA_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_IMAGE_DECODE_BYTES: u64 = MAX_IMAGE_RGBA_BYTES * 2;
 const DEFAULT_DECODE_MAX_DIM: u32 = 600;
+/// Margin beyond each viewport edge (in CSS pixels) within which `loading="lazy"` images load.
+pub(crate) const LAZY_IMAGE_MARGIN_PX: f32 = 1250.0;
+
+/// Whether a box in viewport coordinates lies within the lazy-loading margin of the viewport.
+pub(crate) fn rect_within_lazy_viewport(
+    rect: PhysicalRect,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> bool {
+    let left = rect.x;
+    let top = rect.y;
+    let right = rect.x + rect.width.max(0.0);
+    let bottom = rect.y + rect.height.max(0.0);
+    right >= -LAZY_IMAGE_MARGIN_PX
+        && left <= viewport_width + LAZY_IMAGE_MARGIN_PX
+        && bottom >= -LAZY_IMAGE_MARGIN_PX
+        && top <= viewport_height + LAZY_IMAGE_MARGIN_PX
+}
 
 /// Decoded image resource attached to an image node or background URL.
 #[derive(Clone)]
@@ -283,6 +301,8 @@ pub struct WaveDoc {
     /// The nodes that wait for each URL. `image_node_urls` has the URL of a node, so that none of
     /// the others is looked at when it goes.
     pub pending_images: FxHashMap<String, FxHashSet<NodeId>>,
+    /// `<img>` nodes with `loading="lazy"` waiting to come within the viewport margin.
+    deferred_lazy_images: FxHashSet<NodeId>,
     pub image_node_urls: FxHashMap<NodeId, Arc<str>>,
     /// How many image pixels make one CSS pixel; only nodes where it is not 1 are listed.
     image_densities: FxHashMap<NodeId, f64>,
@@ -546,6 +566,7 @@ impl WaveDoc {
             iframe_images: FxHashMap::default(),
             svgs: InlineSvgs::default(),
             pending_images: FxHashMap::default(),
+            deferred_lazy_images: FxHashSet::default(),
             image_node_urls: FxHashMap::default(),
             image_densities: FxHashMap::default(),
             pending_background_images: FxHashSet::default(),
@@ -783,6 +804,9 @@ impl WaveDoc {
         self.dom.set_color_scheme(dark);
         if old.width != width || old.height != height || old_dark != dark {
             self.refresh_responsive_images();
+        }
+        if old.width != width || old.height != height {
+            self.enqueue_visible_lazy_images();
         }
     }
 
@@ -1294,6 +1318,7 @@ impl WaveDoc {
         if is_up_to_date {
             self.lay_out_fields();
             self.reveal_caret();
+            self.enqueue_visible_lazy_images();
             return;
         }
         for node in restyled.faded {
@@ -1308,6 +1333,7 @@ impl WaveDoc {
         self.seen_scroll = self.layout.scroll().clone();
         self.lay_out_fields();
         self.reveal_caret();
+        self.enqueue_visible_lazy_images();
     }
 
     /// Lay out what the user or a script put into text fields. Their boxes stay, so a letter costs
@@ -1405,6 +1431,7 @@ impl WaveDoc {
         });
         if old.width != width || old.height != height {
             self.refresh_responsive_images();
+            self.enqueue_visible_lazy_images();
         }
     }
 
@@ -1636,6 +1663,7 @@ impl WaveDoc {
             .select_image_source(node)
             .and_then(|source| Some((self.resolve_url(&source.url)?, source.density)));
         let Some((resolved, density)) = resolved else {
+            self.deferred_lazy_images.remove(&node);
             self.remove_pending_image_node(node);
             self.clear_image_for_node(node);
             return;
@@ -1648,6 +1676,7 @@ impl WaveDoc {
             .get(&resolved)
             .is_some_and(|waiting| waiting.contains(&node));
         if same_url && (already_loaded || already_pending) {
+            self.deferred_lazy_images.remove(&node);
             return;
         }
         self.remove_pending_image_node(node);
@@ -1657,10 +1686,19 @@ impl WaveDoc {
             self.image_densities.insert(node, density);
         }
         if let Some((url, cached)) = self.image_cache.get_key_value(&*resolved) {
+            self.deferred_lazy_images.remove(&node);
             let (url, cached) = (url.clone(), cached.clone());
             self.apply_image_to_node(&url, node, cached, 0);
             return;
         }
+        if self.is_lazy_image(node) && !self.is_lazy_image_near_viewport(node) {
+            self.deferred_lazy_images.insert(node);
+            if self.image_node_urls.contains_key(&node) || self.images.contains_key(&node) {
+                self.clear_image_for_node(node);
+            }
+            return;
+        }
+        self.deferred_lazy_images.remove(&node);
         let pending_exists = self.pending_images.contains_key(&resolved)
             || self.pending_background_images.contains(&resolved)
             || self.pending_svg_images.contains(&resolved);
@@ -1674,6 +1712,46 @@ impl WaveDoc {
         self.set_image_placeholder(node, url);
         if !pending_exists {
             self.fetch_resource(resolved, "Image", Some(node), None);
+        }
+    }
+
+    fn is_lazy_image(&self, node: NodeId) -> bool {
+        self.dom
+            .attr(node, &local_name!("loading"))
+            .is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
+    }
+
+    fn is_lazy_image_near_viewport(&self, node: NodeId) -> bool {
+        let Some(rect) = wave_layout::query::bounding_client_rect(
+            self.layout.fragments(),
+            node,
+            self.layout.scroll(),
+        ) else {
+            return false;
+        };
+        let viewport = self.dom.viewport();
+        rect_within_lazy_viewport(rect, viewport.width.max(0.0), viewport.height.max(0.0))
+    }
+
+    /// Enqueue deferred `loading="lazy"` images that entered the viewport margin or lost `lazy`.
+    pub(crate) fn enqueue_visible_lazy_images(&mut self) {
+        if self.deferred_lazy_images.is_empty() {
+            return;
+        }
+        let candidates = in_id_order(self.deferred_lazy_images.iter().copied());
+        let mut ready = Vec::new();
+        for node in candidates {
+            if !self.dom.is_in_document(node) {
+                self.deferred_lazy_images.remove(&node);
+                continue;
+            }
+            if !self.is_lazy_image(node) || self.is_lazy_image_near_viewport(node) {
+                ready.push(node);
+            }
+        }
+        for node in ready {
+            self.deferred_lazy_images.remove(&node);
+            self.load_image_for_node(node);
         }
     }
 
@@ -2891,6 +2969,7 @@ impl WaveDoc {
             + self.loaded_stylesheets.len()
             + self.loaded_stylesheet_media.len()
             + self.images.len()
+            + self.deferred_lazy_images.len()
             + self.image_node_urls.len()
             + self.image_densities.len()
             + self.canvas_images.len()
@@ -2949,6 +3028,15 @@ impl WaveDoc {
                 self.remove_pending_image_node(node);
                 self.image_node_urls.remove(&node);
                 self.image_densities.remove(&node);
+            }
+            let deferred_lazy: Vec<NodeId> = self
+                .deferred_lazy_images
+                .iter()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in deferred_lazy {
+                self.deferred_lazy_images.remove(&node);
             }
             let densities: Vec<NodeId> = self
                 .image_densities
@@ -3037,6 +3125,7 @@ impl WaveDoc {
             }
             self.take_pending_link(id);
             self.clear_loaded_link(id);
+            self.deferred_lazy_images.remove(&id);
             self.remove_pending_image_node(id);
             self.images.remove(&id);
             self.image_node_urls.remove(&id);
