@@ -565,6 +565,22 @@ fn function_to_string(
             "Function.prototype.toString called on non-function",
         ));
     };
+    if let Some(text) = vm.heap.memo.text_of(id) {
+        return Ok(Value::from_string(text));
+    }
+    let text = text_of_function(vm, host, this, id)?;
+    if let Some(text) = text.as_string() {
+        vm.heap.memo.keep_text(id, text);
+    }
+    Ok(text)
+}
+
+fn text_of_function(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    id: ObjectId,
+) -> R<Value> {
     let source_atom = source_slot_atom(vm);
     let source = get_property(vm, host, this, source_atom)?;
     if source.is_string() {

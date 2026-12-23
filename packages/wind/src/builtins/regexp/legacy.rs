@@ -251,6 +251,15 @@ pub(super) fn record_match(vm: &mut Vm, rx: V, input: Sid, matched: &RegExpMatch
 
 /// The same for a RegExp that is known to be one of this realm.
 pub(super) fn write_match(vm: &mut Vm, input: Sid, matched: &RegExpMatch) {
+    write_spans(vm, input, &matched.range, &matched.captures);
+}
+
+pub(super) fn write_spans(
+    vm: &mut Vm,
+    input: Sid,
+    range: &Range<u32>,
+    captures: &[Option<Range<u32>>],
+) {
     let Some(elements) = state_of_realm(vm).and_then(|state| vm.heap.elements_of(state)) else {
         return;
     };
@@ -265,15 +274,15 @@ pub(super) fn write_match(vm: &mut Vm, input: Sid, matched: &RegExpMatch) {
     };
     slots[SLOT_INPUT] = sv(input);
     slots[SLOT_SUBJECT] = sv(input);
-    let groups = matched.captures.iter().take(CAPTURE_LIMIT);
+    let groups = captures.iter().take(CAPTURE_LIMIT);
     slots[SLOT_GROUPS] = num(groups.len() as u32);
     let mut put = |slot: usize, range: Option<&Range<u32>>| {
         let (start, end) = range.map_or((0, 0), |range| (range.start, range.end));
         slots[slot] = num(start);
         slots[slot + 1] = num(end);
     };
-    put(SPAN_MATCH, Some(&matched.range));
-    put(SPAN_PAREN, matched.captures.last().and_then(Option::as_ref));
+    put(SPAN_MATCH, Some(range));
+    put(SPAN_PAREN, captures.last().and_then(Option::as_ref));
     for (index, capture) in groups.enumerate() {
         put(SPAN_CAPTURES + 2 * index, capture.as_ref());
     }

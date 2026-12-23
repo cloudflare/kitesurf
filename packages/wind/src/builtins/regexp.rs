@@ -7,6 +7,8 @@
 use std::ops::Range;
 use std::rc::Rc;
 
+use smallvec::SmallVec;
+
 use super::number::{is_construct_call, new_target_prototype};
 use super::number_ops::to_uint32;
 use super::object::{define_data, set_function_meta};
@@ -506,8 +508,7 @@ fn regexp_exec(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     if let Some(input) = arg(args, 0).as_string()
         && let Some(rx) = plain::look(vm, this)
     {
-        let matched = rx.exec(vm, input)?;
-        return matched.map_or(Ok(V::NULL), |matched| build_match_array(vm, host, input, &matched));
+        return rx.exec_array(vm, host, input);
     }
     regexp_id(vm, this).ok_or_else(|| type_err(BAD))?;
     let input = to_str(vm, host, arg(args, 0))?;
@@ -518,7 +519,7 @@ fn regexp_exec(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
 fn exec_abstract(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
     let rx_id = rx.as_object().ok_or_else(|| type_err(BAD))?;
     if let Some(rx) = plain::look(vm, rx) {
-        return rx.exec(vm, input)?.map_or(Ok(V::NULL), |matched| build_match_array(vm, host, input, &matched));
+        return rx.exec_array(vm, host, input);
     }
     with_roots(vm, |vm| {
         vm.root_temp(rx);
@@ -552,17 +553,12 @@ fn build_match_array(vm: &mut Vm, host: H<'_>, input: Sid, matched: &RegExpMatch
         let input_value = sv(input); vm.root_temp(input_value);
         let groups = if matched.named_groups.is_empty() { V::UNDEFINED } else { named_obj(vm, host, input, matched, false)? };
         vm.root_temp(groups);
-        let shape = plain::match_shape(vm);
-        let id = fresh_object(vm, ObjectKind::Array, SlabClass::Class0, shape, vm.intrinsics.array_proto);
-        let result = V::from_object(id); vm.root_temp(result);
-        // The array takes everything at once, and nothing before that can start a collection.
-        let mut elements = Vec::with_capacity(1 + matched.captures.len());
-        elements.push(slice_value(vm, input, &matched.range));
-        for capture in &matched.captures { elements.push(capture.as_ref().map_or(V::UNDEFINED, |range| slice_value(vm, input, range))); }
-        let mut header = vm.heap.header(id);
-        header.elements = Some(vm.heap.alloc_elements(super::elements_from_owned(elements)));
-        header.aux = vm.heap.alloc_overflow(&[num(matched.range.start), input_value, groups]).raw();
-        vm.heap.set_header(id, &header);
+        let mut spans = SmallVec::<[Option<Range<u32>>; 4]>::new();
+        spans.push(Some(matched.range.clone()));
+        spans.extend(matched.captures.iter().cloned());
+        let values = plain::values_of(vm, input, &spans);
+        let result = plain::match_array(vm, input, matched.range.start, &values, groups);
+        vm.root_temp(result);
         if matched.indices.is_some() { let indices = build_indices(vm, host, input, matched)?; vm.root_temp(indices); data_prop(vm, host, result, "indices", indices)?; }
         Ok(result)
     })

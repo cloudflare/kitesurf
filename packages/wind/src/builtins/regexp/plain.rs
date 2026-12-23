@@ -7,7 +7,9 @@ use smallvec::SmallVec;
 use super::engine::Matches;
 use super::*;
 pub(super) use crate::builtins::regexp_cache::last_index_atom;
-use crate::heap::{FLAG_IS_PROTO, RegExpProtocol};
+use crate::builtins::elements_from_owned;
+use crate::heap::memo::Found;
+use crate::heap::{CompiledHandle, FLAG_IS_PROTO, RegExpProtocol};
 use crate::string::{MAX_STRING_UNITS, Text, TextBuilder};
 use crate::vm::property::{read_own_slot, write_own_slot};
 use crate::vm::with_callback;
@@ -246,12 +248,53 @@ impl Plain {
         Ok(found)
     }
 
-    pub(super) fn match_text(&self, vm: &mut Vm, host: H<'_>, input: Sid) -> R<V> {
-        if !self.is_global() {
+    /// `exec` with its result as a script gets it. The array is new every time, but the search
+    /// and the strings in it are the same for the same string.
+    pub(super) fn exec_array(&self, vm: &mut Vm, host: H<'_>, input: Sid) -> R<V> {
+        if self.flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0 {
             let matched = self.exec(vm, input)?;
             return matched.map_or(Ok(V::NULL), |matched| {
                 build_match_array(vm, host, input, &matched)
             });
+        }
+        let pattern = self.data.compiled;
+        if let Some(found) = vm.heap.memo.take_match(pattern, input) {
+            let mut result = V::NULL;
+            if let Some((Some(range), captures)) = found.spans.split_first() {
+                legacy::write_spans(vm, input, range, captures);
+                result = match_array(vm, input, range.start, &found.values, V::UNDEFINED);
+            }
+            vm.heap.memo.keep_match(found);
+            return Ok(result);
+        }
+        let matched = self.exec(vm, input)?;
+        let mut found = Found {
+            pattern,
+            input,
+            values: SmallVec::new(),
+            spans: SmallVec::new(),
+        };
+        let mut result = V::NULL;
+        if let Some(matched) = matched {
+            if !matched.named_groups.is_empty() || matched.indices.is_some() {
+                return build_match_array(vm, host, input, &matched);
+            }
+            found.spans.push(Some(matched.range));
+            found.spans.extend(matched.captures);
+            found.values = values_of(vm, input, &found.spans);
+            let index = found.spans[0].as_ref().map_or(0, |range| range.start);
+            result = match_array(vm, input, index, &found.values, V::UNDEFINED);
+        }
+        // A pattern that was compiled just now is only known under its handle from the next use on.
+        if pattern != CompiledHandle::default() {
+            vm.heap.memo.keep_match(found);
+        }
+        Ok(result)
+    }
+
+    pub(super) fn match_text(&self, vm: &mut Vm, host: H<'_>, input: Sid) -> R<V> {
+        if !self.is_global() {
+            return self.exec_array(vm, host, input);
         }
         let found = self.exec_all(vm, input)?;
         if found.is_empty() {
@@ -273,6 +316,41 @@ impl Plain {
         legacy::write_match(vm, input, &matched);
         Ok(num(matched.range.start))
     }
+}
+
+/// The strings of a result array, the whole match first.
+pub(super) fn values_of(vm: &mut Vm, input: Sid, spans: &[Option<Range<u32>>]) -> SmallVec<[V; 4]> {
+    let spans = spans.iter().map(Option::as_ref);
+    spans
+        .map(|span| span.map_or(V::UNDEFINED, |range| slice_value(vm, input, range)))
+        .collect()
+}
+
+/// Creates a result array. It keeps everything that goes into it alive while it does.
+pub(super) fn match_array(vm: &mut Vm, input: Sid, index: u32, values: &[V], groups: V) -> V {
+    let shape = match_shape(vm);
+    let base = vm.enter_roots();
+    vm.root_temp(sv(input));
+    vm.root_temp(groups);
+    for &value in values {
+        vm.root_temp(value);
+    }
+    let id = fresh_object(
+        vm,
+        ObjectKind::Array,
+        SlabClass::Class0,
+        shape,
+        vm.intrinsics.array_proto,
+    );
+    vm.exit_roots(base);
+    // The array takes everything at once, and nothing before that can start a collection.
+    let mut header = vm.heap.header(id);
+    let elements = elements_from_owned(values.to_vec());
+    header.elements = Some(vm.heap.alloc_elements(elements));
+    let outside = [num(index), sv(input), groups];
+    header.aux = vm.heap.alloc_overflow(&outside).raw();
+    vm.heap.set_header(id, &header);
+    V::from_object(id)
 }
 
 /// Recognizes a RegExp that `look` accepts.

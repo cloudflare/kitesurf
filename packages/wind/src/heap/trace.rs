@@ -484,6 +484,7 @@ impl Heap {
             shapes: _,
             spare_lists: _,
             regexp_lookups: _,
+            memo: _,
             stack_trace_objects: _,
             external: _,
             roots: _,

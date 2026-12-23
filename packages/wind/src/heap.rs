@@ -17,6 +17,7 @@ mod pages;
 mod parts;
 pub mod promise;
 mod trace;
+pub(crate) mod memo;
 mod trim;
 #[cfg(test)]
 mod tests;
@@ -350,6 +351,7 @@ pub struct Heap {
     pub(crate) proxies: Arena<ProxyData>,
     pub(crate) regexps: Arena<RegExpData>,
     pub(crate) regexp_lookups: RegExpLookups,
+    pub(crate) memo: memo::Memo,
     pub(crate) promises: Arena<PromiseData>,
     pub(crate) native_slots: Arena<NativeSlots>,
     pub(crate) generators: Arena<GeneratorData>,
@@ -410,6 +412,7 @@ impl Heap {
             proxies: Arena::new(),
             regexps: Arena::new(),
             regexp_lookups: RegExpLookups::default(),
+            memo: memo::Memo::default(),
             promises: Arena::new(),
             native_slots: Arena::new(),
             generators: Arena::new(),
