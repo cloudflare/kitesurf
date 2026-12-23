@@ -171,8 +171,11 @@ _CASES = [
     "shim.bytes",
     "shim.children",
     "shim.class-list",
+    "shim.events",
     "shim.options",
     "shim.style",
+    "shim.style-lookup",
+    "shim.style-read",
     "style.cascade",
     "style.inheritance",
 ]
