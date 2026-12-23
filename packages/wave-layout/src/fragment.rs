@@ -740,7 +740,7 @@ impl FragmentInit {
     }
 }
 
-fn inset_rect(rect: PhysicalRect, edges: PhysicalEdges) -> PhysicalRect {
+pub(crate) fn inset_rect(rect: PhysicalRect, edges: PhysicalEdges) -> PhysicalRect {
     PhysicalRect {
         x: rect.x + edges.left,
         y: rect.y + edges.top,

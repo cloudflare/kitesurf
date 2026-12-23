@@ -24,8 +24,39 @@ pub struct LayoutView<'a> {
     scroll: Option<&'a ScrollState>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Piece(FragmentId);
+
+#[derive(Clone, Copy)]
+pub struct PieceFacts {
+    pub border: PhysicalRect,
+    pub node: Option<NodeId>,
+    pub first_child: Option<Piece>,
+    pub next_sibling: Option<Piece>,
+    pub is_stacking_context: bool,
+    pub is_fixed_position: bool,
+    pub is_positioned: bool,
+    pub is_float: bool,
+    pub is_inline_level: bool,
+    pub clips_overflow: bool,
+    pub skips_contents: bool,
+    pub is_sticky: bool,
+    pub transform: Option<[f32; 6]>,
+}
+
+impl Piece {
+    #[inline]
+    pub fn index(self) -> u32 {
+        self.0.index()
+    }
+}
+
+impl From<Piece> for FragmentId {
+    #[inline]
+    fn from(piece: Piece) -> Self {
+        piece.0
+    }
+}
 
 /// What paints a piece's style: an element node or a pseudo-element's box id.
 #[derive(Clone, Copy)]
@@ -295,8 +326,75 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
+    pub fn facts(self, piece: Piece) -> Option<PieceFacts> {
+        let fragment = self.fragments.get(piece.0)?;
+        Some(PieceFacts {
+            border: fragment.border_rect,
+            node: fragment.node_id,
+            first_child: fragment.first_child.map(Piece),
+            next_sibling: fragment.next_sibling.map(Piece),
+            is_stacking_context: fragment.is_stacking_context(),
+            is_fixed_position: fragment.is_fixed_position(),
+            is_positioned: fragment.is_positioned(),
+            is_float: fragment.is_float(),
+            is_inline_level: fragment.is_inline_level(),
+            clips_overflow: fragment.clips_overflow(),
+            skips_contents: fragment.skips_contents(),
+            is_sticky: matches!(fragment.payload(), FragmentPayload::Sticky(_)),
+            transform: self.fragments.transform(piece.0),
+        })
+    }
+
+    #[inline]
+    pub fn next_sibling(self, piece: Piece) -> Option<Piece> {
+        self.fragments.get(piece.0)?.next_sibling.map(Piece)
+    }
+
+    #[inline]
     pub fn node(self, piece: Piece) -> Option<NodeId> {
         self.fragments.get(piece.0)?.node_id
+    }
+
+    #[inline]
+    pub fn is_stacking_context(self, piece: Piece) -> bool {
+        self.fragments
+            .get(piece.0)
+            .is_some_and(|fragment| fragment.is_stacking_context())
+    }
+
+    #[inline]
+    pub fn is_positioned(self, piece: Piece) -> bool {
+        self.fragments
+            .get(piece.0)
+            .is_some_and(|fragment| fragment.is_positioned())
+    }
+
+    #[inline]
+    pub fn is_float(self, piece: Piece) -> bool {
+        self.fragments
+            .get(piece.0)
+            .is_some_and(|fragment| fragment.is_float())
+    }
+
+    #[inline]
+    pub fn is_inline_level(self, piece: Piece) -> bool {
+        self.fragments
+            .get(piece.0)
+            .is_some_and(|fragment| fragment.is_inline_level())
+    }
+
+    #[inline]
+    pub fn z_index(self, piece: Piece) -> Option<i32> {
+        self.fragments.get(piece.0)?.z_index(self.fragments)
+    }
+
+    #[inline]
+    pub fn has_lines(self, piece: Piece) -> bool {
+        let Some(fragment) = self.fragments.get(piece.0) else {
+            return false;
+        };
+        !self.fragments.lines_for(fragment).is_empty()
+            || matches!(fragment.payload(), FragmentPayload::LineRange { .. })
     }
 
     #[inline]
@@ -441,13 +539,6 @@ impl<'a> LayoutView<'a> {
         lines
             .iter()
             .map(move |line| (line, self.fragments.line_items(line)))
-    }
-
-    #[inline]
-    pub fn has_lines(self, piece: Piece) -> bool {
-        self.fragments
-            .get(piece.0)
-            .is_some_and(|fragment| !self.fragments.lines_for(fragment).is_empty())
     }
 
     #[inline]
@@ -606,6 +697,11 @@ impl<'a> LayoutView<'a> {
     #[inline]
     pub fn doc_position(self, piece: Piece) -> Option<PhysicalPoint> {
         query::doc_position(self.fragments, piece.0)
+    }
+
+    #[inline]
+    pub fn sticky_offset(self, piece: Piece, scroll: &ScrollState) -> PhysicalPoint {
+        query::compute_sticky_offset(self.fragments, piece.0, scroll)
     }
 
     #[inline]

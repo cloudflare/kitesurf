@@ -260,19 +260,21 @@ pub(super) fn physical_x(dir: Direction, inline: f32, offset: f32, width: f32) -
     }
 }
 
-pub(super) const FRAME_BFC: u8 = 1;
+pub(super) const FRAME_BFC: u16 = 1;
 /// The margins of the first children still collapse with that of the block.
-pub(super) const FRAME_TOP_OPEN: u8 = 1 << 1;
-pub(super) const FRAME_PLACED: u8 = 1 << 2;
+pub(super) const FRAME_TOP_OPEN: u16 = 1 << 1;
+pub(super) const FRAME_PLACED: u16 = 1 << 2;
 /// It has a child that margins do not collapse through.
-pub(super) const FRAME_SOLID: u8 = 1 << 3;
+pub(super) const FRAME_SOLID: u16 = 1 << 3;
 /// The outside marker of this list item still waits for its line.
-pub(super) const FRAME_MARKER: u8 = 1 << 4;
-pub(super) const FRAME_AUTO_HEIGHT: u8 = 1 << 5;
+pub(super) const FRAME_MARKER: u16 = 1 << 4;
+pub(super) const FRAME_AUTO_HEIGHT: u16 = 1 << 5;
 /// It has a child box in flow or a float, so its lines are in anonymous blocks.
-pub(super) const FRAME_HAS_BLOCKS: u8 = 1 << 6;
+pub(super) const FRAME_HAS_BLOCKS: u16 = 1 << 6;
 /// The block's inline `::after` text went into its last line run.
-pub(super) const FRAME_END_TAKEN: u8 = 1 << 7;
+pub(super) const FRAME_END_TAKEN: u16 = 1 << 7;
+/// Its children or something inside it need the flat tree.
+pub(super) const FRAME_FLAT: u16 = 1 << 8;
 
 /// A block that is not finished: all that is needed to go on in it, together with its record.
 #[derive(Clone, Copy, Debug)]
@@ -303,11 +305,11 @@ pub(super) struct Frame {
     pub(super) reach: (f32, f32),
     /// The height of a block that the old engine finished.
     pub(super) old_height: Option<f32>,
-    pub(super) flags: u8,
+    pub(super) flags: u16,
 }
 
 impl Frame {
-    pub(super) fn has(&self, flag: u8) -> bool {
+    pub(super) fn has(&self, flag: u16) -> bool {
         self.flags & flag != 0
     }
 

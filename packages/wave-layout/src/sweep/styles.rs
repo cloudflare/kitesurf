@@ -10,6 +10,7 @@ use style::selector_parser::PseudoElement;
 use wave_dom::element::ElementData;
 use wave_dom::{Document, NodeId};
 
+use super::flat;
 use super::generated::{GeneratedText, PieceText};
 use crate::box_tree::StyleId;
 use crate::style_extract::{
@@ -50,6 +51,8 @@ pub(super) struct SweepStyle {
     /// The element's `content-visibility` is `auto`, which the old engine lays out.
     auto_visibility: bool,
     pub(super) role: Role,
+    /// Its children need the flat tree: a `details`, a slot or a shadow host.
+    pub(super) flat: bool,
     pub(super) flags: u8,
     pub(super) hash: u64,
     /// Where the computed style is.
@@ -110,13 +113,18 @@ impl<'a> Styles<'a> {
         let id = *self.ids.entry(key as usize).or_insert(next);
         if id == next {
             let style = extract_box_style(computed);
-            let auto_visibility =
-                *computed.get_content_visibility() == style::values::computed::ContentVisibility::Auto;
-            let role = if auto_visibility { Role::Island } else { role_of(el, &style) };
+            let auto_visibility = *computed.get_content_visibility()
+                == style::values::computed::ContentVisibility::Auto;
+            let role = if auto_visibility {
+                Role::Island
+            } else {
+                role_of(el, &style)
+            };
             self.list.push(SweepStyle {
                 tag: el.local_name.clone(),
                 auto_visibility,
                 role,
+                flat: flat::needs_flat(el),
                 flags: flags_of(&style),
                 hash: style.hash64(),
                 address: key as usize,
@@ -126,7 +134,12 @@ impl<'a> Styles<'a> {
         } else if self.list[id as usize].tag != el.local_name {
             let entry = &mut self.list[id as usize];
             entry.tag = el.local_name.clone();
-            entry.role = if entry.auto_visibility { Role::Island } else { role_of(el, &entry.style) };
+            entry.role = if entry.auto_visibility {
+                Role::Island
+            } else {
+                role_of(el, &entry.style)
+            };
+            entry.flat = flat::needs_flat(el);
         }
         Some(id)
     }
@@ -165,7 +178,6 @@ impl<'a> Styles<'a> {
 /// Elements whose boxes do not follow from their style alone.
 pub(super) fn is_special(el: &ElementData) -> bool {
     !el.ns.is_html()
-        || el.shadow_root().is_some()
         || matches!(
             &*el.local_name,
             "img"
@@ -180,11 +192,9 @@ pub(super) fn is_special(el: &ElementData) -> bool {
                 | "object"
                 | "embed"
                 | "button"
-                | "details"
                 | "fieldset"
                 | "optgroup"
                 | "option"
-                | "slot"
                 | "rt"
                 | "rp"
         )

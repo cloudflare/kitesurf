@@ -11,9 +11,10 @@ pub(super) mod nested;
 use style::selector_parser::PseudoElement;
 use wave_dom::{Document, NodeId};
 
+use super::flat;
 use super::floats::{Band, Floats};
 use super::flow::{
-    resolve_in, Ending, Frame, Strut, FRAME_AUTO_HEIGHT, FRAME_BFC, FRAME_END_TAKEN,
+    resolve_in, Ending, Frame, Strut, FRAME_AUTO_HEIGHT, FRAME_BFC, FRAME_END_TAKEN, FRAME_FLAT,
     FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
 };
 use super::island::{Islands, Reason};
@@ -150,7 +151,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
 
     fn open_root(&mut self) {
         let doc = self.doc;
-        let mut child = doc.links(doc.root()).and_then(|links| links.first_child());
+        let mut child = self.first_child(doc.root(), false);
         while let Some(node) = child {
             if let Some(el) = doc.element(node) {
                 if let Some(style) = self.styles.of(el) {
@@ -163,20 +164,12 @@ impl<'a, 'r> Sweep<'a, 'r> {
     }
 
     /// The node after `node` and all that is in it, inside of `container`.
-    pub(super) fn after(&self, container: NodeId, node: NodeId) -> Option<NodeId> {
-        let mut links = self.doc.links(node)?;
-        loop {
-            if links.next_sibling.is_some() {
-                return links.next_sibling;
-            }
-            // Children of an element without a box are on one level with its siblings.
-            let parent = links.parent.filter(|&parent| parent != container)?;
-            links = self.doc.links(parent)?;
-        }
+    pub(super) fn after(&self, container: NodeId, node: NodeId, flat: bool) -> Option<NodeId> {
+        flat::after(self.doc, container, node, flat)
     }
 
-    pub(super) fn first_child(&self, node: NodeId) -> Option<NodeId> {
-        self.doc.links(node)?.first_child()
+    pub(super) fn first_child(&self, node: NodeId, flat: bool) -> Option<NodeId> {
+        flat::first_child(self.doc, node, flat)
     }
 
     fn visit(&mut self, node: NodeId) {
@@ -187,17 +180,30 @@ impl<'a, 'r> Sweep<'a, 'r> {
             return;
         };
         let style = self.styles.of(el);
-        let role = style.map_or(Role::None, |style| self.styles.get(style).role);
+        let (role, flat) = style.map_or((Role::None, false), |style| {
+            let entry = self.styles.get(style);
+            (entry.role, entry.flat)
+        });
         if role == Role::Inline {
             self.lines(top, Some(node), false);
             return;
         }
+        let is_details_island = flat && flat::is_details_island(self.doc, node);
+        if role == Role::Contents && flat && (is_details_island || flat::is_closed(self.doc, node))
+        {
+            self.cut(top);
+            return;
+        }
+        if role == Role::Contents && flat {
+            self.state.frames[top].flags |= FRAME_FLAT;
+        }
+        let container_flat = self.state.frames[top].flags & FRAME_FLAT != 0;
         let has_pseudos = role == Role::Contents && self.has_pseudos(node);
         self.state.frames[top].next = match role {
             Role::Contents => self
-                .first_child(node)
-                .or_else(|| self.after(container, node)),
-            _ => self.after(container, node),
+                .first_child(node, flat)
+                .or_else(|| self.after(container, node, container_flat)),
+            _ => self.after(container, node, container_flat),
         };
         match (role, style) {
             _ if has_pseudos => self.cut(top),
@@ -209,7 +215,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             (Role::Block, Some(style)) => {
                 let parent = self.styles.get(self.state.frames[top].style);
                 self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
-                if parent.flags & STYLE_PLACES_ITEMS != 0 {
+                if parent.flags & STYLE_PLACES_ITEMS != 0 || is_details_island {
                     self.island(top, node, style);
                 } else {
                     self.open(node, style, false);
@@ -337,6 +343,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
             self.styles.get(parent.style).style.direction
         });
         let mut flags = 0;
+        if entry.flat {
+            flags |= FRAME_FLAT;
+        }
         if is_bfc {
             flags |= FRAME_BFC;
         } else if !used.has_top_edge {
@@ -416,12 +425,13 @@ impl<'a, 'r> Sweep<'a, 'r> {
             reach_bottom: 0.0,
             key: [hash as u32, (hash >> 32) as u32],
         });
+        let flat = entry.flat;
         let page_top = parent.map_or(0.0, |parent| {
             parent.page_top + parent.used.edge_top + parent.cursor
         });
         self.state.frames.push(Frame {
             node,
-            next: self.first_child(node),
+            next: self.first_child(node, flat),
             record,
             style: style_id,
             used,
@@ -942,6 +952,19 @@ impl<'a, 'r> Sweep<'a, 'r> {
     fn close(&mut self) {
         let index = self.state.frames.len() - 1;
         let node = self.state.frames[index].node;
+        // A closed `details` hides content that still has baselines in the old engine, so its own
+        // baselines come from there. Nested layouts refuse it before they get here.
+        if flat::is_closed(self.doc, node) {
+            let old = self.islands.block(node, Reason::Cut);
+            let frame = &mut self.state.frames[index];
+            frame.first_baseline = old.first_baseline;
+            frame.last_baseline = old.last_baseline;
+            if flat::has_hidden_box(self.doc, self.styles, node) {
+                frame.cursor += frame.pending.sum();
+                frame.pending = Strut::default();
+                frame.flags |= FRAME_SOLID;
+            }
+        }
         let context = self.state.frames[index].context as usize;
         let ends_with_floats = context == index
             && self
