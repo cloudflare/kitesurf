@@ -12,7 +12,7 @@ use crate::fc::grid::{
     span_size, track_count, track_pct, tracks_from_defs, Axis, Contribution, Item, ItemSet,
     OptMargins, Placement, Sizing, Track, MAX_TRACKS,
 };
-use crate::geometry::{Direction, PhysicalRect, WritingMode};
+use crate::geometry::{Direction, LogicalEdges, PhysicalEdges, PhysicalRect, WritingMode};
 use crate::style_extract::{
     AlignValue, BoxStyle, GridTrackList, LengthPct, LengthPctAuto, OverflowMode, PositionKind,
     TrackSize,
@@ -114,6 +114,7 @@ pub(super) struct Grid {
     col_bases: Vec<[f32; 2]>,
     row_bases: Vec<[f32; 2]>,
     pub rects: Vec<PhysicalRect>,
+    pub margins: Vec<PhysicalEdges>,
     pub first: Option<f32>,
     pub last: Option<f32>,
 }
@@ -817,6 +818,7 @@ impl Grid {
         self.trials.clear();
         self.laid.clear();
         self.rects.clear();
+        self.margins.clear();
         self.first = None;
         self.last = None;
         let (mode, dir) = (s.writing_mode, s.direction);
@@ -1485,6 +1487,15 @@ impl Grid {
     fn finish(&mut self, st: &State) {
         let rtl = st.dir == Direction::Rtl;
         for l in &self.laid {
+            self.margins.push(
+                LogicalEdges {
+                    inline_start: l.im[0],
+                    inline_end: l.im[1],
+                    block_start: l.bm[0],
+                    block_end: l.bm[1],
+                }
+                .to_physical(st.mode, st.dir),
+            );
             let x = if rtl {
                 st.width - (l.x + l.rect_width)
             } else {

@@ -197,9 +197,10 @@ impl Adapter for Scratch {
             let mut rect = rect;
             rect.x += used.edge_left;
             rect.y += used.edge_top;
+            let margins = self.kernel.margins.get(i).copied();
             if !q
                 .items
-                .place(i, question.inline, space.used_block, &space, rect)?
+                .place(i, question.inline, space.used_block, &space, rect, margins)?
             {
                 break;
             }

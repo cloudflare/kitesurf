@@ -12,8 +12,8 @@ use wave_dom::{Document, NodeId};
 
 use super::flow::resolve_in;
 use super::record::{
-    BlockRecord, Chunks, Origin, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_BEFORE,
-    RECORD_DEAD, RECORD_POSITIONED,
+    BlockRecord, Chunks, Origin, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_ATOMIC,
+    RECORD_BEFORE, RECORD_DEAD, RECORD_POSITIONED,
 };
 use super::styles::Styles;
 use super::walk::Records;
@@ -21,9 +21,7 @@ use crate::fc::block::resolve_edges;
 use crate::fragment::inset_rect;
 use crate::geometry::{Direction, PhysicalEdges, PhysicalPoint, PhysicalRect, WritingMode};
 use crate::round_grid::LAYOUT_UNIT;
-use crate::style_extract::{
-    extract_box_style, BoxStyle, DisplayMode, FloatSide, PositionKind,
-};
+use crate::style_extract::{extract_box_style, BoxStyle, DisplayMode, FloatSide, PositionKind};
 use crate::view::{Edges, Rounded};
 
 const EMPTY: u32 = u32::MAX;
@@ -207,7 +205,10 @@ impl<'a> ReadStyles<'a> {
         }
         if block.flags & RECORD_ANONYMOUS != 0 {
             let parent = self.style(block.parent)?;
-            return Some(BoxStyle::inherited_for_anonymous(parent, DisplayMode::Block));
+            return Some(BoxStyle::inherited_for_anonymous(
+                parent,
+                DisplayMode::Block,
+            ));
         }
         if doc.element(block.node).is_none() && doc.text(block.node).is_some() {
             let parent = self.style(block.parent)?;
@@ -438,10 +439,65 @@ impl<'a> RecordView<'a> {
         })
     }
 
+    fn specified_margins(&self, style: &BoxStyle, basis: f32) -> PhysicalEdges {
+        let values = style
+            .margin
+            .map(|value| value.resolve(Some(basis)).unwrap_or(0.0));
+        PhysicalEdges {
+            top: values[0],
+            right: values[1],
+            bottom: values[2],
+            left: values[3],
+        }
+    }
+
     pub(crate) fn margin(&self, piece: RecordPiece) -> Option<PhysicalEdges> {
         let block = self.block(piece)?;
+        if let Some(&margins) = self.records.margins.get(&piece.0) {
+            return Some(margins);
+        }
         let style = self.style(piece.0)?;
         let basis = self.containing_width(piece.0);
+        if block.flags & RECORD_ATOMIC != 0 {
+            return Some(self.specified_margins(style, basis));
+        }
+        if let Some(parent) = self.parent(piece) {
+            if let Some(parent_style) = self.style(parent.0) {
+                let items = matches!(
+                    parent_style.display,
+                    DisplayMode::Flex
+                        | DisplayMode::InlineFlex
+                        | DisplayMode::Grid
+                        | DisplayMode::InlineGrid
+                );
+                if items {
+                    return Some(self.specified_margins(style, basis));
+                }
+                let table = matches!(
+                    parent_style.display,
+                    DisplayMode::Table | DisplayMode::InlineTable
+                );
+                let table_part = matches!(
+                    parent_style.display,
+                    DisplayMode::TableRowGroup
+                        | DisplayMode::TableHeaderGroup
+                        | DisplayMode::TableFooterGroup
+                        | DisplayMode::TableRow
+                );
+                if table || table_part {
+                    return match style.display {
+                        DisplayMode::TableRow
+                        | DisplayMode::TableRowGroup
+                        | DisplayMode::TableHeaderGroup
+                        | DisplayMode::TableFooterGroup => Some(PhysicalEdges::default()),
+                        DisplayMode::TableCaption if table => {
+                            Some(self.specified_margins(style, self.block(parent)?.width))
+                        }
+                        _ => Some(self.specified_margins(style, basis)),
+                    };
+                }
+            }
+        }
         let dir = if block.parent == NO_RECORD {
             style.direction
         } else {

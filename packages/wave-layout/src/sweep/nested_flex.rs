@@ -274,7 +274,8 @@ impl Adapter for Scratch {
         for (i, &rect) in self.rects.iter().enumerate() {
             let (inline, block) = self.constraint(&container, i);
             let space = flex.ask(|a| a.item_space(i, inline, block));
-            if !flex.items.place(i, inline, block, &space, rect)? {
+            let margins = self.margins.get(i).copied();
+            if !flex.items.place(i, inline, block, &space, rect, margins)? {
                 break;
             }
         }

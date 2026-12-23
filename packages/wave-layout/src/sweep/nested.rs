@@ -31,7 +31,7 @@ use crate::sweep::replaced;
 use crate::box_tree::BoxKind;
 use crate::context::ConstraintSpace;
 use crate::fragment::{FragmentTree, LayoutCache};
-use crate::geometry::{Direction, LogicalSize, PhysicalRect, WritingMode};
+use crate::geometry::{Direction, LogicalSize, PhysicalEdges, PhysicalRect, WritingMode};
 use crate::style_extract::{BoxStyle, DisplayMode};
 use crate::sweep::flex::{ItemSize, Scratch};
 use crate::sweep::flow::{resolve, resolve_in, Ending, Used, FRAME_PLACED};
@@ -74,6 +74,7 @@ impl Records {
         self.atomics.truncate(mark.atomics);
         self.atomic_ranges.truncate(mark.atomic_ranges);
         self.positioned.truncate(mark.positioned);
+        self.margins.retain(|&id, _| id < mark.block);
     }
 }
 
@@ -426,6 +427,7 @@ struct Sorted {
     atomics: Vec<AtomicSpec>,
     atomic_ranges: Vec<AtomicRange>,
     positioned: Vec<PositionedRecord>,
+    margins: rustc_hash::FxHashMap<u32, PhysicalEdges>,
 }
 
 impl Records {
@@ -453,6 +455,9 @@ impl Records {
             }
             block.end = shift(block.end);
             sorted.blocks.push(block);
+            if let Some(&margins) = self.margins.get(&index) {
+                sorted.margins.insert(shift(index), margins);
+            }
         }
         for index in item.start.paragraph..item.end.paragraph {
             let mut text = *self.paragraphs.get(index)?;
@@ -515,6 +520,7 @@ impl Records {
         sorted.atomics.clear();
         sorted.atomic_ranges.clear();
         sorted.positioned.clear();
+        sorted.margins.clear();
         for item in live.iter().flatten() {
             let base = start.block + sorted.blocks.len() as u32;
             let paragraph = start.paragraph + sorted.paragraphs.len() as u32;
@@ -530,6 +536,9 @@ impl Records {
         self.atomics.append(&mut sorted.atomics);
         self.atomic_ranges.append(&mut sorted.atomic_ranges);
         self.positioned.append(&mut sorted.positioned);
+        for (id, margins) in sorted.margins.drain() {
+            self.margins.insert(id, margins);
+        }
         Some(())
     }
 }
@@ -731,6 +740,7 @@ impl Items<'_, '_, '_> {
         block: Option<f32>,
         space: &ConstraintSpace,
         rect: PhysicalRect,
+        margins: Option<PhysicalEdges>,
     ) -> Option<bool> {
         self.answer(i, inline, block, space, true);
         if self.sweep.work.incomplete {
@@ -740,6 +750,12 @@ impl Items<'_, '_, '_> {
         let baselines = (child.node.kind == BoxKind::Replaced)
             .then(|| self.sweep.replaced_baselines_at(child, rect, space));
         let range = self.live[i].as_ref()?;
+        if let Some(margins) = margins {
+            self.sweep
+                .records
+                .margins
+                .insert(range.start.block, margins);
+        }
         let root = self.sweep.records.blocks.get_mut(range.start.block)?;
         root.x = rect.x;
         root.y = rect.y;

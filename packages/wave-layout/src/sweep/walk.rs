@@ -32,7 +32,7 @@ use crate::fc::inline::{AtomicSpec, LineFinder};
 use crate::context::ConstraintSpace;
 use crate::fragment::{FragmentTree, LayoutCache};
 use crate::fc::LayoutCtx;
-use crate::geometry::{Direction, IntrinsicSizes};
+use crate::geometry::{Direction, IntrinsicSizes, PhysicalEdges};
 use crate::style_extract::{AlignValue, DisplayMode, FloatSide, PositionKind};
 
 /// Everything that a later sweep needs to go on. Its size follows the depth of the page.
@@ -63,6 +63,7 @@ pub(super) struct Records {
     pub(super) atomics: Vec<AtomicSpec>,
     pub(super) atomic_ranges: Vec<AtomicRange>,
     pub(super) positioned: Vec<PositionedRecord>,
+    pub(super) margins: rustc_hash::FxHashMap<u32, PhysicalEdges>,
     pub(super) stats: nested::Stats,
 }
 

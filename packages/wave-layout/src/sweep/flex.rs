@@ -12,7 +12,10 @@ use crate::fc::flex::helpers::{
     resolve_box, resolve_len, stretched_row_cross, AxisCtx,
 };
 use crate::fc::flex::{Item, Line, EPS};
-use crate::geometry::{Direction, LogicalPoint, LogicalRect, LogicalSize, PhysicalRect, PhysicalSize};
+use crate::geometry::{
+    Direction, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect,
+    PhysicalSize,
+};
 use crate::style_extract::{
     AlignValue, BoxSizing, BoxStyle, FlexDirection, FlexWrap, LengthPctAuto, OverflowMode,
 };
@@ -79,6 +82,7 @@ pub(super) struct Scratch {
     lines: Vec<Line>,
     measured: Vec<Option<ItemSize>>,
     pub rects: Vec<PhysicalRect>,
+    pub margins: Vec<PhysicalEdges>,
     pub positioned: Vec<OofStaticPosition>,
 }
 
@@ -540,6 +544,7 @@ impl Container<'_> {
             lines,
             measured,
             rects,
+            margins,
             positioned,
         } = scratch;
         positioned.clear();
@@ -547,6 +552,7 @@ impl Container<'_> {
         lines.clear();
         measured.clear();
         rects.clear();
+        margins.clear();
         measured.resize(count, None);
         for (i, size) in measured.iter_mut().enumerate() {
             items.push(self.item(i, sizes, size)?);
@@ -639,6 +645,20 @@ impl Container<'_> {
         };
         let mut fallback = None;
         for line in lines {
+            let gaps = gap * (line.end - line.start).saturating_sub(1) as f32;
+            let used_main = (line.start..line.end)
+                .map(|i| items[i].border_main + margin_sum(items[i].main_margin))
+                .sum::<f32>()
+                + gaps;
+            let free_main = line.main_size - used_main;
+            let auto_main: usize = (line.start..line.end)
+                .map(|i| items[i].main_margin.iter().filter(|m| m.is_none()).count())
+                .sum();
+            let share_main = if auto_main > 0 && free_main > 0.0 {
+                free_main / auto_main as f32
+            } else {
+                0.0
+            };
             for i in line.start..line.end {
                 let item = &mut items[i];
                 let align = effective_align(item.align_self, style.align_items);
@@ -663,6 +683,41 @@ impl Container<'_> {
                 }
                 let rect = self.place(line, item, sizes.style(i), align, cross_size);
                 rects.push(rect);
+                let free_cross = line.cross - (item.border_cross + margin_sum(item.cross_margin));
+                let auto_cross = item.cross_margin.iter().filter(|m| m.is_none()).count();
+                let share_cross = if auto_cross > 0 && free_cross > 0.0 {
+                    free_cross / auto_cross as f32
+                } else {
+                    0.0
+                };
+                let main_start = item.main_margin[0].unwrap_or(share_main);
+                let main_end = item.main_margin[1].unwrap_or(share_main);
+                let cross_start = item.cross_margin[0].unwrap_or(share_cross);
+                let cross_end = item.cross_margin[1].unwrap_or(share_cross);
+                let main_l = if self.main_reverse {
+                    [main_end, main_start]
+                } else {
+                    [main_start, main_end]
+                };
+                let cross_l = if self.cross_reverse {
+                    [cross_end, cross_start]
+                } else {
+                    [cross_start, cross_end]
+                };
+                let (inline_m, block_m) = if self.row() {
+                    (main_l, cross_l)
+                } else {
+                    (cross_l, main_l)
+                };
+                margins.push(
+                    LogicalEdges {
+                        inline_start: inline_m[0],
+                        inline_end: inline_m[1],
+                        block_start: block_m[0],
+                        block_end: block_m[1],
+                    }
+                    .to_physical(self.style.writing_mode, self.style.direction),
+                );
                 let first = self.row()
                     && line.start == 0
                     && align == AlignValue::Baseline
