@@ -14,9 +14,9 @@ use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use wasm_bindgen::prelude::*;
 use wave_dom::{Damage, Document, NodeId, NodeKind};
 use wave_layout::box_tree::BoxKind;
-use wave_layout::fragment::Fragment;
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint};
 use wave_layout::query;
+use wave_layout::view::{LayoutView, Piece, Rounded};
 use wave_layout::FragmentId;
 
 use crate::wave_doc::WaveDoc;
@@ -96,10 +96,11 @@ pub(crate) fn flat_tree_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
 }
 
 pub(crate) fn page_scroll(doc: &WaveDoc) -> PhysicalPoint {
-    let Some(root) = doc.layout.fragments().root() else {
+    let view = doc.layout.view();
+    let Some(root) = view.root_piece() else {
         return PhysicalPoint::default();
     };
-    doc.layout.scroll().get(root)
+    view.scroll_offset(root)
 }
 
 pub(crate) fn node_fragment(doc: &WaveDoc, node: NodeId) -> Option<FragmentId> {
@@ -271,11 +272,11 @@ fn table_or_fallback_excess(
     })
 }
 
-fn fragment_is_fixed(doc: &Document, fragment: &Fragment) -> bool {
-    if fragment.is_fixed_position() {
+fn fragment_is_fixed(view: LayoutView<'_>, doc: &Document, piece: Piece) -> bool {
+    if view.is_fixed_position(piece) {
         return true;
     }
-    fragment.node_id.is_some_and(|id| {
+    view.node(piece).is_some_and(|id| {
         doc.primary_styles(id)
             .is_some_and(|styles| *styles.get_box().get_position() == Position::Fixed)
     })
@@ -313,25 +314,26 @@ fn transformed_box_bounds(matrix: [f32; 6], width: f32, height: f32) -> (f32, f3
 
 /// Scrollable overflow excess of non-fixed fragments, including root-hoisted abspos boxes.
 fn document_scroll_excess(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32)> {
-    let tree = doc.layout.fragments();
+    let view = doc.layout.view();
     let viewport = doc.viewport();
-    let start = node_fragment(doc, node).or_else(|| tree.root())?;
-    let root_origin = query::absolute_layout_rect(tree, start).map_or((0.0, 0.0), |r| (r.x, r.y));
+    let start = view.first_piece(node).or_else(|| view.root_piece())?;
+    let root_origin = view
+        .absolute_layout_rect(start)
+        .map_or((0.0, 0.0), |r| (r.x, r.y));
     let (mut max_x, mut max_y) = (viewport.width, viewport.height);
     let mut min_x = 0.0f32;
     let mut visited = 0usize;
-    let mut measure = |id: FragmentId, fragment: &Fragment, matrix: [f32; 6]| {
+    let mut measure = |piece: Piece, matrix: [f32; 6]| {
         visited += 1;
-        if visited > 100_000 || fragment_is_fixed(&doc.dom, fragment) {
+        if visited > 100_000 || fragment_is_fixed(view, &doc.dom, piece) {
             return false;
         }
-        let (bx0, _, bx1, by1) = transformed_box_bounds(
-            matrix,
-            fragment.border_rect.width,
-            fragment.border_rect.height,
-        );
-        let has_transform = fragment
-            .node_id
+        let Some(Rounded(rect)) = view.border_box(piece) else {
+            return false;
+        };
+        let (bx0, _, bx1, by1) = transformed_box_bounds(matrix, rect.width, rect.height);
+        let has_transform = view
+            .node(piece)
             .and_then(|n| doc.primary_styles(n))
             .is_some_and(|cv| !cv.get_box().transform.0.is_empty());
         if has_transform {
@@ -339,16 +341,16 @@ fn document_scroll_excess(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32)> {
             max_x = max_x.max(bx1 - root_origin.0);
             max_y = max_y.max(by1 - root_origin.1);
         } else {
-            let margin = fragment.margin(tree);
+            let margin = view.margin(piece).unwrap_or_default();
             min_x = min_x.min(bx0 - root_origin.0 - margin.left.max(0.0));
             max_x = max_x.max(bx1 - root_origin.0 + margin.right.max(0.0));
             max_y = max_y.max(by1 - root_origin.1 + margin.bottom.max(0.0));
         }
-        id == start || !fragment.clips_overflow()
+        piece == start || !view.clips_overflow(piece)
     };
-    let start_matrix = query::composed_transform(tree, start);
-    if measure(start, tree.get(start)?, start_matrix) {
-        query::visit_placed_fragments(tree, start, start_matrix, measure);
+    let start_matrix = view.composed_transform(start);
+    if measure(start, start_matrix) {
+        view.visit_placed(start, start_matrix, measure);
     }
     let excess_x = if document_is_rtl(&doc.dom, node) {
         (max_x - viewport.width).max(0.0) + (-min_x).max(0.0)
@@ -358,7 +360,12 @@ fn document_scroll_excess(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32)> {
     Some((excess_x, (max_y - viewport.height).max(0.0)))
 }
 
-fn is_non_replaced_inline(doc: &WaveDoc, node: NodeId, fragment: Option<&Fragment>) -> bool {
+fn is_non_replaced_inline(
+    doc: &WaveDoc,
+    view: LayoutView<'_>,
+    node: NodeId,
+    piece: Option<Piece>,
+) -> bool {
     let Some(styles) = doc.primary_styles(node) else {
         return false;
     };
@@ -368,8 +375,9 @@ fn is_non_replaced_inline(doc: &WaveDoc, node: NodeId, fragment: Option<&Fragmen
     }
     // Replaced elements have a padding box even when no bitmap has arrived.
     // The layout box, not the resource attached to the DOM element, decides this.
-    fragment
-        .and_then(|frag| doc.layout.boxes().get(frag.box_id))
+    piece
+        .and_then(|piece| view.box_id(piece))
+        .and_then(|box_id| doc.layout.boxes().get(box_id))
         .is_none_or(|layout_box| layout_box.kind != BoxKind::Replaced)
 }
 
@@ -387,29 +395,27 @@ fn scroll_info_for(doc: &WaveDoc, node: NodeId) -> Option<ScrollInfo> {
         stop_scroll_chain_x,
         stop_scroll_chain_y,
     ) = scroll_flags(&doc.dom, node);
-    let tree = doc.layout.fragments();
+    let view = doc.layout.view();
     let scroll = doc.layout.scroll();
-    let metrics = query::scroll_metrics(tree, node, scroll);
-    let fragment = node_fragment(doc, node).and_then(|id| tree.get(id));
-    let (border, padding, border_w, border_h) = match fragment {
-        Some(fragment) => (
-            fragment.border(tree),
-            fragment.padding(tree),
-            fragment.border_rect.width,
-            fragment.border_rect.height,
-        ),
-        None => (PhysicalEdges::default(), PhysicalEdges::default(), 0.0, 0.0),
-    };
+    let metrics = view.scroll_metrics(node, scroll);
+    let piece = view.first_piece(node);
+    let (border, padding, border_w, border_h) = piece
+        .and_then(|piece| {
+            let edges = view.edges(piece)?;
+            let Rounded(rect) = view.border_box(piece)?;
+            Some((edges.border, edges.padding, rect.width, rect.height))
+        })
+        .unwrap_or((PhysicalEdges::default(), PhysicalEdges::default(), 0.0, 0.0));
     let table = is_table_box(&doc.dom, node);
     let is_root = root_element(&doc.dom) == Some(node);
-    let inline = is_non_replaced_inline(doc, node, fragment);
+    let inline = is_non_replaced_inline(doc, view, node, piece);
     let viewport = doc.viewport();
     let (scroll_width, scroll_height) = if inline && !is_root {
         (0.0, 0.0)
     } else {
         let excess = metrics
             .filter(|_| !table)
-            .and_then(|m| query::scroll_excess_from_metrics(tree, node, m));
+            .and_then(|m| view.scroll_excess_from_metrics(node, m));
         let base = match excess {
             Some((ex, ey)) => (f64::from(ex), f64::from(ey)),
             None => table_or_fallback_excess(metrics, border_w, border_h, border, table),

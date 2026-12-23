@@ -20,7 +20,7 @@ pub struct LayoutView<'a> {
     scroll: &'a ScrollState,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Piece(FragmentId);
 
 #[derive(Clone, Copy)]
@@ -263,8 +263,27 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
+    pub fn root_piece(self) -> Option<Piece> {
+        self.fragments.root().map(Piece)
+    }
+
+    #[inline]
     pub fn scroll_offset(self, piece: Piece) -> PhysicalPoint {
         self.scroll.get(piece.0)
+    }
+
+    #[inline]
+    pub fn is_fixed_position(self, piece: Piece) -> bool {
+        self.fragments
+            .get(piece.0)
+            .is_some_and(|fragment| fragment.is_fixed_position())
+    }
+
+    #[inline]
+    pub fn clips_overflow(self, piece: Piece) -> bool {
+        self.fragments
+            .get(piece.0)
+            .is_some_and(|fragment| fragment.clips_overflow())
     }
 
     #[inline]
@@ -283,6 +302,41 @@ impl<'a> LayoutView<'a> {
     #[inline]
     pub fn absolute_border_rect(self, piece: Piece, scroll: &ScrollState) -> Option<PhysicalRect> {
         query::absolute_border_rect(self.fragments, piece.0, scroll)
+    }
+
+    #[inline]
+    pub fn absolute_layout_rect(self, piece: Piece) -> Option<PhysicalRect> {
+        query::absolute_layout_rect(self.fragments, piece.0)
+    }
+
+    #[inline]
+    pub fn visit_placed(
+        self,
+        start: Piece,
+        start_matrix: [f32; 6],
+        mut visit: impl FnMut(Piece, [f32; 6]) -> bool,
+    ) {
+        query::visit_placed_fragments(self.fragments, start.0, start_matrix, |id, _, matrix| {
+            visit(Piece(id), matrix)
+        });
+    }
+
+    #[inline]
+    pub fn scroll_metrics(
+        self,
+        node: NodeId,
+        scroll: &ScrollState,
+    ) -> Option<query::ScrollMetrics> {
+        query::scroll_metrics(self.fragments, node, scroll)
+    }
+
+    #[inline]
+    pub fn scroll_excess_from_metrics(
+        self,
+        node: NodeId,
+        metrics: query::ScrollMetrics,
+    ) -> Option<(f32, f32)> {
+        query::scroll_excess_from_metrics(self.fragments, node, metrics)
     }
 
     #[inline]
