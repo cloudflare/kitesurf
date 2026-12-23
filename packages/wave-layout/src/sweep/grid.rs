@@ -7,10 +7,10 @@ use crate::fc::grid::{
     add, apply_auto_fit_collapse, area_extent, auto_count, auto_margins, auto_repeat_iterations,
     auto_tracks, axis_line_names, axis_max, axis_min, axis_value, clamp, collapsed_auto_fit,
     content_align_offset, content_size, effective_safe, expanded_tracks, fit_content_inline,
-    item_row_tracks, logical, logical_margins, offsets, place, positions_aligned, relative_offset,
-    resolve_axis, resolve_non_pct, row_span_basis, rows_are_fixed, size_tracks, span_size,
-    track_count, track_pct, tracks_from_defs, Axis, Contribution, Item, ItemSet, OptMargins,
-    Placement, Sizing, Track, MAX_TRACKS,
+    is_flexible, item_row_tracks, logical, logical_margins, offsets, place, positions_aligned,
+    relative_offset, resolve_axis, resolve_non_pct, row_span_basis, rows_are_fixed, size_tracks,
+    span_size, track_count, track_pct, tracks_from_defs, Axis, Contribution, Item, ItemSet,
+    OptMargins, Placement, Sizing, Track, MAX_TRACKS,
 };
 use crate::geometry::{Direction, PhysicalRect, WritingMode};
 use crate::style_extract::{
@@ -154,7 +154,8 @@ fn check(s: &BoxStyle) -> Result<(), Refusal> {
     if s.aspect_ratio.is_some() {
         return Err(Refusal::ContainerRatio);
     }
-    if !s.min_height.is_auto() || !s.max_height.is_auto() {
+    let sized = |v: LengthPctAuto| v.is_auto() || resolve_non_pct(v).is_some();
+    if !sized(s.min_height) || !sized(s.max_height) {
         return Err(Refusal::ContainerLimits);
     }
     Ok(())
@@ -494,6 +495,24 @@ struct Bases {
     block: Option<f32>,
     row_max: Option<f32>,
     row_min: Option<f32>,
+}
+
+/// The container's min and max content block size from its own limits.
+fn block_limits(s: &BoxStyle) -> (f32, f32) {
+    let (mode, dir) = (s.writing_mode, s.direction);
+    let p = s.padding.map(|v| v.resolve_or_zero(None).max(0.0));
+    let b = s.border.map(|v| v.max(0.0));
+    let pb = logical(add(p, b), mode, dir);
+    let inset_b = pb.block_start + pb.block_end;
+    let min_b = resolve_non_pct(axis_min(s, mode, Axis::Rows))
+        .map(|v| content_size(s, v.max(0.0), inset_b))
+        .unwrap_or(0.0)
+        .max(0.0);
+    let max_b = resolve_non_pct(axis_max(s, mode, Axis::Rows))
+        .map(|v| content_size(s, v.max(0.0), inset_b))
+        .unwrap_or(f32::INFINITY)
+        .max(min_b);
+    (min_b, max_b)
 }
 
 /// Track bases for intrinsic sizing and the container's own inline limits.
@@ -1059,20 +1078,10 @@ impl Grid {
         if row_used {
             self.row_baselines(st, s, q, &rtracks);
         }
-        let mut rows = size_tracks(
-            rtracks,
-            ItemSet {
-                items: &self.items,
-                extra: &[],
-            },
-            Axis::Rows,
-            st.rg,
-            st.height,
-            st.height.is_none(),
-            s.align_content,
-        );
+        let mut rows = self.sized_rows(st, s, rtracks);
+        let (min_b, max_b) = block_limits(s);
         let auto_b = rows.iter().sum::<f32>() + st.rg * rows.len().saturating_sub(1) as f32;
-        let content_b = st.height.unwrap_or(auto_b);
+        let content_b = st.height.unwrap_or(auto_b).max(min_b).min(max_b.max(min_b));
         let final_gap_r = if st.height.is_none() {
             s.row_gap.resolve(content_b).max(0.0)
         } else {
@@ -1114,6 +1123,56 @@ impl Grid {
         st.content_b = content_b;
         st.final_gap_r = final_gap_r;
         Ok(())
+    }
+
+    /// Size the rows, then again against the container's min and max block size if needed.
+    fn sized_rows(&self, st: &State, s: &BoxStyle, rtracks: Vec<Track>) -> Vec<f32> {
+        let rows_have_flex = rtracks.iter().any(is_flexible);
+        let (min_b, max_b) = block_limits(s);
+        let rows = size_tracks(
+            rtracks,
+            ItemSet {
+                items: &self.items,
+                extra: &[],
+            },
+            Axis::Rows,
+            st.rg,
+            st.height,
+            st.height.is_none(),
+            s.align_content,
+        );
+        let rows_used = rows.iter().sum::<f32>() + st.rg * rows.len().saturating_sub(1) as f32;
+        let bound = if rows_used < min_b {
+            Some(min_b)
+        } else if rows_used > max_b {
+            Some(max_b)
+        } else {
+            None
+        };
+        let stretch = matches!(s.align_content, AlignValue::Normal | AlignValue::Stretch);
+        let Some(available) = bound.filter(|_| rows_have_flex || (rows_used < min_b && stretch))
+        else {
+            return rows;
+        };
+        let tracks = tracks_from_defs(
+            &st.row_defs,
+            auto_tracks(s, Axis::Rows),
+            st.rows_n,
+            st.ro,
+            st.height,
+        );
+        size_tracks(
+            tracks,
+            ItemSet {
+                items: &self.items,
+                extra: &[],
+            },
+            Axis::Rows,
+            st.rg,
+            Some(available),
+            st.height.is_none(),
+            s.align_content,
+        )
     }
 
     /// Trial each item at its column area size and collect its row baseline group.
