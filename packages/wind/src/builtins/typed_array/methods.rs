@@ -501,7 +501,7 @@ pub(super) fn ta_copyin(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Val
 }
 
 fn sort_values(vm: &mut Vm, host: HostRef<'_>, values: &mut [Value], comparator: Value) -> R<()> {
-    crate::builtins::sort::merge_sort_values(values, |left, right| {
+    crate::builtins::sort::merge_sort_values(values, &mut |left, right| {
         let result = vm.call_value(comparator, Value::UNDEFINED, &[left, right], host)?;
         let number = to_num(vm, host, result)?;
         if number.is_nan() || number == 0.0 {

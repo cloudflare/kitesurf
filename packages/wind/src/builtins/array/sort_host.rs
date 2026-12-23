@@ -66,7 +66,7 @@ pub(super) fn sort_defined_values(
     if !comparator.is_undefined() {
         let this = Value::UNDEFINED;
         return with_callback(vm, host, comparator, this, |vm, host, comparator| {
-            power_sort_values(values, |left, right| {
+            power_sort_values(values, &mut |left, right| {
                 vm.charge_work(ELEMENT_ACCESS_WORK)?;
                 comparator.order(vm, host, left, right)
             })
@@ -76,7 +76,7 @@ pub(super) fn sort_defined_values(
         .iter()
         .any(|value| value.is_object() || value.is_symbol())
     {
-        return power_sort_values(values, |left, right| {
+        return power_sort_values(values, &mut |left, right| {
             compare_default_sort(vm, host, left, right)
         });
     }

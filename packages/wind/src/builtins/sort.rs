@@ -13,16 +13,14 @@ const K_MIN_GALLOP_WINS: usize = 7;
 const K_MAX_BINARY_INSERTION_SORT_LENGTH: usize = 16;
 const UNUSED_POWER_SLOT: u32 = u32::MAX;
 
+/// Non-generic comparator keeps one copy of each sort kernel in the binary.
+type Compare<'a> = &'a mut dyn FnMut(Value, Value) -> Result<Ordering, JsError>;
+
 /// Stable sort matching V8's `array-sort.tq` PowerSort comparator order.
-pub(crate) fn power_sort_values<F>(values: &mut [Value], compare: F) -> Result<(), JsError>
-where
-    F: FnMut(Value, Value) -> Result<Ordering, JsError>,
-{
-    let mut compare = compare;
+pub(crate) fn power_sort_values(values: &mut [Value], compare: Compare<'_>) -> Result<(), JsError> {
     let len = values.len();
     if len < K_MAX_BINARY_INSERTION_SORT_LENGTH {
-        binary_insertion_sort(values, 0, 0, len, &mut compare)?;
-        return Ok(());
+        return binary_insertion_sort(values, 0, 0, len, compare);
     }
     let mut state = PowerSort {
         values,
@@ -38,33 +36,26 @@ where
 }
 
 /// Stable merge sort matching V8's `typed-array-sort.tq` comparator order.
-pub(crate) fn merge_sort_values<F>(values: &mut [Value], compare: F) -> Result<(), JsError>
-where
-    F: FnMut(Value, Value) -> Result<Ordering, JsError>,
-{
+pub(crate) fn merge_sort_values(values: &mut [Value], compare: Compare<'_>) -> Result<(), JsError> {
     if values.len() < 2 {
         return Ok(());
     }
-    let mut compare = compare;
     let mut temp = vec![Value::UNDEFINED; values.len()];
-    merge_sort_rec(values, &mut temp, &mut compare)
+    merge_sort_rec(values, &mut temp, compare)
 }
 
-fn merge_sort_rec<F>(
+fn merge_sort_rec(
     values: &mut [Value],
     temp: &mut [Value],
-    compare: &mut F,
-) -> Result<(), JsError>
-where
-    F: FnMut(Value, Value) -> Result<Ordering, JsError>,
-{
+    compare: Compare<'_>,
+) -> Result<(), JsError> {
     let len = values.len();
     if len <= 1 {
         return Ok(());
     }
     let middle = len / 2;
-    merge_sort_rec(&mut values[..middle], &mut temp[..middle], compare)?;
-    merge_sort_rec(&mut values[middle..], &mut temp[middle..], compare)?;
+    merge_sort_rec(&mut values[..middle], &mut temp[..middle], &mut *compare)?;
+    merge_sort_rec(&mut values[middle..], &mut temp[middle..], &mut *compare)?;
     let mut left = 0;
     let mut right = middle;
     let mut out = 0;
@@ -94,16 +85,13 @@ where
     Ok(())
 }
 
-fn binary_insertion_sort<F>(
+fn binary_insertion_sort(
     values: &mut [Value],
     low: usize,
     start_arg: usize,
     high: usize,
-    compare: &mut F,
-) -> Result<(), JsError>
-where
-    F: FnMut(Value, Value) -> Result<Ordering, JsError>,
-{
+    compare: Compare<'_>,
+) -> Result<(), JsError> {
     let mut start = if low == start_arg {
         start_arg + 1
     } else {
@@ -146,15 +134,12 @@ fn reverse_range(values: &mut [Value], from: usize, to: usize) {
     }
 }
 
-fn count_and_make_run<F>(
+fn count_and_make_run(
     values: &mut [Value],
     low_arg: usize,
     high: usize,
-    compare: &mut F,
-) -> Result<usize, JsError>
-where
-    F: FnMut(Value, Value) -> Result<Ordering, JsError>,
-{
+    compare: Compare<'_>,
+) -> Result<usize, JsError> {
     let low = low_arg + 1;
     if low == high {
         return Ok(1);
@@ -192,17 +177,14 @@ fn node_power(s1: usize, n1: usize, n2: usize, n: usize) -> u32 {
     (scaled_a ^ scaled_b).leading_zeros()
 }
 
-fn gallop_left<F>(
+fn gallop_left(
     values: &[Value],
     key: Value,
     base: usize,
     length: usize,
     hint: usize,
-    compare: &mut F,
-) -> Result<usize, JsError>
-where
-    F: FnMut(Value, Value) -> Result<Ordering, JsError>,
-{
+    compare: Compare<'_>,
+) -> Result<usize, JsError> {
     let mut last_ofs: isize = 0;
     let mut offset: isize = 1;
     let mut order = compare(values[base + hint], key)?;
@@ -259,17 +241,14 @@ where
     Ok(offset as usize)
 }
 
-fn gallop_right<F>(
+fn gallop_right(
     values: &[Value],
     key: Value,
     base: usize,
     length: usize,
     hint: usize,
-    compare: &mut F,
-) -> Result<usize, JsError>
-where
-    F: FnMut(Value, Value) -> Result<Ordering, JsError>,
-{
+    compare: Compare<'_>,
+) -> Result<usize, JsError> {
     let mut last_ofs: isize = 0;
     let mut offset: isize = 1;
     let mut order = compare(key, values[base + hint])?;
@@ -326,10 +305,10 @@ where
     Ok(offset as usize)
 }
 
-struct PowerSort<'a, F> {
+struct PowerSort<'a, 'c> {
     values: &'a mut [Value],
     temp: Vec<Value>,
-    compare: F,
+    compare: Compare<'c>,
     bases: Vec<usize>,
     lengths: Vec<usize>,
     powers: Vec<u32>,
@@ -337,10 +316,7 @@ struct PowerSort<'a, F> {
     min_gallop: usize,
 }
 
-impl<'a, F> PowerSort<'a, F>
-where
-    F: FnMut(Value, Value) -> Result<Ordering, JsError>,
-{
+impl<'a, 'c> PowerSort<'a, 'c> {
     fn ensure_stack_capacity(&mut self, needed: usize) {
         if self.bases.len() >= needed {
             return;
@@ -379,7 +355,7 @@ where
                 min_run_length += 1;
             }
             let mut current_run_length =
-                count_and_make_run(self.values, low, low + remaining, &mut self.compare)?;
+                count_and_make_run(self.values, low, low + remaining, &mut *self.compare)?;
             if current_run_length < min_run_length {
                 let forced_run_length = min_run_length.min(remaining);
                 binary_insertion_sort(
@@ -387,7 +363,7 @@ where
                     low,
                     low + current_run_length,
                     low + forced_run_length,
-                    &mut self.compare,
+                    &mut *self.compare,
                 )?;
                 current_run_length = forced_run_length;
             }
@@ -438,7 +414,7 @@ where
             base_a,
             length_a,
             0,
-            &mut self.compare,
+            &mut *self.compare,
         )?;
         base_a += skipped;
         length_a -= skipped;
@@ -452,7 +428,7 @@ where
             base_b,
             length_b,
             length_b - 1,
-            &mut self.compare,
+            &mut *self.compare,
         )?;
         if length_b == 0 {
             return Ok(());
@@ -497,7 +473,7 @@ where
         let mut min_gallop = self.min_gallop;
         let values = &mut *self.values;
         let temp = &self.temp[..temp_len];
-        let compare = &mut self.compare;
+        let compare = &mut *self.compare;
         while let Finish::Loop = finish {
             let mut wins_a = 0usize;
             let mut wins_b = 0usize;
@@ -643,7 +619,7 @@ where
         let mut min_gallop = self.min_gallop;
         let values = &mut *self.values;
         let temp = &self.temp[..temp_len];
-        let compare = &mut self.compare;
+        let compare = &mut *self.compare;
         while let Finish::Loop = finish {
             let mut wins_a = 0usize;
             let mut wins_b = 0usize;
@@ -782,7 +758,7 @@ mod tests {
     fn log_sort(values: &[i32]) -> (Vec<i32>, Vec<(i32, i32)>) {
         let mut items = numbers(values);
         let mut calls = Vec::new();
-        power_sort_values(&mut items, |left, right| {
+        power_sort_values(&mut items, &mut |left, right| {
             let l = left.as_i32().unwrap();
             let r = right.as_i32().unwrap();
             calls.push((l, r));
@@ -915,7 +891,7 @@ mod tests {
     #[test]
     fn throw_propagates_and_typed_sort_is_stable_in_comparator_order() {
         let mut values = numbers(&[5, 3, 1, 4, 2]);
-        let error = power_sort_values(&mut values, |_, _| {
+        let error = power_sort_values(&mut values, &mut |_, _| {
             Err(JsError::new(ErrorKind::TypeError, "boom"))
         })
         .unwrap_err();
@@ -923,7 +899,7 @@ mod tests {
 
         let mut typed = numbers(&[5, 3, 1, 4, 2]);
         let mut calls = Vec::new();
-        merge_sort_values(&mut typed, |left, right| {
+        merge_sort_values(&mut typed, &mut |left, right| {
             let l = left.as_i32().unwrap();
             let r = right.as_i32().unwrap();
             calls.push((l, r));
