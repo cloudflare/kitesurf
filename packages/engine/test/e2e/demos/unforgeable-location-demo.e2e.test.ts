@@ -226,10 +226,9 @@ test.fails("location.valueOf is Object.prototype.valueOf", async ({ page }) => {
   expect(sameAsObjectProto, "location.valueOf === Object.prototype.valueOf").toBe(true);
 });
 
-test.fails("location[Symbol.toPrimitive] is non-enumerable, non-writable, and non-configurable", async ({
+test("location[Symbol.toPrimitive] is non-enumerable, non-writable, and non-configurable", async ({
   page,
 }) => {
-  // Gap: the engine's own Symbol.toPrimitive on location is writable or configurable.
   await setContent(page, PAGE);
   const descriptor = await page.evaluate(() => {
     const d = Object.getOwnPropertyDescriptor(location, Symbol.toPrimitive);
