@@ -100,6 +100,8 @@ pub struct LayoutCtx<'a> {
     pub(crate) column_trial: Option<(BoxId, f32)>,
     /// Whether that layout balanced columns that ask to be filled one after the other.
     pub(crate) ignored_column_fill: bool,
+    /// Columns of tables measured or laid out in this pass, by table and inputs.
+    pub(crate) table_columns: rustc_hash::FxHashMap<(BoxId, u64), table::Columns>,
 }
 
 impl<'a> LayoutCtx<'a> {
@@ -138,6 +140,7 @@ impl<'a> LayoutCtx<'a> {
             anchors: std::cell::OnceCell::new(),
             column_trial: None,
             ignored_column_fill: false,
+            table_columns: rustc_hash::FxHashMap::default(),
         }
     }
 
