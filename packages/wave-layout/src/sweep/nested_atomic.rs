@@ -175,24 +175,13 @@ impl Sweep<'_, '_> {
         let width = self.content_width(node, style_id, inline, height_basis, (pb_inline, ms, me));
         let mut used = resolve_in(&style, inline, height_basis, style.direction, None);
         used.width = width;
-        if style.display == DisplayMode::InlineTable {
-            return Err("inline-table".to_string());
-        }
-        let container_kind = matches!(
+        if matches!(
             style.display,
-            DisplayMode::InlineFlex | DisplayMode::InlineGrid
-        );
-        let record = if container_kind {
-            let id = self
-                .islands
-                .layout
-                .box_id(node)
-                .ok_or("missing".to_string())?;
-            let space = self.atomic_space(&style, inline, height_basis);
-            self.container(id, parent, used, &space)?
-        } else {
-            self.nested(node, style_id, parent, used)?
-        };
+            DisplayMode::InlineFlex | DisplayMode::InlineGrid | DisplayMode::InlineTable
+        ) {
+            return Err("inline-container".to_string());
+        }
+        let record = self.nested(node, style_id, parent, used)?;
         let root = self
             .records
             .blocks
