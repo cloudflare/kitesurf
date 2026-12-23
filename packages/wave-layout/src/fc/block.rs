@@ -39,10 +39,13 @@ pub(crate) use inner::{
 
 /// How long the lines of a box on the other axis are. `room` is what its container has there.
 pub(crate) fn orthogonal_fit(ctx: &LayoutCtx<'_>, sizes: IntrinsicSizes, vertical: bool, room: Option<f32>, outer: f32) -> f32 {
-    let screen = ctx.doc.map(|doc| doc.viewport());
-    let screen = screen.map_or(f32::INFINITY, |size| if vertical { size.height } else { size.width });
-    let room = (room.unwrap_or(screen) - outer).max(0.0);
+    let room = (room.unwrap_or_else(|| screen_extent(ctx, vertical)) - outer).max(0.0);
     sizes.max_content.min(room).max(sizes.min_content).max(0.0)
+}
+
+fn screen_extent(ctx: &LayoutCtx<'_>, vertical: bool) -> f32 {
+    let screen = ctx.doc.map(|doc| doc.viewport());
+    screen.map_or(f32::INFINITY, |size| if vertical { size.height } else { size.width })
 }
 
 #[rustfmt::skip]
@@ -1127,7 +1130,12 @@ mod inner {
             space.ignore_preferred_inline = false;
             space.available.inline = self.content_inline;
             if self.mode.is_vertical() {
-                space.available.block = self.definite_content_block.unwrap_or(self.content_phys.width);
+                // An auto block size has no width yet: a child on the other axis fits the screen.
+                space.available.block = match self.definite_content_block {
+                    Some(block) => block,
+                    None if self.content_phys.width > 0.0 => self.content_phys.width,
+                    None => screen_extent(self.ctx, false),
+                };
             } else if let Some(block) = self.definite_content_block {
                 space.available.block = block;
             }
@@ -1659,8 +1667,9 @@ mod inner {
                 }
                 placed_border_top = band_y_bfc - self.bfc_block_offset;
                 let used_start = margin_logical.inline_start.unwrap_or(0.0);
-                if start.is_some() {
-                    inline_shift = local_start - used_start;
+                if let Some(specified) = start {
+                    // The band was found for the specified margins, not for an aligned one.
+                    inline_shift = local_start - specified;
                 } else if !self.exclusions.is_empty() {
                     let free = (local_end - local_start - child_inline).max(0.0);
                     inline_shift = local_start + if end.is_none() { free / 2.0 } else { free } - used_start;

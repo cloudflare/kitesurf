@@ -805,6 +805,22 @@ table {{ margin: 30px; border-collapse: collapse; }}
 // A cell's vertical-align offset measures its content height, so a float nested inside an
 // in-flow block raises the cell unless that block clips its overflow.
 #[test]
+fn an_inline_table_baseline_is_the_bottom_of_its_first_row_content() {
+    let dom = laid_out(
+        "<!DOCTYPE html><style>body{margin:0;font:16px/20px monospace}\
+         .probe{display:inline-block;width:1px;height:0}</style>\
+         <div id=d style='display:flow-root'><u id=u><table style='display:inline-table'>\
+         <tr><td>abc</table></u><span id=p class=probe></span></div>\
+         <div id=e style='display:flow-root'><u><table style='display:inline-table'>\
+         <tr><td></table></u><span id=q class=probe></span></div>",
+    );
+    assert!(close(rect(&dom, "#p").1, 23.0), "baseline: {:?}", rect(&dom, "#p"));
+    assert!(close(rect(&dom, "#d").3, 27.0), "line height: {:?}", rect(&dom, "#d"));
+    assert!(close(rect(&dom, "#u").1, 6.0), "underline top: {:?}", rect(&dom, "#u"));
+    assert!(close(rect(&dom, "#e").3, 20.0), "empty table line: {:?}", rect(&dom, "#e"));
+}
+
+#[test]
 fn cell_vertical_align_counts_nested_floats() {
     let dom = laid_out(
         "<!DOCTYPE html><style>html,body{margin:0}table{border-spacing:0}td{padding:0}</style>\

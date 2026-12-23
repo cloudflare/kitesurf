@@ -3548,23 +3548,23 @@ fn inherited_track(value: f32) -> Track {
     }
 }
 /// The column of an item in a subgrid that only takes over the rows of its grid.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct OwnColumn {
-    min: Sizing,
-    max: Sizing,
+    track: TrackSize,
     /// The smallest and the largest width of the item.
     content: (f32, f32),
 }
 
 impl OwnColumn {
-    fn width(self, available: f32) -> f32 {
+    fn width(&self, available: f32) -> f32 {
         let (least, most) = self.content;
-        let base = match self.min {
+        let basis = Some(available);
+        let base = match min_func(&self.track, basis) {
             Sizing::Fixed(size) => size.max(0.0),
             Sizing::MaxContent => most.max(least),
             _ => least,
         };
-        match self.max {
+        match max_func(&self.track, basis) {
             Sizing::Fixed(size) => size.max(0.0),
             Sizing::MaxContent => most.max(base),
             Sizing::MinContent => base.max(least),
@@ -4317,7 +4317,7 @@ fn measure_auto_row_heights(
             .filter(|v| v.is_finite() && *v > 0.0);
         let ratio = ratio.filter(|_| !replaced);
         let ai = (span_size(cols, item.x, item.col.span, gap_c) - item.inset_i).max(0.0);
-        let ai = item.own_col.map_or(ai, |column| column.width(ai));
+        let ai = item.own_col.as_ref().map_or(ai, |column| column.width(ai));
         let m = logical_margins(s.margin, Some(ai), mode, dir);
         let auto_inline = axis_value(s, mode, Axis::Columns).is_auto();
         let stretched_fixed = rows_are_fixed(item, rows)
@@ -4461,9 +4461,9 @@ fn measure_auto_row_heights(
                 height
             };
             let base = if last { last_baseline } else { baseline }.unwrap_or(fallback);
-            let from_margin = m.block_start.unwrap_or(0.0) + base;
-            let own_outer = outer - item.frame_b;
-            let descent = (own_outer - from_margin).max(0.0);
+            // The baseline sits inside the frames whose insets this row holds.
+            let from_margin = item.frame_b + m.block_start.unwrap_or(0.0) + base;
+            let descent = (outer - from_margin).max(0.0);
             // A spanning item shares the first baseline of its first row or the last of its last.
             let row = if last {
                 item.y + item.row.span.max(1) - 1

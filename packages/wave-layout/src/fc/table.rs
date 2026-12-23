@@ -257,14 +257,26 @@ fn ensure_col_id(col_ids: &mut Vec<Option<BoxId>>, index: usize, id: Option<BoxI
 #[rustfmt::skip]
 fn row_table_baseline(
     row_cells: &[usize], laid: &[CellPlan], cell_rects: &[PhysicalRect], st: &Structure,
-    row_y: f32, row_height: f32, has_baseline: bool, row_baseline: f32,
+    row_y: f32, row_height: f32, row_baseline: Option<f32>,
     phys_table_size: PhysicalSize, mode: WritingMode, dir: Direction,
 ) -> Option<f32> {
-    let first_block = row_cells.iter()
-        .filter(|&&idx| cell_visible(st, &laid[idx].cell))
-        .map(|&idx| cell_rects[idx].to_logical(phys_table_size, mode, dir).origin.block)
-        .fold(None, |acc: Option<f32>, block| Some(acc.map_or(block, |old| old.min(block))))?;
-    if has_baseline { Some(first_block + row_baseline) } else { Some(row_y + row_height) }
+    if let Some(baseline) = row_baseline {
+        let first_block = row_cells.iter()
+            .filter(|&&idx| cell_visible(st, &laid[idx].cell))
+            .map(|&idx| cell_rects[idx].to_logical(phys_table_size, mode, dir).origin.block)
+            .fold(None, |acc: Option<f32>, block| Some(acc.map_or(block, |old| old.min(block))))?;
+        return Some(first_block + baseline);
+    }
+    // Without a cell aligned by its baseline, it is the end of the lowest content box.
+    let mut content_end: Option<f32> = None;
+    for &idx in row_cells.iter().filter(|&&idx| cell_visible(st, &laid[idx].cell)) {
+        let rect = cell_rects[idx].to_logical(phys_table_size, mode, dir);
+        let p = pe(laid[idx].padding).to_logical(mode, dir);
+        let b = pe(laid[idx].border).to_logical(mode, dir);
+        let end = rect.origin.block + rect.size.block - p.block_end - b.block_end;
+        content_end = Some(content_end.map_or(end, |old: f32| old.max(end)));
+    }
+    content_end.or(Some(row_y + row_height))
 }
 #[rustfmt::skip]
 fn cell_column_visible(st: &Structure, cell: &Cell) -> bool {
@@ -1534,7 +1546,6 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
             let row_origin = parts.row_origins[r];
             let mut row_baseline = 0.0f32;
             let mut has_baseline = false;
-            let mut has_content_baseline = false;
             for &idx in &row_cells[r] {
                 let cell = laid[idx].cell;
                 let visible = cell_visible(&st, &cell);
@@ -1584,9 +1595,8 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                         cell_mode, cell_dir,
                     );
                     row_baseline = row_baseline.max(baseline);
-                    has_baseline = true;
                     let has_line = run.ctx.fragments.get(frag).and_then(|f| f.first_baseline()).is_some();
-                    has_content_baseline |= has_line || laid[idx].natural > cell_pb + 1e-4;
+                    has_baseline |= has_line || laid[idx].natural > cell_pb + 1e-4;
                 }
                 run.ctx.fragments.append_child(row_frag.unwrap_or(grid_frag), frag);
                 if visible {
@@ -1598,7 +1608,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let row_h = rows.get(r).copied().unwrap_or(0.0);
                 table_baseline = row_table_baseline(
                     &row_cells[r], &laid, &cell_rects, &st, row_y, row_h,
-                    has_baseline && has_content_baseline, row_baseline,
+                    has_baseline.then_some(row_baseline),
                     phys_table_size, table_mode, table_dir,
                 );
             }
@@ -3206,6 +3216,7 @@ mod tests {
             column_wrap: Default::default(),
             column_span: Default::default(),
             text_overflow_ellipsis: false,
+            clone_decoration: false,
             contain_intrinsic_width: None,
             contain_intrinsic_height: None,
             anchor: None,

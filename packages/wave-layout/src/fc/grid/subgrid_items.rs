@@ -815,10 +815,9 @@ fn build_contribution_item(
     let own_col = has_own_columns.then(|| {
         let available = (root.space.available.inline - inset_i).max(0.0);
         let tracks = expanded_tracks(list, Some(available), None, None, frame.gap_c);
-        let track = tracks.get(area.x).unwrap_or(&TrackSize::Auto);
+        let track = tracks.get(area.x).cloned().unwrap_or(TrackSize::Auto);
         OwnColumn {
-            min: min_func(track, Some(available)),
-            max: max_func(track, Some(available)),
+            track,
             content: own_content,
         }
     });

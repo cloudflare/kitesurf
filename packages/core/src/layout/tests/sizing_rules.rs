@@ -386,6 +386,65 @@ fn a_line_may_break_at_a_wbr_and_after_an_inside_marker() {
 }
 
 #[test]
+fn a_line_clamp_hides_lines_but_keeps_the_box_of_its_inline_child() {
+    assert_boxes(
+        "<style>body{font:16px/20px monospace}</style>\
+         <div id=c style='width:120px;display:-webkit-box;-webkit-box-orient:vertical;\
+         -webkit-line-clamp:2;overflow:hidden'><span id=s>alpha beta gamma delta epsilon</span></div>",
+        "c: 0 0 120 40
+         s: 0 -1 115.2 62",
+    );
+}
+
+#[test]
+fn an_ellipsis_at_a_span_end_belongs_to_the_span() {
+    assert_boxes(
+        "<style>body{font:16px/20px monospace}</style>\
+         <div style='width:100px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>\
+         alpha<span id=s>beta</span><span style='display:inline-block;width:60px'></span></div>\
+         <div style='width:100px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>\
+         <span id=t>alpha beta gamma</span></div>\
+         <div style='width:100px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>\
+         <span id=u style='background:#eee'>alpha</span><span style='display:inline-block;width:60px'></span></div>",
+        "s: 48 -1 48 22
+         t: 0 19 153.6 22
+         u: 0 39 48 22",
+    );
+}
+
+#[test]
+fn kept_spaces_at_the_end_of_a_whole_line_hang_only_across_items() {
+    assert_boxes(
+        "<style>body{font:20px/24px monospace}</style>\
+         <div id=d style='width:125px;text-align:right;white-space:pre-wrap'>\
+         <span id=s>aaaaaaaaa    </span><span id=b>  </span></div>\
+         <div id=e style='width:125px;text-align:right;white-space:pre-wrap'>\
+         <span id=f>aaaaaaaaa    </span></div>",
+        "d: 0 0 125 24
+         s: 17 -2 156 27
+         b: 173 -2 24 27
+         e: 0 24 125 24
+         f: 0 22 156 27",
+    );
+}
+
+#[test]
+fn a_break_space_before_a_wbr_ends_the_line() {
+    assert_boxes(
+        "<style>body{font:16px/20px monospace}</style>\
+         <div id=c style='width:100px;white-space:break-spaces'>\
+         <span id=r>aaaaaaaaaa</span><span id=s> <wbr></span></div>\
+         <div id=e style='width:100px;white-space:break-spaces'>\
+         <span id=t>aaaaaaaaaa </span><wbr></div>",
+        "c: 0 0 100 40
+         r: 0 -1 96 22
+         s: 96 -1 9.6 22
+         e: 0 40 100 20
+         t: 0 39 105.6 22",
+    );
+}
+
+#[test]
 fn boxes_behind_an_ellipsis_keep_their_places() {
     let html = format!(
         "{WIDE}<style>div{{overflow:hidden;text-overflow:ellipsis}}</style>\
@@ -486,5 +545,92 @@ fn baseline_alignment_in_a_column_flex_container() {
          b3: 182 100 18 20
          a4: 0 120 10 20
          b4: 0 140 18 20",
+    );
+}
+
+#[test]
+fn a_subgrid_baseline_group_holds_the_frame_of_its_items() {
+    assert_boxes(
+        "<style>.outer{writing-mode:vertical-rl;display:grid;width:300px;\
+         grid-template-rows:auto auto;grid-template-columns:50px 50px 50px;align-content:start}\
+         .A,.B{display:grid;grid-row:1/span 2;grid-column:1/span 2;\
+         grid-template:subgrid/subgrid;border:5px solid}\
+         .item{grid-row:1;grid-column:1;align-self:last baseline;inline-size:20px;\
+         line-height:0;border:5px solid;margin-block:3px 5px}\
+         .empty{grid-row:1;grid-column:3;align-self:last baseline;block-size:60px;\
+         inline-size:20px}</style>\
+         <div class=outer>\
+         <div class=A id=a1><div class=B id=b1><div class=item id=i1><i></i><br><i></i></div>\
+         </div></div><div class=empty id=e1></div></div>\
+         <div class=outer>\
+         <div class=A id=a2><div class=B id=b2><div class=item id=i2><i></i><br><i></i></div>\
+         </div></div></div>",
+        "a1: 222 0 78 100
+         b1: 227 5 68 90
+         i1: 237 10 50 30
+         e1: 232 100 60 20
+         a2: 222 150 78 100
+         b2: 227 155 68 90
+         i2: 237 160 50 30",
+    );
+}
+
+#[test]
+fn a_percentage_column_of_a_subgrid_uses_its_content_width() {
+    assert_boxes(
+        "<style>.grid{display:grid;width:260px;border:1px solid;grid-template-columns:100px}\
+         .subgrid{display:grid;grid-template-rows:subgrid;padding:3px 5px 7px 11px;\
+         border-style:solid;border-width:5px 7px 11px 3px;margin:7px 11px 3px 5px;\
+         grid-template-columns:50%}\
+         .cells{display:grid;grid-template-columns:repeat(auto-fill,20px);grid-auto-rows:10px}\
+         </style>\
+         <div class=grid><div class=subgrid id=s5><div class=cells id=c5>\
+         <i></i><i></i><i></i><i></i><i></i></div></div></div>\
+         <div class=grid><div class=subgrid id=s6 style='grid-template-columns:40px'>\
+         <div class=cells id=c6><i></i><i></i><i></i><i></i><i></i></div></div></div>",
+        "s5: 6 8 84 76
+         c5: 20 16 29 50
+         s6: 6 96 84 56
+         c6: 20 104 40 30",
+    );
+}
+
+#[test]
+fn an_orthogonal_child_of_an_auto_block_fits_the_screen() {
+    assert_boxes(
+        "<div id=w1><div id=v style='writing-mode:vertical-lr'>\
+         <div id=h style='writing-mode:horizontal-tb'><i></i><i></i></div></div></div>\
+         <div id=w2 style='width:30px'><div id=v2 style='writing-mode:vertical-lr'>\
+         <div id=h2 style='writing-mode:horizontal-tb'><i></i><i></i></div></div></div>\
+         <div id=w3><div id=v3 style='writing-mode:vertical-lr'>\
+         <div id=h3 style='writing-mode:horizontal-tb;width:25px'><i></i><i></i></div></div></div>",
+        "w1: 0 0 800 20
+         v: 0 0 40 20
+         h: 0 0 40 20
+         w2: 0 20 30 20
+         v2: 0 20 40 20
+         h2: 0 20 40 20
+         w3: 0 40 800 40
+         v3: 0 40 25 40
+         h3: 0 40 25 40",
+    );
+}
+
+#[test]
+fn a_block_that_avoids_floats_keeps_its_justify_offset() {
+    assert_boxes(
+        "<div id=w style='display:flow-root;width:200px'>\
+         <div id=a style='display:block;width:50px;height:20px;overflow:hidden;justify-self:center'></div>\
+         <div id=b style='display:block;width:50px;height:20px;overflow:hidden;justify-self:end'></div>\
+         </div>\
+         <div id=w2 style='display:flow-root;width:200px;justify-items:center'>\
+         <div id=c style='display:block;width:50px;height:20px;overflow:hidden'></div>\
+         <div id=d style='display:block;width:50px;height:20px'></div></div>",
+        "w: 0 0 200 40
+         a: 75 0 50 20
+         b: 150 20 50 20
+         w2: 0 40 200 40
+         c: 75 40 50 20
+         d: 75 60 50 20",
     );
 }
