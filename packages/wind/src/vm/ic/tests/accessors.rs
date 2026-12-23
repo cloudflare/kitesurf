@@ -9,7 +9,7 @@ use crate::Engine;
 use crate::heap::ElementsKind;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
-use crate::vm::ic::{GETTER_SLOTS, getter_at};
+use crate::vm::ic::{GETTER_SLOTS, accessor_target_at};
 
 use super::{NONE, assert_fast, slow_paths};
 
@@ -349,8 +349,8 @@ fn check_getter_cache_after_gc(own_dict: bool, full: bool) {
     }
     let atom_a = vm.atoms.intern("a");
     let cur_header = vm.heap.header(cur_id);
-    let cached =
-        (0..GETTER_SLOTS).any(|slot| getter_at(vm, cur_header, cur_id, atom_a, slot).is_some());
+    let cached = (0..GETTER_SLOTS)
+        .any(|slot| accessor_target_at(vm, cur_header, cur_id, atom_a, slot, false).is_some());
     if !cfg!(feature = "gc_zeal") {
         assert!(cached, "expected getter entry in ProtoCache::getters");
     }

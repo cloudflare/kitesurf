@@ -12,8 +12,8 @@ use crate::value::{ChunkId, Value};
 use super::super::{OpResult, Vm, exception, property};
 use super::super::frame::{MAX_CALL_DEPTH, NO_RESULT};
 use super::super::ic::{
-    Entered, GETTER_SLOTS, cached_getter, cached_setter, getter_at, note_getter_miss,
-    pic_accessor_slot, record_getter, store_accessor_slot,
+    Entered, GETTER_SLOTS, accessor_target_at, cached_getter, cached_setter, note_getter_miss,
+    pic_accessor_slot, record_accessor, store_accessor_slot,
 };
 use super::start::{Place, Target, find_plain, push};
 
@@ -38,31 +38,8 @@ pub(crate) fn enter_getter(
     chunk: ChunkId,
     ic_index: usize,
 ) -> Entered {
-    if cache.aux == IcKind::Polymorphic as u32
-        && let Some(id) = object.as_object()
-        && let Some(slot) = pic_accessor_slot(vm, chunk, cache.slot_or_pic, vm.heap.shape_of(id))
-    {
-        let header = vm.heap.header(id);
-        let limit = vm.heap.call_limit();
-        let depth = vm.frames.len();
-        if vm
-            .frames
-            .last()
-            .is_some_and(|caller| depth < caller.call_depth(limit))
-            && let Some(target) = getter_at(vm, header, id, cache.atom, slot)
-        {
-            let base = vm.register_top();
-            let place = Place {
-                ret_dst: u16::from(dest),
-                ..Place::new(base, 0)
-            };
-            push(vm, &target, place);
-            vm.regs[base] = object;
-            return Entered::Entered;
-        }
-        if slot < GETTER_SLOTS {
-            note_getter_miss(vm);
-        }
+    if enter_poly_accessor(vm, chunk, cache, object, None, u16::from(dest)) {
+        return Entered::Entered;
     }
     let Some(function) = cached_getter(vm, cache, object) else {
         return Entered::Absent;
@@ -75,13 +52,7 @@ pub(crate) fn enter_getter(
         resume_pc: instr_pc + 1,
     };
     if let Some(target) = enter(vm, call) {
-        if let Some(id) = object.as_object()
-            && (cache.aux == IcKind::Accessor as u32 || cache.aux == IcKind::Polymorphic as u32)
-            && let Some(slot) = record_getter(vm, id, cache.atom, target)
-        {
-            let shape = vm.heap.shape_of(id);
-            store_accessor_slot(vm, chunk, ic_index, cache, shape, slot);
-        }
+        cache_entered_accessor(vm, chunk, ic_index, cache, object, target, false);
         return Entered::Entered;
     }
     if let Some(result) = super::native::call_getter(vm, host, function, object, instr_pc) {
@@ -117,7 +88,12 @@ pub(crate) fn enter_setter(
     object: Value,
     value: Value,
     instr_pc: u32,
+    chunk: ChunkId,
+    ic_index: usize,
 ) -> Entered {
+    if enter_poly_accessor(vm, chunk, cache, object, Some(value), NO_RESULT) {
+        return Entered::Entered;
+    }
     let Some(function) = cached_setter(vm, cache, object) else {
         return Entered::Absent;
     };
@@ -128,7 +104,8 @@ pub(crate) fn enter_setter(
         dest: NO_RESULT,
         resume_pc: instr_pc + 1,
     };
-    if enter(vm, call).is_some() {
+    if let Some(target) = enter(vm, call) {
+        cache_entered_accessor(vm, chunk, ic_index, cache, object, target, true);
         Entered::Entered
     } else {
         Entered::Failed(function)
@@ -168,41 +145,125 @@ pub(crate) fn enter_field_init(vm: &mut Vm, init: Value, object: Value, instr_pc
     enter(vm, call).is_some()
 }
 
-/// Enters a pre-resolved JS getter from `ProtoCache::getters` in one step with a single
-/// receiver header read. Caller already stored `caller.pc = pc + 1`.
+/// Checks frame depth and pushes a pre-resolved getter or setter frame in one place so
+/// both monomorphic and polymorphic accessor paths share the same limit and register layout.
 #[inline(always)]
-pub(crate) fn enter_fast_getter(
+fn push_cached_accessor(
+    vm: &mut Vm,
+    target: &Target,
+    object: Value,
+    argument: Option<Value>,
+    dest: u16,
+    base: usize,
+) -> bool {
+    let limit = vm.heap.call_limit();
+    let depth = vm.frames.len();
+    if !vm
+        .frames
+        .last()
+        .is_some_and(|caller| depth < caller.call_depth(limit))
+    {
+        return false;
+    }
+    let place = Place {
+        ret_dst: dest,
+        ..Place::new(base, usize::from(argument.is_some()))
+    };
+    push(vm, target, place);
+    vm.regs[base] = object;
+    if let Some(arg) = argument {
+        vm.regs[base + 1] = arg;
+    }
+    true
+}
+
+/// Runs a cached polymorphic getter or setter from the shared accessor table, returning false
+/// so the caller falls back to the general lookup when the entry or frame check misses.
+#[inline(always)]
+fn enter_poly_accessor(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    cache: InlineCache,
+    object: Value,
+    argument: Option<Value>,
+    dest: u16,
+) -> bool {
+    if cache.aux != IcKind::Polymorphic as u32 {
+        return false;
+    }
+    let Some(id) = object.as_object() else {
+        return false;
+    };
+    let is_setter = argument.is_some();
+    if is_setter && vm.global_object == Some(id) {
+        return false;
+    }
+    let Some(slot) = pic_accessor_slot(vm, chunk, cache.slot_or_pic, vm.heap.shape_of(id)) else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    let Some(target) = accessor_target_at(vm, header, id, cache.atom, slot, is_setter) else {
+        if slot < GETTER_SLOTS {
+            note_getter_miss(vm);
+        }
+        return false;
+    };
+    let base = vm.register_top();
+    push_cached_accessor(vm, &target, object, argument, dest, base)
+}
+
+/// Records the accessor that just ran into the shared side table and stores its pair slot in
+/// the monomorphic cache or polymorphic table entry for the receiver's shape.
+fn cache_entered_accessor(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    ic_index: usize,
+    cache: InlineCache,
+    object: Value,
+    target: Target,
+    is_setter: bool,
+) {
+    if cache.aux != IcKind::Accessor as u32 && cache.aux != IcKind::Polymorphic as u32 {
+        return;
+    }
+    let Some(id) = object.as_object() else {
+        return;
+    };
+    let Some(slot) = record_accessor(vm, id, cache.atom, target, is_setter) else {
+        return;
+    };
+    let shape = vm.heap.shape_of(id);
+    store_accessor_slot(vm, chunk, ic_index, cache, shape, slot);
+}
+
+/// Enters a pre-resolved JS getter or setter from `ProtoCache::getters` in one step with a
+/// single receiver header read. Caller already stored `caller.pc = pc + 1`.
+#[inline(always)]
+pub(crate) fn enter_fast_accessor(
     vm: &mut Vm,
     cache: InlineCache,
     object: Value,
-    dest: u8,
+    argument: Option<Value>,
+    dest: u16,
     base: usize,
 ) -> bool {
     let Some(id) = object.as_object() else {
         return false;
     };
-    let header = vm.heap.header(id);
-    let limit = vm.heap.call_limit();
-    let depth = vm.frames.len();
-    if header.shape != cache.shape
-        || !vm
-            .frames
-            .last()
-            .is_some_and(|caller| depth < caller.call_depth(limit))
-    {
+    let is_setter = argument.is_some();
+    if is_setter && vm.global_object == Some(id) {
         return false;
     }
-    let Some(target) = getter_at(vm, header, id, cache.atom, cache.slot_or_pic) else {
+    let header = vm.heap.header(id);
+    if header.shape != cache.shape {
+        return false;
+    }
+    let Some(target) = accessor_target_at(vm, header, id, cache.atom, cache.slot_or_pic, is_setter)
+    else {
         note_getter_miss(vm);
         return false;
     };
-    let place = Place {
-        ret_dst: u16::from(dest),
-        ..Place::new(base, 0)
-    };
-    push(vm, &target, place);
-    vm.regs[base] = object;
-    true
+    push_cached_accessor(vm, &target, object, argument, dest, base)
 }
 
 /// `this` is always an object here, so sloppy functions need no conversion. Classes, bound
@@ -630,6 +691,206 @@ mod tests {
         let cloned = engine.realm().vm.clone();
         assert_eq!(cloned.proto_cache.getter_misses(), 0);
         assert_eq!(engine.eval_script("read(o)").expect("original"), "8");
+    }
+
+    /// Checks cached setter fast paths preserve assignment semantics across own, inherited,
+    /// strict, frozen, redefining, super, throwing, and global setter cases.
+    #[test]
+    fn setter_cache_hits_and_preserves_every_assignment_rule() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "const own = { _a: 0, get a() { return this._a }, set a(v) { this._a = v; return 999 } };
+                 class Base {
+                     constructor(v) { this._x = v }
+                     get x() { return this._x }
+                     set x(v) { this._x = v; this.seenThis = this; return 'ignored' }
+                 }
+                 class Sub extends Base {}
+                 const sub = new Sub(10);
+                 const setOwn = (o, v) => (o.a = v);
+                 const setSub = (o, v) => (o.x = v);
+                 const addSub = (o, d) => (o.x += d);
+                 setOwn(own, 1); setOwn(own, 2);
+                 setSub(sub, 3); setSub(sub, 4);
+                 addSub(sub, 1); addSub(sub, 1);",
+            )
+            .expect("setup");
+        let misses = engine.realm().vm.proto_cache.getter_misses();
+        let nested = total(Event::NestedRun);
+        let result = engine
+            .eval_script(
+                "(() => {
+                     let rOwn = 0, rSub = 0, rAdd = 0;
+                     for (let i = 1; i <= 10; i++) {
+                         rOwn = setOwn(own, i);
+                         rSub = setSub(sub, i * 10);
+                         rAdd = addSub(sub, 5);
+                     }
+                     return [rOwn, own._a, rSub, rAdd, sub._x, sub.seenThis === sub].join();
+                 })()",
+            )
+            .expect("loop");
+        assert_eq!(result, "10,10,100,105,105,true");
+        // A gc_zeal collection between two calls empties the cache, so only the results are
+        // the same in every build; the counts belong to the builds that collect rarely.
+        if !cfg!(feature = "gc_zeal") {
+            assert_eq!(engine.realm().vm.proto_cache.getter_misses(), misses);
+            assert_eq!(total(Event::NestedRun) - nested, 1);
+        }
+        assert_eq!(
+            engine
+                .eval_script(
+                    "Object.defineProperty(Base.prototype, 'x', { configurable: true, set(v) { this._x = v + 1000 } });
+                     setSub(sub, 7); sub._x"
+                )
+                .expect("redefine setter"),
+            "1007"
+        );
+        assert!(engine.realm().vm.proto_cache.getter_misses() > misses);
+
+        for (source, expected) in [
+            (
+                "(() => {
+                     const o = { get only() { return 1 } };
+                     const setStrict = (x, v) => { 'use strict'; return x.only = v };
+                     const setSloppy = (x, v) => (x.only = v);
+                     const errs = [];
+                     for (let i = 0; i < 3; i++) {
+                         try { setStrict(o, i) } catch (e) { errs.push(e.name) }
+                     }
+                     const sloppy = [setSloppy(o, 7), setSloppy(o, 8), setSloppy(o, 9), o.only].join();
+                     return errs.join() + '|' + sloppy;
+                 })()",
+                "TypeError,TypeError,TypeError|7,8,9,1",
+            ),
+            (
+                "(() => {
+                     const log = [];
+                     const o = {
+                         set x(v) {
+                             log.push('first:' + v);
+                             Object.defineProperty(this, 'x', {
+                                 configurable: true,
+                                 set(w) { log.push('second:' + w) },
+                             });
+                         },
+                     };
+                     const w = (t, v) => (t.x = v);
+                     const r1 = w(o, 1), r2 = w(o, 2), r3 = w(o, 3);
+                     return [r1, r2, r3, log.join('|')].join(',');
+                 })()",
+                "1,2,3,first:1|second:2|second:3",
+            ),
+            (
+                "(() => {
+                     const log = [];
+                     const p = {};
+                     Object.defineProperty(p, 'x', {
+                         configurable: true,
+                         set(v) {
+                             log.push('a' + v);
+                             if (v === 3) {
+                                 Object.defineProperty(p, 'x', { configurable: true, set(w) { log.push('b' + w) } });
+                             }
+                         },
+                     });
+                     const o = Object.create(p);
+                     const w = (t, v) => (t.x = v);
+                     for (let i = 1; i <= 5; i++) w(o, i);
+                     return log.join();
+                 })()",
+                "a1,a2,a3,b4,b5",
+            ),
+            (
+                "(() => {
+                     const log = [];
+                     const ownFrozen = Object.freeze({ set x(v) { log.push('own:' + v) } });
+                     const proto = { set x(v) { log.push('proto:' + v) } };
+                     const inhFrozen = Object.freeze(Object.create(proto));
+                     const w = (t, v) => { 'use strict'; return t.x = v };
+                     const r = [w(ownFrozen, 1), w(ownFrozen, 2), w(ownFrozen, 3),
+                                w(inhFrozen, 4), w(inhFrozen, 5), w(inhFrozen, 6)];
+                     const noSet = Object.freeze({ a: 1 });
+                     let err = 'none';
+                     try { (() => { 'use strict'; noSet.a = 2 })() } catch (e) { err = e.name }
+                     return r.join() + '|' + log.join() + '|' + err;
+                 })()",
+                "1,2,3,4,5,6|own:1,own:2,own:3,proto:4,proto:5,proto:6|TypeError",
+            ),
+            (
+                "(() => {
+                     const log = [];
+                     const p = { set x(v) { log.push('set:' + v) } };
+                     const o = Object.create(p);
+                     Object.defineProperty(o, 'x', { value: 1, writable: true, configurable: true });
+                     const w = (t, v) => (t.x = v);
+                     w(o, 10); w(o, 20);
+                     const before = o.x;
+                     delete o.x;
+                     const r1 = w(o, 30), r2 = w(o, 40), r3 = w(o, 50);
+                     return [before, r1, r2, r3, log.join('|')].join(',');
+                 })()",
+                "20,30,40,50,set:30|set:40|set:50",
+            ),
+            (
+                "(() => {
+                     const log = [];
+                     class Base { set x(v) { log.push('base:' + (this === s) + ':' + v) } }
+                     class Sub extends Base {
+                         set x(v) { log.push('sub:' + v) }
+                         write(v) { return super.x = v }
+                     }
+                     const s = new Sub();
+                     const r = [s.write(1), s.write(2), s.write(3)];
+                     return r.join() + '|' + log.join();
+                 })()",
+                "1,2,3|base:true:1,base:true:2,base:true:3",
+            ),
+            (
+                "(() => {
+                     const seen = [];
+                     class Box {
+                         set x(v) {
+                             if (v < 0) throw new RangeError('neg:' + v);
+                             this.v = v;
+                         }
+                     }
+                     const b = new Box();
+                     const w = (t, v) => {
+                         try { return t.x = v }
+                         catch (e) { return e.name + ':' + e.message }
+                         finally { seen.push(v) }
+                     };
+                     const r = [w(b, 1), w(b, 2), w(b, 3), w(b, -4), w(b, 5)];
+                     return r.join('|') + ';' + b.v + ';' + seen.join();
+                 })()",
+                "1|2|3|RangeError:neg:-4|5;5;1,2,3,-4,5",
+            ),
+            (
+                "(() => {
+                     const log = [];
+                     Object.defineProperty(globalThis, 'cachedSetterGlobal', {
+                         configurable: true,
+                         set(v) { log.push(v) },
+                     });
+                     const w = (t, v) => (t.cachedSetterGlobal = v);
+                     try {
+                         const r = [w(globalThis, 1), w(globalThis, 2), w(globalThis, 3)];
+                         return r.join() + '|' + log.join();
+                     } finally {
+                         delete globalThis.cachedSetterGlobal;
+                     }
+                 })()",
+                "1,2,3|1,2,3",
+            ),
+        ] {
+            assert_eq!(
+                crate::eval_fresh(source).expect("setter edge case"),
+                expected,
+                "{source}"
+            );
+        }
     }
 
     /// In a function with more than 256 names, an assignment and a literal share one cache. A
