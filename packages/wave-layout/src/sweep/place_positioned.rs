@@ -572,7 +572,7 @@ impl Sweep<'_, '_> {
             let boxes = self.islands.layout.boxes;
             if boxes.get(cb_box).is_some_and(|b| b.kind == BoxKind::Inline)
                 || boxes.split_block_node(cb_box).is_some()
-                || self.islands.layout.fragments.split_parts(cb_node).len() > 1
+                || boxes.is_split_inline(cb_node)
             {
                 inline_cb = true;
             }
@@ -777,13 +777,23 @@ impl Sweep<'_, '_> {
     fn refuse(&mut self, cb_record: u32, node: NodeId, reason: &str, style: Option<&BoxStyle>) {
         self.records.stats.leaf(format!("positioned:{reason}"));
         let is_fixed = style.is_some_and(|s| s.position == PositionKind::Fixed);
-        let cb_node = self.records.blocks.get(cb_record).map(|b| b.node);
-        let Some(cb_node) = cb_node else {
-            return;
-        };
-        let _ = is_fixed;
-        let old = self.islands.positioned(node, cb_node, Reason::Positioned);
+        let mut leaf = None;
+        let old = style
+            .and_then(|style| {
+                let (cb, _, _, _) = self.cb_geometry(cb_record, is_fixed)?;
+                let id = self.islands.layout.box_id(node)?;
+                let space = positioned_space(cb, style, cb.width.max(0.0), Some(cb.height));
+                let mut island = self.live_at(id, &space, Reason::Positioned, None)?;
+                island.rect.x += cb.x;
+                island.rect.y += cb.y;
+                leaf = Some((id, space));
+                Some(island)
+            })
+            .unwrap_or_default();
         let record = self.push_island_at(cb_record, node, &old);
+        if let Some((id, space)) = leaf {
+            self.records.note_leaf_space(record, id, &space);
+        }
         if let Some(block) = self.records.blocks.get_mut(record) {
             block.flags |= RECORD_POSITIONED;
         }

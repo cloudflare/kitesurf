@@ -127,20 +127,15 @@ impl Sweep<'_, '_> {
             self.place_atomic_islands(&run.atomics);
         }
         let why = why.unwrap_or(Reason::Generated);
-        let old = if self.depth != 0 {
-            let Some(old) = self.live_lines(index, run.first, is_all, why) else {
-                if run.has_float || why == Reason::Floated {
-                    self.cut_float_context(index, why);
-                } else {
-                    self.cut_for(index, why);
-                }
-                return;
-            };
-            old
-        } else if is_all {
-            self.islands.block(container, why)
-        } else {
-            self.islands.run(container, run.first, why)
+        let Some(old) = self.live_lines(index, run.first, is_all, why) else {
+            if self.depth == 0 {
+                self.refusal = Some(why);
+            } else if run.has_float || why == Reason::Floated {
+                self.cut_float_context(index, why);
+            } else {
+                self.cut_for(index, why);
+            }
+            return;
         };
         let used = &self.state.frames[index].used;
         let edges = if is_all { used.edges_y } else { 0.0 };
@@ -945,11 +940,7 @@ impl Sweep<'_, '_> {
 
     pub(super) fn cut_for(&mut self, index: usize, why: Reason) {
         let node = self.state.frames[index].node;
-        let old = if self.depth == 0 {
-            self.islands.block(node, why)
-        } else if let Some(old) = self.live_cut(index, why) {
-            old
-        } else {
+        let Some(old) = self.live_cut(index, why) else {
             self.refusal = Some(why);
             return;
         };
@@ -972,7 +963,15 @@ impl Sweep<'_, '_> {
     }
 
     fn old_float(&mut self, index: usize, node: NodeId) {
-        let old = self.islands.block(node, Reason::Float);
+        let Some(id) = self.islands.layout.box_id(node) else {
+            self.refusal = Some(Reason::Float);
+            return;
+        };
+        let record = self.records.blocks.len() as u32;
+        let Some(old) = self.live_flow(index, id, Reason::Float, Some(record)) else {
+            self.refusal = Some(Reason::Float);
+            return;
+        };
         if let Some(floats) = self.floats_of_mut(index) {
             floats.note_old();
         }
@@ -1024,15 +1023,15 @@ impl Sweep<'_, '_> {
             }
             Err(reason) => {
                 self.records.stats.leaf(reason);
-                let old = if self.depth == 0 {
-                    self.islands.block(node, Reason::Float)
-                } else {
-                    match self.live_float(index, node, &used, Reason::Float) {
-                        Some(old) => old,
-                        None => {
+                let old = match self.live_float(index, node, &used, Reason::Float) {
+                    Some(old) => old,
+                    None => {
+                        if self.depth == 0 {
+                            self.refusal = Some(Reason::Float);
+                        } else {
                             self.cut_float_context(index, Reason::Float);
-                            return;
                         }
+                        return;
                     }
                 };
                 let record = self.push_island_at(parent, node, &old);
@@ -1224,11 +1223,7 @@ impl Sweep<'_, '_> {
                     .map_or("other", |el| block_key(el, own))
             };
             let reason = reason.unwrap_or(Reason::Block(key));
-            let old = if self.depth == 0 {
-                self.islands.block(node, reason)
-            } else if let Some(old) = self.live_block(index, node, style, key) {
-                old
-            } else {
+            let Some(old) = self.live_block(index, node, style, key) else {
                 self.cut_for(index, reason);
                 return;
             };

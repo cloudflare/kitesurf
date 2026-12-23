@@ -2,19 +2,17 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Sizes and effects of what the sweep does not lay out itself, from the finished layout of the
-//! same page. They are looked up once and then played back, so a timed sweep does no lookups.
-
-use std::collections::BTreeMap;
+//! Sizes and effects of what the sweep does not lay out itself. A live leaf is laid out with its
+//! stored constraint space; the probe's old layout is only compared with, after the sweep.
 
 use rustc_hash::FxHashMap;
 use wave_dom::NodeId;
 
 use super::flow::Strut;
-use crate::box_tree::{BoxKind, BoxTree};
+use crate::box_tree::BoxTree;
 use crate::fragment::FragmentTree;
 use crate::geometry::PhysicalRect;
-use crate::round_grid::RoundBackup;
+use crate::BoxId;
 use crate::FragmentId;
 
 /// Why something is an island. The last field is the condition that refused, when the reason is
@@ -83,55 +81,38 @@ pub(super) struct Island {
     pub(super) last_baseline: f32,
 }
 
-/// The layout of the old engine, read only.
+/// The box tree and the node to box lookup of the page the sweep lays out.
 #[derive(Clone, Copy)]
 pub(super) struct OldLayout<'a> {
     pub(super) boxes: &'a BoxTree,
-    pub(super) fragments: &'a FragmentTree,
-    pub(super) backup: &'a RoundBackup,
+    pub(super) box_ids: &'a FxHashMap<NodeId, BoxId>,
 }
 
 impl OldLayout<'_> {
-    pub(super) fn fragment_of(&self, node: NodeId) -> Option<FragmentId> {
-        self.fragments.fragments_for_node(node).first().copied()
+    pub(super) fn box_id(&self, node: NodeId) -> Option<BoxId> {
+        self.box_ids.get(&node).copied()
     }
+}
 
-    pub(super) fn exact_rect(&self, id: FragmentId) -> Option<PhysicalRect> {
-        let own = self.fragments.get(id)?.border_rect;
-        Some(
-            self.backup
-                .unrounded_rect(self.fragments, id)
-                .unwrap_or(own),
-        )
-    }
-
-    /// The offset of a fragment from the border box of an ancestor, before rounding.
-    pub(super) fn exact_offset_within(
-        &self,
-        from: FragmentId,
-        container: FragmentId,
-    ) -> Option<(f32, f32)> {
-        let mut offset = (0.0f32, 0.0f32);
-        let mut current = from;
-        while current != container {
-            let fragment = self.fragments.get(current)?;
-            let rect = self.exact_rect(current)?;
-            offset.0 += rect.x;
-            offset.1 += rect.y;
-            current = fragment.parent?;
+/// The first box of each node, in document order.
+pub(super) fn node_boxes(boxes: &BoxTree) -> FxHashMap<NodeId, BoxId> {
+    let mut map = FxHashMap::default();
+    let Some(root) = boxes.root() else {
+        return map;
+    };
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let Some(node) = boxes.get(id) else {
+            continue;
+        };
+        if let Some(node_id) = node.node_id {
+            map.entry(node_id).or_insert(id);
         }
-        Some(offset)
+        let mut kids: Vec<BoxId> = boxes.children(id).collect();
+        kids.reverse();
+        stack.extend(kids);
     }
-
-    pub(super) fn box_id(&self, node: NodeId) -> Option<crate::BoxId> {
-        Some(self.fragments.get(self.fragment_of(node)?)?.box_id)
-    }
-
-    fn island(&self, id: FragmentId) -> Option<Island> {
-        let mut island = Island::from_fragment(self.fragments, id)?;
-        island.rect = self.exact_rect(id)?;
-        Some(island)
-    }
+    map
 }
 
 impl Island {
@@ -151,108 +132,14 @@ impl Island {
     }
 }
 
-/// Where islands come from. The list is in the order in which the sweep asks for them.
+/// The box tree of the page, and how many live leaves the sweep has asked for.
 pub(super) struct Islands<'a> {
     pub(super) layout: OldLayout<'a>,
-    recording: bool,
-    /// The first child of each block that was not yet looked at for anonymous blocks.
-    next_run: FxHashMap<NodeId, Option<FragmentId>>,
-    list: Vec<Island>,
     pub(super) used: usize,
-    pub(super) counts: BTreeMap<String, usize>,
-    /// Questions that the old layout had no answer to, which make the comparison worthless.
-    pub(super) missing: u32,
 }
 
 impl<'a> Islands<'a> {
-    pub(super) fn record(old: OldLayout<'a>) -> Self {
-        Self {
-            layout: old,
-            recording: true,
-            next_run: FxHashMap::default(),
-            list: Vec::new(),
-            used: 0,
-            counts: BTreeMap::new(),
-            missing: 0,
-        }
-    }
-
-    pub(super) fn replay(layout: OldLayout<'a>, list: Vec<Island>, used: usize) -> Self {
-        Self {
-            layout,
-            recording: false,
-            next_run: FxHashMap::default(),
-            list,
-            used,
-            counts: BTreeMap::new(),
-            missing: 0,
-        }
-    }
-
-    pub(super) fn into_list(self) -> Vec<Island> {
-        self.list
-    }
-
-    pub(super) fn block(&mut self, node: NodeId, why: Reason) -> Island {
-        self.next(why, |islands| {
-            let old = islands.layout;
-            old.island(old.fragment_of(node)?)
-        })
-    }
-
-    /// An out-of-flow box, with its rect relative to the border box of `container`.
-    pub(super) fn positioned(&mut self, node: NodeId, container: NodeId, why: Reason) -> Island {
-        self.next(why, |islands| {
-            let old = islands.layout;
-            let id = old.fragment_of(node)?;
-            let mut island = old.island(id)?;
-            let container = old.fragment_of(container).unwrap_or(id);
-            let offset = old.exact_offset_within(id, container)?;
-            island.rect.x = offset.0;
-            island.rect.y = offset.1;
-            Some(island)
-        })
-    }
-
-    /// The anonymous block in `container` whose first child is `first`, or generated without one.
-    pub(super) fn run(&mut self, container: NodeId, first: Option<NodeId>, why: Reason) -> Island {
-        self.next(why, |islands| {
-            let old = islands.layout;
-            let next = islands.next_run.entry(container).or_insert_with(|| {
-                let parent = old.fragments.get(old.fragment_of(container)?)?;
-                parent.first_child
-            });
-            loop {
-                let id = (*next)?;
-                let fragment = old.fragments.get(id)?;
-                *next = fragment.next_sibling;
-                let node = old.boxes.get(fragment.box_id)?;
-                let start = node.first_child.and_then(|child| old.boxes.get(child));
-                let starts_with_generated = start.is_some_and(|start| start.node_id.is_none());
-                let holds_first = first.is_some_and(|first| {
-                    old.boxes
-                        .children(fragment.box_id)
-                        .any(|child| old.boxes.get(child).and_then(|n| n.node_id) == Some(first))
-                });
-                if node.kind == BoxKind::AnonymousBlock
-                    && (start.is_some_and(|start| start.node_id == first)
-                        || starts_with_generated && holds_first)
-                {
-                    return old.island(id);
-                }
-            }
-        })
-    }
-
-    fn next(&mut self, why: Reason, find: impl FnOnce(&mut Self) -> Option<Island>) -> Island {
-        *self.counts.entry(why.key()).or_default() += 1;
-        if self.recording {
-            let found = find(self);
-            self.missing += u32::from(found.is_none());
-            self.list.push(found.unwrap_or_default());
-        }
-        let island = self.list.get(self.used).copied().unwrap_or_default();
-        self.used += 1;
-        island
+    pub(super) fn new(layout: OldLayout<'a>) -> Self {
+        Self { layout, used: 0 }
     }
 }

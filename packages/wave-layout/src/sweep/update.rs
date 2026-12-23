@@ -285,7 +285,7 @@ pub(super) fn apply<'a>(
     styles: &mut Styles<'a>,
     finder: &mut LineFinder<'_>,
     marks: &Marks,
-    live: Option<super::island::OldLayout<'_>>,
+    live: Option<super::probe::OldPage<'_>>,
 ) -> Outcome {
     let collected = match collect(records, doc, styles, finder, marks, live) {
         Ok(collected) => collected,
@@ -358,7 +358,7 @@ fn collect<'a>(
     styles: &mut Styles<'a>,
     finder: &mut LineFinder<'_>,
     marks: &Marks,
-    live: Option<super::island::OldLayout<'_>>,
+    live: Option<super::probe::OldPage<'_>>,
 ) -> Result<Collected, &'static str> {
     check_marks(records, marks)?;
     let mut changes = Vec::new();

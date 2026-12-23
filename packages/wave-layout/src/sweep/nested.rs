@@ -117,7 +117,21 @@ impl Records {
         }
     }
 
+    pub(in crate::sweep) fn note_leaf_space(
+        &mut self,
+        record: u32,
+        id: BoxId,
+        space: &ConstraintSpace,
+    ) {
+        let at = self.leaf_spaces.partition_point(|(r, _, _)| *r < record);
+        self.leaf_spaces.insert(at, (record, id, space.clone()));
+    }
+
     pub(in crate::sweep) fn rollback(&mut self, mark: Mark) {
+        let at = self
+            .leaf_spaces
+            .partition_point(|(record, _, _)| *record < mark.block);
+        self.leaf_spaces.truncate(at);
         self.discard_ranges(mark.block);
         self.blocks.truncate(mark.block);
         self.paragraphs.truncate(mark.paragraph);
@@ -151,28 +165,24 @@ impl Sweep<'_, '_> {
         let parent = parent.record;
         let display = style.map(|id| self.styles.get(id).style.display);
         let key = inline_key(self.doc.element(node), display);
-        let old = self.islands.block(node, Reason::Atomic(key));
+        let Some(style_id) = style else {
+            return;
+        };
+        let index = self.state.frames.len().saturating_sub(1);
+        let Some(old) = self.live_block(index, node, style_id, key) else {
+            self.refusal = Some(Reason::Atomic(key));
+            return;
+        };
         self.outer(parent, node, &old);
     }
 
     pub(in crate::sweep) fn outer(&mut self, parent: u32, node: NodeId, old: &Island) {
-        let layout = self.islands.layout;
-        let fragment = layout
-            .fragment_of(node)
-            .and_then(|id| layout.fragments.get(id));
-        let style = self.doc.element(node).and_then(|el| self.styles.of(el));
-        let (Some(fragment), Some(style)) = (fragment, style) else {
+        let Some(style) = self.doc.element(node).and_then(|el| self.styles.of(el)) else {
             self.push_island_at(parent, node, old);
             return;
         };
-        let padding = fragment.padding(layout.fragments);
-        let border = fragment.border(layout.fragments);
         let own = &self.styles.get(style).style;
         let mut used = resolve(own, old.rect.width, None);
-        used.edge_left = border.left + padding.left;
-        used.edge_top = border.top + padding.top;
-        used.edges_x = padding.left + padding.right + border.left + border.right;
-        used.edges_y = padding.top + padding.bottom + border.top + border.bottom;
         used.width = (old.rect.width - used.edges_x).max(0.0);
         let positioned = self.styles.get(style).role == crate::sweep::styles::Role::OutOfFlow;
         let stretched = positioned && !own.inset[0].is_auto() && !own.inset[2].is_auto();

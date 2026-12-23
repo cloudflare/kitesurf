@@ -12,7 +12,7 @@ use wave_text::font_choice::fnv1a;
 use wave_text::TextContext;
 
 use super::flow::Frame;
-use super::island::{Island, Islands, OldLayout};
+use super::island::{node_boxes, Island, Islands, OldLayout};
 use super::kept::Kept;
 use super::record::{
     BlockRecord, Origin, ParagraphRecord, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_ISLAND,
@@ -24,14 +24,65 @@ use super::walk::{Records, State, Sweep};
 use crate::box_tree::BoxKind;
 use crate::fc::inline::{LineFinder, WordWidths};
 use crate::geometry::PhysicalRect;
+use crate::round_grid::RoundBackup;
 use crate::{BoxId, FragmentId, LayoutEngine};
 
 const MAX_LISTED: usize = 12;
 
+/// The finished layout of the old engine, read only by probes after a sweep.
+#[derive(Clone, Copy)]
+pub(super) struct OldPage<'a> {
+    pub(super) boxes: &'a crate::box_tree::BoxTree,
+    pub(super) fragments: &'a crate::fragment::FragmentTree,
+    pub(super) backup: &'a RoundBackup,
+}
+
+impl OldPage<'_> {
+    pub(super) fn fragment_of(&self, node: NodeId) -> Option<FragmentId> {
+        self.fragments.fragments_for_node(node).first().copied()
+    }
+
+    pub(super) fn exact_rect(&self, id: FragmentId) -> Option<PhysicalRect> {
+        let own = self.fragments.get(id)?.border_rect;
+        Some(
+            self.backup
+                .unrounded_rect(self.fragments, id)
+                .unwrap_or(own),
+        )
+    }
+
+    /// The offset of a fragment from the border box of an ancestor, before rounding.
+    pub(super) fn exact_offset_within(
+        &self,
+        from: FragmentId,
+        container: FragmentId,
+    ) -> Option<(f32, f32)> {
+        let mut offset = (0.0f32, 0.0f32);
+        let mut current = from;
+        while current != container {
+            let fragment = self.fragments.get(current)?;
+            let rect = self.exact_rect(current)?;
+            offset.0 += rect.x;
+            offset.1 += rect.y;
+            current = fragment.parent?;
+        }
+        Some(offset)
+    }
+
+    pub(super) fn box_id(&self, node: NodeId) -> Option<BoxId> {
+        Some(self.fragments.get(self.fragment_of(node)?)?.box_id)
+    }
+
+    fn island(&self, id: FragmentId) -> Option<Island> {
+        let mut island = Island::from_fragment(self.fragments, id)?;
+        island.rect = self.exact_rect(id)?;
+        Some(island)
+    }
+}
+
 /// What the sweep needs from the old layout of one page, and what it found on the last run.
 #[derive(Debug, Default)]
 pub struct SweepProbe {
-    islands: Vec<Island>,
     records: Records,
     kept: Kept,
     widths: WordWidths,
@@ -50,12 +101,12 @@ fn bits(rect: PhysicalRect) -> [u32; 4] {
 impl SweepProbe {
     /// Sweep over a page that `engine` has laid out, and compare every block.
     pub fn new(engine: &LayoutEngine, doc: &Document, text: &mut TextContext) -> Self {
+        let box_ids = node_boxes(&engine.boxes);
         let old = OldLayout {
             boxes: &engine.boxes,
-            fragments: &engine.fragments,
-            backup: &engine.round_backup,
+            box_ids: &box_ids,
         };
-        let mut islands = Islands::record(old);
+        let mut islands = Islands::new(old);
         let (mut records, mut state) = (Records::default(), State::default());
         let generation = text.fonts.generation();
         let (mut styles, mut finder) = (Styles::new(doc), LineFinder::new(text));
@@ -71,16 +122,16 @@ impl SweepProbe {
         .run(f32::INFINITY);
         let mut report = String::from("{");
         let _ = write!(report, "\"quirks\":{}", doc.is_quirks_mode());
-        let _ = write!(report, ",\"missing\":{}", islands.missing);
-        for (name, count) in &islands.counts {
-            let _ = write!(report, ",\"{name}\":{count}");
-        }
-        compare(doc, old, &records, &mut report);
+        let page = OldPage {
+            boxes: &engine.boxes,
+            fragments: &engine.fragments,
+            backup: &engine.round_backup,
+        };
+        compare(doc, page, &records, &mut report);
         report.push_str(&records.stats.json());
         report.push_str(&finder.stats_json());
         report.push('}');
         Self {
-            islands: islands.into_list(),
             records,
             widths: finder.into_widths(),
             report,
@@ -141,12 +192,12 @@ impl SweepProbe {
             self.generation,
         );
         (self.stops, self.state_bytes) = (0, 0);
+        let box_ids = node_boxes(&engine.boxes);
         let old = OldLayout {
             boxes: &engine.boxes,
-            fragments: &engine.fragments,
-            backup: &engine.round_backup,
+            box_ids: &box_ids,
         };
-        let mut islands = Islands::replay(old, std::mem::take(&mut self.islands), 0);
+        let mut islands = Islands::new(old);
         let (mut styles, mut state) = (Styles::new(doc), State::default());
         let mut finder = LineFinder::with_widths(text, std::mem::take(&mut self.widths));
         let mut bottom = step;
@@ -174,7 +225,6 @@ impl SweepProbe {
             self.state_bytes = self.state_bytes.max(state.bytes());
             bottom += step;
         }
-        self.islands = islands.into_list();
         self.widths = finder.into_widths();
         self.generation = text.fonts.generation();
     }
@@ -236,7 +286,7 @@ impl SweepProbe {
         let miss = format!("{:?}", self.kept.miss);
         format!(
             "{{\"hash\":\"{:016x}\",\"ownParagraphs\":{own},\"ownLines\":{lines},\"blocks\":{},\"paragraphs\":{},\"blockBytes\":{},\
-             \"paragraphBytes\":{},\"skipped\":{},\"equalInputs\":{},\"keptHits\":{},\"keptAsked\":{},\"keptMiss\":{miss},\"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\
+             \"paragraphBytes\":{},\"skipped\":{},\"equalInputs\":{},\"keptHits\":{},\"keptAsked\":{},\"keptMiss\":{miss},\"stops\":{},\"stateBytes\":{},\
              \"sizes\":[{},{},{}]}}",
             hash,
             self.records.blocks.len(),
@@ -249,7 +299,6 @@ impl SweepProbe {
             self.kept.asked,
             self.stops,
             self.state_bytes,
-            self.islands.capacity() * size_of::<Island>(),
             size_of::<BlockRecord>(),
             size_of::<ParagraphRecord>(),
             size_of::<Frame>(),
@@ -257,7 +306,7 @@ impl SweepProbe {
     }
 }
 
-fn clears_or_avoids(old: OldLayout<'_>, records: &Records, block: &BlockRecord) -> bool {
+fn clears_or_avoids(old: OldPage<'_>, records: &Records, block: &BlockRecord) -> bool {
     let mut current = Some(block);
     let mut steps = 0;
     while let Some(record) = current {
@@ -311,7 +360,7 @@ struct Raw {
     exact: PhysicalRect,
 }
 
-fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut String) {
+fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut String) {
     let mut origins: Vec<Origin> = Vec::new();
     let mut hidden = Vec::new();
     let mut raws: Vec<Raw> = Vec::new();
@@ -550,7 +599,7 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
 /// How many blocks the old engine still lays out in a box, and what kind of box it is.
 fn hidden_below(
     doc: &Document,
-    old: OldLayout<'_>,
+    old: OldPage<'_>,
     id: FragmentId,
     node: NodeId,
 ) -> (usize, String) {

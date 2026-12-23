@@ -11,7 +11,7 @@ use rustc_hash::FxHashMap;
 use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
 
-use super::island::OldLayout;
+use super::probe::OldPage as OldLayout;
 use super::table::{
     intrinsic, layout, CaptionPart, CellPart, ItemSize, ItemSizes, RowPart, TableInput, TableOut,
     TableScratch, REFUSALS,

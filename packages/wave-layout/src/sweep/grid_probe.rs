@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::grid::{Grid, ItemSize, ItemSizes, Refusal};
-use super::island::OldLayout;
+use super::probe::OldPage as OldLayout;
 use super::walk::nested::grid::{intrinsic_space, Question};
 use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, ExclusionSpace};

@@ -10,7 +10,7 @@ use wave_dom::Document;
 
 use super::floats::{Band, Floats, MarginBox};
 use super::flow::{resolve, Strut, Used};
-use super::island::OldLayout;
+use super::probe::OldPage as OldLayout;
 use crate::box_tree::BoxKind;
 use crate::context::MarginStrut;
 use crate::fragment::FragmentTree;
