@@ -18,6 +18,7 @@ import type {
 import type { IsolateKillMarker } from "@kitesurf/jsrpc-types/shared";
 import { installEventSource } from "@kitesurf/page-script/event-source";
 import { installFetchShim } from "@kitesurf/page-script/fetch-shim";
+import { installXMLHttpRequest } from "@kitesurf/page-script/xhr";
 import {
   cancelSessionResponseBodies,
   clearSessionOutbound,
@@ -37,6 +38,7 @@ import {
   isClosing,
   markTopLevelDone,
   registerImportedScript,
+  trackActiveRequest,
 } from "./scope.ts";
 
 type ReceivedInit = {
@@ -133,6 +135,7 @@ export class DedicatedWorker extends WorkerEntrypoint<unknown, DedicatedWorkerPr
         // stream would reach the gateway as an uncarried page-realm request. Install the page
         // shim over the gated path so `withCredentials` selects the request's credentials mode.
         installEventSource();
+        installXMLHttpRequest({ isWorker: true, onActivityChange: trackActiveRequest });
         installScope(params, send);
         let mod: typeof import("./__ks_worker_script.js");
         try {

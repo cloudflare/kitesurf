@@ -101,6 +101,11 @@ export function markTopLevelDone(): void {
   scheduleIdleCloseCheck();
 }
 
+export function trackActiveRequest(delta: 1 | -1): void {
+  activeFetches = Math.max(0, activeFetches + delta);
+  if (delta < 0) scheduleIdleCloseCheck();
+}
+
 interface ListenerRecord {
   fn: Listener;
   src: unknown;
