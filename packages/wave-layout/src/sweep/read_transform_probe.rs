@@ -187,7 +187,9 @@ fn scroll_states(
         let Some(old_piece) = old_view.first_piece(block.node) else {
             continue;
         };
-        let old_id: FragmentId = old_piece.into();
+        let Some(old_id) = old_view.piece_id(old_piece) else {
+            continue;
+        };
         let Some(our_id) = FragmentId::from_index(id) else {
             continue;
         };

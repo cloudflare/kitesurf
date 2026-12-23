@@ -9,7 +9,6 @@ use wave_dom::{Document, NodeId};
 use super::read::{RecordPiece, RecordView};
 use super::record::{BlockRecord, ParagraphRecord, RECORD_DEAD, RECORD_ISLAND, RECORD_POSITIONED};
 use super::walk::Records;
-use crate::fc::inline::LineFinder;
 use crate::geometry::{PhysicalEdges, PhysicalRect};
 use crate::style_extract::{
     paint_ink_edges, text_ink_edges, BoxStyle, DisplayMode, LengthPct, OverflowMode,
@@ -353,10 +352,8 @@ impl<'a> InkAnswers<'a> {
         doc: &'a Document,
         records: &'a Records,
         view: RecordView<'a>,
-        finder: &mut LineFinder<'_>,
     ) -> Self {
         let build = Build { doc, records, view };
-        let _ = finder;
         let style_count = view.style_count();
         let mut style_inks: Vec<Option<StyleInk>> = vec![None; style_count];
         let len = records.blocks.len();

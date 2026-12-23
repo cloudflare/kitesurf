@@ -18,7 +18,7 @@ impl<'a, 't> ScrollView<'a, 't> {
     }
 
     /// Whether the old engine lays this block's contents out as lines directly on its box.
-    pub(super) fn inline_mode(&mut self, id: u32) -> Option<bool> {
+    pub(super) fn inline_mode(&self, id: u32) -> Option<bool> {
         let (children, _) = self.direct_children(id)?;
         let has_paragraph = self.records.paragraphs.iter().any(|p| p.block == id);
         let (mut has_block, mut has_atomic, mut has_float) = (false, false, false);
@@ -52,56 +52,6 @@ impl<'a, 't> ScrollView<'a, 't> {
         (x, width)
     }
 
-    pub(super) fn paragraph_plain(&mut self, container: NodeId, first: NodeId) -> bool {
-        let mut next = Some(first);
-        while let Some(node) = next {
-            let Some(links) = self.doc.links(node) else {
-                break;
-            };
-            match links.kind {
-                NodeKind::Text => {}
-                NodeKind::Element => {
-                    let Some(el) = self.doc.element(node) else {
-                        return false;
-                    };
-                    let Some(id) = self.styles.of(el) else {
-                        return false;
-                    };
-                    let entry = self.styles.get(id);
-                    if !matches!(entry.role, Role::Inline | Role::None) {
-                        break;
-                    }
-                    let style = &entry.style;
-                    if style.border.iter().any(|value| *value != 0.0)
-                        || style
-                            .padding
-                            .iter()
-                            .any(|value| !matches!(value, LengthPct::Px(0.0)))
-                        || style.rare.is_some()
-                    {
-                        return false;
-                    }
-                }
-                _ => {}
-            }
-            let mut after = self.doc.links(node);
-            loop {
-                let Some(links) = after else {
-                    return true;
-                };
-                if links.next_sibling.is_some() {
-                    next = links.next_sibling;
-                    break;
-                }
-                let Some(parent) = links.parent.filter(|&parent| parent != container) else {
-                    return true;
-                };
-                after = self.doc.links(parent);
-            }
-        }
-        true
-    }
-
     fn has_atomic(&self, index: u32) -> bool {
         self.records
             .atomic_ranges
@@ -117,7 +67,7 @@ impl<'a, 't> ScrollView<'a, 't> {
     }
 
     pub(super) fn paragraph_extent(
-        &mut self,
+        &self,
         index: u32,
         paragraph: &ParagraphRecord,
         block: &BlockRecord,
@@ -145,15 +95,19 @@ impl<'a, 't> ScrollView<'a, 't> {
                 border,
             ));
         }
-        self.band.shape(
+        let mut band = self.band.borrow_mut();
+        let mut finder = self.finder.borrow_mut();
+        let finder = finder.as_mut()?;
+        let mut styles = Styles::new(self.doc);
+        band.shape(
             self.doc,
-            &mut self.styles,
-            &mut self.finder,
+            &mut styles,
+            finder,
             self.records,
             index,
             index + 1,
         );
-        let (scroll, ink) = self.band.extent(index)?;
+        let (scroll, ink) = band.extent(index)?;
         let delta = paragraph.y - content_y;
         Some((
             PhysicalSize {
