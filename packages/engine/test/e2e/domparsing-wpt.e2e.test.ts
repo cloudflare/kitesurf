@@ -19,6 +19,7 @@ test("DOMParser XML MIME types parse strictly and emit parsererror on malformed 
   await setContent(page, "<!doctype html><html><body></body></html>");
   const result = await page.evaluate((types) => {
     const parser = new DOMParser();
+    const docUrl = document.URL;
     return types.map((type) => {
       const ok = parser.parseFromString("<foo/>", type);
       const err = parser.parseFromString("<foo>", type);
@@ -32,10 +33,7 @@ test("DOMParser XML MIME types parse strictly and emit parsererror on malformed 
         type,
         okIsDoc: ok instanceof Document,
         okIsXmlDoc: ok instanceof XMLDocument,
-        okUrlMatches:
-          ok.URL === document.URL &&
-          ok.documentURI === document.URL &&
-          ok.baseURI === document.URL,
+        okUrlMatches: ok.URL === docUrl && ok.documentURI === docUrl && ok.baseURI === docUrl,
         okMeta: [ok.contentType, ok.characterSet, ok.charset, ok.inputEncoding, ok.location],
         okRoot: [
           ok.documentElement?.namespaceURI,
@@ -44,7 +42,7 @@ test("DOMParser XML MIME types parse strictly and emit parsererror on malformed 
         ],
         errIsDoc: err instanceof Document,
         errIsXmlDoc: err instanceof XMLDocument,
-        errUrlMatches: err.URL === document.URL && err.baseURI === document.URL,
+        errUrlMatches: err.URL === docUrl && err.baseURI === docUrl,
         errContentType: err.contentType,
         errRoot: [
           err.documentElement?.namespaceURI,
