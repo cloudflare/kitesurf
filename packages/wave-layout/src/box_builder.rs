@@ -2841,6 +2841,13 @@ pub fn sync_dirty_styles(
             }
         } else if ancestor_dirty || (dirty_subtree && is_anonymous_table_box(kind)) {
             return None;
+        } else if tree
+            .split_block_node(id)
+            .is_some_and(|node| doc.is_layout_dirty(node))
+        {
+            // Pieces of a split element that show nothing have no box, so the element can be
+            // known by the box of its blocks alone.
+            return None;
         }
         if descend {
             stack.extend(
