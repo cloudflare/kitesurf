@@ -12265,8 +12265,8 @@
     "reason": null
   },
   "/encoding/streams/decode-attributes.any.html": {
-    "expected": "FAIL",
-    "reason": "workerd bug: new TextDecoderStream({fatal: undefined}).fatal returns true instead of false (per WebIDL \u00a7dictionaries: undefined for a member with default \u2192 apply default). See AGENTS.md \"workerd quirks\" section."
+    "expected": "PASS",
+    "reason": null
   },
   "/encoding/streams/decode-bad-chunks.any.html": {
     "expected": "PASS",
@@ -20123,7 +20123,7 @@
     "reason": null
   },
   "/streams/readable-byte-streams/bad-buffers-and-views.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/streams/readable-byte-streams/construct-byob-request.any.html": {
@@ -20289,7 +20289,7 @@
     "reason": null
   },
   "/streams/writable-streams/close.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/streams/writable-streams/constructor.any.html": {
@@ -20329,7 +20329,7 @@
     "reason": null
   },
   "/streams/writable-streams/write.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/svg/coordinate-systems/abspos.html": {
@@ -40260,7 +40260,7 @@
     "reason": null
   },
   "/dom/events/EventTarget-constructible.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/events/EventTarget-removeEventListener.any.worker.html": {
@@ -40412,7 +40412,7 @@
     "reason": null
   },
   "/encoding/streams/decode-attributes.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/encoding/streams/decode-bad-chunks.any.worker.html": {
@@ -41438,7 +41438,7 @@
     "reason": null
   },
   "/streams/readable-byte-streams/bad-buffers-and-views.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/streams/readable-byte-streams/construct-byob-request.any.worker.html": {
@@ -41554,7 +41554,7 @@
     "reason": null
   },
   "/streams/transform-streams/patched-global.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/streams/transform-streams/properties.any.worker.html": {
@@ -41586,7 +41586,7 @@
     "reason": null
   },
   "/streams/writable-streams/close.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/streams/writable-streams/constructor.any.worker.html": {
@@ -41610,7 +41610,7 @@
     "reason": null
   },
   "/streams/writable-streams/general.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/streams/writable-streams/properties.any.worker.html": {
@@ -41626,7 +41626,7 @@
     "reason": null
   },
   "/streams/writable-streams/write.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/url/historical.any.worker.html": {
