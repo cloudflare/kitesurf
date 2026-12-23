@@ -11,21 +11,16 @@ use crate::heap::{ElementsKind, ObjectKind};
 use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
 
-const ARRAY_ITER_FN_GLOBAL: &str = "__ks_array_iter_fn";
-const ARRAY_ITER_PROTO_GLOBAL: &str = "__ks_array_iter_proto";
-const ARRAY_ITER_NEXT_GLOBAL: &str = "__ks_array_iter_next";
-const STRING_ITER_FN_GLOBAL: &str = "__ks_string_iter_fn";
-const STRING_ITER_PROTO_GLOBAL: &str = "__ks_string_iter_proto";
-const STRING_ITER_NEXT_GLOBAL: &str = "__ks_string_iter_next";
-
-fn intern_utf16(vm: &mut Vm, units: &[u16]) -> Value {
-    let id = if units.len() == 1 && units[0] <= 0xFF {
-        vm.heap.strings.intern_latin1(&[units[0] as u8])
-    } else {
-        vm.heap.strings.intern_utf16(units)
-    };
-    Value::from_string(id)
-}
+const ARRAY_ITER_GLOBALS: [&str; 3] = [
+    "__ks_array_iter_fn",
+    "__ks_array_iter_proto",
+    "__ks_array_iter_next",
+];
+const STRING_ITER_GLOBALS: [&str; 3] = [
+    "__ks_string_iter_fn",
+    "__ks_string_iter_proto",
+    "__ks_string_iter_next",
+];
 
 fn hidden_global(vm: &mut Vm, name: &str) -> Option<Value> {
     let atom = vm.atoms.intern(name);
@@ -38,10 +33,6 @@ fn own_data_value(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Value> {
         return None;
     }
     Some(entry.value)
-}
-
-fn same_value(a: Value, b: Value) -> bool {
-    a.to_bits() == b.to_bits()
 }
 
 fn is_native_named(vm: &Vm, value: Value, name: &str) -> bool {
@@ -57,6 +48,32 @@ fn is_native_named(vm: &Vm, value: Value, name: &str) -> bool {
         .is_some_and(|native| vm.atoms.resolve(native.name) == Some(name))
 }
 
+/// Checks that the iterator method of `proto` and the `next` of its original iterator are still
+/// the built-ins captured at install time.
+fn iterator_originals_ok(vm: &mut Vm, proto: ObjectId, globals: &[&str; 3], name: &str) -> bool {
+    let (Some(orig_fn), Some(orig_proto), Some(orig_next)) = (
+        hidden_global(vm, globals[0]),
+        hidden_global(vm, globals[1]),
+        hidden_global(vm, globals[2]),
+    ) else {
+        return false;
+    };
+    let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
+    let Some(current_fn) = own_data_value(vm, proto, iter_atom) else {
+        return false;
+    };
+    if current_fn.to_bits() != orig_fn.to_bits() || !is_native_named(vm, current_fn, name) {
+        return false;
+    }
+    let Some(proto_id) = orig_proto.as_object() else {
+        return false;
+    };
+    let Some(current_next) = own_data_value(vm, proto_id, Atom::NEXT) else {
+        return false;
+    };
+    current_next.to_bits() == orig_next.to_bits() && is_native_named(vm, current_next, "next")
+}
+
 pub(super) fn capture_array_iterator_originals(vm: &mut Vm, host: Host<'_>) {
     let Some(array_proto) = vm.intrinsics.array_proto else {
         return;
@@ -70,34 +87,28 @@ pub(super) fn capture_array_iterator_originals(vm: &mut Vm, host: Host<'_>) {
     }
     let base = vm.enter_roots();
     vm.root_temp(iter_fn);
-    let array = match make_array_owned(vm, Vec::new()) {
-        Ok(value) => value,
-        Err(_) => {
-            vm.exit_roots(base);
-            return;
-        }
+    let Ok(array) = make_array_owned(vm, Vec::new()) else {
+        vm.exit_roots(base);
+        return;
     };
     vm.root_temp(array);
-    let proto_value = match vm.call_value(iter_fn, array, &[], host) {
-        Ok(iterator) => iterator
-            .as_object()
-            .and_then(|id| vm.heap.header(id).proto)
-            .map(Value::from_object),
-        Err(_) => None,
-    };
-    let next_atom = Atom::NEXT;
+    let proto_value = vm
+        .call_value(iter_fn, array, &[], host)
+        .ok()
+        .and_then(Value::as_object)
+        .and_then(|id| vm.heap.header(id).proto)
+        .map(Value::from_object);
     let next_value = proto_value
         .and_then(Value::as_object)
-        .and_then(|id| own_data_value(vm, id, next_atom));
+        .and_then(|id| own_data_value(vm, id, Atom::NEXT));
     if let (Some(proto_value), Some(next_value)) = (proto_value, next_value) {
         vm.root_temp(proto_value);
         vm.root_temp(next_value);
-        let atom = vm.atoms.intern(ARRAY_ITER_FN_GLOBAL);
-        vm.declare_global(atom, iter_fn, true);
-        let atom = vm.atoms.intern(ARRAY_ITER_PROTO_GLOBAL);
-        vm.declare_global(atom, proto_value, true);
-        let atom = vm.atoms.intern(ARRAY_ITER_NEXT_GLOBAL);
-        vm.declare_global(atom, next_value, true);
+        let values = [iter_fn, proto_value, next_value];
+        for (name, value) in ARRAY_ITER_GLOBALS.into_iter().zip(values) {
+            let atom = vm.atoms.intern(name);
+            vm.declare_global(atom, value, true);
+        }
     }
     vm.exit_roots(base);
 }
@@ -132,55 +143,14 @@ pub(crate) fn array_fast_path_ok(vm: &mut Vm, id: ObjectId) -> bool {
     if crate::builtins::object::own_entry(vm, id, iter_atom).is_some() {
         return false;
     }
-    let (Some(orig_fn), Some(orig_proto), Some(orig_next)) = (
-        hidden_global(vm, ARRAY_ITER_FN_GLOBAL),
-        hidden_global(vm, ARRAY_ITER_PROTO_GLOBAL),
-        hidden_global(vm, ARRAY_ITER_NEXT_GLOBAL),
-    ) else {
-        return false;
-    };
-    let Some(current_fn) = own_data_value(vm, array_proto, iter_atom) else {
-        return false;
-    };
-    if !same_value(current_fn, orig_fn) || !is_native_named(vm, current_fn, "values") {
-        return false;
-    }
-    let Some(proto_id) = orig_proto.as_object() else {
-        return false;
-    };
-    let next_atom = Atom::NEXT;
-    let Some(current_next) = own_data_value(vm, proto_id, next_atom) else {
-        return false;
-    };
-    same_value(current_next, orig_next) && is_native_named(vm, current_next, "next")
+    iterator_originals_ok(vm, array_proto, &ARRAY_ITER_GLOBALS, "values")
 }
 
 pub(super) fn string_fast_path_ok(vm: &mut Vm) -> bool {
     let Some(string_proto) = vm.intrinsics.string_proto else {
         return false;
     };
-    let (Some(orig_fn), Some(orig_proto), Some(orig_next)) = (
-        hidden_global(vm, STRING_ITER_FN_GLOBAL),
-        hidden_global(vm, STRING_ITER_PROTO_GLOBAL),
-        hidden_global(vm, STRING_ITER_NEXT_GLOBAL),
-    ) else {
-        return false;
-    };
-    let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
-    let Some(current_fn) = own_data_value(vm, string_proto, iter_atom) else {
-        return false;
-    };
-    if !same_value(current_fn, orig_fn) || !is_native_named(vm, current_fn, "[Symbol.iterator]") {
-        return false;
-    }
-    let Some(proto_id) = orig_proto.as_object() else {
-        return false;
-    };
-    let next_atom = Atom::NEXT;
-    let Some(current_next) = own_data_value(vm, proto_id, next_atom) else {
-        return false;
-    };
-    same_value(current_next, orig_next) && is_native_named(vm, current_next, "next")
+    iterator_originals_ok(vm, string_proto, &STRING_ITER_GLOBALS, "[Symbol.iterator]")
 }
 
 fn apply_value(vm: &mut Vm, host: Host<'_>, value: Value, f: &mut Sink<'_, '_>) -> R<()> {
@@ -197,16 +167,13 @@ pub(super) fn for_each_string(
     id: crate::value::StringId,
     f: &mut Sink<'_, '_>,
 ) -> R<()> {
-    let units = vm.heap.strings.code_units(id);
-    let mut index = 0usize;
-    while index < units.len() {
-        let lead = units[index];
-        let trail = units.get(index + 1).copied().unwrap_or(0);
-        let pair = (0xD800..=0xDBFF).contains(&lead) && (0xDC00..=0xDFFF).contains(&trail);
-        let step = if pair { 2 } else { 1 };
-        let value = intern_utf16(vm, &units[index..index + step]);
-        index += step;
-        apply_value(vm, host, value, f)?;
+    // A rope or slice flattens once here, so each step reads a flat string instead of
+    // walking its links; the callback runs JS, so no borrow is held between steps.
+    vm.heap.strings.flatten(id);
+    let mut index = 0u32;
+    while let Some((piece, next)) = vm.heap.strings.next_code_point(id, index) {
+        index = next;
+        apply_value(vm, host, Value::from_string(piece), f)?;
     }
     Ok(())
 }

@@ -46,6 +46,7 @@ impl StackKind {
         match self { Self::Sync => "DisposableStack", Self::Async => "AsyncDisposableStack" }
     }
     fn disposed_message(self) -> String { format!("{} is disposed", self.name()) }
+    fn index(self) -> usize { match self { Self::Sync => 0, Self::Async => 1 } }
 }
 const HELPER_DISPOSE: &str = "__ks_disposable_dispose_helper";
 const HELPER_ASYNC: &str = "__ks_disposable_async_helper";
@@ -57,8 +58,7 @@ const CAPTURED: &str = "\0ks_disposable_captured";
 
 /// The intrinsics the prelude reads, as paths from the global object. They are read while the
 /// realm is built, because a page can replace all of them before it disposes anything.
-const INTRINSICS: [&[&str]; 5] = [
-    &["Symbol"],
+const INTRINSICS: [&[&str]; 4] = [
     &["Symbol", "dispose"],
     &["Promise"],
     &["SuppressedError"],
@@ -66,13 +66,11 @@ const INTRINSICS: [&[&str]; 5] = [
 ];
 
 const DISPOSABLE_PRELUDE: &str = r#"(function(
-  syncKey, SymbolCtor, disposeSymbol, PromiseCtor, SuppressedErrorCtor, TypeErrorCtor
+  syncKey, disposeSymbol, PromiseCtor, SuppressedErrorCtor, TypeErrorCtor
 ) {
   "use strict";
   function dispose() {
-    if (this === null || (typeof this !== "object" && typeof this !== "function")) {
-      throw new TypeErrorCtor("DisposableStack.prototype.dispose called on incompatible receiver");
-    }
+    if (this == null) throw new TypeErrorCtor("DisposableStack.prototype.dispose called on incompatible receiver");
     var state = this[syncKey];
     if (!state) {
       throw new TypeErrorCtor("DisposableStack.prototype.dispose called on incompatible receiver");
@@ -161,16 +159,14 @@ fn hidden_fn(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, global: &str) -> R<Value
         return Ok(binding.value);
     }
     ensure_prelude(vm, host)?;
-    vm.global_binding(name).map(|binding| binding.value)
-        .ok_or_else(|| err(ErrorKind::InternalError, "disposable helper is missing"))
+    vm.global_binding(name).map(|binding| binding.value).ok_or_else(|| err(ErrorKind::InternalError, "disposable helper is missing"))
 }
 
 fn define_method(vm: &mut Vm, target: ObjectId, key: Atom, name: &str, func: NativeFnPtr, length: u32) -> Value {
     let native = vm.register_native(key, func);
     if let Some(id) = native.as_object() {
         let mut header = vm.heap.header(id);
-        header.flags = (header.flags & !crate::heap::FLAG_CTOR)
-            | crate::builtins::FLAG_NON_CONSTRUCTIBLE;
+        header.flags = (header.flags & !crate::heap::FLAG_CTOR) | crate::builtins::FLAG_NON_CONSTRUCTIBLE;
         vm.heap.set_header(id, &header);
     }
     set_function_meta(vm, native, name, length);
@@ -191,13 +187,8 @@ fn capture(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, sync_key: Value) -> R<Valu
     values.push(sync_key);
     for path in INTRINSICS {
         let global = atom(vm, path[0]);
-        let mut value = vm
-            .global_binding(global)
-            .map_or(Value::UNDEFINED, |binding| binding.value);
-        for name in &path[1..] {
-            let key = atom(vm, name);
-            value = get_property(vm, host, value, key)?;
-        }
+        let mut value = vm.global_binding(global).map_or(Value::UNDEFINED, |binding| binding.value);
+        for name in &path[1..] { let key = atom(vm, name); value = get_property(vm, host, value, key)?; }
         debug_assert!(!value.is_undefined(), "{path:?} is not installed yet");
         vm.root_temp(value);
         values.push(value);
@@ -213,31 +204,17 @@ fn ensure_prelude(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<()> {
     }
     with_roots(vm, |vm| {
         let captured_atom = atom(vm, CAPTURED);
-        let captured = vm
-            .global_binding(captured_atom)
-            .and_then(|binding| binding.value.as_object())
+        let captured = vm.global_binding(captured_atom).and_then(|binding| binding.value.as_object())
             .ok_or_else(|| err(ErrorKind::InternalError, "DisposableStack is not installed"))?;
-        let values: Vec<Value> = (0..array_len(vm, captured))
-            .map(|index| array_get(vm, captured, index))
-            .collect();
+        let values: Vec<Value> = (0..array_len(vm, captured)).map(|index| array_get(vm, captured, index)).collect();
         let factory = evaluate_late_builtin(vm, host, DISPOSABLE_PRELUDE)?;
         vm.root_temp(factory);
         let result = vm.call_value(factory, Value::UNDEFINED, &values, host)?;
         vm.root_temp(result);
-        let dispose = get_element(vm, host, result, Value::from_i32(0))?;
-        vm.root_temp(dispose);
-        let dispose_async = get_element(vm, host, result, Value::from_i32(1))?;
-        vm.root_temp(dispose_async);
-        let resolve = get_element(vm, host, result, Value::from_i32(2))?;
-        vm.root_temp(resolve);
-        let reject = get_element(vm, host, result, Value::from_i32(3))?;
-        vm.root_temp(reject);
-        for (name, value) in [
-            (HELPER_DISPOSE, dispose),
-            (HELPER_ASYNC, dispose_async),
-            (HELPER_RESOLVE, resolve),
-            (HELPER_REJECT, reject),
-        ] {
+        let helpers = [HELPER_DISPOSE, HELPER_ASYNC, HELPER_RESOLVE, HELPER_REJECT];
+        for (index, &name) in helpers.iter().enumerate() {
+            let value = get_element(vm, host, result, Value::from_i32(index as i32))?;
+            vm.root_temp(value);
             let atom = atom(vm, name);
             vm.declare_global(atom, value, true);
         }
@@ -245,12 +222,14 @@ fn ensure_prelude(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<()> {
     })
 }
 
+fn root_call_args(vm: &mut Vm, this: Value, args: &[Value]) {
+    vm.root_temp(this);
+    for &arg in args { vm.root_temp(arg); }
+}
+
 fn sync_dispose_entry(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     with_roots(vm, |vm| {
-        vm.root_temp(this);
-        for &arg in args {
-            vm.root_temp(arg);
-        }
+        root_call_args(vm, this, args);
         let dispose = hidden_fn(vm, host, HELPER_DISPOSE)?;
         vm.root_temp(dispose);
         vm.call_value(dispose, this, args, host)
@@ -259,10 +238,7 @@ fn sync_dispose_entry(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, ar
 
 fn async_dispose_entry(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     with_roots(vm, |vm| {
-        vm.root_temp(this);
-        for &arg in args {
-            vm.root_temp(arg);
-        }
+        root_call_args(vm, this, args);
         ensure_prelude(vm, host)?;
         async_dispose_async(vm, host, this, args)
     })
@@ -282,8 +258,7 @@ fn ctor_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callee: Value, name: &s
     {
         return Ok(proto);
     }
-    intrinsic_proto(vm, host, name)?.or(vm.intrinsics.object_proto)
-        .ok_or_else(|| err(ErrorKind::InternalError, "missing intrinsic prototype"))
+    intrinsic_proto(vm, host, name)?.or(vm.intrinsics.object_proto).ok_or_else(|| err(ErrorKind::InternalError, "missing intrinsic prototype"))
 }
 
 fn state_slot(vm: &mut Vm, this: Value, key_global: &str) -> R<Option<ObjectId>> {
@@ -307,8 +282,7 @@ fn attach_state(vm: &mut Vm, object: ObjectId, key_global: &str) -> R<ObjectId> 
 fn require_state(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, key_global: &str, ctor_name: &str) -> R<ObjectId> {
     if let Some(state) = state_slot(vm, this, key_global)? { return Ok(state); }
     let Some(id) = this.as_object() else {
-        let message = format!("{ctor_name} method called on incompatible receiver");
-        return Err(err(ErrorKind::TypeError, &message));
+        return Err(err(ErrorKind::TypeError, &format!("{ctor_name} method called on incompatible receiver")));
     };
     if id != vm.global_object.unwrap_or(id)
         && let Some(proto) = intrinsic_proto(vm, host, ctor_name)?
@@ -320,8 +294,7 @@ fn require_state(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, key_glo
             current = next;
         }
     }
-    let message = format!("{ctor_name} method called on incompatible receiver");
-    Err(err(ErrorKind::TypeError, &message))
+    Err(err(ErrorKind::TypeError, &format!("{ctor_name} method called on incompatible receiver")))
 }
 
 fn disposed_flag(vm: &mut Vm, state: ObjectId) -> bool {
@@ -329,8 +302,7 @@ fn disposed_flag(vm: &mut Vm, state: ObjectId) -> bool {
 }
 
 fn resources_of(vm: &mut Vm, state: ObjectId) -> R<ObjectId> {
-    array_get(vm, state, 1).as_object()
-        .ok_or_else(|| err(ErrorKind::InternalError, "invalid disposable resource list"))
+    array_get(vm, state, 1).as_object().ok_or_else(|| err(ErrorKind::InternalError, "invalid disposable resource list"))
 }
 
 fn mark_disposed(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, state: ObjectId) -> R<()> {
@@ -359,8 +331,7 @@ fn push_resource(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, resources: ObjectId,
         vm.root_temp(record);
         let target = Value::from_object(resources);
         vm.root_temp(target);
-        let index = array_len(vm, resources);
-        let _ = set_element(vm, host, target, Value::from_i32(index as i32), record, false)?;
+        let _ = set_element(vm, host, target, Value::from_i32(array_len(vm, resources) as i32), record, false)?;
         Ok(())
     })
 }
@@ -395,14 +366,11 @@ fn alloc_stack(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, kind: Sta
             }
             if vm.global_object != Some(id) {
                 vm.root_temp(this);
-                if state_slot(vm, this, kind.key())?.is_none() {
-                    attach_state(vm, id, kind.key())?;
-                }
+                if state_slot(vm, this, kind.key())?.is_none() { attach_state(vm, id, kind.key())?; }
                 return Ok(this);
             }
         }
-        let message = format!("{} requires 'new'", kind.name());
-        Err(err(ErrorKind::TypeError, &message))
+        Err(err(ErrorKind::TypeError, &format!("{} requires 'new'", kind.name())))
     })
 }
 
@@ -423,36 +391,22 @@ fn use_common(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
         let resources = resources_of(vm, state)?;
         if value.is_nullish() {
             if matches!(kind, StackKind::Async) {
-                push_resource(vm, host, resources, Resource {
-                    receiver: Value::UNDEFINED, method: Value::UNDEFINED, adopted: false,
-                    value: Value::UNDEFINED, key: Value::UNDEFINED,
-                })?;
+                push_resource(vm, host, resources, Resource { receiver: Value::UNDEFINED, method: Value::UNDEFINED, adopted: false, value: Value::UNDEFINED, key: Value::UNDEFINED })?;
             }
             return Ok(value);
         }
-        if value.as_object().is_none() {
-            let message = format!("{} value is not an object", kind.name());
-            return Err(err(ErrorKind::TypeError, &message));
+        if value.as_object().is_none() { return Err(err(ErrorKind::TypeError, &format!("{} value is not an object", kind.name()))); }
+        let symbols: &[SymbolId] = match kind {
+            StackKind::Sync => &[SYMBOL_DISPOSE],
+            StackKind::Async => &[SYMBOL_ASYNC_DISPOSE, SYMBOL_DISPOSE],
+        };
+        let mut found = None;
+        for &symbol in symbols {
+            if let Some(method) = get_method(vm, host, value, symbol)? { found = Some((method, symbol)); break; }
         }
-        let (method, chosen) = match kind {
-            StackKind::Sync => {
-                let Some(method) = get_method(vm, host, value, SYMBOL_DISPOSE)? else {
-                    return Err(err(ErrorKind::TypeError, "value has no [Symbol.dispose] method"));
-                };
-                (method, SYMBOL_DISPOSE)
-            }
-            StackKind::Async => {
-                let mut chosen = SYMBOL_ASYNC_DISPOSE;
-                let mut method = get_method(vm, host, value, SYMBOL_ASYNC_DISPOSE)?;
-                if method.is_none() {
-                    chosen = SYMBOL_DISPOSE;
-                    method = get_method(vm, host, value, SYMBOL_DISPOSE)?;
-                }
-                let Some(method) = method else {
-                    return Err(err(ErrorKind::TypeError, "value has no dispose method"));
-                };
-                (method, chosen)
-            }
+        let Some((method, chosen)) = found else {
+            let message = if matches!(kind, StackKind::Sync) { "value has no [Symbol.dispose] method" } else { "value has no dispose method" };
+            return Err(err(ErrorKind::TypeError, message));
         };
         vm.root_temp(method);
         push_resource(vm, host, resources, Resource {
@@ -462,11 +416,11 @@ fn use_common(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
     })
 }
 
-fn adopt_common(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value], kind: StackKind) -> R<Value> {
+fn defer_or_adopt(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value], kind: StackKind, adopted: bool) -> R<Value> {
     with_roots(vm, |vm| {
         let state = live_state(vm, host, this, kind)?;
-        let value = arg(args, 0);
-        let on_dispose = arg(args, 1);
+        let value = if adopted { arg(args, 0) } else { Value::UNDEFINED };
+        let on_dispose = if adopted { arg(args, 1) } else { arg(args, 0) };
         vm.root_temp(value);
         vm.root_temp(on_dispose);
         if !is_callable_value(vm, on_dispose) {
@@ -474,27 +428,19 @@ fn adopt_common(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[
         }
         let resources = resources_of(vm, state)?;
         push_resource(vm, host, resources, Resource {
-            receiver: Value::UNDEFINED, method: on_dispose, adopted: true, value, key: Value::UNDEFINED,
+            receiver: Value::UNDEFINED, method: on_dispose, adopted,
+            value, key: Value::UNDEFINED,
         })?;
-        Ok(value)
+        Ok(if adopted { value } else { Value::UNDEFINED })
     })
 }
 
+fn adopt_common(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value], kind: StackKind) -> R<Value> {
+    defer_or_adopt(vm, host, this, args, kind, true)
+}
+
 fn defer_common(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value], kind: StackKind) -> R<Value> {
-    with_roots(vm, |vm| {
-        let state = live_state(vm, host, this, kind)?;
-        let on_dispose = arg(args, 0);
-        vm.root_temp(on_dispose);
-        if !is_callable_value(vm, on_dispose) {
-            return Err(err(ErrorKind::TypeError, "onDispose is not callable"));
-        }
-        let resources = resources_of(vm, state)?;
-        push_resource(vm, host, resources, Resource {
-            receiver: Value::UNDEFINED, method: on_dispose, adopted: false,
-            value: Value::UNDEFINED, key: Value::UNDEFINED,
-        })?;
-        Ok(Value::UNDEFINED)
-    })
+    defer_or_adopt(vm, host, this, args, kind, false)
 }
 
 fn move_common(
@@ -506,14 +452,13 @@ fn move_common(
 ) -> R<Value> {
     with_roots(vm, |vm| {
         let state = live_state(vm, host, this, kind)?;
-        vm.root_temp(Value::from_object(state));
-        let old_resources = resources_of(vm, state)?;
-        let old_resources_val = Value::from_object(old_resources);
+        let old_state_val = Value::from_object(state);
+        vm.root_temp(old_state_val);
+        let old_resources_val = Value::from_object(resources_of(vm, state)?);
         vm.root_temp(old_resources_val);
         let fresh_resources = make_array(vm, &[])?;
         vm.root_temp(fresh_resources);
-        let proto = intrinsic_proto(vm, host, kind.name())?.or(vm.intrinsics.object_proto)
-            .ok_or_else(|| err(ErrorKind::InternalError, "missing intrinsic prototype"))?;
+        let proto = intrinsic_proto(vm, host, kind.name())?.or(vm.intrinsics.object_proto).ok_or_else(|| err(ErrorKind::InternalError, "missing intrinsic prototype"))?;
         let object = fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, Some(proto));
         let new_stack = Value::from_object(object);
         vm.root_temp(new_stack);
@@ -521,8 +466,6 @@ fn move_common(
         vm.root_temp(new_state);
         let hidden = hidden_key(vm, kind.key())?;
         let _ = define_data(vm, object, hidden, new_state, NONE)?;
-        let old_state_val = Value::from_object(state);
-        vm.root_temp(old_state_val);
         let _ = set_element(vm, host, old_state_val, Value::from_i32(0), TRUE, false)?;
         let _ = set_element(vm, host, old_state_val, Value::from_i32(1), fresh_resources, false)?;
         Ok(new_stack)
@@ -577,12 +520,8 @@ fn async_dispose_async(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _
 
 fn suppressed_error_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     with_roots(vm, |vm| {
-        let error = arg(args, 0);
-        let suppressed = arg(args, 1);
-        let message = arg(args, 2);
-        vm.root_temp(error);
-        vm.root_temp(suppressed);
-        vm.root_temp(message);
+        let error = arg(args, 0); let suppressed = arg(args, 1); let message = arg(args, 2);
+        vm.root_temp(error); vm.root_temp(suppressed); vm.root_temp(message);
         let constructing = crate::builtins::number::is_construct_call(vm, this, suppressed_error_ctor);
         let class = if constructing { this } else { Value::UNDEFINED };
         let proto = ctor_proto(vm, host, class, "SuppressedError")?;
@@ -596,9 +535,7 @@ fn suppressed_error_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value,
             vm.root_temp(message_value);
             let key = atom(vm, "message");
             let _ = define_data(vm, object, key, message_value, HIDDEN)?;
-            if let Some(text) = message_value.as_string() {
-                crate::builtins::error::stack::set_message(vm, object, text);
-            }
+            if let Some(text) = message_value.as_string() { crate::builtins::error::stack::set_message(vm, object, text); }
         }
         let key = atom(vm, "error");
         let _ = define_data(vm, object, key, error, HIDDEN)?;
@@ -627,15 +564,23 @@ fn install_suppressed_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     }
     let ctor_atom = atom(vm, "constructor");
     let _ = define_data(vm, proto, ctor_atom, ctor_value, HIDDEN);
-    let name = sval(vm, "SuppressedError");
-    vm.root_temp(name);
+    let name = sval(vm, "SuppressedError"); vm.root_temp(name);
     let name_atom = atom(vm, "name");
     let _ = define_data(vm, proto, name_atom, name, HIDDEN);
-    let message = sval(vm, "");
-    vm.root_temp(message);
+    let message = sval(vm, ""); vm.root_temp(message);
     let message_atom = atom(vm, "message");
     let _ = define_data(vm, proto, message_atom, message, HIDDEN);
 }
+
+const STACK_CTORS: [NativeFnPtr; 2] = [sync_ctor, async_ctor];
+const STACK_METHODS: [[(&str, NativeFnPtr, u32); 4]; 2] = [
+    [("use", sync_use, 1), ("adopt", sync_adopt, 2), ("defer", sync_defer, 1), ("move", sync_move, 0)],
+    [("use", async_use, 1), ("adopt", async_adopt, 2), ("defer", async_defer, 1), ("move", async_move, 0)],
+];
+const STACK_DISPOSE: [(&str, NativeFnPtr, SymbolId, NativeFnPtr); 2] = [
+    ("dispose", sync_dispose_entry, SYMBOL_DISPOSE, sync_disposed),
+    ("disposeAsync", async_dispose_entry, SYMBOL_ASYNC_DISPOSE, async_disposed),
+];
 
 fn install_stack(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kind: StackKind) {
     let Some(object_proto) = vm.intrinsics.object_proto else { return; };
@@ -643,8 +588,7 @@ fn install_stack(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kind: StackKind) {
     let proto_value = Value::from_object(proto);
     vm.root_temp(proto_value);
     let name = kind.name();
-    let ctor_func: NativeFnPtr = match kind { StackKind::Sync => sync_ctor, StackKind::Async => async_ctor };
-    let ctor_value = ctor(vm, host, name, ctor_func, None);
+    let ctor_value = ctor(vm, host, name, STACK_CTORS[kind.index()], None);
     vm.root_temp(ctor_value);
     if let Some(ctor_id) = ctor_value.as_object() {
         let proto_atom = atom(vm, "prototype");
@@ -652,40 +596,16 @@ fn install_stack(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kind: StackKind) {
     }
     let ctor_atom = atom(vm, "constructor");
     let _ = define_data(vm, proto, ctor_atom, ctor_value, HIDDEN);
-    let methods: [(&str, NativeFnPtr, u32); 4] = match kind {
-        StackKind::Sync => [
-            ("use", sync_use, 1), ("adopt", sync_adopt, 2),
-            ("defer", sync_defer, 1), ("move", sync_move, 0),
-        ],
-        StackKind::Async => [
-            ("use", async_use, 1), ("adopt", async_adopt, 2),
-            ("defer", async_defer, 1), ("move", async_move, 0),
-        ],
-    };
-    for (method_name, func, length) in methods {
+    for &(method_name, func, length) in &STACK_METHODS[kind.index()] {
         let method_atom = atom(vm, method_name);
         define_method(vm, proto, method_atom, method_name, func, length);
     }
-    let (dispose_name, dispose_func, dispose_symbol, disposed_fn): (
-        &str,
-        crate::vm::NativeFnPtr,
-        SymbolId,
-        crate::vm::NativeFnPtr,
-    ) = match kind {
-        StackKind::Sync => ("dispose", sync_dispose_entry, SYMBOL_DISPOSE, sync_disposed),
-        StackKind::Async => (
-            "disposeAsync",
-            async_dispose_entry,
-            SYMBOL_ASYNC_DISPOSE,
-            async_disposed,
-        ),
-    };
+    let (dispose_name, dispose_func, dispose_symbol, disposed_fn) = STACK_DISPOSE[kind.index()];
     let dispose_atom = atom(vm, dispose_name);
     let dispose = define_method(vm, proto, dispose_atom, dispose_name, dispose_func, 0);
     let _ = define_data(vm, proto, Atom::from_symbol(dispose_symbol), dispose, HIDDEN);
     add_accessor(vm, proto_value, "disposed", Some(disposed_fn), None);
-    let tag = sval(vm, name);
-    vm.root_temp(tag);
+    let tag = sval(vm, name); vm.root_temp(tag);
     let _ = define_data(vm, proto, Atom::from_symbol(SYMBOL_TO_STRING_TAG), tag, PropertyFlags::CONFIGURABLE);
 }
 
@@ -694,12 +614,9 @@ pub(crate) fn install_disposable_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
     let base = vm.enter_roots();
     install_suppressed_error(vm, &mut host);
-    let sync_key = hidden_symbol(vm, "ks.DisposableStack.state");
-    vm.root_temp(sync_key);
-    let async_key = hidden_symbol(vm, "ks.AsyncDisposableStack.state");
-    vm.root_temp(async_key);
-    let sync_atom = atom(vm, KEY_SYNC);
-    let async_atom = atom(vm, KEY_ASYNC);
+    let sync_key = hidden_symbol(vm, "ks.DisposableStack.state"); vm.root_temp(sync_key);
+    let async_key = hidden_symbol(vm, "ks.AsyncDisposableStack.state"); vm.root_temp(async_key);
+    let sync_atom = atom(vm, KEY_SYNC); let async_atom = atom(vm, KEY_ASYNC);
     vm.declare_global(sync_atom, sync_key, true);
     vm.declare_global(async_atom, async_key, true);
     let captured = capture(vm, &mut host, sync_key).expect("disposable intrinsics");
