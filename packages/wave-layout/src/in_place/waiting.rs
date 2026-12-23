@@ -114,7 +114,7 @@ impl LayoutEngine {
         let mut offset = PhysicalPoint::default();
         let mut current = from;
         while current != around {
-            let rect = self.round_backup.unrounded_rect(current)?;
+            let rect = self.round_backup.unrounded_rect(&self.fragments, current)?;
             offset.x += rect.x;
             offset.y += rect.y;
             current = self.fragments.get(current)?.parent?;
@@ -185,7 +185,7 @@ impl LayoutEngine {
         for origin in origins {
             let mut current = origin;
             while current != block && seen.insert(current) {
-                let unrounded = self.round_backup.unrounded_rect(current)?;
+                let unrounded = self.round_backup.unrounded_rect(&self.fragments, current)?;
                 let fragment = self.fragments.get_mut(current)?;
                 let rounded = std::mem::replace(&mut fragment.border_rect, unrounded);
                 lifted.push((current, rounded));

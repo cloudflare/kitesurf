@@ -460,7 +460,10 @@ impl LayoutEngine {
         let edges = self.round_backup.unrounded_edges(id);
         let border = edges.map_or_else(|| fragment.border(&self.fragments), |edges| edges.0);
         let shown = fragment.border_rect;
-        let rect = self.round_backup.unrounded_rect(id).unwrap_or(shown);
+        let rect = self
+            .round_backup
+            .unrounded_rect(&self.fragments, id)
+            .unwrap_or(shown);
         let size = PhysicalSize {
             width: rect.width,
             height: rect.height,

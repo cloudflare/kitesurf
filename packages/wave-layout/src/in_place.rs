@@ -204,7 +204,7 @@ impl LayoutEngine {
         Some(PlacedText {
             id,
             fragment,
-            rect: self.round_backup.unrounded_rect(id)?,
+            rect: self.round_backup.unrounded_rect(&self.fragments, id)?,
             space: space_with_rows(&layout.space, look.keeps_lines),
             look,
         })
@@ -365,6 +365,7 @@ impl LayoutEngine {
         if let Some(fragment) = tree.get_mut(text.id) {
             fragment.border_rect = text.fragment.border_rect;
         }
+        backup.save_rect(tree, text.id, text.rect);
     }
 }
 

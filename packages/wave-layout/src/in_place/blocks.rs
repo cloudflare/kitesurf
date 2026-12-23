@@ -166,7 +166,7 @@ impl LayoutEngine {
         if entry.flags & !KNOWN_FLAGS != 0 {
             return None;
         }
-        let place = self.round_backup.unrounded_rect(id)?;
+        let place = self.round_backup.unrounded_rect(&self.fragments, id)?;
         let look = self.look_of_block(id, &entry)?;
         let waiting = self.waiting_in(id, &entry)?;
         let old = *self.fragments.get(id)?;
@@ -354,7 +354,7 @@ impl LayoutEngine {
     }
 
     fn keep_child(&mut self, id: FragmentId) -> Option<KeptChild> {
-        let unrounded = self.round_backup.unrounded_rect(id)?;
+        let unrounded = self.round_backup.unrounded_rect(&self.fragments, id)?;
         let fragment = self.fragments.get_mut(id)?;
         let rounded = std::mem::replace(&mut fragment.border_rect, unrounded);
         Some(KeptChild {
@@ -546,7 +546,7 @@ impl LayoutEngine {
                 BoxKind::Block if !style.is_multicol() => {}
                 _ => return None,
             }
-            let top = self.round_backup.unrounded_rect(id)?.y;
+            let top = self.round_backup.unrounded_rect(&self.fragments, id)?.y;
             let children = self.fragments.children(parent_id);
             let mut others = children.filter(|&other| other != id);
             let is_of_other =
@@ -576,6 +576,6 @@ impl LayoutEngine {
             return None;
         }
         let own = fragment.last_baseline().or(fragment.first_baseline())?;
-        Some(self.round_backup.unrounded_rect(id)?.y + own)
+        Some(self.round_backup.unrounded_rect(&self.fragments, id)?.y + own)
     }
 }

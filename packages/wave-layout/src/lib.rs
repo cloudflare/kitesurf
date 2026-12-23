@@ -906,7 +906,7 @@ impl LayoutEngine {
         let fragment = self.fragments.get(id)?;
         let rect = self
             .round_backup
-            .unrounded_rect(id)
+            .unrounded_rect(&self.fragments, id)
             .unwrap_or(fragment.border_rect);
         let (border, padding) = self.round_backup.unrounded_edges(id).unwrap_or((
             fragment.border(&self.fragments),
@@ -937,7 +937,7 @@ impl LayoutEngine {
             };
             let rect = self
                 .round_backup
-                .unrounded_rect(fragment_id)
+                .unrounded_rect(&self.fragments, fragment_id)
                 .unwrap_or(fragment.border_rect);
             ux += rect.x;
             uy += rect.y;
@@ -963,7 +963,7 @@ impl LayoutEngine {
         };
         let backup = &self.round_backup;
         let mut rect = backup
-            .unrounded_rect(old_id)
+            .unrounded_rect(&self.fragments, old_id)
             .unwrap_or(fragment.border_rect);
         let edges = backup.unrounded_edges(old_id);
         let parent_origin = fragment.parent.map_or((0.0, 0.0, 0.0, 0.0), |parent| {
