@@ -177,8 +177,24 @@ fn find_own(vm: &mut Vm, id: ObjectId, header: &ObjHeader, name: Name) -> Option
     })
 }
 
+/// Reads a slot inside the object without a call. Most named properties are there, and the call
+/// would make `read` save registers on every path.
+#[inline(always)]
+fn own_value(vm: &Vm, object: ObjectId, header: ObjHeader, offset: u16) -> Value {
+    let value = if offset < u16::from(header.inline_cap) {
+        vm.heap.inline_value(object, offset as u8)
+    } else {
+        read_own_slot(vm, object, header, offset)
+    };
+    if value.is_empty() {
+        Value::EMPTY
+    } else {
+        value
+    }
+}
+
 /// Reads `object[key]`, or returns `Value::EMPTY` with nothing changed. Out of line so
-/// `get_elem_by_name` stays small for string indexing while own-slot hits avoid `find`.
+/// `get_elem_by_name` stays small for string indexing while own-slot and dict hits avoid `find`.
 #[inline(never)]
 pub(super) fn read(vm: &mut Vm, object: ObjectId, key: Value) -> Value {
     let header = vm.heap.header(object);
@@ -191,12 +207,7 @@ pub(super) fn read(vm: &mut Vm, object: ObjectId, key: Value) -> Value {
             .name_lists
             .hint_slot(header.shape, text, vm.heap.gc_count() as u32)
         {
-            let value = read_own_slot(vm, object, header, offset);
-            return if value.is_empty() {
-                Value::EMPTY
-            } else {
-                value
-            };
+            return own_value(vm, object, header, offset);
         }
         if let Some(atom) = vm.heap.strings.key_atom(text)
             && let Some(slot) = place(vm, header.shape, atom)
@@ -204,14 +215,36 @@ pub(super) fn read(vm: &mut Vm, object: ObjectId, key: Value) -> Value {
             if slot.flags.is_accessor() {
                 return Value::EMPTY;
             }
-            let value = read_own_slot(vm, object, header, slot.offset);
-            return if value.is_empty() {
-                Value::EMPTY
-            } else {
-                value
-            };
+            return own_value(vm, object, header, slot.offset);
         }
     }
+    if header.kind == ObjectKind::Ordinary
+        && header.elements.is_none()
+        && header.shape == ShapeId::DICT
+        && let Some(text) = key.as_string()
+        && let Some(atom) = vm.heap.strings.key_atom(text)
+    {
+        return read_dict(vm, object, header.aux, key, atom);
+    }
+    read_slow(vm, object, key)
+}
+
+/// Reads an own dictionary entry out of line so `keyed::read` keeps its small frame on dynamic
+/// shapes while dictionary hits still skip `find` and `Name::of`.
+#[inline(never)]
+fn read_dict(vm: &mut Vm, object: ObjectId, aux: u32, key: Value, atom: Atom) -> Value {
+    if let Some(entry) = vm.heap.dicts.get_raw(aux).and_then(|dict| dict.get(atom)) {
+        return if entry.flags.is_accessor() || entry.value.is_empty() {
+            Value::EMPTY
+        } else {
+            entry.value
+        };
+    }
+    read_slow(vm, object, key)
+}
+
+#[inline(never)]
+fn read_slow(vm: &mut Vm, object: ObjectId, key: Value) -> Value {
     match find(vm, object, key) {
         Some(Found::Value(value)) => value,
         Some(Found::Missing) => Value::UNDEFINED,

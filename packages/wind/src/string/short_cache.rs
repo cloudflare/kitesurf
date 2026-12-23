@@ -62,7 +62,8 @@ fn alloc_cache() -> Option<Box<ShortCache>> {
 
 impl StringArena {
     /// Returns a cached live string for `buf[..len]` (`2..=7` zero-padded ASCII bytes),
-    /// allocating and recording it on a miss.
+    /// keeping the cache-hit probe inline while leaving allocation on the cold miss path.
+    #[inline(always)]
     pub(super) fn intern_short_cached(
         &mut self,
         buf: &[u8; SHORT_JOIN_MAX],
@@ -79,6 +80,18 @@ impl StringArena {
                 return cache.ids[alt];
             }
         }
+        self.intern_short_miss(buf, len, key, idx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn intern_short_miss(
+        &mut self,
+        buf: &[u8; SHORT_JOIN_MAX],
+        len: usize,
+        key: u64,
+        idx: usize,
+    ) -> StringId {
         let id = self.intern_latin1(&buf[..len]);
         if self.short_cache.0.is_none() {
             self.short_cache.0 = alloc_cache();
