@@ -27,6 +27,7 @@ use wave_dom::{Document, NodeId};
 use wave_layout::box_tree::PseudoSource;
 use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree};
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
+use wave_layout::view::LayoutView;
 
 /// Premultiplied-independent 8-bit RGBA color.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -562,9 +563,10 @@ impl DisplayListBuilder {
         resources: Option<&dyn PaintResourceProvider>,
     ) -> stacking::StackingPlan {
         let styles = BoxStyles::new(doc, resources);
+        let view = LayoutView::for_paint(fragments);
         let clip_radii = |id: wave_layout::FragmentId| -> [borders_shadows::CornerRadius; 4] {
             let radii = fragments.get(id).and_then(|frag| {
-                styles.with_style(fragments, frag, |cv| {
+                styles.with_style(view, view.piece(id), |cv| {
                     style_extract::padding_clip_elliptical_radii(cv, frag.border_rect)
                 })
             });
@@ -660,7 +662,7 @@ impl DisplayListBuilder {
             let Some(frag) = fragments.get(entry.fragment_id) else {
                 continue;
             };
-            let pseudo = styles.pseudo(fragments, frag);
+            let pseudo = styles.pseudo(view, view.piece(entry.fragment_id));
             let element_style = if pseudo.is_none() {
                 frag.node_id.and_then(|nid| doc.computed_style(nid))
             } else {
@@ -839,6 +841,8 @@ fn begin_effect_scope<S: PaintSink>(
     let Some(frag) = fragments.get(fragment_id) else {
         return Some(effects_replaced::ActiveEffectGuard::default());
     };
+    let view = LayoutView::for_paint(fragments);
+    let piece = view.piece(fragment_id);
     let doc = styles.doc;
     let foreign_anchor = node_override.is_some() && frag.node_id != node_override;
     let has_transform = border_rect_override.is_none()
@@ -881,7 +885,7 @@ fn begin_effect_scope<S: PaintSink>(
     };
     let pushed = match node_override {
         Some(node) => doc.with_computed_style(node, push),
-        None => styles.with_style(fragments, frag, push),
+        None => styles.with_style(view, piece, push),
     };
     pushed.unwrap_or(Some(effects_replaced::ActiveEffectGuard::default()))
 }

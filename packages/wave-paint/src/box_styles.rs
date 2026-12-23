@@ -8,7 +8,7 @@
 use style::properties::ComputedValues;
 use style::servo_arc::Arc as ServoArc;
 use wave_dom::{Document, NodeId};
-use wave_layout::fragment::{Fragment, FragmentTree};
+use wave_layout::view::{LayoutView, Piece, StyleOwner};
 use wave_layout::BoxId;
 
 use crate::PaintResourceProvider;
@@ -43,29 +43,24 @@ impl<'a> BoxStyles<'a> {
         })
     }
 
-    pub fn pseudo(&self, tree: &FragmentTree, frag: &Fragment) -> Option<PseudoBox> {
-        if frag.node_id.is_some() {
-            return None;
+    pub fn pseudo(&self, view: LayoutView, piece: Piece) -> Option<PseudoBox> {
+        match view.style_owner(piece)? {
+            StyleOwner::Pseudo(box_id) => self.pseudo_box(box_id),
+            StyleOwner::Node(_) => None,
         }
-        let pseudo = self.pseudo_box(frag.box_id)?;
-        // A sticky box keeps its lines in a child fragment of the same box. Only the outer
-        // fragment is the box, or its background and effects would apply twice.
-        let parent = frag.parent.and_then(|id| tree.get(id));
-        let is_inner = parent.is_some_and(|parent| parent.box_id == frag.box_id);
-        (!is_inner).then_some(pseudo)
     }
 
-    /// Read the style that `frag` paints with. `None` means an anonymous box, which has
+    /// Read the style that `piece` paints with. `None` means an anonymous box, which has
     /// nothing of its own to paint.
     pub fn with_style<R>(
         &self,
-        tree: &FragmentTree,
-        frag: &Fragment,
+        view: LayoutView,
+        piece: Piece,
         read: impl FnOnce(&ComputedValues) -> R,
     ) -> Option<R> {
-        match frag.node_id {
-            Some(node) => self.doc.with_computed_style(node, read),
-            None => Some(read(&self.pseudo(tree, frag)?.style)),
+        match view.style_owner(piece)? {
+            StyleOwner::Node(node) => self.doc.with_computed_style(node, read),
+            StyleOwner::Pseudo(box_id) => Some(read(&self.pseudo_box(box_id)?.style)),
         }
     }
 }

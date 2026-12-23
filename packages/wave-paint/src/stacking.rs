@@ -14,6 +14,7 @@ use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree, LineItem};
 use wave_layout::geometry::{snap_to_pixel, PhysicalPoint, PhysicalRect};
 use wave_layout::query::{compute_sticky_offset, ScrollState};
+use wave_layout::view::LayoutView;
 use wave_layout::FragmentId;
 
 use crate::borders_shadows::CornerRadius;
@@ -1007,11 +1008,12 @@ impl<'a> PlanBuilder<'a> {
         }
         let positioned = fragment.is_positioned();
         let clips_overflow = fragment.clips_overflow();
+        let view = LayoutView::for_paint(self.tree);
         let facts = match (fragment.node_id, self.styles) {
             (Some(node), Some(styles)) => styles.doc.with_computed_style(node, |cv| {
                 compute_style_facts(cv, positioned, clips_overflow)
             }),
-            (None, Some(styles)) => match styles.pseudo(self.tree, fragment) {
+            (None, Some(styles)) => match styles.pseudo(view, view.piece(id)) {
                 Some(pseudo) => {
                     state.set_pseudo_origin(id, Some(pseudo.origin));
                     Some(compute_style_facts(
@@ -1059,7 +1061,8 @@ impl<'a> PlanBuilder<'a> {
         if self.style_facts(id, fragment, state) & FACT_ABS_CLIP == 0 {
             return None;
         }
-        let clip = self.styles?.with_style(self.tree, fragment, |cv| {
+        let view = LayoutView::for_paint(self.tree);
+        let clip = self.styles?.with_style(view, view.piece(id), |cv| {
             let ClipRectOrAuto::Rect(rect) = &cv.get_effects().clip else {
                 return None;
             };
@@ -1755,11 +1758,12 @@ impl<'a> PlanBuilder<'a> {
         self.style_facts(id, fragment, state) & FACT_HAS_OUTLINE != 0
     }
 
-    fn has_clip_path(&self, fragment: &Fragment) -> bool {
+    fn has_clip_path(&self, id: FragmentId) -> bool {
         use style::values::computed::basic_shape::ClipPath;
+        let view = LayoutView::for_paint(self.tree);
         self.styles
             .and_then(|styles| {
-                styles.with_style(self.tree, fragment, |cv| {
+                styles.with_style(view, view.piece(id), |cv| {
                     !matches!(cv.get_svg().clip_path, ClipPath::None)
                 })
             })
@@ -1779,7 +1783,7 @@ impl<'a> PlanBuilder<'a> {
         let mut outline = *entry;
         outline.phase = PaintPhase::Outline;
         let head = self.frame_head(entry.fragment_id, scratch);
-        let base_head = if self.has_clip_path(&fragment) {
+        let base_head = if self.has_clip_path(entry.fragment_id) {
             scratch
                 .state
                 .head_without_own_effect(head, entry.fragment_id)

@@ -15,12 +15,19 @@ use crate::{BoxId, FragmentId, LayoutEngine};
 #[derive(Clone, Copy)]
 pub struct LayoutView<'a> {
     fragments: &'a FragmentTree,
-    boxes: &'a BoxTree,
-    scroll: &'a ScrollState,
+    boxes: Option<&'a BoxTree>,
+    scroll: Option<&'a ScrollState>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Piece(FragmentId);
+
+/// What paints a piece's style: an element node or a pseudo-element's box id.
+#[derive(Clone, Copy)]
+pub enum StyleOwner {
+    Node(NodeId),
+    Pseudo(BoxId),
+}
 
 #[derive(Clone, Copy)]
 pub struct Rounded(pub PhysicalRect);
@@ -128,13 +135,43 @@ impl LayoutEngine {
     pub fn view(&self) -> LayoutView<'_> {
         LayoutView {
             fragments: self.fragments(),
-            boxes: self.boxes(),
-            scroll: self.scroll(),
+            boxes: Some(self.boxes()),
+            scroll: Some(self.scroll()),
         }
     }
 }
 
 impl<'a> LayoutView<'a> {
+    /// View over paint's layout records, which have no box tree or scroll state.
+    /// Goes away with the switch to the new layout records.
+    pub fn for_paint(fragments: &'a FragmentTree) -> Self {
+        Self {
+            fragments,
+            boxes: None,
+            scroll: None,
+        }
+    }
+
+    /// Wrap a layout id as a piece, for callers that still hold one.
+    /// Goes away with the switch to the new layout records.
+    #[inline]
+    pub fn piece(self, id: FragmentId) -> Piece {
+        Piece(id)
+    }
+
+    /// The element node or pseudo box that owns `piece`'s style.
+    /// An inner fragment of a sticky pseudo box belongs to its outer fragment and is skipped.
+    #[inline]
+    pub fn style_owner(self, piece: Piece) -> Option<StyleOwner> {
+        let fragment = self.fragments.get(piece.0)?;
+        if let Some(node) = fragment.node_id {
+            return Some(StyleOwner::Node(node));
+        }
+        let parent = fragment.parent.and_then(|id| self.fragments.get(id));
+        let is_inner = parent.is_some_and(|parent| parent.box_id == fragment.box_id);
+        (!is_inner).then_some(StyleOwner::Pseudo(fragment.box_id))
+    }
+
     #[inline]
     pub fn own_pieces(self, node: NodeId) -> impl Iterator<Item = Piece> + Clone + 'a {
         self.fragments
@@ -290,15 +327,17 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn box_kind(self, piece: Piece) -> Option<BoxKind> {
+        let boxes = self.boxes?;
         let fragment = self.fragments.get(piece.0)?;
-        Some(self.boxes.get(fragment.box_id)?.kind)
+        Some(boxes.get(fragment.box_id)?.kind)
     }
 
     #[inline]
     pub fn box_style(self, piece: Piece) -> Option<&'a BoxStyle> {
+        let boxes = self.boxes?;
         let fragment = self.fragments.get(piece.0)?;
-        let node = self.boxes.get(fragment.box_id)?;
-        Some(self.boxes.style_by_id(node.style_id))
+        let node = boxes.get(fragment.box_id)?;
+        Some(boxes.style_by_id(node.style_id))
     }
 
     #[inline]
@@ -359,7 +398,8 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn scroll_offset(self, piece: Piece) -> PhysicalPoint {
-        self.scroll.get(piece.0)
+        self.scroll
+            .map_or(PhysicalPoint::default(), |scroll| scroll.get(piece.0))
     }
 
     #[inline]
@@ -372,12 +412,18 @@ impl<'a> LayoutView<'a> {
         self,
         before: &ScrollState,
     ) -> impl Iterator<Item = Piece> + 'static {
-        self.scroll.changed_since(before).into_iter().map(Piece)
+        let moved = self
+            .scroll
+            .map_or_else(Vec::new, |scroll| scroll.changed_since(before));
+        moved.into_iter().map(Piece)
     }
 
     #[inline]
     pub fn clamped_root_scroll(self, width: f32, height: f32) -> ScrollState {
-        let mut scroll = self.scroll.clone();
+        let Some(scroll) = self.scroll else {
+            return ScrollState::default();
+        };
+        let mut scroll = scroll.clone();
         let Some(root) = self.fragments.root() else {
             return scroll;
         };
@@ -546,8 +592,9 @@ impl<'a> LayoutView<'a> {
                 let fragment = self.fragments.get(id)?;
                 matches!(fragment.payload(), FragmentPayload::Sticky(_)).then_some(Piece(id))
             })?;
+        let boxes = self.boxes?;
         let fragment = self.fragments.get(piece.0)?;
-        let box_style = self.boxes.style(fragment.box_id)?;
+        let box_style = boxes.style(fragment.box_id)?;
         query::sticky_raw_insets(self.fragments, node, box_style.inset, viewport)
     }
 
