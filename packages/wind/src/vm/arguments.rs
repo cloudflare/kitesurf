@@ -21,6 +21,7 @@ pub(crate) const MAPPED_REQUEST: u32 = 1;
 /// Set for a function with defaults, patterns or a rest parameter. Its `callee` throws.
 pub(crate) const RESTRICTED_CALLEE: u32 = 1 << 31;
 pub(crate) const ARG_INDEX_IMM: u32 = 1 << 16;
+pub(crate) const ARG_REST: u32 = 1 << 31;
 
 fn data(vm: &Vm, id: ObjectId) -> Option<&ArgumentsData> {
     let header = vm.heap.header(id);
@@ -163,6 +164,62 @@ pub(crate) fn keep(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kept: u8, instr_pc
     }
 }
 
+/// Reads `arguments.length` or a kept rest parameter's `length`. When `list_reg` is
+/// non-zero and holds a materialized array, reads the live `length` property instead.
+pub(crate) fn get_length(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    arg0: u16,
+    payload: u32,
+    instr_pc: u32,
+) -> OpResult {
+    let Some(frame) = vm.frames.last().copied() else {
+        return OpResult::Unhandled;
+    };
+    let list_reg = (arg0 >> 8) as u8;
+    if list_reg != 0 {
+        let list = vm
+            .regs
+            .get(base + usize::from(list_reg))
+            .copied()
+            .unwrap_or_default();
+        if !list.is_undefined() {
+            return match super::property::get_property(vm, host, list, Atom::LENGTH) {
+                Ok(value) => OpResult::Value(value),
+                Err(error) => exception::raise_error(vm, instr_pc, error),
+            };
+        }
+    }
+    let len = usize::from(frame.argc).saturating_sub(payload as usize) as i32;
+    OpResult::Value(Value::from_i32(len))
+}
+
+fn materialize_element_list(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    frame: CallFrame,
+    list_reg: u8,
+    list: Value,
+    rest_leading: Option<usize>,
+) -> Result<Value, JsError> {
+    if !list.is_undefined() {
+        return Ok(list);
+    }
+    let obj = if let Some(leading) = rest_leading {
+        let end = base + 1 + usize::from(frame.argc);
+        let start = (base + 1 + leading).min(end);
+        super::iter::array_from_registers(vm, start..end)
+    } else {
+        create(vm, host, base, frame, 0)?
+    };
+    if let Some(slot) = vm.regs.get_mut(base + usize::from(list_reg)) {
+        *slot = obj;
+    }
+    Ok(obj)
+}
+
 /// Reads `arguments[key]` from kept registers when `key` is an in-bounds integer and no
 /// object was needed yet; otherwise falls back to the materialized `arguments` object.
 pub(crate) fn get_element(
@@ -189,33 +246,26 @@ pub(crate) fn get_element(
             .copied()
             .unwrap_or_default()
     };
+    let rest_leading = (payload & ARG_REST != 0).then_some(((payload >> 23) & 0xFF) as usize);
+    let leading = rest_leading.unwrap_or(0);
     if list.is_undefined()
         && let Some(index) = key.as_i32()
         && index >= 0
-        && (index as u32) < u32::from(frame.argc)
+        && (index as usize) < usize::from(frame.argc).saturating_sub(leading)
     {
         let value = vm
             .regs
-            .get(base + 1 + index as usize)
+            .get(base + 1 + leading + index as usize)
             .copied()
             .unwrap_or(Value::UNDEFINED);
         return OpResult::Value(value);
     }
+    let roots = vm.enter_roots();
     vm.root_temp(key);
-    let obj = if list.is_undefined() {
-        match create(vm, host, base, frame, 0) {
-            Ok(object) => {
-                if let Some(slot) = vm.regs.get_mut(base + usize::from(list_reg)) {
-                    *slot = object;
-                }
-                object
-            }
-            Err(error) => return exception::raise_error(vm, instr_pc, error),
-        }
-    } else {
-        list
-    };
-    match super::property::get_element(vm, host, obj, key) {
+    let outcome = materialize_element_list(vm, host, base, frame, list_reg, list, rest_leading)
+        .and_then(|obj| super::property::get_element(vm, host, obj, key));
+    vm.exit_roots(roots);
+    match outcome {
         Ok(value) => OpResult::Value(value),
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }

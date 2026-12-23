@@ -258,6 +258,12 @@ impl<'a> Compiler<'a> {
         }
         let base = self.alloc_temps(2 + argc, span)?;
         self.emit_super_callee(base, property, span)?;
+        if has_spread && let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids) {
+            self.emit_rest_spread_call(base, prefix, rest, false, span)?;
+            self.emit_mov(dst, base, span);
+            self.free_temps(mark);
+            return Ok(());
+        }
         for (index, &arg) in arg_ids.iter().enumerate() {
             let reg = base + 2 + index as u8;
             if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {

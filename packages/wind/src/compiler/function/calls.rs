@@ -236,6 +236,16 @@ impl<'a> Compiler<'a> {
         } else {
             self.emit_callee(callee, base, span)?;
         }
+        if !self.is_direct_eval_callee(callee)
+            && let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids)
+        {
+            self.emit_rest_spread_call(base, prefix, rest, false, span)?;
+            if base != dst {
+                self.emit_mov(dst, base, span);
+            }
+            self.free_temps(mark);
+            return Ok(());
+        }
         for (index, &arg) in arg_ids.iter().enumerate() {
             let reg = base + 2 + index as u8;
             if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {

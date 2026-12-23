@@ -807,9 +807,8 @@ fn run_ext(
             ExtOutcome::Continue
         }
         ExtOp::GetArgumentsLength => {
-            let argc = vm.frames.last().map_or(0, |frame| i32::from(frame.argc));
-            set_dest(vm, base + usize::from(args.reg0()), Value::from_i32(argc));
-            ExtOutcome::Continue
+            let result = super::arguments::get_length(vm, host, base, args.arg0, payload, instr_pc);
+            apply_result(vm, result, base, args.reg0())
         }
         ExtOp::GetArgument => {
             let list_reg = (args.arg0 >> 8) as u8;
