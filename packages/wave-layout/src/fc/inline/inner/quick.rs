@@ -447,8 +447,8 @@ fn resolve_pick(
     if pick.font != -2 {
         return (pick.font, pick.weight);
     }
-    let mut buf = [byte];
-    let base = std::str::from_utf8(&mut buf).unwrap_or(" ");
+    let buf = [byte];
+    let base = std::str::from_utf8(&buf).unwrap_or(" ");
     let resolved = choose_font(
         &mut text.font_choices,
         &text.fonts,
@@ -688,19 +688,40 @@ fn push_item(quick: &mut Quick, item: QItem) {
     quick.items.push(item);
 }
 
+/// The paragraph that `find` lays out.
+pub(super) struct Para<'a> {
+    pub(super) doc: &'a Document,
+    pub(super) style: &'a BoxStyle,
+    pub(super) text_style: StyleId,
+    pub(super) nodes: &'a [NodeId],
+    pub(super) inline: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Walk<'a> {
+    doc: &'a Document,
+    nodes: &'a [NodeId],
+    text_style: StyleId,
+    text_qs: u32,
+    inline: f32,
+}
+
 /// Walk the nodes and fill `flow` and `events`. Returns the text bytes that it read.
 fn collect_events(
     quick: &mut Quick,
     text: &TextContext,
     boxes: &mut BoxTree,
-    doc: &Document,
-    nodes: &[NodeId],
-    text_style: StyleId,
-    text_qs: u32,
-    inline: f32,
+    walk: &Walk<'_>,
     flow: &mut String,
     events: &mut Vec<Event>,
 ) -> Result<u64, u8> {
+    let Walk {
+        doc,
+        nodes,
+        text_style,
+        text_qs,
+        inline,
+    } = *walk;
     let mut bytes = 0u64;
     let (mut seen, mut prior_space) = (false, false);
     flow.clear();
@@ -1273,12 +1294,15 @@ pub(super) fn find(
     quick: &mut Quick,
     text: &mut TextContext,
     boxes: &mut BoxTree,
-    doc: &Document,
-    style: &BoxStyle,
-    text_style: StyleId,
-    nodes: &[NodeId],
-    inline: f32,
+    para: Para<'_>,
 ) -> Option<Lines> {
+    let Para {
+        doc,
+        style,
+        text_style,
+        nodes,
+        inline,
+    } = para;
     let block_id = block_style_id(boxes, style);
     let block_qs = match ensure_style(quick, boxes, block_id, &text.fonts, R_BLOCK_STYLE) {
         Ok(index) => index,
@@ -1297,18 +1321,14 @@ pub(super) fn find(
     let mut flow = std::mem::take(&mut quick.flow);
     let mut events = std::mem::take(&mut quick.events);
     let mut breaks = std::mem::take(&mut quick.breaks);
-    let collected = collect_events(
-        quick,
-        text,
-        boxes,
+    let walk = Walk {
         doc,
         nodes,
         text_style,
         text_qs,
         inline,
-        &mut flow,
-        &mut events,
-    );
+    };
+    let collected = collect_events(quick, text, boxes, &walk, &mut flow, &mut events);
     let bytes = match collected {
         Ok(bytes) => bytes,
         Err(reason) => {

@@ -125,11 +125,13 @@ impl<'t> LineFinder<'t> {
             &mut self.quick,
             self.text,
             &mut self.boxes,
-            doc,
-            style,
-            text_style,
-            nodes,
-            inline,
+            quick::Para {
+                doc,
+                style,
+                text_style,
+                nodes,
+                inline,
+            },
         );
         self.shaper_hits += self.text.shaper.cache_hits().saturating_sub(hits);
         self.shaper_misses += self.text.shaper.cache_misses().saturating_sub(misses);
