@@ -193,7 +193,7 @@ enum ShapeLookup {
 }
 
 /// One node of the hidden-class transition tree.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Shape {
     parent: Option<ShapeId>,
     atom: Atom,
@@ -202,6 +202,32 @@ pub struct Shape {
     computed_branches: u16,
     transitions: Transitions,
     lookup: Option<Box<ShapeLookup>>,
+}
+
+/// Cloned out of line so `Heap::clone` does not inline shape transition and lookup loops.
+/// Keeping those loops separate stops snapshot cloning from exhausting V8's tiering budget.
+impl Clone for Shape {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        let Self {
+            parent,
+            atom,
+            slot,
+            prop_count,
+            computed_branches,
+            transitions,
+            lookup,
+        } = self;
+        Self {
+            parent: *parent,
+            atom: *atom,
+            slot: *slot,
+            prop_count: *prop_count,
+            computed_branches: *computed_branches,
+            transitions: transitions.clone(),
+            lookup: lookup.clone(),
+        }
+    }
 }
 
 impl Shape {
