@@ -7,21 +7,20 @@
 
 use crate::builtins::object::{Desc, define_data, define_own, key_kind, property_key_atom};
 use crate::builtins::reflect::{object_get_own_descriptor, object_own_keys};
-use crate::builtins::{R, arg, err, error, fresh_object, sval, with_roots};
+use crate::builtins::{Host, R, arg, err, error, fresh_object, sval, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::{
     CombinatorKind, ElementOutcome, ElementsKind, NativeSlots, ObjectKind, Reaction,
     ReactionTarget, SlabClass,
 };
-use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{
-    NATIVE_WORK_PER_STEP, Vm, caught_value, define_data_property, get_element, get_iterator,
-    get_property, is_callable, protocol_step,
+    NATIVE_WORK_PER_STEP, Vm, caught_value, get_element, get_iterator, get_property, is_callable,
+    protocol_step,
 };
 
-use super::{functions, protocol, state};
+use super::{functions, ordinary, protocol, state};
 
 const HIDDEN: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 
@@ -55,86 +54,35 @@ fn new_list(vm: &mut Vm) -> ObjectId {
     id
 }
 
-fn with_items<T>(
-    vm: &mut Vm,
-    list: ObjectId,
-    use_items: impl FnOnce(&mut Vec<Value>) -> T,
-) -> Option<T> {
-    let elements = vm.heap.elements_of(list)?;
-    match &mut *vm.heap.elements.get_mut(elements)? {
-        ElementsKind::PackedValues(items) => Some(use_items(items)),
-        _ => None,
-    }
-}
-
 fn append(vm: &mut Vm, list: ObjectId, value: Value) -> u32 {
-    let index = with_items(vm, list, |items| {
-        items.push(value);
-        items.len() as u32 - 1
-    });
-    index.unwrap_or(0)
-}
-
-fn set_remaining(vm: &mut Vm, combinator: ObjectId, count: u32) {
-    if let Some(mut slots) = functions::slots_mut(vm, combinator)
-        && let NativeSlots::Combinator { remaining, .. } = &mut *slots
-    {
-        *remaining = count;
-    }
-}
-
-fn new_record(vm: &mut Vm, kind: CombinatorKind, keyed: bool, target: ReactionTarget) -> ObjectId {
-    let values = new_list(vm);
-    let keys = keyed.then(|| new_list(vm));
-    let slots = NativeSlots::Combinator {
-        kind,
-        values,
-        keys,
-        remaining: 1,
-        target,
+    let Some(elements) = vm.heap.elements_of(list) else {
+        return 0;
     };
-    let record = functions::alloc(vm, slots, 0);
-    vm.root_temp(record);
-    record.as_object().unwrap_or(values)
+    let index = vm.heap.elements.len(elements);
+    vm.heap.elements.push(elements, value);
+    index
 }
 
-fn settled_entry(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    fulfilled: bool,
-) -> R<Value> {
+fn settled_entry(vm: &mut Vm, value: Value, fulfilled: bool) -> R<Value> {
     let (status, key) = if fulfilled {
         ("fulfilled", "value")
     } else {
         ("rejected", "reason")
     };
-    let id = fresh_object(
-        vm,
-        ObjectKind::Ordinary,
-        SlabClass::Class1,
-        ShapeId::EMPTY,
-        vm.intrinsics.object_proto,
-    );
+    let id = ordinary(vm, SlabClass::Class1, vm.intrinsics.object_proto);
     let entry = Value::from_object(id);
     vm.root_temp(entry);
     let status = sval(vm, status);
     for (name, value) in [("status", status), (key, value)] {
         let atom = vm.atoms.intern(name);
-        define_data_property(vm, host, id, atom, value, PropertyFlags::DEFAULT)?;
+        define_data(vm, id, atom, value, PropertyFlags::DEFAULT)?;
     }
     Ok(entry)
 }
 
 fn aggregate_error(vm: &mut Vm, errors: Value) -> R<Value> {
     let proto = vm.intrinsics.promise.aggregate_error_proto;
-    let id = fresh_object(
-        vm,
-        ObjectKind::Ordinary,
-        SlabClass::Class2,
-        ShapeId::EMPTY,
-        proto.or(vm.intrinsics.error_proto),
-    );
+    let id = ordinary(vm, SlabClass::Class2, proto.or(vm.intrinsics.error_proto));
     let error = Value::from_object(id);
     vm.root_temp(error);
     error::stack::capture(vm, id);
@@ -150,23 +98,27 @@ fn aggregate_error(vm: &mut Vm, errors: Value) -> R<Value> {
     Ok(error)
 }
 
-fn keyed_result(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    keys: ObjectId,
-    values: ObjectId,
-) -> R<Value> {
-    let id = fresh_object(
-        vm,
-        ObjectKind::Ordinary,
-        SlabClass::Class3,
-        ShapeId::EMPTY,
-        None,
-    );
+fn keyed_result(vm: &mut Vm, host: Host<'_>, keys: ObjectId, values: ObjectId) -> R<Value> {
+    let id = ordinary(vm, SlabClass::Class3, None);
     let result = Value::from_object(id);
     vm.root_temp(result);
-    let [keys, values] = [keys, values].map(|list| with_items(vm, list, |items| items.clone()));
-    for (key, value) in keys.into_iter().flatten().zip(values.into_iter().flatten()) {
+    let (Some(keys_elements), Some(values_elements)) =
+        (vm.heap.elements_of(keys), vm.heap.elements_of(values))
+    else {
+        return Ok(result);
+    };
+    let len = vm
+        .heap
+        .elements
+        .len(keys_elements)
+        .min(vm.heap.elements.len(values_elements));
+    for index in 0..len {
+        let (Some(key), Some(value)) = (
+            vm.heap.elements.get_elem(keys_elements, index),
+            vm.heap.elements.get_elem(values_elements, index),
+        ) else {
+            continue;
+        };
         let key = key_kind(vm, host, key)?;
         let desc = Desc::data(value, PropertyFlags::DEFAULT);
         define_own(vm, host, id, key, &desc)?;
@@ -176,7 +128,7 @@ fn keyed_result(
 
 /// Counts one finished element, or the end of the items, and settles the result after the
 /// last one. The caller has opened a root frame that holds `combinator`.
-fn count_down(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, combinator: ObjectId) -> R<()> {
+fn count_down(vm: &mut Vm, host: Host<'_>, combinator: ObjectId) -> R<()> {
     let Some(NativeSlots::Combinator {
         kind,
         values,
@@ -188,27 +140,33 @@ fn count_down(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, combinator: ObjectId) -
         return Ok(());
     };
     let remaining = remaining.saturating_sub(1);
-    set_remaining(vm, combinator, remaining);
+    if let Some(mut slots) = functions::slots_mut(vm, combinator)
+        && let NativeSlots::Combinator {
+            remaining: slot, ..
+        } = &mut *slots
+    {
+        *slot = remaining;
+    }
     if remaining > 0 {
         return Ok(());
     }
     let list = Value::from_object(values);
     if kind == CombinatorKind::Any {
         let error = aggregate_error(vm, list)?;
-        return protocol::reject_target(vm, host, target, error);
+        return protocol::settle_target(vm, host, target, Err(error));
     }
     let result = match keys {
         Some(keys) => keyed_result(vm, host, keys, values)?,
         None => list,
     };
-    protocol::resolve_target(vm, host, target, result)
+    protocol::settle_target(vm, host, target, Ok(result))
 }
 
 /// Runs an element function. Each element counts once, whatever the thenable does with the
 /// functions it got, and after the last one the list belongs to the page.
 pub(super) fn settle_element(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: Host<'_>,
     combinator: ObjectId,
     index: u32,
     outcome: ElementOutcome,
@@ -220,17 +178,22 @@ pub(super) fn settle_element(
     else {
         return Ok(());
     };
-    let place = with_items(vm, values, |items| items.get(index as usize).copied());
-    let is_open = place.flatten().is_some_and(|place| place.is_empty());
+    let Some(elements) = vm.heap.elements_of(values) else {
+        return Ok(());
+    };
+    let is_open = vm
+        .heap
+        .elements
+        .get_elem(elements, index)
+        .is_some_and(Value::is_empty);
     if remaining == 0 || !is_open {
         return Ok(());
     }
     let entry = match outcome {
         ElementOutcome::Value => value,
-        ElementOutcome::Fulfilled => settled_entry(vm, host, value, true)?,
-        ElementOutcome::Rejected => settled_entry(vm, host, value, false)?,
+        _ => settled_entry(vm, value, outcome == ElementOutcome::Fulfilled)?,
     };
-    with_items(vm, values, |items| items[index as usize] = entry);
+    vm.heap.elements.set_elem(elements, index, entry);
     count_down(vm, host, combinator)
 }
 
@@ -238,7 +201,7 @@ pub(super) fn settle_element(
 /// cannot tell the difference, because it never gets to see the functions.
 pub(super) fn finish_element(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: Host<'_>,
     combinator: ObjectId,
     index: u32,
     outcome: Result<Value, Value>,
@@ -248,27 +211,19 @@ pub(super) fn finish_element(
         return;
     };
     let result = match (kind, outcome) {
-        (CombinatorKind::All, Err(reason)) => protocol::reject_target(vm, host, target, reason),
-        (CombinatorKind::Any, Ok(value)) => protocol::resolve_target(vm, host, target, value),
-        (CombinatorKind::All, Ok(value)) | (CombinatorKind::Any, Err(value)) => {
+        (CombinatorKind::All, Err(r)) => protocol::settle_target(vm, host, target, Err(r)),
+        (CombinatorKind::Any, Ok(value)) => protocol::settle_target(vm, host, target, Ok(value)),
+        (CombinatorKind::AllSettled, outcome) => {
+            let (entry, value) = match outcome {
+                Ok(value) => (ElementOutcome::Fulfilled, value),
+                Err(reason) => (ElementOutcome::Rejected, reason),
+            };
+            settle_element(vm, host, combinator, index, entry, value)
+        }
+        (_, outcome) => {
+            let (Ok(value) | Err(value)) = outcome;
             settle_element(vm, host, combinator, index, ElementOutcome::Value, value)
         }
-        (CombinatorKind::AllSettled, Ok(value)) => settle_element(
-            vm,
-            host,
-            combinator,
-            index,
-            ElementOutcome::Fulfilled,
-            value,
-        ),
-        (CombinatorKind::AllSettled, Err(reason)) => settle_element(
-            vm,
-            host,
-            combinator,
-            index,
-            ElementOutcome::Rejected,
-            reason,
-        ),
     };
     // A reaction without a target drops the error of its handler, and so does this one. The
     // value behind the error would otherwise look like that of the next one.
@@ -286,43 +241,17 @@ fn add_place(vm: &mut Vm, combinator: ObjectId) -> u32 {
     else {
         return 0;
     };
-    set_remaining(vm, combinator, remaining + 1);
+    if let Some(mut slots) = functions::slots_mut(vm, combinator)
+        && let NativeSlots::Combinator {
+            remaining: slot, ..
+        } = &mut *slots
+    {
+        *slot = remaining + 1;
+    }
     append(vm, values, Value::EMPTY)
 }
 
-/// Adds a place for the next element and creates the two functions its promise gets.
-/// Both stay rooted in the frame of the caller.
-fn element_functions(vm: &mut Vm, combination: &Combination) -> (Value, Value) {
-    let Some((combinator, kind)) = combination.record else {
-        return (combination.resolve, combination.reject);
-    };
-    let index = add_place(vm, combinator);
-    let mut element = |outcome| {
-        let slots = NativeSlots::Element {
-            combinator,
-            index,
-            outcome,
-        };
-        let function = functions::alloc(vm, slots, 1);
-        vm.root_temp(function);
-        function
-    };
-    match kind {
-        CombinatorKind::All => (element(ElementOutcome::Value), combination.reject),
-        CombinatorKind::Any => (combination.resolve, element(ElementOutcome::Value)),
-        CombinatorKind::AllSettled => (
-            element(ElementOutcome::Fulfilled),
-            element(ElementOutcome::Rejected),
-        ),
-    }
-}
-
-fn add_item(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    combination: &Combination,
-    item: Value,
-) -> R<()> {
+fn add_item(vm: &mut Vm, host: Host<'_>, combination: &Combination, item: Value) -> R<()> {
     with_roots(vm, |vm| {
         vm.root_temp(item);
         let Combination {
@@ -356,28 +285,40 @@ fn add_item(
             state::react_to(vm, host, id, reaction);
             return Ok(());
         }
-        let (on_fulfilled, on_rejected) = element_functions(vm, combination);
+        let (on_fulfilled, on_rejected) = match combination.record {
+            None => (combination.resolve, combination.reject),
+            Some((combinator, kind)) => {
+                let index = add_place(vm, combinator);
+                let mut element = |outcome| {
+                    let slots = NativeSlots::Element {
+                        combinator,
+                        index,
+                        outcome,
+                    };
+                    let function = functions::alloc(vm, slots, 1);
+                    vm.root_temp(function);
+                    function
+                };
+                match kind {
+                    CombinatorKind::All => (element(ElementOutcome::Value), combination.reject),
+                    CombinatorKind::Any => (combination.resolve, element(ElementOutcome::Value)),
+                    CombinatorKind::AllSettled => (
+                        element(ElementOutcome::Fulfilled),
+                        element(ElementOutcome::Rejected),
+                    ),
+                }
+            }
+        };
         protocol::invoke_then(vm, host, promise, &[on_fulfilled, on_rejected])?;
         Ok(())
     })
-}
-
-/// Closes an iterator because of an error that matters more than what `return` does.
-/// Whatever goes wrong here is dropped, as `IteratorClose` asks for a throw completion.
-fn close_after_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value) {
-    let atom = vm.atoms.intern("return");
-    if let Ok(method) = get_property(vm, host, iterator, atom)
-        && is_callable(vm, method)
-    {
-        let _ = vm.call_value(method, iterator, &[], host);
-    }
 }
 
 /// Fails with the reason instead of an error, because closing the iterator can run page code
 /// and that would lose the value behind the error.
 fn add_iterable(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: Host<'_>,
     combination: &Combination,
     iterable: Value,
 ) -> Result<(), Value> {
@@ -396,7 +337,13 @@ fn add_iterable(
         if let Err(error) = add_item(vm, host, combination, item) {
             let reason = caught_value(vm, &error);
             vm.root_temp(reason);
-            close_after_error(vm, host, iterator);
+            // Whatever `return` does is dropped, as IteratorClose asks for a throw completion.
+            let atom = vm.atoms.intern("return");
+            if let Ok(method) = get_property(vm, host, iterator, atom)
+                && is_callable(vm, method)
+            {
+                let _ = vm.call_value(method, iterator, &[], host);
+            }
             return Err(reason);
         }
     }
@@ -404,7 +351,7 @@ fn add_iterable(
 
 fn add_properties(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: Host<'_>,
     combination: &Combination,
     promises: Value,
 ) -> R<()> {
@@ -435,27 +382,19 @@ fn add_properties(
     Ok(())
 }
 
-fn resolve_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor: Value) -> R<Value> {
-    let atom = vm.atoms.intern("resolve");
-    let method = get_property(vm, host, ctor, atom)?;
-    if !is_callable(vm, method) {
-        return Err(err(ErrorKind::TypeError, "Promise resolve is not callable"));
-    }
-    vm.root_temp(method);
-    Ok(method)
-}
-
 fn combine(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: Host<'_>,
     ctor: Value,
     items: Value,
     kind: Option<CombinatorKind>,
     keyed: bool,
 ) -> R<Value> {
     if !ctor.is_object() {
-        let message = "Promise combinator called on non-object";
-        return Err(err(ErrorKind::TypeError, message));
+        return Err(err(
+            ErrorKind::TypeError,
+            "Promise combinator called on non-object",
+        ));
     }
     with_roots(vm, |vm| {
         vm.root_temp(ctor);
@@ -464,12 +403,31 @@ fn combine(
         let (resolve, reject) = protocol::capability_functions(vm, &capability);
         let target = ReactionTarget::functions(resolve, reject);
         let outcome = (|| -> Result<(), Value> {
-            let resolve_method =
-                resolve_method(vm, host, ctor).map_err(|error| caught_value(vm, &error))?;
-            let record = kind.map(|kind| (new_record(vm, kind, keyed, target), kind));
+            let atom = vm.atoms.intern("resolve");
+            let method =
+                get_property(vm, host, ctor, atom).map_err(|error| caught_value(vm, &error))?;
+            if !is_callable(vm, method) {
+                let error = err(ErrorKind::TypeError, "Promise resolve is not callable");
+                return Err(caught_value(vm, &error));
+            }
+            vm.root_temp(method);
+            let record = kind.map(|kind| {
+                let values = new_list(vm);
+                let keys = keyed.then(|| new_list(vm));
+                let slots = NativeSlots::Combinator {
+                    kind,
+                    values,
+                    keys,
+                    remaining: 1,
+                    target,
+                };
+                let record = functions::alloc(vm, slots, 0);
+                vm.root_temp(record);
+                (record.as_object().unwrap_or(values), kind)
+            });
             let combination = Combination {
                 ctor,
-                resolve_method,
+                resolve_method: method,
                 resolve,
                 reject,
                 is_plain: matches!(capability.target, ReactionTarget::Promise(_)),
@@ -488,7 +446,7 @@ fn combine(
         })();
         if let Err(reason) = outcome {
             vm.root_temp(reason);
-            protocol::reject_target(vm, host, target, reason)?;
+            protocol::settle_target(vm, host, target, Err(reason))?;
         }
         Ok(capability.promise)
     })
@@ -496,12 +454,7 @@ fn combine(
 
 macro_rules! combinator {
     ($name:ident, $kind:expr, $keyed:expr) => {
-        pub(super) fn $name(
-            vm: &mut Vm,
-            host: &mut dyn HostHooks<Vm>,
-            this: Value,
-            args: &[Value],
-        ) -> R<Value> {
+        pub(super) fn $name(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
             combine(vm, host, this, arg(args, 0), $kind, $keyed)
         }
     };

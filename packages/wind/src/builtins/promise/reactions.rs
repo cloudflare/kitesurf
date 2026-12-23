@@ -5,49 +5,36 @@
 //! `then`, and what its reactions do once their promise has settled. An `await` is one more
 //! kind of reaction, which resumes a frame where the others call a handler.
 
-use crate::builtins::{R, arg, err, with_roots};
+use crate::builtins::{Host, R, arg, err, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, Reaction, ReactionTarget};
-use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, caught_value, get_property, is_callable, resume_async_fn, resume_async_generator};
 
 use super::jobs::{Job, enqueue};
 use super::{combinators, protocol, state};
 
-// Resolving with a host promise finds this `then` on the shared prototype, so it has to
-// subscribe through the host: only the host can read the state of its own promise.
-fn host_promise_then(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    promise: Value,
-    handlers: &[Value],
-) -> R<Value> {
-    promise
-        .as_object()
-        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::Host)
-        .and_then(|_| host.host_call_builtin(vm, "Promise", "then", promise, handlers))
-        .unwrap_or_else(|| {
-            Err(err(
-                ErrorKind::TypeError,
-                "Promise.prototype.then called on non-promise",
-            ))
-        })
-}
-
 fn handler(vm: &Vm, args: &[Value], index: usize) -> Option<ObjectId> {
     let value = arg(args, index);
     value.as_object().filter(|_| is_callable(vm, value))
 }
 
-pub(super) fn promise_then(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+pub(super) fn promise_then(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let Some(promise) = state::promise_id(vm, this) else {
-        return host_promise_then(vm, host, this, args);
+        // Resolving with a host promise finds this `then` on the shared prototype, so it has
+        // to subscribe through the host: only the host can read the state of its own promise.
+        let host_promise = this
+            .as_object()
+            .filter(|&id| vm.heap.kind_of(id) == ObjectKind::Host);
+        let result =
+            host_promise.and_then(|_| host.host_call_builtin(vm, "Promise", "then", this, args));
+        return match result {
+            Some(result) => result,
+            None => Err(err(
+                ErrorKind::TypeError,
+                "Promise.prototype.then called on non-promise",
+            )),
+        };
     };
     with_roots(vm, |vm| {
         vm.root_temp(this);
@@ -68,12 +55,7 @@ pub(super) fn promise_then(
 
 /// Subscribes to `operand`, a promise that `resolve_intrinsic` returned or a primitive value.
 /// Nobody could observe the promise of a primitive, so that only takes its turn in the queue.
-pub(crate) fn wait_for(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    operand: Value,
-    reaction: Reaction,
-) {
+pub(crate) fn wait_for(vm: &mut Vm, host: Host<'_>, operand: Value, reaction: Reaction) {
     match state::promise_id(vm, operand) {
         Some(promise) => state::react_to(vm, host, promise, reaction),
         None => enqueue(vm, host, Job::react(reaction, Ok(operand))),
@@ -82,12 +64,7 @@ pub(crate) fn wait_for(
 
 /// Subscribes an `await` to `value`. An error comes from a `constructor` or `then` that the
 /// page defined, and then nothing waits.
-pub(crate) fn await_value(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    reaction: Reaction,
-) -> R<()> {
+pub(crate) fn await_value(vm: &mut Vm, host: Host<'_>, value: Value, reaction: Reaction) -> R<()> {
     if !value.is_object() {
         wait_for(vm, host, value, reaction);
         return Ok(());
@@ -103,40 +80,16 @@ pub(crate) fn await_value(
 
 /// `PromiseResolve(%Promise%, value)`, for engine code that must not see a `Promise` that
 /// the page replaced. The caller has opened a root frame that holds `value`.
-pub(crate) fn resolve_intrinsic(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-) -> R<Value> {
+pub(crate) fn resolve_intrinsic(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     let ctor = protocol::object_value(vm.intrinsics.promise.ctor);
     protocol::promise_resolve(vm, host, ctor, value)
-}
-
-fn finish(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: ReactionTarget,
-    outcome: Result<Value, Value>,
-) -> R<()> {
-    let reason = match outcome {
-        Err(reason) => reason,
-        Ok(value) => {
-            vm.root_temp(value);
-            let Err(error) = protocol::resolve_target(vm, host, target, value) else {
-                return Ok(());
-            };
-            caught_value(vm, &error)
-        }
-    };
-    vm.root_temp(reason);
-    protocol::reject_target(vm, host, target, reason)
 }
 
 /// Runs a reaction whose promise settled with `outcome`. The job that owns the reaction has
 /// opened a root frame that holds everything in it.
 pub(super) fn run(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: Host<'_>,
     reaction: Reaction,
     outcome: Result<Value, Value>,
 ) -> R<()> {
@@ -150,18 +103,29 @@ pub(super) fn run(
                 Ok(value) => (on_fulfilled, value),
                 Err(reason) => (on_rejected, reason),
             };
-            let Some(handler) = handler else {
-                return finish(vm, host, target, outcome);
+            let outcome = match handler {
+                Some(handler) => vm
+                    .call_value(
+                        Value::from_object(handler),
+                        Value::UNDEFINED,
+                        &[value],
+                        host,
+                    )
+                    .map_err(|error| caught_value(vm, &error)),
+                None => outcome,
             };
-            let outcome = vm
-                .call_value(
-                    Value::from_object(handler),
-                    Value::UNDEFINED,
-                    &[value],
-                    host,
-                )
-                .map_err(|error| caught_value(vm, &error));
-            finish(vm, host, target, outcome)
+            let reason = match outcome {
+                Ok(value) => {
+                    vm.root_temp(value);
+                    match protocol::settle_target(vm, host, target, Ok(value)) {
+                        Ok(()) => return Ok(()),
+                        Err(error) => caught_value(vm, &error),
+                    }
+                }
+                Err(reason) => reason,
+            };
+            vm.root_temp(reason);
+            protocol::settle_target(vm, host, target, Err(reason))
         }
         Reaction::Adopt(promise) => {
             match outcome {
@@ -189,7 +153,7 @@ pub(super) fn run(
 /// over directly, in the same turn in which calling its `then` would have subscribed.
 pub(super) fn call_then(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: Host<'_>,
     promise: ObjectId,
     thenable: ObjectId,
     then: ObjectId,
@@ -201,12 +165,7 @@ pub(super) fn call_then(
     state::call_with_resolving_functions(vm, host, promise, then, receiver);
 }
 
-pub(super) fn promise_catch(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+pub(super) fn promise_catch(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_roots(vm, |vm| {
         let on_rejected = arg(args, 0);
         vm.root_temp(this);
@@ -217,13 +176,15 @@ pub(super) fn promise_catch(
 
 pub(super) fn promise_finally(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: Host<'_>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
     if !this.is_object() {
-        let message = "Promise.prototype.finally called on a non-object";
-        return Err(err(ErrorKind::TypeError, message));
+        return Err(err(
+            ErrorKind::TypeError,
+            "Promise.prototype.finally called on a non-object",
+        ));
     }
     with_roots(vm, |vm| {
         let on_finally = arg(args, 0);
@@ -237,12 +198,7 @@ pub(super) fn promise_finally(
 
 /// For the parts of async iteration that are still JavaScript: reads the functions out of a
 /// `withResolvers` object and passes them to a reaction, without a promise that nobody uses.
-pub(super) fn react_for_prelude(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
+pub(super) fn react_for_prelude(vm: &mut Vm, host: Host<'_>, _: Value, args: &[Value]) -> R<Value> {
     let Some(promise) = state::promise_id(vm, arg(args, 0)) else {
         return Err(err(ErrorKind::TypeError, "not a promise"));
     };

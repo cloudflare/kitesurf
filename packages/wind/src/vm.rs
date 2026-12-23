@@ -90,7 +90,7 @@ pub use property::{
     delete_property, get_element, get_own_property_desc, get_property, has_property,
     own_enumerable_keys, set_element, set_property,
 };
-pub(crate) use property::{atom_key_value, define_data_property, typed_array_get};
+pub(crate) use property::{atom_key_value, typed_array_get};
 pub(crate) use iter::{
     async_generator_next, async_generator_return, async_generator_throw, get_iterator,
     protocol_step, resume_async_fn, resume_async_generator,

@@ -9,10 +9,9 @@ use crate::atom::Atom;
 use crate::builtins::object::own_entry;
 use crate::builtins::reflect::object_get;
 use crate::builtins::symbol::SYMBOL_SPECIES;
-use crate::builtins::{R, err, sval};
+use crate::builtins::{Host, R, err, sval};
 use crate::error::ErrorKind;
 use crate::heap::{NativeSlots, ObjectKind, ReactionTarget};
-use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, get_property, is_callable, lookup_data, value_is_constructor};
 
@@ -71,11 +70,7 @@ pub(super) fn is_intrinsic_ctor(vm: &Vm, ctor: Value) -> bool {
     ctor.is_object() && ctor.as_object() == vm.intrinsics.promise.ctor
 }
 
-pub(super) fn species_constructor(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    object: Value,
-) -> R<Value> {
+pub(super) fn species_constructor(vm: &mut Vm, host: Host<'_>, object: Value) -> R<Value> {
     let default = object_value(vm.intrinsics.promise.ctor);
     if let Some(id) = object.as_object()
         && is_plain(vm, id)
@@ -103,11 +98,7 @@ pub(super) fn species_constructor(
 
 /// `NewPromiseCapability`. What it returns is rooted in the frame that the caller opened,
 /// which must already hold `ctor`.
-pub(super) fn new_capability(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    ctor: Value,
-) -> R<Capability> {
+pub(super) fn new_capability(vm: &mut Vm, host: Host<'_>, ctor: Value) -> R<Capability> {
     if is_intrinsic_ctor(vm, ctor) {
         let id = state::new_promise(vm);
         let promise = Value::from_object(id);
@@ -128,17 +119,21 @@ pub(super) fn new_capability(
     let promise = vm.construct_value(host, ctor, &[executor])?;
     vm.root_temp(promise);
     let slots = executor.as_object().and_then(|id| functions::slots(vm, id));
-    if let Some(NativeSlots::Executor { resolve, reject }) = slots
-        && is_callable(vm, resolve)
-        && is_callable(vm, reject)
-    {
-        vm.root_temp(resolve);
-        vm.root_temp(reject);
-        let target = ReactionTarget::functions(resolve, reject);
-        return Ok(Capability { promise, target });
-    }
-    let message = "Promise capability resolve/reject is not callable";
-    Err(err(ErrorKind::TypeError, message))
+    let (resolve, reject) = match slots {
+        Some(NativeSlots::Executor { resolve, reject })
+            if is_callable(vm, resolve) && is_callable(vm, reject) =>
+        {
+            (resolve, reject)
+        }
+        _ => {
+            let message = "Promise capability resolve/reject is not callable";
+            return Err(err(ErrorKind::TypeError, message));
+        }
+    };
+    vm.root_temp(resolve);
+    vm.root_temp(reject);
+    let target = ReactionTarget::functions(resolve, reject);
+    Ok(Capability { promise, target })
 }
 
 /// The functions that settle a capability, for callers that hand them on. A plain promise
@@ -153,35 +148,26 @@ pub(super) fn capability_functions(vm: &mut Vm, capability: &Capability) -> (Val
     }
 }
 
-pub(super) fn resolve_target(
+pub(super) fn settle_target(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: Host<'_>,
     target: ReactionTarget,
-    value: Value,
+    outcome: Result<Value, Value>,
 ) -> R<()> {
-    match target {
-        ReactionTarget::Nothing => {}
-        ReactionTarget::Promise(promise) => state::resolve_promise(vm, host, promise, value),
-        ReactionTarget::Functions { resolve, .. } => {
-            let resolve = Value::from_object(resolve);
-            vm.call_value(resolve, Value::UNDEFINED, &[value], host)?;
+    match (target, outcome) {
+        (ReactionTarget::Nothing, _) => {}
+        (ReactionTarget::Promise(promise), Ok(value)) => {
+            state::resolve_promise(vm, host, promise, value)
         }
-    }
-    Ok(())
-}
-
-pub(super) fn reject_target(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: ReactionTarget,
-    reason: Value,
-) -> R<()> {
-    match target {
-        ReactionTarget::Nothing => {}
-        ReactionTarget::Promise(promise) => state::reject_promise(vm, host, promise, reason),
-        ReactionTarget::Functions { reject, .. } => {
-            let reject = Value::from_object(reject);
-            vm.call_value(reject, Value::UNDEFINED, &[reason], host)?;
+        (ReactionTarget::Promise(promise), Err(reason)) => {
+            state::reject_promise(vm, host, promise, reason)
+        }
+        (ReactionTarget::Functions { resolve, reject }, outcome) => {
+            let (callee, value) = match outcome {
+                Ok(value) => (resolve, value),
+                Err(reason) => (reject, reason),
+            };
+            vm.call_value(Value::from_object(callee), Value::UNDEFINED, &[value], host)?;
         }
     }
     Ok(())
@@ -189,7 +175,7 @@ pub(super) fn reject_target(
 
 /// Reads `then` or `constructor`. A host promise inherits from the prototype of this realm,
 /// but the host would answer with its own functions, which know nothing of this realm.
-fn get_shared(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, atom: Atom) -> R<Value> {
+fn get_shared(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom) -> R<Value> {
     let mut holder = target;
     while let Some(id) = holder.as_object()
         && vm.heap.kind_of(id) == ObjectKind::Host
@@ -216,7 +202,7 @@ fn get_shared(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, atom: At
 
 /// Most objects that settle a promise have no `then`, such as the results of an iterator. For
 /// their prototypes a cache knows that. It gives no answer where finding out runs other code.
-pub(super) fn get_then(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<Value> {
+pub(super) fn get_then(vm: &mut Vm, host: Host<'_>, target: Value) -> R<Value> {
     if let Some(id) = target.as_object()
         && let Some(then) = lookup_data(vm, id, vm.atom_then)
     {
@@ -227,12 +213,7 @@ pub(super) fn get_then(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value)
 
 /// `PromiseResolve`. The caller has opened a root frame that holds both values.
 /// The result stays rooted in it.
-pub(super) fn promise_resolve(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    ctor: Value,
-    value: Value,
-) -> R<Value> {
+pub(super) fn promise_resolve(vm: &mut Vm, host: Host<'_>, ctor: Value, value: Value) -> R<Value> {
     if let Some(id) = state::promise_id(vm, value) {
         let same = if is_plain(vm, id) {
             is_intrinsic_ctor(vm, ctor)
@@ -244,18 +225,13 @@ pub(super) fn promise_resolve(
         }
     }
     let capability = new_capability(vm, host, ctor)?;
-    resolve_target(vm, host, capability.target, value)?;
+    settle_target(vm, host, capability.target, Ok(value))?;
     Ok(capability.promise)
 }
 
 /// `Invoke(target, "then", args)`. The caller has opened a root frame that holds
 /// `target` and `args`.
-pub(super) fn invoke_then(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    args: &[Value],
-) -> R<Value> {
+pub(super) fn invoke_then(vm: &mut Vm, host: Host<'_>, target: Value, args: &[Value]) -> R<Value> {
     if let Some(id) = target.as_object()
         && is_plain(vm, id)
     {

@@ -8,10 +8,10 @@
 use std::collections::VecDeque;
 
 use crate::builtins::object::is_callable;
-use crate::builtins::{R, arg, err, with_roots};
+use crate::builtins::{Host, R, arg, err, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::Reaction;
-use crate::host::{HostHooks, RejectionOp};
+use crate::host::RejectionOp;
 use crate::value::{ObjectId, Value};
 use crate::vm::{NATIVE_WORK_PER_STEP, Vm};
 
@@ -87,7 +87,7 @@ impl Job {
     }
 }
 
-pub(super) fn enqueue(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Job) {
+pub(super) fn enqueue(vm: &mut Vm, host: Host<'_>, job: Job) {
     if host.queue_microtask(vm, job).is_none() {
         vm.microtasks.push_back(job);
     }
@@ -103,7 +103,7 @@ fn next_job(queue: &mut VecDeque<Job>) -> Option<Job> {
     job
 }
 
-fn run_callback(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callback: Value) -> R<()> {
+fn run_callback(vm: &mut Vm, host: Host<'_>, callback: Value) -> R<()> {
     if !is_callable(vm, callback) {
         return Err(err(ErrorKind::TypeError, "microtask is not callable"));
     }
@@ -113,7 +113,7 @@ fn run_callback(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callback: Value) -> R
 
 /// Runs one job to its end. Promise jobs pay one step of fuel each, or a chain that keeps
 /// extending itself would outlive the budget of the script that started it.
-pub fn run_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Job) -> R<()> {
+pub fn run_job(vm: &mut Vm, host: Host<'_>, job: Job) -> R<()> {
     with_roots(vm, |vm| {
         job.visit(&mut |value| vm.root_temp(value));
         // Loops check this at their back edge. Code that only chains jobs has no loop, and
@@ -153,7 +153,7 @@ pub fn run_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Job) -> R<()> {
 
 /// Drains queued promise and `queueMicrotask` jobs in FIFO order. An error ends the drain
 /// and leaves the rest queued, so that the embedder can report it before it goes on.
-pub fn drain_microtasks(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, max_steps: usize) -> R<usize> {
+pub fn drain_microtasks(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
     let mut count = 0usize;
     while count < max_steps {
         let Some(job) = next_job(&mut vm.microtasks) else {
@@ -165,12 +165,7 @@ pub fn drain_microtasks(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, max_steps: us
     Ok(count)
 }
 
-pub(super) fn queue_microtask(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
+pub(super) fn queue_microtask(vm: &mut Vm, host: Host<'_>, _: Value, args: &[Value]) -> R<Value> {
     let callback = arg(args, 0);
     if !is_callable(vm, callback) {
         return Err(err(
@@ -230,12 +225,7 @@ impl MicrotaskQueue {
 
     /// Drains up to `max_steps` queued jobs in FIFO order. All of them stay rooted until the
     /// end, since the collector does not know this queue.
-    pub fn drain_microtasks(
-        &mut self,
-        vm: &mut Vm,
-        host: &mut dyn HostHooks<Vm>,
-        max_steps: usize,
-    ) -> R<usize> {
+    pub fn drain_microtasks(&mut self, vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
         with_roots(vm, |vm| {
             for &job in self.jobs.iter() {
                 vm.root_temp(job);

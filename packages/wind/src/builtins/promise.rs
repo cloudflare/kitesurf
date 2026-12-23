@@ -19,8 +19,7 @@ pub(crate) use reactions::{await_value, resolve_intrinsic, wait_for};
 pub(crate) use state::{new_promise, reject_promise, resolve_promise};
 
 use crate::atom::Atom;
-use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, FLAG_IS_PROTO};
-use crate::host::HostHooks;
+use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, FLAG_IS_PROTO, ObjectKind, SlabClass};
 use crate::realm::{Intrinsics, PromiseIntrinsics};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -28,7 +27,9 @@ use crate::vm::{NativeFnPtr, Vm, get_property};
 
 use super::object::{define_accessor, define_data, get_global, set_function_meta};
 use super::symbol::{SYMBOL_SPECIES, SYMBOL_TO_STRING_TAG};
-use super::{FLAG_NON_CONSTRUCTIBLE, R, alloc_proto, arg, global_fn, sval, with_roots};
+use super::{
+    FLAG_NON_CONSTRUCTIBLE, Host, R, alloc_proto, arg, fresh_object, global_fn, sval, with_roots,
+};
 
 const METHOD: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 
@@ -48,20 +49,19 @@ fn method(
     owner: ObjectId,
     name: &str,
     func: NativeFnPtr,
-    length: u32,
+    len: u32,
 ) -> Option<ObjectId> {
-    let id = native_function(vm, name, func, length)?;
+    let native = native_function(vm, name, func, len)?;
     let atom = vm.atoms.intern(name);
-    let _ = define_data(vm, owner, atom, Value::from_object(id), METHOD);
-    Some(id)
+    let _ = define_data(vm, owner, atom, Value::from_object(native), METHOD);
+    Some(native)
 }
 
 /// The shape and native table entry that every function with state shares.
 /// Creating one of them must not define properties, since each `new Promise` needs two.
 fn prepare_stateful_functions(vm: &mut Vm, promise: &mut PromiseIntrinsics) {
     let mut shape = ShapeId::EMPTY;
-    for name in ["length", "name"] {
-        let atom = vm.atoms.intern(name);
+    for atom in [Atom::LENGTH, Atom::NAME] {
         shape = vm
             .heap
             .shapes
@@ -76,6 +76,11 @@ fn prepare_stateful_functions(vm: &mut Vm, promise: &mut PromiseIntrinsics) {
         branded: None,
         has_state: true,
     });
+}
+
+/// A fresh ordinary object with the slab class that its property count needs.
+pub(super) fn ordinary(vm: &mut Vm, class: SlabClass, proto: Option<ObjectId>) -> ObjectId {
+    fresh_object(vm, ObjectKind::Ordinary, class, ShapeId::EMPTY, proto)
 }
 
 fn install_ctor(vm: &mut Vm, proto: ObjectId) -> Option<ObjectId> {
@@ -114,8 +119,13 @@ fn install_statics(vm: &mut Vm, ctor: ObjectId, promise: &mut PromiseIntrinsics)
     }
     if vm.proposals {
         method(vm, ctor, "allKeyed", combinators::promise_all_keyed, 1);
-        let settled = combinators::promise_all_settled_keyed;
-        method(vm, ctor, "allSettledKeyed", settled, 1);
+        method(
+            vm,
+            ctor,
+            "allSettledKeyed",
+            combinators::promise_all_settled_keyed,
+            1,
+        );
     }
     promise.species = native_function(vm, "get [Symbol.species]", statics::species, 0);
     let key = Atom::from_symbol(SYMBOL_SPECIES);
@@ -132,24 +142,15 @@ fn install_prototype(vm: &mut Vm, proto: ObjectId, promise: &mut PromiseIntrinsi
     let _ = define_data(vm, proto, key, tag, PropertyFlags::CONFIGURABLE);
 }
 
-fn prelude_resolve(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn prelude_resolve(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
+    let value = arg(args, 0);
     with_roots(vm, |vm| {
-        vm.root_temp(arg(args, 0));
-        resolve_intrinsic(vm, host, arg(args, 0))
+        vm.root_temp(value);
+        resolve_intrinsic(vm, host, value)
     })
 }
 
-fn prelude_capability(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> R<Value> {
+fn prelude_capability(vm: &mut Vm, host: Host<'_>, _this: Value, _args: &[Value]) -> R<Value> {
     let ctor = protocol::object_value(vm.intrinsics.promise.ctor);
     statics::promise_with_resolvers(vm, host, ctor, &[])
 }
@@ -169,21 +170,19 @@ fn install_prelude_helpers(vm: &mut Vm) {
     }
 }
 
-fn aggregate_error_proto(vm: &mut Vm) -> Option<ObjectId> {
-    let ctor = get_global(vm, "AggregateError")?;
-    let prototype = vm.atom_prototype;
-    get_property(vm, &mut crate::DefaultHost, ctor, prototype)
-        .ok()?
-        .as_object()
-}
-
 /// Installs `Promise`, its statics and prototype, and `queueMicrotask`.
 pub fn install_promise_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let base = vm.enter_roots();
     global_fn(vm, "queueMicrotask", jobs::queue_microtask);
     install_prelude_helpers(vm);
+    let prototype = vm.atom_prototype;
+    let ctor = get_global(vm, "AggregateError").and_then(|ctor| {
+        get_property(vm, &mut crate::DefaultHost, ctor, prototype)
+            .ok()?
+            .as_object()
+    });
     let mut promise = PromiseIntrinsics {
-        aggregate_error_proto: aggregate_error_proto(vm),
+        aggregate_error_proto: ctor,
         ..PromiseIntrinsics::default()
     };
     prepare_stateful_functions(vm, &mut promise);
