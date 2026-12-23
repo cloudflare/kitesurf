@@ -10,7 +10,7 @@ use crate::builtins::proxy::checks;
 use crate::compiler::bytecode::{ElemIndex, ExtOp, Opcode, decode_a, decode_bx, decode_op};
 use crate::error::JsError;
 use crate::heap::{ObjectKind, ProxyData};
-use crate::value::{ShapeId, Value};
+use crate::value::{ObjectId, ShapeId, Value};
 
 use super::super::call_cold::is_private_atom;
 use super::super::dispatch::bool_value;
@@ -62,29 +62,50 @@ impl Answer {
     }
 }
 
-/// Finds the trap `name` of a proxy for an access to `atom`. The outer `None` means that this or
-/// the check afterwards may call something, which only the general path is prepared for.
-fn trap_of(vm: &Vm, proxy: Value, name: Atom, atom: Atom) -> Option<(ProxyData, Option<Value>)> {
-    let (kind, payload, _) = vm.heap.callee_words(proxy.as_object()?);
-    if kind != ObjectKind::Proxy || is_private_atom(atom) {
+/// How a trap entry site gets the destination and resume point for its answer.
+/// Property sites pass a direct answer, element sites decode the instruction lazily.
+enum TrapAnswer {
+    Direct(Answer),
+    At(u32),
+    None,
+}
+
+impl TrapAnswer {
+    fn resolve(self, vm: &Vm) -> Option<Answer> {
+        match self {
+            Self::Direct(answer) => Some(answer),
+            Self::At(instr_pc) => Answer::of(vm, instr_pc),
+            Self::None => None,
+        }
+    }
+}
+
+/// Finds the trap `name` of a proxy for an access to `atom`. The outer `None` means that this
+/// or the check afterwards may call something, which only the general path is prepared for.
+fn trap_of_payload(
+    vm: &mut Vm,
+    payload: u32,
+    name: Atom,
+    atom: Atom,
+) -> Option<(ProxyData, Option<Value>)> {
+    if is_private_atom(atom) {
         return None;
     }
     let data = *vm.heap.proxies.get_raw(payload)?;
     if data.revoked || !answers_itself(vm, data.target) {
         return None;
     }
-    let trap = plain_object::read(vm, data.handler.as_object()?, name)?;
-    Some((data, trap.filter(|trap| !trap.is_nullish())))
+    let trap = plain_object::read_cached(vm, data.handler.as_object()?, name)?;
+    Some((data, (!trap.is_nullish()).then_some(trap)))
 }
 
 /// Whether the own properties of `target` are in the heap. The embedder has those of its objects
 /// and of some typed arrays, and another proxy has traps of its own.
 fn answers_itself(vm: &Vm, target: Value) -> bool {
     target.as_object().is_some_and(|id| {
-        let header = vm.heap.header(id);
-        header.shape != ShapeId::PROXY
+        vm.heap.shape_of(id) != ShapeId::PROXY
             && !matches!(
-                header.kind,
+                vm.heap.kind_of(id),
                 ObjectKind::Host | ObjectKind::Proxy | ObjectKind::TypedArray
             )
     })
@@ -108,7 +129,9 @@ fn push<const N: usize>(
     let below = vm.register_top();
     let base = below + NOTE;
     vm.claim_registers(base);
-    vm.regs[below..base].copy_from_slice(&note);
+    if let Some(saved) = vm.regs[below..].first_chunk_mut::<NOTE>() {
+        *saved = note;
+    }
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = answer.resume_pc;
     }
@@ -118,8 +141,7 @@ fn push<const N: usize>(
         ..Place::new(base, N)
     };
     start::push(vm, &target, place);
-    vm.regs[base] = data.handler;
-    vm.regs[base + 1..=base + N].copy_from_slice(&args);
+    start::pass(vm, base, data.handler, args);
     Some(OpResult::Caught)
 }
 
@@ -127,63 +149,124 @@ fn atom_note(atom: Atom) -> Value {
     Value::from_i32(atom.0 as i32)
 }
 
-/// Reads `proxy[atom]`. `Caught` lets the loop continue in the trap, and `None` has changed
-/// nothing. The callers know the kind of the object, and all others must not pay for this.
+/// Reads `proxy[atom]` for a property IC site. `Caught` continues in the trap, while `None`
+/// leaves everything untouched for the general path.
 #[inline(never)]
-pub(crate) fn enter_get(vm: &mut Vm, proxy: Value, atom: Atom, instr_pc: u32) -> Option<OpResult> {
-    let (data, trap) = trap_of(vm, proxy, Atom::GET, atom)?;
-    let Some(trap) = trap else {
-        let found = plain_object::read(vm, data.target.as_object()?, atom)?;
-        return Some(OpResult::Value(found.unwrap_or(Value::UNDEFINED)));
+pub(crate) fn enter_get(
+    vm: &mut Vm,
+    proxy: Value,
+    atom: Atom,
+    dest: Option<u8>,
+    resume_pc: u32,
+) -> Option<OpResult> {
+    let (kind, payload) = vm.heap.kind_payload_of(proxy.as_object()?);
+    if kind != ObjectKind::Proxy {
+        return None;
+    }
+    let answer = match dest {
+        Some(dest) => TrapAnswer::Direct(Answer {
+            dest: u16::from(dest),
+            resume_pc,
+        }),
+        None => TrapAnswer::None,
     };
-    let answer = Answer::of(vm, instr_pc)?;
-    let args = [data.target, atom_key_value(vm, atom), proxy];
-    let note = [data.target, atom_note(atom), Value::UNDEFINED];
-    push(vm, data, trap, args, note, answer)
+    start_get(vm, proxy, payload, atom, None, answer)
 }
 
-/// Assigns `proxy[atom] = value`. A proxy without the trap is left to the general path, which
-/// then assigns to the target.
+/// Assigns `proxy[atom] = value` for a property IC site. A proxy without a `set` trap
+/// returns `None` so the general path assigns to the target.
 #[inline(never)]
 pub(crate) fn enter_set(
     vm: &mut Vm,
     proxy: Value,
     atom: Atom,
     value: Value,
-    instr_pc: u32,
+    resume_pc: u32,
 ) -> Option<OpResult> {
-    let (data, trap) = trap_of(vm, proxy, Atom::SET, atom)?;
+    let (kind, payload) = vm.heap.kind_payload_of(proxy.as_object()?);
+    if kind != ObjectKind::Proxy {
+        return None;
+    }
+    let answer = TrapAnswer::Direct(Answer {
+        dest: NO_RESULT,
+        resume_pc,
+    });
+    start_set(vm, proxy, payload, atom, None, value, answer)
+}
+
+#[inline(always)]
+fn start_get(
+    vm: &mut Vm,
+    proxy: Value,
+    payload: u32,
+    atom: Atom,
+    key: Option<Value>,
+    answer: TrapAnswer,
+) -> Option<OpResult> {
+    let (data, trap) = trap_of_payload(vm, payload, Atom::GET, atom)?;
+    let Some(trap) = trap else {
+        let found = plain_object::read_cached(vm, data.target.as_object()?, atom)?;
+        return Some(OpResult::Value(found));
+    };
+    let answer = answer.resolve(vm)?;
+    let key_value = key.unwrap_or_else(|| atom_key_value(vm, atom));
+    let args = [data.target, key_value, proxy];
+    let note = [data.target, atom_note(atom), Value::UNDEFINED];
+    push(vm, data, trap, args, note, answer)
+}
+
+#[inline(always)]
+fn start_set(
+    vm: &mut Vm,
+    proxy: Value,
+    payload: u32,
+    atom: Atom,
+    key: Option<Value>,
+    value: Value,
+    answer: TrapAnswer,
+) -> Option<OpResult> {
+    let (data, trap) = trap_of_payload(vm, payload, Atom::SET, atom)?;
     let trap = trap?;
-    let answer = Answer::of(vm, instr_pc)?;
-    let args = [data.target, atom_key_value(vm, atom), value, proxy];
+    let answer = answer.resolve(vm)?;
+    let key_value = key.unwrap_or_else(|| atom_key_value(vm, atom));
+    let args = [data.target, key_value, value, proxy];
     let note = [data.target, atom_note(atom), value];
     push(vm, data, trap, args, note, answer)
 }
 
 #[inline(never)]
 pub(crate) fn enter_has(vm: &mut Vm, proxy: Value, key: Value, instr_pc: u32) -> Option<OpResult> {
-    let atom = key_of_proxy(vm, proxy, key)?;
-    let (data, trap) = trap_of(vm, proxy, Atom::HAS, atom)?;
+    let (payload, atom, key_value) = key_of_proxy(vm, proxy, key)?;
+    let (data, trap) = trap_of_payload(vm, payload, Atom::HAS, atom)?;
     let Some(trap) = trap else {
-        let found = plain_object::read(vm, data.target.as_object()?, atom)?;
-        return Some(OpResult::Value(bool_value(found.is_some())));
+        let found = plain_object::has_cached(vm, data.target.as_object()?, atom)?;
+        return Some(OpResult::Value(bool_value(found)));
     };
     let answer = Answer::of(vm, instr_pc)?;
-    let args = [data.target, atom_key_value(vm, atom)];
+    let args = [data.target, key_value];
     let note = [data.target, atom_note(atom), Value::UNDEFINED];
     push(vm, data, trap, args, note, answer)
 }
 
+#[inline(never)]
 pub(crate) fn enter_get_element(
     vm: &mut Vm,
     proxy: Value,
     key: Value,
     instr_pc: u32,
 ) -> Option<OpResult> {
-    let atom = key_of_proxy(vm, proxy, key)?;
-    enter_get(vm, proxy, atom, instr_pc)
+    let (payload, atom, key_value) = key_of_proxy(vm, proxy, key)?;
+    start_get(
+        vm,
+        proxy,
+        payload,
+        atom,
+        Some(key_value),
+        TrapAnswer::At(instr_pc),
+    )
 }
 
+#[inline(never)]
 pub(crate) fn enter_set_element(
     vm: &mut Vm,
     proxy: Value,
@@ -191,24 +274,111 @@ pub(crate) fn enter_set_element(
     value: Value,
     instr_pc: u32,
 ) -> Option<OpResult> {
-    let atom = key_of_proxy(vm, proxy, key)?;
-    enter_set(vm, proxy, atom, value, instr_pc)
+    let (payload, atom, key_value) = key_of_proxy(vm, proxy, key)?;
+    start_set(
+        vm,
+        proxy,
+        payload,
+        atom,
+        Some(key_value),
+        value,
+        TrapAnswer::At(instr_pc),
+    )
 }
 
-/// The name that `key` stands for, if `object` is a proxy. A key that is an object has to be
-/// converted first, which can run code of the page.
-fn key_of_proxy(vm: &mut Vm, object: Value, key: Value) -> Option<Atom> {
-    if vm.heap.kind_of(object.as_object()?) != ObjectKind::Proxy {
+/// Returns the proxy payload, property atom, and canonical key value when `object` is a
+/// proxy and `key` needs no object coercion.
+fn key_of_proxy(vm: &mut Vm, object: Value, key: Value) -> Option<(u32, Atom, Value)> {
+    let (kind, payload) = vm.heap.kind_payload_of(object.as_object()?);
+    if kind != ObjectKind::Proxy {
         return None;
     }
     if let Some(symbol) = key.as_symbol() {
-        return Some(Atom::from_symbol(symbol));
+        return Some((payload, Atom::from_symbol(symbol), key));
     }
-    let text = match key.as_i32() {
-        Some(_) => vm.heap.strings.primitive_text(key)?,
-        None => key.as_string()?,
+    if let Some(text) = key.as_string() {
+        return Some((payload, ops::string_to_atom(vm, text), key));
+    }
+    let text = key
+        .as_i32()
+        .and_then(|_| vm.heap.strings.primitive_text(key))?;
+    Some((
+        payload,
+        ops::string_to_atom(vm, text),
+        Value::from_string(text),
+    ))
+}
+
+/// Whether a definition on `receiver` forwards directly to `target`, checked through the
+/// property caches for absent `getOwnPropertyDescriptor` and `defineProperty` traps.
+pub(super) fn defines_on(vm: &mut Vm, receiver: Value, target: ObjectId) -> bool {
+    let proxy = receiver.as_object().map(|id| vm.heap.kind_payload_of(id));
+    let Some((ObjectKind::Proxy, raw)) = proxy else {
+        return false;
     };
-    Some(ops::string_to_atom(vm, text))
+    let data = vm.heap.proxies.get_raw(raw).filter(|data| !data.revoked);
+    let Some((data, handler)) = data.and_then(|data| Some((*data, data.handler.as_object()?)))
+    else {
+        return false;
+    };
+    if data.target.as_object() != Some(target) {
+        return false;
+    }
+    let no_desc = plain_object::read_cached(vm, handler, Atom::GET_OWN_PROPERTY_DESCRIPTOR)
+        .is_some_and(Value::is_nullish);
+    no_desc
+        && plain_object::read_cached(vm, handler, Atom::DEFINE_PROPERTY)
+            .is_some_and(Value::is_nullish)
+}
+
+/// Validates a trap return inside `fast_return` when the target imposes no invariant error.
+/// Returns `None` without dropping the note so `finish_trap` can run the full checks.
+#[inline(never)]
+pub(super) fn finish_trap_fast(
+    vm: &mut Vm,
+    caller_strict: bool,
+    reg_base: u32,
+    argc: u16,
+    value: Value,
+) -> Option<Value> {
+    let base = reg_base as usize;
+    let target = *vm.regs.get(base.checked_sub(NOTE)?)?;
+    let name = *vm.regs.get(base - 2)?;
+    let atom = Atom(name.as_i32().unwrap_or_default() as u32);
+    let answer = match argc {
+        GET_ARGS => {
+            if !plain_object::allows_any_answer(vm, target, atom) {
+                return None;
+            }
+            value
+        }
+        HAS_ARGS => {
+            let present = ops::to_boolean(vm, value);
+            if !present {
+                let grows = target
+                    .as_object()
+                    .is_some_and(|id| vm.heap.header(id).is_extensible());
+                if !grows || !plain_object::allows_any_answer(vm, target, atom) {
+                    return None;
+                }
+            }
+            bool_value(present)
+        }
+        _ => {
+            if ops::to_boolean(vm, value) {
+                if !plain_object::allows_any_answer(vm, target, atom) {
+                    return None;
+                }
+            } else if caller_strict {
+                return None;
+            }
+            Value::UNDEFINED
+        }
+    };
+    if let [.., caller, _] = vm.frames.as_mut_slice() {
+        caller.reg_end -= NOTE as u32;
+    }
+    Some(answer)
 }
 
 /// Takes the note from the caller of the trap on top. A return and an exception both do this, as
