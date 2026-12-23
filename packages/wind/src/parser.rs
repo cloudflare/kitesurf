@@ -388,20 +388,13 @@ pub(crate) fn parse_dynamic_function(
     atoms: &mut AtomTable,
     proposals: bool,
     expected_body_open: u32,
-) -> Result<Program, JsError> {
-    parse_dynamic_function_inner(source, atoms, proposals, expected_body_open)
-        .map_err(PError::into_inner)
-}
-fn parse_dynamic_function_inner(
-    source: &str,
-    atoms: &mut AtomTable,
-    proposals: bool,
-    expected_body_open: u32,
-) -> PResult<Program> {
+) -> Result<(Program, FnId), JsError> {
     let _nesting = crate::nesting::start();
-    let mut parser = Parser::new(source, atoms, false, false)?;
+    let mut parser = Parser::new(source, atoms, false, false).map_err(PError::into_inner)?;
     parser.proposals = proposals;
-    parser.parse_dynamic_function_program(expected_body_open)
+    parser
+        .parse_dynamic_function_program(expected_body_open)
+        .map_err(PError::into_inner)
 }
 
 impl<'a> Parser<'a> {
@@ -497,7 +490,10 @@ impl<'a> Parser<'a> {
         Ok(program)
     }
 
-    fn parse_dynamic_function_program(&mut self, expected_body_open: u32) -> PResult<Program> {
+    fn parse_dynamic_function_program(
+        &mut self,
+        expected_body_open: u32,
+    ) -> PResult<(Program, FnId)> {
         let invalid = |span| PError::syntax("invalid function constructor source", span);
         let open_paren = self.expect_punct(Punct::LParen)?;
         let fn_start = self.expect_kw(Kw::Function)?.start;
@@ -566,7 +562,7 @@ impl<'a> Parser<'a> {
             strict: false,
         };
         pattern::validate_program(&program, self.atoms, &[], self.check_expressions)?;
-        Ok(program)
+        Ok((program, func))
     }
 
     fn parse_module_program(&mut self) -> PResult<Program> {
