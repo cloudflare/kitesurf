@@ -442,10 +442,6 @@
     "expected": "SKIP",
     "reason": "no kitesurf screenshot baseline"
   },
-  "page-add-script-tag.spec.ts::should include sourceURL when path is provided": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toContain(expected) // indexOf"
-  },
   "page-add-script-tag.spec.ts::should work with a content and type=module": {
     "expected": "SKIP",
     "reason": "times out"
