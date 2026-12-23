@@ -331,7 +331,7 @@ function measure(prepare: Prepare, size: number): typeof cost {
   cost = { calls: 0, ids: 0 };
   run();
   observer?.disconnect();
-  return cost;
+  return { ...cost };
 }
 
 function callsOf(run: () => void): number {
@@ -493,7 +493,7 @@ it.each(optionSteps)("%s costs the same in a longer option list", (_name, run) =
     const { select, first } = openSelect(size);
     cost = { calls: 0, ids: 0 };
     run(select, first);
-    return cost;
+    return { ...cost };
   });
   expect(costs[1].calls).toBe(costs[0].calls);
   expect(costs[1].ids).toBe(costs[0].ids);
