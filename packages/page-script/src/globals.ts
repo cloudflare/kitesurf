@@ -1545,11 +1545,12 @@ export function installGlobals(
                 : null;
           return clone ? clone(value) : value;
         };
+        const activeChannels = new Set<BroadcastChannel>();
         class BroadcastChannel extends EventTargetConstructor {
           private _name: string;
           private _origin: string;
           private _registryKey: string;
-          private _closed = false;
+          _closed = false;
           private _listeners: ShimListenerEntry[] = [];
           private _onmessage: ((event: any) => void) | null = null;
           private _onmessageerror: ((event: any) => void) | null = null;
@@ -1584,6 +1585,19 @@ export function installGlobals(
           get name(): string {
             return this._name;
           }
+          private _syncRetention(): void {
+            const hasListener =
+              this._onmessage !== null ||
+              this._onmessageerror !== null ||
+              this._listeners.some(
+                (entry) => entry.type === "message" || entry.type === "messageerror",
+              );
+            if (!this._closed && hasListener) {
+              activeChannels.add(this);
+            } else {
+              activeChannels.delete(this);
+            }
+          }
           get onmessage(): ((event: any) => void) | null {
             return this._onmessage;
           }
@@ -1591,6 +1605,7 @@ export function installGlobals(
             const next = typeof handler === "function" ? handler : null;
             setShimHandler(this._listeners, "message", this._onmessage, next);
             this._onmessage = next;
+            this._syncRetention();
           }
           get onmessageerror(): ((event: any) => void) | null {
             return this._onmessageerror;
@@ -1599,12 +1614,15 @@ export function installGlobals(
             const next = typeof handler === "function" ? handler : null;
             setShimHandler(this._listeners, "messageerror", this._onmessageerror, next);
             this._onmessageerror = next;
+            this._syncRetention();
           }
           addEventListener(type: string, listener: any, options?: any): void {
             addShimListener(this._listeners, type, listener, options);
+            this._syncRetention();
           }
           removeEventListener(type: string, listener: any, options?: any): void {
             removeShimListener(this._listeners, type, listener, options);
+            this._syncRetention();
           }
           dispatchEvent(event: any): boolean {
             state.markEventTrusted(event, false);
@@ -1690,6 +1708,7 @@ export function installGlobals(
           close(): void {
             if (this._closed) return;
             this._closed = true;
+            activeChannels.delete(this);
             const peers = peersByOriginAndName.get(this._registryKey);
             if (!peers) return;
             for (const peerRef of peers) {

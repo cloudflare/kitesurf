@@ -24,10 +24,7 @@ test("cross-frame postMessage preserves structured clones and throws realm DataC
       if (e.data instanceof Date) {
         parent.postMessage({ kind: "date", time: e.data.getTime(), echoed: e.data }, "*");
       } else if (e.data instanceof ArrayBuffer) {
-        parent.postMessage(
-          { kind: "buffer", bytes: Array.from(new Uint8Array(e.data)) },
-          "*",
-        );
+        parent.postMessage({ kind: "buffer", bytes: Array.from(new Uint8Array(e.data)) }, "*");
       } else if (e.data === undefined) {
         parent.postMessage({ kind: "undef", isUndef: e.data === undefined }, "*");
       }
@@ -48,7 +45,13 @@ test("cross-frame postMessage preserves structured clones and throws realm DataC
     const received: Record<string, unknown> = {};
     const done = new Promise<void>((resolve) => {
       window.addEventListener("message", (e: MessageEvent) => {
-        const payload = e.data as { kind?: string; echoed?: unknown; time?: number; bytes?: number[]; isUndef?: boolean } | null;
+        const payload = e.data as {
+          kind?: string;
+          echoed?: unknown;
+          time?: number;
+          bytes?: number[];
+          isUndef?: boolean;
+        } | null;
         if (!payload || !payload.kind) return;
         if (payload.kind === "date") {
           received.dateIsDate = payload.echoed instanceof Date;
@@ -84,11 +87,7 @@ test("cross-frame postMessage preserves structured clones and throws realm DataC
       childWin.postMessage(() => {}, "*");
     } catch (err) {
       const e = err as DOMException;
-      fnError = {
-        name: e.name,
-        code: e.code,
-        isDomException: e instanceof DOMException,
-      };
+      fnError = { name: e.name, code: e.code, isDomException: e instanceof DOMException };
     }
 
     await done;
@@ -96,11 +95,7 @@ test("cross-frame postMessage preserves structured clones and throws realm DataC
   });
 
   expect(result.sourceDetached).toBe(true);
-  expect(result.fnError).toEqual({
-    name: "DataCloneError",
-    code: 25,
-    isDomException: true,
-  });
+  expect(result.fnError).toEqual({ name: "DataCloneError", code: 25, isDomException: true });
   expect(result.received).toEqual({
     dateIsDate: true,
     dateTime: 1700000000000,
@@ -116,9 +111,7 @@ test("engine-dispatched MessageEvents are trusted while synthetic dispatchEvent 
   await page.goto(policyDoc(ORIGIN, "<p>trusted</p>"), { waitUntil: "load" });
   const result = await page.evaluate(async () => {
     const windowTrusted = await new Promise<boolean>((resolve) => {
-      window.addEventListener("message", (e: MessageEvent) => resolve(e.isTrusted), {
-        once: true,
-      });
+      window.addEventListener("message", (e: MessageEvent) => resolve(e.isTrusted), { once: true });
       window.postMessage("self", "*");
     });
 
@@ -235,7 +228,7 @@ test("about:blank and javascript: iframes preserve facades for synchronous postM
   expect(result.loads).toContain("js");
 }, 60_000);
 
-test("BroadcastChannel works in dedicated workers and relays across page and worker isolates", async ({
+test("BroadcastChannel works in workers and relays across page and worker isolates", async ({
   page,
 }) => {
   await page.goto(policyDoc(ORIGIN, "<p>bc-worker</p>"), { waitUntil: "load" });
@@ -329,7 +322,8 @@ test("BroadcastChannel works in dedicated workers and relays across page and wor
     const opaqueWorker = new Worker(
       "data:text/javascript," +
         encodeURIComponent(
-          'var bc = new BroadcastChannel("cross-isolate"); bc.postMessage("leak"); bc.close(); postMessage("done");',
+          'var bc = new BroadcastChannel("cross-isolate");' +
+            'bc.postMessage("leak"); bc.close(); postMessage("done");',
         ),
     );
     await new Promise<void>((resolve) => {
@@ -467,9 +461,5 @@ test("MessageEvent.userActivation honors includeUserActivation on MessagePort an
     { data: 1, ua: { isActive: false, hasBeenActive: false } },
     { data: 2, ua: null },
   ]);
-  expect(result.workerResults).toEqual([
-    { isActive: false, hasBeenActive: false },
-    null,
-    null,
-  ]);
+  expect(result.workerResults).toEqual([{ isActive: false, hasBeenActive: false }, null, null]);
 }, 60_000);

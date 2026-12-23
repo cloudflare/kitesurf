@@ -976,9 +976,13 @@ function __wireContentWindowPostMessage(contentWindow: any, iframeElement: any) 
     }
     const MessagePortConstructor: any = ksGlobal.MessagePort;
     const dataCloneError = (errMessage: string) => {
-      const DOMExceptionConstructor: any =
-        (typeof contentWindow?.DOMException === "function" ? contentWindow.DOMException : null) ??
-        ksGlobal.DOMException;
+      let targetDOMException: any = null;
+      try {
+        if (typeof contentWindow?.DOMException === "function") {
+          targetDOMException = contentWindow.DOMException;
+        }
+      } catch {}
+      const DOMExceptionConstructor: any = targetDOMException ?? ksGlobal.DOMException;
       return typeof DOMExceptionConstructor === "function"
         ? new DOMExceptionConstructor(errMessage, "DataCloneError")
         : Object.assign(new Error(errMessage), { name: "DataCloneError" });
@@ -1021,11 +1025,83 @@ function __wireContentWindowPostMessage(contentWindow: any, iframeElement: any) 
       } else {
         cloned = JSON.parse(JSON.stringify(message === undefined ? null : message) ?? "null");
       }
-    } catch {
-      throw dataCloneError("The object could not be cloned.");
+    } catch (err) {
+      if (err && typeof err === "object" && "name" in err && err.name === "DataCloneError") {
+        throw dataCloneError("The object could not be cloned.");
+      }
+      throw err;
     }
-    for (const port of ports) {
-      if (typeof port.__ksTransfer === "function") port.__ksTransfer();
+    const transferredPorts = ports.map((port) =>
+      typeof port.__ksTransfer === "function" ? port.__ksTransfer() : port,
+    );
+    const rawSrc =
+      typeof iframeElement?.getAttribute === "function"
+        ? (iframeElement.getAttribute("src") ?? "").trim()
+        : "";
+    const hasSrcdoc =
+      typeof iframeElement?.hasAttribute === "function" && iframeElement.hasAttribute("srcdoc");
+    const isLocalBlankFacade =
+      !hasSrcdoc &&
+      !!iframeElement?.__ks_iframeContentDocument &&
+      !iframeElement.__ks_crossOrigin &&
+      (rawSrc === "" || /^about:blank(?:[?#]|$)/i.test(rawSrc) || /^javascript:/i.test(rawSrc));
+    if (isLocalBlankFacade) {
+      const callerOrigin = framePostMessageCallerOrigin();
+      const sourceWindow = ksGlobal.window ?? globalThis;
+      const frozenPorts = Object.freeze(transferredPorts);
+      const schedule =
+        typeof ksGlobal.setTimeout === "function" ? ksGlobal.setTimeout : globalThis.setTimeout;
+      schedule(() => {
+        if (iframeElement && iframeElement.isConnected === false) return;
+        const MessageEventConstructor: any = ksEventCtors.MessageEvent;
+        if (typeof MessageEventConstructor !== "function") return;
+        const event = new MessageEventConstructor("message", {
+          data: cloned,
+          origin: callerOrigin,
+          source: sourceWindow,
+          ports: frozenPorts,
+        });
+        if (cloned === undefined) {
+          try {
+            Object.defineProperty(event, "data", {
+              value: undefined,
+              configurable: true,
+              enumerable: true,
+            });
+          } catch {}
+        }
+        state.markEventTrusted(event, true);
+        const listeners = facadeEventListeners.get(contentWindow)?.get("message");
+        if (listeners) {
+          for (const listener of [...listeners]) {
+            try {
+              if (typeof listener === "function") {
+                Reflect.apply(listener, contentWindow, [event]);
+              } else if (
+                listener &&
+                typeof (listener as { handleEvent?: unknown }).handleEvent === "function"
+              ) {
+                Reflect.apply(
+                  (listener as { handleEvent: (e: unknown) => void }).handleEvent,
+                  listener,
+                  [event],
+                );
+              }
+            } catch {}
+          }
+        }
+        let handler: unknown;
+        try {
+          handler = Reflect.get(contentWindow, "onmessage");
+        } catch {
+          return;
+        }
+        if (typeof handler !== "function") return;
+        try {
+          Reflect.apply(handler, contentWindow, [event]);
+        } catch {}
+      }, 0);
+      return;
     }
     sendUpstreamEvent({
       event: "kitesurf.postMessage",

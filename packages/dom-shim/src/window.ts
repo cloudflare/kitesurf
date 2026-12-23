@@ -1193,8 +1193,11 @@ function buildWindow(document: DocumentImpl) {
     if (typeof SC === "function") {
       try {
         cloned = buffers.length ? SC(message, { transfer: buffers }) : SC(message);
-      } catch {
-        throw pmDataCloneError("The object could not be cloned.");
+      } catch (err) {
+        if (err && typeof err === "object" && "name" in err && err.name === "DataCloneError") {
+          throw pmDataCloneError("The object could not be cloned.");
+        }
+        throw err;
       }
     } else {
       cloned = JSON.parse(pmSerialize(message)) as unknown;

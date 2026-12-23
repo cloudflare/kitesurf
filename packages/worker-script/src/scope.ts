@@ -843,7 +843,7 @@ const broadcastChannelsByName = new Map<string, Set<WorkerBroadcastChannel>>();
 
 class WorkerBroadcastChannel extends EventTarget {
   private readonly _name: string;
-  private _closed = false;
+  _closed = false;
   private _listeners: BroadcastListenerEntry[] = [];
   private _onmessage: Listener | null = null;
   private _onmessageerror: Listener | null = null;
@@ -888,7 +888,9 @@ class WorkerBroadcastChannel extends EventTarget {
 
   private _hasActiveListener(): boolean {
     if (this._onmessage || this._onmessageerror) return true;
-    return this._listeners.some((entry) => entry.type === "message" || entry.type === "messageerror");
+    return this._listeners.some(
+      (entry) => entry.type === "message" || entry.type === "messageerror",
+    );
   }
 
   private _syncActive(): void {
@@ -931,16 +933,24 @@ class WorkerBroadcastChannel extends EventTarget {
     }
     if (!fn) return;
     const opts: { once?: unknown; signal?: unknown } =
-      options && typeof options === "object" ? (options as { once?: unknown; signal?: unknown }) : {};
+      options && typeof options === "object"
+        ? (options as { once?: unknown; signal?: unknown })
+        : {};
     const signal = opts.signal instanceof AbortSignal ? opts.signal : undefined;
     if (signal?.aborted) return;
     const key = String(type);
-    if (this._listeners.some((entry) => !entry.handler && entry.type === key && entry.src === listener)) {
+    if (
+      this._listeners.some(
+        (entry) => !entry.handler && entry.type === key && entry.src === listener,
+      )
+    ) {
       return;
     }
     this._listeners.push({ type: key, src: listener, fn, once: !!opts.once, handler: false });
     this._syncActive();
-    signal?.addEventListener?.("abort", () => this.removeEventListener(key, listener), { once: true });
+    signal?.addEventListener?.("abort", () => this.removeEventListener(key, listener), {
+      once: true,
+    });
   }
 
   removeEventListener(type: string, listener: unknown): void {
@@ -993,7 +1003,8 @@ class WorkerBroadcastChannel extends EventTarget {
   postMessage(message?: unknown): void {
     if (arguments.length === 0) {
       throw new TypeError(
-        "Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.",
+        "Failed to execute 'postMessage' on 'BroadcastChannel': " +
+          "1 argument required, but only 0 present.",
       );
     }
     if (this._closed) {
@@ -1142,15 +1153,23 @@ class WorkerFileReader extends EventTarget {
     }
     if (!fn) return;
     const opts: { once?: unknown; signal?: unknown } =
-      options && typeof options === "object" ? (options as { once?: unknown; signal?: unknown }) : {};
+      options && typeof options === "object"
+        ? (options as { once?: unknown; signal?: unknown })
+        : {};
     const signal = opts.signal instanceof AbortSignal ? opts.signal : undefined;
     if (signal?.aborted) return;
     const key = String(type);
-    if (this._listeners.some((entry) => !entry.handler && entry.type === key && entry.src === listener)) {
+    if (
+      this._listeners.some(
+        (entry) => !entry.handler && entry.type === key && entry.src === listener,
+      )
+    ) {
       return;
     }
     this._listeners.push({ type: key, src: listener, fn, once: !!opts.once, handler: false });
-    signal?.addEventListener?.("abort", () => this.removeEventListener(key, listener), { once: true });
+    signal?.addEventListener?.("abort", () => this.removeEventListener(key, listener), {
+      once: true,
+    });
   }
 
   removeEventListener(type: string, listener: unknown): void {
@@ -1206,11 +1225,11 @@ class WorkerFileReader extends EventTarget {
     this._dispatch(event);
   }
 
-  private _finishRead(): void {
+  private _finishRead(checkIdle = true): void {
     if (!this._inFlight) return;
     this._inFlight = false;
     activeFileReads = Math.max(0, activeFileReads - 1);
-    scheduleIdleCloseCheck();
+    if (checkIdle) scheduleIdleCloseCheck();
   }
 
   private _read(
@@ -1225,7 +1244,9 @@ class WorkerFileReader extends EventTarget {
       );
     }
     if (!(blob instanceof Blob)) {
-      throw new TypeError("Failed to execute read on 'FileReader': parameter 1 is not of type 'Blob'.");
+      throw new TypeError(
+        "Failed to execute read on 'FileReader': parameter 1 is not of type 'Blob'.",
+      );
     }
     const gen = ++this._gen;
     this.readyState = 1;
@@ -1275,14 +1296,15 @@ class WorkerFileReader extends EventTarget {
         later(() => {
           this.result = value;
           this.readyState = 2;
+          this._finishRead(false);
           this._fire("progress", {
             lengthComputable: true,
             loaded: bytes.length,
             total: bytes.length,
           });
-          this._fire("load");
-          this._fire("loadend");
-          this._finishRead();
+          if (this._gen === gen) this._fire("load");
+          if (this._gen === gen) this._fire("loadend");
+          scheduleIdleCloseCheck();
         });
       })
       .catch((error: unknown) => {
@@ -1290,9 +1312,10 @@ class WorkerFileReader extends EventTarget {
         later(() => {
           this.error = error;
           this.readyState = 2;
+          this._finishRead(false);
           this._fire("error");
-          this._fire("loadend");
-          this._finishRead();
+          if (this._gen === gen) this._fire("loadend");
+          scheduleIdleCloseCheck();
         });
       });
   }
@@ -1319,12 +1342,13 @@ class WorkerFileReader extends EventTarget {
       return;
     }
     if (this.readyState === 2) return;
-    this._gen += 1;
+    const abortGen = ++this._gen;
     this.readyState = 2;
     this.result = null;
+    this._finishRead(false);
     this._fire("abort");
-    this._fire("loadend");
-    this._finishRead();
+    if (this._gen === abortGen) this._fire("loadend");
+    scheduleIdleCloseCheck();
   }
 }
 

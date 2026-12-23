@@ -35,6 +35,7 @@ import {
   MAX_LEASED_PENDING_WORKER_MESSAGES,
   MAX_PENDING_WORKER_MESSAGES,
   MAX_TOTAL_PENDING_WORKER_MESSAGES,
+  relayBroadcastChannel,
 } from "../src/cdp/dedicated-workers.ts";
 import {
   DynamicWorkerBudget,
@@ -72,6 +73,7 @@ function setup(env: Record<string, string> = {}) {
   budget.acquire("pageScript");
   budget.acquire("renderer");
   const workers = new DedicatedWorkers(budget, () => {});
+  const page = fakeStub();
   // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- only worker-owner fields are set.
   const target = {
     targetId: "t1",
@@ -79,12 +81,16 @@ function setup(env: Record<string, string> = {}) {
     browserContextId: undefined,
     extraHeaders: {},
     userAgentOverride: "",
+    pageScript: page.stub,
+    pageScriptUrl: PAGE,
+    frames: new Map(),
   } as unknown as TargetState;
   const ctx = {
     browser: {
       wsClosing: false,
       isolateCapOverrides: undefined,
       sandboxOutbound: {},
+      dedicatedWorkers: workers,
       targets: new Map([["t1", target]]),
     },
     env: { LOADER: {}, ...env },
@@ -92,7 +98,6 @@ function setup(env: Record<string, string> = {}) {
     connectionId: "c1",
     client: testClient(),
   } as DispatchCtx;
-  const page = fakeStub();
   const owner = workers.ownerFor(target, "t1", page.stub, PAGE, "l1", PAGE_ORIGIN);
   const create = (workerId: number, own = owner, url = "blob:https://example.test/1") =>
     workers.handle(ctx, own, "kitesurf.workerCreate", {
@@ -394,17 +399,18 @@ describe("DedicatedWorkers", () => {
     expect(delivered[0]).toMatchObject({ workerId: 1, type: "error" });
   });
 
-  it("relays BroadcastChannel across page and worker isolates for matching tuple origins only", async () => {
-    const { workers, create, ctx, owner, broadcasts } = setup();
+  it("relays BroadcastChannel across isolates for matching tuple origins only", async () => {
+    const { create, ctx, owner, broadcasts } = setup();
     create(1);
     create(2, owner, "data:text/javascript,postMessage(1)");
     await settle();
 
-    workers.relayBroadcastChannel(ctx, {
+    relayBroadcastChannel(ctx, {
+      browserContextId: owner.target.browserContextId,
       name: "ch",
       origin: PAGE_ORIGIN,
       data: "from-page",
-      excludeOwner: owner,
+      excludeStub: owner.stub,
     });
     expect(spawned[0]!.deliverBroadcastMessage).toHaveBeenCalledWith({
       name: "ch",
@@ -413,6 +419,7 @@ describe("DedicatedWorkers", () => {
     });
     // Opaque data: worker does not receive tuple-origin broadcasts.
     expect(spawned[1]!.deliverBroadcastMessage).not.toHaveBeenCalled();
+    expect(broadcasts).toHaveLength(0);
 
     // Worker-originated broadcast reaches page owner and other same-origin workers, not sender.
     spawned[0]!.opts.onUpstream({

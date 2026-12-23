@@ -547,8 +547,18 @@ export class WorkerSessionHandle extends RpcTarget implements RetainedWorkerSess
       .then(asDataReply);
   }
 
-  deliverMessage(data: unknown): Promise<void> {
-    return this.calls.forward(() => liveChild(this.child, "Worker session").deliverMessage(data));
+  deliverMessage(data: unknown, options?: { includeUserActivation?: boolean }): Promise<void> {
+    return this.calls.forward(() => {
+      const child = liveChild(this.child, "Worker session");
+      return options ? child.deliverMessage(data, options) : child.deliverMessage(data);
+    });
+  }
+
+  deliverBroadcastMessage(params: { name: string; origin: string; data: unknown }): Promise<void> {
+    return this.calls.forward(() => {
+      const child = liveChild(this.child, "Worker session");
+      return child.deliverBroadcastMessage ? child.deliverBroadcastMessage(params) : undefined;
+    });
   }
 
   close(): Promise<void> {

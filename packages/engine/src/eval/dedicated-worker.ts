@@ -250,9 +250,7 @@ export function spawnDedicatedWorker(
     },
     async deliverMessage(data, options) {
       const session = await sessionReady;
-      const call = options
-        ? session.deliverMessage(data, options)
-        : session.deliverMessage(data);
+      const call = options ? session.deliverMessage(data, options) : session.deliverMessage(data);
       await call.catch((err: unknown) => {
         noteFailure(err);
         throw err;

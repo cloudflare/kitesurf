@@ -21681,11 +21681,11 @@
     "reason": "webmessaging: postMessage overloads + structured clone + port transfer"
   },
   "/webmessaging/MessageEvent-trusted.any.html": {
-    "expected": "TIMEOUT",
+    "expected": "PASS",
     "reason": null
   },
   "/webmessaging/MessageEvent-trusted.window.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webmessaging/MessageEvent.any.html": {
@@ -21717,7 +21717,7 @@
     "expected": "PASS"
   },
   "/webmessaging/broadcastchannel/blobs.html": {
-    "expected": "TIMEOUT",
+    "expected": "PASS",
     "reason": null
   },
   "/webmessaging/broadcastchannel/cross-origin.html": {
@@ -21807,7 +21807,7 @@
     "reason": null
   },
   "/webmessaging/message-channels/user-activation.tentative.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webmessaging/message-channels/worker-post-after-close.any.html": {
@@ -21843,7 +21843,7 @@
     "reason": "Times out on main and in 3/3 local runs."
   },
   "/webmessaging/postMessage_ArrayBuffer.sub.htm": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webmessaging/postMessage_CryptoKey_insecure.sub.html": {
@@ -21851,7 +21851,7 @@
     "reason": null
   },
   "/webmessaging/postMessage_Date.sub.htm": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webmessaging/postMessage_Document.htm": {
@@ -21859,7 +21859,7 @@
     "reason": null
   },
   "/webmessaging/postMessage_Function.htm": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webmessaging/postMessage_MessagePorts_sorigin.htm": {
@@ -22012,11 +22012,11 @@
     "reason": null
   },
   "/webmessaging/with-ports/017.html": {
-    "expected": "TIMEOUT",
+    "expected": "PASS",
     "reason": null
   },
   "/webmessaging/with-ports/018.html": {
-    "expected": "TIMEOUT",
+    "expected": "PASS",
     "reason": null
   },
   "/webmessaging/with-ports/019.html": {
@@ -22111,11 +22111,11 @@
     "reason": null
   },
   "/webmessaging/without-ports/017.html": {
-    "expected": "TIMEOUT",
+    "expected": "PASS",
     "reason": null
   },
   "/webmessaging/without-ports/018.html": {
-    "expected": "TIMEOUT",
+    "expected": "PASS",
     "reason": null
   },
   "/webmessaging/without-ports/019-1.html": {
@@ -22166,7 +22166,7 @@
     "reason": "webmessaging: postMessage overloads + structured clone + port transfer"
   },
   "/webmessaging/worker_postMessage_user_activation.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/workers/Worker-structure-message.html": {
@@ -39700,11 +39700,11 @@
     "reason": null
   },
   "/FileAPI/reading-data-section/FileReader-event-handler-attributes.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/FileReader-multiple-reads.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_abort.any.worker.html": {
@@ -39712,7 +39712,7 @@
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_error.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_events.any.worker.html": {
@@ -39736,7 +39736,7 @@
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_readystate.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_result.any.worker.html": {
@@ -42225,7 +42225,7 @@
     "reason": null
   },
   "/webmessaging/Channel_postMessage_Blob.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webmessaging/Channel_postMessage_DataCloneErr.any.worker.html": {
@@ -42281,11 +42281,11 @@
     "reason": null
   },
   "/webmessaging/broadcastchannel/basics.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webmessaging/broadcastchannel/interface.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webmessaging/message-channels/basics.any.worker.html": {
@@ -42309,7 +42309,7 @@
     "reason": null
   },
   "/webmessaging/message-channels/user-activation.tentative.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webmessaging/message-channels/worker-post-after-close.any.worker.html": {
