@@ -557,6 +557,17 @@ impl Sweep<'_, '_> {
         used: Used,
         space: &ConstraintSpace,
     ) -> Result<u32, String> {
+        self.nested_space(node, style, parent, used, space)
+    }
+
+    pub(in crate::sweep) fn nested_space(
+        &mut self,
+        node: NodeId,
+        style: u32,
+        parent: u32,
+        used: Used,
+        space: &ConstraintSpace,
+    ) -> Result<u32, String> {
         self.work.roots.push(space.clone());
         let result = self.nested(node, style, parent, used);
         self.work.roots.pop();

@@ -18,6 +18,7 @@ use super::record::{
 };
 use super::replaced;
 use super::styles::Role;
+use super::walk::nested::Mark;
 use super::walk::Sweep;
 use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, OofStaticPosition};
@@ -27,6 +28,10 @@ use crate::fragment::{FragmentTree, LayoutCache};
 use crate::geometry::{Direction, LogicalPoint, PhysicalRect, PhysicalSize, WritingMode};
 use crate::style_extract::{BoxStyle, DisplayMode, PositionKind, TextAlign};
 use crate::BoxId;
+
+fn same_bits(inline: f32, block: Option<f32>, other: f32, other_block: Option<f32>) -> bool {
+    inline.to_bits() == other.to_bits() && block.map(f32::to_bits) == other_block.map(f32::to_bits)
+}
 
 fn refusal_key(reason: Refusal) -> &'static str {
     match reason {
@@ -69,6 +74,7 @@ fn positioned_space(
     space
 }
 
+#[derive(Clone, Copy)]
 struct OldProbe {
     size: PhysicalSize,
     first: Option<f32>,
@@ -94,6 +100,15 @@ fn probe_old(sweep: &mut Sweep<'_, '_>, id: BoxId, space: &ConstraintSpace) -> O
     })
 }
 
+#[derive(Clone, Copy)]
+struct Kept {
+    start: Mark,
+    record: u32,
+    inline: f32,
+    block: Option<f32>,
+    out_of_flow: usize,
+}
+
 struct Answers<'s, 'a, 'r> {
     sweep: &'s mut Sweep<'a, 'r>,
     node: NodeId,
@@ -101,6 +116,8 @@ struct Answers<'s, 'a, 'r> {
     style: &'s BoxStyle,
     cb: PhysicalRect,
     parent: u32,
+    kept: Option<Kept>,
+    probe: Option<(f32, Option<f32>, Option<OldProbe>)>,
 }
 
 impl Sizes for Answers<'_, '_, '_> {
@@ -117,9 +134,14 @@ impl Sizes for Answers<'_, '_, '_> {
     }
 
     fn at(&mut self, inline: f32, block: Option<f32>) -> PhysicalSize {
+        if let Some(kept) = self.kept.take() {
+            self.sweep.records.rollback(kept.start);
+        }
         let used = used_for(self.style, self.cb, inline, block);
         let start = self.sweep.records.mark();
+        let out_of_flow = self.sweep.records.positioned.len();
         let paragraphs = self.sweep.records.paragraphs.len();
+        let space = positioned_space(self.cb, self.style, inline, block);
         let (trial, incomplete) = (self.sweep.work.trial, self.sweep.work.incomplete);
         self.sweep.work.trial = true;
         self.sweep.work.incomplete = false;
@@ -127,10 +149,10 @@ impl Sizes for Answers<'_, '_, '_> {
             Err("depth".to_string())
         } else {
             self.sweep
-                .nested(self.node, self.style_id, self.parent, used)
+                .nested_space(self.node, self.style_id, self.parent, used, &space)
         };
         self.sweep.work.trial = trial;
-        self.sweep.work.incomplete = incomplete;
+        let complete = !std::mem::replace(&mut self.sweep.work.incomplete, incomplete);
         if let Ok(record) = result {
             let size = self
                 .sweep
@@ -142,6 +164,16 @@ impl Sizes for Answers<'_, '_, '_> {
                     height: root.height,
                 })
                 .unwrap_or_default();
+            if complete {
+                self.kept = Some(Kept {
+                    start,
+                    record,
+                    inline,
+                    block,
+                    out_of_flow,
+                });
+                return size;
+            }
             let has_lines = self.sweep.records.paragraphs.len() > paragraphs;
             self.sweep.records.rollback(start);
             if !has_lines {
@@ -150,13 +182,28 @@ impl Sizes for Answers<'_, '_, '_> {
         } else {
             self.sweep.records.rollback(start);
         }
-        let space = positioned_space(self.cb, self.style, inline, block);
-        let Some(id) = self.sweep.islands.layout.box_id(self.node) else {
-            return PhysicalSize::default();
-        };
-        probe_old(self.sweep, id, &space)
+        self.old_probe(inline, block)
             .map(|probed| probed.size)
             .unwrap_or_default()
+    }
+}
+
+impl Answers<'_, '_, '_> {
+    fn old_probe(&mut self, inline: f32, block: Option<f32>) -> Option<OldProbe> {
+        if let Some((i, b, probed)) = self.probe {
+            if same_bits(i, b, inline, block) {
+                return probed;
+            }
+        }
+        let space = positioned_space(self.cb, self.style, inline, block);
+        let probed = self
+            .sweep
+            .islands
+            .layout
+            .box_id(self.node)
+            .and_then(|id| probe_old(self.sweep, id, &space));
+        self.probe = Some((inline, block, probed));
+        probed
     }
 }
 
@@ -572,7 +619,7 @@ impl Sweep<'_, '_> {
             cb_inline_or_split: inline_cb,
             multicol,
         };
-        let result = {
+        let (result, kept, probe) = {
             let mut answers = Answers {
                 sweep: self,
                 node,
@@ -580,8 +627,11 @@ impl Sweep<'_, '_> {
                 style: &style,
                 cb,
                 parent: cb_record,
+                kept: None,
+                probe: None,
             };
-            place(&input, &mut answers)
+            let result = place(&input, &mut answers);
+            (result, answers.kept, answers.probe)
         };
         match result {
             Err(reason) => self.refuse(cb_record, node, refusal_key(reason), Some(&style)),
@@ -592,13 +642,32 @@ impl Sweep<'_, '_> {
                     self.push_replaced_positioned(cb_record, node, style_id, &style, cb, output);
                     return;
                 }
+                let probed = probe
+                    .and_then(|(i, b, p)| same_bits(i, b, output.inline, output.block).then_some(p))
+                    .flatten();
+                if let Some(k) = kept {
+                    let matches = same_bits(k.inline, k.block, output.inline, output.block);
+                    if matches && self.records.positioned.len() == k.out_of_flow {
+                        self.set_positioned_root(k.record, x, y, &output);
+                        return;
+                    }
+                    self.records.rollback(k.start);
+                    if matches {
+                        self.records
+                            .stats
+                            .leaf("positioned:innards:positioned".to_string());
+                        self.push_leaf_positioned(cb_record, node, &style, cb, output, probed);
+                        return;
+                    }
+                }
                 let used = used_for(&style, cb, output.inline, output.block);
+                let space = positioned_space(cb, &style, output.inline, output.block);
                 let start = self.records.mark();
                 let out_of_flow = self.records.positioned.len();
                 let result = if self.depth >= 63 {
                     Err("depth".to_string())
                 } else {
-                    self.nested(node, style_id, cb_record, used)
+                    self.nested_space(node, style_id, cb_record, used, &space)
                 };
                 let refused = self.records.positioned.len() != out_of_flow;
                 match result {
@@ -607,22 +676,14 @@ impl Sweep<'_, '_> {
                         self.records
                             .stats
                             .leaf("positioned:innards:positioned".to_string());
-                        self.push_leaf_positioned(cb_record, node, &style, cb, output);
+                        self.push_leaf_positioned(cb_record, node, &style, cb, output, probed);
                     }
-                    Ok(record) => {
-                        if let Some(root) = self.records.blocks.get_mut(record) {
-                            root.x = x;
-                            root.y = y;
-                            root.margin_top = output.margins[0];
-                            root.margin_bottom = output.margins[2];
-                            root.flags |= RECORD_POSITIONED;
-                        }
-                    }
+                    Ok(record) => self.set_positioned_root(record, x, y, &output),
                     Err(reason) => {
                         self.records
                             .stats
                             .leaf(format!("positioned:innards:{reason}"));
-                        self.push_leaf_positioned(cb_record, node, &style, cb, output);
+                        self.push_leaf_positioned(cb_record, node, &style, cb, output, probed);
                     }
                 }
             }
@@ -673,6 +734,22 @@ impl Sweep<'_, '_> {
         });
     }
 
+    fn set_positioned_root(
+        &mut self,
+        record: u32,
+        x: f32,
+        y: f32,
+        output: &super::positioned::Output,
+    ) {
+        if let Some(root) = self.records.blocks.get_mut(record) {
+            root.x = x;
+            root.y = y;
+            root.margin_top = output.margins[0];
+            root.margin_bottom = output.margins[2];
+            root.flags |= RECORD_POSITIONED;
+        }
+    }
+
     fn push_leaf_positioned(
         &mut self,
         cb_record: u32,
@@ -680,18 +757,20 @@ impl Sweep<'_, '_> {
         style: &BoxStyle,
         cb: PhysicalRect,
         output: super::positioned::Output,
+        probed: Option<OldProbe>,
     ) {
         let (x, y) = (cb.x + output.rect.x, cb.y + output.rect.y);
         let size = PhysicalSize {
             width: output.rect.width,
             height: output.rect.height,
         };
-        let space = positioned_space(cb, style, output.inline, output.block);
-        let probed = self
-            .islands
-            .layout
-            .box_id(node)
-            .and_then(|id| probe_old(self, id, &space));
+        let probed = probed.or_else(|| {
+            let space = positioned_space(cb, style, output.inline, output.block);
+            self.islands
+                .layout
+                .box_id(node)
+                .and_then(|id| probe_old(self, id, &space))
+        });
         let (first, last) = probed.map_or((None, None), |p| (p.first, p.last));
         let end = self.records.blocks.len() + 1;
         self.records.blocks.push(BlockRecord {
