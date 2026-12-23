@@ -27,12 +27,12 @@ use style::servo_arc::Arc as ServoArc;
 use wave_text::fonts::FontStyle;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
-use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
+use wave_layout::fragment::{LineBox, LineItem};
 use wave_layout::geometry::{
     snap_to_pixel, Direction, LogicalEdges, PhysicalEdges, PhysicalPoint, PhysicalRect,
     PhysicalSize, WritingMode,
 };
-use wave_layout::view::LayoutView;
+use wave_layout::view::{LayoutView, Piece, Rounded};
 use wave_layout::BoxId;
 
 /// Hard per-axis tile cap for repeating background images.
@@ -670,8 +670,8 @@ impl LinePaintContext<'_> {
 #[allow(clippy::too_many_arguments)]
 pub fn paint_line_boxes<S: PaintSink>(
     sink: &mut S,
-    tree: &FragmentTree,
-    frag: &Fragment,
+    view: LayoutView,
+    piece: Piece,
     abs_origin: PhysicalPoint,
     text_color: Rgba8,
     opacity: f32,
@@ -680,7 +680,7 @@ pub fn paint_line_boxes<S: PaintSink>(
 ) {
     let ctx = LinePaintContext {
         doc: None,
-        frag_node: frag.node_id,
+        frag_node: view.node(piece),
         abs_origin,
         text_color,
         opacity,
@@ -692,7 +692,7 @@ pub fn paint_line_boxes<S: PaintSink>(
         selection: None,
     };
     let mut layer_budget = crate::DEFAULT_MAX_LAYERS as usize;
-    paint_line_boxes_with_context(sink, tree, frag, &ctx, &mut layer_budget, glyph_scratch);
+    paint_line_boxes_with_context(sink, view, piece, &ctx, &mut layer_budget, glyph_scratch);
 }
 
 /// Paint line boxes with document-backed per-run colors, decorations, and spans.
@@ -888,7 +888,7 @@ fn font_bounds_cached(
 
 fn text_run_geometry_bounds(
     ctx: &LinePaintContext<'_>,
-    tree: &FragmentTree,
+    view: LayoutView,
     line: &LineBox,
     item: &LineItem,
     cache: &mut LineCullCache,
@@ -910,7 +910,7 @@ fn text_run_geometry_bounds(
     let mut bounds = text_run_rect(ctx, line, item);
     let start = *glyph_start as usize;
     let end = start.checked_add(*glyph_len as usize)?;
-    let glyphs = tree.glyphs().get(start..end).unwrap_or(&[]);
+    let glyphs = view.glyphs().get(start..end).unwrap_or(&[]);
     if !glyphs.is_empty() {
         let (mut total, mut min_x, mut max_x) = (0.0_f32, f32::INFINITY, f32::NEG_INFINITY);
         let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -1027,7 +1027,7 @@ fn decoration_cull_reach(
 fn line_is_outside<S: PaintSink>(
     sink: &S,
     ctx: &LinePaintContext<'_>,
-    tree: &FragmentTree,
+    view: LayoutView,
     line: &LineBox,
     items: &[LineItem],
     cache: &mut LineCullCache,
@@ -1048,7 +1048,7 @@ fn line_is_outside<S: PaintSink>(
     for item in items {
         match item {
             LineItem::TextRun { .. } if !item.is_newline() => {
-                let Some(bounds) = text_run_geometry_bounds(ctx, tree, line, item, cache) else {
+                let Some(bounds) = text_run_geometry_bounds(ctx, view, line, item, cache) else {
                     return false;
                 };
                 geometry = union_rect(geometry, bounds);
@@ -1092,20 +1092,23 @@ fn line_is_outside<S: PaintSink>(
 
 pub fn paint_line_boxes_with_context<S: PaintSink>(
     sink: &mut S,
-    tree: &FragmentTree,
-    frag: &Fragment,
+    view: LayoutView,
+    fragment: Piece,
     ctx: &LinePaintContext<'_>,
     layer_budget: &mut usize,
     glyph_scratch: &mut Vec<PaintGlyph>,
 ) {
+    let Some(frag_box_id) = view.box_id(fragment) else {
+        return;
+    };
+    let frag_node = view.node(fragment);
     let opacity = ctx.opacity.clamp(0.0, 1.0);
     let mut last_generated = None;
     let (wants_text, mut last_source) = (sink.wants_text_run_hint(), None);
     let mut decorations: Vec<(usize, usize)> = Vec::new();
     let mut cull_cache = LineCullCache::default();
-    for line in tree.lines_for(frag) {
-        let items = tree.line_items(line);
-        if line_is_outside(sink, ctx, tree, line, items, &mut cull_cache) {
+    for (line, items) in view.lines_with_items(fragment) {
+        if line_is_outside(sink, ctx, view, line, items, &mut cull_cache) {
             continue;
         }
         decorations.clear();
@@ -1142,8 +1145,8 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                     paint_pseudo_inline_box(
                         sink,
                         ctx,
-                        tree,
-                        frag,
+                        view,
+                        fragment,
                         items,
                         line,
                         &pseudo,
@@ -1161,13 +1164,15 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                 let ancestor_opacity = inline_ancestor_opacity(ctx, parent);
                 let alpha = (*item_opacity * ancestor_opacity * opacity).clamp(0.0, 1.0);
                 paint_with_inline_effects(sink, &effects, layer_budget, |sink| {
-                    paint_inline_decoration(sink, ctx, tree, frag, *node_id, target, alpha, piece);
+                    paint_inline_decoration(
+                        sink, ctx, view, fragment, *node_id, target, alpha, piece,
+                    );
                 });
             }
         }
         for item in items {
             if matches!(item, LineItem::TextRun { .. }) && !item.is_newline() {
-                let generated = generated_text_for(ctx, frag, item, &mut last_generated);
+                let generated = generated_text_for(ctx, frag_box_id, item, &mut last_generated);
                 if let Some(style) = resolve_text_run_style(ctx, generated, item) {
                     let effects = text_run_effects(ctx, items, line, item, generated);
                     let inline_pseudo = generated.filter(|text| !text.owns_fragment);
@@ -1179,8 +1184,9 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                         }
                         paint_text_run(
                             sink,
-                            tree,
-                            frag,
+                            view,
+                            fragment,
+                            frag_node,
                             items,
                             line,
                             item,
@@ -1560,14 +1566,14 @@ fn inline_has_background_image(cv: &ComputedValues) -> bool {
 /// a long paragraph can have thousands of pieces.
 fn inline_piece_total(
     ctx: &LinePaintContext<'_>,
-    tree: &FragmentTree,
-    frag: &Fragment,
+    view: LayoutView,
+    piece: Piece,
     owner: InlineBoxKey,
 ) -> PhysicalSize {
     let totals = ctx.inline_piece_totals.get_or_init(|| {
         let mut totals: HashMap<InlineBoxKey, PhysicalSize> = HashMap::new();
-        let lines = tree.lines_for(frag).iter();
-        for item in lines.flat_map(|line| tree.line_items(line)) {
+        let lines = view.lines_with_items(piece);
+        for item in lines.flat_map(|(_, items)| items) {
             let LineItem::InlineBoxDecoration {
                 node_id,
                 generated_by,
@@ -1728,8 +1734,8 @@ fn paint_inline_inset_shadows<S: PaintSink>(
 fn paint_inline_decoration<S: PaintSink>(
     sink: &mut S,
     ctx: &LinePaintContext<'_>,
-    tree: &FragmentTree,
-    frag: &Fragment,
+    view: LayoutView,
+    fragment: Piece,
     node_id: Option<NodeId>,
     target: PhysicalRect,
     alpha: f32,
@@ -1741,8 +1747,8 @@ fn paint_inline_decoration<S: PaintSink>(
                 paint_inline_box(
                     sink,
                     ctx,
-                    tree,
-                    frag,
+                    view,
+                    fragment,
                     cv,
                     element,
                     Some(element),
@@ -1775,8 +1781,8 @@ fn paint_inline_decoration<S: PaintSink>(
 fn paint_pseudo_inline_box<S: PaintSink>(
     sink: &mut S,
     ctx: &LinePaintContext<'_>,
-    tree: &FragmentTree,
-    frag: &Fragment,
+    view: LayoutView,
+    fragment: Piece,
     items: &[LineItem],
     line: &LineBox,
     pseudo: &PseudoBox,
@@ -1808,8 +1814,8 @@ fn paint_pseudo_inline_box<S: PaintSink>(
         paint_inline_box(
             sink,
             ctx,
-            tree,
-            frag,
+            view,
+            fragment,
             cv,
             origin,
             None,
@@ -1828,8 +1834,8 @@ fn paint_pseudo_inline_box<S: PaintSink>(
 fn paint_inline_box<S: PaintSink>(
     sink: &mut S,
     ctx: &LinePaintContext<'_>,
-    tree: &FragmentTree,
-    frag: &Fragment,
+    view: LayoutView,
+    fragment: Piece,
     cv: &ComputedValues,
     element: NodeId,
     part: Option<NodeId>,
@@ -1863,7 +1869,7 @@ fn paint_inline_box<S: PaintSink>(
         || edges.cut.bottom > 0.0
         || edges.cut.left > 0.0;
     let area = (cut && inline_has_background_image(cv)).then(|| {
-        let total = inline_piece_total(ctx, tree, frag, (part, generated_by));
+        let total = inline_piece_total(ctx, view, fragment, (part, generated_by));
         inline_background_area(cv, target, piece.before, total)
     });
     // The whole box, which positions the image, has both ends.
@@ -2045,7 +2051,7 @@ struct GeneratedText {
 
 fn resolve_generated_text(
     ctx: &LinePaintContext<'_>,
-    frag: &Fragment,
+    frag_box_id: BoxId,
     box_id: BoxId,
 ) -> Option<GeneratedText> {
     let provider = ctx.provider?;
@@ -2055,7 +2061,7 @@ fn resolve_generated_text(
         style: source.style(ctx.doc?),
         is_marker: source.pseudo.is_marker(),
         is_first_line: source.pseudo.is_first_line(),
-        owns_fragment: provider.generating_pseudo(frag.box_id) == Some(source),
+        owns_fragment: provider.generating_pseudo(frag_box_id) == Some(source),
     })
 }
 
@@ -2063,7 +2069,7 @@ fn resolve_generated_text(
 /// `::first-letter` costs a cascade, and one box yields a run per font and per line.
 fn generated_text_for<'a>(
     ctx: &LinePaintContext<'_>,
-    frag: &Fragment,
+    frag_box_id: BoxId,
     item: &LineItem,
     last: &'a mut Option<(BoxId, Option<GeneratedText>)>,
 ) -> Option<&'a GeneratedText> {
@@ -2075,10 +2081,10 @@ fn generated_text_for<'a>(
     else {
         return None;
     };
-    let own_line = node_id.is_none().then_some(frag.box_id);
+    let own_line = node_id.is_none().then_some(frag_box_id);
     let box_id = generated_by.or(own_line)?;
     if last.as_ref().is_none_or(|(id, _)| *id != box_id) {
-        *last = Some((box_id, resolve_generated_text(ctx, frag, box_id)));
+        *last = Some((box_id, resolve_generated_text(ctx, frag_box_id, box_id)));
     }
     last.as_ref()?.1.as_ref()
 }
@@ -2319,15 +2325,16 @@ struct TextClipBoxes {
 }
 
 impl TextClipBoxes {
-    fn of_fragment(ctx: &LinePaintContext<'_>, tree: &FragmentTree, frag: &Fragment) -> Self {
+    fn of_fragment(ctx: &LinePaintContext<'_>, view: LayoutView, fragment: Piece) -> Option<Self> {
+        let Rounded(border_box) = view.border_box(fragment)?;
+        let edges = view.edges(fragment)?;
+        let (border, padding) = (edges.border, edges.padding);
         let border_rect = PhysicalRect {
             x: ctx.abs_origin.x,
             y: ctx.abs_origin.y,
-            width: frag.border_rect.width,
-            height: frag.border_rect.height,
+            width: border_box.width,
+            height: border_box.height,
         };
-        let border = frag.border(tree);
-        let padding = frag.padding(tree);
         let padding_rect = PhysicalRect {
             x: border_rect.x + border.left,
             y: border_rect.y + border.top,
@@ -2340,13 +2347,13 @@ impl TextClipBoxes {
             width: (padding_rect.width - padding.left - padding.right).max(0.0),
             height: (padding_rect.height - padding.top - padding.bottom).max(0.0),
         };
-        Self {
+        Some(Self {
             border_rect,
             padding_rect,
             content_rect,
             border,
             padding,
-        }
+        })
     }
 
     fn of_inline(target: PhysicalRect, cv: &ComputedValues) -> Self {
@@ -2388,8 +2395,9 @@ fn text_clip_layers(
 
 fn text_clip_background(
     ctx: &LinePaintContext<'_>,
-    tree: &FragmentTree,
-    frag: &Fragment,
+    view: LayoutView,
+    fragment: Piece,
+    frag_node: Option<NodeId>,
     items: &[LineItem],
     line: &LineBox,
     item: &LineItem,
@@ -2406,7 +2414,7 @@ fn text_clip_background(
     let doc = ctx.doc?;
     if let Some((text, cv)) = generated.and_then(|text| Some((text, text.style.as_deref()?))) {
         let boxes = if text.owns_fragment {
-            TextClipBoxes::of_fragment(ctx, tree, frag)
+            TextClipBoxes::of_fragment(ctx, view, fragment)?
         } else {
             let run = text_run_rect(ctx, line, item);
             let mut target = line_bounds(ctx, line).unwrap_or(run);
@@ -2422,8 +2430,8 @@ fn text_clip_background(
     }
     let element = resolve_box_element(doc, node_id.or(ctx.frag_node)?)?;
     doc.with_computed_style(element, |cv| {
-        let boxes = if ctx.frag_node == Some(element) && frag.node_id == Some(element) {
-            TextClipBoxes::of_fragment(ctx, tree, frag)
+        let boxes = if ctx.frag_node == Some(element) && frag_node == Some(element) {
+            TextClipBoxes::of_fragment(ctx, view, fragment)?
         } else {
             let target = inline_decoration_rect(items, element, ctx.abs_origin)
                 .or_else(|| line_bounds(ctx, line))
@@ -2438,8 +2446,9 @@ fn text_clip_background(
 #[allow(clippy::too_many_arguments)]
 fn paint_text_run<S: PaintSink>(
     sink: &mut S,
-    tree: &FragmentTree,
-    frag: &Fragment,
+    view: LayoutView,
+    fragment: Piece,
+    frag_node: Option<NodeId>,
     items: &[LineItem],
     line: &LineBox,
     item: &LineItem,
@@ -2468,7 +2477,7 @@ fn paint_text_run<S: PaintSink>(
     };
     let start = *glyph_start as usize;
     let end = start.saturating_add(*glyph_len as usize);
-    let source = tree.glyphs().get(start..end).unwrap_or(&[]);
+    let source = view.glyphs().get(start..end).unwrap_or(&[]);
     let vert = *is_vertical;
     let (bx, by) = if vert {
         (
@@ -2490,7 +2499,6 @@ fn paint_text_run<S: PaintSink>(
         .windows(2)
         .all(|pair| pair[0].cluster <= pair[1].cluster);
     let reverse_source = rtl && ascending && source.len() > 1;
-    let view = LayoutView::for_paint(tree);
     let selected = text.and_then(|text| text.selected_span(view, item));
     glyph_scratch.clear();
     glyph_scratch.reserve(source.len());
@@ -2553,7 +2561,9 @@ fn paint_text_run<S: PaintSink>(
     sink.set_glyph_run_style(Some(style.glyph_style));
     let wants_hint = sink.wants_text_run_hint();
     let text_hint = text.filter(|_| wants_hint).and_then(SourceText::text);
-    if let Some(bg) = text_clip_background(ctx, tree, frag, items, line, item, generated) {
+    if let Some(bg) =
+        text_clip_background(ctx, view, fragment, frag_node, items, line, item, generated)
+    {
         sink.push_layer(BlendModeKind::Normal, 1.0, Some(ClipShape::Rect(bg.bounds)));
         paint_backgrounds(
             sink,
@@ -2991,7 +3001,8 @@ mod tests {
     use style::selector_parser::PseudoElement;
     use wave_dom::{Document, NodeId};
     use wave_layout::box_tree::PseudoSource;
-    use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree, LineBox, LineItem};
+    use wave_layout::fragment::{FragmentInit, FragmentPayload, FragmentTree, LineBox, LineItem};
+    use wave_layout::view::{LayoutView, Piece};
     use wave_layout::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize}; use wave_layout::BoxId;
     use wave_text::shape::ShapedGlyph;
 
@@ -3048,14 +3059,11 @@ mod tests {
     fn assert_rect_close(a: PhysicalRect, e: PhysicalRect) {
         assert_close(a.x, e.x); assert_close(a.y, e.y); assert_close(a.width, e.width); assert_close(a.height, e.height);
     }
-    fn fragment(payload: FragmentPayload) -> Fragment {
-        let mut fragment = Fragment::new(
-            BoxId::from_index(0).expect("box id"),
-            None,
-            PhysicalRect::default(),
-        );
-        fragment.set_payload(payload);
-        fragment
+    fn fragment(tree: &mut FragmentTree, payload: FragmentPayload) -> Piece {
+        let box_id = BoxId::from_index(0).expect("box id");
+        let id = tree.alloc_fragment(FragmentInit::new(box_id, None, PhysicalRect::default()));
+        tree.get_mut(id).expect("fragment").set_payload(payload);
+        LayoutView::for_paint(tree).piece(id)
     }
     fn glyph(id: u32, cluster: u32) -> ShapedGlyph { ShapedGlyph { glyph_id: id, cluster, ..Default::default() } }
     fn line(tree: &mut FragmentTree, baseline: f32, items: &[LineItem]) -> LineBox {
@@ -3185,12 +3193,13 @@ mod tests {
             },
         ];
         let (start, len) = tree.push_lines(lines);
-        let frag = fragment(FragmentPayload::LineRange { start, len });
+        let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
+        let view = LayoutView::for_paint(&tree);
         let spec = TextDecorationSpec { flags: TextDecorationFlags::UNDERLINE | TextDecorationFlags::LINE_THROUGH,
             color: Rgba8::new(255, 0, 0, 255), thickness: 2.0 };
         let mut sink = RecordingSink::default();
         let mut glyph_scratch = Vec::new();
-        paint_line_boxes(&mut sink, &tree, &frag, PhysicalPoint { x: 100.0, y: 200.0 }, Rgba8::new(10, 20, 30, 255), 0.5, Some(spec), &mut glyph_scratch);
+        paint_line_boxes(&mut sink, view, frag, PhysicalPoint { x: 100.0, y: 200.0 }, Rgba8::new(10, 20, 30, 255), 0.5, Some(spec), &mut glyph_scratch);
         assert_eq!(sink.parts, [PaintPartKind::Text, PaintPartKind::TextDecoration, PaintPartKind::Text, PaintPartKind::TextDecoration]);
         assert_eq!(sink.opacities, [0.25]);
         assert_rect_close(sink.fills[0].0, rect(104.0, 203.0, 10.0, 4.0));
@@ -3256,7 +3265,8 @@ mod tests {
             cut_start: false, cut_end: false, before: 0.0,
         }])];
         let (start, len) = tree.push_lines(lines);
-        let frag = fragment(FragmentPayload::LineRange { start, len });
+        let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
+        let view = LayoutView::for_paint(&tree);
         let ctx = LinePaintContext {
             doc: Some(&doc), frag_node: None, abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::new(255, 0, 0, 255), opacity: 1.0, decoration: None,
@@ -3266,7 +3276,7 @@ mod tests {
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
-        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
+        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
         assert!(sink.fills.is_empty());
     }
 
@@ -3300,9 +3310,8 @@ mod tests {
         let provider = PseudoProvider(PseudoSource { origin: heading, pseudo: PseudoElement::Marker, parent: None }, own_box);
         ctx.provider = Some(&provider);
         ctx.frag_node = None;
-        let frag = fragment(FragmentPayload::None);
         let mut last = None;
-        let marker = super::generated_text_for(&ctx, &frag, &run, &mut last);
+        let marker = super::generated_text_for(&ctx, own_box, &run, &mut last);
         let style = super::resolve_text_run_style(&ctx, marker, &run).expect("visible marker");
         assert_close(style.glyph_style.weight, 700.0);
         assert_eq!(style.color, Rgba8::new(0, 128, 0, 255));
@@ -3327,7 +3336,7 @@ mod tests {
             selection: None,
         };
         let mut last = None;
-        let generated = super::generated_text_for(&ctx, &fragment(FragmentPayload::None), &run, &mut last);
+        let generated = super::generated_text_for(&ctx, own_box, &run, &mut last);
         super::resolve_text_run_style(&ctx, generated, &run)
     }
 
@@ -3382,7 +3391,8 @@ mod tests {
         if let LineItem::TextRun { node_id, .. } = &mut run { *node_id = Some(div); }
         let lines = [line(&mut tree, 12.0, &[run])];
         let (start, len) = tree.push_lines(lines);
-        let frag = fragment(FragmentPayload::LineRange { start, len });
+        let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
+        let view = LayoutView::for_paint(&tree);
         let ctx = LinePaintContext {
             doc: Some(&doc), frag_node: Some(div), abs_origin: PhysicalPoint { x: 10.0, y: 20.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
@@ -3392,7 +3402,7 @@ mod tests {
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
-        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
+        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
         assert_eq!(sink.glyph_runs.len(), 2);
         assert_eq!(sink.glyph_runs[0].0, Rgba8::new(255, 0, 0, 255));
         assert_close(sink.glyph_runs[0].1, 35.0);
@@ -3414,7 +3424,8 @@ mod tests {
         if let LineItem::TextRun { node_id, .. } = &mut run { *node_id = Some(inner); }
         let lines = [line(&mut tree, 12.0, &[run])];
         let (start, len) = tree.push_lines(lines);
-        let frag = fragment(FragmentPayload::LineRange { start, len });
+        let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
+        let view = LayoutView::for_paint(&tree);
         let ctx = LinePaintContext {
             doc: Some(&doc), frag_node: Some(inner), abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
@@ -3424,7 +3435,7 @@ mod tests {
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
-        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
+        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
         assert!(sink.parts.contains(&PaintPartKind::TextDecoration));
         assert!(!sink.fills.is_empty());
         let (doc_boundary, abs_inner) = styled_doc(
@@ -3437,7 +3448,8 @@ mod tests {
         if let LineItem::TextRun { node_id, .. } = &mut run { *node_id = Some(abs_inner); }
         let lines = [line(&mut tree, 12.0, &[run])];
         let (start, len) = tree.push_lines(lines);
-        let frag = fragment(FragmentPayload::LineRange { start, len });
+        let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
+        let view = LayoutView::for_paint(&tree);
         let ctx = LinePaintContext {
             doc: Some(&doc_boundary), frag_node: Some(abs_inner), abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
@@ -3447,7 +3459,7 @@ mod tests {
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
-        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
+        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
         assert!(sink.fills.is_empty());
         assert!(!sink.parts.contains(&PaintPartKind::TextDecoration));
     }
@@ -3526,7 +3538,8 @@ mod tests {
             cut_start: false, cut_end: false, before: 0.0,
         }])];
         let (start, len) = tree.push_lines(lines);
-        let frag = fragment(FragmentPayload::LineRange { start, len });
+        let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
+        let view = LayoutView::for_paint(&tree);
         let ctx = LinePaintContext {
             doc: Some(&doc), frag_node: None, abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
@@ -3536,7 +3549,7 @@ mod tests {
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
-        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
+        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
         let (_, gradient_rect) = sink.gradients.iter().find(|(kind, _)| *kind == "linear").expect("fixed gradient");
         assert_close(gradient_rect.width, 100.0);
         assert_close(gradient_rect.height, 100.0);
@@ -3555,7 +3568,8 @@ mod tests {
         if let LineItem::TextRun { node_id, .. } = &mut run { *node_id = Some(inner); }
         let lines = [line(&mut tree, 12.0, &[run])];
         let (start, len) = tree.push_lines(lines);
-        let frag = fragment(FragmentPayload::LineRange { start, len });
+        let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
+        let view = LayoutView::for_paint(&tree);
         let ctx = LinePaintContext {
             doc: Some(&doc), frag_node: None, abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
@@ -3565,7 +3579,7 @@ mod tests {
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
-        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
+        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
         let red = Rgba8::new(255, 0, 0, 255);
         let blue = Rgba8::new(0, 0, 255, 255);
         let red_fills: Vec<_> = sink.fills.iter().filter(|(_, color)| *color == red).collect();
@@ -3588,7 +3602,8 @@ mod tests {
         if let LineItem::TextRun { node_id, .. } = &mut run { *node_id = Some(div); }
         let lines = [line(&mut tree, 12.0, &[run])];
         let (start, len) = tree.push_lines(lines);
-        let frag = fragment(FragmentPayload::LineRange { start, len });
+        let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
+        let view = LayoutView::for_paint(&tree);
         let ctx = LinePaintContext {
             doc: Some(&doc), frag_node: Some(div), abs_origin: PhysicalPoint { x: 10.0, y: 20.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
@@ -3598,7 +3613,7 @@ mod tests {
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
-        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
+        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
         assert_eq!(sink.glyph_runs.len(), 3);
         assert_eq!(sink.glyph_runs[0].0, Rgba8::new(0, 255, 0, 255), "last listed shadow paints first");
         assert_eq!(sink.glyph_runs[1].0, Rgba8::new(255, 0, 0, 255), "first listed shadow paints last");
@@ -3644,7 +3659,8 @@ mod tests {
         if let LineItem::TextRun { node_id, .. } = &mut run { *node_id = Some(text_node); }
         let lines = [line(&mut tree, 16.0, &[run])];
         let (start, len) = tree.push_lines(lines);
-        let frag = fragment(FragmentPayload::LineRange { start, len });
+        let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
+        let view = LayoutView::for_paint(&tree);
         let selection = SelectedTexts::of(&doc);
         let ctx = LinePaintContext {
             doc: Some(&doc), frag_node: Some(p), abs_origin: PhysicalPoint { x: 10.0, y: 20.0 },
@@ -3655,7 +3671,7 @@ mod tests {
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
-        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
+        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
         let color = crate::selected_text::Highlight::DEFAULT.background;
         let highlight = sink.fills.iter().find(|(_, c)| *c == color).expect("highlight rect");
         assert_rect_close(highlight.0, rect(35.0, 20.0, 30.0, 16.0));

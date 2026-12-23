@@ -10,7 +10,9 @@ use wave_dom::NodeId;
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::field_text::FieldText;
 use crate::style_extract::BoxStyle;
-use crate::fragment::{DetailedGridInfo, FragmentGlyph, FragmentPayload, FragmentTree, LineItem};
+use crate::fragment::{
+    ColumnInfo, DetailedGridInfo, FragmentGlyph, FragmentPayload, FragmentTree, LineBox, LineItem,
+};
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::query::{self, RunText, ScrollState};
 use crate::{BoxId, FragmentId, LayoutEngine};
@@ -235,6 +237,18 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
+    pub fn is_table_part(self, piece: Piece) -> bool {
+        self.fragments
+            .get(piece.0)
+            .is_some_and(|fragment| fragment.is_table_part())
+    }
+
+    #[inline]
+    pub fn contains(self, piece: Piece) -> bool {
+        self.fragments.get(piece.0).is_some()
+    }
+
+    #[inline]
     pub fn is_evicted_inline(self, piece: Piece) -> bool {
         self.fragments.get(piece.0).is_some_and(|fragment| {
             matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
@@ -249,6 +263,11 @@ impl<'a> LayoutView<'a> {
     #[inline]
     pub fn has_field(self, node: NodeId) -> bool {
         self.fragments.field_of(node).is_some()
+    }
+
+    #[inline]
+    pub fn field_text(self, piece: Piece) -> Option<&'a FieldText> {
+        self.fragments.field_text(piece.0).map(|text| &**text)
     }
 
     #[inline]
@@ -378,6 +397,15 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
+    pub fn column_info(self, piece: Piece) -> Option<&'a ColumnInfo> {
+        let fragment = self.fragments.get(piece.0)?;
+        let FragmentPayload::Columns(index) = fragment.payload() else {
+            return None;
+        };
+        self.fragments.column_info(index)
+    }
+
+    #[inline]
     pub fn grid_piece(self, node: NodeId) -> Option<Piece> {
         self.fragments
             .fragments_for_node(node)
@@ -398,6 +426,28 @@ impl<'a> LayoutView<'a> {
             return None;
         };
         self.fragments.grid_info(index)
+    }
+
+    /// The line boxes of a piece with their items, for paint.
+    #[inline]
+    pub fn lines_with_items(
+        self,
+        piece: Piece,
+    ) -> impl Iterator<Item = (&'a LineBox, &'a [LineItem])> + 'a {
+        let lines = match self.fragments.get(piece.0) {
+            Some(fragment) => self.fragments.lines_for(fragment),
+            None => &[],
+        };
+        lines
+            .iter()
+            .map(move |line| (line, self.fragments.line_items(line)))
+    }
+
+    #[inline]
+    pub fn has_lines(self, piece: Piece) -> bool {
+        self.fragments
+            .get(piece.0)
+            .is_some_and(|fragment| !self.fragments.lines_for(fragment).is_empty())
     }
 
     #[inline]

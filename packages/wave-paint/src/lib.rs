@@ -25,9 +25,9 @@ use crate::box_styles::{BoxStyles, PseudoBox};
 use wave_dom::element::{FormControlState, ReplacedData};
 use wave_dom::{Document, NodeId};
 use wave_layout::box_tree::PseudoSource;
-use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree};
+use wave_layout::fragment::FragmentTree;
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
-use wave_layout::view::LayoutView;
+use wave_layout::view::{LayoutView, Piece, Rounded};
 
 /// Premultiplied-independent 8-bit RGBA color.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -565,16 +565,17 @@ impl DisplayListBuilder {
         let styles = BoxStyles::new(doc, resources);
         let view = LayoutView::for_paint(fragments);
         let clip_radii = |id: wave_layout::FragmentId| -> [borders_shadows::CornerRadius; 4] {
-            let radii = fragments.get(id).and_then(|frag| {
-                styles.with_style(view, view.piece(id), |cv| {
-                    style_extract::padding_clip_elliptical_radii(cv, frag.border_rect)
+            let piece = view.piece(id);
+            let radii = view.border_box(piece).and_then(|Rounded(border)| {
+                styles.with_style(view, piece, |cv| {
+                    style_extract::padding_clip_elliptical_radii(cv, border)
                 })
             });
             radii.unwrap_or([borders_shadows::CornerRadius::ZERO; 4])
         };
-        let root_scroll = fragments
-            .root()
-            .map_or(PhysicalPoint::default(), |root| scroll.get(root));
+        let root_scroll = view.root_piece().map_or(PhysicalPoint::default(), |root| {
+            view.scroll_offset_in(scroll, root)
+        });
         let plan = stacking::build_stacking_plan_with_elliptical_radii(
             fragments,
             scroll,
@@ -586,10 +587,10 @@ impl DisplayListBuilder {
         if !self.omit_background {
             sink.fill_rect(viewport_clip, Rgba8::WHITE);
         }
-        let mut canvas = canvas_background(doc, fragments, viewport_clip, root_scroll, resources);
+        let mut canvas = canvas_background(doc, view, viewport_clip, root_scroll, resources);
         let propagated_node = canvas.as_ref().map(|(node, _)| *node);
-        let html_fragment = element_child(doc, doc.root(), "html")
-            .and_then(|html| fragments.fragments_for_node(html).first().copied());
+        let html_fragment =
+            element_child(doc, doc.root(), "html").and_then(|html| view.own_pieces(html).next());
         let canvas_entry = html_fragment.and_then(|fragment| {
             plan.scope_markers
                 .iter()
@@ -598,7 +599,7 @@ impl DisplayListBuilder {
                         fragment_id,
                         node_id: None,
                         ..
-                    } if fragment_id == fragment => Some(marker.entry_index as usize),
+                    } if view.piece(fragment_id) == fragment => Some(marker.entry_index as usize),
                     _ => None,
                 })
         });
@@ -642,7 +643,7 @@ impl DisplayListBuilder {
                 apply_scope_marker(
                     plan.scope_markers[marker_index],
                     styles,
-                    fragments,
+                    view,
                     sink,
                     &mut layer_budget,
                     &mut frames,
@@ -659,12 +660,13 @@ impl DisplayListBuilder {
             if suppressed_depth > 0 {
                 continue;
             }
-            let Some(frag) = fragments.get(entry.fragment_id) else {
+            let piece = view.piece(entry.fragment_id);
+            let Some(Rounded(border)) = view.border_box(piece) else {
                 continue;
             };
-            let pseudo = styles.pseudo(view, view.piece(entry.fragment_id));
+            let pseudo = styles.pseudo(view, piece);
             let element_style = if pseudo.is_none() {
-                frag.node_id.and_then(|nid| doc.computed_style(nid))
+                view.node(piece).and_then(|nid| doc.computed_style(nid))
             } else {
                 None
             };
@@ -675,8 +677,8 @@ impl DisplayListBuilder {
             let bounds = PhysicalRect {
                 x: entry.abs_origin.x,
                 y: entry.abs_origin.y,
-                width: frag.border_rect.width,
-                height: frag.border_rect.height,
+                width: border.width,
+                height: border.height,
             };
             let mut clip = entry.clip_rect.unwrap_or(viewport_clip);
             if entry.transformed {
@@ -692,16 +694,15 @@ impl DisplayListBuilder {
                 };
             }
             if let Some(pseudo) = &pseudo {
-                let mask = pseudo_mask(pseudo, fragments, frag, bounds, resources);
+                let mask = pseudo_mask(pseudo, view, piece, bounds, resources);
                 sink.begin_pseudo(pseudo.origin, mask);
             }
             paint_fragment_entry(
                 sink,
                 doc,
-                fragments,
-                frag,
+                view,
+                piece,
                 entry,
-                bounds,
                 clip,
                 scroll,
                 style,
@@ -721,7 +722,7 @@ impl DisplayListBuilder {
             apply_scope_marker(
                 plan.scope_markers[marker_index],
                 styles,
-                fragments,
+                view,
                 sink,
                 &mut layer_budget,
                 &mut frames,
@@ -771,7 +772,7 @@ fn clip_shape_for_radii(
 fn apply_scope_marker<S: PaintSink>(
     marker: stacking::ScopeMarker,
     styles: BoxStyles<'_>,
-    fragments: &FragmentTree,
+    view: LayoutView,
     sink: &mut S,
     layer_budget: &mut usize,
     frames: &mut Vec<ActiveFrame>,
@@ -791,8 +792,8 @@ fn apply_scope_marker<S: PaintSink>(
             }
             match begin_effect_scope(
                 styles,
-                fragments,
-                fragment_id,
+                view,
+                view.piece(fragment_id),
                 abs_origin,
                 node_id,
                 border_rect,
@@ -830,24 +831,22 @@ fn apply_scope_marker<S: PaintSink>(
 #[allow(clippy::too_many_arguments)]
 fn begin_effect_scope<S: PaintSink>(
     styles: BoxStyles<'_>,
-    fragments: &FragmentTree,
-    fragment_id: wave_layout::FragmentId,
+    view: LayoutView,
+    piece: Piece,
     abs_origin: PhysicalPoint,
     node_override: Option<NodeId>,
     border_rect_override: Option<PhysicalRect>,
     sink: &mut S,
     layer_budget: &mut usize,
 ) -> Option<effects_replaced::ActiveEffectGuard> {
-    let Some(frag) = fragments.get(fragment_id) else {
+    if !view.contains(piece) {
         return Some(effects_replaced::ActiveEffectGuard::default());
-    };
-    let view = LayoutView::for_paint(fragments);
-    let piece = view.piece(fragment_id);
+    }
+    let node = view.node(piece);
     let doc = styles.doc;
-    let foreign_anchor = node_override.is_some() && frag.node_id != node_override;
-    let has_transform = border_rect_override.is_none()
-        && !foreign_anchor
-        && fragments.transform(fragment_id).is_some();
+    let foreign_anchor = node_override.is_some() && node != node_override;
+    let has_transform =
+        border_rect_override.is_none() && !foreign_anchor && view.transform(piece).is_some();
     let push = |cv: &style::properties::ComputedValues| {
         if !style_has_effects(cv, has_transform) {
             return Some(effects_replaced::ActiveEffectGuard::default());
@@ -861,7 +860,7 @@ fn begin_effect_scope<S: PaintSink>(
         }
         // The root element has no backdrop to filter, and a backdrop layer here would clip
         // the canvas background, which paints inside this scope, to the root's border box.
-        let node = node_override.or(frag.node_id);
+        let node = node_override.or(node);
         if !spec.backdrop_filters.is_empty()
             && node.and_then(|node| doc.links(node)?.parent) == Some(doc.root())
         {
@@ -908,8 +907,8 @@ fn style_has_effects(cv: &style::properties::ComputedValues, has_transform: bool
 /// this box does not have.
 fn pseudo_mask(
     pseudo: &PseudoBox,
-    fragments: &FragmentTree,
-    frag: &Fragment,
+    view: LayoutView,
+    piece: Piece,
     bounds: PhysicalRect,
     resources: Option<&dyn PaintResourceProvider>,
 ) -> Option<effects_replaced::MaskSpec> {
@@ -920,15 +919,19 @@ fn pseudo_mask(
         x: bounds.x,
         y: bounds.y,
     };
+    let Rounded(border_rect) = view.border_box(piece)?;
+    let Rounded(padding_rect) = view.padding_box(piece)?;
+    let Rounded(content_rect) = view.content_box(piece)?;
+    let edges = view.edges(piece)?;
     effects_replaced::extract_mask_spec(
         &pseudo.style,
         Some(pseudo.origin),
         bounds,
-        local_to_abs(frag.padding_rect(fragments), frag.border_rect, origin),
-        local_to_abs(frag.content_rect(fragments), frag.border_rect, origin),
+        local_to_abs(padding_rect, border_rect, origin),
+        local_to_abs(content_rect, border_rect, origin),
         style_extract::border_radii(&pseudo.style, bounds),
-        frag.border(fragments),
-        frag.padding(fragments),
+        edges.border,
+        edges.padding,
         resources,
     )
 }
@@ -977,7 +980,7 @@ struct CanvasPositionBox {
 
 fn canvas_position_box(
     doc: &Document,
-    fragments: &FragmentTree,
+    view: LayoutView,
     html: NodeId,
     viewport_clip: PhysicalRect,
     root_scroll: PhysicalPoint,
@@ -991,43 +994,33 @@ fn canvas_position_box(
         border: PhysicalEdges::default(),
         padding: PhysicalEdges::default(),
     };
-    let Some(html_id) = fragments.fragments_for_node(html).first().copied() else {
+    let Some(html_piece) = view.own_pieces(html).next() else {
         return empty(fallback);
     };
-    let Some(html_frag) = fragments.get(html_id) else {
+    let Some(Rounded(html_border)) = view.border_box(html_piece) else {
         return empty(fallback);
     };
-    let root_rect = fragments
-        .root()
-        .and_then(|id| fragments.get(id))
-        .map_or((0.0, 0.0), |root| (root.border_rect.x, root.border_rect.y));
-    let origin = if Some(html_id) == fragments.root() {
+    let root_piece = view.root_piece();
+    let root_rect = root_piece
+        .and_then(|root| view.border_box(root))
+        .map_or((0.0, 0.0), |Rounded(root)| (root.x, root.y));
+    let origin = if Some(html_piece) == root_piece {
         PhysicalPoint {
             x: root_rect.0 - root_scroll.x,
             y: root_rect.1 - root_scroll.y,
         }
     } else {
         PhysicalPoint {
-            x: root_rect.0 - root_scroll.x + html_frag.border_rect.x,
-            y: root_rect.1 - root_scroll.y + html_frag.border_rect.y,
+            x: root_rect.0 - root_scroll.x + html_border.x,
+            y: root_rect.1 - root_scroll.y + html_border.y,
         }
     };
-    let width = canvas_axis_size(
-        doc,
-        html,
-        viewport_clip.width,
-        html_frag.border_rect.width,
-        true,
-    );
-    let height = canvas_axis_size(
-        doc,
-        html,
-        viewport_clip.height,
-        html_frag.border_rect.height,
-        false,
-    );
-    let border = html_frag.border(fragments);
-    let padding = html_frag.padding(fragments);
+    let width = canvas_axis_size(doc, html, viewport_clip.width, html_border.width, true);
+    let height = canvas_axis_size(doc, html, viewport_clip.height, html_border.height, false);
+    let Some(edges) = view.edges(html_piece) else {
+        return empty(fallback);
+    };
+    let (border, padding) = (edges.border, edges.padding);
     let border_rect = PhysicalRect {
         x: origin.x,
         y: origin.y,
@@ -1121,13 +1114,13 @@ fn canvas_layers_for(
 
 fn canvas_background(
     doc: &Document,
-    fragments: &FragmentTree,
+    view: LayoutView,
     viewport_clip: PhysicalRect,
     root_scroll: PhysicalPoint,
     resources: Option<&dyn PaintResourceProvider>,
 ) -> Option<(NodeId, Vec<backgrounds_text::BackgroundLayer>)> {
     let html = element_child(doc, doc.root(), "html")?;
-    let position = canvas_position_box(doc, fragments, html, viewport_clip, root_scroll);
+    let position = canvas_position_box(doc, view, html, viewport_clip, root_scroll);
     if let Some(layers) = canvas_layers_for(doc, html, &position, viewport_clip, resources) {
         return Some((html, layers));
     }
@@ -1174,10 +1167,9 @@ fn column_rule_rect(
 fn paint_fragment_entry<S: PaintSink>(
     sink: &mut S,
     doc: &Document,
-    fragments: &FragmentTree,
-    frag: &Fragment,
+    view: LayoutView,
+    fragment: Piece,
     entry: &stacking::PaintEntry,
-    _bounds: PhysicalRect,
     viewport_clip: PhysicalRect,
     scroll: &wave_layout::query::ScrollState,
     style: Option<&style::properties::ComputedValues>,
@@ -1189,7 +1181,8 @@ fn paint_fragment_entry<S: PaintSink>(
     glyph_scratch: &mut Vec<PaintGlyph>,
     work_budget: &mut Option<u64>,
 ) {
-    let hidden = frag.visibility_hidden()
+    let node = view.node(fragment);
+    let hidden = view.visibility_hidden(fragment)
         || style.is_some_and(|cv| {
             !matches!(
                 cv.get_inherited_box().visibility,
@@ -1200,10 +1193,10 @@ fn paint_fragment_entry<S: PaintSink>(
         style_extract::absolute_to_rgba8(&style_extract::current_color(cv))
     });
     if entry.phase == stacking::PaintPhase::ForegroundAndLines {
-        if !fragments.lines_for(frag).is_empty() {
+        if view.has_lines(fragment) {
             let ctx = backgrounds_text::LinePaintContext {
                 doc: Some(doc),
-                frag_node: frag.node_id,
+                frag_node: node,
                 abs_origin: entry.abs_origin,
                 text_color,
                 opacity: 1.0,
@@ -1216,8 +1209,8 @@ fn paint_fragment_entry<S: PaintSink>(
             };
             backgrounds_text::paint_line_boxes_with_context(
                 sink,
-                fragments,
-                frag,
+                view,
+                fragment,
                 &ctx,
                 layer_budget,
                 glyph_scratch,
@@ -1228,8 +1221,17 @@ fn paint_fragment_entry<S: PaintSink>(
     if hidden {
         return;
     }
-    let needs_same_box_child = matches!(frag.payload(), FragmentPayload::Sticky(_))
-        || (frag.is_table_part()
+    let Some(box_id) = view.box_id(fragment) else {
+        return;
+    };
+    let Some(Rounded(border_rect)) = view.border_box(fragment) else {
+        return;
+    };
+    let Some(edges) = view.edges(fragment) else {
+        return;
+    };
+    let needs_same_box_child = view.is_sticky(fragment)
+        || (view.is_table_part(fragment)
             && style.is_none_or(|cv| {
                 matches!(
                     *cv.get_box().get_display(),
@@ -1244,23 +1246,24 @@ fn paint_fragment_entry<S: PaintSink>(
                 | stacking::PaintPhase::Floats
                 | stacking::PaintPhase::Positioned
         ) {
-        fragments.children(entry.fragment_id).find(|&id| {
-            fragments
-                .get(id)
-                .is_some_and(|child| child.box_id == frag.box_id && child.node_id.is_none())
-        })
+        view.children(fragment)
+            .find(|&child| view.box_id(child) == Some(box_id) && view.node(child).is_none())
     } else {
         None
     };
-    let grid_child = grid_child_id.and_then(|id| fragments.get(id));
+    let grid_child = grid_child_id.and_then(|child| {
+        let Rounded(border) = view.border_box(child)?;
+        let edges = view.edges(child)?;
+        Some((child, border, edges))
+    });
     let paint_origin = match grid_child {
-        Some(child) => PhysicalPoint {
-            x: entry.abs_origin.x + child.border_rect.x,
-            y: entry.abs_origin.y + child.border_rect.y,
+        Some((_, border, _)) => PhysicalPoint {
+            x: entry.abs_origin.x + border.x,
+            y: entry.abs_origin.y + border.y,
         },
         None => entry.abs_origin,
     };
-    let paint_border_rect = grid_child.map_or(frag.border_rect, |child| child.border_rect);
+    let paint_border_rect = grid_child.map_or(border_rect, |(_, border, _)| border);
     let bounds = PhysicalRect {
         x: paint_origin.x,
         y: paint_origin.y,
@@ -1268,10 +1271,8 @@ fn paint_fragment_entry<S: PaintSink>(
         height: paint_border_rect.height,
     }
     .pixel_snapped();
-    let border_widths =
-        grid_child.map_or_else(|| frag.border(fragments), |child| child.border(fragments));
-    let padding_widths =
-        grid_child.map_or_else(|| frag.padding(fragments), |child| child.padding(fragments));
+    let border_widths = grid_child.map_or(edges.border, |(_, _, edges)| edges.border);
+    let padding_widths = grid_child.map_or(edges.padding, |(_, _, edges)| edges.padding);
     let full_bounds = bounds;
     let outline_radii = style.map_or([borders_shadows::CornerRadius::ZERO; 4], |cv| {
         style_extract::border_radii(cv, full_bounds)
@@ -1279,7 +1280,7 @@ fn paint_fragment_entry<S: PaintSink>(
     if entry.phase == stacking::PaintPhase::Outline {
         if let Some(cv) = style {
             if let Some(outline) = style_extract::extract_outline(cv) {
-                if let Some(node) = frag.node_id {
+                if let Some(node) = node {
                     sink.begin_part(node, PaintPartKind::Outline);
                 }
                 borders_shadows::paint_outline(
@@ -1291,15 +1292,15 @@ fn paint_fragment_entry<S: PaintSink>(
                     outline.style,
                     outline.color,
                 );
-                if frag.node_id.is_some() {
+                if node.is_some() {
                     sink.end_part();
                 }
             }
         }
         return;
     }
-    let view = LayoutView::for_paint(fragments);
-    let piece = view.piece(entry.fragment_id);
+    let piece = fragment;
+    let geometry_piece = grid_child.map_or(fragment, |(child, _, _)| child);
     let fieldset_paint = fieldset::fieldset_paint(doc, view, piece, full_bounds);
     let bounds = fieldset_paint
         .as_ref()
@@ -1312,7 +1313,7 @@ fn paint_fragment_entry<S: PaintSink>(
         let collapsed = matches!(
             *cv.get_box().get_display(),
             style::values::computed::Display::TableCell
-        ) && has_collapsed_table_ancestor(fragments, doc, entry.fragment_id);
+        ) && has_collapsed_table_ancestor(view, doc, fragment);
         borders_shadows::should_suppress_empty_table_part(doc, view, piece, cv, collapsed)
     });
     let circular_radii = borders_shadows::shadow_radii(radii);
@@ -1331,7 +1332,7 @@ fn paint_fragment_entry<S: PaintSink>(
     } else {
         Vec::new()
     };
-    let is_canvas_source = frag.node_id.is_some() && frag.node_id == propagated_node;
+    let is_canvas_source = node.is_some() && node == propagated_node;
     let outset_shadow_clip = if style.is_some_and(|cv| {
         !is_canvas_source
             && cv.get_effects().opacity >= 1.0
@@ -1355,15 +1356,17 @@ fn paint_fragment_entry<S: PaintSink>(
     }
     if let Some(cv) = style.filter(|_| !suppress_empty_table) {
         if !is_canvas_source {
-            let (padding_local, content_local) = match grid_child {
-                Some(child) => (child.padding_rect(fragments), child.content_rect(fragments)),
-                None => (frag.padding_rect(fragments), frag.content_rect(fragments)),
+            let Some(Rounded(padding_local)) = view.padding_box(geometry_piece) else {
+                return;
+            };
+            let Some(Rounded(content_local)) = view.content_box(geometry_piece) else {
+                return;
             };
             let padding_abs = local_to_abs(padding_local, paint_border_rect, paint_origin);
             let content_abs = local_to_abs(content_local, paint_border_rect, paint_origin);
             let layers = style_extract::extract_background_layers_with_viewport(
                 cv,
-                frag.node_id.or(pseudo_origin),
+                node.or(pseudo_origin),
                 bounds,
                 padding_abs,
                 content_abs,
@@ -1391,7 +1394,7 @@ fn paint_fragment_entry<S: PaintSink>(
                 if part_cells.is_empty() {
                     backgrounds_text::paint_backgrounds_bounded(
                         sink,
-                        frag.node_id,
+                        node,
                         bounds,
                         radii,
                         viewport_clip,
@@ -1401,7 +1404,7 @@ fn paint_fragment_entry<S: PaintSink>(
                 } else {
                     paint_backgrounds_clipped_to_cells(
                         sink,
-                        frag.node_id,
+                        node,
                         bounds,
                         radii,
                         viewport_clip,
@@ -1422,14 +1425,14 @@ fn paint_fragment_entry<S: PaintSink>(
                 | stacking::PaintPhase::Positioned
         ) && borders_shadows::is_table_style(cv)
         {
-            if let Some(node) = frag.node_id.filter(|node| Some(*node) != propagated_node) {
-                let grid_id = grid_child_id.unwrap_or(entry.fragment_id);
+            if let Some(node) = node.filter(|node| Some(*node) != propagated_node) {
+                let grid_piece = grid_child_id.unwrap_or(fragment);
                 paint_table_column_backgrounds(
                     sink,
                     doc,
-                    fragments,
+                    view,
                     node,
-                    grid_id,
+                    grid_piece,
                     paint_origin,
                     viewport_clip,
                     resources,
@@ -1440,9 +1443,8 @@ fn paint_fragment_entry<S: PaintSink>(
     }
     if shadows.iter().any(|shadow| shadow.inset) {
         let mut inset: Vec<_> = shadows.iter().copied().filter(|s| s.inset).collect();
-        let padding_local = match grid_child {
-            Some(child) => child.padding_rect(fragments),
-            None => frag.padding_rect(fragments),
+        let Some(Rounded(padding_local)) = view.padding_box(geometry_piece) else {
+            return;
         };
         let padding_abs = local_to_abs(padding_local, paint_border_rect, paint_origin);
         let padding_radii = style.map_or([borders_shadows::CornerRadius::ZERO; 4], |cv| {
@@ -1462,16 +1464,16 @@ fn paint_fragment_entry<S: PaintSink>(
             borders_shadows::OutsetShadowClip::ToBorderShape,
         );
     }
+    let grid_piece = grid_child_id.unwrap_or(fragment);
     if let Some(cv) = style {
         if borders_shadows::is_collapsed_table_style(cv) {
-            if let Some(node) = frag.node_id {
-                let grid_id = grid_child_id.unwrap_or(entry.fragment_id);
+            if let Some(node) = node {
                 borders_shadows::paint_collapsed_table_borders(
                     sink,
                     doc,
                     view,
                     Some(node),
-                    view.piece(grid_id),
+                    grid_piece,
                     paint_origin,
                 );
             }
@@ -1481,25 +1483,25 @@ fn paint_fragment_entry<S: PaintSink>(
                 || border_widths.bottom > 0.0
                 || border_widths.left > 0.0;
             let collapsed_cell = borders_shadows::is_collapsed_border_cell_style(cv)
-                && has_collapsed_table_ancestor(fragments, doc, entry.fragment_id);
+                && has_collapsed_table_ancestor(view, doc, fragment);
             let borderless_part = borders_shadows::is_separated_borderless_table_part(cv);
             let border_image_painted = if border_image::has_border_image_source(cv)
                 && !collapsed_cell
                 && !suppress_empty_table
                 && !borderless_part
             {
-                if let Some(node) = frag.node_id {
+                if let Some(node) = node {
                     sink.begin_part(node, PaintPartKind::Border);
                 }
                 let painted = border_image::paint_border_image(
                     sink,
                     cv,
-                    frag.node_id.or(pseudo_origin),
+                    node.or(pseudo_origin),
                     bounds,
                     border_widths,
                     resources,
                 );
-                if frag.node_id.is_some() {
+                if node.is_some() {
                     sink.end_part();
                 }
                 painted
@@ -1513,7 +1515,7 @@ fn paint_fragment_entry<S: PaintSink>(
                 && !borderless_part
             {
                 let spec = style_extract::extract_border_spec(cv, border_widths, bounds);
-                if let Some(node) = frag.node_id {
+                if let Some(node) = node {
                     sink.begin_part(node, PaintPartKind::Border);
                 }
                 let gap = fieldset_gap.filter(|gap| gap.width > 0.0 && gap.height > 0.0);
@@ -1545,36 +1547,34 @@ fn paint_fragment_entry<S: PaintSink>(
                 } else {
                     borders_shadows::paint_borders(sink, bounds, &spec);
                 }
-                if frag.node_id.is_some() {
+                if node.is_some() {
                     sink.end_part();
                 }
             }
         }
     } else if borders_shadows::is_anonymous_collapsed_table_root(doc, view, piece) {
-        let grid_id = grid_child_id.unwrap_or(entry.fragment_id);
         borders_shadows::paint_collapsed_table_borders(
             sink,
             doc,
             view,
             None,
-            view.piece(grid_id),
+            grid_piece,
             paint_origin,
         );
     }
-    if let FragmentPayload::Columns(index) = frag.payload() {
-        if let (Some(info), Some(cv)) = (fragments.column_info(index), style) {
+    if let Some(info) = view.column_info(fragment) {
+        if let Some(cv) = style {
             if let Some((rule_width, color)) = style_extract::extract_column_rule(cv) {
-                let content_local = match grid_child {
-                    Some(child) => child.content_rect(fragments),
-                    None => frag.content_rect(fragments),
+                let Some(Rounded(content_local)) = view.content_box(geometry_piece) else {
+                    return;
                 };
                 let mut content_abs = local_to_abs(content_local, paint_border_rect, paint_origin);
-                let scroll_offset =
-                    if frag.clips_overflow() && Some(entry.fragment_id) != fragments.root() {
-                        scroll.get(entry.fragment_id)
-                    } else {
-                        PhysicalPoint::default()
-                    };
+                let clips = view.clips_overflow(fragment);
+                let scroll_offset = if clips && view.root_piece() != Some(fragment) {
+                    view.scroll_offset_in(scroll, fragment)
+                } else {
+                    PhysicalPoint::default()
+                };
                 content_abs.x -= scroll_offset.x;
                 content_abs.y -= scroll_offset.y;
                 let used = info.used_columns.max(1);
@@ -1595,12 +1595,11 @@ fn paint_fragment_entry<S: PaintSink>(
                 };
                 // Column rules are content: they follow the box's scroll offset and clip to its
                 // own overflow like its children.
-                let rule_clip = if frag.clips_overflow() {
+                let rule_clip = if clips {
                     let axes = style_extract::overflow_clips_axes(cv);
-                    let padding_local = grid_child.map_or_else(
-                        || frag.padding_rect(fragments),
-                        |child| child.padding_rect(fragments),
-                    );
+                    let Some(Rounded(padding_local)) = view.padding_box(geometry_piece) else {
+                        return;
+                    };
                     let mut rect = local_to_abs(padding_local, paint_border_rect, paint_origin);
                     let reach_x = ((!axes.0) as u8) as f32 * 1.0e6;
                     let reach_y = ((!axes.1) as u8) as f32 * 1.0e6;
@@ -1608,7 +1607,7 @@ fn paint_fragment_entry<S: PaintSink>(
                     rect.width += reach_x * 2.0;
                     rect.y -= reach_y;
                     rect.height += reach_y * 2.0;
-                    let radii = style_extract::padding_clip_elliptical_radii(cv, frag.border_rect);
+                    let radii = style_extract::padding_clip_elliptical_radii(cv, border_rect);
                     Some(clip_shape_for_radii(rect, radii))
                 } else {
                     None
@@ -1629,7 +1628,7 @@ fn paint_fragment_entry<S: PaintSink>(
             }
         }
     }
-    if let Some(layer) = marker_image_layer(doc, frag, bounds, resources) {
+    if let Some(layer) = marker_image_layer(doc, node, box_id, bounds, resources) {
         backgrounds_text::paint_backgrounds_bounded(
             sink,
             None,
@@ -1640,8 +1639,8 @@ fn paint_fragment_entry<S: PaintSink>(
             work_budget,
         );
     }
-    let text = fragments.field_text(entry.fragment_id);
-    if let Some((node, text)) = frag.node_id.zip(text) {
+    let text = view.field_text(fragment);
+    if let Some((node, text)) = node.zip(text) {
         let field = text_field::TextField {
             doc,
             node,
@@ -1650,7 +1649,7 @@ fn paint_fragment_entry<S: PaintSink>(
             view,
             piece,
             abs_origin: entry.abs_origin,
-            scroll: scroll.get(entry.fragment_id),
+            scroll: view.scroll_offset_in(scroll, fragment),
             bounds,
             provider: resources,
         };
@@ -1660,8 +1659,8 @@ fn paint_fragment_entry<S: PaintSink>(
     paint_replaced_content(
         sink,
         doc,
-        fragments,
-        frag,
+        view,
+        fragment,
         entry.abs_origin,
         bounds,
         style,
@@ -1673,14 +1672,15 @@ fn paint_fragment_entry<S: PaintSink>(
 /// `currentColor` in a gradient is the color of the marker, which a `::marker` rule can change.
 fn marker_image_layer(
     doc: &Document,
-    frag: &Fragment,
+    node: Option<NodeId>,
+    box_id: wave_layout::BoxId,
     rect: PhysicalRect,
     resources: Option<&dyn PaintResourceProvider>,
 ) -> Option<backgrounds_text::BackgroundLayer> {
-    if frag.node_id.is_some() {
+    if node.is_some() {
         return None;
     }
-    let source = resources?.pseudo_box(frag.box_id)?;
+    let source = resources?.pseudo_box(box_id)?;
     if !source.pseudo.is_marker() {
         return None;
     }
@@ -1690,31 +1690,22 @@ fn marker_image_layer(
     style_extract::extract_marker_image_layer(&item, source.origin, rect, &current, resources)
 }
 
-fn has_collapsed_table_ancestor(
-    fragments: &FragmentTree,
-    doc: &Document,
-    frag_id: wave_layout::FragmentId,
-) -> bool {
-    let view = LayoutView::for_paint(fragments);
-    let mut current = fragments.get(frag_id).and_then(|fragment| fragment.parent);
-    while let Some(id) = current {
-        let Some(parent) = fragments.get(id) else {
+fn has_collapsed_table_ancestor(view: LayoutView, doc: &Document, piece: Piece) -> bool {
+    let mut current = view.parent(piece);
+    while let Some(piece) = current {
+        if !view.contains(piece) {
             return false;
-        };
-        if let Some(node) = parent.node_id {
+        }
+        if let Some(node) = view.node(piece) {
             if let Some(cv) = doc.primary_styles(node) {
                 if borders_shadows::is_collapsed_table_style(&*cv) {
                     return true;
                 }
             }
-        } else if borders_shadows::anonymous_fragment_has_collapsed_dom_ancestor(
-            doc,
-            view,
-            view.piece(id),
-        ) {
+        } else if borders_shadows::anonymous_fragment_has_collapsed_dom_ancestor(doc, view, piece) {
             return true;
         }
-        current = parent.parent;
+        current = view.parent(piece);
     }
     false
 }
@@ -1760,9 +1751,9 @@ fn paint_backgrounds_clipped_to_cells<S: PaintSink>(
 fn paint_table_column_backgrounds<S: PaintSink>(
     sink: &mut S,
     doc: &Document,
-    fragments: &FragmentTree,
+    view: LayoutView,
     table_node: NodeId,
-    grid_frag: wave_layout::FragmentId,
+    grid: Piece,
     grid_origin: PhysicalPoint,
     viewport_clip: PhysicalRect,
     resources: Option<&dyn PaintResourceProvider>,
@@ -1775,8 +1766,6 @@ fn paint_table_column_backgrounds<S: PaintSink>(
         *table_cv.get_inherited_box().get_direction(),
         style::values::computed::DirectionProperty::Rtl
     );
-    let view = LayoutView::for_paint(fragments);
-    let grid = view.piece(grid_frag);
     let Some((xs, ys)) = borders_shadows::table_grid_axes(doc, view, grid) else {
         return;
     };
@@ -1936,18 +1925,23 @@ fn hash_str(value: &str) -> u64 {
 fn paint_replaced_content<S: PaintSink>(
     sink: &mut S,
     doc: &Document,
-    fragments: &FragmentTree,
-    frag: &Fragment,
+    view: LayoutView,
+    piece: Piece,
     abs_origin: PhysicalPoint,
     bounds: PhysicalRect,
     style: Option<&style::properties::ComputedValues>,
     resources: Option<&dyn PaintResourceProvider>,
 ) {
-    let Some(node) = frag.node_id else {
+    let Some(node) = view.node(piece) else {
         return;
     };
-    let content_local = frag.content_rect(fragments);
-    let content_box = local_to_abs(content_local, frag.border_rect, abs_origin);
+    let Some(Rounded(content_local)) = view.content_box(piece) else {
+        return;
+    };
+    let Some(Rounded(border_rect)) = view.border_box(piece) else {
+        return;
+    };
+    let content_box = local_to_abs(content_local, border_rect, abs_origin);
     let resource = resources.and_then(|provider| provider.replaced(node));
     let replaced = doc.element(node).and_then(|el| el.replaced());
     let fit = style.map_or(effects_replaced::ObjectFit::Fill, |cv| {
@@ -3234,9 +3228,10 @@ mod tests {
         ));
         tree.append_child(root, html_frag);
         tree.set_root(root);
+        let view = wave_layout::view::LayoutView::for_paint(&tree);
         let position = super::canvas_position_box(
             &doc,
-            &tree,
+            view,
             html,
             viewport,
             PhysicalPoint { x: 0.0, y: 0.0 },
