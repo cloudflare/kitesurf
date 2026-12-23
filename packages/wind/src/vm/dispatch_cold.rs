@@ -833,9 +833,15 @@ pub(super) fn fast_mod_value(left: Value, right: Value) -> Option<Value> {
 pub(super) fn mod_numbers(left: Value, right: Value) -> Value {
     fast_mod_value(left, right).unwrap_or(Value::EMPTY)
 }
-/// How many rounds of a loop pass between two looks at the size of the heap. More would let a loop
-/// that builds large strings go too far beyond the threshold.
-const BACK_EDGES_PER_CHECK: u32 = 8;
+/// Starting distance between heap checks in a loop. The first backward jump always checks, then
+/// this many rounds pass before the distance adapts to heap growth.
+const INITIAL_BACK_EDGES_PER_CHECK: u32 = 8;
+/// Longest run without a heap check. Larger strides save little dispatch time while delaying
+/// reaction when a quiet loop starts allocating.
+const MAX_BACK_EDGES_PER_CHECK: u32 = 64;
+/// Growth over one interval that still counts as large even far below the threshold. Keeps a
+/// loop that allocates hundreds of KiB per check from stretching its stride further.
+const BIG_GROWTH_BYTES: usize = 256 * 1024;
 
 /// The jumps back since the interpreter was entered. The loop itself only counts down what is
 /// `left` until the next check, as every value that it keeps competes for a register.
@@ -843,6 +849,8 @@ pub(super) struct BackEdges {
     pub(super) left: u32,
     next_check: u32,
     threshold: u32,
+    stride: u32,
+    last_live: usize,
 }
 
 impl BackEdges {
@@ -853,17 +861,38 @@ impl BackEdges {
             left: 1,
             next_check: 1,
             threshold,
+            stride: INITIAL_BACK_EDGES_PER_CHECK,
+            last_live: 0,
         }
     }
 
     /// Plans the next check, and returns how many jumps there were. Without a budget of steps
     /// `left` is zero here, but the last steps of a budget are all checked.
-    pub(super) fn advance(&mut self, left: u32) -> u32 {
+    pub(super) fn advance(&mut self, left: u32, live: usize, gc_threshold: usize) -> u32 {
         let count = self.next_check.wrapping_sub(left);
-        let next = count.wrapping_add(BACK_EDGES_PER_CHECK).min(self.threshold);
+        if count > 1 {
+            let growth = live.saturating_sub(self.last_live);
+            let room = gc_threshold.saturating_sub(live);
+            let limit = (room / 4).min(BIG_GROWTH_BYTES);
+            if growth > limit {
+                let scaled = (self.stride as usize * limit / growth) as u32;
+                let half = (self.stride / 2).max(1);
+                self.stride = scaled.clamp(1, half);
+            } else if growth.saturating_mul(2) < limit {
+                self.stride = (self.stride * 2).min(MAX_BACK_EDGES_PER_CHECK);
+            }
+        }
+        self.last_live = live;
+        let next = count.saturating_add(self.stride).min(self.threshold);
         self.next_check = next;
-        self.left = next.wrapping_sub(count);
+        self.left = next.saturating_sub(count);
         count
+    }
+
+    /// Records the live bytes left after a collection so the next interval measures growth from
+    /// the post-collection floor instead of comparing against the pre-collection peak.
+    pub(super) fn note_live(&mut self, live: usize) {
+        self.last_live = live;
     }
 }
 
@@ -892,7 +921,9 @@ pub(super) fn backward_slow(
     left: u32,
     back_edges: &mut BackEdges,
 ) -> BackwardOutcome {
-    let count = back_edges.advance(left);
+    let live = vm.heap.live_bytes();
+    let gc_threshold = vm.heap.gc_threshold();
+    let count = back_edges.advance(left, live, gc_threshold);
     if vm.fuel != u64::MAX {
         vm.fuel = vm.fuel.saturating_sub(1);
         if vm.fuel == 0 {
@@ -902,8 +933,13 @@ pub(super) fn backward_slow(
             };
         }
     }
-    let is_due = vm.heap.live_bytes() >= vm.heap.gc_threshold();
-    let moved = is_due && collect_moves_registers(vm, host);
+    let moved = if live >= gc_threshold {
+        let moved = collect_moves_registers(vm, host);
+        back_edges.note_live(vm.heap.live_bytes());
+        moved
+    } else {
+        false
+    };
     let yields = count >= back_edges.threshold;
     if (yields || moved)
         && let Some(frame) = vm.frames.last_mut()
