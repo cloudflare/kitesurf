@@ -303,9 +303,9 @@ impl LengthPct {
         layout_length(match self {
             Self::Px(px) => px,
             Self::Percent(pct) => percent_of(basis, pct),
-            Self::Calc { px, pct } => px + basis * pct,
-            Self::MinConstPct { px, pct } => px.min(basis * pct),
-            Self::MaxConstPct { px, pct } => px.max(basis * pct),
+            Self::Calc { px, pct } => px + percent_of(basis, pct),
+            Self::MinConstPct { px, pct } => px.min(percent_of(basis, pct)),
+            Self::MaxConstPct { px, pct } => px.max(percent_of(basis, pct)),
             Self::CalcExpr(index) => resolve_calc_expr(index, basis),
         })
     }
@@ -315,7 +315,7 @@ impl LengthPct {
         layout_length(match self {
             Self::Px(px) => px,
             Self::Percent(pct) => basis.map_or(0.0, |value| percent_of(value, pct)),
-            Self::Calc { px, pct } => basis.map_or(0.0, |value| px + value * pct),
+            Self::Calc { px, pct } => basis.map_or(0.0, |value| px + percent_of(value, pct)),
             Self::MinConstPct { .. } | Self::MaxConstPct { .. } | Self::CalcExpr(_) => {
                 basis.map_or(0.0, |value| self.resolve(value))
             }
@@ -404,9 +404,9 @@ impl LengthPctAuto {
             | Self::CalcSize { .. } => None,
             Self::Px(px) => Some(px),
             Self::Percent(pct) => basis.map(|value| percent_of(value, pct)),
-            Self::Calc { px, pct } => basis.map(|value| value * pct + px),
-            Self::MinConstPct { px, pct } => basis.map(|value| px.min(value * pct)),
-            Self::MaxConstPct { px, pct } => basis.map(|value| px.max(value * pct)),
+            Self::Calc { px, pct } => basis.map(|value| px + percent_of(value, pct)),
+            Self::MinConstPct { px, pct } => basis.map(|value| px.min(percent_of(value, pct))),
+            Self::MaxConstPct { px, pct } => basis.map(|value| px.max(percent_of(value, pct))),
             Self::CalcExpr(index) => basis.map(|value| resolve_calc_expr(index, value)),
         }
         .map(layout_length)

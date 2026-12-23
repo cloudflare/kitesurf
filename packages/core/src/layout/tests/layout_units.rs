@@ -80,6 +80,18 @@ fn font_sizes_are_not_rounded() {
 }
 
 #[test]
+fn a_percentage_in_a_sum_stays_whole() {
+    for (width, expected) in [
+        ("calc(20% + 5px)", 2240.0),
+        ("calc(70% + 5px)", 7040.0),
+        ("max(20%, 1px)", 1920.0),
+    ] {
+        let body = format!("<div style='width:150px'><div id=x style='width:{width}'></div></div>");
+        assert_eq!(units("", &body).0, expected, "{width} of 150px");
+    }
+}
+
+#[test]
 fn flex_items_end_exactly_at_their_container() {
     let items = "<i style='flex:1'></i>".repeat(7);
     let dom = DomHandle::new(
