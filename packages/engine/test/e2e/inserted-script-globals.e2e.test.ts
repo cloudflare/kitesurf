@@ -23,6 +23,24 @@ test("an inserted script shares globals with the page as a browser does", async 
   expect(JSON.parse(await page.title())).toEqual({ flow: 1, helper: 7, counter: 2 });
 }, 60_000);
 
+test("an inserted script's var keeps an existing host global binding", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><title>t</title><script>
+    var s = document.createElement("script");
+    s.textContent = 'var localStorage = window.localStorage; window.__hostGlobal = { windowType: typeof window.localStorage, varType: typeof localStorage, same: localStorage === window.localStorage };';
+    document.head.appendChild(s);
+    document.title = JSON.stringify(window.__hostGlobal);
+  </script>`,
+  );
+  await page.waitForFunction(() => document.title.startsWith("{"), { timeout: 20_000 });
+  expect(JSON.parse(await page.title())).toEqual({
+    windowType: "object",
+    varType: "object",
+    same: true,
+  });
+}, 60_000);
+
 test("an inserted script's var shadows a same-named element id", async ({ page }) => {
   await setContent(
     page,
@@ -44,12 +62,13 @@ test("Object.defineProperty on the Wind global is visible through window", async
     page,
     `<!doctype html><title>t</title><script>
     var s = document.createElement("script");
-    s.textContent = 'Object.defineProperty(globalThis, "windDefinedData", { value: 41, writable: true, enumerable: true, configurable: true }); Object.defineProperty(globalThis, "windDefinedAccessor", { get: function () { return 7; }, set: function (v) { window.windSetterValue = v; }, enumerable: true, configurable: true }); window.windReads = [globalThis.windDefinedData, window.windDefinedData, globalThis.windDefinedAccessor, window.windDefinedAccessor]; var plain = {}; Object.defineProperty(plain, "own", { value: 3 }); window.windPlainOwn = plain.own;';
+    s.textContent = 'Object.defineProperty(globalThis, "windDefinedData", { value: 41, writable: true, enumerable: true, configurable: true }); Object.defineProperty(globalThis, "windDefinedAccessor", { get: function () { return 7; }, set: function (v) { window.windSetterValue = v; }, enumerable: true, configurable: true }); window.windReads = [globalThis.windDefinedData, window.windDefinedData, globalThis.windDefinedAccessor, window.windDefinedAccessor]; window.windOwn = [Object.hasOwn(globalThis, "windDefinedData"), Object.prototype.hasOwnProperty.call(globalThis, "windDefinedAccessor"), Object.getOwnPropertyDescriptor(globalThis, "windDefinedData") !== undefined]; var plain = {}; Object.defineProperty(plain, "own", { value: 3 }); window.windPlainOwn = plain.own;';
     document.head.appendChild(s);
     window.windDefinedAccessor = 9;
     window.windDefinedData = 42;
     document.title = JSON.stringify({
       windReads: window.windReads,
+      windOwn: window.windOwn,
       data: window.windDefinedData,
       accessor: window.windDefinedAccessor,
       setter: window.windSetterValue,
@@ -66,6 +85,7 @@ test("Object.defineProperty on the Wind global is visible through window", async
   await page.waitForFunction(() => document.title.startsWith("{"), { timeout: 20_000 });
   expect(JSON.parse(await page.title())).toEqual({
     windReads: [41, 41, 7, 7],
+    windOwn: [true, true, true],
     data: 42,
     accessor: 7,
     setter: 9,

@@ -1543,9 +1543,7 @@ function pageGlobalDescriptor(
   prop: PropertyKey,
   extensible: boolean,
 ): PropertyDescriptor | undefined {
-  if (!extensible || windowGlobalBaseline === null || windowGlobalBaseline.has(prop)) {
-    return undefined;
-  }
+  if (!extensible) return undefined;
   const desc = Reflect.getOwnPropertyDescriptor(ksGlobal, prop);
   if (desc === undefined) return undefined;
   if (desc.get !== undefined || desc.set !== undefined) {

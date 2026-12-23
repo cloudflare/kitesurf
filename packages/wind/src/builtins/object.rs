@@ -472,7 +472,23 @@ pub(super) fn own_lookup(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKin
         }
         if header.kind == ObjectKind::Closure { ensure_closure_meta(vm, id); return Ok(own_key_entry(vm, id, key)); }
         if matches!(header.kind, ObjectKind::TypedArray | ObjectKind::RegExp) { let atom = match key { KeyKind::Index(index) => index_atom(vm, index), KeyKind::Atom(atom) => atom }; return with_roots(vm, |vm| { vm.root_temp(target); Ok(crate::builtins::reflect::object_get_own_descriptor(vm, host, target, atom)?.map(own_entry_from_desc)) }); }
-        return Ok(own_key_entry(vm, id, key));
+        if let Some(entry) = own_key_entry(vm, id, key) { return Ok(Some(entry)); }
+        if vm.global_object == Some(id) {
+            let atom = match key { KeyKind::Index(index) => index_atom(vm, index), KeyKind::Atom(atom) => atom };
+            if crate::vm::property::is_window_backed(vm, id, atom)
+                && let Some(proto) = vm.heap.header(id).proto
+                && vm.heap.header(proto).kind == ObjectKind::Host
+            {
+                let handle = vm.heap.header(proto).host_handle();
+                return with_roots(vm, |vm| {
+                    let value = key_value(vm, key);
+                    vm.root_temp(value);
+                    let desc = host.host_get_own_prop_desc(vm, handle, value)?;
+                    Ok(desc.map(own_entry_from_desc))
+                });
+            }
+        }
+        return Ok(None);
     }
     let Some(string_id) = target.as_string() else { return Ok(None) };
     let len = vm.heap.strings.len(string_id);

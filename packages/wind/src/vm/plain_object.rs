@@ -70,6 +70,9 @@ pub(crate) fn read(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Option<Value>> {
 /// the key needs a conversion.
 pub(crate) fn has_own(vm: &Vm, target: Value, key: Value) -> Option<bool> {
     let id = target.as_object()?;
+    if vm.global_object == Some(id) {
+        return None;
+    }
     let header = vm.heap.header(id);
     let atom = if let Some(symbol) = key.as_symbol() {
         Some(Atom::from_symbol(symbol))

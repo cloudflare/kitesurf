@@ -42,5 +42,23 @@ it("keeps host globals captured at the baseline off the window's own keys", () =
   captureWindowGlobalBaseline();
 
   expect(Object.getOwnPropertyNames(win)).not.toContain(BASELINE_NAME);
-  expect(Object.getOwnPropertyDescriptor(win, BASELINE_NAME)).toBeUndefined();
+});
+
+it("reports a host global's descriptor so declarations see the existing binding", () => {
+  Reflect.defineProperty(globalThis, BASELINE_NAME, {
+    value: 1,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  const { window: win } = installWindow({} as DocumentImpl);
+  captureWindowGlobalBaseline();
+
+  expect(Object.getOwnPropertyDescriptor(win, BASELINE_NAME)).toEqual({
+    value: 1,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  expect(win[BASELINE_NAME]).toBe(1);
 });

@@ -155,7 +155,7 @@ pub(crate) fn typed_numeric_index_valid(
         )
 }
 /// Whether `global` inherits from a page's window and does not hold `atom` itself.
-pub(super) fn is_window_backed(vm: &Vm, global: ObjectId, atom: Atom) -> bool {
+pub(crate) fn is_window_backed(vm: &Vm, global: ObjectId, atom: Atom) -> bool {
     let proto = vm.heap.header(global).proto;
     proto.is_some_and(|proto| vm.heap.header(proto).kind == ObjectKind::Host)
         && own_private(vm, global, atom).is_none()
