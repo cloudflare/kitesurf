@@ -108,7 +108,7 @@ pub(super) struct Band {
     /// One entry per paragraph from `first` on, in paragraph order.
     entries: Vec<Entry>,
     first: u32,
-    counts: [u32; REFUSAL_NAMES.len()],
+    counts: [u32; REFUSAL_NAMES.len() + 1],
 }
 
 fn refusal_slot(refusal: Refusal) -> usize {
@@ -173,8 +173,13 @@ impl Band {
             return refused(Refusal::Missing);
         }
         let entry = styles.get_mut(style_id);
-        let Some(text_style) = entry.text else {
-            return refused(Refusal::Missing);
+        let text_style = match entry.text {
+            Some(text) => text,
+            None => {
+                let text = finder.text_style(&entry.style);
+                entry.text = Some(text);
+                text
+            }
         };
         let Some(shaped) = finder.shape_lines(doc, &entry.style, text_style, &nodes, block.width)
         else {
@@ -292,7 +297,7 @@ impl Band {
         self.boxes.clear();
         self.entries.clear();
         self.first = 0;
-        self.counts = [0; REFUSAL_NAMES.len()];
+        self.counts = [0; REFUSAL_NAMES.len() + 1];
     }
 
     /// Why a paragraph has no lines, or `None` when it has them.
