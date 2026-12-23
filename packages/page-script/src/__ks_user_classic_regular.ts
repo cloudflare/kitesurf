@@ -5,5 +5,9 @@
 // @ks-declaration-twin for the baked classic-script bucket
 
 export declare function run(): Promise<void>;
-declare const _default: { run(): Promise<void> };
+export declare const deferSteps: ReadonlyArray<() => Promise<void>> | undefined;
+declare const _default: {
+  run(): Promise<void>;
+  deferSteps?: ReadonlyArray<() => Promise<void>>;
+};
 export default _default;

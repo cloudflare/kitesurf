@@ -37,6 +37,7 @@ export declare const fontDefer: boolean;
 export declare const fontProfile: string;
 export declare const moduleScriptUrls: string[];
 export declare const moduleLoadErrors: Record<number, ModuleLoadError | undefined>;
+export declare const deferAfterModule: Record<number, number | undefined>;
 // Module URLs the navigate baked as JSON records; the runtime loader may answer only these
 // from the module map when an import requests type "json".
 export declare const jsonModuleUrls: string[];

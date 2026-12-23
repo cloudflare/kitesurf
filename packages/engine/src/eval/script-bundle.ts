@@ -147,6 +147,7 @@ export interface ScriptBundle {
   preNavSource: string | null;
   moduleScriptUrls: string[];
   moduleLoadErrors: Record<number, ModuleLoadError>;
+  deferAfterModule: Record<number, number>;
   additionalModules: Record<string, BakedModule>;
   importMapModuleSource: string;
   classicRegularSourceMapURL?: string;
@@ -390,16 +391,57 @@ function moduleLoadErrorEntry(d: ParentScriptDescriptor): ModuleLoadError {
   };
 }
 
+function isEmittedModule(d: ParentScriptDescriptor): boolean {
+  if (d.blocked || d.prefetchError) return true;
+  const src = d.src ? (d.prefetchedSource ?? "") : (d.body ?? "");
+  return src.trim().length > 0;
+}
+
+// Non-async parser modules and deferred classic scripts share one post-parse queue.
+// Only split the classic bundle when a defer script follows a non-async module.
+function hasDeferAfterNonAsyncModule(descriptors: readonly ParentScriptDescriptor[]): boolean {
+  let seenNonAsyncModule = false;
+  for (const d of descriptors) {
+    if (d.injected) continue;
+    if (d.kind === "module") {
+      if (!d.async && isEmittedModule(d)) seenNonAsyncModule = true;
+    } else if (!d.async && d.defer && d.src && seenNonAsyncModule) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function appendDeferBatch(
+  batches: ParentScriptDescriptor[][],
+  afterModuleMap: Record<number, number>,
+  afterModule: number,
+  descriptor: ParentScriptDescriptor,
+): void {
+  let batchIdx = afterModuleMap[afterModule];
+  if (batchIdx === undefined) {
+    batchIdx = batches.length;
+    afterModuleMap[afterModule] = batchIdx;
+    batches.push([descriptor]);
+    return;
+  }
+  batches[batchIdx]?.push(descriptor);
+}
+
 export function buildScriptBundle(
   descriptors: ParentScriptDescriptor[],
   options: BuildScriptBundleOptions = {},
 ): ScriptBundle {
   const cdpDebug = options.cdpDebug === true;
+  const interleavedDefer = hasDeferAfterNonAsyncModule(descriptors);
   const preNav: ParentScriptDescriptor[] = [];
   const regularInline: ParentScriptDescriptor[] = [];
   const regularDeferred: ParentScriptDescriptor[] = [];
   const asyncBucket: ParentScriptDescriptor[] = [];
   const moduleBucket: ParentScriptDescriptor[] = [];
+  const deferBatches: ParentScriptDescriptor[][] = [];
+  const deferAfterModule: Record<number, number> = {};
+  let emittedModulesSeen = 0;
   for (const d of descriptors) {
     if (d.injected) {
       preNav.push(d);
@@ -407,15 +449,22 @@ export function buildScriptBundle(
     }
     if (d.kind === "module") {
       moduleBucket.push(d);
+      if (isEmittedModule(d)) emittedModulesSeen++;
       continue;
     }
     if (d.async && d.src) {
       asyncBucket.push(d);
-    } else if (d.defer && d.src) {
-      regularDeferred.push(d);
-    } else {
-      regularInline.push(d);
+      continue;
     }
+    if (d.defer && d.src) {
+      if (interleavedDefer && emittedModulesSeen > 0) {
+        appendDeferBatch(deferBatches, deferAfterModule, emittedModulesSeen - 1, d);
+      } else {
+        regularDeferred.push(d);
+      }
+      continue;
+    }
+    regularInline.push(d);
   }
 
   const regularAcc = { parts: [] as string[], lines: 0 };
@@ -437,6 +486,7 @@ export function buildScriptBundle(
     console.log(
       `[kitesurf-nav] bucketize: regularInline=${regularInline.length} ` +
         `regularDeferred=${regularDeferred.length} ` +
+        `deferBatches=${deferBatches.length} ` +
         `async=${asyncBucket.length} modules=${moduleBucket.length}`,
     );
   }
@@ -503,6 +553,35 @@ export function buildScriptBundle(
     }
     regularIdx++;
   }
+  const builtDeferBatches: Array<{
+    acc: { parts: string[]; lines: number };
+    segMeta: ClassicSegment[];
+    accessorNames: Set<string>;
+  }> = [];
+  for (const batch of deferBatches) {
+    const batchAcc = { parts: [] as string[], lines: 0 };
+    const batchSegMeta: ClassicSegment[] = [];
+    const batchAccessor = new Set<string>();
+    for (const d of batch) {
+      const segment = buildClassicSegment(d, regularIdx, {}, options.analysisCache);
+      for (const name of segment.lexicalNames) regularLexical.add(name);
+      for (const name of segment.accessorNames) batchAccessor.add(name);
+      appendClassicMicrotaskCheckpoint(batchAcc, segment.source);
+      pushSegment(batchAcc, segment, segLabel(d, regularIdx), segSourceBody(d), batchSegMeta);
+      if (cdpDebug) {
+        console.log(
+          `[kitesurf-nav] segment regularDeferred#${regularIdx} ` +
+            `src=${JSON.stringify(d.src)} added=${segment.source.length}chars`,
+        );
+      }
+      regularIdx++;
+    }
+    builtDeferBatches.push({
+      acc: batchAcc,
+      segMeta: batchSegMeta,
+      accessorNames: batchAccessor,
+    });
+  }
   let asyncIdx = 0;
   for (const d of asyncBucket) {
     const segment = buildClassicSegment(d, asyncIdx, {}, options.analysisCache);
@@ -560,31 +639,31 @@ export function buildScriptBundle(
   const umdShadow = "var module=undefined,exports=undefined,require=undefined;\n";
   // Taken before the first segment runs, so a page that replaces Object.defineProperty
   // does not see the calls that restore function names.
-  const stateLocalDecl = `var __ks_define_property = Object.defineProperty;
-var __ks_state_local = ((state) => Object.freeze({
+  const stateFactoryExpr = `((state) => Object.freeze({
   setCurrentScript: (...args) => state.setCurrentScript(...args),
   get endClassicScript() { return state.endClassicScript; },
   get parserScriptLifecycle() { return state.parserScriptLifecycle; },
   get pushException() { return state.pushException; },
   markRenamed: (...args) => { if (state.markRenamed) state.markRenamed(...args); },
   set bundleDiag(value) { state.bundleDiag = value; },
-}))((await import("./internal-state.js")).getInternalState());
+}))((await import("./internal-state.js")).getInternalState())`;
+  const stateLocalDecl = `var __ks_define_property = Object.defineProperty;
+var __ks_state_local = ${stateFactoryExpr};
 `;
   const prodWrap = (body: string, strict = false): string =>
     `module.exports.run = async function () {
 ${strict ? '"use strict"; ' : ""}${stateLocalDecl}${umdShadow}${body}
 };
 `;
-  const debugWrap = (body: string): string =>
-    `module.exports.run = async function () {
-${stateLocalDecl}${umdShadow}var __ks_diag = __ks_state_local.bundleDiag = {
+  const debugEntrySnippet = (bodyLength: number): string =>
+    `var __ks_diag = __ks_state_local.bundleDiag = {
   entered: true,
   exited: false,
-  bodyChars: ${JSON.stringify(body.length)},
+  bodyChars: ${JSON.stringify(bodyLength)},
   entryDom: null,
   exitDom: null,
 };
-console.log('[kitesurf-debug] bundle body entered, bodyChars=' + ${JSON.stringify(body.length)});
+console.log('[kitesurf-debug] bundle body entered, bodyChars=' + ${JSON.stringify(bodyLength)});
 try {
   var __ks_doc = (typeof document !== 'undefined') ? document : null;
   var __ks_root = __ks_doc && __ks_doc.getElementById ? __ks_doc.getElementById('root') : null;
@@ -603,8 +682,9 @@ try {
   __ks_diag.entryDom = { error: String(e && e.message || e) };
   console.log('[kitesurf-debug] entryDom snapshot threw:', String(e && e.message || e));
 }
-${body}
-console.log('[kitesurf-debug] bundle body completed (last user statement returned)');
+`;
+  const debugExitSnippet = (): string =>
+    `console.log('[kitesurf-debug] bundle body completed (last user statement returned)');
 try {
   var __ks_doc2 = (typeof document !== 'undefined') ? document : null;
   var __ks_root2 = __ks_doc2 && __ks_doc2.getElementById ? __ks_doc2.getElementById('root') : null;
@@ -620,7 +700,11 @@ try {
   __ks_diag.exitDom = { error: String(e && e.message || e) };
   console.log('[kitesurf-debug] exitDom snapshot threw:', String(e && e.message || e));
 }
-__ks_diag.exited = true;
+__ks_diag.exited = true;`;
+  const debugWrap = (body: string): string =>
+    `module.exports.run = async function () {
+${stateLocalDecl}${umdShadow}${debugEntrySnippet(body.length)}${body}
+${debugExitSnippet()}
 };
 `;
   const wrap = cdpDebug ? debugWrap : prodWrap;
@@ -663,7 +747,83 @@ __ks_diag.exited = true;
   }
   let classicRegularSource: string | null = null;
   let classicRegularSourceMapURL = "";
-  if (regularBody.length > 0 || preNavBody.length > 0) {
+  if (builtDeferBatches.length > 0) {
+    // Interleaved post-parse path: export run() for parser-blocking classics and deferSteps[]
+    // for deferred classic batches that run between or after ES modules, sharing lexical scope.
+    const outParts: string[] = [];
+    const allSegments: ClassicSegment[] = [];
+    let outLines = 0;
+    const emit = (text: string): void => {
+      if (!text) return;
+      outParts.push(text);
+      outLines += countLines(text);
+    };
+    const emitSegments = (
+      acc: { parts: string[]; lines: number },
+      segMeta: ClassicSegment[],
+    ): void => {
+      for (const seg of segMeta) {
+        allSegments.push({ ...seg, generatedLine: seg.generatedLine + outLines });
+      }
+      for (const part of acc.parts) {
+        emit(part);
+      }
+    };
+    const installedAccessors = new Set<string>();
+    const newAccessorsFor = (names: Iterable<string>): string => {
+      const fresh: string[] = [];
+      for (const name of names) {
+        if (installedAccessors.has(name)) continue;
+        installedAccessors.add(name);
+        fresh.push(name);
+      }
+      return lexicalGlobalAccessorSource(fresh);
+    };
+    const regularAccessorsNow = newAccessorsFor(regularAccessor);
+    const regularRunBodyLen =
+      preNavPrelude.length +
+      regularAccessorsNow.length +
+      regularAcc.parts.reduce((sum, part) => sum + part.length, 0);
+    emit("Object.assign(module.exports, (function () {\n");
+    emit("var __ks_define_property = Object.defineProperty;\n");
+    emit("var __ks_state_local;\n");
+    emit("async function __ks_ensure_state() {\n");
+    emit("  if (__ks_state_local) return;\n");
+    emit(`  __ks_state_local = ${stateFactoryExpr};\n`);
+    emit("}\n");
+    emit(umdShadow);
+    emit(regularLexicalDecl);
+    emit("return {\n");
+    emit("run: async function () {\n");
+    emit("await __ks_ensure_state();\n");
+    if (cdpDebug) emit(debugEntrySnippet(regularRunBodyLen));
+    emit(preNavPrelude);
+    emit(regularAccessorsNow);
+    emitSegments(regularAcc, regularSegMeta);
+    if (cdpDebug) emit(`\n${debugExitSnippet()}`);
+    emit("\n},\n");
+    emit("deferSteps: Object.freeze([\n");
+    for (const batch of builtDeferBatches) {
+      emit("async function () {\n");
+      emit("await __ks_ensure_state();\n");
+      emit(newAccessorsFor(batch.accessorNames));
+      emitSegments(batch.acc, batch.segMeta);
+      emit("\n},\n");
+    }
+    emit("]),\n");
+    emit("};\n");
+    emit("})());\n");
+    const wrapped = outParts.join("");
+    const totalLines = countLines(wrapped) + 1;
+    classicRegularSourceMapURL =
+      totalLines <= MAX_CLASSIC_SOURCE_MAP_LINES
+        ? buildClassicSourceMap(allSegments, totalLines)
+        : "";
+    const directives =
+      "\n//# sourceURL=/__ks_user_classic_regular.js\n" +
+      (classicRegularSourceMapURL ? `//# sourceMappingURL=${classicRegularSourceMapURL}\n` : "");
+    classicRegularSource = wrapped + directives;
+  } else if (regularBody.length > 0 || preNavBody.length > 0) {
     const r = finalize(
       preNavPrelude + regularBody,
       "/__ks_user_classic_regular.js",
@@ -714,6 +874,7 @@ __ks_diag.exited = true;
     preNavSource,
     moduleScriptUrls,
     moduleLoadErrors,
+    deferAfterModule,
     additionalModules,
     importMapModuleSource: options.importMapModuleSource ?? FALLBACK_MODULE_RESOLVER_SOURCE,
     classicRegularSourceMapURL,
