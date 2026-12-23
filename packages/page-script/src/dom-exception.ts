@@ -148,7 +148,7 @@ export function installDomException(targetGlobal: object): void {
     nativeGet: (() => unknown) | undefined,
   ): void {
     const holder = {
-      get [key](this: object): unknown {
+      get [key](): unknown {
         const domExceptionState = brand.get(this);
         if (domExceptionState) return read(domExceptionState);
         if (nativeGet) return Reflect.apply(nativeGet, this, []);
@@ -266,7 +266,7 @@ export function installDomException(targetGlobal: object): void {
 
   const defineQuotaGetter = function (key: "quota" | "requested"): void {
     const holder = {
-      get [key](this: object): number | null {
+      get [key](): number | null {
         const quotaState = quotaBrand.get(this);
         if (!quotaState) {
           throw new TypeError(

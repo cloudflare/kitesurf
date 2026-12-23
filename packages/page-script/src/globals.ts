@@ -2366,8 +2366,12 @@ export function installGlobals(
         } catch {}
         return option;
       };
-      const HTMLOptionElement = ksGlobal.HTMLOptionElement;
-      if (HTMLOptionElement && HTMLOptionElement.prototype) {
+      const HTMLOptionElement = ksGlobalByKey.HTMLOptionElement;
+      if (
+        typeof HTMLOptionElement === "function" &&
+        typeof HTMLOptionElement.prototype === "object" &&
+        HTMLOptionElement.prototype !== null
+      ) {
         Object.defineProperty(Option, "prototype", {
           value: HTMLOptionElement.prototype,
           writable: false,
