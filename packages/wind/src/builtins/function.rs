@@ -26,7 +26,6 @@ use instance_of::function_has_instance;
 #[cfg(test)]
 mod source_tests;
 
-use super::install::evaluate_parsed_script;
 use super::object::{
     CLOSURE_META_FLAG, add_method, define_data, is_callable, own_entry, set_function_meta,
 };
@@ -67,26 +66,6 @@ pub(crate) fn set_function_source(
             id,
             atom,
             text,
-            PropertyFlags::NONE,
-        )
-    });
-}
-
-/// Marks a `new Function` closure so `toString` adds `anonymous` without duplicating source.
-/// Reading the chunk's recorded slice on demand avoids a second heap copy of the body text.
-fn mark_anonymous_source(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, func: Value) {
-    let Some(id) = func.as_object() else {
-        return;
-    };
-    let atom = source_slot_atom(vm);
-    let _ = with_roots(vm, |vm| {
-        vm.root_temp(func);
-        crate::vm::property_cold::define_data_property(
-            vm,
-            host,
-            id,
-            atom,
-            Value::TRUE,
             PropertyFlags::NONE,
         )
     });
@@ -154,6 +133,48 @@ fn function_ctor_parts(
     Ok((params, body))
 }
 
+/// Compiles a parsed `new Function` body directly, keeping the 4 KB lazy deferral threshold.
+/// Skipping the wrapper script avoids an extra chunk, closure, and interpreter frame per call.
+fn compile_dynamic_function(
+    vm: &mut Vm,
+    program: &crate::parser::ast::Program,
+    fn_id: crate::parser::ast::FnId,
+    source: &str,
+) -> R<ChunkId> {
+    let first = vm.chunks.mark();
+    let lazy = vm.lazy_enabled
+        && !vm.installing_builtins
+        && source.len() >= crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE;
+    if lazy {
+        return crate::compiler::lazy_store::compile_function_program(vm, program, fn_id, source);
+    }
+    let chunk = crate::compiler::compile_function_chunk(
+        program,
+        fn_id,
+        &mut vm.heap,
+        &mut vm.atoms,
+        &mut vm.chunks,
+    )?;
+    vm.attach_source(first, source);
+    Ok(chunk)
+}
+
+fn alloc_dynamic_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
+    let mut header = ObjHeader::new(ObjectKind::Closure);
+    header.proto = vm.intrinsics.function_proto;
+    header.flags |= FLAG_CALLABLE;
+    let object = vm.rooted_alloc_object(SlabClass::Class2, header);
+    let index = vm.heap.alloc_closure(ClosureData {
+        chunk: Some(chunk),
+        env: None,
+        upvalues: Vec::new(),
+        home: None,
+    });
+    vm.heap
+        .set_payload(object, closure_payload(index, Some(chunk)));
+    Value::from_object(object)
+}
+
 fn function_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -167,7 +188,7 @@ fn function_ctor(
         let (params, body) = function_ctor_parts(vm, host, args)?;
         vm.collect_if_due(host);
         // Omit the name from the wrapper so the body never sees an inner `anonymous` binding.
-        // `mark_anonymous_source` lets `Function.prototype.toString` insert it on demand instead.
+        // `anonymous_source` and `inferred_name` supply `toString` and `name` lazily instead.
         let source = format!("(function ({params}\n) {{\n{body}\n}})");
         let body_open = params
             .len()
@@ -179,14 +200,17 @@ fn function_ctor(
                     "Source exceeds maximum parser input size",
                 )
             })?;
-        let program =
+        let (program, fn_id) =
             crate::parser::parse_dynamic_function(&source, &mut vm.atoms, vm.proposals, body_open)?;
-        let result = evaluate_parsed_script(vm, host, &program, &source)?;
-        vm.root_temp(result);
-        let length = target_length(vm, host, result)? as u32;
-        mark_anonymous_source(vm, host, result);
-        set_function_meta(vm, result, "anonymous", length);
-        Ok(result)
+        let chunk = compile_dynamic_function(vm, &program, fn_id, &source)?;
+        let anonymous = vm.atoms.intern("anonymous");
+        if let Some(entry) = vm.chunks.get_mut(chunk) {
+            entry.anonymous_source = true;
+            if let Some(body) = entry.as_resident_mut() {
+                body.inferred_name = anonymous;
+            }
+        }
+        Ok(alloc_dynamic_closure(vm, chunk))
     })
 }
 
@@ -580,16 +604,16 @@ fn function_to_string(
     }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Closure {
-        let anonymous =
-            own_entry(vm, id, source_atom).is_some_and(|entry| entry.value == Value::TRUE);
         let text = vm
             .heap
             .closures
             .get_raw(header.payload as u32)
             .and_then(|data| data.chunk)
             .and_then(|chunk| vm.chunks.get(chunk))
-            .and_then(|entry| entry.source_text())
-            .map(|text| format_closure_source(text, anonymous));
+            .and_then(|entry| {
+                let text = entry.source_text()?;
+                Some(format_closure_source(text, entry.anonymous_source))
+            });
         if let Some(text) = text {
             return Ok(sval(vm, &text));
         }

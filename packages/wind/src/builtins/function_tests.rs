@@ -481,7 +481,7 @@ fn function_constructor_rejects_param_and_body_boundary_tricks() {
         r#"new Function("a = 1) { return 1; }) //", "")"#,
         r#"new Function("a) //", "")"#,
         r#"new Function("a = `", "`) { return a;")"#,
-        r#"new Function("a = '\\\\", "') { return a;")"#,
+        r#"new Function("a = '\\", "') { return a;")"#,
         r#"new Function("a = function(", "}) { return a;")"#,
         r#"new Function("a", "return 1 }) (function () {")"#,
         r#"new Function("a", "return 1 }), (function () {")"#,
@@ -563,5 +563,52 @@ fn function_constructor_to_string_without_duplicate_source() {
     assert_eq!(
         engine.eval_script("f.toString()").expect("toString"),
         expected
+    );
+}
+
+#[test]
+fn function_constructor_direct_closure_semantics() {
+    assert_eq!(
+        eval(
+            r#"class F extends Function {} var f = new F("a", "return a + 1"); [f instanceof F, f instanceof Function, Object.getPrototypeOf(f) === F.prototype, f(4), f.name, f.length].join()"#
+        ),
+        "true,true,true,5,anonymous,1"
+    );
+    assert_eq!(
+        eval(
+            r#"function G() {} var f = Reflect.construct(Function, ["a", "return a + 2"], G); [Object.getPrototypeOf(f) === G.prototype, f(3), f.name, f.length].join()"#
+        ),
+        "true,5,anonymous,1"
+    );
+    assert_eq!(eval(r#"new Function("a", "return eval('a + 1')")(4)"#), "5");
+    assert_eq!(
+        eval(r#"new Function("a", "eval('var v = a + 2'); return v")(3)"#),
+        "5"
+    );
+    assert_eq!(
+        eval(r#"new Function("return arguments.length + arguments[1]")(10, 20)"#),
+        "22"
+    );
+    assert_eq!(
+        eval(r#"Reflect.ownKeys(new Function("a", "return a")).join()"#),
+        "length,name,prototype"
+    );
+    assert_eq!(
+        eval(
+            r#"var F = new Function("a", "this.a = a"); var o = new F(7); [o.a, o instanceof F].join()"#
+        ),
+        "7,true"
+    );
+    assert_eq!(
+        eval(
+            r#"var b = new Function("a", "b", "return a + b").bind(null, 1); [b.length, b.name, b(2)].join()"#
+        ),
+        "1,bound anonymous,3"
+    );
+    assert_eq!(
+        eval(
+            r#"try { new Function("throw new Error('x')")(); } catch (e) { e.stack.includes("at <anonymous>:") && !e.stack.includes("at anonymous") }"#
+        ),
+        "true"
     );
 }

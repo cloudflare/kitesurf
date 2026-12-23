@@ -789,6 +789,9 @@ pub struct Chunk {
     pub(crate) prologue: Option<Prologue>,
     /// Whether this is engine code that was compiled after code of the page.
     is_late_builtin: bool,
+    /// Marks a `new Function` chunk so `toString` inserts `anonymous` into its slice.
+    /// Keeping the flag here avoids defining any property on the closure at creation.
+    pub(crate) anonymous_source: bool,
     pub storage: ChunkStorage,
 }
 
@@ -813,6 +816,7 @@ impl Chunk {
             text: None,
             prologue: None,
             is_late_builtin: false,
+            anonymous_source: false,
             storage,
         }
     }

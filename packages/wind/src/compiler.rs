@@ -372,6 +372,57 @@ pub fn compile_script_in_vm(
     result.map_err(PError::into_inner)
 }
 
+/// Compiles one parsed function node directly without a one-shot script wrapper chunk.
+/// Used by `new Function` so each created closure needs no wrapper chunk or call frame.
+pub(crate) fn compile_function_chunk(
+    program: &Program,
+    fn_id: crate::parser::ast::FnId,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+) -> Result<ChunkId, JsError> {
+    let _nesting = crate::nesting::start();
+    let (arena, strings) = (&program.arena, &program.arena.strings);
+    spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
+        let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
+        compiler.push_func(None, false, false, crate::atom::Atom::INVALID);
+        compiler.compile_child_function(fn_id, 0, 0)
+    })
+    .map_err(PError::into_inner)
+}
+
+/// Compiles one parsed function node with the lazy store attached, deferring when eligible.
+/// Mirrors `compile_script_in_vm` so `new Function` keeps 4 KB deferral without a wrapper.
+pub(crate) fn compile_function_in_vm(
+    program: &Program,
+    fn_id: crate::parser::ast::FnId,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+    store: &mut Box<lazy_store::LazyStore>,
+    script: u32,
+) -> Result<ChunkId, JsError> {
+    let _nesting = crate::nesting::start();
+    store.begin();
+    let policy = store.policy;
+    let proposals = store.proposals;
+    let (arena, strings) = (&program.arena, &program.arena.strings);
+    let result = spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
+        store.undo_pending();
+        let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
+        compiler.lazy_script = script;
+        compiler.lazy_origin = 0;
+        compiler.lazy_policy = policy;
+        compiler.proposals = proposals;
+        compiler.lazy_store = Some(std::mem::take(store));
+        compiler.push_func(None, false, false, crate::atom::Atom::INVALID);
+        let result = compiler.compile_child_function(fn_id, 0, 0);
+        *store = compiler.lazy_store.take().unwrap_or_default();
+        result
+    });
+    result.map_err(PError::into_inner)
+}
+
 /// Compiles a parsed ES module into a new entry chunk (always strict).
 pub fn compile_module(
     program: &Program,

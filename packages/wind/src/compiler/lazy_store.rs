@@ -410,16 +410,42 @@ pub(crate) fn compile_script_source(
     vm: &mut crate::vm::Vm,
     source: &str,
 ) -> Result<ChunkId, JsError> {
+    let first = vm.chunks.mark();
     let program =
         crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
-    compile_script_program(vm, &program, source)
+    let mut store = std::mem::take(&mut vm.lazy_store);
+    store.proposals = vm.proposals;
+    let text: Arc<str> = Arc::from(source);
+    let script = store.add_script(Arc::clone(&text));
+    let result = crate::compiler::compile_script_in_vm(
+        &program,
+        &mut vm.heap,
+        &mut vm.atoms,
+        &mut vm.chunks,
+        false,
+        &mut store,
+        script,
+    );
+    if result.is_ok() {
+        vm.chunks.add_source(first, &text);
+    }
+    if result.is_err() {
+        // Stubs that stay behind would later free entries that belong to other functions.
+        // Those take over the numbers of the entries that go away here.
+        vm.chunks.truncate(first);
+        store.undo_pending();
+    }
+    store.drop_empty_script(script);
+    vm.lazy_store = store;
+    result
 }
 
-/// Compiles an already-parsed classic script with the VM lazy store attached.
-/// Callers that already validated the AST reuse it instead of parsing twice.
-pub(crate) fn compile_script_program(
+/// Compiles a parsed dynamic function with the VM lazy store attached.
+/// Shares `source` between the lazy store and chunk table without a script wrapper chunk.
+pub(crate) fn compile_function_program(
     vm: &mut crate::vm::Vm,
     program: &crate::parser::ast::Program,
+    fn_id: crate::parser::ast::FnId,
     source: &str,
 ) -> Result<ChunkId, JsError> {
     let first = vm.chunks.mark();
@@ -427,12 +453,12 @@ pub(crate) fn compile_script_program(
     store.proposals = vm.proposals;
     let text: Arc<str> = Arc::from(source);
     let script = store.add_script(Arc::clone(&text));
-    let result = crate::compiler::compile_script_in_vm(
+    let result = crate::compiler::compile_function_in_vm(
         program,
+        fn_id,
         &mut vm.heap,
         &mut vm.atoms,
         &mut vm.chunks,
-        false,
         &mut store,
         script,
     );
