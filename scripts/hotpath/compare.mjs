@@ -80,6 +80,31 @@ export function compare(run, quick) {
           throw new Error("unmatched memory measurements");
         (row.liveBytesDelta ??= []).push([base.liveBytesDelta, next.liveBytesDelta]);
       }
+      if (base.bytesPerElement !== undefined || next.bytesPerElement !== undefined) {
+        const baseBytes = base.bytesPerElement;
+        const nextBytes = next.bytesPerElement;
+        if (
+          !baseBytes ||
+          !nextBytes ||
+          typeof baseBytes !== "object" ||
+          typeof nextBytes !== "object" ||
+          !isDeepStrictEqual(Object.keys(baseBytes), Object.keys(nextBytes)) ||
+          Object.values(baseBytes).some((n) => !Number.isFinite(n)) ||
+          Object.values(nextBytes).some((n) => !Number.isFinite(n))
+        ) {
+          throw new Error("unmatched memory measurements");
+        }
+        if (
+          row.bytesPerElement &&
+          !isDeepStrictEqual(Object.keys(row.bytesPerElement), Object.keys(baseBytes))
+        ) {
+          throw new Error("unmatched memory measurements");
+        }
+        const bytes = (row.bytesPerElement ??= {});
+        for (const key of Object.keys(baseBytes)) {
+          (bytes[key] ??= []).push([baseBytes[key], nextBytes[key]]);
+        }
+      }
       results.set(name, row);
     }
   }
@@ -93,6 +118,17 @@ export function compare(run, quick) {
           baseline: median(row.liveBytesDelta.map(([b]) => b)),
           candidate: median(row.liveBytesDelta.map(([, c]) => c)),
         }
+      : undefined,
+    bytesPerElement: row.bytesPerElement
+      ? Object.fromEntries(
+          Object.entries(row.bytesPerElement).map(([key, pairs]) => [
+            key,
+            {
+              baseline: median(pairs.map(([b]) => b)),
+              candidate: median(pairs.map(([, c]) => c)),
+            },
+          ]),
+        )
       : undefined,
   }));
   return { environment, pairCount, confidence, cases };
@@ -113,13 +149,16 @@ function noise(metric, quick) {
  * @returns {object} */
 export function calibration(report) {
   const quick = report.confidence === null;
-  const cases = report.cases.map(({ name, wallNs, cpuNs, flags, environment }) => ({
-    name,
-    wallNs: noise(wallNs, quick),
-    cpuNs: noise(cpuNs, quick),
-    flags,
-    environment,
-  }));
+  const cases = report.cases.map(
+    ({ name, wallNs, cpuNs, flags, environment, bytesPerElement }) => ({
+      name,
+      wallNs: noise(wallNs, quick),
+      cpuNs: noise(cpuNs, quick),
+      flags,
+      environment,
+      ...(bytesPerElement ? { bytesPerElement } : {}),
+    }),
+  );
   return { ...report, calibration: true, confidence: null, quick, cases };
 }
 
@@ -250,17 +289,22 @@ export function printComparison(report) {
   }
   if (report.inputs) {
     const { baseline, candidate, workload } = report.inputs;
+    const shimHashes =
+      baseline.shim && candidate.shim
+        ? `, shim ${baseline.shim.slice(0, 12)} → ${candidate.shim.slice(0, 12)}`
+        : "";
     console.log(
-      `SHA-256 (prefixes) Wasm ${baseline.wasm.slice(0, 12)} → ${candidate.wasm.slice(0, 12)}, glue ${baseline.glue.slice(0, 12)} → ${candidate.glue.slice(0, 12)}, workload ${workload.slice(0, 12)}`,
+      `SHA-256 (prefixes) Wasm ${baseline.wasm.slice(0, 12)} → ${candidate.wasm.slice(0, 12)}, glue ${baseline.glue.slice(0, 12)} → ${candidate.glue.slice(0, 12)}${shimHashes}, workload ${workload.slice(0, 12)}`,
     );
   }
   if (report.calibration) {
     console.log(`A/A, ${report.pairCount} pairs of the same Wasm (absolute changes)`);
     console.log("Case                  Wall median   Wall max   CPU median    CPU max");
-    for (const { name, wallNs, cpuNs, flags } of report.cases) {
+    for (const { name, wallNs, cpuNs, flags, bytesPerElement } of report.cases) {
       const values = [wallNs.medianAbsPct, wallNs.maxAbsPct, cpuNs.medianAbsPct, cpuNs.maxAbsPct];
       const columns = values.map((v) => (v == null ? "—" : v.toFixed(2) + "%").padStart(11));
       console.log([name.padEnd(20), ...columns, ...flags].join(" "));
+      if (bytesPerElement) printBytesPerElement(bytesPerElement);
     }
   } else printChanges(report);
   const warnings = new Set(report.environment?.warnings);
@@ -274,6 +318,18 @@ function factor(value) {
   return value == null ? "—" : value.toFixed(3) + "×";
 }
 
+function printBytesPerElement(bytesPerElement) {
+  console.log("  Retained JS bytes per element:");
+  for (const [metricName, { baseline, candidate }] of Object.entries(bytesPerElement)) {
+    const diff = candidate - baseline;
+    const signed =
+      Math.abs(diff) < 0.05 ? "0.0" : diff > 0 ? `+${diff.toFixed(1)}` : diff.toFixed(1);
+    console.log(
+      `    ${metricName.padEnd(14)} ${baseline.toFixed(1).padStart(7)} → ${candidate.toFixed(1).padStart(7)} (${signed})`,
+    );
+  }
+}
+
 function printChanges(report) {
   const ci = report.confidence ? `${(report.confidence * 100).toFixed(1)}% CI` : "CI";
   console.log(`${report.pairCount} pairs (negative change is faster; intervals are per case)`);
@@ -282,7 +338,7 @@ function printChanges(report) {
       ci.padEnd(19) +
       "Speedup  Wins  Verdict",
   );
-  for (const { name, wallNs, cpuNs, flags, liveBytesDelta } of report.cases) {
+  for (const { name, wallNs, cpuNs, flags, liveBytesDelta, bytesPerElement } of report.cases) {
     for (const [clock, m] of [
       ["wall", wallNs],
       ["CPU", cpuNs],
@@ -307,6 +363,7 @@ function printChanges(report) {
       console.log(
         `  Median live byte change per batch: ${liveBytesDelta.baseline} → ${liveBytesDelta.candidate}`,
       );
+    if (bytesPerElement) printBytesPerElement(bytesPerElement);
   }
   if (!report.summary) return;
   for (const [clock, stats] of [

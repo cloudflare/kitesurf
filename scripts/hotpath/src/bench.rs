@@ -17,18 +17,22 @@ fn instrumented(mut bench: Command) -> Result<()> {
         .context("running workerd bench with probes")?;
     let mut samples = samples::Samples::default();
     let mut batches = HashMap::<String, usize>::new();
+    let mut needs_samples = false;
     for line in std::str::from_utf8(&out.stderr)?.lines() {
         let Some(payload) = line.strip_prefix("HOTPATH:") else {
             eprintln!("{line}");
             continue;
         };
         let (case, batch): (String, Value) = serde_json::from_str(payload)?;
-        ensure!(
-            batch["samples"]
-                .as_array()
-                .is_some_and(|events| !events.is_empty()),
-            "{case}: no probes fired inside timed batch"
-        );
+        if !case.starts_with("shim.") {
+            ensure!(
+                batch["samples"]
+                    .as_array()
+                    .is_some_and(|events| !events.is_empty()),
+                "{case}: no probes fired inside timed batch"
+            );
+            needs_samples = true;
+        }
         samples.record(&batch, &format!(" [{case}]"))?;
         *batches.entry(case).or_default() += 1;
     }
@@ -54,7 +58,7 @@ fn instrumented(mut bench: Command) -> Result<()> {
         );
     }
     ensure!(
-        batches.is_empty() && !samples.is_empty(),
+        batches.is_empty() && (!needs_samples || !samples.is_empty()),
         "missing or unmatched profiling data"
     );
     Ok(())
