@@ -2139,11 +2139,15 @@ pub(super) fn find(
             return None;
         }
     };
-    if let Some((start, len)) = quick
-        .saved_map
-        .get(&(style_addr, nodes_key(nodes)))
-        .copied()
-    {
+    let saved = (style.display == DisplayMode::TableCell)
+        .then(|| {
+            quick
+                .saved_map
+                .get(&(style_addr, nodes_key(nodes)))
+                .copied()
+        })
+        .flatten();
+    if let Some((start, len)) = saved {
         if overflow_refused(quick, style, inline, false) {
             quick.fail(doc, nodes, R_OVERFLOW);
             return None;
