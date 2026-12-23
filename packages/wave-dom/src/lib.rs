@@ -1130,19 +1130,33 @@ impl Document {
                 return;
             }
         }
-        let mut hinted = Vec::new();
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
+        let marked = |id: NodeId| {
             let has_hint = self.element(id).is_some_and(|el| {
                 el.stylo_data
                     .borrow()
                     .hint
                     .intersects(RestyleHint::RESTYLE_SELF | RestyleHint::RECASCADE_SELF)
             });
+            let has_dirty_descendants = self.links(id).is_some_and(|links| {
+                links.flags & (NODE_STYLE_DESCENDANT_DIRTY | NODE_STYLE_SUBTREE_DIRTY) != 0
+            });
+            (has_hint, has_hint || has_dirty_descendants)
+        };
+        let mut hinted = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let (has_hint, descend) = marked(id);
             if has_hint {
                 hinted.push(id);
             }
-            crate::flat_tree::for_each_flat_child(self, id, |child| stack.push(child));
+            if !descend {
+                continue;
+            }
+            crate::flat_tree::for_each_flat_child(self, id, |child| {
+                if marked(child).1 {
+                    stack.push(child);
+                }
+            });
         }
         for id in hinted {
             self.mark_node_dirty(id, true, false);
