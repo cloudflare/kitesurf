@@ -844,16 +844,19 @@ pub fn own_enumerable_keys(
             .collect()
     };
     let mut named_indices: Vec<(u32, Atom)> = Vec::new();
-    for &atom in &props {
+    let mut names = props;
+    names.retain(|&atom| {
         if atom.is_symbol() || super::call_cold::is_private_atom(atom) {
-            continue;
+            return false;
         }
-        if let Some(index) = atom_index(vm, atom)
-            && !super::arguments::is_mapped(vm, id, index)
-        {
+        let Some(index) = atom_index(vm, atom) else {
+            return true;
+        };
+        if !super::arguments::is_mapped(vm, id, index) {
             named_indices.push((index, atom));
         }
-    }
+        false
+    });
     if named_indices.is_empty() {
         for index in present {
             let enumerable = if header.kind == ObjectKind::Arguments {
@@ -903,13 +906,8 @@ pub fn own_enumerable_keys(
             }
         }
     }
-    for atom in props {
-        if atom.is_symbol() || super::call_cold::is_private_atom(atom) {
-            continue;
-        }
-        if atom_index(vm, atom).is_none() {
-            keys.push(atom_key_value(vm, atom));
-        }
+    for atom in names {
+        keys.push(atom_key_value(vm, atom));
     }
     Ok(keys)
 }
