@@ -764,22 +764,11 @@ impl<'a> Sweep<'a, '_> {
                             first: baseline(root.first_baseline),
                             last: baseline(root.last_baseline),
                         },
-                        reads_height: if child.node.kind == BoxKind::Replaced {
-                            child
-                                .node
-                                .node_id
-                                .and_then(|id| self.doc.element(id))
-                                .and_then(|el| self.styles.of(el))
-                                .is_some_and(|id| {
-                                    let own = &self.styles.get(id).style;
-                                    own.height.has_percentage()
-                                        || own.min_height.has_percentage()
-                                        || own.max_height.has_percentage()
-                                })
-                        } else {
-                            matches!(child.node.kind, BoxKind::Flex | BoxKind::Grid)
-                                || self.context().reads_own_height(child.id, space)
-                        },
+                        // A replaced item takes the block size its container gives it, so the
+                        // answer for one height does not serve another.
+                        reads_height: child.node.kind == BoxKind::Replaced
+                            || matches!(child.node.kind, BoxKind::Flex | BoxKind::Grid)
+                            || self.context().reads_own_height(child.id, space),
                     };
                 }
                 Err(reason) => reason,
