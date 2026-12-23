@@ -2776,7 +2776,7 @@ pub(super) fn find(
         let mut bad = align_bad;
         for spec in atomics {
             let ok = doc
-                .with_computed_style(spec.node, |cv| crate::style_extract::atomic_quick_ok(cv))
+                .with_computed_style(spec.node, crate::style_extract::atomic_quick_ok)
                 .unwrap_or(false);
             if !ok {
                 bad = true;
