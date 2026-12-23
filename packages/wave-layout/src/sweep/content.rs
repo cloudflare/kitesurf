@@ -631,7 +631,7 @@ impl Sweep<'_, '_> {
             run.joins = true;
             return;
         }
-        let obstacle = self.inline_obstacle(root, style, &mut run.pieces);
+        let obstacle = self.inline_obstacle(root, style, run);
         run.obstacle = run.obstacle.or(obstacle);
         let white_space = style.map(|style| self.styles.get(style).style.white_space);
         let root_flat = style.is_some_and(|id| self.styles.get(id).flat);
@@ -653,7 +653,7 @@ impl Sweep<'_, '_> {
                         goes_inside =
                             looks_inside(self.styles, style) && !self.atomic_candidate(node, style);
                         if goes_inside {
-                            let obstacle = self.inline_obstacle(node, style, &mut run.pieces);
+                            let obstacle = self.inline_obstacle(node, style, run);
                             run.obstacle = run.obstacle.or(obstacle);
                         } else {
                             self.inline_atomic_candidate(node, style, run);
@@ -684,7 +684,7 @@ impl Sweep<'_, '_> {
         &mut self,
         node: NodeId,
         style: Option<u32>,
-        pieces: &mut Vec<Piece>,
+        run: &mut Run,
     ) -> Option<Reason> {
         let el = self.doc.element(node);
         let display = style.map(|id| self.styles.get(id).style.display);
@@ -700,12 +700,20 @@ impl Sweep<'_, '_> {
         if before.is_some() || after.is_some() {
             let ok_before = match before {
                 None => true,
-                Some(Role::Inline) => self.add_piece(node, true, pieces),
+                Some(Role::Inline) => self.add_piece(node, true, &mut run.pieces),
+                Some(Role::Block | Role::Island) => {
+                    run.has_block = true;
+                    false
+                }
                 Some(_) => false,
             };
             let ok_after = match after {
                 None => true,
-                Some(Role::Inline) => self.add_piece(node, false, pieces),
+                Some(Role::Inline) => self.add_piece(node, false, &mut run.pieces),
+                Some(Role::Block | Role::Island) => {
+                    run.has_block = true;
+                    false
+                }
                 Some(_) => false,
             };
             if !ok_before || !ok_after {
