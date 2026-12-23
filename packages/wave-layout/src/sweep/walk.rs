@@ -551,8 +551,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
             let frame = &self.state.frames[index];
             (frame.context as usize, frame.bfc_inline, frame.used.width)
         };
+        let direction = self.styles.get(self.state.frames[index].style).style.direction;
         if let Some(Some(floats)) = self.state.floats.get_mut(context) {
             floats.set_band(Band { origin, inline });
+            floats.set_direction(direction);
         }
     }
 
