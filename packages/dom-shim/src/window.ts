@@ -1278,6 +1278,9 @@ function buildWindow(document: DocumentImpl) {
   });
 
   const pageDefinedGetters = new Set<string | symbol>();
+  // Prototype-inherited host globals deleted via `delete window.X` cannot be removed from
+  // globalThis's prototype, so track them here to suppress the globalThis fallback.
+  const deletedFromWindow = new Set<string | symbol>();
   // These setters stand in for writable data members and assign the page global itself, so an
   // heir's write must not reach them: it lands on the heir, as a data member's would.
   const globalSetters = new WeakSet<object>();
@@ -1337,7 +1340,8 @@ function buildWindow(document: DocumentImpl) {
   // Preserve target descriptors before global fallback to satisfy Window's Proxy invariants.
   const window: WindowObj = new Proxy(windowObj, {
     has(_t, prop) {
-      if (prop in windowObj || prop in globalThis) return true;
+      if (prop in windowObj) return true;
+      if (!deletedFromWindow.has(prop) && prop in globalThis) return true;
       return namedAccess(prop) !== undefined;
     },
     get(_t, prop) {
@@ -1355,6 +1359,9 @@ function buildWindow(document: DocumentImpl) {
         getInternalState().markNative?.(own, typeof prop === "string" ? prop : "");
         boundFromWindow.set(v, own);
         return own;
+      }
+      if (deletedFromWindow.has(prop)) {
+        return namedAccess(prop);
       }
       const v = ksGlobalByKey[prop];
       if (v === undefined && !(prop in globalThis)) {
@@ -1410,7 +1417,8 @@ function buildWindow(document: DocumentImpl) {
           return false;
         }
       }
-      const onWindow = prop in windowObj;
+      const wasDeleted = deletedFromWindow.delete(prop);
+      const onWindow = prop in windowObj || wasDeleted;
       const onGlobal = prop in ksGlobal;
       if (typeof value === "function") pageAssigned.add(value);
       if (onWindow) {
@@ -1425,6 +1433,18 @@ function buildWindow(document: DocumentImpl) {
       }
       return true;
     },
+    deleteProperty(t, prop) {
+      const own = Reflect.getOwnPropertyDescriptor(t, prop);
+      if (own && !own.configurable) return false;
+      const globalDesc = Reflect.getOwnPropertyDescriptor(ksGlobal, prop);
+      if (globalDesc && !globalDesc.configurable) return false;
+      const ok = Reflect.deleteProperty(t, prop);
+      if (!ok) return false;
+      pageDefinedGetters.delete(prop);
+      if (globalDesc) Reflect.deleteProperty(ksGlobal, prop);
+      if (prop in ksGlobal) deletedFromWindow.add(prop);
+      return true;
+    },
     defineProperty(_t, prop, desc) {
       const mirror =
         typeof prop === "string" &&
@@ -1435,6 +1455,7 @@ function buildWindow(document: DocumentImpl) {
       if (desc && typeof desc.value === "function") pageAssigned.add(desc.value);
       const ok = Reflect.defineProperty(windowObj, prop, desc);
       if (ok) {
+        deletedFromWindow.delete(prop);
         const isGetterOnly = desc !== undefined && desc.get !== undefined && desc.set === undefined;
         if (isGetterOnly) pageDefinedGetters.add(prop);
         else pageDefinedGetters.delete(prop);
