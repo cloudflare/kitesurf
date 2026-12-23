@@ -50,21 +50,22 @@ fn split_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
     if let Some(last) = found.last() {
         legacy::record_plain(vm, input, last.range.clone(), &last.captures);
     }
-    let mut pieces = Vec::with_capacity(found.len() + 1);
+    let mut values = Vec::with_capacity(found.len() + 1);
     let mut from = 0;
     for matched in found {
         if matched.range.end == from {
             continue;
         }
-        pieces.push(Some(from..matched.range.start));
-        pieces.extend(matched.captures.iter().cloned());
+        values.push(slice_value(vm, input, &(from..matched.range.start)));
+        for capture in &matched.captures {
+            let value = capture
+                .as_ref()
+                .map_or(V::UNDEFINED, |range| slice_value(vm, input, range));
+            values.push(value);
+        }
         from = matched.range.end;
     }
-    pieces.push(Some(from..size));
-    let pieces = pieces.into_iter();
-    let values =
-        pieces.map(|piece| piece.map_or(V::UNDEFINED, |range| slice_value(vm, input, &range)));
-    let values = values.collect();
+    values.push(slice_value(vm, input, &(from..size)));
     make_array_owned(vm, values)
 }
 

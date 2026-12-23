@@ -127,6 +127,40 @@ impl Steps {
     }
 }
 
+thread_local! {
+    static MATCH_SCRATCH: std::cell::Cell<Option<Box<regress::MatchScratch>>> =
+        const { std::cell::Cell::new(None) };
+}
+/// Borrows the thread's reusable `MatchScratch` and returns it bounded on drop.
+/// Nested matches take a fresh buffer so callbacks and getters never alias state.
+pub(crate) struct ScratchGuard {
+    scratch: Option<Box<regress::MatchScratch>>,
+}
+impl ScratchGuard {
+    #[inline]
+    pub(crate) fn take() -> Self {
+        let scratch = MATCH_SCRATCH.with(std::cell::Cell::take);
+        let scratch = scratch.unwrap_or_else(|| Box::new(regress::MatchScratch::default()));
+        Self {
+            scratch: Some(scratch),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self) -> &mut regress::MatchScratch {
+        self.scratch.as_deref_mut().expect("scratch guard active")
+    }
+}
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        const MAX_RETAINED_CAPTURES: usize = 128;
+        if let Some(scratch) = self.scratch.take()
+            && scratch.captures().len() <= MAX_RETAINED_CAPTURES
+        {
+            MATCH_SCRATCH.with(|cell| cell.set(Some(scratch)));
+        }
+    }
+}
 /// A validated, compiled pattern with metadata for JS match results.
 #[derive(Debug)]
 pub struct CompiledRegExp {
@@ -164,34 +198,44 @@ impl CompiledRegExp {
         self.flags.0 & RegExpFlags::HAS_INDICES != 0
     }
 
-    pub(crate) fn exec_view_raw(
+    pub(crate) fn exec_view_into(
         &self,
         text: TextView<'_>,
         start: u32,
         steps: &mut Steps,
-    ) -> Option<regress::Match> {
+        scratch: &mut regress::MatchScratch,
+    ) -> Option<Range<usize>> {
         let mut start = start as usize;
         if self.unicode_input() {
             start = text.character_start(start);
         }
-        let regex = &self.regex;
+        let re = &self.regex;
         steps.run(|budget| match text {
-            TextView::Ascii(text) => regex.find_from_ascii_with_budget(text, start, budget),
+            TextView::Ascii(text) => re.find_from_ascii_with_scratch(text, start, budget, scratch),
             TextView::Wide(units) if self.unicode_input() => {
-                regex.find_from_utf16_with_budget(units, start, budget)
+                re.find_from_utf16_with_scratch(units, start, budget, scratch)
             }
-            TextView::Wide(units) => regex.find_from_ucs2_with_budget(units, start, budget),
+            TextView::Wide(units) => re.find_from_ucs2_with_scratch(units, start, budget, scratch),
         })
     }
-
+    pub(crate) fn exec_view_with_scratch(
+        &self,
+        text: TextView<'_>,
+        start: u32,
+        steps: &mut Steps,
+        scratch: &mut regress::MatchScratch,
+    ) -> Option<RegExpMatch> {
+        let range = self.exec_view_into(text, start, steps, scratch)?;
+        Some(self.build_from_scratch(range, scratch.captures()))
+    }
     pub(crate) fn exec_view(
         &self,
         text: TextView<'_>,
         start: u32,
         steps: &mut Steps,
     ) -> Option<RegExpMatch> {
-        let raw = self.exec_view_raw(text, start, steps)?;
-        Some(self.build_from_raw(raw))
+        let mut guard = ScratchGuard::take();
+        self.exec_view_with_scratch(text, start, steps, guard.get_mut())
     }
 
     fn exec_stored(
@@ -229,15 +273,11 @@ impl CompiledRegExp {
         self.flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0
     }
 
-    fn build_from_raw(&self, raw: regress::Match) -> RegExpMatch {
-        let index = |range: Range<usize>| range.start as u32..range.end as u32;
-        let captures = raw.captures.into_iter();
-        self.build_match(
-            index(raw.range),
-            captures.map(|capture| capture.map(index)).collect(),
-        )
+    fn build_from_scratch(&self, range: Range<usize>, raw: &[Option<Range<usize>>]) -> RegExpMatch {
+        let index = |range: &Range<usize>| range.start as u32..range.end as u32;
+        let captures = raw.iter().map(|c| c.as_ref().map(index)).collect();
+        self.build_match(index(&range), captures)
     }
-
     fn build_match(&self, range: Range<u32>, captures: Vec<Option<Range<u32>>>) -> RegExpMatch {
         let indices = if self.has_indices() {
             let mut spans = Vec::with_capacity(captures.len() + 1);

@@ -503,7 +503,7 @@ fn slice_value(vm: &mut Vm, input: Sid, range: &Range<u32>) -> V { let len = ran
 
 #[rustfmt::skip]
 fn builtin_exec(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
-    match plain::exec_raw(vm, host, rx, input)? { Some(matched) => build_match_array(vm, host, input, &matched), None => Ok(V::NULL) }
+    plain::exec_to_array(vm, host, rx, input)
 }
 
 fn regexp_exec(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
