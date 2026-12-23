@@ -16,7 +16,7 @@ use crate::error::{ErrorKind, JsError};
 use crate::heap::{Heap, ObjHeader, ObjectKind, RegExpData, SlabClass};
 use crate::parser::RegExpFlags;
 use crate::shape::PropertyFlags;
-use crate::string::TextView;
+use crate::string::{Text, TextView};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::Vm;
 
@@ -339,35 +339,28 @@ impl RegExpCache {
 
 /// Parses and validates ES2025 RegExp flags from a Rust string.
 pub fn parse_regexp_flags(flags: &str) -> Result<RegExpFlags, JsError> {
-    let mut bits = 0u16;
-    for ch in flags.chars() {
-        if !ch.is_ascii() {
-            return Err(invalid_flags(flags));
-        }
-        add_flag(&mut bits, ch as u16, flags)?;
-    }
-    validate_regexp_flags_with(RegExpFlags(bits), flags)
+    let units = flags
+        .chars()
+        .map(|ch| if ch.is_ascii() { ch as u16 } else { 0 });
+    parse_flag_units(units).ok_or_else(|| invalid_flags(flags))
 }
 
 /// Parses and validates ES2025 RegExp flags from UTF-16 code units.
 pub fn parse_regexp_flags_units(flags: &[u16]) -> Result<RegExpFlags, JsError> {
-    let text = String::from_utf16_lossy(flags);
-    let mut bits = 0u16;
-    for &unit in flags {
-        add_flag(&mut bits, unit, &text)?;
-    }
-    validate_regexp_flags_with(RegExpFlags(bits), &text)
+    parse_flag_units(flags.iter().copied())
+        .ok_or_else(|| invalid_flags(&String::from_utf16_lossy(flags)))
 }
 
 /// Parses and validates flags from a heap string.
 pub fn parse_regexp_flags_from_heap(heap: &Heap, flags: StringId) -> Result<RegExpFlags, JsError> {
-    let text = heap.strings.to_rust_string_lossy(flags);
-    let mut bits = 0u16;
-    for index in 0..heap.strings.len(flags) {
-        let unit = heap.strings.code_unit_at(flags, index);
-        add_flag(&mut bits, unit.ok_or_else(|| invalid_flags(&text))?, &text)?;
-    }
-    validate_regexp_flags_with(RegExpFlags(bits), &text)
+    let parsed = match heap.strings.text(flags) {
+        Some(Text::Latin1(bytes)) => parse_flag_units(bytes.iter().map(|&b| u16::from(b))),
+        Some(Text::Utf16(units)) => parse_flag_units(units.iter().copied()),
+        None => parse_flag_units(
+            (0..heap.strings.len(flags)).map(|i| heap.strings.code_unit_at(flags, i).unwrap_or(0)),
+        ),
+    };
+    parsed.ok_or_else(|| invalid_flags(&heap.strings.to_rust_string_lossy(flags)))
 }
 
 /// The atom of `lastIndex`, which every new RegExp and every match needs. The heap remembers it,
@@ -587,38 +580,37 @@ fn invalid_pattern(pattern: &[u16], flags: RegExpFlags, reason: &str) -> JsError
     )
 }
 
-fn add_flag(bits: &mut u16, unit: u16, text: &str) -> Result<(), JsError> {
-    let bit = match unit {
-        0x64 => RegExpFlags::HAS_INDICES,
-        0x67 => RegExpFlags::GLOBAL,
-        0x69 => RegExpFlags::IGNORE_CASE,
-        0x6D => RegExpFlags::MULTILINE,
-        0x73 => RegExpFlags::DOT_ALL,
-        0x75 => RegExpFlags::UNICODE,
-        0x76 => RegExpFlags::UNICODE_SETS,
-        0x79 => RegExpFlags::STICKY,
-        _ => return Err(invalid_flags(text)),
-    };
-    if *bits & bit != 0 {
-        return Err(invalid_flags(text));
+fn flag_bit(unit: u16) -> Option<u16> {
+    match unit {
+        0x64 => Some(RegExpFlags::HAS_INDICES),
+        0x67 => Some(RegExpFlags::GLOBAL),
+        0x69 => Some(RegExpFlags::IGNORE_CASE),
+        0x6D => Some(RegExpFlags::MULTILINE),
+        0x73 => Some(RegExpFlags::DOT_ALL),
+        0x75 => Some(RegExpFlags::UNICODE),
+        0x76 => Some(RegExpFlags::UNICODE_SETS),
+        0x79 => Some(RegExpFlags::STICKY),
+        _ => None,
     }
-    *bits |= bit;
-    Ok(())
+}
+
+fn parse_flag_units(units: impl IntoIterator<Item = u16>) -> Option<RegExpFlags> {
+    let mut bits = 0u16;
+    for unit in units {
+        let bit = flag_bit(unit)?;
+        if bits & bit != 0 {
+            return None;
+        }
+        bits |= bit;
+    }
+    let both = bits & RegExpFlags::UNICODE != 0 && bits & RegExpFlags::UNICODE_SETS != 0;
+    (!both).then_some(RegExpFlags(bits))
 }
 
 fn validate_regexp_flags(flags: RegExpFlags) -> Result<RegExpFlags, JsError> {
-    let text = regexp_flags_to_string(flags);
-    validate_regexp_flags_with(flags, &text)
-}
-
-fn validate_regexp_flags_with(flags: RegExpFlags, text: &str) -> Result<RegExpFlags, JsError> {
-    if flags.0 & !ALL_FLAGS != 0 {
-        return Err(invalid_flags(text));
-    }
-    let both_unicode =
-        flags.0 & RegExpFlags::UNICODE != 0 && flags.0 & RegExpFlags::UNICODE_SETS != 0;
-    if both_unicode {
-        return Err(invalid_flags(text));
+    let both = flags.0 & RegExpFlags::UNICODE != 0 && flags.0 & RegExpFlags::UNICODE_SETS != 0;
+    if flags.0 & !ALL_FLAGS != 0 || both {
+        return Err(invalid_flags(&regexp_flags_to_string(flags)));
     }
     Ok(flags)
 }

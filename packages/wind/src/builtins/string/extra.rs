@@ -373,15 +373,17 @@ fn do_replace(
         let replacement = Replacement::template(&mut vm.heap.strings, template);
         return replace(vm, host, input, pattern, &replacement, all).map(sv);
     }
+    if search.is_object() {
+        let texts = [receiver, replace_value];
+        if let Some(result) = replace_text(vm, &mut *host, search, texts, all) {
+            return result;
+        }
+    }
     with_roots(vm, |vm| {
         vm.root_temp(receiver);
         vm.root_temp(search);
         vm.root_temp(replace_value);
         if search.is_object() {
-            let texts = [receiver, replace_value];
-            if let Some(result) = replace_text(vm, &mut *host, search, texts, all) {
-                return result;
-            }
             if all && is_regexp(vm, &mut *host, search)? {
                 let flags = fget(vm, &mut *host, search, "flags")?;
                 if flags.is_nullish() {

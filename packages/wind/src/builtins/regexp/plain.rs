@@ -94,76 +94,129 @@ fn protocol(vm: &mut Vm) -> RegExpProtocol {
     verdict
 }
 
-/// Whether `replace` and `replaceAll` of a string would only find built-in methods on a RegExp
-/// that `is_plain` accepts.
-pub(super) fn replaces_as_built_in(vm: &mut Vm) -> bool {
-    protocol(vm).replace
-}
-
 /// Where `lastIndex` is, if it takes no script to read or write it. A RegExp that serves as a
 /// prototype is left out, because writes to those have to reach the inline caches.
 #[derive(Clone, Copy)]
 enum LastIndex {
+    Inline0,
     Slot(u16),
     Entry,
 }
 
-fn last_index(vm: &mut Vm, id: Oid) -> Option<(LastIndex, f64)> {
-    let atom = last_index_atom(vm);
+#[derive(Clone, Copy)]
+pub(super) struct PlainRx {
+    pub(super) id: Oid,
+    pub(super) data: RegExpData,
+    pub(super) flags: Flags,
+    place: LastIndex,
+    last_index_raw: V,
+    last_index: f64,
+    pub(super) replace_builtin: bool,
+}
+
+fn last_index(vm: &mut Vm, id: Oid) -> Option<(LastIndex, V, f64)> {
     let header = vm.heap.header(id);
     if header.flags & FLAG_IS_PROTO != 0 {
         return None;
     }
-    let (place, flags, value) = if header.shape == ShapeId::DICT {
-        // Every RegExp is created with this property and cannot lose it, so it is always the
-        // first one, and reading that takes no hashing.
+    let (place, flags, value) = if header.shape == regexp_shape(vm) && header.inline_cap > 0 {
+        (
+            LastIndex::Inline0,
+            PFlags::WRITABLE,
+            vm.heap.inline_value(id, 0),
+        )
+    } else if header.shape == ShapeId::DICT {
+        let atom = last_index_atom(vm);
         let entry = dict_of(vm, id)?.iter().next()?;
         let known = (entry.atom == atom).then_some(LastIndex::Entry)?;
         (known, entry.flags, entry.value)
     } else {
+        let atom = last_index_atom(vm);
         let slot = vm.heap.shapes.lookup(header.shape, atom)?;
         let value = read_own_slot(vm, id, header, slot.offset);
         (LastIndex::Slot(slot.offset), slot.flags, value)
     };
     let usable = flags.is_writable() && !flags.is_accessor();
     let number = value.as_f64().filter(|_| usable)?;
-    Some((place, number))
+    Some((place, value, number))
 }
 
-fn store_last_index(
+fn store_last_index_direct(
     vm: &mut Vm,
-    host: H<'_>,
-    rx: V,
-    place: Option<LastIndex>,
+    id: Oid,
+    place: LastIndex,
+    current: V,
     index: u32,
 ) -> R<()> {
-    match (place, rx.as_object()) {
-        (Some(LastIndex::Slot(offset)), Some(id)) => write_own_slot(vm, id, offset, num(index)),
-        (Some(LastIndex::Entry), Some(id)) => {
+    let next = num(index);
+    if current.0 == next.0 {
+        return Ok(());
+    }
+    match place {
+        LastIndex::Inline0 => {
+            vm.heap.set_inline_value(id, 0, next);
+            Ok(())
+        }
+        LastIndex::Slot(offset) => write_own_slot(vm, id, offset, next),
+        LastIndex::Entry => {
             let raw = vm.heap.header(id).aux;
             if let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(raw)
                 && let Some(entry) = dict.iter_mut().next()
             {
-                entry.value = num(index);
+                entry.value = next;
             }
             Ok(())
         }
-        _ => set_li(vm, host, rx, index),
     }
+}
+
+pub(super) fn plain_rx(vm: &mut Vm, rx: V) -> Option<PlainRx> {
+    let id = rx.as_object()?;
+    let header = vm.heap.header(id);
+    let proto = vm.intrinsics.regexp_proto?;
+    if header.kind != ObjectKind::RegExp
+        || header.proto != Some(proto)
+        || header.flags & FLAG_IS_PROTO != 0
+    {
+        return None;
+    }
+    let (place, raw_li) = if header.shape == regexp_shape(vm) && header.inline_cap > 0 {
+        (LastIndex::Inline0, vm.heap.inline_value(id, 0))
+    } else if header.shape == ShapeId::DICT {
+        let atom = last_index_atom(vm);
+        let dict = vm.heap.dicts.get_raw(header.aux)?;
+        let entry = (dict.len() == 1).then(|| dict.iter().next()).flatten()?;
+        let usable = entry.atom == atom && entry.flags.is_writable() && !entry.flags.is_accessor();
+        usable.then_some((LastIndex::Entry, entry.value))?
+    } else {
+        return None;
+    };
+    let last_index = raw_li.as_f64()?;
+    let verdict = protocol(vm);
+    if !verdict.exec {
+        return None;
+    }
+    let data = *vm.heap.regexps.get_raw(header.payload as u32)?;
+    let flags = if data.flags_bits & RegExpData::PARSED != 0 {
+        Flags(data.flags_bits as u16)
+    } else {
+        parse_regexp_flags_from_heap(&vm.heap, data.flags).ok()?
+    };
+    Some(PlainRx {
+        id,
+        data,
+        flags,
+        place,
+        last_index_raw: raw_li,
+        last_index,
+        replace_builtin: verdict.replace,
+    })
 }
 
 /// Recognizes a RegExp on which a whole operation can run in Rust: nothing shadows the built-in
 /// protocol, and `lastIndex` is the only own property and holds a number.
 pub(super) fn is_plain(vm: &mut Vm, rx: V) -> bool {
-    let Some(id) = regexp_id(vm, rx) else {
-        return false;
-    };
-    let alone = vm.heap.shape_of(id) == regexp_shape(vm)
-        || dict_of(vm, id).is_some_and(|dict| dict.len() == 1);
-    alone
-        && vm.heap.proto_of(id) == vm.intrinsics.regexp_proto
-        && last_index(vm, id).is_some()
-        && protocol(vm).exec
+    plain_rx(vm, rx).is_some()
 }
 
 pub(super) fn length_of(number: f64) -> u64 {
@@ -173,22 +226,60 @@ pub(super) fn length_of(number: f64) -> u64 {
     number.min(MAX_LEN as f64) as u64
 }
 
+pub(super) fn exec_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<Option<RegExpMatch>> {
+    let tracked = plain.flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0;
+    let start = if tracked {
+        length_of(plain.last_index)
+    } else {
+        0
+    };
+    let matched = if start > u64::from(vm.heap.strings.len(input)) {
+        None
+    } else {
+        engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
+            compiled.exec_heap_fuel(vm, input, start as u32)
+        })?
+    };
+    if tracked {
+        let next = matched.as_ref().map_or(0, |matched| matched.range.end);
+        store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, next)?;
+    }
+    if let Some(matched) = &matched {
+        legacy::record_plain(vm, input, matched.range.clone(), &matched.captures);
+    }
+    Ok(matched)
+}
+
 /// `RegExpBuiltinExec` up to the point where it would build the match array, which most callers
 /// never look at.
 pub(super) fn exec_raw(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<Option<RegExpMatch>> {
     let id = regexp_id(vm, rx).ok_or_else(|| type_err(BAD))?;
+    if let Some((place, raw_li, number)) = last_index(vm, id) {
+        let (_, data, flags) = regexp_data(vm, rx)?;
+        let tracked = flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0;
+        let start = if tracked { length_of(number) } else { 0 };
+        let matched = if start > u64::from(vm.heap.strings.len(input)) {
+            None
+        } else {
+            engine::with_compiled(vm, id, &data, flags, |vm, compiled| {
+                compiled.exec_heap_fuel(vm, input, start as u32)
+            })?
+        };
+        if tracked {
+            let next = matched.as_ref().map_or(0, |matched| matched.range.end);
+            store_last_index_direct(vm, id, place, raw_li, next)?;
+        }
+        if let Some(matched) = &matched {
+            legacy::record_match_id(vm, id, input, matched);
+        }
+        return Ok(matched);
+    }
     with_roots(vm, |vm| {
         vm.root_temp(rx);
         vm.root_temp(sv(input));
-        let direct = last_index(vm, id);
-        let start = match direct {
-            Some((_, number)) => length_of(number),
-            None => {
-                let last = get_last_index(vm, host, rx)?;
-                vm.root_temp(last);
-                to_length(vm, host, last)?
-            }
-        };
+        let last = get_last_index(vm, host, rx)?;
+        vm.root_temp(last);
+        let start = to_length(vm, host, last)?;
         // Converting `lastIndex` can run a script that recompiles the pattern, so the pattern
         // and the flags are only read now.
         let (_, data, flags) = regexp_data(vm, rx)?;
@@ -197,15 +288,16 @@ pub(super) fn exec_raw(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<Option<
         let matched = if start > u64::from(vm.heap.strings.len(input)) {
             None
         } else {
-            let compiled = engine::compile_object(vm, id, &data, flags)?;
-            compiled.exec_heap_fuel(vm, input, start as u32)?
+            engine::with_compiled(vm, id, &data, flags, |vm, compiled| {
+                compiled.exec_heap_fuel(vm, input, start as u32)
+            })?
         };
         if tracked {
             let next = matched.as_ref().map_or(0, |matched| matched.range.end);
-            store_last_index(vm, host, rx, direct.map(|(place, _)| place), next)?;
+            set_li(vm, host, rx, next)?;
         }
         if let Some(matched) = &matched {
-            legacy::record_match(vm, rx, input, matched);
+            legacy::record_match_id(vm, id, input, matched);
         }
         Ok(matched)
     })
@@ -213,20 +305,19 @@ pub(super) fn exec_raw(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<Option<
 
 /// Runs a global loop. It stores `lastIndex` once, because the loop ends on a failed match that
 /// resets it, and records only the last match for `RegExp.$1` since no script runs in between.
-fn exec_all(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<Matches> {
-    let (id, data, flags) = regexp_data(vm, rx)?;
-    let place = last_index(vm, id).map(|(place, _)| place);
-    store_last_index(vm, host, rx, place, 0)?;
-    let compiled = engine::compile_object(vm, id, &data, flags)?;
-    let found = compiled.exec_all_fuel(vm, input)?;
+fn exec_all(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<Matches> {
+    store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, 0)?;
+    let found = engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
+        compiled.exec_all_fuel(vm, input)
+    })?;
     if let Some(last) = found.last() {
-        legacy::record_match(vm, rx, input, last);
+        legacy::record_plain(vm, input, last.range.clone(), &last.captures);
     }
     Ok(found)
 }
 
-pub(super) fn match_strings(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
-    let found = exec_all(vm, host, rx, input)?;
+pub(super) fn match_strings(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
+    let found = exec_all(vm, plain, input)?;
     if found.is_empty() {
         return Ok(V::NULL);
     }
@@ -238,13 +329,14 @@ pub(super) fn match_strings(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V>
 
 /// `Symbol.search` puts `lastIndex` back when it is done. On a plain RegExp nothing can see it
 /// change in between, so it is not written at all.
-pub(super) fn search(vm: &mut Vm, rx: V, input: Sid) -> R<V> {
-    let (id, data, flags) = regexp_data(vm, rx)?;
-    let compiled = engine::compile_object(vm, id, &data, flags)?;
-    let Some(matched) = compiled.exec_heap_fuel(vm, input, 0)? else {
+pub(super) fn search(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
+    let matched = engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
+        compiled.exec_heap_fuel(vm, input, 0)
+    })?;
+    let Some(matched) = matched else {
         return Ok(V::from_i32(-1));
     };
-    legacy::record_match(vm, rx, input, &matched);
+    legacy::record_plain(vm, input, matched.range.clone(), &matched.captures);
     Ok(num(matched.range.start))
 }
 
@@ -421,20 +513,24 @@ fn replacer_args(
 /// Calls the replacer for every match. All matches are known by then, so it does not matter what
 /// the function does to the RegExp.
 fn call_replacer(vm: &mut Vm, host: H<'_>, function: V, input: Sid, found: &[RegExpMatch]) -> R<V> {
-    let mut out = Output::for_input(vm.heap.strings.read(input));
-    with_callback(vm, host, function, V::UNDEFINED, |vm, host, replacer| {
-        for matched in found {
-            let roots = vm.heap.roots.len();
-            let args = replacer_args(vm, host, input, matched)?;
-            let value = replacer.call_all(vm, host, &args)?;
-            vm.root_temp(value);
-            out.keep(vm.heap.strings.read(input), &matched.range)?;
-            out.push_value(vm, host, value)?;
-            vm.heap.roots.truncate(roots);
-        }
-        Ok(())
-    })?;
-    out.finish(vm, input)
+    with_roots(vm, |vm| {
+        vm.root_temp(sv(input));
+        vm.root_temp(function);
+        let mut out = Output::for_input(vm.heap.strings.read(input));
+        with_callback(vm, host, function, V::UNDEFINED, |vm, host, replacer| {
+            for matched in found {
+                let roots = vm.heap.roots.len();
+                let args = replacer_args(vm, host, input, matched)?;
+                let value = replacer.call_all(vm, host, &args)?;
+                vm.root_temp(value);
+                out.keep(vm.heap.strings.read(input), &matched.range)?;
+                out.push_value(vm, host, value)?;
+                vm.heap.roots.truncate(roots);
+            }
+            Ok(())
+        })?;
+        out.finish(vm, input)
+    })
 }
 
 fn expand(vm: &mut Vm, input: Sid, template: Sid, found: &[RegExpMatch]) -> R<V> {
@@ -456,20 +552,126 @@ fn expand(vm: &mut Vm, input: Sid, template: Sid, found: &[RegExpMatch]) -> R<V>
     out.finish(vm, input)
 }
 
+fn is_plain_ascii_literal(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes
+            .iter()
+            .all(|&b| b < 0x80 && !b"^$\\.*+?()[]{}|".contains(&b))
+}
+
+fn finish_literal_miss(
+    vm: &mut Vm,
+    plain: PlainRx,
+    global: bool,
+    input: Sid,
+    input_len: usize,
+) -> R<V> {
+    vm.charge_work(input_len as u64)?;
+    if global {
+        store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, 0)?;
+    }
+    Ok(sv(input))
+}
+
+fn finish_literal_hit(
+    vm: &mut Vm,
+    plain: PlainRx,
+    global: bool,
+    input: Sid,
+    result: Sid,
+    last: Range<u32>,
+    work: u64,
+) -> R<V> {
+    vm.charge_work(work)?;
+    if global {
+        store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, 0)?;
+    }
+    legacy::record_plain(vm, input, last, &[]);
+    Ok(sv(result))
+}
+
+/// Replaces a plain ASCII literal whose template has no `$`, skipping compilation and match
+/// lists while preserving `lastIndex`, fuel accounting, and legacy `RegExp` statics.
+fn replace_literal(vm: &mut Vm, plain: PlainRx, input: Sid, template: Sid) -> Option<R<V>> {
+    if plain.flags.0 & (Flags::IGNORE_CASE | Flags::STICKY) != 0 {
+        return None;
+    }
+    let global = plain.flags.0 & Flags::GLOBAL != 0;
+    let (Some(Text::Latin1(pat)), Some(Text::Latin1(with)), Some(Text::Latin1(haystack))) = (
+        vm.heap.strings.text(plain.data.source),
+        vm.heap.strings.text(template),
+        vm.heap.strings.text(input),
+    ) else {
+        return None;
+    };
+    if !is_plain_ascii_literal(pat) || with.contains(&(DOLLAR as u8)) {
+        return None;
+    }
+    let input_len = haystack.len();
+    let Some(first) = crate::builtins::string_ops::find_bytes(haystack, pat) else {
+        return Some(finish_literal_miss(vm, plain, global, input, input_len));
+    };
+    let mut out = TextBuilder::with_capacity(input_len);
+    let mut from = 0usize;
+    let mut pos = first;
+    let mut last_start;
+    loop {
+        let add = (pos - from) + with.len();
+        if out.len() as u64 + add as u64 > u64::from(MAX_STRING_UNITS) || !out.try_reserve(add) {
+            return Some(Err(err(ErrorKind::RangeError, "Invalid string length")));
+        }
+        out.push_text(Text::Latin1(&haystack[from..pos]));
+        out.push_text(Text::Latin1(with));
+        last_start = pos;
+        from = pos + pat.len();
+        if !global {
+            break;
+        }
+        let Some(rel) = crate::builtins::string_ops::find_bytes(&haystack[from..], pat) else {
+            break;
+        };
+        pos = from + rel;
+    }
+    let tail = &haystack[from..];
+    if out.len() as u64 + tail.len() as u64 > u64::from(MAX_STRING_UNITS)
+        || !out.try_reserve(tail.len())
+    {
+        return Some(Err(err(ErrorKind::RangeError, "Invalid string length")));
+    }
+    out.push_text(Text::Latin1(tail));
+    let last_end = (last_start + pat.len()) as u32;
+    let work = (input_len + out.len()) as u64;
+    let result = out.finish(&mut vm.heap.strings);
+    Some(finish_literal_hit(
+        vm,
+        plain,
+        global,
+        input,
+        result,
+        last_start as u32..last_end,
+        work,
+    ))
+}
+
 /// The caller keeps the input and the replacement alive.
 /// Both are read again after a replacer has run code of the page.
 pub(super) fn replace(
     vm: &mut Vm,
     host: H<'_>,
-    rx: V,
+    plain: PlainRx,
     input: Sid,
     replacement: Replacement,
 ) -> R<V> {
-    let global = regexp_data(vm, rx)?.2.0 & Flags::GLOBAL != 0;
-    let found = if global {
-        exec_all(vm, host, rx, input)?
+    if let Replacement::Template(template) = replacement
+        && let Some(result) = replace_literal(vm, plain, input, template)
+    {
+        return result;
+    }
+    let global = plain.flags.0 & Flags::GLOBAL != 0;
+    let found: Matches = if global {
+        exec_all(vm, plain, input)?
     } else {
-        exec_raw(vm, host, rx, input)?.into_iter().collect()
+        exec_plain(vm, plain, input)?.into_iter().collect()
     };
     if found.is_empty() {
         return Ok(sv(input));
