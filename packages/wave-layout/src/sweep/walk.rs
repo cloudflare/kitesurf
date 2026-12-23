@@ -80,8 +80,9 @@ pub(super) struct Records {
     pub(super) stats: nested::Stats,
     pub(super) reuse: nested::skip::Ranges,
     pub(super) skipped: u32,
-    /// Conservative after rollback: only a discard can leave a dead ancestor.
-    pub(super) may_have_dead: bool,
+    /// Rolling back past the earliest hole makes all remaining records live.
+    pub(super) first_dead: Option<u32>,
+    pub(super) live_memo: rustc_hash::FxHashMap<(crate::BoxId, u64), super::island::Island>,
 }
 
 /// The top edge of a child that is about to get its place.

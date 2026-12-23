@@ -194,6 +194,9 @@ impl Sweep<'_, '_> {
 
 impl Records {
     pub(super) fn discard_ranges(&mut self, start: u32) {
+        if self.first_dead.is_some_and(|first| first >= start) {
+            self.first_dead = None;
+        }
         self.reuse.saved.truncate_from(start);
         if self.skipped == 0 {
             return;
@@ -258,7 +261,9 @@ impl Records {
     fn copy_range(&mut self, old: &Self, saved: &Saved) {
         let start = saved.inputs.start;
         let end = saved.end;
-        self.may_have_dead |= old.may_have_dead;
+        if let Some(first) = old.first_dead.filter(|first| *first < end.block) {
+            self.note_dead(first.max(start.block - 1));
+        }
         self.blocks.append_until(&old.blocks, end.block);
         self.paragraphs.append_until(&old.paragraphs, end.paragraph);
         self.atomics

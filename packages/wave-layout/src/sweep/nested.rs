@@ -497,8 +497,6 @@ pub(in crate::sweep) struct Work<'a> {
     fragments: FragmentTree,
     cache: LayoutCache,
     memo: FxHashMap<(BoxId, Given), Answer>,
-    /// Old-engine answers for live boxes, keyed by the box and the bits of its constraints.
-    live_memo: FxHashMap<(BoxId, u64), Island>,
     pub(in crate::sweep) cell_lines: FxHashMap<BoxId, CellLine>,
     intrinsic: FxHashMap<grid::IntrinsicKey, (f32, f32)>,
     widths: crate::sweep::intrinsic::Cache,
@@ -525,12 +523,16 @@ struct Sorted {
 }
 
 impl Records {
+    fn note_dead(&mut self, at: u32) {
+        self.first_dead = Some(self.first_dead.map_or(at, |first| first.min(at)));
+    }
+
     fn discard(&mut self, last: Nested) {
         if last.end.block == self.blocks.len() {
             self.rollback(last.start);
         } else if let Some(root) = self.blocks.get_mut(last.start.block) {
             root.flags |= RECORD_DEAD;
-            self.may_have_dead = true;
+            self.note_dead(last.start.block);
         }
     }
 
@@ -1234,8 +1236,14 @@ impl<'a> Sweep<'a, '_> {
             parent_style.direction,
             align,
         );
+        // Grid builds its own child spaces from the resolved track area.
+        let room = if own.display == DisplayMode::Grid {
+            used.width
+        } else {
+            self.viewport_width()
+        };
         let mut space = ConstraintSpace::for_viewport(
-            self.viewport_width(),
+            room,
             self.doc.viewport().height,
             WritingMode::HorizontalTb,
             own.direction,
@@ -1262,7 +1270,13 @@ impl<'a> Sweep<'a, '_> {
         if blocked {
             return None;
         }
-        let result = self.flow_layout(id, node, style, parent_record, used, &space);
+        // A trial can leave holes and incomplete positioned entries. Only retain
+        // ranges from the final placement, where a later replay can use them.
+        let result = if self.work.trial {
+            self.container(id, parent_record, used, &space)
+        } else {
+            self.flow_layout(id, node, style, parent_record, used, &space)
+        };
         if self.work.depth == 0 {
             self.records.stats.finish();
             self.work.memo.clear();

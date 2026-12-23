@@ -141,7 +141,11 @@ impl Sweep<'_, '_> {
         why: Reason,
     ) -> Option<Island> {
         let key = live_key(id, space);
-        let result = if let Some(island) = self.work.live_memo.get(&key).copied() {
+        let prior = self.kept.as_ref().filter(|_| self.marks.is_none());
+        let result = if let Some(island) = self.records.live_memo.get(&key).copied() {
+            Some(island)
+        } else if let Some(&island) = prior.and_then(|last| last.records.live_memo.get(&key)) {
+            self.records.live_memo.insert(key, island);
             Some(island)
         } else {
             let mut ctx = self.context();
@@ -152,7 +156,7 @@ impl Sweep<'_, '_> {
             ctx.take_back(mark);
             drop(ctx);
             if let Some(island) = result {
-                self.work.live_memo.insert(key, island);
+                self.records.live_memo.insert(key, island);
             }
             result
         };

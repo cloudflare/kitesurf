@@ -103,6 +103,7 @@ impl SweepProbe {
     pub(super) fn records_mut(&mut self) -> &mut Records {
         self.complete = None;
         self.records.reuse = Default::default();
+        self.records.live_memo.clear();
         &mut self.records
     }
 

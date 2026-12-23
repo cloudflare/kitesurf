@@ -10,8 +10,8 @@ use super::dirty::Marks;
 use super::record::{ParagraphRecord, NO_RECORD, RECORD_DEAD};
 use super::walk::Records;
 
-/// The width part of a block record key, as `walk.rs` and `nested.rs` build it.
-const KEY_WIDTH: u64 = 0x9E37_79B9_7F4A_7C15;
+/// Multiplicative hash for the paragraph's first node.
+const NODE_HASH: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Old paragraphs to try from the cursor before the table.
 const AHEAD: u32 = 8;
 /// Paragraphs in a chunk, as `Chunks` builds them.
@@ -237,7 +237,7 @@ impl Kept {
 
     /// A dead range leaves its descendants in the chunks, so walk up to a live root.
     pub(super) fn live(&self, mut at: u32) -> bool {
-        if !self.records.may_have_dead {
+        if self.records.first_dead.is_none_or(|first| at < first) {
             return true;
         }
         loop {
@@ -303,6 +303,6 @@ impl Kept {
 
     fn home(first: NodeId, mask: usize) -> usize {
         let key = u64::from(first.raw());
-        ((key ^ (key >> 32)).wrapping_mul(KEY_WIDTH) as usize) & mask
+        ((key ^ (key >> 32)).wrapping_mul(NODE_HASH) as usize) & mask
     }
 }
