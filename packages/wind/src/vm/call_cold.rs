@@ -59,9 +59,8 @@ fn bound_target(vm: &Vm, header: ObjHeader) -> Option<Value> {
     vm.heap
         .closures
         .get_raw(header.payload as u32)
-        .and_then(|data| data.upvalues.first().copied())
-        .and_then(|upvalue| vm.heap.upvalues.get_raw(upvalue.raw()))
-        .map(|cell| cell.value)
+        .and_then(|data| data.env)
+        .map(Value::from_object)
 }
 pub(crate) fn closure_is_constructor(vm: &Vm, id: ObjectId) -> bool {
     value_is_constructor(vm, Value::from_object(id))

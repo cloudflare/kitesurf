@@ -579,6 +579,7 @@ fn get_prop_ic_with(
         if cache.atom == Atom::LENGTH
             && let Some(length) = super::upvalue::unasked_length(vm, header)
         {
+            ic.once(vm, ShapeId::EMPTY, 0, pack_kind(IcKind::TypedLength));
             return OpResult::Value(length);
         }
         if let Entered::Failed(getter) = entered {
