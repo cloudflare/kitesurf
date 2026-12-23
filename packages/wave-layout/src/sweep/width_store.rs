@@ -12,9 +12,15 @@ use wave_text::font_choice::fnv1a;
 
 use super::intrinsic::{Reason, REASONS};
 use super::record::Chunks;
+use crate::box_tree::{BoxKind, BoxNode, BoxTree};
 use crate::context::ConstraintSpace;
+use crate::fc::block::style_uses_room;
 use crate::fc::LayoutCtx;
 use crate::geometry::IntrinsicSizes;
+use crate::style_extract::{
+    BoxStyle, DisplayMode, FlexDirection, FlexWrap, FloatSide, GridTrackList, LengthPct,
+    LengthPctAuto, OverflowWrap, PositionKind, TrackSize,
+};
 use crate::BoxId;
 
 const PREV_MASK: u32 = (1 << 27) - 1;
@@ -460,11 +466,121 @@ pub(super) fn old_measure(
     } else {
         ctx.measure_intrinsic(box_id, space)
     };
-    let read = ctx.reads_room;
-    ctx.reads_room = saved || read;
+    let read = ctx.reads_room && !room_free(ctx, box_id);
+    ctx.reads_room = saved || ctx.reads_room;
     if let Some(node) = node {
         let key = if read { full_key } else { free_key };
         store.put(node, key, Ok(sizes));
     }
     sizes
+}
+
+/// Whether the box and everything below it answer the same intrinsic widths at every room.
+fn room_free(ctx: &LayoutCtx<'_>, id: BoxId) -> bool {
+    let boxes = ctx.boxes;
+    let mut stack = vec![id];
+    while let Some(id) = stack.pop() {
+        let Some(node) = boxes.get(id) else {
+            return false;
+        };
+        let style = boxes.style_by_id(node.style_id);
+        if !room_free_style(style)
+            || ctx.first_line_sources.contains_key(&id)
+            || !room_free_kind(boxes, id, node, style)
+        {
+            return false;
+        }
+        stack.extend(boxes.children(id));
+    }
+    true
+}
+
+fn room_free_style(style: &BoxStyle) -> bool {
+    let stretch = |value: LengthPctAuto| value.has_stretch_basis();
+    let inline_relative = style.position == PositionKind::Relative
+        && (matches!(
+            style.display,
+            DisplayMode::Inline
+                | DisplayMode::InlineBlock
+                | DisplayMode::InlineFlex
+                | DisplayMode::InlineGrid
+                | DisplayMode::InlineTable
+        ) || style.display.is_ruby_part());
+    !style_uses_room(style)
+        && !style.display.is_ruby_part()
+        && style.aspect_ratio.is_none()
+        && !inline_relative
+        && style.float == FloatSide::None
+        && matches!(style.text_indent, LengthPct::Px(_))
+        && matches!(style.row_gap, LengthPct::Px(_))
+        && matches!(style.column_gap, LengthPct::Px(_))
+        && !matches!(
+            style.overflow_wrap,
+            OverflowWrap::BreakWord | OverflowWrap::Anywhere
+        )
+        && !stretch(style.width)
+        && !stretch(style.min_width)
+        && !stretch(style.max_width)
+        && !stretch(style.height)
+        && !stretch(style.min_height)
+        && !stretch(style.max_height)
+}
+
+fn room_free_kind(boxes: &BoxTree, id: BoxId, node: &BoxNode, style: &BoxStyle) -> bool {
+    match node.kind {
+        BoxKind::Ruby => false,
+        BoxKind::Replaced => !boxes.meta_of(node).is_form_control,
+        BoxKind::Flex => room_free_flex(boxes, id, style),
+        BoxKind::Grid => room_free_grid(style),
+        _ => true,
+    }
+}
+
+fn room_free_flex(boxes: &BoxTree, id: BoxId, style: &BoxStyle) -> bool {
+    let is_row = matches!(
+        style.flex_direction,
+        FlexDirection::Row | FlexDirection::RowReverse
+    );
+    if !is_row && style.flex_wrap != FlexWrap::NoWrap {
+        return false;
+    }
+    boxes.children(id).all(|child| {
+        let Some(child_style) = boxes.style(child) else {
+            return false;
+        };
+        let basis = child_style.flex_basis;
+        !basis.has_stretch_basis()
+            && !basis.is_auto_basis_calc()
+            && !matches!(basis, LengthPctAuto::CalcSize { .. })
+    })
+}
+
+fn room_free_grid(style: &BoxStyle) -> bool {
+    tracks_room_free(&style.grid_template_columns)
+        && tracks_room_free(&style.grid_template_rows)
+        && track_room_free(&style.grid_auto_columns)
+        && track_room_free(&style.grid_auto_rows)
+}
+
+fn tracks_room_free(list: &GridTrackList) -> bool {
+    match list {
+        GridTrackList::Tracks(tracks) => tracks.iter().all(track_room_free),
+        _ => false,
+    }
+}
+
+fn track_room_free(track: &TrackSize) -> bool {
+    match track {
+        TrackSize::Px(_)
+        | TrackSize::Auto
+        | TrackSize::MinContent
+        | TrackSize::MaxContent
+        | TrackSize::Fr(_) => true,
+        TrackSize::MinMax(least, most) => track_room_free(least) && track_room_free(most),
+        TrackSize::FitContent(LengthPct::Px(_)) => true,
+        TrackSize::Percent(_)
+        | TrackSize::Calc { .. }
+        | TrackSize::Math(_)
+        | TrackSize::FitContent(_) => false,
+    }
 }

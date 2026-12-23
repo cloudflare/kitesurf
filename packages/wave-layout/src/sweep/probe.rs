@@ -24,7 +24,7 @@ use super::styles::Styles;
 use super::Since;
 use super::walk::{Records, State, Sweep};
 use super::width_store::WidthStore;
-use crate::box_tree::BoxKind;
+use crate::box_tree::{BoxKind, BoxTree};
 use crate::fc::inline::{LineFinder, WordWidths};
 use crate::geometry::PhysicalRect;
 use crate::round_grid::RoundBackup;
@@ -94,6 +94,9 @@ pub struct SweepProbe {
     stops: u32,
     state_bytes: usize,
     generation: u32,
+    /// Style and width of the last run, to keep the width store across a width change.
+    styles: u64,
+    width: u32,
     /// Width and first stopping point of a run that finished in one step.
     complete: Option<(u32, f32)>,
     /// What a counted run did, as JSON.
@@ -145,6 +148,8 @@ impl SweepProbe {
             width_store,
             report,
             generation,
+            styles: style_print(&engine.boxes),
+            width: doc.viewport().width.to_bits(),
             ..Self::default()
         }
     }
@@ -183,6 +188,10 @@ impl SweepProbe {
         let can_keep =
             !matches!(since, Since::Unknown) && self.generation == text.fonts.generation();
         let width = root_width.unwrap_or_else(|| doc.viewport().width).to_bits();
+        let print = style_print(&engine.boxes);
+        let width_keep = self.generation == text.fonts.generation()
+            && print == self.styles
+            && width != self.width;
         // A completed page owns all containing blocks, generated text and live answers.
         // A shorter step can stop inside it. Zero stops explicitly discards the result.
         if can_keep
@@ -200,7 +209,7 @@ impl SweepProbe {
         self.complete = None;
         let mut width_store = std::mem::take(&mut self.width_store);
         let last = std::mem::take(&mut self.records);
-        if !can_keep {
+        if !can_keep && !width_keep {
             width_store.clear();
         } else if let Since::Marked(marks) = since {
             let mut node_index = rustc_hash::FxHashMap::default();
@@ -261,6 +270,8 @@ impl SweepProbe {
         self.widths = finder.into_widths();
         self.width_store = width_store;
         self.generation = text.fonts.generation();
+        self.styles = print;
+        self.width = width;
     }
 
     /// Counts and sizes of the last run as JSON, with a hash of all bits that it found.
@@ -344,6 +355,24 @@ impl SweepProbe {
             self.work.as_deref().unwrap_or("null"),
         )
     }
+}
+
+/// A hash of every box's style and identity, to notice a restyle between widths.
+fn style_print(boxes: &BoxTree) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    for index in 0..boxes.len() as u32 {
+        let Some(id) = BoxId::from_index(index) else {
+            continue;
+        };
+        let Some(node) = boxes.get(id) else {
+            continue;
+        };
+        let mut word = boxes.style_hash(node.style_id);
+        word ^= u64::from(node.kind as u8) << 56;
+        word ^= u64::from(node.node_id.map_or(0, NodeId::raw));
+        hash = fnv1a(hash, word.to_le_bytes().into_iter());
+    }
+    hash
 }
 
 fn clears_or_avoids(old: OldPage<'_>, records: &Records, block: &BlockRecord) -> bool {
