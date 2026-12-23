@@ -390,9 +390,9 @@ impl Parser<'_> {
 
     fn parse_loop_body(&mut self) -> Result<StmtId, JsError> {
         self.ctx.in_loop += 1;
-        let res = self.parse_statement(true);
+        let body = self.parse_statement(true)?;
         self.ctx.in_loop -= 1;
-        res
+        Ok(body)
     }
 
     fn parse_switch_statement(&mut self) -> Result<StmtId, JsError> {
@@ -417,9 +417,8 @@ impl Parser<'_> {
         let mut cases: Vec<super::ast::SwitchCase> = Vec::new();
         let mut has_default = false;
         self.ctx.in_switch += 1;
-        let result = self.parse_switch_cases_inner(&mut cases, &mut has_default);
+        self.parse_switch_cases_inner(&mut cases, &mut has_default)?;
         self.ctx.in_switch -= 1;
-        result?;
         Ok(cases)
     }
 

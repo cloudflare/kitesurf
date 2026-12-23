@@ -168,3 +168,15 @@ fn invalid_expressions_are_errors() {
         "[(0 && 0) ?? 1, 0 ?? (0 || 1), null ?? 1 == 1, null ?? null ?? 3, 0 || 2 && 3].join()";
     assert_eq!(eval(valid), "0,0,true,3,3");
 }
+
+/// The function forgets the loop or switch around it, and an error leaves before it is restored.
+#[test]
+fn errors_in_functions_inside_loops_and_switches_are_syntax_errors() {
+    for source in [
+        "while (0) { (function () { break; }); }",
+        "switch (0) { case 0: (function () { break; }); }",
+        "do { (() => { continue; }); } while (0)",
+    ] {
+        assert_error(source, ErrorKind::SyntaxError);
+    }
+}
