@@ -216,3 +216,189 @@ fn array_ctor_fast_path_handles_lengths_subclasses_and_reflect() {
         "true|true|4|false|true|a,b|true|3|7|true|2|true|5|proto,RangeError|true|2"
     );
 }
+
+#[test]
+fn sort_and_to_sorted_read_length_once_in_v8_order() {
+    let proxy = "const run = (t, fn) => { \
+        const log = []; \
+        const p = new Proxy(t, { \
+            has(a, k) { log.push('has:' + String(k)); return Reflect.has(a, k) }, \
+            get(a, k, r) { log.push('get:' + String(k)); return Reflect.get(a, k, r) }, \
+            set(a, k, v, r) { \
+                log.push('set:' + String(k) + '=' + String(v)); \
+                return Reflect.set(a, k, v, r); \
+            }, \
+            deleteProperty(a, k) { \
+                log.push('del:' + String(k)); \
+                return Reflect.deleteProperty(a, k); \
+            }, \
+        }); \
+        fn(p); \
+        return log.join(); \
+    }; const cmp = (a, b) => a - b;";
+    let cases: &[(&str, &str)] = &[
+        (
+            "(() => { let n = 0; const o = { get length() { n++; return 2 }, 0: 2, 1: 1 }; \
+             Array.prototype.sort.call(o); return [n, o[0], o[1]].join() })()",
+            "1,1,2",
+        ),
+        (
+            "(() => { let n = 0; const o = { get length() { n++; return 2 }, 0: 2, 1: 1 }; \
+             Array.prototype.sort.call(o, (a, b) => a - b); return [n, o[0], o[1]].join() })()",
+            "1,1,2",
+        ),
+        (
+            "(() => { let n = 0; const o = { get length() { n++; return 2 }, 0: 2, 1: 1 }; \
+             const r = Array.prototype.toSorted.call(o); return [n, r[0], r[1]].join() })()",
+            "1,1,2",
+        ),
+        (
+            "(() => { let n = 0; const o = { get length() { n++; return 2 }, 0: 2, 1: 1 }; \
+             const r = Array.prototype.toSorted.call(o, (a, b) => a - b); \
+             return [n, r[0], r[1]].join() })()",
+            "1,1,2",
+        ),
+        (
+            "(() => { let n = 0; \
+             const o = { length: { valueOf() { n++; return 2 } }, 0: 2, 1: 1 }; \
+             Array.prototype.sort.call(o); return [n, o[0], o[1]].join() })()",
+            "1,1,2",
+        ),
+        (
+            "(() => { const log = []; const o = { \
+             get length() { log.push('len'); return 3 }, \
+             get 0() { log.push('get0'); return 2 }, set 0(v) { log.push('set0=' + v) }, \
+             get 1() { log.push('get1'); return undefined }, set 1(v) { log.push('set1=' + v) }, \
+             get 2() { log.push('get2'); return 1 }, set 2(v) { log.push('set2=' + v) } }; \
+             Array.prototype.sort.call(o); return log.join() })()",
+            "len,get0,get1,get2,set0=1,set1=2,set2=undefined",
+        ),
+        (
+            "(() => { const log = []; const o = { \
+             get length() { log.push('len'); return 3 }, \
+             get 0() { log.push('get0'); return 2 }, \
+             get 1() { log.push('get1'); return undefined }, \
+             get 2() { log.push('get2'); return 1 } }; \
+             Array.prototype.toSorted.call(o); return log.join() })()",
+            "len,get0,get1,get2",
+        ),
+        (
+            "(() => { const log = [], t = { length: 3, 0: 3, 1: 1, 2: 2 }; \
+             const p = new Proxy(t, { \
+                 has(a, k) { log.push('has:' + String(k)); return Reflect.has(a, k) }, \
+                 get(a, k, r) { \
+                     log.push('get:' + String(k)); \
+                     if (k === '0') a.length = 1; \
+                     return Reflect.get(a, k, r); \
+                 }, \
+                 set(a, k, v, r) { \
+                     log.push('set:' + String(k) + '=' + String(v)); \
+                     return Reflect.set(a, k, v, r); \
+                 }, \
+                 deleteProperty(a, k) { \
+                     log.push('del:' + String(k)); \
+                     return Reflect.deleteProperty(a, k); \
+                 }, \
+             }); \
+             Array.prototype.sort.call(p); return log.join() })()",
+            "get:length,has:0,get:0,has:1,get:1,has:2,get:2,set:0=1,set:1=2,set:2=3",
+        ),
+        (
+            "(() => { const log = []; \
+             const p = new Proxy({ length: 2, 0: 2, 1: 1 }, { \
+                 get(a, k, r) { log.push('get:' + String(k)); return Reflect.get(a, k, r) }, \
+             }); \
+             for (const m of ['sort', 'toSorted']) { \
+                 try { Array.prototype[m].call(p, 42) } catch (e) { log.push(e.name) } \
+             } return log.join() })()",
+            "TypeError,TypeError",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+    let proxy_cases: &[(&str, &str)] = &[
+        (
+            "run({ length: 0 }, (p) => Array.prototype.sort.call(p))",
+            "get:length",
+        ),
+        (
+            "run({ length: 0 }, (p) => Array.prototype.sort.call(p, cmp))",
+            "get:length",
+        ),
+        (
+            "run({ length: 1, 0: 9 }, (p) => Array.prototype.sort.call(p))",
+            "get:length",
+        ),
+        (
+            "run({ length: 1, 0: 9 }, (p) => Array.prototype.sort.call(p, cmp))",
+            "get:length",
+        ),
+        (
+            "run({ length: 1 }, (p) => Array.prototype.sort.call(p))",
+            "get:length",
+        ),
+        (
+            "run({ length: 2, 0: 2, 1: 1 }, (p) => Array.prototype.sort.call(p))",
+            "get:length,has:0,get:0,has:1,get:1,set:0=1,set:1=2",
+        ),
+        (
+            "run({ length: 2, 0: 2, 1: 1 }, (p) => Array.prototype.sort.call(p, cmp))",
+            "get:length,has:0,get:0,has:1,get:1,set:0=1,set:1=2",
+        ),
+        (
+            "run([2, 1], (p) => Array.prototype.sort.call(p))",
+            "get:length,has:0,get:0,has:1,get:1,set:0=1,set:1=2",
+        ),
+        (
+            "run([2, 1], (p) => Array.prototype.sort.call(p, cmp))",
+            "get:length,has:0,get:0,has:1,get:1,set:0=1,set:1=2",
+        ),
+        (
+            "run({ length: 4, 0: 2, 2: undefined, 3: 1 }, (p) => Array.prototype.sort.call(p))",
+            "get:length,has:0,get:0,has:1,has:2,get:2,has:3,get:3,\
+             set:0=1,set:1=2,set:2=undefined,del:3",
+        ),
+        (
+            "run({ length: 4, 0: 2, 2: undefined, 3: 1 }, \
+             (p) => Array.prototype.sort.call(p, cmp))",
+            "get:length,has:0,get:0,has:1,has:2,get:2,has:3,get:3,\
+             set:0=1,set:1=2,set:2=undefined,del:3",
+        ),
+        (
+            "run([2, , undefined, 1], (p) => Array.prototype.sort.call(p))",
+            "get:length,has:0,get:0,has:1,has:2,get:2,has:3,get:3,\
+             set:0=1,set:1=2,set:2=undefined,del:3",
+        ),
+        (
+            "run({ length: 0 }, (p) => Array.prototype.toSorted.call(p))",
+            "get:length",
+        ),
+        (
+            "run({ length: 1, 0: 9 }, (p) => Array.prototype.toSorted.call(p))",
+            "get:length,get:0",
+        ),
+        (
+            "run({ length: 1, 0: 9 }, (p) => Array.prototype.toSorted.call(p, cmp))",
+            "get:length,get:0",
+        ),
+        (
+            "run({ length: 4, 0: 2, 2: undefined, 3: 1 }, \
+             (p) => Array.prototype.toSorted.call(p))",
+            "get:length,get:0,get:1,get:2,get:3",
+        ),
+        (
+            "run({ length: 4, 0: 2, 2: undefined, 3: 1 }, \
+             (p) => Array.prototype.toSorted.call(p, cmp))",
+            "get:length,get:0,get:1,get:2,get:3",
+        ),
+        (
+            "run([2, 1], (p) => Array.prototype.toSorted.call(p))",
+            "get:length,get:0,get:1",
+        ),
+    ];
+    for (expr, expected) in proxy_cases {
+        let source = format!("(() => {{ {proxy} return {expr} }})()");
+        assert_eq!(eval(&source), *expected, "{expr}");
+    }
+}

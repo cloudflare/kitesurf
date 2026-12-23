@@ -16,10 +16,10 @@ pub(super) fn sort_generic(
     host: &mut dyn HostHooks<Vm>,
     target: Value,
     comparator: Value,
+    len: u64,
 ) -> R<()> {
     with_roots(vm, |vm| {
         vm.root_temp(target);
-        let len = length_of(vm, host, target)?;
         let (mut values, undefined_count) = match collect_dense(vm, target, len)? {
             Some(collected) => collected,
             None => collect_generic(vm, host, target, len)?,
