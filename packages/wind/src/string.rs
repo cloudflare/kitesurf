@@ -6,6 +6,7 @@
 
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
+use std::sync::Arc;
 
 use crate::error::{ErrorKind, JsError};
 use crate::heap::Arena;
@@ -82,16 +83,21 @@ pub enum StringKind {
         right: StringId,
         len: u32,
     },
+    /// Promoted long ASCII text shared with compiled chunks and lazy entries.
+    /// Kept off `AsciiText` so hot `Short`/`Long` string paths stay two-way branches.
+    Shared(Arc<str>),
 }
 
 impl StringKind {
     /// Returns the number of UTF-16 code units.
+    #[inline(always)]
     pub fn len(&self) -> u32 {
         match self {
             Self::Ascii(text) => text.len() as u32,
             Self::Latin1(bytes) => bytes.len() as u32,
             Self::Utf16(units) => units.len() as u32,
             Self::Slice { len, .. } | Self::Rope { len, .. } => *len,
+            Self::Shared(text) => text.len() as u32,
         }
     }
 
@@ -116,7 +122,10 @@ impl JsStringData {
         match self.kind {
             StringKind::Slice { parent, .. } => [Some(parent), None],
             StringKind::Rope { left, right, .. } => [Some(left), Some(right)],
-            StringKind::Ascii(_) | StringKind::Latin1(_) | StringKind::Utf16(_) => [None; 2],
+            StringKind::Ascii(_)
+            | StringKind::Shared(_)
+            | StringKind::Latin1(_)
+            | StringKind::Utf16(_) => [None; 2],
         }
     }
 }
@@ -219,7 +228,7 @@ impl StringArena {
 
     fn kind_ascii(&self, kind: &StringKind) -> bool {
         match kind {
-            StringKind::Ascii(_) => true,
+            StringKind::Ascii(_) | StringKind::Shared(_) => true,
             StringKind::Latin1(bytes) => bytes.is_ascii(),
             StringKind::Utf16(_) => false,
             StringKind::Slice { parent, .. } => self.is_ascii_root(*parent),
@@ -253,6 +262,7 @@ impl StringArena {
     }
 
     /// Returns the length in UTF-16 code units.
+    #[inline(always)]
     pub fn len(&self, id: StringId) -> u32 {
         if !id.is_gc_managed() {
             return u32::from(id.0 != 0);
@@ -277,7 +287,7 @@ impl StringArena {
             StringKind::Utf16(_) => true,
             StringKind::Slice { parent, .. } => self.is_utf16(*parent),
             StringKind::Rope { .. } => data.traits.is_wide(),
-            StringKind::Ascii(_) | StringKind::Latin1(_) => false,
+            StringKind::Ascii(_) | StringKind::Shared(_) | StringKind::Latin1(_) => false,
         }
     }
 
@@ -448,6 +458,9 @@ impl StringArena {
                         StringKind::Ascii(text) => text
                             .get(begin..end)
                             .map(|sliced| StringKind::Ascii(sliced.into())),
+                        StringKind::Shared(text) => text
+                            .get(begin..end)
+                            .map(|sliced| StringKind::Ascii(sliced.into())),
                         StringKind::Latin1(bytes) => bytes
                             .get(begin..end)
                             .map(|sliced| StringKind::Latin1(sliced.to_vec().into_boxed_slice())),
@@ -518,6 +531,9 @@ impl StringArena {
             let end = begin.saturating_add(clamped as usize);
             match &data.kind {
                 StringKind::Ascii(text) => text
+                    .get(begin..end)
+                    .map(|sliced| StringKind::Ascii(sliced.into())),
+                StringKind::Shared(text) => text
                     .get(begin..end)
                     .map(|sliced| StringKind::Ascii(sliced.into())),
                 StringKind::Latin1(bytes) => bytes
@@ -668,6 +684,9 @@ impl StringArena {
                     let unit = text.as_bytes().get(index as usize);
                     return Some(unit.copied().map(u16::from));
                 }
+                StringKind::Shared(text) => {
+                    return Some(text.as_bytes().get(index as usize).copied().map(u16::from));
+                }
                 StringKind::Latin1(bytes) => {
                     return Some(bytes.get(index as usize).copied().map(u16::from));
                 }
@@ -732,6 +751,9 @@ impl StringArena {
                 StringKind::Ascii(text) => {
                     out.extend(text.as_bytes().iter().map(|&byte| u16::from(byte)));
                 }
+                StringKind::Shared(text) => {
+                    out.extend(text.as_bytes().iter().map(|&byte| u16::from(byte)));
+                }
                 StringKind::Latin1(bytes) => {
                     out.extend(bytes.iter().map(|&byte| u16::from(byte)));
                 }
@@ -766,6 +788,10 @@ impl StringArena {
                 let begin = (start as usize).min(bytes.len());
                 let end = begin.saturating_add(len as usize).min(bytes.len());
                 out.extend(bytes[begin..end].iter().map(|&byte| u16::from(byte)));
+            }
+            Some(StringKind::Shared(text)) => {
+                let bytes = text.as_bytes();
+                out.extend(clip(bytes, start, len).iter().map(|&byte| u16::from(byte)));
             }
             Some(StringKind::Latin1(bytes)) => {
                 out.extend(clip(bytes, start, len).iter().map(|&byte| u16::from(byte)));
@@ -803,6 +829,7 @@ impl StringArena {
         self.flatten(id);
         match self.get(id).map(|data| &data.kind) {
             Some(StringKind::Ascii(text)) => Some(text.as_bytes()),
+            Some(StringKind::Shared(text)) => Some(text.as_bytes()),
             Some(StringKind::Latin1(bytes)) => Some(bytes),
             _ => None,
         }
@@ -822,6 +849,7 @@ impl StringArena {
         }
         let hash = match &data.kind {
             StringKind::Ascii(text) => hash_latin1(text.as_bytes()),
+            StringKind::Shared(text) => hash_latin1(text.as_bytes()),
             StringKind::Latin1(bytes) => hash_latin1(bytes),
             StringKind::Utf16(units) => hash_units(units),
             StringKind::Slice { .. } | StringKind::Rope { .. } => {
@@ -873,8 +901,10 @@ impl StringArena {
         Self::raw(id).is_none_or(|raw| self.dynamic.is_old(raw))
     }
 
-    pub(crate) fn sweep(&mut self, full: bool) -> usize {
-        let freed = self.dynamic.sweep(full, drop);
+    pub(crate) fn sweep(&mut self, full: bool, mut outlived: impl FnMut(Arc<str>)) -> usize {
+        let freed = self
+            .dynamic
+            .sweep(full, |data| text::free(data, &mut outlived));
         if freed > 0 {
             self.prune_short_cache();
         }
@@ -888,6 +918,7 @@ impl StringArena {
     }
 }
 
+#[inline(always)]
 fn payload_bytes(kind: &StringKind) -> usize {
     match kind {
         StringKind::Ascii(text) => text.len(),
@@ -896,6 +927,7 @@ fn payload_bytes(kind: &StringKind) -> usize {
         // Appending in a loop allocates only these. Left uncounted, they fill the memory
         // before anything asks for a collection.
         StringKind::Slice { .. } | StringKind::Rope { .. } => size_of::<JsStringData>(),
+        StringKind::Shared(text) => text.len(),
     }
 }
 
@@ -908,6 +940,7 @@ fn clip<T>(units: &[T], start: u32, len: u32) -> &[T] {
 fn single_ascii_id(kind: &StringKind, index: usize) -> Option<StringId> {
     let byte = match kind {
         StringKind::Ascii(text) => *text.as_bytes().get(index)?,
+        StringKind::Shared(text) => *text.as_bytes().get(index)?,
         StringKind::Latin1(bytes) => *bytes.get(index)?,
         _ => return None,
     };

@@ -7,13 +7,14 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use crate::names;
 use crate::value::StringId;
 
 use super::ascii::SHORT;
 use super::view::STATIC_TEXT;
-use super::{Pending, STATIC_LAST_ID, StringArena, StringKind};
+use super::{JsStringData, Pending, STATIC_LAST_ID, StringArena, StringKind};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Text<'a> {
@@ -78,6 +79,11 @@ pub(crate) enum TakenText {
         start: usize,
         end: usize,
     },
+    Shared {
+        text: Arc<str>,
+        start: usize,
+        end: usize,
+    },
     Owned(String),
 }
 
@@ -93,8 +99,20 @@ impl TakenText {
             Self::Taken {
                 text, start, end, ..
             } => text.get(*start..*end).unwrap_or_default(),
+            Self::Shared { text, start, end } => text.get(*start..*end).unwrap_or(""),
             Self::Owned(text) => text,
         }
+    }
+}
+
+/// Frees a string. Compiled code can still need its text, which then has to count as code.
+/// Nothing but a shared text can outlive its string.
+#[inline(always)]
+pub(super) fn free(data: JsStringData, outlived: &mut impl FnMut(Arc<str>)) {
+    if let StringKind::Shared(text) = data.kind
+        && Arc::strong_count(&text) > 1
+    {
+        outlived(text);
     }
 }
 
@@ -107,6 +125,7 @@ impl StringArena {
         }
         match &self.get(id)?.kind {
             StringKind::Ascii(text) => Some(Text::Latin1(text.as_bytes())),
+            StringKind::Shared(text) => Some(Text::Latin1(text.as_bytes())),
             StringKind::Latin1(bytes) => Some(Text::Latin1(bytes)),
             StringKind::Utf16(units) => Some(Text::Utf16(units)),
             StringKind::Slice { parent, start, len } => {
@@ -192,30 +211,39 @@ impl StringArena {
 
     fn take_ascii_slice(&mut self, owner: StringId, start: usize, len: usize) -> Option<TakenText> {
         let raw = Self::raw(owner)?;
-        self.dynamic.revise(raw, |data| {
-            let StringKind::Ascii(ascii) = &mut data.kind else {
-                return None;
-            };
-            if let Some(text) = ascii.take_long() {
+        self.dynamic.revise(raw, |data| match &mut data.kind {
+            StringKind::Shared(text) => {
                 let begin = start.min(text.len());
                 let end = begin.saturating_add(len).min(text.len());
-                return Some(TakenText::Taken {
-                    owner,
-                    text,
+                Some(TakenText::Shared {
+                    text: Arc::clone(text),
                     start: begin,
                     end,
-                });
+                })
             }
-            let raw_bytes = ascii.as_bytes();
-            let begin = start.min(raw_bytes.len());
-            let end = begin.saturating_add(len).min(raw_bytes.len());
-            let slice = &raw_bytes[begin..end];
-            let mut bytes = [0u8; SHORT];
-            bytes[..slice.len()].copy_from_slice(slice);
-            Some(TakenText::Short {
-                len: slice.len() as u8,
-                bytes,
-            })
+            StringKind::Ascii(ascii) => {
+                if let Some(text) = ascii.take_long() {
+                    let begin = start.min(text.len());
+                    let end = begin.saturating_add(len).min(text.len());
+                    return Some(TakenText::Taken {
+                        owner,
+                        text,
+                        start: begin,
+                        end,
+                    });
+                }
+                let raw_bytes = ascii.as_bytes();
+                let begin = start.min(raw_bytes.len());
+                let end = begin.saturating_add(len).min(raw_bytes.len());
+                let slice = &raw_bytes[begin..end];
+                let mut bytes = [0u8; SHORT];
+                bytes[..slice.len()].copy_from_slice(slice);
+                Some(TakenText::Short {
+                    len: slice.len() as u8,
+                    bytes,
+                })
+            }
+            _ => None,
         })?
     }
 
@@ -227,6 +255,7 @@ impl StringArena {
         }
         if let Some(len) = self.get(id).and_then(|data| match &data.kind {
             StringKind::Ascii(text) => Some(text.len()),
+            StringKind::Shared(text) => Some(text.len()),
             _ => None,
         }) && let Some(taken) = self.take_ascii_slice(id, 0, len)
         {
@@ -274,13 +303,64 @@ impl StringArena {
             }
             _ => (id, 0..self.len(id) as usize),
         };
-        if let Some(StringKind::Ascii(text)) = self.get(root).map(|data| &data.kind) {
-            return text.get(part);
+        match self.get(root).map(|data| &data.kind) {
+            Some(StringKind::Ascii(text)) => return text.get(part),
+            Some(StringKind::Shared(text)) => return text.get(part),
+            _ => {}
         }
         match self.text(id)? {
             Text::Latin1(bytes) if bytes.is_ascii() => std::str::from_utf8(bytes).ok(),
             _ => None,
         }
+    }
+
+    /// Returns `(source, decode_surrogates, shared_with_string)` for `eval`.
+    /// Long flat ASCII strings promote in place to `Shared` so eval and chunks share one buffer.
+    pub(crate) fn share_eval_source(&mut self, id: StringId) -> (Arc<str>, bool, bool) {
+        // Long concatenated ASCII source is still a rope; flattening lets eval share one buffer.
+        // Short ropes stay as they are because short strings never promote to `Shared`.
+        if matches!(
+            self.get(id).map(|data| &data.kind),
+            Some(StringKind::Rope { .. })
+        ) && self.is_ascii(id)
+            && self.len(id) as usize > SHORT
+        {
+            self.flatten(id);
+        }
+        let target = match self.get(id).map(|data| &data.kind) {
+            Some(StringKind::Ascii(_) | StringKind::Shared(_)) => Some(id),
+            Some(&StringKind::Slice { parent, start, len })
+                if start == 0 && len == self.len(parent) =>
+            {
+                matches!(
+                    self.get(parent).map(|data| &data.kind),
+                    Some(StringKind::Ascii(_) | StringKind::Shared(_))
+                )
+                .then_some(parent)
+            }
+            _ => None,
+        };
+        if let Some(owner) = target
+            && let Some(raw) = Self::raw(owner)
+            && let Some(Some(shared)) = self.dynamic.revise(raw, |data| match &mut data.kind {
+                StringKind::Shared(text) => Some(Arc::clone(text)),
+                StringKind::Ascii(ascii) => {
+                    let text = ascii.take_long()?;
+                    let shared: Arc<str> = Arc::from(&*text);
+                    drop(text);
+                    data.kind = StringKind::Shared(Arc::clone(&shared));
+                    Some(shared)
+                }
+                _ => None,
+            })
+        {
+            return (shared, false, true);
+        }
+        if let Some(text) = self.ascii_text(id) {
+            return (Arc::from(text), false, false);
+        }
+        let (text, decode_surrogates) = crate::parser::string_source(self, id);
+        (Arc::from(text), decode_surrogates, false)
     }
 
     /// Runs `read` on the string as UTF-8, to find the name that it stands for. A script often
@@ -343,6 +423,7 @@ impl StringArena {
         fn text_of<'a>(arena: &'a StringArena, data: &'a super::JsStringData) -> Option<Text<'a>> {
             match &data.kind {
                 StringKind::Ascii(text) => Some(Text::Latin1(text.as_bytes())),
+                StringKind::Shared(text) => Some(Text::Latin1(text.as_bytes())),
                 StringKind::Latin1(bytes) => Some(Text::Latin1(bytes)),
                 StringKind::Utf16(units) => Some(Text::Utf16(units)),
                 StringKind::Slice { parent, start, len } => {

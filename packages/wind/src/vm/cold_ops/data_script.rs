@@ -9,7 +9,7 @@ use crate::atom::Atom;
 use crate::builtins::json_codec::json_parse_js_literal;
 use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;
-use crate::value::Value;
+use crate::value::{StringId, Value};
 use crate::vm::{Vm, property};
 
 use super::direct_eval::{self, GlobalLookup};
@@ -57,11 +57,22 @@ pub(crate) fn try_eval_indirect_data_script(
     if vm.installing_builtins || source.len() < MIN_DATA_SCRIPT_BYTES {
         return None;
     }
-    let (target, rhs) = parse_header(source)?;
-    if matches!(target, Target::Decl(..)) {
+    let (target, rhs) = parse_assignment(source)?;
+    eval_target(vm, host, target, rhs)
+}
+
+/// Copies the source of an indirect eval that can be a data script, and tells whether it holds
+/// lone surrogates. Flat ASCII is looked at in place, since most of it is code.
+pub(crate) fn candidate_text(vm: &Vm, source: StringId) -> Option<(String, bool)> {
+    let strings = &vm.heap.strings;
+    if vm.installing_builtins || (strings.len(source) as usize) < MIN_DATA_SCRIPT_BYTES {
         return None;
     }
-    eval_target(vm, host, target, rhs)
+    let flat = strings.ascii_text(source);
+    if flat.is_some_and(|text| parse_assignment(text).is_none()) {
+        return None;
+    }
+    Some(crate::parser::string_source(strings, source))
 }
 
 /// Rejects private-use stand-in characters so `json_codec` never misinterprets literal source
@@ -172,6 +183,10 @@ fn bind_global(
         }
     }
     Ok(())
+}
+
+fn parse_assignment(source: &str) -> Option<(Target<'_>, &str)> {
+    parse_header(source).filter(|(target, _)| !matches!(target, Target::Decl(..)))
 }
 
 fn parse_header(source: &str) -> Option<(Target<'_>, &str)> {

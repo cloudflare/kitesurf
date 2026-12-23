@@ -97,6 +97,7 @@ impl StringArena {
         };
         let stored = match &data.kind {
             StringKind::Ascii(text) => text.get(range).map(Stored::Ascii),
+            StringKind::Shared(text) => text.get(range).map(Stored::Ascii),
             StringKind::Latin1(bytes) => bytes.get(range).map(Stored::Latin1),
             StringKind::Utf16(units) => units.get(range).map(Stored::Utf16),
             StringKind::Slice { .. } | StringKind::Rope { .. } => None,
@@ -227,7 +228,7 @@ mod tests {
         let first = arena.intern_latin1(&[0xe9; CACHED_LENGTH]);
         text(&mut arena, first, false);
         assert!(!arena.view.units.is_empty());
-        arena.sweep(true);
+        arena.sweep(true, drop);
         assert!(arena.view.units.is_empty());
         let second = arena.intern_latin1(&[0xe8; CACHED_LENGTH]);
         assert_eq!(first, second);

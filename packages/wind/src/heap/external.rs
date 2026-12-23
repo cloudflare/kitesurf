@@ -4,6 +4,8 @@
 
 //! Buffers and views whose bytes live in the host.
 
+use std::sync::{Arc, Weak};
+
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
@@ -40,6 +42,9 @@ pub(crate) struct ExternalBinary {
     bytes: usize,
     wrappers: usize,
     code: usize,
+    /// Texts in `code` that the table of chunks has not been told of yet.
+    /// A collection of the heap alone cannot reach that table.
+    texts: Vec<(Weak<str>, usize)>,
 }
 
 impl ExternalBinary {
@@ -73,6 +78,18 @@ impl ExternalBinary {
     pub(crate) fn set_code_bytes(&mut self, code: usize) {
         self.bytes = self.bytes - self.code + code;
         self.code = code;
+    }
+
+    /// Counts the text of a dead string as code, which still refers to it. This comes before the
+    /// next collection is planned, or a large text would make one due at once.
+    pub(crate) fn keep_text(&mut self, text: &Arc<str>) {
+        self.bytes += text.len();
+        self.code += text.len();
+        self.texts.push((Arc::downgrade(text), text.len()));
+    }
+
+    pub(crate) fn take_texts(&mut self) -> Vec<(Weak<str>, usize)> {
+        core::mem::take(&mut self.texts)
     }
 
     pub(crate) fn buffer(&self, slot: u32) -> Option<&ExternalBuffer> {

@@ -4,12 +4,15 @@
 
 //! Direct eval runtime execution and arguments object construction.
 
+use core::ops::ControlFlow;
+use std::sync::Arc;
+
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ClosureData, FLAG_CALLABLE, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
-use crate::value::{ChunkId, SymbolId, Value};
+use crate::value::{ChunkId, StringId, SymbolId, Value};
 
 use crate::compiler::lazy_store::{EvalLazy, MIN_LAZY_EVAL_SOURCE};
 use crate::parser::ast::Program;
@@ -17,7 +20,7 @@ use crate::vm::eval_scope::{EvalScope, parse_eval_scope};
 use crate::vm::frame::{CallFrame, FRAME_IS_STRICT};
 use crate::vm::{call, iter, property, property_cold, upvalue, ExtOutcome, Vm};
 
-use super::global_declarations;
+use super::{data_script, global_declarations};
 use super::{error_outcome, read_reg, set_dest, with_env, ExtArgs};
 
 #[rustfmt::skip]
@@ -301,26 +304,67 @@ fn declare_eval_functions(
     Ok(())
 }
 
+/// Attaches eval source text to chunks since `mark` without double-counting JS strings.
+/// Shared buffers are counted in `StringArena`; fresh buffers count in `ChunkArena`.
+fn attach_eval_source(
+    vm: &mut Vm,
+    mark: crate::compiler::bytecode::ChunkMark,
+    source: &Arc<str>,
+    shared: bool,
+) {
+    if shared {
+        vm.chunks.set_source_text(mark, source);
+    } else {
+        vm.chunks.add_source(mark, source);
+        let bytes = vm.chunks.page_bytes();
+        vm.heap.external.set_code_bytes(bytes);
+    }
+}
+
+/// Runs an indirect eval that only stores data, or returns the source to compile. Data leaves
+/// no code behind that could share the text, so its string stays as it is.
+#[inline(never)]
+fn indirect_source(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source_id: StringId,
+) -> ControlFlow<Result<Value, JsError>, (Arc<str>, bool, bool)> {
+    let copy = data_script::candidate_text(vm, source_id);
+    if let Some((text, false)) = &copy
+        && let Some(result) = data_script::try_eval_indirect_data_script(vm, host, text)
+    {
+        return ControlFlow::Break(result);
+    }
+    ControlFlow::Continue(
+        match copy.filter(|_| !vm.heap.strings.is_ascii(source_id)) {
+            Some((text, decode_surrogates)) => (Arc::from(text), decode_surrogates, false),
+            None => vm.heap.strings.share_eval_source(source_id),
+        },
+    )
+}
+
 /// Runs code passed to `eval` under another name. Its `let`, `const` and strict `var` bindings
 /// belong to the code itself, and only sloppy `var` and functions become globals.
 pub(crate) fn indirect_eval(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    source: &str,
-    decode_surrogates: bool,
+    source_id: StringId,
 ) -> Result<Value, JsError> {
+    let base = vm.enter_roots();
+    vm.root_temp(Value::from_string(source_id));
+    vm.collect_if_due(host, vm.heap.strings.len(source_id) as usize);
+    let found = indirect_source(vm, host, source_id);
+    vm.exit_roots(base);
+    let (source, decode_surrogates, shared) = match found {
+        ControlFlow::Break(result) => return result,
+        ControlFlow::Continue(source) => source,
+    };
     let rules = crate::parser::EvalRules {
         decode_surrogates,
         proposals: vm.proposals,
         ..Default::default()
     };
-    vm.collect_if_due(host, source.len());
-    if !decode_surrogates
-        && let Some(result) = super::data_script::try_eval_indirect_data_script(vm, host, source)
-    {
-        return result;
-    }
-    let mut program = crate::parser::parse_direct_eval(source, &mut vm.atoms, false, rules)?;
+    let mut program = crate::parser::parse_direct_eval(&source, &mut vm.atoms, false, rules)?;
     declare_eval_functions(vm, host, &program)?;
     let first = vm.chunks.mark();
     let scope = EvalScope {
@@ -331,20 +375,13 @@ pub(crate) fn indirect_eval(
         && !vm.installing_builtins
         && !decode_surrogates
         && source.len() >= MIN_LAZY_EVAL_SOURCE;
-    let (script, text) = if lazy {
-        let text: std::sync::Arc<str> = std::sync::Arc::from(source);
-        let script = vm.lazy_store.add_script(std::sync::Arc::clone(&text));
-        (Some(script), Some(text))
-    } else {
-        (None, None)
-    };
+    let script = lazy.then(|| vm.lazy_store.add_script(Arc::clone(&source)));
     let chunk = compile_eval_program(&mut program, vm, &scope, false, script)?;
     drop(program);
-    if let Some(text) = &text {
-        vm.chunks.set_source_text(first, text);
-    } else if !decode_surrogates {
-        vm.attach_source(first, source);
+    if !decode_surrogates {
+        attach_eval_source(vm, first, &source, shared);
     }
+    drop(source);
     let base = vm.enter_roots();
     let closure = crate::builtins::install::alloc_script_closure(vm, chunk);
     vm.root_temp(closure);
@@ -462,8 +499,9 @@ fn prepare_direct_eval(
     frame: CallFrame,
     frame_index: usize,
     strict: bool,
-    source: &str,
+    source: &Arc<str>,
     decode_surrogates: bool,
+    shared: bool,
     args: ExtArgs,
     source_reg: u8,
 ) -> Result<(Value, Value), JsError> {
@@ -501,7 +539,7 @@ fn prepare_direct_eval(
     let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init, None)?;
     drop(program);
     if !decode_surrogates {
-        vm.attach_source(first, source);
+        attach_eval_source(vm, first, source, shared);
     }
     let closure = make_eval_closure(vm, chunk, frame_index, source_reg)?;
     let this = vm
@@ -560,7 +598,7 @@ pub(super) fn direct_eval(
         set_dest(vm, base + window, arg);
         return ExtOutcome::Continue;
     };
-    let (source, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, source_id);
+    let (source, decode_surrogates, shared) = vm.heap.strings.share_eval_source(source_id);
     let Some(frame) = vm.frames.last().copied() else {
         return ExtOutcome::Unhandled;
     };
@@ -588,9 +626,11 @@ pub(super) fn direct_eval(
             strict,
             &source,
             decode_surrogates,
+            shared,
             args,
             source_reg,
         )?;
+        drop(source);
         vm.call_value(closure, this, &[], host)
     })();
     match result {
