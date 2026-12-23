@@ -31,14 +31,14 @@ test("DOMMatrix parses matrix and matrix3d strings", async ({ page, cdpSession }
   });
 }, 60_000);
 
-// A string that is not a matrix is a parse error, not a sequence of characters.
+// A CSS transform function string parses; an invalid transform string throws SyntaxError.
 const invalid = `<script>
   (function () {
     var out = {};
     for (var value of ["translateX(10px)", "foobar"]) {
       try {
-        new DOMMatrix(value);
-        out[value] = "ok";
+        var m = new DOMMatrix(value);
+        out[value] = m.e;
       } catch (e) {
         out[value] = e.name;
       }
@@ -47,10 +47,13 @@ const invalid = `<script>
   })();
 </script>`;
 
-test("DOMMatrix throws for a string that is not a matrix", async ({ page, cdpSession }) => {
+test("DOMMatrix parses CSS transform functions and throws for invalid strings", async ({
+  page,
+  cdpSession,
+}) => {
   await setContent(page, invalid, { waitUntil: "domcontentloaded" });
   expect(await readJsonReport(cdpSession, "globalThis.__matrixInvalid")).toEqual({
-    "translateX(10px)": "SyntaxError",
+    "translateX(10px)": 10,
     foobar: "SyntaxError",
   });
 }, 60_000);

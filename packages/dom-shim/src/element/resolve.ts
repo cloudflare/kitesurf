@@ -75,6 +75,7 @@ import {
   HTMLTableCellElement,
 } from "./table.js";
 import { HTML_NS, MATHML_NS, SVG_NS } from "../constants.js";
+import { resolveSvgElementClass } from "./svg.js";
 
 type ElementClass = new (
   nodeId: number,
@@ -220,11 +221,9 @@ const KNOWN_PLAIN_TAGS = new Set([
 ]);
 const VALID_CUSTOM_NAME_RE = /^[a-z][a-z0-9._-]*-[a-z0-9._-]*$/;
 function resolveElementClass(localName: string, namespaceURI: string | null): ElementClass {
-  // Any namespace but HTML, MathML and SVG keeps its identity instead of becoming an HTML
-  // interface. SVG elements still resolve through the HTML lookup until the SVG classes land.
-  if (namespaceURI !== HTML_NS && namespaceURI !== MATHML_NS && namespaceURI !== SVG_NS) {
-    return Element;
-  }
+  if (namespaceURI === SVG_NS) return resolveSvgElementClass(localName);
+  // Any namespace but HTML and MathML keeps its identity instead of becoming an HTML interface.
+  if (namespaceURI !== HTML_NS && namespaceURI !== MATHML_NS) return Element;
   const tag = htmlInterfaceTag(localName, namespaceURI);
   if (tag === null) return HTMLElement;
   const raw = String(localName || "");

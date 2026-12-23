@@ -88,6 +88,8 @@ import {
   resolveElementClass,
   declaredElementNamespace,
   MEDIA_IDL_INTERFACES,
+  SVG_ELEMENT_INTERFACES,
+  SVG_TYPES,
   runCloneSteps,
   runCloneStepsDeep,
   parseFragmentInContext,
@@ -113,7 +115,14 @@ import {
 import { createRegisterProperty } from "./css-property-registration.js";
 import { linkModernCssRuleParents } from "./cssom-modern-rules.js";
 import { cssEscape, installCssNamespace, patchStyleSheetProperties } from "./cssom-compat.js";
-import { finalizeGeometryInterfaces } from "./geometry.js";
+import {
+  DOMPointReadOnly,
+  DOMPoint,
+  DOMQuad,
+  DOMMatrixReadOnly,
+  DOMMatrix,
+  finalizeGeometryInterfaces,
+} from "./geometry.js";
 import {
   ElementInternals,
   CustomStateSet,
@@ -809,6 +818,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     HTMLElement,
     ...HTML_ELEMENT_INTERFACES,
     htmlElementInterfaces: HTML_ELEMENT_INTERFACES,
+    ...SVG_ELEMENT_INTERFACES,
+    svgElementInterfaces: SVG_ELEMENT_INTERFACES,
+    svgTypes: SVG_TYPES,
     ...MEDIA_IDL_INTERFACES,
     VTTCue,
     Node: NodeBase,
@@ -853,6 +865,12 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     CanvasRenderingContext2D: CanvasRenderingContext2DImpl,
     CanvasGradient: CanvasGradientShim,
     CanvasPattern: CanvasPatternShim,
+    DOMPointReadOnly,
+    DOMPoint,
+    DOMQuad,
+    DOMMatrixReadOnly,
+    DOMMatrix,
+    WebKitCSSMatrix: DOMMatrix,
     ElementInternals,
     CustomStateSet,
     attachElementInternals,

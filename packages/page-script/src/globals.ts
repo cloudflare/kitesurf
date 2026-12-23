@@ -200,24 +200,9 @@ function importModuleType(options: unknown): string | undefined {
   return type;
 }
 
-// SVGAnimatedString is absent from the pinned IDL. It is an interface, not a
-// constructor: new SVGAnimatedString() throws, as in Chrome.
+// SVGAnimatedString is published from dom-shim's svg-types (built.svgTypes), where it is an
+// interface: `new` throws.
 // https://svgwg.org/svg2-draft/types.html#InterfaceSVGAnimatedString
-const SVGAnimatedString = class SVGAnimatedString {
-  #value = "";
-  constructor() {
-    throw new TypeError("Illegal constructor");
-  }
-  get baseVal(): string {
-    return this.#value;
-  }
-  set baseVal(value: string) {
-    this.#value = String(value);
-  }
-  get animVal(): string {
-    return this.#value;
-  }
-};
 
 type KeyUsageInput = Iterable<string> | ArrayLike<string>;
 
@@ -567,6 +552,23 @@ export function installGlobals(
   const handlerNames = (key: "global" | "window" | "all"): unknown => {
     const bag = built ? built.eventHandlerNames : undefined;
     return bag && typeof bag === "object" ? Reflect.get(bag, key) : undefined;
+  };
+  // The names of an interface map the built document installs on globalThis (the SVG element
+  // interfaces and the SVG animated/value types), for the window mirror at the end.
+  const builtInterfaceNames = (key: "svgElementInterfaces" | "svgTypes"): string[] => {
+    const map: unknown = built ? Reflect.get(built, key) : undefined;
+    return map !== null && typeof map === "object" ? Object.keys(map) : [];
+  };
+  // The same maps, published on globalThis. Their members are interface objects and the
+  // SVGUnitTypes constant object.
+  const installBuiltInterfaces = (key: "svgElementInterfaces" | "svgTypes"): void => {
+    const map: unknown = built ? Reflect.get(built, key) : undefined;
+    if (map === null || typeof map !== "object") return;
+    for (const [name, value] of Object.entries(map)) {
+      if (typeof value === "function" || (value !== null && typeof value === "object")) {
+        Reflect.set(globalThis, name, value);
+      }
+    }
   };
   const copyHandlerAccessors = (proto: object | undefined, names: unknown) => {
     if (!proto || !Array.isArray(names)) return;
@@ -1897,9 +1899,9 @@ export function installGlobals(
               : Object) as any) {};
       copyHandlerAccessors(__svgBase.prototype, handlerNames("all"));
       Reflect.set(globalThis, "SVGElement", __svgBase);
-      if (typeof Reflect.get(globalThis, "SVGAnimatedString") !== "function") {
-        Reflect.set(globalThis, "SVGAnimatedString", SVGAnimatedString);
-      }
+      // The shim's real interfaces, when this realm built a document. Their inheritance chain
+      // (SVGGeometryElement, SVGTextPositioningElement, ...) must not be re-parented.
+      installBuiltInterfaces("svgElementInterfaces");
       for (const constructorName of [
         "SVGAElement",
         "SVGSVGElement",
@@ -1932,16 +1934,8 @@ export function installGlobals(
         "SVGGraphicsElement",
         "SVGGeometryElement",
       ]) {
-        let svgInterface = Reflect.get(globalThis, constructorName);
-        if (typeof svgInterface !== "function") {
-          svgInterface = class extends (__svgBase as any) {};
-          Reflect.set(globalThis, constructorName, svgInterface);
-        }
-        // Every SVG element interface inherits from SVGElement, which inherits
-        // the Element members (style, SVG timing) that pages rely on.
-        // https://svgwg.org/svg2-draft/types.html#InterfaceSVGElement
-        if (Object.getPrototypeOf(svgInterface.prototype) !== (__svgBase as any).prototype) {
-          Reflect.setPrototypeOf(svgInterface.prototype, (__svgBase as any).prototype);
+        if (typeof Reflect.get(globalThis, constructorName) !== "function") {
+          Reflect.set(globalThis, constructorName, class extends (__svgBase as any) {});
         }
       }
       const svgRoot = Reflect.get(globalThis, "SVGSVGElement");
@@ -1949,18 +1943,9 @@ export function installGlobals(
         typeof svgRoot === "function" ? svgRoot.prototype : undefined,
         handlerNames("window"),
       );
-      try {
-        Object.defineProperty(Reflect.get(globalThis, "SVGSVGElement"), Symbol.hasInstance, {
-          value: (element: unknown) =>
-            !!element &&
-            typeof element === "object" &&
-            Reflect.get(element, "nodeType") === 1 &&
-            String(Reflect.get(element, "localName") || "").toLowerCase() === "svg",
-          configurable: true,
-        });
-      } catch (error) {
-        console.warn("[kitesurf] SVGSVGElement hasInstance override failed:", error);
-      }
+      // The animated and value interfaces are plain constructors: page code reads them, and
+      // `new` throws for each from its own token check.
+      installBuiltInterfaces("svgTypes");
     } catch (error) {
       console.warn("[kitesurf] SVG constructor install failed:", error);
     }
@@ -5215,6 +5200,23 @@ export function installGlobals(
         });
       }
     }
+    // SVG 1.1's SVGRect, SVGPoint and SVGMatrix survive only as aliases of the DOM types they
+    // were replaced by.
+    // https://svgwg.org/svg2-draft/types.html#InterfaceSVGPoint
+    for (const [alias, domName] of [
+      ["SVGRect", "DOMRect"],
+      ["SVGPoint", "DOMPoint"],
+      ["SVGMatrix", "DOMMatrix"],
+    ] as const) {
+      const domInterface: unknown = ksGlobalByKey[domName];
+      if (typeof domInterface !== "function") continue;
+      Object.defineProperty(globalThis, alias, {
+        value: domInterface,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    }
     if (typeof ksGlobal.FontFace === "undefined") {
       // Split a `@font-face` `src` list on top-level commas and extract candidate `url(...)`
       // entries in order, ignoring `local()`, `format()`, `tech()`, and CSS comments.
@@ -5755,6 +5757,7 @@ export function installGlobals(
       "DOMQuad",
       "DOMMatrix",
       "DOMMatrixReadOnly",
+      "WebKitCSSMatrix",
       "CSSStyleSheet",
       "CSSStyleDeclaration",
       "CSSRule",
@@ -5783,6 +5786,13 @@ export function installGlobals(
       ...idlStubs,
       ...ownConstructorNames,
       ...Object.keys(winMiscDefaults),
+      // The SVG element interfaces and animated/value types the built document installed,
+      // plus the three SVG 1.1 aliases of the DOM geometry types.
+      ...builtInterfaceNames("svgElementInterfaces"),
+      ...builtInterfaceNames("svgTypes"),
+      "SVGRect",
+      "SVGPoint",
+      "SVGMatrix",
       "scheduler",
       "isSecureContext",
       ...Object.keys(indexedDbGlobals),

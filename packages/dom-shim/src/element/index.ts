@@ -100,6 +100,32 @@ import {
   HTMLVideoElement,
   MEDIA_IDL_INTERFACES,
 } from "./media.js";
+import { SVGElement, SVG_ELEMENT_INTERFACES, resolveSvgElementClass } from "./svg.js";
+import {
+  SVGAngle,
+  SVGAnimatedAngle,
+  SVGAnimatedBoolean,
+  SVGAnimatedEnumeration,
+  SVGAnimatedInteger,
+  SVGAnimatedLength,
+  SVGAnimatedLengthList,
+  SVGAnimatedNumber,
+  SVGAnimatedNumberList,
+  SVGAnimatedPreserveAspectRatio,
+  SVGAnimatedRect,
+  SVGAnimatedString,
+  SVGAnimatedTransformList,
+  SVGLength,
+  SVGLengthList,
+  SVGNumber,
+  SVGNumberList,
+  SVGPointList,
+  SVGPreserveAspectRatio,
+  SVGStringList,
+  SVGTransform,
+  SVGTransformList,
+  SVGUnitTypes,
+} from "./svg-types.js";
 import { HTMLImageElement } from "./image.js";
 import {
   HTMLTableElement,
@@ -117,6 +143,34 @@ import {
 import "./tag-attributes.js";
 import { resolveElementClass } from "./resolve.js";
 import { declaredElementNamespace } from "./html-tag.js";
+
+// The SVG animated and value interfaces page-script publishes as globals. SVGRect, SVGPoint
+// and SVGMatrix are aliases of the DOM types, not these value classes.
+export const SVG_TYPES = {
+  SVGNumber,
+  SVGLength,
+  SVGAngle,
+  SVGTransform,
+  SVGTransformList,
+  SVGLengthList,
+  SVGNumberList,
+  SVGPointList,
+  SVGStringList,
+  SVGPreserveAspectRatio,
+  SVGUnitTypes,
+  SVGAnimatedBoolean,
+  SVGAnimatedEnumeration,
+  SVGAnimatedInteger,
+  SVGAnimatedNumber,
+  SVGAnimatedString,
+  SVGAnimatedLength,
+  SVGAnimatedAngle,
+  SVGAnimatedRect,
+  SVGAnimatedPreserveAspectRatio,
+  SVGAnimatedLengthList,
+  SVGAnimatedNumberList,
+  SVGAnimatedTransformList,
+} as const;
 
 export const HTML_ELEMENT_INTERFACES = {
   HTMLInputElement,
@@ -222,6 +276,9 @@ export {
   HTMLDetailsElement,
   HTMLDialogElement,
   resolveElementClass,
+  resolveSvgElementClass,
+  SVGElement,
+  SVG_ELEMENT_INTERFACES,
   declaredElementNamespace,
   MEDIA_IDL_INTERFACES,
   defineHTMLClass,

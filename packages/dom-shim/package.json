@@ -13,7 +13,9 @@
     },
     "./html-encoding": "./src/html-encoding.ts",
     "./contract": "./src/contract.ts",
-    "./idl-install": "./src/idl-install.ts"
+    "./idl-install": "./src/idl-install.ts",
+    "./geometry": "./src/geometry.ts",
+    "./rect": "./src/element/rect.ts"
   },
   "scripts": {
     "build": "node scripts/build.mjs",
