@@ -13,9 +13,7 @@ use crate::fc::flex::helpers::{
 };
 use crate::fc::flex::{Item, Line, EPS};
 use crate::geometry::{Direction, PhysicalRect};
-use crate::style_extract::{
-    AlignValue, BoxStyle, FlexDirection, FlexWrap, LengthPctAuto, OverflowMode, PositionKind,
-};
+use crate::style_extract::{AlignValue, BoxStyle, FlexDirection, FlexWrap, LengthPctAuto, OverflowMode};
 use crate::BoxId;
 
 #[derive(Clone, Copy, Default)]
@@ -52,7 +50,6 @@ pub(super) trait ItemSizes {
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Refusal {
     Direction,
-    Sticky,
     Percentage,
     Ratio,
     Missing,
@@ -80,9 +77,6 @@ pub(super) struct Scratch {
 fn check_style(style: &BoxStyle) -> Result<(), Refusal> {
     if style.direction != Direction::Ltr || style.writing_mode.is_vertical() {
         return Err(Refusal::Direction);
-    }
-    if style.position == PositionKind::Sticky {
-        return Err(Refusal::Sticky);
     }
     Ok(())
 }
@@ -746,6 +740,7 @@ impl Container<'_> {
                 self.cross_axis(),
             )
         };
+        // Sticky constraints affect scrolling, not the unrounded in-flow rect.
         let (dx, dy) = relative_offset(own, self.inline, self.block);
         let (x, y) = self.axes(item.block_offset, line.origin + offset + start);
         let (width, height) = self.axes(item.border_main, item.border_cross);
