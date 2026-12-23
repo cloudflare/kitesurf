@@ -144,15 +144,21 @@ fn call_symbol_method(
     Ok(Some(result))
 }
 
-fn s_match(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+fn regexp_symbol_call(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    symbol: SymbolId,
+    missing: &str,
+) -> R<Value> {
     let receiver = require_coercible(this)?;
     let regexp = arg(args, 0);
     with_roots(vm, |vm| {
         vm.root_temp(receiver);
         vm.root_temp(regexp);
         if regexp.is_object()
-            && let Some(result) =
-                call_symbol_method(vm, &mut *host, regexp, SYMBOL_MATCH, &[receiver])?
+            && let Some(result) = call_symbol_method(vm, &mut *host, regexp, symbol, &[receiver])?
         {
             return Ok(result);
         }
@@ -161,35 +167,21 @@ fn s_match(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value
         vm.root_temp(input_value);
         let rx = regexp_create(vm, &mut *host, regexp, Value::UNDEFINED)?;
         vm.root_temp(rx);
-        match call_symbol_method(vm, &mut *host, rx, SYMBOL_MATCH, &[input_value])? {
+        match call_symbol_method(vm, &mut *host, rx, symbol, &[input_value])? {
             Some(result) => Ok(result),
-            None => Err(terr("RegExp @@match is not a function")),
+            None => Err(terr(missing)),
         }
     })
 }
 
+fn s_match(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    let missing = "RegExp @@match is not a function";
+    regexp_symbol_call(vm, host, this, args, SYMBOL_MATCH, missing)
+}
+
 fn s_search(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = require_coercible(this)?;
-    let regexp = arg(args, 0);
-    with_roots(vm, |vm| {
-        vm.root_temp(receiver);
-        vm.root_temp(regexp);
-        if regexp.is_object()
-            && let Some(result) =
-                call_symbol_method(vm, &mut *host, regexp, SYMBOL_SEARCH, &[receiver])?
-        {
-            return Ok(result);
-        }
-        let input = to_str(vm, &mut *host, receiver)?;
-        let input_value = sv(input);
-        vm.root_temp(input_value);
-        let rx = regexp_create(vm, &mut *host, regexp, Value::UNDEFINED)?;
-        vm.root_temp(rx);
-        match call_symbol_method(vm, &mut *host, rx, SYMBOL_SEARCH, &[input_value])? {
-            Some(result) => Ok(result),
-            None => Err(terr("RegExp @@search is not a function")),
-        }
-    })
+    let missing = "RegExp @@search is not a function";
+    regexp_symbol_call(vm, host, this, args, SYMBOL_SEARCH, missing)
 }
 
 fn define_symbol_method(
@@ -285,11 +277,17 @@ fn s_iter_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Val
     })
 }
 
-fn require_global_flags(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, regexp: Value) -> R<()> {
+fn require_global_flags(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    regexp: Value,
+    message: &str,
+) -> R<()> {
     let flags = fget(vm, host, regexp, "flags")?;
     if flags.is_nullish() {
         return Err(terr("flags is not coercible"));
     }
+    vm.root_temp(flags);
     let flags_id = to_str(vm, host, flags)?;
     if !vm
         .heap
@@ -297,9 +295,7 @@ fn require_global_flags(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, regexp: Value
         .code_units(flags_id)
         .contains(&u16::from(b'g'))
     {
-        return Err(terr(
-            "String.prototype.matchAll called with a non-global RegExp argument",
-        ));
+        return Err(terr(message));
     }
     Ok(())
 }
@@ -329,7 +325,8 @@ fn s_match_all(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
         vm.root_temp(regexp);
         if regexp.is_object() {
             if is_regexp(vm, &mut *host, regexp)? {
-                require_global_flags(vm, &mut *host, regexp)?;
+                let message = "String.prototype.matchAll called with a non-global RegExp argument";
+                require_global_flags(vm, &mut *host, regexp, message)?;
             }
             let matcher = get_method(vm, &mut *host, regexp, SYMBOL_MATCH_ALL)?;
             if !matcher.is_undefined() {
@@ -384,22 +381,9 @@ fn do_replace(
                 return result;
             }
             if all && is_regexp(vm, &mut *host, search)? {
-                let flags = fget(vm, &mut *host, search, "flags")?;
-                if flags.is_nullish() {
-                    return Err(terr("flags is not coercible"));
-                }
-                vm.root_temp(flags);
-                let flags_id = to_str(vm, &mut *host, flags)?;
-                if !vm
-                    .heap
-                    .strings
-                    .code_units(flags_id)
-                    .contains(&u16::from(b'g'))
-                {
-                    return Err(terr(
-                        "String.prototype.replaceAll called with a non-global RegExp argument",
-                    ));
-                }
+                let message =
+                    "String.prototype.replaceAll called with a non-global RegExp argument";
+                require_global_flags(vm, &mut *host, search, message)?;
             }
             if let Some(result) = call_symbol_method(
                 vm,

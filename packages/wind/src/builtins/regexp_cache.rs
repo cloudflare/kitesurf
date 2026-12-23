@@ -202,20 +202,6 @@ impl CompiledRegExp {
         self.exec_stored(heap, input, start, &mut Steps::new(u64::MAX))
     }
 
-    /// Matches a heap string while charging the VM's native fuel budget. Scripts must always
-    /// come this way, because a page can write a pattern that never finishes.
-    pub fn exec_heap_vm(
-        &self,
-        vm: &mut Vm,
-        input: StringId,
-        start: u32,
-    ) -> Result<Option<RegExpMatch>, JsError> {
-        let mut steps = Steps::of(vm);
-        let matched = self.exec_stored(&mut vm.heap, input, start, &mut steps);
-        steps.charge(vm)?;
-        Ok(matched)
-    }
-
     fn unicode_input(&self) -> bool {
         self.flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0
     }
@@ -754,27 +740,26 @@ fn scan_named_groups(pattern: &[u16], unicode_sets: bool) -> Vec<(Box<str>, u32)
         group_index += 1;
         let (name, next_index) = read_group_name(pattern, index + 1);
         if let Some(name) = name {
-            groups.push((name, group_index));
+            groups.push((name.into(), group_index));
         }
         index = next_index;
     }
     groups
 }
 
-fn read_group_name(pattern: &[u16], start: usize) -> (Option<Box<str>>, usize) {
+pub(super) fn read_group_name(pattern: &[u16], start: usize) -> (Option<String>, usize) {
     let mut units: Vec<u16> = Vec::new();
     let mut index = start;
     while index < pattern.len() {
         let unit = pattern[index];
         index += 1;
         if unit == u16::from(b'>') {
-            let name = String::from_utf16_lossy(&units);
-            let boxed = if units.is_empty() {
+            let name = if units.is_empty() {
                 None
             } else {
-                Some(name.into_boxed_str())
+                Some(String::from_utf16_lossy(&units))
             };
-            return (boxed, index);
+            return (name, index);
         }
         if unit == u16::from(b'\\') {
             let (code, next) = decode_name_escape(pattern, index);
@@ -789,7 +774,7 @@ fn read_group_name(pattern: &[u16], start: usize) -> (Option<Box<str>>, usize) {
     (None, index)
 }
 
-fn push_group_name_unit(units: &mut Vec<u16>, code: u32) {
+pub(super) fn push_group_name_unit(units: &mut Vec<u16>, code: u32) {
     if code <= 0xFFFF {
         units.push(code as u16);
         return;
@@ -799,7 +784,7 @@ fn push_group_name_unit(units: &mut Vec<u16>, code: u32) {
     units.push(LOW_SURROGATE_START + ((adjusted & 0x3FF) as u16));
 }
 
-fn decode_name_escape(pattern: &[u16], index: usize) -> (Option<u32>, usize) {
+pub(super) fn decode_name_escape(pattern: &[u16], index: usize) -> (Option<u32>, usize) {
     if pattern.get(index).copied() != Some(u16::from(b'u')) {
         let next = (index + 1).min(pattern.len());
         let code = pattern.get(index).map(|&unit| u32::from(unit));
@@ -837,7 +822,7 @@ fn decode_name_escape(pattern: &[u16], index: usize) -> (Option<u32>, usize) {
     (Some(value), cursor)
 }
 
-fn hex_value(unit: u16) -> Option<u32> {
+pub(super) fn hex_value(unit: u16) -> Option<u32> {
     match unit {
         0x30..=0x39 => Some(u32::from(unit - 0x30)),
         0x41..=0x46 => Some(u32::from(unit - 0x41 + 10)),

@@ -101,21 +101,20 @@ pub(crate) fn clamp_len(index: f64, len: usize) -> usize {
     }
 }
 
-fn clamp_relative(index: f64, len: usize) -> usize {
-    let shifted = if index < 0.0 {
+fn relative_index(index: f64, len: usize) -> f64 {
+    if index < 0.0 {
         len as f64 + index
     } else {
         index
-    };
-    clamp_len(shifted, len)
+    }
+}
+
+fn clamp_relative(index: f64, len: usize) -> usize {
+    clamp_len(relative_index(index, len), len)
 }
 
 fn resolve_index(index: f64, len: usize) -> Option<usize> {
-    let shifted = if index < 0.0 {
-        len as f64 + index
-    } else {
-        index
-    };
+    let shifted = relative_index(index, len);
     (0.0..len as f64)
         .contains(&shifted)
         .then_some(shifted as usize)
@@ -678,15 +677,12 @@ pub(super) fn install_static_and_core(
         method(vm, host, proto, name, func);
     }
     let method_flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
-    let trim_start_atom = vm.atoms.intern("trimStart");
-    if let Ok(trim_start) = crate::vm::get_property(vm, host, proto, trim_start_atom) {
-        let atom = vm.atoms.intern("trimLeft");
-        let _ = define_data(vm, string_proto, atom, trim_start, method_flags);
-    }
-    let trim_end_atom = vm.atoms.intern("trimEnd");
-    if let Ok(trim_end) = crate::vm::get_property(vm, host, proto, trim_end_atom) {
-        let atom = vm.atoms.intern("trimRight");
-        let _ = define_data(vm, string_proto, atom, trim_end, method_flags);
+    for (source, alias) in [("trimStart", "trimLeft"), ("trimEnd", "trimRight")] {
+        let source_atom = vm.atoms.intern(source);
+        if let Ok(value) = crate::vm::get_property(vm, host, proto, source_atom) {
+            let atom = vm.atoms.intern(alias);
+            let _ = define_data(vm, string_proto, atom, value, method_flags);
+        }
     }
     let constructor_atom = Atom::CONSTRUCTOR;
     let _ = define_data(
@@ -735,103 +731,7 @@ pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 }
 
 #[cfg(feature = "annex-b")]
-mod annex {
-    use super::this_string_id;
-    use crate::builtins::annex_b_string as ab;
-    use crate::builtins::{R, arg, global_fn, method, to_str};
-    use crate::builtins::uri;
-    use crate::host::HostHooks;
-    use crate::value::Value;
-    use crate::vm::Vm;
-
-    fn simple(
-        vm: &mut Vm,
-        host: &mut dyn HostHooks<Vm>,
-        this: Value,
-        wrap: fn(&[u16]) -> Vec<u16>,
-    ) -> R<Value> {
-        let id = this_string_id(vm, host, this)?;
-        let content = vm.heap.strings.code_units(id);
-        let units = wrap(&content);
-        Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
-    }
-
-    fn attr(
-        vm: &mut Vm,
-        host: &mut dyn HostHooks<Vm>,
-        this: Value,
-        args: &[Value],
-        wrap: fn(&[u16], &[u16]) -> Vec<u16>,
-    ) -> R<Value> {
-        let id = this_string_id(vm, host, this)?;
-        let attribute_id = to_str(vm, host, arg(args, 0))?;
-        let content = vm.heap.strings.code_units(id);
-        let attribute = vm.heap.strings.code_units(attribute_id);
-        let units = wrap(&content, &attribute);
-        Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
-    }
-
-    fn g_escape(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _t: Value, args: &[Value]) -> R<Value> {
-        let id = to_str(vm, host, arg(args, 0))?;
-        let result = uri::escape_id(&mut vm.heap, id)?;
-        Ok(Value::from_string(result))
-    }
-
-    fn g_unescape(
-        vm: &mut Vm,
-        host: &mut dyn HostHooks<Vm>,
-        _t: Value,
-        args: &[Value],
-    ) -> R<Value> {
-        let id = to_str(vm, host, arg(args, 0))?;
-        let result = uri::unescape_id(&mut vm.heap, id)?;
-        Ok(Value::from_string(result))
-    }
-
-    pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Value) {
-        macro_rules! reg_simple {
-            ($vm:ident, $host:ident, $proto:ident, $js:literal, $name:ident, $wrap:path) => {
-                fn $name(
-                    $vm: &mut Vm,
-                    host: &mut dyn HostHooks<Vm>,
-                    this: Value,
-                    _a: &[Value],
-                ) -> R<Value> {
-                    simple($vm, host, this, $wrap)
-                }
-                method($vm, $host, $proto, $js, $name);
-            };
-        }
-        macro_rules! reg_attr {
-            ($vm:ident, $host:ident, $proto:ident, $js:literal, $name:ident, $wrap:path) => {
-                fn $name(
-                    $vm: &mut Vm,
-                    host: &mut dyn HostHooks<Vm>,
-                    this: Value,
-                    args: &[Value],
-                ) -> R<Value> {
-                    attr($vm, host, this, args, $wrap)
-                }
-                method($vm, $host, $proto, $js, $name);
-            };
-        }
-        reg_simple!(vm, host, proto, "big", h_big, ab::big);
-        reg_simple!(vm, host, proto, "blink", h_blink, ab::blink);
-        reg_simple!(vm, host, proto, "bold", h_bold, ab::bold);
-        reg_simple!(vm, host, proto, "fixed", h_fixed, ab::fixed);
-        reg_simple!(vm, host, proto, "italics", h_italics, ab::italics);
-        reg_simple!(vm, host, proto, "small", h_small, ab::small);
-        reg_simple!(vm, host, proto, "strike", h_strike, ab::strike);
-        reg_simple!(vm, host, proto, "sub", h_sub, ab::sub);
-        reg_simple!(vm, host, proto, "sup", h_sup, ab::sup);
-        reg_attr!(vm, host, proto, "anchor", h_anchor, ab::anchor);
-        reg_attr!(vm, host, proto, "fontcolor", h_fontcolor, ab::fontcolor);
-        reg_attr!(vm, host, proto, "fontsize", h_fontsize, ab::fontsize);
-        reg_attr!(vm, host, proto, "link", h_link, ab::link);
-        let _ = global_fn(vm, "escape", g_escape);
-        let _ = global_fn(vm, "unescape", g_unescape);
-    }
-}
+mod annex;
 
 #[cfg(test)]
 pub(super) mod test_util {

@@ -14,6 +14,7 @@ use smallvec::SmallVec;
 
 use super::super::R;
 use super::super::regexp_cache::{CompiledRegExp, RegExpMatch, Steps};
+pub(super) use super::super::regexp_cache::read_group_name;
 use super::backtrack::OwnRegex;
 use crate::heap::{CompiledHandle, Heap, RegExpData};
 use crate::parser::RegExpFlags;
@@ -451,86 +452,4 @@ fn scan_pattern(units: &[u16], flags: RegExpFlags) -> ScanResult {
         index = next_index;
     }
     ScanResult { named, backrefs }
-}
-
-pub(super) fn read_group_name(units: &[u16], start: usize) -> (Option<String>, usize) {
-    let mut out: Vec<u16> = Vec::new();
-    let mut index = start;
-    while index < units.len() {
-        let unit = units[index];
-        index += 1;
-        if unit == u16::from(b'>') {
-            if out.is_empty() {
-                return (None, index);
-            }
-            return (Some(String::from_utf16_lossy(&out)), index);
-        }
-        if unit == u16::from(b'\\') {
-            let (code, next) = decode_name_escape(units, index);
-            if let Some(code) = code {
-                push_code_point(&mut out, code);
-            }
-            index = next;
-            continue;
-        }
-        out.push(unit);
-    }
-    (None, index)
-}
-
-fn push_code_point(out: &mut Vec<u16>, code: u32) {
-    if code <= 0xFFFF {
-        out.push(code as u16);
-        return;
-    }
-    let adjusted = code - 0x1_0000;
-    out.push(0xD800 + ((adjusted >> 10) as u16));
-    out.push(0xDC00 + ((adjusted & 0x3FF) as u16));
-}
-
-fn decode_name_escape(units: &[u16], index: usize) -> (Option<u32>, usize) {
-    if units.get(index) != Some(&u16::from(b'u')) {
-        let next = (index + 1).min(units.len());
-        let code = units.get(index).map(|&unit| u32::from(unit));
-        return (code, next);
-    }
-    let mut cursor = index + 1;
-    let braced = units.get(cursor) == Some(&u16::from(b'{'));
-    if braced {
-        cursor += 1;
-    }
-    let mut value = 0u32;
-    let mut digits = 0u8;
-    let mut overflow = false;
-    while let Some(&unit) = units.get(cursor) {
-        if braced && unit == u16::from(b'}') {
-            cursor += 1;
-            return ((digits > 0 && !overflow).then_some(value), cursor);
-        }
-        let Some(digit) = hex_value(unit) else {
-            break;
-        };
-        value = value.saturating_mul(16).saturating_add(digit);
-        if value > 0x10_FFFF {
-            overflow = true;
-        }
-        digits = digits.saturating_add(1);
-        cursor += 1;
-        if !braced && digits > 4 {
-            return (None, cursor);
-        }
-    }
-    if braced || digits != 4 || overflow {
-        return (None, cursor);
-    }
-    (Some(value), cursor)
-}
-
-fn hex_value(unit: u16) -> Option<u32> {
-    match unit {
-        0x30..=0x39 => Some(u32::from(unit - 0x30)),
-        0x41..=0x46 => Some(u32::from(unit - 0x41 + 10)),
-        0x61..=0x66 => Some(u32::from(unit - 0x61 + 10)),
-        _ => None,
-    }
 }

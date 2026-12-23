@@ -22,6 +22,8 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, get_property};
 
+pub(crate) mod parse;
+
 const NOT_DATE: &str = "this is not a Date object.";
 const TO_PRIMITIVE_NAME: &str = "[Symbol.toPrimitive]";
 
@@ -310,46 +312,82 @@ fn get_time_native(
     Ok(Value::from_number(get_time_value(vm, this)?))
 }
 
+/// The time parts come first in day order, so a setter's field index is its offset within a day.
+#[derive(Clone, Copy)]
+enum DatePart {
+    Hours,
+    Minutes,
+    Seconds,
+    Millis,
+    Year,
+    Month,
+    Date,
+    WeekDay,
+}
+
+impl DatePart {
+    fn extract(self, t: f64) -> f64 {
+        match self {
+            DatePart::Year => dm::year_from_time(t),
+            DatePart::Month => dm::month_from_time(t),
+            DatePart::Date => dm::date_from_time(t),
+            DatePart::WeekDay => dm::week_day(t),
+            DatePart::Hours => dm::hour_from_time(t),
+            DatePart::Minutes => dm::min_from_time(t),
+            DatePart::Seconds => dm::sec_from_time(t),
+            DatePart::Millis => dm::ms_from_time(t),
+        }
+    }
+}
+
+/// The time parts in the order `make_time` takes them, so a setter can fill in the rest.
+const TIME_PARTS: [DatePart; 4] = [
+    DatePart::Hours,
+    DatePart::Minutes,
+    DatePart::Seconds,
+    DatePart::Millis,
+];
+
 fn time_getter(
     vm: &Vm,
     host: &dyn HostHooks<Vm>,
     this: Value,
-    local: bool,
-    extract: fn(f64) -> f64,
+    part: DatePart,
+    utc: bool,
 ) -> R<Value> {
     let t = get_time_value(vm, this)?;
-    Ok(Value::from_number(extract(base_time(host, t, local))))
+    Ok(Value::from_number(part.extract(base_time(host, t, !utc))))
 }
 
 macro_rules! date_getter {
-    ($name:ident, $local:expr, $extract:path) => {
+    ($name:ident, $part:ident, $utc:expr) => {
         fn $name(
             vm: &mut Vm,
             host: &mut dyn HostHooks<Vm>,
             this: Value,
             _args: &[Value],
         ) -> R<Value> {
-            time_getter(vm, host, this, $local, $extract)
+            time_getter(vm, host, this, DatePart::$part, $utc)
         }
     };
 }
 
-date_getter!(get_full_year, true, dm::year_from_time);
-date_getter!(get_utc_full_year, false, dm::year_from_time);
-date_getter!(get_month, true, dm::month_from_time);
-date_getter!(get_utc_month, false, dm::month_from_time);
-date_getter!(get_date, true, dm::date_from_time);
-date_getter!(get_utc_date, false, dm::date_from_time);
-date_getter!(get_day, true, dm::week_day);
-date_getter!(get_utc_day, false, dm::week_day);
-date_getter!(get_hours, true, dm::hour_from_time);
-date_getter!(get_utc_hours, false, dm::hour_from_time);
-date_getter!(get_minutes, true, dm::min_from_time);
-date_getter!(get_utc_minutes, false, dm::min_from_time);
-date_getter!(get_seconds, true, dm::sec_from_time);
-date_getter!(get_utc_seconds, false, dm::sec_from_time);
-date_getter!(get_milliseconds, true, dm::ms_from_time);
-date_getter!(get_utc_milliseconds, false, dm::ms_from_time);
+date_getter!(get_full_year, Year, false);
+date_getter!(get_utc_full_year, Year, true);
+date_getter!(get_month, Month, false);
+date_getter!(get_utc_month, Month, true);
+date_getter!(get_date, Date, false);
+date_getter!(get_utc_date, Date, true);
+date_getter!(get_day, WeekDay, false);
+date_getter!(get_utc_day, WeekDay, true);
+date_getter!(get_hours, Hours, false);
+date_getter!(get_utc_hours, Hours, true);
+date_getter!(get_minutes, Minutes, false);
+date_getter!(get_utc_minutes, Minutes, true);
+date_getter!(get_seconds, Seconds, false);
+date_getter!(get_utc_seconds, Seconds, true);
+date_getter!(get_milliseconds, Millis, false);
+date_getter!(get_utc_milliseconds, Millis, true);
 
 fn get_timezone_offset(
     vm: &mut Vm,
@@ -396,140 +434,70 @@ fn optional_num(
     }
 }
 
-fn set_ms_impl(
+/// Sets a time field and every lower one that `args` give, keeping the rest from the date.
+fn set_time_fields(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
     local: bool,
+    part: DatePart,
 ) -> R<Value> {
     let id = require_date(vm, this)?;
     let t = get_time_value(vm, this)?;
-    let millis = to_num(vm, host, arg(args, 0))?;
+    let first = part as usize;
+    let mut given: [Option<f64>; 4] = [None; 4];
+    given[first] = Some(to_num(vm, host, arg(args, 0))?);
+    for (offset, slot) in given.iter_mut().enumerate().skip(first + 1) {
+        *slot = optional_num(vm, host, args, offset - first)?;
+    }
     if !t.is_finite() {
         return Ok(invalid_time_nan());
     }
     let base = base_time(host, t, local);
-    let time = dm::make_time(
-        dm::hour_from_time(base),
-        dm::min_from_time(base),
-        dm::sec_from_time(base),
-        millis,
-    );
+    let mut fields = [0.0; 4];
+    for (index, slot) in fields.iter_mut().enumerate() {
+        *slot = given[index].unwrap_or_else(|| TIME_PARTS[index].extract(base));
+    }
+    let time = dm::make_time(fields[0], fields[1], fields[2], fields[3]);
     let built = unbase_time(host, dm::make_date(dm::day(base), time), local);
     Ok(store_time(vm, id, built))
 }
 
-fn set_seconds_impl(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-    local: bool,
-) -> R<Value> {
-    let id = require_date(vm, this)?;
-    let t = get_time_value(vm, this)?;
-    let seconds = to_num(vm, host, arg(args, 0))?;
-    let millis = optional_num(vm, host, args, 1)?;
-    if !t.is_finite() {
-        return Ok(invalid_time_nan());
-    }
-    let base = base_time(host, t, local);
-    let millis = millis.unwrap_or_else(|| dm::ms_from_time(base));
-    let time = dm::make_time(
-        dm::hour_from_time(base),
-        dm::min_from_time(base),
-        seconds,
-        millis,
-    );
-    let built = unbase_time(host, dm::make_date(dm::day(base), time), local);
-    Ok(store_time(vm, id, built))
+#[derive(Clone, Copy)]
+enum DayField {
+    Date,
+    Month,
 }
 
-fn set_minutes_impl(
+/// Sets the day of the month, or the month and an optional day.
+fn set_day_fields(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
     local: bool,
+    field: DayField,
 ) -> R<Value> {
     let id = require_date(vm, this)?;
     let t = get_time_value(vm, this)?;
-    let minutes = to_num(vm, host, arg(args, 0))?;
-    let seconds = optional_num(vm, host, args, 1)?;
-    let millis = optional_num(vm, host, args, 2)?;
+    let first = to_num(vm, host, arg(args, 0))?;
+    let month = matches!(field, DayField::Month);
+    let second = if month {
+        optional_num(vm, host, args, 1)?
+    } else {
+        None
+    };
     if !t.is_finite() {
         return Ok(invalid_time_nan());
     }
     let base = base_time(host, t, local);
-    let seconds = seconds.unwrap_or_else(|| dm::sec_from_time(base));
-    let millis = millis.unwrap_or_else(|| dm::ms_from_time(base));
-    let time = dm::make_time(dm::hour_from_time(base), minutes, seconds, millis);
-    let built = unbase_time(host, dm::make_date(dm::day(base), time), local);
-    Ok(store_time(vm, id, built))
-}
-
-fn set_hours_impl(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-    local: bool,
-) -> R<Value> {
-    let id = require_date(vm, this)?;
-    let t = get_time_value(vm, this)?;
-    let hours = to_num(vm, host, arg(args, 0))?;
-    let minutes = optional_num(vm, host, args, 1)?;
-    let seconds = optional_num(vm, host, args, 2)?;
-    let millis = optional_num(vm, host, args, 3)?;
-    if !t.is_finite() {
-        return Ok(invalid_time_nan());
-    }
-    let base = base_time(host, t, local);
-    let minutes = minutes.unwrap_or_else(|| dm::min_from_time(base));
-    let seconds = seconds.unwrap_or_else(|| dm::sec_from_time(base));
-    let millis = millis.unwrap_or_else(|| dm::ms_from_time(base));
-    let time = dm::make_time(hours, minutes, seconds, millis);
-    let built = unbase_time(host, dm::make_date(dm::day(base), time), local);
-    Ok(store_time(vm, id, built))
-}
-
-fn set_date_impl(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-    local: bool,
-) -> R<Value> {
-    let id = require_date(vm, this)?;
-    let t = get_time_value(vm, this)?;
-    let date = to_num(vm, host, arg(args, 0))?;
-    if !t.is_finite() {
-        return Ok(invalid_time_nan());
-    }
-    let base = base_time(host, t, local);
-    let day = dm::make_day(dm::year_from_time(base), dm::month_from_time(base), date);
-    let built = dm::make_date(day, dm::time_within_day(base));
-    Ok(store_time(vm, id, unbase_time(host, built, local)))
-}
-
-fn set_month_impl(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-    local: bool,
-) -> R<Value> {
-    let id = require_date(vm, this)?;
-    let t = get_time_value(vm, this)?;
-    let month = to_num(vm, host, arg(args, 0))?;
-    let date = optional_num(vm, host, args, 1)?;
-    if !t.is_finite() {
-        return Ok(invalid_time_nan());
-    }
-    let base = base_time(host, t, local);
-    let date = date.unwrap_or_else(|| dm::date_from_time(base));
-    let day = dm::make_day(dm::year_from_time(base), month, date);
+    let (month_value, date) = if month {
+        (first, second.unwrap_or_else(|| dm::date_from_time(base)))
+    } else {
+        (dm::month_from_time(base), first)
+    };
+    let day = dm::make_day(dm::year_from_time(base), month_value, date);
     let built = dm::make_date(day, dm::time_within_day(base));
     Ok(store_time(vm, id, unbase_time(host, built, local)))
 }
@@ -556,33 +524,33 @@ fn set_full_year_impl(
     Ok(store_time(vm, id, unbase_time(host, built, local)))
 }
 
-macro_rules! local_setter {
-    ($name:ident, $implementation:ident, $local:expr) => {
+macro_rules! date_setter {
+    ($name:ident = $implementation:ident (local: $local:expr $(, field: $field:expr)?)) => {
         fn $name(
             vm: &mut Vm,
             host: &mut dyn HostHooks<Vm>,
             this: Value,
             args: &[Value],
         ) -> R<Value> {
-            $implementation(vm, host, this, args, $local)
+            $implementation(vm, host, this, args, $local $(, $field)?)
         }
     };
 }
 
-local_setter!(set_milliseconds, set_ms_impl, true);
-local_setter!(set_utc_milliseconds, set_ms_impl, false);
-local_setter!(set_seconds, set_seconds_impl, true);
-local_setter!(set_utc_seconds, set_seconds_impl, false);
-local_setter!(set_minutes, set_minutes_impl, true);
-local_setter!(set_utc_minutes, set_minutes_impl, false);
-local_setter!(set_hours, set_hours_impl, true);
-local_setter!(set_utc_hours, set_hours_impl, false);
-local_setter!(set_date, set_date_impl, true);
-local_setter!(set_utc_date, set_date_impl, false);
-local_setter!(set_month, set_month_impl, true);
-local_setter!(set_utc_month, set_month_impl, false);
-local_setter!(set_full_year, set_full_year_impl, true);
-local_setter!(set_utc_full_year, set_full_year_impl, false);
+date_setter!(set_milliseconds = set_time_fields(local: true, field: DatePart::Millis));
+date_setter!(set_utc_milliseconds = set_time_fields(local: false, field: DatePart::Millis));
+date_setter!(set_seconds = set_time_fields(local: true, field: DatePart::Seconds));
+date_setter!(set_utc_seconds = set_time_fields(local: false, field: DatePart::Seconds));
+date_setter!(set_minutes = set_time_fields(local: true, field: DatePart::Minutes));
+date_setter!(set_utc_minutes = set_time_fields(local: false, field: DatePart::Minutes));
+date_setter!(set_hours = set_time_fields(local: true, field: DatePart::Hours));
+date_setter!(set_utc_hours = set_time_fields(local: false, field: DatePart::Hours));
+date_setter!(set_date = set_day_fields(local: true, field: DayField::Date));
+date_setter!(set_utc_date = set_day_fields(local: false, field: DayField::Date));
+date_setter!(set_month = set_day_fields(local: true, field: DayField::Month));
+date_setter!(set_utc_month = set_day_fields(local: false, field: DayField::Month));
+date_setter!(set_full_year = set_full_year_impl(local: true));
+date_setter!(set_utc_full_year = set_full_year_impl(local: false));
 
 fn get_year(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> R<Value> {
     let t = get_time_value(vm, this)?;

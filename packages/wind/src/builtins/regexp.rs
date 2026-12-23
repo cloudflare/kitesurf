@@ -152,9 +152,9 @@ fn install_into_vm(vm: &mut Vm) -> R<()> {
     let proto = match vm.intrinsics.regexp_proto { Some(p) => p, None => { let p = alloc_proto(vm, vm.intrinsics.object_proto); vm.intrinsics.regexp_proto = Some(p); p } };
     vm.root_temp(V::from_object(proto));
     ensure_dict(vm, proto);
-    for (name, func) in [("source", regexp_source_get as NFn), ("flags", regexp_flags_get), ("global", regexp_global_get), ("ignoreCase", regexp_ignore_case_get), ("multiline", regexp_multiline_get), ("dotAll", regexp_dot_all_get), ("sticky", regexp_sticky_get), ("unicode", regexp_unicode_get), ("unicodeSets", regexp_unicode_sets_get), ("hasIndices", regexp_has_indices_get)] {
-        add_getter(vm, proto, name, func);
-    }
+    add_getter(vm, proto, "source", regexp_source_get);
+    add_getter(vm, proto, "flags", regexp_flags_get);
+    for &(name, func) in FLAG_GETTERS { add_getter(vm, proto, name, func); }
     for (name, func, length) in [("exec", regexp_exec as NFn, 1), ("test", regexp_test, 1), ("toString", regexp_to_string, 0)] { add_native(vm, proto, name, func, length, METHOD); }
     for (symbol, name, func, length) in [
         (SYMBOL_MATCH, "[Symbol.match]", regexp_match as NFn, 1),
@@ -173,20 +173,13 @@ fn install_into_vm(vm: &mut Vm) -> R<()> {
     let ctor_id = ctor.as_object().unwrap_or(proto);
     ensure_dict(vm, ctor_id);
     dict_put(vm, ctor_id, "prototype", PFlags::NONE, V::from_object(proto));
-    let atom = vm.atoms.intern("escape"); let escape = vm.register_native(atom, regexp_escape);
-    set_function_meta(vm, escape, "escape", 1); clear_ctor(vm, escape);
-    dict_put(vm, ctor_id, "escape", METHOD, escape);
-    let species_name = vm.atoms.intern("get [Symbol.species]");
-    let species = vm.register_native(species_name, regexp_species_get);
-    set_function_meta(vm, species, "get [Symbol.species]", 0);
-    clear_ctor(vm, species);
-    dict_put_atom(vm, ctor_id, Atom::from_symbol(SYMBOL_SPECIES), ACCESSOR, species);
+    let escape_atom = vm.atoms.intern("escape");
+    put_native(vm, ctor_id, escape_atom, "escape", regexp_escape, 1, METHOD);
+    let species_key = Atom::from_symbol(SYMBOL_SPECIES);
+    put_native(vm, ctor_id, species_key, "get [Symbol.species]", regexp_species_get, 0, ACCESSOR);
     dict_put(vm, proto, "constructor", METHOD, ctor);
     let compile_atom = vm.atoms.intern("compile");
-    let compile_fn = vm.register_native(compile_atom, legacy::regexp_compile);
-    set_function_meta(vm, compile_fn, "compile", 2);
-    clear_ctor(vm, compile_fn);
-    dict_put_atom(vm, proto, compile_atom, METHOD, compile_fn);
+    put_native(vm, proto, compile_atom, "compile", legacy::regexp_compile, 2, METHOD);
     legacy::install_legacy(vm, ctor_id)?;
     iterator::install_iterator_proto(vm, ctor_id)?;
     Ok(())
@@ -208,12 +201,18 @@ fn dict_put_atom(vm: &mut Vm, id: Oid, atom: Atom, flags: PFlags, value: V) {
     }
 }
 
-fn add_native(vm: &mut Vm, id: Oid, name: &str, func: NFn, length: u32, flags: PFlags) {
-    let atom = vm.atoms.intern(name);
-    let native = vm.register_native(atom, func);
+/// Registers a non-constructor native under `key` with `name` metadata and `flags` attributes.
+fn put_native(vm: &mut Vm, id: Oid, key: Atom, name: &str, func: NFn, length: u32, flags: PFlags) {
+    let name_atom = vm.atoms.intern(name);
+    let native = vm.register_native(name_atom, func);
     set_function_meta(vm, native, name, length);
     clear_ctor(vm, native);
-    dict_put_atom(vm, id, atom, flags, native);
+    dict_put_atom(vm, id, key, flags, native);
+}
+
+fn add_native(vm: &mut Vm, id: Oid, name: &str, func: NFn, length: u32, flags: PFlags) {
+    let atom = vm.atoms.intern(name);
+    put_native(vm, id, atom, name, func, length, flags);
 }
 
 fn add_getter(vm: &mut Vm, id: Oid, name: &str, func: NFn) {
@@ -225,14 +224,16 @@ fn add_getter(vm: &mut Vm, id: Oid, name: &str, func: NFn) {
     dict_put_atom(vm, id, atom, ACCESSOR, native);
 }
 
-#[rustfmt::skip]
 fn add_symbol_native(vm: &mut Vm, id: Oid, symbol: SymbolId, name: &str, func: NFn, length: u32) {
-    let key = Atom::from_symbol(symbol);
-    let name_atom = vm.atoms.intern(name);
-    let native = vm.register_native(name_atom, func);
-    clear_ctor(vm, native);
-    set_function_meta(vm, native, name, length);
-    dict_put_atom(vm, id, key, METHOD, native);
+    put_native(
+        vm,
+        id,
+        Atom::from_symbol(symbol),
+        name,
+        func,
+        length,
+        METHOD,
+    );
 }
 
 fn compiled_for(vm: &mut Vm, source: Sid, flags: Flags) -> R<Rc<CompiledPattern>> {
@@ -390,26 +391,36 @@ fn receiver_flags(vm: &Vm, this: V) -> R<Option<Flags>> {
     Err(type_err(BAD))
 }
 
-macro_rules! flag_getter {
-    ($name:ident, $bit:expr) => {
-        fn $name(vm: &mut Vm, _: H<'_>, this: V, _: &[V]) -> R<V> {
-            match receiver_flags(vm, this)? {
-                Some(flags) if flags.0 & $bit != 0 => Ok(TRUE),
-                Some(_) => Ok(FALSE),
-                None => Ok(V::UNDEFINED),
+/// The value of a flag accessor: `undefined` on `RegExp.prototype`, otherwise whether `bit` is set.
+fn flag_value(vm: &Vm, this: V, bit: u16) -> R<V> {
+    match receiver_flags(vm, this)? {
+        Some(flags) if flags.0 & bit != 0 => Ok(TRUE),
+        Some(_) => Ok(FALSE),
+        None => Ok(V::UNDEFINED),
+    }
+}
+
+macro_rules! flag_getters {
+    ($($prop:literal => $name:ident: $bit:expr),* $(,)?) => {
+        $(
+            fn $name(vm: &mut Vm, _: H<'_>, this: V, _: &[V]) -> R<V> {
+                flag_value(vm, this, $bit)
             }
-        }
+        )*
+        const FLAG_GETTERS: &[(&str, NFn)] = &[$(($prop, $name)),*];
     };
 }
 
-flag_getter!(regexp_global_get, Flags::GLOBAL);
-flag_getter!(regexp_ignore_case_get, Flags::IGNORE_CASE);
-flag_getter!(regexp_multiline_get, Flags::MULTILINE);
-flag_getter!(regexp_dot_all_get, Flags::DOT_ALL);
-flag_getter!(regexp_sticky_get, Flags::STICKY);
-flag_getter!(regexp_unicode_get, Flags::UNICODE);
-flag_getter!(regexp_unicode_sets_get, Flags::UNICODE_SETS);
-flag_getter!(regexp_has_indices_get, Flags::HAS_INDICES);
+flag_getters! {
+    "global" => regexp_global_get: Flags::GLOBAL,
+    "ignoreCase" => regexp_ignore_case_get: Flags::IGNORE_CASE,
+    "multiline" => regexp_multiline_get: Flags::MULTILINE,
+    "dotAll" => regexp_dot_all_get: Flags::DOT_ALL,
+    "sticky" => regexp_sticky_get: Flags::STICKY,
+    "unicode" => regexp_unicode_get: Flags::UNICODE,
+    "unicodeSets" => regexp_unicode_sets_get: Flags::UNICODE_SETS,
+    "hasIndices" => regexp_has_indices_get: Flags::HAS_INDICES,
+}
 
 #[rustfmt::skip]
 fn regexp_source_get(vm: &mut Vm, _: H<'_>, this: V, _: &[V]) -> R<V> {
