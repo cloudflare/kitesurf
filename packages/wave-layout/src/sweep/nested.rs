@@ -117,7 +117,9 @@ impl Sweep<'_, '_> {
     }
 
     fn nested(&mut self, node: NodeId, style: u32, parent: u32, used: Used) -> Result<u32, String> {
-        if self.doc.element(node).is_none_or(is_special) {
+        if self.doc.element(node).is_none_or(|el| {
+            is_special(el) && !(el.ns.is_html() && &*el.local_name == "button")
+        }) {
             return Err("special".to_string());
         }
         if let Some(key) = nested_key(&self.styles.get(style).style) {

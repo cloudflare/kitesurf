@@ -15,6 +15,7 @@ pub(crate) struct AtomicLayout<'a> {
     pub(crate) origin: (f32, f32),
     pub(crate) border_inline: f32,
     pub(crate) positions: &'a mut Vec<AtomicPos>,
+    pub(crate) block_basis: Option<f32>,
 }
 
 /// Turn the pending atomic boxes of `s` into line items. Returns item index and node.
@@ -25,6 +26,7 @@ pub(super) fn make_atomics(
     style: &BoxStyle,
     inline: f32,
     specs: &[AtomicSpec],
+    block_basis: Option<f32>,
 ) -> Vec<(usize, NodeId)> {
     let mode = WritingMode::HorizontalTb;
     let mut atomic_nodes = Vec::new();
@@ -55,6 +57,8 @@ pub(super) fn make_atomics(
             .unwrap_or(style)
             .white_space
             .allows_wrap();
+        let (rx, ry) = relative_inline_offset(&atom_style, inline, block_basis);
+        let (rx, ry) = if mode.is_vertical() { (ry, rx) } else { (rx, ry) };
         s.items[index] = Item::Atomic(Atomic {
             saved: 0.0,
             fragment: None,
@@ -74,8 +78,8 @@ pub(super) fn make_atomics(
             break_after,
             valign: atom_style.vertical_align,
             line_height,
-            offset_x,
-            offset_y,
+            offset_x: offset_x + rx,
+            offset_y: offset_y + ry,
             span_owner: None,
             parent,
             base,

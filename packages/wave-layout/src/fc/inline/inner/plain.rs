@@ -290,11 +290,12 @@ impl<'t> LineFinder<'t> {
         let mode = WritingMode::HorizontalTb;
         let specs: &[AtomicSpec] = atomics.as_ref().map_or(&[], |layout| layout.specs);
         let mut is_atomic = |node: NodeId, _: &BoxStyle| specs.iter().any(|a| a.node == node);
+        let block_basis = atomics.as_ref().and_then(|layout| layout.block_basis);
         collect_direct_dom(
             &mut ctx,
             doc,
             inline,
-            None,
+            block_basis,
             mode,
             quirks,
             &mut is_atomic,
@@ -309,7 +310,15 @@ impl<'t> LineFinder<'t> {
             style.direction == Direction::Rtl,
         );
         let atomic_nodes = atomics.as_ref().map_or_else(Vec::new, |layout| {
-            atomic::make_atomics(&mut ctx, &mut s, doc, style, inline, layout.specs)
+            atomic::make_atomics(
+                &mut ctx,
+                &mut s,
+                doc,
+                style,
+                inline,
+                layout.specs,
+                layout.block_basis,
+            )
         });
         let mut local_exclusions = None;
         let (space, exclusion_inline_origin, block_origin) = match exclusions {

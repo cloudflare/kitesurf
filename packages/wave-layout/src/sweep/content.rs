@@ -19,6 +19,7 @@ use super::record::{BlockRecord, ParagraphRecord, PositionedRecord, RECORD_CUT, 
 use super::styles::{block_key, inline_key, is_special, Role, Styles, STYLE_CLEARS};
 use super::walk::{Sweep, Top};
 use crate::context::ConstraintSpace;
+use crate::box_builder::{is_replaced_tag, shows_alt_text};
 use crate::fc::block::{bound_content, logical_inline_extent, resolve_edges};
 use crate::fc::inline::{
     computed_unicode_bidi, AtomicLayout, AtomicPos, AtomicSpec, Piece, Pieces,
@@ -47,8 +48,6 @@ struct Run {
     pieces: Vec<Piece>,
     /// Atomic boxes in the run that the line breaker places, in document order.
     atomics: Vec<(NodeId, u32)>,
-    /// An inline ancestor is positioned relative, which moves its atomic children.
-    relative_inline: bool,
 }
 
 fn is_blank(text: &str, white_space: WhiteSpaceMode) -> bool {
@@ -97,9 +96,6 @@ impl Sweep<'_, '_> {
         };
         if !run.atomics.is_empty() && (self.has_floats() || !run.pieces.is_empty()) {
             why = why.or(Some(Reason::Floated));
-        }
-        if !run.atomics.is_empty() && run.relative_inline {
-            why = why.or(Some(Reason::Atomic("relative")));
         }
         let mut placed = Vec::new();
         let mut mark = None;
@@ -188,16 +184,39 @@ impl Sweep<'_, '_> {
         let Some(el) = self.doc.element(node) else {
             return false;
         };
-        if is_special(el) || self.styles.has_first_styles(node) {
+        if self.styles.has_first_styles(node) {
+            return false;
+        }
+        let replaced = is_replaced_tag(el) && !shows_alt_text(self.doc, node, el);
+        let button = el.ns.is_html() && &*el.local_name == "button";
+        if is_special(el) && !replaced && !button {
             return false;
         }
         let own = &self.styles.get(style_id).style;
-        own.display == DisplayMode::InlineBlock
-            && (own.width.is_auto() || own.width.resolve(Some(0.0)).is_some())
+        let display_ok = if replaced {
+            matches!(
+                own.display,
+                DisplayMode::Inline
+                    | DisplayMode::InlineBlock
+                    | DisplayMode::InlineFlex
+                    | DisplayMode::InlineGrid
+                    | DisplayMode::InlineTable
+            )
+        } else if button {
+            own.display == DisplayMode::InlineBlock
+        } else {
+            matches!(
+                own.display,
+                DisplayMode::InlineBlock
+                    | DisplayMode::InlineFlex
+                    | DisplayMode::InlineGrid
+                    | DisplayMode::InlineTable
+            )
+        };
+        display_ok
+            && (replaced || own.width.is_auto() || own.width.resolve(Some(0.0)).is_some())
             && !own.writing_mode.is_vertical()
-            && (own.position == PositionKind::Static
-                || (own.position == PositionKind::Relative
-                    && own.inset.iter().all(|value| value.is_auto())))
+            && matches!(own.position, PositionKind::Static | PositionKind::Relative)
             && own.direction == Direction::Ltr
     }
 
@@ -214,13 +233,6 @@ impl Sweep<'_, '_> {
             .obstacle
             .or(Some(Reason::Atomic(inline_key(el, display))));
         self.inline_block(node, style);
-    }
-
-    fn relative_inline(&self, style: Option<u32>) -> bool {
-        style.is_some_and(|style| {
-            let own = &self.styles.get(style).style;
-            own.position == PositionKind::Relative && !own.inset.iter().all(|value| value.is_auto())
-        })
     }
 
     fn place_atomic_islands(&mut self, atomics: &[(NodeId, u32)]) {
@@ -328,7 +340,6 @@ impl Sweep<'_, '_> {
             positioned: Vec::new(),
             pieces: Vec::new(),
             atomics: Vec::new(),
-            relative_inline: false,
         };
         if !self.add_piece(container, false, &mut run.pieces) {
             return false;
@@ -353,6 +364,11 @@ impl Sweep<'_, '_> {
             frame.used.edges_x,
         );
         let border_inline = if is_all { width + edges_x } else { width };
+        let block_basis = if is_all {
+            frame.used.height
+        } else {
+            frame.used.pct_height
+        };
         let mut specs = Vec::new();
         if !atomics.is_empty() {
             specs.extend(atomics.iter().map(|&(_, spec)| spec));
@@ -413,6 +429,7 @@ impl Sweep<'_, '_> {
                         origin: (0.0, 0.0),
                         border_inline,
                         positions: &mut positions,
+                        block_basis,
                     }),
                 )
             } else {
@@ -429,6 +446,7 @@ impl Sweep<'_, '_> {
                         origin: (0.0, 0.0),
                         border_inline,
                         positions: &mut positions,
+                        block_basis,
                     }),
                 )
             }
@@ -545,7 +563,6 @@ impl Sweep<'_, '_> {
             positioned: Vec::new(),
             pieces: Vec::new(),
             atomics: Vec::new(),
-            relative_inline: false,
         };
         if is_generated && self.add_piece(container, true, &mut run.pieces) {
             run.obstacle = None;
@@ -625,16 +642,13 @@ impl Sweep<'_, '_> {
 
     /// Look for blocks and floats in an inline element.
     fn scan_inline(&mut self, root: NodeId, style: Option<u32>, run: &mut Run) {
-        if !looks_inside(self.styles, style) {
+        if !looks_inside(self.styles, style) || self.atomic_candidate(root, style) {
             self.inline_atomic_candidate(root, style, run);
             run.joins = true;
             return;
         }
         let obstacle = self.inline_obstacle(root, style, &mut run.pieces);
         run.obstacle = run.obstacle.or(obstacle);
-        if self.relative_inline(style) {
-            run.relative_inline = true;
-        }
         let white_space = style.map(|style| self.styles.get(style).style.white_space);
         let mut next = self.first_child(root);
         while let Some(node) = next {
@@ -647,13 +661,11 @@ impl Sweep<'_, '_> {
                         run.obstacle = run.obstacle.or(Some(Reason::Lines));
                     }
                     Role::Inline => {
-                        goes_inside = looks_inside(self.styles, style);
+                        goes_inside =
+                            looks_inside(self.styles, style) && !self.atomic_candidate(node, style);
                         if goes_inside {
                             let obstacle = self.inline_obstacle(node, style, &mut run.pieces);
                             run.obstacle = run.obstacle.or(obstacle);
-                            if self.relative_inline(style) {
-                                run.relative_inline = true;
-                            }
                         } else {
                             self.inline_atomic_candidate(node, style, run);
                         }
