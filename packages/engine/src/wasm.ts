@@ -4,6 +4,7 @@
 
 // Initializes core WebAssembly on demand and exposes document, render, and font helpers.
 
+import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import wasmModule from "../../core/pkg/kitesurf_core_bg.wasm";
 import type { ParsedStyleSheet } from "@kitesurf/jsrpc-types/query-dom";
 import type { NavigateSourceScan } from "@kitesurf/page-script/source-scan";
@@ -15,8 +16,6 @@ import {
   initSync,
   DomHandle,
   DocScanner,
-  ZlibTextEncoder,
-  ZlibTextDecoder,
   ks_parse_stylesheet_structured,
   ks_render_html_to_image,
   stripFontForShaping as ks_strip_font_for_shaping,
@@ -89,50 +88,21 @@ export function createDom(html: string, baseUrl: string, scripting: boolean): Do
 
 setDomFactory((html, baseUrl) => createDom(html, baseUrl, true));
 
-const ZLIB_ENCODE_CHUNK_UNITS = 32 * 1024;
-const ZLIB_DECODE_CHUNK_BYTES = 64 * 1024;
-
-// Compress only once core wasm is already initialized so retention never forces eager initSync.
-let zlibUtf8Decoder: TextDecoder | null = null;
+// zstd reads may overshoot the cap by up to this much before the exact check refuses them.
+const ZSTD_DECODE_SLACK_BYTES = 20_000;
 
 setTextCodec({
-  compress(text: string): Uint8Array | null {
-    if (!initialized) return null;
-    const encoder = new ZlibTextEncoder();
-    try {
-      forEachUtf8Chunk(text, ZLIB_ENCODE_CHUNK_UNITS, (chunk) => {
-        encoder.push(chunk);
-      });
-      return encoder.finish();
-    } finally {
-      encoder.free();
-    }
+  compress(text: string): Uint8Array {
+    return new Uint8Array(zstdCompressSync(text));
   },
   decompress(bytes: Uint8Array, maxUtf8Bytes: number): string {
-    ensureInit();
-    const decoder = new ZlibTextDecoder(bytes, maxUtf8Bytes);
-    const utf8 = (zlibUtf8Decoder ??= new TextDecoder("utf-8", {
-      fatal: true,
-      ignoreBOM: true,
-    }));
-    const parts: string[] = [];
-    try {
-      for (;;) {
-        const chunk = decoder.readChunk(ZLIB_DECODE_CHUNK_BYTES);
-        if (chunk.byteLength === 0) break;
-        parts.push(utf8.decode(chunk, { stream: true }));
-      }
-      const tail = utf8.decode();
-      if (tail.length > 0) parts.push(tail);
-      return parts.length === 1 ? (parts[0] ?? "") : parts.join("");
-    } catch (err) {
-      // Discard the streaming decoder after a fatal error so no buffered bytes leak into the next
-      // decompression call.
-      zlibUtf8Decoder = null;
-      throw err;
-    } finally {
-      decoder.free();
+    const output = zstdDecompressSync(bytes, {
+      maxOutputLength: maxUtf8Bytes + ZSTD_DECODE_SLACK_BYTES,
+    });
+    if (output.byteLength > maxUtf8Bytes) {
+      throw new Error(`zstd decompress: output exceeds ${maxUtf8Bytes} bytes`);
     }
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(output);
   },
 });
 
