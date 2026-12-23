@@ -4003,7 +4003,14 @@ export function installGlobals(
     if (built && typeof built.MutationRecord === "function") {
       globalThis.MutationRecord = built.MutationRecord;
     }
-    if (built && built.NodeFilter) globalThis.NodeFilter = built.NodeFilter;
+    if (built && built.NodeFilter) {
+      Object.defineProperty(globalThis, "NodeFilter", {
+        value: built.NodeFilter,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
     if (built && typeof built.TreeWalker === "function") {
       globalThis.TreeWalker = built.TreeWalker;
     }

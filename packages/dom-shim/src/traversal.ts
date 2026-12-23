@@ -8,7 +8,7 @@ import type * as Idl from "./idl/types.generated.js";
 // Weak references let pre-removal updates reach live iterators without retaining abandoned ones.
 const nodeIterators: WeakRef<NodeIterator>[] = [];
 
-const NodeFilter = Object.freeze({
+const NODE_FILTER_CONSTANTS = {
   FILTER_ACCEPT: 1,
   FILTER_REJECT: 2,
   FILTER_SKIP: 3,
@@ -25,7 +25,31 @@ const NodeFilter = Object.freeze({
   SHOW_DOCUMENT_TYPE: 0x200,
   SHOW_DOCUMENT_FRAGMENT: 0x400,
   SHOW_NOTATION: 0x800,
-});
+} as const;
+
+type NodeFilterInterface = (() => never) & typeof NODE_FILTER_CONSTANTS;
+
+// WebIDL legacy callback interface object: non-constructor function with constants and no
+// `.prototype`, keeping `name` and `length` configurable.
+// https://webidl.spec.whatwg.org/#legacy-callback-interface-object
+function createNodeFilterInterface(): NodeFilterInterface {
+  const fn = {
+    NodeFilter(): never {
+      throw new TypeError("Illegal constructor");
+    },
+  }.NodeFilter;
+  for (const [key, value] of Object.entries(NODE_FILTER_CONSTANTS)) {
+    Object.defineProperty(fn, key, {
+      value,
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    });
+  }
+  return fn as NodeFilterInterface;
+}
+
+const NodeFilter = createNodeFilterInterface();
 
 function traversalFilterThrow(node: Idl.Node | null, whatToShow: number, filter: unknown): number {
   if (!node) return NodeFilter.FILTER_REJECT;
