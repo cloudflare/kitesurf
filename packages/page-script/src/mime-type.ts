@@ -201,6 +201,11 @@ function serializeParsedMimeType(mimeType: ParsedMimeType): string {
   return serialized;
 }
 
+export function extractMimeCharset(input: string): string | null {
+  const mimeType = parseMimeType(input);
+  return mimeType?.parameters.get("charset") ?? null;
+}
+
 /** Fetch "extract a MIME type": the last parseable value wins, keeping the previous same-essence
  * value's charset when it has none. Values arrive comma-joined from `Headers.get()`, so quoted
  * strings must not split, and a wildcard `*` type is never usable.

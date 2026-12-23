@@ -4,10 +4,17 @@
 
 // File API shims shared by Window (page-script) and DedicatedWorker (worker-script).
 
-import { getBlobMimeType, normalizeBlobType, setBlobMimeType } from "./mime-type.ts";
-import { ksGlobal, ksGlobalByKey } from "./state.ts";
+import {
+  extractMimeCharset,
+  getBlobMimeType,
+  normalizeBlobType,
+  setBlobMimeType,
+} from "./mime-type.ts";
+import { ksEventCtors, ksGlobal, ksGlobalByKey } from "./state.ts";
 
 type BlobPartValue = Blob | ArrayBuffer | ArrayBufferView | string;
+type FileReaderMode = "text" | "arrayBuffer" | "dataURL" | "binaryString";
+type HandlerSlot = { fn: object; wrapper: (this: EventTarget, event: Event) => void };
 
 interface ParsedBlobOptions {
   endings: "transparent" | "native";
@@ -18,7 +25,71 @@ interface ParsedFileOptions extends ParsedBlobOptions {
   lastModified?: number;
 }
 
+interface FileReaderState {
+  readyState: number;
+  result: string | ArrayBuffer | null;
+  error: Error | null;
+  gen: number;
+}
+
+interface ProgressDetail {
+  lengthComputable: boolean;
+  loaded: number;
+  total: number;
+}
+
 const NativeTextDecoder = ksGlobal.TextDecoder;
+const BINARY_STRING_CHUNK = 32 * 1024;
+const FILE_READER_EMPTY = 0;
+const FILE_READER_LOADING = 1;
+const FILE_READER_DONE = 2;
+const eventHandlerSlots = new WeakMap<object, Map<string, HandlerSlot>>();
+
+// IDL event handler attributes: the handler is a listener added when first set, so dispatch runs
+// it in registration order with target and currentTarget set. [LegacyTreatNonObjectAsNull] keeps
+// a non-callable object in the slot, which then does nothing when the event fires.
+export function defineEventHandlerAttributes(
+  brand: abstract new (...args: never[]) => EventTarget,
+  types: readonly string[],
+): void {
+  for (const type of types) {
+    Object.defineProperty(brand.prototype, "on" + type, {
+      configurable: true,
+      enumerable: true,
+      get(this: unknown): object | null {
+        if (!(this instanceof brand)) throw new TypeError("Illegal invocation");
+        return eventHandlerSlots.get(this)?.get(type)?.fn ?? null;
+      },
+      set(this: unknown, value: unknown): void {
+        if (!(this instanceof brand)) throw new TypeError("Illegal invocation");
+        let slots = eventHandlerSlots.get(this);
+        const slot = slots?.get(type);
+        if (!isObjectLike(value)) {
+          if (slot) {
+            slots?.delete(type);
+            this.removeEventListener(type, slot.wrapper);
+          }
+          return;
+        }
+        if (slot) {
+          slot.fn = value;
+          return;
+        }
+        if (!slots) {
+          slots = new Map();
+          eventHandlerSlots.set(this, slots);
+        }
+        const wrapper = function (this: EventTarget, event: Event): void {
+          const fn = eventHandlerSlots.get(this)?.get(type)?.fn;
+          if (typeof fn !== "function") return;
+          if (Reflect.apply(fn, this, [event]) === false) event.preventDefault();
+        };
+        slots.set(type, { fn: value, wrapper });
+        this.addEventListener(type, wrapper);
+      },
+    });
+  }
+}
 
 function isObjectLike(value: unknown): value is object {
   return value !== null && (typeof value === "object" || typeof value === "function");
@@ -296,4 +367,301 @@ export function installBlobShim(): void {
     definePrototypeConstructor(nativeFile.prototype, fileProxy, "File");
     ksGlobalByKey["File"] = fileProxy;
   }
+}
+
+function bytesToBinaryString(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += BINARY_STRING_CHUNK) {
+    out += Reflect.apply(String.fromCharCode, null, bytes.subarray(i, i + BINARY_STRING_CHUNK));
+  }
+  return out;
+}
+
+function tryDecodeText(bytes: Uint8Array, label: string): string | null {
+  try {
+    return new NativeTextDecoder(label).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+// FileAPI readAsText decoding: BOM sniff first, then explicit encoding arg, then blob.type
+// charset parameter, finally UTF-8.
+function decodeBlobText(bytes: Uint8Array, encodingArg: unknown, blobType: string): string {
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return new NativeTextDecoder("utf-8").decode(bytes);
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new NativeTextDecoder("utf-16be").decode(bytes);
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new NativeTextDecoder("utf-16le").decode(bytes);
+  }
+  if (encodingArg !== undefined) {
+    const decoded = tryDecodeText(bytes, toDomString(encodingArg));
+    if (decoded !== null) return decoded;
+  }
+  const charset = extractMimeCharset(blobType);
+  if (charset !== null) {
+    const decoded = tryDecodeText(bytes, charset);
+    if (decoded !== null) return decoded;
+  }
+  return new NativeTextDecoder("utf-8").decode(bytes);
+}
+
+function createDomException(message: string, name: string): Error {
+  const ctor = ksGlobalByKey["DOMException"];
+  if (typeof ctor === "function") {
+    const instance: Error = Reflect.construct(ctor, [message, name]);
+    return instance;
+  }
+  if (name === "TypeError") return new TypeError(message);
+  const err = new Error(message);
+  err.name = name;
+  return err;
+}
+
+function formatReadResult(
+  bytes: Uint8Array,
+  buffer: ArrayBuffer,
+  mode: FileReaderMode,
+  encoding: unknown,
+  blobType: string,
+  encodeBase64: (data: string) => string,
+): string | ArrayBuffer {
+  if (mode === "arrayBuffer") return buffer;
+  if (mode === "text") return decodeBlobText(bytes, encoding, blobType);
+  const binary = bytesToBinaryString(bytes);
+  if (mode === "binaryString") return binary;
+  const mime = blobType || "application/octet-stream";
+  return `data:${mime};base64,${encodeBase64(binary)}`;
+}
+
+function isReadableBlob(value: unknown): value is Blob {
+  return isObjectLike(value) && typeof Reflect.get(value, "arrayBuffer", value) === "function";
+}
+
+export function installFileReader(): void {
+  if (typeof ksGlobalByKey["FileReader"] === "function") return;
+  const EventTargetBase = ksGlobal.EventTarget;
+  // Captured at install time (after worker scope wraps setTimeout) so reads stay tracked.
+  const scheduleTask = globalThis.setTimeout;
+  const encodeBase64 = (data: string): string => globalThis.btoa(data);
+  const states = new WeakMap<object, FileReaderState>();
+
+  const requireState = (receiver: unknown): FileReaderState => {
+    if (!isObjectLike(receiver)) throw new TypeError("Illegal invocation");
+    const readerState = states.get(receiver);
+    if (!readerState) throw new TypeError("Illegal invocation");
+    return readerState;
+  };
+
+  const fireEvent = (target: EventTarget, type: string, detail?: ProgressDetail): void => {
+    const EventCtor = ksEventCtors.Event ?? ksGlobal.Event;
+    let event: Event;
+    try {
+      event = new EventCtor(type, { bubbles: false, cancelable: false });
+      if (detail) Object.assign(event, detail);
+    } catch {
+      return;
+    }
+    try {
+      target.dispatchEvent(event);
+    } catch {}
+  };
+
+  const startRead = (
+    reader: EventTarget,
+    readerState: FileReaderState,
+    blob: unknown,
+    mode: FileReaderMode,
+    encoding: unknown,
+  ): void => {
+    if (readerState.readyState === FILE_READER_LOADING) {
+      throw createDomException(
+        "Failed to read on 'FileReader': The object is already busy reading Blobs.",
+        "InvalidStateError",
+      );
+    }
+    const readGeneration = ++readerState.gen;
+    const later = (callback: () => void): void => {
+      scheduleTask(() => {
+        if (readerState.gen !== readGeneration) return;
+        callback();
+      }, 0);
+    };
+    if (!isReadableBlob(blob)) {
+      readerState.error = createDomException("Argument is not a Blob", "TypeError");
+      readerState.readyState = FILE_READER_DONE;
+      queueMicrotask(() => {
+        if (readerState.gen !== readGeneration) return;
+        fireEvent(reader, "error");
+        if (readerState.gen === readGeneration) {
+          later(() => fireEvent(reader, "loadend"));
+        }
+      });
+      return;
+    }
+
+    readerState.readyState = FILE_READER_LOADING;
+    readerState.result = null;
+    readerState.error = null;
+    later(() => {
+      fireEvent(reader, "loadstart", { lengthComputable: false, loaded: 0, total: 0 });
+    });
+
+    const blobType = typeof blob.type === "string" ? blob.type : "";
+    Promise.resolve()
+      .then(() => blob.arrayBuffer())
+      .then((buffer: ArrayBuffer) => {
+        if (readerState.gen !== readGeneration) return;
+        const bytes = new Uint8Array(buffer);
+        const result = formatReadResult(bytes, buffer, mode, encoding, blobType, encodeBase64);
+        const detail: ProgressDetail = {
+          lengthComputable: true,
+          loaded: bytes.length,
+          total: bytes.length,
+        };
+        const finishLoad = (): void => {
+          later(() => {
+            readerState.result = result;
+            readerState.readyState = FILE_READER_DONE;
+            fireEvent(reader, "load", detail);
+            if (readerState.gen === readGeneration) {
+              later(() => fireEvent(reader, "loadend", detail));
+            }
+          });
+        };
+        // Empty blobs fire loadstart -> load -> loadend without a progress event.
+        if (bytes.length > 0) {
+          later(() => {
+            fireEvent(reader, "progress", detail);
+            if (readerState.gen === readGeneration) finishLoad();
+          });
+        } else {
+          finishLoad();
+        }
+      })
+      .catch((error: unknown) => {
+        if (readerState.gen !== readGeneration) return;
+        later(() => {
+          readerState.error = error instanceof Error ? error : new Error(String(error));
+          readerState.readyState = FILE_READER_DONE;
+          fireEvent(reader, "error");
+          if (readerState.gen === readGeneration) {
+            later(() => fireEvent(reader, "loadend"));
+          }
+        });
+      });
+  };
+
+  class FileReaderCls extends EventTargetBase {
+    constructor() {
+      super();
+      states.set(this, {
+        readyState: FILE_READER_EMPTY,
+        result: null,
+        error: null,
+        gen: 0,
+      });
+    }
+
+    get readyState(): number {
+      return requireState(this).readyState;
+    }
+
+    get result(): string | ArrayBuffer | null {
+      return requireState(this).result;
+    }
+
+    get error(): Error | null {
+      return requireState(this).error;
+    }
+
+    readAsText(blob: Blob, encoding: string | undefined = undefined): void {
+      startRead(this, requireState(this), blob, "text", encoding);
+    }
+
+    readAsArrayBuffer(blob: Blob): void {
+      startRead(this, requireState(this), blob, "arrayBuffer", undefined);
+    }
+
+    readAsDataURL(blob: Blob): void {
+      startRead(this, requireState(this), blob, "dataURL", undefined);
+    }
+
+    readAsBinaryString(blob: Blob): void {
+      startRead(this, requireState(this), blob, "binaryString", undefined);
+    }
+
+    abort(): void {
+      const readerState = requireState(this);
+      if (
+        readerState.readyState === FILE_READER_EMPTY ||
+        readerState.readyState === FILE_READER_DONE
+      ) {
+        readerState.result = null;
+        return;
+      }
+      const abortGen = ++readerState.gen;
+      readerState.readyState = FILE_READER_DONE;
+      readerState.result = null;
+      fireEvent(this, "abort");
+      if (readerState.gen === abortGen && readerState.readyState !== FILE_READER_LOADING) {
+        fireEvent(this, "loadend");
+      }
+    }
+  }
+
+  for (const [name, value] of [
+    ["EMPTY", FILE_READER_EMPTY],
+    ["LOADING", FILE_READER_LOADING],
+    ["DONE", FILE_READER_DONE],
+  ] as const) {
+    const constantDescriptor: PropertyDescriptor = {
+      value,
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    };
+    Object.defineProperty(FileReaderCls, name, constantDescriptor);
+    Object.defineProperty(FileReaderCls.prototype, name, constantDescriptor);
+  }
+
+  for (const name of [
+    "readyState",
+    "result",
+    "error",
+    "readAsText",
+    "readAsArrayBuffer",
+    "readAsDataURL",
+    "readAsBinaryString",
+    "abort",
+  ]) {
+    const descriptor = Object.getOwnPropertyDescriptor(FileReaderCls.prototype, name);
+    if (descriptor) {
+      Object.defineProperty(FileReaderCls.prototype, name, { ...descriptor, enumerable: true });
+    }
+  }
+
+  defineEventHandlerAttributes(FileReaderCls, [
+    "loadstart",
+    "progress",
+    "load",
+    "abort",
+    "error",
+    "loadend",
+  ]);
+
+  try {
+    Object.defineProperty(FileReaderCls, "name", { value: "FileReader" });
+    Object.defineProperty(FileReaderCls.prototype, Symbol.toStringTag, {
+      value: "FileReader",
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  } catch {}
+
+  ksGlobalByKey["FileReader"] = FileReaderCls;
 }
