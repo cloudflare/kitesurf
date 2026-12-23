@@ -1195,16 +1195,16 @@ export function installGlobals(
           value: object,
           seen: WeakMap<object, unknown>,
         ): object | undefined => {
-          if (value instanceof Map) {
-            const out = new Map<unknown, unknown>();
+          if (value instanceof globalThis.Map) {
+            const out = new globalThis.Map<unknown, unknown>();
             seen.set(value, out);
             for (const [key, item] of Array.from(value)) {
               out.set(materialize(key, seen), materialize(item, seen));
             }
             return out;
           }
-          if (value instanceof Set) {
-            const out = new Set<unknown>();
+          if (value instanceof globalThis.Set) {
+            const out = new globalThis.Set<unknown>();
             seen.set(value, out);
             for (const item of Array.from(value)) out.add(materialize(item, seen));
             return out;
