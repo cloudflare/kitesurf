@@ -14,6 +14,15 @@ cargo_toml_env_vars(
     src = "Cargo.toml",
 )
 
+# Stored functions fit only the sources that wrote them. Both variants of the crate have the same
+# id, because their features do not change what the compiler makes of a script.
+genrule(
+    name = "build_id",
+    srcs = glob(["src/**/*.rs"]),
+    outs = ["build_id.env"],
+    cmd = "echo WIND_BUILD_ID=$$(cat $(SRCS) | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-64) > $@",
+)
+
 rust_library(
     name = "wind",
     srcs = glob(["src/**/*.rs"]),
@@ -23,7 +32,10 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
-    rustc_env_files = [":cargo_env"],
+    rustc_env_files = [
+        ":build_id",
+        ":cargo_env",
+    ],
     visibility = [
         "//packages/core:__pkg__",
         "//packages/wind-bench:__pkg__",
@@ -40,7 +52,10 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
-    rustc_env_files = [":cargo_env"],
+    rustc_env_files = [
+        ":build_id",
+        ":cargo_env",
+    ],
     deps = all_crate_deps(normal = True),
 )
 
