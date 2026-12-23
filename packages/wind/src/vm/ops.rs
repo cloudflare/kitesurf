@@ -10,7 +10,7 @@ use crate::compiler::bytecode::Opcode;
 use crate::builtins::symbol::SYMBOL_TO_PRIMITIVE;
 use crate::builtins::{bigint_ops, number_ops};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_CALLABLE, ObjectKind};
+use crate::heap::{FLAG_CALLABLE, Heap, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, StringId, Value};
 
@@ -126,9 +126,27 @@ fn to_primitive_object(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) ->
     Err(type_error("Cannot convert object to primitive value"))
 }
 
+/// Two BigInts are already primitive, so this returns them without running user code.
+#[inline]
+fn to_primitives(
+    vm: &mut Vm,
+    host: Host<'_>,
+    left: Value,
+    right: Value,
+    hint: Hint,
+    numeric: bool,
+) -> Res<Pair> {
+    if left.is_bigint() && right.is_bigint() {
+        return Ok((left, right));
+    }
+    convert_operands(vm, host, left, right, hint, numeric)
+}
+
 /// Converts both operands left to right. `right` is rooted first because the left's valueOf
 /// can overwrite the only register that still held it.
-fn to_primitives(
+#[cold]
+#[inline(never)]
+fn convert_operands(
     vm: &mut Vm,
     host: Host<'_>,
     left: Value,
@@ -185,12 +203,12 @@ pub(crate) fn to_number(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<f64> {
     Err(type_error("cannot convert an object value to a number"))
 }
 
-fn bigint_value(vm: &Vm, value: Value) -> Option<&BigInt> {
-    value.as_bigint().and_then(|id| vm.heap.bigint(id))
+fn bigint_value(heap: &Heap, value: Value) -> Option<&BigInt> {
+    value.as_bigint().and_then(|id| heap.bigint(id))
 }
 
-fn bigint_pair(vm: &Vm, left: Value, right: Value) -> Option<(&BigInt, &BigInt)> {
-    Some((bigint_value(vm, left)?, bigint_value(vm, right)?))
+fn bigint_pair(heap: &Heap, left: Value, right: Value) -> Option<(&BigInt, &BigInt)> {
+    Some((bigint_value(heap, left)?, bigint_value(heap, right)?))
 }
 
 fn store_bigint(vm: &mut Vm, big: BigInt) -> Value {
@@ -280,7 +298,7 @@ fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {
         return vm.heap.strings.same_text(a, b);
     }
     if left.is_bigint() && right.is_bigint() {
-        return bigint_value(vm, left) == bigint_value(vm, right);
+        return bigint_value(&vm.heap, left) == bigint_value(&vm.heap, right);
     }
     false
 }
@@ -296,13 +314,13 @@ fn bigint_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> Res<O
     let invalid = || type_error("invalid BigInt operand");
     let order = if let Some(id) = other.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
-        let big = bigint_value(vm, big).ok_or_else(invalid)?;
+        let big = bigint_value(&vm.heap, big).ok_or_else(invalid)?;
         bigint_ops::from_str_ecma(&text).map(|parsed| big.cmp(&parsed))
-    } else if let Some(other) = bigint_value(vm, other) {
-        Some(bigint_value(vm, big).ok_or_else(invalid)?.cmp(other))
+    } else if let Some(other) = bigint_value(&vm.heap, other) {
+        Some(bigint_value(&vm.heap, big).ok_or_else(invalid)?.cmp(other))
     } else {
         let number = to_number(vm, host, other)?;
-        bigint_ops::cmp_f64(bigint_value(vm, big).ok_or_else(invalid)?, number)
+        bigint_ops::cmp_f64(bigint_value(&vm.heap, big).ok_or_else(invalid)?, number)
     };
     if left.is_bigint() {
         return Ok(order);
@@ -494,7 +512,7 @@ pub(crate) fn add_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         return text_result(vm, pc, text);
     }
     if left.is_bigint() || right.is_bigint() {
-        let Some((a, b)) = bigint_pair(vm, left, right) else {
+        let Some((a, b)) = bigint_pair(&vm.heap, left, right) else {
             return bigint_mix_error(vm, pc);
         };
         let result = a + b;
@@ -513,7 +531,7 @@ pub(crate) fn sub_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
-        let Some((a, b)) = bigint_pair(vm, left, right) else {
+        let Some((a, b)) = bigint_pair(&vm.heap, left, right) else {
             return bigint_mix_error(vm, pc);
         };
         let result = a - b;
@@ -578,7 +596,7 @@ pub(crate) fn mul_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
-        let Some((a, b)) = bigint_pair(vm, left, right) else {
+        let Some((a, b)) = bigint_pair(&vm.heap, left, right) else {
             return bigint_mix_error(vm, pc);
         };
         let result = a * b;
@@ -597,10 +615,10 @@ pub(crate) fn div_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
-        let Some((a, b)) = bigint_pair(vm, left, right) else {
+        let Some((a, b)) = bigint_pair(&vm.heap, left, right) else {
             return bigint_mix_error(vm, pc);
         };
-        let result = bigint_ops::div(a, b);
+        let result = bigint_ops::div(&mut vm.bigint_scratch, a, b);
         return bigint_result(vm, pc, result);
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
@@ -616,10 +634,10 @@ pub(crate) fn mod_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
-        let Some((a, b)) = bigint_pair(vm, left, right) else {
+        let Some((a, b)) = bigint_pair(&vm.heap, left, right) else {
             return bigint_mix_error(vm, pc);
         };
-        let result = bigint_ops::rem(a, b);
+        let result = bigint_ops::rem(&mut vm.bigint_scratch, a, b);
         return bigint_result(vm, pc, result);
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
@@ -643,7 +661,7 @@ pub(crate) fn bitwise_slow(
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
-        let Some((a, b)) = bigint_pair(vm, left, right) else {
+        let Some((a, b)) = bigint_pair(&vm.heap, left, right) else {
             return bigint_mix_error(vm, pc);
         };
         let result = match op {
@@ -704,7 +722,7 @@ pub(crate) fn pow_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         Err(result) => return result,
     };
     if left.is_bigint() || right.is_bigint() {
-        let Some((a, b)) = bigint_pair(vm, left, right) else {
+        let Some((a, b)) = bigint_pair(&vm.heap, left, right) else {
             return bigint_mix_error(vm, pc);
         };
         let result = bigint_ops::pow(a, b);

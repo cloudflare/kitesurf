@@ -44,6 +44,13 @@ pub fn ks_set_swap_budget(bytes: f64) {
     crate::swap_alloc::set_budget(budget);
 }
 
+/// Builds a realm ahead of time and returns whether it worked. Only the build tools call this,
+/// before `start`, on an instance whose imports all throw.
+#[wasm_bindgen]
+pub fn ks_prepare_realm() -> bool {
+    wind_v8_host::prepare_realm().is_ok()
+}
+
 #[wasm_bindgen]
 pub fn ks_eval_sync(src: &str) -> String {
     wind_v8_host::eval_sync(src)

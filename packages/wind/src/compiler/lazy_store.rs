@@ -23,6 +23,18 @@ use crate::parser::ast::{FunctionKind, LazyBits};
 use crate::parser::parse_script_rules;
 use crate::value::ChunkId;
 
+/// Eval sources shorter than this compile eagerly. Deferred entries are not freed when a closure
+/// is collected, so a page that calls eval with many small sources would keep each source text.
+pub(crate) const MIN_LAZY_EVAL_SOURCE: usize = 4096;
+
+/// Lazy compilation settings for an eval source that may defer its functions.
+pub(crate) struct EvalLazy<'a> {
+    pub(crate) store: &'a mut Box<LazyStore>,
+    pub(crate) script: u32,
+    pub(crate) policy: LazyPolicy,
+    pub(crate) proposals: bool,
+}
+
 pub const FLAG_STRICT: u16 = ChunkFlags::STRICT;
 pub const FLAG_ARROW: u16 = ChunkFlags::ARROW;
 pub const FLAG_GENERATOR: u16 = ChunkFlags::GENERATOR;
