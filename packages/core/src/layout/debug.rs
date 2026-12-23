@@ -43,6 +43,28 @@ impl SweepHandle {
     pub fn debug_freeze(&self, mode: u32, reps: u32) -> String {
         wave_layout::sweep::freeze_probe::probe(&self.0, mode, reps)
     }
+
+    /// Build the marks of an edit, sweep fresh and check that the marks explain every difference.
+    #[wasm_bindgen(js_name = "debugReuse")]
+    pub fn debug_reuse(&mut self, handle: &DomHandle, edit: &str, flags: u32) -> String {
+        let marks = {
+            let mut doc = handle.doc.borrow_mut();
+            let doc = &mut *doc;
+            doc.resolve_style_only(0.0);
+            wave_layout::sweep::reuse_probe::build_marks(&self.0, &doc.dom, flags)
+        };
+        handle.ensure_layout();
+        let mut doc = handle.doc.borrow_mut();
+        let doc = &mut *doc;
+        wave_layout::sweep::reuse_probe::check(
+            &mut self.0,
+            &doc.layout,
+            &doc.dom,
+            &mut doc.text,
+            &marks,
+            edit,
+        )
+    }
 }
 
 /// The lines of a page on demand, for the bench.

@@ -7,6 +7,7 @@
 //! Nothing in the product uses it yet: `probe` compares it with the engine that does the layout.
 
 mod content;
+mod dirty;
 mod flex;
 mod flex_intrinsic;
 mod flex_probe;
@@ -28,9 +29,11 @@ mod probe;
 mod record;
 mod replaced;
 mod replaced_probe;
+pub mod reuse_probe;
 mod styles;
 mod table;
 mod table_probe;
+mod verify;
 mod walk;
 
 pub use flex_probe::flex_probe;

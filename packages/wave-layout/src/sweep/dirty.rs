@@ -1,0 +1,184 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Turns the DOM lists that a layout pass gets into dirty marks per block record.
+
+use wave_dom::flat_tree::flat_parent;
+use wave_dom::{Damage, Document, NodeId};
+
+use super::styles::Styles;
+use crate::dirty_nodes::DirtyNodes;
+
+/// The element's own style or the style around a box without one changed.
+pub(super) const DIRTY: u8 = 1;
+/// Text in the block changed.
+pub(super) const TEXT: u8 = 1 << 1;
+/// The child list of the block changed.
+pub(super) const CHILDREN: u8 = 1 << 2;
+/// A record below this one is dirty.
+pub(super) const BELOW: u8 = 1 << 3;
+const ANY: u8 = DIRTY | TEXT | CHILDREN;
+/// Turn the CHILDREN marks off, for the negative control of the probe.
+pub(super) const SKIP_CHILDREN: u8 = 1;
+
+/// One byte per block record, the dirty roots and the page-wide flags. Reused between edits.
+#[derive(Debug, Default)]
+pub(super) struct Marks {
+    pub(super) bytes: Vec<u8>,
+    pub(super) roots: Vec<u32>,
+    pub(super) counters: bool,
+    candidates: Vec<(u32, NodeId, u32)>,
+    levels: Vec<(u32, u32)>,
+    chain: Vec<(u32, NodeId)>,
+    list_parents: Vec<NodeId>,
+}
+
+impl Marks {
+    pub(super) fn reset(&mut self, records: u32) {
+        self.bytes.clear();
+        self.bytes.resize(records as usize, 0);
+        self.roots.clear();
+        self.counters = false;
+        self.candidates.clear();
+        self.levels.clear();
+        self.chain.clear();
+        self.list_parents.clear();
+    }
+
+    pub(super) fn any(&self, index: u32) -> bool {
+        self.bytes
+            .get(index as usize)
+            .is_some_and(|byte| byte & ANY != 0)
+    }
+
+    pub(super) fn has(&self, index: u32, mark: u8) -> bool {
+        self.bytes
+            .get(index as usize)
+            .is_some_and(|byte| byte & mark != 0)
+    }
+
+    fn mark_node(
+        &mut self,
+        doc: &Document,
+        node: NodeId,
+        mark: u8,
+        index_of: &impl Fn(NodeId) -> Option<u32>,
+    ) {
+        self.chain.clear();
+        let mut current = Some(node);
+        while let Some(id) = current {
+            if let Some(index) = index_of(id) {
+                if self.chain.last().map(|&(seen, _)| seen) != Some(index) {
+                    self.chain.push((index, id));
+                }
+            }
+            current = flat_parent(doc, id);
+        }
+        let Some(&(holder, holder_node)) = self.chain.first() else {
+            return;
+        };
+        let was_dirty = self.bytes[holder as usize] & ANY != 0;
+        self.bytes[holder as usize] |= mark;
+        if !was_dirty {
+            let depth = self.chain.len() as u32;
+            self.candidates.push((holder, holder_node, depth));
+        }
+        for position in 1..self.chain.len() {
+            let ancestor = self.chain[position].0;
+            if self.bytes[ancestor as usize] & BELOW != 0 {
+                break;
+            }
+            self.bytes[ancestor as usize] |= BELOW;
+        }
+    }
+
+    fn has_marked_ancestor(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        index: u32,
+        index_of: &impl Fn(NodeId) -> Option<u32>,
+    ) -> bool {
+        if let Some(own) = index_of(node).filter(|&own| own != index) {
+            if self.any(own) {
+                return true;
+            }
+        }
+        let mut current = flat_parent(doc, node);
+        while let Some(id) = current {
+            if let Some(ancestor) = index_of(id) {
+                if self.any(ancestor) {
+                    return true;
+                }
+            }
+            current = flat_parent(doc, id);
+        }
+        false
+    }
+
+    fn finish(&mut self, doc: &Document, index_of: &impl Fn(NodeId) -> Option<u32>) {
+        self.roots.clear();
+        self.levels.clear();
+        for &(index, node, depth) in &self.candidates {
+            if !self.has_marked_ancestor(doc, node, index, index_of) {
+                self.levels.push((depth, index));
+            }
+        }
+        self.levels
+            .sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        for &(_, index) in &self.levels {
+            self.roots.push(index);
+        }
+    }
+}
+
+/// Build the marks for the changes in `doc`, using the old records through `index_of`.
+pub(super) fn build(
+    doc: &Document,
+    styles: &mut Styles<'_>,
+    records: u32,
+    index_of: impl Fn(NodeId) -> Option<u32>,
+    options: u8,
+    out: &mut Marks,
+) {
+    out.reset(records);
+    let changes = doc.child_changes();
+    let damage = doc.damage();
+    out.counters = changes.is_none() && damage != Damage::ALL && damage.contains(Damage::COUNTERS);
+    let is_unknown = damage == Damage::ALL;
+    if is_unknown {
+        for byte in &mut out.bytes {
+            *byte |= DIRTY;
+        }
+        if records > 0 {
+            out.roots.push(0);
+        }
+        return;
+    }
+    let dirty = DirtyNodes::of(doc);
+    for &node in dirty.nodes() {
+        if dirty.is_text(node) {
+            out.mark_node(doc, node, TEXT, &index_of);
+        } else {
+            if let Some(element) = doc.element(node) {
+                let _ = styles.of(element);
+            }
+            out.mark_node(doc, node, DIRTY, &index_of);
+        }
+    }
+    if let Some(changes) = changes {
+        for change in changes {
+            if !out.list_parents.contains(&change.parent) {
+                out.list_parents.push(change.parent);
+            }
+        }
+    }
+    if options & SKIP_CHILDREN == 0 {
+        for position in 0..out.list_parents.len() {
+            let parent = out.list_parents[position];
+            out.mark_node(doc, parent, CHILDREN, &index_of);
+        }
+    }
+    out.finish(doc, &index_of);
+}

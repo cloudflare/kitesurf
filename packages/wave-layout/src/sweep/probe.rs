@@ -86,6 +86,11 @@ impl SweepProbe {
         &self.records
     }
 
+    /// The records of the last run, replaced after a fresh sweep.
+    pub(super) fn records_mut(&mut self) -> &mut Records {
+        &mut self.records
+    }
+
     /// Replay outer islands and answer nested questions live, stopping every `step` pixels.
     pub fn run(
         &mut self,
