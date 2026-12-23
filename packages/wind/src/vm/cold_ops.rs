@@ -805,6 +805,11 @@ fn run_ext(
             set_dest(vm, base + usize::from(args.reg0()), Value::from_i32(argc));
             ExtOutcome::Continue
         }
+        ExtOp::GetArgument => {
+            let list_reg = (args.arg0 >> 8) as u8;
+            let result = super::arguments::get_element(vm, host, base, list_reg, payload, instr_pc);
+            apply_result(vm, result, base, args.reg0())
+        }
         ExtOp::GetImportMeta => error_outcome(
             vm,
             instr_pc,

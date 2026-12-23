@@ -20,6 +20,7 @@ use crate::vm::{exception, upvalue, OpResult, Vm};
 pub(crate) const MAPPED_REQUEST: u32 = 1;
 /// Set for a function with defaults, patterns or a rest parameter. Its `callee` throws.
 pub(crate) const RESTRICTED_CALLEE: u32 = 1 << 31;
+pub(crate) const ARG_INDEX_IMM: u32 = 1 << 16;
 
 fn data(vm: &Vm, id: ObjectId) -> Option<&ArgumentsData> {
     let header = vm.heap.header(id);
@@ -158,6 +159,64 @@ pub(crate) fn keep(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kept: u8, instr_pc
     }
     match create(vm, host, frame.reg_base as usize, frame, 0) {
         Ok(object) => OpResult::Value(object),
+        Err(error) => exception::raise_error(vm, instr_pc, error),
+    }
+}
+
+/// Reads `arguments[key]` from kept registers when `key` is an in-bounds integer and no
+/// object was needed yet; otherwise falls back to the materialized `arguments` object.
+pub(crate) fn get_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    list_reg: u8,
+    payload: u32,
+    instr_pc: u32,
+) -> OpResult {
+    let Some(frame) = vm.frames.last().copied() else {
+        return OpResult::Unhandled;
+    };
+    let list = vm
+        .regs
+        .get(base + usize::from(list_reg))
+        .copied()
+        .unwrap_or_default();
+    let key = if payload & ARG_INDEX_IMM != 0 {
+        Value::from_i32((payload & 0xFFFF) as i32)
+    } else {
+        vm.regs
+            .get(base + usize::from(payload as u8))
+            .copied()
+            .unwrap_or_default()
+    };
+    if list.is_undefined()
+        && let Some(index) = key.as_i32()
+        && index >= 0
+        && (index as u32) < u32::from(frame.argc)
+    {
+        let value = vm
+            .regs
+            .get(base + 1 + index as usize)
+            .copied()
+            .unwrap_or(Value::UNDEFINED);
+        return OpResult::Value(value);
+    }
+    vm.root_temp(key);
+    let obj = if list.is_undefined() {
+        match create(vm, host, base, frame, 0) {
+            Ok(object) => {
+                if let Some(slot) = vm.regs.get_mut(base + usize::from(list_reg)) {
+                    *slot = object;
+                }
+                object
+            }
+            Err(error) => return exception::raise_error(vm, instr_pc, error),
+        }
+    } else {
+        list
+    };
+    match super::property::get_element(vm, host, obj, key) {
+        Ok(value) => OpResult::Value(value),
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }
 }

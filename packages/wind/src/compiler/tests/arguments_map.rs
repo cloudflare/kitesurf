@@ -56,7 +56,7 @@ fn check(cases: &[(&str, &str)]) {
 fn payload_cases() {
     let cases: &[(&str, &str, &str)] = &[
         ("function f(a){ return a } f", "f", "none"),
-        ("function f(a){ return arguments[0] } f", "f", "0"),
+        ("function f(a){ return arguments[0] } f", "f", "none"),
         ("function f(a){ return arguments.length } f", "f", "none"),
         (
             "function f(a){ return [].slice.call(arguments) } f",
@@ -71,7 +71,7 @@ fn payload_cases() {
         (
             "function f(a){ return arguments[0] + arguments.length } f",
             "f",
-            "0",
+            "none",
         ),
         (
             "function f(a){ a = 2; return arguments[0] } f",
@@ -138,7 +138,7 @@ fn payload_cases() {
         (
             "function f(a){ \"use strict\"; return arguments[0] } f",
             "f",
-            "0",
+            "none",
         ),
         (
             "function f(a){ var b = function inner(){ a = 2; return arguments[0] } } f",
@@ -148,7 +148,7 @@ fn payload_cases() {
         (
             "function f(a){ var b = function inner(){ a = 2; return arguments[0] } } f",
             "inner",
-            "0",
+            "none",
         ),
     ];
     for (source, chunk, expected) in cases {
