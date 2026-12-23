@@ -21,10 +21,7 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let raw_target = target;
-        let inferred = match self.arena.expr(raw_target).kind {
-            ExprKind::Identifier(atom) => Some(atom),
-            _ => None,
-        };
+        let inferred = self.identifier_name(raw_target);
         let target = unwrap_paren(self.arena, target);
         if self.call_target_throws(target, span)? {
             return Ok(());
@@ -163,10 +160,7 @@ impl<'a> Compiler<'a> {
         }
         if op == AssignOp::Assign && matches!(self.arena.expr(target).kind, ExprKind::Identifier(_))
         {
-            let inferred = match self.arena.expr(raw_target).kind {
-                ExprKind::Identifier(atom) => Some(atom),
-                _ => None,
-            };
+            let inferred = self.identifier_name(raw_target);
             let mark = self.temp_mark();
             let tmp = self.alloc_temp(span)?;
             let result = self.emit_plain_assign(tmp, target, value, inferred, span);

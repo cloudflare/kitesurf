@@ -169,6 +169,14 @@ fn invalid_expressions_are_errors() {
     assert_eq!(eval(valid), "0,0,true,3,3");
 }
 
+/// The position is that of the value, not of the loop.
+#[test]
+fn a_loop_over_a_value_that_is_not_iterable_reports_where_the_value_is() {
+    let source = "var v = 5, at; try {\nfor (const x of\n  v) {}\n} catch (e) { at = e.stack; } \
+        at.split('\\n')[1].endsWith(':3:3')";
+    assert_eq!(eval(source), "true");
+}
+
 /// The function forgets the loop or switch around it, and an error leaves before it is restored.
 #[test]
 fn errors_in_functions_inside_loops_and_switches_are_syntax_errors() {

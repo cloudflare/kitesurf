@@ -51,7 +51,7 @@ struct LoopHead {
     tests_last: bool,
 }
 
-struct BlockExit {
+pub(super) struct BlockExit {
     scope_idx: usize,
     start_reg: u8,
 }
@@ -131,7 +131,40 @@ fn is_iteration_stmt(kind: &StmtKind) -> bool {
     )
 }
 
+pub(super) fn lexical_for_head(left: &ForHead) -> Option<(VarKind, Range)> {
+    match left {
+        ForHead::Var(
+            kind @ (VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
+            decls,
+        ) => Some((*kind, *decls)),
+        _ => None,
+    }
+}
+
+pub(super) fn lexical_binding_kind(kind: VarKind) -> BindingKind {
+    if kind == VarKind::Let {
+        BindingKind::Let
+    } else {
+        BindingKind::Const
+    }
+}
+
 impl<'a> Compiler<'a> {
+    /// Returns a register that holds the value of a fast or wide local.
+    pub(crate) fn slot_value_reg(
+        &mut self,
+        reg: u8,
+        wide: Option<u16>,
+        span: Span,
+    ) -> Result<u8, JsError> {
+        let Some(slot) = wide else {
+            return Ok(reg);
+        };
+        let tmp = self.alloc_temp(span)?;
+        self.emit_get_wide_local(tmp, slot, span);
+        Ok(tmp)
+    }
+
     pub(super) fn push_yield_cleanup(&mut self, cleanup: YieldCleanup) {
         let flags = self.ctx().flags;
         if flags & ChunkFlags::GENERATOR != 0 {
@@ -244,7 +277,27 @@ impl<'a> Compiler<'a> {
         for &(reg, wide) in resets.iter() {
             self.emit_reset_local(reg, wide, span)?;
         }
-        self.emit_block_functions(stmts, span)?;
+        for &stmt_id in stmts {
+            let StmtKind::FunctionDecl { func } = &self.arena.stmt(stmt_id).kind else {
+                continue;
+            };
+            let func = *func;
+            let Some(atom) = self.arena.functions[func.0 as usize].name else {
+                continue;
+            };
+            let mark = self.temp_mark();
+            let tmp = self.alloc_temp(span)?;
+            self.compile_closure_into(func, tmp, span)?;
+            if let Some(local) = self.local_binding(atom)
+                && !local.global
+            {
+                match local.wide_slot {
+                    Some(slot) => self.emit_set_wide_local(tmp, slot, span),
+                    None => self.emit_mov(local.reg, tmp, span),
+                }
+            }
+            self.free_temps(mark);
+        }
         Ok(BlockExit {
             scope_idx,
             start_reg: start,
@@ -291,11 +344,6 @@ impl<'a> Compiler<'a> {
         result
     }
 
-    pub(crate) fn compile_stmt(&mut self, stmt_id: StmtId) -> Result<(), JsError> {
-        let mut ctx = Ctx::default();
-        self.compile_stmt_with(stmt_id, &mut ctx)
-    }
-
     fn compile_stmt_with(&mut self, stmt_id: StmtId, ctx: &mut Ctx) -> Result<(), JsError> {
         if stmt_id.is_none() {
             return Ok(());
@@ -309,9 +357,6 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_stmt_inner(&mut self, stmt_id: StmtId, ctx: &mut Ctx) -> Result<(), JsError> {
-        if stmt_id.is_none() {
-            return Ok(());
-        }
         let node = self.arena.stmt(stmt_id);
         let span = node.span;
         self.reset_completion(ctx, &node.kind, span);
@@ -329,29 +374,11 @@ impl<'a> Compiler<'a> {
                 consequent,
                 alternate,
             } => self.compile_if(*test, *consequent, *alternate, span, ctx),
-            StmtKind::While { test, body } => self.compile_while(*test, *body, &[], span, ctx),
-            StmtKind::DoWhile { body, test } => self.compile_do_while(*body, *test, &[], span, ctx),
-            StmtKind::For {
-                init,
-                test,
-                update,
-                body,
-            } => self.compile_for_stmt(init, *test, *update, *body, &[], span, ctx),
-            StmtKind::ForIn { left, right, body } => {
-                self.compile_for_in(left, *right, *body, &[], span, ctx)
-            }
-            StmtKind::ForOf {
-                left,
-                right,
-                body,
-                is_await,
-            } => {
-                if *is_await {
-                    self.compile_for_await(left, *right, *body, &[], span, ctx)
-                } else {
-                    self.compile_for_of(left, *right, *body, &[], span, ctx)
-                }
-            }
+            StmtKind::While { .. }
+            | StmtKind::DoWhile { .. }
+            | StmtKind::For { .. }
+            | StmtKind::ForIn { .. }
+            | StmtKind::ForOf { .. } => self.compile_loop_stmt(stmt_id, &[], span, ctx),
             StmtKind::Switch {
                 discriminant,
                 cases,
@@ -361,7 +388,15 @@ impl<'a> Compiler<'a> {
                 handler,
                 finalizer,
             } => self.compile_try(*block, handler.as_ref(), *finalizer, span, ctx),
-            StmtKind::Throw { arg } => self.compile_throw(*arg, span),
+            StmtKind::Throw { arg } => {
+                let arg = *arg;
+                let mark = self.temp_mark();
+                let reg = self.alloc_temp(span)?;
+                self.compile_expr_to(arg, reg)?;
+                self.emit_ext(ExtOp::Throw, reg as u16, 0, span);
+                self.free_temps(mark);
+                Ok(())
+            }
             StmtKind::Return { arg } => self.compile_return(*arg, span, ctx),
             StmtKind::Break { label } => self.compile_break_continue(*label, false, span, ctx),
             StmtKind::Continue { label } => self.compile_break_continue(*label, true, span, ctx),
@@ -411,21 +446,18 @@ impl<'a> Compiler<'a> {
             if !declared {
                 continue;
             }
-            self.store_undefined_binding(atom, name_span)?;
+            if let Resolved::Local { reg, .. } = self.resolve_name(atom)? {
+                self.emit_undefined_local(reg, None, name_span)?;
+                continue;
+            }
+            let mark = self.temp_mark();
+            let tmp = self.alloc_temp(name_span)?;
+            self.emit_undefined(tmp, name_span);
+            let result = self.store_name(atom, tmp, name_span);
+            self.free_temps(mark);
+            result?;
         }
         Ok(())
-    }
-
-    fn store_undefined_binding(&mut self, atom: Atom, span: Span) -> Result<(), JsError> {
-        if let Resolved::Local { reg, .. } = self.resolve_name(atom)? {
-            return self.emit_undefined_local(reg, None, span);
-        }
-        let mark = self.temp_mark();
-        let tmp = self.alloc_temp(span)?;
-        self.emit_undefined(tmp, span);
-        let result = self.store_name(atom, tmp, span);
-        self.free_temps(mark);
-        result
     }
 
     fn emit_decl_init(
@@ -485,27 +517,24 @@ impl<'a> Compiler<'a> {
             self.compile_if_branch(consequent, span, ctx)?;
             if alternate.is_none() {
                 self.bind_label(else_label);
-                for pending in pending_ends.into_iter().rev() {
-                    self.bind_label(pending);
-                }
-                return Ok(());
+                break;
             }
             if !stmt_terminates(self.arena, consequent) {
                 self.emit_jmp_label(end_label, span);
             }
             self.bind_label(else_label);
-            let StmtKind::If {
-                test: next_test,
-                consequent: next_consequent,
-                alternate: next_alternate,
-            } = self.arena.stmt(alternate).kind
-            else {
+            let next = match &self.arena.stmt(alternate).kind {
+                StmtKind::If {
+                    test,
+                    consequent,
+                    alternate,
+                } => Some((*test, *consequent, *alternate)),
+                _ => None,
+            };
+            let Some((next_test, next_consequent, next_alternate)) = next else {
                 self.compile_if_branch(alternate, span, ctx)?;
                 self.bind_label(end_label);
-                for pending in pending_ends.into_iter().rev() {
-                    self.bind_label(pending);
-                }
-                return Ok(());
+                break;
             };
             let inner_span = self.arena.stmt(alternate).span;
             let inner_kind = StmtKind::If {
@@ -520,6 +549,10 @@ impl<'a> Compiler<'a> {
             consequent = next_consequent;
             alternate = next_alternate;
         }
+        for pending in pending_ends.into_iter().rev() {
+            self.bind_label(pending);
+        }
+        Ok(())
     }
 
     fn compile_if_branch(&mut self, stmt: StmtId, span: Span, ctx: &mut Ctx) -> R {
@@ -528,22 +561,6 @@ impl<'a> Compiler<'a> {
             return self.compile_implicit_block_function(stmt, span);
         }
         self.compile_stmt_with(stmt, ctx)
-    }
-
-    fn compile_while(
-        &mut self,
-        test: ExprId,
-        body: StmtId,
-        labels: &[Atom],
-        span: Span,
-        ctx: &mut Ctx,
-    ) -> Result<(), JsError> {
-        let head = self.open_loop(test, false, span)?;
-        self.push_loop_targets(labels, head.end, head.test);
-        let result = self.compile_stmt_with(body, ctx);
-        self.pop_loop_targets(labels);
-        result?;
-        self.close_loop(&head, test, span)
     }
 
     /// Starts a loop. Testing at the end saves a jump in every round, unless `jumps_anyway` says
@@ -612,28 +629,6 @@ impl<'a> Compiler<'a> {
         Ok(self.writable_local(target)?.is_some())
     }
 
-    fn compile_do_while(
-        &mut self,
-        body: StmtId,
-        test: ExprId,
-        labels: &[Atom],
-        span: Span,
-        ctx: &mut Ctx,
-    ) -> Result<(), JsError> {
-        let start = self.new_label();
-        let cont = self.new_label();
-        let end = self.new_label();
-        self.bind_label(start);
-        self.push_loop_targets(labels, end, cont);
-        let result = self.compile_stmt_with(body, ctx);
-        self.pop_loop_targets(labels);
-        result?;
-        self.bind_label(cont);
-        self.emit_loop_test(test, (start, end), span)?;
-        self.bind_label(end);
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn compile_for_stmt(
         &mut self,
@@ -652,25 +647,25 @@ impl<'a> Compiler<'a> {
             ) => Some((*kind, *decls)),
             _ => None,
         };
-        let mut scope_exit = None;
-        let mut per_iteration = None;
-        if let Some((kind, decls)) = lexical {
+        let scope_exit = if let Some((kind, decls)) = lexical {
             let start = self.ctx().locals_next as u8;
             let scope_idx = self.push_scope_frame(start);
             let resets = self.declare_loop_lexicals(kind, decls, span)?;
             for &(reg, wide) in resets.iter() {
                 self.emit_reset_local(reg, wide, span)?;
             }
-            per_iteration = Some((scope_idx, start));
-            scope_exit = Some(BlockExit {
+            Some(BlockExit {
                 scope_idx,
                 start_reg: start,
-            });
-        }
+            })
+        } else {
+            None
+        };
+        let per_iteration = scope_exit
+            .as_ref()
+            .map(|exit| (exit.scope_idx, exit.start_reg));
         let using_entries = match init {
-            ForInit::Var(kind, decls) if kind.is_using() => {
-                collect_using_range_entries(self.arena, *kind, *decls)
-            }
+            ForInit::Var(kind, decls) => collect_using_range_entries(self.arena, *kind, *decls),
             _ => Vec::new(),
         };
         let using_enter = if using_entries.is_empty() {
@@ -696,11 +691,7 @@ impl<'a> Compiler<'a> {
         decls: Range,
         span: Span,
     ) -> Result<LoopResets, JsError> {
-        let binding_kind = if kind == VarKind::Let {
-            BindingKind::Let
-        } else {
-            BindingKind::Const
-        };
+        let binding_kind = lexical_binding_kind(kind);
         let mut list: LexDecls = smallvec::SmallVec::new();
         let mut names = NameList::new();
         for decl in self.arena.declarators(decls) {
@@ -807,40 +798,25 @@ impl<'a> Compiler<'a> {
         if let &ForHead::Var(VarKind::Var, decls) = left {
             self.compile_var_decl(VarKind::Var, decls, span, ctx)?;
         }
-        let needs_tdz_scope = match left {
-            ForHead::Var(
-                VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
-                decls,
-            ) => {
-                let mut names = NameList::new();
-                for decl in self.arena.declarators(*decls) {
-                    pattern_names(self.arena, decl.pat, &mut names);
-                }
-                let atoms: Vec<Atom> = names.iter().map(|&(atom, _)| atom).collect();
-                expr_references_any(self.arena, right, &atoms, self.atom_eval)
+        let needs_tdz_scope = if let Some((_, decls)) = lexical_for_head(left) {
+            let mut names = NameList::new();
+            for decl in self.arena.declarators(decls) {
+                pattern_names(self.arena, decl.pat, &mut names);
             }
-            _ => false,
+            let atoms: Vec<Atom> = names.iter().map(|&(atom, _)| atom).collect();
+            expr_references_any(self.arena, right, &atoms, self.atom_eval)
+        } else {
+            false
         };
         let obj = if needs_tdz_scope {
             Some(self.alloc_hidden_local(span)?)
         } else {
             None
         };
-        let saved_locals = self.ctx().locals_next;
-        let saved_wide = self.ctx().wide_locals_next;
         if let Some(reg) = obj {
-            let tdz_exit = self.enter_tdz_head_scope(left, span)?;
-            let compiled = self.compile_expr_to(right, reg);
-            if let Some(exit) = tdz_exit {
-                self.leave_lexical_scope(exit, span);
-            }
-            self.restore_locals(saved_locals, saved_wide);
-            compiled?;
+            self.compile_for_rhs(left, right, reg, span)?;
         }
-        let (scope_exit, resets) = match self.enter_for_head_scope(left, span)? {
-            Some((exit, resets)) => (Some(exit), resets),
-            None => (None, smallvec::SmallVec::<[(u8, Option<u16>); 4]>::new()),
-        };
+        let (scope_exit, resets) = self.enter_for_head_scope(left, span)?;
         let close = scope_exit
             .as_ref()
             .map(|exit| (exit.scope_idx, exit.start_reg));
@@ -852,28 +828,24 @@ impl<'a> Compiler<'a> {
         result
     }
 
-    fn enter_for_head_scope(
+    pub(super) fn enter_for_head_scope(
         &mut self,
         left: &ForHead,
         span: Span,
-    ) -> Result<Option<(BlockExit, LoopResets)>, JsError> {
-        let ForHead::Var(
-            kind @ (VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
-            decls,
-        ) = left
-        else {
-            return Ok(None);
+    ) -> Result<(Option<BlockExit>, LoopResets), JsError> {
+        let Some((kind, decls)) = lexical_for_head(left) else {
+            return Ok((None, LoopResets::new()));
         };
         let start = self.ctx().locals_next as u8;
         let scope_idx = self.push_scope_frame(start);
-        let resets = self.declare_loop_lexicals(*kind, *decls, span)?;
-        Ok(Some((
-            BlockExit {
+        let resets = self.declare_loop_lexicals(kind, decls, span)?;
+        Ok((
+            Some(BlockExit {
                 scope_idx,
                 start_reg: start,
-            },
+            }),
             resets,
-        )))
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -917,7 +889,20 @@ impl<'a> Compiler<'a> {
         for &(reg, wide) in resets {
             self.emit_reset_local(reg, wide, span)?;
         }
-        let assigned = self.assign_for_head(left, val, span, ctx);
+        let assigned = match left {
+            ForHead::Var(kind, decls) => {
+                if let Some(decl) = self.arena.declarators(*decls).first() {
+                    if kind.is_using() {
+                        self.emit_using_head_binding(ctx, decl.pat, val, span)
+                    } else {
+                        self.bind_pattern_from_reg(decl.pat, val, span)
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+            ForHead::Expr(expr) => self.assign_destructure_expr(*expr, val, span),
+        };
         if assigned.is_ok() {
             self.push_loop_targets(labels, done, cont_label);
             let body_result = self.compile_stmt_with(body, ctx);
@@ -941,28 +926,6 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn assign_for_head(
-        &mut self,
-        left: &ForHead,
-        val: u8,
-        span: Span,
-        ctx: &mut Ctx,
-    ) -> Result<(), JsError> {
-        match left {
-            ForHead::Var(kind, decls) => {
-                if let Some(decl) = self.arena.declarators(*decls).first() {
-                    if kind.is_using() {
-                        self.emit_using_head_binding(ctx, decl.pat, val, span)?;
-                    } else {
-                        self.bind_pattern_from_reg(decl.pat, val, span)?;
-                    }
-                }
-                Ok(())
-            }
-            ForHead::Expr(expr) => self.assign_destructure_expr(*expr, val, span),
-        }
-    }
-
     fn compile_class_decl(&mut self, class: ClassId, span: Span) -> Result<(), JsError> {
         let name = self.arena.classes[class.0 as usize].name;
         let Some(atom) = name else {
@@ -971,19 +934,8 @@ impl<'a> Compiler<'a> {
                 "anonymous class declaration",
             ));
         };
-        match self.resolve_name(atom)? {
-            Resolved::Local { reg, .. } => return self.compile_class_into(class, reg, span),
-            Resolved::WideLocal { slot, .. } => {
-                let mark = self.temp_mark();
-                let tmp = self.alloc_temp(span)?;
-                let result = self.compile_class_into(class, tmp, span);
-                if result.is_ok() {
-                    self.emit_set_wide_local(tmp, slot, span);
-                }
-                self.free_temps(mark);
-                return result;
-            }
-            _ => {}
+        if let Resolved::Local { reg, .. } = self.resolve_name(atom)? {
+            return self.compile_class_into(class, reg, span);
         }
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;

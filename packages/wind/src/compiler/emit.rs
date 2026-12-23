@@ -418,33 +418,32 @@ impl<'a> Compiler<'a> {
         self.add_fixup(pc, label, FixupKind::Rel24);
     }
 
+    fn emit_cond_jump(&mut self, op: Opcode, reg: u8, label: usize, span: Span) {
+        let pc = self.ctx().code.len();
+        self.emit_abx(op, reg, 0, span);
+        let kind = FixupKind::Rel16 { op, a: reg };
+        self.add_fixup(pc, label, kind);
+    }
+
     /// Emits `JmpIfFalse r[reg]` to `label` (16-bit, expanded if far).
     pub(crate) fn emit_jmp_if_false_label(&mut self, reg: u8, label: usize, span: Span) {
-        let pc = self.ctx().code.len();
-        self.emit_abx(Opcode::JmpIfFalse, reg, 0, span);
-        let kind = FixupKind::Rel16 {
-            op: Opcode::JmpIfFalse,
-            a: reg,
-        };
-        self.add_fixup(pc, label, kind);
+        self.emit_cond_jump(Opcode::JmpIfFalse, reg, label, span);
     }
 
     /// Emits `JmpIfTrue r[reg]` to `label`.
     pub(crate) fn emit_jmp_if_true_label(&mut self, reg: u8, label: usize, span: Span) {
+        self.emit_cond_jump(Opcode::JmpIfTrue, reg, label, span);
+    }
+
+    fn emit_ext_jump(&mut self, op: ExtOp, arg0: u16, label: usize, span: Span) {
         let pc = self.ctx().code.len();
-        self.emit_abx(Opcode::JmpIfTrue, reg, 0, span);
-        let kind = FixupKind::Rel16 {
-            op: Opcode::JmpIfTrue,
-            a: reg,
-        };
-        self.add_fixup(pc, label, kind);
+        self.emit_ext(op, arg0, 0, span);
+        self.add_fixup(pc, label, FixupKind::ExtRel24);
     }
 
     /// Emits an `Ext` conditional nullish jump to `label`.
     pub(crate) fn emit_ext_nullish_jump(&mut self, op: ExtOp, reg: u8, label: usize, span: Span) {
-        let pc = self.ctx().code.len();
-        self.emit_ext(op, reg as u16, 0, span);
-        self.add_fixup(pc, label, FixupKind::ExtRel24);
+        self.emit_ext_jump(op, reg as u16, label, span);
     }
 
     /// Emits a jump to `label` that is taken when a built-in iterator needs no call. Its `next`
@@ -457,9 +456,7 @@ impl<'a> Compiler<'a> {
         label: usize,
         span: Span,
     ) {
-        let pc = self.ctx().code.len();
-        self.emit_ext(op, u16::from(reg) | (u16::from(iter) << 8), 0, span);
-        self.add_fixup(pc, label, FixupKind::ExtRel24);
+        self.emit_ext_jump(op, u16::from(reg) | (u16::from(iter) << 8), label, span);
     }
 
     #[inline(always)]
@@ -484,10 +481,7 @@ impl<'a> Compiler<'a> {
             ));
         }
         f.temp_live += n;
-        let high = base + n;
-        if high > f.max_regs {
-            f.max_regs = high;
-        }
+        f.max_regs = f.max_regs.max(base + n);
         let _ = span;
         Ok(base as u8)
     }
@@ -515,11 +509,8 @@ impl<'a> Compiler<'a> {
                 super::spill::OUT_OF_LOCALS,
             ));
         }
-        let high = reg + count;
-        f.locals_next = high;
-        if high > f.max_regs {
-            f.max_regs = high;
-        }
+        f.locals_next = reg + count;
+        f.max_regs = f.max_regs.max(reg + count);
         let _ = span;
         Ok(reg as u8)
     }
@@ -542,9 +533,7 @@ impl<'a> Compiler<'a> {
             ));
         }
         f.wide_locals_next = slot + 1;
-        if slot + 1 > f.max_regs {
-            f.max_regs = slot + 1;
-        }
+        f.max_regs = f.max_regs.max(slot + 1);
         let _ = span;
         Ok((0, Some(slot)))
     }

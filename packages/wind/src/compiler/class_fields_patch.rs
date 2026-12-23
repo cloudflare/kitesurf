@@ -25,27 +25,6 @@ fn sign_extend_24(value: u32) -> i64 {
     ((value as i32) << 8 >> 8) as i64
 }
 
-pub(super) fn instruction_width(word: u32) -> usize {
-    match decode_op(word) {
-        Opcode::Ext
-        | Opcode::BinaryConst
-        | Opcode::LtJmpFalseImm
-        | Opcode::LeJmpFalseImm
-        | Opcode::EqJmpFalseImm
-        | Opcode::AddIntImmJmp
-        | Opcode::UpdateNumericJmp
-        | Opcode::CmpJmp
-        | Opcode::CmpImmJmp
-        | Opcode::GetElemAt
-        | Opcode::SetElemAt
-        | Opcode::AddWrap
-        | Opcode::CmpPrimJmp
-        | Opcode::CmpConstJmp
-        | Opcode::Switch => 2,
-        _ => 1,
-    }
-}
-
 fn jump_target(old_code: &[u32], pc: usize, word: u32) -> Option<i64> {
     match decode_op(word) {
         Opcode::Jmp => Some(pc as i64 + 1 + i64::from(decode_sjx(word))),
@@ -98,15 +77,12 @@ pub(super) fn insert_fields_after_super(
         map[i] = new_code.len() as u32;
         let word = old_code[i];
         let op = decode_op(word);
-        let width = instruction_width(word);
+        let width = crate::compiler::instruction_words(word);
         let target = jump_target(&old_code, i, word);
         let new_pc = new_code.len();
-        for offset in 0..width {
-            if i + offset < old_len {
-                new_code.push(old_code[i + offset]);
-                new_spans.push(old_spans.get(i + offset).copied().unwrap_or(span));
-            }
-        }
+        let end = (i + width).min(old_len);
+        new_code.extend_from_slice(&old_code[i..end]);
+        new_spans.extend((i..end).map(|k| old_spans.get(k).copied().unwrap_or(span)));
         if let Some(old_target) = target {
             jumps.push((new_pc, old_target));
         }
@@ -125,18 +101,14 @@ pub(super) fn insert_fields_after_super(
             .copied()
             .unwrap_or(new_code.len() as u32) as i64;
         let header = new_code[new_pc];
+        let delta = target - (new_pc as i64 + crate::compiler::instruction_words(header) as i64);
         match decode_op(header) {
-            Opcode::Jmp => {
-                let delta = target - (new_pc as i64 + 1);
-                new_code[new_pc] = encode_sjx(Opcode::Jmp, delta as i32);
-            }
+            Opcode::Jmp => new_code[new_pc] = encode_sjx(Opcode::Jmp, delta as i32),
             Opcode::JmpIfFalse | Opcode::JmpIfTrue => {
-                let delta = target - (new_pc as i64 + 1);
                 new_code[new_pc] =
                     encode_abx(decode_op(header), decode_a(header), delta as i16 as u16);
             }
             Opcode::LtJmpFalse | Opcode::LeJmpFalse | Opcode::EqJmpFalse => {
-                let delta = target - (new_pc as i64 + 1);
                 new_code[new_pc] = encode_abci(
                     decode_op(header),
                     decode_a(header),
@@ -144,38 +116,22 @@ pub(super) fn insert_fields_after_super(
                     delta as i8,
                 );
             }
-            Opcode::Ext
-            | Opcode::LtJmpFalseImm
-            | Opcode::LeJmpFalseImm
-            | Opcode::EqJmpFalseImm
-            | Opcode::AddIntImmJmp
-            | Opcode::UpdateNumericJmp
-            | Opcode::CmpJmp
-            | Opcode::CmpImmJmp
-            | Opcode::CmpPrimJmp
-            | Opcode::CmpConstJmp => {
-                let delta = (target - (new_pc as i64 + 2)) as i32;
+            _ => {
                 if new_pc + 1 < new_code.len() {
                     new_code[new_pc + 1] =
                         (new_code[new_pc + 1] & 0xFF00_0000) | ((delta as u32) & 0x00FF_FFFF);
                 }
             }
-            _ => {}
         }
     }
     for handler in &mut body.handlers {
-        handler.try_start = map
-            .get(handler.try_start as usize)
-            .copied()
-            .unwrap_or(handler.try_start);
-        handler.try_end = map
-            .get(handler.try_end as usize)
-            .copied()
-            .unwrap_or(handler.try_end);
-        handler.handler_pc = map
-            .get(handler.handler_pc as usize)
-            .copied()
-            .unwrap_or(handler.handler_pc);
+        for pc in [
+            &mut handler.try_start,
+            &mut handler.try_end,
+            &mut handler.handler_pc,
+        ] {
+            *pc = map.get(*pc as usize).copied().unwrap_or(*pc);
+        }
     }
     body.code = new_code;
     body.spans = SpanTable::pack(&new_spans);

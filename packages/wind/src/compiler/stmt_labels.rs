@@ -11,6 +11,7 @@ use crate::compiler::emit::Compiler;
 use crate::error::Span;
 use crate::parser::ast::{StmtId, StmtKind};
 
+use super::for_await::IterKind;
 use super::{Ctx, R, is_iteration_stmt};
 
 impl<'a> Compiler<'a> {
@@ -59,22 +60,52 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> R {
-        let node = self.arena.stmt(body);
+        let node_span = self.arena.stmt(body).span;
+        self.compile_loop_stmt(body, labels, node_span, ctx)
+            .map_err(|err| err.with_span(span))
+    }
+
+    pub(super) fn compile_loop_stmt(
+        &mut self,
+        stmt: StmtId,
+        labels: &[Atom],
+        span: Span,
+        ctx: &mut Ctx,
+    ) -> R {
+        let node = self.arena.stmt(stmt);
         match &node.kind {
             StmtKind::While { test, body } => {
-                self.compile_while(*test, *body, labels, node.span, ctx)
+                let (test, body) = (*test, *body);
+                let head = self.open_loop(test, false, span)?;
+                self.push_loop_targets(labels, head.end, head.test);
+                let result = self.compile_stmt_with(body, ctx);
+                self.pop_loop_targets(labels);
+                result?;
+                self.close_loop(&head, test, span)
             }
             StmtKind::DoWhile { body, test } => {
-                self.compile_do_while(*body, *test, labels, node.span, ctx)
+                let (body, test) = (*body, *test);
+                let start = self.new_label();
+                let cont = self.new_label();
+                let end = self.new_label();
+                self.bind_label(start);
+                self.push_loop_targets(labels, end, cont);
+                let result = self.compile_stmt_with(body, ctx);
+                self.pop_loop_targets(labels);
+                result?;
+                self.bind_label(cont);
+                self.emit_loop_test(test, (start, end), span)?;
+                self.bind_label(end);
+                Ok(())
             }
             StmtKind::For {
                 init,
                 test,
                 update,
                 body,
-            } => self.compile_for_stmt(init, *test, *update, *body, labels, node.span, ctx),
+            } => self.compile_for_stmt(init, *test, *update, *body, labels, span, ctx),
             StmtKind::ForIn { left, right, body } => {
-                self.compile_for_in(left, *right, *body, labels, node.span, ctx)
+                self.compile_for_in(left, *right, *body, labels, span, ctx)
             }
             StmtKind::ForOf {
                 left,
@@ -82,14 +113,14 @@ impl<'a> Compiler<'a> {
                 body,
                 is_await,
             } => {
-                if *is_await {
-                    self.compile_for_await(left, *right, *body, labels, node.span, ctx)
+                let kind = if *is_await {
+                    IterKind::Await
                 } else {
-                    self.compile_for_of(left, *right, *body, labels, node.span, ctx)
-                }
+                    IterKind::Sync
+                };
+                self.compile_for_head(kind, left, *right, *body, labels, span, ctx)
             }
             _ => Ok(()),
         }
-        .map_err(|err| err.with_span(span))
     }
 }

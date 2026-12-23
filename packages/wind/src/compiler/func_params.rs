@@ -61,21 +61,7 @@ impl<'a> Compiler<'a> {
 
     /// Binds a parameter name; duplicate sloppy parameters share the last slot.
     pub(super) fn bind_param_name(&mut self, atom: Atom, slot: u8) -> Result<(), JsError> {
-        let cur = self.cur;
-        let scope_idx = self.funcs[cur].func_scope;
-        let frame = self
-            .funcs
-            .get_mut(cur)
-            .and_then(|ctx| ctx.scopes.get_mut(scope_idx));
-        if let Some(binding) = frame
-            .into_iter()
-            .flat_map(|frame| frame.bindings.iter_mut())
-            .find(|binding| binding.atom == atom)
-        {
-            binding.reg = slot;
-            return Ok(());
-        }
-        self.bind_local(atom, BindingKind::Param, slot, 0, false, false)
+        self.bind_param_name_slot(atom, slot, None)
     }
 
     /// Binds a parameter name to a fast or wide slot; duplicate sloppy parameters share the last.
@@ -309,10 +295,9 @@ impl<'a> Compiler<'a> {
         );
         let mut moved = SmallVec::new();
         for decl in decls.iter().filter(|decl| decl.needs_tdz) {
-            let Some(binding) = self.param_binding_mut(decl.atom) else {
+            let Some(current) = self.param_binding_mut(decl.atom).map(|binding| binding.reg) else {
                 continue;
             };
-            let current = binding.reg;
             let reg = if plans.iter().any(|plan| plan.slot == current) {
                 moved.push(current);
                 self.alloc_hidden_local(span)?
@@ -343,24 +328,15 @@ impl<'a> Compiler<'a> {
         moved: bool,
         span: Span,
     ) -> Result<(), JsError> {
-        let skip = self.new_label();
-        let mark = self.temp_mark();
-        let cmp = self.alloc_temp(span)?;
-        self.emit_load_prim(PrimKind::Undefined, cmp, span);
-        self.emit_abc(Opcode::StrictEq, cmp, slot, cmp, span);
-        self.emit_jmp_if_false_label(cmp, skip, span);
         let inner = match self.arena.pat(pat).kind {
             PatKind::Default { pat: inner, .. } => inner,
             _ => pat,
         };
-        self.compile_expr_to(init, slot)?;
-        if let PatKind::Ident(name) = self.arena.pat(inner).kind
-            && self.is_anonymous_function_definition(init)
-        {
-            self.emit_define_function_name(slot, name, span)?;
-        }
-        self.bind_label(skip);
-        self.free_temps(mark);
+        let name = match self.arena.pat(inner).kind {
+            PatKind::Ident(atom) => Some(atom),
+            _ => None,
+        };
+        self.emit_default_if_undefined(init, slot, name, span)?;
         if !self.param_uses_slot(inner, moved) && !inner.is_none() {
             let span = self.arena.pat(inner).span;
             self.bind_pattern_from_reg(inner, slot, span)?;

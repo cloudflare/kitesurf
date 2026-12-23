@@ -97,12 +97,10 @@ impl<'a> Compiler<'a> {
             }
             class_name_reg = Some((reg, wide));
         }
-        let mut computed_keys: Vec<Option<Atom>> = Vec::new();
         let mut ctor_func: Option<FnId> = None;
         let mut instance_fields: Vec<InstanceField> = Vec::new();
         let mut instance_private_methods: Vec<PrivateMethodInit> = Vec::new();
         let mut static_entries: Vec<StaticEntry> = Vec::new();
-        computed_keys.reserve(arena.class_elems(elems).len());
         for (idx, elem) in arena.class_elems(elems).iter().enumerate() {
             let computed = match elem {
                 ClassElementAst::Method {
@@ -115,7 +113,10 @@ impl<'a> Compiler<'a> {
                 } => Some(self.intern_hidden(class_id, "k", idx)),
                 _ => None,
             };
-            computed_keys.push(computed);
+            if let Some(atom) = computed {
+                let (reg, wide) = self.alloc_local_slot(span)?;
+                self.bind_local_slot(atom, BindingKind::Var, reg, wide, 0, false, false)?;
+            }
             match elem {
                 ClassElementAst::Method {
                     kind: MethodKind::Constructor,
@@ -171,10 +172,6 @@ impl<'a> Compiler<'a> {
                 _ => {}
             }
         }
-        for atom in computed_keys.iter().flatten().copied() {
-            let (reg, wide) = self.alloc_local_slot(span)?;
-            self.bind_local_slot(atom, BindingKind::Var, reg, wide, 0, false, false)?;
-        }
         for init in &instance_private_methods {
             let (reg, wide) = self.alloc_local_slot(span)?;
             match wide {
@@ -218,9 +215,19 @@ impl<'a> Compiler<'a> {
                 Some(id) => self.function_length(self.arena.functions[id.0 as usize].params),
                 None => 0,
             };
-            let has_fields = hidden_fields.is_some();
-            let ctor_chunk =
-                self.compile_constructor_chunk(parent, ctor_func, derived, has_fields, span)?;
+            let flags = if derived {
+                ChunkFlags::DERIVED_CTOR
+            } else {
+                ChunkFlags::CONSTRUCTOR
+            };
+            let explicit = ctor_func.is_some();
+            let ctor_chunk = match ctor_func {
+                Some(id) => self.compile_child_function(id, parent, flags)?,
+                None => self.compile_child_empty_constructor(parent, derived, &[], span)?,
+            };
+            if hidden_fields.is_some() {
+                self.patch_constructor_fields(ctor_chunk, derived && !explicit, span)?;
+            }
             // A class is its constructor, so its text is the text of the whole class.
             if let Some(body) = self
                 .chunks
@@ -233,15 +240,14 @@ impl<'a> Compiler<'a> {
             let payload = ctor_idx as u32 | ((heritage_reg as u32) << 16);
             self.emit_ext(ExtOp::CreateClass, dst as u16, payload, span);
             let proto_reg = self.alloc_temp(span)?;
-            self.emit_class_prototype(proto_reg, dst, span)?;
+            let proto_atom = self.atoms.intern("prototype");
+            self.emit_get_prop_atom(proto_reg, dst, proto_atom, span)?;
             let is_module_root =
                 self.funcs.len() == 1 && self.atoms.resolve(self.funcs[0].name) == Some("module");
-            let named = class_name.or(fn_name);
-            let metadata_name = if named.is_some() || !is_module_root {
-                let atom = named.unwrap_or_else(|| self.atoms.intern(""));
-                Some(atom)
-            } else {
-                None
+            let metadata_name = match class_name.or(fn_name) {
+                Some(atom) => Some(atom),
+                None if !is_module_root => Some(self.atoms.intern("")),
+                None => None,
             };
             self.apply_class_metadata(dst, metadata_name, ctor_length, proto_reg, span)?;
             if let (Some(chunk), Some(hidden)) = (field_chunk, hidden_fields) {
@@ -254,7 +260,7 @@ impl<'a> Compiler<'a> {
                     proto_reg as u32 | ((closure as u32) << 8) | ((atom_idx as u32) << 16);
                 self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
             }
-            self.emit_class_definition_ops(class_id, elems, &computed_keys, dst, proto_reg, span)?;
+            self.emit_class_definition_ops(class_id, elems, dst, proto_reg, span)?;
             if let Some((reg, wide)) = class_name_reg {
                 match wide {
                     Some(slot) => self.emit_set_wide_local(dst, slot, span),
@@ -273,70 +279,44 @@ impl<'a> Compiler<'a> {
         result
     }
 
-    fn emit_class_prototype(&mut self, proto: u8, class: u8, span: Span) -> Result<(), JsError> {
-        let atom = self.atoms.intern("prototype");
-        if let Some(slot) = self.ic_slot(atom) {
-            self.emit_abc(Opcode::GetPropIc, proto, class, slot, span);
-            return Ok(());
-        }
-        let mark = self.temp_mark();
-        let key = self.alloc_temp(span)?;
-        self.emit_atom_key_const(atom, key, span)?;
-        self.emit_abc(Opcode::GetElem, proto, class, key, span);
-        self.free_temps(mark);
-        Ok(())
-    }
-
     fn emit_class_definition_ops(
         &mut self,
         class_id: ClassId,
         elems: Range,
-        computed_keys: &[Option<Atom>],
         class: u8,
         proto: u8,
         span: Span,
     ) -> Result<(), JsError> {
         let arena = self.arena;
         for (idx, elem) in arena.class_elems(elems).iter().enumerate() {
-            if let Some(atom) = computed_keys.get(idx).copied().flatten() {
-                let key_expr = match elem {
-                    ClassElementAst::Method {
-                        key: PropKey::Computed(expr),
-                        ..
-                    }
-                    | ClassElementAst::Field {
-                        key: PropKey::Computed(expr),
-                        ..
-                    } => *expr,
-                    _ => ExprId::NONE,
-                };
-                if !key_expr.is_none() {
-                    let mark = self.temp_mark();
-                    let (reg, wide) = self.local_binding_slot(atom)?;
-                    match wide {
-                        Some(slot) => {
-                            let tmp = self.alloc_temp(span)?;
-                            self.compile_expr_to(key_expr, tmp)?;
-                            self.emit_ext(
-                                ExtOp::ToPropertyKey,
-                                u16::from(tmp),
-                                u32::from(tmp),
-                                span,
-                            );
-                            self.emit_set_wide_local(tmp, slot, span);
-                        }
-                        None => {
-                            self.compile_expr_to(key_expr, reg)?;
-                            self.emit_ext(
-                                ExtOp::ToPropertyKey,
-                                u16::from(reg),
-                                u32::from(reg),
-                                span,
-                            );
-                        }
-                    }
-                    self.free_temps(mark);
+            let key_expr = match elem {
+                ClassElementAst::Method {
+                    key: PropKey::Computed(expr),
+                    ..
                 }
+                | ClassElementAst::Field {
+                    key: PropKey::Computed(expr),
+                    ..
+                } => Some(*expr),
+                _ => None,
+            };
+            if let Some(key_expr) = key_expr {
+                let atom = self.intern_hidden(class_id, "k", idx);
+                let mark = self.temp_mark();
+                let (reg, wide) = self.local_binding_slot(atom)?;
+                match wide {
+                    Some(slot) => {
+                        let tmp = self.alloc_temp(span)?;
+                        self.compile_expr_to(key_expr, tmp)?;
+                        self.emit_ext(ExtOp::ToPropertyKey, u16::from(tmp), u32::from(tmp), span);
+                        self.emit_set_wide_local(tmp, slot, span);
+                    }
+                    None => {
+                        self.compile_expr_to(key_expr, reg)?;
+                        self.emit_ext(ExtOp::ToPropertyKey, u16::from(reg), u32::from(reg), span);
+                    }
+                }
+                self.free_temps(mark);
             }
             if let ClassElementAst::Method {
                 key,
@@ -350,12 +330,12 @@ impl<'a> Compiler<'a> {
                 }
                 let (prop_key, kind, func, is_static) = (*key, *kind, *func, *is_static);
                 let target = if is_static { class } else { proto };
-                let field_key = computed_keys
-                    .get(idx)
-                    .copied()
-                    .flatten()
-                    .map(FieldKey::Computed)
-                    .unwrap_or(FieldKey::Literal(prop_key));
+                let field_key = match prop_key {
+                    PropKey::Computed(_) => {
+                        FieldKey::Computed(self.intern_hidden(class_id, "k", idx))
+                    }
+                    _ => FieldKey::Literal(prop_key),
+                };
                 let mark = self.temp_mark();
                 let value = self.alloc_temp(span)?;
                 let child_id = self.compile_child_function(func, self.cur, ChunkFlags::METHOD)?;
@@ -363,10 +343,10 @@ impl<'a> Compiler<'a> {
                 let result = (|| {
                     self.emit_new_closure(value, child_idx, span);
                     self.emit_ext(ExtOp::SetHomeObject, value as u16, target as u32, span);
+                    self.apply_method_metadata(field_key, kind, value, span)?;
                     if let PropKey::Private(raw_atom) = prop_key {
                         let params = self.arena.functions[func.0 as usize].params;
                         let length = self.function_length(params);
-                        self.apply_method_metadata(field_key, kind, value, span)?;
                         self.apply_length(value, length, span)?;
                         if is_static {
                             let mode = crate::compiler::private_names::private_member_mode(kind);
@@ -375,7 +355,6 @@ impl<'a> Compiler<'a> {
                         let binding = self.intern_hidden(class_id, "pm", idx);
                         return self.store_name(binding, value, span);
                     }
-                    self.apply_method_metadata(field_key, kind, value, span)?;
                     self.define_member_key(target, field_key, kind, value, span)
                 })();
                 self.free_temps(mark);
@@ -383,6 +362,23 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(())
+    }
+
+    fn emit_class_chunk_call(
+        &mut self,
+        chunk: ChunkId,
+        class: u8,
+        span: Span,
+    ) -> Result<u8, JsError> {
+        let child_idx = self.push_child_chunk(chunk)?;
+        let mark = self.temp_mark();
+        let base = self.alloc_temps(2, span)?;
+        self.emit_new_closure(base, child_idx, span);
+        self.emit_ext(ExtOp::SetHomeObject, base as u16, class as u32, span);
+        self.emit_mov(base + 1, class, span);
+        self.emit_abc(Opcode::Call, base, 0, 0, span.point());
+        self.free_temps(mark);
+        Ok(base)
     }
 
     fn emit_static_ops(
@@ -400,15 +396,8 @@ impl<'a> Compiler<'a> {
                         self.emit_undefined(value_reg, span);
                     } else {
                         let chunk = self.compile_expression_chunk(self.cur, value, span)?;
-                        let child_idx = self.push_child_chunk(chunk)?;
-                        let call_mark = self.temp_mark();
-                        let base = self.alloc_temps(2, span)?;
-                        self.emit_new_closure(base, child_idx, span);
-                        self.emit_ext(ExtOp::SetHomeObject, base as u16, class as u32, span);
-                        self.emit_mov(base + 1, class, span);
-                        self.emit_abc(Opcode::Call, base, 0, 0, span.point());
+                        let base = self.emit_class_chunk_call(chunk, class, span)?;
                         self.emit_mov(value_reg, base, span);
-                        self.free_temps(call_mark);
                     }
                     let result = self
                         .set_field_function_metadata(value, key, value_reg, span)
@@ -421,14 +410,7 @@ impl<'a> Compiler<'a> {
                     span: block_span,
                 } => {
                     let chunk = self.compile_static_block_chunk(self.cur, body, block_span)?;
-                    let child_idx = self.push_child_chunk(chunk)?;
-                    let mark = self.temp_mark();
-                    let base = self.alloc_temps(2, span)?;
-                    self.emit_new_closure(base, child_idx, span);
-                    self.emit_ext(ExtOp::SetHomeObject, base as u16, class as u32, span);
-                    self.emit_mov(base + 1, class, span);
-                    self.emit_abc(Opcode::Call, base, 0, 0, span.point());
-                    self.free_temps(mark);
+                    self.emit_class_chunk_call(chunk, class, span)?;
                 }
             }
         }
@@ -546,27 +528,26 @@ impl<'a> Compiler<'a> {
                 } else {
                     self.compile_expr_to(field.value, value_reg)
                 };
-                if compiled.is_ok() {
-                    let defined = self
-                        .set_field_function_metadata(field.value, field.key, value_reg, span)
-                        .and_then(|_| match field.key {
-                            FieldKey::Literal(key) => {
-                                self.define_instance_literal_field(key, value_reg, span)
-                            }
-                            FieldKey::Computed(atom) => {
-                                let key_reg = self.alloc_temp(span)?;
-                                self.load_name_to(atom, key_reg, span)?;
-                                let payload = (key_reg as u32) << 8 | ((value_reg as u32) << 16);
-                                self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
-                                Ok(())
-                            }
-                        });
+                if let Err(err) = compiled {
                     self.free_temps(mark);
-                    defined?;
-                } else {
-                    self.free_temps(mark);
-                    compiled?;
+                    return Err(err);
                 }
+                let defined = self
+                    .set_field_function_metadata(field.value, field.key, value_reg, span)
+                    .and_then(|_| match field.key {
+                        FieldKey::Literal(key) => {
+                            self.define_instance_literal_field(key, value_reg, span)
+                        }
+                        FieldKey::Computed(atom) => {
+                            let key_reg = self.alloc_temp(span)?;
+                            self.load_name_to(atom, key_reg, span)?;
+                            let payload = (key_reg as u32) << 8 | ((value_reg as u32) << 16);
+                            self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
+                            Ok(())
+                        }
+                    });
+                self.free_temps(mark);
+                defined?;
             }
             self.finish_synthetic(span)
         })();
@@ -609,8 +590,22 @@ impl<'a> Compiler<'a> {
                     resets.push((reg, wide));
                 }
             }
-            for (_, func) in self.collect_hoisted_functions(&stmts) {
-                self.emit_hoisted_class_function(func, span)?;
+            for &stmt in &stmts {
+                let func = match self.arena.stmt(stmt).kind {
+                    StmtKind::FunctionDecl { func } => func,
+                    _ => continue,
+                };
+                let Some(atom) = self.arena.functions[func.0 as usize].name else {
+                    continue;
+                };
+                let mark = self.temp_mark();
+                let tmp = self.alloc_temp(span)?;
+                let result = self.compile_closure_into(func, tmp, span);
+                if result.is_ok() {
+                    self.store_name(atom, tmp, span)?;
+                }
+                self.free_temps(mark);
+                result?;
             }
             for &(reg, wide) in resets.iter() {
                 self.emit_reset_local(reg, wide, span)?;
@@ -619,56 +614,6 @@ impl<'a> Compiler<'a> {
             self.finish_synthetic(span)
         })();
         self.fail_child(parent, result)
-    }
-
-    fn collect_hoisted_functions(&mut self, stmts: &[StmtId]) -> Vec<(Atom, FnId)> {
-        let mut funcs = Vec::new();
-        for &stmt in stmts {
-            if let StmtKind::FunctionDecl { func } = self.arena.stmt(stmt).kind
-                && let Some(atom) = self.arena.functions[func.0 as usize].name
-            {
-                funcs.push((atom, func));
-            }
-        }
-        funcs
-    }
-
-    fn emit_hoisted_class_function(&mut self, func: FnId, span: Span) -> Result<(), JsError> {
-        let name = self.arena.functions[func.0 as usize].name;
-        let mark = self.temp_mark();
-        let tmp = self.alloc_temp(span)?;
-        let result = self.compile_closure_into(func, tmp, span);
-        if result.is_ok()
-            && let Some(atom) = name
-        {
-            self.store_name(atom, tmp, span)?;
-        }
-        self.free_temps(mark);
-        result
-    }
-
-    fn compile_constructor_chunk(
-        &mut self,
-        parent: usize,
-        func: Option<FnId>,
-        derived: bool,
-        has_fields: bool,
-        span: Span,
-    ) -> Result<ChunkId, JsError> {
-        let flags = if derived {
-            ChunkFlags::DERIVED_CTOR
-        } else {
-            ChunkFlags::CONSTRUCTOR
-        };
-        let explicit = func.is_some();
-        let chunk = match func {
-            Some(id) => self.compile_child_function(id, parent, flags)?,
-            None => self.compile_child_empty_constructor(parent, derived, &[], span)?,
-        };
-        if has_fields {
-            self.patch_constructor_fields(chunk, derived && !explicit, span)?;
-        }
-        Ok(chunk)
     }
 
     pub(crate) fn emit_instance_fields(

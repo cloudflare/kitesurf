@@ -46,6 +46,10 @@ enum ParamKind {
     Destructure,
 }
 
+fn chunk_flag(flag: u16, on: bool) -> u16 {
+    if on { flag } else { 0 }
+}
+
 fn stmt_terminates(arena: &AstArena, stmt: StmtId) -> bool {
     if stmt.is_none() {
         return false;
@@ -196,19 +200,11 @@ impl<'a> Compiler<'a> {
         if !body_stmts.is_empty() || !expr_body.is_none() {
             self.reserve_shared_ic_slots();
         }
-        let mut flags = extra_flags;
-        if strict {
-            flags |= ChunkFlags::STRICT;
-        }
-        if is_arrow {
-            flags |= ChunkFlags::ARROW;
-        }
-        if is_generator {
-            flags |= ChunkFlags::GENERATOR;
-        }
-        if is_async {
-            flags |= ChunkFlags::ASYNC;
-        }
+        let mut flags = extra_flags
+            | chunk_flag(ChunkFlags::STRICT, strict)
+            | chunk_flag(ChunkFlags::ARROW, is_arrow)
+            | chunk_flag(ChunkFlags::GENERATOR, is_generator)
+            | chunk_flag(ChunkFlags::ASYNC, is_async);
         let parent_checks = is_arrow && self.funcs[parent].checks_uninitialized_this;
         let checks_uninitialized_this = flags & ChunkFlags::DERIVED_CTOR != 0 || parent_checks;
         let inherited_initialized = parent_checks && self.funcs[parent].this_initialized;
@@ -238,9 +234,7 @@ impl<'a> Compiler<'a> {
             if param_count > 254 {
                 let start_slot = param_count + 1;
                 let f = self.ctx_mut();
-                if f.wide_locals_next < start_slot {
-                    f.wide_locals_next = start_slot;
-                }
+                f.wide_locals_next = f.wide_locals_next.max(start_slot);
             }
             let mut copies: Vec<(u8, u16)> = Vec::new();
             for (index, &pat_id) in param_pats.iter().enumerate() {
@@ -253,9 +247,7 @@ impl<'a> Compiler<'a> {
                 if index >= 255 {
                     let slot = (1 + index) as u16;
                     let f = self.ctx_mut();
-                    if slot + 1 > f.max_regs {
-                        f.max_regs = slot + 1;
-                    }
+                    f.max_regs = f.max_regs.max(slot + 1);
                     self.bind_param_name_slot(atom, 0, Some(slot))?;
                     plans.push(ParamPlan {
                         slot: 0,
@@ -301,21 +293,11 @@ impl<'a> Compiler<'a> {
                 }
                 PatKind::Rest(inner) => {
                     plan.kind = ParamKind::Rest(index as u16);
-                    let inner = *inner;
-                    if let PatKind::Ident(atom) = self.arena.pat(inner).kind {
-                        self.bind_param_name(atom, plan.slot)?;
-                    } else {
-                        self.bind_pattern_names_param(inner, span)?;
-                    }
+                    self.bind_param_pat(*inner, plan.slot, span)?;
                 }
                 PatKind::Default { pat: inner, init } => {
                     plan.kind = ParamKind::Default(*init);
-                    let inner = *inner;
-                    if let PatKind::Ident(atom) = self.arena.pat(inner).kind {
-                        self.bind_param_name(atom, plan.slot)?;
-                    } else {
-                        self.bind_pattern_names_param(inner, span)?;
-                    }
+                    self.bind_param_pat(*inner, plan.slot, span)?;
                 }
                 _ => {
                     plan.kind = ParamKind::Destructure;
@@ -531,6 +513,14 @@ impl<'a> Compiler<'a> {
         self.finalize_function(params_range)
     }
 
+    fn bind_param_pat(&mut self, pat: PatId, slot: u8, span: Span) -> Result<(), JsError> {
+        if let PatKind::Ident(atom) = self.arena.pat(pat).kind {
+            self.bind_param_name(atom, slot)
+        } else {
+            self.bind_pattern_names_param(pat, span)
+        }
+    }
+
     fn push_variable_object_scope(&mut self, reg: Option<u8>) {
         let Some(reg) = reg else { return };
         let cur = self.cur;
@@ -554,14 +544,12 @@ impl<'a> Compiler<'a> {
             Atom::INVALID,
         );
         self.ctx_mut().source_span = span;
-        let mut flags = if derived {
+        let kind = if derived {
             ChunkFlags::DERIVED_CTOR
         } else {
             ChunkFlags::CONSTRUCTOR
         };
-        if self.funcs[parent].strict {
-            flags |= ChunkFlags::STRICT;
-        }
+        let flags = kind | chunk_flag(ChunkFlags::STRICT, self.funcs[parent].strict);
         self.ctx_mut().flags = flags;
         let scope_idx = self.push_scope_frame(0);
         self.ctx_mut().func_scope = scope_idx;

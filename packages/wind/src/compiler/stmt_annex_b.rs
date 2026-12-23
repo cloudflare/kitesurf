@@ -16,37 +16,6 @@ use crate::parser::ast::*;
 use crate::value::Value;
 
 impl Compiler<'_> {
-    /// Initializes block-scoped function bindings at block entry.
-    pub(super) fn emit_block_functions(
-        &mut self,
-        stmts: &[StmtId],
-        span: Span,
-    ) -> Result<(), JsError> {
-        for &stmt_id in stmts {
-            let StmtKind::FunctionDecl { func } = &self.arena.stmt(stmt_id).kind else {
-                continue;
-            };
-            let func = *func;
-            let name = self.arena.functions[func.0 as usize].name;
-            let Some(atom) = name else {
-                continue;
-            };
-            let mark = self.temp_mark();
-            let tmp = self.alloc_temp(span)?;
-            self.compile_closure_into(func, tmp, span)?;
-            if let Some(local) = self.local_binding(atom)
-                && !local.global
-            {
-                match local.wide_slot {
-                    Some(slot) => self.emit_set_wide_local(tmp, slot, span),
-                    None => self.emit_mov(local.reg, tmp, span),
-                }
-            }
-            self.free_temps(mark);
-        }
-        Ok(())
-    }
-
     /// Copies a block-scoped function value to its Annex B outer var binding.
     pub(super) fn emit_annex_b_function_update(
         &mut self,
@@ -57,24 +26,14 @@ impl Compiler<'_> {
             return Ok(());
         }
         let node = &self.arena.functions[func.0 as usize];
-        if node.is_generator || node.is_async {
-            return Ok(());
-        }
-        let Some(atom) = node.name else {
+        let Some(atom) = node.name.filter(|_| !node.is_generator && !node.is_async) else {
             return Ok(());
         };
         let eval_tail =
             self.ctx().eval.eval_script == Some(false) && self.ctx().eval.eval_vars.contains(&atom);
         if eval_tail && let Some(candidate) = self.eval_annex_b_write(atom) {
             let mark = self.temp_mark();
-            let value_reg = match candidate.wide_slot {
-                Some(slot) => {
-                    let tmp = self.alloc_temp(span)?;
-                    self.emit_get_wide_local(tmp, slot, span);
-                    tmp
-                }
-                None => candidate.reg,
-            };
+            let value_reg = self.slot_value_reg(candidate.reg, candidate.wide_slot, span)?;
             let result = self.store_eval_var(atom, value_reg, span);
             self.free_temps(mark);
             return result;
@@ -83,14 +42,7 @@ impl Compiler<'_> {
             return Ok(());
         };
         let mark = self.temp_mark();
-        let value_reg = match write.source_wide {
-            Some(slot) => {
-                let tmp = self.alloc_temp(span)?;
-                self.emit_get_wide_local(tmp, slot, span);
-                tmp
-            }
-            None => write.source_reg,
-        };
+        let value_reg = self.slot_value_reg(write.source_reg, write.source_wide, span)?;
         if write.target.global {
             let idx = self.chunk_atom_idx(atom)?;
             self.emit_ext(ExtOp::SetGlobalIc, value_reg as u16, idx as u32, span);
