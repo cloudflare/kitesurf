@@ -15,8 +15,8 @@ use super::generated::{GeneratedText, PieceText, HAS_AFTER, HAS_BEFORE};
 use crate::box_tree::StyleId;
 use crate::fc::keyword_limits::is_content_size;
 use crate::style_extract::{
-    extract_box_style, update_box_style, AlignValue, BoxStyle, ClearSide, DisplayMode, FloatSide,
-    LengthPctAuto, ListStyleType, OverflowMode, PositionKind, StylePtrs,
+    extract_box_style, update_box_style, AlignValue, BoxStyle, ClearSide, ContentPiece, DisplayMode,
+    FloatSide, LengthPctAuto, ListStyleType, OverflowMode, PositionKind, StylePtrs,
 };
 
 /// What an element is to the block around it.
@@ -365,11 +365,16 @@ impl<'a> Styles<'a> {
             .get_or_insert_with(|| GeneratedText::new(doc));
         let style = generated.style_of(computed);
         let is_shown = style.display != DisplayMode::None && !style.content_none();
+        let content_image = style.content_image()
+            || style
+                .content_pieces()
+                .iter()
+                .any(|piece| matches!(piece, ContentPiece::Image(_)));
         let info = is_shown.then(|| PseudoInfo {
             role: box_role(&style),
             display: style.display,
             edges: style.has_inline_edges(),
-            image: style.content_image(),
+            image: content_image,
         });
         self.pseudo_infos.insert(key as usize, info);
         info

@@ -685,6 +685,16 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
         0xcbf2_9ce4_8422_2325,
         style.font_size.to_bits().to_le_bytes().into_iter(),
     );
+    let style_bytes = match style.font_style {
+        wave_text::fonts::FontStyle::Normal => [0u8; 5],
+        wave_text::fonts::FontStyle::Italic => [1, 0, 0, 0, 0],
+        wave_text::fonts::FontStyle::Oblique(degrees) => {
+            let mut bytes = [2u8, 0, 0, 0, 0];
+            bytes[1..].copy_from_slice(&degrees.to_bits().to_le_bytes());
+            bytes
+        }
+    };
+    shape_key = wave_text::font_choice::fnv1a(shape_key, style_bytes.into_iter());
     shape_key = wave_text::font_choice::fnv1a(
         shape_key,
         style.letter_spacing.to_bits().to_le_bytes().into_iter(),
