@@ -756,7 +756,8 @@ async function maybeFollowAnchor(
     const main = target.frames.get(target.frameId);
     if (main) {
       main.url = target.url;
-      main.securityOrigin = originOfUrl(target.url);
+      // A fragment navigation keeps the document, and with it an opaque origin if it has one.
+      main.securityOrigin = main.sandbox.sameOrigin ? originOfUrl(target.url) : "";
     }
     const frame =
       main ??

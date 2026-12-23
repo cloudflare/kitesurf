@@ -93,8 +93,9 @@ export interface NavigateOptions {
   // The tab's sessionStorage area for the document's origin (engine target.ts), absent whenever
   // localStorage is: its storage then stays in the isolate too.
   sessionStorage?: Array<[string, string]>;
-  // The effective iframe sandbox restrictions for this document, already intersected with its
-  // ancestors. Absent means no restrictions.
+  // The sandbox restrictions this document runs under: for a child frame, its iframe sandbox
+  // attribute intersected with its ancestors'; for a main frame, its own HTTP CSP `sandbox`
+  // directive. Absent means no restrictions.
   sandbox?: SandboxRestrictions;
   // Set via Emulation.setScriptExecutionDisabled; blocks page scripts without disabling CDP eval.
   scriptExecutionDisabled?: boolean;

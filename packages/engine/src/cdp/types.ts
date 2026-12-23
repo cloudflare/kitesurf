@@ -230,8 +230,10 @@ export interface FrameState {
   parentFrameId: string | null;
   loaderId: string;
   url: string;
-  // The iframe's sandbox attribute content for a child frame, parsed and intersected with every
-  // ancestor's active restrictions. A main frame has no owner and no restrictions.
+  // The sandbox restrictions the frame's document runs under: for a child frame, its iframe
+  // sandbox attribute intersected with every ancestor's; for a main frame, its own HTTP
+  // Content-Security-Policy `sandbox` directive, which SANDBOX_ALLOW_ALL stands in for until a
+  // navigation commits one.
   sandbox: SandboxRestrictions;
   // Static srcdoc content wins over src; null when the iframe has no srcdoc attribute.
   srcdoc: string | null;

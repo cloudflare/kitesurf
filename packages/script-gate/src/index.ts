@@ -64,6 +64,7 @@ export {
 } from "./classic-scan.ts";
 export {
   SANDBOX_ALLOW_ALL,
+  cspSandboxRestrictions,
   intersectSandbox,
   parseSandboxAttribute,
   type SandboxRestrictions,

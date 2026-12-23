@@ -354,6 +354,8 @@ export function makeMainFrameState(args: {
     parentFrameId: null,
     loaderId: args.loaderId,
     url: args.url,
+    // A main frame has no owner: Page.navigate replaces this with the document's own CSP
+    // sandbox restrictions once its response headers are known.
     sandbox: SANDBOX_ALLOW_ALL,
     srcdoc: null,
     securityOrigin: originOf(args.url),

@@ -2,10 +2,13 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Parses the HTML iframe `sandbox` attribute into the capabilities this engine enforces.
+// Parses the HTML iframe `sandbox` attribute and the CSP `sandbox` directive into the
+// capabilities this engine enforces.
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-sandbox
+// https://w3c.github.io/webappsec-csp/#directive-sandbox
 
 import type { SandboxRestrictions } from "@kitesurf/jsrpc-types/sandbox";
+import type { CspPolicy } from "./csp.ts";
 
 export type { SandboxRestrictions };
 
@@ -81,4 +84,19 @@ export function intersectSandbox(
     forms: parent.forms && child.forms,
     topNavigation: parent.topNavigation && child.topNavigation,
   };
+}
+
+// The restrictions a document's `Content-Security-Policy` headers impose on it. Every policy
+// naming `sandbox` applies and their capabilities intersect, so one policy can only narrow
+// another; a directive with no tokens imposes every restriction. Pass the enforcing HTTP policies
+// only: a report-only policy never blocks and a `<meta http-equiv>` one cannot carry `sandbox`.
+export function cspSandboxRestrictions(policies: readonly CspPolicy[]): SandboxRestrictions {
+  let restrictions: SandboxRestrictions | null = null;
+  for (const policy of policies) {
+    const tokens = policy.directives.get("sandbox");
+    if (tokens === undefined) continue;
+    const fromPolicy = parseSandboxAttribute(tokens.join(" "));
+    restrictions = restrictions === null ? fromPolicy : intersectSandbox(restrictions, fromPolicy);
+  }
+  return restrictions ?? SANDBOX_ALLOW_ALL;
 }

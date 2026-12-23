@@ -9,8 +9,10 @@ import { decodeHtmlBytes } from "@kitesurf/dom-shim/html-encoding";
 import {
   SANDBOX_ALLOW_ALL,
   committedOriginOfUrl,
+  cspSandboxRestrictions,
   embeddingPolicyVerdict,
   intersectSandbox,
+  parseCspPolicies,
   parseSandboxAttribute,
   sameCommittedOrigin,
   type SandboxRestrictions,
@@ -1963,7 +1965,10 @@ async function navigatePage(
     {
       const mf = mainFrame(target);
       mf.url = finalUrl;
-      mf.securityOrigin = originOf(finalUrl);
+      // The document's own CSP sandbox directive restricts it the way an iframe's sandbox
+      // attribute restricts a child, and its child frames inherit the intersection.
+      mf.sandbox = documentSandbox(target);
+      mf.securityOrigin = mf.sandbox.sameOrigin ? originOf(finalUrl) : "";
     }
     emitFrameNavigated(ctx, target, mainFrame(target), req.sessionId);
 
@@ -2148,6 +2153,11 @@ async function pushNavigateToPageScriptInner(
   const docScan = target.docScan ?? scanDocument(html);
   const scriptBaseUrl = documentBaseUrl(url, docScan.baseHref);
   const preloadSeeds = modulePreloadSeeds(docScan.modulePreloads, scriptBaseUrl);
+  // The document's own CSP sandbox directive. Without allow-same-origin its origin is opaque,
+  // which changes the identity this navigation's isolate and its subresource fetches carry;
+  // without allow-scripts it runs no script at all, so no body is worth fetching or baking.
+  const topSandbox = documentSandbox(target);
+  const pageOrigin = pageScriptOriginOf(url);
   target.wheelTeardownDepth += 1;
   const consoleAcc: ConsoleEntry[] = [];
   let pendingBlankRetire: Promise<void> | null = null;
@@ -2237,7 +2247,7 @@ async function pushNavigateToPageScriptInner(
     stylesheetPrefetch = startStylesheetPrefetch({
       scannedLinks: linkPrefetches.stylesheets,
       pageUrl: url,
-      pageOrigin: pageScriptOriginOf(url),
+      pageOrigin: topSandbox.sameOrigin ? pageOrigin : "",
       connectionId: ctx.connectionId,
       mainFrameId: target.frameId,
       mainLoaderId: target.loaderId,
@@ -2269,6 +2279,11 @@ async function pushNavigateToPageScriptInner(
           buildScriptBundle(preNav, { cdpDebug: ctx.browser.cdpDebug }),
         );
       }
+      break scriptPrep;
+    }
+    if (!topSandbox.scripts) {
+      // A sandboxed document without allow-scripts runs neither the page's scripts nor the
+      // engine's pre-navigation scripts, so there is no body to gate, fetch or bake.
       break scriptPrep;
     }
     const raw = target.docScan ? docScan.scripts : extractScriptDescriptorsFromDom(target.dom);
@@ -2720,11 +2735,18 @@ async function pushNavigateToPageScriptInner(
             navigateGeneration: generation,
             cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
           },
-          pageOrigin: pageScriptOriginOf(url),
+          // An opaque origin has no same-origin identity to claim: the isolate's own fetches and
+          // its dedicated workers must not be attributed to the URL's origin. The site for
+          // cookies still follows the URL, as it does for a sandboxed child frame.
+          pageOrigin: topSandbox.sameOrigin ? pageOrigin : "",
+          cookieSiteOrigin: pageOrigin,
           startupInput: {
             html,
             url,
-            cookies: jarForTarget(ctx, target).documentCookieString(url),
+            // A document with an opaque origin has no cookie store to seed.
+            cookies: topSandbox.sameOrigin
+              ? jarForTarget(ctx, target).documentCookieString(url)
+              : "",
             scriptDescriptors,
             scriptBundle,
             wasmBake,
@@ -2762,7 +2784,9 @@ async function pushNavigateToPageScriptInner(
 
   // The browser context's localStorage and the tab's sessionStorage for the document's origin:
   // the page gets a copy of each and sends its changes back as upstream events (storage-copies.ts).
-  const lsOrigin = localStorageOrigin(url);
+  // An opaque origin matches no stored area, so its storage stays in the page and the accessors
+  // throw (web-storage.ts).
+  const lsOrigin = topSandbox.sameOrigin ? localStorageOrigin(url) : null;
   const storageCopy = (storage: LocalStorage) =>
     lsOrigin && pendingPageScript
       ? new StorageCopy(
@@ -2800,7 +2824,10 @@ async function pushNavigateToPageScriptInner(
     // Read after retireStub, so the old document's last writes are in.
     const localStorageSeed = await sharedLocalStorage?.seed();
     const sessionStorageSeed = await sharedSessionStorage?.seed();
-    const initialCookies = jarForTarget(ctx, target).documentCookieString(url);
+    // An opaque origin has no cookie store, so its document starts with none.
+    const initialCookies = topSandbox.sameOrigin
+      ? jarForTarget(ctx, target).documentCookieString(url)
+      : "";
     const ps = pendingPageScript;
     const earlyScene = earlySceneRequest(ctx.browser, target.targetId);
     const sentViewport = viewportNavigateOptions(target);
@@ -2863,6 +2890,7 @@ async function pushNavigateToPageScriptInner(
             ? { resourceTimings: prefetchedResourceTimings }
             : {}),
           crossOriginIsolated: target.crossOriginIsolated,
+          sandbox: topSandbox,
           // The legacy plan (no bundle: a failed bake) gates its parser scripts from these.
           scriptPolicy: {
             cspHeaders: target.docCsp ? [target.docCsp] : [],
@@ -2927,11 +2955,7 @@ async function pushNavigateToPageScriptInner(
     if (summary.console) {
       for (const e of summary.console) consoleAcc.push(e);
     }
-    if (summary.cookieWrites && summary.cookieWrites.length > 0) {
-      for (const raw of summary.cookieWrites) {
-        jarForTarget(ctx, target).setFromDocumentCookie(url, raw);
-      }
-    }
+    applyDocumentCookieWrites(ctx, target, url, summary.cookieWrites, topSandbox);
     const cdpMutations =
       summary.cdpMutations && summary.cdpMutations.length > 0 ? summary.cdpMutations : undefined;
 
@@ -3563,11 +3587,13 @@ function scheduleLoadCompleteEmit(
       target.diagSpans.closeAll("load-complete");
       target.diagSpans = null;
     }
-    if (summary.cookieWrites && summary.cookieWrites.length > 0 && urlAtSchedule) {
-      for (const raw of summary.cookieWrites) {
-        jarForTarget(ctx, target).setFromDocumentCookie(urlAtSchedule, raw);
-      }
-    }
+    applyDocumentCookieWrites(
+      ctx,
+      target,
+      urlAtSchedule,
+      summary.cookieWrites,
+      documentSandbox(target),
+    );
     if (summary.console && summary.console.length > 0) {
       emitCapturedConsole(ctx, target, summary.console, sessionId);
     }
@@ -3650,6 +3676,19 @@ function drainOnWake(ctx: DispatchCtx, target: TargetState, pageScript: PageScri
   );
 }
 
+// A document's cookie writes reach the jar only when it has a cookie store at all: an opaque
+// origin (a sandbox without allow-same-origin) matches no cookie, so it never writes one.
+function applyDocumentCookieWrites(
+  ctx: DispatchCtx,
+  target: TargetState,
+  documentUrl: string | null | undefined,
+  writes: readonly string[] | undefined,
+  sandbox: SandboxRestrictions,
+): void {
+  if (!sandbox.sameOrigin || !documentUrl || !writes || writes.length === 0) return;
+  for (const raw of writes) jarForTarget(ctx, target).setFromDocumentCookie(documentUrl, raw);
+}
+
 // What a live document queued since it was last asked: its cookie writes go to the jar, and its
 // console, exceptions and DOM changes to the CDP sessions. A replaced document's are dropped.
 async function drainLiveDocument(
@@ -3661,12 +3700,13 @@ async function drainLiveDocument(
   if (ctx.browser.wsClosing) return;
   if (target.pageScript !== pageScript) return;
   // target.url already names the next document while a navigate fetches it.
-  const cookieUrl = target.pageScriptUrl;
-  if (summary.cookieWrites && summary.cookieWrites.length > 0 && cookieUrl) {
-    for (const raw of summary.cookieWrites) {
-      jarForTarget(ctx, target).setFromDocumentCookie(cookieUrl, raw);
-    }
-  }
+  applyDocumentCookieWrites(
+    ctx,
+    target,
+    target.pageScriptUrl,
+    summary.cookieWrites,
+    documentSandbox(target),
+  );
   if (summary.console && summary.console.length > 0) {
     emitCapturedConsole(ctx, target, summary.console, undefined);
   }
@@ -3693,6 +3733,7 @@ function applyReportedCookieWrites(
   documentUrl: string,
 ): void {
   if (!Array.isArray(params.cookieWrites) || !documentUrl.startsWith("http")) return;
+  if (!documentSandbox(target).sameOrigin) return;
   for (const raw of params.cookieWrites as unknown[]) {
     if (typeof raw === "string") jarForTarget(ctx, target).setFromDocumentCookie(documentUrl, raw);
   }
@@ -3999,6 +4040,14 @@ function childSandboxRestrictions(
   ownerAttribute: string | null,
 ): SandboxRestrictions {
   return intersectSandbox(parent, parseSandboxAttribute(ownerAttribute));
+}
+
+// The restrictions a document's own enforcing HTTP Content-Security-Policy headers impose on it.
+// A report-only policy never blocks and a `<meta http-equiv>` policy cannot carry `sandbox`, so
+// only target.docCsp feeds this. Every navigation replaces target.frames, so the main frame's
+// sandbox always names the live document's restrictions.
+function documentSandbox(target: TargetState): SandboxRestrictions {
+  return cspSandboxRestrictions(parseCspPolicies([target.docCsp]));
 }
 
 function childFrameIsOpaque(frame: FrameState): boolean {
@@ -4880,13 +4929,15 @@ export function installUpstreamEventHandler(
     target.committedDocument = { url, referrerPolicy: target.docReferrerPolicy ?? null };
   }
   if (typeof stub.setUpstreamEventHandler !== "function") return;
+  // An opaque document's workers carry its opaque origin, not the URL's (dedicated-worker.ts).
+  const sandbox = documentSandbox(target);
   const workerOwner = ctx.browser.dedicatedWorkers.ownerFor(
     target,
     target.frameId,
     stub,
     url,
     target.loaderId,
-    originOf(url),
+    sandbox.sameOrigin ? originOf(url) : "",
   );
   const loaderId = target.loaderId;
   stub.setUpstreamEventHandler((event, params) => {
