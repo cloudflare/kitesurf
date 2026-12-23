@@ -247,13 +247,9 @@ impl TreeLinks {
     }
 
     /// First child of a container node; text and comment nodes have none.
+    #[inline]
     pub fn first_child(&self) -> Option<NodeId> {
-        if self.vacant
-            || !matches!(
-                self.kind,
-                NodeKind::Document | NodeKind::Element | NodeKind::ShadowRoot
-            )
-        {
+        if self.vacant || matches!(self.kind, NodeKind::Text | NodeKind::Comment) {
             return None;
         }
         NodeId::from_raw(self.data_word(0))
@@ -264,6 +260,7 @@ impl TreeLinks {
     }
 
     /// Typed payload index for container and document metadata nodes; none for text nodes.
+    #[inline]
     pub fn payload_idx(&self) -> u32 {
         if self.vacant || matches!(self.kind, NodeKind::Text | NodeKind::Comment) {
             return NO_PAYLOAD;
@@ -275,6 +272,7 @@ impl TreeLinks {
         self.set_data_word(4, idx);
     }
 
+    #[inline]
     pub(crate) fn text_span(&self) -> Option<TextSpan> {
         if self.is_inline_text() || !matches!(self.kind, NodeKind::Text | NodeKind::Comment) {
             return None;
@@ -295,6 +293,7 @@ impl TreeLinks {
         self.flags &= !NODE_INLINE_TEXT;
     }
 
+    #[inline]
     pub(crate) fn inline_text(&self) -> Option<&str> {
         if self.flags & NODE_INLINE_TEXT == 0 {
             return None;
@@ -338,6 +337,7 @@ impl TreeLinks {
         true
     }
 
+    #[inline]
     pub(crate) fn is_inline_text(&self) -> bool {
         self.flags & NODE_INLINE_TEXT != 0
     }
