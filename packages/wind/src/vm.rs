@@ -282,6 +282,7 @@ pub struct Vm {
     pub(crate) lazy_compiled_bytes: u64,
     // Raw BigInt limbs for long division, not GC roots.
     pub(crate) bigint_scratch: crate::builtins::bigint_div::DivisionScratch,
+    pub(crate) stored: crate::stored::StoredScripts,
     pub intrinsics: Intrinsics,
     pub(crate) atom_prototype: Atom,
     pub(crate) atom_constructor: Atom,
@@ -364,6 +365,7 @@ impl Vm {
             lazy_compiled: 0,
             lazy_compiled_bytes: 0,
             bigint_scratch: crate::builtins::bigint_div::DivisionScratch::default(),
+            stored: crate::stored::StoredScripts::default(),
             intrinsics: Intrinsics::default(),
             atom_prototype: Atom::PROTOTYPE,
             atom_constructor: Atom::CONSTRUCTOR,

@@ -74,6 +74,7 @@ impl Vm {
         self.chunks.visit_atoms(|atom| mark(&mut live, atom));
         self.lazy_store
             .visit_atoms(&mut |atom| mark(&mut live, atom));
+        self.stored.visit_atoms(|atom| mark(&mut live, atom));
         let freed = self.atoms.reclaim(&live);
         if freed > 0 {
             self.heap.strings.forget_keys();

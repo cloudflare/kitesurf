@@ -4,10 +4,17 @@
 
 //! Tests for writing and loading stored scripts.
 
+use super::format::{HEADER_WORDS, Header, Layout, RECORD_EAGER, RECORD_WORDS, Record};
 use super::*;
+use crate::compiler::bytecode::{ChunkBody, InlineCache};
+use crate::error::{JsError, Span};
+use crate::realm::{Realm, RealmOptions};
+use crate::value::{ChunkId, Value};
 use crate::vm::Vm;
+use crate::DefaultHost;
 
 const HASH: SourceHash = [7; 32];
+const URL: &str = "https://example.test/a.js";
 
 /// One script for each part of the language that the loader could get wrong. All of them end in
 /// a string that depends on the functions in them.
@@ -178,6 +185,174 @@ fn source(text: &str) -> Source<'_> {
     Source { text, hash: HASH }
 }
 
+fn stored(text: &str) -> StoredFile {
+    let bytes = write(&source(text), WriteOptions::default());
+    StoredFile::from_bytes(bytes.expect("a script that can be stored"))
+}
+
+/// A file without any function that has a stub.
+fn top_level_only(text: &str) -> StoredFile {
+    let nothing = |_: Span| false;
+    let options = WriteOptions {
+        only: Some(&nothing),
+        ..WriteOptions::default()
+    };
+    StoredFile::from_bytes(write(&source(text), options).expect("a script that can be stored"))
+}
+
+fn load(vm: &mut Vm, file: StoredFile, text: &str) -> Result<ChunkId, JsError> {
+    // SAFETY: the tests only change the header of a file.
+    unsafe { vm.load_stored(&source(text), file, Some(URL)) }
+}
+
+fn text_of(vm: &mut Vm, value: Value) -> Result<String, JsError> {
+    crate::finish_job(vm, &mut DefaultHost, value, 4096)?;
+    let text = crate::vm::ops::to_string_value_with_host(vm, &mut DefaultHost, value)?;
+    let id = text.as_string().expect("a string");
+    Ok(vm.heap.strings.to_rust_string_lossy(id))
+}
+
+fn run(vm: &mut Vm, file: StoredFile, text: &str) -> Result<String, JsError> {
+    let chunk = load(vm, file, text)?;
+    let this = Value::from_object(vm.global_object.expect("global object"));
+    let value = vm.execute_chunk(chunk, this, &[], &mut DefaultHost)?;
+    text_of(vm, value)
+}
+
+fn run_stored(text: &str) -> Result<String, JsError> {
+    run(&mut fresh_vm(), stored(text), text)
+}
+
+/// Pages defer functions, which also selects the compiler that the writer uses.
+fn run_usual(text: &str) -> Result<String, JsError> {
+    let mut vm = fresh_vm();
+    vm.enable_lazy_compilation(512);
+    let value = vm.eval_source_named(&mut DefaultHost, text, Some(URL))?;
+    text_of(&mut vm, value)
+}
+
+fn fresh_vm() -> Vm {
+    Realm::new().expect("realm").vm
+}
+
+fn body(vm: &Vm, id: ChunkId) -> &ChunkBody {
+    let entry = vm.chunks.get(id).expect("chunk");
+    entry.as_resident().expect("resident chunk")
+}
+
+#[test]
+fn stored_scripts_give_the_usual_results() {
+    for (area, source) in SCRIPTS {
+        let usual = run_usual(source).unwrap_or_else(|error| panic!("{area}: {error}"));
+        assert_eq!(run_stored(source).expect(area), usual, "{area}");
+        let part = run(&mut fresh_vm(), top_level_only(source), source);
+        assert_eq!(part.expect(area), usual, "{area}, compiled when called");
+    }
+}
+
+/// Loads every function and compares it with what the compiler made, field by field. Chunks
+/// have other numbers in the two, so the walk follows the child links.
+#[test]
+fn loaded_functions_equal_the_compiled_ones() {
+    for (area, source) in SCRIPTS {
+        let mut compiled = Vm::new();
+        let program = crate::parser::parse_script(source, &mut compiled.atoms, false);
+        let root = crate::compiler::compile_script(
+            &program.expect("parse"),
+            &mut compiled.heap,
+            &mut compiled.atoms,
+            &mut compiled.chunks,
+            false,
+        );
+        let mut loaded = Vm::new();
+        // Other names first, so that equal numbers cannot hide a wrong table.
+        for name in ["zz", "a", "one more", "log"] {
+            loaded.intern(name);
+        }
+        let copy = load(&mut loaded, stored(source), source).expect("load");
+        let mut last = 0;
+        while last < loaded.chunks.len() {
+            last += 1;
+            let id = core::num::NonZeroU32::new(last as u32).map(ChunkId::new);
+            ensure_loaded(&mut loaded, id.expect("not zero")).expect("load");
+        }
+        let mut pairs = vec![(root.expect("compile"), copy)];
+        let mut functions = 0;
+        while let Some((left, right)) = pairs.pop() {
+            functions += 1;
+            let what = format!("{area}, function {functions}");
+            compare(&compiled, left, &loaded, right, &what);
+            let children = body(&loaded, right).child_chunks.iter().copied();
+            pairs.extend(
+                body(&compiled, left)
+                    .child_chunks
+                    .iter()
+                    .copied()
+                    .zip(children),
+            );
+        }
+        assert_eq!(functions, compiled.chunks.len(), "{area}");
+        assert_eq!(functions, loaded.chunks.len(), "{area}");
+    }
+}
+
+fn compare(a: &Vm, left: ChunkId, b: &Vm, right: ChunkId, what: &str) {
+    let (x, y) = (body(a, left), body(b, right));
+    let name = |vm: &Vm, atom| {
+        let raw = crate::vm::private_raw_atom(atom);
+        let text = vm.atoms.resolve(raw.unwrap_or(atom)).map(str::to_owned);
+        (raw.is_some(), text)
+    };
+    let constant = |vm: &Vm, value: Value| {
+        if let Some(id) = value.as_string() {
+            return format!("string {:?}", vm.heap.string_code_units(id));
+        }
+        match value.as_bigint() {
+            Some(id) => format!("bigint {:?}", vm.heap.bigint(id)),
+            None => format!("{:x}", value.to_bits()),
+        }
+    };
+    let caches = |vm: &Vm, ics: &[InlineCache]| {
+        let parts = |ic: &InlineCache| (name(vm, ic.atom), ic.shape, ic.slot_or_pic, ic.aux);
+        ics.iter().map(parts).collect::<Vec<_>>()
+    };
+    assert_eq!(name(a, x.name), name(b, y.name), "{what}: name");
+    assert_eq!(x.flags, y.flags, "{what}: flags");
+    assert_eq!(x.code, y.code, "{what}: code");
+    let numbers = |body: &ChunkBody| {
+        let counts = [body.param_count, body.length, body.max_regs];
+        (counts, body.expected_slots, body.ctor_samples)
+    };
+    assert_eq!(numbers(x), numbers(y), "{what}: numbers");
+    let constants = |vm, body: &ChunkBody| {
+        let all = body.consts.iter().map(|&value| constant(vm, value));
+        all.collect::<Vec<_>>()
+    };
+    assert_eq!(constants(a, x), constants(b, y), "{what}: constants");
+    let atoms = |vm, body: &ChunkBody| {
+        let all = body.atoms.iter().map(|&atom| name(vm, atom));
+        all.collect::<Vec<_>>()
+    };
+    assert_eq!(atoms(a, x), atoms(b, y), "{what}: atoms");
+    assert_eq!(caches(a, &x.ics), caches(b, &y.ics), "{what}: caches");
+    assert_eq!(x.upvalues, y.upvalues, "{what}: upvalues");
+    assert_eq!(x.handlers, y.handlers, "{what}: handlers");
+    assert_eq!(x.source_span, y.source_span, "{what}: source span");
+    assert_eq!(x.text_span, y.text_span, "{what}: text span");
+    assert_eq!(
+        x.child_chunks.len(),
+        y.child_chunks.len(),
+        "{what}: children"
+    );
+    assert_eq!(
+        name(a, x.inferred_name),
+        name(b, y.inferred_name),
+        "{what}: inferred name"
+    );
+    assert_eq!(x.spans, y.spans, "{what}: spans");
+    assert_eq!(x.body_start, y.body_start, "{what}: start of the body");
+}
+
 /// A stub in a file would run a function of another script.
 #[test]
 fn the_writer_notices_deferred_functions() {
@@ -200,10 +375,455 @@ fn equal_scripts_give_equal_bytes() {
     }
 }
 
+/// The text has the right length but holds no script, so nothing can have parsed it.
 #[test]
-fn a_script_that_does_not_compile_has_no_file() {
-    for text in ["function f( {", "let a; let a", "return 1"] {
-        let error = write(&source(text), WriteOptions::default()).expect_err("syntax");
-        assert_eq!(error.kind, crate::ErrorKind::SyntaxError);
+fn a_stored_script_runs_without_its_text() {
+    for (area, text) in SCRIPTS {
+        if matches!(*area, "toString" | "nesting" | "direct eval and with") {
+            continue;
+        }
+        let blank = "(".repeat(text.len());
+        let result = run(&mut fresh_vm(), stored(text), &blank);
+        assert_eq!(result.expect(area), run_usual(text).expect(area), "{area}");
+    }
+    let text = "function f() { return 1 } f() + String(f)";
+    let blank = "(".repeat(text.len());
+    let result = run(&mut fresh_vm(), stored(text), &blank);
+    assert_eq!(result.expect("run"), format!("1{}", "(".repeat(25)));
+}
+
+#[test]
+fn functions_names_and_strings_arrive_at_the_first_call() {
+    let source = "function outer(p) { var word = 'only in outer'; \
+                  function qInner() { return [onlyInInner, 1, 2] } return [p, word, qInner] } \
+                  function other() { return function deep() { return [unusedName, 1, 2] } } 1";
+    let mut vm = fresh_vm();
+    let chunk = load(&mut vm, stored(source), source).expect("load");
+    vm.execute_chunk(chunk, Value::UNDEFINED, &[], &mut DefaultHost)
+        .expect("top level");
+    let known = |vm: &mut Vm, name: &str| {
+        let count = vm.atoms.live_len();
+        vm.intern(name);
+        vm.atoms.live_len() == count
+    };
+    assert_eq!(vm.stored_counts().functions, 1);
+    assert!(!known(&mut vm, "qInner"));
+    let outer = vm.intern("outer");
+    let outer = vm.global_binding(outer).expect("outer").value;
+    for _ in 0..2 {
+        vm.call_value(outer, Value::UNDEFINED, &[], &mut DefaultHost)
+            .expect("call");
+        assert_eq!(vm.stored_counts().functions, 2);
+    }
+    assert!(known(&mut vm, "qInner"));
+    assert!(!known(&mut vm, "onlyInInner"));
+    assert!(!known(&mut vm, "unusedName"));
+}
+
+/// Messages quote the source, stacks have positions, and a page can read both at once.
+#[test]
+fn errors_have_their_words_and_positions() {
+    let mut catching = String::from("var out = []; var o = { p: {} }, list = [1];\n");
+    for body in [
+        "o.p.q()",
+        "o . missing\n.deep",
+        "new (o.p)",
+        "for (const x of o.p) ;",
+        "const { a: { b } } = o",
+        "[...o.p]",
+        "(0, function named() { throw new Error('é') })()",
+        "list.map(() => { undefinedName })",
+        "new class A { x = o.q.r }",
+        "class B extends Object { constructor() { this.x } } new B",
+        "[...(function* g({ a } = null) {})()]",
+        "[...(function* g(a = 1) { yield a; a() })()]",
+        "JSON.parse('{')",
+        "let t = u; let u",
+    ] {
+        catching += &format!("try {{ {body} }} catch (e) {{ out.push(e.stack) }}\n");
+    }
+    catching += "out.join('\\n')";
+    let usual = run_usual(&catching).expect("usual");
+    assert!(usual.contains("o.p.q is not a function"), "{usual}");
+    assert_eq!(run_stored(&catching).expect("stored"), usual);
+    let part = run(&mut fresh_vm(), top_level_only(&catching), &catching);
+    assert_eq!(part.expect("part"), usual);
+    for text in [
+        "null.x",
+        "'é'; function f() { return [1].map(() => { null.z }) } f()",
+        "let a = 1; a();",
+        "function f() { throw new Error('thrown by the page') } f()",
+    ] {
+        let usual = run_usual(text).expect_err("throws");
+        assert_eq!(run_stored(text).expect_err("throws"), usual, "{text}");
+    }
+}
+
+/// A long script without functions does not keep its text, and then its lines are not known.
+#[test]
+fn texts_are_kept_as_usual() {
+    for text in [
+        format!("'{}'; new Error('x').stack", "\\n".repeat(40_000)),
+        format!(
+            "'{}';\nclass A {{ x = new Error('x').stack }} new A().x",
+            "-".repeat(70_000)
+        ),
+        format!(
+            "'{}';\nfunction f() {{ return new Error('x').stack }} f()",
+            "-".repeat(70_000)
+        ),
+    ] {
+        assert_eq!(
+            run_stored(&text).expect("run"),
+            run_usual(&text).expect("run")
+        );
+    }
+}
+
+#[test]
+fn stacks_name_the_functions_and_the_url() {
+    let source = "function a() { return function b() { return (() => new Error('m'))() } } \
+                  a()().stack";
+    let stack = run_stored(source).expect("stack");
+    assert_eq!(stack, run_usual(source).expect("stack"));
+    assert_eq!(stack.matches(URL).count(), 3, "{stack}");
+}
+
+/// Two pages take turns with one file. A template object, a cached lookup or a loaded function
+/// of one must not reach the other.
+#[test]
+fn pages_share_a_file_but_nothing_else() {
+    let text = "var seen = [], name = 0; function f(o) { seen.push((s => s)`t`); return o.x + name } \
+                function g() { return () => f({ y: 0, x: 'y' }) } 0";
+    let file = stored(text);
+    let mut pages = [fresh_vm(), fresh_vm(), fresh_vm()];
+    for vm in &mut pages {
+        run(vm, file.clone(), text).expect("top level");
+    }
+    for round in 0..3 {
+        for (page, vm) in pages.iter_mut().enumerate() {
+            let call = format!(
+                "name = {page}; f({{ x: {round} }}); g()() + seen.length + \
+                                (seen[0] === seen[seen.length - 1])"
+            );
+            let value = vm.eval_source(&call, &mut DefaultHost).expect("call");
+            let expected = format!("y{page}{}true", 2 * round + 2);
+            assert_eq!(text_of(vm, value).expect("text"), expected);
+        }
+    }
+    let threads = [file.clone(), file].map(|file| {
+        std::thread::spawn(move || {
+            let mut vm = fresh_vm();
+            run(&mut vm, file, text).map(|_| vm.stored_counts().scripts)
+        })
+    });
+    for thread in threads {
+        assert_eq!(thread.join().expect("thread"), Ok(1));
+    }
+}
+
+/// The same script twice in one page has functions of its own each time.
+#[test]
+fn a_script_can_run_twice_in_a_page() {
+    let text = "var last; var same = last === f; last = f; function f() { return f`x` } \
+                f = s => s; same + ',' + (last() === last())";
+    let mut vm = fresh_vm();
+    let file = stored(text);
+    for _ in 0..2 {
+        assert_eq!(run(&mut vm, file.clone(), text).expect("run"), "false,true");
+    }
+}
+
+/// Everything that no root names is freed between any two steps. What the loader remembers
+/// across calls has to survive that.
+#[test]
+fn collections_between_calls_free_nothing_in_use() {
+    let source = "var shared = 'a string of the top level'; \
+                  function a() { return shared + ' and a string of functions' + 77n } \
+                  function b() { return (() => 'a string of functions' + 77n + propertyName)() } \
+                  var propertyName = 'v', o = { propertyName: 1, m() { return this.propertyName } }; 0";
+    let mut vm = fresh_vm();
+    vm.pin_bootstrap_atoms();
+    run(&mut vm, stored(source), source).expect("top level");
+    for (call, expected) in [
+        (
+            "a()",
+            "a string of the top level and a string of functions77",
+        ),
+        ("b()", "a string of functions77v"),
+        ("o.m()", "1"),
+        (
+            "a() + b.toString().length",
+            "a string of the top level and a string of functions7778",
+        ),
+    ] {
+        for index in 0..200 {
+            vm.intern(&format!("garbage {index}"));
+        }
+        vm.collect_garbage(&mut DefaultHost);
+        assert!(vm.reclaim_atoms(0) > 0);
+        for index in 0..200 {
+            vm.intern(&format!("reuses the slots {index}"));
+            vm.heap
+                .strings
+                .intern_str(&format!("reuses the slots {index}"));
+        }
+        let value = vm.eval_source(call, &mut DefaultHost).expect(call);
+        assert_eq!(text_of(&mut vm, value).expect(call), expected, "{call}");
+    }
+}
+
+#[test]
+fn a_file_that_does_not_fit_only_costs_time() {
+    let text = "function f() { return () => 'ran' } f()()";
+    let bytes = write(&source(text), WriteOptions::default()).expect("write");
+    let changed = |at: usize| {
+        let mut bytes = bytes.clone();
+        bytes[at] ^= 1;
+        bytes
+    };
+    for (bytes, expected) in [
+        (bytes.clone(), None),
+        (Vec::new(), Some(Refused::Format)),
+        (changed(0), Some(Refused::Format)),
+        (changed(4), Some(Refused::Options)),
+        (changed(8), Some(Refused::Build)),
+        (changed(40), Some(Refused::Source)),
+        (changed(72), Some(Refused::Source)),
+        (bytes[..bytes.len() - 1].to_vec(), Some(Refused::Length)),
+        ([&bytes[..], b"?"].concat(), Some(Refused::Length)),
+    ] {
+        let mut vm = fresh_vm();
+        let file = StoredFile::from_bytes(bytes);
+        assert_eq!(vm.check_stored(&source(text), &file).err(), expected);
+        assert_eq!(
+            run(&mut vm, file, text).expect("run"),
+            "ran",
+            "{expected:?}"
+        );
+        assert!(expected.is_none() || vm.stored_counts().compiled == 0);
+    }
+    // A script that does not compile reports its own error.
+    let error = run(&mut fresh_vm(), stored("1"), "function f( {").expect_err("syntax");
+    assert_eq!(error, run_usual("function f( {").expect_err("syntax"));
+    assert!(write(&source("let a; let a"), WriteOptions::default()).is_err());
+}
+
+/// The first call of a function that was left out compiles the script, and no other call does.
+#[test]
+fn functions_that_were_left_out_are_compiled_once() {
+    let text = "function used(a) { return [a, () => a + 'literal', later] } \
+                function later() { return ['literal', used.name, () => used(1)] } \
+                used(1)[1]()";
+    let ran = |span: Span| text[span.start as usize..].starts_with("function used");
+    let options = WriteOptions {
+        only: Some(&ran),
+        ..WriteOptions::default()
+    };
+    let file = StoredFile::from_bytes(write(&source(text), options).expect("write"));
+    let mut vm = fresh_vm();
+    let chunk = load(&mut vm, file, text).expect("load");
+    vm.execute_chunk(chunk, Value::UNDEFINED, &[], &mut DefaultHost)
+        .expect("run");
+    // The arrow function inside was not in the list.
+    assert_eq!(vm.stored_counts().compiled, 1);
+    let later = vm.intern("later");
+    let later = vm.global_binding(later).expect("later").value;
+    for _ in 0..2 {
+        let value = vm.call_value(later, Value::UNDEFINED, &[], &mut DefaultHost);
+        let value = value.expect("call");
+        let text = text_of(&mut vm, value).expect("text");
+        assert_eq!(text, "literal,used,() => used(1)");
+        assert_eq!(vm.stored_counts().compiled, 1);
+    }
+}
+
+#[test]
+fn proposal_syntax_needs_the_option_on_both_sides() {
+    let text = "function f() { return import.defer('./x').then } 1";
+    assert!(write(&source(text), WriteOptions::default()).is_err());
+    let options = WriteOptions {
+        proposals: true,
+        only: None,
+    };
+    let file = StoredFile::from_bytes(write(&source(text), options).expect("write"));
+    assert_eq!(
+        fresh_vm().check_stored(&source(text), &file),
+        Err(Refused::Options)
+    );
+    let realm = Realm::with_options(RealmOptions::with_proposals());
+    let mut vm = realm.expect("realm").vm;
+    assert_eq!(vm.check_stored(&source(text), &file), Ok(()));
+    assert_eq!(run(&mut vm, file, text).expect("run"), "1");
+}
+
+/// The segment is a table of the test here, and a `memory.init` in Wasm.
+#[test]
+fn a_segment_works_like_bytes() {
+    static FILE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    unsafe extern "C" fn take(to: *mut u8, from: u32, length: u32) {
+        let file = FILE.get().expect("file");
+        let part = &file[from as usize..][..length as usize];
+        // SAFETY: the caller has room for `length` bytes at `to`.
+        unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), to, part.len()) }
+    }
+    let (area, text) = SCRIPTS[0];
+    let write = || write(&source(text), WriteOptions::default()).expect(area);
+    let bytes = FILE.get_or_init(write);
+    // SAFETY: `take` copies from a file of this length and checks the range.
+    let file = unsafe { StoredFile::from_segment(take, bytes.len() as u32) };
+    let mut vm = fresh_vm();
+    assert_eq!(vm.check_stored(&source(text), &file), Ok(()));
+    let result = run(&mut vm, file, text).expect(area);
+    assert_eq!(result, run_usual(text).expect(area));
+}
+
+fn words_of(bytes: &[u8]) -> Vec<u32> {
+    let (words, _) = bytes.as_chunks::<4>();
+    words.iter().map(|&word| u32::from_le_bytes(word)).collect()
+}
+
+/// Calls recognize an implicit constructor by its code, so it must not be a stub.
+#[test]
+fn implicit_constructors_come_with_their_parent() {
+    let text = "class A {} class B extends A {} function long() { return [1, 2, 3, 4] } 0";
+    let bytes = write(&source(text), WriteOptions::default()).expect("write");
+    let header = Header::from_words(&words_of(&bytes[..HEADER_WORDS * 4])).expect("header");
+    let layout = Layout::new(&header.counts);
+    let words = words_of(&bytes[layout.records..layout.upvalues]);
+    let records = words.as_chunks::<RECORD_WORDS>().0.iter();
+    let records: Vec<Record> = records.map(Record::from_words).collect();
+    assert_eq!(records.len(), 4);
+    let derived = crate::compiler::bytecode::ChunkFlags::DERIVED_CTOR;
+    for record in &records[1..] {
+        let long = record.source_span.start as usize == text.find("function").expect("long");
+        assert_eq!(record.has(RECORD_EAGER), !long);
+        assert!(record.flags & derived == 0 || record.code_len == 2);
+    }
+}
+
+#[test]
+fn records_and_headers_survive_their_words() {
+    let words: [u32; RECORD_WORDS] = core::array::from_fn(|index| 0x0123_4567 * (index as u32 + 1));
+    assert_eq!(Record::from_words(&words).to_words(), words);
+    let bytes = write(&source("f('x' + y)"), WriteOptions::default()).expect("write");
+    let words = words_of(&bytes[..HEADER_WORDS * 4]);
+    let header = Header::from_words(&words).expect("header");
+    assert_eq!(header.to_words(), words);
+    assert_eq!(header.build, BUILD);
+    assert_eq!(Layout::new(&header.counts).end, bytes.len());
+}
+
+/// The code of a stub that can still be called, and the script it is in.
+fn stored_places(vm: &Vm) -> usize {
+    vm.stored.places()
+}
+
+fn free_and_reuse(vm: &mut Vm, round: usize) {
+    vm.collect_garbage(&mut DefaultHost);
+    vm.reclaim_atoms(0);
+    for index in 0..100 {
+        let text = format!("reuses the slots {round} {index}");
+        vm.intern(&text);
+        vm.heap.strings.intern_str(&text);
+    }
+}
+
+/// Collections free the chunks of functions that nobody can call and use their numbers again.
+#[test]
+fn scripts_come_and_go_without_mixing_up_their_functions() {
+    let mut vm = fresh_vm();
+    vm.pin_bootstrap_atoms();
+    let mut most = 0;
+    for round in 0..12 {
+        // Another number of functions each time, so that numbers go to other functions.
+        let more: String = (0..round % 5)
+            .map(|n| format!("function extra{n}() {{ return 'extra' + {n} + round{round} }}\n"))
+            .collect();
+        let text = format!(
+            "{more}var kept{round} = (function() {{ var name{round} = 'n{round}';\n\
+             function inner(o) {{ return o.shared + o.own{round} + name{round} }}\n\
+             function fails() {{ return null.shared{round} }}\n\
+             return {{ inner, fails, dead() {{ return () => o.shared }} }} }})();\n\
+             'made {round}'"
+        );
+        let made = run(&mut vm, stored(&text), &text).expect("script");
+        assert_eq!(made, format!("made {round}"));
+        free_and_reuse(&mut vm, round);
+        for old in round.saturating_sub(2)..=round {
+            let call = format!(
+                "kept{old}.inner({{ shared: 's', own{old}: 'o' }}) + (() => {{ try {{ kept{old}.fails() }} \
+                 catch (e) {{ return e.message }} }})()"
+            );
+            let value = vm.eval_source(&call, &mut DefaultHost).expect("call");
+            let text = text_of(&mut vm, value).expect("text");
+            let expected =
+                format!("son{old}Cannot read properties of null (reading 'shared{old}')");
+            assert_eq!(text, expected, "round {round}");
+            free_and_reuse(&mut vm, round);
+        }
+        if round > 2 {
+            let forget = format!(
+                "kept{} = null; {}",
+                round - 3,
+                (0..4)
+                    .map(|n| format!("extra{n} = null; "))
+                    .collect::<String>()
+            );
+            vm.eval_source(&forget, &mut DefaultHost).expect("forget");
+        }
+        free_and_reuse(&mut vm, round);
+        most = most.max(stored_places(&vm));
+    }
+    assert!(most < 8, "{most} scripts are still there");
+    let mut names = String::new();
+    for round in 0..12 {
+        names += &format!("kept{round} = null; ");
+    }
+    vm.eval_source(&names, &mut DefaultHost)
+        .expect("forget all");
+    free_and_reuse(&mut vm, 99);
+    assert_eq!(stored_places(&vm), 0);
+}
+
+/// Both kinds of stubs have a number, but only one of them has an entry in the lazy store.
+#[test]
+fn freed_stubs_leave_the_deferred_functions_of_others_alone() {
+    let mut vm = fresh_vm();
+    vm.enable_lazy_compilation_forced();
+    let deferred =
+        "function a() { return 'a' } function b() { return 'b' } function c() { return 'c' }";
+    vm.eval_source(deferred, &mut DefaultHost)
+        .expect("deferred");
+    let text = "(function(p) { function x() { return p + typeof p } function y() { return [p, x] } \
+                function z() { return { p, y } } return 'done' })()";
+    assert_eq!(run(&mut vm, stored(text), text).expect("run"), "done");
+    let freed = vm.collect_garbage(&mut DefaultHost).chunks_freed;
+    assert!(freed >= 3, "{freed} chunks were freed");
+    let value = vm.eval_source("a() + b() + c()", &mut DefaultHost);
+    assert_eq!(text_of(&mut vm, value.expect("call")).expect("text"), "abc");
+}
+
+/// A young collection only looks at new constants, and a stub is older than the code it gets.
+#[test]
+fn young_collections_keep_the_strings_of_loaded_functions() {
+    let text = "function f(o) { return o.x + ' and a string that only this function has' + 12345678901234567890n } \
+                'top'";
+    let mut vm = fresh_vm();
+    run(&mut vm, stored(text), text).expect("top level");
+    vm.collect_garbage(&mut DefaultHost);
+    for _ in 0..3 {
+        let value = vm
+            .eval_source("f({ x: 1 })", &mut DefaultHost)
+            .expect("call");
+        let text = text_of(&mut vm, value).expect("text");
+        let expected = "1 and a string that only this function has12345678901234567890";
+        assert_eq!(text, expected);
+        vm.collect_young(&mut DefaultHost);
+        for index in 0..50 {
+            vm.heap
+                .strings
+                .intern_str(&format!("reuses the slots {index}"));
+        }
     }
 }

@@ -288,6 +288,32 @@ impl ChunkArena {
         true
     }
 
+    /// Gives a stub the code of its function, which was stored. Like in `replace_lazy_chunk`, its
+    /// number stays, and whatever a call wants to know is worked out again.
+    pub(crate) fn fill_stub(&mut self, id: ChunkId, body: ChunkBody) {
+        let Some(chunk) = self.get_mut(id) else {
+            return;
+        };
+        let before = chunk.bytes();
+        chunk.storage = ChunkStorage::Resident(Box::new(body));
+        chunk.entry = Entry::default();
+        let after = chunk.bytes();
+        self.body_bytes = (self.body_bytes + after).saturating_sub(before);
+        self.renew_constants(id);
+    }
+
+    /// Counts the text of a script whose functions are added later.
+    pub(crate) fn add_text(&mut self, text: &Arc<str>) {
+        self.text_bytes += text.len();
+    }
+
+    /// Has to be called when something other than a chunk drops the text of a script.
+    pub(crate) fn drop_text(&mut self, text: Arc<str>) {
+        if Arc::strong_count(&text) == 1 {
+            self.text_bytes = self.text_bytes.saturating_sub(text.len());
+        }
+    }
+
     /// Assigns `url` to every chunk that was added after `mark`.
     pub fn set_source_url(&mut self, mark: ChunkMark, url: impl Into<Arc<str>>) {
         let url = url.into();

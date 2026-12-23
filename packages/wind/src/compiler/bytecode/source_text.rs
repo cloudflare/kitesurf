@@ -23,7 +23,7 @@ impl Chunk {
 
 /// Script code without functions keeps a source up to this size for the lines in stacks. A
 /// longer one is mostly data, which nothing else needs once it has run.
-const MAX_LONE_SOURCE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_LONE_SOURCE_BYTES: usize = 64 * 1024;
 
 impl ChunkArena {
     /// Records `source` and the function span for resident chunks added after `mark`.
@@ -50,6 +50,6 @@ impl ChunkArena {
     }
 }
 
-fn is_function_text(span: Span) -> bool {
+pub(crate) fn is_function_text(span: Span) -> bool {
     span.end > span.start && span.end != u32::MAX
 }

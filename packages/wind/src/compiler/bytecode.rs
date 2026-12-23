@@ -9,7 +9,7 @@ mod arena;
 pub use arena::{ChunkArena, ChunkMark};
 pub(crate) use arena::trim_list;
 mod constants;
-mod source_text;
+pub(crate) mod source_text;
 mod spans;
 pub use spans::SpanTable;
 pub(crate) use spans::Checkpoint;
@@ -664,11 +664,12 @@ impl ChunkBody {
             .chain(self.ics.iter().map(|ic| ic.atom))
     }
 
-    /// The entry in the lazy store that this stub stands for.
+    /// The entry in the lazy store that this stub stands for. The stub of a stored function has
+    /// none, and another operand.
     /// Once the function is compiled, nothing in the chunk refers to the entry.
     pub(crate) fn lazy_id(&self) -> Option<u32> {
         match self.code[..] {
-            [word, id, ..] if decode_op(word) == Opcode::CompileLazy => Some(id),
+            [word, id, ..] if word == encode_abx(Opcode::CompileLazy, 0, 0) => Some(id),
             _ => None,
         }
     }

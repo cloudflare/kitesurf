@@ -39,6 +39,10 @@ impl Vm {
         if stats.chunks_freed > 0 {
             self.private_names.forget_freed_code(&self.chunks);
         }
+        if self.stored.drop_unused(&mut self.chunks) {
+            let bytes = self.chunks.page_bytes();
+            self.heap.external.set_code_bytes(bytes);
+        }
         stats
     }
 

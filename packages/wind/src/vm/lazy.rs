@@ -113,7 +113,12 @@ pub(super) fn lazy_op(vm: &mut Vm, lazy_id: u32, instr_pc: u32) -> bool {
     let Some(chunk) = vm.top_frame().map(|frame| frame.chunk) else {
         return false;
     };
-    match compile_lazy_at(vm, lazy_id, chunk) {
+    let ready = if crate::stored::is_stub(vm, chunk) {
+        crate::stored::load_function(vm, chunk)
+    } else {
+        compile_lazy_at(vm, lazy_id, chunk)
+    };
+    match ready {
         Ok(()) => {
             super::call::restart_frame(vm);
             true

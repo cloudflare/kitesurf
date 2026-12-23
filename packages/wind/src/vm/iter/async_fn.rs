@@ -332,6 +332,8 @@ pub(crate) fn call_async_fn(
         let message = "closure has no chunk";
         return Err(JsError::new(ErrorKind::InternalError, message));
     };
+    // The registers are cleared before the function starts, and a stub would start it over.
+    crate::stored::ensure_loaded(vm, chunk)?;
     with_roots(vm, |vm| {
         let turn = VmRunGuard::run(vm, |vm| -> Result<Turn, JsError> {
             let callers = vm.frames.len();
