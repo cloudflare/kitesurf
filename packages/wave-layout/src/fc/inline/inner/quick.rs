@@ -1596,17 +1596,23 @@ pub(super) fn segment_events(
     Ok(())
 }
 
-fn after_end_edges(items: &[QItem], from: usize) -> (usize, f32) {
-    let (mut index, mut width) = (from, 0.0);
+/// The item behind the last end edge, the width of the edges before it, and where the gap ends.
+fn edge_gap(items: &[QItem], from: usize) -> (usize, f32, usize) {
+    let (mut last, mut width, mut opened, mut has_opened) = (from, 0.0f32, 0.0f32, false);
     for (at, item) in items.iter().enumerate().skip(from) {
-        if item.kind == Kind::EdgeEnd {
-            width += item.width;
-            index = at + 1;
-        } else {
-            break;
+        match item.kind {
+            Kind::EdgeStart => {
+                opened += item.width;
+                has_opened = true;
+            }
+            Kind::EdgeEnd => {
+                width += opened + item.width;
+                (last, opened, has_opened) = (at + 1, 0.0, false);
+            }
+            _ => return (last, width, at),
         }
     }
-    (index, width)
+    (last, width, items.len())
 }
 
 fn wrap_at_previous_break(
@@ -1666,6 +1672,10 @@ fn break_lines(
     };
     let (mut block, mut count) = (0.0f32, 0u32);
     let (mut lo, mut hi) = (0.0f32, f32::INFINITY);
+    let closing_start = items
+        .iter()
+        .rposition(|item| item.kind != Kind::EdgeEnd)
+        .map_or(0, |at| at + 1);
     let mut index = 0usize;
     while index < items.len() {
         let start = index;
@@ -1674,13 +1684,21 @@ fn break_lines(
         let mut prev_break_after = false;
         let mut last_break: Option<(usize, f32, f32, f32, bool)> = None;
         let mut open_edge: Option<(usize, f32, f32)> = None;
+        let mut gap = (0usize, 0.0f32, 0usize);
+        let mut content_break: Option<(usize, f32, f32, f32, bool)> = None;
+        let mut has_opened = false;
         let mut plan_height = strut_height.max(0.0);
         let first_indent = if count == 0 { indent } else { 0.0 };
         while index < items.len() {
             let item = &items[index];
             let width = item.width;
             let is_break = item.kind == Kind::Break;
-            let hangs = tail > 0.0 && item.kind == Kind::EdgeEnd;
+            if matches!(item.kind, Kind::EdgeStart | Kind::EdgeEnd) && index >= gap.2 {
+                gap = edge_gap(items, index);
+            }
+            let hangs = tail > 0.0
+                && matches!(item.kind, Kind::EdgeStart | Kind::EdgeEnd)
+                && index < gap.0;
             let trailing_break = if hangs || is_break {
                 tail
             } else {
@@ -1688,23 +1706,24 @@ fn break_lines(
             };
             let threshold = used + width - trailing_break + first_indent - FIT_SLACK;
             let over = wrap
-                && !(hangs && after_end_edges(items, index).0 < items.len())
+                && !(hangs && gap.0 < items.len())
                 && threshold > inline;
             if wrap && shown && index > start && over {
-                if prev_break_after {
-                    if let Some((open_index, _, open_height)) = open_edge {
-                        index = open_index;
-                        plan_height = open_height;
-                    }
+                let closes_content = item.kind == Kind::EdgeEnd && !has_opened;
+                if prev_break_after && !closes_content {
+                    let (at, open_height) = open_edge.map_or((index, plan_height), |(i, _, h)| (i, h));
+                    index = edge_gap(items, at).0;
+                    plan_height = open_height;
                     if threshold < hi {
                         hi = threshold;
                     }
                     break;
                 }
+                let previous = if closes_content { content_break } else { last_break };
                 if let Some((brk_index, _, _, brk_height, brk_shown)) =
-                    wrap_at_previous_break(last_break, start, index)
+                    wrap_at_previous_break(previous, start, index)
                 {
-                    let (next_index, _) = after_end_edges(items, brk_index);
+                    let (next_index, _, _) = edge_gap(items, brk_index);
                     index = next_index;
                     plan_height = brk_height;
                     shown = brk_shown;
@@ -1717,6 +1736,7 @@ fn break_lines(
             if wrap && !over && threshold > lo {
                 lo = threshold;
             }
+            has_opened |= item.kind == Kind::EdgeStart;
             match item.kind {
                 Kind::EdgeStart if prev_break_after => {
                     open_edge.get_or_insert((index, used, plan_height));
@@ -1730,9 +1750,12 @@ fn break_lines(
             }
             shown |= item.visible;
             if item.kind == Kind::Text {
+                if !(item.trailing > 0.0 && item.trailing >= width) {
+                    content_break = last_break;
+                    has_opened = false;
+                }
                 tail = item.trailing;
-                let last = after_end_edges(items, index + 1).0;
-                let closes = tail > 0.0 && last > index + 1 && last == items.len();
+                let closes = tail > 0.0 && index + 1 < items.len() && index + 1 >= closing_start;
                 prev_break_after = wrap && item.break_after && !closes;
                 if prev_break_after {
                     last_break = Some((index + 1, used, tail, plan_height, shown));
