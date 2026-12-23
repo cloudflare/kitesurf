@@ -150,7 +150,9 @@ pub(super) struct TableScratch {
     cell_width: Vec<f32>,
     cell_rect: Vec<PhysicalRect>,
     offsets: Vec<(f32, f32)>,
-    row_cells: Vec<Vec<usize>>,
+    row_start: Vec<usize>,
+    row_order: Vec<usize>,
+    row_fill: Vec<usize>,
     spanning: Vec<usize>,
     singles: Vec<usize>,
     caption_rects: Vec<PhysicalRect>,
@@ -173,7 +175,9 @@ impl Default for TableScratch {
             cell_width: Vec::new(),
             cell_rect: Vec::new(),
             offsets: Vec::new(),
-            row_cells: Vec::new(),
+            row_start: Vec::new(),
+            row_order: Vec::new(),
+            row_fill: Vec::new(),
             spanning: Vec::new(),
             singles: Vec::new(),
             caption_rects: Vec::new(),
@@ -304,7 +308,9 @@ pub(super) fn layout(
         cell_width,
         cell_rect,
         offsets,
-        row_cells,
+        row_start,
+        row_order,
+        row_fill,
         spanning,
         singles,
         caption_rects,
@@ -432,18 +438,29 @@ pub(super) fn layout(
     natural.resize(input.cells.len(), 0.0);
     first.clear();
     first.resize(input.cells.len(), None);
-    row_cells.clear();
-    row_cells.resize_with(nrows, Vec::new);
-    for list in row_cells.iter_mut() {
-        list.clear();
+    // The cells of each row in one flat list: row_start[r]..row_start[r + 1].
+    row_start.clear();
+    row_start.resize(nrows + 1, 0);
+    for cell in input.cells {
+        if cell.row < nrows {
+            row_start[cell.row + 1] += 1;
+        }
     }
+    for r in 0..nrows {
+        row_start[r + 1] += row_start[r];
+    }
+    row_order.clear();
+    row_order.resize(row_start[nrows], 0);
+    row_fill.clear();
+    row_fill.extend_from_slice(&row_start[..nrows]);
     for (idx, cell) in input.cells.iter().enumerate() {
         if cell.row < nrows {
-            row_cells[cell.row].push(idx);
+            row_order[row_fill[cell.row]] = idx;
+            row_fill[cell.row] += 1;
         }
     }
     for row_idx in 0..nrows {
-        for &idx in &row_cells[row_idx] {
+        for &idx in &row_order[row_start[row_idx]..row_start[row_idx + 1]] {
             let cell = input.cells[idx];
             let size = sizes.at(cell.item, cell_width[idx], None);
             out.questions[1] += 1;
@@ -700,13 +717,13 @@ pub(super) fn layout(
     // The baseline of the table comes from the first row that holds a cell.
     let mut table_baseline: Option<f32> = None;
     for r in 0..nrows {
-        if row_cells[r].is_empty() {
+        if row_start[r] == row_start[r + 1] {
             continue;
         }
         let (mut row_baseline, mut has_baseline) = (0.0f32, false);
         let mut first_block: Option<f32> = None;
         let mut content_end: Option<f32> = None;
-        for &idx in &row_cells[r] {
+        for &idx in &row_order[row_start[r]..row_start[r + 1]] {
             let cell = input.cells[idx];
             let block = cell_rect[idx].y;
             first_block = Some(first_block.map_or(block, |old| old.min(block)));

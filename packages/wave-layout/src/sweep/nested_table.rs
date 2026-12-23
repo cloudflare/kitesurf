@@ -6,7 +6,7 @@
 //! captions are asked through `Items::answer`; rows and groups get records of their own from the
 //! kernel's rectangles. The records are written in one pass in document order by `emit`.
 
-use super::{Adapter, Child, ItemSize, Items, Nested};
+use super::{Adapter, Child, Given, ItemSize, Items, Nested};
 use crate::box_tree::BoxTree;
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::table::{edges, padding_edges, table_edges, CellPlan, Run};
@@ -28,6 +28,7 @@ pub(super) struct Scratch {
     last: Vec<Option<Question>>,
     /// The height of each item from its question without a block size, for vertical-align.
     natural: Vec<f32>,
+    emit: Emit,
     chosen: Option<f32>,
     refused: Option<&'static str>,
 }
@@ -36,6 +37,21 @@ pub(super) struct Scratch {
 struct Question {
     inline: f32,
     block: Option<f32>,
+    /// The trial answer is the final one, so the last pass asks nothing of the item.
+    settled: bool,
+}
+
+/// The lists that emit and cell_shifts fill, kept between tables.
+#[derive(Default)]
+struct Emit {
+    order: Vec<usize>,
+    index: Vec<u32>,
+    ends: Vec<u32>,
+    rows_of: Vec<usize>,
+    shifts: Vec<f32>,
+    baseline_of: Vec<f32>,
+    row_baseline: Vec<f32>,
+    borders: Vec<(u32, PhysicalEdges)>,
 }
 
 struct Questions<'s, 'i, 'a, 'r> {
@@ -107,15 +123,18 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
 
     fn at(&mut self, item: usize, inline: f32, block: Option<f32>) -> KernelSize {
         let space = self.leaf(item, inline);
-        let (_, padding, border, _) = self.edges(item);
+        let (id, padding, border, _) = self.edges(item);
         let inset = padding[1] + padding[3] + border[1] + border[3];
-        let answer = self
-            .items
-            .answer(item, (inline - inset).max(0.0), block, &space, false);
+        let content = (inline - inset).max(0.0);
+        let given = Given::new(id, &space, content, block);
+        let answer = self.items.answer(item, content, block, &space, false);
         if block.is_none() {
             self.natural[item] = answer.size.block;
         }
-        self.last[item] = Some(Question { inline, block });
+        let settled = self.items.live[item]
+            .as_ref()
+            .is_some_and(|live| live.complete && live.given == given);
+        self.last[item] = Some(Question { inline, block, settled });
         KernelSize {
             block: answer.size.block,
             first_baseline: answer.size.first,
@@ -219,6 +238,9 @@ impl Adapter for Scratch {
         // Final placement of the cells and captions: the same question, now with its records.
         for (i, question) in self.last.iter().enumerate() {
             let Some(question) = question else { continue };
+            if question.settled {
+                continue;
+            }
             let (id, padding, border, force_content) = if i < parts.cells.len() {
                 let laid = &laid[i];
                 (
@@ -255,7 +277,7 @@ impl Adapter for Scratch {
             let content = (question.inline - inset).max(0.0);
             items.answer(i, content, question.block, &space, true);
         }
-        emit(items, &parts, &self.out, &laid, &self.natural);
+        emit(items, &parts, &self.out, &laid, &self.natural, &mut self.emit);
         self.chosen = Some(self.out.inline_size);
         self.parts = Some(parts);
         Some(ItemSize {
@@ -274,19 +296,26 @@ fn emit(
     out: &TableOut,
     laid: &[CellPlan],
     natural: &[f32],
+    scratch: &mut Emit,
 ) {
     let start = items.start;
     let table = items.parent;
     let children = items.children;
     let live: &[Option<Nested>] = items.live;
-    let shifts = cell_shifts(items, parts, laid, out, natural);
+    cell_shifts(items, parts, laid, out, natural, scratch);
     let sweep = &mut *items.sweep;
-    let mut order: Vec<usize> = (0..parts.items.len()).collect();
+    let order = &mut scratch.order;
+    order.clear();
+    order.extend(0..parts.items.len());
     order.sort_by_key(|&i| parts.order[i]);
     let table_node = sweep.records.blocks.get(table).map(|b| b.node);
     let rects = &out.rects;
-    let mut index = vec![u32::MAX; parts.items.len()];
-    let mut ends = vec![0u32; parts.items.len()];
+    let index = &mut scratch.index;
+    index.clear();
+    index.resize(parts.items.len(), u32::MAX);
+    let ends = &mut scratch.ends;
+    ends.clear();
+    ends.resize(parts.items.len(), 0);
     let mut sorted = std::mem::take(&mut sweep.work.sorted);
     sorted.blocks.clear();
     sorted.paragraphs.clear();
@@ -294,8 +323,10 @@ fn emit(
     sorted.atomic_ranges.clear();
     sorted.positioned.clear();
     sorted.borders.clear();
-    let mut rows_of = vec![usize::MAX; parts.items.len()];
-    for &i in &order {
+    let rows_of = &mut scratch.rows_of;
+    rows_of.clear();
+    rows_of.resize(parts.items.len(), usize::MAX);
+    for &i in order.iter() {
         let rect = rects.get(i).copied().unwrap_or_default();
         let kind = parts.kinds[i];
         if matches!(kind, Kind::Row | Kind::Group) {
@@ -359,7 +390,7 @@ fn emit(
         if kind == Kind::Cell && parts.collapsed.is_some() {
             if let Some(plan) = laid.get(i) {
                 let b = plan.border;
-                sorted.borders.insert(
+                scratch.borders.push((
                     base,
                     PhysicalEdges {
                         top: b[0],
@@ -367,7 +398,7 @@ fn emit(
                         bottom: b[2],
                         left: b[3],
                     },
-                );
+                ));
             }
         }
         let (parent, origin) = if kind == Kind::Cell {
@@ -387,7 +418,7 @@ fn emit(
         } else {
             (table, PhysicalRect::default())
         };
-        let shift_y = shifts.get(i).copied().unwrap_or(0.0);
+        let shift_y = scratch.shifts.get(i).copied().unwrap_or(0.0);
         let range = (live.end.block - live.start.block) as usize;
         if let Some(root) = sorted.blocks.get_mut(at) {
             root.parent = parent;
@@ -465,7 +496,7 @@ fn emit(
         .atomic_ranges
         .append(&mut sorted.atomic_ranges);
     sweep.records.positioned.append(&mut sorted.positioned);
-    for (id, border) in sorted.borders.drain() {
+    for (id, border) in scratch.borders.drain(..) {
         sweep.records.borders.insert(id, border);
     }
     sweep.work.sorted = sorted;
@@ -478,10 +509,17 @@ fn cell_shifts(
     laid: &[CellPlan],
     out: &TableOut,
     natural: &[f32],
-) -> Vec<f32> {
-    let mut shifts = vec![0.0f32; parts.items.len()];
-    let mut baseline_of = vec![0.0f32; parts.items.len()];
-    let mut row_baseline: Vec<f32> = Vec::new();
+    scratch: &mut Emit,
+) {
+    let count = parts.items.len();
+    let shifts = &mut scratch.shifts;
+    shifts.clear();
+    shifts.resize(count, 0.0);
+    let baseline_of = &mut scratch.baseline_of;
+    baseline_of.clear();
+    baseline_of.resize(count, 0.0);
+    let row_baseline = &mut scratch.row_baseline;
+    row_baseline.clear();
     for cell in &parts.cells {
         let Some(live) = items.live[cell.item].as_ref() else {
             continue;
@@ -551,5 +589,4 @@ fn cell_shifts(
             shifts[cell.item] = row_baseline[cell.row] - baseline_of[cell.item];
         }
     }
-    shifts
 }
