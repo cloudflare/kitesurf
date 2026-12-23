@@ -131,3 +131,27 @@ fn animated_iframe_subdocument_advances_without_parent_damage() {
         "a finished child animation must let the parent go idle"
     );
 }
+
+#[test]
+fn iframe_bitmap_replacing_a_subdocument_leaves_no_stale_node() {
+    crate::style::cssom::init_style_prefs();
+    for replace_with_bitmap in [true, false] {
+        let dom = DomHandle::new(IFRAME_HTML, "https://test.example/");
+        let iframe = dom.query_selector("iframe").expect("iframe exists");
+        {
+            let doc = dom.doc.borrow();
+            let node = doc
+                .query_selector("iframe")
+                .unwrap()
+                .expect("iframe exists");
+            assert!(doc.subdoc(node).is_some(), "iframe subdocument loaded");
+        }
+        if replace_with_bitmap {
+            let red = [255, 0, 0, 255].repeat(2);
+            assert_eq!(dom.set_iframe_image(iframe, 2, 1, &red), 1);
+        }
+        assert!(dom.drop_node(iframe));
+        let mut doc = dom.doc.borrow_mut();
+        doc.resolve(0.5);
+    }
+}
