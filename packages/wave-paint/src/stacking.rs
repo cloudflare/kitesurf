@@ -19,6 +19,9 @@ use wave_layout::{BoxId, FragmentId};
 use crate::borders_shadows::CornerRadius;
 use crate::box_styles::BoxStyles;
 
+mod child_index;
+use child_index::ChildIndex;
+
 /// Paint phase within one stacking context.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PaintPhase {
@@ -177,208 +180,6 @@ pub struct PlanStyleCache {
     index: Option<ChildIndex>,
 }
 
-const INDEX_CHILD_THRESHOLD: usize = 4;
-
-#[derive(Clone, Copy)]
-struct ChildSpan {
-    id: FragmentId,
-    top: f32,
-    bottom: f32,
-}
-
-/// Children of one parent with prefix max bottom and suffix min top for a band range.
-struct ParentIndex {
-    spans: Vec<ChildSpan>,
-    prefix_max_bottom: Vec<f32>,
-    suffix_min_top: Vec<f32>,
-}
-
-impl ParentIndex {
-    fn range(&self, top: f32, bottom: f32) -> Option<(usize, usize)> {
-        let n = self.spans.len();
-        let lo = self.prefix_max_bottom.partition_point(|&value| value < top);
-        if lo >= n {
-            return None;
-        }
-        let hi = self
-            .suffix_min_top
-            .partition_point(|&value| value <= bottom);
-        (lo < hi).then_some((lo, hi - 1))
-    }
-}
-
-#[derive(Default)]
-struct ChildIndex {
-    parents: FxHashMap<FragmentId, ParentIndex>,
-}
-
-#[derive(Clone, Copy)]
-struct SubtreeBound {
-    top: f32,
-    bottom: f32,
-    unbounded: bool,
-}
-
-impl Default for SubtreeBound {
-    fn default() -> Self {
-        Self {
-            top: f32::INFINITY,
-            bottom: f32::NEG_INFINITY,
-            unbounded: false,
-        }
-    }
-}
-
-fn style_reaches_out(
-    styles: Option<BoxStyles<'_>>,
-    tree: &FragmentTree,
-    fragment: &Fragment,
-) -> bool {
-    let Some(styles) = styles else {
-        return false;
-    };
-    styles
-        .with_style(tree, fragment, |cv| {
-            compute_style_facts(cv, fragment.is_positioned(), fragment.clips_overflow())
-                & FACT_REACHES_OUT
-                != 0
-        })
-        .unwrap_or(false)
-}
-
-fn build_child_index(
-    tree: &FragmentTree,
-    styles: Option<BoxStyles<'_>>,
-    scroll: &ScrollState,
-) -> ChildIndex {
-    let mut index = ChildIndex::default();
-    let Some(root) = tree.root() else {
-        return index;
-    };
-    let mut order = Vec::new();
-    let mut bounds: Vec<SubtreeBound> = Vec::new();
-    let mut abs_y: Vec<f32> = Vec::new();
-    let mut stack = vec![(root, tree.get(root).map_or(0.0, |f| f.border_rect.y), false)];
-    while let Some((id, y, ancestor_transformed)) = stack.pop() {
-        let Some(fragment) = tree.get(id) else {
-            continue;
-        };
-        let transformed = tree.transform(id).is_some();
-        let moving = transformed
-            || fragment.is_fixed_position()
-            || matches!(fragment.payload(), FragmentPayload::Sticky(_));
-        let reach = style_reaches_out(styles, tree, fragment);
-        let ink = fragment.ink_overflow(tree);
-        let (dx, dy, width, height) = if ink.width <= 0.0 || ink.height <= 0.0 {
-            (
-                0.0,
-                0.0,
-                fragment.border_rect.width,
-                fragment.border_rect.height,
-            )
-        } else if ink == fragment.border_rect {
-            (0.0, 0.0, ink.width, ink.height)
-        } else {
-            (ink.x, ink.y, ink.width, ink.height)
-        };
-        let finite = dx.is_finite() && dy.is_finite() && width.is_finite() && height.is_finite();
-        let bound = if ancestor_transformed || moving || reach || !finite {
-            SubtreeBound {
-                top: f32::NEG_INFINITY,
-                bottom: f32::INFINITY,
-                unbounded: true,
-            }
-        } else {
-            SubtreeBound {
-                top: y + dy,
-                bottom: y + dy + height,
-                unbounded: false,
-            }
-        };
-        *dense_slot(&mut bounds, id.index() as usize) = bound;
-        *dense_slot(&mut abs_y, id.index() as usize) = y;
-        order.push(id);
-        let child_transformed = ancestor_transformed || transformed;
-        for child in tree.children(id) {
-            let child_y = y + tree.get(child).map_or(0.0, |f| f.border_rect.y);
-            stack.push((child, child_y, child_transformed));
-        }
-    }
-    for &id in order.iter().rev() {
-        let Some(parent) = tree.get(id).and_then(|f| f.parent) else {
-            continue;
-        };
-        let child = bounds[id.index() as usize];
-        let slot = dense_slot(&mut bounds, parent.index() as usize);
-        if child.unbounded {
-            slot.unbounded = true;
-            slot.top = f32::NEG_INFINITY;
-            slot.bottom = f32::INFINITY;
-        } else if !slot.unbounded {
-            slot.top = slot.top.min(child.top);
-            slot.bottom = slot.bottom.max(child.bottom);
-        }
-    }
-    for &parent in &order {
-        let Some(parent_fragment) = tree.get(parent) else {
-            continue;
-        };
-        if parent_fragment.first_child.is_none() {
-            continue;
-        }
-        let spans: Vec<FragmentId> = tree.children(parent).collect();
-        if spans.len() < INDEX_CHILD_THRESHOLD {
-            continue;
-        }
-        let parent_y = abs_y[parent.index() as usize];
-        let parent_scroll = if parent_fragment.clips_overflow() && Some(parent) != tree.root() {
-            scroll.get(parent).y
-        } else {
-            0.0
-        };
-        let spans: Vec<ChildSpan> = spans
-            .into_iter()
-            .map(|child| {
-                let bound = bounds[child.index() as usize];
-                if bound.unbounded {
-                    ChildSpan {
-                        id: child,
-                        top: f32::NEG_INFINITY,
-                        bottom: f32::INFINITY,
-                    }
-                } else {
-                    ChildSpan {
-                        id: child,
-                        top: bound.top - parent_y - parent_scroll,
-                        bottom: bound.bottom - parent_y - parent_scroll,
-                    }
-                }
-            })
-            .collect();
-        let mut prefix_max_bottom = Vec::with_capacity(spans.len());
-        let mut max_bottom = f32::NEG_INFINITY;
-        for span in &spans {
-            max_bottom = max_bottom.max(span.bottom);
-            prefix_max_bottom.push(max_bottom);
-        }
-        let mut suffix_min_top = vec![f32::INFINITY; spans.len()];
-        let mut min_top = f32::INFINITY;
-        for (slot, span) in spans.iter().enumerate().rev() {
-            min_top = min_top.min(span.top);
-            suffix_min_top[slot] = min_top;
-        }
-        index.parents.insert(
-            parent,
-            ParentIndex {
-                spans,
-                prefix_max_bottom,
-                suffix_min_top,
-            },
-        );
-    }
-    index
-}
-
 /// Build a stacking plan while reusing style facts from earlier pages of the same layout.
 pub fn build_stacking_plan_with_elliptical_radii_cached(
     tree: &FragmentTree,
@@ -415,7 +216,8 @@ fn build_stacking_plan_with_context(
     let mut cache = cache;
     if let Some(cache) = &mut cache {
         if cache.index.is_none() {
-            cache.index = Some(build_child_index(tree, styles, scroll));
+            let index = ChildIndex::build(tree, styles, scroll, cache);
+            cache.index = Some(index);
         }
     }
     let mut builder = PlanBuilder::new(
@@ -451,6 +253,8 @@ const MAX_STACKING_SCRATCH_DEPTH: usize = 16;
 const CORNER_EPSILON: f32 = 1e-4;
 /// Far enough past any viewport that an unclipped axis never clips.
 const UNCLIPPED_REACH: f32 = 1.0e6;
+/// Painting snaps origins and clip edges to pixels, and sums them in another order.
+const CHILD_BAND_SLACK: f32 = 2.0;
 
 fn near(a: f32, b: f32) -> bool {
     (a - b).abs() <= CORNER_EPSILON
@@ -1624,12 +1428,12 @@ impl<'a> PlanBuilder<'a> {
             .and_then(|cache| cache.index.as_ref())
             .and_then(|index| index.parents.get(&parent_id));
         if let Some(index) = index {
-            let top = self.viewport_clip.y - parent_origin.y;
-            let bottom = top + self.viewport_clip.height;
+            let top = self.viewport_clip.y - parent_origin.y - CHILD_BAND_SLACK;
+            let bottom = top + self.viewport_clip.height + CHILD_BAND_SLACK * 2.0;
             if let Some((lo, hi)) = index.range(top, bottom) {
                 for slot in (lo..=hi).rev() {
                     let mut item = template;
-                    item.id = index.spans[slot].id;
+                    item.id = index.spans[slot].0;
                     item.siblings_pushed = true;
                     pending.push(item);
                 }
