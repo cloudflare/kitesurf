@@ -605,7 +605,7 @@ fn object_define_property(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Val
     let target = arg(args, 0);
     let id = require_object(target, "Object.defineProperty called on non-object")?;
     let (key, desc) = (key_kind(vm, host, arg(args, 1))?, to_desc(vm, host, arg(args, 2))?);
-    if !define_own(vm, host, id, key, &desc)? { return Err(define_error(vm, host, id, key)?); }
+    if !define_fast(vm, host, id, key, &desc)? { return Err(define_error(vm, host, id, key)?); }
     Ok(target)
 }
 fn object_define_properties(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
@@ -1019,7 +1019,7 @@ pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 mod copy;
 mod descriptor;
 use copy::{assign, collect_kinds};
-use descriptor::{entry_object, to_desc};
+use descriptor::{define_fast, entry_object, to_desc};
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
     element_value, Desc, KeyKind, add_accessor, add_method, builtin_tag, define_accessor,
