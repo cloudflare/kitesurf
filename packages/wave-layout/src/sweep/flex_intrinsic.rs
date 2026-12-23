@@ -37,16 +37,14 @@ impl Container<'_> {
             FlexDirection::Row | FlexDirection::RowReverse
         );
         let vertical = style.writing_mode.is_vertical();
-        let reads_basis = space.pct_inline.is_none();
         let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
         let gap_style = if is_row {
             style.column_gap
         } else {
             style.row_gap
         };
-        if reads_basis
-            && (!matches!(gap_style, LengthPct::Px(_))
-                || style.padding.iter().any(|v| !matches!(v, LengthPct::Px(_))))
+        if !matches!(gap_style, LengthPct::Px(_))
+            || style.padding.iter().any(|v| !matches!(v, LengthPct::Px(_)))
         {
             *reads = true;
         }
@@ -107,13 +105,12 @@ impl Container<'_> {
                 } else {
                     (s.width, s.min_width, s.max_width)
                 };
-                if reads_basis
-                    && (s.padding.iter().any(|v| !matches!(v, LengthPct::Px(_)))
-                        || s.margin.iter().any(|v| v.has_percentage())
-                        || s.flex_basis.has_percentage()
-                        || child_inline.has_percentage()
-                        || child_min.has_percentage()
-                        || child_max.has_percentage())
+                if s.padding.iter().any(|v| !matches!(v, LengthPct::Px(_)))
+                    || s.margin.iter().any(|v| v.has_percentage())
+                    || s.flex_basis.has_percentage()
+                    || child_inline.has_percentage()
+                    || child_min.has_percentage()
+                    || child_max.has_percentage()
                 {
                     *reads = true;
                 }

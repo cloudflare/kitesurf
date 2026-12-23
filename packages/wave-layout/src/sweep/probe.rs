@@ -209,6 +209,7 @@ impl SweepProbe {
             }
             width_store.retain(|node| !marked_below(doc, node, marks, &node_index));
         }
+        width_store.counted = counted;
         width_store.reset_stats();
         self.kept.start(
             if can_keep { last } else { Records::default() },
@@ -320,7 +321,7 @@ impl SweepProbe {
         format!(
             "{{\"hash\":\"{:016x}\",\"ownParagraphs\":{own},\"ownLines\":{lines},\"blocks\":{},\"paragraphs\":{},\"blockBytes\":{},\
              \"paragraphBytes\":{},\"skipped\":{},\"equalInputs\":{},\"keptHits\":{},\"keptAsked\":{},\"keptMiss\":{miss},\
-             \"widthBytes\":{},\"widthHits\":{},\"widthMisses\":{},\"stops\":{},\"stateBytes\":{},\
+             \"widthBytes\":{},\"widthHits\":{},\"widthMisses\":{},\"widthRefusals\":{},\"stops\":{},\"stateBytes\":{},\
              \"sizes\":[{},{},{}],\"work\":{}}}",
             hash,
             self.records.blocks.len(),
@@ -334,6 +335,7 @@ impl SweepProbe {
             self.width_store.bytes(),
             self.width_store.hits,
             self.width_store.misses,
+            self.width_store.refusals_json(),
             self.stops,
             self.state_bytes,
             size_of::<BlockRecord>(),
@@ -635,12 +637,7 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
 }
 
 /// How many blocks the old engine still lays out in a box, and what kind of box it is.
-fn hidden_below(
-    doc: &Document,
-    old: OldPage<'_>,
-    id: FragmentId,
-    node: NodeId,
-) -> (usize, String) {
+fn hidden_below(doc: &Document, old: OldPage<'_>, id: FragmentId, node: NodeId) -> (usize, String) {
     let Some(root) = old.fragments.get(id).map(|fragment| fragment.box_id) else {
         return (0, String::new());
     };

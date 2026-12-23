@@ -10,7 +10,7 @@ use std::mem::size_of;
 use wave_dom::NodeId;
 use wave_text::font_choice::fnv1a;
 
-use super::intrinsic::Reason;
+use super::intrinsic::{Reason, REASONS};
 use super::record::Chunks;
 use crate::context::ConstraintSpace;
 use crate::fc::LayoutCtx;
@@ -32,13 +32,29 @@ struct Entry {
 const _: () = assert!(size_of::<Entry>() == 24);
 
 /// Widths by node. At most two entries are kept per node: the newest and one older answer.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct WidthStore {
     entries: Chunks<Entry>,
     index: Vec<u32>,
     used: usize,
     pub(super) hits: u32,
     pub(super) misses: u32,
+    pub(super) counted: bool,
+    refusals: [u32; 9 * 16],
+}
+
+impl Default for WidthStore {
+    fn default() -> Self {
+        Self {
+            entries: Chunks::default(),
+            index: Vec::new(),
+            used: 0,
+            hits: 0,
+            misses: 0,
+            counted: false,
+            refusals: [0; 9 * 16],
+        }
+    }
 }
 
 fn home(node: u32, mask: usize) -> usize {
@@ -69,6 +85,44 @@ impl WidthStore {
     pub(super) fn reset_stats(&mut self) {
         self.hits = 0;
         self.misses = 0;
+        if self.counted {
+            self.refusals = [0; 9 * 16];
+        }
+    }
+
+    pub(super) fn note_refusal(&mut self, kind: u8, reason: Reason) {
+        if self.counted {
+            self.refusals[kind as usize * 16 + reason as usize] += 1;
+        }
+    }
+
+    pub(super) fn refusals_json(&self) -> String {
+        const KINDS: [&str; 9] = [
+            "Block",
+            "Flex",
+            "Grid",
+            "Table",
+            "InlineBlock",
+            "Replaced",
+            "Inline",
+            "Other",
+            "Cell",
+        ];
+        let mut out = String::from("{");
+        for (kind, chunk) in self.refusals.chunks(16).enumerate() {
+            for (index, &count) in chunk.iter().enumerate() {
+                if count == 0 {
+                    continue;
+                }
+                let reason = REASONS.get(index).map_or("?", |(_, name)| *name);
+                if out.len() > 1 {
+                    out.push(',');
+                }
+                out.push_str(&format!("\"{}:{}\":{}", KINDS[kind], reason, count));
+            }
+        }
+        out.push('}');
+        out
     }
 
     pub(super) fn bytes(&self) -> usize {

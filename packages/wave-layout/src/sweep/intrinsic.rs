@@ -22,7 +22,7 @@ use crate::context::ConstraintSpace;
 use crate::fc::block::{
     beside_floats_of, explicit_block_size, finalize_intrinsic, intrinsic_block_basis, is_oof,
     logical_block_extent, logical_inline_extent, ratio_border_box, ratio_inline_from_block,
-    reproject_space, resolve_edges, IntrinsicAccum,
+    reproject_space, resolve_edges, style_uses_room, IntrinsicAccum,
 };
 use crate::fc::inline::{computed_unicode_bidi, LineFinder, Lines, Piece, WidthsRequest};
 use crate::geometry::{Direction, IntrinsicSizes, WritingMode};
@@ -82,7 +82,13 @@ pub(super) const REASONS: [(Reason, &str); 16] = [
 pub(super) type SpaceKey = [u32; 8];
 
 pub(super) fn space_key(space: &ConstraintSpace, width: bool) -> SpaceKey {
-    let bits = |value: Option<f32>| value.map_or(u32::MAX, f32::to_bits);
+    let bits = |value: Option<f32>| {
+        if width {
+            value.map_or(u32::MAX, f32::to_bits)
+        } else {
+            u32::MAX
+        }
+    };
     [
         bits(space.pct_inline),
         if width {
@@ -92,7 +98,7 @@ pub(super) fn space_key(space: &ConstraintSpace, width: bool) -> SpaceKey {
         },
         bits(space.pct_block),
         bits(space.fixed_block),
-        u32::from(space.definite_block) | (u32::from(space.ignore_preferred_inline) << 1),
+        u32::from(width && space.definite_block) | (u32::from(space.ignore_preferred_inline) << 1),
         space.writing_mode as u32,
         u32::from(space.direction == Direction::Rtl),
         u32::from(space.quirks_mode),
@@ -408,11 +414,8 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         if self.depth >= MAX_DEPTH {
             return Err(Reason::Depth);
         }
-        let style_hash = self
-            .doc
-            .element(node)
-            .and_then(|el| self.styles.of(el))
-            .map(|id| self.styles.get(id).hash);
+        let style_id = self.doc.element(node).and_then(|el| self.styles.of(el));
+        let style_hash = style_id.map(|id| self.styles.get(id).hash);
         if let Some(style_hash) = style_hash {
             let free = width_store::own_key(node, space, style_hash, false);
             if let Some(result) = self.cache.get(node, free) {
@@ -430,6 +433,10 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         let saved = self.reads_room;
         self.reads_room = false;
         let result = self.compute(node, space);
+        if let (Err(reason), Some(id)) = (&result, style_id) {
+            let kind = refusal_kind(self.doc, self.styles, node, id);
+            self.cache.note_refusal(kind, *reason);
+        }
         let read = self.reads_room;
         self.reads_room = saved || read;
         if let (Some(style_hash), Ok(_)) = (style_hash, &result) {
@@ -784,7 +791,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         pieces.extend_from_slice(end);
         let breaks_word =
             self.styles.get(block.style_id).style.overflow_wrap == OverflowWrap::BreakWord;
-        if breaks_word && block.child_space.pct_inline.is_none() {
+        if breaks_word {
             self.reads_room = true;
         }
         let mut atomic_space = block.child_space.clone();
@@ -924,6 +931,9 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
     fn compute(&mut self, node: NodeId, space: &ConstraintSpace) -> Result<IntrinsicSizes, Reason> {
         let el = self.doc.element(node).ok_or(Reason::Unsupported)?;
         let style_id = self.styles.of(el).ok_or(Reason::Missing)?;
+        if style_uses_room(&self.styles.get(style_id).style) {
+            self.reads_room = true;
+        }
         if self.styles.has_first_styles(node) {
             return Err(Reason::Generated);
         }
@@ -1206,6 +1216,21 @@ impl super::flex_intrinsic::Items for FlexItems<'_, '_, '_, '_, '_, '_> {
         let node = self.nodes[item];
         let sizes = self.walk.nested(node, space)?;
         Ok((sizes.min_content, sizes.max_content))
+    }
+}
+
+fn refusal_kind(doc: &Document, styles: &Styles<'_>, node: NodeId, style_id: u32) -> u8 {
+    if doc.element(node).is_some_and(is_replaced_tag) {
+        return 5;
+    }
+    match styles.get(style_id).style.display {
+        DisplayMode::Block | DisplayMode::FlowRoot | DisplayMode::ListItem => 0,
+        DisplayMode::Flex | DisplayMode::InlineFlex => 1,
+        DisplayMode::Grid | DisplayMode::InlineGrid => 2,
+        DisplayMode::Table | DisplayMode::InlineTable => 3,
+        DisplayMode::InlineBlock => 4,
+        DisplayMode::Inline => 6,
+        _ => 7,
     }
 }
 

@@ -342,16 +342,18 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
             let sweep = &mut *self.items.sweep;
             node.and_then(|node| {
                 if item < self.cells {
-                    crate::sweep::intrinsic::cell_widths(
+                    let result = crate::sweep::intrinsic::cell_widths(
                         sweep.doc,
                         sweep.styles,
                         sweep.finder,
                         &mut *sweep.store,
                         node,
                         &self.parent,
-                    )
-                    .ok()
-                    .map(|(sizes, line, _)| {
+                    );
+                    if let Err(reason) = &result {
+                        sweep.store.note_refusal(8, *reason);
+                    }
+                    result.ok().map(|(sizes, line, _)| {
                         if let Some(((start, len), first)) = line {
                             sweep
                                 .work
@@ -366,7 +368,9 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
             })
         };
         let sizes = fast.unwrap_or_else(|| {
-            self.items.sweep.tally_old("widths", id, || "cell".to_string());
+            self.items
+                .sweep
+                .tally_old("widths", id, || "cell".to_string());
             let (mut ctx, store) = self.items.sweep.context_and_store();
             width_store::old_measure(store, &mut ctx, id, node, &self.parent, item < self.cells)
         });
