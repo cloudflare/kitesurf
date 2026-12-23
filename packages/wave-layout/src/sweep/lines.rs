@@ -21,7 +21,7 @@ use crate::geometry::{PhysicalRect, PhysicalSize};
 
 /// Why a paragraph has no lines in the buffer.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum Refusal {
+pub(crate) enum Refusal {
     #[default]
     None,
     /// No style, no text style, or no nodes to shape.
@@ -30,12 +30,15 @@ pub(super) enum Refusal {
     Content,
     /// The number of lines or the height is not the one in the record.
     Shape,
+    /// A positioned, transformed or tall atomic paragraph whose old rects do not follow the block.
+    Effect,
 }
 
-pub(super) const REFUSAL_NAMES: [(Refusal, &str); 3] = [
+pub(super) const REFUSAL_NAMES: [(Refusal, &str); 4] = [
     (Refusal::Missing, "missing"),
     (Refusal::Content, "content"),
     (Refusal::Shape, "shape"),
+    (Refusal::Effect, "effect"),
 ];
 
 /// One line, in the border box of its block.
@@ -191,7 +194,7 @@ struct Entry {
 
 /// The lines of a band of paragraphs, in one buffer. Dropping it drops all of them.
 #[derive(Debug, Default)]
-pub(super) struct Band {
+pub(crate) struct Band {
     lines: Vec<LineOut>,
     runs: Vec<RunOut>,
     glyphs: Vec<GlyphOut>,
@@ -209,6 +212,7 @@ fn refusal_slot(refusal: Refusal) -> usize {
         Refusal::Missing => 1,
         Refusal::Content => 2,
         Refusal::Shape => 3,
+        Refusal::Effect => 4,
     }
 }
 
@@ -502,6 +506,10 @@ impl Band {
         let start = entry.line_start as usize;
         let end = start.saturating_add(entry.line_len as usize);
         self.lines.get(start..end).unwrap_or_default()
+    }
+
+    pub(super) fn run(&self, run: u32) -> Option<&RunOut> {
+        self.runs.get(run as usize)
     }
 
     /// The text runs of one line of the buffer.
