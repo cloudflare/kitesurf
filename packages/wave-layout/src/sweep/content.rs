@@ -367,11 +367,14 @@ impl Sweep<'_, '_> {
         }
         // As `has_inline_content` in the old engine: only an empty inline ::before is no content.
         run.joins = is_generated
-            && !self.styles.piece(container, true).is_some_and(|(piece, style)| {
-                piece.start == piece.end
-                    && style.display == DisplayMode::Inline
-                    && !style.has_inline_edges()
-            });
+            && !self
+                .styles
+                .piece(container, true)
+                .is_some_and(|(piece, style)| {
+                    piece.start == piece.end
+                        && style.display == DisplayMode::Inline
+                        && !style.has_inline_edges()
+                });
         let mut is_found = is_generated;
         while let Some(node) = run.next {
             let Some(links) = self.doc.links(node) else {
