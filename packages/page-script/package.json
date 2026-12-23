@@ -13,6 +13,7 @@
     },
     "./event-source": "./src/event-source.ts",
     "./fetch-shim": "./src/fetch-shim.ts",
+    "./file-api": "./src/file-api.ts",
     "./message-channel": "./src/message-channel.ts",
     "./session-outbound": "./src/session-outbound.ts",
     "./shared-memory": "./src/shared-memory.ts",
