@@ -33,7 +33,7 @@ import { ksSpan } from "./otel.js";
 import { validateXMLName, validateAndExtract, XML_NS, XMLNS_NS } from "./util/validation.js";
 import { camelToDash } from "./util/strings.js";
 import { DOMImplementationCls } from "./document.js";
-import { inlineStyleOf } from "./element/element.js";
+import { inlineStyleOf, isXmlDocument, resyncInlineStyle } from "./element/element.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
 import {
   NodeListCls,
@@ -636,9 +636,14 @@ class ParsedElement {
     if (!this.ownerDocument || !this.ownerDocument._mutable) {
       throw notSupported("setAttribute on DOMParser result (read-only)");
     }
+    const attrName = String(name);
+    const attrValue = String(value);
     try {
-      requireParsedHandle(this).setAttribute(this._id, String(name), String(value));
+      requireParsedHandle(this).setAttribute(this._id, attrName, attrValue);
     } catch {}
+    if (isXmlDocument(this) ? attrName === "style" : attrName.toLowerCase() === "style") {
+      resyncInlineStyle(this, attrValue);
+    }
   }
   setAttributeNS(
     _namespaceURI: string | null,
@@ -681,9 +686,13 @@ class ParsedElement {
     if (!this.ownerDocument || !this.ownerDocument._mutable) {
       throw notSupported("removeAttribute on DOMParser result (read-only)");
     }
+    const attrName = String(name);
     try {
-      requireParsedHandle(this).removeAttribute(this._id, String(name));
+      requireParsedHandle(this).removeAttribute(this._id, attrName);
     } catch {}
+    if (isXmlDocument(this) ? attrName === "style" : attrName.toLowerCase() === "style") {
+      resyncInlineStyle(this, null);
+    }
   }
   addEventListener(): void {}
   removeEventListener(): void {}

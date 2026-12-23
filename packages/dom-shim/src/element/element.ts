@@ -2663,6 +2663,7 @@ class Element extends NodeBase implements Idl.Element {
           }
         }
       }
+      if (existing) recanonicalize();
       const serializeBlock = (): string => {
         const raw = serializeStyleData(data);
         if (!serializeCanon || !raw) return raw;
@@ -2734,6 +2735,7 @@ class Element extends NodeBase implements Idl.Element {
         if (text) {
           parseCssTextInto(text, data);
           parseCssTextInto(text, rawValues);
+          recanonicalize();
         }
       });
       const expandCoveringRawKeys = (removedKey: string) => {
@@ -3305,6 +3307,11 @@ function inlineStyleOf(target: object): ReturnType<typeof makeStyleDeclaration> 
   return Reflect.get(Element.prototype, "style", target) as ReturnType<typeof makeStyleDeclaration>;
 }
 
+function resyncInlineStyle(target: object, text: string | null): void {
+  const resync = inlineStyleResync.get(target);
+  if (resync) resync(text);
+}
+
 export {
   Element,
   assertXmlFragment,
@@ -3313,4 +3320,5 @@ export {
   isXmlDocument,
   renderedTextFragmentNodes,
   resolveXmlFragmentNamespaces,
+  resyncInlineStyle,
 };
