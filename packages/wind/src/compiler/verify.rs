@@ -10,7 +10,7 @@ use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, HAS_THROUGH_CACHE, IcKind,
     JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_TYPE, PRIM_TYPE_LAST, PrimKind, SCOPE_FROM_CLOSURE,
     SPREAD_REST_MODE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c,
-    decode_imm8, decode_op, decode_sbx, decode_sjx,
+    decode_imm8, decode_op, decode_sbx, decode_sjx, encode_abci,
 };
 use crate::compiler::case_table::strict_key;
 use crate::error::{ErrorKind, JsError as CoreError};
@@ -39,10 +39,32 @@ pub(crate) fn instruction_words(word: u32) -> usize {
         | Opcode::SetElemAt
         | Opcode::AddWrap
         | Opcode::CmpConstJmp
+        | Opcode::StepLtJmp
         | Opcode::Switch
         | Opcode::SetGlobalSlot => 2,
         _ => 1,
     }
+}
+
+fn try_fuse_step_lt(code: &[u32], pc: usize, word: u32, target: usize) -> Option<u32> {
+    if decode_op(word) != Opcode::UpdateNumeric || decode_imm8(word) != 1 {
+        return None;
+    }
+    let a = decode_a(word);
+    if decode_b(word) != a {
+        return None;
+    }
+    let test_word = *code.get(target)?;
+    if decode_op(test_word) != Opcode::LtJmpFalse || decode_a(test_word) != a {
+        return None;
+    }
+    let b = decode_b(test_word);
+    let exit = (target as i64) + 1 + i64::from(decode_imm8(test_word));
+    let delta = (target as i64 + 1) - (pc as i64);
+    if b == a || exit != (pc + 2) as i64 || !(-127..0).contains(&delta) {
+        return None;
+    }
+    Some(encode_abci(Opcode::StepLtJmp, a, b, delta as i8))
 }
 
 pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec<bool>) {
@@ -96,6 +118,9 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
                 let delta = i64::from((payload as i32) << 8 >> 8);
                 target = Some((pc as i64) + 2 + delta);
             }
+            Opcode::StepLtJmp => {
+                target = Some((pc as i64) + i64::from(decode_imm8(word)));
+            }
             Opcode::Ext => {
                 let payload = body.code.get(pc + 1).copied().unwrap_or(0);
                 let raw = decode_a(word);
@@ -147,6 +172,16 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
             && !jump_target[pc + 1]
             && decode_op(body.code[pc + 1]) == Opcode::Jmp
         {
+            let target = (pc as i64) + 2 + i64::from(decode_sjx(body.code[pc + 1]));
+            if target >= 0
+                && (target as usize) < pc
+                && let Some(fused) = try_fuse_step_lt(&body.code, pc, word, target as usize)
+            {
+                body.code[pc] = fused;
+                body.code[pc + 1] = 0;
+                pc += 2;
+                continue;
+            }
             let delta = body.code[pc + 1] >> 8;
             let fused = match decode_op(word) {
                 Opcode::UpdateNumeric => Opcode::UpdateNumericJmp,
@@ -728,6 +763,20 @@ fn verify_instruction(
             check_reg2(a, b, max)?;
             let delta = sign_extend_24(body.code[pc + 1]);
             jumps.push((pc, (pc as i64) + 2 + delta));
+            return Ok(pc + 2);
+        }
+        Opcode::StepLtJmp => {
+            if pc + 1 >= body.code.len() {
+                return Err(invalid("truncated StepLtJmp instruction"));
+            }
+            check_reg2(a, b, max)?;
+            let delta = i64::from(decode_imm8(word));
+            if delta >= 0 {
+                return Err(invalid("StepLtJmp jump must be backward"));
+            }
+            let body_target = (pc as i64) + delta;
+            jumps.push((pc, body_target));
+            jumps.push((pc, body_target - 1));
             return Ok(pc + 2);
         }
         Opcode::CompileLazy => {

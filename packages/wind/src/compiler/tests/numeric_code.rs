@@ -40,6 +40,7 @@ fn jump_target(body: &ChunkBody, pc: usize) -> Option<usize> {
         | Opcode::CmpJmp
         | Opcode::CmpImmJmp
         | Opcode::CmpPrimJmp => ((body.code[pc + 1] << 8) as i32 >> 8) + 2,
+        Opcode::StepLtJmp => i32::from(decode_imm8(word)),
         _ => return None,
     };
     usize::try_from(pc as i64 + i64::from(distance)).ok()
@@ -225,11 +226,7 @@ fn compiled_c_code_needs_one_instruction_for_each_step() {
 #[test]
 fn loops_test_at_their_end_unless_the_step_jumps_as_well() {
     let step = "function f(a, n) { for (var i = 0; i < n; i++) a[i] = n }";
-    let expected = [
-        Opcode::LtJmpFalse,
-        Opcode::SetElem,
-        Opcode::UpdateNumericJmp,
-    ];
+    let expected = [Opcode::SetElem, Opcode::StepLtJmp];
     assert_round(step, &expected);
     let walk = "function f(n) { while (n !== null) n = n.next }";
     assert_round(walk, &[Opcode::GetPropIc, Opcode::CmpPrimJmp]);
@@ -833,12 +830,7 @@ fn the_most_used_variables_get_the_registers() {
     let (chunks, atoms, _) = compile_source(&source).expect("compile");
     let body = body_named(&chunks, &atoms, "f");
     let ops = round(&source["[...[]]; ".len()..]);
-    let expected = [
-        Opcode::LtJmpFalse,
-        Opcode::AddWrap,
-        Opcode::BitXor,
-        Opcode::UpdateNumericJmp,
-    ];
+    let expected = [Opcode::AddWrap, Opcode::BitXor, Opcode::StepLtJmp];
     assert_eq!(ops, expected);
     assert!(body.max_regs > 256, "the others are in wide slots");
 }
@@ -881,4 +873,77 @@ fn jumps_to_jumps_keep_their_destination() {
          while (i<=2) {{ {body} if (i===1) {{ i+=2; continue }} i++ }} return s+','+i }})()"
     );
     assert_eq!(crate::eval_fresh(&source).expect("eval"), "1199,3");
+}
+
+#[test]
+fn step_lt_jmp_handles_fast_path_overflow_slow_types_and_class_fields() {
+    let basic = "(function () {
+        function sum(start, limit) {
+            let total = 0;
+            for (let i = start; i < limit; i++) total += i;
+            return total;
+        }
+        return [sum(0, 5), sum(5, 5), sum(6, 5), sum(-3, 2)].join();
+    })()";
+    assert_eq!(crate::eval_fresh(basic).expect("basic"), "10,0,0,-5");
+
+    let f64_limit = "(function () {
+        let limit = 2147483650, hits = [];
+        for (let i = 2147483646; i < limit; i++) hits.push(i);
+        return hits.join();
+    })()";
+    assert_eq!(
+        crate::eval_fresh(f64_limit).expect("f64_limit"),
+        "2147483646,2147483647,2147483648,2147483649"
+    );
+
+    let max_i32 = "(function () {
+        let limit = 2147483647, log = [];
+        for (let i = 2147483646; i < limit; i++) {
+            log.push(i);
+            i = 2147483647;
+        }
+        return log.join();
+    })()";
+    assert_eq!(crate::eval_fresh(max_i32).expect("max_i32"), "2147483646");
+
+    let slow = "(function () {
+        let calls = 0, lim = { valueOf() { calls++; return 3; } }, sum = 0;
+        for (let i = 0; i < lim; i++) sum += i;
+        let bsum = 0n, blim = 3n;
+        for (let j = 0n; j < blim; j++) bsum += j;
+        let dyn = 2, count = 0;
+        for (let k = 0; k < dyn; k++) { count++; if (k === 1) dyn = 4; }
+        let n = 0, lim2 = 3, caughtStep = '';
+        let obj = { valueOf() { n++; if (n === 2) throw new Error('step'); return 0; } };
+        try {
+            for (let x = obj; x < lim2; x++) caughtStep += 'b';
+        } catch (e) { caughtStep += e.message; }
+        return [sum, calls, String(bsum), count, caughtStep].join();
+    })()";
+    assert_eq!(crate::eval_fresh(slow).expect("slow"), "3,4,3,4,bstep");
+
+    let derived = "(function () {
+        class Base { constructor(v) { this.base = v; } }
+        class Sub extends Base {
+            f1 = 10;
+            f2 = 20;
+            constructor(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += i;
+                super(s);
+                let t = 0;
+                for (let j = 0; j < n; j++) t += j * 2;
+                this.after = t;
+            }
+        }
+        const o = new Sub(5);
+        return [o.base, o.f1, o.f2, o.after].join();
+    })()";
+    assert_eq!(crate::eval_fresh(derived).expect("derived"), "10,10,20,20");
+
+    let ops = round("function f(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s }");
+    if ALL_ON {
+        assert_eq!(ops, [Opcode::Add, Opcode::StepLtJmp]);
+    }
 }
