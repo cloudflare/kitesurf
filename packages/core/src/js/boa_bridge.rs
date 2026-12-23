@@ -3700,7 +3700,7 @@ fn trap_get_prototype_of(
     };
     let v8 = get_v8(handle);
     // Not dyn_ref: its instanceof check rejects an object with a null prototype.
-    if !v8.is_object() {
+    if !v8.is_object() && !v8.is_function() {
         return Ok(own);
     }
     let obj: js_sys::Object = v8.unchecked_into();
@@ -4780,15 +4780,13 @@ fn build_proxy_handler(callable: bool, proto: &Option<JsObject>, ctx: &mut Conte
         ("defineProperty", trap_define_property, 3),
         ("deleteProperty", trap_delete_property, 2),
         ("getOwnPropertyDescriptor", trap_gopd, 2),
+        ("getPrototypeOf", trap_get_prototype_of, 1),
     ];
-    // Functions keep boa's Function.prototype and expose `construct`; plain objects ask V8.
-    let extra_traps: &[(&str, NativeFunctionPointer, usize)] = if callable {
-        &[("construct", trap_construct, 3)]
-    } else {
-        &[("getPrototypeOf", trap_get_prototype_of, 1)]
-    };
-    for &(name, f, len) in common_traps.iter().chain(extra_traps) {
+    for &(name, f, len) in common_traps {
         install_proxy_trap(&handler, name, f, len, ctx);
+    }
+    if callable {
+        install_proxy_trap(&handler, "construct", trap_construct, 3, ctx);
     }
     handler
 }
