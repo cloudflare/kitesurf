@@ -143,7 +143,7 @@ const prepareSelectValue: Prepare = (list, size) => {
 };
 
 const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
-  ["creating and appending rows", 8, appendRows],
+  ["creating and appending rows", 2, appendRows],
   [
     "appending rows that an observer of the whole tree sees",
     14,
@@ -271,6 +271,12 @@ function measure(prepare: Prepare, size: number): typeof cost {
   return cost;
 }
 
+function callsOf(run: () => void): number {
+  cost = { calls: 0, ids: 0 };
+  run();
+  return cost.calls;
+}
+
 it.each(cases)("%s costs each row the same in a longer list", (_name, callsPerRow, prepare) => {
   const small = measure(prepare, SMALL);
   const large = measure(prepare, LARGE);
@@ -340,4 +346,84 @@ it.each(steps)("%s costs the same at any depth", (_name, run) => {
     return cost.calls;
   });
   expect(costs[1]).toBe(costs[0]);
+});
+
+it("creates nodes with a single core call", () => {
+  openList(1);
+  cost = { calls: 0, ids: 0 };
+  make("section");
+  expect(cost.calls).toBe(1);
+
+  make("li");
+  cost = { calls: 0, ids: 0 };
+  make("li");
+  expect(cost.calls).toBe(1);
+
+  cost = { calls: 0, ids: 0 };
+  const svg = liveDocument().createElementNS("http://www.w3.org/2000/svg", "linearGradient");
+  expect(cost.calls).toBe(1);
+  expect(svg.localName).toBe("linearGradient");
+  expect(svg.tagName).toBe("linearGradient");
+
+  cost = { calls: 0, ids: 0 };
+  liveDocument().createTextNode("x");
+  expect(cost.calls).toBe(1);
+
+  cost = { calls: 0, ids: 0 };
+  liveDocument().createComment("c");
+  expect(cost.calls).toBe(1);
+
+  cost = { calls: 0, ids: 0 };
+  liveDocument().createDocumentFragment();
+  expect(cost.calls).toBe(1);
+});
+
+it("creates, moves, and removes nodes with few core calls", () => {
+  let list = openList(4);
+  expect(
+    callsOf(() => {
+      const li = make("li");
+      list.appendChild(li);
+    }),
+  ).toBeLessThanOrEqual(2);
+
+  list = openList(4);
+  expect(
+    callsOf(() => {
+      const li = make("li");
+      const text = liveDocument().createTextNode("x");
+      li.appendChild(text);
+      list.appendChild(li);
+    }),
+  ).toBeLessThanOrEqual(4);
+
+  list = openList(4);
+  let rows = wrapRows(list);
+  expect(callsOf(() => list.appendChild(rows[0]))).toBeLessThanOrEqual(1);
+
+  list = openList(4);
+  rows = wrapRows(list);
+  const other = make("div");
+  list.appendChild(other);
+  expect(callsOf(() => other.appendChild(rows[0]))).toBeLessThanOrEqual(1);
+
+  list = openList(4);
+  rows = wrapRows(list);
+  expect(callsOf(() => list.insertBefore(rows[1], rows[0]))).toBeLessThanOrEqual(1);
+
+  list = openList(4);
+  rows = wrapRows(list);
+  const cross = make("div");
+  const anchor = make("span");
+  cross.appendChild(anchor);
+  list.appendChild(cross);
+  expect(callsOf(() => cross.insertBefore(rows[0], anchor))).toBeLessThanOrEqual(1);
+
+  list = openList(4);
+  rows = wrapRows(list);
+  expect(callsOf(() => list.removeChild(rows[0]))).toBeLessThanOrEqual(1);
+
+  list = openList(4);
+  rows = wrapRows(list);
+  expect(callsOf(() => rows[0].remove())).toBeLessThanOrEqual(2);
 });

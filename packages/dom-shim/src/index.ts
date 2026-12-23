@@ -502,10 +502,10 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     }
     let node;
     if (info.nodeType === ELEMENT_NODE) {
-      if (fragmentIds.has(nodeId)) {
+      if (fragmentIds.size > 0 && fragmentIds.has(nodeId)) {
         node = new DocumentFragmentImpl(nodeId, info);
       } else {
-        const elemNsEntry = elemNs.get(nodeId);
+        const elemNsEntry = elemNs.size > 0 ? elemNs.get(nodeId) : undefined;
         const isSvgMarkup = info.namespaceURI === SVG_NS && !SHARED_SVG_TAGS.has(info.localName);
         const markupNs = isSvgMarkup ? SVG_NS : HTML_NS;
         const elemNsValue = elemNsEntry ? elemNsEntry.ns : markupNs;

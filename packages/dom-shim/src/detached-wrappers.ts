@@ -170,10 +170,40 @@ function mayHoldWeak(nodeId: number): boolean {
   if (weakWrappers.size === 0 && weakAdoptedWrappers.size === 0) return false;
   if (weakWrappers.has(nodeId) || weakAdoptedWrappers.has(nodeId)) return true;
   if (demotedRoots.size === 0) return false;
+  if (demotedRoots.has(nodeId)) return true;
   try {
     return demotedRoots.has(rootsOf([nodeId])[0]);
   } catch {
     return true;
+  }
+}
+
+export function hasDemotedRoots(): boolean {
+  return (weakWrappers.size > 0 || weakAdoptedWrappers.size > 0) && demotedRoots.size > 0;
+}
+
+export function afterInsertNode(nodeId: number, inDetachedParent: boolean): void {
+  if (weakWrappers.size === 0 && weakAdoptedWrappers.size === 0) return;
+  if (
+    inDetachedParent ||
+    weakWrappers.has(nodeId) ||
+    weakAdoptedWrappers.has(nodeId) ||
+    demotedRoots.has(nodeId)
+  ) {
+    revive(nodeId);
+  }
+}
+
+export function afterRemoveNode(nodeId: number, inDetachedParent: boolean): void {
+  if (weakWrappers.size === 0 && weakAdoptedWrappers.size === 0) return;
+  if (
+    inDetachedParent ||
+    weakWrappers.has(nodeId) ||
+    weakAdoptedWrappers.has(nodeId) ||
+    demotedRoots.has(nodeId)
+  ) {
+    if (demotedRoots.size > DEMOTED_ROOTS_CLEAR_THRESHOLD) demotedRoots.clear();
+    demotedRoots.add(nodeId);
   }
 }
 
@@ -182,25 +212,55 @@ type HookedMethod = "appendChildNode" | "insertBeforeNode" | "replaceChildNode" 
 export function installDetachedWrapperHooks(handle: DomHandle): void {
   if (!registry) return;
   const proto: DomHandle = Object.getPrototypeOf(handle);
-  const wrap = (name: HookedMethod, nodeArg: number, after: (id: number) => void) => {
+  const install = (name: HookedMethod, make: (orig: Function) => Function) => {
     const orig: Function = proto[name];
     if (typeof orig !== "function") return;
     // An own property on this handle shadows the prototype method. A
     // failed write throws, as the assignment it replaces did.
-    const installed = Reflect.set(handle, name, function (this: unknown, ...args: unknown[]) {
-      const id = args[nodeArg];
-      const weak = typeof id === "number" && mayHoldWeak(id);
-      const out: unknown = orig.apply(this, args);
-      if (weak && typeof id === "number") after(id);
-      return out;
-    });
+    const installed = Reflect.set(handle, name, make(orig));
     if (!installed) throw new TypeError(`Cannot assign to DomHandle.${name}`);
   };
-  wrap("appendChildNode", 1, revive);
-  wrap("insertBeforeNode", 1, revive);
-  wrap("replaceChildNode", 0, revive);
-  wrap("removeNode", 0, (id) => {
-    if (demotedRoots.size > DEMOTED_ROOTS_CLEAR_THRESHOLD) demotedRoots.clear();
-    demotedRoots.add(id);
-  });
+  install(
+    "appendChildNode",
+    (orig) =>
+      function (this: unknown, a: number, b: number): unknown {
+        const weak = typeof b === "number" && mayHoldWeak(b);
+        const out: unknown = orig.call(this, a, b);
+        if (weak) revive(b);
+        return out;
+      },
+  );
+  install(
+    "insertBeforeNode",
+    (orig) =>
+      function (this: unknown, a: number, b: number, c: number): unknown {
+        const weak = typeof b === "number" && mayHoldWeak(b);
+        const out: unknown = orig.call(this, a, b, c);
+        if (weak) revive(b);
+        return out;
+      },
+  );
+  install(
+    "replaceChildNode",
+    (orig) =>
+      function (this: unknown, a: number, b: number): unknown {
+        const weak = typeof a === "number" && mayHoldWeak(a);
+        const out: unknown = orig.call(this, a, b);
+        if (weak) revive(a);
+        return out;
+      },
+  );
+  install(
+    "removeNode",
+    (orig) =>
+      function (this: unknown, a: number): unknown {
+        const weak = typeof a === "number" && mayHoldWeak(a);
+        const out: unknown = orig.call(this, a);
+        if (weak) {
+          if (demotedRoots.size > DEMOTED_ROOTS_CLEAR_THRESHOLD) demotedRoots.clear();
+          demotedRoots.add(a);
+        }
+        return out;
+      },
+  );
 }

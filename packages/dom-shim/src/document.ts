@@ -294,6 +294,13 @@ interface DocumentImpl
 // What wasm says about a new HTML element depends on its name alone. Pages create thousands of one
 // name, and each answer is an object with three strings.
 const createdIdentities = new Map<string, KsNodeIdentity>();
+const MAX_CREATED_IDENTITIES = 2048;
+const SHARED_FRAGMENT_DIV_INFO: KsNodeIdentity = Object.freeze({
+  nodeType: ELEMENT_NODE,
+  nodeName: "DIV",
+  localName: "div",
+  nodeValue: "",
+});
 
 const DOCTYPE_KEYWORD_RE = /^\s*(public|system)/i;
 const QUOTED_ID_RE = /^\s*("([^"]*)"|'([^']*)')/;
@@ -1048,17 +1055,32 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   createElement(localName: string, options?: string | Idl.ElementCreationOptions): Element;
   createElement(tagName: string, options?: string | Idl.ElementCreationOptions): Element {
     const t = String(tagName);
-    if (t.length === 0 || !isValidXmlName(t)) {
-      throw new DOMException(
-        "createElement: '" + t + "' is not a valid Name",
-        "InvalidCharacterError",
-      );
-    }
-    // DOM 4.5: an HTML document ASCII-lowercases the name; an XML/XHTML
-    // document keeps it, so createElement("I") and createElement("i") stay
-    // distinct there. Both create an element in the HTML namespace.
     const isHtmlDocument = this.contentType === "text/html";
-    const localName = isHtmlDocument ? t.replace(/[A-Z]/g, (c) => c.toLowerCase()) : t;
+    const knownHtml = isHtmlDocument ? createdIdentities.get(t) : undefined;
+    let localName: string;
+    let nonAscii = false;
+    if (knownHtml) {
+      localName = t;
+    } else {
+      if (t.length === 0 || !isValidXmlName(t)) {
+        throw new DOMException(
+          "createElement: '" + t + "' is not a valid Name",
+          "InvalidCharacterError",
+        );
+      }
+      // DOM 4.5: an HTML document ASCII-lowercases the name; an XML/XHTML
+      // document keeps it, so createElement("I") and createElement("i") stay
+      // distinct there. Both create an element in the HTML namespace.
+      localName = isHtmlDocument ? t.replace(/[A-Z]/g, (c) => c.toLowerCase()) : t;
+      if (isHtmlDocument) {
+        for (let i = 0; i < localName.length; i++) {
+          if (localName.charCodeAt(i) > 0x7f) {
+            nonAscii = true;
+            break;
+          }
+        }
+      }
+    }
     // The HTML entry point lowercases its wasm tag; the verbatim one keeps
     // the case an XML document needs for selectors and serialization.
     const id = isHtmlDocument
@@ -1071,15 +1093,6 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // HTML elements with pure-ASCII names match wasm's lowercase localName and
     // uppercase nodeName, so elemNs is only needed for XML documents or non-ASCII
     // names (where Rust's to_lowercase differs from ASCII lowercasing).
-    let nonAscii = false;
-    if (isHtmlDocument) {
-      for (let i = 0; i < localName.length; i++) {
-        if (localName.charCodeAt(i) > 0x7f) {
-          nonAscii = true;
-          break;
-        }
-      }
-    }
     if (!isHtmlDocument || nonAscii) {
       // createElement never splits on a colon: prefix is null. viaNS=false
       // keeps the localName getter from slicing the qname.
@@ -1095,13 +1108,20 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const is = typeof options === "object" && options !== null ? options.is : undefined;
     if (is !== undefined) setIsValue(id, String(is));
     const isPlain = isHtmlDocument && !nonAscii;
-    const known = isPlain ? createdIdentities.get(localName) : undefined;
-    const node = mintedNode(id, ELEMENT_NODE, known);
-    // Only a frozen record is shared by all wrappers of its name, and their number is limited. Any
-    // other one belongs to its wrapper.
-    if (isPlain && !known && Object.isFrozen(node._info)) {
-      createdIdentities.set(localName, node._info);
+    let known = knownHtml;
+    if (isPlain && !known) {
+      const created: KsNodeIdentity = Object.freeze({
+        nodeType: ELEMENT_NODE,
+        nodeName: localName.toUpperCase(),
+        localName,
+        nodeValue: "",
+      });
+      if (createdIdentities.size < MAX_CREATED_IDENTITIES) {
+        createdIdentities.set(localName, created);
+      }
+      known = created;
     }
+    const node = mintedNode(id, ELEMENT_NODE, known);
     upgradeCreated(node, localName, is !== undefined);
     return node;
   }
@@ -1174,14 +1194,37 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // The namespace lives in elemNs, not in blitz, so the boa-to-blitz
     // fast path must never answer for this node (fastpath.ts).
     fastpathMarkSpecial(id);
-    const node = mintedNode(id, ELEMENT_NODE);
+    const identity: KsNodeIdentity =
+      ns !== null && !isHtmlNs
+        ? {
+            nodeType: ELEMENT_NODE,
+            nodeName: nameForWasm,
+            localName: localForWasm,
+            nodeValue: "",
+            namespaceURI: ns,
+          }
+        : {
+            nodeType: ELEMENT_NODE,
+            nodeName: isHtmlNs
+              ? nameForWasm.replace(/[a-z]/g, (c) => c.toUpperCase())
+              : nameForWasm,
+            localName: localForWasm,
+            nodeValue: "",
+          };
+    const node = mintedNode(id, ELEMENT_NODE, identity);
     if (isHtmlNs) upgradeCreated(node, localForWasm);
     return node;
   }
   createTextNode(data: string): TextNode {
     // WebIDL DOMString conversion preserves "null" and "undefined".
-    const id = dom.createTextNode(String(data));
-    return mintedNode(id, TEXT_NODE);
+    const text = String(data);
+    const id = dom.createTextNode(text);
+    return mintedNode(id, TEXT_NODE, {
+      nodeType: TEXT_NODE,
+      nodeName: "#text",
+      localName: "",
+      nodeValue: text,
+    });
   }
   // Blitz has no detached attributes, so this builds the same Attr object
   // that .attributes uses, with no owner element.
@@ -1209,7 +1252,12 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const id = dom.createComment(text);
     // Blitz's create_comment_node takes no data, so keep it here.
     commentData.set(id, text);
-    return mintedNode(id, COMMENT_NODE);
+    return mintedNode(id, COMMENT_NODE, {
+      nodeType: COMMENT_NODE,
+      nodeName: "#comment",
+      localName: "",
+      nodeValue: text,
+    });
   }
   // Limitation: wasm has no PI nodes, so a PI is a Text node stamped with
   // nodeType 7, nodeName and target. DetachedDocument does the same.
@@ -1261,7 +1309,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   createDocumentFragment(): DocumentFragmentImpl {
     const id = dom.createElement("div");
     fragmentIds.add(id);
-    return mintedNode(id, DOCUMENT_FRAGMENT_NODE);
+    return mintedNode(id, DOCUMENT_FRAGMENT_NODE, SHARED_FRAGMENT_DIV_INFO);
   }
   createTreeWalker(root: Idl.Node, whatToShow?: number, filter?: Idl.NodeFilter | null) {
     // A non-Node root is a TypeError. A numeric nodeType stands in for the
