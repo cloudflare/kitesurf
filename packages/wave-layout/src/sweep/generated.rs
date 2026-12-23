@@ -850,8 +850,12 @@ impl<'a> GeneratedText<'a> {
     fn enter(&mut self, node: NodeId) {
         let doc = self.walker.doc;
         if doc.element(node).is_none() {
-            let next = first_flat_child(doc, node);
-            self.open.push(Open { node, next });
+            if let Some(next) = first_flat_child(doc, node) {
+                self.open.push(Open {
+                    node,
+                    next: Some(next),
+                });
+            }
             return;
         }
         let flags = self.walker.enter(node);
