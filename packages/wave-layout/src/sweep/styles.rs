@@ -178,7 +178,6 @@ impl<'a> Styles<'a> {
 /// Elements whose boxes do not follow from their style alone.
 pub(super) fn is_special(el: &ElementData) -> bool {
     !el.ns.is_html()
-        || el.shadow_root().is_some()
         || matches!(
             &*el.local_name,
             "img"
