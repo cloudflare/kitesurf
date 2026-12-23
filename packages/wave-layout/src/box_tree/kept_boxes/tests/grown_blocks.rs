@@ -177,6 +177,63 @@ fn a_new_line_in_the_middle_places_the_rows_again_and_copies_none() {
 }
 
 #[test]
+fn a_batch_of_rows_in_a_list_stays_in_place() {
+    let html = |count: usize| format!("<div id='list'>{}</div>", MESSAGE.repeat(count));
+    let row = "<b>name</b><p class='t'>text</p>";
+
+    let mut page = Page::new("", &html(1_000));
+    let list = page.only("#list");
+    for _ in 0..1_000 {
+        let new = page.create("div", "msg", row);
+        assert!(page.doc.append_child(list, new));
+    }
+    let (builds, _) = page.work_of_layout();
+    assert_eq!(builds, 0, "appending 1000 rows");
+    page.assert_same_as_fresh("appending 1000 rows");
+
+    let mut page = Page::new("", &html(1_000));
+    let list = page.only("#list");
+    let middle = page.doc.children(list)[500];
+    for _ in 0..100 {
+        let new = page.create("div", "msg", row);
+        assert!(page.doc.insert_before(middle, new));
+    }
+    let (builds, _) = page.work_of_layout();
+    assert_eq!(builds, 0, "inserting 100 rows in the middle");
+    page.assert_same_as_fresh("inserting 100 rows in the middle");
+
+    let mut page = Page::new("", &html(1_000));
+    let list = page.only("#list");
+    let children = page.doc.children(list);
+    for &item in children[900..].iter().rev() {
+        page.doc.remove_node(item);
+    }
+    let (builds, _) = page.work_of_layout();
+    assert_eq!(builds, 0, "removing 100 neighbours");
+    page.assert_same_as_fresh("removing 100 neighbours");
+
+    let mut page = Page::new("", &html(1_000));
+    let list = page.only("#list");
+    let mut appended = Vec::new();
+    for _ in 0..1_000 {
+        let new = page.create("div", "msg", row);
+        assert!(page.doc.append_child(list, new));
+        appended.push(new);
+    }
+    for &item in &appended[250..750] {
+        page.doc.remove_node(item);
+    }
+    let after_gap = appended[750];
+    for _ in 0..10 {
+        let new = page.create("div", "msg", row);
+        assert!(page.doc.insert_before(after_gap, new));
+    }
+    let (builds, _) = page.work_of_layout();
+    assert_eq!(builds, 0, "removing and inserting in a batch");
+    page.assert_same_as_fresh("removing and inserting in a batch");
+}
+
+#[test]
 fn a_log_that_drops_its_first_line_does_not_grow_forever() {
     let mut page = chat(CHATS[0], 200);
     let log = page.only("#log");

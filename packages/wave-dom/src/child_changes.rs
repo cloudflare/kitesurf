@@ -19,8 +19,8 @@ const NEW_BOXES: Damage = Damage::CONSTRUCT_BOX
     .union(Damage::COUNTERS)
     .union(Damage::SLOTS);
 
-/// A place in the list of children of `parent`. A child that is not there any more left the gap
-/// beside the one that is named, which can itself be gone or elsewhere by now.
+/// A place in the list of children of `parent`. A run of consecutive new siblings names its
+/// endpoints, and a removed child leaves a gap beside a neighbor that stays.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChildChange {
     pub parent: NodeId,
@@ -29,17 +29,26 @@ pub struct ChildChange {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChildPlace {
-    New(NodeId),
+    New { first: NodeId, last: NodeId },
     After(NodeId),
     Before(NodeId),
 }
 
 impl ChildPlace {
-    pub fn node(self) -> NodeId {
+    pub fn first(self) -> NodeId {
         match self {
-            Self::New(node) | Self::After(node) | Self::Before(node) => node,
+            Self::New { first, .. } | Self::After(first) | Self::Before(first) => first,
         }
     }
+}
+
+/// A child about to leave its parent, with the siblings that immediately surrounded it.
+/// Saved before unlinking so existing runs and gaps can shrink onto a staying neighbor.
+#[derive(Clone, Copy)]
+pub(crate) struct RemovedChild {
+    pub(crate) child: NodeId,
+    pub(crate) prev: Option<NodeId>,
+    pub(crate) next: Option<NodeId>,
 }
 
 /// The changes in the order in which they were made. There can be several for one place, and some
@@ -63,6 +72,88 @@ impl ChildChanges {
         true
     }
 
+    fn note_new(&mut self, parent: NodeId, child: NodeId, prev: Option<NodeId>) -> bool {
+        let extended = prev.and_then(|prev| {
+            self.changes
+                .iter_mut()
+                .rev()
+                .find_map(|change| match change {
+                    ChildChange {
+                        parent: p,
+                        place: ChildPlace::New { last, .. },
+                    } if *p == parent && *last == prev => Some(last),
+                    _ => None,
+                })
+        });
+        if let Some(last) = extended {
+            *last = child;
+            return true;
+        }
+        let place = ChildPlace::New {
+            first: child,
+            last: child,
+        };
+        self.note(ChildChange { parent, place }, false)
+    }
+
+    /// Shrink or drop entries on `parent` that name `removed.child`, and move any gap anchored on
+    /// it onto `gap`. Returns whether an existing gap entry was reused in place.
+    fn shrink_removed(
+        &mut self,
+        parent: NodeId,
+        removed: RemovedChild,
+        gap: Option<ChildPlace>,
+    ) -> bool {
+        let mut reused_gap = false;
+        let mut write = 0;
+        for read in 0..self.changes.len() {
+            let mut change = self.changes[read];
+            if change.parent != parent {
+                self.changes[write] = change;
+                write += 1;
+                continue;
+            }
+            let keep = match &mut change.place {
+                ChildPlace::New { first, last }
+                    if *first == removed.child && *last == removed.child =>
+                {
+                    false
+                }
+                ChildPlace::New { first, .. } if *first == removed.child => match removed.next {
+                    Some(next) => {
+                        *first = next;
+                        true
+                    }
+                    None => false,
+                },
+                ChildPlace::New { last, .. } if *last == removed.child => match removed.prev {
+                    Some(prev) => {
+                        *last = prev;
+                        true
+                    }
+                    None => false,
+                },
+                ChildPlace::After(node) | ChildPlace::Before(node) if *node == removed.child => {
+                    match gap {
+                        Some(place) => {
+                            change.place = place;
+                            reused_gap = true;
+                            true
+                        }
+                        None => false,
+                    }
+                }
+                _ => true,
+            };
+            if keep && !self.changes[..write].contains(&change) {
+                self.changes[write] = change;
+                write += 1;
+            }
+        }
+        self.changes.truncate(write);
+        reused_gap
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.changes.is_empty()
     }
@@ -74,7 +165,7 @@ impl ChildChanges {
         }
         let mut parents: Vec<(NodeId, bool)> = Vec::new();
         self.changes.iter().any(|change| match change.place {
-            ChildPlace::New(node) => {
+            ChildPlace::New { first, last } => {
                 let hidden = parents
                     .iter()
                     .find(|(parent, _)| *parent == change.parent)
@@ -84,10 +175,26 @@ impl ChildChanges {
                         parents.push((change.parent, hidden));
                         hidden
                     });
-                !hidden && makes_box_itself(doc, node)
+                !hidden && Self::run_makes_box(doc, first, last)
             }
             _ => false,
         })
+    }
+
+    /// Whether any node in `first..=last` can make a box, or `true` if `last` is unreachable so
+    /// the caller falls back safely.
+    fn run_makes_box(doc: &Document, first: NodeId, last: NodeId) -> bool {
+        let mut current = Some(first);
+        while let Some(node) = current {
+            if makes_box_itself(doc, node) {
+                return true;
+            }
+            if node == last {
+                return false;
+            }
+            current = doc.links(node).and_then(|links| links.next_sibling);
+        }
+        true
     }
 }
 
@@ -188,15 +295,52 @@ impl Document {
     }
 
     pub(crate) fn note_new_child(&mut self, parent: NodeId, child: NodeId) {
-        self.note_child_change(parent, Some(ChildPlace::New(child)), false);
+        if !self.is_in_document(parent) {
+            self.damage.insert(Damage::TEXT);
+            return;
+        }
+        let prev = self.prev_sibling(child);
+        let is_noted = !self.has_emptied_element()
+            && self
+                .rare_doc_mut()
+                .child_changes
+                .note_new(parent, child, prev);
+        if is_noted {
+            self.damage.insert(Damage::TEXT);
+        } else {
+            self.mark_preserve_damage();
+            self.damage.insert(Damage::ALL);
+        }
     }
 
-    /// Where `child` is among its siblings, to name the gap once it is gone. An only child has no
-    /// neighbor that could name it.
-    pub(crate) fn gap_of_child(&self, child: NodeId) -> Option<ChildPlace> {
-        let after = self.prev_sibling(child).map(ChildPlace::After);
-        let next = || self.links(child)?.next_sibling;
-        after.or_else(|| next().map(ChildPlace::Before))
+    pub(crate) fn removed_child(&self, child: NodeId) -> RemovedChild {
+        RemovedChild {
+            child,
+            prev: self.prev_sibling(child),
+            next: self.links(child).and_then(|links| links.next_sibling),
+        }
+    }
+
+    pub(crate) fn note_removed_child(
+        &mut self,
+        parent: NodeId,
+        removed: RemovedChild,
+        removed_boxes: bool,
+    ) {
+        let gap = removed
+            .prev
+            .map(ChildPlace::After)
+            .or_else(|| removed.next.map(ChildPlace::Before));
+        let reused_gap = self
+            .rare_doc
+            .as_deref_mut()
+            .is_some_and(|rare| rare.child_changes.shrink_removed(parent, removed, gap));
+        if reused_gap && self.is_in_document(parent) && !self.has_emptied_element() {
+            self.rare_doc_mut().child_changes.removed_boxes |= removed_boxes;
+            self.damage.insert(Damage::TEXT);
+            return;
+        }
+        self.note_child_change(parent, gap, removed_boxes);
     }
 
     /// Damage what the page shows of the children of `parent`. Without a place, the list is empty
@@ -207,6 +351,13 @@ impl Document {
         place: Option<ChildPlace>,
         removed_boxes: bool,
     ) {
+        if place.is_none() {
+            if let Some(rare) = self.rare_doc.as_deref_mut() {
+                rare.child_changes
+                    .changes
+                    .retain(|change| change.parent != parent);
+            }
+        }
         if !self.is_in_document(parent) {
             self.damage.insert(Damage::TEXT);
             return;

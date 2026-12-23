@@ -44,7 +44,7 @@ use std::num::NonZeroU32;
 use std::sync::atomic::AtomicBool;
 
 use arena::{ChunkedArena, NodeArena};
-use child_changes::ChildPlace;
+use child_changes::RemovedChild;
 use cssparser::Parser as CssParser;
 pub use element::{
     AttrEntry, CaretHint, FormControlState, ImageResourceState, NamespaceId, ReplacedData,
@@ -6174,7 +6174,7 @@ impl Document {
             return false;
         }
         let old_parent = self.links(child).and_then(|links| links.parent);
-        let old_place = self.gap_of_child(child);
+        let old_removed = old_parent.map(|_| self.removed_child(child));
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, child));
         let leaves_field = old_parent.is_some_and(|old| self.is_text_of_field(old, child));
         let removed_boxes = old_parent.is_some() && !leaves_field && self.node_makes_boxes(child);
@@ -6212,8 +6212,8 @@ impl Document {
             self.update_control_after_child_remove(old, child);
         }
         self.maybe_refresh_base_after_insert(child, true);
-        if let Some(old) = old_parent.filter(|_| !leaves_field) {
-            self.note_child_change(old, old_place, removed_boxes);
+        if let Some((old, removed)) = old_parent.zip(old_removed).filter(|_| !leaves_field) {
+            self.note_removed_child(old, removed, removed_boxes);
         }
         if !self.is_text_of_field(parent, child) {
             self.mark_append_damage(parent, child, old_parent.is_none());
@@ -6246,13 +6246,13 @@ impl Document {
     fn mark_removal_damage(
         &mut self,
         parent: Option<NodeId>,
-        place: Option<ChildPlace>,
+        removed: RemovedChild,
         emptied: Option<Emptied>,
         removed_boxes: bool,
     ) {
         if emptied.is_none() || self.emptied().is_some() {
             if let Some(parent) = parent {
-                self.note_child_change(parent, place, removed_boxes);
+                self.note_removed_child(parent, removed, removed_boxes);
             }
             return;
         }
@@ -6371,7 +6371,7 @@ impl Document {
             return false;
         }
         let old_parent = self.links(child).and_then(|links| links.parent);
-        let old_place = self.gap_of_child(child);
+        let old_removed = old_parent.map(|_| self.removed_child(child));
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, child));
         let leaves_field = old_parent.is_some_and(|old| self.is_text_of_field(old, child));
         let removed_boxes = old_parent.is_some() && !leaves_field && self.node_makes_boxes(child);
@@ -6409,8 +6409,8 @@ impl Document {
             self.update_control_after_child_remove(old, child);
         }
         self.maybe_refresh_base_after_insert(child, false);
-        if let Some(old) = old_parent.filter(|_| !leaves_field) {
-            self.note_child_change(old, old_place, removed_boxes);
+        if let Some((old, removed)) = old_parent.zip(old_removed).filter(|_| !leaves_field) {
+            self.note_removed_child(old, removed, removed_boxes);
         }
         if !self.is_text_of_field(parent, child) {
             self.note_new_child(parent, child);
@@ -6483,7 +6483,7 @@ impl Document {
         let old_parent = self.links(node).and_then(|links| links.parent);
         let leaves_field = old_parent.is_some_and(|old| self.is_text_of_field(old, node));
         let removed_boxes = !leaves_field && self.node_makes_boxes(node);
-        let (place, emptied) = (self.gap_of_child(node), self.emptied_by_removal(node));
+        let (removed, emptied) = (self.removed_child(node), self.emptied_by_removal(node));
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, node));
         self.invalidate_relative_selectors_for_removal(node);
         self.drop_style_snapshots_in_subtree(node);
@@ -6505,7 +6505,7 @@ impl Document {
         }
         self.maybe_refresh_base_after_removal(node);
         if !leaves_field {
-            self.mark_removal_damage(old_parent, place, emptied, removed_boxes);
+            self.mark_removal_damage(old_parent, removed, emptied, removed_boxes);
         }
         self.sync_url_target_after_move(node);
     }
@@ -6641,7 +6641,7 @@ impl Document {
         let old_parent = self.links(node).and_then(|links| links.parent);
         let leaves_field = old_parent.is_some_and(|old| self.is_text_of_field(old, node));
         let removed_boxes = !leaves_field && self.node_makes_boxes(node);
-        let (place, emptied) = (self.gap_of_child(node), self.emptied_by_removal(node));
+        let (removed, emptied) = (self.removed_child(node), self.emptied_by_removal(node));
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, node));
         self.invalidate_relative_selectors_for_removal(node);
         self.subtract_connected_styles(node);
@@ -6673,7 +6673,7 @@ impl Document {
             }
         }
         if !leaves_field {
-            self.mark_removal_damage(old_parent, place, emptied, removed_boxes);
+            self.mark_removal_damage(old_parent, removed, emptied, removed_boxes);
         }
         self.sync_url_target_if_dirty();
         true
