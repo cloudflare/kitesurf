@@ -296,6 +296,8 @@ pub struct Vm {
     pub(crate) intact_promise_protocol: Option<(u64, ObjectId)>,
     pub(crate) array_iteration: iter::KnownIteration,
     pub regs: Vec<Value>,
+    pub regs_limit: usize,
+    pub(crate) parked_gen: Option<iter::ParkedGen>,
     pub frames: Vec<CallFrame>,
     pub cold_frames: Vec<CallFrameCold>,
     pub handle_stack: Vec<Value>,
@@ -379,6 +381,8 @@ impl Vm {
             intact_promise_protocol: None,
             array_iteration: None,
             regs: Vec::new(),
+            regs_limit: 0,
+            parked_gen: None,
             frames: Vec::new(),
             cold_frames: Vec::new(),
             handle_stack: Vec::new(),
@@ -633,11 +637,22 @@ impl Vm {
     }
 
     fn visit_data_roots(&self, visit: &mut impl FnMut(Value)) {
-        for &value in self.live_registers() {
-            visit(value);
-        }
         for frame in &self.frames {
+            let gen_slot = usize::from(frame.has_flag(FRAME_IS_GENERATOR));
+            let start = (frame.reg_base as usize).saturating_sub(gen_slot);
+            let end = (frame.reg_end as usize).min(self.regs.len());
+            for &value in self.regs.get(start..end).unwrap_or(&[]) {
+                visit(value);
+            }
             visit(Value::from_object(frame.closure));
+        }
+        if let Some(parked) = self.parked_gen {
+            let start = (parked.frame.reg_base as usize).saturating_sub(1);
+            let end = (parked.frame.reg_end as usize).min(self.regs.len());
+            for &value in self.regs.get(start..end).unwrap_or(&[]) {
+                visit(value);
+            }
+            visit(Value::from_object(parked.frame.closure));
         }
         for &value in self.handle_stack.iter().chain(&self.kept_targets) {
             visit(value);
