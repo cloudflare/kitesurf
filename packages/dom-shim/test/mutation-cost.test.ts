@@ -205,7 +205,7 @@ const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
   ],
   [
     "inserting a fragment of rows",
-    5,
+    2,
     (list, size) => {
       const fragment = liveDocument().createDocumentFragment();
       for (let i = 0; i < size; i++) fragment.appendChild(make("li"));
@@ -214,7 +214,7 @@ const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
   ],
   [
     "moving every row to the front",
-    14,
+    4,
     (list, size) => () => {
       for (let i = 0; i < size; i++) {
         const last = list.lastChild;
@@ -232,7 +232,7 @@ const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
   ],
   [
     "removing every second row",
-    4,
+    1,
     (list) => {
       const rows = wrapRows(list);
       return () => {

@@ -152,7 +152,6 @@ export function bumpMutationSeq(hint?: MutationHint, attrsUnchanged = false): vo
   ) {
     inlineStyleInvalidator?.(-1);
   }
-  cs.lastMutationAt = Date.now();
   for (const h of postMutationHooks) {
     try {
       h(hint);

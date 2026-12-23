@@ -248,7 +248,6 @@ function tryFastInsert(parent: NodeBase, child: NodeBase, refChild: NodeBase | n
   if (packed < 0) return false;
   const flags = packed & 15;
   afterInsertNode(childId, (flags & INSERT_FLAG_IN_DETACHED_PARENT) !== 0);
-  maybeScheduleSlotchange(parentId);
   bumpMutationSeq(undefined, true);
   const wasMoved = (flags & INSERT_FLAG_WAS_MOVED) !== 0;
   notifyInsertedWithContent(child, wasMoved, flags & 3);
@@ -2133,7 +2132,6 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       );
       if (result >= 0) {
         afterRemoveNode(childId, (result & INSERT_FLAG_IN_DETACHED_PARENT) !== 0);
-        maybeScheduleSlotchange(parentId);
         bumpMutationSeq(undefined, true);
         if (ksInternals.cdpDomActive) {
           recordCdpMutation({
