@@ -674,7 +674,7 @@ impl<'a> Parser<'a> {
                 let slot = usize::from(offset) - cap;
                 if !outside_reserved {
                     let count = members.saturating_sub(cap).max(slot + 1);
-                    outside_reserved = self.heap.reserve_outside(id, count).is_some();
+                    outside_reserved = self.heap.reserve_outside_exact(id, count).is_some();
                 }
                 if outside_reserved { self.heap.set_outside_value(id, slot as u32, value); }
             }

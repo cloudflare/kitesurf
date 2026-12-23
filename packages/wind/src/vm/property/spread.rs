@@ -53,7 +53,7 @@ pub(super) fn copy_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> bool 
     }
     if inline < count {
         let outside = usize::from(count - inline);
-        let Some(buffer) = vm.heap.reserve_outside(dest, outside) else {
+        let Some(buffer) = vm.heap.reserve_outside_exact(dest, outside) else {
             return false;
         };
         dst.aux = buffer.raw();
