@@ -188,8 +188,27 @@ impl<'a> Walk<'a> {
                 style.direction,
             ),
         };
-        let abs = (rect.x, rect.y);
-        self.children(root, frag, style, abs, &used, content_abs, &mut ctx);
+        self.children(root, frag, style, &used, content_abs, &mut ctx);
+        self.check_end(&ctx, frag, style, &used);
+    }
+
+    fn check_end(&mut self, ctx: &Context, frag: FragmentId, style: &BoxStyle, used: &Used) {
+        if ctx.floats.is_empty() || !style.height.is_auto() {
+            return;
+        }
+        let old = self
+            .old
+            .fragments
+            .get(frag)
+            .map_or(0.0, |f| f.border_rect.height)
+            - used.edges_y;
+        let end = ctx.floats.end();
+        if old + 1e-3 < end {
+            self.report.note(format!(
+                "floats end at {end} past the context end {old}, {} floats",
+                ctx.floats.len()
+            ));
+        }
     }
 
     /// Walk the children of `parent` in document order inside `ctx`.
@@ -198,11 +217,14 @@ impl<'a> Walk<'a> {
         parent: BoxId,
         parent_frag: FragmentId,
         parent_style: &BoxStyle,
-        parent_abs: (f32, f32),
         parent_used: &Used,
         parent_content_abs: (f32, f32),
         ctx: &mut Context,
     ) {
+        let parent_abs = (
+            parent_content_abs.0 - parent_used.edge_left,
+            parent_content_abs.1 - parent_used.edge_top,
+        );
         let content_inline = (self.old.exact_rect(parent_frag).map_or(0.0, |r| r.width)
             - parent_used.edges_x)
             .max(0.0);
@@ -413,10 +435,11 @@ impl<'a> Walk<'a> {
                     style.direction,
                 ),
             };
-            self.children(id, frag, style, abs, &used, content_abs, &mut inner);
+            self.children(id, frag, style, &used, content_abs, &mut inner);
+            self.check_end(&inner, frag, style, &used);
         } else {
             let content_abs = (abs.0 + used.edge_left, abs.1 + used.edge_top);
-            self.children(id, frag, style, abs, &used, content_abs, ctx);
+            self.children(id, frag, style, &used, content_abs, ctx);
         }
     }
 
@@ -489,7 +512,7 @@ impl<'a> Walk<'a> {
                     style.direction,
                 ),
             };
-            self.children(id, frag, style, abs, used, content_abs, &mut inner);
+            self.children(id, frag, style, used, content_abs, &mut inner);
         }
     }
 }

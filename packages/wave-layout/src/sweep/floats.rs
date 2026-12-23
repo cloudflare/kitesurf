@@ -12,35 +12,35 @@ use crate::geometry::{Direction, LogicalPoint, LogicalRect, LogicalSize};
 use crate::style_extract::{BoxStyle, FloatSide};
 
 /// The same slack as `fc/inline.rs` uses for a band that just fits.
-pub(super) const FIT_SLACK: f32 = 1e-3;
+pub const FIT_SLACK: f32 = 1e-3;
 
 /// The margin box of a float, and where its border box starts inside it.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct MarginBox {
-    pub(super) inline: f32,
-    pub(super) block: f32,
-    pub(super) inline_start: f32,
-    pub(super) block_start: f32,
+pub struct MarginBox {
+    pub inline: f32,
+    pub block: f32,
+    pub inline_start: f32,
+    pub block_start: f32,
 }
 
 /// The inline band of the block whose content is being laid out, in the coordinates of the
 /// formatting context.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Band {
-    pub(super) origin: f32,
-    pub(super) inline: f32,
+pub struct Band {
+    pub origin: f32,
+    pub inline: f32,
 }
 
 /// The floats of one block formatting context, and the band of the block being walked.
 #[derive(Clone, Debug)]
-pub(super) struct Floats {
+pub struct Floats {
     space: ExclusionSpace,
     band: Band,
     direction: Direction,
 }
 
 impl Floats {
-    pub(super) fn new(band: Band, direction: Direction) -> Self {
+    pub fn new(band: Band, direction: Direction) -> Self {
         Self {
             space: ExclusionSpace::new(),
             band,
@@ -49,20 +49,20 @@ impl Floats {
     }
 
     /// The band of the block whose children are about to be laid out.
-    pub(super) fn set_band(&mut self, band: Band) {
+    pub fn set_band(&mut self, band: Band) {
         self.band = band;
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.space.len()
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.space.is_empty()
     }
 
     /// The free inline range at `y` for a box `height` high, in the block's own coordinates.
-    pub(super) fn band(&self, y: f32, height: f32) -> (f32, f32) {
+    pub fn band(&self, y: f32, height: f32) -> (f32, f32) {
         if self.space.ends_above(y) {
             return (0.0, self.band.inline);
         }
@@ -72,14 +72,14 @@ impl Floats {
     }
 
     /// The end of every float, for the height of the context that holds them.
-    pub(super) fn end(&self) -> f32 {
+    pub fn end(&self) -> f32 {
         self.space.max_float_block_end()
     }
 
     /// Where a box with a context of its own fits beside the floats: its block position and its
     /// local inline band. `margins` may overlap floats, so each only counts where it reaches past
     /// them. This is `local_float_band` of `fc/block.rs`.
-    pub(super) fn band_for_block(
+    pub fn band_for_block(
         &self,
         start: f32,
         inline: f32,
@@ -128,14 +128,27 @@ impl Floats {
 
     /// Place a float whose size is known and record its exclusion. Returns the border box origin
     /// relative to the content box of the block that holds it, as `layout_float` does.
-    pub(super) fn place(
+    pub fn place(
         &mut self,
         style: &BoxStyle,
         margin_box: MarginBox,
         cursor: f32,
         pending: f32,
     ) -> (f32, f32) {
-        self.place_float(style, margin_box, cursor, pending)
+        self.place_float(style, margin_box, cursor, pending, None)
+    }
+
+    /// Place a float that a later margin can still move. `margin` is the collapsed margin its
+    /// block already counts.
+    pub fn place_open(
+        &mut self,
+        style: &BoxStyle,
+        margin_box: MarginBox,
+        cursor: f32,
+        pending: f32,
+        margin: f32,
+    ) -> (f32, f32) {
+        self.place_float(style, margin_box, cursor, pending, Some(margin))
     }
 
     fn place_float(
@@ -144,6 +157,7 @@ impl Floats {
         margin_box: MarginBox,
         cursor: f32,
         pending: f32,
+        open_margin: Option<f32>,
     ) -> (f32, f32) {
         let (clear_start, clear_end) = clear_flags(style.clear, self.direction);
         let mut start = cursor + pending;
@@ -175,7 +189,12 @@ impl Floats {
                 block: margin_box.block,
             },
         };
-        self.space.add_float(FloatExclusion { rect, side });
+        match open_margin {
+            Some(margin) => self
+                .space
+                .add_open_float(FloatExclusion { rect, side }, margin),
+            None => self.space.add_float(FloatExclusion { rect, side }),
+        }
         (
             inline + margin_box.inline_start,
             band_y + margin_box.block_start,
@@ -183,12 +202,46 @@ impl Floats {
     }
 
     /// The block position after clearing the sides that `style.clear` names.
-    pub(super) fn clearance(&self, style: &BoxStyle, y: f32) -> f32 {
+    pub fn clearance(&self, style: &BoxStyle, y: f32) -> f32 {
         let (clear_start, clear_end) = clear_flags(style.clear, self.direction);
         if !clear_start && !clear_end {
             return y;
         }
         self.space.clearance_offset(clear_start, clear_end, y)
+    }
+
+    /// Whether clearing the sides of `style` clears a float that a margin can still move.
+    pub fn clears_open(&self, style: &BoxStyle) -> bool {
+        let (clear_start, clear_end) = clear_flags(style.clear, self.direction);
+        self.space.clears_open_float(clear_start, clear_end)
+    }
+
+    /// Fix the open floats in place now that `margin` is final. Returns whether any moved.
+    pub fn settle(&mut self, margin: f32) -> bool {
+        self.space.settle(margin)
+    }
+
+    /// Move the open floats to where they sit if their block's top margin sums to `margin`.
+    pub fn move_open_floats(&mut self, margin: f32) {
+        self.space.move_open_floats(margin);
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.space.is_settled()
+    }
+
+    /// Remember the floats tracked so far, to return to them with `restore`.
+    pub fn snapshot(&self) -> crate::context::ExclusionSnapshot {
+        self.space.snapshot()
+    }
+
+    pub fn restore(&mut self, snapshot: crate::context::ExclusionSnapshot) {
+        self.space.restore(snapshot);
+    }
+
+    /// The bytes this state keeps, so that a stop can report its size.
+    pub fn state_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.space.len() * std::mem::size_of::<FloatExclusion>()
     }
 }
 

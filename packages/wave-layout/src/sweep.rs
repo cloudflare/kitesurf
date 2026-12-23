@@ -33,6 +33,7 @@ pub use generated_probe::GeneratedProbe;
 pub use grid_probe::grid_report;
 pub use intrinsic_probe::IntrinsicProbe;
 pub use lines_probe::LinesProbe;
+pub use floats::{Band, Floats, MarginBox};
 pub use floats_probe::FloatsProbe;
 pub use probe::SweepProbe;
 pub use table_probe::TableProbe;
