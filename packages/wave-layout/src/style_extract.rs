@@ -424,6 +424,64 @@ impl LengthPctAuto {
         ))
     }
 
+    /// Whether this is `calc-size(auto, ...)`, which sizes as `auto` before its sum.
+    pub fn is_auto_basis_calc(self) -> bool {
+        let Self::CalcSize { index } = self else {
+            return false;
+        };
+        calc_size_data(index).is_some_and(|data| data.basis == CalcSizeBasis::Auto)
+    }
+
+    /// Whether the value takes the `auto` size in its context.
+    pub fn is_auto_sizing(self) -> bool {
+        self.is_auto() || self.is_auto_basis_calc()
+    }
+
+    /// Whether the value names an intrinsic size or a `calc-size()` with one as its basis.
+    pub fn is_intrinsic_size(self) -> bool {
+        matches!(self, Self::MinContent | Self::MaxContent | Self::FitContent)
+            || (matches!(self, Self::CalcSize { .. }) && !self.is_auto_basis_calc())
+    }
+
+    /// The content size after a `calc-size(auto, ...)` sum is applied to the `auto` content size.
+    pub fn calc_size_auto(
+        self,
+        content: f32,
+        extra: f32,
+        sizing: BoxSizing,
+        pct_basis: Option<f32>,
+    ) -> f32 {
+        if !self.is_auto_basis_calc() || !content.is_finite() {
+            return content;
+        }
+        let basis = match sizing {
+            BoxSizing::BorderBox => content + extra,
+            BoxSizing::ContentBox => content,
+        };
+        let Some(resolved) = self.resolve_calc_size(basis, pct_basis) else {
+            return content;
+        };
+        match sizing {
+            BoxSizing::BorderBox => (resolved - extra).max(0.0),
+            BoxSizing::ContentBox => resolved.max(0.0),
+        }
+    }
+
+    /// The `auto` limit result with a `calc-size(auto, ...)` sum applied to it.
+    pub fn calc_size_auto_limit(
+        self,
+        auto_value: f32,
+        extra: f32,
+        sizing: BoxSizing,
+        pct_basis: Option<f32>,
+    ) -> f32 {
+        if self.is_auto_basis_calc() {
+            self.calc_size_auto(auto_value, extra, sizing, pct_basis)
+        } else {
+            auto_value
+        }
+    }
+
     /// Resolve a `calc-size()` value from intrinsic sizes and the available inline space.
     pub fn calc_size_basis(
         self,
@@ -448,10 +506,11 @@ impl LengthPctAuto {
 
     /// Whether the content alone decides a block size with this value.
     pub fn fits_content(self) -> bool {
-        matches!(
-            self,
-            Self::Auto | Self::MinContent | Self::MaxContent | Self::FitContent
-        )
+        self.is_auto_basis_calc()
+            || matches!(
+                self,
+                Self::Auto | Self::MinContent | Self::MaxContent | Self::FitContent
+            )
     }
 
     /// Whether this value is the CSS `auto` keyword.

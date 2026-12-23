@@ -666,20 +666,23 @@ pub(crate) fn place_oof_candidates(
             static_end: static_pos.y_end,
         };
         let min_w = resolve_size(style.min_width, Some(cb_w), extra_w, style.box_sizing)
+            .or_else(|| style.min_width.is_auto_basis_calc().then(|| style.min_width.calc_size_auto(0.0, extra_w, style.box_sizing, Some(cb_w))))
             .unwrap_or(0.0)
             .max(0.0);
         let max_w = resolve_size(style.max_width, Some(cb_w), extra_w, style.box_sizing)
+            .or_else(|| style.max_width.is_auto_basis_calc().then(|| style.max_width.calc_size_auto(f32::INFINITY, extra_w, style.box_sizing, Some(cb_w))))
             .unwrap_or(f32::INFINITY)
             .max(min_w);
-        let limit_h = |value: LengthPctAuto| {
+        let limit_h = |value: LengthPctAuto, auto_content: f32| {
             if value == LengthPctAuto::Stretch {
                 let insets = v_insets.map(|inset| inset.or(Some(0.0)));
                 return stretch_content(cb_h, insets, margin[0], margin[2], extra_h);
             }
             resolve_size(value, Some(cb_h), extra_h, style.box_sizing)
+                .or_else(|| value.is_auto_basis_calc().then(|| value.calc_size_auto(auto_content, extra_h, style.box_sizing, Some(cb_h))))
         };
-        let min_h = limit_h(style.min_height).unwrap_or(0.0).max(0.0);
-        let max_h = limit_h(style.max_height)
+        let min_h = limit_h(style.min_height, 0.0).unwrap_or(0.0).max(0.0);
+        let max_h = limit_h(style.max_height, f32::INFINITY)
             .unwrap_or(f32::INFINITY)
             .max(min_h);
         let spec_w = resolve_size(width_lp, Some(cb_w), extra_w, style.box_sizing)
@@ -733,7 +736,8 @@ pub(crate) fn place_oof_candidates(
         let stretched_w = stretch_content(cb_w, h_insets, margin[3], margin[1], extra_w);
         let stretched_h = stretch_content(cb_h, v_insets, margin[0], margin[2], extra_h);
         // Only `auto` stretches between insets; the content keywords keep their own size.
-        if width_lp.is_auto() && can_stretch(align_h, own_h, true) {
+        if width_lp.is_auto_sizing() && can_stretch(align_h, own_h, true) {
+            let stretched_w = stretched_w.map(|w| width_lp.calc_size_auto(w, extra_w, style.box_sizing, Some(cb_w)));
             content_w = if is_replaced {
                 stretched_w.or(content_w)
             } else {
@@ -743,7 +747,8 @@ pub(crate) fn place_oof_candidates(
             let insets = h_insets.map(|inset| inset.or(Some(0.0)));
             content_w = stretch_content(cb_w, insets, margin[3], margin[1], extra_w);
         }
-        if height_lp.is_auto() && can_stretch(align_v, own_v, false) {
+        if height_lp.is_auto_sizing() && can_stretch(align_v, own_v, false) {
+            let stretched_h = stretched_h.map(|h| height_lp.calc_size_auto(h, extra_h, style.box_sizing, Some(cb_h)));
             content_h = if is_replaced {
                 stretched_h.or(content_h)
             } else {
@@ -753,7 +758,7 @@ pub(crate) fn place_oof_candidates(
             let insets = v_insets.map(|inset| inset.or(Some(0.0)));
             content_h = stretch_content(cb_h, insets, margin[0], margin[2], extra_h);
         }
-        let both_auto = width_lp.is_auto() && height_lp.is_auto();
+        let both_auto = width_lp.is_auto_sizing() && height_lp.is_auto_sizing();
         if ratio.is_some() && both_auto && !is_replaced {
             if mode.is_vertical() {
                 if let Some(h) = stretched_h.filter(|_| align_v.is_none()) {
@@ -766,7 +771,8 @@ pub(crate) fn place_oof_candidates(
             }
         }
         // The ratio carries a limit over only if no axis has a size of its own.
-        let has_own_size = is_replaced || spec_w.is_some() || spec_h.is_some();
+        let has_own_size = is_replaced || spec_w.is_some() || spec_h.is_some()
+            || width_lp.is_auto_basis_calc() || height_lp.is_auto_basis_calc();
         let (eff_min_w, eff_max_w, eff_min_h, eff_max_h) = match ratio {
             Some(r) if !has_own_size => {
                 let min_w_from_h = if min_h > 0.0 {
@@ -815,7 +821,7 @@ pub(crate) fn place_oof_candidates(
         }
         if mode.is_vertical() {
             if content_h.is_none() {
-                let basis = if height_lp.is_auto() {
+                let basis = if height_lp.is_auto_sizing() {
                     v_space.unwrap_or(cb_h)
                 } else {
                     cb_h
@@ -840,7 +846,7 @@ pub(crate) fn place_oof_candidates(
                 }
             }
         } else if content_w.is_none() {
-            let basis = if width_lp.is_auto() {
+            let basis = if width_lp.is_auto_sizing() {
                 h_space.unwrap_or(cb_w)
             } else {
                 cb_w
@@ -876,7 +882,7 @@ pub(crate) fn place_oof_candidates(
         let block_stretched = v_insets[0].is_some() && v_insets[1].is_some();
         let ratio_auto_block = !mode.is_vertical()
             && kind != BoxKind::Replaced
-            && height_lp.is_auto()
+            && height_lp.is_auto_sizing()
             && ratio.is_some()
             && !block_stretched
             && spec_h.is_none();
@@ -1885,13 +1891,25 @@ pub(super) fn shrink_inline_size(
     };
     measure_space.pct_inline = Some(inline_cb);
     measure_space.fixed_inline = Some(inline_cb);
-    let intrinsic = ctx.measure_intrinsic(box_id, &measure_space);
+    let intrinsic = if preferred.is_auto_basis_calc() {
+        ctx.measure_for_width(box_id, &measure_space, preferred)
+    } else {
+        ctx.measure_intrinsic(box_id, &measure_space)
+    };
     let size = match preferred {
         LengthPctAuto::MinContent => intrinsic.min_content,
         LengthPctAuto::MaxContent => intrinsic.max_content,
         _ => intrinsic.max_content.min(available),
     };
-    size.max(intrinsic.min_content).max(0.0)
+    let size = size.max(intrinsic.min_content).max(0.0);
+    let padding = style.padding.map(|v| v.resolve_or_zero(Some(inline_cb)).max(0.0));
+    let border = style.border.map(|v| v.max(0.0));
+    let extra = if mode.is_vertical() {
+        padding[0] + padding[2] + border[0] + border[2]
+    } else {
+        padding[1] + padding[3] + border[1] + border[3]
+    };
+    preferred.calc_size_auto(size, extra, style.box_sizing, Some(inline_cb))
 }
 
 pub(super) fn child_constraint_space(
