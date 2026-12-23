@@ -1377,6 +1377,49 @@ impl<'a> Sweep<'a, '_> {
         Ok(record)
     }
 
+    /// Lay out one block's subtree as the root of a fresh record list.
+    pub(in crate::sweep) fn subtree(
+        &mut self,
+        node: NodeId,
+        style: u32,
+        used: Used,
+    ) -> Result<u32, String> {
+        let mark = self.records.mark();
+        let open = self.work.open.len();
+        let saved = std::mem::replace(&mut self.state.frames, self.pool.pop().unwrap_or_default());
+        let saved_floats = std::mem::replace(
+            &mut self.state.floats,
+            self.float_pool.pop().unwrap_or_default(),
+        );
+        let is_bfc = self.is_bfc(node, self.styles.get(style).flags);
+        let index = self.build_frame(node, style, used, NO_RECORD, is_bfc);
+        if !self.state.frames[index].has(crate::sweep::flow::FRAME_TOP_OPEN) {
+            self.settle(index, None);
+        }
+        self.start_generated(index);
+        while self.refusal.is_none() {
+            let Some(frame) = self.state.frames.last() else {
+                break;
+            };
+            match frame.next {
+                Some(next) => self.visit(next),
+                None => self.close(),
+            }
+        }
+        self.work.open.truncate(open);
+        self.state.frames.clear();
+        self.pool
+            .push(std::mem::replace(&mut self.state.frames, saved));
+        self.state.floats.clear();
+        self.float_pool
+            .push(std::mem::replace(&mut self.state.floats, saved_floats));
+        if let Some(reason) = self.refusal.take() {
+            self.records.rollback(mark);
+            return Err(reason.key());
+        }
+        Ok(mark.block)
+    }
+
     pub(in crate::sweep) fn flow_container(
         &mut self,
         index: usize,

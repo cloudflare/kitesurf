@@ -7,9 +7,12 @@
 use std::ops::Range;
 
 use super::walk::nested::Mark;
-use super::record::{ParagraphOverflow, PositionedRecord, RecordList, NO_RECORD, RECORD_DEAD};
+use super::record::{
+    BlockRecord, ParagraphOverflow, ParagraphRecord, PositionedRecord, RecordList, NO_RECORD,
+    RECORD_DEAD,
+};
 use super::walk::Records;
-use crate::sweep::lines::ParagraphRange;
+use crate::sweep::lines::{AtomicRange, ExclusionRange, ParagraphRange};
 
 #[derive(Clone, Copy)]
 struct Span {
@@ -42,6 +45,25 @@ impl Span {
     fn rebase_count(self, value: usize) -> Result<usize, &'static str> {
         Ok(self.rebase(u32::try_from(value).map_err(|_| "mark")?)? as usize)
     }
+}
+
+fn sub_mark(
+    mark: &mut Mark,
+    bases: (u32, u32, u32, u32, u32, u32, u32, u32),
+) -> Result<(), &'static str> {
+    let sub = |value: u32, base: u32| -> Result<u32, &'static str> {
+        value.checked_sub(base).ok_or("extract")
+    };
+    let (s, p, o, a, ar, x, xr, pos) = bases;
+    mark.block = sub(mark.block, s)?;
+    mark.paragraph = sub(mark.paragraph, p)?;
+    mark.paragraph_overflows = sub(mark.paragraph_overflows as u32, o)? as usize;
+    mark.atomics = sub(mark.atomics as u32, a)? as usize;
+    mark.atomic_ranges = sub(mark.atomic_ranges as u32, ar)? as usize;
+    mark.exclusions = sub(mark.exclusions as u32, x)? as usize;
+    mark.exclusion_ranges = sub(mark.exclusion_ranges as u32, xr)? as usize;
+    mark.positioned = sub(mark.positioned as u32, pos)? as usize;
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -248,7 +270,174 @@ fn fix_positioned(
 }
 
 impl Records {
-    /// Replace the block range `old` by the blocks of `new`. `new` has local indices
+    /// Copy one subtree range into local records whose root is 0, with indices rebased.
+    pub(super) fn extract(&self, range: Range<u32>) -> Result<Records, &'static str> {
+        let (s, e) = (range.start, range.end);
+        if s >= e || e > self.blocks.len() {
+            return Err("range");
+        }
+        if !self.blocks.dense() || !self.paragraphs.dense() {
+            return Err("chunk hole");
+        }
+        let root = *self.blocks.get(s).ok_or("old root")?;
+        if root.end != e {
+            return Err("root");
+        }
+        let sub = |value: u32, base: u32| -> Result<u32, &'static str> {
+            value.checked_sub(base).ok_or("extract")
+        };
+        let mut local = Records::default();
+        for at in s..e {
+            let block = *self.blocks.get(at).ok_or("block")?;
+            let parent = if block.parent == NO_RECORD || block.parent < s || block.parent >= e {
+                NO_RECORD
+            } else {
+                sub(block.parent, s)?
+            };
+            local.blocks.push(BlockRecord {
+                parent,
+                end: sub(block.end, s)?,
+                ..block
+            });
+        }
+        let (p_s, p_e) = find_span(
+            self.paragraphs.len(),
+            |at| Ok(self.paragraphs.get(at).ok_or("paragraph")?.block),
+            s,
+            e,
+        )?;
+        for at in p_s..p_e {
+            let paragraph = *self.paragraphs.get(at).ok_or("paragraph")?;
+            local.paragraphs.push(ParagraphRecord {
+                block: sub(paragraph.block, s)?,
+                ..paragraph
+            });
+        }
+        let (o_s, o_e) = find_span(
+            self.paragraph_overflows.len() as u32,
+            |at| {
+                Ok(self
+                    .paragraph_overflows
+                    .get(at as usize)
+                    .ok_or("overflow")?
+                    .paragraph)
+            },
+            p_s,
+            p_e,
+        )?;
+        for overflow in &self.paragraph_overflows[o_s as usize..o_e as usize] {
+            local.paragraph_overflows.push(ParagraphOverflow {
+                paragraph: sub(overflow.paragraph, p_s)?,
+                ..*overflow
+            });
+        }
+        let (atomic_source, atomic_ranges) = range_span(
+            &self.atomic_ranges,
+            (p_s, p_e),
+            self.atomics.len() as u32,
+            self.atomic_ranges.len() as u32,
+        )?;
+        local.atomics.extend_from_slice(
+            &self.atomics[atomic_source.start as usize..atomic_source.end as usize],
+        );
+        for at in atomic_ranges.start..atomic_ranges.end {
+            let range = *self.atomic_ranges.get(at as usize).ok_or("range")?;
+            local.atomic_ranges.push(AtomicRange {
+                paragraph: sub(range.paragraph, p_s)?,
+                start: sub(range.start, atomic_source.start)?,
+                ..range
+            });
+        }
+        let (exclusion_source, exclusion_ranges) = range_span(
+            &self.exclusion_ranges,
+            (p_s, p_e),
+            self.exclusions.len() as u32,
+            self.exclusion_ranges.len() as u32,
+        )?;
+        local.exclusions.extend_from_slice(
+            &self.exclusions[exclusion_source.start as usize..exclusion_source.end as usize],
+        );
+        for at in exclusion_ranges.start..exclusion_ranges.end {
+            let range = *self.exclusion_ranges.get(at as usize).ok_or("range")?;
+            local.exclusion_ranges.push(ExclusionRange {
+                paragraph: sub(range.paragraph, p_s)?,
+                start: sub(range.start, exclusion_source.start)?,
+                ..range
+            });
+        }
+        let (pos_s, pos_e) = find_span(
+            self.positioned.len() as u32,
+            |at| {
+                let position = self.positioned.get(at as usize).ok_or("positioned")?;
+                Ok(if position.origin != NO_RECORD {
+                    position.origin
+                } else {
+                    position.block
+                })
+            },
+            s,
+            e,
+        )?;
+        for at in pos_s as usize..pos_e as usize {
+            let position = *self.positioned.get(at as usize).ok_or("positioned")?;
+            let inside = |value: u32, base: u32, end: u32| -> Result<u32, &'static str> {
+                if value == NO_RECORD {
+                    Ok(NO_RECORD)
+                } else if value >= base && value < end {
+                    sub(value, base)
+                } else {
+                    Err("positioned")
+                }
+            };
+            local.positioned.push(PositionedRecord {
+                block: inside(position.block, s, e)?,
+                origin: inside(position.origin, s, e)?,
+                paragraph: inside(position.paragraph, p_s, p_e)?,
+                ..position
+            });
+        }
+        local.recount_positioned();
+        for &(id, value) in self.margins.entries() {
+            if id >= s && id < e {
+                local.margins.insert(sub(id, s)?, value);
+            }
+        }
+        for &(id, value) in self.captions.entries() {
+            if id >= s && id < e {
+                local.captions.insert(sub(id, s)?, value);
+            }
+        }
+        for &(id, value) in self.borders.entries() {
+            if id >= s && id < e {
+                local.borders.insert(sub(id, s)?, value);
+            }
+        }
+        let bases = (
+            s,
+            p_s,
+            o_s,
+            atomic_source.start,
+            atomic_ranges.start,
+            exclusion_source.start,
+            exclusion_ranges.start,
+            pos_s,
+        );
+        for &(id, saved) in self.reuse.saved.entries() {
+            if id >= s && id < e {
+                let mut copy = saved;
+                sub_mark(&mut copy.inputs.start, bases)?;
+                sub_mark(&mut copy.end, bases)?;
+                local.reuse.saved.insert(sub(id, s)?, copy);
+            }
+        }
+        local.first_dead = match self.first_dead {
+            Some(first) if first >= s && first < e => Some(sub(first, s)?),
+            _ => None,
+        };
+        Ok(local)
+    }
+
+    /// Replace the block range old by the blocks of new. new has local indices
     /// (its root is 0); the root keeps the old range's parent.
     pub(super) fn splice(&mut self, old: Range<u32>, new: Records) -> Result<(), &'static str> {
         let (s, e) = (old.start, old.end);

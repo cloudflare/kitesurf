@@ -94,23 +94,13 @@ pub fn check(
 /// Update the records of `probe` after an edit, without a fresh sweep.
 pub fn debug_update(
     probe: &mut SweepProbe,
+    engine: &LayoutEngine,
     doc: &Document,
     text: &mut TextContext,
     marks: &ReuseMarks,
     _edit: &str,
 ) -> String {
-    let outcome = {
-        let mut styles = Styles::new(doc);
-        let mut finder = LineFinder::new(text);
-        update::apply(
-            probe.records_mut(),
-            doc,
-            &mut styles,
-            &mut finder,
-            marks.marks(),
-            None,
-        )
-    };
+    let outcome = probe.apply_update(engine, doc, text, marks.marks(), None);
     let (covered, reason) = match outcome {
         Outcome::Covered => (true, ""),
         Outcome::NotCovered(reason) => (false, reason),
@@ -129,23 +119,12 @@ pub fn debug_update_check(
     _edit: &str,
 ) -> String {
     let before = probe.result();
-    let outcome = {
-        let mut styles = Styles::new(doc);
-        let mut finder = LineFinder::new(text);
-        let old = OldPage {
-            boxes: &engine.boxes,
-            fragments: &engine.fragments,
-            backup: &engine.round_backup,
-        };
-        update::apply(
-            probe.records_mut(),
-            doc,
-            &mut styles,
-            &mut finder,
-            marks.marks(),
-            Some(old),
-        )
+    let old = OldPage {
+        boxes: &engine.boxes,
+        fragments: &engine.fragments,
+        backup: &engine.round_backup,
     };
+    let outcome = probe.apply_update(engine, doc, text, marks.marks(), Some(old));
     let (covered, reason, wrong, differences, first) = match outcome {
         Outcome::Covered => {
             let fresh = sweep_records(engine, doc, text);

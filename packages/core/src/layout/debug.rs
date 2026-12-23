@@ -111,6 +111,7 @@ impl SweepHandle {
         let doc = &mut *doc;
         wave_layout::sweep::reuse_probe::debug_update(
             &mut self.0,
+            &doc.layout,
             &doc.dom,
             &mut doc.text,
             &marks,

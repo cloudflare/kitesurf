@@ -232,6 +232,12 @@ impl Kept {
         if block.node != ask.block || key != ask.hash || !self.live(old.block) {
             return 6;
         }
+        if ask
+            .marks
+            .is_some_and(|marks| marks.bytes.get(old.block as usize) != Some(&0))
+        {
+            return 5;
+        }
         0
     }
 

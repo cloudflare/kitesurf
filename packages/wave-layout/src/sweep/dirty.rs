@@ -58,6 +58,16 @@ impl Marks {
         self.list_parents.clear();
     }
 
+    /// The marks of one record range, with local indices and no roots.
+    pub(super) fn local(&self, start: u32, end: u32) -> Marks {
+        let from = (start as usize).min(self.bytes.len());
+        let to = (end as usize).min(self.bytes.len());
+        Marks {
+            bytes: self.bytes[from..to].to_vec(),
+            ..Marks::default()
+        }
+    }
+
     pub(super) fn any(&self, index: u32) -> bool {
         self.bytes
             .get(index as usize)

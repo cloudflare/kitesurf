@@ -6,6 +6,7 @@
 //! boxes and no fragments, can stop between two blocks, and goes on later with the same result.
 //! Nothing in the product uses it yet: `probe` compares it with the engine that does the layout.
 
+mod child_edit;
 mod content;
 mod dirty;
 mod flex;

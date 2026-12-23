@@ -7,6 +7,7 @@
 use std::fmt::Write as _;
 use std::mem::size_of;
 
+use rustc_hash::FxHashMap;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 use wave_text::font_choice::fnv1a;
@@ -21,6 +22,7 @@ use super::record::{
     RECORD_POSITIONED,
 };
 use super::styles::Styles;
+use super::update::{self, Outcome};
 use super::Since;
 use super::walk::{Records, State, Sweep};
 use super::width_store::WidthStore;
@@ -101,6 +103,8 @@ pub struct SweepProbe {
     complete: Option<(u32, f32)>,
     /// What a counted run did, as JSON.
     work: Option<String>,
+    /// Node to box of the layout that the last sweep read.
+    box_ids: FxHashMap<NodeId, BoxId>,
 }
 
 fn bits(rect: PhysicalRect) -> [u32; 4] {
@@ -150,8 +154,38 @@ impl SweepProbe {
             generation,
             styles: style_print(&engine.boxes),
             width: doc.viewport().width.to_bits(),
+            box_ids,
             ..Self::default()
         }
+    }
+
+    /// Update the records for an edit with the old layout of the page.
+    pub(super) fn apply_update<'d>(
+        &mut self,
+        engine: &'d LayoutEngine,
+        doc: &'d Document,
+        text: &'d mut TextContext,
+        marks: &Marks,
+        live: Option<OldPage<'_>>,
+    ) -> Outcome {
+        self.complete = None;
+        self.records.reuse = Default::default();
+        self.records.live_memo.clear();
+        let old = OldLayout {
+            boxes: &engine.boxes,
+            box_ids: &self.box_ids,
+        };
+        let mut styles = Styles::new(doc);
+        let mut finder = LineFinder::new(text);
+        update::apply(
+            &mut self.records,
+            doc,
+            &mut styles,
+            &mut finder,
+            marks,
+            live,
+            Some(old),
+        )
     }
 
     /// The comparison as JSON.
@@ -272,6 +306,7 @@ impl SweepProbe {
         self.generation = text.fonts.generation();
         self.styles = print;
         self.width = width;
+        self.box_ids = box_ids;
     }
 
     /// Counts and sizes of the last run as JSON, with a hash of all bits that it found.

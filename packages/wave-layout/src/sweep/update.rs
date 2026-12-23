@@ -283,10 +283,16 @@ pub(super) fn apply<'a>(
     records: &mut Records,
     doc: &'a Document,
     styles: &mut Styles<'a>,
-    finder: &mut LineFinder<'_>,
+    finder: &mut LineFinder<'a>,
     marks: &Marks,
     live: Option<super::probe::OldPage<'_>>,
+    layout: Option<super::island::OldLayout<'a>>,
 ) -> Outcome {
+    if super::child_edit::wanted(marks) {
+        if let Some(layout) = layout {
+            return super::child_edit::apply(records, doc, styles, finder, marks, layout);
+        }
+    }
     let collected = match collect(records, doc, styles, finder, marks, live) {
         Ok(collected) => collected,
         Err(reason) => return Outcome::NotCovered(reason),
@@ -309,6 +315,10 @@ struct Collected {
     changes: Vec<(u32, ParagraphRecord)>,
     atomics: Vec<(u32, f32, f32)>,
     height: Option<ChangedParagraph>,
+}
+
+pub(super) fn write_patches(records: &mut Records, patches: Patches) {
+    write(records, Vec::new(), Vec::new(), Some(patches));
 }
 
 fn write(
@@ -614,7 +624,7 @@ pub(super) fn check_style(
     Ok(())
 }
 
-fn check_ancestors(
+pub(super) fn check_ancestors(
     doc: &Document,
     styles: &mut Styles<'_>,
     node: NodeId,
@@ -657,7 +667,7 @@ pub(super) fn needs_flat(
     true
 }
 
-fn content_width(
+pub(super) fn content_width(
     doc: &Document,
     styles: &mut Styles<'_>,
     records: &Records,

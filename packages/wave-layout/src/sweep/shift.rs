@@ -63,6 +63,27 @@ pub(super) fn propagate<'d>(
     root: u32,
     changed: ChangedParagraph,
 ) -> Result<Patches, &'static str> {
+    propagate_change(records, doc, styles, root, Change::Paragraph(&changed))
+}
+
+/// Shift a block whose subtree was laid out again and whose height changed.
+pub(super) fn propagate_block<'d>(
+    records: &Records,
+    doc: &'d Document,
+    styles: &mut Styles<'d>,
+    root: u32,
+    changed: &BlockRecord,
+) -> Result<Patches, &'static str> {
+    propagate_change(records, doc, styles, root, Change::Block(changed))
+}
+
+fn propagate_change<'d>(
+    records: &Records,
+    doc: &'d Document,
+    styles: &mut Styles<'d>,
+    root: u32,
+    change: Change<'_>,
+) -> Result<Patches, &'static str> {
     let chain = chain_ids(records, root)?;
     let infos = chain_infos(records, doc, styles, &chain)?;
     let mut paragraphs: Vec<Vec<u32>> = vec![Vec::new(); infos.len()];
@@ -78,7 +99,10 @@ pub(super) fn propagate<'d>(
     let mut child: Option<BlockRecord> = None;
     for pos in (0..infos.len()).rev() {
         let change = if pos + 1 == infos.len() {
-            Change::Paragraph(&changed)
+            match change {
+                Change::Paragraph(changed) => Change::Paragraph(changed),
+                Change::Block(changed) => Change::Block(changed),
+            }
         } else {
             Change::Block(child.as_ref().ok_or("records")?)
         };
