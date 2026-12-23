@@ -12,7 +12,9 @@ use crate::builtins::collections::{keyed, weak};
 use crate::builtins::object::{get_global, own_entry};
 use crate::builtins::{date_math, math_ops};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ElementsKind, FLAG_EXOTIC, ObjectKind};
+use crate::heap::{
+    ElementsKind, FLAG_EXOTIC, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind,
+};
 use crate::host::HostHooks;
 use crate::string::StringKind;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
@@ -69,6 +71,7 @@ impl Shortcut {
     const NEXT: Self = Self(31);
     const REFLECT_GET: Self = Self(32);
     const REFLECT_HAS: Self = Self(33);
+    const REFLECT_SET: Self = Self(34);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -170,6 +173,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 13] = [
         &[
             ("get", Shortcut::REFLECT_GET),
             ("has", Shortcut::REFLECT_HAS),
+            ("set", Shortcut::REFLECT_SET),
         ],
     ),
 ];
@@ -362,7 +366,11 @@ fn take_shortcut(
     }
     #[cfg(test)]
     let before = footprint(vm);
-    let value = answer(vm, host, shortcut, operands)?;
+    let value = if shortcut.0 >= Shortcut::REFLECT_GET.0 {
+        reflect_shortcut(vm, shortcut, site, operands)?
+    } else {
+        answer(vm, host, shortcut, operands)?
+    };
     #[cfg(test)]
     assert_eq!(footprint(vm), before, "{shortcut:?} needs a call");
     Some(CallOutcome::Value(value))
@@ -472,7 +480,6 @@ fn answer(
             Some(this)
         }
         Shortcut::DATE_NOW => Some(number(date_math::time_clip(host.now_ms()))),
-        Shortcut::REFLECT_GET | Shortcut::REFLECT_HAS => reflect(vm, shortcut, first, second),
         _ => None,
     }
 }
@@ -583,21 +590,67 @@ fn payload_of(vm: &Vm, this: Value, kind: ObjectKind) -> Option<u32> {
     (found == kind).then_some(payload)
 }
 
-/// Traps of proxies mostly end with one of these. The third argument is the receiver, which only
-/// a getter can notice. All built-ins go through `answer`, so this must not become part of it.
+/// Handles `Reflect.get`, `Reflect.has`, and `Reflect.set` out-of-line so `answer` stays
+/// small for arithmetic and string shortcuts. `None` leaves everything to the built-in.
 #[inline(never)]
-fn reflect(vm: &mut Vm, shortcut: Shortcut, target: Value, key: Value) -> Option<Value> {
-    let id = target.as_object()?;
-    let atom = match key.as_symbol() {
+fn reflect_shortcut(
+    vm: &mut Vm,
+    shortcut: Shortcut,
+    site: CallSite,
+    operands: Operands,
+) -> Option<Value> {
+    let id = operands.first.as_object()?;
+    let atom = match operands.second.as_symbol() {
         Some(symbol) => Atom::from_symbol(symbol),
-        None => ops::string_to_atom(vm, key.as_string()?),
+        None => ops::string_to_atom(vm, operands.second.as_string()?),
     };
-    let found = plain_object::read(vm, id, atom)?;
-    Some(if shortcut == Shortcut::REFLECT_HAS {
-        bool_value(found.is_some())
+    if shortcut == Shortcut::REFLECT_SET {
+        return reflect_set(vm, site, operands.first, id, atom);
+    }
+    if shortcut == Shortcut::REFLECT_HAS {
+        return plain_object::has_cached(vm, id, atom).map(bool_value);
+    }
+    plain_object::read_cached(vm, id, atom)
+}
+
+#[inline(always)]
+fn reflect_set(
+    vm: &mut Vm,
+    site: CallSite,
+    target: Value,
+    id: ObjectId,
+    atom: Atom,
+) -> Option<Value> {
+    let count = usize::from(site.argc);
+    let first = site.window() + 2;
+    let value = if count > 2 {
+        vm.regs.get(first + 2).copied().unwrap_or_default()
     } else {
-        found.unwrap_or_default()
-    })
+        Value::UNDEFINED
+    };
+    let receiver = if count > 3 {
+        vm.regs.get(first + 3).copied().unwrap_or_default()
+    } else {
+        target
+    };
+    let same_target = receiver.as_object() == Some(id);
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
+        let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_FROZEN | FLAG_SEALED;
+        if header.flags & checked != FLAG_EXTENSIBLE {
+            return None;
+        }
+        let index = super::super::property_cold::atom_index(vm, atom)?;
+        if !same_target && !super::trap::defines_on(vm, receiver, id) {
+            return None;
+        }
+        vm.heap.elements.overwrite(header.elements?, index, value)?;
+        return Some(Value::TRUE);
+    }
+    let direct = same_target
+        || (super::trap::defines_on(vm, receiver, id)
+            && super::super::property_cold::atom_index(vm, atom).is_none());
+    (direct && plain_object::assign(vm, id, atom, value)).then_some(Value::TRUE)
 }
 
 /// The outer `None` is for keys and receivers that need the full check, and the inner one for

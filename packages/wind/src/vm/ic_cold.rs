@@ -490,9 +490,9 @@ pub(crate) fn read_prop_ic(
     host: &mut dyn HostHooks<Vm>,
     word: u32,
     obj: Value,
-    instr_pc: u32,
+    pc: u32,
 ) -> OpResult {
-    super::call::store_pc(vm, instr_pc + 1);
+    super::call::store_pc(vm, pc + 1);
     // Getters can read each other without a single call, and setters can assign to each other. All
     // that this needs is still in the registers of the instruction.
     vm.safe_point(host);
@@ -504,22 +504,22 @@ pub(crate) fn read_prop_ic(
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
         return error_outcome(
             vm,
-            instr_pc,
+            pc,
             JsError::new(ErrorKind::InternalError, "inline cache index out of range"),
         );
     };
-    if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
+    if let Some(site) = PrivateSite::of(cache, chunk, ic_index, pc) {
         return private_ops::read(vm, host, site, obj, Some(dest));
     }
-    let entered = if may_have_accessor(cache.aux) {
-        match enter_getter(vm, cache, obj, dest, instr_pc) {
+    let e = if may_have_accessor(cache.aux) {
+        match enter_getter(vm, cache, obj, dest, pc) {
             Entered::Entered => return OpResult::Caught,
             other => other,
         }
     } else {
         Entered::Absent
     };
-    get_prop_ic_with(vm, host, chunk, ic_index, cache, obj, instr_pc, entered)
+    get_prop_ic_with(vm, host, chunk, ic_index, cache, obj, pc, e, Some(dest))
 }
 
 pub(crate) fn get_prop_ic(
@@ -528,26 +528,26 @@ pub(crate) fn get_prop_ic(
     chunk: ChunkId,
     ic_index: usize,
     obj: Value,
-    instr_pc: u32,
+    pc: u32,
 ) -> OpResult {
-    super::call::store_pc(vm, instr_pc + 1);
+    super::call::store_pc(vm, pc + 1);
     let cache = load_ic(vm, chunk, ic_index);
-    if let Some(site) = cache.and_then(|c| PrivateSite::of(c, chunk, ic_index, instr_pc)) {
+    if let Some(site) = cache.and_then(|c| PrivateSite::of(c, chunk, ic_index, pc)) {
         return private_ops::read(vm, host, site, obj, None);
     }
     let Some(cache) = cache else {
         return error_outcome(
             vm,
-            instr_pc,
+            pc,
             JsError::new(ErrorKind::InternalError, "inline cache index out of range"),
         );
     };
-    let entered = if may_have_accessor(cache.aux) {
+    let e = if may_have_accessor(cache.aux) {
         cached_getter(vm, cache, obj).map_or(Entered::Absent, Entered::Failed)
     } else {
         Entered::Absent
     };
-    get_prop_ic_with(vm, host, chunk, ic_index, cache, obj, instr_pc, entered)
+    get_prop_ic_with(vm, host, chunk, ic_index, cache, obj, pc, e, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -560,6 +560,7 @@ fn get_prop_ic_with(
     obj: Value,
     instr_pc: u32,
     entered: Entered,
+    dest: Option<u8>,
 ) -> OpResult {
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::ReadMiss);
@@ -594,7 +595,7 @@ fn get_prop_ic_with(
             };
         }
         if header.kind == ObjectKind::Proxy
-            && let Some(result) = enter_get(vm, obj, cache.atom, instr_pc)
+            && let Some(result) = enter_get(vm, obj, cache.atom, dest, instr_pc + 1)
         {
             return result;
         }
@@ -658,7 +659,7 @@ pub(super) fn set_elem_by_name(vm: &mut Vm, object: Value, key: Value, value: Va
     id.is_some_and(|id| super::keyed::write(vm, id, key, value))
 }
 
-#[inline(never)]
+#[inline]
 pub(crate) fn get_elem_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -683,7 +684,6 @@ pub(crate) fn get_elem_slow(
 
 /// Reads what `keyed::read` leaves alone: getters, exotic objects, primitives and keys that had to
 /// be converted. Plain objects never get here, so they do not pay for the check for a proxy.
-#[inline(never)]
 fn read_element(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -712,7 +712,6 @@ fn is_proxy(vm: &Vm, object: Value) -> bool {
 
 /// The same for an assignment that `keyed::write` leaves alone. Those to arrays are among them,
 /// which grow or have holes.
-#[inline(never)]
 fn write_element(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -734,7 +733,7 @@ fn write_element(
     }
 }
 
-#[inline(never)]
+#[inline]
 pub(crate) fn set_elem_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -797,9 +796,6 @@ fn set_elsewhere(
             other => other,
         }
     } else {
-        if let Some(result) = enter_set(vm, target, cache.atom, value, instr_pc) {
-            return result;
-        }
         property::set_property(vm, host, target, cache.atom, value, strict)
     };
     match written {
@@ -879,9 +875,13 @@ pub(crate) fn set_prop_ic(
     }
     if let Some(id) = target.as_object() {
         let header = vm.heap.header(id);
+        if header.kind == ObjectKind::Proxy
+            && let Some(result) = enter_set(vm, target, cache.atom, value, instr_pc + 1)
+        {
+            return result;
+        }
         if matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy) {
-            let site = (chunk, ic_index);
-            return set_elsewhere(vm, host, site, cache, target, value, instr_pc);
+            return set_elsewhere(vm, host, (chunk, ic_index), cache, target, value, instr_pc);
         }
         if !defines
             && let Entered::Failed(setter) = entered
