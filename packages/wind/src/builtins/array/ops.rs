@@ -6,7 +6,7 @@
 
 use smallvec::SmallVec;
 
-use super::array_ops::IndexEqMode;
+use super::array_ops::{DenseHit, IndexEqMode};
 use super::sort_host::{sort_defined_values, sort_generic};
 use super::*;
 use super::join::{self, COMMA};
@@ -449,72 +449,11 @@ fn from_index(vm: &mut Vm, host: Host<'_>, value: Value, len: u64) -> R<u64> {
     Ok(relative.clamp(0, len as i64) as u64)
 }
 
-fn hole_to_undefined(value: Value) -> Value {
-    if value.is_empty() {
-        Value::UNDEFINED
-    } else {
-        value
-    }
-}
-
 fn same_value_zero(vm: &Vm, left: Value, right: Value) -> bool {
     if left.is_number() && right.is_number() {
         Value::same_value_zero(left, right)
     } else {
         ops::strict_eq_value(vm, left, right)
-    }
-}
-
-#[rustfmt::skip]
-fn dense_search(
-    vm: &Vm,
-    target: Value,
-    search: Value,
-    from: u64,
-    len: u64,
-    mode: IndexEqMode,
-) -> Option<Option<u32>> {
-    let id = target.as_object()?;
-    if vm.heap.kind_of(id) != ObjectKind::Array || vm.heap.header(id).shape == ShapeId::DICT {
-        return None;
-    }
-    let Ok(from32) = u32::try_from(from) else {
-        return None;
-    };
-    let from = from32;
-    if u64::from(crate::builtins::array_len(vm, id)) != len {
-        return None;
-    }
-    let elements = vm.heap.elements_of(id)?;
-    let kind = vm.heap.elements.get(elements)?;
-    let found = match kind {
-        ElementsKind::Sparse(_) => return None,
-        ElementsKind::Empty => { if len != 0 { return None; } None }
-        ElementsKind::PackedI32(_) | ElementsKind::PackedF64(_) => {
-            array_ops::index_of_dense(kind, search, from, mode)
-        }
-        ElementsKind::PackedValues(data) => {
-            let mut found = None;
-            for (index, &value) in data.iter().enumerate().skip(from as usize) {
-                // A prototype can have a value for a hole.
-                if value.is_empty() {
-                    return None;
-                }
-                if search_packed(vm, value, search, mode) {
-                    found = Some(index as u32);
-                    break;
-                }
-            }
-            found
-        }
-    };
-    Some(found)
-}
-
-fn search_packed(vm: &Vm, value: Value, search: Value, mode: IndexEqMode) -> bool {
-    match mode {
-        IndexEqMode::StrictEq => !value.is_empty() && ops::strict_eq_value(vm, value, search),
-        IndexEqMode::SameValueZero => same_value_zero(vm, hole_to_undefined(value), search),
     }
 }
 
@@ -546,9 +485,15 @@ pub(super) fn index_of(
     }
     let search = arg(args, 0);
     let from = from_index(vm, host, arg(args, 1), len)?;
-    if let Some(found) = dense_search(vm, this, search, from, len, IndexEqMode::StrictEq) {
-        vm.charge_work(found.map_or(len, |i| u64::from(i) + 1).saturating_sub(from))?;
-        return Ok(found.map_or(Value::from_i32(-1), index_key));
+    let hit: DenseHit =
+        array_ops::search_dense_fwd(vm, this, search, from, len, IndexEqMode::StrictEq);
+    if !hit.is_bail() {
+        let visited = hit
+            .index()
+            .map_or(len, |i| u64::from(i) + 1)
+            .saturating_sub(from);
+        vm.charge_work(visited)?;
+        return Ok(hit.index().map_or(Value::from_i32(-1), index_key));
     }
     for index in from..len {
         if !has_at(vm, host, this, index)? {
@@ -584,6 +529,15 @@ pub(super) fn rindex(
     if start < 0 {
         return Ok(Value::from_i32(-1));
     }
+    let start_u64 = start as u64;
+    let hit: DenseHit = array_ops::search_dense_rev(vm, this, search, start_u64, len);
+    if !hit.is_bail() {
+        let visited = hit
+            .index()
+            .map_or(start_u64 + 1, |i| start_u64 + 1 - u64::from(i));
+        vm.charge_work(visited)?;
+        return Ok(hit.index().map_or(Value::from_i32(-1), index_key));
+    }
     let mut cursor = start;
     while cursor >= 0 {
         let index = cursor as u64;
@@ -611,9 +565,15 @@ pub(super) fn includes(
     }
     let search = arg(args, 0);
     let from = from_index(vm, host, arg(args, 1), len)?;
-    if let Some(found) = dense_search(vm, this, search, from, len, IndexEqMode::SameValueZero) {
-        vm.charge_work(found.map_or(len, |i| u64::from(i) + 1).saturating_sub(from))?;
-        return Ok(if found.is_some() { TRUE } else { FALSE });
+    let hit: DenseHit =
+        array_ops::search_dense_fwd(vm, this, search, from, len, IndexEqMode::SameValueZero);
+    if !hit.is_bail() {
+        let visited = hit
+            .index()
+            .map_or(len, |i| u64::from(i) + 1)
+            .saturating_sub(from);
+        vm.charge_work(visited)?;
+        return Ok(if hit.index().is_some() { TRUE } else { FALSE });
     }
     for index in from..len {
         let value = get_at(vm, host, this, index)?;

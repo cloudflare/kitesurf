@@ -7,14 +7,12 @@
 
 use crate::atom::Atom;
 use crate::builtins::array::join;
-use crate::builtins::array_ops::{IndexEqMode, index_of_dense};
+use crate::builtins::array_ops::{IndexEqMode, search_shortcut_fwd, search_shortcut_rev};
 use crate::builtins::collections::{keyed, weak};
 use crate::builtins::object::{get_global, own_entry};
 use crate::builtins::{date_math, math_ops};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{
-    ElementsKind, FLAG_EXOTIC, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind,
-};
+use crate::heap::{FLAG_EXOTIC, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind};
 use crate::host::HostHooks;
 use crate::string::StringKind;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
@@ -100,6 +98,7 @@ impl Shortcut {
     const TO_LOWER_CASE: Self = Self(49);
     const TO_UPPER_CASE: Self = Self(50);
     const REPLACE: Self = Self(51);
+    const LAST_INDEX_OF: Self = Self(52);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -164,6 +163,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 17] = [
             ("pop", Shortcut::POP),
             ("indexOf", Shortcut::INDEX_OF),
             ("includes", Shortcut::INCLUDES),
+            ("lastIndexOf", Shortcut::LAST_INDEX_OF),
             ("join", Shortcut::JOIN),
             ("forEach", Shortcut::round(Method::FOR_EACH)),
             ("map", Shortcut::round(Method::MAP)),
@@ -692,13 +692,12 @@ fn answer(
             .and_then(|array| pop_array_element(vm, array))
             .unwrap_or(Value::EMPTY),
         Shortcut::INDEX_OF if count == 1 => {
-            let found = miss!(search(vm, this, first, IndexEqMode::StrictEq));
-            found.map_or(Value::from_i32(-1), Value::from_u32)
+            search_shortcut_fwd(vm, this, first, IndexEqMode::StrictEq)
         }
         Shortcut::INCLUDES if count == 1 => {
-            let found = miss!(search(vm, this, first, IndexEqMode::SameValueZero));
-            bool_value(found.is_some())
+            search_shortcut_fwd(vm, this, first, IndexEqMode::SameValueZero)
         }
+        Shortcut::LAST_INDEX_OF if count == 1 => search_shortcut_rev(vm, this, first),
         Shortcut::JOIN => join::join_plain(vm, this, first).unwrap_or(Value::EMPTY),
         Shortcut::MAP_GET => {
             let map = miss!(payload_of(vm, this, ObjectKind::Map));
@@ -839,39 +838,6 @@ fn unit_at(vm: &mut Vm, id: StringId, index: i32) -> Option<u16> {
         Some(StringKind::Utf16(units)) => units.get(index as usize).copied(),
         _ => vm.heap.strings.unit_at(id, index),
     }
-}
-
-/// Searches a whole array, for calls that name no position. It stops at a hole, where only the
-/// prototypes know the value, and leaves that and a used up budget to the function.
-#[inline(never)]
-fn search(vm: &mut Vm, array: Value, wanted: Value, mode: IndexEqMode) -> Option<Option<u32>> {
-    let header = vm.heap.header(array.as_object()?);
-    if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
-        return None;
-    }
-    let kind = vm.heap.elements.get(header.elements?)?;
-    let found = match kind {
-        ElementsKind::Sparse(_) => return None,
-        ElementsKind::PackedValues(data) => {
-            let finds_nan = mode == IndexEqMode::SameValueZero && wanted.is_number();
-            let same = |value: Value| {
-                if finds_nan && value.is_number() {
-                    return Value::same_value_zero(value, wanted);
-                }
-                ops::strict_eq_value(vm, value, wanted)
-            };
-            let mut values = data.iter().copied();
-            let end = values.position(|value| value.is_empty() || same(value));
-            if end.is_some_and(|index| data[index].is_empty()) {
-                return None;
-            }
-            end.map(|index| index as u32)
-        }
-        unboxed => index_of_dense(unboxed, wanted, 0, mode),
-    };
-    let visited = found.map_or(kind.len(), |index| index + 1);
-    vm.charge_work(u64::from(visited)).ok()?;
-    Some(found)
 }
 
 mod date_string;
