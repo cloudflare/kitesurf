@@ -1341,8 +1341,54 @@ fn drain_fn_pin_refs(pending: &mut Vec<u64>) {
     });
 }
 
+thread_local! {
+    // True V8 `globalThis` captured when `install_global_bridge` sees `js_sys::global()` resolve
+    // to the `window` Proxy (`globalThis.self = win`). Used only by the global-bridge handle(s)
+    // so bare-identifier lookups stay consistent with V8's lexical global environment after
+    // `delete window.X`, while explicit `window.X` reads still observe the deletion.
+    static GLOBAL_BRIDGE_FALLBACK: RefCell<Vec<(u64, JsValue)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn global_bridge_fallback(handle: u64) -> Option<JsValue> {
+    GLOBAL_BRIDGE_FALLBACK.with(|f| {
+        f.borrow()
+            .iter()
+            .find(|(h, _)| *h == handle)
+            .map(|(_, gt)| gt.clone())
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn global_bridge_fallback_get(
+    handle: u64,
+    v8: &JsValue,
+    v8_prop: &JsValue,
+    ascii: Option<&str>,
+    target: &JsObject,
+    ctx: &mut Context,
+) -> Option<JsResult<BoaValue>> {
+    let gt = global_bridge_fallback(handle)?;
+    if with_v8(ctx, || Reflect::has(v8, v8_prop)).unwrap_or(false)
+        || !with_v8(ctx, || Reflect::has(&gt, v8_prop)).unwrap_or(false)
+    {
+        return None;
+    }
+    Some(match with_v8(ctx, || reflect_get(&gt, v8_prop, None)) {
+        Ok(gt_res) => Ok(v8_property_to_boa(gt_res, ascii, (handle, target), ctx)),
+        Err(e) => getter_threw(e, ctx),
+    })
+}
+
 #[inline(never)]
 fn drain_release_pins(pending: &[u64]) {
+    GLOBAL_BRIDGE_FALLBACK.with(|f| {
+        let mut f = f.borrow_mut();
+        if !f.is_empty() {
+            f.retain(|(h, _)| !pending.contains(h));
+        }
+    });
     V8.with(|t| {
         let mut t = t.borrow_mut();
         for &h in pending {
@@ -3468,7 +3514,16 @@ fn host_trap_get(
             let v8 = get_v8(handle);
             let v8_prop = boa_key_str_to_v8(key_js);
             match with_v8(ctx, || reflect_get(&v8, &v8_prop, recv.as_ref())) {
-                Ok(res) => Ok(v8_property_to_boa(res, ascii, (handle, target), ctx)),
+                Ok(res) => {
+                    if res.is_undefined() {
+                        if let Some(fb) =
+                            global_bridge_fallback_get(handle, &v8, &v8_prop, ascii, target, ctx)
+                        {
+                            return fb;
+                        }
+                    }
+                    Ok(v8_property_to_boa(res, ascii, (handle, target), ctx))
+                }
                 Err(e) => getter_threw(e, ctx),
             }
         }
@@ -3529,7 +3584,16 @@ fn host_trap_get_symbol(
     let recv = inheriting_receiver_for_target(Some(receiver), target, handle, ctx);
     let v8 = get_v8(handle);
     match with_v8(ctx, || reflect_get(&v8, v8sym.as_ref(), recv.as_ref())) {
-        Ok(res) => Ok(v8_property_to_boa(res, None, (handle, target), ctx)),
+        Ok(res) => {
+            if res.is_undefined() {
+                if let Some(fb) =
+                    global_bridge_fallback_get(handle, &v8, v8sym.as_ref(), None, target, ctx)
+                {
+                    return fb;
+                }
+            }
+            Ok(v8_property_to_boa(res, None, (handle, target), ctx))
+        }
         Err(e) => getter_threw(e, ctx),
     }
 }
@@ -3669,7 +3733,13 @@ fn host_trap_has(target: &JsObject, key: &PropertyKey, ctx: &mut Context) -> JsR
     };
     let v8key = property_key_to_v8(key, ctx);
     let v8 = get_v8(handle);
-    Ok(with_v8(ctx, || Reflect::has(&v8, &v8key)).unwrap_or(false))
+    if with_v8(ctx, || Reflect::has(&v8, &v8key)).unwrap_or(false) {
+        return Ok(true);
+    }
+    if let Some(gt) = global_bridge_fallback(handle) {
+        return Ok(with_v8(ctx, || Reflect::has(&gt, &v8key)).unwrap_or(false));
+    }
+    Ok(false)
 }
 
 // The helper's fixed-arity bound calls. The caller borrows the helper in place, so a bridged
@@ -6822,8 +6892,14 @@ pub(crate) fn install_global_bridge(ctx: &mut Context) {
     capture_symbol_builtins(ctx);
     boa_engine::module::set_live_resolve_hook(live_export_resolve);
     let v8_global: JsValue = js_sys::global().into();
+    let fallback = Reflect::get(&v8_global, &JsValue::from_str("globalThis"))
+        .ok()
+        .filter(|gt| gt.is_object() && !Object::is(&v8_global, gt));
     let is_array = Array::is_array(&v8_global);
     let handle = pin(v8_global);
+    if let Some(gt) = fallback {
+        GLOBAL_BRIDGE_FALLBACK.with(|f| f.borrow_mut().push((handle, gt)));
+    }
     let proxy = make_v8_proxy(handle, is_array, None, false, ctx);
     ctx.global_object().set_prototype(Some(proxy));
 }
