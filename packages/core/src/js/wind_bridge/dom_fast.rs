@@ -327,6 +327,65 @@ struct OwnDescSlot {
     desc: Option<PropDesc>,
 }
 
+/// Cache of membership test results per host slot, key and epoch.
+pub struct HasCache {
+    slots: [Option<Box<HasSlot>>; OWN_DESC_SLOTS],
+}
+
+struct HasSlot {
+    slot: u32,
+    key_bits: u64,
+    epoch: u32,
+    present: bool,
+}
+
+impl Default for HasCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HasCache {
+    /// Creates an empty membership cache.
+    pub fn new() -> Self {
+        Self {
+            slots: [const { None }; OWN_DESC_SLOTS],
+        }
+    }
+
+    #[inline]
+    fn bucket(slot: u32) -> usize {
+        ((slot.wrapping_mul(0x9e37_79b1)) >> 27) as usize & (OWN_DESC_SLOTS - 1)
+    }
+
+    /// Returns the cached result for `(slot, key_bits, epoch)`.
+    #[inline]
+    pub fn lookup(&self, slot: u32, key_bits: u64, epoch: u32) -> Option<bool> {
+        let entry = self.slots[Self::bucket(slot)].as_deref()?;
+        (entry.slot == slot && entry.epoch == epoch && entry.key_bits == key_bits)
+            .then_some(entry.present)
+    }
+
+    /// Stores the result for `(slot, key_bits, epoch)`.
+    #[inline]
+    pub fn insert(&mut self, slot: u32, key_bits: u64, epoch: u32, present: bool) {
+        self.slots[Self::bucket(slot)] = Some(Box::new(HasSlot {
+            slot,
+            key_bits,
+            epoch,
+            present,
+        }));
+    }
+
+    /// Clears cached results.
+    #[inline]
+    pub fn clear(&mut self) {
+        for slot in &mut self.slots {
+            *slot = None;
+        }
+    }
+}
+
 /// Cache of plain own-property descriptors per host slot, key and epoch.
 pub struct OwnDescCache {
     slots: [Option<Box<OwnDescSlot>>; OWN_DESC_SLOTS],

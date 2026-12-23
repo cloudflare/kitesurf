@@ -80,3 +80,32 @@ test("replacing a platform global is visible through every name", async ({ page 
   );
   expect(JSON.parse(String(await page.evaluate("window.__out")))).toEqual(EXPECTED);
 });
+
+const INTRINSICS = `(function () {
+  var out = {
+    json: window.JSON === JSON,
+    math: window.Math === Math,
+    jsonParse: Object.getPrototypeOf(window.JSON.parse('{"a":1}')) === Object.prototype
+  };
+  var original = window.JSON;
+  var custom = { parse: function () { return "custom"; } };
+  window.JSON = custom;
+  out.override = window.JSON === custom && window.JSON.parse("{}") === "custom";
+  window.JSON = original;
+  out.restored = window.JSON === JSON && window.JSON.parse('{"b":2}').b === 2;
+  return JSON.stringify(out);
+})()`;
+
+test("window exposes the realm's JSON and Math intrinsics", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><script>window.__out = (0, eval)(${JSON.stringify(INTRINSICS)});</script>`,
+  );
+  expect(JSON.parse(String(await page.evaluate("window.__out")))).toEqual({
+    json: true,
+    math: true,
+    jsonParse: true,
+    override: true,
+    restored: true,
+  });
+});

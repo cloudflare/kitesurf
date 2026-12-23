@@ -24,6 +24,7 @@ struct FakeBackend {
     index_snaps: Rc<Cell<u32>>,
     key_reads: u32,
     desc_reads: u32,
+    has_reads: Rc<Cell<u32>>,
     flushed: Rc<RefCell<Option<(u8, Vec<f64>)>>>,
     symbol_sets: Rc<RefCell<Vec<(Value, Value)>>>,
     /// Collects garbage in each write and records whether the written object was alive.
@@ -168,6 +169,7 @@ impl V8HostCallbacks for FakeBackend {
         Ok(Value::UNDEFINED)
     }
     fn has_key(&mut self, _vm: &mut Vm, _slot: u32, _key: Value) -> Result<bool, JsError> {
+        self.has_reads.set(self.has_reads.get() + 1);
         Ok(false)
     }
     fn delete_key(&mut self, _vm: &mut Vm, _slot: u32, _key: Value) -> Result<bool, JsError> {
@@ -347,6 +349,27 @@ fn leased_read_and_write_flush_once_at_v8_exit() {
         .unwrap();
     assert_eq!(fourth, Value::from_i32(7));
     assert_eq!(host.backend().gets.get(), 2);
+}
+
+#[test]
+fn string_membership_answers_cache_until_v8_code_may_run() {
+    let mut host = WindBridgeHost::new(FakeBackend::default());
+    let mut vm = Vm::new();
+    let key = Value::from_string(vm.heap.alloc_latin1(b"x"));
+    let handle = HostHandle::new(4);
+    assert!(!host.host_has_prop(&mut vm, handle, key).unwrap());
+    assert!(!host.host_has_prop(&mut vm, handle, key).unwrap());
+    assert_eq!(host.backend().has_reads.get(), 1);
+    host.v8_exit(&mut vm).unwrap();
+    assert!(!host.host_has_prop(&mut vm, handle, key).unwrap());
+    assert_eq!(host.backend().has_reads.get(), 2);
+    assert!(!host
+        .host_has_prop(&mut vm, handle, Value::from_i32(7))
+        .unwrap());
+    assert!(!host
+        .host_has_prop(&mut vm, handle, Value::from_i32(7))
+        .unwrap());
+    assert_eq!(host.backend().has_reads.get(), 4);
 }
 
 #[test]

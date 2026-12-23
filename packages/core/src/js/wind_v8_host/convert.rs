@@ -325,6 +325,14 @@ pub(super) fn v8_intrinsic_proto(
         drop(state);
         return global_value(vm, "Array");
     }
+    if Object::is(value, &state.v8_json) {
+        drop(state);
+        return global_value(vm, "JSON");
+    }
+    if Object::is(value, &state.v8_math) {
+        drop(state);
+        return global_value(vm, "Math");
+    }
     if Object::is(value, &state.v8_error_ctor) {
         drop(state);
         return global_value(vm, "Error");

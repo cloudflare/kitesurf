@@ -24,7 +24,7 @@ pub mod dom_fast;
 #[path = "wind_bridge/tests.rs"]
 mod tests;
 
-use dom_fast::{DomFast, IndexLease, IndexLeases, OwnDescCache, OwnKeysCache};
+use dom_fast::{DomFast, HasCache, IndexLease, IndexLeases, OwnDescCache, OwnKeysCache};
 
 use crate::js::lease_table::{
     LeaseVal, PROP_FLAG_CONFIGURABLE, PROP_FLAG_ENUMERABLE, PROP_FLAG_WRITABLE, PropLeaseTable,
@@ -340,6 +340,7 @@ pub struct WindBridgeHost<B: V8HostCallbacks> {
     reflection_job: u64,
     own_keys: OwnKeysCache,
     own_desc: OwnDescCache,
+    has_cache: HasCache,
     dom: DomFast,
     dirty_leases: bool,
     active_leases: bool,
@@ -359,6 +360,7 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
             reflection_job: 0,
             own_keys: OwnKeysCache::new(),
             own_desc: OwnDescCache::new(),
+            has_cache: HasCache::new(),
             dom: DomFast::new(),
             dirty_leases: false,
             active_leases: false,
@@ -536,6 +538,7 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
         if self.reflection_job != vm.job_epoch() {
             self.own_keys.clear();
             self.own_desc.clear();
+            self.has_cache.clear();
             self.reflection_job = vm.job_epoch();
         }
     }
@@ -826,9 +829,22 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
     }
 
     fn host_has_prop(&mut self, vm: &mut Vm, h: HostHandle, key: Value) -> Result<bool, JsError> {
+        let slot = h.raw();
+        let key_bits = key.to_bits();
+        let cacheable = key.is_string();
+        if cacheable {
+            self.sync_reflection_job(vm);
+            if let Some(present) = self.has_cache.lookup(slot, key_bits, self.epoch) {
+                return Ok(present);
+            }
+        }
         self.flush_dirty_leases(vm)?;
-        let result = self.backend.has_key(vm, h.raw(), key);
-        self.finish_v8(vm, result)
+        let result = self.backend.has_key(vm, slot, key);
+        let present = self.finish_v8(vm, result)?;
+        if cacheable {
+            self.has_cache.insert(slot, key_bits, self.epoch, present);
+        }
+        Ok(present)
     }
 
     fn host_delete_prop(
@@ -950,6 +966,7 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         let _ = self.flush_dirty_leases(vm);
         // Cached values are no roots, so the collection can free the objects they name.
         self.leases.forget_objects();
+        self.has_cache.clear();
     }
 
     fn on_host_object_swept(&mut self, h: HostHandle) {
