@@ -33,6 +33,11 @@ struct FakeBackend {
     written_alive: Rc<RefCell<Vec<bool>>>,
     /// Answers each property read with a new object.
     reads_objects: bool,
+    /// Describes properties as plain data with the current backend value.
+    data_desc: bool,
+    /// Answers DOM fast-path reads and counts them.
+    dom_fast: bool,
+    dom_fast_calls: Rc<Cell<u32>>,
 }
 
 #[test]
@@ -193,6 +198,13 @@ impl V8HostCallbacks for FakeBackend {
         _key: Value,
     ) -> Result<HostOwnDesc, JsError> {
         self.desc_reads += 1;
+        if self.data_desc {
+            let value = Value::from_number(self.value.get());
+            return Ok(HostOwnDesc {
+                desc: Some(PropDesc::data(value, true, true, true)),
+                ran_js: false,
+            });
+        }
         let getter = vm.alloc_host_object(HostHandle::new(20), true);
         let setter = vm.alloc_host_object(HostHandle::new(21), true);
         Ok(HostOwnDesc {
@@ -236,6 +248,13 @@ impl V8HostCallbacks for FakeBackend {
     ) -> Result<(), JsError> {
         *self.flushed.borrow_mut() = Some((kind, values.to_vec()));
         Ok(())
+    }
+    fn dom_fast_get(&mut self, _vm: &mut Vm, _slot: u32, _key_id: u32) -> Option<Value> {
+        if !self.dom_fast {
+            return None;
+        }
+        self.dom_fast_calls.set(self.dom_fast_calls.get() + 1);
+        Some(Value::from_i32(42))
     }
 }
 
@@ -580,4 +599,81 @@ fn reused_caches_see_a_property_changed_while_parked() {
         Value::from_i32(2)
     );
     assert_eq!(host.backend().gets.get(), 1);
+}
+
+#[test]
+fn leased_write_invalidates_a_cached_own_descriptor() {
+    let mut host = WindBridgeHost::new(FakeBackend {
+        leaseable: true,
+        data_desc: true,
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let atom = vm.intern("x");
+    let handle = HostHandle::new(1);
+    let key = Value::from_string(vm.heap.alloc_latin1(b"x"));
+    host.backend().value.set(1.0);
+    let before = host
+        .host_get_own_prop_desc(&mut vm, handle, key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.value.unwrap().as_i32(), Some(1));
+    host.host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
+        .unwrap();
+    assert!(host
+        .host_set_prop(&mut vm, handle, Value::UNDEFINED, atom, Value::from_i32(2))
+        .unwrap());
+    assert_eq!(host.backend().sets.get(), 0);
+    let after = host
+        .host_get_own_prop_desc(&mut vm, handle, key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.value.unwrap().as_i32(), Some(2));
+    assert_eq!(host.backend().desc_reads, 2);
+}
+
+#[test]
+fn dom_fast_get_requires_the_target_receiver() {
+    let mut host = WindBridgeHost::new(FakeBackend {
+        dom_fast: true,
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let atom = vm.intern("id");
+    let handle = HostHandle::new(1);
+    let target = vm.alloc_host_object(handle, false);
+    let other = vm.alloc_host_object(HostHandle::new(2), false);
+    let calls = host.backend().dom_fast_calls.clone();
+    assert_eq!(
+        host.host_get_prop(&mut vm, handle, target, atom).unwrap(),
+        Value::from_i32(42)
+    );
+    assert_eq!(calls.get(), 1);
+    host.host_get_prop(&mut vm, handle, other, atom).unwrap();
+    assert_eq!(calls.get(), 1);
+    host.host_get_prop(&mut vm, handle, Value::from_i32(7), atom)
+        .unwrap();
+    assert_eq!(calls.get(), 1);
+    assert_eq!(host.backend().gets.get(), 2);
+}
+
+#[test]
+fn host_instanceof_flushes_dirty_leases_first() {
+    let mut host = WindBridgeHost::new(FakeBackend {
+        leaseable: true,
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let atom = vm.intern("x");
+    let handle = HostHandle::new(1);
+    host.host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
+        .unwrap();
+    host.host_set_prop(&mut vm, handle, Value::UNDEFINED, atom, Value::from_i32(9))
+        .unwrap();
+    assert_eq!(host.backend().sets.get(), 0);
+    assert!(host
+        .host_instanceof(&mut vm, Value::from_i32(1), handle)
+        .is_none());
+    assert_eq!(host.backend().sets.get(), 1);
+    assert_eq!(host.backend().value.get(), 9.0);
 }

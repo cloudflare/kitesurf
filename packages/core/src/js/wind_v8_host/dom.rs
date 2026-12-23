@@ -5,7 +5,7 @@
 //! DOM fast-path source binding Blitz node data to the V8 shim callbacks.
 
 use std::cell::RefCell;
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 
 use blitz_dom::{NodeData, ns};
 use blitz_html::HtmlDocument;
@@ -24,11 +24,31 @@ thread_local! {
     static CURRENT_SHARED: RefCell<Option<SharedRef>> = const { RefCell::new(None) };
 }
 
+/// Returns the stable identity of a realm's shared state.
+pub(super) fn realm_id(shared: &SharedRef) -> usize {
+    Rc::as_ptr(shared) as usize
+}
+
+struct SharedGuard {
+    previous: Option<SharedRef>,
+    previous_realm: usize,
+}
+
+impl Drop for SharedGuard {
+    fn drop(&mut self) {
+        CURRENT_SHARED.with(|cell| *cell.borrow_mut() = self.previous.take());
+        crate::js::wind_dom_fastpath::swap_realm_id(self.previous_realm);
+    }
+}
+
 pub(crate) fn with_shared<R>(shared: SharedRef, run: impl FnOnce() -> R) -> R {
-    CURRENT_SHARED.with(|cell| *cell.borrow_mut() = Some(shared));
-    let result = run();
-    CURRENT_SHARED.with(|cell| *cell.borrow_mut() = None);
-    result
+    let previous_realm = crate::js::wind_dom_fastpath::swap_realm_id(realm_id(&shared));
+    let previous = CURRENT_SHARED.with(|cell| cell.replace(Some(shared)));
+    let _guard = SharedGuard {
+        previous,
+        previous_realm,
+    };
+    run()
 }
 
 fn current_shared() -> Option<SharedRef> {

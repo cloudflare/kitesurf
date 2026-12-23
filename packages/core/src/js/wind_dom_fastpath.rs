@@ -89,13 +89,50 @@ thread_local! {
     static EPOCH: Cell<u64> = const { Cell::new(1) };
     static OP_EPOCH: RefCell<[u64; OP_COUNT]> = const { RefCell::new([0; OP_COUNT]) };
     static SPECIAL: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
-    static NID_BY_HANDLE: RefCell<HashMap<u32, i32>> = RefCell::new(HashMap::new());
+    static NID_BY_HANDLE: RefCell<HashMap<(usize, u32), i32>> = RefCell::new(HashMap::new());
+    static CURRENT_REALM: Cell<usize> = const { Cell::new(0) };
     static STAT_HITS: Cell<u64> = const { Cell::new(0) };
     static STAT_HITS_BY_OP: RefCell<[u64; OP_COUNT]> = const { RefCell::new([0; OP_COUNT]) };
     static STAT_BRANDS: Cell<u64> = const { Cell::new(0) };
     static STAT_REVALIDATIONS: Cell<u64> = const { Cell::new(0) };
     static STAT_FALLBACKS: Cell<u64> = const { Cell::new(0) };
     static HAS_BRANDS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Takes the bound source out of BINDING and restores it unless a new source was bound.
+struct BindingGuard {
+    source: Option<Box<dyn FastPathSource>>,
+}
+
+impl BindingGuard {
+    fn take() -> Self {
+        Self {
+            source: BINDING.with(|binding| binding.borrow_mut().take()),
+        }
+    }
+}
+
+impl Drop for BindingGuard {
+    fn drop(&mut self) {
+        let Some(source) = self.source.take() else {
+            return;
+        };
+        BINDING.with(|binding| {
+            let mut slot = binding.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(source);
+            }
+        });
+    }
+}
+
+/// Sets the realm id for handle verdicts and returns the previous id.
+pub(crate) fn swap_realm_id(realm_id: usize) -> usize {
+    CURRENT_REALM.with(|cell| cell.replace(realm_id))
+}
+
+fn current_realm() -> usize {
+    CURRENT_REALM.with(Cell::get)
 }
 
 /// Returns whether a DOM fast-path binding is armed.
@@ -159,16 +196,23 @@ pub fn arm_v8_ran() {
     }
 }
 
-/// Returns the cached brand verdict for `handle`.
+/// Returns the cached brand verdict for `handle` in the realm `realm_id`.
 #[inline]
-pub fn brand_verdict(handle: HostHandle) -> Option<i32> {
-    NID_BY_HANDLE.with(|map| map.borrow().get(&handle.raw()).copied())
+pub fn brand_verdict(realm_id: usize, handle: HostHandle) -> Option<i32> {
+    NID_BY_HANDLE.with(|map| map.borrow().get(&(realm_id, handle.raw())).copied())
 }
 
-/// Forgets the cached brand verdict for `handle`.
-pub fn evict_handle(handle: HostHandle) {
+/// Forgets the cached brand verdict for `raw` in the realm `realm_id`.
+pub fn evict_handle(realm_id: usize, raw: u32) {
     NID_BY_HANDLE.with(|map| {
-        map.borrow_mut().remove(&handle.raw());
+        map.borrow_mut().remove(&(realm_id, raw));
+    });
+}
+
+/// Forgets every cached brand verdict of the realm `realm_id`.
+pub fn evict_realm(realm_id: usize) {
+    NID_BY_HANDLE.with(|map| {
+        map.borrow_mut().retain(|(realm, _), _| *realm != realm_id);
     });
 }
 
@@ -216,40 +260,47 @@ fn op_for_key(key: &str) -> Option<u8> {
 }
 
 fn brand_check(handle: HostHandle) -> i32 {
-    let verdict = BINDING.with(|binding| {
-        let mut binding = binding.borrow_mut();
-        let Some(source) = binding.as_mut() else {
-            return -1;
-        };
-        STAT_BRANDS.with(|count| count.set(count.get() + 1));
-        source.brand(handle)
-    });
+    let realm = current_realm();
+    let verdict = {
+        let mut guard = BindingGuard::take();
+        match guard.source.as_mut() {
+            Some(source) => {
+                STAT_BRANDS.with(|count| count.set(count.get() + 1));
+                Some(source.brand(handle))
+            }
+            None => None,
+        }
+    };
+    let Some(verdict) = verdict else {
+        return -1;
+    };
     NID_BY_HANDLE.with(|map| {
-        map.borrow_mut().insert(handle.raw(), verdict);
+        map.borrow_mut().insert((realm, handle.raw()), verdict);
     });
     verdict
 }
 
-fn revalidate(op: u8) {
+fn revalidate(op: u8) -> Option<u32> {
     STAT_REVALIDATIONS.with(|count| count.set(count.get() + 1));
-    let mask = BINDING.with(|binding| {
-        let mut binding = binding.borrow_mut();
-        let Some(source) = binding.as_mut() else {
-            return u32::MAX;
-        };
-        source.revalidate(op)
-    });
+    let mask = {
+        let mut guard = BindingGuard::take();
+        guard.source.as_mut()?.revalidate(op)
+    };
     DEOPT_MASK.with(|deopt| deopt.set(deopt.get() | mask));
+    Some(mask)
 }
 
-fn ensure_valid(op: u8) {
+fn ensure_valid(op: u8) -> bool {
     let epoch = EPOCH.with(Cell::get);
     let valid = OP_EPOCH.with(|epochs| epochs.borrow()[op as usize] == epoch);
     if valid {
-        return;
+        return true;
     }
-    revalidate(op);
+    if revalidate(op).is_none() {
+        return false;
+    }
     OP_EPOCH.with(|epochs| epochs.borrow_mut()[op as usize] = epoch);
+    true
 }
 
 fn deopted(op: u8) -> bool {
@@ -275,15 +326,13 @@ fn count_fallback() {
 }
 
 fn with_source<R>(f: impl FnOnce(&mut dyn FastPathSource) -> R) -> Option<R> {
-    BINDING.with(|binding| {
-        let mut binding = binding.borrow_mut();
-        let source = binding.as_mut()?;
-        Some(f(source.as_mut()))
-    })
+    let mut guard = BindingGuard::take();
+    let source = guard.source.as_mut()?;
+    Some(f(source.as_mut()))
 }
 
 fn node_for(handle: HostHandle) -> Option<u32> {
-    let verdict = match brand_verdict(handle) {
+    let verdict = match brand_verdict(current_realm(), handle) {
         Some(verdict) => verdict,
         None => brand_check(handle),
     };
@@ -295,8 +344,7 @@ fn resolve_node_op(handle: HostHandle, op: u8) -> Option<u32> {
     if nid == DOCUMENT_NID {
         return None;
     }
-    ensure_valid(op);
-    if deopted(op) || is_special(nid) {
+    if !ensure_valid(op) || deopted(op) || is_special(nid) {
         return None;
     }
     Some(nid)
@@ -457,8 +505,7 @@ fn fast_get_inner(vm: &mut Vm, handle: HostHandle, key: &str) -> Option<Value> {
     } else {
         op_for_key(key)?
     };
-    ensure_valid(op);
-    if deopted(op) || (nid != DOCUMENT_NID && is_special(nid)) {
+    if !ensure_valid(op) || deopted(op) || (nid != DOCUMENT_NID && is_special(nid)) {
         return None;
     }
     let value = read_property(vm, nid, op)?;
@@ -596,7 +643,7 @@ fn read_contains(vm: &mut Vm, handle: HostHandle, args: &[Value]) -> Option<Valu
         return Some(Value::FALSE);
     }
     let other = host_handle_of(vm, arg)?;
-    let verdict = brand_verdict(other).unwrap_or_else(|| brand_check(other));
+    let verdict = brand_verdict(current_realm(), other).unwrap_or_else(|| brand_check(other));
     if verdict < 0 {
         return None;
     }
@@ -613,8 +660,7 @@ fn read_get_element_by_id(vm: &mut Vm, handle: HostHandle, id: &str) -> Option<V
     if node_for(handle)? != DOCUMENT_NID {
         return None;
     }
-    ensure_valid(OP_DOC_GET_ELEMENT_BY_ID);
-    if deopted(OP_DOC_GET_ELEMENT_BY_ID) {
+    if !ensure_valid(OP_DOC_GET_ELEMENT_BY_ID) || deopted(OP_DOC_GET_ELEMENT_BY_ID) {
         return None;
     }
     let found = if id.is_empty() {
@@ -685,6 +731,7 @@ pub fn try_fast_call(vm: &mut Vm, handle: HostHandle, key: &str, args: &[Value])
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::rc::Rc;
 
     #[derive(Default)]
     struct FakeNode {
@@ -704,14 +751,30 @@ mod tests {
         brands: HashMap<u32, i32>,
         deopt: u32,
         revalidations: Vec<u8>,
+        reenter_brand: bool,
+        reenter_revalidate: bool,
+        reenter_wrap: bool,
+        reentered: Rc<Cell<bool>>,
     }
 
     impl FastPathSource for FakeDoc {
         fn brand(&mut self, handle: HostHandle) -> i32 {
+            if self.reenter_brand {
+                self.reenter_brand = false;
+                self.reentered.set(true);
+                assert!(with_source(|_| ()).is_none());
+                assert_eq!(brand_check(HostHandle::new(77)), -1);
+            }
             *self.brands.get(&handle.raw()).unwrap_or(&-1)
         }
 
         fn revalidate(&mut self, op: u8) -> u32 {
+            if self.reenter_revalidate {
+                self.reenter_revalidate = false;
+                self.reentered.set(true);
+                assert!(with_source(|_| ()).is_none());
+                assert!(revalidate(OP_TAG_NAME).is_none());
+            }
             self.revalidations.push(op);
             self.deopt
         }
@@ -751,6 +814,16 @@ mod tests {
 
         fn previous_sibling(&self, node: u32) -> Option<Option<u32>> {
             Some(self.nodes.get(&node)?.previous_sibling)
+        }
+
+        fn wrap_node(&mut self, vm: &mut Vm, node: u32) -> Option<Value> {
+            if self.reenter_wrap {
+                self.reenter_wrap = false;
+                self.reentered.set(true);
+                assert!(with_source(|_| ()).is_none());
+                assert_eq!(try_fast_get(vm, HostHandle::new(1), "tagName"), None);
+            }
+            Some(vm.alloc_host_object(HostHandle::new(node), false))
         }
     }
 
@@ -878,14 +951,14 @@ mod tests {
         let mut vm = Vm::new();
         let h1 = HostHandle::new(1);
         let miss = HostHandle::new(7);
-        assert_eq!(brand_verdict(h1), None);
+        assert_eq!(brand_verdict(0, h1), None);
         assert!(try_fast_get(&mut vm, h1, "tagName").is_some());
-        assert_eq!(brand_verdict(h1), Some(10));
+        assert_eq!(brand_verdict(0, h1), Some(10));
         assert!(try_fast_get(&mut vm, h1, "tagName").is_some());
         assert_eq!(try_fast_get(&mut vm, h1, "notAKey"), None);
         assert_eq!(try_fast_get(&mut vm, miss, "tagName"), None);
         assert_eq!(try_fast_get(&mut vm, miss, "tagName"), None);
-        assert_eq!(brand_verdict(miss), Some(-1));
+        assert_eq!(brand_verdict(0, miss), Some(-1));
         let stats = fastpath_stats();
         assert!(stats.contains("\"fastHits\":2"), "{stats}");
         assert!(stats.contains("\"brandChecks\":2"), "{stats}");
@@ -894,8 +967,8 @@ mod tests {
         assert!(stats.contains("\"hitsByOp\":[0,0,2,"), "{stats}");
         assert!(is_fast_key("textContent"));
         assert!(!is_fast_key("notAKey"));
-        evict_handle(h1);
-        assert_eq!(brand_verdict(h1), None);
+        evict_handle(0, h1.raw());
+        assert_eq!(brand_verdict(0, h1), None);
         assert!(try_fast_get(&mut vm, h1, "tagName").is_some());
         let stats = fastpath_stats();
         assert!(stats.contains("\"fastHits\":3"), "{stats}");
@@ -940,5 +1013,57 @@ mod tests {
         assert!(stats.contains("\"fallbacks\":1"), "{stats}");
         let mask = 1u32 << OP_NODE_TYPE;
         assert!(stats.contains(&format!("\"deoptMask\":{mask}")), "{stats}");
+    }
+
+    #[test]
+    fn reentrant_source_callbacks_fall_back_without_panicking() {
+        let mut vm = Vm::new();
+        let h1 = HostHandle::new(1);
+
+        let entered = Rc::new(Cell::new(false));
+        let mut doc = fixture();
+        doc.reenter_brand = true;
+        doc.reentered = entered.clone();
+        fastpath_reset_stats();
+        fastpath_bind(doc);
+        assert!(try_fast_get(&mut vm, h1, "tagName").is_some());
+        assert!(entered.get());
+
+        let entered = Rc::new(Cell::new(false));
+        let mut doc = fixture();
+        doc.reenter_revalidate = true;
+        doc.reentered = entered.clone();
+        fastpath_bind(doc);
+        assert_eq!(get_str(&mut vm, h1, "tagName"), "DIV");
+        assert!(entered.get());
+
+        let entered = Rc::new(Cell::new(false));
+        let mut doc = fixture();
+        doc.reenter_wrap = true;
+        doc.reentered = entered.clone();
+        fastpath_bind(doc);
+        assert_eq!(get_node(&mut vm, h1, "firstChild"), 11);
+        assert!(entered.get());
+    }
+
+    #[test]
+    fn handle_verdicts_are_isolated_per_realm() {
+        fastpath_reset_stats();
+        fastpath_bind(fixture());
+        let mut vm = Vm::new();
+        let h1 = HostHandle::new(1);
+        let previous = swap_realm_id(7);
+        assert!(try_fast_get(&mut vm, h1, "tagName").is_some());
+        assert_eq!(brand_verdict(7, h1), Some(10));
+        assert_eq!(brand_verdict(9, h1), None);
+
+        swap_realm_id(9);
+        assert!(try_fast_get(&mut vm, h1, "tagName").is_some());
+        evict_realm(7);
+        assert_eq!(brand_verdict(7, h1), None);
+        assert_eq!(brand_verdict(9, h1), Some(10));
+        evict_handle(9, h1.raw());
+        assert_eq!(brand_verdict(9, h1), None);
+        swap_realm_id(previous);
     }
 }

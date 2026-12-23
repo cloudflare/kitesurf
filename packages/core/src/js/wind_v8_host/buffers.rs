@@ -893,9 +893,9 @@ fn wind_buffer_info_to_v8(
     let bytes = wind_buffer::buffer_bytes(vm, id)?;
     let byte_len = u32::try_from(bytes.len()).ok()?;
     let (ctor, use_options) = if info.shared {
-        (intrinsics.sab_ctor.as_ref()?.clone(), true)
+        (intrinsics.sab_ctor.as_ref()?.clone(), info.growable)
     } else {
-        (intrinsics.ab_ctor.clone(), info.resizable || info.growable)
+        (intrinsics.ab_ctor.clone(), info.resizable)
     };
     let buffer_js = if use_options {
         let empty = intrinsics.args(&[])?;

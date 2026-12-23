@@ -168,25 +168,32 @@ pub(crate) fn wind_string_to_v8(vm: &mut Vm, id: StringId) -> JsValue {
     utf16_to_v8(&units)
 }
 
+fn v8_well_known_symbol(name: &str) -> Option<JsValue> {
+    let symbol = Reflect::get(&super::global_this(), &JsValue::from_str("Symbol")).ok()?;
+    let value = Reflect::get(&symbol, &JsValue::from_str(name)).ok()?;
+    value.is_symbol().then_some(value)
+}
+
 fn well_known_symbol(raw: u32) -> Option<JsValue> {
-    let symbol = match raw {
-        0 => js_sys::Symbol::iterator(),
-        1 => js_sys::Symbol::async_iterator(),
-        2 => js_sys::Symbol::to_string_tag(),
-        3 => js_sys::Symbol::to_primitive(),
-        4 => js_sys::Symbol::has_instance(),
-        5 => js_sys::Symbol::is_concat_spreadable(),
-        6 => js_sys::Symbol::species(),
-        7 => js_sys::Symbol::match_(),
-        9 => js_sys::Symbol::replace(),
-        10 => js_sys::Symbol::search(),
-        11 => js_sys::Symbol::split(),
-        12 => js_sys::Symbol::unscopables(),
-        13 => js_sys::Symbol::dispose(),
-        14 => js_sys::Symbol::async_dispose(),
+    let symbol: JsValue = match raw {
+        0 => js_sys::Symbol::iterator().into(),
+        1 => js_sys::Symbol::async_iterator().into(),
+        2 => js_sys::Symbol::to_string_tag().into(),
+        3 => js_sys::Symbol::to_primitive().into(),
+        4 => js_sys::Symbol::has_instance().into(),
+        5 => js_sys::Symbol::is_concat_spreadable().into(),
+        6 => js_sys::Symbol::species().into(),
+        7 => js_sys::Symbol::match_().into(),
+        8 => v8_well_known_symbol("matchAll")?,
+        9 => js_sys::Symbol::replace().into(),
+        10 => js_sys::Symbol::search().into(),
+        11 => js_sys::Symbol::split().into(),
+        12 => js_sys::Symbol::unscopables().into(),
+        13 => js_sys::Symbol::dispose().into(),
+        14 => js_sys::Symbol::async_dispose().into(),
         _ => return None,
     };
-    Some(symbol.into())
+    Some(symbol)
 }
 
 /// Starts the map from V8 symbols to Wind's with the ones that both engines define.
@@ -555,27 +562,26 @@ fn proxy_for_value(
     proxy_value
 }
 
-pub(super) fn make_closure<F>(f: F) -> JsValue
-where
-    F: Fn(JsValue, JsValue, JsValue) -> JsValue + 'static,
-{
-    Closure::<dyn Fn(JsValue, JsValue, JsValue) -> JsValue>::own_aborting(f).into_js_value()
-}
-
-fn make_closure4<F>(f: F) -> JsValue
-where
-    F: Fn(JsValue, JsValue, JsValue, JsValue) -> JsValue + 'static,
-{
-    Closure::<dyn Fn(JsValue, JsValue, JsValue, JsValue) -> JsValue>::own_aborting(f)
-        .into_js_value()
-}
-
 pub(super) fn make_fallible_closure<F>(f: F) -> JsValue
 where
     F: Fn(JsValue, JsValue, JsValue) -> Result<JsValue, JsValue> + 'static,
 {
     Closure::<dyn Fn(JsValue, JsValue, JsValue) -> Result<JsValue, JsValue>>::own_aborting(f)
         .into_js_value()
+}
+
+fn make_fallible_closure1<F>(f: F) -> JsValue
+where
+    F: Fn(JsValue) -> Result<JsValue, JsValue> + 'static,
+{
+    Closure::<dyn Fn(JsValue) -> Result<JsValue, JsValue>>::own_aborting(f).into_js_value()
+}
+
+fn make_fallible_closure2<F>(f: F) -> JsValue
+where
+    F: Fn(JsValue, JsValue) -> Result<JsValue, JsValue> + 'static,
+{
+    Closure::<dyn Fn(JsValue, JsValue) -> Result<JsValue, JsValue>>::own_aborting(f).into_js_value()
 }
 
 fn make_fallible_closure3<F>(f: F) -> JsValue
@@ -586,11 +592,14 @@ where
         .into_js_value()
 }
 
-pub(super) fn make_closure2<F>(f: F) -> JsValue
+fn make_fallible_closure4<F>(f: F) -> JsValue
 where
-    F: Fn(JsValue, JsValue) -> JsValue + 'static,
+    F: Fn(JsValue, JsValue, JsValue, JsValue) -> Result<JsValue, JsValue> + 'static,
 {
-    Closure::<dyn Fn(JsValue, JsValue) -> JsValue>::own_aborting(f).into_js_value()
+    Closure::<dyn Fn(JsValue, JsValue, JsValue, JsValue) -> Result<JsValue, JsValue>>::own_aborting(
+        f,
+    )
+    .into_js_value()
 }
 
 fn make_closure1<F>(f: F) -> JsValue
@@ -611,17 +620,19 @@ fn ensure_proxy_handler(shared: &SharedRef) -> JsValue {
     let handler = Object::new();
     let s = shared.clone();
     // Plain integers, so that a read does not call back into JavaScript to unpack them.
-    let read_fast = Closure::<dyn Fn(u32, u32) -> JsValue>::own_aborting(move |id, n| {
-        proxy_get_named(&s, id, n)
-    })
-    .into_js_value();
+    let read_fast =
+        Closure::<dyn Fn(u32, u32) -> Result<JsValue, JsValue>>::own_aborting(move |id, n| {
+            proxy_get_named(&s, id, n)
+        })
+        .into_js_value();
     let s = shared.clone();
-    let read_slow = make_closure(move |t, k, r| proxy_get(&s, &t, &k, &r));
+    let read_slow = make_fallible_closure(move |t, k, r| proxy_get(&s, &t, &k, &r));
     let s = shared.clone();
-    let describe = Closure::<dyn Fn(JsValue, JsValue, i32) -> JsValue>::own_aborting(
-        move |t: JsValue, k: JsValue, name| proxy_traps::proxy_gopd(&s, &t, &k, name),
-    )
-    .into_js_value();
+    let describe =
+        Closure::<dyn Fn(JsValue, JsValue, i32) -> Result<JsValue, JsValue>>::own_aborting(
+            move |t: JsValue, k: JsValue, name| proxy_traps::proxy_gopd(&s, &t, &k, name),
+        )
+        .into_js_value();
     let s = shared.clone();
     let remember_name =
         Closure::<dyn Fn(u32, JsValue) -> bool>::own_aborting(move |n, k: JsValue| {
@@ -645,21 +656,22 @@ fn ensure_proxy_handler(shared: &SharedRef) -> JsValue {
     let get = traps.get(0);
     let gopd = traps.get(1);
     let s = shared.clone();
-    let set = make_closure4(move |t, k, v, r| proxy_set(&s, &t, &k, &v, &r));
+    let set = make_fallible_closure4(move |t, k, v, r| proxy_set(&s, &t, &k, &v, &r));
     let s = shared.clone();
-    let has = make_closure2(move |t, k| proxy_traps::proxy_has(&s, &t, &k));
+    let has = make_fallible_closure2(move |t, k| proxy_traps::proxy_has(&s, &t, &k));
     let s = shared.clone();
-    let own_keys = make_closure1(move |t| proxy_traps::proxy_own_keys(&s, &t));
+    let own_keys = make_fallible_closure1(move |t| proxy_traps::proxy_own_keys(&s, &t));
     let s = shared.clone();
-    let define = make_closure(move |t, k, d| proxy_traps::proxy_define_property(&s, &t, &k, &d));
+    let define =
+        make_fallible_closure(move |t, k, d| proxy_traps::proxy_define_property(&s, &t, &k, &d));
     let s = shared.clone();
-    let delete = make_closure2(move |t, k| proxy_traps::proxy_delete_property(&s, &t, &k));
+    let delete = make_fallible_closure2(move |t, k| proxy_traps::proxy_delete_property(&s, &t, &k));
     let s = shared.clone();
     let is_ext = make_closure1(move |t| proxy_traps::proxy_is_extensible(&s, &t));
     let s = shared.clone();
     let prev_ext = make_closure1(move |t| proxy_traps::proxy_prevent_extensions(&s, &t));
     let s = shared.clone();
-    let get_proto = make_closure1(move |t| proxy_get_proto(&s, &t));
+    let get_proto = make_fallible_closure1(move |t| proxy_get_proto(&s, &t));
     let s = shared.clone();
     let apply = make_fallible_closure(move |t, this, args| proxy_apply(&s, &t, &this, &args));
     let s = shared.clone();
@@ -737,7 +749,7 @@ fn remember(shared: &SharedRef, n: u32, key: &JsValue) -> bool {
 }
 
 /// The `get` trap for a proxy that is its own receiver and a name that has a number.
-fn proxy_get_named(shared: &SharedRef, id: u32, n: u32) -> JsValue {
+fn proxy_get_named(shared: &SharedRef, id: u32, n: u32) -> Result<JsValue, JsValue> {
     let found = {
         let state = shared.borrow();
         (
@@ -746,11 +758,10 @@ fn proxy_get_named(shared: &SharedRef, id: u32, n: u32) -> JsValue {
         )
     };
     let (Some(value), Some(key_wind)) = found else {
-        return JsValue::UNDEFINED;
+        return Ok(JsValue::UNDEFINED);
     };
-    with_active_host(shared, JsValue::UNDEFINED, |vm, host| {
-        let out = get_element(vm, host, value, key_wind).unwrap_or(Value::UNDEFINED);
-        wind_to_v8_in(vm, host, shared, out, 0)
+    with_active_host(shared, Ok(JsValue::UNDEFINED), |vm, host| {
+        result_to_v8(vm, host, shared, get_element(vm, host, value, key_wind))
     })
 }
 
@@ -771,27 +782,35 @@ fn v8_intrinsic_constructor(vm: &Vm, value: Value) -> Option<JsValue> {
     candidate.is_function().then_some(candidate)
 }
 
-fn proxy_get(shared: &SharedRef, target: &JsValue, key: &JsValue, receiver: &JsValue) -> JsValue {
+fn proxy_get(
+    shared: &SharedRef,
+    target: &JsValue,
+    key: &JsValue,
+    receiver: &JsValue,
+) -> Result<JsValue, JsValue> {
     let Some(value) = proxy_value_for_target(shared, target) else {
-        return JsValue::UNDEFINED;
+        return Ok(JsValue::UNDEFINED);
     };
     let constructor_key = key.as_string().as_deref() == Some("constructor");
-    with_active_host(shared, JsValue::UNDEFINED, |vm, host| {
+    with_active_host(shared, Ok(JsValue::UNDEFINED), |vm, host| {
         let key_wind = key_to_wind(vm, host, shared, key);
         let receiver_wind = v8_to_wind_in(vm, host, shared, receiver, 0);
         let out = if receiver_wind.to_bits() == value.to_bits() {
-            get_element(vm, host, value, key_wind).unwrap_or(Value::UNDEFINED)
+            get_element(vm, host, value, key_wind)
         } else {
             proxy_traps::reflect_call(vm, host, "get", &[value, key_wind, receiver_wind])
-                .unwrap_or(Value::UNDEFINED)
+                .map(|result| result.unwrap_or(Value::UNDEFINED))
+        };
+        let out = match out {
+            Ok(out) => out,
+            Err(error) => return result_to_v8(vm, host, shared, Err(error)),
         };
         if constructor_key {
             if let Some(intrinsic) = v8_intrinsic_constructor(vm, out) {
-                return intrinsic;
+                return Ok(intrinsic);
             }
-            return wind_to_v8_in(vm, host, shared, out, 0);
         }
-        wind_to_v8_in(vm, host, shared, out, 0)
+        Ok(wind_to_v8_in(vm, host, shared, out, 0))
     })
 }
 
@@ -801,16 +820,16 @@ fn proxy_set(
     key: &JsValue,
     val: &JsValue,
     receiver: &JsValue,
-) -> JsValue {
+) -> Result<JsValue, JsValue> {
     let Some(value) = proxy_value_for_target(shared, target) else {
-        return JsValue::FALSE;
+        return Ok(JsValue::FALSE);
     };
-    with_active_host(shared, JsValue::FALSE, |vm, host| {
+    with_active_host(shared, Ok(JsValue::FALSE), |vm, host| {
         let key_wind = key_to_wind(vm, host, shared, key);
         let val_wind = v8_to_wind_in(vm, host, shared, val, 0);
         let receiver_wind = v8_to_wind_in(vm, host, shared, receiver, 0);
-        let ok = if receiver_wind.to_bits() == value.to_bits() {
-            set_element(vm, host, value, key_wind, val_wind, false).unwrap_or(false)
+        let outcome = if receiver_wind.to_bits() == value.to_bits() {
+            set_element(vm, host, value, key_wind, val_wind, false)
         } else if receiver.is_object() || receiver.is_function() {
             let bridge_receiver = shared.borrow().proxy_wind_value(receiver).is_some();
             if bridge_receiver {
@@ -820,10 +839,9 @@ fn proxy_set(
                     "set",
                     &[value, key_wind, val_wind, receiver_wind],
                 )
-                .and_then(|result| result.as_bool())
-                .unwrap_or(false)
+                .map(|result| result.and_then(|value| value.as_bool()).unwrap_or(false))
             } else {
-                proxy_traps::set_with_v8_receiver(
+                Ok(proxy_traps::set_with_v8_receiver(
                     vm,
                     host,
                     shared,
@@ -834,29 +852,38 @@ fn proxy_set(
                     val_wind,
                     receiver,
                     receiver_wind,
-                )
+                ))
             }
         } else {
             proxy_traps::reflect_call(vm, host, "set", &[value, key_wind, val_wind, receiver_wind])
-                .and_then(|result| result.as_bool())
-                .unwrap_or(false)
+                .map(|result| result.and_then(|value| value.as_bool()).unwrap_or(false))
         };
-        JsValue::from_bool(ok)
+        match outcome {
+            Ok(ok) => Ok(JsValue::from_bool(ok)),
+            Err(error) => result_to_v8(vm, host, shared, Err(error)),
+        }
     })
 }
 
-fn proxy_get_proto(shared: &SharedRef, target: &JsValue) -> JsValue {
+fn proxy_get_proto(shared: &SharedRef, target: &JsValue) -> Result<JsValue, JsValue> {
     let Some(value) = proxy_value_for_target(shared, target) else {
-        return JsValue::NULL;
+        return Ok(JsValue::NULL);
     };
-    with_active_host(shared, JsValue::NULL, |vm, host| {
-        let Some(proto) = wind::builtins::reflect::object_get_proto(vm, host, value)
-            .ok()
-            .flatten()
-        else {
-            return JsValue::NULL;
+    with_active_host(shared, Ok(JsValue::NULL), |vm, host| {
+        let proto = match wind::builtins::reflect::object_get_proto(vm, host, value) {
+            Ok(proto) => proto,
+            Err(error) => return result_to_v8(vm, host, shared, Err(error)),
         };
-        wind_to_v8_in(vm, host, shared, Value::from_object(proto), 0)
+        let Some(proto) = proto else {
+            return Ok(JsValue::NULL);
+        };
+        Ok(wind_to_v8_in(
+            vm,
+            host,
+            shared,
+            Value::from_object(proto),
+            0,
+        ))
     })
 }
 

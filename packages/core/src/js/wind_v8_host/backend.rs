@@ -51,6 +51,10 @@ impl V8Host {
         &self.shared
     }
 
+    fn realm_id(&self) -> usize {
+        super::dom::realm_id(&self.shared)
+    }
+
     fn value(&self, slot: u32) -> Option<JsValue> {
         self.shared.borrow().lookup(slot)
     }
@@ -74,7 +78,11 @@ impl V8Host {
             V8Kind::Handle(_) => value.is_function(),
             _ => false,
         };
-        if is_page_function && !self.is_global(slot) && should_bind_method(slot, key) {
+        if is_page_function
+            && !self.is_global(slot)
+            && should_bind_method(self.realm_id(), slot, key)
+            && (receiver.is_object() || receiver.is_function())
+        {
             let raw = self.shared.borrow_mut().intern_method(receiver, value);
             return host_object_for_slot(vm, &self.shared, raw, true);
         }
@@ -82,16 +90,20 @@ impl V8Host {
     }
 
     fn receiver_v8(&self, vm: &mut Vm, slot: u32, recv: Value) -> Option<JsValue> {
-        let id = recv.as_object()?;
-        if !vm.heap.is_live(id) || (vm.global_object == Some(id) && self.is_global(slot)) {
-            return None;
-        }
-        if vm.heap.kind_of(id) == wind::heap::ObjectKind::Host {
-            let raw = vm.heap.header(id).host_handle().raw();
-            if raw == slot {
+        if let Some(id) = recv.as_object() {
+            if !vm.heap.is_live(id) {
                 return None;
             }
-            return self.value(raw);
+            if vm.global_object == Some(id) && self.is_global(slot) {
+                return None;
+            }
+            if vm.heap.kind_of(id) == wind::heap::ObjectKind::Host {
+                let raw = vm.heap.header(id).host_handle().raw();
+                if raw == slot {
+                    return None;
+                }
+                return self.value(raw);
+            }
         }
         Some(wind_to_v8(vm, &self.shared, recv))
     }
@@ -138,12 +150,12 @@ impl V8Host {
     }
 }
 
-fn should_bind_method(slot: u32, key: &str) -> bool {
+fn should_bind_method(realm_id: usize, slot: u32, key: &str) -> bool {
     if matches!(key, "constructor" | "DOMException") {
         return false;
     }
     let fast_dom_method = crate::js::wind_dom_fastpath::is_fast_key(key)
-        && crate::js::wind_dom_fastpath::brand_verdict(HostHandle::new(slot))
+        && crate::js::wind_dom_fastpath::brand_verdict(realm_id, HostHandle::new(slot))
             .is_some_and(|nid| nid >= 0);
     !fast_dom_method
 }
@@ -228,11 +240,19 @@ fn field_js(desc: &JsValue, name: &'static LocalKey<JsValue>) -> Option<JsValue>
         .filter(|value| !value.is_undefined())
 }
 
-fn own_descriptor(target: &JsValue, key: &JsValue) -> Option<JsValue> {
-    let object = js_object(target)?;
-    Reflect::get_own_property_descriptor(object, key)
-        .ok()
-        .filter(JsValue::is_object)
+fn own_descriptor(target: &JsValue, key: &JsValue) -> Result<Option<JsValue>, JsValue> {
+    let Some(object) = js_object(target) else {
+        return Ok(None);
+    };
+    Reflect::get_own_property_descriptor(object, key).map(|desc| desc.is_object().then_some(desc))
+}
+
+struct ArmV8Ran;
+
+impl Drop for ArmV8Ran {
+    fn drop(&mut self) {
+        crate::js::wind_dom_fastpath::arm_v8_ran();
+    }
 }
 
 fn get_v8_property(
@@ -445,6 +465,10 @@ impl V8HostCallbacks for V8Host {
         let desc = {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             own_descriptor(&proto, &JsValue::from_str(key))
+        };
+        let desc = match desc {
+            Ok(desc) => desc,
+            Err(error) => return Some(Err(v8_error_to_wind(vm, &self.shared, &error))),
         }?;
         let method = field_js(&desc, &FIELD_GET).or_else(|| field_js(&desc, &FIELD_VALUE))?;
         let method: Function = method.dyn_into().ok()?;
@@ -507,6 +531,7 @@ impl V8HostCallbacks for V8Host {
     ) -> Option<Result<bool, JsError>> {
         let ctor = self.value(ctor_slot)?;
         let lhs_js = wind_to_v8(vm, &self.shared, lhs);
+        let _arm = ArmV8Ran;
         let has_instance = {
             let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             let has_instance_key: JsValue = js_sys::Symbol::has_instance().into();
@@ -567,6 +592,7 @@ impl V8HostCallbacks for V8Host {
             return Ok(false);
         };
         let key_js = wind_key_value(vm, &self.shared, key);
+        let _arm = ArmV8Ran;
         let result = {
             let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             Reflect::has(&target, &key_js)
@@ -639,6 +665,10 @@ impl V8HostCallbacks for V8Host {
         if ran_js {
             crate::js::wind_dom_fastpath::arm_v8_ran();
         }
+        let desc = match desc {
+            Ok(desc) => desc,
+            Err(error) => return Err(v8_error_to_wind(vm, &self.shared, &error)),
+        };
         let Some(desc) = desc else {
             return Ok(HostOwnDesc { desc: None, ran_js });
         };
@@ -709,6 +739,7 @@ impl V8HostCallbacks for V8Host {
         let Some(target) = self.value(slot) else {
             return Ok(None);
         };
+        let _arm = ArmV8Ran;
         let proto = {
             let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             Reflect::get_prototype_of(&target)
@@ -749,6 +780,7 @@ impl V8HostCallbacks for V8Host {
         let Some(object) = js_object(&target) else {
             return Ok(false);
         };
+        let _arm = ArmV8Ran;
         let result = {
             let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             Reflect::is_extensible(object)
@@ -766,7 +798,7 @@ impl V8HostCallbacks for V8Host {
 
     fn on_swept(&mut self, slot: u32) {
         self.shared.borrow_mut().release_v8_handle(slot);
-        crate::js::wind_dom_fastpath::evict_handle(HostHandle::new(slot));
+        crate::js::wind_dom_fastpath::evict_handle(self.realm_id(), slot);
     }
 
     fn host_buffer_len(&mut self, _vm: &mut Vm, h: HostHandle) -> Option<(u32, bool)> {
@@ -811,6 +843,7 @@ impl V8HostCallbacks for V8Host {
     fn on_external_swept(&mut self, h: HostHandle) {
         let shared = self.shared.clone();
         shared.borrow_mut().release_v8_handle(h.raw());
+        crate::js::wind_dom_fastpath::evict_handle(self.realm_id(), h.raw());
     }
 
     fn buffer_entry(&mut self) {

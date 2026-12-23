@@ -319,6 +319,17 @@ fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
 }
 
+fn receiver_is_target(vm: &Vm, handle: HostHandle, recv: Value) -> bool {
+    let Some(id) = recv.as_object() else {
+        return false;
+    };
+    if !vm.heap.is_live(id) {
+        return false;
+    }
+    let header = vm.heap.header(id);
+    header.kind == wind::heap::ObjectKind::Host && header.host_handle().raw() == handle.raw()
+}
+
 fn lease_flags(info: HostPropInfo) -> u8 {
     let mut flags = 0u8;
     if info.writable {
@@ -658,8 +669,11 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
             return Ok(Value::UNDEFINED);
         };
         let slot = h.raw();
-        if let Some(fast) = self.backend.dom_fast_get(vm, slot, key_id) {
-            return Ok(fast);
+        self.flush_dirty_leases(vm)?;
+        if receiver_is_target(vm, h, recv) {
+            if let Some(fast) = self.backend.dom_fast_get(vm, slot, key_id) {
+                return Ok(fast);
+            }
         }
         let epoch = self.caches.epoch;
         if let Some(hit) = self.caches.leases.lookup(slot, key_id, epoch) {
@@ -668,7 +682,6 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
             }
             self.caches.leases.remove(slot, key_id, epoch);
         }
-        self.flush_dirty_leases(vm)?;
         let result = self.backend.get_prop(vm, slot, recv, key_id);
         let (value, info) = result?;
         if info.ran_js {
@@ -719,6 +732,7 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
                 Some(0) => return Ok(false),
                 Some(1) => {
                     self.caches.dirty_leases = true;
+                    self.caches.own_desc.clear();
                     return Ok(true);
                 }
                 _ => {}
@@ -837,6 +851,9 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         lhs: Value,
         h: HostHandle,
     ) -> Option<Result<bool, JsError>> {
+        if let Err(error) = self.flush_dirty_leases(vm) {
+            return Some(Err(error));
+        }
         let result = self.backend.instanceof(vm, lhs, h.raw());
         result.map(|result| self.finish_v8(vm, result))
     }
@@ -1006,6 +1023,7 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
     }
 
     fn host_is_array(&mut self, vm: &mut Vm, h: HostHandle) -> Result<bool, JsError> {
+        self.flush_dirty_leases(vm)?;
         let result = self.backend.is_array(vm, h.raw());
         self.finish_v8(vm, result)
     }
@@ -1045,6 +1063,9 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         method: &str,
         args: &[Value],
     ) -> Option<Result<Value, JsError>> {
+        if let Err(error) = self.flush_dirty_leases(vm) {
+            return Some(Err(error));
+        }
         let result = self.backend.host_buffer_op(vm, h, view, method, args)?;
         Some(self.finish_v8(vm, result))
     }

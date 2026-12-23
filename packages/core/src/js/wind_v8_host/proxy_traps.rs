@@ -6,6 +6,7 @@
 
 use js_sys::{Array, Function, Object, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
+use wind::error::JsError;
 use wind::host::{HostHooks, PropDesc};
 use wind::value::{ObjectId, Value};
 use wind::vm::{
@@ -13,6 +14,7 @@ use wind::vm::{
     own_property_keys, prevent_extensions,
 };
 
+use super::construct_result::result_to_v8;
 use super::convert::{
     global_value, key_to_wind, prop_named, proxy_value_for_target, v8_to_wind_in, wind_to_v8_in,
     with_active_host,
@@ -24,13 +26,19 @@ pub(super) fn reflect_call(
     host: &mut dyn HostHooks<Vm>,
     method: &str,
     args: &[Value],
-) -> Option<Value> {
-    let reflect = global_value(vm, "Reflect")?;
-    let method_value = prop_named(vm, host, reflect, method)?;
+) -> Result<Option<Value>, JsError> {
+    let Some(reflect) = global_value(vm, "Reflect") else {
+        return Ok(None);
+    };
+    let Some(method_value) = prop_named(vm, host, reflect, method) else {
+        return Ok(None);
+    };
     if !wind::vm::is_callable(vm, method_value) {
-        return None;
+        return Ok(None);
     }
-    vm.call_value(method_value, reflect, args, host).ok()
+    let result = vm.call_value(method_value, reflect, args, host);
+    crate::js::wind_dom_fastpath::arm_v8_ran();
+    result.map(Some)
 }
 
 pub(super) fn sync_function_shell_meta(
@@ -475,13 +483,20 @@ pub(super) fn set_with_v8_receiver(
     define_on_v8_receiver(vm, shared, receiver, key, val)
 }
 
-pub(super) fn proxy_has(shared: &SharedRef, target: &JsValue, key: &JsValue) -> JsValue {
+pub(super) fn proxy_has(
+    shared: &SharedRef,
+    target: &JsValue,
+    key: &JsValue,
+) -> Result<JsValue, JsValue> {
     let Some(value) = proxy_value_for_target(shared, target) else {
-        return JsValue::FALSE;
+        return Ok(JsValue::FALSE);
     };
-    with_active_host(shared, JsValue::FALSE, |vm, host| {
+    with_active_host(shared, Ok(JsValue::FALSE), |vm, host| {
         let key_wind = key_to_wind(vm, host, shared, key);
-        let found = has_element(vm, host, value, key_wind).unwrap_or(false);
+        let found = match has_element(vm, host, value, key_wind) {
+            Ok(found) => found,
+            Err(error) => return result_to_v8(vm, host, shared, Err(error)),
+        };
         if let Some(shell) = target.dyn_ref::<Object>() {
             if !found {
                 prune_stale_shell_key(shell, key);
@@ -489,26 +504,33 @@ pub(super) fn proxy_has(shared: &SharedRef, target: &JsValue, key: &JsValue) -> 
             let slot =
                 Reflect::get_own_property_descriptor(shell, key).unwrap_or(JsValue::UNDEFINED);
             if slot.is_object() && !desc_field(&slot, "configurable").is_truthy() {
-                return JsValue::TRUE;
+                return Ok(JsValue::TRUE);
             }
         }
-        JsValue::from_bool(found)
+        Ok(JsValue::from_bool(found))
     })
 }
 
-pub(super) fn proxy_own_keys(shared: &SharedRef, target: &JsValue) -> JsValue {
+pub(super) fn proxy_own_keys(shared: &SharedRef, target: &JsValue) -> Result<JsValue, JsValue> {
     let Some(value) = proxy_value_for_target(shared, target) else {
-        return Array::new().into();
+        return Ok(Array::new().into());
     };
-    with_active_host(shared, JsValue::from(Array::new()), |vm, host| {
+    with_active_host(shared, Ok(JsValue::from(Array::new())), |vm, host| {
         if let Some(shell) = target.dyn_ref::<Object>() {
-            if Reflect::is_extensible(shell).unwrap_or(false)
-                && !is_extensible(vm, host, value).unwrap_or(true)
-            {
-                close_shell(vm, host, shared, value, shell);
+            if Reflect::is_extensible(shell).unwrap_or(false) {
+                let extensible = match is_extensible(vm, host, value) {
+                    Ok(extensible) => extensible,
+                    Err(error) => return result_to_v8(vm, host, shared, Err(error)),
+                };
+                if !extensible {
+                    close_shell(vm, host, shared, value, shell);
+                }
             }
         }
-        let keys = own_property_keys(vm, host, value).unwrap_or_default();
+        let keys = match own_property_keys(vm, host, value) {
+            Ok(keys) => keys,
+            Err(error) => return result_to_v8(vm, host, shared, Err(error)),
+        };
         let out = Array::new();
         for key in keys {
             let converted = wind_to_v8_in(vm, host, shared, key, 0);
@@ -532,7 +554,7 @@ pub(super) fn proxy_own_keys(shared: &SharedRef, target: &JsValue) -> JsValue {
                 }
             }
         }
-        out.into()
+        Ok(out.into())
     })
 }
 
@@ -583,36 +605,39 @@ pub(super) fn proxy_gopd(
     target: &JsValue,
     key: &JsValue,
     name: i32,
-) -> JsValue {
+) -> Result<JsValue, JsValue> {
     let Some(value) = proxy_value_for_target(shared, target) else {
-        return JsValue::UNDEFINED;
+        return Ok(JsValue::UNDEFINED);
     };
-    with_active_host(shared, JsValue::UNDEFINED, |vm, host| {
+    with_active_host(shared, Ok(JsValue::UNDEFINED), |vm, host| {
         let key_wind = if name >= 0 {
             let found = shared.borrow().read_names.names.get(name as usize).copied();
             match found {
                 Some(key) => key,
-                None => return JsValue::UNDEFINED,
+                None => return Ok(JsValue::UNDEFINED),
             }
         } else {
             key_to_wind(vm, host, shared, key)
         };
-        let desc = get_own_property_desc(vm, host, value, key_wind)
-            .ok()
-            .flatten();
+        let desc = match get_own_property_desc(vm, host, value, key_wind) {
+            Ok(desc) => desc,
+            Err(error) => return result_to_v8(vm, host, shared, Err(error)),
+        };
         if key.as_string().as_deref() == Some("prototype") && target.is_function() {
-            return prototype_descriptor_on_shell(target, desc, vm, host, shared);
+            return Ok(prototype_descriptor_on_shell(
+                target, desc, vm, host, shared,
+            ));
         }
         let Some(desc) = desc else {
             if let Some(shell) = target.dyn_ref::<Object>() {
                 let slot =
                     Reflect::get_own_property_descriptor(shell, key).unwrap_or(JsValue::UNDEFINED);
                 if slot.is_object() && !desc_field(&slot, "configurable").is_truthy() {
-                    return slot;
+                    return Ok(slot);
                 }
                 prune_stale_shell_key(shell, key);
             }
-            return JsValue::UNDEFINED;
+            return Ok(JsValue::UNDEFINED);
         };
         let fixed = desc.configurable == Some(false);
         let mirror = descriptor_to_v8(desc, vm, host, shared);
@@ -621,11 +646,17 @@ pub(super) fn proxy_gopd(
                 if let Some(mirror_obj) = mirror.dyn_ref::<Object>() {
                     let _ = Reflect::define_property(shell, key, mirror_obj);
                 }
-            } else if !is_extensible(vm, host, value).unwrap_or(true) {
-                close_shell(vm, host, shared, value, shell);
+            } else {
+                let extensible = match is_extensible(vm, host, value) {
+                    Ok(extensible) => extensible,
+                    Err(error) => return result_to_v8(vm, host, shared, Err(error)),
+                };
+                if !extensible {
+                    close_shell(vm, host, shared, value, shell);
+                }
             }
         }
-        mirror
+        Ok(mirror)
     })
 }
 
@@ -634,12 +665,12 @@ pub(super) fn proxy_define_property(
     target: &JsValue,
     key: &JsValue,
     desc_js: &JsValue,
-) -> JsValue {
+) -> Result<JsValue, JsValue> {
     let (Some(value), Some(shell)) = (
         proxy_value_for_target(shared, target),
         target.dyn_ref::<Object>(),
     ) else {
-        return JsValue::FALSE;
+        return Ok(JsValue::FALSE);
     };
     define_property_on(shared, value, shell, key, desc_js)
 }
@@ -650,34 +681,38 @@ fn define_property_on(
     shell: &Object,
     key: &JsValue,
     desc_js: &JsValue,
-) -> JsValue {
+) -> Result<JsValue, JsValue> {
     let Some((slot, slot_fixed)) = shell_accepts_define(shell, key, desc_js) else {
-        return JsValue::FALSE;
+        return Ok(JsValue::FALSE);
     };
     let asked_fixed = desc_present(desc_js, "configurable").is_some_and(|c| !c.is_truthy());
-    with_active_host(shared, JsValue::FALSE, |vm, host| {
+    with_active_host(shared, Ok(JsValue::FALSE), |vm, host| {
         let key_wind = key_to_wind(vm, host, shared, key);
         let prop_desc = v8_desc_to_wind(vm, host, shared, desc_js);
-        let ok = define_own_property(vm, host, value, key_wind, &prop_desc).unwrap_or(false);
+        let ok = match define_own_property(vm, host, value, key_wind, &prop_desc) {
+            Ok(ok) => ok,
+            Err(error) => return result_to_v8(vm, host, shared, Err(error)),
+        };
         if !ok {
-            return JsValue::FALSE;
+            return Ok(JsValue::FALSE);
         }
-        let own = get_own_property_desc(vm, host, value, key_wind)
-            .ok()
-            .flatten();
+        let own = match get_own_property_desc(vm, host, value, key_wind) {
+            Ok(own) => own,
+            Err(error) => return result_to_v8(vm, host, shared, Err(error)),
+        };
         let fixed = own
             .as_ref()
             .map_or(asked_fixed, |d| d.configurable == Some(false));
         let shell_closed = !Reflect::is_extensible(shell).unwrap_or(true);
         if !fixed && !slot_fixed && !shell_closed {
-            return JsValue::TRUE;
+            return Ok(JsValue::TRUE);
         }
         let Some(own) = own else {
-            return JsValue::FALSE;
+            return Ok(JsValue::FALSE);
         };
         let mirror = descriptor_to_v8(own, vm, host, shared);
         let synced = mirror_into_shell(shell, key, &mirror, &slot, slot_fixed, desc_js);
-        JsValue::from_bool(synced)
+        Ok(JsValue::from_bool(synced))
     })
 }
 
@@ -685,19 +720,22 @@ pub(super) fn proxy_delete_property(
     shared: &SharedRef,
     target: &JsValue,
     key: &JsValue,
-) -> JsValue {
+) -> Result<JsValue, JsValue> {
     let Some(value) = proxy_value_for_target(shared, target) else {
-        return JsValue::FALSE;
+        return Ok(JsValue::FALSE);
     };
-    with_active_host(shared, JsValue::FALSE, |vm, host| {
+    with_active_host(shared, Ok(JsValue::FALSE), |vm, host| {
         let key_wind = key_to_wind(vm, host, shared, key);
-        let ok = delete_element(vm, host, value, key_wind).unwrap_or(false);
+        let ok = match delete_element(vm, host, value, key_wind) {
+            Ok(ok) => ok,
+            Err(error) => return result_to_v8(vm, host, shared, Err(error)),
+        };
         if ok {
             if let Some(shell) = target.dyn_ref::<Object>() {
                 let _ = Reflect::delete_property(shell, key);
             }
         }
-        JsValue::from_bool(ok)
+        Ok(JsValue::from_bool(ok))
     })
 }
 

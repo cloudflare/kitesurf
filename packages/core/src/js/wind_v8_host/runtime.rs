@@ -74,7 +74,9 @@ impl V8Runtime {
         };
         if stale {
             if let Some(old) = self.frames.remove(frame_id) {
+                let realm = super::dom::realm_id(&old.realm.shared);
                 discard_parked_vm(&old.realm.shared);
+                crate::js::wind_dom_fastpath::evict_realm(realm);
             }
             let realm = build_realm(Some(window.clone()))?;
             self.frames.insert(
@@ -289,7 +291,9 @@ pub(crate) fn release_frame_realm(frame_id: &str) -> bool {
         let Some(frame) = runtime.frames.remove(frame_id) else {
             return false;
         };
+        let realm = super::dom::realm_id(&frame.realm.shared);
         discard_parked_vm(&frame.realm.shared);
+        crate::js::wind_dom_fastpath::evict_realm(realm);
         true
     })
     .unwrap_or(false)
