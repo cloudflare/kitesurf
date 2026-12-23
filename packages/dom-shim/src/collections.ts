@@ -803,22 +803,22 @@ class HTMLFormControlsCollectionCls
   extends HtmlCollectionCls
   implements Idl.HTMLFormControlsCollection
 {
-  get [Symbol.toStringTag](): string {
+  override get [Symbol.toStringTag](): string {
     return "HTMLFormControlsCollection";
   }
   // https://html.spec.whatwg.org/#dom-htmlformcontrolscollection-nameditem
   // The IDL widens HTMLCollection's return type, which a TypeScript override
   // can't do; the first signature repeats the base one so the class still
   // extends it.
-  namedItem(name: string): Element | null;
-  namedItem(name: string): Idl.RadioNodeList | Element | null;
-  namedItem(name: string): Idl.RadioNodeList | Element | null {
+  override namedItem(name: string): Element | null;
+  override namedItem(name: string): Idl.RadioNodeList | Element | null;
+  override namedItem(name: string): Idl.RadioNodeList | Element | null {
     const key = String(name);
     if (key === "") return null;
     const state = htmlCollectionState(this, "namedItem");
     const matches = namedMatches(memoGetList(state), key);
     if (matches.length === 0) return null;
-    if (matches.length === 1) return matches[0];
+    if (matches.length === 1) return matches[0] ?? null;
     // A RadioNodeList even when the matches aren't all radios.
     return makeNodeList(
       () => namedMatches(memoGetList(state), key),
@@ -837,15 +837,15 @@ class HTMLOptionsCollectionCls extends HtmlCollectionCls implements Idl.HTMLOpti
   declare readonly [OPTIONS_OWNER_SYM]?: HTMLSelectElement;
   // The owner <select>'s list holds only its options.
   readonly [index: number]: HTMLOptionElement;
-  get [Symbol.toStringTag](): string {
+  override get [Symbol.toStringTag](): string {
     return "HTMLOptionsCollection";
   }
   // The IDL redeclares length with a setter. The proxy's traps answer
   // reads and writes on a collection; these serve the prototype.
-  get length() {
+  override get length() {
     return htmlCollectionList(this, "length").length;
   }
-  set length(v: number) {
+  override set length(v: number) {
     const select = this[OPTIONS_OWNER_SYM];
     if (select) optionsCollectionSet(select, "length", v, htmlCollectionList(this, "length"));
   }
@@ -878,7 +878,7 @@ class HTMLOptionsCollectionCls extends HtmlCollectionCls implements Idl.HTMLOpti
       const state = htmlCollectionStates.get(this);
       const list = state ? memoGetList(state) : undefined;
       if (Array.isArray(list) && idx >= 0 && idx < list.length) {
-        refNode = list[idx];
+        refNode = list[idx] ?? null;
       }
     } else {
       refNode = before;

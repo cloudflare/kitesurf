@@ -79,6 +79,7 @@ import type * as Idl from "./idl/types.generated.js";
 import { cssEscape, cssString } from "./util/strings.js";
 import { isHtmlTag } from "./element/html-tag.js";
 import { toDOMString } from "./webidl-binding.js";
+import { documentHasFocus } from "./focus-management.js";
 import {
   validateAttrName,
   isValidXmlName,
@@ -1405,7 +1406,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   _writeAnchors = new Map<number, NodeBase | null>();
 
   hasFocus() {
-    return true;
+    return documentHasFocus(this);
   }
 
   get fonts(): DocumentFontSet {

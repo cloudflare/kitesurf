@@ -31,7 +31,13 @@ import {
   defineReflectedEnumWithDefaults,
   defineReflectedBoolean,
 } from "../reflect.js";
-import { inputTypeOf, inputStateOf, ksPushInputText } from "./input-state.js";
+import {
+  inputTypeOf,
+  inputStateOf,
+  ksPushInputText,
+  ksSanitizeInputValue,
+  uncheckSiblingRadios,
+} from "./input-state.js";
 import {
   compareTreeOrder,
   formListedDescendants,
@@ -45,19 +51,20 @@ import {
   collectFormEntries,
   encodeFormBody,
   formStringEntries,
+  submitButtonOf,
 } from "./submission.js";
 import { type Element, elementAttributes, reflectedTokenList } from "../element.js";
 import { HTMLElement } from "../html-element.js";
 import { HTMLInputElement } from "./input.js";
 import { HTMLTextAreaElement } from "./textarea.js";
 import { HTMLSelectElement } from "./select.js";
-import { HTMLButtonElement } from "./button.js";
 import type {
   HTMLFormControlsCollectionCls as HTMLFormControlsCollection,
   NodeListCls,
 } from "../../collections.js";
 
 const elementsCollections = new WeakMap<object, HTMLFormControlsCollection>();
+const formsFiringSubmit = new WeakSet<object>();
 const FORM_REL_SUPPORTED: ReadonlySet<string> = new Set([
   "external",
   "help",
@@ -71,22 +78,36 @@ const FORM_REL_SUPPORTED: ReadonlySet<string> = new Set([
   "search",
 ]);
 const formRelListCache = new WeakMap<object, ReturnType<typeof reflectedTokenList>>();
-const formsFiringSubmit = new WeakSet<object>();
 
-type ElementWithCheckValidity = Idl.Element & { checkValidity(): boolean };
-type ElementWithReportValidity = Idl.Element & { reportValidity(): boolean };
+// A control the constraint validation API can check: it exposes willValidate and validity.
+type ValidatableControl = Idl.Element & {
+  readonly willValidate: boolean;
+  readonly validity: { readonly valid: boolean };
+};
 
-function hasCheckValidity(element: Idl.Element): element is ElementWithCheckValidity {
-  return typeof Reflect.get(element, "checkValidity") === "function";
+function isValidatableControl(element: Idl.Element): element is ValidatableControl {
+  const validity: unknown = Reflect.get(element, "validity");
+  return (
+    typeof Reflect.get(element, "willValidate") === "boolean" &&
+    validity !== null &&
+    typeof validity === "object" &&
+    typeof Reflect.get(validity, "valid") === "boolean"
+  );
 }
 
-function hasReportValidity(element: Idl.Element): element is ElementWithReportValidity {
-  return typeof Reflect.get(element, "reportValidity") === "function";
+interface DialogLike {
+  readonly open: boolean;
+  close(returnValue?: string): void;
 }
 
-interface SubmitterLike {
-  hasAttribute(name: string): boolean;
-  getAttribute(name: string): string | null;
+// The nearest ancestor <dialog> a method=dialog submission closes.
+function dialogBehind(element: Element): DialogLike | null {
+  const dialog = element.closest("dialog");
+  if (!dialog) return null;
+  const open: unknown = Reflect.get(dialog, "open");
+  const close: unknown = Reflect.get(dialog, "close");
+  if (typeof open !== "boolean" || typeof close !== "function") return null;
+  return dialog as Element & DialogLike;
 }
 
 function resetInput(input: HTMLInputElement) {
@@ -98,27 +119,32 @@ function resetInput(input: HTMLInputElement) {
     try {
       dom.setCheckboxChecked(input._id, input.hasAttribute("checked"));
     } catch {}
-  } else if (type !== "submit" && type !== "reset" && type !== "button" && type !== "image") {
-    if (type === "file") {
-      fileInputFiles.delete(input._id);
-      fileInputLists.delete(input._id);
+    // Resetting can check a radio, which unchecks the group member it displaces.
+    if (type === "radio" && input.hasAttribute("checked")) {
+      const name = input.getAttribute("name");
+      if (name) uncheckSiblingRadios(input, name);
     }
-    const state = inputStateOf(input);
-    state.valueDirty = false;
-    state.value = "";
-    if (state.defaultValueAttr !== undefined) {
-      ksPushInputText(input, state.defaultValueAttr);
-    }
+    return;
   }
+  if (type === "submit" || type === "reset" || type === "button" || type === "image") return;
+  if (type === "file") {
+    fileInputFiles.delete(input._id);
+    fileInputLists.delete(input._id);
+  }
+  const state = inputStateOf(input);
+  state.valueDirty = false;
+  state.value = "";
+  state.userEdited = false;
+  // The reset value is the current content attribute, never a cached default.
+  ksPushInputText(input, ksSanitizeInputValue(input, input.getAttribute("value") ?? ""));
 }
 
 function resetTextArea(textarea: HTMLTextAreaElement) {
   const state = inputStateOf(textarea);
   state.valueDirty = false;
   state.value = "";
-  if (state.defaultValueAttr !== undefined) {
-    ksPushInputText(textarea, state.defaultValueAttr);
-  }
+  state.userEdited = false;
+  ksPushInputText(textarea, textarea.textContent ?? "");
 }
 
 function resetSelect(select: HTMLSelectElement) {
@@ -185,6 +211,28 @@ function externalFormControls(
   }
 }
 
+// Every listed control the form owns, in tree order: its descendants plus the controls that
+// associate through its ID. Includes <input type=image>, which form.elements leaves out.
+function ownedListedControls(form: HTMLFormElement, seen: Set<Element>): Element[] {
+  const out: Element[] = [];
+  for (const control of formListedDescendants(form)) {
+    if (!isOwnedBy(control, form)) continue;
+    out.push(control);
+    seen.add(control);
+  }
+  const formId = elementAttributes.get.call(form, "id");
+  let addedExternal = false;
+  if (formId && form.isConnected) {
+    for (const e of externalFormControls(form, formId, seen)) {
+      out.push(e);
+      seen.add(e);
+      addedExternal = true;
+    }
+  }
+  if (addedExternal) out.sort(compareTreeOrder);
+  return out;
+}
+
 interface HTMLFormElement extends Pick<Idl.HTMLFormElement, "rel"> {}
 
 class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
@@ -195,36 +243,18 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
     if (cached) return cached;
     const coll = makeHtmlCollection<HTMLFormControlsCollection>(() => {
       const out: Element[] = [];
-      const seen = new Set<Element>();
-      for (const control of formListedDescendants(form)) {
-        if (!isOwnedBy(control, form)) continue;
+      for (const control of ownedListedControls(form, new Set<Element>())) {
+        // HTML §4.10.3: an image button is not in form.elements.
+        if (control instanceof HTMLInputElement && inputTypeOf(control) === "image") continue;
         out.push(control);
-        seen.add(control);
       }
-      const formId = elementAttributes.get.call(form, "id");
-      let addedExternal = false;
-      if (formId && form.isConnected) {
-        for (const e of externalFormControls(form, formId, seen)) {
-          out.push(e);
-          seen.add(e);
-          addedExternal = true;
-        }
-      }
-      if (addedExternal) out.sort(compareTreeOrder);
       return out;
     }, HTMLFormControlsCollectionCls);
     elementsCollections.set(form, coll);
     return coll;
   }
   get length() {
-    const els = formBehindProxy(this).elements;
-    let n = 0;
-    for (let i = 0; i < els.length; i++) {
-      const e = els[i];
-      if (e instanceof HTMLInputElement && inputTypeOf(e) === "image") continue;
-      n++;
-    }
-    return n;
+    return formBehindProxy(this).elements.length;
   }
   override get relList(): Idl.DOMTokenList {
     return reflectedTokenList(formBehindProxy(this), formRelListCache, "rel", FORM_REL_SUPPORTED);
@@ -238,18 +268,19 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
     const matches: Element[] = [];
     for (let i = 0; i < els.length; i++) {
       const e = els[i];
+      if (!e) continue;
       if (e.id === name || e.getAttribute("name") === name) {
         matches.push(e);
       }
     }
     if (matches.length === 0) return null;
-    if (matches.length === 1) return matches[0];
+    if (matches.length === 1) return matches[0] ?? null;
     return makeNodeList(() => matches);
   }
   item(index: number): Element | null {
     const els = formBehindProxy(this).elements;
     const i = Number(index) | 0;
-    return i >= 0 && i < els.length ? els[i] : null;
+    return els[i] ?? null;
   }
   get action() {
     const raw = elementAttributes.get.call(this, "action");
@@ -326,11 +357,27 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
     else elementAttributes.remove.call(this, "novalidate");
   }
   submit() {
-    this.__ksRequestSubmit(null);
+    // HTML §4.10.21.3: submit() submits without firing submit or running validation.
+    if (!formBehindProxy(this).isConnected) return;
+    this.__ksPerformSubmission(null);
   }
   requestSubmit(submitter?: Idl.HTMLElement | null) {
-    this.__ksRequestSubmit(submitter);
-    return undefined;
+    if (submitter !== null && submitter !== undefined) {
+      const button = submitButtonOf(submitter);
+      if (!button) {
+        throw new TypeError(
+          "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button.",
+        );
+      }
+      const owner = button.form;
+      if (!owner || formBehindProxy(owner) !== formBehindProxy(this)) {
+        throw new DOMException(
+          "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not owned by this form element.",
+          "NotFoundError",
+        );
+      }
+    }
+    this.__ksRequestSubmit(submitter ?? null);
   }
   __ksFiringSubmit(fire: () => void): void {
     formsFiringSubmit.add(formBehindProxy(this));
@@ -340,38 +387,25 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
       formsFiringSubmit.delete(formBehindProxy(this));
     }
   }
-  __ksRequestSubmit(submitter?: SubmitterLike | null): string | null {
-    if (formsFiringSubmit.has(formBehindProxy(this))) {
-      return this.__ksPerformSubmission(submitter ?? null);
-    }
-    if (submitter !== null && submitter !== undefined) {
-      const isButtonLike =
-        (submitter instanceof HTMLButtonElement && submitter.type === "submit") ||
-        (submitter instanceof HTMLInputElement &&
-          (inputTypeOf(submitter) === "submit" || inputTypeOf(submitter) === "image"));
-      if (!isButtonLike) {
-        throw new (ksGlobal.DOMException || Error)(
-          "requestSubmit: submitter must be a submit button",
-          "TypeError",
-        );
-      }
-      if (!submitter.form || formBehindProxy(submitter.form) !== formBehindProxy(this)) {
-        throw new DOMException(
-          "requestSubmit: submitter is not associated with this form",
-          "NotFoundError",
-        );
-      }
-    }
+  __ksRequestSubmit(submitter?: Idl.HTMLElement | null): string | null {
+    const form = formBehindProxy(this);
+    if (!form.isConnected) return null;
+    // HTML §4.10.21.3 step 6.1: a requestSubmit() re-entering the submission is a no-op.
+    if (formsFiringSubmit.has(form)) return null;
+    const button = submitter ?? null;
+    const skipValidation =
+      form.noValidate || (button !== null && button.hasAttribute("formnovalidate"));
+    if (!skipValidation && !this.reportValidity()) return null;
     const ev = new KsSubmitEvent("submit", {
       bubbles: true,
       cancelable: true,
-      submitter: submitter || null,
+      submitter: button,
     });
-    this.__ksFiringSubmit(() => formBehindProxy(this).dispatchEvent.call(this, ev));
+    this.__ksFiringSubmit(() => form.dispatchEvent.call(this, ev));
     if (ev.defaultPrevented) return null;
-    return this.__ksPerformSubmission(submitter || null);
+    return this.__ksPerformSubmission(button);
   }
-  __ksPerformSubmission(submitter: SubmitterLike | null): string | null {
+  __ksPerformSubmission(submitter: Idl.HTMLElement | null): string | null {
     // The sandboxed forms flag aborts submission after the submit event has fired.
     if (!formsAllowed) return null;
     let targetFrame: Element | null = null;
@@ -414,7 +448,16 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
       const method = submitterHas("method")
         ? resolveMethod(submitterAttr("method"))
         : resolveMethod(elementAttributes.get.call(this, "method"));
-      if (method === "dialog") return null;
+      if (method === "dialog") {
+        // HTML §4.10.21.3: a dialog submission closes the nearest open <dialog>.
+        const dialog = dialogBehind(this);
+        if (dialog && dialog.open) {
+          const value = submitter !== null ? submitter.getAttribute("value") : null;
+          if (value === null) dialog.close();
+          else dialog.close(value);
+        }
+        return null;
+      }
       const base = (windowObj && windowObj.location && windowObj.location.href) || undefined;
       const actionAttr = submitterHas("action")
         ? submitterAttr("action")
@@ -425,7 +468,9 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
         base,
       );
       const encoding = formEncoding(this);
-      const entries = collectFormEntries(this, submitter || null, encoding);
+      const entries = collectFormEntries(this, submitter, encoding);
+      // A formdata listener re-entered submission; HTML aborts this one.
+      if (entries === null) return null;
       let navReq;
       let post: IframePost | undefined;
       if (method === "post") {
@@ -483,27 +528,28 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
     }
   }
   checkValidity() {
-    const els = formBehindProxy(this).elements;
-    let allValid = true;
-    for (let i = 0; i < els.length; i++) {
-      const c = els[i];
-      if (hasCheckValidity(c)) {
-        if (!c.checkValidity()) allValid = false;
-      }
-    }
-    return allValid;
+    return staticallyValidate(formBehindProxy(this));
   }
   reportValidity() {
-    const els = formBehindProxy(this).elements;
-    let allValid = true;
-    for (let i = 0; i < els.length; i++) {
-      const c = els[i];
-      if (hasReportValidity(c)) {
-        if (!c.reportValidity()) allValid = false;
-      }
-    }
-    return allValid;
+    return staticallyValidate(formBehindProxy(this));
   }
+}
+
+// HTML §4.10.20.3: snapshot the invalid controls first, then fire invalid on each in tree order,
+// so a listener that moves controls cannot skip or repeat one.
+function staticallyValidate(form: HTMLFormElement): boolean {
+  const invalid: Element[] = [];
+  for (const control of ownedListedControls(form, new Set<Element>())) {
+    if (!isValidatableControl(control)) continue;
+    if (!control.willValidate) continue;
+    if (!control.validity.valid) invalid.push(control);
+  }
+  for (const control of invalid) {
+    try {
+      control.dispatchEvent(new KsEvent("invalid", { bubbles: false, cancelable: true }));
+    } catch {}
+  }
+  return invalid.length === 0;
 }
 
 defineReflectedString(HTMLFormElement.prototype, "rel", "rel");

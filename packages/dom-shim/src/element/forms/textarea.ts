@@ -5,6 +5,7 @@
 // Implements textarea values, selection, validity, and form-association behavior.
 
 import type * as Idl from "../../idl/types.generated.js";
+import { CDATA_SECTION_NODE, TEXT_NODE } from "../../constants.js";
 import {
   defineReflectedLimitedPositiveUnsignedLongFallback,
   defineReflectedNonNegativeLong,
@@ -21,7 +22,27 @@ import { installValidityMixin, type ValidityMember } from "./validity.js";
 import { labelsForControl } from "./labelable.js";
 import { editedSinceFocus } from "../element.js";
 import { HTMLElement } from "../html-element.js";
+import type { NodeBase } from "../../node-base.js";
 import type { HTMLFormElement } from "./form.js";
+
+// The textarea's child text content: the data of its direct Text children only, so element
+// descendants do not leak into the raw value.
+// https://dom.spec.whatwg.org/#concept-child-text-content
+function childTextContent(element: NodeBase): string {
+  let out = "";
+  const kids = element.childNodes;
+  for (let i = 0; i < kids.length; i++) {
+    const child = kids[i];
+    if (!child || (child.nodeType !== TEXT_NODE && child.nodeType !== CDATA_SECTION_NODE)) continue;
+    out += child.data || "";
+  }
+  return out;
+}
+
+// The API value normalizes CRLF and CR to LF. https://html.spec.whatwg.org/#textarea-line-breaks
+function normalizeLf(text: string): string {
+  return text.indexOf("\r") === -1 ? text : text.replace(/\r\n?/g, "\n");
+}
 
 interface HTMLTextAreaElement extends Pick<
   Idl.HTMLTextAreaElement,
@@ -29,21 +50,21 @@ interface HTMLTextAreaElement extends Pick<
 > {}
 
 class HTMLTextAreaElement extends HTMLElement implements Idl.HTMLTextAreaElement {
+  declare cols: number;
+  declare rows: number;
+  declare maxLength: number;
   declare minLength: number;
-  get type() {
+  override get type() {
     return "textarea";
   }
-  get value() {
+  override get value() {
     const s = inputStateOf(this);
-    const raw = s.valueDirty ? s.value : this.textContent || "";
-    return raw.indexOf("\r") === -1 ? raw : raw.replace(/\r\n?/g, "\n");
+    return normalizeLf(s.valueDirty ? s.value : childTextContent(this));
   }
-  set value(v) {
+  override set value(v) {
     const s = inputStateOf(this);
-    const str = String(v);
-    if (s.defaultValueAttr === undefined) {
-      s.defaultValueAttr = this.textContent || "";
-    }
+    // [LegacyNullToEmptyString]: null clears the value instead of writing "null".
+    const str = v === null ? "" : String(v);
     const beforeValue = this.value;
     s.valueDirty = true;
     s.value = str;
@@ -52,7 +73,7 @@ class HTMLTextAreaElement extends HTMLElement implements Idl.HTMLTextAreaElement
     if (changed) ksCollapseSelectionToEnd(this);
   }
   get defaultValue() {
-    return this.textContent || "";
+    return childTextContent(this);
   }
   set defaultValue(v) {
     this.textContent = String(v);
@@ -63,10 +84,10 @@ class HTMLTextAreaElement extends HTMLElement implements Idl.HTMLTextAreaElement
   set name(v) {
     this.setAttribute("name", String(v));
   }
-  get placeholder() {
+  override get placeholder() {
     return this.getAttribute("placeholder") || "";
   }
-  set placeholder(v) {
+  override set placeholder(v) {
     this.setAttribute("placeholder", String(v));
   }
   get autocomplete() {
@@ -88,10 +109,10 @@ class HTMLTextAreaElement extends HTMLElement implements Idl.HTMLTextAreaElement
     if (v) this.setAttribute("required", "");
     else this.removeAttribute("required");
   }
-  get disabled() {
+  override get disabled() {
     return this.hasAttribute("disabled");
   }
-  set disabled(v) {
+  override set disabled(v) {
     if (v) this.setAttribute("disabled", "");
     else this.removeAttribute("disabled");
   }
@@ -102,58 +123,24 @@ class HTMLTextAreaElement extends HTMLElement implements Idl.HTMLTextAreaElement
     if (v) this.setAttribute("readonly", "");
     else this.removeAttribute("readonly");
   }
-  get autofocus() {
+  override get autofocus() {
     return this.hasAttribute("autofocus");
   }
-  set autofocus(v) {
+  override set autofocus(v) {
     if (v) this.setAttribute("autofocus", "");
     else this.removeAttribute("autofocus");
-  }
-  get rows() {
-    const v = this.getAttribute("rows");
-    if (v == null) return 2;
-    const n = parseInt(v, 10);
-    return Number.isNaN(n) || n <= 0 ? 2 : n;
-  }
-  set rows(v) {
-    this.setAttribute("rows", String(v));
-  }
-  get cols() {
-    const v = this.getAttribute("cols");
-    if (v == null) return 20;
-    const n = parseInt(v, 10);
-    return Number.isNaN(n) || n <= 0 ? 20 : n;
-  }
-  set cols(v) {
-    this.setAttribute("cols", String(v));
-  }
-  get maxLength() {
-    const v = this.getAttribute("maxlength");
-    if (v == null) return -1;
-    const n = parseInt(v, 10);
-    return Number.isNaN(n) || n < 0 ? -1 : n;
-  }
-  set maxLength(v) {
-    const n = v | 0;
-    if (n < 0) {
-      throw new DOMException(
-        "Failed to set the 'maxLength' property: The value provided (" + v + ") is negative.",
-        "IndexSizeError",
-      );
-    }
-    this.setAttribute("maxlength", String(n));
   }
   get textLength() {
     return this.value.length;
   }
-  get form(): HTMLFormElement | null {
+  override get form(): HTMLFormElement | null {
     return resolveFormOwner(this);
   }
   get labels() {
     return labelsForControl(this);
   }
-  select() {}
-  setSelectionRange(_start: number, _end: number, _dir?: string) {}
+  override select() {}
+  override setSelectionRange(_start: number, _end: number, _dir?: string) {}
   ksMarkUserEdited(): void {
     inputStateOf(this).userEdited = true;
     editedSinceFocus.add(this);

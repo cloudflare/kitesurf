@@ -6,7 +6,7 @@
 
 import type { WrapperInfo } from "../node-base.js";
 import { Element } from "./element.js";
-import { HTMLElement } from "./html-element.js";
+import { HTMLElement, HTMLSelectedContentElement } from "./html-element.js";
 import { htmlInterfaceTag } from "./html-tag.js";
 import { HTMLInputElement } from "./forms/input.js";
 import { HTMLTextAreaElement } from "./forms/textarea.js";
@@ -159,6 +159,7 @@ TAG_TO_CLASS["colgroup"] = HTMLTableColElement;
 TAG_TO_CLASS["iframe"] = HTMLIFrameElement;
 TAG_TO_CLASS["template"] = HTMLTemplateElement;
 TAG_TO_CLASS["slot"] = HTMLSlotElement;
+TAG_TO_CLASS["selectedcontent"] = HTMLSelectedContentElement;
 TAG_TO_CLASS["time"] = HTMLTimeElement;
 TAG_TO_CLASS["details"] = HTMLDetailsElement;
 TAG_TO_CLASS["dialog"] = HTMLDialogElement;

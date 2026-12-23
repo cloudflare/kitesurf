@@ -11,19 +11,19 @@ import { HTMLElement } from "../html-element.js";
 function htmlParseDouble(raw: string): number | null {
   const m = /^[\t\n\f\r ]*([+-]?(?:\d+\.\d+|\d+\.|\.\d+|\d+)(?:[eE][+-]?\d+)?)/.exec(raw);
   if (!m) return null;
-  const n = parseFloat(m[1]);
+  const n = parseFloat(m[1] ?? "");
   return Number.isFinite(n) ? n : null;
 }
 
 class HTMLProgressElement extends HTMLElement implements Idl.HTMLProgressElement {
-  get value() {
+  override get value() {
     const v = this.getAttribute("value");
     if (v == null) return 0;
     const n = htmlParseDouble(v);
     if (n == null || n < 0) return 0;
     return Math.min(n, this.max);
   }
-  set value(v) {
+  override set value(v) {
     this.setAttribute("value", String(v));
   }
   get max() {
@@ -47,12 +47,12 @@ class HTMLProgressElement extends HTMLElement implements Idl.HTMLProgressElement
   }
 }
 class HTMLMeterElement extends HTMLElement implements Idl.HTMLMeterElement {
-  get value() {
+  override get value() {
     const v = this.getAttribute("value");
     const n = v == null ? 0 : parseFloat(v);
     return Number.isFinite(n) ? n : 0;
   }
-  set value(v) {
+  override set value(v) {
     this.setAttribute("value", String(v));
   }
   get min() {

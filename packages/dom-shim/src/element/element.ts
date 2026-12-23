@@ -44,6 +44,11 @@ import { parseUrlForNode } from "../text-encoding.js";
 import { recordOp, recordCdpMutation } from "../record.js";
 import { ksSpan } from "../otel.js";
 import { recordParsedChildren, withCustomElementReactions } from "../custom-element-reactions.js";
+import {
+  createFocusEventInit,
+  resolveFocusTarget,
+  type FocusContextHooks,
+} from "../focus-management.js";
 import { animateElement, animationsFor, type KsAnimation } from "../animations.js";
 import {
   nodeScrollInfoSafe,
@@ -55,6 +60,7 @@ import { hasLayoutBox, getRect } from "../layout/cheap.js";
 import { isToolFormActive, isToolSubmitActive } from "../model-context.js";
 import { maybeScheduleSlotchange } from "../events/slotchange.js";
 import { dispatchTrustedEvent } from "../events/dispatch.js";
+import * as pointerCapture from "../events/pointer-capture-live.js";
 import {
   installConnectedNamedGlobals,
   namedGlobalIdOf,
@@ -691,46 +697,25 @@ function runClickSteps(el: Element, forwarded: ForwardedClick | null): void {
 
   if (!ev.defaultPrevented) el[activationBehavior]();
 
-  // Only the first summary child toggles its details. Limitation: HTML queues a
-  // ToggleEvent after the open attribute changes; this fires a plain event at once.
-  // https://html.spec.whatwg.org/#the-summary-element
   if (!ev.defaultPrevented) {
-    let summaryEl: NodeBase | DetachedDocument | null = el;
-    while (
-      summaryEl &&
-      summaryEl.nodeType === ELEMENT_NODE &&
-      (summaryEl.nodeName || "").toUpperCase() !== "SUMMARY"
-    )
-      summaryEl = summaryEl.parentNode;
-    const details =
-      summaryEl && (summaryEl.nodeName || "").toUpperCase() === "SUMMARY"
-        ? summaryEl.parentNode
-        : null;
-    if (details && (details.nodeName || "").toUpperCase() === "DETAILS") {
-      // A DETAILS nodeName identifies an element wrapper; NodeBase types parentNode broadly.
-      const detailsElement = details as Element;
-      let firstSummary: NodeBase | null = null;
-      const kids: ArrayLike<NodeBase> = detailsElement.childNodes || [];
-      for (let i = 0; i < kids.length; i++) {
-        const c = kids[i];
-        if (c && (c.nodeName || "").toUpperCase() === "SUMMARY") {
-          firstSummary = c;
-          break;
-        }
-      }
-      if (firstSummary === summaryEl) {
-        if (detailsElement.hasAttribute("open")) detailsElement.removeAttribute("open");
-        else detailsElement.setAttribute("open", "");
-        try {
-          dispatchTrustedEvent(
-            detailsElement,
-            new KsEvent("toggle", { bubbles: false, cancelable: false }),
-          );
-        } catch {}
-      }
+    for (let i = 0; i < elementClickHooks.length; i++) {
+      const hook = elementClickHooks[i];
+      if (hook !== undefined) hook(el);
     }
   }
   if (!ev.defaultPrevented) activateLabel(el);
+}
+
+const elementClickHooks: Array<(el: Element) => void> = [];
+
+export function registerElementClickHook(hook: (el: Element) => void): void {
+  if (!elementClickHooks.includes(hook)) elementClickHooks.push(hook);
+}
+
+let focusContextHooks: FocusContextHooks | undefined;
+
+export function setFocusContextHooks(hooks: FocusContextHooks | undefined): void {
+  focusContextHooks = hooks;
 }
 
 // PageScript receives this function in buildDocument's private result, not on the page global.
@@ -3191,68 +3176,31 @@ class Element extends NodeBase implements Idl.Element {
   select(): void {}
   setSelectionRange(_start: number, _end: number, _dir?: string): void {}
 
-  // Fires blur, focusout, focus, then focusin. Limitation: this does not check whether
-  // the element can take focus or scroll it into view.
+  // Fires blur, focusout, focus, then focusin after checking focusability, inertness,
+  // and shadow delegatesFocus resolution.
   // https://w3c.github.io/uievents/#events-focusevent-event-order
   focus(): void {
-    const old = activeElement;
-    if (old === this) return;
-    if (old) fireChangeOnFocusLoss(old);
-    setActiveElement(this);
-    rememberFocusValue(this);
-    try {
-      if (typeof this._id === "number" && this._id >= 0) {
-        dom.setFocus(this._id);
-        if (old) markDamageNode(old._id);
-        markDamageNode(this._id);
-        bumpMutationSeq();
-      }
-    } catch {}
-    if (old) {
-      try {
-        old.dispatchEvent(
-          new KsFocusEvent("blur", {
-            bubbles: false,
-            cancelable: false,
-            composed: true,
-            relatedTarget: this,
-          }),
-        );
-      } catch {}
-      try {
-        old.dispatchEvent(
-          new KsFocusEvent("focusout", {
-            bubbles: true,
-            cancelable: false,
-            composed: true,
-            relatedTarget: this,
-          }),
-        );
-      } catch {}
-    }
-    try {
-      this.dispatchEvent(
-        new KsFocusEvent("focus", {
-          bubbles: false,
-          cancelable: false,
-          composed: true,
-          relatedTarget: old || null,
-        }),
-      );
-    } catch {}
-    try {
-      this.dispatchEvent(
-        new KsFocusEvent("focusin", {
-          bubbles: true,
-          cancelable: false,
-          composed: true,
-          relatedTarget: old || null,
-        }),
-      );
-    } catch {}
+    const resolved = resolveFocusTarget(this, activeElement, focusContextHooks);
+    if (resolved.kind === "noop") return;
+    const target = resolved.target instanceof Element ? resolved.target : this;
+    focusElementDirect(target);
   }
   blur(): void {
-    if (activeElement !== this) return;
+    if (activeElement !== this) {
+      // Shadow DOM delegatesFocus: blurring a shadow host blurs its focused shadow descendant.
+      let cur: Element | null = activeElement;
+      while (cur) {
+        const root = cur.getRootNode();
+        const host = root && "host" in root ? (root as { host?: Element | null }).host : null;
+        if (!host) break;
+        if (host === this) {
+          activeElement?.blur();
+          return;
+        }
+        cur = host;
+      }
+      return;
+    }
     fireChangeOnFocusLoss(this);
     setActiveElement(null);
     try {
@@ -3281,12 +3229,15 @@ class Element extends NodeBase implements Idl.Element {
       );
     } catch {}
   }
-  // Limitation: pointer capture does not persist between input events.
-  hasPointerCapture(_pointerId: number) {
-    return false;
+  hasPointerCapture(pointerId: number) {
+    return pointerCapture.hasPointerCapture(this, pointerId);
   }
-  setPointerCapture(_pointerId: number) {}
-  releasePointerCapture(_pointerId: number) {}
+  setPointerCapture(pointerId: number) {
+    pointerCapture.setPointerCapture(this, pointerId);
+  }
+  releasePointerCapture(pointerId: number) {
+    pointerCapture.releasePointerCapture(this, pointerId);
+  }
 }
 
 // DOM marks these members [Unscopable], so `with` blocks cannot resolve them.
@@ -3366,10 +3317,49 @@ function sameCollection(
   return coll;
 }
 
+function focusElementDirect(target: Element): void {
+  const old = activeElement;
+  if (old === target) return;
+  if (old) fireChangeOnFocusLoss(old);
+  setActiveElement(target);
+  rememberFocusValue(target);
+  try {
+    if (typeof target._id === "number" && target._id >= 0) {
+      dom.setFocus(target._id);
+      if (old) markDamageNode(old._id);
+      markDamageNode(target._id);
+      bumpMutationSeq();
+    }
+  } catch {}
+  if (old) {
+    try {
+      old.dispatchEvent(
+        new KsFocusEvent("blur", createFocusEventInit(target, old.ownerDocument, false)),
+      );
+    } catch {}
+    try {
+      old.dispatchEvent(
+        new KsFocusEvent("focusout", createFocusEventInit(target, old.ownerDocument, true)),
+      );
+    } catch {}
+  }
+  try {
+    target.dispatchEvent(
+      new KsFocusEvent("focus", createFocusEventInit(old || null, target.ownerDocument, false)),
+    );
+  } catch {}
+  try {
+    target.dispatchEvent(
+      new KsFocusEvent("focusin", createFocusEventInit(old || null, target.ownerDocument, true)),
+    );
+  } catch {}
+}
+
 export {
   Element,
   assertXmlFragment,
   elementAttributes,
+  focusElementDirect,
   inlineStyleOf,
   isXmlDocument,
   reflectedTokenList,

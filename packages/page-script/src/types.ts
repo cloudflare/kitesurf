@@ -154,6 +154,7 @@ export interface PageScriptGlobals extends DomShimGlobals {
   // ErrorEvent start as workerd's and are swapped for the shim's before page JS runs.
   EventTarget: BuildDocumentResult["EventTarget"];
   Event: BuildDocumentResult["Event"];
+  CloseWatcher?: BuildDocumentResult["CloseWatcher"];
   MessageEvent: BuildDocumentResult["MessageEvent"];
   ErrorEvent: BuildDocumentResult["ErrorEvent"];
   CustomEvent?: BuildDocumentResult["CustomEvent"];

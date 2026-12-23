@@ -11,6 +11,10 @@ import { dispatchTrustedOnKey } from "./dispatch.js";
 const snapshots: Map<number, string> = new Map();
 const pendingRoots: Set<number> = new Set();
 let scheduled = false;
+let manualRootScanner: ((rootId: number) => boolean) | null = null;
+export function registerManualSlotScanner(fn: (rootId: number) => boolean): void {
+  manualRootScanner = fn;
+}
 
 function affectedRoot(nodeId: number): number {
   try {
@@ -42,6 +46,7 @@ function scanPendingRoots(): void {
   const roots = Array.from(pendingRoots);
   pendingRoots.clear();
   for (const rootId of roots) {
+    if (manualRootScanner && manualRootScanner(rootId)) continue;
     let slotIds: number[];
     try {
       slotIds = Array.from(dom.querySelectorAllInSubtree(rootId, "slot"));

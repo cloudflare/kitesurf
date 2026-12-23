@@ -4,6 +4,7 @@
 
 // Parses, sanitizes, serializes, and steps numeric and date/time input values.
 
+import { dom } from "./state.js";
 import {
   MS_PER_DAY,
   MS_PER_HOUR,
@@ -110,19 +111,19 @@ function isValidYMD(y: number, m: number, d: number): boolean {
 export function parseDate(value: string): number | null {
   const m = RX_DATE.exec(value);
   if (!m) return null;
-  const y = +m[1],
-    mo = +m[2],
-    d = +m[3];
-  if (m[1].length < 4 || !isValidYMD(y, mo, d)) return null;
+  const y = +(m[1] ?? 0),
+    mo = +(m[2] ?? 0),
+    d = +(m[3] ?? 0);
+  if ((m[1] ?? "").length < 4 || !isValidYMD(y, mo, d)) return null;
   return utcMs(y, mo - 1, d);
 }
 
 export function parseMonth(value: string): number | null {
   const m = RX_MONTH.exec(value);
   if (!m) return null;
-  const y = +m[1],
-    mo = +m[2];
-  if (m[1].length < 4 || y < 1 || mo < 1 || mo > 12) return null;
+  const y = +(m[1] ?? 0),
+    mo = +(m[2] ?? 0);
+  if ((m[1] ?? "").length < 4 || y < 1 || mo < 1 || mo > 12) return null;
   return (y - MONTH_VALUE_EPOCH_YEAR) * 12 + (mo - 1);
 }
 
@@ -144,9 +145,9 @@ function isoWeekMondayUTC(year: number, week: number): number {
 export function parseWeek(value: string): number | null {
   const m = RX_WEEK.exec(value);
   if (!m) return null;
-  const y = +m[1],
-    w = +m[2];
-  if (m[1].length < 4 || y < 1) return null;
+  const y = +(m[1] ?? 0),
+    w = +(m[2] ?? 0);
+  if ((m[1] ?? "").length < 4 || y < 1) return null;
   if (w < 1 || w > weeksInISOYear(y)) return null;
   return isoWeekMondayUTC(y, w);
 }
@@ -154,10 +155,10 @@ export function parseWeek(value: string): number | null {
 export function parseTime(value: string): number | null {
   const m = RX_TIME.exec(value);
   if (!m) return null;
-  const h = +m[1],
-    mi = +m[2],
-    s = m[3] ? +m[3] : 0;
-  const ms = m[4] ? +m[4].padEnd(3, "0") : 0;
+  const h = +(m[1] ?? 0),
+    mi = +(m[2] ?? 0),
+    s = m[3] ? +(m[3] ?? 0) : 0;
+  const ms = m[4] ? +(m[4] ?? 0).padEnd(3, "0") : 0;
   if (h > 23 || mi > 59 || s > 59) return null;
   return h * MS_PER_HOUR + mi * MS_PER_MINUTE + s * MS_PER_SECOND + ms;
 }
@@ -165,14 +166,14 @@ export function parseTime(value: string): number | null {
 export function parseDateTimeLocal(value: string): number | null {
   const m = RX_DATETIME_LOCAL.exec(value);
   if (!m) return null;
-  const y = +m[1],
-    mo = +m[2],
-    d = +m[3],
-    h = +m[4],
-    mi = +m[5];
-  const s = m[6] ? +m[6] : 0;
-  const ms = m[7] ? +m[7].padEnd(3, "0") : 0;
-  if (m[1].length < 4 || !isValidYMD(y, mo, d)) return null;
+  const y = +(m[1] ?? 0),
+    mo = +(m[2] ?? 0),
+    d = +(m[3] ?? 0),
+    h = +(m[4] ?? 0),
+    mi = +(m[5] ?? 0);
+  const s = m[6] ? +(m[6] ?? 0) : 0;
+  const ms = m[7] ? +(m[7] ?? 0).padEnd(3, "0") : 0;
+  if ((m[1] ?? "").length < 4 || !isValidYMD(y, mo, d)) return null;
   if (h > 23 || mi > 59 || s > 59) return null;
   return utcMs(y, mo - 1, d, h, mi, s, ms);
 }
@@ -207,6 +208,12 @@ export function parseByType(type: string, value: string): number | null {
 function pad(n: number, w: number): string {
   const s = String(Math.abs(Math.trunc(n)));
   return (n < 0 ? "-" : "") + (s.length >= w ? s : "0".repeat(w - s.length) + s);
+}
+
+// HTML §2.4.5.5 wants the shortest possible string, so trailing fractional zeros go:
+// .100 becomes .1, .010 becomes .01, and .000 is omitted entirely.
+function formatFraction(frac: number): string {
+  return pad(frac, 3).replace(/0+$/, "");
 }
 
 function ymdFromMs(ms: number): [number, number, number] {
@@ -248,7 +255,7 @@ export function serializeTime(ms: number): string {
   const frac = norm % MS_PER_SECOND;
   let out = `${pad(h, 2)}:${pad(mi, 2)}`;
   if (s || frac) out += `:${pad(s, 2)}`;
-  if (frac) out += `.${pad(frac, 3)}`;
+  if (frac) out += `.${formatFraction(frac)}`;
   return out;
 }
 
@@ -312,11 +319,17 @@ export function valueAsDateToString(type: string, d: Date | null): string | null
 }
 
 export function resolvedStep(type: string, stepAttr: string | null): number | null {
-  if (stepAttr === "any") return null;
+  if (stepAttr !== null && stepAttr.toLowerCase() === "any") return null;
   if (stepAttr == null || stepAttr === "") return stepDefault(type);
   const n = +stepAttr;
   if (!Number.isFinite(n) || n <= 0) return stepDefault(type);
   return n * stepScale(type);
+}
+
+// A non-empty content attribute parsed as this type's number, or null.
+export function attrNumber(type: string, attr: string | null | undefined): number | null {
+  if (attr == null || attr === "") return null;
+  return parseByType(type, attr);
 }
 
 export function resolvedStepBase(
@@ -324,15 +337,26 @@ export function resolvedStepBase(
   minAttr: string | null,
   valueAttr?: string | null,
 ): number {
-  if (minAttr != null && minAttr !== "") {
-    const m = parseByType(type, minAttr);
-    if (m != null) return m;
-  }
-  if (valueAttr != null && valueAttr !== "") {
-    const v = parseByType(type, valueAttr);
-    if (v != null) return v;
-  }
-  return stepBaseDefault(type);
+  return attrNumber(type, minAttr) ?? attrNumber(type, valueAttr) ?? stepBaseDefault(type);
+}
+
+// https://html.spec.whatwg.org/#the-step-attribute: the value is a step mismatch unless it is a
+// whole number of steps from the step base. The tolerance absorbs binary rounding, so 0.3 with
+// step 0.1 is aligned and 0.35 is not.
+export function isStepMismatch(
+  type: string,
+  valueStr: string,
+  minAttr: string | null,
+  valueAttr: string | null,
+  stepAttr: string | null,
+): boolean {
+  if (!isSteppable(type)) return false;
+  const num = parseByType(type, valueStr);
+  if (num === null) return false;
+  const step = resolvedStep(type, stepAttr);
+  if (step === null) return false;
+  const diff = (num - resolvedStepBase(type, minAttr, valueAttr)) / step;
+  return Math.abs(diff - Math.round(diff)) > STEP_ALIGNMENT_EPSILON;
 }
 
 export function rangeDefaults(type: string): { min: number; max: number } | null {
@@ -353,6 +377,138 @@ function stripHtmlWhitespace(s: string): string {
   return s.replace(/^[ \t\n\f\r]+|[ \t\n\f\r]+$/g, "");
 }
 
+const COLOR_BLACK = "#000000";
+const RX_SIMPLE_COLOR = /^#[0-9a-f]{6}$/;
+const SRGB_DECODE_THRESHOLD = 0.04045;
+const SRGB_ENCODE_THRESHOLD = 0.0031308;
+
+function clamp01(value: number): number {
+  return value < 0 ? 0 : value > 1 ? 1 : value;
+}
+
+function srgbToLinear(channel: number): number {
+  return channel <= SRGB_DECODE_THRESHOLD ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+}
+
+function linearToSrgb(channel: number): number {
+  return channel <= SRGB_ENCODE_THRESHOLD ? channel * 12.92 : 1.055 * channel ** (1 / 2.4) - 0.055;
+}
+
+function byteHex(value: number): string {
+  return Math.round(clamp01(value) * 255)
+    .toString(16)
+    .padStart(2, "0");
+}
+
+function hexFromSrgb(r: number, g: number, b: number): string {
+  return `#${byteHex(r)}${byteHex(g)}${byteHex(b)}`;
+}
+
+// Three linear-light sRGB channels encoded as an opaque hex value.
+function hexFromLinearSrgb(channels: readonly number[]): string {
+  const [r = 0, g = 0, b = 0] = channels.map((channel) => linearToSrgb(clamp01(channel)));
+  return hexFromSrgb(r, g, b);
+}
+
+// CSS Color 4 §"Converting display-p3 to sRGB": clamp in linear space, then encode.
+function displayP3ToLinearSrgb(r: number, g: number, b: number): number[] {
+  const [lr = 0, lg = 0, lb = 0] = [r, g, b].map(srgbToLinear);
+  return [
+    1.22494017628056 * lr - 0.22494017628056 * lg,
+    -0.042056954709688177 * lr + 1.0420569547096883 * lg,
+    -0.019637554590334366 * lr - 0.078636045550631806 * lg + 1.0982736001409665 * lb,
+  ];
+}
+
+// CSS Color 4 §"Lab to XYZ" against the D50 white point, then §"Converting XYZ D50 to linear
+// sRGB" (Bradford adaptation to D65 and the XYZ D65 matrix) composed into one matrix.
+const XYZ_D50_TO_LINEAR_SRGB: readonly (readonly [number, number, number])[] = [
+  [3.1341359569958707, -1.6173863321612538, -0.4906619460083532],
+  [-0.978795502912089, 1.916254567259524, 0.03344273116131949],
+  [0.07195537988411677, -0.2289768264158322, 1.405386058324125],
+];
+const LAB_D50_WHITE: readonly [number, number, number] = [0.3457 / 0.3585, 1, (1 - 0.3457 - 0.3585) / 0.3585];
+const LAB_EPSILON = 216 / 24389;
+const LAB_KAPPA = 24389 / 27;
+
+function labChannel(f: number): number {
+  return f ** 3 > LAB_EPSILON ? f ** 3 : (116 * f - 16) / LAB_KAPPA;
+}
+
+function labToLinearSrgb(lightness: number, a: number, b: number): number[] {
+  const f1 = (lightness + 16) / 116;
+  const xyz: [number, number, number] = [
+    LAB_D50_WHITE[0] * labChannel(a / 500 + f1),
+    LAB_D50_WHITE[1] * labChannel(f1),
+    LAB_D50_WHITE[2] * labChannel(f1 - b / 200),
+  ];
+  return XYZ_D50_TO_LINEAR_SRGB.map((row) => row[0] * xyz[0] + row[1] * xyz[1] + row[2] * xyz[2]);
+}
+
+// CSS Color 4 §"OKLCH to OKLab" then §"OKLab to linear sRGB".
+function oklchToLinearSrgb(lightness: number, chroma: number, hue: number): number[] {
+  const radians = (hue * Math.PI) / 180;
+  const a = chroma * Math.cos(radians);
+  const b = chroma * Math.sin(radians);
+  const l = (lightness + 0.3963377774 * a + 0.2158037573 * b) ** 3;
+  const m = (lightness - 0.1055613458 * a - 0.0638541728 * b) ** 3;
+  const s = (lightness - 0.0894841775 * a - 1.291485548 * b) ** 3;
+  return [
+    4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+    -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s,
+  ];
+}
+
+// The engine returns legacy colours as #rrggbb or rgba(), and modern ones as CSS text in the
+// colour's own space. Only the spaces that convert with the arithmetic above are handled.
+function modernColorToHex(css: string): string | null {
+  const open = css.indexOf("(");
+  if (open < 0 || !css.endsWith(")")) return null;
+  const name = css.slice(0, open);
+  // A slash introduces the alpha channel, which an opaque simple color ignores.
+  const [channelText = ""] = css.slice(open + 1, -1).split("/");
+  const tokens = channelText.trim().split(/\s+/);
+  const space = name === "color" ? (tokens.shift() ?? "") : name;
+  const channels = tokens.map(Number);
+  if (channels.length !== 3 || channels.some((value) => !Number.isFinite(value))) return null;
+  const [first = 0, second = 0, third = 0] = channels;
+  switch (space) {
+    case "srgb":
+      return hexFromSrgb(first, second, third);
+    case "display-p3":
+      return hexFromLinearSrgb(displayP3ToLinearSrgb(first, second, third));
+    case "lab":
+      return hexFromLinearSrgb(labToLinearSrgb(first, second, third));
+    case "oklch":
+      return hexFromLinearSrgb(oklchToLinearSrgb(first, second, third));
+    default:
+      return null;
+  }
+}
+
+function hexFromRgba(css: string): string | null {
+  const channels = css.slice("rgba(".length, -1).split(",").map(Number);
+  if (channels.length !== 4 || channels.some((value) => !Number.isFinite(value))) return null;
+  return hexFromSrgb((channels[0] ?? 0) / 255, (channels[1] ?? 0) / 255, (channels[2] ?? 0) / 255);
+}
+
+// https://html.spec.whatwg.org/#the-input-element:attr-input-type-color
+export function sanitizeColor(raw: string): string {
+  // A plain #rrggbb value is already the serialized form.
+  const lower = raw.toLowerCase();
+  if (RX_SIMPLE_COLOR.test(lower)) return lower;
+  // The engine trims surrounding whitespace, which a valid simple color never has.
+  if (raw !== raw.trim()) return COLOR_BLACK;
+  let css = "";
+  try {
+    css = dom.canvasSerializeColor(raw);
+  } catch {}
+  if (css.startsWith("#")) return css;
+  if (css.startsWith("rgba(")) return hexFromRgba(css) ?? COLOR_BLACK;
+  return modernColorToHex(css) ?? COLOR_BLACK;
+}
+
 export interface SanitizeOpts {
   multiple?: boolean;
   minAttr?: string | null;
@@ -371,7 +527,7 @@ export function sanitizeValue(type: string, value: string, opts?: SanitizeOpts):
       return stripHtmlWhitespace(stripNewlines(value));
     case "email":
       if (opts?.multiple) {
-        return value.split(",").map(stripHtmlWhitespace).join(",");
+        return stripNewlines(value).split(",").map(stripHtmlWhitespace).join(",");
       }
       return stripHtmlWhitespace(stripNewlines(value));
     case "number":
@@ -383,21 +539,13 @@ export function sanitizeValue(type: string, value: string, opts?: SanitizeOpts):
       return parseByType(type, value) == null ? "" : value;
     case "datetime-local": {
       // A valid value becomes the normalized string: a "T" separator and the shortest time.
-      // Past the Date range (275760-09-13T00:00) parsing gives NaN, which Chrome also empties.
+      // Past the Date range (275760-09-13T00:00) parsing gives NaN, which empties the value.
       const ms = parseDateTimeLocal(value);
       return ms == null || !Number.isFinite(ms) ? "" : serializeDateTimeLocal(ms);
     }
     case "range": {
-      let min = 0,
-        max = 100;
-      if (opts?.minAttr != null && opts.minAttr !== "") {
-        const m = parseNumber(opts.minAttr);
-        if (m != null) min = m;
-      }
-      if (opts?.maxAttr != null && opts.maxAttr !== "") {
-        const m = parseNumber(opts.maxAttr);
-        if (m != null) max = m;
-      }
+      let min = attrNumber(type, opts?.minAttr) ?? 0;
+      let max = attrNumber(type, opts?.maxAttr) ?? 100;
       let n = parseNumber(value);
       if (n == null) n = max < min ? min : min + (max - min) / 2;
       if (n > max) n = max;
@@ -419,10 +567,8 @@ export function sanitizeValue(type: string, value: string, opts?: SanitizeOpts):
       }
       return serializeNumber(n);
     }
-    case "color": {
-      const s = stripNewlines(value);
-      return /^#[0-9a-fA-F]{6}$/.test(s) ? s.toLowerCase() : "#000000";
-    }
+    case "color":
+      return sanitizeColor(value);
     default:
       return value;
   }
@@ -442,10 +588,8 @@ export function computeStep(
   if (step == null) return { error: "InvalidStateError" };
   const base = resolvedStepBase(type, minAttr, valueAttr);
   const defaults = rangeDefaults(type);
-  let min: number | null = null;
-  let max: number | null = null;
-  if (minAttr != null && minAttr !== "") min = parseByType(type, minAttr);
-  if (maxAttr != null && maxAttr !== "") max = parseByType(type, maxAttr);
+  let min = attrNumber(type, minAttr);
+  let max = attrNumber(type, maxAttr);
   if (min == null && defaults) min = defaults.min;
   if (max == null && defaults) max = defaults.max;
 

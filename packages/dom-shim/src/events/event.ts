@@ -5,10 +5,12 @@
 // Defines Event classes and stores the private state used during dispatch.
 
 import type * as Idl from "../idl/types.generated.js";
+import { KsDataTransfer } from "../file-input.js";
 import { __ks_trustedFlags, __ks_isTrustedGetter } from "../trust.js";
 import { finalizeInterface, idlInterfaceMeta, type IdlInterfaceName } from "../webidl.js";
 import { dom, shadowRootModes } from "../state.js";
 import { MAX_SHADOW_ROOT_HOPS } from "../constants.js";
+import { sphericalToTilt, tiltToSpherical } from "./pointer-angles.js";
 
 export const EMPTY_ROOT_CHAIN: ReadonlySet<number> = new Set<number>();
 
@@ -95,11 +97,216 @@ export function setEventCurrentTarget(
 function domString(value: unknown, fallback: string): string {
   return value === undefined ? fallback : String(value);
 }
+function eventTypeString(value: unknown): string {
+  if (typeof value === "symbol") {
+    throw new TypeError("Cannot convert a Symbol value to a string");
+  }
+  return String(value);
+}
 function nullableDomString(value: unknown): string | null {
   return value === undefined || value === null ? null : String(value);
 }
 function unsignedLong(value: unknown): number {
   return value === undefined ? 0 : Number(value) >>> 0;
+}
+
+const EMPTY_INIT: object = Object.freeze({});
+
+function requireArguments(iface: string, required: number, present: number): void {
+  if (present >= required) return;
+  const plural = required === 1 ? "argument" : "arguments";
+  throw new TypeError(
+    `Failed to construct '${iface}': ${required} ${plural} required, but only ${present} present.`,
+  );
+}
+
+// WebIDL dictionary conversion: a primitive is not a dictionary and throws.
+function initDictionary(init: unknown, iface: string): object {
+  if (init === undefined || init === null) return EMPTY_INIT;
+  if (typeof init !== "object") {
+    throw new TypeError(
+      `Failed to construct '${iface}': The provided value is not of type '${iface}Init'.`,
+    );
+  }
+  return init;
+}
+
+function initMember(init: object, member: string): unknown {
+  return Reflect.get(init, member);
+}
+
+function domStringMember(init: object, member: string): string {
+  const value = initMember(init, member);
+  return value === undefined ? "" : String(value);
+}
+
+// The shim's Element instances carry nodeType 1, so a foreign object can be
+// rejected without importing the Element class into this module.
+function elementOrNull(value: unknown, iface: string, member: string): Idl.Element | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "object" || Reflect.get(value, "nodeType") !== 1) {
+    throw new TypeError(`Failed to construct '${iface}': member ${member} is not of type Element.`);
+  }
+  return value as Idl.Element;
+}
+
+function objectOrNull(value: unknown, iface: string, member: string): object | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "object" && typeof value !== "function") {
+    throw new TypeError(`Failed to construct '${iface}': member ${member} is not of type object.`);
+  }
+  return value;
+}
+
+// WebIDL `double` rejects the non-finite values and preserves every other one.
+function doubleMember(init: object, member: string, iface: string): number {
+  const value = initMember(init, member);
+  if (value === undefined) return 0;
+  const n = Number(value);
+  if (!Number.isFinite(n)) {
+    throw new TypeError(
+      `Failed to construct '${iface}': Failed to read the '${member}' property from ` +
+        `'${iface}Init': The provided double value is non-finite.`,
+    );
+  }
+  return n === 0 ? 0 : n;
+}
+
+function toFiniteDouble(value: unknown, member: string, defaultValue: number): number {
+  if (value === undefined) return defaultValue;
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new TypeError(`${member} is not a finite double.`);
+  return n === 0 ? 0 : n;
+}
+
+const MAX_POINTER_SUB_EVENTS = 64;
+const MAX_TARGET_RANGES = 64;
+
+function pointerInit<T>(init: T, present: number): T {
+  if (present < 1) {
+    throw new TypeError(
+      "Failed to construct 'PointerEvent': 1 argument required, but only 0 present.",
+    );
+  }
+  if (
+    init !== undefined &&
+    init !== null &&
+    typeof init !== "object" &&
+    typeof init !== "function"
+  ) {
+    throw new TypeError(
+      "Failed to construct 'PointerEvent': The provided value is not of type 'PointerEventInit'.",
+    );
+  }
+  return init;
+}
+
+function inputInit<T>(init: T, present: number): T {
+  if (present < 1) {
+    throw new TypeError(
+      "Failed to construct 'InputEvent': 1 argument required, but only 0 present.",
+    );
+  }
+  if (
+    init !== undefined &&
+    init !== null &&
+    typeof init !== "object" &&
+    typeof init !== "function"
+  ) {
+    throw new TypeError(
+      "Failed to construct 'InputEvent': The provided value is not of type 'InputEventInit'.",
+    );
+  }
+  return init;
+}
+
+function toLong(value: unknown): number {
+  return typeof value === "number" ? value | 0 : Number(value) | 0;
+}
+
+function pointerDouble(value: unknown, member: string, fallback: number): number {
+  if (value === undefined) return fallback;
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) {
+    throw new TypeError(
+      `Failed to construct 'PointerEvent': member ${member} is a non-finite number.`,
+    );
+  }
+  return n === 0 ? 0 : n;
+}
+
+function pointerSubEvents(value: unknown, member: string): Idl.PointerEvent[] {
+  if (value === undefined) return [];
+  if (value === null || typeof value !== "object" || !(Symbol.iterator in value)) {
+    throw new TypeError(`Failed to construct 'PointerEvent': member ${member} is not iterable.`);
+  }
+  const events: Idl.PointerEvent[] = [];
+  for (const item of value as Iterable<unknown>) {
+    if (events.length >= MAX_POINTER_SUB_EVENTS) break;
+    if (item === null || typeof item !== "object") {
+      throw new TypeError(
+        `Failed to construct 'PointerEvent': member ${member} contains a non-event value.`,
+      );
+    }
+    events.push(item as Idl.PointerEvent);
+  }
+  return events;
+}
+
+interface StaticRangeLike {
+  readonly startContainer: unknown;
+  readonly startOffset: number;
+  readonly endContainer: unknown;
+  readonly endOffset: number;
+  readonly collapsed: boolean;
+}
+
+function toStaticRangeLike(value: unknown): StaticRangeLike {
+  const invalid = () =>
+    new TypeError(
+      "Failed to construct 'InputEvent': member targetRanges contains a non-StaticRange value.",
+    );
+  if (value === null || typeof value !== "object") throw invalid();
+  const startContainer: unknown = Reflect.get(value, "startContainer");
+  const endContainer: unknown = Reflect.get(value, "endContainer");
+  const startOffset: unknown = Reflect.get(value, "startOffset");
+  const endOffset: unknown = Reflect.get(value, "endOffset");
+  if (startContainer === undefined || endContainer === undefined) throw invalid();
+  if (
+    typeof startOffset !== "number" ||
+    !Number.isFinite(startOffset) ||
+    typeof endOffset !== "number" ||
+    !Number.isFinite(endOffset)
+  ) {
+    throw invalid();
+  }
+  return {
+    startContainer,
+    startOffset,
+    endContainer,
+    endOffset,
+    collapsed: startContainer === endContainer && startOffset === endOffset,
+  };
+}
+
+function toStaticRangeList(value: unknown): StaticRangeLike[] {
+  if (value === null || typeof value !== "object" || !(Symbol.iterator in value)) {
+    throw new TypeError("Failed to construct 'InputEvent': member targetRanges is not iterable.");
+  }
+  const ranges: StaticRangeLike[] = [];
+  for (const item of value as Iterable<unknown>) {
+    if (ranges.length >= MAX_TARGET_RANGES) break;
+    ranges.push(toStaticRangeLike(item));
+  }
+  return ranges;
+}
+
+function inputDataTransfer(value: unknown): Idl.DataTransfer | null {
+  if (value === undefined || value === null) return null;
+  if (value instanceof KsDataTransfer) return value;
+  throw new TypeError(
+    "Failed to construct 'InputEvent': member dataTransfer is not of type 'DataTransfer'.",
+  );
 }
 
 export class KsEvent implements Idl.Event {
@@ -114,7 +321,7 @@ export class KsEvent implements Idl.Event {
     }
     const i: Idl.EventInit = init || {};
     this.#state = {
-      type: String(type),
+      type: eventTypeString(type),
       bubbles: !!i.bubbles,
       cancelable: !!i.cancelable,
       composed: !!i.composed,
@@ -191,7 +398,7 @@ export class KsEvent implements Idl.Event {
     }
     const s = this.#state;
     if (s.dispatched) return;
-    s.type = String(type);
+    s.type = eventTypeString(type);
     s.bubbles = !!bubbles;
     s.cancelable = !!cancelable;
     s.canceled = false;
@@ -201,6 +408,9 @@ export class KsEvent implements Idl.Event {
     s.initialized = true;
   }
   composedPath() {
+    // DOM §2.2: an event outside dispatch has no path, even mid-activation when the
+    // snapshot is still held for the finally block that clears it.
+    if (this.#state.currentTarget === null) return [];
     const full = this.#state.path ?? [];
     if (full.length === 0) return [];
     // The snapshot is fixed at dispatch start, so listeners that move nodes cannot change it.
@@ -340,8 +550,9 @@ export class KsPageTransitionEvent extends KsEvent implements Idl.PageTransition
   readonly #persisted: boolean;
   constructor(type: string, init?: Idl.PageTransitionEventInit | null) {
     super(type, init);
-    const i = init || {};
-    this.#persisted = !!i.persisted;
+    requireArguments("PageTransitionEvent", 1, arguments.length);
+    const dict = initDictionary(init, "PageTransitionEvent");
+    this.#persisted = Boolean(Reflect.get(dict, "persisted"));
   }
   get persisted() {
     return this.#persisted;
@@ -370,15 +581,54 @@ const INTERNAL_CONSTRUCT = Symbol("kitesurfInternalConstruct");
 function nullableDouble(value: unknown, member: string): number | null {
   if (value === undefined || value === null) return null;
   const n = Number(value);
-  if (!Number.isFinite(n)) throw new TypeError(`${member} is not a finite number.`);
-  return n;
+  if (!Number.isFinite(n)) throw new TypeError(`${member} is not a finite double.`);
+  return n === 0 ? 0 : n;
+}
+
+interface NestedDoubleMembers {
+  readonly name: string;
+  readonly members: readonly string[];
+}
+
+const ACCELERATION_MEMBERS: NestedDoubleMembers = {
+  name: "acceleration",
+  members: ["x", "y", "z"],
+};
+const ACCELERATION_INCLUDING_GRAVITY_MEMBERS: NestedDoubleMembers = {
+  name: "accelerationIncludingGravity",
+  members: ["x", "y", "z"],
+};
+const ROTATION_RATE_MEMBERS: NestedDoubleMembers = {
+  name: "rotationRate",
+  members: ["alpha", "beta", "gamma"],
+};
+
+function nestedDoubleDictionary(
+  dict: object,
+  spec: NestedDoubleMembers,
+  iface: string,
+): Record<string, number | null> | undefined {
+  const raw: unknown = Reflect.get(dict, spec.name);
+  if (raw === undefined) return undefined;
+  if (raw !== null && typeof raw !== "object" && typeof raw !== "function") {
+    throw new TypeError(
+      `Failed to construct '${iface}': member ${spec.name} is not of type dictionary.`,
+    );
+  }
+  // WebIDL turns a null dictionary value into an empty dictionary, so its members are null.
+  const source: object = raw === null ? EMPTY_INIT : raw;
+  const out: Record<string, number | null> = {};
+  for (const member of spec.members) {
+    out[member] = nullableDouble(Reflect.get(source, member), member);
+  }
+  return out;
 }
 
 export class KsDeviceMotionEventAcceleration implements Idl.DeviceMotionEventAcceleration {
   readonly #x: number | null;
   readonly #y: number | null;
   readonly #z: number | null;
-  constructor(token: symbol, init: Idl.DeviceMotionEventAccelerationInit) {
+  constructor(token: symbol, init: Record<string, number | null>) {
     if (token !== INTERNAL_CONSTRUCT) throw new TypeError("Illegal constructor");
     this.#x = nullableDouble(init.x, "x");
     this.#y = nullableDouble(init.y, "y");
@@ -399,7 +649,7 @@ export class KsDeviceMotionEventRotationRate implements Idl.DeviceMotionEventRot
   readonly #alpha: number | null;
   readonly #beta: number | null;
   readonly #gamma: number | null;
-  constructor(token: symbol, init: Idl.DeviceMotionEventRotationRateInit) {
+  constructor(token: symbol, init: Record<string, number | null>) {
     if (token !== INTERNAL_CONSTRUCT) throw new TypeError("Illegal constructor");
     this.#alpha = nullableDouble(init.alpha, "alpha");
     this.#beta = nullableDouble(init.beta, "beta");
@@ -417,26 +667,38 @@ export class KsDeviceMotionEventRotationRate implements Idl.DeviceMotionEventRot
 }
 
 export class KsDeviceMotionEvent extends KsEvent implements Idl.DeviceMotionEvent {
+  // A named function expression: the IDL operation's name has to survive transpilation.
+  static requestPermission = function requestPermission(): Promise<"granted"> {
+    return Promise.resolve("granted");
+  };
   readonly #acceleration: KsDeviceMotionEventAcceleration | null = null;
   readonly #accelerationIncludingGravity: KsDeviceMotionEventAcceleration | null = null;
   readonly #rotationRate: KsDeviceMotionEventRotationRate | null = null;
   readonly #interval: number = 0;
   constructor(type: string, init?: Idl.DeviceMotionEventInit | null) {
     super(type, init);
-    const i = init || {};
-    if (i.acceleration != null) {
-      this.#acceleration = new KsDeviceMotionEventAcceleration(INTERNAL_CONSTRUCT, i.acceleration);
+    requireArguments("DeviceMotionEvent", 1, arguments.length);
+    const dict = initDictionary(init, "DeviceMotionEvent");
+    const acceleration = nestedDoubleDictionary(dict, ACCELERATION_MEMBERS, "DeviceMotionEvent");
+    if (acceleration !== undefined) {
+      this.#acceleration = new KsDeviceMotionEventAcceleration(INTERNAL_CONSTRUCT, acceleration);
     }
-    if (i.accelerationIncludingGravity != null) {
+    const includingGravity = nestedDoubleDictionary(
+      dict,
+      ACCELERATION_INCLUDING_GRAVITY_MEMBERS,
+      "DeviceMotionEvent",
+    );
+    if (includingGravity !== undefined) {
       this.#accelerationIncludingGravity = new KsDeviceMotionEventAcceleration(
         INTERNAL_CONSTRUCT,
-        i.accelerationIncludingGravity,
+        includingGravity,
       );
     }
-    if (i.rotationRate != null) {
-      this.#rotationRate = new KsDeviceMotionEventRotationRate(INTERNAL_CONSTRUCT, i.rotationRate);
+    const rotationRate = nestedDoubleDictionary(dict, ROTATION_RATE_MEMBERS, "DeviceMotionEvent");
+    if (rotationRate !== undefined) {
+      this.#rotationRate = new KsDeviceMotionEventRotationRate(INTERNAL_CONSTRUCT, rotationRate);
     }
-    if (typeof i.interval === "number") this.#interval = i.interval;
+    this.#interval = toFiniteDouble(Reflect.get(dict, "interval"), "interval", 0);
   }
   get acceleration() {
     return this.#acceleration;
@@ -453,17 +715,21 @@ export class KsDeviceMotionEvent extends KsEvent implements Idl.DeviceMotionEven
 }
 
 export class KsDeviceOrientationEvent extends KsEvent implements Idl.DeviceOrientationEvent {
+  static requestPermission = function requestPermission(): Promise<"granted"> {
+    return Promise.resolve("granted");
+  };
   readonly #alpha: number | null = null;
   readonly #beta: number | null = null;
   readonly #gamma: number | null = null;
   readonly #absolute: boolean;
   constructor(type: string, init?: Idl.DeviceOrientationEventInit | null) {
     super(type, init);
-    const i = init || {};
-    if (i.alpha != null) this.#alpha = i.alpha;
-    if (i.beta != null) this.#beta = i.beta;
-    if (i.gamma != null) this.#gamma = i.gamma;
-    this.#absolute = !!i.absolute;
+    requireArguments("DeviceOrientationEvent", 1, arguments.length);
+    const dict = initDictionary(init, "DeviceOrientationEvent");
+    this.#alpha = nullableDouble(Reflect.get(dict, "alpha"), "alpha");
+    this.#beta = nullableDouble(Reflect.get(dict, "beta"), "beta");
+    this.#gamma = nullableDouble(Reflect.get(dict, "gamma"), "gamma");
+    this.#absolute = Boolean(Reflect.get(dict, "absolute"));
   }
   get alpha() {
     return this.#alpha;
@@ -782,6 +1048,32 @@ function modifierState(modifiers: Modifiers, name: unknown): boolean {
   }
 }
 
+// The target's border box origin, or null when the target cannot report one.
+function rectOrigin(target: unknown): { left: number; top: number } | null {
+  if (target === null || typeof target !== "object") return null;
+  if (Reflect.get(target, "nodeType") !== 1) return null;
+  const getRect: unknown = Reflect.get(target, "getBoundingClientRect");
+  if (typeof getRect !== "function") return null;
+  const rect: unknown = Reflect.apply(getRect, target, []);
+  if (rect === null || typeof rect !== "object") return null;
+  const left: unknown = Reflect.get(rect, "left");
+  const top: unknown = Reflect.get(rect, "top");
+  if (typeof left !== "number" || typeof top !== "number") return null;
+  return { left, top };
+}
+
+// CSSOM View §11.1 gives MouseEvent an offsetX/offsetY pair relative to the target's
+// border box; an event that has not been dispatched reports its page coordinate.
+function offsetCoordinate(event: KsMouseEvent, axis: "x" | "y"): number {
+  const client = axis === "x" ? event.clientX : event.clientY;
+  const page = axis === "x" ? event.pageX : event.pageY;
+  if (event.target == null && event.eventPhase === 0) return page;
+  const origin = rectOrigin(event.target);
+  if (origin === null) return client;
+  const offset = client - (axis === "x" ? origin.left : origin.top);
+  return Number.isFinite(offset) ? offset : client;
+}
+
 // pageX, pageY, movementX and movementY are not MouseEventInit members
 // in the pinned IDL, but PageScript's synthesized events pass them.
 // movementX/movementY are Pointer Lock members.
@@ -853,6 +1145,18 @@ export class KsMouseEvent extends KsUIEvent implements Idl.MouseEvent {
   }
   get pageY() {
     return this.#pageY;
+  }
+  get offsetX(): number {
+    return offsetCoordinate(this, "x");
+  }
+  get offsetY(): number {
+    return offsetCoordinate(this, "y");
+  }
+  get layerX(): number {
+    return this.pageX;
+  }
+  get layerY(): number {
+    return this.pageY;
   }
   get movementX(): number {
     return this.#movementX;
@@ -1014,6 +1318,16 @@ export class KsTouchEvent
 }
 
 // Click-family events are PointerEvents by spec; PageScript emits the mouse compatibility stream.
+const pointerButtonsOmitted = new WeakSet<object>();
+
+/** True when a PointerEvent init omitted `buttons`, which CDP mouse input does. */
+export function pointerEventOmittedButtons(event: object): boolean {
+  return pointerButtonsOmitted.has(event);
+}
+
+let pointerSubEventsOf!: (
+  event: object,
+) => { coalesced: readonly Idl.PointerEvent[]; predicted: readonly Idl.PointerEvent[] } | undefined;
 export class KsPointerEvent extends KsMouseEvent implements Idl.PointerEvent {
   readonly #pointerId: number;
   readonly #width: number;
@@ -1030,24 +1344,63 @@ export class KsPointerEvent extends KsMouseEvent implements Idl.PointerEvent {
   readonly #persistentDeviceId: number;
   readonly #coalesced: Idl.PointerEvent[];
   readonly #predicted: Idl.PointerEvent[];
+  static {
+    // A private-field brand, so the retargeting hook is O(1) for every other event type.
+    pointerSubEventsOf = (event) =>
+      #coalesced in event
+        ? { coalesced: event.#coalesced, predicted: event.#predicted }
+        : undefined;
+  }
   constructor(type: string, init?: (Idl.PointerEventInit & MouseEventShimInit) | null) {
-    super(type, init);
+    super(type, pointerInit(init, arguments.length));
     const i = init || {};
-    this.#pointerId = typeof i.pointerId === "number" ? i.pointerId : 0;
-    this.#width = typeof i.width === "number" ? i.width : 1;
-    this.#height = typeof i.height === "number" ? i.height : 1;
-    this.#pressure = typeof i.pressure === "number" ? i.pressure : 0;
-    this.#tangentialPressure = typeof i.tangentialPressure === "number" ? i.tangentialPressure : 0;
-    this.#tiltX = typeof i.tiltX === "number" ? i.tiltX : 0;
-    this.#tiltY = typeof i.tiltY === "number" ? i.tiltY : 0;
-    this.#twist = typeof i.twist === "number" ? i.twist : 0;
-    this.#altitudeAngle = typeof i.altitudeAngle === "number" ? i.altitudeAngle : Math.PI / 2;
-    this.#azimuthAngle = typeof i.azimuthAngle === "number" ? i.azimuthAngle : 0;
-    this.#pointerType = typeof i.pointerType === "string" ? i.pointerType : "";
-    this.#isPrimary = !!i.isPrimary;
-    this.#persistentDeviceId = typeof i.persistentDeviceId === "number" ? i.persistentDeviceId : 0;
-    this.#coalesced = Array.isArray(i.coalescedEvents) ? [...i.coalescedEvents] : [];
-    this.#predicted = Array.isArray(i.predictedEvents) ? [...i.predictedEvents] : [];
+    if (i.buttons === undefined) pointerButtonsOmitted.add(this);
+    this.#pointerId = toLong(i.pointerId);
+    this.#width = pointerDouble(i.width, "width", 1);
+    this.#height = pointerDouble(i.height, "height", 1);
+    this.#pressure = pointerDouble(i.pressure, "pressure", 0);
+    this.#tangentialPressure = pointerDouble(i.tangentialPressure, "tangentialPressure", 0);
+    const hasTilt = i.tiltX !== undefined || i.tiltY !== undefined;
+    const hasSpherical = i.altitudeAngle !== undefined || i.azimuthAngle !== undefined;
+    let tiltX = 0;
+    let tiltY = 0;
+    let altitudeAngle = Math.PI / 2;
+    let azimuthAngle = 0;
+    if (hasTilt || hasSpherical) {
+      tiltX = i.tiltX === undefined ? 0 : toLong(i.tiltX);
+      tiltY = i.tiltY === undefined ? 0 : toLong(i.tiltY);
+      altitudeAngle =
+        i.altitudeAngle === undefined
+          ? Math.PI / 2
+          : pointerDouble(i.altitudeAngle, "altitudeAngle", Math.PI / 2);
+      azimuthAngle =
+        i.azimuthAngle === undefined ? 0 : pointerDouble(i.azimuthAngle, "azimuthAngle", 0);
+      if (hasTilt && !hasSpherical) {
+        const spherical = tiltToSpherical(tiltX, tiltY);
+        altitudeAngle = spherical.altitudeAngle;
+        azimuthAngle = spherical.azimuthAngle;
+      } else if (hasSpherical && !hasTilt) {
+        const tilt = sphericalToTilt(altitudeAngle, azimuthAngle);
+        tiltX = tilt.tiltX;
+        tiltY = tilt.tiltY;
+      }
+    }
+    this.#tiltX = tiltX;
+    this.#tiltY = tiltY;
+    this.#altitudeAngle = altitudeAngle;
+    this.#azimuthAngle = azimuthAngle;
+    this.#twist = toLong(i.twist);
+    const pointerType = i.pointerType;
+    this.#pointerType =
+      typeof pointerType === "string"
+        ? pointerType
+        : pointerType === undefined
+          ? ""
+          : String(pointerType);
+    this.#isPrimary = typeof i.isPrimary === "boolean" ? i.isPrimary : Boolean(i.isPrimary);
+    this.#persistentDeviceId = toLong(i.persistentDeviceId);
+    this.#coalesced = pointerSubEvents(i.coalescedEvents, "coalescedEvents");
+    this.#predicted = pointerSubEvents(i.predictedEvents, "predictedEvents");
   }
   get pointerId() {
     return this.#pointerId;
@@ -1094,6 +1447,20 @@ export class KsPointerEvent extends KsMouseEvent implements Idl.PointerEvent {
   getPredictedEvents() {
     return [...this.#predicted];
   }
+}
+
+function setSubEventTarget(subEvent: object, target: Idl.EventTarget | null): void {
+  const state = maybeEventState(subEvent);
+  if (state) state.target = target;
+}
+
+// DOM §2.9 retargets a PointerEvent's coalesced and predicted sub-events with their parent,
+// so a listener outside a closed shadow root cannot read the inner nodes through them.
+export function syncPointerSubEventTargets(event: object, target: Idl.EventTarget | null): void {
+  const subEvents = pointerSubEventsOf(event);
+  if (!subEvents) return;
+  for (const subEvent of subEvents.coalesced) setSubEventTarget(subEvent, target);
+  for (const subEvent of subEvents.predicted) setSubEventTarget(subEvent, target);
 }
 
 // finalizeInterface installs the DOM_DELTA_* constants from the IDL.
@@ -1157,13 +1524,23 @@ export class KsInputEvent extends KsUIEvent implements Idl.InputEvent {
   readonly #isComposing: boolean;
   readonly #inputType: string;
   readonly #targetRanges: unknown[];
-  constructor(type: string, init?: (Idl.InputEventInit & { targetRanges?: unknown[] }) | null) {
-    super(type, init);
+  readonly #dataTransfer: Idl.DataTransfer | null;
+  constructor(
+    type: string,
+    init?:
+      | (Idl.InputEventInit & {
+          targetRanges?: unknown[];
+          dataTransfer?: Idl.DataTransfer | null;
+        })
+      | null,
+  ) {
+    super(type, inputInit(init, arguments.length));
     const i = init || {};
     this.#data = i.data === undefined ? null : i.data === null ? null : String(i.data);
     this.#isComposing = !!i.isComposing;
     this.#inputType = typeof i.inputType === "string" ? i.inputType : "";
-    this.#targetRanges = Array.isArray(i.targetRanges) ? [...i.targetRanges] : [];
+    this.#targetRanges = i.targetRanges === undefined ? [] : toStaticRangeList(i.targetRanges);
+    this.#dataTransfer = inputDataTransfer(i.dataTransfer);
   }
   get data() {
     return this.#data;
@@ -1173,6 +1550,9 @@ export class KsInputEvent extends KsUIEvent implements Idl.InputEvent {
   }
   get inputType() {
     return this.#inputType;
+  }
+  get dataTransfer(): Idl.DataTransfer | null {
+    return this.#dataTransfer;
   }
   getTargetRanges(): unknown[] {
     return [...this.#targetRanges];
@@ -1273,6 +1653,127 @@ export class KsKeyboardEvent extends KsUIEvent implements Idl.KeyboardEvent {
   }
 }
 
+export class KsToggleEvent extends KsEvent implements Idl.ToggleEvent {
+  readonly #oldState: string;
+  readonly #newState: string;
+  readonly #source: Idl.Element | null;
+
+  // Arguments are checked after super() because a class with private fields
+  // cannot run statements before its super() call.
+  constructor(type: string, init?: Idl.ToggleEventInit | null) {
+    super(type, init);
+    requireArguments("ToggleEvent", 1, arguments.length);
+    const dict = initDictionary(init, "ToggleEvent");
+    this.#oldState = domStringMember(dict, "oldState");
+    this.#newState = domStringMember(dict, "newState");
+    this.#source = elementOrNull(initMember(dict, "source"), "ToggleEvent", "source");
+  }
+
+  get oldState(): string {
+    return this.#oldState;
+  }
+
+  get newState(): string {
+    return this.#newState;
+  }
+
+  get source(): Idl.Element | null {
+    return this.#source;
+  }
+}
+
+export class KsCommandEvent extends KsEvent implements Idl.CommandEvent {
+  readonly #source: Idl.Element | null;
+  readonly #command: string;
+
+  constructor(type: string, init?: Idl.CommandEventInit | null) {
+    super(type, init);
+    requireArguments("CommandEvent", 1, arguments.length);
+    const dict = initDictionary(init, "CommandEvent");
+    this.#source = elementOrNull(initMember(dict, "source"), "CommandEvent", "source");
+    this.#command = domStringMember(dict, "command");
+  }
+
+  get source(): Idl.Element | null {
+    return this.#source;
+  }
+
+  get command(): string {
+    return this.#command;
+  }
+}
+
+export class KsPageSwapEvent extends KsEvent implements Idl.PageSwapEvent {
+  readonly #activation: Idl.NavigationActivation | null;
+  readonly #viewTransition: unknown;
+
+  constructor(type: string, init?: Idl.PageSwapEventInit | null) {
+    super(type, init);
+    requireArguments("PageSwapEvent", 1, arguments.length);
+    const dict = initDictionary(init, "PageSwapEvent");
+    this.#activation = objectOrNull(initMember(dict, "activation"), "PageSwapEvent", "activation");
+    this.#viewTransition = objectOrNull(
+      initMember(dict, "viewTransition"),
+      "PageSwapEvent",
+      "viewTransition",
+    );
+  }
+
+  get activation(): Idl.NavigationActivation | null {
+    return this.#activation;
+  }
+
+  get viewTransition(): unknown {
+    return this.#viewTransition;
+  }
+}
+
+export class KsPageRevealEvent extends KsEvent implements Idl.PageRevealEvent {
+  readonly #viewTransition: unknown;
+
+  constructor(type: string, init?: Idl.PageRevealEventInit | null) {
+    super(type, init);
+    requireArguments("PageRevealEvent", 1, arguments.length);
+    const dict = initDictionary(init, "PageRevealEvent");
+    this.#viewTransition = objectOrNull(
+      initMember(dict, "viewTransition"),
+      "PageRevealEvent",
+      "viewTransition",
+    );
+  }
+
+  get viewTransition(): unknown {
+    return this.#viewTransition;
+  }
+}
+
+export class KsProgressEvent extends KsEvent implements Idl.ProgressEvent {
+  readonly #lengthComputable: boolean;
+  readonly #loaded: number;
+  readonly #total: number;
+
+  constructor(type: string, init?: Idl.ProgressEventInit | null) {
+    super(type, init);
+    requireArguments("ProgressEvent", 1, arguments.length);
+    const dict = initDictionary(init, "ProgressEvent");
+    this.#lengthComputable = Boolean(initMember(dict, "lengthComputable"));
+    this.#loaded = doubleMember(dict, "loaded", "ProgressEvent");
+    this.#total = doubleMember(dict, "total", "ProgressEvent");
+  }
+
+  get lengthComputable(): boolean {
+    return this.#lengthComputable;
+  }
+
+  get loaded(): number {
+    return this.#loaded;
+  }
+
+  get total(): number {
+    return this.#total;
+  }
+}
+
 const EVENT_IFACES: Array<[Function, IdlInterfaceName]> = [
   [KsEvent, "Event"],
   [KsCustomEvent, "CustomEvent"],
@@ -1304,7 +1805,100 @@ const EVENT_IFACES: Array<[Function, IdlInterfaceName]> = [
   [KsCompositionEvent, "CompositionEvent"],
   [KsInputEvent, "InputEvent"],
   [KsKeyboardEvent, "KeyboardEvent"],
+  [KsToggleEvent, "ToggleEvent"],
+  [KsCommandEvent, "CommandEvent"],
+  [KsPageSwapEvent, "PageSwapEvent"],
+  [KsPageRevealEvent, "PageRevealEvent"],
+  [KsProgressEvent, "ProgressEvent"],
 ];
 for (const [cls, name] of EVENT_IFACES) {
   finalizeInterface(cls, idlInterfaceMeta(name, { brandOps: true, brandAttrs: true }));
 }
+
+let savedCoalescedDescriptor: PropertyDescriptor | undefined;
+
+// getCoalescedEvents is [SecureContext]; one realm can host pages with different security, so
+// an insecure install deletes the method and a later secure install restores the saved one.
+export function setPointerEventSecureContext(isSecureContext: boolean): void {
+  const proto = KsPointerEvent.prototype;
+  if (!isSecureContext) {
+    if (savedCoalescedDescriptor === undefined) {
+      savedCoalescedDescriptor = Object.getOwnPropertyDescriptor(proto, "getCoalescedEvents");
+    }
+    Reflect.deleteProperty(proto, "getCoalescedEvents");
+    return;
+  }
+  if (savedCoalescedDescriptor !== undefined) {
+    Object.defineProperty(proto, "getCoalescedEvents", savedCoalescedDescriptor);
+    savedCoalescedDescriptor = undefined;
+  }
+}
+
+export const DEVICE_EVENT_HANDLERS = [
+  "ondevicemotion",
+  "ondeviceorientation",
+  "ondeviceorientationabsolute",
+] as const;
+
+export type CompatEventListener = (event: object) => void;
+
+export interface EventTargetLike {
+  addEventListener(type: string, listener: CompatEventListener, options?: unknown): void;
+  removeEventListener(type: string, listener: CompatEventListener, options?: unknown): void;
+}
+
+const installedDeviceHandlerTargets = new WeakSet<object>();
+
+/**
+ * Installs ondevicemotion, ondeviceorientation and ondeviceorientationabsolute on a window.
+ * They are secure-context only and behave like the other Window event handler properties.
+ */
+export function installDeviceEventHandlers(
+  target: EventTargetLike,
+  options?: { isSecureContext?: boolean },
+): void {
+  if (options?.isSecureContext === false) return;
+  const owner: object = target;
+  if (installedDeviceHandlerTargets.has(owner)) return;
+  installedDeviceHandlerTargets.add(owner);
+  const slots = new Map<string, { fn: Function; wrapper: CompatEventListener }>();
+  for (const name of DEVICE_EVENT_HANDLERS) {
+    const eventType = name.slice(2);
+    Object.defineProperty(owner, name, {
+      configurable: true,
+      enumerable: true,
+      get(this: unknown): Function | null {
+        return slots.get(name)?.fn ?? null;
+      },
+      set(this: unknown, value: unknown): void {
+        const previous = slots.get(name);
+        if (previous !== undefined) {
+          target.removeEventListener(eventType, previous.wrapper, false);
+          slots.delete(name);
+        }
+        if (typeof value !== "function") return;
+        const wrapper: CompatEventListener = (event: object): void => {
+          const current = slots.get(name)?.fn;
+          if (current !== undefined) Reflect.apply(current, owner, [event]);
+        };
+        slots.set(name, { fn: value, wrapper });
+        target.addEventListener(eventType, wrapper, false);
+      },
+    });
+  }
+}
+
+// BeforeUnloadEvent has no constructor from a page: the interface object throws on
+// construction and has length 0.
+export const KsBeforeUnloadEventInterface: typeof KsBeforeUnloadEvent = new Proxy(
+  KsBeforeUnloadEvent,
+  {
+    construct(): object {
+      throw new TypeError("Illegal constructor");
+    },
+    get(target, property, receiver) {
+      if (property === "length") return 0;
+      return Reflect.get(target, property, receiver);
+    },
+  },
+);

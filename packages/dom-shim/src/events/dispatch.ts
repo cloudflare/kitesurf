@@ -22,8 +22,10 @@ import type * as Idl from "../idl/types.generated.js";
 import { activationListenerIds, liveWrapper } from "../registries.js";
 import { hostIdToDoc } from "../registries.js";
 import { ksSpan, safeEventType } from "../otel.js";
+import { afterPointerDispatch, beforePointerDispatch } from "./pointer-capture-live.js";
 import {
   KsErrorEvent,
+  KsPointerEvent,
   type KsEvent,
   type EventState,
   EMPTY_ROOT_CHAIN,
@@ -35,6 +37,7 @@ import {
   setEventCurrentTarget,
   setEventInPassiveListener,
   setEventTarget,
+  syncPointerSubEventTargets,
 } from "./event.js";
 import { noteListenerRemoved, noteListenerType } from "../transitions.js";
 import { __ks_setEventTrusted, __ks_trustedFlags } from "../trust.js";
@@ -45,7 +48,9 @@ let eventListenerGate: (() => boolean) | null = null;
 const eventsInFlight = new WeakSet<object>();
 const MAX_EVENT_PATH_HOPS = 1024;
 
-let inErrorReportingMode = false;
+// HTML's error-reporting-mode flag is per global object, so a frame's onerror can throw into
+// another frame while the first frame is still reporting.
+const globalsInErrorReportingMode = new WeakSet<object>();
 
 // PageScript's frame Function proxy tags every function it creates with the frame's window.
 // Dispatch uses the tag to set that realm's window.event and to report its throws there.
@@ -67,8 +72,9 @@ interface DispatchMetadata {
   composed: boolean;
 }
 
-// A node id, WINDOW_KEY, or a non-node EventTarget itself.
-type EventTargetKey = number | string | Idl.EventTarget;
+// A node id, WINDOW_KEY, or any non-node object target. The object case is keyed by identity,
+// so a frame's window facade, which exposes no EventTarget members, is a valid dispatch key.
+type EventTargetKey = number | string | Idl.EventTarget | object;
 
 // One hop of a dispatch path, with the retargeted values fixed at dispatch start so a
 // listener that moves nodes cannot change what later listeners see.
@@ -222,6 +228,14 @@ function extractListenerSignal(options: unknown): AbortSignal | undefined {
   return raw;
 }
 
+// WebIDL DOMString conversion for an event type argument.
+function coerceListenerType(type: unknown, operation: string): string {
+  if (typeof type !== "symbol") return String(type);
+  throw new TypeError(
+    `Failed to execute '${operation}' on 'EventTarget': Cannot convert a Symbol value to a string`,
+  );
+}
+
 // Add a listener per DOM §2.7, validating and wiring `options.signal` when present.
 // https://dom.spec.whatwg.org/#add-an-event-listener
 export function addListener(
@@ -231,7 +245,7 @@ export function addListener(
   options: unknown,
   internal = false,
 ): void {
-  if (typeof type !== "string") return;
+  const eventType = coerceListenerType(type, "addEventListener");
   const opts = normalizeListenerOptions(options);
   const signal = extractListenerSignal(options);
   if (listener == null) return;
@@ -239,9 +253,9 @@ export function addListener(
   if (signal?.aborted) return;
   let passive = opts.passive;
   if (!listenerOptionsHadPassive(options)) {
-    passive = defaultPassiveFor(key, type);
+    passive = defaultPassiveFor(key, eventType);
   }
-  const list = listenersFor(key, type, true)!;
+  const list = listenersFor(key, eventType, true)!;
   for (const entry of list) {
     if (entry.listener === listener && entry.capture === opts.capture) return;
   }
@@ -253,13 +267,14 @@ export function addListener(
     ...(internal ? { internal: true } : {}),
   };
   if (signal) {
-    const onAbort = () => removeListener(key, type, listener, opts.capture);
+    const onAbort = () => removeListener(key, eventType, listener, opts.capture);
     signal.addEventListener("abort", onAbort, { once: true });
     entry.detachAbort = () => signal.removeEventListener("abort", onAbort);
   }
   list.push(entry);
-  if (typeof key === "number" && ACTIVATION_EVENT_TYPES.has(type)) activationListenerIds.add(key);
-  noteListenerType(type);
+  if (typeof key === "number" && ACTIVATION_EVENT_TYPES.has(eventType))
+    activationListenerIds.add(key);
+  noteListenerType(eventType);
 }
 
 export function addInternalListener(
@@ -295,7 +310,7 @@ export function removeListener(
   listener: unknown,
   options: unknown,
 ): void {
-  if (typeof type !== "string") return;
+  const eventType = coerceListenerType(type, "removeEventListener");
   let capture = false;
   if (options !== null && options !== undefined) {
     if (typeof options === "object" || typeof options === "function") {
@@ -304,15 +319,16 @@ export function removeListener(
       capture = !!options;
     }
   }
-  const list = listenersFor(key, type, false);
+  const list = listenersFor(key, eventType, false);
   if (!list) return;
   for (let i = 0; i < list.length; i++) {
     const e = list[i];
+    if (e === undefined) continue;
     if (e.listener === listener && e.capture === capture) {
       e.detachAbort?.();
       e.detachAbort = undefined;
       list.splice(i, 1);
-      noteListenerRemoved(type);
+      noteListenerRemoved(eventType);
       return;
     }
   }
@@ -453,7 +469,8 @@ export function propagationPath(
     }
   }
   // Window is only in the path of a tree that reaches the page document.
-  if (eventType !== "load" && path[path.length - 1].key === DOCUMENT_ID) {
+  const lastEntry = path[path.length - 1];
+  if (eventType !== "load" && lastEntry !== undefined && lastEntry.key === DOCUMENT_ID) {
     path.push({
       key: WINDOW_KEY,
       target: retargetId(targetKey, WINDOW_KEY),
@@ -479,7 +496,9 @@ function applyRetargeting(
   targetKey: EventTargetKey,
   origRelatedId: number,
 ): boolean {
-  setEventTarget(event, targetForKey(entry.target));
+  const retargetedTarget = targetForKey(entry.target);
+  setEventTarget(event, retargetedTarget);
+  syncPointerSubEventTargets(event, retargetedTarget);
   if (origRelatedId >= 0) {
     setEventRelatedTarget(event, targetForKey(entry.relatedTarget));
     if (entry.relatedTarget === entry.target && origRelatedId !== targetKey) {
@@ -514,8 +533,13 @@ function isDispatchObject(value: unknown): value is object {
 }
 
 export function reportException(thrown: unknown, targetWindow?: object): void {
-  if (inErrorReportingMode) return;
-  inErrorReportingMode = true;
+  let win: object = globalThis;
+  try {
+    const windowValue: unknown = targetWindow ?? ksGlobal.window ?? globalThis;
+    if (isDispatchObject(windowValue)) win = windowValue;
+  } catch {}
+  if (globalsInErrorReportingMode.has(win)) return;
+  globalsInErrorReportingMode.add(win);
   try {
     const messageValue: unknown = thrown
       ? Reflect.get(Object(thrown), "message", thrown)
@@ -533,67 +557,70 @@ export function reportException(thrown: unknown, targetWindow?: object): void {
       cancelable: true,
       bubbles: false,
     });
-    const windowValue: unknown = targetWindow ?? ksGlobal.window ?? globalThis;
-    const win = isDispatchObject(windowValue) ? windowValue : globalThis;
-    if (win !== ksGlobal.window) {
-      // A frame facade's dispatchEvent is a no-op stub, so invoke its onerror directly and
-      // expose the error event on the realm that owns the handler.
-      const frameHandler: unknown = Reflect.get(win, "onerror", win);
-      if (typeof frameHandler === "function") {
-        const realm = callbackRealmOf(frameHandler) ?? win;
-        const prevEvent = readRealmEvent(realm);
-        writeRealmEvent(realm, event);
-        try {
-          Reflect.apply(frameHandler, win, [message, "", 0, 0, thrown]);
-        } catch {
-        } finally {
-          writeRealmEvent(realm, prevEvent);
-        }
-      }
-      return;
-    }
-    const dispatchEvent: unknown = Reflect.get(win, "dispatchEvent", win);
-    let dispatchedOnWin = false;
-    if (typeof dispatchEvent === "function") {
-      dispatchedOnWin = true;
+    // Dispatch to a realm's error listeners, then run an onerror the dispatch could not reach:
+    // a frame facade's dispatchEvent is a stub, and the embedder's window dispatches through
+    // the listener registry under its own key.
+    let dispatched = false;
+    const listeners = listenersFor(win, "error", false);
+    if (listeners !== null && listeners.length > 0) {
       try {
-        Reflect.apply(dispatchEvent, win, [event]);
+        dispatchOnKey(win, event);
+        dispatched = true;
       } catch {}
+    } else if (win === ksGlobal.window) {
+      const dispatchEvent: unknown = Reflect.get(win, "dispatchEvent", win);
+      if (typeof dispatchEvent === "function") {
+        dispatched = true;
+        try {
+          Reflect.apply(dispatchEvent, win, [event]);
+        } catch {}
+      }
     }
-    // Window's `onerror` handler is already invoked via `win.dispatchEvent(event)`
-    // as an OnErrorEventHandler; only invoke `ksGlobal.onerror` as a fallback when
-    // `win.dispatchEvent` was unavailable or a distinct global handler was set.
-    const winHandler: unknown = Reflect.get(win, "onerror", win) || null;
+    let winHandler: unknown = null;
+    try {
+      winHandler = Reflect.get(win, "onerror", win) || null;
+    } catch {}
     const globalHandler: unknown = ksGlobal.onerror || null;
-    const handler = dispatchedOnWin
-      ? typeof globalHandler === "function" && globalHandler !== winHandler
-        ? globalHandler
+    const usableGlobal = typeof globalHandler === "function" ? globalHandler : null;
+    // A dispatched error event already ran the realm's onerror wrapper; only a distinct
+    // global handler that dispatch cannot reach still runs here.
+    const handler = dispatched
+      ? usableGlobal !== null && usableGlobal !== winHandler
+        ? usableGlobal
         : null
       : typeof winHandler === "function"
         ? winHandler
-        : typeof globalHandler === "function"
-          ? globalHandler
-          : null;
-    if (handler) {
+        : usableGlobal;
+    if (typeof handler === "function") {
+      // HTML's onerror call sees the event on its own realm's `event`, and a throw is
+      // reported there so a second frame's handler still runs.
+      const realm = callbackRealmOf(handler) ?? win;
+      const prevEvent = readRealmEvent(realm);
+      writeRealmEvent(realm, event);
       try {
         Reflect.apply(handler, win, [message, "", 0, 0, thrown]);
-      } catch {}
+      } catch (nested) {
+        reportException(nested, realm);
+      } finally {
+        writeRealmEvent(realm, prevEvent);
+      }
     }
   } catch {
   } finally {
-    inErrorReportingMode = false;
+    globalsInErrorReportingMode.delete(win);
   }
+}
+
+// A key is data; only the lazy form is a function, so a callable argument is the thunk.
+function isTargetKeyThunk(value: unknown): value is () => EventTargetKey {
+  return typeof value === "function";
 }
 
 export function dispatchOnKey(
   targetKey: EventTargetKey | (() => EventTargetKey),
   event: unknown,
 ): boolean {
-  return dispatchLocked(
-    event,
-    false,
-    typeof targetKey === "function" ? targetKey : () => targetKey,
-  );
+  return dispatchLocked(event, false, isTargetKeyThunk(targetKey) ? targetKey : () => targetKey);
 }
 
 export function dispatchTrustedOnKey(targetKey: EventTargetKey, event: unknown): boolean {
@@ -651,6 +678,7 @@ function dispatchLocked(
   }
   eventsInFlight.add(event);
   let targetKey: EventTargetKey | undefined;
+  let pointerEvent: KsPointerEvent | null = null;
   let clearTargets = false;
   let finalTarget: Idl.EventTarget | null = null;
   let finalRelated: Idl.EventTarget | null = null;
@@ -680,11 +708,25 @@ function dispatchLocked(
       ? Reflect.get(origRelated, "_id")
       : undefined;
     origRelatedId = typeof relatedId === "number" ? relatedId : -1;
+    let key = targetKey;
+    if (event instanceof KsPointerEvent) {
+      pointerEvent = event;
+      const retargeted = beforePointerDispatch(event, metadata.type, targetForKey(key), trusted);
+      if (retargeted !== null) {
+        const retargetedId: unknown = Reflect.get(retargeted, "_id");
+        if (typeof retargetedId === "number") key = retargetedId;
+      }
+    }
+    // DOM §2.9 steps 4-6: when target and relatedTarget retarget to the same node, dispatch
+    // never starts, so no listener runs and the event is left cleared and re-initializable.
+    if (origRelatedId >= 0 && origRelatedId !== key && retargetId(origRelatedId, key) === key) {
+      clearTargets = true;
+      return !(metadata.cancelable && isEventDefaultPrevented(event));
+    }
     // The path, its retargeting, and the values dispatch leaves behind are all fixed here,
     // before any listener can move nodes. The spec's final steps clear target and
     // relatedTarget when the last path item is still inside a shadow tree.
     // https://dom.spec.whatwg.org/#concept-event-dispatch
-    const key = targetKey;
     const path = propagationPath(key, metadata.composed, metadata.type, origRelatedId);
     const lastItem = path[path.length - 1];
     const finalTargetKey = lastItem ? lastItem.target : key;
@@ -722,6 +764,9 @@ function dispatchLocked(
         }
       } catch {}
     }
+    if (pointerEvent !== null) {
+      syncPointerSubEventTargets(pointerEvent, clearTargets ? null : finalTarget);
+    }
     try {
       ksGlobal.event = prevGlobalEvent;
     } catch {}
@@ -731,6 +776,7 @@ function dispatchLocked(
       } catch {}
     }
     eventsInFlight.delete(event);
+    if (pointerEvent !== null) afterPointerDispatch(pointerEvent, state.type, trusted);
   }
 }
 
@@ -772,6 +818,7 @@ function dispatchOnKeyInnerUnsafe(
   for (let i = path.length - 1; i >= 0; i--) {
     if (state.stopPropagation) break;
     const entry = path[i];
+    if (entry === undefined) continue;
     state.eventPhase = entry.target === entry.key ? 2 : 1;
     const list = listenersFor(entry.key, metadata.type, false);
     if (!list || list.length === 0) continue;
@@ -783,6 +830,7 @@ function dispatchOnKeyInnerUnsafe(
   for (let i = 0; i < path.length; i++) {
     if (state.stopPropagation) break;
     const entry = path[i];
+    if (entry === undefined) continue;
     const isAtTarget = entry.target === entry.key;
     if (!isAtTarget && !metadata.bubbles) continue;
     state.eventPhase = isAtTarget ? 2 : 3;
@@ -809,8 +857,13 @@ function invokeEntryListeners(
   invokeListeners(list, event, capture, entry.inShadowTree ? undefined : event);
 }
 
-function listenerCallbackOf(listener: ListenerEntry["listener"]): unknown {
-  return typeof listener === "function" ? listener : undefined;
+// Any object or function listener can carry a realm tag: a frame's Function proxy tags
+// functions, and a plain object listener from a frame is tagged as an object.
+function listenerRealmObjectOf(listener: ListenerEntry["listener"]): object | undefined {
+  if (listener === null || (typeof listener !== "object" && typeof listener !== "function")) {
+    return undefined;
+  }
+  return listener;
 }
 
 function readGlobalEvent(): unknown {
@@ -857,17 +910,95 @@ function writeRealmEvent(win: object, value: unknown): void {
   } catch {}
 }
 
-function invokeListenerCallback(listener: ListenerEntry["listener"], event: KsEvent): void {
+// WebIDL prepares to run script in the callback's realm, so a TypeError a revoked Proxy
+// raises belongs to that realm rather than the one dispatch happens to run in.
+function realmTypeError(realm: object | undefined, message: string): TypeError {
+  if (realm) {
+    try {
+      const ctor: unknown = Reflect.get(realm, "TypeError");
+      if (typeof ctor === "function") {
+        const constructed: TypeError = Reflect.construct(ctor, [message]);
+        return constructed;
+      }
+    } catch {}
+  }
+  return new TypeError(message);
+}
+
+// The realm a listener's TypeError belongs to: the tag is authoritative, and an untagged
+// listener's prototype constructor is the fallback for an object built inside a frame.
+function listenerErrorRealm(
+  listener: ListenerEntry["listener"],
+  cbWin: object | undefined,
+): object | undefined {
+  if (cbWin) return cbWin;
+  const realmObject = listenerRealmObjectOf(listener);
+  if (realmObject === undefined) return undefined;
+  try {
+    const proto: unknown = Object.getPrototypeOf(realmObject);
+    if (!isDispatchObject(proto)) return undefined;
+    const ctor: unknown = Reflect.get(proto, "constructor");
+    return typeof ctor === "function" ? ctor : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function invokeListenerCallback(
+  listener: ListenerEntry["listener"],
+  event: KsEvent,
+  cbWin: object | undefined,
+): void {
+  const convert = (err: unknown, operation: string): unknown =>
+    err instanceof TypeError && /revoked/i.test(err.message)
+      ? realmTypeError(
+          listenerErrorRealm(listener, cbWin),
+          `Cannot perform '${operation}' on a proxy that has been revoked`,
+        )
+      : err;
   if (typeof listener === "function") {
-    listener.call(event.currentTarget, event);
+    try {
+      Reflect.apply(listener, event.currentTarget, [event]);
+    } catch (err) {
+      throw convert(err, "apply");
+    }
     return;
   }
-  if (!listener) return;
-  const handleEvent = listener.handleEvent;
-  if (typeof handleEvent === "function") handleEvent.call(listener, event);
-  else if (handleEvent !== undefined) {
-    throw new TypeError("Failed to invoke EventListener: handleEvent is not a function");
+  if (listener === null || typeof listener !== "object") return;
+  let handleEvent: unknown;
+  try {
+    handleEvent = Reflect.get(listener, "handleEvent", listener);
+  } catch (err) {
+    throw convert(err, "get");
   }
+  if (typeof handleEvent !== "function") {
+    throw realmTypeError(
+      listenerErrorRealm(listener, cbWin),
+      "Failed to invoke EventListener: handleEvent is not a function",
+    );
+  }
+  try {
+    Reflect.apply(handleEvent, listener, [event]);
+  } catch (err) {
+    throw convert(err, "apply");
+  }
+}
+
+// DOM §2.8 inner invoke: a listener whose realm is no longer fully active is skipped,
+// so a removed frame keeps no live listeners.
+function isWindowFullyActive(win: object | undefined): boolean {
+  if (!win) return true;
+  try {
+    const frameEl: unknown = Reflect.get(win, "frameElement");
+    if (isDispatchObject(frameEl) && Reflect.get(frameEl, "isConnected") === false) {
+      return false;
+    }
+    const doc: unknown = Reflect.get(win, "document");
+    if (isDispatchObject(doc) && Reflect.get(doc, "defaultView") === null) {
+      return false;
+    }
+  } catch {}
+  return true;
 }
 
 export function invokeListeners(
@@ -884,6 +1015,12 @@ export function invokeListeners(
     if (captureOnly !== null && captureOnly !== entry.capture) continue;
     if (list.indexOf(entry) < 0) continue;
     if (!entry.internal && !isEventListenerAllowed()) continue;
+    // A callback tagged with another realm sees that realm's window.event, and its throw is
+    // reported there; the embedder's global event stays untouched.
+    const realmObject = listenerRealmObjectOf(entry.listener);
+    const cbWin = realmObject ? callbackRealmOf(realmObject) : undefined;
+    // DOM §2.8 inner invoke: a detached callback realm runs no listener.
+    if (!isWindowFullyActive(cbWin)) continue;
     // Remove once-listeners before page code so reentrant dispatch cannot invoke them again.
     if (entry.once) {
       const idx = list.indexOf(entry);
@@ -898,9 +1035,6 @@ export function invokeListeners(
     let threw = false;
     const prevPassive = isEventInPassiveListener(event);
     setEventInPassiveListener(event, !!entry.passive);
-    // A callback tagged with another realm sees that realm's window.event, and its throw is
-    // reported there; the embedder's global event stays untouched.
-    const cbWin = callbackRealmOf(listenerCallbackOf(entry.listener));
     let prevRealm: unknown;
     let prevGlobal: unknown;
     let prevWindow: unknown;
@@ -915,7 +1049,7 @@ export function invokeListeners(
     }
     try {
       try {
-        invokeListenerCallback(entry.listener, event);
+        invokeListenerCallback(entry.listener, event, cbWin);
       } catch (err) {
         thrown = err;
         threw = true;

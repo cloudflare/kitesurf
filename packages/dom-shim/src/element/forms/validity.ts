@@ -5,21 +5,17 @@
 // Computes constraint validity and installs the shared validity API on form controls.
 
 import type * as Idl from "../../idl/types.generated.js";
-import {
-  MS_PER_DAY,
-  MS_PER_MINUTE,
-  MS_PER_SECOND,
-  MS_PER_WEEK,
-  STEP_ALIGNMENT_EPSILON,
-} from "../../constants.js";
+import { MAX_NODE_ANCESTOR_HOPS } from "../../constants.js";
 import { customValidity } from "../../registries.js";
+import { fileInputFiles } from "../../file-input.js";
 import { getInternalState } from "../../internal-state.js";
 import { registerDocumentResetHook } from "../../state.js";
-import { parseByType } from "../../input-types.js";
+import { attrNumber, isStepMismatch, isSteppable, parseByType } from "../../input-types.js";
 import { KsEvent } from "../../events/event.js";
 import { inputTypeOf, inputStateOf } from "./input-state.js";
 import type { HTMLInputElement } from "./input.js";
-import { resolveFormOwner } from "./listed.js";
+import { isDisabledInFormContext, resolveFormOwner } from "./listed.js";
+import { isSelectValueMissing } from "./select-options.js";
 import { isHtmlTag } from "../html-tag.js";
 import { HTMLDataListElement } from "../html-classes.js";
 import type { Element } from "../element.js";
@@ -107,19 +103,36 @@ function applyPatternMismatch(
   } catch {}
 }
 
-function inputStep(type: string, stepRaw: string | null) {
-  if (stepRaw == null || stepRaw === "") {
-    if (type === "date") return MS_PER_DAY;
-    if (type === "week") return MS_PER_WEEK;
-    if (type === "time" || type === "datetime-local") return MS_PER_MINUTE;
-    return 1;
-  }
-  const step = +stepRaw;
-  if (!Number.isFinite(step) || step <= 0) return null;
-  if (type === "date") return step * MS_PER_DAY;
-  if (type === "week") return step * MS_PER_WEEK;
-  if (type === "time" || type === "datetime-local") return step * MS_PER_SECOND;
-  return step;
+// Input types where the readonly attribute applies, so an immutable control is not missing.
+// https://html.spec.whatwg.org/#the-readonly-attribute
+const READONLY_APPLICABLE_TYPES = [
+  "text",
+  "search",
+  "url",
+  "tel",
+  "email",
+  "password",
+  "date",
+  "month",
+  "week",
+  "time",
+  "datetime-local",
+  "number",
+];
+
+// User-entered text that does not parse is not representable in `value`, so badInput lives
+// beside the control state, keyed by the wrapper so a recycled node id cannot inherit it.
+const userBadInput = new WeakSet<object>();
+
+function ksSetInputBadInput(control: object, flag: boolean): void {
+  if (flag) userBadInput.add(control);
+  else userBadInput.delete(control);
+}
+
+function isInputMutable(control: HTMLInputElement, type: string): boolean {
+  if (isDisabledInFormContext(control)) return false;
+  if (READONLY_APPLICABLE_TYPES.includes(type) && control.readOnly) return false;
+  return true;
 }
 
 function applyNumericValidity(control: Element, flags: ValidityFlags, type: string, value: string) {
@@ -131,16 +144,21 @@ function applyNumericValidity(control: Element, flags: ValidityFlags, type: stri
   const minRaw = control.getAttribute("min");
   const maxRaw = control.getAttribute("max");
   const stepRaw = control.getAttribute("step");
-  const minN = minRaw != null ? parseByType(type, minRaw) : null;
-  const maxN = maxRaw != null ? parseByType(type, maxRaw) : null;
-  if (minN != null && num < minN) flags.rangeUnderflow = true;
-  if (maxN != null && num > maxN) flags.rangeOverflow = true;
-  if (stepRaw === "any") return;
-  const step = inputStep(type, stepRaw);
-  if (step == null || step <= 0) return;
-  const base = minN != null ? minN : type === "week" ? -3 * MS_PER_DAY : 0;
-  const diff = (num - base) / step;
-  if (Math.abs(diff - Math.round(diff)) > STEP_ALIGNMENT_EPSILON) flags.stepMismatch = true;
+  const minN = attrNumber(type, minRaw);
+  const maxN = attrNumber(type, maxRaw);
+  // A time range may wrap midnight: min="14:00" max="12:00" accepts 12:00..14:00 only.
+  if (type === "time" && minN != null && maxN != null && minN > maxN) {
+    if (num > maxN && num < minN) {
+      flags.rangeUnderflow = true;
+      flags.rangeOverflow = true;
+    }
+  } else {
+    if (minN != null && num < minN) flags.rangeUnderflow = true;
+    if (maxN != null && num > maxN) flags.rangeOverflow = true;
+  }
+  if (isStepMismatch(type, value, minRaw, control.getAttribute("value"), stepRaw)) {
+    flags.stepMismatch = true;
+  }
 }
 
 interface QueryableRoot {
@@ -245,11 +263,12 @@ function radioGroupSummary(control: HTMLInputElement, name: string): RadioGroupS
   return summary;
 }
 
-// A required radio makes its whole group missing until one member is checked.
+// A required radio makes its whole group missing until one member is checked. A radio with no
+// name is not in a group, so it never suffers from being missing.
 // https://html.spec.whatwg.org/#radio-button-group
 function radioGroupValueMissing(control: HTMLInputElement): boolean {
   const name = control.getAttribute("name");
-  if (!name) return control.required && !control.checked;
+  if (!name) return false;
   // A checked radio satisfies its whole group, so the common case needs no group lookup at all.
   if (control.checked) return false;
   const summary = radioGroupSummary(control, name);
@@ -277,15 +296,18 @@ function computeValidity(control: Element): ValidityFlags {
     const type = inputTypeOf(control);
     const value = control.value;
     const required = control.required;
-    if (type !== "submit" && type !== "reset" && type !== "button" && type !== "image") {
-      if (type === "checkbox") {
-        if (required && !control.checked) flags.valueMissing = true;
-      } else if (type === "radio") {
-        if (radioGroupValueMissing(control)) flags.valueMissing = true;
-      } else if (required && !value) {
-        flags.valueMissing = true;
-      }
+    if (type === "checkbox") {
+      if (required && !control.checked) flags.valueMissing = true;
+    } else if (type === "radio") {
+      if (radioGroupValueMissing(control)) flags.valueMissing = true;
+    } else if (type === "file") {
+      const files = fileInputFiles.get(control._id);
+      if (required && (!files || files.length === 0)) flags.valueMissing = true;
+    } else if (READONLY_APPLICABLE_TYPES.includes(type)) {
+      // A disabled or readonly control never suffers from being empty.
+      if (required && !value && isInputMutable(control, type)) flags.valueMissing = true;
     }
+    // Every other type (hidden, range, color, submit, reset, button, image) ignores required.
     applyTypeMismatch(control, flags, type, value);
     const pattern = control.getAttribute("pattern");
     if (value && pattern) applyPatternMismatch(control, flags, type, value, pattern);
@@ -296,19 +318,14 @@ function computeValidity(control: Element): ValidityFlags {
       const mn = control.minLength;
       if (mn >= 0 && value && value.length < mn) flags.tooShort = true;
     }
-    const numericLike =
-      type === "number" ||
-      type === "range" ||
-      type === "date" ||
-      type === "month" ||
-      type === "week" ||
-      type === "time" ||
-      type === "datetime-local";
-    if (numericLike && value) applyNumericValidity(control, flags, type, value);
+    if (userBadInput.has(control)) flags.badInput = true;
+    if (value && isSteppable(type)) applyNumericValidity(control, flags, type, value);
   } else if (isHtmlTag(control, "textarea")) {
     const value = control.value;
     const required = control.required;
-    if (required && !value) flags.valueMissing = true;
+    if (required && !value && !isDisabledInFormContext(control) && !control.readOnly) {
+      flags.valueMissing = true;
+    }
     const userEdited = inputStateOf(control).userEdited;
     if (userEdited) {
       const ml = control.maxLength;
@@ -317,10 +334,7 @@ function computeValidity(control: Element): ValidityFlags {
       if (mn >= 0 && value && value.length < mn) flags.tooShort = true;
     }
   } else if (isHtmlTag(control, "select")) {
-    const required = control.required;
-    if (required) {
-      if (control.value === "") flags.valueMissing = true;
-    }
+    if (isSelectValueMissing(control)) flags.valueMissing = true;
   }
 
   flags.valid = !(
@@ -341,21 +355,14 @@ function computeValidity(control: Element): ValidityFlags {
 function willValidate(control: Element): boolean {
   if (isHtmlTag(control, "input")) {
     const type = inputTypeOf(control);
-    if (
-      type === "hidden" ||
-      type === "reset" ||
-      type === "submit" ||
-      type === "button" ||
-      type === "image"
-    )
-      return false;
-    if (control.disabled || control.readOnly) return false;
+    // Only these types are barred outright; submit and image are validation candidates.
+    if (type === "hidden" || type === "reset" || type === "button") return false;
+    if (control.readOnly) return false;
   } else if (isHtmlTag(control, "textarea")) {
-    if (control.disabled || control.readOnly) return false;
+    if (control.readOnly) return false;
   } else if (isHtmlTag(control, "select")) {
-    if (control.disabled) return false;
+    // select has no readonly attribute.
   } else if (isHtmlTag(control, "button")) {
-    if (control.disabled) return false;
     if (control.type !== "submit") return false;
   } else if (isHtmlTag(control, "fieldset")) {
     return false;
@@ -364,11 +371,13 @@ function willValidate(control: Element): boolean {
   } else {
     return false;
   }
-  let p = control.parentNode;
-  while (p) {
-    if (isHtmlTag(p, "fieldset") && p.disabled) return false;
-    if (p instanceof HTMLDataListElement) return false;
-    p = p.parentNode;
+  // Covers the control's own disabled attribute and a disabled fieldset ancestor, with the
+  // first-legend exemption.
+  if (isDisabledInFormContext(control)) return false;
+  let ancestor = control.parentNode;
+  for (let hops = 0; ancestor && hops < MAX_NODE_ANCESTOR_HOPS; hops++) {
+    if (ancestor instanceof HTMLDataListElement) return false;
+    ancestor = ancestor.parentNode;
   }
   return true;
 }
@@ -488,8 +497,10 @@ export {
   ValidityStateImpl,
   computeValidity,
   installValidityMixin,
+  isInputMutable,
   isValidEmail,
   isValidUrl,
+  ksSetInputBadInput,
   makeValidityState,
   willValidate,
 };

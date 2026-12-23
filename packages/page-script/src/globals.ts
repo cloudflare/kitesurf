@@ -1993,6 +1993,18 @@ export function installGlobals(
       }
       ksGlobal.EventTarget = built.EventTarget;
     }
+    for (const constructorName of [
+      "ToggleEvent",
+      "CommandEvent",
+      "FormDataEvent",
+      "PageSwapEvent",
+      "PageRevealEvent",
+      "ProgressEvent",
+      "MediaQueryList",
+      "MediaQueryListEvent",
+    ] as const satisfies readonly (keyof BuildDocumentResult)[]) {
+      if (built[constructorName]) ksGlobalByKey[constructorName] = built[constructorName];
+    }
     if (built.Observable) ksGlobalByKey.Observable = built.Observable;
     if (built.Observable && nativeEventTargetPrototype) {
       installNativeEventTargetWhen(nativeEventTargetPrototype, built.Observable);
@@ -2771,310 +2783,45 @@ export function installGlobals(
     }
     ksGlobal.Highlight = Highlight;
     ksGlobal.HighlightRegistry = HighlightRegistry;
-    ksGlobal.CSS.highlights = new HighlightRegistry();
+    cssNamespace.highlights = new HighlightRegistry();
     // WebIDL §3.7.3: namespace objects expose a non-writable, configurable @@toStringTag.
     // https://webidl.spec.whatwg.org/#es-namespaces
-    Object.defineProperty(ksGlobal.CSS, Symbol.toStringTag, {
+    Object.defineProperty(cssNamespace, Symbol.toStringTag, {
       value: "CSS",
       writable: false,
       enumerable: false,
       configurable: true,
     });
-    if (typeof globalThis.matchMedia !== "function") {
-      const MEDIA_QUERY_EM_REFERENCE_PX = 16;
-      const MEDIA_QUERY_PERCENT_SCALE = 100;
-      const MEDIA_QUERY_DPI_PER_DPPX = 96;
-      const MEDIA_QUERY_DPCM_PER_DPPX = 37.7953;
-      const mediaState = {
-        get width() {
-          return Number(globalThis.innerWidth) || DEFAULT_VIEWPORT_WIDTH_PX;
-        },
-        get height() {
-          return Number(globalThis.innerHeight) || DEFAULT_VIEWPORT_HEIGHT_PX;
-        },
-        get dpr() {
-          return Number(globalThis.devicePixelRatio) || 1;
-        },
-        get colorScheme(): "light" | "dark" | "no-preference" {
-          return state.darkColorScheme ? "dark" : "light";
-        },
-        reducedMotion: "no-preference" as "reduce" | "no-preference",
-        contrast: "no-preference" as "more" | "less" | "no-preference",
-        hover: "hover" as "hover" | "none",
-        pointer: "fine" as "fine" | "coarse" | "none",
-        displayMode: "browser" as string,
-        forcedColors: "none" as "active" | "none",
-        colorBits: 8,
-        mediaType: "screen" as "screen" | "print" | "all",
-      };
-
-      const parseLength = (valueText: string): number => {
-        const match = /^(-?\d+(?:\.\d+)?)\s*(px|em|rem|vw|vh|%)?$/.exec(valueText.trim());
-        if (!match) return NaN;
-        const numericValue = parseFloat(match[1]);
-        const unit = (match[2] || "px").toLowerCase();
-        switch (unit) {
-          case "px":
-            return numericValue;
-          case "em":
-          case "rem":
-            return numericValue * MEDIA_QUERY_EM_REFERENCE_PX;
-          case "vw":
-          case "%":
-            return (numericValue / MEDIA_QUERY_PERCENT_SCALE) * mediaState.width;
-          case "vh":
-            return (numericValue / MEDIA_QUERY_PERCENT_SCALE) * mediaState.height;
-          default:
-            return NaN;
-        }
-      };
-      const parseResolution = (valueText: string): number => {
-        const match = /^(\d+(?:\.\d+)?)\s*(dpi|dppx|dpcm)$/.exec(valueText.trim());
-        if (!match) return NaN;
-        const numericValue = parseFloat(match[1]);
-        const unit = match[2].toLowerCase();
-        if (unit === "dppx") return numericValue;
-        if (unit === "dpi") return numericValue / MEDIA_QUERY_DPI_PER_DPPX;
-        if (unit === "dpcm") return numericValue / MEDIA_QUERY_DPCM_PER_DPPX;
-        return NaN;
-      };
-
-      const evalFeature = (raw: string): boolean => {
-        const inner = raw.replace(/^\(/, "").replace(/\)$/, "").trim();
-        const colon = inner.indexOf(":");
-        const name = (colon === -1 ? inner : inner.slice(0, colon)).trim().toLowerCase();
-        const value =
-          colon === -1
-            ? ""
-            : inner
-                .slice(colon + 1)
-                .trim()
-                .toLowerCase();
-        const widthMatch = name.match(/^(min-|max-)?(device-)?width$/);
-        if (widthMatch) {
-          const requestedWidth = parseLength(value);
-          if (isNaN(requestedWidth)) return false;
-          if (name.startsWith("min-")) return mediaState.width >= requestedWidth;
-          if (name.startsWith("max-")) return mediaState.width <= requestedWidth;
-          return mediaState.width === requestedWidth;
-        }
-        const heightMatch = name.match(/^(min-|max-)?(device-)?height$/);
-        if (heightMatch) {
-          const requestedHeight = parseLength(value);
-          if (isNaN(requestedHeight)) return false;
-          if (name.startsWith("min-")) return mediaState.height >= requestedHeight;
-          if (name.startsWith("max-")) return mediaState.height <= requestedHeight;
-          return mediaState.height === requestedHeight;
-        }
-        if (name === "orientation") {
-          const portrait = mediaState.height >= mediaState.width;
-          return value === "portrait" ? portrait : value === "landscape" ? !portrait : false;
-        }
-        if (name === "prefers-color-scheme") {
-          return value === mediaState.colorScheme;
-        }
-        if (name === "prefers-reduced-motion") {
-          return value === mediaState.reducedMotion;
-        }
-        if (name === "prefers-contrast") {
-          return value === mediaState.contrast;
-        }
-        if (name === "hover" || name === "any-hover") {
-          return value === mediaState.hover;
-        }
-        if (name === "pointer" || name === "any-pointer") {
-          return value === mediaState.pointer;
-        }
-        if (/^(min-|max-)?resolution$/.test(name)) {
-          const resolution = parseResolution(value);
-          if (isNaN(resolution)) return false;
-          if (name.startsWith("min-")) return mediaState.dpr >= resolution;
-          if (name.startsWith("max-")) return mediaState.dpr <= resolution;
-          return mediaState.dpr === resolution;
-        }
-        if (name === "display-mode") return value === mediaState.displayMode;
-        if (name === "forced-colors") return value === mediaState.forcedColors;
-        if (/^(min-|max-)?color$/.test(name)) {
-          const colorBits = parseInt(value, 10);
-          if (isNaN(colorBits)) return mediaState.colorBits > 0;
-          if (name.startsWith("min-")) return mediaState.colorBits >= colorBits;
-          if (name.startsWith("max-")) return mediaState.colorBits <= colorBits;
-          return mediaState.colorBits === colorBits;
-        }
-        return false;
-      };
-
-      const evalMediaType = (mediaType: string): boolean => {
-        if (mediaType === "all") return true;
-        if (mediaType === mediaState.mediaType) return true;
-        return false;
-      };
-
-      const evalQuery = (querySource: string): boolean => {
-        let query = querySource.trim().toLowerCase();
-        if (!query) return true;
-        let negated = false;
-        if (query.startsWith("not ")) {
-          negated = true;
-          query = query.slice(4).trim();
-        } else if (query.startsWith("only ")) {
-          query = query.slice(5).trim();
-        }
-        const parts: string[] = [];
-        let depth = 0,
-          partStart = 0;
-        for (let i = 0; i < query.length; i++) {
-          const character = query[i];
-          if (character === "(") depth++;
-          else if (character === ")") depth--;
-          else if (depth === 0 && query.startsWith(" and ", i)) {
-            parts.push(query.slice(partStart, i).trim());
-            i += 4;
-            partStart = i + 1;
-          }
-        }
-        parts.push(query.slice(partStart).trim());
-
-        let result = true;
-        for (const part of parts) {
-          if (!part) continue;
-          if (part.startsWith("(") && part.endsWith(")")) {
-            if (!evalFeature(part)) {
-              result = false;
-              break;
-            }
-          } else {
-            if (!evalMediaType(part)) {
-              result = false;
-              break;
-            }
-          }
-        }
-        return negated ? !result : result;
-      };
-
-      const evalQueryList = (queryList: string): boolean => {
-        const queries: string[] = [];
-        let depth = 0,
-          partStart = 0;
-        for (let i = 0; i < queryList.length; i++) {
-          const character = queryList[i];
-          if (character === "(") depth++;
-          else if (character === ")") depth--;
-          else if (character === "," && depth === 0) {
-            queries.push(queryList.slice(partStart, i));
-            partStart = i + 1;
-          }
-        }
-        queries.push(queryList.slice(partStart));
-        for (const query of queries) if (evalQuery(query)) return true;
-        return false;
-      };
-
-      class MediaQueryList {
-        media: string;
-        onchange: any = null;
-        constructor(media: string) {
-          this.media = media;
-        }
-        get matches() {
-          return evalQueryList(this.media);
-        }
-        addEventListener() {}
-        removeEventListener() {}
-        addListener() {}
-        removeListener() {}
-        dispatchEvent() {
-          return false;
-        }
-        get [Symbol.toStringTag]() {
-          return "MediaQueryList";
-        }
-      }
-      ksGlobal.MediaQueryList = MediaQueryList;
-      globalThis.matchMedia = (query: any) => {
-        return new MediaQueryList(String(query || ""));
-      };
+    if (
+      typeof globalThis.matchMedia !== "function" &&
+      typeof built.createMatchMedia === "function"
+    ) {
+      const matchMediaCtrl = built.createMatchMedia({
+        getWidth: () => Number(globalThis.innerWidth) || DEFAULT_VIEWPORT_WIDTH_PX,
+        getHeight: () => Number(globalThis.innerHeight) || DEFAULT_VIEWPORT_HEIGHT_PX,
+        getDpr: () => Number(globalThis.devicePixelRatio) || 1,
+        getColorScheme: () => (state.darkColorScheme ? "dark" : "light"),
+        getMediaType: () => "screen",
+      });
+      globalThis.matchMedia = matchMediaCtrl.matchMedia as typeof globalThis.matchMedia;
     }
-    if (typeof globalThis.MediaQueryListEvent !== "function") {
-      const EventBase = ksGlobal.Event;
-      class MediaQueryListEvent extends EventBase {
-        media: string;
-        matches: boolean;
-        constructor(type: string, init: any = {}) {
-          super(type, init);
-          this.media = String(init.media ?? "");
-          this.matches = Boolean(init.matches);
-        }
-      }
-      ksGlobal.MediaQueryListEvent = MediaQueryListEvent;
-    }
-    if (typeof globalThis.HTMLElement === "function") {
+    if (
+      typeof globalThis.HTMLElement === "function" &&
+      typeof built.wrapHtmlElementConstructor === "function"
+    ) {
       const Base = globalThis.HTMLElement;
-      const upgradeTargets: Array<{ target: any; consumed: boolean }> = [];
+      const ElementCtor = globalThis.Element;
       const htmlInterfaces: readonly unknown[] = Object.values(built.htmlElementInterfaces ?? {});
-      const shimElementClasses = new WeakSet<object>(
-        htmlInterfaces.filter((cls): cls is object => typeof cls === "function"),
-      );
-      const Patched = class extends Base {
-        constructor(...args: unknown[]) {
-          if (shimElementClasses.has(new.target)) {
-            super(...args);
-            return;
-          }
-          const frame = upgradeTargets[upgradeTargets.length - 1];
-          if (frame && !frame.consumed) {
-            frame.consumed = true;
-            Object.setPrototypeOf(frame.target, new.target.prototype);
-            return frame.target;
-          }
-          const tag = ctorTagNames.get(new.target);
-          const mint = ksInternals.createElementNoUpgrade;
-          if (tag && typeof mint === "function") {
-            const element = mint(tag);
-            if (element) {
-              Object.setPrototypeOf(element, new.target.prototype);
-              return element;
-            }
-          }
-          super(-1, { nodeType: 1, nodeName: "DIV", localName: "div" });
-        }
-      };
-      Object.defineProperty(Patched, "_upgradeTarget", {
-        get() {
-          return upgradeTargets[upgradeTargets.length - 1]?.target ?? null;
-        },
-        set(value) {
-          if (value == null) upgradeTargets.pop();
-          else upgradeTargets.push({ target: value, consumed: false });
-        },
-        configurable: true,
-      });
-      Object.defineProperty(Patched, "name", {
-        value: "HTMLElement",
-        writable: false,
-        enumerable: false,
-        configurable: true,
-      });
-      Object.defineProperty(Patched, Symbol.hasInstance, {
-        value: function (this: unknown, v: unknown) {
-          if (v == null) return false;
-          if (this !== Patched) {
-            return Reflect.apply(Function.prototype[Symbol.hasInstance], this, [v]);
-          }
-          return Base.prototype.isPrototypeOf(v);
-        },
-        configurable: true,
+      const Patched = built.wrapHtmlElementConstructor(Base, ElementCtor, {
+        htmlInterfaces,
+        ctorTagNames,
+        createElementNoUpgrade: () =>
+          typeof ksInternals.createElementNoUpgrade === "function"
+            ? (tag: string) => ksInternals.createElementNoUpgrade!(tag) as object | null
+            : undefined,
       });
       copyHandlerAccessors(Patched.prototype, handlerNames("all"));
-      for (const cls of htmlInterfaces) {
-        if (typeof cls !== "function") continue;
-        if (Object.getPrototypeOf(cls) === Base) Object.setPrototypeOf(cls, Patched);
-        if (Object.getPrototypeOf(cls.prototype) === Base.prototype) {
-          Object.setPrototypeOf(cls.prototype, Patched.prototype);
-        }
-      }
-      globalThis.HTMLElement = Patched;
+      globalThis.HTMLElement = Patched as typeof globalThis.HTMLElement;
     }
     if (typeof globalThis.customElements !== "object") {
       const registry = new Map();
@@ -5758,6 +5505,14 @@ export function installGlobals(
       "DOMMatrix",
       "DOMMatrixReadOnly",
       "WebKitCSSMatrix",
+      "ToggleEvent",
+      "CommandEvent",
+      "FormDataEvent",
+      "PageSwapEvent",
+      "PageRevealEvent",
+      "ProgressEvent",
+      "MediaQueryList",
+      "MediaQueryListEvent",
       "CSSStyleSheet",
       "CSSStyleDeclaration",
       "CSSRule",
@@ -5836,6 +5591,7 @@ export function installGlobals(
     delete globalThis.HTMLElement;
     delete globalThis.Node;
     delete ksGlobalByKey.EventTarget;
+    delete ksGlobalByKey.CloseWatcher;
     delete ksGlobalByKey.Observable;
     delete ksGlobalByKey.Subscriber;
     delete globalThis.getComputedStyle;

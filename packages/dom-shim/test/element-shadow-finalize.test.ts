@@ -12,6 +12,23 @@ function buildMinimalDocument(): void {
   const dom = {
     documentNodeId: () => 0,
     startupScan: () => ({ namedIds: [], shadowTemplates: [] }),
+    shadowRootId: () => -1,
+    shadowHostId: () => -1,
+    containingShadowRootId: () => -1,
+    assignedSlotOf: () => -1,
+    // Node 1 is the test element, connected to the document at node 0 and focusable.
+    parentId: (id: number) => (id === 1 ? 0 : -1),
+    childIds: () => [],
+    childCount: () => 0,
+    childIdAt: () => -1,
+    elementChildIds: () => new Uint32Array(0),
+    attributeList: (id: number) => ({
+      attributes: id === 1 ? ["tabindex", "0"] : [],
+      attributeNamespaces: [],
+    }),
+    nodeInfo: () => null,
+    setAttribute: () => false,
+    removeAttribute: () => false,
   } as unknown as Parameters<typeof buildDocument>[0];
   buildDocument(dom, { pageUrl: "https://example.test/", initialCookieString: "" });
 }

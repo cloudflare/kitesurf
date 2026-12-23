@@ -113,6 +113,8 @@ export const EXTRA_EVENT_HANDLERS = [
   "onanimationstart",
   "onfocusin",
   "onfocusout",
+  "onfullscreenchange",
+  "onfullscreenerror",
   "onpointercancel",
   "onpointerdown",
   "onpointerenter",

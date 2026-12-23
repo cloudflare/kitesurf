@@ -6,20 +6,24 @@
 
 import type * as Idl from "../../idl/types.generated.js";
 import { makeHtmlCollection } from "../../state.js";
+import type { HtmlCollectionCls } from "../../collections.js";
 import { resolveFormOwner, formListedDescendants } from "./listed.js";
 import { installValidityMixin, type ValidityMember } from "./validity.js";
 import { HTMLElement } from "../html-element.js";
 import type { HTMLFormElement } from "./form.js";
 
+// HTML §4.10.16: elements is the same live HTMLCollection on every read.
+const elementsCollections = new WeakMap<object, HtmlCollectionCls>();
+
 interface HTMLFieldSetElement extends Pick<Idl.HTMLFieldSetElement, ValidityMember> {}
 class HTMLFieldSetElement extends HTMLElement implements Idl.HTMLFieldSetElement {
-  get type() {
+  override get type() {
     return "fieldset";
   }
-  get disabled() {
+  override get disabled() {
     return this.hasAttribute("disabled");
   }
-  set disabled(v) {
+  override set disabled(v) {
     if (v) this.setAttribute("disabled", "");
     else this.removeAttribute("disabled");
   }
@@ -29,16 +33,21 @@ class HTMLFieldSetElement extends HTMLElement implements Idl.HTMLFieldSetElement
   set name(v) {
     this.setAttribute("name", String(v));
   }
-  get form(): HTMLFormElement | null {
+  override get form(): HTMLFormElement | null {
     return resolveFormOwner(this);
   }
   get elements() {
-    return makeHtmlCollection(() => formListedDescendants(this));
+    const cached = elementsCollections.get(this);
+    if (cached) return cached;
+    // Every listed descendant, including controls in a <legend> and in nested fieldsets.
+    const coll = makeHtmlCollection(() => formListedDescendants(this));
+    elementsCollections.set(this, coll);
+    return coll;
   }
 }
 interface HTMLLegendElement extends Pick<Idl.HTMLLegendElement, "align"> {}
 class HTMLLegendElement extends HTMLElement implements Idl.HTMLLegendElement {
-  get form() {
+  override get form() {
     const parent = this.parentNode;
     if (parent && parent instanceof HTMLFieldSetElement) {
       return parent.form;

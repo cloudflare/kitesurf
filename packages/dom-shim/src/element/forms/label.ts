@@ -6,8 +6,9 @@
 
 import type * as Idl from "../../idl/types.generated.js";
 import { isLabelable } from "./labelable.js";
-import { elementWithIdInTree } from "../html-tag.js";
+import { elementWithIdInTree, isHtmlTag } from "../html-tag.js";
 import { HTMLElement } from "../html-element.js";
+import type { HTMLFormElement } from "./form.js";
 
 // https://html.spec.whatwg.org/#the-label-element: without a `for` attribute the labelled
 // control is the first labelable element in the label's subtree, in tree order.
@@ -22,10 +23,10 @@ function firstLabelableDescendant(label: HTMLLabelElement): HTMLElement | null {
 }
 
 class HTMLLabelElement extends HTMLElement implements Idl.HTMLLabelElement {
-  get htmlFor() {
+  override get htmlFor() {
     return this.getAttribute("for") || "";
   }
-  set htmlFor(v) {
+  override set htmlFor(v) {
     this.setAttribute("for", String(v));
   }
   get control() {
@@ -38,9 +39,12 @@ class HTMLLabelElement extends HTMLElement implements Idl.HTMLLabelElement {
     const el = elementWithIdInTree(this, forId);
     return isLabelable(el) ? el : null;
   }
-  get form() {
-    const c = this.control;
-    return c ? c.form : null;
+  override get form(): HTMLFormElement | null {
+    const control = this.control;
+    if (!control) return null;
+    // <progress> and <meter> are labelable but not form-associated: they have no form property.
+    const owner: unknown = Reflect.get(control, "form");
+    return isHtmlTag(owner, "form") ? (owner as HTMLFormElement) : null;
   }
 }
 

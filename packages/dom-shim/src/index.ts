@@ -30,6 +30,7 @@ import {
   setReadyState,
   setCookieString,
   fastpathMarkSpecial,
+  registerNamedDocumentResetHook,
 } from "./state.js";
 import { elementAttributes } from "./element/element.js";
 import {
@@ -90,6 +91,21 @@ import {
   MEDIA_IDL_INTERFACES,
   SVG_ELEMENT_INTERFACES,
   SVG_TYPES,
+  HTMLInputElement,
+  getTopModalDialog,
+  setFocusContextHooks,
+  setToggleEventConstructor,
+  setFormDataEventConstructor,
+  markSelectPresent,
+  onSelectTreeMutation,
+  uncheckSiblingRadios,
+  onDetailsInserted,
+  onNodeDisconnectedForPopover,
+  onNodeDisconnectedForDialog,
+  pruneDisconnectedPopovers,
+  pruneDisconnectedDialogs,
+  registerElementClickHook,
+  wrapHtmlElementConstructor,
   runCloneSteps,
   runCloneStepsDeep,
   parseFragmentInContext,
@@ -106,6 +122,22 @@ import {
 import { installTextEncodingShims } from "./text-encoding.js";
 import { activateLabel, fireChangeOnFocusLoss } from "./element/element.js";
 import { installCoreDomIdlGaps } from "./xml-dom-nodes.js";
+import {
+  CloseWatcher,
+  notifyCloseWatcherUserActivation,
+  processCloseWatcherCloseRequest,
+  resetCloseWatcherManager,
+} from "./close-watcher.js";
+import { KsFormDataEvent } from "./form-data.js";
+import { createDragClipboardCompat } from "./events/drag-clipboard-compat.js";
+import {
+  getEffectivePointerCaptureTarget,
+  onNodeDisconnected,
+  resetPointerCapture,
+  setPointerCaptureDispatcher,
+} from "./events/pointer-capture-live.js";
+import { invokeButtonCommand } from "./element/forms/button.js";
+import { installFocusManagement } from "./focus-management.js";
 import { VTTCue } from "./element/media.js";
 import {
   MEDIA_QUERY_CSSOM_INTERFACES,
@@ -179,7 +211,14 @@ import {
   KsPageTransitionEvent,
   KsTransitionEvent,
   KsAnimationEvent,
-  KsBeforeUnloadEvent,
+  KsBeforeUnloadEventInterface,
+  KsToggleEvent,
+  KsCommandEvent,
+  KsPageSwapEvent,
+  KsPageRevealEvent,
+  KsProgressEvent,
+  installDeviceEventHandlers,
+  setPointerEventSecureContext,
   KsDeviceMotionEvent,
   KsDeviceMotionEventAcceleration,
   KsDeviceMotionEventRotationRate,
@@ -319,8 +358,11 @@ const isFormOwnMember = (name: string): boolean => {
 const isArrayIndex = (name: string): boolean =>
   /^(?:0|[1-9]\d*)$/.test(name) && Number(name) < 4294967295;
 
+let buttonCommandHookRegistered = false;
+
 const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocumentOpts) {
   initState(dom, opts.pageUrl, opts.initialCookieString, opts);
+  resetCloseWatcherManager();
   installDetachedWrapperHooks(dom);
   installCurrentScriptHook();
   const getCurrentUrl =
@@ -610,6 +652,26 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     createDocumentTimeline: () => new KsDocumentTimeline(),
   });
   installTreeMutationHooks(dom, nodeFor);
+  setPointerEventSecureContext(true);
+  setPointerCaptureDispatcher(dispatchTrustedEvent);
+  registerNamedDocumentResetHook("livePointerCapture", resetPointerCapture);
+  if (!buttonCommandHookRegistered) {
+    buttonCommandHookRegistered = true;
+    registerElementClickHook((el) => {
+      invokeButtonCommand(el);
+    });
+  }
+  const focusHooks = { getActiveModalDialog: () => getTopModalDialog() };
+  setFocusContextHooks(focusHooks);
+  installFocusManagement({
+    HTMLElementProto: HTMLElement.prototype,
+    SVGElementProto: SVG_ELEMENT_INTERFACES.SVGElement.prototype,
+    DocumentProto: DocumentImpl.prototype,
+    ShadowRootProto: ShadowRootImpl.prototype,
+    getActiveElement: () => activeElement,
+  });
+  setFormDataEventConstructor(KsFormDataEvent);
+  setToggleEventConstructor(KsToggleEvent);
   linkModernCssRuleParents({
     CSSRule: CSSRuleInterface,
     CSSGroupingRule: CSSOM_GLOBALS.CSSGroupingRule,
@@ -766,6 +828,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   );
   finalizeGeometryInterfaces();
   finalizeElementInternalsInterfaces();
+  const touchDataTransferCompat = createDragClipboardCompat(KsDragEvent);
 
   const bag = {
     document,
@@ -802,22 +865,33 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     AnimationPlaybackEvent: KsAnimationPlaybackEvent,
     ErrorEvent: KsErrorEvent,
     PromiseRejectionEvent: KsPromiseRejectionEvent,
-    BeforeUnloadEvent: KsBeforeUnloadEvent,
+    BeforeUnloadEvent: KsBeforeUnloadEventInterface,
     DeviceMotionEvent: KsDeviceMotionEvent,
     DeviceMotionEventAcceleration: KsDeviceMotionEventAcceleration,
     DeviceMotionEventRotationRate: KsDeviceMotionEventRotationRate,
     DeviceOrientationEvent: KsDeviceOrientationEvent,
-    DragEvent: KsDragEvent,
+    DragEvent: touchDataTransferCompat.DragEvent,
+    DataTransfer: touchDataTransferCompat.DataTransfer,
+    DataTransferItem: touchDataTransferCompat.DataTransferItem,
+    DataTransferItemList: touchDataTransferCompat.DataTransferItemList,
+    ClipboardEvent: touchDataTransferCompat.ClipboardEvent,
     MessageEvent: KsMessageEvent,
     StorageEvent: KsStorageEvent,
     ToolActivatedEvent: KsToolActivatedEvent,
     ToolCancelEvent: KsToolCancelEvent,
     TextEvent: KsTextEvent,
     TouchEvent: KsTouchEvent,
+    ToggleEvent: KsToggleEvent,
+    CommandEvent: KsCommandEvent,
+    FormDataEvent: KsFormDataEvent,
+    PageSwapEvent: KsPageSwapEvent,
+    PageRevealEvent: KsPageRevealEvent,
+    ProgressEvent: KsProgressEvent,
     Element,
     HTMLElement,
     ...HTML_ELEMENT_INTERFACES,
     htmlElementInterfaces: HTML_ELEMENT_INTERFACES,
+    wrapHtmlElementConstructor,
     ...SVG_ELEMENT_INTERFACES,
     svgElementInterfaces: SVG_ELEMENT_INTERFACES,
     svgTypes: SVG_TYPES,
@@ -825,6 +899,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     VTTCue,
     Node: NodeBase,
     EventTarget: KsEventTarget,
+    CloseWatcher,
     Observable,
     Subscriber,
     Text: TextNode,
@@ -917,6 +992,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       return out;
     },
     __ks_dispatchTrustedEvent: dispatchTrustedEvent,
+    getEffectivePointerCaptureTarget,
+    __ks_notifyUserActivation: notifyCloseWatcherUserActivation,
+    __ks_processCloseRequest: processCloseWatcherCloseRequest,
     __ks_activateLabel: activateLabel,
     __ks_commitTextChange: (target: unknown) => {
       if (target instanceof Element) fireChangeOnFocusLoss(target);
@@ -930,6 +1008,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     installCssNamespace,
     cssEscape,
     registerProperty: createRegisterProperty(),
+    installDeviceEventHandlers,
   };
 
   finalizeGeneratedInterfaces(bag, CSS_TYPED_OM_WEBIDL);
@@ -964,22 +1043,48 @@ export function installTreeMutationHooks(
 ): void {
   const onChildElementInserted = (child: NodeBase) => {
     if (!(child instanceof Element)) return;
-    if (child.localName === "img") onImageInserted(child);
+    const tag = child.localName;
+    if (tag === "details") onDetailsInserted(child);
+    else if (tag === "img") onImageInserted(child);
+  };
+  const onMovedState = (oldParent: NodeBase, child: NodeBase) => {
+    onSelectTreeMutation(oldParent);
+    const radios: HTMLInputElement[] = child instanceof HTMLInputElement ? [child] : [];
+    for (const id of dom.querySelectorAllInSubtree(child._id, "input[type=radio]")) {
+      const input = nodeFor(id);
+      if (input instanceof HTMLInputElement) radios.push(input);
+    }
+    for (const input of radios) {
+      const name = input.getAttribute("name");
+      if (name && input.checked) uncheckSiblingRadios(input, name);
+    }
   };
   registerTreeMutationHooks({
-    onInsert: (_parent, child) => {
+    onInsert: (parent, child) => {
       onChildElementInserted(child);
+      onSelectTreeMutation(parent, child);
     },
-    onInsertBatch: (_parent, children) => {
+    onInsertBatch: (parent, children) => {
       for (const child of children) onChildElementInserted(child);
+      onSelectTreeMutation(parent, children);
     },
-    onRemove: () => {},
+    onRemove: (parent, child) => {
+      onNodeDisconnectedForPopover(child);
+      onNodeDisconnectedForDialog(child);
+      onNodeDisconnected(child);
+      onSelectTreeMutation(parent);
+    },
+    onMove: (oldParent, _newParent, child) => onMovedState(oldParent, child),
     onAdopt: (node) => {
       if (node instanceof Element && node.localName === "img") {
         onImageInserted(node);
       }
     },
-    onChildrenReplaced: () => {},
+    onChildrenReplaced: (_parent, htmlText) => {
+      pruneDisconnectedPopovers();
+      pruneDisconnectedDialogs();
+      if (/select/i.test(htmlText)) markSelectPresent();
+    },
   });
 }
 

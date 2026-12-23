@@ -1018,6 +1018,20 @@ function ensureTemplateContent(templateId: number): DocumentFragmentImpl {
   }
   return frag;
 }
+function copyTemplateContent(
+  srcId: number,
+  dstId: number,
+  cloneChild: (child: NodeBase) => ReturnType<NodeBase["cloneNode"]>,
+  onlyIfSettled = false,
+): void {
+  const srcFrag = onlyIfSettled ? templateContentFragment.get(srcId) : ensureTemplateContent(srcId);
+  if (!srcFrag) return;
+  const dstFrag = ensureTemplateContent(dstId);
+  for (const child of srcFrag.childNodes) {
+    const cloned = cloneChild(child);
+    if (cloned && "_id" in cloned) dstFrag.appendChild(cloned);
+  }
+}
 // The parser leaves a template's content under the element until the first .content read moves
 // it out; do that first, so a node inserted into the element stays the element's own child.
 function settleTemplateContent(parent: NodeBase): void {
@@ -2998,6 +3012,7 @@ export {
   assertCanHaveChildren,
   isTemplateElement,
   ensureTemplateContent,
+  copyTemplateContent,
   locateNamespace,
   isEqualNode,
   compareDocumentPosition,

@@ -33,11 +33,37 @@ import {
   installValidityMixin,
 } from "./forms/validity.js";
 import { isLabelable, labelsForControl } from "./forms/labelable.js";
-import "./forms/submission.js";
+import { setFormDataEventConstructor } from "./forms/submission.js";
 import { notifyImageResults, notifyStylesheetResults, onImageInserted } from "./load-events.js";
-import { Element, parseFragmentInContext } from "./element.js";
+import {
+  Element,
+  parseFragmentInContext,
+  registerElementClickHook,
+  setFocusContextHooks,
+} from "./element.js";
 import "./dialog.js";
-import { HTMLElement, defineHTMLClass, InternalElementCtorToken } from "./html-element.js";
+import {
+  getTopModalDialog,
+  onDialogLightDismissClick,
+  onNodeDisconnectedForDialog,
+  pruneDisconnectedDialogs,
+  setToggleEventConstructor,
+} from "./dialog.js";
+import {
+  invokePopoverTarget,
+  onNodeDisconnectedForPopover,
+  popoverLightDismissOnClick,
+  pruneDisconnectedPopovers,
+} from "./popover.js";
+import { activateSummaryIfNeeded, onDetailsInserted } from "./details.js";
+import { markSelectPresent, onSelectTreeMutation } from "./forms/select-options.js";
+import {
+  HTMLElement,
+  HTMLSelectedContentElement,
+  wrapHtmlElementConstructor,
+  defineHTMLClass,
+  InternalElementCtorToken,
+} from "./html-element.js";
 import { HTMLInputElement } from "./forms/input.js";
 import { HTMLTextAreaElement } from "./forms/textarea.js";
 import { HTMLSelectElement, HTMLOptionElement, HTMLOptGroupElement } from "./forms/select.js";
@@ -242,6 +268,7 @@ export const HTML_ELEMENT_INTERFACES = {
   HTMLFrameElement,
   HTMLFrameSetElement,
   HTMLMarqueeElement,
+  HTMLSelectedContentElement,
   HTMLUnknownElement,
 } as const;
 
@@ -318,4 +345,23 @@ export {
   getHTMLOf,
   setHTMLUnsafeOn,
   parseFragmentInContext,
+  setToggleEventConstructor,
+  setFormDataEventConstructor,
+  markSelectPresent,
+  onSelectTreeMutation,
+  onDetailsInserted,
+  onNodeDisconnectedForPopover,
+  onNodeDisconnectedForDialog,
+  pruneDisconnectedPopovers,
+  pruneDisconnectedDialogs,
+  registerElementClickHook,
+  setFocusContextHooks,
+  getTopModalDialog,
+  wrapHtmlElementConstructor,
+  HTMLSelectedContentElement,
 };
+
+registerElementClickHook(activateSummaryIfNeeded);
+registerElementClickHook(invokePopoverTarget);
+registerElementClickHook(popoverLightDismissOnClick);
+registerElementClickHook(onDialogLightDismissClick);

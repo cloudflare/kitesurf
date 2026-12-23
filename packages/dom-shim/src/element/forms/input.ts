@@ -51,13 +51,30 @@ import {
   installSelectionMixin,
   type SelectionMember,
 } from "./selection.js";
-import { installValidityMixin, type ValidityMember } from "./validity.js";
+import {
+  installValidityMixin,
+  isInputMutable,
+  ksSetInputBadInput,
+  type ValidityMember,
+} from "./validity.js";
 import { labelsForControl } from "./labelable.js";
 import { elementWithIdInTree } from "../html-tag.js";
 import { activationBehavior, attributeChangeSteps, editedSinceFocus } from "../element.js";
 import { HTMLElement } from "../html-element.js";
 import { HTMLDataListElement } from "../html-classes.js";
+import { getInternalState } from "../../internal-state.js";
 import type { HTMLFormElement } from "./form.js";
+
+// page-script installs the user-activation tracker on the shared internal state; a bare
+// harness never does, so a missing hook reads as "no activation".
+function callActivationHook(name: string): boolean {
+  try {
+    const hook: unknown = Reflect.get(getInternalState(), name);
+    return typeof hook === "function" && Reflect.apply(hook, undefined, []) === true;
+  } catch {
+    return false;
+  }
+}
 
 interface HTMLInputElement extends Pick<
   Idl.HTMLInputElement,
@@ -89,31 +106,30 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
   stepDown(n?: number): void {
     ksApplyStep(this, -ksStepArg(arguments.length ? n : 1));
   }
-  showPicker() {
-    const t = inputTypeOf(this);
-    const applicable = new Set([
-      "date",
-      "month",
-      "week",
-      "time",
-      "datetime-local",
-      "color",
-      "file",
-    ]);
-    if (!applicable.has(t)) {
+  showPicker(): void {
+    // The mutability check runs first, so an immutable control never consumes activation.
+    if (!isInputMutable(this, inputTypeOf(this))) {
       throw new DOMException(
-        "showPicker: not supported on input[type=" + t + "]",
+        "Failed to execute 'showPicker' on 'HTMLInputElement': HTMLInputElement::showPicker() cannot be used on immutable controls.",
         "InvalidStateError",
       );
     }
+    if (!callActivationHook("hasTransientUserActivation")) {
+      throw new DOMException(
+        "Failed to execute 'showPicker' on 'HTMLInputElement': HTMLInputElement::showPicker() requires a user gesture.",
+        "NotAllowedError",
+      );
+    }
+    callActivationHook("consumeTransientUserActivation");
+    // The picker is a no-op here, and it must not move focus.
   }
-  get type() {
+  override get type() {
     return inputTypeOf(this);
   }
-  set type(v) {
+  override set type(v) {
     this.setAttribute("type", String(v));
   }
-  get value() {
+  override get value() {
     const s = inputStateOf(this);
     const t = inputTypeOf(this);
     const mode = inputValueMode(t);
@@ -126,11 +142,11 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     if (mode === "default/on") return attr == null ? "on" : attr;
     const files = fileInputFiles.get(this._id);
     if (files && files.length > 0) {
-      return "C:\\fakepath\\" + (files[0].name || "");
+      return "C:\\fakepath\\" + (files[0]?.name || "");
     }
     return "";
   }
-  set value(v) {
+  override set value(v) {
     const s = inputStateOf(this);
     const t = inputTypeOf(this);
     const mode = inputValueMode(t);
@@ -142,35 +158,32 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
           "InvalidStateError",
         );
       }
+      // setInputFiles drops any assigned FileList, so .files reflects the cleared selection.
       setInputFiles(this._id, []);
       s.valueDirty = true;
       s.value = "";
+      ksSetInputBadInput(this, false);
       return;
     }
     if (mode === "default" || mode === "default/on") {
       this.setAttribute("value", str);
       return;
     }
-    if (s.defaultValueAttr === undefined) {
-      s.defaultValueAttr = this.getAttribute("value") ?? "";
-    }
     const beforeValue = this.value;
     s.valueDirty = true;
     s.value = ksSanitizeInputValue(this, str);
+    // A programmatic write never carries the user's unparsable text.
+    ksSetInputBadInput(this, false);
     ksPushInputText(this, s.value);
     if (supportsSelection(this) && s.value !== beforeValue) {
       ksCollapseSelectionToEnd(this);
     }
   }
-  get defaultValue() {
-    const s = inputState.get(this._id);
-    if (s && s.defaultValueAttr !== undefined) return s.defaultValueAttr;
-    return this.getAttribute("value") || "";
+  get defaultValue(): string {
+    return this.getAttribute("value") ?? "";
   }
-  set defaultValue(v) {
-    const str = String(v);
-    this.setAttribute("value", str);
-    inputStateOf(this).defaultValueAttr = str;
+  set defaultValue(v: string) {
+    this.setAttribute("value", String(v));
   }
   ksMarkUserEdited(): void {
     inputStateOf(this).userEdited = true;
@@ -180,12 +193,19 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
   __ksMarkUserEdited(): void {
     this.ksMarkUserEdited();
   }
-  get checked() {
+  // PageScript records user-entered text that does not parse as a value, such as "1.e".
+  ksSetUserBadInput(flag: boolean): void {
+    ksSetInputBadInput(this, flag);
+  }
+  __ksSetBadInput(flag: boolean): void {
+    this.ksSetUserBadInput(flag);
+  }
+  override get checked() {
     const s = inputStateOf(this);
     if (s.checkedDirty) return s.checked;
     return this.hasAttribute("checked");
   }
-  set checked(v) {
+  override set checked(v) {
     const s = inputStateOf(this);
     const bool = !!v;
     if (s.checkedDirty && s.checked === bool) return;
@@ -224,10 +244,10 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
   set name(v) {
     this.setAttribute("name", String(v));
   }
-  get placeholder() {
+  override get placeholder() {
     return this.getAttribute("placeholder") || "";
   }
-  set placeholder(v) {
+  override set placeholder(v) {
     this.setAttribute("placeholder", String(v));
   }
   get autocomplete() {
@@ -267,10 +287,10 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     if (v) this.setAttribute("required", "");
     else this.removeAttribute("required");
   }
-  get disabled() {
+  override get disabled() {
     return this.hasAttribute("disabled");
   }
-  set disabled(v) {
+  override set disabled(v) {
     if (v) this.setAttribute("disabled", "");
     else this.removeAttribute("disabled");
   }
@@ -281,10 +301,10 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     if (v) this.setAttribute("readonly", "");
     else this.removeAttribute("readonly");
   }
-  get autofocus() {
+  override get autofocus() {
     return this.hasAttribute("autofocus");
   }
-  set autofocus(v) {
+  override set autofocus(v) {
     if (v) this.setAttribute("autofocus", "");
     else this.removeAttribute("autofocus");
   }
@@ -366,7 +386,7 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     const s = valueAsDateToString(t, v);
     this.value = s == null ? "" : s;
   }
-  get form(): HTMLFormElement | null {
+  override get form(): HTMLFormElement | null {
     return resolveFormOwner(this);
   }
   get list() {
@@ -397,14 +417,19 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     setInputFileList(this._id, v);
     bumpMutationSeq();
   }
-  select() {
+  override select() {
     /* no-op stub */
   }
-  setSelectionRange(_start: number, _end: number, _dir?: string) {
+  override setSelectionRange(_start: number, _end: number, _dir?: string) {
     /* no-op stub */
   }
-  [attributeChangeSteps](localName: string, value: string | null): void {
+  override [attributeChangeSteps](localName: string, value: string | null): void {
     super[attributeChangeSteps](localName, value);
+    if (localName === "type") {
+      // The user's text was typed for the old type, so it cannot stay bad input.
+      ksSetInputBadInput(this, false);
+      return;
+    }
     if (localName !== "checked") return;
     // If script has not changed the checked state, the checked attribute sets it.
     // https://html.spec.whatwg.org/#attr-input-checked
@@ -420,7 +445,7 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
       if (name) uncheckSiblingRadios(this, name);
     }
   }
-  [activationBehavior](): void {
+  override [activationBehavior](): void {
     const type = inputTypeOf(this);
     if (type === "submit" || type === "image") activateFormButton(this, "submit");
     else if (type === "reset") activateFormButton(this, "reset");

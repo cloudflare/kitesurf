@@ -87,6 +87,10 @@ export interface PageScriptState {
   getActiveElement: () => ShimElement | null;
   drainCdpMutationsRaw: () => RawCdpMutation[];
   dispatchTrustedEvent: (target: ShimNode, event: unknown) => boolean;
+  // CloseWatcher hooks from the built document: user interaction opens a new group, and an
+  // unhandled Esc keydown asks the document's manager to run a close request.
+  notifyCloseWatcherUserActivation: () => void;
+  processCloseWatcherCloseRequest: () => void;
   notifyImageResults: (nodeIds: Iterable<number>, ok: boolean) => void;
 
   notifyStylesheetResults: (url: string, ok: boolean) => void;
@@ -178,6 +182,8 @@ export const state: PageScriptState = {
   getActiveElement: () => null,
   drainCdpMutationsRaw: () => [],
   dispatchTrustedEvent: (target, event) => target.dispatchEvent(event),
+  notifyCloseWatcherUserActivation: () => {},
+  processCloseWatcherCloseRequest: () => {},
   notifyImageResults: () => {},
   notifyStylesheetResults: () => {},
 
