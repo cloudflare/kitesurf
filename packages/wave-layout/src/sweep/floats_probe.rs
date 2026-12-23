@@ -15,7 +15,7 @@ use crate::box_tree::BoxKind;
 use crate::context::MarginStrut;
 use crate::fragment::FragmentTree;
 use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, WritingMode};
-use crate::style_extract::{BoxStyle, FloatSide, PositionKind};
+use crate::style_extract::{BoxStyle, FloatSide, LengthPctAuto, PositionKind};
 use crate::{BoxId, FragmentId, LayoutEngine};
 
 const MAX_LISTED: usize = 8;
@@ -37,6 +37,8 @@ struct Counts {
 struct Report {
     floats: Counts,
     cleared: Counts,
+    bands: Counts,
+    lines: Counts,
     differences: Vec<String>,
 }
 
@@ -77,9 +79,11 @@ impl Report {
             )
         };
         format!(
-            "{{\"floats\":{},\"cleared\":{},\"differences\":{:?}}}",
+            "{{\"floats\":{},\"cleared\":{},\"bands\":{},\"lines\":{},\"differences\":{:?}}}",
             counts(&self.floats),
             counts(&self.cleared),
+            counts(&self.bands),
+            counts(&self.lines),
             self.differences
         )
     }
@@ -338,6 +342,52 @@ impl<'a> Walk<'a> {
                     cleared,
                     old_y_bfc
                 ));
+            }
+        }
+        if is_bfc && !ctx.floats.is_empty() {
+            let start = if clears {
+                ctx.floats.clearance(style, pre_y_bfc)
+            } else {
+                pre_y_bfc
+            };
+            let start_margin = match parent_style.direction {
+                Direction::Ltr => margin.left,
+                Direction::Rtl => margin.right,
+            };
+            let end_margin = match parent_style.direction {
+                Direction::Ltr => margin.right,
+                Direction::Rtl => margin.left,
+            };
+            self.report.bands.ask();
+            let (by, ls, le) = ctx.floats.band_for_block(
+                start,
+                rect.width,
+                rect.height,
+                (start_margin, end_margin),
+            );
+            let auto_margins = matches!(style.margin[1], LengthPctAuto::Auto)
+                || matches!(style.margin[3], LengthPctAuto::Auto);
+            let shift_x = match parent_style.direction {
+                Direction::Ltr => used.shift.0,
+                Direction::Rtl => -used.shift.0,
+            };
+            let equal_y = bits(by, old_y_bfc);
+            let equal_x = auto_margins || bits(ls, local_x - shift_x);
+            let equal = equal_y && equal_x;
+            self.report.bands.finish(equal);
+            if !equal {
+                self.report.note(format!(
+                    "band {} node {:?} at ({by} {ls} {le}) instead of ({old_y_bfc} {})",
+                    id.index(),
+                    node.node_id,
+                    local_x - shift_x
+                ));
+            }
+            if !auto_margins {
+                self.report.lines.ask();
+                let (left, right) = ctx.floats.band(by, rect.height);
+                let equal_line = bits(left, ls) && bits(right, le);
+                self.report.lines.finish(equal_line);
             }
         }
         let all = self.old.fragments.collapsed_margin(frag);

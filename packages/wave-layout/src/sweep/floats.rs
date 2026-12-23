@@ -61,6 +61,21 @@ impl Floats {
         self.space.is_empty()
     }
 
+    /// The free inline range at `y` for a box `height` high, in the block's own coordinates.
+    pub(super) fn band(&self, y: f32, height: f32) -> (f32, f32) {
+        if self.space.ends_above(y) {
+            return (0.0, self.band.inline);
+        }
+        let within = (self.band.origin, self.band.origin + self.band.inline);
+        let free = self.space.available_band(y, height, within);
+        local_band(free, self.band.origin, self.band.inline)
+    }
+
+    /// The end of every float, for the height of the context that holds them.
+    pub(super) fn end(&self) -> f32 {
+        self.space.max_float_block_end()
+    }
+
     /// Where a box with a context of its own fits beside the floats: its block position and its
     /// local inline band. `margins` may overlap floats, so each only counts where it reaches past
     /// them. This is `local_float_band` of `fc/block.rs`.
@@ -175,4 +190,15 @@ impl Floats {
         }
         self.space.clearance_offset(clear_start, clear_end, y)
     }
+}
+
+/// A free band as offsets in the block that starts at `origin` and is `inline` wide.
+fn local_band(band: (f32, f32), origin: f32, inline: f32) -> (f32, f32) {
+    let start = (band.0 - origin).clamp(0.0, inline);
+    let end = if band.1 < origin + inline {
+        (band.1 - origin).clamp(start, inline)
+    } else {
+        inline
+    };
+    (start, end)
 }
