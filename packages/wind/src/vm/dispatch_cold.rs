@@ -38,9 +38,15 @@ impl Resume {
     /// reading it back from the stack of frames would only take longer.
     #[inline(always)]
     pub(super) fn at(vm: &mut Vm, frame: &CallFrame) -> Self {
+        Self::at_regs(vm.regs.as_mut_ptr(), frame)
+    }
+    /// Builds a `Resume` from a pre-fetched register base so callers holding a frame reference
+    /// inside `vm.frames` do not have to copy the 40-byte `CallFrame` first.
+    #[inline(always)]
+    pub(super) fn at_regs(regs: *mut Value, frame: &CallFrame) -> Self {
         let pin = Pin {
             body: core::ptr::with_exposed_provenance(frame.body),
-            regs: vm.regs.as_mut_ptr().wrapping_add(frame.reg_base as usize),
+            regs: regs.wrapping_add(frame.reg_base as usize),
             upvals: core::ptr::with_exposed_provenance(frame.upvals),
             upvals_len: frame.upvals_len,
         };
