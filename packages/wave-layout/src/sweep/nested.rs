@@ -869,6 +869,7 @@ impl Items<'_, '_, '_> {
         if block.is_some() {
             used.min_height = 0.0;
             used.max_height = f32::INFINITY;
+            used.pct_height = block;
         }
         let trial = std::mem::replace(&mut sweep.work.trial, !final_place);
         let pending = std::mem::take(&mut sweep.work.incomplete);
