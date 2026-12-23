@@ -32,11 +32,8 @@ fn modulo(n: f64, d: f64) -> f64 {
 }
 /// Applies ECMAScript `TimeClip`: truncates toward zero and rejects out-of-range times.
 pub fn time_clip(time: f64) -> f64 {
-    if !time.is_finite() {
-        return f64::NAN;
-    }
     let clipped = time.trunc();
-    if clipped.abs() > MAX_TIME_VALUE {
+    if !time.is_finite() || clipped.abs() > MAX_TIME_VALUE {
         return f64::NAN;
     }
     if clipped == 0.0 { 0.0 } else { clipped }
@@ -86,14 +83,8 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, m, d)
 }
 fn days_to_civil(t: f64) -> Option<(i64, u32, u32)> {
-    if !t.is_finite() {
-        return None;
-    }
     let days = day(t);
-    if days.abs() > 1.0e12 {
-        return None;
-    }
-    Some(civil_from_days(days as i64))
+    (t.is_finite() && days.abs() <= 1.0e12).then(|| civil_from_days(days as i64))
 }
 /// ECMAScript `YearFromTime(t)`.
 pub fn year_from_time(t: f64) -> f64 {
@@ -141,22 +132,8 @@ pub fn sec_from_time(t: f64) -> f64 {
 pub fn ms_from_time(t: f64) -> f64 {
     modulo(t, MS_PER_SECOND)
 }
-/// Short alias for [`hour_from_time`].
-pub fn hour(t: f64) -> f64 {
-    hour_from_time(t)
-}
-/// Short alias for [`min_from_time`].
-pub fn min(t: f64) -> f64 {
-    min_from_time(t)
-}
-/// Short alias for [`sec_from_time`].
-pub fn sec(t: f64) -> f64 {
-    sec_from_time(t)
-}
-/// Short alias for [`ms_from_time`].
-pub fn ms(t: f64) -> f64 {
-    ms_from_time(t)
-}
+/// Short aliases for the time-part functions.
+pub use self::{hour_from_time as hour, min_from_time as min, ms_from_time as ms, sec_from_time as sec};
 /// ECMAScript `MakeTime(hour, min, sec, ms)`.
 pub fn make_time(hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
     if !hour.is_finite() || !min.is_finite() || !sec.is_finite() || !ms.is_finite() {
@@ -167,10 +144,6 @@ pub fn make_time(hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
         + sec.trunc() * MS_PER_SECOND
         + ms.trunc()
 }
-fn month_start_day(year: f64, month_index: f64) -> f64 {
-    let leap = is_leap_year(year) && month_index >= 2.0;
-    MONTH_START[month_index as usize] + if leap { 1.0 } else { 0.0 }
-}
 /// ECMAScript `MakeDay(year, month, date)`.
 pub fn make_day(year: f64, month: f64, date: f64) -> f64 {
     if !year.is_finite() || !month.is_finite() || !date.is_finite() {
@@ -180,12 +153,12 @@ pub fn make_day(year: f64, month: f64, date: f64) -> f64 {
     let m = month.trunc();
     let dt = date.trunc();
     let ym = y + (m / 12.0).floor();
-    let mn = mo_month_index(m);
-    day_from_year(ym) + month_start_day(ym, mn) + dt - 1.0
-}
-fn mo_month_index(m: f64) -> f64 {
     let index = modulo(m, 12.0);
-    if index >= 12.0 { 0.0 } else { index }
+    let mn = if index >= 12.0 { 0.0 } else { index };
+    let leap = is_leap_year(ym) && mn >= 2.0;
+    let leap_day = if leap { 1.0 } else { 0.0 };
+    let start = MONTH_START[mn as usize] + leap_day;
+    day_from_year(ym) + start + dt - 1.0
 }
 /// ECMAScript `MakeDate(day, time)`.
 pub fn make_date(day: f64, time: f64) -> f64 {
@@ -228,33 +201,23 @@ fn split_utc(t: f64) -> Option<DateTime> {
 fn year_iso(year: i64) -> String {
     if (0..=9_999).contains(&year) {
         format!("{year:04}")
-    } else if year < 0 {
-        format!("-{:06}", year.unsigned_abs())
     } else {
-        format!("+{year:06}")
+        format!("{year:+07}")
     }
 }
 fn year_utc(year: i64) -> String {
-    if year < 0 {
-        format!("-{:04}", year.unsigned_abs())
-    } else {
-        format!("{year:04}")
-    }
+    let sign = if year < 0 { "-" } else { "" };
+    format!("{sign}{:04}", year.unsigned_abs())
 }
 /// Formats `t` as an ISO-8601 UTC string, throwing `RangeError` for an invalid time.
 pub fn to_iso_string(t: f64) -> Result<String, JsError> {
     let Some(parts) = split_utc(t) else {
         return Err(JsError::new(ErrorKind::RangeError, "Invalid time value"));
     };
+    let year = year_iso(parts.year);
     Ok(format!(
-        "{}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        year_iso(parts.year),
-        parts.month,
-        parts.day,
-        parts.hour,
-        parts.min,
-        parts.sec,
-        parts.ms
+        "{year}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        parts.month, parts.day, parts.hour, parts.min, parts.sec, parts.ms
     ))
 }
 /// Formats `t` like `Date.prototype.toUTCString` (UTC calendar fields).
@@ -262,15 +225,12 @@ pub fn to_utc_string(t: f64) -> String {
     let Some(parts) = split_utc(t) else {
         return "Invalid Date".to_owned();
     };
+    let weekday = WEEKDAYS[parts.week_day as usize];
+    let month = MONTH_NAMES[(parts.month - 1) as usize];
+    let year = year_utc(parts.year);
     format!(
-        "{}, {:02} {} {} {:02}:{:02}:{:02} GMT",
-        WEEKDAYS[parts.week_day as usize],
-        parts.day,
-        MONTH_NAMES[(parts.month - 1) as usize],
-        year_utc(parts.year),
-        parts.hour,
-        parts.min,
-        parts.sec
+        "{weekday}, {:02} {month} {year} {:02}:{:02}:{:02} GMT",
+        parts.day, parts.hour, parts.min, parts.sec
     )
 }
 /// Formats `t` like `Date.prototype.toDateString` (UTC calendar fields).
@@ -278,10 +238,10 @@ pub fn to_date_string(t: f64) -> String {
     let Some(parts) = split_utc(t) else {
         return "Invalid Date".to_owned();
     };
+    let weekday = WEEKDAYS[parts.week_day as usize];
+    let month = MONTH_NAMES[(parts.month - 1) as usize];
     format!(
-        "{} {} {:02} {}",
-        WEEKDAYS[parts.week_day as usize],
-        MONTH_NAMES[(parts.month - 1) as usize],
+        "{weekday} {month} {:02} {}",
         parts.day,
         year_utc(parts.year)
     )
