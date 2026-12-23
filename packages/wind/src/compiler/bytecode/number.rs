@@ -26,7 +26,7 @@ numbers! {
     BinaryConst LtJmpFalseImm LeJmpFalseImm EqJmpFalseImm AddIntImmJmp UpdateNumeric
     UpdateNumericJmp GetElemRef DefinePropIc CmpJmp CmpImmJmp CmpPrimJmp CompileLazy
     GetGlobalSlot SetGlobalSlot KeepArguments ApplyArguments GetElemAt SetElemAt AddWrap Switch
-    CmpConstJmp LoadPrims
+    StepLtJmp CmpConstJmp LoadPrims
 }
 
 // `Invalid` is the only one without an arm of its own.

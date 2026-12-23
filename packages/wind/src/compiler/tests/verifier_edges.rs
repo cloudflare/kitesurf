@@ -4,7 +4,7 @@
 
 //! Verifier and swap edge cases that reject malformed chunks without panicking.
 
-use crate::compiler::bytecode::{ChunkBody, Opcode, encode_abx};
+use crate::compiler::bytecode::{ChunkBody, Opcode, encode_abci, encode_abx};
 use crate::compiler::{deserialize_chunk, serialize_chunk, verify_chunk};
 
 fn returning(code: Vec<u32>) -> ChunkBody {
@@ -33,4 +33,63 @@ fn deserialize_rejects_a_huge_payload_length_without_overflow() {
     let mut bytes = serialize_chunk(&ChunkBody::default());
     bytes[6..10].copy_from_slice(&0xFFFF_FFF5u32.to_le_bytes());
     assert!(deserialize_chunk(&bytes).is_err());
+}
+
+#[test]
+fn step_lt_jmp_verifier_rejects_bad_deltas_and_truncation() {
+    let valid = ChunkBody {
+        max_regs: 3,
+        code: vec![
+            encode_abci(Opcode::LtJmpFalse, 0, 1, 3),
+            encode_abx(Opcode::LoadSmi, 2, 0),
+            encode_abci(Opcode::StepLtJmp, 0, 1, -1),
+            0,
+            encode_abx(Opcode::Return, 2, 0),
+        ],
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&valid).is_ok());
+
+    let truncated = ChunkBody {
+        max_regs: 2,
+        code: vec![encode_abci(Opcode::StepLtJmp, 0, 1, -1)],
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&truncated).is_err());
+
+    let forward = ChunkBody {
+        max_regs: 2,
+        code: vec![
+            encode_abci(Opcode::StepLtJmp, 0, 1, 0),
+            0,
+            encode_abx(Opcode::Return, 0, 0),
+        ],
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&forward).is_err());
+
+    let underflow_target = ChunkBody {
+        max_regs: 2,
+        code: vec![
+            encode_abx(Opcode::LoadSmi, 0, 0),
+            encode_abci(Opcode::StepLtJmp, 0, 1, -1),
+            0,
+            encode_abx(Opcode::Return, 0, 0),
+        ],
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&underflow_target).is_err());
+
+    let oob_reg = ChunkBody {
+        max_regs: 1,
+        code: vec![
+            encode_abci(Opcode::LtJmpFalse, 0, 0, 3),
+            encode_abx(Opcode::LoadSmi, 0, 0),
+            encode_abci(Opcode::StepLtJmp, 0, 1, -1),
+            0,
+            encode_abx(Opcode::Return, 0, 0),
+        ],
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&oob_reg).is_err());
 }

@@ -893,6 +893,44 @@ impl Vm {
                     }
                     jump_delta!(self, host, pin, ipc, delta, pc, rounds, back_edges);
                 }
+                number::StepLtJmp => {
+                    let a = decode_a(word);
+                    let source = pin.reg(usize::from(a));
+                    let limit = pin.reg(usize::from(decode_b(word)));
+                    let delta = i32::from(decode_imm8(word));
+                    pc = ipc.wrapping_add(2);
+                    let jump = if Value::both_i32(source, limit)
+                        && source.as_i32_unchecked() != i32::MAX
+                    {
+                        let next = source.as_i32_unchecked().wrapping_add(1);
+                        pin.set_reg(usize::from(a), Value::from_i32(next));
+                        // Still run backward_jump! on exit so short loops keep the same
+                        // fuel and GC cadence as UpdateNumericJmp followed by LtJmpFalse.
+                        if next >= limit.as_i32_unchecked() {
+                            2
+                        } else {
+                            delta
+                        }
+                    } else {
+                        apply_op_result!(
+                            self,
+                            pin,
+                            packed::add_imm_slow(
+                                self,
+                                host,
+                                Opcode::UpdateNumeric,
+                                source,
+                                1,
+                                pin.index(pc.wrapping_sub(2))
+                            ),
+                            a
+                        );
+                        delta - 1
+                    };
+                    let step_ipc = pc.wrapping_sub(2);
+                    let target = step_ipc.wrapping_offset(jump as isize);
+                    backward_jump!(self, host, pin, step_ipc, target, pc, rounds, back_edges);
+                }
                 number::LtJmpFalseImm => {
                     let test = CompareTest::Lt;
                     imm_cmp_arm!(self, host, pin, test, word, ipc, pc, rounds, back_edges);

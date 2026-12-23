@@ -42,6 +42,7 @@ fn jump_target(old_code: &[u32], pc: usize, word: u32) -> Option<i64> {
         | Opcode::CmpImmJmp
         | Opcode::CmpPrimJmp
         | Opcode::CmpConstJmp => Some(pc as i64 + 2 + sign_extend_24(old_code[pc + 1])),
+        Opcode::StepLtJmp => Some(pc as i64 + i64::from(decode_imm8(word))),
         Opcode::Ext => {
             let sub = decode_a(word);
             if (ExtOp::IterOpen as u8..=ExtOp::IterStepPair as u8).contains(&sub)
@@ -138,6 +139,24 @@ pub(super) fn insert_fields_after_super(
                 if new_pc + 1 < new_code.len() {
                     new_code[new_pc + 1] =
                         (new_code[new_pc + 1] & 0xFF00_0000) | ((delta as u32) & 0x00FF_FFFF);
+                }
+            }
+            Opcode::StepLtJmp => {
+                let delta = target - new_pc as i64;
+                if (-127..0).contains(&delta) {
+                    new_code[new_pc] = encode_abci(
+                        Opcode::StepLtJmp,
+                        decode_a(header),
+                        decode_b(header),
+                        delta as i8,
+                    );
+                } else {
+                    let a = decode_a(header);
+                    let back = ((target - 1) - (new_pc as i64 + 2)) as i32;
+                    new_code[new_pc] = encode_abci(Opcode::UpdateNumericJmp, a, a, 1);
+                    if new_pc + 1 < new_code.len() {
+                        new_code[new_pc + 1] = (back as u32) & 0x00FF_FFFF;
+                    }
                 }
             }
             _ => {}

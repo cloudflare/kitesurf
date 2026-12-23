@@ -120,12 +120,15 @@ pub enum Opcode {
     /// Finds the clause of a value among constant cases. The second word is the place of the hash
     /// table in the constant pool, and a jump for each of its slots and one for a miss follow.
     Switch = 68,
+    /// Steps an integer counter by +1, checks `a < b`, and jumps straight to the body on a hit.
+    /// Non-integers or overflow step via the slow path and jump to the `LtJmpFalse` before it.
+    StepLtJmp = 69,
     /// Like `CmpPrimJmp`, for a constant in the pool and only forward. The constant is never NaN
     /// or -0, so the bits of the two values nearly always decide.
-    CmpConstJmp = 69,
+    CmpConstJmp = 70,
     /// Loads `undefined` or the marker of an uninitialized variable into a row of registers.
     /// Functions declare several variables at once far more often than a single one.
-    LoadPrims = 70,
+    LoadPrims = 71,
 }
 
 /// A number left out would cost every instruction of every program some time: decoding one then
@@ -145,7 +148,7 @@ const _: () = {
 
 impl Opcode {
     /// Total number of hot dispatch arms in `run_u32`.
-    pub const COUNT: usize = 71;
+    pub const COUNT: usize = 72;
 
     /// Decodes the opcode byte from a 32-bit instruction word.
     #[inline]
@@ -219,8 +222,9 @@ impl Opcode {
             66 => Self::SetElemAt,
             67 => Self::AddWrap,
             68 => Self::Switch,
-            69 => Self::CmpConstJmp,
-            70 => Self::LoadPrims,
+            69 => Self::StepLtJmp,
+            70 => Self::CmpConstJmp,
+            71 => Self::LoadPrims,
             _ => Self::Invalid,
         }
     }
