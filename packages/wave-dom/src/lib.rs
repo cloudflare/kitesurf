@@ -1071,13 +1071,56 @@ impl Document {
         let Some(root) = self.document_element() else {
             return;
         };
-        if let Some(el) = self.element(root) {
-            el.stylo_data
-                .borrow_mut()
-                .hint
-                .insert(RestyleHint::recascade_subtree());
+        if self
+            .stylist
+            .get_custom_property_initial_values_flags()
+            .intersects(ComputedValueFlags::USES_COLOR_SCHEME)
+        {
+            self.stylist.rebuild_initial_values_for_custom_properties();
+            if let Some(el) = self.element(root) {
+                el.stylo_data
+                    .borrow_mut()
+                    .hint
+                    .insert(RestyleHint::recascade_subtree());
+            }
+            self.mark_node_dirty(root, true, false);
+            return;
         }
-        self.mark_node_dirty(root, true, false);
+        let uses_scheme = |id: NodeId| {
+            self.element(id).is_some_and(|el| {
+                let data = el.stylo_data.borrow();
+                let style_uses = |style: &style::properties::ComputedValues| {
+                    style
+                        .flags
+                        .intersects(ComputedValueFlags::USES_COLOR_SCHEME)
+                };
+                data.styles.primary.as_ref().is_some_and(|s| style_uses(s))
+                    || data
+                        .styles
+                        .pseudos
+                        .as_array()
+                        .iter()
+                        .flatten()
+                        .any(|s| style_uses(s))
+            })
+        };
+        let mut flagged = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if uses_scheme(id) {
+                flagged.push(id);
+            }
+            crate::flat_tree::for_each_flat_child(self, id, |child| stack.push(child));
+        }
+        for id in flagged {
+            if let Some(el) = self.element(id) {
+                el.stylo_data
+                    .borrow_mut()
+                    .hint
+                    .insert(RestyleHint::RECASCADE_SELF);
+            }
+            self.mark_node_dirty(id, true, false);
+        }
     }
 
     fn origins_need_epoch(
