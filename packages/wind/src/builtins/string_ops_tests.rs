@@ -26,7 +26,7 @@ fn m(heap: &mut Heap, run: impl FnOnce(&mut Heap) -> StringId) -> String {
     t(heap, id)
 }
 fn norm(heap: &mut Heap, id: StringId, form: NormalizationForm) -> String {
-    let out = normalize(heap, id, form);
+    let out = normalize(heap, id, form).expect("normalize");
     t(heap, out)
 }
 fn st(heap: &mut Heap, id: StringId, sep: Option<StringId>, lim: usize) -> Vec<String> {
@@ -42,9 +42,9 @@ fn is_range<T>(result: Result<T, JsError>) -> bool {
 fn cs(heap: &mut Heap, text: &str, up: bool) -> String {
     let id = s(heap, text);
     let out = if up {
-        to_upper_case(heap, id)
+        to_upper_case(heap, id).expect("upper")
     } else {
-        to_lower_case(heap, id)
+        to_lower_case(heap, id).expect("lower")
     };
     t(heap, out)
 }
@@ -150,12 +150,12 @@ fn case_mapping_uses_swar_and_special_casing() {
     let mut heap = Heap::new();
     let text = "Hello WORLD 0123456789 abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let id = s(&mut heap, text);
-    let lower = to_lower_case(&mut heap, id);
-    let upper = to_upper_case(&mut heap, lower);
+    let lower = to_lower_case(&mut heap, id).expect("lower");
+    let upper = to_upper_case(&mut heap, lower).expect("upper");
     assert_eq!(t(&heap, lower), text.to_ascii_lowercase());
     assert_eq!(t(&heap, upper), text.to_ascii_uppercase());
     let plain = s(&mut heap, "already lower 123");
-    assert_eq!(to_lower_case(&mut heap, plain), plain);
+    assert_eq!(to_lower_case(&mut heap, plain).expect("lower"), plain);
     assert_eq!(cs(&mut heap, "straße", true), "STRASSE");
     assert_eq!(cs(&mut heap, "µ", true), "Μ");
     assert_eq!(cs(&mut heap, "İ", false), "i\u{0307}");
@@ -165,9 +165,9 @@ fn case_mapping_uses_swar_and_special_casing() {
     let stray = su(&mut heap, &[0x41, 0xD800, 0x42]);
     let cafe = s(&mut heap, "café");
     let micro = s(&mut heap, "µ");
-    let stray_lower = to_lower_case(&mut heap, stray);
-    let cafe_upper = to_upper_case(&mut heap, cafe);
-    let micro_upper = to_upper_case(&mut heap, micro);
+    let stray_lower = to_lower_case(&mut heap, stray).expect("lower");
+    let cafe_upper = to_upper_case(&mut heap, cafe).expect("upper");
+    let micro_upper = to_upper_case(&mut heap, micro).expect("upper");
     assert_eq!(u(&heap, stray_lower), vec![0x61, 0xD800, 0x62]);
     assert_eq!(t(&heap, cafe_upper), "CAFÉ");
     assert!(lat(&mut heap, cafe_upper) && !lat(&mut heap, micro_upper));
@@ -179,14 +179,14 @@ fn normalization_handles_latin1_astral_and_lone_surrogates() {
     let decomposed = s(&mut heap, "Cafe\u{0301}");
     let ligature = s(&mut heap, "ﬁ😀");
     let lone = su(&mut heap, &[0x61, 0xD800, 0x0301]);
-    assert_eq!(normalize(&mut heap, ascii, Nfkd), ascii);
-    let nfc = normalize(&mut heap, decomposed, Nfc);
+    assert_eq!(normalize(&mut heap, ascii, Nfkd).expect("ascii"), ascii);
+    let nfc = normalize(&mut heap, decomposed, Nfc).expect("nfc");
     assert_eq!(t(&heap, nfc), "Café");
     assert!(lat(&mut heap, nfc));
     assert_eq!(norm(&mut heap, nfc, Nfd), "Cafe\u{0301}");
     assert_eq!(norm(&mut heap, ligature, Nfkc), "fi😀");
     assert_eq!(norm(&mut heap, ligature, Nfkd), "fi😀");
-    let lone_norm = normalize(&mut heap, lone, Nfc);
+    let lone_norm = normalize(&mut heap, lone, Nfc).expect("lone");
     assert_eq!(u(&heap, lone_norm), u(&heap, lone));
 }
 #[test]
@@ -295,4 +295,97 @@ fn split_flat_byte_matches_split_str_across_lengths_and_limits() {
             );
         }
     }
+}
+
+fn naive_find(hay: &[u16], needle: &[u16]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > hay.len() {
+        return None;
+    }
+    hay.windows(needle.len())
+        .position(|window| window == needle)
+}
+fn naive_rfind(hay: &[u16], needle: &[u16]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(hay.len());
+    }
+    if needle.len() > hay.len() {
+        return None;
+    }
+    hay.windows(needle.len())
+        .rposition(|window| window == needle)
+}
+#[test]
+fn unit_search_matches_naive_including_kmp_fallback() {
+    let mut state = 0x1234_5678u32;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    let alphabet = [0x61u16, 0x62, 0x0100];
+    for _ in 0..2_000 {
+        let hay_len = (next() % 40) as usize;
+        let needle_len = (next() % 10) as usize;
+        let hay: Vec<u16> = (0..hay_len)
+            .map(|_| alphabet[(next() as usize) % alphabet.len()])
+            .collect();
+        let needle: Vec<u16> = (0..needle_len)
+            .map(|_| alphabet[(next() as usize) % alphabet.len()])
+            .collect();
+        let forward = naive_find(&hay, &needle);
+        let backward = naive_rfind(&hay, &needle);
+        assert_eq!(find_units(&hay, &needle), forward);
+        assert_eq!(find_units_with_limit(&hay, &needle, 0), forward);
+        assert_eq!(find_units_with_limit(&hay, &needle, 2), forward);
+        assert_eq!(rfind_units(&hay, &needle), backward);
+        assert_eq!(rfind_units_with_limit(&hay, &needle, 0), backward);
+        assert_eq!(rfind_units_with_limit(&hay, &needle, 2), backward);
+    }
+}
+#[test]
+fn quadratic_unit_search_switches_to_kmp() {
+    let mut heap = Heap::new();
+    let hay = s(&mut heap, &format!("{}Ā", "x".repeat(200_000)));
+    let needle = s(&mut heap, &format!("{}y", "x".repeat(10_000)));
+    assert_eq!(index_of(&mut heap, hay, needle, 0), None);
+    assert_eq!(last_index_of(&mut heap, hay, needle, 300_000), None);
+    let wide_hay = s(&mut heap, &"x".repeat(80));
+    let wide_needle = s(&mut heap, "xĀ");
+    assert_eq!(index_of(&mut heap, wide_hay, wide_needle, 0), None);
+    assert_eq!(last_index_of(&mut heap, wide_hay, wide_needle, 100), None);
+    assert!(match_starts(&mut heap, wide_hay, wide_needle, 10).is_empty());
+}
+#[test]
+fn empty_pattern_match_starts_iterates_positions() {
+    let mut heap = Heap::new();
+    let hay = s(&mut heap, "ab");
+    let all: Vec<u32> = match_starts(&mut heap, hay, EMPTY, usize::MAX).collect();
+    assert_eq!(all, vec![0, 1, 2]);
+    let limited: Vec<u32> = match_starts(&mut heap, hay, EMPTY, 2).collect();
+    assert_eq!(limited, vec![0, 1]);
+    let none: Vec<u32> = match_starts(&mut heap, hay, EMPTY, 0).collect();
+    assert!(none.is_empty());
+    let starts = match_starts(&mut heap, hay, EMPTY, 3);
+    assert_eq!(starts.len(), 3);
+    assert!(!starts.is_empty());
+}
+#[test]
+fn normalize_and_case_enforce_string_limit() {
+    let mut heap = Heap::new();
+    let ligature = s(&mut heap, &"ﬃ".repeat(4));
+    let error = normalize_with_limit(&mut heap, ligature, Nfkd, 11).expect_err("too long");
+    assert_eq!(error.kind, ErrorKind::RangeError);
+    assert_eq!(error.message, "Invalid string length");
+    let fitted = normalize_with_limit(&mut heap, ligature, Nfkd, 12).expect("fits");
+    assert_eq!(t(&heap, fitted), "ffi".repeat(4));
+    let sharp = s(&mut heap, &"ß".repeat(4));
+    let error = case_with_limit(&mut heap, sharp, true, 7).expect_err("too long");
+    assert_eq!(error.kind, ErrorKind::RangeError);
+    assert_eq!(error.message, "Invalid string length");
+    let fitted = case_with_limit(&mut heap, sharp, true, 8).expect("fits");
+    assert_eq!(t(&heap, fitted), "SSSSSSSS");
 }

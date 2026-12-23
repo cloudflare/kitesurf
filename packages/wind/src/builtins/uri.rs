@@ -6,6 +6,7 @@
 
 use crate::error::{ErrorKind, JsError};
 use crate::heap::Heap;
+use crate::string::{MAX_STRING_UNITS, check_string_limit, reserve_string_units};
 use crate::value::StringId;
 
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -14,12 +15,6 @@ const HEX: &[u8; 16] = b"0123456789ABCDEF";
 #[inline(never)]
 fn uri_malformed() -> JsError {
     JsError::new(ErrorKind::UriError, "URI malformed")
-}
-
-#[cold]
-#[inline(never)]
-fn invalid_length() -> JsError {
-    JsError::new(ErrorKind::RangeError, "Invalid string length")
 }
 
 fn is_lead(unit: u16) -> bool {
@@ -64,6 +59,12 @@ fn push_escape(out: &mut Vec<u16>, byte: u8) {
     out.push(u16::from(HEX[usize::from(byte & 0x0F)]));
 }
 
+fn push_escape_byte(out: &mut Vec<u8>, byte: u8) {
+    out.push(b'%');
+    out.push(HEX[usize::from(byte >> 4)]);
+    out.push(HEX[usize::from(byte & 0x0F)]);
+}
+
 fn hex_value(unit: u16) -> Option<u8> {
     match unit {
         0x30..=0x39 => Some((unit - 0x30) as u8),
@@ -102,13 +103,15 @@ fn utf8_encode(code: u32, out: &mut [u8; 4]) -> usize {
     4
 }
 
-fn encode_impl(input: &[u16], include_reserved: bool) -> Result<Vec<u16>, JsError> {
-    let mut out = Vec::with_capacity(input.len());
+fn encode_impl(input: &[u16], include_reserved: bool, limit: usize) -> Result<Vec<u8>, JsError> {
+    let mut out = Vec::new();
+    reserve_string_units(&mut out, input.len().min(limit), limit)?;
     let mut index = 0usize;
     while index < input.len() {
         let unit = input[index];
         if unit < 0x80 && is_encode_unescaped(unit as u8, include_reserved) {
-            out.push(unit);
+            reserve_string_units(&mut out, 1, limit)?;
+            out.push(unit as u8);
             index += 1;
             continue;
         }
@@ -130,8 +133,9 @@ fn encode_impl(input: &[u16], include_reserved: bool) -> Result<Vec<u16>, JsErro
         }
         let mut bytes = [0u8; 4];
         let byte_len = utf8_encode(code, &mut bytes);
+        reserve_string_units(&mut out, byte_len * 3, limit)?;
         for &byte in &bytes[..byte_len] {
-            push_escape(&mut out, byte);
+            push_escape_byte(&mut out, byte);
         }
     }
     Ok(out)
@@ -198,13 +202,13 @@ fn decode_impl(input: &[u16], preserve_reserved: bool) -> Result<Vec<u16>, JsErr
 }
 
 /// Implements `encodeURI`.
-pub fn encode_uri(input: &[u16]) -> Result<Vec<u16>, JsError> {
-    encode_impl(input, true)
+pub fn encode_uri(input: &[u16]) -> Result<Vec<u8>, JsError> {
+    encode_impl(input, true, MAX_STRING_UNITS as usize)
 }
 
 /// Implements `encodeURIComponent`.
-pub fn encode_uri_component(input: &[u16]) -> Result<Vec<u16>, JsError> {
-    encode_impl(input, false)
+pub fn encode_uri_component(input: &[u16]) -> Result<Vec<u8>, JsError> {
+    encode_impl(input, false, MAX_STRING_UNITS as usize)
 }
 
 /// Implements `decodeURI`; reserved characters stay percent-encoded.
@@ -276,20 +280,18 @@ fn units_of(heap: &Heap, id: StringId) -> Vec<u16> {
 }
 
 fn intern_units(heap: &mut Heap, units: &[u16]) -> Result<StringId, JsError> {
-    if units.len() > u32::MAX as usize {
-        return Err(invalid_length());
-    }
+    check_string_limit(units.len(), MAX_STRING_UNITS as usize)?;
     Ok(heap.strings.intern_utf16(units))
 }
 
 fn encode_id(
     heap: &mut Heap,
     id: StringId,
-    encode: fn(&[u16]) -> Result<Vec<u16>, JsError>,
+    encode: fn(&[u16]) -> Result<Vec<u8>, JsError>,
 ) -> Result<StringId, JsError> {
     let units = units_of(heap, id);
     let out = encode(&units)?;
-    intern_units(heap, &out)
+    Ok(heap.strings.adopt_latin1(out))
 }
 
 fn decode_id(
@@ -346,11 +348,14 @@ mod tests {
     fn ok(units: &[u16]) -> String {
         String::from_utf16_lossy(units)
     }
+    fn encoded(bytes: Vec<u8>) -> String {
+        bytes.into_iter().map(char::from).collect()
+    }
     fn e(text: &str) -> String {
-        ok(&encode_uri(&u(text)).expect("encodeURI"))
+        encoded(encode_uri(&u(text)).expect("encodeURI"))
     }
     fn ec(text: &str) -> String {
-        ok(&encode_uri_component(&u(text)).expect("encodeURIComponent"))
+        encoded(encode_uri_component(&u(text)).expect("encodeURIComponent"))
     }
     fn d(text: &str) -> String {
         ok(&decode_uri(&u(text)).expect("decodeURI"))
@@ -370,6 +375,19 @@ mod tests {
                 matches!(encode_uri_component(&units), Err(err) if err.kind == ErrorKind::UriError)
             );
         }
+    }
+    #[test]
+    fn encode_respects_the_string_limit() {
+        let units: Vec<u16> = "\u{0800}".repeat(4).encode_utf16().collect();
+        let fitted = encode_impl(&units, true, 36).expect("fits");
+        assert_eq!(fitted.len(), 36);
+        let error = encode_impl(&units, true, 35).expect_err("too long");
+        assert_eq!(error.kind, ErrorKind::RangeError);
+        assert_eq!(error.message, "Invalid string length");
+        let ascii: Vec<u16> = "a".repeat(100).encode_utf16().collect();
+        let error = encode_impl(&ascii, false, 10).expect_err("long ascii");
+        assert_eq!(error.kind, ErrorKind::RangeError);
+        assert_eq!(error.message, "Invalid string length");
     }
     #[test]
     fn decode_preserves_reserved_escapes_and_decodes_utf8() {

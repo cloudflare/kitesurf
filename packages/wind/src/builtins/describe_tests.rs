@@ -201,6 +201,34 @@ fn builtin_error_messages_match_v8() {
             "Object.fromEntries([1])",
             "TypeError: Iterator value 1 is not an entry object",
         ),
+        (
+            "(123n)()",
+            "TypeError: (intermediate value) is not a function",
+        ),
+        (
+            "(1n << 1000000n)()",
+            "TypeError: ((intermediate value) << (intermediate value)) is not a function",
+        ),
+        (
+            "new Promise(123n)",
+            "TypeError: Promise resolver 123 is not a function",
+        ),
+        (
+            "new Promise(1n << 1000000n)",
+            "TypeError: Promise resolver <a very large BigInt> is not a function",
+        ),
+        (
+            "Function.prototype.call.call(123n)",
+            "TypeError: Function.prototype.call was called on 123, which is a bigint and not a function",
+        ),
+        (
+            "Function.prototype.call.call(1n << 1000000n)",
+            "TypeError: Function.prototype.call was called on <a very large BigInt>, which is a bigint and not a function",
+        ),
+        (
+            "[].map('abc')",
+            "TypeError: string \"abc\" is not a function",
+        ),
     ];
     let mut mismatches = Vec::new();
     for &(source, expected) in rows {
@@ -223,4 +251,21 @@ fn error_text_does_not_run_user_code() {
     let source = "var o={toString(){throw 1},get constructor(){throw 2}};\
         try{new Map([1,o])}catch(e){e.name}";
     assert_eq!(crate::eval_fresh(source).expect("eval"), "TypeError");
+}
+
+#[test]
+fn call_site_string_text_is_bounded_without_copying_long_strings() {
+    let source = format!("[].map({:?})", "a".repeat(500));
+    let script =
+        format!("try {{ {source}; 'no error' }} catch (e) {{ e.name + ': ' + e.message }}");
+    let expected = format!(
+        "TypeError: string \"{}<...>\" is not a function",
+        "a".repeat(100)
+    );
+    assert_eq!(crate::eval_fresh(&script).expect("message"), expected);
+    let short = "try { [].map('abc'); 'no error' } catch (e) { e.name + ': ' + e.message }";
+    assert_eq!(
+        crate::eval_fresh(short).expect("short"),
+        "TypeError: string \"abc\" is not a function"
+    );
 }

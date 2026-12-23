@@ -453,8 +453,8 @@ fn s_to_well(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value
 fn s_locale(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
     let that = to_str(vm, host, arg(args, 0))?;
-    let id = string_ops::normalize(&mut vm.heap, id, NormalizationForm::Nfc);
-    let that = string_ops::normalize(&mut vm.heap, that, NormalizationForm::Nfc);
+    let id = string_ops::normalize(&mut vm.heap, id, NormalizationForm::Nfc)?;
+    let that = string_ops::normalize(&mut vm.heap, that, NormalizationForm::Nfc)?;
     let left = vm.heap.strings.code_units(id);
     let right = vm.heap.strings.code_units(that);
     let order = match left.cmp(&right) {
@@ -485,7 +485,7 @@ fn s_norm(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]
             ));
         }
     };
-    let result = string_ops::normalize(&mut vm.heap, id, form);
+    let result = string_ops::normalize(&mut vm.heap, id, form)?;
     Ok(Value::from_string(result))
 }
 
@@ -548,14 +548,14 @@ fn s_repeat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Valu
 fn s_lower(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
     vm.charge_work(u64::from(vm.heap.strings.len(id)))?;
-    let result = string_ops::to_lower_case(&mut vm.heap, id);
+    let result = string_ops::to_lower_case(&mut vm.heap, id)?;
     Ok(Value::from_string(result))
 }
 
 fn s_upper(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
     vm.charge_work(u64::from(vm.heap.strings.len(id)))?;
-    let result = string_ops::to_upper_case(&mut vm.heap, id);
+    let result = string_ops::to_upper_case(&mut vm.heap, id)?;
     Ok(Value::from_string(result))
 }
 

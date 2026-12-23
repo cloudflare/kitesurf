@@ -9,6 +9,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::super::regexp_cache::RegExpMatch;
+use crate::error::{ErrorKind, JsError};
 use crate::parser::RegExpFlags;
 
 const MAX_REPEAT: u32 = 64;
@@ -75,21 +76,34 @@ enum Node {
     Backref(String),
 }
 
+fn nesting_error() -> JsError {
+    JsError::new(
+        ErrorKind::RangeError,
+        "Maximum parser nesting depth exceeded",
+    )
+}
+
 impl OwnRegex {
     /// Parses a pattern and compiles it; returns `None` for syntax it does not handle.
-    pub fn compile(units: &[u16], flags: RegExpFlags) -> Option<Self> {
+    pub fn compile(units: &[u16], flags: RegExpFlags) -> Result<Option<Self>, JsError> {
         if flags.0 & (FLAG_UNICODE | FLAG_UNICODE_SETS | FLAG_IGNORE_CASE) != 0 {
-            return None;
+            return Ok(None);
         }
+        let _nesting = crate::nesting::start();
         let mut parser = Parser {
             units,
             pos: 0,
             groups: 0,
             named: Vec::new(),
+            nesting_limit: false,
         };
-        let root = parser.parse_pattern()?;
+        let root = match parser.parse_pattern() {
+            Some(root) => root,
+            None if parser.nesting_limit => return Err(nesting_error()),
+            None => return Ok(None),
+        };
         if parser.pos != units.len() {
-            return None;
+            return Ok(None);
         }
         let mut lookup: HashMap<&str, Vec<usize>> = HashMap::new();
         for (name, index) in &parser.named {
@@ -101,21 +115,29 @@ impl OwnRegex {
         let mut compiler = Compiler {
             insts: Vec::new(),
             slots: parser.groups,
+            nesting_limit: false,
         };
-        compiler.emit(&root, &lookup)?;
-        compiler.push(Inst::Match)?;
+        if compiler.emit(&root, &lookup).is_none() {
+            if compiler.nesting_limit {
+                return Err(nesting_error());
+            }
+            return Ok(None);
+        }
+        if compiler.push(Inst::Match).is_none() {
+            return Ok(None);
+        }
         let named_groups: Vec<(Box<str>, u32)> = parser
             .named
             .into_iter()
             .map(|(name, index)| (name.into_boxed_str(), index))
             .collect();
-        Some(Self {
+        Ok(Some(Self {
             insts: compiler.insts,
             group_count: parser.groups,
             slot_count: compiler.slots,
             named_groups: named_groups.into(),
             flags,
-        })
+        }))
     }
 
     /// Matches within `budget` steps and returns the match, the steps spent and whether they ran
@@ -369,9 +391,20 @@ struct Parser<'a> {
     pos: usize,
     groups: usize,
     named: Vec<(String, u32)>,
+    nesting_limit: bool,
 }
 
 impl Parser<'_> {
+    fn enter(&mut self) -> Option<crate::nesting::NestingGuard> {
+        match crate::nesting::guard() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                self.nesting_limit = true;
+                None
+            }
+        }
+    }
+
     fn peek(&self) -> Option<u16> {
         self.units.get(self.pos).copied()
     }
@@ -391,6 +424,7 @@ impl Parser<'_> {
     }
 
     fn parse_alt(&mut self) -> Option<Node> {
+        let _guard = self.enter()?;
         let mut alternatives = Vec::new();
         loop {
             alternatives.push(self.parse_seq()?);
@@ -595,6 +629,7 @@ impl Parser<'_> {
 struct Compiler {
     insts: Vec<Inst>,
     slots: usize,
+    nesting_limit: bool,
 }
 
 impl Compiler {
@@ -607,6 +642,10 @@ impl Compiler {
     }
 
     fn emit(&mut self, node: &Node, lookup: &HashMap<&str, Vec<usize>>) -> Option<()> {
+        let Ok(_guard) = crate::nesting::guard() else {
+            self.nesting_limit = true;
+            return None;
+        };
         match node {
             Node::Empty => {}
             Node::Char(unit) => self.push(Inst::Char(*unit))?,
@@ -713,14 +752,20 @@ mod tests {
     fn nested_repeat_expansion_hits_instruction_budget() {
         let pattern = "(((a{64}){64}){64}){64}(?:(?<x>a)|(?<x>b))\\k<x>";
         let units: Vec<u16> = pattern.encode_utf16().collect();
-        assert!(OwnRegex::compile(&units, RegExpFlags(0)).is_none());
+        assert!(
+            OwnRegex::compile(&units, RegExpFlags(0))
+                .expect("ok")
+                .is_none()
+        );
     }
 
     #[test]
     fn failed_candidate_restores_shared_capture_slots() {
         let pattern = "(a)b";
         let units: Vec<u16> = pattern.encode_utf16().collect();
-        let regex = OwnRegex::compile(&units, RegExpFlags(0)).expect("compiled");
+        let regex = OwnRegex::compile(&units, RegExpFlags(0))
+            .expect("ok")
+            .expect("compiled");
         let input: Vec<u16> = "ac".encode_utf16().collect();
         let mut caps = vec![None; regex.slot_count];
         let (matched, _, exhausted) = regex.run_at(&input, 0, 10_000, &mut caps);
@@ -728,5 +773,45 @@ mod tests {
         assert!(!exhausted);
         assert!(regex.slot_count > 0);
         assert!(caps.iter().all(Option::is_none));
+    }
+
+    fn nested_pattern(depth: usize) -> Vec<u16> {
+        let pattern = format!(
+            "(?:(?<x>a)|(?<x>b))\\k<x>{}{}{}",
+            "(?:".repeat(depth),
+            "a",
+            ")".repeat(depth)
+        );
+        pattern.encode_utf16().collect()
+    }
+
+    #[test]
+    fn nested_groups_compile_and_match() {
+        let units = nested_pattern(200);
+        let regex = OwnRegex::compile(&units, RegExpFlags(0))
+            .expect("depth fits")
+            .expect("compiled");
+        let input: Vec<u16> = "aaa".encode_utf16().collect();
+        let (matched, _, _) = regex.exec_units(&input, 0, 10_000);
+        assert!(matched.is_some());
+    }
+
+    #[test]
+    fn deep_nesting_is_guarded() {
+        let units = nested_pattern(2_000);
+        match OwnRegex::compile(&units, RegExpFlags(0)) {
+            Ok(Some(regex)) => {
+                let input: Vec<u16> = "aaa".encode_utf16().collect();
+                let (matched, _, _) = regex.exec_units(&input, 0, 10_000);
+                assert!(matched.is_some());
+            }
+            Ok(None) => panic!("nested pattern should compile"),
+            Err(error) => assert_eq!(error.kind, ErrorKind::RangeError),
+        }
+        let units: Vec<u16> = format!("(?:(?<x>a)|(?<x>b))\\k<x>{}", "(?:".repeat(20_000))
+            .encode_utf16()
+            .collect();
+        let error = OwnRegex::compile(&units, RegExpFlags(0)).expect_err("too deep");
+        assert_eq!(error.kind, ErrorKind::RangeError);
     }
 }

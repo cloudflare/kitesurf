@@ -559,6 +559,7 @@ macro_rules! uri_global {
     ($name:ident, $func:path) => {
         fn $name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _t: Value, args: &[Value]) -> R<Value> {
             let id = to_str(vm, host, arg(args, 0))?;
+            vm.charge_work(u64::from(vm.heap.strings.len(id)))?;
             let result = $func(&mut vm.heap, id)?;
             Ok(Value::from_string(result))
         }

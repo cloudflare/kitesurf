@@ -91,12 +91,41 @@ fn class_length(class: &[u32]) -> Option<usize> {
 
 /// Whether a group such as `(?-i:` switches flags. A class inside of it can need both cases of its
 /// letters or not, and telling which would take a parser.
+fn modifier_changes_i(pattern: &[u32], start: usize) -> Option<bool> {
+    let mut at = start;
+    let mut valid = false;
+    let mut changes_i = false;
+    while let Some(&unit) = pattern.get(at) {
+        match u8::try_from(unit).ok() {
+            Some(b'i') => {
+                changes_i = true;
+                valid = true;
+            }
+            Some(b'm' | b's' | b'-') => valid = true,
+            Some(b':') if valid => return Some(changes_i),
+            _ => return None,
+        }
+        at += 1;
+    }
+    None
+}
+
 fn has_modifiers(pattern: &[u32]) -> bool {
-    pattern.windows(3).any(|part| {
-        is(part.first(), b'(')
-            && is(part.get(1), b'?')
-            && b"ims-".iter().any(|&flag| is(part.get(2), flag))
-    })
+    let mut index = 0usize;
+    while index + 2 < pattern.len() {
+        if is(pattern.get(index), b'\\') {
+            index += 2;
+            continue;
+        }
+        if is(pattern.get(index), b'(')
+            && is(pattern.get(index + 1), b'?')
+            && modifier_changes_i(pattern, index + 2) == Some(true)
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Turns the flag off for ASCII classes and writes both cases of their letters instead. Nothing

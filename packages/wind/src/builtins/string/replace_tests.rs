@@ -103,6 +103,22 @@ fn split_cuts_text_at_text() {
 }
 
 #[test]
+fn empty_pattern_replaces_between_every_unit() {
+    cases(&[
+        ("'ab'.replaceAll('', '-')", "-a-b-"),
+        ("'ab'.replaceAll('', '')", "ab"),
+        ("'a'.repeat(5e6).replaceAll('', '').length", "5000000"),
+        ("'a'.repeat(1000).replaceAll('', 'ab').length", "3002"),
+    ]);
+    check(
+        "'use strict'; const log = [];
+        const text = 'ab'.replaceAll('', function (...args) {
+            log.push(args.join('|')); return '-'; });
+        return text === '-a-b-' && log.join(';') === '|0|ab;|1|ab;|2|ab'",
+    );
+}
+
+#[test]
 fn functions_get_the_match_its_position_and_the_whole_text() {
     check(
         "'use strict'; const log = [];
@@ -170,9 +186,10 @@ fn the_length_limit_is_checked_before_copying() {
         "const big = 'ab'.repeat(1 << 20), errors = []; let rope = 'x';
         while (rope.length < 2 ** 28) rope += rope;
         for (const run of [() => big.replace('a', \"$'\".repeat(1 << 8)),
-            () => 'ab'.replace('b', () => rope)])
+            () => 'ab'.replace('b', () => rope),
+            () => big.replaceAll('', \"$'\".repeat(1 << 8))])
             try { run() } catch (e) { errors.push(e instanceof RangeError && e.message) }
-        return errors.join() === 'Invalid string length,Invalid string length'",
+        return errors.join() === 'Invalid string length,Invalid string length,Invalid string length'",
     );
 }
 

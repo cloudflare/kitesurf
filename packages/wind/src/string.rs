@@ -28,17 +28,51 @@ pub(crate) use view::TextView;
 /// Maximum combined UTF-16 length of one rope allocation.
 pub(crate) const MAX_STRING_UNITS: u32 = 1 << 28;
 
+pub(crate) fn invalid_string_length() -> JsError {
+    JsError::new(ErrorKind::RangeError, "Invalid string length")
+}
+
+pub(crate) fn check_string_limit(len: usize, limit: usize) -> Result<(), JsError> {
+    if len > limit {
+        return Err(invalid_string_length());
+    }
+    Ok(())
+}
+
+/// Checks the string limit and reserves room for `more` units without aborting.
+pub(crate) fn reserve_string_units<T>(
+    out: &mut Vec<T>,
+    more: usize,
+    limit: usize,
+) -> Result<(), JsError> {
+    let Some(len) = out.len().checked_add(more) else {
+        return Err(invalid_string_length());
+    };
+    check_string_limit(len, limit)?;
+    if out.try_reserve(more).is_err() {
+        return Err(invalid_string_length());
+    }
+    Ok(())
+}
+
+/// Checks the string limit and reserves room for a whole result of `count` units.
+pub(crate) fn reserve_string_exact<T>(
+    out: &mut Vec<T>,
+    count: usize,
+    limit: usize,
+) -> Result<(), JsError> {
+    let Some(len) = out.len().checked_add(count) else {
+        return Err(invalid_string_length());
+    };
+    check_string_limit(len, limit)?;
+    if out.try_reserve_exact(count).is_err() {
+        return Err(invalid_string_length());
+    }
+    Ok(())
+}
+
 pub(crate) fn push_units<T: Copy>(out: &mut Vec<T>, units: &[T]) -> Result<(), JsError> {
-    if out
-        .len()
-        .checked_add(units.len())
-        .is_none_or(|len| len > MAX_STRING_UNITS as usize)
-    {
-        return Err(JsError::new(ErrorKind::RangeError, "Invalid string length"));
-    }
-    if out.try_reserve(units.len()).is_err() {
-        return Err(JsError::new(ErrorKind::RangeError, "Invalid string length"));
-    }
+    reserve_string_units(out, units.len(), MAX_STRING_UNITS as usize)?;
     out.extend_from_slice(units);
     Ok(())
 }

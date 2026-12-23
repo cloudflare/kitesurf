@@ -250,3 +250,15 @@ fn negated_classes_match_what_v8_matches_with_each_flag() {
         );
     }
 }
+
+#[test]
+fn modifiers_only_matter_when_they_change_i_and_class_brackets_are_literals() {
+    check("/(?m:a)\\w/i.test('a\\u017f')", "false");
+    check("/(?m:a)\\w/i.test('ab')", "true");
+    check("/(?s:a)\\w/i.test('a\\u017f')", "false");
+    check("/[a[\\w]]/i.test('[')", "false");
+    check("/[a[\\w]]/i.test('a]')", "true");
+    check("/[\\W_]/i.test('\\u017f')", "true");
+    check("/^[a[\\w]$/iu.test('[')", "true");
+    check("/^[a[\\w]$/iu.test('w')", "true");
+}

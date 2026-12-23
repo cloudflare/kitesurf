@@ -19,7 +19,7 @@ use engine::CompiledPattern;
 use plain::Replacement;
 use super::{
     FALSE, R, TRUE, alloc_proto, arg, err, fresh_object, make_array, make_array_owned, sval,
-    to_bool, to_num, to_str, to_text, with_roots,
+    to_bool, to_num, to_str, with_roots,
 };
 use crate::atom::Atom;
 use crate::builtins::symbol::{
@@ -485,10 +485,23 @@ fn regexp_to_string(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let source = prop(vm, host, this, "source")?; vm.root_temp(source);
-        let source = to_text(vm, host, source)?;
+        let source_id = to_str(vm, host, source)?;
         let flags = prop(vm, host, this, "flags")?; vm.root_temp(flags);
-        let flags = to_text(vm, host, flags)?;
-        Ok(sval(vm, &format!("/{source}/{flags}")))
+        let flags_id = to_str(vm, host, flags)?;
+        if vm.heap.strings.is_ascii(source_id) && vm.heap.strings.is_ascii(flags_id) {
+            let source = vm.heap.strings.to_rust_string_lossy(source_id);
+            let flags = vm.heap.strings.to_rust_string_lossy(flags_id);
+            return Ok(sval(vm, &format!("/{source}/{flags}")));
+        }
+        let capacity = 2
+            + vm.heap.strings.len(source_id) as usize
+            + vm.heap.strings.len(flags_id) as usize;
+        let mut units = Vec::with_capacity(capacity);
+        units.push(u16::from(b'/'));
+        units.extend(vm.heap.strings.code_units(source_id));
+        units.push(u16::from(b'/'));
+        units.extend(vm.heap.strings.code_units(flags_id));
+        Ok(V::from_string(vm.heap.strings.intern_utf16(&units)))
     })
 }
 
@@ -798,7 +811,7 @@ fn subst_named(vm: &mut Vm, h: H<'_>, sub: &Substitution<'_>, at: usize, out: &m
     let Some(named) = sub.named else { out.push(DOLLAR); return Ok(at + 1); };
     let body = at + 2;
     let Some(rel) = sub.template[body..].iter().position(|&u| u == u16::from(b'>')) else { out.push(DOLLAR); return Ok(at + 1); };
-    let name = String::from_utf16_lossy(&sub.template[body..body + rel]);
+    let name = crate::names::from_units(&sub.template[body..body + rel]);
     let value = prop(vm, h, named, &name)?;
     if !value.is_undefined() {
         let id = to_str(vm, h, value)?;
@@ -836,7 +849,7 @@ fn get_substitution(vm: &mut Vm, host: H<'_>, sub: &Substitution<'_>) -> R<Vec<u
             0x60 => { push_units(&mut out, &sub.input[..sub.position.min(sub.input.len())])?; i + 2 }
             0x27 => { let end = sub.position.saturating_add(sub.matched.len()).min(sub.input.len()); push_units(&mut out, &sub.input[end..])?; i + 2 }
             0x3C => subst_named(vm, host, sub, i, &mut out)?,
-            u if (u as u8).is_ascii_digit() => append_numbered(sub.template, i, sub.captures, &mut out)?,
+            u if (0x30..=0x39).contains(&u) => append_numbered(sub.template, i, sub.captures, &mut out)?,
             _ => { out.push(DOLLAR); i + 1 }
         };
     }

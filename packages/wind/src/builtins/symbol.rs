@@ -238,9 +238,7 @@ pub fn key_for_symbol(vm: &mut Vm, symbol: SymbolId) -> Option<String> {
         };
         if own_entry(vm, registry, atom).and_then(|e| e.value.as_symbol()) == Some(symbol) {
             let val = super::object::key_value(vm, key);
-            return val
-                .as_string()
-                .map(|id| vm.heap.strings.to_rust_string_lossy(id));
+            return val.as_string().map(|id| vm.heap.strings.name_text(id));
         }
     }
     None
@@ -262,8 +260,22 @@ pub(crate) fn descriptive_text(vm: &Vm, id: SymbolId) -> String {
 }
 
 pub(crate) fn descriptive_string(vm: &mut Vm, id: SymbolId) -> R<Value> {
-    let text = descriptive_text(vm, id);
-    Ok(sval(vm, &text))
+    if id.is_well_known() {
+        let text = descriptive_text(vm, id);
+        return Ok(sval(vm, &text));
+    }
+    let Some(desc) = vm.heap.symbol(id).and_then(|data| data.description) else {
+        return Ok(sval(vm, "Symbol()"));
+    };
+    if vm.heap.strings.is_ascii(desc) {
+        let description = vm.heap.strings.to_rust_string_lossy(desc);
+        return Ok(sval(vm, &format!("Symbol({description})")));
+    }
+    let mut units = Vec::with_capacity(8 + vm.heap.strings.len(desc) as usize);
+    units.extend("Symbol(".encode_utf16());
+    units.extend(vm.heap.strings.code_units(desc));
+    units.push(u16::from(b')'));
+    Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
 }
 
 fn symbol_to_string(
@@ -394,3 +406,50 @@ pub fn install_symbol_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 
 const WRITE_CONF: u8 = PropertyFlags::WRITABLE.0 | PropertyFlags::CONFIGURABLE.0;
 const CONF_ONLY: u8 = PropertyFlags::CONFIGURABLE.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DefaultHost;
+    use crate::realm::Realm;
+
+    fn eval(source: &str) -> String {
+        crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    #[test]
+    fn symbol_text_and_registry_keep_lone_surrogates() {
+        assert_eq!(
+            eval(
+                r#"var s = Symbol('\uD800').toString();
+                   [s.length, s.charCodeAt(7), String(Symbol('\uD800')) === s].join('|')"#
+            ),
+            "9|55296|true"
+        );
+        assert_eq!(eval("Symbol('abc').toString()"), "Symbol(abc)");
+        assert_eq!(
+            eval(
+                r#"var k = Symbol.keyFor(Symbol.for('\uD800'));
+                   [k.length, k.charCodeAt(0)].join('|')"#
+            ),
+            "1|55296"
+        );
+    }
+
+    #[test]
+    fn key_for_symbol_keeps_lone_surrogates() {
+        let mut realm = Realm::new().expect("realm");
+        let mut host = DefaultHost;
+        let value = realm
+            .eval_value(r#"Symbol.for('\uD800')"#, &mut host)
+            .expect("symbol");
+        let symbol = value.as_symbol().expect("symbol");
+        let key = key_for_symbol(&mut realm.vm, symbol).expect("key");
+        assert_eq!(crate::names::to_units(&key), vec![0xD800]);
+        let plain = realm
+            .eval_value("Symbol.for('ab')", &mut host)
+            .expect("symbol");
+        let plain = plain.as_symbol().expect("symbol");
+        assert_eq!(key_for_symbol(&mut realm.vm, plain).as_deref(), Some("ab"));
+    }
+}

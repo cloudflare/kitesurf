@@ -90,3 +90,15 @@ fn a_script_can_name_itself_near_its_end() {
     assert!(!run("//# sourceURL=two words.js").contains("two"));
     assert!(!run("//# sourceMappingURL=a.map").contains("a.map"));
 }
+
+#[test]
+fn the_header_keeps_lone_surrogates_in_its_message() {
+    let source = r#"var e = new Error('\uD800');
+        var line = String(e.stack).split('\n')[0];
+        [line.length, line.charCodeAt(7)].join('|')"#;
+    assert_eq!(eval_fresh(source).expect("lone surrogate"), "8|55296");
+    assert_eq!(
+        eval_fresh("String(new Error('abc').stack).split('\\n')[0]").expect("short"),
+        "Error: abc"
+    );
+}

@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::builtins::object::{define_accessor, own_entry};
-use crate::builtins::{R, arg, err, sval, to_text};
+use crate::builtins::{R, arg, err, sval, to_str};
 use crate::error::ErrorKind;
 use crate::heap::{
     FLAG_ERROR, FLAG_EXOTIC, FLAG_TRACE, ObjHeader, ObjectKind, SlabClass, StackFrame,
@@ -452,7 +452,7 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
         _ => None,
     };
     let message = match constructed {
-        Some(text) => vm.heap.strings.to_rust_string_lossy(text),
+        Some(text) => vm.heap.strings.name_text(text),
         None => header_part(vm, host, error, "message", "")?,
     };
     let frames = match trace_of(vm, id) {
@@ -475,7 +475,11 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
     if with_frames {
         append_frames(&rows, &mut text);
     }
-    let value = sval(vm, &text);
+    let value = if text.is_ascii() {
+        sval(vm, &text)
+    } else {
+        Value::from_string(vm.heap.strings.intern_name(&text))
+    };
     if let Some(slot) = trace_slot(vm, id)
         && let Some(mut trace) = vm.heap.stack_traces.get_raw_mut(slot)
         && let Some(text) = value.as_string()
@@ -516,7 +520,8 @@ fn header_part(
     if value.is_undefined() {
         return Ok(missing.to_owned());
     }
-    to_text(vm, host, value)
+    let id = to_str(vm, host, value)?;
+    Ok(vm.heap.strings.name_text(id))
 }
 
 /// One frame's name, URL, position and constructor mark, shared by stack text and call sites.

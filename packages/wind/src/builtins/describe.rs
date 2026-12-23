@@ -10,7 +10,7 @@ use crate::builtins::object::{CLOSURE_META_FLAG, own_entry};
 use crate::builtins::proxy::is_callable_value;
 use crate::builtins::symbol::descriptive_text;
 use crate::heap::{ObjHeader, ObjectKind};
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::Vm;
 
 const MAX_VALUE_TEXT: usize = 100;
@@ -55,7 +55,7 @@ pub(crate) fn call_site_text(vm: &Vm, value: Value) -> String {
         return format!("bigint {}", bigint_text(vm, value));
     }
     if value.is_string() {
-        return format!("string \"{}\"", string_text(vm, value));
+        return format!("string \"{}\"", call_site_string_text(vm, value));
     }
     if value.is_symbol() {
         return format!("symbol {}", symbol_text(vm, value));
@@ -87,17 +87,53 @@ fn number_text(value: Value) -> String {
     number_to_string(value.as_f64_unchecked(), 10)
 }
 
+/// V8 prints this placeholder once a BigInt needs more than 6400 bits.
 fn bigint_text(vm: &Vm, value: Value) -> String {
-    value
-        .as_bigint()
-        .and_then(|id| vm.heap.bigint(id))
-        .map_or_else(String::new, |big| big.to_string())
+    let Some(big) = value.as_bigint().and_then(|id| vm.heap.bigint(id)) else {
+        return String::new();
+    };
+    if big.bits() > 6400 {
+        return "<a very large BigInt>".to_owned();
+    }
+    big.to_string()
+}
+
+fn string_prefix(vm: &Vm, id: StringId, max_units: usize) -> (String, bool) {
+    let len = vm.heap.strings.len(id) as usize;
+    if len <= max_units {
+        return (vm.heap.strings.to_rust_string_lossy(id), false);
+    }
+    let mut units = Vec::with_capacity(max_units);
+    for index in 0..max_units as u32 {
+        match vm.heap.strings.code_unit_at(id, index) {
+            Some(unit) => units.push(unit),
+            None => break,
+        }
+    }
+    (String::from_utf16_lossy(&units), true)
 }
 
 fn string_text(vm: &Vm, value: Value) -> String {
-    value
-        .as_string()
-        .map_or_else(String::new, |id| vm.heap.strings.to_rust_string_lossy(id))
+    let Some(id) = value.as_string() else {
+        return String::new();
+    };
+    let (prefix, _) = string_prefix(vm, id, MAX_VALUE_TEXT * 2);
+    if prefix.chars().count() <= MAX_VALUE_TEXT {
+        return prefix;
+    }
+    prefix.chars().take(MAX_VALUE_TEXT).collect()
+}
+
+fn call_site_string_text(vm: &Vm, value: Value) -> String {
+    let Some(id) = value.as_string() else {
+        return String::new();
+    };
+    let (prefix, longer) = string_prefix(vm, id, MAX_VALUE_TEXT);
+    if longer {
+        format!("{prefix}<...>")
+    } else {
+        prefix
+    }
 }
 
 fn symbol_text(vm: &Vm, value: Value) -> String {

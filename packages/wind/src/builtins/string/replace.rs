@@ -173,7 +173,8 @@ fn call_replacer(
 }
 
 /// The caller roots the strings and the replacement when that is a function.
-/// All matches are found first, as the function must not influence the search.
+/// Non-empty matches are found first, as the function must not influence the search; an empty
+/// pattern yields fixed positions as it goes.
 pub(super) fn replace(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

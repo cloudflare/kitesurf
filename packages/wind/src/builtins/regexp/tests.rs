@@ -18,7 +18,7 @@ mod scratch;
 mod search;
 
 #[rustfmt::skip]
-fn check(src: &str, expected: &str) { assert_eq!(crate::eval_fresh(src).expect(src), expected); }
+fn check(src: &str, expected: &str) { assert_eq!(crate::eval_fresh(src).expect(src), expected, "{src}"); }
 #[rustfmt::skip]
 fn eval(r: &mut Realm, src: &str) -> V { let mut host = DefaultHost; r.eval_value(src, &mut host).expect(src) }
 #[rustfmt::skip]
@@ -597,4 +597,34 @@ fn generic_protocol_loops_charge_fuel() {
         assert_eq!(error.message, LOOPS, "{source}");
         assert_eq!(engine.realm().vm.fuel, 0, "{source}");
     }
+}
+
+#[test]
+fn replacement_digits_and_named_groups_keep_code_units() {
+    check(r#"'x'.replace(/(x)/, '$\u0131')"#, "$ı");
+    check(r#"'x'.replace(/(x)/, '$\u01301')"#, "$İ1");
+    check(r#"'x'.replace(/(x)/, '$1')"#, "x");
+    check(
+        r#"'abcdefghij'.replace(/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/, '$10')"#,
+        "j",
+    );
+    check(
+        r#"var s = '\uD800'; var r = /(?<a>x)/;
+           r.exec = function() { return { length: 2, 0: 'x', 1: 'x', index: 0, input: 'x',
+               groups: Object.defineProperty({}, s, { value: 'hit' }) }; };
+           'x'.replace(r, '$<' + s + '>')"#,
+        "hit",
+    );
+    check(r#"'x'.replace(/(?<a>x)/, '$<\uD800>')"#, "");
+    check(r#"'x'.replace(/(?<a>x)/, '$<a>')"#, "x");
+}
+
+#[test]
+fn regexp_to_string_keeps_lone_surrogates() {
+    check(
+        r#"var s = new RegExp('\uD800');
+           [s.source.charCodeAt(0), s.toString().length, s.toString().charCodeAt(1)].join('|')"#,
+        "55296|3|55296",
+    );
+    check("new RegExp('a').toString()", "/a/");
 }

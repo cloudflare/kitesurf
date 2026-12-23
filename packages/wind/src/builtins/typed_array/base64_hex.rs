@@ -8,11 +8,12 @@ use crate::builtins::typed_array::bytes::{alloc_ta_from_bytes, copy_view_as, sto
 use super::{ResolvedView, buffer_is_immutable, resolve_ta, sync_view_buffer, ta_checked, te};
 use crate::builtins::object::define_data;
 use crate::builtins::typed_array_ops::TypedArrayKind as Kind;
-use crate::builtins::{arg, fresh_object, method, sval, to_bool, with_roots};
+use crate::builtins::{arg, fresh_object, method, to_bool, with_roots};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
+use crate::string::{MAX_STRING_UNITS, invalid_string_length, reserve_string_exact};
 use crate::value::{ShapeId, Value};
 use crate::vm::{Vm, get_property};
 
@@ -322,49 +323,96 @@ fn decode_hex(units: &[u16], max_length: usize) -> Decoded {
     done(bytes, read)
 }
 
-fn encode_base64(bytes: &[u8], alphabet: Alphabet, omit_padding: bool) -> String {
+fn base64_len(len: usize, omit_padding: bool) -> Option<usize> {
+    let full = (len / 3).checked_mul(4)?;
+    let tail = match len % 3 {
+        0 => 0,
+        1 => {
+            if omit_padding {
+                2
+            } else {
+                4
+            }
+        }
+        _ => {
+            if omit_padding {
+                3
+            } else {
+                4
+            }
+        }
+    };
+    full.checked_add(tail)
+}
+
+fn encode_base64_with_limit(
+    bytes: &[u8],
+    alphabet: Alphabet,
+    omit_padding: bool,
+    limit: usize,
+) -> crate::builtins::R<Vec<u8>> {
     let table = match alphabet {
         Alphabet::Base64 => STD_ALPHABET,
         Alphabet::Base64Url => URL_ALPHABET,
     };
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let len = base64_len(bytes.len(), omit_padding).ok_or_else(invalid_string_length)?;
+    let mut out = Vec::new();
+    reserve_string_exact(&mut out, len, limit)?;
     for chunk in bytes.chunks(3) {
         let first = chunk[0];
-        out.push(table[(first >> 2) as usize] as char);
+        out.push(table[(first >> 2) as usize]);
         match chunk.len() {
             1 => {
-                out.push(table[((first & 0x03) << 4) as usize] as char);
+                out.push(table[((first & 0x03) << 4) as usize]);
                 if !omit_padding {
-                    out.push_str("==");
+                    out.push(b'=');
+                    out.push(b'=');
                 }
             }
             2 => {
                 let second = chunk[1];
-                out.push(table[(((first & 0x03) << 4) | (second >> 4)) as usize] as char);
-                out.push(table[((second & 0x0F) << 2) as usize] as char);
+                out.push(table[(((first & 0x03) << 4) | (second >> 4)) as usize]);
+                out.push(table[((second & 0x0F) << 2) as usize]);
                 if !omit_padding {
-                    out.push('=');
+                    out.push(b'=');
                 }
             }
             _ => {
                 let second = chunk[1];
                 let third = chunk[2];
-                out.push(table[(((first & 0x03) << 4) | (second >> 4)) as usize] as char);
-                out.push(table[(((second & 0x0F) << 2) | (third >> 6)) as usize] as char);
-                out.push(table[(third & 0x3F) as usize] as char);
+                out.push(table[(((first & 0x03) << 4) | (second >> 4)) as usize]);
+                out.push(table[(((second & 0x0F) << 2) | (third >> 6)) as usize]);
+                out.push(table[(third & 0x3F) as usize]);
             }
         }
     }
-    out
+    Ok(out)
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
+fn encode_base64(
+    bytes: &[u8],
+    alphabet: Alphabet,
+    omit_padding: bool,
+) -> crate::builtins::R<Vec<u8>> {
+    encode_base64_with_limit(bytes, alphabet, omit_padding, MAX_STRING_UNITS as usize)
+}
+
+fn encode_hex_with_limit(bytes: &[u8], limit: usize) -> crate::builtins::R<Vec<u8>> {
+    let len = bytes
+        .len()
+        .checked_mul(2)
+        .ok_or_else(invalid_string_length)?;
+    let mut out = Vec::new();
+    reserve_string_exact(&mut out, len, limit)?;
     for &byte in bytes {
-        out.push(HEX_DIGITS[(byte >> 4) as usize] as char);
-        out.push(HEX_DIGITS[(byte & 0x0F) as usize] as char);
+        out.push(HEX_DIGITS[(byte >> 4) as usize]);
+        out.push(HEX_DIGITS[(byte & 0x0F) as usize]);
     }
-    out
+    Ok(out)
+}
+
+fn encode_hex(bytes: &[u8]) -> crate::builtins::R<Vec<u8>> {
+    encode_hex_with_limit(bytes, MAX_STRING_UNITS as usize)
 }
 
 fn uint8_kind(
@@ -481,8 +529,9 @@ fn to_base64(
     let alphabet = read_alphabet(vm, host, options)?;
     let omit_padding = read_omit_padding(vm, host, options)?;
     let bytes = uint8_bytes(vm, host, this)?;
-    let text = encode_base64(&bytes, alphabet, omit_padding);
-    Ok(sval(vm, &text))
+    let text = encode_base64(&bytes, alphabet, omit_padding)?;
+    let id = vm.heap.strings.adopt_latin1(text);
+    Ok(Value::from_string(id))
 }
 
 fn to_hex(
@@ -492,8 +541,9 @@ fn to_hex(
     _args: &[Value],
 ) -> crate::builtins::R<Value> {
     let bytes = uint8_bytes(vm, host, this)?;
-    let text = encode_hex(&bytes);
-    Ok(sval(vm, &text))
+    let text = encode_hex(&bytes)?;
+    let id = vm.heap.strings.adopt_latin1(text);
+    Ok(Value::from_string(id))
 }
 
 fn set_from_base64(
@@ -565,6 +615,7 @@ fn named_ctor(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, name: &str) -> Option<
 
 #[cfg(test)]
 mod tests {
+    use super::{Alphabet, encode_base64_with_limit, encode_hex_with_limit};
     use crate::error::ErrorKind;
 
     fn check(source: &str, expected: &str) {
@@ -740,5 +791,29 @@ mod tests {
                     'BYTES_PER_ELEMENT'); [d.value, d.writable, d.enumerable, d.configurable, \
                     p.value, p.writable, p.enumerable, p.configurable].join(',')";
         check(desc, "1,false,false,false,1,false,false,false");
+    }
+
+    #[test]
+    fn encoders_respect_the_string_limit() {
+        let bytes = vec![0xFFu8; 8];
+        let hex = encode_hex_with_limit(&bytes, 16).expect("hex fits");
+        assert_eq!(hex.len(), 16);
+        let error = encode_hex_with_limit(&bytes, 15).expect_err("hex too long");
+        assert_eq!(error.kind, ErrorKind::RangeError);
+        assert_eq!(error.message, "Invalid string length");
+        let base64 =
+            encode_base64_with_limit(&bytes, Alphabet::Base64, false, 12).expect("base64 fits");
+        assert_eq!(base64.len(), 12);
+        let error = encode_base64_with_limit(&bytes, Alphabet::Base64, false, 11)
+            .expect_err("base64 too long");
+        assert_eq!(error.kind, ErrorKind::RangeError);
+        assert_eq!(error.message, "Invalid string length");
+        let unpadded =
+            encode_base64_with_limit(&bytes, Alphabet::Base64Url, true, 11).expect("unpadded fits");
+        assert_eq!(unpadded.len(), 11);
+        let error = encode_base64_with_limit(&bytes, Alphabet::Base64Url, true, 10)
+            .expect_err("unpadded too long");
+        assert_eq!(error.kind, ErrorKind::RangeError);
+        assert_eq!(error.message, "Invalid string length");
     }
 }

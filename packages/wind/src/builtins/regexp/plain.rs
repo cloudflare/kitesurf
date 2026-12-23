@@ -547,7 +547,8 @@ fn reference<T: Copy + Into<u16>>(
         0x3C if named => {
             let rest = t[after..].iter().map(|&unit| -> u16 { unit.into() });
             let len = rest.clone().position(|unit| unit == 0x3E)?;
-            let name = String::from_utf16_lossy(&rest.take(len).collect::<Vec<_>>());
+            let units = rest.take(len).collect::<Vec<_>>();
+            let name = crate::names::from_units(&units);
             Some((Part::Named(name), after + len + 1))
         }
         _ => {

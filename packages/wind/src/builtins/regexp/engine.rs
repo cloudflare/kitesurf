@@ -419,7 +419,7 @@ fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
     let source = rewritten.as_deref().unwrap_or(units);
     let regress = CompiledRegExp::compile(source, flags)?;
     let own = if has_duplicate_backref(&scan) {
-        OwnRegex::compile(units, flags)
+        OwnRegex::compile(units, flags)?
     } else {
         None
     };
