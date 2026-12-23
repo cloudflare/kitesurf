@@ -434,6 +434,38 @@ function workerLocation(url: string): Record<string, unknown> {
   return Object.freeze(loc);
 }
 
+const OWN_STREAMS_CONSTRUCTORS: readonly string[] = [
+  "ReadableStream",
+  "ReadableStreamDefaultReader",
+  "ReadableStreamBYOBReader",
+  "ReadableStreamDefaultController",
+  "ReadableByteStreamController",
+  "ReadableStreamBYOBRequest",
+  "WritableStream",
+  "WritableStreamDefaultWriter",
+  "WritableStreamDefaultController",
+  "TransformStream",
+  "TransformStreamDefaultController",
+  "ByteLengthQueuingStrategy",
+  "CountQueuingStrategy",
+];
+
+// workerd exposes native Streams constructors on the global prototype rather than as own
+// properties, so strict-mode assignment to `ReadableStream = ...` throws ReferenceError.
+function installOwnStreamsConstructors(): void {
+  for (const name of OWN_STREAMS_CONSTRUCTORS) {
+    if (Object.prototype.hasOwnProperty.call(scope, name)) continue;
+    const ctor: unknown = Reflect.get(scope, name);
+    if (typeof ctor === "undefined") continue;
+    Object.defineProperty(scope, name, {
+      value: ctor,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+  }
+}
+
 export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]): void {
   hooks = { send };
   scriptUrl = params.url;
@@ -485,6 +517,7 @@ export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]
   Object.setPrototypeOf(dedicatedWorkerGlobalScope.prototype, workerGlobalScope.prototype);
   defineValue("WorkerGlobalScope", workerGlobalScope);
   defineValue("DedicatedWorkerGlobalScope", dedicatedWorkerGlobalScope);
+  installOwnStreamsConstructors();
   installWorkerClock(params.timeOrigin);
   installUncaughtReporting();
   installMessageChannel(scope, () => MessageEventClass);
