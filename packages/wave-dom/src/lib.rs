@@ -18,6 +18,7 @@ mod fragment_index;
 mod inline_style;
 pub mod parse;
 mod linked_rules;
+mod media_flips;
 mod presentational_hints;
 #[cfg(test)]
 mod restyle_reads_tests;
@@ -42,6 +43,7 @@ use std::cell::{Cell, RefCell};
 use std::mem::{size_of, size_of_val};
 use std::num::NonZeroU32;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use arena::{ChunkedArena, NodeArena};
 use child_changes::ChildPlace;
@@ -950,6 +952,7 @@ impl Document {
     }
 
     fn rebuild_device_and_dirty_styles(&mut self) {
+        let had_settled_styles = self.has_settled_styles();
         let old_viewport_size = self.stylist.device().au_viewport_size();
         let old_color_scheme = self.stylist.device().color_scheme();
         let old_media_data = self.stylist.device().media_data().clone();
@@ -992,6 +995,10 @@ impl Document {
                 old_device.as_ref().expect("old device for origins"),
                 self.stylist.device(),
             );
+        let flipped_rules = old_device
+            .as_ref()
+            .filter(|_| had_settled_styles)
+            .and_then(|old_device| self.flipped_rules(origins, &guard, old_device));
         let mut shadow_rules_need_epoch = false;
         if self.has_shadow_roots() {
             let shadow_device = make_stylo_device(
@@ -1045,7 +1052,10 @@ impl Document {
             }
             self.invalidate_viewport_unit_styles();
         }
-        if !origins.is_empty() {
+        if let Some(rules) = &flipped_rules {
+            self.restyle_flipped(rules);
+        }
+        if !origins.is_empty() && flipped_rules.is_none() {
             self.full_restyle_needed = true;
         } else if color_scheme_changed {
             self.recascade_styles();
@@ -1074,13 +1084,56 @@ impl Document {
         let Some(root) = self.document_element() else {
             return;
         };
-        if let Some(el) = self.element(root) {
-            el.stylo_data
-                .borrow_mut()
-                .hint
-                .insert(RestyleHint::recascade_subtree());
+        if self
+            .stylist
+            .get_custom_property_initial_values_flags()
+            .intersects(ComputedValueFlags::USES_COLOR_SCHEME)
+        {
+            self.stylist.rebuild_initial_values_for_custom_properties();
+            if let Some(el) = self.element(root) {
+                el.stylo_data
+                    .borrow_mut()
+                    .hint
+                    .insert(RestyleHint::recascade_subtree());
+            }
+            self.mark_node_dirty(root, true, false);
+            return;
         }
-        self.mark_node_dirty(root, true, false);
+        let uses_scheme = |id: NodeId| {
+            self.element(id).is_some_and(|el| {
+                let data = el.stylo_data.borrow();
+                let style_uses = |style: &style::properties::ComputedValues| {
+                    style
+                        .flags
+                        .intersects(ComputedValueFlags::USES_COLOR_SCHEME)
+                };
+                data.styles.primary.as_ref().is_some_and(|s| style_uses(s))
+                    || data
+                        .styles
+                        .pseudos
+                        .as_array()
+                        .iter()
+                        .flatten()
+                        .any(|s| style_uses(s))
+            })
+        };
+        let mut flagged = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if uses_scheme(id) {
+                flagged.push(id);
+            }
+            crate::flat_tree::for_each_flat_child(self, id, |child| stack.push(child));
+        }
+        for id in flagged {
+            if let Some(el) = self.element(id) {
+                el.stylo_data
+                    .borrow_mut()
+                    .hint
+                    .insert(RestyleHint::RECASCADE_SELF);
+            }
+            self.mark_node_dirty(id, true, false);
+        }
     }
 
     fn origins_need_epoch(
@@ -1133,19 +1186,33 @@ impl Document {
                 return;
             }
         }
-        let mut hinted = Vec::new();
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
+        let marked = |id: NodeId| {
             let has_hint = self.element(id).is_some_and(|el| {
                 el.stylo_data
                     .borrow()
                     .hint
                     .intersects(RestyleHint::RESTYLE_SELF | RestyleHint::RECASCADE_SELF)
             });
+            let has_dirty_descendants = self.links(id).is_some_and(|links| {
+                links.flags & (NODE_STYLE_DESCENDANT_DIRTY | NODE_STYLE_SUBTREE_DIRTY) != 0
+            });
+            (has_hint, has_hint || has_dirty_descendants)
+        };
+        let mut hinted = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let (has_hint, descend) = marked(id);
             if has_hint {
                 hinted.push(id);
             }
-            crate::flat_tree::for_each_flat_child(self, id, |child| stack.push(child));
+            if !descend {
+                continue;
+            }
+            crate::flat_tree::for_each_flat_child(self, id, |child| {
+                if marked(child).1 {
+                    stack.push(child);
+                }
+            });
         }
         for id in hinted {
             self.mark_node_dirty(id, true, false);
@@ -5273,13 +5340,25 @@ impl Document {
         media: Option<&str>,
         base_url: Option<&Url>,
     ) -> (ServoArc<Stylesheet>, attr_references::AttrReferences) {
-        #[cfg(test)]
-        SHEET_PARSES.set(SHEET_PARSES.get() + 1);
         let scan = css_compat::SheetScan::of(css);
         let rewritten = css_compat::rewrite_legacy_widget_pseudo_rules(css, &scan.thumb_at);
         let css = rewritten.as_deref().unwrap_or(css);
-        let sheet = Stylesheet::from_str(
-            css,
+        let sheet = self.parse_sheet_source(Arc::from(css), 0..css.len(), media, base_url);
+        (sheet, scan.attr_references)
+    }
+
+    fn parse_sheet_source(
+        &self,
+        source: Arc<str>,
+        range: std::ops::Range<usize>,
+        media: Option<&str>,
+        base_url: Option<&Url>,
+    ) -> ServoArc<Stylesheet> {
+        #[cfg(test)]
+        SHEET_PARSES.set(SHEET_PARSES.get() + 1);
+        let sheet = Stylesheet::from_shared(
+            source,
+            range,
             self.sheet_url_data(base_url),
             Origin::Author,
             self.parse_media_list(media),
@@ -5290,7 +5369,7 @@ impl Document {
             AllowImportRules::No,
         );
         self.share_media_lists(&sheet);
-        (ServoArc::new(sheet), scan.attr_references)
+        ServoArc::new(sheet)
     }
 
     /// Replace the media list of every `@media` rule in `sheet` with the page's list for the
@@ -6181,7 +6260,18 @@ impl Document {
             0 => self.containing_shadow_root_for(node),
             _ => None,
         };
-        let (sheet, references) = self.build_stylesheet(&css, media.as_deref(), base.as_ref());
+        let (sheet, references, css) = match css {
+            Cow::Borrowed(text) if text.len() >= 256 => {
+                let (sheet, references) =
+                    self.parse_buffered_sheet(node, media.as_deref(), base.as_ref());
+                (sheet, references, self.collect_element_text(node))
+            }
+            css => {
+                let (sheet, references) =
+                    self.build_stylesheet(&css, media.as_deref(), base.as_ref());
+                (sheet, references, css)
+            }
+        };
         sheet.set_disabled(is_disabled);
         let features = self.selector_features(&sheet);
         let is_page_text = self.full_restyle_needed && load == 0;
@@ -6231,6 +6321,24 @@ impl Document {
             self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
         self.insert_parsed_stylesheet(node, entry, insert_at);
         self.restyle_for_rules(is_local);
+    }
+
+    // collect_element_text borrows only a single text child, buffered before parsing.
+    fn parse_buffered_sheet(
+        &mut self,
+        node: NodeId,
+        media: Option<&str>,
+        base: Option<&Url>,
+    ) -> (ServoArc<Stylesheet>, attr_references::AttrReferences) {
+        let [span] = self.style_text_spans(node)[..] else {
+            unreachable!("borrowed sheet text has one span")
+        };
+        let css = self.text_buf.get(span);
+        let scan = css_compat::SheetScan::of(css);
+        let rewritten = css_compat::rewrite_legacy_widget_pseudo_rules(css, &scan.thumb_at);
+        let (source, range) = self.text_buf.sheet_source(span, rewritten);
+        let sheet = self.parse_sheet_source(source, range, media, base);
+        (sheet, scan.attr_references)
     }
 
     /// Give back the space that the text of a `<style>` keeps for more rules. Each append may have
@@ -7116,7 +7224,7 @@ impl Document {
             let Some(span) = links.text_span() else {
                 continue;
             };
-            let new_span = new_text.push(old_text.get(span));
+            let new_span = new_text.compact_from(&old_text, span);
             if has_written {
                 moved.insert(span, new_span);
             }

@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 21:47:24 +0000
+Subject: [PATCH] Flag styles that depend on the color scheme
+
+System colors and light-dark() set USES_COLOR_SCHEME even for inherited properties, and the flag inherits so descendants of a scheme-dependent value are found. Copy it with the viewport flag when a cached reset style is reused.
+
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+---
+ properties/cascade.rs              | 1 +
+ properties/computed_value_flags.rs | 4 ++++
+ values/generics/color.rs           | 2 ++
+ values/specified/color.rs          | 3 +++
+ 4 files changed, 10 insertions(+)
+
+diff --git a/properties/cascade.rs b/properties/cascade.rs
+index efaeb17..76e0d99 100644
+--- a/properties/cascade.rs
++++ b/properties/cascade.rs
+@@ -1329,6 +1329,7 @@ impl<'a> Cascade<'a> {
+             | ComputedValueFlags::IS_IN_APPEARANCE_BASE_SUBTREE
+             | ComputedValueFlags::USES_CONTAINER_UNITS
+             | ComputedValueFlags::USES_VIEWPORT_UNITS
++            | ComputedValueFlags::USES_COLOR_SCHEME
+             | ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS
+             | ComputedValueFlags::DEPENDS_ON_CONTAINER_STYLE_QUERY
+             | ComputedValueFlags::USES_SIBLING_COUNT
+diff --git a/properties/computed_value_flags.rs b/properties/computed_value_flags.rs
+index cf4ad8d..aca4c6e 100644
+--- a/properties/computed_value_flags.rs
++++ b/properties/computed_value_flags.rs
+@@ -146,6 +146,9 @@ bitflags! {
+
+         /// Whether the legacy WebKit line-clamp adjustment rewrote display.
+         const IS_WEBKIT_LINE_CLAMP_CONTEXT = 1 << 30;
++
++        /// Whether this style, or an inherited value it holds, depends on the color scheme.
++        const USES_COLOR_SCHEME = 1 << 31;
+     }
+ }
+
+@@ -167,6 +170,7 @@ impl ComputedValueFlags {
+             | Self::SELF_OR_ANCESTOR_HAS_CONTAIN_STYLE
+             | Self::SELF_OR_ANCESTOR_HAS_SIZE_CONTAINER_TYPE
+             | Self::IS_IN_APPEARANCE_BASE_SUBTREE
++            | Self::USES_COLOR_SCHEME
+     }
+
+     /// Flags that may be propagated to descendants.
+diff --git a/values/generics/color.rs b/values/generics/color.rs
+index c8e956d..e15a638 100644
+--- a/values/generics/color.rs
++++ b/values/generics/color.rs
+@@ -6,6 +6,7 @@
+
+ use crate::color::ColorMixItemList;
+ use crate::color::{AbsoluteColor, ColorFunction, mix::ColorInterpolationMethod};
++use crate::computed_value_flags::ComputedValueFlags;
+ use crate::derives::*;
+ use crate::values::generics::Optional;
+ use crate::values::{
+@@ -307,6 +308,7 @@ impl<T: ToComputedValue> GenericLightDark<T> {
+     /// Choose the light or dark version of this value for computation purposes, and compute it.
+     pub fn compute(&self, cx: &crate::values::computed::Context) -> T::ComputedValue {
+         let dark = cx.device().is_dark_color_scheme(cx.builder.color_scheme);
++        cx.builder.add_flags(ComputedValueFlags::USES_COLOR_SCHEME);
+         if cx.for_non_inherited_property {
+             cx.rule_cache_conditions
+                 .borrow_mut()
+diff --git a/values/specified/color.rs b/values/specified/color.rs
+index 42cdc24..484ce4f 100644
+--- a/values/specified/color.rs
++++ b/values/specified/color.rs
+@@ -7,6 +7,7 @@
+ use super::AllowQuirks;
+ use crate::color::mix::ColorInterpolationMethod;
+ use crate::color::{AbsoluteColor, ColorFunction, ColorMixItemList, ColorSpace, parsing};
++use crate::computed_value_flags::ComputedValueFlags;
+ use crate::derives::*;
+ use crate::device::Device;
+ use crate::parser::{Parse, ParserContext};
+@@ -445,6 +446,7 @@ impl SystemColor {
+         use crate::gecko_bindings::bindings;
+
+         let color = cx.device().system_nscolor(*self, cx.builder.color_scheme);
++        cx.builder.add_flags(ComputedValueFlags::USES_COLOR_SCHEME);
+         if cx.for_non_inherited_property {
+             cx.rule_cache_conditions
+                 .borrow_mut()
+@@ -520,6 +522,7 @@ pub enum SystemColor {
+ impl SystemColor {
+     #[inline]
+     fn compute(&self, cx: &Context) -> ComputedColor {
++        cx.builder.add_flags(ComputedValueFlags::USES_COLOR_SCHEME);
+         if cx.for_non_inherited_property {
+             cx.rule_cache_conditions
+                 .borrow_mut()

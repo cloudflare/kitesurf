@@ -191,7 +191,7 @@ pub(crate) fn is_judged(rule: &CssRule, guard: &SharedRwLockReadGuard) -> bool {
 
 /// A restyle compares these pseudo-elements. Boxes and paint look the others up when they need
 /// them, or ask once per page whether any rule names them, so a restyle does not reach them.
-fn has_tracked_pseudo(selector: &Selector<SelectorImpl>) -> bool {
+pub(crate) fn has_tracked_pseudo(selector: &Selector<SelectorImpl>) -> bool {
     match selector.pseudo_elements().as_slice() {
         [] => true,
         [pseudo] => matches!(
