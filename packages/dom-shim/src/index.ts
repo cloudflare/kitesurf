@@ -10,6 +10,13 @@ import type { BuildDocumentOpts } from "./state.js";
 import { getInternalState } from "./internal-state.js";
 import { createModelContext, acquireModelContext, ModelContext, Tool } from "./model-context.js";
 import {
+  KsUserActivation,
+  consumeHistoryActionUserActivation,
+  getUserActivation,
+  notifyUserActivation,
+  resetUserActivation,
+} from "./user-activation.js";
+import {
   ELEMENT_NODE,
   TEXT_NODE,
   COMMENT_NODE,
@@ -520,6 +527,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   setParseFragmentInContext(parseFragmentInContext);
   setDocumentId(DOCUMENT_ID);
   setScopedQueries(scopedQuerySelector, scopedQuerySelectorAll);
+  resetUserActivation();
 
   // Define modelContext and finalize DocumentImpl before `new DocumentImpl()` promotes its
   // prototype to a fast prototype map (redefining ~100 descriptors afterward hits O(N^2)).
@@ -700,6 +708,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   }
   finalizeInterface(CanvasGradientShim, idlInterfaceMeta("CanvasGradient", { brandOps: true }));
   finalizeInterface(CanvasPatternShim, idlInterfaceMeta("CanvasPattern", { brandOps: true }));
+  finalizeInterface(KsUserActivation, idlInterfaceMeta("UserActivation", { brandAttrs: true }));
   // The forwarders already check the receiver (canvas2d.ts); this pins
   // name, arity and enumerability.
   finalizeInterface(
@@ -742,6 +751,10 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     AnimationTimeline: KsAnimationTimeline,
     DocumentTimeline: KsDocumentTimeline,
     AnimationPlaybackEvent: KsAnimationPlaybackEvent,
+    UserActivation: KsUserActivation,
+    __ks_getUserActivation: getUserActivation,
+    __ks_notifyUserActivation: notifyUserActivation,
+    __ks_consumeUserActivation: consumeHistoryActionUserActivation,
     ErrorEvent: KsErrorEvent,
     PromiseRejectionEvent: KsPromiseRejectionEvent,
     BeforeUnloadEvent: KsBeforeUnloadEvent,

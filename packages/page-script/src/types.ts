@@ -126,6 +126,7 @@ export interface ShimNavigator {
   languages?: readonly string[];
   platform?: string;
   mediaDevices?: unknown;
+  userActivation?: unknown;
 }
 
 export type { BuildDocumentResult } from "./dom-shim.js";
@@ -162,6 +163,7 @@ export interface PageScriptGlobals extends DomShimGlobals {
   Animation?: BuildDocumentResult["Animation"];
   AnimationEffect?: BuildDocumentResult["AnimationEffect"];
   KeyframeEffect?: BuildDocumentResult["KeyframeEffect"];
+  UserActivation?: BuildDocumentResult["UserActivation"];
   AnimationTimeline?: BuildDocumentResult["AnimationTimeline"];
   DocumentTimeline?: BuildDocumentResult["DocumentTimeline"];
   AnimationPlaybackEvent?: BuildDocumentResult["AnimationPlaybackEvent"];

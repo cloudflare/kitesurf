@@ -32,6 +32,7 @@ import {
   setCookieString,
 } from "./state.js";
 import { boundFromGlobal } from "./registries.js";
+import { getUserActivation } from "./user-activation.js";
 import { getDocId } from "./mutations/attached.js";
 import {
   DEFAULT_VIEWPORT_HEIGHT_CSS_PX,
@@ -536,6 +537,9 @@ function buildWindow(document: DocumentImpl) {
     languages: ["en-US", "en"],
     onLine: true,
     cookieEnabled: false,
+    get userActivation() {
+      return getUserActivation();
+    },
     sendBeacon(url: string, _data?: string | object | null) {
       new URL(url, getCurrentUrl());
       return true;

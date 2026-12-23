@@ -546,6 +546,7 @@ function scrollToFragment(url: string): void {
 let __ks_dispatchTrustedEvent: ((target: any, event: any) => boolean) | null = null;
 let __ks_activateLabel: BuildDocumentResult["__ks_activateLabel"] | null = null;
 let __ks_commitTextChange: BuildDocumentResult["__ks_commitTextChange"] | null = null;
+let __ks_notifyUserActivation: (() => void) | null = null;
 
 let __ksRangeDrag: { el: any; changed: boolean } | null = null;
 
@@ -4631,6 +4632,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     __ks_dispatchTrustedEvent = built.__ks_dispatchTrustedEvent || null;
     __ks_activateLabel = built.__ks_activateLabel;
     __ks_commitTextChange = built.__ks_commitTextChange;
+    __ks_notifyUserActivation = built.__ks_notifyUserActivation;
     state.dispatchTrustedEvent = __ks_dispatchTrusted;
     const resourceTimings: ResourceTimingSeed[] = [];
     {
@@ -6209,6 +6211,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           }),
         );
       };
+      if (eventType === "mousedown" || eventType === "mouseup" || eventType === "click") {
+        __ks_notifyUserActivation?.();
+      }
       if (eventType === "mousedown") {
         __ksPointerDownCanceled = false;
         __ksPointerDownCanceled = !dispatchPointerEvent("pointerdown");
@@ -6417,6 +6422,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     internalState.pendingSubmitNav = null;
     try {
       const eventType = String(type || "keydown");
+      if (eventType === "keydown" && init?.key !== "Escape") {
+        __ks_notifyUserActivation?.();
+      }
       const event = new KeyboardEventConstructor(
         eventType,
         eventType === "keypress" ? keypressInit(init) : { ...(init || {}), composed: true },

@@ -1846,6 +1846,7 @@ export function installGlobals(
     if (built.DocumentTimeline) ksGlobal.DocumentTimeline = built.DocumentTimeline;
     if (built.AnimationPlaybackEvent)
       ksGlobal.AnimationPlaybackEvent = built.AnimationPlaybackEvent;
+    if (built.UserActivation) ksGlobal.UserActivation = built.UserActivation;
     if (built.BeforeUnloadEvent) globalThis.BeforeUnloadEvent = built.BeforeUnloadEvent;
     if (built.DeviceMotionEvent) globalThis.DeviceMotionEvent = built.DeviceMotionEvent;
     if (built.DeviceMotionEventAcceleration)
@@ -5524,6 +5525,28 @@ export function installGlobals(
           enumerable: false,
         });
       } catch {}
+    }
+
+    const navCtor = ksGlobalByKey.Navigator as (new () => object) | undefined;
+    if (typeof navCtor === "function" && navCtor.prototype) {
+      if (!Object.getOwnPropertyDescriptor(navCtor.prototype, "userActivation")) {
+        Object.defineProperty(navCtor.prototype, "userActivation", {
+          configurable: true,
+          enumerable: true,
+          get(this: unknown) {
+            if (!(this instanceof navCtor)) {
+              throw new TypeError("Illegal invocation");
+            }
+            return built.__ks_getUserActivation();
+          },
+        });
+      }
+      if (win.navigator && Object.getPrototypeOf(win.navigator) !== navCtor.prototype) {
+        try {
+          Reflect.deleteProperty(win.navigator, "userActivation");
+          Object.setPrototypeOf(win.navigator, navCtor.prototype);
+        } catch {}
+      }
     }
 
     const mirrorKeys = [

@@ -2500,7 +2500,7 @@ export interface NavigationTransition {
   // readonly finished: Promise<void>;
 }
 export interface Navigator {
-  // readonly userActivation: UserActivation;
+  readonly userActivation: UserActivation;
   // readonly maxTouchPoints: number;
   // readonly appCodeName: string;
   // readonly appName: string;
@@ -3114,8 +3114,8 @@ export interface UIEvent extends Event {
 export interface URL {
 }
 export interface UserActivation {
-  // readonly hasBeenActive: boolean;
-  // readonly isActive: boolean;
+  readonly hasBeenActive: boolean;
+  readonly isActive: boolean;
 }
 export interface ValidityState {
   readonly valueMissing: boolean;
