@@ -6,6 +6,7 @@ use smallvec::SmallVec;
 use wave_dom::NodeId;
 
 use crate::box_tree::{BoxKind, BoxTree};
+use crate::field_text::FieldText;
 use crate::style_extract::BoxStyle;
 use crate::fragment::{DetailedGridInfo, FragmentGlyph, FragmentPayload, FragmentTree, LineItem};
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
@@ -291,6 +292,18 @@ impl<'a> LayoutView<'a> {
     #[inline]
     pub fn glyphs(self) -> &'a [FragmentGlyph] {
         self.fragments.glyphs()
+    }
+
+    /// Where the text of a form field starts in its border box.
+    #[inline]
+    pub fn field_text_origin(
+        self,
+        text: &FieldText,
+        piece: Piece,
+        scroll: PhysicalPoint,
+    ) -> Option<PhysicalPoint> {
+        let fragment = self.fragments.get(piece.0)?;
+        Some(text.origin(self.fragments, fragment, scroll))
     }
 
     #[inline]

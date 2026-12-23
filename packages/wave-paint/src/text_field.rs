@@ -10,8 +10,9 @@ use std::ops::Range;
 use style::properties::ComputedValues;
 use wave_dom::{Document, NodeId};
 use wave_layout::field_text::{FieldText, CARET_WIDTH};
-use wave_layout::fragment::{Fragment, FragmentGlyph, FragmentTree, LineItem};
+use wave_layout::fragment::{FragmentGlyph, LineItem};
 use wave_layout::geometry::{snap_to_pixel, PhysicalPoint, PhysicalRect};
+use wave_layout::view::{LayoutView, Piece, Rounded};
 
 use crate::backgrounds_text::{glyph_run_style, paint_control_box};
 use crate::selected_text::{split_selected, Highlight};
@@ -26,8 +27,8 @@ pub(crate) struct TextField<'a> {
     pub node: NodeId,
     pub style: Option<&'a ComputedValues>,
     pub text: &'a FieldText,
-    pub fragments: &'a FragmentTree,
-    pub fragment: &'a Fragment,
+    pub view: LayoutView<'a>,
+    pub piece: Piece,
     pub abs_origin: PhysicalPoint,
     pub scroll: PhysicalPoint,
     pub bounds: PhysicalRect,
@@ -58,13 +59,20 @@ impl TextField<'_> {
     /// The part of the field that shows text. A long line must not run over an icon that a page
     /// puts in the padding of an input, while a textarea scrolls its padding too.
     fn clip(&self) -> PhysicalRect {
-        let (tree, field) = (self.fragments, self.fragment);
-        let place = |rect| local_to_abs(rect, field.border_rect, self.abs_origin);
-        let padding = place(field.padding_rect(tree));
+        let (view, piece) = (self.view, self.piece);
+        let Some(Rounded(border)) = view.border_box(piece) else {
+            return PhysicalRect::default();
+        };
+        let place = |rect| local_to_abs(rect, border, self.abs_origin);
+        let padding = view
+            .padding_box(piece)
+            .map_or(PhysicalRect::default(), |Rounded(rect)| place(rect));
         if self.text.is_multiline() {
             return padding;
         }
-        let content = place(field.content_rect(tree));
+        let content = view
+            .content_box(piece)
+            .map_or(PhysicalRect::default(), |Rounded(rect)| place(rect));
         PhysicalRect {
             x: content.x,
             width: content.width,
@@ -73,7 +81,12 @@ impl TextField<'_> {
     }
 
     fn paint_text<S: PaintSink>(&self, sink: &mut S, clip: PhysicalRect) {
-        let start = self.text.origin(self.fragments, self.fragment, self.scroll);
+        let Some(start) = self
+            .view
+            .field_text_origin(self.text, self.piece, self.scroll)
+        else {
+            return;
+        };
         let origin = PhysicalPoint {
             x: self.abs_origin.x + start.x,
             y: self.abs_origin.y + start.y,
