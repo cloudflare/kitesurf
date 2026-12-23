@@ -7,9 +7,11 @@
 use crate::atom::Atom;
 use crate::builtins::object::{define_data, own_entry};
 use crate::builtins::proxy::same_value;
+use crate::builtins::symbol::SYMBOL_TO_STRING_TAG;
 use crate::builtins::{fresh_object, make_array_owned, sval, with_roots};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ObjHeader, ObjectKind, ProxyData, SlabClass};
+use crate::host::{HostHooks, PropDesc};
 use crate::module::graph::{BindingName, ModuleGraph, ModuleId};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
@@ -521,7 +523,27 @@ pub(crate) fn collect_export_names(graph: &ModuleGraph, id: ModuleId) -> Res<Vec
     Ok(names)
 }
 
+/// Makes the target of the proxy. The proxy checks what the handler answers against it.
+fn build_target(vm: &mut Vm, names: &[String], tag: Value) -> Res<Value> {
+    let host = &mut crate::DefaultHost;
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.proto = None;
+    let target = Value::from_object(vm.rooted_alloc_object(SlabClass::Class0, header));
+    vm.root_temp(target);
+    let fixed = PropDesc::data(tag, false, false, false);
+    let live = PropDesc::data(Value::UNDEFINED, true, true, false);
+    let tag_key = Value::from_symbol(SYMBOL_TO_STRING_TAG);
+    let mut defined = define_own_property(vm, host, target, tag_key, &fixed)?;
+    for name in names {
+        let key = sval(vm, name);
+        vm.root_temp(key);
+        defined &= define_own_property(vm, host, target, key, &live)?;
+    }
+    defined &= prevent_extensions(vm, host, target)?;
+    debug_assert!(defined, "namespace target");
+    Ok(target)
+}
+
 /// Builds a native-Rust proxy handler and wraps `target` without synthesizing JS source.
 fn build_namespace_proxy(
     vm: &mut Vm,
@@ -532,10 +554,13 @@ fn build_namespace_proxy(
     deferred_helper: Option<Value>,
 ) -> Res<Value> {
     let deferred = deferred_helper.is_some();
+    with_roots(vm, |vm| {
         if let Some(helper) = deferred_helper {
             vm.root_temp(helper);
         }
         let tag = sval(vm, tag_text(deferred));
+        vm.root_temp(tag);
+        let target = build_target(vm, names, tag)?;
 
         let map_id = fresh_object(
             vm,
@@ -548,6 +573,7 @@ fn build_namespace_proxy(
         vm.root_temp(map_val);
 
         let mut key_vals = Vec::with_capacity(names.len().saturating_add(1));
+        let host = &mut crate::DefaultHost;
         for name in names {
             let resolved = graph
                 .resolve_export(id, name)?
@@ -585,6 +611,7 @@ fn build_namespace_proxy(
             None,
         );
         let handler = Value::from_object(handler_id);
+        vm.root_temp(handler);
         write_slot(vm, handler_id, NS_MAP_SLOT, map_val)?;
         write_slot(vm, handler_id, NS_KEYS_SLOT, keys_array)?;
         write_slot(vm, handler_id, NS_DEFERRED_SLOT, bool_val(deferred))?;
@@ -604,7 +631,15 @@ fn build_namespace_proxy(
         }
 
         let header = ObjHeader::new(ObjectKind::Ordinary);
+        let object = vm.heap.alloc_object(SlabClass::Class0, header);
+        let mut patched = vm.heap.header(object);
         patched.kind = ObjectKind::Proxy;
+        patched.shape = ShapeId::PROXY;
+        patched.payload = u64::from(raw);
+        vm.heap.set_header(object, &patched);
+        vm.heap.keep_alive_until_job_end(Value::from_object(object));
+        Ok(Value::from_object(object))
+    })
 }
 
 pub(crate) fn build_namespace(

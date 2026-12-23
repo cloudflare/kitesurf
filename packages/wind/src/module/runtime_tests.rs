@@ -776,10 +776,82 @@ fn released_prepared_program_keeps_json_module_on_retry() {
     assert_eq!(eval_text(&mut r, "out"), "49");
 }
 
+/// Building one takes a script, and most modules of a page never need theirs.
+#[test]
+fn namespaces_are_built_for_those_who_ask() {
+    let mut l = Loader::default();
+    l.source(
+        "main",
+        "import { a } from 'x'; import * as y from 'y'; out = a + y.z.b",
+    );
+    l.source("x", "export const a = 'a'");
+    l.source("y", "export * as z from 'z'");
+    l.source("z", "export const b = 'b'");
+    let (mut r, mut rt, mut host) = (realm(), ModuleRuntime::new(), TestHost::new());
+    r.eval_value("var out", &mut host).expect("setup");
+    let run = |r: &mut Realm, rt: &mut ModuleRuntime, l: &mut Loader, url| {
+        run_module(rt, r, l, url, None, &mut TestHost::new()).expect(url)
+    };
     let built = |rt: &ModuleRuntime| {
+        ["main", "x", "y", "z"]
+            .into_iter()
+            .zip(0..4)
             .filter(|&(_, id)| rt.has_namespace(ModuleId(id)))
+            .map(|m| m.0)
+            .collect::<Vec<_>>()
+    };
+    run(&mut r, &mut rt, &mut l, "main");
     assert_eq!(built(&rt), ["main", "y", "z"]);
+    let out = r.eval_value("out", &mut host).expect("out");
+    assert_eq!(as_text(&r.vm, out), "ab");
+    let x = run(&mut r, &mut rt, &mut l, "x");
     assert_eq!(built(&rt), ["main", "x", "y", "z"]);
+    let atom = r.vm.intern("a");
+    let a = get_property(&mut r.vm, &mut host, x, atom).expect("export");
+    assert_eq!(as_text(&r.vm, a), "a");
+}
+
+/// A module that is imported later gets its namespace from a page that already ran.
+#[test]
+fn namespaces_do_not_use_functions_of_the_page() {
+    let mut l = Loader::default();
+    l.source("main", "import 'x'; import 'y'");
+    l.source("x", "export const a = 'a'; export { a as '0' }");
+    l.source("y", "export const b = 'b'");
+    l.source(
+        "late",
+        "import defer * as y from 'y';
+        const deferred = check(y, 'b', 'Deferred Module');
+        out = [check(await import('x'), 'a', 'Module'), deferred];",
+    );
+    let (mut r, mut rt, mut host) = (realm(), ModuleRuntime::new(), TestHost::new());
+    run_module(&mut rt, &mut r, &mut l, "main", None, &mut host).expect("main");
+    let page = "var out, ownKeys = Reflect.ownKeys, define = Reflect.defineProperty;
+        var describe = Reflect.getOwnPropertyDescriptor, tag = Symbol.toStringTag;
+        Object.defineProperty = Object.create = Object.preventExtensions = null;
+        Object.prototype.hasOwnProperty = Function.prototype.call = null;
+        Array.prototype.push = Array.prototype[Symbol.iterator] = null;
+        Object.prototype.get = Object.prototype.value = 1; Symbol = Reflect = null;
+        function check(ns, name, kind) {
+          var keys = ownKeys(ns), own = describe(ns, name), last = keys.length - 1;
+          var same = define(ns, name, { __proto__: null, value: name, writable: true });
+          var other = define(ns, name, { __proto__: null, value: 'other' });
+          var hidden = define(ns, name, { __proto__: null, enumerable: false });
+          var tagged = define(ns, tag, { __proto__: null, value: kind, writable: false });
+          var removed = delete ns[tag];
+          return keys[last - 1] + (keys[last] === tag) + ns[name] + own.value + own.writable
+            + own.configurable + ns[tag] + same + other + hidden + tagged + (name in ns) + removed;
+        }";
+    r.eval_value(page, &mut host).expect("page");
+    run_module(&mut rt, &mut r, &mut l, "late", None, &mut host).expect("late");
+    for (index, name, kind) in [(0, "a", "Module"), (1, "b", "Deferred Module")] {
+        let source = format!("out[{index}]");
+        let got = r.eval_value(&source, &mut host).expect("out");
+        let expected = format!("{name}true{name}{name}truefalse{kind}truefalsefalsetruetruefalse");
+        assert_eq!(as_text(&r.vm, got), expected);
+    }
+}
+
         "obj:v;catch:c;loop:l;decl:vd;entry;"
 
 #[test]
