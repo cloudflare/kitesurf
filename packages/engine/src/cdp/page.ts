@@ -545,7 +545,8 @@ async function saveCurrentHistoryScroll(ctx: DispatchCtx, target: TargetState): 
 }
 
 // HTML/Infra "strip and collapse ASCII whitespace" (U+0009, U+000A, U+000C, U+000D, U+0020).
-function stripAndCollapseAsciiWhitespace(s: string): string {
+function stripAndCollapseAsciiWhitespace(s: string | undefined): string {
+  if (!s) return "";
   return s.replace(/[\t\n\f\r ]+/g, " ").replace(/^ | $/g, "");
 }
 
