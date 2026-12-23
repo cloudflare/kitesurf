@@ -20,6 +20,9 @@ pub(super) enum ArgumentsUse {
     /// Reads `arguments` only through non-optional `arguments.length` in the function itself,
     /// with no declarations or mutations, so the caller's argument count is all it needs.
     LengthOnly,
+    /// Reads `arguments` only via non-optional `arguments.length` and `arguments[key]` in the
+    /// function itself, with unmodified parameters and no declarations or other uses.
+    Indexed,
     /// Every use is `x.apply(y, arguments)` in the function itself, and the parameters keep
     /// their values, so the registers always hold what the object would.
     Applied,
@@ -52,6 +55,7 @@ impl Compiler<'_> {
             declared_args: false,
             applied: false,
             length_read: false,
+            indexed_read: false,
             read: false,
             nested: 0,
         };
@@ -107,6 +111,7 @@ struct Scan<'a> {
     declared_args: bool,
     applied: bool,
     length_read: bool,
+    indexed_read: bool,
     /// Reads the object in a way that works the same whether it is mapped or not, but does not
     /// work without one.
     read: bool,
@@ -121,16 +126,16 @@ impl Scan<'_> {
             self.declared_args = true;
         }
         self.function(func, true);
-        if self.length_read
-            && !self.unsafe_args
-            && !self.declared_args
-            && !self.read
-            && !self.applied
-        {
-            return ArgumentsUse::LengthOnly;
+        if !self.unsafe_args && !self.declared_args && !self.read && !self.applied {
+            if self.length_read && !self.indexed_read {
+                return ArgumentsUse::LengthOnly;
+            }
+            if self.indexed_read && !self.param_written {
+                return ArgumentsUse::Indexed;
+            }
         }
         let mapped = self.param_written || self.unsafe_args;
-        match (mapped, self.read || self.length_read) {
+        match (mapped, self.read || self.length_read || self.indexed_read) {
             (true, _) => ArgumentsUse::Mapped,
             (false, true) => ArgumentsUse::Object,
             (false, false) => ArgumentsUse::Applied,
@@ -614,7 +619,11 @@ impl Scan<'_> {
                             }
                         }
                         MemberProp::Expr(key) => {
-                            self.read = true;
+                            if !optional && self.nested == 0 {
+                                self.indexed_read = true;
+                            } else {
+                                self.read = true;
+                            }
                             self.expr(key, visible, false);
                         }
                         _ => {

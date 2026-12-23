@@ -292,7 +292,8 @@ impl Compiler<'_> {
                 optional: false,
             } if cleared == 0
                 && !matches!(self.arena.expr(object).kind, ExprKind::Super)
-                && !self.chain_needs_optional(inner) =>
+                && !self.chain_needs_optional(inner)
+                && self.indexed_arguments_reg(object).is_none() =>
             {
                 self.emit_element(dst, (object, key), true, node.span, span)?;
                 Ok(true)

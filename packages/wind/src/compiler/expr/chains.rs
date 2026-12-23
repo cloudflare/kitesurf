@@ -98,6 +98,7 @@ impl<'a> Compiler<'a> {
             };
             if matches!(self.arena.expr(object).kind, ExprKind::Super)
                 || self.is_arguments_length(cur)
+                || self.is_indexed_arguments(cur)
             {
                 break;
             }
@@ -216,6 +217,7 @@ impl<'a> Compiler<'a> {
         {
             if matches!(self.arena.expr(object).kind, ExprKind::Super)
                 || self.is_arguments_length(cur)
+                || self.is_indexed_arguments(cur)
             {
                 break;
             }
