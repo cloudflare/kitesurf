@@ -907,6 +907,8 @@ impl Sweep<'_, '_> {
         };
         let (x, y) = if top_open {
             let open_margin = open.with(pending).sum();
+            // The margins since the last float move the ones before this one, too.
+            floats.move_open_floats(open_margin);
             floats.place_open(style, margin_box, bfc_top + cursor, top_shift, open_margin)
         } else {
             floats.place(style, margin_box, bfc_top + cursor, pending.sum())
@@ -1047,7 +1049,9 @@ impl Sweep<'_, '_> {
         style: u32,
         reason: Option<Reason>,
     ) {
-        let (record, old) = if let Some(result) = self.flow_container(index, node, style) {
+        let flowed = self.flow_container(index, node, style);
+        let is_flow_container = flowed.is_some();
+        let (record, old) = if let Some(result) = flowed {
             result
         } else {
             let key = {
@@ -1102,7 +1106,7 @@ impl Sweep<'_, '_> {
             height: old.rect.height,
             margins,
             child: None,
-            auto_inline: false,
+            auto_inline: is_flow_container && entry.style.width.is_auto(),
         };
         self.place_island(index, record, old, top, shift);
     }
@@ -1133,8 +1137,15 @@ impl Sweep<'_, '_> {
         if let Some(record) = self.records.blocks.get_mut(record) {
             record.y = y;
         }
+        let hidden = top
+            .node
+            .and_then(|node| self.doc.element(node))
+            .and_then(|el| self.styles.of(el))
+            .is_some_and(|style| self.styles.get(style).style.hides_baselines());
         let frame = &mut self.state.frames[index];
-        frame.note_baselines(y + old.first_baseline, y + old.last_baseline);
+        if !hidden {
+            frame.note_baselines(y + old.first_baseline, y + old.last_baseline);
+        }
         frame.note_reach(y, y + old.rect.height);
         self.advance(index, placed, ending);
     }

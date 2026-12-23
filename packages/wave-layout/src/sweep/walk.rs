@@ -12,7 +12,7 @@ use style::selector_parser::PseudoElement;
 use wave_dom::{Document, NodeId};
 
 use super::flat;
-use super::floats::{Band, Floats};
+use super::floats::{Band, Floats, FIT_SLACK};
 use super::flow::{
     resolve_in, Ending, Frame, Strut, FRAME_AUTO_HEIGHT, FRAME_BFC, FRAME_END_TAKEN, FRAME_FLAT,
     FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
@@ -734,6 +734,12 @@ fn band_position(
     if floats.is_empty() {
         // A child wider than the band, from negative inline margins, starts no higher than 0.
         let (by, _, _) = floats.band_for_block(at, inline, top.height, top.margins);
+        if by > at && top.auto_inline {
+            let (_, ls, le) = floats.band_for_block(at, 0.0, top.height, top.margins);
+            if top.width <= le - ls + FIT_SLACK {
+                return (search, None);
+            }
+        }
         return (by - parent.bfc_top, None);
     }
     let (by, ls, le) = floats.band_for_block(at, inline, top.height, top.margins);
@@ -1095,7 +1101,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
             };
             let parent = &mut self.state.frames[parent];
             let top = (parent.used.edge_top + placed) + shift;
-            parent.note_baselines(top + frame.first_baseline, top + frame.last_baseline);
+            let hidden = self.styles.get(frame.style).style.hides_baselines();
+            if !hidden {
+                parent.note_baselines(top + frame.first_baseline, top + frame.last_baseline);
+            }
             parent.note_reach(top + frame.reach.0, top + ending.height.max(frame.reach.1));
         }
         let end = self.records.blocks.len();

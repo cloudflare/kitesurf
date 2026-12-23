@@ -857,7 +857,8 @@ impl<'a> Sweep<'a, '_> {
         let reason =
             match result.and_then(|id| self.records.blocks.get(id).ok_or("missing".to_string())) {
                 Ok(root) => {
-                    let baseline = |v: f32| (!v.is_nan()).then_some(v);
+                    let hidden = child.style.hides_baselines();
+                    let baseline = |v: f32| (!v.is_nan() && !hidden).then_some(v);
                     return Answer {
                         inline: root.width,
                         size: ItemSize {
