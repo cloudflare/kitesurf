@@ -16,7 +16,7 @@ use wind::vm::{Vm, get_element, get_property, set_element};
 
 use super::backend::V8Host;
 use super::classes;
-use super::construct_result::construct_result_to_v8;
+use super::construct_result::result_to_v8;
 use super::handles::{SharedRef, V8_ERROR_NAMES, wind_error_intrinsic, with_active_vm};
 use super::proxy_traps;
 use crate::js::wind_bridge::WindBridgeHost;
@@ -778,18 +778,9 @@ fn proxy_apply(
     with_active_host(shared, Ok(JsValue::UNDEFINED), |vm, host| {
         let this_wind = v8_to_wind_in(vm, host, shared, this, 0);
         let args_wind = convert_args(vm, host, shared, args);
-        let out = vm.call_value(value, this_wind, &args_wind, host);
         // Convert before returning so the V8 proxy roots the result before the host ends the job.
-        match out {
-            Ok(v) => {
-                shared.borrow_mut().clear_v8_errors();
-                Ok(wind_to_v8_in(vm, host, shared, v, 0))
-            }
-            Err(error) => {
-                let rt = super::runtime::RuntimeError::from_js(&error, None, Some(shared));
-                Err(super::runtime::error_to_js(&rt))
-            }
-        }
+        let out = vm.call_value(value, this_wind, &args_wind, host);
+        result_to_v8(vm, host, shared, out)
     })
 }
 
@@ -804,6 +795,6 @@ fn proxy_construct(
     with_active_host(shared, Ok(JsValue::UNDEFINED), |vm, host| {
         let args_wind = convert_args(vm, host, shared, args);
         let outcome = vm.construct_value(host, value, &args_wind);
-        construct_result_to_v8(vm, host, shared, outcome)
+        result_to_v8(vm, host, shared, outcome)
     })
 }

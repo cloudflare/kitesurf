@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Converts a Wind constructor result or error into the V8 construct trap's outcome.
+//! Converts a Wind call or constructor result or error into V8's own result or thrown value.
 
 use wasm_bindgen::JsValue;
 use wind::error::JsError;
@@ -42,7 +42,7 @@ fn is_wind_error(vm: &Vm, value: Value) -> bool {
     false
 }
 
-pub(super) fn construct_result_to_v8(
+pub(super) fn result_to_v8(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     shared: &SharedRef,
