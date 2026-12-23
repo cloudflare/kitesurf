@@ -466,8 +466,14 @@ impl<'a> RecordView<'a> {
             bottom: edges[2],
             left: edges[3],
         };
+        let border = self
+            .records
+            .borders
+            .get(&piece.0)
+            .copied()
+            .unwrap_or_else(|| physical(resolved.border));
         Some(Edges {
-            border: physical(resolved.border),
+            border,
             padding: physical(resolved.padding),
         })
     }

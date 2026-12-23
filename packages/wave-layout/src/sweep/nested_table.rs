@@ -10,7 +10,7 @@ use super::{Adapter, Child, ItemSize, Items, Nested};
 use crate::box_tree::BoxTree;
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::table::{edges, padding_edges, table_edges, CellPlan, Run};
-use crate::geometry::{PhysicalRect, WritingMode};
+use crate::geometry::{PhysicalEdges, PhysicalRect, WritingMode};
 use crate::style_extract::{BoxStyle, VerticalAlign};
 use crate::sweep::record::{BlockRecord, NO_BASELINE, RECORD_ANONYMOUS, RECORD_POSITIONED};
 use crate::sweep::table::{
@@ -293,6 +293,7 @@ fn emit(
     sorted.atomics.clear();
     sorted.atomic_ranges.clear();
     sorted.positioned.clear();
+    sorted.borders.clear();
     let mut rows_of = vec![usize::MAX; parts.items.len()];
     for &i in &order {
         let rect = rects.get(i).copied().unwrap_or_default();
@@ -355,6 +356,20 @@ fn emit(
         }
         index[i] = base;
         ends[i] = base + (live.end.block - live.start.block);
+        if kind == Kind::Cell && parts.collapsed.is_some() {
+            if let Some(plan) = laid.get(i) {
+                let b = plan.border;
+                sorted.borders.insert(
+                    base,
+                    PhysicalEdges {
+                        top: b[0],
+                        right: b[1],
+                        bottom: b[2],
+                        left: b[3],
+                    },
+                );
+            }
+        }
         let (parent, origin) = if kind == Kind::Cell {
             let cell = parts.cell_of[i];
             let row_item = parts
@@ -425,6 +440,18 @@ fn emit(
     if out.top != 0.0 {
         sweep.records.captions.insert(table, out.top);
     }
+    if let Some(collapsed) = parts.collapsed.as_ref() {
+        let (border, _, _, _) = table_edges(items.style, Some(collapsed), 0.0);
+        sweep.records.borders.insert(
+            table,
+            PhysicalEdges {
+                top: border[0],
+                right: border[1],
+                bottom: border[2],
+                left: border[3],
+            },
+        );
+    }
     sweep.records.rollback(start);
     for block in sorted.blocks.drain(..) {
         sweep.records.blocks.push(block);
@@ -438,6 +465,9 @@ fn emit(
         .atomic_ranges
         .append(&mut sorted.atomic_ranges);
     sweep.records.positioned.append(&mut sorted.positioned);
+    for (id, border) in sorted.borders.drain() {
+        sweep.records.borders.insert(id, border);
+    }
     sweep.work.sorted = sorted;
 }
 

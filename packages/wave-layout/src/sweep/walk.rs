@@ -66,6 +66,8 @@ pub(super) struct Records {
     pub(super) margins: rustc_hash::FxHashMap<u32, PhysicalEdges>,
     /// Height of the top captions of a table, keyed by the table's record.
     pub(super) captions: rustc_hash::FxHashMap<u32, f32>,
+    /// Used borders of collapsed tables and their cells, keyed by record.
+    pub(super) borders: rustc_hash::FxHashMap<u32, PhysicalEdges>,
     pub(super) stats: nested::Stats,
 }
 

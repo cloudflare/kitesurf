@@ -76,6 +76,7 @@ impl Records {
         self.positioned.truncate(mark.positioned);
         self.margins.retain(|&id, _| id < mark.block);
         self.captions.retain(|&id, _| id < mark.block);
+        self.borders.retain(|&id, _| id < mark.block);
     }
 }
 
@@ -430,6 +431,7 @@ struct Sorted {
     positioned: Vec<PositionedRecord>,
     margins: rustc_hash::FxHashMap<u32, PhysicalEdges>,
     captions: rustc_hash::FxHashMap<u32, f32>,
+    borders: rustc_hash::FxHashMap<u32, PhysicalEdges>,
 }
 
 impl Records {
@@ -462,6 +464,9 @@ impl Records {
             }
             if let Some(&top) = self.captions.get(&index) {
                 sorted.captions.insert(shift(index), top);
+            }
+            if let Some(&border) = self.borders.get(&index) {
+                sorted.borders.insert(shift(index), border);
             }
         }
         for index in item.start.paragraph..item.end.paragraph {
@@ -527,6 +532,7 @@ impl Records {
         sorted.positioned.clear();
         sorted.margins.clear();
         sorted.captions.clear();
+        sorted.borders.clear();
         for item in live.iter().flatten() {
             let base = start.block + sorted.blocks.len() as u32;
             let paragraph = start.paragraph + sorted.paragraphs.len() as u32;
@@ -547,6 +553,9 @@ impl Records {
         }
         for (id, top) in sorted.captions.drain() {
             self.captions.insert(id, top);
+        }
+        for (id, border) in sorted.borders.drain() {
+            self.borders.insert(id, border);
         }
         Some(())
     }
