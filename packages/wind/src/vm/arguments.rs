@@ -109,14 +109,13 @@ fn arguments_thrower(
     ))
 }
 
-fn strict_thrower(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
-    let key = vm.atoms.intern("__ks_arguments_thrower");
-    if let Some(binding) = vm.global_binding(key) {
-        return Ok(binding.value);
+fn strict_thrower(vm: &mut Vm) -> Value {
+    if let Some(id) = vm.intrinsics.throw_type_error {
+        return Value::from_object(id);
     }
     let value = vm.register_native(Atom::CALLEE, arguments_thrower);
-    vm.declare_global(key, value, true);
-    Ok(value)
+    vm.intrinsics.throw_type_error = value.as_object();
+    value
 }
 
 /// Builds an unmapped arguments object from the frame's current registers.
@@ -218,7 +217,7 @@ pub(crate) fn create(
 /// Builds the arguments object from rooted register values and parameter mappings.
 fn build(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    _host: &mut dyn HostHooks<Vm>,
     frame: CallFrame,
     values: Vec<Value>,
     mapping: Vec<Option<UpvalId>>,
@@ -255,7 +254,7 @@ fn build(
     let mut dict = DictObject::new();
     dict.insert(Atom::LENGTH, hidden, length, Value::UNDEFINED);
     if restricted {
-        let thrower = strict_thrower(vm, host)?;
+        let thrower = strict_thrower(vm);
         vm.root_temp(thrower);
         dict.insert(Atom::CALLEE, PropertyFlags::ACCESSOR, thrower, thrower);
     } else {
@@ -318,6 +317,21 @@ mod tests {
              [a.length, b.length, b.extra, b.other, 'callee' in c, d.length, d.callee === make,
               Object.keys(d).join('')].join()",
             "9,got,e,o,false,2,true,01",
+        );
+    }
+
+    #[test]
+    fn strict_arguments_shares_realm_throw_type_error() {
+        check(
+            "const a = (function () { 'use strict'; return arguments })(1);
+             const b = (function () { 'use strict'; return arguments })(2);
+             const ca = Object.getOwnPropertyDescriptor(a, 'callee');
+             const cb = Object.getOwnPropertyDescriptor(b, 'callee');
+             const caller = Object.getOwnPropertyDescriptor(Function.prototype, 'caller');
+             [ca.get === cb.get, ca.set === cb.set, ca.get === caller.get,
+              ca.get === caller.set, ca.get.name, Object.isFrozen(ca.get),
+              (() => { try { new ca.get() } catch (error) { return error.name } })()].join()",
+            "true,true,true,true,,true,TypeError",
         );
     }
 

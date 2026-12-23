@@ -17,6 +17,9 @@ pub(super) enum ArgumentsUse {
     /// connect the two.
     Mapped,
     Object,
+    /// Reads `arguments` only through non-optional `arguments.length` in the function itself,
+    /// with no declarations or mutations, so the caller's argument count is all it needs.
+    LengthOnly,
     /// Every use is `x.apply(y, arguments)` in the function itself, and the parameters keep
     /// their values, so the registers always hold what the object would.
     Applied,
@@ -44,7 +47,11 @@ impl Compiler<'_> {
             apply_atom,
             call_atom,
             slice_atom,
-            mapped: false,
+            param_written: false,
+            unsafe_args: false,
+            declared_args: false,
+            applied: false,
+            length_read: false,
             read: false,
             nested: 0,
         };
@@ -95,7 +102,11 @@ struct Scan<'a> {
     apply_atom: Atom,
     call_atom: Atom,
     slice_atom: Atom,
-    mapped: bool,
+    param_written: bool,
+    unsafe_args: bool,
+    declared_args: bool,
+    applied: bool,
+    length_read: bool,
     /// Reads the object in a way that works the same whether it is mapped or not, but does not
     /// work without one.
     read: bool,
@@ -106,8 +117,20 @@ struct Scan<'a> {
 
 impl Scan<'_> {
     fn run(mut self, func: &FunctionAst) -> ArgumentsUse {
+        if self.is_param(self.args_atom) || func.name == Some(self.args_atom) {
+            self.declared_args = true;
+        }
         self.function(func, true);
-        match (self.mapped, self.read) {
+        if self.length_read
+            && !self.unsafe_args
+            && !self.declared_args
+            && !self.read
+            && !self.applied
+        {
+            return ArgumentsUse::LengthOnly;
+        }
+        let mapped = self.param_written || self.unsafe_args;
+        match (mapped, self.read || self.length_read) {
             (true, _) => ArgumentsUse::Mapped,
             (false, true) => ArgumentsUse::Object,
             (false, false) => ArgumentsUse::Applied,
@@ -134,19 +157,55 @@ impl Scan<'_> {
 
     fn note_write(&mut self, atom: Atom, visible: bool) {
         if self.is_param(atom) {
-            self.mapped = true;
+            self.param_written = true;
         }
         if visible && atom == self.args_atom {
-            self.mapped = true;
+            self.unsafe_args = true;
+        }
+    }
+
+    fn note_decl(&mut self, atom: Atom, visible: bool) {
+        if visible && atom == self.args_atom {
+            self.declared_args = true;
+        }
+    }
+
+    fn pattern_declares(&mut self, pat: PatId, visible: bool) {
+        if pat.is_none() {
+            return;
+        }
+        let arena = self.arena;
+        match &arena.pat(pat).kind {
+            PatKind::Ident(atom) => self.note_decl(*atom, visible),
+            PatKind::Default { pat, .. } | PatKind::Rest(pat) => {
+                let inner = *pat;
+                self.pattern_declares(inner, visible);
+            }
+            PatKind::Array { elems } => {
+                let elems = *elems;
+                for &elem in arena.pat_items(elems) {
+                    self.pattern_declares(elem, visible);
+                }
+            }
+            PatKind::Object { props } => {
+                let props = *props;
+                for prop in arena.pat_props(props) {
+                    match prop {
+                        PatProp::KeyValue { value, .. } => self.pattern_declares(*value, visible),
+                        PatProp::Shorthand { name, .. } => self.note_decl(*name, visible),
+                        PatProp::Rest(inner) => self.pattern_declares(*inner, visible),
+                    }
+                }
+            }
         }
     }
 
     fn function(&mut self, func: &FunctionAst, visible: bool) {
         if func.has_direct_eval {
-            self.mapped = true;
+            self.unsafe_args = true;
         }
         if func.name.is_some_and(|name| self.is_param(name)) {
-            self.mapped = true;
+            self.param_written = true;
         }
         let arena = self.arena;
         for &pat in arena.pat_items(func.params) {
@@ -194,6 +253,7 @@ impl Scan<'_> {
         let arena = self.arena;
         for decl in arena.declarators(decls) {
             let (pat, init) = (decl.pat, decl.init);
+            self.pattern_declares(pat, visible);
             self.pattern_defaults(pat, visible);
             if !init.is_none() {
                 self.expr(init, visible, false);
@@ -236,6 +296,7 @@ impl Scan<'_> {
                 || self.compiler.chain_needs_optional(call);
             self.expr(object, true, false);
             self.expr(first, true, false);
+            self.applied = true;
             return true;
         }
         if property_atom == self.call_atom {
@@ -269,7 +330,7 @@ impl Scan<'_> {
         match &arena.expr(id).kind {
             ExprKind::Identifier(atom) => {
                 if visible && *atom == self.args_atom {
-                    self.mapped = true;
+                    self.unsafe_args = true;
                 }
             }
             ExprKind::Member {
@@ -277,7 +338,7 @@ impl Scan<'_> {
             } => {
                 let (object, property) = (*object, *property);
                 if visible && self.is_args(object) {
-                    self.mapped = true;
+                    self.unsafe_args = true;
                 }
                 self.expr(object, visible, false);
                 if let MemberProp::Expr(key) = property {
@@ -447,7 +508,7 @@ impl Scan<'_> {
                 if write {
                     self.note_write(atom, visible);
                 } else if visible && atom == self.args_atom {
-                    self.mapped = true;
+                    self.unsafe_args = true;
                 }
             }
             ExprKind::Paren { inner } => {
@@ -530,23 +591,36 @@ impl Scan<'_> {
                 self.expr(arg, visible, write);
             }
             ExprKind::Member {
-                object, property, ..
+                object,
+                property,
+                optional,
             } => {
-                let (object, property) = (*object, *property);
+                let (object, property, optional) = (*object, *property, *optional);
                 if write {
                     if visible && self.is_args(object) {
-                        self.mapped = true;
+                        self.unsafe_args = true;
                     }
                     self.expr(object, visible, false);
                     if let MemberProp::Expr(key) = property {
                         self.expr(key, visible, false);
                     }
                 } else if visible && self.is_args(object) {
-                    self.read = true;
                     match property {
-                        MemberProp::Ident(atom) if atom == self.length_atom => {}
-                        MemberProp::Expr(key) => self.expr(key, visible, false),
-                        _ => self.mapped = true,
+                        MemberProp::Ident(atom) if atom == self.length_atom && !optional => {
+                            if self.nested == 0 {
+                                self.length_read = true;
+                            } else {
+                                self.read = true;
+                            }
+                        }
+                        MemberProp::Expr(key) => {
+                            self.read = true;
+                            self.expr(key, visible, false);
+                        }
+                        _ => {
+                            self.read = true;
+                            self.unsafe_args = true;
+                        }
                     }
                 } else {
                     self.expr(object, visible, false);
@@ -558,10 +632,16 @@ impl Scan<'_> {
             ExprKind::Call { callee, args, .. } => {
                 let (callee, args) = (*callee, *args);
                 if self.compiler.is_direct_eval_callee(callee) {
-                    self.mapped = true;
+                    self.unsafe_args = true;
                 }
                 if visible && self.safe_call(id, callee, args) {
                     return;
+                }
+                if visible
+                    && let ExprKind::Member { object, .. } = &arena.expr(self.strip(callee)).kind
+                    && self.is_args(*object)
+                {
+                    self.read = true;
                 }
                 self.expr(callee, visible, false);
                 for &arg in arena.expr_items(args) {
@@ -686,6 +766,7 @@ impl Scan<'_> {
                         let (kind, decls) = (*kind, *decls);
                         for decl in arena.declarators(decls) {
                             let pat = decl.pat;
+                            self.pattern_declares(pat, visible);
                             self.pattern_defaults(pat, visible);
                             if kind == VarKind::Var {
                                 self.pattern_writes(pat, visible);
@@ -730,6 +811,7 @@ impl Scan<'_> {
                 self.stmt(block, visible);
                 if let Some(clause) = handler {
                     let (param, body) = (clause.param, clause.body);
+                    self.pattern_declares(param, visible);
                     self.pattern_defaults(param, visible);
                     self.stmt(body, visible);
                 }
@@ -745,7 +827,7 @@ impl Scan<'_> {
             }
             StmtKind::With { object, body } => {
                 let (object, body) = (*object, *body);
-                self.mapped = true;
+                self.unsafe_args = true;
                 self.expr(object, visible, false);
                 self.stmt(body, false);
             }
@@ -757,11 +839,15 @@ impl Scan<'_> {
                 let func = *func;
                 if let Some(name) = arena.functions[func.0 as usize].name {
                     self.note_write(name, visible);
+                    self.note_decl(name, visible);
                 }
                 self.nested_function(func, visible);
             }
             StmtKind::ClassDecl { class } => {
                 let class = *class;
+                if let Some(name) = arena.classes.get(class.0 as usize).and_then(|c| c.name) {
+                    self.note_decl(name, visible);
+                }
                 self.class(class, visible);
             }
         }

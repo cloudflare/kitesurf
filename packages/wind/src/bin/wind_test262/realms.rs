@@ -412,7 +412,11 @@ fn create_realm(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<usize, JsEr
         sync_global_bindings(vm, host, id)?;
         // No property leads to %ThrowTypeError%. Strict functions put it in their `arguments`.
         let thrower = vm.atoms.intern("__ks_arguments_thrower");
-        if let Some(binding) = vm.global_binding(thrower) { let wrapped = wrap_value(vm, host, id, binding.value, true)?; vm.declare_global(thrower, wrapped, true); }
+        if let Some(binding) = vm.global_binding(thrower) {
+            let wrapped = wrap_value(vm, host, id, binding.value, true)?;
+            vm.intrinsics.throw_type_error = wrapped.as_object();
+            vm.declare_global(thrower, wrapped, true);
+        }
         install_realm_262(vm, host)
     })();
     restore_realm(vm, previous); setup?; Ok(id)

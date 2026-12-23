@@ -746,6 +746,8 @@ pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
             vm.declare_global(thrower_key, value, true);
             value
         };
+        intrinsics.throw_type_error = thrower.as_object();
+        vm.intrinsics.throw_type_error = intrinsics.throw_type_error;
         for restricted in ["caller", "arguments"] {
             let atom = vm.atoms.intern(restricted);
             let desc = PropDesc::accessor(thrower, thrower, false, true);

@@ -105,6 +105,7 @@ pub struct Intrinsics {
     pub error_ctor: Option<ObjectId>,
     pub error_stack_getter: Option<ObjectId>,
     pub error_stack_setter: Option<ObjectId>,
+    pub throw_type_error: Option<ObjectId>,
     pub host_classes: HostClassIds,
     pub promise: PromiseIntrinsics,
 }

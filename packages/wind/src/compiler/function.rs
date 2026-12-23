@@ -691,6 +691,10 @@ impl<'a> Compiler<'a> {
             true => self.arguments_use(fn_id, &plans),
             false => ArgumentsUse::Object,
         };
+        let virtual_arguments_length = uses_arguments
+            && arguments_use == ArgumentsUse::LengthOnly
+            && !is_generator
+            && !is_async;
         let kept_arguments = match arguments_use {
             ArgumentsUse::Applied if !is_generator && !is_async => self.keep_arguments(span)?,
             _ => 0,
@@ -813,7 +817,13 @@ impl<'a> Compiler<'a> {
                     resets.push((reg, wide));
                 }
             }
-            let arguments_reg = self.bind_arguments_object(uses_arguments, span)?;
+            let arguments_reg = if virtual_arguments_length {
+                let reg = self.alloc_hidden_local(span)?;
+                self.ctx_mut().arguments_length_reg = Some(reg);
+                None
+            } else {
+                self.bind_arguments_object(uses_arguments, span)?
+            };
             let mut arguments_payload = 0;
             if arguments_reg.is_some() {
                 flags |= ChunkFlags::NEEDS_ARGUMENTS;
