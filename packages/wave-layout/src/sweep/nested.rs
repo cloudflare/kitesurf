@@ -439,6 +439,7 @@ impl Sweep<'_, '_> {
         let top = Top {
             node: Some(node),
             margin: used.margin_top,
+            margin_strut: None,
             is_bfc,
             clears,
             clear,

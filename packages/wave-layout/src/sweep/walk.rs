@@ -14,8 +14,9 @@ use wave_dom::{Document, NodeId};
 use super::flat;
 use super::floats::{Band, Floats, FIT_SLACK};
 use super::flow::{
-    resolve_in, Ending, Frame, Strut, FRAME_AUTO_HEIGHT, FRAME_BFC, FRAME_END_TAKEN, FRAME_FLAT,
-    FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
+    resolve_in, Ending, Frame, Strut, FRAME_AUTO_HEIGHT, FRAME_BFC, FRAME_CLEARED_END,
+    FRAME_END_TAKEN, FRAME_FLAT, FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED, FRAME_SOLID,
+    FRAME_TOP_OPEN,
 };
 use super::dirty::Marks;
 use super::island::{Islands, Reason};
@@ -83,6 +84,8 @@ pub(super) struct Records {
 pub(super) struct Top {
     pub(super) node: Option<NodeId>,
     pub(super) margin: f32,
+    /// The whole margin strut when it has both signs, as for a block that collapses through.
+    pub(super) margin_strut: Option<Strut>,
     pub(super) is_bfc: bool,
     pub(super) clears: bool,
     pub(super) clear: crate::style_extract::ClearSide,
@@ -627,6 +630,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
     /// Give an open block its place, now that nothing can change its top margin any more. `line`
     /// is the style of the block with the line that closed the top.
     pub(super) fn settle(&mut self, index: usize, line: Option<u32>) {
+        self.settle_with(index, line, None);
+    }
+
+    fn settle_with(&mut self, index: usize, line: Option<u32>, margin_strut: Option<Strut>) {
         let frame = &self.state.frames[index];
         if frame.has(FRAME_PLACED) {
             return;
@@ -663,6 +670,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let top = Top {
             node: Some(frame.node),
             margin,
+            margin_strut,
             is_bfc: frame.has(FRAME_BFC),
             clears: flags & STYLE_CLEARS != 0,
             clear,
@@ -943,8 +951,14 @@ impl<'a, 'r> Sweep<'a, 'r> {
             .child
             .map_or(usize::MAX, |child| frames[child].float_start);
         let parent = &mut frames[index];
-        let mut pending = parent.pending;
-        pending.append_start(self.doc, top.node, top.margin);
+        let mut pending = match top.margin_strut {
+            Some(margin) => parent.pending.with(margin),
+            None => {
+                let mut pending = parent.pending;
+                pending.append_start(self.doc, top.node, top.margin);
+                pending
+            }
+        };
         let combined = pending;
         let closed = parent.open.with(combined);
         let mut edge = TopEdge {
@@ -1022,6 +1036,24 @@ impl<'a, 'r> Sweep<'a, 'r> {
         }
         let old = self.islands.block(node, Reason::Marker);
         (old.rect.y - edge_top - placed).max(0.0)
+    }
+
+    /// Whether a block that collapses through has clearance below the parent's floats.
+    fn clears_through(&self, index: usize, before_end: Strut) -> bool {
+        let frame = &self.state.frames[index];
+        let style = self.styles.get(frame.style);
+        if style.flags & STYLE_CLEARS == 0 {
+            return false;
+        }
+        let Some(floats) = self.floats_of(index - 1) else {
+            return false;
+        };
+        if floats.clears_open_of_before(style.style.clear, frame.float_start) {
+            return true;
+        }
+        let parent = &self.state.frames[index - 1];
+        let pre = parent.cursor + parent.pending.with(before_end).sum();
+        floats.clears_below_before(style.style.clear, parent.bfc_top + pre, frame.float_start)
     }
 
     /// Go on below a child.
@@ -1185,7 +1217,13 @@ impl<'a, 'r> Sweep<'a, 'r> {
             .then(|| style.contain_intrinsic_block(style.writing_mode));
         let hides_baselines = style.hides_baselines();
         let ending = self.state.frames[index].ending(self.doc, floats_end, contain);
-        if index > 0 && ending.through.is_none() {
+        let mut cleared_through = false;
+        if let Some((_, before_end)) = ending.through {
+            if index > 0 && self.clears_through(index, before_end) {
+                self.settle_with(index, None, Some(before_end));
+                cleared_through = true;
+            }
+        } else if index > 0 {
             self.settle(index, None);
         }
         if index == 0 {
@@ -1201,8 +1239,16 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let shift = frame.used.shift.1;
         let mut y = None;
         if let Some(parent) = index.checked_sub(1) {
-            let placed = if ending.through.is_some() {
-                let placed = self.collapse(parent, ending);
+            let placed = if let Some((all, before_end)) = ending.through {
+                let placed = if cleared_through {
+                    let parent = &mut self.state.frames[parent];
+                    parent.pending = all;
+                    parent.cursor = frame.placed_top - before_end.sum();
+                    parent.flags |= FRAME_CLEARED_END;
+                    frame.placed_top
+                } else {
+                    self.collapse(parent, ending)
+                };
                 y = Some((self.state.frames[parent].used.edge_top + placed) + shift);
                 placed
             } else {

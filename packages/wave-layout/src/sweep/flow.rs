@@ -275,6 +275,8 @@ pub(super) const FRAME_HAS_BLOCKS: u16 = 1 << 6;
 pub(super) const FRAME_END_TAKEN: u16 = 1 << 7;
 /// Its children or something inside it need the flat tree.
 pub(super) const FRAME_FLAT: u16 = 1 << 8;
+/// A child that collapses through it has clearance, so its end margins do not collapse.
+pub(super) const FRAME_CLEARED_END: u16 = 1 << 9;
 
 /// A block that is not finished: all that is needed to go on in it, together with its record.
 #[derive(Clone, Copy, Debug)]
@@ -347,11 +349,13 @@ impl Frame {
         let least = used.height.unwrap_or(0.0).max(used.min_height);
         let is_empty = self.cursor <= 0.0 && !self.has(FRAME_SOLID);
         let is_through = !self.has(FRAME_BFC)
+            && !self.has(FRAME_CLEARED_END)
             && !has_edges
             && least.min(used.max_height) <= 0.0
             && is_empty
             && contain.is_none_or(|value| value <= 0.0);
         let collapses_end = !self.has(FRAME_BFC)
+            && !self.has(FRAME_CLEARED_END)
             && !used.has_bottom_edge
             && self.has(FRAME_AUTO_HEIGHT)
             && used.height.is_none()
