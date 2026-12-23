@@ -222,7 +222,6 @@ impl Sweep<'_, '_> {
             && (replaced || own.width.is_auto() || own.width.resolve(Some(0.0)).is_some())
             && !own.writing_mode.is_vertical()
             && matches!(own.position, PositionKind::Static | PositionKind::Relative)
-            && own.direction == Direction::Ltr
     }
 
     fn inline_atomic_candidate(&mut self, node: NodeId, style: Option<u32>, run: &mut Run) {
