@@ -298,7 +298,7 @@ impl Sweep<'_, '_> {
         if !is_replaced {
             return false;
         }
-        if self.has_floats() || self.has_pseudos(node) {
+        if self.has_floats() || self.has_pseudos(style, node) {
             return false;
         }
         let parent = &self.state.frames[index];

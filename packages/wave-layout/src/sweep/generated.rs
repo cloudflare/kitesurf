@@ -160,6 +160,8 @@ pub(crate) struct Walker<'a> {
     styles: Vec<BoxStyle>,
     /// The extracted style of each distinct pseudo computed style, by its address.
     pseudo_styles: FxHashMap<usize, BoxStyle>,
+    /// The text style of a pseudo computed style, by its address and whether it is anonymous.
+    text_style_ids: FxHashMap<(usize, bool), u32>,
     frames: Vec<SummaryFrame>,
     reads_counter: bool,
     /// Whether `leave` builds the counter and quote summary of the subtree.
@@ -178,6 +180,7 @@ impl<'a> Walker<'a> {
             quote_depth: 0,
             styles: Vec::new(),
             pseudo_styles: FxHashMap::default(),
+            text_style_ids: FxHashMap::default(),
             frames: Vec::new(),
             reads_counter: false,
             summaries: true,
@@ -466,17 +469,25 @@ impl<'a> Walker<'a> {
         };
         let content = if !has_content || text.start == text.end {
             Pseudo::Nothing
-        } else if kind.is_none() {
-            let anonymous = BoxStyle::inherited_for_anonymous(&style, DisplayMode::Inline);
-            Pseudo::Text {
-                text,
-                style: self.push_style(anonymous),
-            }
         } else {
-            let text_style = inline_text_style(&style);
+            let anonymous = kind.is_none();
+            let key = (address, anonymous);
+            let style_id = match self.text_style_ids.get(&key).copied() {
+                Some(id) => id,
+                None => {
+                    let text_style = if anonymous {
+                        BoxStyle::inherited_for_anonymous(&style, DisplayMode::Inline)
+                    } else {
+                        inline_text_style(&style)
+                    };
+                    let id = self.push_style(text_style);
+                    self.text_style_ids.insert(key, id);
+                    id
+                }
+            };
             Pseudo::Text {
                 text,
-                style: self.push_style(text_style),
+                style: style_id,
             }
         };
         let marker = if is_list_item && kind.is_some() {

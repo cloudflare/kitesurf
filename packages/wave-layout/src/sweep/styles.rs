@@ -11,7 +11,7 @@ use wave_dom::element::ElementData;
 use wave_dom::{Document, NodeId};
 
 use super::flat;
-use super::generated::{GeneratedText, PieceText};
+use super::generated::{GeneratedText, PieceText, HAS_AFTER, HAS_BEFORE};
 use crate::box_tree::StyleId;
 use crate::fc::keyword_limits::is_content_size;
 use crate::style_extract::{
@@ -58,6 +58,8 @@ pub(super) struct SweepStyle {
     pub(super) hash: u64,
     /// Where the computed style is.
     pub(super) address: usize,
+    /// Which eager pseudo styles the element has: `HAS_BEFORE` and `HAS_AFTER`.
+    pub(super) pseudos: u8,
     /// The style of text in the block, once a paragraph asked for it.
     pub(super) text: Option<StyleId>,
     pub(super) style: BoxStyle,
@@ -67,7 +69,7 @@ pub(super) struct SweepStyle {
 /// change while the table borrows it, so an address never gets another style.
 pub(super) struct Styles<'a> {
     doc: &'a Document,
-    ids: FxHashMap<usize, u32>,
+    ids: FxHashMap<(usize, u8), u32>,
     list: Vec<SweepStyle>,
     /// Role of a `::before` or `::after` box, by the address of that pseudo's computed style.
     pseudo_roles: FxHashMap<usize, Option<Role>>,
@@ -104,6 +106,7 @@ impl<'a> Styles<'a> {
             flags: flags_of(style),
             hash: style.hash64(),
             address: parent.address,
+            pseudos: 0,
             text: None,
             style: style.clone(),
         };
@@ -113,19 +116,11 @@ impl<'a> Styles<'a> {
     }
 
     /// The generated text piece of `node`'s `::before` or `::after`.
-    pub(super) fn piece(&mut self, node: NodeId, before: bool) -> Option<PieceText> {
-        let el = self.doc.element(node)?;
-        let pseudo = if before {
-            PseudoElement::Before
-        } else {
-            PseudoElement::After
-        };
-        let data = el.stylo_data.borrow();
-        let pseudos = &data.styles.pseudos;
-        if pseudos.is_empty() || pseudos.get(&pseudo).is_none() {
+    pub(super) fn piece(&mut self, style: u32, node: NodeId, before: bool) -> Option<PieceText> {
+        let bit = if before { HAS_BEFORE } else { HAS_AFTER };
+        if self.list[style as usize].pseudos & bit == 0 {
             return None;
         }
-        drop(data);
         let doc = self.doc;
         let generated = self
             .generated
@@ -152,8 +147,18 @@ impl<'a> Styles<'a> {
         let data = el.stylo_data.borrow();
         let computed = data.styles.get_primary()?;
         let key: *const style::properties::ComputedValues = &**computed;
+        let pseudos = &data.styles.pseudos;
+        let mut bits = 0;
+        if !pseudos.is_empty() {
+            if pseudos.get(&PseudoElement::Before).is_some() {
+                bits |= HAS_BEFORE;
+            }
+            if pseudos.get(&PseudoElement::After).is_some() {
+                bits |= HAS_AFTER;
+            }
+        }
         let next = self.list.len() as u32;
-        let id = *self.ids.entry(key as usize).or_insert(next);
+        let id = *self.ids.entry((key as usize, bits)).or_insert(next);
         if id == next {
             let mut style = extract_box_style(computed);
             let flows = !matches!(
@@ -184,6 +189,7 @@ impl<'a> Styles<'a> {
                 flags: flags_of(&style),
                 hash: style.hash64(),
                 address: key as usize,
+                pseudos: bits,
                 text: None,
                 style,
             });
@@ -212,6 +218,25 @@ impl<'a> Styles<'a> {
             pseudos.get(&PseudoElement::FirstLine).is_some()
                 || pseudos.get(&PseudoElement::FirstLetter).is_some()
         })
+    }
+
+    /// The style of a box that `::before` or `::after` makes, or `None` if there is no such box.
+    /// The caller has the style of `node`, so a style without pseudos costs one flag test.
+    pub(super) fn pseudo_of(
+        &mut self,
+        style: u32,
+        node: NodeId,
+        pseudo: PseudoElement,
+    ) -> Option<Role> {
+        let bit = match pseudo {
+            PseudoElement::Before => HAS_BEFORE,
+            PseudoElement::After => HAS_AFTER,
+            _ => return None,
+        };
+        if self.list[style as usize].pseudos & bit == 0 {
+            return None;
+        }
+        self.pseudo(node, pseudo)
     }
 
     /// The style of a box that `::before` or `::after` makes, or `None` if there is no such box.

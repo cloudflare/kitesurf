@@ -212,7 +212,8 @@ impl<'a, 'r> Sweep<'a, 'r> {
             self.state.frames[top].flags |= FRAME_FLAT;
         }
         let container_flat = self.state.frames[top].flags & FRAME_FLAT != 0;
-        let has_pseudos = role == Role::Contents && self.has_pseudos(node);
+        let has_pseudos =
+            role == Role::Contents && style.is_some_and(|style| self.has_pseudos(style, node));
         self.state.frames[top].next = match role {
             Role::Contents => self
                 .first_child(node, flat)
@@ -248,9 +249,14 @@ impl<'a, 'r> Sweep<'a, 'r> {
         }
     }
 
-    pub(super) fn has_pseudos(&mut self, node: NodeId) -> bool {
-        self.styles.pseudo(node, PseudoElement::Before).is_some()
-            || self.styles.pseudo(node, PseudoElement::After).is_some()
+    pub(super) fn has_pseudos(&mut self, style: u32, node: NodeId) -> bool {
+        self.styles
+            .pseudo_of(style, node, PseudoElement::Before)
+            .is_some()
+            || self
+                .styles
+                .pseudo_of(style, node, PseudoElement::After)
+                .is_some()
     }
 
     pub(super) fn is_bfc(&self, node: NodeId, flags: u8) -> bool {
@@ -488,7 +494,8 @@ impl<'a, 'r> Sweep<'a, 'r> {
     /// Lines that start with generated text have no first node.
     fn start_generated(&mut self, index: usize) {
         let node = self.state.frames[index].node;
-        match self.styles.pseudo(node, PseudoElement::Before) {
+        let style = self.state.frames[index].style;
+        match self.styles.pseudo_of(style, node, PseudoElement::Before) {
             None | Some(Role::None | Role::OutOfFlow) => {}
             Some(Role::Inline) => {
                 let next = self.state.frames[index].next;
@@ -1099,7 +1106,8 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 .and_then(|floats| floats.as_ref())
                 .is_some_and(|floats| floats.has_old());
         let has_loose_marker = self.state.frames[index].has(FRAME_MARKER);
-        let has_end = self.styles.pseudo(node, PseudoElement::After);
+        let style = self.state.frames[index].style;
+        let has_end = self.styles.pseudo_of(style, node, PseudoElement::After);
         if matches!(has_end, Some(Role::Inline))
             && self.state.frames[index].flags & FRAME_END_TAKEN == 0
             && self.state.frames[index].has(FRAME_SOLID)

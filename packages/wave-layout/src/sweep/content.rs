@@ -83,11 +83,13 @@ impl Sweep<'_, '_> {
         if !run.has_content {
             return;
         }
+        let frame_style = self.state.frames[index].style;
         let is_all = run.next.is_none()
             && !self.state.frames[index].has(FRAME_HAS_BLOCKS)
             && !(self.depth != 0
                 && matches!(
-                    self.styles.pseudo(container, PseudoElement::After),
+                    self.styles
+                        .pseudo_of(frame_style, container, PseudoElement::After),
                     Some(Role::Block | Role::Island)
                 ));
         let mut why = if run.has_float {
@@ -287,8 +289,14 @@ impl Sweep<'_, '_> {
     }
 
     /// Take the generated text piece of `node`'s `::before` or `::after` for the lines.
-    fn add_piece(&mut self, node: NodeId, before: bool, pieces: &mut Vec<Piece>) -> bool {
-        let Some(piece) = self.styles.piece(node, before) else {
+    fn add_piece(
+        &mut self,
+        node: NodeId,
+        style: u32,
+        before: bool,
+        pieces: &mut Vec<Piece>,
+    ) -> bool {
+        let Some(piece) = self.styles.piece(style, node, before) else {
             return false;
         };
         let Some(text_style) = self.styles.generated_style(piece.style) else {
@@ -334,7 +342,8 @@ impl Sweep<'_, '_> {
             flat: false,
             atomics: Vec::new(),
         };
-        if !self.add_piece(container, false, &mut run.pieces) {
+        let style = self.state.frames[index].style;
+        if !self.add_piece(container, style, false, &mut run.pieces) {
             return false;
         }
         self.text_lines(index, &run, false, None, &[])
@@ -644,8 +653,9 @@ impl Sweep<'_, '_> {
     fn scan(&mut self, index: usize, first: Option<NodeId>, is_generated: bool) -> Run {
         let frame = &self.state.frames[index];
         let container = frame.node;
+        let container_style = frame.style;
         let container_flat = frame.flags & FRAME_FLAT != 0;
-        let white_space = self.styles.get(frame.style).style.white_space;
+        let white_space = self.styles.get(container_style).style.white_space;
         let mut run = Run {
             first: None,
             next: first,
@@ -660,20 +670,23 @@ impl Sweep<'_, '_> {
             flat: container_flat,
             atomics: Vec::new(),
         };
-        if is_generated && self.add_piece(container, true, &mut run.pieces) {
+        if is_generated && self.add_piece(container, container_style, true, &mut run.pieces) {
             run.obstacle = None;
         }
         // As `has_inline_content` in the old engine: only an empty inline ::before is no content.
         run.joins = is_generated
-            && !self.styles.piece(container, true).is_some_and(|piece| {
-                piece.start == piece.end
-                    && self
-                        .styles
-                        .generated_style(piece.style)
-                        .is_some_and(|style| {
-                            style.display == DisplayMode::Inline && !style.has_inline_edges()
-                        })
-            });
+            && !self
+                .styles
+                .piece(container_style, container, true)
+                .is_some_and(|piece| {
+                    piece.start == piece.end
+                        && self
+                            .styles
+                            .generated_style(piece.style)
+                            .is_some_and(|style| {
+                                style.display == DisplayMode::Inline && !style.has_inline_edges()
+                            })
+                });
         let mut is_found = is_generated;
         while let Some(node) = run.next {
             let Some(links) = self.doc.links(node) else {
@@ -729,13 +742,15 @@ impl Sweep<'_, '_> {
         if let Some(split) = run.split.filter(|_| has_blocks) {
             run.next = Some(split);
         }
-        let after = self.styles.pseudo(container, PseudoElement::After);
+        let after = self
+            .styles
+            .pseudo_of(container_style, container, PseudoElement::After);
         if after == Some(Role::Inline) {
             run.has_content = true;
             if run.next.is_some() {
                 // Behind blocks the ::after has a line of its own after the last one.
                 run.obstacle = run.obstacle.or(Some(Reason::Generated));
-            } else if self.add_piece(container, false, &mut run.pieces) {
+            } else if self.add_piece(container, container_style, false, &mut run.pieces) {
                 self.state.frames[index].flags |= FRAME_END_TAKEN;
             } else {
                 run.obstacle = run.obstacle.or(Some(Reason::Generated));
@@ -814,12 +829,12 @@ impl Sweep<'_, '_> {
             return Some(Reason::Atomic(inline_key(el, display)));
         };
         // Both roles at once: with none there is nothing to ask the walker for.
-        let before = self.styles.pseudo(node, PseudoElement::Before);
-        let after = self.styles.pseudo(node, PseudoElement::After);
+        let before = self.styles.pseudo_of(style, node, PseudoElement::Before);
+        let after = self.styles.pseudo_of(style, node, PseudoElement::After);
         if before.is_some() || after.is_some() {
             let ok_before = match before {
                 None => true,
-                Some(Role::Inline) => self.add_piece(node, true, &mut run.pieces),
+                Some(Role::Inline) => self.add_piece(node, style, true, &mut run.pieces),
                 Some(Role::Block | Role::Island) => {
                     run.has_block = true;
                     false
@@ -828,7 +843,7 @@ impl Sweep<'_, '_> {
             };
             let ok_after = match after {
                 None => true,
-                Some(Role::Inline) => self.add_piece(node, false, &mut run.pieces),
+                Some(Role::Inline) => self.add_piece(node, style, false, &mut run.pieces),
                 Some(Role::Block | Role::Island) => {
                     run.has_block = true;
                     false
