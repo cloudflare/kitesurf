@@ -12,7 +12,6 @@ use crate::fc::block::style_uses_room;
 use crate::fc::grid::track_pct;
 use crate::geometry::{Direction, IntrinsicSizes, LogicalSize, WritingMode};
 use crate::style_extract::{AlignValue, BoxStyle, GridTrackList, LengthPctAuto, PositionKind};
-use crate::sweep::flex::intrinsic_keyword;
 use crate::sweep::grid::{align_of, Grid, ItemSize as GridSize, ItemSizes};
 use crate::sweep::table::TableScratch;
 use crate::sweep::{intrinsic, replaced};
@@ -256,19 +255,7 @@ fn room_free(boxes: &BoxTree, id: BoxId) -> bool {
     }
 }
 
-/// Whether there is a grid in a box. The width of a flex container around one can differ from what
-/// the old engine finds, so those questions stay with the old engine.
-fn holds_grid(boxes: &BoxTree, id: BoxId) -> bool {
-    boxes.children(id).any(|child| {
-        boxes
-            .get(child)
-            .is_some_and(|node| node.kind == BoxKind::Grid)
-            || holds_grid(boxes, child)
-    })
-}
-
-/// The min-content and max-content widths of an item from the sweep's own kernels.
-pub(super) fn widths_for<'a, 'r>(
+fn widths_for<'a, 'r>(
     sweep: &mut Sweep<'a, 'r>,
     child: Child<'a>,
     space: &ConstraintSpace,
@@ -278,20 +265,7 @@ pub(super) fn widths_for<'a, 'r>(
             return Some(replaced::intrinsic(child.style, &meta, space));
         }
     }
-    let own = [
-        child.style.width,
-        child.style.min_width,
-        child.style.max_width,
-    ];
-    let measures = match child.node.kind {
-        BoxKind::Block => true,
-        BoxKind::Flex => {
-            !own.into_iter().any(intrinsic_keyword)
-                && !holds_grid(sweep.islands.layout.boxes, child.id)
-        }
-        _ => false,
-    };
-    if let (true, Some(node)) = (measures, child.node.node_id) {
+    if let (BoxKind::Block, Some(node)) = (child.node.kind, child.node.node_id) {
         let layout = sweep.islands.layout;
         let widths = &mut sweep.work.widths;
         let containers = &mut sweep.work.containers;

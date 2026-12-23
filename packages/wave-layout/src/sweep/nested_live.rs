@@ -15,6 +15,7 @@ use crate::fc::LayoutCtx;
 use crate::geometry::{Direction, WritingMode};
 use crate::style_extract::{BoxStyle, ClearSide, DisplayMode};
 use crate::sweep::flow::{resolve_in, Strut, Used, FRAME_HAS_BLOCKS, FRAME_TOP_OPEN};
+use crate::sweep::intrinsic;
 use crate::sweep::island::{Island, Reason};
 use crate::sweep::record::{
     BlockRecord, ParagraphRecord, NO_BASELINE, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_BEFORE,
@@ -592,9 +593,35 @@ impl Items<'_, '_, '_> {
         let child = self.children[i];
         let sweep = &mut self.sweep;
         sweep.records.stats.intrinsic += 1;
-        let widths = super::grid::widths_for(sweep, child, space);
-        sweep.records.stats.live_intrinsic += usize::from(widths.is_none());
-        widths
+        if let (BoxKind::Replaced, Some(node)) = (child.node.kind, child.node.node_id) {
+            let own = child.style;
+            if let Ok(meta) = super::replaced::meta(sweep.doc, node, own, sweep.finder.text) {
+                return Some(super::replaced::intrinsic(own, &meta, space));
+            }
+        }
+        if let (BoxKind::Block, Some(node)) = (child.node.kind, child.node.node_id) {
+            let layout = sweep.islands.layout;
+            let widths = &mut sweep.work.widths;
+            let containers = &mut sweep.work.containers;
+            let table_columns = &mut sweep.work.table_columns;
+            if let Ok(size) = intrinsic::widths_with(
+                sweep.doc,
+                sweep.styles,
+                sweep.finder,
+                widths,
+                Some(intrinsic::Host {
+                    layout,
+                    containers,
+                    table_columns: Some(table_columns),
+                }),
+                node,
+                space,
+            ) {
+                return Some((size.min_content, size.max_content));
+            }
+        }
+        sweep.records.stats.live_intrinsic += 1;
+        None
     }
 }
 
