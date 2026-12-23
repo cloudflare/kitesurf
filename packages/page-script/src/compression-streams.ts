@@ -2,8 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Wraps native CompressionStream and DecompressionStream with spec-compliant WebIDL shape
-// and BufferSource chunk validation across page and dedicated-worker realms.
+// Wraps native CompressionStream and DecompressionStream with spec-compliant WebIDL shape,
+// BufferSource chunk validation, and trailing-bytes prefix recovery across page and worker realms.
 
 type BufferBridge = (value: unknown) => Uint8Array | undefined;
 
@@ -28,10 +28,17 @@ type NativeTransformStreamCtor = new (
   transformer: CodecTransformer,
 ) => TransformStream<unknown, Uint8Array>;
 
+type PrefixProbeResult =
+  | { readonly status: "ok"; readonly output: Uint8Array }
+  | { readonly status: "trailing" | "incomplete" };
+
 const NativeUint8Array = Uint8Array;
 const NativeArrayBuffer = ArrayBuffer;
 const isArrayBufferView = ArrayBuffer.isView;
 const NativeSharedArrayBuffer = typeof SharedArrayBuffer === "function" ? SharedArrayBuffer : null;
+
+const MAX_REPLAY_BYTES = 8 * 1024 * 1024;
+const TRAILING_BYTES_RE = /trailing bytes/i;
 
 const installedConstructors = new WeakSet<object>();
 
@@ -77,10 +84,82 @@ function extractBufferSourceBytes(chunk: unknown, bridgeBufferBytes?: BufferBrid
   throw new TypeError("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
 }
 
+function concatByteChunks(chunks: readonly Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const chunk of chunks) total += chunk.byteLength;
+  const combined = new NativeUint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
+async function probeDecompressPrefix(
+  NativeDecompression: NativeCodecConstructor,
+  format: string,
+  bytes: Uint8Array,
+): Promise<PrefixProbeResult> {
+  const probe = new NativeDecompression(format);
+  const writer = probe.writable.getWriter();
+  const reader = probe.readable.getReader();
+  const out: Uint8Array[] = [];
+  const readPromise = (async () => {
+    let step = await reader.read();
+    while (!step.done) {
+      if (step.value && step.value.byteLength > 0) out.push(step.value);
+      step = await reader.read();
+    }
+  })();
+  const writePromise = (async () => {
+    await writer.write(bytes);
+    await writer.close();
+  })();
+  try {
+    await Promise.all([writePromise, readPromise]);
+    return { status: "ok", output: concatByteChunks(out) };
+  } catch (err) {
+    await readPromise.catch(() => {});
+    await writePromise.catch(() => {});
+    const message = err instanceof Error ? err.message : String(err);
+    return { status: TRAILING_BYTES_RE.test(message) ? "trailing" : "incomplete" };
+  }
+}
+
+// Finds the exact end of the compressed stream before trailing bytes so the decoded prefix can be
+// enqueued before propagating the trailing-bytes TypeError per the Compression Standard.
+async function recoverPrefixOutput(
+  NativeDecompression: NativeCodecConstructor,
+  format: string,
+  recordedChunks: readonly Uint8Array[],
+): Promise<Uint8Array | null> {
+  const combined = concatByteChunks(recordedChunks);
+  if (combined.byteLength < 2) return null;
+  let lo = 1;
+  let hi = combined.byteLength - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const probe = await probeDecompressPrefix(
+      NativeDecompression,
+      format,
+      combined.subarray(0, mid),
+    );
+    if (probe.status === "ok") return probe.output;
+    if (probe.status === "trailing") {
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return null;
+}
+
 function createWrappedCodecStream(
   NativeTransformStream: NativeTransformStreamCtor,
   NativeCodec: NativeCodecConstructor,
   format: string,
+  handleTrailingBytes: boolean,
   bridgeBufferBytes?: BufferBridge,
 ): TransformStream<unknown, Uint8Array> {
   const inner = new NativeCodec(format);
@@ -89,9 +168,12 @@ function createWrappedCodecStream(
   let pumpPromise: Promise<void> | null = null;
   let pumpError: unknown = null;
   let hasPumpError = false;
+  let emittedBytes = 0;
+  let recordedChunks: Uint8Array[] | null = handleTrailingBytes ? [] : null;
+  let recordedBytes = 0;
 
-  const ensurePump = (controller: StreamController): void => {
-    if (pumpPromise !== null) return;
+  const ensurePump = (controller: StreamController): WritableStreamDefaultWriter<Uint8Array> => {
+    if (innerWriter !== null) return innerWriter;
     const writer = inner.writable.getWriter();
     const reader = inner.readable.getReader();
     innerWriter = writer;
@@ -101,6 +183,7 @@ function createWrappedCodecStream(
         let step = await reader.read();
         while (!step.done) {
           if (step.value && step.value.byteLength > 0) {
+            emittedBytes += step.value.byteLength;
             controller.enqueue(step.value);
           }
           step = await reader.read();
@@ -110,9 +193,36 @@ function createWrappedCodecStream(
         pumpError = err;
       }
     })();
+    return writer;
+  };
+
+  const maybeEnqueueTrailingPrefix = async (
+    err: unknown,
+    controller: StreamController,
+  ): Promise<void> => {
+    const chunks = recordedChunks;
+    recordedChunks = null;
+    if (!handleTrailingBytes || chunks === null) return;
+    if (!(err instanceof TypeError) || !TRAILING_BYTES_RE.test(err.message)) return;
+    const recovered = await recoverPrefixOutput(NativeCodec, format, chunks);
+    if (recovered !== null && recovered.byteLength > emittedBytes) {
+      controller.enqueue(recovered.subarray(emittedBytes));
+      emittedBytes = recovered.byteLength;
+    }
+  };
+
+  const recordInputChunk = (bytes: Uint8Array): void => {
+    if (recordedChunks === null) return;
+    if (recordedBytes + bytes.byteLength <= MAX_REPLAY_BYTES) {
+      recordedChunks.push(bytes);
+      recordedBytes += bytes.byteLength;
+    } else {
+      recordedChunks = null;
+    }
   };
 
   const cleanup = (reason?: unknown): void => {
+    recordedChunks = null;
     if (innerReader !== null) {
       innerReader.cancel(reason).catch(() => {});
     }
@@ -125,26 +235,42 @@ function createWrappedCodecStream(
     async transform(chunk: unknown, controller: StreamController): Promise<void> {
       const bytes = extractBufferSourceBytes(chunk, bridgeBufferBytes);
       if (bytes.byteLength === 0) return;
-      if (hasPumpError) throw pumpError;
-      ensurePump(controller);
+      if (hasPumpError) {
+        await maybeEnqueueTrailingPrefix(pumpError, controller);
+        throw pumpError;
+      }
+      recordInputChunk(bytes);
+      const writer = ensurePump(controller);
       try {
-        await innerWriter!.write(bytes);
+        await writer.write(bytes);
       } catch (err) {
         await pumpPromise?.catch(() => {});
-        throw err instanceof TypeError ? err : hasPumpError ? pumpError : err;
+        const finalErr = err instanceof TypeError ? err : hasPumpError ? pumpError : err;
+        await maybeEnqueueTrailingPrefix(finalErr, controller);
+        throw finalErr;
       }
-      if (hasPumpError) throw pumpError;
+      if (hasPumpError) {
+        await pumpPromise?.catch(() => {});
+        await maybeEnqueueTrailingPrefix(pumpError, controller);
+        throw pumpError;
+      }
     },
     async flush(controller: StreamController): Promise<void> {
-      ensurePump(controller);
+      const writer = ensurePump(controller);
       try {
-        await innerWriter!.close();
+        await writer.close();
         await pumpPromise;
       } catch (err) {
         await pumpPromise?.catch(() => {});
-        throw err;
+        const finalErr = err instanceof TypeError ? err : hasPumpError ? pumpError : err;
+        await maybeEnqueueTrailingPrefix(finalErr, controller);
+        throw finalErr;
       }
-      if (hasPumpError) throw pumpError;
+      if (hasPumpError) {
+        await maybeEnqueueTrailingPrefix(pumpError, controller);
+        throw pumpError;
+      }
+      recordedChunks = null;
     },
     cancel(reason?: unknown): void {
       cleanup(reason);
@@ -223,6 +349,7 @@ export function installCompressionStreams(target: object, bridgeBufferBytes?: Bu
           NativeTransformStream,
           NativeCompressionStream,
           fmt,
+          false,
           bridgeBufferBytes,
         ),
       );
@@ -243,6 +370,7 @@ export function installCompressionStreams(target: object, bridgeBufferBytes?: Bu
           NativeTransformStream,
           NativeDecompressionStream,
           fmt,
+          true,
           bridgeBufferBytes,
         ),
       );
