@@ -263,6 +263,7 @@ impl ResourceStore {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn put_batch(&mut self, batch: &[u8]) -> u32 {
         let mut stored = 0u32;
         let mut i = 0usize;
@@ -383,6 +384,7 @@ impl ResourceStore {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn put_image_bytes(&mut self, key: u64, bytes: &[u8]) -> u32 {
         let Some((w, h, hint)) = self.pending_images.remove(&key) else {
             return 0;
@@ -572,14 +574,114 @@ fn decoded_size_ok(w: u32, h: u32) -> bool {
     (w as u128) * (h as u128) * 4 <= DECODE_SRC_RGBA_BUDGET as u128
 }
 
+fn parse_jpeg_sof(payload: &[u8], out: &mut [(u8, u8, u8); 4]) -> Option<usize> {
+    if payload.len() < 6 {
+        return None;
+    }
+    let precision = payload[0];
+    let height = u16::from_be_bytes([payload[1], payload[2]]);
+    let width = u16::from_be_bytes([payload[3], payload[4]]);
+    let num_comp = payload[5] as usize;
+    if precision != 8
+        || width == 0
+        || height == 0
+        || !matches!(num_comp, 1 | 3 | 4)
+        || payload.len() != 6 + num_comp * 3
+    {
+        return None;
+    }
+    for (idx, chunk) in payload[6..].chunks_exact(3).enumerate() {
+        let id = chunk[0];
+        let hv = chunk[1];
+        let qt = chunk[2];
+        let h = hv >> 4;
+        let v = hv & 0x0f;
+        let duplicate = out[..idx].iter().any(|(prev_id, _, _)| *prev_id == id);
+        if !(1..=4).contains(&h) || !(1..=4).contains(&v) || qt >= 4 || duplicate {
+            return None;
+        }
+        out[idx] = (id, h, v);
+    }
+    Some(num_comp)
+}
+
+fn validate_jpeg_sos(payload: &[u8], comps: &[(u8, u8, u8)]) -> bool {
+    if payload.len() < 4 {
+        return false;
+    }
+    let ns = payload[0] as usize;
+    if !(1..=comps.len()).contains(&ns) || payload.len() != 4 + ns * 2 {
+        return false;
+    }
+    let mut seen_ids = [0u8; 4];
+    for (i, pair) in payload[1..1 + ns * 2].chunks_exact(2).enumerate() {
+        let sel = pair[0];
+        let tables = pair[1];
+        let known = comps.iter().any(|(id, _, _)| *id == sel);
+        if (tables >> 4) >= 4 || (tables & 0x0f) >= 4 || !known || seen_ids[..i].contains(&sel) {
+            return false;
+        }
+        seen_ids[i] = sel;
+    }
+    true
+}
+
+fn validate_jpeg_sampling(comps: &[(u8, u8, u8)]) -> bool {
+    if comps.len() == 1 {
+        return true;
+    }
+    let h_max = comps.iter().map(|(_, h, _)| *h).max().unwrap_or(1);
+    let v_max = comps.iter().map(|(_, _, v)| *v).max().unwrap_or(1);
+    let mcu_blocks: u16 = comps
+        .iter()
+        .map(|(_, h, v)| u16::from(*h) * u16::from(*v))
+        .sum();
+    if mcu_blocks > 10 {
+        return false;
+    }
+    if comps
+        .iter()
+        .any(|(_, h, v)| !h_max.is_multiple_of(*h) || !v_max.is_multiple_of(*v))
+    {
+        return false;
+    }
+    if h_max == 1 && v_max == 1 {
+        return true;
+    }
+    let is_vertically_sampled = comps
+        .iter()
+        .any(|(_, h, v)| matches!((h_max / *h, v_max / *v), (1, 2) | (2, 2)));
+    let (_, h0, v0) = comps[0];
+    for (idx, &(_, h, v)) in comps.iter().enumerate() {
+        let hs = h_max / h;
+        let vs = v_max / v;
+        let fix_v = if (h0 == 2 || v0 == 2) && idx != 0 && (h != 1 || v != 1) {
+            2
+        } else {
+            1
+        };
+        let ok = match (hs, vs) {
+            (1, 1) => true,
+            (2, 1) => v == fix_v,
+            (1, 2) | (2, 2) => v == 1,
+            _ => !is_vertically_sampled && u16::from(hs) * u16::from(vs) <= 8 && v == fix_v,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
 // Rejects JPEG headers with sampling ratios or APP14 color transforms that trigger
 // panics in zune-jpeg's upsampler/post-processing paths (critical on panic=abort targets).
 fn validate_jpeg_for_decode(bytes: &[u8]) -> bool {
-    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
+    if bytes.len() < 4 || !bytes.starts_with(&[0xff, 0xd8]) {
         return false;
     }
-    let mut pos = 2usize;
-    let mut sof_components: Option<Vec<(u8, u8, u8)>> = None;
+    let mut pos = 2;
+    let mut sof_components = [(0u8, 0u8, 0u8); 4];
+    let mut sof_count = 0;
     let mut adobe_transform: Option<u8> = None;
     let mut saw_sos = false;
 
@@ -613,70 +715,23 @@ fn validate_jpeg_for_decode(bytes: &[u8]) -> bool {
 
         match marker {
             0xee => {
-                if payload.len() >= 12 && &payload[..5] == b"Adobe" {
+                if payload.len() >= 12 && payload.starts_with(b"Adobe") {
                     adobe_transform = Some(payload[11]);
                 }
             }
             0xc0..=0xc2 => {
-                if sof_components.is_some() || payload.len() < 6 {
+                if sof_count != 0 {
                     return false;
                 }
-                let precision = payload[0];
-                let height = u16::from_be_bytes([payload[1], payload[2]]);
-                let width = u16::from_be_bytes([payload[3], payload[4]]);
-                let num_comp = payload[5] as usize;
-                if precision != 8
-                    || width == 0
-                    || height == 0
-                    || !matches!(num_comp, 1 | 3 | 4)
-                    || payload.len() != 6 + num_comp * 3
-                {
+                let Some(count) = parse_jpeg_sof(payload, &mut sof_components) else {
                     return false;
-                }
-                let mut comps = Vec::with_capacity(num_comp);
-                for chunk in payload[6..].chunks_exact(3) {
-                    let id = chunk[0];
-                    let hv = chunk[1];
-                    let qt = chunk[2];
-                    let h = hv >> 4;
-                    let v = hv & 0x0f;
-                    if h == 0
-                        || h > 4
-                        || v == 0
-                        || v > 4
-                        || qt >= 4
-                        || comps.iter().any(|(prev_id, _, _)| *prev_id == id)
-                    {
-                        return false;
-                    }
-                    comps.push((id, h, v));
-                }
-                sof_components = Some(comps);
+                };
+                sof_count = count;
             }
             0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return false,
             0xda => {
-                let Some(comps) = sof_components.as_ref() else {
+                if sof_count == 0 || !validate_jpeg_sos(payload, &sof_components[..sof_count]) {
                     return false;
-                };
-                if payload.len() < 4 {
-                    return false;
-                }
-                let ns = payload[0] as usize;
-                if ns == 0 || ns > comps.len() || ns > 4 || payload.len() != 4 + ns * 2 {
-                    return false;
-                }
-                let mut seen_ids = [0u8; 4];
-                for (i, pair) in payload[1..1 + ns * 2].chunks_exact(2).enumerate() {
-                    let sel = pair[0];
-                    let tables = pair[1];
-                    if (tables >> 4) >= 4
-                        || (tables & 0x0f) >= 4
-                        || !comps.iter().any(|(id, _, _)| *id == sel)
-                        || seen_ids[..i].contains(&sel)
-                    {
-                        return false;
-                    }
-                    seen_ids[i] = sel;
                 }
                 saw_sos = true;
                 break;
@@ -685,69 +740,18 @@ fn validate_jpeg_for_decode(bytes: &[u8]) -> bool {
         }
     }
 
-    if !saw_sos {
+    if !saw_sos || sof_count == 0 {
         return false;
     }
-    let Some(comps) = sof_components else {
-        return false;
-    };
-    if let Some(transform) = adobe_transform {
-        if transform > 2 || (comps.len() == 4 && transform == 1) {
-            return false;
-        }
-    }
-    if comps.len() == 1 {
-        return true;
-    }
-
-    let h_max = comps.iter().map(|(_, h, _)| *h).max().unwrap_or(1);
-    let v_max = comps.iter().map(|(_, _, v)| *v).max().unwrap_or(1);
-    let mcu_blocks: u16 = comps.iter().map(|(_, h, v)| u16::from(*h) * u16::from(*v)).sum();
-    if mcu_blocks > 10 {
+    let comps = &sof_components[..sof_count];
+    if adobe_transform.is_some_and(|t| t > 2 || (comps.len() == 4 && t == 1)) {
         return false;
     }
-    if comps.iter().any(|(_, h, v)| h_max % *h != 0 || v_max % *v != 0) {
-        return false;
-    }
-    if h_max == 1 && v_max == 1 {
-        return true;
-    }
-
-    let is_vertically_sampled = comps
-        .iter()
-        .any(|(_, h, v)| matches!((h_max / *h, v_max / *v), (1, 2) | (2, 2)));
-    let (_, h0, v0) = comps[0];
-    for (idx, &(_, h, v)) in comps.iter().enumerate() {
-        let hs = h_max / h;
-        let vs = v_max / v;
-        let fix_v = if (h0 == 2 || v0 == 2) && idx != 0 && (h != 1 || v != 1) {
-            2
-        } else {
-            1
-        };
-        match (hs, vs) {
-            (1, 1) => {}
-            (2, 1) => {
-                if v != fix_v {
-                    return false;
-                }
-            }
-            (1, 2) | (2, 2) => {
-                if v != 1 {
-                    return false;
-                }
-            }
-            _ => {
-                if is_vertically_sampled || u16::from(hs) * u16::from(vs) > 8 || v != fix_v {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+    validate_jpeg_sampling(comps)
 }
 
-pub(crate) fn decode_image_payload(
+#[inline(never)]
+fn decode_image_payload_inner(
     w: u32,
     h: u32,
     format: u8,
@@ -769,16 +773,8 @@ pub(crate) fn decode_image_payload(
             if !decoded_size_ok(w, h) {
                 return None;
             }
-            let decoded = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP).ok()
-            })) {
-                Ok(Some(img)) => img,
-                Ok(None) => return None,
-                Err(_) => {
-                    crate::console_warn_str("[ks-replay] webp image decode panicked");
-                    return None;
-                }
-            };
+            let decoded =
+                image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP).ok()?;
             let rgba = decoded.to_rgba8();
             if rgba.width() != w || rgba.height() != h {
                 return None;
@@ -804,16 +800,7 @@ pub(crate) fn decode_image_payload(
                     crate::console_warn_str("[ks-replay] rejected malformed jpeg before decode");
                     return None;
                 }
-                let dims = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    reader.into_dimensions()
-                })) {
-                    Ok(res) => res,
-                    Err(_) => {
-                        crate::console_warn_str("[ks-replay] dims sniff panicked");
-                        return None;
-                    }
-                };
-                match dims {
+                match reader.into_dimensions() {
                     Ok((sw, sh)) => {
                         if !decoded_size_ok(sw, sh) {
                             crate::console_warn_str(&format!(
@@ -831,31 +818,22 @@ pub(crate) fn decode_image_payload(
                     }
                 }
             }
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let decoded = image::load_from_memory(&bytes).ok()?;
-                let (tw, th) = mip_dims(
-                    decoded.width(),
-                    decoded.height(),
-                    hint.0,
-                    hint.1,
-                    REPLAY_DECODE_CEILING,
-                );
-                let scaled = if decoded.width() > tw || decoded.height() > th {
-                    use image::imageops::FilterType;
-                    decoded.resize_exact(tw, th, FilterType::Triangle)
-                } else {
-                    decoded
-                };
-                let (dw, dh) = (scaled.width(), scaled.height());
-                Some((scaled.into_rgba8().into_raw(), dw, dh))
-            })) {
-                Ok(Some(out)) => out,
-                Ok(None) => return None,
-                Err(_) => {
-                    crate::console_warn_str("[ks-replay] image decode panicked");
-                    return None;
-                }
-            }
+            let decoded = image::load_from_memory(&bytes).ok()?;
+            let (tw, th) = mip_dims(
+                decoded.width(),
+                decoded.height(),
+                hint.0,
+                hint.1,
+                REPLAY_DECODE_CEILING,
+            );
+            let scaled = if decoded.width() > tw || decoded.height() > th {
+                use image::imageops::FilterType;
+                decoded.resize_exact(tw, th, FilterType::Triangle)
+            } else {
+                decoded
+            };
+            let (dw, dh) = (scaled.width(), scaled.height());
+            (scaled.into_rgba8().into_raw(), dw, dh)
         }
         _ => return None,
     };
@@ -866,6 +844,27 @@ pub(crate) fn decode_image_payload(
         width: out_w,
         height: out_h,
     })
+}
+
+// Keep this catch_unwind isolated from callers and decoders: pinned LLVM
+// WebAssemblyCFGStackify segfaults when multiple catch_unwind blocks inline together.
+#[inline(never)]
+pub(crate) fn decode_image_payload(
+    w: u32,
+    h: u32,
+    format: u8,
+    hint: (u32, u32),
+    bytes: Cow<'_, [u8]>,
+) -> Option<ImageData> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode_image_payload_inner(w, h, format, hint, bytes)
+    })) {
+        Ok(img) => img,
+        Err(_) => {
+            crate::console_warn_str("[ks-replay] image decode panicked");
+            None
+        }
+    }
 }
 
 /// Retained RGBA bytes an inline image will need, without decoding its pixels.
