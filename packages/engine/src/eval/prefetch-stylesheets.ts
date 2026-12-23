@@ -91,9 +91,9 @@ function decodeHtmlAttr(raw: string): string {
   );
 }
 
-function parseTagAttributes(tag: string, nameLength: number): Map<string, string> {
+function parseTagAttributes(tag: string): Map<string, string> {
   const attrs = new Map<string, string>();
-  let pos = nameLength; // skip "<link" or "<meta"
+  let pos = 5; // skip "<link" or "<meta"
   const len = tag.length;
   while (pos < len) {
     while (pos < len && /[\s/]/.test(tag[pos] ?? "")) pos++;
@@ -332,8 +332,7 @@ export class LinkTagScanner {
 
       if (cursor !== pos) continue;
       const rawName = (match[1] ?? "").toLowerCase();
-      const nameLength = rawName === "meta" ? 6 : 5;
-      const gt = findTagEnd(html, pos + nameLength, limit);
+      const gt = findTagEnd(html, pos + 5, limit);
       if (gt < 0) {
         if (!done) {
           this.cursor = pos;
@@ -343,7 +342,7 @@ export class LinkTagScanner {
         break;
       }
       cursor = gt + 1;
-      const attrs = parseTagAttributes(html.slice(pos, gt + 1), nameLength);
+      const attrs = parseTagAttributes(html.slice(pos, gt + 1));
       if (rawName === "meta") {
         if ((attrs.get("http-equiv") ?? "").trim().toLowerCase() === "content-security-policy") {
           this.metaCspSeen = true;
