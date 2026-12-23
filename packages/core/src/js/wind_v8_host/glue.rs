@@ -27,7 +27,8 @@ extern "C" {
     ) -> f64;
     #[wasm_bindgen(catch)]
     fn __ks_bridge_gopd(target: &JsValue, key: &JsValue) -> Result<JsValue, JsValue>;
-    fn __ks_bridge_has_own(target: &JsValue, key: &JsValue) -> bool;
+    fn __ks_set_fastpath_roots(element_proto: &JsValue, document: &JsValue);
+    fn __ks_bridge_is_shadowed(target: &JsValue, key: &JsValue) -> bool;
     #[wasm_bindgen(catch)]
     fn __ks_bridge_get(
         target: &JsValue,
@@ -38,6 +39,16 @@ extern "C" {
     ) -> Result<JsValue, JsValue>;
     fn __ks_bridge_read_flags() -> u32;
     fn __ks_bridge_runs_traps(target: &JsValue, inherited: bool) -> bool;
+    fn __ks_bridge_args0() -> JsValue;
+    fn __ks_bridge_args1(a: &JsValue) -> JsValue;
+    fn __ks_bridge_args2(a: &JsValue, b: &JsValue) -> JsValue;
+    fn __ks_bridge_args3(a: &JsValue, b: &JsValue, c: &JsValue) -> JsValue;
+    fn __ks_bridge_args_define(array: &JsValue, index: u32, value: &JsValue) -> bool;
+    fn __ks_bridge_buffer_options(max_byte_length: f64) -> JsValue;
+    fn __ks_bridge_mark_proxy(proxy: &JsValue);
+    fn __ks_bridge_new_symbol(description: &JsValue) -> JsValue;
+    fn __ks_bridge_symbol_description(symbol: &JsValue) -> JsValue;
+    fn __ks_bridge_match_all_symbol() -> JsValue;
     #[wasm_bindgen(catch)]
     fn __ks_bridge_call(
         method: &JsValue,
@@ -115,9 +126,14 @@ pub(super) fn gopd(target: &JsValue, key: &JsValue) -> Result<JsValue, JsValue> 
     __ks_bridge_gopd(target, key)
 }
 
-/// Tells if `target` has an own property at `key`, conservatively for proxies.
-pub(super) fn has_own(target: &JsValue, key: &JsValue) -> bool {
-    __ks_bridge_has_own(target, key)
+/// Stores the baseline prototype root and document object for the shadow walk.
+pub(super) fn set_fastpath_roots(element_proto: &JsValue, document: &JsValue) {
+    __ks_set_fastpath_roots(element_proto, document)
+}
+
+/// Tells if `target` shadows `key` below the baseline root, conservatively.
+pub(super) fn is_shadowed(target: &JsValue, key: &JsValue) -> bool {
+    __ks_bridge_is_shadowed(target, key)
 }
 
 /// Reads a property. `receiver` is what a getter gets as `this`, if it is not `target`.
@@ -166,6 +182,56 @@ pub(super) fn call(
     let arg = |index: usize| args.get(index).unwrap_or(&none);
     let count = args.len() as u32;
     __ks_bridge_call(method, receiver, count, arg(0), arg(1), arg(2))
+}
+
+/// Returns an empty argument array built as an array literal.
+pub(super) fn args0() -> JsValue {
+    __ks_bridge_args0()
+}
+
+/// Returns a one-element argument array built as an array literal.
+pub(super) fn args1(a: &JsValue) -> JsValue {
+    __ks_bridge_args1(a)
+}
+
+/// Returns a two-element argument array built as an array literal.
+pub(super) fn args2(a: &JsValue, b: &JsValue) -> JsValue {
+    __ks_bridge_args2(a, b)
+}
+
+/// Returns a three-element argument array built as an array literal.
+pub(super) fn args3(a: &JsValue, b: &JsValue, c: &JsValue) -> JsValue {
+    __ks_bridge_args3(a, b, c)
+}
+
+/// Defines an own indexed data property on an argument array without running setters.
+pub(super) fn args_define(array: &JsValue, index: u32, value: &JsValue) -> bool {
+    __ks_bridge_args_define(array, index, value)
+}
+
+/// Returns the options object for a resizable buffer as an object literal.
+pub(super) fn buffer_options(max_byte_length: u32) -> JsValue {
+    __ks_bridge_buffer_options(f64::from(max_byte_length))
+}
+
+/// Marks a bridge proxy so trap look-ups do not cache `in` through it.
+pub(super) fn mark_proxy(proxy: &JsValue) {
+    __ks_bridge_mark_proxy(proxy);
+}
+
+/// Creates a V8 symbol with the captured constructor.
+pub(super) fn new_symbol(description: &JsValue) -> JsValue {
+    __ks_bridge_new_symbol(description)
+}
+
+/// Reads the description of a V8 symbol with the captured getter.
+pub(super) fn symbol_description(symbol: &JsValue) -> JsValue {
+    __ks_bridge_symbol_description(symbol)
+}
+
+/// Returns the captured `Symbol.matchAll` symbol.
+pub(super) fn match_all_symbol() -> JsValue {
+    __ks_bridge_match_all_symbol()
 }
 
 /// Returns the number of `value`, or `None` for an unknown object and for a primitive.

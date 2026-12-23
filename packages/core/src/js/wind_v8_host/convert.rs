@@ -9,6 +9,7 @@ use js_sys::{Array, Object, Reflect};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wind::builtins::bigint_ops;
+use wind::error::JsError;
 use wind::host::{HostHandle, HostHooks, PropDesc};
 use wind::value::{ObjectId, ShapeId, StringId, SymbolId, Value};
 use wind::DefaultHost;
@@ -17,7 +18,7 @@ use wind::vm::{Vm, define_own_property, get_element, get_property, set_element};
 use super::backend::V8Host;
 use super::classes;
 use super::construct_result::result_to_v8;
-use super::glue::{V8Kind, object_id};
+use super::glue::{self, V8Kind, object_id};
 use super::handles::{
     SharedRef, V8_ARRAY_METHODS, V8_ERROR_NAMES, wind_error_intrinsic, with_active_vm,
 };
@@ -79,16 +80,6 @@ pub(super) fn with_nested_host<T>(
 pub(crate) fn global_value(vm: &mut Vm, name: &str) -> Option<Value> {
     let atom = vm.atoms.intern(name);
     vm.global_binding(atom).map(|binding| binding.value)
-}
-
-pub(super) fn prop_named(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    name: &str,
-) -> Option<Value> {
-    let atom = vm.atoms.intern(name);
-    get_property(vm, host, target, atom).ok()
 }
 
 fn wind_intrinsic_to_v8(
@@ -168,12 +159,6 @@ pub(crate) fn wind_string_to_v8(vm: &mut Vm, id: StringId) -> JsValue {
     utf16_to_v8(&units)
 }
 
-fn v8_well_known_symbol(name: &str) -> Option<JsValue> {
-    let symbol = Reflect::get(&super::global_this(), &JsValue::from_str("Symbol")).ok()?;
-    let value = Reflect::get(&symbol, &JsValue::from_str(name)).ok()?;
-    value.is_symbol().then_some(value)
-}
-
 fn well_known_symbol(raw: u32) -> Option<JsValue> {
     let symbol: JsValue = match raw {
         0 => js_sys::Symbol::iterator().into(),
@@ -184,7 +169,7 @@ fn well_known_symbol(raw: u32) -> Option<JsValue> {
         5 => js_sys::Symbol::is_concat_spreadable().into(),
         6 => js_sys::Symbol::species().into(),
         7 => js_sys::Symbol::match_().into(),
-        8 => v8_well_known_symbol("matchAll")?,
+        8 => glue::match_all_symbol(),
         9 => js_sys::Symbol::replace().into(),
         10 => js_sys::Symbol::search().into(),
         11 => js_sys::Symbol::split().into(),
@@ -207,19 +192,6 @@ pub(super) fn well_known_symbol_ids() -> js_sys::Map<JsValue, JsValue> {
     ids
 }
 
-fn fresh_v8_symbol(description: &str) -> JsValue {
-    let ctor = Reflect::get(&super::global_this(), &JsValue::from_str("Symbol"))
-        .ok()
-        .and_then(|value| value.dyn_into::<js_sys::Function>().ok());
-    if let Some(ctor) = ctor {
-        let args = Array::of1(&JsValue::from_str(description));
-        if let Ok(symbol) = Reflect::apply(&ctor, &JsValue::UNDEFINED, &args) {
-            return symbol;
-        }
-    }
-    js_sys::Symbol::for_(description).into()
-}
-
 fn wind_symbol_to_v8(vm: &mut Vm, shared: &SharedRef, id: SymbolId) -> JsValue {
     if let Some(symbol) = well_known_symbol(id.0) {
         return symbol;
@@ -231,8 +203,12 @@ fn wind_symbol_to_v8(vm: &mut Vm, shared: &SharedRef, id: SymbolId) -> JsValue {
         return existing;
     }
     vm.heap.pin_symbol(id);
-    let description = format!("__ks_wind_symbol_{}", id.0);
-    let symbol = fresh_v8_symbol(&description);
+    let description = vm
+        .heap
+        .symbol(id)
+        .and_then(|data| data.description)
+        .map_or(JsValue::UNDEFINED, |text| wind_string_to_v8(vm, text));
+    let symbol = glue::new_symbol(&description);
     let mut state = shared.borrow_mut();
     state.wind_sym_to_v8.insert(id.0, symbol.clone());
     state
@@ -252,7 +228,15 @@ fn v8_symbol_to_wind(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Value 
             return Value::from_symbol(id);
         }
     }
-    let id = vm.heap.alloc_symbol(None, false);
+    let description = glue::symbol_description(value);
+    let id = if description.is_undefined() {
+        vm.heap.alloc_symbol(None, false)
+    } else {
+        let description = v8_string_to_wind(vm, &description);
+        vm.with_rooted([description], |vm| {
+            vm.heap.alloc_symbol(description.as_string(), false)
+        })
+    };
     vm.heap.pin_symbol(id);
     let mut state = shared.borrow_mut();
     state
@@ -563,6 +547,7 @@ fn proxy_for_value(
     let object: &Object = handler.unchecked_ref();
     let proxy = js_sys::Proxy::new(&target, object);
     let proxy_value: JsValue = proxy.into();
+    glue::mark_proxy(&proxy_value);
     let root = vm.host_roots.add(value);
     let mut state = shared.borrow_mut();
     state.add_proxy(value, root, &target, &proxy_value);
@@ -673,6 +658,8 @@ fn ensure_proxy_handler(shared: &SharedRef) -> JsValue {
     let s = shared.clone();
     let get_proto = make_fallible_closure1(move |t| proxy_get_proto(&s, &t));
     let s = shared.clone();
+    let set_proto = make_fallible_closure2(move |t, p| proxy_set_proto(&s, &t, &p));
+    let s = shared.clone();
     let apply = make_fallible_closure(move |t, this, args| proxy_apply(&s, &t, &this, &args));
     let s = shared.clone();
     let construct = make_fallible_closure3(move |t, args, new_target| {
@@ -688,6 +675,7 @@ fn ensure_proxy_handler(shared: &SharedRef) -> JsValue {
     set_trap(&handler, "isExtensible", &is_ext);
     set_trap(&handler, "preventExtensions", &prev_ext);
     set_trap(&handler, "getPrototypeOf", &get_proto);
+    set_trap(&handler, "setPrototypeOf", &set_proto);
     set_trap(&handler, "apply", &apply);
     set_trap(&handler, "construct", &construct);
     let value: JsValue = handler.into();
@@ -786,6 +774,39 @@ fn v8_intrinsic_constructor(vm: &Vm, value: Value) -> Option<JsValue> {
     candidate.is_function().then_some(candidate)
 }
 
+fn reflect_object_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    key_wind: Value,
+    receiver_wind: Value,
+) -> Result<Value, JsError> {
+    let result = match wind::builtins::reflect::key_to_atom(vm, host, key_wind) {
+        Ok(atom) => wind::builtins::reflect::object_get(vm, host, value, atom, receiver_wind),
+        Err(error) => Err(error),
+    };
+    crate::js::wind_dom_fastpath::arm_v8_ran();
+    result
+}
+
+fn reflect_object_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    key_wind: Value,
+    val_wind: Value,
+    receiver_wind: Value,
+) -> Result<bool, JsError> {
+    let result = match wind::builtins::reflect::key_to_atom(vm, host, key_wind) {
+        Ok(atom) => {
+            wind::builtins::reflect::object_set(vm, host, value, atom, val_wind, receiver_wind)
+        }
+        Err(error) => Err(error),
+    };
+    crate::js::wind_dom_fastpath::arm_v8_ran();
+    result
+}
+
 fn proxy_get(
     shared: &SharedRef,
     target: &JsValue,
@@ -797,14 +818,18 @@ fn proxy_get(
     };
     let constructor_key = key.as_string().as_deref() == Some("constructor");
     with_active_host(shared, Ok(JsValue::UNDEFINED), |vm, host| {
+        let base = vm.enter_roots();
+        vm.root_temp(value);
         let key_wind = key_to_wind(vm, host, shared, key);
+        vm.root_temp(key_wind);
         let receiver_wind = v8_to_wind_in(vm, host, shared, receiver, 0);
+        vm.root_temp(receiver_wind);
         let out = if receiver_wind.to_bits() == value.to_bits() {
             get_element(vm, host, value, key_wind)
         } else {
-            proxy_traps::reflect_call(vm, host, "get", &[value, key_wind, receiver_wind])
-                .map(|result| result.unwrap_or(Value::UNDEFINED))
+            reflect_object_get(vm, host, value, key_wind, receiver_wind)
         };
+        vm.exit_roots(base);
         let out = match out {
             Ok(out) => out,
             Err(error) => return result_to_v8(vm, host, shared, Err(error)),
@@ -829,21 +854,20 @@ fn proxy_set(
         return Ok(JsValue::FALSE);
     };
     with_active_host(shared, Ok(JsValue::FALSE), |vm, host| {
+        let base = vm.enter_roots();
+        vm.root_temp(value);
         let key_wind = key_to_wind(vm, host, shared, key);
+        vm.root_temp(key_wind);
         let val_wind = v8_to_wind_in(vm, host, shared, val, 0);
+        vm.root_temp(val_wind);
         let receiver_wind = v8_to_wind_in(vm, host, shared, receiver, 0);
+        vm.root_temp(receiver_wind);
         let outcome = if receiver_wind.to_bits() == value.to_bits() {
             set_element(vm, host, value, key_wind, val_wind, false)
         } else if receiver.is_object() || receiver.is_function() {
             let bridge_receiver = shared.borrow().proxy_wind_value(receiver).is_some();
             if bridge_receiver {
-                proxy_traps::reflect_call(
-                    vm,
-                    host,
-                    "set",
-                    &[value, key_wind, val_wind, receiver_wind],
-                )
-                .map(|result| result.and_then(|value| value.as_bool()).unwrap_or(false))
+                reflect_object_set(vm, host, value, key_wind, val_wind, receiver_wind)
             } else {
                 proxy_traps::set_with_v8_receiver(
                     vm,
@@ -859,9 +883,9 @@ fn proxy_set(
                 )
             }
         } else {
-            proxy_traps::reflect_call(vm, host, "set", &[value, key_wind, val_wind, receiver_wind])
-                .map(|result| result.and_then(|value| value.as_bool()).unwrap_or(false))
+            reflect_object_set(vm, host, value, key_wind, val_wind, receiver_wind)
         };
+        vm.exit_roots(base);
         match outcome {
             Ok(ok) => Ok(JsValue::from_bool(ok)),
             Err(error) => result_to_v8(vm, host, shared, Err(error)),
@@ -888,6 +912,35 @@ fn proxy_get_proto(shared: &SharedRef, target: &JsValue) -> Result<JsValue, JsVa
             Value::from_object(proto),
             0,
         ))
+    })
+}
+
+fn proxy_set_proto(
+    shared: &SharedRef,
+    target: &JsValue,
+    proto: &JsValue,
+) -> Result<JsValue, JsValue> {
+    let Some(value) = proxy_value_for_target(shared, target) else {
+        return Ok(JsValue::FALSE);
+    };
+    with_active_host(shared, Ok(JsValue::FALSE), |vm, host| {
+        let base = vm.enter_roots();
+        vm.root_temp(value);
+        let proto_wind = v8_to_wind_in(vm, host, shared, proto, 0);
+        vm.root_temp(proto_wind);
+        let outcome =
+            wind::builtins::reflect::object_set_proto(vm, host, value, proto_wind.as_object());
+        vm.exit_roots(base);
+        let ok = match outcome {
+            Ok(ok) => ok,
+            Err(error) => return result_to_v8(vm, host, shared, Err(error)),
+        };
+        if ok {
+            if let Some(shell) = target.dyn_ref::<Object>() {
+                let _ = Reflect::set_prototype_of(shell, proto);
+            }
+        }
+        Ok(JsValue::from_bool(ok))
     })
 }
 

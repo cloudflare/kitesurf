@@ -688,7 +688,13 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
             self.caches.leases.remove(slot, key_id, epoch);
         }
         let result = self.backend.get_prop(vm, slot, recv, key_id);
-        let (value, info) = result?;
+        let (value, info) = match result {
+            Ok(found) => found,
+            Err(error) => {
+                self.invalidate_leases();
+                return Err(error);
+            }
+        };
         if info.ran_js {
             self.invalidate_leases();
         }
@@ -727,20 +733,22 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
             return Ok(false);
         };
         let slot = h.raw();
-        if let Some(lease) = self.lease_val_from(val, HostPropInfo::default()) {
-            let epoch = self.caches.epoch;
-            match self
-                .caches
-                .leases
-                .try_set_scalar(slot, key_id, lease, epoch, || false)
-            {
-                Some(0) => return Ok(false),
-                Some(1) => {
-                    self.caches.dirty_leases = true;
-                    self.caches.own_desc.clear();
-                    return Ok(true);
+        if key != Atom::LENGTH {
+            if let Some(lease) = self.lease_val_from(val, HostPropInfo::default()) {
+                let epoch = self.caches.epoch;
+                match self
+                    .caches
+                    .leases
+                    .try_set_scalar(slot, key_id, lease, epoch, || false)
+                {
+                    Some(0) => return Ok(false),
+                    Some(1) => {
+                        self.caches.dirty_leases = true;
+                        self.caches.own_desc.clear();
+                        return Ok(true);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         self.flush_dirty_leases(vm)?;

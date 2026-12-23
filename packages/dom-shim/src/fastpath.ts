@@ -45,6 +45,7 @@ const WATCHED: Array<[number, string]> = [
   [18, "querySelectorAll"],
   [19, "matches"],
   [20, "closest"],
+  [26, "textContent"],
 ];
 
 // Document ops, walked from the document object itself: a page that assigns
@@ -195,7 +196,15 @@ export function installFastpath(document: object): void {
     makeStaticNodeList(ids.map((id) => nodeFor(id)).filter((n): n is NodeBase => n !== null));
 
   try {
-    d.fastpathBind(brand, revalidate, wrapperForNodeId, peek, nodeList);
+    d.fastpathBind(
+      brand,
+      revalidate,
+      wrapperForNodeId,
+      peek,
+      nodeList,
+      Element.prototype,
+      document,
+    );
   } catch {
     return;
   }

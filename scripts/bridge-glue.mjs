@@ -11,6 +11,42 @@ const __ksMapGet = Function.prototype.call.bind(Map.prototype.get);
 const __ksMapSet = Function.prototype.call.bind(Map.prototype.set);
 const __ksMapClear = Function.prototype.call.bind(Map.prototype.clear);
 const __ksOwnDescriptor = Object.getOwnPropertyDescriptor;
+const __ksSymbol = Symbol;
+const __ksSymbolMatchAll = Symbol.matchAll;
+const __ksSymbolDescriptionGetter = __ksOwnDescriptor(__ksSymbol.prototype, "description").get;
+function __ks_bridge_args0() {
+  return [];
+}
+function __ks_bridge_args1(a) {
+  return [a];
+}
+function __ks_bridge_args2(a, b) {
+  return [a, b];
+}
+function __ks_bridge_args3(a, b, c) {
+  return [a, b, c];
+}
+function __ks_bridge_args_define(array, index, value) {
+  return __ksReflectDefine(array, index, {
+    __proto__: null,
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+function __ks_bridge_buffer_options(maxByteLength) {
+  return { maxByteLength };
+}
+function __ks_bridge_new_symbol(description) {
+  return __ksCapturedApply(__ksSymbol, undefined, [description]);
+}
+function __ks_bridge_symbol_description(symbol) {
+  return __ksCapturedApply(__ksSymbolDescriptionGetter, symbol, []);
+}
+function __ks_bridge_match_all_symbol() {
+  return __ksSymbolMatchAll;
+}
 function __ks_bridge_id(map, value) {
   const id = __ksWeakMapGet(map, value);
   return id === undefined ? -1 : id;
@@ -42,6 +78,13 @@ function __ks_bridge_classify(proxies, intrinsics, handles, value) {
 const __ksPageProxies = new WeakSet();
 const __ksIsPageProxy = Function.prototype.call.bind(WeakSet.prototype.has, __ksPageProxies);
 const __ksAddPageProxy = Function.prototype.call.bind(WeakSet.prototype.add, __ksPageProxies);
+// Bridge proxies for Wind objects get their own set so page-proxy checks stay separate.
+const __ksBridgeProxies = new WeakSet();
+const __ksIsBridgeProxy = Function.prototype.call.bind(WeakSet.prototype.has, __ksBridgeProxies);
+const __ksAddBridgeProxy = Function.prototype.call.bind(WeakSet.prototype.add, __ksBridgeProxies);
+function __ks_bridge_mark_proxy(proxy) {
+  __ksAddBridgeProxy(proxy);
+}
 const __ksPageProxyHookKey = Symbol.for("kitesurf.bridge.pageProxies");
 const __ksPageProxyHooks = Object.freeze({
   mark(proxy) {
@@ -86,7 +129,7 @@ function __ks_bridge_runs_traps(target, inherited) {
   if (target === null) return false;
   if (typeof target !== "object" && typeof target !== "function") return false;
   for (let steps = 0; ; steps++) {
-    if (__ksIsPageProxy(target)) return true;
+    if (__ksIsPageProxy(target) || __ksIsBridgeProxy(target)) return true;
     if (!inherited) return false;
     if (steps >= 64) return true;
     try {
@@ -117,13 +160,32 @@ function __ks_bridge_own_flags(target, key) {
 function __ks_bridge_gopd(target, key) {
   return __ksOwnDescriptor(target, key);
 }
-function __ks_bridge_has_own(target, key) {
-  if (__ksIsPageProxy(target)) return true;
-  try {
-    return __ksOwnDescriptor(target, key) !== undefined;
-  } catch {
-    return true;
+let __ksFastpathElementProto = null;
+let __ksFastpathDocument = null;
+function __ks_set_fastpath_roots(elementProto, doc) {
+  __ksFastpathElementProto = elementProto;
+  __ksFastpathDocument = doc;
+}
+// True when target or a prototype below the watched root shadows key. Must run
+// no page code: Rust caches false answers until the V8 epoch changes.
+function __ks_bridge_is_shadowed(target, key) {
+  const stop = __ksFastpathElementProto;
+  if (stop === null || stop === undefined) return true;
+  // The document's watched root is the document itself, so revalidation covers it.
+  if (target === __ksFastpathDocument) return false;
+  let current = target;
+  for (let hops = 0; hops <= 16; hops++) {
+    if (current === stop) return false;
+    if (__ksIsPageProxy(current) || __ksIsBridgeProxy(current)) return true;
+    try {
+      if (__ksOwnDescriptor(current, key) !== undefined) return true;
+      current = __ksReflectGetProto(current);
+    } catch {
+      return true;
+    }
+    if (current === null) return true;
   }
+  return true;
 }
 function __ks_bridge_get(target, key, receiver, hasReceiver, wantsFlags) {
   // A getter can come back here, so the flags are stored after the read.

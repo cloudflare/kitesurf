@@ -150,6 +150,33 @@ impl V8Host {
     }
 }
 
+/// Returns whether `target` shadows the fast-path key, caching only unshadowed answers for the
+/// current revalidation epoch.
+fn dom_key_shadowed(
+    vm: &mut Vm,
+    shared: &SharedRef,
+    realm: usize,
+    slot: u32,
+    key_id: u32,
+    target: &JsValue,
+) -> bool {
+    if crate::js::wind_dom_fastpath::shadow_cleared(realm, slot, key_id) {
+        return false;
+    }
+    let key_js = shared.borrow_mut().key_string(key_id);
+    let shadowed = match key_js {
+        Some(key_js) => {
+            let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+            glue::is_shadowed(target, &key_js)
+        }
+        None => true,
+    };
+    if !shadowed {
+        crate::js::wind_dom_fastpath::record_shadow_cleared(realm, slot, key_id);
+    }
+    shadowed
+}
+
 fn should_bind_method(realm_id: usize, slot: u32, key: &str) -> bool {
     if matches!(key, "constructor" | "DOMException") {
         return false;
@@ -228,16 +255,23 @@ thread_local! {
     static FIELD_CONFIGURABLE: JsValue = JsValue::from_str("configurable");
 }
 
+fn field_own_value(desc: &JsValue, name: &'static LocalKey<JsValue>) -> Option<JsValue> {
+    let object = js_object(desc)?;
+    let found = name
+        .with(|key| Reflect::get_own_property_descriptor(object, key))
+        .ok()?;
+    if !found.is_object() {
+        return None;
+    }
+    FIELD_VALUE.with(|key| Reflect::get(&found, key)).ok()
+}
+
 fn field_bool(desc: &JsValue, name: &'static LocalKey<JsValue>) -> Option<bool> {
-    name.with(|key| Reflect::get(desc, key))
-        .ok()
-        .and_then(|value| value.as_bool())
+    field_own_value(desc, name).and_then(|value| value.as_bool())
 }
 
 fn field_js(desc: &JsValue, name: &'static LocalKey<JsValue>) -> Option<JsValue> {
-    name.with(|key| Reflect::get(desc, key))
-        .ok()
-        .filter(|value| !value.is_undefined())
+    field_own_value(desc, name).filter(|value| !value.is_undefined())
 }
 
 fn own_descriptor(target: &JsValue, key: &JsValue) -> Result<Option<JsValue>, JsValue> {
@@ -465,7 +499,10 @@ impl V8HostCallbacks for V8Host {
         };
         let desc = {
             let _arm = ArmV8Ran;
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = match enter_crossing(vm, &self.shared) {
+                Ok(swap) => swap,
+                Err(error) => return Some(Err(error)),
+            };
             own_descriptor(&proto, &JsValue::from_str(key))
         };
         let desc = match desc {
@@ -538,6 +575,7 @@ impl V8HostCallbacks for V8Host {
             let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             let has_instance_key: JsValue = js_sys::Symbol::has_instance().into();
             match Reflect::get(&ctor, &has_instance_key) {
+                Err(error) => Err(error),
                 Ok(has_inst) if !has_inst.is_undefined() && !has_inst.is_null() => {
                     if !has_inst.is_function() {
                         return Some(Err(type_error("Symbol.hasInstance is not callable")));
@@ -671,14 +709,22 @@ impl V8HostCallbacks for V8Host {
         let Some(desc) = desc else {
             return Ok(HostOwnDesc { desc: None, ran_js });
         };
+        let accessor = field_own_value(&desc, &FIELD_GET).is_some()
+            || field_own_value(&desc, &FIELD_SET).is_some();
+        let get = accessor.then(|| {
+            field_js(&desc, &FIELD_GET)
+                .filter(JsValue::is_function)
+                .map_or(Value::UNDEFINED, |v| v8_to_wind(vm, &self.shared, &v))
+        });
+        let set = accessor.then(|| {
+            field_js(&desc, &FIELD_SET)
+                .filter(JsValue::is_function)
+                .map_or(Value::UNDEFINED, |v| v8_to_wind(vm, &self.shared, &v))
+        });
         let prop = PropDesc {
             value: field_js(&desc, &FIELD_VALUE).map(|v| v8_to_wind(vm, &self.shared, &v)),
-            get: field_js(&desc, &FIELD_GET)
-                .filter(JsValue::is_function)
-                .map(|v| v8_to_wind(vm, &self.shared, &v)),
-            set: field_js(&desc, &FIELD_SET)
-                .filter(JsValue::is_function)
-                .map(|v| v8_to_wind(vm, &self.shared, &v)),
+            get,
+            set,
             writable: field_bool(&desc, &FIELD_WRITABLE),
             enumerable: field_bool(&desc, &FIELD_ENUMERABLE),
             configurable: field_bool(&desc, &FIELD_CONFIGURABLE),
@@ -859,17 +905,15 @@ impl V8HostCallbacks for V8Host {
     fn dom_fast_get(&mut self, vm: &mut Vm, slot: u32, key_id: u32) -> Option<Value> {
         let key = self.shared.borrow().fast_key(key_id)?;
         let target = self.value(slot)?;
-        let key_js = self.shared.borrow_mut().key_string(key_id)?;
         let shared = self.shared.clone();
-        let shadowed = {
-            let _swap = VmSwap::enter_unchecked(vm, shared.clone());
-            glue::has_own(&target, &key_js)
-        };
-        if shadowed {
-            return None;
-        }
-        super::dom::with_shared(shared, || {
-            crate::js::wind_dom_fastpath::try_fast_get(vm, HostHandle::new(slot), &key)
+        let realm = self.realm_id();
+        super::dom::with_shared(shared.clone(), || {
+            let handle = HostHandle::new(slot);
+            let ready = crate::js::wind_dom_fastpath::prepare_fast_get(vm, handle, &key);
+            if ready && dom_key_shadowed(vm, &shared, realm, slot, key_id, &target) {
+                return None;
+            }
+            crate::js::wind_dom_fastpath::try_fast_get(vm, handle, &key)
         })
     }
 
@@ -890,18 +934,15 @@ impl V8HostCallbacks for V8Host {
             return None;
         }
         let slot = header.host_handle().raw();
-        let handle = HostHandle::new(slot);
         let target = self.value(slot)?;
-        let key_js = self.shared.borrow_mut().key_string(key_id)?;
         let shared = self.shared.clone();
-        let shadowed = {
-            let _swap = VmSwap::enter_unchecked(vm, shared.clone());
-            glue::has_own(&target, &key_js)
-        };
-        if shadowed {
-            return None;
-        }
-        super::dom::with_shared(shared, || {
+        let realm = self.realm_id();
+        super::dom::with_shared(shared.clone(), || {
+            let handle = HostHandle::new(slot);
+            let ready = crate::js::wind_dom_fastpath::prepare_fast_call(vm, handle, &key);
+            if ready && dom_key_shadowed(vm, &shared, realm, slot, key_id, &target) {
+                return None;
+            }
             crate::js::wind_dom_fastpath::try_fast_call(vm, handle, &key, args)
         })
     }

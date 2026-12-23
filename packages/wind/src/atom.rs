@@ -71,7 +71,7 @@ impl Atom {
     pub(crate) const KNOWN_COUNT: u32 = Self::FIRST_TEXT + StringId::FIRST_DYNAMIC;
     const FIRST_TEXT: u32 = KNOWN_NAMES.len() as u32;
     pub(crate) const PROTOTYPE: Self = Self(0);
-    pub(crate) const LENGTH: Self = Self(1);
+    pub const LENGTH: Self = Self(1);
     pub(crate) const NAME: Self = Self(2);
     pub(crate) const CONSTRUCTOR: Self = Self(3);
     pub(crate) const CALLEE: Self = Self(4);

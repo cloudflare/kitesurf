@@ -489,19 +489,19 @@ impl Vm {
     }
 
     /// Opens a root frame holding a snapshot of all live VM roots.
-    pub(crate) fn enter_roots(&mut self) -> usize {
+    pub fn enter_roots(&mut self) -> usize {
         let base = self.heap.roots.push_frame();
         self.push_vm_roots();
         base
     }
 
     /// Closes the root frame opened by `enter_roots`.
-    pub(crate) fn exit_roots(&mut self, base: usize) {
+    pub fn exit_roots(&mut self, base: usize) {
         self.heap.roots.pop_frame(base);
     }
 
     /// Roots a temporary value in the current heap root frame.
-    pub(crate) fn root_temp(&mut self, value: Value) {
+    pub fn root_temp(&mut self, value: Value) {
         self.heap.roots.push(value);
     }
 

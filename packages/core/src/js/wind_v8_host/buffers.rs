@@ -16,6 +16,7 @@ use wind::host::{HostHandle, HostHooks};
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
+use super::glue;
 use super::handles::{SharedRef, VmSwap};
 
 /// Size of one cached host byte window.
@@ -76,11 +77,7 @@ const SAB_METHODS: [&str; 2] = ["slice", "grow"];
 pub(crate) struct BinaryIntrinsics {
     pub(crate) reflect_apply: Function,
     pub(crate) reflect_construct: Function,
-    pub(crate) reflect_get: Function,
-    pub(crate) reflect_set: Function,
     pub(crate) array_is_view: Function,
-    pub(crate) object_ctor: Function,
-    pub(crate) array_ctor: Function,
     pub(crate) ab_ctor: Function,
     pub(crate) sab_ctor: Option<Function>,
     pub(crate) dv_ctor: Function,
@@ -166,10 +163,6 @@ impl BinaryIntrinsics {
         let reflect = Reflect::get(&global, &JsValue::from_str("Reflect")).ok()?;
         let reflect_apply = get_function(&reflect, "apply")?;
         let reflect_construct = get_function(&reflect, "construct")?;
-        let reflect_get = get_function(&reflect, "get")?;
-        let reflect_set = get_function(&reflect, "set")?;
-        let object_ctor = global_value("Object")?.dyn_into().ok()?;
-        let array_ctor = global_value("Array")?.dyn_into().ok()?;
         let object_proto =
             Reflect::get(&global_value("Object")?, &JsValue::from_str("prototype")).ok()?;
         let is_prototype_of = capture_method(&object_proto, "isPrototypeOf")?;
@@ -231,11 +224,7 @@ impl BinaryIntrinsics {
         Some(Rc::new(Self {
             reflect_apply,
             reflect_construct,
-            reflect_get,
-            reflect_set,
             array_is_view,
-            object_ctor,
-            array_ctor,
             ab_ctor,
             sab_ctor,
             dv_ctor,
@@ -279,30 +268,23 @@ impl BinaryIntrinsics {
             .call2(&JsValue::UNDEFINED, ctor.as_ref(), args)
     }
 
-    fn new_array(&self, len: usize) -> Option<JsValue> {
-        self.array_ctor
-            .call1(&JsValue::UNDEFINED, &JsValue::from_f64(len as f64))
-            .ok()
-    }
-
-    fn set_index(&self, array: &JsValue, index: usize, value: &JsValue) -> Option<()> {
-        self.reflect_set
-            .call3(
-                &JsValue::UNDEFINED,
-                array,
-                &JsValue::from_f64(index as f64),
-                value,
-            )
-            .ok()?;
-        Some(())
-    }
-
     pub(crate) fn args(&self, values: &[JsValue]) -> Option<JsValue> {
-        let array = self.new_array(values.len())?;
-        for (index, value) in values.iter().enumerate() {
-            self.set_index(&array, index, value)?;
+        match values {
+            [] => Some(glue::args0()),
+            [a] => Some(glue::args1(a)),
+            [a, b] => Some(glue::args2(a, b)),
+            [a, b, c] => Some(glue::args3(a, b, c)),
+            _ => {
+                let array = glue::args0();
+                for (index, value) in values.iter().enumerate() {
+                    let index = u32::try_from(index).ok()?;
+                    if !glue::args_define(&array, index, value) {
+                        return None;
+                    }
+                }
+                Some(array)
+            }
         }
-        Some(array)
     }
 
     fn getter_u32(&self, getter: &Function, this: &JsValue) -> Option<u32> {
@@ -489,13 +471,8 @@ impl Drop for BinaryCrossing<'_> {
 
 fn wasm_memory_view(intrinsics: &BinaryIntrinsics, ptr: *const u8, len: usize) -> Option<JsValue> {
     let memory = wasm_bindgen::memory();
-    let buffer = match &intrinsics.wasm_memory_buffer {
-        Some(getter) => getter.call0(&memory).ok()?,
-        None => intrinsics
-            .reflect_get
-            .call2(&JsValue::UNDEFINED, &memory, &JsValue::from_str("buffer"))
-            .ok()?,
-    };
+    let getter = intrinsics.wasm_memory_buffer.as_ref()?;
+    let buffer = getter.call0(&memory).ok()?;
     let args = intrinsics.args(&[
         buffer,
         JsValue::from_f64(f64::from(ptr as u32)),
@@ -898,18 +875,7 @@ fn wind_buffer_info_to_v8(
         (intrinsics.ab_ctor.clone(), info.resizable)
     };
     let buffer_js = if use_options {
-        let empty = intrinsics.args(&[])?;
-        let options = intrinsics.construct(&intrinsics.object_ctor, &empty).ok()?;
-        let key = JsValue::from_str("maxByteLength");
-        intrinsics
-            .reflect_set
-            .call3(
-                &JsValue::UNDEFINED,
-                &options,
-                &key,
-                &JsValue::from_f64(f64::from(info.max)),
-            )
-            .ok()?;
+        let options = glue::buffer_options(info.max);
         let args = intrinsics.args(&[JsValue::from_f64(f64::from(byte_len)), options])?;
         intrinsics.construct(&ctor, &args).ok()?
     } else {

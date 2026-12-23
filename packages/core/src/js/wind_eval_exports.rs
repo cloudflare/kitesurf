@@ -247,6 +247,7 @@ pub fn ks_boa_force_collect() -> String {
 #[wasm_bindgen]
 impl DomHandle {
     #[wasm_bindgen(js_name = "fastpathBind")]
+    #[allow(clippy::too_many_arguments)] // the DOM shim's call, one argument per hook
     pub fn fastpath_bind(
         &self,
         brand: js_sys::Function,
@@ -254,6 +255,8 @@ impl DomHandle {
         wrapper: js_sys::Function,
         peek: Option<js_sys::Function>,
         node_list: Option<js_sys::Function>,
+        element_proto: JsValue,
+        document: JsValue,
     ) {
         let _ = node_list;
         wind_v8_host::fastpath_bind(
@@ -263,6 +266,8 @@ impl DomHandle {
             revalidate,
             wrapper,
             peek,
+            element_proto,
+            document,
         );
     }
 

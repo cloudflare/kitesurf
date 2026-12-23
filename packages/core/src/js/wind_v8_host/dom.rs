@@ -55,6 +55,7 @@ fn current_shared() -> Option<SharedRef> {
     CURRENT_SHARED.with(|cell| cell.borrow().clone())
 }
 
+#[allow(clippy::too_many_arguments)] // one per hook of the DOM shim's binding
 pub(crate) fn bind(
     doc: Weak<RefCell<HtmlDocument>>,
     node_handles: Weak<RefCell<NodeHandleMap>>,
@@ -62,7 +63,10 @@ pub(crate) fn bind(
     revalidate: Function,
     wrapper: Function,
     peek: Option<Function>,
+    element_proto: JsValue,
+    document: JsValue,
 ) {
+    super::glue::set_fastpath_roots(&element_proto, &document);
     let source = DomSource {
         doc,
         node_handles,

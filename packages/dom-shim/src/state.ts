@@ -349,6 +349,8 @@ export interface FastpathHost {
     wrapper: (nid: number) => unknown,
     peek?: (nid: number) => unknown,
     nodeList?: (ids: number[]) => unknown,
+    elementProto?: object,
+    document?: object,
   ) => void;
   fastpathMarkSpecial?: (nodeId: number) => void;
   fastpathStats?: () => string;

@@ -17,30 +17,9 @@ use wind::vm::{
 use super::backend::v8_error_to_wind;
 use super::construct_result::result_to_v8;
 use super::convert::{
-    global_value, key_to_wind, prop_named, proxy_value_for_target, v8_to_wind_in, wind_to_v8_in,
-    with_active_host,
+    key_to_wind, proxy_value_for_target, v8_to_wind_in, wind_to_v8_in, with_active_host,
 };
 use super::handles::{SharedRef, VmSwap};
-
-pub(super) fn reflect_call(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    method: &str,
-    args: &[Value],
-) -> Result<Option<Value>, JsError> {
-    let Some(reflect) = global_value(vm, "Reflect") else {
-        return Ok(None);
-    };
-    let Some(method_value) = prop_named(vm, host, reflect, method) else {
-        return Ok(None);
-    };
-    if !wind::vm::is_callable(vm, method_value) {
-        return Ok(None);
-    }
-    let result = vm.call_value(method_value, reflect, args, host);
-    crate::js::wind_dom_fastpath::arm_v8_ran();
-    result.map(Some)
-}
 
 pub(super) fn sync_function_shell_meta(
     vm: &mut Vm,

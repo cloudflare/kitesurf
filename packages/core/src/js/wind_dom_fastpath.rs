@@ -81,6 +81,24 @@ pub trait FastPathSource {
     }
 }
 
+const SHADOW_CACHE_LEN: usize = 64;
+
+// `epoch` 0 marks an empty entry; real epochs start at 1.
+#[derive(Clone, Copy)]
+struct ShadowEntry {
+    realm: usize,
+    slot: u32,
+    key_id: u32,
+    epoch: u64,
+}
+
+const EMPTY_SHADOW: ShadowEntry = ShadowEntry {
+    realm: 0,
+    slot: 0,
+    key_id: 0,
+    epoch: 0,
+};
+
 thread_local! {
     static BINDING: RefCell<Option<Box<dyn FastPathSource>>> = const { RefCell::new(None) };
     static DEOPT_MASK: Cell<u32> = const { Cell::new(0) };
@@ -88,6 +106,8 @@ thread_local! {
     // epoch it was last revalidated in; 0 = never.
     static EPOCH: Cell<u64> = const { Cell::new(1) };
     static OP_EPOCH: RefCell<[u64; OP_COUNT]> = const { RefCell::new([0; OP_COUNT]) };
+    static SHADOW_CACHE: RefCell<[ShadowEntry; SHADOW_CACHE_LEN]> =
+        const { RefCell::new([EMPTY_SHADOW; SHADOW_CACHE_LEN]) };
     static SPECIAL: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
     static NID_BY_HANDLE: RefCell<HashMap<(usize, u32), i32>> = RefCell::new(HashMap::new());
     static CURRENT_REALM: Cell<usize> = const { Cell::new(0) };
@@ -149,6 +169,7 @@ pub fn fastpath_bind(source: impl FastPathSource + 'static) {
     HAS_BRANDS.with(|flag| flag.set(true));
     arm_v8_ran();
     OP_EPOCH.with(|epochs| *epochs.borrow_mut() = [0; OP_COUNT]);
+    SHADOW_CACHE.with(|cache| cache.borrow_mut().fill(EMPTY_SHADOW));
     SPECIAL.with(|special| special.borrow_mut().clear());
     NID_BY_HANDLE.with(|map| map.borrow_mut().clear());
 }
@@ -201,23 +222,66 @@ pub(crate) fn fastpath_epoch() -> u64 {
     EPOCH.with(Cell::get)
 }
 
+fn shadow_index(realm: usize, slot: u32, key_id: u32) -> usize {
+    let mixed = (slot as usize).wrapping_mul(0x9e37_79b1)
+        ^ (key_id as usize).wrapping_mul(0x85eb_ca6b)
+        ^ realm.wrapping_mul(0xc2b2_ae35);
+    mixed & (SHADOW_CACHE_LEN - 1)
+}
+
+/// Returns whether `(realm, slot, key_id)` was found not shadowed in the current epoch.
+pub(crate) fn shadow_cleared(realm: usize, slot: u32, key_id: u32) -> bool {
+    let epoch = EPOCH.with(Cell::get);
+    SHADOW_CACHE.with(|cache| {
+        let entry = cache.borrow()[shadow_index(realm, slot, key_id)];
+        entry.epoch == epoch && entry.realm == realm && entry.slot == slot && entry.key_id == key_id
+    })
+}
+
+/// Records that `(realm, slot, key_id)` is not shadowed in the current epoch.
+pub(crate) fn record_shadow_cleared(realm: usize, slot: u32, key_id: u32) {
+    let epoch = EPOCH.with(Cell::get);
+    SHADOW_CACHE.with(|cache| {
+        cache.borrow_mut()[shadow_index(realm, slot, key_id)] = ShadowEntry {
+            realm,
+            slot,
+            key_id,
+            epoch,
+        };
+    });
+}
+
 /// Returns the cached brand verdict for `handle` in the realm `realm_id`.
 #[inline]
 pub fn brand_verdict(realm_id: usize, handle: HostHandle) -> Option<i32> {
     NID_BY_HANDLE.with(|map| map.borrow().get(&(realm_id, handle.raw())).copied())
 }
 
-/// Forgets the cached brand verdict for `raw` in the realm `realm_id`.
+/// Forgets the cached brand verdict and shadow answers for `raw` in the realm `realm_id`.
 pub fn evict_handle(realm_id: usize, raw: u32) {
     NID_BY_HANDLE.with(|map| {
         map.borrow_mut().remove(&(realm_id, raw));
     });
+    SHADOW_CACHE.with(|cache| {
+        for entry in cache.borrow_mut().iter_mut() {
+            if entry.slot == raw {
+                *entry = EMPTY_SHADOW;
+            }
+        }
+    });
 }
 
-/// Forgets every cached brand verdict of the realm `realm_id`.
+/// Forgets every cached brand verdict and shadow answer of the realm `realm_id`.
 pub fn evict_realm(realm_id: usize) {
     NID_BY_HANDLE.with(|map| {
         map.borrow_mut().retain(|(realm, _), _| *realm != realm_id);
+    });
+    SHADOW_CACHE.with(|cache| {
+        for entry in cache.borrow_mut().iter_mut() {
+            if entry.realm == realm_id {
+                *entry = EMPTY_SHADOW;
+            }
+        }
     });
 }
 
@@ -513,7 +577,7 @@ fn read_document_part(vm: &mut Vm, op: u8) -> Option<Value> {
     }
 }
 
-fn fast_get_inner(vm: &mut Vm, handle: HostHandle, key: &str) -> Option<Value> {
+fn fast_get_op(vm: &mut Vm, handle: HostHandle, key: &str) -> Option<(u32, u8)> {
     let nid = node_for(vm, handle)?;
     let op = if nid == DOCUMENT_NID {
         doc_op_for_key(key)?
@@ -523,6 +587,16 @@ fn fast_get_inner(vm: &mut Vm, handle: HostHandle, key: &str) -> Option<Value> {
     if !ensure_valid(vm, op) || deopted(op) || (nid != DOCUMENT_NID && is_special(nid)) {
         return None;
     }
+    Some((nid, op))
+}
+
+/// Runs the brand and op validity checks before the shadow check.
+pub(crate) fn prepare_fast_get(vm: &mut Vm, handle: HostHandle, key: &str) -> bool {
+    fast_get_op(vm, handle, key).is_some()
+}
+
+fn fast_get_inner(vm: &mut Vm, handle: HostHandle, key: &str) -> Option<Value> {
+    let (nid, op) = fast_get_op(vm, handle, key)?;
     let value = read_property(vm, nid, op)?;
     count_hit(op);
     Some(value)
@@ -709,6 +783,21 @@ fn counted(f: impl FnOnce() -> Option<Value>) -> Option<Value> {
         count_fallback();
     }
     out
+}
+
+/// Runs the brand and op validity checks a fast call needs before the shadow check.
+pub(crate) fn prepare_fast_call(vm: &mut Vm, handle: HostHandle, key: &str) -> bool {
+    match key {
+        "getAttribute" => resolve_node_op(vm, handle, OP_GET_ATTRIBUTE).is_some(),
+        "hasAttribute" => resolve_node_op(vm, handle, OP_HAS_ATTRIBUTE).is_some(),
+        "contains" => resolve_node_op(vm, handle, OP_CONTAINS).is_some(),
+        "getElementById" => {
+            node_for(vm, handle) == Some(DOCUMENT_NID)
+                && ensure_valid(vm, OP_DOC_GET_ELEMENT_BY_ID)
+                && !deopted(OP_DOC_GET_ELEMENT_BY_ID)
+        }
+        _ => false,
+    }
 }
 
 /// Calls a fast-path DOM method through the bound source.

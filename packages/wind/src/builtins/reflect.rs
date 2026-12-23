@@ -18,7 +18,7 @@ use super::proxy::{
     is_callable_value, is_compatible_descriptor, is_constructor_value, merge_descriptor,
     to_property_descriptor,
 };
-pub(crate) fn key_to_atom(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<Atom> {
+pub fn key_to_atom(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<Atom> {
     super::object::property_key_atom(vm, host, key)
 }
 use super::{FALSE, R, TRUE, arg, fresh_object, make_array_owned, method, sval, with_roots};
@@ -245,7 +245,7 @@ pub(crate) fn object_get_own_descriptor(
     }
     ordinary_own_descriptor(vm, host, id, atom)
 }
-pub(crate) fn object_get(
+pub fn object_get(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
@@ -485,7 +485,7 @@ pub(crate) fn object_define_own(
         Ok(defined)
     })
 }
-pub(crate) fn object_set(
+pub fn object_set(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
@@ -798,7 +798,7 @@ pub fn object_get_proto(
     }
     Ok(header.proto)
 }
-pub(crate) fn object_set_proto(
+pub fn object_set_proto(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
