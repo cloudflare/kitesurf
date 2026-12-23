@@ -101,6 +101,7 @@ fn button_input_keeps_its_native_line_until_styled() {
         "<input id=border type=submit value=Go style=\"line-height:40px;border-color:red\">",
         "<input id=same type=submit value=Go style=\"line-height:40px;background-color:ButtonFace\">",
         "<input id=pad type=submit value=Go style=\"line-height:40px;padding:0\">",
+        "<input id=none type=submit value=Go style=\"line-height:40px;appearance:none\">",
     );
     let dom = laid_out(html);
     for (id, want) in [
@@ -109,6 +110,7 @@ fn button_input_keeps_its_native_line_until_styled() {
         ("#border", 46.0),
         ("#same", 46.0),
         ("#pad", 20.0),
+        ("#none", 46.0),
     ] {
         let height = rect(&dom, id)[3];
         assert!(
@@ -116,4 +118,135 @@ fn button_input_keeps_its_native_line_until_styled() {
             "{id}: height {height}, want {want}"
         );
     }
+}
+
+fn baseline_row(dom: &DomHandle, id: &str) -> f32 {
+    rect(dom, &format!("#z{id}"))[1] - rect(dom, &format!("#row{id}"))[1]
+}
+
+#[test]
+fn image_input_and_clipped_inline_block_use_their_text_baseline() {
+    let html = concat!(
+        "<!DOCTYPE html><style>",
+        "html,body{margin:0}",
+        ".row{display:flow-root;font:16px/1px Ahem}",
+        "input,span{font-family:Ahem;line-height:normal}",
+        "</style>",
+        "<div class=row id=rowimg>",
+        "<input id=img type=image style=\"font-size:10px\">",
+        "<span id=zimg style=\"display:inline-block;width:0;height:0\"></span></div>",
+        "<div class=row id=rowclip>",
+        "<span id=clip style=\"display:inline-block;overflow:clip\">X</span>",
+        "<span id=zclip style=\"display:inline-block;width:0;height:0\"></span></div>",
+        "<div class=row id=rowhide>",
+        "<span id=hide style=\"display:inline-block;overflow:hidden\">X</span>",
+        "<span id=zhide style=\"display:inline-block;width:0;height:0\"></span></div>",
+    );
+    let dom = laid_out(html);
+    assert_eq!(rect(&dom, "#img")[3], 16.0, "image input keeps a 16px line");
+    assert!(
+        (baseline_row(&dom, "img") - 8.0).abs() < 0.1,
+        "image input baseline"
+    );
+    assert!(
+        (baseline_row(&dom, "clip") - 13.0).abs() < 0.1,
+        "clipped inline block baseline"
+    );
+    assert!(
+        (baseline_row(&dom, "hide") - 16.0).abs() < 0.1,
+        "hidden inline block baseline"
+    );
+}
+
+#[test]
+fn control_baselines_follow_the_line_inside_the_box() {
+    let html = concat!(
+        "<!DOCTYPE html><style>",
+        "html,body{margin:0}",
+        ".row{display:flow-root;font:16px/1px Ahem}",
+        "input,select{font-family:Ahem;margin:0;line-height:normal}",
+        "input:not([type=submit]),select{padding:0;border:0}",
+        "</style>",
+        "<div class=row id=rowsel>",
+        "<select id=sel style=\"appearance:none;height:10px;line-height:10px\">",
+        "<option>X</option></select>",
+        "<span id=zsel style=\"display:inline-block;width:0;height:0\"></span></div>",
+        "<div class=row id=rowselh>",
+        "<select id=selh style=\"appearance:none;height:10px\">",
+        "<option>X</option></select>",
+        "<span id=zselh style=\"display:inline-block;width:0;height:0\"></span></div>",
+        "<div class=row id=rowtxt>",
+        "<input id=txt style=\"height:10px\">",
+        "<span id=ztxt style=\"display:inline-block;width:0;height:0\"></span></div>",
+        "<div class=row id=rowsub>",
+        "<input id=sub type=submit value=Go style=\"height:10px\">",
+        "<span id=zsub style=\"display:inline-block;width:0;height:0\"></span></div>",
+    );
+    let dom = laid_out(html);
+    assert!(
+        (baseline_row(&dom, "sel") - 9.0).abs() < 0.1,
+        "select follows its line height"
+    );
+    assert!(
+        (baseline_row(&dom, "selh") - 11.0).abs() < 0.1,
+        "short select keeps the top of its line"
+    );
+    assert!(
+        (baseline_row(&dom, "txt") - 9.0).abs() < 0.1,
+        "short text input centres its line"
+    );
+    assert!(
+        (baseline_row(&dom, "sub") - 14.0).abs() < 0.1,
+        "short submit button keeps the top of its line"
+    );
+}
+
+#[test]
+fn color_input_baseline_uses_the_swatch_middle_when_small() {
+    let html = concat!(
+        "<!DOCTYPE html><style>",
+        "html,body{margin:0}",
+        ".row{display:flow-root;font:16px/1px Ahem}",
+        "input{font-family:Ahem}",
+        "</style>",
+        "<div class=row id=rowpad>",
+        "<input id=pad type=color style=\"padding:10px\">",
+        "<span id=zpad style=\"display:inline-block;width:0;height:0\"></span></div>",
+        "<div class=row id=rowdef>",
+        "<input id=def type=color>",
+        "<span id=zdef style=\"display:inline-block;width:0;height:0\"></span></div>",
+    );
+    let dom = laid_out(html);
+    assert!(
+        (baseline_row(&dom, "pad") - 15.5).abs() < 0.1,
+        "padded color input baseline"
+    );
+    assert!(
+        (baseline_row(&dom, "def") - 21.0).abs() < 0.1,
+        "default color input baseline"
+    );
+}
+
+#[test]
+fn split_inline_keeps_its_generated_content_around_blocks() {
+    let html = concat!(
+        "<!DOCTYPE html><style>",
+        "html,body{margin:0}",
+        "body{font:16px/16px Ahem}",
+        "#s::before{content:\"B\"}",
+        "#s::after{content:\"A\"}",
+        ".b{display:flow-root;height:20px}",
+        "</style>",
+        "<span id=s><div class=b id=block></div></span>",
+        "<div id=after style=\"height:10px\"></div>",
+    );
+    let dom = laid_out(html);
+    assert!(
+        (rect(&dom, "#block")[1] - 16.0).abs() < 0.1,
+        "the block starts below the leading line"
+    );
+    assert!(
+        (rect(&dom, "#after")[1] - 52.0).abs() < 0.1,
+        "the next block starts below the trailing line"
+    );
 }

@@ -225,7 +225,7 @@ input[type="button" i], input[type="submit" i], input[type="reset" i], button {
     color: ButtonText;
     text-align: center;
 }
-input[type="button" i], input[type="submit" i], input[type="reset" i] { white-space: pre; }
+input[type="button" i], input[type="submit" i], input[type="reset" i] { appearance: auto; white-space: pre; }
 textarea {
     padding: 2px;
     border: 1px solid #767676;

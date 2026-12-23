@@ -3339,9 +3339,9 @@ mod tests {
         );
         let image = rect_of(&doc, &engine, "image");
         let submit = rect_of(&doc, &engine, "submit");
-        // The label stands between two gaps of 8px.
+        // The label stands between two gaps of 8px, and makes the button at least 16px high.
         assert!((image.width - submit.width - 16.0).abs() < 1.0 / 32.0);
-        close(image.height, submit.height);
+        close(image.height, submit.height.max(16.0));
         let empty = rect_of(&doc, &engine, "empty");
         close(empty.width, 0.0);
         close(empty.height, 0.0);
