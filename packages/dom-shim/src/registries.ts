@@ -9,7 +9,6 @@ import { HTML_NS } from "./constants.js";
 import type { MutationHint } from "./mutations/seq.js";
 import type { MutationObserverImpl } from "./mutations/observer.js";
 import type { NodeBase } from "./node-base.js";
-import type { Element } from "./element/element.js";
 import type {
   AttrCls,
   CSSStyleSheetCtor,
@@ -217,8 +216,8 @@ export const hostIdToDoc = new Map<number, DetachedDocument>();
 // the id of their host.
 export const detachedDocuments = new WeakSet<object>();
 
-// Attrs hold their owner; wrapper keys preserve identity without rooting removed trees.
-export const attrInstances = new WeakMap<Element, Map<string, AttrCls>>();
+// Handed-out Attrs stay with their owner wrapper; weak keys let dropped trees go.
+export const attrInstances = new WeakMap<object, Map<string, AttrCls>>();
 
 export const elementOwnerIsHtml = new Map<number, boolean>();
 
@@ -258,12 +257,13 @@ export const childrenCache = new WeakMap<object, HtmlCollectionCls>();
 export const attributesCache = new WeakMap<object, WeakRef<NamedNodeMapCls>>();
 export const optionsCache = new WeakMap<object, HTMLOptionsCollectionCls>();
 
-export const classListCache = new WeakMap<object, DOMTokenListCls>();
+// Weak refs keep identity while held; expandos pin a list via pinnedTokenLists in collections.ts.
+export const classListCache = new WeakMap<object, WeakRef<DOMTokenListCls>>();
 
-export const relListCache = new WeakMap<object, DOMTokenListCls>();
-export const htmlForCache = new WeakMap<object, DOMTokenListCls>();
-export const sandboxCache = new WeakMap<object, DOMTokenListCls>();
-export const sizesCache = new WeakMap<object, DOMTokenListCls>();
+export const relListCache = new WeakMap<object, WeakRef<DOMTokenListCls>>();
+export const htmlForCache = new WeakMap<object, WeakRef<DOMTokenListCls>>();
+export const sandboxCache = new WeakMap<object, WeakRef<DOMTokenListCls>>();
+export const sizesCache = new WeakMap<object, WeakRef<DOMTokenListCls>>();
 
 // What a NodeList lists now, by the list that the page holds. Reads by index through the list
 // itself would each go through its proxy.

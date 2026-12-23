@@ -392,6 +392,9 @@ export class FakeDom {
   createElement(name: string): number {
     return this.add(ELEMENT_NODE, name.toUpperCase(), name);
   }
+  createElementNS(_ns: string, name: string): number {
+    return this.createElement(name);
+  }
   createTextNode(text: string): number {
     return this.add(TEXT_NODE, "#text", "", text);
   }

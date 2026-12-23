@@ -323,10 +323,17 @@ function takeWrapper(
       ? movedPrototype(wrapper, classOf(names), names)
       : ParsedFragment.prototype;
   const element = wrapper as Element;
-  for (const attribute of attrInstances.get(element)?.values() ?? []) {
-    Object.setPrototypeOf(attribute, ParsedAttr.prototype);
+  const attrs = attrInstances.get(element);
+  if (attrs) {
+    for (const [key, attribute] of Array.from(attrs)) {
+      Object.setPrototypeOf(attribute, ParsedAttr.prototype);
+      if (key !== attribute._name) {
+        attrs.delete(key);
+        attrs.set(attribute._name, attribute);
+      }
+    }
+    if (attrs.size === 0) attrInstances.delete(element);
   }
-  attrInstances.delete(element);
   Object.setPrototypeOf(wrapper, prototype);
   // Defined and not assigned, because a CDATA section of the page has its nodeType as a property
   // that is read-only.
@@ -918,6 +925,21 @@ function makeParsedAttr(owner: ParsedElement, attribute: ParsedAttribute): AttrC
   });
 }
 
+function parsedAttrFor(owner: ParsedElement, attribute: ParsedAttribute): AttrCls {
+  let cache = attrInstances.get(owner);
+  let node = cache?.get(attribute.name);
+  if (!node) {
+    node = makeParsedAttr(owner, attribute);
+    if (!cache) {
+      cache = new Map();
+      attrInstances.set(owner, cache);
+    }
+    cache.set(attribute.name, node);
+  }
+  setAttrText(node, attribute.value);
+  return node;
+}
+
 function writeAttribute(
   element: ParsedElement,
   { name, namespaceURI }: Pick<ParsedAttribute, "name" | "namespaceURI">,
@@ -926,23 +948,28 @@ function writeAttribute(
   const { handle } = changeablePlaceOf(element).source;
   if (namespaceURI) handle.setAttributeNS(element._id, namespaceURI, name, text);
   else handle.setAttribute(element._id, name, text);
+  const cached = attrInstances.get(element)?.get(name);
+  const owner: unknown = cached?._ownerElement;
+  if (cached && owner === element) setAttrText(cached, text);
   noteParsedChange(false, namespaceURI ? undefined : name);
 }
 
 // Takes the name as the element has it. One from XML can have capitals, which a removal by name
 // folds in an HTML document.
 function dropAttribute(element: ParsedElement, name: string): void {
+  const cache = attrInstances.get(element);
+  if (cache) {
+    const attr = cache.get(name);
+    if (attr) attr._ownerElement = null;
+    cache.delete(name);
+    if (cache.size === 0) attrInstances.delete(element);
+  }
   changeablePlaceOf(element).source.handle.removeAttribute(element._id, name);
   noteParsedChange(false, name);
 }
 
 const readAttributes = (element: ParsedElement): ParsedAttribute[] =>
   element.nodeType === ELEMENT_NODE ? parsedAttrs(requireParsedHandle(element), element._id) : [];
-
-// Not read off the element, because a control of a form can have this name. Sanitizers look for
-// such forms, so there it comes before the member.
-const attributesOf = (element: ParsedElement): ParsedElement["attributes"] =>
-  Reflect.get(ParsedElement.prototype, "attributes", element);
 
 const isNamedNS = (namespace: unknown, name: unknown) => (attribute: ParsedAttribute) =>
   attribute.localName === String(name) &&
@@ -1082,28 +1109,36 @@ class ParsedElement extends ParsedTreeNode {
   set data(value: string | undefined) {
     this.nodeValue = value ?? null;
   }
-  // The page's `attributes` calls this to refresh its list. A script keeps the Attr that it has for
-  // as long as the element has an attribute with that name.
-  _syncAttrEntries(list: AttrCls[], byName: Record<string, AttrCls>): void {
-    const before = new Map(list.map((attribute) => [attribute.name, attribute]));
-    list.length = 0;
-    for (const name of Object.keys(byName)) Reflect.deleteProperty(byName, name);
-    for (const attribute of readAttributes(this)) {
-      const { name, value } = attribute;
-      const node = before.get(name) ?? makeParsedAttr(this, attribute);
-      before.delete(name);
-      setAttrText(node, value);
-      list.push(node);
-      if (!(name in byName)) byName[name] = node;
-    }
-    for (const removed of before.values()) removed._ownerElement = null;
+  _attrCount(): number {
+    return readAttributes(this).length;
+  }
+  _attrAt(index: number): AttrCls | null {
+    const list = readAttributes(this);
+    return index >= 0 && index < list.length ? parsedAttrFor(this, list[index]) : null;
+  }
+  _attrByName(name: string): AttrCls | null {
+    const attribute = readAttributes(this).find((a) => a.name === name);
+    return attribute ? parsedAttrFor(this, attribute) : null;
+  }
+  _attrByNS(ns: string | null, localName: string): AttrCls | null {
+    const attribute = readAttributes(this).find(isNamedNS(ns, localName));
+    return attribute ? parsedAttrFor(this, attribute) : null;
+  }
+  _hasExposedAttr(name: string): boolean {
+    return readAttributes(this).some((a) => a.name === name);
+  }
+  _attrExposedNames(): string[] {
+    return readAttributes(this).map((a) => a.name);
+  }
+  _attrSnapshot(): AttrCls[] {
+    return readAttributes(this).map((attribute) => parsedAttrFor(this, attribute));
   }
   getAttributeNode(name: unknown): AttrCls | null {
-    const key = foldName(this, String(name));
-    return [...attributesOf(this)].find((attribute) => attribute.name === key) ?? null;
+    return this._attrByName(foldName(this, String(name)));
   }
   getAttributeNodeNS(namespace: unknown, name: unknown): AttrCls | null {
-    return [...attributesOf(this)].find(isNamedNS(namespace, name)) ?? null;
+    const ns = namespace == null || namespace === "" ? null : String(namespace);
+    return this._attrByNS(ns, String(name));
   }
   getAttribute(name: unknown): string | null {
     const key = foldName(this, String(name));
