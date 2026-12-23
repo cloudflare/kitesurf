@@ -855,16 +855,28 @@ mod helpers {
         } else {
             (block_style, inline_style, min_block_style, max_block_style, min_inline_style, max_inline_style)
         };
-        let main_prop = resolve_box(main_style, main_basis, main_pb, sizing);
-        let basis_prop = resolve_box(style.flex_basis, main_basis, main_pb, sizing);
-        let cross_prop = if cross_style == LengthPctAuto::Stretch { cross_basis.map(|basis| (basis - cross_pb - margin_sum(cross_margin)).max(0.0)) }
-        else { resolve_box(cross_style, cross_basis, cross_pb, sizing) };
-        let mut min_main = resolve_box(min_main_style, main_basis, main_pb, sizing).unwrap_or(0.0);
-        let max_main = resolve_box(max_main_style, main_basis, main_pb, sizing).unwrap_or(f32::INFINITY).max(min_main);
-        let mut min_cross = resolve_box(min_cross_style, cross_basis, cross_pb, sizing)
+        let stretch_box = |value: LengthPctAuto, basis: Option<f32>, pb: f32, margins: [Option<f32>; 2]| {
+            let room = (basis? - pb - margin_sum(margins)).max(0.0);
+            value.stretch_size(room, basis)
+        };
+        let main_prop = stretch_box(main_style, main_basis, main_pb, main_margin)
+            .or_else(|| resolve_box(main_style, main_basis, main_pb, sizing));
+        let basis_prop = stretch_box(style.flex_basis, main_basis, main_pb, main_margin)
+            .or_else(|| resolve_box(style.flex_basis, main_basis, main_pb, sizing));
+        let cross_prop = stretch_box(cross_style, cross_basis, cross_pb, cross_margin)
+            .or_else(|| resolve_box(cross_style, cross_basis, cross_pb, sizing));
+        let mut min_main = stretch_box(min_main_style, main_basis, main_pb, main_margin)
+            .or_else(|| resolve_box(min_main_style, main_basis, main_pb, sizing))
+            .unwrap_or(0.0);
+        let max_main = stretch_box(max_main_style, main_basis, main_pb, main_margin)
+            .or_else(|| resolve_box(max_main_style, main_basis, main_pb, sizing))
+            .unwrap_or(f32::INFINITY).max(min_main);
+        let mut min_cross = stretch_box(min_cross_style, cross_basis, cross_pb, cross_margin)
+            .or_else(|| resolve_box(min_cross_style, cross_basis, cross_pb, sizing))
             .or_else(|| min_cross_style.is_auto_basis_calc().then(|| min_cross_style.calc_size_auto(0.0, cross_pb, sizing, cross_basis)))
             .unwrap_or(0.0);
-        let max_cross = resolve_box(max_cross_style, cross_basis, cross_pb, sizing)
+        let max_cross = stretch_box(max_cross_style, cross_basis, cross_pb, cross_margin)
+            .or_else(|| resolve_box(max_cross_style, cross_basis, cross_pb, sizing))
             .or_else(|| max_cross_style.is_auto_basis_calc().then(|| max_cross_style.calc_size_auto(f32::INFINITY, cross_pb, sizing, cross_basis)))
             .unwrap_or(f32::INFINITY).max(min_cross);
         let ratio = style.aspect_ratio.or(boxes.meta_of(node).aspect_ratio).filter(|v| v.is_finite() && *v > 0.0);

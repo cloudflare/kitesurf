@@ -1334,7 +1334,9 @@ mod inner {
             let max_style = if self.mode.is_vertical() { style.max_height } else { style.max_width };
             let min_w = bound_auto(min_style, Some(self.content_inline), pb_inline, style.box_sizing, 0.0, Some(self.content_inline)).unwrap_or(0.0).max(0.0);
             let max_w = bound_auto(max_style, Some(self.content_inline), pb_inline, style.box_sizing, f32::INFINITY, Some(self.content_inline)).unwrap_or(f32::INFINITY).max(min_w);
-            let explicit = bound_content(inline_style, Some(self.content_inline), pb_inline, style.box_sizing);
+            let available = (self.content_inline - margins.inline_start.unwrap_or(0.0) - margins.inline_end.unwrap_or(0.0) - pb_inline).max(0.0);
+            let explicit = inline_style.stretch_size(available, Some(self.content_inline))
+                .or_else(|| bound_content(inline_style, Some(self.content_inline), pb_inline, style.box_sizing));
             if self.collapse_top_open {
                 // The margins since the last float move the ones before this one, too.
                 self.exclusions.move_open_floats(self.strut_before_child().sum());
@@ -2439,10 +2441,7 @@ mod inner {
     fn resolve_inline(style: &BoxStyle, space: &ConstraintSpace, edges: &ResolvedEdges, forced: Option<f32>, intrinsic: Option<IntrinsicSizes>, mode: WritingMode, justify: AlignValue, justify_safe: bool) -> InlinePlan {
         let basis = inline_basis(space);
         let pb_inline = logical_inline_extent(edges);
-        let inline_style = match if mode.is_vertical() { style.height } else { style.width } {
-            LengthPctAuto::Stretch => LengthPctAuto::Auto,
-            value => value,
-        };
+        let inline_style = if mode.is_vertical() { style.height } else { style.width };
         let min_inline = if mode.is_vertical() { style.min_height } else { style.min_width };
         let max_inline = if mode.is_vertical() { style.max_height } else { style.max_width };
         let min = bound_auto(min_inline, Some(basis), pb_inline, style.box_sizing, 0.0, Some(basis)).unwrap_or(0.0).max(0.0);
@@ -2456,7 +2455,10 @@ mod inner {
         let Some(explicit) = bound_content(inline_style, Some(basis), pb_inline, style.box_sizing) else {
             let block_fit = !matches!(justify, AlignValue::Auto | AlignValue::Normal | AlignValue::Stretch);
             let available = (basis - start.unwrap_or(0.0) - end.unwrap_or(0.0) - pb_inline).max(0.0);
-            let content = if inline_style.is_auto_basis_calc() {
+            let stretch = basis.is_finite().then(|| inline_style.stretch_size(available, Some(basis))).flatten();
+            let content = if let Some(size) = stretch {
+                size
+            } else if inline_style.is_auto_basis_calc() {
                 let auto = intrinsic.map_or(available, |sizes| sizes.max_content.min(available).max(sizes.min_content));
                 inline_style.calc_size_auto(auto, pb_inline, style.box_sizing, Some(basis))
             } else {
@@ -2465,7 +2467,7 @@ mod inner {
                     (LengthPctAuto::MaxContent, Some(sizes)) => sizes.max_content,
                     (LengthPctAuto::FitContent, Some(sizes)) => sizes.max_content.min(available).max(sizes.min_content),
                     (LengthPctAuto::CalcSize { .. }, Some(sizes)) => inline_style.calc_size_basis(sizes.min_content, sizes.max_content, available, Some(basis)).unwrap_or(available),
-                    (LengthPctAuto::Auto, Some(sizes)) => sizes.max_content.min(available).max(sizes.min_content),
+                    (LengthPctAuto::Auto | LengthPctAuto::Stretch, Some(sizes)) => sizes.max_content.min(available).max(sizes.min_content),
                     _ => available,
                 }
             };

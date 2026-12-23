@@ -432,6 +432,28 @@ impl LengthPctAuto {
         calc_size_data(index).is_some_and(|data| data.basis == CalcSizeBasis::Auto)
     }
 
+    /// Whether this is `stretch` or a `calc-size()` with `stretch` as its basis.
+    pub fn has_stretch_basis(self) -> bool {
+        match self {
+            Self::Stretch => true,
+            Self::CalcSize { index } => {
+                calc_size_data(index).is_some_and(|data| data.basis == CalcSizeBasis::Stretch)
+            }
+            _ => false,
+        }
+    }
+
+    /// The content size of a value with a `stretch` basis, with a `calc-size()` sum applied.
+    pub fn stretch_size(self, room: f32, pct_basis: Option<f32>) -> Option<f32> {
+        if !self.has_stretch_basis() {
+            return None;
+        }
+        if self == Self::Stretch {
+            return Some(room);
+        }
+        self.calc_size_basis(0.0, 0.0, room, pct_basis)
+    }
+
     /// Whether the value takes the `auto` size in its context.
     pub fn is_auto_sizing(self) -> bool {
         self.is_auto() || self.is_auto_basis_calc()

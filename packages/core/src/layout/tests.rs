@@ -163,3 +163,4 @@ mod natural_sizes;
 mod percentage_heights;
 mod sizing_rules;
 mod calc_size_auto;
+mod stretch_sizes;

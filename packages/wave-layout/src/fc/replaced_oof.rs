@@ -82,18 +82,50 @@ fn resolve_replaced_size_inner(
     } else {
         (space.pct_inline, block)
     };
+    let vertical = space.writing_mode.is_vertical();
+    let margins = style
+        .margin
+        .map(|v| v.resolve(space.pct_inline).unwrap_or(0.0));
+    let room_of = |inline_axis: bool| {
+        let value = if inline_axis {
+            space.available.inline
+        } else if space.definite_block {
+            space.available.block
+        } else {
+            return None;
+        };
+        value.is_finite().then_some(value)
+    };
+    let stretch_w = shrink
+        .then(|| room_of(!vertical).map(|room| (room - margins[1] - margins[3] - extra_w).max(0.0)))
+        .flatten();
+    let stretch_h = shrink
+        .then(|| room_of(vertical).map(|room| (room - margins[0] - margins[2] - extra_h).max(0.0)))
+        .flatten();
     let sizing = style.box_sizing;
     let border_box = ratio_border_box(style);
     let spec_w = if space.ignore_preferred_inline {
         None
     } else {
-        resolve_size(style.width, wb, extra_w, sizing)
+        stretch_w
+            .and_then(|room| style.width.stretch_size(room, wb))
+            .or_else(|| resolve_size(style.width, wb, extra_w, sizing))
     };
-    let spec_h = resolve_size(style.height, hb, extra_h, sizing);
-    let min_w = resolve_size(style.min_width, wb, extra_w, sizing);
-    let max_w = resolve_size(style.max_width, wb, extra_w, sizing);
-    let min_h = resolve_size(style.min_height, hb, extra_h, sizing);
-    let max_h = resolve_size(style.max_height, hb, extra_h, sizing);
+    let spec_h = stretch_h
+        .and_then(|room| style.height.stretch_size(room, hb))
+        .or_else(|| resolve_size(style.height, hb, extra_h, sizing));
+    let min_w = stretch_w
+        .and_then(|room| style.min_width.stretch_size(room, wb))
+        .or_else(|| resolve_size(style.min_width, wb, extra_w, sizing));
+    let max_w = stretch_w
+        .and_then(|room| style.max_width.stretch_size(room, wb))
+        .or_else(|| resolve_size(style.max_width, wb, extra_w, sizing));
+    let min_h = stretch_h
+        .and_then(|room| style.min_height.stretch_size(room, hb))
+        .or_else(|| resolve_size(style.min_height, hb, extra_h, sizing));
+    let max_h = stretch_h
+        .and_then(|room| style.max_height.stretch_size(room, hb))
+        .or_else(|| resolve_size(style.max_height, hb, extra_h, sizing));
     let clamp = |v: f32, lo: Option<f32>, hi: Option<f32>| {
         v.min(hi.unwrap_or(f32::INFINITY)).max(lo.unwrap_or(0.0))
     };

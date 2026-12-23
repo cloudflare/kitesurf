@@ -653,7 +653,8 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
 
 fn style_reads_room(style: &BoxStyle) -> bool {
     let room = |value: LengthPctAuto| {
-        value.has_percentage() || matches!(value, LengthPctAuto::CalcSize { .. })
+        value.has_percentage()
+            || matches!(value, LengthPctAuto::Stretch | LengthPctAuto::CalcSize { .. })
     };
     style.writing_mode.is_vertical()
         || matches!(
@@ -3831,7 +3832,11 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
         block_min = block_min.max(block_min_value.calc_size_auto_limit(0.0, pb, style.box_sizing, block_basis));
         block_max = block_max.min(block_max_value.calc_size_auto_limit(f32::INFINITY, pb, style.box_sizing, block_basis));
         let inline_auto_or_intrinsic = inline_spec.is_none();
-        let inline_intrinsic = if inline_value.is_auto_basis_calc() {
+        let inline_intrinsic = if inline_value.has_stretch_basis() {
+            room.is_finite()
+                .then(|| inline_value.stretch_size(available, percent_basis))
+                .flatten()
+        } else if inline_value.is_auto_basis_calc() {
             Some(inline_value.calc_size_auto(shrink, pi, style.box_sizing, percent_basis))
         } else {
             match inline_value {
@@ -6061,10 +6066,16 @@ fn root_inline_plan(style: &BoxStyle, available: f32, basis: f32, pb: f32, cb_di
     let raw = style.margin.map(|v| v.resolve(Some(basis)).filter(|v| v.is_finite()));
     let (first_raw, second_raw) = if vertical { (raw[0], raw[2]) } else { (raw[3], raw[1]) };
     let available_content = (available - first_raw.unwrap_or(0.0) - second_raw.unwrap_or(0.0) - pb).max(0.0);
+    let stretch = available
+        .is_finite()
+        .then(|| value.stretch_size(available_content, Some(basis)))
+        .flatten();
     let content = match resolve(value) {
         Some(w) => w.max(min).min(max),
         None => {
-            let raw = if value.is_auto_basis_calc() {
+            let raw = if let Some(size) = stretch {
+                size
+            } else if value.is_auto_basis_calc() {
                 let auto = if shrink { intrinsic.map_or(available_content, |sizes| sizes.max_content.min(available_content).max(sizes.min_content)) } else { available_content };
                 value.calc_size_auto(auto, pb, style.box_sizing, Some(basis))
             } else {
