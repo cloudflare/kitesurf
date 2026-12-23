@@ -224,6 +224,8 @@ pub(crate) struct Parser<'a> {
     pub(crate) has_var: bool,
     pub(crate) eval_privates: Vec<Atom>,
     pub(crate) failed_arrows: FxHashSet<u64>,
+    /// Opens in this byte range were scanned and cannot start an arrow.
+    pub(crate) no_arrow_range: (u32, u32),
     pub(crate) decode_surrogates: bool,
     pub(crate) proposals: bool,
     pub(crate) lazy_refs: Option<Box<LazyRefs>>,
@@ -423,6 +425,7 @@ impl<'a> Parser<'a> {
             has_var: false,
             eval_privates: Vec::new(),
             failed_arrows: FxHashSet::default(),
+            no_arrow_range: (0, 0),
             decode_surrogates: false,
             proposals: false,
             lazy_refs: None,

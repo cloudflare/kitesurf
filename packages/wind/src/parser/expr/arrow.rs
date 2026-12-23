@@ -55,14 +55,21 @@ const fn paren_scan_lut() -> [u8; 256] {
     table[b'/' as usize] = 5;
     table[b'\\' as usize] = 5;
     table[b'#' as usize] = 5;
+    table[b'=' as usize] = 6;
     table
 }
 
 static PAREN_SCAN: [u8; 256] = paren_scan_lut();
 
-fn paren_arrow_possible(bytes: &[u8], open: usize) -> bool {
+// A clean scan to the matching `)` with no `=>` inside proves nested opens are not arrows,
+// so record the range and answer later opens inside it in O(1).
+fn paren_arrow_possible(bytes: &[u8], open: u32, no_arrow: &mut (u32, u32)) -> bool {
+    if no_arrow.0 <= open && open < no_arrow.1 {
+        return false;
+    }
     let mut depth = 0u32;
-    let mut pos = open;
+    let mut pos = open as usize;
+    let mut saw_arrow = false;
     while let Some(&b) = bytes.get(pos) {
         match PAREN_SCAN[b as usize] {
             0 => pos += 1,
@@ -72,15 +79,26 @@ fn paren_arrow_possible(bytes: &[u8], open: usize) -> bool {
             }
             2 => {
                 depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return after_paren_arrow_possible(bytes, pos + 1);
+                if depth != 0 {
+                    pos += 1;
+                    continue;
                 }
-                pos += 1;
+                let possible = after_paren_arrow_possible(bytes, pos + 1);
+                if !possible && !saw_arrow {
+                    *no_arrow = (open, pos as u32);
+                }
+                return possible;
             }
             3 | 4 => match skip_simple_string(bytes, pos + 1, b) {
                 Some(next) => pos = next,
                 None => return true,
             },
+            6 => {
+                if bytes.get(pos + 1) == Some(&b'>') {
+                    saw_arrow = true;
+                }
+                pos += 1;
+            }
             _ => return true,
         }
     }
@@ -208,7 +226,9 @@ impl Parser<'_> {
     /// Speculatively reads `(` as the parameter list of an arrow, skipping `async` first
     /// when the arrow is async.
     fn try_paren_arrow(&mut self, is_async: bool) -> Result<Option<ExprId>, JsError> {
-        if !is_async && !paren_arrow_possible(self.lexer.bytes, self.cur.span.start as usize) {
+        let bytes = self.lexer.bytes;
+        if !is_async && !paren_arrow_possible(bytes, self.cur.span.start, &mut self.no_arrow_range)
+        {
             return Ok(None);
         }
         let key = self.arrow_attempt_key(is_async);
@@ -290,5 +310,44 @@ impl Parser<'_> {
         let expr = self.parse_assignment_expression()?;
         let end = self.arena.expr(expr).span.end;
         Ok((Range::EMPTY, expr, end, false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paren_arrow_possible;
+
+    fn possible_at_opens(source: &[u8]) -> Vec<bool> {
+        let mut no_arrow = (0, 0);
+        source
+            .iter()
+            .enumerate()
+            .filter(|&(_, b)| *b == b'(')
+            .map(|(open, _)| paren_arrow_possible(source, open as u32, &mut no_arrow))
+            .collect()
+    }
+
+    #[test]
+    fn nested_paren_arrow_guard_matches_arrows() {
+        assert_eq!(possible_at_opens(b"((((x))))"), vec![false; 4]);
+        let mut no_arrow = (0, 0);
+        assert!(!paren_arrow_possible(b"((((x))))", 0, &mut no_arrow));
+        assert_eq!(no_arrow, (0, 8));
+        assert_eq!(possible_at_opens(b"(((a) => a))"), vec![false, false, true]);
+        let mut no_arrow = (0, 0);
+        assert!(!paren_arrow_possible(b"((x)) => 1", 1, &mut no_arrow));
+        assert!(paren_arrow_possible(b"((x)) => 1", 0, &mut no_arrow));
+    }
+
+    #[test]
+    fn nested_paren_arrow_forms_evaluate() {
+        assert_eq!(
+            crate::eval_fresh("var x = 7; ((((x))))").expect("nested parens"),
+            "7"
+        );
+        assert_eq!(
+            crate::eval_fresh("(((a) => a))(5)").expect("nested arrow"),
+            "5"
+        );
     }
 }
