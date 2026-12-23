@@ -1,0 +1,37 @@
+load("@rules_rust//rust:defs.bzl", "rust_shared_library")
+load("//bazel:executors.bzl", "RUST")
+
+rust_shared_library(
+    name = "lab",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    platform = "//bazel/rust:wasm32_unwind",
+    rustc_flags = [
+        "-Clto=fat",
+        "-Clink-arg=--export-table",
+        "-Clink-arg=--growable-table",
+    ],
+    tags = ["manual"],
+    deps = ["//packages/wind"],
+)
+
+# The flags of scripts/build-wasm.mjs, so that the code is optimized as in the shipped core.
+genrule(
+    name = "wasm",
+    srcs = [":lab"],
+    outs = ["lab.wasm"],
+    cmd = " ".join([
+        "$(execpath //bazel:wasm_opt) $(execpath :lab) -o $@ -O3 -g",
+        "--one-caller-inline-max-function-size=150",
+        "--enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int",
+        "--enable-sign-ext --enable-exception-handling --enable-mutable-globals",
+        "--enable-reference-types --enable-multivalue",
+    ]),
+    exec_properties = RUST,
+    tags = ["manual"],
+    tools = [
+        "//bazel:wasm_opt",
+        "//bazel:wasm_opt_runtime",
+    ],
+)
