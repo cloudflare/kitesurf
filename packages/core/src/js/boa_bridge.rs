@@ -4469,7 +4469,12 @@ fn trap_gopd(_this: &BoaValue, args: &[BoaValue], ctx: &mut Context) -> JsResult
         }
     }
     let _ = out.set(js_string!("enumerable"), enumerable, false, ctx);
-    let _ = out.set(js_string!("configurable"), reported_configurable, false, ctx);
+    let _ = out.set(
+        js_string!("configurable"),
+        reported_configurable,
+        false,
+        ctx,
+    );
     Ok(out.into())
 }
 
