@@ -582,7 +582,7 @@
     "reason": "test_driver-bidi-only: subscribes to log.entry_added via WebDriver BiDi. Kitesurf speaks CDP only and the vendored testdriver-vendor.js does not implement bidi.* \u2014 the await on subscribe() hangs the harness."
   },
   "/console/console-is-a-namespace.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/console/console-label-conversion.any.html": {
@@ -600,7 +600,7 @@
     "reason": null
   },
   "/console/console-namespace-object-class-string.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/console/console-number-format-specifiers-symbol.html": {
@@ -624,7 +624,7 @@
     "reason": "test_driver-bidi-only: subscribes to log.entry_added via WebDriver BiDi. Kitesurf speaks CDP only and the vendored testdriver-vendor.js does not implement bidi.* \u2014 the await on subscribe() hangs the harness."
   },
   "/console/idlharness.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/cors/304.htm": {
@@ -680,8 +680,8 @@
     "reason": null
   },
   "/cors/remote-origin.htm": {
-    "expected": "TIMEOUT",
-    "reason": "Drives a cross-origin iframe (resources/remote-xhrer.html) over postMessage and runs the XHRs inside it. The OOPIF child never answers, so no subtest ever reports."
+    "expected": "PASS",
+    "reason": null
   },
   "/cors/request-headers.htm": {
     "expected": "SKIP",
