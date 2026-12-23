@@ -40,8 +40,9 @@ struct Answer {
 impl Answer {
     /// Reads that from the instruction, so no caller can get it wrong. An instruction that is not
     /// listed or has more to do with the answer gets `None`, and then Rust calls the trap.
-    fn of(vm: &Vm, instr_pc: u32) -> Option<Self> {
-        let code = &body_of(vm, vm.frames.last()?.chunk).ok()?.code;
+    fn of(vm: &mut Vm, instr_pc: u32) -> Option<Self> {
+        let chunk = vm.frames.last()?.chunk;
+        let code = &body_of(vm, chunk).ok()?.code;
         let at = instr_pc as usize;
         let word = *code.get(at)?;
         let a = decode_a(word);
@@ -71,7 +72,7 @@ enum TrapAnswer {
 }
 
 impl TrapAnswer {
-    fn resolve(self, vm: &Vm) -> Option<Answer> {
+    fn resolve(self, vm: &mut Vm) -> Option<Answer> {
         match self {
             Self::Direct(answer) => Some(answer),
             Self::At(instr_pc) => Answer::of(vm, instr_pc),

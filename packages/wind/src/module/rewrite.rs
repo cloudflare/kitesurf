@@ -106,12 +106,8 @@ pub(crate) fn compile_source(
     Ok((info, SourceChunks { link, body }, immutable))
 }
 
-fn collect_root_bindings(vm: &Vm, chunk: ChunkId) -> Res<Vec<(Atom, bool)>> {
-    let body = vm
-        .chunks
-        .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .ok_or_else(|| internal("module chunk not resident"))?;
+fn collect_root_bindings(vm: &mut Vm, chunk: ChunkId) -> Res<Vec<(Atom, bool)>> {
+    let body = vm.chunk_body(chunk)?;
     let (mut out, mut seen, mut pc) = (Vec::new(), FxHashSet::default(), 0);
     while pc < body.code.len() {
         let word = body.code[pc];
@@ -238,6 +234,7 @@ pub(crate) fn rewrite_chunks(
         if !seen.insert(chunk) {
             continue;
         }
+        vm.load_chunk(chunk)?;
         let body = vm
             .chunks
             .get_mut(chunk)
@@ -303,7 +300,7 @@ mod tests {
         let index = Opcode::Ext as u32;
         body.code = vec![add, index, declare, 0, add, index, read];
         let id = vm.chunks.push(body.clone());
-        let roots = collect_root_bindings(&vm, id).expect("bindings");
+        let roots = collect_root_bindings(&mut vm, id).expect("bindings");
         assert_eq!(roots, vec![(name, true)]);
 
         let mut rename = FxHashMap::default();

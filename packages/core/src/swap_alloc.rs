@@ -403,7 +403,7 @@ fn released_budget_slow(live: usize) {
 }
 
 // Runs the hook once, outside the allocator so it may free, and never inside itself.
-// What a round allocates goes straight through. Returns whether it ran.
+// What a round allocates goes straight through. Returns whether it freed bytes for a retry.
 #[cold]
 #[inline(never)]
 fn round(size: usize) -> bool {
@@ -415,7 +415,7 @@ fn round(size: usize) -> bool {
     // null returned above.
     let hook: fn() -> usize = unsafe { std::mem::transmute::<*mut (), fn() -> usize>(hook) };
     let before = LIVE.load(Relaxed);
-    let _ = std::panic::catch_unwind(hook); // an allocator must not unwind
+    let freed = std::panic::catch_unwind(hook).unwrap_or(0); // an allocator must not unwind
     let after = LIVE.load(Relaxed);
     ROUNDS.fetch_add(1, Relaxed);
     FREED.fetch_add(before.saturating_sub(after), Relaxed);
@@ -430,7 +430,7 @@ fn round(size: usize) -> bool {
     }
     sync_next_check();
     IN_ROUND.store(false, Relaxed);
-    true
+    freed > 0
 }
 
 /// What memory pressure calls: Wind's forced swap round once a code store is installed,

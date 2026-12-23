@@ -74,10 +74,45 @@ impl SpanTable {
     pub(crate) fn unpack(&self) -> Vec<Span> {
         let mut spans = Vec::with_capacity(self.len());
         let mut reader = self.reader();
-        while let Some(count) = reader.step() {
+        let mut remaining = self.len();
+        while remaining > 0 {
+            let Some(count) = reader.step_limited(remaining) else {
+                break;
+            };
             spans.extend(core::iter::repeat_n(reader.span(), count));
+            remaining -= count;
         }
         spans
+    }
+
+    /// Checks the runs and checkpoints before anything unpacks or searches them.
+    pub(crate) fn verify(&self) -> Result<(), &'static str> {
+        let mut reader = self.reader();
+        let mut remaining = self.len();
+        while remaining > 0 {
+            let Some(count) = reader.step_limited(remaining) else {
+                return Err("invalid span runs");
+            };
+            remaining -= count;
+        }
+        if reader.next != self.runs.len() {
+            return Err("trailing span run bytes");
+        }
+        if self.index.len() > self.len() / INDEXED_RUNS {
+            return Err("too many span checkpoints");
+        }
+        let (mut word, mut byte) = (0u32, 0u32);
+        for checkpoint in &self.index {
+            if checkpoint.word as usize > self.len()
+                || checkpoint.byte as usize >= self.runs.len()
+                || checkpoint.word < word
+                || checkpoint.byte < byte
+            {
+                return Err("invalid span checkpoint");
+            }
+            (word, byte) = (checkpoint.word, checkpoint.byte);
+        }
+        Ok(())
     }
 
     /// Returns the number of code words that have a span.
@@ -184,6 +219,24 @@ impl SpanReader<'_> {
         self.first = self.end;
         self.end += count as usize;
         Some(count as usize)
+    }
+
+    /// Like `step`, but refuses a run that is empty or longer than `max`.
+    fn step_limited(&mut self, max: usize) -> Option<usize> {
+        let head = self.read_number()?;
+        let count = match head & MANY_WORDS {
+            MANY_WORDS => self.read_number()?,
+            fewer => fewer + 1,
+        };
+        if count == 0 || count > max as u64 {
+            return None;
+        }
+        let count = count as usize;
+        self.length = self.read_number()? as u32;
+        self.start = self.start.wrapping_add(unzigzag((head >> 2) as u32));
+        self.first = self.end;
+        self.end = self.end.checked_add(count)?;
+        Some(count)
     }
 
     fn read_number(&mut self) -> Option<u64> {

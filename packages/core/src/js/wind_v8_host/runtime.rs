@@ -5,14 +5,15 @@
 //! The wasm32 Wind runtime: page and frame realms bound to the V8 host, CDP eval/call with
 //! promise awaiting, rejections, code store, and GC stats.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::panic::AssertUnwindSafe;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use js_sys::{Array, Function, Object, Promise};
 use wasm_bindgen::{JsCast, JsValue};
-use wind::compiler::evict_chunk;
 use wind::error::ErrorKind;
 use wind::host::CodeStore as SwapStore;
 use wind::value::{ChunkId, Value};
@@ -24,6 +25,7 @@ use super::realm::{
     RealmHandle, V8Realm, build_realm, convert_in, convert_out, drain_in, eval_source_in,
     eval_source_in_named, marshal_in, with_realm,
 };
+use super::store::{IsolateStore, StoreBridge, bridge, js_code_store_callbacks};
 use crate::js::wind_bridge::WindBridgeHost;
 
 pub(crate) use super::error::{RuntimeError, error_to_js};
@@ -42,17 +44,26 @@ struct FrameRealm {
 pub(crate) struct V8Runtime {
     page: RealmHandle,
     frames: HashMap<String, FrameRealm>,
-    store: StoreBridge,
+    store: Rc<StoreBridge>,
+}
+
+fn attach_store(handle: &RealmHandle) {
+    if let Some(mut lease) = VmLease::take(&handle.shared) {
+        lease.vm().set_code_store(Arc::new(IsolateStore));
+    }
 }
 
 impl V8Runtime {
     fn new() -> Result<Self, RuntimeError> {
         super::modules::reset_module_state();
+        let store = bridge();
+        store.set(0, None);
         let page = build_realm(None)?;
+        attach_store(&page);
         Ok(Self {
             page,
             frames: HashMap::new(),
-            store: StoreBridge::default(),
+            store,
         })
     }
 
@@ -79,6 +90,7 @@ impl V8Runtime {
                 crate::js::wind_dom_fastpath::evict_realm(realm);
             }
             let realm = build_realm(Some(window.clone()))?;
+            attach_store(&realm);
             self.frames.insert(
                 frame_id.to_owned(),
                 FrameRealm {
@@ -177,12 +189,15 @@ fn with_runtime<T>(
     RUNTIME.with(|cell| {
         let mut slot = cell.try_borrow_mut().map_err(|_| RuntimeError::busy())?;
         if slot.is_none() {
-            let mut runtime = V8Runtime::new()?;
+            let runtime = V8Runtime::new()?;
             PENDING_STORE.with(|pending| {
                 if let Some((min_bytes, callbacks)) = pending.borrow_mut().take() {
                     runtime.store.set(min_bytes, callbacks);
                 }
             });
+            for handle in runtime.realm_handles() {
+                attach_store(&handle);
+            }
             *slot = Some(runtime);
         }
         let runtime = slot.as_mut().ok_or_else(RuntimeError::busy)?;
@@ -634,149 +649,37 @@ pub(crate) fn force_collect() -> String {
     })
 }
 
-struct StoreBridge {
-    min_bytes: Cell<usize>,
-    callbacks: RefCell<Option<crate::js::wind_runtime::CodeStoreCallbacks>>,
-    reads: Cell<u64>,
-    failures: Cell<u64>,
-    flushes: Cell<u64>,
-}
-
-impl Default for StoreBridge {
-    fn default() -> Self {
-        Self {
-            min_bytes: Cell::new(0),
-            callbacks: RefCell::new(None),
-            reads: Cell::new(0),
-            failures: Cell::new(0),
-            flushes: Cell::new(0),
-        }
-    }
-}
-
-impl StoreBridge {
-    fn set(
-        &mut self,
-        min_bytes: usize,
-        callbacks: Option<crate::js::wind_runtime::CodeStoreCallbacks>,
-    ) {
-        self.min_bytes.set(min_bytes);
-        *self.callbacks.get_mut() = callbacks;
-        self.reads.set(0);
-        self.failures.set(0);
-        self.flushes.set(0);
-    }
-}
-
-impl SwapStore for StoreBridge {
-    fn min_bytes(&self) -> usize {
-        self.min_bytes.get()
-    }
-
-    fn put(&self, bytes: &[u8]) -> Option<u32> {
-        let mut slot = self.callbacks.borrow_mut();
-        (slot.as_mut()?.put)(bytes)
-    }
-
-    fn read(&self, key: u32, offset: usize, len: usize, out: &mut Vec<u8>) -> bool {
-        let mut slot = self.callbacks.borrow_mut();
-        let Some(callbacks) = slot.as_mut() else {
-            return false;
-        };
-        self.reads.set(self.reads.get() + 1);
-        out.clear();
-        let ok = (callbacks.read)(key, offset, len, out) && out.len() == len;
-        if !ok {
-            self.failures.set(self.failures.get() + 1);
-        }
-        ok
-    }
-
-    fn release(&self, key: u32, len: usize) {
-        let mut slot = self.callbacks.borrow_mut();
-        if let Some(callbacks) = slot.as_mut() {
-            (callbacks.release)(key, len);
-        }
-    }
-
-    fn flush(&self) {
-        let mut slot = self.callbacks.borrow_mut();
-        if let Some(callbacks) = slot.as_mut() {
-            self.flushes.set(self.flushes.get() + 1);
-            (callbacks.flush)();
-        }
-    }
-}
-
-fn js_code_store_callbacks(
-    put: Function,
-    read: Function,
-    release: Function,
-    flush: Function,
-) -> crate::js::wind_runtime::CodeStoreCallbacks {
-    crate::js::wind_runtime::CodeStoreCallbacks {
-        put: Box::new(move |bytes: &[u8]| {
-            let view = js_sys::Uint8Array::from(bytes);
-            let key = put.call1(&JsValue::UNDEFINED, &view).ok()?.as_f64()?;
-            if !key.is_finite() || key < 0.0 || key > f64::from(u32::MAX) {
-                return None;
-            }
-            Some(key as u32)
-        }),
-        read: Box::new(
-            move |key: u32, offset: usize, len: usize, out: &mut Vec<u8>| {
-                let Ok(value) = read.call3(
-                    &JsValue::UNDEFINED,
-                    &JsValue::from_f64(f64::from(key)),
-                    &JsValue::from_f64(offset as f64),
-                    &JsValue::from_f64(len as f64),
-                ) else {
-                    return false;
-                };
-                let Ok(bytes) = value.dyn_into::<js_sys::Uint8Array>() else {
-                    return false;
-                };
-                out.extend_from_slice(&bytes.to_vec());
-                true
-            },
-        ),
-        release: Box::new(move |key: u32, len: usize| {
-            let _ = release.call2(
-                &JsValue::UNDEFINED,
-                &JsValue::from_f64(f64::from(key)),
-                &JsValue::from_f64(len as f64),
-            );
-        }),
-        flush: Box::new(move || {
-            let _ = flush.call0(&JsValue::UNDEFINED);
-        }),
-    }
-}
-
 fn pressure_round() -> usize {
-    RUNTIME.with(|cell| {
-        let Ok(mut borrow) = cell.try_borrow_mut() else {
-            return 0;
+    let Some((handle, store)) = RUNTIME.with(|cell| {
+        let Ok(borrow) = cell.try_borrow() else {
+            return None;
         };
-        let Some(runtime) = borrow.as_mut() else {
-            return 0;
+        let runtime = borrow.as_ref()?;
+        Some((runtime.page.clone(), Rc::clone(&runtime.store)))
+    }) else {
+        return 0;
+    };
+    if !store.installed() {
+        return 0;
+    }
+    let Some(mut lease) = VmLease::take(&handle.shared) else {
+        return 0;
+    };
+    let vm = lease.vm();
+    let chunk_count = vm.chunks.len();
+    let mut freed = 0usize;
+    for index in 1..=chunk_count {
+        let Some(raw) = NonZeroU32::new(index as u32) else {
+            break;
         };
-        let store = &runtime.store;
-        let shared = runtime.page.shared.clone();
-        let Some(mut lease) = VmLease::take(&shared) else {
-            return 0;
-        };
-        let vm = lease.vm();
-        let chunk_count = vm.chunks.len();
-        for index in 1..=chunk_count {
-            let Some(raw) = NonZeroU32::new(index as u32) else {
-                break;
-            };
-            let _ = evict_chunk(&mut vm.chunks, &vm.frames, ChunkId::new(raw), store);
+        let id = ChunkId::new(raw);
+        let bytes = vm.chunks.get(id).map_or(0, |chunk| chunk.memory_bytes());
+        if let Ok(true) = vm.evict_chunk_round(id, store.as_ref()) {
+            freed = freed.saturating_add(bytes);
         }
-        SwapStore::flush(store);
-        0
-    })
+    }
+    SwapStore::flush(store.as_ref());
+    freed
 }
 
 pub(crate) fn set_code_store(
@@ -793,9 +696,15 @@ pub(crate) fn set_code_store(
         _ => None,
     };
     let mut pending = Some(callbacks);
-    if with_booted_runtime(|runtime| runtime.store.set(min_bytes, pending.take().flatten()))
-        .is_none()
-    {
+    let booted = with_booted_runtime(|runtime| {
+        runtime.store.set(min_bytes, pending.take().flatten());
+        runtime.realm_handles()
+    });
+    if let Some(handles) = booted {
+        for handle in &handles {
+            attach_store(handle);
+        }
+    } else {
         PENDING_STORE.with(|slot| *slot.borrow_mut() = Some((min_bytes, pending.take().flatten())));
     }
     crate::swap_alloc::set_hook(Some(pressure_round));

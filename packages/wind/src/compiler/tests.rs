@@ -42,6 +42,7 @@ mod private_names;
 mod register_reuse;
 mod spill;
 mod super_home;
+mod swap_restore;
 mod switch_tables;
 mod tagged_template;
 mod typeof_parens;

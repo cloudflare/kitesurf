@@ -289,7 +289,7 @@ fn set_value(
     Ok(())
 }
 
-fn op_atom(vm: &Vm, index: u16) -> Result<Atom, JsError> {
+fn op_atom(vm: &mut Vm, index: u16) -> Result<Atom, JsError> {
     let Some(chunk) = top_chunk(vm) else {
         return Err(JsError::new(
             ErrorKind::InternalError,

@@ -316,7 +316,7 @@ const HIDDEN_ASYNC_PROTO: &str = "__ks_async_gen_proto";
 pub(crate) fn is_async_gen_frame(vm: &Vm) -> bool {
     let Some(frame) = vm.frames.last().copied() else { return false; };
     if !frame.has_flag(FRAME_IS_GENERATOR) { return false; }
-    vm.chunks.get(frame.chunk).and_then(|e| e.as_resident()).is_some_and(|b| b.flags.has(ChunkFlags::ASYNC) && b.flags.has(ChunkFlags::GENERATOR))
+    vm.chunks.get(frame.chunk).and_then(|e| e.flags()).is_some_and(|f| f.has(ChunkFlags::ASYNC) && f.has(ChunkFlags::GENERATOR))
 }
 
 #[derive(Clone, Copy)]
@@ -337,7 +337,7 @@ enum GenRun { Return(Value), Throw(Value), Error(JsError) }
 pub(super) enum Ran { Suspended, Returned(Value), Thrown(Value) }
 
 fn hidden_global(vm: &mut Vm, name: &str) -> Option<Value> { let atom = vm.atoms.intern(name); vm.global_binding(atom).map(|b| b.value) }
-pub(super) fn chunk_is_async(vm: &Vm, chunk: ChunkId) -> bool { vm.chunks.get(chunk).and_then(|e| e.as_resident()).is_some_and(|b| b.flags.has(ChunkFlags::ASYNC)) }
+pub(super) fn chunk_is_async(vm: &Vm, chunk: ChunkId) -> bool { vm.chunks.get(chunk).and_then(|e| e.flags()).is_some_and(|f| f.has(ChunkFlags::ASYNC)) }
 pub(super) fn chunk_max_regs(vm: &Vm, chunk: ChunkId) -> usize { vm.chunks.get(chunk).and_then(|e| e.as_resident()).map_or(1, |b| usize::from(b.max_regs).max(1)) }
 pub(super) fn bool_value(value: bool) -> Value { if value { Value::TRUE } else { Value::FALSE } }
 fn encode_flags(meta: GenMeta) -> u8 {
@@ -419,9 +419,10 @@ pub(super) fn empty_meta(pc: u32) -> GenMeta { GenMeta { pc, reg: 0, yielded: Va
 
 /// Creates a suspended-start generator object after evaluating its parameter prologue.
 pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId, this: Value, args: &[Value], argc: u16, guarded: bool) -> Result<Value, JsError> {
-    if let Some(generator) = create::create_plain(vm, closure, this, args, argc) { return Ok(generator); }
     let header = vm.heap.header(closure);
     let chunk = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk).ok_or_else(|| JsError::new(ErrorKind::InternalError, "closure has no chunk"))?;
+    vm.ensure_resident(chunk)?;
+    if let Some(generator) = create::create_plain(vm, closure, this, args, argc) { return Ok(generator); }
     let max_regs = chunk_max_regs(vm, chunk).max(args.len() + 1);
     let async_gen = chunk_is_async(vm, chunk);
     let prologue = super::iter_gen::prologue_of(vm, chunk).ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator chunk is not resident"))?;
@@ -641,7 +642,7 @@ pub(crate) fn handle_await(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Val
 #[allow(clippy::too_many_arguments)]
 fn handle_suspend(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, dest: usize, dest_reg: u16, delegate: bool, awaiting: bool, instr_pc: u32) -> ExtOutcome {
     let Some(frame) = vm.frames.last().copied() else { return ExtOutcome::Unhandled; };
-    if vm.chunks.get(frame.chunk).and_then(|e| e.as_resident()).is_some_and(|b| b.flags.has(super::iter_gen::PROLOGUE_CHUNK_FLAG)) { return suspend_prologue(vm, frame); }
+    if vm.chunks.get(frame.chunk).and_then(|e| e.flags()).is_some_and(|f| f.has(super::iter_gen::PROLOGUE_CHUNK_FLAG)) { return suspend_prologue(vm, frame); }
     let async_gen = chunk_is_async(vm, frame.chunk);
     let base = vm.enter_roots(); vm.root_temp(value);
     let mut yielded = value; let mut delegate_value = Value::UNDEFINED; let mut next_value = Value::UNDEFINED; let mut yieldstar = false;
@@ -811,6 +812,7 @@ pub(super) fn run_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_
     let regs_slice = saved.as_mut_slice();
     let header = vm.heap.header(closure_id);
     let chunk = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk).ok_or_else(|| type_error("generator closure has no chunk"))?;
+    vm.ensure_resident(chunk)?;
     let base = vm.register_top();
     let regs_len = chunk_max_regs(vm, chunk).max(regs_slice.len()).max(1);
     let cold_idx = vm.cold_frames.len() as u16;

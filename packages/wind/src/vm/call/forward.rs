@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 use crate::atom::Atom;
 use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
 use crate::builtins::proxy::stored_length;
-use crate::compiler::bytecode::Entry;
+use crate::compiler::bytecode::{ChunkStorage, Entry};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ElementsKind, FLAG_CTOR, ObjHeader, ObjectKind};
 use crate::host::HostHooks;
@@ -533,7 +533,17 @@ pub(crate) fn unwind_bound_chain(
 /// Reads what `bind` stored in `callee`, or `None` when it is not a bound function.
 pub(crate) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunction> {
     let (index, chunk, _) = closure_parts(vm, callee)?;
-    vm.chunks.get_mut(chunk)?.enter(Entry::BINDS)?;
+    if vm.chunks.get_mut(chunk)?.enter(Entry::BINDS).is_none() {
+        let swapped = vm
+            .chunks
+            .get(chunk)
+            .is_some_and(|entry| matches!(entry.storage, ChunkStorage::Swapped(_)));
+        if !swapped {
+            return None;
+        }
+        let _ = vm.load_chunk(chunk);
+        vm.chunks.get_mut(chunk)?.enter(Entry::BINDS)?;
+    }
     let cells = &vm.heap.closures.get_raw(index)?.upvalues;
     let read = |cell: &UpvalId| Some(vm.heap.upvalues.get_raw(cell.raw())?.value);
     Some(BoundFunction {

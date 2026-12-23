@@ -264,9 +264,23 @@ impl Vm {
             binding.held = false;
         }
     }
+
+    /// Rewrites a chunk that came back from the store while globals are looked up by name.
+    pub(super) fn name_restored_globals(&mut self, chunk: crate::value::ChunkId) {
+        if !self.global_cache.by_name {
+            return;
+        }
+        if let Some(body) = self
+            .chunks
+            .get_mut(chunk)
+            .and_then(|entry| entry.as_resident_mut())
+        {
+            name_globals(body, &self.globals);
+        }
+    }
 }
 
-fn name_globals(body: &mut ChunkBody, globals: &[GlobalBinding]) {
+pub(super) fn name_globals(body: &mut ChunkBody, globals: &[GlobalBinding]) {
     let mut pc = 0;
     while let Some(word) = body.code.get_mut(pc) {
         let (op, reg) = (decode_op(*word), decode_a(*word));

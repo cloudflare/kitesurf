@@ -59,7 +59,7 @@ pub(super) fn constant_receiver(vm: &Vm, entry: Entry, this: Value) -> Option<Va
 /// The error for a function that could be called before. The embedder may evict its code between
 /// two calls, as no frame keeps it then.
 #[cold]
-pub(super) fn missing_code(vm: &Vm, callee: Value) -> JsError {
+pub(super) fn missing_code(vm: &mut Vm, callee: Value) -> JsError {
     let chunk = callee.as_object().and_then(|id| closure_chunk(vm, id));
     chunk
         .and_then(|chunk| body_of(vm, chunk).err())

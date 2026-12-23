@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use super::{ChunkBody, ChunkId};
 use crate::DefaultHost;
+use crate::compiler::bytecode::{Opcode, encode_abx};
 use crate::compiler::{evict_chunk, restore_chunk};
 use crate::counters::{Event, total};
 use crate::host::CodeStore;
@@ -23,6 +24,7 @@ fn push(vm: &mut Vm) -> ChunkId {
 
 fn parent_of(vm: &mut Vm, children: &[ChunkId]) -> ChunkId {
     vm.chunks.push(ChunkBody {
+        code: vec![encode_abx(Opcode::Return, 0, 0)],
         child_chunks: children.to_vec(),
         ..ChunkBody::default()
     })

@@ -33,6 +33,8 @@ mod error;
 mod cc;
 #[path = "wind_v8_host/runtime.rs"]
 mod runtime;
+#[path = "wind_v8_host/store.rs"]
+mod store;
 #[path = "wind_v8_host/construct_result.rs"]
 mod construct_result;
 #[path = "wind_v8_host/buffers.rs"]

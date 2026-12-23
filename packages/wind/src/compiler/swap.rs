@@ -452,9 +452,7 @@ pub fn evict_chunk(
     {
         return Ok(false);
     }
-    // A second evaluation of a class empties the caches of its private members, and it cannot
-    // reach the ones in a store.
-    body.ics.iter_mut().for_each(InlineCache::forget_private);
+    clear_swap_caches(body);
     let bytes = serialize_chunk(body);
     if bytes.len() < store.min_bytes() {
         return Ok(false);
@@ -485,6 +483,55 @@ pub fn evict_chunk(
     Ok(true)
 }
 
+/// Pressure rounds that spare a chunk after it was restored, so it does not go out again at once.
+pub(crate) const SPARE_ROUNDS: u8 = 4;
+
+/// Empties everything that a chunk carries from running: inline caches, polymorphic tables and
+/// private keys. Stored code must start without them.
+fn clear_swap_caches(body: &mut ChunkBody) {
+    for cache in &mut body.ics {
+        *cache = InlineCache::new(cache.atom);
+    }
+    body.pics.clear();
+}
+
+/// A constant that is not managed by the collector must be a real value with canonical bits.
+fn valid_constant(value: Value) -> bool {
+    if value.is_dead_poison() {
+        return false;
+    }
+    if value.is_f64() {
+        let bits = value.to_bits();
+        return !f64::from_bits(bits).is_nan() || bits == crate::value::CANON_NAN;
+    }
+    if value.is_i32() {
+        return true;
+    }
+    [
+        Value::UNDEFINED,
+        Value::NULL,
+        Value::FALSE,
+        Value::TRUE,
+        Value::EMPTY,
+    ]
+    .contains(&value)
+}
+
+fn verify_restored_constants(body: &ChunkBody, roots: &[Value]) -> Result<(), JsError> {
+    let mut allowed: Vec<u64> = roots.iter().map(|value| value.to_bits()).collect();
+    allowed.sort_unstable();
+    for &value in &body.consts {
+        if value.is_gc_managed() {
+            if allowed.binary_search(&value.to_bits()).is_err() {
+                return Err(corrupt("swapped chunk constant is not a root"));
+            }
+        } else if !valid_constant(value) {
+            return Err(corrupt("swapped chunk has an invalid constant"));
+        }
+    }
+    Ok(())
+}
+
 /// Restores a swapped chunk from `store`, returning `InternalError` on missing or corrupt data.
 pub fn restore_chunk(
     chunks: &mut ChunkArena,
@@ -495,9 +542,9 @@ pub fn restore_chunk(
     let Some(chunk) = chunks.get_mut(id) else {
         return Err(corrupt("unknown chunk id for restore"));
     };
-    let (key, byte_len, expected_crc) = match &chunk.storage {
+    let (key, byte_len, expected_crc, roots) = match &chunk.storage {
         ChunkStorage::Resident(_) => return Ok(()),
-        ChunkStorage::Swapped(meta) => (meta.key, meta.byte_len, meta.crc32),
+        ChunkStorage::Swapped(meta) => (meta.key, meta.byte_len, meta.crc32, meta.roots.to_vec()),
         ChunkStorage::Freed(_) => return Err(corrupt("the chunk was freed")),
     };
     let key32 = u32::try_from(key).map_err(|_| corrupt("swapped chunk key out of range"))?;
@@ -510,8 +557,26 @@ pub fn restore_chunk(
     }
     let body = deserialize_chunk(&bytes)?;
     verify_chunk(&body).map_err(|_| corrupt("swapped chunk failed verification"))?;
+    verify_restored_constants(&body, &roots)?;
     chunk.storage = ChunkStorage::Resident(Box::new(body));
     chunk.entry = Entry::default();
+    chunk.spare_rounds = SPARE_ROUNDS;
     store.release(key32, byte_len as usize);
     Ok(())
+}
+
+/// Evicts a chunk for a pressure round unless a recent restore still spares it.
+pub fn evict_chunk_round(
+    chunks: &mut ChunkArena,
+    frames: &[CallFrame],
+    id: ChunkId,
+    store: &dyn CodeStore,
+) -> Result<bool, JsError> {
+    if let Some(chunk) = chunks.get_mut(id) {
+        if chunk.spare_rounds > 0 {
+            chunk.spare_rounds -= 1;
+            return Ok(false);
+        }
+    }
+    evict_chunk(chunks, frames, id, store)
 }

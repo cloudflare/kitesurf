@@ -172,9 +172,11 @@ pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, mut error: JsError) 
         return propagate(vm, instruction_pc);
     }
     if error.span.is_none() {
-        error.span = vm.frames.last().and_then(|frame| {
-            let chunk = vm.chunks.get(frame.chunk)?;
-            chunk.as_resident()?.spans.get(instruction_pc as usize)
+        let chunk = vm.frames.last().map(|frame| frame.chunk);
+        error.span = chunk.and_then(|chunk| {
+            vm.chunk_body(chunk)
+                .ok()
+                .and_then(|body| body.spans.get(instruction_pc as usize))
         });
     }
     super::call::store_pc(vm, instruction_pc + 1);
@@ -369,19 +371,17 @@ pub(crate) fn throw_from_finally(vm: &mut Vm, instr_pc: u32, value: Value) -> Op
 }
 
 pub(crate) fn fetch_error(vm: &mut Vm, chunk: ChunkId, _instr_pc: u32) {
-    let resident = vm
-        .chunks
-        .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .is_some();
-    let message = if resident {
-        "instruction pointer out of bounds"
-    } else {
-        "chunk is not resident"
+    let error = match vm.load_chunk(chunk) {
+        Ok(true) => JsError::new(
+            ErrorKind::InternalError,
+            "instruction pointer out of bounds",
+        ),
+        Ok(false) => JsError::new(ErrorKind::InternalError, "chunk is not resident"),
+        Err(error) => error,
     };
     vm.clear_pending_thrown();
     vm.pending_throw = None;
-    vm.pending_error = Some(JsError::new(ErrorKind::InternalError, message));
+    vm.pending_error = Some(error);
 }
 
 pub(crate) fn upvalue_error(vm: &mut Vm, instr_pc: u32) -> OpResult {

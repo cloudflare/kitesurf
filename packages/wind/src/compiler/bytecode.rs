@@ -798,6 +798,8 @@ pub struct Chunk {
     /// Marks a `new Function` chunk so `toString` inserts `anonymous` into its slice.
     /// Keeping the flag here avoids defining any property on the closure at creation.
     pub(crate) anonymous_source: bool,
+    /// Pressure rounds that still leave this chunk alone after it was restored.
+    pub(crate) spare_rounds: u8,
     pub storage: ChunkStorage,
 }
 
@@ -823,6 +825,7 @@ impl Chunk {
             prologue: None,
             is_late_builtin: false,
             anonymous_source: false,
+            spare_rounds: 0,
             storage,
         }
     }
@@ -907,6 +910,11 @@ impl Chunk {
         };
         let prologue = self.prologue.and_then(|prologue| prologue.chunk);
         children.iter().copied().chain(prologue)
+    }
+
+    /// Memory that this chunk's code owns, for callers outside this crate.
+    pub fn memory_bytes(&self) -> usize {
+        self.bytes()
     }
 
     /// Memory that goes away with the code, except for the text, which chunks share.

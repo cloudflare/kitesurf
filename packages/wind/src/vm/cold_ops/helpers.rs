@@ -12,18 +12,16 @@ pub(crate) fn template_object(
 ) -> Result<crate::value::ObjectId, JsError> {
     use crate::builtins::object::define_data;
     let (cooked, raw_values): (Vec<Value>, Vec<Value>) = {
-        let body = vm
-            .chunks
-            .get(chunk)
-            .and_then(|e| e.as_resident())
-            .ok_or_else(|| {
-                JsError::new(ErrorKind::InternalError, "template chunk is not resident")
-            })?;
+        let body = vm.chunk_body(chunk)?;
         let mut cooked = Vec::with_capacity(count);
         let mut raw = Vec::with_capacity(count);
         for i in 0..count {
-            cooked.push(body.consts[first + 1 + 2 * i]);
-            raw.push(body.consts[first + 2 + 2 * i]);
+            cooked.push(*body.consts.get(first + 1 + 2 * i).ok_or_else(|| {
+                JsError::new(ErrorKind::InternalError, "template const out of range")
+            })?);
+            raw.push(*body.consts.get(first + 2 + 2 * i).ok_or_else(|| {
+                JsError::new(ErrorKind::InternalError, "template const out of range")
+            })?);
         }
         (cooked, raw)
     };

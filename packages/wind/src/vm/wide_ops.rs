@@ -35,16 +35,13 @@ pub(super) fn load_const(vm: &mut Vm, base: usize, arg0: u16, payload: u32) -> R
         .last()
         .map(|frame| frame.chunk)
         .ok_or_else(|| internal("missing frame"))?;
-    let body = vm
-        .chunks
-        .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .ok_or_else(|| internal("chunk is not resident"))?;
-    let value = body
-        .consts
-        .get(payload as usize)
-        .copied()
-        .ok_or_else(|| internal("const index out of range"))?;
+    let value = {
+        let body = vm.chunk_body(chunk)?;
+        body.consts
+            .get(payload as usize)
+            .copied()
+            .ok_or_else(|| internal("const index out of range"))?
+    };
     set_reg(vm, base, reg, value);
     Ok(())
 }

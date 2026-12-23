@@ -39,28 +39,33 @@ pub(super) fn check_script(
     chunk: ChunkId,
     pc: usize,
 ) -> Result<(), JsError> {
-    let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
-        return Ok(());
+    let (name, names) = {
+        let Ok(body) = vm.chunk_body(chunk) else {
+            return Ok(());
+        };
+        if pc >= 2 && declaration_at(&body.code, pc - 2).is_some() {
+            return Ok(());
+        }
+        let mut names = Declarations::default();
+        let mut next = pc;
+        while let Some((op, function, atom)) = declaration_at(&body.code, next) {
+            next += 2;
+            let Some(&atom) = body.atoms.get(usize::from(atom)) else {
+                continue;
+            };
+            if op == ExtOp::DeclareGlobalLex {
+                names.lexicals.push(atom);
+            } else if function {
+                names.functions.push(atom);
+            } else {
+                names.vars.push(atom);
+            }
+        }
+        (body.name, names)
     };
     // Linking has already created the bindings of a module, under names of their own.
-    let module = vm.atoms.resolve(body.name) == Some("module");
-    if module || (pc >= 2 && declaration_at(&body.code, pc - 2).is_some()) {
+    if vm.atoms.resolve(name) == Some("module") {
         return Ok(());
-    }
-    let mut names = Declarations::default();
-    let mut next = pc;
-    while let Some((op, function, atom)) = declaration_at(&body.code, next) {
-        next += 2;
-        let Some(&atom) = body.atoms.get(usize::from(atom)) else {
-            continue;
-        };
-        if op == ExtOp::DeclareGlobalLex {
-            names.lexicals.push(atom);
-        } else if function {
-            names.functions.push(atom);
-        } else {
-            names.vars.push(atom);
-        }
     }
     check(vm, host, &names)
 }

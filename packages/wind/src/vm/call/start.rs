@@ -8,7 +8,7 @@
 use core::num::NonZeroU32;
 
 use crate::builtins::function::FLAG_BOUND;
-use crate::compiler::bytecode::Entry;
+use crate::compiler::bytecode::{ChunkStorage, Entry};
 use crate::heap::{FLAG_CTOR, ObjectKind};
 use crate::value::{ChunkId, ObjectId, Value};
 
@@ -93,8 +93,28 @@ pub(super) fn find(
     chunk: ChunkId,
     flags: u64,
 ) -> Option<Target> {
-    let (entry, body) = vm.chunks.get_mut(chunk)?.enter(flags)?;
-    let body = core::ptr::from_ref(body).expose_provenance();
+    let found = {
+        let chunk_entry = vm.chunks.get_mut(chunk)?;
+        chunk_entry
+            .enter(flags)
+            .map(|(entry, body)| (entry, core::ptr::from_ref(body).expose_provenance()))
+    };
+    let (entry, body) = match found {
+        Some(found) => found,
+        None => {
+            let swapped = vm
+                .chunks
+                .get(chunk)
+                .is_some_and(|entry| matches!(entry.storage, ChunkStorage::Swapped(_)));
+            if swapped {
+                // A store failure is reported when the slow path asks for the body.
+                let _ = vm.load_chunk(chunk);
+            }
+            let chunk_entry = vm.chunks.get_mut(chunk)?;
+            let (entry, body) = chunk_entry.enter(flags)?;
+            (entry, core::ptr::from_ref(body).expose_provenance())
+        }
+    };
     let (mut upvals, mut upvals_len) = (0, 0);
     if entry.has(Entry::CAPTURES) {
         let captured = &vm.heap.closures.get_raw(index)?.upvalues;

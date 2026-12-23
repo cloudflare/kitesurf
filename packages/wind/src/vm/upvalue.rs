@@ -387,11 +387,8 @@ fn resolve_upvalue(
     closure_upvalue(vm, frame_index, descriptor.index as usize)
 }
 
-fn resident_body(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
-    vm.chunks
-        .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))
+fn resident_body(vm: &mut Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
+    vm.chunk_body(chunk)
 }
 
 /// Creates a closure's own `length`, `name` and `prototype` once something observes one of them,

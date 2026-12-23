@@ -738,6 +738,7 @@ fn swap_preserves_heap_constants_across_collection() {
     let text = vm.heap.strings.intern_str("swapped literal");
     let integer = vm.heap.alloc_bigint(123.into());
     let id = vm.register_chunk(ChunkBody {
+        code: vec![encode_abx(Opcode::Return, 0, 0)],
         consts: vec![Value::from_string(text), Value::from_bigint(integer)],
         ..ChunkBody::default()
     });
@@ -761,6 +762,7 @@ fn swap_preserves_atom_ids_until_restore() {
     let unused = vm.atoms.intern("unrelated");
     let id = vm.chunks.push(ChunkBody {
         name,
+        code: vec![encode_abx(Opcode::Return, 0, 0)],
         atoms: vec![binding],
         ics: vec![InlineCache::new(property)],
         ..ChunkBody::default()

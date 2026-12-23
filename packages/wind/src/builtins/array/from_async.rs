@@ -497,8 +497,8 @@ fn from_async_is_sloppy(
         };
         vm.chunks
             .get(chunk)
-            .and_then(|entry| entry.as_resident())
-            .is_some_and(|body| !body.flags.has(ChunkFlags::STRICT))
+            .and_then(|entry| entry.flags())
+            .is_some_and(|flags| !flags.has(ChunkFlags::STRICT))
     });
     Ok(if sloppy { TRUE } else { FALSE })
 }

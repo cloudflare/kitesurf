@@ -22,7 +22,7 @@ use super::{error_outcome, read_reg, set_dest, with_env, ExtArgs};
 
 #[rustfmt::skip]
 fn chunk_named(vm: &Vm, chunk: ChunkId, name: &str) -> bool {
-    vm.chunks.get(chunk).and_then(|e| e.as_resident()).is_some_and(|b| vm.atoms.resolve(b.name) == Some(name))
+    vm.chunks.get(chunk).is_some_and(|chunk| vm.atoms.resolve(chunk.name()) == Some(name))
 }
 #[rustfmt::skip]
 fn is_eval_chunk(vm: &mut Vm) -> bool {
@@ -373,12 +373,7 @@ fn make_eval_closure(
     source: u8,
 ) -> Result<Value, JsError> {
     let frame = vm.frames[frame_index];
-    let descriptors = vm
-        .chunks
-        .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .map(|body| body.upvalues.clone())
-        .unwrap_or_default();
+    let descriptors = vm.chunk_body(chunk)?.upvalues.clone();
     let env = with_env::source_node(vm, frame.reg_base as usize, source).and_then(Value::as_object);
     let base = vm.enter_roots();
     let mut header = ObjHeader::new(ObjectKind::Closure);

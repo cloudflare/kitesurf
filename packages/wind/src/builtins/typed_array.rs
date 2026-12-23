@@ -291,11 +291,8 @@ fn is_sloppy_closure(vm: &Vm, value: Value) -> bool {
     };
     !vm.chunks
         .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .is_some_and(|body| {
-            body.flags
-                .has(crate::compiler::bytecode::ChunkFlags::STRICT)
-        })
+        .and_then(|entry| entry.flags())
+        .is_some_and(|flags| flags.has(crate::compiler::bytecode::ChunkFlags::STRICT))
 }
 
 fn callback_this(vm: &Vm, callback: Value, this_arg: Value) -> Value {

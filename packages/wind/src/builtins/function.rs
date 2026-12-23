@@ -95,15 +95,15 @@ fn closure_is_strict(vm: &Vm, value: Value) -> bool {
     };
     vm.chunks
         .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .is_some_and(|body| body.flags.has(ChunkFlags::STRICT))
+        .and_then(|entry| entry.flags())
+        .is_some_and(|flags| flags.has(ChunkFlags::STRICT))
 }
 
 fn closure_is_bound(vm: &Vm, value: Value) -> bool {
     closure_chunk(vm, value)
         .and_then(|chunk| vm.chunks.get(chunk))
-        .and_then(|entry| entry.as_resident())
-        .is_some_and(|body| body.flags.0 & BOUND_CHUNK_FLAG != 0)
+        .and_then(|entry| entry.flags())
+        .is_some_and(|flags| flags.0 & BOUND_CHUNK_FLAG != 0)
 }
 
 fn bound_target(vm: &Vm, value: Value) -> Option<Value> {
@@ -562,8 +562,8 @@ fn has_initial_meta(vm: &Vm, target: Value) -> bool {
         && header.shape == ShapeId::EMPTY;
     let chunk = closure_chunk(vm, target).filter(|_| untouched);
     chunk
-        .and_then(|chunk| vm.chunks.get(chunk)?.as_resident())
-        .is_some_and(|body| body.flags.0 & BOUND_CHUNK_FLAG == 0)
+        .and_then(|chunk| vm.chunks.get(chunk)?.flags())
+        .is_some_and(|flags| flags.0 & BOUND_CHUNK_FLAG == 0)
 }
 
 /// Returns `name` with the prefix of bound functions. Both parts are strings that already
@@ -700,8 +700,7 @@ fn function_to_string(
             .get_raw(header.payload as u32)
             .and_then(|data| data.chunk)
             .and_then(|chunk| vm.chunks.get(chunk))
-            .and_then(|entry| entry.as_resident())
-            .and_then(|body| vm.atoms.resolve(body.name))
+            .map(|entry| vm.atoms.resolve(entry.name()).unwrap_or(""))
             .unwrap_or("")
             .to_owned(),
         ObjectKind::NativeFn => vm

@@ -130,9 +130,7 @@ pub(crate) fn for_legacy_frame(
     let end = start.saturating_add(argc).min(vm.regs.len());
     let mut values: Vec<Value> = vm.regs.get(start..end).unwrap_or(&[]).to_vec();
     let param_count = vm
-        .chunks
-        .get(frame.chunk)
-        .and_then(|entry| entry.as_resident())
+        .chunk_body(frame.chunk)
         .map_or(0, |body| usize::from(body.param_count));
     // Locals may have overwritten the arguments that have no parameter.
     for value in values.iter_mut().skip(param_count) {
@@ -242,12 +240,12 @@ pub(crate) fn create(
     let mut mapping: Vec<Option<UpvalId>> = Vec::new();
     if payload & MAPPED_REQUEST != 0 && !frame.has_flag(FRAME_IS_STRICT) && argc > 0 {
         let const_index = (payload >> 1) as usize;
-        let units: Vec<u16> = vm
-            .chunks
-            .get(frame.chunk)
-            .and_then(|entry| entry.as_resident())
+        let map_text = vm
+            .chunk_body(frame.chunk)
+            .ok()
             .and_then(|body| body.consts.get(const_index))
-            .and_then(|value| value.as_string())
+            .and_then(|value| value.as_string());
+        let units: Vec<u16> = map_text
             .map(|id| vm.heap.strings.code_units(id))
             .unwrap_or_default();
         let mut slots: Vec<Option<UpvalId>> = vec![None; argc];

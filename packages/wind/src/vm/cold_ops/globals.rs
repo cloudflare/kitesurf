@@ -16,7 +16,7 @@ use crate::module::namespace::is_module_slot;
 use crate::value::Value;
 use crate::vm::Vm;
 
-fn atom_at(vm: &Vm, index: u16) -> Result<Atom, JsError> {
+fn atom_at(vm: &mut Vm, index: u16) -> Result<Atom, JsError> {
     let chunk = top_chunk(vm);
     let chunk = chunk.ok_or_else(|| JsError::new(ErrorKind::InternalError, "no active frame"))?;
     chunk_atom(vm, chunk, index)
@@ -34,9 +34,16 @@ pub(in crate::vm) fn read_global(
     crate::counters::count(crate::counters::Event::GlobalMiss);
     let index = decode_bx(word);
     let resolved = decode_op(word) == Opcode::GetGlobalSlot;
-    let atom = match vm.globals.get(usize::from(index)) {
-        Some(binding) if resolved => Ok(binding.atom),
-        _ => atom_at(vm, index),
+    let known = resolved
+        .then(|| {
+            vm.globals
+                .get(usize::from(index))
+                .map(|binding| binding.atom)
+        })
+        .flatten();
+    let atom = match known {
+        Some(atom) => Ok(atom),
+        None => atom_at(vm, index),
     };
     let atom = match atom {
         Ok(atom) => atom,

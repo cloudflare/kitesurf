@@ -53,9 +53,9 @@ fn stack_error() -> JsError {
     JsError::new(ErrorKind::RangeError, ERR_MAX_STACK)
 }
 
-fn waiting_at(vm: &Vm, frame: CallFrame) -> Option<Waiting> {
+fn waiting_at(vm: &mut Vm, frame: CallFrame) -> Option<Waiting> {
     let end = frame.pc as usize;
-    let body = vm.chunks.get(frame.chunk)?.as_resident()?;
+    let body = vm.chunk_body(frame.chunk).ok()?;
     let &[word, payload] = body.code.get(end.checked_sub(2)?..end)? else {
         return None;
     };
@@ -207,6 +207,15 @@ fn unpark(vm: &mut Vm, record: ObjectId) -> Result<usize, JsError> {
     let Some((closure, pc, rest)) = position else {
         return Err(internal("async function is not waiting"));
     };
+    let header = vm.heap.header(closure);
+    let chunk = vm
+        .heap
+        .closures
+        .get_raw(header.payload as u32)
+        .and_then(|data| data.chunk);
+    if let Some(chunk) = chunk {
+        vm.ensure_resident(chunk)?;
+    }
     let base = vm.register_top();
     let place = Place {
         pc: pc as u32,

@@ -21,6 +21,8 @@ pub(crate) mod cold_ops;
 pub(crate) use cold_ops::define_on_window;
 pub(crate) use cold_ops::sync_global_definition;
 mod code;
+mod code_store;
+pub use code_store::SharedCodeStore;
 #[macro_use]
 mod compare_jumps;
 mod indexed_ops;
@@ -117,6 +119,8 @@ pub fn is_callable(vm: &Vm, value: Value) -> bool {
 pub(crate) fn is_callable_inner(vm: &Vm, value: Value) -> bool {
     crate::builtins::proxy::is_callable_value(vm, value)
 }
+
+use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -255,6 +259,8 @@ pub struct Vm {
     pub(crate) pinned_atoms_end: usize,
     pub(crate) atoms_watermark: usize,
     pub chunks: ChunkArena,
+    /// The embedder's store for evicted chunks. Without one, swapped code stays unavailable.
+    code_store: Option<Arc<SharedCodeStore>>,
     pub(crate) lazy_store: Box<crate::compiler::lazy_store::LazyStore>,
     pub(crate) lazy_policy: crate::compiler::lazy_store::LazyPolicy,
     pub(crate) lazy_enabled: bool,
@@ -338,6 +344,7 @@ impl Vm {
             pinned_atoms_end: 0,
             atoms_watermark: 0,
             chunks: ChunkArena::new(),
+            code_store: None,
             lazy_store: Box::default(),
             lazy_policy: crate::compiler::lazy_store::LazyPolicy::default(),
             lazy_enabled: false,

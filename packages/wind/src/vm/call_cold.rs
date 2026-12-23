@@ -252,18 +252,20 @@ pub(crate) fn create_class(
     vm.root_temp(ctor_value);
     // A constructor that the class does not have itself was compiled with the span of the class,
     // and that is also the span of this instruction.
-    let implicit = vm
+    let ctor_chunk = vm
         .heap
         .closures
         .get_raw(vm.heap.header(ctor).payload as u32)
-        .and_then(|d| d.chunk)
-        .and_then(|c| body_of(vm, c).ok().map(|b| b.source_span))
-        .is_some_and(|span| {
-            vm.frames
-                .last()
-                .and_then(|f| body_of(vm, f.chunk).ok())
-                .is_some_and(|b| b.spans.get(instr_pc as usize) == Some(span))
-        });
+        .and_then(|d| d.chunk);
+    let ctor_span =
+        ctor_chunk.and_then(|chunk| vm.chunk_body(chunk).ok().map(|body| body.source_span));
+    let implicit = ctor_span.is_some_and(|span| {
+        vm.frames
+            .last()
+            .copied()
+            .and_then(|frame| vm.chunk_body(frame.chunk).ok())
+            .is_some_and(|body| body.spans.get(instr_pc as usize) == Some(span))
+    });
     let mut null_heritage = false;
     let parent = if heritage_reg == 0xFFFF {
         None

@@ -16,7 +16,8 @@ mod trap;
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{
-    CALL_ITERATOR_METHOD, ChunkBody, ChunkFlags, Entry, Opcode, decode_a, decode_c, decode_op,
+    CALL_ITERATOR_METHOD, Chunk, ChunkBody, ChunkFlags, Entry, Opcode, decode_a, decode_c,
+    decode_op,
 };
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader};
@@ -34,11 +35,8 @@ const ERR_NATIVE_MISSING: &str = "native function is missing";
 pub(crate) const ERR_MAX_STACK: &str = "Maximum call stack size exceeded";
 const ERR_NO_CHUNK: &str = "closure has no chunk";
 const ERR_NO_END: &str = "instruction pointer out of bounds";
-pub(super) fn body_of(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
-    vm.chunks
-        .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))
+pub(super) fn body_of(vm: &mut Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
+    vm.chunk_body(chunk)
 }
 /// Reads `prototype` through own inline slots without invoking accessors.
 pub(crate) fn fast_prototype(
@@ -67,15 +65,17 @@ pub(crate) fn fast_prototype(
 }
 pub(super) fn closure_flags(vm: &Vm, header: ObjHeader) -> Option<ChunkFlags> {
     let chunk = vm.heap.closures.get_raw(header.payload as u32)?.chunk?;
-    body_of(vm, chunk).ok().map(|body| body.flags)
+    vm.chunks.get(chunk)?.flags()
 }
 pub(super) fn chunk_is_derived_ctor(vm: &Vm, chunk: ChunkId) -> bool {
-    body_of(vm, chunk)
-        .ok()
-        .is_some_and(|b| b.flags.has(ChunkFlags::DERIVED_CTOR))
+    vm.chunks
+        .get(chunk)
+        .and_then(Chunk::flags)
+        .is_some_and(|flags| flags.has(ChunkFlags::DERIVED_CTOR))
 }
-pub(super) fn is_default_derived_ctor(vm: &Vm, callee: ObjectId, chunk: ChunkId) -> bool {
-    vm.heap.header(callee).aux_u32 == 1
+pub(super) fn is_default_derived_ctor(vm: &mut Vm, callee: ObjectId, chunk: ChunkId) -> bool {
+    let marked = vm.heap.header(callee).aux_u32 == 1;
+    marked
         && body_of(vm, chunk).is_ok_and(|body| {
             body.flags.has(ChunkFlags::DERIVED_CTOR)
                 && body.code.len() == 2
@@ -97,7 +97,7 @@ fn closure_chunk(vm: &Vm, closure: ObjectId) -> Option<ChunkId> {
         .get_raw(header.payload as u32)
         .and_then(|data| data.chunk)
 }
-fn chunk_layout(vm: &Vm, chunk: ChunkId) -> Result<(bool, bool, bool, bool, bool), JsError> {
+fn chunk_layout(vm: &mut Vm, chunk: ChunkId) -> Result<(bool, bool, bool, bool, bool), JsError> {
     let body = body_of(vm, chunk)?;
     Ok((
         body.flags.has(ChunkFlags::STRICT),
@@ -357,8 +357,8 @@ fn fail_callee(vm: &mut Vm, instr_pc: u32, callee: Value) -> CallOutcome {
     fail_call(vm, instr_pc, error)
 }
 /// The receiver of the call at `instr_pc` when that is the call that creates an iterator.
-fn iterated_value(vm: &Vm, instr_pc: u32) -> Option<Value> {
-    let frame = vm.frames.last()?;
+fn iterated_value(vm: &mut Vm, instr_pc: u32) -> Option<Value> {
+    let frame = vm.frames.last().copied()?;
     let word = *body_of(vm, frame.chunk).ok()?.code.get(instr_pc as usize)?;
     let creates = decode_op(word) == Opcode::Call && decode_c(word) == CALL_ITERATOR_METHOD;
     let receiver = frame.reg_base as usize + usize::from(decode_a(word)) + 1;

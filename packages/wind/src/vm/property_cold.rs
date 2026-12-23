@@ -925,7 +925,7 @@ fn host_enumerable_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, header: ObjHe
 #[rustfmt::skip]
 pub(super) fn closure_has_prototype(vm: &Vm, header: ObjHeader) -> bool {
     if header.flags & crate::builtins::FLAG_NON_CONSTRUCTIBLE != 0 { return false; }
-    let Some(flags) = vm.heap.closures.get_raw(header.payload as u32).and_then(|data| data.chunk).and_then(|chunk| vm.chunks.get(chunk)).and_then(|entry| entry.as_resident()).map(|body| body.flags.0) else { return false; };
+    let Some(flags) = vm.heap.closures.get_raw(header.payload as u32).and_then(|data| data.chunk).and_then(|chunk| vm.chunks.get(chunk)).and_then(|entry| entry.flags()).map(|flags| flags.0) else { return false; };
     const BOUND: u16 = 1 << 15; const ARROW: u16 = crate::compiler::bytecode::ChunkFlags::ARROW; const GENERATOR: u16 = crate::compiler::bytecode::ChunkFlags::GENERATOR; const NON_CTOR: u16 = ARROW | crate::compiler::bytecode::ChunkFlags::ASYNC | crate::compiler::bytecode::ChunkFlags::METHOD; const CTORS: u16 = crate::compiler::bytecode::ChunkFlags::CONSTRUCTOR | crate::compiler::bytecode::ChunkFlags::DERIVED_CTOR;
     if flags & BOUND != 0 { return false; }
     if flags & GENERATOR != 0 { return true; }

@@ -80,10 +80,11 @@ pub(crate) struct EvalScope {
 }
 
 pub(super) fn parse_eval_scope(vm: &mut Vm, chunk: ChunkId, const_index: u16) -> EvalScope {
-    let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
-        return EvalScope::default();
+    let value = match vm.chunk_body(chunk) {
+        Ok(body) => body.consts.get(usize::from(const_index)).copied(),
+        Err(_) => None,
     };
-    let Some(value) = body.consts.get(usize::from(const_index)).copied() else {
+    let Some(value) = value else {
         return EvalScope::default();
     };
     let Some(id) = value.as_string() else {

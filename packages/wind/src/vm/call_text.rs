@@ -97,15 +97,16 @@ pub(super) fn with_site<T>(
     }))
 }
 
-fn site_source(vm: &Vm, instr_pc: u32) -> Option<(Arc<str>, Span)> {
-    let chunk = vm.chunks.get(vm.frames.last()?.chunk)?;
-    let span = chunk.as_resident()?.spans.get(instr_pc as usize)?;
+fn site_source(vm: &mut Vm, instr_pc: u32) -> Option<(Arc<str>, Span)> {
+    let chunk_id = vm.frames.last()?.chunk;
+    let span = vm.chunk_body(chunk_id).ok()?.spans.get(instr_pc as usize)?;
+    let chunk = vm.chunks.get(chunk_id)?;
     let (source, _) = chunk.text.clone()?;
     Some((source, span))
 }
 
 /// Whether the script holds the text of the instruction, even when it is not an expression.
-pub(super) fn site_has_text(vm: &Vm, instr_pc: u32) -> bool {
+pub(super) fn site_has_text(vm: &mut Vm, instr_pc: u32) -> bool {
     site_source(vm, instr_pc).is_some_and(|(_, span)| span.end > span.start)
 }
 

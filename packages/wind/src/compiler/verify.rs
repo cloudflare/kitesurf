@@ -10,7 +10,7 @@ use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, HAS_THROUGH_CACHE, IcKind,
     JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_TYPE, PRIM_TYPE_LAST, PrimKind, SCOPE_FROM_CLOSURE,
     WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c, decode_imm8,
-    decode_op, decode_sbx, decode_sjx,
+    decode_op, decode_sbx, decode_sjx, entry::ends_safely_code,
 };
 use crate::compiler::case_table::strict_key;
 use crate::error::{ErrorKind, JsError as CoreError};
@@ -704,7 +704,7 @@ fn verify_instruction(
         }
         Opcode::Switch => {
             check_reg(a, max)?;
-            verify_switch(body, pc, usize::from(decode_bx(word)) + 1)?;
+            verify_switch(body, pc, usize::from(decode_bx(word)) + 1, jumps)?;
             return Ok(pc + 2);
         }
         Opcode::LoadPrims => {
@@ -742,19 +742,37 @@ fn verify_instruction(
 
 /// The interpreter reads one of the constants and then one of the jumps without another check.
 /// The jumps are ordinary instructions, whose targets are checked like those of all others.
-fn verify_switch(body: &ChunkBody, pc: usize, slots: usize) -> Result<(), JsError> {
+fn verify_switch(
+    body: &ChunkBody,
+    pc: usize,
+    slots: usize,
+    jumps_list: &mut SmallVec<[(usize, i64); 8]>,
+) -> Result<(), JsError> {
     let cases = body.code.get(pc + 1).and_then(|&first| {
         let first = first as usize;
         body.consts.get(first..first.checked_add(slots)?)
     });
-    let jumps = body.code.get(pc + 2..pc + 3 + slots);
-    if slots.is_power_of_two()
+    let table = body.code.get(pc + 2..pc + 3 + slots);
+    let Some(table) = table else {
+        return Err(invalid(format!("invalid switch table at pc {pc}")));
+    };
+    let valid = slots.is_power_of_two()
         && cases.is_some_and(|cases| cases.iter().all(|&case| is_strict_key(case)))
-        && jumps.is_some_and(|jumps| jumps.iter().all(|&word| decode_op(word) == Opcode::Jmp))
-    {
-        return Ok(());
+        && table.iter().all(|&word| decode_op(word) == Opcode::Jmp);
+    if !valid {
+        return Err(invalid(format!("invalid switch table at pc {pc}")));
     }
-    Err(invalid(format!("invalid switch table at pc {pc}")))
+    for (offset, &word) in table.iter().enumerate() {
+        let jump_pc = pc + 2 + offset;
+        let target = (jump_pc as i64) + 1 + i64::from(decode_sjx(word));
+        if target < 0 {
+            return Err(invalid(format!(
+                "switch jump at pc {jump_pc} targets {target}"
+            )));
+        }
+        jumps_list.push((jump_pc, target));
+    }
+    Ok(())
 }
 
 /// The interpreter takes equal bits for equal values, which is wrong for NaN. It also does not
@@ -776,9 +794,13 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
             body.max_regs
         )));
     }
+    if !ends_safely_code(&body.code) {
+        return Err(invalid("code does not end with a return or throw"));
+    }
     if !body.spans.is_empty() && body.spans.len() != body.code.len() {
         return Err(invalid("span table length does not match code length"));
     }
+    body.spans.verify().map_err(invalid)?;
     let mut boundaries: SmallVec<[u64; 4]> = SmallVec::new();
     let words = body.code.len().div_ceil(64) + 1;
     boundaries.resize(words, 0);
@@ -793,6 +815,10 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     }
     boundaries[body.code.len() >> 6] |= 1u64 << (body.code.len() & 63);
     let is_boundary = |pc: usize| boundaries[pc >> 6] & (1u64 << (pc & 63)) != 0;
+    let body_start = body.body_start as usize;
+    if body_start >= body.code.len() || !is_boundary(body_start) {
+        return Err(invalid(format!("invalid body start {body_start}")));
+    }
     for (pc, target) in jumps {
         if target < 0 || target >= body.code.len() as i64 {
             return Err(invalid(format!(

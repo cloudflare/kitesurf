@@ -544,7 +544,10 @@ fn frame_infos(vm: &mut Vm, frames: &[StackFrame]) -> Vec<FrameInfo> {
     infos
 }
 
-fn frame_info(vm: &Vm, tables: &mut SourceTables, frame: &StackFrame) -> Option<FrameInfo> {
+fn frame_info(vm: &mut Vm, tables: &mut SourceTables, frame: &StackFrame) -> Option<FrameInfo> {
+    if !frame.resolved {
+        let _ = vm.load_chunk(frame.chunk);
+    }
     let chunk = vm.chunks.get(frame.chunk)?;
     let name = vm.atoms.resolve(chunk.name()).unwrap_or("");
     let named = !matches!(name, "" | "script" | "module");

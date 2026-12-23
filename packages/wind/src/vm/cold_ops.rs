@@ -111,11 +111,11 @@ fn write_reg(vm: &mut Vm, base: usize, index: u8, value: Value) {
 fn top_chunk(vm: &Vm) -> Option<ChunkId> {
     vm.frames.last().map(|frame| frame.chunk)
 }
-fn chunk_atom(vm: &Vm, chunk: ChunkId, index: u16) -> Result<Atom, JsError> {
-    vm.chunks
-        .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .and_then(|body| body.atoms.get(usize::from(index)).copied())
+fn chunk_atom(vm: &mut Vm, chunk: ChunkId, index: u16) -> Result<Atom, JsError> {
+    let body = vm.chunk_body(chunk)?;
+    body.atoms
+        .get(usize::from(index))
+        .copied()
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "atom index out of range"))
 }
 
@@ -820,6 +820,9 @@ fn run_ext(
             };
             let first = ((payload & 0xFFFF) | (u32::from(args.arg0 >> 8) << 16)) as usize;
             let count = (payload >> 16) as usize;
+            if let Err(error) = vm.load_chunk(chunk) {
+                return error_outcome(vm, instr_pc, error);
+            }
             let cached = vm
                 .chunks
                 .get(chunk)

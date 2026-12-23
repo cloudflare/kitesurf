@@ -48,7 +48,7 @@ pub(crate) fn is_legacy_sloppy_function(vm: &Vm, value: Value) -> bool {
     let Some(chunk) = data.chunk else {
         return false;
     };
-    let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
+    let Some(flags) = vm.chunks.get(chunk).and_then(|entry| entry.flags()) else {
         return false;
     };
     let restricted = ChunkFlags::STRICT
@@ -59,21 +59,20 @@ pub(crate) fn is_legacy_sloppy_function(vm: &Vm, value: Value) -> bool {
         | ChunkFlags::CONSTRUCTOR
         | ChunkFlags::DERIVED_CTOR
         | BOUND_CHUNK_FLAG;
-    body.flags.0 & restricted == 0
+    flags.0 & restricted == 0
 }
 
 fn chunk_named(vm: &Vm, chunk: ChunkId, name: &str) -> bool {
     vm.chunks
         .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .is_some_and(|body| vm.atoms.resolve(body.name) == Some(name))
+        .is_some_and(|entry| vm.atoms.resolve(entry.name()) == Some(name))
 }
 
 fn is_bound_frame(vm: &Vm, frame: CallFrame) -> bool {
     vm.chunks
         .get(frame.chunk)
-        .and_then(|entry| entry.as_resident())
-        .is_some_and(|body| body.flags.0 & BOUND_CHUNK_FLAG != 0)
+        .and_then(|entry| entry.flags())
+        .is_some_and(|flags| flags.0 & BOUND_CHUNK_FLAG != 0)
 }
 
 fn is_eval_frame(vm: &Vm, frame: CallFrame) -> bool {
@@ -98,8 +97,8 @@ fn is_strict_frame(vm: &Vm, frame: CallFrame) -> bool {
     }
     vm.chunks
         .get(frame.chunk)
-        .and_then(|entry| entry.as_resident())
-        .is_some_and(|body| body.flags.has(ChunkFlags::STRICT))
+        .and_then(|entry| entry.flags())
+        .is_some_and(|flags| flags.has(ChunkFlags::STRICT))
 }
 
 fn activation_of(vm: &Vm, id: ObjectId) -> Option<usize> {

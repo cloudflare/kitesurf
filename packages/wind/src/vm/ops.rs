@@ -901,21 +901,20 @@ pub(crate) fn new_regexp_object(
     pattern_index: u16,
     flags_index: u16,
 ) -> Result<crate::value::ObjectId, JsError> {
-    let body = vm
-        .chunks
-        .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))?;
-    let pattern = body
-        .consts
-        .get(usize::from(pattern_index))
-        .copied()
-        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "const index out of range"))?;
-    let flags = body
-        .consts
-        .get(usize::from(flags_index))
-        .copied()
-        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "const index out of range"))?;
+    let (pattern, flags) = {
+        let body = vm.chunk_body(chunk)?;
+        let pattern = body
+            .consts
+            .get(usize::from(pattern_index))
+            .copied()
+            .ok_or_else(|| JsError::new(ErrorKind::InternalError, "const index out of range"))?;
+        let flags = body
+            .consts
+            .get(usize::from(flags_index))
+            .copied()
+            .ok_or_else(|| JsError::new(ErrorKind::InternalError, "const index out of range"))?;
+        (pattern, flags)
+    };
     super::wide_ops::new_regexp_from_values(vm, pattern, flags)
 }
 

@@ -672,7 +672,7 @@ impl<'a> SinglePass<'a> {
     }
 
     pub(super) fn finish_block_function(&mut self, parent: usize, terminated: bool) -> R<ChunkId> {
-        if !terminated {
+        if !terminated || !crate::compiler::bytecode::entry::ends_safely_code(&self.ctx().code) {
             self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, Span::default());
         }
         self.finish_function(parent)
