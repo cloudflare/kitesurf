@@ -13,7 +13,7 @@ use wave_text::TextContext;
 
 use super::flow::Frame;
 use super::island::{Island, Islands, OldLayout, REASONS};
-use super::record::{BlockRecord, Origin, ParagraphRecord, RECORD_ISLAND};
+use super::record::{BlockRecord, Origin, ParagraphRecord, RECORD_ANONYMOUS, RECORD_ISLAND};
 use super::styles::Styles;
 use super::walk::{Records, State, Sweep};
 use crate::box_tree::BoxKind;
@@ -125,7 +125,7 @@ impl SweepProbe {
         let mut add = |values: &[u32]| {
             hash = fnv1a(hash, values.iter().flat_map(|value| value.to_le_bytes()));
         };
-        for block in self.records.blocks.iter() {
+        for (_, block) in self.records.blocks.live() {
             add(&[block.node.raw(), block.parent, block.end, block.flags]);
             add(&bits(block.rect()));
             let effects = [
@@ -159,6 +159,16 @@ impl SweepProbe {
                 record.line,
             ]);
             add(&[record.offset.to_bits()]);
+            if let Some(pos) = record.position {
+                add(&[
+                    pos.x.to_bits(),
+                    pos.y.to_bits(),
+                    pos.x_center.unwrap_or(f32::NAN).to_bits(),
+                    pos.y_center.unwrap_or(f32::NAN).to_bits(),
+                    u32::from(pos.x_end),
+                    u32::from(pos.y_end),
+                ]);
+            }
         }
         let text = self.records.paragraphs.iter().filter(|text| text.lines > 0);
         let (own, lines) = text.fold((0, 0), |sum, text| (sum.0 + 1, sum.1 + text.lines));
@@ -186,10 +196,14 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
     let (mut own, mut own_exact, mut own_rounded) = (0, 0, 0);
     let (mut others, mut others_rounded, mut baselines) = (0, 0, 0);
     let mut listed = Vec::new();
-    for block in records.blocks.iter() {
+    for (index, block) in records.blocks.live() {
+        origins.resize(index as usize, Origin::default());
         let parent = origins.get(block.parent as usize).copied();
         let (rounded, origin) = block.rounded(parent.unwrap_or_default());
         origins.push(origin);
+        if block.flags & RECORD_ANONYMOUS != 0 {
+            continue;
+        }
         let Some(id) = old.fragment_of(block.node) else {
             listed.push(format!("{:?} has no old fragment", block.node));
             continue;
@@ -198,6 +212,7 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
         let old_rounded = old.fragments.get(id).map(|fragment| fragment.border_rect);
         let old_rounded = old_rounded.unwrap_or_default();
         let is_same = bits(rounded) == bits(old_rounded);
+        let mut matches = is_same;
         if block.flags & RECORD_ISLAND != 0 {
             others += 1;
             others_rounded += u32::from(is_same);
@@ -214,8 +229,17 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
             let is_same =
                 is_baseline(block.first_baseline, first) && is_baseline(block.last_baseline, last);
             baselines += u32::from(is_same);
+            matches &= is_same && bits(block.rect()) == bits(exact);
+            if !is_same && listed.len() < MAX_LISTED {
+                listed.push(format!(
+                    "{} baselines {} {} expected {first:?} {last:?}",
+                    block.node.raw(),
+                    block.first_baseline,
+                    block.last_baseline
+                ));
+            }
         }
-        if !is_same && listed.len() < MAX_LISTED {
+        if !matches && listed.len() < MAX_LISTED {
             let name = doc.element(block.node).map(|el| el.local_name.to_string());
             listed.push(format!(
                 "{} {} flags {} margins {} {}: {} instead of {}",
@@ -229,6 +253,9 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
             ));
         }
     }
+    let total = records.blocks.len();
+    let dead = total as usize - records.blocks.live().count();
+    let _ = write!(report, ",\"dead\":{dead},\"records\":{total}");
     let boxes = (0..old.boxes.len() as u32).filter_map(BoxId::from_index);
     let kinds = boxes
         .filter_map(|id| old.boxes.get(id))

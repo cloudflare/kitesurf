@@ -168,6 +168,7 @@ impl Sweep<'_, '_> {
             paragraph,
             line: 0,
             offset: 0.0,
+            position: None,
         });
     }
 
@@ -473,12 +474,16 @@ impl Sweep<'_, '_> {
 
     /// A block in flow that the old engine lays out. Its place still comes from the sweep.
     pub(super) fn island(&mut self, index: usize, node: NodeId, style: u32) {
-        if self.depth != 0 {
-            self.refusal = Some(Reason::Block);
-            return;
-        }
-        let old = self.islands.block(node, Reason::Block);
-        let record = self.push_island(index, node, &old);
+        let (record, old) = if let Some(result) = self.flow_flex(index, node, style) {
+            result
+        } else {
+            if self.depth != 0 {
+                self.refusal = Some(Reason::Block);
+                return;
+            }
+            let old = self.islands.block(node, Reason::Block);
+            (self.push_island(index, node, &old), old)
+        };
         let entry = self.styles.get(style);
         let is_flow = matches!(
             entry.style.display,

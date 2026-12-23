@@ -27,7 +27,7 @@ pub(crate) struct Lines {
 /// Finds lines, and keeps what they share: styles, which stay valid as long as the document does
 /// not change, and buffers.
 pub(crate) struct LineFinder<'t> {
-    text: &'t mut TextContext,
+    pub(crate) text: &'t mut TextContext,
     /// Holds styles only.
     boxes: BoxTree,
     fragments: FragmentTree,

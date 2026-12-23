@@ -24,6 +24,8 @@ pub(super) const RECORD_FLOATED: u32 = 1 << 1;
 pub(super) const RECORD_CUT: u32 = 1 << 2;
 /// The margins of the block collapsed through it.
 pub(super) const RECORD_THROUGH: u32 = 1 << 3;
+pub(super) const RECORD_DEAD: u32 = 1 << 4;
+pub(super) const RECORD_ANONYMOUS: u32 = 1 << 5;
 
 /// One block. Its position is relative to the border box of its parent and is not rounded.
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +77,7 @@ pub(super) struct PositionedRecord {
     /// The line in that paragraph and the offset along it, both from the line breaker.
     pub(super) line: u32,
     pub(super) offset: f32,
+    pub(super) position: Option<crate::context::OofStaticPosition>,
 }
 
 const _: () = assert!(size_of::<BlockRecord>() == 64);
@@ -147,6 +150,21 @@ impl<T> Chunks<T> {
     pub(super) fn bytes(&self) -> usize {
         self.chunks.len() * Self::PER_CHUNK * size_of::<T>()
             + self.chunks.capacity() * size_of::<Vec<T>>()
+    }
+}
+
+impl Chunks<BlockRecord> {
+    pub(super) fn live(&self) -> impl Iterator<Item = (u32, &BlockRecord)> {
+        let mut next = 0;
+        std::iter::from_fn(move || loop {
+            let index = next;
+            let record = self.get(index)?;
+            if record.flags & RECORD_DEAD == 0 {
+                next += 1;
+                return Some((index, record));
+            }
+            next = record.end;
+        })
     }
 }
 

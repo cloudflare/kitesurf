@@ -75,6 +75,7 @@ pub(super) struct Sweep<'a, 'r> {
     pub(super) depth: usize,
     pub(super) refusal: Option<Reason>,
     pool: Vec<Vec<Frame>>,
+    work: nested::Work<'a>,
 }
 
 impl<'a, 'r> Sweep<'a, 'r> {
@@ -102,6 +103,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             depth: 0,
             refusal: None,
             pool: Vec::new(),
+            work: nested::Work::default(),
             state,
         }
     }

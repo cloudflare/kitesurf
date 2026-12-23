@@ -46,7 +46,7 @@ pub(super) trait ItemSizes {
     // measured block size includes the edges: subtracting and adding them can lose a bit.
     fn intrinsic(&mut self, item: usize, stretch: Option<f32>, kind: Intrinsic) -> (f32, f32);
     fn at(&mut self, item: usize, inline: f32, block: Option<f32>) -> ItemSize;
-    fn notices_height(&self, item: usize, given: bool) -> bool;
+    fn notices_height(&mut self, item: usize, given: bool) -> bool;
 }
 
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -62,6 +62,7 @@ pub(super) struct Container<'a> {
     pub style: &'a BoxStyle,
     pub inline: f32,
     pub block: Option<f32>,
+    pub resolved_limits: Option<(f32, f32)>,
     // Container padding resolves against its parent, not its own content width.
     pub origin: (f32, f32),
     pub edges: f32,
@@ -77,6 +78,19 @@ pub(super) struct Scratch {
     measured: Vec<Option<ItemSize>>,
     pub rects: Vec<PhysicalRect>,
     pub positioned: Vec<OofStaticPosition>,
+}
+
+impl Scratch {
+    /// Keep the exact content sizes. Subtracting edges from the rect can lose a bit.
+    pub(super) fn constraint(&self, container: &Container<'_>, i: usize) -> (f32, Option<f32>) {
+        let item = &self.items[i];
+        let (inline, height) = container.axes(item.target, item.cross);
+        let given = container.row()
+            || container.block.is_some()
+            || item.main_definite
+            || (item.target - item.base).abs() > EPS;
+        (inline, given.then_some(height))
+    }
 }
 
 fn check_style(style: &BoxStyle) -> Result<(), Refusal> {
@@ -505,6 +519,7 @@ impl Container<'_> {
             return Err(Refusal::Containment);
         }
         if self.block.is_none()
+            && self.resolved_limits.is_none()
             && [style.height, style.min_height, style.max_height]
                 .into_iter()
                 .any(LengthPctAuto::has_percentage)
@@ -541,8 +556,12 @@ impl Container<'_> {
             style.column_gap.resolve(self.inline).max(0.0),
             style.row_gap.resolve(self.block.unwrap_or(0.0)).max(0.0),
         );
-        let min = self.limit(style.min_height).unwrap_or(0.0);
-        let max = self.limit(style.max_height).unwrap_or(f32::INFINITY);
+        let (min, max) = self.resolved_limits.unwrap_or_else(|| {
+            (
+                self.limit(style.min_height).unwrap_or(0.0),
+                self.limit(style.max_height).unwrap_or(f32::INFINITY),
+            )
+        });
         let main = if self.row() {
             Some(self.inline)
         } else {
@@ -679,7 +698,7 @@ impl Container<'_> {
         line: &mut Line,
         items: &mut [Item],
         measured: &mut [Option<ItemSize>],
-        sizes: &impl ItemSizes,
+        sizes: &mut impl ItemSizes,
     ) {
         for i in line.start..line.end {
             let item = &mut items[i];
