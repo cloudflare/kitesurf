@@ -31,6 +31,14 @@ struct BandInput {
     top_open: bool,
 }
 
+struct BandFit {
+    available: f32,
+    search: f32,
+    margins: (f32, f32),
+    start: Option<f32>,
+    end: Option<f32>,
+}
+
 pub(super) struct Open {
     start: Mark,
     next_run: Option<BoxId>,
@@ -284,27 +292,33 @@ impl Sweep<'_, '_> {
         } else {
             None
         };
-        let mut old = match fit {
-            Some((available, ..)) => {
-                let space = self.flow_space(index, id, Some(available))?;
+        let mut old = match &fit {
+            Some(fit) => {
+                let space = self.flow_space(index, id, Some(fit.available))?;
                 self.live_at(id, &space, Reason::Block(key))?
             }
             None => self.live_flow(index, id, Reason::Block(key))?,
         };
         let parent = &self.state.frames[index];
-        let x = match fit {
-            Some((_, search, margins, start, end)) => {
-                let at = parent.bfc_top + search;
+        let x = match &fit {
+            Some(fit) => {
+                let at = parent.bfc_top + fit.search;
                 let floats = self.floats_of(index)?;
-                let (_, ls, le) = floats.band_for_block(at, old.rect.width, old.rect.height, margins);
-                let inline = match start {
+                let (_, ls, le) =
+                    floats.band_for_block(at, old.rect.width, old.rect.height, fit.margins);
+                let inline = match fit.start {
                     Some(_) => ls,
                     None => {
                         let free = (le - ls - old.rect.width).max(0.0);
-                        ls + if end.is_none() { free * 0.5 } else { free }
+                        ls + if fit.end.is_none() { free * 0.5 } else { free }
                     }
                 };
-                let phys = crate::sweep::flow::physical_x(parent_dir, parent_width, inline, old.rect.width);
+                let phys = crate::sweep::flow::physical_x(
+                    parent_dir,
+                    parent_width,
+                    inline,
+                    old.rect.width,
+                );
                 parent.used.edge_left + phys + used.shift.0
             }
             None => parent.used.edge_left + used.margin_left + used.shift.0,
@@ -320,7 +334,7 @@ impl Sweep<'_, '_> {
         node: NodeId,
         id: BoxId,
         input: BandInput,
-    ) -> Option<(f32, f32, (f32, f32), Option<f32>, Option<f32>)> {
+    ) -> Option<BandFit> {
         let BandInput {
             clear,
             margin_top,
@@ -377,7 +391,13 @@ impl Sweep<'_, '_> {
         let floats = self.floats_of(index)?;
         let (_, ls, le) = floats.band_for_block(bfc_top + search, 0.0, height, margins);
         let available = le - ls + margins.0 + margins.1;
-        Some((available, search, margins, start, end))
+        Some(BandFit {
+            available,
+            search,
+            margins,
+            start,
+            end,
+        })
     }
 
     pub(in crate::sweep) fn live_lines(

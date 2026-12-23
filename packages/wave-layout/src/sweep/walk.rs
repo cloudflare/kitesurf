@@ -551,7 +551,11 @@ impl<'a, 'r> Sweep<'a, 'r> {
             let frame = &self.state.frames[index];
             (frame.context as usize, frame.bfc_inline, frame.used.width)
         };
-        let direction = self.styles.get(self.state.frames[index].style).style.direction;
+        let direction = self
+            .styles
+            .get(self.state.frames[index].style)
+            .style
+            .direction;
         if let Some(Some(floats)) = self.state.floats.get_mut(context) {
             floats.set_band(Band { origin, inline });
             floats.set_direction(direction);
@@ -574,7 +578,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 .checked_sub(1)
                 .map_or(0.0, |parent| self.state.frames[parent].used.width);
             let dir = index.checked_sub(1).map_or(Direction::Ltr, |parent| {
-                self.styles.get(self.state.frames[parent].style).style.direction
+                self.styles
+                    .get(self.state.frames[parent].style)
+                    .style
+                    .direction
             });
             let edges = crate::fc::block::resolve_edges(
                 &self.styles.get(frame.style).style,
@@ -796,8 +803,14 @@ fn adjust_band_child(
         Direction::Ltr => (3, 1),
         Direction::Rtl => (1, 3),
     };
-    let start_auto = matches!(style.margin[start_idx], crate::style_extract::LengthPctAuto::Auto);
-    let end_auto = matches!(style.margin[end_idx], crate::style_extract::LengthPctAuto::Auto);
+    let start_auto = matches!(
+        style.margin[start_idx],
+        crate::style_extract::LengthPctAuto::Auto
+    );
+    let end_auto = matches!(
+        style.margin[end_idx],
+        crate::style_extract::LengthPctAuto::Auto
+    );
     let available = le - ls + top.margins.0 + top.margins.1;
     if style.width.is_auto() {
         frame.used = super::flow::resolve_in(style, available, parent_height, dir, None);
@@ -821,7 +834,11 @@ impl<'a, 'r> Sweep<'a, 'r> {
         if self.context_has_floats(index) {
             self.set_band(index);
         }
-        let dir = self.styles.get(self.state.frames[index].style).style.direction;
+        let dir = self
+            .styles
+            .get(self.state.frames[index].style)
+            .style
+            .direction;
         let State { frames, floats, .. } = &mut *self.state;
         let parent = &mut frames[index];
         let mut pending = parent.pending;
