@@ -1165,32 +1165,6 @@ export function installGlobals(
     installBoundShadow(globalThis, "requestIdleCallback");
     installBoundShadow(globalThis, "cancelIdleCallback");
 
-    if (typeof ksGlobal.console === "object" && ksGlobal.console !== null) {
-      const consoleObj: any = ksGlobal.console;
-      for (const methodName of [
-        "log",
-        "info",
-        "warn",
-        "error",
-        "debug",
-        "trace",
-        "dir",
-        "table",
-        "group",
-        "groupCollapsed",
-        "groupEnd",
-        "time",
-        "timeEnd",
-        "timeLog",
-        "count",
-        "countReset",
-        "assert",
-        "clear",
-      ]) {
-        installBoundShadow(consoleObj, methodName, consoleObj);
-      }
-    }
-
     if (typeof ksGlobal.crypto === "object" && ksGlobal.crypto !== null) {
       const cryptoObj: any = ksGlobal.crypto;
       installBoundShadow(cryptoObj, "getRandomValues", cryptoObj);

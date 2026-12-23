@@ -74,57 +74,76 @@ export function installConsoleWrapper(): void {
   const realDebug = bind("debug", realLog);
   const realTrace = bind("trace", realLog);
 
-  ksGlobal.console = {
-    ...(originalConsole as Record<string, unknown>),
-    log: (...args: unknown[]) => {
+  // WebIDL console namespace: empty intermediate prototype inheriting from Object.prototype
+  // and configurable non-writable @@toStringTag "console".
+  const namespaceProto: object = Object.create(Object.prototype);
+  const wrappedConsole: object = Object.create(namespaceProto);
+  Object.defineProperties(wrappedConsole, Object.getOwnPropertyDescriptors(originalConsole));
+  Object.defineProperty(wrappedConsole, Symbol.toStringTag, {
+    value: "console",
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+
+  const wrappedMethods = {
+    log(...args: unknown[]) {
       pushConsole("log", args);
       try {
         realLog(...args);
       } catch {}
     },
-    info: (...args: unknown[]) => {
+    info(...args: unknown[]) {
       pushConsole("info", args);
       try {
         realInfo(...args);
       } catch {}
     },
-    warn: (...args: unknown[]) => {
+    warn(...args: unknown[]) {
       pushConsole("warning", args);
       try {
         realWarn(...args);
       } catch {}
     },
-    error: (...args: unknown[]) => {
+    error(...args: unknown[]) {
       pushConsole("error", args);
       try {
         realError(...args);
       } catch {}
     },
-    debug: (...args: unknown[]) => {
+    debug(...args: unknown[]) {
       pushConsole("debug", args);
       try {
         realDebug(...args);
       } catch {}
     },
-    trace: (...args: unknown[]) => {
+    trace(...args: unknown[]) {
       pushConsole("trace", args);
       try {
         realTrace(...args);
       } catch {}
     },
-    dir: (...args: unknown[]) => {
+    dir(...args: unknown[]) {
       pushConsole("dir", args);
       try {
         realLog(...args);
       } catch {}
     },
-    table: (...args: unknown[]) => {
+    table(...args: unknown[]) {
       pushConsole("table", args);
       try {
         realLog(...args);
       } catch {}
     },
-  } as Console;
+  };
+  Object.defineProperties(wrappedConsole, Object.getOwnPropertyDescriptors(wrappedMethods));
+
+  Object.defineProperty(ksGlobal, "console", {
+    value: wrappedConsole,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
 }
 
 export function drainConsole(): ConsoleEntry[] {
