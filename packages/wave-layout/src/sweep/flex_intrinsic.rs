@@ -13,7 +13,7 @@ use crate::fc::flex::helpers::{
     box_border_size, is_oof, resolve_box, resolve_len, set_item_block_basis, stretched_row_cross,
 };
 use crate::fc::flex::non_pct_box;
-use crate::style_extract::{BoxStyle, FlexDirection, FlexWrap};
+use crate::style_extract::{BoxStyle, FlexDirection, FlexWrap, LengthPct};
 
 /// What `Container::intrinsic` asks of the flex items.
 pub(super) trait Items {
@@ -29,6 +29,7 @@ impl Container<'_> {
         &self,
         items: &mut impl Items,
         space: &ConstraintSpace,
+        reads: &mut bool,
     ) -> Result<(f32, f32), Reason> {
         let style = self.style;
         let is_row = matches!(
@@ -36,13 +37,20 @@ impl Container<'_> {
             FlexDirection::Row | FlexDirection::RowReverse
         );
         let vertical = style.writing_mode.is_vertical();
+        let reads_basis = space.pct_inline.is_none();
         let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
-        let gap = if is_row {
-            style.column_gap.resolve(basis)
+        let gap_style = if is_row {
+            style.column_gap
         } else {
-            style.row_gap.resolve(basis)
+            style.row_gap
+        };
+        if reads_basis
+            && (!matches!(gap_style, LengthPct::Px(_))
+                || style.padding.iter().any(|v| !matches!(v, LengthPct::Px(_))))
+        {
+            *reads = true;
         }
-        .max(0.0);
+        let gap = gap_style.resolve(basis).max(0.0);
         let block_style = if vertical { style.width } else { style.height };
         let block_basis = block_style.resolve(space.pct_block).or(space.used_block);
         let (cpad, cborder) = (
@@ -99,6 +107,15 @@ impl Container<'_> {
                 } else {
                     (s.width, s.min_width, s.max_width)
                 };
+                if reads_basis
+                    && (s.padding.iter().any(|v| !matches!(v, LengthPct::Px(_)))
+                        || s.margin.iter().any(|v| v.has_percentage())
+                        || child_min.has_percentage()
+                        || child_max.has_percentage()
+                        || (node_kind == BoxKind::Replaced && child_inline.has_percentage()))
+                {
+                    *reads = true;
+                }
                 let min_w = resolve_box(child_min, Some(basis), inline_pb, s.box_sizing);
                 let max_w = resolve_box(child_max, Some(basis), inline_pb, s.box_sizing);
                 let explicit = if node_kind == BoxKind::Replaced {

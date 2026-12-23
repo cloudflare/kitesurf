@@ -13,7 +13,7 @@ use crate::geometry::{Direction, IntrinsicSizes, LogicalSize, WritingMode};
 use crate::style_extract::{AlignValue, BoxStyle, PositionKind};
 use crate::sweep::grid::{align_of, Grid, ItemSize as GridSize, ItemSizes};
 use crate::sweep::table::TableScratch;
-use crate::sweep::{intrinsic, replaced};
+use crate::sweep::{intrinsic, replaced, width_store};
 use crate::BoxId;
 
 #[derive(Default)]
@@ -266,14 +266,14 @@ fn widths_for<'a, 'r>(
     }
     if let (BoxKind::Block, Some(node)) = (child.node.kind, child.node.node_id) {
         let layout = sweep.islands.layout;
-        let widths = &mut sweep.work.widths;
+        let store = &mut *sweep.store;
         let containers = &mut sweep.work.containers;
         let table_columns = &mut sweep.work.table_columns;
         if let Ok(size) = intrinsic::widths_with(
             sweep.doc,
             sweep.styles,
             sweep.finder,
-            widths,
+            store,
             Some(intrinsic::Host {
                 layout,
                 containers,
@@ -352,7 +352,15 @@ fn intrinsic_widths<'a, 'r>(
         Some(widths) => widths,
         None => {
             sweep.records.stats.live_intrinsic += 1;
-            let sizes = sweep.context().measure_intrinsic(child.id, &space);
+            let (mut ctx, store) = sweep.context_and_store();
+            let sizes = width_store::old_measure(
+                store,
+                &mut ctx,
+                child.id,
+                child.node.node_id,
+                &space,
+                false,
+            );
             (sizes.min_content, sizes.max_content)
         }
     };

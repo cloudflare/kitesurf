@@ -154,8 +154,10 @@ impl<'a> Probe<'a> {
             cross_reverse,
         };
         let cfg = config(&container, space);
+        let mut store = super::width_store::WidthStore::default();
         let mut answers = Answers {
             ctx,
+            store: &mut store,
             children: &self.children,
             cfg,
             intrinsic: 0,

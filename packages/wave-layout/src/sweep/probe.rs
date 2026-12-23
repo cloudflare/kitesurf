@@ -7,10 +7,12 @@
 use std::fmt::Write as _;
 use std::mem::size_of;
 
+use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 use wave_text::font_choice::fnv1a;
 use wave_text::TextContext;
 
+use super::dirty::{self, Marks};
 use super::flow::Frame;
 use super::island::{Island, Islands, OldLayout};
 use super::kept::Kept;
@@ -20,6 +22,7 @@ use super::record::{
 };
 use super::styles::Styles;
 use super::walk::{Records, State, Sweep};
+use super::width_store::WidthStore;
 use crate::box_tree::BoxKind;
 use crate::fc::inline::{LineFinder, WordWidths};
 use crate::geometry::PhysicalRect;
@@ -34,6 +37,9 @@ pub struct SweepProbe {
     records: Records,
     kept: Kept,
     widths: WordWidths,
+    width_store: WidthStore,
+    layout_key: (u32, bool),
+    last_damage: wave_dom::Damage,
     report: String,
     stops: u32,
     state_bytes: usize,
@@ -56,6 +62,7 @@ impl SweepProbe {
         let (mut records, mut state) = (Records::default(), State::default());
         let generation = text.fonts.generation();
         let (mut styles, mut finder) = (Styles::new(doc), LineFinder::new(text));
+        let mut width_store = WidthStore::default();
         records.stats.enable();
         Sweep::new(
             doc,
@@ -64,6 +71,7 @@ impl SweepProbe {
             &mut islands,
             &mut records,
             &mut state,
+            &mut width_store,
         )
         .run(f32::INFINITY);
         let mut report = String::from("{");
@@ -80,6 +88,9 @@ impl SweepProbe {
             islands: islands.into_list(),
             records,
             widths: finder.into_widths(),
+            width_store,
+            layout_key: (doc.style_epoch(), doc.is_quirks_mode()),
+            last_damage: doc.raw_damage(),
             report,
             generation,
             ..Self::default()
@@ -111,7 +122,38 @@ impl SweepProbe {
         stops: u32,
         root_width: Option<f32>,
     ) {
+        let mut width_store = std::mem::take(&mut self.width_store);
+        let layout_key = (doc.style_epoch(), doc.is_quirks_mode());
+        if layout_key != self.layout_key || text.fonts.generation() != self.generation {
+            width_store.clear();
+            self.layout_key = layout_key;
+        }
+        width_store.reset_stats();
         let last = std::mem::take(&mut self.records);
+        let (mut styles, mut state) = (Styles::new(doc), State::default());
+        let damage = doc.raw_damage();
+        let changed = doc.child_changes().is_some() || damage != self.last_damage;
+        let mut marks = Marks::default();
+        let mut node_index = rustc_hash::FxHashMap::default();
+        if changed {
+            for (index, block) in last.blocks.live() {
+                node_index.entry(block.node).or_insert(index);
+            }
+            let emptied = doc.emptied_lists();
+            dirty::build(
+                doc,
+                &mut styles,
+                last.blocks.len(),
+                |node| node_index.get(&node).copied(),
+                0,
+                emptied.as_deref(),
+                damage,
+                &last.counter_pieces,
+                &mut marks,
+            );
+            width_store.retain(|node| !marked_below(doc, node, &marks, &node_index));
+        }
+        self.last_damage = damage;
         self.kept.start(last, self.generation);
         (self.stops, self.state_bytes) = (0, 0);
         let old = OldLayout {
@@ -120,7 +162,6 @@ impl SweepProbe {
             backup: &engine.round_backup,
         };
         let mut islands = Islands::replay(old, std::mem::take(&mut self.islands), 0);
-        let (mut styles, mut state) = (Styles::new(doc), State::default());
         let mut finder = LineFinder::with_widths(text, std::mem::take(&mut self.widths));
         let mut bottom = step;
         while self.stops < stops {
@@ -131,9 +172,11 @@ impl SweepProbe {
                 &mut islands,
                 &mut self.records,
                 &mut state,
+                &mut width_store,
             );
             sweep.root_width = root_width;
             sweep.kept = Some(&mut self.kept);
+            sweep.marks = changed.then_some(&marks);
             if sweep.run(bottom) {
                 break;
             }
@@ -143,6 +186,7 @@ impl SweepProbe {
         }
         self.islands = islands.into_list();
         self.widths = finder.into_widths();
+        self.width_store = width_store;
         self.generation = text.fonts.generation();
     }
 
@@ -202,8 +246,8 @@ impl SweepProbe {
         let (own, lines) = text.fold((0, 0), |sum, text| (sum.0 + 1, sum.1 + text.lines));
         format!(
             "{{\"hash\":\"{:016x}\",\"ownParagraphs\":{own},\"ownLines\":{lines},\"blocks\":{},\"paragraphs\":{},\"blockBytes\":{},\
-             \"paragraphBytes\":{},\"keptHits\":{},\"keptAsked\":{},\"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\
-             \"sizes\":[{},{},{}]}}",
+             \"paragraphBytes\":{},\"keptHits\":{},\"keptAsked\":{},\"widthBytes\":{},\"widthHits\":{},\"widthMisses\":{},\
+             \"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\"sizes\":[{},{},{}]}}",
             hash,
             self.records.blocks.len(),
             self.records.paragraphs.len(),
@@ -211,6 +255,9 @@ impl SweepProbe {
             self.records.paragraphs.bytes(),
             self.kept.hits,
             self.kept.asked,
+            self.width_store.bytes(),
+            self.width_store.hits,
+            self.width_store.misses,
             self.stops,
             self.state_bytes,
             self.islands.capacity() * size_of::<Island>(),
@@ -536,4 +583,21 @@ fn hidden_below(
 
 fn show(rect: PhysicalRect) -> String {
     format!("({} {} {} {})", rect.x, rect.y, rect.width, rect.height)
+}
+
+/// Whether a width-store node or a block below it is marked.
+fn marked_below(
+    doc: &Document,
+    node: NodeId,
+    marks: &Marks,
+    index_of: &rustc_hash::FxHashMap<NodeId, u32>,
+) -> bool {
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if let Some(&index) = index_of.get(&id) {
+            return marks.marked(index);
+        }
+        current = flat_parent(doc, id);
+    }
+    false
 }
