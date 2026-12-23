@@ -19,6 +19,7 @@ import {
   isElementNode,
   nodeFor,
   activeElement,
+  shadowRootModes,
 } from "./state.js";
 import { KsEvent } from "./events/event.js";
 import { dispatchTrustedEvent } from "./events/dispatch.js";
@@ -82,16 +83,6 @@ const liveRanges = {
     liveRangeRefs.add(ref);
     if (rangeFinalizer) rangeFinalizer.register(range, ref);
   },
-  *[Symbol.iterator](): IterableIterator<LiveRangeEntry> {
-    for (const ref of liveRangeRefs) {
-      const range = ref.deref();
-      if (!range) {
-        liveRangeRefs.delete(ref);
-        continue;
-      }
-      yield range;
-    }
-  },
 };
 
 function nodeLength(node: BoundaryNode | null | undefined): number {
@@ -146,9 +137,37 @@ function isInclusiveDescendant(
   ancestor: BoundaryNode | null | undefined,
   node: BoundaryNode | null | undefined,
 ): boolean {
-  // Walk DOM parentNode instead of wasm parentId: wasm links a ShadowRoot to
-  // its host, whereas Range tree containment must stop at shadow boundaries.
-  let cur = node;
+  if (!ancestor || !node) return false;
+  if (ancestor === node) return true;
+  const ancType = ancestor.nodeType;
+  if (ancType === TEXT_NODE || ancType === COMMENT_NODE || ancType === DOCTYPE_NODE) {
+    return false;
+  }
+  const nodeType = node.nodeType;
+  if (nodeType === DOCUMENT_NODE || nodeType === DOCUMENT_FRAGMENT_NODE) {
+    return false;
+  }
+  const ancestorId = "_id" in ancestor ? ancestor._id : undefined;
+  const nodeId = "_id" in node ? node._id : undefined;
+  if (
+    typeof ancestorId === "number" &&
+    typeof nodeId === "number" &&
+    ancestorId >= 0 &&
+    nodeId >= 0 &&
+    nodeType !== DOCTYPE_NODE &&
+    !hasParsedHandle(ancestor) &&
+    !hasParsedHandle(node)
+  ) {
+    try {
+      const inWasmTree = dom.isInclusiveAncestor(ancestorId, nodeId) === true;
+      // DOM parentNode edges are a subset of wasm parent links, so a negative
+      // wasm check is exact; with no shadow roots in the document, positive is too.
+      if (!inWasmTree) return false;
+      if (shadowRootModes.size === 0) return true;
+    } catch {}
+  }
+  // Walk DOM parentNode when a shadow boundary might lie between node and ancestor.
+  let cur: BoundaryNode | null = node.parentNode;
   while (cur) {
     if (cur === ancestor) return true;
     cur = cur.parentNode;
@@ -1065,6 +1084,9 @@ function isShadowIncludingInclusiveAncestor(
   anc: BoundaryNode | null,
   of: BoundaryNode | null,
 ): boolean {
+  if (!anc || !of) return false;
+  if (anc === of) return true;
+  if (shadowRootModes.size === 0) return isInclusiveDescendant(anc, of);
   let cur: BoundaryNode | null = of;
   let hops = 0;
   while (cur && hops++ < MAX_COMPOSED_ANCESTOR_HOPS) {
@@ -1079,11 +1101,41 @@ function isShadowIncludingInclusiveAncestor(
   return false;
 }
 
+// True when `node` lies inside one of `parent`'s children (including shadow
+// trees under those children), excluding `parent` itself and `parent`'s own
+// shadow root.
+function isShadowIncludingDescendantOfChild(
+  parent: BoundaryNode,
+  node: BoundaryNode | null,
+): boolean {
+  if (!node || node === parent) return false;
+  if (shadowRootModes.size === 0) return isInclusiveDescendant(parent, node);
+  let cur: BoundaryNode | null = node;
+  let hops = 0;
+  while (cur && hops++ < MAX_COMPOSED_ANCESTOR_HOPS) {
+    const p = cur.parentNode;
+    if (p) {
+      if (p === parent) return true;
+      cur = p;
+      continue;
+    }
+    if (isHostedShadowRoot(cur)) {
+      if (cur.host === parent) return false;
+      cur = cur.host;
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
 function selComposedRootIsDocument(
   node: BoundaryNode | null,
   ownerDoc: BoundaryNode | null = document,
 ): boolean {
-  if (!ownerDoc) return false;
+  if (!ownerDoc || !node) return false;
+  if (node === ownerDoc) return true;
+  if (shadowRootModes.size === 0) return isInclusiveDescendant(ownerDoc, node);
   let cur: BoundaryNode | null = node;
   let hops = 0;
   while (cur && hops++ < MAX_SELECTION_ANCESTOR_HOPS) {
@@ -2034,16 +2086,21 @@ class SelectionImpl implements Idl.Selection {
     const doc = this.#doc;
     const composedRange = this.#composed;
     const hasComposedRange = this.#hasComposed();
-    const composedOutside =
-      hasComposedRange &&
-      (!selComposedRootIsDocument(composedRange.startContainer, doc) ||
-        !selComposedRootIsDocument(composedRange.endContainer, doc));
-    if (composedOutside) {
-      this.#detachRange();
-      this.#backward = false;
-      this.#clearComposed();
-      this.#pushToWasm();
-      return null;
+    let composedStart: BoundaryNode | null = null;
+    let composedEnd: BoundaryNode | null = null;
+    if (hasComposedRange) {
+      composedStart = composedRange.startContainer;
+      composedEnd = composedRange.endContainer;
+      const composedOutside =
+        !selComposedRootIsDocument(composedStart, doc) ||
+        (composedEnd !== composedStart && !selComposedRootIsDocument(composedEnd, doc));
+      if (composedOutside) {
+        this.#detachRange();
+        this.#backward = false;
+        this.#clearComposed();
+        this.#pushToWasm();
+        return null;
+      }
     }
     // A selection whose legacy endpoint left the document tree is not a
     // selection range any more, even when the composed pair survived the
@@ -2054,10 +2111,19 @@ class SelectionImpl implements Idl.Selection {
       this.#rangeEntry !== null &&
       this.#rangeEntry === bounds &&
       this.#rangeEntry.invalidated === true;
+    const startC = bounds.startContainer;
+    const endC = bounds.endContainer;
     const legacyOutside =
       legacyInvalidated ||
-      !selComposedRootIsDocument(bounds.startContainer, doc) ||
-      !selComposedRootIsDocument(bounds.endContainer, doc);
+      !(
+        (hasComposedRange && (startC === composedStart || startC === composedEnd)) ||
+        selComposedRootIsDocument(startC, doc)
+      ) ||
+      !(
+        endC === startC ||
+        (hasComposedRange && (endC === composedStart || endC === composedEnd)) ||
+        selComposedRootIsDocument(endC, doc)
+      );
     if (legacyOutside) {
       this.#detachRange();
       this.#backward = false;
@@ -2370,11 +2436,13 @@ class SelectionImpl implements Idl.Selection {
     // shadow tree has no document-tree range; its legacy range is the shadow
     // endpoint. A range in a direct shadow root of a document host stays valid,
     // including a slottable whose slot lives in a direct shadow root.
+    if (shadowRootModes.size === 0 || !range.collapsed) return range;
     const bounds = rangeBounds(range);
+    if (!isTextNode(bounds.startContainer)) return range;
     const legacyRoot = flatTreeRootOf(bounds.startContainer);
     const nestedLegacyShadow =
       isHostedShadowRoot(legacyRoot) && rootOf(legacyRoot.host) !== this.#doc;
-    if (range.collapsed && isTextNode(bounds.startContainer) && nestedLegacyShadow) {
+    if (nestedLegacyShadow) {
       const c = this.#composed;
       if (
         this.#hasComposed() &&
@@ -2747,18 +2815,47 @@ class StaticRangeImpl extends AbstractRangeImpl implements Idl.StaticRange {
 }
 
 function hasLiveRanges(): boolean {
-  return liveRanges.size > 0;
+  return liveRangeRefs.size > 0;
 }
 
 function rangeAfterInsert(parent: BoundaryNode, refIndex: number, count: number): void {
-  if (liveRanges.size === 0) return;
-  for (const range of liveRanges) {
+  if (liveRangeRefs.size === 0) return;
+  for (const ref of liveRangeRefs) {
+    const range = ref.deref();
+    if (!range) {
+      liveRangeRefs.delete(ref);
+      continue;
+    }
     if (range.startContainer === parent && range.startOffset > refIndex) {
       range.startOffset += count;
     }
     if (range.endContainer === parent && range.endOffset > refIndex) {
       range.endOffset += count;
     }
+  }
+}
+
+function rescopeComposedSelectionAfterRemove(range: LiveRangeEntry): void {
+  const startC = range.startContainer;
+  const endC = range.endContainer;
+  if (startC === null || endC === null) return;
+  // Rescoping can leave an endpoint outside the document or invert the pair.
+  const selDoc = range.composedDoc ?? document;
+  const startIn = selComposedRootIsDocument(startC, selDoc);
+  const endIn = endC === startC ? startIn : selComposedRootIsDocument(endC, selDoc);
+  if (!startIn && endIn) {
+    range.startContainer = endC;
+    range.startOffset = range.endOffset;
+  } else if (startIn && !endIn) {
+    range.endContainer = startC;
+    range.endOffset = range.startOffset;
+  } else if (
+    startIn &&
+    endIn &&
+    compareComposed(startC, range.startOffset, endC, range.endOffset) > 0
+  ) {
+    range.endContainer = startC;
+    range.endOffset = range.startOffset;
   }
 }
 
@@ -2769,62 +2866,120 @@ function rangeBeforeRemove(
   index: number,
   child: BoundaryNode | ParsedElement | null,
 ): void {
-  if (liveRanges.size === 0) return;
+  if (liveRangeRefs.size === 0) return;
   const parentNode = parent as BoundaryNode;
   const childNode = child as BoundaryNode | null;
-  for (const range of liveRanges) {
-    // Composed selection endpoints follow shadow hosts; ordinary Range endpoints remain tree-local.
-    const contains = range.composedSel ? isShadowIncludingInclusiveAncestor : isInclusiveDescendant;
-    const startRemoved = contains(childNode, range.startContainer);
-    const endRemoved = contains(childNode, range.endContainer);
-    // A selection that lives in a shadow tree goes away with its host; a
-    // document-tree selection is collapsed to the host's former position.
-    if (
-      !range.composedSel &&
-      range.selectionDoc &&
-      (isShadowIncludingInclusiveAncestor(childNode, range.startContainer) ||
-        isShadowIncludingInclusiveAncestor(childNode, range.endContainer)) &&
-      (rootOf(range.startContainer) !== range.selectionDoc ||
-        rootOf(range.endContainer) !== range.selectionDoc)
-    ) {
-      range.invalidated = true;
+  const hasShadow = shadowRootModes.size > 0;
+  const childType = childNode ? childNode.nodeType : -1;
+  const childIsLeaf =
+    childType === TEXT_NODE || childType === COMMENT_NODE || childType === DOCTYPE_NODE;
+  for (const ref of liveRangeRefs) {
+    const range = ref.deref();
+    if (!range) {
+      liveRangeRefs.delete(ref);
+      continue;
+    }
+    const startC = range.startContainer;
+    const endC = range.endContainer;
+    const sameContainer = startC === endC;
+    let startRemoved = false;
+    let endRemoved = false;
+    if (childNode !== null) {
+      if (childIsLeaf) {
+        startRemoved = startC === childNode;
+        endRemoved = sameContainer ? startRemoved : endC === childNode;
+      } else {
+        // Composed endpoints follow shadow hosts; ordinary Range endpoints stay tree-local.
+        const contains =
+          range.composedSel && hasShadow
+            ? isShadowIncludingInclusiveAncestor
+            : isInclusiveDescendant;
+        startRemoved = startC !== null && startC !== parentNode && contains(childNode, startC);
+        endRemoved = sameContainer
+          ? startRemoved
+          : endC !== null && endC !== parentNode && contains(childNode, endC);
+      }
+      // A selection that lives in a shadow tree goes away with its host; a
+      // document-tree selection is collapsed to the host's former position.
+      if (
+        hasShadow &&
+        !range.composedSel &&
+        range.selectionDoc &&
+        (isShadowIncludingInclusiveAncestor(childNode, startC) ||
+          (!sameContainer && isShadowIncludingInclusiveAncestor(childNode, endC))) &&
+        (rootOf(startC) !== range.selectionDoc ||
+          (!sameContainer && rootOf(endC) !== range.selectionDoc))
+      ) {
+        range.invalidated = true;
+      }
     }
     if (startRemoved) {
       range.startContainer = parentNode;
       range.startOffset = index;
-    } else if (range.startContainer === parentNode && range.startOffset > index) {
+    } else if (startC === parentNode && range.startOffset > index) {
       range.startOffset -= 1;
     }
     if (endRemoved) {
       range.endContainer = parentNode;
       range.endOffset = index;
-    } else if (range.endContainer === parentNode && range.endOffset > index) {
+    } else if (endC === parentNode && range.endOffset > index) {
       range.endOffset -= 1;
     }
-    if (range.composedSel && range.startContainer !== null && range.endContainer !== null) {
-      // Rescoping can leave an endpoint outside the document or invert the pair.
-      const selDoc = range.composedDoc ?? document;
-      const startIn = selComposedRootIsDocument(range.startContainer, selDoc);
-      const endIn = selComposedRootIsDocument(range.endContainer, selDoc);
-      if (!startIn && endIn) {
-        range.startContainer = range.endContainer;
-        range.startOffset = range.endOffset;
-      } else if (startIn && !endIn) {
-        range.endContainer = range.startContainer;
-        range.endOffset = range.startOffset;
-      } else if (
-        startIn &&
-        endIn &&
-        compareComposed(
-          range.startContainer,
-          range.startOffset,
-          range.endContainer,
-          range.endOffset,
-        ) > 0
-      ) {
-        range.endContainer = range.startContainer;
-        range.endOffset = range.startOffset;
-      }
+    if (range.composedSel && (startRemoved || endRemoved)) {
+      rescopeComposedSelectionAfterRemove(range);
+    }
+  }
+}
+
+// Bulk equivalent of removing every child of `parent` at index 0 (innerHTML, textContent,
+// Document.open), avoiding per-child scans over all live ranges.
+function rangeBeforeRemoveAllChildren(
+  parent: BoundaryNode | ParsedDocument,
+  childCount: number,
+): void {
+  if (childCount <= 0 || liveRangeRefs.size === 0) return;
+  const parentNode = parent as BoundaryNode;
+  const hasShadow = shadowRootModes.size > 0;
+  for (const ref of liveRangeRefs) {
+    const range = ref.deref();
+    if (!range) {
+      liveRangeRefs.delete(ref);
+      continue;
+    }
+    const startC = range.startContainer;
+    const endC = range.endContainer;
+    const sameContainer = startC === endC;
+    const contains =
+      range.composedSel && hasShadow ? isShadowIncludingDescendantOfChild : isInclusiveDescendant;
+    const startRemoved = startC !== null && startC !== parentNode && contains(parentNode, startC);
+    const endRemoved = sameContainer
+      ? startRemoved
+      : endC !== null && endC !== parentNode && contains(parentNode, endC);
+    if (
+      hasShadow &&
+      !range.composedSel &&
+      range.selectionDoc &&
+      (isShadowIncludingDescendantOfChild(parentNode, startC) ||
+        (!sameContainer && isShadowIncludingDescendantOfChild(parentNode, endC))) &&
+      (rootOf(startC) !== range.selectionDoc ||
+        (!sameContainer && rootOf(endC) !== range.selectionDoc))
+    ) {
+      range.invalidated = true;
+    }
+    if (startRemoved) {
+      range.startContainer = parentNode;
+      range.startOffset = 0;
+    } else if (startC === parentNode && range.startOffset > 0) {
+      range.startOffset = range.startOffset > childCount ? range.startOffset - childCount : 0;
+    }
+    if (endRemoved) {
+      range.endContainer = parentNode;
+      range.endOffset = 0;
+    } else if (endC === parentNode && range.endOffset > 0) {
+      range.endOffset = range.endOffset > childCount ? range.endOffset - childCount : 0;
+    }
+    if (range.composedSel && (startRemoved || endRemoved)) {
+      rescopeComposedSelectionAfterRemove(range);
     }
   }
 }
@@ -2835,10 +2990,15 @@ function rangeBeforeReplaceData(
   count: number,
   insertedLength: number,
 ): void {
-  if (liveRanges.size === 0) return;
+  if (liveRangeRefs.size === 0) return;
   const delta = insertedLength - count;
   const cutEnd = offset + count;
-  for (const range of liveRanges) {
+  for (const ref of liveRangeRefs) {
+    const range = ref.deref();
+    if (!range) {
+      liveRangeRefs.delete(ref);
+      continue;
+    }
     if (range.startContainer === node) {
       if (range.startOffset > offset && range.startOffset <= cutEnd) {
         range.startOffset = offset;
@@ -2857,10 +3017,15 @@ function rangeBeforeReplaceData(
 }
 
 function rangeAfterSplitText(node: BoundaryNode, offset: number, newNode: BoundaryNode): void {
-  if (liveRanges.size === 0) return;
+  if (liveRangeRefs.size === 0) return;
   const parent = node.parentNode || null;
   const newIdx = parent ? nodeIndexOf(newNode) : -1;
-  for (const range of liveRanges) {
+  for (const ref of liveRangeRefs) {
+    const range = ref.deref();
+    if (!range) {
+      liveRangeRefs.delete(ref);
+      continue;
+    }
     if (parent) {
       if (range.startContainer === node && range.startOffset > offset) {
         range.startContainer = newNode;
@@ -2898,6 +3063,7 @@ export {
   hasLiveRanges,
   rangeAfterInsert,
   rangeBeforeRemove,
+  rangeBeforeRemoveAllChildren,
   rangeBeforeReplaceData,
   rangeAfterSplitText,
   nodeLength,

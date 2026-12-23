@@ -45,7 +45,7 @@ import {
   RangeImpl,
   getSelectionForDocument,
   hasLiveRanges,
-  rangeBeforeRemove,
+  rangeBeforeRemoveAllChildren,
   type SelectionImpl,
 } from "./range.js";
 import {
@@ -1297,11 +1297,10 @@ class ParsedDocument {
     const handle = requireParsedHandle(this);
     const docId = handle.documentNodeId();
     const childIds = Array.from<number>(handle.childIds(docId));
+    if (childIds.length > 0 && hasLiveRanges()) {
+      rangeBeforeRemoveAllChildren(this, childIds.length);
+    }
     for (const id of childIds) {
-      const child = getOrCreateParsedNode(handle, id, this);
-      if (child && hasLiveRanges()) {
-        rangeBeforeRemove(this, 0, child);
-      }
       try {
         handle.removeNode(id);
       } catch {}

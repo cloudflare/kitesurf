@@ -619,6 +619,7 @@ function activeEditingHostForSelection(doc: DocumentImpl): Element | null {
   }
   const startHost = editingHostOfNode(doc, range.startContainer);
   if (!startHost) return null;
+  if (range.endContainer === range.startContainer) return startHost;
   const endHost = editingHostOfNode(doc, range.endContainer);
   return startHost === endHost ? startHost : null;
 }
@@ -1945,10 +1946,11 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       if (control) {
         return execTextControlCommand(this, control, cmd, !!showUI, value);
       }
-      const hostBefore = activeEditingHostForSelection(this);
+      const shouldDispatchInput = !NON_INPUT_EDIT_COMMANDS.has(cmd.toLowerCase());
+      const hostBefore = shouldDispatchInput ? activeEditingHostForSelection(this) : null;
       const val = value == null ? "" : String(value);
       const ok = editingEngine(this).execCommand(cmd, !!showUI, val);
-      if (ok && !NON_INPUT_EDIT_COMMANDS.has(cmd.toLowerCase())) {
+      if (ok && shouldDispatchInput) {
         const target = activeEditingHostForSelection(this) ?? hostBefore;
         if (target && target.isConnected) {
           try {

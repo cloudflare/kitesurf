@@ -25,7 +25,6 @@ import {
   makeHtmlCollection,
   makeChildrenCollection,
   elementFor,
-  nodeFor,
   isElementNode,
   isFragmentNode,
   isShadowRootNode,
@@ -149,7 +148,7 @@ import {
   ksPushInputText,
 } from "./forms/input-state.js";
 import { ksInternals } from "../internals.js";
-import { hasLiveRanges, rangeBeforeRemove } from "../range.js";
+import { hasLiveRanges, rangeBeforeRemoveAllChildren } from "../range.js";
 
 const attributeStyleMaps = new WeakMap<object, StylePropertyMap>();
 const computedStyleMaps = new WeakMap<object, ReturnType<typeof makeComputedStyleMap>>();
@@ -1890,10 +1889,8 @@ class Element extends NodeBase implements Idl.Element {
           }
         }
       }
-      if (hasLiveRanges()) {
-        for (const childId of oldChildIds) {
-          rangeBeforeRemove(frag, 0, subtreeHasCachedWrapper(childId) ? nodeFor(childId) : null);
-        }
+      if (oldChildIds.length > 0 && hasLiveRanges()) {
+        rangeBeforeRemoveAllChildren(frag, oldChildIds.length);
       }
       recordOp({ kind: "setInnerHtml", node: frag._id, ...parse });
       if (!observed) dropUnwrappedSubtrees(oldChildIds);
@@ -1917,10 +1914,8 @@ class Element extends NodeBase implements Idl.Element {
         }
       }
     }
-    if (hasLiveRanges()) {
-      for (const childId of oldChildIds) {
-        rangeBeforeRemove(this, 0, subtreeHasCachedWrapper(childId) ? nodeFor(childId) : null);
-      }
+    if (oldChildIds.length > 0 && hasLiveRanges()) {
+      rangeBeforeRemoveAllChildren(this, oldChildIds.length);
     }
     recordOp({ kind: "setInnerHtml", node: this._id, ...parse });
     // The replaced children are detached but still exist in wasm, so their ids are readable. A

@@ -38,6 +38,7 @@ import {
   hasLiveRanges,
   rangeAfterInsert,
   rangeBeforeRemove,
+  rangeBeforeRemoveAllChildren,
   rangeBeforeReplaceData,
   rangeAfterSplitText,
 } from "./range.js";
@@ -1239,10 +1240,8 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     const rawIds = Array.from(dom.childIds(this._id));
     const observed = hasChildListObserver(this._id);
     const transientlyObserved = hasSubtreeObserver(this._id);
-    if (hasLiveRanges()) {
-      for (const cid of rawIds) {
-        rangeBeforeRemove(this, 0, subtreeHasCachedWrapper(cid) ? nodeFor(cid) : null);
-      }
+    if (rawIds.length > 0 && hasLiveRanges()) {
+      rangeBeforeRemoveAllChildren(this, rawIds.length);
     }
     for (const cid of rawIds) {
       removedIds.push(cid);
@@ -1714,6 +1713,9 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (tracksRanges) {
       refIndex = refChild ? nodeIndexOf(refChild) : dom.childCount(this._id);
     }
+    if (oldParent && insertBeforeOldIndex >= 0) {
+      rangeBeforeRemove(oldParent, insertBeforeOldIndex, newChild);
+    }
     try {
       const curParent = dom.parentId(newId);
       if (curParent === this._id) {
@@ -1721,9 +1723,6 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         dom.removeNode(newId);
       }
     } catch {}
-    if (oldParent && insertBeforeOldIndex >= 0) {
-      rangeBeforeRemove(oldParent, insertBeforeOldIndex, newChild);
-    }
     dom.insertBeforeNode(this._id, newId, refId);
     bumpMutationSeq(undefined, true);
     {
