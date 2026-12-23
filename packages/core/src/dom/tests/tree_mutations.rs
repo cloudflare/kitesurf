@@ -542,3 +542,375 @@ fn clear_children_flags_iframes_and_retired() {
         .clear_children(retired_parent, true, false, false)
         .is_empty());
 }
+
+fn replace_parity_case(
+    html: &str,
+    css: Option<&str>,
+    setup: impl Fn(&DomHandle) -> (i32, u32, u32),
+) {
+    let mut snapshots = Vec::new();
+    for via_handle in [false, true] {
+        let dom = parity_document(html, css);
+        let (parent_ext, new_ext, old_ext) = setup(&dom);
+        dom.resolve_layout();
+        let ids = candidate_ids(&dom);
+        let new = dom.resolve_node_id(new_ext).expect("new child is live");
+        let old = dom.resolve_node_id(old_ext).expect("old child is live");
+        let parent = if parent_ext >= 0 {
+            dom.resolve_node_id(u32::try_from(parent_ext).expect("parent id is non-negative"))
+                .expect("parent is live")
+        } else {
+            let cell = dom.doc_for_test();
+            let doc = cell.borrow();
+            doc.links(old)
+                .and_then(|links| links.parent)
+                .expect("old child has a parent")
+        };
+        let (damage, has_changes, order) = {
+            if via_handle {
+                let _ =
+                    dom.replace_child_in_parent(parent_ext, new_ext, old_ext, true, true, false);
+                let cell = dom.doc_for_test();
+                let mut doc = cell.borrow_mut();
+                let outcome = (
+                    doc.damage(),
+                    doc.child_changes().is_some(),
+                    doc.children(parent),
+                );
+                doc.resolve_layout(0.0);
+                outcome
+            } else {
+                let cell = dom.doc_for_test();
+                let mut doc = cell.borrow_mut();
+                if new != old {
+                    doc.insert_before(old, new);
+                    doc.detach_node(old);
+                }
+                let outcome = (
+                    doc.damage(),
+                    doc.child_changes().is_some(),
+                    doc.children(parent),
+                );
+                doc.resolve_layout(0.0);
+                outcome
+            }
+        };
+        snapshots.push((damage, has_changes, order, snapshot(&dom, &ids)));
+    }
+    assert_eq!(snapshots[0].0, snapshots[1].0, "damage");
+    assert_eq!(snapshots[0].1, snapshots[1].1, "child_changes presence");
+    assert_eq!(snapshots[0].2, snapshots[1].2, "child order");
+    assert_eq!(snapshots[0].3, snapshots[1].3, "snapshot");
+}
+
+#[test]
+fn replace_child_in_parent_matches_insert_before_plus_detach_parity() {
+    let html = r#"<!DOCTYPE html><html><body style="margin:0"><div id="container"><p id="row1" class="row">one</p><p id="row2" class="row">two</p><p id="row3" class="row">three</p><p id="row4" class="row">four</p></div><div id="other"><span id="moved">m</span></div></body></html>"#;
+    let css = "#container { width: 200px } #container > .row:first-child { color: rgb(1, 2, 3) } #container > .row:nth-child(2) { margin-left: 9px } #container > .row + .row { padding-left: 4px } #container:has(#row-new) { color: rgb(4, 5, 6) }";
+
+    let fresh = |dom: &DomHandle| {
+        let container = crate::test_support::query_selector_id(dom, "#container");
+        let old = crate::test_support::query_selector_id(dom, "#row2");
+        let new = dom.create_element("p");
+        assert!(dom.set_attribute(new, "id", "row-new"));
+        assert!(dom.set_attribute(new, "class", "row"));
+        (container as i32, new, old)
+    };
+    replace_parity_case(html, Some(css), fresh);
+
+    replace_parity_case(html, Some(css), |dom| {
+        let container = crate::test_support::query_selector_id(dom, "#container");
+        let old = crate::test_support::query_selector_id(dom, "#row2");
+        let next = crate::test_support::query_selector_id(dom, "#row3");
+        (container as i32, next, old)
+    });
+
+    replace_parity_case(html, Some(css), |dom| {
+        let container = crate::test_support::query_selector_id(dom, "#container");
+        let old = crate::test_support::query_selector_id(dom, "#row2");
+        let prev = crate::test_support::query_selector_id(dom, "#row1");
+        (container as i32, prev, old)
+    });
+
+    replace_parity_case(html, Some(css), |dom| {
+        let container = crate::test_support::query_selector_id(dom, "#container");
+        let old = crate::test_support::query_selector_id(dom, "#row2");
+        let moved = crate::test_support::query_selector_id(dom, "#moved");
+        (container as i32, moved, old)
+    });
+
+    replace_parity_case(html, Some(css), |dom| {
+        let container = crate::test_support::query_selector_id(dom, "#container");
+        let old = crate::test_support::query_selector_id(dom, "#row2");
+        (container as i32, old, old)
+    });
+
+    replace_parity_case(html, Some(css), |dom| {
+        let container = crate::test_support::query_selector_id(dom, "#container");
+        let old = dom.create_text_node("old");
+        let left = dom.create_text_node("left");
+        let right = dom.create_text_node("right");
+        assert!(dom.append_child_node(container, left));
+        assert!(dom.append_child_node(container, old));
+        assert!(dom.append_child_node(container, right));
+        let new = dom.create_text_node("new");
+        (container as i32, new, old)
+    });
+
+    replace_parity_case(html, Some(css), |dom| {
+        let container = crate::test_support::query_selector_id(dom, "#container");
+        let old = crate::test_support::query_selector_id(dom, "#row2");
+        let new = dom.create_element("p");
+        assert!(dom.set_attribute(new, "id", "row-new"));
+        assert!(dom.set_attribute(new, "class", "row"));
+        (container as i32, new, old)
+    });
+
+    replace_parity_case(html, Some(css), |dom| {
+        let old = crate::test_support::query_selector_id(dom, "#row2");
+        let new = dom.create_element("p");
+        assert!(dom.set_attribute(new, "id", "row-new"));
+        assert!(dom.set_attribute(new, "class", "row"));
+        (-1, new, old)
+    });
+}
+
+#[test]
+fn replace_child_in_parent_flags_and_fallbacks() {
+    const HAS_NAMES: u32 = 1;
+    const HAS_RESOURCES: u32 = 2;
+    const WAS_MOVED: u32 = 4;
+    const IN_DETACHED_PARENT: u32 = 8;
+    const OLD_HAS_NAMES: u32 = 16;
+    const OLD_IN_DETACHED_PARENT: u32 = 32;
+    let dom = DomHandle::new("<body></body>", "https://example.test/");
+    let body = id(&dom, "body");
+    let parent = dom.create_element("div");
+    assert!(dom.append_child_node(body, parent));
+
+    let old = dom.create_element("span");
+    assert!(dom.set_attribute(old, "id", "old-name"));
+    assert!(dom.append_child_node(parent, old));
+    let named_new = dom.create_element("span");
+    assert!(dom.set_attribute(named_new, "id", "new-name"));
+    let packed = dom.replace_child_in_parent(parent as i32, named_new, old, true, true, false);
+    assert_eq!(
+        packed,
+        f64::from(HAS_NAMES | OLD_HAS_NAMES),
+        "fresh named child replaces named old"
+    );
+    assert_eq!(dom.child_ids(parent), vec![named_new]);
+
+    let plain_old = dom.create_element("span");
+    assert!(dom.append_child_node(parent, plain_old));
+    let script = dom.create_element("script");
+    let packed = dom.replace_child_in_parent(parent as i32, script, plain_old, true, true, false);
+    assert_eq!(
+        packed,
+        f64::from(HAS_RESOURCES),
+        "fresh script has resources"
+    );
+    assert_eq!(dom.child_ids(parent), vec![named_new, script]);
+
+    let other = dom.create_element("div");
+    assert!(dom.append_child_node(body, other));
+    let moved = dom.create_element("em");
+    assert!(dom.append_child_node(other, moved));
+    let old_plain = dom.create_element("i");
+    assert!(dom.append_child_node(parent, old_plain));
+    let expected_field = u64::from(other) + 1;
+    let packed = dom.replace_child_in_parent(parent as i32, moved, old_plain, true, true, false);
+    assert_eq!(
+        packed as u64,
+        (expected_field << 6) | u64::from(WAS_MOVED),
+        "cross-parent move reports old parent field and move flag"
+    );
+    assert_eq!(dom.child_ids(parent), vec![named_new, script, moved]);
+    assert!(dom.child_ids(other).is_empty());
+
+    let intra = dom.create_element("b");
+    assert!(dom.append_child_node(parent, intra));
+    let packed = dom.replace_child_in_parent(parent as i32, moved, intra, true, true, false);
+    assert_eq!(
+        packed as u64,
+        ((u64::from(parent) + 1) << 6) | u64::from(WAS_MOVED),
+        "intra-parent move reports explicit parent field"
+    );
+    assert_eq!(dom.child_ids(parent), vec![named_new, script, moved]);
+
+    let detached_parent = dom.create_element("section");
+    let detached_new = dom.create_element("u");
+    assert!(dom.append_child_node(detached_parent, detached_new));
+    let target_old = dom.create_element("s");
+    assert!(dom.append_child_node(parent, target_old));
+    let packed =
+        dom.replace_child_in_parent(parent as i32, detached_new, target_old, true, true, true);
+    assert_eq!(
+        packed as u64,
+        ((u64::from(detached_parent) + 1) << 6) | u64::from(WAS_MOVED | IN_DETACHED_PARENT),
+        "move out of detached parent reports detached flag"
+    );
+    assert_eq!(
+        dom.child_ids(parent),
+        vec![named_new, script, moved, detached_new]
+    );
+
+    let detached_target = dom.create_element("div");
+    let detached_old = dom.create_element("span");
+    assert!(dom.append_child_node(detached_target, detached_old));
+    let fresh = dom.create_element("span");
+    let packed = dom.replace_child_in_parent(
+        detached_target as i32,
+        fresh,
+        detached_old,
+        true,
+        true,
+        true,
+    );
+    assert_eq!(
+        packed,
+        f64::from(OLD_IN_DETACHED_PARENT),
+        "replacement inside detached parent reports old detached flag"
+    );
+    assert_eq!(dom.child_ids(detached_target), vec![fresh]);
+
+    let self_parent = dom.create_element("div");
+    assert!(dom.append_child_node(body, self_parent));
+    let self_child = dom.create_element("p");
+    assert!(dom.append_child_node(self_parent, self_child));
+    let packed = dom.replace_child_in_parent(-1, self_child, self_child, true, true, false);
+    assert_eq!(
+        packed,
+        f64::from(WAS_MOVED),
+        "self replaceWith keeps move flag"
+    );
+    assert_eq!(dom.child_ids(self_parent), vec![self_child]);
+
+    let discovered_old = dom.create_element("p");
+    assert!(dom.append_child_node(self_parent, discovered_old));
+    let discovered_new = dom.create_element("p");
+    let packed = dom.replace_child_in_parent(-1, discovered_new, discovered_old, true, true, false);
+    assert_eq!(packed, 0.0, "replaceWith discovery with fresh child");
+    assert_eq!(dom.child_ids(self_parent), vec![self_child, discovered_new]);
+
+    let detached_old = dom.create_element("p");
+    let detached_new = dom.create_element("p");
+    assert_eq!(
+        dom.replace_child_in_parent(-1, detached_new, detached_old, true, true, false),
+        -2.0,
+        "replaceWith on detached old child reports no parent"
+    );
+
+    let ancestor_old = dom.create_element("p");
+    assert!(dom.append_child_node(self_parent, ancestor_old));
+    let before_children = dom.child_ids(self_parent);
+    assert_eq!(
+        dom.replace_child_in_parent(self_parent as i32, body, ancestor_old, true, true, false),
+        -1.0,
+        "ancestor new child falls back"
+    );
+    assert_eq!(dom.child_ids(self_parent), before_children);
+    assert_eq!(
+        dom.replace_child_in_parent(
+            self_parent as i32,
+            self_parent,
+            ancestor_old,
+            true,
+            true,
+            false
+        ),
+        -1.0,
+        "parent as new child falls back"
+    );
+    assert_eq!(dom.child_ids(self_parent), before_children);
+
+    let non_child = dom.create_element("p");
+    assert_eq!(
+        dom.replace_child_in_parent(
+            self_parent as i32,
+            detached_new,
+            non_child,
+            true,
+            true,
+            false
+        ),
+        -1.0,
+        "non-child old child falls back"
+    );
+    assert_eq!(dom.child_ids(self_parent), before_children);
+
+    let with_iframe = dom.create_element("div");
+    let iframe = dom.create_element("iframe");
+    assert!(dom.append_child_node(with_iframe, iframe));
+    assert!(dom.append_child_node(self_parent, with_iframe));
+    let after_iframe = dom.child_ids(self_parent);
+    assert_eq!(
+        dom.replace_child_in_parent(
+            self_parent as i32,
+            detached_new,
+            with_iframe,
+            true,
+            true,
+            false
+        ),
+        -1.0,
+        "old child with iframe falls back"
+    );
+    assert_eq!(dom.child_ids(self_parent), after_iframe);
+    assert_eq!(dom.child_ids(with_iframe), vec![iframe]);
+
+    let root_old = id(&dom, "html");
+    assert_eq!(
+        dom.replace_child_in_parent(-1, detached_new, root_old, true, true, false),
+        -1.0,
+        "replaceWith under document falls back"
+    );
+    {
+        let cell = dom.doc_for_test();
+        let doc = cell.borrow();
+        let old_id = dom.resolve_node_id(root_old).expect("html handle resolves");
+        let root_parent = doc
+            .links(old_id)
+            .and_then(|links| links.parent)
+            .expect("html has parent");
+        assert!(doc.children(root_parent).contains(&old_id));
+    }
+
+    let body_old = id(&dom, "body");
+    assert_eq!(
+        dom.replace_child_in_parent(-1, detached_new, body_old, true, true, false),
+        -1.0,
+        "replaceWith under documentElement falls back"
+    );
+    {
+        let cell = dom.doc_for_test();
+        let doc = cell.borrow();
+        let old_id = dom.resolve_node_id(body_old).expect("body handle resolves");
+        let html_id = doc
+            .links(old_id)
+            .and_then(|links| links.parent)
+            .expect("body has parent");
+        assert!(doc.children(html_id).contains(&old_id));
+    }
+
+    let template = dom.create_element("template");
+    assert!(dom.append_child_node(body, template));
+    let template_old = dom.create_element("span");
+    assert!(dom.append_child_node(template, template_old));
+    assert_eq!(
+        dom.replace_child_in_parent(-1, detached_new, template_old, true, true, false),
+        -1.0,
+        "replaceWith under template falls back"
+    );
+    assert_eq!(dom.child_ids(template), vec![template_old]);
+
+    let retired = dom.create_element("span");
+    assert!(dom.drop_node(retired));
+    let before_retired = dom.child_ids(self_parent);
+    assert_eq!(
+        dom.replace_child_in_parent(self_parent as i32, detached_new, retired, true, true, false),
+        -1.0,
+        "retired old handle falls back"
+    );
+    assert_eq!(dom.child_ids(self_parent), before_retired);
+}

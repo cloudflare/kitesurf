@@ -440,6 +440,10 @@ fn can_have_children(doc: &Document, node: NodeId) -> bool {
 const INSERT_FALLBACK: f64 = -1.0;
 const INSERT_FLAG_WAS_MOVED: u32 = 4;
 const INSERT_FLAG_IN_DETACHED_PARENT: u32 = 8;
+const REPLACE_FALLBACK: f64 = -1.0;
+const REPLACE_NO_PARENT: f64 = -2.0;
+const REPLACE_FLAG_OLD_HAS_NAMES: u32 = 16;
+const REPLACE_FLAG_OLD_IN_DETACHED_PARENT: u32 = 32;
 const REMOVE_FALLBACK: i32 = -1;
 
 fn is_inclusive_ancestor_node(doc: &Document, ancestor: NodeId, mut cur: NodeId) -> bool {
@@ -1131,14 +1135,138 @@ impl DomHandle {
             Err(_) => return false,
         };
         if doc.links(new_child_id).is_none() || doc.links(old_child_id).is_none() {
+            drop(doc);
             return false;
         }
-        if new_child_id != old_child_id {
-            doc.insert_before(old_child_id, new_child_id);
-            doc.detach_node(old_child_id);
-        }
-        self.layout_dirty.set(true);
+        let parent = doc
+            .links(old_child_id)
+            .and_then(|links| links.parent)
+            .unwrap_or(old_child_id);
+        self.replace_child_inner(&mut doc, parent, new_child_id, old_child_id);
+        drop(doc);
         true
+    }
+
+    /// Replaces `old_child_id` under `parent_id` (or its parent when negative) and packs
+    /// `(old_parent_field << 6) | flags` into an exact f64, or a negative code without mutating.
+    #[wasm_bindgen(js_name = "replaceChildInParent")]
+    pub fn replace_child_in_parent(
+        &self,
+        parent_id: i32,
+        new_child_id: u32,
+        old_child_id: u32,
+        want_new_content: bool,
+        want_old_content: bool,
+        check_detached: bool,
+    ) -> f64 {
+        let (Some(new_child), Some(old_child)) = (
+            self.resolve_node_id(new_child_id),
+            self.resolve_node_id(old_child_id),
+        ) else {
+            return REPLACE_FALLBACK;
+        };
+        let explicit_ext = u32::try_from(parent_id).ok();
+        let explicit_parent = match explicit_ext {
+            Some(ext) => match self.resolve_node_id(ext) {
+                Some(parent) => Some(parent),
+                None => return REPLACE_FALLBACK,
+            },
+            None => None,
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return REPLACE_FALLBACK,
+        };
+        let Some(new_links) = doc.links(new_child).copied() else {
+            drop(doc);
+            return REPLACE_FALLBACK;
+        };
+        let Some(old_links) = doc.links(old_child).copied() else {
+            drop(doc);
+            return REPLACE_FALLBACK;
+        };
+        let parent = match explicit_parent {
+            Some(parent) => {
+                if old_links.parent != Some(parent) || !can_have_children(&doc, parent) {
+                    drop(doc);
+                    return REPLACE_FALLBACK;
+                }
+                parent
+            }
+            None => {
+                let Some(parent) = old_links.parent else {
+                    drop(doc);
+                    return REPLACE_NO_PARENT;
+                };
+                let is_plain_element = doc
+                    .element(parent)
+                    .is_some_and(|el| !(el.ns.is_html() && &*el.local_name == "template"));
+                let under_root =
+                    doc.links(parent).and_then(|links| links.parent) == Some(doc.root());
+                if !is_plain_element || under_root {
+                    drop(doc);
+                    return REPLACE_FALLBACK;
+                }
+                parent
+            }
+        };
+        if matches!(new_links.kind, NodeKind::Document | NodeKind::ShadowRoot) {
+            drop(doc);
+            return REPLACE_FALLBACK;
+        }
+        let is_leaf =
+            new_links.first_child().is_none() && doc.attached_shadow_root_id(new_child).is_none();
+        let is_self_replace = new_child == old_child;
+        if parent == new_child || (!is_leaf && is_inclusive_ancestor_node(&doc, new_child, parent))
+        {
+            drop(doc);
+            return REPLACE_FALLBACK;
+        }
+        let old_content = if want_old_content {
+            crate::dom::tree::subtree_content_of(&doc, old_child, false)
+        } else {
+            0
+        };
+        if !is_self_replace
+            && want_old_content
+            && (old_content & crate::dom::tree::HAS_RESOURCES) != 0
+        {
+            drop(doc);
+            return REPLACE_FALLBACK;
+        }
+        let old_parent = new_links.parent;
+        let was_moved = old_parent.is_some();
+        let in_detached_parent =
+            check_detached && old_parent.is_some_and(|old| !doc.is_in_document(old));
+        let old_in_detached_parent =
+            !is_self_replace && check_detached && !doc.is_in_document(parent);
+        self.replace_child_inner(&mut doc, parent, new_child, old_child);
+        let new_content = if want_new_content {
+            crate::dom::tree::subtree_content_of(&doc, new_child, !was_moved)
+        } else {
+            0
+        };
+        drop(doc);
+        let mut flags = new_content;
+        if was_moved {
+            flags |= INSERT_FLAG_WAS_MOVED;
+        }
+        if in_detached_parent {
+            flags |= INSERT_FLAG_IN_DETACHED_PARENT;
+        }
+        if !is_self_replace && (old_content & 1) != 0 {
+            flags |= REPLACE_FLAG_OLD_HAS_NAMES;
+        }
+        if old_in_detached_parent {
+            flags |= REPLACE_FLAG_OLD_IN_DETACHED_PARENT;
+        }
+        let old_parent_field: u64 = match (old_parent, explicit_ext) {
+            (None, _) => 0,
+            (Some(old), None) if old == parent => 0,
+            (Some(old), Some(ext)) if old == parent => u64::from(ext) + 1,
+            (Some(old), _) => u64::from(self.external_node_id(old)) + 1,
+        };
+        ((old_parent_field << 6) | u64::from(flags)) as f64
     }
 
     #[wasm_bindgen(js_name = "setNodeText")]
@@ -1211,6 +1339,21 @@ impl DomHandle {
 }
 
 impl DomHandle {
+    fn replace_child_inner(
+        &self,
+        doc: &mut WaveDoc,
+        parent: NodeId,
+        new_child: NodeId,
+        old_child: NodeId,
+    ) {
+        if new_child == old_child {
+            self.layout_dirty.set(true);
+        } else {
+            self.link_child_inner(doc, parent, new_child, Some(old_child));
+            self.detach_node_inner(doc, old_child);
+        }
+    }
+
     fn link_child_inner(
         &self,
         doc: &mut WaveDoc,

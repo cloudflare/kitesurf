@@ -456,6 +456,65 @@ it("attribute writes under a childList observer do not read the old value", () =
   expect(callsOf(() => row.setAttribute("title", "x"))).toBeLessThanOrEqual(1);
 });
 
+it("replaceChild and replaceWith take one core call", () => {
+  let list = openList(4);
+  let rows = wrapRows(list);
+  let fresh = make("li");
+  expect(callsOf(() => list.replaceChild(fresh, rows[0]))).toBeLessThanOrEqual(1);
+
+  list = openList(4);
+  rows = wrapRows(list);
+  expect(callsOf(() => list.replaceChild(make("li"), rows[0]))).toBeLessThanOrEqual(2);
+
+  list = openList(4);
+  rows = wrapRows(list);
+  fresh = make("li");
+  expect(callsOf(() => rows[1].replaceWith(fresh))).toBeLessThanOrEqual(1);
+
+  list = openList(4);
+  rows = wrapRows(list);
+  expect(callsOf(() => rows[1].replaceWith(make("li")))).toBeLessThanOrEqual(2);
+
+  list = openList(4);
+  rows = wrapRows(list);
+  expect(callsOf(() => list.replaceChild(rows[2], rows[1]))).toBeLessThanOrEqual(1);
+
+  list = openList(4);
+  rows = wrapRows(list);
+  expect(callsOf(() => list.replaceChild(rows[0], rows[1]))).toBeLessThanOrEqual(1);
+
+  list = openList(4);
+  rows = wrapRows(list);
+  expect(callsOf(() => rows[0].replaceWith(rows[0]))).toBeLessThanOrEqual(1);
+
+  fresh = make("li");
+  const detached = make("li");
+  expect(callsOf(() => detached.replaceWith(fresh))).toBeLessThanOrEqual(1);
+});
+
+it("replaceChild under an attributes observer keeps the unobserved cost", () => {
+  const list = openList(4);
+  const rows = wrapRows(list);
+  const fresh = make("li");
+  observeBody({ attributes: true, subtree: true });
+  expect(callsOf(() => list.replaceChild(fresh, rows[0]))).toBeLessThanOrEqual(1);
+});
+
+it("replaceChild under a childList subtree observer costs at most five calls", () => {
+  const list = openList(4);
+  const rows = wrapRows(list);
+  const fresh = make("li");
+  observeBody({ childList: true, subtree: true });
+  expect(callsOf(() => list.replaceChild(fresh, rows[0]))).toBeLessThanOrEqual(5);
+  const records = observer?.takeRecords() ?? [];
+  expect(records.length).toBe(1);
+  expect(records[0].target).toBe(list);
+  expect(Array.from(records[0].addedNodes)).toEqual([fresh]);
+  expect(Array.from(records[0].removedNodes)).toEqual([rows[0]]);
+  expect(records[0].previousSibling).toBeNull();
+  expect(records[0].nextSibling).toBe(rows[1]);
+});
+
 it.each(cases)("%s costs each row the same in a longer list", (_name, callsPerRow, prepare) => {
   const small = measure(prepare, SMALL);
   const large = measure(prepare, LARGE);
