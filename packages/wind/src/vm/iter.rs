@@ -366,22 +366,10 @@ pub(super) fn take_yielded(vm: &mut Vm, payload: u32) -> Value {
     let Some(mut data) = vm.heap.generators.get_raw_mut_storing(payload, Value::UNDEFINED) else { return Value::UNDEFINED; };
     data.extra.as_deref_mut().map(|e| core::mem::take(&mut e.yielded)).unwrap_or_default()
 }
-fn is_default_function_proto(vm: &mut Vm, closure: ObjectId, proto_id: ObjectId) -> bool {
-    let header = vm.heap.header(proto_id);
-    if header.shape == ShapeId::DICT || header.proto != vm.intrinsics.object_proto { return false; }
-    let atom = vm.atoms.intern("constructor");
-    let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) else { return false; };
-    !slot.flags.is_accessor() && property::read_own_slot(vm, proto_id, header, slot.offset).as_object() == Some(closure)
-}
 fn generator_object_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId) -> Result<Option<ObjectId>, JsError> {
     let shared = { let a = vm.atoms.intern(GENERATOR_PROTO_GLOBAL); vm.global_binding(a).and_then(|b| b.value.as_object()) };
     let value = property::get_property(vm, host, Value::from_object(closure), vm.atom_prototype)?;
-    let Some(proto_id) = value.as_object() else { return Ok(shared); };
-    if let Some(shared_id) = shared && proto_id != shared_id && is_default_function_proto(vm, closure, proto_id) {
-        let mut header = vm.heap.header(proto_id); header.proto = Some(shared_id);
-        vm.heap.set_header(proto_id, &header); vm.heap.shapes.bump_proto_for_object(proto_id);
-    }
-    Ok(Some(proto_id))
+    Ok(value.as_object().or(shared))
 }
 pub(super) fn create_generator(vm: &mut Vm, closure: ObjectId, argc: u16, meta: GenMeta, state: GeneratorState, regs: &[Value], proto_override: Option<ObjectId>) -> Result<Value, JsError> {
     let cold = !meta.yielded.is_undefined() || !meta.delegate.is_undefined() || !meta.next.is_undefined();
@@ -414,11 +402,7 @@ fn patch_generator_proto(vm: &mut Vm, gen_id: ObjectId, proto: Option<ObjectId>)
 fn async_generator_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId) -> Option<ObjectId> {
     let shared = hidden_global(vm, HIDDEN_ASYNC_PROTO).and_then(Value::as_object);
     let own = property::get_property(vm, host, Value::from_object(closure), vm.atom_prototype).ok().and_then(Value::as_object);
-    let Some(proto_id) = own else { return shared; };
-    if let Some(shared) = shared { let mut h = vm.heap.header(proto_id);
-        if h.proto == vm.intrinsics.object_proto { h.proto = Some(shared); vm.heap.set_header(proto_id, &h); vm.heap.shapes.bump_proto_for_object(proto_id); }
-    }
-    own
+    own.or(shared)
 }
 fn create_generator_for_call(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId, argc: u16, meta: GenMeta, state: GeneratorState, regs: &[Value]) -> Result<Value, JsError> {
     let header = vm.heap.header(closure);
