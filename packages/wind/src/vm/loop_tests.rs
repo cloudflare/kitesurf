@@ -13,7 +13,7 @@ fn a_loop_takes_exactly_the_steps_of_its_budget() {
         let finished = engine.eval_script(&source).is_ok();
         (finished, engine.realm().vm.fuel)
     };
-    for rounds in [1, 2, 7, 8, 9, 40] {
+    for rounds in [1, 2, 7, 8, 9, 40, 64, 130] {
         let budget = u64::from(rounds) + 1;
         assert_eq!(run(budget, rounds), (true, 1), "{rounds} rounds");
         assert_eq!(run(budget - 1, rounds), (false, 0), "{rounds} rounds");
@@ -123,12 +123,66 @@ fn checks_of_a_loop_meet_the_threshold_exactly() {
         let mut count = 0;
         while count < threshold {
             count += back_edges.left;
-            assert_eq!(back_edges.advance(0), count);
+            assert_eq!(back_edges.advance(0, 0, 1 << 20), count);
         }
         assert_eq!(count, threshold);
     }
     let mut back_edges = BackEdges::new(100);
-    assert_eq!(back_edges.advance(0), 1);
-    assert_eq!(back_edges.advance(back_edges.left - 1), 2);
-    assert_eq!(back_edges.advance(back_edges.left - 3), 5);
+    assert_eq!(back_edges.advance(0, 0, 1 << 20), 1);
+    assert_eq!(back_edges.advance(back_edges.left - 1, 0, 1 << 20), 2);
+    assert_eq!(back_edges.advance(back_edges.left - 3, 0, 1 << 20), 5);
+}
+
+/// A quiet loop doubles the check distance up to the cap, and large heap growth or a drop in
+/// live bytes after collection keeps the distance within safe bounds without underflowing.
+#[test]
+fn check_distance_grows_for_quiet_loops_and_shrinks_on_growth() {
+    let mb = 1usize << 20;
+    let mut back_edges = BackEdges::new(4096);
+    assert_eq!(back_edges.left, 1);
+    assert_eq!(back_edges.advance(0, mb, 4 * mb), 1);
+    assert_eq!(back_edges.left, 8);
+    for (expected_count, expected_left) in [(9, 16), (25, 32), (57, 64), (121, 64)] {
+        assert_eq!(back_edges.advance(0, mb, 4 * mb), expected_count);
+        assert_eq!(back_edges.left, expected_left);
+    }
+    assert_eq!(back_edges.advance(0, 2 * mb, 4 * mb), 185);
+    assert_eq!(back_edges.left, 16);
+    assert_eq!(back_edges.advance(0, 4 * mb, 4 * mb), 201);
+    assert_eq!(back_edges.left, 1);
+    back_edges.note_live(mb);
+    assert_eq!(back_edges.advance(0, mb, 4 * mb), 202);
+    assert_eq!(back_edges.left, 2);
+    assert_eq!(back_edges.advance(0, mb / 2, 4 * mb), 204);
+    assert_eq!(back_edges.left, 4);
+    back_edges.note_live(4 * mb);
+    assert_eq!(back_edges.advance(0, 4 * mb, 4 * mb), 208);
+    assert_eq!(back_edges.left, 4);
+}
+
+/// A quiet loop stretches the check distance, but a following loop that copies a large array
+/// must still trigger collections instead of letting garbage pile up past the threshold.
+#[test]
+fn allocating_loop_after_quiet_loop_still_collects() {
+    let rounds = if cfg!(feature = "gc_zeal") { 8 } else { 120 };
+    let mut engine = crate::Engine::new().expect("engine");
+    let source = format!(
+        "const big = [];
+        for (let i = 0; i < 50000; i++) big[i] = i + 0.5;
+        let sum = 0;
+        for (let i = 0; i < {rounds}; i++) {{
+            const copy = [...big];
+            copy[0] = i;
+            sum += copy[1];
+        }}
+        sum"
+    );
+    let actual = engine.eval_script(&source).expect("script");
+    assert_eq!(actual, format!("{}", rounds * 3 / 2));
+    let live = engine.realm().vm.heap.live_bytes();
+    let collections = engine.realm().vm.heap.gc_count();
+    assert!(live < 8 << 20, "{live} bytes are live");
+    if !cfg!(feature = "gc_zeal") {
+        assert!(collections >= 10, "only {collections} collections");
+    }
 }
