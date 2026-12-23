@@ -10,7 +10,7 @@ use crate::builtins::{Host, R, arg, make_array, make_array_owned, with_roots};
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
-use crate::vm::name_lists::{own_shape_keys, plain_assign_count};
+use crate::vm::name_lists::{find_own_keys, insert_own_keys, own_shape_keys, plain_assign_count};
 use crate::vm::property::read_own_slot;
 use crate::vm::{Vm, array_from_values, atom_key_value, get_own_property_desc, new_array, plain_object};
 
@@ -20,6 +20,41 @@ use super::imp::{
 
 #[cfg(test)]
 mod fast_tests;
+
+/// Copies the cached key array so callers can mutate their result without touching the cache,
+/// avoiding per-key atom resolution and hash lookups on every hit.
+pub(super) fn keys_fast(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
+    if let Some(id) = arg(args, 0).as_object()
+        && let Some(list) = copy_cached_keys(vm, id)
+    {
+        return Ok(list);
+    }
+    collect_kinds(vm, host, args, 0)
+}
+
+#[inline]
+fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Option<Value> {
+    if vm.global_object == Some(id) {
+        return None;
+    }
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary || header.elements.is_some() {
+        return None;
+    }
+    if header.shape == ShapeId::EMPTY {
+        return Some(new_array(vm, ElementsKind::Empty));
+    }
+    let (cached, elems) = find_own_keys(vm, header.shape)?;
+    let ElementsKind::PackedValues(names) = vm.heap.elements.get(elems)? else {
+        return None;
+    };
+    let copy = names.to_vec();
+    let base = vm.enter_roots();
+    vm.root_temp(Value::from_object(cached));
+    let out = new_array(vm, ElementsKind::PackedValues(copy));
+    vm.exit_roots(base);
+    Some(out)
+}
 
 /// Lists the enumerable string keys (`mode` 0), their values (1) or pairs of both (2), as
 /// `Object.keys`, `Object.values` and `Object.entries` do.
@@ -132,15 +167,31 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
         }
         return make_array_owned(vm, out).map(Some);
     }
+    if mode == 0 {
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys.iter() {
+            let name = atom_key_value(vm, key.atom);
+            if name.as_string().is_some_and(StringId::is_gc_managed) {
+                vm.root_temp(name);
+            }
+            out.push(name);
+        }
+        let copy = out.clone();
+        let result = new_array(vm, ElementsKind::PackedValues(out));
+        vm.root_temp(result);
+        let cached = new_array(vm, ElementsKind::PackedValues(copy));
+        if let Some(list_id) = cached.as_object()
+            && let Some(elements) = vm.heap.elements_of(list_id)
+        {
+            insert_own_keys(vm, header.shape, list_id, elements);
+        }
+        return Ok(Some(result));
+    }
     let mut out = Vec::with_capacity(keys.len());
     for key in keys.iter() {
         let name = atom_key_value(vm, key.atom);
         if name.as_string().is_some_and(StringId::is_gc_managed) {
             vm.root_temp(name);
-        }
-        if mode == 0 {
-            out.push(name);
-            continue;
         }
         let value = read_own_slot(vm, id, header, key.offset);
         let pair = new_array(vm, ElementsKind::PackedValues(vec![name, value]));

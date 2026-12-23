@@ -60,7 +60,9 @@ pub(super) fn to_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value)
     } else {
         crate::builtins::number::box_primitive(vm, host, value)?
     };
-    if let Some(id) = object.as_object() {
+    if let Some(id) = object.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::BoxedString
+    {
         boxed_string::store_characters(vm, id);
     }
     Ok(object)
@@ -694,10 +696,7 @@ pub(super) fn species_info(
     }
     let constructor_atom = Atom::CONSTRUCTOR;
     let mut ctor = get_property(vm, host, original, constructor_atom)?;
-    if crate::builtins::object::get_global(vm, "Array")
-        .is_some_and(|array| array.to_bits() == ctor.to_bits())
-        || is_foreign_array_constructor(vm, host, ctor)
-    {
+    if is_foreign_array_constructor(vm, host, ctor) {
         return Ok(Species::Array);
     }
     if ctor.is_object() {
@@ -707,7 +706,7 @@ pub(super) fn species_info(
             ctor = Value::UNDEFINED;
         }
     }
-    if ctor.is_undefined() {
+    if ctor.is_undefined() || is_construct_call(vm, ctor, super::array_ctor) {
         return Ok(Species::Array);
     }
     Ok(Species::Constructor(ctor))
@@ -721,23 +720,67 @@ fn is_foreign_array_constructor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value
     header.kind == ObjectKind::Host && host.host_is_array_constructor(vm, header.host_handle())
 }
 
+/// Replaces per-call lookups of `constructor`, `Symbol.species`, and `Symbol.isConcatSpreadable`
+/// with one epoch check of the cached plain-array protocol.
+#[inline]
+pub(super) fn array_protocol_intact(vm: &mut Vm) -> bool {
+    let Some(array_proto) = vm.intrinsics.array_proto else {
+        return false;
+    };
+    if crate::vm::name_lists::is_plain_array_proto(vm, array_proto) {
+        return true;
+    }
+    check_array_protocol(vm, array_proto)
+}
+
+#[inline(never)]
+fn check_array_protocol(vm: &mut Vm, array_proto: ObjectId) -> bool {
+    let Some(object_proto) = vm.intrinsics.object_proto else {
+        return false;
+    };
+    if vm.heap.proto_of(array_proto) != Some(object_proto)
+        || vm.heap.proto_of(object_proto).is_some()
+    {
+        return false;
+    }
+    let Some(ctor) = own_entry(vm, array_proto, Atom::CONSTRUCTOR) else {
+        return false;
+    };
+    if ctor.flags.is_accessor() || !is_construct_call(vm, ctor.value, super::array_ctor) {
+        return false;
+    }
+    let Some(ctor_id) = ctor.value.as_object() else {
+        return false;
+    };
+    let Some(species) = own_entry(vm, ctor_id, Atom::from_symbol(SYMBOL_SPECIES)) else {
+        return false;
+    };
+    if !species.flags.is_accessor()
+        || !is_construct_call(vm, species.value, super::array_species_getter)
+    {
+        return false;
+    }
+    let spreadable = Atom::from_symbol(super::SYMBOL_CONCAT_SPREADABLE);
+    if own_entry(vm, array_proto, spreadable).is_some()
+        || own_entry(vm, object_proto, spreadable).is_some()
+    {
+        return false;
+    }
+    crate::vm::name_lists::remember_plain_array_proto(vm, array_proto, ctor_id);
+    true
+}
+
 /// Whether `original` is an array that inherits its constructor, and that is still `Array`.
 /// Nearly every array is one, and finding that out takes a single lookup.
-pub(crate) fn makes_plain_arrays(vm: &Vm, original: Value) -> bool {
+pub(crate) fn makes_plain_arrays(vm: &mut Vm, original: Value) -> bool {
     let Some(id) = original.as_object() else {
         return false;
     };
     let header = vm.heap.header(id);
-    let Some(proto) = vm.intrinsics.array_proto else {
-        return false;
-    };
-    if header.shape != ShapeId::DENSE_ARRAY || header.proto != Some(proto) {
-        return false;
-    }
-    let inherited = own_entry(vm, proto, Atom::CONSTRUCTOR);
-    inherited.is_some_and(|entry| {
-        !entry.flags.is_accessor() && is_construct_call(vm, entry.value, super::array_ctor)
-    })
+    header.kind == ObjectKind::Array
+        && header.shape == ShapeId::DENSE_ARRAY
+        && header.proto == vm.intrinsics.array_proto
+        && array_protocol_intact(vm)
 }
 
 /// Constructs the custom species object when [`Species::Constructor`] is used,
