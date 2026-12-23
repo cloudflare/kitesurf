@@ -2,7 +2,6 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 //! Direct-to-heap JSON parsing and SWAR/SIMD-escaped JSON serialization.
-use memchr::memchr2;
 use crate::atom::{Atom, AtomTable};
 use crate::error::{ErrorKind, JsError};
 
@@ -143,17 +142,6 @@ fn scan_utf16_stop(units: &[u16]) -> usize {
     }
     offset
 }
-fn skip_string_raw(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut index = start;
-    while index < bytes.len() {
-        let at = index + memchr2(b'"', b'\\', &bytes[index..])?;
-        if bytes[at] == b'"' {
-            return Some(at + 1);
-        }
-        index = at + 2;
-    }
-    None
-}
 fn push_utf8_units(text: &str, out: &mut Vec<u16>) {
     for character in text.chars() {
         if (character as u32) <= 0x7F {
@@ -172,6 +160,32 @@ fn simple_escape(byte: u8) -> Option<u16> {
 }
 fn hex_value(byte: u8) -> Option<u16> {
     char::from(byte).to_digit(16).map(|value| value as u16)
+}
+#[rustfmt::skip]
+fn scan_number(input: &str, bytes: &[u8], start: usize) -> Result<usize, JsError> {
+    let mut pos = start;
+    if bytes.get(pos) == Some(&b'-') { pos += 1; }
+    match bytes.get(pos) {
+        Some(b'0') => {
+            pos += 1;
+            if matches!(bytes.get(pos), Some(b'0'..=b'9')) { return Err(fault(input, "Unexpected number", pos)); }
+        }
+        Some(b'1'..=b'9') => pos += 1,
+        _ => return Err(fault(input, "No number after minus sign", pos)),
+    }
+    while matches!(bytes.get(pos), Some(b'0'..=b'9')) { pos += 1; }
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        if !matches!(bytes.get(pos), Some(b'0'..=b'9')) { return Err(fault(input, "Unterminated fractional number", pos)); }
+        while matches!(bytes.get(pos), Some(b'0'..=b'9')) { pos += 1; }
+    }
+    if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+        pos += 1;
+        if matches!(bytes.get(pos), Some(b'+' | b'-')) { pos += 1; }
+        if !matches!(bytes.get(pos), Some(b'0'..=b'9')) { return Err(fault(input, "Exponent part is missing a number", pos)); }
+        while matches!(bytes.get(pos), Some(b'0'..=b'9')) { pos += 1; }
+    }
+    Ok(pos)
 }
 enum ParsedStr<'a> {
     Plain(&'a str),
@@ -213,15 +227,6 @@ impl<'a> Parser<'a> {
     #[inline]
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
-    }
-    #[inline]
-    fn digit_at(&self) -> bool {
-        matches!(self.bytes.get(self.pos), Some(b'0'..=b'9'))
-    }
-    fn consume_digits(&mut self) {
-        while self.digit_at() {
-            self.pos += 1;
-        }
     }
     fn parse_document(&mut self) -> Result<Value, JsError> {
         self.skip_ws();
@@ -364,73 +369,12 @@ impl<'a> Parser<'a> {
     }
     fn parse_number(&mut self) -> Result<Value, JsError> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        if self.peek() == Some(b'0') {
-            self.pos += 1;
-            if self.digit_at() {
-                return Err(fault(self.input, "Unexpected number", self.pos));
-            }
-        } else if self.digit_at() {
-            self.consume_digits();
-        } else {
-            return Err(fault(self.input, "No number after minus sign", self.pos));
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            if !self.digit_at() {
-                return Err(fault(
-                    self.input,
-                    "Unterminated fractional number",
-                    self.pos,
-                ));
-            }
-            self.consume_digits();
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !self.digit_at() {
-                return Err(fault(
-                    self.input,
-                    "Exponent part is missing a number",
-                    self.pos,
-                ));
-            }
-            self.consume_digits();
-        }
+        self.pos = scan_number(self.input, self.bytes, start)?;
         let text = &self.input[start..self.pos];
         fast_float2::parse::<f64, _>(text)
             .or_else(|_| text.parse::<f64>())
             .map(Value::from_number)
             .map_err(|_| fault(self.input, "No number after minus sign", start))
-    }
-    fn count_members(&self, start: usize) -> usize {
-        let bytes = self.bytes;
-        let (mut index, mut depth, mut count) = (start, 0usize, 1usize);
-        while index < bytes.len() {
-            match bytes[index] {
-                b'"' => index = skip_string_raw(bytes, index + 1).unwrap_or(bytes.len()),
-                b'{' | b'[' => {
-                    depth += 1;
-                    index += 1;
-                }
-                b'}' | b']' if depth == 0 => break,
-                b'}' | b']' => {
-                    depth -= 1;
-                    index += 1;
-                }
-                b',' if depth == 0 => {
-                    count += 1;
-                    index += 1;
-                }
-                _ => index += 1,
-            }
-        }
-        count
     }
     fn alloc_object(&mut self, class: SlabClass, compound: bool) -> ObjectId {
         let (kind, shape, proto) = if compound {
@@ -445,19 +389,46 @@ impl<'a> Parser<'a> {
         self.root_value(Value::from_object(id));
         id
     }
+    #[rustfmt::skip]
     fn parse_object(&mut self, depth: usize) -> Result<Value, JsError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(fault(self.input, "Too much nesting", self.pos));
-        }
+        if depth > MAX_JSON_DEPTH { return Err(fault(self.input, "Too much nesting", self.pos)); }
         self.pos += 1;
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(Value::from_object(
-                self.alloc_object(SlabClass::Class0, false),
-            ));
+            return Ok(Value::from_object(self.alloc_object(SlabClass::Class0, false)));
         }
-        let members = self.count_members(self.pos);
+        let mut entries: Vec<(Atom, Value, Option<String>)> = Vec::new();
+        let mut is_first = true;
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                let what = if is_first { "Expected property name or '}'" } else { "Expected double-quoted property name" };
+                return Err(fault(self.input, what, self.pos));
+            }
+            is_first = false;
+            let atom = self.parse_key_atom()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') { return Err(fault(self.input, "Expected ':' after property name", self.pos)); }
+            self.pos += 1;
+            self.skip_ws();
+            let start = self.pos;
+            let value = self.parse_value(depth)?;
+            let source = if self.sources.is_some() && !value.is_object() {
+                Some(self.input[start..self.pos].to_owned())
+            } else {
+                None
+            };
+            self.root_value(value);
+            entries.push((atom, value, source));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => { self.pos += 1; break; }
+                _ => return Err(fault(self.input, "Expected ',' or '}' after property value", self.pos)),
+            }
+        }
+        let members = entries.len();
         let use_dict = members > usize::from(MAX_SHAPE_PROPS);
         let (class, shape0) = if use_dict {
             (SlabClass::Class0, ShapeId::DICT)
@@ -474,33 +445,7 @@ impl<'a> Parser<'a> {
             header.aux = dict_raw;
             self.heap.set_header(id, &header);
         }
-        let mut is_first = true;
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                let what = if is_first {
-                    "Expected property name or '}'"
-                } else {
-                    "Expected double-quoted property name"
-                };
-                return Err(fault(self.input, what, self.pos));
-            }
-            is_first = false;
-            let atom = self.parse_key_atom()?;
-            let source_key = self.atoms.resolve(atom).unwrap_or("").to_owned();
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(fault(
-                    self.input,
-                    "Expected ':' after property name",
-                    self.pos,
-                ));
-            }
-            self.pos += 1;
-            self.skip_ws();
-            let start = self.pos;
-            let value = self.parse_value(depth)?;
-            self.record_source(id, source_key, value, start);
+        for (atom, value, source) in entries {
             if use_dict {
                 if let Some(mut dict) = self.heap.dicts.get_raw_mut(dict_raw) {
                     dict.insert(atom, PropertyFlags::DEFAULT, value, Value::UNDEFINED);
@@ -508,19 +453,10 @@ impl<'a> Parser<'a> {
             } else {
                 self.store_property(id, &mut header, &mut shape, atom, value, members);
             }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => {
-                    return Err(fault(
-                        self.input,
-                        "Expected ',' or '}' after property value",
-                        self.pos,
-                    ));
+            if let Some(source) = source {
+                let key = self.atoms.resolve(atom).unwrap_or("").to_owned();
+                if let Some(sources) = self.sources.as_deref_mut() {
+                    sources.record(id, key, value, source);
                 }
             }
         }
@@ -667,6 +603,83 @@ fn parse_impl(
     let result = parser.parse_document();
     parser.heap.roots.pop_frame(base);
     result
+}
+#[rustfmt::skip]
+struct Validator<'a> { input: &'a str, bytes: &'a [u8], pos: usize }
+#[rustfmt::skip]
+impl<'a> Validator<'a> {
+    #[inline]
+    fn peek(&self) -> Option<u8> { self.bytes.get(self.pos).copied() }
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) { self.pos += 1; }
+    }
+    fn validate_escape(&mut self) -> Result<(), JsError> {
+        self.pos += 1;
+        let escape = self.peek().ok_or_else(|| unexpected_token(self.input, self.pos))?;
+        if escape != b'u' {
+            if simple_escape(escape).is_none() { return Err(fault(self.input, "Bad escaped character", self.pos)); }
+            self.pos += 1;
+            return Ok(());
+        }
+        for _ in 0..4 {
+            self.pos += 1;
+            if self.peek().and_then(hex_value).is_none() { return Err(fault(self.input, "Bad Unicode escape", self.pos)); }
+        }
+        self.pos += 1;
+        Ok(())
+    }
+    fn validate_string(&mut self) -> Result<(), JsError> {
+        let start = self.pos + 1;
+        let at = start + scan_ascii_stop::<false>(&self.bytes[start..]);
+        match self.bytes.get(at) {
+            None => return Err(fault(self.input, "Unterminated string", at)),
+            Some(b'"') => { self.pos = at + 1; return Ok(()); }
+            Some(b'\\') => self.pos = at,
+            Some(_) => return Err(fault(self.input, "Bad control character in string literal", at)),
+        }
+        loop {
+            match self.peek() {
+                None => return Err(fault(self.input, "Unterminated string", self.pos)),
+                Some(b'"') => { self.pos += 1; return Ok(()); }
+                Some(b'\\') => self.validate_escape()?,
+                Some(0..=0x1F) => return Err(fault(self.input, "Bad control character in string literal", self.pos)),
+                Some(_) => { let run = scan_ascii_stop::<false>(&self.bytes[self.pos..]); self.pos += run; }
+            }
+        }
+    }
+    fn validate_literal(&mut self, literal: &[u8]) -> Result<(), JsError> {
+        let rest = self.bytes.get(self.pos..).unwrap_or_default();
+        if rest.starts_with(literal) { self.pos += literal.len(); return Ok(()); }
+        let same = rest.iter().zip(literal).take_while(|(a, b)| a == b);
+        Err(unexpected_token(self.input, self.pos + same.count()))
+    }
+    fn validate_value(&mut self) -> Result<(), JsError> {
+        let byte = self.peek().ok_or_else(|| unexpected_token(self.input, self.pos))?;
+        match byte {
+            b'{' | b'[' => Err(JsError::new(ErrorKind::SyntaxError, "JSON.rawJSON requires a primitive value")),
+            b'"' => self.validate_string(),
+            b't' => self.validate_literal(b"true"),
+            b'f' => self.validate_literal(b"false"),
+            b'n' => self.validate_literal(b"null"),
+            b'-' | b'0'..=b'9' => { self.pos = scan_number(self.input, self.bytes, self.pos)?; Ok(()) }
+            _ => Err(unexpected_token(self.input, self.pos)),
+        }
+    }
+}
+/// Checks that `input` is one JSON primitive with no leading or trailing whitespace.
+#[rustfmt::skip]
+pub(crate) fn validate_json_primitive(input: &str) -> Result<(), JsError> {
+    let trimmed = input.trim_matches(|character| matches!(character, ' ' | '\t' | '\n' | '\r'));
+    if input.is_empty() || trimmed != input { return Err(JsError::new(ErrorKind::SyntaxError, "invalid JSON.rawJSON text")); }
+    let bytes = input.as_bytes();
+    if matches!(bytes[0], b'{' | b'[') { return Err(JsError::new(ErrorKind::SyntaxError, "JSON.rawJSON requires a primitive value")); }
+    let mut validator = Validator { input, bytes, pos: 0 };
+    validator.validate_value()?;
+    validator.skip_ws();
+    if validator.pos != bytes.len() {
+        return Err(fault(input, "Unexpected non-whitespace character after JSON", validator.pos));
+    }
+    Ok(())
 }
 struct Ctx<'a> {
     heap: &'a Heap,
