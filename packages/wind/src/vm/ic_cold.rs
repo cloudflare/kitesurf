@@ -492,6 +492,7 @@ pub(crate) fn read_prop_ic(
     obj: Value,
     instr_pc: u32,
 ) -> OpResult {
+    super::call::store_pc(vm, instr_pc + 1);
     // Getters can read each other without a single call, and setters can assign to each other. All
     // that this needs is still in the registers of the instruction.
     vm.safe_point(host);
