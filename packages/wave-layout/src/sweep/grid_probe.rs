@@ -6,11 +6,10 @@ use super::grid::{Grid, ItemSize, ItemSizes, Refusal};
 use super::island::OldLayout;
 use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, ExclusionSpace};
-use crate::fc::grid::resolve_non_pct;
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentTree, LayoutCache};
 use crate::geometry::{LogicalSize, PhysicalRect, WritingMode};
-use crate::style_extract::{AlignValue, BoxStyle, LengthPctAuto};
+use crate::style_extract::{AlignValue, BoxStyle};
 use crate::{BoxId, LayoutEngine};
 use wave_dom::Document;
 use wave_text::TextContext;
@@ -191,10 +190,12 @@ pub fn grid_report(engine: &LayoutEngine, doc: &Document, text: &mut TextContext
         let inset_b = pb_top + pb_bottom;
         let content_w = rect.width - inset_i;
         let content_h = rect.height - inset_b;
-        let height = match s.height {
-            LengthPctAuto::Auto => stretched_by_parent(&old, id, s).then_some(content_h),
-            value if resolve_non_pct(value).is_some() => Some(content_h),
-            _ => None,
+        // A percentage height used the containing block's height, so the finished content
+        // height is the definite one it resolved to.
+        let height = if s.height.is_auto() {
+            stretched_by_parent(&old, id, s).then_some(content_h)
+        } else {
+            Some(content_h)
         };
         let mut fragments = FragmentTree::new();
         let mut cache = LayoutCache::new();

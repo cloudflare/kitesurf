@@ -26,7 +26,6 @@ pub(super) enum Refusal {
     Multicol,
     Subgrid,
     ContainerRatio,
-    ContainerHeight,
     ContainerLimits,
     ItemPosition,
     ItemDirection,
@@ -154,9 +153,6 @@ fn check(s: &BoxStyle) -> Result<(), Refusal> {
     }
     if s.aspect_ratio.is_some() {
         return Err(Refusal::ContainerRatio);
-    }
-    if !s.height.is_auto() && resolve_non_pct(s.height).is_none() {
-        return Err(Refusal::ContainerHeight);
     }
     if !s.min_height.is_auto() || !s.max_height.is_auto() {
         return Err(Refusal::ContainerLimits);
