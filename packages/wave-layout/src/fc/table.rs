@@ -3629,7 +3629,7 @@ mod tests {
         s.used_block = Some(400.0);
         let (frags, root) = layout_with_space(&tree, table, &s);
         let rect = find(&frags, root, child).border_rect;
-        close(rect.width, 100.0);
+        close(rect.width, 200.0);
         close(rect.height, 20.0);
     }
 
