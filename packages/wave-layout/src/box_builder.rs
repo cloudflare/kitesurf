@@ -2830,7 +2830,18 @@ pub fn sync_dirty_styles(
                     updates.push((id, sid));
                 }
             } else if dirty {
+                // Each piece of a split element has its own edges, and edges decide which pieces
+                // and lines exist at all.
+                if tree.is_split_inline(nid) {
+                    return None;
+                }
                 if let Some(sid) = computed_style_id(tree, doc, nid) {
+                    let had_edges = tree.style_by_id(style_id).has_inline_edges();
+                    if kind == BoxKind::Inline
+                        && had_edges != tree.style_by_id(sid).has_inline_edges()
+                    {
+                        return None;
+                    }
                     updates.push((id, sid));
                 }
             }
