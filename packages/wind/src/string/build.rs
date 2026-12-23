@@ -286,6 +286,78 @@ fn push_tiny_part(
     push_tiny_bytes(out, len, text)
 }
 
+fn sep_ascii<'a>(
+    strings: &'a StringArena,
+    separator: Value,
+    byte: &'a mut [u8; 1],
+) -> Option<&'a [u8]> {
+    if separator.is_undefined() {
+        return Some(b",");
+    }
+    let id = separator.as_string()?;
+    if !id.is_gc_managed() {
+        if id.0 == 0 {
+            return Some(b"");
+        }
+        byte[0] = (id.0 - 1) as u8;
+        return Some(byte);
+    }
+    let StringKind::Ascii(text) = &strings.get(id)?.kind else {
+        return None;
+    };
+    Some(text.as_bytes())
+}
+
+fn push_tiny_join_part(
+    strings: &StringArena,
+    out: &mut [u8; SHORT],
+    len: &mut usize,
+    value: Value,
+) -> bool {
+    if let Some(id) = value.as_string() {
+        if !id.is_gc_managed() {
+            if id.0 == 0 {
+                return true;
+            }
+            if *len >= SHORT {
+                return false;
+            }
+            out[*len] = (id.0 - 1) as u8;
+            *len += 1;
+            return true;
+        }
+        let Some(StringKind::Ascii(text)) = strings.get(id).map(|data| &data.kind) else {
+            return false;
+        };
+        return push_tiny_bytes(out, len, text.as_bytes());
+    }
+    if let Some(int) = value.as_i32() {
+        return push_tiny_i32(out, len, int);
+    }
+    if let Some(flag) = value.as_bool() {
+        return push_tiny_bytes(out, len, if flag { b"true" } else { b"false" });
+    }
+    false
+}
+
+fn fill_short_values(
+    strings: &StringArena,
+    items: &[Value],
+    sep: &[u8],
+    bytes: &mut [u8; SHORT],
+    len: &mut usize,
+) -> bool {
+    for (index, &value) in items.iter().enumerate() {
+        if index > 0 && !push_tiny_bytes(bytes, len, sep) {
+            return false;
+        }
+        if !value.is_nullish() && !push_tiny_join_part(strings, bytes, len, value) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Matches inline ASCII storage so short string-integer joins skip heap buffers.
 /// Results above this length fall back to the general path.
 pub(super) const SHORT_JOIN_MAX: usize = 14;
@@ -453,6 +525,62 @@ impl StringArena {
             }
         }
         Some(out.finish(self))
+    }
+
+    /// Joins short ASCII or integer elements directly in an inline 14-byte buffer, returning the
+    /// string id and written unit count. Returns `None` on overflow, holes, non-ASCII, or objects.
+    pub(crate) fn join_short_ascii(
+        &mut self,
+        kind: &crate::heap::ElementsKind,
+        separator: Value,
+    ) -> Option<(StringId, usize)> {
+        let mut sep_byte = [0u8; 1];
+        let sep = sep_ascii(self, separator, &mut sep_byte)?;
+        let mut bytes = [0u8; SHORT];
+        let mut len = 0usize;
+        match kind {
+            crate::heap::ElementsKind::Empty => return Some((StringId::EMPTY, 0)),
+            crate::heap::ElementsKind::PackedValues(items) => {
+                if items.is_empty() {
+                    return Some((StringId::EMPTY, 0));
+                }
+                if items.len() == 1 {
+                    if items[0].is_nullish() {
+                        return Some((StringId::EMPTY, 0));
+                    }
+                    if let Some(id) = items[0].as_string() {
+                        return Some((id, self.len(id) as usize));
+                    }
+                }
+                if !fill_short_values(self, items, sep, &mut bytes, &mut len) {
+                    return None;
+                }
+            }
+            crate::heap::ElementsKind::PackedI32(items) => {
+                if items.is_empty() {
+                    return Some((StringId::EMPTY, 0));
+                }
+                for (index, &int) in items.iter().enumerate() {
+                    if index > 0 && !push_tiny_bytes(&mut bytes, &mut len, sep) {
+                        return None;
+                    }
+                    if !push_tiny_i32(&mut bytes, &mut len, int) {
+                        return None;
+                    }
+                }
+            }
+            crate::heap::ElementsKind::PackedF64(_) | crate::heap::ElementsKind::Sparse(_) => {
+                return None;
+            }
+        }
+        if len == 0 {
+            return Some((StringId::EMPTY, 0));
+        }
+        if len == 1 {
+            return Some((StringId(u32::from(bytes[0]) + 1), 1));
+        }
+        let text = AsciiText::from_short_ascii(bytes, len as u8);
+        Some((self.alloc_with_ascii(StringKind::Ascii(text), true), len))
     }
 
     /// The text of a slice or rope as a string of its own. The common case holds one byte for

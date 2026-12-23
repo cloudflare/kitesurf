@@ -4,7 +4,6 @@
 
 //! Checks that let the interpreter loop finish common operations without a slow call.
 
-use crate::builtins::array_ops::push_dense;
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
@@ -64,10 +63,14 @@ fn fill_array_element(vm: &mut Vm, id: ObjectId, index: u32, value: Value) -> Op
 
 /// Does what `push` does with one value, and returns the new length. Everything that is not a
 /// plain array, or that a prototype could interfere with, is left to the function itself.
+#[inline]
 pub(super) fn push_array_element(vm: &mut Vm, id: ObjectId, value: Value) -> Option<u32> {
-    append(vm, id, None, |kind| {
-        push_dense(kind, &[value]);
-    })
+    let header = vm.heap.header(id);
+    let elements = header.elements?;
+    if !is_plain_array(header) || !super::ic::inherits_no_index_push(vm, header.proto, elements) {
+        return None;
+    }
+    vm.heap.elements.push_one(elements, value)
 }
 
 /// Writes an element of an object that has no other properties, as maps with numbers for keys do.
@@ -221,6 +224,63 @@ mod tests {
             const read = () => child[0]; const seen = [read(), read()]; \
             base[0] = 2; seen.push(read()); base[0] = 3; seen.push(read()); seen.join()";
         assert_eq!(eval(source), "1,1,2,3");
+    }
+
+    #[test]
+    fn push_one_tracks_representations_prototypes_and_gc() {
+        let reps = "(() => {
+            const a = [], b = [], c = [], d = [];
+            for (let i = 0; i < 20; i++) a.push(i);
+            b.push(-0); b.push(1.5); b.push(2);
+            c.push(1); c.push(2.5); c.push('x');
+            d.push('k'); d.push(null); d.push({ v: 9 });
+            return [a.length, a[0], a[19], Object.is(b[0], -0), b[1], b[2],
+                c.join(), d[0], String(d[1]), d[2].v].join('|');
+        })()";
+        assert_eq!(eval(reps), "20|0|19|true|1.5|2|1,2.5,x|k|null|9");
+
+        let proto = "(() => {
+            const warm = [];
+            for (let i = 0; i < 5; i++) warm.push(i);
+            Array.prototype.push(99);
+            const seen = [];
+            Object.defineProperty(Array.prototype, 1, {
+                set(v) { seen.push(v) },
+                configurable: true,
+            });
+            const a = [];
+            a.push('first');
+            a.push('second');
+            delete Array.prototype[1];
+            Array.prototype.length = 0;
+            return [a.length, a[0], Object.hasOwn(a, 1), seen.join()].join('|');
+        })()";
+        assert_eq!(eval(proto), "2|first|false|second");
+
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var objs = []; for (let i = 0; i < 4; i++) objs.push({ n: i }); \
+                 var nums = []; for (let i = 0; i < 20; i++) nums.push(i); \
+                 var flts = []; for (let i = 0; i < 20; i++) flts.push(i + 0.5); 0",
+            )
+            .expect("setup");
+        engine.eval_script("objs.push({ n: 4 }); 0").expect("grow");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        engine
+            .eval_script("objs.push({ n: 5 }); objs.push({ n: 6 }); 0")
+            .expect("push young");
+        engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+        assert_eq!(
+            engine
+                .eval_script("objs.map((o) => o.n).join()")
+                .expect("read"),
+            "0,1,2,3,4,5,6"
+        );
+        assert_eq!(engine.realm().vm.heap.miscounted(), []);
     }
 
     #[test]
