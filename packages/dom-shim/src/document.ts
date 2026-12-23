@@ -42,6 +42,7 @@ import { applyDeclarativeShadowRoots } from "./element/shadow.js";
 import { copyControlState } from "./element/forms/input-state.js";
 import {
   elemNs,
+  localNameSelector,
   tagNameSelector,
   xmlOwned,
   detachedDocuments,
@@ -995,7 +996,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const ln = String(localName);
     return makeTreeCollection(() => {
       try {
-        const cand = Array.from(scopedQuerySelectorAll(DOCUMENT_ID, tagNameSelector(ln)));
+        const cand = Array.from(scopedQuerySelectorAll(DOCUMENT_ID, localNameSelector(ns, ln)));
         return cand.filter((el) => {
           const elNs = el.namespaceURI || null;
           if (ns !== "*" && elNs !== ns) return false;

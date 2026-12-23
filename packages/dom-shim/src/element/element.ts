@@ -79,6 +79,7 @@ import {
   formState,
   elemNs,
   noteWasmNameHoldsPrefix,
+  localNameSelector,
   tagNameSelector,
   xmlOwned,
   classListCache,
@@ -2170,7 +2171,7 @@ class Element extends NodeBase implements Idl.Element {
     const ln = String(localName);
     return makeTreeCollection(() => {
       try {
-        const cand = Array.from<Element>(scopedQuerySelectorAll(id, tagNameSelector(ln)));
+        const cand = Array.from<Element>(scopedQuerySelectorAll(id, localNameSelector(ns, ln)));
         return cand.filter((el) => {
           const elNs = el.namespaceURI || null;
           if (ns !== "*" && elNs !== ns) return false;

@@ -22,6 +22,7 @@ import {
   hasParsedHandle,
   liveAdoptedWrapper,
   nodeListCache,
+  localNameSelector,
   nodeListSources,
   parsedHandle,
   parsedHandleExactNames,
@@ -821,7 +822,7 @@ abstract class ParsedTreeNode extends KsEventTarget {
     const local = String(name);
     const isNamed = ({ namespaceURI, localName }: ParsedElement): boolean =>
       (uri === "*" || namespaceURI === uri) && (local === "*" || localName === local);
-    const read = () => queryAll(this, selectorForName(local)).filter(isNamed);
+    const read = () => queryAll(this, localNameSelector(uri, local)).filter(isNamed);
     return liveElements(this, read, () => this.getElementsByTagNameNS(uri, local));
   }
   getElementsByClassName(names: unknown): ParsedCollection {
