@@ -3977,9 +3977,13 @@ function parseScriptedUtf8(
   baseUrl: string,
   viewportWidth: number | undefined,
   viewportHeight: number | undefined,
+  defaultStyle: string | undefined,
 ): DomHandle {
   const parse = new DomParse(baseUrl, true, viewportWidth, viewportHeight);
   try {
+    if (defaultStyle) {
+      parse.setDefaultStyle(defaultStyle);
+    }
     for (let offset = 0; offset < bytes.byteLength; offset += PARSE_FEED_BYTES) {
       parse.feed(bytes.subarray(offset, offset + PARSE_FEED_BYTES));
     }
@@ -4255,7 +4259,19 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       navigateOptions.viewportHeight > 0
         ? Math.floor(navigateOptions.viewportHeight)
         : undefined;
-    const navigateDom = parseScriptedUtf8(source.utf8, safeUrl, initialViewportW, initialViewportH);
+    const defaultStyle =
+      navigateOptions &&
+      typeof navigateOptions.defaultStyle === "string" &&
+      navigateOptions.defaultStyle.length > 0
+        ? navigateOptions.defaultStyle
+        : undefined;
+    const navigateDom = parseScriptedUtf8(
+      source.utf8,
+      safeUrl,
+      initialViewportW,
+      initialViewportH,
+      defaultStyle,
+    );
     const hasScriptObservers = startupScriptDescriptors.length > 0 || source.eventHandlerAttributes;
     // Free the source before scripts and first layout so it does not count against the isolate
     // limit at the Wasm peak.

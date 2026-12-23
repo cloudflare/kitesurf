@@ -1078,6 +1078,7 @@ export const pageDomain = defineDomain("Page", {
       target.docCspReportOnly = null;
       target.docCharset = null;
       target.docContentType = null;
+      target.docDefaultStyle = null;
       target.crossOriginIsolated = false;
       // Scan every document, synthetic origin included: the scan is what puts its scripts
       // through the script gate and into the bundle.
@@ -1804,6 +1805,7 @@ async function navigatePage(
   target.docReferrer = null;
   target.docCharset = null;
   target.docContentType = null;
+  target.docDefaultStyle = null;
   target.crossOriginIsolated = false;
   teardownOopifStubs(target, "parent navigate", ctx);
   ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "parent navigate");
@@ -2080,6 +2082,7 @@ async function navigatePage(
     target.docReferrerPolicy = resp.headers.get("referrer-policy");
     target.docCsp = resp.headers.get("content-security-policy");
     target.docCspReportOnly = resp.headers.get("content-security-policy-report-only");
+    target.docDefaultStyle = docKind === "html" ? resp.headers.get("default-style") : null;
     target.crossOriginIsolated = crossOriginIsolatedFromHeaders(resp.headers);
     recordNavigationHistory(target, finalUrl, req.params?.transitionType ?? "typed");
 
@@ -3199,6 +3202,7 @@ async function pushNavigateToPageScriptInner(
           expectIframeInstalls: owesIframeInstalls,
           ...(target.docCharset ? { charset: target.docCharset } : {}),
           ...(target.docContentType ? { contentType: target.docContentType } : {}),
+          ...(target.docDefaultStyle ? { defaultStyle: target.docDefaultStyle } : {}),
           ...((target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme) !== undefined
             ? { darkColorScheme: target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme }
             : {}),
@@ -6209,6 +6213,7 @@ async function loadChildFrame(
   };
   let html: string;
   let docBytes: number;
+  let defaultStyle: string | undefined;
   const srcdoc = frame.srcdoc;
   if (srcdoc !== null) {
     // srcdoc wins over src and has no network document; relative URLs use the embedder's base.
@@ -6308,6 +6313,7 @@ async function loadChildFrame(
     }
     // Read before the grandchildren below are discovered and fetched.
     frame.referrerPolicy = resp.headers.get("referrer-policy");
+    defaultStyle = resp.headers.get("default-style") ?? undefined;
     try {
       // Cap the read at what this navigation's child-document budget still admits.
       const read = await readCappedBytes(
@@ -6379,7 +6385,7 @@ async function loadChildFrame(
     return;
   }
   try {
-    frame.dom = createDom(html, docBaseUrl, false);
+    frame.dom = createDom(html, docBaseUrl, false, defaultStyle);
     budget.bytes += docBytes;
     frame.domBytes = docBytes;
     frame.domBudget = budget;

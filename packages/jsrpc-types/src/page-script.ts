@@ -116,6 +116,7 @@ export interface NavigateOptions {
   bindingNames?: string[];
   charset?: string;
   contentType?: string;
+  defaultStyle?: string;
   viewportWidth?: number;
   viewportHeight?: number;
   viewportMobile?: boolean;

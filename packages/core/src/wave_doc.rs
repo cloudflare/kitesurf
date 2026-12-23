@@ -217,6 +217,7 @@ fn resolve_document_url(base_url: &str) -> Url {
 pub struct DocumentStream {
     stream: wave_dom::parse::ParseStream,
     dark: bool,
+    default_style: Option<String>,
 }
 
 impl DocumentStream {
@@ -229,7 +230,16 @@ impl DocumentStream {
         };
         let stream =
             wave_dom::parse::ParseStream::new(resolve_document_url(base_url), viewport, scripting);
-        Self { stream, dark }
+        Self {
+            stream,
+            dark,
+            default_style: None,
+        }
+    }
+
+    /// Record the HTTP `Default-Style` response header for this document.
+    pub fn set_default_style(&mut self, value: &str) {
+        self.default_style = (!value.is_empty()).then(|| value.to_owned());
     }
 
     /// Feed the next bytes of the source, which may end inside a character.
@@ -245,7 +255,8 @@ impl DocumentStream {
         pending_redraw: Arc<AtomicBool>,
         dims_only_images: bool,
     ) -> WaveDoc {
-        let dom = self.stream.finish();
+        let mut dom = self.stream.finish();
+        dom.apply_initial_default_style(self.default_style.as_deref());
         let mut doc =
             WaveDoc::from_document_with(dom, fonts, net_provider, pending_redraw, dims_only_images);
         doc.dom.set_color_scheme(self.dark);
@@ -2745,6 +2756,7 @@ impl WaveDoc {
     /// Scan initial link, image, and inline SVG nodes and queue their resources.
     pub fn scan_initial_resources(&mut self) {
         self.dom.refresh_base_url();
+        self.dom.apply_initial_default_style(None);
         let nodes = self.dom.iter_nodes().map(|(id, _)| id);
         let nodes: Vec<NodeId> = nodes.filter(|&id| may_load(&self.dom, id)).collect();
         count_visits(nodes.len());
@@ -2910,6 +2922,8 @@ impl WaveDoc {
                     self.scan_img_node(id);
                 } else if html && &*name == "source" {
                     self.reload_picture_for_source(id);
+                } else if html && &*name == "meta" {
+                    self.dom.note_inserted_meta(id);
                 } else if html && &*name == "style" {
                     saw_style = true;
                 } else if svg && &*name == "svg" && is_inline_svg_root(&self.dom, id) {
@@ -2917,7 +2931,7 @@ impl WaveDoc {
                     self.request_svg_images(id);
                 }
             }
-            stack.extend(children.into_iter().map(|child| (child, in_svg)));
+            stack.extend(children.into_iter().rev().map(|child| (child, in_svg)));
         }
         if saw_non_latin {
             self.note_non_latin_text_write();

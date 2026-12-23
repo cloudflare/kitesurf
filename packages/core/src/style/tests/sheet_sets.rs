@@ -6,7 +6,7 @@
 //! switchers link one sheet per theme and enable one of them.
 
 use crate::test_support::query_selector_id;
-use crate::DomHandle;
+use crate::{DomHandle, DomParse};
 
 const RED: &str = "rgb(255, 0, 0)";
 const LIME: &str = "rgb(0, 255, 0)";
@@ -18,6 +18,14 @@ fn open(head: &str) -> DomHandle {
     let dom = DomHandle::new(&html, "https://test.example/");
     dom.set_viewport(800, 600);
     dom
+}
+
+fn open_with_default_style(head: &str, default_style: &str) -> DomHandle {
+    let html = format!("<!DOCTYPE html><html><head>{head}</head><body><p>text</p></body></html>");
+    let mut parse = DomParse::new("https://test.example/", false, Some(800), Some(600));
+    parse.set_default_style(default_style);
+    parse.feed(html.as_bytes());
+    parse.finish()
 }
 
 fn deliver(dom: &DomHandle, request: u32, color: &str) {
@@ -165,4 +173,78 @@ fn a_sheet_in_a_shadow_tree_can_be_disabled_and_ignores_titles() {
     assert_eq!(color(), RED);
     assert!(dom.set_style_sheet_disabled(style, false));
     assert_eq!(color(), LIME);
+}
+
+#[test]
+fn meta_default_style_selects_alternate_link_as_critical() {
+    let dom = open(
+        "<meta http-equiv='default-style' content='dark'>\
+         <link id=light rel=stylesheet title=light href=light.css>\
+         <link id=dark rel='alternate stylesheet' title=dark href=dark.css>",
+    );
+    assert!(dom.has_pending_critical_resources());
+    deliver(&dom, 1, "red");
+    deliver(&dom, 2, "lime");
+    assert_eq!(color(&dom), LIME);
+    assert_eq!(state(&dom, "#light"), Some(true));
+    assert_eq!(state(&dom, "#dark"), Some(false));
+}
+
+#[test]
+fn http_default_style_header_selects_set_and_meta_overrides_it() {
+    let dom = open_with_default_style(
+        "<link id=light rel=stylesheet title=light href=light.css>\
+         <link id=dark rel='alternate stylesheet' title=dark href=dark.css>",
+        "dark",
+    );
+    assert!(dom.has_pending_critical_resources());
+    deliver(&dom, 1, "red");
+    deliver(&dom, 2, "blue");
+    assert_eq!(color(&dom), BLUE);
+    assert_eq!(state(&dom, "#light"), Some(true));
+    assert_eq!(state(&dom, "#dark"), Some(false));
+
+    let with_meta = open_with_default_style(
+        "<meta http-equiv='default-style' content='light'>\
+         <style id=light title=light>p { color: red }</style>\
+         <style id=dark title=dark>p { color: blue }</style>",
+        "dark",
+    );
+    assert_eq!(color(&with_meta), RED);
+    assert_eq!(state(&with_meta, "#light"), Some(false));
+    assert_eq!(state(&with_meta, "#dark"), Some(true));
+}
+
+#[test]
+fn dynamically_inserted_meta_default_style_switches_loaded_sheets() {
+    let dom = open(
+        "<link id=light rel=stylesheet title=light href=light.css>\
+         <link id=dark rel='alternate stylesheet' title=dark href=dark.css>",
+    );
+    deliver(&dom, 1, "red");
+    deliver(&dom, 2, "lime");
+    assert_eq!(color(&dom), RED);
+
+    let meta = dom.create_element("meta");
+    dom.set_attribute(meta, "http-equiv", "default-style");
+    dom.set_attribute(meta, "content", "dark");
+    assert!(dom.append_child_node(query_selector_id(&dom, "head"), meta));
+    assert_eq!(color(&dom), LIME);
+    assert_eq!(state(&dom, "#light"), Some(true));
+    assert_eq!(state(&dom, "#dark"), Some(false));
+
+    // Inserting a subtree with multiple pragmas applies them in tree order.
+    let wrapper = dom.create_element("div");
+    let first = dom.create_element("meta");
+    dom.set_attribute(first, "http-equiv", "default-style");
+    dom.set_attribute(first, "content", "dark");
+    let second = dom.create_element("meta");
+    dom.set_attribute(second, "http-equiv", "default-style");
+    dom.set_attribute(second, "content", "light");
+    assert!(dom.append_child_node(wrapper, first));
+    assert!(dom.append_child_node(wrapper, second));
+    assert!(dom.append_child_node(query_selector_id(&dom, "body"), wrapper));
+    assert_eq!(color(&dom), RED);
+    assert_eq!(state(&dom, "#light"), Some(false));
+    assert_eq!(state(&dom, "#dark"), Some(true));
 }
