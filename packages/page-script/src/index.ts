@@ -468,6 +468,7 @@ import {
   stopModelContextToolWatch,
   setControlValueAsUser,
   decodeHtmlBytes,
+  bindDOMParserDocument,
   parseUrlForNode,
   detachedWrapperStats,
   resetInlineHandlerHydration,
@@ -1409,6 +1410,35 @@ function __decorateContentWindow(contentWindow: any) {
     }
   } catch {}
   __installFrameBroadcastChannel(contentWindow as Record<string, unknown>);
+  __installFrameDOMParser(contentWindow as Record<string, unknown>);
+}
+
+// Each child window's DOMParser binds constructed instances to the frame's current
+// document so parsed documents inherit that document's URL across calls and navigations.
+function __installFrameDOMParser(contentWindow: Record<string, unknown>): void {
+  const DOMParserConstructor: unknown = Reflect.get(ksGlobal, "DOMParser");
+  if (typeof DOMParserConstructor !== "function") return;
+  const Base = DOMParserConstructor as new (...args: unknown[]) => object;
+  const FrameDOMParser = class extends Base {
+    constructor(...args: unknown[]) {
+      super(...args);
+      const frameDoc: unknown = Reflect.get(contentWindow, "document");
+      if (isObjectRecord(frameDoc)) {
+        bindDOMParserDocument(this, frameDoc);
+      }
+    }
+  };
+  try {
+    Object.defineProperty(FrameDOMParser, "name", {
+      value: "DOMParser",
+      configurable: true,
+    });
+    Object.defineProperty(FrameDOMParser, "length", {
+      value: 0,
+      configurable: true,
+    });
+  } catch {}
+  contentWindow.DOMParser = FrameDOMParser;
 }
 
 // A same-origin child shares this realm's BroadcastChannel registry, which the shim

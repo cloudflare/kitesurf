@@ -901,7 +901,7 @@ export {
 } from "./model-context.js";
 export { setControlValueAsUser } from "./user-control.js";
 export { decodeHtmlBytes } from "./html-encoding.js";
-export { xmlDocumentFromHandle } from "./parser.js";
+export { bindDOMParserDocument, xmlDocumentFromHandle } from "./parser.js";
 export { parseUrlForNode } from "./text-encoding.js";
 export {
   detachedWrapperStats,

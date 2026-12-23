@@ -22,6 +22,7 @@ export {
   setModelContextTaskScheduler,
   setControlValueAsUser,
   decodeHtmlBytes,
+  bindDOMParserDocument,
   xmlDocumentFromHandle,
   parseUrlForNode,
   setWrapperSweepScheduler,

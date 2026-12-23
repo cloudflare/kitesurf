@@ -1399,9 +1399,17 @@ const XML_MIME_TYPES = new Set([
 const errorMessage = (err: unknown): string =>
   err && (err as Error).message ? (err as Error).message : String(err);
 
-function parseDocument(input: string, type: unknown): ParsedDocument {
+const domParserDocument = new WeakMap<object, { URL?: unknown }>();
+
+function bindDOMParserDocument(parser: object, doc: { URL?: unknown } | null): void {
+  if (doc) weakMapStore(domParserDocument, parser, doc);
+}
+
+function parseDocument(input: string, type: unknown, overrideBaseUrl?: string): ParsedDocument {
   const mime = (typeof type === "string" ? type : "text/html").toLowerCase().split(";")[0].trim();
-  const baseUrl = opts && typeof opts.getCurrentUrl === "function" ? opts.getCurrentUrl() : pageUrl;
+  const baseUrl =
+    overrideBaseUrl ??
+    (opts && typeof opts.getCurrentUrl === "function" ? opts.getCurrentUrl() : pageUrl);
   if (mime === "text/html") {
     let handle;
     try {
@@ -1475,8 +1483,10 @@ class DOMParser implements Idl.DOMParser {
    */
   parseFromString(str: Idl.TrustedHTML | string, type: Idl.DOMParserSupportedType): ParsedDocument {
     const input = typeof str === "string" ? str : String(str ?? "");
+    const boundDoc = weakMapLookup(domParserDocument, this);
+    const boundUrl = boundDoc && typeof boundDoc.URL === "string" ? boundDoc.URL : undefined;
     return ksSpan("dom.parseFromString", { html_bytes: input.length }, () =>
-      parseDocument(input, type),
+      parseDocument(input, type, boundUrl),
     );
   }
 }
@@ -1504,6 +1514,7 @@ Object.assign(ParsedElement.prototype, { __ks_isParsedElement: true });
 
 export {
   DOMParser,
+  bindDOMParserDocument,
   xmlDocumentFromHandle,
   ParsedElement,
   ParsedFragment,
