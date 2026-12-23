@@ -37,7 +37,7 @@ pub(super) const AB_RESIZABLE: u16 = 1 << 8;
 pub(super) const AB_SHARED: u16 = 1 << 9;
 pub(super) const AB_GROWABLE: u16 = 1 << 10;
 pub(super) const VIEW_TRACKING: u16 = 1 << 11;
-pub(super) const VIEW_OOB: u16 = 1 << 12;
+pub(crate) const VIEW_OOB: u16 = 1 << 12;
 const AB_IMMUTABLE: u16 = 1 << 13;
 
 pub use super::external::*;
@@ -898,8 +898,13 @@ pub(super) fn ta_fill(
     let element = value_to_element(vm, host, parts.kind, arg(args, 0))?;
     let start = norm_rel(vm, host, arg(args, 1), len, 0)?;
     let end = norm_rel(vm, host, arg(args, 2), len, len)?;
-    let mut data = buffer_mut(vm, parts.buf)?;
-    ops::fill(&mut data, &parts.view, start, end, element)?;
+    let current = ta_checked_write(vm, this)?;
+    let end = end.min(current.view.length);
+    if start >= end {
+        return Ok(this);
+    }
+    let mut data = buffer_mut(vm, current.buf)?;
+    ops::fill(&mut data, &current.view, start, end, element)?;
     Ok(this)
 }
 
@@ -919,12 +924,13 @@ pub(super) fn ta_reverse(
 
 pub(super) fn ta_reversed(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _: &[Value],
 ) -> R<Value> {
     let parts = ta_checked(vm, this)?;
     let mut elems = ta_elems(vm, &parts, 0, parts.view.length)?;
     elems.reverse();
-    alloc_ta_filled(vm, parts.kind, parts.proto, &elems)
+    let proto = typed_array_proto_for_kind(vm, host, parts.kind);
+    alloc_ta_filled(vm, parts.kind, proto, &elems)
 }

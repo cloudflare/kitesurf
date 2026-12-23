@@ -14,7 +14,7 @@ use super::view::{
     buffer_meta, buffer_mut, buffer_ref, ctor_id, element_to_value, external_buffer_handle,
     from_end, from_start, norm_rel, re, read_values, resolve_ta, sync_external_buffer,
     sync_view_buffer, ta_checked, ta_checked_write, ta_elems, te, to_index, to_typed_array_length,
-    to_length, value_to_element,
+    to_length, typed_array_proto_for_kind, value_to_element,
 };
 use super::{DETACHED, callback_this, kind_name};
 use crate::atom::Atom;
@@ -25,7 +25,9 @@ use crate::builtins::to_num;
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
-use crate::vm::{Vm, construct_value_inner, get_element, get_property, value_is_constructor};
+use crate::vm::{
+    ELEMENT_ACCESS_WORK, Vm, construct_value_inner, get_element, get_property, value_is_constructor,
+};
 
 pub(super) fn is_callable(vm: &Vm, value: Value) -> bool {
     crate::builtins::proxy::is_callable_value(vm, value)
@@ -128,6 +130,7 @@ pub(super) fn collect_source(
 ) -> R<Vec<TypedElement>> {
     let mut out = Vec::new();
     for index in 0..len {
+        vm.charge_work(ELEMENT_ACCESS_WORK)?;
         let key = Value::from_number(f64::from(index));
         let value = get_element(vm, host, source, key)?;
         out.push(value_to_element(vm, host, kind, value)?);
@@ -170,6 +173,7 @@ pub(super) fn collect_iterable_values(
         let mut finished = false;
         let result = (|| {
             loop {
+                vm.charge_work(ELEMENT_ACCESS_WORK)?;
                 let step = vm.call_value(next, iterator, &[], host)?;
                 if !step.is_object() {
                     return Err(te("iterator result is not an object"));
@@ -205,9 +209,8 @@ pub(super) fn collect_iterable_values(
 }
 
 fn default_ta_ctor(vm: &mut Vm, kind: Kind) -> R<Value> {
-    let atom = vm.atoms.intern(kind_name(kind));
-    vm.global_binding(atom)
-        .map(|binding| binding.value)
+    vm.intrinsics.typed_array_ctors[usize::from(kind.code())]
+        .map(Value::from_object)
         .filter(|value| value_is_constructor(vm, *value))
         .ok_or_else(|| te("missing TypedArray constructor"))
 }
@@ -433,6 +436,7 @@ pub(super) fn ta_from(
         let target = construct_from_ctor(vm, host, this, len)?;
         vm.root_temp(target);
         for index in 0..len {
+            vm.charge_work(ELEMENT_ACCESS_WORK)?;
             let key = Value::from_number(f64::from(index));
             let value = get_element(vm, host, source, key)?;
             vm.root_temp(value);
@@ -557,6 +561,7 @@ pub(super) fn ta_set(
     }
     let offset = offset_int as u32;
     for index in 0..source_len {
+        vm.charge_work(ELEMENT_ACCESS_WORK)?;
         let key = Value::from_number(f64::from(index));
         let value = get_element(vm, host, source, key)?;
         let element = value_to_element(vm, host, target.kind, value)?;
@@ -708,7 +713,8 @@ pub(super) fn ta_to_sorted(
     let comparator = arg(args, 0);
     if comparator.is_undefined() {
         let elems = ta_elems(vm, &parts, 0, parts.view.length)?;
-        let result = alloc_ta_filled(vm, parts.kind, parts.proto, &elems)?;
+        let proto = typed_array_proto_for_kind(vm, host, parts.kind);
+        let result = alloc_ta_filled(vm, parts.kind, proto, &elems)?;
         let next = resolve_ta(vm, result)?;
         typed_array_ops::sort_numeric(&mut *buffer_mut(vm, next.buf)?, &next.view)?;
         return Ok(result);
@@ -722,7 +728,8 @@ pub(super) fn ta_to_sorted(
         let mut values = read_values(vm, &parts)?;
         sort_values(vm, host, &mut values, comparator)?;
         let out = convert_values(vm, host, parts.kind, &values)?;
-        alloc_ta_filled(vm, parts.kind, parts.proto, &out)
+        let proto = typed_array_proto_for_kind(vm, host, parts.kind);
+        alloc_ta_filled(vm, parts.kind, proto, &out)
     })
 }
 
@@ -749,6 +756,7 @@ pub(super) fn ta_with(
     if !has_iter_index(vm, this, index)? {
         return Err(re("index is out of range"));
     }
+    let proto = typed_array_proto_for_kind(vm, host, parts.kind);
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let mut elems = Vec::with_capacity(len as usize);
@@ -760,7 +768,7 @@ pub(super) fn ta_with(
                 elems.push(value_to_element(vm, host, parts.kind, value)?);
             }
         }
-        alloc_ta_filled(vm, parts.kind, parts.proto, &elems)
+        alloc_ta_filled(vm, parts.kind, proto, &elems)
     })
 }
 

@@ -493,9 +493,12 @@ pub(super) fn ab_slice(
 }
 
 fn default_buffer_ctor(vm: &mut Vm, name: &str) -> R<Value> {
-    let atom = vm.atoms.intern(name);
-    vm.global_binding(atom)
-        .map(|binding| binding.value)
+    let ctor = if name == "SharedArrayBuffer" {
+        vm.intrinsics.shared_array_buffer_ctor
+    } else {
+        vm.intrinsics.array_buffer_ctor
+    };
+    ctor.map(Value::from_object)
         .ok_or_else(|| te("missing buffer constructor"))
 }
 

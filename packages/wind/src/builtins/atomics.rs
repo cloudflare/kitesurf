@@ -39,13 +39,18 @@ const WAIT_HELPER_PRELUDE: &str = r#"(function(__windQueueMicrotask) {
     waiter.resolve(outcome);
     return true;
   }
+  function compact() {
+    waiters = waiters.filter(function(waiter) { return !waiter.done; });
+  }
   return {
     create: function(buffer, index, timeout) {
       var cap = Promise.withResolvers();
       var waiter = { buffer: buffer, index: index, done: false, resolve: cap.resolve };
       waiters.push(waiter);
       if (timeout !== Infinity) {
-        __windQueueMicrotask(function() { settle(waiter, "timed-out"); });
+        __windQueueMicrotask(function() {
+          if (settle(waiter, "timed-out")) { compact(); }
+        });
       }
       return cap.promise;
     },
@@ -57,11 +62,10 @@ const WAIT_HELPER_PRELUDE: &str = r#"(function(__windQueueMicrotask) {
           if (settle(waiter, "ok")) { woken++; }
         }
       }
-      if (woken > 0) {
-        waiters = waiters.filter(function(waiter) { return !waiter.done; });
-      }
+      if (woken > 0) { compact(); }
       return woken;
-    }
+    },
+    count: function() { return waiters.length; }
   };
 })"#;
 
@@ -117,6 +121,10 @@ fn validate_target(
         return Err(type_error("Atomics requires an ArrayBuffer-backed view"));
     }
     view::sync_external_buffer(vm, host, buffer);
+    let header = vm.heap.header(id);
+    if header.flags & view::VIEW_OOB != 0 {
+        return Err(type_error("TypedArray view is out of bounds"));
+    }
     let view = *vm
         .heap
         .typed_arrays
@@ -942,6 +950,48 @@ mod tests {
             )
             .expect("timer");
         assert_eq!(engine.eval_script("timed").expect("timed"), "timed-out");
+    }
+
+    fn pending_waiters(engine: &mut crate::Engine) -> i32 {
+        let atom = engine.realm().vm.atoms.intern(super::WAIT_HELPER_GLOBAL);
+        let helper = engine
+            .realm()
+            .vm
+            .global_binding(atom)
+            .expect("wait helper")
+            .value;
+        let count_atom = engine.realm().vm.atoms.intern("count");
+        let vm = &mut engine.realm_mut().vm;
+        let mut host = crate::DefaultHost;
+        let count_fn =
+            crate::vm::get_property(vm, &mut host, helper, count_atom).expect("count helper");
+        vm.call_value(count_fn, helper, &[], &mut host)
+            .expect("count waiters")
+            .as_i32()
+            .expect("integer count")
+    }
+
+    #[test]
+    fn atomics_wait_async_timeout_compacts_settled_waiters() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var a = new Int32Array(new SharedArrayBuffer(8)); \
+                 Atomics.waitAsync(a, 0, 0, 10); Atomics.waitAsync(a, 0, 0, 10);",
+            )
+            .expect("timed waiters");
+        assert_eq!(pending_waiters(&mut engine), 0);
+        engine
+            .eval_script("var live = Atomics.waitAsync(a, 0, 0);")
+            .expect("live waiter");
+        assert_eq!(pending_waiters(&mut engine), 1);
+        assert_eq!(
+            engine
+                .eval_script("Atomics.notify(a, 0, 5)")
+                .expect("notify"),
+            "1"
+        );
+        assert_eq!(pending_waiters(&mut engine), 0);
     }
 
     #[test]

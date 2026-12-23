@@ -700,6 +700,8 @@ impl Vm {
             self.intrinsics.bigint_proto,
             self.intrinsics.array_buffer_proto,
             self.intrinsics.shared_array_buffer_proto,
+            self.intrinsics.array_buffer_ctor,
+            self.intrinsics.shared_array_buffer_ctor,
             self.intrinsics.typed_array_proto,
             self.intrinsics.uint8_array_proto,
             self.intrinsics.uint32_array_proto,
@@ -709,6 +711,7 @@ impl Vm {
         ]
         .into_iter()
         .chain(self.intrinsics.typed_array_protos)
+        .chain(self.intrinsics.typed_array_ctors)
         .chain(self.intrinsics.host_classes.into_iter().flatten())
         .flatten()
         {

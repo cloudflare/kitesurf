@@ -432,7 +432,7 @@ fn install_ta_ctor(
     func: NativeFnPtr,
     ta_proto: ObjectId,
     ta_ctor: ObjectId,
-) -> ObjectId {
+) -> (ObjectId, Option<ObjectId>) {
     let proto = dict_proto(vm, Some(ta_proto));
     let size = Value::from_i32(kind.elem_size() as i32);
     set_prop(
@@ -465,7 +465,7 @@ fn install_ta_ctor(
     );
     tag_ctor(vm, ctor_value, TAG_TA + u64::from(kind.code()));
     set_prop(vm, host, ctor_value, "BYTES_PER_ELEMENT", size);
-    proto
+    (proto, ctor_value.as_object())
 }
 
 macro_rules! external_guards {
@@ -564,6 +564,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         );
     }
     let ab_ctor_value = ctor(vm, &mut host, "ArrayBuffer", ab_ctor, Some(ab_proto));
+    intrinsics.array_buffer_ctor = ab_ctor_value.as_object();
     tag_ctor(vm, ab_ctor_value, TAG_AB);
     set_prop(vm, &mut host, ab_value, "constructor", ab_ctor_value);
     if let Some(id) = ab_ctor_value.as_object() {
@@ -588,6 +589,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         sab_ctor,
         Some(sab_proto),
     );
+    intrinsics.shared_array_buffer_ctor = sab_ctor_value.as_object();
     tag_ctor(vm, sab_ctor_value, TAG_SAB);
     set_prop(vm, &mut host, sab_value, "constructor", sab_ctor_value);
     if let Some(id) = sab_ctor_value.as_object() {
@@ -700,9 +702,11 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         ("BigUint64Array", Kind::BigUint64, big_uint64_array_ctor),
     ];
     let mut protos = [None; 12];
+    let mut ctors = [None; 12];
     for (name, kind, func) in specs {
-        let proto = install_ta_ctor(vm, &mut host, name, kind, func, ta_proto, ta_ctor);
+        let (proto, ctor) = install_ta_ctor(vm, &mut host, name, kind, func, ta_proto, ta_ctor);
         protos[kind.code() as usize] = Some(proto);
+        ctors[kind.code() as usize] = ctor;
     }
 
     let dv_proto = install_data_view(vm, &mut host, object_proto);
@@ -711,6 +715,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     intrinsics.shared_array_buffer_proto = Some(sab_proto);
     intrinsics.typed_array_proto = Some(ta_proto);
     intrinsics.typed_array_protos = protos;
+    intrinsics.typed_array_ctors = ctors;
     intrinsics.uint8_array_proto = protos[Kind::Uint8.code() as usize];
     intrinsics.uint32_array_proto = protos[Kind::Uint32.code() as usize];
     intrinsics.int32_array_proto = protos[Kind::Int32.code() as usize];
@@ -930,3 +935,7 @@ mod bulk_tests;
 #[cfg(test)]
 #[path = "typed_array/immutable_write_tests.rs"]
 mod immutable_write_tests;
+
+#[cfg(test)]
+#[path = "typed_array/review_tests.rs"]
+mod review_tests;
