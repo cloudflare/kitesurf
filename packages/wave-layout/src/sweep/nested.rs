@@ -33,13 +33,11 @@ use crate::box_tree::BoxKind;
 use crate::context::ConstraintSpace;
 use crate::fragment::{FragmentTree, LayoutCache};
 use crate::geometry::{Direction, LogicalSize, PhysicalEdges, PhysicalRect, WritingMode};
-use crate::style_extract::{BoxStyle, DisplayMode};
+use crate::style_extract::{BoxStyle, DisplayMode, GridTrackList, LengthPct, TrackSize};
 use crate::sweep::flex::{ItemSize, Scratch};
 use crate::sweep::flow::{resolve, resolve_in, Ending, Used, FRAME_PLACED};
 use crate::sweep::island::{Island, Reason};
-use crate::sweep::record::{
-    BlockRecord, ParagraphRecord, RecordList, RECORD_ANONYMOUS, RECORD_DEAD,
-};
+use crate::sweep::record::{BlockRecord, ParagraphRecord, RecordList, RECORD_ANONYMOUS, RECORD_DEAD};
 use crate::sweep::styles::{block_key, inline_key, is_special, nested_key, STYLE_CLEARS};
 use crate::BoxId;
 
@@ -644,6 +642,19 @@ impl Given {
     }
 }
 
+/// Whether no row of a grid reads the block size of the grid, apart from stretching into it.
+fn keeps_natural_rows(style: &BoxStyle) -> bool {
+    let plain = |track: &TrackSize| {
+        matches!(
+            track,
+            TrackSize::Px(_) | TrackSize::Auto | TrackSize::MinContent | TrackSize::MaxContent
+        )
+    };
+    matches!(style.row_gap, LengthPct::Px(_))
+        && plain(&style.grid_auto_rows)
+        && matches!(&style.grid_template_rows, GridTrackList::Tracks(rows) if rows.iter().all(plain))
+}
+
 /// One line of a table cell that the quick path measured, kept for the trial layout.
 #[derive(Clone, Copy)]
 pub(in crate::sweep) struct CellLine {
@@ -746,6 +757,11 @@ impl Items<'_, '_, '_> {
                 return answer;
             }
         }
+        if let Some((answer, complete)) = self.natural_grid(i, given, block, basis, final_place) {
+            self.sweep.work.incomplete |= place && !complete;
+            self.sweep.records.stats.reused += 1;
+            return answer;
+        }
         let sweep = &mut self.sweep;
         if let Some(last) = self.live[i].take() {
             sweep.records.discard(last);
@@ -781,6 +797,36 @@ impl Items<'_, '_, '_> {
             memo.insert((child.id, given), answer);
         }
         answer
+    }
+
+    /// The last layout of grid `i`, when the block size it is given is the one it had by itself.
+    /// Such a size leaves its rows nothing to stretch into.
+    fn natural_grid(
+        &mut self,
+        i: usize,
+        given: Given,
+        block: Option<f32>,
+        basis: f32,
+        final_place: bool,
+    ) -> Option<(Answer, bool)> {
+        let child = self.children[i];
+        let live = self.live[i].as_mut()?;
+        if child.node.kind != BoxKind::Grid
+            || !(live.complete || !final_place)
+            || live.given.block != Height::Auto
+            || live.given.any_height() != given.any_height()
+            || !keeps_natural_rows(child.style)
+        {
+            return None;
+        }
+        let used = resolve(child.style, basis, None);
+        if used.min_height > 0.0 || block? + used.edges_y != live.answer.size.block {
+            return None;
+        }
+        live.given = given;
+        let found = (live.answer, live.complete);
+        self.sweep.work.memo.insert((child.id, given), found.0);
+        Some(found)
     }
 
     fn place(
