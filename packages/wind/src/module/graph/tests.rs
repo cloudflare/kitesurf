@@ -353,3 +353,58 @@ fn object_key_and_pattern_await_marks_module_async() {
     assert_eq!(h.1, vec![o, c, l]);
     assert!(h.0.is_empty());
 }
+
+#[test]
+fn five_thousand_module_chain_links_resolves_and_collects_exports() {
+    let mut atoms = AtomTable::new();
+    let atom = atoms.intern("x");
+    let count = 5_000u32;
+    let g = ModuleGraph::default();
+    let mut ids = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let requests = if i + 1 < count {
+            vec![ModuleRequest {
+                specifier: format!("m{}", i + 1),
+                mod_type: None,
+                defer: false,
+            }]
+        } else {
+            Vec::new()
+        };
+        let last = i + 1 == count;
+        let info = ModuleStaticInfo {
+            requests,
+            attributes: Vec::new(),
+            imports: Vec::new(),
+            local_exports: if last {
+                vec![("x".to_owned(), atom)]
+            } else {
+                Vec::new()
+            },
+            indirect_exports: Vec::new(),
+            star_exports: if last { Vec::new() } else { vec![0] },
+            has_tla: false,
+        };
+        ids.push(g.add_module(&format!("m{i}"), None, info));
+    }
+    for i in 0..(count as usize - 1) {
+        g.bind_request(ids[i], 0, ids[i + 1]).unwrap();
+    }
+    g.link(ids[0]).unwrap();
+    assert_eq!(
+        g.resolve_export(ids[0], "x").unwrap().unwrap(),
+        ResolvedBinding {
+            module: ids[ids.len() - 1],
+            binding: BindingName::Name(atom),
+        }
+    );
+    assert_eq!(
+        crate::module::namespace::collect_export_names(&g, ids[0]).unwrap(),
+        vec!["x".to_owned()]
+    );
+    let mut h = H(Vec::new(), Vec::new());
+    assert_eq!(g.evaluate(ids[0], &mut h).unwrap(), ModuleStatus::Evaluated);
+    assert_eq!(h.0.len(), count as usize);
+    assert_eq!(h.0[0], ids[ids.len() - 1]);
+    assert_eq!(h.0[h.0.len() - 1], ids[0]);
+}

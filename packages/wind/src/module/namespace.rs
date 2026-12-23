@@ -154,56 +154,50 @@ fn push_unique(out: &mut Vec<String>, name: &str) {
     }
 }
 
-fn collect_exports_rec(
-    graph: &ModuleGraph,
-    id: ModuleId,
-    stack: &mut Vec<ModuleId>,
-    out: &mut Vec<String>,
-) -> Res<()> {
-    if stack.contains(&id) {
-        return Ok(());
-    }
-    stack.push(id);
-    let (names, star_targets) = {
-        let record = graph.record(id);
-        let local = record
-            .info
-            .local_exports
-            .iter()
-            .map(|entry| entry.0.clone());
-        let indirect = record
-            .info
-            .indirect_exports
-            .iter()
-            .map(|entry| entry.0.clone());
-        let names: Vec<String> = local.chain(indirect).collect();
-        let mut star_targets = Vec::new();
-        for &request in &record.info.star_exports {
-            if let Some(Some(target)) = record.requested_modules.get(request).copied() {
-                star_targets.push(target);
-            }
+fn collect_exports_rec(graph: &ModuleGraph, id: ModuleId, out: &mut Vec<String>) -> Res<()> {
+    let mut seen = Vec::new();
+    let mut work = vec![(id, true)];
+    while let Some((current, root)) = work.pop() {
+        if seen.contains(&current) {
+            continue;
         }
-        (names, star_targets)
-    };
-    for name in &names {
-        push_unique(out, name);
-    }
-    for target in star_targets {
-        let mut sub = Vec::new();
-        collect_exports_rec(graph, target, stack, &mut sub)?;
-        for name in sub {
-            if name != "default" {
+        seen.push(current);
+        let (names, star_targets) = {
+            let record = graph.record(current);
+            let local = record
+                .info
+                .local_exports
+                .iter()
+                .map(|entry| entry.0.clone());
+            let indirect = record
+                .info
+                .indirect_exports
+                .iter()
+                .map(|entry| entry.0.clone());
+            let names: Vec<String> = local.chain(indirect).collect();
+            let mut star_targets = Vec::new();
+            for &request in &record.info.star_exports {
+                if let Some(Some(target)) = record.requested_modules.get(request).copied() {
+                    star_targets.push(target);
+                }
+            }
+            (names, star_targets)
+        };
+        for name in names {
+            if root || name != "default" {
                 push_unique(out, &name);
             }
         }
+        for target in star_targets.into_iter().rev() {
+            work.push((target, false));
+        }
     }
-    stack.pop();
     Ok(())
 }
 
 pub(crate) fn collect_export_names(graph: &ModuleGraph, id: ModuleId) -> Res<Vec<String>> {
     let mut raw = Vec::new();
-    collect_exports_rec(graph, id, &mut Vec::new(), &mut raw)?;
+    collect_exports_rec(graph, id, &mut raw)?;
     let mut names = Vec::new();
     for name in raw {
         if names.contains(&name) {

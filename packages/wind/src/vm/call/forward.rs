@@ -429,9 +429,105 @@ pub(super) fn invoke_bound(
     let Some(bound) = bound_function(vm, callee) else {
         return Err(JsError::new(ErrorKind::InternalError, super::ERR_NO_CHUNK));
     };
-    let mut all = bound.args;
-    all.extend_from_slice(args);
-    vm.call_value(bound.target, bound.this, &all, host)
+    if !is_bound_value(vm, bound.target) {
+        let mut all = bound.args;
+        all.extend_from_slice(args);
+        return vm.call_value(bound.target, bound.this, &all, host);
+    }
+    let unwound = unwind_bound_chain(
+        vm,
+        bound,
+        callee,
+        Value::UNDEFINED,
+        args.len(),
+        |_vm, out| {
+            out.extend_from_slice(args);
+            Ok(())
+        },
+    )?;
+    vm.call_value(unwound.target, unwound.this, &unwound.args, host)
+}
+
+pub(crate) fn is_bound_value(vm: &Vm, value: Value) -> bool {
+    value.as_object().is_some_and(|id| {
+        let header = vm.heap.header(id);
+        header.kind == ObjectKind::Closure && header.flags & FLAG_BOUND != 0
+    })
+}
+
+pub(crate) struct UnwoundBound {
+    pub(crate) target: Value,
+    pub(crate) this: Value,
+    pub(crate) new_target: Value,
+    pub(crate) args: Args,
+}
+
+fn too_many_args() -> JsError {
+    JsError::new(ErrorKind::RangeError, super::ERR_MAX_STACK)
+}
+
+fn add_bound_args(args: Args, levels: &mut Vec<Args>, total: &mut usize) -> Result<(), JsError> {
+    if args.is_empty() {
+        return Ok(());
+    }
+    *total = total.checked_add(args.len()).ok_or_else(too_many_args)?;
+    if levels.len() == levels.capacity() && levels.try_reserve(1).is_err() {
+        return Err(too_many_args());
+    }
+    levels.push(args);
+    Ok(())
+}
+
+/// Walks the bound levels after `first`, combining their arguments in call order and
+/// charging one unit of fuel per level.
+pub(crate) fn unwind_bound_chain(
+    vm: &mut Vm,
+    first: BoundFunction,
+    first_closure: ObjectId,
+    mut new_target: Value,
+    tail_count: usize,
+    mut push_tail: impl FnMut(&mut Vm, &mut Args) -> Result<(), JsError>,
+) -> Result<UnwoundBound, JsError> {
+    let BoundFunction {
+        mut target,
+        mut this,
+        args,
+    } = first;
+    vm.charge_work(1)?;
+    if new_target.as_object() == Some(first_closure) {
+        new_target = target;
+    }
+    let mut levels = Vec::new();
+    let mut total = 0usize;
+    add_bound_args(args, &mut levels, &mut total)?;
+    while is_bound_value(vm, target) {
+        let Some(id) = target.as_object() else {
+            break;
+        };
+        let Some(next) = bound_function(vm, id) else {
+            break;
+        };
+        vm.charge_work(1)?;
+        if new_target.as_object() == Some(id) {
+            new_target = next.target;
+        }
+        this = next.this;
+        add_bound_args(next.args, &mut levels, &mut total)?;
+        target = next.target;
+    }
+    let total = total.checked_add(tail_count).ok_or_else(too_many_args)?;
+    let mut args = Args::new();
+    args.try_reserve(total).map_err(|_| too_many_args())?;
+    for level in levels.into_iter().rev() {
+        args.extend(level);
+    }
+    push_tail(vm, &mut args)?;
+    Ok(UnwoundBound {
+        target,
+        this,
+        new_target,
+        args,
+    })
 }
 
 /// Reads what `bind` stored in `callee`, or `None` when it is not a bound function.

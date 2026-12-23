@@ -833,7 +833,7 @@ impl<'a> Compiler<'a> {
                 arguments: self.atom_arguments,
                 new_target: self.atom_new_target,
             },
-        );
+        )?;
         let length = self.function_length(params) as u16;
         let param_count = u16::try_from(params.len)
             .map_err(|_| PError::new(ErrorKind::InternalError, "too many function parameters"))?;

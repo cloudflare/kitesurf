@@ -75,7 +75,13 @@ fn ordinary_has_instance(
         return Ok(Value::FALSE);
     }
     if let Some(target) = bound_target(vm, constructor) {
-        return instance_of_operator(vm, host, value, target);
+        let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
+            return Err(err(
+                ErrorKind::RangeError,
+                "Maximum call stack size exceeded",
+            ));
+        };
+        return instance_of_operator(&mut *guard.vm, host, value, target);
     }
     let Some(mut current) = value.as_object() else {
         return Ok(Value::FALSE);

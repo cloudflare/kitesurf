@@ -8,6 +8,7 @@ use rustc_hash::FxHashSet;
 
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::scope::{NameList, collect_block_lexicals, collect_function_vars, pattern_names};
+use crate::error::JsError;
 use crate::parser::ast::*;
 
 /// Compiler-owned atoms for `this`, `arguments`, and `new.target`.
@@ -23,7 +24,7 @@ pub(crate) fn free_reference_atoms(
     atoms: &AtomTable,
     func: &FunctionAst,
     special: SpecialAtoms,
-) -> FxHashSet<Atom> {
+) -> Result<FxHashSet<Atom>, JsError> {
     let mut scanner = FreeScanner {
         arena,
         atoms,
@@ -31,8 +32,8 @@ pub(crate) fn free_reference_atoms(
         scopes: Vec::new(),
         free: FxHashSet::default(),
     };
-    scanner.function_body(func);
-    scanner.free
+    scanner.function_body(func)?;
+    Ok(scanner.free)
 }
 
 struct FreeScanner<'a> {
@@ -75,7 +76,8 @@ impl FreeScanner<'_> {
         out
     }
 
-    fn function_body(&mut self, func: &FunctionAst) {
+    fn function_body(&mut self, func: &FunctionAst) -> Result<(), JsError> {
+        let _guard = crate::nesting::guard()?;
         let mut param_scope = FxHashSet::default();
         for &pat in self.arena.pat_items(func.params) {
             let mut names = NameList::new();
@@ -91,7 +93,7 @@ impl FreeScanner<'_> {
         }
         self.push_scope(param_scope);
         for &pat in self.arena.pat_items(func.params) {
-            self.binding_pat(pat);
+            self.binding_pat(pat)?;
         }
         let stmts = self.arena.stmt_items(func.body);
         let mut body_scope = FxHashSet::default();
@@ -108,17 +110,18 @@ impl FreeScanner<'_> {
         }
         self.push_scope(body_scope);
         if !func.expr_body.is_none() {
-            self.expr(func.expr_body);
+            self.expr(func.expr_body)?;
         } else {
             for &stmt in stmts {
-                self.stmt(stmt);
+                self.stmt(stmt)?;
             }
         }
         self.pop_scope();
         self.pop_scope();
+        Ok(())
     }
 
-    fn nested_function(&mut self, id: FnId) {
+    fn nested_function(&mut self, id: FnId) -> Result<(), JsError> {
         let func = &self.arena.functions[id.0 as usize];
         let own_name = func.name;
         let name_scope = own_name.map(|name| {
@@ -130,51 +133,56 @@ impl FreeScanner<'_> {
         if let Some(scope) = name_scope {
             self.push_scope(scope);
         }
-        self.function_body(func);
+        self.function_body(func)?;
         if pushed {
             self.pop_scope();
         }
+        Ok(())
     }
 
-    fn binding_pat(&mut self, id: PatId) {
+    fn binding_pat(&mut self, id: PatId) -> Result<(), JsError> {
         if id.is_none() {
-            return;
+            return Ok(());
         }
+        let _guard = crate::nesting::guard()?;
         let arena = self.arena;
         match &arena.pat(id).kind {
             PatKind::Ident(_) => {}
             PatKind::Array { elems } => {
                 for &pat in arena.pat_items(*elems) {
-                    self.binding_pat(pat);
+                    self.binding_pat(pat)?;
                 }
             }
             PatKind::Object { props } => {
                 for prop in arena.pat_props(*props) {
                     match prop {
                         PatProp::KeyValue { key, value } => {
-                            self.prop_key(*key);
-                            self.binding_pat(*value);
+                            self.prop_key(*key)?;
+                            self.binding_pat(*value)?;
                         }
-                        PatProp::Shorthand { init, .. } => self.expr(*init),
-                        PatProp::Rest(rest) => self.binding_pat(*rest),
+                        PatProp::Shorthand { init, .. } => self.expr(*init)?,
+                        PatProp::Rest(rest) => self.binding_pat(*rest)?,
                     }
                 }
             }
             PatKind::Default { pat, init } => {
-                self.binding_pat(*pat);
-                self.expr(*init);
+                self.binding_pat(*pat)?;
+                self.expr(*init)?;
             }
-            PatKind::Rest(inner) => self.binding_pat(*inner),
+            PatKind::Rest(inner) => self.binding_pat(*inner)?,
         }
+        Ok(())
     }
 
-    fn prop_key(&mut self, key: PropKey) {
+    fn prop_key(&mut self, key: PropKey) -> Result<(), JsError> {
         if let PropKey::Computed(expr) = key {
-            self.expr(expr);
+            self.expr(expr)?;
         }
+        Ok(())
     }
 
-    fn class(&mut self, id: ClassId) {
+    fn class(&mut self, id: ClassId) -> Result<(), JsError> {
+        let _guard = crate::nesting::guard()?;
         let arena = self.arena;
         let class = &arena.classes[id.0 as usize];
         let class_name = class.name;
@@ -186,20 +194,20 @@ impl FreeScanner<'_> {
             scope.insert(name);
             self.push_scope(scope);
         }
-        self.expr(heritage);
+        self.expr(heritage)?;
         for elem in arena.class_elems(elems) {
             match elem {
                 ClassElementAst::Method { key, func, .. } => {
-                    self.prop_key(*key);
-                    self.nested_function(*func);
+                    self.prop_key(*key)?;
+                    self.nested_function(*func)?;
                 }
                 ClassElementAst::Field { key, value, .. } => {
-                    self.prop_key(*key);
+                    self.prop_key(*key)?;
                     let mut scope = FxHashSet::default();
                     scope.insert(self.special.this);
                     scope.insert(self.special.new_target);
                     self.push_scope(scope);
-                    self.expr(*value);
+                    self.expr(*value)?;
                     self.pop_scope();
                 }
                 ClassElementAst::StaticBlock { body, .. } => {
@@ -215,7 +223,7 @@ impl FreeScanner<'_> {
                     }
                     self.push_scope(scope);
                     for &stmt in stmts {
-                        self.stmt(stmt);
+                        self.stmt(stmt)?;
                     }
                     self.pop_scope();
                 }
@@ -224,48 +232,63 @@ impl FreeScanner<'_> {
         if pushed {
             self.pop_scope();
         }
+        Ok(())
     }
 
-    fn template(&mut self, range: Range) {
+    fn template(&mut self, range: Range) -> Result<(), JsError> {
         let arena = self.arena;
         for part in arena.template_parts(range) {
             if let TemplatePart::Expr(expr) = part {
-                self.expr(*expr);
+                self.expr(*expr)?;
             }
         }
+        Ok(())
     }
 
-    fn expr(&mut self, mut id: ExprId) {
+    fn expr(&mut self, mut id: ExprId) -> Result<(), JsError> {
+        if id.is_none() {
+            return Ok(());
+        }
+        let _guard = crate::nesting::guard()?;
         let arena = self.arena;
         let atoms = self.atoms;
-        // Sums and chains of calls are nested to the left, as deeply as they are long. The parser
-        // accepts any length because it does not recurse there either.
+        // Sums, chains of calls and conditional tests are nested as deeply as they are long. The
+        // parser accepts any length because it does not recurse there either.
         let node = loop {
             if id.is_none() {
-                return;
+                return Ok(());
             }
             let node = arena.expr(id);
             id = match &node.kind {
                 ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-                    self.expr(*right);
+                    self.expr(*right)?;
                     *left
                 }
                 ExprKind::Member {
                     object, property, ..
                 } => {
                     if let MemberProp::Expr(expr) = property {
-                        self.expr(*expr);
+                        self.expr(*expr)?;
                     }
                     *object
                 }
                 ExprKind::Call { callee, args, .. } => {
                     for &arg in arena.expr_items(*args) {
-                        self.expr(arg);
+                        self.expr(arg)?;
                     }
                     if matches!(arena.expr(*callee).kind, ExprKind::Super) {
                         self.note(self.special.new_target);
                     }
                     *callee
+                }
+                ExprKind::Conditional {
+                    test,
+                    consequent,
+                    alternate,
+                } => {
+                    self.expr(*test)?;
+                    self.expr(*consequent)?;
+                    *alternate
                 }
                 _ => break node,
             };
@@ -275,6 +298,7 @@ impl FreeScanner<'_> {
             | ExprKind::Logical { .. }
             | ExprKind::Member { .. }
             | ExprKind::Call { .. }
+            | ExprKind::Conditional { .. }
             | ExprKind::Number(_)
             | ExprKind::BigInt(_)
             | ExprKind::String(_)
@@ -287,7 +311,7 @@ impl FreeScanner<'_> {
             ExprKind::Array { elems } => {
                 for elem in arena.array_elems(*elems) {
                     if let ArrayElem::Expr(expr) = elem {
-                        self.expr(*expr);
+                        self.expr(*expr)?;
                     }
                 }
             }
@@ -295,61 +319,52 @@ impl FreeScanner<'_> {
                 for prop in arena.prop_items(*props) {
                     match &arena.props[prop.0 as usize] {
                         PropAst::Init { key, value, .. } => {
-                            self.prop_key(*key);
-                            self.expr(*value);
+                            self.prop_key(*key)?;
+                            self.expr(*value)?;
                         }
                         PropAst::Method { key, func, .. } => {
-                            self.prop_key(*key);
-                            self.nested_function(*func);
+                            self.prop_key(*key)?;
+                            self.nested_function(*func)?;
                         }
-                        PropAst::Spread { arg } => self.expr(*arg),
+                        PropAst::Spread { arg } => self.expr(*arg)?,
                         PropAst::CoverInitialized { name, init } => {
                             self.note(*name);
-                            self.expr(*init);
+                            self.expr(*init)?;
                         }
                     }
                 }
             }
-            ExprKind::Template { parts } => self.template(*parts),
+            ExprKind::Template { parts } => self.template(*parts)?,
             ExprKind::TaggedTemplate { tag, parts } => {
-                self.expr(*tag);
-                self.template(*parts);
+                self.expr(*tag)?;
+                self.template(*parts)?;
             }
-            ExprKind::Function(func) => self.nested_function(*func),
-            ExprKind::Arrow(func) => self.nested_function(*func),
-            ExprKind::Class(class) => self.class(*class),
+            ExprKind::Function(func) => self.nested_function(*func)?,
+            ExprKind::Arrow(func) => self.nested_function(*func)?,
+            ExprKind::Class(class) => self.class(*class)?,
             ExprKind::Unary { arg, .. }
             | ExprKind::Update { arg, .. }
             | ExprKind::Await { arg }
-            | ExprKind::Spread { arg } => self.expr(*arg),
-            ExprKind::Yield { arg, .. } => self.expr(*arg),
+            | ExprKind::Spread { arg } => self.expr(*arg)?,
+            ExprKind::Yield { arg, .. } => self.expr(*arg)?,
             ExprKind::Assign { target, value, .. } => {
-                self.expr(*target);
-                self.expr(*value);
-            }
-            ExprKind::Conditional {
-                test,
-                consequent,
-                alternate,
-            } => {
-                self.expr(*test);
-                self.expr(*consequent);
-                self.expr(*alternate);
+                self.expr(*target)?;
+                self.expr(*value)?;
             }
             ExprKind::Sequence { items } => {
                 for &item in arena.expr_items(*items) {
-                    self.expr(item);
+                    self.expr(item)?;
                 }
             }
             ExprKind::New { callee, args } => {
-                self.expr(*callee);
+                self.expr(*callee)?;
                 for &arg in arena.expr_items(*args) {
-                    self.expr(arg);
+                    self.expr(arg)?;
                 }
             }
             ExprKind::ImportCall { args } => {
                 for &arg in arena.expr_items(*args) {
-                    self.expr(arg);
+                    self.expr(arg)?;
                 }
             }
             ExprKind::MetaProperty { meta, property } => {
@@ -358,14 +373,16 @@ impl FreeScanner<'_> {
                     self.note(self.special.new_target);
                 }
             }
-            ExprKind::Paren { inner } => self.expr(*inner),
+            ExprKind::Paren { inner } => self.expr(*inner)?,
         }
+        Ok(())
     }
 
-    fn stmt(&mut self, id: StmtId) {
+    fn stmt(&mut self, id: StmtId) -> Result<(), JsError> {
         if id.is_none() {
-            return;
+            return Ok(());
         }
+        let _guard = crate::nesting::guard()?;
         let arena = self.arena;
         let stmt = arena.stmt(id);
         match &stmt.kind {
@@ -377,17 +394,17 @@ impl FreeScanner<'_> {
                 }
                 self.push_scope(scope);
                 for &expr in stmts {
-                    self.stmt(expr);
+                    self.stmt(expr)?;
                 }
                 self.pop_scope();
             }
             StmtKind::Empty | StmtKind::Break { .. } | StmtKind::Continue { .. } => {}
             StmtKind::Debugger => {}
-            StmtKind::Expr { expr } => self.expr(*expr),
+            StmtKind::Expr { expr } => self.expr(*expr)?,
             StmtKind::VarDecl { decls, .. } => {
                 for decl in arena.declarators(*decls) {
-                    self.binding_pat(decl.pat);
-                    self.expr(decl.init);
+                    self.binding_pat(decl.pat)?;
+                    self.expr(decl.init)?;
                 }
             }
             StmtKind::If {
@@ -395,9 +412,31 @@ impl FreeScanner<'_> {
                 consequent,
                 alternate,
             } => {
-                self.expr(*test);
-                self.stmt(*consequent);
-                self.stmt(*alternate);
+                let mut test = *test;
+                let mut consequent = *consequent;
+                let mut alternate = *alternate;
+                loop {
+                    self.expr(test)?;
+                    self.stmt(consequent)?;
+                    if alternate.is_none() {
+                        return Ok(());
+                    }
+                    let (next_test, next_consequent, next_alternate) =
+                        match &arena.stmt(alternate).kind {
+                            StmtKind::If {
+                                test,
+                                consequent,
+                                alternate,
+                            } => (*test, *consequent, *alternate),
+                            _ => {
+                                self.stmt(alternate)?;
+                                return Ok(());
+                            }
+                        };
+                    test = next_test;
+                    consequent = next_consequent;
+                    alternate = next_alternate;
+                }
             }
             StmtKind::For {
                 init,
@@ -421,17 +460,17 @@ impl FreeScanner<'_> {
                 }
                 match init {
                     ForInit::None => {}
-                    ForInit::Expr(expr) => self.expr(*expr),
+                    ForInit::Expr(expr) => self.expr(*expr)?,
                     ForInit::Var(_, decls) => {
                         for decl in arena.declarators(*decls) {
-                            self.binding_pat(decl.pat);
-                            self.expr(decl.init);
+                            self.binding_pat(decl.pat)?;
+                            self.expr(decl.init)?;
                         }
                     }
                 }
-                self.expr(*test);
-                self.expr(*update);
-                self.stmt(*body);
+                self.expr(*test)?;
+                self.expr(*update)?;
+                self.stmt(*body)?;
                 if pushed {
                     self.pop_scope();
                 }
@@ -455,32 +494,32 @@ impl FreeScanner<'_> {
                     self.push_scope(loop_scope);
                 }
                 match left {
-                    ForHead::Expr(expr) => self.expr(*expr),
+                    ForHead::Expr(expr) => self.expr(*expr)?,
                     ForHead::Var(_, decls) => {
                         for decl in arena.declarators(*decls) {
-                            self.binding_pat(decl.pat);
+                            self.binding_pat(decl.pat)?;
                         }
                     }
                 }
-                self.expr(*right);
-                self.stmt(*body);
+                self.expr(*right)?;
+                self.stmt(*body)?;
                 if pushed {
                     self.pop_scope();
                 }
             }
             StmtKind::While { test, body } => {
-                self.expr(*test);
-                self.stmt(*body);
+                self.expr(*test)?;
+                self.stmt(*body)?;
             }
             StmtKind::DoWhile { body, test } => {
-                self.stmt(*body);
-                self.expr(*test);
+                self.stmt(*body)?;
+                self.expr(*test)?;
             }
             StmtKind::Switch {
                 discriminant,
                 cases,
             } => {
-                self.expr(*discriminant);
+                self.expr(*discriminant)?;
                 let cases = *cases;
                 let mut scope = FxHashSet::default();
                 for case in arena.cases(cases) {
@@ -490,9 +529,9 @@ impl FreeScanner<'_> {
                 }
                 self.push_scope(scope);
                 for case in arena.cases(cases) {
-                    self.expr(case.test);
+                    self.expr(case.test)?;
                     for &stmt in arena.stmt_items(case.consequent) {
-                        self.stmt(stmt);
+                        self.stmt(stmt)?;
                     }
                 }
                 self.pop_scope();
@@ -502,29 +541,30 @@ impl FreeScanner<'_> {
                 handler,
                 finalizer,
             } => {
-                self.stmt(*block);
+                self.stmt(*block)?;
                 if let Some(clause) = handler {
                     let scope = self.pattern_atoms(clause.param);
                     let pushed = !scope.is_empty();
                     if pushed {
                         self.push_scope(scope);
                     }
-                    self.binding_pat(clause.param);
-                    self.stmt(clause.body);
+                    self.binding_pat(clause.param)?;
+                    self.stmt(clause.body)?;
                     if pushed {
                         self.pop_scope();
                     }
                 }
-                self.stmt(*finalizer);
+                self.stmt(*finalizer)?;
             }
-            StmtKind::Throw { arg } | StmtKind::Return { arg } => self.expr(*arg),
+            StmtKind::Throw { arg } | StmtKind::Return { arg } => self.expr(*arg)?,
             StmtKind::With { object, body } => {
-                self.expr(*object);
-                self.stmt(*body);
+                self.expr(*object)?;
+                self.stmt(*body)?;
             }
-            StmtKind::Labeled { body, .. } => self.stmt(*body),
-            StmtKind::FunctionDecl { func } => self.nested_function(*func),
-            StmtKind::ClassDecl { class } => self.class(*class),
+            StmtKind::Labeled { body, .. } => self.stmt(*body)?,
+            StmtKind::FunctionDecl { func } => self.nested_function(*func)?,
+            StmtKind::ClassDecl { class } => self.class(*class)?,
         }
+        Ok(())
     }
 }

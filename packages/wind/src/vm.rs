@@ -9,7 +9,8 @@ mod call_cold;
 pub(crate) mod call_text;
 mod collect;
 pub(crate) use call::{
-    Callback, bound_function, closure_payload, fast_prototype, mark_shortcuts, with_callback,
+    Callback, bound_function, closure_payload, fast_prototype, is_bound_value, mark_shortcuts,
+    unwind_bound_chain, with_callback,
 };
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
 pub(crate) use call_cold::construct_value as construct_value_inner;

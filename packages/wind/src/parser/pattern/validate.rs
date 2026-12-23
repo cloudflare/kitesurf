@@ -192,13 +192,18 @@ fn collect_direct_lexical(arena: &AstArena, stmts: &[StmtId], out: &mut SmallVec
     }
 }
 
-fn collect_var_stmt(arena: &AstArena, stmt: StmtId, out: &mut SmallVec<[Atom; 8]>) {
+fn collect_var_stmt(
+    arena: &AstArena,
+    stmt: StmtId,
+    out: &mut SmallVec<[Atom; 8]>,
+) -> Result<(), JsError> {
+    let _guard = crate::nesting::guard()?;
     let node = arena.stmt(stmt);
     match &node.kind {
         StmtKind::VarDecl { kind, decls } if *kind == VarKind::Var => {
             collect_declarator_names(arena, *decls, out);
         }
-        StmtKind::Block { body } => collect_var_range(arena, *body, out),
+        StmtKind::Block { body } => collect_var_range(arena, *body, out)?,
         StmtKind::If {
             consequent,
             alternate,
@@ -207,7 +212,7 @@ fn collect_var_stmt(arena: &AstArena, stmt: StmtId, out: &mut SmallVec<[Atom; 8]
             let mut consequent = *consequent;
             let mut alternate = *alternate;
             loop {
-                collect_var_stmt(arena, consequent, out);
+                collect_var_stmt(arena, consequent, out)?;
                 if alternate.is_none() {
                     break;
                 }
@@ -217,7 +222,7 @@ fn collect_var_stmt(arena: &AstArena, stmt: StmtId, out: &mut SmallVec<[Atom; 8]
                     ..
                 } = arena.stmt(alternate).kind
                 else {
-                    collect_var_stmt(arena, alternate, out);
+                    collect_var_stmt(arena, alternate, out)?;
                     break;
                 };
                 consequent = next_consequent;
@@ -228,22 +233,22 @@ fn collect_var_stmt(arena: &AstArena, stmt: StmtId, out: &mut SmallVec<[Atom; 8]
             if let ForInit::Var(VarKind::Var, decls) = init {
                 collect_declarator_names(arena, *decls, out);
             }
-            collect_var_stmt(arena, *body, out);
+            collect_var_stmt(arena, *body, out)?;
         }
         StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
             if let ForHead::Var(VarKind::Var, decls) = left {
                 collect_declarator_names(arena, *decls, out);
             }
-            collect_var_stmt(arena, *body, out);
+            collect_var_stmt(arena, *body, out)?;
         }
         StmtKind::While { body, .. }
         | StmtKind::DoWhile { body, .. }
-        | StmtKind::With { body, .. } => collect_var_stmt(arena, *body, out),
+        | StmtKind::With { body, .. } => collect_var_stmt(arena, *body, out)?,
         StmtKind::Labeled { body, .. } => {
             let mut cur = *body;
             loop {
                 let StmtKind::Labeled { body, .. } = arena.stmt(cur).kind else {
-                    collect_var_stmt(arena, cur, out);
+                    collect_var_stmt(arena, cur, out)?;
                     break;
                 };
                 cur = body;
@@ -251,7 +256,7 @@ fn collect_var_stmt(arena: &AstArena, stmt: StmtId, out: &mut SmallVec<[Atom; 8]
         }
         StmtKind::Switch { cases, .. } => {
             for case in arena.cases(*cases) {
-                collect_var_range(arena, case.consequent, out);
+                collect_var_range(arena, case.consequent, out)?;
             }
         }
         StmtKind::Try {
@@ -259,22 +264,28 @@ fn collect_var_stmt(arena: &AstArena, stmt: StmtId, out: &mut SmallVec<[Atom; 8]
             handler,
             finalizer,
         } => {
-            collect_var_stmt(arena, *block, out);
+            collect_var_stmt(arena, *block, out)?;
             if let Some(clause) = handler {
-                collect_var_stmt(arena, clause.body, out);
+                collect_var_stmt(arena, clause.body, out)?;
             }
             if !finalizer.is_none() {
-                collect_var_stmt(arena, *finalizer, out);
+                collect_var_stmt(arena, *finalizer, out)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
-fn collect_var_range(arena: &AstArena, range: Range, out: &mut SmallVec<[Atom; 8]>) {
+fn collect_var_range(
+    arena: &AstArena,
+    range: Range,
+    out: &mut SmallVec<[Atom; 8]>,
+) -> Result<(), JsError> {
     for &stmt in arena.stmt_items(range) {
-        collect_var_stmt(arena, stmt, out);
+        collect_var_stmt(arena, stmt, out)?;
     }
+    Ok(())
 }
 
 fn check_scope_list(
@@ -330,7 +341,7 @@ fn check_scope_list(
             }
             continue;
         }
-        collect_var_stmt(arena, stmt, &mut vars);
+        collect_var_stmt(arena, stmt, &mut vars)?;
     }
     let many = vars.len() > FEW_NAMES && lexical.len() > 1;
     let table: FxHashSet<Atom> = vars.iter().copied().filter(|_| many).collect();
@@ -581,7 +592,7 @@ impl Validator<'_> {
         let mut lexical: SmallVec<[Atom; 8]> = SmallVec::new();
         collect_declarator_names(self.arena, decls, &mut lexical);
         let mut vars: SmallVec<[Atom; 8]> = SmallVec::new();
-        collect_var_stmt(self.arena, body, &mut vars);
+        collect_var_stmt(self.arena, body, &mut vars)?;
         for atom in lexical {
             if vars.contains(&atom) {
                 return Err(redeclared(self.atoms, atom, self.arena.stmt(body).span));
@@ -608,7 +619,7 @@ impl Validator<'_> {
         let simple = matches!(self.arena.pat(param).kind, PatKind::Ident(_));
         let mut vars: SmallVec<[Atom; 8]> = SmallVec::new();
         if !simple {
-            collect_var_stmt(self.arena, body, &mut vars);
+            collect_var_stmt(self.arena, body, &mut vars)?;
         }
         // Annex B lets a `var` in the block have the name of a plain parameter, which old pages
         // do. The names of a pattern are not part of that exception.

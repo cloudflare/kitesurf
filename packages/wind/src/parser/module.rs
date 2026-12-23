@@ -51,11 +51,11 @@ impl Parser<'_> {
                     }
                 }
                 ModuleItem::Stmt(stmt) => {
-                    self.collect_stmt_decls(*stmt, &mut lex, &mut vars, &mut locals);
+                    self.collect_stmt_decls(*stmt, &mut lex, &mut vars, &mut locals)?;
                 }
                 ModuleItem::Export(decl) => match decl {
                     ExportDecl::Declaration(stmt) => {
-                        self.collect_stmt_decls(*stmt, &mut lex, &mut vars, &mut locals);
+                        self.collect_stmt_decls(*stmt, &mut lex, &mut vars, &mut locals)?;
                         self.collect_exported_decls(*stmt, &mut exports, span);
                     }
                     ExportDecl::DefaultExpr(_) => exports.push(("default".into(), span)),
@@ -130,9 +130,9 @@ impl Parser<'_> {
         lex: &mut Vec<(Atom, Span)>,
         vars: &mut Vec<(Atom, Span)>,
         locals: &mut Vec<Atom>,
-    ) {
+    ) -> Result<(), JsError> {
         if stmt_id.is_none() {
-            return;
+            return Ok(());
         }
         let node = self.arena.stmt(stmt_id);
         match &node.kind {
@@ -162,8 +162,9 @@ impl Parser<'_> {
                     locals.push(name);
                 }
             }
-            _ => self.collect_nested_vars(stmt_id, vars),
+            _ => return self.collect_nested_vars(stmt_id, vars),
         }
+        Ok(())
     }
 
     fn collect_exported_decls(
@@ -225,10 +226,15 @@ impl Parser<'_> {
         }
     }
 
-    fn collect_nested_vars(&self, stmt_id: StmtId, vars: &mut Vec<(Atom, Span)>) {
+    fn collect_nested_vars(
+        &self,
+        stmt_id: StmtId,
+        vars: &mut Vec<(Atom, Span)>,
+    ) -> Result<(), JsError> {
         if stmt_id.is_none() {
-            return;
+            return Ok(());
         }
+        let _guard = crate::nesting::guard()?;
         let node = self.arena.stmt(stmt_id);
         match &node.kind {
             super::ast::StmtKind::VarDecl { kind, decls } if *kind == VarKind::Var => {
@@ -240,7 +246,7 @@ impl Parser<'_> {
             }
             super::ast::StmtKind::Block { body } => {
                 for &inner in self.arena.stmt_items(*body) {
-                    self.collect_nested_vars(inner, vars);
+                    self.collect_nested_vars(inner, vars)?;
                 }
             }
             super::ast::StmtKind::If {
@@ -248,8 +254,27 @@ impl Parser<'_> {
                 alternate,
                 ..
             } => {
-                self.collect_nested_vars(*consequent, vars);
-                self.collect_nested_vars(*alternate, vars);
+                let mut consequent = *consequent;
+                let mut alternate = *alternate;
+                loop {
+                    self.collect_nested_vars(consequent, vars)?;
+                    if alternate.is_none() {
+                        break;
+                    }
+                    let (next_consequent, next_alternate) = match &self.arena.stmt(alternate).kind {
+                        super::ast::StmtKind::If {
+                            consequent,
+                            alternate,
+                            ..
+                        } => (*consequent, *alternate),
+                        _ => {
+                            self.collect_nested_vars(alternate, vars)?;
+                            break;
+                        }
+                    };
+                    consequent = next_consequent;
+                    alternate = next_alternate;
+                }
             }
             super::ast::StmtKind::For {
                 init: super::ast::ForInit::Var(VarKind::Var, decls),
@@ -261,13 +286,13 @@ impl Parser<'_> {
                     self.pat_names(decl.pat, &mut names);
                 }
                 vars.extend(names);
-                self.collect_nested_vars(*body, vars);
+                self.collect_nested_vars(*body, vars)?;
             }
             super::ast::StmtKind::For { body, .. }
             | super::ast::StmtKind::While { body, .. }
             | super::ast::StmtKind::DoWhile { body, .. }
             | super::ast::StmtKind::Labeled { body, .. } => {
-                self.collect_nested_vars(*body, vars);
+                self.collect_nested_vars(*body, vars)?;
             }
             super::ast::StmtKind::ForIn { left, body, .. }
             | super::ast::StmtKind::ForOf { left, body, .. } => {
@@ -278,28 +303,29 @@ impl Parser<'_> {
                     }
                     vars.extend(names);
                 }
-                self.collect_nested_vars(*body, vars);
+                self.collect_nested_vars(*body, vars)?;
             }
             super::ast::StmtKind::Try {
                 block,
                 handler,
                 finalizer,
             } => {
-                self.collect_nested_vars(*block, vars);
+                self.collect_nested_vars(*block, vars)?;
                 if let Some(catch) = handler {
-                    self.collect_nested_vars(catch.body, vars);
+                    self.collect_nested_vars(catch.body, vars)?;
                 }
-                self.collect_nested_vars(*finalizer, vars);
+                self.collect_nested_vars(*finalizer, vars)?;
             }
             super::ast::StmtKind::Switch { cases, .. } => {
                 for case in self.arena.cases(*cases) {
                     for &inner in self.arena.stmt_items(case.consequent) {
-                        self.collect_nested_vars(inner, vars);
+                        self.collect_nested_vars(inner, vars)?;
                     }
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn parse_module_item(&mut self) -> Result<ModuleItemId, JsError> {

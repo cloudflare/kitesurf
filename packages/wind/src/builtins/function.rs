@@ -18,7 +18,10 @@ use crate::host::{HostHooks, PropDesc};
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, StringId, UpvalId, Value};
-use crate::vm::{NativeFn, Vm, bound_function, closure_payload, encode_ext, get_property, object_with};
+use crate::vm::{
+    NativeFn, Vm, bound_function, closure_payload, encode_ext, get_property, is_bound_value,
+    object_with, unwind_bound_chain,
+};
 
 mod instance_of;
 pub(crate) use instance_of::instance_of_operator;
@@ -29,7 +32,7 @@ mod source_tests;
 use super::object::{
     CLOSURE_META_FLAG, add_method, define_data, is_callable, own_entry, set_function_meta,
 };
-use super::{R, arg, array_get, array_len, ctor, err, sval, to_bool, to_text, with_roots};
+use super::{R, arg, array_get, array_len, ctor, err, sval, to_bool, to_str, with_roots};
 
 const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 const META_FLAGS: PropertyFlags = PropertyFlags::CONFIGURABLE;
@@ -114,6 +117,36 @@ fn bound_target(vm: &Vm, value: Value) -> Option<Value> {
     vm.heap.upvalues.get_raw(upval.raw()).map(|cell| cell.value)
 }
 
+fn push_source_escape(out: &mut String, unit: u16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('\\');
+    out.push('u');
+    for shift in (0..4u32).rev() {
+        let nibble = ((u32::from(unit) >> (shift * 4)) & 0xF) as usize;
+        out.push(char::from(HEX[nibble]));
+    }
+}
+
+fn function_source_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<String> {
+    let id = to_str(vm, host, value)?;
+    if vm.heap.strings.is_ascii(id) {
+        return Ok(vm.heap.strings.to_rust_string_lossy(id));
+    }
+    let (source, has_surrogates) = crate::parser::string_source(&vm.heap.strings, id);
+    if !has_surrogates {
+        return Ok(source);
+    }
+    let mut escaped = String::with_capacity(source.len() + 12);
+    for ch in source.chars() {
+        if let Some(unit) = crate::parser::surrogate_placeholder_unit(ch) {
+            push_source_escape(&mut escaped, unit);
+        } else {
+            escaped.push(ch);
+        }
+    }
+    Ok(escaped)
+}
+
 fn function_ctor_parts(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -123,7 +156,7 @@ fn function_ctor_parts(
     let mut body = String::new();
     let count = args.len();
     for (index, &value) in args.iter().enumerate() {
-        let text = to_text(vm, host, value)?;
+        let text = function_source_text(vm, host, value)?;
         if index + 1 == count {
             body = text;
         } else {
@@ -310,9 +343,36 @@ fn bound_call_trampoline(
         return Err(err(ErrorKind::InternalError, "bound function is missing"));
     };
     let new_target = arg(args, 0);
+    let call_args = arg(args, 1).as_object();
+    let call_count = call_args.map_or(0, |id| array_len(vm, id));
+    if is_bound_value(vm, bound.target) {
+        let unwound = unwind_bound_chain(
+            vm,
+            bound,
+            closure,
+            new_target,
+            call_count as usize,
+            |vm, out| {
+                if let Some(id) = call_args {
+                    out.extend((0..call_count).map(|index| array_get(vm, id, index)));
+                }
+                Ok(())
+            },
+        )?;
+        if unwound.new_target.is_undefined() {
+            let this_arg = coerce_this_argument(vm, host, unwound.target, unwound.this)?;
+            return vm.call_value(unwound.target, this_arg, &unwound.args, host);
+        }
+        return vm.construct_value_with_target(
+            host,
+            unwound.target,
+            &unwound.args,
+            unwound.new_target,
+        );
+    }
     let mut combined = bound.args;
-    if let Some(id) = arg(args, 1).as_object() {
-        combined.extend((0..array_len(vm, id)).map(|index| array_get(vm, id, index)));
+    if let Some(id) = call_args {
+        combined.extend((0..call_count).map(|index| array_get(vm, id, index)));
     }
     let target = bound.target;
     if new_target.is_undefined() {

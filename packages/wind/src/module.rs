@@ -15,4 +15,6 @@ pub mod tla;
 #[cfg(test)]
 mod evaluation_tests;
 #[cfg(test)]
+mod nesting_tests;
+#[cfg(test)]
 mod runtime_tests;

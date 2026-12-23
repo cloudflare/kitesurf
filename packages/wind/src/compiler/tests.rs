@@ -33,6 +33,7 @@ mod large_calls;
 mod limits;
 mod loop_lexical;
 mod new_class_expr;
+mod nesting_chains;
 mod new_target;
 mod numeric_code;
 mod ordinary_code;

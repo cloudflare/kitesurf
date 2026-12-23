@@ -688,7 +688,7 @@ impl<'a> Compiler<'a> {
         }
         let uses_arguments = !is_arrow && (func_mentions_arguments || func_has_direct_eval);
         let arguments_use = match uses_arguments {
-            true => self.arguments_use(fn_id, &plans),
+            true => self.arguments_use(fn_id, &plans)?,
             false => ArgumentsUse::Object,
         };
         let indexed_arguments =

@@ -11,8 +11,9 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, Value};
 use super::call::{
-    ERR_MAX_STACK, body_of, chunk_is_derived_ctor, closure_flags, fast_prototype, instance,
-    is_default_derived_ctor, is_host_callable, pop_frame_cleanup, push_from_rust,
+    ERR_MAX_STACK, body_of, bound_function, chunk_is_derived_ctor, closure_flags, fast_prototype,
+    instance, is_bound_value, is_default_derived_ctor, is_host_callable, pop_frame_cleanup,
+    push_from_rust, unwind_bound_chain,
 };
 use super::frame::{
     CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_SAMPLED,
@@ -53,50 +54,66 @@ pub(super) fn hidden_private(vm: &Vm, atom: Atom) -> bool {
 pub(crate) fn is_user_private(vm: &Vm, atom: Atom) -> bool {
     is_private_key(atom) || (private_raw_atom(atom).is_some() && !hidden_private(vm, atom))
 }
+fn bound_target(vm: &Vm, header: ObjHeader) -> Option<Value> {
+    vm.heap
+        .closures
+        .get_raw(header.payload as u32)
+        .and_then(|data| data.upvalues.first().copied())
+        .and_then(|upvalue| vm.heap.upvalues.get_raw(upvalue.raw()))
+        .map(|cell| cell.value)
+}
 pub(crate) fn closure_is_constructor(vm: &Vm, id: ObjectId) -> bool {
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Closure || header.flags & FLAG_NON_CONSTRUCTIBLE != 0 {
-        return false;
-    }
-    let Some(flags) = closure_flags(vm, header) else {
-        return false;
-    };
-    if flags.0 & BOUND_CHUNK_FLAG != 0 {
-        let target = vm
-            .heap
-            .closures
-            .get_raw(header.payload as u32)
-            .and_then(|data| data.upvalues.first().copied())
-            .and_then(|upvalue| vm.heap.upvalues.get_raw(upvalue.raw()))
-            .map(|cell| cell.value);
-        return target.is_some_and(|value| value_is_constructor(vm, value));
-    }
-    const NON_CTOR: u16 =
-        ChunkFlags::ARROW | ChunkFlags::GENERATOR | ChunkFlags::ASYNC | ChunkFlags::METHOD;
-    flags.0 & NON_CTOR == 0 && (header.flags & FLAG_CTOR != 0 || flags.0 & CTOR_FLAGS == 0)
+    value_is_constructor(vm, Value::from_object(id))
 }
 pub(crate) fn value_is_constructor(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    match header.kind {
-        ObjectKind::Closure => closure_is_constructor(vm, id),
-        ObjectKind::NativeFn => {
-            vm.natives
-                .get(header.aux_u32 as usize)
-                .is_some_and(|n| vm.atoms.resolve(n.name) == Some("Symbol"))
-                || (header.flags & FLAG_CTOR != 0 && header.flags & FLAG_NON_CONSTRUCTIBLE == 0)
+    let mut current = value;
+    loop {
+        let Some(id) = current.as_object() else {
+            return false;
+        };
+        let header = vm.heap.header(id);
+        match header.kind {
+            ObjectKind::Proxy => {
+                let Some(proxy) = vm.heap.proxies.get_raw(header.payload as u32) else {
+                    return false;
+                };
+                current = proxy.target;
+            }
+            ObjectKind::Closure => {
+                if header.flags & FLAG_NON_CONSTRUCTIBLE != 0 {
+                    return false;
+                }
+                let Some(flags) = closure_flags(vm, header) else {
+                    return false;
+                };
+                if flags.0 & BOUND_CHUNK_FLAG != 0 {
+                    let Some(target) = bound_target(vm, header) else {
+                        return false;
+                    };
+                    current = target;
+                    continue;
+                }
+                const NON_CTOR: u16 = ChunkFlags::ARROW
+                    | ChunkFlags::GENERATOR
+                    | ChunkFlags::ASYNC
+                    | ChunkFlags::METHOD;
+                return flags.0 & NON_CTOR == 0
+                    && (header.flags & FLAG_CTOR != 0 || flags.0 & CTOR_FLAGS == 0);
+            }
+            ObjectKind::NativeFn => {
+                return vm
+                    .natives
+                    .get(header.aux_u32 as usize)
+                    .is_some_and(|n| vm.atoms.resolve(n.name) == Some("Symbol"))
+                    || (header.flags & FLAG_CTOR != 0
+                        && header.flags & FLAG_NON_CONSTRUCTIBLE == 0);
+            }
+            ObjectKind::Host => {
+                return header.flags & crate::heap::FLAG_CALLABLE != 0
+                    && header.flags & FLAG_CTOR != 0;
+            }
+            _ => return false,
         }
-        ObjectKind::Host => {
-            header.flags & crate::heap::FLAG_CALLABLE != 0 && header.flags & FLAG_CTOR != 0
-        }
-        ObjectKind::Proxy => vm
-            .heap
-            .proxies
-            .get_raw(header.payload as u32)
-            .is_some_and(|proxy| value_is_constructor(vm, proxy.target)),
-        _ => false,
     }
 }
 fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> ReturnOutcome {
@@ -334,6 +351,29 @@ pub(crate) fn construct_value_with_target(
     } else {
         new_target
     };
+    if let Some(id) = callee.as_object()
+        && is_bound_value(vm, callee)
+        && bound_target(vm, vm.heap.header(id)).is_some_and(|target| is_bound_value(vm, target))
+    {
+        let Some(first) = bound_function(vm, id) else {
+            return Err(JsError::new(
+                ErrorKind::InternalError,
+                "bound function is missing",
+            ));
+        };
+        let unwound = unwind_bound_chain(vm, first, id, new_target, args.len(), |_vm, out| {
+            out.extend_from_slice(args);
+            Ok(())
+        })?;
+        return rooted_construct(
+            vm,
+            host,
+            unwound.target,
+            &unwound.args,
+            unwound.new_target,
+            None,
+        );
+    }
     rooted_construct(vm, host, callee, args, new_target, None)
 }
 impl Vm {

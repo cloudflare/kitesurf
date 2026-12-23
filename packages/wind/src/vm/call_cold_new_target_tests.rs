@@ -131,6 +131,59 @@ fn reflect_construct_feature_test_observes_the_new_target_prototype() {
 }
 
 #[test]
+fn mixed_bound_and_proxy_chains_keep_constructor_checks() {
+    let source = "let f = function () { if (this) this.ok = 1; return 'r'; }; \
+        f = new Proxy(f, {}); \
+        f = f.bind(null); \
+        f = new Proxy(f, {}); \
+        [Array.from.call(f, [1]).length, new f().ok, f()].join('|')";
+    assert_eq!(eval(source), "1|1|r");
+}
+
+#[test]
+fn thousand_proxy_chain_constructs() {
+    let source = "let f = function () { this.ok = 1; }; \
+        for (let i = 0; i < 1000; i++) f = new Proxy(f, {}); \
+        const value = new f(); \
+        [value.ok, Object.getPrototypeOf(value) === f.prototype].join('|')";
+    assert_eq!(eval(source), "1|true");
+}
+
+#[test]
+fn very_long_proxy_chain_constructs_or_throws_range_error() {
+    let source = "let f = function () { this.ok = 1; }; \
+        for (let i = 0; i < 20000; i++) f = new Proxy(f, {}); \
+        let out; \
+        try { out = 'ok:' + new f().ok; } catch (e) { out = e.name + ':' + e.message; } \
+        out";
+    let result = crate::eval_fresh(source).expect("proxy check should finish");
+    assert!(
+        result == "ok:1" || result.starts_with("RangeError:"),
+        "{result}"
+    );
+}
+
+#[test]
+fn long_proxy_chain_calls_work_and_constructs_hit_stack_limit() {
+    let source = "let f = function () { return 1; }; \
+        for (let i = 0; i < 100000; i++) f = new Proxy(f, {}); \
+        const out = []; \
+        try { out.push('call:' + f()); } catch (e) { \
+          out.push('call:' + e.name + ':' + e.message); } \
+        try { out.push('new:' + typeof new f()); } catch (e) { \
+          out.push('new:' + e.name + ':' + e.message); } \
+        out.join('|')";
+    let result = crate::eval_fresh(source).expect("proxy chain check should finish");
+    let mut parts = result.split('|');
+    assert_eq!(parts.next(), Some("call:1"), "{result}");
+    let constructed = parts.next().unwrap_or("");
+    assert!(
+        constructed == "new:object" || constructed.starts_with("new:RangeError:"),
+        "{result}"
+    );
+}
+
+#[test]
 fn deep_default_derived_chain_constructs_without_stack_overflow() {
     let source = "let C = Array; \
         for (let i = 0; i < 2000; i++) C = class extends C {}; \

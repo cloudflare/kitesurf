@@ -462,7 +462,7 @@ fn compile_module_part(
         )
     })?;
     if part != ModulePart::Link
-        && contains_module_top_level_await(program)
+        && contains_module_top_level_await(program)?
         && let Some(body) = chunks.get_mut(id).and_then(|chunk| chunk.as_resident_mut())
     {
         body.flags.0 |= ChunkFlags::ASYNC;

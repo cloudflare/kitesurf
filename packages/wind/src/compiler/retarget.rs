@@ -145,20 +145,8 @@ impl Compiler<'_> {
         let arena = self.arena;
         match arena.expr(unwrap_paren(arena, value)).kind {
             // Each arm writes `reg` last, so neither needs a Mov after the join.
-            ExprKind::Conditional {
-                test,
-                consequent,
-                alternate,
-            } => {
-                let else_label = self.new_label();
-                let end_label = self.new_label();
-                self.emit_branch_false(test, else_label, span)?;
-                self.compile_local_store(consequent, reg, None, span)?;
-                self.emit_jmp_label(end_label, span);
-                self.bind_label(else_label);
-                self.compile_local_store(alternate, reg, None, span)?;
-                self.bind_label(end_label);
-                return Ok(());
+            ExprKind::Conditional { .. } => {
+                return self.compile_local_store_conditional_chain(value, reg, span);
             }
             ExprKind::Assign {
                 op: AssignOp::Assign,
@@ -196,6 +184,39 @@ impl Compiler<'_> {
             self.emit_mov(reg, tmp, span);
         }
         self.free_temps(mark);
+        Ok(())
+    }
+
+    fn compile_local_store_conditional_chain(
+        &mut self,
+        mut value: ExprId,
+        reg: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let arena = self.arena;
+        let mut ends = Vec::new();
+        loop {
+            let ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } = arena.expr(unwrap_paren(arena, value)).kind
+            else {
+                self.compile_local_store(value, reg, None, span)?;
+                break;
+            };
+            let else_label = self.new_label();
+            let end_label = self.new_label();
+            self.emit_branch_false(test, else_label, span)?;
+            self.compile_local_store(consequent, reg, None, span)?;
+            self.emit_jmp_label(end_label, span);
+            self.bind_label(else_label);
+            ends.push(end_label);
+            value = alternate;
+        }
+        for end in ends.into_iter().rev() {
+            self.bind_label(end);
+        }
         Ok(())
     }
 

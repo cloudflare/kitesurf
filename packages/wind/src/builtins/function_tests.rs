@@ -32,6 +32,24 @@ fn function_constructor_creates_callable_closures() {
 }
 
 #[test]
+fn function_constructor_keeps_lone_surrogates_in_its_source() {
+    assert_eq!(
+        eval(r#"var s = new Function("return '\uD800'")(); [s.length, s.charCodeAt(0)].join('|')"#),
+        "1|55296"
+    );
+    assert_eq!(
+        eval(
+            r#"var s = new Function("return '😀'")(); [s.length, s.charCodeAt(0), s.charCodeAt(1)].join('|')"#
+        ),
+        "2|55357|56832"
+    );
+    assert_eq!(
+        eval(r#"new Function("return '\\uD800'")().charCodeAt(0)"#),
+        "55296"
+    );
+}
+
+#[test]
 fn function_constructor_rejects_invalid_sources() {
     expect_syntax_error("Function('a)', '')");
     expect_syntax_error("Function('return 1 } {')");
@@ -266,6 +284,134 @@ fn bound_function_constructs_target_and_forwards_new_target() {
         ),
         "true"
     );
+}
+
+#[test]
+fn bound_chains_keep_argument_order_and_innermost_this() {
+    assert_eq!(
+        eval(
+            "function f(...a) { return a.join('|'); } \
+             let b = f.bind(null, 'inner'); b = b.bind(null, 'middle'); \
+             b = b.bind(null, 'outer'); b('call')"
+        ),
+        "inner|middle|outer|call"
+    );
+    assert_eq!(
+        eval(
+            "function C(...a) { this.a = a.join('|'); } \
+             let b = C.bind(null, 'inner'); b = b.bind(null, 'middle'); \
+             b = b.bind(null, 'outer'); new b('call').a"
+        ),
+        "inner|middle|outer|call"
+    );
+    assert_eq!(
+        eval(
+            "function f() { 'use strict'; return typeof this + ':' + (this && this.tag); } \
+             const inner = f.bind({ tag: 'inner' }); const middle = inner.bind(null); \
+             const outer = middle.bind({ tag: 'outer' }); outer()"
+        ),
+        "object:inner"
+    );
+}
+
+#[test]
+fn bound_chains_forward_new_target_and_reflect_construct() {
+    assert_eq!(
+        eval(
+            "function C() { this.t = new.target; } const B1 = C.bind(null); \
+             const B2 = B1.bind(null); const B3 = B2.bind(null); const x = new B3(); \
+             [x.t === C, x.t === B3, Object.getPrototypeOf(x) === C.prototype, \
+              x instanceof C, x instanceof B3].join('|')"
+        ),
+        "true|false|true|true|true"
+    );
+    assert_eq!(
+        eval(
+            "function C() { this.t = new.target; } function Other() {} \
+             const B1 = C.bind(null); const B2 = B1.bind(null); const B3 = B2.bind(null); \
+             const x = Reflect.construct(B3, [], Other); \
+             [x.t === Other, Object.getPrototypeOf(x) === Other.prototype, \
+              x instanceof Other, x instanceof C].join('|')"
+        ),
+        "true|true|true|false"
+    );
+    assert_eq!(
+        eval(
+            "function C() { this.t = new.target; } \
+             const B1 = C.bind(null); const B2 = B1.bind(null); const B3 = B2.bind(null); \
+             const x = Reflect.construct(B3, []); \
+             [x.t === C, Object.getPrototypeOf(x) === C.prototype].join('|')"
+        ),
+        "true|true"
+    );
+}
+
+#[test]
+fn bound_chains_call_async_functions_and_construct_classes() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var out = 'waiting'; async function f(a) { return a + 1; } \
+             var b = f.bind(null, 1).bind(null).bind(null); \
+             b().then(v => { out = v; }); 0",
+        )
+        .expect("bound async setup");
+    assert_eq!(engine.eval_script("out").expect("bound async result"), "2");
+    assert_eq!(
+        eval(
+            "let f = async function () {}; const b = f.bind(null).bind(null).bind(null); \
+             try { new b(); 'none' } catch (e) { e.name }"
+        ),
+        "TypeError"
+    );
+    assert_eq!(
+        eval(
+            "class C { constructor(a, b) { this.sum = a + b; } } \
+             const B1 = C.bind(null, 2); const B2 = B1.bind(null); const B3 = B2.bind(null); \
+             const x = new B3(3); \
+             [x.sum, x instanceof C, x instanceof B3, \
+              Object.getPrototypeOf(x) === C.prototype].join('|')"
+        ),
+        "5|true|true|true"
+    );
+}
+
+#[test]
+fn bound_chains_delegate_instanceof_and_guard_the_stack() {
+    assert_eq!(
+        eval(
+            "function C() {} const B1 = C.bind(null); const B2 = B1.bind(null); \
+             const B3 = B2.bind(null); const x = new C(); const y = {}; \
+             [x instanceof C, x instanceof B1, x instanceof B2, x instanceof B3, \
+              y instanceof B3].join('|')"
+        ),
+        "true|true|true|true|false"
+    );
+    assert_eq!(
+        crate::eval_fresh(
+            "function C() {} let f = C; \
+             for (let i = 0; i < 100000; i++) f = f.bind(null); \
+             const x = new C(); \
+             try { String(x instanceof f) } catch (e) { e.name + ':' + e.message }"
+        )
+        .expect("instanceof chain should finish"),
+        "RangeError:Maximum call stack size exceeded"
+    );
+}
+
+#[test]
+fn bound_chains_of_100000_levels_call_and_construct() {
+    let source = "let f = function () { return 1; }; \
+        for (let i = 0; i < 100000; i++) f = f.bind(null); \
+        const out = []; \
+        try { out.push('call:' + String(f())); } catch (e) { \
+          out.push('call:' + e.name + ':' + e.message); } \
+        try { out.push('new:' + typeof new f()); } catch (e) { \
+          out.push('new:' + e.name + ':' + e.message); } \
+        out.push('array:' + Array.from.call(f, [1]).length); \
+        out.join('|')";
+    let result = crate::eval_fresh(source).expect("chain check should finish");
+    assert_eq!(result, "call:1|new:object|array:1");
 }
 
 #[test]

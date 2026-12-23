@@ -130,7 +130,7 @@ pub(crate) use accessor::{
 };
 pub(crate) use callback::{Callback, finish_invoked, with_callback};
 pub(crate) use enter::{push_closure_fast, push_construct_fast};
-pub(crate) use forward::{apply_arguments, bound_function};
+pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind_bound_chain};
 pub(crate) use leave::fast_return;
 pub(crate) use native::mark_shortcuts;
 pub(crate) use rounds::finish_round;

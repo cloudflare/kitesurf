@@ -18,6 +18,8 @@ use rustc_hash::FxBuildHasher;
 use std::cell::{Ref, RefCell};
 use std::collections::VecDeque;
 
+mod resolve;
+
 type Res<T> = Result<T, JsError>;
 type EvalRes<T> = Result<T, EvaluationError>;
 
@@ -243,36 +245,62 @@ impl ModuleGraph {
         }
         Ok(())
     }
-    fn inner_link(&self, m: ModuleId, stack: &mut Vec<ModuleId>, mut index: u32) -> Res<u32> {
-        if self.record(m).status >= ModuleStatus::Linking {
+    fn inner_link(&self, entry: ModuleId, stack: &mut Vec<ModuleId>, mut index: u32) -> Res<u32> {
+        if self.record(entry).status >= ModuleStatus::Linking {
             return Ok(index);
         }
-        let module_index = index;
-        {
-            let mut state = self.state.borrow_mut();
-            let record = &mut state.records[m.0 as usize];
-            record.status = ModuleStatus::Linking;
-            record.dfs_index = Some(index);
-            record.dfs_ancestor_index = Some(index);
-            record.cycle_root = Some(m);
+        enum LinkTask {
+            Call(ModuleId),
+            Target(ModuleId, usize),
+            AfterChild(ModuleId, ModuleId),
+            Finish(ModuleId, u32),
         }
-        index += 1;
-        stack.push(m);
-        let targets = self.record(m).requested_modules.clone();
-        for target in targets {
-            let required = target.ok_or_else(|| internal("Unloaded dependency"))?;
-            index = self.inner_link(required, stack, index)?;
-            let (status, ancestor) = {
-                let record = self.record(required);
-                (record.status, record.dfs_ancestor_index.unwrap_or(u32::MAX))
-            };
-            if status == ModuleStatus::Linking {
-                self.min_ancestor(m, ancestor);
+        let mut tasks = vec![LinkTask::Call(entry)];
+        while let Some(task) = tasks.pop() {
+            match task {
+                LinkTask::Call(m) => {
+                    if self.record(m).status >= ModuleStatus::Linking {
+                        continue;
+                    }
+                    let module_index = index;
+                    {
+                        let mut state = self.state.borrow_mut();
+                        let record = &mut state.records[m.0 as usize];
+                        record.status = ModuleStatus::Linking;
+                        record.dfs_index = Some(index);
+                        record.dfs_ancestor_index = Some(index);
+                        record.cycle_root = Some(m);
+                    }
+                    index += 1;
+                    stack.push(m);
+                    tasks.push(LinkTask::Finish(m, module_index));
+                    tasks.push(LinkTask::Target(m, 0));
+                }
+                LinkTask::Target(m, i) => {
+                    let Some(target) = self.record(m).requested_modules.get(i).copied() else {
+                        continue;
+                    };
+                    let required = target.ok_or_else(|| internal("Unloaded dependency"))?;
+                    tasks.push(LinkTask::Target(m, i + 1));
+                    tasks.push(LinkTask::AfterChild(m, required));
+                    tasks.push(LinkTask::Call(required));
+                }
+                LinkTask::AfterChild(parent, child) => {
+                    let (status, ancestor) = {
+                        let record = self.record(child);
+                        (record.status, record.dfs_ancestor_index.unwrap_or(u32::MAX))
+                    };
+                    if status == ModuleStatus::Linking {
+                        self.min_ancestor(parent, ancestor);
+                    }
+                }
+                LinkTask::Finish(m, module_index) => {
+                    self.initialize_environment(m)?;
+                    if self.record(m).dfs_ancestor_index == Some(module_index) {
+                        self.complete_linking_cycle(m, stack)?;
+                    }
+                }
             }
-        }
-        self.initialize_environment(m)?;
-        if self.record(m).dfs_ancestor_index == Some(module_index) {
-            self.complete_linking_cycle(m, stack)?;
         }
         Ok(index)
     }
@@ -336,63 +364,7 @@ impl ModuleGraph {
         }
     }
     fn resolve_export_raw(&self, m: ModuleId, name: &str, seen: &mut Seen) -> RawRes {
-        if !seen.insert((m, name.to_owned())) {
-            return Ok(None);
-        }
-        let record = self.record(m);
-        let found = record
-            .info
-            .local_exports
-            .iter()
-            .find_map(|e| (e.0 == name).then_some(e.1));
-        if let Some(local) = found {
-            if let Some((request, import, _)) = record.info.imports.iter().find(|e| e.2 == local) {
-                let Some(imported) = record.target(*request) else {
-                    return Ok(None);
-                };
-                return match import {
-                    ImportName::Namespace => Ok(Some(rb(imported, BindingName::Namespace))),
-                    ImportName::DeferredNamespace => {
-                        Ok(Some(rb(imported, BindingName::DeferredNamespace)))
-                    }
-                    ImportName::Named(import) => self.resolve_export_raw(imported, import, seen),
-                };
-            }
-            return Ok(Some(rb(m, BindingName::Name(local))));
-        }
-        for entry in &record.info.indirect_exports {
-            if entry.0 != name {
-                continue;
-            }
-            let Some(imported) = record.target(entry.1) else {
-                return Ok(None);
-            };
-            return match &entry.2 {
-                ImportName::Namespace => Ok(Some(rb(imported, BindingName::Namespace))),
-                ImportName::DeferredNamespace => {
-                    Ok(Some(rb(imported, BindingName::DeferredNamespace)))
-                }
-                ImportName::Named(import) => self.resolve_export_raw(imported, import, seen),
-            };
-        }
-        if name == "default" {
-            return Ok(None);
-        }
-        let mut resolved: Option<ResolvedBinding> = None;
-        for &request in &record.info.star_exports {
-            let Some(imported) = record.target(request) else {
-                continue;
-            };
-            match self.resolve_export_raw(imported, name, seen) {
-                Err(ResolveFailure::Ambiguous) => return Err(ResolveFailure::Ambiguous),
-                Ok(None) => continue,
-                Ok(Some(binding)) if resolved.is_some_and(|star| star != binding) => {
-                    return Err(ResolveFailure::Ambiguous);
-                }
-                Ok(Some(binding)) => resolved = Some(binding),
-            }
-        }
-        Ok(resolved)
+        resolve::resolve_export_raw(self, m, name, seen)
     }
     pub fn evaluate(&self, entry: ModuleId, host: &mut impl ModuleHost) -> EvalRes<ModuleStatus> {
         match self.record(entry).status {
@@ -431,38 +403,37 @@ impl ModuleGraph {
         self.evaluate(m, host).map(|_| ())
     }
     fn ready_for_sync(&self, m: ModuleId, seen: &mut Vec<ModuleId>) -> bool {
-        if seen.contains(&m) {
-            return true;
-        }
-        seen.push(m);
-        let (status, cycle_root, has_tla, targets) = {
-            let record = self.record(m);
-            (
-                record.status,
-                record.cycle_root,
-                record.info.has_tla,
-                record.requested_modules.clone(),
-            )
-        };
-        if let Some(root) = cycle_root
-            && self.record(root).status == ModuleStatus::Evaluated
-        {
-            return true;
-        }
-        if status == ModuleStatus::Evaluated {
-            return true;
-        }
-        if status == ModuleStatus::Evaluating || status == ModuleStatus::EvaluatingAsync {
-            return false;
-        }
-        if status != ModuleStatus::Linked || has_tla {
-            return false;
-        }
-        for target in targets {
-            if let Some(required) = target
-                && !self.ready_for_sync(required, seen)
+        let mut work = vec![m];
+        while let Some(current) = work.pop() {
+            if seen.contains(&current) {
+                continue;
+            }
+            seen.push(current);
+            let (status, cycle_root, has_tla, targets) = {
+                let record = self.record(current);
+                (
+                    record.status,
+                    record.cycle_root,
+                    record.info.has_tla,
+                    record.requested_modules.clone(),
+                )
+            };
+            if let Some(root) = cycle_root
+                && self.record(root).status == ModuleStatus::Evaluated
             {
+                continue;
+            }
+            if status == ModuleStatus::Evaluated {
+                continue;
+            }
+            if status == ModuleStatus::Evaluating || status == ModuleStatus::EvaluatingAsync {
                 return false;
+            }
+            if status != ModuleStatus::Linked || has_tla {
+                return false;
+            }
+            for required in targets.into_iter().flatten() {
+                work.push(required);
             }
         }
         true
@@ -497,35 +468,38 @@ impl ModuleGraph {
         seen: &mut Vec<ModuleId>,
         out: &mut Vec<ModuleId>,
     ) {
-        if seen.contains(&m) {
-            return;
-        }
-        seen.push(m);
-        let (status, cycle_root, has_tla, targets) = {
-            let record = self.record(m);
-            (
-                record.status,
-                record.cycle_root,
-                record.info.has_tla,
-                record.requested_modules.clone(),
-            )
-        };
-        if status == ModuleStatus::Evaluating || status == ModuleStatus::Evaluated {
-            return;
-        }
-        if let Some(root) = cycle_root
-            && self.record(root).status == ModuleStatus::Evaluated
-        {
-            return;
-        }
-        if has_tla {
-            if !out.contains(&m) {
-                out.push(m);
+        let mut work = vec![m];
+        while let Some(current) = work.pop() {
+            if seen.contains(&current) {
+                continue;
             }
-            return;
-        }
-        for required in targets.into_iter().flatten() {
-            self.gather_async_transitive(required, seen, out);
+            seen.push(current);
+            let (status, cycle_root, has_tla, targets) = {
+                let record = self.record(current);
+                (
+                    record.status,
+                    record.cycle_root,
+                    record.info.has_tla,
+                    record.requested_modules.clone(),
+                )
+            };
+            if status == ModuleStatus::Evaluating || status == ModuleStatus::Evaluated {
+                continue;
+            }
+            if let Some(root) = cycle_root
+                && self.record(root).status == ModuleStatus::Evaluated
+            {
+                continue;
+            }
+            if has_tla {
+                if !out.contains(&current) {
+                    out.push(current);
+                }
+                continue;
+            }
+            for required in targets.into_iter().flatten().rev() {
+                work.push(required);
+            }
         }
     }
     fn mark_evaluated(&self, m: ModuleId, error: Option<EvaluationError>) {
@@ -547,66 +521,91 @@ impl ModuleGraph {
     }
     fn inner_evaluate(
         &self,
-        m: ModuleId,
+        entry: ModuleId,
         stack: &mut Vec<ModuleId>,
         mut index: u32,
         host: &mut impl ModuleHost,
     ) -> EvalRes<u32> {
-        let status = self.record(m).status;
-        if status == ModuleStatus::Evaluating {
-            return Ok(index);
+        enum EvalTask {
+            Call(ModuleId),
+            Child(ModuleId, Vec<ModuleId>, usize),
+            AfterChild(ModuleId, ModuleId),
+            Finish(ModuleId, u32),
         }
-        if status >= ModuleStatus::EvaluatingAsync {
-            let error = self.record(m).evaluation_error.clone();
-            return match error {
-                Some(error) => Err(error),
-                None => Ok(index),
-            };
-        }
-        if status != ModuleStatus::Linked {
-            return Err(internal("InnerModuleEvaluation requires a linked module").into());
-        }
-        let module_index = index;
-        {
-            let mut state = self.state.borrow_mut();
-            let record = &mut state.records[m.0 as usize];
-            record.status = ModuleStatus::Evaluating;
-            record.dfs_index = Some(index);
-            record.dfs_ancestor_index = Some(index);
-            record.pending_async_deps = 0;
-            record.async_module = false;
-            record.cycle_root = Some(m);
-        }
-        index += 1;
-        stack.push(m);
-        let evaluation_list = self.evaluation_list(m)?;
-        for required in evaluation_list {
-            index = self.inner_evaluate(required, stack, index, host)?;
-            self.note_dependency(m, required)?;
-        }
-        let (pending, has_tla) = {
-            let record = self.record(m);
-            (record.pending_async_deps, record.info.has_tla)
-        };
-        if pending > 0 || has_tla {
-            let order = {
-                let mut state = self.state.borrow_mut();
-                let order = state.next_async_order;
-                state.next_async_order += 1;
-                let record = &mut state.records[m.0 as usize];
-                record.async_module = true;
-                record.async_eval_order = Some(order);
-                order
-            };
-            let _ = order;
-            if pending == 0 {
-                host.execute_async(self, m);
+        let mut tasks = vec![EvalTask::Call(entry)];
+        while let Some(task) = tasks.pop() {
+            match task {
+                EvalTask::Call(m) => {
+                    let status = self.record(m).status;
+                    if status == ModuleStatus::Evaluating {
+                        continue;
+                    }
+                    if status >= ModuleStatus::EvaluatingAsync {
+                        if let Some(error) = self.record(m).evaluation_error.clone() {
+                            return Err(error);
+                        }
+                        continue;
+                    }
+                    if status != ModuleStatus::Linked {
+                        return Err(
+                            internal("InnerModuleEvaluation requires a linked module").into()
+                        );
+                    }
+                    let module_index = index;
+                    {
+                        let mut state = self.state.borrow_mut();
+                        let record = &mut state.records[m.0 as usize];
+                        record.status = ModuleStatus::Evaluating;
+                        record.dfs_index = Some(index);
+                        record.dfs_ancestor_index = Some(index);
+                        record.pending_async_deps = 0;
+                        record.async_module = false;
+                        record.cycle_root = Some(m);
+                    }
+                    index += 1;
+                    stack.push(m);
+                    let evaluation_list = self.evaluation_list(m)?;
+                    tasks.push(EvalTask::Finish(m, module_index));
+                    tasks.push(EvalTask::Child(m, evaluation_list, 0));
+                }
+                EvalTask::Child(m, list, i) => {
+                    let Some(&required) = list.get(i) else {
+                        continue;
+                    };
+                    tasks.push(EvalTask::Child(m, list, i + 1));
+                    tasks.push(EvalTask::AfterChild(m, required));
+                    tasks.push(EvalTask::Call(required));
+                }
+                EvalTask::AfterChild(m, required) => {
+                    self.note_dependency(m, required)?;
+                }
+                EvalTask::Finish(m, module_index) => {
+                    let (pending, has_tla) = {
+                        let record = self.record(m);
+                        (record.pending_async_deps, record.info.has_tla)
+                    };
+                    if pending > 0 || has_tla {
+                        let order = {
+                            let mut state = self.state.borrow_mut();
+                            let order = state.next_async_order;
+                            state.next_async_order += 1;
+                            let record = &mut state.records[m.0 as usize];
+                            record.async_module = true;
+                            record.async_eval_order = Some(order);
+                            order
+                        };
+                        let _ = order;
+                        if pending == 0 {
+                            host.execute_async(self, m);
+                        }
+                    } else {
+                        host.execute(self, m)?;
+                    }
+                    if self.record(m).dfs_ancestor_index == Some(module_index) {
+                        self.complete_evaluation_cycle(m, stack);
+                    }
+                }
             }
-        } else {
-            host.execute(self, m)?;
-        }
-        if self.record(m).dfs_ancestor_index == Some(module_index) {
-            self.complete_evaluation_cycle(m, stack);
         }
         Ok(index)
     }
@@ -744,7 +743,7 @@ impl CyclicModuleRecord {
 
 pub fn extract_module_info(program: &Program, atoms: &mut AtomTable) -> Res<ModuleStaticInfo> {
     let info = ModuleStaticInfo {
-        has_tla: contains_module_top_level_await(program),
+        has_tla: contains_module_top_level_await(program)?,
         ..ModuleStaticInfo::default()
     };
     let mut ex = Extractor(&program.arena, atoms, info);
