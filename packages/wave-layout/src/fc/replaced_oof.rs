@@ -407,7 +407,11 @@ pub(crate) fn replaced_baselines(
     space: &ConstraintSpace,
     text: &mut wave_text::TextContext,
 ) -> (Option<f32>, Option<f32>) {
-    let size = resolve_replaced_size(style, meta, space);
+    let size = if space.used_inline.is_some() || space.used_block.is_some() {
+        used_replaced_size(style, meta, space)
+    } else {
+        resolve_replaced_size(style, meta, space)
+    };
     let (_, extra_h) = padding_border_extents(style, space.pct_inline);
     let height = (size.height - extra_h).max(0.0);
     let edge = resolved_border(style);
