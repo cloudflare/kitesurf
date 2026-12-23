@@ -7,6 +7,9 @@
 // them and documents the results.
 export const BRIDGE_GLUE = `
 const __ksWeakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
+const __ksMapGet = Function.prototype.call.bind(Map.prototype.get);
+const __ksMapSet = Function.prototype.call.bind(Map.prototype.set);
+const __ksMapClear = Function.prototype.call.bind(Map.prototype.clear);
 function __ks_bridge_id(map, value) {
   const id = __ksWeakMapGet(map, value);
   return id === undefined ? -1 : id;
@@ -109,5 +112,36 @@ function __ks_bridge_read_flags() {
 function __ks_bridge_call(method, receiver, count, a, b, c) {
   const args = count === 0 ? [] : count === 1 ? [a] : count === 2 ? [a, b] : [a, b, c];
   return __ksCapturedApply(method, receiver, args);
+}
+// Returns the get and getOwnPropertyDescriptor traps that read a Wind object by name number.
+function __ks_bridge_read_traps(targets, proxies, readFast, readSlow, describe, remember) {
+  const names = new Map();
+  let count = 0;
+  function nameOf(key) {
+    if (typeof key !== "string" || key.length > 64 || key === "constructor") return -1;
+    const known = __ksMapGet(names, key);
+    if (known !== undefined) return known;
+    if (count === 1024) {
+      __ksMapClear(names);
+      count = 0;
+    }
+    const n = count;
+    if (remember(n, key) !== true) return -1;
+    __ksMapSet(names, key, n);
+    count = n + 1;
+    return n;
+  }
+  function getTrap(target, key, receiver) {
+    const id = __ksWeakMapGet(targets, target);
+    if (id !== undefined) {
+      const n = nameOf(key);
+      if (n >= 0 && __ksWeakMapGet(proxies, receiver) === id) return readFast(id, n);
+    }
+    return readSlow(target, key, receiver);
+  }
+  function describeTrap(target, key) {
+    return describe(target, key, nameOf(key));
+  }
+  return [getTrap, describeTrap];
 }
 `;

@@ -578,12 +578,25 @@ fn prototype_descriptor_on_shell(
     JsValue::UNDEFINED
 }
 
-pub(super) fn proxy_gopd(shared: &SharedRef, target: &JsValue, key: &JsValue) -> JsValue {
+pub(super) fn proxy_gopd(
+    shared: &SharedRef,
+    target: &JsValue,
+    key: &JsValue,
+    name: i32,
+) -> JsValue {
     let Some(value) = proxy_value_for_target(shared, target) else {
         return JsValue::UNDEFINED;
     };
     with_active_host(shared, JsValue::UNDEFINED, |vm, host| {
-        let key_wind = key_to_wind(vm, host, shared, key);
+        let key_wind = if name >= 0 {
+            let found = shared.borrow().read_names.names.get(name as usize).copied();
+            match found {
+                Some(key) => key,
+                None => return JsValue::UNDEFINED,
+            }
+        } else {
+            key_to_wind(vm, host, shared, key)
+        };
         let desc = get_own_property_desc(vm, host, value, key_wind)
             .ok()
             .flatten();

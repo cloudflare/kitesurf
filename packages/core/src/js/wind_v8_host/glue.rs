@@ -44,6 +44,14 @@ extern "C" {
         b: &JsValue,
         c: &JsValue,
     ) -> Result<JsValue, JsValue>;
+    fn __ks_bridge_read_traps(
+        targets: &JsValue,
+        proxies: &JsValue,
+        read_fast: &JsValue,
+        read_slow: &JsValue,
+        describe: &JsValue,
+        remember: &JsValue,
+    ) -> Array;
 }
 
 #[derive(Clone, Copy)]
@@ -151,4 +159,16 @@ pub(super) fn call(
 pub(super) fn object_id(map: &ObjectIds, value: &JsValue) -> Option<u32> {
     let id = __ks_bridge_id(map, value);
     (id >= 0.0).then_some(id as u32)
+}
+
+/// Builds the `get` and `getOwnPropertyDescriptor` traps that read by name number.
+pub(super) fn read_traps(
+    targets: &JsValue,
+    proxies: &JsValue,
+    read_fast: &JsValue,
+    read_slow: &JsValue,
+    describe: &JsValue,
+    remember: &JsValue,
+) -> Array {
+    __ks_bridge_read_traps(targets, proxies, read_fast, read_slow, describe, remember)
 }

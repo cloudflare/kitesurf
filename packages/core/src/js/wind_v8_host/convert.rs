@@ -9,10 +9,10 @@ use js_sys::{Array, Object, Reflect};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wind::builtins::bigint_ops;
-use wind::host::{HostHandle, HostHooks};
-use wind::value::{ObjectId, StringId, SymbolId, Value};
+use wind::host::{HostHandle, HostHooks, PropDesc};
+use wind::value::{ObjectId, ShapeId, StringId, SymbolId, Value};
 use wind::DefaultHost;
-use wind::vm::{Vm, get_element, get_property, set_element};
+use wind::vm::{Vm, define_own_property, get_element, get_property, set_element};
 
 use super::backend::V8Host;
 use super::classes;
@@ -610,15 +610,46 @@ fn ensure_proxy_handler(shared: &SharedRef) -> JsValue {
     }
     let handler = Object::new();
     let s = shared.clone();
-    let get = make_closure(move |t, k, r| proxy_get(&s, &t, &k, &r));
+    // Plain integers, so that a read does not call back into JavaScript to unpack them.
+    let read_fast = Closure::<dyn Fn(u32, u32) -> JsValue>::own_aborting(move |id, n| {
+        proxy_get_named(&s, id, n)
+    })
+    .into_js_value();
+    let s = shared.clone();
+    let read_slow = make_closure(move |t, k, r| proxy_get(&s, &t, &k, &r));
+    let s = shared.clone();
+    let describe = Closure::<dyn Fn(JsValue, JsValue, i32) -> JsValue>::own_aborting(
+        move |t: JsValue, k: JsValue, name| proxy_traps::proxy_gopd(&s, &t, &k, name),
+    )
+    .into_js_value();
+    let s = shared.clone();
+    let remember_name =
+        Closure::<dyn Fn(u32, JsValue) -> bool>::own_aborting(move |n, k: JsValue| {
+            remember(&s, n, &k)
+        })
+        .into_js_value();
+    let (targets, proxies) = {
+        let state = shared.borrow();
+        let targets: JsValue = AsRef::<JsValue>::as_ref(&state.proxy_by_target).clone();
+        let proxies: JsValue = AsRef::<JsValue>::as_ref(&state.proxy_ids).clone();
+        (targets, proxies)
+    };
+    let traps = super::glue::read_traps(
+        &targets,
+        &proxies,
+        &read_fast,
+        &read_slow,
+        &describe,
+        &remember_name,
+    );
+    let get = traps.get(0);
+    let gopd = traps.get(1);
     let s = shared.clone();
     let set = make_closure4(move |t, k, v, r| proxy_set(&s, &t, &k, &v, &r));
     let s = shared.clone();
     let has = make_closure2(move |t, k| proxy_traps::proxy_has(&s, &t, &k));
     let s = shared.clone();
     let own_keys = make_closure1(move |t| proxy_traps::proxy_own_keys(&s, &t));
-    let s = shared.clone();
-    let gopd = make_closure2(move |t, k| proxy_traps::proxy_gopd(&s, &t, &k));
     let s = shared.clone();
     let define = make_closure(move |t, k, d| proxy_traps::proxy_define_property(&s, &t, &k, &d));
     let s = shared.clone();
@@ -664,6 +695,63 @@ pub(super) fn key_to_wind(
     key: &JsValue,
 ) -> Value {
     v8_to_wind_in(vm, host, shared, key, 0)
+}
+
+/// Adds the property name `key` as number `n` of this realm. Number 0 starts a new list. The names
+/// are the values of one rooted object that no script can reach. False means: read it by its text.
+fn remember(shared: &SharedRef, n: u32, key: &JsValue) -> bool {
+    with_active_host(shared, false, |vm, host| {
+        if n == 0 {
+            let old = {
+                let mut state = shared.borrow_mut();
+                std::mem::take(&mut state.read_names)
+            };
+            if let Some((_, root)) = old.holder {
+                vm.host_roots.remove(root);
+            }
+            let holder = vm.alloc_plain_object(wind::heap::SlabClass::Class0, ShapeId::EMPTY);
+            let root = vm.host_roots.add(holder);
+            shared.borrow_mut().read_names.holder = Some((holder, root));
+        }
+        let (holder, len) = {
+            let state = shared.borrow();
+            match state.read_names.holder {
+                Some((holder, _)) => (holder, state.read_names.names.len()),
+                None => return false,
+            }
+        };
+        if n as usize != len {
+            return false;
+        }
+        let key_wind = v8_string_to_wind(vm, key);
+        let desc = PropDesc::data(key_wind, true, true, true);
+        let defined = vm.with_rooted([key_wind], |vm| {
+            define_own_property(vm, host, holder, Value::from_u32(n), &desc)
+        });
+        if !matches!(defined, Ok(true)) {
+            return false;
+        }
+        shared.borrow_mut().read_names.names.push(key_wind);
+        true
+    })
+}
+
+/// The `get` trap for a proxy that is its own receiver and a name that has a number.
+fn proxy_get_named(shared: &SharedRef, id: u32, n: u32) -> JsValue {
+    let found = {
+        let state = shared.borrow();
+        (
+            state.proxy_value(id),
+            state.read_names.names.get(n as usize).copied(),
+        )
+    };
+    let (Some(value), Some(key_wind)) = found else {
+        return JsValue::UNDEFINED;
+    };
+    with_active_host(shared, JsValue::UNDEFINED, |vm, host| {
+        let out = get_element(vm, host, value, key_wind).unwrap_or(Value::UNDEFINED);
+        wind_to_v8_in(vm, host, shared, out, 0)
+    })
 }
 
 fn v8_intrinsic_constructor(vm: &Vm, value: Value) -> Option<JsValue> {
