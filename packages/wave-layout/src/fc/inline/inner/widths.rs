@@ -153,7 +153,16 @@ fn quick_widths(
     let (mut segment, mut line) = (0.0f32, indent);
     let (mut trailing, mut kept) = (0.0f32, 0.0f32);
     let mut first = true;
-    for item in &quick.items {
+    let mut rare_index = 0usize;
+    for (index, item) in quick.items.iter().enumerate() {
+        let rare = quick
+            .rare
+            .get(rare_index)
+            .filter(|entry| entry.index as usize == index)
+            .copied();
+        if rare.is_some() {
+            rare_index += 1;
+        }
         if item.kind == Kind::Break {
             min = min.max((segment + if first { indent } else { 0.0 } - trailing - kept).max(0.0));
             (segment, kept) = (0.0, 0.0);
@@ -168,12 +177,16 @@ fn quick_widths(
             item.width
         };
         line += width;
-        if item.kind == Kind::Text && item.cluster_widest >= 0.0 {
-            min = min
-                .max(segment + item.cluster_first + if first { indent } else { 0.0 })
-                .max(item.cluster_widest);
-            segment = item.cluster_last;
-            first = false;
+        if let Some(entry) = rare.filter(|entry| entry.cluster_widest >= 0.0) {
+            if item.kind == Kind::Text {
+                min = min
+                    .max(segment + entry.cluster_first + if first { indent } else { 0.0 })
+                    .max(entry.cluster_widest);
+                segment = entry.cluster_last;
+                first = false;
+            } else {
+                segment += width;
+            }
         } else {
             segment += width;
         }
