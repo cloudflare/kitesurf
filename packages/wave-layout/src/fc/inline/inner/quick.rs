@@ -31,7 +31,8 @@ pub(super) const R_WORD_NONASCII: u8 = 3;
 pub(super) const R_SPAN: u8 = 4;
 pub(super) const R_BREAK: u8 = 5;
 pub(super) const R_OVERFLOW: u8 = 6;
-pub(super) const REASON_COUNT: usize = 7;
+pub(super) const R_TAB: u8 = 7;
+pub(super) const REASON_COUNT: usize = 8;
 pub(super) const REASON_NAMES: [&str; REASON_COUNT] = [
     "blockStyle",
     "inlineStyle",
@@ -40,6 +41,7 @@ pub(super) const REASON_NAMES: [&str; REASON_COUNT] = [
     "span",
     "break",
     "overflowWrap",
+    "tab",
 ];
 
 /// One counter per check in `style_reason`, in its order.
@@ -244,6 +246,8 @@ pub(super) enum Kind {
     Text,
     EdgeStart,
     EdgeEnd,
+    /// A kept newline: no width, and it ends the line also when wrapping is off.
+    Break,
 }
 
 #[derive(Clone, Copy)]
@@ -404,7 +408,10 @@ fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8>
     }
     if !matches!(
         style.white_space,
-        WhiteSpaceMode::Normal | WhiteSpaceMode::Nowrap
+        WhiteSpaceMode::Normal
+            | WhiteSpaceMode::Nowrap
+            | WhiteSpaceMode::Pre
+            | WhiteSpaceMode::PreWrap
     ) {
         return fail(fails, 7);
     }
@@ -416,6 +423,9 @@ fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8>
     }
     if style.uses_central_baseline() {
         return fail(fails, 10);
+    }
+    if style.text_indent_each_line {
+        return fail(fails, 11);
     }
     match style.text_indent {
         LengthPct::Px(px) if px >= 0.0 => None,
@@ -637,9 +647,9 @@ fn measure_segment(
     style_id: StyleId,
     qs_index: u32,
     segment: &str,
+    trim: usize,
 ) -> Option<(f32, f32, f32, f32, f32)> {
     let style = boxes.style_by_id(style_id);
-    let trim = segment.len() - usize::from(segment.ends_with(' '));
     let first = segment.chars().next().unwrap_or(' ');
     let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs_index, first);
     if !segment.is_ascii() {
@@ -683,6 +693,8 @@ fn measure_segment(
             .chain(weight.to_bits().to_le_bytes()),
     );
     key = wave_text::font_choice::fnv1a(key, segment.bytes());
+    // The same bytes keep or drop their trailing spaces, depending on the white-space mode.
+    key ^= (trim as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     if key == 0 {
         key = 1;
     }
@@ -863,6 +875,22 @@ fn push_item(quick: &mut Quick, item: QItem) {
     quick.items.push(item);
 }
 
+/// A kept newline: it has no width, ends the line also when wrapping is off, and makes a line
+/// even when that is empty. Like the full path's empty break item, it adds no metrics.
+fn newline_item() -> QItem {
+    QItem {
+        kind: Kind::Break,
+        width: 0.0,
+        trailing: 0.0,
+        visible: true,
+        break_after: false,
+        base: BaselineShift::default(),
+        over: 0.0,
+        under: 0.0,
+        line_height: 0.0,
+    }
+}
+
 /// The paragraph that `find` lays out.
 pub(super) struct Para<'a> {
     pub(super) doc: &'a Document,
@@ -950,6 +978,11 @@ pub(super) fn collect_events(
                         let trims = !seen || prior_space;
                         let start = flow.len();
                         let white_space = quick.style_list[parent_qs as usize].white_space;
+                        // Tabs expand to tab stops, which the quick path does not do.
+                        if !white_space.collapses_spaces() && raw.as_bytes().contains(&b'\t') {
+                            quick.stack = stack;
+                            return Err(R_TAB);
+                        }
                         collapse_whitespace_into_ascii_flag(raw, white_space, trims, flow);
                         let len = flow.len() - start;
                         if len == 0 {
@@ -1218,23 +1251,100 @@ pub(super) fn segment_events(
                     ja_zh_locale: false,
                 };
                 let boundary = boundary_break(quick, flow, events, index, source, cfg);
+                let keep = !style.white_space.collapses_spaces();
+                let wrap = style.white_space.allows_wrap();
+                // Spaces hang before a break, and stay in the width only when nothing wraps.
+                let trim_of = |segment: &str| {
+                    if keep && !wrap {
+                        segment.len()
+                    } else {
+                        trim_end_ws_len(segment)
+                    }
+                };
                 let items_start = quick.items.len();
                 let bytes = source.as_bytes();
                 let mut pos = 0usize;
                 let mut quick_ok = true;
                 let mut last_item: Option<usize> = None;
                 let mut last_char = source.chars().next().unwrap_or(' ');
-                while pos < bytes.len() {
-                    if bytes[pos] == b' ' {
-                        let segment = " ";
-                        let (width, trailing, over, under, line_height) =
-                            measure_segment(quick, text, boxes, style_id, qs, segment)
-                                .ok_or(R_WORD_NONASCII)?;
+                let mut chunk_ends_word = false;
+                while pos < bytes.len() && quick_ok {
+                    if keep && bytes[pos] == b'\n' {
+                        // A word right before a kept newline is one item with it in the full path.
+                        if chunk_ends_word {
+                            if let Some(item) = last_item {
+                                quick.items[item].break_after = false;
+                            }
+                        }
+                        quick.items.push(newline_item());
+                        last_item = None;
+                        last_char = '\n';
+                        pos += 1;
+                        continue;
+                    }
+                    let chunk_end = if keep {
+                        bytes[pos..]
+                            .iter()
+                            .position(|&b| b == b'\n')
+                            .map_or(bytes.len(), |at| pos + at)
+                    } else {
+                        bytes.len()
+                    };
+                    while pos < chunk_end {
+                        if bytes[pos] == b' ' {
+                            let segment = " ";
+                            let (width, trailing, over, under, line_height) = measure_segment(
+                                quick,
+                                text,
+                                boxes,
+                                style_id,
+                                qs,
+                                segment,
+                                trim_of(segment),
+                            )
+                            .ok_or(R_WORD_NONASCII)?;
+                            quick.items.push(QItem {
+                                kind: Kind::Text,
+                                width,
+                                trailing,
+                                visible: keep,
+                                break_after: true,
+                                base,
+                                over,
+                                under,
+                                line_height,
+                            });
+                            last_item = Some(quick.items.len() - 1);
+                            last_char = ' ';
+                            chunk_ends_word = false;
+                            pos += 1;
+                            continue;
+                        }
+                        let word_start = pos;
+                        let word_end = find_space(&bytes[..chunk_end], pos);
+                        if !bytes[word_start..word_end].iter().all(|&b| is_word_byte(b)) {
+                            quick_ok = false;
+                            break;
+                        }
+                        pos = word_end;
+                        let has_space = pos < chunk_end;
+                        let segment_end = if has_space { pos + 1 } else { pos };
+                        let segment = &source[word_start..segment_end];
+                        let (width, trailing, over, under, line_height) = measure_segment(
+                            quick,
+                            text,
+                            boxes,
+                            style_id,
+                            qs,
+                            segment,
+                            trim_of(segment),
+                        )
+                        .ok_or(R_WORD_NONASCII)?;
                         quick.items.push(QItem {
                             kind: Kind::Text,
                             width,
                             trailing,
-                            visible: false,
+                            visible: true,
                             break_after: true,
                             base,
                             over,
@@ -1242,39 +1352,13 @@ pub(super) fn segment_events(
                             line_height,
                         });
                         last_item = Some(quick.items.len() - 1);
-                        last_char = ' ';
-                        pos += 1;
-                        continue;
+                        last_char = segment.chars().next().unwrap_or(' ');
+                        chunk_ends_word = !has_space;
+                        if has_space {
+                            pos += 1;
+                        }
                     }
-                    let word_start = pos;
-                    let word_end = find_space(bytes, pos);
-                    if !bytes[word_start..word_end].iter().all(|&b| is_word_byte(b)) {
-                        quick_ok = false;
-                        break;
-                    }
-                    pos = word_end;
-                    let has_space = pos < bytes.len();
-                    let segment_end = if has_space { pos + 1 } else { pos };
-                    let segment = &source[word_start..segment_end];
-                    let (width, trailing, over, under, line_height) =
-                        measure_segment(quick, text, boxes, style_id, qs, segment)
-                            .ok_or(R_WORD_NONASCII)?;
-                    quick.items.push(QItem {
-                        kind: Kind::Text,
-                        width,
-                        trailing,
-                        visible: true,
-                        break_after: true,
-                        base,
-                        over,
-                        under,
-                        line_height,
-                    });
-                    last_item = Some(quick.items.len() - 1);
-                    last_char = segment.chars().next().unwrap_or(' ');
-                    if has_space {
-                        pos += 1;
-                    }
+                    pos = chunk_end;
                 }
                 if quick_ok {
                     if let Some(item) = last_item {
@@ -1286,7 +1370,7 @@ pub(super) fn segment_events(
                     line_break_opportunities_configured(source, source.is_ascii(), cfg, breaks);
                     breaks.push(BreakOpportunity::new(
                         u32::try_from(source.len()).unwrap_or(u32::MAX),
-                        false,
+                        keep && source.ends_with('\n'),
                     ));
                     let last_break = breaks.len() - 1;
                     let mut segment_start = 0usize;
@@ -1296,24 +1380,38 @@ pub(super) fn segment_events(
                         if end < segment_start || end > source.len() {
                             continue;
                         }
-                        let segment = &source[segment_start..end];
-                        if !segment.is_empty() {
-                            let break_after = if br_index == last_break {
+                        let visible_end = if br.mandatory {
+                            source[..end]
+                                .char_indices()
+                                .next_back()
+                                .map_or(end, |(offset, _)| offset)
+                        } else {
+                            end
+                        };
+                        if visible_end > segment_start {
+                            let segment = &source[segment_start..visible_end];
+                            let break_after = if br.mandatory {
+                                false
+                            } else if br_index == last_break {
                                 boundary
                             } else {
                                 true
                             };
-                            let (width, trailing, over, under, line_height) =
-                                measure_segment(quick, text, boxes, style_id, qs, segment)
-                                    .ok_or(R_WORD_NONASCII)?;
-                            let visible = segment
-                                .bytes()
-                                .any(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'));
+                            let (width, trailing, over, under, line_height) = measure_segment(
+                                quick,
+                                text,
+                                boxes,
+                                style_id,
+                                qs,
+                                segment,
+                                trim_of(segment),
+                            )
+                            .ok_or(R_WORD_NONASCII)?;
                             quick.items.push(QItem {
                                 kind: Kind::Text,
                                 width,
-                                trailing,
-                                visible,
+                                trailing: if br.mandatory { 0.0 } else { trailing },
+                                visible: content(segment, style.white_space),
                                 break_after,
                                 base,
                                 over,
@@ -1321,6 +1419,9 @@ pub(super) fn segment_events(
                                 line_height,
                             });
                             last_char = segment.chars().next().unwrap_or(' ');
+                        }
+                        if br.mandatory {
+                            quick.items.push(newline_item());
                         }
                         segment_start = end;
                     }
@@ -1385,7 +1486,7 @@ fn line_extents(
                 alignment.add(item.base, item.over, item.under);
             }
             Kind::EdgeStart => alignment.add(item.base, item.over, item.under),
-            Kind::EdgeEnd => {}
+            Kind::EdgeEnd | Kind::Break => {}
         }
     }
     let (ascent, descent) = alignment.finish_line();
@@ -1425,8 +1526,13 @@ fn break_lines(
         while index < items.len() {
             let item = &items[index];
             let width = item.width;
+            let is_break = item.kind == Kind::Break;
             let hangs = tail > 0.0 && item.kind == Kind::EdgeEnd;
-            let trailing_break = if hangs { tail } else { item.trailing };
+            let trailing_break = if hangs || is_break {
+                tail
+            } else {
+                item.trailing
+            };
             let threshold = used + width - trailing_break + first_indent - FIT_SLACK;
             let over = wrap
                 && !(hangs && after_end_edges(items, index).0 < items.len())
@@ -1463,10 +1569,10 @@ fn break_lines(
                     open_edge.get_or_insert((index, used, plan_height));
                 }
                 Kind::EdgeStart | Kind::EdgeEnd => {}
-                Kind::Text => open_edge = None,
+                Kind::Text | Kind::Break => open_edge = None,
             }
             used += width;
-            if item.kind == Kind::Text {
+            if matches!(item.kind, Kind::Text | Kind::Break) {
                 plan_height = plan_height.max(item.line_height);
             }
             shown |= item.visible;
@@ -1480,6 +1586,9 @@ fn break_lines(
                 }
             }
             index += 1;
+            if is_break {
+                break;
+            }
         }
         if shown {
             let (ascent, descent) = line_extents(alignment, items, start, index, base, plan_height);
