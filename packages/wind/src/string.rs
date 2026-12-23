@@ -828,6 +828,7 @@ impl StringArena {
         self.dynamic.settle(Self::raw(id)?)
     }
 
+    #[inline(always)]
     pub(crate) fn is_settled(&self, id: StringId) -> bool {
         Self::raw(id).is_none_or(|raw| self.dynamic.is_clean(raw))
     }

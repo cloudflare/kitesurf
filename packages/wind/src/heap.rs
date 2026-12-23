@@ -319,7 +319,7 @@ pub struct Heap {
     pub(crate) written: Vec<ObjectId>,
     /// How many objects the running collection has made old. A full one marks all of them again,
     /// so the marks alone would not tell how many of the young ones survived.
-    became_old: i64,
+    pub(crate) became_old: i64,
     pub(crate) page_class: Vec<u8>,
     pub(crate) free_heads: [u32; 4],
     pub(crate) bump_next: [u32; 4],
@@ -366,6 +366,9 @@ pub struct Heap {
     gc_count: u64,
     gc_threshold: usize,
     pace: pace::Pace,
+    pub(crate) marking: Option<Box<crate::gc::Marking>>,
+    pub(crate) last_marked_nodes: usize,
+    pub(crate) last_followed: usize,
 }
 
 impl Default for Heap {
@@ -426,6 +429,9 @@ impl Heap {
             gc_count: 0,
             gc_threshold: MIN_GC_THRESHOLD,
             pace: pace::Pace::default(),
+            marking: None,
+            last_marked_nodes: 0,
+            last_followed: 0,
         }
     }
 
@@ -445,6 +451,15 @@ impl Heap {
     #[inline(always)]
     pub fn gc_threshold(&self) -> usize {
         self.gc_threshold
+    }
+
+    pub(crate) fn next_collection_at(&self) -> usize {
+        self.pace.next_at()
+    }
+
+    pub(crate) fn collect_again_at(&mut self, threshold: usize) {
+        self.gc_threshold = threshold;
+        self.expect_growth();
     }
 
     /// Returns the number of objects that no collection has freed yet.
@@ -479,7 +494,8 @@ impl Heap {
         } else {
             self.pace.after_young(bytes_before, live);
         }
-        self.gc_threshold = self.pace.next_at();
+        let due = self.pace.next_at();
+        self.gc_threshold = self.first_step_at(due, live);
         self.expect_growth();
     }
 
@@ -512,21 +528,6 @@ impl Heap {
         }
         self.record_write(id);
         true
-    }
-
-    /// Marks `id` and returns its header, unless the collection has seen it already. The mark
-    /// comes first, because that is all most references need.
-    #[inline]
-    pub(crate) fn settle_object(&mut self, id: ObjectId) -> Option<ObjHeader> {
-        if self.marks.contains(id.raw()) {
-            return None;
-        }
-        let header = self.header(id);
-        if header.kind == ObjectKind::Free || !self.marks.insert(id.raw()) {
-            return None;
-        }
-        self.mark_clean(id);
-        Some(header)
     }
 
     /// Most objects that a full collection reaches have the flag already. Writing it again would

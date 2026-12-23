@@ -7,8 +7,9 @@
 use super::weak::take_ephemeron_visits;
 use super::{RootScope, collect};
 use crate::heap::{
-    ClosureData, FinalizationRegistration, FinalizationRegistryData, Heap, ObjHeader, ObjectKind,
-    Phase, PromiseData, Reaction, SlabClass, UpvalueCell, WeakMapData, WeakRefData, PAGE_GRANULES,
+    ClosureData, ElementsKind, FinalizationRegistration, FinalizationRegistryData, Heap, ObjHeader,
+    ObjectKind, Phase, PromiseData, Reaction, SlabClass, SparseElements, UpvalueCell, WeakMapData,
+    WeakRefData, PAGE_GRANULES,
 };
 use crate::heap::promise::Reactions;
 use crate::host::{HostHandle, HostHooks, NoopHostHooks};
@@ -833,4 +834,166 @@ fn a_dictionary_lets_go_of_the_symbols_it_no_longer_has() {
     collect(&mut heap, &[Value::from_object(object)], &mut NoopHostHooks);
     assert!(heap.symbol(kept).is_some());
     assert!(heap.symbol(dropped).is_none());
+}
+
+#[test]
+fn plain_objects_and_arrays_mark_prototypes_slots_and_elements() {
+    let mut heap = Heap::new();
+    let (
+        roots,
+        obj_proto,
+        arr_proto,
+        child,
+        sparse_child,
+        overflow_child,
+        text,
+        dead_obj,
+        dead_array,
+    ) = {
+        let mut scope = RootScope::new(&mut heap);
+        let obj_proto = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let arr_proto = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let child = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let sparse_child = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let overflow_child =
+            alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let text = scope.heap_mut().alloc_latin1(b"shared-inline-string");
+        scope.root_val(Value::from_string(text));
+        let mut ordinary = plain(ObjectKind::Ordinary);
+        ordinary.proto = Some(obj_proto);
+        let first = alloc_rooted(&mut scope, SlabClass::Class2, ordinary);
+        let second = alloc_rooted(&mut scope, SlabClass::Class2, ordinary);
+        assert!(
+            scope
+                .heap_mut()
+                .set_inline(first, 0, Value::from_object(child))
+        );
+        assert!(
+            scope
+                .heap_mut()
+                .set_inline(first, 1, Value::from_string(text))
+        );
+        assert!(
+            scope
+                .heap_mut()
+                .set_inline(second, 0, Value::from_object(child))
+        );
+        assert!(
+            scope
+                .heap_mut()
+                .set_inline(second, 1, Value::from_string(text))
+        );
+        let mut array_header = plain(ObjectKind::Array);
+        array_header.proto = Some(arr_proto);
+        let values_array = alloc_rooted(&mut scope, SlabClass::Class0, array_header);
+        let values = scope
+            .heap_mut()
+            .alloc_elements(ElementsKind::PackedValues(vec![
+                Value::from_object(child),
+                Value::from_string(text),
+            ]));
+        let mut header = scope.heap().header(values_array);
+        header.elements = Some(values);
+        scope.heap_mut().set_header(values_array, &header);
+        let numeric_array = alloc_rooted(&mut scope, SlabClass::Class0, array_header);
+        let numbers = scope
+            .heap_mut()
+            .alloc_elements(ElementsKind::PackedI32(vec![1, 2, 3]));
+        let mut header = scope.heap().header(numeric_array);
+        header.elements = Some(numbers);
+        scope.heap_mut().set_header(numeric_array, &header);
+        let sparse_array = alloc_rooted(&mut scope, SlabClass::Class0, array_header);
+        let mut sparse = SparseElements::with_len(4);
+        sparse.insert(2, Value::from_object(sparse_child));
+        let sparse_elements = scope
+            .heap_mut()
+            .alloc_elements(ElementsKind::Sparse(sparse));
+        let mut header = scope.heap().header(sparse_array);
+        header.elements = Some(sparse_elements);
+        scope.heap_mut().set_header(sparse_array, &header);
+        let overflow_object =
+            alloc_rooted(&mut scope, SlabClass::Class1, plain(ObjectKind::Ordinary));
+        assert!(
+            scope
+                .heap_mut()
+                .reserve_outside(overflow_object, 4)
+                .is_some()
+        );
+        assert!(scope.heap_mut().set_outside_value(
+            overflow_object,
+            3,
+            Value::from_object(overflow_child),
+        ));
+
+        let dead_obj = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let dead_array = alloc_rooted(&mut scope, SlabClass::Class0, array_header);
+        let roots = [
+            Value::from_object(first),
+            Value::from_object(second),
+            Value::from_object(values_array),
+            Value::from_object(numeric_array),
+            Value::from_object(sparse_array),
+            Value::from_object(overflow_object),
+        ];
+        (
+            roots,
+            obj_proto,
+            arr_proto,
+            child,
+            sparse_child,
+            overflow_child,
+            text,
+            dead_obj,
+            dead_array,
+        )
+    };
+    collect(&mut heap, &roots, &mut NoopHostHooks);
+    assert!(heap.is_live(obj_proto));
+    assert!(heap.is_live(arr_proto));
+    assert!(heap.is_live(child));
+    assert!(heap.is_live(sparse_child));
+    assert!(heap.is_live(overflow_child));
+    for root in roots {
+        assert!(heap.is_live(root.as_object().expect("object root")));
+    }
+    assert!(heap.strings.get(text).is_some());
+    assert!(!heap.is_live(dead_obj));
+    assert!(!heap.is_live(dead_array));
+    assert!(heap.miscounted().is_empty());
+}
+
+#[test]
+fn deep_rope_and_shared_leaves_are_marked_and_freed() {
+    let mut heap = Heap::new();
+    let (shared, step, root_rope, other_rope) = {
+        let mut scope = RootScope::new(&mut heap);
+        let shared = scope.heap_mut().alloc_latin1(b"shared-leaf-text");
+        scope.root_val(Value::from_string(shared));
+        let step = scope.heap_mut().alloc_latin1(b"step-prefix-text");
+        scope.root_val(Value::from_string(step));
+        let mut chain = shared;
+        for _ in 0..64 {
+            chain = scope.heap_mut().strings.rope(chain, step);
+        }
+        let other = scope.heap_mut().strings.rope(shared, step);
+        (shared, step, chain, other)
+    };
+    let roots = [
+        Value::from_string(root_rope),
+        Value::from_string(other_rope),
+    ];
+    collect(&mut heap, &roots, &mut NoopHostHooks);
+    assert!(heap.strings.get(shared).is_some());
+    assert!(heap.strings.get(step).is_some());
+    assert_eq!(
+        heap.strings.to_rust_string_lossy(root_rope),
+        format!("shared-leaf-text{}", "step-prefix-text".repeat(64))
+    );
+    assert_eq!(
+        heap.strings.to_rust_string_lossy(other_rope),
+        "shared-leaf-textstep-prefix-text"
+    );
+    collect(&mut heap, &[], &mut NoopHostHooks);
+    assert!(heap.strings.get(shared).is_none());
+    assert!(heap.strings.get(root_rope).is_none());
 }

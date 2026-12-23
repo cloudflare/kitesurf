@@ -5,7 +5,7 @@
 //! Weak collections, weak references and finalization registries. An entry that a young
 //! collection does not see is old on both sides, so it cannot have to go.
 
-use super::mark::{Work, drain, waiting_key};
+use super::mark::{Work, drain, drain_some, waiting_key};
 use crate::heap::{Edges, Heap, payload_index, trim_map};
 use crate::value::{ObjectId, Value};
 
@@ -34,10 +34,25 @@ pub(super) fn mark_all(heap: &mut Heap, work: &mut Work) {
     }
 }
 
+// Follows up to `count` references during incremental marking and reports whether marking
+// has drained the current round, including any weak maps discovered so far.
+pub(super) fn mark_some(heap: &mut Heap, work: &mut Work, count: usize) -> bool {
+    let end = work.followed.saturating_add(count);
+    while drain_some(heap, work, end) {
+        let Some(&raw) = work.weak_maps.get(work.maps_read) else {
+            return true;
+        };
+        work.maps_read += 1;
+        read_map(heap, work, raw);
+    }
+    false
+}
+
 fn read_map(heap: &Heap, work: &mut Work, raw: u32) {
     let Some(data) = heap.weak_maps.get_raw(raw) else {
         return;
     };
+    work.followed += data.entries.len();
     for (&key, &value) in &data.entries {
         #[cfg(test)]
         EPHEMERON_VISITS.with(|cell| cell.set(cell.get() + 1));

@@ -11,7 +11,8 @@ use crate::value::{ObjectId, Value};
 
 pub(crate) use code::{Code, ReachedCode};
 pub use gray::{GrayGraphParts, GrayGraphSnapshot};
-pub(crate) use mark::Work;
+pub(crate) use mark::{Begin, Work};
+pub(crate) use steps::Marking;
 
 #[cfg(all(test, not(feature = "gc_zeal")))]
 mod burst_tests;
@@ -26,6 +27,7 @@ mod mark;
 mod pace_tests;
 #[cfg(all(test, not(feature = "gc_zeal")))]
 mod part_tests;
+pub(crate) mod steps;
 mod sweep;
 mod weak;
 #[cfg(test)]
@@ -268,6 +270,9 @@ fn run<V>(
     code: Option<Code<'_>>,
 ) -> GcStats {
     let full = kind != Kind::Young;
+    if full {
+        heap.cancel_marking();
+    }
     #[cfg(test)]
     if !full {
         check::every_write_was_noted(heap);
