@@ -190,7 +190,7 @@ const TRANSPILED_BUILTINS = `(function () {
     out.headers = "ERR:" + e.message;
   }
   globalReflect.construct = saved;
-  window.__out = JSON.stringify(out);
+  return JSON.stringify(out);
 })()`;
 
 test("transpiled Blob and Headers subclasses survive the Reflect.construct feature test", async ({
