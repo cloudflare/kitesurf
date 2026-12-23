@@ -321,6 +321,9 @@ fn try_mono_set(
                 return false;
             }
             let offset = slot_offset(&cache);
+            if property::read_own_slot(vm, id, header, offset).to_bits() == value.to_bits() {
+                return true;
+            }
             if property::write_own_slot(vm, id, offset, value).is_err() {
                 return false;
             }
@@ -364,6 +367,9 @@ fn try_pic_set(
             // The first metadata bit says whether this one may be.
             IcKind::OwnInline | IcKind::OwnOverflow if entry_meta(&entry) & 1 != 0 => {
                 let offset = (entry.slot_or_target & SLOT_MASK) as u16;
+                if property::read_own_slot(vm, id, header, offset).to_bits() == value.to_bits() {
+                    return true;
+                }
                 if property::write_own_slot(vm, id, offset, value).is_ok() {
                     bump_if_proto(vm, id);
                     return true;
