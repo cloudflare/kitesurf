@@ -28,9 +28,9 @@ test("an inserted script's var shadows a same-named element id", async ({ page }
     page,
     `<!doctype html><title>t</title><div id="shadowName"></div><script>
     var s = document.createElement("script");
-    s.textContent = 'if (typeof shadowName === "undefined") { var shadowName = { ok: 1 }; }
+    s.textContent = \`if (typeof shadowName === "undefined") { var shadowName = { ok: 1 }; }
       window.__shadowName = { ok: shadowName.ok, element: shadowName instanceof Element,
-        dom: document.getElementById("shadowName") instanceof Element };';
+        dom: document.getElementById("shadowName") instanceof Element };\`;
     document.head.appendChild(s);
     document.title = JSON.stringify(window.__shadowName);
   </script>`,
