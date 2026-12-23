@@ -909,10 +909,10 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
     rangeExtractOrDelete(this);
   }
   cloneContents() {
-    return rangeCloneOrExtract(this, "clone");
+    return withCustomElementReactions(() => rangeCloneOrExtract(this, "clone"));
   }
   extractContents() {
-    return rangeCloneOrExtract(this, "extract");
+    return withCustomElementReactions(() => rangeCloneOrExtract(this, "extract"));
   }
   insertNode(node: NodeBase) {
     if (!node || typeof node !== "object" || typeof node.nodeType !== "number") {

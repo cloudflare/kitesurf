@@ -39,6 +39,12 @@ import {
 } from "./state.js";
 import { applyDeclarativeShadowRoots } from "./element/shadow.js";
 import {
+  isSyncCustomElementUpgradeSuppressed,
+  recordClonedElement,
+  withCustomElementReactions,
+  withoutSyncCustomElementUpgrade,
+} from "./custom-element-reactions.js";
+import {
   elemNs,
   xmlOwned,
   hostIdToDoc,
@@ -171,6 +177,7 @@ function rootViewport(): { w: number; h: number } {
 }
 
 function upgradeIfCustomElement(node: unknown, tag: string): void {
+  if (isSyncCustomElementUpgradeSuppressed()) return;
   const hook: unknown = ksInternals.upgradeCustomElement;
   if (typeof hook !== "function") return;
   try {
@@ -709,62 +716,67 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     if (isShadowRootNode(node)) {
       throw new DOMException("importNode: cannot import a ShadowRoot", "NotSupportedError");
     }
-    if (node.nodeType === ELEMENT_NODE) {
-      // An element clones through createElementNS, which records its
-      // namespace and qualified name; only attribute names and values are
-      // copied.
-      const el = node as Element;
-      const ns = el.namespaceURI || HTML_NS;
-      const localName = el.localName || el._info?.localName || "";
-      const prefix = el.prefix || null;
-      const qname = prefix ? `${prefix}:${localName}` : localName;
-      const clone = this.createElementNS(ns, qname);
-      try {
-        copyImportedAttributes(el, clone);
-      } catch {}
-      if (deep && node.childNodes) {
-        for (let i = 0; i < node.childNodes.length; i++) {
-          const child = node.childNodes[i];
-          const childClone = this.importNode(child, true);
-          // A child is never a document, so its import is a wrapper (with an _id).
-          if (childClone && "_id" in childClone) clone.appendChild(childClone);
+    return withCustomElementReactions(() => {
+      if (node.nodeType === ELEMENT_NODE) {
+        // An element clones through createElementNS, which records its
+        // namespace and qualified name; only attribute names and values are
+        // copied.
+        const el = node as Element;
+        const ns = el.namespaceURI || HTML_NS;
+        const localName = el.localName || el._info?.localName || "";
+        const prefix = el.prefix || null;
+        const qname = prefix ? `${prefix}:${localName}` : localName;
+        const clone = withoutSyncCustomElementUpgrade(() => this.createElementNS(ns, qname));
+        try {
+          copyImportedAttributes(el, clone);
+        } catch {}
+        if (ns === HTML_NS && this === liveDocument()) {
+          recordClonedElement(clone, localName);
+        }
+        if (deep && node.childNodes) {
+          for (let i = 0; i < node.childNodes.length; i++) {
+            const child = node.childNodes[i];
+            const childClone = this.importNode(child, true);
+            // A child is never a document, so its import is a wrapper (with an _id).
+            if (childClone && "_id" in childClone) clone.appendChild(childClone);
+          }
+        }
+        return clone;
+      }
+      if (node.nodeType === TEXT_NODE) {
+        return this.createTextNode(node.nodeValue || node.textContent || "");
+      }
+      if (node.nodeType === COMMENT_NODE) {
+        return this.createComment(node.nodeValue || "");
+      }
+      if (node.nodeType === ATTRIBUTE_NODE) {
+        // Attr. AttrCls.cloneNode copies namespace, prefix, localName and value
+        // and leaves ownerElement null, as importNode requires.
+        if (typeof node.cloneNode === "function") {
+          const attr = node.cloneNode(true);
+          if (attr) stampOwnerDocument(attr, this);
+          return attr;
         }
       }
-      return clone;
-    }
-    if (node.nodeType === TEXT_NODE) {
-      return this.createTextNode(node.nodeValue || node.textContent || "");
-    }
-    if (node.nodeType === COMMENT_NODE) {
-      return this.createComment(node.nodeValue || "");
-    }
-    if (node.nodeType === ATTRIBUTE_NODE) {
-      // Attr. AttrCls.cloneNode copies namespace, prefix, localName and value
-      // and leaves ownerElement null, as importNode requires.
-      if (typeof node.cloneNode === "function") {
-        const attr = node.cloneNode(true);
-        if (attr) stampOwnerDocument(attr, this);
-        return attr;
+      if (node.nodeType === DOCTYPE_NODE && node instanceof DocumentTypeNode) {
+        const doctype = node.cloneNode();
+        adoptSubtree(this, doctype);
+        return doctype;
       }
-    }
-    if (node.nodeType === DOCTYPE_NODE && node instanceof DocumentTypeNode) {
-      const doctype = node.cloneNode();
-      adoptSubtree(this, doctype);
-      return doctype;
-    }
-    if (node.nodeType === DOCUMENT_FRAGMENT_NODE) {
-      const frag = this.createDocumentFragment();
-      if (deep && node.childNodes) {
-        for (let i = 0; i < node.childNodes.length; i++) {
-          const childClone = this.importNode(node.childNodes[i], true);
-          // A child is never a document, so its import is a wrapper (with an _id).
-          if (childClone && "_id" in childClone) frag.appendChild(childClone);
+      if (node.nodeType === DOCUMENT_FRAGMENT_NODE) {
+        const frag = this.createDocumentFragment();
+        if (deep && node.childNodes) {
+          for (let i = 0; i < node.childNodes.length; i++) {
+            const childClone = this.importNode(node.childNodes[i], true);
+            // A child is never a document, so its import is a wrapper (with an _id).
+            if (childClone && "_id" in childClone) frag.appendChild(childClone);
+          }
         }
+        return frag;
       }
-      return frag;
-    }
-    // Limitation: other node types return null.
-    return null;
+      // Limitation: other node types return null.
+      return null;
+    });
   }
 
   get documentElement() {

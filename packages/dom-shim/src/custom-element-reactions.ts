@@ -2,14 +2,42 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Markup setters are [CEReactions]: what they parse upgrades when the outermost one returns, so a
-// constructor sees its element in place rather than in insertAdjacentHTML's scratch element.
+// Markup setters, cloning, and range extraction are [CEReactions]: elements upgrade when the
+// outermost operation returns so constructors see attributes and tree structure in place.
 
 import { ksInternals } from "./internals.js";
 import { dom, inScriptlessDocument } from "./state.js";
 
+type ReactionBatch =
+  | { kind: "tree"; ids: number[] }
+  | { kind: "single"; node: object; tagName: string };
+
 let depth = 0;
-let parsed: number[][] = [];
+let batches: ReactionBatch[] = [];
+let syncUpgradeSuppressDepth = 0;
+
+export function withoutSyncCustomElementUpgrade<T>(run: () => T): T {
+  syncUpgradeSuppressDepth++;
+  try {
+    return run();
+  } finally {
+    syncUpgradeSuppressDepth--;
+  }
+}
+
+export function isSyncCustomElementUpgradeSuppressed(): boolean {
+  return syncUpgradeSuppressDepth > 0;
+}
+
+function runBatch(batch: ReactionBatch): void {
+  try {
+    if (batch.kind === "tree") {
+      ksInternals.upgradeParsedCustomElements?.(batch.ids);
+    } else {
+      ksInternals.upgradeCustomElement?.(batch.node, batch.tagName);
+    }
+  } catch {}
+}
 
 export function withCustomElementReactions<T>(run: () => T): T {
   depth++;
@@ -17,15 +45,10 @@ export function withCustomElementReactions<T>(run: () => T): T {
     return run();
   } finally {
     depth--;
-    if (depth === 0 && parsed.length > 0) {
-      const batches = parsed;
-      parsed = [];
-      const upgrade = ksInternals.upgradeParsedCustomElements;
-      for (const ids of batches) {
-        try {
-          upgrade?.(ids);
-        } catch {}
-      }
+    if (depth === 0 && batches.length > 0) {
+      const pending = batches;
+      batches = [];
+      for (const batch of pending) runBatch(batch);
     }
   }
 }
@@ -35,5 +58,15 @@ export function withCustomElementReactions<T>(run: () => T): T {
 export function recordParsedChildren(parent: { _id: number }): void {
   if (depth === 0 || typeof ksInternals.upgradeParsedCustomElements !== "function") return;
   if (inScriptlessDocument(parent)) return;
-  parsed.push(Array.from(dom.childIds(parent._id)));
+  batches.push({ kind: "tree", ids: Array.from(dom.childIds(parent._id)) });
+}
+
+export function recordClonedSubtree(root: { _id: number }): void {
+  if (depth === 0 || typeof ksInternals.upgradeParsedCustomElements !== "function") return;
+  batches.push({ kind: "tree", ids: [root._id] });
+}
+
+export function recordClonedElement(element: object, tagName: string): void {
+  if (depth === 0 || typeof ksInternals.upgradeCustomElement !== "function") return;
+  batches.push({ kind: "single", node: element, tagName });
 }

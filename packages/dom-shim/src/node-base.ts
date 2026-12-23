@@ -43,7 +43,12 @@ import {
 } from "./range.js";
 import { runIteratorPreRemove } from "./traversal.js";
 import { ksSpan } from "./otel.js";
-import { withCustomElementReactions } from "./custom-element-reactions.js";
+import {
+  recordClonedElement,
+  recordClonedSubtree,
+  withCustomElementReactions,
+  withoutSyncCustomElementUpgrade,
+} from "./custom-element-reactions.js";
 import {
   cache,
   hasLiveWrapper,
@@ -1133,77 +1138,95 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       const tgt = stamped ? String(stamped) : this.nodeName || "";
       return liveDocument().createProcessingInstruction(tgt, this.data ?? "");
     }
-    let cloneNode;
-    if (deep === true) {
-      const id = dom.deepCloneNode(this._id);
-      if (id === 0) return null;
-      try {
-        copyCommentDataToClone(this._id, id);
-      } catch {}
-      try {
-        copyElemNsToClone(this._id, id);
-      } catch {}
-      cloneNode = nodeFor(id);
-    } else {
-      const nt = this._info && this._info.nodeType;
-      if (nt === TEXT_NODE) {
-        return createTextNodeInternal(this.data ?? this._info.nodeValue ?? "");
-      }
-      if (nt === COMMENT_NODE) {
-        return liveDocument().createComment(this.data ?? "");
-      }
-      if (nt === PROCESSING_INSTRUCTION_NODE) {
-        // createProcessingInstruction stamps target, a string, on the wrapper.
-        const stamped: unknown = Reflect.get(this, "target");
-        const tgt = stamped ? String(stamped) : this.nodeName || "";
-        return liveDocument().createProcessingInstruction(tgt, this.data ?? "");
-      }
-      if (nt === ELEMENT_NODE) {
-        const nsEntry = elemNs.get(this._id);
-        const isXmlOwned = xmlOwned.has(this._id);
-        let clone: Element;
-        if (nsEntry && nsEntry.viaNS !== false) {
-          clone = createElementNSInternal(nsEntry.ns, nsEntry.qname);
-        } else if (nsEntry && (nsEntry.ns !== HTML_NS || isXmlOwned)) {
-          // An XML document's createElement stores the original case in
-          // elemNs while wasm has already lowercased the name, so rebuild
-          // from qname instead of this._info.localName.
-          const id = dom.createElementNS(nsEntry.ns ?? "", nsEntry.qname);
-          elemNs.set(id, { qname: nsEntry.qname, ns: nsEntry.ns, viaNS: false });
-          clone = mintedNode(id, ELEMENT_NODE);
-        } else {
-          const tag = this._info.localName || this._info.nodeName || "div";
-          clone = createElementInternal(tag);
-        }
-        if (isXmlOwned) {
-          xmlOwned.add(clone._id);
-          fastpathMarkSpecial(clone._id);
-        }
-        const ownerIsHtml = elementOwnerIsHtml.get(this._id);
-        if (ownerIsHtml !== undefined) elementOwnerIsHtml.set(clone._id, ownerIsHtml);
-        const attrs = this._attrFlat ? this._attrFlat() : [];
-        for (let i = 0; i < attrs.length - 1; i += 2) {
-          try {
-            clone.setAttribute(attrs[i], attrs[i + 1]);
-          } catch {}
-        }
-        cloneNode = clone;
-      } else {
+    return withCustomElementReactions(() => {
+      const upgradableSource =
+        !inScriptlessDocument(this) &&
+        !xmlOwned.has(this._id) &&
+        this.ownerDocument === liveDocument();
+      let cloneNode: NodeBase | null = null;
+      let shallowUpgradeTag: string | null = null;
+      if (deep === true) {
         const id = dom.deepCloneNode(this._id);
         if (id === 0) return null;
+        try {
+          copyCommentDataToClone(this._id, id);
+        } catch {}
+        try {
+          copyElemNsToClone(this._id, id);
+        } catch {}
         cloneNode = nodeFor(id);
-      }
-    }
-    // Both steps return at once for a null clone.
-    if (cloneNode) {
-      try {
-        runCloneSteps(this, cloneNode);
-        if (deep === true) {
-          runCloneStepsDeep(this, cloneNode);
+      } else {
+        const nt = this._info && this._info.nodeType;
+        if (nt === TEXT_NODE) {
+          return createTextNodeInternal(this.data ?? this._info.nodeValue ?? "");
         }
-      } catch {}
-    }
-    return cloneNode;
+        if (nt === COMMENT_NODE) {
+          return liveDocument().createComment(this.data ?? "");
+        }
+        if (nt === PROCESSING_INSTRUCTION_NODE) {
+          // createProcessingInstruction stamps target, a string, on the wrapper.
+          const stamped: unknown = Reflect.get(this, "target");
+          const tgt = stamped ? String(stamped) : this.nodeName || "";
+          return liveDocument().createProcessingInstruction(tgt, this.data ?? "");
+        }
+        if (nt === ELEMENT_NODE) {
+          const nsEntry = elemNs.get(this._id);
+          const isXmlOwned = xmlOwned.has(this._id);
+          const clone = withoutSyncCustomElementUpgrade((): Element => {
+            if (nsEntry && nsEntry.viaNS !== false) {
+              return createElementNSInternal(nsEntry.ns, nsEntry.qname);
+            }
+            if (nsEntry && (nsEntry.ns !== HTML_NS || isXmlOwned)) {
+              // An XML document's createElement stores the original case in
+              // elemNs while wasm has already lowercased the name, so rebuild
+              // from qname instead of this._info.localName.
+              const id = dom.createElementNS(nsEntry.ns ?? "", nsEntry.qname);
+              elemNs.set(id, { qname: nsEntry.qname, ns: nsEntry.ns, viaNS: false });
+              return mintedNode(id, ELEMENT_NODE);
+            }
+            const tag = this._info.localName || this._info.nodeName || "div";
+            return createElementInternal(tag);
+          });
+          if (isXmlOwned) {
+            xmlOwned.add(clone._id);
+            fastpathMarkSpecial(clone._id);
+          }
+          const ownerIsHtml = elementOwnerIsHtml.get(this._id);
+          if (ownerIsHtml !== undefined) elementOwnerIsHtml.set(clone._id, ownerIsHtml);
+          const attrs = this._attrFlat ? this._attrFlat() : [];
+          for (let i = 0; i < attrs.length - 1; i += 2) {
+            try {
+              clone.setAttribute(attrs[i], attrs[i + 1]);
+            } catch {}
+          }
+          cloneNode = clone;
+          if (upgradableSource && clone.namespaceURI === HTML_NS) {
+            shallowUpgradeTag = clone.localName || this._info.localName || "";
+          }
+        } else {
+          const id = dom.deepCloneNode(this._id);
+          if (id === 0) return null;
+          cloneNode = nodeFor(id);
+        }
+      }
+      // Both steps return at once for a null clone.
+      if (cloneNode) {
+        try {
+          runCloneSteps(this, cloneNode);
+          if (deep === true) {
+            runCloneStepsDeep(this, cloneNode);
+          }
+        } catch {}
+        if (upgradableSource) {
+          if (deep === true) {
+            recordClonedSubtree(cloneNode);
+          } else if (shallowUpgradeTag) {
+            recordClonedElement(cloneNode, shallowUpgradeTag);
+          }
+        }
+      }
+      return cloneNode;
+    });
   }
   get nodeType() {
     if (this._info) return this._info.nodeType;
