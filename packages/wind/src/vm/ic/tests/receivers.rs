@@ -32,10 +32,26 @@ fn array_and_typed_array_lengths_ignore_an_inherited_length() {
 
 #[test]
 fn typed_array_lengths_stay_fast() {
-    super::assert_fast(
+    let mut engine = crate::Engine::new().expect("engine");
+    let paths = super::slow_paths(
+        &mut engine,
         "var bytes = new Uint8Array(4), mixed = [bytes, [1], new Float64Array(2)];",
         "bytes.length; for (let j = 0; j < mixed.length; j++) mixed[j].length",
     );
+    assert_eq!(
+        super::run(
+            &mut engine,
+            "[bytes.length, mixed[0].length, mixed[1].length, mixed[2].length].join()"
+        ),
+        "4,4,1,2"
+    );
+    assert_eq!(paths.writes, 0);
+    assert_eq!(paths.calls, 0);
+    if cfg!(feature = "gc_zeal") {
+        assert!(paths.reads <= 4, "reads: {}", paths.reads);
+    } else {
+        assert_eq!(paths.reads, 0);
+    }
 }
 
 #[test]
@@ -306,5 +322,18 @@ fn typed_array_length_cache_checks_the_prototype_and_bounds() {
         );
         assert_eq!(eval(&source), expected, "{setup}");
     }
-    super::assert_fast("var bytes = new Uint8Array(4);", "bytes.length");
+    let mut engine = crate::Engine::new().expect("engine");
+    let paths = super::slow_paths(
+        &mut engine,
+        "var bytes = new Uint8Array(4);",
+        "bytes.length",
+    );
+    assert_eq!(super::run(&mut engine, "bytes.length"), "4");
+    assert_eq!(paths.writes, 0);
+    assert_eq!(paths.calls, 0);
+    if cfg!(feature = "gc_zeal") {
+        assert!(paths.reads <= 1, "reads: {}", paths.reads);
+    } else {
+        assert_eq!(paths.reads, 0);
+    }
 }

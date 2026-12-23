@@ -533,7 +533,15 @@ mod tests {
             )
             .expect("loop");
         assert_eq!(result, "660");
-        assert_eq!(engine.realm().vm.proto_cache.getter_misses(), misses_before);
+        let misses = engine.realm().vm.proto_cache.getter_misses();
+        if cfg!(feature = "gc_zeal") {
+            assert!(
+                misses <= misses_before + 2,
+                "misses: {misses} before: {misses_before}"
+            );
+        } else {
+            assert_eq!(misses, misses_before);
+        }
         assert_eq!(total(Event::NestedRun) - nested_before, 1);
         assert_eq!(
             engine

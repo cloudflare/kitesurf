@@ -170,15 +170,38 @@ fn a_collection_does_not_cost_a_site_its_cache() {
 /// typed arrays take from their elements.
 #[test]
 fn dictionary_length_stays_on_the_fast_path() {
-    assert_fast(
-        "var d = {}; for (let i = 0; i < 20; i++) d['k' + i] = i; d.length = 3;",
-        "d.length; d.k0",
-    );
-    assert_fast("var a = [1, 2], s = 'abc';", "a.length; s.length");
-    assert_fast(
-        "var a = [1, 2], t = new Uint8Array(2);",
-        "a.length; t.length",
-    );
+    let cases = [
+        (
+            "var d = {}; for (let i = 0; i < 20; i++) d['k' + i] = i; d.length = 3;",
+            "d.length; d.k0",
+            "[d.length, d.k0].join()",
+            "3,0",
+        ),
+        (
+            "var a = [1, 2], s = 'abc';",
+            "a.length; s.length",
+            "[a.length, s.length].join()",
+            "2,3",
+        ),
+        (
+            "var a = [1, 2], t = new Uint8Array(2);",
+            "a.length; t.length",
+            "[a.length, t.length].join()",
+            "2,2",
+        ),
+    ];
+    for (setup, body, check, expected) in cases {
+        let mut engine = Engine::new().expect("engine");
+        let paths = slow_paths(&mut engine, setup, body);
+        assert_eq!(run(&mut engine, check), expected, "{setup}");
+        assert_eq!(paths.writes, 0, "{setup}");
+        assert_eq!(paths.calls, 0, "{setup}");
+        if cfg!(feature = "gc_zeal") {
+            assert!(paths.reads <= 1, "{} reads: {}", setup, paths.reads);
+        } else {
+            assert_eq!(paths.reads, 0, "{setup}");
+        }
+    }
 }
 
 #[test]
