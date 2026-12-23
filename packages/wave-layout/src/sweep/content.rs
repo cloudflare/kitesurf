@@ -67,7 +67,13 @@ impl Sweep<'_, '_> {
         if !run.has_content {
             return;
         }
-        let is_all = run.next.is_none() && !self.state.frames[index].has(FRAME_HAS_BLOCKS);
+        let is_all = run.next.is_none()
+            && !self.state.frames[index].has(FRAME_HAS_BLOCKS)
+            && !(self.depth != 0
+                && matches!(
+                    self.styles.pseudo(container, PseudoElement::After),
+                    Some(Role::Block | Role::Island)
+                ));
         let why = if run.has_float {
             Some(Reason::Floated)
         } else if !is_all && !run.positioned.is_empty() {
@@ -83,7 +89,7 @@ impl Sweep<'_, '_> {
         let old = if self.depth != 0 {
             let Some(old) = self.live_lines(index, run.first, is_all, why) else {
                 if run.has_float || why == Reason::Floated {
-                    self.refusal = Some(why);
+                    self.cut_float_context(index, why);
                 } else {
                     self.cut_for(index, why);
                 }
@@ -448,7 +454,7 @@ impl Sweep<'_, '_> {
 
     pub(super) fn float(&mut self, index: usize, node: NodeId) {
         if self.depth != 0 {
-            self.refusal = Some(Reason::Float);
+            self.cut_float_context(index, Reason::Float);
             return;
         }
         let old = self.islands.block(node, Reason::Float);
@@ -508,11 +514,30 @@ impl Sweep<'_, '_> {
         let is_bfc = !is_flow || self.is_bfc(node, entry.flags);
         let clears = entry.flags & STYLE_CLEARS != 0;
         let parent = &self.state.frames[index];
-        let edge_top = parent.used.edge_top;
         let shift = resolve(&entry.style, parent.used.width, parent.used.height)
             .shift
             .1;
-        let is_floated = (is_bfc || clears) && self.has_floats();
+        let top = Top {
+            node: Some(node),
+            margin: old.margin_top,
+            is_bfc,
+            clears,
+            line: None,
+            old: ((is_bfc || clears) && self.has_floats())
+                .then_some(old.rect.y - shift - parent.used.edge_top),
+        };
+        self.place_island(index, record, old, top, shift);
+    }
+
+    pub(super) fn place_island(
+        &mut self,
+        index: usize,
+        record: u32,
+        old: Island,
+        top: Top,
+        shift: f32,
+    ) {
+        let edge_top = self.state.frames[index].used.edge_top;
         let ending = Ending {
             height: old.rect.height,
             margin_bottom: old.margin_bottom,
@@ -525,14 +550,6 @@ impl Sweep<'_, '_> {
             }
             return;
         }
-        let top = Top {
-            node: Some(node),
-            margin: old.margin_top,
-            is_bfc,
-            clears,
-            line: None,
-            old: is_floated.then_some(old.rect.y - shift - edge_top),
-        };
         let placed = self.place_top(index, top);
         let y = (edge_top + placed) + shift;
         if let Some(record) = self.records.blocks.get_mut(record) {

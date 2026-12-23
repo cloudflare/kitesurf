@@ -4,6 +4,7 @@
 
 //! Box metadata and live questions shared by the container adapters and probes.
 
+use style::selector_parser::PseudoElement;
 use wave_dom::NodeId;
 
 use super::{Answer, ItemSize, Items, Mark, PositionedRecord, Sweep, NO_RECORD};
@@ -12,11 +13,12 @@ use crate::context::{ConstraintSpace, ExclusionSpace, OofStaticPosition};
 use crate::fc::flex::helpers::is_oof;
 use crate::fc::LayoutCtx;
 use crate::geometry::{Direction, WritingMode};
-use crate::style_extract::BoxStyle;
-use crate::sweep::flow::{resolve, Strut, Used};
+use crate::style_extract::{BoxStyle, ClearSide};
+use crate::sweep::flow::{resolve, Strut, Used, FRAME_HAS_BLOCKS};
 use crate::sweep::intrinsic;
 use crate::sweep::island::{Island, Reason, REASONS};
 use crate::sweep::record::{ParagraphRecord, NO_BASELINE, RECORD_ANONYMOUS, RECORD_ISLAND};
+use crate::sweep::walk::Top;
 use crate::BoxId;
 
 pub(super) struct Open {
@@ -100,6 +102,52 @@ impl Sweep<'_, '_> {
         stats.live += 1;
         *stats.leaves.entry(REASONS[why as usize].1).or_default() += 1;
         result
+    }
+
+    // A float may affect later siblings up to, but not outside, this formatting context.
+    pub(in crate::sweep) fn cut_float_context(&mut self, index: usize, why: Reason) {
+        let context = self.state.frames[index].context as usize;
+        self.state.frames.truncate(context + 1);
+        self.work
+            .open
+            .truncate(self.work.open.len() - (index - context));
+        self.cut_for(context, why);
+    }
+
+    pub(in crate::sweep) fn generated_block(
+        &mut self,
+        index: usize,
+        pseudo: PseudoElement,
+    ) -> Option<()> {
+        let parent = self.state.frames[index];
+        let layout = self.islands.layout;
+        let owner = layout.boxes.get(layout.box_id(parent.node)?)?;
+        let id = match pseudo {
+            PseudoElement::Before => owner.first_child?,
+            PseudoElement::After => owner.last_child?,
+            _ => return None,
+        };
+        let source = layout.boxes.pseudo_box(id)?;
+        if source.origin != parent.node || source.pseudo != pseudo {
+            return None;
+        }
+        let style = layout.boxes.style(id)?;
+        let used = resolve(style, parent.used.width, parent.used.height);
+        let mut old = self.live_flow(index, id, Reason::Generated)?;
+        old.rect.x = parent.used.edge_left + used.margin_left + used.shift.0;
+        let record = self.push_island_at(parent.record, parent.node, &old);
+        self.records.blocks.get_mut(record)?.flags |= RECORD_ANONYMOUS;
+        self.state.frames[index].flags |= FRAME_HAS_BLOCKS;
+        let top = Top {
+            node: None,
+            margin: old.margin_top,
+            is_bfc: crate::fc::block::establishes_bfc(style, style.is_multicol()),
+            clears: style.clear != ClearSide::None,
+            line: None,
+            old: None,
+        };
+        self.place_island(index, record, old, top, used.shift.1);
+        Some(())
     }
 
     pub(in crate::sweep) fn live_block(&mut self, index: usize, node: NodeId) -> Option<Island> {

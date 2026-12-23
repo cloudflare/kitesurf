@@ -352,6 +352,11 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 let next = self.state.frames[index].next;
                 self.lines(index, next, true);
             }
+            Some(Role::Block | Role::Island) if self.depth != 0 => {
+                if self.generated_block(index, PseudoElement::Before).is_none() {
+                    self.cut(index);
+                }
+            }
             Some(_) => self.cut(index),
         }
     }
@@ -534,8 +539,15 @@ impl<'a, 'r> Sweep<'a, 'r> {
             && self.state.frames[index].floats_end > self.state.frames[index].cursor;
         let has_loose_marker = self.state.frames[index].has(FRAME_MARKER);
         let has_end = self.styles.pseudo(node, PseudoElement::After);
-        let is_generated = matches!(has_end, Some(Role::Block | Role::Float | Role::Island))
-            || has_end == Some(Role::Inline) && !self.state.frames[index].has(FRAME_SOLID);
+        let is_generated = match has_end {
+            Some(Role::Block | Role::Island) if self.depth != 0 => {
+                self.state.frames[index].old_height.is_none()
+                    && self.generated_block(index, PseudoElement::After).is_none()
+            }
+            Some(Role::Inline) => !self.state.frames[index].has(FRAME_SOLID),
+            Some(Role::Block | Role::Island | Role::Float) => true,
+            _ => false,
+        };
         if self.state.frames[index].old_height.is_none()
             && (ends_with_floats || has_loose_marker || is_generated)
         {
