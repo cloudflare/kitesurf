@@ -32,7 +32,7 @@ use crate::context::ConstraintSpace;
 use crate::fragment::{FragmentTree, LayoutCache};
 use crate::fc::LayoutCtx;
 use crate::geometry::{Direction, IntrinsicSizes};
-use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
+use crate::style_extract::{AlignValue, DisplayMode, FloatSide, PositionKind};
 
 /// Everything that a later sweep needs to go on. Its size follows the depth of the page.
 #[derive(Debug, Default)]
@@ -951,6 +951,44 @@ impl<'a, 'r> Sweep<'a, 'r> {
         placed
     }
 
+    /// Move the content of a block that aligns its content in the block axis.
+    fn shift_aligned_content(&mut self, index: usize) {
+        let frame = &self.state.frames[index];
+        if frame.old_height.is_some() {
+            return;
+        }
+        let style = &self.styles.get(frame.style).style;
+        if matches!(
+            style.align_content,
+            AlignValue::Normal | AlignValue::LastBaseline
+        ) {
+            return;
+        }
+        let content = frame.used.height.unwrap_or(frame.cursor.max(0.0));
+        let shift = crate::fc::block::align_content_shift(style, content - frame.cursor.max(0.0));
+        if shift == 0.0 {
+            return;
+        }
+        let record = frame.record;
+        let end = self.records.blocks.len();
+        for i in record + 1..end {
+            if let Some(block) = self.records.blocks.get_mut(i) {
+                if block.parent == record {
+                    block.y += shift;
+                }
+            }
+        }
+        for i in 0..self.records.paragraphs.len() {
+            if let Some(paragraph) = self.records.paragraphs.get_mut(i) {
+                if paragraph.block == record {
+                    paragraph.y += shift;
+                }
+            }
+        }
+        let frame = &mut self.state.frames[index];
+        frame.reach = (frame.reach.0 + shift, frame.reach.1 + shift);
+    }
+
     fn close(&mut self) {
         let index = self.state.frames.len() - 1;
         let node = self.state.frames[index].node;
@@ -1007,6 +1045,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         {
             self.cut(index);
         }
+        self.shift_aligned_content(index);
         let floats_end = self
             .state
             .floats

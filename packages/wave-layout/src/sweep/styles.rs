@@ -113,7 +113,20 @@ impl<'a> Styles<'a> {
         let next = self.list.len() as u32;
         let id = *self.ids.entry(key as usize).or_insert(next);
         if id == next {
-            let style = extract_box_style(computed);
+            let mut style = extract_box_style(computed);
+            let flows = !matches!(
+                style.display,
+                DisplayMode::Flex
+                    | DisplayMode::InlineFlex
+                    | DisplayMode::Grid
+                    | DisplayMode::InlineGrid
+            );
+            if flows && el.ns.is_html() && &*el.local_name == "button" {
+                style.align_content = AlignValue::Center;
+                if let Some(rare) = style.rare.as_mut().filter(|rare| rare.align_content_unsafe) {
+                    std::sync::Arc::make_mut(rare).align_content_unsafe = false;
+                }
+            }
             let auto_visibility = *computed.get_content_visibility()
                 == style::values::computed::ContentVisibility::Auto;
             let role = if auto_visibility {
