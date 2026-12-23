@@ -316,6 +316,56 @@ fn shape_keys_survive_young_gc_evict_past_limit_and_drop_dead_strings() {
 }
 
 #[test]
+fn cached_own_keys_isolate_mutations_and_survive_gc() {
+    let source = "
+        const o = { a: 1, b: 2, c: 3 };
+        const k1 = Object.keys(o);
+        k1.push('evil');
+        k1[0] = 'mutated';
+        const k2 = Object.keys(o);
+        const child = Object.create({ inherited: 99 });
+        child.x = 1;
+        child.y = 2;
+        const ck1 = Object.keys(child);
+        const ck2 = Object.keys(child);
+        const mut = { a: 1, b: 2 };
+        Object.keys(mut);
+        Object.defineProperty(mut, 'a', { enumerable: false });
+        const afterHide = Object.keys(mut);
+        const idx = { b: 2, a: 1 };
+        Object.keys(idx);
+        idx[1] = 10;
+        idx[0] = 20;
+        const afterIdx = Object.keys(idx);
+        const sym = Symbol('s');
+        const withSym = { a: 1, [sym]: 2, b: 3 };
+        Object.keys(withSym);
+        const symKeys = Object.keys(withSym);
+        [
+          k2.join(), ck1.join(), ck2.join(),
+          afterHide.join(), afterIdx.join(), symKeys.join(),
+        ].join('|')
+    ";
+    assert_eq!(run(source), "a,b,c|x,y|x,y|b|0,1,b,a|a,b");
+    let mut engine = Engine::new().expect("engine");
+    let warm = "var o = { alpha: 1, beta: 2 };
+        Object.keys(o); Object.keys(o).join()";
+    assert_eq!(engine.eval_script(warm).expect("warm"), "alpha,beta");
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    assert_eq!(
+        engine.eval_script("Object.keys(o).join()").expect("young"),
+        "alpha,beta"
+    );
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("Object.keys(o).join() + '|' + Object.keys(o).join()")
+            .expect("full"),
+        "alpha,beta|alpha,beta"
+    );
+}
+
+#[test]
 fn page_host_objects_bypass_plain_fast_paths() {
     let mut realm = Realm::new().expect("realm");
     let mut host = PageHost::default();

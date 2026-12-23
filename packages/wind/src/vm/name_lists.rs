@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::atom::Atom;
 use crate::heap::ObjectKind;
 use crate::shape::PropertyFlags;
-use crate::value::{ObjectId, ShapeId};
+use crate::value::{ElementsId, ObjectId, ShapeId};
 
 use super::Vm;
 use super::call_cold::private_raw_atom;
@@ -35,6 +35,23 @@ impl Entry {
         proto: None,
         epoch: 0,
         list: None,
+    };
+}
+
+/// Weak per-shape cache of materialized key arrays, valid until a collection frees objects.
+/// Storing `ElementsId` avoids re-reading the cached array header on every `Object.keys` hit.
+#[derive(Clone, Copy)]
+struct OwnKeyEntry {
+    shape: ShapeId,
+    cached: Option<(ObjectId, ElementsId)>,
+    epoch: u64,
+}
+
+impl OwnKeyEntry {
+    const EMPTY: Self = Self {
+        shape: ShapeId::DICT,
+        cached: None,
+        epoch: 0,
     };
 }
 
@@ -86,9 +103,11 @@ impl AssignEntry {
 #[derive(Clone)]
 struct Tables {
     for_in: [Entry; LISTS],
+    own_keys: [OwnKeyEntry; LISTS],
     shape_keys: [ShapeKeyEntry; LISTS],
     assign_shapes: [AssignEntry; LISTS],
     plain_desc_proto: Option<(ObjectId, u32)>,
+    plain_array_proto: Option<(ObjectId, u64)>,
 }
 
 /// This does not keep a list alive. A collection that frees one, young or full, also starts a new
@@ -100,9 +119,11 @@ impl NameLists {
     pub(crate) fn new() -> Self {
         Self(Box::new(Tables {
             for_in: [Entry::EMPTY; LISTS],
+            own_keys: [OwnKeyEntry::EMPTY; LISTS],
             shape_keys: core::array::from_fn(|_| ShapeKeyEntry::EMPTY),
             assign_shapes: [AssignEntry::EMPTY; LISTS],
             plain_desc_proto: None,
+            plain_array_proto: None,
         }))
     }
 
@@ -142,6 +163,43 @@ impl NameLists {
             list: Some(list),
         };
     }
+}
+
+#[inline]
+pub(crate) fn find_own_keys(vm: &Vm, shape: ShapeId) -> Option<(ObjectId, ElementsId)> {
+    let entry = vm.name_lists.0.own_keys[NameLists::shape_slot(shape)];
+    let epoch = vm.heap.shapes.global_proto_epoch();
+    entry
+        .cached
+        .filter(|_| entry.shape == shape && entry.epoch == epoch)
+}
+
+pub(crate) fn insert_own_keys(vm: &mut Vm, shape: ShapeId, list: ObjectId, elements: ElementsId) {
+    if !shape.is_dynamic() {
+        return;
+    }
+    let epoch = vm.heap.shapes.global_proto_epoch();
+    let slot = NameLists::shape_slot(shape);
+    vm.name_lists.0.own_keys[slot] = OwnKeyEntry {
+        shape,
+        cached: Some((list, elements)),
+        epoch,
+    };
+}
+
+#[inline]
+pub(crate) fn is_plain_array_proto(vm: &Vm, array_proto: ObjectId) -> bool {
+    let epoch = vm.heap.shapes.global_proto_epoch();
+    vm.name_lists.0.plain_array_proto == Some((array_proto, epoch))
+}
+
+/// Watches `Array.prototype` up to `Object.prototype` and `Array` itself, so writes to
+/// `constructor`, `Symbol.species`, or `Symbol.isConcatSpreadable` bump the global epoch.
+pub(crate) fn remember_plain_array_proto(vm: &mut Vm, array_proto: ObjectId, ctor: ObjectId) {
+    watch(vm, array_proto, None);
+    watch(vm, ctor, Some(ctor));
+    let epoch = vm.heap.shapes.global_proto_epoch();
+    vm.name_lists.0.plain_array_proto = Some((array_proto, epoch));
 }
 
 /// Returns the cached enumerable string keys of dynamic `shape`, or `None` when the shape has

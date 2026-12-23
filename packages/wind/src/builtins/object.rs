@@ -527,7 +527,7 @@ pub(crate) fn object_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Valu
     with_roots(vm, |vm| Ok(Value::from_object(fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, vm.intrinsics.object_proto))))
 }
 pub(super) fn is_host_object(vm: &Vm, target: Value) -> bool { target.as_object().is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Host) }
-fn object_keys(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { collect_kinds(vm, host, args, 0) }
+fn object_keys(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { keys_fast(vm, host, args) }
 fn object_values(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { collect_kinds(vm, host, args, 1) }
 fn object_entries(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { collect_kinds(vm, host, args, 2) }
 fn object_assign(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { assign(vm, host, args) }
@@ -1018,7 +1018,7 @@ pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 }}
 mod copy;
 mod descriptor;
-use copy::{assign, collect_kinds};
+use copy::{assign, collect_kinds, keys_fast};
 use descriptor::{define_fast, entry_object, to_desc};
 pub use imp::install_object_builtins;
 pub(crate) use imp::{

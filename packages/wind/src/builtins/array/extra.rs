@@ -607,6 +607,9 @@ fn array_flat_map(
 }
 
 fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    if let Some(result) = super::concat::slice_plain(vm, this, args) {
+        return result;
+    }
     let this = to_object(vm, host, this)?;
     let len = length_of(vm, host, this)?;
     let start = normalize_index_u64(vm, host, arg(args, 0), len, 0)?;
@@ -750,13 +753,13 @@ fn array_concat(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
+    if let Some(result) = super::concat::concat_plain(vm, this, args) {
+        return result;
+    }
     let this = to_object(vm, host, this)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         root_args(vm, args);
-        if let Some(joined) = super::concat::concat_plain(vm, this, args) {
-            return Ok(joined);
-        }
         let species = species_info(vm, host, this)?;
         let target = construct_species(vm, host, species, 0)?;
         if let Some(value) = target {
