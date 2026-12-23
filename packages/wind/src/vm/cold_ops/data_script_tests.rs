@@ -10,6 +10,7 @@ use core::fmt::Write;
 use super::MIN_DATA_SCRIPT_BYTES;
 use crate::Engine;
 use crate::error::ErrorKind;
+use crate::value::Value;
 
 fn large_json_object() -> String {
     let mut out = String::from("{");
@@ -278,5 +279,289 @@ fn bailouts_fall_back_to_compiler_with_exact_js_semantics() {
             .eval_script("globalThis.let.k0.name")
             .expect("read let"),
         "item_0"
+    );
+}
+
+#[test]
+fn member_assignments_return_value_and_respect_lookup_and_receiver() {
+    let mut engine = Engine::new().expect("engine");
+    let obj = large_json_object();
+    let arr = large_json_array();
+
+    let before = engine.realm().vm.chunks.len();
+    let err = engine
+        .eval_script(&format!("window.__STATE__ = {obj};"))
+        .expect_err("missing window");
+    assert_eq!(err.kind, ErrorKind::ReferenceError);
+    assert_eq!(engine.realm().vm.chunks.len(), before);
+
+    let before = engine.realm().vm.chunks.len();
+    let ret = engine
+        .eval_value(&format!("globalThis.stateA = {arr};"))
+        .expect("globalThis assign");
+    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.eval_value("globalThis.stateA").expect("read"), ret);
+    assert_eq!(
+        engine
+            .eval_script("[stateA.length, stateA[0].tag].join(',')")
+            .expect("global sync"),
+        "100,t0"
+    );
+
+    engine
+        .eval_script("globalThis.window = globalThis; globalThis.self = globalThis;")
+        .expect("aliases");
+    let before = engine.realm().vm.chunks.len();
+    let ret = engine
+        .eval_value(&format!("window.default = {obj};"))
+        .expect("keyword prop");
+    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.eval_value("window.default").expect("default"), ret);
+    assert_eq!(
+        engine.eval_script("window.default.k0.name").expect("k0"),
+        "item_0"
+    );
+
+    let before = engine.realm().vm.chunks.len();
+    let ret = engine
+        .eval_value(&format!("self.selfState = {arr}"))
+        .expect("self assign");
+    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.eval_value("selfState").expect("self sync"), ret);
+
+    let mut engine = Engine::new().expect("proxy engine");
+    engine
+        .eval_script(
+            "var log = []; var target = {}; var proxy = new Proxy(target, {\
+             set(t, p, v, r) { log.push('set:' + p + ':' + (r === proxy) + ':' + v.k0.name);\
+             t[p] = v; return true; } });\
+             Object.defineProperty(globalThis, 'window', { configurable: true,\
+             get() { log.push('get:window'); return proxy; } });",
+        )
+        .expect("proxy setup");
+    let bad = format!("window.x = {{ \"a\": {} }};", "1 + ".repeat(1100));
+    assert_eq!(
+        engine.eval_script(&bad).expect_err("syntax first").kind,
+        ErrorKind::SyntaxError
+    );
+    assert_eq!(engine.eval_script("log.length").expect("no getter"), "0");
+
+    let before = engine.realm().vm.chunks.len();
+    let ret = engine
+        .eval_value(&format!("window.__STATE__ = {obj};"))
+        .expect("proxy set");
+    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.eval_value("target.__STATE__").expect("stored"), ret);
+    assert_eq!(
+        engine.eval_script("log.join('|')").expect("order"),
+        "get:window|set:__STATE__:true:item_0"
+    );
+
+    engine
+        .eval_script(
+            "var setterLog = []; let self = {};\
+             Object.defineProperty(self, 'ro', { value: 7, writable: false });\
+             Object.defineProperty(self, 'acc', { set(v) { setterLog.push(v.k1.name); } });",
+        )
+        .expect("shadowed self");
+    let before = engine.realm().vm.chunks.len();
+    let ret = engine
+        .eval_value(&format!("self.ro = {obj};"))
+        .expect("ro write");
+    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert!(ret.as_object().is_some());
+    assert_eq!(engine.eval_script("self.ro").expect("still 7"), "7");
+
+    let before = engine.realm().vm.chunks.len();
+    let ret = engine
+        .eval_value(&format!("self.acc = {obj};"))
+        .expect("acc write");
+    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert!(ret.as_object().is_some());
+    assert_eq!(
+        engine.eval_script("setterLog.join(',')").expect("setter"),
+        "item_1"
+    );
+
+    engine
+        .eval_script("let window = null;")
+        .expect("shadow window null");
+    let before = engine.realm().vm.chunks.len();
+    let err = engine
+        .eval_value(&format!("window.x = {obj};"))
+        .expect_err("null base");
+    assert_eq!(err.kind, ErrorKind::TypeError);
+    assert_eq!(engine.realm().vm.chunks.len(), before);
+}
+
+#[test]
+fn bare_global_assignments_handle_sloppy_let_const_and_tdz() {
+    let mut engine = Engine::new().expect("engine");
+    let obj = large_json_object();
+    let arr = large_json_array();
+
+    let before = engine.realm().vm.chunks.len();
+    let ret = engine
+        .eval_value(&format!("freshGlobal = {obj};"))
+        .expect("sloppy bare");
+    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.eval_value("globalThis.freshGlobal").expect("g"), ret);
+    assert_eq!(
+        engine
+            .eval_script(
+                "[freshGlobal.k0.name,\
+                 Object.getOwnPropertyDescriptor(globalThis, 'freshGlobal').configurable]\
+                 .join(',')"
+            )
+            .expect("desc"),
+        "item_0,true"
+    );
+
+    engine.eval_script("let mutableLet = 1;").expect("let");
+    let before = engine.realm().vm.chunks.len();
+    let ret = engine
+        .eval_value(&format!("mutableLet = {arr};"))
+        .expect("assign let");
+    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.eval_value("mutableLet").expect("updated"), ret);
+    assert_eq!(
+        engine
+            .eval_script("[mutableLet.length, 'mutableLet' in globalThis].join(',')")
+            .expect("let check"),
+        "100,false"
+    );
+
+    engine.eval_script("const lockedConst = 1;").expect("const");
+    let before = engine.realm().vm.chunks.len();
+    let err = engine
+        .eval_value(&format!("lockedConst = {obj};"))
+        .expect_err("assign const");
+    assert_eq!(err.kind, ErrorKind::TypeError);
+    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(engine.eval_script("lockedConst").expect("still 1"), "1");
+
+    assert!(
+        engine
+            .eval_script("let inTdz = (() => { throw 1; })();")
+            .is_err()
+    );
+    let before = engine.realm().vm.chunks.len();
+    let err = engine
+        .eval_value(&format!("inTdz = {obj};"))
+        .expect_err("tdz assign");
+    assert_eq!(err.kind, ErrorKind::ReferenceError);
+    assert_eq!(engine.realm().vm.chunks.len(), before);
+
+    let mid_init = format!("let midInit = ((0, eval)('midInit = {obj};'), 2);");
+    let err = engine.eval_script(&mid_init).expect_err("indirect tdz");
+    assert_eq!(err.kind, ErrorKind::ReferenceError);
+}
+
+#[test]
+fn indirect_eval_fast_paths_assignments_and_bails_on_declarations() {
+    let mut engine = Engine::new().expect("engine");
+    let obj = large_json_object();
+    engine
+        .eval_script(
+            "var window = globalThis;\
+             function runEval(s) { return (0, eval)(s); }\
+             runEval('1');",
+        )
+        .expect("setup");
+
+    for (name, text) in [
+        ("p1", format!("window.viaEval = {obj};")),
+        ("p2", format!("let evalScoped = {obj};")),
+        ("p3", format!("var evalVar = {obj};")),
+    ] {
+        let id = engine.realm_mut().vm.heap.alloc_latin1(text.as_bytes());
+        let atom = engine.realm_mut().vm.atoms.intern(name);
+        engine
+            .realm_mut()
+            .vm
+            .declare_global(atom, Value::from_string(id), true);
+    }
+
+    let before = engine.realm().vm.chunks.len();
+    assert_eq!(
+        engine
+            .eval_script("runEval(p1) === window.viaEval && window.viaEval.k0.name === 'item_0'")
+            .expect("indirect assign"),
+        "true"
+    );
+    assert_eq!(engine.realm().vm.chunks.len(), before + 1);
+
+    let before = engine.realm().vm.chunks.len();
+    assert_eq!(
+        engine
+            .eval_script("runEval(p2) === undefined && typeof evalScoped === 'undefined'")
+            .expect("indirect let"),
+        "true"
+    );
+    assert_eq!(engine.realm().vm.chunks.len(), before + 2);
+
+    let before = engine.realm().vm.chunks.len();
+    assert_eq!(
+        engine
+            .eval_script(
+                "runEval(p3) === undefined &&\
+                 Object.getOwnPropertyDescriptor(globalThis, 'evalVar').configurable === true"
+            )
+            .expect("indirect var"),
+        "true"
+    );
+    assert_eq!(engine.realm().vm.chunks.len(), before + 2);
+}
+
+#[test]
+fn unicode_escapes_surrogates_u2028_and_proto_values_take_fast_path() {
+    let mut engine = Engine::new().expect("engine");
+    let obj = large_json_object();
+    let tail = &obj[1..];
+    let uni_head = concat!(
+        "{\"city\":\"Caf\u{00e9} \u{6771}\u{4eac} M\u{00fc}nchen S\u{00e3}o Paulo \u{1f680}\",",
+        "\"html\":\"\\u003cscript\\u003e\",",
+        "\"rocket\":\"\\uD83D\\uDE80\",",
+        "\"loneHi\":\"a\\uD800b\",",
+        "\"loneLo\":\"x\\uDFFFy\",",
+        "\"\\uD800\":\"loneKeyVal\",",
+        "\"lines\":\"a\u{2028}b\u{2029}c\",",
+        "\"protoVal\":\"__proto__\",",
+        "\"escProtoVal\":\"\\u005f_proto__\","
+    );
+    let uni_src = format!("var uniData = {uni_head}{tail};");
+    let before = engine.realm().vm.chunks.len();
+    assert_eq!(engine.eval_script(&uni_src).expect("unicode"), "undefined");
+    assert_eq!(engine.realm().vm.chunks.len(), before);
+    assert_eq!(
+        engine
+            .eval_script(
+                "[uniData.city === 'Caf\\u00e9 \\u6771\\u4eac M\\u00fcnchen S\\u00e3o Paulo \\u{1f680}',\
+                 uniData.html === '<script>',\
+                 uniData.rocket === '\\u{1f680}',\
+                 uniData.loneHi.length === 3 && uniData.loneHi.charCodeAt(1) === 0xD800,\
+                 uniData.loneLo.length === 3 && uniData.loneLo.charCodeAt(1) === 0xDFFF,\
+                 uniData['\\uD800'] === 'loneKeyVal',\
+                 uniData.lines.length === 5 && uniData.lines.charCodeAt(1) === 0x2028\
+                 && uniData.lines.charCodeAt(3) === 0x2029,\
+                 uniData.protoVal === '__proto__' && uniData.escProtoVal === '__proto__']\
+                 .every(Boolean)"
+            )
+            .expect("unicode checks"),
+        "true"
+    );
+
+    let stand_in_src = format!("var standIn = {{\"pua\":\"x\u{10F000}y\",{tail};");
+    let before = engine.realm().vm.chunks.len();
+    assert_eq!(
+        engine.eval_script(&stand_in_src).expect("stand-in"),
+        "undefined"
+    );
+    assert!(engine.realm().vm.chunks.len() > before);
+    assert_eq!(
+        engine
+            .eval_script("[standIn.pua.length, standIn.pua.codePointAt(1)].join(',')")
+            .expect("pua"),
+        "4,1110016"
     );
 }

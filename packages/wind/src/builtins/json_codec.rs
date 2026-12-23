@@ -202,6 +202,7 @@ struct Parser<'a> {
     proto_obj: Option<ObjectId>,
     proto_arr: Option<ObjectId>,
     sources: Option<&'a mut JsonSources>,
+    reject_proto: Option<Atom>,
 }
 impl<'a> Parser<'a> {
     fn record_source(&mut self, owner: ObjectId, key: String, value: Value, start: usize) {
@@ -410,6 +411,9 @@ impl<'a> Parser<'a> {
             }
             is_first = false;
             let atom = self.parse_key_atom()?;
+            if self.reject_proto == Some(atom) {
+                return Err(fault(self.input, "__proto__ key", self.pos));
+            }
             self.skip_ws();
             if self.peek() != Some(b':') { return Err(fault(self.input, "Expected ':' after property name", self.pos)); }
             self.pos += 1;
@@ -569,7 +573,27 @@ pub fn json_parse_into_heap(
     proto_obj: Option<ObjectId>,
     proto_arr: Option<ObjectId>,
 ) -> Result<Value, JsError> {
-    parse_impl(input, heap, atoms, proto_obj, proto_arr, None)
+    parse_impl(input, heap, atoms, proto_obj, proto_arr, None, None)
+}
+/// Parses a JSON-shaped JS literal directly into `heap`, failing on any decoded `__proto__`
+/// key so callers fall back to the JS compiler for prototype-mutation semantics.
+pub(crate) fn json_parse_js_literal(
+    input: &str,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    proto_obj: Option<ObjectId>,
+    proto_arr: Option<ObjectId>,
+) -> Result<Value, JsError> {
+    let proto_atom = atoms.intern("__proto__");
+    parse_impl(
+        input,
+        heap,
+        atoms,
+        proto_obj,
+        proto_arr,
+        None,
+        Some(proto_atom),
+    )
 }
 /// Parses JSON and records source text for every primitive value.
 pub fn json_parse_into_heap_with_sources(
@@ -580,7 +604,15 @@ pub fn json_parse_into_heap_with_sources(
     proto_arr: Option<ObjectId>,
 ) -> Result<(Value, JsonSources), JsError> {
     let mut sources = JsonSources::default();
-    let value = parse_impl(input, heap, atoms, proto_obj, proto_arr, Some(&mut sources))?;
+    let value = parse_impl(
+        input,
+        heap,
+        atoms,
+        proto_obj,
+        proto_arr,
+        Some(&mut sources),
+        None,
+    )?;
     Ok((value, sources))
 }
 fn parse_impl(
@@ -590,6 +622,7 @@ fn parse_impl(
     proto_obj: Option<ObjectId>,
     proto_arr: Option<ObjectId>,
     sources: Option<&mut JsonSources>,
+    reject_proto: Option<Atom>,
 ) -> Result<Value, JsError> {
     let base = heap.roots.push_frame();
     let mut parser = Parser {
@@ -601,6 +634,7 @@ fn parse_impl(
         proto_obj,
         proto_arr,
         sources,
+        reject_proto,
     };
     let result = parser.parse_document();
     parser.heap.roots.pop_frame(base);

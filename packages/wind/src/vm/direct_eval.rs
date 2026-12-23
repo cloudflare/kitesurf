@@ -315,6 +315,11 @@ pub(crate) fn indirect_eval(
         ..Default::default()
     };
     vm.collect_if_due(host);
+    if !decode_surrogates
+        && let Some(result) = super::data_script::try_eval_indirect_data_script(vm, host, source)
+    {
+        return result;
+    }
     let mut program = crate::parser::parse_direct_eval(source, &mut vm.atoms, false, rules)?;
     declare_eval_functions(vm, host, &program)?;
     let first = vm.chunks.mark();
