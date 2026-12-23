@@ -492,7 +492,57 @@ export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]
   defineValue("DedicatedWorkerGlobalScope", dedicatedWorkerGlobalScope);
   installWorkerClock(params.timeOrigin);
   installUncaughtReporting();
+  installFormDataBlobFix();
   installMessageChannel(scope, () => MessageEventClass);
+}
+
+// Normalizes Blob/File entries in native FormData.set/append so a plain Blob gets the spec
+// default filename "blob" and a renamed File preserves its original lastModified timestamp.
+function installFormDataBlobFix(): void {
+  const NativeFormData = globalThis.FormData;
+  const NativeBlob = globalThis.Blob;
+  const NativeFile = globalThis.File;
+  if (
+    typeof NativeFormData !== "function" ||
+    typeof NativeBlob !== "function" ||
+    typeof NativeFile !== "function"
+  ) {
+    return;
+  }
+  const proto = NativeFormData.prototype;
+  const normalize = (value: Blob, hasFilename: boolean, filename: unknown): File => {
+    const isFile = value instanceof NativeFile;
+    if (isFile && !hasFilename) return value;
+    const resolvedName = hasFilename ? String(filename) : "blob";
+    const opts: FilePropertyBag = isFile
+      ? { type: value.type, lastModified: value.lastModified }
+      : { type: value.type };
+    return new NativeFile([value], resolvedName, opts);
+  };
+  for (const method of ["append", "set"] as const) {
+    const orig: unknown = Reflect.get(proto, method);
+    if (typeof orig !== "function") continue;
+    const wrapped = function (
+      this: unknown,
+      name: unknown,
+      value: unknown,
+      ...rest: unknown[]
+    ): unknown {
+      if (arguments.length >= 2 && value instanceof NativeBlob) {
+        const filename = rest[0];
+        const hasFilename = rest.length >= 1 && filename !== undefined;
+        return Reflect.apply(orig, this, [name, normalize(value, hasFilename, filename)]);
+      }
+      return Reflect.apply(orig, this, arguments);
+    };
+    Object.defineProperty(wrapped, "name", { value: method, configurable: true });
+    Object.defineProperty(proto, method, {
+      value: wrapped,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
 }
 
 function illegalConstructor(name: string): { prototype: object } {
