@@ -19,7 +19,7 @@ mod early_reads;
 mod refscan;
 pub(crate) mod small_collections;
 
-pub(crate) use small_collections::{AtomSet, UpvalueCache};
+pub(crate) use small_collections::UpvalueCache;
 
 pub(crate) use early_reads::{TRACKED, early_reads};
 pub(crate) use refscan::{

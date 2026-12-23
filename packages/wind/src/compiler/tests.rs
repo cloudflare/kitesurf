@@ -42,6 +42,7 @@ mod spill;
 mod super_home;
 mod switch_tables;
 mod tagged_template;
+mod generated;
 mod typeof_parens;
 mod undefined_vars;
 mod unwritten_registers;
@@ -56,32 +57,19 @@ use crate::parser::{parse_module, parse_script};
 use crate::realm::Realm;
 use crate::value::Value;
 
-fn run_with(source: &str, single: bool) -> Option<String> {
+fn run_with(source: &str, _single: bool) -> Option<String> {
     let mut realm = Realm::new().expect("realm");
     let vm = &mut realm.vm;
-    let id = if single {
-        match crate::compiler::single_pass::try_compile_script_single_pass(
-            source,
-            &mut vm.heap,
-            &mut vm.atoms,
-            &mut vm.chunks,
-        ) {
-            None => return None,
-            Some(Ok(id)) => id,
-            Some(Err(error)) => panic!("{source}: {error}"),
-        }
-    } else {
-        let program = parse_script(source, &mut vm.atoms, false)
-            .unwrap_or_else(|error| panic!("{source}: {error}"));
-        crate::compiler::compile_script(
-            &program,
-            &mut vm.heap,
-            &mut vm.atoms,
-            &mut vm.chunks,
-            false,
-        )
-        .unwrap_or_else(|error| panic!("{source}: {error}"))
-    };
+    let program = parse_script(source, &mut vm.atoms, false)
+        .unwrap_or_else(|error| panic!("{source}: {error}"));
+    let id = crate::compiler::compile_script(
+        &program,
+        &mut vm.heap,
+        &mut vm.atoms,
+        &mut vm.chunks,
+        false,
+    )
+    .unwrap_or_else(|error| panic!("{source}: {error}"));
     for index in 1..=vm.chunks.len() {
         let raw = core::num::NonZeroU32::new(index as u32).expect("nonzero");
         if let Some(body) = vm
@@ -107,14 +95,9 @@ fn run_with(source: &str, single: bool) -> Option<String> {
     Some(vm.heap.strings.to_rust_string_lossy(id))
 }
 
-/// Runs the script through the AST compiler and, when it accepts the script, the single-pass
-/// compiler, and checks both return the same string.
+/// Compiles and runs the script through the AST compiler, verifying all emitted chunks.
 fn eval_both(source: &str) -> String {
-    let ast = run_with(source, false).expect("ast result");
-    if let Some(single) = run_with(source, true) {
-        assert_eq!(single, ast, "single-pass vs AST mismatch for {source}");
-    }
-    ast
+    run_with(source, false).expect("ast result")
 }
 
 fn compile_source(source: &str) -> Result<(ChunkArena, AtomTable, ChunkId), crate::error::JsError> {

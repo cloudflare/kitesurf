@@ -300,13 +300,6 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
             let program =
                 wind::parser::parse_module_with_proposals(source, &mut vm.atoms, vm.proposals)?;
             wind::compiler::compile_module(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks)?
-        } else if let Some(result) = wind::compiler::single_pass::try_compile_script_single_pass(
-            source,
-            &mut vm.heap,
-            &mut vm.atoms,
-            &mut vm.chunks,
-        ) {
-            result?
         } else {
             let program = wind::parser::parse_script_with_proposals(
                 source,

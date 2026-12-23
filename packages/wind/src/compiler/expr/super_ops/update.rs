@@ -112,4 +112,21 @@ impl Compiler<'_> {
         self.free_temps(mark);
         Ok(())
     }
+
+    pub(crate) fn emit_update_discard_maybe(
+        &mut self,
+        op: UpdateOp,
+        arg: ExprId,
+        span: Span,
+    ) -> Result<bool, JsError> {
+        if let Some(reg) = self.writable_local(arg)? {
+            let imm = match op {
+                UpdateOp::Increment => 1,
+                UpdateOp::Decrement => -1,
+            };
+            self.emit_abci(Opcode::UpdateNumeric, reg, reg, imm, span);
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }

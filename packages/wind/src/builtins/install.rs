@@ -50,29 +50,15 @@ fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bo
     let chunk = if lazy {
         crate::compiler::lazy_store::compile_script_source(vm, source)?
     } else {
-        let chunk = if let Some(result) =
-            crate::compiler::single_pass::try_compile_script_single_pass(
-                source,
-                &mut vm.heap,
-                &mut vm.atoms,
-                &mut vm.chunks,
-            ) {
-            result?
-        } else {
-            let program = crate::parser::parse_script_with_proposals(
-                source,
-                &mut vm.atoms,
-                false,
-                vm.proposals,
-            )?;
-            crate::compiler::compile_script(
-                &program,
-                &mut vm.heap,
-                &mut vm.atoms,
-                &mut vm.chunks,
-                false,
-            )?
-        };
+        let program =
+            crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
+        let chunk = crate::compiler::compile_script(
+            &program,
+            &mut vm.heap,
+            &mut vm.atoms,
+            &mut vm.chunks,
+            false,
+        )?;
         vm.attach_source(first, source);
         chunk
     };

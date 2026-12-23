@@ -280,31 +280,6 @@ fn a_table_is_one_instruction() {
 }
 
 #[test]
-fn the_single_pass_compiler_uses_a_table_too() {
-    let source = "function f(v) { switch (v) { case 'one': return 1; case 'two': return 2;
-            case 'three': return 3; default: v = 'd'; case 'four': return v } }
-        f('one') + f('two') + f('three') + f('four') + f('five')";
-    assert_eq!(run_with(source, true).as_deref(), Some("6fourd"));
-    let mut engine = Engine::new().expect("engine");
-    let vm = &mut engine.realm_mut().vm;
-    crate::compiler::single_pass::try_compile_script_single_pass(
-        source,
-        &mut vm.heap,
-        &mut vm.atoms,
-        &mut vm.chunks,
-    )
-    .expect("accepted")
-    .expect("compiled");
-    let tables = (1..=vm.chunks.len() as u32)
-        .filter_map(core::num::NonZeroU32::new)
-        .filter_map(|raw| vm.chunks.get(ChunkId::new(raw))?.as_resident())
-        .filter(|body| vm.atoms.resolve(body.name) == Some("f"))
-        .map(|body| count(&ops(body), Opcode::Switch))
-        .sum::<usize>();
-    assert_eq!(tables, 1);
-}
-
-#[test]
 fn a_very_long_list_of_cases_works() {
     // The second list needs two tables, since one cannot hold more than 32,768 cases. A value
     // from the end of it has to miss in the first table.

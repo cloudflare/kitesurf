@@ -15,6 +15,48 @@ use crate::parser::ast::*;
 use crate::value::Value;
 
 impl<'a> Compiler<'a> {
+    pub(crate) fn emit_template_ast(
+        &mut self,
+        dst: u8,
+        parts: Range,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let count = parts.len;
+        if count == 0 {
+            return self.emit_string_units(dst, &[], span);
+        }
+        let used = usize::from(self.ctx().locals_next + self.ctx().temp_live);
+        if !self.window_allowed(count as usize)
+            || used + count as usize + 32 > usize::from(crate::compiler::emit::MAX_LOCAL_REG)
+        {
+            return self.emit_template(dst, parts, span);
+        }
+        let (arena, strings) = (self.arena, self.strings);
+        let mark = self.temp_mark();
+        let start = self.alloc_temps(count as u16, span)?;
+        let items = arena.template_parts(parts);
+        let last_effect = self.last_template_effect(items);
+        for (index, part) in items.iter().enumerate() {
+            let target = start + index as u8;
+            match part {
+                TemplatePart::Quasi(quasi) => {
+                    let id = quasi.cooked.unwrap_or(quasi.raw);
+                    self.emit_string_units(target, strings.units(id), span)?;
+                }
+                TemplatePart::Expr(expr) => {
+                    self.compile_expr_to(*expr, target)?;
+                    if last_effect.is_some_and(|last| index < last) && !self.is_primitive(*expr) {
+                        self.emit_template_primitive(target, span);
+                    }
+                }
+            }
+        }
+        let payload = u32::from(start) | (u32::from(count as u8) << 8);
+        self.emit_ext(ExtOp::TemplateConcat, u16::from(dst), payload, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
     pub(crate) fn emit_template(
         &mut self,
         dst: u8,

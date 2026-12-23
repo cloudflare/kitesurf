@@ -28,7 +28,6 @@ mod private_names;
 mod retarget;
 mod scope;
 pub(crate) mod spill;
-pub mod single_pass;
 mod stmt;
 mod swap;
 mod verify;

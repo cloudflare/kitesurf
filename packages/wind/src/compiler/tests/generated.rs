@@ -2,12 +2,44 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Random functions full of side effects, compiled by the single pass, by the AST compiler, and
-//! by the AST compiler in their first call. All of them have to do the same.
+//! Random functions full of side effects, compiled eagerly and lazily by the AST compiler.
 
-use super::root::execute;
 use super::*;
+use crate::value::ChunkId;
 use crate::vm::Vm;
+use crate::{DefaultHost, Realm};
+
+fn show(vm: &Vm, value: Value) -> String {
+    if let Some(int) = value.as_i32() {
+        return format!("i{int}");
+    }
+    if value.is_f64() {
+        return format!("f{:016x}", value.as_f64_unchecked().to_bits());
+    }
+    if let Some(flag) = value.as_bool() {
+        return format!("b{flag}");
+    }
+    if value.is_undefined() {
+        return "undefined".to_string();
+    }
+    if value.is_null() {
+        return "null".to_string();
+    }
+    if let Some(id) = value.as_string() {
+        return format!("s{}", vm.heap.strings.to_rust_string_lossy(id));
+    }
+    "other".to_string()
+}
+
+fn execute(vm: &mut Vm, id: ChunkId) -> String {
+    let this = vm
+        .global_object
+        .map_or(Value::UNDEFINED, Value::from_object);
+    match vm.execute_chunk(id, this, &[], &mut DefaultHost) {
+        Ok(value) => show(vm, value),
+        Err(error) => format!("{:?}:{}", error.kind, error.message),
+    }
+}
 
 const OPERATORS: [&str; 14] = [
     "+", "-", "*", "%", "&", "|", "^", ">>", "<", "<=", ">", "===", "!==", "==",
@@ -169,7 +201,6 @@ fn random_functions_do_the_same_whatever_compiles_them() {
     prepare(early);
     prepare(late);
     let mut failures = Vec::new();
-    let mut accepted = 0;
     // The gc_zeal build collects before every allocation, which makes each function slow, so
     // it runs fewer of them.
     let count = if cfg!(feature = "gc_zeal") { 20 } else { 600 };
@@ -194,17 +225,6 @@ fn random_functions_do_the_same_whatever_compiles_them() {
         let id = late.compile_script_deferred(&source, None).expect(&source);
         reset(late);
         results.push(("late", run(late, id)));
-        let single = try_compile_script_single_pass(
-            &source,
-            &mut early.heap,
-            &mut early.atoms,
-            &mut early.chunks,
-        );
-        if let Some(id) = single {
-            accepted += 1;
-            reset(early);
-            results.push(("single", run(early, id.expect(&source))));
-        }
         if results.iter().any(|(_, result)| *result != results[0].1) {
             failures.push(format!("{seed}: {source}\n  {results:#?}"));
         }
@@ -212,5 +232,4 @@ fn random_functions_do_the_same_whatever_compiles_them() {
     let different = failures.len();
     failures.truncate(3);
     assert!(failures.is_empty(), "{different} differ: {failures:#?}");
-    assert!(accepted > count / 4, "single pass took only {accepted}");
 }

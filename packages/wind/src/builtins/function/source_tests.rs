@@ -4,26 +4,10 @@
 
 //! `Function.prototype.toString` returns the source text of user functions.
 
-use crate::compiler::bytecode::ChunkArena;
 use crate::compiler::lazy_store::LazyPolicy;
 use crate::realm::RealmOptions;
 use crate::value::Value;
-use crate::{AtomTable, DefaultHost, Engine, Realm};
-
-fn single_pass_accepts(source: &str) -> bool {
-    let mut heap = crate::heap::Heap::new();
-    let mut atoms = AtomTable::new();
-    let mut chunks = ChunkArena::new();
-    matches!(
-        crate::compiler::single_pass::try_compile_script_single_pass(
-            source,
-            &mut heap,
-            &mut atoms,
-            &mut chunks,
-        ),
-        Some(Ok(_))
-    )
-}
+use crate::{DefaultHost, Engine, Realm};
 
 fn eval_lazy(source: &str) -> String {
     let options = RealmOptions {
@@ -63,11 +47,9 @@ fn check(source: &str, expected: &str) -> Result<(), String> {
     if lazy != expected {
         return Err(format!("lazy {source}: {lazy:?} != {expected:?}"));
     }
-    if single_pass_accepts(source) {
-        let full = eval_source_named_full(source);
-        if full != expected {
-            return Err(format!("full compiler {source}: {full:?} != {expected:?}"));
-        }
+    let full = eval_source_named_full(source);
+    if full != expected {
+        return Err(format!("full compiler {source}: {full:?} != {expected:?}"));
     }
     Ok(())
 }
