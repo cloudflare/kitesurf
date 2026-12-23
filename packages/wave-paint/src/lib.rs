@@ -1193,7 +1193,7 @@ fn paint_fragment_entry<S: PaintSink>(
         style_extract::absolute_to_rgba8(&style_extract::current_color(cv))
     });
     if entry.phase == stacking::PaintPhase::ForegroundAndLines {
-        if view.has_lines(fragment) {
+        if view.lines(fragment).next().is_some() {
             let ctx = backgrounds_text::LinePaintContext {
                 doc: Some(doc),
                 frag_node: node,

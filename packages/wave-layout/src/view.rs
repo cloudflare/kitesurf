@@ -542,13 +542,6 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
-    pub fn has_lines(self, piece: Piece) -> bool {
-        self.fragments
-            .get(piece.0)
-            .is_some_and(|fragment| !self.fragments.lines_for(fragment).is_empty())
-    }
-
-    #[inline]
     pub fn lines(self, piece: Piece) -> impl Iterator<Item = Line<'a>> + 'a {
         let lines = match self.fragments.get(piece.0) {
             Some(fragment) => self.fragments.lines_for(fragment),
