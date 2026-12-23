@@ -6,7 +6,7 @@
 //! what it found, because a short function costs less than finding its parts again.
 
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
-use crate::builtins::function::FLAG_BOUND;
+use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
 use crate::compiler::bytecode::Entry;
 use crate::heap::FLAG_CTOR;
 use crate::value::{ChunkId, ObjectId, Value};
@@ -21,7 +21,7 @@ use super::{CallSite, instance};
 /// Pushes a plain JS closure frame when the callee needs no cold state, and tells the loop where
 /// to continue. `None` leaves everything as it was.
 #[inline(always)]
-pub(crate) fn push_closure_fast(
+pub(crate) fn push_closure_fast<const METHOD: bool>(
     vm: &mut Vm,
     callee: ObjectId,
     a: u8,
@@ -36,7 +36,7 @@ pub(crate) fn push_closure_fast(
     }
     let caller_base = caller.reg_base as usize;
     let window = caller_base + usize::from(a);
-    let is_call = Some(callee) == vm.intrinsics.function_call && argc <= 2;
+    let is_call = METHOD && Some(callee) == vm.intrinsics.function_call && argc <= 2;
     let (callee, new_argc) = if is_call {
         (
             vm.regs.get(window + 1)?.as_object()?,
@@ -47,7 +47,15 @@ pub(crate) fn push_closure_fast(
     };
     let (index, chunk, marks) = closure_parts(vm, callee)?;
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
-        return None;
+        if METHOD || marks & FLAG_CTOR != 0 {
+            return None;
+        }
+        let code = push_bound_fast(vm, index, caller_base, a, argc, resume_pc);
+        if code == 0 {
+            return None;
+        }
+        let frame = *vm.frames.last()?;
+        return Some(Resume::at_code(vm, &frame, code));
     }
     let target = target_cached(vm, callee, index, chunk)?;
     if is_call {
@@ -74,6 +82,69 @@ pub(crate) fn push_closure_fast(
     };
     let frame = push_target(vm, &target, site)?;
     Some(Resume::at_code(vm, &frame, target.code))
+}
+
+/// Enters a bound plain closure with no bound arguments without leaving `run_u32`.
+/// Returns the target code address, or `0` when the call must take the slow path.
+#[inline(never)]
+fn push_bound_fast(
+    vm: &mut Vm,
+    index: u32,
+    caller_base: usize,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+) -> usize {
+    push_bound_inner(vm, index, caller_base, a, argc, resume_pc).unwrap_or(0)
+}
+
+#[inline(always)]
+fn push_bound_inner(
+    vm: &mut Vm,
+    index: u32,
+    caller_base: usize,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+) -> Option<usize> {
+    let data = vm.heap.closures.get_raw(index)?;
+    if data.upvalues.len() != BOUND_CELLS {
+        return None;
+    }
+    let target_id = data.env?;
+    let this = match data.home {
+        Some(object) => Value::from_object(object),
+        None => vm.heap.upvalues.get_raw(data.upvalues.get(1)?.raw())?.value,
+    };
+    let (target_index, chunk, marks) = closure_parts(vm, target_id)?;
+    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
+        return None;
+    }
+    let target = target_cached(vm, target_id, target_index, chunk)?;
+    let this = bound_this(vm, target.entry, this)?;
+    let base = caller_base + usize::from(a) + 1;
+    *vm.regs.get_mut(base)? = this;
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.pc = resume_pc;
+    }
+    let place = Place {
+        ret_dst: u16::from(a),
+        ..Place::new(base, usize::from(argc))
+    };
+    push(vm, &target, place);
+    Some(target.code)
+}
+
+#[inline(always)]
+fn bound_this(vm: &Vm, entry: Entry, this: Value) -> Option<Value> {
+    if !entry.has(Entry::CONVERTS_THIS) || this.is_object() {
+        return Some(this);
+    }
+    if this.is_nullish() {
+        vm.global_object.map(Value::from_object)
+    } else {
+        None
+    }
 }
 
 /// The same for callers outside the loop. `limit` is `Heap::call_limit` in the loop, and the real
@@ -275,5 +346,142 @@ mod tests {
             names[299]
         );
         check(&[(&source, "2undefinedundefined12undefined2undefined")]);
+    }
+
+    #[test]
+    fn bound_fast_path_and_bailouts() {
+        check(&[(
+            "(() => {
+                const box = { v: 10 };
+                function sloppy(a, b) {
+                    const self = this === globalThis ? 'g' : this === box ? 'box'
+                        : typeof this + ':' + this;
+                    return [self, a, b].map(String).join();
+                }
+                const strict = function (a, b) {
+                    'use strict';
+                    return [this === box ? 'box' : String(this), a, b].map(String).join();
+                };
+                const arrow = (function () { return (a) => this.v + a }).call(box);
+                let cap = 7;
+                const withCap = (function (a) { return this.v + cap + a }).bind(box);
+                const fObj = sloppy.bind(box);
+                const fNull = sloppy.bind(null);
+                const fUndef = sloppy.bind(undefined);
+                const fPrim = sloppy.bind('s');
+                const fWrap = (function () { return this }).bind('x');
+                const sObj = strict.bind(box);
+                const sNull = strict.bind(null);
+                const sPrim = strict.bind(5);
+                const aBound = arrow.bind({ v: 99 });
+                const withArg = sloppy.bind(box, 1);
+                const chained = strict.bind('first').bind('second');
+                const holder = { v: 99, m: fObj };
+                const detachedCall = Function.prototype.call;
+                function Ctor(x) { this.x = x }
+                const BoundCtor = Ctor.bind({ x: 99 });
+                class K {}
+                const boundK = K.bind({});
+                const boundGen = (function* (a) { yield this.v + a }).bind(box);
+                const boundAsync = (async function (a) { return a }).bind(box);
+                const boundMax = Math.max.bind(null);
+                const boundProxy = new Proxy(strict, {}).bind('p');
+                const rec = function (n) { return rec(n + 1) }.bind({});
+                let out;
+                for (let i = 0; i < 3; i++) {
+                    let kErr = 'none';
+                    try { boundK() } catch (e) { kErr = e.name }
+                    let dErr = 'none';
+                    try { detachedCall(strict, 'd', 7) } catch (e) { dErr = e.name }
+                    const inst = new BoundCtor(8);
+                    out = [
+                        fObj(),
+                        fObj(2, 3),
+                        fNull(1),
+                        fUndef(1),
+                        fPrim(1),
+                        String(fWrap() !== fWrap()),
+                        sObj(4),
+                        sNull(4),
+                        sPrim(4),
+                        String(aBound(5)),
+                        String(withCap(3)),
+                        withArg(2),
+                        chained(4),
+                        fObj.call({ v: 99 }, 5),
+                        holder.m(6),
+                        dErr,
+                        String(inst instanceof Ctor) + ':' + inst.x,
+                        kErr,
+                        String(boundGen(2).next().value),
+                        typeof boundAsync(1).then,
+                        String(boundMax(3, 9, 4)),
+                        boundProxy(1),
+                    ].join('|');
+                }
+                let rErr = 'none';
+                try { rec(0) } catch (e) { rErr = e.name }
+                return out + '|' + rErr;
+            })()",
+            "box,undefined,undefined|box,2,3|g,1,undefined|g,1,undefined|object:s,1,undefined\
+            |true|box,4,undefined|null,4,undefined|5,4,undefined|15|20|box,1,2\
+            |first,4,undefined|box,5,undefined|box,6,undefined|TypeError|true:8\
+            |TypeError|12|function|9|p,1,undefined|RangeError",
+        )]);
+    }
+
+    #[test]
+    fn bound_fast_path_wide_caller_lazy_and_eviction() {
+        let list: Vec<String> = (0..300).map(|n| format!("v{n} = {n}")).collect();
+        let wide = format!(
+            "(() => {{
+                const f = (function (a) {{ return this.base + a }}).bind({{ base: 10 }});
+                function wide() {{
+                    let {};
+                    let r = 0;
+                    for (let i = 0; i < 3; i++) r = f(v299);
+                    return [r, v298, v299].join();
+                }}
+                return wide();
+            }})()",
+            list.join(", ")
+        );
+        check(&[(&wide, "309,298,299")]);
+
+        let mut lazy = crate::Engine::new().expect("lazy");
+        lazy.realm_mut().vm.enable_lazy_compilation_forced();
+        assert_eq!(
+            lazy.eval_script(
+                "function add(a) { return this.base + a }
+                 const f = add.bind({ base: 4 });
+                 f(1) + f(2)",
+            )
+            .expect("lazy bound"),
+            "11"
+        );
+
+        let mut engine = crate::Engine::new().expect("engine");
+        let before_runs = crate::counters::total(crate::counters::Event::NestedRun);
+        let before_slow = crate::counters::total(crate::counters::Event::SlowCall);
+        let sum = engine
+            .eval_script(
+                "function inc(a) { return this.base + a }
+                 var f = inc.bind({ base: 1 });
+                 let s = 0;
+                 for (let i = 0; i < 40; i++) s += f(i);
+                 s",
+            )
+            .expect("bound loop");
+        assert_eq!(sum, "820");
+        assert_eq!(
+            crate::counters::total(crate::counters::Event::NestedRun) - before_runs,
+            1
+        );
+        assert_eq!(
+            crate::counters::total(crate::counters::Event::SlowCall) - before_slow,
+            0
+        );
+        engine.realm_mut().vm.chunks.note_eviction();
+        assert_eq!(engine.eval_script("f(5)").expect("after eviction"), "6");
     }
 }
