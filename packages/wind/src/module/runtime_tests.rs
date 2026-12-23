@@ -787,6 +787,47 @@ fn namespaces_are_built_for_those_who_ask() {
     assert_eq!(as_text(&r.vm, a), "a");
 }
 
+/// A module that is imported later gets its namespace from a page that already ran.
+#[test]
+fn namespaces_do_not_use_functions_of_the_page() {
+    let mut l = Loader::default();
+    l.source("main", "import 'x'; import 'y'");
+    l.source("x", "export const a = 'a'; export { a as '0' }");
+    l.source("y", "export const b = 'b'");
+    l.source(
+        "late",
+        "import defer * as y from 'y';
+        const deferred = check(y, 'b', 'Deferred Module');
+        out = [check(await import('x'), 'a', 'Module'), deferred];",
+    );
+    let (mut r, mut rt, mut host) = (realm(), ModuleRuntime::new(), TestHost::new());
+    run_module(&mut rt, &mut r, &mut l, "main", None, &mut host).expect("main");
+    let page = "var out, ownKeys = Reflect.ownKeys, define = Reflect.defineProperty;
+        var describe = Reflect.getOwnPropertyDescriptor, tag = Symbol.toStringTag;
+        Object.defineProperty = Object.create = Object.preventExtensions = null;
+        Object.prototype.hasOwnProperty = Function.prototype.call = null;
+        Array.prototype.push = Array.prototype[Symbol.iterator] = null;
+        Object.prototype.get = Object.prototype.value = 1; Symbol = Reflect = null;
+        function check(ns, name, kind) {
+          var keys = ownKeys(ns), own = describe(ns, name), last = keys.length - 1;
+          var same = define(ns, name, { __proto__: null, value: name, writable: true });
+          var other = define(ns, name, { __proto__: null, value: 'other' });
+          var hidden = define(ns, name, { __proto__: null, enumerable: false });
+          var tagged = define(ns, tag, { __proto__: null, value: kind, writable: false });
+          var removed = delete ns[tag];
+          return keys[last - 1] + (keys[last] === tag) + ns[name] + own.value + own.writable
+            + own.configurable + ns[tag] + same + other + hidden + tagged + (name in ns) + removed;
+        }";
+    r.eval_value(page, &mut host).expect("page");
+    run_module(&mut rt, &mut r, &mut l, "late", None, &mut host).expect("late");
+    for (index, name, kind) in [(0, "a", "Module"), (1, "b", "Deferred Module")] {
+        let source = format!("out[{index}]");
+        let got = r.eval_value(&source, &mut host).expect("out");
+        let expected = format!("{name}true{name}{name}truefalse{kind}truefalsefalsetruetruefalse");
+        assert_eq!(as_text(&r.vm, got), expected);
+    }
+}
+
 #[test]
 fn module_class_computed_key_await_evaluates_eagerly_under_defer() {
     let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
