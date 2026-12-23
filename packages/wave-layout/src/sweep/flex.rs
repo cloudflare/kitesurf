@@ -115,7 +115,7 @@ fn check_style(style: &BoxStyle) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn intrinsic_keyword(value: LengthPctAuto) -> bool {
+pub(super) fn intrinsic_keyword(value: LengthPctAuto) -> bool {
     matches!(
         value,
         LengthPctAuto::MinContent
