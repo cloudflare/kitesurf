@@ -5,6 +5,7 @@
 // Mouse and keyboard events enter PageScript; other Input methods are no-ops.
 // Hit-testing is partial, and the DOM shim does not implement KeyboardEvent.
 
+import { dispatch } from "./dispatch.ts";
 import { CDP_COMMAND_UNHANDLED, makeTargetId, type CdpRequest, type TargetState } from "./types.ts";
 import type { DispatchCtx } from "./dispatch.ts";
 import { defineDomain, stub } from "./domain.ts";
@@ -701,7 +702,6 @@ async function maybeFollowAnchor(
   const hashNavigateTo = result?.hashNavigateTo;
   const navigatePost = formPost(result);
   if (navigatePost) {
-    const { dispatch } = await import("./dispatch.ts");
     try {
       await dispatch(ctx, {
         id: -1,
@@ -726,7 +726,6 @@ async function maybeFollowAnchor(
     return;
   }
   if (typeof navigateTo === "string" && navigateTo.length > 0) {
-    const { dispatch } = await import("./dispatch.ts");
     try {
       await dispatch(ctx, {
         id: -1,

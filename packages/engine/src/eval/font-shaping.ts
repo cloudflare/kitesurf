@@ -5,17 +5,8 @@
 // Strips font outlines through core WebAssembly for pixel-free rendering.
 
 import { traceSpan, type Tracer } from "../tracing.ts";
+import { stripFontForShaping } from "../wasm.ts";
 
-type StripFont = (bytes: Uint8Array) => Uint8Array | undefined;
-let stripFontForShaping: StripFont | null = null;
-
-async function loadTransform(): Promise<StripFont> {
-  if (!stripFontForShaping) {
-    const mod = await import("../wasm.ts");
-    stripFontForShaping = mod.stripFontForShaping;
-  }
-  return stripFontForShaping;
-}
 
 export const MAX_SHAPED_FONT_BYTES = 8 * 1024 * 1024;
 
@@ -48,7 +39,7 @@ export async function shapeFontBytes(
     async (span) => {
       const queued = await acquireSlot();
       try {
-        const shaped = (await loadTransform())(bytes) ?? null;
+        const shaped = stripFontForShaping(bytes) ?? null;
         span?.setTags({
           queued,
           outputBytes: shaped?.byteLength ?? 0,
