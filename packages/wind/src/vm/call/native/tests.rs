@@ -16,6 +16,9 @@ use crate::value::Value;
 use crate::vm::Vm;
 use crate::{ElementsKind, Engine, eval_fresh};
 
+#[path = "parse_call_tests.rs"]
+mod parse_call_tests;
+
 const COMPARE: &str = r#"
     const bad = [];
     const show = (value, self) => {
@@ -118,6 +121,11 @@ fn the_usual_operands_need_no_call() {
         "dt.getFullYear() + dt.getMonth() + dt.getDate() + dt.getDay() + dt.getHours() + dt.getMinutes() + dt.getSeconds() + dt.getMilliseconds()",
         "dt.setTime(dt.getTime() + 1000)",
         "String(i) + String(text)",
+        "parseInt('42', 10) + parseInt(' -12px') + parseInt(i) + parseInt(i / 2)",
+        "Number() + Number('42') + Number(' -7 ') + Number(i) + Number(true) + Number(null)",
+        "Object.prototype.toString.call(o) + Object.prototype.toString.call(list) + \
+         Object.prototype.toString.call(map) + Object.prototype.toString.call(dt) + \
+         Object.prototype.toString.call(null) + Object.prototype.toString.call(i)",
         "steps.next().value",
     ] {
         run(

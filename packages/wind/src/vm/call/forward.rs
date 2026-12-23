@@ -57,6 +57,58 @@ fn argument(vm: &Vm, site: CallSite, index: u8) -> Value {
     value.copied().unwrap_or_default()
 }
 
+/// Returns a direct native target or unwraps `nativeFn.call(this, ...args)` in place.
+/// Leaves chains, non-natives, and >3 args to `call_other`.
+#[inline(always)]
+pub(super) fn direct_native(
+    vm: &mut Vm,
+    callee_id: ObjectId,
+    slot: usize,
+    argc: u8,
+) -> Option<(Native, u8)> {
+    let native = Native::find(vm, callee_id)?;
+    if !native.forwards() {
+        return Some((native, argc));
+    }
+    unwrap_native_call(vm, callee_id, slot, argc)
+}
+
+/// Unwraps `nativeFn.call(this, ...args)` in place so `call_known` enters `native::call`
+/// without `call_other`. Leaves chains, non-natives, and >3 args to `call_other`.
+#[inline(always)]
+fn unwrap_native_call(
+    vm: &mut Vm,
+    callee_id: ObjectId,
+    slot: usize,
+    argc: u8,
+) -> Option<(Native, u8)> {
+    if Some(callee_id) != vm.intrinsics.function_call || argc > 3 {
+        return None;
+    }
+    let target_id = vm.regs.get(slot + 1)?.as_object()?;
+    let target = Native::find(vm, target_id)?;
+    if target.forwards() {
+        return None;
+    }
+    let end = slot + 2 + usize::from(argc);
+    let win = vm.regs.get_mut(slot..end)?;
+    win[0] = Value::from_object(target_id);
+    match argc {
+        0 => win[1] = Value::UNDEFINED,
+        1 => win[1] = win[2],
+        2 => {
+            win[1] = win[2];
+            win[2] = win[3];
+        }
+        _ => {
+            win[1] = win[2];
+            win[2] = win[3];
+            win[3] = win[4];
+        }
+    }
+    Some((target, argc.saturating_sub(1)))
+}
+
 /// Undoes one step of a call that goes through another function. `None` means that `callee` has to
 /// be called as it is. `call` is by far the most frequent, so the others stay out of its way.
 #[inline(always)]

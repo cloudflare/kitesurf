@@ -5,7 +5,7 @@
 //! The strings of the source code. Equal literals share one string, so when a script compares a
 //! property with a constant, equal texts mostly have equal ids and nobody has to read them.
 
-use super::{StringArena, Text, hash_units};
+use super::{StringArena, Text, hash_latin1, hash_units};
 use crate::value::StringId;
 
 /// Longer texts are messages more often than names. Nothing compares those, so hashing them
@@ -26,6 +26,29 @@ impl StringArena {
             return id;
         }
         let id = self.intern_utf16(units);
+        if let Some(raw) = Self::raw(id)
+            && let Some(mut data) = self.dynamic.get_raw_mut_same_bytes(raw)
+        {
+            data.hash = hash;
+        }
+        self.literals.insert(hash, id);
+        id
+    }
+
+    /// Reuses or interns an ASCII string in the literal cache so repeated tags like
+    /// `[object Object]` share one `StringId` with script literals without reallocating.
+    pub(crate) fn literal_ascii(&mut self, bytes: &[u8]) -> StringId {
+        if bytes.len() < 2 || bytes.len() > LONGEST {
+            return self.intern_ascii(bytes);
+        }
+        let hash = hash_latin1(bytes);
+        if let Some(&id) = self.literals.get(&hash)
+            && let Some(Text::Latin1(stored)) = self.text(id)
+            && stored == bytes
+        {
+            return id;
+        }
+        let id = self.intern_ascii(bytes);
         if let Some(raw) = Self::raw(id)
             && let Some(mut data) = self.dynamic.get_raw_mut_same_bytes(raw)
         {
@@ -145,5 +168,21 @@ mod tests {
         assert!(arena.same_text(left, same) && !arena.same_text(same, other));
         arena.hash_of(same);
         assert!(arena.same_text(left, same) && !arena.same_text(same, other));
+    }
+
+    #[test]
+    fn ascii_literals_share_ids_with_utf16_literals() {
+        let mut arena = StringArena::new();
+        let tag = b"[object Object]";
+        let first = arena.literal_ascii(tag);
+        assert_eq!(arena.literal(&units("[object Object]")), first);
+        assert_eq!(arena.literal_ascii(tag), first);
+        assert_eq!(arena.literal_ascii(b""), StringId::EMPTY);
+        let long = vec![b'x'; LONGEST + 1];
+        assert_ne!(arena.literal_ascii(&long), arena.literal_ascii(&long));
+        arena.free_dynamic(first);
+        arena.forget_freed_literals();
+        let fresh = arena.literal_ascii(tag);
+        assert_eq!(arena.to_rust_string_lossy(fresh), "[object Object]");
     }
 }

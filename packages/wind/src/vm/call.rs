@@ -547,9 +547,9 @@ pub(crate) fn call_known(
         return fail_callee_ran(vm, instr_pc, callee);
     };
     vm.safe_point(host);
-    let (native, argc) = match Native::find(vm, callee_id) {
-        Some(native) if !native.forwards() => (native, argc),
-        _ => {
+    let (native, argc) = match forward::direct_native(vm, callee_id, slot, argc) {
+        Some(pair) => pair,
+        None => {
             let other = call_other(
                 vm,
                 host,
