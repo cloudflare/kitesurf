@@ -18,6 +18,12 @@ use super::ic::{inherited, may_add, place};
 use super::property::{add_property, close_gap, own_private, read_own_slot, write_own_slot};
 use super::property_cold::{atom_index, convert_to_dict};
 
+/// Whether `proto` and its chain have no `atom` property and no exotic or global object.
+/// Uses the shared prototype cache so callers pay one probe after the first call.
+pub(crate) fn lacks_inherited(vm: &mut Vm, proto: ObjectId, atom: Atom) -> bool {
+    super::ic::inherited(vm, proto, atom).is_undefined()
+}
+
 #[cfg(test)]
 mod tests;
 
