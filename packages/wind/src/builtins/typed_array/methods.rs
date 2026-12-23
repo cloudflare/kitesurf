@@ -823,7 +823,8 @@ fn search_ta(
     while cursor != limit {
         let index = cursor as u32;
         cursor += step;
-        if has_iter_index(vm, this, index)? {
+        // TypedArray.prototype.includes reads OOB/detached slots as undefined instead of skipping.
+        if same_zero || has_iter_index(vm, this, index)? {
             let value = get_iter_value(vm, host, this, index)?;
             if values_equal(vm, value, search, same_zero) {
                 return Ok(Some(index));
