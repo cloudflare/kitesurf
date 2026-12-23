@@ -39,7 +39,10 @@ fn is_fixed(length: &LengthPct) -> bool {
 fn has_plain_rows(style: &BoxStyle) -> bool {
     let has_no_template =
         matches!(&style.grid_template_rows, GridTrackList::Tracks(tracks) if tracks.is_empty());
-    has_no_template && style.grid_auto_rows == TrackSize::Auto && style.padding.iter().all(is_fixed)
+    has_no_template
+        && style.grid_auto_rows == TrackSize::Auto
+        && is_fixed(&style.row_gap)
+        && style.padding.iter().all(is_fixed)
 }
 
 impl LayoutCtx<'_> {

@@ -4402,8 +4402,8 @@ fn measure_auto_row_heights(
                 SUBGRID_NAMES.with(|map| map.borrow_mut().insert((item.id, false), names));
             }
             let mut cs = trial_space(ctx, item, s, space, style, ai, sub_c);
-            cs.abs_block_y += origin_b + above + m.block_start.unwrap_or(0.0);
             let (probed, trial) = if keepable {
+                cs.abs_block_y += origin_b + above + m.block_start.unwrap_or(0.0);
                 ctx.try_out(item.id, &cs)
             } else {
                 (ctx.probe(item.id, &cs), None)
