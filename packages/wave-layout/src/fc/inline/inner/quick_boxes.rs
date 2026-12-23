@@ -10,6 +10,7 @@ use super::{first_item_retry, line_band};
 use crate::context::ExclusionSpace;
 
 /// One atomic box of a paragraph, in the order its item comes in the line.
+#[derive(Clone, Copy, Debug)]
 pub(super) struct AtomicItem {
     pub(super) node: NodeId,
     pub(super) margin_left: f32,

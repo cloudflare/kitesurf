@@ -288,6 +288,11 @@ fn grow(extents: &mut Option<(f32, f32)>, (over, under): (f32, f32)) {
 }
 
 impl BaselineShift {
+    /// The bits of the shift and its group, for a cache key.
+    pub(super) fn bits(self) -> (u32, u32) {
+        (self.shift.to_bits(), self.group)
+    }
+
     fn index(self) -> Option<usize> {
         (self.group as usize).checked_sub(1)
     }

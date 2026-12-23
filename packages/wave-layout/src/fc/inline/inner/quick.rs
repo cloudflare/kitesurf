@@ -199,6 +199,11 @@ pub(crate) struct WordWidths {
     slots: Vec<Slot>,
     len: usize,
     rare: RareWidths,
+    /// Segmented items of paragraphs already seen, keyed by everything that shapes them.
+    para_items: Vec<QItem>,
+    para_rare: Vec<RareItem>,
+    para_atomics: Vec<AtomicItem>,
+    para_map: FxHashMap<u64, ParaRange>,
     pub(super) evicted: u32,
 }
 
@@ -303,6 +308,36 @@ impl WordWidths {
     fn bytes(&self) -> usize {
         self.slots.len() * SLOT_BYTES + self.rare.bytes()
     }
+
+    fn para_bytes(&self) -> usize {
+        self.para_items.len() * std::mem::size_of::<QItem>()
+            + self.para_rare.len() * std::mem::size_of::<RareItem>()
+            + self.para_atomics.len() * std::mem::size_of::<AtomicItem>()
+    }
+
+    /// The segmented items of the paragraph with this key, when they were kept.
+    fn para_get(&self, key: u64) -> Option<ParaRange> {
+        self.para_map.get(&key).copied()
+    }
+
+    /// Keep the segmented items of a paragraph while the budget holds.
+    fn para_put(&mut self, key: u64, items: &[QItem], rare: &[RareItem], atomics: &[AtomicItem]) {
+        let bytes = items.len() * std::mem::size_of::<QItem>()
+            + rare.len() * std::mem::size_of::<RareItem>()
+            + atomics.len() * std::mem::size_of::<AtomicItem>();
+        if self.para_map.contains_key(&key) || self.para_bytes() + bytes > MAX_PARA_BYTES {
+            return;
+        }
+        let range = ParaRange {
+            items: (self.para_items.len() as u32, items.len() as u32),
+            rare: (self.para_rare.len() as u32, rare.len() as u32),
+            atomics: (self.para_atomics.len() as u32, atomics.len() as u32),
+        };
+        self.para_items.extend_from_slice(items);
+        self.para_rare.extend_from_slice(rare);
+        self.para_atomics.extend_from_slice(atomics);
+        self.para_map.insert(key, range);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -323,6 +358,8 @@ pub(super) struct QuickStyle {
     pub(super) font_key: u64,
     /// Hash of every field that decides the width of a segment, as `shapes_alike` checks them.
     pub(super) shape_key: u64,
+    /// Hash of the style fields that `segment_events` reads, for the paragraph item cache.
+    key: u64,
     /// Rounded font metrics of the font that the style resolves with no text.
     ascent: f32,
     descent: f32,
@@ -346,7 +383,7 @@ pub(super) struct QuickStyle {
     pub(super) metrics: Vec<(u32, f32, f32, f32)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Text,
     EdgeStart,
@@ -357,7 +394,7 @@ pub(super) enum Kind {
     Atomic,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct QItem {
     pub(super) kind: Kind,
     pub(super) width: f32,
@@ -401,7 +438,7 @@ impl Default for RareFacts {
 }
 
 /// Facts that only rare items need: anywhere clusters and CJK punctuation trim.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct RareItem {
     pub(super) index: u32,
     pub(super) cluster_first: f32,
@@ -467,6 +504,17 @@ pub(super) enum Event {
     /// A <br>: it ends the line also when wrapping is off.
     Break,
     Atomic(u32),
+}
+
+/// Bytes of segmented items that a width change keeps for reuse.
+const MAX_PARA_BYTES: usize = 1 << 19;
+
+/// Where the segmented output of one paragraph sits in the word table's item buffers.
+#[derive(Clone, Copy, Debug)]
+struct ParaRange {
+    items: (u32, u32),
+    rare: (u32, u32),
+    atomics: (u32, u32),
 }
 
 /// State that the quick path keeps across paragraphs of one sweep.
@@ -654,6 +702,7 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
             ok: false,
             font_key: 0,
             shape_key: 0,
+            key: 0,
             ascent: 0.0,
             descent: 0.0,
             x_height: 0.0,
@@ -721,10 +770,13 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
             tag.iter().copied().chain(value.to_le_bytes()),
         );
     }
+    let font_key = style.font_choice_key();
+    let key = style_key(style, shape_key, font_key);
     QuickStyle {
         ok: true,
-        font_key: style.font_choice_key(),
+        font_key,
         shape_key,
+        key,
         ascent: metrics.ascent,
         descent: metrics.descent,
         x_height: metrics.x_height,
@@ -1077,6 +1129,120 @@ fn cluster_extents(runs: &[ShapedRun], glyphs: &[ShapedGlyph]) -> (f32, f32, f32
     (first, last, widest)
 }
 
+/// FNV-1a over a byte slice, inlined: `font_choice::fnv1a` is in another crate and stays a call.
+#[inline]
+fn fnv_bytes(mut key: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        key = (key ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    key
+}
+
+/// The hash of one style that the item cache key of a paragraph holds.
+fn style_key(style: &BoxStyle, shape_key: u64, font_key: u64) -> u64 {
+    let mut key = fnv_bytes(0xcbf2_9ce4_8422_2325, &shape_key.to_le_bytes());
+    key = fnv_bytes(key, &font_key.to_le_bytes());
+    key = fnv_bytes(key, &style.flags.to_le_bytes());
+    key = fnv_bytes(
+        key,
+        &[
+            style.white_space as u8,
+            style.word_break as u8,
+            style.overflow_wrap as u8,
+            style.line_break as u8,
+            style.direction as u8,
+        ],
+    );
+    key
+}
+
+/// A hash of everything `segment_events` reads: the flow, the events, their styles and the fonts.
+fn para_key(
+    quick: &Quick,
+    text: &TextContext,
+    boxes: &BoxTree,
+    flow: &str,
+    events: &[Event],
+    base_rtl: bool,
+) -> u64 {
+    let mut key = fnv_bytes(0xcbf2_9ce4_8422_2325, flow.as_bytes());
+    key = fnv_bytes(
+        key,
+        &[
+            base_rtl as u8,
+            quick.rare_para as u8,
+            quick.punct_para as u8,
+            quick.cjk_para as u8,
+            quick.text_rtl as u8,
+        ],
+    );
+    key = fnv_bytes(key, &text.fonts.generation().to_le_bytes());
+    for event in events {
+        match *event {
+            Event::Text {
+                start,
+                len,
+                style_id,
+                qs,
+                base,
+                lang,
+            } => {
+                let (shift, group) = base.bits();
+                key = fnv_bytes(key, &[1, lang]);
+                key = fnv_bytes(key, &start.to_le_bytes());
+                key = fnv_bytes(key, &len.to_le_bytes());
+                key = fnv_bytes(key, &shift.to_le_bytes());
+                key = fnv_bytes(key, &group.to_le_bytes());
+                key = fnv_bytes(key, &quick.style_list[qs as usize].key.to_le_bytes());
+                let style = boxes.style_by_id(style_id);
+                key = fnv_bytes(key, &[style.white_space as u8, style.overflow_wrap as u8]);
+            }
+            Event::EdgeStart {
+                width,
+                opaque,
+                base,
+                over,
+                under,
+            } => {
+                let (shift, group) = base.bits();
+                key = fnv_bytes(key, &[2, opaque as u8]);
+                key = fnv_bytes(key, &width.to_bits().to_le_bytes());
+                key = fnv_bytes(key, &over.to_bits().to_le_bytes());
+                key = fnv_bytes(key, &under.to_bits().to_le_bytes());
+                key = fnv_bytes(key, &shift.to_le_bytes());
+                key = fnv_bytes(key, &group.to_le_bytes());
+            }
+            Event::EdgeEnd { width, opaque } => {
+                key = fnv_bytes(key, &[3, opaque as u8]);
+                key = fnv_bytes(key, &width.to_bits().to_le_bytes());
+            }
+            Event::Break => key = fnv_bytes(key, &[4]),
+            Event::Atomic(index) => {
+                key = fnv_bytes(key, &[5]);
+                key = fnv_bytes(key, &index.to_le_bytes());
+                if let Some(atom) = quick.atomic_events.get(index as usize) {
+                    let (shift, group) = atom.base.bits();
+                    key = fnv_bytes(key, &atom.width.to_bits().to_le_bytes());
+                    key = fnv_bytes(key, &atom.over.to_bits().to_le_bytes());
+                    key = fnv_bytes(key, &atom.under.to_bits().to_le_bytes());
+                    key = fnv_bytes(key, &atom.line_height.to_bits().to_le_bytes());
+                    key = fnv_bytes(key, &[atom.break_after as u8]);
+                    key = fnv_bytes(key, &shift.to_le_bytes());
+                    key = fnv_bytes(key, &group.to_le_bytes());
+                    key = fnv_bytes(key, &atom.node.raw().to_le_bytes());
+                    key = fnv_bytes(key, &atom.margin_left.to_bits().to_le_bytes());
+                    key = fnv_bytes(key, &atom.baseline.to_bits().to_le_bytes());
+                }
+            }
+        }
+    }
+    if key == 0 {
+        1
+    } else {
+        key
+    }
+}
+
 /// A segment width from the table, or from the same shaping call that the full path uses.
 fn measure_segment<const RARE: bool>(
     quick: &mut Quick,
@@ -1131,35 +1297,21 @@ fn measure_segment<const RARE: bool>(
     let spacing_trim = qs.spacing_trim;
     let shape_key = qs.shape_key;
     let generation = text.fonts.generation();
-    let mut key = wave_text::font_choice::fnv1a(
-        0xcbf2_9ce4_8422_2325,
-        generation
-            .to_le_bytes()
-            .into_iter()
-            .chain(shape_key.to_le_bytes()),
-    );
-    key = wave_text::font_choice::fnv1a(
-        key,
-        font.to_le_bytes()
-            .into_iter()
-            .chain(weight.to_bits().to_le_bytes()),
-    );
-    key = wave_text::font_choice::fnv1a(key, segment.bytes());
+    let mut key = fnv_bytes(0xcbf2_9ce4_8422_2325, &generation.to_le_bytes());
+    key = fnv_bytes(key, &shape_key.to_le_bytes());
+    key = fnv_bytes(key, &font.to_le_bytes());
+    key = fnv_bytes(key, &weight.to_bits().to_le_bytes());
+    key = fnv_bytes(key, segment.as_bytes());
     // The same bytes keep or drop their trailing spaces, depending on the white-space mode.
     key ^= (trim as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     if level != 0 {
-        key = wave_text::font_choice::fnv1a(key, [level].into_iter());
+        key = fnv_bytes(key, &[level]);
     }
     if !context.before.is_empty() || !context.after.is_empty() {
-        key = wave_text::font_choice::fnv1a(
-            key,
-            context
-                .before
-                .bytes()
-                .chain([0xff])
-                .chain(context.after.bytes())
-                .chain([0xfe]),
-        );
+        key = fnv_bytes(key, context.before.as_bytes());
+        key = fnv_bytes(key, &[0xff]);
+        key = fnv_bytes(key, context.after.as_bytes());
+        key = fnv_bytes(key, &[0xfe]);
     }
     if key == 0 {
         key = 1;
@@ -1403,60 +1555,35 @@ fn push_text_item<const RARE: bool>(
     });
 }
 
-fn is_word_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'\'' | b'"')
-}
+/// A byte that a word holds: ASCII alphanumerics, `_`, `'` and `"`.
+const WORD_BYTES: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut at = 0usize;
+    while at < 256 {
+        let byte = at as u8;
+        table[at] = (byte >= b'0' && byte <= b'9')
+            || (byte >= b'A' && byte <= b'Z')
+            || (byte >= b'a' && byte <= b'z')
+            || byte == b'_'
+            || byte == b'\''
+            || byte == b'"';
+        at += 1;
+    }
+    table
+};
 
-/// Find the next space byte with SIMD on wasm, and with a word-at-a-time scan elsewhere.
+/// Where the word that starts at `from` ends, or `None` when a byte before the space is not a word byte.
 #[inline]
-fn find_space(bytes: &[u8], from: usize) -> usize {
-    let len = bytes.len();
-    let rest = &bytes[from..];
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use core::arch::wasm32::{u64x2, u8x16_bitmask, u8x16_eq, u8x16_splat};
-        let space = u8x16_splat(b' ');
-        let mut offset = 0usize;
-        while offset + 16 <= rest.len() {
-            let chunk = &rest[offset..offset + 16];
-            let low = u64::from_le_bytes(chunk[..8].try_into().unwrap());
-            let high = u64::from_le_bytes(chunk[8..].try_into().unwrap());
-            let bits = u32::from(u8x16_bitmask(u8x16_eq(u64x2(low, high), space)));
-            if bits != 0 {
-                return from + offset + bits.trailing_zeros() as usize;
-            }
-            offset += 16;
+fn word_scan(bytes: &[u8], from: usize, end: usize) -> Option<usize> {
+    for (offset, &byte) in bytes[from..end].iter().enumerate() {
+        if byte == b' ' {
+            return Some(from + offset);
         }
-        while offset < rest.len() {
-            if rest[offset] == b' ' {
-                return from + offset;
-            }
-            offset += 1;
+        if !WORD_BYTES[byte as usize] {
+            return None;
         }
-        len
     }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        const LOW: u64 = 0x0101_0101_0101_0101;
-        const HIGH: u64 = 0x8080_8080_8080_8080;
-        let mut offset = 0usize;
-        while offset + 8 <= rest.len() {
-            let word = u64::from_le_bytes(rest[offset..offset + 8].try_into().unwrap());
-            let x = word ^ (u64::from(b' ') * LOW);
-            let mask = x.wrapping_sub(LOW) & !x & HIGH;
-            if mask != 0 {
-                return from + offset + (mask.trailing_zeros() / 8) as usize;
-            }
-            offset += 8;
-        }
-        while offset < rest.len() {
-            if rest[offset] == b' ' {
-                return from + offset;
-            }
-            offset += 1;
-        }
-        len
-    }
+    Some(end)
 }
 
 fn text_event<'a>(flow: &'a str, events: &[Event], from: usize) -> Option<&'a str> {
@@ -2075,6 +2202,33 @@ pub(super) fn segment_events(
     breaks: &mut Vec<BreakOpportunity>,
     base_rtl: bool,
 ) -> Result<(), u8> {
+    let key = para_key(quick, text, boxes, flow, events, base_rtl);
+    if let Some(range) = quick.table.para_get(key) {
+        let (items_start, items_len) = (range.items.0 as usize, range.items.1 as usize);
+        let (rare_start, rare_len) = (range.rare.0 as usize, range.rare.1 as usize);
+        let (atomics_start, atomics_len) = (range.atomics.0 as usize, range.atomics.1 as usize);
+        let items = quick
+            .table
+            .para_items
+            .get(items_start..items_start + items_len);
+        let rare = quick.table.para_rare.get(rare_start..rare_start + rare_len);
+        let atomics = quick
+            .table
+            .para_atomics
+            .get(atomics_start..atomics_start + atomics_len);
+        if let (Some(items), Some(rare), Some(atomics)) = (items, rare, atomics) {
+            quick.items.clear();
+            quick.items.extend_from_slice(items);
+            quick.rare.clear();
+            quick.rare.extend_from_slice(rare);
+            quick.atomics.clear();
+            quick.atomics.extend_from_slice(atomics);
+            if quick.cjk_para {
+                quick_cjk::trim_reset(quick);
+            }
+            return Ok(());
+        }
+    }
     let mut scratch = std::mem::take(&mut quick.scratch);
     let mut bidi = std::mem::take(&mut quick.bidi);
     let result = if quick.rare_para || quick.punct_para {
@@ -2104,6 +2258,11 @@ pub(super) fn segment_events(
     };
     quick.scratch = scratch;
     quick.bidi = bidi;
+    if result.is_ok() {
+        quick
+            .table
+            .para_put(key, &quick.items, &quick.rare, &quick.atomics);
+    }
     result
 }
 
@@ -2419,11 +2578,10 @@ fn segment_events_inner<const RARE: bool>(
                             continue;
                         }
                         let word_start = pos;
-                        let word_end = find_space(&bytes[..chunk_end], pos);
-                        if !bytes[word_start..word_end].iter().all(|&b| is_word_byte(b)) {
+                        let Some(word_end) = word_scan(bytes, word_start, chunk_end) else {
                             quick_ok = false;
                             break;
-                        }
+                        };
                         pos = word_end;
                         let has_space = pos < chunk_end;
                         let segment_end = if has_space { pos + 1 } else { pos };
