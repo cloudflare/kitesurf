@@ -86,6 +86,7 @@ fn the_usual_operands_need_no_call() {
              map = new Map([[1, 2], ['k', 3]]), set = new Set([1]), weak = new WeakMap([[key, 1]]),
              has = Object.prototype.hasOwnProperty, text = 'some text', pair = [3, 4], holes = ['a', 'b', , 'c'],
              dv = new DataView(new ArrayBuffer(16)),
+             dt = new Date(951827696789),
              steps = (function* () { for (;;) yield 1 })();
          function largest() { return Math.max.apply(Math, arguments) }",
     );
@@ -112,6 +113,9 @@ fn the_usual_operands_need_no_call() {
         "Reflect.has(list, '0') && Reflect.has(list, 'length')",
         "Reflect.set(o, 'x', i) && Reflect.set(o, 'x', i, p) && Reflect.set(list, '0', i, lp)",
         "dv.setFloat64(0, i + 0.5, true); dv.getFloat64(0, true)",
+        "dt.getFullYear() + dt.getMonth() + dt.getDate() + dt.getDay() + dt.getHours() + dt.getMinutes() + dt.getSeconds() + dt.getMilliseconds()",
+        "dt.setTime(dt.getTime() + 1000)",
+        "String(i) + String(text)",
         "steps.next().value",
     ] {
         run(
@@ -142,6 +146,80 @@ fn arrays_grow_without_calls_while_prototypes_change() {
         }
     }
     assert_eq!(run(&mut engine, "list.length"), "22");
+}
+
+#[test]
+fn date_and_string_shortcuts_agree_with_the_functions() {
+    compare(
+        r#"const times = [0, -0, 1, -1, -86400000, 951827696789, -2208988800000, 8.64e15, -8.64e15, NaN];
+         const getters = [Date.prototype.getTime, Date.prototype.getFullYear, Date.prototype.getMonth,
+             Date.prototype.getDate, Date.prototype.getDay, Date.prototype.getHours, Date.prototype.getMinutes,
+             Date.prototype.getSeconds, Date.prototype.getMilliseconds];
+         for (const t of times) for (const g of getters) same(g, new Date(t), new Date(t), []);
+         for (const r of [{}, null, undefined, 0, '2000']) for (const g of getters) same(g, r, r, []);
+         for (const v of [0, -0, 1.9, -1.9, 8.64e15, 8.64e15 + 1, NaN, Infinity, '1000', undefined,
+             { valueOf: () => 5 }]) {
+             const a = new Date(0), b = new Date(0);
+             same(Date.prototype.setTime, a, b, [v]);
+             if (!Object.is(a.getTime(), b.getTime())) bad.push('setTime ' + v);
+         }
+         same(Date.prototype.setTime, new Date(0), new Date(0), []);
+         same(Date.prototype.setTime, {}, {}, [0]);
+         for (const v of ['', 'abc', 0, -0, 9, 10, -1, 42, 1234567, 12345678, -2147483648, 2147483647,
+             1.5, NaN, null, undefined, true, Symbol('s'), { toString: () => 'obj' }])
+             same(String, undefined, undefined, [v]);
+         same(String, undefined, undefined, []);
+         same(String, undefined, undefined, [1, 2]);"#,
+    );
+    assert_eq!(
+        eval_fresh(
+            "const s = new String(42); [typeof s, s.valueOf(), String(42), typeof String(42)].join()"
+        )
+        .unwrap(),
+        "object,42,42,string"
+    );
+}
+
+struct TzHost {
+    offset_ms: Cell<i32>,
+}
+
+impl HostHooks<Vm> for TzHost {
+    fn local_tz_offset_ms(&self, _utc_ms: f64) -> i32 {
+        self.offset_ms.get()
+    }
+}
+
+#[test]
+fn date_shortcuts_respect_host_timezone_offset() {
+    let mut realm = Realm::new_unshared().expect("realm");
+    let mut host = TzHost {
+        offset_ms: Cell::new(3_600_000),
+    };
+    let eval_text = |realm: &mut Realm, host: &mut TzHost, source: &str| {
+        let value = realm.eval_value(source, host).expect(source);
+        let id = value.as_string().expect("string");
+        realm.vm.heap.strings.to_rust_string_lossy(id)
+    };
+    let fields = "[d.getFullYear(), d.getMonth(), d.getDate(), d.getDay(), d.getHours(), d.getMinutes(), d.getSeconds(), d.getMilliseconds()].join()";
+    assert_eq!(
+        eval_text(
+            &mut realm,
+            &mut host,
+            &format!("var d = new Date(0); {fields}"),
+        ),
+        "1970,0,1,4,1,0,0,0"
+    );
+    host.offset_ms.set(-18_000_000);
+    assert_eq!(
+        eval_text(&mut realm, &mut host, fields),
+        "1969,11,31,3,19,0,0,0"
+    );
+    host.offset_ms.set(0);
+    assert_eq!(
+        eval_text(&mut realm, &mut host, &format!("d.setTime(-1); {fields}"),),
+        "1969,11,31,3,23,59,59,999"
+    );
 }
 
 #[test]

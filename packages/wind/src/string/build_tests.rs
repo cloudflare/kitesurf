@@ -66,6 +66,60 @@ fn joined_text_has_the_units_of_both_sides() {
 }
 
 #[test]
+fn short_ascii_concat_and_i32_primitive_text_reuse_cache() {
+    let mut arena = StringArena::new();
+    let before = arena.iter_dynamic().count();
+    let five = arena.primitive_text(Value::from_i32(5)).expect("digit");
+    assert_eq!(five, StringId(1 + u32::from(b'5')));
+    assert_eq!(arena.iter_dynamic().count(), before);
+    let forty_two = arena.primitive_text(Value::from_i32(42)).expect("int");
+    assert_eq!(arena.primitive_text(Value::from_i32(42)), Some(forty_two));
+    assert_eq!(arena.to_rust_string_lossy(forty_two), "42");
+    let minus_one = arena.primitive_text(Value::from_i32(-1)).expect("negative");
+    assert_eq!(arena.primitive_text(Value::from_i32(-1)), Some(minus_one));
+    assert_eq!(arena.to_rust_string_lossy(minus_one), "-1");
+    let min = arena
+        .primitive_text(Value::from_i32(i32::MIN))
+        .expect("min");
+    assert_eq!(arena.to_rust_string_lossy(min), "-2147483648");
+    assert!(matches!(
+        arena.get(min).map(|data| &data.kind),
+        Some(StringKind::Ascii(_))
+    ));
+    let zero = StringId(1 + u32::from(b'0'));
+    let joined = arena.concat(zero, five).expect("short");
+    assert_eq!(arena.concat(zero, five), Ok(joined));
+    assert_eq!(arena.to_rust_string_lossy(joined), "05");
+    let date = arena.intern_latin1(b"2007-01-");
+    let day = arena.intern_latin1(b"01");
+    let date = arena.concat(date, day).expect("date");
+    assert_eq!(arena.to_rust_string_lossy(date), "2007-01-01");
+    assert!(matches!(
+        arena.get(date).map(|data| &data.kind),
+        Some(StringKind::Ascii(_))
+    ));
+    let a = arena.intern_latin1(b"a");
+    assert_eq!(arena.concat(StringId::EMPTY, a), Ok(a));
+    assert_eq!(arena.concat(a, StringId::EMPTY), Ok(a));
+    let left = arena.intern_latin1(b"1234567");
+    let right = arena.intern_latin1(b"890123");
+    let long = arena.concat(left, right).expect("rope");
+    assert!(matches!(arena.pending_of(long), Pending::Rope(..)));
+    assert_eq!(arena.to_rust_string_lossy(long), "1234567890123");
+    let latin = arena.intern_latin1(b"\xE9");
+    let latin = arena.concat(latin, a).expect("latin1");
+    assert_eq!(arena.code_units(latin), vec![0xE9, 0x61]);
+    let wide = arena.intern_utf16(&[0x20AC]);
+    let wide = arena.concat(wide, a).expect("utf16");
+    assert_eq!(arena.code_units(wide), vec![0x20AC, 0x61]);
+    let base = arena.intern_latin1(b"xxabcyy");
+    let cut = arena.slice(base, 2, 3);
+    let suffix = arena.intern_latin1(b"d");
+    let cut = arena.concat(cut, suffix).expect("slice");
+    assert_eq!(arena.code_units(cut), b"abcd".map(u16::from).to_vec());
+}
+
+#[test]
 fn text_with_an_empty_side_is_the_other_side() {
     let mut arena = StringArena::new();
     for id in samples(&mut arena) {

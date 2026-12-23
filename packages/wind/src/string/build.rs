@@ -405,6 +405,39 @@ fn write_ascii_i32(
     Some(total)
 }
 
+#[inline]
+fn ascii_bytes(strings: &StringArena, id: StringId) -> Option<&[u8]> {
+    if !id.is_gc_managed() {
+        return StringArena::static_latin1(id);
+    }
+    let StringKind::Ascii(text) = &strings.get(id)?.kind else {
+        return None;
+    };
+    Some(text.as_bytes())
+}
+
+fn concat_short_ascii(
+    strings: &mut StringArena,
+    left: StringId,
+    right: StringId,
+) -> Option<StringId> {
+    let a = ascii_bytes(strings, left)?;
+    let b = ascii_bytes(strings, right)?;
+    let total = a.len() + b.len();
+    if total > SHORT_JOIN_MAX {
+        return None;
+    }
+    let mut buf = [0u8; SHORT_JOIN_MAX];
+    let mut pos = 0;
+    copy_short(&mut buf, &mut pos, a);
+    copy_short(&mut buf, &mut pos, b);
+    if total <= super::short_cache::MAX_LEN {
+        return Some(strings.intern_short_cached(&buf, total));
+    }
+    let text = AsciiText::from_short_ascii(buf, total as u8);
+    Some(strings.alloc_with_ascii(StringKind::Ascii(text), true))
+}
+
 impl StringArena {
     pub(super) fn alloc_latin1(&mut self, bytes: Vec<u8>) -> StringId {
         let kind = latin1_kind(bytes);
@@ -434,13 +467,36 @@ impl StringArena {
         if let Some(id) = value.as_string() {
             return Some(id);
         }
+        if let Some(int) = value.as_i32() {
+            if (0..=9).contains(&int) {
+                return Some(StringId(u32::from(b'0' + int as u8) + 1));
+            }
+            let mut buf = [0u8; SHORT_JOIN_MAX];
+            let mut len = 0;
+            if push_tiny_i32(&mut buf, &mut len, int) {
+                if len <= super::short_cache::MAX_LEN {
+                    return Some(self.intern_short_cached(&buf, len));
+                }
+                let text = AsciiText::from_short_ascii(buf, len as u8);
+                return Some(self.alloc_with_ascii(StringKind::Ascii(text), true));
+            }
+        }
         with_primitive_text(value, |text| self.intern_latin1(text))
     }
 
     pub(crate) fn concat(&mut self, left: StringId, right: StringId) -> Result<StringId, JsError> {
         let (left_len, right_len) = (self.len(left), self.len(right));
-        if left_len == 0 || right_len == 0 || left_len.saturating_add(right_len) > SHORT_CONCAT {
+        if left_len == 0 {
+            return Ok(right);
+        }
+        if right_len == 0 {
+            return Ok(left);
+        }
+        if left_len.saturating_add(right_len) > SHORT_CONCAT {
             return self.try_rope(left, right);
+        }
+        if let Some(id) = concat_short_ascii(self, left, right) {
+            return Ok(id);
         }
         let mut out = TextBuilder::default();
         out.push_string(self, left);
