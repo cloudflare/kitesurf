@@ -105,7 +105,7 @@ test("Request internals do not invoke a subclass headers getter", async ({ page 
 
   const actual = await page.evaluate(() => {
     class SubRequest extends Request {
-      get headers(): never {
+      override get headers(): never {
         throw new Error("subclass headers getter ran");
       }
       nativeHeaders() {
@@ -113,8 +113,8 @@ test("Request internals do not invoke a subclass headers getter", async ({ page 
       }
     }
     class OwnHeadersRequest extends Request {
-      get headers() {
-        return "own";
+      override get headers(): never {
+        return "own" as never;
       }
     }
     const construct = (run: () => unknown) => {
@@ -129,11 +129,11 @@ test("Request internals do not invoke a subclass headers getter", async ({ page 
         const request = new SubRequest("https://example.test/", {
           headers: { "x-test": "yes" },
         });
-        const cloned = request.clone() as SubRequest;
+        const cloned = request.clone();
         return [
           request instanceof SubRequest,
           request.nativeHeaders().get("x-test"),
-          cloned.nativeHeaders().get("x-test"),
+          cloned.headers.get("x-test"),
         ];
       }),
       ownGetter: construct(

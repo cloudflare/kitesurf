@@ -148,9 +148,9 @@ fn iframe_bitmap_replacing_a_subdocument_leaves_no_stale_node() {
         }
         if replace_with_bitmap {
             let red = [255, 0, 0, 255].repeat(2);
-            assert_eq!(dom.set_iframe_image(iframe, 2, 1, &red), 1);
+            assert_eq!(dom.set_iframe_image(iframe as u32, 2, 1, &red), 1);
         }
-        assert!(dom.drop_node(iframe));
+        assert!(dom.drop_node(iframe as u32));
         let mut doc = dom.doc.borrow_mut();
         doc.resolve(0.5);
     }
