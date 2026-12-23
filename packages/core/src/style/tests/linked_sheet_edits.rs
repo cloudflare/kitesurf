@@ -46,6 +46,20 @@ fn epoch(dom: &DomHandle) -> u32 {
 }
 
 #[test]
+fn an_attribute_that_keeps_its_value_does_not_load_the_sheet_again() {
+    let (dom, link) = page("", FIRST);
+    let load = dom.linked_sheet_load(link);
+    assert!(dom.set_attribute(link, "rel", "stylesheet"));
+    assert!(dom.set_attribute(link, "href", "/css/a.css"));
+    assert!(!dom.has_pending_critical_resources());
+    assert_eq!(dom.linked_sheet_load(link), load);
+    assert_eq!(value(&dom, "color"), "rgb(1, 1, 1)");
+
+    assert!(dom.set_attribute(link, "href", "/css/b.css"));
+    assert!(dom.has_pending_critical_resources());
+}
+
+#[test]
 fn edits_reach_the_cascade_and_later_ones_keep_the_layout() {
     let (dom, link) = page("", FIRST);
     assert!(!splice(&dom, link, (1, 0), Some(SECOND)), "no rules yet");

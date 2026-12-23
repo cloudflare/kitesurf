@@ -309,10 +309,4 @@ defineReflectedNullableEnum(
   "manual",
 );
 
-export {
-  HTMLElement,
-  InternalElementCtorToken,
-  checkInternalConstruct,
-  defineHTMLClass,
-  notHtml,
-};
+export { HTMLElement, InternalElementCtorToken, checkInternalConstruct, defineHTMLClass, notHtml };

@@ -7,7 +7,7 @@
 import { dom, pageUrl, elementFor, liveDocument } from "../state.js";
 import { linkLoadFired, tablesByNodeId } from "../registries.js";
 import { KsEvent } from "../events/event.js";
-import { installAttrEventHandler } from "./event-handlers.js";
+import { installHandlerOfAttribute } from "./event-handlers.js";
 import type { Element } from "./element.js";
 import type { HTMLImageElement } from "./image.js";
 import { isElementWrapper } from "./html-tag.js";
@@ -164,14 +164,8 @@ export function notifyImageResults(
     imageLoadResults.set(id, applied);
     if (!el) continue;
     const type = applied ? "load" : "error";
-    const attrName = applied ? "onload" : "onerror";
     try {
-      if (typeof el[attrName] !== "function") {
-        const source = el.getAttribute?.(attrName);
-        if (typeof source === "string" && source.length > 0) {
-          installAttrEventHandler(el, attrName, source);
-        }
-      }
+      installHandlerOfAttribute(el, type);
     } catch {}
     try {
       el.dispatchEvent(new KsEvent(type, { bubbles: false, cancelable: false }));
@@ -212,14 +206,8 @@ export function notifyStylesheetResults(url: unknown, ok: boolean): void {
     linkLoadFired.set(id, { href, load });
     if (fired?.href === href && (fired.load === load || fired.load === 0)) continue;
     const type = ok ? "load" : "error";
-    const attrName = ok ? "onload" : "onerror";
     try {
-      if (typeof el[attrName] !== "function") {
-        const source = el.getAttribute?.(attrName);
-        if (typeof source === "string" && source.length > 0) {
-          installAttrEventHandler(el, attrName, source);
-        }
-      }
+      installHandlerOfAttribute(el, type);
     } catch {}
     try {
       el.dispatchEvent(new KsEvent(type, { bubbles: false, cancelable: false }));

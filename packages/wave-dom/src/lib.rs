@@ -2720,6 +2720,11 @@ impl Document {
         let old_name = fragment_key
             .and_then(|_| self.attr(node, &local))
             .map(str::to_owned);
+        // A link that gets the value it has keeps its sheet, or its load handler would load it again.
+        let changes_sheet = ns == NamespaceId::None
+            && matches!(&*local, "href" | "rel" | "disabled")
+            && self.is_html_tag(node, "link")
+            && self.attr(node, &local) != Some(value);
         let is_contenteditable = ns == NamespaceId::None && local == local_name!("contenteditable");
         let is_dir = ns == NamespaceId::None && local == local_name!("dir");
         let is_html = self.is_html_element(node);
@@ -2844,10 +2849,7 @@ impl Document {
             }
             self.index_add_name(key, node, value);
         }
-        if ns == NamespaceId::None
-            && matches!(&*local, "href" | "rel" | "disabled")
-            && self.is_html_tag(node, "link")
-        {
+        if changes_sheet {
             if let Some(rare) = self.rare_doc.as_mut() {
                 rare.linked_stylesheet_urls.remove(&node);
             }
