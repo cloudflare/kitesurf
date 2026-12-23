@@ -50,6 +50,25 @@ export function originOf(url: string): string {
   }
 }
 
+/** Whether a child frame URL is cross-origin relative to its embedder. */
+export function isCrossOriginFrameUrl(url: string, embedderUrl: string): boolean {
+  if (resolvesToEmbedderOrigin(url)) return false;
+  try {
+    const parsed = new URL(url);
+    switch (parsed.protocol) {
+      case "javascript:":
+        return false;
+      case "data:":
+      case "vbscript:":
+        return true;
+      default:
+        if (parsed.origin === "null") return true;
+        break;
+    }
+  } catch {}
+  return originOf(url) !== originOf(embedderUrl);
+}
+
 export function domainAndRegistryOf(url: string): string {
   try {
     const host = new URL(url).hostname.toLowerCase().replace(/\.$/, "");

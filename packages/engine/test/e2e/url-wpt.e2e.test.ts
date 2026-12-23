@@ -172,9 +172,7 @@ test("same-origin iframe anchors percent-encode queries using document character
   });
 }, 60_000);
 
-test("dedicated worker URLSearchParams handles DOMException and WebIDL tags", async ({
-  page,
-}) => {
+test("dedicated worker URLSearchParams handles DOMException and WebIDL tags", async ({ page }) => {
   await setContent(page, "<p>worker url tests</p>");
 
   const report = await page.evaluate(async () => {
@@ -245,9 +243,12 @@ test("Window exposes LegacyWindowAlias webkitURL and non-writable URL toStringTa
 
   const report = await page.evaluate(() => {
     const winDesc = Object.getOwnPropertyDescriptor(window, "webkitURL");
-    const globalDesc = Object.getOwnPropertyDescriptor(globalThis, "webkitURL");
+    const urlProtoDesc = Object.getOwnPropertyDescriptor(URL, "prototype");
+    const urlLenDesc = Object.getOwnPropertyDescriptor(URL, "length");
+    const urlNameDesc = Object.getOwnPropertyDescriptor(URL, "name");
     const urlTag = Object.getOwnPropertyDescriptor(URL.prototype, Symbol.toStringTag);
     const spTag = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, Symbol.toStringTag);
+    const spIterDesc = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, Symbol.iterator);
     const frame = document.body.appendChild(document.createElement("iframe"));
     const childHasAlias =
       frame.contentWindow !== null && Reflect.get(frame.contentWindow, "webkitURL") === URL;
@@ -255,6 +256,9 @@ test("Window exposes LegacyWindowAlias webkitURL and non-writable URL toStringTa
     return {
       windowSame: Reflect.get(window, "webkitURL") === URL,
       globalSame: Reflect.get(globalThis, "webkitURL") === URL,
+      winDescValueSame: winDesc?.value === URL,
+      ctorSame: URL.prototype.constructor === URL,
+      spIterSame: spIterDesc?.value === URLSearchParams.prototype.entries,
       winDesc: winDesc
         ? {
             writable: winDesc.writable,
@@ -264,13 +268,27 @@ test("Window exposes LegacyWindowAlias webkitURL and non-writable URL toStringTa
             hasSet: "set" in winDesc,
           }
         : null,
-      globalDesc: globalDesc
+      urlProtoDesc: urlProtoDesc
         ? {
-            writable: globalDesc.writable,
-            enumerable: globalDesc.enumerable,
-            configurable: globalDesc.configurable,
-            hasGet: "get" in globalDesc,
-            hasSet: "set" in globalDesc,
+            writable: urlProtoDesc.writable,
+            enumerable: urlProtoDesc.enumerable,
+            configurable: urlProtoDesc.configurable,
+          }
+        : null,
+      urlLenDesc: urlLenDesc
+        ? {
+            value: urlLenDesc.value,
+            writable: urlLenDesc.writable,
+            enumerable: urlLenDesc.enumerable,
+            configurable: urlLenDesc.configurable,
+          }
+        : null,
+      urlNameDesc: urlNameDesc
+        ? {
+            value: urlNameDesc.value,
+            writable: urlNameDesc.writable,
+            enumerable: urlNameDesc.enumerable,
+            configurable: urlNameDesc.configurable,
           }
         : null,
       urlTag: urlTag
@@ -296,14 +314,19 @@ test("Window exposes LegacyWindowAlias webkitURL and non-writable URL toStringTa
   expect(report).toEqual({
     windowSame: true,
     globalSame: true,
-    winDesc: { writable: true, enumerable: false, configurable: true, hasGet: false, hasSet: false },
-    globalDesc: {
+    winDescValueSame: true,
+    ctorSame: true,
+    spIterSame: true,
+    winDesc: {
       writable: true,
       enumerable: false,
       configurable: true,
       hasGet: false,
       hasSet: false,
     },
+    urlProtoDesc: { writable: false, enumerable: false, configurable: false },
+    urlLenDesc: { value: 1, writable: false, enumerable: false, configurable: true },
+    urlNameDesc: { value: "URL", writable: false, enumerable: false, configurable: true },
     urlTag: { value: "URL", writable: false, enumerable: false, configurable: true },
     spTag: { value: "URLSearchParams", writable: false, enumerable: false, configurable: true },
     childHasAlias: true,
@@ -369,7 +392,10 @@ test("javascript: URL anchor clicks parse per URL Standard and execute asynchron
       const afterClickSync = Reflect.get(globalThis, tc.property) ?? null;
 
       const afterAsync = await new Promise<unknown>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`verify timed out for ${tc.property}`)), 5000);
+        const timer = setTimeout(
+          () => reject(new Error(`verify timed out for ${tc.property}`)),
+          5000,
+        );
         Reflect.set(globalThis, "verify", () => {
           clearTimeout(timer);
           resolve(Reflect.get(globalThis, tc.property) ?? null);

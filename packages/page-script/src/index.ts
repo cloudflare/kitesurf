@@ -520,7 +520,7 @@ function queuePageTask(callback: () => void): void {
 function scheduleJavascriptUrl(url: string): void {
   const source = decodeJavascriptUrl(url);
   if (source === null) return;
-  nativeSetTimeout(() => {
+  queuePageTask(() => {
     if (!inlineHandlersRun()) return;
     try {
       evalJavascriptUrlSource(source);
@@ -529,7 +529,7 @@ function scheduleJavascriptUrl(url: string): void {
         pushException(err, { scriptId: "", url, text: "Uncaught" });
       } catch {}
     }
-  }, 0);
+  });
 }
 
 function scrollToFragment(url: string): void {
@@ -1824,9 +1824,9 @@ function handleDynamicIframeInsert(iframeEl: any) {
 
 function handleIframeSrcChange(iframeEl: any, urlOverride?: string, post?: IframePost) {
   if (!iframeEl) return;
-  if (!iframeEl.__ks_iframeContentWindow) {
-    // A parser-inserted iframe may have its src mutated by inline script before
-    // installIframeContent attaches its facade; replay once installed.
+  if (!iframeEl.__ks_iframeContentWindow || typeof iframeEl.__ks_iframeFrameId !== "string") {
+    // A parser-inserted iframe gets a placeholder facade before installIframeContent assigns
+    // its frameId; defer src mutations until the engine binds that frameId.
     if (iframeEl.isConnected) {
       pendingInitialSrcNav.set(iframeEl, { urlOverride, post });
     }
@@ -4477,9 +4477,20 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         getDocumentUrl: () => state.documentUrl || state.pageUrl,
         setCurrentUrl: (newUrl, kind) => {
           if (typeof newUrl !== "string" || newUrl.length === 0) return;
-          if (kind === "navigate" && newUrl.startsWith("javascript:")) {
-            scheduleJavascriptUrl(newUrl);
-            return;
+          if (kind === "navigate") {
+            let scheme = "";
+            try {
+              scheme = new URL(newUrl).protocol;
+            } catch {}
+            switch (scheme) {
+              case "javascript:":
+                scheduleJavascriptUrl(newUrl);
+                return;
+              case "data:":
+              case "vbscript:":
+              default:
+                break;
+            }
           }
           const previous = state.pageUrl;
           if (startupCdpDebug) {

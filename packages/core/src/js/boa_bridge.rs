@@ -2957,14 +2957,28 @@ fn weakmap_set_u64(map: &WeakMap, key: &Object, val: u64) {
     }
 }
 
-// The DOMException constructor is unbound: `err.constructor` and `window.DOMException` reach
-// it, and only a key can tell, so those two keys take the full path. The key compare runs
-// first, so every other read keeps its cheap fast path and pays no global lookup.
+fn is_v8_intrinsic(v: &JsValue, name: &str) -> bool {
+    v8_intrinsic(name).is_some_and(|ctor| Object::is(v, &ctor))
+}
+
+// Constructors and iterator aliases compared by identity across receivers stay unbound.
+// The key match runs first so other property reads keep their fast path with no global lookup.
 fn is_unbound_receiver_key(bound_key: Option<&str>, v: &JsValue) -> bool {
-    if !matches!(bound_key, Some("constructor" | "DOMException")) {
-        return false;
+    match bound_key {
+        Some("constructor") => {
+            is_v8_intrinsic(v, "DOMException")
+                || is_v8_intrinsic(v, "URL")
+                || is_v8_intrinsic(v, "URLSearchParams")
+        }
+        Some("DOMException") => is_v8_intrinsic(v, "DOMException"),
+        Some("URL" | "webkitURL") => is_v8_intrinsic(v, "URL"),
+        Some("URLSearchParams") => is_v8_intrinsic(v, "URLSearchParams"),
+        Some("entries" | "@@iterator") => v8_intrinsic("URLSearchParams")
+            .and_then(|ctor| Reflect::get(&ctor, &JsValue::from_str("prototype")).ok())
+            .and_then(|proto| Reflect::get(&proto, &JsValue::from_str("entries")).ok())
+            .is_some_and(|entries| Object::is(v, &entries)),
+        _ => false,
     }
-    v8_intrinsic("DOMException").is_some_and(|ctor| Object::is(v, &ctor))
 }
 
 #[inline(never)]
@@ -3526,10 +3540,11 @@ fn host_trap_get_symbol(
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
     let v8sym = boa_symbol_to_v8(sym, ctx);
+    let sym_key = Object::is(v8sym.as_ref(), Symbol::iterator().as_ref()).then_some("@@iterator");
     let recv = inheriting_receiver_for_target(Some(receiver), target, handle, ctx);
     let v8 = get_v8(handle);
     match with_v8(ctx, || reflect_get(&v8, v8sym.as_ref(), recv.as_ref())) {
-        Ok(res) => Ok(v8_property_to_boa(res, None, (handle, target), ctx)),
+        Ok(res) => Ok(v8_property_to_boa(res, sym_key, (handle, target), ctx)),
         Err(e) => getter_threw(e, ctx),
     }
 }
@@ -4406,9 +4421,14 @@ fn trap_gopd(_this: &BoaValue, args: &[BoaValue], ctx: &mut Context) -> JsResult
         .ok()
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let configurable = Reflect::get(&desc, &JsValue::from_str("configurable"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     let out = JsObject::with_object_proto(ctx.intrinsics());
     let has_get = Reflect::has(&desc, &JsValue::from_str("get")).unwrap_or(false);
     let has_set = Reflect::has(&desc, &JsValue::from_str("set")).unwrap_or(false);
+    let mut reported_configurable = true;
     if has_get || has_set {
         let get = Reflect::get(&desc, &JsValue::from_str("get"))
             .map(|value| v8_to_boa(value, ctx))
@@ -4419,14 +4439,37 @@ fn trap_gopd(_this: &BoaValue, args: &[BoaValue], ctx: &mut Context) -> JsResult
         let _ = out.set(js_string!("get"), get, false, ctx);
         let _ = out.set(js_string!("set"), set, false, ctx);
     } else {
-        let val = Reflect::get(&desc, &JsValue::from_str("value"))
-            .map(|value| v8_to_boa(value, ctx))
-            .unwrap_or(BoaValue::undefined());
-        let _ = out.set(js_string!("value"), val, false, ctx);
-        let _ = out.set(js_string!("writable"), true, false, ctx);
+        let raw = Reflect::get(&desc, &JsValue::from_str("value")).unwrap_or(JsValue::UNDEFINED);
+        let writable = Reflect::get(&desc, &JsValue::from_str("writable"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let val = v8_to_boa(raw.clone(), ctx);
+        let _ = out.set(js_string!("value"), val.clone(), false, ctx);
+        let _ = out.set(js_string!("writable"), writable, false, ctx);
+        // Mirror immutable non-function data descriptors onto the target so Boa's Proxy
+        // invariant permits configurable: false (for example constructor `.prototype`).
+        if !configurable
+            && !writable
+            && !raw.is_function()
+            && target.is_extensible(ctx).unwrap_or(false)
+        {
+            let key_val = args.get(1).cloned().unwrap_or(BoaValue::undefined());
+            if let Ok(pk) = key_val.to_property_key(ctx) {
+                let mirror = PropertyDescriptor::builder()
+                    .value(val)
+                    .writable(false)
+                    .enumerable(enumerable)
+                    .configurable(false)
+                    .build();
+                if target.define_property_or_throw(pk, mirror, ctx).is_ok() {
+                    reported_configurable = false;
+                }
+            }
+        }
     }
     let _ = out.set(js_string!("enumerable"), enumerable, false, ctx);
-    let _ = out.set(js_string!("configurable"), true, false, ctx);
+    let _ = out.set(js_string!("configurable"), reported_configurable, false, ctx);
     Ok(out.into())
 }
 
@@ -4462,6 +4505,9 @@ fn make_v8_callable_target(
             .constructor(true)
             .build(),
     );
+    // Clear the stub's own configurable `length`/`name` so getOwnPropertyDescriptor reads V8.
+    let _ = t.delete_property_or_throw(PropertyKey::from(js_string!("length")), ctx);
+    let _ = t.delete_property_or_throw(PropertyKey::from(js_string!("name")), ctx);
     let sentinel = release_sentinel(ctx.root_shape().shape().clone(), value_handle, this);
     KS_REL_KEY.with(|k| hide_on_target(&t, k, sentinel.into()));
     t

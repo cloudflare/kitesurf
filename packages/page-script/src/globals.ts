@@ -4724,7 +4724,10 @@ export function installGlobals(
         }
       }
       const URLSearchParamsConstructor: any = ksGlobal.URLSearchParams;
-      if (typeof URLSearchParamsConstructor === "function" && URLSearchParamsConstructor.prototype) {
+      if (
+        typeof URLSearchParamsConstructor === "function" &&
+        URLSearchParamsConstructor.prototype
+      ) {
         Object.defineProperty(URLSearchParamsConstructor.prototype, Symbol.toStringTag, {
           value: "URLSearchParams",
           writable: false,

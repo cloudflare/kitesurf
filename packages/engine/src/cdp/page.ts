@@ -124,6 +124,7 @@ import {
   makeFrameInfo,
   makeMainFrameState,
   MAX_IFRAME_DEPTH,
+  isCrossOriginFrameUrl,
   isSrcdocUrl,
   mintFrameId,
   mintLoaderId,
@@ -4055,8 +4056,7 @@ function discoverChildFramesFor(
     const resolvedUrl = childFrameUrl(ifr.src, ifr.srcdoc, baseUrl);
     const childFrameId = mintFrameId();
     const childLoaderId = mintLoaderId();
-    const isCrossOrigin =
-      !resolvesToEmbedderOrigin(resolvedUrl) && originOf(resolvedUrl) !== originOf(target.url);
+    const isCrossOrigin = isCrossOriginFrameUrl(resolvedUrl, target.url);
     const childFrame = makeChildFrameState({
       frameId: childFrameId,
       parentFrameId: parentFrame.frameId,
@@ -4777,8 +4777,7 @@ function discoverChildFramesFromScan(
     const resolvedUrl = childFrameUrl(ifr.src, srcdoc, baseUrl);
     const childFrameId = mintFrameId();
     const childLoaderId = mintLoaderId();
-    const isCrossOrigin =
-      !resolvesToEmbedderOrigin(resolvedUrl) && originOf(resolvedUrl) !== originOf(target.url);
+    const isCrossOrigin = isCrossOriginFrameUrl(resolvedUrl, target.url);
     const childFrame = makeChildFrameState({
       frameId: childFrameId,
       parentFrameId: parentFrame.frameId,
@@ -5455,7 +5454,7 @@ function handleUpstreamFrameEvent(
     const url = typeof params.url === "string" && params.url ? params.url : "about:blank";
     const ownerBackendNodeId =
       typeof params.ownerBackendNodeId === "number" ? params.ownerBackendNodeId : -1;
-    const isCrossOrigin = !resolvesToEmbedderOrigin(url) && originOf(url) !== originOf(target.url);
+    const isCrossOrigin = isCrossOriginFrameUrl(url, target.url);
     const parentFrame = target.frames.get(target.frameId);
     const frame = makeChildFrameState({
       frameId,
@@ -5522,8 +5521,7 @@ function handleUpstreamFrameEvent(
     if (urlChanged) {
       frame.url = url;
       frame.securityOrigin = originOf(url);
-      frame.isCrossOrigin =
-        !resolvesToEmbedderOrigin(url) && originOf(url) !== originOf(target.url);
+      frame.isCrossOrigin = isCrossOriginFrameUrl(url, target.url);
     }
     emitFrameNavigated(ctx, target, frame, sessionId);
     if (urlChanged && !revived) {

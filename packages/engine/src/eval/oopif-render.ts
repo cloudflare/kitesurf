@@ -203,7 +203,8 @@ export async function prespawnFrameIsolate(
   const sandbox = args.sandbox;
   let pageOrigin = "";
   try {
-    pageOrigin = new URL(args.frameUrl).origin;
+    const origin = new URL(args.frameUrl).origin;
+    pageOrigin = origin === "null" ? "" : origin;
   } catch {
     return { ok: false, error: `unparseable frame URL: ${args.frameUrl}` };
   }

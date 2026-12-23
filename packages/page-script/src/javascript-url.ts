@@ -37,7 +37,9 @@ function percentDecodeUtf8(input: string): string {
     }
     out[len++] = byte;
   }
-  return new NativeTextDecoder("utf-8", { ignoreBOM: true }).decode(out.subarray(0, len));
+  return new NativeTextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(
+    out.subarray(0, len),
+  );
 }
 
 // Extracts the script body of an already-parsed javascript: URL: drop any fragment, strip the

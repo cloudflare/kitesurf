@@ -20700,7 +20700,7 @@
     "reason": "Rebaselined 2026-10-03: invalid URL protocol decomposition now returns `:` while preserving the authored href."
   },
   "/url/data-uri-fragment.html": {
-    "expected": "TIMEOUT",
+    "expected": "PASS",
     "reason": null
   },
   "/url/failure.html": {
@@ -20712,15 +20712,15 @@
     "reason": "Records the outcome this produces. The previous expectation was stale: reproduced on CI and locally."
   },
   "/url/idlharness.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/url/javascript-urls.window.html": {
-    "expected": "TIMEOUT",
+    "expected": "PASS",
     "reason": null
   },
   "/url/percent-encoding.window.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/url/toascii.window.html": {
@@ -41669,7 +41669,7 @@
     "reason": null
   },
   "/url/urlsearchparams-constructor.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/url/urlsearchparams-delete.any.worker.html": {
@@ -42193,23 +42193,23 @@
     "reason": null
   },
   "/webidl/ecmascript-binding/es-exceptions/DOMException-constants.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/ecmascript-binding/es-exceptions/DOMException-constructor-and-prototype.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/ecmascript-binding/es-exceptions/DOMException-constructor-behavior.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/ecmascript-binding/es-exceptions/DOMException-custom-bindings.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/ecmascript-binding/es-exceptions/DOMException-is-error.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/ecmascript-binding/global-object-implicit-this-value.any.worker.html": {

@@ -137,6 +137,7 @@ export interface PageScriptGlobals extends DomShimGlobals {
   TextDecoder: typeof TextDecoder;
   Headers: typeof Headers;
   URL: typeof URL;
+  URLSearchParams: typeof URLSearchParams;
   AbortController: typeof AbortController;
   origin: string;
   // workerd's until globals.ts swaps in its writable shim; both have these.
