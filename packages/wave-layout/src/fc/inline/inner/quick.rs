@@ -1462,7 +1462,9 @@ pub(super) fn segment_events(
                         let has_space = pos < chunk_end;
                         let segment_end = if has_space { pos + 1 } else { pos };
                         let segment = &source[word_start..segment_end];
-                        let after = if segment_end == bytes.len() {
+                        let after = if segment_end == bytes.len()
+                            && source.chars().next_back().is_some_and(joins_across)
+                        {
                             let first = segment.chars().next().unwrap_or(' ');
                             let (font, weight) =
                                 resolve_pick(quick, text, boxes, style_id, qs, first);
@@ -1548,7 +1550,9 @@ pub(super) fn segment_events(
                             } else {
                                 wrap && !br.soft_hyphen
                             };
-                            let after = if visible_end == source.len() {
+                            let after = if visible_end == source.len()
+                                && source.chars().next_back().is_some_and(joins_across)
+                            {
                                 let first = segment.chars().next().unwrap_or(' ');
                                 let (font, weight) =
                                     resolve_pick(quick, text, boxes, style_id, qs, first);
@@ -2039,6 +2043,9 @@ fn join_after<'a>(
     };
     let start = start as usize;
     let source = flow.get(start..start + len as usize)?;
+    if !source.chars().next_back().is_some_and(joins_across) {
+        return None;
+    }
     let (font, weight) = face;
     let mut next = None;
     for event in &events[index + 1..] {
@@ -2064,9 +2071,7 @@ fn join_after<'a>(
         }
     }
     let (next_style, next_qs, next_source) = next?;
-    if !source.chars().next_back().is_some_and(joins_across)
-        || !next_source.chars().next().is_some_and(joins_across)
-    {
+    if !next_source.chars().next().is_some_and(joins_across) {
         return None;
     }
     if quick.style_list[qs as usize].shape_key != quick.style_list[next_qs as usize].shape_key {
