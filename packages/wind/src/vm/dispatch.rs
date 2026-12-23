@@ -677,7 +677,7 @@ impl Vm {
                     let next = pin.index(pc);
                     if let Some(callee_id) = callee.as_object()
                         && let Some(callee) =
-                            super::call::push_closure_fast(self, callee_id, a, argc, next)
+                            super::call::push_closure_fast::<false>(self, callee_id, a, argc, next)
                     {
                         pin = callee.pin;
                         pc = callee.pc;
@@ -716,7 +716,7 @@ impl Vm {
                     };
                     if let Some(callee_id) = callee.as_object()
                         && let Some(callee) =
-                            super::call::push_closure_fast(self, callee_id, a, argc, next)
+                            super::call::push_closure_fast::<true>(self, callee_id, a, argc, next)
                     {
                         pin = callee.pin;
                         pc = callee.pc;
