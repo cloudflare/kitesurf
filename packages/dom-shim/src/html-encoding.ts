@@ -120,72 +120,94 @@ function stylesheetEncoding(bytes: Uint8Array, contentType: string, environment:
   return fallback === "utf-16le" || fallback === "utf-16be" ? "utf-8" : fallback;
 }
 
-const SKIP_CONTENT_TAGS = new Set([
+// Their content is text, so a tag in it does not count.
+const TEXT_ONLY_TAGS = new Set([
+  "iframe",
+  "noembed",
+  "noframes",
+  "script",
+  "style",
+  "textarea",
+  "title",
+  "xmp",
+]);
+// The head goes on after these. Any other tag ends it.
+const HEAD_TAGS = new Set([
+  "base",
+  "link",
+  "meta",
+  "noscript",
+  "object",
   "script",
   "style",
   "title",
-  "template",
-  "noscript",
-  "svg",
-  "object",
 ]);
 
 function sniffMetaEncoding(bytes: Uint8Array): string | null {
-  const prefix = new NativeTextDecoder("latin1").decode(
-    bytes.subarray(0, META_CHARSET_SNIFF_BYTES),
-  );
-  const lower = prefix.toLowerCase();
-  let i = 0;
-  while (i < prefix.length) {
-    const open = prefix.indexOf("<", i);
-    if (open < 0) return null;
-    if (prefix.startsWith("<!--", open)) {
-      const end = prefix.indexOf("-->", open + 4);
-      if (end < 0) return null;
-      i = end + 3;
+  const latin1 = new NativeTextDecoder("latin1");
+  const start = latin1.decode(bytes.subarray(0, META_CHARSET_SNIFF_BYTES));
+  const found = declaredEncoding(start);
+  if (found !== undefined || bytes.length <= META_CHARSET_SNIFF_BYTES) return found ?? null;
+  return declaredEncoding(latin1.decode(bytes)) ?? null;
+}
+
+/**
+ * The encoding a meta tag of `text` declares, or null when none does. Tags count while the head
+ * goes on, and always in the first bytes. Undefined when `text` ends before that is settled.
+ */
+function declaredEncoding(text: string): string | null | undefined {
+  let inHead = true;
+  let at = 0;
+  while (true) {
+    const open = text.indexOf("<", at);
+    if (open < 0) return undefined;
+    if (!inHead && open >= META_CHARSET_SNIFF_BYTES) return null;
+    if (text.startsWith("<!--", open)) {
+      at = endOf(text, "-->", open + 2);
       continue;
     }
-    if (prefix.startsWith("<!", open) || prefix.startsWith("<?", open)) {
-      const end = prefix.indexOf(">", open + 2);
-      if (end < 0) return null;
-      i = end + 1;
+    const tag = /<(\/?)([a-z][^\s/>]*)/iy;
+    tag.lastIndex = open;
+    const match = tag.exec(text);
+    if (match === null) {
+      at = /[!?/]/.test(text[open + 1] ?? "") ? endOf(text, ">", open) : open + 1;
       continue;
     }
-    const isClose = prefix.startsWith("</", open);
-    const nameStart = open + (isClose ? 2 : 1);
-    let nameEnd = nameStart;
-    while (nameEnd < prefix.length) {
-      const c = prefix[nameEnd] ?? "";
-      if (!/[a-zA-Z0-9:-]/.test(c)) break;
-      nameEnd++;
+    const isClosing = match[1] === "/";
+    const name = (match[2] ?? "").toLowerCase();
+    const close = tagEnd(text, tag.lastIndex);
+    if (close >= text.length) return undefined;
+    if (!isClosing && name === "meta") {
+      const encoding = metaEncoding(text.slice(tag.lastIndex, close));
+      if (encoding !== null) return encoding;
     }
-    const name = lower.slice(nameStart, nameEnd);
-    if (!isClose && name === "meta") {
-      const next = prefix[nameEnd] ?? "";
-      if (next === "" || /[\s/]/.test(next)) {
-        const end = tagEnd(prefix, nameEnd);
-        const label = metaCharsetLabel(prefix.slice(nameEnd, end));
-        const encoding = label === null ? null : getEncoding(label);
-        if (encoding !== null) {
-          if (encoding === "utf-16le" || encoding === "utf-16be") return "utf-8";
-          if (encoding === "x-user-defined") return "windows-1252";
-          return encoding;
-        }
-        i = end + 1;
-        continue;
-      }
+    const isRoot = !isClosing && (name === "html" || name === "head");
+    if (!isRoot && !HEAD_TAGS.has(name)) inHead = false;
+    at = close + 1;
+    if (!isClosing && TEXT_ONLY_TAGS.has(name)) {
+      const end = new RegExp(`</${name}(?=[\\s/>])`, "gi");
+      end.lastIndex = at;
+      at = end.exec(text)?.index ?? text.length;
     }
-    if (!isClose && SKIP_CONTENT_TAGS.has(name)) {
-      const closing = lower.indexOf(`</${name}`, nameEnd);
-      if (closing < 0) return null;
-      const end = prefix.indexOf(">", closing);
-      if (end < 0) return null;
-      i = end + 1;
-      continue;
-    }
-    i = Math.max(nameEnd, open + 1);
   }
-  return null;
+}
+
+function endOf(text: string, mark: string, from: number): number {
+  const index = text.indexOf(mark, from);
+  return index < 0 ? text.length : index + mark.length;
+}
+
+// Labels are ASCII, so other characters cannot make one.
+function asciiReference(reference: string, digits: string): string {
+  const code = Number(digits.replace(/^x/i, "0x"));
+  return code < 0x80 ? String.fromCharCode(code) : reference;
+}
+
+function metaEncoding(attributes: string): string | null {
+  const label = metaCharsetLabel(attributes.replace(/&#(x[0-9a-f]+|[0-9]+);?/gi, asciiReference));
+  const encoding = label === null ? null : getEncoding(label);
+  if (encoding === "utf-16le" || encoding === "utf-16be") return "utf-8";
+  return encoding === "x-user-defined" ? "windows-1252" : encoding;
 }
 
 function tagEnd(text: string, from: number): number {
