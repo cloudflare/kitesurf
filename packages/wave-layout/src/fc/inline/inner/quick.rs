@@ -218,12 +218,14 @@ enum Event {
     },
     EdgeStart {
         width: f32,
+        opaque: bool,
         base: BaselineShift,
         over: f32,
         under: f32,
     },
     EdgeEnd {
         width: f32,
+        opaque: bool,
     },
 }
 
@@ -429,6 +431,40 @@ fn element_style(boxes: &mut BoxTree, doc: &Document, node: NodeId) -> Option<St
     .flatten()
 }
 
+/// The font and weight of a segment whose first byte is `byte`, cached per style.
+fn resolve_pick(
+    quick: &mut Quick,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    style_id: StyleId,
+    qs_index: u32,
+    byte: u8,
+) -> (i32, f32) {
+    let style = boxes.style_by_id(style_id);
+    let qs = &mut quick.style_list[qs_index as usize];
+    let index = (byte as usize).min(127);
+    let pick = qs.picks[index];
+    if pick.font != -2 {
+        return (pick.font, pick.weight);
+    }
+    let mut buf = [byte];
+    let base = std::str::from_utf8(&mut buf).unwrap_or(" ");
+    let resolved = choose_font(
+        &mut text.font_choices,
+        &text.fonts,
+        qs.font_key,
+        style,
+        base,
+        None,
+    );
+    let (font, weight) = match resolved {
+        Some((id, weight)) => (id.index() as i32, weight),
+        None => (-1, qs.font_weight),
+    };
+    qs.picks[index] = FontPick { font, weight };
+    (font, weight)
+}
+
 /// A segment width from the table, or from the same shaping call that the full path uses.
 /// Returns `(width, trailing, ascent, descent, line_height)`.
 fn measure_segment(
@@ -441,29 +477,9 @@ fn measure_segment(
 ) -> (f32, f32, f32, f32, f32) {
     let style = boxes.style_by_id(style_id);
     let trim = segment.len() - usize::from(segment.ends_with(' '));
+    let byte = segment.as_bytes().first().copied().unwrap_or(b' ');
+    let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs_index, byte);
     let qs = &mut quick.style_list[qs_index as usize];
-    let byte = segment.as_bytes().first().copied().unwrap_or(b' ') as usize;
-    let byte = byte.min(127);
-    let pick = qs.picks[byte];
-    let (font, weight) = if pick.font == -2 {
-        let base = segment.get(..1).unwrap_or(" ");
-        let resolved = choose_font(
-            &mut text.font_choices,
-            &text.fonts,
-            qs.font_key,
-            style,
-            base,
-            None,
-        );
-        let (font, weight) = match resolved {
-            Some((id, weight)) => (id.index() as i32, weight),
-            None => (-1, qs.font_weight),
-        };
-        qs.picks[byte] = FontPick { font, weight };
-        (font, weight)
-    } else {
-        (pick.font, pick.weight)
-    };
     let font_key = if font < 0 { 0 } else { font as u32 + 1 };
     let (over, under, line_height) = match qs.metrics.iter().find(|entry| entry.0 == font_key) {
         Some(&(_, over, under, line_height)) => (over, under, line_height),
@@ -687,7 +703,6 @@ fn collect_events(
 ) -> Result<u64, u8> {
     let mut bytes = 0u64;
     let (mut seen, mut prior_space) = (false, false);
-    let mut last_text: Option<(u32, u32)> = None;
     flow.clear();
     events.clear();
     let mut stack = std::mem::take(&mut quick.stack);
@@ -713,7 +728,10 @@ fn collect_events(
                 };
                 let edge =
                     inline_edge(None, style, inline, false, 0.0, 0.0, ascent, descent, false);
-                events.push(Event::EdgeEnd { width: edge.width });
+                events.push(Event::EdgeEnd {
+                    width: edge.width,
+                    opaque: edge.width != 0.0 || edge.margin != 0.0,
+                });
             }
             Frame::Enter(node, parent_style, parent_qs, base) => {
                 let Some(links) = doc.links(node) else {
@@ -745,17 +763,8 @@ fn collect_events(
                         let source = &flow[start..];
                         prior_space = source.ends_with(' ');
                         seen = true;
-                        if let Some((prev_start, prev_len)) = last_text {
-                            let prev_start = prev_start as usize;
-                            let prev = &flow[prev_start..prev_start + prev_len as usize];
-                            if !prev.ends_with(' ') && !source.starts_with(' ') {
-                                quick.stack = stack;
-                                return Err(R_SPAN);
-                            }
-                        }
                         let start = u32::try_from(start).unwrap_or(u32::MAX);
                         let len = u32::try_from(len).unwrap_or(u32::MAX);
-                        last_text = Some((start, len));
                         events.push(Event::Text {
                             start,
                             len,
@@ -826,6 +835,7 @@ fn collect_events(
                             );
                             events.push(Event::EdgeStart {
                                 width: edge.width,
+                                opaque: edge.width != 0.0 || edge.margin != 0.0,
                                 base: child_base,
                                 over: extents.over,
                                 under: extents.under,
@@ -848,6 +858,15 @@ fn collect_events(
 }
 
 /// Turn the events into items: words split at spaces with SIMD, other ASCII text by the breaker.
+#[derive(Clone, Copy)]
+struct PrevText {
+    start: u32,
+    len: u32,
+    style_id: StyleId,
+    font: i32,
+    weight: f32,
+}
+
 fn segment_events(
     quick: &mut Quick,
     text: &mut TextContext,
@@ -855,43 +874,56 @@ fn segment_events(
     flow: &str,
     events: &[Event],
     breaks: &mut Vec<BreakOpportunity>,
-) {
+) -> Result<(), u8> {
     quick.items.clear();
+    let mut opaque_between = false;
+    let mut prev_text: Option<PrevText> = None;
     for (index, event) in events.iter().enumerate() {
         match *event {
             Event::EdgeStart {
                 width,
+                opaque,
                 base,
                 over,
                 under,
-            } => push_item(
-                quick,
-                QItem {
-                    kind: Kind::EdgeStart,
-                    width,
-                    trailing: 0.0,
-                    visible: width != 0.0,
-                    break_after: false,
-                    base,
-                    over,
-                    under,
-                    line_height: 0.0,
-                },
-            ),
-            Event::EdgeEnd { width } => push_item(
-                quick,
-                QItem {
-                    kind: Kind::EdgeEnd,
-                    width,
-                    trailing: 0.0,
-                    visible: width != 0.0,
-                    break_after: false,
-                    base: BaselineShift::default(),
-                    over: 0.0,
-                    under: 0.0,
-                    line_height: 0.0,
-                },
-            ),
+            } => {
+                if opaque {
+                    opaque_between = true;
+                }
+                push_item(
+                    quick,
+                    QItem {
+                        kind: Kind::EdgeStart,
+                        width,
+                        trailing: 0.0,
+                        visible: width != 0.0,
+                        break_after: false,
+                        base,
+                        over,
+                        under,
+                        line_height: 0.0,
+                    },
+                );
+            }
+            Event::EdgeEnd { width, opaque } => {
+                if opaque {
+                    opaque_between = true;
+                }
+                push_item(
+                    quick,
+                    QItem {
+                        kind: Kind::EdgeEnd,
+                        width,
+                        trailing: 0.0,
+                        visible: width != 0.0,
+                        break_after: false,
+                        base: BaselineShift::default(),
+                        over: 0.0,
+                        under: 0.0,
+                        line_height: 0.0,
+                    },
+                );
+            }
             Event::Text {
                 start,
                 len,
@@ -907,6 +939,56 @@ fn segment_events(
                     continue;
                 }
                 let style = boxes.style_by_id(style_id);
+                if let Some(prev) = prev_text {
+                    let prev_source =
+                        &flow[prev.start as usize..prev.start as usize + prev.len as usize];
+                    if !prev_source.ends_with(' ') && !source.starts_with(' ') && !opaque_between {
+                        let prev_style = boxes.style_by_id(prev.style_id);
+                        if shapes_alike(prev_style, style) {
+                            let first = source.as_bytes()[0];
+                            let (font, weight) =
+                                resolve_pick(quick, text, boxes, style_id, qs, first);
+                            if font == prev.font && weight.to_bits() == prev.weight.to_bits() {
+                                let font_id = if prev.font < 0 {
+                                    None
+                                } else {
+                                    FontId::from_index(prev.font as u32)
+                                };
+                                let (bytes, face) = font_id
+                                    .and_then(|id| text.fonts.font_data(id))
+                                    .unwrap_or((&[], 0));
+                                let font_blob = font_id
+                                    .and_then(|id| text.fonts.font_blob(id))
+                                    .map(|(blob, _)| blob);
+                                let params = ShapeRunParams {
+                                    font_id: font_id.map_or(0, FontId::index),
+                                    font_generation: text.fonts.generation(),
+                                    font_bytes: bytes,
+                                    font_blob,
+                                    face_index: face,
+                                    font_size_px: prev_style.font_size,
+                                    text: prev_source,
+                                    source_offset: 0,
+                                    is_rtl: false,
+                                    is_vertical: false,
+                                    letter_spacing: prev_style.letter_spacing,
+                                    word_spacing: prev_style.word_spacing,
+                                    options: ShapeRunOptions {
+                                        weight: prev.weight,
+                                        optical_size: true,
+                                        kerning: prev_style.font_kerning,
+                                        ligatures: prev_style.font_ligatures,
+                                    },
+                                };
+                                let own = edge_grapheme(prev_source, false);
+                                let other = edge_grapheme(source, true);
+                                if text.shaper.graphemes_interact(params, own, other) {
+                                    return Err(R_SPAN);
+                                }
+                            }
+                        }
+                    }
+                }
                 let cfg = LineBreakConfig {
                     word_break: WordBreak::Normal,
                     overflow_wrap: OverflowWrap::Normal,
@@ -920,6 +1002,7 @@ fn segment_events(
                 let mut pos = 0usize;
                 let mut quick_ok = true;
                 let mut last_item: Option<usize> = None;
+                let mut last_byte = bytes[0];
                 while pos < bytes.len() {
                     if bytes[pos] == b' ' {
                         let segment = " ";
@@ -937,6 +1020,7 @@ fn segment_events(
                             line_height,
                         });
                         last_item = Some(quick.items.len() - 1);
+                        last_byte = b' ';
                         pos += 1;
                         continue;
                     }
@@ -964,6 +1048,7 @@ fn segment_events(
                         line_height,
                     });
                     last_item = Some(quick.items.len() - 1);
+                    last_byte = bytes[word_start];
                     if has_space {
                         pos += 1;
                     }
@@ -972,51 +1057,63 @@ fn segment_events(
                     if let Some(item) = last_item {
                         quick.items[item].break_after = boundary;
                     }
-                    continue;
-                }
-                quick.items.truncate(items_start);
-                breaks.clear();
-                line_break_opportunities_configured(source, true, cfg, breaks);
-                breaks.push(BreakOpportunity::new(
-                    u32::try_from(source.len()).unwrap_or(u32::MAX),
-                    false,
-                ));
-                let last_break = breaks.len() - 1;
-                let mut start = 0usize;
-                for (br_index, br) in breaks.iter().copied().enumerate() {
-                    let end = usize::try_from(br.byte_offset).unwrap_or(source.len());
-                    if end < start || end > source.len() {
-                        continue;
+                } else {
+                    quick.items.truncate(items_start);
+                    breaks.clear();
+                    line_break_opportunities_configured(source, true, cfg, breaks);
+                    breaks.push(BreakOpportunity::new(
+                        u32::try_from(source.len()).unwrap_or(u32::MAX),
+                        false,
+                    ));
+                    let last_break = breaks.len() - 1;
+                    let mut segment_start = 0usize;
+                    last_byte = bytes[0];
+                    for (br_index, br) in breaks.iter().copied().enumerate() {
+                        let end = usize::try_from(br.byte_offset).unwrap_or(source.len());
+                        if end < segment_start || end > source.len() {
+                            continue;
+                        }
+                        let segment = &source[segment_start..end];
+                        if !segment.is_empty() {
+                            let break_after = if br_index == last_break {
+                                boundary
+                            } else {
+                                true
+                            };
+                            let (width, trailing, over, under, line_height) =
+                                measure_segment(quick, text, boxes, style_id, qs, segment);
+                            let visible = segment
+                                .bytes()
+                                .any(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'));
+                            quick.items.push(QItem {
+                                kind: Kind::Text,
+                                width,
+                                trailing,
+                                visible,
+                                break_after,
+                                base,
+                                over,
+                                under,
+                                line_height,
+                            });
+                            last_byte = segment.as_bytes()[0];
+                        }
+                        segment_start = end;
                     }
-                    let segment = &source[start..end];
-                    if !segment.is_empty() {
-                        let break_after = if br_index == last_break {
-                            boundary
-                        } else {
-                            true
-                        };
-                        let (width, trailing, over, under, line_height) =
-                            measure_segment(quick, text, boxes, style_id, qs, segment);
-                        let visible = segment
-                            .bytes()
-                            .any(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'));
-                        quick.items.push(QItem {
-                            kind: Kind::Text,
-                            width,
-                            trailing,
-                            visible,
-                            break_after,
-                            base,
-                            over,
-                            under,
-                            line_height,
-                        });
-                    }
-                    start = end;
                 }
+                let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs, last_byte);
+                prev_text = Some(PrevText {
+                    start: start as u32,
+                    len,
+                    style_id,
+                    font,
+                    weight,
+                });
+                opaque_between = false;
             }
         }
     }
+    Ok(())
 }
 
 fn after_end_edges(items: &[QItem], from: usize) -> (usize, f32) {
@@ -1222,7 +1319,13 @@ pub(super) fn find(
             return None;
         }
     };
-    segment_events(quick, text, boxes, &flow, &events, &mut breaks);
+    if let Err(reason) = segment_events(quick, text, boxes, &flow, &events, &mut breaks) {
+        quick.flow = flow;
+        quick.events = events;
+        quick.breaks = breaks;
+        quick.fail(doc, nodes, reason);
+        return None;
+    }
     quick.flow = flow;
     quick.events = events;
     quick.breaks = breaks;
