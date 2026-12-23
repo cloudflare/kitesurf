@@ -459,12 +459,11 @@ impl Grid {
             let aw = span_size(&cols, self.items[n].x, self.items[n].col.span, cg);
             let prepared = {
                 let c = q.style(n);
-                if rows_are_fixed(&self.items[n], &rtracks)
+                let skip = (rows_are_fixed(&self.items[n], &rtracks)
                     && c.width.is_auto()
-                    && c.height.is_auto()
-                {
-                    None
-                } else if resolve_non_pct(c.height).is_some() && !has_percentage_edges(c) {
+                    && c.height.is_auto())
+                    || (resolve_non_pct(c.height).is_some() && !has_percentage_edges(c));
+                if skip {
                     None
                 } else {
                     let (ii, ib, ml, mr, mt, mb) = item_edges(c, Some(aw), mode, dir);
