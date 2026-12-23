@@ -188,6 +188,16 @@ unsafe impl GlobalAlloc for SwapAlloc {
         }
         if moved.is_null() {
             NULLS.fetch_add(1, Relaxed);
+        } else if moved == ptr {
+            let live = LIVE
+                .load(Relaxed)
+                .wrapping_sub(layout.size())
+                .wrapping_add(new_size);
+            LIVE.store(live, Relaxed);
+            record_peak(live);
+            if REARM.load(Relaxed) {
+                released_budget_slow(live);
+            }
         } else {
             let peak_live = LIVE.load(Relaxed).wrapping_add(new_size);
             record_peak(peak_live);
