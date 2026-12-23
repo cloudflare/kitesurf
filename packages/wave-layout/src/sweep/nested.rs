@@ -177,7 +177,8 @@ fn quirky_cell(doc: &wave_dom::Document, boxes: &crate::box_tree::BoxTree, cell:
     let in_flow = |id: &BoxId| {
         boxes.get(*id).is_some_and(|node| {
             let style = boxes.style_by_id(node.style_id);
-            !crate::fc::flex::helpers::is_oof(style)
+            matches!(node.kind, BoxKind::Block | BoxKind::AnonymousBlock)
+                && !crate::fc::flex::helpers::is_oof(style)
                 && style.float == crate::style_extract::FloatSide::None
         })
     };
