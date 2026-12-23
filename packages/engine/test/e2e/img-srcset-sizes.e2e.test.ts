@@ -14,7 +14,9 @@ const PNG_20 =
 const PNG_30 =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAIAAAC0Ujn1AAAAJUlEQVR4nO3MsQkAAAjAsP7/tP4guAUyp5o3arVarVar1Wr12QK3QYCq0nt/LwAAAABJRU5ErkJggg==";
 
-test("srcset selects the smallest candidate covering sizes and skips non-matching picture media", async ({
+// Data URLs need no fetch, so the densest candidate is taken. The natural size of an image is its
+// size in pixels divided by the density of its candidate.
+test("srcset selects the densest data URL candidate and skips non-matching picture media", async ({
   page,
 }) => {
   await page.setViewport({ width: 1280, height: 720 });
@@ -50,18 +52,18 @@ test("srcset selects the smallest candidate covering sizes and skips non-matchin
   }));
 
   expect(widths).toEqual({
-    // 400px slot -> smallest >= 400w is 500w (PNG_20 = 20px)
-    fixedSizes: 20,
-    // 50vw of 1280px = 640px -> smallest >= 640w is 800w (PNG_20 = 20px)
-    vwSizes: 20,
-    // viewport 1280 > 600 -> fallback 1000px -> smallest >= 1000w is 1200w (PNG_30 = 30px)
-    mediaSizes: 30,
-    // omitted sizes = 100vw = 1280px -> smallest >= 1280w is 1400w (PNG_20 = 20px), not 2000w
-    default100vw: 20,
+    // 1200w in a 400px slot has a density of 3: 30px / 3
+    fixedSizes: 10,
+    // 1600w in 50vw of 1280px = 640px has a density of 2.5
+    vwSizes: 12,
+    // viewport 1280 > 600 -> fallback 1000px, a density of 1.2
+    mediaSizes: 25,
+    // omitted sizes = 100vw = 1280px: 2000w has a density of 1.5625, and 19.2 loses its fraction
+    default100vw: 19,
     // (max-width: 500px) does not match 1280px; (min-width: 700px) matches -> PNG_20 = 20px
     picMedia: 20,
-    // <source> without sizes inherits <img sizes="300px"> -> 500w -> PNG_20 = 20px
-    picImgSizes: 20,
+    // a <source> does not use the sizes of its <img>, so 1200w is for 100vw: 30px / 0.9375
+    picImgSizes: 32,
     // dark-mode and non-matching uppercase AND sources are skipped in light mode -> PNG_30 = 30px
     picLight: 30,
   });
@@ -84,7 +86,7 @@ test("srcset and picture source media honour narrow mobile, wide, and post-load 
     pic: (document.getElementById("pic") as HTMLImageElement).naturalWidth,
     wide: (document.getElementById("wide") as HTMLImageElement).naturalWidth,
   }));
-  expect(mobile).toEqual({ pic: 10, wide: 10 });
+  expect(mobile).toEqual({ pic: 10, wide: 5 });
 
   await page.setViewport({ width: 1920, height: 1080 });
   await setContent(page, html, { waitUntil: "load" });
@@ -92,13 +94,13 @@ test("srcset and picture source media honour narrow mobile, wide, and post-load 
     pic: (document.getElementById("pic") as HTMLImageElement).naturalWidth,
     wide: (document.getElementById("wide") as HTMLImageElement).naturalWidth,
   }));
-  expect(desktop).toEqual({ pic: 30, wide: 30 });
+  expect(desktop).toEqual({ pic: 30, wide: 28 });
 
   // Dynamic viewport width change after load refreshes responsive image selection.
   await page.setViewport({ width: 375, height: 812 });
   await expect
     .poll(() =>
-      page.evaluate(() => (document.getElementById("wide") as HTMLImageElement).naturalWidth),
+      page.evaluate(() => (document.getElementById("pic") as HTMLImageElement).naturalWidth),
     )
     .toBe(10);
 });

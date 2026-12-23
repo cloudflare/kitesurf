@@ -51,9 +51,10 @@ test("form controls keep their default styles and natural sizes", async ({ page 
   expect(result.borderTopWidth).toBe("2px");
   expect(result.borderTopStyle).toBe("inset");
   expect(result.borderTopColor).toBe("rgb(118, 118, 118)");
-  expect(result.boxSizing).toBe("content-box");
+  // The page has no doctype, and a text field has other box sizing in quirks mode.
+  expect(result.boxSizing).toBe("border-box");
   expect(result.backgroundColor).toBe("rgb(255, 255, 255)");
-  expect(result.text).toEqual([157, 24]);
+  expect(result.text).toEqual([156, 24]);
   expect(result.ta).toEqual([182, 42]);
   expect(result.cb).toEqual([13, 13]);
   expect(result.cbMargin).toEqual(["3px", "3px", "3px", "4px"]);

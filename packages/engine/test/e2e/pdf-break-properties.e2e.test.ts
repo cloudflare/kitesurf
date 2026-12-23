@@ -62,21 +62,21 @@ test("break-before:page forces one PDF page per section", async ({ page }) => {
   expect(pages).toHaveLength(3);
   for (const p of pages) expect([p.widthPt, p.heightPt]).toEqual([612, 792]);
   // Section one starts at the top of page 1; a forced break separates the sections.
-  expect(pages[0].firstText).toEqual({ x: 0, y: 17 });
-  expect(pages[0].text).toContain("one");
-  expect(pages[0].text).not.toContain("two");
-  expect(pages[0].text).not.toContain("three");
-  expect(pages[0].text).not.toContain("keep-together");
-  expect(pages[1].text).toContain("two");
-  expect(pages[1].text).not.toContain("one");
-  expect(pages[1].text).not.toContain("three");
-  expect(pages[1].text).not.toContain("keep-together");
-  expect(pages[2].text).toContain("three");
-  expect(pages[2].text).toContain("keep-together");
-  expect(pages[2].text).not.toContain("one");
-  expect(pages[2].text).not.toContain("two");
+  expect(pages[0]?.firstText).toEqual({ x: 0, y: 17 });
+  expect(pages[0]?.text).toContain("one");
+  expect(pages[0]?.text).not.toContain("two");
+  expect(pages[0]?.text).not.toContain("three");
+  expect(pages[0]?.text).not.toContain("keep-together");
+  expect(pages[1]?.text).toContain("two");
+  expect(pages[1]?.text).not.toContain("one");
+  expect(pages[1]?.text).not.toContain("three");
+  expect(pages[1]?.text).not.toContain("keep-together");
+  expect(pages[2]?.text).toContain("three");
+  expect(pages[2]?.text).toContain("keep-together");
+  expect(pages[2]?.text).not.toContain("one");
+  expect(pages[2]?.text).not.toContain("two");
   // break-inside:avoid kept the 300px block whole at the top of its own page area.
-  expect(pages[2].firstText).toEqual({ x: 0, y: 17 });
+  expect(pages[2]?.firstText).toEqual({ x: 0, y: 17 });
 }, 120_000);
 
 test("break-inside:avoid moves blocks the heuristic would cut", async ({ page }) => {
@@ -100,13 +100,13 @@ test("break-inside:avoid moves blocks the heuristic would cut", async ({ page })
   expect(printed.pages).toBe(3);
   expect(pages).toHaveLength(3);
   for (const p of pages) expect([p.widthPt, p.heightPt]).toEqual([612, 792]);
-  expect(pages[0].text).toContain("pad");
-  expect(pages[0].text).not.toContain("keep-one");
-  expect(pages[0].text).not.toContain("keep-two");
-  expect(pages[1].text).toContain("keep-one");
-  expect(pages[1].text).not.toContain("keep-two");
-  expect(pages[2].text).toContain("keep-two");
+  expect(pages[0]?.text).toContain("pad");
+  expect(pages[0]?.text).not.toContain("keep-one");
+  expect(pages[0]?.text).not.toContain("keep-two");
+  expect(pages[1]?.text).toContain("keep-one");
+  expect(pages[1]?.text).not.toContain("keep-two");
+  expect(pages[2]?.text).toContain("keep-two");
   // Each keep block starts at the top of its own page, 17px to the first baseline.
-  expect(pages[1].firstText).toEqual({ x: 0, y: 17 });
-  expect(pages[2].firstText).toEqual({ x: 0, y: 17 });
+  expect(pages[1]?.firstText).toEqual({ x: 0, y: 17 });
+  expect(pages[2]?.firstText).toEqual({ x: 0, y: 17 });
 }, 120_000);
