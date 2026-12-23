@@ -2153,6 +2153,15 @@ fn box_kind_for_element(
     BoxKind::from_display(display)
 }
 
+/// The box of an element with `display: inline`. Controls and fieldsets are never cut into lines.
+fn inline_display_of(el: &ElementData) -> DisplayMode {
+    match &*el.local_name {
+        "button" | "fieldset" | "meter" | "progress" => DisplayMode::InlineBlock,
+        "legend" => DisplayMode::Block,
+        _ => DisplayMode::Inline,
+    }
+}
+
 /// Whether the children of an element are only for browsers that do not know it.
 fn shows_no_children(el: &ElementData) -> bool {
     el.ns.is_html()
@@ -2776,6 +2785,9 @@ fn element_box_style(
             BoxOrient::Vertical => FlexDirection::Column,
             _ => FlexDirection::Row,
         };
+    }
+    if style.display == DisplayMode::Inline && el.ns.is_html() {
+        style.display = inline_display_of(el);
     }
     // A button that is not a flex or grid container centres its content in the block axis.
     let flows = !matches!(
