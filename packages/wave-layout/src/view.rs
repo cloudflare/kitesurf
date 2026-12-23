@@ -2,32 +2,114 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use smallvec::SmallVec;
 use wave_dom::NodeId;
 
-use crate::fragment::FragmentTree;
-use crate::geometry::PhysicalRect;
+use crate::box_tree::BoxTree;
+use crate::fragment::{FragmentTree, LineItem};
+use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
+use crate::query::{self, ScrollState};
+use crate::round_grid::RoundBackup;
 use crate::{FragmentId, LayoutEngine};
 
 #[derive(Clone, Copy)]
 pub struct LayoutView<'a> {
     fragments: &'a FragmentTree,
+    boxes: &'a BoxTree,
+    round_backup: &'a RoundBackup,
+    scroll: &'a ScrollState,
 }
 
 #[derive(Clone, Copy)]
 pub struct Piece(FragmentId);
 
+#[derive(Clone, Copy)]
 pub struct Rounded(pub PhysicalRect);
+
+#[derive(Clone, Copy)]
 pub struct Exact(pub PhysicalRect);
+
+#[derive(Clone, Copy)]
+pub struct Edges {
+    pub border: PhysicalEdges,
+    pub padding: PhysicalEdges,
+}
+
+#[derive(Clone, Copy)]
+pub struct Line<'a> {
+    rect: PhysicalRect,
+    items: &'a [LineItem],
+}
+
+#[derive(Clone, Copy)]
+pub enum ViewItem {
+    TextRun {
+        node: Option<NodeId>,
+        x: f32,
+        y: f32,
+        width: f32,
+        vertical: bool,
+    },
+    Decoration {
+        node: Option<NodeId>,
+        rect: PhysicalRect,
+    },
+    Atomic {
+        piece: Piece,
+        x: f32,
+        y: f32,
+    },
+}
+
+impl<'a> Line<'a> {
+    #[inline]
+    pub fn rect(self) -> PhysicalRect {
+        self.rect
+    }
+
+    #[inline]
+    pub fn items(self) -> impl Iterator<Item = ViewItem> + 'a {
+        self.items.iter().map(|item| match item {
+            LineItem::TextRun {
+                node_id,
+                x,
+                y,
+                width,
+                is_vertical,
+                ..
+            } => ViewItem::TextRun {
+                node: *node_id,
+                x: *x,
+                y: *y,
+                width: *width,
+                vertical: *is_vertical,
+            },
+            LineItem::InlineBoxDecoration { node_id, rect, .. } => ViewItem::Decoration {
+                node: *node_id,
+                rect: *rect,
+            },
+            LineItem::AtomicBox { fragment_id, x, y } => ViewItem::Atomic {
+                piece: Piece(*fragment_id),
+                x: *x,
+                y: *y,
+            },
+        })
+    }
+}
 
 impl LayoutEngine {
     pub fn view(&self) -> LayoutView<'_> {
         LayoutView {
             fragments: self.fragments(),
+            boxes: self.boxes(),
+            round_backup: &self.round_backup,
+            scroll: self.scroll(),
         }
     }
 }
 
 impl<'a> LayoutView<'a> {
+    #[inline]
     pub fn own_pieces(self, node: NodeId) -> impl Iterator<Item = Piece> + 'a {
         self.fragments
             .fragments_for_node(node)
@@ -36,29 +118,176 @@ impl<'a> LayoutView<'a> {
             .map(Piece)
     }
 
+    #[inline]
     pub fn inline_pieces(self, node: NodeId) -> impl Iterator<Item = Piece> + 'a {
         self.fragments.inline_fragments_for_node(node).map(Piece)
     }
 
+    #[inline]
     pub fn pieces(self, node: NodeId) -> impl Iterator<Item = Piece> + 'a {
         self.own_pieces(node).chain(self.inline_pieces(node))
     }
 
+    #[inline]
     pub fn first_piece(self, node: NodeId) -> Option<Piece> {
         self.own_pieces(node)
             .next()
             .or_else(|| self.fragments.inline_fragment_for_node(node).map(Piece))
     }
 
+    #[inline]
     pub fn has_split_parts(self, node: NodeId) -> bool {
         !self.fragments.split_parts(node).is_empty()
     }
 
+    #[inline]
     pub fn is_stand_in(self, piece: Piece) -> bool {
         self.fragments.stand_in_owner(piece.0).is_some()
     }
 
+    #[inline]
+    pub fn parent(self, piece: Piece) -> Option<Piece> {
+        self.fragments.get(piece.0)?.parent.map(Piece)
+    }
+
+    #[inline]
+    pub fn children(self, piece: Piece) -> impl Iterator<Item = Piece> + 'a {
+        self.fragments.children(piece.0).map(Piece)
+    }
+
+    #[inline]
+    pub fn node(self, piece: Piece) -> Option<NodeId> {
+        self.fragments.get(piece.0)?.node_id
+    }
+
+    #[inline]
     pub fn border_box(self, piece: Piece) -> Option<Rounded> {
         Some(Rounded(self.fragments.get(piece.0)?.border_rect))
+    }
+
+    #[inline]
+    pub fn border_box_exact(self, piece: Piece) -> Option<Exact> {
+        let fragment = self.fragments.get(piece.0)?;
+        let rect = self
+            .round_backup
+            .unrounded_rect(piece.0)
+            .unwrap_or(fragment.border_rect);
+        Some(Exact(rect))
+    }
+
+    #[inline]
+    pub fn content_box(self, piece: Piece) -> Option<Rounded> {
+        let fragment = self.fragments.get(piece.0)?;
+        Some(Rounded(fragment.content_rect(self.fragments)))
+    }
+
+    #[inline]
+    pub fn edges(self, piece: Piece) -> Option<Edges> {
+        let fragment = self.fragments.get(piece.0)?;
+        Some(Edges {
+            border: fragment.border(self.fragments),
+            padding: fragment.padding(self.fragments),
+        })
+    }
+
+    #[inline]
+    pub fn lines(self, piece: Piece) -> impl Iterator<Item = Line<'a>> + 'a {
+        let lines = match self.fragments.get(piece.0) {
+            Some(fragment) => self.fragments.lines_for(fragment),
+            None => &[],
+        };
+        lines.iter().map(move |line| Line {
+            rect: line.rect,
+            items: self.fragments.line_items(line),
+        })
+    }
+
+    #[inline]
+    pub fn boxes(self) -> &'a BoxTree {
+        self.boxes
+    }
+
+    #[inline]
+    pub fn len(self) -> usize {
+        self.fragments.len()
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.fragments.is_empty()
+    }
+
+    #[inline]
+    pub fn scroll_offset(self, piece: Piece) -> PhysicalPoint {
+        self.scroll.get(piece.0)
+    }
+
+    #[inline]
+    pub fn transform(self, piece: Piece) -> Option<[f32; 6]> {
+        self.fragments.transform(piece.0)
+    }
+
+    #[inline]
+    pub fn line_pieces(self, node: NodeId) -> SmallVec<[Piece; 2]> {
+        query::fragments_with_lines_for(self.fragments, node)
+            .into_iter()
+            .map(Piece)
+            .collect()
+    }
+
+    #[inline]
+    pub fn absolute_border_rect(self, piece: Piece, scroll: &ScrollState) -> Option<PhysicalRect> {
+        query::absolute_border_rect(self.fragments, piece.0, scroll)
+    }
+
+    #[inline]
+    pub fn doc_position(self, piece: Piece) -> Option<PhysicalPoint> {
+        query::doc_position(self.fragments, piece.0)
+    }
+
+    #[inline]
+    pub fn sticky_shift(self, piece: Piece, scroll: &ScrollState) -> PhysicalPoint {
+        let mut shift = PhysicalPoint::default();
+        let chain = query::sticky_chain(self.fragments, piece.0, scroll);
+        for (_, offset) in chain.into_iter().rev() {
+            shift.x += offset.x;
+            shift.y += offset.y;
+        }
+        shift
+    }
+
+    #[inline]
+    pub fn composed_transform(self, piece: Piece) -> [f32; 6] {
+        query::composed_transform(self.fragments, piece.0)
+    }
+
+    #[inline]
+    pub fn bounding_client_rect(self, node: NodeId, scroll: &ScrollState) -> Option<PhysicalRect> {
+        query::bounding_client_rect(self.fragments, node, scroll)
+    }
+
+    #[inline]
+    pub fn inline_line_rects(self, node: NodeId, scroll: &ScrollState) -> Vec<PhysicalRect> {
+        query::inline_line_rects(self.fragments, node, scroll)
+    }
+
+    #[inline]
+    pub fn text_node_rect(self, node: NodeId, scroll: &ScrollState) -> Option<PhysicalRect> {
+        query::text_node_rect(self.fragments, node, scroll)
+    }
+
+    #[inline]
+    pub fn split_inline_offset_box(self, node: NodeId) -> Option<PhysicalRect> {
+        query::split_inline_offset_box(self.fragments, node)
+    }
+
+    #[inline]
+    pub fn node_y_ranges(self) -> Vec<(NodeId, f32, f32)> {
+        query::node_y_ranges(self.fragments)
+    }
+
+    #[inline]
+    pub fn resize_observer_boxes(self, node: NodeId) -> Option<[f32; 4]> {
+        query::resize_observer_boxes(self.fragments, node)
     }
 }

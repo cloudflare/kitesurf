@@ -19,11 +19,11 @@ use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use wasm_bindgen::prelude::*;
 use wave_dom::element::ReplacedData;
 use wave_dom::{Document, NodeId, NodeKind};
-use wave_layout::fragment::{FragmentPayload, FragmentTree, LineBox, LineItem};
+use wave_layout::fragment::{FragmentPayload, FragmentTree};
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
-use wave_layout::query;
 use wave_layout::query::ScrollState;
 use wave_layout::style_extract::{extract_box_style, LengthPctAuto};
+use wave_layout::view::{LayoutView, Line, Piece, Rounded, ViewItem};
 use wave_layout::FragmentId;
 
 use crate::layout::scroll::{
@@ -190,36 +190,31 @@ fn generates_own_box(doc: &Document, node: NodeId) -> bool {
 }
 
 pub(crate) fn composed_transform_for_node(doc: &WaveDoc, node_id: NodeId) -> Option<(Affine, f64)> {
-    let tree = doc.layout.fragments();
-    let frag_id = tree
-        .fragments_for_node(node_id)
-        .first()
-        .copied()
-        .or_else(|| tree.inline_fragment_for_node(node_id))?;
-    let mut cur = Some(frag_id);
+    let view = doc.layout.view();
+    let piece = view.first_piece(node_id)?;
+    let mut cur = Some(piece);
     let mut has_transform = false;
-    while let Some(id) = cur {
-        if tree.transform(id).is_some() {
+    while let Some(piece) = cur {
+        if view.transform(piece).is_some() {
             has_transform = true;
             break;
         }
-        cur = tree.get(id).and_then(|fragment| fragment.parent);
+        cur = view.parent(piece);
     }
     if !has_transform {
         return None;
     }
-    let matrix = query::composed_transform(tree, frag_id);
+    let matrix = view.composed_transform(piece);
     Some((Affine::new(matrix.map(f64::from)), 1.0))
 }
 
 pub(crate) fn doc_position(doc: &WaveDoc, node: NodeId) -> PhysicalPoint {
     let page = page_scroll(doc);
-    let Some(frag_id) = node_fragment(doc, node) else {
+    let view = doc.layout.view();
+    let Some(piece) = view.first_piece(node) else {
         return PhysicalPoint::default();
     };
-    let Some(rect) =
-        query::absolute_border_rect(doc.layout.fragments(), frag_id, doc.layout.scroll())
-    else {
+    let Some(rect) = view.absolute_border_rect(piece, doc.layout.scroll()) else {
         return PhysicalPoint::default();
     };
     PhysicalPoint {
@@ -244,7 +239,7 @@ pub(crate) fn text_node_rect(doc: &WaveDoc, node: NodeId) -> Option<Rect> {
 
 fn text_node_rect_with_scroll(doc: &WaveDoc, node: NodeId, scroll: &ScrollState) -> Option<Rect> {
     let page = page_scroll(doc);
-    let rect = query::text_node_rect(doc.layout.fragments(), node, scroll)?;
+    let rect = doc.layout.view().text_node_rect(node, scroll)?;
     Some(rect_from_viewport(rect, page))
 }
 
@@ -258,7 +253,7 @@ pub(crate) fn client_rects(doc: &WaveDoc, node: NodeId) -> Vec<Rect> {
 }
 
 pub(crate) fn node_y_ranges(doc: &WaveDoc) -> Vec<(NodeId, f32, f32)> {
-    query::node_y_ranges(doc.layout.fragments())
+    doc.layout.view().node_y_ranges()
 }
 
 fn physical_rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
@@ -343,11 +338,11 @@ pub(super) fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
 /// to build its value with.
 pub(crate) fn content_rects(doc: &mut WaveDoc, node: NodeId) -> Vec<Rect> {
     ensure_node_inline_shaped(doc, node);
-    let tree = doc.layout.fragments();
-    if has_sized_box(doc.layout.view(), node) {
+    let view = doc.layout.view();
+    if has_sized_box(view, node) {
         return vec![bounding_rect_for_node(doc, node)];
     }
-    let lines = query::inline_line_rects(tree, node, doc.layout.scroll());
+    let lines = view.inline_line_rects(node, doc.layout.scroll());
     if lines.is_empty() {
         return vec![bounding_rect_for_node(doc, node)];
     }
@@ -365,7 +360,7 @@ pub(crate) fn bounding_rect_for_node_with_scroll(
     node: NodeId,
     scroll: &ScrollState,
 ) -> Rect {
-    let tree = doc.layout.fragments();
+    let view = doc.layout.view();
     let page = page_scroll(doc);
     let Some(links) = doc.links(node) else {
         return Rect::ZERO;
@@ -397,11 +392,11 @@ pub(crate) fn bounding_rect_for_node_with_scroll(
             return rect_from_viewport(end, page);
         }
     }
-    let base = query::bounding_client_rect(tree, node, scroll);
+    let base = view.bounding_client_rect(node, scroll);
     if let Some(rect) = base {
         return rect_from_viewport(rect, page);
     }
-    if let Some(union) = union_physical(query::inline_line_rects(tree, node, scroll).into_iter()) {
+    if let Some(union) = union_physical(view.inline_line_rects(node, scroll).into_iter()) {
         return rect_from_viewport(union, page);
     }
     if let Some(origin) = phantom_inline_origin(doc, node) {
@@ -435,95 +430,90 @@ fn phantom_inline_origin(doc: &WaveDoc, node: NodeId) -> Option<PhysicalPoint> {
         is_html(id) && (is_inline || is_display_contents(&doc.dom, id))
     };
     let mut parent = flat_tree_parent(&doc.dom, node)?;
-    while node_fragment(doc, parent).is_none() && is_boxless(parent) {
+    while doc.layout.view().first_piece(parent).is_none() && is_boxless(parent) {
         parent = flat_tree_parent(&doc.dom, parent)?;
     }
-    let tree = doc.layout.fragments();
-    let frag_id = node_fragment(doc, parent)?;
-    let fragment = tree.get(frag_id)?;
-    let origin = layout_origin_untransformed(tree, frag_id)?;
-    for line in tree.lines_for(fragment) {
-        if tree.line_items(line).is_empty() {
+    let view = doc.layout.view();
+    let piece = view.first_piece(parent)?;
+    let origin = layout_origin_untransformed(view, piece)?;
+    for line in view.lines(piece) {
+        if line.items().next().is_none() {
+            let rect = line.rect();
             return Some(PhysicalPoint {
-                x: origin.x + line.rect.x,
-                y: origin.y + line.rect.y,
+                x: origin.x + rect.x,
+                y: origin.y + rect.y,
             });
         }
     }
-    if tree.lines_for(fragment).is_empty() {
-        let border = fragment.border(tree);
-        let padding = fragment.padding(tree);
+    if view.lines(piece).next().is_none() {
+        let edges = view.edges(piece)?;
         return Some(PhysicalPoint {
-            x: origin.x + border.left + padding.left,
-            y: origin.y + border.top + padding.top,
+            x: origin.x + edges.border.left + edges.padding.left,
+            y: origin.y + edges.border.top + edges.padding.top,
         });
     }
     None
 }
 
-fn layout_origin_untransformed(tree: &FragmentTree, frag_id: FragmentId) -> Option<PhysicalPoint> {
+fn layout_origin_untransformed(view: LayoutView<'_>, piece: Piece) -> Option<PhysicalPoint> {
     let mut x = 0.0f32;
     let mut y = 0.0f32;
-    let mut current = Some(frag_id);
+    let mut current = Some(piece);
     // A valid parent chain can't visit more fragments than the arena holds.
     // Bound the walk without allocating a visited set for every offset read.
-    let mut remaining = tree.len();
-    while let Some(id) = current {
+    let mut remaining = view.len();
+    while let Some(piece) = current {
         remaining = remaining.checked_sub(1)?;
-        let fragment = tree.get(id)?;
-        x += fragment.border_rect.x;
-        y += fragment.border_rect.y;
-        current = fragment.parent;
+        let Rounded(rect) = view.border_box(piece)?;
+        x += rect.x;
+        y += rect.y;
+        current = view.parent(piece);
     }
     Some(PhysicalPoint { x, y })
 }
 
 fn inline_line_rect_local(
-    tree: &FragmentTree,
+    view: LayoutView<'_>,
     node: NodeId,
-    line: &LineBox,
+    line: Line<'_>,
 ) -> Option<PhysicalRect> {
-    let items = tree.line_items(line);
+    let line_rect = line.rect();
     let mut bounds = None;
     // Inline decorations already carry the span's border box. Overlapping text
     // can belong to another element and its line height can exceed that box.
     let run_rect = |x, y, advance, vertical| {
         if vertical {
-            physical_rect(x, y, line.rect.width, advance)
+            physical_rect(x, y, line_rect.width, advance)
         } else {
-            physical_rect(x, y, advance, line.rect.height)
+            physical_rect(x, y, advance, line_rect.height)
         }
     };
-    for item in items {
+    for item in line.items() {
         match item {
-            LineItem::TextRun {
-                node_id: Some(nid),
+            ViewItem::TextRun {
+                node: Some(nid),
                 x,
                 y,
                 width,
-                is_vertical,
-                ..
-            } if *nid == node => {
-                let rect = run_rect(*x, *y, *width, *is_vertical);
+                vertical,
+            } if nid == node => {
+                let rect = run_rect(x, y, width, vertical);
                 bounds = union_physical(bounds.into_iter().chain([rect]));
             }
-            LineItem::InlineBoxDecoration {
-                node_id: Some(nid),
+            ViewItem::Decoration {
+                node: Some(nid),
                 rect: local,
-                ..
-            } if *nid == node => {
-                bounds = union_physical(bounds.into_iter().chain([*local]));
+            } if nid == node => {
+                bounds = union_physical(bounds.into_iter().chain([local]));
             }
-            LineItem::AtomicBox { fragment_id, x, y }
-                if tree.get(*fragment_id).and_then(|f| f.node_id) == Some(node) =>
-            {
-                let (width, height) = tree
-                    .get(*fragment_id)
-                    .map_or((0.0, 0.0), |f| (f.border_rect.width, f.border_rect.height));
+            ViewItem::Atomic { piece, x, y } if view.node(piece) == Some(node) => {
+                let (width, height) = view
+                    .border_box(piece)
+                    .map_or((0.0, 0.0), |Rounded(rect)| (rect.width, rect.height));
                 bounds = union_physical(
                     bounds
                         .into_iter()
-                        .chain([physical_rect(*x, *y, width, height)]),
+                        .chain([physical_rect(x, y, width, height)]),
                 );
             }
             _ => {}
@@ -533,20 +523,17 @@ fn inline_line_rect_local(
 }
 
 fn untransformed_inline_rects(doc: &WaveDoc, node: NodeId) -> Vec<PhysicalRect> {
-    let tree = doc.layout.fragments();
+    let view = doc.layout.view();
     let scroll = doc.layout.scroll();
     let mut out = Vec::new();
-    for frag_id in query::fragments_with_lines_for(tree, node) {
-        let Some(fragment) = tree.get(frag_id) else {
+    for piece in view.line_pieces(node) {
+        let Some(origin) = layout_origin_untransformed(view, piece) else {
             continue;
         };
-        let Some(origin) = layout_origin_untransformed(tree, frag_id) else {
-            continue;
-        };
-        let shift = sticky_shift_for(tree, frag_id, scroll);
+        let shift = sticky_shift_for(view, piece, scroll);
         let (ox, oy) = (origin.x + shift.x, origin.y + shift.y);
-        for line in tree.lines_for(fragment) {
-            if let Some(local) = inline_line_rect_local(tree, node, line) {
+        for line in view.lines(piece) {
+            if let Some(local) = inline_line_rect_local(view, node, line) {
                 out.push(physical_rect(
                     ox + local.x,
                     oy + local.y,
@@ -712,15 +699,15 @@ fn svg_descendant_rect_for_node(
     }
     let host = svg_host_of(doc, node_id)?;
     let tree = doc.svgs.tree(host)?;
-    let fragments = doc.layout.fragments();
-    let host_frag = node_fragment(doc, host)?;
-    let host_fragment = fragments.get(host_frag)?;
-    if host_fragment.border_rect.width <= 0.0 || host_fragment.border_rect.height <= 0.0 {
+    let view = doc.layout.view();
+    let host_piece = view.first_piece(host)?;
+    let Rounded(host_rect) = view.border_box(host_piece)?;
+    if host_rect.width <= 0.0 || host_rect.height <= 0.0 {
         return None;
     }
-    let content = host_fragment.content_rect(fragments);
-    let border = host_fragment.border(fragments);
-    let padding = host_fragment.padding(fragments);
+    let Rounded(content) = view.content_box(host_piece)?;
+    let edges = view.edges(host_piece)?;
+    let (border, padding) = (edges.border, edges.padding);
     let bbox = match svg_node_bbox(doc, tree, host, node_id, 0, clipped) {
         Some(bbox) => bbox,
         None if &*element.local_name == "svg" => {
@@ -773,7 +760,7 @@ fn svg_descendant_rect_for_node(
             scale,
         )
     };
-    let origin = query::doc_position(fragments, host_frag).unwrap_or_default();
+    let origin = view.doc_position(host_piece).unwrap_or_default();
     let origin_x = origin.x + border.left + padding.left + fit_x;
     let origin_y = origin.y + border.top + padding.top + fit_y;
     let x0 = origin_x + bbox.x() * scale_x;
@@ -781,7 +768,7 @@ fn svg_descendant_rect_for_node(
     let x1 = x0 + bbox.width() * scale_x;
     let y1 = y0 + bbox.height() * scale_y;
     let (x0, y0, x1, y1) = if transformed {
-        let matrix = query::composed_transform(fragments, host_frag);
+        let matrix = view.composed_transform(host_piece);
         let affine = Affine::new(matrix.map(f64::from));
         let local = kurbo::Rect::new(
             (x0 - origin.x) as f64,
@@ -803,17 +790,17 @@ fn svg_descendant_rect_for_node(
 }
 
 fn node_padding(doc: &WaveDoc, node: NodeId) -> PhysicalEdges {
-    let tree = doc.layout.fragments();
-    node_fragment(doc, node)
-        .and_then(|id| tree.get(id))
-        .map_or_else(PhysicalEdges::default, |fragment| fragment.padding(tree))
+    let view = doc.layout.view();
+    view.first_piece(node)
+        .and_then(|piece| view.edges(piece))
+        .map_or_else(PhysicalEdges::default, |edges| edges.padding)
 }
 
 fn node_border(doc: &WaveDoc, node: NodeId) -> PhysicalEdges {
-    let tree = doc.layout.fragments();
-    node_fragment(doc, node)
-        .and_then(|id| tree.get(id))
-        .map_or_else(PhysicalEdges::default, |fragment| fragment.border(tree))
+    let view = doc.layout.view();
+    view.first_piece(node)
+        .and_then(|piece| view.edges(piece))
+        .map_or_else(PhysicalEdges::default, |edges| edges.border)
 }
 
 fn rect_edges(rect: &Rect) -> [f32; 4] {
@@ -1042,31 +1029,21 @@ fn is_table_root(doc: &Document, node: NodeId) -> bool {
         .is_some_and(|styles| (*styles.get_display()).inside() == DisplayInside::Table)
 }
 
-fn sticky_shift_for(
-    tree: &FragmentTree,
-    frag_id: FragmentId,
-    scroll: &ScrollState,
-) -> PhysicalPoint {
-    let mut shift = PhysicalPoint::default();
-    let chain = query::sticky_chain(tree, frag_id, scroll);
-    for (_, offset) in chain.into_iter().rev() {
-        shift.x += offset.x;
-        shift.y += offset.y;
-    }
-    shift
+fn sticky_shift_for(view: LayoutView<'_>, piece: Piece, scroll: &ScrollState) -> PhysicalPoint {
+    view.sticky_shift(piece, scroll)
 }
 
 fn node_box_geometry(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32, f32, f32)> {
-    let tree = doc.layout.fragments();
+    let view = doc.layout.view();
     let scroll = doc.layout.scroll();
-    if let Some(&frag_id) = tree.fragments_for_node(node).first() {
-        if let Some(fragment) = tree.get(frag_id) {
-            let mut origin = layout_origin_untransformed(tree, frag_id).unwrap_or_default();
-            let shift = sticky_shift_for(tree, frag_id, scroll);
+    if let Some(piece) = view.own_pieces(node).next() {
+        if let Some(Rounded(rect)) = view.border_box(piece) {
+            let mut origin = layout_origin_untransformed(view, piece).unwrap_or_default();
+            let shift = sticky_shift_for(view, piece, scroll);
             origin.x += shift.x;
             origin.y += shift.y;
-            let width = fragment.border_rect.width;
-            let height = fragment.border_rect.height;
+            let width = rect.width;
+            let height = rect.height;
             return Some((origin.x, origin.y, width, height));
         }
     }
@@ -1075,7 +1052,7 @@ fn node_box_geometry(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32, f32, f32)
         .is_some_and(|links| links.kind == NodeKind::Text)
     {
         let page = page_scroll(doc);
-        let rects = query::text_node_rect(tree, node, scroll);
+        let rects = view.text_node_rect(node, scroll);
         let union = union_physical(rects.into_iter())?;
         return Some((
             union.x + page.x,
@@ -1084,7 +1061,7 @@ fn node_box_geometry(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32, f32, f32)
             union.height,
         ));
     }
-    if let Some(bounds) = query::split_inline_offset_box(tree, node) {
+    if let Some(bounds) = view.split_inline_offset_box(node) {
         return Some((bounds.x, bounds.y, bounds.width, bounds.height));
     }
     if let Some(union) = union_physical(untransformed_inline_rects(doc, node).into_iter()) {
@@ -1361,7 +1338,7 @@ impl DomHandle {
             if !generates_box(&doc.dom, internal_id) {
                 return Some(vec![0.0; 4]);
             }
-            let boxes = query::resize_observer_boxes(doc.layout.fragments(), internal_id);
+            let boxes = doc.layout.view().resize_observer_boxes(internal_id);
             Some(match boxes {
                 Some([cw, ch, bw, bh]) => vec![cw, ch, bw, bh],
                 None => vec![0.0; 4],
