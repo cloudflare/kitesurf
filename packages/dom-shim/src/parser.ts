@@ -724,19 +724,22 @@ abstract class ParsedTreeNode extends KsEventTarget {
   // The same list each time, as the page's nodes have it.
   // A sanitizer takes a second one for a sign of a shadowed member.
   get childNodes(): ParsedCollection {
-    const known = nodeListCache.get(this);
+    const known = nodeListCache.get(this)?.deref();
     if (known) return asParsed(known);
     const read = () => childNodesOf(this);
-    const list = makeNodeList(() => asNodes(listed(this, read, () => this.childNodes)));
-    nodeListCache.set(this, list);
+    const list = makeNodeList(() => asNodes(listed(this, read, () => this.childNodes)), this);
+    nodeListCache.set(this, new WeakRef(list));
     return asParsed(list);
   }
   get children(): ParsedCollection {
-    const known = childrenCache.get(this);
+    const known = childrenCache.get(this)?.deref();
     if (known) return asParsed(known);
     const read = () => childElementsOf(this);
-    const list = makeTreeCollection(() => asElements(listed(this, read, () => this.children)));
-    childrenCache.set(this, list);
+    const list = makeTreeCollection(
+      () => asElements(listed(this, read, () => this.children)),
+      this,
+    );
+    childrenCache.set(this, new WeakRef(list));
     return asParsed(list);
   }
   get baseURI(): string {

@@ -91,6 +91,8 @@ import {
   attributesCache,
   childrenCache,
   nodeListCache,
+  pinnedChildren,
+  pinnedNodeLists,
   nodeListSources,
   parsedHandle,
   parsedHandleExactNames,
@@ -483,10 +485,10 @@ function wrapperFrom(id: number, forward: boolean): NodeBase | null {
 // The live child list of a NodeBase. Elements build it here, not through `childNodes`, so a
 // page that patches that getter cannot change firstChild or sibling reads (as in browsers).
 function ownChildNodes(node: NodeBase): NodeListCls<NodeBase> {
-  const cached = nodeListCache.get(node);
+  const cached = nodeListCache.get(node)?.deref();
   if (cached) return cached;
-  const list = makeNodeList(node._id);
-  nodeListCache.set(node, list);
+  const list = makeNodeList(node._id, node);
+  nodeListCache.set(node, new WeakRef(list));
   return list;
 }
 
@@ -705,7 +707,13 @@ export function rebindWrapper(
     weakAdoptedWrappers.delete(sourceId);
   }
   wrapper._id = newId;
-  for (const lists of [nodeListCache, childrenCache, attributesCache]) {
+  for (const lists of [
+    nodeListCache,
+    childrenCache,
+    attributesCache,
+    pinnedNodeLists,
+    pinnedChildren,
+  ]) {
     lists.delete(wrapper);
     lists.delete(behind);
   }
@@ -779,7 +787,15 @@ export function releaseWrapper(id: number): NodeBase | null {
   templateOfContent.delete(id);
   if (activeElement === wrapper) setActiveElement(null);
   for (const node of [wrapper, formBehindProxy(wrapper)]) {
-    for (const table of [nodeOwnerDoc, nodeListCache, childrenCache]) table.delete(node);
+    for (const table of [
+      nodeOwnerDoc,
+      nodeListCache,
+      childrenCache,
+      pinnedNodeLists,
+      pinnedChildren,
+    ]) {
+      table.delete(node);
+    }
   }
   cache.delete(id);
   weakWrappers.delete(id);

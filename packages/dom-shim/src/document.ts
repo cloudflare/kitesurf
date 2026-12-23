@@ -55,6 +55,7 @@ import {
   stampedPiIds,
   commentData,
   formBehindProxy,
+  childrenCache,
 } from "./registries.js";
 import { getInternalState } from "./internal-state.js";
 import {
@@ -839,7 +840,12 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   // ParentNode mixin members. children is a live HTMLCollection of the
   // element nodes in childNodes.
   get children(): Idl.HTMLCollection {
-    return makeChildrenCollection(this._id);
+    let coll = childrenCache.get(this)?.deref();
+    if (!coll) {
+      coll = makeChildrenCollection(this._id, this);
+      childrenCache.set(this, new WeakRef(coll));
+    }
+    return coll;
   }
   get firstElementChild(): Idl.Element | null {
     const docEl = this.documentElement;
