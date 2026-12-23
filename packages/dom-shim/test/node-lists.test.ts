@@ -491,9 +491,9 @@ it("select.selectedIndex and value write selectedness in one pass", () => {
   expect(select.selectedIndex).toBe(1);
   expect(select.value).toBe("b");
   expect([state(a), state(b), state(c)]).toEqual([
-    { selected: false, dirty: true },
+    { selected: false, dirty: false },
     { selected: true, dirty: true },
-    { selected: false, dirty: true },
+    { selected: false, dirty: false },
   ]);
   expect(selectClearedWith.get(select)).toBeUndefined();
 
@@ -501,9 +501,9 @@ it("select.selectedIndex and value write selectedness in one pass", () => {
   expect(select.selectedIndex).toBe(-1);
   expect(select.value).toBe("");
   expect([state(a), state(b), state(c)]).toEqual([
+    { selected: false, dirty: false },
     { selected: false, dirty: true },
-    { selected: false, dirty: true },
-    { selected: false, dirty: true },
+    { selected: false, dirty: false },
   ]);
   const cleared = selectClearedWith.get(select);
   expect(cleared?.length).toBe(3);
@@ -514,7 +514,7 @@ it("select.selectedIndex and value write selectedness in one pass", () => {
   expect(select.selectedIndex).toBe(2);
   expect(select.value).toBe("c");
   expect([state(a), state(b), state(c)]).toEqual([
-    { selected: false, dirty: true },
+    { selected: false, dirty: false },
     { selected: false, dirty: true },
     { selected: true, dirty: true },
   ]);
@@ -524,13 +524,17 @@ it("select.selectedIndex and value write selectedness in one pass", () => {
   expect(select.selectedIndex).toBe(-1);
   expect(select.value).toBe("");
   expect([state(a), state(b), state(c)]).toEqual([
-    { selected: false, dirty: true },
+    { selected: false, dirty: false },
     { selected: false, dirty: true },
     { selected: false, dirty: true },
   ]);
   const clearedAgain = selectClearedWith.get(select);
   expect(clearedAgain?.length).toBe(3);
   expect(clearedAgain?.[0]).toBe(a);
+
+  a.setAttribute("selected", "");
+  expect(select.selectedIndex).toBe(0);
+  expect(select.value).toBe("a");
 });
 
 it("option.selected clears siblings and stops at optgroup children", () => {
@@ -554,9 +558,9 @@ it("option.selected clears siblings and stops at optgroup children", () => {
   expect(third.index).toBe(2);
 
   second.selected = true;
-  expect(optionSelected.get(first._id)).toEqual({ selected: false, dirty: true });
+  expect(optionSelected.get(first._id)).toEqual({ selected: false, dirty: false });
   expect(optionSelected.get(second._id)).toEqual({ selected: true, dirty: true });
-  expect(optionSelected.get(third._id)).toEqual({ selected: false, dirty: true });
+  expect(optionSelected.get(third._id)).toEqual({ selected: false, dirty: false });
   expect(select.selectedIndex).toBe(1);
   expect(selectClearedWith.get(select)).toBeUndefined();
 
