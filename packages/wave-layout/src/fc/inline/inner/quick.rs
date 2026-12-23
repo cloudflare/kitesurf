@@ -47,7 +47,7 @@ pub(super) const REASON_NAMES: [&str; REASON_COUNT] = [
 ];
 
 /// One counter per check in `style_reason`, in its order.
-pub(super) const STYLE_CHECKS: usize = 12;
+pub(super) const STYLE_CHECKS: usize = 13;
 pub(super) const STYLE_CHECK_NAMES: [&str; STYLE_CHECKS] = [
     "direction",
     "writingMode",
@@ -61,6 +61,7 @@ pub(super) const STYLE_CHECK_NAMES: [&str; STYLE_CHECKS] = [
     "fontVariantCaps",
     "centralBaseline",
     "textIndent",
+    "lineClamp",
 ];
 
 /// Why the text around a line break in two pieces cannot be shaped apart.
@@ -431,9 +432,13 @@ fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8>
         return fail(fails, 11);
     }
     match style.text_indent {
-        LengthPct::Px(px) if px >= 0.0 => None,
-        _ => fail(fails, 11),
+        LengthPct::Px(px) if px >= 0.0 => {}
+        _ => return fail(fails, 11),
     }
+    if style.line_clamp.is_some() {
+        return fail(fails, 12);
+    }
+    None
 }
 
 fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
