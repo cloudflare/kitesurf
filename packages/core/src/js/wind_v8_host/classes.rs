@@ -36,10 +36,11 @@ impl V8Classes {
             }
         }
         let intrinsics_start = values.len();
-        for (index, value) in intrinsics.iter().enumerate() {
+        for &value in intrinsics {
             if value.is_object() || value.is_function() {
-                positions.set(value, &JsValue::from_f64((values.len() + index) as f64));
+                positions.set(value, &JsValue::from_f64(values.len() as f64));
             }
+            values.push(value.clone());
         }
         Self {
             values,

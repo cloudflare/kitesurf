@@ -60,6 +60,12 @@ pub(crate) fn host_object_for_slot(
     wrapper
 }
 
+// Places in the list of intrinsics that `V8IntrinsicSnapshot::capture` makes.
+const ERROR_SUBCLASS_CTORS: usize = 10;
+const OBJECT_CTOR: usize = 17;
+const ARRAY_CTOR: usize = 18;
+const ERROR_CTOR: usize = 19;
+
 /// The constructor of V8 for one of Wind's, while the page has not replaced the global of that
 /// name. `Function` stays Wind's own, because it compiles code.
 pub(super) fn shared_constructor(vm: &Vm, shared: &SharedRef, value: Value) -> Option<JsValue> {
@@ -71,10 +77,10 @@ pub(super) fn shared_constructor(vm: &Vm, shared: &SharedRef, value: Value) -> O
     }
     let name = vm.atoms.resolve(name)?;
     let index = match name {
-        "Array" => 18,
-        "Object" => 17,
-        "Error" => 19,
-        name => 10 + V8_ERROR_NAMES.iter().position(|known| *known == name)?,
+        "Object" => OBJECT_CTOR,
+        "Array" => ARRAY_CTOR,
+        "Error" => ERROR_CTOR,
+        name => ERROR_SUBCLASS_CTORS + V8_ERROR_NAMES.iter().position(|known| *known == name)?,
     };
     shared.borrow().v8_classes.intrinsic_value(index).cloned()
 }
