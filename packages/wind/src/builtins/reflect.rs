@@ -243,8 +243,8 @@ pub(crate) fn object_get(
     receiver: Value,
 ) -> R<Value> {
     let id = object_id(target)?;
-    if let Some(found) = crate::vm::plain_object::read(vm, id, atom) {
-        return Ok(found.unwrap_or(Value::UNDEFINED));
+    if let Some(found) = crate::vm::plain_object::read_cached(vm, id, atom) {
+        return Ok(found);
     }
     with_roots(vm, |vm| {
         vm.root_temp(target);
@@ -280,8 +280,8 @@ pub(crate) fn object_has(
     atom: Atom,
 ) -> R<bool> {
     let id = object_id(target)?;
-    if let Some(found) = crate::vm::plain_object::read(vm, id, atom) {
-        return Ok(found.is_some());
+    if let Some(found) = crate::vm::plain_object::has_cached(vm, id, atom) {
+        return Ok(found);
     }
     let mut current = Some(id);
     while let Some(obj) = current {

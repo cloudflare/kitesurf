@@ -173,11 +173,11 @@ fn through_proxy(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(Objec
     let raw = vm.heap.header(callee).payload as u32;
     let data = *vm.heap.proxies.get_raw(raw).filter(|data| !data.revoked)?;
     let target = target_of(vm, data.target)?;
-    let trap = plain_object::read(vm, data.handler.as_object()?, Atom::APPLY)?;
+    let trap = plain_object::read_cached(vm, data.handler.as_object()?, Atom::APPLY)?;
     let argc = usize::from(site.argc);
-    let Some(trap) = trap.filter(|trap| !trap.is_nullish()) else {
+    if trap.is_nullish() {
         return Some(enter(vm, target, site, argc));
-    };
+    }
     let trap = target_of(vm, trap)?;
     make_room(vm, site, 3)?;
     let this = site.caller_base + usize::from(site.a) + 1;

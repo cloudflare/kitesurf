@@ -74,6 +74,7 @@ fn the_usual_operands_need_no_call() {
     run(
         &mut engine,
         "var list = [1, 2, 3], words = ['a', 'b'], mixed = [{}, 1], o = { x: 1 }, key = {},
+             p = new Proxy(o, {}), lp = new Proxy(list, {}),
              map = new Map([[1, 2], ['k', 3]]), set = new Set([1]), weak = new WeakMap([[key, 1]]),
              has = Object.prototype.hasOwnProperty, text = 'some text', pair = [3, 4], holes = ['a', 'b', , 'c'],
              steps = (function* () { for (;;) yield 1 })();
@@ -98,6 +99,9 @@ fn the_usual_operands_need_no_call() {
         "weak.set(key, i); weak.get(key); weak.has(o)",
         "Date.now()",
         "Reflect.get(o, 'x') + Reflect.get(o, 'y', key); Reflect.has(o, 'x') && Reflect.has(o, 'y')",
+        "Reflect.get(list, '0') + Reflect.get(list, 'length')",
+        "Reflect.has(list, '0') && Reflect.has(list, 'length')",
+        "Reflect.set(o, 'x', i) && Reflect.set(o, 'x', i, p) && Reflect.set(list, '0', i, lp)",
         "steps.next().value",
     ] {
         run(
@@ -203,8 +207,9 @@ fn reflection_agrees_with_the_functions() {
     let stride = if cfg!(feature = "gc_zeal") { "3" } else { "1" };
     compare(
         &"const trap = () => { throw new RangeError('trap') };
-         const targets = [{ a: 1 }, {}, Object.create({ a: 2 }), Object.create(null), Object.freeze({ a: 5 }),
-             { get a() { return this.v }, v: 3 }, { set a(v) {} }, { 7: 1, [Symbol.iterator]: 4 }, [7], [],
+         const targets = [{ a: 1 }, {}, Object.create({ a: 2 }), Object.create({ a: undefined }),
+             Object.create(null), Object.freeze({ a: 5 }), { get a() { return this.v }, v: 3 },
+             { set a(v) {} }, { 7: 1, [Symbol.iterator]: 4 }, [7], [], [1, , 3], Object.freeze([1, 2]),
              new Proxy({ a: 4 }, {}), new Proxy({}, { get: trap, has: trap }), Object.create(new Proxy({ a: 6 }, {})),
              function f(a) {}, new String('ab'), new Uint8Array(2), /a/g, null, undefined, 5, 'text'];
          const keys = ['a', 'missing', '0', '7', 7, 'length', 'xax'.slice(1, 2), Symbol.iterator, null, undefined,
@@ -215,6 +220,67 @@ fn reflection_agrees_with_the_functions() {
              for (let i = at % STRIDE; i < keys.length; i += STRIDE) {
                  same(f, Reflect, Reflect, [target, keys[i]]);
                  same(f, null, null, [target, keys[i], { v: 6 }]);
+             }
+         })"
+        .replace("STRIDE", stride),
+    );
+}
+
+#[test]
+fn reflect_set_agrees_with_the_function() {
+    let stride = if cfg!(feature = "gc_zeal") { "3" } else { "1" };
+    compare(
+        &"const trap = () => { throw new RangeError('trap') };
+         const base = (target) => typeof target === 'object' && target !== null ? target : {};
+         const targets = [
+             () => ({ a: 1 }), () => ({}), () => Object.create({ a: 2 }), () => Object.create(null),
+             () => Object.freeze({ a: 1 }), () => Object.seal({ a: 1 }), () => Object.preventExtensions({ a: 1 }),
+             () => Object.defineProperty({}, 'r', { value: 1, writable: false }),
+             () => ({ set a(v) { this.seen = v } }),
+             () => Object.create({ set a(v) { this.seen = v } }),
+             () => Object.create({ get a() { return 1 } }),
+             () => [1, 2], () => [1, , 3], () => Object.freeze([1, 2]), () => Object.seal([1, 2]),
+             () => Object.preventExtensions([1, 2]), () => new Proxy({ a: 1 }, {}), () => new Uint8Array(2),
+             () => null, () => 5];
+         const keys = [() => 'a', () => 'b', () => 'r', () => '0', () => '1', () => '5', () => 'length',
+             () => Symbol.iterator, () => ({ toString: () => 'a' }), () => ({ toString: trap })];
+         const receivers = [
+             (target) => target,
+             (target) => new Proxy(base(target), {}),
+             (target) => new Proxy(base(target), { defineProperty: trap }),
+             (target) => new Proxy(base(target), { getOwnPropertyDescriptor: trap }),
+             () => new Proxy({}, {}),
+             () => undefined,
+             () => 5,
+             (target) => { const revoked = Proxy.revocable(base(target), {}); revoked.revoke(); return revoked.proxy }];
+         const state = (target) => {
+             if (typeof target !== 'object' || target === null) return String(target);
+             return Reflect.ownKeys(target).map((key) => {
+                 const desc = Reflect.getOwnPropertyDescriptor(target, key);
+                 if (!desc) return String(key) + ':none';
+                 const flags = [desc.writable ? 1 : 0, desc.enumerable ? 1 : 0, desc.configurable ? 1 : 0].join('');
+                 return String(key) + ':' + (desc.get ? 'get' : show(desc.value, target)) + flags;
+             }).join('|');
+         };
+         const attempt = (f) => { try { return 'ok ' + f() } catch (e) { return 'error ' + e.name } };
+         const check = (makeTarget, makeKey, makeReceiver, count) => {
+             const one = makeTarget(), two = makeTarget();
+             const keyOne = makeKey(), keyTwo = makeKey();
+             const argsOne = count === 2 ? [one, keyOne] : count === 3 ? [one, keyOne, 9]
+                 : [one, keyOne, 9, makeReceiver(one)];
+             const argsTwo = count === 2 ? [two, keyTwo] : count === 3 ? [two, keyTwo, 9]
+                 : [two, keyTwo, 9, makeReceiver(two)];
+             const found = attempt(() => Reflect.set(...argsOne));
+             const expected = attempt(() => Reflect.apply(Reflect.set, Reflect, argsTwo));
+             if (found !== expected || state(one) !== state(two)) {
+                 bad.push('Reflect.set ' + found + ' ' + state(one) + ' != ' + expected + ' ' + state(two));
+             }
+         };
+         targets.forEach((makeTarget, at) => {
+             for (let i = at % STRIDE; i < keys.length; i += STRIDE) {
+                 check(makeTarget, keys[i], receivers[0], 2);
+                 check(makeTarget, keys[i], receivers[0], 3);
+                 for (const receiver of receivers) check(makeTarget, keys[i], receiver, 4);
              }
          })"
         .replace("STRIDE", stride),

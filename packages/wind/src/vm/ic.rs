@@ -22,8 +22,8 @@ mod tests;
 
 use proto_cache::Accessor;
 pub(crate) use proto_cache::{
-    Found, ProtoCache, answered_by_kind, describe, find, inherits_no_index, inherits_no_index_at,
-    lookup, place, watch,
+    Found, ProtoCache, answered_by_kind, describe, find, inherited, inherits_no_index,
+    inherits_no_index_at, lookup, place, watch,
 };
 pub(super) use super::ic_cold::{get_elem_by_name, set_elem_by_name};
 pub(crate) use super::ic_cold::{get_elem_slow, get_prop_ic, read_prop_ic, set_elem_slow, set_prop_ic};
