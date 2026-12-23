@@ -130,12 +130,15 @@ impl Sweep<'_, '_> {
         .max(min_w);
         let available = (inline - ms - me - pb_inline).max(0.0);
         let max_content = intrinsic.max_content.max(intrinsic.min_content);
-        let width = intrinsic
-            .min_content
-            .max(max_content.min(available))
-            .max(min_w)
-            .min(max_w)
-            .max(0.0);
+        let shrink = intrinsic.min_content.max(max_content.min(available));
+        let explicit =
+            crate::fc::block::bound_content(style.width, Some(inline), pb_inline, style.box_sizing);
+        let content = if style.width.is_auto() {
+            shrink
+        } else {
+            explicit.unwrap_or(shrink)
+        };
+        let width = content.max(min_w).min(max_w).max(0.0);
         let mut used = resolve_in(&style, inline, height_basis, style.direction);
         used.width = width;
         let record = self.nested(node, style_id, parent, used)?;

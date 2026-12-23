@@ -22,7 +22,7 @@ use crate::context::ConstraintSpace;
 use crate::fc::block::{bound_content, logical_inline_extent, resolve_edges};
 use crate::fc::inline::{computed_unicode_bidi, AtomicPos, AtomicSpec, Piece, Pieces};
 use crate::geometry::Direction;
-use crate::style_extract::{DisplayMode, FloatSide, PositionKind, VerticalAlign};
+use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
 
 /// Lines between two blocks, or all that a block holds.
 struct Run {
@@ -45,6 +45,8 @@ struct Run {
     pieces: Vec<Piece>,
     /// Atomic boxes in the run that the line breaker places, in document order.
     atomics: Vec<(NodeId, u32)>,
+    /// An inline ancestor is positioned relative, which moves its atomic children.
+    relative_inline: bool,
 }
 
 fn is_blank(text: &str, white_space: WhiteSpaceMode) -> bool {
@@ -93,6 +95,9 @@ impl Sweep<'_, '_> {
         };
         if !run.atomics.is_empty() && (self.has_floats() || !run.pieces.is_empty()) {
             why = why.or(Some(Reason::Floated));
+        }
+        if !run.atomics.is_empty() && run.relative_inline {
+            why = why.or(Some(Reason::Atomic("relative")));
         }
         let mut placed = Vec::new();
         let mut mark = None;
@@ -186,10 +191,11 @@ impl Sweep<'_, '_> {
         }
         let own = &self.styles.get(style_id).style;
         own.display == DisplayMode::InlineBlock
-            && own.width.is_auto()
-            && own.vertical_align == VerticalAlign::Baseline
+            && (own.width.is_auto() || own.width.resolve(Some(0.0)).is_some())
             && !own.writing_mode.is_vertical()
-            && own.position == PositionKind::Static
+            && (own.position == PositionKind::Static
+                || (own.position == PositionKind::Relative
+                    && own.inset.iter().all(|value| value.is_auto())))
             && own.direction == Direction::Ltr
     }
 
@@ -206,6 +212,13 @@ impl Sweep<'_, '_> {
             .obstacle
             .or(Some(Reason::Atomic(inline_key(el, display))));
         self.inline_block(node, style);
+    }
+
+    fn relative_inline(&self, style: Option<u32>) -> bool {
+        style.is_some_and(|style| {
+            let own = &self.styles.get(style).style;
+            own.position == PositionKind::Relative && !own.inset.iter().all(|value| value.is_auto())
+        })
     }
 
     fn place_atomic_islands(&mut self, atomics: &[(NodeId, u32)]) {
@@ -313,6 +326,7 @@ impl Sweep<'_, '_> {
             positioned: Vec::new(),
             pieces: Vec::new(),
             atomics: Vec::new(),
+            relative_inline: false,
         };
         if !self.add_piece(container, false, &mut run.pieces) {
             return false;
@@ -336,6 +350,12 @@ impl Sweep<'_, '_> {
             frame.used.edge_left,
             frame.used.edges_x,
         );
+        let origin = if is_all {
+            (edge_left, edge_top)
+        } else {
+            (0.0, 0.0)
+        };
+        let border_inline = if is_all { width + edges_x } else { width };
         let specs: Vec<AtomicSpec> = atomics.iter().map(|&(_, spec)| spec).collect();
         let mut positions: Vec<AtomicPos> = Vec::new();
         let provisional = frame.bfc_top + frame.cursor + frame.pending.sum();
@@ -389,8 +409,8 @@ impl Sweep<'_, '_> {
                     width,
                     Some((floats.space_mut(), inline_origin, block_origin)),
                     &specs,
-                    (edge_left, edge_top),
-                    width + edges_x,
+                    origin,
+                    border_inline,
                     &mut positions,
                 )
             } else {
@@ -403,8 +423,8 @@ impl Sweep<'_, '_> {
                     width,
                     None,
                     &specs,
-                    (edge_left, edge_top),
-                    width + edges_x,
+                    origin,
+                    border_inline,
                     &mut positions,
                 )
             }
@@ -506,6 +526,7 @@ impl Sweep<'_, '_> {
             positioned: Vec::new(),
             pieces: Vec::new(),
             atomics: Vec::new(),
+            relative_inline: false,
         };
         if is_generated && self.add_piece(container, true, &mut run.pieces) {
             run.obstacle = None;
@@ -592,6 +613,9 @@ impl Sweep<'_, '_> {
         }
         let obstacle = self.inline_obstacle(root, style, &mut run.pieces);
         run.obstacle = run.obstacle.or(obstacle);
+        if self.relative_inline(style) {
+            run.relative_inline = true;
+        }
         let white_space = style.map(|style| self.styles.get(style).style.white_space);
         let mut next = self.first_child(root);
         while let Some(node) = next {
@@ -608,6 +632,9 @@ impl Sweep<'_, '_> {
                         if goes_inside {
                             let obstacle = self.inline_obstacle(node, style, &mut run.pieces);
                             run.obstacle = run.obstacle.or(obstacle);
+                            if self.relative_inline(style) {
+                                run.relative_inline = true;
+                            }
                         } else {
                             self.inline_atomic_candidate(node, style, run);
                         }
