@@ -13,7 +13,7 @@ use crate::fc::table::{
     resolve_fixed_columns, spanned_size, specified_px, table_edges, width_is_definite, Cell,
     Collapsed, Columns, FixedColumn,
 };
-use crate::geometry::{Direction, LogicalPoint, LogicalRect, LogicalSize, PhysicalRect, PhysicalSize};
+use crate::geometry::{LogicalPoint, LogicalRect, LogicalSize, PhysicalRect, PhysicalSize};
 use crate::style_extract::{BorderCollapse, BoxStyle, LengthPctAuto, TableLayoutMode};
 use crate::BoxId;
 

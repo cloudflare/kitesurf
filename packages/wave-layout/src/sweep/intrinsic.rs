@@ -195,7 +195,7 @@ fn is_collapsible_ws(text: &str, style: &BoxStyle) -> bool {
     }
 }
 
-fn has_pseudos(styles: &Styles<'_>, node: NodeId) -> bool {
+fn has_pseudos(styles: &mut Styles<'_>, node: NodeId) -> bool {
     styles.pseudo(node, PseudoElement::Before).is_some()
         || styles.pseudo(node, PseudoElement::After).is_some()
 }
