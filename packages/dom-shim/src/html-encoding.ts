@@ -90,12 +90,12 @@ export function encodingFromContentType(contentType: string): string | null {
   return encoding === "replacement" ? null : encoding;
 }
 
-function isAsciiWs(b: number): boolean {
+function isAsciiWs(b: number | undefined): boolean {
   return b === 0x09 || b === 0x0a || b === 0x0c || b === 0x0d || b === 0x20;
 }
 
-function isAsciiAlpha(b: number): boolean {
-  return (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a);
+function isAsciiAlpha(b: number | undefined): boolean {
+  return b !== undefined && ((b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a));
 }
 
 function lowerAscii(b: number): number {
@@ -104,13 +104,13 @@ function lowerAscii(b: number): number {
 
 function bytesAsciiLower(bytes: Uint8Array, start: number, end: number): string {
   let out = "";
-  for (let i = start; i < end; i++) out += String.fromCharCode(lowerAscii(bytes[i]));
+  for (let i = start; i < end; i++) out += String.fromCharCode(lowerAscii(bytes[i] ?? 0));
   return out;
 }
 
 function bytesLatin1(bytes: Uint8Array, start: number, end: number): string {
   let out = "";
-  for (let i = start; i < end; i++) out += String.fromCharCode(bytes[i]);
+  for (let i = start; i < end; i++) out += String.fromCharCode(bytes[i] ?? 0);
   return out;
 }
 
@@ -125,7 +125,7 @@ function readPrescanAttribute(
   let name = "";
   let sawEquals = false;
   while (pos < len) {
-    const b = bytes[pos];
+    const b = bytes[pos] ?? 0;
     if (b === 0x3d && name.length > 0) {
       sawEquals = true;
       pos++;
@@ -223,8 +223,8 @@ function scanMetaTag(bytes: Uint8Array, start: number): { encoding: string | nul
     seen.add(step.attr.name);
     if (step.attr.name === "http-equiv") {
       if (step.attr.value.trim().toLowerCase() === "content-type") gotPragma = true;
-    } else if (step.attr.name === "content") {
-      const extracted = charset === null ? extractPragmaCharset(step.attr.value) : null;
+    } else if (step.attr.name === "content" && charset === null) {
+      const extracted = extractPragmaCharset(step.attr.value);
       if (extracted !== null) {
         charset = extracted;
         needPragma = true;
