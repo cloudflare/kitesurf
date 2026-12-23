@@ -789,6 +789,9 @@ impl Vm {
         url: Option<&str>,
     ) -> Result<Value, JsError> {
         self.collect_if_due(host);
+        if let Some(result) = cold_ops::data_script::try_eval_data_script(self, host, source) {
+            return result;
+        }
         let first = self.chunks.mark();
         let chunk = crate::vm::lazy::compile_script_chunk(self, source)?;
         if let Some(url) = url {
