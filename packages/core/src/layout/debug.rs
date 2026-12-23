@@ -17,6 +17,7 @@ use wave_layout::sweep::FloatsProbe;
 use wave_layout::sweep::GeneratedProbe;
 use wave_layout::sweep::IntrinsicProbe;
 use wave_layout::sweep::LinesProbe;
+use wave_layout::sweep::ReadProbe;
 use wave_layout::sweep::SweepProbe;
 use wave_layout::sweep::TableProbe;
 use wave_layout::{BoxId, LayoutEngine};
@@ -548,6 +549,15 @@ impl DomHandle {
         let mut doc = self.doc.borrow_mut();
         let doc = &mut *doc;
         lines.0.run(&doc.dom, &mut doc.text);
+    }
+
+    /// Compare the geometry read from the sweep's records with LayoutView on the old fragments.
+    #[wasm_bindgen(js_name = "debugRead")]
+    pub fn debug_read(&self) -> String {
+        self.ensure_layout();
+        let mut doc = self.doc.borrow_mut();
+        let doc = &mut *doc;
+        ReadProbe::new(&mut doc.layout, &doc.dom, &mut doc.text).into_report()
     }
 
     /// Compare the generated text walker of `wave_layout::sweep` with the layout of the page.
