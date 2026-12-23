@@ -38,14 +38,45 @@ fn mix64(domain: u8, bits: u64) -> u32 {
     (mixed ^ (mixed >> 32)) as u32
 }
 
-#[inline]
+#[inline(always)]
+fn mix32(value: u32) -> u32 {
+    let mixed = value.wrapping_mul(0x9e37_79b1);
+    mixed ^ (mixed >> 16)
+}
+
+#[inline(always)]
 pub(crate) fn hash_parts(
     value: Value,
     strings: &mut crate::string::StringArena,
     bigints: &crate::heap::Arena<crate::bigint::BigInt>,
 ) -> u32 {
-    if value.is_number() {
-        return mix64(DOMAIN_NUMBER, number_bits(value));
+    if value.is_i32() {
+        return mix32((value.to_bits() as u32).wrapping_add(1));
+    }
+    if value.is_object() {
+        return mix32((value.to_bits() as u32) ^ 0x5555_5555);
+    }
+    hash_parts_slow(value, strings, bigints)
+}
+
+#[inline(never)]
+fn hash_parts_slow(
+    value: Value,
+    strings: &mut crate::string::StringArena,
+    bigints: &crate::heap::Arena<crate::bigint::BigInt>,
+) -> u32 {
+    if value.is_f64() {
+        let number = value.as_f64_unchecked();
+        let int = number as i32;
+        if f64::from(int) == number {
+            return mix32((int as u32).wrapping_add(1));
+        }
+        let bits = if number.is_nan() {
+            CANON_NAN
+        } else {
+            number.to_bits()
+        };
+        return mix64(DOMAIN_NUMBER, bits);
     }
     if let Some(id) = value.as_string() {
         return mix64(DOMAIN_STRING, u64::from(strings.hash_of(id)));
@@ -107,25 +138,6 @@ fn same_value_zero_slow(
         return bigint_eq_in(bigints, a, b);
     }
     false
-}
-
-#[inline(always)]
-fn number_bits(value: Value) -> u64 {
-    if let Some(int) = value.as_i32() {
-        return if int == 0 {
-            0
-        } else {
-            f64::from(int).to_bits()
-        };
-    }
-    let number = value.as_f64_unchecked();
-    if number.is_nan() {
-        return CANON_NAN;
-    }
-    if number == 0.0 {
-        return 0;
-    }
-    number.to_bits()
 }
 
 fn hash_bigint_in(

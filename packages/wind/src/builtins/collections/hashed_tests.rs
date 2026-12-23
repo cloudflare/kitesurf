@@ -2,7 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::keyed::{lookup, map_store, next_entry, remove, set_add_value, size};
+use super::keyed::{
+    lookup, map_get, map_has, map_store, next_entry, remove, set_add_value, set_has, size,
+};
 use crate::Engine;
 use crate::builtins::collections_ops::{COMPARISONS, hash_value, same_value_zero};
 use crate::heap::{Heap, MapData, SetData};
@@ -500,5 +502,109 @@ fn integer_keys_compare_a_bounded_number_of_times() {
         COMPARISONS.get() <= 4000,
         "comparisons: {}",
         COMPARISONS.get()
+    );
+}
+
+#[test]
+fn map_and_set_fast_paths_handle_numeric_keys_object_kinds_and_bad_receivers() {
+    let source = "(() => {
+        const m = new Map(), s = new Set();
+        for (let i = 0; i < 20; i++) { m.set('pad' + i, i); s.add('pad' + i); }
+        const f = (x) => x + 0.5 - 0.5;
+        m.set(-0, 'z'); m.set(NaN, 'n'); m.set(1, 'one');
+        m.set(2147483647, 'max'); m.set(-2147483648, 'min');
+        s.add(-0); s.add(NaN); s.add(1); s.add(2147483647); s.add(-2147483648);
+        const zKey = [...m.keys()].find((k) => k === 0);
+        const objs = [{}, [], () => {}, new Date(0), /a/, new Map(), new Set(),
+            new Proxy({}, {}), Symbol('s'), 10n];
+        objs.forEach((o, i) => { m.set(o, i); s.add(o); });
+        const bad = [];
+        for (const recv of [{}, [], new Set(), new Date(0), null, 1]) {
+            for (const fn of [Map.prototype.get, Map.prototype.has, Map.prototype.set]) {
+                try { fn.call(recv, 1, 2); bad.push('map'); }
+                catch (e) { if (!(e instanceof TypeError)) bad.push(e.name); }
+            }
+        }
+        for (const recv of [{}, [], new Map(), new Date(0), null, 1]) {
+            for (const fn of [Set.prototype.has, Set.prototype.add]) {
+                try { fn.call(recv, 1); bad.push('set'); }
+                catch (e) { if (!(e instanceof TypeError)) bad.push(e.name); }
+            }
+        }
+        return [
+            m.get(0), m.get(-0), m.get(f(0)), Object.is(zKey, 0),
+            m.get(0 / 0), m.has(NaN), m.get(f(1)), m.get(f(2147483647)), m.get(f(-2147483648)),
+            s.has(0), s.has(-0), s.has(0 / 0), s.has(f(1)), s.has(f(2147483647)),
+            s.has(f(-2147483648)),
+            objs.every((o, i) => m.get(o) === i && m.has(o) && s.has(o)),
+            bad.length,
+        ].join('|');
+    })()";
+    assert_eq!(
+        run(source),
+        "z|z|z|true|n|true|one|max|min|true|true|true|true|true|true|true|0"
+    );
+    let mut engine = Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    let map = vm.heap.maps.alloc_raw(MapData::default());
+    let set = vm.heap.sets.alloc_raw(SetData::default());
+    for i in 0..20 {
+        map_store(vm, map, Value::from_i32(100 + i), Value::from_i32(i));
+        set_add_value(vm, set, Value::from_i32(100 + i));
+    }
+    for (stored, probe, expected) in [
+        (
+            Value::from_f64(-0.0),
+            Value::from_i32(0),
+            Value::from_i32(1),
+        ),
+        (
+            Value::from_i32(i32::MAX),
+            Value::from_f64(2_147_483_647.0),
+            Value::from_i32(2),
+        ),
+        (
+            Value::from_i32(i32::MIN),
+            Value::from_f64(-2_147_483_648.0),
+            Value::from_i32(3),
+        ),
+        (
+            Value::from_f64(f64::NAN),
+            Value::from_f64(f64::from_bits(0xfff8_0000_0000_0001)),
+            Value::from_i32(4),
+        ),
+    ] {
+        map_store(vm, map, stored, expected);
+        set_add_value(vm, set, stored);
+        assert_eq!(map_get(vm, map, probe), expected);
+        assert!(map_has(vm, map, probe) && set_has(vm, set, probe));
+    }
+}
+
+#[test]
+fn old_map_keeps_young_keys_and_values_across_young_collection() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "var map = new Map(); for (let i = 0; i < 64; i++) map.set(i, i);";
+    engine.eval_value(setup).expect("setup");
+    let _ = engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let _ = engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let mutate = "map.set(5, { tag: 'updated' });
+        map.set({ k: 'yk' }, { tag: 'inserted' });
+        var garbage = [];
+        for (let i = 0; i < 64; i++) garbage.push({ temp: i });
+        garbage = null;";
+    engine.eval_value(mutate).expect("mutate");
+    let _ = engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    let probe = "var objKey = [...map.keys()].find((k) => typeof k === 'object');
+        [map.get(5).tag, objKey.k, map.get(objKey).tag, map.has(objKey), map.size].join('|')";
+    assert_eq!(
+        engine.eval_script(probe).expect("probe"),
+        "updated|yk|inserted|true|65"
     );
 }

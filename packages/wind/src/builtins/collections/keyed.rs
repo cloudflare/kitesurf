@@ -62,34 +62,103 @@ pub(crate) fn lookup<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> Option<
     table.get(at?)
 }
 
-pub(crate) fn map_get_value(vm: &mut Vm, payload: u32, key: Value) -> Value {
-    lookup::<(Value, Value)>(vm, payload, key).map_or(Value::UNDEFINED, |(_, value)| value)
+pub(crate) fn map_get(vm: &mut Vm, payload: u32, key: Value) -> Value {
+    let (arena, strings, bigints) = <(Value, Value) as Entry>::split_mut(&mut vm.heap);
+    let Some(table) = arena.get_raw(payload) else {
+        return Value::UNDEFINED;
+    };
+    if !table.is_indexed() {
+        return map_get_scan(table, key, strings, bigints);
+    }
+    let hash = hash_parts(key, strings, bigints);
+    match table.probe_entry(hash, |stored| {
+        same_value_zero_parts(stored, key, strings, bigints)
+    }) {
+        Some((_, value)) => value,
+        None => Value::UNDEFINED,
+    }
 }
 
-pub(crate) fn map_has_key(vm: &mut Vm, payload: u32, key: Value) -> bool {
-    lookup::<(Value, Value)>(vm, payload, key).is_some()
+#[cold]
+#[inline(never)]
+fn map_get_scan(
+    table: &OrderedTable<(Value, Value)>,
+    key: Value,
+    strings: &StringArena,
+    bigints: &Arena<crate::bigint::BigInt>,
+) -> Value {
+    match table.scan(|stored| same_value_zero_parts(stored, key, strings, bigints)) {
+        Some(at) => table.entries()[at].1,
+        None => Value::UNDEFINED,
+    }
 }
 
-pub(crate) fn set_has_key(vm: &mut Vm, payload: u32, key: Value) -> bool {
-    lookup::<Value>(vm, payload, key).is_some()
+fn has_in<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
+    let (arena, strings, bigints) = E::split_mut(&mut vm.heap);
+    let Some(table) = arena.get_raw(payload) else {
+        return false;
+    };
+    if !table.is_indexed() {
+        return scan_has(table, key, strings, bigints);
+    }
+    let hash = hash_parts(key, strings, bigints);
+    table
+        .probe(hash, |stored| {
+            same_value_zero_parts(stored, key, strings, bigints)
+        })
+        .is_some()
 }
 
-fn store<E: Entry>(vm: &mut Vm, payload: u32, entry: E) {
+#[cold]
+#[inline(never)]
+fn scan_has<E: Entry>(
+    table: &OrderedTable<E>,
+    key: Value,
+    strings: &StringArena,
+    bigints: &Arena<crate::bigint::BigInt>,
+) -> bool {
+    table
+        .scan(|stored| same_value_zero_parts(stored, key, strings, bigints))
+        .is_some()
+}
+
+pub(crate) fn map_has(vm: &mut Vm, payload: u32, key: Value) -> bool {
+    has_in::<(Value, Value)>(vm, payload, key)
+}
+
+pub(crate) fn set_has(vm: &mut Vm, payload: u32, key: Value) -> bool {
+    has_in::<Value>(vm, payload, key)
+}
+
+#[cold]
+#[inline(never)]
+fn store_insert_slow<E: Entry>(vm: &mut Vm, payload: u32, entry: E, known_hash: Option<u32>) {
     let (arena, strings, bigints) = E::split_mut(&mut vm.heap);
     let write_at = arena.mutate_bytes(payload, |table| {
         let key = entry.key();
-        let (at, mut hash) = locate_in(table, key, strings, bigints);
-        if let Some(at) = at {
-            table.update(at, entry);
-            return (entry.update_writes_gc_ref().then_some(at), None);
-        }
+        let hash = match known_hash {
+            None => {
+                let at = table.scan(|stored| same_value_zero_parts(stored, key, strings, bigints));
+                if let Some(at) = at {
+                    table.update(at, entry);
+                    return (entry.update_writes_gc_ref().then_some(at), None);
+                }
+                let before = table.buffer_bytes();
+                let mut hash = None;
+                if table.needs_index() {
+                    table.build_index(|stored| hash_parts(stored, strings, bigints));
+                    hash = Some(hash_parts(key, strings, bigints));
+                }
+                let end = table.entries().len();
+                table.push(entry, hash);
+                let after = table.buffer_bytes();
+                return (entry.has_gc_ref().then_some(end), Some((before, after)));
+            }
+            Some(hash) => hash,
+        };
         let before = table.buffer_bytes();
-        if table.needs_index() {
-            table.build_index(|stored| hash_parts(stored, strings, bigints));
-            hash = Some(hash_parts(key, strings, bigints));
-        }
         let end = table.entries().len();
-        table.push(entry, hash);
+        table.push(entry, Some(hash));
         let after = table.buffer_bytes();
         (entry.has_gc_ref().then_some(end), Some((before, after)))
     });
@@ -125,11 +194,55 @@ pub(super) fn canonical_key(key: Value) -> Value {
 }
 
 pub(crate) fn map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
-    store(vm, payload, (canonical_key(key), value));
+    let key = canonical_key(key);
+    let (arena, strings, bigints) = <(Value, Value) as Entry>::split_mut(&mut vm.heap);
+    let found = arena.mutate_bytes(payload, |table| {
+        if !table.is_indexed() {
+            return (Err(None), None);
+        }
+        let hash = hash_parts(key, strings, bigints);
+        match table.probe(hash, |stored| {
+            same_value_zero_parts(stored, key, strings, bigints)
+        }) {
+            Some(at) => {
+                table.update(at, (key, value));
+                (Ok(at), None)
+            }
+            None => (Err(Some(hash)), None),
+        }
+    });
+    match found {
+        Some(Ok(at)) => {
+            if value.is_gc_managed() {
+                arena.note_write_at(payload, at);
+            }
+        }
+        Some(Err(hash)) => store_insert_slow(vm, payload, (key, value), hash),
+        None => {}
+    }
 }
 
 pub(crate) fn set_add_value(vm: &mut Vm, payload: u32, value: Value) {
-    store(vm, payload, canonical_key(value));
+    let value = canonical_key(value);
+    let (arena, strings, bigints) = <Value as Entry>::split_mut(&mut vm.heap);
+    let found = arena.mutate_bytes(payload, |table| {
+        if !table.is_indexed() {
+            return (Err(None), None);
+        }
+        let hash = hash_parts(value, strings, bigints);
+        if table
+            .probe(hash, |stored| {
+                same_value_zero_parts(stored, value, strings, bigints)
+            })
+            .is_some()
+        {
+            return (Ok(()), None);
+        }
+        (Err(Some(hash)), None)
+    });
+    if let Some(Err(hash)) = found {
+        store_insert_slow(vm, payload, value, hash);
+    }
 }
 
 pub(super) fn clear<E: Entry>(vm: &mut Vm, payload: u32) {
