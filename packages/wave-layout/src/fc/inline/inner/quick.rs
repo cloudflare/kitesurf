@@ -79,49 +79,70 @@ impl Table {
 
     #[inline]
     fn lookup(&self, key: u64) -> Option<(f32, f32)> {
-        let mask = self.slots.len() - 1;
-        let mut index = Self::home(key, mask);
+        let mask = self.slots.len() / 2 - 1;
+        let mut bucket = Self::home(key, mask);
         loop {
-            let slot = self.slots[index];
-            if slot.key == 0 {
+            let low = self.slots[bucket * 2];
+            let high = self.slots[bucket * 2 + 1];
+            if low.key == key {
+                return Some((low.width, low.trailing));
+            }
+            if high.key == key {
+                return Some((high.width, high.trailing));
+            }
+            if low.key == 0 || high.key == 0 {
                 return None;
             }
-            if slot.key == key {
-                return Some((slot.width, slot.trailing));
-            }
-            index = (index + 1) & mask;
+            bucket = (bucket + 1) & mask;
         }
     }
 
     fn insert(&mut self, key: u64, width: f32, trailing: f32) {
+        let slot = Slot {
+            key,
+            width,
+            trailing,
+        };
         if (self.len + 1) * LOAD_DEN >= self.slots.len() * LOAD_NUM {
             if self.slots.len() >= MAX_SLOTS {
+                // At the cap a new word takes the older of the two slots of its home bucket.
+                let bucket = Self::home(key, self.slots.len() / 2 - 1);
+                let (low, high) = (bucket * 2, bucket * 2 + 1);
+                if self.slots[low].key == key {
+                    self.slots[low] = slot;
+                } else if self.slots[high].key == key {
+                    self.slots[high] = slot;
+                } else {
+                    self.slots[high] = self.slots[low];
+                    self.slots[low] = slot;
+                }
                 return;
             }
             self.grow();
         }
-        let mask = self.slots.len() - 1;
-        let mut index = Self::home(key, mask);
+        let mask = self.slots.len() / 2 - 1;
+        let mut bucket = Self::home(key, mask);
         loop {
-            let slot = &mut self.slots[index];
-            if slot.key == 0 {
-                *slot = Slot {
-                    key,
-                    width,
-                    trailing,
-                };
+            let (low, high) = (bucket * 2, bucket * 2 + 1);
+            if self.slots[low].key == 0 {
+                self.slots[low] = slot;
                 self.len += 1;
                 return;
             }
-            if slot.key == key {
-                *slot = Slot {
-                    key,
-                    width,
-                    trailing,
-                };
+            if self.slots[low].key == key {
+                self.slots[low] = slot;
                 return;
             }
-            index = (index + 1) & mask;
+            if self.slots[high].key == 0 {
+                self.slots[high] = slot;
+                self.len += 1;
+                return;
+            }
+            if self.slots[high].key == key {
+                self.slots[high] = slot;
+                return;
+            }
+            bucket = (bucket + 1) & mask;
         }
     }
 
@@ -129,16 +150,24 @@ impl Table {
         let next = (self.slots.len() * 2).min(MAX_SLOTS);
         let old = std::mem::replace(&mut self.slots, vec![EMPTY_SLOT; next]);
         self.len = 0;
-        let mask = self.slots.len() - 1;
+        let mask = self.slots.len() / 2 - 1;
         for slot in old {
             if slot.key == 0 {
                 continue;
             }
-            let mut index = Self::home(slot.key, mask);
-            while self.slots[index].key != 0 {
-                index = (index + 1) & mask;
+            let mut bucket = Self::home(slot.key, mask);
+            loop {
+                let (low, high) = (bucket * 2, bucket * 2 + 1);
+                if self.slots[low].key == 0 {
+                    self.slots[low] = slot;
+                    break;
+                }
+                if self.slots[high].key == 0 {
+                    self.slots[high] = slot;
+                    break;
+                }
+                bucket = (bucket + 1) & mask;
             }
-            self.slots[index] = slot;
             self.len += 1;
         }
     }
@@ -524,13 +553,20 @@ fn measure_segment(
             (extents.over, extents.under, extents.line_height)
         }
     };
+    let shape_key = qs.shape_key;
     let generation = text.fonts.generation();
     let mut key = wave_text::font_choice::fnv1a(
         0xcbf2_9ce4_8422_2325,
         generation
             .to_le_bytes()
             .into_iter()
-            .chain(style_id.0.to_le_bytes()),
+            .chain(shape_key.to_le_bytes()),
+    );
+    key = wave_text::font_choice::fnv1a(
+        key,
+        font.to_le_bytes()
+            .into_iter()
+            .chain(weight.to_bits().to_le_bytes()),
     );
     key = wave_text::font_choice::fnv1a(key, segment.bytes());
     if key == 0 {
