@@ -115,6 +115,7 @@ pub(super) struct Sweep<'a, 'r> {
     pub(super) root_width: Option<f32>,
     pub(super) split_block: Option<NodeId>,
     pub(super) open_wrap: Option<(u32, u32)>,
+    pub(super) in_atomic: usize,
 }
 
 impl<'a, 'r> Sweep<'a, 'r> {
@@ -153,6 +154,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             root_width: None,
             split_block: None,
             open_wrap: None,
+            in_atomic: 0,
             state,
         }
     }
