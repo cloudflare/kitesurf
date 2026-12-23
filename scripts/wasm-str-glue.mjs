@@ -69,3 +69,170 @@ export function rewriteGetStringFromWasm(source) {
     source.slice(at + GET_STRING_TARGET.length)
   );
 }
+
+export const PASS_STRING_FAST_MARKER = "// PASS-STRING-FAST-MARKER-v1";
+
+const PASS_STRING_TARGET = `function passStringToWasm0(arg, malloc, realloc) {
+    if (realloc === undefined) {
+        const buf = cachedTextEncoder.encode(arg);
+        const ptr = malloc(buf.length, 1) >>> 0;
+        getUint8ArrayMemory0().subarray(ptr, ptr + buf.length).set(buf);
+        WASM_VECTOR_LEN = buf.length;
+        return ptr;
+    }
+
+    let len = arg.length;
+
+    if (len > 64 && len <= 65536) {
+        const cap = len * 3;
+        const ptr = malloc(cap, 1) >>> 0;
+        const ret = cachedTextEncoder.encodeInto(arg, getUint8ArrayMemory0().subarray(ptr, ptr + cap));
+
+        WASM_VECTOR_LEN = ret.written;
+        return realloc(ptr, cap, ret.written, 1) >>> 0;
+    }
+
+    let ptr = malloc(len, 1) >>> 0;
+
+    const mem = getUint8ArrayMemory0();
+
+    let offset = 0;
+    const probe = len < 64 ? len : 64;
+
+    for (; offset < probe; offset++) {
+        const code = arg.charCodeAt(offset);
+        if (code > 0x7F) break;
+        mem[ptr + offset] = code;
+    }
+    let read = offset;
+
+    if (offset === probe && probe !== len) {
+        const ret = cachedTextEncoder.encodeInto(arg, mem.subarray(ptr, ptr + len));
+        read = ret.read;
+        offset = ret.written;
+    }
+    if (read !== arg.length) {
+        if (read !== 0) {
+            arg = arg.slice(read);
+        }
+        ptr = realloc(ptr, len, len = offset + arg.length * 3, 1) >>> 0;
+        const view = getUint8ArrayMemory0().subarray(ptr + offset, ptr + len);
+        const ret = cachedTextEncoder.encodeInto(arg, view);
+
+        offset += ret.written;
+        ptr = realloc(ptr, len, offset, 1) >>> 0;
+    }
+
+    WASM_VECTOR_LEN = offset;
+    return ptr;
+}`;
+
+const FINALIZE_INIT_RESET = "    cachedUint8ArrayMemory0 = null;\n";
+
+const PASS_STRING_PREAMBLE =
+  "// PASS-STRING-FAST-MARKER-v1 — see scripts/wasm-str-glue.mjs\n" +
+  "const __ksPassUint8Array = Uint8Array;\n" +
+  "let __ksEncBuf = null;\n" +
+  "let __ksEncPtr = -1;\n" +
+  "let __ksEncCap = -1;\n" +
+  "let __ksEncView = null;\n" +
+  "function __ksGetEncodeView(ptr, cap) {\n" +
+  "    const buf = wasm.memory.buffer;\n" +
+  "    if (__ksEncBuf === buf && __ksEncPtr === ptr && __ksEncCap === cap) {\n" +
+  "        return __ksEncView;\n" +
+  "    }\n" +
+  "    __ksEncBuf = buf;\n" +
+  "    __ksEncPtr = ptr;\n" +
+  "    __ksEncCap = cap;\n" +
+  "    __ksEncView = new __ksPassUint8Array(buf, ptr, cap);\n" +
+  "    return __ksEncView;\n" +
+  "}\n";
+
+const PASS_STRING_REPLACEMENT = `function passStringToWasm0(arg, malloc, realloc) {
+    let len = arg.length;
+    if (len === 0) {
+        WASM_VECTOR_LEN = 0;
+        return 1;
+    }
+    if (realloc === undefined) {
+        const buf = cachedTextEncoder.encode(arg);
+        const ptr = malloc(buf.length, 1) >>> 0;
+        getUint8ArrayMemory0().subarray(ptr, ptr + buf.length).set(buf);
+        WASM_VECTOR_LEN = buf.length;
+        return ptr;
+    }
+
+    if (len > 20 && len <= 65536 && (len > 256 || arg.charCodeAt(0) > 0x7F)) {
+        const cap = len * 3;
+        const ptr = malloc(cap, 1) >>> 0;
+        const ret = cachedTextEncoder.encodeInto(arg, __ksGetEncodeView(ptr, cap));
+        WASM_VECTOR_LEN = ret.written;
+        return realloc(ptr, cap, ret.written, 1) >>> 0;
+    }
+
+    let ptr = malloc(len, 1) >>> 0;
+    let offset = 0;
+    let read = 0;
+    if (len <= 20) {
+        const mem = getUint8ArrayMemory0();
+        for (; offset < len; offset++) {
+            const code = arg.charCodeAt(offset);
+            if (code > 0x7F) break;
+            mem[ptr + offset] = code;
+        }
+        read = offset;
+    } else if (len <= 256) {
+        const ret = cachedTextEncoder.encodeInto(arg, __ksGetEncodeView(ptr, len));
+        read = ret.read;
+        offset = ret.written;
+    } else {
+        const mem = getUint8ArrayMemory0();
+        for (; offset < 64; offset++) {
+            const code = arg.charCodeAt(offset);
+            if (code > 0x7F) break;
+            mem[ptr + offset] = code;
+        }
+        read = offset;
+        if (offset === 64) {
+            const ret = cachedTextEncoder.encodeInto(arg, mem.subarray(ptr, ptr + len));
+            read = ret.read;
+            offset = ret.written;
+        }
+    }
+    if (read !== arg.length) {
+        if (read !== 0) {
+            arg = arg.slice(read);
+        }
+        ptr = realloc(ptr, len, len = offset + arg.length * 3, 1) >>> 0;
+        const view = getUint8ArrayMemory0().subarray(ptr + offset, ptr + len);
+        const ret = cachedTextEncoder.encodeInto(arg, view);
+        offset += ret.written;
+        ptr = realloc(ptr, len, offset, 1) >>> 0;
+    }
+
+    WASM_VECTOR_LEN = offset;
+    return ptr;
+}`;
+
+/** @param {string} source @returns {string} */
+export function rewritePassStringToWasm(source) {
+  if (source.includes(PASS_STRING_FAST_MARKER)) return source;
+  const at = source.indexOf(PASS_STRING_TARGET);
+  if (at < 0 || source.indexOf(PASS_STRING_TARGET, at + PASS_STRING_TARGET.length) >= 0) {
+    throw new Error("expected exactly one generated passStringToWasm0 function");
+  }
+  const resetAt = source.indexOf(FINALIZE_INIT_RESET);
+  if (
+    resetAt < 0 ||
+    source.indexOf(FINALIZE_INIT_RESET, resetAt + FINALIZE_INIT_RESET.length) >= 0
+  ) {
+    throw new Error("expected exactly one cachedUint8ArrayMemory0 reset in finalize init");
+  }
+  const resetReplacement =
+    FINALIZE_INIT_RESET + "    __ksEncBuf = null;\n    __ksEncView = null;\n";
+  const replaced = source
+    .slice(0, at)
+    .concat(PASS_STRING_REPLACEMENT, source.slice(at + PASS_STRING_TARGET.length))
+    .replace(FINALIZE_INIT_RESET, resetReplacement);
+  return PASS_STRING_PREAMBLE + replaced;
+}

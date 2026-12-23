@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 import { getPatchedVendorCrates } from "./get-patched-vendor-crates.mjs";
 import { WASM_BINDGEN_VERSION, getWasmBindgen } from "./get-wasm-bindgen.mjs";
 import { getWasmOpt } from "./wasm-opt.mjs";
-import { rewriteGetStringFromWasm } from "./wasm-str-glue.mjs";
+import { rewriteGetStringFromWasm, rewritePassStringToWasm } from "./wasm-str-glue.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CORE_DIR = resolve(ROOT, "packages/core");
@@ -452,6 +452,19 @@ console.log("[build-wasm] post-pass: fast-path short ascii getStringFromWasm0");
   } else {
     writeFileSync(gluePath, rewritten);
     console.log("[build-wasm]   rewrote getStringFromWasm0 short ascii decode");
+  }
+}
+
+console.log("[build-wasm] post-pass: fast-path passStringToWasm0");
+{
+  const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
+  const original = readFileSync(gluePath, "utf8");
+  const rewritten = rewritePassStringToWasm(original);
+  if (rewritten === original) {
+    console.log("[build-wasm]   marker present; skipping");
+  } else {
+    writeFileSync(gluePath, rewritten);
+    console.log("[build-wasm]   rewrote passStringToWasm0 string encoding");
   }
 }
 
