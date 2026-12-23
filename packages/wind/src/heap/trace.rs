@@ -385,12 +385,10 @@ impl Heap {
         if let Some(proto) = header.proto {
             edges.value(Value::from_object(proto));
         }
-        if header.shape != crate::value::ShapeId::DICT {
-            let first = id.raw() as usize + 2;
-            let end = first + usize::from(header.inline_cap) / 2;
-            for &bits in self.cells.get(first..end).unwrap_or(&[]).as_flattened() {
-                edges.value(Value(bits));
-            }
+        let first = id.raw() as usize + 2;
+        let end = first + usize::from(header.inline_cap) / 2;
+        for &bits in self.cells.get(first..end).unwrap_or(&[]).as_flattened() {
+            edges.value(Value(bits));
         }
         for value in self.outside_values(header) {
             edges.value(value);

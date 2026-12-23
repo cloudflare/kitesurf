@@ -186,3 +186,47 @@ fn convert_to_dict_does_not_retain_overwritten_inline_properties() {
         "undefined|undefined|3"
     );
 }
+
+/// Boxed primitives and collection iterators have the shape of a dictionary, but keep what they
+/// hold in an inline slot.
+#[test]
+fn values_in_inline_slots_of_dictionary_objects_survive() {
+    let cases = [
+        (
+            "(() => new Map([['key' + 1, 'val' + 2]]).entries())()",
+            "x.next().value.join()",
+            "key1,val2",
+        ),
+        (
+            "(() => new Set(['key' + 1]).values())()",
+            "x.next().value",
+            "key1",
+        ),
+        ("Object('boxed' + 1)", "x.valueOf()", "boxed1"),
+        (
+            "Object(98765432109876543210n * 3n)",
+            "String(x.valueOf())",
+            "296296296329629629630",
+        ),
+        (
+            "Object(Symbol('desc' + 1))",
+            "x.valueOf().description",
+            "desc1",
+        ),
+    ];
+    let reuse_freed_memory = "for (let i = 0, kept = []; i < 3000; i++) {
+        kept.push(new Map([['k' + i, 'v' + i]]), Object('s' + i), 10n ** 20n + BigInt(i), Symbol('d' + i));
+    }";
+    for (create, read, expected) in cases {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(&format!("var x = {create}; 0"))
+            .expect("setup");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        engine.eval_script(reuse_freed_memory).expect("allocations");
+        assert_eq!(engine.eval_script(read).expect(read), expected, "{create}");
+    }
+}
