@@ -478,6 +478,11 @@ impl ElementsArena {
         self.slots.free_raw(id.raw())
     }
 
+    #[inline(always)]
+    pub(crate) fn settle_raw(&mut self, raw: u32) -> Option<&ElementsKind> {
+        self.slots.settle(raw)
+    }
+
     /// Returns the number of live buffers.
     pub fn live_len(&self) -> usize {
         self.slots.live_len()
