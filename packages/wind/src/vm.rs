@@ -791,7 +791,7 @@ impl Vm {
         source: &str,
         url: Option<&str>,
     ) -> Result<Value, JsError> {
-        self.collect_if_due(host);
+        self.collect_if_due(host, source.len());
         if let Some(result) = cold_ops::data_script::try_eval_data_script(self, host, source) {
             return result;
         }

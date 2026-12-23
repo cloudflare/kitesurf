@@ -511,3 +511,70 @@ fn a_burst_of_code_leaves_no_room_behind() {
         assert_eq!(run(&mut engine, "(() => () => 5)()()"), "5");
     }
 }
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn a_large_script_collects_dead_code_before_compiling() {
+    let mut engine = engine();
+    run(
+        &mut engine,
+        "var big_src = '(function () { /* ' + ' '.repeat(260 * 1024) + ' */ return 7 })()'; 0",
+    );
+    collect(&mut engine);
+    assert_eq!(run(&mut engine, "eval(big_src)"), "7");
+    let one_round = code_bytes(&engine);
+    assert!(one_round >= 256 * 1024, "{one_round}");
+    let gc_after_one = engine.realm().vm.heap.gc_count();
+    for _ in 0..4 {
+        assert_eq!(run(&mut engine, "eval(big_src)"), "7");
+    }
+    assert!(engine.realm().vm.heap.gc_count() >= gc_after_one + 4);
+    assert!(code_bytes(&engine) < one_round * 2);
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn pre_compile_collection_backs_off_when_it_frees_little() {
+    let mut engine = engine();
+    run(
+        &mut engine,
+        "var kept_fns = []; var keep_src = 'kept_fns.push(function () { /* ' + \
+         ' '.repeat(260 * 1024) + ' */ return 1 }); kept_fns.length'; 0",
+    );
+    collect(&mut engine);
+    assert_eq!(run(&mut engine, "eval(keep_src)"), "1");
+    let gc_before = engine.realm().vm.heap.gc_count();
+    assert_eq!(run(&mut engine, "eval(keep_src)"), "2");
+    assert_eq!(run(&mut engine, "eval(keep_src)"), "3");
+    assert_eq!(run(&mut engine, "eval(keep_src)"), "4");
+    assert_eq!(engine.realm().vm.heap.gc_count(), gc_before + 1);
+    run(&mut engine, "kept_fns = []; keep_src = ''; 0");
+    collect(&mut engine);
+    run(
+        &mut engine,
+        "var drop_src = '(function () { /* ' + ' '.repeat(260 * 1024) + ' */ return 9 })()'; 0",
+    );
+    assert_eq!(run(&mut engine, "eval(drop_src)"), "9");
+    let after_one = engine.realm().vm.heap.gc_count();
+    assert_eq!(run(&mut engine, "eval(drop_src)"), "9");
+    assert_eq!(engine.realm().vm.heap.gc_count(), after_one + 1);
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn small_eval_and_new_function_do_not_trigger_pre_compile_collections() {
+    let mut engine = engine();
+    run(
+        &mut engine,
+        "var held_big; eval('held_big = function () { /* ' + ' '.repeat(260 * 1024) + \
+         ' */ return 1 }'); 0",
+    );
+    assert!(code_bytes(&engine) >= 256 * 1024);
+    collect(&mut engine);
+    let before = engine.realm().vm.heap.gc_count();
+    run(
+        &mut engine,
+        "for (let i = 0; i < 50; i++) { new Function('return ' + i)(); eval('1 + ' + i); } 0",
+    );
+    assert_eq!(engine.realm().vm.heap.gc_count(), before);
+}
