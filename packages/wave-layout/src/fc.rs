@@ -689,7 +689,7 @@ impl<'a> LayoutCtx<'a> {
         Some(root)
     }
 
-    fn apply_style_flags(&mut self, box_id: BoxId, frag_id: FragmentId) {
+    pub(crate) fn apply_style_flags(&mut self, box_id: BoxId, frag_id: FragmentId) {
         let Some(node) = self.boxes.get(box_id) else {
             return;
         };

@@ -155,6 +155,12 @@ pub struct LayoutEngine {
     /// moves boxes or drops lines has to forget it.
     shaped_view: Option<TextView>,
     places: OnceCell<Places>,
+    /// The sweep's records when it laid out the current page, or `None` for the old layout.
+    records: Option<Box<sweep::RecordLayout>>,
+    /// Whether pages lay out with the old engine only. The sweep is on by default.
+    record_layout_off: bool,
+    /// Why the sweep refused the last page, when it did.
+    record_fallback: Option<&'static str>,
 }
 
 /// What besides the fragments decides which text is near the screen. The size of the screen is not
@@ -559,6 +565,37 @@ impl LayoutEngine {
             self.last_quirks = quirks;
             return &self.fragments;
         };
+        if !self.record_layout_off {
+            let viewport_size = PhysicalSize {
+                width: viewport.width,
+                height: viewport.height,
+            };
+            let record_inputs = self.inputs(doc, text);
+            match self.layout_with_records(doc, text, record_inputs, viewport_size) {
+                Ok(()) => {
+                    drop(prev_fragments);
+                    self.cache.clear();
+                    text.shaper.release_spare();
+                    self.fragments.drop_undo_log();
+                    self.text_left = self.fragments.text_bytes().saturating_sub(added_text);
+                    self.restore_scroll_offsets(doc, page_scroll);
+                    self.cache_hits = 0;
+                    self.cache_misses = 0;
+                    self.has_laid_out = true;
+                    self.last_viewport = viewport_key;
+                    self.last_quirks = quirks;
+                    self.record_fallback = None;
+                    return &self.fragments;
+                }
+                Err(reason) => {
+                    self.record_fallback = Some(reason);
+                    self.records = None;
+                    self.fragments.clear();
+                }
+            }
+        } else {
+            self.records = None;
+        }
         let root_style = self.boxes.style(root_box);
         let mode = root_style.map_or(WritingMode::HorizontalTb, |s| s.writing_mode);
         let dir = root_style.map_or(Direction::Ltr, |s| s.direction);
