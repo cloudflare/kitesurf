@@ -548,10 +548,10 @@ fn flatten_into(
 
 fn array_flat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let this = to_object(vm, host, this)?;
-    let depth = flat_depth(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let len = length_of(vm, host, this)?;
+        let depth = flat_depth(vm, host, arg(args, 0))?;
         let species = species_info(vm, host, this)?;
         let target = construct_species(vm, host, species, 0)?;
         if let Some(value) = target {

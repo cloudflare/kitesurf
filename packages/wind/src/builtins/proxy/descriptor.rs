@@ -19,6 +19,7 @@ use crate::vm::Vm;
 
 const DF: &str = "enumerable,configurable,value,writable,get,set";
 
+/// The caller has a root frame open, because a later field can run page code.
 pub(crate) fn to_property_descriptor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -34,6 +35,7 @@ pub(crate) fn to_property_descriptor(
             continue;
         }
         let item = object_get(vm, host, value, atom, value)?;
+        vm.root_temp(item);
         match name {
             "enumerable" => desc.enumerable = Some(crate::vm::ops::to_boolean(vm, item)),
             "configurable" => desc.configurable = Some(crate::vm::ops::to_boolean(vm, item)),

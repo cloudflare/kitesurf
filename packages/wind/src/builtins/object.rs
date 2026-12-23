@@ -570,23 +570,28 @@ fn define_error(
 }
 fn define_props(vm: &mut Vm, host: Host<'_>, target: ObjectId, props: Value) -> R<()> {
     let props = nn(props)?;
-    let mut pending = Vec::new();
     with_roots(vm, |vm| {
+        vm.root_temp(Value::from_object(target));
         vm.root_temp(props);
+        let mut pending = Vec::new();
         for key in own_key_list(vm, host, props)? {
             let Some(entry) = own_lookup(vm, host, props, key)? else { continue };
             if !entry.flags.contains(ENUM) { continue; }
             let atom = match key { KeyKind::Index(index) => index_atom(vm, index), KeyKind::Atom(atom) => atom };
             let desc_value = crate::builtins::reflect::object_get(vm, host, props, atom, props)?;
-            pending.push((key, to_desc(vm, host, desc_value)?));
+            vm.root_temp(desc_value);
+            let desc = to_desc(vm, host, desc_value)?;
+            for value in [desc.value, desc.get, desc.set].into_iter().flatten() {
+                vm.root_temp(value);
+            }
+            pending.push((key, desc));
+        }
+
+        for (key, desc) in pending {
+            if !define_own(vm, host, target, key, &desc)? { return Err(define_error(vm, host, target, key)?); }
         }
         Ok(())
-    })?;
-
-    for (key, desc) in pending {
-        if !define_own(vm, host, target, key, &desc)? { return Err(define_error(vm, host, target, key)?); }
-    }
-    Ok(())
+    })
 }
 fn create(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
     let proto_value = arg(args, 0);
@@ -604,9 +609,12 @@ fn object_create(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R
 fn object_define_property(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = arg(args, 0);
     let id = require_object(target, "Object.defineProperty called on non-object")?;
-    let (key, desc) = (key_kind(vm, host, arg(args, 1))?, to_desc(vm, host, arg(args, 2))?);
-    if !define_fast(vm, host, id, key, &desc)? { return Err(define_error(vm, host, id, key)?); }
-    Ok(target)
+    let key = key_kind(vm, host, arg(args, 1))?;
+    with_roots(vm, |vm| {
+        let desc = to_desc(vm, host, arg(args, 2))?;
+        if !define_fast(vm, host, id, key, &desc)? { return Err(define_error(vm, host, id, key)?); }
+        Ok(target)
+    })
 }
 fn object_define_properties(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = arg(args, 0); let id = require_object(target, "Object.defineProperties called on non-object")?;

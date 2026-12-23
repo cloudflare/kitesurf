@@ -32,7 +32,7 @@ const FIELDS: [Atom; 6] = [
 ];
 
 /// Converts an object to a descriptor, which holds only the fields that the object has or
-/// inherits.
+/// inherits. The caller has a root frame open, because a later field can run page code.
 pub(super) fn to_desc(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Desc> {
     let type_error = |message: &str| Err(err(ErrorKind::TypeError, message));
     let Some(id) = value.as_object() else {
@@ -49,6 +49,7 @@ pub(super) fn to_desc(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Desc> {
         let Some(found) = read_field(vm, host, id, field)? else {
             continue;
         };
+        vm.root_temp(found);
         match field {
             Atom::ENUMERABLE => desc.enumerable = Some(to_bool(vm, found)),
             Atom::CONFIGURABLE => desc.configurable = Some(to_bool(vm, found)),

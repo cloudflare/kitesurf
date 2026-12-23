@@ -440,6 +440,7 @@ struct SetRecord {
     keys: Value,
 }
 
+/// The caller has a root frame open, which keeps the functions for the whole operation.
 #[rustfmt::skip]
 fn set_record(vm: &mut Vm, host: Host<'_>, value: Value) -> R<SetRecord> {
     if value.as_object().is_none() { return Err(err(ErrorKind::TypeError, "Set operation argument is not an object")); }
@@ -452,9 +453,11 @@ fn set_record(vm: &mut Vm, host: Host<'_>, value: Value) -> R<SetRecord> {
     let has_atom = vm.atoms.intern("has");
     let has = get_property(vm, host, value, has_atom)?;
     if !is_callable_value(vm, has) { return Err(err(ErrorKind::TypeError, "Set-like has is not callable")); }
+    vm.root_temp(has);
     let keys_atom = vm.atoms.intern("keys");
     let keys = get_property(vm, host, value, keys_atom)?;
     if !is_callable_value(vm, keys) { return Err(err(ErrorKind::TypeError, "Set-like keys is not callable")); }
+    vm.root_temp(keys);
     Ok(SetRecord { object: value, size: int_size, has, keys })
 }
 
@@ -530,9 +533,9 @@ fn scan_record_keys(vm: &mut Vm, host: Host<'_>, record: &SetRecord, f: impl FnM
 #[rustfmt::skip]
 fn set_union(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = set_this_payload(vm, this, "Set.prototype.union")?;
-    let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        let record = set_record(vm, host, arg(args, 0))?;
         let (iterator, next) = start_record_keys(vm, host, &record)?;
         vm.root_temp(iterator);
         vm.root_temp(next);
@@ -548,9 +551,9 @@ fn set_union(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Valu
 #[rustfmt::skip]
 fn set_intersection(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = set_this_payload(vm, this, "Set.prototype.intersection")?;
-    let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        let record = set_record(vm, host, arg(args, 0))?;
         let (result, out) = result_set(vm, host, SetData::default())?;
         if (size::<Value>(vm, payload) as f64) <= record.size {
             for_each_live_set(vm, payload, |vm, value| {
@@ -573,9 +576,9 @@ fn set_intersection(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
 #[rustfmt::skip]
 fn set_difference(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = set_this_payload(vm, this, "Set.prototype.difference")?;
-    let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        let record = set_record(vm, host, arg(args, 0))?;
         let (result, out) = copy_set(vm, host, payload)?;
         if (size::<Value>(vm, payload) as f64) <= record.size {
             for_each_live_set(vm, out, |vm, value| {
@@ -595,9 +598,9 @@ fn set_difference(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R
 #[rustfmt::skip]
 fn set_symmetric_difference(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = set_this_payload(vm, this, "Set.prototype.symmetricDifference")?;
-    let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        let record = set_record(vm, host, arg(args, 0))?;
         let (iterator, next) = start_record_keys(vm, host, &record)?;
         vm.root_temp(iterator);
         vm.root_temp(next);
@@ -613,9 +616,9 @@ fn set_symmetric_difference(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Va
 #[rustfmt::skip]
 fn set_is_subset_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = set_this_payload(vm, this, "Set.prototype.isSubsetOf")?;
-    let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        let record = set_record(vm, host, arg(args, 0))?;
         if (size::<Value>(vm, payload) as f64) > record.size { return Ok(FALSE); }
         let subset = for_each_live_set(vm, payload, |vm, value| record_has(vm, host, &record, value))?;
         Ok(bool_value(subset))
@@ -625,9 +628,9 @@ fn set_is_subset_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
 #[rustfmt::skip]
 fn set_is_superset_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = set_this_payload(vm, this, "Set.prototype.isSupersetOf")?;
-    let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        let record = set_record(vm, host, arg(args, 0))?;
         if (size::<Value>(vm, payload) as f64) < record.size { return Ok(FALSE); }
         let mut result = TRUE;
         scan_record_keys(vm, host, &record, |vm, _, value| {
@@ -641,9 +644,9 @@ fn set_is_superset_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
 #[rustfmt::skip]
 fn set_is_disjoint_from(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = set_this_payload(vm, this, "Set.prototype.isDisjointFrom")?;
-    let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        let record = set_record(vm, host, arg(args, 0))?;
         if (size::<Value>(vm, payload) as f64) <= record.size {
             let disjoint = for_each_live_set(vm, payload, |vm, value| Ok(!record_has(vm, host, &record, value)?))?;
             return Ok(bool_value(disjoint));

@@ -29,6 +29,8 @@ mod part_tests;
 mod sweep;
 mod weak;
 #[cfg(test)]
+mod unrooted_tests;
+#[cfg(test)]
 mod young_job_tests;
 #[cfg(test)]
 mod young_outside_tests;
