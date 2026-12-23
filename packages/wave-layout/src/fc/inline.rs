@@ -2625,6 +2625,7 @@ fn shapes_alike(a: &BoxStyle, b: &BoxStyle) -> bool {
     let plain = |s: &BoxStyle| !(s.text_transform_uppercase() || s.text_transform_lowercase() || s.text_transform_capitalize());
     plain(a) && plain(b)
         && a.font_size.to_bits() == b.font_size.to_bits()
+        && a.font_style == b.font_style
         && a.letter_spacing.to_bits() == b.letter_spacing.to_bits()
         && a.word_spacing.to_bits() == b.word_spacing.to_bits()
         && (a.font_kerning, a.font_ligatures, a.writing_mode) == (b.font_kerning, b.font_ligatures, b.writing_mode)
