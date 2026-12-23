@@ -607,7 +607,9 @@ console.log("[build-wasm] post-pass: capture the built-ins that imports call");
 console.log("[build-wasm] minify kitesurf_core.js → kitesurf_core.glue.js");
 {
   // V8 parses this file again for each page, so its comments and long names cost time.
-  const { transformSync } = createRequire(resolve(ROOT, "packages/page-script/package.json"))("esbuild");
+  const { transformSync } = createRequire(resolve(ROOT, "packages/page-script/package.json"))(
+    "esbuild",
+  );
   const glue = readFileSync(resolve(PKG_DIR, "kitesurf_core.js"), "utf8");
   const options = { minify: true, keepNames: true, target: "esnext", format: "esm" };
   writeFileSync(resolve(PKG_DIR, "kitesurf_core.glue.js"), transformSync(glue, options).code);
