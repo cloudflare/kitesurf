@@ -2182,10 +2182,11 @@ class Element extends NodeBase implements Idl.Element {
   }
 
   get children() {
-    const cached = childrenCache.get(this);
-    if (cached) return cached;
-    const coll = makeChildrenCollection(this._id);
-    childrenCache.set(this, coll);
+    let coll = childrenCache.get(this)?.deref();
+    if (!coll) {
+      coll = makeChildrenCollection(this._id, this);
+      childrenCache.set(this, new WeakRef(coll));
+    }
     return coll;
   }
 

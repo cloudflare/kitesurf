@@ -248,9 +248,11 @@ export const stampedPiIds = new Set<number>();
 
 export const commentData = new Map<number, string>();
 
-export const nodeListCache = new WeakMap<object, NodeListCls<NodeBase>>();
-
-export const childrenCache = new WeakMap<object, HtmlCollectionCls>();
+// Weak refs keep identity while held; page mutations pin a list to its owner.
+export const nodeListCache = new WeakMap<object, WeakRef<NodeListCls<NodeBase>>>();
+export const childrenCache = new WeakMap<object, WeakRef<HtmlCollectionCls>>();
+export const pinnedNodeLists = new WeakMap<object, Set<NodeListCls<NodeBase>>>();
+export const pinnedChildren = new WeakMap<object, HtmlCollectionCls>();
 
 // An element has one map of its attributes for as long as a script can tell. Pages that compare
 // trees read it from every element once, so the shim does not hold it.
@@ -269,6 +271,7 @@ export const sizesCache = new WeakMap<object, WeakRef<DOMTokenListCls>>();
 // itself would each go through its proxy.
 export interface NodeListSource {
   items(): NodeBase[];
+  itemAt?(index: number): NodeBase | undefined;
 }
 export const nodeListSources = new WeakMap<object, NodeListSource>();
 

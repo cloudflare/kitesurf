@@ -527,7 +527,11 @@ export function nodePeek(nodeId: number): NodeBase | null {
 }
 
 export type CollectionSeqKind = "mutation" | "tree" | "class" | "name" | "form" | "select";
-type MakeNodeList = <T extends NodeBase>(source: number | (() => T[])) => NodeListCls<T>;
+type MakeNodeList = <T extends NodeBase>(
+  source: number | (() => T[]),
+  owner?: object | null,
+  seqKind?: CollectionSeqKind,
+) => NodeListCls<T>;
 type MakeHtmlCollection = {
   (
     getList: () => Element[],
@@ -550,9 +554,9 @@ type QualifiedNameFilter = typeof import("./collections.js").filterByQualifiedNa
 type StyleSheetStubFactory = typeof import("./collections.js").makeStyleSheetStub;
 let makeNodeListFn: MakeNodeList | null = null;
 let makeHtmlCollectionFn: MakeHtmlCollection | null = null;
-type MakeChildrenCollection = (parentId: number) => HtmlCollectionCls;
+type MakeChildrenCollection = (parentId: number, owner?: object | null) => HtmlCollectionCls;
 let makeChildrenCollectionFn: MakeChildrenCollection | null = null;
-type MakeTreeCollection = (getList: () => Element[]) => HtmlCollectionCls;
+type MakeTreeCollection = (getList: () => Element[], owner?: object | null) => HtmlCollectionCls;
 let makeTreeCollectionFn: MakeTreeCollection | null = null;
 type MakeDOMTokenList = (
   el: Element,
@@ -582,8 +586,10 @@ export function setMakeNamedNodeMap(fn: MakeNamedNodeMap): void {
 }
 export function makeNodeList<T extends NodeBase = NodeBase>(
   source: number | (() => T[]),
+  owner?: object | null,
+  seqKind?: CollectionSeqKind,
 ): NodeListCls<T> {
-  return makeNodeListFn!(source);
+  return makeNodeListFn!(source, owner, seqKind);
 }
 export function makeHtmlCollection(
   getList: () => Element[],
@@ -606,11 +612,14 @@ export function makeHtmlCollection(
   if (protoCls === undefined) return makeHtmlCollectionFn!(getList, undefined, extras, seqKind);
   return makeHtmlCollectionFn!(getList, protoCls, extras, seqKind);
 }
-export function makeChildrenCollection(parentId: number): HtmlCollectionCls {
-  return makeChildrenCollectionFn!(parentId);
+export function makeChildrenCollection(parentId: number, owner?: object | null): HtmlCollectionCls {
+  return makeChildrenCollectionFn!(parentId, owner);
 }
-export function makeTreeCollection(getList: () => Element[]): HtmlCollectionCls {
-  return makeTreeCollectionFn!(getList);
+export function makeTreeCollection(
+  getList: () => Element[],
+  owner?: object | null,
+): HtmlCollectionCls {
+  return makeTreeCollectionFn!(getList, owner);
 }
 export function makeClassCollection(getList: () => Element[]): HtmlCollectionCls {
   return makeHtmlCollectionFn!(getList, undefined, undefined, "class");
