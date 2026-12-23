@@ -202,6 +202,21 @@ fn append_owned<T>(dst: &mut Vec<T>, items: impl IntoIterator<Item = T>) -> Rang
     Range::new(start, dst.len() as u32 - start)
 }
 
+const QUARTER_GROW_AT: usize = 128 * 1024;
+
+/// Grows a large AST list by a quarter instead of doubling so huge scripts do not keep
+/// half a vector unused or copy into a 2x block alongside the old one.
+#[cold]
+#[inline(never)]
+fn grow_arena_list<T>(list: &mut Vec<T>) {
+    let len = list.len();
+    if len >= QUARTER_GROW_AT {
+        list.reserve_exact(len / 4);
+    } else {
+        list.reserve(1);
+    }
+}
+
 impl AstArena {
     /// Creates an empty arena with a reserved empty string id.
     pub fn new() -> Self {
@@ -240,7 +255,10 @@ impl AstArena {
         if hint < 256 {
             return arena;
         }
-        arena.exprs.reserve(hint / 5);
+        const MAX_EXPR_HINT: usize = 2 * 1024 * 1024;
+        arena
+            .exprs
+            .reserve((source_len / 9).clamp(hint / 5, MAX_EXPR_HINT));
         arena.expr_list.reserve(hint / 32);
         arena.stmts.reserve(hint / 32);
         arena.stmt_list.reserve(hint / 32);
@@ -313,13 +331,21 @@ impl AstArena {
         self.strings.rewind(mark.strings);
     }
 
+    #[inline]
     pub(crate) fn push_expr(&mut self, kind: ExprKind, span: Span) -> ExprId {
+        if self.exprs.len() == self.exprs.capacity() {
+            grow_arena_list(&mut self.exprs);
+        }
         let id = ExprId(self.exprs.len() as u32);
         self.exprs.push(Expr { kind, span });
         id
     }
 
+    #[inline]
     pub(crate) fn push_stmt(&mut self, kind: StmtKind, span: Span) -> StmtId {
+        if self.stmts.len() == self.stmts.capacity() {
+            grow_arena_list(&mut self.stmts);
+        }
         let id = StmtId(self.stmts.len() as u32);
         self.stmts.push(Stmt { kind, span });
         id
@@ -587,5 +613,85 @@ impl AstArena {
 
     pub(crate) fn pat_ident(&mut self, atom: crate::atom::Atom, span: Span) -> PatId {
         self.push_pat(PatKind::Ident(atom), span)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_expr_and_stmt_lists_grow_by_quarter() {
+        let mut arena = AstArena::new();
+        arena.exprs.reserve_exact(QUARTER_GROW_AT);
+        for i in 0..QUARTER_GROW_AT {
+            let id = arena.push_expr(ExprKind::Null, Span::new(i as u32, i as u32));
+            assert_eq!(id.0, i as u32);
+        }
+        assert_eq!(arena.exprs.len(), QUARTER_GROW_AT);
+        assert_eq!(arena.exprs.capacity(), QUARTER_GROW_AT);
+
+        let mark = arena.mark();
+        let id = arena.push_expr(ExprKind::Boolean(true), Span::new(1, 2));
+        assert_eq!(id.0, QUARTER_GROW_AT as u32);
+        assert_eq!(
+            arena.exprs.capacity(),
+            QUARTER_GROW_AT + QUARTER_GROW_AT / 4
+        );
+        assert!(matches!(arena.expr(id).kind, ExprKind::Boolean(true)));
+        arena.rewind(mark);
+        assert_eq!(arena.exprs.len(), QUARTER_GROW_AT);
+
+        arena.stmts.reserve_exact(QUARTER_GROW_AT);
+        for i in 0..QUARTER_GROW_AT {
+            let sid = arena.push_stmt(StmtKind::Empty, Span::new(i as u32, i as u32));
+            assert_eq!(sid.0, i as u32);
+        }
+        assert_eq!(arena.stmts.capacity(), QUARTER_GROW_AT);
+
+        let sid = arena.push_stmt(StmtKind::Debugger, Span::new(3, 4));
+        assert_eq!(sid.0, QUARTER_GROW_AT as u32);
+        assert_eq!(
+            arena.stmts.capacity(),
+            QUARTER_GROW_AT + QUARTER_GROW_AT / 4
+        );
+        assert!(matches!(arena.stmt(sid).kind, StmtKind::Debugger));
+    }
+
+    #[test]
+    fn source_hint_clamps_expr_reserve_for_small_large_and_huge_sources() {
+        assert_eq!(AstArena::with_source_hint(100).exprs.capacity(), 0);
+        assert_eq!(AstArena::with_source_hint(10_000).exprs.capacity(), 2_000);
+        assert_eq!(
+            AstArena::with_source_hint(350_000).exprs.capacity(),
+            (256 * 1024) / 5
+        );
+        assert_eq!(
+            AstArena::with_source_hint(9_000_000).exprs.capacity(),
+            1_000_000
+        );
+        assert_eq!(
+            AstArena::with_source_hint(100_000_000).exprs.capacity(),
+            2 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn eval_direct_and_indirect_preserve_results_and_source_text() {
+        let script = r#"
+            const direct = (function () {
+                let x = 20;
+                const fn1 = eval("(function f1() { return x + 22; })");
+                return [fn1(), fn1.toString()];
+            })();
+            const indirectEval = eval;
+            const fn2 = indirectEval("(function f2() { return 7 * 6; })");
+            [direct[0], direct[1], fn2(), fn2.toString()].join("|")
+        "#;
+        let out = crate::eval_fresh(script).expect("eval");
+        assert_eq!(
+            out,
+            "42|function f1() { return x + 22; }|42|function f2() { return 7 * 6; }"
+        );
     }
 }
