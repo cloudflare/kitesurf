@@ -113,7 +113,7 @@ fn mid_call_search_keeps_initial_bounds() {
         (
             "var b=new ArrayBuffer(16);var a=new Int32Array(b);\
              String(a.indexOf(undefined,{valueOf:function(){b.transfer();return 0}}))",
-            "0",
+            "-1",
         ),
         (
             "var b=new ArrayBuffer(16);var a=new Int32Array(b);\

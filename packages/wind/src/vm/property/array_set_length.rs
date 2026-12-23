@@ -34,6 +34,10 @@ pub(super) fn set_array_length(
     id: ObjectId,
     raw: Value,
 ) -> Result<bool, JsError> {
+    let header = vm.heap.header(id);
+    if !super::super::reflect_api::is_array_length_writable(vm, header) {
+        return Ok(false);
+    }
     let first = super::super::ops::to_number(vm, host, raw)?;
     let new_len = crate::builtins::number_ops::to_uint32(first);
     let second = super::super::ops::to_number(vm, host, raw)?;

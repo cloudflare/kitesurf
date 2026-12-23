@@ -83,14 +83,15 @@ pub(super) fn array_from(
             ));
         }
         if !method.is_nullish() {
-            let iterator = vm.call_value(method, items, &[], host)?;
-            vm.root_temp(iterator);
+            vm.root_temp(method);
             let target = if value_is_constructor(vm, this) {
                 construct_value_inner(vm, host, this, &[])?
             } else {
                 array_with_len(vm, 0)?
             };
             vm.root_temp(target);
+            let iterator = vm.call_value(method, items, &[], host)?;
+            vm.root_temp(iterator);
             from_iterable(vm, host, iterator, mapfn, this_arg, target)?;
             return Ok(target);
         }

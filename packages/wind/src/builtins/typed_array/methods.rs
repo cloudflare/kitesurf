@@ -138,15 +138,6 @@ pub(super) fn collect_source(
     Ok(out)
 }
 
-fn close_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value) {
-    let return_atom = crate::atom::Atom::RETURN;
-    if let Ok(method) = get_property(vm, host, iterator, return_atom)
-        && is_callable(vm, method)
-    {
-        let _ = vm.call_value(method, iterator, &[], host);
-    }
-}
-
 pub(super) fn collect_iterable_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -170,41 +161,22 @@ pub(super) fn collect_iterable_values(
         let done_atom = crate::atom::Atom::DONE;
         let value_atom = crate::atom::Atom::VALUE;
         let mut values = Vec::new();
-        let mut finished = false;
-        let result = (|| {
-            loop {
-                vm.charge_work(ELEMENT_ACCESS_WORK)?;
-                let step = vm.call_value(next, iterator, &[], host)?;
-                if !step.is_object() {
-                    return Err(te("iterator result is not an object"));
-                }
-                vm.root_temp(step);
-                let done = get_property(vm, host, step, done_atom)?;
-                if to_bool(vm, done) {
-                    finished = true;
-                    break;
-                }
-                let value = get_property(vm, host, step, value_atom)?;
-                vm.root_temp(value);
-                values.push(value);
+        loop {
+            vm.charge_work(ELEMENT_ACCESS_WORK)?;
+            let step = vm.call_value(next, iterator, &[], host)?;
+            if !step.is_object() {
+                return Err(te("iterator result is not an object"));
             }
-            Ok(values)
-        })();
-        match result {
-            Ok(values) => Ok(values),
-            Err(err) => {
-                if !finished {
-                    let thrown = vm.take_thrown_value(&err);
-                    close_iterator(vm, host, iterator);
-                    if let Some(value) = thrown {
-                        let returned = err.clone();
-                        vm.record_thrown_value(err, value);
-                        return Err(returned);
-                    }
-                }
-                Err(err)
+            vm.root_temp(step);
+            let done = get_property(vm, host, step, done_atom)?;
+            if to_bool(vm, done) {
+                break;
             }
+            let value = get_property(vm, host, step, value_atom)?;
+            vm.root_temp(value);
+            values.push(value);
         }
+        Ok(values)
     })
 }
 
@@ -846,11 +818,7 @@ pub(super) fn ta_index_of(
     let search = arg(args, 0);
     let (parts, valid_len) = refresh_view(vm, host, this)?;
     if search.is_undefined() {
-        return Ok(if from < len && valid_len < len {
-            Value::from_number(f64::from(from.max(valid_len)))
-        } else {
-            Value::from_i32(-1)
-        });
+        return Ok(Value::from_i32(-1));
     }
     let Some(target) = search_element(vm, parts.kind, search, false) else {
         return Ok(Value::from_i32(-1));
@@ -890,11 +858,7 @@ pub(super) fn ta_rindex(
     let search = arg(args, 0);
     let (parts, valid_len) = refresh_view(vm, host, this)?;
     if search.is_undefined() {
-        return Ok(if start >= valid_len && start < len {
-            Value::from_number(f64::from(start))
-        } else {
-            Value::from_i32(-1)
-        });
+        return Ok(Value::from_i32(-1));
     }
     let Some(target) = search_element(vm, parts.kind, search, false) else {
         return Ok(Value::from_i32(-1));
