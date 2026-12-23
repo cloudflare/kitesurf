@@ -325,6 +325,21 @@ impl StringArena {
         self.alloc(StringKind::Utf16(units.into_boxed_slice()))
     }
 
+    /// Interns pure ASCII text directly without re-scanning or allocating a temporary Vec.
+    /// Empty and single-byte strings still resolve to their preallocated static ids.
+    #[inline]
+    pub(crate) fn intern_ascii(&mut self, text: &str) -> StringId {
+        debug_assert!(text.is_ascii());
+        let bytes = text.as_bytes();
+        if bytes.is_empty() {
+            return StringId::EMPTY;
+        }
+        if bytes.len() == 1 {
+            return StringId(u32::from(bytes[0]) + 1);
+        }
+        self.alloc_with_ascii(StringKind::Ascii(AsciiText::from_ascii(text)), true)
+    }
+
     /// Creates a slice view of `parent`, clamping ranges to the parent length.
     /// Slice views compose onto one root. A Latin-1 view smaller than 64 units
     /// or 1/16 of a root longer than 64 units copies out, so a small slice keeps

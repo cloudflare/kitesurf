@@ -5,7 +5,7 @@
 //! ECMA-262 `JSON` parse/stringify, reviver/replacer, and raw JSON support.
 
 use super::json_codec::{
-    JsonSources, json_parse_into_heap, json_parse_into_heap_with_sources, json_stringify_value,
+    JsonSources, json_parse_string, json_parse_string_with_sources, json_stringify_value,
     validate_json_primitive,
 };
 use super::object::{define_data, is_callable};
@@ -304,23 +304,17 @@ fn parse_native(
     args: &[Value],
 ) -> R<Value> {
     let text = to_str(vm, host, arg(args, 0))?;
-    let text = vm.heap.strings.name_text(text);
     let reviver = arg(args, 1);
     with_roots(vm, |vm| {
+        vm.root_temp(Value::from_string(text));
         vm.root_temp(reviver);
         let object_proto = vm.intrinsics.object_proto;
         let array_proto = vm.intrinsics.array_proto;
         if !is_callable(vm, reviver) {
-            return json_parse_into_heap(
-                &text,
-                &mut vm.heap,
-                &mut vm.atoms,
-                object_proto,
-                array_proto,
-            );
+            return json_parse_string(text, &mut vm.heap, &mut vm.atoms, object_proto, array_proto);
         }
-        let (parsed, mut sources) = json_parse_into_heap_with_sources(
-            &text,
+        let (parsed, mut sources) = json_parse_string_with_sources(
+            text,
             &mut vm.heap,
             &mut vm.atoms,
             object_proto,
@@ -841,7 +835,7 @@ mod tests {
     }
 
     use crate::atom::AtomTable;
-    use crate::builtins::json_codec::MAX_JSON_DEPTH;
+    use crate::builtins::json_codec::{MAX_JSON_DEPTH, json_parse_into_heap};
     use crate::heap::{ElementsKind, Heap, ObjHeader};
     use crate::shape::MAX_SHAPE_PROPS;
     struct Fixture { heap: Heap, atoms: AtomTable }

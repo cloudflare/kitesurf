@@ -2,17 +2,22 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 //! Direct-to-heap JSON parsing and SWAR/SIMD-escaped JSON serialization.
+use smallvec::SmallVec;
+
 use crate::atom::{Atom, AtomTable};
 use crate::error::{ErrorKind, JsError};
 
 use super::json_errors::{fault, unexpected_token};
 use crate::heap::{ElementsKind, FLAG_CALLABLE, Heap, ObjHeader, ObjectKind, SlabClass};
 use crate::shape::{DictObject, MAX_SHAPE_PROPS, PropertyFlags};
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 #[path = "json_members.rs"]
 mod members;
+#[path = "json_shape_cache.rs"]
+mod shape_cache;
 #[path = "json_stringify.rs"]
 mod stringify;
+use shape_cache::{NO_HINT, ShapeCache, ShapeHint};
 pub use stringify::json_stringify_value;
 pub(crate) use stringify::{DirectResult, json_stringify_direct};
 
@@ -190,6 +195,7 @@ fn scan_number(input: &str, bytes: &[u8], start: usize) -> Result<usize, JsError
     Ok(pos)
 }
 enum ParsedStr<'a> {
+    Ascii(&'a str),
     Plain(&'a str),
     Units(Vec<u16>),
 }
@@ -202,15 +208,38 @@ struct Parser<'a> {
     proto_obj: Option<ObjectId>,
     proto_arr: Option<ObjectId>,
     sources: Option<&'a mut JsonSources>,
+    entries: SmallVec<[(Atom, Value); 8]>,
+    entry_sources: Vec<(usize, String)>,
+    array_values: SmallVec<[Value; 8]>,
+    shape_cache: Option<Box<ShapeCache>>,
+    objects_seen: u32,
+}
+enum CacheOutcome {
+    Hit(ObjectId, ShapeHint),
+    Continue { is_first: bool },
+    Closed,
 }
 impl<'a> Parser<'a> {
-    fn record_source(&mut self, owner: ObjectId, key: String, value: Value, start: usize) {
-        if value.is_object() || self.sources.is_none() {
+    #[inline]
+    fn record_array_source(&mut self, owner: ObjectId, index: u32, value: Value, start: usize) {
+        if self.sources.is_none() || value.is_object() {
             return;
         }
+        self.record_array_source_slow(owner, index, value, start);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_array_source_slow(
+        &mut self,
+        owner: ObjectId,
+        index: u32,
+        value: Value,
+        start: usize,
+    ) {
         let source = self.input[start..self.pos].to_owned();
         if let Some(sources) = self.sources.as_deref_mut() {
-            sources.record(owner, key, value, source);
+            sources.record(owner, index.to_string(), value, source);
         }
     }
     #[inline]
@@ -218,11 +247,19 @@ impl<'a> Parser<'a> {
         #[cfg(feature = "gc_zeal")]
         self.heap.roots.push(_value);
     }
+    #[inline(always)]
+    #[rustfmt::skip]
     fn skip_ws(&mut self) {
+        if self.bytes.get(self.pos).is_none_or(|&byte| byte > b' ') { return; }
+        self.skip_ws_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[rustfmt::skip]
+    fn skip_ws_slow(&mut self) {
         while let Some(&byte) = self.bytes.get(self.pos) {
-            if !matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
-                break;
-            }
+            if !matches!(byte, b' ' | b'\t' | b'\n' | b'\r') { break; }
             self.pos += 1;
         }
     }
@@ -230,11 +267,10 @@ impl<'a> Parser<'a> {
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
+    #[rustfmt::skip]
     fn parse_document(&mut self) -> Result<Value, JsError> {
         self.skip_ws();
-        if self.pos >= self.bytes.len() {
-            return Err(unexpected_token(self.input, self.pos));
-        }
+        if self.pos >= self.bytes.len() { return Err(unexpected_token(self.input, self.pos)); }
         let start = self.pos;
         let value = self.parse_value(0)?;
         if !value.is_object() && self.sources.is_some() {
@@ -245,20 +281,16 @@ impl<'a> Parser<'a> {
         }
         self.skip_ws();
         if self.pos != self.bytes.len() {
-            return Err(fault(
-                self.input,
-                "Unexpected non-whitespace character after JSON",
-                self.pos,
-            ));
+            let message = "Unexpected non-whitespace character after JSON";
+            return Err(fault(self.input, message, self.pos));
         }
         Ok(value)
     }
+    #[rustfmt::skip]
     fn parse_value(&mut self, depth: usize) -> Result<Value, JsError> {
-        let byte = self
-            .peek()
-            .ok_or_else(|| unexpected_token(self.input, self.pos))?;
+        let byte = self.peek().ok_or_else(|| unexpected_token(self.input, self.pos))?;
         match byte {
-            b'{' => self.parse_object(depth + 1),
+            b'{' => self.parse_object_hint(depth + 1, ShapeHint::NONE).map(|(v, _)| v),
             b'[' => self.parse_array(depth + 1),
             b'"' => self.parse_string_value(),
             b't' => self.expect_literal(b"true", Value::TRUE),
@@ -278,9 +310,17 @@ impl<'a> Parser<'a> {
             Err(unexpected_token(self.input, self.pos + same.count()))
         }
     }
+    #[rustfmt::skip]
     fn parse_string_parts(&mut self) -> Result<ParsedStr<'a>, JsError> {
         let start = self.pos + 1;
-        let at = start + scan_ascii_stop::<false>(&self.bytes[start..]);
+        let mut at = start + scan_ascii_stop::<true>(&self.bytes[start..]);
+        if self.bytes.get(at) == Some(&b'"') {
+            self.pos = at + 1;
+            return Ok(ParsedStr::Ascii(&self.input[start..at]));
+        }
+        if matches!(self.bytes.get(at), Some(&byte) if byte >= 0x80) {
+            at += scan_ascii_stop::<false>(&self.bytes[at..]);
+        }
         match self.bytes.get(at) {
             None => return Err(fault(self.input, "Unterminated string", at)),
             Some(b'"') => {
@@ -289,35 +329,20 @@ impl<'a> Parser<'a> {
             }
             Some(b'\\') => {}
             Some(_) => {
-                return Err(fault(
-                    self.input,
-                    "Bad control character in string literal",
-                    at,
-                ));
+                return Err(fault(self.input, "Bad control character in string literal", at));
             }
         }
         let mut units = Vec::new();
         push_utf8_units(&self.input[start..at], &mut units);
         self.pos = at;
         loop {
-            let byte = self
-                .bytes
-                .get(self.pos)
-                .copied()
+            let byte = self.bytes.get(self.pos).copied()
                 .ok_or_else(|| fault(self.input, "Unterminated string", self.pos))?;
             match byte {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(ParsedStr::Units(units));
-                }
+                b'"' => { self.pos += 1; return Ok(ParsedStr::Units(units)); }
                 b'\\' => self.decode_escape(&mut units)?,
-                0..=0x1F => {
-                    return Err(fault(
-                        self.input,
-                        "Bad control character in string literal",
-                        self.pos,
-                    ));
-                }
+                0..=0x1F => return Err(fault(
+                    self.input, "Bad control character in string literal", self.pos)),
                 _ => {
                     let run = scan_ascii_stop::<false>(&self.bytes[self.pos..]);
                     push_utf8_units(&self.input[self.pos..self.pos + run], &mut units);
@@ -326,11 +351,10 @@ impl<'a> Parser<'a> {
             }
         }
     }
+    #[rustfmt::skip]
     fn decode_escape(&mut self, units: &mut Vec<u16>) -> Result<(), JsError> {
         self.pos += 1;
-        let escape = self
-            .peek()
-            .ok_or_else(|| unexpected_token(self.input, self.pos))?;
+        let escape = self.peek().ok_or_else(|| unexpected_token(self.input, self.pos))?;
         if escape != b'u' {
             let value = simple_escape(escape)
                 .ok_or_else(|| fault(self.input, "Bad escaped character", self.pos))?;
@@ -341,9 +365,7 @@ impl<'a> Parser<'a> {
         let mut value = 0u16;
         for _ in 0..4 {
             self.pos += 1;
-            let nibble = self
-                .peek()
-                .and_then(hex_value)
+            let nibble = self.peek().and_then(hex_value)
                 .ok_or_else(|| fault(self.input, "Bad Unicode escape", self.pos))?;
             value = value * 16 + nibble;
         }
@@ -353,7 +375,7 @@ impl<'a> Parser<'a> {
     }
     fn parse_string_value(&mut self) -> Result<Value, JsError> {
         let id = match self.parse_string_parts()? {
-            ParsedStr::Plain(text) if text.is_ascii() => self.heap.alloc_latin1(text.as_bytes()),
+            ParsedStr::Ascii(text) => self.heap.strings.intern_ascii(text),
             ParsedStr::Plain(text) => self.heap.strings.intern_name(text),
             ParsedStr::Units(units) => self.heap.strings.intern_utf16(&units),
         };
@@ -361,7 +383,7 @@ impl<'a> Parser<'a> {
     }
     fn parse_key_atom(&mut self) -> Result<Atom, JsError> {
         let atom = match self.parse_string_parts()? {
-            ParsedStr::Plain(text) => self.atoms.intern(text),
+            ParsedStr::Ascii(text) | ParsedStr::Plain(text) => self.atoms.intern(text),
             ParsedStr::Units(units) => {
                 let text = crate::names::from_units(&units);
                 self.atoms.intern(&text)
@@ -369,10 +391,71 @@ impl<'a> Parser<'a> {
         };
         Ok(atom)
     }
+    #[rustfmt::skip]
     fn parse_number(&mut self) -> Result<Value, JsError> {
-        let start = self.pos;
-        self.pos = scan_number(self.input, self.bytes, start)?;
-        let text = &self.input[start..self.pos];
+        let (start, bytes) = (self.pos, self.bytes);
+        let mut pos = start;
+        let negative = bytes.get(pos) == Some(&b'-');
+        if negative { pos += 1; }
+        let Some(&first) = bytes.get(pos) else {
+            return Err(fault(self.input, "No number after minus sign", pos));
+        };
+        if first == b'0' {
+            pos += 1;
+            return match bytes.get(pos) {
+                Some(b'0'..=b'9') => Err(fault(self.input, "Unexpected number", pos)),
+                Some(b'.' | b'e' | b'E') => self.parse_float(start, pos),
+                _ => {
+                    self.pos = pos;
+                    Ok(if negative { Value::from_f64(-0.0) } else { Value::ZERO })
+                }
+            };
+        }
+        if !matches!(first, b'1'..=b'9') {
+            return Err(fault(self.input, "No number after minus sign", pos));
+        }
+        let (mut acc, mut digits) = (u64::from(first - b'0'), 1u32);
+        pos += 1;
+        while let Some(&byte) = bytes.get(pos) {
+            let digit = byte.wrapping_sub(b'0');
+            if digit > 9 { break; }
+            if digits < 10 { acc = acc * 10 + u64::from(digit); }
+            digits = digits.saturating_add(1);
+            pos += 1;
+        }
+        if matches!(bytes.get(pos), Some(b'.' | b'e' | b'E')) || digits > 10 {
+            return self.parse_float(start, pos);
+        }
+        let limit = i32::MAX as u64 + u64::from(negative);
+        if acc <= limit {
+            self.pos = pos;
+            let value = if negative { 0u32.wrapping_sub(acc as u32) as i32 } else { acc as i32 };
+            return Ok(Value::from_i32(value));
+        }
+        self.parse_float(start, pos)
+    }
+
+    #[inline(never)]
+    #[rustfmt::skip]
+    fn parse_float(&mut self, start: usize, mut pos: usize) -> Result<Value, JsError> {
+        let bytes = self.bytes;
+        if bytes.get(pos) == Some(&b'.') {
+            pos += 1;
+            if !matches!(bytes.get(pos), Some(b'0'..=b'9')) {
+                return Err(fault(self.input, "Unterminated fractional number", pos));
+            }
+            while matches!(bytes.get(pos), Some(b'0'..=b'9')) { pos += 1; }
+        }
+        if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+            pos += 1;
+            if matches!(bytes.get(pos), Some(b'+' | b'-')) { pos += 1; }
+            if !matches!(bytes.get(pos), Some(b'0'..=b'9')) {
+                return Err(fault(self.input, "Exponent part is missing a number", pos));
+            }
+            while matches!(bytes.get(pos), Some(b'0'..=b'9')) { pos += 1; }
+        }
+        self.pos = pos;
+        let text = &self.input[start..pos];
         fast_float2::parse::<f64, _>(text)
             .or_else(|_| text.parse::<f64>())
             .map(Value::from_number)
@@ -392,131 +475,293 @@ impl<'a> Parser<'a> {
         id
     }
     #[rustfmt::skip]
-    fn parse_object(&mut self, depth: usize) -> Result<Value, JsError> {
+    fn parse_object_hint(
+        &mut self, depth: usize, hint: ShapeHint,
+    ) -> Result<(Value, ShapeHint), JsError> {
         if depth > MAX_JSON_DEPTH { return Err(fault(self.input, "Too much nesting", self.pos)); }
         self.pos += 1;
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(Value::from_object(self.alloc_object(SlabClass::Class0, false)));
+            let id = self.alloc_object(SlabClass::Class0, false);
+            return Ok((Value::from_object(id), ShapeHint::NONE));
         }
-        let mut entries: Vec<(Atom, Value, Option<String>)> = Vec::new();
+        self.objects_seen = self.objects_seen.saturating_add(1);
+        let (base, src_base) = (self.entries.len(), self.entry_sources.len());
         let mut is_first = true;
+        if self.sources.is_none() && hint.slot != NO_HINT {
+            match self.try_cached_keys(depth, base, hint.slot, hint.shape, 0)? {
+                CacheOutcome::Hit(id, next) => return Ok((Value::from_object(id), next)),
+                CacheOutcome::Closed => return Ok(self.finish_object(base, src_base)),
+                CacheOutcome::Continue { is_first: first } => is_first = first,
+            }
+        }
+        if let Some((id, next)) = self.parse_object_entries(depth, base, is_first)? {
+            return Ok((Value::from_object(id), next));
+        }
+        Ok(self.finish_object(base, src_base))
+    }
+    #[rustfmt::skip]
+    fn parse_object_entries(
+        &mut self, depth: usize, base: usize, is_first: bool,
+    ) -> Result<Option<(ObjectId, ShapeHint)>, JsError> {
+        let (mut is_first, mut first_entry) = (is_first, is_first);
         loop {
             self.skip_ws();
             if self.peek() != Some(b'"') {
-                let what = if is_first { "Expected property name or '}'" } else { "Expected double-quoted property name" };
+                let what = if is_first { "Expected property name or '}'" } else {
+                    "Expected double-quoted property name"
+                };
                 return Err(fault(self.input, what, self.pos));
             }
             is_first = false;
             let atom = self.parse_key_atom()?;
             self.skip_ws();
-            if self.peek() != Some(b':') { return Err(fault(self.input, "Expected ':' after property name", self.pos)); }
+            if self.peek() != Some(b':') {
+                return Err(fault(self.input, "Expected ':' after property name", self.pos));
+            }
             self.pos += 1;
             self.skip_ws();
             let start = self.pos;
             let value = self.parse_value(depth)?;
-            let source = if self.sources.is_some() && !value.is_object() {
-                Some(self.input[start..self.pos].to_owned())
-            } else {
-                None
-            };
+            if self.sources.is_some() && !value.is_object() { self.push_entry_source(base, start); }
             self.root_value(value);
-            entries.push((atom, value, source));
+            self.entries.push((atom, value));
             self.skip_ws();
             match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => { self.pos += 1; break; }
-                _ => return Err(fault(self.input, "Expected ',' or '}' after property value", self.pos)),
+                Some(b',') => {
+                    self.pos += 1;
+                    if first_entry && self.sources.is_none()
+                        && let Some(done) = self.try_after_first(depth, base, atom)? {
+                        return Ok(Some(done));
+                    }
+                    first_entry = false;
+                }
+                Some(b'}') => { self.pos += 1; return Ok(None); }
+                _ => return Err(fault(
+                    self.input, "Expected ',' or '}' after property value", self.pos)),
             }
         }
-        let members = entries.len();
-        let use_dict = members > usize::from(MAX_SHAPE_PROPS);
-        let (class, shape0) = if use_dict {
-            (SlabClass::Class0, ShapeId::DICT)
-        } else {
-            (SlabClass::for_prop_count(members as u16), ShapeId::EMPTY)
+    }
+    #[cold]
+    #[inline(never)]
+    #[rustfmt::skip]
+    fn push_entry_source(&mut self, base: usize, start: usize) {
+        let rel = self.entries.len() - base;
+        let source = self.input[start..self.pos].to_owned();
+        self.entry_sources.push((rel, source));
+    }
+    #[rustfmt::skip]
+    fn try_after_first(
+        &mut self, depth: usize, base: usize, first: Atom,
+    ) -> Result<Option<(ObjectId, ShapeHint)>, JsError> {
+        self.skip_ws();
+        let Some(cache) = self.shape_cache.as_deref() else { return Ok(None); };
+        let Some((slot_idx, shape)) =
+            cache.lookup_after_first(first, self.atoms, self.bytes, self.pos)
+        else {
+            return Ok(None);
         };
-        let id = self.alloc_object(class, false);
-        let mut header = self.heap.header(id);
-        let mut shape = shape0;
-        let mut dict_raw = 0u32;
-        if use_dict {
-            dict_raw = self.heap.alloc_dict(DictObject::new()).raw();
-            header.shape = shape0;
-            header.aux = dict_raw;
-            self.heap.set_header(id, &header);
+        match self.try_cached_keys(depth, base, slot_idx, shape, 1)? {
+            CacheOutcome::Hit(id, hint) => Ok(Some((id, hint))),
+            CacheOutcome::Closed => {
+                let (value, hint) = self.finish_object(base, self.entry_sources.len());
+                Ok(value.as_object().map(|id| (id, hint)))
+            }
+            CacheOutcome::Continue { .. } => Ok(None),
         }
-        for (atom, value, source) in entries {
-            if use_dict {
-                if let Some(mut dict) = self.heap.dicts.get_raw_mut(dict_raw) {
-                    dict.insert(atom, PropertyFlags::DEFAULT, value, Value::UNDEFINED);
-                }
+    }
+    #[rustfmt::skip]
+    fn try_cached_keys(
+        &mut self, depth: usize, base: usize, slot_idx: u8, expected: ShapeId, start_idx: usize,
+    ) -> Result<CacheOutcome, JsError> {
+        let header = self.shape_cache.as_deref()
+            .and_then(|cache| cache.header_of(slot_idx, expected));
+        let Some((count, class)) = header else {
+            return Ok(CacheOutcome::Continue { is_first: start_idx == 0 });
+        };
+        for idx in start_idx..count {
+            self.skip_ws();
+            let atom = self.shape_cache.as_deref()
+                .and_then(|cache| cache.atom_at(slot_idx, expected, idx));
+            let Some(atom) = atom else {
+                return Ok(CacheOutcome::Continue { is_first: idx == 0 });
+            };
+            let Some(after) = shape_cache::key_matches_at(self.atoms, atom, self.bytes, self.pos)
+            else {
+                return Ok(CacheOutcome::Continue { is_first: idx == 0 });
+            };
+            self.pos = after;
+            if self.peek() == Some(b':') {
+                self.pos += 1;
             } else {
-                self.store_property(id, &mut header, &mut shape, atom, value, members);
-            }
-            if let Some(source) = source {
-                let key = self.atoms.resolve(atom).unwrap_or("").to_owned();
-                if let Some(sources) = self.sources.as_deref_mut() {
-                    sources.record(id, key, value, source);
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return Err(fault(self.input, "Expected ':' after property name", self.pos));
                 }
+                self.pos += 1;
+            }
+            self.skip_ws();
+            let value = self.parse_value(depth)?;
+            self.root_value(value);
+            self.entries.push((atom, value));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    if idx + 1 == count { return Ok(CacheOutcome::Continue { is_first: false }); }
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    if idx + 1 == count {
+                        let id = self.finish_cached_object(base, count, class, expected);
+                        return Ok(CacheOutcome::Hit(id, ShapeHint::new(expected, slot_idx)));
+                    }
+                    return Ok(CacheOutcome::Closed);
+                }
+                _ => return Err(fault(
+                    self.input, "Expected ',' or '}' after property value", self.pos)),
             }
         }
-        self.heap.set_header(id, &header);
-        Ok(Value::from_object(id))
+        Ok(CacheOutcome::Continue { is_first: start_idx == 0 })
     }
-    fn store_property(
-        &mut self,
-        id: ObjectId,
-        header: &mut ObjHeader,
-        shape: &mut ShapeId,
-        atom: Atom,
-        value: Value,
-        members: usize,
-    ) {
-        let heap = &mut *self.heap;
-        let offset = match heap.shapes.lookup(*shape, atom) {
-            Some(slot) => slot.offset,
-            None => {
-                let next = heap.shapes.transition(*shape, atom, PropertyFlags::DEFAULT);
-                *shape = next;
-                header.shape = next;
-                heap.shapes.lookup(next, atom).map_or(0, |slot| slot.offset)
+    #[rustfmt::skip]
+    fn finish_cached_object(
+        &mut self, base: usize, count: usize, class: SlabClass, shape: ShapeId,
+    ) -> ObjectId {
+        let mut header = ObjHeader::new(ObjectKind::Ordinary);
+        header.shape = shape;
+        header.proto = self.proto_obj;
+        let id = self.heap.alloc_object(class, header);
+        self.root_value(Value::from_object(id));
+        for index in 0..count {
+            let value = self.entries[base + index].1;
+            self.heap.set_inline_value(id, index as u8, value);
+        }
+        self.entries.truncate(base);
+        id
+    }
+    #[rustfmt::skip]
+    fn finish_object(&mut self, base: usize, src_base: usize) -> (Value, ShapeHint) {
+        let members = self.entries.len() - base;
+        if members > usize::from(MAX_SHAPE_PROPS) {
+            let id = self.finish_dict_object(base, src_base);
+            self.entries.truncate(base);
+            return (Value::from_object(id), ShapeHint::NONE);
+        }
+        let class = SlabClass::for_prop_count(members as u16);
+        let id = self.alloc_object(class, false);
+        let (cap, mut shape, mut prop_count, mut outside_reserved) =
+            (usize::from(class.inline_slots()), ShapeId::EMPTY, 0u16, false);
+        for index in base..self.entries.len() {
+            let (atom, value) = self.entries[index];
+            let offset = self.transition_or_lookup(&mut shape, &mut prop_count, atom);
+            if usize::from(offset) < cap {
+                self.heap.set_inline_value(id, offset as u8, value);
+            } else {
+                let slot = usize::from(offset) - cap;
+                if !outside_reserved {
+                    let count = members.saturating_sub(cap).max(slot + 1);
+                    outside_reserved = self.heap.reserve_outside(id, count).is_some();
+                }
+                if outside_reserved { self.heap.set_outside_value(id, slot as u32, value); }
             }
-        };
-        let cap = usize::from(header.inline_cap);
-        if usize::from(offset) < cap {
-            heap.set_inline(id, offset as u8, value);
+        }
+        self.heap.set_shape(id, shape);
+        if src_base < self.entry_sources.len() { self.flush_object_sources(base, src_base, id); }
+        let hint = if self.sources.is_none() && self.objects_seen >= 2
+            && members <= shape_cache::MAX_CACHED_PROPS && usize::from(prop_count) == members {
+            self.record_cached_shape(base, members, shape, class)
         } else {
-            let index = usize::from(offset) - cap;
-            let count = members.saturating_sub(cap).max(index + 1);
-            if let Some(buffer) = heap.reserve_outside(id, count) {
-                header.aux = buffer.raw();
-                heap.set_outside_value(id, index as u32, value);
+            ShapeHint::NONE
+        };
+        self.entries.truncate(base);
+        (Value::from_object(id), hint)
+    }
+    #[rustfmt::skip]
+    fn record_cached_shape(
+        &mut self, base: usize, members: usize, shape: ShapeId, class: SlabClass,
+    ) -> ShapeHint {
+        let Self { shape_cache, entries, atoms, .. } = self;
+        let entries_slice = &entries[base..base + members];
+        let atoms_ref: &AtomTable = atoms;
+        let cache = shape_cache.get_or_insert_with(|| Box::new(ShapeCache::new()));
+        cache.record(shape, class, entries_slice, atoms_ref)
+    }
+    #[inline]
+    #[rustfmt::skip]
+    fn transition_or_lookup(
+        &mut self, shape: &mut ShapeId, prop_count: &mut u16, atom: Atom,
+    ) -> u16 {
+        if *prop_count > 0 && let Some(slot) = self.heap.shapes.lookup(*shape, atom) {
+            return slot.offset;
+        }
+        let offset = *prop_count;
+        *prop_count += 1;
+        *shape = self.heap.shapes.transition(*shape, atom, PropertyFlags::DEFAULT);
+        debug_assert_eq!(
+            self.heap.shapes.shape(*shape).map(|s| s.last_slot().offset), Some(offset));
+        offset
+    }
+    #[cold]
+    #[inline(never)]
+    #[rustfmt::skip]
+    fn flush_object_sources(&mut self, base: usize, src_base: usize, id: ObjectId) {
+        let Self { entries, entry_sources, atoms, sources, .. } = self;
+        let Some(sources) = sources.as_deref_mut() else {
+            entry_sources.truncate(src_base);
+            return;
+        };
+        for (rel, source) in entry_sources.drain(src_base..) {
+            let Some(&(atom, value)) = entries.get(base + rel) else { continue; };
+            let key = atoms.resolve(atom).unwrap_or("").to_owned();
+            sources.record(id, key, value, source);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    #[rustfmt::skip]
+    fn finish_dict_object(&mut self, base: usize, src_base: usize) -> ObjectId {
+        let id = self.alloc_object(SlabClass::Class0, false);
+        let dict_raw = self.heap.alloc_dict(DictObject::new()).raw();
+        let mut header = self.heap.header(id);
+        header.shape = ShapeId::DICT;
+        header.aux = dict_raw;
+        self.heap.set_header(id, &header);
+        for index in base..self.entries.len() {
+            let (atom, value) = self.entries[index];
+            if let Some(mut dict) = self.heap.dicts.get_raw_mut(dict_raw) {
+                dict.insert(atom, PropertyFlags::DEFAULT, value, Value::UNDEFINED);
             }
         }
-        heap.set_header(id, header);
+        if src_base < self.entry_sources.len() { self.flush_object_sources(base, src_base, id); }
+        id
     }
+    #[rustfmt::skip]
     fn parse_array(&mut self, depth: usize) -> Result<Value, JsError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(fault(self.input, "Too much nesting", self.pos));
-        }
+        if depth > MAX_JSON_DEPTH { return Err(fault(self.input, "Too much nesting", self.pos)); }
         self.pos += 1;
         self.skip_ws();
         let id = self.alloc_object(SlabClass::Class0, true);
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(Value::from_object(id));
-        }
-        let mut values = Vec::new();
+        if self.peek() == Some(b']') { self.pos += 1; return Ok(Value::from_object(id)); }
+        let (base, mut all_i32, mut all_number, mut hint) =
+            (self.array_values.len(), true, true, ShapeHint::NONE);
         loop {
             self.skip_ws();
-            let index = values.len() as u32;
+            let index = (self.array_values.len() - base) as u32;
             let start = self.pos;
-            let value = self.parse_value(depth)?;
-            self.record_source(id, index.to_string(), value, start);
+            let value = if self.peek() == Some(b'{') {
+                let (object, next_hint) = self.parse_object_hint(depth + 1, hint)?;
+                if next_hint.slot != NO_HINT { hint = next_hint; }
+                object
+            } else {
+                self.parse_value(depth)?
+            };
+            self.record_array_source(id, index, value, start);
             self.root_value(value);
-            values.push(value);
+            all_i32 &= value.is_i32();
+            all_number &= value.is_number();
+            self.array_values.push(value);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
@@ -526,81 +771,94 @@ impl<'a> Parser<'a> {
                         return Err(unexpected_token(self.input, self.pos));
                     }
                 }
-                Some(b']') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => {
-                    return Err(fault(
-                        self.input,
-                        "Expected ',' or ']' after array element",
-                        self.pos,
-                    ));
-                }
+                Some(b']') => { self.pos += 1; break; }
+                _ => return Err(fault(
+                    self.input, "Expected ',' or ']' after array element", self.pos)),
             }
         }
-        let elements = self.heap.alloc_elements(pack_array(values));
+        let packed = pack_array(&self.array_values[base..], all_i32, all_number);
+        let elements = self.heap.alloc_elements(packed);
+        self.array_values.truncate(base);
         let mut header = self.heap.header(id);
         header.elements = Some(elements);
         self.heap.set_header(id, &header);
         Ok(Value::from_object(id))
     }
 }
-fn pack_array(values: Vec<Value>) -> ElementsKind {
-    if values.iter().all(|value| value.is_i32()) {
-        let packed = values.iter().map(|v| v.as_i32_unchecked()).collect();
-        ElementsKind::PackedI32(packed)
-    } else if values.iter().all(|value| value.is_number()) {
-        let mut packed = Vec::with_capacity(values.len());
-        for value in &values {
-            packed.push(value.as_f64().unwrap_or(f64::NAN));
-        }
-        ElementsKind::PackedF64(packed)
+#[rustfmt::skip]
+fn pack_array(values: &[Value], all_i32: bool, all_number: bool) -> ElementsKind {
+    if all_i32 {
+        ElementsKind::PackedI32(values.iter().map(|v| v.as_i32_unchecked()).collect())
+    } else if all_number {
+        ElementsKind::PackedF64(values.iter().map(|v| v.as_f64().unwrap_or(f64::NAN)).collect())
     } else {
-        ElementsKind::PackedValues(values)
+        ElementsKind::PackedValues(values.to_vec())
     }
 }
 /// Parses JSON directly into `heap` without an intermediate syntax tree. The text can have lone
 /// surrogates, written as [`crate::names`] says.
+#[rustfmt::skip]
 pub fn json_parse_into_heap(
-    input: &str,
-    heap: &mut Heap,
-    atoms: &mut AtomTable,
-    proto_obj: Option<ObjectId>,
-    proto_arr: Option<ObjectId>,
+    input: &str, heap: &mut Heap, atoms: &mut AtomTable,
+    proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
 ) -> Result<Value, JsError> {
     parse_impl(input, heap, atoms, proto_obj, proto_arr, None)
 }
 /// Parses JSON and records source text for every primitive value.
+#[rustfmt::skip]
 pub fn json_parse_into_heap_with_sources(
-    input: &str,
-    heap: &mut Heap,
-    atoms: &mut AtomTable,
-    proto_obj: Option<ObjectId>,
-    proto_arr: Option<ObjectId>,
+    input: &str, heap: &mut Heap, atoms: &mut AtomTable,
+    proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
 ) -> Result<(Value, JsonSources), JsError> {
     let mut sources = JsonSources::default();
     let value = parse_impl(input, heap, atoms, proto_obj, proto_arr, Some(&mut sources))?;
     Ok((value, sources))
 }
+
+#[rustfmt::skip]
+pub(crate) fn json_parse_string(
+    id: StringId, heap: &mut Heap, atoms: &mut AtomTable,
+    proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
+) -> Result<Value, JsError> {
+    parse_string_impl(id, heap, atoms, proto_obj, proto_arr, None)
+}
+
+#[rustfmt::skip]
+pub(crate) fn json_parse_string_with_sources(
+    id: StringId, heap: &mut Heap, atoms: &mut AtomTable,
+    proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
+) -> Result<(Value, JsonSources), JsError> {
+    let mut sources = JsonSources::default();
+    let value = parse_string_impl(id, heap, atoms, proto_obj, proto_arr, Some(&mut sources))?;
+    Ok((value, sources))
+}
+
+#[rustfmt::skip]
+fn parse_string_impl(
+    id: StringId, heap: &mut Heap, atoms: &mut AtomTable,
+    proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
+    sources: Option<&mut JsonSources>,
+) -> Result<Value, JsError> {
+    let base = heap.roots.push_frame();
+    heap.roots.push(Value::from_string(id));
+    let taken = heap.strings.take_parse_text(id);
+    let result = parse_impl(taken.as_str(), heap, atoms, proto_obj, proto_arr, sources);
+    heap.strings.restore_parse_text(taken);
+    heap.roots.pop_frame(base);
+    result
+}
+
+#[rustfmt::skip]
 fn parse_impl(
-    input: &str,
-    heap: &mut Heap,
-    atoms: &mut AtomTable,
-    proto_obj: Option<ObjectId>,
-    proto_arr: Option<ObjectId>,
+    input: &str, heap: &mut Heap, atoms: &mut AtomTable,
+    proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
     sources: Option<&mut JsonSources>,
 ) -> Result<Value, JsError> {
     let base = heap.roots.push_frame();
     let mut parser = Parser {
-        input,
-        bytes: input.as_bytes(),
-        pos: 0,
-        heap,
-        atoms,
-        proto_obj,
-        proto_arr,
-        sources,
+        input, bytes: input.as_bytes(), pos: 0, heap, atoms, proto_obj, proto_arr, sources,
+        entries: SmallVec::new(), entry_sources: Vec::new(), array_values: SmallVec::new(),
+        shape_cache: None, objects_seen: 0,
     };
     let result = parser.parse_document();
     parser.heap.roots.pop_frame(base);
@@ -735,3 +993,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "json_parse_tests.rs"]
+mod parse_tests;
