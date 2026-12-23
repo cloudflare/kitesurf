@@ -4,7 +4,7 @@
 
 // Installs browser-facing globals and adapters in the PageScript realm.
 
-import { isDomNode, xmlDocumentFromHandle } from "./dom-shim.js";
+import { captureWindowGlobalBaseline, isDomNode, xmlDocumentFromHandle } from "./dom-shim.js";
 import { resolveImportMap, resolveModuleRegistryUrl } from "./__ks_import_map.js";
 import { bakedJsonModuleName } from "./baked-module.ts";
 import type { BuildDocumentResult, ShimDocument, ShimNavigator, ShimWindow } from "./types.ts";
@@ -6008,6 +6008,7 @@ export function installGlobals(
     delete ksGlobalByKey.Subscriber;
     delete globalThis.getComputedStyle;
   }
+  captureWindowGlobalBaseline();
 }
 
 type HandlerSlot = { fn: object; wrapper: (this: EventTarget, event: Event) => unknown };

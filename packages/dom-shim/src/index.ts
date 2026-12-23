@@ -33,6 +33,7 @@ import {
 } from "./state.js";
 import { elementAttributes } from "./element/element.js";
 import {
+  captureWindowGlobalBaseline,
   installInitialNamedGlobals,
   installNamedPropertiesObject,
   namedPropertiesObject,
@@ -895,6 +896,7 @@ export const buildDocument: (
   opts: BuildDocumentOpts,
 ) => ReturnType<typeof buildDocumentBody> = buildDocumentBody;
 
+export { captureWindowGlobalBaseline };
 export {
   listModelContextTools,
   stopModelContextToolWatch,

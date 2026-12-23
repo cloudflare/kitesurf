@@ -38,3 +38,24 @@ test("evaluated code and page scripts share the value of a global", async ({ pag
     ].join("\n"),
   );
 });
+
+test("a page global is an own property of window", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><script>
+    var pageOwnGlobal = 3;
+    window.__own = {
+      names: Object.getOwnPropertyNames(window).includes("pageOwnGlobal"),
+      keys: Object.keys(window).includes("pageOwnGlobal"),
+      descriptor: Object.getOwnPropertyDescriptor(window, "pageOwnGlobal"),
+      value: window.pageOwnGlobal,
+    };
+    </script>`,
+  );
+  expect(await page.evaluate("window.__own")).toEqual({
+    names: true,
+    keys: true,
+    descriptor: { value: 3, writable: true, enumerable: true, configurable: true },
+    value: 3,
+  });
+});

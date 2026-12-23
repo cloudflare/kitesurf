@@ -1344,6 +1344,16 @@ function buildWindow(document: DocumentImpl) {
       if (prop in windowObj || prop in ksGlobal) return true;
       return namedAccess(prop) !== undefined;
     },
+    ownKeys(t) {
+      const keys = Reflect.ownKeys(t);
+      if (windowGlobalBaseline === null || !Reflect.isExtensible(t)) return keys;
+      const seen = new Set(keys);
+      for (const key of Reflect.ownKeys(globalThis)) {
+        if (windowGlobalBaseline.has(key) || seen.has(key)) continue;
+        keys.push(key);
+      }
+      return keys;
+    },
     get(_t, prop) {
       if (prop in windowObj) {
         const v = windowObj[prop];
@@ -1389,6 +1399,8 @@ function buildWindow(document: DocumentImpl) {
         return { value: Reflect.get(window, prop), writable: true, enumerable, configurable };
       }
       if (own) return own;
+      const pageGlobal = pageGlobalDescriptor(prop, Reflect.isExtensible(t));
+      if (pageGlobal !== undefined) return pageGlobal;
       const el = namedAccess(prop);
       if (el !== undefined) {
         return { value: el, writable: true, enumerable: false, configurable: true };
@@ -1521,6 +1533,39 @@ const NAMED_PROP_DESC: PropertyDescriptor = {
 };
 
 let namedProperties: NamedProperties | null = null;
+
+// Globals the host had before page scripts ran; later globalThis own properties are page globals.
+let windowGlobalBaseline: Set<PropertyKey> | null = null;
+
+/** Snapshots the host globals so page-added globalThis properties show as window own properties. */
+export function captureWindowGlobalBaseline(): void {
+  windowGlobalBaseline = new Set(Reflect.ownKeys(globalThis));
+}
+
+function pageGlobalDescriptor(
+  prop: PropertyKey,
+  extensible: boolean,
+): PropertyDescriptor | undefined {
+  if (!extensible || windowGlobalBaseline === null || windowGlobalBaseline.has(prop)) {
+    return undefined;
+  }
+  const desc = Reflect.getOwnPropertyDescriptor(globalThis, prop);
+  if (desc === undefined) return undefined;
+  if (desc.get !== undefined || desc.set !== undefined) {
+    return {
+      get: desc.get,
+      set: desc.set,
+      enumerable: desc.enumerable ?? false,
+      configurable: true,
+    };
+  }
+  return {
+    value: desc.value,
+    writable: desc.writable ?? false,
+    enumerable: desc.enumerable ?? false,
+    configurable: true,
+  };
+}
 
 function isOwnedNamedAccessor(desc: PropertyDescriptor | undefined): boolean {
   if (
