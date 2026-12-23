@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use crate::fc::grid::shared_baselines::{inline_baseline_group, table_base};
+use crate::fc::grid::shared_baselines::inline_baseline_group;
 use crate::fc::grid::{
     add, apply_auto_fit_collapse, area_extent, auto_count, auto_margins, auto_repeat_iterations,
     auto_tracks, axis_line_names, axis_max, axis_min, axis_value, clamp, collapsed_auto_fit,
@@ -10,11 +10,12 @@ use crate::fc::grid::{
     item_row_tracks, logical, logical_margins, offsets, place, positions_aligned, relative_offset,
     resolve_axis, resolve_non_pct, row_span_basis, rows_are_fixed, size_tracks, span_size,
     track_count, track_pct, tracks_from_defs, Axis, Contribution, Item, ItemSet, OptMargins,
-    Sizing, MAX_TRACKS,
+    Sizing, Track, MAX_TRACKS,
 };
 use crate::geometry::{Direction, PhysicalRect, WritingMode};
 use crate::style_extract::{
     AlignValue, BoxStyle, GridTrackList, LengthPct, LengthPctAuto, OverflowMode, PositionKind,
+    TrackSize,
 };
 use crate::BoxId;
 
@@ -99,14 +100,19 @@ struct TrialInfo {
     size: ItemSize,
 }
 
+/// Absent baseline group value; the old tables gave 0 for a missing group.
+const NO_BASE: f32 = f32::NEG_INFINITY;
+
 #[derive(Default)]
 pub(super) struct Grid {
     items: Vec<Item>,
     bases: Vec<Option<f32>>,
     trials: Vec<Option<TrialInfo>>,
     laid: Vec<Laid>,
-    inline_entries: Vec<(usize, AlignValue, usize, f32, f32)>,
-    row_entries: Vec<(usize, WritingMode, bool, f32, f32, usize)>,
+    col_groups: Vec<[f32; 4]>,
+    row_groups: Vec<[f32; 4]>,
+    col_bases: Vec<[f32; 2]>,
+    row_bases: Vec<[f32; 2]>,
     pub rects: Vec<PhysicalRect>,
     pub first: Option<f32>,
     pub last: Option<f32>,
@@ -354,6 +360,69 @@ fn item_edges(
     (ii, ib, ml, mr, mt, mb)
 }
 
+/// Two maxima of a baseline group, keyed by line and side; tables are reused between grids.
+fn fill_group(table: &mut Vec<[f32; 4]>, line: usize, side: usize, a: f32, b: f32) {
+    if table.len() <= line {
+        table.resize(line + 1, [NO_BASE; 4]);
+    }
+    let slot = &mut table[line];
+    let off = side * 2;
+    slot[off] = slot[off].max(a);
+    slot[off + 1] = slot[off + 1].max(b);
+}
+
+fn merge_base(table: &mut [[f32; 2]], line: usize, side: usize, value: f32) {
+    let Some(slot) = table.get_mut(line) else {
+        return;
+    };
+    slot[side] = slot[side].max(value);
+}
+
+fn base_at(table: &[[f32; 2]], line: usize, side: usize) -> f32 {
+    match table.get(line) {
+        Some(slot) if slot[side] != NO_BASE => slot[side],
+        _ => 0.0,
+    }
+}
+
+/// Inline baseline group of an item: line, end side, and the two group values.
+fn inline_group(
+    item: &Item,
+    s: &BoxStyle,
+    container: &BoxStyle,
+    mode: WritingMode,
+    dir: Direction,
+) -> Option<(usize, bool, f32, f32)> {
+    let (ja, _, _, _) = align_of(s, container);
+    if !matches!(ja, AlignValue::Baseline | AlignValue::LastBaseline) {
+        return None;
+    }
+    if axis_value(s, mode, Axis::Columns).has_percentage() {
+        return None;
+    }
+    let last = ja == AlignValue::LastBaseline;
+    let ai = (item.contribution.max_i - item.inset_i).max(0.0);
+    let m = logical_margins(s.margin, Some(ai), mode, dir);
+    let im0 = m.inline_start.unwrap_or(0.0);
+    let im1 = m.inline_end.unwrap_or(0.0);
+    let outer = item.contribution.max_i.max(item.contribution.min_i);
+    let border_i = outer - im0 - im1;
+    let (end, inline_baseline) =
+        inline_baseline_group(None, s.writing_mode, mode, dir, border_i, last);
+    let base = if end {
+        im1 + (border_i - inline_baseline)
+    } else {
+        im0 + inline_baseline
+    };
+    let rest = (outer - base).max(0.0);
+    let line = if end {
+        item.x + item.col.span.max(1) - 1
+    } else {
+        item.x
+    };
+    Some((line, end, base, rest))
+}
+
 fn area_span(sizes: &[f32], positions: &[f32], start: usize, span: usize, gap: f32) -> (f32, f32) {
     let origin = positions.get(start).copied().unwrap_or(0.0);
     let end = start.saturating_add(span).min(sizes.len());
@@ -373,6 +442,154 @@ fn area_span(sizes: &[f32], positions: &[f32], start: usize, span: usize, gap: f
     (origin, size.max(0.0))
 }
 
+/// Values the layout steps hand to each other.
+struct State {
+    mode: WritingMode,
+    dir: Direction,
+    width: f32,
+    height: Option<f32>,
+    cg: f32,
+    rg: f32,
+    col_defs: Vec<TrackSize>,
+    row_defs: Vec<TrackSize>,
+    fixed_rows: Vec<Option<f32>>,
+    ro: usize,
+    co: usize,
+    cols_n: usize,
+    rows_n: usize,
+    cols: Vec<f32>,
+    rows: Vec<f32>,
+    xs: Vec<f32>,
+    ys: Vec<f32>,
+    content_b: f32,
+    final_gap_r: f32,
+}
+
+/// Resolved sizes and alignment of one item inside its grid area.
+struct ItemBox {
+    ii: f32,
+    ib: f32,
+    own_i: [f32; 2],
+    own_b: [f32; 2],
+    ic: usize,
+    bc: usize,
+    ja: AlignValue,
+    aa: AlignValue,
+    m: OptMargins,
+    auto_i: bool,
+    auto_b: bool,
+    inline_min: f32,
+    inline_max: f32,
+    block_min: f32,
+    block_max: f32,
+    iw: Option<f32>,
+    bh: Option<f32>,
+}
+
+/// Collapse empty auto-fit tracks and return the new track count of that axis.
+fn collapse_auto_fit(
+    items: &mut [Item],
+    list: &GridTrackList,
+    axis: Axis,
+    offset: usize,
+    defs: &mut Vec<TrackSize>,
+) -> Option<usize> {
+    let keep = collapsed_auto_fit(list, offset, items, axis, defs.len())?;
+    let max_end = apply_auto_fit_collapse(&keep, offset, items, axis);
+    let mut index = 0;
+    defs.retain(|_| {
+        let kept = keep.get(index).copied().unwrap_or(true);
+        index += 1;
+        kept
+    });
+    Some(max_end.max(offset + defs.len()).clamp(1, MAX_TRACKS))
+}
+
+/// Content inline and block sizes: a definite size wins, else stretch fills or content fits.
+fn content_size_of(b: &ItemBox, item: &Item, ia: f32, ba: f32, natural_b: f32) -> (f32, f32) {
+    let stretch_i = b.ja == AlignValue::Stretch && b.ic == 0 && b.auto_i;
+    let stretch_b = b.aa == AlignValue::Stretch && b.bc == 0 && b.auto_b;
+    let wi = b.iw.unwrap_or_else(|| {
+        if stretch_i {
+            ia
+        } else {
+            fit_content_inline(item, b.ii, b.own_i, ia)
+        }
+    });
+    let hb = b.bh.unwrap_or_else(|| {
+        if stretch_b {
+            ba
+        } else {
+            (natural_b - b.ib - b.own_b[0] - b.own_b[1]).max(0.0)
+        }
+    });
+    (
+        clamp(wi, b.inline_min, b.inline_max),
+        clamp(hb, b.block_min, b.block_max),
+    )
+}
+
+fn item_box(
+    c: &BoxStyle,
+    aw: f32,
+    ah: f32,
+    mode: WritingMode,
+    dir: Direction,
+    align: (AlignValue, bool, AlignValue, bool),
+) -> ItemBox {
+    let (ja, _, aa, _) = align;
+    let m = logical_margins(c.margin, Some(aw), mode, dir);
+    let own_i = [m.inline_start.unwrap_or(0.0), m.inline_end.unwrap_or(0.0)];
+    let own_b = [m.block_start.unwrap_or(0.0), m.block_end.unwrap_or(0.0)];
+    let ic = auto_count(m.inline_start, m.inline_end);
+    let bc = auto_count(m.block_start, m.block_end);
+    let (ii, ib, _, _, _, _) = item_edges(c, Some(aw), mode, dir);
+    let inline_min = axis_min(c, mode, Axis::Columns)
+        .resolve(Some(aw))
+        .map(|v| content_size(c, v.max(0.0), ii))
+        .unwrap_or(0.0);
+    let inline_max = axis_max(c, mode, Axis::Columns)
+        .resolve(Some(aw))
+        .map(|v| content_size(c, v.max(0.0), ii))
+        .unwrap_or(f32::INFINITY);
+    let iw = axis_value(c, mode, Axis::Columns)
+        .resolve(Some(aw))
+        .filter(|v| v.is_finite())
+        .map(|v| content_size(c, v.max(0.0), ii))
+        .map(|v| clamp(v, inline_min, inline_max));
+    let bh = axis_value(c, mode, Axis::Rows)
+        .resolve(Some(ah))
+        .filter(|v| v.is_finite())
+        .map(|v| content_size(c, v.max(0.0), ib));
+    let block_min = axis_min(c, mode, Axis::Rows)
+        .resolve(Some(ah))
+        .map(|v| content_size(c, v.max(0.0), ib))
+        .unwrap_or(0.0);
+    let block_max = axis_max(c, mode, Axis::Rows)
+        .resolve(Some(ah))
+        .map(|v| content_size(c, v.max(0.0), ib))
+        .unwrap_or(f32::INFINITY);
+    ItemBox {
+        ii,
+        ib,
+        own_i,
+        own_b,
+        ic,
+        bc,
+        ja,
+        aa,
+        m,
+        auto_i: axis_value(c, mode, Axis::Columns).is_auto(),
+        auto_b: axis_value(c, mode, Axis::Rows).is_auto(),
+        inline_min,
+        inline_max,
+        block_min,
+        block_max,
+        iw,
+        bh,
+    }
+}
+
 impl Grid {
     pub(super) fn run(
         &mut self,
@@ -382,13 +599,28 @@ impl Grid {
         count: usize,
         q: &mut impl ItemSizes,
     ) -> Result<f32, Refusal> {
+        let mut st = self.place_items(s, width, height, count, q)?;
+        self.size_columns(&mut st, s, q);
+        self.size_rows(&mut st, s, q)?;
+        self.align_items(&mut st, s, q)?;
+        self.apply_baselines(&st);
+        self.finish(&st);
+        Ok(st.content_b)
+    }
+
+    fn place_items(
+        &mut self,
+        s: &BoxStyle,
+        width: f32,
+        height: Option<f32>,
+        count: usize,
+        q: &mut impl ItemSizes,
+    ) -> Result<State, Refusal> {
         check(s)?;
         self.items.clear();
         self.bases.clear();
         self.trials.clear();
         self.laid.clear();
-        self.inline_entries.clear();
-        self.row_entries.clear();
         self.rects.clear();
         self.first = None;
         self.last = None;
@@ -446,47 +678,57 @@ impl Grid {
         }
         let (ro, co) = offsets(&self.items);
         let mut size = place(&mut self.items, s, nr, nc, ro, co);
-        if let Some(keep) = collapsed_auto_fit(
+        if let Some(n) = collapse_auto_fit(
+            &mut self.items,
             &s.grid_template_columns,
-            co,
-            &self.items,
             Axis::Columns,
-            col_defs.len(),
-        ) {
-            let max_end = apply_auto_fit_collapse(&keep, co, &mut self.items, Axis::Columns);
-            let mut index = 0;
-            col_defs.retain(|_| {
-                let kept = keep.get(index).copied().unwrap_or(true);
-                index += 1;
-                kept
-            });
-            size.cols = max_end.max(co + col_defs.len()).clamp(1, MAX_TRACKS);
-        }
-        if let Some(keep) = collapsed_auto_fit(
-            &s.grid_template_rows,
-            ro,
-            &self.items,
-            Axis::Rows,
-            row_defs.len(),
-        ) {
-            let max_end = apply_auto_fit_collapse(&keep, ro, &mut self.items, Axis::Rows);
-            let mut index = 0;
-            row_defs.retain(|_| {
-                let kept = keep.get(index).copied().unwrap_or(true);
-                index += 1;
-                kept
-            });
-            size.rows = max_end.max(ro + row_defs.len()).clamp(1, MAX_TRACKS);
-        }
-        let ctracks = tracks_from_defs(
-            &col_defs,
-            auto_tracks(s, Axis::Columns),
-            size.cols,
             co,
-            Some(width),
+            &mut col_defs,
+        ) {
+            size.cols = n;
+        }
+        if let Some(n) = collapse_auto_fit(
+            &mut self.items,
+            &s.grid_template_rows,
+            Axis::Rows,
+            ro,
+            &mut row_defs,
+        ) {
+            size.rows = n;
+        }
+        Ok(State {
+            mode,
+            dir,
+            width,
+            height,
+            cg,
+            rg,
+            col_defs,
+            row_defs,
+            fixed_rows,
+            ro,
+            co,
+            cols_n: size.cols,
+            rows_n: size.rows,
+            cols: Vec::new(),
+            rows: Vec::new(),
+            xs: Vec::new(),
+            ys: Vec::new(),
+            content_b: 0.0,
+            final_gap_r: 0.0,
+        })
+    }
+
+    /// Size the columns from the item contributions and inline baselines.
+    fn size_columns(&mut self, st: &mut State, s: &BoxStyle, q: &mut impl ItemSizes) {
+        let (mode, dir) = (st.mode, st.dir);
+        let ctracks = tracks_from_defs(
+            &st.col_defs,
+            auto_tracks(s, Axis::Columns),
+            st.cols_n,
+            st.co,
+            Some(st.width),
         );
-        let rtracks =
-            tracks_from_defs(&row_defs, auto_tracks(s, Axis::Rows), size.rows, ro, height);
         for n in 0..self.items.len() {
             let c = q.style(n);
             let inline_value = axis_value(c, mode, Axis::Columns);
@@ -520,77 +762,147 @@ impl Grid {
         }
         self.trials.clear();
         self.trials.resize(self.items.len(), None);
-        for n in 0..self.items.len() {
-            let (col, span) = (self.items[n].x, self.items[n].col.span);
-            let c = q.style(n);
-            let (ja, _, _, _) = align_of(c, s);
-            if !matches!(ja, AlignValue::Baseline | AlignValue::LastBaseline) {
-                continue;
-            }
-            if axis_value(c, mode, Axis::Columns).has_percentage() {
-                continue;
-            }
-            let last = ja == AlignValue::LastBaseline;
-            let ai = (self.items[n].contribution.max_i - self.items[n].inset_i).max(0.0);
-            let m = logical_margins(c.margin, Some(ai), mode, dir);
-            let im0 = m.inline_start.unwrap_or(0.0);
-            let im1 = m.inline_end.unwrap_or(0.0);
-            let outer = self.items[n]
-                .contribution
-                .max_i
-                .max(self.items[n].contribution.min_i);
-            let border_i = outer - im0 - im1;
-            let (end, inline_baseline) =
-                inline_baseline_group(None, c.writing_mode, mode, dir, border_i, last);
-            let base = if end {
-                im1 + (border_i - inline_baseline)
-            } else {
-                im0 + inline_baseline
-            };
-            let rest = (outer - base).max(0.0);
-            let line = if end { col + span.max(1) - 1 } else { col };
-            self.inline_entries.push((
-                n,
-                if end {
-                    AlignValue::LastBaseline
-                } else {
-                    AlignValue::Baseline
-                },
-                line,
-                base,
-                rest,
-            ));
-        }
-        for i in 0..self.inline_entries.len() {
-            let (idx, align, line, base, rest) = self.inline_entries[i];
-            let (mut gb, mut gr) = (base, rest);
-            for &(_, a, l, b, r) in &self.inline_entries {
-                if a == align && l == line {
-                    gb = gb.max(b);
-                    gr = gr.max(r);
-                }
-            }
-            self.items[idx].contribution.baseline_i = gb + gr;
-        }
-        self.inline_entries.clear();
-        let cols = size_tracks(
+        self.inline_baselines(s, q, mode, dir);
+        st.cols = size_tracks(
             ctracks,
             ItemSet {
                 items: &self.items,
                 extra: &[],
             },
             Axis::Columns,
-            cg,
-            Some(width),
+            st.cg,
+            Some(st.width),
             false,
             s.justify_content,
         );
+    }
+
+    /// Raise each item's inline baseline group to the largest of its line and side.
+    fn inline_baselines(
+        &mut self,
+        s: &BoxStyle,
+        q: &mut impl ItemSizes,
+        mode: WritingMode,
+        dir: Direction,
+    ) {
+        let mut used = false;
         for n in 0..self.items.len() {
-            let aw = span_size(&cols, self.items[n].x, self.items[n].col.span, cg);
+            let Some((line, end, base, rest)) =
+                inline_group(&self.items[n], q.style(n), s, mode, dir)
+            else {
+                continue;
+            };
+            if !used {
+                self.col_groups.clear();
+                used = true;
+            }
+            fill_group(&mut self.col_groups, line, usize::from(end), base, rest);
+        }
+        if !used {
+            return;
+        }
+        for n in 0..self.items.len() {
+            let Some((line, end, _, _)) = inline_group(&self.items[n], q.style(n), s, mode, dir)
+            else {
+                continue;
+            };
+            let slot = self.col_groups[line];
+            let off = usize::from(end) * 2;
+            self.items[n].contribution.baseline_i = slot[off] + slot[off + 1];
+        }
+    }
+
+    /// Size the rows from item trials, row baselines and percentage rows.
+    fn size_rows(
+        &mut self,
+        st: &mut State,
+        s: &BoxStyle,
+        q: &mut impl ItemSizes,
+    ) -> Result<(), Refusal> {
+        let rtracks = tracks_from_defs(
+            &st.row_defs,
+            auto_tracks(s, Axis::Rows),
+            st.rows_n,
+            st.ro,
+            st.height,
+        );
+        let row_used = self.try_items(st, s, q, &rtracks)?;
+        if row_used {
+            self.row_baselines(st, s, q, &rtracks);
+        }
+        let mut rows = size_tracks(
+            rtracks,
+            ItemSet {
+                items: &self.items,
+                extra: &[],
+            },
+            Axis::Rows,
+            st.rg,
+            st.height,
+            st.height.is_none(),
+            s.align_content,
+        );
+        let auto_b = rows.iter().sum::<f32>() + st.rg * rows.len().saturating_sub(1) as f32;
+        let content_b = st.height.unwrap_or(auto_b);
+        let final_gap_r = if st.height.is_none() {
+            s.row_gap.resolve(content_b).max(0.0)
+        } else {
+            st.rg
+        };
+        let rows_have_pct = match &s.grid_template_rows {
+            GridTrackList::Tracks(v) => v.iter().any(track_pct),
+            GridTrackList::AutoRepeat {
+                before,
+                repeated,
+                after,
+                ..
+            } => before.iter().chain(repeated).chain(after).any(track_pct),
+            GridTrackList::Subgrid => false,
+        };
+        if st.height.is_none() && rows_have_pct {
+            let basis = Some(content_b);
+            let pct_tracks = tracks_from_defs(
+                &st.row_defs,
+                auto_tracks(s, Axis::Rows),
+                st.rows_n,
+                st.ro,
+                basis,
+            );
+            rows = size_tracks(
+                pct_tracks,
+                ItemSet {
+                    items: &self.items,
+                    extra: &[],
+                },
+                Axis::Rows,
+                final_gap_r,
+                basis,
+                false,
+                s.align_content,
+            );
+        }
+        st.rows = rows;
+        st.content_b = content_b;
+        st.final_gap_r = final_gap_r;
+        Ok(())
+    }
+
+    /// Trial each item at its column area size and collect its row baseline group.
+    fn try_items(
+        &mut self,
+        st: &State,
+        s: &BoxStyle,
+        q: &mut impl ItemSizes,
+        rtracks: &[Track],
+    ) -> Result<bool, Refusal> {
+        let (mode, dir) = (st.mode, st.dir);
+        let mut row_used = false;
+        for n in 0..self.items.len() {
+            let aw = span_size(&st.cols, self.items[n].x, self.items[n].col.span, st.cg);
             let prepared = {
                 let c = q.style(n);
                 let (_, _, aa, _) = align_of(c, s);
-                let row_fixed = rows_are_fixed(&self.items[n], &rtracks);
+                let row_fixed = rows_are_fixed(&self.items[n], rtracks);
                 let is_cyclic = axis_value(c, mode, Axis::Rows).has_percentage() && !row_fixed;
                 let aligned =
                     !is_cyclic && matches!(aa, AlignValue::Baseline | AlignValue::LastBaseline);
@@ -647,318 +959,243 @@ impl Grid {
                 } else {
                     self.items[n].y
                 };
-                self.row_entries
-                    .push((n, mode, last, from_margin, descent, row));
+                if !row_used {
+                    self.row_groups.clear();
+                    row_used = true;
+                }
+                fill_group(
+                    &mut self.row_groups,
+                    row,
+                    usize::from(last),
+                    from_margin,
+                    descent,
+                );
             }
         }
-        for i in 0..self.row_entries.len() {
-            let (idx, m, last, base, descent, row) = self.row_entries[i];
-            let (mut gb, mut gd) = (base, descent);
-            for &(_, m2, l2, b2, d2, r2) in &self.row_entries {
-                if m2 == m && l2 == last && r2 == row {
-                    gb = gb.max(b2);
-                    gd = gd.max(d2);
-                }
+        Ok(row_used)
+    }
+
+    /// Raise each item's row baseline group to the largest of its row and side.
+    fn row_baselines(
+        &mut self,
+        st: &State,
+        s: &BoxStyle,
+        q: &mut impl ItemSizes,
+        rtracks: &[Track],
+    ) {
+        for n in 0..self.items.len() {
+            if self.trials[n].is_none() {
+                continue;
             }
-            let required = gb + gd;
-            let contrib = &mut self.items[idx].contribution;
+            let c = q.style(n);
+            let (_, _, aa, _) = align_of(c, s);
+            if !matches!(aa, AlignValue::Baseline | AlignValue::LastBaseline) {
+                continue;
+            }
+            let is_cyclic = axis_value(c, st.mode, Axis::Rows).has_percentage()
+                && !rows_are_fixed(&self.items[n], rtracks);
+            if is_cyclic {
+                continue;
+            }
+            let last = aa == AlignValue::LastBaseline;
+            let row = if last {
+                self.items[n].y + self.items[n].row.span.max(1) - 1
+            } else {
+                self.items[n].y
+            };
+            let slot = self.row_groups[row];
+            let off = usize::from(last) * 2;
+            let required = slot[off] + slot[off + 1];
+            let contrib = &mut self.items[n].contribution;
             contrib.min_b = contrib.min_b.max(required);
             contrib.max_b = contrib.max_b.max(required);
         }
-        self.row_entries.clear();
-        let mut rows = size_tracks(
-            rtracks,
-            ItemSet {
-                items: &self.items,
-                extra: &[],
-            },
-            Axis::Rows,
-            rg,
-            height,
-            height.is_none(),
-            s.align_content,
-        );
-        let auto_b = rows.iter().sum::<f32>() + rg * rows.len().saturating_sub(1) as f32;
-        let content_b = height.unwrap_or(auto_b);
-        let final_gap_r = if height.is_none() {
-            s.row_gap.resolve(content_b).max(0.0)
-        } else {
-            rg
-        };
-        let rows_have_pct = match &s.grid_template_rows {
-            GridTrackList::Tracks(v) => v.iter().any(track_pct),
-            GridTrackList::AutoRepeat {
-                before,
-                repeated,
-                after,
-                ..
-            } => before.iter().chain(repeated).chain(after).any(track_pct),
-            GridTrackList::Subgrid => false,
-        };
-        if height.is_none() && rows_have_pct {
-            let basis = Some(content_b);
-            let pct_tracks =
-                tracks_from_defs(&row_defs, auto_tracks(s, Axis::Rows), size.rows, ro, basis);
-            rows = size_tracks(
-                pct_tracks,
-                ItemSet {
-                    items: &self.items,
-                    extra: &[],
-                },
-                Axis::Rows,
-                final_gap_r,
-                basis,
-                false,
-                s.align_content,
-            );
-        }
-        let xs = positions_aligned(
-            &cols,
-            cg,
+    }
+
+    /// Place every item inside its grid area at its final size.
+    fn align_items(
+        &mut self,
+        st: &mut State,
+        s: &BoxStyle,
+        q: &mut impl ItemSizes,
+    ) -> Result<(), Refusal> {
+        st.xs = positions_aligned(
+            &st.cols,
+            st.cg,
             0.0,
-            width,
+            st.width,
             s.justify_content,
             s.justify_content_safe(),
             true,
-            mode,
-            dir,
+            st.mode,
+            st.dir,
         );
-        let ys = positions_aligned(
-            &rows,
-            final_gap_r,
+        st.ys = positions_aligned(
+            &st.rows,
+            st.final_gap_r,
             0.0,
-            content_b,
+            st.content_b,
             s.align_content,
             s.align_content_safe(),
             false,
-            mode,
-            dir,
+            st.mode,
+            st.dir,
         );
         for n in 0..self.items.len() {
-            let (ix, ispan, iy, rspan) = {
-                let i = &self.items[n];
-                (i.x, i.col.span, i.y, i.row.span)
-            };
-            let (ax, aw) = area_span(&cols, &xs, ix, ispan, cg);
-            let (ay, ah) = area_span(&rows, &ys, iy, rspan, final_gap_r);
-            let c = q.style(n);
-            let (ja, ja_safe, mut aa, aa_safe) = align_of(c, s);
-            let align_i = ja;
-            let pct_block = match axis_value(c, mode, Axis::Rows) {
-                LengthPctAuto::Percent(pct) => pct != 0.0,
-                LengthPctAuto::Calc { pct, .. } | LengthPctAuto::MinConstPct { pct, .. } => {
-                    pct != 0.0
-                }
-                _ => false,
-            };
-            let row_definite = row_span_basis(&fixed_rows, iy, rspan, final_gap_r).is_some();
-            if pct_block
-                && !row_definite
-                && matches!(aa, AlignValue::Baseline | AlignValue::LastBaseline)
-            {
-                aa = AlignValue::Start;
-            }
-            let m = logical_margins(c.margin, Some(aw), mode, dir);
-            let own_i = [m.inline_start.unwrap_or(0.0), m.inline_end.unwrap_or(0.0)];
-            let own_b = [m.block_start.unwrap_or(0.0), m.block_end.unwrap_or(0.0)];
-            let ic = auto_count(m.inline_start, m.inline_end);
-            let bc = auto_count(m.block_start, m.block_end);
-            let (ii, ib, _, _, _, _) = item_edges(c, Some(aw), mode, dir);
-            let ia = (aw - ii - own_i[0] - own_i[1]).max(0.0);
-            let ba = (ah - ib - own_b[0] - own_b[1]).max(0.0);
-            let inline_min = axis_min(c, mode, Axis::Columns)
-                .resolve(Some(aw))
-                .map(|v| content_size(c, v.max(0.0), ii))
-                .unwrap_or(0.0);
-            let inline_max = axis_max(c, mode, Axis::Columns)
-                .resolve(Some(aw))
-                .map(|v| content_size(c, v.max(0.0), ii))
-                .unwrap_or(f32::INFINITY);
-            let iw = axis_value(c, mode, Axis::Columns)
-                .resolve(Some(aw))
-                .filter(|v| v.is_finite())
-                .map(|v| content_size(c, v.max(0.0), ii))
-                .map(|v| clamp(v, inline_min, inline_max));
-            let bh = axis_value(c, mode, Axis::Rows)
-                .resolve(Some(ah))
-                .filter(|v| v.is_finite())
-                .map(|v| content_size(c, v.max(0.0), ib));
-            let block_limits = (
-                axis_min(c, mode, Axis::Rows)
-                    .resolve(Some(ah))
-                    .map(|v| content_size(c, v.max(0.0), ib))
-                    .unwrap_or(0.0),
-                axis_max(c, mode, Axis::Rows)
-                    .resolve(Some(ah))
-                    .map(|v| content_size(c, v.max(0.0), ib))
-                    .unwrap_or(f32::INFINITY),
-            );
-            let auto_i = axis_value(c, mode, Axis::Columns).is_auto();
-            let auto_b = axis_value(c, mode, Axis::Rows).is_auto();
-            let natural_b = self.items[n]
-                .contribution
-                .natural_b
-                .unwrap_or(self.items[n].contribution.max_b);
-            let item = &self.items[n];
-            let (mut wi, mut hb) = match (iw, bh) {
-                (Some(w), Some(h)) => (w, h),
-                (Some(w), None) => (
-                    w,
-                    if aa == AlignValue::Stretch && bc == 0 && auto_b {
-                        ba
-                    } else {
-                        (natural_b - ib - own_b[0] - own_b[1]).max(0.0)
-                    },
-                ),
-                (None, Some(h)) => (
-                    if ja == AlignValue::Stretch && ic == 0 && auto_i {
-                        ia
-                    } else {
-                        fit_content_inline(item, ii, own_i, ia)
-                    },
-                    h,
-                ),
-                (None, None) => (
-                    if ja == AlignValue::Stretch && ic == 0 && auto_i {
-                        ia
-                    } else {
-                        fit_content_inline(item, ii, own_i, ia)
-                    },
-                    if aa == AlignValue::Stretch && bc == 0 && auto_b {
-                        ba
-                    } else {
-                        (natural_b - ib - own_b[0] - own_b[1]).max(0.0)
-                    },
-                ),
-            };
-            wi = clamp(wi, inline_min, inline_max);
-            hb = clamp(hb, block_limits.0, block_limits.1);
-            let (mi0, fi) = auto_margins(
-                m.inline_start,
-                m.inline_end,
-                aw - ii - own_i[0] - own_i[1] - wi,
-            );
-            let (mb0, fb) = auto_margins(
-                m.block_start,
-                m.block_end,
-                ah - ib - own_b[0] - own_b[1] - hb,
-            );
-            let mi = mi0;
-            let mb = mb0;
-            let x = ax
-                + mi[0]
-                + if ic == 0 && !matches!(ja, AlignValue::Baseline | AlignValue::LastBaseline) {
-                    content_align_offset(ja, fi, ja_safe, true, mode, dir).unwrap_or(0.0)
-                } else {
-                    0.0
-                };
-            let y = ay
-                + mb[0]
-                + if matches!(aa, AlignValue::Baseline | AlignValue::LastBaseline) || bc > 0 {
-                    0.0
-                } else {
-                    content_align_offset(aa, fb, aa_safe, false, mode, dir).unwrap_or(0.0)
-                };
-            let stretched_block = bh.is_none() && aa == AlignValue::Stretch && bc == 0 && auto_b;
-            let height_definite = bh.is_some() || stretched_block;
-            let kept = if auto_b && !q.reads_height(n) {
-                self.trials[n]
-                    .filter(|t| {
-                        t.inline == wi && t.area_inline == aw && (!stretched_block || t.outer == ah)
-                    })
-                    .map(|t| t.size)
-            } else {
-                None
-            };
-            let laid = match kept {
-                Some(size) => size,
-                None => q
-                    .at(n, wi, (aw, ah), Some(hb), height_definite)
-                    .ok_or(Refusal::Missing)?,
-            };
-            let c = q.style(n);
-            let border_i = wi + ii;
-            let last = align_i == AlignValue::LastBaseline;
-            let (inline_end_group, inline_baseline) =
-                inline_baseline_group(None, c.writing_mode, mode, dir, border_i, last);
-            let (rel_x, rel_y) = relative_offset(c, aw, Some(ah));
-            let block = hb + ib;
-            let rect_width = if q.is_grid(n) { laid.inline } else { border_i };
-            let rect_height = if q.is_grid(n) { laid.block } else { block };
-            self.laid.push(Laid {
-                idx: n,
-                row: iy,
-                last_row: iy + rspan.max(1) - 1,
-                col: ix,
-                last_col: ix + ispan.max(1) - 1,
-                align_i,
-                align_b: aa,
-                auto_bm: bc > 0,
-                x,
-                y,
-                inline: border_i,
-                block,
-                im: mi,
-                bm: mb,
-                baseline: laid.first,
-                last_baseline: laid.last,
-                inline_baseline,
-                inline_end_group,
-                area_end: ay + ah,
-                area_inline_end: ax + aw,
-                rel_x,
-                rel_y,
-                rect_width,
-                rect_height,
-            });
+            let laid = self.align_item(st, s, q, n)?;
+            self.laid.push(laid);
         }
-        let mut baselines: Vec<Vec<(WritingMode, f32)>> = vec![Vec::new(); rows.len()];
-        let mut last_baselines: Vec<Vec<(WritingMode, f32)>> = vec![Vec::new(); rows.len()];
-        let mut inline_baselines: Vec<Vec<(WritingMode, f32)>> = vec![Vec::new(); cols.len()];
-        let mut last_inline_baselines: Vec<Vec<(WritingMode, f32)>> = vec![Vec::new(); cols.len()];
-        let merge = |table: &mut Vec<Vec<(WritingMode, f32)>>, line: usize, value: f32| {
-            let Some(groups) = table.get_mut(line) else {
-                return;
-            };
-            if let Some((_, existing)) = groups.iter_mut().find(|(m, _)| *m == mode) {
-                *existing = existing.max(value);
-            } else {
-                groups.push((mode, value));
-            }
+        Ok(())
+    }
+
+    fn align_item(
+        &self,
+        st: &State,
+        s: &BoxStyle,
+        q: &mut impl ItemSizes,
+        n: usize,
+    ) -> Result<Laid, Refusal> {
+        let item = &self.items[n];
+        let (ix, ispan, iy, rspan) = (item.x, item.col.span, item.y, item.row.span);
+        let (ax, aw) = area_span(&st.cols, &st.xs, ix, ispan, st.cg);
+        let (ay, ah) = area_span(&st.rows, &st.ys, iy, rspan, st.final_gap_r);
+        let c = q.style(n);
+        let (ja, ja_safe, mut aa, aa_safe) = align_of(c, s);
+        let pct_block = match axis_value(c, st.mode, Axis::Rows) {
+            LengthPctAuto::Percent(pct) => pct != 0.0,
+            LengthPctAuto::Calc { pct, .. } | LengthPctAuto::MinConstPct { pct, .. } => pct != 0.0,
+            _ => false,
         };
+        let row_definite = row_span_basis(&st.fixed_rows, iy, rspan, st.final_gap_r).is_some();
+        if pct_block
+            && !row_definite
+            && matches!(aa, AlignValue::Baseline | AlignValue::LastBaseline)
+        {
+            aa = AlignValue::Start;
+        }
+        let b = item_box(c, aw, ah, st.mode, st.dir, (ja, ja_safe, aa, aa_safe));
+        let ia = (aw - b.ii - b.own_i[0] - b.own_i[1]).max(0.0);
+        let ba = (ah - b.ib - b.own_b[0] - b.own_b[1]).max(0.0);
+        let natural_b = item
+            .contribution
+            .natural_b
+            .unwrap_or(item.contribution.max_b);
+        let (wi, hb) = content_size_of(&b, item, ia, ba, natural_b);
+        let (mi, fi) = auto_margins(
+            b.m.inline_start,
+            b.m.inline_end,
+            aw - b.ii - b.own_i[0] - b.own_i[1] - wi,
+        );
+        let (mb, fb) = auto_margins(
+            b.m.block_start,
+            b.m.block_end,
+            ah - b.ib - b.own_b[0] - b.own_b[1] - hb,
+        );
+        let x = ax
+            + mi[0]
+            + if b.ic == 0 && !matches!(ja, AlignValue::Baseline | AlignValue::LastBaseline) {
+                content_align_offset(ja, fi, ja_safe, true, st.mode, st.dir).unwrap_or(0.0)
+            } else {
+                0.0
+            };
+        let y = ay
+            + mb[0]
+            + if matches!(aa, AlignValue::Baseline | AlignValue::LastBaseline) || b.bc > 0 {
+                0.0
+            } else {
+                content_align_offset(aa, fb, aa_safe, false, st.mode, st.dir).unwrap_or(0.0)
+            };
+        let stretched_block = b.bh.is_none() && aa == AlignValue::Stretch && b.bc == 0 && b.auto_b;
+        let height_definite = b.bh.is_some() || stretched_block;
+        let kept = if b.auto_b && !q.reads_height(n) {
+            self.trials[n]
+                .filter(|t| {
+                    t.inline == wi && t.area_inline == aw && (!stretched_block || t.outer == ah)
+                })
+                .map(|t| t.size)
+        } else {
+            None
+        };
+        let laid = match kept {
+            Some(size) => size,
+            None => q
+                .at(n, wi, (aw, ah), Some(hb), height_definite)
+                .ok_or(Refusal::Missing)?,
+        };
+        let c = q.style(n);
+        let border_i = wi + b.ii;
+        let last = ja == AlignValue::LastBaseline;
+        let (inline_end_group, inline_baseline) =
+            inline_baseline_group(None, c.writing_mode, st.mode, st.dir, border_i, last);
+        let (rel_x, rel_y) = relative_offset(c, aw, Some(ah));
+        let block = hb + b.ib;
+        Ok(Laid {
+            idx: n,
+            row: iy,
+            last_row: iy + rspan.max(1) - 1,
+            col: ix,
+            last_col: ix + ispan.max(1) - 1,
+            align_i: ja,
+            align_b: aa,
+            auto_bm: b.bc > 0,
+            x,
+            y,
+            inline: border_i,
+            block,
+            im: mi,
+            bm: mb,
+            baseline: laid.first,
+            last_baseline: laid.last,
+            inline_baseline,
+            inline_end_group,
+            area_end: ay + ah,
+            area_inline_end: ax + aw,
+            rel_x,
+            rel_y,
+            rect_width: if q.is_grid(n) { laid.inline } else { border_i },
+            rect_height: if q.is_grid(n) { laid.block } else { block },
+        })
+    }
+
+    /// Move items to the baseline of their row or column group.
+    fn apply_baselines(&mut self, st: &State) {
+        let any_baseline = self.laid.iter().any(|l| {
+            matches!(l.align_b, AlignValue::Baseline | AlignValue::LastBaseline)
+                || matches!(l.align_i, AlignValue::Baseline | AlignValue::LastBaseline)
+        });
+        if !any_baseline {
+            return;
+        }
+        self.row_bases.clear();
+        self.row_bases.resize(st.rows.len(), [NO_BASE; 2]);
+        self.col_bases.clear();
+        self.col_bases.resize(st.cols.len(), [NO_BASE; 2]);
         for l in &self.laid {
-            if l.align_b == AlignValue::Baseline {
-                merge(&mut baselines, l.row, l.bm[0] + l.baseline);
-            }
-            if l.align_b == AlignValue::LastBaseline {
-                merge(
-                    &mut last_baselines,
-                    l.last_row,
-                    l.block - l.last_baseline + l.bm[1],
-                );
+            if matches!(l.align_b, AlignValue::Baseline | AlignValue::LastBaseline) {
+                let last = l.align_b == AlignValue::LastBaseline;
+                let (row, value) = if last {
+                    (l.last_row, l.block - l.last_baseline + l.bm[1])
+                } else {
+                    (l.row, l.bm[0] + l.baseline)
+                };
+                merge_base(&mut self.row_bases, row, usize::from(last), value);
             }
             if matches!(l.align_i, AlignValue::Baseline | AlignValue::LastBaseline) {
                 let end = l.inline_end_group;
-                let table = if end {
-                    &mut last_inline_baselines
-                } else {
-                    &mut inline_baselines
-                };
                 let col = if end { l.last_col } else { l.col };
                 let value = if end {
                     l.inline - l.inline_baseline + l.im[1]
                 } else {
                     l.im[0] + l.inline_baseline
                 };
-                merge(table, col, value);
+                merge_base(&mut self.col_bases, col, usize::from(end), value);
             }
         }
         for l in &mut self.laid {
             if matches!(l.align_b, AlignValue::Baseline | AlignValue::LastBaseline) {
                 let last = l.align_b == AlignValue::LastBaseline;
-                let table = if last { &last_baselines } else { &baselines };
                 let row = if last { l.last_row } else { l.row };
-                let base = table_base(table, row, mode, true);
+                let base = base_at(&self.row_bases, row, usize::from(last));
                 if last {
                     l.y = l.area_end - base - l.last_baseline;
                 } else {
@@ -967,13 +1204,8 @@ impl Grid {
             }
             if matches!(l.align_i, AlignValue::Baseline | AlignValue::LastBaseline) {
                 let end = l.inline_end_group;
-                let table = if end {
-                    &last_inline_baselines
-                } else {
-                    &inline_baselines
-                };
                 let col = if end { l.last_col } else { l.col };
-                let base = table_base(table, col, mode, false);
+                let base = base_at(&self.col_bases, col, usize::from(end));
                 if end {
                     l.x = l.area_inline_end - base - l.inline_baseline;
                 } else {
@@ -981,10 +1213,14 @@ impl Grid {
                 }
             }
         }
-        let rtl = dir == Direction::Rtl;
+    }
+
+    /// Turn the placed items into rects and take the container's own baselines.
+    fn finish(&mut self, st: &State) {
+        let rtl = st.dir == Direction::Rtl;
         for l in &self.laid {
             let x = if rtl {
-                width - (l.x + l.rect_width)
+                st.width - (l.x + l.rect_width)
             } else {
                 l.x
             };
@@ -995,30 +1231,30 @@ impl Grid {
                 height: l.rect_height,
             });
         }
-        if !self.laid.is_empty() {
-            let first_row = self.laid.iter().map(|l| l.row).min().unwrap_or(0);
-            let last_row = self.laid.iter().map(|l| l.row).max().unwrap_or(0);
-            let mut aligned_pos: Option<f32> = None;
-            let mut fallback: Option<f32> = None;
-            for l in self.laid.iter().filter(|l| l.row == first_row) {
-                let pos = self.rects[l.idx].y + l.baseline;
-                if l.align_b == AlignValue::Baseline && !l.auto_bm {
-                    aligned_pos = Some(aligned_pos.map_or(pos, |v| v.max(pos)));
-                }
-                fallback.get_or_insert(pos);
-            }
-            self.first = aligned_pos.or(fallback);
-            let mut aligned_pos: Option<f32> = None;
-            let mut fallback: Option<f32> = None;
-            for l in self.laid.iter().filter(|l| l.row == last_row) {
-                let pos = self.rects[l.idx].y + l.last_baseline;
-                if l.align_b == AlignValue::LastBaseline && !l.auto_bm {
-                    aligned_pos = Some(aligned_pos.map_or(pos, |v| v.max(pos)));
-                }
-                fallback = Some(pos);
-            }
-            self.last = aligned_pos.or(fallback);
+        if self.laid.is_empty() {
+            return;
         }
-        Ok(content_b)
+        let first_row = self.laid.iter().map(|l| l.row).min().unwrap_or(0);
+        let last_row = self.laid.iter().map(|l| l.row).max().unwrap_or(0);
+        let mut aligned_pos: Option<f32> = None;
+        let mut fallback: Option<f32> = None;
+        for l in self.laid.iter().filter(|l| l.row == first_row) {
+            let pos = self.rects[l.idx].y + l.baseline;
+            if l.align_b == AlignValue::Baseline && !l.auto_bm {
+                aligned_pos = Some(aligned_pos.map_or(pos, |v| v.max(pos)));
+            }
+            fallback.get_or_insert(pos);
+        }
+        self.first = aligned_pos.or(fallback);
+        let mut aligned_pos: Option<f32> = None;
+        let mut fallback: Option<f32> = None;
+        for l in self.laid.iter().filter(|l| l.row == last_row) {
+            let pos = self.rects[l.idx].y + l.last_baseline;
+            if l.align_b == AlignValue::LastBaseline && !l.auto_bm {
+                aligned_pos = Some(aligned_pos.map_or(pos, |v| v.max(pos)));
+            }
+            fallback = Some(pos);
+        }
+        self.last = aligned_pos.or(fallback);
     }
 }
