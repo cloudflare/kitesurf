@@ -13,7 +13,7 @@ use wave_dom::{Document, NodeId};
 use super::flow::resolve_in;
 use super::record::{
     BlockRecord, Chunks, Origin, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_ATOMIC,
-    RECORD_BEFORE, RECORD_DEAD, RECORD_POSITIONED,
+    RECORD_BEFORE, RECORD_DEAD, RECORD_FLOATED, RECORD_POSITIONED,
 };
 use super::styles::Styles;
 use super::walk::Records;
@@ -497,7 +497,7 @@ impl<'a> RecordView<'a> {
         }
         let style = self.style(piece.0)?;
         let basis = self.containing_width(piece.0);
-        if block.flags & RECORD_ATOMIC != 0 {
+        if block.flags & (RECORD_ATOMIC | RECORD_FLOATED) != 0 {
             return Some(self.specified_margins(style, basis));
         }
         if let Some(parent) = self.parent(piece) {

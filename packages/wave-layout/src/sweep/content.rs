@@ -905,6 +905,7 @@ impl Sweep<'_, '_> {
         let block_origin = y - bfc_top - top_shift;
         let phys = super::flow::physical_x(parent_dir, parent_width, x, border_width);
         if let Some(root) = self.records.blocks.get_mut(record) {
+            root.flags |= super::record::RECORD_FLOATED;
             root.x = edge_left + phys + used.shift.0;
             root.y = edge_top + block_origin + used.shift.1;
         }
