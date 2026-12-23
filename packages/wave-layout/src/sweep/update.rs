@@ -147,7 +147,7 @@ fn collect<'a>(
                     if height.is_some() || marks.roots.len() != 1 {
                         return Err("multi");
                     }
-                    height = Some((root, index as u32, *paragraph, record, first, last));
+                    height = Some((root, index as u32, record, first, last));
                     changes.push((index as u32, record));
                 }
             }
@@ -164,11 +164,10 @@ fn collect<'a>(
     }
     let height = match height {
         None => None,
-        Some((root, index, old, new, first, last)) => {
+        Some((root, index, new, first, last)) => {
             let is_all = paragraph_is_all(records, root)?;
             Some(ChangedParagraph {
                 index,
-                old,
                 new,
                 first,
                 last,

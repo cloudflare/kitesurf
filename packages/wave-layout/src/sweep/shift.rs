@@ -9,15 +9,15 @@ use wave_dom::{Document, NodeId};
 use super::flat;
 use super::flow::{resolve_in, Strut, Used};
 use super::record::{
-    BlockRecord, ParagraphRecord, PositionedRecord, NO_BASELINE, NO_RECORD, RECORD_AFTER,
-    RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_BEFORE, RECORD_CUT, RECORD_DEAD, RECORD_FLOATED,
-    RECORD_FLOATS_IN, RECORD_ISLAND, RECORD_POSITIONED, RECORD_THROUGH,
+    BlockRecord, ParagraphRecord, NO_BASELINE, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS,
+    RECORD_ATOMIC, RECORD_BEFORE, RECORD_CUT, RECORD_DEAD, RECORD_FLOATED, RECORD_FLOATS_IN,
+    RECORD_ISLAND, RECORD_POSITIONED, RECORD_THROUGH,
 };
 use super::styles::{Role, Styles, STYLE_BFC, STYLE_PLACES_ITEMS, STYLE_SCROLLS};
 use super::update::check_style;
 use super::walk::Records;
 use crate::geometry::Direction;
-use crate::style_extract::{AlignValue, BoxStyle, LengthPctAuto};
+use crate::style_extract::{AlignValue, LengthPctAuto};
 
 const KNOWN: u32 = RECORD_ISLAND
     | RECORD_FLOATED
@@ -34,7 +34,6 @@ const KNOWN: u32 = RECORD_ISLAND
 #[derive(Clone, Copy)]
 pub(super) struct ChangedParagraph {
     pub(super) index: u32,
-    pub(super) old: ParagraphRecord,
     pub(super) new: ParagraphRecord,
     pub(super) first: (f32, f32),
     pub(super) last: (f32, f32),
@@ -109,7 +108,6 @@ struct BlockResult {
 struct ChainInfo {
     id: u32,
     node: NodeId,
-    style_id: u32,
     used: Used,
     dir: Direction,
     align: Option<AlignValue>,
@@ -242,7 +240,7 @@ fn chain_infos<'d>(
         {
             return Err("generated");
         }
-        let (used, info_flags, bfc, hides, style_flags, auto_height, align_content) = {
+        let (used, bfc, hides, style_flags) = {
             let entry = styles.get(style_id);
             let style = &entry.style;
             let used = resolve_in(style, basis.max(0.0), height_basis, dir, align);
@@ -257,51 +255,12 @@ fn chain_infos<'d>(
             let bfc = is_root
                 || entry.flags & STYLE_BFC != 0
                 || (entry.flags & STYLE_SCROLLS != 0 && !gives_away);
-            (
-                used,
-                entry.role,
-                bfc,
-                style.hides_baselines(),
-                entry.flags,
-                style.height.is_auto(),
-                style.align_content,
-            )
+            (used, bfc, style.hides_baselines(), entry.flags)
         };
-        if block.flags & KNOWN != 0 {
-            return Err("flags");
-        }
-        if block.flags & RECORD_FLOATS_IN != 0 {
-            return Err("floats");
-        }
-        if info_flags != Role::Block {
-            return Err("block");
-        }
-        if style_flags & STYLE_PLACES_ITEMS != 0 {
-            return Err("items");
-        }
-        check_style(doc, styles, block.node, style_id)?;
-        if !auto_height {
-            return Err("height");
-        }
-        if used.height.is_some() || used.pct_height.is_some() {
-            return Err("height");
-        }
-        if !matches!(align_content, AlignValue::Normal | AlignValue::LastBaseline) {
-            return Err("align-content");
-        }
-        {
-            let style = &styles.get(style_id).style;
-            if pct(style.min_height) || pct(style.max_height) {
-                return Err("heightLimit");
-            }
-        }
-        if (used.width + used.edges_x).to_bits() != block.width.to_bits() {
-            return Err("width");
-        }
+        check_block(doc, styles, &block, style_id, &used)?;
         infos.push(ChainInfo {
             id,
             node: block.node,
-            style_id,
             used,
             dir,
             align,
@@ -316,6 +275,51 @@ fn chain_infos<'d>(
     Ok(infos)
 }
 
+fn check_block(
+    doc: &Document,
+    styles: &mut Styles<'_>,
+    block: &BlockRecord,
+    style_id: u32,
+    used: &Used,
+) -> Result<(), &'static str> {
+    let (role, flags, auto_height, align_content) = {
+        let entry = styles.get(style_id);
+        (
+            entry.role,
+            entry.flags,
+            entry.style.height.is_auto(),
+            entry.style.align_content,
+        )
+    };
+    if block.flags & KNOWN != 0 {
+        return Err("flags");
+    }
+    if block.flags & RECORD_FLOATS_IN != 0 {
+        return Err("floats");
+    }
+    if role != Role::Block {
+        return Err("block");
+    }
+    if flags & STYLE_PLACES_ITEMS != 0 {
+        return Err("items");
+    }
+    check_style(doc, styles, block.node, style_id)?;
+    if !auto_height || used.height.is_some() || used.pct_height.is_some() {
+        return Err("height");
+    }
+    if !matches!(align_content, AlignValue::Normal | AlignValue::LastBaseline) {
+        return Err("align-content");
+    }
+    let style = &styles.get(style_id).style;
+    if pct(style.min_height) || pct(style.max_height) {
+        return Err("heightLimit");
+    }
+    if (used.width + used.edges_x).to_bits() != block.width.to_bits() {
+        return Err("width");
+    }
+    Ok(())
+}
+
 fn replay<'d>(
     records: &Records,
     doc: &'d Document,
@@ -328,7 +332,7 @@ fn replay<'d>(
     let info = &infos[pos];
     let block = *records.blocks.get(info.id).ok_or("records")?;
     let (blocks, paragraphs) = collect_children(records, info, block.end)?;
-    let (origin_records, auto_top) = positioned_checks(records, doc, styles, info)?;
+    let positioned = positioned_checks(records, doc, styles, info)?;
     let mut run = Replay {
         doc,
         styles,
@@ -352,9 +356,9 @@ fn replay<'d>(
         last: None,
         old_first: block.first_baseline,
         old_last: block.last_baseline,
-        origin_records,
+        origin_records: positioned.origins,
         origin_seen: Vec::new(),
-        auto_top,
+        auto_top: positioned.auto_top,
         changed_hit: false,
         mixed: !blocks.is_empty(),
         block,
@@ -377,8 +381,7 @@ fn collect_children(
         let after = child.end.max(next + 1);
         if child.parent == info.id {
             let flags = child.flags;
-            if flags & RECORD_DEAD != 0 {
-            } else if flags & RECORD_POSITIONED != 0 {
+            if flags & (RECORD_DEAD | RECORD_POSITIONED) != 0 {
             } else if flags & RECORD_FLOATED != 0 {
                 return Err("floats");
             } else if flags & RECORD_ATOMIC != 0 {
@@ -406,12 +409,17 @@ fn collect_children(
     Ok((blocks, paragraphs))
 }
 
+struct PositionedInfo {
+    origins: Vec<usize>,
+    auto_top: Vec<(usize, u32)>,
+}
+
 fn positioned_checks(
     records: &Records,
     doc: &Document,
     styles: &mut Styles<'_>,
     info: &ChainInfo,
-) -> Result<(Vec<usize>, Vec<(usize, u32)>), &'static str> {
+) -> Result<PositionedInfo, &'static str> {
     let mut origins = Vec::new();
     let mut auto_top = Vec::new();
     for (index, record) in records.positioned.iter().enumerate() {
@@ -445,7 +453,7 @@ fn positioned_checks(
             auto_top.push((index, record.origin));
         }
     }
-    Ok((origins, auto_top))
+    Ok(PositionedInfo { origins, auto_top })
 }
 
 struct Replay<'a, 'd> {
@@ -476,7 +484,6 @@ struct Replay<'a, 'd> {
 enum Item {
     Block(u32),
     Paragraph(u32),
-    Oof(NodeId),
 }
 
 impl Replay<'_, '_> {
@@ -604,7 +611,6 @@ impl Replay<'_, '_> {
 
     fn step(&mut self, item: Item) -> Result<(), &'static str> {
         match item {
-            Item::Oof(node) => self.oof(node),
             Item::Block(index) => self.block_item(index),
             Item::Paragraph(index) => self.paragraph_item(index),
         }
