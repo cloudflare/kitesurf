@@ -875,9 +875,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
         for (const h of action.responseHeaders ?? []) {
           fulfillHeaders.append(h.name, h.value);
         }
-        const bodyBytes = action.body
-          ? Uint8Array.from(atob(action.body), (c) => c.charCodeAt(0))
-          : new Uint8Array(0);
+        const bodyBytes = action.body ? Uint8Array.fromBase64(action.body) : new Uint8Array(0);
         if (requestId && tracker) {
           tracker.completeRequest(requestId, {
             url: forwardRequest.url,
@@ -928,7 +926,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
           headers: oh,
           body:
             action.postData !== undefined
-              ? Uint8Array.from(atob(action.postData), (c) => c.charCodeAt(0))
+              ? Uint8Array.fromBase64(action.postData)
               : forwardRequest.body,
           redirect: "manual",
           signal: forwardRequest.signal,
