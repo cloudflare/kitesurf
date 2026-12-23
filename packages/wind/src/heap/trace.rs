@@ -17,7 +17,7 @@ use super::{
     PromiseData, ProxyData, RegExpData, SetData, StackTraceData, SymbolData, TypedArrayData,
     UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
 };
-use crate::gc::Work;
+use crate::gc::{Begin, Work};
 use crate::shape::DictObject;
 use crate::string::JsStringData;
 use crate::value::{ChunkId, ObjectId, UpvalId, Value};
@@ -348,6 +348,19 @@ fn revisit_large<T: BufferBytes + TraceEntries>(arena: &mut Arena<T>, work: &mut
     revisit(arena, work);
 }
 
+fn step_arena<T: BufferBytes>(arena: &mut Arena<T>, begin: Begin, written: impl FnMut(u32, &T)) {
+    arena.begin_collection(begin == Begin::Afresh, written);
+}
+
+fn step_large<T: BufferBytes + TraceEntries>(arena: &mut Arena<T>, begin: Begin, work: &mut Work) {
+    arena.revisit_parts(|content, range| {
+        if begin == Begin::WithWritten {
+            content.trace_entries(range, work);
+        }
+    });
+    arena.begin_collection(begin == Begin::Afresh, |_, content| content.trace(work));
+}
+
 struct Through<'a> {
     heap: &'a Heap,
     visit: &'a mut dyn FnMut(Value),
@@ -414,8 +427,10 @@ impl Heap {
         header: &ObjHeader,
         edges: &mut impl Edges,
     ) -> bool {
-        if let Some(elements) = header.elements {
-            settle(&mut self.elements.slots, elements.raw(), edges);
+        if let Some(elements) = header.elements
+            && let Some(content) = self.elements.settle_if_values(elements.raw())
+        {
+            content.trace(edges);
         }
         if let Some(dict) = self.dict_of(header) {
             settle(&mut self.dicts, dict.raw(), edges);
@@ -431,6 +446,7 @@ impl Heap {
 
     /// Frees the slots that only the dead object `id` refers to. Closures are swept instead,
     /// which lets a dead one leave its list of captured variables to the next.
+    #[inline(always)]
     pub(crate) fn free_slots(&mut self, id: ObjectId, header: &ObjHeader) {
         if let Some(elements) = header.elements {
             self.elements.free(elements);
@@ -449,6 +465,12 @@ impl Heap {
         }
         let payload = payload_index(header);
         with_payload_arena!([&mut] self, header, |arena| { arena.free_raw(payload); }, else {});
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn free_slots_lazy(&mut self, id: ObjectId, header: &ObjHeader) {
+        self.free_slots(id, header);
     }
 
     fn stack_trace_of(&self, id: ObjectId, header: &ObjHeader) -> Option<u32> {
@@ -511,6 +533,11 @@ impl Heap {
             gc_count: _,
             gc_threshold: _,
             pace: _,
+            watched: _,
+            unswept: _,
+            marking: _,
+            last_marked_nodes: _,
+            last_followed: _,
         } = self;
         revisit(&mut strings.dynamic, work);
         revisit(symbols, work);
@@ -544,6 +571,152 @@ impl Heap {
             marks.clear();
             return Vec::new();
         }
+        objects
+    }
+
+    pub(crate) fn cover_new_slots_for_marking(&mut self) {
+        self.marks.resize(self.cells.len());
+        self.strings.dynamic.cover_new_slots();
+        self.symbols.cover_new_slots();
+        self.bigints.cover_new_slots();
+        self.elements.slots.cover_new_slots();
+        self.dicts.cover_new_slots();
+        self.closures.cover_new_slots();
+        self.upvalues.cover_new_slots();
+        self.array_buffers.cover_new_slots();
+        self.typed_arrays.cover_new_slots();
+        self.maps.cover_new_slots();
+        self.sets.cover_new_slots();
+        self.weak_maps.cover_new_slots();
+        self.weak_sets.cover_new_slots();
+        self.weak_refs.cover_new_slots();
+        self.finalization_registries.cover_new_slots();
+        self.proxies.cover_new_slots();
+        self.regexps.cover_new_slots();
+        self.promises.cover_new_slots();
+        self.native_slots.cover_new_slots();
+        self.generators.cover_new_slots();
+        self.arguments.cover_new_slots();
+        self.stack_traces.cover_new_slots();
+    }
+
+    pub(crate) fn has_written_for_marking(&self) -> bool {
+        !self.written.is_empty()
+            || self.strings.dynamic.has_written()
+            || self.symbols.has_written()
+            || self.bigints.has_written()
+            || self.elements.slots.has_written()
+            || self.dicts.has_written()
+            || self.closures.has_written()
+            || self.upvalues.has_written()
+            || self.array_buffers.has_written()
+            || self.typed_arrays.has_written()
+            || self.maps.has_written()
+            || self.sets.has_written()
+            || self.weak_maps.has_written()
+            || self.weak_sets.has_written()
+            || self.weak_refs.has_written()
+            || self.finalization_registries.has_written()
+            || self.proxies.has_written()
+            || self.regexps.has_written()
+            || self.promises.has_written()
+            || self.native_slots.has_written()
+            || self.generators.has_written()
+            || self.arguments.has_written()
+            || self.stack_traces.has_written()
+    }
+
+    pub(crate) fn begin_step_collection(&mut self, work: &mut Work, begin: Begin) -> Vec<ObjectId> {
+        let Self {
+            cells,
+            marks,
+            written,
+            became_old,
+            strings,
+            symbols,
+            bigints,
+            elements,
+            dicts,
+            closures,
+            upvalues,
+            array_buffers,
+            typed_arrays,
+            maps,
+            sets,
+            weak_maps,
+            weak_sets,
+            weak_refs,
+            finalization_registries,
+            proxies,
+            regexps,
+            promises,
+            native_slots,
+            generators,
+            arguments,
+            stack_traces,
+            buffers, // `trace_cell` reads these with their owners.
+            page_class: _,
+            free_heads: _,
+            bump_next: _,
+            bump_end: _,
+            pages,
+            allocs_since_gc: _,
+            key_strings: _,
+            shapes: _,
+            spare_lists: _,
+            regexp_lookups: _,
+            stack_trace_objects: _,
+            external: _,
+            roots: _,
+            keep_during_job: _,
+            pending_finalizations: _,
+            live_bytes,
+            alloc_count: _,
+            freed_count: _,
+            gc_count: _,
+            gc_threshold: _,
+            pace: _,
+            watched: _,
+            unswept: _,
+            marking: _,
+            last_marked_nodes: _,
+            last_followed: _,
+        } = self;
+        step_arena(&mut strings.dynamic, begin, |_, content| {
+            content.trace(work)
+        });
+        step_arena(symbols, begin, |_, content| content.trace(work));
+        step_arena(bigints, begin, |_, content| content.trace(work));
+        step_large(&mut elements.slots, begin, work);
+        step_large(dicts, begin, work);
+        step_arena(closures, begin, |_, content| content.trace(work));
+        step_arena(upvalues, begin, |_, content| content.trace(work));
+        step_arena(array_buffers, begin, |_, content| content.trace(work));
+        step_arena(typed_arrays, begin, |_, content| content.trace(work));
+        step_large(maps, begin, work);
+        step_large(sets, begin, work);
+        step_arena(finalization_registries, begin, |_, content| {
+            content.trace(work)
+        });
+        step_arena(proxies, begin, |_, content| content.trace(work));
+        step_arena(regexps, begin, |_, content| content.trace(work));
+        step_arena(promises, begin, |_, content| content.trace(work));
+        step_arena(native_slots, begin, |_, content| content.trace(work));
+        step_arena(generators, begin, |_, content| content.trace(work));
+        step_arena(arguments, begin, |_, content| content.trace(work));
+        step_arena(stack_traces, begin, |_, content| content.trace(work));
+        step_arena(weak_maps, begin, |raw, _| work.weak_maps.push(raw));
+        step_arena(weak_sets, begin, |raw, _| work.weak_sets.push(raw));
+        step_arena(weak_refs, begin, |raw, _| work.weak_refs.push(raw));
+        marks.resize(cells.len());
+        let objects = core::mem::take(written);
+        pages.needed = pages.needed.max(*live_bytes + buffers.bytes);
+        if begin == Begin::Afresh {
+            *became_old = -(objects.len() as i64);
+            marks.clear();
+            return Vec::new();
+        }
+        *became_old -= objects.len() as i64;
         objects
     }
 

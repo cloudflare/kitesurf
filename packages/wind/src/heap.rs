@@ -18,17 +18,20 @@ mod parts;
 pub mod promise;
 mod trace;
 mod trim;
+mod unswept;
+mod watched;
 #[cfg(test)]
 mod tests;
 
 pub use arena::{Arena, ArenaMut, ArenaMutFixed, BufferBytes};
+pub(crate) use arena::ArenaSweep;
 pub use data::{
     ArgumentsData, ArrayBufferData, ClosureData, CompiledHandle, FinalizationRegistration,
     FinalizationRegistryData, GeneratorData, GeneratorState, ProxyData, RegExpData, StackFrame,
     StackTraceData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
 };
 pub(crate) use data::{RegExpLookups, RegExpProtocol};
-pub use elements::{ElementsArena, ElementsKind, SparseElements};
+pub use elements::{ElementsArena, ElementsKind, ElementsMut, SparseElements};
 pub(crate) use ordered::{Entry, MapData, OrderedTable, SetData};
 pub(crate) use promise::{
     AsyncQueue, AsyncRequest, AsyncStage, AsyncState, CombinatorKind, Completion, ElementOutcome,
@@ -369,6 +372,11 @@ pub struct Heap {
     gc_count: u64,
     gc_threshold: usize,
     pace: pace::Pace,
+    pub(crate) watched: watched::Watched,
+    pub(crate) unswept: Option<Box<unswept::Unswept>>,
+    pub(crate) marking: Option<Box<crate::gc::Marking>>,
+    pub(crate) last_marked_nodes: usize,
+    pub(crate) last_followed: usize,
 }
 
 impl Default for Heap {
@@ -429,6 +437,11 @@ impl Heap {
             gc_count: 0,
             gc_threshold: MIN_GC_THRESHOLD,
             pace: pace::Pace::default(),
+            watched: watched::Watched::default(),
+            unswept: None,
+            marking: None,
+            last_marked_nodes: 0,
+            last_followed: 0,
         }
     }
 
@@ -475,6 +488,15 @@ impl Heap {
         }
     }
 
+    pub(crate) fn next_collection_at(&self) -> usize {
+        self.pace.next_at()
+    }
+
+    pub(crate) fn collect_again_at(&mut self, threshold: usize) {
+        self.gc_threshold = threshold;
+        self.expect_growth();
+    }
+
     /// Returns the number of objects that no collection has freed yet.
     pub(crate) fn object_count(&self) -> usize {
         (self.alloc_count - self.freed_count) as usize
@@ -498,19 +520,34 @@ impl Heap {
     }
 
     pub(crate) fn finish_collection(&mut self, full: bool, bytes_before: usize, young_died: bool) {
+        self.note_collection();
+        let live = self.live_bytes();
+        self.set_pace(full, bytes_before, live, self.external.bytes(), young_died);
+    }
+
+    pub(super) fn note_collection(&mut self) {
         self.gc_count += 1;
         self.allocs_since_gc = [0; 4];
-        let live = self.live_bytes();
+    }
+
+    pub(super) fn set_pace(
+        &mut self,
+        full: bool,
+        bytes_before: usize,
+        live: usize,
+        external: usize,
+        young_died: bool,
+    ) {
         if full {
-            self.pace
-                .after_full(live, self.external.bytes(), young_died);
+            self.pace.after_full(live, external, young_died);
             if bytes_before.saturating_sub(live).saturating_mul(8) >= bytes_before {
                 self.pace.clear_compile_backoff();
             }
         } else {
             self.pace.after_young(bytes_before, live);
         }
-        self.gc_threshold = self.pace.next_at();
+        let due = self.pace.next_at();
+        self.gc_threshold = self.first_step_at(due, live);
         self.expect_growth();
     }
 
@@ -784,7 +821,7 @@ impl Heap {
         if self.class_of_granule(id.raw()).is_none() {
             return false;
         }
-        self.kind_of(id) != ObjectKind::Free
+        self.kind_of(id) != ObjectKind::Free && !self.is_condemned(id)
     }
 
     fn reserve_granules(&mut self, additional: usize) {
@@ -841,9 +878,18 @@ impl Heap {
     pub fn alloc_elements(&mut self, kind: ElementsKind) -> ElementsId {
         let id = self.elements.alloc(kind);
         if self.elements.slots.has_grown() {
-            self.ask_for_look();
+            self.on_elements_grown();
         }
         id
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn on_elements_grown(&mut self) {
+        self.ask_for_look();
+        if self.unswept.is_some() && !self.elements.slots.has_free_slot() {
+            self.sweep_for_elements();
+        }
     }
 
     /// Allocates a dictionary object.

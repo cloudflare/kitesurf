@@ -7,9 +7,11 @@ use crate::DefaultHost;
 use crate::realm::Realm;
 
 mod budget;
+mod compile;
 mod deep_alternation;
 mod differential;
 mod empty_rounds;
+mod fold;
 mod legacy_case;
 mod protocol;
 mod scratch;

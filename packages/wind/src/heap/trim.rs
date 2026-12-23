@@ -34,7 +34,7 @@ pub(crate) fn trim_map<K: Eq + Hash, V, S: BuildHasher>(map: &mut HashMap<K, V, 
 /// One that is missing here would keep the size it had in the largest burst.
 macro_rules! for_arenas {
     ($heap:ident, |$arena:ident| $body:expr) => {
-        for_arenas!(@each $heap, $arena, $body; strings.dynamic, symbols, bigints, elements.slots,
+        for_arenas!(@each $heap, $arena, $body; symbols, bigints, elements.slots,
             dicts, closures, upvalues, array_buffers, typed_arrays, maps, sets,
             weak_maps, weak_sets, weak_refs, finalization_registries, proxies, regexps, promises,
             native_slots, generators, arguments, stack_traces)
@@ -51,10 +51,13 @@ impl Heap {
     /// Only for the end of a full collection, when nobody holds an address. Without `at_once`, room
     /// that was in use since the last one stays, because growing again leaves holes in the memory.
     pub(crate) fn trim(&mut self, at_once: bool) {
+        self.strings.dynamic.trim_preserving_young(at_once);
         for_arenas!(self, |arena| arena.trim(at_once));
+        self.elements.trim_has_values();
         self.trim_pages(at_once);
         self.spare_lists.trim();
         self.external.trim();
+        self.watched.trim();
         self.roots.trim();
         trim_map(&mut self.key_strings);
         trim_map(&mut self.stack_trace_objects);
@@ -69,7 +72,10 @@ impl Heap {
             + self.page_class.capacity()
             + self.written.capacity() * size_of::<super::ObjectId>()
             + self.spare_lists.capacity_bytes()
-            + self.stack_trace_objects.capacity() * size_of::<(super::ObjectId, u32)>();
+            + self.stack_trace_objects.capacity() * size_of::<(super::ObjectId, u32)>()
+            + self.elements.has_values_capacity_bytes()
+            + self.watched.capacity_bytes();
+        bytes += self.strings.dynamic.capacity_bytes();
         for_arenas!(self, |arena| bytes += arena.capacity_bytes());
         bytes
     }

@@ -69,7 +69,7 @@ impl Code<'_> {
 
 /// Tells the table of chunks what it may free. Everything that remembers the number of a chunk
 /// has to be found while marking, because the table uses the numbers again.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ReachedCode {
     live: BitSet,
     named: BitSet,

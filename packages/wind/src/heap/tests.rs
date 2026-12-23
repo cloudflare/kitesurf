@@ -226,6 +226,22 @@ fn elements_promotion_and_holes_and_sparse() {
 }
 
 #[test]
+fn promoting_a_stale_value_slot_keeps_higher_has_values_bits() {
+    let mut arena = ElementsArena::new();
+    let low = arena.alloc(ElementsKind::PackedValues(vec![Value::TRUE]));
+    for _ in 0..64 {
+        arena.alloc(ElementsKind::Empty);
+    }
+    let high = arena.alloc(ElementsKind::PackedValues(vec![Value::NULL]));
+    {
+        let mut kind = arena.get_mut(low).expect("low slot");
+        *kind = ElementsKind::PackedI32(vec![1]);
+    }
+    assert!(arena.set_elem(low, 0, Value::from_string(StringId(200))));
+    assert!(arena.settle_if_values(high.raw()).is_some());
+}
+
+#[test]
 fn arena_symbols_bigints_and_helpers_roundtrip() {
     let mut heap = Heap::new();
     let description = heap.alloc_latin1(b"tag");

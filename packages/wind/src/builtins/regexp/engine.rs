@@ -401,7 +401,19 @@ pub(super) fn with_compiled<T>(
     run(vm, &compiled)
 }
 
+fn has_possible_named_group(units: &[u16]) -> bool {
+    units
+        .windows(3)
+        .any(|w| w == [u16::from(b'('), u16::from(b'?'), u16::from(b'<')])
+}
+
 fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
+    if !has_possible_named_group(units) {
+        return Ok(CompiledPattern {
+            regress: CompiledRegExp::compile(units, flags)?,
+            own: None,
+        });
+    }
     let scan = scan_pattern(units, flags);
     let rewritten = rewrite_named_group_astral(units, flags, !scan.named.is_empty());
     let source = rewritten.as_deref().unwrap_or(units);
@@ -476,6 +488,9 @@ fn rewrite_named_group_astral(
     flags: RegExpFlags,
     has_named: bool,
 ) -> Option<Vec<u16>> {
+    if !has_named {
+        return None;
+    }
     if flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0 {
         return None;
     }
@@ -542,6 +557,9 @@ struct Backref {
 }
 
 fn has_duplicate_backref(scan: &ScanResult) -> bool {
+    if scan.backrefs.is_empty() || scan.named.len() < 2 {
+        return false;
+    }
     let mut names: HashMap<&str, Vec<u32>> = HashMap::new();
     for (name, group) in &scan.named {
         names.entry(name.as_str()).or_default().push(*group);

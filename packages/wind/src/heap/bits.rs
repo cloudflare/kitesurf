@@ -68,6 +68,15 @@ impl BitSet {
     }
 
     #[inline(always)]
+    pub(crate) fn mark(&mut self, index: u32) -> bool {
+        let Some(word) = self.words.get_mut((index >> 6) as usize) else {
+            return false;
+        };
+        *word |= 1 << (index & 63);
+        true
+    }
+
+    #[inline(always)]
     pub(crate) fn remove(&mut self, index: u32) {
         if let Some(word) = self.words.get_mut((index >> 6) as usize) {
             *word &= !(1 << (index & 63));
@@ -87,6 +96,13 @@ impl BitSet {
                 visit(at as u32 * 64 + bit);
             }
         }
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.words
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
     }
 }
 

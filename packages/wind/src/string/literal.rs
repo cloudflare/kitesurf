@@ -57,6 +57,17 @@ impl StringArena {
         });
     }
 
+    // Drops dead literals right after marking so `literal()` cannot hand out a condemned slot.
+    // Checking `is_clean` works both before an eager sweep and before a lazy sweep.
+    pub(super) fn forget_dead_literals(&mut self) {
+        let dynamic = &self.dynamic;
+        self.literals.retain(|&hash, &mut id| {
+            Self::raw(id).is_some_and(|raw| {
+                dynamic.is_clean(raw) && dynamic.get_raw(raw).is_some_and(|data| data.hash == hash)
+            })
+        });
+    }
+
     /// The hash of a string if it is known, or 0. The strings of single characters never need
     /// one, because their ids are fixed, so those stand in for it.
     #[inline(always)]

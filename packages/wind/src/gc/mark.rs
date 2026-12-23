@@ -24,9 +24,15 @@ const PLAIN_ARRAY_MASK: u64 =
     (0xFF << 16) | (0xFF << 24) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
 const PLAIN_ARRAY: u64 = (ObjectKind::Array as u64) << 16;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Begin {
+    Afresh,
+    WithWritten,
+}
+
 /// What a collection still has to look at, and the weak collections it came across. Those are
 /// dealt with at the end, when it is known what has died.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Work {
     pub(crate) full: bool,
     pub(crate) weak_maps: Vec<u32>,
@@ -43,8 +49,10 @@ pub(crate) struct Work {
     pub(super) visited: usize,
     last_proto: u32,
     last_array_proto: u32,
-    values: Vec<Value>,
-    upvalues: Vec<UpvalId>,
+    pub(super) values: Vec<Value>,
+    pub(super) upvalues: Vec<UpvalId>,
+    pub(super) followed: usize,
+    pub(super) again: Vec<ObjectId>,
 }
 
 impl Edges for Work {
@@ -94,6 +102,10 @@ impl Work {
             full,
             ..Self::default()
         }
+    }
+
+    pub(super) fn remaining(&self) -> usize {
+        self.values.len() + self.upvalues.len() + self.again.len()
     }
 
     #[inline(always)]
@@ -170,6 +182,74 @@ pub(super) fn drain(heap: &mut Heap, work: &mut Work) {
             cell.trace(work);
         }
     }
+}
+
+pub(super) fn add_step_roots(
+    heap: &mut Heap,
+    work: &mut Work,
+    begin: Begin,
+    extra_roots: &[Value],
+) {
+    let written = heap.begin_step_collection(work, begin);
+    work.again.extend(written);
+    for roots in [heap.roots.values(), extra_roots, &heap.keep_during_job] {
+        for &value in roots {
+            work.value(value);
+        }
+    }
+}
+
+// Marks open upvalues and pinned or shape-named symbols at the end of incremental marking.
+// Deferring this full-arena scan avoids repeating it across intermediate steps.
+pub(super) fn hold_shared(heap: &Heap, work: &mut Work) {
+    hold_open_cells(heap, work);
+    let symbols = &heap.symbols;
+    for raw in symbols.candidates(work.full) {
+        let id = SymbolId(raw + SymbolId::WELL_KNOWN_COUNT - 1);
+        if symbols.get_raw(raw).is_some_and(|symbol| symbol.pinned) || heap.shapes.names_symbol(id)
+        {
+            work.value(Value::from_symbol(id));
+        }
+    }
+}
+
+// Follows references until `work.followed` reaches `end`, returning whether work is empty.
+// Kept separate from `drain` so young collections pay no per-pop step counter overhead.
+pub(super) fn drain_some(heap: &mut Heap, work: &mut Work, end: usize) -> bool {
+    while work.followed < end {
+        if let Some(value) = work.values.pop() {
+            mark(heap, work, value);
+        } else if let Some(id) = work.upvalues.pop() {
+            if let Some(cell) = heap.upvalues.settle(id.raw()) {
+                cell.trace(work);
+            }
+        } else if let Some(id) = work.again.pop() {
+            read_again(heap, work, id);
+        } else {
+            return true;
+        }
+        work.followed += 1;
+    }
+    false
+}
+
+fn read_again(heap: &mut Heap, work: &mut Work, id: ObjectId) {
+    let raw = id.raw();
+    let is_clean = heap.get_word(raw, 3) & u64::from(FLAG_CLEAN) != 0;
+    if is_clean || !heap.marks.contains(raw) {
+        return;
+    }
+    heap.mark_clean(id);
+    let index = raw as usize;
+    if let Some([first, second]) = heap.cells.get(index..index + 2) {
+        let (word0, word1, word3) = (first[0], first[1], second[1]);
+        if word1 == 0 && (word3 & PLAIN_MASK) == PLAIN_ORDINARY {
+            scan_plain(heap, work, index, word0, word3);
+            return;
+        }
+    }
+    let header = heap.header(id);
+    scan(heap, work, id, &header);
 }
 
 #[inline(always)]
@@ -260,7 +340,7 @@ fn scan_array(heap: &mut Heap, work: &mut Work, word0: u64, elements: u32) {
     if elements == 0 {
         return;
     }
-    match heap.elements.settle_raw(elements) {
+    match heap.elements.settle_if_values(elements) {
         Some(ElementsKind::PackedValues(values)) => {
             for &value in values {
                 push_slot(&heap.strings, work, value);

@@ -5,7 +5,7 @@
 //! Weak collections, weak references and finalization registries. An entry that a young
 //! collection does not see is old on both sides, so it cannot have to go.
 
-use super::mark::{Work, drain, waiting_key};
+use super::mark::{Work, drain, drain_some, waiting_key};
 use crate::heap::{Edges, Heap, payload_index, trim_map};
 use crate::value::{ObjectId, Value};
 
@@ -38,6 +38,7 @@ fn read_map(heap: &Heap, work: &mut Work, raw: u32) {
     let Some(data) = heap.weak_maps.get_raw(raw) else {
         return;
     };
+    work.followed += data.entries.len();
     for (&key, &value) in &data.entries {
         #[cfg(test)]
         EPHEMERON_VISITS.with(|cell| cell.set(cell.get() + 1));
@@ -50,6 +51,17 @@ fn read_map(heap: &Heap, work: &mut Work, raw: u32) {
                 .push(value);
         }
     }
+}
+
+pub(super) fn mark_some_to(heap: &mut Heap, work: &mut Work, end: usize) -> bool {
+    while drain_some(heap, work, end) {
+        let Some(&raw) = work.weak_maps.get(work.maps_read) else {
+            return true;
+        };
+        work.maps_read += 1;
+        read_map(heap, work, raw);
+    }
+    false
 }
 
 /// Removes what died before its ids can be used again.

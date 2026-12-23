@@ -55,9 +55,52 @@ pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>
     stats
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn begin_lazy_sweep<V>(
+    heap: &mut Heap,
+    work: &Work,
+    host: &mut dyn HostHooks<V>,
+    bytes_before: usize,
+    young_died: bool,
+    chunks_freed: usize,
+) -> Option<GcStats> {
+    let mut dispose = |heap: &mut Heap, id: ObjectId, header: &ObjHeader| {
+        if let Some(handle) = release_external(heap, id, header) {
+            host.on_external_object_swept(handle);
+        }
+        heap.free_slots_lazy(id, header);
+        if header.kind == ObjectKind::Host {
+            heap.external.remove_wrapper();
+            host.on_host_object_swept(header.host_handle());
+        }
+    };
+    let released = heap.try_begin_sweep(bytes_before, young_died, &mut dispose)?;
+    Some(GcStats {
+        full: true,
+        objects_visited: work.visited,
+        objects_freed: released,
+        chunks_freed,
+        total_freed: released,
+        objects_live: heap.object_count(),
+        live_bytes: heap.live_bytes(),
+        ..GcStats::default()
+    })
+}
+
 /// Forgets what the host shares with a dead buffer or view, and returns the handle that the host
 /// can let go of. This comes before `free_slots`, because the slot of a view names its buffer.
+#[inline(always)]
 fn release_external(heap: &mut Heap, id: ObjectId, header: &ObjHeader) -> Option<HostHandle> {
+    if header.kind == ObjectKind::ArrayBuffer || header.kind == ObjectKind::TypedArray {
+        return release_external_slow(heap, id, header);
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn release_external_slow(heap: &mut Heap, id: ObjectId, header: &ObjHeader) -> Option<HostHandle> {
     let slot = payload_index(header);
     if header.kind == ObjectKind::ArrayBuffer {
         return heap.external.remove_buffer(slot).map(|entry| entry.handle);

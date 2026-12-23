@@ -181,12 +181,20 @@ impl Heap {
         self.buffers.free[size] = granule as u32;
     }
 
+    pub(super) fn has_free_buffer(&self, size: usize) -> bool {
+        (size..SIZES).any(|s| self.buffers.free[s] != 0)
+    }
+
     /// Prefers a larger free buffer to a new page, and keeps the rest of it as smaller ones. The
     /// contents are whatever the last owner left there.
     fn take_buffer(&mut self, size: usize) -> OverflowId {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::Buffer);
-        let found = (size..SIZES).find(|&size| self.buffers.free[size] != 0);
+        let mut found = (size..SIZES).find(|&s| self.buffers.free[s] != 0);
+        if found.is_none() && self.unswept.is_some() {
+            self.sweep_for_buffer(size);
+            found = (size..SIZES).find(|&s| self.buffers.free[s] != 0);
+        }
         let mut found = found.unwrap_or_else(|| self.open_buffer_page());
         let granule = self.buffers.free[found];
         self.buffers.free[found] = self.cells[granule as usize][0] as u32;
