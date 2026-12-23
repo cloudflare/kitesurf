@@ -65,6 +65,15 @@ pub(super) fn propagate<'d>(
 ) -> Result<Patches, &'static str> {
     let chain = chain_ids(records, root)?;
     let infos = chain_infos(records, doc, styles, &chain)?;
+    let mut paragraphs: Vec<Vec<u32>> = vec![Vec::new(); infos.len()];
+    for (index, paragraph) in records.paragraphs.iter().enumerate() {
+        if let Some(pos) = infos.iter().position(|info| info.id == paragraph.block) {
+            if paragraph.first == infos[pos].node {
+                return Err("generated");
+            }
+            paragraphs[pos].push(index as u32);
+        }
+    }
     let mut patches = Patches::default();
     let mut child: Option<BlockRecord> = None;
     for pos in (0..infos.len()).rev() {
@@ -80,6 +89,7 @@ pub(super) fn propagate<'d>(
             &infos,
             pos,
             change,
+            &paragraphs[pos],
             &mut patches,
         )?);
     }
@@ -161,12 +171,13 @@ fn replay<'d>(
     infos: &[ChainInfo],
     pos: usize,
     change: Change<'_>,
+    paragraphs: &[u32],
     patches: &mut Patches,
 ) -> Result<BlockRecord, &'static str> {
     let info = &infos[pos];
     let block = *records.blocks.get(info.id).ok_or("records")?;
-    let (blocks, paragraphs) = collect_children(records, info.id, info.node, block.end)?;
-    let positioned = positioned_checks(records, doc, styles, info.id, info.node)?;
+    let blocks = collect_children(records, info.id, block.end)?;
+    let positioned = positioned_checks(records, doc, styles, info.id)?;
     let top_open = !info.bfc && !info.used.has_top_edge;
     let mut run = Replay {
         doc,
@@ -199,7 +210,7 @@ fn replay<'d>(
         block,
     };
     run.origin_seen = vec![false; run.origin_records.len()];
-    run.run(blocks, paragraphs)?;
+    run.run(blocks, paragraphs.to_vec())?;
     run.finish()
 }
 

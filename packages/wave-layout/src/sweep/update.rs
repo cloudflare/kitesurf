@@ -153,7 +153,6 @@ pub(super) fn positioned_checks(
     doc: &Document,
     styles: &mut Styles<'_>,
     id: u32,
-    node: NodeId,
 ) -> Result<PositionedInfo, &'static str> {
     let (mut origins, mut auto_top) = (Vec::new(), Vec::new());
     for (index, record) in records.positioned.iter().enumerate() {
@@ -186,16 +185,14 @@ pub(super) fn positioned_checks(
             auto_top.push((index, record.origin));
         }
     }
-    let _ = node;
     Ok(PositionedInfo { origins, auto_top })
 }
 
 pub(super) fn collect_children(
     records: &Records,
     id: u32,
-    node: NodeId,
     end: u32,
-) -> Result<(Vec<u32>, Vec<u32>), &'static str> {
+) -> Result<Vec<u32>, &'static str> {
     let mut blocks = Vec::new();
     let mut next = id.checked_add(1).ok_or("records")?;
     while next < end {
@@ -216,17 +213,7 @@ pub(super) fn collect_children(
         }
         next = after;
     }
-    let mut paragraphs = Vec::new();
-    for (index, paragraph) in records.paragraphs.iter().enumerate() {
-        if paragraph.block != id {
-            continue;
-        }
-        if paragraph.first == node {
-            return Err("generated");
-        }
-        paragraphs.push(index as u32);
-    }
-    Ok((blocks, paragraphs))
+    Ok(blocks)
 }
 
 pub(super) struct Ending {
@@ -716,9 +703,10 @@ fn relayout(
 ) -> Result<Relaid, &'static str> {
     let specs = records
         .atomic_ranges
-        .iter()
-        .find(|range| range.paragraph == index)
-        .map(|range| {
+        .binary_search_by_key(&index, |range| range.paragraph)
+        .ok()
+        .map(|at| {
+            let range = records.atomic_ranges[at];
             let start = range.start as usize;
             records.atomics[start..start + range.len as usize].to_vec()
         })
@@ -777,19 +765,25 @@ fn relayout(
         } else {
             (prepared.used.edge_left, old.y)
         };
+        let mut children = Vec::new();
+        let end = records.blocks.get(old.block).map_or(0, |block| block.end);
+        let mut next = old.block.checked_add(1).ok_or("records")?;
+        while next < end {
+            let block = records.blocks.get(next).ok_or("records")?;
+            let after = block.end.max(next + 1);
+            if block.parent == old.block && block.flags & RECORD_ATOMIC != 0 {
+                children.push((block.node, next));
+            }
+            next = after;
+        }
+        let mut child = 0;
         for position in &positions {
-            let mut next = old.block.checked_add(1).ok_or("records")?;
-            let end = records.blocks.get(old.block).map_or(0, |block| block.end);
-            while next < end {
-                let block = records.blocks.get(next).ok_or("records")?;
-                let after = block.end.max(next + 1);
-                if block.parent == old.block
-                    && block.flags & RECORD_ATOMIC != 0
-                    && block.node == position.node
-                {
-                    atomics_out.push((next, left + position.x, top + position.y));
-                }
-                next = after;
+            while child < children.len() && children[child].0 != position.node {
+                child += 1;
+            }
+            if let Some(&(_, record)) = children.get(child) {
+                atomics_out.push((record, left + position.x, top + position.y));
+                child += 1;
             }
         }
     }
