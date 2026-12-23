@@ -20,9 +20,39 @@ use crate::vm::{
     generator_method,
 };
 use super::methods::ITERATOR_METHODS;
+use super::prelude::ITERATOR_HELPERS;
 
 /// The values that the prelude hands to `ITERATOR_METHODS`.
 pub(super) const SHARED_VALUES: &str = "\0ks_iterator_shared";
+const HELPERS_CAPTURED: &str = "\0ks_iterator_helpers_captured";
+pub(super) const CURRENT_RECORD: &str = "\0ks_iterator_current_record";
+const BUILD_DYNAMIC: &str = "\0ks_build_dynamic_generator_function";
+
+/// The intrinsics the helper prelude reads, as paths from the global object.
+const HELPER_INTRINSICS: [&[&str]; 15] = [
+    &["Function", "prototype", "apply"],
+    &["Object", "getPrototypeOf"],
+    &["Object", "getOwnPropertyDescriptor"],
+    &["Object", "defineProperty"],
+    &["Object", "setPrototypeOf"],
+    &["Promise"],
+    &["Promise", "resolve"],
+    &["Promise", "prototype", "then"],
+    &["TypeError"],
+    &["Proxy"],
+    &["Reflect", "construct"],
+    &["Reflect", "set"],
+    &["Reflect", "deleteProperty"],
+    &["String"],
+    &["eval"],
+];
+
+const HELPER_NATIVES: [&str; 4] = [
+    "__ks_promise_resolve",
+    "__ks_promise_then",
+    "__ks_promise_capability",
+    "__ks_set_function_source",
+];
 
 const METHOD_FLAGS: PropertyFlags =
     PropertyFlags(PropertyFlags::WRITABLE.0 | PropertyFlags::CONFIGURABLE.0);
@@ -41,7 +71,11 @@ fn call_impl(
         }
         let atom = vm.atoms.intern(hidden_name);
         if vm.global_binding(atom).is_none() {
-            compile_methods(vm, host)?;
+            if is_helper_impl(hidden_name) {
+                compile_helpers(vm, host)?;
+            } else {
+                compile_methods(vm, host)?;
+            }
         }
         let func = vm
             .global_binding(atom)
@@ -54,6 +88,125 @@ fn call_impl(
 
 fn missing(what: &str) -> JsError {
     JsError::new(ErrorKind::InternalError, format!("{what} missing"))
+}
+
+fn is_helper_impl(name: &str) -> bool {
+    name.starts_with("__ks_iter_impl_async_from_sync_")
+        || name.starts_with("__ks_iter_impl_async_iter_")
+        || name.starts_with("__ks_iter_impl_symbol_")
+        || name == "__ks_generator_function_impl"
+        || name == "__ks_async_generator_function_impl"
+}
+
+/// Collects the intrinsics the helper prelude reads while the realm is built.
+pub(super) fn capture_helpers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
+    with_roots(vm, |vm| {
+        let mut values = Vec::with_capacity(HELPER_INTRINSICS.len() + HELPER_NATIVES.len());
+        for path in HELPER_INTRINSICS {
+            let global = vm.atoms.intern(path[0]);
+            let mut value = vm
+                .global_binding(global)
+                .map_or(Value::UNDEFINED, |binding| binding.value);
+            for name in &path[1..] {
+                let key = vm.atoms.intern(name);
+                value = crate::vm::get_property(vm, host, value, key)?;
+            }
+            vm.root_temp(value);
+            values.push(value);
+        }
+        for name in HELPER_NATIVES {
+            let atom = vm.atoms.intern(name);
+            let value = vm
+                .global_binding(atom)
+                .map_or(Value::UNDEFINED, |binding| binding.value);
+            vm.root_temp(value);
+            values.push(value);
+        }
+        let array = crate::builtins::make_array(vm, &values)?;
+        let atom = vm.atoms.intern(HELPERS_CAPTURED);
+        vm.declare_hidden(atom, array);
+        Ok(())
+    })
+}
+
+/// Compiles the helper bodies of the iterator prelude on first use.
+fn compile_helpers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
+    with_roots(vm, |vm| {
+        let shared_atom = vm.atoms.intern(SHARED_VALUES);
+        let shared = vm
+            .global_binding(shared_atom)
+            .map_or(Value::UNDEFINED, |binding| binding.value);
+        vm.root_temp(shared);
+        let current_atom = vm.atoms.intern(CURRENT_RECORD);
+        let current = vm
+            .global_binding(current_atom)
+            .map_or(Value::UNDEFINED, |binding| binding.value);
+        vm.root_temp(current);
+        let captured_atom = vm.atoms.intern(HELPERS_CAPTURED);
+        let captured = vm
+            .global_binding(captured_atom)
+            .and_then(|binding| binding.value.as_object())
+            .ok_or_else(|| missing("iterator helper intrinsics"))?;
+        let mut args = Vec::with_capacity(2 + array_len(vm, captured) as usize);
+        args.push(shared);
+        args.push(current);
+        for index in 0..array_len(vm, captured) {
+            args.push(array_get(vm, captured, index));
+        }
+        let factory = evaluate_late_builtin(vm, host, ITERATOR_HELPERS)?;
+        vm.root_temp(factory);
+        let result = vm.call_value(factory, Value::UNDEFINED, &args, host)?;
+        vm.root_temp(result);
+        let result_id = result
+            .as_object()
+            .ok_or_else(|| missing("iterator helper result"))?;
+        let names: [(&str, bool); 10] = [
+            ("__ks_iter_impl_async_from_sync_next", false),
+            ("__ks_iter_impl_async_from_sync_return", false),
+            ("__ks_iter_impl_async_from_sync_throw", false),
+            ("__ks_iter_impl_symbol_iterator", false),
+            ("__ks_iter_impl_symbol_dispose", false),
+            ("__ks_iter_impl_async_iter_iterator", false),
+            ("__ks_iter_impl_async_iter_dispose", false),
+            ("__ks_generator_function_impl", false),
+            ("__ks_async_generator_function_impl", false),
+            (BUILD_DYNAMIC, true),
+        ];
+        for (index, (name, hidden)) in names.into_iter().enumerate() {
+            let value = array_get(vm, result_id, index as u32);
+            vm.root_temp(value);
+            let atom = vm.atoms.intern(name);
+            if hidden {
+                vm.declare_hidden(atom, value);
+            } else {
+                vm.declare_global(atom, value, true);
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn native_build_dynamic_generator_function(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    with_roots(vm, |vm| {
+        for &arg in args {
+            vm.root_temp(arg);
+        }
+        let atom = vm.atoms.intern(BUILD_DYNAMIC);
+        if vm.global_binding(atom).is_none() {
+            compile_helpers(vm, host)?;
+        }
+        let func = vm
+            .global_binding(atom)
+            .ok_or_else(|| missing("dynamic generator builder"))?
+            .value;
+        vm.root_temp(func);
+        vm.call_value(func, Value::UNDEFINED, args, host)
+    })
 }
 
 /// Compiles the bodies of all `Iterator` methods and stores them where `call_impl` looks.
@@ -175,19 +328,6 @@ const STATIC_METHODS: [MethodSpec; 4] = [
     ("zipKeyed", zip_keyed, 1),
 ];
 
-fn capture_impl(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    key: Atom,
-    hidden: &str,
-) -> Result<(), JsError> {
-    let value = crate::vm::get_property(vm, host, target, key)?;
-    let atom = vm.atoms.intern(hidden);
-    vm.declare_global(atom, value, true);
-    Ok(())
-}
-
 fn define_method(
     vm: &mut Vm,
     target: Value,
@@ -220,15 +360,11 @@ fn define_method(
 
 fn install_group(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
     target: Value,
-    prefix: &str,
     specs: &[(&'static str, NativeFnPtr, i32)],
 ) -> Result<(), JsError> {
     for &(name, wrapper, length) in specs {
         let key = vm.atoms.intern(name);
-        let hidden = format!("__ks_iter_impl_{prefix}{name}");
-        capture_impl(vm, host, target, key, &hidden)?;
         define_method(vm, target, key, name, wrapper, length)?;
     }
     Ok(())
@@ -236,13 +372,11 @@ fn install_group(
 
 fn install_symbol_group(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
     target: Value,
-    specs: &[(SymbolId, &'static str, &'static str, NativeFnPtr)],
+    specs: &[(SymbolId, &'static str, NativeFnPtr)],
 ) -> Result<(), JsError> {
-    for &(sym, hidden, meta_name, wrapper) in specs {
+    for &(sym, meta_name, wrapper) in specs {
         let key = Atom::from_symbol(sym);
-        capture_impl(vm, host, target, key, hidden)?;
         define_method(vm, target, key, meta_name, wrapper, 0)?;
     }
     Ok(())
@@ -352,30 +486,19 @@ pub(super) fn install_iterator_natives(
     vm.root_temp(iterator);
     vm.root_temp(proto);
     let outcome = (|| -> Result<(), JsError> {
+        install_symbol_group(
+            vm,
+            proto,
+            &[
+                (SYMBOL_ITERATOR, "[Symbol.iterator]", symbol_iterator),
+                (SYMBOL_DISPOSE, "[Symbol.dispose]", symbol_dispose),
+            ],
+        )?;
         let proposals: &[MethodSpec] = if vm.proposals { &PROPOSAL_METHODS } else { &[] };
         for &(name, wrapper, length) in PROTO_METHODS.iter().chain(proposals) {
             let key = vm.atoms.intern(name);
             define_method(vm, proto, key, name, wrapper, length)?;
         }
-        install_symbol_group(
-            vm,
-            host,
-            proto,
-            &[
-                (
-                    SYMBOL_ITERATOR,
-                    "__ks_iter_impl_symbol_iterator",
-                    "[Symbol.iterator]",
-                    symbol_iterator,
-                ),
-                (
-                    SYMBOL_DISPOSE,
-                    "__ks_iter_impl_symbol_dispose",
-                    "[Symbol.dispose]",
-                    symbol_dispose,
-                ),
-            ],
-        )?;
         let generator_proto = crate::builtins::object::get_global(vm, "__ksGeneratorProto")
             .ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator proto missing"))?;
         vm.root_temp(generator_proto);
@@ -409,9 +532,7 @@ pub(super) fn install_iterator_natives(
         vm.root_temp(async_from_sync_proto);
         install_group(
             vm,
-            host,
             async_from_sync_proto,
-            "async_from_sync_",
             &[
                 ("next", async_from_sync_next, 1),
                 ("return", async_from_sync_return, 1),
@@ -424,18 +545,15 @@ pub(super) fn install_iterator_natives(
         vm.root_temp(async_iter_proto);
         install_symbol_group(
             vm,
-            host,
             async_iter_proto,
             &[
                 (
                     SYMBOL_ASYNC_ITERATOR,
-                    "__ks_iter_impl_async_iter_iterator",
                     "[Symbol.asyncIterator]",
                     async_iter_iterator,
                 ),
                 (
                     SYMBOL_ASYNC_DISPOSE,
-                    "__ks_iter_impl_async_iter_dispose",
                     "[Symbol.asyncDispose]",
                     async_iter_dispose,
                 ),
@@ -563,6 +681,72 @@ mod tests {
         assert_eq!(
             crate::eval_fresh(source).expect("page view"),
             "true,false,map,1,false,undefined"
+        );
+    }
+
+    #[test]
+    fn helper_bodies_use_the_intrinsics_of_the_fresh_realm() {
+        let source = r#"
+            var GF = Object.getPrototypeOf(function* () {}).constructor;
+            var AF = Object.getPrototypeOf(async function () {}).constructor;
+            Object.defineProperty = Object.getOwnPropertyDescriptor = function () { throw new Error('page'); };
+            Object.setPrototypeOf = Object.getPrototypeOf = function () { throw new Error('page'); };
+            globalThis.String = function () { throw new Error('page'); };
+            globalThis.eval = function () { throw new Error('page'); };
+            globalThis.Proxy = function () { throw new Error('page'); };
+            globalThis.TypeError = function () { throw new Error('page'); };
+            globalThis.Reflect = {
+              set: function () { throw new Error('page'); },
+              deleteProperty: function () { throw new Error('page'); }
+            };
+            var gen = new GF('a', 'yield a');
+            var asyncFn = new AF('a', 'return a');
+            var out = [typeof gen, gen.name, gen.length, gen(4).next().value,
+                       typeof asyncFn, asyncFn.name, asyncFn.length].join('|');
+            out;
+        "#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("generator helpers"),
+            "function|anonymous|1|4|function|anonymous|1"
+        );
+    }
+
+    #[test]
+    fn async_from_sync_uses_the_promise_of_the_fresh_realm() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let setup = r#"
+            var log = [];
+            Promise.resolve = function () { throw new Error('page resolve'); };
+            Promise.prototype.then = function () { throw new Error('page then'); };
+            globalThis.Promise = null;
+            globalThis.TypeError = function () { throw new Error('page'); };
+            (async function () {
+              for await (var value of [1, 2]) { log.push(value); }
+              log.push('done');
+            })();
+        "#;
+        engine.eval_script(setup).expect("setup");
+        assert_eq!(
+            engine.eval_script("log.join(',')").expect("log"),
+            "1,2,done"
+        );
+    }
+
+    #[test]
+    fn symbol_dispose_uses_the_intrinsics_of_the_fresh_realm() {
+        let source = r#"
+            var log = [];
+            var dispose = Iterator.prototype[Symbol.dispose];
+            var identity = Iterator.prototype[Symbol.iterator];
+            Object.defineProperty = function () { throw new Error('page'); };
+            globalThis.TypeError = function () { throw new Error('page'); };
+            var object = { return: function () { log.push('closed'); return {}; } };
+            dispose.call(object);
+            [identity.call(object) === object, log.join(',')].join('|');
+        "#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("symbol helpers"),
+            "true|closed"
         );
     }
 }

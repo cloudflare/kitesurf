@@ -186,6 +186,7 @@ pub fn install_all(
     super::regexp::install_regexp_builtins_core(vm);
     super::proxy::install_proxy_builtins(vm, host);
     super::reflect::install_reflect_builtins(vm, host);
+    super::generator::capture_iterator_helpers(vm, host).expect("iterator helper intrinsics");
     super::console::install_console_builtins(vm);
     sync_global_object_properties(vm);
     intrinsics
