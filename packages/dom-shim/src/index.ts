@@ -914,6 +914,10 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   ) as (keyof typeof HTML_ELEMENT_INTERFACES)[]) {
     finalizeInterface(HTML_ELEMENT_INTERFACES[name], idlInterfaceMeta(name, BRANDED_NODE));
   }
+  for (const [name, svgClass] of Object.entries(SVG_INTERFACES)) {
+    const isElement = Element.prototype.isPrototypeOf(svgClass.prototype);
+    if (isElement) finalizeInterface(svgClass, { name, ...BRANDED_NODE });
+  }
 
   installFastpath(document);
   // DocumentImpl inherits a hasInstance that accepts any node, so page guards

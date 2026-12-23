@@ -1889,7 +1889,7 @@ function wrapXmlDocument(parsed: XmlDocument, url: string, contentType: string):
 }
 
 Object.assign(ParsedElement.prototype, { __ks_isParsedElement: true, [KEYED_BY_OBJECT]: true });
-Object.assign(ParsedFragment.prototype, { [KEYED_BY_OBJECT]: true });
+Object.assign(ParsedFragment.prototype, { __ks_isParsedFragment: true, [KEYED_BY_OBJECT]: true });
 
 export {
   DOMParser,

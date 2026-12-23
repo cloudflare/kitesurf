@@ -45,6 +45,16 @@ function attributeSlot(element: Element, name: string, missing: string): TextSlo
   };
 }
 
+const held = new WeakMap<Element, Map<string, unknown>>();
+
+// These objects read their attribute when they are read, so one lasts as long as its element.
+function sameObject<T>(element: Element, name: string, make: () => T): T {
+  const objects = held.get(element) ?? new Map<string, unknown>();
+  held.set(element, objects);
+  if (!objects.has(name)) objects.set(name, make());
+  return objects.get(name) as T;
+}
+
 function lengthOf(element: Element, name: string, text: string): number {
   return measure(element, (dom, id) => dom.svgLength(id, name, text)) ?? 0;
 }
@@ -84,7 +94,9 @@ class SVGGraphicsElement extends SVGElement {
     return new DOMMatrix([1, 0, 0, 1, -x, -y]).multiply(matrixOf(this, true));
   }
   get transform(): SVGAnimatedTransformList {
-    return animatedTransformList(attributeSlot(this, "transform", ""));
+    return sameObject(this, "transform", () =>
+      animatedTransformList(attributeSlot(this, "transform", "")),
+    );
   }
   get nearestViewportElement(): Element | null {
     return this.ownerSVGElement;
@@ -227,15 +239,18 @@ class SVGSVGElement extends SVGGraphicsElement {
 
 type SvgElementClass = new (nodeId: number, info: WrapperInfo, token?: symbol) => SVGElement;
 
-function reflect(cls: SvgElementClass, name: string, get: (this: SVGElement) => unknown): void {
+function reflect(cls: SvgElementClass, name: string, make: (element: SVGElement) => object): void {
+  const get = function (this: SVGElement) {
+    return sameObject(this, name, () => make(this));
+  };
   Object.defineProperty(cls.prototype, name, { get, enumerable: true, configurable: true });
 }
 
 function reflectLengths(cls: SvgElementClass, names: readonly string[], missing = "0"): void {
   for (const name of names) {
-    reflect(cls, name, function () {
-      const slot = attributeSlot(this, name, missing);
-      return animatedLength(slot, (text) => lengthOf(this, name, text));
+    reflect(cls, name, (element) => {
+      const slot = attributeSlot(element, name, missing);
+      return animatedLength(slot, (text) => lengthOf(element, name, text));
     });
   }
 }
@@ -255,9 +270,9 @@ const SVGTextPositioningElement = defineSvgClass(
   SVGTextContentElement,
 );
 for (const name of ["x", "y", "dx", "dy"]) {
-  reflect(SVGTextPositioningElement, name, function () {
-    const slot = attributeSlot(this, name, "");
-    return animatedLengthList(slot, (text) => lengthOf(this, name, text));
+  reflect(SVGTextPositioningElement, name, (element) => {
+    const slot = attributeSlot(element, name, "");
+    return animatedLengthList(slot, (text) => lengthOf(element, name, text));
   });
 }
 reflectLengths(SVGSVGElement, ["x", "y"]);
@@ -305,9 +320,7 @@ const TAG_CLASSES = {
 } satisfies Record<string, SvgElementClass>;
 
 for (const tag of ["marker", "pattern", "svg", "symbol", "view"] as const) {
-  reflect(TAG_CLASSES[tag], "viewBox", function () {
-    return viewBoxOf(this);
-  });
+  reflect(TAG_CLASSES[tag], "viewBox", viewBoxOf);
 }
 
 const classByTag = new Map<string, SvgElementClass>(Object.entries(TAG_CLASSES));

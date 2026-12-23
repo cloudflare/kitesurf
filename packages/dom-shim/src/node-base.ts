@@ -28,6 +28,7 @@ import {
   createElementNSInternal,
   createTextNodeInternal,
   createDocumentFragmentInternal,
+  hostDocument,
   inScriptlessDocument,
   AttrCls,
   DOCUMENT_ID,
@@ -1742,8 +1743,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     // A form read from behind its proxy finds the owner its page-facing proxy holds.
     const owner = nodeOwnerDoc.get(this) ?? nodeOwnerDoc.get(formPageProxy(this));
-    if (owner) return owner;
-    return liveWindow().document;
+    return owner ?? hostDocument(this) ?? liveWindow().document;
   }
   appendChild<T extends NodeBase>(child: T): T {
     maybeScheduleSlotchange(this._id);

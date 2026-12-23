@@ -39,7 +39,13 @@ import type {
   NodeBase,
   TextNode,
 } from "./node-base.js";
-import { fragmentIds, hostIdToDoc, nodeOwnerDoc, resetRegistries } from "./registries.js";
+import {
+  fragmentIds,
+  hostIdToDoc,
+  nodeOwnerDoc,
+  resetRegistries,
+  type NodeOwnerDocument,
+} from "./registries.js";
 import type { ShimGlobal } from "./global-scope.js";
 
 type DomHandle = WasmDomHandle;
@@ -217,20 +223,26 @@ export let dom!: DomHandle;
 export function inScriptlessDocument(node: { _id: number }): boolean {
   const owner = nodeOwnerDoc.get(node);
   if (owner) return Reflect.get(owner, "defaultView") == null;
-  if (hostIdToDoc.size === 0) return false;
+  return hostDocument(node) !== null;
+}
+
+/** The document that a script created around a node, or null for a node of the page. */
+export function hostDocument(node: { _id: number }): NodeOwnerDocument | null {
+  if (hostIdToDoc.size === 0) return null;
   let id = node._id;
   for (let hops = 0; hops < MAX_NODE_ANCESTOR_HOPS; hops++) {
-    if (hostIdToDoc.has(id)) return true;
+    const host = hostIdToDoc.get(id);
+    if (host) return host;
     let parent: number;
     try {
       parent = dom.parentId(id);
     } catch {
-      return false;
+      return null;
     }
-    if (parent < 0 || parent === id) return false;
+    if (parent < 0 || parent === id) return null;
     id = parent;
   }
-  return false;
+  return null;
 }
 export let pageUrl: string = "";
 export let initialCookieString: string = "";

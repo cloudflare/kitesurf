@@ -4,7 +4,7 @@
 
 // Installs browser-facing globals and adapters in the PageScript realm.
 
-import { isDomNode, pageNodeId, wrapXmlDocument } from "./dom-shim.js";
+import { decodeHtmlBytes, isDomNode, pageNodeId, wrapXmlDocument } from "./dom-shim.js";
 import { resolveImportMap, resolveModuleRegistryUrl } from "./__ks_import_map.js";
 import { bakedJsonModuleName } from "./baked-module.ts";
 import { createCustomElementRegistry, type ElementNames } from "./custom-elements.ts";
@@ -12,6 +12,7 @@ import type { BuildDocumentResult, ShimDocument, ShimNavigator, ShimWindow } fro
 import {
   ks_bridge_buffer_bytes,
   ks_bridge_ever_minted,
+  ks_encoding_name,
   ks_eval_page,
   ks_import,
   ks_is_bridged,
@@ -4053,15 +4054,16 @@ export function installGlobals(
           }
           const DOMParserCtor = ksGlobal.DOMParser;
           if (typeof DOMParserCtor !== "function") return null;
-          const text = xhrTextResponse(
-            bytes,
-            this._responseType,
-            this._overrideMimeType,
-            this._headerMime(),
-          );
+          const contentType = charset ? `text/html;charset=${charset}` : "";
+          const decoded = decodeHtmlBytes(new Uint8Array(bytes), contentType);
           try {
-            const doc: unknown = new DOMParserCtor().parseFromString(text, "text/html");
+            const doc: unknown = new DOMParserCtor().parseFromString(decoded.html, "text/html");
             if (typeof doc !== "object" || doc === null) return null;
+            Object.defineProperty(doc, "_characterSet", {
+              value: ks_encoding_name(decoded.charset) ?? "UTF-8",
+              configurable: true,
+              writable: true,
+            });
             // The document's URL is the response's, not the page's.
             Object.defineProperty(doc, "_baseUrl", {
               value: url,

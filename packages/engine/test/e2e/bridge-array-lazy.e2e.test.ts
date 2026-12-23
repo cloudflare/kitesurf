@@ -364,7 +364,7 @@ test("MessageChannel delivers an unmutated snapshot of a bridged array", async (
   expect(r).toEqual({ data: '[1,{"x":2}]', snap: 2 });
 });
 
-test("pushState state deep-equals (pins today's by-reference storage)", async ({ page }) => {
+test("history.state is a copy that stays the same object between reads", async ({ page }) => {
   await setContent(page, PROBE_HTML);
   const r = await page.evaluate(() => {
     const h = (
@@ -374,10 +374,12 @@ test("pushState state deep-equals (pins today's by-reference storage)", async ({
     ).history;
     const st = { a: [1, 2] };
     h.pushState(st, "", "#lazy");
-    return { deep: JSON.stringify(h.state), same: h.state === st };
+    const same = h.state === st;
+    return { deep: JSON.stringify(h.state), same, isStable: h.state === h.state };
   });
   expect(r.deep).toBe('{"a":[1,2]}');
-  expect(r.same).toBe(true);
+  expect(r.same).toBe(false);
+  expect(r.isStable).toBe(true);
 });
 
 test("pin economy: big array crossing is O(1), elements pin lazily", async ({ page }) => {
