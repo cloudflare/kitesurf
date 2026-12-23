@@ -2650,6 +2650,11 @@ class Element extends NodeBase implements Idl.Element {
             }
             parsedValues.set(k, { value: rawVal, declarations: parsed });
           }
+          if (parsed.length > 1 && parsed.every((decl) => decl && decl.value === "")) {
+            data[k] = rawVal;
+            delete shorthandValues[k];
+            continue;
+          }
           for (const decl of parsed) {
             if (!decl || typeof decl.name !== "string") continue;
             const longKey = cssPropToCamel(decl.name);

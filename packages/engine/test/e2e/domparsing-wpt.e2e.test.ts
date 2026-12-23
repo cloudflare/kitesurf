@@ -82,9 +82,7 @@ test("DOMParser XML MIME types parse strictly and emit parsererror on malformed 
   }
 }, 60_000);
 
-test("DOMParser XML validates PUBLIC doctypes, expands internal entities, and rejects malformed fragments", async ({
-  page,
-}) => {
+test("DOMParser XML validates doctypes, entities, and malformed fragments", async ({ page }) => {
   await setContent(page, "<!doctype html><html><body></body></html>");
   const result = await page.evaluate(() => {
     const parser = new DOMParser();
@@ -132,12 +130,11 @@ test("DOMParser XML validates PUBLIC doctypes, expands internal entities, and re
       '<8:test xmlns:8="urn:x-test:test">16</8:test>',
       '<span xmlns:p1 xmlns:p2="urn:x-test:test"/>17',
     ];
-    const badCounts = badFragments.map(
-      (fragment) =>
-        parser
-          .parseFromString(prologue + fragment + epilogue, "application/xhtml+xml")
-          .getElementsByTagName("parsererror").length,
-    );
+    const badCounts = badFragments.map((fragment) => {
+      const src = prologue + fragment + epilogue;
+      const errDoc = parser.parseFromString(src, "application/xhtml+xml");
+      return errDoc.getElementsByTagName("parsererror").length;
+    });
 
     const parseCdata = (text: string) =>
       parser.parseFromString("<rss><title><![CDATA[" + text + "]]></title></rss>", "text/xml");
@@ -145,23 +142,34 @@ test("DOMParser XML validates PUBLIC doctypes, expands internal entities, and re
     const pair = String.fromCharCode(0xd83d, 0xdd25);
     const pairDoc = parseCdata("works " + pair);
 
+    const dt = subsetDoc.doctype;
+    const rootEl = subsetDoc.documentElement;
+    const kelvinDoc = parser.parseFromString(
+      '<root><unmatch xml:lang="&#x212A;o"/></root>',
+      "text/xml",
+    );
+    const kelvinMatch = kelvinDoc.evaluate(
+      'lang("ko")',
+      kelvinDoc.documentElement!.firstChild!,
+      null,
+      XPathResult.BOOLEAN_TYPE,
+      null,
+    ).booleanValue;
+
     return {
       omittedFound: omittedSys.getElementById("test") !== null,
       emptyFound: emptySys.getElementById("test") !== null,
       quotedFound: quotedSys.getElementById("test") !== null,
-      doctype: subsetDoc.doctype
-        ? [subsetDoc.doctype.name, subsetDoc.doctype.publicId, subsetDoc.doctype.systemId]
-        : null,
-      serializedRoot: subsetDoc.documentElement
-        ? serializer.serializeToString(subsetDoc.documentElement)
-        : null,
-      serializedDoctype: subsetDoc.doctype ? serializer.serializeToString(subsetDoc.doctype) : null,
+      doctype: dt ? [dt.name, dt.publicId, dt.systemId] : null,
+      serializedRoot: rootEl ? serializer.serializeToString(rootEl) : null,
+      serializedDoctype: dt ? serializer.serializeToString(dt) : null,
       allBadHaveOneError: badCounts.every((n) => n === 1),
       loneRoot: loneDoc.documentElement?.localName,
       loneText: loneDoc.querySelector("title")?.textContent,
       pairRoot: pairDoc.documentElement?.localName,
       pairText: pairDoc.querySelector("title")?.textContent,
       expectedPair: "works " + pair,
+      kelvinMatch,
     };
   });
 
@@ -178,6 +186,7 @@ test("DOMParser XML validates PUBLIC doctypes, expands internal entities, and re
     pairRoot: "rss",
     pairText: result.expectedPair,
     expectedPair: result.expectedPair,
+    kelvinMatch: false,
   });
 }, 60_000);
 
@@ -203,19 +212,28 @@ test("DOMParser HTML ParsedElement resyncs and canonicalizes inline style attrib
     div.removeAttribute("style");
     const removed = [style.cssText, style.color, div.getAttribute("style")];
 
-    return { initial, invalid, valid, updated, removed };
+    const varDiv = doc.createElement("div");
+    varDiv.setAttribute("style", "font: var(--a);");
+    const varShorthand = varDiv.style.cssText;
+
+    return { initial, invalid, valid, updated, removed, varShorthand };
   });
 
   expect(result).toEqual({
     initial: ["color: red;", "red", "color: red"],
     invalid: ["", "", "color:: invalid"],
     valid: ["color: green;", "green", "color: green"],
-    updated: ["color: green; background-color: blue;", "green", "color: green; background-color: blue;"],
+    updated: [
+      "color: green; background-color: blue;",
+      "green",
+      "color: green; background-color: blue;",
+    ],
     removed: ["", "", null],
+    varShorthand: "font: var(--a);",
   });
 }, 60_000);
 
-test("DOMParser inherits its bound window document URL across realms and iframe navigations", async ({
+test("DOMParser inherits bound document URL across realms and iframe navigations", async ({
   page,
 }) => {
   await page.setRequestInterception(true);
@@ -321,7 +339,10 @@ test("DOMParser HTML elements match HTML*Element instanceof checks and rawtext n
   await setContent(page, "<!doctype html><html><body></body></html>");
   const result = await page.evaluate(() => {
     const parser = new DOMParser();
-    const doc = parser.parseFromString('<html id="root"><head></head><body></body></html>', "text/html");
+    const doc = parser.parseFromString(
+      '<html id="root"><head></head><body></body></html>',
+      "text/html",
+    );
     const root = doc.documentElement!;
     const noscriptDoc = parser.parseFromString(
       '<body><noscript><p id="test1">test1<p id="test2">test2</noscript>',
@@ -362,9 +383,7 @@ test("DOMParser HTML elements match HTML*Element instanceof checks and rawtext n
   });
 }, 60_000);
 
-test("ParsedElement supports XML innerHTML validation, insertBefore, replaceChild, setAttributeNS, and Attr XMLSerializer", async ({
-  page,
-}) => {
+test("ParsedElement XML mutations, setAttributeNS, and Attr XMLSerializer", async ({ page }) => {
   await setContent(page, "<!doctype html><html><body></body></html>");
   const result = await page.evaluate(() => {
     const parser = new DOMParser();

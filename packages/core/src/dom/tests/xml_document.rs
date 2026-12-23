@@ -311,12 +311,21 @@ fn import_subtree_keeps_names_and_lists_the_copied_elements() {
 
 #[test]
 fn parse_string_validates_doctypes_entities_and_namespace_declarations() {
-    let missing_sys = r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN"><html><div id="test"/></html>"#;
+    let missing_sys = concat!(
+        r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN">"#,
+        r#"<html><div id="test"/></html>"#,
+    );
     assert!(XmlDocument::parse_string(missing_sys, "https://example.test/").is_none());
 
     for valid in [
-        r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" ""><html><div id="test"/></html>"#,
-        r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "x"><html><div id="test"/></html>"#,
+        concat!(
+            r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "">"#,
+            r#"<html><div id="test"/></html>"#,
+        ),
+        concat!(
+            r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "x">"#,
+            r#"<html><div id="test"/></html>"#,
+        ),
     ] {
         let parsed = XmlDocument::parse_string(valid, "https://example.test/").expect("valid");
         assert!(parsed.exact_names());
@@ -337,6 +346,8 @@ fn parse_string_validates_doctypes_entities_and_namespace_declarations() {
     assert_eq!(serialized(&entity_dom), ["<foo>y</foo>"]);
 
     for bad in [
+        r#"<span :test="testing">3</span>"#,
+        r#"<:foo/>"#,
         r#"<span xmlns:xmlns="">13</span>"#,
         r#"<span xmlns:p="">empty</span>"#,
         r#"<span x:test="testing">1</span>"#,

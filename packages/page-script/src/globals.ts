@@ -3044,12 +3044,12 @@ export function installGlobals(
         configurable: true,
       });
       Object.defineProperty(Patched, Symbol.hasInstance, {
-        value: function (this: unknown, v: unknown) {
+        value: function (this: Function, v: unknown) {
           if (v == null) return false;
           if (this !== Patched) {
-            return Reflect.apply(Function.prototype[Symbol.hasInstance], this, [v]);
+            return Reflect.apply(Base[Symbol.hasInstance], this, [v]);
           }
-          return Base.prototype.isPrototypeOf(v);
+          return Reflect.apply(Base[Symbol.hasInstance], Base, [v]);
         },
         configurable: true,
       });

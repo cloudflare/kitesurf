@@ -242,7 +242,7 @@ pub(crate) fn parse_tree<'input>(
         ..Default::default()
     };
     match roxmltree::Document::parse_with_options(text, options) {
-        Ok(tree) if !has_invalid_namespace_decl(&tree) => Some(Parsed::Tree(tree)),
+        Ok(tree) if !has_invalid_xml_names(&tree) => Some(Parsed::Tree(tree)),
         Ok(_) => None,
         Err(roxmltree::Error::UnknownEntityReference(..))
             if doctype.is_some_and(|d| d.external) && !is_standalone(text) =>
@@ -253,16 +253,29 @@ pub(crate) fn parse_tree<'input>(
     }
 }
 
-/// Rejects XML Namespaces 1.0 errors that roxmltree accepts: declaring the reserved `xmlns`
-/// prefix, or binding any non-default prefix to an empty namespace URI.
-fn has_invalid_namespace_decl(tree: &roxmltree::Document) -> bool {
-    tree.descendants()
-        .filter(|node| node.is_element())
-        .any(|node| {
-            node.namespaces().any(|ns| {
-                matches!(ns.name(), Some("xmlns")) || (ns.name().is_some() && ns.uri().is_empty())
-            })
-        })
+/// Rejects XML Namespaces 1.0 errors that roxmltree accepts: leading `:` in an element or
+/// attribute QName, declaring the reserved `xmlns` prefix, or binding a prefix to an empty URI.
+fn has_invalid_xml_names(tree: &roxmltree::Document) -> bool {
+    let bytes = tree.input_text().as_bytes();
+    for node in tree.descendants().filter(|n| n.is_element()) {
+        if bytes.get(node.range().start + 1) == Some(&b':') {
+            return true;
+        }
+        for attr in node.attributes() {
+            if bytes.get(attr.range_qname().start) == Some(&b':') {
+                return true;
+            }
+        }
+        for ns in node.namespaces() {
+            if matches!(ns.name(), Some("xmlns")) {
+                return true;
+            }
+            if ns.name().is_some() && ns.uri().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The deepest nesting parsed; deeper markup gives no document, as Chrome's parser does past

@@ -310,7 +310,9 @@ class ParsedElement {
     }
     const htmlText = v == null ? "" : String(v);
     const markup = isXmlDocument(this) ? assertXmlFragment(htmlText) : htmlText;
-    requireParsedHandle(this).setInnerHtml(this._id, markup);
+    requireParsedHandle(this).applyOps(
+      JSON.stringify([{ kind: "setInnerHtml", node: this._id, html: markup, scriptingOff: true }]),
+    );
   }
   get outerHTML(): string {
     try {
@@ -652,7 +654,7 @@ class ParsedElement {
     if (typeof candidate._id !== "number" || candidate._id < 0) {
       throw notSupported("insertBefore: unsupported child shape");
     }
-    if (candidate.nodeType === DOCUMENT_FRAGMENT_NODE) {
+    if (Reflect.get(candidate, "nodeType") === DOCUMENT_FRAGMENT_NODE) {
       const ids = Array.from<number>(handle.childIds(candidate._id));
       for (const cid of ids) {
         handle.insertBeforeNode(this._id, cid, refId);
@@ -695,7 +697,7 @@ class ParsedElement {
     if (typeof candidate._id !== "number" || candidate._id < 0) {
       throw notSupported("replaceChild: unsupported child shape");
     }
-    if (candidate.nodeType === DOCUMENT_FRAGMENT_NODE) {
+    if (Reflect.get(candidate, "nodeType") === DOCUMENT_FRAGMENT_NODE) {
       const ids = Array.from<number>(handle.childIds(candidate._id));
       for (const cid of ids) {
         handle.insertBeforeNode(this._id, cid, oldId);
@@ -783,6 +785,29 @@ class ParsedElement {
         }
       }
     }
+    let attrNamespaces:
+      | readonly { namespaceURI: string; localName: string; qualifiedName: string }[]
+      | undefined;
+    try {
+      if (typeof handle.attributeList === "function") {
+        attrNamespaces = handle.attributeList(this._id)?.attributeNamespaces;
+      }
+    } catch {}
+    if (ns !== null) {
+      if (Array.isArray(attrNamespaces)) {
+        for (const entry of attrNamespaces) {
+          if (entry.namespaceURI === ns && entry.localName === local) {
+            return this.getAttribute(entry.qualifiedName);
+          }
+        }
+      }
+      return null;
+    }
+    if (Array.isArray(attrNamespaces)) {
+      for (const entry of attrNamespaces) {
+        if (entry.qualifiedName === local) return null;
+      }
+    }
     return this.getAttribute(local);
   }
   hasAttributeNS(namespaceURI: unknown, localName: unknown): boolean {
@@ -800,6 +825,30 @@ class ParsedElement {
           this.removeAttribute(key);
           return;
         }
+      }
+    }
+    let attrNamespaces:
+      | readonly { namespaceURI: string; localName: string; qualifiedName: string }[]
+      | undefined;
+    try {
+      if (typeof handle.attributeList === "function") {
+        attrNamespaces = handle.attributeList(this._id)?.attributeNamespaces;
+      }
+    } catch {}
+    if (ns !== null) {
+      if (Array.isArray(attrNamespaces)) {
+        for (const entry of attrNamespaces) {
+          if (entry.namespaceURI === ns && entry.localName === local) {
+            this.removeAttribute(entry.qualifiedName);
+            return;
+          }
+        }
+      }
+      return;
+    }
+    if (Array.isArray(attrNamespaces)) {
+      for (const entry of attrNamespaces) {
+        if (entry.qualifiedName === local) return;
       }
     }
     this.removeAttribute(local);
