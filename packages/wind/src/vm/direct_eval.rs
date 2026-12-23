@@ -18,15 +18,11 @@ use crate::vm::frame::{CallFrame, FRAME_IS_STRICT};
 use crate::vm::{call, iter, property, property_cold, upvalue, ExtOutcome, Vm};
 
 use super::global_declarations;
-use super::{error_outcome, read_reg, set_dest, with_env, ExtArgs};
+use super::{ExtArgs, Step, put, read_reg, set_dest, unhandled, with_env};
 
 #[rustfmt::skip]
 fn chunk_named(vm: &Vm, chunk: ChunkId, name: &str) -> bool {
     vm.chunks.get(chunk).and_then(|e| e.as_resident()).is_some_and(|b| vm.atoms.resolve(b.name) == Some(name))
-}
-#[rustfmt::skip]
-fn is_eval_chunk(vm: &mut Vm) -> bool {
-    vm.frames.last().copied().is_some_and(|f| chunk_named(vm, f.chunk, "eval"))
 }
 const LEXICAL_MARKER_BIT: u32 = 0x4000_0000;
 const GLOBAL_VAR_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::ENUMERABLE);
@@ -150,7 +146,12 @@ pub(crate) fn declare_global_var(
     if global_declarations::declare_on_window(vm, host, atom)? {
         return Ok(());
     }
-    let flags = if is_eval_chunk(vm) {
+    let eval_chunk = vm
+        .frames
+        .last()
+        .copied()
+        .is_some_and(|f| chunk_named(vm, f.chunk, "eval"));
+    let flags = if eval_chunk {
         PropertyFlags::DEFAULT
     } else {
         GLOBAL_VAR_FLAGS
@@ -242,15 +243,14 @@ pub(crate) fn sync_global_definition(vm: &mut Vm, id: crate::value::ObjectId, at
 /// Keeps a binding for a written global, except when the value went to the page's window or to a
 /// setter. A read then has to ask again, because either can answer with something else.
 fn cache_global_write(vm: &mut Vm, atom: Atom, value: Value) {
-    let on_window = vm
-        .global_object
-        .is_some_and(|global| property::is_window_backed(vm, global, atom));
-    // A write can also end in a setter that the global inherits, and then creates no property.
-    let elsewhere = vm.global_object.is_some_and(|global| {
-        vm.heap.kind_of(global) == ObjectKind::Ordinary
-            && property::own_private(vm, global, atom).is_none_or(|(flags, ..)| flags.is_accessor())
+    // A write can end on the page's window, or in a setter that the global inherits.
+    let clear = vm.global_object.is_some_and(|global| {
+        property::is_window_backed(vm, global, atom)
+            || (vm.heap.kind_of(global) == ObjectKind::Ordinary
+                && property::own_private(vm, global, atom)
+                    .is_none_or(|(flags, ..)| flags.is_accessor()))
     });
-    if on_window || elsewhere {
+    if clear {
         clear_global_identifier(vm, atom);
     } else {
         vm.declare_global(atom, value, true);
@@ -283,7 +283,15 @@ fn declare_eval_functions(
     if program.strict {
         return Ok(());
     }
-    let functions = top_function_names(program);
+    use crate::parser::ast::StmtKind;
+    let mut functions = Vec::new();
+    for &stmt in program.statements() {
+        if let StmtKind::FunctionDecl { func } = &program.arena.stmt(stmt).kind
+            && let Some(atom) = program.arena.functions[func.0 as usize].name
+        {
+            functions.push(atom);
+        }
+    }
     let mut vars = program.eval_declared_names();
     vars.retain(|name| !functions.contains(name));
     let names = global_declarations::Declarations {
@@ -348,53 +356,6 @@ pub(crate) fn indirect_eval(
     let result = vm.call_value(closure, this, &[], host);
     vm.exit_roots(base);
     result
-}
-
-#[rustfmt::skip]
-fn top_function_names(program: &Program) -> Vec<Atom> {
-    use crate::parser::ast::StmtKind;
-    let arena = &program.arena;
-    let mut out = Vec::new();
-    for &stmt in program.statements() {
-        if let StmtKind::FunctionDecl { func } = &arena.stmt(stmt).kind
-            && let Some(atom) = arena.functions[func.0 as usize].name { out.push(atom); }
-    }
-    out
-}
-fn make_eval_closure(
-    vm: &mut Vm,
-    chunk: ChunkId,
-    frame_index: usize,
-    source: u8,
-) -> Result<Value, JsError> {
-    let frame = vm.frames[frame_index];
-    let descriptors = vm
-        .chunks
-        .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .map(|body| body.upvalues.clone())
-        .unwrap_or_default();
-    let env = with_env::source_node(vm, frame.reg_base as usize, source).and_then(Value::as_object);
-    let base = vm.enter_roots();
-    let mut header = ObjHeader::new(ObjectKind::Closure);
-    header.proto = vm.intrinsics.function_proto;
-    header.flags |= FLAG_CALLABLE;
-    let object = vm.heap.alloc_object(SlabClass::Class2, header);
-    let value = Value::from_object(object);
-    vm.heap.roots.push(value);
-    let upvalues = upvalue::resolve_upvalues(vm, frame_index, frame.reg_base, &descriptors);
-    let home = upvalue::closure_home(vm, frame.closure);
-    let index = vm.heap.alloc_closure(ClosureData {
-        chunk: Some(chunk),
-        env,
-        upvalues,
-        home,
-    });
-    let mut patched = vm.heap.header(object);
-    patched.payload = u64::from(index);
-    vm.heap.set_header(object, &patched);
-    vm.exit_roots(base);
-    Ok(value)
 }
 
 #[inline(never)]
@@ -496,13 +457,34 @@ fn prepare_direct_eval(
     if !decode_surrogates {
         vm.attach_source(first, source);
     }
-    let closure = make_eval_closure(vm, chunk, frame_index, source_reg)?;
-    let this = vm
-        .regs
-        .get(frame.reg_base as usize)
-        .copied()
-        .unwrap_or(Value::UNDEFINED);
-    Ok((closure, this))
+    let descriptors = vm
+        .chunks
+        .get(chunk)
+        .and_then(|entry| entry.as_resident())
+        .map(|body| body.upvalues.clone())
+        .unwrap_or_default();
+    let env =
+        with_env::source_node(vm, frame.reg_base as usize, source_reg).and_then(Value::as_object);
+    let base = vm.enter_roots();
+    let mut header = ObjHeader::new(ObjectKind::Closure);
+    header.proto = vm.intrinsics.function_proto;
+    header.flags |= FLAG_CALLABLE;
+    let object = vm.heap.alloc_object(SlabClass::Class2, header);
+    let closure = Value::from_object(object);
+    vm.heap.roots.push(closure);
+    let upvalues = upvalue::resolve_upvalues(vm, frame_index, frame.reg_base, &descriptors);
+    let home = upvalue::closure_home(vm, frame.closure);
+    let index = vm.heap.alloc_closure(ClosureData {
+        chunk: Some(chunk),
+        env,
+        upvalues,
+        home,
+    });
+    let mut patched = vm.heap.header(object);
+    patched.payload = u64::from(index);
+    vm.heap.set_header(object, &patched);
+    vm.exit_roots(base);
+    Ok((closure, read_reg(vm, frame.reg_base as usize, 0)))
 }
 
 pub(super) fn direct_eval(
@@ -511,13 +493,16 @@ pub(super) fn direct_eval(
     base: usize,
     args: ExtArgs,
     instr_pc: u32,
-) -> ExtOutcome {
+) -> Step {
     let spread = args.b1() & 2 != 0;
     let spread_values = if spread {
-        match iter::spread_arguments(vm, host, base, args.reg0() + 2, args.b0()) {
-            Ok(values) => Some(values),
-            Err(error) => return error_outcome(vm, instr_pc, error),
-        }
+        Some(iter::spread_arguments(
+            vm,
+            host,
+            base,
+            args.reg0() + 2,
+            args.b0(),
+        )?)
     } else {
         None
     };
@@ -525,15 +510,11 @@ pub(super) fn direct_eval(
     if !is_intrinsic_eval(vm, callee) {
         if let Some(values) = spread_values {
             let receiver = read_reg(vm, base, args.reg0().saturating_add(1));
-            return match vm.call_value(callee, receiver, &values, host) {
-                Ok(value) => {
-                    set_dest(vm, base + usize::from(args.reg0()), value);
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            };
+            let value = vm.call_value(callee, receiver, &values, host)?;
+            set_dest(vm, base + usize::from(args.reg0()), value);
+            return Ok(ExtOutcome::Continue);
         }
-        return call::call_ic(vm, host, args.reg0(), args.b0(), instr_pc, instr_pc + 2).into();
+        return Ok(call::call_ic(vm, host, args.reg0(), args.b0(), instr_pc, instr_pc + 2).into());
     }
     let window = usize::from(args.reg0());
     let source_reg = (args.arg0 >> 8) as u8;
@@ -550,12 +531,11 @@ pub(super) fn direct_eval(
             .unwrap_or(Value::UNDEFINED)
     };
     let Some(source_id) = arg.as_string() else {
-        set_dest(vm, base + window, arg);
-        return ExtOutcome::Continue;
+        return Ok(put(vm, base, args.reg0(), arg));
     };
     let (source, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, source_id);
     let Some(frame) = vm.frames.last().copied() else {
-        return ExtOutcome::Unhandled;
+        return unhandled();
     };
     let strict = frame.has_flag(FRAME_IS_STRICT);
     if !strict {
@@ -571,28 +551,21 @@ pub(super) fn direct_eval(
         }
     }
     vm.collect_if_due(host);
-    let result = (|| -> Result<Value, JsError> {
-        let frame_index = vm.frames.len() - 1;
-        let (closure, this) = prepare_direct_eval(
-            vm,
-            host,
-            frame,
-            frame_index,
-            strict,
-            &source,
-            decode_surrogates,
-            args,
-            source_reg,
-        )?;
-        vm.call_value(closure, this, &[], host)
-    })();
-    match result {
-        Ok(value) => {
-            set_dest(vm, base + window, value);
-            ExtOutcome::Continue
-        }
-        Err(error) => error_outcome(vm, instr_pc, error),
-    }
+    let frame_index = vm.frames.len() - 1;
+    let (closure, this) = prepare_direct_eval(
+        vm,
+        host,
+        frame,
+        frame_index,
+        strict,
+        &source,
+        decode_surrogates,
+        args,
+        source_reg,
+    )?;
+    let value = vm.call_value(closure, this, &[], host)?;
+    set_dest(vm, base + window, value);
+    Ok(ExtOutcome::Continue)
 }
 
 #[cfg(test)]

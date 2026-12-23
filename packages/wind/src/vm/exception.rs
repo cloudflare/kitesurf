@@ -16,8 +16,21 @@ use super::{OpResult, Vm};
 
 const HIDDEN: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 
-fn error_proto_for(vm: &Vm, kind: ErrorKind) -> Option<crate::value::ObjectId> {
-    match kind {
+const ERROR_LABELS: [&str; 9] = [
+    "Error",
+    "SyntaxError",
+    "TypeError",
+    "ReferenceError",
+    "RangeError",
+    "URIError",
+    "EvalError",
+    "AggregateError",
+    "InternalError",
+];
+
+fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
+    let base = vm.enter_roots();
+    let proto = match error.kind {
         ErrorKind::Error => vm.intrinsics.error_proto,
         ErrorKind::SyntaxError => vm.intrinsics.syntax_error_proto,
         ErrorKind::TypeError => vm.intrinsics.type_error_proto,
@@ -26,26 +39,7 @@ fn error_proto_for(vm: &Vm, kind: ErrorKind) -> Option<crate::value::ObjectId> {
         ErrorKind::UriError => vm.intrinsics.uri_error_proto,
         ErrorKind::EvalError => vm.intrinsics.eval_error_proto,
         ErrorKind::AggregateError | ErrorKind::InternalError => vm.intrinsics.error_proto,
-    }
-}
-
-fn error_label(kind: ErrorKind) -> &'static str {
-    match kind {
-        ErrorKind::Error => "Error",
-        ErrorKind::SyntaxError => "SyntaxError",
-        ErrorKind::TypeError => "TypeError",
-        ErrorKind::ReferenceError => "ReferenceError",
-        ErrorKind::RangeError => "RangeError",
-        ErrorKind::UriError => "URIError",
-        ErrorKind::EvalError => "EvalError",
-        ErrorKind::AggregateError => "AggregateError",
-        ErrorKind::InternalError => "InternalError",
-    }
-}
-
-fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
-    let base = vm.enter_roots();
-    let proto = error_proto_for(vm, error.kind);
+    };
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = ShapeId::EMPTY;
     header.proto = proto;
@@ -58,7 +52,7 @@ fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
         error.kind,
         ErrorKind::AggregateError | ErrorKind::InternalError
     ) {
-        let label = error_label(error.kind);
+        let label = ERROR_LABELS[error.kind as usize];
         let name_atom = vm.atoms.intern("name");
         let name = Value::from_string(vm.heap.strings.intern_latin1(label.as_bytes()));
         vm.root_temp(name);
@@ -115,14 +109,6 @@ fn pending_completion(vm: &mut Vm) -> PendingCompletion {
         return PendingCompletion::Error(error);
     }
     PendingCompletion::Throw(Value::UNDEFINED)
-}
-
-fn completion_value(vm: &mut Vm, completion: &PendingCompletion) -> Value {
-    match completion {
-        PendingCompletion::Throw(value) => *value,
-        PendingCompletion::Error(error) => make_error_value(vm, error),
-        PendingCompletion::Return(value) => *value,
-    }
 }
 
 pub(super) fn ensure_cold_frame(vm: &mut Vm, frame_index: usize) -> u16 {
@@ -249,7 +235,11 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
         if let Some(handler) = handler {
             if handler.is_finally {
                 let completion = pending_completion(vm);
-                let value = completion_value(vm, &completion);
+                let value = match &completion {
+                    PendingCompletion::Throw(value) => *value,
+                    PendingCompletion::Error(error) => make_error_value(vm, error),
+                    PendingCompletion::Return(value) => *value,
+                };
                 store_pending_completion(vm, frame_index, completion);
                 vm.clear_pending_thrown();
                 bind_catch(vm, frame_index, handler.catch_reg, value);
@@ -401,7 +391,7 @@ pub(crate) fn fuel_exhausted(vm: &mut Vm, instr_pc: u32) -> OpResult {
 }
 
 /// Pops the cold side-table entry belonging to a returning frame.
-pub(crate) fn pop_cold_frame(vm: &mut Vm, frame_index: usize, has_cold: bool, cold_idx: u16) {
+pub(crate) fn pop_cold_frame(vm: &mut Vm, _frame_index: usize, has_cold: bool, cold_idx: u16) {
     if !has_cold {
         return;
     }
@@ -411,7 +401,6 @@ pub(crate) fn pop_cold_frame(vm: &mut Vm, frame_index: usize, has_cold: bool, co
     } else if let Some(cold) = vm.cold_frames.get_mut(index) {
         *cold = CallFrameCold::new();
     }
-    let _ = frame_index;
 }
 
 #[cfg(test)]

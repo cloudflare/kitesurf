@@ -10,7 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::Vm;
 use super::call::{enter_private, store_pc};
 use super::call_cold::{PRIVATE_KEY_BIT, PRIVATE_SYMBOL_BIT, is_private_key};
-use super::cold_ops::{error_outcome, read_reg, set_dest};
+use super::cold_ops::{Step, read_reg, set_dest};
 use super::dispatch::bool_value;
 use super::ic_cold::{add_pic_entry, describe_own_get, load_ic, store_ic};
 use super::private_errors::{PrivateFailure, Verb, named};
@@ -340,28 +340,25 @@ pub(super) fn exec(
     payload: u32,
     instr_pc: u32,
     base: usize,
-) -> ExtOutcome {
-    let result = match op {
-        ExtOp::CreatePrivateKey => create_key(vm, instr_pc).map(Some),
-        _ => with_key(vm, host, op, payload, base).map_err(|failure| {
-            let verb = match op {
-                ExtOp::SetPrivateKey => Verb::Write,
-                ExtOp::HasPrivateKey => Verb::Has,
-                _ => Verb::Read,
-            };
-            let target = read_reg(vm, base, payload as u8);
-            named(vm, instr_pc, failure, verb, target)
-        }),
-    };
-    match result {
-        Ok(value) => {
-            if let Some(value) = value {
-                set_dest(vm, base + usize::from(arg0 as u8), value);
-            }
-            ExtOutcome::Continue
-        }
-        Err(error) => error_outcome(vm, instr_pc, error),
+) -> Step {
+    if op == ExtOp::CreatePrivateKey {
+        let value = create_key(vm, instr_pc)?;
+        set_dest(vm, base + usize::from(arg0 as u8), value);
+        return Ok(ExtOutcome::Continue);
     }
+    let value = with_key(vm, host, op, payload, base).map_err(|failure| {
+        let verb = match op {
+            ExtOp::SetPrivateKey => Verb::Write,
+            ExtOp::HasPrivateKey => Verb::Has,
+            _ => Verb::Read,
+        };
+        let target = read_reg(vm, base, payload as u8);
+        named(vm, instr_pc, failure, verb, target)
+    })?;
+    if let Some(value) = value {
+        set_dest(vm, base + usize::from(arg0 as u8), value);
+    }
+    Ok(ExtOutcome::Continue)
 }
 
 fn with_key(
@@ -374,7 +371,23 @@ fn with_key(
     let [object, key, value, mode] = payload.to_le_bytes();
     let object = read_reg(vm, base, object);
     if op == ExtOp::HasPrivateKey && mode == HAS_THROUGH_CACHE {
-        return has_through_cache(vm, object, usize::from(key)).map(Some);
+        let index = usize::from(key);
+        let chunk = vm.frames.last().map(|frame| frame.chunk);
+        let site = chunk
+            .and_then(|chunk| PrivateSite::of(load_ic(vm, chunk, index)?, chunk, index, 0))
+            .ok_or_else(|| internal("missing private cache"))?;
+        let cache = site.cache;
+        let own = matches!(cache.kind(), IcKind::OwnInline | IcKind::OwnOverflow);
+        let id = object.as_object();
+        if own && id.is_some_and(|id| vm.heap.shape_of(id) == cache.shape) {
+            return Ok(Some(Value::TRUE));
+        }
+        let key = site.key(vm)?;
+        let found = members::finds_private(vm, object, key)?;
+        if let Some(id) = id.filter(|_| found) {
+            site.remember(vm, id, key);
+        }
+        return Ok(Some(bool_value(found)));
     }
     let key = key_atom(read_reg(vm, base, key))?;
     let value = read_reg(vm, base, value);
@@ -397,25 +410,6 @@ fn with_key(
 
 fn internal(message: &str) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
-}
-
-fn has_through_cache(vm: &mut Vm, object: Value, index: usize) -> Result<Value, PrivateFailure> {
-    let chunk = vm.frames.last().map(|frame| frame.chunk);
-    let site = chunk
-        .and_then(|chunk| PrivateSite::of(load_ic(vm, chunk, index)?, chunk, index, 0))
-        .ok_or_else(|| internal("missing private cache"))?;
-    let cache = site.cache;
-    let own = matches!(cache.kind(), IcKind::OwnInline | IcKind::OwnOverflow);
-    let id = object.as_object();
-    if own && id.is_some_and(|id| vm.heap.shape_of(id) == cache.shape) {
-        return Ok(Value::TRUE);
-    }
-    let key = site.key(vm)?;
-    let found = members::finds_private(vm, object, key)?;
-    if let Some(id) = id.filter(|_| found) {
-        site.remember(vm, id, key);
-    }
-    Ok(bool_value(found))
 }
 
 fn key_atom(key: Value) -> Result<Atom, JsError> {

@@ -67,9 +67,7 @@ pub(crate) fn capture_upvalue(vm: &mut Vm, slot: u32) -> UpvalId {
     upval
 }
 
-/// Reads upvalue `index` of frame `frame_index`.
-pub(crate) fn read_upval(vm: &Vm, frame_index: usize, index: usize) -> Option<Value> {
-    let upval = closure_upvalue(vm, frame_index, index)?;
+fn read_cell_opt(vm: &Vm, upval: UpvalId) -> Option<Value> {
     let raw = upval.raw();
     if let Some(slot) = slot_for_raw(vm, raw) {
         return Some(
@@ -80,6 +78,12 @@ pub(crate) fn read_upval(vm: &Vm, frame_index: usize, index: usize) -> Option<Va
         );
     }
     vm.heap.upvalues.get_raw(raw).map(|cell| cell.value)
+}
+
+/// Reads upvalue `index` of frame `frame_index`.
+pub(crate) fn read_upval(vm: &Vm, frame_index: usize, index: usize) -> Option<Value> {
+    let upval = closure_upvalue(vm, frame_index, index)?;
+    read_cell_opt(vm, upval)
 }
 
 /// Writes `value` into upvalue `index` of frame `frame_index`.
@@ -94,44 +98,33 @@ pub(crate) fn write_upval(vm: &mut Vm, frame_index: usize, index: usize, value: 
         }
         return true;
     }
-    if let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(raw) {
-        cell.value = value;
-        return true;
-    }
-    false
+    write_closed(vm, raw, value)
 }
 
 /// Reads an upvalue cell through its open register slot or closed value.
 pub(crate) fn read_cell(vm: &Vm, upval: UpvalId) -> Value {
-    let raw = upval.raw();
-    if let Some(slot) = slot_for_raw(vm, raw) {
-        return vm
-            .regs
-            .get(slot as usize)
-            .copied()
-            .unwrap_or(Value::UNDEFINED);
-    }
-    vm.heap
-        .upvalues
-        .get_raw(raw)
-        .map_or(Value::UNDEFINED, |cell| cell.value)
+    read_cell_opt(vm, upval).unwrap_or(Value::UNDEFINED)
 }
 
 /// Writes an upvalue cell, through its open register slot or closed value.
 pub(crate) fn write_cell(vm: &mut Vm, upval: UpvalId, value: Value) -> bool {
     let raw = upval.raw();
     if let Some(slot) = slot_for_raw(vm, raw) {
-        if let Some(reg) = vm.regs.get_mut(slot as usize) {
-            *reg = value;
-            return true;
-        }
-        return false;
-    }
-    if let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(raw) {
-        cell.value = value;
+        let Some(reg) = vm.regs.get_mut(slot as usize) else {
+            return false;
+        };
+        *reg = value;
         return true;
     }
-    false
+    write_closed(vm, raw, value)
+}
+
+fn write_closed(vm: &mut Vm, raw: u32, value: Value) -> bool {
+    let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(raw) else {
+        return false;
+    };
+    cell.value = value;
+    true
 }
 
 fn closure_upvalue(vm: &Vm, frame_index: usize, index: usize) -> Option<UpvalId> {
@@ -174,7 +167,7 @@ pub(crate) fn super_base(vm: &Vm) -> Value {
 
 /// Closes every open upvalue at or above register `down_to`.
 pub(crate) fn close_upvalues(vm: &mut Vm, down_to: u32) {
-    close_upvalues_where(vm, down_to, |_| true);
+    close_upvalues_where(vm, down_to, u32::MAX, 0, None);
 }
 
 /// Closes a scope's fast slots from `start` and wide slots from `wide_start` (0: every slot).
@@ -186,12 +179,16 @@ pub(crate) fn close_scope_upvalues(vm: &mut Vm, reg_base: u32, start: u8, wide_s
         0 => down_to,
         wide => reg_base.saturating_add(wide),
     };
-    close_upvalues_where(vm, down_to, |entry| {
-        entry.slot < fast_end || entry.slot >= wide_from
-    });
+    close_upvalues_where(vm, down_to, fast_end, wide_from, None);
 }
 
-fn close_upvalues_where(vm: &mut Vm, down_to: u32, mut selected: impl FnMut(OpenUpvalue) -> bool) {
+fn close_upvalues_where(
+    vm: &mut Vm,
+    down_to: u32,
+    fast_end: u32,
+    wide_from: u32,
+    mut saved: Option<&mut Vec<(u16, UpvalId)>>,
+) {
     if vm.open_upvals_top <= down_to {
         return;
     }
@@ -200,10 +197,15 @@ fn close_upvalues_where(vm: &mut Vm, down_to: u32, mut selected: impl FnMut(Open
         if entry.slot < down_to {
             break;
         }
-        if selected(entry) {
-            vm.open_upvals.remove(index);
-            close(vm, entry);
+        if entry.slot >= fast_end && entry.slot < wide_from {
+            continue;
         }
+        vm.open_upvals.remove(index);
+        if let Some(saved) = saved.as_deref_mut() {
+            let offset = (entry.slot - down_to).min(u32::from(u16::MAX)) as u16;
+            saved.push((offset, entry.upval));
+        }
+        close(vm, entry);
     }
     let last = vm.open_upvals.last();
     vm.open_upvals_top = last.map_or(0, |entry| entry.slot.saturating_add(1));
@@ -234,11 +236,7 @@ pub(crate) fn suspend_upvalues(vm: &mut Vm, frame_base: u32) -> Vec<(u16, UpvalI
 /// Like `suspend_upvalues`, for a generator that has a list from its last suspension. It
 /// suspends once per value, and each time would allocate another one.
 pub(crate) fn suspend_into(vm: &mut Vm, frame_base: u32, saved: &mut Vec<(u16, UpvalId)>) {
-    close_upvalues_where(vm, frame_base, |entry| {
-        let offset = (entry.slot - frame_base).min(u32::from(u16::MAX)) as u16;
-        saved.push((offset, entry.upval));
-        true
-    });
+    close_upvalues_where(vm, frame_base, u32::MAX, 0, Some(saved));
 }
 
 /// Copies closed upvalue values back into registers and re-opens them.
@@ -322,9 +320,15 @@ pub(crate) fn create_closure(
     } else {
         None
     };
+    const WITHOUT: u16 = ChunkFlags::ARROW | ChunkFlags::ASYNC | ChunkFlags::METHOD;
+    let class = if flags.0 & WITHOUT != 0 && !flags.has(ChunkFlags::GENERATOR) {
+        SlabClass::Class1
+    } else {
+        SlabClass::Class2
+    };
     // The running function keeps the captured cells and the home object alive: a cell is open
     // or in its own closure. So this allocation can collect without a root for any of them.
-    let object = vm.rooted_alloc_object(size_for(flags), header);
+    let object = vm.rooted_alloc_object(class, header);
     let index = vm.heap.alloc_closure(ClosureData {
         chunk: Some(chunk),
         env: None,
@@ -334,17 +338,6 @@ pub(crate) fn create_closure(
     vm.heap
         .set_payload(object, closure_payload(index, Some(chunk)));
     Ok(object)
-}
-
-/// A function that has no `prototype` only needs room for `length` and `name`. The others are
-/// often constructors, and `new` should find their `prototype` in the object itself.
-fn size_for(flags: ChunkFlags) -> SlabClass {
-    const WITHOUT: u16 = ChunkFlags::ARROW | ChunkFlags::ASYNC | ChunkFlags::METHOD;
-    if flags.0 & WITHOUT != 0 && !flags.has(ChunkFlags::GENERATOR) {
-        SlabClass::Class1
-    } else {
-        SlabClass::Class2
-    }
 }
 
 /// The prototype of generators and async functions. They do not inherit from
@@ -470,8 +463,10 @@ impl InitialMeta {
             found.bound = true;
             given = code.cells.len().saturating_sub(BOUND_CELLS) as i32;
             let target = code.cells.first().map(|&cell| read_cell(vm, cell));
-            let target = target.and_then(Value::as_object);
-            let Some(next) = target.and_then(|id| closure_code(vm, vm.heap.header(id))) else {
+            let Some(next) = target
+                .and_then(Value::as_object)
+                .and_then(|id| closure_code(vm, vm.heap.header(id)))
+            else {
                 return found;
             };
             code = next;
@@ -514,10 +509,8 @@ fn define_closure_meta(vm: &mut Vm, id: ObjectId, atom: Atom, value: Value, flag
     if own_entry(vm, id, atom).is_some() {
         return;
     }
-    let shape = vm.heap.header(id).shape;
-    if vm.heap.shapes.transition(shape, atom, flags).is_dynamic() {
-        define_plain_property(vm, id, atom, value, flags);
-    } else if let Ok(raw) = crate::builtins::reflect::ensure_dict(vm, id)
+    if !define_plain_property(vm, id, atom, value, flags)
+        && let Ok(raw) = crate::builtins::reflect::ensure_dict(vm, id)
         && let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw)
     {
         dict.insert(atom, flags, value, Value::UNDEFINED);
@@ -558,11 +551,11 @@ fn define_plain_property(
     atom: Atom,
     value: Value,
     flags: PropertyFlags,
-) {
+) -> bool {
     let header = vm.heap.header(id);
     let next = vm.heap.shapes.transition(header.shape, atom, flags);
     if !next.is_dynamic() {
-        return;
+        return false;
     }
     let offset = vm
         .heap
@@ -574,6 +567,7 @@ fn define_plain_property(
     updated.shape = next;
     vm.heap.set_header(id, &updated);
     let _ = super::property::write_own_slot(vm, id, offset, value);
+    true
 }
 
 fn hidden_proto(vm: &mut Vm, name: &str) -> Option<ObjectId> {

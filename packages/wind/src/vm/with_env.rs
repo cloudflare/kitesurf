@@ -14,8 +14,8 @@ use crate::value::{ShapeId, Value};
 
 use super::super::frame::FRAME_IS_STRICT;
 use super::{
-    ExtArgs, ExtOutcome, Vm, chunk_atom, error_outcome, iter, ops, property, property_cold,
-    read_reg, set_dest, top_chunk, write_reg,
+    ExtArgs, ExtOutcome, Step, Vm, chunk_atom, iter, ops, property, property_cold, read_reg,
+    set_dest, top_chunk, write_reg,
 };
 
 fn frame_strict(vm: &Vm) -> bool {
@@ -24,29 +24,22 @@ fn frame_strict(vm: &Vm) -> bool {
         .is_some_and(|frame| frame.has_flag(FRAME_IS_STRICT))
 }
 
-pub(super) fn is_variable_object(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
+fn variable_dict_raw(vm: &Vm, value: Value) -> Option<u32> {
+    let id = value.as_object()?;
     let h = vm.heap.header(id);
-    if h.kind != ObjectKind::Ordinary || h.shape != ShapeId::DICT || h.proto.is_some() {
-        return false;
-    }
-    vm.heap
-        .dicts
-        .get_raw(h.aux)
-        .is_some_and(|dict| dict.get(Atom::EVAL_VARS).is_some())
+    let variable = h.kind == ObjectKind::Ordinary
+        && h.shape == ShapeId::DICT
+        && h.proto.is_none()
+        && vm
+            .heap
+            .dicts
+            .get_raw(h.aux)
+            .is_some_and(|dict| dict.get(Atom::EVAL_VARS).is_some());
+    variable.then_some(h.aux)
 }
 
-fn variable_object_has(vm: &Vm, value: Value, atom: Atom) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let h = vm.heap.header(id);
-    vm.heap
-        .dicts
-        .get_raw(h.aux)
-        .is_some_and(|dict| dict.get(atom).is_some())
+pub(super) fn is_variable_object(vm: &Vm, value: Value) -> bool {
+    variable_dict_raw(vm, value).is_some()
 }
 
 fn new_variable_object(vm: &mut Vm) -> Value {
@@ -66,24 +59,6 @@ fn new_variable_object(vm: &mut Vm) -> Value {
     Value::from_object(id)
 }
 
-fn declare_in_variable_object(vm: &mut Vm, value: Value, atom: Atom) {
-    let Some(id) = value.as_object() else {
-        return;
-    };
-    let h = vm.heap.header(id);
-    let Some(mut dict) = vm.heap.dicts.get_raw_mut(h.aux) else {
-        return;
-    };
-    if dict.get(atom).is_none() {
-        dict.insert(
-            atom,
-            PropertyFlags::DEFAULT,
-            Value::UNDEFINED,
-            Value::UNDEFINED,
-        );
-    }
-}
-
 pub(super) fn source_node(vm: &Vm, base: usize, source: u8) -> Option<Value> {
     if source == SCOPE_FROM_CLOSURE {
         let frame = vm.frames.last().copied()?;
@@ -101,8 +76,7 @@ pub(super) fn to_object(
     value: Value,
 ) -> Result<Value, JsError> {
     if value.is_nullish() {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
+        return Err(property::type_error(
             "Cannot convert undefined or null to object",
         ));
     }
@@ -111,10 +85,7 @@ pub(super) fn to_object(
     }
     let boxed = crate::builtins::number::box_primitive(vm, host, value)?;
     if boxed.is_undefined() {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "Cannot convert value to object",
-        ));
+        return Err(property::type_error("Cannot convert value to object"));
     }
     Ok(boxed)
 }
@@ -139,20 +110,6 @@ pub(super) fn capture_closure_env(
     if let Some(mut data) = vm.heap.closures.get_raw_mut(header.payload as u32) {
         data.env = Some(env);
     }
-}
-
-fn global_delete(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom) -> Result<bool, JsError> {
-    if super::direct_eval::is_lexical_global(vm, atom) || vm.live_globals.contains_key(&atom) {
-        return Ok(false);
-    }
-    let Some(global) = vm.global_object else {
-        return Ok(vm.global_binding(atom).is_none());
-    };
-    let deleted = property_cold::delete_property(vm, host, Value::from_object(global), atom)?;
-    if deleted {
-        super::clear_global_identifier(vm, atom);
-    }
-    Ok(deleted)
 }
 
 fn scope_node(vm: &Vm, value: Value) -> Option<(Value, Value)> {
@@ -189,8 +146,13 @@ fn find_binding(
         };
         vm.root_temp(obj);
         vm.root_temp(parent);
-        if is_variable_object(vm, obj) {
-            if variable_object_has(vm, obj, atom) {
+        if let Some(raw) = variable_dict_raw(vm, obj) {
+            if vm
+                .heap
+                .dicts
+                .get_raw(raw)
+                .is_some_and(|dict| dict.get(atom).is_some())
+            {
                 return Ok(Some(obj));
             }
             node = (!parent.is_undefined()).then_some(parent);
@@ -213,44 +175,9 @@ fn find_binding(
     Ok(None)
 }
 
-fn get_value(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    obj: Value,
-    atom: Atom,
-    strict: bool,
-) -> Result<Value, JsError> {
-    if !property_cold::has_property_full(vm, host, obj, atom)? {
-        if strict {
-            let name = vm.atoms.resolve(atom).unwrap_or("<with>");
-            return Err(JsError::new(
-                ErrorKind::ReferenceError,
-                format!("{name} is not defined"),
-            ));
-        }
-        return Ok(Value::UNDEFINED);
-    }
-    property::get_property(vm, host, obj, atom)
-}
-
-fn set_value(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    obj: Value,
-    atom: Atom,
-    value: Value,
-    strict: bool,
-) -> Result<(), JsError> {
-    let exists = property_cold::has_property_full(vm, host, obj, atom)?;
-    if !exists && strict {
-        let name = vm.atoms.resolve(atom).unwrap_or("<with>");
-        return Err(JsError::new(
-            ErrorKind::ReferenceError,
-            format!("{name} is not defined"),
-        ));
-    }
-    let _ = property::set_property(vm, host, obj, atom, value, strict)?;
-    Ok(())
+fn missing_with_error(vm: &Vm, atom: Atom) -> JsError {
+    let name = vm.atoms.resolve(atom).unwrap_or("<with>");
+    JsError::new(ErrorKind::ReferenceError, format!("{name} is not defined"))
 }
 
 fn op_atom(vm: &Vm, index: u16) -> Result<Atom, JsError> {
@@ -308,7 +235,15 @@ fn scope_get(
     let dst = args.reg0();
     let obj = read_reg(vm, base, (args.arg0 >> 8) as u8);
     let atom = op_atom(vm, args.atom16())?;
-    let value = get_value(vm, host, obj, atom, frame_strict(vm))?;
+    let strict = frame_strict(vm);
+    let value = if !property_cold::has_property_full(vm, host, obj, atom)? {
+        if strict {
+            return Err(missing_with_error(vm, atom));
+        }
+        Value::UNDEFINED
+    } else {
+        property::get_property(vm, host, obj, atom)?
+    };
     set_dest(vm, base + usize::from(dst), value);
     Ok(())
 }
@@ -322,7 +257,13 @@ fn scope_set(
     let value = read_reg(vm, base, args.reg0());
     let obj = read_reg(vm, base, (args.arg0 >> 8) as u8);
     let atom = op_atom(vm, args.atom16())?;
-    set_value(vm, host, obj, atom, value, frame_strict(vm))
+    let strict = frame_strict(vm);
+    let exists = property_cold::has_property_full(vm, host, obj, atom)?;
+    if !exists && strict {
+        return Err(missing_with_error(vm, atom));
+    }
+    let _ = property::set_property(vm, host, obj, atom, value, strict)?;
+    Ok(())
 }
 
 fn scope_delete(
@@ -348,12 +289,7 @@ fn scope_this(vm: &mut Vm, base: usize, args: ExtArgs) -> Result<(), JsError> {
     Ok(())
 }
 
-fn variable_scope(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    base: usize,
-    args: ExtArgs,
-) -> Result<(), JsError> {
+fn variable_scope(vm: &mut Vm, base: usize, args: ExtArgs) -> Result<(), JsError> {
     let dst = args.reg0();
     let source = (args.arg0 >> 8) as u8;
     let atom = op_atom(vm, args.atom16())?;
@@ -367,16 +303,23 @@ fn variable_scope(
         };
         vm.root_temp(obj);
         vm.root_temp(parent);
-        if is_variable_object(vm, obj) {
-            if declare {
-                declare_in_variable_object(vm, obj, atom);
+        if let Some(raw) = variable_dict_raw(vm, obj) {
+            if declare
+                && let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw)
+                && dict.get(atom).is_none()
+            {
+                dict.insert(
+                    atom,
+                    PropertyFlags::DEFAULT,
+                    Value::UNDEFINED,
+                    Value::UNDEFINED,
+                );
             }
             found = obj;
             break;
         }
         node = (!parent.is_undefined()).then_some(parent);
     }
-    let _ = host;
     write_reg(vm, base, dst, found);
     Ok(())
 }
@@ -389,7 +332,19 @@ fn global_delete_op(
 ) -> Result<(), JsError> {
     let dst = args.reg0();
     let atom = op_atom(vm, args.atom16())?;
-    let deleted = global_delete(vm, host, atom)?;
+    let deleted = if super::direct_eval::is_lexical_global(vm, atom)
+        || vm.live_globals.contains_key(&atom)
+    {
+        false
+    } else if let Some(global) = vm.global_object {
+        let deleted = property_cold::delete_property(vm, host, Value::from_object(global), atom)?;
+        if deleted {
+            super::clear_global_identifier(vm, atom);
+        }
+        deleted
+    } else {
+        vm.global_binding(atom).is_none()
+    };
     set_dest(vm, base + usize::from(dst), super::bool_value(deleted));
     Ok(())
 }
@@ -400,8 +355,7 @@ pub(super) fn scope_op(
     base: usize,
     op: ExtOp,
     args: ExtArgs,
-    instr_pc: u32,
-) -> ExtOutcome {
+) -> Step {
     let result = match op {
         ExtOp::PushScope => push_scope(vm, host, base, args),
         ExtOp::FindScope => find_scope(vm, host, base, args),
@@ -410,13 +364,11 @@ pub(super) fn scope_op(
         ExtOp::ScopeThis => scope_this(vm, base, args),
         ExtOp::ScopeDelete => scope_delete(vm, host, base, args),
         ExtOp::GlobalDelete => global_delete_op(vm, host, base, args),
-        ExtOp::VariableScope => variable_scope(vm, host, base, args),
-        _ => return ExtOutcome::Unhandled,
+        ExtOp::VariableScope => variable_scope(vm, base, args),
+        _ => return Ok(ExtOutcome::Unhandled),
     };
-    match result {
-        Ok(()) => ExtOutcome::Continue,
-        Err(error) => error_outcome(vm, instr_pc, error),
-    }
+    result?;
+    Ok(ExtOutcome::Continue)
 }
 
 #[cfg(test)]
