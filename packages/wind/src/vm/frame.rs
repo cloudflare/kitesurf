@@ -52,6 +52,10 @@ pub const FRAME_IS_ASYNC: u16 = 1 << 12;
 /// on with the next one. Together with `FRAME_IS_INVOKE` the frame only stays for the next call.
 pub const FRAME_IS_ROUND: u16 = 1 << 14;
 
+/// Frame flag: a `for-of` generator is parked above this frame on `vm.regs`.
+/// Keeps `fast_return` and `finish_invoked` out of the fast path so it spills first.
+pub const FRAME_HAS_PARKED: u16 = 1 << 15;
+
 /// Names no register, as a frame always has fewer. A setter returns to it, because assignments
 /// ignore what the setter returns.
 pub const NO_RESULT: u16 = u16::MAX;

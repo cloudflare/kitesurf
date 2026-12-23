@@ -154,6 +154,9 @@ pub(crate) fn pop_frame_cleanup(vm: &mut Vm, frame: CallFrame) {
         frame.has_cold(),
         frame.cold_idx,
     );
+    if frame.has_flag(super::frame::FRAME_HAS_PARKED) {
+        super::iter::spill_parked(vm);
+    }
     vm.frames.pop();
 }
 /// Pushes a frame for a call from Rust, above all registers that are in use.
@@ -165,6 +168,9 @@ pub(super) fn push_from_rust(
     this: Value,
     args: &[Value],
 ) -> Result<(), JsError> {
+    if vm.parked_gen.is_some() {
+        super::iter::spill_parked(vm);
+    }
     let index = vm.heap.header(closure).payload as u32;
     let Some(target) = find(vm, closure, index, chunk, Entry::RUNS) else {
         body_of(vm, chunk)?;
