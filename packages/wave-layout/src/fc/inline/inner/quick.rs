@@ -32,7 +32,8 @@ pub(super) const R_SPAN: u8 = 4;
 pub(super) const R_BREAK: u8 = 5;
 pub(super) const R_OVERFLOW: u8 = 6;
 pub(super) const R_TAB: u8 = 7;
-pub(super) const REASON_COUNT: usize = 8;
+pub(super) const R_KEPT: u8 = 8;
+pub(super) const REASON_COUNT: usize = 9;
 pub(super) const REASON_NAMES: [&str; REASON_COUNT] = [
     "blockStyle",
     "inlineStyle",
@@ -42,6 +43,7 @@ pub(super) const REASON_NAMES: [&str; REASON_COUNT] = [
     "break",
     "overflowWrap",
     "tab",
+    "keptSpace",
 ];
 
 /// One counter per check in `style_reason`, in its order.
@@ -1444,6 +1446,14 @@ pub(super) fn segment_events(
                         }
                         segment_start = end;
                     }
+                }
+                // Pre-wrap hanging spaces carry a tail on in the full path; break_lines has none.
+                if style.white_space == WhiteSpaceMode::PreWrap
+                    && quick.items[items_start..]
+                        .iter()
+                        .any(|item| item.trailing > 0.0)
+                {
+                    return Err(R_KEPT);
                 }
                 let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs, last_char);
                 prev_text = Some(PrevText {
