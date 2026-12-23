@@ -2054,7 +2054,7 @@ pub(crate) fn is_unused_embed(doc: &Document, node: NodeId, el: &ElementData) ->
         && doc.attr(node, &local_name!("type")).is_none()
 }
 
-fn box_kind_for_element(
+pub(crate) fn box_kind_for_element(
     doc: &Document,
     node: NodeId,
     el: &ElementData,

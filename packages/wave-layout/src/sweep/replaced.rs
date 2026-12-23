@@ -21,6 +21,16 @@ pub(super) enum Refusal {
     NoNode,
 }
 
+/// Whether the element makes a replaced box, as the box builder decides it.
+pub(super) fn is_replaced(doc: &Document, node: NodeId, style: &BoxStyle) -> bool {
+    let Some(el) = doc.element(node) else {
+        return false;
+    };
+    let listbox = crate::box_builder::listbox_rows(doc, node, el).is_some();
+    crate::box_builder::box_kind_for_element(doc, node, el, style.display, listbox)
+        == Some(crate::box_tree::BoxKind::Replaced)
+}
+
 /// Natural dimensions, ratio and control data of a replaced element from the DOM and its style.
 pub(super) fn meta(
     doc: &Document,
@@ -75,9 +85,14 @@ pub(super) fn marker_meta(
     replaced_oof::control_metadata_of(None, None, style, meta, true, text)
 }
 
-/// The border box size of a replaced box at `space`, without rounding.
+/// The border box size of a replaced box at `space`, as `layout_replaced` works it out: the used
+/// size of an item when the container gives one, and its own size otherwise.
 pub(super) fn size(style: &BoxStyle, meta: &BoxMetadata, space: &ConstraintSpace) -> PhysicalSize {
-    replaced_oof::resolve_replaced_size(style, meta, space)
+    if space.used_inline.is_some() || space.used_block.is_some() {
+        replaced_oof::used_replaced_size(style, meta, space)
+    } else {
+        replaced_oof::resolve_replaced_size(style, meta, space)
+    }
 }
 
 /// Whether the box fills its container because nothing but a ratio says how big it is.

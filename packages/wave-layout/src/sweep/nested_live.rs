@@ -281,6 +281,12 @@ impl Items<'_, '_, '_> {
         let child = self.children[i];
         let sweep = &mut self.sweep;
         sweep.records.stats.intrinsic += 1;
+        if let (BoxKind::Replaced, Some(node)) = (child.node.kind, child.node.node_id) {
+            let own = child.style;
+            if let Ok(meta) = super::replaced::meta(sweep.doc, node, own, sweep.finder.text) {
+                return Some(super::replaced::intrinsic(own, &meta, space));
+            }
+        }
         if let (BoxKind::Block, Some(node)) = (child.node.kind, child.node.node_id) {
             if let Ok(size) = intrinsic::widths(
                 sweep.doc,

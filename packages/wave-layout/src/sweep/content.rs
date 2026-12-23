@@ -816,6 +816,9 @@ impl Sweep<'_, '_> {
 
     /// A block in flow that the old engine lays out. Its place still comes from the sweep.
     pub(super) fn island(&mut self, index: usize, node: NodeId, style: u32) {
+        if self.replaced_block(index, node, style) {
+            return;
+        }
         self.island_with_reason(index, node, style, None);
     }
 

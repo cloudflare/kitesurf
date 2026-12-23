@@ -22,18 +22,27 @@ pub(in crate::sweep) use self::flex::{config, Answers};
 use self::live::probe;
 pub(in crate::sweep) use self::live::{children, Child};
 pub(in crate::sweep) use self::stats::Stats;
-use super::{PositionedRecord, Records, Sweep, NO_BASELINE, NO_RECORD};
+use super::{PositionedRecord, Records, Sweep, Top, NO_BASELINE, NO_RECORD};
+use crate::sweep::replaced;
 use crate::box_tree::BoxKind;
 use crate::context::ConstraintSpace;
 use crate::fragment::{FragmentTree, LayoutCache};
-use crate::geometry::{Direction, PhysicalRect, WritingMode};
+use crate::geometry::{Direction, LogicalSize, PhysicalRect, WritingMode};
 use crate::style_extract::{BoxStyle, DisplayMode};
 use crate::sweep::flex::{ItemSize, Scratch};
-use crate::sweep::flow::{resolve, resolve_in, Used, FRAME_PLACED};
+use crate::sweep::flow::{resolve, resolve_in, Ending, Used, FRAME_PLACED};
 use crate::sweep::island::{Island, Reason};
 use crate::sweep::record::{BlockRecord, ParagraphRecord, RECORD_DEAD};
-use crate::sweep::styles::{inline_key, is_special, nested_key};
+use crate::sweep::styles::{block_key, inline_key, is_special, nested_key, STYLE_CLEARS};
 use crate::BoxId;
+
+/// The size, baselines and style hash of a replaced element.
+struct Replaced {
+    size: crate::geometry::PhysicalSize,
+    first: Option<f32>,
+    last: Option<f32>,
+    hash: u64,
+}
 
 #[derive(Clone, Copy)]
 struct Mark {
@@ -167,6 +176,185 @@ impl Sweep<'_, '_> {
         used: Used,
     ) -> Result<u32, String> {
         self.nested(node, style, parent, used)
+    }
+
+    /// The size, baselines and style hash of a replaced element from its DOM node and style.
+    fn replaced_parts(
+        &mut self,
+        node: NodeId,
+        style: u32,
+        space: &ConstraintSpace,
+    ) -> Result<Replaced, String> {
+        let doc = self.doc;
+        let entry = self.styles.get(style);
+        let own = &entry.style;
+        let meta =
+            replaced::meta(doc, node, own, self.finder.text).map_err(|_| "replaced".to_string())?;
+        let size = replaced::size(own, &meta, space);
+        let (first, last) =
+            replaced::baselines(Some(doc), Some(node), own, &meta, space, self.finder.text);
+        Ok(Replaced {
+            size,
+            first,
+            last,
+            hash: entry.hash,
+        })
+    }
+
+    /// A replaced item of a flex or grid container.
+    fn replaced_item(
+        &mut self,
+        node: NodeId,
+        style: u32,
+        parent: u32,
+        used: Used,
+        space: &ConstraintSpace,
+    ) -> Result<u32, String> {
+        let parts = self.replaced_parts(node, style, space)?;
+        let (size, first, last, hash) = (parts.size, parts.first, parts.last, parts.hash);
+        let key = hash ^ u64::from(size.width.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let end = self.records.blocks.len() + 1;
+        Ok(self.records.blocks.push(BlockRecord {
+            node,
+            parent,
+            end,
+            flags: 0,
+            x: used.margin_left + used.shift.0,
+            y: 0.0,
+            width: size.width,
+            height: size.height,
+            first_baseline: first.unwrap_or(NO_BASELINE),
+            last_baseline: last.unwrap_or(NO_BASELINE),
+            margin_top: used.margin_top,
+            margin_bottom: used.margin_bottom,
+            reach_top: 0.0,
+            reach_bottom: size.height,
+            key: [key as u32, (key >> 32) as u32],
+        }))
+    }
+
+    /// A replaced block in the block flow. False when the old layout has to take it.
+    pub(in crate::sweep) fn replaced_block(
+        &mut self,
+        index: usize,
+        node: NodeId,
+        style: u32,
+    ) -> bool {
+        let is_replaced = replaced::is_replaced(self.doc, node, &self.styles.get(style).style);
+        if !is_replaced {
+            return false;
+        }
+        if self.depth != 0 {
+            let own = &self.styles.get(style).style;
+            let key = self
+                .doc
+                .element(node)
+                .map_or("other", |el| block_key(el, own));
+            self.refusal = Some(Reason::Block(key));
+            return true;
+        }
+        if self.has_floats() || self.has_pseudos(node) {
+            return false;
+        }
+        let parent = &self.state.frames[index];
+        let (basis, height) = (parent.used.width, parent.used.height);
+        let used = resolve(&self.styles.get(style).style, basis, height);
+        let viewport = self.doc.viewport();
+        let direction = self.styles.get(style).style.direction;
+        let mut space = ConstraintSpace::for_viewport(
+            viewport.width,
+            viewport.height,
+            WritingMode::HorizontalTb,
+            direction,
+            self.doc.is_quirks_mode(),
+        );
+        space.pct_inline = Some(basis);
+        space.fixed_inline = Some(basis);
+        space.available = LogicalSize {
+            inline: basis,
+            block: height.unwrap_or(viewport.height),
+        };
+        space.pct_block = height;
+        space.fixed_block = None;
+        space.used_inline = None;
+        space.used_block = None;
+        space.is_new_bfc = false;
+        let Ok(parts) = self.replaced_parts(node, style, &space) else {
+            return false;
+        };
+        let (size, first, last, hash) = (parts.size, parts.first, parts.last, parts.hash);
+        let entry = self.styles.get(style);
+        let is_flow = matches!(
+            entry.style.display,
+            DisplayMode::Block | DisplayMode::ListItem
+        );
+        let is_bfc = !is_flow || self.is_bfc(node, entry.flags);
+        let clears = entry.flags & STYLE_CLEARS != 0;
+        let clear = entry.style.clear;
+        let frame = &self.state.frames[index];
+        let parent_width = frame.used.width;
+        let shift = used.shift.1;
+        let edges = crate::fc::block::resolve_edges(
+            &entry.style,
+            parent_width,
+            WritingMode::HorizontalTb,
+            Direction::Ltr,
+        );
+        let margins = (
+            edges.logical.margin.inline_start.unwrap_or(0.0),
+            edges.logical.margin.inline_end.unwrap_or(0.0),
+        );
+        let (edge_top, edge_left) = (frame.used.edge_top, frame.used.edge_left);
+        let parent_record = frame.record;
+        let key = hash ^ u64::from(size.width.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let end = self.records.blocks.len() + 1;
+        let record = self.records.blocks.push(BlockRecord {
+            node,
+            parent: parent_record,
+            end,
+            flags: 0,
+            x: edge_left + used.margin_left + used.shift.0,
+            y: 0.0,
+            width: size.width,
+            height: size.height,
+            first_baseline: first.unwrap_or(NO_BASELINE),
+            last_baseline: last.unwrap_or(NO_BASELINE),
+            margin_top: used.margin_top,
+            margin_bottom: used.margin_bottom,
+            reach_top: 0.0,
+            reach_bottom: size.height,
+            key: [key as u32, (key >> 32) as u32],
+        });
+        let ending = Ending {
+            height: size.height,
+            margin_bottom: used.margin_bottom,
+            through: None,
+        };
+        let top = Top {
+            node: Some(node),
+            margin: used.margin_top,
+            is_bfc,
+            clears,
+            clear,
+            line: None,
+            width: size.width,
+            height: size.height,
+            margins,
+            child: None,
+        };
+        let placed = self.place_top(index, top);
+        let y = (edge_top + placed) + shift;
+        if let Some(record) = self.records.blocks.get_mut(record) {
+            record.y = y;
+        }
+        let frame = &mut self.state.frames[index];
+        frame.note_baselines(
+            y + first.unwrap_or(NO_BASELINE),
+            y + last.unwrap_or(NO_BASELINE),
+        );
+        frame.note_reach(y, y + size.height);
+        self.advance(index, placed, ending);
+        true
     }
 }
 
@@ -557,7 +745,7 @@ impl<'a> Sweep<'a, '_> {
                     }
                     self.block_item(node, style, parent, used, space)
                 }
-                BoxKind::Replaced => Err("replaced".to_string()),
+                BoxKind::Replaced => self.replaced_item(node, style, parent, used, space),
                 BoxKind::Flex | BoxKind::Grid => self.container(child.id, parent, used, space),
                 BoxKind::Table | BoxKind::AnonymousTableWrapper => {
                     self.container(child.id, parent, used, space)
@@ -576,8 +764,22 @@ impl<'a> Sweep<'a, '_> {
                             first: baseline(root.first_baseline),
                             last: baseline(root.last_baseline),
                         },
-                        reads_height: matches!(child.node.kind, BoxKind::Flex | BoxKind::Grid)
-                            || self.context().reads_own_height(child.id, space),
+                        reads_height: if child.node.kind == BoxKind::Replaced {
+                            child
+                                .node
+                                .node_id
+                                .and_then(|id| self.doc.element(id))
+                                .and_then(|el| self.styles.of(el))
+                                .is_some_and(|id| {
+                                    let own = &self.styles.get(id).style;
+                                    own.height.has_percentage()
+                                        || own.min_height.has_percentage()
+                                        || own.max_height.has_percentage()
+                                })
+                        } else {
+                            matches!(child.node.kind, BoxKind::Flex | BoxKind::Grid)
+                                || self.context().reads_own_height(child.id, space)
+                        },
                     };
                 }
                 Err(reason) => reason,

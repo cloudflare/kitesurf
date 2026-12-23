@@ -509,7 +509,7 @@ pub fn layout_replaced(
     fragment
 }
 
-fn used_replaced_size(
+pub(crate) fn used_replaced_size(
     style: &BoxStyle,
     meta: &BoxMetadata,
     space: &ConstraintSpace,

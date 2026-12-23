@@ -25,19 +25,6 @@ pub(super) fn first_child(doc: &Document, node: NodeId, flat: bool) -> Option<No
     doc.links(node)?.first_child()
 }
 
-/// The child of `parent` that comes after `node` in the flat tree.
-pub(super) fn next_sibling(
-    doc: &Document,
-    parent: NodeId,
-    node: NodeId,
-    flat: bool,
-) -> Option<NodeId> {
-    if flat || doc.has_shadow_roots() {
-        return flat_next_sibling(doc, parent, node);
-    }
-    doc.links(node)?.next_sibling
-}
-
 /// The node after `node` and all that is in it, inside of `container`.
 pub(super) fn after(doc: &Document, container: NodeId, node: NodeId, flat: bool) -> Option<NodeId> {
     if !flat && !doc.has_shadow_roots() {
@@ -120,8 +107,8 @@ fn makes_box(doc: &Document, node: NodeId) -> bool {
         NodeKind::Element => {
             let display = doc.with_computed_style(node, |cv| *cv.get_box().get_display());
             match display {
-                Some(display) if display.is_none() => false,
-                Some(display) if matches!(display, style::values::computed::Display::Contents) => {
+                Some(style::values::computed::Display::None) => false,
+                Some(style::values::computed::Display::Contents) => {
                     let mut child = links.first_child();
                     while let Some(id) = child {
                         if makes_box(doc, id) {
