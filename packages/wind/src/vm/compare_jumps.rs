@@ -5,11 +5,12 @@
 //! Comparisons that only decide where to continue. Most conditions test a value against a
 //! constant, so loading it, comparing and jumping would be three instructions for one test.
 
-use super::dispatch_cold::{CompareVerdict, compare_fast, strict_eq_fast};
+use super::dispatch_cold::{CompareVerdict, Pin, compare_fast, strict_eq_fast};
+use super::ic::{RawView, is_own, view_own};
 use super::{OpResult, Vm, exception, ops};
 use crate::builtins::number_ops::to_int32;
 use crate::compiler::bytecode::{
-    CompareTest, Opcode, PRIM_NULLISH, PRIM_TYPE, PrimKind, decode_a, decode_b, decode_c,
+    CompareTest, Opcode, PRIM_NULLISH, PRIM_TYPE, PrimKind, decode_a, decode_b, decode_c, number,
 };
 use crate::compiler::case_table::find_case;
 use crate::error::JsError;
@@ -30,6 +31,29 @@ pub(super) fn word_after(ipc: *const u32, offset: u32) -> u32 {
     // SAFETY: verify_chunk bounds both words of every instruction that has two and the jumps
     // of every `Switch`, and the active frame pins the code of its chunk.
     unsafe { *ipc.add(offset as usize) }
+}
+
+/// Runs one following own-property `GetPropIc` hit inline so pairs like `a.b.c` or `a.x; b.x`
+/// skip a dispatch without adding an inner loop stack check or a new opcode.
+#[inline(always)]
+pub(super) fn follow_get_prop(vm: &Vm, pin: Pin, view: RawView, pc: *const u32) -> *const u32 {
+    let next = word_after(pc, 0);
+    if next as u8 != number::GetPropIc {
+        return pc;
+    }
+    let cache = pin.ic_at(decode_c(next));
+    if !is_own(cache.aux) {
+        return pc;
+    }
+    let obj = pin.reg(usize::from(decode_b(next)));
+    let Some(id) = obj.as_object() else {
+        return pc;
+    };
+    let Some(value) = view_own(vm, view, cache, id) else {
+        return pc;
+    };
+    pin.set_reg(usize::from(decode_a(next)), value);
+    pc.wrapping_add(1)
 }
 
 /// Whether `value` is the constant of a `CmpPrimJmp`, which has only one bit pattern, or has the

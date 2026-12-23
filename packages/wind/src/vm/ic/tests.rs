@@ -215,3 +215,46 @@ fn a_site_that_alternates_between_kinds_keeps_its_cache() {
     assert_eq!(pic_tables(&engine), tables);
     assert_eq!(run(&mut engine, "sum"), (23 * 8).to_string());
 }
+
+#[test]
+fn chained_own_property_loads_stay_fast_and_handle_misses() {
+    assert_fast(
+        "var d = { v: 7 }, c = { d }, b = { c }, a = { b }; \
+         var p = { x: 3, y: 4 }, q = { x: 5, y: 6 };",
+        "a.b.c.d.v + p.x + q.x + p.y + q.y",
+    );
+    let source = "(function () {
+        const log = [];
+        const proto = { p: 100 };
+        const leaf = Object.create(proto);
+        leaf.k = 7;
+        Object.defineProperty(leaf, 'g', { get() { log.push('g'); return 42; } });
+        const mid = { leaf, nullish: null };
+        const root = { mid };
+        function chain(r) { return r.mid.leaf.k; }
+        function getterChain(r) { return r.mid.leaf.g; }
+        function protoChain(r) { return r.mid.leaf.p; }
+        function throwChain(r) { return r.mid.nullish.k; }
+        for (let i = 0; i < 4; i++) { chain(root); getterChain(root); protoChain(root); }
+        const alt = { mid: { leaf: { extra: 1, k: 9 } } };
+        let err = '';
+        try { throwChain(root); } catch (e) { err = e.name; }
+        const big = { a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8,i:9,j:10,k:11,l:12,m:13 };
+        const wrap = { big };
+        function bigChain(w) { return w.big.m; }
+        for (let i = 0; i < 4; i++) bigChain(wrap);
+        return [
+            chain(root),
+            chain(alt),
+            getterChain(root),
+            log.length,
+            protoChain(root),
+            err,
+            bigChain(wrap),
+        ].join();
+    })()";
+    assert_eq!(
+        crate::eval_fresh(source).expect("chained"),
+        "7,9,42,5,100,TypeError,13"
+    );
+}
