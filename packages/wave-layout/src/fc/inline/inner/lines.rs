@@ -104,6 +104,7 @@ pub(crate) fn shape(
         &mut exclusions,
         &mut s.plans,
     );
+    clamp(&mut s.plans, style.line_clamp);
     let container = PhysicalSize {
         width: border_inline,
         height: 0.0,

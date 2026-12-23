@@ -335,9 +335,6 @@ fn style_key(style: &BoxStyle) -> Option<&'static str> {
     if style.aspect_ratio.is_some() {
         return Some("aspect");
     }
-    if style.line_clamp.is_some() {
-        return Some("clamp");
-    }
     if style.spans_columns() {
         return Some("spans");
     }
@@ -407,7 +404,7 @@ pub(super) fn nested_key(style: &BoxStyle) -> Option<&'static str> {
     if style.aspect_ratio.is_some() {
         return Some("aspect");
     }
-    style.line_clamp.is_some().then_some("clamp")
+    None
 }
 
 /// The condition in an inline element that makes the sweep leave the lines to the old engine.

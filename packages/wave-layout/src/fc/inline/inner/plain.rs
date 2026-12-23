@@ -295,8 +295,9 @@ impl<'t> LineFinder<'t> {
             &mut ExclusionSpace::new(),
             &mut s.plans,
         );
+        let clamped = clamp(&mut s.plans, style.line_clamp);
         let mut lines = Lines {
-            height: end.max(0.0),
+            height: if clamped { 0.0 } else { end.max(0.0) },
             count: 0,
             first: (f32::NAN, f32::NAN),
             last: (f32::NAN, f32::NAN),
