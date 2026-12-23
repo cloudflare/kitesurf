@@ -9,7 +9,7 @@ use wave_dom::NodeId;
 
 use super::{Answer, ItemSize, Items, Mark, PositionedRecord, Sweep, NO_RECORD};
 use crate::box_tree::{BoxKind, BoxNode, BoxTree};
-use crate::context::{ConstraintSpace, ExclusionSpace, OofStaticPosition};
+use crate::context::{ConstraintSpace, ExclusionSpace, OofStaticPosition, OuterHeights};
 use crate::fc::flex::helpers::is_oof;
 use crate::fc::LayoutCtx;
 use crate::geometry::{Direction, WritingMode};
@@ -39,6 +39,16 @@ struct BandFit {
     margins: (f32, f32),
     start: Option<f32>,
     end: Option<f32>,
+}
+
+/// The old layout of a live box depends only on the box and the constraints its layout reads.
+fn live_key(id: BoxId, space: &ConstraintSpace) -> (BoxId, u64) {
+    let heights = if space.quirks_mode || space.writing_mode.is_vertical() {
+        OuterHeights::All
+    } else {
+        OuterHeights::Percentages
+    };
+    (id, space.layout_cache_hash(heights))
 }
 
 pub(super) struct Open {
@@ -129,13 +139,22 @@ impl Sweep<'_, '_> {
         space: &ConstraintSpace,
         why: Reason,
     ) -> Option<Island> {
-        let mut ctx = self.context();
-        let mark = ctx.mark();
-        ctx.suppress_cache = true;
-        let fragment = ctx.layout_child(id, space, &mut ExclusionSpace::new());
-        let result = Island::from_fragment(ctx.fragments, fragment);
-        ctx.take_back(mark);
-        drop(ctx);
+        let key = live_key(id, space);
+        let result = if let Some(island) = self.work.live_memo.get(&key).copied() {
+            Some(island)
+        } else {
+            let mut ctx = self.context();
+            let mark = ctx.mark();
+            ctx.suppress_cache = true;
+            let fragment = ctx.layout_child(id, space, &mut ExclusionSpace::new());
+            let result = Island::from_fragment(ctx.fragments, fragment);
+            ctx.take_back(mark);
+            drop(ctx);
+            if let Some(island) = result {
+                self.work.live_memo.insert(key, island);
+            }
+            result
+        };
         let stats = &mut self.records.stats;
         stats.live += 1;
         *stats.leaves.entry(why.key()).or_default() += 1;

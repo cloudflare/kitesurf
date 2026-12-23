@@ -425,6 +425,8 @@ pub(in crate::sweep) struct Work<'a> {
     fragments: FragmentTree,
     cache: LayoutCache,
     memo: FxHashMap<(BoxId, Given), Answer>,
+    /// Old-engine answers for live boxes, keyed by the box and the bits of its constraints.
+    live_memo: FxHashMap<(BoxId, u64), Island>,
     intrinsic: FxHashMap<grid::IntrinsicKey, (f32, f32)>,
     widths: crate::sweep::intrinsic::Cache,
     depth: usize,
