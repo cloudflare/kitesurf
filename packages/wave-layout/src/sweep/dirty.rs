@@ -185,7 +185,7 @@ pub(super) fn build(
     let is_unknown = emptied_unknown
         || raw_damage == Damage::ALL
         || damage == Damage::ALL
-        || (damage == BOX_DAMAGE && (emptied.is_empty() || other_bits))
+        || (damage == BOX_DAMAGE && changes.is_none() && (emptied.is_empty() || other_bits))
         || (!emptied.is_empty() && other_bits);
     out.counters = changes.is_none() && !is_unknown && damage.contains(Damage::COUNTERS);
     if is_unknown {
