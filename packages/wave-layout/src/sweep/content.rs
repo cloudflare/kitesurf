@@ -685,8 +685,9 @@ impl Sweep<'_, '_> {
             floats.place(style, margin_box, bfc_top + cursor, pending.sum())
         };
         let block_origin = y - bfc_top - top_shift;
+        let phys = super::flow::physical_x(parent_dir, parent_width, x, border_width);
         if let Some(root) = self.records.blocks.get_mut(record) {
-            root.x = edge_left + x + used.shift.0;
+            root.x = edge_left + phys + used.shift.0;
             root.y = edge_top + block_origin + used.shift.1;
         }
     }
@@ -844,6 +845,7 @@ impl Sweep<'_, '_> {
         let clear = entry.style.clear;
         let parent = &self.state.frames[index];
         let parent_width = parent.used.width;
+        let parent_dir = self.styles.get(parent.style).style.direction;
         let shift = resolve(&entry.style, parent_width, parent.used.pct_height)
             .shift
             .1;
@@ -851,7 +853,7 @@ impl Sweep<'_, '_> {
             &entry.style,
             parent_width,
             crate::geometry::WritingMode::HorizontalTb,
-            crate::geometry::Direction::Ltr,
+            parent_dir,
         );
         let margins = (
             edges.logical.margin.inline_start.unwrap_or(0.0),

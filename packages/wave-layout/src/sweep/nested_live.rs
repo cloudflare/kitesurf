@@ -93,7 +93,11 @@ impl Sweep<'_, '_> {
         space.top_strut = top.into();
         let y = parent.cursor + top.sum() - parent.open.sum();
         space.fragmentainer_offset = parent.bfc_top + y;
-        space.bfc_inline_offset = used.margin_left;
+        let margin_start = match parent_style.direction {
+            Direction::Ltr => used.margin_left,
+            Direction::Rtl => width - used.margin_left - (used.width + used.edges_x),
+        };
+        space.bfc_inline_offset = parent.bfc_inline + margin_start;
         if let Some(available) = band {
             space.available.inline = available;
             space.fixed_inline = Some(available);
@@ -300,10 +304,7 @@ impl Sweep<'_, '_> {
                         ls + if end.is_none() { free * 0.5 } else { free }
                     }
                 };
-                let phys = match parent_dir {
-                    Direction::Ltr => inline,
-                    Direction::Rtl => parent_width - inline - old.rect.width,
-                };
+                let phys = crate::sweep::flow::physical_x(parent_dir, parent_width, inline, old.rect.width);
                 parent.used.edge_left + phys + used.shift.0
             }
             None => parent.used.edge_left + used.margin_left + used.shift.0,

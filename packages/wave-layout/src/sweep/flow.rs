@@ -252,6 +252,14 @@ fn relative_shift(style: &BoxStyle, width: f32, height: Option<f32>) -> (f32, f3
     (x.unwrap_or(0.0), y.unwrap_or(0.0))
 }
 
+/// Where an inline-start offset becomes a physical x inside a content box.
+pub(super) fn physical_x(dir: Direction, inline: f32, offset: f32, width: f32) -> f32 {
+    match dir {
+        Direction::Ltr => offset,
+        Direction::Rtl => inline - offset - width,
+    }
+}
+
 pub(super) const FRAME_BFC: u8 = 1;
 /// The margins of the first children still collapse with that of the block.
 pub(super) const FRAME_TOP_OPEN: u8 = 1 << 1;

@@ -30,7 +30,7 @@ use crate::fc::inline::LineFinder;
 use crate::context::ConstraintSpace;
 use crate::fragment::{FragmentTree, LayoutCache};
 use crate::fc::LayoutCtx;
-use crate::geometry::IntrinsicSizes;
+use crate::geometry::{Direction, IntrinsicSizes};
 use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
 
 /// Everything that a later sweep needs to go on. Its size follows the depth of the page.
@@ -333,6 +333,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
     ) -> usize {
         let entry = self.styles.get(style_id);
         let parent = self.state.frames.last();
+        let dir = parent.map_or(entry.style.direction, |parent| {
+            self.styles.get(parent.style).style.direction
+        });
         let mut flags = 0;
         if is_bfc {
             flags |= FRAME_BFC;
@@ -370,7 +373,14 @@ impl<'a, 'r> Sweep<'a, 'r> {
             let margins = top_strut.unwrap_or_else(|| parent.open.with(parent.pending));
             let top = parent.cursor + margins.sum() - parent.open.sum();
             bfc_top = parent.bfc_top + top + used.top_parts.0 + used.top_parts.1;
-            bfc_inline = parent.bfc_inline + used.margin_left + used.edge_left;
+            let (margin_start, edge_start) = match dir {
+                Direction::Ltr => (used.margin_left, used.edge_left),
+                Direction::Rtl => (
+                    parent.used.width - used.margin_left - (used.width + used.edges_x),
+                    used.edges_x - used.edge_left,
+                ),
+            };
+            bfc_inline = parent.bfc_inline + margin_start + edge_start;
             context = parent.context;
             if flags & FRAME_TOP_OPEN != 0 {
                 open = margins;
@@ -561,11 +571,14 @@ impl<'a, 'r> Sweep<'a, 'r> {
             let parent_width = index
                 .checked_sub(1)
                 .map_or(0.0, |parent| self.state.frames[parent].used.width);
+            let dir = index.checked_sub(1).map_or(Direction::Ltr, |parent| {
+                self.styles.get(self.state.frames[parent].style).style.direction
+            });
             let edges = crate::fc::block::resolve_edges(
                 &self.styles.get(frame.style).style,
                 parent_width,
                 crate::geometry::WritingMode::HorizontalTb,
-                crate::geometry::Direction::Ltr,
+                dir,
             );
             (
                 edges.logical.margin.inline_start.unwrap_or(0.0),
@@ -766,18 +779,24 @@ fn adjust_band_child(
     top: Top,
     band: Option<(f32, f32)>,
     edge_left: f32,
+    parent_width: f32,
     parent_height: Option<f32>,
+    dir: Direction,
 ) {
     let (Some((ls, le)), Some(child)) = (band, top.child) else {
         return;
     };
     let frame = &mut frames[child];
     let style = &styles.get(frame.style).style;
-    let start_auto = matches!(style.margin[3], crate::style_extract::LengthPctAuto::Auto);
-    let end_auto = matches!(style.margin[1], crate::style_extract::LengthPctAuto::Auto);
+    let (start_idx, end_idx) = match dir {
+        Direction::Ltr => (3, 1),
+        Direction::Rtl => (1, 3),
+    };
+    let start_auto = matches!(style.margin[start_idx], crate::style_extract::LengthPctAuto::Auto);
+    let end_auto = matches!(style.margin[end_idx], crate::style_extract::LengthPctAuto::Auto);
     let available = le - ls + top.margins.0 + top.margins.1;
     if style.width.is_auto() {
-        frame.used = super::flow::resolve(style, available, parent_height);
+        frame.used = super::flow::resolve_in(style, available, parent_height, dir, None);
     }
     let child_inline = frame.used.width + frame.used.edges_x;
     let inline_origin = if !start_auto {
@@ -787,7 +806,8 @@ fn adjust_band_child(
         ls + if end_auto { free * 0.5 } else { free }
     };
     if let Some(record) = records.blocks.get_mut(frame.record) {
-        record.x = edge_left + inline_origin + frame.used.shift.0;
+        let x = super::flow::physical_x(dir, parent_width, inline_origin, child_inline);
+        record.x = edge_left + x + frame.used.shift.0;
         record.width = child_inline;
     }
 }
@@ -797,6 +817,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         if self.context_has_floats(index) {
             self.set_band(index);
         }
+        let dir = self.styles.get(self.state.frames[index].style).style.direction;
         let State { frames, floats, .. } = &mut *self.state;
         let parent = &mut frames[index];
         let mut pending = parent.pending;
@@ -837,7 +858,8 @@ impl<'a, 'r> Sweep<'a, 'r> {
             band_placed = band;
         }
         placed = close_edge(parent, &mut space, &edge, top, placed, has_clearance);
-        let (edge_left, parent_height) = (parent.used.edge_left, parent.used.height);
+        let (edge_left, parent_width, parent_height) =
+            (parent.used.edge_left, parent.used.width, parent.used.height);
         adjust_band_child(
             frames,
             self.styles,
@@ -845,7 +867,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
             top,
             band_placed,
             edge_left,
+            parent_width,
             parent_height,
+            dir,
         );
         self.settle(index, top.line);
         placed + self.marker_push(index, top, placed)
