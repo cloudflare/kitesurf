@@ -2801,6 +2801,27 @@ impl Document {
     }
 
     /// The shadow root or document whose styles give `node`, or its `pseudo`, its `property`. Names
+    /// Whether the page itself gives `node` a border or a background. A form control does not look
+    /// native any more then, even where the values are the ones of the user agent style sheet.
+    pub fn has_page_look(&self, node: NodeId) -> bool {
+        let Some(style) = computed_style(self, node) else {
+            return false;
+        };
+        let guard = self.shared_lock.read();
+        let rules = style.rules.as_ref().map(|rules| rules.self_and_ancestors());
+        rules.into_iter().flatten().any(|rule| {
+            rule.cascade_level().origin().origin() == style::stylesheets::Origin::Author
+                && rule.style_source().is_some_and(|source| {
+                    let mut declarations = source.read(&guard).declarations().iter();
+                    declarations.any(|declaration| {
+                        let is_look = matches!(declaration.id(), PropertyDeclarationId::Longhand(id)
+                            if id.name().starts_with("border-") || id.name().starts_with("background-"));
+                        is_look && declaration.get_css_wide_keyword() != Some(CSSWideKeyword::Revert)
+                    })
+                })
+        })
+    }
+
     /// in a value belong to the tree of the declaration, which computed values do not keep.
     pub fn declaring_tree(
         &self,

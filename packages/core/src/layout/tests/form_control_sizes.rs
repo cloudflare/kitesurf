@@ -99,10 +99,17 @@ fn button_input_keeps_its_native_line_until_styled() {
         "<input id=plain type=submit value=Go style=\"line-height:40px\">",
         "<input id=red type=submit value=Go style=\"line-height:40px;background:red\">",
         "<input id=border type=submit value=Go style=\"line-height:40px;border-color:red\">",
+        "<input id=same type=submit value=Go style=\"line-height:40px;background-color:ButtonFace\">",
         "<input id=pad type=submit value=Go style=\"line-height:40px;padding:0\">",
     );
     let dom = laid_out(html);
-    for (id, want) in [("#plain", 22.0), ("#red", 46.0), ("#border", 46.0), ("#pad", 20.0)] {
+    for (id, want) in [
+        ("#plain", 22.0),
+        ("#red", 46.0),
+        ("#border", 46.0),
+        ("#same", 46.0),
+        ("#pad", 20.0),
+    ] {
         let height = rect(&dom, id)[3];
         assert!(
             (height - want).abs() < 0.1,
