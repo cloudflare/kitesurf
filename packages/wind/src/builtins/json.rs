@@ -148,7 +148,7 @@ fn validate_raw_json(text: &str) -> R<()> {
     let mut heap = Heap::new();
     let mut atoms = AtomTable::new();
     let value = json_parse_into_heap(text, &mut heap, &mut atoms, None, None)
-        .map_err(|error| JsError::new(ErrorKind::SyntaxError, error.message))?;
+        .map_err(|error| JsError::new(ErrorKind::SyntaxError, error.into_message()))?;
     if value.is_object() {
         return Err(err(
             ErrorKind::SyntaxError,

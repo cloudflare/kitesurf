@@ -364,7 +364,7 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
     ) -> Result<String, String> {
         self.loader
             .resolve_specifier(spec, referrer, mod_type)
-            .map_err(|error| error.message)
+            .map_err(JsError::into_message)
     }
     fn local_tz_offset_ms(&self, utc_ms: f64) -> i32 {
         match self.outer.as_deref() {

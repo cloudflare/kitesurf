@@ -5,6 +5,7 @@
 //! Source spans and engine error types.
 
 use core::fmt;
+use core::ops::{Deref, DerefMut};
 
 /// Byte-offset span within a UTF-8 JavaScript source buffer.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -41,9 +42,9 @@ pub enum ErrorKind {
     InternalError,
 }
 
-/// Engine-level error carrying kind, message, and optional source span.
+/// Engine-level error fields, boxed so `Result` values stay a pointer wide.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JsError {
+pub struct JsErrorInner {
     pub kind: ErrorKind,
     pub message: String,
     pub span: Option<Span>,
@@ -51,25 +52,77 @@ pub struct JsError {
     pub stack: Option<String>,
 }
 
+/// Engine-level error carrying kind, message, and optional source span.
+#[derive(Clone, PartialEq, Eq)]
+pub struct JsError(Box<JsErrorInner>);
+
+impl Deref for JsError {
+    type Target = JsErrorInner;
+
+    fn deref(&self) -> &JsErrorInner {
+        &self.0
+    }
+}
+
+impl DerefMut for JsError {
+    fn deref_mut(&mut self) -> &mut JsErrorInner {
+        &mut self.0
+    }
+}
+
+impl fmt::Debug for JsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsError")
+            .field("kind", &self.0.kind)
+            .field("message", &self.0.message)
+            .field("span", &self.0.span)
+            .field("stack", &self.0.stack)
+            .finish()
+    }
+}
+
 impl JsError {
     /// Creates a new error with no source span.
+    #[cold]
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            message: message.into(),
-            span: None,
-            stack: None,
-        }
+        Self::with_details(kind, message, None, None)
     }
 
     /// Creates a `SyntaxError` anchored at `span`.
+    #[cold]
     pub fn syntax(message: impl Into<String>, span: Span) -> Self {
-        Self {
-            kind: ErrorKind::SyntaxError,
+        Self::with_details(ErrorKind::SyntaxError, message, Some(span), None)
+    }
+
+    /// Creates an error from all of its fields.
+    pub fn with_details(
+        kind: ErrorKind,
+        message: impl Into<String>,
+        span: Option<Span>,
+        stack: Option<String>,
+    ) -> Self {
+        Self(Box::new(JsErrorInner {
+            kind,
             message: message.into(),
-            span: Some(span),
-            stack: None,
-        }
+            span,
+            stack,
+        }))
+    }
+
+    /// Consumes the error and returns its message.
+    pub fn into_message(self) -> String {
+        self.0.message
+    }
+
+    /// Consumes the error and returns all of its fields.
+    pub fn into_parts(self) -> (ErrorKind, String, Option<Span>, Option<String>) {
+        let JsErrorInner {
+            kind,
+            message,
+            span,
+            stack,
+        } = *self.0;
+        (kind, message, span, stack)
     }
 }
 

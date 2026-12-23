@@ -123,12 +123,12 @@ fn read_pair(vm: &Vm, base: usize, args: ExtArgs) -> (Value, Value) {
 
 pub(super) enum Flow {
     Outcome(ExtOutcome),
-    Error(Box<JsError>),
+    Error(JsError),
 }
 
 impl From<JsError> for Flow {
     fn from(error: JsError) -> Self {
-        Flow::Error(Box::new(error))
+        Flow::Error(error)
     }
 }
 
@@ -334,7 +334,7 @@ fn run_ext_step(
     match run_ext_inner(vm, host, op, args, instr_pc, pc, base) {
         Ok(outcome) => outcome,
         Err(Flow::Outcome(outcome)) => outcome,
-        Err(Flow::Error(error)) => error_outcome(vm, instr_pc, *error),
+        Err(Flow::Error(error)) => error_outcome(vm, instr_pc, error),
     }
 }
 

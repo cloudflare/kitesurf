@@ -242,7 +242,9 @@ ok ? "ok" : "fail";
             ("var x = { a: 1, b: 2, c: 3, [Symbol.iterator]: 4 }", ("4", 999)),
         ] {
             let mut engine = own_keys_engine(setup, 1_000);
-            let text = engine.eval_script("Reflect.ownKeys(x).length").unwrap_or_else(|e| e.message);
+            let text = engine
+                .eval_script("Reflect.ownKeys(x).length")
+                .unwrap_or_else(|e| e.into_message());
             assert_eq!((text.as_str(), engine.realm().vm.fuel), expected, "{setup}");
         }
     }
@@ -254,7 +256,7 @@ ok ? "ok" : "fail";
         vm.reset_fuel(1_000);
         let before = vm.heap.strings.live_bytes();
         let error = super::super::object_own_keys(vm, &mut crate::DefaultHost, target).err();
-        let outcome = (error.map(|e| e.message), vm.fuel, vm.heap.strings.live_bytes());
+        let outcome = (error.map(|e| e.into_message()), vm.fuel, vm.heap.strings.live_bytes());
         assert_eq!(outcome, (Some(crate::vm::FUEL_EXHAUSTED_MESSAGE.to_owned()), 0, before));
     }
     #[test]

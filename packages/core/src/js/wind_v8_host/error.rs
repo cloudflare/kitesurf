@@ -50,12 +50,8 @@ impl RuntimeError {
             }
             _ => error.message.clone(),
         };
-        let described = JsError {
-            kind: error.kind,
-            message: message.clone(),
-            span: error.span,
-            stack: error.stack.clone(),
-        };
+        let described =
+            JsError::with_details(error.kind, message.clone(), error.span, error.stack.clone());
         let stack = if let Some(stack) = error.stack.as_deref() {
             stack.to_owned()
         } else if let Some((text, url)) = source {

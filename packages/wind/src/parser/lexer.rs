@@ -533,8 +533,10 @@ impl<'a> Lexer<'a> {
             return Ok(token);
         };
         let pattern = &self.source[start + 1..pattern_end as usize];
-        crate::builtins::regexp_cache::validate_literal(pattern, flags)
-            .map_err(|error| JsError::new(error.kind, error.message).with_span(token.span))?;
+        crate::builtins::regexp_cache::validate_literal(pattern, flags).map_err(|error| {
+            let (kind, message, _, _) = error.into_parts();
+            JsError::new(kind, message).with_span(token.span)
+        })?;
         Ok(token)
     }
 

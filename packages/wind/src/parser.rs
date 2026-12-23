@@ -90,17 +90,17 @@ pub(crate) fn parser_units(text: &str) -> Vec<u16> {
     out
 }
 
-/// Compact parser error handle; boxed only on failure to keep Ok returns small.
-pub(crate) struct PError(Box<JsError>);
+/// Compact parser error handle; the inner `JsError` is boxed to keep `Ok` returns small.
+pub(crate) struct PError(JsError);
 
 impl PError {
     #[inline]
     pub(crate) fn syntax(message: impl Into<String>, span: Span) -> Self {
-        Self(Box::new(JsError::syntax(message, span)))
+        Self(JsError::syntax(message, span))
     }
 
     pub(crate) fn new(kind: crate::error::ErrorKind, message: impl Into<String>) -> Self {
-        Self(Box::new(JsError::new(kind, message)))
+        Self(JsError::new(kind, message))
     }
 
     pub(crate) fn with_span(mut self, span: Span) -> Self {
@@ -115,13 +115,13 @@ impl PError {
     }
 
     pub(crate) fn into_inner(self) -> JsError {
-        *self.0
+        self.0
     }
 }
 
 impl From<JsError> for PError {
     fn from(error: JsError) -> Self {
-        Self(Box::new(error))
+        Self(error)
     }
 }
 

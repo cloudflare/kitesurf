@@ -785,7 +785,7 @@ mod tests {
         ] {
             env.vm.reset_fuel(10_000);
             let error = env.eval(source).expect_err(source);
-            let outcome = (error.kind, env.vm.fuel, error.message);
+            let outcome = (error.kind, env.vm.fuel, error.into_message());
             assert_eq!(outcome, exhausted, "{source}");
         }
     }
