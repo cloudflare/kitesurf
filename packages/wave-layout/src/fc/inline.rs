@@ -16,6 +16,8 @@ mod lines;
 mod plain;
 mod prepared;
 mod quick;
+mod quick_cjk;
+mod quick_cjk_cache;
 mod quick_boxes;
 mod ruby_lines;
 mod spacing_trim;

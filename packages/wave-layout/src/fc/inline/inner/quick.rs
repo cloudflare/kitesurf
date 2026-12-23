@@ -316,11 +316,11 @@ const UNRESOLVED: FontPick = FontPick {
 };
 
 /// What the quick path needs of one style, worked out once per computed style.
-struct QuickStyle {
+pub(super) struct QuickStyle {
     ok: bool,
-    font_key: u64,
+    pub(super) font_key: u64,
     /// Hash of every field that decides the width of a segment, as `shapes_alike` checks them.
-    shape_key: u64,
+    pub(super) shape_key: u64,
     /// Rounded font metrics of the font that the style resolves with no text.
     ascent: f32,
     descent: f32,
@@ -341,7 +341,7 @@ struct QuickStyle {
     /// Font choices by the first character of a piece that is not ASCII.
     wide_picks: Vec<(u32, FontPick)>,
     /// Part metrics by font key (0 for none, index + 1 otherwise).
-    metrics: Vec<(u32, f32, f32, f32)>,
+    pub(super) metrics: Vec<(u32, f32, f32, f32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -363,11 +363,11 @@ pub(super) struct QItem {
     pub(super) kept_space: f32,
     pub(super) visible: bool,
     pub(super) break_after: bool,
-    flags: u8,
-    base: BaselineShift,
-    over: f32,
-    under: f32,
-    line_height: f32,
+    pub(super) flags: u8,
+    pub(super) base: BaselineShift,
+    pub(super) over: f32,
+    pub(super) under: f32,
+    pub(super) line_height: f32,
 }
 
 const Q_OPAQUE: u8 = 1;
@@ -449,7 +449,7 @@ pub(super) enum Event {
         style_id: StyleId,
         qs: u32,
         base: BaselineShift,
-        ja_zh: bool,
+        lang: u8,
     },
     EdgeStart {
         width: f32,
@@ -472,7 +472,10 @@ pub(super) struct Quick {
     pub(super) table: WordWidths,
     /// Computed style address to index in `style_list`.
     styles: FxHashMap<usize, u32>,
-    style_list: Vec<QuickStyle>,
+    pub(super) style_list: Vec<QuickStyle>,
+    pub(super) cjk: quick_cjk::CjkCache,
+    pub(super) lang: Option<&'static str>,
+    pub(super) cjk_para: bool,
     pub(super) flow: String,
     scratch: String,
     pub(super) events: Vec<Event>,
@@ -515,6 +518,9 @@ impl Quick {
             table,
             styles: FxHashMap::default(),
             style_list: Vec::new(),
+            cjk: quick_cjk::CjkCache::default(),
+            lang: None,
+            cjk_para: false,
             flow: String::new(),
             scratch: String::new(),
             events: Vec::new(),
@@ -791,7 +797,7 @@ fn element_style(
 }
 
 /// The font and weight of a segment whose first character is `ch`, cached per style.
-fn resolve_pick(
+pub(super) fn resolve_pick(
     quick: &mut Quick,
     text: &mut TextContext,
     boxes: &BoxTree,
@@ -893,13 +899,18 @@ fn simple_non_ascii(ch: char) -> bool {
 }
 
 /// Whether the text is simple to shape, whether it forms a trim pair with the text before,
-/// the punctuation class of its last character, and whether it can start a right-to-left run.
-fn simple_text(text: &str, mut prev: Option<Punct>, rtl: &mut bool) -> (bool, bool, Option<Punct>) {
+/// the punctuation class of its last character, whether it can start a right-to-left run,
+/// and whether it holds CJK characters. One class pass over non-ASCII text.
+fn simple_text(
+    text: &str,
+    mut prev: Option<Punct>,
+    rtl: &mut bool,
+) -> (bool, bool, Option<Punct>, bool) {
     if text.is_ascii() {
-        return (true, false, None);
+        return (true, false, None, false);
     }
     let bytes = text.as_bytes();
-    let (mut simple, mut pair, mut index) = (true, false, 0usize);
+    let (mut simple, mut pair, mut cjk, mut index) = (true, false, false, 0usize);
     while index < bytes.len() {
         if bytes[index] < 0x80 {
             prev = None;
@@ -912,7 +923,13 @@ fn simple_text(text: &str, mut prev: Option<Punct>, rtl: &mut bool) -> (bool, bo
         if !simple_non_ascii(ch) {
             simple = false;
         }
-        *rtl |= quick_rtl::strong_rtl(ch);
+        let code = ch as u32;
+        if code >= 0x2E80 && quick_cjk::is_cjk(ch) {
+            cjk = true;
+        }
+        if code >= 0x590 && quick_rtl::strong_rtl(ch) {
+            *rtl = true;
+        }
         let current = punct_class(ch);
         if let (Some(left), Some(right)) = (prev, current) {
             pair |= trimmed_mark(left, right).is_some();
@@ -920,7 +937,7 @@ fn simple_text(text: &str, mut prev: Option<Punct>, rtl: &mut bool) -> (bool, bo
         prev = current;
         index += ch.len_utf8();
     }
-    (simple, pair, prev)
+    (simple, pair, prev, cjk)
 }
 
 fn punct_code(ch: char) -> u8 {
@@ -1269,6 +1286,32 @@ fn measure_segment<const RARE: bool>(
     Some((width, trailing, over, under, line_height))
 }
 
+/// Arguments of `measure_segment` that the CJK handler passes from another module.
+pub(super) struct Segment<'a, 'b> {
+    pub(super) style_id: StyleId,
+    pub(super) qs: u32,
+    pub(super) text: &'a str,
+    pub(super) trim: usize,
+    pub(super) context: ShapeContext<'b>,
+}
+
+pub(super) fn measure_plain(
+    quick: &mut Quick,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    segment: Segment<'_, '_>,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    measure_segment::<false>(
+        quick,
+        text,
+        boxes,
+        (segment.style_id, segment.qs),
+        segment.text,
+        segment.trim,
+        segment.context,
+    )
+}
+
 fn multi_char(text: &str) -> bool {
     let mut chars = text.chars();
     chars.next().is_some() && chars.next().is_some()
@@ -1433,7 +1476,7 @@ fn prev_text_event<'a>(flow: &'a str, events: &[Event], before: usize) -> Option
 }
 
 /// Whether a break is allowed at the end of `source`, as `boundary_break_after` finds it.
-fn boundary_break(
+pub(super) fn boundary_break(
     quick: &mut Quick,
     flow: &str,
     events: &[Event],
@@ -1524,7 +1567,7 @@ impl QItem {
     }
 }
 
-fn push_item(quick: &mut Quick, item: QItem) {
+pub(super) fn push_item(quick: &mut Quick, item: QItem) {
     quick.items.push(item);
 }
 
@@ -1537,7 +1580,7 @@ fn piece_index(pieces: &[Piece], node: NodeId, after: bool) -> Option<u32> {
 
 /// A kept newline: it has no width, ends the line also when wrapping is off, and makes a line
 /// even when that is empty. Like the full path's empty break item, it adds no metrics.
-fn newline_item() -> QItem {
+pub(super) fn newline_item() -> QItem {
     QItem {
         kind: Kind::Break,
         width: 0.0,
@@ -1617,6 +1660,7 @@ pub(super) fn collect_events(
     events.clear();
     quick.rare_para = false;
     quick.punct_para = false;
+    quick.cjk_para = false;
     if has_atomics {
         quick.atomic_events.clear();
     }
@@ -1718,7 +1762,7 @@ pub(super) fn collect_events(
                 if raw.is_empty() {
                     continue;
                 }
-                let (simple, pair, last_punct) = simple_text(raw, prev_punct, &mut rtl);
+                let (simple, pair, last_punct, _) = simple_text(raw, prev_punct, &mut rtl);
                 prev_punct = last_punct;
                 if !simple {
                     quick.stack = stack;
@@ -1748,7 +1792,7 @@ pub(super) fn collect_events(
                     style_id,
                     qs: qs_index,
                     base: child_base,
-                    ja_zh: false,
+                    lang: 0,
                 });
             }
             Frame::Enter(node, parent_style, parent_qs, base) => {
@@ -1762,7 +1806,8 @@ pub(super) fn collect_events(
                         if raw.is_empty() {
                             continue;
                         }
-                        let (simple, pair, last_punct) = simple_text(raw, prev_punct, &mut rtl);
+                        let (simple, pair, last_punct, cjk) =
+                            simple_text(raw, prev_punct, &mut rtl);
                         prev_punct = last_punct;
                         if !simple {
                             quick.stack = stack;
@@ -1787,7 +1832,14 @@ pub(super) fn collect_events(
                         let source = &flow[start..];
                         prior_space = source.ends_with(' ');
                         seen = true;
-                        let ja_zh = !raw.is_ascii() && lang_is_ja_zh(Some(doc), Some(node));
+                        quick.cjk_para |= cjk;
+                        let lang = if cjk {
+                            0x80 | quick_cjk::lang_kind(doc, node)
+                        } else if !raw.is_ascii() && lang_is_ja_zh(Some(doc), Some(node)) {
+                            0x40
+                        } else {
+                            0
+                        };
                         let start = u32::try_from(start).unwrap_or(u32::MAX);
                         let len = u32::try_from(len).unwrap_or(u32::MAX);
                         events.push(Event::Text {
@@ -1796,7 +1848,7 @@ pub(super) fn collect_events(
                             style_id: parent_style,
                             qs: parent_qs,
                             base,
-                            ja_zh,
+                            lang,
                         });
                     }
                     NodeKind::Element => {
@@ -1975,14 +2027,14 @@ struct PrevText {
     weight: f32,
 }
 
-fn word_start_before(source: &str, at: usize) -> bool {
+pub(super) fn word_start_before(source: &str, at: usize) -> bool {
     source[..at]
         .chars()
         .next_back()
         .is_none_or(|ch| !ch.is_alphanumeric())
 }
 
-fn transform_segment<'a>(
+pub(super) fn transform_segment<'a>(
     style: &BoxStyle,
     on: bool,
     segment: &'a str,
@@ -2056,6 +2108,9 @@ fn segment_events_inner<const RARE: bool>(
 ) -> Result<(), u8> {
     quick.items.clear();
     quick.rare.clear();
+    if quick.cjk_para {
+        quick_cjk::trim_reset(quick);
+    }
     if RARE {
         quick.has_punct = false;
     }
@@ -2085,6 +2140,9 @@ fn segment_events_inner<const RARE: bool>(
             } => {
                 if opaque {
                     opaque_between = true;
+                    if quick.cjk_para {
+                        quick_cjk::trim_reset(quick);
+                    }
                 }
                 push_item(
                     quick,
@@ -2106,6 +2164,9 @@ fn segment_events_inner<const RARE: bool>(
             Event::EdgeEnd { width, opaque } => {
                 if opaque {
                     opaque_between = true;
+                    if quick.cjk_para {
+                        quick_cjk::trim_reset(quick);
+                    }
                 }
                 push_item(
                     quick,
@@ -2126,6 +2187,9 @@ fn segment_events_inner<const RARE: bool>(
             }
             Event::Break => {
                 push_item(quick, newline_item());
+                if quick.cjk_para {
+                    quick_cjk::trim_reset(quick);
+                }
                 opaque_between = true;
             }
             Event::Atomic(index) => {
@@ -2155,6 +2219,9 @@ fn segment_events_inner<const RARE: bool>(
                 );
                 opaque_between = true;
                 prev_text = None;
+                if quick.cjk_para {
+                    quick_cjk::trim_reset(quick);
+                }
             }
             Event::Text {
                 start,
@@ -2162,7 +2229,7 @@ fn segment_events_inner<const RARE: bool>(
                 style_id,
                 qs,
                 base,
-                ja_zh,
+                lang,
             } => {
                 let start = start as usize;
                 let Some(source) = flow.get(start..start + len as usize) else {
@@ -2179,11 +2246,51 @@ fn segment_events_inner<const RARE: bool>(
                     }
                     _ => None,
                 };
+                if lang & 0x80 != 0 {
+                    if !runs.is_empty() || base_rtl {
+                        return Err(R_WORD_NONASCII);
+                    }
+                    let (_, font, weight) = quick_cjk::segment_text(
+                        quick,
+                        text,
+                        quick_cjk::Job {
+                            boxes,
+                            flow,
+                            events,
+                            index,
+                            source,
+                            style_id,
+                            qs,
+                            base,
+                            before,
+                            lang,
+                            breaks,
+                        },
+                    )?;
+                    prev_text = Some(PrevText {
+                        start: start as u32,
+                        len,
+                        style_id,
+                        qs,
+                        font,
+                        weight,
+                    });
+                    opaque_between = false;
+                    continue;
+                }
                 // A context at a text edge is shaped with the item's own level, which the quick
                 // path does not know here.
                 if !runs.is_empty() && before.is_some() {
                     return Err(R_WORD_NONASCII);
                 }
+                if quick.cjk_para && quick_cjk::trim_active(quick) {
+                    if source.is_ascii() {
+                        quick_cjk::trim_reset(quick);
+                    } else {
+                        quick_cjk::trim_plain(quick, style, source);
+                    }
+                }
+                let ja_zh = lang & 0x40 != 0 || (lang & 0x80 != 0 && lang & 0x3f != 0);
                 let cfg = LineBreakConfig {
                     word_break: WordBreak::Normal,
                     overflow_wrap: style.overflow_wrap,
@@ -3231,6 +3338,9 @@ fn join_before<'a>(
     if quick.style_list[prev.qs as usize].shape_key != quick.style_list[qs as usize].shape_key {
         return None;
     }
+    if prev.font < 0 {
+        return None;
+    }
     let other = edge_grapheme(source, true);
     let first = other.chars().next()?;
     let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs, first);
@@ -3252,7 +3362,7 @@ fn join_before<'a>(
 }
 
 /// The first grapheme of the next piece, when it shapes with the end of this one.
-fn join_after<'a>(
+pub(super) fn join_after<'a>(
     quick: &mut Quick,
     text: &mut TextContext,
     boxes: &BoxTree,
@@ -3277,6 +3387,9 @@ fn join_after<'a>(
         return None;
     }
     let (font, weight) = face;
+    if font < 0 {
+        return None;
+    }
     let mut next = None;
     for event in &events[index + 1..] {
         match *event {
