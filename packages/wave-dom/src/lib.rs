@@ -7866,6 +7866,7 @@ impl FontMetricsProvider for DefaultFontMetricsProvider {
             cap_height: Some(style::values::computed::Length::new(px * 0.7)),
             ic_width: Some(style::values::computed::Length::new(px)),
             ascent: style::values::computed::Length::new(px * 0.8),
+            line_height: None,
             script_percent_scale_down: None,
             script_script_percent_scale_down: None,
         }

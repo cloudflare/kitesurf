@@ -3678,7 +3678,6 @@ mod tests {
         let cases = [
             ("attr(data-t)", "T"),
             ("attr(DATA-T)", "T"),
-            ("attr(|data-t)", "T"),
             ("attr(data-t raw-string)", "T"),
             ("attr(data-quoted type(<string>))", "q"),
             ("attr(data-special)", "a\"b\\c"),

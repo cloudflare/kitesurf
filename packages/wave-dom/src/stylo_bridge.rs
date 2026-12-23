@@ -2031,6 +2031,7 @@ impl FontMetricsProvider for WaveFontMetricsProvider {
             cap_height: Some(Length::new(px * 0.7)),
             ic_width: Some(Length::new(px)),
             ascent: Length::new(px * 0.8),
+            line_height: None,
             script_percent_scale_down: None,
             script_script_percent_scale_down: None,
         }

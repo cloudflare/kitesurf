@@ -75,6 +75,7 @@ struct StyloFontMetricsEntry {
     x_height: f32,
     cap_height: f32,
     ascent: f32,
+    line_height: f32,
     zero_advance: Option<f32>,
     ic_width: Option<f32>,
 }
@@ -676,6 +677,7 @@ pub(crate) fn stylo_font_metrics(
             cap_height: Some(length(entry.cap_height * px)),
             ic_width: advance(entry.ic_width),
             ascent: length(entry.ascent * px),
+            line_height: Some(length(entry.line_height * px)),
             script_percent_scale_down: None,
             script_script_percent_scale_down: None,
         })
@@ -703,6 +705,7 @@ fn cached_stylo_font_metrics(
         x_height: metrics.x_height,
         cap_height: metrics.cap_height,
         ascent: metrics.ascent,
+        line_height: metrics.ascent + metrics.descent + metrics.line_gap,
         zero_advance: registry.char_advance_per_em(id, '0'),
         ic_width: registry.char_advance_per_em(id, '水'),
     };
