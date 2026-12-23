@@ -22,7 +22,8 @@ const INITIAL_SLOTS: usize = 8;
 
 /// The nodes that carry one id or one anchor name, found by a hash of the name. The name is read
 /// back from the node's attribute for equality, so the index keeps no copy of it. A slot holds
-/// the first node of a name; a name that several nodes share lists the others at the side.
+/// the first node of a name; a name that several nodes share lists the others at the side. Every
+/// attribute change and node free updates it, and a lookup reads the attribute again.
 #[derive(Default)]
 pub(crate) struct FragmentIndex {
     slots: Vec<Slot>,

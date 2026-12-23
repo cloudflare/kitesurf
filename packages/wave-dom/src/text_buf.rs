@@ -318,7 +318,8 @@ pub struct StringInterner {
     /// one.
     deferred: Box<DeferredTexts>,
     /// Open-addressed slots of interned strings by the hash of their text. A slot holds the id
-    /// of the string, whose text is compared again on a probe, so no hash is stored.
+    /// of the string, whose text is compared again on a probe, so no hash is stored. A string is
+    /// never removed before `clear`, which empties the slots too.
     buckets: Vec<Option<InternedStr>>,
     used: usize,
 }
