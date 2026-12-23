@@ -32,6 +32,7 @@ const MAX_STACK_FRAMES: usize = 64;
 const DEFAULT_STACK_TRACE_LIMIT: usize = 10;
 
 /// The frame limit when stack capture is enabled, or `None` when it is off.
+#[optimize(size)]
 fn stack_limit(vm: &mut Vm) -> Option<usize> {
     let id = vm.intrinsics.error_ctor?;
     let atom = vm.atoms.intern("stackTraceLimit");
@@ -49,11 +50,13 @@ fn stack_limit(vm: &mut Vm) -> Option<usize> {
     Some(limit.trunc() as usize)
 }
 
+#[optimize(size)]
 fn page_frames(vm: &Vm) -> impl Iterator<Item = &CallFrame> {
     let innermost = vm.frames.iter().rev();
     innermost.filter(|frame| !vm.chunks.is_builtin(frame.chunk))
 }
 
+#[optimize(size)]
 fn kept_frames<'a>(vm: &Vm, frames: impl Iterator<Item = &'a CallFrame>, limit: usize) -> Frames {
     let kept = frames.take(limit).map(|frame| StackFrame {
         chunk: frame.chunk,
@@ -63,10 +66,12 @@ fn kept_frames<'a>(vm: &Vm, frames: impl Iterator<Item = &'a CallFrame>, limit: 
     kept.collect()
 }
 
+#[optimize(size)]
 fn limited_frames(vm: &Vm, limit: usize) -> Frames {
     kept_frames(vm, page_frames(vm), limit)
 }
 
+#[optimize(size)]
 fn constructor_frames(vm: &Vm, constructor_opt: Value, limit: usize) -> Frames {
     if constructor_opt.is_undefined() {
         return limited_frames(vm, limit);
@@ -81,6 +86,7 @@ fn constructor_frames(vm: &Vm, constructor_opt: Value, limit: usize) -> Frames {
     kept_frames(vm, outside.skip(1), limit)
 }
 
+#[optimize(size)]
 fn free_existing_trace(vm: &mut Vm, id: ObjectId) {
     let header = vm.heap.header(id);
     let exotic = header.flags & FLAG_EXOTIC != 0;
@@ -107,6 +113,7 @@ fn free_existing_trace(vm: &mut Vm, id: ObjectId) {
     vm.heap.set_header(id, &next);
 }
 
+#[optimize(size)]
 fn attach_trace(vm: &mut Vm, id: ObjectId, slot: u32) {
     let mut next = vm.heap.header(id);
     if next.kind == ObjectKind::Ordinary && next.flags & FLAG_ERROR != 0 {
@@ -119,6 +126,7 @@ fn attach_trace(vm: &mut Vm, id: ObjectId, slot: u32) {
     vm.heap.set_header(id, &next);
 }
 
+#[optimize(size)]
 fn store_trace(vm: &mut Vm, id: ObjectId, frames: Option<Frames>, message: Option<StringId>) {
     free_existing_trace(vm, id);
     let Some(frames) = frames else {
@@ -131,12 +139,14 @@ fn store_trace(vm: &mut Vm, id: ObjectId, frames: Option<Frames>, message: Optio
     attach_trace(vm, id, slot);
 }
 
+#[optimize(size)]
 fn stack_accessors(vm: &Vm) -> Option<(Value, Value)> {
     let get = vm.intrinsics.error_stack_getter?;
     let set = vm.intrinsics.error_stack_setter?;
     Some((Value::from_object(get), Value::from_object(set)))
 }
 
+#[optimize(size)]
 fn install_error_accessor(vm: &mut Vm, id: ObjectId) {
     let Some((get, set)) = stack_accessors(vm) else {
         return;
@@ -147,6 +157,7 @@ fn install_error_accessor(vm: &mut Vm, id: ObjectId) {
 
 /// Keeps the message that the error `id` is constructed with, because its stack shows that one
 /// even after the page has changed the property.
+#[optimize(size)]
 pub(crate) fn set_message(vm: &mut Vm, id: ObjectId, text: StringId) {
     if let Some(slot) = trace_slot(vm, id)
         && let Some(mut trace) = vm.heap.stack_traces.get_raw_mut(slot)
@@ -158,6 +169,7 @@ pub(crate) fn set_message(vm: &mut Vm, id: ObjectId, text: StringId) {
 
 /// Marks `id` as an error and keeps the running frames on it. The names and URLs of chunks that
 /// a trace mentions outlive their code, so an error nobody inspects costs no text.
+#[optimize(size)]
 pub(crate) fn capture(vm: &mut Vm, id: ObjectId) {
     let mut header = vm.heap.header(id);
     header.flags |= FLAG_ERROR;
@@ -169,6 +181,7 @@ pub(crate) fn capture(vm: &mut Vm, id: ObjectId) {
     }
 }
 
+#[optimize(size)]
 fn store_override(vm: &mut Vm, id: ObjectId, value: Value) {
     if let Some(slot) = trace_slot(vm, id)
         && let Some(mut trace) = vm.heap.stack_traces.get_raw_mut(slot)
@@ -183,6 +196,7 @@ fn store_override(vm: &mut Vm, id: ObjectId, value: Value) {
     attach_trace(vm, id, slot);
 }
 
+#[optimize(size)]
 pub(crate) fn stack_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -198,6 +212,7 @@ pub(crate) fn stack_getter(
     read(vm, host, id)
 }
 
+#[optimize(size)]
 fn set_stack_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -212,6 +227,7 @@ fn set_stack_property(
     }
 }
 
+#[optimize(size)]
 pub(crate) fn stack_setter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -263,6 +279,7 @@ pub(crate) fn stack_setter(
     Ok(Value::UNDEFINED)
 }
 
+#[optimize(size)]
 fn capture_stack_trace(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -296,6 +313,7 @@ fn capture_stack_trace(
 }
 
 /// Installs the shared stack accessors, `Error.captureStackTrace`, and `Error.stackTraceLimit`.
+#[optimize(size)]
 pub(crate) fn install_handlers(
     vm: &mut Vm,
     error_ctor: Value,
@@ -336,6 +354,7 @@ pub(crate) const fn default_stack_trace_limit() -> i32 {
 
 /// Returns the stack text of error `id`, fixing it on the first read. The header is read then
 /// and not at construction, so a name assigned by a subclass constructor still leads it.
+#[optimize(size)]
 pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R<Value> {
     match trace_of(vm, id) {
         None => return Ok(Value::UNDEFINED),
@@ -390,6 +409,7 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
     Ok(result)
 }
 
+#[optimize(size)]
 fn trace_slot(vm: &Vm, id: ObjectId) -> Option<u32> {
     let header = vm.heap.header(id);
     if header.flags & FLAG_TRACE != 0 {
@@ -398,6 +418,7 @@ fn trace_slot(vm: &Vm, id: ObjectId) -> Option<u32> {
     (header.flags & FLAG_EXOTIC != 0).then(|| payload_index(&header))
 }
 
+#[optimize(size)]
 fn trace_of(vm: &Vm, id: ObjectId) -> Option<&StackTraceData> {
     vm.heap.stack_traces.get_raw(trace_slot(vm, id)?)
 }
@@ -412,6 +433,7 @@ struct FrameInfo {
     offset: u32,
 }
 
+#[optimize(size)]
 fn frame_infos(vm: &mut Vm, frames: &[StackFrame]) -> Vec<FrameInfo> {
     let mut tables = core::mem::take(&mut vm.source_tables);
     let infos = frames
@@ -438,6 +460,7 @@ fn frame_infos(vm: &mut Vm, frames: &[StackFrame]) -> Vec<FrameInfo> {
 }
 
 /// Writes the frames as V8 does, because pages and error reporters parse this text.
+#[optimize(size)]
 fn append_frames(frames: &[FrameInfo], text: &mut String) {
     for frame in frames {
         let url = frame.url.as_deref().unwrap_or("<anonymous>");

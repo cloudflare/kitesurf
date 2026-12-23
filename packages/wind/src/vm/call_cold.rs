@@ -29,30 +29,37 @@ pub(crate) const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 pub(crate) const PRIVATE_KEY_BIT: u32 = 0x2000_0000;
 pub(crate) const BOUND_CHUNK_FLAG: u16 = ChunkFlags::BOUND;
 const CTOR_FLAGS: u16 = ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR;
+#[optimize(size)]
 pub(super) fn fail<T>(message: &str) -> Result<T, JsError> {
     Err(property::type_error(message))
 }
+#[optimize(size)]
 pub(crate) fn private_raw_atom(atom: Atom) -> Option<Atom> {
     let symbol = atom.symbol_id()?;
     (symbol.0 & PRIVATE_SYMBOL_BIT != 0 && symbol.0 & PRIVATE_KEY_BIT == 0)
         .then_some(Atom(symbol.0 & !PRIVATE_SYMBOL_BIT))
 }
+#[optimize(size)]
 pub(crate) fn is_private_key(atom: Atom) -> bool {
     atom.symbol_id().is_some_and(|symbol| {
         symbol.0 & (PRIVATE_SYMBOL_BIT | PRIVATE_KEY_BIT) == PRIVATE_SYMBOL_BIT | PRIVATE_KEY_BIT
     })
 }
+#[optimize(size)]
 pub(crate) fn is_private_atom(atom: Atom) -> bool {
     atom.symbol_id()
         .is_some_and(|symbol| symbol.0 & PRIVATE_SYMBOL_BIT != 0)
 }
+#[optimize(size)]
 pub(super) fn hidden_private(vm: &Vm, atom: Atom) -> bool {
     private_raw_atom(atom)
         .is_some_and(|raw| vm.atoms.resolve(raw).is_some_and(|t| t.starts_with('\0')))
 }
+#[optimize(size)]
 pub(crate) fn is_user_private(vm: &Vm, atom: Atom) -> bool {
     is_private_key(atom) || (private_raw_atom(atom).is_some() && !hidden_private(vm, atom))
 }
+#[optimize(size)]
 pub(crate) fn closure_is_constructor(vm: &Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Closure || header.flags & FLAG_NON_CONSTRUCTIBLE != 0 {
@@ -75,6 +82,7 @@ pub(crate) fn closure_is_constructor(vm: &Vm, id: ObjectId) -> bool {
         ChunkFlags::ARROW | ChunkFlags::GENERATOR | ChunkFlags::ASYNC | ChunkFlags::METHOD;
     flags.0 & NON_CTOR == 0 && (header.flags & FLAG_CTOR != 0 || flags.0 & CTOR_FLAGS == 0)
 }
+#[optimize(size)]
 pub(crate) fn value_is_constructor(vm: &Vm, value: Value) -> bool {
     let Some(id) = value.as_object() else {
         return false;
@@ -99,6 +107,7 @@ pub(crate) fn value_is_constructor(vm: &Vm, value: Value) -> bool {
         _ => false,
     }
 }
+#[optimize(size)]
 fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> ReturnOutcome {
     upvalue::close_upvalues(vm, frame.reg_base);
     pop_frame_cleanup(vm, frame);
@@ -116,6 +125,7 @@ fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> Retu
     }
     ReturnOutcome::Finished(Value::UNDEFINED)
 }
+#[optimize(size)]
 fn finish_return(vm: &mut Vm, frame_index: usize, frame: CallFrame, value: Value) -> ReturnOutcome {
     if !frame.is_entry() && !frame.is_invoke() {
         let caller = vm.frames[frame_index.saturating_sub(1)];
@@ -138,6 +148,7 @@ fn finish_return(vm: &mut Vm, frame_index: usize, frame: CallFrame, value: Value
 /// Returns from frames that `fast_return` leaves alone. The interpreter loop is the only caller,
 /// so without the attribute the compiler could copy all of this into it.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn return_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -151,6 +162,7 @@ pub(crate) fn return_value(
 /// Ends generators, traps and whatever else has something to do before it returns. Callbacks return
 /// all the time and must not pay for the registers that this needs.
 #[inline(never)]
+#[optimize(size)]
 fn return_unusual(vm: &mut Vm, mut value: Value) -> ReturnOutcome {
     if let Some(outcome) = super::iter::finish_generator(vm, value) {
         return outcome;
@@ -201,6 +213,7 @@ fn return_unusual(vm: &mut Vm, mut value: Value) -> ReturnOutcome {
     upvalue::close_upvalues(vm, frame.reg_base);
     finish_return(vm, frame_index, frame, value)
 }
+#[optimize(size)]
 pub(crate) fn construct_default_derived(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -217,6 +230,7 @@ pub(crate) fn construct_default_derived(
         vm, host, callee, args, new_target, None,
     )?))
 }
+#[optimize(size)]
 pub(crate) fn create_class(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -313,6 +327,7 @@ pub(crate) fn create_class(
     Ok(())
 }
 /// Constructs a value from Rust with flattened arguments.
+#[optimize(size)]
 pub(crate) fn construct_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -322,6 +337,7 @@ pub(crate) fn construct_value(
     vm.construct_value_with_target(host, callee, args, callee)
 }
 /// Constructs `callee` with an explicit `new_target`.
+#[optimize(size)]
 pub(crate) fn construct_value_with_target(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -338,6 +354,7 @@ pub(crate) fn construct_value_with_target(
 }
 impl Vm {
     /// Constructs `callee` with `args` and an explicit `new_target`.
+    #[optimize(size)]
     pub fn construct_value_with_target(
         &mut self,
         host: &mut dyn HostHooks<Vm>,
@@ -348,6 +365,7 @@ impl Vm {
         construct_value_with_target(self, host, callee, args, new_target)
     }
 }
+#[optimize(size)]
 pub(super) fn rooted_construct(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -373,6 +391,7 @@ pub(super) fn rooted_construct(
     vm.exit_roots(base);
     outcome
 }
+#[optimize(size)]
 fn construct_with_target(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -403,6 +422,7 @@ fn construct_with_target(
     }
 }
 /// Reading `prototype` can revoke a Proxy. The default prototype then has no realm to come from.
+#[optimize(size)]
 fn check_function_realm(vm: &Vm, mut function: Value) -> Result<(), JsError> {
     while let Some(id) = function.as_object()
         && vm.heap.kind_of(id) == ObjectKind::Proxy
@@ -418,6 +438,7 @@ fn check_function_realm(vm: &Vm, mut function: Value) -> Result<(), JsError> {
     Ok(())
 }
 /// Resolves `new_target.prototype`, falling back to its constructor's prototype.
+#[optimize(size)]
 fn new_target_prototype_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -453,6 +474,7 @@ fn new_target_prototype_getter(
         Ok(resolved)
     })
 }
+#[optimize(size)]
 fn new_target_prototype_getter_value(vm: &mut Vm) -> Value {
     let atom = vm.atoms.intern(PROTOTYPE_GETTER_ATOM);
     if let Some(binding) = vm.global_binding(atom) {
@@ -463,6 +485,7 @@ fn new_target_prototype_getter_value(vm: &mut Vm) -> Value {
     getter
 }
 /// Builds the constructor receiver a native constructor reads `prototype` from.
+#[optimize(size)]
 fn new_target_context(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -502,12 +525,14 @@ fn new_target_context(
     Ok(context)
 }
 /// Returns the newTarget stored on a native constructor context, if `this` is a context.
+#[optimize(size)]
 pub(crate) fn context_new_target(vm: &mut Vm, this: Value) -> Option<Value> {
     let id = this.as_object()?;
     let atom = vm.atoms.intern(NEW_TARGET_ATOM);
     property::own_private(vm, id, atom).map(|(_, value, _)| value)
 }
 /// Records that the constructor already chose the prototype for `new_target`.
+#[optimize(size)]
 pub(crate) fn mark_new_target_prototype_read(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -519,6 +544,7 @@ pub(crate) fn mark_new_target_prototype_read(
     let atom = vm.atoms.intern(PROTOTYPE_READ_ATOM);
     let _ = property::define_data_property(vm, host, id, atom, Value::TRUE, PropertyFlags::NONE);
 }
+#[optimize(size)]
 fn construct_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -562,6 +588,7 @@ fn construct_native(
     let result = native.invoke(vm, host, callee, args)?;
     Ok(result)
 }
+#[optimize(size)]
 fn apply_new_target_prototype(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -606,6 +633,7 @@ fn apply_new_target_prototype(
     vm.exit_roots(base);
     outcome
 }
+#[optimize(size)]
 fn construct_closure(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -668,6 +696,7 @@ fn construct_closure(
     vm.run_to_completion(host)
 }
 /// Pops the top frame after unwinding without delivering a value.
+#[optimize(size)]
 pub(crate) fn pop_frame_for_unwind(vm: &mut Vm) {
     let Some(frame) = vm.frames.last().copied() else {
         return;
@@ -682,6 +711,7 @@ pub(crate) fn pop_frame_for_unwind(vm: &mut Vm) {
     pop_frame_cleanup(vm, frame);
 }
 /// Pops the top frame after a Rust panic caught by the unwind guard.
+#[optimize(size)]
 pub(crate) fn pop_frame_after_panic(vm: &mut Vm) {
     let Some(frame) = vm.frames.last().copied() else {
         return;

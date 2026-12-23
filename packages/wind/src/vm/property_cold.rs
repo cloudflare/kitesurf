@@ -64,6 +64,7 @@ pub(crate) fn shape_props(vm: &Vm, shape: ShapeId) -> ShapeProps {
     entries.reverse();
     entries
 }
+#[optimize(size)]
 pub(super) fn get_hidden_private(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -112,6 +113,7 @@ pub(crate) fn define_hidden_slot(
     Ok(())
 }
 /// Drops an own property regardless of configurability, for builtin installation repairs.
+#[optimize(size)]
 pub(crate) fn forget_own_property(vm: &mut Vm, id: ObjectId, atom: Atom) -> bool {
     if vm.heap.header(id).shape != ShapeId::DICT {
         let _ = convert_to_dict(vm, id);
@@ -128,6 +130,7 @@ pub(crate) fn forget_own_property(vm: &mut Vm, id: ObjectId, atom: Atom) -> bool
     }
     removed
 }
+#[optimize(size)]
 pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> {
     let header = vm.heap.header(id);
     if header.shape == ShapeId::DICT {
@@ -168,6 +171,7 @@ pub(crate) fn ensure_dict(vm: &mut Vm, id: ObjectId) -> Result<u32, JsError> {
     Ok(vm.heap.header(id).aux)
 }
 /// Defines an own data property with explicit attributes.
+#[optimize(size)]
 pub(crate) fn define_data_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -224,6 +228,7 @@ pub(crate) fn define_data_property(
     Ok(true)
 }
 /// Defines or merges an own accessor property, storing it in dictionary storage.
+#[optimize(size)]
 pub(crate) fn define_accessor_property(
     vm: &mut Vm,
     id: ObjectId,
@@ -263,6 +268,7 @@ pub(crate) fn define_accessor_property(
     let flags = PropertyFlags::DEFAULT.union(PropertyFlags::ACCESSOR);
     dict_define(vm, id, atom, flags, merged_get, merged_set)
 }
+#[optimize(size)]
 fn dict_define(
     vm: &mut Vm,
     id: ObjectId,
@@ -292,6 +298,7 @@ fn dict_define(
     bump_proto_if_needed(vm, id);
     Ok(true)
 }
+#[optimize(size)]
 fn update_existing_slot(
     vm: &mut Vm,
     id: ObjectId,
@@ -316,6 +323,7 @@ fn update_existing_slot(
     bump_proto_if_needed(vm, id);
     Ok(true)
 }
+#[optimize(size)]
 fn get_dict_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -350,6 +358,7 @@ fn get_dict_property(
     Ok(Some(entry.value))
 }
 pub(super) type GetStep = Option<(Option<Value>, Option<ObjectId>)>;
+#[optimize(size)]
 pub(crate) fn get_on_chain(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -370,6 +379,7 @@ pub(crate) fn get_on_chain(
     }
     Ok(Value::UNDEFINED)
 }
+#[optimize(size)]
 pub(super) fn get_primitive_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -403,6 +413,7 @@ pub(super) fn get_on_object(
     get_on_object_with(vm, host, id, recv, atom, true)
 }
 
+#[optimize(size)]
 fn get_on_object_with(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -476,6 +487,7 @@ fn get_on_object_with(
     }
     Ok(Some((None, header.proto)))
 }
+#[optimize(size)]
 pub(super) fn try_set_own(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -559,6 +571,7 @@ fn current_frame_strict(vm: &Vm) -> bool {
         .last()
         .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT))
 }
+#[optimize(size)]
 fn delete_dense_element(kind: &mut crate::heap::ElementsKind, index: u32) {
     if matches!(kind, crate::heap::ElementsKind::Sparse(_)) {
         if let crate::heap::ElementsKind::Sparse(map) = kind {
@@ -576,6 +589,7 @@ fn delete_dense_element(kind: &mut crate::heap::ElementsKind, index: u32) {
         *slot = Value::EMPTY;
     }
 }
+#[optimize(size)]
 pub(super) fn remove_dense_element(vm: &mut Vm, id: ObjectId, index: u32) -> Result<bool, JsError> {
     let header = vm.heap.header(id);
     let Some(elements_id) = header.elements else {
@@ -608,6 +622,7 @@ fn named_own_configurable(vm: &Vm, header: ObjHeader, atom: Atom) -> Option<bool
         Some(slot.flags.contains(PropertyFlags::CONFIGURABLE))
     }
 }
+#[optimize(size)]
 fn delete_own_key(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -674,6 +689,7 @@ fn delete_own_key(
     bump_proto_if_needed(vm, id);
     Ok(true)
 }
+#[optimize(size)]
 pub(crate) fn delete_property_raw(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -710,6 +726,7 @@ pub(crate) fn delete_property_raw(
     delete_own_key(vm, host, id, atom)
 }
 /// Implements `[[Delete]]` for a string key, throwing in strict mode on failure.
+#[optimize(size)]
 pub fn delete_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -729,6 +746,7 @@ pub fn delete_property(
     Ok(result)
 }
 /// Deletes an indexed element, returning the boolean delete result.
+#[optimize(size)]
 pub(crate) fn delete_index(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -752,6 +770,7 @@ pub(crate) fn delete_index(
     }
     Ok(result)
 }
+#[optimize(size)]
 fn delete_index_raw(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -797,6 +816,7 @@ fn regexp_last_index(vm: &Vm, atom: Atom) -> bool {
             .resolve(atom)
             .is_some_and(|text| text == "lastIndex")
 }
+#[optimize(size)]
 fn synthetic_own_desc(
     vm: &mut Vm,
     id: ObjectId,
@@ -818,6 +838,7 @@ fn synthetic_own_desc(
     None
 }
 /// Reads an own property descriptor as a `PropDesc` for internal callers.
+#[optimize(size)]
 pub fn get_own_property_desc(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -854,6 +875,7 @@ fn data_desc(value: Value, flags: PropertyFlags) -> PropDesc {
     )
 }
 /// Reads an own descriptor of a non-proxy, non-host object at an atom key.
+#[optimize(size)]
 pub(crate) fn own_descriptor_atom(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -911,6 +933,7 @@ pub(crate) fn own_descriptor_atom(
     Ok(synthetic_own_desc(vm, id, header, atom))
 }
 /// Implements the `in` operator with dense elements and proxy support.
+#[optimize(size)]
 pub(crate) fn has_property_full(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

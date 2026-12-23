@@ -33,6 +33,7 @@ const IS_CONSTRUCTOR: u32 = 4;
 const BYTE_OFFSET: u32 = 5;
 
 /// Calls `Error.prepareStackTrace` on the first read of an error's stack.
+#[optimize(size)]
 pub(super) fn prepare(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -67,6 +68,7 @@ pub(super) fn prepare(
     Ok(Some(value))
 }
 
+#[optimize(size)]
 fn call_site_array(vm: &mut Vm, ctor_id: ObjectId, rows: Vec<FrameInfo>) -> R<Value> {
     with_roots(vm, |vm| {
         let proto = call_site_prototype(vm, ctor_id)?;
@@ -81,6 +83,7 @@ fn call_site_array(vm: &mut Vm, ctor_id: ObjectId, rows: Vec<FrameInfo>) -> R<Va
     })
 }
 
+#[optimize(size)]
 fn call_site_prototype(vm: &mut Vm, ctor_id: ObjectId) -> R<ObjectId> {
     let prototype_atom = hidden_slot_atom(vm, PROTOTYPE_SLOT);
     if let Some(proto) =
@@ -103,6 +106,7 @@ fn call_site_prototype(vm: &mut Vm, ctor_id: ObjectId) -> R<ObjectId> {
     Ok(proto)
 }
 
+#[optimize(size)]
 fn call_site_value(vm: &mut Vm, proto: ObjectId, row: FrameInfo) -> R<Value> {
     let name = row.name.map_or(Value::NULL, |name| sval(vm, &name));
     vm.root_temp(name);
@@ -132,6 +136,7 @@ fn call_site_value(vm: &mut Vm, proto: ObjectId, row: FrameInfo) -> R<Value> {
     Ok(site_value)
 }
 
+#[optimize(size)]
 fn receiver_fields(vm: &mut Vm, this: Value, method: &str) -> R<ObjectId> {
     let atom = hidden_slot_atom(vm, CALL_SITE_SLOT);
     let fields = this
@@ -158,6 +163,7 @@ enum MethodValue {
     ToString,
 }
 
+#[optimize(size)]
 fn method_result(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -179,6 +185,7 @@ fn method_result(
     }
 }
 
+#[optimize(size)]
 fn call_site_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, fields: ObjectId) -> R<Value> {
     let read = |index| element_value(vm, fields, index).unwrap_or(Value::UNDEFINED);
     let name_value = read(FUNCTION_NAME);
@@ -215,6 +222,7 @@ fn call_site_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, fields: ObjectId) -
 macro_rules! call_site_methods {
     ($($func:ident => $name:literal, $value:expr;)*) => {
         $(
+            #[optimize(size)]
             fn $func(
                 vm: &mut Vm,
                 host: &mut dyn HostHooks<Vm>,

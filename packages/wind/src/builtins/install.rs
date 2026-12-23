@@ -17,6 +17,7 @@ use super::{R, arg, fresh_object, with_roots};
 
 const GLOBAL_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 
+#[optimize(size)]
 pub(super) fn global_eval(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -32,6 +33,7 @@ pub(super) fn global_eval(
 }
 
 /// Compiles and runs a script while caller frames may still be active.
+#[optimize(size)]
 pub(super) fn evaluate_script_source(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -40,6 +42,7 @@ pub(super) fn evaluate_script_source(
     evaluate(vm, host, source, false)
 }
 
+#[optimize(size)]
 fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bool) -> R<Value> {
     vm.collect_if_due(host);
     let first = vm.chunks.mark();
@@ -78,6 +81,7 @@ fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bo
 
 /// Compiles a builtin written in JS when a page first needs it. Page code may have run by then,
 /// so the source must take every intrinsic it uses from its caller.
+#[optimize(size)]
 pub(super) fn evaluate_late_builtin(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -86,6 +90,7 @@ pub(super) fn evaluate_late_builtin(
     evaluate(vm, host, source, true)
 }
 
+#[optimize(size)]
 pub(crate) fn alloc_script_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
@@ -105,6 +110,7 @@ pub(crate) fn alloc_script_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     value
 }
 
+#[optimize(size)]
 pub(super) fn install_global_object(vm: &mut Vm, object_proto: ObjectId) {
     let id = fresh_object(
         vm,
@@ -121,6 +127,7 @@ pub(super) fn install_global_object(vm: &mut Vm, object_proto: ObjectId) {
     vm.declare_global(atom, value, true);
 }
 
+#[optimize(size)]
 fn sync_global_object_properties(vm: &mut Vm) {
     let Some(global) = vm.global_object else {
         return;
@@ -147,6 +154,7 @@ fn sync_global_object_properties(vm: &mut Vm) {
 }
 
 /// Installs the bootstrap and extended builtins and returns realm intrinsics.
+#[optimize(size)]
 pub fn install_bootstrap_realm(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -162,6 +170,7 @@ pub fn install_bootstrap_realm(
 }
 
 /// Installs all extended builtin namespaces on top of the bootstrap realm.
+#[optimize(size)]
 pub fn install_all(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

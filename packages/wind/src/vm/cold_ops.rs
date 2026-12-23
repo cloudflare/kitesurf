@@ -51,34 +51,43 @@ struct ExtArgs {
 }
 
 impl ExtArgs {
+    #[optimize(size)]
     fn reg0(self) -> u8 {
         self.arg0 as u8
     }
+    #[optimize(size)]
     fn b0(self) -> u8 {
         self.payload as u8
     }
+    #[optimize(size)]
     fn b1(self) -> u8 {
         (self.payload >> 8) as u8
     }
+    #[optimize(size)]
     fn b2(self) -> u8 {
         (self.payload >> 16) as u8
     }
+    #[optimize(size)]
     fn b3(self) -> u8 {
         (self.payload >> 24) as u8
     }
+    #[optimize(size)]
     fn atom16(self) -> u16 {
         (self.payload & 0xFFFF) as u16
     }
+    #[optimize(size)]
     fn atom_hi16(self) -> u16 {
         (self.payload >> 16) as u16
     }
 }
+#[optimize(size)]
 pub(super) fn error_outcome(vm: &mut Vm, instr_pc: u32, error: JsError) -> ExtOutcome {
     match exception::raise_error(vm, instr_pc, error) {
         OpResult::Caught => ExtOutcome::Caught,
         _ => ExtOutcome::Unhandled,
     }
 }
+#[optimize(size)]
 fn from_op_result(result: OpResult) -> ExtOutcome {
     match result {
         OpResult::Value(_) => ExtOutcome::Continue,
@@ -86,30 +95,37 @@ fn from_op_result(result: OpResult) -> ExtOutcome {
         OpResult::Unhandled => ExtOutcome::Unhandled,
     }
 }
+#[optimize(size)]
 pub(super) fn set_dest(vm: &mut Vm, dest: usize, value: Value) {
     if let Some(slot) = vm.regs.get_mut(dest) {
         *slot = value;
     }
 }
+#[optimize(size)]
 pub(super) fn read_reg(vm: &Vm, base: usize, index: u8) -> Value {
     vm.regs
         .get(base + usize::from(index))
         .copied()
         .unwrap_or(Value::UNDEFINED)
 }
+#[optimize(size)]
 fn write_reg(vm: &mut Vm, base: usize, index: u8, value: Value) {
     set_dest(vm, base + usize::from(index), value);
 }
+#[optimize(size)]
 fn put(vm: &mut Vm, base: usize, reg: u8, value: Value) -> ExtOutcome {
     set_dest(vm, base + usize::from(reg), value);
     ExtOutcome::Continue
 }
+#[optimize(size)]
 fn put_bool(vm: &mut Vm, base: usize, reg: u8, value: bool) -> ExtOutcome {
     put(vm, base, reg, bool_value(value))
 }
+#[optimize(size)]
 fn top_chunk(vm: &Vm) -> Option<ChunkId> {
     vm.frames.last().map(|frame| frame.chunk)
 }
+#[optimize(size)]
 fn chunk_atom(vm: &Vm, chunk: ChunkId, index: u16) -> Result<Atom, JsError> {
     vm.chunks
         .get(chunk)
@@ -117,6 +133,7 @@ fn chunk_atom(vm: &Vm, chunk: ChunkId, index: u16) -> Result<Atom, JsError> {
         .and_then(|body| body.atoms.get(usize::from(index)).copied())
         .ok_or_else(|| crate::error::error(ErrorKind::InternalError, "atom index out of range"))
 }
+#[optimize(size)]
 fn read_pair(vm: &Vm, base: usize, args: ExtArgs) -> (Value, Value) {
     (read_reg(vm, base, args.b0()), read_reg(vm, base, args.b1()))
 }
@@ -127,6 +144,7 @@ pub(super) enum Flow {
 }
 
 impl From<JsError> for Flow {
+    #[optimize(size)]
     fn from(error: JsError) -> Self {
         Flow::Error(error)
     }
@@ -134,20 +152,25 @@ impl From<JsError> for Flow {
 
 pub(super) type Step<T = ExtOutcome> = Result<T, Flow>;
 
+#[optimize(size)]
 fn unhandled<T>() -> Step<T> {
     Err(Flow::Outcome(ExtOutcome::Unhandled))
 }
+#[optimize(size)]
 fn pushed<T>() -> Step<T> {
     Err(Flow::Outcome(ExtOutcome::Pushed))
 }
+#[optimize(size)]
 fn chunk_or_unhandled(vm: &Vm) -> Step<ChunkId> {
     top_chunk(vm).ok_or(Flow::Outcome(ExtOutcome::Unhandled))
 }
+#[optimize(size)]
 fn atom_or_unhandled(vm: &Vm, index: u16) -> Step<Atom> {
     let chunk = chunk_or_unhandled(vm)?;
     Ok(chunk_atom(vm, chunk, index)?)
 }
 
+#[optimize(size)]
 fn template_object(
     vm: &mut Vm,
     chunk: ChunkId,
@@ -190,6 +213,7 @@ fn template_object(
     Ok(template_id)
 }
 
+#[optimize(size)]
 fn freeze_template_array(vm: &mut Vm, id: crate::value::ObjectId) {
     let header = vm.heap.header(id);
     if header.shape == crate::value::ShapeId::DICT
@@ -211,6 +235,7 @@ fn freeze_template_array(vm: &mut Vm, id: crate::value::ObjectId) {
 }
 
 #[rustfmt::skip]
+#[optimize(size)]
 fn holder_array_values(vm: &Vm, holder: Value) -> Vec<Value> {
     let Some(id) = holder.as_object() else { return Vec::new(); };
     let len = crate::builtins::array_len(vm, id);
@@ -221,6 +246,7 @@ fn holder_array_values(vm: &Vm, holder: Value) -> Vec<Value> {
 
 /// An `await` outside async functions has no frame to suspend, so it runs the queue until
 /// the promise settles. Without anything left to run, the value stays unknown.
+#[optimize(size)]
 fn await_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Value, JsError> {
     if !value.is_object() {
         return Ok(value);
@@ -253,6 +279,7 @@ pub(super) const UNHANDLED: i32 = i32::MAX;
 /// distance to the next instruction, or one of the two numbers above.
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn exec_ext(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -325,6 +352,7 @@ fn step_ext(
 /// Stays out of `exec_ext`, which would otherwise set up this large frame even for the few
 /// instructions that it handles itself.
 #[inline(never)]
+#[optimize(size)]
 fn run_ext_step(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -795,6 +823,7 @@ fn run_ext_inner(
     }
 }
 
+#[optimize(size)]
 fn delete_result(
     vm: &mut Vm,
     deleted: bool,
@@ -809,6 +838,7 @@ fn delete_result(
     put_bool(vm, base, reg, deleted)
 }
 
+#[optimize(size)]
 fn apply_result(vm: &mut Vm, result: OpResult, base: usize, dest: u8) -> ExtOutcome {
     match result {
         OpResult::Value(value) => {
@@ -820,6 +850,7 @@ fn apply_result(vm: &mut Vm, result: OpResult, base: usize, dest: u8) -> ExtOutc
     }
 }
 
+#[optimize(size)]
 fn set_proto(vm: &mut Vm, target: Value, proto: Value) -> Result<bool, JsError> {
     let Some(id) = target.as_object() else {
         return Err(property::type_error("not an object"));

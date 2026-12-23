@@ -4,6 +4,8 @@
 
 //! Kitesurf-native pure-Rust ECMAScript engine.
 
+#![feature(optimize_attribute)]
+
 pub mod atom;
 pub(crate) mod bigint;
 pub mod builtins;

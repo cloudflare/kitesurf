@@ -129,6 +129,7 @@ fn same_case(existing: &PicEntry, entry: &PicEntry) -> bool {
     existing.shape == entry.shape && entry_kind(existing) == entry_kind(entry)
 }
 
+#[optimize(size)]
 pub(super) fn add_pic_entry(
     vm: &mut Vm,
     chunk: ChunkId,
@@ -193,6 +194,7 @@ pub(super) fn add_pic_entry(
     next
 }
 
+#[optimize(size)]
 pub(super) fn describe_own_get(
     vm: &Vm,
     id: ObjectId,
@@ -218,6 +220,7 @@ pub(super) fn describe_own_get(
     }
 }
 
+#[optimize(size)]
 fn describe_get(
     vm: &mut Vm,
     id: ObjectId,
@@ -275,6 +278,7 @@ enum SetTry {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[optimize(size)]
 fn try_set_entry(
     vm: &mut Vm,
     kind: IcKind,
@@ -329,6 +333,7 @@ fn is_strict_frame(vm: &Vm) -> bool {
         .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT))
 }
 
+#[optimize(size)]
 fn populate_set_ic(
     vm: &mut Vm,
     chunk: ChunkId,
@@ -410,6 +415,7 @@ fn populate_set_ic(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[optimize(size)]
 fn prop_ic_common(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -478,6 +484,7 @@ pub(crate) fn read_prop_ic(
     )
 }
 
+#[optimize(size)]
 pub(crate) fn get_prop_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -499,6 +506,7 @@ pub(crate) fn get_prop_ic(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[optimize(size)]
 fn get_prop_ic_with(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -600,6 +608,7 @@ pub(super) fn set_elem_by_name(vm: &mut Vm, object: Value, key: Value, value: Va
 }
 
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn get_elem_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -625,6 +634,7 @@ pub(crate) fn get_elem_slow(
 /// Reads what `keyed::read` leaves alone: getters, exotic objects, primitives and keys that had to
 /// be converted. Plain objects never get here, so they do not pay for the check for a proxy.
 #[inline(never)]
+#[optimize(size)]
 fn read_element(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -654,6 +664,7 @@ fn is_proxy(vm: &Vm, object: Value) -> bool {
 /// The same for an assignment that `keyed::write` leaves alone. Those to arrays are among them,
 /// which grow or have holes.
 #[inline(never)]
+#[optimize(size)]
 fn write_element(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -676,6 +687,7 @@ fn write_element(
 }
 
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn set_elem_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -710,6 +722,7 @@ pub(crate) fn set_elem_slow(
 /// Assigns to an object of the embedder or to a proxy. The assignments to all other objects need
 /// none of this, and should not have to make room for it on the stack.
 #[inline(never)]
+#[optimize(size)]
 fn set_elsewhere(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

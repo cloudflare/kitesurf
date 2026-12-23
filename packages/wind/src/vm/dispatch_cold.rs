@@ -71,6 +71,7 @@ impl Pin {
     /// the loop does not have to.
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     pub(super) fn registers(vm: &mut Vm) -> *mut Value {
         let base = vm.top_reg_base();
         vm.regs.as_mut_ptr().wrapping_add(base)
@@ -492,6 +493,7 @@ fn compare_constant(op: BinaryConstOp, left: Value, right: Value) -> Option<bool
 }
 #[inline(never)]
 #[cold]
+#[optimize(size)]
 pub(super) fn binary_const_slow(
     vm: &mut Vm,
     host: Host<'_>,
@@ -579,6 +581,7 @@ pub(super) fn fast_read_upval(pin: Pin, vm: &Vm, index: usize) -> Option<Value> 
 /// has more variables than the frame says.
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn read_upval_slow(vm: &mut Vm, index: usize, pc: u32) -> Op {
     let frame = vm.frames.len() - 1;
     match super::upvalue::read_upval(vm, frame, index) {
@@ -609,6 +612,7 @@ pub(super) fn fast_write_upval(pin: Pin, vm: &mut Vm, index: usize, value: Value
 }
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn write_upval_slow(vm: &mut Vm, index: usize, value: Value, pc: u32) -> Op {
     let frame = vm.frames.len() - 1;
     if super::upvalue::write_upval(vm, frame, index, value) {
@@ -633,6 +637,7 @@ pub(super) fn compare_fast(op: Opcode, left: Value, right: Value) -> Option<bool
 }
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn cold_compare(
     vm: &mut Vm,
     host: Host<'_>,
@@ -707,6 +712,7 @@ impl BackEdges {
 
     /// Plans the next check, and returns how many jumps there were. Without a budget of steps
     /// `left` is zero here, but the last steps of a budget are all checked.
+    #[optimize(size)]
     pub(super) fn advance(&mut self, left: u32) -> u32 {
         let count = self.next_check.wrapping_sub(left);
         let next = count.wrapping_add(BACK_EDGES_PER_CHECK).min(self.threshold);
@@ -726,6 +732,7 @@ pub(super) enum BackwardOutcome {
 }
 /// Collects, and returns whether the registers have moved. An embedder first writes back what it
 /// has cached, which can call a setter of the page, and its frames need registers as well.
+#[optimize(size)]
 fn collect_moves_registers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> bool {
     let before = vm.regs.as_ptr();
     let _ = vm.collect_due(host);
@@ -733,6 +740,7 @@ fn collect_moves_registers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> bool {
 }
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn backward_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

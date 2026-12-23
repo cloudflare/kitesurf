@@ -18,6 +18,7 @@ use crate::parser::PError as JsError;
 use crate::tuning;
 use crate::value::Value;
 
+#[optimize(size)]
 pub(crate) fn instruction_words(word: u32) -> usize {
     match decode_op(word) {
         Opcode::CompileLazy
@@ -41,6 +42,7 @@ pub(crate) fn instruction_words(word: u32) -> usize {
     }
 }
 
+#[optimize(size)]
 fn fuse_op(word: u32, next: u32) -> Option<Opcode> {
     let fused = match decode_op(word) {
         Opcode::AddIntImm => Opcode::AddIntImmJmp,
@@ -50,6 +52,7 @@ fn fuse_op(word: u32, next: u32) -> Option<Opcode> {
     (decode_op(next) == Opcode::Jmp).then_some(fused)
 }
 
+#[optimize(size)]
 fn ext_jumps(raw: u8) -> bool {
     matches!(
         ExtOp::from_byte(raw),
@@ -65,6 +68,7 @@ fn ext_jumps(raw: u8) -> bool {
     )
 }
 
+#[optimize(size)]
 pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, targets: &mut Vec<bool>) {
     let len = body.code.len();
     if len < 2 {
@@ -127,11 +131,13 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, targets: &mut Vec<boo
     }
 }
 
+#[optimize(size)]
 fn invalid(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
 }
 
 #[inline]
+#[optimize(size)]
 fn check_reg(reg: u8, max_regs: u16) -> Result<(), JsError> {
     if u16::from(reg) < max_regs {
         return Ok(());
@@ -140,6 +146,7 @@ fn check_reg(reg: u8, max_regs: u16) -> Result<(), JsError> {
 }
 
 #[inline]
+#[optimize(size)]
 fn check_reg2(a: u8, b: u8, max_regs: u16) -> Result<(), JsError> {
     if u16::from(a) < max_regs && u16::from(b) < max_regs {
         return Ok(());
@@ -148,6 +155,7 @@ fn check_reg2(a: u8, b: u8, max_regs: u16) -> Result<(), JsError> {
 }
 
 #[inline]
+#[optimize(size)]
 fn check_reg3(a: u8, b: u8, c: u8, max_regs: u16) -> Result<(), JsError> {
     if u16::from(a) < max_regs && u16::from(b) < max_regs && u16::from(c) < max_regs {
         return Ok(());
@@ -157,6 +165,7 @@ fn check_reg3(a: u8, b: u8, c: u8, max_regs: u16) -> Result<(), JsError> {
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn reg_oob_error(regs: &[u8], max_regs: u16) -> JsError {
     let reg = regs
         .iter()
@@ -169,6 +178,7 @@ fn reg_oob_error(regs: &[u8], max_regs: u16) -> JsError {
 }
 
 #[inline]
+#[optimize(size)]
 fn check_window(base: u8, count: u16, max_regs: u16) -> Result<(), JsError> {
     let end = usize::from(base) + usize::from(count);
     if end <= usize::from(max_regs) && end <= 256 {
@@ -179,11 +189,13 @@ fn check_window(base: u8, count: u16, max_regs: u16) -> Result<(), JsError> {
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn window_oob_error(base: u8, count: u16) -> JsError {
     invalid(format!("register window r{base}..+{count} out of bounds"))
 }
 
 #[inline]
+#[optimize(size)]
 fn check_index(idx: u32, len: usize, what: &str) -> Result<(), JsError> {
     if (idx as usize) < len {
         return Ok(());
@@ -193,11 +205,13 @@ fn check_index(idx: u32, len: usize, what: &str) -> Result<(), JsError> {
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn index_oob_error(idx: u32, what: &str) -> JsError {
     invalid(format!("{what} index {idx} out of bounds"))
 }
 
 #[inline]
+#[optimize(size)]
 fn second_word(body: &ChunkBody, pc: usize, missing: &str) -> Result<u32, JsError> {
     body.code
         .get(pc + 1)
@@ -205,6 +219,7 @@ fn second_word(body: &ChunkBody, pc: usize, missing: &str) -> Result<u32, JsErro
         .ok_or_else(|| invalid(missing))
 }
 
+#[optimize(size)]
 fn verify_ext(
     body: &ChunkBody,
     word: u32,
@@ -423,12 +438,14 @@ fn verify_ext(
     Ok(())
 }
 
+#[optimize(size)]
 pub(crate) fn sign_extend_24(value: u32) -> i64 {
     let raw = (value & 0x00FF_FFFF) as i32;
     i64::from((raw << 8) >> 8)
 }
 
 /// Returns the target word of a jump instruction, or None when it does not jump.
+#[optimize(size)]
 pub(crate) fn jump_target(code: &[u32], pc: usize, word: u32) -> Option<i64> {
     let offset = match decode_op(word) {
         Opcode::Jmp => 1 + i64::from(decode_sjx(word)),
@@ -458,6 +475,7 @@ pub(crate) fn jump_target(code: &[u32], pc: usize, word: u32) -> Option<i64> {
 }
 
 #[inline]
+#[optimize(size)]
 fn verify_instruction(
     body: &ChunkBody,
     pc: usize,
@@ -649,6 +667,7 @@ fn verify_instruction(
 
 /// The interpreter reads one of the constants and then one of the jumps without another check.
 /// The jumps are ordinary instructions, whose targets are checked like those of all others.
+#[optimize(size)]
 fn verify_switch(body: &ChunkBody, pc: usize, slots: usize) -> Result<(), JsError> {
     let cases = body.code.get(pc + 1).and_then(|&first| {
         let first = first as usize;
@@ -666,16 +685,19 @@ fn verify_switch(body: &ChunkBody, pc: usize, slots: usize) -> Result<(), JsErro
 
 /// The interpreter takes equal bits for equal values, which is wrong for NaN. It also does not
 /// compare the integer 0 with a constant that has other bits, although -0 would be equal to it.
+#[optimize(size)]
 fn is_strict_key(constant: Value) -> bool {
     strict_key(constant) == Some(constant)
 }
 
 /// Verifies one compiled chunk's registers, indices, jumps, and handler ranges.
+#[optimize(size)]
 pub fn verify_chunk(body: &ChunkBody) -> Result<(), CoreError> {
     verify_chunk_inner(body).map_err(JsError::into_inner)
 }
 
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     if body.max_regs == 0 {
         return Err(invalid(format!(

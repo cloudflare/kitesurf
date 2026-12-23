@@ -21,24 +21,29 @@ use super::global_declarations;
 use super::{ExtArgs, Step, put, read_reg, set_dest, unhandled, with_env};
 
 #[rustfmt::skip]
+#[optimize(size)]
 fn chunk_named(vm: &Vm, chunk: ChunkId, name: &str) -> bool {
     vm.chunks.get(chunk).and_then(|e| e.as_resident()).is_some_and(|b| vm.atoms.resolve(b.name) == Some(name))
 }
 const LEXICAL_MARKER_BIT: u32 = 0x4000_0000;
 const GLOBAL_VAR_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::ENUMERABLE);
 
+#[optimize(size)]
 fn lexical_marker(atom: Atom) -> Atom {
     Atom::from_symbol(SymbolId(atom.0 | LEXICAL_MARKER_BIT))
 }
 
+#[optimize(size)]
 pub(super) fn is_lexical_global(vm: &Vm, atom: Atom) -> bool {
     vm.global_index.contains_key(&lexical_marker(atom))
 }
 
+#[optimize(size)]
 fn global_name(vm: &Vm, atom: Atom) -> String {
     vm.atoms.resolve(atom).unwrap_or("<global>").to_owned()
 }
 
+#[optimize(size)]
 pub(crate) fn tdz_error(vm: &Vm, atom: Atom) -> JsError {
     let name = global_name(vm, atom);
     JsError::new(
@@ -47,6 +52,7 @@ pub(crate) fn tdz_error(vm: &Vm, atom: Atom) -> JsError {
     )
 }
 
+#[optimize(size)]
 fn not_defined_error(vm: &Vm, atom: Atom) -> JsError {
     let name = global_name(vm, atom);
     JsError::new(ErrorKind::ReferenceError, format!("{name} is not defined"))
@@ -58,6 +64,7 @@ pub(crate) enum GlobalLookup {
     Missing,
 }
 
+#[optimize(size)]
 pub(crate) fn lookup_global(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -89,10 +96,12 @@ pub(crate) fn lookup_global(
     Ok(GlobalLookup::Missing)
 }
 
+#[optimize(size)]
 pub(crate) fn is_global_object(vm: &Vm, value: Value) -> bool {
     matches!((value.as_object(), vm.global_object), (Some(id), Some(global)) if id == global)
 }
 
+#[optimize(size)]
 pub(super) fn already_declared(vm: &Vm, atom: Atom) -> JsError {
     let name = global_name(vm, atom);
     JsError::new(
@@ -102,6 +111,7 @@ pub(super) fn already_declared(vm: &Vm, atom: Atom) -> JsError {
 }
 /// Whether `atom` is a global `const` that has its value. The write that gives it one looks like
 /// any other, so only the ones after it can be told to be wrong.
+#[optimize(size)]
 pub(super) fn is_constant_global(vm: &Vm, atom: Atom) -> bool {
     let marker = vm.global_binding(lexical_marker(atom));
     marker.is_some_and(|marker| marker.value == Value::TRUE)
@@ -112,6 +122,7 @@ pub(super) fn is_constant_global(vm: &Vm, atom: Atom) -> bool {
 
 /// Creates a global lexical binding. `global_declarations::check` has found no conflict.
 /// The marker of a `const` is true, for scripts that were compiled without seeing it.
+#[optimize(size)]
 pub(crate) fn declare_global_lexical(vm: &mut Vm, atom: Atom, constant: bool) {
     let marker = lexical_marker(atom);
     let new = vm.global_binding(marker).is_none();
@@ -131,6 +142,7 @@ pub(crate) fn declare_global_lexical(vm: &mut Vm, atom: Atom, constant: bool) {
 }
 
 /// Creates a global `var` or function that `global_declarations::check` has allowed.
+#[optimize(size)]
 pub(crate) fn declare_global_var(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -181,6 +193,7 @@ pub(crate) fn declare_global_var(
 }
 /// Stores in a global `let`, `const` or class. Other scripts can name it as well, and only here
 /// do they find out that it is constant or that its own script has not initialized it yet.
+#[optimize(size)]
 fn assign_lexical(vm: &mut Vm, atom: Atom, value: Value) -> Result<bool, JsError> {
     if vm
         .global_binding(atom)
@@ -198,6 +211,7 @@ fn assign_lexical(vm: &mut Vm, atom: Atom, value: Value) -> Result<bool, JsError
     Ok(true)
 }
 #[rustfmt::skip]
+#[optimize(size)]
 pub(crate) fn assign_global_identifier(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom, value: Value, strict: bool) -> Result<bool, JsError> {
     if is_lexical_global(vm, atom) { return assign_lexical(vm, atom, value); }
     if vm.is_hidden_global_atom(atom) && vm.hidden_globals_allowed() {
@@ -223,12 +237,14 @@ pub(crate) fn assign_global_identifier(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
     Ok(written)
 }
 #[rustfmt::skip]
+#[optimize(size)]
 pub(crate) fn sync_global_write(vm: &mut Vm, atom: Atom, value: Value) {
     if vm.is_hidden_global_atom(atom) && !vm.hidden_globals_allowed() { return; }
     if !is_lexical_global(vm, atom) { cache_global_write(vm, atom, value); }
 }
 /// Follows a `defineProperty` on the global object. A plain write reports its value, but this can
 /// also turn the property into a getter, which every read of the name has to call.
+#[optimize(size)]
 pub(crate) fn sync_global_definition(vm: &mut Vm, id: crate::value::ObjectId, atom: Atom) {
     // A proxy decides for itself what a definition does, and it has no properties to read back.
     let global = vm.global_object == Some(id) && vm.heap.kind_of(id) != ObjectKind::Proxy;
@@ -242,6 +258,7 @@ pub(crate) fn sync_global_definition(vm: &mut Vm, id: crate::value::ObjectId, at
 }
 /// Keeps a binding for a written global, except when the value went to the page's window or to a
 /// setter. A read then has to ask again, because either can answer with something else.
+#[optimize(size)]
 fn cache_global_write(vm: &mut Vm, atom: Atom, value: Value) {
     // A write can end on the page's window, or in a setter that the global inherits.
     let clear = vm.global_object.is_some_and(|global| {
@@ -257,10 +274,12 @@ fn cache_global_write(vm: &mut Vm, atom: Atom, value: Value) {
     }
 }
 #[rustfmt::skip]
+#[optimize(size)]
 pub(crate) fn clear_global_identifier(vm: &mut Vm, atom: Atom) {
     if is_lexical_global(vm, atom) { return; }
     vm.remove_binding(atom);
 }
+#[optimize(size)]
 fn is_intrinsic_eval(vm: &Vm, value: Value) -> bool {
     let Some(id) = value.as_object() else {
         return false;
@@ -275,6 +294,7 @@ fn is_intrinsic_eval(vm: &Vm, value: Value) -> bool {
 }
 
 /// Checks the names that sloppy eval code adds to the globals and creates its functions.
+#[optimize(size)]
 fn declare_eval_functions(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -311,6 +331,7 @@ fn declare_eval_functions(
 
 /// Runs code passed to `eval` under another name. Its `let`, `const` and strict `var` bindings
 /// belong to the code itself, and only sloppy `var` and functions become globals.
+#[optimize(size)]
 pub(crate) fn indirect_eval(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -359,6 +380,7 @@ pub(crate) fn indirect_eval(
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn compile_eval_program(
     program: &mut Program,
     vm: &mut Vm,
@@ -411,6 +433,7 @@ fn compile_eval_program(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
+#[optimize(size)]
 fn prepare_direct_eval(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -487,6 +510,7 @@ fn prepare_direct_eval(
     Ok((closure, read_reg(vm, frame.reg_base as usize, 0)))
 }
 
+#[optimize(size)]
 pub(super) fn direct_eval(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
