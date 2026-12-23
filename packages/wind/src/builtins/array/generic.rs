@@ -698,7 +698,9 @@ pub(super) fn species_info(
     }
     let constructor_atom = Atom::CONSTRUCTOR;
     let mut ctor = get_property(vm, host, original, constructor_atom)?;
-    if is_foreign_array_constructor(vm, host, ctor) {
+    if is_foreign_array_constructor(vm, host, ctor)
+        || (is_construct_call(vm, ctor, super::array_ctor) && array_species_is_default(vm))
+    {
         return Ok(Species::Array);
     }
     if ctor.is_object() {
@@ -722,54 +724,51 @@ fn is_foreign_array_constructor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value
     header.kind == ObjectKind::Host && host.host_is_array_constructor(vm, header.host_handle())
 }
 
-/// Replaces per-call lookups of `constructor`, `Symbol.species`, and `Symbol.isConcatSpreadable`
-/// with one epoch check of the cached plain-array protocol.
+/// Returns whether `Array.prototype.constructor` and `Array[Symbol.species]` are unchanged.
+/// Tests the epoch-cached bit in `vm.array_iteration`; writes to either holder clear it.
 #[inline]
-pub(super) fn array_protocol_intact(vm: &mut Vm) -> bool {
-    let Some(array_proto) = vm.intrinsics.array_proto else {
-        return false;
-    };
-    if crate::vm::name_lists::is_plain_array_proto(vm, array_proto) {
-        return true;
-    }
-    check_array_protocol(vm, array_proto)
+pub(crate) fn array_species_is_default(vm: &mut Vm) -> bool {
+    crate::vm::array_species_intact(vm)
 }
 
-#[inline(never)]
-fn check_array_protocol(vm: &mut Vm, array_proto: ObjectId) -> bool {
-    let Some(object_proto) = vm.intrinsics.object_proto else {
-        return false;
-    };
-    if vm.heap.proto_of(array_proto) != Some(object_proto)
-        || vm.heap.proto_of(object_proto).is_some()
-    {
-        return false;
-    }
+/// Returns whether default array species and `Symbol.isConcatSpreadable` are unchanged.
+/// Tracked separately so prototype or spreadable edits leave species fast paths intact.
+#[inline]
+pub(super) fn array_concat_is_default(vm: &mut Vm) -> bool {
+    crate::vm::array_concat_intact(vm)
+}
+
+/// Computes the species and concat integrity bits for `vm.array_iteration` on epoch miss.
+/// Returns the intrinsic `Array` constructor when found so the caller keeps it watched.
+pub(crate) fn check_array_protocol_flags(vm: &Vm, array_proto: ObjectId) -> (u8, Option<ObjectId>) {
     let Some(ctor) = own_entry(vm, array_proto, Atom::CONSTRUCTOR) else {
-        return false;
+        return (0, None);
     };
     if ctor.flags.is_accessor() || !is_construct_call(vm, ctor.value, super::array_ctor) {
-        return false;
+        return (0, None);
     }
     let Some(ctor_id) = ctor.value.as_object() else {
-        return false;
+        return (0, None);
     };
     let Some(species) = own_entry(vm, ctor_id, Atom::from_symbol(SYMBOL_SPECIES)) else {
-        return false;
+        return (0, Some(ctor_id));
     };
     if !species.flags.is_accessor()
         || !is_construct_call(vm, species.value, super::array_species_getter)
     {
-        return false;
+        return (0, Some(ctor_id));
     }
+    let mut flags = crate::vm::ARRAY_SPECIES_INTACT;
     let spreadable = Atom::from_symbol(super::SYMBOL_CONCAT_SPREADABLE);
-    if own_entry(vm, array_proto, spreadable).is_some()
-        || own_entry(vm, object_proto, spreadable).is_some()
+    if let Some(object_proto) = vm.intrinsics.object_proto
+        && vm.heap.proto_of(array_proto) == Some(object_proto)
+        && vm.heap.proto_of(object_proto).is_none()
+        && own_entry(vm, array_proto, spreadable).is_none()
+        && own_entry(vm, object_proto, spreadable).is_none()
     {
-        return false;
+        flags |= crate::vm::ARRAY_CONCAT_INTACT;
     }
-    crate::vm::name_lists::remember_plain_array_proto(vm, array_proto, ctor_id);
-    true
+    (flags, Some(ctor_id))
 }
 
 /// Whether `original` is an array that inherits its constructor, and that is still `Array`.
@@ -782,7 +781,7 @@ pub(crate) fn makes_plain_arrays(vm: &mut Vm, original: Value) -> bool {
     header.kind == ObjectKind::Array
         && header.shape == ShapeId::DENSE_ARRAY
         && header.proto == vm.intrinsics.array_proto
-        && array_protocol_intact(vm)
+        && array_species_is_default(vm)
 }
 
 /// Constructs the custom species object when [`Species::Constructor`] is used,
@@ -843,3 +842,6 @@ pub(super) fn array_from_args(vm: &mut Vm, args: &[Value], proto: Option<ObjectI
     }
     make_array_owned_proto(vm, args.to_vec(), proto)
 }
+
+#[cfg(test)]
+mod species_tests;

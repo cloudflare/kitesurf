@@ -120,6 +120,8 @@ fn open_map(vm: &mut Vm, id: ObjectId, header: ObjHeader, regs: BuiltinIter) -> 
 
 pub(super) const ARRAY_INTACT: u8 = 1;
 pub(super) const MAP_INTACT: u8 = 2;
+pub(crate) const ARRAY_SPECIES_INTACT: u8 = 4;
+pub(crate) const ARRAY_CONCAT_INTACT: u8 = 8;
 
 /// Cached epoch and bitmask for unchanged built-in array and map iteration prototypes.
 /// Any write to a watched prototype bumps the epoch and invalidates this entry.
@@ -188,6 +190,16 @@ fn map_is_intact(vm: &mut Vm) -> bool {
     iteration_flags(vm) & MAP_INTACT != 0
 }
 
+#[inline]
+pub(crate) fn array_species_intact(vm: &mut Vm) -> bool {
+    iteration_flags(vm) & ARRAY_SPECIES_INTACT != 0
+}
+
+#[inline]
+pub(crate) fn array_concat_intact(vm: &mut Vm) -> bool {
+    iteration_flags(vm) & ARRAY_CONCAT_INTACT != 0
+}
+
 #[inline(never)]
 fn check(vm: &mut Vm) -> u8 {
     let (Some(arrays), Some(array_iter)) = (
@@ -204,7 +216,16 @@ fn check(vm: &mut Vm) -> u8 {
     if creates_map_iterators(vm) && inherits_no_return(vm, map_iter) {
         flags |= MAP_INTACT;
     }
-    ic::watch(vm, arrays, Some(arrays));
+    let (species_flags, array_ctor) = array::check_array_protocol_flags(vm, arrays);
+    flags |= species_flags;
+    if species_flags & ARRAY_CONCAT_INTACT != 0 {
+        ic::watch(vm, arrays, None);
+    } else {
+        ic::watch(vm, arrays, Some(arrays));
+    }
+    if let Some(ctor) = array_ctor {
+        ic::watch(vm, ctor, Some(ctor));
+    }
     ic::watch(vm, array_iter, None);
     if let Some(map_proto) = vm.intrinsics.map_proto {
         ic::watch(vm, map_proto, Some(map_proto));

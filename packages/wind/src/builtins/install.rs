@@ -163,6 +163,8 @@ pub fn install_bootstrap_realm(
     crate::vm::mark_shortcuts(vm);
     vm.chunks.mark_builtins();
     vm.installing_builtins = false;
+    vm.intrinsics = intrinsics;
+    let _ = super::array::array_species_is_default(vm);
     Ok(intrinsics)
 }
 

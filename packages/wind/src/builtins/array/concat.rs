@@ -17,7 +17,7 @@ use crate::value::{ShapeId, Value};
 use crate::vm::{Vm, new_array, plain_object};
 
 use super::SYMBOL_CONCAT_SPREADABLE;
-use super::generic::array_protocol_intact;
+use super::generic::{array_concat_is_default, array_species_is_default};
 
 const SPREADABLE: Atom = Atom::from_symbol(SYMBOL_CONCAT_SPREADABLE);
 
@@ -31,7 +31,7 @@ enum Part<'a> {
 /// Joins `this` and `args`, or returns `None` when one of them is unusual. The caller keeps
 /// them alive, and with them every element of the result.
 pub(super) fn concat_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R<Value>> {
-    if !this.is_object() || !array_protocol_intact(vm) {
+    if !this.is_object() || !array_concat_is_default(vm) {
         return None;
     }
     if let [other] = args
@@ -147,7 +147,7 @@ pub(super) fn slice_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R<
     if header.kind != ObjectKind::Array
         || header.shape != ShapeId::DENSE_ARRAY
         || header.proto != vm.intrinsics.array_proto
-        || !array_protocol_intact(vm)
+        || !array_species_is_default(vm)
     {
         return None;
     }
