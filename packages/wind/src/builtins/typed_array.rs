@@ -603,7 +603,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     define_getter(vm, ta_proto, "buffer", ta_buffer);
     define_getter(vm, ta_proto, "byteLength", ta_byte_length);
     define_getter(vm, ta_proto, "byteOffset", ta_byte_offset);
-    define_getter(vm, ta_proto, "length", ta_length);
+    let length_getter = define_getter(vm, ta_proto, "length", ta_length);
     install_getter_atom(
         vm,
         ta_proto,
@@ -714,6 +714,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     intrinsics.array_buffer_proto = Some(ab_proto);
     intrinsics.shared_array_buffer_proto = Some(sab_proto);
     intrinsics.typed_array_proto = Some(ta_proto);
+    intrinsics.typed_array_length_getter = length_getter.as_object();
     intrinsics.typed_array_protos = protos;
     intrinsics.typed_array_ctors = ctors;
     intrinsics.uint8_array_proto = protos[Kind::Uint8.code() as usize];

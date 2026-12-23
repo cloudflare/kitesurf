@@ -86,6 +86,7 @@ pub struct Intrinsics {
     pub array_buffer_ctor: Option<ObjectId>,
     pub shared_array_buffer_ctor: Option<ObjectId>,
     pub typed_array_proto: Option<ObjectId>,
+    pub typed_array_length_getter: Option<ObjectId>,
     pub typed_array_protos: [Option<ObjectId>; 12],
     pub typed_array_ctors: [Option<ObjectId>; 12],
     pub uint8_array_proto: Option<ObjectId>,

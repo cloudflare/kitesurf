@@ -482,12 +482,71 @@ fn view_dictionary(vm: &mut Vm, view: RawView, cache: &InlineCache, id: ObjectId
     }
 }
 
-/// Every typed array has its length in its view, wherever it inherits the `length` accessor
-/// from. Callers have checked its shape, which would show a property of that name.
+/// Every typed array has its length in its view when its lookup reaches the original getter.
+/// Callers have checked its shape, which would show a property of that name.
 #[inline(never)]
 fn typed_length(vm: &Vm, id: ObjectId) -> Option<Value> {
     let view = typed_view(vm, id)?;
-    (view.kind != crate::realm::TYPED_DATA_VIEW).then(|| Value::from_u32(view.length))
+    let header = vm.heap.header(id);
+    if view.kind == crate::realm::TYPED_DATA_VIEW
+        || !proto_cache::typed_length_valid(vm, header.proto)
+    {
+        return None;
+    }
+    let oob = header.flags & crate::builtins::typed_array::view::VIEW_OOB != 0;
+    let detached = view.buffer.is_some_and(|buffer| {
+        vm.heap.kind_of(buffer) == ObjectKind::ArrayBuffer
+            && vm
+                .heap
+                .array_buffers
+                .get_raw(vm.heap.header(buffer).payload as u32)
+                .is_some_and(|data| data.detached)
+    });
+    Some(if oob || detached {
+        Value::ZERO
+    } else {
+        Value::from_u32(view.length)
+    })
+}
+
+/// Whether `id` inherits `length` from the original getter on `%TypedArray%.prototype`.
+/// Any own property before that object, or a replacement getter, keeps the fast path away.
+pub(super) fn typed_length_fill(vm: &mut Vm, id: ObjectId) -> bool {
+    let Some(ta_proto) = vm.intrinsics.typed_array_proto else {
+        return false;
+    };
+    let Some(original) = vm.intrinsics.typed_array_length_getter else {
+        return false;
+    };
+    let Some(start) = vm.heap.header(id).proto else {
+        return false;
+    };
+    let mut current = start;
+    loop {
+        let header = vm.heap.header(current);
+        if matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy)
+            || header.shape == ShapeId::PROXY
+        {
+            return false;
+        }
+        let own = crate::vm::property::own_private(vm, current, Atom::LENGTH);
+        if current == ta_proto {
+            let valid = own.is_some_and(|(flags, getter, _)| {
+                flags.is_accessor() && getter.as_object() == Some(original)
+            });
+            if valid {
+                proto_cache::remember_typed_length(vm, start, ta_proto);
+            }
+            return valid;
+        }
+        if own.is_some() {
+            return false;
+        }
+        let Some(next) = header.proto else {
+            return false;
+        };
+        current = next;
+    }
 }
 
 /// Reads what the cell of the object says little about. One call for all of these keeps the

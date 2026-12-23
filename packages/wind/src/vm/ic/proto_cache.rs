@@ -24,6 +24,7 @@ const ENTRIES: usize = 1 << INDEX_BITS;
 const ACCESSORS: usize = ENTRIES / 4;
 const GETTERS: usize = 256;
 pub(crate) const GETTER_SLOTS: u32 = GETTERS as u32;
+const TYPED_LENGTHS: usize = 256;
 const INDEX_CHAINS: usize = 4;
 /// Stands for "not in the first prototype's shape"; no object can ever have this shape.
 /// The reserved shapes would not do, because a prototype can be a dictionary or empty.
@@ -58,6 +59,16 @@ impl GetterEntry {
         own: false,
         above: false,
     };
+}
+
+#[derive(Clone, Copy)]
+struct TypedLengthEntry {
+    proto: u32,
+    epoch: u32,
+}
+
+impl TypedLengthEntry {
+    const EMPTY: Self = Self { proto: 0, epoch: 0 };
 }
 
 #[derive(Clone, Copy)]
@@ -173,6 +184,7 @@ pub(crate) struct ProtoCache {
     places: Box<[Place; ENTRIES]>,
     indices: [Indices; INDEX_CHAINS],
     getters: Box<[GetterEntry; GETTERS]>,
+    typed_lengths: Box<[TypedLengthEntry; TYPED_LENGTHS]>,
     getter_misses: u64,
 }
 
@@ -185,6 +197,7 @@ impl ProtoCache {
             places: Box::new([Place::EMPTY; ENTRIES]),
             indices: [Indices::EMPTY; INDEX_CHAINS],
             getters: Box::new([GetterEntry::EMPTY; GETTERS]),
+            typed_lengths: Box::new([TypedLengthEntry::EMPTY; TYPED_LENGTHS]),
             getter_misses: 0,
         }
     }
@@ -196,6 +209,7 @@ impl ProtoCache {
         self.places.fill(Place::EMPTY);
         self.indices.fill(Indices::EMPTY);
         self.getters.fill(GetterEntry::EMPTY);
+        self.typed_lengths.fill(TypedLengthEntry::EMPTY);
         self.getter_misses = 0;
     }
 
@@ -216,6 +230,7 @@ impl Clone for ProtoCache {
             places: self.places.clone(),
             indices: self.indices,
             getters: Box::new([GetterEntry::EMPTY; GETTERS]),
+            typed_lengths: self.typed_lengths.clone(),
             getter_misses: 0,
         }
     }
@@ -711,6 +726,41 @@ fn resolve(vm: &Vm, start: ObjectId, atom: Atom) -> Option<(Option<ObjectId>, Fo
     // Code asks all the time for properties that only some objects have. This answer depends on
     // the whole chain, because the property can appear on any object of it.
     Some((None, Found::Data(Value::UNDEFINED)))
+}
+
+/// Records that `proto` inherits `length` from the original getter at the current epoch.
+/// The whole chain up to `owner` is watched so any mutation invalidates this entry.
+pub(crate) fn remember_typed_length(vm: &mut Vm, proto: ObjectId, owner: ObjectId) {
+    watch(vm, proto, Some(owner));
+    let entry = TypedLengthEntry {
+        proto: proto.raw(),
+        epoch: vm.heap.shapes.global_proto_epoch() as u32,
+    };
+    let index = index_of(proto.raw(), Atom::LENGTH) % TYPED_LENGTHS;
+    let entries = &mut vm.proto_cache.typed_lengths;
+    for slot in [index, index ^ 1] {
+        if entries[slot].proto == proto.raw() || entries[slot].proto == 0 {
+            entries[slot] = entry;
+            return;
+        }
+    }
+    entries[index ^ 1] = entries[index];
+    entries[index] = entry;
+}
+
+/// Whether `proto` was remembered at the current prototype epoch.
+/// A changed prototype or watched property bumps the epoch and misses here.
+#[inline(always)]
+pub(crate) fn typed_length_valid(vm: &Vm, proto: Option<ObjectId>) -> bool {
+    let Some(proto) = proto else {
+        return false;
+    };
+    let index = index_of(proto.raw(), Atom::LENGTH) % TYPED_LENGTHS;
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    [index, index ^ 1].into_iter().any(|slot| {
+        let entry = vm.proto_cache.typed_lengths[slot];
+        entry.proto == proto.raw() && entry.epoch == epoch
+    })
 }
 
 /// Writes to a marked object leave the fast path and bump its epoch, which is what makes the

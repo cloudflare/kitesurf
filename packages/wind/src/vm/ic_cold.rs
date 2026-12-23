@@ -211,7 +211,10 @@ fn describe_get(
         let aux = pack_kind(IcKind::ArrayLength);
         return Some(make_entry(header.shape, 0, aux));
     }
-    if atom == Atom::LENGTH && header.shape != ShapeId::DICT && property::is_integer_indexed(vm, id)
+    if atom == Atom::LENGTH
+        && header.shape == ShapeId::EMPTY
+        && property::is_integer_indexed(vm, id)
+        && super::ic::typed_length_fill(vm, id)
     {
         let aux = pack_kind(IcKind::TypedLength);
         return Some(make_entry(header.shape, 0, aux));

@@ -258,9 +258,9 @@ pub(super) fn dict_proto(vm: &mut Vm, parent: Option<ObjectId>) -> ObjectId {
     id
 }
 /// Defines a getter accessor on a dictionary-mode prototype.
-pub(super) fn define_getter(vm: &mut Vm, obj: ObjectId, name: &str, func: NativeFnPtr) {
+pub(super) fn define_getter(vm: &mut Vm, obj: ObjectId, name: &str, func: NativeFnPtr) -> Value {
     let atom = vm.atoms.intern(name);
-    install_getter_atom(vm, obj, atom, &format!("get {name}"), func);
+    install_getter_atom(vm, obj, atom, &format!("get {name}"), func)
 }
 /// Defines a getter accessor under an explicit atom and function display name.
 pub(super) fn install_getter_atom(
@@ -269,7 +269,7 @@ pub(super) fn install_getter_atom(
     atom: Atom,
     display: &str,
     func: NativeFnPtr,
-) {
+) -> Value {
     let native = vm.register_native(atom, func);
     set_function_meta(vm, native, display, 0);
     let header = vm.heap.header(obj);
@@ -277,6 +277,7 @@ pub(super) fn install_getter_atom(
         let flags = PropertyFlags::CONFIGURABLE.union(PropertyFlags::ACCESSOR);
         dict.insert(atom, flags, native, Value::UNDEFINED);
     }
+    native
 }
 
 /// Registers a non-constructor method with an explicit spec `length`.

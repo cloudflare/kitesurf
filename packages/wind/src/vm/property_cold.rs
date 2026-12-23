@@ -463,6 +463,7 @@ pub(super) fn get_on_object(
     if header.kind == ObjectKind::TypedArray
         && atom == Atom::LENGTH
         && typed_view(vm, id).is_some_and(|view| view.kind != crate::realm::TYPED_DATA_VIEW)
+        && super::ic::typed_length_fill(vm, id)
     {
         crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
         let length = typed_view(vm, id).map_or(0, |view| view.length);

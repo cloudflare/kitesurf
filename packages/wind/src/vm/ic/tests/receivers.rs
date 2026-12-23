@@ -241,3 +241,70 @@ fn number_prototype_methods_stay_fast_and_track_changes() {
         "1.00,1.50,NaN,Infinity,0.00|c2|undefined|number:3|obj,1.25,obj2"
     );
 }
+
+#[test]
+fn typed_array_length_cache_checks_the_prototype_and_bounds() {
+    let cases = [
+        (
+            "return Object.setPrototypeOf(new Uint8Array(4), { length: 7 })",
+            "7|7|4",
+        ),
+        (
+            "Object.defineProperty(Uint8Array.prototype, 'length', { value: 9 }); \
+             return new Uint8Array(4)",
+            "9|9|9",
+        ),
+        (
+            "Object.defineProperty(Uint8Array.prototype, 'length', { get() { return 9 } }); \
+             return new Uint8Array(4)",
+            "9|9|9",
+        ),
+        (
+            "const t = new Uint8Array(4); \
+             Object.defineProperty(t, 'length', { value: 'own' }); return t",
+            "own|own|4",
+        ),
+        (
+            "const t = new Uint8Array(4); \
+             Object.defineProperty(t, 'length', { get() { return 9 } }); return t",
+            "9|9|4",
+        ),
+        (
+            "const p = Object.getPrototypeOf(Uint8Array.prototype); \
+             Object.defineProperty(p, 'length', { get() { return 9 } }); return new Uint8Array(4)",
+            "9|9|9",
+        ),
+        (
+            "const p = Object.getPrototypeOf(Uint8Array.prototype); delete p.length; \
+             return new Uint8Array(4)",
+            "undefined|undefined|undefined",
+        ),
+        (
+            "class Sub extends Uint8Array { get length() { return 11 } } return new Sub(4)",
+            "11|11|4",
+        ),
+        (
+            "return new DataView(new ArrayBuffer(8))",
+            "undefined|undefined|4",
+        ),
+        (
+            "const b = new ArrayBuffer(8); const t = new Uint8Array(b); b.transfer(); return t",
+            "0|0|4",
+        ),
+        (
+            "const b = new ArrayBuffer(8, { maxByteLength: 16 }); \
+             const t = new Uint8Array(b, 0, 8); b.resize(4); return t",
+            "0|0|4",
+        ),
+    ];
+    for (setup, expected) in cases {
+        let source = format!(
+            "(() => {{ const read = (o) => o.length; const normal = new Uint8Array(4); \
+             const odd = (() => {{ {setup} }})(); const before = String(read(odd)); \
+             for (let i = 0; i < 5; i++) read(normal); const after = String(read(odd)); \
+             const still = String(read(normal)); return [before, after, still].join('|') }})()"
+        );
+        assert_eq!(eval(&source), expected, "{setup}");
+    }
+    super::assert_fast("var bytes = new Uint8Array(4);", "bytes.length");
+}
