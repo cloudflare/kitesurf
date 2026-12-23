@@ -266,9 +266,9 @@ impl<'a> LayoutCtx<'a> {
             }
         }
         let mut hash = combine_cache_hash(style_hash, first_line_hash);
-        hash = combine_cache_hash(hash, bits);
-        combine_cache_hash(hash, box_id.raw() as u64)
+        combine_cache_hash(hash, bits)
     }
+
 
     /// Compute intrinsic min/max-content inline sizes for `box_id`.
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
