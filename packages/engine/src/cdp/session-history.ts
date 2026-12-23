@@ -30,6 +30,10 @@ const kept = new WeakMap<NavigationHistoryEntry, KeptEntry>();
 // below. Not shared: entries that differ only in a frame share everything else.
 const frameUrls = new WeakMap<NavigationHistoryEntry, NonNullable<HistoryEntryRecord["frames"]>>();
 
+// Child frame whose isolate holds a frame step for one of its own nested frames, so traversing
+// across that step asks the owning frame isolate instead of reloading the top document.
+const stepOwnerFrames = new WeakMap<NavigationHistoryEntry, string>();
+
 // The documents that frames of a tab went to by their own script. The page has a key for each, to
 // bring the frame back to it, and not the URL, which can be another origin's.
 interface FrameDocument {
@@ -88,11 +92,20 @@ export function sharesEntry(a: NavigationHistoryEntry, b: NavigationHistoryEntry
   return keptFor(a) === keptFor(b);
 }
 
+export function setFrameStepOwner(step: NavigationHistoryEntry, ownerFrameId: string): void {
+  stepOwnerFrames.set(step, ownerFrameId);
+}
+
+export function frameStepOwner(step: NavigationHistoryEntry): string | undefined {
+  return stepOwnerFrames.get(step);
+}
+
 // For an entry whose document came from another URL than before, as after a redirect: it must not
 // see what the last one kept.
 export function startDocument(target: TargetState, entry: NavigationHistoryEntry): void {
   kept.delete(entry);
   frameUrls.delete(entry);
+  stepOwnerFrames.delete(entry);
   target.navigationHistoryScroll.delete(entry.id);
 }
 

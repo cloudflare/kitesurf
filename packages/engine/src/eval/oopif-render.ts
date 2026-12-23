@@ -42,7 +42,7 @@ import { DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH } from "../cdp/viewport
 import { MAX_DOCUMENT_BYTES, readCappedBytes, readCappedText } from "../read-capped.ts";
 import { localTraceParentProps } from "../tracing-local.ts";
 import { schemefulSite } from "../public-suffix.ts";
-import { scanDocument } from "../wasm.ts";
+import { scanDocument, type DocScan } from "../wasm.ts";
 import { documentBaseUrl } from "./script-gate.ts";
 import { committedOriginOfUrl, embeddingPolicyVerdict, isXhtmlType } from "@kitesurf/script-gate";
 import { modulePreloadSeeds } from "./walk-module-graph.ts";
@@ -109,7 +109,17 @@ export interface PrespawnedFrame {
   scriptPolicy: NonNullable<NavigateOptions["scriptPolicy"]>;
   modulePreloadPins: NonNullable<NavigateOptions["modulePreloadPins"]>;
   source?: NavigateSourceScan | undefined;
+  docScan: DocScan;
+  referrerPolicy: string | null;
   warmup: Promise<void>;
+}
+
+export interface NavigatedFrame {
+  ok: true;
+  stub: PageScriptStub;
+  finalUrl: string;
+  docScan: DocScan;
+  referrerPolicy: string | null;
 }
 
 const OOPIF_LOAD_TIMEOUT_MS = 8_000;
@@ -208,7 +218,7 @@ export async function spawnAndNavigateFrame(
   env: FrameSpawnEnv,
   ctx: SessionContext,
   args: RenderFrameArgs,
-): Promise<{ ok: true; stub: PageScriptStub; finalUrl: string } | RenderFrameError> {
+): Promise<NavigatedFrame | RenderFrameError> {
   const pre = await prespawnFrameIsolate(env, ctx, args);
   if (!pre.ok) return pre;
   return navigatePrespawnedFrame(pre, args);
@@ -346,6 +356,7 @@ export async function prespawnFrameIsolate(
   const csp = resp.headers.get("content-security-policy");
   const cspReportOnly = resp.headers.get("content-security-policy-report-only");
   const defaultStyle = resp.headers.get("default-style");
+  const referrerPolicy = resp.headers.get("referrer-policy");
   let html: string;
   try {
     if (docKind === "html") {
@@ -391,13 +402,14 @@ export async function prespawnFrameIsolate(
   let metaCsp: string[];
   let modulePreloadPins: NonNullable<NavigateOptions["modulePreloadPins"]>;
   let source: NavigateSourceScan | undefined;
+  let docScan: DocScan;
   try {
-    const scan = scanDocument(html, isXhtmlType(contentType));
-    metaCsp = scan.metaCsp;
-    source = scan.source;
+    docScan = scanDocument(html, isXhtmlType(contentType));
+    metaCsp = docScan.metaCsp;
+    source = docScan.source;
     modulePreloadPins = modulePreloadSeeds(
-      scan.modulePreloads,
-      documentBaseUrl(finalUrl, scan.baseHref),
+      docScan.modulePreloads,
+      documentBaseUrl(finalUrl, docScan.baseHref),
     ).map(({ url, integrity }) => ({ url, integrity }));
   } catch (e) {
     await discardFrameIsolate(stub, warmup, "oopif doc scan failed");
@@ -448,6 +460,8 @@ export async function prespawnFrameIsolate(
     scriptPolicy,
     modulePreloadPins,
     source,
+    docScan,
+    referrerPolicy,
     warmup,
   };
 }
@@ -460,7 +474,7 @@ function frameHistory(url: string, around: { before: number; after: number }): D
 export async function navigatePrespawnedFrame(
   pre: PrespawnedFrame,
   args: RenderFrameArgs,
-): Promise<{ ok: true; stub: PageScriptStub; finalUrl: string } | RenderFrameError> {
+): Promise<NavigatedFrame | RenderFrameError> {
   const { stub, html, finalUrl, contentType, scriptPolicy } = pre;
   try {
     await pre.warmup;
@@ -513,7 +527,13 @@ export async function navigatePrespawnedFrame(
       error: `child navigate/awaitLoad threw: ${e instanceof Error ? e.message : String(e)}`,
     };
   }
-  return { ok: true, stub, finalUrl };
+  return {
+    ok: true,
+    stub,
+    finalUrl,
+    docScan: pre.docScan,
+    referrerPolicy: pre.referrerPolicy,
+  };
 }
 
 // `final` means nothing reads the frame again, so it is killed without the awaited unload first;
