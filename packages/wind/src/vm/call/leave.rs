@@ -17,7 +17,7 @@ use super::{chunk_is_derived_ctor, instance};
 
 /// Frames that return to Rust, where the loop ends, and those whose value a built-in needs
 /// first. Both can allocate or yield in ways that only the slow path expects.
-const LEAVES_LOOP: u16 = FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_IS_ROUND;
+const LEAVES_LOOP: u16 = FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR;
 
 /// Returns `value` to a caller in the same loop, and tells the loop where to continue. `None`
 /// leaves everything as it was, and `return_value` takes over.
@@ -27,17 +27,25 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> Option<Resume> {
         return None;
     };
     let (flags, reg_base, ret_dst) = (frame.flags, frame.reg_base, frame.ret_dst);
-    let mut value = value;
-    if flags & (LEAVES_LOOP | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_TRAP) != 0 {
+    let value = if flags
+        & (LEAVES_LOOP | FRAME_IS_ROUND | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_TRAP)
+        != 0
+    {
         if flags & LEAVES_LOOP != 0 {
             return None;
         }
-        value = finish_unusual(vm, value)?;
-    }
-    if vm.open_upvals_top > reg_base {
-        upvalue::close_upvalues(vm, reg_base);
-    }
-    vm.frames.pop();
+        let value = finish_unusual(vm, value);
+        if value.is_empty() {
+            return None;
+        }
+        value
+    } else {
+        if vm.open_upvals_top > reg_base {
+            upvalue::close_upvalues(vm, reg_base);
+        }
+        vm.frames.pop();
+        value
+    };
     let caller = *vm.frames.last()?;
     let resume = Resume::at(vm, &caller);
     if ret_dst != NO_RESULT {
@@ -46,52 +54,79 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> Option<Resume> {
     Some(resume)
 }
 
-/// Does what constructors and frames with a cold part need before they return, and gives the
-/// result of the call. `None` leaves everything as it was, also when there is an error to throw.
+/// Steps array rounds and finishes traps, constructors, and cold frames in one call.
+/// Returns `Value::EMPTY` when `return_value` must handle errors, yields, or completions.
 #[inline(never)]
-fn finish_unusual(vm: &mut Vm, value: Value) -> Option<Value> {
-    let &[.., caller, frame] = vm.frames.as_slice() else {
-        return None;
+fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
+    let [.., caller, frame] = vm.frames.as_slice() else {
+        return Value::EMPTY;
     };
-    if frame.has_flag(FRAME_IS_TRAP) {
-        if frame.has_cold() {
-            return None;
-        }
-        let strict = caller.has_flag(FRAME_IS_STRICT);
-        return super::trap::finish_trap_fast(vm, strict, frame.reg_base, frame.argc, value);
+    let (flags, reg_base) = (frame.flags, frame.reg_base);
+    if flags & FRAME_IS_ROUND != 0 {
+        return if super::rounds::step_fast(vm, reg_base, flags, value) {
+            Value::UNDEFINED
+        } else {
+            Value::EMPTY
+        };
     }
-    if frame.has_cold() {
-        let cold = vm.cold_frames.get(frame.cold_idx as usize)?;
-        if cold.pending_completion.is_some() {
-            return None;
+    if flags & FRAME_IS_TRAP != 0 {
+        if flags & FRAME_HAS_COLD != 0 {
+            return Value::EMPTY;
         }
+        let (strict, argc) = (caller.has_flag(FRAME_IS_STRICT), frame.argc);
+        let answer = super::trap::finish_trap_fast(vm, strict, reg_base, argc, value);
+        return if answer.is_empty() {
+            Value::EMPTY
+        } else {
+            pop_unusual(vm, reg_base, answer)
+        };
+    }
+    let (cold_idx, chunk, caller_base) = (frame.cold_idx, frame.chunk, caller.reg_base);
+    if flags & FRAME_HAS_COLD != 0
+        && vm
+            .cold_frames
+            .get(cold_idx as usize)
+            .is_none_or(|cold| cold.pending_completion.is_some())
+    {
+        return Value::EMPTY;
     }
     let mut value = value;
-    if frame.has_flag(FRAME_IS_CONSTRUCT) {
-        let instance = *vm.regs.get(frame.reg_base as usize)?;
+    if flags & FRAME_IS_CONSTRUCT != 0 {
+        let Some(&instance) = vm.regs.get(reg_base as usize) else {
+            return Value::EMPTY;
+        };
         if !value.is_object() {
             // A subclass may return nothing else than `undefined`, and only after `super()`.
             // The slow path throws the errors for that.
             let invalid = !value.is_undefined() || instance.is_empty();
-            if invalid && chunk_is_derived_ctor(vm, frame.chunk) {
-                return None;
+            if invalid && chunk_is_derived_ctor(vm, chunk) {
+                return Value::EMPTY;
             }
             value = instance;
         }
-        if frame.has_flag(FRAME_IS_SAMPLED) {
+        if flags & FRAME_IS_SAMPLED != 0 {
             instance::learn(vm, instance);
         }
     }
-    if frame.has_cold() {
+    if flags & FRAME_HAS_COLD != 0 {
         let index = vm.frames.len() - 1;
-        exception::pop_cold_frame(vm, index, true, frame.cold_idx);
+        exception::pop_cold_frame(vm, index, true, cold_idx);
     }
-    if frame.has_flag(FRAME_IS_SUPER)
-        && let Some(this) = vm.regs.get_mut(caller.reg_base as usize)
+    if flags & FRAME_IS_SUPER != 0
+        && let Some(this) = vm.regs.get_mut(caller_base as usize)
     {
         *this = value;
     }
-    Some(value)
+    pop_unusual(vm, reg_base, value)
+}
+
+#[inline(always)]
+fn pop_unusual(vm: &mut Vm, reg_base: u32, value: Value) -> Value {
+    if vm.open_upvals_top > reg_base {
+        upvalue::close_upvalues(vm, reg_base);
+    }
+    vm.frames.pop();
+    value
 }
 
 #[cfg(test)]

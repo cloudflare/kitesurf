@@ -15,7 +15,8 @@ use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, Value};
 
 use super::super::frame::{
-    CallFrame, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
+    CallFrame, FRAME_HAS_COLD, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH, NO_RESULT,
+    PendingCompletion,
 };
 use super::super::{
     CallOutcome, ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, OpResult, ReturnOutcome,
@@ -226,6 +227,123 @@ pub(crate) fn finish_round(
     }
     let (reg_base, has_cold) = (frame.reg_base, frame.has_cold());
     Some(go_on(vm, host, reg_base, has_cold, value))
+}
+
+#[inline(always)]
+fn continues_fast(method: Method, value: Value) -> bool {
+    match method {
+        Method::FIND | Method::FIND_INDEX | Method::SOME => {
+            value.to_bits() == Value::FALSE.to_bits()
+        }
+        Method::EVERY => value.to_bits() == Value::TRUE.to_bits(),
+        Method::FILTER => value.is_bool(),
+        _ => true,
+    }
+}
+
+#[inline(always)]
+fn next_round_fuel(vm: &Vm, method: Method) -> Option<Option<(u64, u64)>> {
+    let fuel = vm.fuel;
+    if fuel == u64::MAX {
+        return Some(None);
+    }
+    let total = vm
+        .work_remainder
+        .wrapping_add(NATIVE_WORK_PER_STEP + method.element_work());
+    let steps = total / NATIVE_WORK_PER_STEP;
+    if fuel > steps {
+        Some(Some((fuel - steps, total % NATIVE_WORK_PER_STEP)))
+    } else {
+        None
+    }
+}
+
+/// Steps a dense-array round inside `fast_return` so hot callbacks never leave `run_frames`.
+/// Returns `false` without mutating state for any cold, terminating, or non-dense case.
+#[inline(always)]
+pub(super) fn step_fast(vm: &mut Vm, reg_base: u32, flags: u16, value: Value) -> bool {
+    if flags & FRAME_HAS_COLD != 0 {
+        return false;
+    }
+    let Some(window) = (reg_base as usize).checked_sub(STATE) else {
+        return false;
+    };
+    let Some(regs) = vm.regs.get(window..window + STATE) else {
+        return false;
+    };
+    let (method, params) = unpack_method(regs[METHOD]);
+    if method.visits_entries() {
+        return false;
+    }
+    let is_reduce = method == Method::REDUCE;
+    let argc = if is_reduce { 4 } else { 3 };
+    if params > argc || !continues_fast(method, value) {
+        return false;
+    }
+    let pos = regs[POSITION].as_i32_unchecked();
+    let end = regs[END].as_i32_unchecked();
+    let position = pos + 1;
+    if position >= end {
+        return false;
+    }
+    let rounds = vm.tier_up.rounds.wrapping_add(1);
+    if (rounds & (TIER_UP_BACK_EDGES - 1)) == 0 || vm.heap.call_limit() == 0 {
+        return false;
+    }
+    let Some(next_fuel) = next_round_fuel(vm, method) else {
+        return false;
+    };
+    let source = regs[SOURCE];
+    let Some(elem) = source
+        .as_object()
+        .and_then(|id| dense_element(vm, id, position as u32))
+    else {
+        return false;
+    };
+    let base = window + STATE;
+    if vm.regs.len() < base + 1 + argc {
+        return false;
+    }
+    let (this, result, element) = (regs[THIS], regs[RESULT], regs[ELEMENT]);
+    if method == Method::MAP {
+        store(vm, result, pos as u32, value);
+    } else if method == Method::FILTER && value.to_bits() == Value::TRUE.to_bits() {
+        append(vm, result, element);
+    }
+    if vm.open_upvals_top > reg_base {
+        upvalue::close_upvalues(vm, reg_base);
+    }
+    vm.tier_up.rounds = rounds;
+    if let Some((fuel, rem)) = next_fuel {
+        vm.fuel = fuel;
+        vm.work_remainder = rem;
+    }
+    let key = Value::from_i32(position);
+    if let Some(all) = vm.regs.get_mut(window..base + 1 + argc) {
+        all[POSITION] = key;
+        if is_reduce {
+            all[RESULT] = value;
+            all[STATE] = this;
+            all[STATE + 1] = value;
+            all[STATE + 2] = elem;
+            all[STATE + 3] = key;
+            all[STATE + 4] = source;
+        } else {
+            if method.needs_element() {
+                all[ELEMENT] = elem;
+            }
+            all[STATE] = this;
+            all[STATE + 1] = elem;
+            all[STATE + 2] = key;
+            all[STATE + 3] = source;
+        }
+    }
+    if cfg!(test) {
+        rewind_known(vm, argc, params);
+    } else if let Some(frame) = vm.frames.last_mut() {
+        frame.pc = 0;
+    }
+    true
 }
 
 #[inline(always)]
@@ -470,6 +588,7 @@ fn end_unusual(vm: &mut Vm, frame: CallFrame, value: Value) -> Value {
     }
 }
 
+#[inline(never)]
 fn store(vm: &mut Vm, list: Value, index: u32, value: Value) {
     let elements = list.as_object().and_then(|id| vm.heap.elements_of(id));
     if let Some(elements) = elements

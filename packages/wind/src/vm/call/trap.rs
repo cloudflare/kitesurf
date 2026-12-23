@@ -381,9 +381,20 @@ pub(super) fn defines_on(vm: &mut Vm, receiver: Value, target: ObjectId) -> bool
 }
 
 /// Validates a trap return inside `fast_return` when the target imposes no invariant error.
-/// Returns `None` without dropping the note so `finish_trap` can run the full checks.
+/// Returns `Value::EMPTY` without dropping the note so `finish_trap` can run the full checks.
 #[inline(never)]
 pub(super) fn finish_trap_fast(
+    vm: &mut Vm,
+    caller_strict: bool,
+    reg_base: u32,
+    argc: u16,
+    value: Value,
+) -> Value {
+    finish_trap_fast_inner(vm, caller_strict, reg_base, argc, value).unwrap_or(Value::EMPTY)
+}
+
+#[inline(always)]
+fn finish_trap_fast_inner(
     vm: &mut Vm,
     caller_strict: bool,
     reg_base: u32,
