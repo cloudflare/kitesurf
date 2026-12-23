@@ -11,8 +11,8 @@ use super::lines::Band;
 use super::read::{RecordPiece, RecordView};
 use super::read_ink::InkAnswers;
 use super::record::{
-    BlockRecord, ParagraphRecord, NO_RECORD, RECORD_ATOMIC, RECORD_CUT, RECORD_DEAD, RECORD_ISLAND,
-    RECORD_POSITIONED,
+    BlockRecord, ParagraphRecord, NO_RECORD, RECORD_ATOMIC, RECORD_CUT, RECORD_DEAD,
+    RECORD_FLOATS_IN, RECORD_ISLAND, RECORD_POSITIONED,
 };
 use super::styles::{Role, Styles};
 use super::walk::Records;
@@ -533,6 +533,9 @@ impl<'a, 't> ScrollView<'a, 't> {
             .element(block.node)
             .map(|el| el.local_name.to_string())
             .unwrap_or_default();
+        if !paragraphs.is_empty() && flow.is_empty() && block.flags & RECORD_FLOATS_IN != 0 {
+            return None;
+        }
         if !paragraphs.is_empty()
             && (block.flags & RECORD_ATOMIC != 0
                 || style.display == DisplayMode::ListItem && style.position == PositionKind::Relative
@@ -637,16 +640,29 @@ impl<'a, 't> ScrollView<'a, 't> {
         }
         let facts = self.facts(id)?;
         let style = self.view.style(id)?.clone();
-        if matches!(
-            style.display,
-            DisplayMode::TableRow
-                | DisplayMode::TableRowGroup
-                | DisplayMode::TableHeaderGroup
-                | DisplayMode::TableFooterGroup
-                | DisplayMode::TableColumn
-                | DisplayMode::TableColumnGroup
-        ) {
-            return Some(PhysicalSize { width: block.width, height: block.height });
+        if style.direction == Direction::Rtl
+            || matches!(
+                style.display,
+                DisplayMode::Table
+                    | DisplayMode::InlineTable
+                    | DisplayMode::TableRow
+                    | DisplayMode::TableRowGroup
+                    | DisplayMode::TableHeaderGroup
+                    | DisplayMode::TableFooterGroup
+                    | DisplayMode::TableCell
+                    | DisplayMode::TableColumn
+                    | DisplayMode::TableColumnGroup
+            )
+        {
+            return None;
+        }
+        let (flow, positioned) = self.direct_children(id)?;
+        let has_paragraph = self.records.paragraphs.iter().any(|p| p.block == id);
+        if flow.is_empty() && positioned.is_empty() && !has_paragraph {
+            return None;
+        }
+        if block.flags & RECORD_POSITIONED != 0 && has_paragraph {
+            return None;
         }
         if matches!(
             style.display,
