@@ -258,6 +258,7 @@ export class LinkTagScanner {
   private html = "";
   private cursor = 0;
   private searchFrom = 0;
+  private consumed = 0;
   private stopped = false;
   private metaCspSeen = false;
 
@@ -286,13 +287,29 @@ export class LinkTagScanner {
   }
 
   private process(final: boolean): void {
+    try {
+      this.processInner(final);
+    } finally {
+      this.compact();
+    }
+  }
+
+  private processInner(final: boolean): void {
     const html = this.html;
-    const capped = html.length >= MAX_SCAN_HTML_CHARS;
-    const limit = Math.min(html.length, MAX_SCAN_HTML_CHARS);
-    if (limit === 0) return;
+    const total = this.consumed + html.length;
+    const capped = total >= MAX_SCAN_HTML_CHARS;
+    const limit = Math.min(total, MAX_SCAN_HTML_CHARS) - this.consumed;
+    if (limit <= 0) {
+      this.cursor = 0;
+      this.searchFrom = 0;
+      if (capped) this.stopped = true;
+      return;
+    }
     let cursor = this.cursor;
     if (cursor >= limit) {
       this.cursor = limit;
+      this.searchFrom = limit;
+      if (capped) this.stopped = true;
       return;
     }
     let searchFrom = Math.min(Math.max(this.searchFrom, cursor), limit);
@@ -362,9 +379,59 @@ export class LinkTagScanner {
       re.lastIndex = cursor;
       searchFrom = cursor;
     }
+
+    // Advance past markup after the last match so consumed text can be dropped.
+    while (cursor < limit) {
+      const lt = html.indexOf("<", cursor);
+      if (lt < 0) {
+        cursor = limit;
+        break;
+      }
+      const next = advancePastMarkupAt(html, lt, limit);
+      if (next < 0) {
+        if (!done) {
+          this.cursor = lt;
+          this.searchFrom = lt;
+          return;
+        }
+        this.cursor = limit;
+        this.searchFrom = limit;
+        this.stopped = true;
+        return;
+      }
+      if (next >= limit && !done) {
+        this.cursor = lt;
+        this.searchFrom = lt;
+        return;
+      }
+      cursor = next;
+    }
     this.cursor = cursor;
-    this.searchFrom = done ? limit : Math.max(cursor, Math.min(limit, html.length - 5));
-    if (done && limit === MAX_SCAN_HTML_CHARS) this.stopped = true;
+    this.searchFrom = cursor;
+    if (capped) this.stopped = true;
+  }
+
+  private compact(): void {
+    if (this.stopped) {
+      this.consumed += this.html.length;
+      this.html = "";
+      this.cursor = 0;
+      this.searchFrom = 0;
+      return;
+    }
+    const drop = this.cursor;
+    if (drop <= 0) return;
+    if (drop >= this.html.length) {
+      this.consumed += this.html.length;
+      this.html = "";
+      this.cursor = 0;
+      this.searchFrom = 0;
+      return;
+    }
+    this.html = this.html.slice(drop);
+    this.consumed += drop;
+    this.cursor = 0;
+    this.searchFrom = Math.max(0, this.searchFrom - drop);
   }
 }
 
