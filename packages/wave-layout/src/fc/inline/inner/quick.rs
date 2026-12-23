@@ -240,19 +240,19 @@ struct QuickStyle {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Text,
     EdgeStart,
     EdgeEnd,
 }
 
 #[derive(Clone, Copy)]
-struct QItem {
-    kind: Kind,
-    width: f32,
-    trailing: f32,
-    visible: bool,
-    break_after: bool,
+pub(super) struct QItem {
+    pub(super) kind: Kind,
+    pub(super) width: f32,
+    pub(super) trailing: f32,
+    pub(super) visible: bool,
+    pub(super) break_after: bool,
     base: BaselineShift,
     over: f32,
     under: f32,
@@ -267,7 +267,7 @@ enum Frame {
 
 /// What the paragraph holds, in document order, before shaping.
 #[derive(Clone, Copy)]
-enum Event {
+pub(super) enum Event {
     Text {
         start: u32,
         len: u32,
@@ -294,11 +294,11 @@ pub(super) struct Quick {
     /// Computed style address to index in `style_list`.
     styles: FxHashMap<usize, u32>,
     style_list: Vec<QuickStyle>,
-    flow: String,
-    events: Vec<Event>,
-    breaks: Vec<BreakOpportunity>,
+    pub(super) flow: String,
+    pub(super) events: Vec<Event>,
+    pub(super) breaks: Vec<BreakOpportunity>,
     probe_breaks: Vec<BreakOpportunity>,
-    items: Vec<QItem>,
+    pub(super) items: Vec<QItem>,
     shaped: ShapedBuffer,
     stack: Vec<Frame>,
     children: Vec<NodeId>,
@@ -349,7 +349,7 @@ impl Quick {
         self.table.slots.len()
     }
 
-    fn fail(&mut self, doc: &Document, nodes: &[NodeId], reason: u8) {
+    pub(super) fn fail(&mut self, doc: &Document, nodes: &[NodeId], reason: u8) {
         self.fallback_paragraphs += 1;
         self.reasons[reason as usize] += 1;
         self.fallback_bytes += count_bytes(doc, nodes);
@@ -503,7 +503,7 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
 
 /// The style record of `address`, built on first use. `address` is a computed style pointer, or
 /// the block's text style key, which is the same pointer with its aligned low bit set.
-fn ensure_style(
+pub(super) fn ensure_style(
     quick: &mut Quick,
     boxes: &mut BoxTree,
     address: usize,
@@ -531,7 +531,7 @@ fn ensure_style(
     }
 }
 
-fn block_style_id(boxes: &mut BoxTree, style: &BoxStyle) -> StyleId {
+pub(super) fn block_style_id(boxes: &mut BoxTree, style: &BoxStyle) -> StyleId {
     let hash = style.hash64();
     if let Some(id) = boxes.find_style_with_hash(style, hash) {
         return id;
@@ -875,16 +875,16 @@ pub(super) struct Para<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct Walk<'a> {
-    doc: &'a Document,
-    nodes: &'a [NodeId],
-    text_style: StyleId,
-    text_qs: u32,
-    inline: f32,
+pub(super) struct Walk<'a> {
+    pub(super) doc: &'a Document,
+    pub(super) nodes: &'a [NodeId],
+    pub(super) text_style: StyleId,
+    pub(super) text_qs: u32,
+    pub(super) inline: f32,
 }
 
 /// Walk the nodes and fill `flow` and `events`. Returns the text bytes that it read.
-fn collect_events(
+pub(super) fn collect_events(
     quick: &mut Quick,
     text: &TextContext,
     boxes: &mut BoxTree,
@@ -1073,7 +1073,7 @@ struct PrevText {
     weight: f32,
 }
 
-fn segment_events(
+pub(super) fn segment_events(
     quick: &mut Quick,
     text: &mut TextContext,
     boxes: &BoxTree,

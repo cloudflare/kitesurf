@@ -13,6 +13,7 @@ mod ellipsis;
 mod plain;
 mod prepared;
 mod quick;
+mod widths;
 use ellipsis::{Cut, Room, Shown, ShownGlyphs};
 pub(crate) use plain::LineFinder;
 pub(crate) use prepared::PreparedInlines;
@@ -6350,8 +6351,8 @@ mod tests {
 }
 pub(crate) use inner::{LineFinder, PreparedInlines};
 pub(crate) use inner::{
-    computed_unicode_bidi, control_baseline, control_text_size, has_native_look, node_language, run_font_box,
-    style_em_box, style_font_box, style_font_metrics, style_metrics, file_line_metrics,
-    text_field_metrics,
+    computed_unicode_bidi, control_baseline, control_text_size, has_native_look, node_language,
+    run_font_box, style_em_box, style_font_box, style_font_metrics, style_metrics,
+    file_line_metrics, text_field_metrics,
 };
 pub use inner::{layout_inline, measure_beside_floats, measure_inline, InlineScratch};

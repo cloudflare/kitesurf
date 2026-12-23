@@ -221,4 +221,37 @@ impl<'t> LineFinder<'t> {
         self.scratch = Some(s);
         lines
     }
+
+    /// The min-content and max-content widths of the paragraph `find` lays out. `None` means
+    /// that the quick path refused it.
+    pub(crate) fn widths(
+        &mut self,
+        doc: &Document,
+        style: &BoxStyle,
+        style_addr: usize,
+        text_style: StyleId,
+        nodes: &[NodeId],
+        inline: f32,
+    ) -> Option<IntrinsicSizes> {
+        let (hits, misses) = (
+            self.text.shaper.cache_hits(),
+            self.text.shaper.cache_misses(),
+        );
+        let result = super::widths::widths(
+            &mut self.quick,
+            self.text,
+            &mut self.boxes,
+            quick::Para {
+                doc,
+                style,
+                style_addr,
+                text_style,
+                nodes,
+                inline,
+            },
+        );
+        self.shaper_hits += self.text.shaper.cache_hits().saturating_sub(hits);
+        self.shaper_misses += self.text.shaper.cache_misses().saturating_sub(misses);
+        result
+    }
 }
