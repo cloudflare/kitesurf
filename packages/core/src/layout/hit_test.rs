@@ -17,6 +17,7 @@ use wasm_bindgen::prelude::*;
 use wave_dom::{Document, NodeId, NodeKind};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::HitTestResult;
+use wave_layout::view::Rounded;
 use wave_layout::FragmentId;
 
 use crate::layout::scroll::{flat_tree_parent, is_display_contents, page_scroll, root_element};
@@ -304,15 +305,14 @@ fn clip_path_contains(
 }
 
 fn node_border_size(doc: &WaveDoc, node: NodeId) -> (f32, f32) {
-    let Some(frag_id) = crate::layout::scroll::node_fragment(doc, node) else {
+    let view = doc.layout.view();
+    let Some(piece) = view.first_piece(node) else {
         return (0.0, 0.0);
     };
-    doc.layout
-        .fragments()
-        .get(frag_id)
-        .map_or((0.0, 0.0), |fragment| {
-            (fragment.border_rect.width, fragment.border_rect.height)
-        })
+    let Some(Rounded(rect)) = view.border_box(piece) else {
+        return (0.0, 0.0);
+    };
+    (rect.width, rect.height)
 }
 
 fn physical_rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
@@ -333,17 +333,20 @@ fn point_in_physical_rect(point: Point, rect: PhysicalRect) -> bool {
 }
 
 fn clip_reference_rect(doc: &WaveDoc, node: NodeId, geometry: &ShapeGeometryBox) -> PhysicalRect {
-    let (width, height) = node_border_size(doc, node);
-    let Some(frag_id) = crate::layout::scroll::node_fragment(doc, node) else {
-        return physical_rect(0.0, 0.0, width, height);
+    let view = doc.layout.view();
+    let Some(piece) = view.first_piece(node) else {
+        return physical_rect(0.0, 0.0, 0.0, 0.0);
     };
-    let tree = doc.layout.fragments();
-    let Some(fragment) = tree.get(frag_id) else {
-        return physical_rect(0.0, 0.0, width, height);
+    let Some(Rounded(rect)) = view.border_box(piece) else {
+        return physical_rect(0.0, 0.0, 0.0, 0.0);
     };
-    let border = fragment.border(tree);
-    let padding = fragment.padding(tree);
-    let margin = fragment.margin(tree);
+    let (width, height) = (rect.width, rect.height);
+    let Some(edges) = view.edges(piece) else {
+        return physical_rect(0.0, 0.0, 0.0, 0.0);
+    };
+    let border = edges.border;
+    let padding = edges.padding;
+    let margin = view.margin(piece).unwrap_or_default();
     let (x0, y0, x1, y1) = match geometry {
         ShapeGeometryBox::ShapeBox(ShapeBox::PaddingBox) => (
             border.left,
