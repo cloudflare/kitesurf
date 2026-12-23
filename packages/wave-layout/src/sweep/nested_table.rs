@@ -129,10 +129,10 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
                     .ok()
                     .map(|(sizes, line)| {
                         if let Some(((start, len), first)) = line {
-                            sweep.work.cell_lines.insert(
-                                id,
-                                CellLine { first, start, len },
-                            );
+                            sweep
+                                .work
+                                .cell_lines
+                                .insert(id, CellLine { first, start, len });
                         }
                         sizes
                     })

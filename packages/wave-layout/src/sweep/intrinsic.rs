@@ -149,6 +149,9 @@ fn widths_line<'a>(
     (result, walk.cell_line)
 }
 
+type SavedLine = ((u32, u32), NodeId);
+type CellWidths = (IntrinsicSizes, Option<SavedLine>);
+
 /// Content-box min-content and max-content inline widths of a table cell, as
 /// `fc::table::measure_cell_content` finds them: a px width does not replace the content size.
 /// Text and inline children, or plain in-flow block children, answer; the rest refuse.
@@ -159,7 +162,7 @@ pub(super) fn cell_widths<'a>(
     cache: &mut Cache,
     node: NodeId,
     space: &ConstraintSpace,
-) -> Result<(IntrinsicSizes, Option<((u32, u32), NodeId)>), Reason> {
+) -> Result<CellWidths, Reason> {
     if space.quirks_mode {
         return Err(Reason::Unsupported);
     }
