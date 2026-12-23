@@ -152,8 +152,14 @@ fn unbase_time(host: &dyn HostHooks<Vm>, base: f64, local: bool) -> f64 {
 }
 
 fn parse_with_host(host: &dyn HostHooks<Vm>, text: &str) -> f64 {
+    let Some(parsed) = dm::parse_date_parts(text) else {
+        return f64::NAN;
+    };
+    if parsed.has_explicit_offset() {
+        return parsed.resolve(0);
+    }
     let initial = host.local_tz_offset_ms(0.0);
-    let first = dm::parse_date_with_offset(text, initial);
+    let first = parsed.resolve(initial);
     if !first.is_finite() {
         return first;
     }
@@ -161,7 +167,7 @@ fn parse_with_host(host: &dyn HostHooks<Vm>, text: &str) -> f64 {
     if actual == initial {
         return first;
     }
-    let second = dm::parse_date_with_offset(text, actual);
+    let second = parsed.resolve(actual);
     if second.is_finite() { second } else { first }
 }
 
@@ -953,6 +959,70 @@ mod tests {
             let shown = realm.vm.heap.strings.to_rust_string_lossy(shown.as_string().expect("text"));
             assert_eq!(shown, format!("{expected}|Thu, 01 Jan 1970 00:00:00 GMT"), "{offset}");
         }
+    }
+
+    struct DstHost;
+
+    impl HostHooks<Vm> for DstHost {
+        fn now_ms(&self) -> f64 {
+            0.0
+        }
+
+        fn local_tz_offset_ms(&self, utc_ms: f64) -> i32 {
+            // Zero at the epoch, then an hour before 2020-07-01 and two hours after.
+            if utc_ms == 0.0 {
+                0
+            } else if utc_ms < 1_593_561_600_000.0 {
+                3_600_000
+            } else {
+                7_200_000
+            }
+        }
+    }
+
+    #[test]
+    fn parse_with_host_resolves_dst_once_after_parsing() {
+        let host = DstHost;
+        assert_eq!(
+            parse_with_host(&host, "2020-07-01T12:00:00Z"),
+            1_593_604_800_000.0
+        );
+        assert_eq!(
+            parse_with_host(&host, "2020-07-01T12:00:00+02:00"),
+            1_593_597_600_000.0
+        );
+        assert_eq!(
+            parse_with_host(&host, "2020-07-01T12:00:00"),
+            1_593_597_600_000.0
+        );
+        assert_eq!(
+            parse_with_host(&host, "Jul 1 2020 12:00:00"),
+            1_593_597_600_000.0
+        );
+        assert_eq!(
+            parse_with_host(&host, "Jul 1 2020 12:00:00 GMT"),
+            1_593_604_800_000.0
+        );
+        assert!(parse_with_host(&host, "not a date").is_nan());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_double_parse_date() {
+        use std::time::Instant;
+        let host = DstHost;
+        let iso = "2020-07-01T12:00:00";
+        let legacy = "Jul 1 2020 12:00:00";
+        let start = Instant::now();
+        let mut sum = 0.0;
+        for _ in 0..50_000 {
+            sum += parse_with_host(&host, iso);
+            sum += parse_with_host(&host, legacy);
+        }
+        println!(
+            "bench_double_parse_date: 50000 ISO + 50000 legacy strings in {:.3} ms (sum {sum})",
+            start.elapsed().as_secs_f64() * 1_000.0
+        );
     }
 
     /// Only a call without arguments means now.

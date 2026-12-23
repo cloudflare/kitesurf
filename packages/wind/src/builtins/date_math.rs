@@ -360,13 +360,32 @@ fn parse_iso_offset(bytes: &[u8], pos: usize) -> Option<(f64, usize)> {
     let total = f64::from(hours * 60 + minutes) * MS_PER_MINUTE;
     Some((sign * total, next))
 }
+/// A parsed date string before the local time zone offset is applied.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ParsedDate {
+    local_ms: f64,
+    explicit_offset_ms: Option<f64>,
+}
+impl ParsedDate {
+    /// True when the text supplied its own offset or zone name.
+    pub(crate) fn has_explicit_offset(&self) -> bool {
+        self.explicit_offset_ms.is_some()
+    }
+    /// Applies `local_tz_offset_ms` when the text has no explicit offset, then clips the time.
+    pub(crate) fn resolve(&self, local_tz_offset_ms: i32) -> f64 {
+        let offset = self
+            .explicit_offset_ms
+            .unwrap_or_else(|| f64::from(local_tz_offset_ms));
+        time_clip(self.local_ms - offset)
+    }
+}
 fn build_iso_time(
     year: i64,
     month: u32,
     day: u32,
     time: (u32, u32, u32, u32),
-    offset_ms: f64,
-) -> Option<f64> {
+    explicit_offset_ms: Option<f64>,
+) -> Option<ParsedDate> {
     let day_number = make_day(year as f64, f64::from(month - 1), f64::from(day));
     let time_ms = make_time(
         f64::from(time.0),
@@ -374,7 +393,10 @@ fn build_iso_time(
         f64::from(time.2),
         f64::from(time.3),
     );
-    Some(time_clip(make_date(day_number, time_ms) - offset_ms))
+    Some(ParsedDate {
+        local_ms: make_date(day_number, time_ms),
+        explicit_offset_ms,
+    })
 }
 fn parse_iso_time_fields(bytes: &[u8], mut pos: usize) -> Option<((u32, u32, u32, u32), usize)> {
     let (hour, next) = parse_digits(bytes, pos, 2, 2)?;
@@ -421,11 +443,11 @@ fn fractional_millis(digits: &[u8]) -> u32 {
     }
     value
 }
-fn parse_iso(input: &str, local_offset_ms: i32) -> Option<f64> {
+fn parse_iso(input: &str) -> Option<ParsedDate> {
     let bytes = input.as_bytes();
     let (year, mut pos) = parse_iso_year(bytes)?;
     if pos == bytes.len() {
-        return build_iso_time(year, 1, 1, (0, 0, 0, 0), 0.0);
+        return build_iso_time(year, 1, 1, (0, 0, 0, 0), Some(0.0));
     }
     if bytes[pos] != b'-' {
         return None;
@@ -437,7 +459,7 @@ fn parse_iso(input: &str, local_offset_ms: i32) -> Option<f64> {
     }
     pos = next;
     if pos == bytes.len() {
-        return build_iso_time(year, month, 1, (0, 0, 0, 0), 0.0);
+        return build_iso_time(year, month, 1, (0, 0, 0, 0), Some(0.0));
     }
     if bytes[pos] != b'-' {
         return None;
@@ -449,7 +471,7 @@ fn parse_iso(input: &str, local_offset_ms: i32) -> Option<f64> {
     }
     pos = next;
     if pos == bytes.len() {
-        return build_iso_time(year, month, day, (0, 0, 0, 0), 0.0);
+        return build_iso_time(year, month, day, (0, 0, 0, 0), Some(0.0));
     }
     if !matches!(bytes[pos], b'T' | b't' | b' ') {
         return None;
@@ -459,25 +481,25 @@ fn parse_iso(input: &str, local_offset_ms: i32) -> Option<f64> {
     if time.0 == 24 && (time.1 != 0 || time.2 != 0 || time.3 != 0) {
         return None;
     }
-    let offset = match bytes.get(pos) {
-        None => f64::from(local_offset_ms),
+    let explicit_offset_ms = match bytes.get(pos) {
+        None => None,
         Some(b'Z' | b'z') => {
             pos += 1;
             if pos != bytes.len() {
                 return None;
             }
-            0.0
+            Some(0.0)
         }
         Some(b'+' | b'-') => {
             let (offset, next) = parse_iso_offset(bytes, pos)?;
             if next != bytes.len() {
                 return None;
             }
-            offset
+            Some(offset)
         }
         Some(_) => return None,
     };
-    build_iso_time(year, month, day, time, offset)
+    build_iso_time(year, month, day, time, explicit_offset_ms)
 }
 fn strip_comments(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -893,7 +915,7 @@ fn normalize_year(year: i64) -> i64 {
         year
     }
 }
-fn legacy_result(fields: LegacyFields, local_offset_ms: i32) -> Option<f64> {
+fn legacy_result(fields: LegacyFields) -> Option<ParsedDate> {
     let hour = apply_ampm(&fields, fields.hour.unwrap_or(0))?;
     let minute = fields.minute.unwrap_or(0);
     let second = fields.second.unwrap_or(0);
@@ -919,13 +941,14 @@ fn legacy_result(fields: LegacyFields, local_offset_ms: i32) -> Option<f64> {
             f64::from(millis),
         ),
     );
-    let offset = fields
-        .offset_min
-        .map(|minutes| f64::from(minutes) * MS_PER_MINUTE)
-        .unwrap_or_else(|| f64::from(local_offset_ms));
-    Some(time_clip(local - offset))
+    Some(ParsedDate {
+        local_ms: local,
+        explicit_offset_ms: fields
+            .offset_min
+            .map(|minutes| f64::from(minutes) * MS_PER_MINUTE),
+    })
 }
-fn parse_legacy(input: &str, local_offset_ms: i32) -> Option<f64> {
+fn parse_legacy(input: &str) -> Option<ParsedDate> {
     let stripped = strip_comments(input);
     let mut fields = LegacyFields::default();
     for token in stripped.split(|c: char| c.is_ascii_whitespace()) {
@@ -953,7 +976,18 @@ fn parse_legacy(input: &str, local_offset_ms: i32) -> Option<f64> {
         return None;
     }
     apply_standalone_numbers(&mut fields);
-    legacy_result(fields, local_offset_ms)
+    legacy_result(fields)
+}
+/// Parses an ECMAScript date string without resolving its local time zone offset.
+pub(crate) fn parse_date_parts(input: &str) -> Option<ParsedDate> {
+    let trimmed = input.trim_matches(|c: char| c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        return None;
+    }
+    match parse_iso(trimmed) {
+        Some(parsed) => Some(parsed),
+        None => parse_legacy(trimmed),
+    }
 }
 /// Parses an ECMAScript date string, treating zone-less times as UTC.
 pub fn parse_date(input: &str) -> f64 {
@@ -961,14 +995,7 @@ pub fn parse_date(input: &str) -> f64 {
 }
 /// Parses an ECMAScript date string, treating zone-less times as local time with `offset_ms`.
 pub fn parse_date_with_offset(input: &str, local_tz_offset_ms: i32) -> f64 {
-    let trimmed = input.trim_matches(|c: char| c.is_ascii_whitespace());
-    if trimmed.is_empty() {
-        return f64::NAN;
-    }
-    match parse_iso(trimmed, local_tz_offset_ms) {
-        Some(value) => value,
-        None => parse_legacy(trimmed, local_tz_offset_ms).unwrap_or(f64::NAN),
-    }
+    parse_date_parts(input).map_or(f64::NAN, |parsed| parsed.resolve(local_tz_offset_ms))
 }
 #[cfg(test)]
 #[rustfmt::skip]
@@ -1062,6 +1089,30 @@ mod tests {
         ] {
             assert!(parse_date(input).is_nan(), "{input}");
         }
+    }
+    #[test]
+    fn parsed_date_parts_resolve_offsets_once() {
+        let zoned = parse_date_parts("2019-01-01T00:00:00Z").expect("zoned");
+        assert!(zoned.has_explicit_offset());
+        assert_eq!(zoned.resolve(3_600_000), 1_546_300_800_000.0);
+        let offset = parse_date_parts("2019-01-01T00:00:00+02:00").expect("offset");
+        assert!(offset.has_explicit_offset());
+        assert_eq!(offset.resolve(-19_800_000), 1_546_293_600_000.0);
+        let date_only = parse_date_parts("2019-01-01").expect("date only");
+        assert!(date_only.has_explicit_offset());
+        assert_eq!(date_only.resolve(3_600_000), 1_546_300_800_000.0);
+        let local = parse_date_parts("2019-01-01T00:00:00").expect("local");
+        assert!(!local.has_explicit_offset());
+        assert_eq!(local.resolve(3_600_000), 1_546_297_200_000.0);
+        assert_eq!(local.resolve(0), 1_546_300_800_000.0);
+        let legacy = parse_date_parts("December 17, 1995 03:24:00").expect("legacy");
+        assert!(!legacy.has_explicit_offset());
+        assert_eq!(legacy.resolve(3_600_000), 819_167_040_000.0);
+        assert_eq!(legacy.resolve(0), 819_170_640_000.0);
+        let legacy_zone = parse_date_parts("09 Feb 1994 22:23:32 EST").expect("legacy zone");
+        assert!(legacy_zone.has_explicit_offset());
+        assert_eq!(legacy_zone.resolve(3_600_000), 760_850_612_000.0);
+        assert!(parse_date_parts("").is_none());
     }
     #[test]
     fn hour_24_needs_zero_subfields() {
