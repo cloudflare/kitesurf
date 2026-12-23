@@ -108,7 +108,6 @@ import {
   KsMessageEvent,
   KsStorageEvent,
   KsTextEvent,
-  KsTouchEvent,
   eventState,
 } from "./events/event.js";
 import {
@@ -3156,9 +3155,6 @@ const sharedDocumentMembers: Pick<Idl.Document, SharedDocumentMember> &
         break;
       case "textevent":
         ev = new KsTextEvent("");
-        break;
-      case "touchevent":
-        ev = new KsTouchEvent("");
         break;
       default:
         throw new DOMException(
