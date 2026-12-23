@@ -12707,8 +12707,8 @@
     "timeout": 15000
   },
   "/fetch/api/redirect/redirect-referrer-override.any.html": {
-    "expected": "FAIL",
-    "reason": "MR-178: incremental layout - fetch redirect test fails \u2014 Needs more than the 5s default in CI: sequential HTTP round-trips through the CI resolver take ~7x their local time (5155ms then 5060ms on the serial rerun; under 1s locally). No engine death in that batch and the serial collateral rerun confirmed it, so this is budget, not a hang. Same cause and same override as /fetch/api/request/request-cache-default-conditional.any.html.",
+    "expected": "PASS",
+    "reason": "Needs more than the 5s default in CI: sequential HTTP round-trips through the CI resolver take ~7x their local time. Same budget override as /fetch/api/request/request-cache-default-conditional.any.html.",
     "timeout": 15000
   },
   "/fetch/api/redirect/redirect-referrer.any.html": {
@@ -12776,7 +12776,7 @@
     "reason": null
   },
   "/fetch/api/request/request-disturbed.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/fetch/api/request/request-error.any.html": {
@@ -39748,7 +39748,7 @@
     "reason": null
   },
   "/FileAPI/url/url-format.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/IndexedDB/idlharness.any.worker.html": {
@@ -40885,7 +40885,7 @@
     "reason": null
   },
   "/fetch/api/request/request-disturbed.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/fetch/api/request/request-error.any.worker.html": {
@@ -41140,7 +41140,7 @@
     "reason": null
   },
   "/fetch/range/blob.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/fetch/range/data.any.worker.html": {

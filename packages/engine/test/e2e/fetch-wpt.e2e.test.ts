@@ -16,6 +16,16 @@ const CROSS_ORIGIN = "https://ks-other.invalid";
 const CORS_ASSET = `${CROSS_ORIGIN}/__fixtures/cors-sheet-acao.css`;
 const OPAQUE_ASSET = `${CROSS_ORIGIN}/__fixtures/no-acao-secret.json`;
 
+async function sriDigest(
+  algo: "SHA-256" | "SHA-384" | "SHA-512",
+  payload: string,
+): Promise<string> {
+  const digest = await crypto.subtle.digest(algo, new TextEncoder().encode(payload));
+  let bin = "";
+  for (const byte of new Uint8Array(digest)) bin += String.fromCharCode(byte);
+  return `${algo.toLowerCase().replace("-", "")}-${btoa(bin)}`;
+}
+
 test("new Request(input, { body }) does not disturb input", async ({ page }) => {
   await page.goto(PAGE, { waitUntil: "load" });
   const actual = await page.evaluate(async () => {
@@ -197,28 +207,40 @@ test("redirect Referrer-Policy overrides apply per hop rather than retroactively
 
 test("fetch enforces Subresource Integrity across response types", async ({ page }) => {
   await page.goto(PAGE, { waitUntil: "load" });
+  const payloads = await page.evaluate(
+    async ({ sameOriginUrl, corsUrl }: { sameOriginUrl: string; corsUrl: string }) => ({
+      sameOriginText: await (await fetch(sameOriginUrl)).text(),
+      corsText: await (await fetch(corsUrl)).text(),
+    }),
+    { sameOriginUrl: PAGE, corsUrl: CORS_ASSET },
+  );
+
+  const sha256 = await sriDigest("SHA-256", payloads.sameOriginText);
+  const sha384 = await sriDigest("SHA-384", payloads.sameOriginText);
+  const sha512 = await sriDigest("SHA-512", payloads.sameOriginText);
+  const sha512Base64UrlNoPad = sha512.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const badSha256 = await sriDigest("SHA-256", "wrong-payload");
+  const badSha512 = await sriDigest("SHA-512", "wrong-payload");
+  const corsSha384 = await sriDigest("SHA-384", payloads.corsText);
+  const dataSha256 = await sriDigest("SHA-256", "hello-sri");
+
+  expect(sha256).toMatch(/^sha256-[A-Za-z0-9+/]+=*$/);
+  expect(badSha256).not.toBe(sha256);
+
   const actual = await page.evaluate(
-    async ({
-      sameOriginUrl,
-      corsUrl,
-      opaqueUrl,
-    }: {
+    async (args: {
       sameOriginUrl: string;
       corsUrl: string;
       opaqueUrl: string;
+      sha256: string;
+      sha384: string;
+      sha512: string;
+      sha512Base64UrlNoPad: string;
+      badSha256: string;
+      badSha512: string;
+      corsSha384: string;
+      dataSha256: string;
     }) => {
-      const toBase64 = (bytes: Uint8Array): string => {
-        let bin = "";
-        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]!);
-        return btoa(bin);
-      };
-      const digest = async (
-        algo: "SHA-256" | "SHA-384" | "SHA-512",
-        data: ArrayBuffer,
-      ): Promise<string> => {
-        const hash = new Uint8Array(await crypto.subtle.digest(algo, data));
-        return `${algo.toLowerCase().replace("-", "")}-${toBase64(hash)}`;
-      };
       interface AttemptResult {
         ok: boolean;
         status: number;
@@ -232,35 +254,12 @@ test("fetch enforces Subresource Integrity across response types", async ({ page
           const text = await res.text();
           return { ok: true, status: res.status, type: res.type, len: text.length, error: null };
         } catch (err) {
-          return {
-            ok: false,
-            status: -1,
-            type: "",
-            len: -1,
-            error: (err as Error).name,
-          };
+          return { ok: false, status: -1, type: "", len: -1, error: (err as Error).name };
         }
       };
 
-      const baseline = await (await fetch(sameOriginUrl)).arrayBuffer();
-      const sha256 = await digest("SHA-256", baseline);
-      const sha384 = await digest("SHA-384", baseline);
-      const sha512 = await digest("SHA-512", baseline);
-      const sha512Base64UrlNoPad = sha512
-        .replace(/\+/g, "-")
-        .replace(/\//g, "_")
-        .replace(/=+$/, "");
-      const wrongBytes = new TextEncoder().encode("wrong-payload").buffer;
-      const badSha256 = await digest("SHA-256", wrongBytes);
-      const badSha512 = await digest("SHA-512", wrongBytes);
-
-      const corsBaseline = await (await fetch(corsUrl)).arrayBuffer();
-      const corsSha384 = await digest("SHA-384", corsBaseline);
-
       const dataUrl = "data:text/plain,hello-sri";
-      const dataSha256 = await digest("SHA-256", new TextEncoder().encode("hello-sri").buffer);
-
-      const validRes = await fetch(sameOriginUrl, { integrity: sha256 });
+      const validRes = await fetch(args.sameOriginUrl, { integrity: args.sha256 });
       const immutableHeaderErr = (() => {
         try {
           validRes.headers.set("x-test", "1");
@@ -269,44 +268,74 @@ test("fetch enforces Subresource Integrity across response types", async ({ page
           return (err as Error).name;
         }
       })();
+      await validRes.text();
+
+      const validSha256 = await attempt(args.sameOriginUrl, { integrity: args.sha256 });
+      const validBase64UrlNoPad = await attempt(args.sameOriginUrl, {
+        integrity: args.sha512Base64UrlNoPad,
+      });
+      const invalidSha256 = await attempt(args.sameOriginUrl, { integrity: args.badSha256 });
+      const strongerValid = await attempt(args.sameOriginUrl, {
+        integrity: `${args.badSha256} ${args.sha384}`,
+      });
+      const strongerInvalid = await attempt(args.sameOriginUrl, {
+        integrity: `${args.badSha512} ${args.sha384}`,
+      });
+      const sameStrength = await attempt(args.sameOriginUrl, {
+        integrity: `${args.badSha512} ${args.sha512}`,
+      });
+      const unknownAlgo = await attempt(args.sameOriginUrl, { integrity: "sha1-not-supported" });
+      const corsValid = await attempt(args.corsUrl, { integrity: args.corsSha384 });
+      const corsInvalid = await attempt(args.corsUrl, { integrity: args.badSha512 });
+      const opaqueEmpty = await attempt(args.opaqueUrl, { mode: "no-cors", integrity: "" });
+      const opaqueWithIntegrity = await attempt(args.opaqueUrl, {
+        mode: "no-cors",
+        integrity: args.sha512,
+      });
+      const dataValid = await attempt(dataUrl, { integrity: args.dataSha256 });
+      const dataInvalid = await attempt(dataUrl, { integrity: args.badSha256 });
 
       return {
-        validSha256: await attempt(sameOriginUrl, { integrity: sha256 }),
-        validBase64UrlNoPad: await attempt(sameOriginUrl, { integrity: sha512Base64UrlNoPad }),
-        invalidSha256: (await attempt(sameOriginUrl, { integrity: badSha256 })).error,
-        strongerValidWins: (await attempt(sameOriginUrl, { integrity: `${badSha256} ${sha384}` }))
-          .ok,
-        strongerInvalidWins: (
-          await attempt(sameOriginUrl, { integrity: `${badSha512} ${sha384}` })
-        ).error,
-        sameStrengthAnyMatches: (
-          await attempt(sameOriginUrl, { integrity: `${badSha512} ${sha512}` })
-        ).ok,
-        unknownAlgoIgnored: (await attempt(sameOriginUrl, { integrity: "sha1-not-supported" })).ok,
+        validSha256,
+        validBase64UrlNoPad,
+        invalidSha256: invalidSha256.error,
+        strongerValidWins: strongerValid.ok,
+        strongerInvalidWins: strongerInvalid.error,
+        sameStrengthAnyMatches: sameStrength.ok,
+        unknownAlgoIgnored: unknownAlgo.ok,
         immutableHeaderErr,
-        corsValid: (await attempt(corsUrl, { integrity: corsSha384 })).ok,
-        corsInvalid: (await attempt(corsUrl, { integrity: badSha512 })).error,
-        opaqueEmpty: await attempt(opaqueUrl, { mode: "no-cors", integrity: "" }),
-        opaqueWithIntegrity: (
-          await attempt(opaqueUrl, { mode: "no-cors", integrity: sha512 })
-        ).error,
-        dataValid: (await attempt(dataUrl, { integrity: dataSha256 })).ok,
-        dataInvalid: (await attempt(dataUrl, { integrity: badSha256 })).error,
-        expectedLen: baseline.byteLength,
+        corsValid: corsValid.ok,
+        corsInvalid: corsInvalid.error,
+        opaqueEmpty,
+        opaqueWithIntegrity: opaqueWithIntegrity.error,
+        dataValid: dataValid.ok,
+        dataInvalid: dataInvalid.error,
       };
     },
-    { sameOriginUrl: PAGE, corsUrl: CORS_ASSET, opaqueUrl: OPAQUE_ASSET },
+    {
+      sameOriginUrl: PAGE,
+      corsUrl: CORS_ASSET,
+      opaqueUrl: OPAQUE_ASSET,
+      sha256,
+      sha384,
+      sha512,
+      sha512Base64UrlNoPad,
+      badSha256,
+      badSha512,
+      corsSha384,
+      dataSha256,
+    },
   );
 
   expect(actual.validSha256).toEqual({
     ok: true,
     status: 200,
     type: "basic",
-    len: actual.expectedLen,
+    len: payloads.sameOriginText.length,
     error: null,
   });
   expect(actual.validBase64UrlNoPad.ok).toBe(true);
-  expect(actual.validBase64UrlNoPad.len).toBe(actual.expectedLen);
+  expect(actual.validBase64UrlNoPad.len).toBe(payloads.sameOriginText.length);
   expect(actual.invalidSha256).toBe("TypeError");
   expect(actual.strongerValidWins).toBe(true);
   expect(actual.strongerInvalidWins).toBe("TypeError");
@@ -315,13 +344,7 @@ test("fetch enforces Subresource Integrity across response types", async ({ page
   expect(actual.immutableHeaderErr).toBe("TypeError");
   expect(actual.corsValid).toBe(true);
   expect(actual.corsInvalid).toBe("TypeError");
-  expect(actual.opaqueEmpty).toEqual({
-    ok: true,
-    status: 0,
-    type: "opaque",
-    len: 0,
-    error: null,
-  });
+  expect(actual.opaqueEmpty).toEqual({ ok: true, status: 0, type: "opaque", len: 0, error: null });
   expect(actual.opaqueWithIntegrity).toBe("TypeError");
   expect(actual.dataValid).toBe(true);
   expect(actual.dataInvalid).toBe("TypeError");
@@ -361,10 +384,7 @@ test("fetch(request, { signal: null }) detaches an aborted Request signal", asyn
         signal: controller.signal,
       });
       const postDetachedRes = await fetch(postDetachedReq, { signal: null });
-      const postDetachedJson = (await postDetachedRes.json()) as {
-        method: string;
-        body: string;
-      };
+      const postDetachedJson = (await postDetachedRes.json()) as { method: string; body: string };
 
       return {
         dataAbortedReason,

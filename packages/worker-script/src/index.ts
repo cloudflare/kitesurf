@@ -51,12 +51,12 @@ let started = false;
 // Wires URL.createObjectURL and URL.revokeObjectURL to state.blobUrls so fetch(blobUrl)
 // resolves blobs created in this worker with its committed origin.
 function installBlobUrlRegistry(): void {
-  const urlCtor: unknown = globalThis.URL;
+  const urlCtor = URL;
   if (typeof urlCtor !== "function") return;
-  const NativeBlob = globalThis.Blob;
+  const NativeBlob = Blob;
   const blobOrigin = state.documentOrigin === "" ? "null" : state.documentOrigin;
   // Capture randomUUID before worker code runs so replacing crypto cannot affect blob URLs.
-  const randomUUID = globalThis.crypto.randomUUID.bind(globalThis.crypto);
+  const randomUUID = crypto.randomUUID.bind(crypto);
   const createObjectURL = function createObjectURL(blob: unknown): string {
     if (typeof NativeBlob !== "function" || !(blob instanceof NativeBlob)) {
       throw new TypeError("URL.createObjectURL: argument is not a Blob");
