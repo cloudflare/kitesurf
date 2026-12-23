@@ -1840,6 +1840,19 @@ export function installGlobals(
     if (built.TransitionEvent) globalThis.TransitionEvent = built.TransitionEvent;
     if (built.AnimationEvent) globalThis.AnimationEvent = built.AnimationEvent;
     if (built.Animation) ksGlobal.Animation = built.Animation;
+    if (built.CSSAnimation) ksGlobalByKey.CSSAnimation = built.CSSAnimation;
+    if (built.CSSTransition) ksGlobalByKey.CSSTransition = built.CSSTransition;
+    if (built.CSSPropertyRule) ksGlobalByKey.CSSPropertyRule = built.CSSPropertyRule;
+    if (built.CSSViewTransitionRule) {
+      ksGlobalByKey.CSSViewTransitionRule = built.CSSViewTransitionRule;
+    }
+    if (built.CSSScopeRule) ksGlobalByKey.CSSScopeRule = built.CSSScopeRule;
+    if (built.CSSNestedDeclarations) {
+      ksGlobalByKey.CSSNestedDeclarations = built.CSSNestedDeclarations;
+    }
+    if (built.CSSStartingStyleRule) {
+      ksGlobalByKey.CSSStartingStyleRule = built.CSSStartingStyleRule;
+    }
     if (built.AnimationEffect) ksGlobal.AnimationEffect = built.AnimationEffect;
     if (built.KeyframeEffect) ksGlobal.KeyframeEffect = built.KeyframeEffect;
     if (built.AnimationTimeline) ksGlobal.AnimationTimeline = built.AnimationTimeline;
@@ -2642,29 +2655,44 @@ export function installGlobals(
       }
       return result;
     };
-    ksGlobal.CSS = {
-      escape(identifier: any) {
-        return String(identifier).replace(/[^a-zA-Z0-9_-]/g, (character) => "\\" + character);
-      },
-      supports(propertyOrCondition: any, value?: any) {
-        if (typeof propertyOrCondition === "string" && typeof value === "string") {
-          return declSupported(propertyOrCondition, value);
-        }
-        if (typeof propertyOrCondition === "string") {
-          const conditionResult = evalCondition(propertyOrCondition);
-          if (conditionResult !== null) return conditionResult === true;
-          const colon = propertyOrCondition.indexOf(":");
-          if (colon > 0) {
-            return declSupported(
-              propertyOrCondition.slice(0, colon).trim(),
-              propertyOrCondition.slice(colon + 1).trim(),
-            );
-          }
-        }
-        return false;
-      },
-      registerProperty(_opts: any) {},
-    };
+    const cssNamespace: any =
+      typeof built.installCssNamespace === "function"
+        ? built.installCssNamespace(ksGlobalByKey, {
+            isDeclarationSupported: (property, value) => declSupported(property, value),
+            isSelectorSupported: (selector) => selectorSupported(selector),
+          })
+        : {
+            escape(identifier: any) {
+              return String(identifier).replace(/[^a-zA-Z0-9_-]/g, (character) => "\\" + character);
+            },
+            supports(propertyOrCondition: any, value?: any) {
+              if (typeof propertyOrCondition === "string" && typeof value === "string") {
+                return declSupported(propertyOrCondition, value);
+              }
+              if (typeof propertyOrCondition === "string") {
+                const conditionResult = evalCondition(propertyOrCondition);
+                if (conditionResult !== null) return conditionResult === true;
+                const colon = propertyOrCondition.indexOf(":");
+                if (colon > 0) {
+                  return declSupported(
+                    propertyOrCondition.slice(0, colon).trim(),
+                    propertyOrCondition.slice(colon + 1).trim(),
+                  );
+                }
+              }
+              return false;
+            },
+            registerProperty(_opts: any) {},
+          };
+    if (typeof built.registerProperty === "function") {
+      Object.defineProperty(cssNamespace, "registerProperty", {
+        value: built.registerProperty,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    }
+    ksGlobal.CSS = cssNamespace;
     for (const unit of [
       "number",
       "percent",
@@ -2730,7 +2758,7 @@ export function installGlobals(
       "dppx",
       "fr",
     ]) {
-      ksGlobal.CSS[unit] = (value: number) => new built.CSSUnitValue(value, unit);
+      cssNamespace[unit] = (value: number) => new built.CSSUnitValue(value, unit);
     }
     class Highlight extends Set<unknown> {
       priority = 0;

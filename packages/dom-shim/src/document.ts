@@ -407,7 +407,9 @@ function parseFontLoadRequest(
 
   let sizeIdx = -1;
   for (let i = 0; i < tokens.length; i++) {
-    const base = tokens[i].text.replace(/\/.*$/, "");
+    const token = tokens[i];
+    if (token === undefined) continue;
+    const base = token.text.replace(/\/.*$/, "");
     if (FONT_SIZE_RE.test(base) || FONT_SIZE_KEYWORD_RE.test(base)) {
       sizeIdx = i;
       break;
@@ -420,7 +422,9 @@ function parseFontLoadRequest(
   let italic = false;
   let weight = 400;
   for (let i = 0; i < sizeIdx; i++) {
-    const token = tokens[i].text.toLowerCase();
+    const entry = tokens[i];
+    if (entry === undefined) continue;
+    const token = entry.text.toLowerCase();
     if (token === "italic" || token === "oblique") {
       italic = true;
     } else if (token === "bold" || token === "bolder") {
@@ -435,9 +439,11 @@ function parseFontLoadRequest(
     }
   }
 
-  let familyStart = tokens[sizeIdx].end;
+  const sizeToken = tokens[sizeIdx];
+  if (sizeToken === undefined) return { families: [], italic: false, weight: 400, text: sampleText };
+  let familyStart = sizeToken.end;
   // Skip optional `/ line-height` when separated by whitespace (`16px / 1.5 Roboto`).
-  if (!tokens[sizeIdx].text.includes("/")) {
+  if (!sizeToken.text.includes("/")) {
     const rest = src.slice(familyStart);
     const slashMatch = /^\s*\/\s*\S+/.exec(rest);
     if (slashMatch) familyStart += slashMatch[0].length;

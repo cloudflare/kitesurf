@@ -83,6 +83,7 @@ import {
   Element,
   HTMLElement,
   HTML_ELEMENT_INTERFACES,
+  HTMLStyleElement,
   ValidityStateImpl,
   resolveElementClass,
   declaredElementNamespace,
@@ -104,6 +105,15 @@ import { installTextEncodingShims } from "./text-encoding.js";
 import { activateLabel, fireChangeOnFocusLoss } from "./element/element.js";
 import { installCoreDomIdlGaps } from "./xml-dom-nodes.js";
 import { VTTCue } from "./element/media.js";
+import {
+  MEDIA_QUERY_CSSOM_INTERFACES,
+  createMatchMedia,
+  evaluateMediaQueryList,
+} from "./media-query-cssom.js";
+import { createRegisterProperty } from "./css-property-registration.js";
+import { linkModernCssRuleParents } from "./cssom-modern-rules.js";
+import { cssEscape, installCssNamespace, patchStyleSheetProperties } from "./cssom-compat.js";
+import { finalizeGeometryInterfaces } from "./geometry.js";
 import {
   ElementInternals,
   CustomStateSet,
@@ -215,6 +225,7 @@ function ksState() {
 
 export { armKsOtel, ksSpan } from "./otel.js";
 import {
+  CSS_ANIMATIONS_INTERFACES,
   KsAnimation,
   KsAnimationEffect,
   KsAnimationPlaybackEvent,
@@ -590,6 +601,14 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     createDocumentTimeline: () => new KsDocumentTimeline(),
   });
   installTreeMutationHooks(dom, nodeFor);
+  linkModernCssRuleParents({
+    CSSRule: CSSRuleInterface,
+    CSSGroupingRule: CSSOM_GLOBALS.CSSGroupingRule,
+  });
+  patchStyleSheetProperties({
+    styleElementPrototype: HTMLStyleElement.prototype,
+    styleSheetPrototype: CSSOM_GLOBALS.StyleSheet.prototype,
+  });
   installEventTargetWhen(KsEventTarget.prototype);
   installEventTargetWhen(Window.prototype);
   finalizeInterface(KsEventTarget, idlInterfaceMeta("EventTarget", { brandOps: true }));
@@ -736,6 +755,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       brandAttrs: true,
     }),
   );
+  finalizeGeometryInterfaces();
   finalizeElementInternalsInterfaces();
 
   const bag = {
@@ -765,6 +785,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     TransitionEvent: KsTransitionEvent,
     AnimationEvent: KsAnimationEvent,
     Animation: KsAnimation,
+    ...CSS_ANIMATIONS_INTERFACES,
     AnimationEffect: KsAnimationEffect,
     KeyframeEffect: KsKeyframeEffect,
     AnimationTimeline: KsAnimationTimeline,
@@ -825,6 +846,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     CSSRule: CSSRuleInterface,
     ...(CSSOM_GLOBALS as Omit<typeof CSSOM_GLOBALS, "CSSStyleSheet" | "CSSRule">),
     ...CSS_TYPED_OM_GLOBALS,
+    ...MEDIA_QUERY_CSSOM_INTERFACES,
+    createMatchMedia,
+    evaluateMediaQueryList,
     Path2D,
     CanvasRenderingContext2D: CanvasRenderingContext2DImpl,
     CanvasGradient: CanvasGradientShim,
@@ -885,6 +909,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     // Its accessors print as native through their shared source (window.ts), so
     // markEngineFunctions skips it.
     namedPropertiesObject: namedPropertiesObject(),
+    installCssNamespace,
+    cssEscape,
+    registerProperty: createRegisterProperty(),
   };
 
   finalizeGeneratedInterfaces(bag, CSS_TYPED_OM_WEBIDL);

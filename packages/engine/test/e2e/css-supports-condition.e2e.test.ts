@@ -37,7 +37,9 @@ test("CSS.supports evaluates the full supports-condition grammar", async ({ cdpS
     not: true,
     nested: true,
     mixedNoParens: false,
-    notUnknown: false,
+    // supports() has no "unknown" result: general-enclosed is false, so "not" flips it.
+    // Chrome 159: CSS.supports("not random-function(foo)") === true.
+    notUnknown: true,
     orUnknown: true,
     andUnknown: false,
     selHas: true,

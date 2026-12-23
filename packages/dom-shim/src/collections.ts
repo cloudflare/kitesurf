@@ -55,6 +55,33 @@ import {
   cssEscape,
   cssString,
 } from "./util/strings.js";
+import {
+  appendMediaListMedium,
+  deleteMediaListMedium,
+  parseMediaListText,
+} from "./cssom-compat.js";
+import {
+  MODERN_CSSOM_RULE_INTERFACES,
+  createCSSScopeRule,
+  createCSSStartingStyleRule,
+  createLiveStyleSheetList,
+  parseContainerPrelude,
+  parseLayerBlockPrelude,
+  parseLayerStatementPrelude,
+  parseScopePrelude,
+  parseStartingStylePrelude,
+} from "./cssom-modern-rules.js";
+import type { StyleSheetList } from "./cssom-modern-rules.js";
+import {
+  CSSPropertyRuleCls,
+  createCSSPropertyRule,
+  parseAtPropertyRule,
+} from "./css-property-registration.js";
+import {
+  CSSViewTransitionRuleCls,
+  createCSSViewTransitionRule,
+  parseViewTransitionRule,
+} from "./css-view-transition-rule.js";
 import { bumpMutationSeq } from "./mutations/seq.js";
 import { recordAttributeMutation } from "./mutations/observer.js";
 import { scrollOffset } from "./layout/scroll.js";
@@ -1460,7 +1487,7 @@ interface FeatureValuesMap {
   [Symbol.iterator](): IterableIterator<[string, number[]]>;
 }
 
-type AnyCssRule = CSSRuleInterface & { keyText?: unknown };
+type AnyCssRule = Idl.CSSRule & { keyText?: unknown };
 type ItemList<T extends object> = T[] & { item(index: number): T | null };
 type RuleList = ItemList<AnyCssRule>;
 
@@ -1542,7 +1569,7 @@ function extractImportSupports(raw: string): { rest: string; supportsText: strin
       continue;
     }
     if ((c === "s" || c === "S") && /^supports\(/i.test(raw.slice(i, i + 9))) {
-      const prev = i > 0 ? raw[i - 1] : " ";
+      const prev = (i > 0 ? raw[i - 1] : " ") ?? " ";
       if (!/[\s)]/.test(prev)) continue;
       const open = i + 8;
       const close = matchingSupportsParen(raw, open);
@@ -1682,10 +1709,7 @@ class MediaListCls implements Idl.MediaList {
   }
   #setText(text: unknown) {
     const old = this.#media.length;
-    this.#media = String(text == null ? "" : text)
-      .split(",")
-      .map((m) => m.trim())
-      .filter(Boolean);
+    this.#media = parseMediaListText(text);
     this.#sync(old);
   }
   #sync(oldLength: number) {
@@ -1710,24 +1734,15 @@ class MediaListCls implements Idl.MediaList {
     return m != null ? m : null;
   }
   appendMedium(medium: string) {
-    const m = String(medium).trim();
-    if (m && !this.#media.includes(m)) {
-      this.#media.push(m);
-      this.#sync(this.#media.length - 1);
+    const prev = this.#media.length;
+    if (appendMediaListMedium(this.#media, medium)) {
+      this.#sync(prev);
       this.#notify();
     }
   }
   deleteMedium(medium: string) {
-    const target = String(medium).trim();
-    const i = this.#media.indexOf(target);
-    if (i < 0) {
-      throw new DOMException(
-        "Failed to execute 'deleteMedium': '" + target + "' is not in the media list",
-        "NotFoundError",
-      );
-    }
     const old = this.#media.length;
-    this.#media.splice(i, 1);
+    deleteMediaListMedium(this.#media, medium);
     this.#sync(old);
     this.#notify();
   }
@@ -1822,7 +1837,7 @@ class CSSMediaRuleCls extends CSSConditionRuleCls {
   set media(v: string) {
     rs<"media">(this).media.mediaText = v == null ? "" : String(v);
   }
-  get conditionText(): string {
+  override get conditionText(): string {
     return rs<"media">(this).media.mediaText;
   }
 }
@@ -1869,13 +1884,13 @@ function atKeywordNameOf(text: unknown): string | null {
   if (s[0] !== "@") return null;
   let name = "";
   for (let i = 1; i < s.length;) {
-    const ch = s[i];
+    const ch = s[i] ?? "";
     if (/[a-zA-Z0-9_-]/.test(ch)) {
       name += ch;
       i++;
       continue;
     }
-    if (ch !== "\\" || i + 1 >= s.length || /[\n\r\f]/.test(s[i + 1])) return null;
+    if (ch !== "\\" || i + 1 >= s.length || /[\n\r\f]/.test(s[i + 1] ?? "")) return null;
     i++;
     const hex = s.slice(i).match(/^[0-9a-fA-F]{1,6}/)?.[0];
     if (hex) {
@@ -1926,7 +1941,7 @@ class CSSPageRuleCls extends CSSGroupingRuleCls implements Idl.CSSPageRule {
   // not the generic grouping-rule grammar CSSGroupingRuleCls.insertRule
   // implements, so this overrides rather than extends it. Duplicates
   // are allowed and document order is kept (WPT cssom/margin-003.html).
-  insertRule(text: string, index?: number) {
+  override insertRule(text: string, index?: number) {
     if (arguments.length === 0) {
       throw new TypeError(
         "Failed to execute 'insertRule': 1 argument required, but only 0 present.",
@@ -1942,14 +1957,16 @@ class CSSPageRuleCls extends CSSGroupingRuleCls implements Idl.CSSPageRule {
     if (split.unbalanced || split.length !== 1 || split.trailingGarbage) {
       throw ruleSyntaxError(text);
     }
-    const name = marginRuleNameOf(split[0].selectorText);
+    const chunk = split[0];
+    if (chunk === undefined) throw ruleSyntaxError(text);
+    const name = marginRuleNameOf(chunk.selectorText);
     if (!name) {
       throw new DOMException(
         "Only margin at-rules may be inserted into a @page rule",
         "SyntaxError",
       );
     }
-    const rule = constructMarginRule(split[0], name, s.parentSheet, this, s.onMutate);
+    const rule = constructMarginRule(chunk, name, s.parentSheet, this, s.onMutate);
     rules.splice(i, 0, rule);
     if (s.onMutate) s.onMutate();
     return i;
@@ -2090,22 +2107,22 @@ class CSSFontFeatureValuesRuleCls extends CSSRuleInterface {
     rs(this).name = String(v == null ? "" : v);
   }
   get annotation(): FeatureValuesMap {
-    return rs<"features">(this).features.annotation;
+    return featureMap(rs<"features">(this), "annotation");
   }
   get ornaments(): FeatureValuesMap {
-    return rs<"features">(this).features.ornaments;
+    return featureMap(rs<"features">(this), "ornaments");
   }
   get stylistic(): FeatureValuesMap {
-    return rs<"features">(this).features.stylistic;
+    return featureMap(rs<"features">(this), "stylistic");
   }
   get swash(): FeatureValuesMap {
-    return rs<"features">(this).features.swash;
+    return featureMap(rs<"features">(this), "swash");
   }
   get characterVariant(): FeatureValuesMap {
-    return rs<"features">(this).features["character-variant"];
+    return featureMap(rs<"features">(this), "character-variant");
   }
   get styleset(): FeatureValuesMap {
-    return rs<"features">(this).features.styleset;
+    return featureMap(rs<"features">(this), "styleset");
   }
 }
 class CSSNamespaceRuleCls extends CSSRuleInterface implements Idl.CSSNamespaceRule {
@@ -2155,7 +2172,7 @@ class CSSKeyframesRuleCls extends CSSRuleInterface implements Idl.CSSKeyframesRu
     // ignored, as CSSOM specifies.
     if (split.unbalanced || split.length !== 1 || split.trailingGarbage) return;
     const parsed = split[0];
-    if (!parsed.selectorText) return;
+    if (parsed === undefined || !parsed.selectorText) return;
     s.childRules.push(constructKeyframe(parsed, s.parentSheet, this, s.onMutate));
     syncKeyframeIndexes(this, s.childRules);
     if (s.onMutate) s.onMutate();
@@ -2179,7 +2196,8 @@ class CSSKeyframesRuleCls extends CSSRuleInterface implements Idl.CSSKeyframesRu
 function findKeyframeIndex(rules: AnyCssRule[], select: unknown): number {
   const want = String(select == null ? "" : select).replace(/\s+/g, "");
   for (let i = rules.length - 1; i >= 0; i--) {
-    if (String(rules[i].keyText).replace(/\s+/g, "") === want) return i;
+    const rule = rules[i];
+    if (rule !== undefined && String(rule.keyText).replace(/\s+/g, "") === want) return i;
   }
   return -1;
 }
@@ -2279,7 +2297,7 @@ defineCounterStyleAttribute(
   },
 );
 for (const idlName of Object.keys(COUNTER_STYLE_IDL_TO_DESC)) {
-  const descName = COUNTER_STYLE_IDL_TO_DESC[idlName];
+  const descName = COUNTER_STYLE_IDL_TO_DESC[idlName] ?? "";
   defineCounterStyleAttribute(
     idlName,
     (self) => {
@@ -2431,6 +2449,7 @@ function parseSingleRuleOrThrow(text: unknown): ParsedRuleChunk {
     throw ruleSyntaxError(t);
   }
   const parsed = split[0];
+  if (parsed === undefined) throw ruleSyntaxError(t);
   const kind = classifyRuleKind(parsed);
   if (kind === "charset" || kind === "invalid" || kind === "margin") {
     throw ruleSyntaxError(t);
@@ -2676,7 +2695,7 @@ function classifyRuleKind(parsed: ParsedRuleChunk): string {
   if (marginRuleNameOf(sel)) return "margin";
   const at = (sel || raw).match(/^@([a-zA-Z-]+)/);
   if (!at) return sel ? "style" : "invalid";
-  const name = at[1].toLowerCase();
+  const name = (at[1] ?? "").toLowerCase();
   switch (name) {
     case "media":
       return "media";
@@ -2705,6 +2724,14 @@ function classifyRuleKind(parsed: ParsedRuleChunk): string {
       return "counter-style";
     case "container":
       return "container";
+    case "property":
+      return "property";
+    case "view-transition":
+      return "view-transition";
+    case "scope":
+      return "scope";
+    case "starting-style":
+      return "starting-style";
     default:
       return KNOWN_AT_RULES.has(name) ? "unknown" : "invalid";
   }
@@ -2793,13 +2820,13 @@ function cssStringEnd(text: string, start: number): number {
 // `start`, or null when the token is malformed.
 function cssUrlTokenEnd(text: string, start: number): number | null {
   let i = start;
-  while (i < text.length && CSS_WHITESPACE.test(text[i])) i++;
+  while (i < text.length && CSS_WHITESPACE.test(text[i] ?? "")) i++;
   const quote = text[i];
   if (quote === '"' || quote === "'") {
     const end = cssStringEnd(text, i);
     if (text[end - 1] !== quote) return null;
     let j = end;
-    while (j < text.length && CSS_WHITESPACE.test(text[j])) j++;
+    while (j < text.length && CSS_WHITESPACE.test(text[j] ?? "")) j++;
     return text[j] === ")" ? j : null;
   }
   const close = text.indexOf(")", i);
@@ -2851,7 +2878,7 @@ function cssTextWithResolvedUrls(cssText: string, baseUrl: string): string {
     if (
       (ch === "u" || ch === "U") &&
       cssText.slice(i, i + 4).toLowerCase() === "url(" &&
-      !/[\w-]/.test(i > 0 ? cssText[i - 1] : "")
+      !/[\w-]/.test(i > 0 ? (cssText[i - 1] ?? "") : "")
     ) {
       const end = cssUrlTokenEnd(cssText, i + 4);
       if (end !== null) {
@@ -2949,6 +2976,14 @@ function makeFeatureValuesMap(onMutateRef: { fn: (() => void) | null }) {
     },
   };
   return { api, map: m };
+}
+
+// Every FEATURE_TYPES key is filled when a @font-feature-values rule is built, so a feature
+// map is always present for its own getters.
+function featureMap(state: RuleStateWith<"features">, name: string): FeatureValuesMap {
+  const map = state.features[name];
+  if (map === undefined) throw new TypeError("Illegal invocation");
+  return map;
 }
 
 const FEATURE_TYPES = [
@@ -3049,16 +3084,14 @@ function constructRule(
   if (kind === "container") {
     const rule = mk(CSSContainerRuleCls);
     const prelude = sel.replace(/^@container/i, "").trim();
-    // An optional container name precedes the query, which starts with "(".
-    const named = prelude.match(/^([_a-zA-Z-][\w-]*)\s+(?=\()/);
-    const containerName = named ? named[1] : "";
-    const containerQuery = named ? prelude.slice(named[0].length).trim() : prelude;
+    const parsedContainer = parseContainerPrelude(prelude);
+    if (parsedContainer === null) return null;
     const st: RuleState = {
       ...base,
       typeNum: 0,
       conditionText: prelude,
-      containerName,
-      containerQuery,
+      containerName: parsedContainer.containerName,
+      containerQuery: parsedContainer.containerQuery,
       childRules: undefined,
       serialize() {
         return "@container" + (prelude ? " " + prelude : "") + serializeChildBlock(st.childRules);
@@ -3075,11 +3108,14 @@ function constructRule(
   }
 
   if (kind === "layer-block") {
+    const rawName = sel.replace(/^@layer/i, "").trim();
+    const validatedName = parseLayerBlockPrelude(rawName);
+    if (validatedName === null) return null;
     const rule = mk(CSSLayerBlockRuleCls);
     const st: RuleState = {
       ...base,
       typeNum: 0,
-      name: sel.replace(/^@layer/i, "").trim(),
+      name: validatedName,
       childRules: undefined,
       serialize() {
         return "@layer" + (st.name ? " " + st.name : "") + serializeChildBlock(st.childRules);
@@ -3094,27 +3130,79 @@ function constructRule(
   }
 
   if (kind === "layer-statement") {
-    const rule = mk(CSSLayerStatementRuleCls);
     const names = raw
       .replace(/^@layer/i, "")
       .replace(/;\s*$/, "")
       .trim();
-    const list = names
-      ? names
-          .split(",")
-          .map((s: string) => s.trim())
-          .filter(Boolean)
-      : [];
+    const validatedList = parseLayerStatementPrelude(names);
+    if (validatedList === null) return null;
+    const rule = mk(CSSLayerStatementRuleCls);
     const st: RuleState = {
       ...base,
       typeNum: 0,
-      nameList: Object.freeze(list.slice()),
+      nameList: validatedList,
       serialize() {
-        return "@layer " + list.join(", ") + ";";
+        return "@layer " + validatedList.join(", ") + ";";
       },
     };
     ruleState.set(rule, st);
     return rule;
+  }
+
+  if (kind === "property") {
+    const prelude = sel.replace(/^@property/i, "").trim();
+    const parsedProp = parseAtPropertyRule(prelude, parsed.declText || "");
+    if (parsedProp === null) return null;
+    return createCSSPropertyRule({
+      ...parsedProp,
+      parentRule,
+      parentStyleSheet: parentSheet,
+    });
+  }
+
+  if (kind === "view-transition") {
+    if (sel.replace(/^@view-transition/i, "").trim() !== "") return null;
+    const vt = parseViewTransitionRule(parsed.declText || "");
+    return createCSSViewTransitionRule({
+      ...vt,
+      parentRule,
+      parentStyleSheet: parentSheet,
+    });
+  }
+
+  if (kind === "scope") {
+    const prelude = sel.replace(/^@scope/i, "").trim();
+    const parsedScope = parseScopePrelude(prelude);
+    if (parsedScope === null) return null;
+    const children = parseChildRules(parsed.declText, parentSheet, null, onMutate);
+    return createCSSScopeRule({
+      start: parsedScope.start,
+      end: parsedScope.end,
+      cssRules: [...children],
+      createRule: (ruleText) => {
+        const chunk = parseSingleRuleOrThrow(ruleText);
+        return constructRule(chunk, parentSheet, null, onMutate);
+      },
+      onMutate,
+      parentRule,
+      parentStyleSheet: parentSheet,
+    });
+  }
+
+  if (kind === "starting-style") {
+    const prelude = sel.replace(/^@starting-style/i, "").trim();
+    if (!parseStartingStylePrelude(prelude)) return null;
+    const children = parseChildRules(parsed.declText, parentSheet, null, onMutate);
+    return createCSSStartingStyleRule({
+      cssRules: [...children],
+      createRule: (ruleText) => {
+        const chunk = parseSingleRuleOrThrow(ruleText);
+        return constructRule(chunk, parentSheet, null, onMutate);
+      },
+      onMutate,
+      parentRule,
+      parentStyleSheet: parentSheet,
+    });
   }
 
   if (kind === "import") {
@@ -3237,8 +3325,10 @@ function constructRule(
     for (const t of FEATURE_TYPES) features[t] = makeFeatureValuesMap(onMutateRef).api;
     for (const p of splitStylesheetRules(String(parsed.declText || ""))) {
       const fm = String(p.selectorText || "").match(/^@([a-zA-Z-]+)$/);
-      if (!fm || !FEATURE_TYPES.includes(fm[1].toLowerCase())) continue;
-      const target = features[fm[1].toLowerCase()];
+      const featureType = fm?.[1]?.toLowerCase();
+      if (!featureType || !FEATURE_TYPES.includes(featureType)) continue;
+      const target = features[featureType];
+      if (!target) continue;
       for (const decl of String(p.declText || "").split(";")) {
         const colon = decl.indexOf(":");
         if (colon <= 0) continue;
@@ -3262,7 +3352,7 @@ function constructRule(
         const blocks: string[] = [];
         for (const t of FEATURE_TYPES) {
           const map = features[t];
-          if (!map.size) continue;
+          if (!map?.size) continue;
           const entries: string[] = [];
           map.forEach((v: number[], k: string) => entries.push(k + ": " + v.join(" ") + ";"));
           blocks.push("@" + t + " { " + entries.join(" ") + " }");
@@ -3399,7 +3489,8 @@ function securityError(message: string): Error {
 // there, or null when the position is valid.
 function ruleKindBefore(rules: AnyCssRule[], end: number, kind: string): string | null {
   for (let j = 0; j < end; j++) {
-    const k = ruleState.get(rules[j])?.kind;
+    const rule = rules[j];
+    const k = rule ? ruleState.get(rule)?.kind : undefined;
     if (!k) continue;
     if (kind === "import" && (k === "import" || k === "charset" || k === "layer-statement")) {
       continue;
@@ -3520,9 +3611,7 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
   }
   function remirror() {
     if (!(isStyleEl && id >= 0)) return;
-    for (let idx = 0; idx < rules.length; idx++) {
-      ruleTexts[idx] = ruleTextForCascade(rules[idx]);
-    }
+    for (const [idx, rule] of rules.entries()) ruleTexts[idx] = ruleTextForCascade(rule);
     ruleTexts.length = rules.length;
     mirrorRuleTexts();
   }
@@ -3915,9 +4004,7 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
       }
     };
     const rerender = () => {
-      for (let idx = 0; idx < rules.length; idx++) {
-        ruleTexts[idx] = rules[idx].cssText;
-      }
+      for (const [idx, rule] of rules.entries()) ruleTexts[idx] = rule.cssText;
       ruleTexts.length = rules.length;
       syncMirrors();
     };
@@ -4078,6 +4165,11 @@ function makeImportedSheet(
   return sheet;
 }
 
+for (const ruleClass of [CSSPropertyRuleCls, CSSViewTransitionRuleCls]) {
+  Object.setPrototypeOf(ruleClass, CSSRuleInterface);
+  Object.setPrototypeOf(ruleClass.prototype, CSSRuleInterface.prototype);
+}
+
 const CSSOM_GLOBALS = {
   CSSRule: CSSRuleInterface,
   CSSGroupingRule: CSSGroupingRuleCls,
@@ -4102,6 +4194,9 @@ const CSSOM_GLOBALS = {
   MediaList: MediaListCls,
   StyleSheet: StyleSheetCls,
   CSSStyleSheet: CSSStyleSheetCtor,
+  CSSPropertyRule: CSSPropertyRuleCls,
+  CSSViewTransitionRule: CSSViewTransitionRuleCls,
+  ...MODERN_CSSOM_RULE_INTERFACES,
 } as const;
 for (const [n, C] of Object.entries(CSSOM_GLOBALS) as Array<[string, { prototype: object }]>) {
   Object.defineProperty(C, "name", { value: n, configurable: true });
@@ -4344,7 +4439,7 @@ getInternals().documentRootChildrenChanged = (node, removed) => {
 
 // A live list, as browsers return: a reference taken before a sheet is inserted sees it, so a
 // loader polling a saved `document.styleSheets` for its link ends. Contents refresh per mutation.
-function makeStyleSheetList(): ItemList<CSSStyleSheetCtor> {
+function makeStyleSheetList(): StyleSheetList {
   let cached: CSSStyleSheetCtor[] | null = null;
   let cachedSeq = -1;
   const current = (): CSSStyleSheetCtor[] => {
@@ -4355,45 +4450,7 @@ function makeStyleSheetList(): ItemList<CSSStyleSheetCtor> {
     }
     return cached;
   };
-  const target: CSSStyleSheetCtor[] = [];
-  Object.defineProperty(target, "item", {
-    value: function item(index: unknown) {
-      const i = typeof index === "number" ? index : 0;
-      return current()[i] || null;
-    },
-    configurable: true,
-    enumerable: false,
-    writable: true,
-  });
-  const proxy = new Proxy(target, {
-    get(t, prop, receiver) {
-      if (prop === "length") return current().length;
-      if (typeof prop === "string" && /^\d+$/.test(prop)) return current()[+prop];
-      return Reflect.get(t, prop, receiver);
-    },
-    has(t, prop) {
-      if (typeof prop === "string" && /^\d+$/.test(prop)) return +prop < current().length;
-      return Reflect.has(t, prop);
-    },
-    set(t, prop, value, receiver) {
-      if (prop === "length" || (typeof prop === "string" && /^\d+$/.test(prop))) return false;
-      return Reflect.set(t, prop, value, receiver);
-    },
-    ownKeys(t) {
-      return Array.from(new Set([...current().map((_, i) => String(i)), ...Reflect.ownKeys(t)]));
-    },
-    getOwnPropertyDescriptor(t, prop) {
-      if (typeof prop === "string" && /^\d+$/.test(prop)) {
-        const sheet = current()[+prop];
-        return sheet === undefined
-          ? undefined
-          : { value: sheet, writable: false, enumerable: true, configurable: true };
-      }
-      return Reflect.getOwnPropertyDescriptor(t, prop);
-    },
-  });
-  // SAFETY: item is installed on the proxied Array. Verified by cssom-rule-interfaces.e2e.test.ts.
-  return proxy as ItemList<CSSStyleSheetCtor>;
+  return createLiveStyleSheetList(current);
 }
 
 function collectStyleSheets(): CSSStyleSheetCtor[] {

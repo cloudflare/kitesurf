@@ -9,8 +9,9 @@ import type * as Idl from "./idl/types.generated.js";
 import { KsEvent, setEventCurrentTarget, setEventTarget } from "./events/event.js";
 import { isEventListenerAllowed } from "./events/dispatch.js";
 import { bumpMutationSeq } from "./mutations/seq.js";
-import { dom, ksGlobal } from "./state.js";
+import { dom, ksGlobal, opts } from "./state.js";
 import { ksInternals } from "./internals.js";
+import { finalizeInterface } from "./webidl.js";
 
 type TaskScheduler = (fn: () => void, ms: number) => unknown;
 type Direction = "normal" | "reverse" | "alternate" | "alternate-reverse";
@@ -21,6 +22,34 @@ const DIRECTIONS: readonly Direction[] = ["normal", "reverse", "alternate", "alt
 const FILLS: readonly Fill[] = ["none", "forwards", "backwards", "both", "auto"];
 const COMPOSITES: readonly Composite[] = ["replace", "add", "accumulate", "auto"];
 const RESERVED_KEYFRAME_KEYS = new Set(["offset", "easing", "composite"]);
+// Properties that exist but do not animate. Keyframe processing must not read them at all,
+// so a getter defined on one is never invoked (web-animations-1 §5.3.1 step 1).
+const NON_ANIMATABLE_KEYFRAME_PROPS = new Set([
+  "animation",
+  "animationComposition",
+  "animationDelay",
+  "animationDirection",
+  "animationDuration",
+  "animationFillMode",
+  "animationIterationCount",
+  "animationName",
+  "animationPlayState",
+  "animationTimeline",
+  "animationTimingFunction",
+  "contain",
+  "direction",
+  "textCombineUpright",
+  "textOrientation",
+  "transition",
+  "transitionBehavior",
+  "transitionDelay",
+  "transitionDuration",
+  "transitionProperty",
+  "transitionTimingFunction",
+  "unicodeBidi",
+  "willChange",
+  "writingMode",
+]);
 const ILLEGAL = Symbol("ks-animation-internal");
 
 // Page-script hands over the timer wheel's setTimeout so finish/cancel events share the
@@ -181,6 +210,36 @@ function cssPropertyName(key: string): string | null {
   return css.startsWith("webkit-") ? "-" + css : css;
 }
 
+// Bounded so a page that feeds random property names cannot grow the cache without limit.
+const MAX_KEYFRAME_PROPERTY_CACHE = 1024;
+const animatablePropertyCache = new Map<string, boolean>();
+
+// Whether the property animates at all. Without a canonicalizer the name cannot be checked,
+// so unknown names are kept rather than silently dropped.
+function cssPropertyAnimates(property: string): boolean {
+  const cached = animatablePropertyCache.get(property);
+  if (cached !== undefined) return cached;
+  const canon = opts?.canonicalizeInlineStyle;
+  if (typeof canon !== "function") return true;
+  let animates: boolean;
+  try {
+    animates = canon(`${property}: initial`).length > 0;
+  } catch {
+    animates = false;
+  }
+  if (animatablePropertyCache.size >= MAX_KEYFRAME_PROPERTY_CACHE) animatablePropertyCache.clear();
+  animatablePropertyCache.set(property, animates);
+  return animates;
+}
+
+// A keyframe key is read only when it names an animatable CSS property; the check happens
+// before Reflect.get, so accessors on anything else are never invoked.
+function isAnimatableKeyframeKey(key: string): boolean {
+  if (RESERVED_KEYFRAME_KEYS.has(key) || NON_ANIMATABLE_KEYFRAME_PROPS.has(key)) return false;
+  const css = cssPropertyName(key);
+  return css !== null && cssPropertyAnimates(css);
+}
+
 function keyframeOffset(value: unknown): number | null {
   if (value === undefined || value === null) return null;
   const n = Number(value);
@@ -202,16 +261,24 @@ function toList(value: unknown): unknown[] {
 function computeMissingOffsets(frames: Keyframe[]): void {
   if (frames.length === 0) return;
   for (const f of frames) f.computedOffset = f.offset ?? NaN;
-  if (frames.length > 1 && Number.isNaN(frames[0].computedOffset)) frames[0].computedOffset = 0;
+  const first = frames[0];
+  if (first !== undefined && frames.length > 1 && Number.isNaN(first.computedOffset)) {
+    first.computedOffset = 0;
+  }
   const last = frames[frames.length - 1];
+  if (last === undefined) return;
   if (Number.isNaN(last.computedOffset)) last.computedOffset = 1;
   let prev = 0;
   for (let i = 1; i < frames.length; i++) {
-    if (Number.isNaN(frames[i].computedOffset)) continue;
+    const frame = frames[i];
+    if (frame === undefined || Number.isNaN(frame.computedOffset)) continue;
     const span = i - prev;
+    const start = frames[prev];
+    const a = start === undefined ? 0 : start.computedOffset;
     for (let j = prev + 1; j < i; j++) {
-      const a = frames[prev].computedOffset;
-      frames[j].computedOffset = a + ((frames[i].computedOffset - a) * (j - prev)) / span;
+      const target = frames[j];
+      if (target === undefined) continue;
+      target.computedOffset = a + ((frame.computedOffset - a) * (j - prev)) / span;
     }
     prev = i;
   }
@@ -244,8 +311,7 @@ function processKeyframes(input: unknown): Keyframe[] {
       else throw new TypeError("Keyframes must be objects.");
       const props = new Map<string, string>();
       for (const key of Object.keys(k)) {
-        if (!RESERVED_KEYFRAME_KEYS.has(key) && cssPropertyName(key))
-          props.set(key, String(Reflect.get(k, key)));
+        if (isAnimatableKeyframeKey(key)) props.set(key, String(Reflect.get(k, key)));
       }
       const easing: unknown = Reflect.get(k, "easing");
       const composite: unknown = Reflect.get(k, "composite");
@@ -263,7 +329,7 @@ function processKeyframes(input: unknown): Keyframe[] {
   } else {
     const byOffset = new Map<number, Map<string, string>>();
     for (const key of Object.keys(input).sort()) {
-      if (RESERVED_KEYFRAME_KEYS.has(key) || !cssPropertyName(key)) continue;
+      if (!isAnimatableKeyframeKey(key)) continue;
       const values = toList(Reflect.get(input, key)).map(String);
       values.forEach((value, i) => {
         const at = values.length === 1 ? 1 : i / (values.length - 1);
@@ -277,14 +343,18 @@ function processKeyframes(input: unknown): Keyframe[] {
     }
     const offset: unknown = Reflect.get(input, "offset");
     const offsets = offset === undefined ? [] : toList(offset);
-    offsets.slice(0, frames.length).forEach((o, i) => {
-      frames[i].offset = keyframeOffset(o);
+    if (offsets.length > frames.length) {
+      throw new TypeError("Offsets must not have more items than the keyframes they apply to.");
+    }
+    offsets.forEach((o, i) => {
+      const frame = frames[i];
+      if (frame !== undefined) frame.offset = keyframeOffset(o);
     });
     const easing: unknown = Reflect.get(input, "easing");
     const easings = easing === undefined ? [] : toList(easing).map(String);
     if (easings.length)
       frames.forEach((f, i) => {
-        f.easing = easings[i % easings.length];
+        f.easing = easings[i % easings.length] ?? "";
       });
     const composite: unknown = Reflect.get(input, "composite");
     const composites = composite === undefined ? [] : toList(composite);
@@ -422,24 +492,31 @@ export class KsAnimationEffect implements Idl.AnimationEffect {
     const orNull = (n: number) => (Number.isNaN(n) ? null : n);
     return {
       ...this.getTiming(),
+      // The computed timing reports a resolved start time; an effect alone starts at zero.
+      startTime: 0,
       fill: t.fill === "auto" ? "none" : t.fill,
       duration: t.duration === "auto" ? 0 : t.duration,
-      activeDuration: out[1],
-      endTime: out[2],
+      activeDuration: this._activeDuration(),
+      endTime: this._endTime(),
       localTime,
-      progress: orNull(out[3]),
-      currentIteration: orNull(out[4]),
+      progress: orNull(out[3] ?? Number.NaN),
+      currentIteration: orNull(out[4] ?? Number.NaN),
     };
   }
   updateTiming(timing?: Idl.OptionalEffectTiming): void {
     applyTiming(this._timing, timing);
     this._changed();
   }
-  _endTime(): number {
+  // 0 * Infinity is NaN, but a zero-duration effect has no active time at all.
+  _activeDuration(): number {
     const t = this._timing;
     const duration = t.duration === "auto" ? 0 : t.duration;
-    const active = duration === 0 || t.iterations === 0 ? 0 : duration * t.iterations;
-    return Math.max(t.delay + active + t.endDelay, 0);
+    if (duration === 0 || t.iterations === 0) return 0;
+    return duration * t.iterations;
+  }
+  _endTime(): number {
+    const t = this._timing;
+    return Math.max(t.delay + this._activeDuration() + t.endDelay, 0);
   }
   _changed(): void {
     this._animation?._effectChanged();
@@ -460,9 +537,85 @@ function isStyleDeclaration(value: unknown): value is Idl.CSSStyleDeclaration {
   );
 }
 
+// Pseudo-elements a keyframe effect may target. The name is matched case-insensitively and
+// serialized lowercase; an argument keeps its case (::highlight(camelCase)).
+const SIMPLE_PSEUDO_ELEMENTS = new Set([
+  "after",
+  "backdrop",
+  "before",
+  "checkmark",
+  "column",
+  "cue",
+  "cue-region",
+  "details-content",
+  "file-selector-button",
+  "first-letter",
+  "first-line",
+  "grammar-error",
+  "marker",
+  "picker",
+  "picker-icon",
+  "placeholder",
+  "scroll-marker",
+  "scroll-marker-group",
+  "search-text",
+  "selection",
+  "spelling-error",
+  "target-text",
+  "view-transition",
+]);
+const LEGACY_PSEUDO_ELEMENTS = new Set(["after", "before", "first-letter", "first-line"]);
+const FUNCTIONAL_PSEUDO_ELEMENTS = new Set([
+  "cue",
+  "cue-region",
+  "highlight",
+  "part",
+  "slotted",
+  "view-transition-group",
+  "view-transition-image-pair",
+  "view-transition-new",
+  "view-transition-old",
+]);
+
+// web-animations-1 §5.3 "valid pseudo-element": null stays null, the four single-colon
+// spellings are legacy aliases, and anything that is not a known pseudo-element throws.
+function normalizePseudoElement(value: string | null): string | null {
+  if (value === null) return null;
+  const text = String(value);
+  const singleColon = text.startsWith(":") && !text.startsWith("::");
+  if (!singleColon && !text.startsWith("::")) {
+    throw domException(`'${text}' is not a valid pseudo-element.`, "SyntaxError");
+  }
+  const body = text.slice(singleColon ? 1 : 2);
+  const open = body.indexOf("(");
+  const name = (open < 0 ? body : body.slice(0, open)).toLowerCase();
+  if (!name || !/^[a-z][a-z0-9-]*$/.test(name)) {
+    throw domException(`'${text}' is not a valid pseudo-element.`, "SyntaxError");
+  }
+  if (singleColon) {
+    if (open >= 0 || !LEGACY_PSEUDO_ELEMENTS.has(name)) {
+      throw domException(`'${text}' is not a valid pseudo-element.`, "SyntaxError");
+    }
+    return `::${name}`;
+  }
+  if (open < 0) {
+    if (!SIMPLE_PSEUDO_ELEMENTS.has(name)) {
+      throw domException(`'${text}' is not a valid pseudo-element.`, "SyntaxError");
+    }
+    return `::${name}`;
+  }
+  if (!body.endsWith(")") || !FUNCTIONAL_PSEUDO_ELEMENTS.has(name)) {
+    throw domException(`'${text}' is not a valid pseudo-element.`, "SyntaxError");
+  }
+  const argument = body.slice(open + 1, -1).trim();
+  if (!argument) throw domException(`'${text}' is not a valid pseudo-element.`, "SyntaxError");
+  return `::${name}(${argument})`;
+}
+
 export class KsKeyframeEffect extends KsAnimationEffect implements Idl.KeyframeEffect {
   #target: Idl.Element | null = null;
   #composite: "replace" | "add" | "accumulate" = "replace";
+  #pseudoElement: string | null = null;
   _keyframes: Keyframe[] = [];
   // The copy constructor's KeyframeEffect source, or a target element.
   constructor(
@@ -474,6 +627,7 @@ export class KsKeyframeEffect extends KsAnimationEffect implements Idl.KeyframeE
     if (target instanceof KsKeyframeEffect) {
       this.#target = target.#target;
       this.#composite = target.#composite;
+      this.#pseudoElement = target.#pseudoElement;
       this._keyframes = target._keyframes.map((f) => ({ ...f, props: new Map(f.props) }));
       this._timing = { ...target._timing };
       return;
@@ -496,6 +650,10 @@ export class KsKeyframeEffect extends KsAnimationEffect implements Idl.KeyframeE
           ["replace", "add", "accumulate"] as const,
           "CompositeOperation",
         );
+      const pseudoElement = typeof options === "object" ? options.pseudoElement : undefined;
+      if (pseudoElement !== undefined && pseudoElement !== null) {
+        this.#pseudoElement = normalizePseudoElement(pseudoElement);
+      }
     }
   }
   get target(): Idl.Element | null {
@@ -507,12 +665,17 @@ export class KsKeyframeEffect extends KsAnimationEffect implements Idl.KeyframeE
     this.#target = value;
     this._changed();
   }
-  // Limitation: no pseudo-element targets. The Rust side attaches script animations to
-  // an element's own animation set, never to its ::before/::after sets.
+  // Limitation: the Rust side attaches script animations to an element's own animation set,
+  // never to its ::before/::after sets, so a pseudo-element target does not draw yet.
   get pseudoElement(): string | null {
-    return null;
+    return this.#pseudoElement;
   }
-  set pseudoElement(_value: string | null) {}
+  set pseudoElement(value: string | null) {
+    const pseudo = normalizePseudoElement(value);
+    if (pseudo === this.#pseudoElement) return;
+    this.#pseudoElement = pseudo;
+    this._changed();
+  }
   get composite(): "replace" | "add" | "accumulate" {
     return this.#composite;
   }
@@ -579,6 +742,8 @@ const released =
       })
     : null;
 
+type PendingTask = "none" | "play" | "pause";
+
 export class KsAnimation implements Idl.Animation {
   readonly _ksId = nextAnimationId++;
   #id = "";
@@ -594,6 +759,14 @@ export class KsAnimation implements Idl.Animation {
   #rejectFinished!: (e: unknown) => void;
   #finishedSettled = false;
   #finishTimer = 0;
+  // The pending play/pause task (web-animations-1 §4.4.12). A new task replaces the old one:
+  // the generation bump makes the superseded frame callback a no-op.
+  #pendingTask: PendingTask = "none";
+  #pendingPlaybackRate: number | null = null;
+  #readySettled = true;
+  #resolveReady!: (a: KsAnimation) => void;
+  #rejectReady!: (e: unknown) => void;
+  #pendingGeneration = 0;
   #listeners = new Map<string, ListenerEntry[]>();
   #handlers = new Map<string, Idl.EventHandlerNonNull>();
   #pushedEffect = false;
@@ -633,6 +806,10 @@ export class KsAnimation implements Idl.Animation {
     const previous = this.currentTime;
     this.#timeline = value;
     if (previous !== null) this.#silentlySetCurrentTime(previous);
+    // A play() issued without a timeline could not schedule its task; attaching one starts it.
+    if (value !== null && this.#pendingTask !== "none") {
+      this.#schedulePendingTask(this.#pendingTask);
+    }
     this.#updateFinishedState(false, false);
   }
   get startTime(): number | null {
@@ -643,6 +820,8 @@ export class KsAnimation implements Idl.Animation {
     const timelineTime = this.#timeline?.currentTime ?? null;
     if (timelineTime === null && time !== null) this.#holdTime = null;
     const previous = this.currentTime;
+    // Setting a start time completes any pending play or pause task synchronously.
+    this.#abortPendingTask();
     this.#startTime = time;
     if (time !== null) this.#holdTime = this.#rate !== 0 ? null : previous;
     else this.#holdTime = previous;
@@ -659,7 +838,10 @@ export class KsAnimation implements Idl.Animation {
       if (this.currentTime !== null) throw new TypeError("currentTime cannot be set to null.");
       return;
     }
-    this.#silentlySetCurrentTime(finiteDouble(value, "currentTime"));
+    const time = finiteDouble(value, "currentTime");
+    // Seeking a pause-pending animation completes the pause before the seek is applied.
+    if (this.#pendingTask === "pause") this.#commitPendingTask();
+    this.#silentlySetCurrentTime(time);
     this.#updateFinishedState(true, false);
   }
   get playbackRate(): number {
@@ -668,18 +850,19 @@ export class KsAnimation implements Idl.Animation {
   set playbackRate(value: number) {
     const previous = this.currentTime;
     this.#rate = finiteDouble(value, "playbackRate");
+    this.#pendingPlaybackRate = null;
     if (previous !== null) this.#silentlySetCurrentTime(previous);
     this.#updateFinishedState(true, false);
   }
   get playState(): "idle" | "running" | "paused" | "finished" {
+    const rate = this.#pendingPlaybackRate ?? this.#rate;
     const current = this.currentTime;
-    if (current === null && this.#startTime === null) return "idle";
-    if (this.#startTime === null) return "paused";
+    const pendingPlay = this.#pendingTask === "play";
+    if (current === null && this.#startTime === null && this.#pendingTask === "none") return "idle";
+    if (this.#pendingTask === "pause") return "paused";
+    if (this.#startTime === null && !pendingPlay) return "paused";
     const end = this.#effect?._endTime() ?? 0;
-    if (
-      current !== null &&
-      ((this.#rate > 0 && current >= end) || (this.#rate < 0 && current <= 0))
-    )
+    if (current !== null && ((rate > 0 && current >= end) || (rate < 0 && current <= 0)))
       return "finished";
     return "running";
   }
@@ -687,7 +870,7 @@ export class KsAnimation implements Idl.Animation {
     return "active";
   }
   get pending(): boolean {
-    return false;
+    return this.#pendingTask !== "none";
   }
   get ready(): Promise<KsAnimation> {
     return this.#ready;
@@ -715,34 +898,36 @@ export class KsAnimation implements Idl.Animation {
   }
 
   play(): void {
+    const rate = this.#pendingPlaybackRate ?? this.#rate;
+    // Aborting a pause keeps the ready promise (and the start time) it was created with.
+    if (this.#pendingTask === "pause") {
+      this.#holdTime = this.currentTime;
+      this.#pendingTask = "none";
+      ++this.#pendingGeneration;
+      this.#applyPendingPlaybackRate();
+    }
     const end = this.#effect?._endTime() ?? 0;
     const current = this.currentTime;
     let seek: number | null = null;
-    if (this.#rate > 0 && (current === null || current < 0 || current >= end)) seek = 0;
-    else if (this.#rate < 0 && (current === null || current <= 0 || current > end)) {
+    if (rate > 0 && (current === null || current < 0 || current >= end)) seek = 0;
+    else if (rate < 0 && (current === null || current <= 0 || current > end)) {
       if (end === Infinity)
         throw domException(
           "Cannot play reversed Animation with infinite target effect end.",
           "InvalidStateError",
         );
       seek = end;
-    } else if (this.#rate === 0 && current === null) seek = 0;
-    if (seek !== null) this.#holdTime = seek;
-    if (this.#holdTime !== null) {
-      const now = this.#timeline?.currentTime ?? null;
-      if (now !== null) {
-        this.#startTime = this.#rate === 0 ? now : now - this.#holdTime / this.#rate;
-        if (this.#rate !== 0) this.#holdTime = null;
-      } else {
-        this.#startTime = null;
-      }
+    } else if (rate === 0 && current === null) seek = 0;
+    if (seek !== null) {
+      this.#holdTime = seek;
+      this.#startTime = null;
     }
-    this.#ready = Promise.resolve(this);
     relevantAnimations.add(this);
+    if (this.#holdTime !== null && this.#timeline !== null) this.#schedulePendingTask("play");
     this.#updateFinishedState(false, false);
   }
   pause(): void {
-    if (this.playState === "paused") return;
+    if (this.playState === "paused" && this.#pendingTask === "none") return;
     let current = this.currentTime;
     if (current === null) {
       if (this.#rate >= 0) current = 0;
@@ -757,12 +942,12 @@ export class KsAnimation implements Idl.Animation {
       }
     }
     this.#holdTime = current;
-    this.#startTime = null;
-    this.#ready = Promise.resolve(this);
     relevantAnimations.add(this);
+    this.#schedulePendingTask("pause");
     this.#updateFinishedState(false, false);
   }
   finish(): void {
+    this.#applyPendingPlaybackRate();
     const end = this.#effect?._endTime() ?? 0;
     if (this.#rate === 0 || (this.#rate > 0 && end === Infinity)) {
       throw domException(
@@ -771,8 +956,9 @@ export class KsAnimation implements Idl.Animation {
       );
     }
     const limit = this.#rate > 0 ? end : 0;
-    this.#silentlySetCurrentTime(limit);
+    this.#abortPendingTask();
     const now = this.#timeline?.currentTime ?? null;
+    this.#holdTime = limit;
     if (this.#startTime === null && now !== null) {
       this.#startTime = now - limit / this.#rate;
       this.#holdTime = null;
@@ -780,16 +966,19 @@ export class KsAnimation implements Idl.Animation {
     this.#updateFinishedState(true, true);
   }
   cancel(): void {
-    if (this.playState !== "idle") {
-      this.#ready = Promise.resolve(this);
+    if (this.playState !== "idle" || this.#pendingTask !== "none") {
+      this.#rejectReadyPromise();
       if (!this.#finishedSettled) {
-        this.#finished.catch(() => {});
         this.#rejectFinished(domException("The user aborted a request.", "AbortError"));
       }
       this.#newFinishedPromise();
       const timelineTime = this.#timeline?.currentTime ?? null;
       scheduleTask(() => this.#fire("cancel", null, timelineTime), 0);
     }
+    this.#pendingTask = "none";
+    this.#pendingPlaybackRate = null;
+    ++this.#pendingGeneration;
+    ++this.#finishTimer;
     this.#holdTime = null;
     this.#startTime = null;
     this.#previousCurrentTime = null;
@@ -799,20 +988,45 @@ export class KsAnimation implements Idl.Animation {
   reverse(): void {
     if (this.#timeline === null)
       throw domException("Cannot reverse an Animation with no timeline.", "InvalidStateError");
-    const original = this.#rate;
-    const previous = this.currentTime;
-    this.#rate = -original;
-    if (previous !== null) this.#silentlySetCurrentTime(previous);
+    const rate = this.#pendingPlaybackRate ?? this.#rate;
+    const end = this.#effect?._endTime() ?? 0;
+    const current = this.currentTime;
+    if (current === null && end === Infinity && rate > 0)
+      throw domException(
+        "Cannot reverse an Animation with an infinite target effect end.",
+        "InvalidStateError",
+      );
+    const previousPending = this.#pendingPlaybackRate;
+    const previousHold = this.#holdTime;
+    const previousStart = this.#startTime;
+    if (rate !== 0) this.#pendingPlaybackRate = -rate;
+    if (current !== null) this.#holdTime = current;
     try {
       this.play();
-    } catch (e) {
-      this.#rate = original;
-      if (previous !== null) this.#silentlySetCurrentTime(previous);
-      throw e;
+    } catch (error) {
+      this.#pendingPlaybackRate = previousPending;
+      this.#holdTime = previousHold;
+      this.#startTime = previousStart;
+      throw error;
     }
   }
   updatePlaybackRate(rate: number): void {
-    this.playbackRate = rate;
+    const value = finiteDouble(rate, "playbackRate");
+    const previous = this.playState;
+    this.#pendingPlaybackRate = value;
+    // A pending pause is not a settled pause: its rate must wait for the pause to complete.
+    const settled =
+      previous === "idle" ||
+      (previous === "paused" && this.#pendingTask !== "pause") ||
+      previous === "finished" ||
+      this.#timeline === null ||
+      this.currentTime === null;
+    if (settled) {
+      this.#applyPendingPlaybackRate();
+      if (previous === "finished") this.#updateFinishedState(false, false);
+      return;
+    }
+    this.#schedulePendingTask("play");
   }
   persist(): void {}
   commitStyles(): void {
@@ -897,6 +1111,94 @@ export class KsAnimation implements Idl.Animation {
       this.#resolveFinished = resolve;
       this.#rejectFinished = reject;
     });
+    // cancel() rejects the finished promise; an unobserved rejection must not surface.
+    this.#finished.catch(() => {});
+  }
+
+  // web-animations-1 §4.4.12: a pending task owns a fresh ready promise, and a second task
+  // requested before the first settles reuses that same promise rather than replacing it.
+  #ensurePendingReadyPromise(): void {
+    if (!this.#readySettled) return;
+    this.#readySettled = false;
+    this.#ready = new Promise<KsAnimation>((resolve, reject) => {
+      this.#resolveReady = resolve;
+      this.#rejectReady = reject;
+    });
+    this.#ready.catch(() => {});
+  }
+
+  #resolveReadyPromise(): void {
+    if (this.#readySettled) return;
+    this.#readySettled = true;
+    this.#resolveReady(this);
+  }
+
+  #rejectReadyPromise(): void {
+    if (this.#readySettled) return;
+    this.#readySettled = true;
+    this.#rejectReady(domException("The user aborted a request.", "AbortError"));
+    this.#ready = Promise.resolve(this);
+  }
+
+  // Cancels a pending play or pause task: its frame callback becomes a no-op and the ready
+  // promise it was waiting on resolves now.
+  #abortPendingTask(): void {
+    if (this.#pendingTask === "none") return;
+    this.#pendingTask = "none";
+    ++this.#pendingGeneration;
+    this.#resolveReadyPromise();
+  }
+
+  #schedulePendingTask(kind: PendingTask): void {
+    this.#pendingTask = kind;
+    this.#ensurePendingReadyPromise();
+    const generation = ++this.#pendingGeneration;
+    const run = () => {
+      if (generation !== this.#pendingGeneration || this.#pendingTask !== kind) return;
+      this.#commitPendingTask();
+    };
+    const raf = ksGlobal.requestAnimationFrame;
+    if (typeof raf === "function") raf.call(ksGlobal, run);
+    else scheduleTask(run, 0);
+  }
+
+  // web-animations-1 §4.4.13: the task's frame arrives. Resolve the start/hold time, apply
+  // the pending playback rate, and settle the ready promise.
+  #commitPendingTask(): void {
+    const kind = this.#pendingTask;
+    this.#pendingTask = "none";
+    this.#applyPendingPlaybackRate();
+    const now = this.#timeline?.currentTime ?? null;
+    if (kind === "play") {
+      if (this.#holdTime !== null && now !== null) {
+        this.#startTime = this.#rate === 0 ? now : now - this.#holdTime / this.#rate;
+        if (this.#rate !== 0) this.#holdTime = null;
+      }
+    } else if (kind === "pause") {
+      if (this.#holdTime === null && this.#startTime !== null && now !== null) {
+        this.#holdTime = (now - this.#startTime) * this.#rate;
+      }
+      this.#startTime = null;
+    }
+    this.#resolveReadyPromise();
+    this.#updateFinishedState(false, false);
+  }
+
+  // web-animations-1 §4.4.10: switching rates adjusts the start time so the current time
+  // does not jump. A zero rate freezes the current time in the hold time instead.
+  #applyPendingPlaybackRate(): void {
+    const pending = this.#pendingPlaybackRate;
+    if (pending === null) return;
+    const current = this.currentTime;
+    const now = this.#timeline?.currentTime ?? null;
+    this.#rate = pending;
+    this.#pendingPlaybackRate = null;
+    if (this.#startTime === null || current === null) return;
+    if (pending === 0) {
+      this.#holdTime = current;
+    } else if (now !== null) {
+      this.#startTime = now - current / pending;
+    }
   }
 
   #silentlySetCurrentTime(seek: number): void {
@@ -1035,19 +1337,92 @@ export function animateElement(
 export function animationsFor(root: unknown, subtree: boolean): KsAnimation[] {
   const out: KsAnimation[] = [];
   for (const animation of relevantAnimations) {
-    const effect = animation.effect;
-    const target = effect instanceof KsKeyframeEffect ? effect.target : null;
-    if (!target || animation.playState === "idle") continue;
-    const contains: unknown =
-      subtree && typeof root === "object" && root !== null
-        ? Reflect.get(root, "contains")
-        : undefined;
-    if (
-      target === root ||
-      (typeof contains === "function" && Reflect.apply(contains, root, [target]) === true)
-    ) {
-      out.push(animation);
-    }
+    if (isRelevantInRoot(animation, root, subtree)) out.push(animation);
   }
   return out.sort((a, b) => a._ksId - b._ksId);
 }
+
+// The relevance filter `getAnimations()` applies: which effects draw, and where they draw.
+function fillOf(effect: KsKeyframeEffect): string {
+  const fill = effect._timing.fill;
+  return fill === "auto" ? "none" : fill;
+}
+
+function targetOf(animation: KsAnimation): Idl.Element | null {
+  const effect = animation.effect;
+  return effect instanceof KsKeyframeEffect ? effect.target : null;
+}
+
+// Web Animations 1 §6.4: idle effects, and finished effects that do not fill, draw nothing.
+function isAnimationRelevant(animation: KsAnimation): boolean {
+  const effect = animation.effect;
+  if (!(effect instanceof KsKeyframeEffect) || effect.target === null) return false;
+  const state = animation.playState;
+  if (state === "idle") return false;
+  if (state !== "finished") return true;
+  const fill = fillOf(effect);
+  if (fill === "forwards" || fill === "both") return true;
+  const current = animation.currentTime ?? 0;
+  return animation.playbackRate < 0 && current > 0;
+}
+
+function matchesRoot(root: unknown, subtree: boolean, target: Idl.Element | null): boolean {
+  if (target === null) return false;
+  if (target === root) return true;
+  if (!subtree || typeof root !== "object" || root === null) return false;
+  const contains: unknown = Reflect.get(root, "contains");
+  return typeof contains === "function" && Reflect.apply(contains, root, [target]) === true;
+}
+
+function isRelevantInRoot(animation: KsAnimation, root: unknown, subtree: boolean): boolean {
+  return isAnimationRelevant(animation) && matchesRoot(root, subtree, targetOf(animation));
+}
+
+// CSS Animations 2 / CSS Transitions 2: the CSSAnimation and CSSTransition interfaces. No
+// producer materializes them yet, so they stay interfaces and no instance can be created.
+
+const CSS_ANIMATION_TOKEN = Symbol("kitesurf.css-animation");
+const CSS_TRANSITION_TOKEN = Symbol("kitesurf.css-transition");
+
+/** CSS Animations 2 `CSSAnimation`, an Animation carrying the `@keyframes` name. */
+export class KsCSSAnimation extends KsAnimation {
+  // No producer materializes one yet, so no page path constructs it; the token keeps the
+  // super call unreachable.
+  constructor(token?: unknown) {
+    if (token !== CSS_ANIMATION_TOKEN) throw new TypeError("Illegal constructor");
+    super();
+  }
+  get animationName(): string {
+    throw new TypeError("Illegal invocation");
+  }
+}
+
+/** CSS Transitions 2 `CSSTransition`, an Animation carrying the transitioned property. */
+export class KsCSSTransition extends KsAnimation {
+  constructor(token?: unknown) {
+    if (token !== CSS_TRANSITION_TOKEN) throw new TypeError("Illegal constructor");
+    super();
+  }
+  get transitionProperty(): string {
+    throw new TypeError("Illegal invocation");
+  }
+}
+
+finalizeInterface(KsCSSAnimation, {
+  name: "CSSAnimation",
+  length: 0,
+  parent: KsAnimation,
+  brandAttrs: true,
+});
+finalizeInterface(KsCSSTransition, {
+  name: "CSSTransition",
+  length: 0,
+  parent: KsAnimation,
+  brandAttrs: true,
+});
+
+/** The CSSAnimation/CSSTransition interface objects the page global installs. */
+export const CSS_ANIMATIONS_INTERFACES = {
+  CSSAnimation: KsCSSAnimation,
+  CSSTransition: KsCSSTransition,
+} as const;

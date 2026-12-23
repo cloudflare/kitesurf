@@ -5,7 +5,18 @@
 // Implements CSS Typed OM values, property maps, and style-value conversion.
 
 import type * as Idl from "./idl/types.generated.js";
-import { opts } from "./state.js";
+import { cssEscape, scanDeclarationValue } from "./cssom-compat.js";
+import {
+  isCssWhitespaceCode,
+  lookupTable,
+  matchingParenEnd,
+  skipCssString,
+  skipCssToken,
+  splitTopLevelCommas,
+  trimCssWhitespace,
+} from "./cssom-rules.js";
+import { cloneDOMMatrix, DOMMatrix, DOMMatrixReadOnly } from "./geometry.js";
+import { ksGlobal, opts } from "./state.js";
 
 const NUMERIC_TYPES = [
   "length",
@@ -173,9 +184,38 @@ function invertType(type: NumericType): NumericType {
   return out;
 }
 
+// Parse helpers always return a non-empty list; an absent entry is a defect, so reading the
+// first one is total.
+function firstOf<T>(values: readonly T[], what: string): T {
+  const first = values[0];
+  if (first === undefined) throw new TypeError(`${what}: no value`);
+  return first;
+}
+
 function formatNumber(value: number): string {
   if (Object.is(value, -0)) return "0";
   return String(value);
+}
+
+// A custom property name read back from CSSOM is already serialized, so its escapes must be
+// copied as they are: `--a\,fail` must not become `--a\\,fail`.
+function escapeCustomPropertyName(name: string): string {
+  let out = "";
+  for (let i = 0; i < name.length; i++) {
+    const char = name[i] ?? "";
+    if (char === "\\") {
+      out += char;
+      if (i + 1 < name.length) out += name[++i];
+      continue;
+    }
+    const code = name.charCodeAt(i);
+    if (code >= 0x80 || /[a-zA-Z0-9_-]/.test(char)) {
+      out += char;
+      continue;
+    }
+    out += "\\" + char;
+  }
+  return out;
 }
 
 function normalizeUnit(value: unknown, invalidUnitIsTypeError = false): string {
@@ -197,14 +237,14 @@ export class CSSStyleValue implements Idl.CSSStyleValue {
   }
 
   static parse(propertyName: string, cssText: string): CSSStyleValue {
-    return CSSStyleValue.parseAll(propertyName, cssText)[0];
+    return firstOf(CSSStyleValue.parseAll(propertyName, cssText), "CSSStyleValue.parse");
   }
 
   static parseAll(propertyName: string, cssText: string): CSSStyleValue[] {
     const property = normalizeProperty(propertyName);
     assertSupportedProperty(property);
     const text = String(cssText);
-    if (!text || hasTopLevelSemicolon(text) || hasTopLevelImportant(text)) {
+    if (!text || invalidDeclarationValue(text)) {
       throw new TypeError(`Invalid value for ${property}`);
     }
     if (!property.startsWith("--")) {
@@ -251,10 +291,14 @@ export class CSSKeywordValue extends CSSStyleValue implements Idl.CSSKeywordValu
     this._value = text;
     this._cssText = text;
   }
+  // The value is an identifier, so serialization escapes it; `value` stays unescaped.
+  override toString() {
+    return cssEscape(this._value);
+  }
 }
 
 export class CSSNumericValue extends CSSStyleValue implements Idl.CSSNumericValue {
-  static parse(cssText: string): CSSNumericValue {
+  static override parse(cssText: string): CSSNumericValue {
     const text = String(cssText);
     const parsed = typedValueFromDto(callTypedParser("parseTypedNumericValue", text));
     if (!(parsed instanceof CSSNumericValue)) {
@@ -336,20 +380,28 @@ export class CSSNumericValue extends CSSStyleValue implements Idl.CSSNumericValu
           .map(([unit, value]) => new CSSUnitValue(value, unit)),
       );
     }
-    units.slice(1).reduce((type, unit) => addTypes(type, numericType(unit)), numericType(units[0]));
+    units
+      .slice(1)
+      .reduce(
+        (type, unit) => addTypes(type, numericType(unit)),
+        numericType(firstOf(units, "math sum")),
+      );
     const totals = units.map(() => 0);
     for (const term of terms) {
       let converted = false;
       for (let i = 0; i < units.length; i++) {
         try {
-          totals[i] += term.to(units[i]).value;
+          const unit = units[i];
+          const total = totals[i];
+          if (unit === undefined || total === undefined) continue;
+          totals[i] = total + term.to(unit).value;
           converted = true;
           break;
         } catch {}
       }
       if (!converted) throw new TypeError("Value has units not present in the sum");
     }
-    return new CSSMathSum(...units.map((unit, i) => new CSSUnitValue(totals[i], unit)));
+    return new CSSMathSum(...units.map((unit, i) => new CSSUnitValue(totals[i] ?? 0, unit)));
   }
 }
 
@@ -390,10 +442,10 @@ export class CSSUnitValue extends CSSNumericValue implements Idl.CSSUnitValue {
   get unit(): string {
     return this._unit;
   }
-  type() {
+  override type() {
     return numericType(this._unit);
   }
-  toString() {
+  override toString() {
     const suffix = this._unit === "number" ? "" : this._unit === "percent" ? "%" : this._unit;
     return `${formatNumber(this._value)}${suffix}`;
   }
@@ -455,7 +507,10 @@ export class CSSNumericArray implements Idl.CSSNumericArray {
     return this._values.length;
   }
   *entries(): IterableIterator<[number, CSSNumericValue]> {
-    for (let i = 0; i < this.length; i++) yield [i, this._values[i]];
+    for (let i = 0; i < this.length; i++) {
+      const value = this._values[i];
+      if (value !== undefined) yield [i, value];
+    }
   }
   *keys(): IterableIterator<number> {
     for (let i = 0; i < this.length; i++) yield i;
@@ -467,7 +522,10 @@ export class CSSNumericArray implements Idl.CSSNumericArray {
     callback: (value: CSSNumericValue, index: number, array: CSSNumericArray) => void,
     thisArg?: unknown,
   ): void {
-    for (let i = 0; i < this.length; i++) callback.call(thisArg, this._values[i], i, this);
+    for (let i = 0; i < this.length; i++) {
+      const value = this._values[i];
+      if (value !== undefined) callback.call(thisArg, value, i, this);
+    }
   }
   [Symbol.iterator](): IterableIterator<CSSNumericValue> {
     return this.values();
@@ -482,7 +540,12 @@ function initializeVariadic(
   if (!values.length) throw new DOMException("At least one value is required", "SyntaxError");
   setMathOperator(self, operator);
   const numeric = values.map(toNumericValue);
-  numeric.slice(1).reduce((type, value) => addTypes(type, value.type()), numeric[0].type());
+  numeric
+    .slice(1)
+    .reduce(
+      (type, value) => addTypes(type, value.type()),
+      firstOf(numeric, "math operator").type(),
+    );
   self._values = new CSSNumericArray(numeric);
   lockSlot(self, "_values");
 }
@@ -490,7 +553,71 @@ function initializeVariadic(
 function variadicType(values: CSSNumericArray): NumericType {
   return values._values
     .slice(1)
-    .reduce((type, value) => addTypes(type, value.type()), values._values[0].type());
+    .reduce(
+      (type, value) => addTypes(type, value.type()),
+      firstOf(values._values, "variadicType").type(),
+    );
+}
+
+// How a nested math expression is being serialized, which decides whether it needs its own
+// parentheses. `func` is a min()/max()/clamp() argument, where a sum or product is bare.
+type MathContext = "top" | "func" | "sum" | "product" | "unary";
+
+function serializeSum(values: CSSNumericValue[]): string {
+  let text = serializeMathNode(firstOf(values, "serializeSum"), "sum");
+  for (const value of values.slice(1)) {
+    text +=
+      value instanceof CSSMathNegate
+        ? ` - ${serializeMathNode(value.value, "sum")}`
+        : ` + ${serializeMathNode(value, "sum")}`;
+  }
+  return text;
+}
+
+function serializeProduct(values: CSSNumericValue[]): string {
+  let text = serializeMathNode(firstOf(values, "serializeProduct"), "product");
+  for (const value of values.slice(1)) {
+    text +=
+      value instanceof CSSMathInvert
+        ? ` / ${serializeMathNode(value.value, "product")}`
+        : ` * ${serializeMathNode(value, "product")}`;
+  }
+  return text;
+}
+
+// CSS Typed OM §"calc serialization": only a top-level expression is wrapped in calc(), and a
+// nested sum or product is parenthesized except directly inside min()/max()/clamp().
+function serializeMathNode(node: CSSNumericValue, context: MathContext): string {
+  if (node instanceof CSSMathSum) {
+    const text = serializeSum(node.values._values);
+    if (context === "top") return `calc(${text})`;
+    return context === "func" ? text : `(${text})`;
+  }
+  if (node instanceof CSSMathProduct) {
+    const text = serializeProduct(node.values._values);
+    if (context === "top") return `calc(${text})`;
+    return context === "func" ? text : `(${text})`;
+  }
+  if (node instanceof CSSMathMin || node instanceof CSSMathMax) {
+    const name = node instanceof CSSMathMin ? "min" : "max";
+    const args = node.values._values.map((value) => serializeMathNode(value, "func"));
+    return `${name}(${args.join(", ")})`;
+  }
+  if (node instanceof CSSMathClamp) {
+    const args = [node.lower, node.value, node.upper].map((value) =>
+      serializeMathNode(value, "func"),
+    );
+    return `clamp(${args.join(", ")})`;
+  }
+  if (node instanceof CSSMathNegate) {
+    const text = `-${serializeMathNode(node.value, "unary")}`;
+    return context === "top" ? `calc(${text})` : `(${text})`;
+  }
+  if (node instanceof CSSMathInvert) {
+    const text = `1 / ${serializeMathNode(node.value, "unary")}`;
+    return context === "top" ? `calc(${text})` : `(${text})`;
+  }
+  return String(node);
 }
 
 export class CSSMathSum extends CSSMathValue implements Idl.CSSMathSum {
@@ -503,16 +630,11 @@ export class CSSMathSum extends CSSMathValue implements Idl.CSSMathSum {
   get values() {
     return this._values;
   }
-  type() {
+  override type() {
     return variadicType(this._values);
   }
-  toString() {
-    const values = this._values._values;
-    let text = String(values[0]);
-    for (const value of values.slice(1)) {
-      text += value instanceof CSSMathNegate ? ` - ${value.value}` : ` + ${value}`;
-    }
-    return `calc(${text})`;
+  override toString() {
+    return serializeMathNode(this, "top");
   }
 }
 
@@ -530,13 +652,16 @@ export class CSSMathProduct extends CSSMathValue implements Idl.CSSMathProduct {
   get values() {
     return this._values;
   }
-  type() {
+  override type() {
     return this._values._values
       .slice(1)
-      .reduce((type, value) => multiplyTypes(type, value.type()), this._values._values[0].type());
+      .reduce(
+        (type, value) => multiplyTypes(type, value.type()),
+        firstOf(this._values._values, "CSSMathProduct").type(),
+      );
   }
-  toString() {
-    return `calc(${this._values._values.map(String).join(" * ")})`;
+  override toString() {
+    return serializeMathNode(this, "top");
   }
 }
 
@@ -552,11 +677,11 @@ export class CSSMathNegate extends CSSMathValue implements Idl.CSSMathNegate {
   get value() {
     return this._value;
   }
-  type() {
+  override type() {
     return cloneType(this._value.type());
   }
-  toString() {
-    return `calc(-1 * ${this._value})`;
+  override toString() {
+    return serializeMathNode(this, "top");
   }
 }
 
@@ -572,11 +697,11 @@ export class CSSMathInvert extends CSSMathValue implements Idl.CSSMathInvert {
   get value() {
     return this._value;
   }
-  type() {
+  override type() {
     return invertType(this._value.type());
   }
-  toString() {
-    return `calc(1 / ${this._value})`;
+  override toString() {
+    return serializeMathNode(this, "top");
   }
 }
 
@@ -590,11 +715,11 @@ export class CSSMathMin extends CSSMathValue implements Idl.CSSMathMin {
   get values() {
     return this._values;
   }
-  type() {
+  override type() {
     return variadicType(this._values);
   }
-  toString() {
-    return `min(${this._values._values.join(", ")})`;
+  override toString() {
+    return serializeMathNode(this, "top");
   }
 }
 
@@ -608,11 +733,11 @@ export class CSSMathMax extends CSSMathValue implements Idl.CSSMathMax {
   get values() {
     return this._values;
   }
-  type() {
+  override type() {
     return variadicType(this._values);
   }
-  toString() {
-    return `max(${this._values._values.join(", ")})`;
+  override toString() {
+    return serializeMathNode(this, "top");
   }
 }
 
@@ -641,11 +766,11 @@ export class CSSMathClamp extends CSSMathValue implements Idl.CSSMathClamp {
   get upper() {
     return this._upper;
   }
-  type() {
+  override type() {
     return addTypes(addTypes(this._lower.type(), this._value.type()), this._upper.type());
   }
-  toString() {
-    return `clamp(${this._lower}, ${this._value}, ${this._upper})`;
+  override toString() {
+    return serializeMathNode(this, "top");
   }
 }
 
@@ -676,9 +801,10 @@ function representativeUnit(value: CSSNumericValue): string | null {
   if (value instanceof CSSMathNegate || value instanceof CSSMathInvert)
     return representativeUnit(value.value);
   if (value instanceof CSSMathSum || value instanceof CSSMathMin || value instanceof CSSMathMax) {
-    return representativeUnit(value.values._values[0]);
+    return representativeUnit(firstOf(value.values._values, "representativeUnit"));
   }
-  if (value instanceof CSSMathProduct) return representativeUnit(value.values._values[0]);
+  if (value instanceof CSSMathProduct)
+    return representativeUnit(firstOf(value.values._values, "representativeUnit"));
   if (value instanceof CSSMathClamp) return representativeUnit(value.lower);
   return null;
 }
@@ -705,7 +831,8 @@ function simplifyAddLike(
         : new CSSMathMax(...flat);
   if (!flat.every((value) => value instanceof CSSUnitValue)) return result;
   const units = flat as CSSUnitValue[];
-  if (units.some((value) => value.unit !== units[0].unit)) return result;
+  const firstUnit = firstOf(units, "simplifyAddLike").unit;
+  if (units.some((value) => value.unit !== firstUnit)) return result;
   const numbers = units.map((value) => value.value);
   const simplified =
     operator === "sum"
@@ -713,7 +840,7 @@ function simplifyAddLike(
       : operator === "min"
         ? Math.min(...numbers)
         : Math.max(...numbers);
-  return new CSSUnitValue(simplified, units[0].unit);
+  return new CSSUnitValue(simplified, firstUnit);
 }
 
 function simplifyProduct(values: CSSNumericValue[]): CSSNumericValue {
@@ -746,7 +873,13 @@ function numericEquals(a: CSSNumericValue, b: CSSNumericValue): boolean {
   ) {
     const left = a.values._values;
     const right = b.values._values;
-    return left.length === right.length && left.every((value, i) => numericEquals(value, right[i]));
+    return (
+      left.length === right.length &&
+      left.every((value, i) => {
+        const other = right[i];
+        return other !== undefined && numericEquals(value, other);
+      })
+    );
   }
   if (
     (a instanceof CSSMathNegate && b instanceof CSSMathNegate) ||
@@ -793,14 +926,14 @@ function evaluateNumeric(value: CSSNumericValue): EvaluatedNumeric {
   if (value instanceof CSSMathInvert) {
     const inner = evaluateNumeric(value.value);
     const atoms: Record<string, number> = {};
-    for (const unit of Object.keys(inner.atoms)) atoms[unit] = -inner.atoms[unit];
+    for (const unit of Object.keys(inner.atoms)) atoms[unit] = -(inner.atoms[unit] ?? 0);
     return { value: 1 / inner.value, type: invertType(inner.type), atoms };
   }
   if (value instanceof CSSMathProduct) {
     return value.values._values.map(evaluateNumeric).reduce((left, right) => {
       const atoms = { ...left.atoms };
       for (const unit of Object.keys(right.atoms)) {
-        const exponent = (atoms[unit] || 0) + right.atoms[unit];
+        const exponent = (atoms[unit] || 0) + (right.atoms[unit] ?? 0);
         if (exponent) atoms[unit] = exponent;
         else delete atoms[unit];
       }
@@ -823,7 +956,7 @@ function evaluateNumeric(value: CSSNumericValue): EvaluatedNumeric {
   }
   if (value instanceof CSSMathSum || value instanceof CSSMathMin || value instanceof CSSMathMax) {
     const evaluated = value.values._values.map(evaluateNumeric);
-    const first = evaluated[0];
+    const first = firstOf(evaluated, "evaluateNumeric");
     if (
       evaluated.some(
         (part) => !typeEquals(first.type, part.type) || !atomsEqual(first.atoms, part.atoms),
@@ -936,8 +1069,9 @@ function simpleColorNumeric(
 function splitColorFunction(body: string): { channels: string[]; alpha?: string } {
   const slash = body.split("/");
   if (slash.length > 2) return { channels: [] };
-  const commaSyntax = slash[0].includes(",");
-  let channels = commaSyntax ? slash[0].split(",") : slash[0].trim().split(/\s+/);
+  const firstSlash = slash[0] ?? "";
+  const commaSyntax = firstSlash.includes(",");
+  let channels = commaSyntax ? firstSlash.split(",") : firstSlash.trim().split(/\s+/);
   let alpha: string | undefined = slash[1]?.trim();
   if (commaSyntax && !alpha && channels.length === 4) alpha = channels.pop()?.trim();
   channels = channels.map((value) => value.trim()).filter(Boolean);
@@ -1001,28 +1135,32 @@ function parseColorValue(cssText: unknown): CSSStyleValue {
   if (CSS_COLOR_KEYWORDS.has(lower)) return new CSSKeywordValue(lower);
   const hex = /^#([\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i.exec(text);
   if (hex) {
+    const digits = hex[1] ?? "";
     const expanded =
-      hex[1].length <= 4 ? [...hex[1]].map((digit) => digit + digit).join("") : hex[1];
+      digits.length <= 4 ? [...digits].map((digit) => digit + digit).join("") : digits;
     const channels = [0, 2, 4].map((index) => parseInt(expanded.slice(index, index + 2), 16));
     const alpha = expanded.length === 8 ? (parseInt(expanded.slice(6), 16) / 255) * 100 : 100;
     return new CSSRGB(
-      new CSSUnitValue(channels[0], "number"),
-      new CSSUnitValue(channels[1], "number"),
-      new CSSUnitValue(channels[2], "number"),
+      new CSSUnitValue(channels[0] ?? 0, "number"),
+      new CSSUnitValue(channels[1] ?? 0, "number"),
+      new CSSUnitValue(channels[2] ?? 0, "number"),
       new CSSUnitValue(alpha, "percent"),
     );
   }
   const fn = /^([a-z]+)\((.*)\)$/i.exec(text);
   if (!fn) return colorSyntaxError("Invalid color");
-  const name = fn[1].toLowerCase();
-  const parts = splitColorFunction(fn[2]);
+  const name = (fn[1] ?? "").toLowerCase();
+  const parts = splitColorFunction(fn[2] ?? "");
   const alpha =
     parts.alpha === undefined
       ? new CSSUnitValue(100, "percent")
       : simpleColorNumeric(parts.alpha, "percent");
   if (!alpha || parts.channels.length !== 3) return colorSyntaxError("Invalid color");
   const parsed = (kinds: Array<"rgb" | "percent" | "number" | "angle">) =>
-    parts.channels.map((channel, index) => simpleColorNumeric(channel, kinds[index]));
+    parts.channels.map((channel, index) => {
+      const kind = kinds[index];
+      return kind === undefined ? null : simpleColorNumeric(channel, kind);
+    });
   let channels: Array<CSSColorChannel | null>;
   if (name === "rgb" || name === "rgba") {
     channels = parsed(["rgb", "rgb", "rgb"]);
@@ -1062,7 +1200,7 @@ function parseColorValue(cssText: unknown): CSSStyleValue {
 }
 
 export class CSSColorValue extends CSSStyleValue implements Idl.CSSColorValue {
-  static parse(cssText: string): CSSStyleValue {
+  static override parse(cssText: string): CSSStyleValue {
     return parseColorValue(cssText);
   }
 }
@@ -1108,7 +1246,7 @@ export class CSSRGB extends CSSColorValue implements Idl.CSSRGB {
   set alpha(value: Idl.CSSColorPercent) {
     this._alpha = colorPercent(value, "alpha");
   }
-  toString() {
+  override toString() {
     return serializeColorFunction("rgb", [this.r, this.g, this.b], this.alpha);
   }
 }
@@ -1154,7 +1292,7 @@ export class CSSHSL extends CSSColorValue implements Idl.CSSHSL {
   set alpha(value: Idl.CSSColorPercent) {
     this._alpha = colorPercent(value, "alpha");
   }
-  toString() {
+  override toString() {
     return serializeColorFunction("hsl", [this.h, this.s, this.l], this.alpha);
   }
 }
@@ -1203,7 +1341,7 @@ export class CSSHWB extends CSSColorValue implements Idl.CSSHWB {
   set alpha(value: Idl.CSSColorPercent) {
     this._alpha = colorPercent(value, "alpha");
   }
-  toString() {
+  override toString() {
     return serializeColorFunction("hwb", [this.h, this.w, this.b], this.alpha);
   }
 }
@@ -1250,7 +1388,7 @@ abstract class CSSCartesianColor extends CSSColorValue {
   set alpha(value: Idl.CSSColorPercent) {
     this._alpha = colorPercent(value, "alpha");
   }
-  toString(): string {
+  override toString(): string {
     return serializeColorFunction(this._functionName, [this.l, this.a, this.b], this.alpha);
   }
 }
@@ -1302,7 +1440,7 @@ abstract class CSSPolarColor extends CSSColorValue {
   set alpha(value: Idl.CSSColorPercent) {
     this._alpha = colorPercent(value, "alpha");
   }
-  toString(): string {
+  override toString(): string {
     return serializeColorFunction(this._functionName, [this.l, this.c, this.h], this.alpha);
   }
 }
@@ -1392,7 +1530,7 @@ export class CSSColor extends CSSColorValue implements Idl.CSSColor {
   set alpha(value: Idl.CSSNumberish) {
     this._alpha = colorAlpha(value);
   }
-  toString() {
+  override toString() {
     const alpha =
       this.alpha instanceof CSSUnitValue && this.alpha.unit === "number" && this.alpha.value === 1
         ? ""
@@ -1556,36 +1694,115 @@ export class CSSVariableReferenceValue implements Idl.CSSVariableReferenceValue 
     return this._fallback;
   }
   toString() {
-    return `var(${this._variable}${this.fallback ? `, ${this.fallback}` : ""})`;
+    // No space after the comma: whitespace in a fallback lives in its first string segment.
+    return `var(${escapeCustomPropertyName(this._variable)}${this.fallback ? `,${this.fallback}` : ""})`;
   }
 }
 
+const unparsedSegments = new WeakMap<object, Array<string | CSSVariableReferenceValue>>();
+function segmentsFor(value: object): Array<string | CSSVariableReferenceValue> {
+  const segments = unparsedSegments.get(value);
+  if (!segments) throw new TypeError("Illegal invocation");
+  return segments;
+}
+
+const CSS_IDENT_CHAR = /[A-Za-z0-9_\-\u0080-\uFFFF\\]/;
+
+// CSS Syntax §9 "serialization": two adjacent tokens that would fuse into one need a comment
+// between them, so 'lem' + 'on' serializes as 'lem/**/on'.
+function needsCommentSeparator(previous: string, next: string): boolean {
+  if (!previous || !next) return false;
+  const left = previous[previous.length - 1] ?? "";
+  const right = next[0] ?? "";
+  if (left === "/" && right === "*") return true;
+  if ((left === "@" || left === "#") && CSS_IDENT_CHAR.test(right)) return true;
+  if (CSS_IDENT_CHAR.test(left) && CSS_IDENT_CHAR.test(right)) return true;
+  if (left === "." && /[0-9]/.test(right)) return true;
+  if (/[0-9]/.test(left) && right === ".") return true;
+  if (CSS_IDENT_CHAR.test(left) && right === "(") return true;
+  return false;
+}
+
+function serializeUnparsed(segments: Array<string | CSSVariableReferenceValue>): string {
+  let text = "";
+  for (const segment of segments) {
+    const part = String(segment);
+    if (text && part && needsCommentSeparator(text, part)) text += "/**/";
+    text += part;
+  }
+  return text;
+}
+
+// A Proxy over a WeakMap-backed segment list: indexed reads and writes see the list, an
+// append grows it, and any other index is out of range. The list is never an own property,
+// so `length` stays on the prototype.
 export class CSSUnparsedValue extends CSSStyleValue implements Idl.CSSUnparsedValue {
   [index: number]: string | CSSVariableReferenceValue;
-  _length: number;
 
   constructor(members: Iterable<string | CSSVariableReferenceValue>) {
     super();
+    if (members == null) throw new TypeError("CSSUnparsedValue members are required");
     const values = Array.from(members);
-    this._length = values.length;
-    for (let i = 0; i < values.length; i++) {
-      const value = values[i];
+    for (const value of values) {
       if (typeof value !== "string" && !(value instanceof CSSVariableReferenceValue)) {
         throw new TypeError("Invalid CSSUnparsedValue member");
       }
-      this[i] = value;
     }
-    this._cssText = this.toString();
+    unparsedSegments.set(this, values);
+    this._cssText = serializeUnparsed(values);
+    const proxy = new Proxy(this, {
+      get(target, property, receiver) {
+        const index = numericIndex(property);
+        if (index === null) return Reflect.get(target, property, receiver);
+        const segments = segmentsFor(target);
+        return index < segments.length ? segments[index] : undefined;
+      },
+      set(target, property, value, receiver) {
+        const index = numericIndex(property);
+        if (index === null) return Reflect.set(target, property, value, receiver);
+        if (typeof value !== "string" && !(value instanceof CSSVariableReferenceValue)) {
+          throw new TypeError("Invalid CSSUnparsedValue member");
+        }
+        const segments = segmentsFor(target);
+        if (index > segments.length) throw new RangeError("Index out of range");
+        segments[index] = value;
+        return true;
+      },
+      has(target, property) {
+        const index = numericIndex(property);
+        return index === null ? Reflect.has(target, property) : index < segmentsFor(target).length;
+      },
+      deleteProperty(target, property) {
+        if (numericIndex(property) !== null) return false;
+        return Reflect.deleteProperty(target, property);
+      },
+      ownKeys(target) {
+        return [
+          ...segmentsFor(target).map((_, index) => String(index)),
+          ...Reflect.ownKeys(target),
+        ];
+      },
+      getOwnPropertyDescriptor(target, property) {
+        const index = numericIndex(property);
+        const segments = segmentsFor(target);
+        if (index !== null && index < segments.length) {
+          return { value: segments[index], writable: true, enumerable: true, configurable: true };
+        }
+        return Reflect.getOwnPropertyDescriptor(target, property);
+      },
+    });
+    unparsedSegments.set(proxy, values);
+    return proxy;
   }
 
   get length() {
-    return this._length;
+    return segmentsFor(this).length;
   }
   *[Symbol.iterator](): IterableIterator<string | CSSVariableReferenceValue> {
-    for (let i = 0; i < this.length; i++) yield this[i];
+    yield* segmentsFor(this);
   }
-  toString() {
-    return Array.from(this).map(String).join("");
+  override toString() {
+    return serializeUnparsed(segmentsFor(this));
   }
 }
 
@@ -1674,305 +1891,7 @@ function serializeTransformNumeric(value: CSSNumericValue): string {
   return String(value);
 }
 
-interface MatrixState {
-  values: number[];
-  is2D: boolean;
-}
-const matrixStates = new WeakMap<DOMMatrixReadOnly, MatrixState>();
-
-function matrixState(matrix: DOMMatrixReadOnly): MatrixState {
-  const state = matrixStates.get(matrix);
-  if (!state) throw new TypeError("Illegal invocation");
-  return state;
-}
-
-function parseMatrixString(value: string): number[] | null {
-  const text = value.trim();
-  if (text === "" || text === "none") return [1, 0, 0, 1, 0, 0];
-  const match = /^matrix(3d)?\(([^)]*)\)$/i.exec(text);
-  if (!match) return null;
-  const parts = match[2].split(",").map((part) => Number(part.trim()));
-  if (parts.some((part) => !Number.isFinite(part))) return null;
-  const wanted = match[1] ? 16 : 6;
-  return parts.length === wanted ? parts : null;
-}
-
-function matrixValues(values: string | Iterable<number> | ArrayLike<number>): {
-  values: number[];
-  is2D: boolean;
-} {
-  let input: number[];
-  if (typeof values === "string") {
-    const parsed = parseMatrixString(values);
-    if (!parsed) {
-      // A string is a transform string, never a sequence: iterating it would read characters.
-      throw new DOMException(
-        `Failed to construct 'DOMMatrix': The provided value '${values}' is not a valid matrix.`,
-        "SyntaxError",
-      );
-    }
-    input = parsed;
-  } else {
-    input = Array.from(values as Iterable<number>, Number);
-  }
-  if (input.length === 6) {
-    const [a, b, c, d, e, f] = input;
-    return { values: [a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1], is2D: true };
-  }
-  if (input.length === 16) return { values: input, is2D: false };
-  throw new TypeError("Matrix needs 6 or 16 values");
-}
-
-function multiplyMatrices(left: readonly number[], right: readonly number[]): number[] {
-  const result = Array(16).fill(0) as number[];
-  for (let column = 0; column < 4; column++) {
-    for (let row = 0; row < 4; row++) {
-      for (let k = 0; k < 4; k++) {
-        result[column * 4 + row] += left[k * 4 + row] * right[column * 4 + k];
-      }
-    }
-  }
-  return result;
-}
-
-function matrixFrom4x4(values: number[], is2D: boolean): DOMMatrix {
-  const matrix = new DOMMatrix(values);
-  matrixState(matrix).is2D = is2D;
-  return matrix;
-}
-
-function twoDimensionalValues(values: readonly number[]): number[] {
-  return [values[0], values[1], values[4], values[5], values[12], values[13]];
-}
-
-export class DOMMatrixReadOnly implements Idl.DOMMatrixReadOnly {
-  constructor(values: string | Iterable<number> | ArrayLike<number> = [1, 0, 0, 1, 0, 0]) {
-    matrixStates.set(this, matrixValues(values));
-  }
-
-  get a() {
-    return matrixState(this).values[0];
-  }
-  get b() {
-    return matrixState(this).values[1];
-  }
-  get c() {
-    return matrixState(this).values[4];
-  }
-  get d() {
-    return matrixState(this).values[5];
-  }
-  get e() {
-    return matrixState(this).values[12];
-  }
-  get f() {
-    return matrixState(this).values[13];
-  }
-  get m11() {
-    return matrixState(this).values[0];
-  }
-  get m12() {
-    return matrixState(this).values[1];
-  }
-  get m13() {
-    return matrixState(this).values[2];
-  }
-  get m14() {
-    return matrixState(this).values[3];
-  }
-  get m21() {
-    return matrixState(this).values[4];
-  }
-  get m22() {
-    return matrixState(this).values[5];
-  }
-  get m23() {
-    return matrixState(this).values[6];
-  }
-  get m24() {
-    return matrixState(this).values[7];
-  }
-  get m31() {
-    return matrixState(this).values[8];
-  }
-  get m32() {
-    return matrixState(this).values[9];
-  }
-  get m33() {
-    return matrixState(this).values[10];
-  }
-  get m34() {
-    return matrixState(this).values[11];
-  }
-  get m41() {
-    return matrixState(this).values[12];
-  }
-  get m42() {
-    return matrixState(this).values[13];
-  }
-  get m43() {
-    return matrixState(this).values[14];
-  }
-  get m44() {
-    return matrixState(this).values[15];
-  }
-  get is2D() {
-    return matrixState(this).is2D;
-  }
-
-  multiply(other: DOMMatrixReadOnly): DOMMatrix {
-    if (!(other instanceof DOMMatrixReadOnly)) throw new TypeError("Matrix required");
-    return matrixFrom4x4(
-      multiplyMatrices(matrixState(this).values, matrixState(other).values),
-      this.is2D && other.is2D,
-    );
-  }
-
-  translate(tx = 0, ty = 0, tz = 0): DOMMatrix {
-    return this.multiply(
-      matrixFrom4x4(
-        [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, Number(tx), Number(ty), Number(tz), 1],
-        Number(tz) === 0,
-      ),
-    );
-  }
-
-  scale(scaleX = 1, scaleY = scaleX, scaleZ = 1): DOMMatrix {
-    return this.multiply(
-      matrixFrom4x4(
-        [Number(scaleX), 0, 0, 0, 0, Number(scaleY), 0, 0, 0, 0, Number(scaleZ), 0, 0, 0, 0, 1],
-        Number(scaleZ) === 1,
-      ),
-    );
-  }
-
-  rotate(angle = 0): DOMMatrix {
-    return this.rotateAxisAngle(0, 0, 1, angle);
-  }
-
-  rotateAxisAngle(x = 0, y = 0, z = 0, angle = 0): DOMMatrix {
-    let nx = Number(x),
-      ny = Number(y),
-      nz = Number(z);
-    const length = Math.hypot(nx, ny, nz);
-    if (!length) return matrixFrom4x4(matrixState(this).values.slice(), this.is2D);
-    nx /= length;
-    ny /= length;
-    nz /= length;
-    const radians = (Number(angle) * Math.PI) / 180;
-    const c = Math.cos(radians),
-      s = Math.sin(radians),
-      t = 1 - c;
-    const rotation = [
-      t * nx * nx + c,
-      t * nx * ny + s * nz,
-      t * nx * nz - s * ny,
-      0,
-      t * nx * ny - s * nz,
-      t * ny * ny + c,
-      t * ny * nz + s * nx,
-      0,
-      t * nx * nz + s * ny,
-      t * ny * nz - s * nx,
-      t * nz * nz + c,
-      0,
-      0,
-      0,
-      0,
-      1,
-    ];
-    return this.multiply(matrixFrom4x4(rotation, nx === 0 && ny === 0));
-  }
-
-  skewX(angle = 0): DOMMatrix {
-    const tangent = Math.tan((Number(angle) * Math.PI) / 180);
-    return this.multiply(new DOMMatrix([1, 0, tangent, 1, 0, 0]));
-  }
-
-  skewY(angle = 0): DOMMatrix {
-    const tangent = Math.tan((Number(angle) * Math.PI) / 180);
-    return this.multiply(new DOMMatrix([1, tangent, 0, 1, 0, 0]));
-  }
-
-  toFloat32Array(): Float32Array {
-    return new Float32Array(matrixState(this).values);
-  }
-  toFloat64Array(): Float64Array {
-    return new Float64Array(matrixState(this).values);
-  }
-
-  toString() {
-    const stored = matrixState(this).values;
-    const values = this.is2D ? twoDimensionalValues(stored) : stored;
-    return `${this.is2D ? "matrix" : "matrix3d"}(${values.join(", ")})`;
-  }
-}
-
-export class DOMMatrix extends DOMMatrixReadOnly implements Idl.DOMMatrix {
-  _set(index: number, value: unknown, twoDimensionalValue: number | null = null): void {
-    const state = matrixState(this);
-    const number = Number(value);
-    state.values[index] = number;
-    if (twoDimensionalValue !== null && number !== twoDimensionalValue) state.is2D = false;
-  }
-  multiplySelf(other: DOMMatrixReadOnly): this {
-    const result = this.multiply(other);
-    matrixStates.set(this, { values: matrixState(result).values.slice(), is2D: result.is2D });
-    return this;
-  }
-  translateSelf(tx = 0, ty = 0, tz = 0): this {
-    const result = this.translate(tx, ty, tz);
-    matrixStates.set(this, { values: matrixState(result).values.slice(), is2D: result.is2D });
-    return this;
-  }
-  scaleSelf(scaleX = 1, scaleY = scaleX, scaleZ = 1): this {
-    const result = this.scale(scaleX, scaleY, scaleZ);
-    matrixStates.set(this, { values: matrixState(result).values.slice(), is2D: result.is2D });
-    return this;
-  }
-  rotateSelf(angle = 0): this {
-    const result = this.rotate(angle);
-    matrixStates.set(this, { values: matrixState(result).values.slice(), is2D: result.is2D });
-    return this;
-  }
-}
-
-const MATRIX_FIELDS: Record<string, [number, number | null]> = {
-  a: [0, null],
-  b: [1, null],
-  c: [4, null],
-  d: [5, null],
-  e: [12, null],
-  f: [13, null],
-  m11: [0, null],
-  m12: [1, null],
-  m13: [2, 0],
-  m14: [3, 0],
-  m21: [4, null],
-  m22: [5, null],
-  m23: [6, 0],
-  m24: [7, 0],
-  m31: [8, 0],
-  m32: [9, 0],
-  m33: [10, 1],
-  m34: [11, 0],
-  m41: [12, null],
-  m42: [13, null],
-  m43: [14, 0],
-  m44: [15, 1],
-};
-for (const [name, [index, twoDimensionalValue]] of Object.entries(MATRIX_FIELDS)) {
-  Object.defineProperty(DOMMatrix.prototype, name, {
-    get(this: DOMMatrix) {
-      return matrixState(this).values[index];
-    },
-    set(this: DOMMatrix, value: number) {
-      this._set(index, value, twoDimensionalValue);
-    },
-    enumerable: true,
-    configurable: true,
-  });
-}
+// DOMMatrix and DOMMatrixReadOnly are imported from ./geometry.js and re-exported below.
 
 export class CSSTransformComponent implements Idl.CSSTransformComponent {
   _is2D = true;
@@ -2019,12 +1938,12 @@ export class CSSTranslate extends CSSTransformComponent implements Idl.CSSTransl
   set z(value: Idl.CSSNumericValue) {
     this._z = asLength(value, "z");
   }
-  toMatrix() {
+  override toMatrix() {
     const x = numericIn(this.x, "px"),
       y = numericIn(this.y, "px");
     return new DOMMatrix().translate(x, y, this.is2D ? 0 : numericIn(this.z, "px"));
   }
-  toString() {
+  override toString() {
     const x = serializeTransformNumeric(this._x),
       y = serializeTransformNumeric(this._y);
     return this.is2D
@@ -2082,7 +2001,7 @@ export class CSSRotate extends CSSTransformComponent implements Idl.CSSRotate {
   set angle(value: Idl.CSSNumericValue) {
     this._angle = asAngle(value, "angle");
   }
-  toMatrix() {
+  override toMatrix() {
     const angle = numericIn(this.angle, "deg");
     if (this.is2D) return new DOMMatrix().rotate(angle);
     return new DOMMatrix().rotateAxisAngle(
@@ -2092,7 +2011,7 @@ export class CSSRotate extends CSSTransformComponent implements Idl.CSSRotate {
       angle,
     );
   }
-  toString() {
+  override toString() {
     const angle = serializeTransformNumeric(this._angle);
     return this.is2D
       ? `rotate(${angle})`
@@ -2129,14 +2048,14 @@ export class CSSScale extends CSSTransformComponent implements Idl.CSSScale {
   set z(value: Idl.CSSNumberish) {
     this._z = asNumberish(value, "z");
   }
-  toMatrix() {
+  override toMatrix() {
     return new DOMMatrix().scale(
       numericIn(this._x, "number"),
       numericIn(this._y, "number"),
       this.is2D ? 1 : numericIn(this._z, "number"),
     );
   }
-  toString() {
+  override toString() {
     const x = serializeTransformNumeric(this._x),
       y = serializeTransformNumeric(this._y);
     return this.is2D
@@ -2169,12 +2088,12 @@ export class CSSSkew extends CSSTransformComponent implements Idl.CSSSkew {
   override get is2D() {
     return true;
   }
-  toMatrix() {
+  override toMatrix() {
     const ax = Math.tan(numericIn(this.ax, "rad")),
       ay = Math.tan(numericIn(this.ay, "rad"));
     return new DOMMatrix([1, ay, ax, 1, 0, 0]);
   }
-  toString() {
+  override toString() {
     const ax = serializeTransformNumeric(this._ax);
     return numericIn(this._ay, "deg") === 0
       ? `skew(${ax})`
@@ -2197,10 +2116,10 @@ export class CSSSkewX extends CSSTransformComponent implements Idl.CSSSkewX {
   override get is2D() {
     return true;
   }
-  toMatrix() {
+  override toMatrix() {
     return new DOMMatrix().skewX(numericIn(this.ax, "deg"));
   }
-  toString() {
+  override toString() {
     return `skewX(${serializeTransformNumeric(this._ax)})`;
   }
 }
@@ -2220,10 +2139,10 @@ export class CSSSkewY extends CSSTransformComponent implements Idl.CSSSkewY {
   override get is2D() {
     return true;
   }
-  toMatrix() {
+  override toMatrix() {
     return new DOMMatrix().skewY(numericIn(this.ay, "deg"));
   }
-  toString() {
+  override toString() {
     return `skewY(${serializeTransformNumeric(this._ay)})`;
   }
 }
@@ -2246,12 +2165,12 @@ export class CSSPerspective extends CSSTransformComponent implements Idl.CSSPers
   override get is2D() {
     return false;
   }
-  toMatrix() {
+  override toMatrix() {
     if (this._length instanceof CSSKeywordValue) return new DOMMatrix();
     const length = Math.max(1, numericIn(this._length, "px"));
-    return matrixFrom4x4([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1 / length, 0, 0, 0, 1], false);
+    return new DOMMatrix([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1 / length, 0, 0, 0, 1]);
   }
-  toString() {
+  override toString() {
     const value =
       this._length instanceof CSSUnitValue && this._length.value < 0
         ? `calc(${serializeTransformNumeric(this._length)})`
@@ -2268,8 +2187,7 @@ export class CSSMatrixComponent extends CSSTransformComponent implements Idl.CSS
     super();
     if (!(matrix instanceof DOMMatrixReadOnly))
       throw new TypeError("matrix must be a DOMMatrixReadOnly");
-    const state = matrixState(matrix);
-    this._matrix = matrixFrom4x4(state.values.slice(), state.is2D);
+    this._matrix = cloneDOMMatrix(matrix);
     this._is2D =
       options && typeof options === "object" && "is2D" in options
         ? Boolean(options.is2D)
@@ -2282,11 +2200,13 @@ export class CSSMatrixComponent extends CSSTransformComponent implements Idl.CSS
     if (!(value instanceof DOMMatrix)) throw new TypeError("matrix must be a DOMMatrix");
     this._matrix = value;
   }
-  toMatrix() {
-    const values = matrixState(this.matrix).values;
-    return this.is2D ? new DOMMatrix(twoDimensionalValues(values)) : new DOMMatrix(values);
+  override toMatrix() {
+    const m = this.matrix;
+    return this.is2D
+      ? new DOMMatrix([m.a, m.b, m.c, m.d, m.e, m.f])
+      : new DOMMatrix(Array.from(m.toFloat64Array()));
   }
-  toString() {
+  override toString() {
     return String(this.toMatrix());
   }
 }
@@ -2412,7 +2332,10 @@ export class CSSTransformValue extends CSSStyleValue implements Idl.CSSTransform
   }
   *entries(): IterableIterator<[number, CSSTransformComponent]> {
     const components = componentsFor(this);
-    for (let i = 0; i < components.length; i++) yield [i, components[i]];
+    for (let i = 0; i < components.length; i++) {
+      const component = components[i];
+      if (component !== undefined) yield [i, component];
+    }
   }
   *keys(): IterableIterator<number> {
     for (let i = 0; i < this.length; i++) yield i;
@@ -2425,7 +2348,10 @@ export class CSSTransformValue extends CSSStyleValue implements Idl.CSSTransform
     thisArg?: unknown,
   ): void {
     const components = componentsFor(this);
-    for (let i = 0; i < components.length; i++) callback.call(thisArg, components[i], i, this);
+    for (let i = 0; i < components.length; i++) {
+      const component = components[i];
+      if (component !== undefined) callback.call(thisArg, component, i, this);
+    }
   }
   [Symbol.iterator](): IterableIterator<CSSTransformComponent> {
     return this.values();
@@ -2436,7 +2362,7 @@ export class CSSTransformValue extends CSSStyleValue implements Idl.CSSTransform
       new DOMMatrix(),
     );
   }
-  toString() {
+  override toString() {
     return componentsFor(this).map(String).join(" ");
   }
 }
@@ -2446,6 +2372,8 @@ function normalizeProperty(name: unknown): string {
   return property.startsWith("--") ? property : property.toLowerCase();
 }
 
+// Bounded so fuzzing random property names cannot grow the cache without limit.
+const MAX_SUPPORTED_PROP_CACHE = 1024;
 const supportedPropertyCache = new Map<string, boolean>();
 function assertSupportedProperty(property: string) {
   if (property.startsWith("--")) return;
@@ -2461,6 +2389,7 @@ function assertSupportedProperty(property: string) {
     } catch {
       supported = false;
     }
+    if (supportedPropertyCache.size >= MAX_SUPPORTED_PROP_CACHE) supportedPropertyCache.clear();
     supportedPropertyCache.set(property, supported);
   }
   if (!supported) throw new TypeError(`Unsupported property: ${property}`);
@@ -2473,6 +2402,15 @@ const IMAGE_PROPERTIES = new Set([
   "mask-image",
   "shape-outside",
 ]);
+
+// Everything CSS Images treats as a resource value; a gradient is a CSSImageValue, not a
+// generic CSSStyleValue.
+const IMAGE_FUNCTION =
+  /^(?:url|src|linear-gradient|repeating-linear-gradient|radial-gradient|repeating-radial-gradient|conic-gradient|repeating-conic-gradient|image-set|-webkit-image-set|cross-fade|-webkit-cross-fade|element|paint)\(/i;
+
+const BORDER_WIDTH_PROPERTY =
+  /^border(?:-(?:top|right|bottom|left|block|inline)(?:-(?:start|end))?)?-width$/;
+const BORDER_WIDTH_KEYWORDS: Readonly<Record<string, number>> = { thin: 1, medium: 3, thick: 5 };
 
 const LIST_VALUED_PROPERTIES = new Set([
   "animation-composition",
@@ -2506,6 +2444,127 @@ const LIST_VALUED_PROPERTIES = new Set([
   "transition-timing-function",
 ]);
 
+// Space-separated list properties accepted by StylePropertyMap.set()/append().
+// parseAll()/getAll() do not split these into separate CSSStyleValue items because
+// transform reifies as one CSSTransformValue and unsupported properties stay one CSSStyleValue.
+const SPACE_LIST_VALUED_PROPERTIES = new Set([
+  "backdrop-filter",
+  "counter-increment",
+  "counter-reset",
+  "counter-set",
+  "filter",
+  "font-variant-east-asian",
+  "font-variant-ligatures",
+  "font-variant-numeric",
+  "text-decoration-line",
+  "touch-action",
+]);
+
+function listSeparator(property: string): ", " | " " | null {
+  if (SPACE_LIST_VALUED_PROPERTIES.has(property)) return " ";
+  if (LIST_VALUED_PROPERTIES.has(property) || property === "will-change") return ", ";
+  return null;
+}
+
+const BOX_SIDES = ["top", "right", "bottom", "left"] as const;
+const BORDER_PARTS = ["color", "style", "width"] as const;
+
+const borderSide = (side: string): string[] => BORDER_PARTS.map((part) => `border-${side}-${part}`);
+const borderFamily = (part: string): string[] => BOX_SIDES.map((side) => `border-${side}-${part}`);
+const boxFamily = (prefix: string): string[] => BOX_SIDES.map((side) => `${prefix}-${side}`);
+
+// The longhands a shorthand expands to, so deleting the shorthand also clears what the
+// declaration actually stores.
+const SHORTHAND_LONGHANDS: Readonly<Record<string, readonly string[]>> = {
+  animation: [
+    "animation-composition",
+    "animation-delay",
+    "animation-direction",
+    "animation-duration",
+    "animation-fill-mode",
+    "animation-iteration-count",
+    "animation-name",
+    "animation-play-state",
+    "animation-timeline",
+    "animation-timing-function",
+  ],
+  background: [
+    "background-attachment",
+    "background-clip",
+    "background-color",
+    "background-image",
+    "background-origin",
+    "background-position",
+    "background-repeat",
+    "background-size",
+  ],
+  border: BOX_SIDES.flatMap(borderSide),
+  "border-bottom": borderSide("bottom"),
+  "border-color": borderFamily("color"),
+  "border-left": borderSide("left"),
+  "border-radius": borderFamily("radius"),
+  "border-right": borderSide("right"),
+  "border-style": borderFamily("style"),
+  "border-top": borderSide("top"),
+  "border-width": borderFamily("width"),
+  columns: ["column-count", "column-width"],
+  flex: ["flex-basis", "flex-grow", "flex-shrink"],
+  font: [
+    "font-family",
+    "font-size",
+    "font-stretch",
+    "font-style",
+    "font-variant",
+    "font-weight",
+    "line-height",
+  ],
+  gap: ["column-gap", "row-gap"],
+  "grid-gap": ["column-gap", "row-gap"],
+  inset: [...BOX_SIDES],
+  "list-style": ["list-style-image", "list-style-position", "list-style-type"],
+  margin: boxFamily("margin"),
+  outline: ["outline-color", "outline-style", "outline-width"],
+  overflow: ["overflow-x", "overflow-y"],
+  padding: boxFamily("padding"),
+  "place-content": ["align-content", "justify-content"],
+  "place-items": ["align-items", "justify-items"],
+  "place-self": ["align-self", "justify-self"],
+  transition: [
+    "transition-behavior",
+    "transition-delay",
+    "transition-duration",
+    "transition-property",
+    "transition-timing-function",
+  ],
+};
+
+// Splits a list-valued property into its items at the separator, ignoring separators inside
+// strings or function arguments.
+function splitListItems(text: string, separator: ", " | " "): string[] {
+  if (separator === ", ") return splitTopLevelCommas(text);
+  const items: string[] = [];
+  let start = 0;
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const skipped = skipCssToken(text, i);
+    if (skipped !== i) {
+      i = skipped - 1;
+      continue;
+    }
+    const char = text[i];
+    if (char === "(") depth++;
+    else if (char === ")") depth--;
+    else if (depth === 0 && isCssWhitespaceCode(text.charCodeAt(i))) {
+      const item = trimCssWhitespace(text.slice(start, i));
+      if (item) items.push(item);
+      start = i + 1;
+    }
+  }
+  const last = trimCssWhitespace(text.slice(start));
+  if (last) items.push(last);
+  return items;
+}
+
 function isColorProperty(property: string): boolean {
   return (
     property === "color" ||
@@ -2517,78 +2576,118 @@ function isColorProperty(property: string): boolean {
   );
 }
 
-function splitTopLevelCommas(text: string): string[] {
-  const values: string[] = [];
-  let start = 0;
-  let depth = 0;
-  let quote = "";
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
-    if (quote) {
-      if (char === "\\") i++;
-      else if (char === quote) quote = "";
-    } else if (char === '"' || char === "'") quote = char;
-    else if (char === "(") depth++;
-    else if (char === ")") depth--;
-    else if (char === "," && depth === 0) {
-      values.push(text.slice(start, i).trim());
-      start = i + 1;
-    }
-  }
-  values.push(text.slice(start).trim());
-  return values;
-}
-
 // https://drafts.csswg.org/css-values-4/#css-wide-keywords
 function isCssWideKeyword(text: string): boolean {
   return /^\s*(?:initial|inherit|unset|revert|revert-layer)\s*$/i.test(text);
 }
 
-function hasTopLevelSemicolon(text: string): boolean {
-  let depth = 0;
-  let quote = "";
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
-    if (quote) {
-      if (char === "\\") i++;
-      else if (char === quote) quote = "";
-    } else if (char === '"' || char === "'") quote = char;
-    else if (char === "(") depth++;
-    else if (char === ")") depth--;
-    else if (char === ";" && depth === 0) return true;
-  }
-  return false;
+// A top-level `;` starts a second declaration and `!important` is a declaration flag,
+// so neither belongs in a `<declaration-value>`.
+function invalidDeclarationValue(text: string): boolean {
+  const scan = scanDeclarationValue(text);
+  if (scan.topLevelSemicolon) return true;
+  if (scan.lastTopLevelBang < 0) return false;
+  return /^!\s*important\s*$/i.test(text.slice(scan.lastTopLevelBang));
 }
 
-function hasTopLevelImportant(text: string): boolean {
+function isVarFunctionAt(text: string, index: number): boolean {
+  return (
+    (text[index] === "v" || text[index] === "V") &&
+    /^var\(/i.test(text.slice(index, index + 4)) &&
+    (index === 0 || !CSS_IDENT_CHAR.test(text[index - 1] ?? ""))
+  );
+}
+
+interface ParsedVarReference {
+  value: CSSVariableReferenceValue;
+  end: number;
+}
+
+// var( <custom-property-name> [ , <declaration-value>? ] ). The fallback keeps its exact
+// text, including the space after the comma, and is parsed recursively.
+function parseVarReference(text: string, at: number): ParsedVarReference | null {
+  const close = matchingParenEnd(text, at + 3);
+  if (close < 0) return null;
+  const body = text.slice(at + 4, close);
   let depth = 0;
   let quote = "";
-  let bang = -1;
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
+  let comma = -1;
+  for (let i = 0; i < body.length; i++) {
+    const char = body[i];
     if (quote) {
       if (char === "\\") i++;
       else if (char === quote) quote = "";
+    } else if (char === "\\") {
+      i++;
     } else if (char === '"' || char === "'") quote = char;
     else if (char === "(") depth++;
     else if (char === ")") depth--;
-    else if (char === "!" && depth === 0) bang = i;
+    else if (char === "," && depth === 0) {
+      comma = i;
+      break;
+    }
   }
-  return bang >= 0 && /^!\s*important\s*$/i.test(text.slice(bang));
+  const name = (comma < 0 ? body : body.slice(0, comma)).trim();
+  if (!/^--[^\s,()]+$/.test(name)) return null;
+  const fallbackText = comma < 0 ? null : body.slice(comma + 1);
+  const fallback =
+    fallbackText === null ? null : new CSSUnparsedValue(parseUnparsedTokens(fallbackText));
+  return { value: new CSSVariableReferenceValue(name, fallback), end: close + 1 };
+}
+
+// Splits raw tokens into string runs and var() references. Comments are dropped but end a
+// run, so the pieces around one stay separate tokens when serialized back.
+function parseUnparsedTokens(text: string): Array<string | CSSVariableReferenceValue> {
+  const segments: Array<string | CSSVariableReferenceValue> = [];
+  let start = 0;
+  let i = 0;
+  while (i < text.length) {
+    const char = text[i];
+    if (char === '"' || char === "'") {
+      i = skipCssString(text, i);
+      continue;
+    }
+    if (char === "\\") {
+      i += 2;
+      continue;
+    }
+    if (char === "/" && text[i + 1] === "*") {
+      if (i > start) segments.push(text.slice(start, i));
+      const end = text.indexOf("*/", i + 2);
+      i = end < 0 ? text.length : end + 2;
+      start = i;
+      continue;
+    }
+    if (isVarFunctionAt(text, i)) {
+      const parsed = parseVarReference(text, i);
+      if (parsed) {
+        if (i > start) segments.push(text.slice(start, i));
+        segments.push(parsed.value);
+        i = parsed.end;
+        start = i;
+        continue;
+      }
+    }
+    i++;
+  }
+  if (start < text.length) segments.push(text.slice(start));
+  return segments;
 }
 
 function reify(property: string, cssText: string): CSSStyleValue | undefined {
   const text = String(cssText).trim();
   if (!text) return undefined;
-  if (property.startsWith("--")) return new CSSUnparsedValue([text]);
-  if (IMAGE_PROPERTIES.has(property) && /^url\(/i.test(text))
+  if (property.startsWith("--")) return new CSSUnparsedValue(parseUnparsedTokens(text));
+  // A value that contains a var() reference reifies as an unparsed value.
+  const segments = parseUnparsedTokens(text);
+  if (segments.some((segment) => segment instanceof CSSVariableReferenceValue)) {
+    return new CSSUnparsedValue(segments);
+  }
+  if (IMAGE_PROPERTIES.has(property) && IMAGE_FUNCTION.test(text))
     return new CSSImageValue(text, property);
-  if (/^var\(/i.test(text)) {
-    const match = /^var\(\s*(--[^,\s)]+)(?:\s*,\s*(.*))?\)$/i.exec(text);
-    if (match) {
-      const fallback = match[2] == null ? null : new CSSUnparsedValue([match[2]]);
-      return new CSSUnparsedValue([new CSSVariableReferenceValue(match[1], fallback)]);
-    }
+  if (BORDER_WIDTH_PROPERTY.test(property)) {
+    const width = lookupTable(BORDER_WIDTH_KEYWORDS, text.toLowerCase());
+    if (width !== undefined) return new CSSUnitValue(width, "px");
   }
   const typed = reifyTypedList(property, text);
   if (typed?.length === 1) return typed[0];
@@ -2606,7 +2705,7 @@ function reify(property: string, cssText: string): CSSStyleValue | undefined {
   }
   const calc = /^calc\((.*)\)$/i.exec(text);
   if (calc) {
-    const terms = calc[1].split(/\s+\+\s+/).map((term) => reifyNumeric(term));
+    const terms = (calc[1] ?? "").split(/\s+\+\s+/).map((term) => reifyNumeric(term));
     if (terms.every((term) => term !== null))
       return new CSSMathSum(...(terms as CSSNumericValue[]));
   }
@@ -2732,7 +2831,7 @@ export class StylePropertyMapReadOnly
 export class StylePropertyMap extends StylePropertyMapReadOnly implements Idl.StylePropertyMap {
   _associatedValues = new Map<string, { declarationValue: string; value: CSSStyleValue }>();
 
-  get(propertyName: string) {
+  override get(propertyName: string) {
     const property = normalizeProperty(propertyName);
     assertSupportedProperty(property);
     const associated = this._associatedValues.get(property);
@@ -2750,15 +2849,16 @@ export class StylePropertyMap extends StylePropertyMapReadOnly implements Idl.St
   set(propertyName: string, ...values: Array<CSSStyleValue | string>) {
     const property = normalizeProperty(propertyName);
     assertSupportedProperty(property);
+    const separator = listSeparator(property);
     if (
       values.length === 0 ||
-      (values.length > 1 && !LIST_VALUED_PROPERTIES.has(property)) ||
+      (values.length > 1 && separator === null) ||
       values.some((value) => typeof value !== "string" && !(value instanceof CSSStyleValue))
     ) {
       throw new TypeError("Expected one CSSStyleValue or string");
     }
     assertAssociatedWith(property, values);
-    const value = values.length === 1 ? values[0] : values.map(String).join(", ");
+    const value = values.length === 1 ? values[0] : values.map(String).join(separator ?? ", ");
     if (
       values.length > 1 &&
       values.some((part) => part instanceof CSSUnparsedValue || /var\(/i.test(String(part)))
@@ -2766,7 +2866,9 @@ export class StylePropertyMap extends StylePropertyMapReadOnly implements Idl.St
       throw new TypeError("Cannot combine a variable reference with other values");
     }
     let cssText = String(value);
-    if (hasTopLevelSemicolon(cssText)) throw new TypeError(`Invalid value for ${property}`);
+    if (scanDeclarationValue(cssText).topLevelSemicolon) {
+      throw new TypeError(`Invalid value for ${property}`);
+    }
     let associatedValue = values.length === 1 ? values[0] : value;
     const canon =
       opts && typeof opts.canonicalizeInlineStyle === "function"
@@ -2850,19 +2952,25 @@ export class StylePropertyMap extends StylePropertyMapReadOnly implements Idl.St
   append(propertyName: string, ...values: Array<CSSStyleValue | string>) {
     const property = normalizeProperty(propertyName);
     assertSupportedProperty(property);
+    const separator = listSeparator(property);
     if (
-      !LIST_VALUED_PROPERTIES.has(property) ||
+      separator === null ||
       values.some((value) => value instanceof CSSUnparsedValue || /^var\(/i.test(String(value)))
     ) {
       throw new TypeError("Property does not accept multiple values");
     }
     assertAssociatedWith(property, values);
+    if (values.length === 0) return;
     const current = this._declaration().getPropertyValue(property);
     const shorthand = property.startsWith("transition-")
       ? this._declaration().getPropertyValue("transition")
       : "";
     if (/var\(/i.test(current) || /var\(/i.test(shorthand)) {
       throw new TypeError("Cannot append to a variable reference");
+    }
+    // The current value must already be a list; a CSS-wide keyword or `none` is not one.
+    if (isCssWideKeyword(current) || current.trim().toLowerCase() === "none") {
+      throw new TypeError("Cannot append to a value that is not a list");
     }
     // Each value must be a list item of the property on its own, and a CSS-wide keyword is a
     // whole-property value, never a list item.
@@ -2886,21 +2994,27 @@ export class StylePropertyMap extends StylePropertyMapReadOnly implements Idl.St
           valid = false;
         }
       }
-      if (!valid || hasTopLevelSemicolon(value)) {
+      if (!valid || scanDeclarationValue(value).topLevelSemicolon) {
         throw new TypeError(`Invalid value for ${property}`);
       }
     }
-    if (values.length === 0) return;
-    const combined = [...(current ? splitTopLevelCommas(current) : []), ...values.map(String)].join(
-      ", ",
-    );
+    const combined = [
+      ...(current ? splitListItems(current, separator) : []),
+      ...values.map(String),
+    ].join(separator);
     this.set(property, combined);
   }
   delete(propertyName: string) {
     const property = normalizeProperty(propertyName);
     assertSupportedProperty(property);
+    const declaration = this._declaration();
     this._associatedValues.delete(property);
-    this._declaration().removeProperty?.(property);
+    declaration.removeProperty?.(property);
+    // A shorthand's longhands may be what the declaration actually stores.
+    for (const longhand of lookupTable(SHORTHAND_LONGHANDS, property) ?? []) {
+      this._associatedValues.delete(longhand);
+      declaration.removeProperty?.(longhand);
+    }
   }
   clear() {
     this._associatedValues.clear();
@@ -3061,18 +3175,11 @@ function cloneTransformComponent(value: CSSTransformComponent): CSSTransformComp
           : cloneNumericValue(length),
     );
   } else if (value instanceof CSSMatrixComponent) {
-    clone = new CSSMatrixComponent(cloneMatrix(value.matrix), { is2D: value.is2D });
+    clone = new CSSMatrixComponent(cloneDOMMatrix(value.matrix), { is2D: value.is2D });
   } else {
     throw new TypeError("Unknown CSS transform component");
   }
   clone.is2D = value.is2D;
-  return clone;
-}
-
-function cloneMatrix(value: DOMMatrixReadOnly): DOMMatrix {
-  const state = matrixState(value);
-  const clone = new DOMMatrix(state.values);
-  matrixState(clone).is2D = state.is2D;
   return clone;
 }
 
@@ -3104,21 +3211,22 @@ function cloneNumericValue(value: CSSNumericValue): CSSNumericValue {
   throw new TypeError("Unknown CSS numeric value");
 }
 
-export function makeAttributeStyleMap(element: {
-  style: StyleDeclarationLike;
-}): Idl.StylePropertyMap {
-  return new StylePropertyMap(() => element.style);
-}
-
 export function makeStylePropertyMap(declaration: StyleDeclarationLike): Idl.StylePropertyMap {
   return new StylePropertyMap(() => declaration);
 }
 
+function defaultComputedStyle(element: unknown): StyleDeclarationLike {
+  if (typeof element !== "object" || element === null) {
+    throw new TypeError("computedStyleMap() requires an element");
+  }
+  return ksGlobal.getComputedStyle(element);
+}
+
 export function makeComputedStyleMap(
   element: unknown,
-  getComputedStyle: (element: unknown) => StyleDeclarationLike,
+  getComputedStyle: (element: unknown) => StyleDeclarationLike = defaultComputedStyle,
   specified?: StylePropertyMap,
-): Idl.StylePropertyMapReadOnly {
+): StylePropertyMapReadOnly {
   const map = new StylePropertyMapReadOnly(() => getComputedStyle(element));
   if (!specified) return map;
   const getAll = map.getAll.bind(map);
@@ -3132,6 +3240,10 @@ export function makeComputedStyleMap(
   };
   return map;
 }
+
+// The Element.computedStyleMap() hook, also called with only the element, which then
+// reads window.getComputedStyle.
+export const createComputedStylePropertyMap = makeComputedStyleMap;
 
 export const CSS_TYPED_OM_GLOBALS = {
   CSSStyleValue,

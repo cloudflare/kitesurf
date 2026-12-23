@@ -2988,15 +2988,19 @@ class Element extends NodeBase implements Idl.Element {
         suspendFlush = false;
         flush();
       };
-      // [LegacyNullToEmptyString]: an empty value removes the property.
-      const writeProperty = (key: string, value: unknown) => {
+      // [LegacyNullToEmptyString]: an empty value removes the property. The
+      // priority argument reaches the stored value as a trailing !important.
+      const writeProperty = (key: string, value: unknown, important = false) => {
         const v = value == null ? "" : String(value);
         if (v === "") {
           removeKey(key);
           flush();
-        } else {
-          writeWithRestore(key, v);
+          return;
         }
+        // `!important` is a declaration flag, not part of a value: a value that
+        // carries its own leaves the declaration unchanged.
+        if (/!\s*important\s*$/i.test(v)) return;
+        writeWithRestore(key, important ? v + " !important" : v);
       };
       const backend: StyleDeclarationBackend = {
         cssText: serializeBlock,
@@ -3014,8 +3018,8 @@ class Element extends NodeBase implements Idl.Element {
           const v = data[cssPropToCamel(String(name))];
           return v != null && /!important\s*$/i.test(String(v)) ? "important" : "";
         },
-        setProperty(name, value) {
-          writeProperty(cssPropToCamel(String(name)), value);
+        setProperty(name, value, priority) {
+          writeProperty(cssPropToCamel(String(name)), value, priority === "important");
         },
         removeProperty(name) {
           const key = cssPropToCamel(String(name));
@@ -3027,7 +3031,8 @@ class Element extends NodeBase implements Idl.Element {
                 : "";
           removeKey(key);
           flush();
-          return prev;
+          // The returned value carries no !important flag.
+          return prev.replace(/\s*!important\s*$/i, "");
         },
         parentRule: () => null,
         *names() {
