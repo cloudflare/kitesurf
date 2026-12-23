@@ -148,93 +148,90 @@ test("pipeTo propagates destination errors and closure backward", async ({ page 
 }, 60_000);
 
 test("pedantic_wpt Streams semantics hold in page and worker isolates", async ({ page }) => {
-  await setContent(page, "<p>x</p>");
-  const result = await page.evaluate(async () => {
-    // 1. WritableStream ready rejects before closed on releaseLock during a write.
-    const events: string[] = [];
-    const ws = new WritableStream();
-    const writer = ws.getWriter();
-    await writer.ready;
-    const writePromise = writer.write("chunk");
-    const readyDone = writer.ready.catch(() => {
-      events.push("ready");
-    });
-    const closedDone = writer.closed.catch(() => {
-      events.push("closed");
-    });
-    writer.releaseLock();
-    await Promise.all([readyDone, closedDone, writePromise]);
-
-    // 2. Defined underlyingSink.type throws RangeError.
-    let sinkTypeErrName = "";
-    try {
-      Reflect.construct(WritableStream, [{ type: "bytes" }]);
-    } catch (e) {
-      sinkTypeErrName = e instanceof Error ? e.name : String(e);
-    }
-
-    // 3. Closed-state BYOB request validates detached view in respondWithNewView.
-    const byteCtrls: ReadableByteStreamController[] = [];
-    const byteStream = new ReadableStream({
-      type: "bytes",
-      start(c) {
-        byteCtrls.push(c);
-      },
-    });
-    const byobReader = byteStream.getReader({ mode: "byob" });
-    const pendingRead = byobReader.read(new Uint8Array(new ArrayBuffer(8)));
-    const byteCtrl = byteCtrls[0];
-    if (!byteCtrl) throw new Error("missing byte controller");
-    byteCtrl.close();
-    const req = byteCtrl.byobRequest;
-    let respondErrName = "";
-    if (req) {
-      const detachedBuf = new ArrayBuffer(8);
-      const detached = new Uint8Array(detachedBuf, 0, 0);
-      structuredClone(detachedBuf, { transfer: [detachedBuf] });
-      try {
-        req.respondWithNewView(detached);
-      } catch (e) {
-        respondErrName = e instanceof Error ? e.name : String(e);
-      }
-      req.respond(0);
-    }
-    const readDone = (await pendingRead).done;
-
-    // 4. Verify the same WritableStream microtask ordering inside a dedicated worker.
-    const workerSource = `
-      "use strict";
-      (async () => {
+  await setContent(
+    page,
+    `<script>
+      globalThis.runPedanticWpt = async function () {
         const events = [];
         const ws = new WritableStream();
         const writer = ws.getWriter();
         await writer.ready;
-        const wp = writer.write("a");
-        const rp = writer.ready.catch(() => events.push("ready"));
-        const cp = writer.closed.catch(() => events.push("closed"));
+        const writePromise = writer.write("chunk");
+        const readyDone = writer.ready.catch(() => {
+          events.push("ready");
+        });
+        const closedDone = writer.closed.catch(() => {
+          events.push("closed");
+        });
         writer.releaseLock();
-        await Promise.all([rp, cp, wp]);
-        let sinkErr = "";
+        await Promise.all([readyDone, closedDone, writePromise]);
+
+        let sinkTypeErrName = "";
         try {
           new WritableStream({ type: "bytes" });
         } catch (e) {
-          sinkErr = e.name;
+          sinkTypeErrName = e instanceof Error ? e.name : String(e);
         }
-        postMessage({ events, sinkErr });
-      })();
-    `;
-    const workerUrl = URL.createObjectURL(new Blob([workerSource], { type: "text/javascript" }));
-    const worker = new Worker(workerUrl);
-    const workerResult = await new Promise<{ events: string[]; sinkErr: string }>(
-      (resolve, reject) => {
-        worker.onmessage = (e) => resolve(e.data);
-        worker.onerror = (e) => reject(new Error(e.message || "worker error"));
-      },
-    );
-    worker.terminate();
 
-    return { events, sinkTypeErrName, respondErrName, readDone, workerResult };
-  });
+        let byteCtrl = null;
+        const byteStream = new ReadableStream({
+          type: "bytes",
+          start(c) {
+            byteCtrl = c;
+          },
+        });
+        const byobReader = byteStream.getReader({ mode: "byob" });
+        const pendingRead = byobReader.read(new Uint8Array(new ArrayBuffer(8)));
+        byteCtrl.close();
+        const req = byteCtrl.byobRequest;
+        let respondErrName = "";
+        if (req) {
+          const detachedBuf = new ArrayBuffer(8);
+          const detached = new Uint8Array(detachedBuf, 0, 0);
+          structuredClone(detachedBuf, { transfer: [detachedBuf] });
+          try {
+            req.respondWithNewView(detached);
+          } catch (e) {
+            respondErrName = e instanceof Error ? e.name : String(e);
+          }
+          req.respond(0);
+        }
+        const readDone = (await pendingRead).done;
+
+        const workerSource = [
+          '"use strict";',
+          "(async () => {",
+          "  const events = [];",
+          "  const ws = new WritableStream();",
+          "  const writer = ws.getWriter();",
+          "  await writer.ready;",
+          '  const wp = writer.write("a");',
+          '  const rp = writer.ready.catch(() => events.push("ready"));',
+          '  const cp = writer.closed.catch(() => events.push("closed"));',
+          "  writer.releaseLock();",
+          "  await Promise.all([rp, cp, wp]);",
+          '  let sinkErr = "";',
+          '  try { new WritableStream({ type: "bytes" }); } catch (e) { sinkErr = e.name; }',
+          "  postMessage({ events, sinkErr });",
+          "})();",
+        ].join("\\n");
+        const workerUrl = URL.createObjectURL(
+          new Blob([workerSource], { type: "text/javascript" }),
+        );
+        const worker = new Worker(workerUrl);
+        const workerResult = await new Promise((resolve, reject) => {
+          worker.onmessage = (e) => resolve(e.data);
+          worker.onerror = (e) => reject(new Error(e.message || "worker error"));
+        });
+        worker.terminate();
+
+        return JSON.stringify({ events, sinkTypeErrName, respondErrName, readDone, workerResult });
+      };
+    </script>`,
+  );
+  const result = await page.evaluate(async () =>
+    JSON.parse(await (Reflect.get(globalThis, "runPedanticWpt") as () => Promise<string>)()),
+  );
   expect(result).toEqual({
     events: ["ready", "closed"],
     sinkTypeErrName: "RangeError",
