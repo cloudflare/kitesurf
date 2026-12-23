@@ -1053,13 +1053,32 @@ impl<'a, 'r> Sweep<'a, 'r> {
         ) {
             return;
         }
-        let content = frame.used.height.unwrap_or(frame.cursor.max(0.0));
-        let shift = crate::fc::block::align_content_shift(style, content - frame.cursor.max(0.0));
+        let cursor = frame.cursor.max(0.0);
+        let content = frame
+            .used
+            .height
+            .unwrap_or(cursor)
+            .max(frame.used.min_height)
+            .min(frame.used.max_height)
+            .max(0.0);
+        let shift = crate::fc::block::align_content_shift(style, content - cursor);
         if shift == 0.0 {
             return;
         }
         let record = frame.record;
         let end = self.records.blocks.len();
+        if matches!(
+            style.position,
+            PositionKind::Absolute | PositionKind::Fixed
+        ) {
+            let frame = &mut self.state.frames[index];
+            if !frame.first_baseline.is_nan() {
+                frame.first_baseline += shift;
+            }
+            if !frame.last_baseline.is_nan() {
+                frame.last_baseline += shift;
+            }
+        }
         for i in record + 1..end {
             if let Some(block) = self.records.blocks.get_mut(i) {
                 if block.parent == record {
