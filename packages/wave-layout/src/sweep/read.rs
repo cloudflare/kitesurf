@@ -315,17 +315,49 @@ impl<'a> RecordView<'a> {
         }
     }
 
+    /// Top captions sit above a row, group or cell, which stores its offset from the table top.
+    fn caption_offset(&self, child: u32, parent: u32) -> f32 {
+        let section = self.style(child).is_some_and(|style| {
+            matches!(
+                style.display,
+                DisplayMode::TableRow
+                    | DisplayMode::TableRowGroup
+                    | DisplayMode::TableHeaderGroup
+                    | DisplayMode::TableFooterGroup
+                    | DisplayMode::TableCell
+            )
+        });
+        if section {
+            self.records.captions.get(&parent).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn moved_origin(&self, block: BlockRecord, id: u32, parent_id: u32, parent: Origin) -> Origin {
+        let offset = self.caption_offset(id, parent_id);
+        if offset == 0.0 {
+            return block.rounded(parent).1;
+        }
+        let mut moved = block;
+        moved.y += offset;
+        moved.rounded(parent).1
+    }
+
     fn rounded_with_origin(&self, piece: RecordPiece) -> Option<(PhysicalRect, Origin)> {
         let chain = self.chain(piece)?;
         let mut parent = Origin::default();
         let mut result = None;
+        let mut parent_id = NO_RECORD;
         for &id in chain.iter().rev() {
-            let block = self.records.blocks.get(id)?;
-            let (rect, origin) = block.rounded(parent);
+            let block = *self.records.blocks.get(id)?;
+            let (rect, _) = block.rounded(parent);
+            let origin = self.moved_origin(block, id, parent_id, parent);
             if id == piece.0 {
                 result = Some((rect, origin));
             }
             parent = origin;
+            parent_id = id;
         }
         result
     }
@@ -364,7 +396,8 @@ impl<'a> RecordView<'a> {
             if block.flags & RECORD_DEAD != 0 {
                 index = block.end;
             } else {
-                let (rect, child_origin) = block.rounded(origin);
+                let (rect, _) = block.rounded(origin);
+                let child_origin = self.moved_origin(*block, index, block.parent, origin);
                 let descend = visit(RecordPiece(index), rect, Placement::of(child_origin));
                 if descend && block.end > index + 1 {
                     stack.push((block.end, origin));
@@ -609,7 +642,8 @@ impl<'a> RecordView<'a> {
             if block.flags & RECORD_DEAD != 0 {
                 index = block.end;
             } else {
-                let (rect_rel, child_origin) = block.rounded(origin);
+                let (rect_rel, _) = block.rounded(origin);
+                let child_origin = self.moved_origin(*block, index, block.parent, origin);
                 visited += 1;
                 let top = child_origin.exact.1 + block.reach_top;
                 let bottom = child_origin.exact.1 + block.reach_bottom;

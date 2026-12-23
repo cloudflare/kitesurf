@@ -64,6 +64,8 @@ pub(super) struct Records {
     pub(super) atomic_ranges: Vec<AtomicRange>,
     pub(super) positioned: Vec<PositionedRecord>,
     pub(super) margins: rustc_hash::FxHashMap<u32, PhysicalEdges>,
+    /// Height of the top captions of a table, keyed by the table's record.
+    pub(super) captions: rustc_hash::FxHashMap<u32, f32>,
     pub(super) stats: nested::Stats,
 }
 

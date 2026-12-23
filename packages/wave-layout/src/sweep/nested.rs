@@ -75,6 +75,7 @@ impl Records {
         self.atomic_ranges.truncate(mark.atomic_ranges);
         self.positioned.truncate(mark.positioned);
         self.margins.retain(|&id, _| id < mark.block);
+        self.captions.retain(|&id, _| id < mark.block);
     }
 }
 
@@ -428,6 +429,7 @@ struct Sorted {
     atomic_ranges: Vec<AtomicRange>,
     positioned: Vec<PositionedRecord>,
     margins: rustc_hash::FxHashMap<u32, PhysicalEdges>,
+    captions: rustc_hash::FxHashMap<u32, f32>,
 }
 
 impl Records {
@@ -457,6 +459,9 @@ impl Records {
             sorted.blocks.push(block);
             if let Some(&margins) = self.margins.get(&index) {
                 sorted.margins.insert(shift(index), margins);
+            }
+            if let Some(&top) = self.captions.get(&index) {
+                sorted.captions.insert(shift(index), top);
             }
         }
         for index in item.start.paragraph..item.end.paragraph {
@@ -521,6 +526,7 @@ impl Records {
         sorted.atomic_ranges.clear();
         sorted.positioned.clear();
         sorted.margins.clear();
+        sorted.captions.clear();
         for item in live.iter().flatten() {
             let base = start.block + sorted.blocks.len() as u32;
             let paragraph = start.paragraph + sorted.paragraphs.len() as u32;
@@ -538,6 +544,9 @@ impl Records {
         self.positioned.append(&mut sorted.positioned);
         for (id, margins) in sorted.margins.drain() {
             self.margins.insert(id, margins);
+        }
+        for (id, top) in sorted.captions.drain() {
+            self.captions.insert(id, top);
         }
         Some(())
     }

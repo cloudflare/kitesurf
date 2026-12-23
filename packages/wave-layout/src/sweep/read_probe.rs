@@ -320,7 +320,9 @@ fn compare(
         });
 
         let our_parent = view.parent(piece);
-        let old_parent = old_view.parent(old_piece);
+        let old_parent =
+            std::iter::successors(old_view.parent(old_piece), |&piece| old_view.parent(piece))
+                .find(|&piece| old_view.node(piece).is_some());
         let parent_ok = match (our_parent, old_parent) {
             (None, None) => true,
             (Some(ours), Some(theirs)) => {

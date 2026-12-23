@@ -422,6 +422,9 @@ fn emit(
             }
         }
     }
+    if out.top != 0.0 {
+        sweep.records.captions.insert(table, out.top);
+    }
     sweep.records.rollback(start);
     for block in sorted.blocks.drain(..) {
         sweep.records.blocks.push(block);
