@@ -4,7 +4,6 @@
 
 //! ECMAScript `Proxy` exotic object: traps, invariants, and `Proxy.revocable`.
 use rustc_hash::FxHashSet;
-
 use crate::atom::Atom;
 use crate::compiler::bytecode::ChunkFlags;
 use crate::error::{ErrorKind, JsError};
@@ -574,6 +573,7 @@ pub fn proxy_get(
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         vm.root_temp(receiver);
+        vm.root_atom(atom);
         let (data, trap) = match hop(vm, host, id, Atom::GET)? {
             Hop::Target(target) => return object_get(vm, host, target, atom, receiver),
             Hop::Trap { data, trap } => (data, trap),
@@ -599,6 +599,7 @@ pub fn proxy_set(
         vm.root_temp(Value::from_object(id));
         vm.root_temp(value);
         vm.root_temp(receiver);
+        vm.root_atom(atom);
         let (data, trap) = match hop(vm, host, id, Atom::SET)? {
             Hop::Target(target) => return object_set(vm, host, target, atom, value, receiver),
             Hop::Trap { data, trap } => (data, trap),
@@ -619,6 +620,7 @@ pub fn proxy_set(
 pub fn proxy_has(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: Atom) -> R<bool> {
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
+        vm.root_atom(atom);
         let (data, trap) = match hop(vm, host, id, Atom::HAS)? {
             Hop::Target(target) => return object_has(vm, host, target, atom),
             Hop::Trap { data, trap } => (data, trap),
@@ -641,6 +643,7 @@ pub fn proxy_delete_property(
 ) -> R<bool> {
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
+        vm.root_atom(atom);
         let (data, trap) = match hop(vm, host, id, Atom::DELETE_PROPERTY)? {
             Hop::Target(target) => return object_delete(vm, host, target, atom),
             Hop::Trap { data, trap } => (data, trap),
@@ -783,6 +786,7 @@ pub fn proxy_get_own_property_descriptor(
 ) -> R<Option<PropDesc>> {
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
+        vm.root_atom(atom);
         let (data, trap) = match hop(vm, host, id, Atom::GET_OWN_PROPERTY_DESCRIPTOR)? {
             Hop::Target(target) => return object_get_own_descriptor(vm, host, target, atom),
             Hop::Trap { data, trap } => (data, trap),
@@ -855,6 +859,7 @@ pub fn proxy_define_own_property(
 ) -> R<bool> {
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
+        vm.root_atom(atom);
         let (data, trap) = match hop(vm, host, id, Atom::DEFINE_PROPERTY)? {
             Hop::Target(target) => return object_define_own(vm, host, target, atom, desc),
             Hop::Trap { data, trap } => (data, trap),
@@ -993,7 +998,6 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
         Ok(trap_result)
     })
 }
-
 #[cfg(test)]
 #[path = "proxied_callback_tests.rs"]
 mod proxied_callback_tests;

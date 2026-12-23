@@ -145,12 +145,21 @@ pub(crate) fn ordinary_own_descriptor(
 ) -> R<Option<PropDesc>> {
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
-        let key = atom_key(vm, atom);
-        return get_own_property_desc(vm, host, Value::from_object(id), key);
+        return with_roots(vm, |vm| {
+            vm.root_temp(Value::from_object(id));
+            vm.root_atom(atom);
+            let key = atom_key(vm, atom);
+            vm.root_temp(key);
+            get_own_property_desc(vm, host, Value::from_object(id), key)
+        });
     }
     let header = crate::vm::observe_closure_meta(vm, id, header, atom);
     if reflect_ta::is_typed_numeric_key(vm, id, atom) {
-        return reflect_ta::own_descriptor(vm, host, id, atom);
+        return with_roots(vm, |vm| {
+            vm.root_temp(Value::from_object(id));
+            vm.root_atom(atom);
+            reflect_ta::own_descriptor(vm, host, id, atom)
+        });
     }
     if header.kind == ObjectKind::Arguments
         && let Some(index) = atom_index(vm, atom)
@@ -250,6 +259,7 @@ pub(crate) fn object_get(
     with_roots(vm, |vm| {
         vm.root_temp(target);
         vm.root_temp(receiver);
+        vm.root_atom(atom);
         let mut current = Some(id);
         while let Some(obj) = current {
             if is_proxy(vm, obj) {
@@ -284,25 +294,30 @@ pub(crate) fn object_has(
     if let Some(found) = crate::vm::plain_object::has_cached(vm, id, atom) {
         return Ok(found);
     }
-    let mut current = Some(id);
-    while let Some(obj) = current {
-        if is_proxy(vm, obj) {
-            return proxy::proxy_has(vm, host, obj, atom);
+    with_roots(vm, |vm| {
+        vm.root_temp(target);
+        vm.root_atom(atom);
+        let mut current = Some(id);
+        while let Some(obj) = current {
+            if is_proxy(vm, obj) {
+                return proxy::proxy_has(vm, host, obj, atom);
+            }
+            if vm.heap.header(obj).kind == ObjectKind::Host {
+                let h = vm.heap.header(obj).host_handle();
+                let key = super::object::key_value(vm, super::object::KeyKind::Atom(atom));
+                vm.root_temp(key);
+                return host.host_has_prop(vm, h, key);
+            }
+            if reflect_ta::is_typed_numeric_key(vm, obj, atom) {
+                return crate::vm::has_property(vm, host, Value::from_object(obj), atom);
+            }
+            if ordinary_own_descriptor(vm, host, obj, atom)?.is_some() {
+                return Ok(true);
+            }
+            current = vm.heap.header(obj).proto;
         }
-        if vm.heap.header(obj).kind == ObjectKind::Host {
-            let h = vm.heap.header(obj).host_handle();
-            let key = super::object::key_value(vm, super::object::KeyKind::Atom(atom));
-            return host.host_has_prop(vm, h, key);
-        }
-        if reflect_ta::is_typed_numeric_key(vm, obj, atom) {
-            return crate::vm::has_property(vm, host, Value::from_object(obj), atom);
-        }
-        if ordinary_own_descriptor(vm, host, obj, atom)?.is_some() {
-            return Ok(true);
-        }
-        current = vm.heap.header(obj).proto;
-    }
-    Ok(false)
+        Ok(false)
+    })
 }
 fn delete_dense(vm: &mut Vm, id: ObjectId, index: u32) -> bool {
     let header = vm.heap.header(id);
@@ -360,7 +375,11 @@ pub(crate) fn object_delete(
     {
         return Ok(true);
     }
-    delete_property(vm, host, target, atom)
+    with_roots(vm, |vm| {
+        vm.root_temp(target);
+        vm.root_atom(atom);
+        delete_property(vm, host, target, atom)
+    })
 }
 fn write_descriptor(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &PropDesc) -> R<()> {
     let mut flags = PropertyFlags::NONE;
@@ -451,15 +470,20 @@ pub(crate) fn object_define_own(
     if is_proxy(vm, id) {
         return proxy::proxy_define_own_property(vm, host, id, atom, desc);
     }
-    if vm.heap.kind_of(id) == ObjectKind::Host {
-        let key = super::object::key_value(vm, super::object::KeyKind::Atom(atom));
-        return host.host_define_own_prop(vm, vm.heap.header(id).host_handle(), key, *desc);
-    }
-    let defined = ordinary_define_own(vm, host, id, atom, desc)?;
-    if defined {
-        crate::vm::sync_global_definition(vm, id, atom);
-    }
-    Ok(defined)
+    with_roots(vm, |vm| {
+        vm.root_temp(target);
+        vm.root_atom(atom);
+        if vm.heap.kind_of(id) == ObjectKind::Host {
+            let key = super::object::key_value(vm, super::object::KeyKind::Atom(atom));
+            vm.root_temp(key);
+            return host.host_define_own_prop(vm, vm.heap.header(id).host_handle(), key, *desc);
+        }
+        let defined = ordinary_define_own(vm, host, id, atom, desc)?;
+        if defined {
+            crate::vm::sync_global_definition(vm, id, atom);
+        }
+        Ok(defined)
+    })
 }
 pub(crate) fn object_set(
     vm: &mut Vm,
@@ -473,12 +497,10 @@ pub(crate) fn object_set(
     if is_proxy(vm, id) {
         return proxy::proxy_set(vm, host, id, atom, value, receiver);
     }
-    if receiver.as_object() == Some(id) {
-        return set_property(vm, host, target, atom, value, false);
-    }
     // An index belongs with the elements, where a definition puts it.
     // Everything else ends up where an assignment to the target would put it.
-    if proxy::defines_on(vm, receiver, id)
+    if receiver.as_object() != Some(id)
+        && proxy::defines_on(vm, receiver, id)
         && atom_index(vm, atom).is_none()
         && crate::vm::plain_object::assign(vm, id, atom, value)
     {
@@ -488,6 +510,10 @@ pub(crate) fn object_set(
         vm.root_temp(target);
         vm.root_temp(value);
         vm.root_temp(receiver);
+        vm.root_atom(atom);
+        if receiver.as_object() == Some(id) {
+            return set_property(vm, host, target, atom, value, false);
+        }
         let mut writable = true;
         let mut current = Some(id);
         while let Some(obj) = current {
@@ -779,39 +805,45 @@ pub(crate) fn object_set_proto(
     proto: Option<ObjectId>,
 ) -> R<bool> {
     let id = object_id(target)?;
-    if is_proxy(vm, id) {
-        return proxy::proxy_set_prototype_of(vm, host, id, proto);
-    }
-    if Some(id) == vm.intrinsics.object_proto {
-        return Ok(proto.is_none());
-    }
-    let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Host {
-        return host.host_set_proto(vm, header.host_handle(), proto);
-    }
-    if header.proto == proto {
-        return Ok(true);
-    }
-    if !header.is_extensible() {
-        return Ok(false);
-    }
-    let mut cursor = proto;
-    while let Some(current) = cursor {
-        if current == id {
+    with_roots(vm, |vm| {
+        vm.root_temp(target);
+        if let Some(proto) = proto {
+            vm.root_temp(Value::from_object(proto));
+        }
+        if is_proxy(vm, id) {
+            return proxy::proxy_set_prototype_of(vm, host, id, proto);
+        }
+        if Some(id) == vm.intrinsics.object_proto {
+            return Ok(proto.is_none());
+        }
+        let header = vm.heap.header(id);
+        if header.kind == ObjectKind::Host {
+            return host.host_set_proto(vm, header.host_handle(), proto);
+        }
+        if header.proto == proto {
+            return Ok(true);
+        }
+        if !header.is_extensible() {
             return Ok(false);
         }
-        if is_proxy(vm, current) {
-            break;
+        let mut cursor = proto;
+        while let Some(current) = cursor {
+            if current == id {
+                return Ok(false);
+            }
+            if is_proxy(vm, current) {
+                break;
+            }
+            cursor = vm.heap.header(current).proto;
         }
-        cursor = vm.heap.header(current).proto;
-    }
-    let mut next = header;
-    next.proto = proto;
-    vm.heap.set_header(id, &next);
-    if header.flags & FLAG_IS_PROTO != 0 {
-        vm.heap.shapes.bump_proto_for_object(id);
-    }
-    Ok(true)
+        let mut next = header;
+        next.proto = proto;
+        vm.heap.set_header(id, &next);
+        if header.flags & FLAG_IS_PROTO != 0 {
+            vm.heap.shapes.bump_proto_for_object(id);
+        }
+        Ok(true)
+    })
 }
 pub(crate) fn object_is_extensible(
     vm: &mut Vm,

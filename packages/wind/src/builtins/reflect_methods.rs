@@ -63,6 +63,7 @@ pub(super) fn reflect_define_property(
     let target = require_object(arg(args, 0), "Reflect.defineProperty")?;
     let atom = key_to_atom(vm, host, arg(args, 1))?;
     with_roots(vm, |vm| {
+        vm.root_atom(atom);
         let desc = to_property_descriptor(vm, host, arg(args, 2))?;
         for value in [desc.value, desc.get, desc.set].into_iter().flatten() {
             vm.root_temp(value);

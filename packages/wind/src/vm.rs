@@ -475,6 +475,9 @@ impl Vm {
         #[cfg(feature = "gc_zeal")]
         {
             let base = self.enter_roots();
+            if let Some(proto) = header.proto {
+                self.root_temp(Value::from_object(proto));
+            }
             let id = self.heap.alloc_object(class, header);
             self.exit_roots(base);
             id
@@ -500,6 +503,17 @@ impl Vm {
     /// Roots a temporary value in the current heap root frame.
     pub(crate) fn root_temp(&mut self, value: Value) {
         self.heap.roots.push(value);
+    }
+
+    /// Roots the symbol of `atom` so page code cannot free its id before the atom is used.
+    #[inline]
+    pub(crate) fn root_atom(&mut self, atom: Atom) {
+        let Some(symbol) = atom.symbol_id() else {
+            return;
+        };
+        if symbol.is_gc_managed() && !is_private_atom(atom) {
+            self.root_temp(Value::from_symbol(symbol));
+        }
     }
 
     /// Runs `body` while `values` stay alive, for an embedder that holds them outside the heap.

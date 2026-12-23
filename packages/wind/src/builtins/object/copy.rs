@@ -224,7 +224,13 @@ pub(super) fn assign(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
             if assign_plain(vm, host, target, source)? {
                 continue;
             }
-            for key in own_key_list(vm, host, source)? {
+            let keys = own_key_list(vm, host, source)?;
+            for &key in &keys {
+                if let KeyKind::Atom(atom) = key {
+                    vm.root_atom(atom);
+                }
+            }
+            for key in keys {
                 assign_key(vm, host, target, source, key)?;
             }
         }
@@ -245,13 +251,21 @@ fn assign_plain(vm: &mut Vm, host: Host<'_>, target: Value, source: Value) -> R<
         return Ok(false);
     };
     let mut called = false;
-    for property in properties {
+    for index in 0..properties.len() {
+        let property = properties[index];
         if !called && !property.flags.contains(PropertyFlags::ENUMERABLE) {
             continue;
         }
-        called = called
-            || property.flags.is_accessor()
-            || !plain_object::assign(vm, id, property.name, property.value);
+        if !called {
+            let calls = property.flags.is_accessor()
+                || !plain_object::assign(vm, id, property.name, property.value);
+            if calls {
+                for rest in properties.iter().skip(index) {
+                    vm.root_atom(rest.name);
+                }
+            }
+            called = calls;
+        }
         if called {
             let key = KeyKind::Atom(property.name);
             assign_key(vm, host, target, source, key)?;

@@ -31,6 +31,8 @@ mod weak;
 #[cfg(test)]
 mod unrooted_tests;
 #[cfg(test)]
+mod unrooted_key_tests;
+#[cfg(test)]
 mod young_job_tests;
 #[cfg(test)]
 mod young_outside_tests;
