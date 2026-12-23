@@ -5226,7 +5226,11 @@ impl Document {
     /// Natural size of a `content: url()` image at `url`, `None` until it has loaded. Box
     /// construction makes a replaced box for each loaded piece and none for the others.
     pub fn content_image_size(&self, url: &str) -> Option<NaturalSize> {
-        self.rare_doc.as_ref()?.content_image_sizes.get(url).copied()
+        self.rare_doc
+            .as_ref()?
+            .content_image_sizes
+            .get(url)
+            .copied()
     }
 
     /// Record a loaded `content: url()` image. Returns whether that is news, in which case
