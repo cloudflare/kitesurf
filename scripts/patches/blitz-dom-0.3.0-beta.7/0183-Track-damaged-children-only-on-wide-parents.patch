@@ -1,0 +1,480 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 01:53:47 +0000
+Subject: [PATCH] Track damaged children only on wide parents
+
+Recording damaged children allocated a NodeRare box for every parent on page load and searched the list on every push. Keep a TRACKS_DAMAGE bit in the node's links word, set by clear_damage_slot only on parents with at least 32 children, and clear it on smaller parents, on removals or moves, and on mark_all_damaged and clear_all_damage_and_dirty_flags. push_damaged_child does nothing without the flag and falls back by clearing the flag and list when it reaches 32 entries, so the three damage walks use the recorded list only while the flag is set and otherwise run the old full child walks. Restore the in-flow rare-storage test and add tests for one damaged child, 33 damaged children, growing past the threshold, and removing all children.
+---
+ src/document.rs      |  18 ++--
+ src/layout/damage.rs | 205 +++++++++++++++++++++++++++++++++++++++++--
+ src/mutator.rs       |   4 +
+ src/node/node.rs     |  64 +++++++++++---
+ 4 files changed, 267 insertions(+), 24 deletions(-)
+
+diff --git a/src/document.rs b/src/document.rs
+index e178eff..3fa637d 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -8515,13 +8515,21 @@ impl BaseDocument {
+                 }
+             }
+             if !is_anonymous {
+-                let damaged = node.take_damaged_children();
+-                for &child_id in damaged.iter().rev() {
+-                    if self.nodes.get(child_id).is_some_and(may_have_damage) {
+-                        stack.push(child_id);
++                if node.tracks_damage() {
++                    let damaged = node.take_damaged_children();
++                    for &child_id in damaged.iter().rev() {
++                        if self.nodes.get(child_id).is_some_and(may_have_damage) {
++                            stack.push(child_id);
++                        }
++                    }
++                    node.restore_damaged_children(damaged);
++                } else {
++                    for child_id in node.children().iter().rev() {
++                        if self.nodes.get(child_id).is_some_and(may_have_damage) {
++                            stack.push(child_id);
++                        }
+                     }
+                 }
+-                node.restore_damaged_children(damaged);
+             }
+             for &anon_id in node.anonymous_blocks().iter().rev() {
+                 if self.nodes.get(anon_id).is_some_and(may_have_damage) {
+diff --git a/src/layout/damage.rs b/src/layout/damage.rs
+index 4c3d8df..79c7aac 100644
+--- a/src/layout/damage.rs
++++ b/src/layout/damage.rs
+@@ -5,7 +5,7 @@ use stylo_taffy::CopyStyleGetters;
+
+ use crate::NodeData;
+ use crate::net::ResourceHandler;
+-use crate::node::NodeFlags;
++use crate::node::{NodeFlags, TRACK_MIN_CHILDREN};
+ use crate::node::child_list::{ChildList, ChildSlots};
+ use crate::stylo::BlitzNode;
+ use crate::tree::NodeTree;
+@@ -431,6 +431,13 @@ impl BaseDocument {
+     #[cold]
+     #[inline(never)]
+     fn propagate_damage_detached_children(&mut self, slot: u32) -> RestyleDamage {
++        let tracks_damage = match self.nodes.get_slot(slot) {
++            Some(node) => node.tracks_damage(),
++            None => return RestyleDamage::empty(),
++        };
++        if !tracks_damage {
++            return self.propagate_damage_detached_children_all(slot);
++        }
+         let Some(node) = self.nodes.get_slot(slot) else {
+             return RestyleDamage::empty();
+         };
+@@ -470,6 +477,39 @@ impl BaseDocument {
+         damage
+     }
+
++    /// Propagate damage through every detached child of a node that does not
++    /// track its damaged children.
++    #[cold]
++    #[inline(never)]
++    fn propagate_damage_detached_children_all(&mut self, slot: u32) -> RestyleDamage {
++        let Some(node) = self.nodes.get_slot_mut(slot) else {
++            return RestyleDamage::empty();
++        };
++        let children = node.take_detached_children();
++        let mut damage = RestyleDamage::empty();
++        match children.slots() {
++            ChildSlots::One(cs) => {
++                damage |= self.propagate_damage_slot(cs);
++            }
++            ChildSlots::Many(slots) => {
++                for &cs in slots {
++                    if let Some(child_node) = self.nodes.get_slot(cs)
++                        && !matches!(
++                            child_node.data,
++                            NodeData::Text(_) | NodeData::Comment { .. }
++                        )
++                    {
++                        damage |= self.propagate_damage_slot(cs);
++                    }
++                }
++            }
++        }
++        if let Some(node) = self.nodes.get_slot_mut(slot) {
++            node.restore_detached_children(children);
++        }
++        damage
++    }
++
+     /// Refresh owned anonymous boxes without revisiting their DOM children.
+     #[cold]
+     #[inline(never)]
+@@ -582,6 +622,7 @@ impl BaseDocument {
+     /// harmless: they are reconstructed on re-attachment anyway.
+     pub(crate) fn mark_all_damaged(&mut self) {
+         for (_, node) in self.nodes.iter_mut() {
++            node.clear_tracks_damage();
+             node.insert_damage(ALL_DAMAGE);
+         }
+     }
+@@ -595,7 +636,7 @@ impl BaseDocument {
+             if matches!(node.data, NodeData::Text(_) | NodeData::Comment { .. }) {
+                 continue;
+             }
+-            let _ = node.take_damaged_children();
++            node.clear_tracks_damage();
+             if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
+                 if !data.damage.is_empty() {
+                     data.damage = RestyleDamage::empty();
+@@ -623,7 +664,17 @@ impl BaseDocument {
+     }
+
+     fn clear_damage_slot(&mut self, slot: u32) {
+-        let (has_anons, child_walk, damaged_children, before, after, shadow_root) = {
++        let (
++            has_anons,
++            child_walk,
++            tracks_damage,
++            damaged_children,
++            child_count,
++            is_anonymous,
++            before,
++            after,
++            shadow_root,
++        ) = {
+             let Some(node) = self.nodes.get_slot_mut(slot) else {
+                 return;
+             };
+@@ -658,15 +709,31 @@ impl BaseDocument {
+             } else {
+                 ChildWalk::of(node.children_list())
+             };
++            let tracks_damage = node.tracks_damage();
+             // Consume the recorded children: the next resolve records fresh ones.
+-            let damaged_children = node.take_damaged_children();
++            let damaged_children = if tracks_damage {
++                node.take_damaged_children()
++            } else {
++                ThinVec::new()
++            };
++            let child_count = node.children().len();
+             let before = node.before();
+             let after = node.after();
+             // Clear here, before recursing: no child's clear reads its parent's
+             // damage or flags, so the leaf fast path and final lookup both go away.
+             node.unset_damaged_descendants();
+             node.unset_dirty_descendants();
+-            (has_anons, child_walk, damaged_children, before, after, shadow_root)
++            (
++                has_anons,
++                child_walk,
++                tracks_damage,
++                damaged_children,
++                child_count,
++                is_anonymous,
++                before,
++                after,
++                shadow_root,
++            )
+         };
+
+         if has_anons {
+@@ -676,13 +743,14 @@ impl BaseDocument {
+         match child_walk {
+             ChildWalk::Skip => {}
+             ChildWalk::Single(cs) => self.clear_damage_slot(cs),
+-            ChildWalk::Many => {
++            ChildWalk::Many if tracks_damage => {
+                 for child_id in damaged_children.iter() {
+                     if self.nodes.get(*child_id).is_some() {
+                         self.clear_damage_slot(child_id.as_u64() as u32);
+                     }
+                 }
+             }
++            ChildWalk::Many => self.clear_damage_many_children(slot),
+         }
+
+         if let Some(before_id) = before {
+@@ -694,6 +762,34 @@ impl BaseDocument {
+         if let Some(shadow_root_id) = shadow_root {
+             self.clear_damage_slot(shadow_root_id.as_u64() as u32);
+         }
++        if let Some(node) = self.nodes.get_slot(slot) {
++            if !is_anonymous && child_count >= TRACK_MIN_CHILDREN {
++                let _ = node.take_damaged_children();
++                node.set_tracks_damage(true);
++            } else {
++                node.clear_tracks_damage();
++            }
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn clear_damage_many_children(&mut self, slot: u32) {
++        let Some(node) = self.nodes.get_slot_mut(slot) else {
++            return;
++        };
++        let children = node.take_detached_children();
++        match children.slots() {
++            ChildSlots::One(cs) => self.clear_damage_slot(cs),
++            ChildSlots::Many(slots) => {
++                for &cs in slots {
++                    self.clear_damage_slot(cs);
++                }
++            }
++        }
++        if let Some(node) = self.nodes.get_slot_mut(slot) {
++            node.restore_detached_children(children);
++        }
+     }
+
+     #[cold]
+@@ -1175,3 +1271,100 @@ impl BaseDocument {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::node::{TRACK_MAX_DAMAGED, TRACK_MIN_CHILDREN};
++    use crate::{BaseDocument, DocumentConfig, qual_name};
++    use blitz_traits::shell::{ColorScheme, Viewport};
++
++    fn doc_with_children(count: usize) -> (BaseDocument, NodeId, Vec<NodeId>) {
++        let mut doc = BaseDocument::new(DocumentConfig {
++            viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
++            ..Default::default()
++        });
++        let root_id = doc.root_node().id();
++        let mut mutator = doc.mutate();
++        let html = mutator.create_element(qual_name!("html"), vec![]);
++        let body = mutator.create_element(qual_name!("body"), vec![]);
++        let parent = mutator.create_element(qual_name!("div"), vec![]);
++        let children: Vec<_> = (0..count)
++            .map(|_| mutator.create_element(qual_name!("span"), vec![]))
++            .collect();
++        mutator.append_children(parent, &children);
++        mutator.append_children(body, &[parent]);
++        mutator.append_children(html, &[body]);
++        mutator.append_children(root_id, &[html]);
++        drop(mutator);
++        doc.resolve(0.0);
++        (doc, parent, children)
++    }
++
++    fn recorded_children(doc: &BaseDocument, parent: NodeId) -> Vec<NodeId> {
++        let list = doc.nodes[parent].take_damaged_children();
++        let out: Vec<NodeId> = list.iter().copied().collect();
++        doc.nodes[parent].restore_damaged_children(list);
++        out
++    }
++
++    #[test]
++    fn wide_parent_tracks_one_damaged_child() {
++        let (mut doc, parent, children) = doc_with_children(TRACK_MIN_CHILDREN + 8);
++        assert!(doc.nodes[parent].tracks_damage());
++        doc.nodes[children[3]].insert_damage(ALL_DAMAGE);
++        assert_eq!(recorded_children(&doc, parent), vec![children[3]]);
++        doc.resolve(0.0);
++        assert!(doc.nodes[parent].tracks_damage());
++        assert!(recorded_children(&doc, parent).is_empty());
++    }
++
++    #[test]
++    fn wide_parent_falls_back_when_too_many_children_are_damaged() {
++        let (mut doc, parent, children) = doc_with_children(TRACK_MIN_CHILDREN + 8);
++        assert!(doc.nodes[parent].tracks_damage());
++        for &child in &children[..TRACK_MAX_DAMAGED + 1] {
++            doc.nodes[child].insert_damage(ALL_DAMAGE);
++        }
++        assert!(!doc.nodes[parent].tracks_damage());
++        assert!(recorded_children(&doc, parent).is_empty());
++        doc.resolve(0.0);
++        assert!(doc.nodes[parent].tracks_damage());
++        assert!(recorded_children(&doc, parent).is_empty());
++    }
++
++    #[test]
++    fn parent_starts_tracking_when_it_grows_past_the_threshold() {
++        let (mut doc, parent, children) = doc_with_children(20);
++        assert!(!doc.nodes[parent].tracks_damage());
++        let more: Vec<_> = {
++            let mut mutator = doc.mutate();
++            let more: Vec<_> = (0..20)
++                .map(|_| mutator.create_element(qual_name!("span"), vec![]))
++                .collect();
++            mutator.append_children(parent, &more);
++            more
++        };
++        doc.resolve(0.0);
++        assert_eq!(doc.nodes[parent].children().len(), 40);
++        assert!(doc.nodes[parent].tracks_damage());
++        doc.nodes[children[0]].insert_damage(ALL_DAMAGE);
++        assert_eq!(recorded_children(&doc, parent), vec![children[0]]);
++        doc.resolve(0.0);
++        assert!(doc.nodes[parent].tracks_damage());
++        assert_eq!(doc.nodes[parent].children().len(), 40);
++        drop(more);
++    }
++
++    #[test]
++    fn removing_all_children_clears_tracking() {
++        let (mut doc, parent, _children) = doc_with_children(TRACK_MIN_CHILDREN + 8);
++        assert!(doc.nodes[parent].tracks_damage());
++        doc.mutate().remove_and_drop_all_children(parent);
++        assert!(!doc.nodes[parent].tracks_damage());
++        assert!(recorded_children(&doc, parent).is_empty());
++        doc.resolve(0.0);
++        assert!(!doc.nodes[parent].tracks_damage());
++        assert!(recorded_children(&doc, parent).is_empty());
++    }
++}
+diff --git a/src/mutator.rs b/src/mutator.rs
+index fd7fff1..bb32117 100644
+--- a/src/mutator.rs
++++ b/src/mutator.rs
+@@ -1439,6 +1439,7 @@ impl DocumentMutator<'_> {
+             parent.insert_damage(ALL_DAMAGE);
+             let index = parent.index_of_child(node_id).unwrap_or(0);
+             parent.remove_child(node_id);
++            parent.clear_tracks_damage();
+             if node_is_in_document {
+                 self.restyle_for_removal(parent_id, index);
+                 devtools!(
+@@ -1494,6 +1495,7 @@ impl DocumentMutator<'_> {
+             let parent_is_in_doc = parent.flags.is_in_document();
+             let index = index.unwrap_or(0);
+             parent.remove_child(node_id);
++            parent.clear_tracks_damage();
+
+             if parent_is_in_doc {
+                 self.restyle_for_removal(parent_id, index);
+@@ -1532,6 +1534,7 @@ impl DocumentMutator<'_> {
+         damage_shadow_host_of(&mut *self.doc, node_id);
+         let parent = &mut self.doc.nodes[node_id];
+         let children = parent.take_children();
++        parent.clear_tracks_damage();
+         self.mutations_occurred |= parent_is_in_doc && !children.is_empty();
+
+         if parent_is_in_doc {
+@@ -2041,6 +2044,7 @@ impl DocumentMutator<'_> {
+             old_parent.insert_damage(ALL_DAMAGE);
+             let index = old_parent.index_of_child(child_id).unwrap_or(0);
+             old_parent.remove_child(child_id);
++            old_parent.clear_tracks_damage();
+             // A connected move is a removal from the old parent: its surviving children's
+             // `sibling-index()`/`sibling-count()` values moved, including inside their keyframes.
+             if child_was_in_doc && self.doc.nodes[child_id].is_element() {
+diff --git a/src/node/node.rs b/src/node/node.rs
+index debc1f0..11a494f 100644
+--- a/src/node/node.rs
++++ b/src/node/node.rs
+@@ -222,11 +222,20 @@ const HAS_RARE: u32 = 1 << (SLOT_INDEX_BITS + 2);
+ /// Whether the element tag needs special Taffy `StyleFlags` (`img`/`svg`/`canvas`/
+ /// `video`/`embed`/`iframe`/`button`/`input`/`textarea`/`body`), set once on node construction.
+ const HAS_SPECIAL_LAYOUT_TAG: u32 = 1 << (SLOT_INDEX_BITS + 3);
++/// Set while this node records its damaged DOM children in `NodeRare`.
++const TRACKS_DAMAGE: u32 = 1 << (SLOT_INDEX_BITS + 4);
++/// Minimum DOM children before a node records its damaged children.
++pub(crate) const TRACK_MIN_CHILDREN: usize = 32;
++/// Maximum recorded damaged children before a node falls back to the full walk.
++pub(crate) const TRACK_MAX_DAMAGED: usize = 32;
+ const _: () = assert!(LAYOUT_KIND_MASK & SLOT_INDEX_MASK == 0);
+ const _: () = assert!(
+-    (HAS_RARE | HAS_SPECIAL_LAYOUT_TAG) & (SLOT_INDEX_MASK | LAYOUT_KIND_MASK) == 0
++    (HAS_RARE | HAS_SPECIAL_LAYOUT_TAG | TRACKS_DAMAGE)
++        & (SLOT_INDEX_MASK | LAYOUT_KIND_MASK)
++        == 0
+ );
+ const _: () = assert!(HAS_RARE != HAS_SPECIAL_LAYOUT_TAG);
++const _: () = assert!(TRACKS_DAMAGE != HAS_RARE && TRACKS_DAMAGE != HAS_SPECIAL_LAYOUT_TAG);
+
+ /// The slot index half of a node id.
+ #[inline(always)]
+@@ -535,17 +544,13 @@ mod compact_node_tests {
+         drop(mutator);
+         doc.resolve(0.0);
+
+-        // The root element holds the root stacking context; the other boxes
+-        // must not allocate layout rare state. Parents carry a NodeRare for
+-        // their recorded damaged children after the first resolve.
++        // The root element holds the root stacking context; nothing else needs rare storage.
+         assert!(doc.nodes[html].stacking_context().is_some());
+-        for id in [body, outer, inner] {
+-            let node = &doc.nodes[id];
+-            assert!(node.stacking_context().is_none());
+-            assert!(node.anonymous_blocks().is_empty());
+-            assert!(node.hoisted_children().is_none_or(|list| list.is_empty()));
+-        }
+-        assert!(!doc.nodes[inner].has_rare());
++        let warm: Vec<_> = [body, outer, inner]
++            .into_iter()
++            .filter(|&id| doc.nodes[id].has_rare())
++            .collect();
++        assert_eq!(warm, []);
+     }
+
+     #[test]
+@@ -1318,9 +1323,39 @@ impl Node {
+         }
+     }
+
++    #[inline]
++    pub(crate) fn tracks_damage(&self) -> bool {
++        self.links.get() & TRACKS_DAMAGE != 0
++    }
++
++    pub(crate) fn set_tracks_damage(&self, value: bool) {
++        let links = self.links.get();
++        if value {
++            self.links.set(links | TRACKS_DAMAGE);
++        } else {
++            self.links.set(links & !TRACKS_DAMAGE);
++        }
++    }
++
++    pub(crate) fn clear_tracks_damage(&self) {
++        self.set_tracks_damage(false);
++        if let Some(rare) = self.rare_get() {
++            rare.damaged_children.borrow_mut().clear();
++        }
++    }
++
+     #[inline]
+     pub(crate) fn push_damaged_child(&self, child: NodeId) {
++        if !self.tracks_damage() {
++            return;
++        }
+         let mut list = self.rare().damaged_children.borrow_mut();
++        if list.len() >= TRACK_MAX_DAMAGED {
++            list.clear();
++            drop(list);
++            self.set_tracks_damage(false);
++            return;
++        }
+         if !list.contains(&child) {
+             list.push(child);
+         }
+@@ -1949,7 +1984,9 @@ impl Node {
+             }
+         }
+         self.links.set(
+-            parent | kind | (self.links.get() & (HAS_RARE | HAS_SPECIAL_LAYOUT_TAG)),
++            parent
++                | kind
++                | (self.links.get() & (HAS_RARE | HAS_SPECIAL_LAYOUT_TAG | TRACKS_DAMAGE)),
+         );
+     }
+
+@@ -1986,7 +2023,8 @@ impl Node {
+         let cur = self.links.get();
+         if cur & (SLOT_INDEX_MASK | LAYOUT_KIND_MASK) == 0 && cur & HAS_RARE == 0 {
+             // Fresh node: LAYOUT_NONE == 0 and HAS_RARE == 0, so store `parent` directly.
+-            self.links.set(parent | (cur & HAS_SPECIAL_LAYOUT_TAG));
++            self.links
++                .set(parent | (cur & (HAS_SPECIAL_LAYOUT_TAG | TRACKS_DAMAGE)));
+         } else if parent != self.parent_index() {
+             self.set_links(parent, self.layout_parent_index());
+         }
