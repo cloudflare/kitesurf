@@ -144,6 +144,7 @@ impl Sweep<'_, '_> {
     pub(in crate::sweep) fn cut_float_context(&mut self, index: usize, why: Reason) {
         let context = self.state.frames[index].context as usize;
         self.state.frames.truncate(context + 1);
+        self.state.floats.truncate(context + 1);
         self.work
             .open
             .truncate(self.work.open.len() - (index - context));
@@ -326,7 +327,19 @@ impl Sweep<'_, '_> {
                 );
                 parent.used.edge_left + phys + used.shift.0
             }
-            None => parent.used.edge_left + used.margin_left + used.shift.0,
+            None => {
+                let inline = match parent_dir {
+                    Direction::Ltr => used.margin_left,
+                    Direction::Rtl => parent_width - used.margin_left - (used.width + used.edges_x),
+                };
+                let phys = crate::sweep::flow::physical_x(
+                    parent_dir,
+                    parent_width,
+                    inline,
+                    old.rect.width,
+                );
+                parent.used.edge_left + phys + used.shift.0
+            }
         };
         old.rect.x = x;
         Some(old)

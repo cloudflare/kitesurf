@@ -583,16 +583,18 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let margin = frame.collapsed_top.sum();
         let flags = self.styles.get(frame.style).flags;
         let clear = self.styles.get(frame.style).style.clear;
-        let margins = if frame.has(FRAME_BFC) && self.context_has_floats(index) {
-            let parent_width = index
-                .checked_sub(1)
-                .map_or(0.0, |parent| self.state.frames[parent].used.width);
-            let dir = index.checked_sub(1).map_or(Direction::Ltr, |parent| {
-                self.styles
-                    .get(self.state.frames[parent].style)
-                    .style
-                    .direction
-            });
+        let parent_with_floats = frame
+            .has(FRAME_BFC)
+            .then(|| index.checked_sub(1))
+            .flatten()
+            .filter(|&parent| self.context_has_floats(parent));
+        let margins = if let Some(parent) = parent_with_floats {
+            let parent_width = self.state.frames[parent].used.width;
+            let dir = self
+                .styles
+                .get(self.state.frames[parent].style)
+                .style
+                .direction;
             let edges = crate::fc::block::resolve_edges(
                 &self.styles.get(frame.style).style,
                 parent_width,
