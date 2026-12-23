@@ -20,12 +20,14 @@ mod quick_boxes;
 mod ruby_lines;
 mod spacing_trim;
 pub(super) mod widths;
+mod word_pieces;
 mod wrap_style;
 use ellipsis::{Cut, Room, Shown, ShownGlyphs};
 pub(crate) use atomic::{live_atomic, AtomicLayout};
 pub(crate) use plain::{AtomicPos, AtomicSpec, LineFinder, LineOof, Lines, Piece, Pieces, WordWidths};
 pub(crate) use prepared::PreparedInlines;
 use prepared::{prepare, ContentKey, SizeUse};
+use word_pieces::{Piece, WordPieces};
 use super::baseline::{Alignment, BaselineShift, BoxExtents, ParentMetrics};
 use super::floats::{FloatFrame, LineFloat};
 use super::first_line::{first_line_break_before, first_line_cutoff, first_line_marker, first_line_note_break, first_line_style_at, split_first_line_text, FirstLineRun};
@@ -75,7 +77,7 @@ fn new_inline_scratch() -> Box<InlineScratch> {
 }
 
 #[derive(Clone, Copy)]
-struct ActiveSpan { node: Option<NodeId>, generated_by: Option<BoxId>, min_x: f32, max_x: f32, opacity: f32, offset_x: f32, offset_y: f32, ascent: f32, descent: f32, base: BaselineShift, shift: f32, cut_start: bool, clone: bool, clone_start: f32, clone_end: f32, carried_start: f32, carried_end: f32, carried: bool, before: f32, plain: bool, counts_up: bool, union_ok: bool, top: f32, bottom: f32 }
+struct ActiveSpan { node: Option<NodeId>, generated_by: Option<BoxId>, min_x: f32, max_x: f32, opacity: f32, offset_x: f32, offset_y: f32, ascent: f32, descent: f32, base: BaselineShift, shift: f32, cut_start: bool, clone: bool, clone_start: f32, clone_end: f32, carried_start: f32, carried_end: f32, carried: bool, before: f32, plain: bool, counts_up: bool, has_margin: bool, union_ok: bool, top: f32, bottom: f32 }
 /// Containing block that a positioned inline element forms, grown as its lines are placed so a
 /// box anchored to it does not search the fragments of every other inline element.
 #[derive(Clone)]
@@ -306,6 +308,8 @@ pub(super) struct Edge {
     plain: bool,
     /// This element's border box joins its parent's rect on this line.
     counts_up: bool,
+    /// A box with a margin keeps its parent from reporting more than its own box.
+    has_margin: bool,
 }
 impl Edge {
     #[inline]
@@ -660,7 +664,8 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
 
 fn style_reads_room(style: &BoxStyle) -> bool {
     let room = |value: LengthPctAuto| {
-        value.has_percentage() || matches!(value, LengthPctAuto::CalcSize { .. })
+        value.has_percentage()
+            || matches!(value, LengthPctAuto::Stretch | LengthPctAuto::CalcSize { .. })
     };
     style.writing_mode.is_vertical()
         || matches!(
@@ -818,11 +823,24 @@ pub fn measure_beside_floats(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Con
     }
     // A percentage of the size that is being measured counts as `auto`.
     let bound = |value: LengthPctAuto| if value.has_percentage() { None } else { bound_inline_height(value, space.pct_inline, pb_inline, sizing) };
-    let min_w = bound(min_inline_value).unwrap_or(0.0).max(0.0);
-    let max_w = bound(max_inline_value).unwrap_or(f32::INFINITY).max(min_w);
+    let auto_limit = |value: LengthPctAuto, auto_content: f32| {
+        if value.is_auto_basis_calc() {
+            Some(value.calc_size_auto(auto_content, pb_inline, sizing, space.pct_inline))
+        } else {
+            bound(value)
+        }
+    };
+    let min_w = auto_limit(min_inline_value, 0.0).unwrap_or(0.0).max(0.0);
+    let max_w = auto_limit(max_inline_value, f32::INFINITY).unwrap_or(f32::INFINITY).max(min_w);
     let to_content = |value: f32| match sizing { BoxSizing::BorderBox => (value.max(0.0) - pb_inline).max(0.0), BoxSizing::ContentBox => value.max(0.0) };
     let calc_bounds = (!space.ignore_preferred_inline && matches!(inline_value, LengthPctAuto::CalcSize { .. })).then(|| {
         let max_content = result.max_content.max(result.min_content);
+        if inline_value.is_auto_basis_calc() {
+            return Some((
+                inline_value.calc_size_auto(result.min_content, pb_inline, sizing, space.pct_inline),
+                inline_value.calc_size_auto(max_content, pb_inline, sizing, space.pct_inline),
+            ));
+        }
         let lo = inline_value.calc_size_basis(result.min_content, result.min_content, result.min_content, space.pct_inline)?;
         let hi = inline_value.calc_size_basis(result.min_content, max_content, max_content, space.pct_inline)?;
         Some((to_content(lo), to_content(hi)))
@@ -860,7 +878,7 @@ fn quirks_fill_block(
         return None;
     }
     let block_style = if vertical { style.width } else { style.height };
-    if !block_style.is_auto() {
+    if !block_style.is_auto_sizing() {
         return None;
     }
     let doc = ctx.doc?;
@@ -925,12 +943,12 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     }
     let (pb_inline, pb_block) = extents(raw_edges.logical);
     let inline_value = if vertical { style.height } else { style.width };
-    let inline_intrinsic = matches!(inline_value, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. });
+    let inline_intrinsic = inline_value.is_intrinsic_size();
     let shrink_inline = space.orthogonal
         || style.float != FloatSide::None
         || matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
         || crate::fc::block::fits_content(ctx, box_id, space);
-    let measured_inline = (inline_intrinsic || (shrink_inline && inline_value.is_auto()))
+    let measured_inline = (inline_intrinsic || (shrink_inline && inline_value.is_auto_sizing()))
         .then(|| ctx.measure_for_width(box_id, space, inline_value));
     let (mut inline, mut margin_a, mut margin_b) = if let Some(used) = space.used_inline {
         let m = style.margin.map(|v| v.resolve(Some(basis)));
@@ -940,15 +958,26 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     };
     let block_basis = if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { space.pct_block };
     let block_sizing = cell_block_sizing(root.kind, style, space);
-    let min_h = bound_inline_height(if vertical { style.min_width } else { style.min_height }, block_basis, pb_block, block_sizing).unwrap_or(0.0).max(0.0);
-    let max_h = bound_inline_height(if vertical { style.max_width } else { style.max_height }, block_basis, pb_block, block_sizing).unwrap_or(f32::INFINITY).max(min_h);
+    let height_limit = |value: LengthPctAuto, auto_content: f32| {
+        bound_inline_height(value, block_basis, pb_block, block_sizing)
+            .or_else(|| value.is_auto_basis_calc().then(|| value.calc_size_auto(auto_content, pb_block, block_sizing, block_basis)))
+    };
+    let (min_h_style, max_h_style) = if vertical { (style.min_width, style.max_width) } else { (style.min_height, style.max_height) };
+    let min_h = height_limit(min_h_style, 0.0).unwrap_or(0.0).max(0.0);
+    let max_h = height_limit(max_h_style, f32::INFINITY).unwrap_or(f32::INFINITY).max(min_h);
     // Limits on the height of a table cell do nothing.
     let (min_h, max_h) = if root.kind == BoxKind::TableCell { (0.0, f32::INFINITY) } else { (min_h, max_h) };
-    let inline_min = bound_inline_height(if vertical { style.min_height } else { style.min_width }, Some(basis), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
-    let inline_max = bound_inline_height(if vertical { style.max_height } else { style.max_width }, Some(basis), pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(inline_min);
+    let (min_inline_style, max_inline_style) = if vertical { (style.min_height, style.max_height) } else { (style.min_width, style.max_width) };
+    let inline_min = bound_inline_height(min_inline_style, Some(basis), pb_inline, style.box_sizing)
+        .or_else(|| min_inline_style.is_auto_basis_calc().then(|| min_inline_style.calc_size_auto(0.0, pb_inline, style.box_sizing, Some(basis)))).unwrap_or(0.0).max(0.0);
+    let inline_max = bound_inline_height(max_inline_style, Some(basis), pb_inline, style.box_sizing)
+        .or_else(|| max_inline_style.is_auto_basis_calc().then(|| max_inline_style.calc_size_auto(f32::INFINITY, pb_inline, style.box_sizing, Some(basis)))).unwrap_or(f32::INFINITY).max(inline_min);
     let inline_definite = space.used_inline.is_some() || inline_intrinsic || inline_value.resolve(Some(basis)).filter(|v| v.is_finite()).is_some();
     let grown = space.grown_box == Some(box_id);
     let mut definite_block = (!grown).then(|| root_definite_block(style, space, pb_block, mode, block_sizing)).flatten().map(|value| value.max(min_h).min(max_h).max(0.0));
+    if style.height.is_auto_basis_calc() {
+        definite_block = None;
+    }
     let mut ratio_derived_block = None;
     if let Some(ratio) = style.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0) {
         let border_box = ratio_border_box(style);
@@ -957,7 +986,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             let mut derived = ratio_inline_from_block(ratio, definite_block.unwrap_or(0.0), pb_inline, pb_block, vertical, border_box);
             let inline_overflow = if vertical { style.overflow_y } else { style.overflow_x };
             let inline_min_style = if vertical { style.min_height } else { style.min_width };
-            if inline_min_style.is_auto() && matches!(inline_overflow, OverflowMode::Visible | OverflowMode::Clip) {
+            if inline_min_style.is_auto_sizing() && matches!(inline_overflow, OverflowMode::Visible | OverflowMode::Clip) {
                 derived = derived.max(ctx.measure_intrinsic(box_id, space).min_content);
             }
             inline = derived.max(inline_min).min(inline_max).max(0.0);
@@ -1373,15 +1402,17 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         .max(marker_block)
         .max(cleared_block);
     let auto_content = lines_extent.max(root_block_size(style, space, pb_block, mode, block_sizing));
-    let ratio_auto_min = if style.min_height.is_auto() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_content } else { 0.0 };
+    let ratio_auto_min = if style.min_height.is_auto_sizing() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_content } else { 0.0 };
     let auto_content = if establishes_bfc && !s.floats.is_empty() { auto_content.max(exclusions.max_float_block_end()) } else { auto_content };
-    let mut content_block = if style.height.is_auto() {
+    let calc_auto_height = |content: f32| style.height.calc_size_auto(content, pb_block, block_sizing, block_basis);
+    let mut content_block = if style.height.is_auto_sizing() {
         ratio_derived_block.map_or_else(
             || {
-                let content_block = space.used_block.map_or(auto_content.max(min_h).min(max_h).max(0.0), |used| used.max(0.0));
+                let auto = calc_auto_height(auto_content);
+                let content_block = space.used_block.map_or(auto.max(min_h).min(max_h).max(0.0), |used| used.max(0.0));
                 definite_block.map_or(content_block, |block| block.max(0.0))
             },
-            |derived| derived.max(ratio_auto_min).max(min_h).min(max_h).max(0.0),
+            |derived| calc_auto_height(derived.max(ratio_auto_min)).max(min_h).min(max_h).max(0.0),
         )
     } else {
         let content_block = space.used_block.map_or(auto_content.max(min_h).min(max_h).max(0.0), |used| used.max(0.0));
@@ -1389,7 +1420,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         // The height of a cell never cuts its content.
         if root.kind == BoxKind::TableCell && space.used_block.is_none() { content_block.max(lines_extent).min(max_h) } else { content_block }
     };
-    if style.has_size_containment() && style.height.is_auto() {
+    if style.has_size_containment() && style.height.is_auto_sizing() {
         content_block = style
             .contain_intrinsic_block(mode)
             .max(min_h)
@@ -1660,7 +1691,7 @@ fn inline_is_plain(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, style: &BoxStyl
 /// Whether a direct inline child element's border box joins its parent's rect on a line: it is an
 /// element on the baseline that, outside quirks mode, shares its parent's font ascent and descent.
 fn child_counts_up(fonts: &wave_text::fonts::FontRegistry, node_id: Option<NodeId>, style: &BoxStyle, parent: Option<&BoxStyle>, quirks: bool) -> bool {
-    if node_id.is_none() || !matches!(style.vertical_align, VerticalAlign::Baseline) {
+    if node_id.is_none() || !matches!(style.vertical_align, VerticalAlign::Baseline) || style.has_margin() {
         return false;
     }
     let Some(parent) = parent else { return false };
@@ -2482,6 +2513,8 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
     let lang = markup5ever::LocalName::from("lang");
     let mut language_cache = None;
     let (mut carried, mut next_language) = (None, None);
+    let mut open_inset = 0.0f32;
+    let mut open_edges: Vec<f32> = Vec::new();
     for ri in 0..s.raw.len() {
         match s.raw[ri] {
             Raw::Text(text) => {
@@ -2514,7 +2547,8 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                     (next, language)
                 });
                 next_language = next.map(|(_, language)| language);
-                carried = shape_text(text, style, boxes, fonts, choices, shaper, s, advance_only, available, ja_zh_locale, language, boundary_break, carried, next);
+                let room = available.map(|a| (a - open_inset).max(0.0));
+                carried = shape_text(text, style, boxes, fonts, choices, shaper, s, advance_only, room, open_inset, ja_zh_locale, language, boundary_break, carried, next);
             }
             Raw::Bidi { start, len, style_id } => {
                 let is_vertical = style_by_id(boxes, &s.dom_styles, style_id).writing_mode.is_vertical();
@@ -2538,6 +2572,15 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                 }));
             }
             Raw::Edge(edge, start) => {
+                if !edge.is_ruby {
+                    if start {
+                        let total = edge.width + edge.other_width;
+                        open_edges.push(total);
+                        open_inset += total;
+                    } else if let Some(total) = open_edges.pop() {
+                        open_inset -= total;
+                    }
+                }
                 s.items.push(Item::Edge(edge));
                 if let Some(owner) = edge.node_id.filter(|_| start).and_then(|node| s.relative_owners.get_mut(&node)) {
                     (owner.offset_y, owner.base) = (edge.offset_y, edge.base);
@@ -2690,6 +2733,7 @@ fn shapes_alike(a: &BoxStyle, b: &BoxStyle) -> bool {
     let plain = |s: &BoxStyle| !(s.text_transform_uppercase() || s.text_transform_lowercase() || s.text_transform_capitalize());
     plain(a) && plain(b)
         && a.font_size.to_bits() == b.font_size.to_bits()
+        && a.font_style == b.font_style
         && a.letter_spacing.to_bits() == b.letter_spacing.to_bits()
         && a.word_spacing.to_bits() == b.word_spacing.to_bits()
         && (a.font_kerning, a.font_ligatures, a.writing_mode) == (b.font_kerning, b.font_ligatures, b.writing_mode)
@@ -3015,6 +3059,7 @@ fn shape_text(
     s: &mut InlineScratch,
     advance_only: bool,
     available: Option<f32>,
+    open_inset: f32,
     ja_zh_locale: bool,
     language: Option<&str>,
     boundary_break: bool,
@@ -3090,7 +3135,6 @@ fn shape_text(
         // Kept spaces before a newline are part of the line, unless its word was cut.
         let mut hangs = !(is_kept && br.mandatory);
         let mut part_start = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
-        let shaped_glyphs_mark = shaped.glyphs.len();
         let shaped_runs_mark = shaped.runs.len();
         let mut trailing = 0.0;
         macro_rules! make_input {
@@ -3148,23 +3192,17 @@ fn shape_text(
         }
         let segment_chars = source[start..visible_end].chars().count();
         let total_advance: f32 = parts_pool[part_start as usize..].iter().map(|part| part.run.advance).sum();
-        // Spaces before a kept newline hang when they do not fit, so they neither split the word
-        // before them nor move to a line of their own.
-        let mut word_end = visible_end;
-        let mut hanging = 0.0f32;
-        if br.mandatory && style.white_space == WhiteSpaceMode::PreWrap && style.overflow_wrap != OverflowWrap::Normal {
-            word_end = start + trim_end_ws_len(&source[start..visible_end]);
-            let spaces = shaped.glyphs[shaped_glyphs_mark..].iter().filter(|glyph| glyph.cluster as usize >= word_end);
-            hanging = spaces.map(|glyph| if is_vertical { glyph.y_advance } else { glyph.x_advance }).sum();
-        }
-        let word_advance = total_advance - hanging;
+        // A collapsible space at the end of a line takes no advance, so the word before it is
+        // measured without that space.
+        let word_end = trim.max(start);
+        let word_advance = (total_advance - trailing).max(0.0);
         let split_overflow = match style.overflow_wrap {
             OverflowWrap::Anywhere => available.map_or(advance_only, |avail| word_advance > avail),
             OverflowWrap::BreakWord => available.is_some_and(|avail| word_advance > avail),
             OverflowWrap::Normal => false,
         };
         if style.overflow_wrap != OverflowWrap::Normal && segment_chars > 1 {
-            size_use.widest_word = size_use.widest_word.max(word_advance);
+            size_use.widest_word = size_use.widest_word.max(word_advance + open_inset);
             size_use.split |= split_overflow;
             if style.overflow_wrap == OverflowWrap::Anywhere && !split_overflow && style.white_space.allows_wrap() {
                 let clusters = Clusters::of(&parts_pool[part_start as usize..], &shaped.glyphs);
@@ -3175,36 +3213,43 @@ fn shape_text(
             && segment_chars > 1
             && !source[start..visible_end].chars().all(char::is_whitespace)
         {
+            let mut pieces = WordPieces::new(if advance_only { Vec::new() } else { parts_pool[part_start as usize..].to_vec() });
             parts_pool.truncate(part_start as usize);
-            shaped.glyphs.truncate(shaped_glyphs_mark);
             shaped.runs.truncate(shaped_runs_mark);
             let mut run_idx = 0usize;
             let boundaries = grapheme_boundaries(&source[start..word_end]);
-            for window in boundaries.windows(2) {
+            let last_piece = boundaries.len().saturating_sub(2);
+            for (piece_index, window) in boundaries.windows(2).enumerate() {
                 let char_start = start + window[0] as usize;
                 let char_end = start + window[1] as usize;
+                let attach_trailing = piece_index == last_piece && !br.mandatory;
+                let slice_end = if attach_trailing { visible_end } else { char_end };
                 let level = if let Some(level) = single_level {
                     level
                 } else {
                     run_level_at(bidi, &mut run_idx, char_start, source.len(), base_level)
                 };
                 let piece_start = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
-                let mut piece_trailing = 0.0;
-                if char_start < char_end {
+                let mut piece_trailing = 0.0f32;
+                let piece_trim = if attach_trailing { trim } else { slice_end };
+                if advance_only {
                     let mut input = make_input!(level);
-                    input.trim = char_end;
+                    input.trim = piece_trim;
                     input.trailing = &mut piece_trailing;
-                    shape_range_with_bidi(&mut input, char_start, char_end);
+                    shape_range_with_bidi(&mut input, char_start, slice_end);
+                } else {
+                    let piece = Piece { start: char_start, word_end: char_end, trim: piece_trim, end: slice_end };
+                    piece_trailing = pieces.push(piece, &shaped.glyphs, parts_pool);
                 }
-                let piece_len = u16::try_from(parts_pool.len() - piece_start as usize).unwrap_or(u16::MAX);
+                let piece_len = u16::try_from(parts_pool.len().saturating_sub(piece_start as usize)).unwrap_or(u16::MAX);
                 let visible = content(&source[char_start..char_end], style.white_space);
                 let breaks_after_word = !br.mandatory && (!is_sentinel || boundary_break);
                 items.push(Item::Text(TextAtom {
                     part_start: piece_start,
                     part_len: piece_len,
-                    trailing_width: if style.white_space == WhiteSpaceMode::BreakSpaces { 0.0 } else { piece_trailing },
-                    trailing_space: piece_trailing,
-                    kept_space: 0.0,
+                    trailing_width: if attach_trailing && hangs && style.white_space != WhiteSpaceMode::BreakSpaces { piece_trailing } else { 0.0 },
+                    trailing_space: if attach_trailing { piece_trailing } else { 0.0 },
+                    kept_space: if attach_trailing && is_kept { piece_trailing } else { 0.0 },
                     starts_space: source[char_start..char_end].chars().next().is_some_and(is_collapsible_space),
                     visible,
                     break_after: style.white_space.allows_wrap() && (char_end < word_end || breaks_after_word),
@@ -3845,15 +3890,27 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
         } else {
             (style.height, style.min_height, style.max_height)
         };
-        let (inline_spec, inline_min, inline_max) = axis_spec(inline_value, inline_min_value, inline_max_value, percent_basis, pi, style.box_sizing);
-        let (block_spec, block_min, block_max) = axis_spec(block_value, block_min_value, block_max_value, block_basis, pb, style.box_sizing);
+        let (inline_spec, mut inline_min, mut inline_max) = axis_spec(inline_value, inline_min_value, inline_max_value, percent_basis, pi, style.box_sizing);
+        inline_min = inline_min.max(inline_min_value.calc_size_auto_limit(0.0, pi, style.box_sizing, percent_basis));
+        inline_max = inline_max.min(inline_max_value.calc_size_auto_limit(f32::INFINITY, pi, style.box_sizing, percent_basis));
+        let (block_spec, mut block_min, mut block_max) = axis_spec(block_value, block_min_value, block_max_value, block_basis, pb, style.box_sizing);
+        block_min = block_min.max(block_min_value.calc_size_auto_limit(0.0, pb, style.box_sizing, block_basis));
+        block_max = block_max.min(block_max_value.calc_size_auto_limit(f32::INFINITY, pb, style.box_sizing, block_basis));
         let inline_auto_or_intrinsic = inline_spec.is_none();
-        let inline_intrinsic = match inline_value {
-            LengthPctAuto::MinContent => Some(intrinsic.min_content),
-            LengthPctAuto::MaxContent => Some(intrinsic.max_content),
-            LengthPctAuto::FitContent => Some(shrink),
-            LengthPctAuto::CalcSize { .. } => inline_value.calc_size_basis(intrinsic.min_content, intrinsic.max_content, available, percent_basis),
-            _ => None,
+        let inline_intrinsic = if inline_value.has_stretch_basis() {
+            room.is_finite()
+                .then(|| inline_value.stretch_size(available, percent_basis))
+                .flatten()
+        } else if inline_value.is_auto_basis_calc() {
+            Some(inline_value.calc_size_auto(shrink, pi, style.box_sizing, percent_basis))
+        } else {
+            match inline_value {
+                LengthPctAuto::MinContent => Some(intrinsic.min_content),
+                LengthPctAuto::MaxContent => Some(intrinsic.max_content),
+                LengthPctAuto::FitContent => Some(shrink),
+                LengthPctAuto::CalcSize { .. } => inline_value.calc_size_basis(intrinsic.min_content, intrinsic.max_content, available, percent_basis),
+                _ => None,
+            }
         };
         if measuring && inline_auto_or_intrinsic && inline_intrinsic.is_none() && mode.is_vertical() == parent_mode.is_vertical() {
             least_inline = Some(intrinsic.min_content.max(inline_min).min(inline_max) + pi);
@@ -3868,9 +3925,9 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
                     inline = inline.min(max_inline).max(min_inline).max(inline_min).min(inline_max);
                 }
                 block = ratio_block_from_inline(ratio, inline, pi, pb, vertical, border_box).max(block_min).min(block_max);
-            } else if inline_value.is_auto() {
+            } else if inline_value.is_auto_sizing() {
                 let inline_overflow = if vertical { style.overflow_y } else { style.overflow_x };
-                let auto_min = if inline_min_value.is_auto() && matches!(inline_overflow, OverflowMode::Visible | OverflowMode::Clip) { intrinsic.min_content } else { 0.0 };
+                let auto_min = if inline_min_value.is_auto_sizing() && matches!(inline_overflow, OverflowMode::Visible | OverflowMode::Clip) { intrinsic.min_content } else { 0.0 };
                 inline = ratio_inline_from_block(ratio, block, pi, pb, vertical, border_box).max(auto_min).max(inline_min).min(inline_max);
             }
         }
@@ -4140,7 +4197,6 @@ fn para_base_rtl(para_base: &[(u32, bool)], offset: u32) -> bool {
     para_base.get(index.saturating_sub(1)).is_some_and(|(_, rtl)| *rtl)
 }
 
-#[cfg_attr(hotpath_wasm, hotpath::measure)]
 /// The spaces at the end of a line, which can stand on both sides of an inline edge.
 #[derive(Default)]
 struct TailSpaces {
@@ -4168,6 +4224,7 @@ impl TailSpaces {
     }
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [LineFloat], exclusions: &mut ExclusionSpace, plans: &mut Vec<Plan>) -> f32 {
     let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby, holds_annotations, line_ends, trim_start, trim_end: _ } = input;
     plans.clear();
@@ -5147,7 +5204,7 @@ fn push_span_up(spans: &mut [ActiveSpan], index: usize, span: &ActiveSpan, range
     if span.counts_up {
         parent.top = parent.top.min(range.0);
         parent.bottom = parent.bottom.max(range.1);
-    } else if span.node.is_some() {
+    } else if span.node.is_some() || span.has_margin {
         parent.union_ok = false;
     }
 }
@@ -5174,7 +5231,7 @@ fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, li
         match s.items.get(plan.start + index).copied() {
             Some(Item::Edge(edge)) if edge.start => {
                 absorb_span_extents(&mut s.active_spans, x0, x1);
-                let mut span = ActiveSpan { node: edge.node_id, generated_by: edge.generated_by, min_x: x0, max_x: x1, opacity: edge.opacity, offset_x: edge.offset_x, offset_y: edge.offset_y, ascent: edge.ascent, descent: edge.descent, base: edge.base, shift: s.alignment.resolve(edge.base), cut_start: edge.cut_start, clone: edge.clone, clone_start: edge.width, clone_end: edge.other_width, carried_start: 0.0, carried_end: 0.0, carried: false, before: 0.0, plain: edge.plain, counts_up: edge.counts_up, union_ok: true, top: 0.0, bottom: 0.0 };
+                let mut span = ActiveSpan { node: edge.node_id, generated_by: edge.generated_by, min_x: x0, max_x: x1, opacity: edge.opacity, offset_x: edge.offset_x, offset_y: edge.offset_y, ascent: edge.ascent, descent: edge.descent, base: edge.base, shift: s.alignment.resolve(edge.base), cut_start: edge.cut_start, clone: edge.clone, clone_start: edge.width, clone_end: edge.other_width, carried_start: 0.0, carried_end: 0.0, carried: false, before: 0.0, plain: edge.plain, counts_up: edge.counts_up, has_margin: edge.has_margin, union_ok: true, top: 0.0, bottom: 0.0 };
                 (span.top, span.bottom) = span_own_range(&span, block, line_ascent, line_descent, mode);
                 s.active_spans.push(span);
             }
@@ -5941,6 +5998,7 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
     if quirks && plan.start == plan.end { return (0.0, 0.0); }
     let central = strut_style.uses_central_baseline();
     let (base_ascent, base_descent, base_line_height) = if quirks { (0.0, 0.0, 0.0) } else { style_metrics(fonts, strut_style) };
+    let has_line_height = strut_style.line_height.is_some();
     let (base_ascent, base_descent) = if central {
         central_split(base_ascent, base_descent)
     } else {
@@ -5965,13 +6023,17 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
                 if quirks && !text.visible && !interior_ws { continue; }
                 for part in text.parts(pool) {
                     if part.bidi_only { continue; }
-                    if !quirks && part.base == BaselineShift::default() && part.line_height <= base_line_height + FIT_SLACK { continue; }
-                    if central {
-                        let (over, under) = central_split(part.ascent, part.descent);
-                        alignment.add(part.base, over, under);
+                    let (over, under) = if central {
+                        central_split(part.ascent, part.descent)
                     } else {
-                        alignment.add(part.base, part.ascent, part.descent);
-                    }
+                        (part.ascent, part.descent)
+                    };
+                    // A set line height covers every font. A normal one grows for each edge.
+                    let fits = part.line_height <= base_line_height + FIT_SLACK
+                        && (has_line_height
+                            || (over <= base_ascent + FIT_SLACK && under <= base_descent + FIT_SLACK));
+                    if !quirks && part.base == BaselineShift::default() && fits { continue; }
+                    alignment.add(part.base, over, under);
                 }
             }
             Item::Atomic(atom) => {
@@ -6088,21 +6150,38 @@ fn root_inline_plan(style: &BoxStyle, available: f32, basis: f32, pb: f32, cb_di
     let vertical = style.writing_mode.is_vertical();
     let (value, min, max) = if vertical { (style.height, style.min_height, style.max_height) } else { (style.width, style.min_width, style.max_width) };
     let resolve = |value: LengthPctAuto| value.resolve(Some(basis)).filter(|v| v.is_finite()).map(|v| if style.box_sizing == BoxSizing::BorderBox { (v - pb).max(0.0) } else { v.max(0.0) });
-    let min = resolve(min).unwrap_or(0.0);
-    let max = resolve(max).unwrap_or(f32::INFINITY).max(min);
+    let auto_limit = |value: LengthPctAuto, auto_content: f32| {
+        resolve(value).or_else(|| value.is_auto_basis_calc().then(|| value.calc_size_auto(auto_content, pb, style.box_sizing, Some(basis))))
+    };
+    let min = auto_limit(min, 0.0).unwrap_or(0.0);
+    let max = auto_limit(max, f32::INFINITY).unwrap_or(f32::INFINITY).max(min);
     let raw = style.margin.map(|v| v.resolve(Some(basis)).filter(|v| v.is_finite()));
     let (first_raw, second_raw) = if vertical { (raw[0], raw[2]) } else { (raw[3], raw[1]) };
     let available_content = (available - first_raw.unwrap_or(0.0) - second_raw.unwrap_or(0.0) - pb).max(0.0);
+    let stretch = available
+        .is_finite()
+        .then(|| value.stretch_size(available_content, Some(basis)))
+        .flatten();
     let content = match resolve(value) {
         Some(w) => w.max(min).min(max),
-        None => match (value, intrinsic) {
-            (LengthPctAuto::MinContent, Some(sizes)) => sizes.min_content.max(min).min(max),
-            (LengthPctAuto::MaxContent, Some(sizes)) => sizes.max_content.max(min).min(max),
-            (LengthPctAuto::FitContent, Some(sizes)) => sizes.max_content.min(available_content).max(sizes.min_content).max(min).min(max),
-            (LengthPctAuto::CalcSize { .. }, Some(sizes)) => value.calc_size_basis(sizes.min_content, sizes.max_content, available_content, Some(basis)).unwrap_or(available_content).max(min).min(max),
-            (_, Some(sizes)) if shrink => sizes.max_content.min(available_content).max(sizes.min_content).max(min).min(max),
-            _ => available_content.max(min).min(max),
-        },
+        None => {
+            let raw = if let Some(size) = stretch {
+                size
+            } else if value.is_auto_basis_calc() {
+                let auto = if shrink { intrinsic.map_or(available_content, |sizes| sizes.max_content.min(available_content).max(sizes.min_content)) } else { available_content };
+                value.calc_size_auto(auto, pb, style.box_sizing, Some(basis))
+            } else {
+                match (value, intrinsic) {
+                    (LengthPctAuto::MinContent, Some(sizes)) => sizes.min_content,
+                    (LengthPctAuto::MaxContent, Some(sizes)) => sizes.max_content,
+                    (LengthPctAuto::FitContent, Some(sizes)) => sizes.max_content.min(available_content).max(sizes.min_content),
+                    (LengthPctAuto::CalcSize { .. }, Some(sizes)) => value.calc_size_basis(sizes.min_content, sizes.max_content, available_content, Some(basis)).unwrap_or(available_content),
+                    (_, Some(sizes)) if shrink => sizes.max_content.min(available_content).max(sizes.min_content),
+                    _ => available_content,
+                }
+            };
+            raw.max(min).min(max)
+        }
     };
     let (first, second) = root_margins(style, available, basis, content, pb, cb_direction);
     (content, first, second)
@@ -6175,7 +6254,7 @@ fn inline_edge(node_id: Option<NodeId>, s: &BoxStyle, basis: f32, start: bool, o
     let pb_under = block_baseline(s.writing_mode, p.block_end + b.block_end, p.block_start + b.block_start);
     over += pb_over;
     under += pb_under;
-    Edge { node_id, is_ruby: false, generated_by: None, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, border: if start { b.inline_start } else { b.inline_end }, clone: s.clones_decoration(), other_width, extents: BoxExtents::default(), base: BaselineShift::default(), ascent: over, descent: under, cut_start: false, cut_end: false, plain: false, counts_up: false }
+    Edge { node_id, is_ruby: false, generated_by: None, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, border: if start { b.inline_start } else { b.inline_end }, clone: s.clones_decoration(), other_width, extents: BoxExtents::default(), base: BaselineShift::default(), ascent: over, descent: under, cut_start: false, cut_end: false, plain: false, counts_up: false, has_margin: s.has_margin() }
 }
 
 fn phys_extent(padding: PhysicalEdges, border: PhysicalEdges, mode: WritingMode, direction: Direction) -> LogicalEdges {

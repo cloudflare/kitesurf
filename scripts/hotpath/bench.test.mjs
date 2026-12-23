@@ -48,7 +48,12 @@ const smoke = execFileSync(
 );
 const { calibration, cases: noise, inputs } = JSON.parse(smoke);
 assert.deepEqual(inputs.baseline, inputs.candidate);
-for (const hash of [inputs.baseline.wasm, inputs.baseline.glue, inputs.workload])
+for (const hash of [
+  inputs.baseline.wasm,
+  inputs.baseline.glue,
+  inputs.baseline.shim,
+  inputs.workload,
+])
   assert.match(hash, /^[a-f0-9]{64}$/);
 assert.equal(calibration, true);
 assert.deepEqual(
@@ -70,7 +75,24 @@ for (const c of cases) {
   assert.equal(c.wallNs.samples.length, 5);
   assert.equal(c.cpuNs.samples.length, 5);
   if (c.name === "memory.detached") assert(Number.isFinite(c.liveBytesDelta));
-  assert(hotpath.functions_timing.data.some((row) => row.name.endsWith(`[${c.name}]`)));
+  if (c.name === "shim.bytes") {
+    for (const metric of [
+      "wrapper",
+      "attributes",
+      "classList",
+      "children",
+      "childNodes",
+      "dataset",
+      "styleRead",
+      "styleWritten",
+      "onclick",
+      "listener",
+    ]) {
+      assert(Number.isFinite(c.bytesPerElement?.[metric]));
+    }
+  }
+  if (!c.name.startsWith("shim."))
+    assert(hotpath.functions_timing.data.some((row) => row.name.endsWith(`[${c.name}]`)));
 }
 
 const rows = hotpath.functions_timing.data;

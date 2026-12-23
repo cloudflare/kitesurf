@@ -47,4 +47,27 @@ test("printToPDF keeps the document-scoped drain", async ({ page, cdpSession }) 
 
   const below = (await page.evaluate(`document.getElementById("below").complete`)) as boolean;
   expect(below).toBe(true);
+  const lazy = (await page.evaluate(`document.getElementById("lazybelow").complete`)) as boolean;
+  expect(lazy).toBe(true);
+});
+
+test("a lazy image below the fold loads only when it comes near or on print", async ({
+  page,
+  cdpSession,
+}) => {
+  await page.setViewport({ width: 200, height: 200 });
+  await page.goto(FIXTURE, { waitUntil: "load", timeout: 30000 });
+  await page.screenshot();
+  const before = (await page.evaluate(`document.getElementById("lazybelow").complete`)) as boolean;
+  expect(before).toBe(false);
+
+  await page.evaluate("window.scrollTo(0, 2000)");
+  await page
+    .waitForFunction(`document.getElementById("lazybelow").complete === true`, { timeout: 10_000 })
+    .catch(() => {});
+  const after = (await page.evaluate(
+    `document.getElementById("lazybelow").complete === true`,
+  )) as boolean;
+  expect(after).toBe(true);
+  void cdpSession;
 });

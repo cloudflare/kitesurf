@@ -197,6 +197,85 @@ class FakeDom {
   removeNode(id: number): void {
     this.detach(id);
   }
+  insertChildNode(
+    parent: number,
+    child: number,
+    reference: number,
+    wantContent: boolean,
+    checkDetached: boolean,
+  ): number {
+    const parentNode = this.nodes[parent];
+    const childNode = this.nodes[child];
+    if (!parentNode || !childNode) return -1;
+    if (
+      parentNode.nodeType !== ELEMENT_NODE &&
+      parentNode.nodeType !== DOCUMENT_NODE &&
+      parentNode.nodeType !== DOCUMENT_FRAGMENT_NODE
+    ) {
+      return -1;
+    }
+    if (parent === child || this.isInclusiveAncestor(child, parent)) return -1;
+    let effectiveReference = reference;
+    if (reference >= 0) {
+      if (!this.nodes[reference]) return -1;
+      if (this.parentId(reference) !== parent) return -1;
+      if (reference === child) effectiveReference = this.adjacentSiblingId(child, true);
+    }
+    const oldParent = childNode.parent;
+    const wasMoved = oldParent >= 0;
+    const inDetachedParent =
+      checkDetached && oldParent >= 0 && !this.isInclusiveAncestor(0, oldParent);
+    this.detach(child);
+    if (effectiveReference < 0) parentNode.childIds.push(child);
+    else parentNode.childIds.splice(parentNode.childIds.indexOf(effectiveReference), 0, child);
+    childNode.parent = parent;
+    const content = wantContent ? this.subtreeContent() : 0;
+    let flags = content;
+    if (wasMoved) flags |= 4;
+    if (inDetachedParent) flags |= 8;
+    const oldParentField = oldParent < 0 ? 0 : oldParent + 1;
+    return oldParentField * 16 + flags;
+  }
+  removeChildNode(
+    parent: number,
+    child: number,
+    wantContent: boolean,
+    checkDetached: boolean,
+  ): number {
+    if (!this.nodes[parent] || !this.nodes[child]) return -1;
+    if (this.parentId(child) !== parent) return -1;
+    const content = wantContent ? this.subtreeContent() : 0;
+    if ((content & 2) !== 0) return -1;
+    const inDetachedParent = checkDetached && !this.isInclusiveAncestor(0, parent);
+    this.detach(child);
+    let flags = content;
+    if (inDetachedParent) flags |= 8;
+    return flags;
+  }
+  clearChildren(
+    parent: number,
+    wantNames: boolean,
+    forbidIframes: boolean,
+    checkDetached: boolean,
+  ): number[] {
+    const parentNode = this.nodes[parent];
+    if (!parentNode) return [];
+    if (parentNode.nodeType !== ELEMENT_NODE && parentNode.nodeType !== DOCUMENT_NODE) return [];
+    if (forbidIframes && this.nodes.some((node) => node.localName === "iframe")) return [];
+    const descendants = this.descendantsOf(parent);
+    const hasNames =
+      wantNames &&
+      descendants.some((id) =>
+        (this.nodes[id]?.attributes ?? []).some(
+          (entry, index) => index % 2 === 0 && entry === "id",
+        ),
+      );
+    const inDetachedParent = checkDetached && !this.isInclusiveAncestor(0, parent);
+    const detached = parentNode.childIds.slice();
+    for (const child of detached) this.detach(child);
+    const flags = (hasNames ? 1 : 0) | (inDetachedParent ? 8 : 0);
+    return [flags, ...detached];
+  }
   deepCloneNode(id: number): number {
     const source = this.nodes[id];
     if (!source) return 0;
@@ -213,6 +292,25 @@ class FakeDom {
       this.appendChildNode(copyId, this.deepCloneNode(child));
     }
     return copyId;
+  }
+  cloneSubtree(id: number): number {
+    const source = this.nodes[id];
+    if (!source) return 0;
+    const copyId = this.deepCloneNode(id);
+    let flags = source.childIds.length > 0 ? 1 : 0;
+    const scan = (nodeId: number): void => {
+      const node = this.nodes[nodeId];
+      if (node.nodeType === COMMENT_NODE) flags |= 2;
+      else if (node.nodeType === ELEMENT_NODE) {
+        const local = node.localName.toLowerCase();
+        if (local === "template") flags |= 16;
+        else if (local === "script") flags |= 4;
+        else if (local === "input" || local === "textarea") flags |= 8;
+      }
+      for (const child of node.childIds) scan(child);
+    };
+    scan(copyId);
+    return copyId * 256 + flags;
   }
   querySelectorInSubtree(): number {
     return -1;

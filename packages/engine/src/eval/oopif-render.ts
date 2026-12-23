@@ -104,6 +104,7 @@ export interface PrespawnedFrame {
   finalUrl: string;
   // The terminal document's MIME type when parsed as HTML/XHTML, empty for viewer wrappers.
   contentType: string;
+  defaultStyle?: string;
   // The terminal document's policy; the frame's isolate has no baked startup policy.
   scriptPolicy: NonNullable<NavigateOptions["scriptPolicy"]>;
   modulePreloadPins: NonNullable<NavigateOptions["modulePreloadPins"]>;
@@ -344,6 +345,7 @@ export async function prespawnFrameIsolate(
   // Only the terminal response's headers apply; a redirect hop's policy is not this document's.
   const csp = resp.headers.get("content-security-policy");
   const cspReportOnly = resp.headers.get("content-security-policy-report-only");
+  const defaultStyle = resp.headers.get("default-style");
   let html: string;
   try {
     if (docKind === "html") {
@@ -452,6 +454,7 @@ export async function prespawnFrameIsolate(
     html,
     finalUrl,
     contentType: docKind === "html" ? contentType : "",
+    ...(docKind === "html" && defaultStyle ? { defaultStyle } : {}),
     scriptPolicy,
     modulePreloadPins,
     source,
@@ -482,6 +485,7 @@ export async function navigatePrespawnedFrame(
       ancestorOrigins: args.ancestorOrigins,
       ...(args.tabHistory ? { history: frameHistory(finalUrl, args.tabHistory) } : {}),
       ...(contentType ? { contentType } : {}),
+      ...(pre.defaultStyle ? { defaultStyle: pre.defaultStyle } : {}),
       scriptPolicy,
       modulePreloadPins: pre.modulePreloadPins,
       ...(viewport

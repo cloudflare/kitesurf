@@ -4,9 +4,20 @@
 
 import { beforeEach, expect, it, vi } from "vitest";
 import { parseFrameDocument, type ParsedElement } from "../src/parser.js";
-import { installDetachedWrapperHooks, sweepDetachedWrappers } from "../src/detached-wrappers.js";
+import {
+  installDetachedWrapperHooks,
+  setWrapperSweepScheduler,
+  sweepDetachedWrappers,
+} from "../src/detached-wrappers.js";
+import { bumpMutationSeq } from "../src/mutations/seq.js";
 import { adoptIntoDom, GenericNode, pageSource } from "../src/node-base.js";
-import { adoptedWrappers, cache, liveWrapper, resetRegistries } from "../src/registries.js";
+import {
+  adoptedWrappers,
+  cache,
+  liveWrapper,
+  resetRegistries,
+  weakWrappers,
+} from "../src/registries.js";
 import { dom } from "../src/state.js";
 import { collectGarbage, collectUntil } from "./collect-garbage.js";
 
@@ -30,6 +41,7 @@ const fake = vi.hoisted(() => {
       return { error: "not well-formed", free() {} };
     }
     nodes = new Map<number, FakeNode>();
+    pendingImages = new Set<number>();
     nextId = 0;
     constructor() {
       let parent = this.add(9, "#document");
@@ -104,8 +116,11 @@ const fake = vi.hoisted(() => {
         return root === 0 ? -1 : root;
       });
     }
-    imageIsPending(): boolean {
-      return false;
+    imageIsPending(id: number): boolean {
+      return this.pendingImages.has(id);
+    }
+    pendingImagesCount(): number {
+      return this.pendingImages.size;
     }
   }
   return { FakeHandle, dom: new FakeHandle() };
@@ -137,6 +152,26 @@ function childOf(node: ParsedElement): ParsedElement {
   const child = node.firstChild;
   if (!child) throw new Error("missing child");
   return child;
+}
+
+function wrapperFor(id: number, localName: string): GenericNode {
+  const info = { nodeType: ELEMENT, nodeName: localName.toUpperCase(), localName, nodeValue: "" };
+  const wrapper = new GenericNode(id, info);
+  cache.set(id, wrapper);
+  return wrapper;
+}
+
+function detachedTree(children: number): { rootId: number; ids: number[]; root: GenericNode } {
+  const rootId = dom.createElement("section");
+  const root = wrapperFor(rootId, "section");
+  const ids: number[] = [];
+  for (let i = 0; i < children; i++) {
+    const id = dom.createElement("p");
+    dom.appendChildNode(rootId, id);
+    wrapperFor(id, "p");
+    ids.push(id);
+  }
+  return { rootId, ids, root };
 }
 
 it("frees every removed tree whose adopted wrappers are gone", { timeout: 30_000 }, async () => {
@@ -183,3 +218,107 @@ it("an adopted wrapper is the parent that its children report", () => {
   const section = swap();
   expect(childOf(section).parentNode === section).toBe(true);
 });
+
+it(
+  "keeps a detached tree split over two sweep chunks across a mid-sweep GC",
+  { timeout: 30_000 },
+  async () => {
+    const scheduled: Array<() => void> = [];
+    setWrapperSweepScheduler((callback) => {
+      scheduled.push(callback);
+    });
+    for (let i = 0; i < 2047; i++) {
+      const id = dom.createElement("div");
+      wrapperFor(id, "div");
+    }
+    const rootId = dom.createElement("section");
+    const childId = dom.createElement("p");
+    dom.appendChildNode(rootId, childId);
+    let root: GenericNode | undefined = wrapperFor(rootId, "section");
+    const held = wrapperFor(childId, "p");
+    Reflect.set(root, "note", "kept");
+    const rootRef = new WeakRef(root);
+    root = undefined;
+
+    let nowCalls = 0;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => {
+      nowCalls++;
+      return nowCalls === 1 ? 0 : 3;
+    });
+    try {
+      bumpMutationSeq();
+      expect(scheduled.length).toBe(1);
+      scheduled.shift()?.();
+      expect(scheduled.length).toBe(1);
+      await collectGarbage();
+      scheduled.shift()?.();
+      await collectGarbage();
+    } finally {
+      now.mockRestore();
+    }
+
+    const kept = rootRef.deref();
+    expect(kept).toBeDefined();
+    expect(Reflect.get(kept ?? {}, "note")).toBe("kept");
+    expect(dom.nodeInfo(held._id)).not.toBeNull();
+  },
+);
+
+it(
+  "skips a whole detached tree in one piece when an image is pending",
+  { timeout: 30_000 },
+  async () => {
+    const scheduled: Array<() => void> = [];
+    setWrapperSweepScheduler((callback) => {
+      scheduled.push(callback);
+    });
+    const { rootId, ids } = detachedTree(2048);
+    const imgId = dom.createElement("img");
+    dom.appendChildNode(rootId, imgId);
+    wrapperFor(imgId, "img");
+    fake.dom.pendingImages.add(imgId);
+
+    bumpMutationSeq();
+    expect(scheduled.length).toBe(1);
+    scheduled.shift()?.();
+    expect(scheduled.length).toBe(0);
+    expect(cache.has(rootId)).toBe(true);
+    expect(cache.has(imgId)).toBe(true);
+    for (const id of ids) expect(cache.has(id)).toBe(true);
+    expect(weakWrappers.size).toBe(0);
+    expect(adoptedWrappers.size).toBe(0);
+  },
+);
+
+it(
+  "a stale reclaim callback keeps a re-demoted root in demotedRoots",
+  { timeout: 30_000 },
+  async () => {
+    const rootId = dom.createElement("section");
+    const childId = dom.createElement("p");
+    dom.appendChildNode(rootId, childId);
+    const root = wrapperFor(rootId, "section");
+    const held = wrapperFor(childId, "p");
+    Reflect.set(root, "note", "kept");
+
+    expect(sweepDetachedWrappers()).toBeGreaterThan(0);
+    expect(cache.has(rootId)).toBe(false);
+    expect(liveWrapper(rootId) === root).toBe(true);
+
+    dom.appendChildNode(HOST, rootId);
+    expect(cache.get(rootId) === root).toBe(true);
+    expect(cache.get(childId) === held).toBe(true);
+
+    dom.removeNode(rootId);
+    expect(sweepDetachedWrappers()).toBeGreaterThan(0);
+    expect(cache.has(rootId)).toBe(false);
+    expect(liveWrapper(rootId) === root).toBe(true);
+    await collectGarbage();
+
+    dom.appendChildNode(HOST, rootId);
+    expect(dom.nodeInfo(rootId)).not.toBeNull();
+    expect(cache.get(rootId) === root).toBe(true);
+    expect(cache.get(childId) === held).toBe(true);
+    expect(Reflect.get(root, "note")).toBe("kept");
+  },
+);

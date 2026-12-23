@@ -26,8 +26,9 @@ use crate::geometry::{
     PhysicalRect, PhysicalSize, WritingMode,
 };
 use crate::style_extract::{
-    AlignValue, BoxSizing, BoxStyle, DisplayMode, GridLine, GridLineNameList, GridRareStyle,
-    GridTrackList, LengthPct, LengthPctAuto, NamedGridLine, OverflowMode, PositionKind, TrackSize,
+    layout_length, percent_of, AlignValue, BoxSizing, BoxStyle, DisplayMode, GridLine,
+    GridLineNameList, GridRareStyle, GridTrackList, LengthPct, LengthPctAuto, NamedGridLine,
+    OverflowMode, PositionKind, TrackSize,
 };
 use crate::{BoxId, FragmentId};
 
@@ -330,8 +331,30 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         .then(|| col_width.resolve(space.pct_inline))
         .flatten()
         .map(col_content);
-    let col_max = col_max_width.resolve(space.pct_inline).map(col_content);
-    let col_min = col_min_width.resolve(space.pct_inline).map(col_content);
+    let col_max = col_max_width
+        .resolve(space.pct_inline)
+        .map(col_content)
+        .or_else(|| {
+            col_max_width
+                .is_auto_basis_calc()
+                .then(|| {
+                    col_max_width.calc_size_auto(
+                        f32::INFINITY,
+                        col_pb_inline,
+                        style.box_sizing,
+                        space.pct_inline,
+                    )
+                })
+                .filter(|v| v.is_finite())
+        });
+    let col_min = col_min_width
+        .resolve(space.pct_inline)
+        .map(col_content)
+        .or_else(|| {
+            col_min_width.is_auto_basis_calc().then(|| {
+                col_min_width.calc_size_auto(0.0, col_pb_inline, style.box_sizing, space.pct_inline)
+            })
+        });
     let col_max_basis = col_definite.or(col_max);
     let col_min_basis = if col_max_basis.is_none() {
         match (transferred, col_min) {
@@ -349,11 +372,29 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     let row_max = (!row_max_height.has_percentage())
         .then(|| row_max_height.resolve(block_basis))
         .flatten()
-        .map(row_content);
+        .map(row_content)
+        .or_else(|| {
+            row_max_height
+                .is_auto_basis_calc()
+                .then(|| {
+                    row_max_height.calc_size_auto(
+                        f32::INFINITY,
+                        inset_b,
+                        style.box_sizing,
+                        block_basis,
+                    )
+                })
+                .filter(|v| v.is_finite())
+        });
     let row_min = (!row_min_height.has_percentage())
         .then(|| row_min_height.resolve(block_basis))
         .flatten()
-        .map(row_content);
+        .map(row_content)
+        .or_else(|| {
+            row_min_height
+                .is_auto_basis_calc()
+                .then(|| row_min_height.calc_size_auto(0.0, inset_b, style.box_sizing, block_basis))
+        });
     let container_block_basis = axis_value(style, mode, Axis::Rows)
         .resolve(space.pct_block)
         .filter(|v| v.is_finite())
@@ -528,7 +569,18 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     let max_w = col_max.unwrap_or(f32::INFINITY).max(min_w);
     let (mut min_c, mut max_c) = match explicit_w {
         Some(w) => (w, w),
-        None => (min_content.max(0.0), max_content.max(min_content).max(0.0)),
+        None => {
+            let lo = min_content.max(0.0);
+            let hi = max_content.max(min_content).max(0.0);
+            if !space.ignore_preferred_inline && col_width.is_auto_basis_calc() {
+                (
+                    col_width.calc_size_auto(lo, col_pb_inline, style.box_sizing, space.pct_inline),
+                    col_width.calc_size_auto(hi, col_pb_inline, style.box_sizing, space.pct_inline),
+                )
+            } else {
+                (lo, hi)
+            }
+        }
     };
     min_c = min_c.max(min_w).min(max_w).max(0.0);
     max_c = max_c.max(min_c).max(min_w).min(max_w).max(min_c);
@@ -574,35 +626,38 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let subgridded_rows =
         matches!(style.grid_template_rows, GridTrackList::Subgrid) && space.subgrid_rows.is_some();
     let width_value = axis_value(style, mode, Axis::Columns);
-    let orthogonal_auto_inline = width_value.is_auto()
+    let orthogonal_auto_inline = width_value.is_auto_sizing()
         && (space.orthogonal || crate::fc::block::fits_content(ctx, id, space));
     let intrinsic_inline = (!subgridded_cols
-        && (matches!(
-            width_value,
-            LengthPctAuto::MinContent
-                | LengthPctAuto::MaxContent
-                | LengthPctAuto::FitContent
-                | LengthPctAuto::CalcSize { .. }
-        ) || orthogonal_auto_inline))
-        .then(|| ctx.measure_intrinsic(id, space));
+        && (width_value.is_intrinsic_size() || orthogonal_auto_inline))
+        .then(|| ctx.measure_for_width(id, space, width_value));
     let mut border_i = if subgridded_cols {
         used_content_i.unwrap_or(0.0).max(0.0) + inset_i
     } else if let Some(sizes) = intrinsic_inline {
         let avail_content =
             used_content_i.map_or_else(|| (avail_i - margin_i - inset_i).max(0.0), |value| value);
-        let content = match width_value {
-            LengthPctAuto::MinContent => sizes.min_content,
-            LengthPctAuto::MaxContent => sizes.max_content,
-            LengthPctAuto::FitContent => {
+        let content = if width_value.is_auto_basis_calc() {
+            let auto = if orthogonal_auto_inline {
                 sizes.max_content.min(avail_content).max(sizes.min_content)
+            } else {
+                avail_content
+            };
+            width_value.calc_size_auto(auto, inset_i, style.box_sizing, basis)
+        } else {
+            match width_value {
+                LengthPctAuto::MinContent => sizes.min_content,
+                LengthPctAuto::MaxContent => sizes.max_content,
+                LengthPctAuto::FitContent => {
+                    sizes.max_content.min(avail_content).max(sizes.min_content)
+                }
+                LengthPctAuto::CalcSize { .. } => width_value
+                    .calc_size_basis(sizes.min_content, sizes.max_content, avail_content, basis)
+                    .unwrap_or(sizes.max_content),
+                LengthPctAuto::Auto if orthogonal_auto_inline => {
+                    sizes.max_content.min(avail_content).max(sizes.min_content)
+                }
+                _ => sizes.max_content,
             }
-            LengthPctAuto::CalcSize { .. } => width_value
-                .calc_size_basis(sizes.min_content, sizes.max_content, avail_content, basis)
-                .unwrap_or(sizes.max_content),
-            LengthPctAuto::Auto if orthogonal_auto_inline => {
-                sizes.max_content.min(avail_content).max(sizes.min_content)
-            }
-            _ => sizes.max_content,
         };
         container_size_forced(style, mode, Axis::Columns, basis, inset_i, content)
     } else if let Some(content) = used_content_i {
@@ -643,20 +698,32 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let min_b = if subgridded_rows || resolved(axis_min(style, mode, Axis::Rows)) {
         0.0
     } else {
-        axis_min(style, mode, Axis::Rows)
+        let value = axis_min(style, mode, Axis::Rows);
+        value
             .resolve(block_basis)
             .filter(|v| v.is_finite())
             .map(|v| content_size(style, v.max(0.0), inset_b))
+            .or_else(|| {
+                value
+                    .is_auto_basis_calc()
+                    .then(|| value.calc_size_auto(0.0, inset_b, style.box_sizing, block_basis))
+            })
             .unwrap_or(0.0)
             .max(0.0)
     };
     let max_b = if subgridded_rows || resolved(axis_max(style, mode, Axis::Rows)) {
         f32::INFINITY
     } else {
-        axis_max(style, mode, Axis::Rows)
+        let value = axis_max(style, mode, Axis::Rows);
+        value
             .resolve(block_basis)
             .filter(|v| v.is_finite())
             .map(|v| content_size(style, v.max(0.0), inset_b))
+            .or_else(|| {
+                value.is_auto_basis_calc().then(|| {
+                    value.calc_size_auto(f32::INFINITY, inset_b, style.box_sizing, block_basis)
+                })
+            })
             .unwrap_or(f32::INFINITY)
             .max(min_b)
     };
@@ -680,7 +747,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             .aspect_ratio
             .filter(|r| r.is_finite() && *r > 0.0)
             .and_then(|ratio| {
-                if explicit_b.is_some() || !axis_value(style, mode, Axis::Rows).is_auto() {
+                if explicit_b.is_some() || !axis_value(style, mode, Axis::Rows).is_auto_sizing() {
                     return None;
                 }
                 let derived = ratio_block_from_inline(
@@ -1035,8 +1102,8 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     };
     let auto_b = rows.iter().sum::<f32>() + gap_r * rows.len().saturating_sub(1) as f32;
     let ratio_grows = derived_b.is_some()
-        && axis_value(style, mode, Axis::Rows).is_auto()
-        && axis_min(style, mode, Axis::Rows).is_auto()
+        && axis_value(style, mode, Axis::Rows).is_auto_sizing()
+        && axis_min(style, mode, Axis::Rows).is_auto_sizing()
         && matches!(
             if mode.is_vertical() {
                 style.overflow_x
@@ -1050,9 +1117,18 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         (None, Some(derived)) if ratio_grows => derived.max(auto_b),
         (None, Some(derived)) => derived,
         (None, None) => auto_b,
-    }
-    .max(min_b)
-    .min(max_b.max(min_b));
+    };
+    let content_b = if explicit_b.is_none() {
+        axis_value(style, mode, Axis::Rows).calc_size_auto(
+            content_b,
+            inset_b,
+            style.box_sizing,
+            block_basis,
+        )
+    } else {
+        content_b
+    };
+    let content_b = content_b.max(min_b).min(max_b.max(min_b));
     let final_gap_r = if definite_b.is_none() && inherited_r.is_none() {
         style.row_gap.resolve(content_b).max(0.0)
     } else {
@@ -1272,13 +1348,16 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             style.justify_content,
         );
     }
-    if needs_col_reresolve && style.display == DisplayMode::InlineGrid && width_value.is_auto() {
+    if needs_col_reresolve
+        && style.display == DisplayMode::InlineGrid
+        && width_value.is_auto_sizing()
+    {
         let used = cols.iter().sum::<f32>() + gap_c * cols.len().saturating_sub(1) as f32;
         content_i = used.max(0.0);
         border_i = content_i + inset_i;
     }
     let used_content_b =
-        if style.has_size_containment() && axis_value(style, mode, Axis::Rows).is_auto() {
+        if style.has_size_containment() && axis_value(style, mode, Axis::Rows).is_auto_sizing() {
             style.contain_intrinsic_block(mode)
         } else {
             content_b
@@ -1980,7 +2059,13 @@ fn probe_orthogonal_item(
     let inset = logical(add(p, b), s.writing_mode, s.direction);
     let margin = logical(m, s.writing_mode, s.direction);
     let outer = inset.inline_start + inset.inline_end + margin.inline_start + margin.inline_end;
-    let inline = crate::fc::block::orthogonal_fit(ctx, intrinsic, s.writing_mode.is_vertical(), space.pct_block, outer);
+    let inline = crate::fc::block::orthogonal_fit(
+        ctx,
+        intrinsic,
+        s.writing_mode.is_vertical(),
+        space.pct_block,
+        outer,
+    );
     let mut cs = space.clone();
     cs.writing_mode = s.writing_mode;
     cs.direction = s.direction;
@@ -2138,6 +2223,10 @@ fn row_subgrid_space(
     Some(cs)
 }
 
+fn auto_or_stretch(value: LengthPctAuto) -> bool {
+    value.is_auto_sizing() || value.has_stretch_basis()
+}
+
 fn contribution(
     ctx: &mut LayoutCtx<'_>,
     id: BoxId,
@@ -2182,9 +2271,9 @@ fn contribution(
         let width_pct =
             pct(axis_value(s, mode, Axis::Columns)) || pct(axis_max(s, mode, Axis::Columns));
         let height_pct = pct(axis_value(s, mode, Axis::Rows));
-        let width_auto = axis_value(s, mode, Axis::Columns).is_auto()
+        let width_auto = auto_or_stretch(axis_value(s, mode, Axis::Columns))
             || axis_value(s, mode, Axis::Columns).has_percentage();
-        let height_auto = axis_value(s, mode, Axis::Rows).is_auto()
+        let height_auto = auto_or_stretch(axis_value(s, mode, Axis::Rows))
             || axis_value(s, mode, Axis::Rows).has_percentage();
         let mut inline_size = logical_size.inline;
         let ratio = crate::fc::replaced_oof::effective_ratio(s, ctx.boxes.meta(id))
@@ -2198,9 +2287,52 @@ fn contribution(
                 inline_size = inline_size.max(inline_from_block(content_b, r, mode));
             }
         }
+        let (min_i, max_i) = if meta.is_form_control {
+            let natural = inline_size + mi;
+            let boxes = ctx.boxes;
+            let least = boxes.get(id).and_then(|node| {
+                let b = s.border.map(|v| v.max(0.0));
+                let pb = logical(add(p, b), mode, dir);
+                let pb_i = pb.inline_start + pb.inline_end;
+                let least = crate::fc::replaced_oof::compressed_control(
+                    boxes,
+                    node,
+                    axis_value(s, mode, Axis::Columns),
+                    pb_i,
+                    s.box_sizing,
+                )?;
+                let content = |value: LengthPctAuto| {
+                    value
+                        .resolve(Some(0.0))
+                        .filter(|v| v.is_finite())
+                        .map(|v| content_size(s, v.max(0.0), pb_i))
+                };
+                let min_w = content(axis_min(s, mode, Axis::Columns)).unwrap_or(0.0);
+                let max_value = axis_max(s, mode, Axis::Columns);
+                let max_w = if max_value.has_percentage() {
+                    f32::INFINITY
+                } else {
+                    content(max_value).unwrap_or(f32::INFINITY)
+                }
+                .max(min_w);
+                Some(least.max(min_w).min(max_w).max(0.0) + pb_i)
+            });
+            match least {
+                Some(least) => {
+                    let min_i = least + mi;
+                    let max_i = if meta.is_color_input { min_i } else { natural };
+                    (min_i, max_i)
+                }
+                None => (natural, natural),
+            }
+        } else if width_pct {
+            (mi, inline_size + mi)
+        } else {
+            (inline_size + mi, inline_size + mi)
+        };
         return Contribution {
-            min_i: if width_pct { mi } else { inline_size + mi },
-            max_i: inline_size + mi,
+            min_i,
+            max_i,
             min_b: if height_pct {
                 mb
             } else {
@@ -2240,7 +2372,7 @@ fn contribution(
     measure_space.trim_end = false;
     let stretched = block_basis.filter(|_| {
         s.writing_mode.is_vertical() == mode.is_vertical()
-            && axis_value(s, mode, Axis::Rows).is_auto()
+            && auto_or_stretch(axis_value(s, mode, Axis::Rows))
             && effective(s.align_self, align_items, false) == AlignValue::Stretch
             && auto_count(m.block_start, m.block_end) == 0
     });
@@ -2302,20 +2434,32 @@ fn contribution(
     };
     let inset_i = pb.inline_start + pb.inline_end;
     let inline_value = axis_value(s, mode, Axis::Columns);
-    let width_auto = inline_value.is_auto() || inline_value.has_percentage();
-    let height_auto = axis_value(s, mode, Axis::Rows).is_auto()
+    let width_auto = auto_or_stretch(inline_value) || inline_value.has_percentage();
+    let height_auto = auto_or_stretch(axis_value(s, mode, Axis::Rows))
         || axis_value(s, mode, Axis::Rows).has_percentage();
     let preferred_i_raw = inline_value.resolve(None).filter(|v| v.is_finite());
     let preferred_i = preferred_i_raw
         .map(|v| content_size(s, v.max(0.0), inset_i))
         .unwrap_or(0.0);
-    let min_i = axis_min(s, mode, Axis::Columns)
+    let min_i_value = axis_min(s, mode, Axis::Columns);
+    let min_i = min_i_value
         .resolve(None)
         .map(|v| content_size(s, v.max(0.0), inset_i))
+        .or_else(|| {
+            min_i_value
+                .is_auto_basis_calc()
+                .then(|| min_i_value.calc_size_auto(0.0, inset_i, s.box_sizing, None))
+        })
         .unwrap_or(0.0);
-    let max_i = axis_max(s, mode, Axis::Columns)
+    let max_i_value = axis_max(s, mode, Axis::Columns);
+    let max_i = max_i_value
         .resolve(None)
         .map(|v| content_size(s, v.max(0.0), inset_i))
+        .or_else(|| {
+            max_i_value
+                .is_auto_basis_calc()
+                .then(|| max_i_value.calc_size_auto(f32::INFINITY, inset_i, s.box_sizing, None))
+        })
         .unwrap_or(f32::INFINITY)
         .max(min_i);
     let (mut minc, mut maxc) = match inline_value {
@@ -2376,11 +2520,23 @@ fn contribution(
             (block(minc), block(maxc))
         }),
     };
-    let min_b = resolve_non_pct(axis_min(s, mode, Axis::Rows))
+    let min_b_value = axis_min(s, mode, Axis::Rows);
+    let min_b = resolve_non_pct(min_b_value)
         .map(|v| content_size(s, v.max(0.0), inset_b))
+        .or_else(|| {
+            min_b_value
+                .is_auto_basis_calc()
+                .then(|| min_b_value.calc_size_auto(0.0, inset_b, s.box_sizing, None))
+        })
         .unwrap_or(0.0);
-    let max_b = resolve_non_pct(axis_max(s, mode, Axis::Rows))
+    let max_b_value = axis_max(s, mode, Axis::Rows);
+    let max_b = resolve_non_pct(max_b_value)
         .map(|v| content_size(s, v.max(0.0), inset_b))
+        .or_else(|| {
+            max_b_value
+                .is_auto_basis_calc()
+                .then(|| max_b_value.calc_size_auto(f32::INFINITY, inset_b, s.box_sizing, None))
+        })
         .unwrap_or(f32::INFINITY)
         .max(min_b);
     minb = clamp(minb, min_b, max_b);
@@ -2391,8 +2547,8 @@ fn contribution(
         s.overflow_x,
         OverflowMode::Hidden | OverflowMode::Scroll | OverflowMode::Auto
     );
-    let has_floor = |axis: Axis| scrolls || !axis_min(s, mode, axis).is_auto();
-    let widens = is_table(ctx, id) && inline_value.is_auto() && !orthogonal;
+    let has_floor = |axis: Axis| scrolls || !auto_or_stretch(axis_min(s, mode, axis));
+    let widens = is_table(ctx, id) && inline_value.is_auto_sizing() && !orthogonal;
     let widest_i = widens.then(|| {
         let widest = crate::fc::table::widest_item(ctx, id, &measure_space);
         widest.max(maxc) + edges_i
@@ -2409,8 +2565,10 @@ fn contribution(
         inline_auto: width_auto,
         block_auto: height_auto,
         baseline_i: 0.0,
-        zero_min_i: (width_auto && axis_min(s, mode, Axis::Columns).is_auto()).then_some(edges_i),
-        zero_min_b: (height_auto && axis_min(s, mode, Axis::Rows).is_auto()).then_some(edges_b),
+        zero_min_i: (width_auto && auto_or_stretch(axis_min(s, mode, Axis::Columns)))
+            .then_some(edges_i),
+        zero_min_b: (height_auto && auto_or_stretch(axis_min(s, mode, Axis::Rows)))
+            .then_some(edges_b),
     }
 }
 
@@ -2823,12 +2981,16 @@ fn subgrid_line_names(style: &BoxStyle, axis: Axis, span: usize) -> Vec<Vec<Stri
     names
 }
 
+fn percent_length(basis: f32, pct: f32) -> f32 {
+    layout_length(percent_of(basis, pct))
+}
+
 fn fixed_track_px(track: &TrackSize, basis: Option<f32>) -> Option<f32> {
     match track {
         TrackSize::Px(px) => Some(*px),
-        TrackSize::Percent(pct) => basis.map(|basis| (basis * pct).max(0.0)),
+        TrackSize::Percent(pct) => basis.map(|basis| percent_length(basis, *pct).max(0.0)),
         TrackSize::Calc { px, pct } if *pct == 0.0 || basis.is_some() => {
-            Some((px + basis.unwrap_or(0.0) * pct).max(0.0))
+            Some(layout_length(px + basis.unwrap_or(0.0) * pct).max(0.0))
         }
         TrackSize::Math(math) => basis.map(|basis| math.resolve(basis).max(0.0)),
         TrackSize::MinMax(min, _) => fixed_track_px(min, basis),
@@ -2838,8 +3000,8 @@ fn fixed_track_px(track: &TrackSize, basis: Option<f32>) -> Option<f32> {
 fn auto_repeat_px(track: &TrackSize, basis: f32) -> Option<f32> {
     match track {
         TrackSize::Px(px) => Some((*px).max(0.0)),
-        TrackSize::Percent(pct) => Some((basis * pct).max(0.0)),
-        TrackSize::Calc { px, pct } => Some((px + basis * pct).max(0.0)),
+        TrackSize::Percent(pct) => Some(percent_length(basis, *pct).max(0.0)),
+        TrackSize::Calc { px, pct } => Some(layout_length(px + basis * pct).max(0.0)),
         TrackSize::Math(math) => Some(math.resolve(basis).max(0.0)),
         TrackSize::MinMax(min, max) => {
             let min_px = auto_repeat_px(min, basis);
@@ -3653,12 +3815,14 @@ impl OwnColumn {
 fn min_func(s: &TrackSize, b: Option<f32>) -> Sizing {
     match s {
         TrackSize::Px(v) => Sizing::Fixed(finite(*v)),
-        TrackSize::Percent(v) => b.map_or(Sizing::Auto, |basis| Sizing::Fixed(finite(basis * v))),
+        TrackSize::Percent(v) => b.map_or(Sizing::Auto, |basis| {
+            Sizing::Fixed(finite(percent_length(basis, *v)))
+        }),
         TrackSize::Calc { px, pct } => {
             if *pct != 0.0 && b.is_none() {
                 Sizing::Auto
             } else {
-                Sizing::Fixed(finite(px + b.unwrap_or(0.0) * pct))
+                Sizing::Fixed(finite(layout_length(px + b.unwrap_or(0.0) * pct)))
             }
         }
         TrackSize::Math(math) => b.map_or(Sizing::Auto, |basis| {
@@ -3673,12 +3837,14 @@ fn min_func(s: &TrackSize, b: Option<f32>) -> Sizing {
 fn max_func(s: &TrackSize, b: Option<f32>) -> Sizing {
     match s {
         TrackSize::Px(v) => Sizing::Fixed(finite(*v)),
-        TrackSize::Percent(v) => b.map_or(Sizing::Auto, |basis| Sizing::Fixed(finite(basis * v))),
+        TrackSize::Percent(v) => b.map_or(Sizing::Auto, |basis| {
+            Sizing::Fixed(finite(percent_length(basis, *v)))
+        }),
         TrackSize::Calc { px, pct } => {
             if *pct != 0.0 && b.is_none() {
                 Sizing::Auto
             } else {
-                Sizing::Fixed(finite(px + b.unwrap_or(0.0) * pct))
+                Sizing::Fixed(finite(layout_length(px + b.unwrap_or(0.0) * pct)))
             }
         }
         TrackSize::Math(math) => b.map_or(Sizing::Auto, |basis| {
@@ -4245,15 +4411,17 @@ fn trial_space(
         justify_items,
         alignment_replaced(ctx, item.id),
     );
-    let auto_i = axis_value(style, mode, Axis::Columns).is_auto();
-    let iw = axis_value(style, mode, Axis::Columns)
+    let inline_value = axis_value(style, mode, Axis::Columns);
+    let auto_i = inline_value.is_auto_sizing();
+    let avail = (ai - ii - im[0] - im[1]).max(0.0);
+    let iw = inline_value
         .resolve(basis)
         .filter(|v| v.is_finite())
-        .map(|v| content_size(style, v.max(0.0), ii));
-    let avail = (ai - ii - im[0] - im[1]).max(0.0);
+        .map(|v| content_size(style, v.max(0.0), ii))
+        .or_else(|| inline_value.stretch_size(avail, basis));
     let wi = iw.unwrap_or_else(|| {
         if ja == AlignValue::Stretch && ic == 0 && auto_i {
-            avail
+            inline_value.calc_size_auto(avail, ii, style.box_sizing, basis)
         } else {
             fit_content_inline(item, ii, im, avail)
         }
@@ -4269,13 +4437,21 @@ fn trial_space(
         };
         rowless_inline_size(item, style, mode, pb, axis)
     } else {
-        let limit = |value: LengthPctAuto| {
-            let limit = value.resolve(basis).filter(|v| v.is_finite());
-            limit.map(|v| content_size(style, v.max(0.0), ii))
+        let limit = |value: LengthPctAuto, auto_content: f32| {
+            value
+                .resolve(basis)
+                .filter(|v| v.is_finite())
+                .map(|v| content_size(style, v.max(0.0), ii))
+                .or_else(|| {
+                    value
+                        .is_auto_basis_calc()
+                        .then(|| value.calc_size_auto(auto_content, ii, style.box_sizing, basis))
+                })
         };
-        let most = limit(axis_max(style, mode, Axis::Columns)).unwrap_or(f32::INFINITY);
+        let most =
+            limit(axis_max(style, mode, Axis::Columns), f32::INFINITY).unwrap_or(f32::INFINITY);
         wi.min(most)
-            .max(limit(axis_min(style, mode, Axis::Columns)).unwrap_or(0.0))
+            .max(limit(axis_min(style, mode, Axis::Columns), 0.0).unwrap_or(0.0))
     };
     let mut cs = space.clone();
     cs.writing_mode = style.writing_mode;
@@ -4516,17 +4692,17 @@ fn measure_auto_row_heights(
             .then(|| ctx.with_inline_limits(item.id, s, &area_space(space, mode, dir, (ai, 0.0))));
         let s = limited.as_deref().unwrap_or(s);
         let m = logical_margins(s.margin, Some(ai), mode, dir);
-        let auto_inline = axis_value(s, mode, Axis::Columns).is_auto();
+        let auto_inline = axis_value(s, mode, Axis::Columns).is_auto_sizing();
         let stretched_fixed = rows_are_fixed(item, rows)
             && effective(s.align_self, style.align_items, false) == AlignValue::Stretch
             && auto_count(m.block_start, m.block_end) == 0
             && auto_inline
-            && axis_value(s, mode, Axis::Rows).is_auto();
+            && axis_value(s, mode, Axis::Rows).is_auto_sizing();
         if stretched_fixed && ratio.is_none() {
             continue;
         }
         let sub_col = is_subgrid_in(s, Axis::Columns);
-        let auto_block = axis_value(s, mode, Axis::Rows).is_auto();
+        let auto_block = axis_value(s, mode, Axis::Rows).is_auto_sizing();
         let stretched_not_blank = matches!(align_b, AlignValue::Stretch)
             && auto_block
             && auto_count(m.block_start, m.block_end) == 0
@@ -4865,28 +5041,57 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     } else {
         (aa, aa_safe)
     };
-    let auto_i = subgridded_cols || axis_value(s, mode, Axis::Columns).is_auto();
-    let auto_b = subgridded_rows || axis_value(s, mode, Axis::Rows).is_auto();
+    let inline_value = axis_value(s, mode, Axis::Columns);
+    let block_value = axis_value(s, mode, Axis::Rows);
+    let auto_i = subgridded_cols || inline_value.is_auto_sizing();
+    let auto_b = subgridded_rows || block_value.is_auto_sizing();
     let inline_min = if subgridded_cols {
         0.0
     } else {
-        axis_min(s, mode, Axis::Columns)
+        let value = axis_min(s, mode, Axis::Columns);
+        value
             .resolve(Some(ai))
             .map(|v| content_size(s, v.max(0.0), ii))
+            .or_else(|| {
+                value
+                    .is_auto_basis_calc()
+                    .then(|| value.calc_size_auto(0.0, ii, s.box_sizing, Some(ai)))
+            })
+            .or_else(|| value.stretch_size(ia, Some(ai)))
             .unwrap_or(0.0)
     };
     let inline_max = if subgridded_cols {
         f32::INFINITY
     } else {
-        axis_max(s, mode, Axis::Columns)
+        let value = axis_max(s, mode, Axis::Columns);
+        value
             .resolve(Some(ai))
             .map(|v| content_size(s, v.max(0.0), ii))
+            .or_else(|| {
+                value
+                    .is_auto_basis_calc()
+                    .then(|| value.calc_size_auto(f32::INFINITY, ii, s.box_sizing, Some(ai)))
+            })
+            .or_else(|| value.stretch_size(ia, Some(ai)))
             .unwrap_or(f32::INFINITY)
     };
     let iw = if subgridded_cols {
         None
+    } else if inline_value.is_auto_basis_calc() {
+        let auto = if ja == AlignValue::Stretch && ic == 0 && auto_i {
+            ia
+        } else {
+            let space = area_space(parent, mode, dir, (ai, ab));
+            let sizes = ctx.measure_for_width(i.id, &space, inline_value);
+            let min_c = sizes.min_content.max(0.0);
+            let max_c = sizes.max_content.max(min_c);
+            max_c.min(ia.max(min_c))
+        };
+        Some(inline_value.calc_size_auto(auto, ii, s.box_sizing, Some(ai)))
+    } else if let Some(width) = inline_value.stretch_size(ia, Some(ai)) {
+        Some(clamp(width, inline_min, inline_max))
     } else {
-        axis_value(s, mode, Axis::Columns)
+        inline_value
             .resolve(Some(ai))
             .filter(|v| v.is_finite())
             .map(|v| content_size(s, v.max(0.0), ii))
@@ -4895,21 +5100,32 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let bh = if subgridded_rows {
         None
     } else {
-        axis_value(s, mode, Axis::Rows)
-            .resolve(Some(ab))
-            .filter(|v| v.is_finite())
-            .map(|v| content_size(s, v.max(0.0), ib))
+        let stretched = row_definite
+            .then(|| block_value.stretch_size(ba, Some(ab)))
+            .flatten();
+        stretched.or_else(|| {
+            block_value
+                .resolve(Some(ab))
+                .filter(|v| v.is_finite())
+                .map(|v| content_size(s, v.max(0.0), ib))
+        })
     };
     let block_limits = if subgridded_rows {
         (0.0, f32::INFINITY)
     } else {
-        let limit = |value: LengthPctAuto| {
-            let value = value.resolve(Some(ab))?;
-            Some(content_size(s, value.max(0.0), ib))
+        let limit = |value: LengthPctAuto, auto_content: f32| {
+            value
+                .resolve(Some(ab))
+                .map(|v| content_size(s, v.max(0.0), ib))
+                .or_else(|| {
+                    value
+                        .is_auto_basis_calc()
+                        .then(|| value.calc_size_auto(auto_content, ib, s.box_sizing, Some(ab)))
+                })
         };
         (
-            limit(axis_min(s, mode, Axis::Rows)).unwrap_or(0.0),
-            limit(axis_max(s, mode, Axis::Rows)).unwrap_or(f32::INFINITY),
+            limit(axis_min(s, mode, Axis::Rows), 0.0).unwrap_or(0.0),
+            limit(axis_max(s, mode, Axis::Rows), f32::INFINITY).unwrap_or(f32::INFINITY),
         )
     };
     let ratio_size = ratio.map(|ratio| {
@@ -5001,31 +5217,19 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
             },
         ),
     };
+    if bh.is_none()
+        && aa == AlignValue::Stretch
+        && bc == 0
+        && auto_b
+        && block_value.is_auto_basis_calc()
+    {
+        hb = block_value.calc_size_auto(hb, ib, s.box_sizing, Some(ab));
+    }
     if !subgridded_cols {
-        wi = clamp(
-            wi,
-            axis_min(s, mode, Axis::Columns)
-                .resolve(Some(ai))
-                .map(|v| content_size(s, v.max(0.0), ii))
-                .unwrap_or(0.0),
-            axis_max(s, mode, Axis::Columns)
-                .resolve(Some(ai))
-                .map(|v| content_size(s, v.max(0.0), ii))
-                .unwrap_or(f32::INFINITY),
-        );
+        wi = clamp(wi, inline_min, inline_max);
     }
     if !subgridded_rows {
-        hb = clamp(
-            hb,
-            axis_min(s, mode, Axis::Rows)
-                .resolve(Some(ab))
-                .map(|v| content_size(s, v.max(0.0), ib))
-                .unwrap_or(0.0),
-            axis_max(s, mode, Axis::Rows)
-                .resolve(Some(ab))
-                .map(|v| content_size(s, v.max(0.0), ib))
-                .unwrap_or(f32::INFINITY),
-        );
+        hb = clamp(hb, block_limits.0, block_limits.1);
     }
     let (mi0, fi) = auto_margins(
         m.inline_start,
@@ -5077,7 +5281,12 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let has_other_edges = i.extra_b != 0.0 || margin_extra_b != [0.0, 0.0];
     let is_subgrid = sub_c.is_some() || sub_r.is_some();
     let keeps_height = auto_b
-        && !(has_other_edges || is_subgrid || ratio.is_some() || parent.annotation_space != 0.0 || parent.trim_start || parent.trim_end)
+        && !(has_other_edges
+            || is_subgrid
+            || ratio.is_some()
+            || parent.annotation_space != 0.0
+            || parent.trim_start
+            || parent.trim_end)
         && i.tried.is_some_and(|tried| {
             (tried.area_inline, tried.inline) == (ai, wi)
                 && (!stretched_block
@@ -6505,12 +6714,12 @@ fn definite_row_sizes(
             }
             TrackSize::Percent(v) => {
                 let avail = available?;
-                sizes[i] = (avail * v).max(0.0);
+                sizes[i] = percent_length(avail, *v).max(0.0);
                 fixed += sizes[i];
             }
             TrackSize::Calc { px, pct } => {
                 let avail = available?;
-                sizes[i] = (px + avail * pct).max(0.0);
+                sizes[i] = layout_length(px + avail * pct).max(0.0);
                 fixed += sizes[i];
             }
             TrackSize::Math(math) => {
@@ -6591,12 +6800,15 @@ fn container_size(
     inset: f32,
     auto: f32,
 ) -> f32 {
-    let preferred = axis_value(s, mode, a)
-        .resolve(basis)
-        .filter(|v| v.is_finite());
-    let content = preferred.map_or((auto - inset).max(0.0), |v| {
-        content_size(s, v.max(0.0), inset)
-    });
+    let value = axis_value(s, mode, a);
+    let preferred = value.resolve(basis).filter(|v| v.is_finite());
+    let content = preferred.map_or_else(
+        || {
+            let auto = (auto - inset).max(0.0);
+            value.calc_size_auto(auto, inset, s.box_sizing, basis)
+        },
+        |v| content_size(s, v.max(0.0), inset),
+    );
     clamp_container_content(s, mode, a, basis, inset, content)
 }
 fn container_size_forced(
@@ -6617,15 +6829,27 @@ fn clamp_container_content(
     inset: f32,
     content: f32,
 ) -> f32 {
-    let min = axis_min(s, mode, a)
+    let min_value = axis_min(s, mode, a);
+    let min = min_value
         .resolve(basis)
         .filter(|v| v.is_finite())
         .map(|v| content_size(s, v.max(0.0), inset))
+        .or_else(|| {
+            min_value
+                .is_auto_basis_calc()
+                .then(|| min_value.calc_size_auto(0.0, inset, s.box_sizing, basis))
+        })
         .unwrap_or(0.0);
-    let max = axis_max(s, mode, a)
+    let max_value = axis_max(s, mode, a);
+    let max = max_value
         .resolve(basis)
         .filter(|v| v.is_finite())
         .map(|v| content_size(s, v.max(0.0), inset))
+        .or_else(|| {
+            max_value
+                .is_auto_basis_calc()
+                .then(|| max_value.calc_size_auto(f32::INFINITY, inset, s.box_sizing, basis))
+        })
         .unwrap_or(f32::INFINITY)
         .max(min);
     (content.max(min).min(max) + inset).max(inset)

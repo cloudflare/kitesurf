@@ -12,7 +12,7 @@ const FIXTURE = "https://ks.invalid/__fixtures/image-heavy.html?n=8&side=512";
 // The unbanded renderer's bytes, pinned so a streaming change shows up as a diff.
 // Updated when Noto Serif became eagerly registered (serif_on_demand = false), so the fixture's
 // unstyled <h1> renders in Noto Serif per CSS initial font-family instead of falling back to Sans.
-const EXPECTED_PDF_SHA256 = "d6f1feff9f5dfe1016720c767bb5d4a109a910374ba1c69a8c6e6e6db52c97f5";
+const EXPECTED_PDF_SHA256 = "f82ae1e56f5db27376afda06850b950caf76197e848796009f354e49ce48c048";
 
 async function pdfFor(
   page: Page,
@@ -24,7 +24,13 @@ async function pdfFor(
   await page.goto(url, { waitUntil: "domcontentloaded" });
   await new Promise((r) => setTimeout(r, 500));
   const cdp = await page.createCDPSession();
-  const reply = await cdp.send("Page.printToPDF", { printBackground: true });
+  const reply = await cdp.send("Page.printToPDF", {
+    printBackground: true,
+    marginTop: 0,
+    marginRight: 0,
+    marginBottom: 0,
+    marginLeft: 0,
+  });
   expect(reply.error, "printToPDF error").toBeUndefined();
   const bytes = Uint8Array.from(atob(reply.data), (c) => c.charCodeAt(0));
   const mem = await cdp.send("Kitesurf.getMemoryStats", {});

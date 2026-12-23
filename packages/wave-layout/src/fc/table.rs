@@ -572,6 +572,12 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
                 _ => {}
             }
         }
+        // The content of the other cells does not widen a column that has a width.
+        for cell in st.cells.iter().filter(|cell| cell.col_span == 1 && cell_column_visible(st, cell)) {
+            let width = style_of(boxes, cell.box_id)
+                .map(|style| if vertical { style.height } else { style.width });
+            if matches!(width, Some(LengthPctAuto::Px(_))) { out.fixed[cell.col] = true; }
+        }
         // A cell shares its width between columns by what the cells over fewer of them ask for.
         let mut spanning: Vec<usize> = (0..st.cells.len()).filter(|&idx| st.cells[idx].col_span > 1).collect();
         spanning.sort_by_key(|&idx| st.cells[idx].col_span);
@@ -620,8 +626,9 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
                 max = max.max(min);
                 if cell.col_span == 1 {
                     out.min[cell.col] = out.min[cell.col].max(min);
-                    out.max[cell.col] = out.max[cell.col].max(max);
-                    if width.is_some() { out.fixed[cell.col] = true; }
+                    if width.is_some() || !out.fixed[cell.col] {
+                        out.max[cell.col] = out.max[cell.col].max(max);
+                    }
                     if let Some(percent) = percent { out.ask_percent(cell.col, percent); }
                     continue;
                 }
@@ -666,7 +673,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         child.pct_block = None;
         child.fixed_block = None;
         child.definite_block = false;
-        child.used_inline = force_content.then_some(content);
+        child.used_inline = Some(content);
         child.used_block = None;
         child.border_override = Some(b);
         child.is_new_bfc = true;
@@ -833,8 +840,8 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             child.used_inline = Some(content);
         }
     }
-    fn layout_leaf_at(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, force_content: bool) -> FragmentId {
-        let mut child = self.leaf_space(id, width, p, b, force_content);
+    fn layout_leaf_at(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32) -> FragmentId {
+        let mut child = self.leaf_space(id, width, p, b);
         child.abs_block_y = abs_y;
         self.ctx.layout_child(id, &child, &mut self.exclusions)
     }
@@ -866,7 +873,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             cursor += cap.margin[start];
             cap.y = cursor;
             let abs_y = self.space.abs_block_y + if vertical { 0.0 } else { cap.y };
-            let frag = self.layout_leaf_at(cap.id, cap.width, cap.padding, cap.border, abs_y, true);
+            let frag = self.layout_leaf_at(cap.id, cap.width, cap.padding, cap.border, abs_y);
             cap.frag = Some(frag);
             cap.height = self.ctx.fragments.get(frag).map_or(0.0, |f| if vertical { f.border_rect.width } else { f.border_rect.height });
             cursor += cap.height + cap.margin[end];
@@ -874,15 +881,12 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
     }
     pub(crate) fn plan_cells(&mut self, st: &Structure, col: Option<&Collapsed>, widths: &[f32], sx: f32) -> Vec<CellPlan> {
         let boxes = self.boxes;
-        let vertical = self.table_mode.is_vertical();
         let mut laid = Vec::with_capacity(st.cells.len());
         for (cell, style) in st.cells.iter().filter_map(|c| style_of(boxes, c.box_id).map(|s| (c, s))) {
             let width = spanned_size(widths, &st.collapsed_cols, cell.col, cell.col_span, sx);
             let b = cell_border(style, col, cell);
             let p = padding_edges(style, self.percent_basis);
-            let inline_style = if vertical { style.height } else { style.width };
-            let force_content = !matches!(inline_style, LengthPctAuto::Px(_));
-            laid.push(CellPlan { cell: *cell, natural: 0.0, content: 0.0, line: None, padding: p, border: b, width, force_content, frag: None });
+            laid.push(CellPlan { cell: *cell, natural: 0.0, content: 0.0, line: None, padding: p, border: b, width, frag: None });
         }
         laid
     }
@@ -1401,11 +1405,18 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let caption_cap = if st.cells.is_empty() { caption_max } else { caption_min };
     let min_b = ((if fixed_layout { 0.0 } else { grid_min }) + bp).max(caption_min);
     let max_b = (grid_max_probe + bp).max(caption_cap).max(min_b);
+    let absolute = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
+    let is_float = matches!(style.float, FloatSide::Left | FloatSide::Right) && !absolute;
     let width = match imposed_width {
         Some(used) => (used.max(0.0) + imposed_edges[0]).max(min_b),
         None => match style.width.resolve(Some(basis)) {
             Some(w) => box_border_size(style, w.max(0.0), bp).max(min_b),
-            None => max_b.min(avail.max(min_b)).max(min_b),
+            // The room of a table that is not a block in the flow already excludes its margins.
+            None if absolute || is_float || style.display == DisplayMode::InlineTable => max_b.min(avail).max(min_b),
+            None => {
+                let margin = |side: usize| style.margin[side].resolve(Some(basis)).unwrap_or(0.0);
+                max_b.min(avail - margin(1) - margin(3)).max(min_b)
+            }
         },
     };
     let min_w = style.min_width.resolve(Some(basis)).map(|v| box_border_size(style, v.max(0.0), bp)).unwrap_or(bp).max(bp);
@@ -1425,8 +1436,6 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         border_box_width
     };
     let mut margin = margin_edges(style.margin, basis);
-    let absolute = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
-    let is_float = matches!(style.float, FloatSide::Left | FloatSide::Right) && !absolute;
     if space.used_inline.is_none() && !absolute && !is_float {
         let left_m = style.margin[3].resolve(Some(basis));
         let right_m = style.margin[1].resolve(Some(basis));
@@ -1506,7 +1515,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let width = run.probe_cell_width(cell.box_id, &child);
                 (width, width, None)
             } else {
-                run.probe_leaf(cell.box_id, laid[idx].width, laid[idx].padding, laid[idx].border, abs_y, laid[idx].force_content, !style.height.is_auto() && explicit_border_h.is_some())
+                run.probe_leaf(cell.box_id, laid[idx].width, laid[idx].padding, laid[idx].border, abs_y, !style.height.is_auto() && explicit_border_h.is_some())
             };
             let natural = raw.max(0.0);
             laid[idx].natural = natural;
@@ -1731,7 +1740,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                     let content_h = (cr.height - p[0] - p[2] - b[0] - b[2]).max(0.0);
                     run.cell_space(cell.box_id, content_w, content_h, true, true)
                 } else {
-                    run.leaf_space(cell.box_id, w, laid[idx].padding, laid[idx].border, laid[idx].force_content)
+                    run.leaf_space(cell.box_id, w, laid[idx].padding, laid[idx].border)
                 };
                 child.border_override = Some(laid[idx].border);
                 child.abs_block_y = space.abs_block_y + cell_base_y[idx];
@@ -3626,7 +3635,7 @@ mod tests {
         s.used_block = Some(400.0);
         let (frags, root) = layout_with_space(&tree, table, &s);
         let rect = find(&frags, root, child).border_rect;
-        close(rect.width, 100.0);
+        close(rect.width, 200.0);
         close(rect.height, 20.0);
     }
 

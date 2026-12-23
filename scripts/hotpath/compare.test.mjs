@@ -88,6 +88,39 @@ test("retained bytes stay signed and separate from the latency verdict", () => {
   );
 });
 
+test("bytesPerElement aggregates medians per metric and rejects mismatches", () => {
+  const reportFor = (side) =>
+    report({
+      ...result("shim.bytes", 100),
+      bytesPerElement: { wrapper: side === "baseline" ? 300 : 250, styleRead: 400 },
+    });
+  const paired = compare((side) => reportFor(side));
+  assert.deepEqual(paired.cases[0].bytesPerElement, {
+    wrapper: { baseline: 300, candidate: 250 },
+    styleRead: { baseline: 400, candidate: 400 },
+  });
+  assert.equal(paired.cases[0].wallNs.verdict, "inconclusive");
+  const withBytes = (side, bytesPerElement) =>
+    report({
+      ...result("shim.bytes", 100),
+      ...(bytesPerElement ? { bytesPerElement } : {}),
+    });
+  assert.throws(
+    () => compare((side) => withBytes(side, side === "baseline" ? { wrapper: 1 } : undefined)),
+    /unmatched memory/,
+  );
+  assert.throws(
+    () => compare((side) => withBytes(side, side === "baseline" ? { wrapper: 1 } : { dataset: 1 })),
+    /unmatched memory/,
+  );
+  assert.throws(
+    () => compare((side) => withBytes(side, { wrapper: side === "baseline" ? 1 : NaN })),
+    /unmatched memory/,
+  );
+  const { cases } = calibration(paired);
+  assert.deepEqual(cases[0].bytesPerElement, paired.cases[0].bytesPerElement);
+});
+
 test("a pair must use the same environment even on a shared executor", () => {
   assert.throws(
     () =>

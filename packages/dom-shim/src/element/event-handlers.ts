@@ -13,28 +13,58 @@ import {
 import type { EventHandlerName } from "../event-handler-names.js";
 import { hasParsedHandle } from "../registries.js";
 import { BRAND_WRAPPED } from "../webidl.js";
-import { setContentAttrHydrator } from "../events/dispatch.js";
+import { KEYED_BY_OBJECT } from "../node-base.js";
+import { getIdlHandler, setContentAttrHydrator, setIdlHandler } from "../events/dispatch.js";
 
 const idlEventHandlerNames = ALL_EVENT_HANDLERS;
 
-const idlHandlerSym = Symbol.for("kitesurf.idlEventHandlers");
+type HandlerKeyTarget = {
+  _id?: number;
+  _hostId?: number;
+  readonly [KEYED_BY_OBJECT]?: true;
+};
 
-type HandlerWrapper = (this: HandlerSlotOwner, event: unknown) => unknown;
-// Null is for a type whose handler the page took away. The content attribute must not bring one
-// back for it, as it does for a type that is not here.
-type HandlerSlots = Record<string, Function | null>;
-type HandlerSlotOwner = { [idlHandlerSym]?: HandlerSlots };
-type HandlerReceiver = HandlerSlotOwner & {
+type HandlerReceiver = HandlerKeyTarget & {
   nodeType: number;
   tagName?: unknown;
-  addEventListener?(type: string, listener: HandlerWrapper, capture: boolean): void;
-  removeEventListener?(type: string, listener: HandlerWrapper, capture: boolean): void;
 };
-type ContentAttrTarget = HandlerSlotOwner & {
+
+type ContentAttrTarget = HandlerKeyTarget & {
   _id: number;
   getAttribute(name: string): unknown;
   tagName?: unknown;
 };
+
+type AttributeHandlerElement = HandlerKeyTarget & {
+  tagName?: unknown;
+  getAttribute(name: string): string | null;
+};
+
+function handlerTargetKey(target: HandlerKeyTarget): number | object {
+  if (typeof target._id === "number" && !target[KEYED_BY_OBJECT]) return target._id;
+  if (typeof target._hostId === "number") return target._hostId;
+  return target;
+}
+
+// Track explicit null assignments apart from hydratedAttrHandlers so policy resets cannot
+// resurrect a content attribute that page script cleared.
+const clearedHandlers = new WeakMap<object, string | Set<string>>();
+
+function markHandlerCleared(target: object, eventType: string): void {
+  const prev = clearedHandlers.get(target);
+  if (prev === undefined) {
+    clearedHandlers.set(target, eventType);
+  } else if (typeof prev === "string") {
+    if (prev !== eventType) clearedHandlers.set(target, new Set([prev, eventType]));
+  } else {
+    prev.add(eventType);
+  }
+}
+
+function isHandlerCleared(target: object, eventType: string): boolean {
+  const prev = clearedHandlers.get(target);
+  return prev === eventType || (prev instanceof Set && prev.has(eventType));
+}
 
 const idlEventHandlerNameSet: ReadonlySet<string> = new Set(idlEventHandlerNames);
 
@@ -93,8 +123,9 @@ setContentAttrHydrator((rawTarget: unknown, type: string) => {
     } catch {}
   }
   if (!isContentAttrTarget(target)) return;
-  const slots = target[idlHandlerSym];
-  if (slots && type in slots) return;
+  if (getIdlHandler(handlerTargetKey(target), type) !== null || isHandlerCleared(target, type)) {
+    return;
+  }
   let done = hydratedAttrHandlers.get(target);
   if (done && done.has(type)) return;
   if (!done) {
@@ -125,12 +156,10 @@ export function setInlineHandlerGate(gate: ((name: string) => boolean) | null): 
  * Compiles the handler that an element's attribute names, unless a script set the property: also
  * after `el.onload = null` the attribute is still there, and must not come back.
  */
-function installHandlerOfAttribute(
-  element: { tagName?: unknown; getAttribute(name: string): string | null },
-  type: string,
-): void {
-  const slots = Reflect.get(element, idlHandlerSym);
-  if (isObjectLike(slots) && type in slots) return;
+function installHandlerOfAttribute(element: AttributeHandlerElement, type: string): void {
+  if (getIdlHandler(handlerTargetKey(element), type) !== null || isHandlerCleared(element, type)) {
+    return;
+  }
   const source = element.getAttribute("on" + type);
   if (source) installAttrEventHandler(element, "on" + type, source);
 }
@@ -228,12 +257,6 @@ function installIdlHandlersOn(
   for (const propName of names) {
     const eventType = propName.slice(2);
     const lenient = LEGACY_LENIENT_THIS.has(propName);
-    // The one listener of all elements for this type. What it calls is in the slots of the element,
-    // so a page that sets a handler on each row of a list makes no function per row.
-    const callHandler: HandlerWrapper = function (event) {
-      const fn = this[idlHandlerSym]?.[eventType];
-      return fn ? fn.call(this, event) : undefined;
-    };
     const getter = nameHandlerAccessor(function (this: unknown) {
       if (!handlerReceiverOk(this)) {
         if (lenient) return undefined;
@@ -242,7 +265,7 @@ function installIdlHandlersOn(
       if (isWindowForwardedReceiver(this, propName)) {
         return windowHandlerValue(propName);
       }
-      return this[idlHandlerSym]?.[eventType] ?? null;
+      return getIdlHandler(handlerTargetKey(this), eventType);
     }, "get " + propName);
     const setter = nameHandlerAccessor(function (this: unknown, value: unknown) {
       if (!handlerReceiverOk(this)) {
@@ -254,19 +277,9 @@ function installIdlHandlersOn(
         forwardHandlerToWindow(propName, value);
         return;
       }
-      const existingSlots = this[idlHandlerSym];
-      const slots: HandlerSlots = existingSlots || Object.create(null);
-      if (!existingSlots) {
-        Object.defineProperty(this, idlHandlerSym, {
-          value: slots,
-          enumerable: false,
-          configurable: true,
-          writable: false,
-        });
-      }
-      if (slots[eventType]) this.removeEventListener?.(eventType, callHandler, false);
-      slots[eventType] = typeof value === "function" ? value : null;
-      if (slots[eventType]) this.addEventListener?.(eventType, callHandler, false);
+      const fn = typeof value === "function" ? value : null;
+      if (fn === null) markHandlerCleared(this, eventType);
+      setIdlHandler(handlerTargetKey(this), eventType, fn);
     }, "set " + propName);
     descs[propName] = {
       configurable: true,

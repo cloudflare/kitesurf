@@ -29,6 +29,7 @@ import {
   responseHeaderGet,
   responseArrayBuffer,
   responseOk,
+  cancelResponseBody,
   mapDelete,
   mapGet,
   mapSet,
@@ -42,14 +43,13 @@ import {
   fontDeferActive,
   fontDemandFired,
   setParkedFontReleaseHook,
-  fontLoaderMode,
+  coreStripsAuthorFonts,
 } from "./font-loader.ts";
 
-const fontCustody = new Map<string, Uint8Array>();
-let fontCustodyBytes = 0;
-const FONT_CUSTODY_BUDGET = 8 * 1024 * 1024;
-
 const fontKeyUrls = new Map<string, string>();
+const fontUrlKeys = new Map<string, string>();
+const STORED_FONT_HOST = "http://kitesurf-fonts/__stored/";
+const KEEP_FONT_KEY_HEADER = "x-kitesurf-font-store";
 const NODE_ATTRIBUTE_PAIR_WIDTH = 2;
 const NODE_ATTRIBUTE_VALUE_OFFSET = 1;
 
@@ -61,16 +61,27 @@ const imageRetryAt = new Map<string, number>();
 const IMAGE_RETRY_MS = 10_000;
 
 export function fontUrlForKey(key: string): string {
-  return fontKeyUrls.get(key) ?? "";
+  return mapGet(fontKeyUrls, key) ?? "";
 }
 
-export async function resolveFontUrlData(url: string): Promise<Uint8Array | null> {
-  const held = fontCustody.get(url);
-  if (held) {
-    fontCustody.delete(url);
-    fontCustodyBytes -= held.length;
-    return held;
+async function fetchStoredFont(key: string): Promise<Uint8Array | null> {
+  try {
+    const response = await trustedFetch(STORED_FONT_HOST + key, undefined, {
+      resourceType: "Font",
+      initiator: "parser",
+    });
+    if (!responseOk(response)) {
+      cancelResponseBody(response);
+      return null;
+    }
+    const bytes = new NativeUint8Array(await responseArrayBuffer(response));
+    return bytes.length > 0 ? bytes : null;
+  } catch {
+    return null;
   }
+}
+
+export async function resolveFontUrlData(url: string, tryStore = true): Promise<Uint8Array | null> {
   if (url.startsWith("data:")) {
     const DATA_URL_PREFIX_LENGTH = 5;
     const DATA_URL_PERCENT_SIGN_CODE_POINT = 0x25;
@@ -108,6 +119,14 @@ export async function resolveFontUrlData(url: string): Promise<Uint8Array | null
       return Uint8Array.from(out);
     } catch {
       return null;
+    }
+  }
+  if (tryStore) {
+    const storedKey = mapGet(fontUrlKeys, url);
+    if (storedKey) {
+      const stored = await fetchStoredFont(storedKey);
+      if (stored) return stored;
+      mapDelete(fontUrlKeys, url);
     }
   }
   const fetchResult = await doRealFetch(url, "Font");
@@ -624,7 +643,12 @@ const inflightFetches = new Map<string, SharedFetch>();
 const nativeDeliverResource = DomHandle.prototype.deliverResource;
 const nativeDeliverFontResource = DomHandle.prototype.deliverFontResource;
 
-async function doRealFetch(url: string, kind: string, corsMode: string = ""): Promise<FetchResult> {
+async function doRealFetch(
+  url: string,
+  kind: string,
+  corsMode: string = "",
+  storeFont: boolean = false,
+): Promise<FetchResult> {
   const queuedAt = Date.now();
   await acquireFetchSlot(url, kind);
   const slotStartedAt = Date.now();
@@ -640,6 +664,9 @@ async function doRealFetch(url: string, kind: string, corsMode: string = ""): Pr
     };
     if (kind === "Stylesheet" && corsMode) {
       headers["x-kitesurf-stylesheet-cors"] = corsMode;
+    }
+    if (kind === "Font" && storeFont) {
+      headers[KEEP_FONT_KEY_HEADER] = "1";
     }
     if (state.connectionId) {
       headers["x-kitesurf-connection-id"] = state.connectionId;
@@ -660,6 +687,7 @@ async function doRealFetch(url: string, kind: string, corsMode: string = ""): Pr
     const headersMs = Date.now() - slotStartedAt;
     if (!responseOk(response)) {
       fetchPhaseStats.errors++;
+      cancelResponseBody(response);
       return { ok: false };
     }
     // A data: URL is CORS-same-origin by definition, but the fetch shim builds that response
@@ -911,7 +939,12 @@ export async function fetchResource(
       const entry: SharedFetch = { done: null, result: undefined };
       entry.done = (async () => {
         try {
-          entry.result = await doRealFetch(url, kind, corsMode);
+          entry.result = await doRealFetch(
+            url,
+            kind,
+            corsMode,
+            kind === "Font" && coreStripsAuthorFonts(),
+          );
         } finally {
           if (mapGet(inflightFetches, coalesceKey) === entry) {
             mapDelete(inflightFetches, coalesceKey);
@@ -949,25 +982,9 @@ export async function fetchResource(
       } catch {}
     }
 
-    if (
-      kind === "Font" &&
-      bytes.length > 0 &&
-      bytes.length <= FONT_CUSTODY_BUDGET &&
-      fontLoaderMode() === "lazy" &&
-      !fontCustody.has(url)
-    ) {
-      while (fontCustodyBytes + bytes.length > FONT_CUSTODY_BUDGET && fontCustody.size > 0) {
-        const oldest = fontCustody.keys().next().value;
-        if (oldest === undefined) break;
-        fontCustodyBytes -= fontCustody.get(oldest)?.length ?? 0;
-        fontCustody.delete(oldest);
-      }
-      fontCustody.set(url, bytes);
-      fontCustodyBytes += bytes.length;
-    }
-
     if (kind === "Font" && result.fontKey) {
-      fontKeyUrls.set(result.fontKey, url);
+      mapSet(fontKeyUrls, result.fontKey, url);
+      mapSet(fontUrlKeys, url, result.fontKey);
     }
     if (result.opaqueImage) mapSet(imageKeyUrls, result.opaqueImage.key, url);
 

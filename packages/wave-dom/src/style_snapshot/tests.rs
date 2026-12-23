@@ -948,3 +948,1368 @@ fn resolving_twice_restyles_nothing() {
     assert_eq!(restyle_count(), 0);
     assert_eq!(text_nodes_in_order(&doc).len(), 0);
 }
+
+struct Parity {
+    doc: Document,
+    twin: Document,
+    sheet: &'static str,
+    changes: Vec<String>,
+}
+
+impl Parity {
+    fn initial(&self) {
+        if let Err(error) = compare_documents(&self.doc, &self.twin, 0, self.sheet, &self.changes) {
+            panic!("initial: {error}");
+        }
+    }
+
+    fn edit<N>(
+        &mut self,
+        doc_nodes: &mut N,
+        twin_nodes: &mut N,
+        label: &str,
+        edit: impl Fn(&mut Document, &mut N),
+    ) {
+        self.changes.push(label.to_string());
+        crate::style_snapshot::set_precise_invalidation_for_test(false);
+        edit(&mut self.doc, doc_nodes);
+        crate::style_snapshot::set_precise_invalidation_for_test(true);
+        edit(&mut self.twin, twin_nodes);
+        self.doc.resolve_styles();
+        self.twin.full_restyle_needed = true;
+        self.twin.resolve_styles();
+        if let Err(error) = compare_documents(&self.doc, &self.twin, 0, self.sheet, &self.changes) {
+            panic!("{label}: {error}");
+        }
+    }
+}
+
+struct EmptyNodes {
+    empty_box: NodeId,
+    list: NodeId,
+    s_empty: NodeId,
+    inserted: Vec<NodeId>,
+    text: Option<NodeId>,
+    list_inserted: Vec<NodeId>,
+    list_text: Option<NodeId>,
+    s_inserted: Vec<NodeId>,
+    s_text: Option<NodeId>,
+    light_p_empty: NodeId,
+    light_p_empty_text: NodeId,
+    light_p_text_text: NodeId,
+    light_p_inserted: Option<NodeId>,
+    shadow_p_empty: NodeId,
+    shadow_p_empty_text: NodeId,
+    shadow_p_text_text: NodeId,
+    shadow_p_inserted: Option<NodeId>,
+}
+
+const EMPTY_SHEET: &str = ".empty-box:empty + .after-empty { color: rgb(255, 0, 0) } \
+    .list:empty + .hint { color: rgb(0, 0, 255) } \
+    p:empty + q { color: rgb(0, 128, 0) } \
+    p:not(:empty) + q { color: rgb(128, 0, 128) }";
+
+const EMPTY_SHADOW_SHEET: &str = ".s-empty:empty + .s-after { color: rgb(0, 128, 0) } \
+    p:empty + q { color: rgb(255, 128, 0) } \
+    p:not(:empty) + q { color: rgb(128, 0, 255) }";
+
+fn build_empty_doc() -> (Document, EmptyNodes) {
+    let mut doc = Document::new();
+    let body = create(&mut doc, "body");
+    doc.append_child(doc.root(), body);
+    let empty_box = create_with_attrs(
+        &mut doc,
+        "div",
+        &[("class".to_string(), "empty-box".to_string())],
+    );
+    let after_empty = create_with_attrs(
+        &mut doc,
+        "div",
+        &[("class".to_string(), "after-empty".to_string())],
+    );
+    let list = create_with_attrs(
+        &mut doc,
+        "div",
+        &[("class".to_string(), "list".to_string())],
+    );
+    let hint = create_with_attrs(
+        &mut doc,
+        "div",
+        &[("class".to_string(), "hint".to_string())],
+    );
+    let light_p_empty = create(&mut doc, "p");
+    let light_p_empty_text = doc.create_text("");
+    doc.append_child(light_p_empty, light_p_empty_text);
+    let light_q_empty = create(&mut doc, "q");
+    let light_p_text = create(&mut doc, "p");
+    let light_p_text_text = doc.create_text("x");
+    doc.append_child(light_p_text, light_p_text_text);
+    let light_q_text = create(&mut doc, "q");
+    for node in [
+        empty_box,
+        after_empty,
+        list,
+        hint,
+        light_p_empty,
+        light_q_empty,
+        light_p_text,
+        light_q_text,
+    ] {
+        doc.append_child(body, node);
+    }
+    let shadow_host = create(&mut doc, "div");
+    doc.append_child(body, shadow_host);
+    let shadow = doc
+        .attach_shadow(shadow_host, ShadowRootMode::Open)
+        .expect("shadow root");
+    let s_empty = create_with_attrs(
+        &mut doc,
+        "div",
+        &[("class".to_string(), "s-empty".to_string())],
+    );
+    let s_after = create_with_attrs(
+        &mut doc,
+        "div",
+        &[("class".to_string(), "s-after".to_string())],
+    );
+    let shadow_p_empty = create(&mut doc, "p");
+    let shadow_p_empty_text = doc.create_text("");
+    doc.append_child(shadow_p_empty, shadow_p_empty_text);
+    let shadow_q_empty = create(&mut doc, "q");
+    let shadow_p_text = create(&mut doc, "p");
+    let shadow_p_text_text = doc.create_text("x");
+    doc.append_child(shadow_p_text, shadow_p_text_text);
+    let shadow_q_text = create(&mut doc, "q");
+    for node in [
+        s_empty,
+        s_after,
+        shadow_p_empty,
+        shadow_q_empty,
+        shadow_p_text,
+        shadow_q_text,
+    ] {
+        doc.append_child(shadow, node);
+    }
+    doc.add_author_stylesheet(EMPTY_SHEET);
+    doc.add_shadow_stylesheet(shadow, EMPTY_SHADOW_SHEET);
+    let nodes = EmptyNodes {
+        empty_box,
+        list,
+        s_empty,
+        inserted: Vec::new(),
+        text: None,
+        list_inserted: Vec::new(),
+        list_text: None,
+        s_inserted: Vec::new(),
+        s_text: None,
+        light_p_empty,
+        light_p_empty_text,
+        light_p_text_text,
+        light_p_inserted: None,
+        shadow_p_empty,
+        shadow_p_empty_text,
+        shadow_p_text_text,
+        shadow_p_inserted: None,
+    };
+    (doc, nodes)
+}
+
+#[test]
+fn empty_sibling_edits_match_fresh_restyle() {
+    let (mut doc, mut nodes) = build_empty_doc();
+    let (mut twin, mut twin_nodes) = build_empty_doc();
+    doc.resolve_styles();
+    twin.full_restyle_needed = true;
+    twin.resolve_styles();
+    let mut parity = Parity {
+        doc,
+        twin,
+        sheet: EMPTY_SHEET,
+        changes: Vec::new(),
+    };
+    parity.initial();
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "empty box insert element",
+        |doc, nodes| {
+            let child = create(doc, "div");
+            doc.append_child(nodes.empty_box, child);
+            nodes.inserted.push(child);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "empty box append second",
+        |doc, nodes| {
+            let child = create(doc, "div");
+            doc.append_child(nodes.empty_box, child);
+            nodes.inserted.push(child);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "empty box append third",
+        |doc, nodes| {
+            let child = create(doc, "div");
+            doc.append_child(nodes.empty_box, child);
+            nodes.inserted.push(child);
+        },
+    );
+    for label in [
+        "empty box remove to two",
+        "empty box remove to one",
+        "empty box remove to zero",
+    ] {
+        parity.edit(&mut nodes, &mut twin_nodes, label, |doc, nodes| {
+            let child = nodes.inserted.pop().expect("inserted child");
+            doc.remove_node(child);
+        });
+    }
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "empty box insert comment",
+        |doc, nodes| {
+            let comment = doc.create_comment("c");
+            doc.append_child(nodes.empty_box, comment);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "empty box insert empty text",
+        |doc, nodes| {
+            let text = doc.create_text("");
+            doc.append_child(nodes.empty_box, text);
+            nodes.text = Some(text);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "empty box text to x",
+        |doc, nodes| {
+            let text = nodes.text.expect("empty text");
+            assert!(doc.set_text(text, "x"));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "empty box text to empty",
+        |doc, nodes| {
+            let text = nodes.text.expect("empty text");
+            assert!(doc.set_text(text, ""));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "empty box set_inner_html span",
+        |doc, nodes| {
+            assert!(doc.set_inner_html(nodes.empty_box, "<span></span>"));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "empty box set_inner_html empty",
+        |doc, nodes| {
+            assert!(doc.set_inner_html(nodes.empty_box, ""));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "list insert element",
+        |doc, nodes| {
+            let child = create(doc, "div");
+            doc.append_child(nodes.list, child);
+            nodes.list_inserted.push(child);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "list remove element",
+        |doc, nodes| {
+            let child = nodes.list_inserted.pop().expect("list child");
+            doc.remove_node(child);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "list insert empty text",
+        |doc, nodes| {
+            let text = doc.create_text("");
+            doc.append_child(nodes.list, text);
+            nodes.list_text = Some(text);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "list text to x",
+        |doc, nodes| {
+            let text = nodes.list_text.expect("list text");
+            assert!(doc.set_text(text, "x"));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "list text to empty",
+        |doc, nodes| {
+            let text = nodes.list_text.expect("list text");
+            assert!(doc.set_text(text, ""));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "list set_inner_html span",
+        |doc, nodes| {
+            assert!(doc.set_inner_html(nodes.list, "<span></span>"));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "list set_inner_html empty",
+        |doc, nodes| {
+            assert!(doc.set_inner_html(nodes.list, ""));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow empty insert element",
+        |doc, nodes| {
+            let child = create(doc, "div");
+            doc.append_child(nodes.s_empty, child);
+            nodes.s_inserted.push(child);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow empty append second",
+        |doc, nodes| {
+            let child = create(doc, "div");
+            doc.append_child(nodes.s_empty, child);
+            nodes.s_inserted.push(child);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow empty append third",
+        |doc, nodes| {
+            let child = create(doc, "div");
+            doc.append_child(nodes.s_empty, child);
+            nodes.s_inserted.push(child);
+        },
+    );
+    for label in [
+        "shadow empty remove to two",
+        "shadow empty remove to one",
+        "shadow empty remove to zero",
+    ] {
+        parity.edit(&mut nodes, &mut twin_nodes, label, |doc, nodes| {
+            let child = nodes.s_inserted.pop().expect("shadow child");
+            doc.remove_node(child);
+        });
+    }
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow empty insert comment",
+        |doc, nodes| {
+            let comment = doc.create_comment("c");
+            doc.append_child(nodes.s_empty, comment);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow empty insert empty text",
+        |doc, nodes| {
+            let text = doc.create_text("");
+            doc.append_child(nodes.s_empty, text);
+            nodes.s_text = Some(text);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow empty text to x",
+        |doc, nodes| {
+            let text = nodes.s_text.expect("shadow text");
+            assert!(doc.set_text(text, "x"));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow empty text to empty",
+        |doc, nodes| {
+            let text = nodes.s_text.expect("shadow text");
+            assert!(doc.set_text(text, ""));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow empty set_inner_html span",
+        |doc, nodes| {
+            assert!(doc.set_inner_html(nodes.s_empty, "<span></span>"));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow empty set_inner_html empty",
+        |doc, nodes| {
+            assert!(doc.set_inner_html(nodes.s_empty, ""));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "light p empty text to x",
+        |doc, nodes| {
+            assert!(doc.set_text(nodes.light_p_empty_text, "x"));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "light p empty text to empty",
+        |doc, nodes| {
+            assert!(doc.set_text(nodes.light_p_empty_text, ""));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "light p not empty text to empty",
+        |doc, nodes| {
+            assert!(doc.set_text(nodes.light_p_text_text, ""));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "light p not empty text to x",
+        |doc, nodes| {
+            assert!(doc.set_text(nodes.light_p_text_text, "x"));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "light p empty insert element",
+        |doc, nodes| {
+            let child = create(doc, "span");
+            doc.append_child(nodes.light_p_empty, child);
+            nodes.light_p_inserted = Some(child);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "light p empty remove element",
+        |doc, nodes| {
+            let child = nodes.light_p_inserted.take().expect("light p child");
+            doc.remove_node(child);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow p empty text to x",
+        |doc, nodes| {
+            assert!(doc.set_text(nodes.shadow_p_empty_text, "x"));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow p empty text to empty",
+        |doc, nodes| {
+            assert!(doc.set_text(nodes.shadow_p_empty_text, ""));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow p not empty text to empty",
+        |doc, nodes| {
+            assert!(doc.set_text(nodes.shadow_p_text_text, ""));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow p not empty text to x",
+        |doc, nodes| {
+            assert!(doc.set_text(nodes.shadow_p_text_text, "x"));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow p empty insert element",
+        |doc, nodes| {
+            let child = create(doc, "span");
+            doc.append_child(nodes.shadow_p_empty, child);
+            nodes.shadow_p_inserted = Some(child);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow p empty remove element",
+        |doc, nodes| {
+            let child = nodes.shadow_p_inserted.take().expect("shadow p child");
+            doc.remove_node(child);
+        },
+    );
+}
+
+const LIGHT_SHEET: &str = ".a + .a { color: rgb(1, 2, 3) } \
+    .a ~ .a { background-color: rgb(4, 5, 6) } \
+    .a:nth-child(2n) { color: rgb(10, 20, 30) } \
+    .a:hover + .a { color: rgb(40, 50, 60) } \
+    .a:active + .a { color: rgb(70, 80, 90) } \
+    .a:focus-within + .a { color: rgb(100, 110, 120) } \
+    [dir=auto]:dir(rtl) + .dir-after { color: rgb(130, 140, 150) } \
+    select:valid + .sel-after { color: rgb(160, 170, 180) } \
+    select:invalid + .sel-after { color: rgb(190, 200, 210) } \
+    textarea:valid + .ta-after { color: rgb(220, 230, 240) } \
+    textarea:invalid + .ta-after { color: rgb(250, 10, 20) } \
+    textarea:placeholder-shown + .ta-after { background-color: rgb(30, 40, 50) } \
+    .styled { color: rgb(60, 70, 80) } \
+    .cell[data-k] { background-color: rgb(90, 100, 110) }";
+
+struct LightNodes {
+    list: NodeId,
+    rows: Vec<NodeId>,
+    cells: Vec<NodeId>,
+    select: NodeId,
+    options: Vec<NodeId>,
+    textarea: NodeId,
+    textarea_text: NodeId,
+    dir_text: NodeId,
+    extra: Option<NodeId>,
+    new_row: Option<NodeId>,
+}
+
+fn build_light_doc() -> (Document, LightNodes) {
+    let mut rows = String::new();
+    for index in 0..30 {
+        let text = if index == 0 { "deep" } else { "r" };
+        rows.push_str(&format!(
+            "<div class=a><span class=cell>{text}</span></div>"
+        ));
+    }
+    let html = format!(
+        "<!doctype html><body><div id=list>{rows}</div>\
+         <select id=sel required><option id=opt1 selected>a</option><option id=opt2>b</option></select>\
+         <div class=sel-after></div>\
+         <textarea id=ta required placeholder=p>initial</textarea>\
+         <div class=ta-after></div>\
+         <div id=dirbox dir=auto><span id=dirspan>abc</span></div>\
+         <div class=dir-after></div></body>"
+    );
+    let mut doc = Document::from_html(&html);
+    doc.add_author_stylesheet(LIGHT_SHEET);
+    let list = doc.get_element_by_id("list").expect("list");
+    let rows = doc
+        .query_selector_all(doc.root(), "#list > .a")
+        .expect("valid selector");
+    let cells = doc
+        .query_selector_all(doc.root(), "#list > .a > .cell")
+        .expect("valid selector");
+    let select = doc.get_element_by_id("sel").expect("select");
+    let options = doc
+        .query_selector_all(doc.root(), "#sel > option")
+        .expect("valid selector");
+    let textarea = doc.get_element_by_id("ta").expect("textarea");
+    let textarea_text = direct_text_child(&doc, textarea).expect("textarea text");
+    let dirspan = doc.get_element_by_id("dirspan").expect("dirspan");
+    let dir_text = direct_text_child(&doc, dirspan).expect("dir text");
+    let nodes = LightNodes {
+        list,
+        rows,
+        cells,
+        select,
+        options,
+        textarea,
+        textarea_text,
+        dir_text,
+        extra: None,
+        new_row: None,
+    };
+    (doc, nodes)
+}
+
+const HAS_SHEET: &str = ".box:has(.flag) + .after { color: rgb(255, 0, 0) } \
+    .box:has(> .item:hover) ~ .after { background-color: rgb(0, 255, 0) }";
+
+struct HasNodes {
+    box_node: NodeId,
+    flag: NodeId,
+    item: NodeId,
+    extra_flag: Option<NodeId>,
+}
+
+fn build_has_doc() -> (Document, HasNodes) {
+    let mut doc = Document::from_html(
+        "<!doctype html><body><div class=box><span class=flag></span>\
+         <div class=item>x</div></div><div class=after>after</div></body>",
+    );
+    doc.add_author_stylesheet(HAS_SHEET);
+    let box_node = doc
+        .query_selector(doc.root(), ".box")
+        .expect("valid selector")
+        .expect("box");
+    let flag = doc
+        .query_selector(doc.root(), ".flag")
+        .expect("valid selector")
+        .expect("flag");
+    let item = doc
+        .query_selector(doc.root(), ".item")
+        .expect("valid selector")
+        .expect("item");
+    (
+        doc,
+        HasNodes {
+            box_node,
+            flag,
+            item,
+            extra_flag: None,
+        },
+    )
+}
+
+const SHADOW_LIGHT_SHEET: &str = ".host-wrap + .light-after { color: rgb(1, 2, 3) } \
+    .a + .b { color: rgb(4, 5, 6) } \
+    .a ~ .b { background-color: rgb(7, 8, 9) }";
+
+const SHADOW_SHEET: &str = ".s-a + .s-b { color: rgb(255, 0, 0) } \
+    .s-a ~ .s-c { background-color: rgb(0, 255, 0) } \
+    .s-row:nth-child(odd) { color: rgb(0, 0, 255) } \
+    .s-item:hover + .s-after { color: rgb(255, 255, 0) } \
+    :host(.on) .s-b { color: rgb(0, 255, 255) } \
+    ::slotted(.pick) { color: rgb(255, 0, 255) } \
+    ::slotted(.a) { background-color: rgb(128, 128, 0) }";
+
+const SHADOW_HAS_SHEET: &str = ".a:has(.x) + .b { color: rgb(10, 20, 30) } \
+    .a:has(.x) ~ .b { background-color: rgb(40, 50, 60) } \
+    .s-wrap:has(.s-flag) + .s-after { color: rgb(70, 80, 90) }";
+
+struct ShadowNodes {
+    host: NodeId,
+    shadow: NodeId,
+    s_a: NodeId,
+    s_b: NodeId,
+    s_rows: Vec<NodeId>,
+    s_item_inner: NodeId,
+    s_wrap: NodeId,
+    s_flag: NodeId,
+    x: NodeId,
+    slot_a: NodeId,
+    slot_b: NodeId,
+    slot_c: NodeId,
+    inserted: Option<NodeId>,
+    inserted_row: Option<NodeId>,
+    inserted_flag: Option<NodeId>,
+}
+
+fn build_shadow_doc() -> (Document, ShadowNodes) {
+    let mut doc = Document::from_html(
+        "<!doctype html><body><div id=host class=\"host-wrap a\">\
+         <span id=slot-a class=\"a pick\">A</span>\
+         <span id=slot-b class=\"b pick\">B</span>\
+         <span id=slot-c class=c>C</span></div>\
+         <div class=light-after>after</div></body>",
+    );
+    doc.add_author_stylesheet(SHADOW_LIGHT_SHEET);
+    let host = doc.get_element_by_id("host").expect("host");
+    let shadow = doc
+        .attach_shadow(host, ShadowRootMode::Open)
+        .expect("shadow root");
+    let s_a = create_with_attrs(
+        &mut doc,
+        "div",
+        &[("class".to_string(), "a s-a".to_string())],
+    );
+    let x = create_with_attrs(&mut doc, "span", &[("class".to_string(), "x".to_string())]);
+    doc.append_child(s_a, x);
+    doc.append_child(shadow, s_a);
+    let s_b = create_with_attrs(
+        &mut doc,
+        "div",
+        &[("class".to_string(), "b s-b".to_string())],
+    );
+    doc.append_child(shadow, s_b);
+    let s_c = create_with_attrs(&mut doc, "div", &[("class".to_string(), "s-c".to_string())]);
+    doc.append_child(shadow, s_c);
+    let s_list = create_with_attrs(
+        &mut doc,
+        "div",
+        &[("class".to_string(), "s-list".to_string())],
+    );
+    doc.append_child(shadow, s_list);
+    let mut s_rows = Vec::new();
+    for _ in 0..5 {
+        let row = create_with_attrs(
+            &mut doc,
+            "div",
+            &[("class".to_string(), "s-row".to_string())],
+        );
+        doc.append_child(s_list, row);
+        s_rows.push(row);
+    }
+    let s_item = create_with_attrs(
+        &mut doc,
+        "div",
+        &[("class".to_string(), "s-item".to_string())],
+    );
+    let s_item_inner = create(&mut doc, "span");
+    doc.append_child(s_item, s_item_inner);
+    doc.append_child(shadow, s_item);
+    let s_after_item = create_with_attrs(
+        &mut doc,
+        "div",
+        &[("class".to_string(), "s-after".to_string())],
+    );
+    doc.append_child(shadow, s_after_item);
+    let s_wrap = create_with_attrs(
+        &mut doc,
+        "div",
+        &[("class".to_string(), "s-wrap".to_string())],
+    );
+    let s_flag = create_with_attrs(
+        &mut doc,
+        "span",
+        &[("class".to_string(), "s-flag".to_string())],
+    );
+    doc.append_child(s_wrap, s_flag);
+    doc.append_child(shadow, s_wrap);
+    let s_after_wrap = create_with_attrs(
+        &mut doc,
+        "div",
+        &[("class".to_string(), "s-after".to_string())],
+    );
+    doc.append_child(shadow, s_after_wrap);
+    let slot = create(&mut doc, "slot");
+    doc.append_child(shadow, slot);
+    doc.add_shadow_stylesheet(shadow, SHADOW_SHEET);
+    let slot_a = doc.get_element_by_id("slot-a").expect("slot-a");
+    let slot_b = doc.get_element_by_id("slot-b").expect("slot-b");
+    let slot_c = doc.get_element_by_id("slot-c").expect("slot-c");
+    let nodes = ShadowNodes {
+        host,
+        shadow,
+        s_a,
+        s_b,
+        s_rows,
+        s_item_inner,
+        s_wrap,
+        s_flag,
+        x,
+        slot_a,
+        slot_b,
+        slot_c,
+        inserted: None,
+        inserted_row: None,
+        inserted_flag: None,
+    };
+    (doc, nodes)
+}
+
+#[test]
+fn narrowed_ancestor_sibling_edits_match_fresh_restyle() {
+    let (doc, mut nodes) = build_light_doc();
+    let (twin, mut twin_nodes) = build_light_doc();
+    let mut parity = Parity {
+        doc,
+        twin,
+        sheet: LIGHT_SHEET,
+        changes: Vec::new(),
+    };
+    parity.doc.resolve_styles();
+    parity.twin.full_restyle_needed = true;
+    parity.twin.resolve_styles();
+    parity.initial();
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "cell add styled class",
+        |doc, nodes| {
+            set_attr(doc, nodes.cells[0], "class", "cell styled");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "cell remove styled class",
+        |doc, nodes| {
+            set_attr(doc, nodes.cells[0], "class", "cell");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "cell add data-k",
+        |doc, nodes| {
+            set_attr(doc, nodes.cells[0], "data-k", "1");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "cell remove data-k",
+        |doc, nodes| {
+            remove_attr(doc, nodes.cells[0], "data-k");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "insert unstyled descendant",
+        |doc, nodes| {
+            let child = create(doc, "span");
+            doc.append_child(nodes.rows[0], child);
+            nodes.extra = Some(child);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "new descendant add styled class",
+        |doc, nodes| {
+            let child = nodes.extra.expect("extra");
+            set_attr(doc, child, "class", "styled");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "new descendant remove class",
+        |doc, nodes| {
+            let child = nodes.extra.expect("extra");
+            remove_attr(doc, child, "class");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "remove unstyled descendant",
+        |doc, nodes| {
+            let child = nodes.extra.take().expect("extra");
+            doc.remove_node(child);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "hover deep child",
+        |doc, nodes| {
+            doc.set_hover_node(Some(nodes.cells[0]));
+        },
+    );
+    parity.edit(&mut nodes, &mut twin_nodes, "clear hover", |doc, _| {
+        doc.clear_hover();
+    });
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "active deep child",
+        |doc, nodes| {
+            doc.set_active_node(Some(nodes.cells[0]));
+        },
+    );
+    parity.edit(&mut nodes, &mut twin_nodes, "clear active", |doc, _| {
+        doc.set_active_node(None::<NodeId>);
+    });
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "focus deep child",
+        |doc, nodes| {
+            doc.set_focus_to(nodes.cells[0]);
+        },
+    );
+    parity.edit(&mut nodes, &mut twin_nodes, "clear focus", |doc, _| {
+        doc.clear_focus();
+    });
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "dir text to rtl",
+        |doc, nodes| {
+            assert!(doc.set_text(nodes.dir_text, "\u{05d0}"));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "dir text to ltr",
+        |doc, nodes| {
+            assert!(doc.set_text(nodes.dir_text, "abc"));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "select opt2 selected",
+        |doc, nodes| {
+            set_attr(doc, nodes.options[1], "selected", "");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "select opt2 unselected",
+        |doc, nodes| {
+            remove_attr(doc, nodes.options[1], "selected");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "select disable opt1",
+        |doc, nodes| {
+            set_attr(doc, nodes.options[0], "disabled", "");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "select enable opt1",
+        |doc, nodes| {
+            remove_attr(doc, nodes.options[0], "disabled");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "select remove opt2",
+        |doc, nodes| {
+            let option = nodes.options.pop().expect("option");
+            doc.remove_node(option);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "select remove opt1",
+        |doc, nodes| {
+            let option = nodes.options.pop().expect("option");
+            doc.remove_node(option);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "select insert option",
+        |doc, nodes| {
+            let option = create(doc, "option");
+            let text = doc.create_text("n");
+            doc.append_child(option, text);
+            doc.append_child(nodes.select, option);
+            nodes.options.push(option);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "select new option selected",
+        |doc, nodes| {
+            let option = *nodes.options.last().expect("option");
+            set_attr(doc, option, "selected", "");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "textarea text empty",
+        |doc, nodes| {
+            assert!(doc.set_text(nodes.textarea_text, ""));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "textarea text initial",
+        |doc, nodes| {
+            assert!(doc.set_text(nodes.textarea_text, "initial"));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "textarea value empty",
+        |doc, nodes| {
+            assert!(doc.set_text_input_value(nodes.textarea, ""));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "textarea value hi",
+        |doc, nodes| {
+            assert!(doc.set_text_input_value(nodes.textarea, "hi"));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "textarea value empty again",
+        |doc, nodes| {
+            assert!(doc.set_text_input_value(nodes.textarea, ""));
+        },
+    );
+    parity.edit(&mut nodes, &mut twin_nodes, "insert row", |doc, nodes| {
+        let row = create_with_attrs(doc, "div", &[("class".to_string(), "a".to_string())]);
+        let cell = create_with_attrs(doc, "span", &[("class".to_string(), "cell".to_string())]);
+        let text = doc.create_text("new");
+        doc.append_child(cell, text);
+        doc.append_child(row, cell);
+        doc.append_child(nodes.list, row);
+        nodes.new_row = Some(row);
+    });
+    parity.edit(&mut nodes, &mut twin_nodes, "remove row", |doc, nodes| {
+        let row = nodes.new_row.take().expect("new row");
+        doc.remove_node(row);
+    });
+
+    let (doc, mut nodes) = build_has_doc();
+    let (twin, mut twin_nodes) = build_has_doc();
+    let mut parity = Parity {
+        doc,
+        twin,
+        sheet: HAS_SHEET,
+        changes: Vec::new(),
+    };
+    parity.doc.resolve_styles();
+    parity.twin.full_restyle_needed = true;
+    parity.twin.resolve_styles();
+    parity.initial();
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "has flag remove class",
+        |doc, nodes| {
+            remove_attr(doc, nodes.flag, "class");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "has flag add class",
+        |doc, nodes| {
+            set_attr(doc, nodes.flag, "class", "flag");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "has hover item",
+        |doc, nodes| {
+            doc.set_hover_node(Some(nodes.item));
+        },
+    );
+    parity.edit(&mut nodes, &mut twin_nodes, "has clear hover", |doc, _| {
+        doc.clear_hover();
+    });
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "has insert flag element",
+        |doc, nodes| {
+            let flag = create_with_attrs(doc, "span", &[("class".to_string(), "flag".to_string())]);
+            doc.append_child(nodes.box_node, flag);
+            nodes.extra_flag = Some(flag);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "has remove flag element",
+        |doc, nodes| {
+            let flag = nodes.extra_flag.take().expect("extra flag");
+            doc.remove_node(flag);
+        },
+    );
+
+    let (doc, mut nodes) = build_shadow_doc();
+    let (twin, mut twin_nodes) = build_shadow_doc();
+    let mut parity = Parity {
+        doc,
+        twin,
+        sheet: SHADOW_SHEET,
+        changes: Vec::new(),
+    };
+    parity.doc.resolve_styles();
+    parity.twin.full_restyle_needed = true;
+    parity.twin.resolve_styles();
+    parity.initial();
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow s-a remove class",
+        |doc, nodes| {
+            set_attr(doc, nodes.s_a, "class", "a");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow s-a add class",
+        |doc, nodes| {
+            set_attr(doc, nodes.s_a, "class", "a s-a");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow insert row",
+        |doc, nodes| {
+            let row = create_with_attrs(doc, "div", &[("class".to_string(), "s-row".to_string())]);
+            assert!(doc.insert_before(nodes.s_rows[0], row));
+            nodes.inserted_row = Some(row);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow remove row",
+        |doc, nodes| {
+            let row = nodes.inserted_row.take().expect("row");
+            doc.remove_node(row);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow insert s-a before s-b",
+        |doc, nodes| {
+            let s_a = create_with_attrs(doc, "div", &[("class".to_string(), "a s-a".to_string())]);
+            assert!(doc.insert_before(nodes.s_b, s_a));
+            nodes.inserted = Some(s_a);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow remove inserted s-a",
+        |doc, nodes| {
+            let s_a = nodes.inserted.take().expect("s-a");
+            doc.remove_node(s_a);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "slot b remove class",
+        |doc, nodes| {
+            set_attr(doc, nodes.slot_b, "class", "pick");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "slot b add class",
+        |doc, nodes| {
+            set_attr(doc, nodes.slot_b, "class", "b pick");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "slot a remove class",
+        |doc, nodes| {
+            set_attr(doc, nodes.slot_a, "class", "pick");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "slot a add class",
+        |doc, nodes| {
+            set_attr(doc, nodes.slot_a, "class", "a pick");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "slot a remove pick",
+        |doc, nodes| {
+            set_attr(doc, nodes.slot_a, "class", "a");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "slot a add pick",
+        |doc, nodes| {
+            set_attr(doc, nodes.slot_a, "class", "a pick");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "slot c add a class",
+        |doc, nodes| {
+            set_attr(doc, nodes.slot_c, "class", "c a");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "slot c remove a class",
+        |doc, nodes| {
+            set_attr(doc, nodes.slot_c, "class", "c");
+        },
+    );
+    parity.edit(&mut nodes, &mut twin_nodes, "host add on", |doc, nodes| {
+        set_attr(doc, nodes.host, "class", "host-wrap a on");
+    });
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "host remove on",
+        |doc, nodes| {
+            set_attr(doc, nodes.host, "class", "host-wrap a");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "host remove host-wrap",
+        |doc, nodes| {
+            set_attr(doc, nodes.host, "class", "a");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "host add host-wrap",
+        |doc, nodes| {
+            set_attr(doc, nodes.host, "class", "host-wrap a");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow hover inner",
+        |doc, nodes| {
+            doc.set_hover_node(Some(nodes.s_item_inner));
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow clear hover",
+        |doc, _| {
+            doc.clear_hover();
+        },
+    );
+    parity
+        .doc
+        .add_shadow_stylesheet(nodes.shadow, SHADOW_HAS_SHEET);
+    parity
+        .twin
+        .add_shadow_stylesheet(twin_nodes.shadow, SHADOW_HAS_SHEET);
+    parity.sheet = SHADOW_HAS_SHEET;
+    parity.changes.push("shadow add has sheet".to_string());
+    parity.doc.request_full_restyle();
+    parity.twin.full_restyle_needed = true;
+    parity.doc.resolve_styles();
+    parity.twin.resolve_styles();
+    if let Err(error) = compare_documents(
+        &parity.doc,
+        &parity.twin,
+        0,
+        SHADOW_HAS_SHEET,
+        &parity.changes,
+    ) {
+        panic!("shadow add has sheet: {error}");
+    }
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow x remove class",
+        |doc, nodes| {
+            remove_attr(doc, nodes.x, "class");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow x add class",
+        |doc, nodes| {
+            set_attr(doc, nodes.x, "class", "x");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow s-a remove a class",
+        |doc, nodes| {
+            set_attr(doc, nodes.s_a, "class", "s-a");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow s-a add a class",
+        |doc, nodes| {
+            set_attr(doc, nodes.s_a, "class", "a s-a");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow s-flag remove class",
+        |doc, nodes| {
+            remove_attr(doc, nodes.s_flag, "class");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow s-flag add class",
+        |doc, nodes| {
+            set_attr(doc, nodes.s_flag, "class", "s-flag");
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow insert s-flag element",
+        |doc, nodes| {
+            let flag =
+                create_with_attrs(doc, "span", &[("class".to_string(), "s-flag".to_string())]);
+            doc.append_child(nodes.s_wrap, flag);
+            nodes.inserted_flag = Some(flag);
+        },
+    );
+    parity.edit(
+        &mut nodes,
+        &mut twin_nodes,
+        "shadow remove s-flag element",
+        |doc, nodes| {
+            let flag = nodes.inserted_flag.take().expect("flag");
+            doc.remove_node(flag);
+        },
+    );
+}

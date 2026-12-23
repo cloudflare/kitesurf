@@ -22,6 +22,7 @@ interface Entry {
   bytes: Uint8Array;
   connectionId: string;
   targetId: string;
+  pageOrigin: string;
 }
 
 interface Owner {
@@ -59,8 +60,9 @@ export function putAuthorFont(
   bytes: Uint8Array,
   connectionId: string,
   targetId: string,
+  pageOrigin = "",
 ): bigint | null {
-  return put(bytes, "font", connectionId, targetId);
+  return put(bytes, "font", connectionId, targetId, pageOrigin);
 }
 
 function put(
@@ -68,12 +70,13 @@ function put(
   kind: ResourceKind,
   connectionId: string,
   targetId: string,
+  pageOrigin = "",
 ): bigint | null {
   if (bytes.byteLength === 0 || bytes.byteLength > MAX_ENTRY_BYTES) return null;
   const key = mintKey();
   const id = key.toString();
   const charge = chargeOf(bytes);
-  stores[kind].set(id, { bytes, connectionId, targetId });
+  stores[kind].set(id, { bytes, connectionId, targetId, pageOrigin });
   let owner = owners[kind].get(connectionId);
   if (!owner) {
     owner = { bytes: 0, ids: new Set() };
@@ -163,6 +166,29 @@ export function getImageBytes(key: bigint, connectionId: string): Uint8Array | n
 
 export function getFontBytes(key: bigint, connectionId: string): Uint8Array | null {
   return get(key, "font", connectionId);
+}
+
+export function getFontBytesForPage(
+  key: bigint,
+  connectionId: string,
+  targetId: string,
+  pageOrigin: string,
+): Uint8Array | null {
+  if (!connectionId || !targetId || !pageOrigin || pageOrigin === "null") return null;
+  const id = key.toString();
+  const entry = stores.font.get(id);
+  if (
+    !entry ||
+    entry.connectionId !== connectionId ||
+    entry.targetId !== targetId ||
+    entry.pageOrigin !== pageOrigin
+  ) {
+    return null;
+  }
+  const owner = owners.font.get(connectionId);
+  owner?.ids.delete(id);
+  owner?.ids.add(id);
+  return entry.bytes;
 }
 
 function get(key: bigint, kind: ResourceKind, connectionId: string): Uint8Array | null {

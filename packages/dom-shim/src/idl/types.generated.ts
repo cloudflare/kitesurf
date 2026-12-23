@@ -805,7 +805,7 @@ export interface Document extends Node {
   // readonly all: HTMLAllCollection;
   // elementFromPoint(x: number, y: number): Element | null;
   // elementsFromPoint(x: number, y: number): Array<Element>;
-  // caretPositionFromPoint(x: number, y: number, options?: CaretPositionFromPointOptions): CaretPosition | null;
+  caretPositionFromPoint(x: number, y: number, options?: CaretPositionFromPointOptions): CaretPosition | null;
   readonly scrollingElement: Element | null;
   getSelection(): Selection | null;
   readonly fullscreenEnabled: boolean;
@@ -1138,17 +1138,17 @@ export interface Element extends Node {
   // ariaNotify(announcement: string, options?: AriaNotificationOptions): void;
 }
 export interface ElementInternals {
-  // readonly shadowRoot: ShadowRoot | null;
-  // setFormValue(value: (File | string | FormData) | null, state?: (File | string | FormData) | null): void;
-  // readonly form: HTMLFormElement | null;
-  // setValidity(flags?: ValidityStateFlags, message?: string, anchor?: HTMLElement): void;
-  // readonly willValidate: boolean;
-  // readonly validity: ValidityState;
-  // readonly validationMessage: string;
-  // checkValidity(): boolean;
-  // reportValidity(): boolean;
-  // readonly labels: NodeList;
-  // readonly states: CustomStateSet;
+  readonly shadowRoot: ShadowRoot | null;
+  setFormValue(value: (File | string | FormData) | null, state?: (File | string | FormData) | null): void;
+  readonly form: HTMLFormElement | null;
+  setValidity(flags?: ValidityStateFlags, message?: string, anchor?: HTMLElement): void;
+  readonly willValidate: boolean;
+  readonly validity: ValidityState;
+  readonly validationMessage: string;
+  checkValidity(): boolean;
+  reportValidity(): boolean;
+  readonly labels: NodeList;
+  readonly states: CustomStateSet;
   // role: string | null;
   // ariaActiveDescendantElement: Element | null;
   // ariaAtomic: string | null;

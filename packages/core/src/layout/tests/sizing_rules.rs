@@ -16,7 +16,7 @@ fn assert_boxes(html: &str, want: &str) {
     assert_page(&format!("{STYLE}{html}"), want);
 }
 
-fn assert_page(page: &str, want: &str) {
+pub(super) fn assert_page(page: &str, want: &str) {
     let dom = DomHandle::new(page, "https://example.com/");
     dom.set_viewport(800, 600);
     dom.resolve_layout();

@@ -10,9 +10,9 @@ import { setContent } from "./set-content";
 
 // SHA-256 values captured from the unbanded renderer (PNG hashes reflect the fast PNG encoder).
 const UNBANDED_RENDERER_HASHES = {
-  viewportPng: "2005c367638d5082fc41c29f304bd24ce68c7538377941e110907b6477d8fa4a",
-  viewportJpeg: "645a57555b8d76990b63e8fc3f4ae28c71d8d07f23e6499e329e3a553f7f3188",
-  tallClipPng: "7366af85fb105926893a6fcf8aaad50c548a2d99a8eadf181a9af23522aa2d5d",
+  viewportPng: "499821361b21e10aec05665d4db4fad50cb63587a18e84fee99b638869938676",
+  viewportJpeg: "a4ace3c850737d3dc488c26d8de2d356fb1414f6ba8d313a55582a9033d4f663",
+  tallClipPng: "3bb506b989a16d35964bfc0d4aeab4ed183b25fff033ab33f50bdd652bad5e4e",
 } as const;
 
 const VIEWPORT = { width: 1280, height: 720 };

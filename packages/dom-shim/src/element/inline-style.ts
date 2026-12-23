@@ -8,8 +8,9 @@
 import type { DomHandle } from "../../../core/pkg/kitesurf_core";
 import { ksInternals } from "../internals.js";
 import { recordAttributeMutation, wantsOldAttributeValues } from "../mutations/observer.js";
-import { bumpMutationSeq } from "../mutations/seq.js";
+import { bumpMutationSeq, registerInlineStyleInvalidator } from "../mutations/seq.js";
 import { nodeHandle } from "../node-base.js";
+import { tablesByNodeId } from "../registries.js";
 import { cdpMutations, dom } from "../state.js";
 import { EditableStyle, IN_STYLE_RULE, type StyleDeclaration } from "../style-declaration.js";
 import { cssPropToCamel } from "../util/strings.js";
@@ -17,6 +18,99 @@ import type { Element } from "./element.js";
 import { exactAttributeValue, forgetExactAttribute } from "./exact-attributes.js";
 
 const styles = new WeakMap<Element, StyleDeclaration>();
+
+// Bounds the shared read cache so large pages stay near the base per-element footprint.
+const MAX_CACHED_STYLES = 256;
+const MAX_CACHED_PROPS = 64;
+
+interface StyleReadEntry {
+  firstProp: string;
+  firstValue: string;
+  more: Map<string, string> | null;
+}
+
+const styleReadCache = new Map<number, StyleReadEntry>();
+let cachedDom: DomHandle | null = null;
+let lastStyleId = -1;
+let lastStyleEntry: StyleReadEntry | null = null;
+
+function clearStyleReadCache(): void {
+  styleReadCache.clear();
+  lastStyleId = -1;
+  lastStyleEntry = null;
+}
+
+function invalidateStyleNode(id: number): void {
+  if (id < 0) {
+    clearStyleReadCache();
+    return;
+  }
+  styleReadCache.delete(id);
+  if (lastStyleId === id) {
+    lastStyleId = -1;
+    lastStyleEntry = null;
+  }
+}
+
+registerInlineStyleInvalidator(invalidateStyleNode);
+tablesByNodeId.push({ delete: invalidateStyleNode });
+
+function readCachedValue(entry: StyleReadEntry, name: string): string | undefined {
+  if (entry.firstProp === name) return entry.firstValue;
+  return entry.more?.get(name);
+}
+
+function storeCachedValue(entry: StyleReadEntry, name: string, value: string): void {
+  let more = entry.more;
+  if (!more) {
+    more = new Map();
+    entry.more = more;
+  } else if (more.size >= MAX_CACHED_PROPS) {
+    more.clear();
+  }
+  more.set(name, value);
+}
+
+function readStyleValue(element: Element, name: string): string {
+  const handle = nodeHandle(element);
+  const id = element._id;
+  if (handle !== dom || id < 0) return handle.inlineStyleValue(id, name);
+  if (cachedDom !== dom) {
+    clearStyleReadCache();
+    cachedDom = dom;
+  }
+  let entry: StyleReadEntry | undefined;
+  if (id === lastStyleId && lastStyleEntry !== null) {
+    entry = lastStyleEntry;
+  } else {
+    entry = styleReadCache.get(id);
+    if (entry !== undefined) {
+      if (styleReadCache.size >= MAX_CACHED_STYLES) {
+        styleReadCache.delete(id);
+        styleReadCache.set(id, entry);
+      }
+      lastStyleId = id;
+      lastStyleEntry = entry;
+    }
+  }
+  if (entry !== undefined) {
+    const cached = readCachedValue(entry, name);
+    if (cached !== undefined) return cached;
+    const value = handle.inlineStyleValue(id, name);
+    storeCachedValue(entry, name, value);
+    return value;
+  }
+  const value = handle.inlineStyleValue(id, name);
+  if (styleReadCache.size >= MAX_CACHED_STYLES) {
+    const oldest = styleReadCache.keys().next().value;
+    if (oldest !== undefined) styleReadCache.delete(oldest);
+  }
+  const created: StyleReadEntry = { firstProp: name, firstValue: value, more: null };
+  styleReadCache.set(id, created);
+  lastStyleId = id;
+  lastStyleEntry = created;
+  return value;
+}
 
 // The same object for each read, as scripts keep it and put their own properties on it.
 // https://drafts.csswg.org/cssom/#dom-elementcssinlinestyle-style
@@ -90,7 +184,7 @@ class InlineStyle extends EditableStyle {
     return nodeHandle(this.#element).inlineStyleItem(this.#element._id, index);
   }
   getPropertyValue(property: unknown): string {
-    return nodeHandle(this.#element).inlineStyleValue(this.#element._id, String(property));
+    return readStyleValue(this.#element, String(property));
   }
   getPropertyPriority(property: unknown): string {
     const handle = nodeHandle(this.#element);
@@ -125,24 +219,31 @@ class InlineStyle extends EditableStyle {
     return null;
   }
 
-  // The declared properties are keys of the object, for scripts that copy or list a style. What the
-  // page put there comes after them.
+  // The declared properties are keys of the object, for scripts that copy or list a style.
   ownKeys(target: StyleDeclaration): Array<string | symbol> {
     const keys = new Set<string | symbol>();
-    for (let i = 0; i < this.length(); i++) keys.add(cssPropToCamel(this.item(i)));
+    const count = this.length();
+    for (let i = 0; i < count; i++) keys.add(cssPropToCamel(this.item(i)));
     for (const key of Reflect.ownKeys(target)) keys.add(key);
     return Array.from(keys);
   }
+  // Query the property directly instead of scanning item(i): descriptor lookups run on reads.
   getOwnPropertyDescriptor(
     target: StyleDeclaration,
     prop: string | symbol,
   ): PropertyDescriptor | undefined {
     const name = this.cssName(target, prop);
-    for (let i = 0; name !== null && i < this.length(); i++) {
-      if (this.item(i) !== name) continue;
-      const value = this.getPropertyValue(name);
-      return { value, writable: true, enumerable: true, configurable: true };
+    if (name === null) return Reflect.getOwnPropertyDescriptor(target, prop);
+    const value = this.getPropertyValue(name);
+    if (value !== "") return { value, writable: true, enumerable: true, configurable: true };
+    if (name.startsWith("--")) {
+      const count = this.length();
+      for (let i = 0; i < count; i++) {
+        if (this.item(i) === name) {
+          return { value, writable: true, enumerable: true, configurable: true };
+        }
+      }
     }
-    return Reflect.getOwnPropertyDescriptor(target, prop);
+    return undefined;
   }
 }

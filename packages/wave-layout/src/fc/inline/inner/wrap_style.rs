@@ -61,6 +61,12 @@ pub(super) fn apply(
     }
 }
 
+/// The least number of words in lines that are changed for the sake of the last one.
+const MIN_PRETTY_WORDS: usize = 4;
+
+/// A last line of one short word is as bad as this much more of squared free space.
+const ORPHAN_COST: f32 = 50_000.0;
+
 /// The items at which the lines have to end so that the last one is not a single word: the breaks
 /// that leave the least room in the last lines. `None` if it has more words or cannot get them.
 fn ends_without_orphan(input: PlanInput<'_>, plans: &[Plan]) -> Option<Vec<usize>> {
@@ -73,11 +79,27 @@ fn ends_without_orphan(input: PlanInput<'_>, plans: &[Plan]) -> Option<Vec<usize
         let before = input.items.get(plans[last].start..stop.item);
         !before.is_some_and(|items| items.iter().any(Item::visible))
     });
-    if first == last || !is_orphan {
+    if first == last || !is_orphan || stops.len() <= MIN_PRETTY_WORDS {
         return None;
     }
     let room = |line: usize| input.inline - plans[first + line].indent + FIT_SLACK;
     let lines = last - first;
+    let word = stops[stops.len() - 1].width_from(&stops[stops.len() - 2]);
+    if word * 3.0 >= room(lines) - FIT_SLACK {
+        return None;
+    }
+    // What the lines cost as they are.
+    let mut cost_now = 0.0;
+    let mut start = 0;
+    for line in 0..lines {
+        let line_end = plans[first + line].end;
+        let at = stops
+            .partition_point(|stop| stop.item < line_end)
+            .min(stops.len() - 1);
+        let left = room(line) - stops[at].width_from(&stops[start]);
+        cost_now += left * left;
+        start = at;
+    }
     // The least cost of the lines before each stop, and the stop where the last of them starts.
     let mut costs = vec![f32::INFINITY; stops.len()];
     costs[0] = 0.0;
@@ -108,7 +130,7 @@ fn ends_without_orphan(input: PlanInput<'_>, plans: &[Plan]) -> Option<Vec<usize
     let fits = |at: &usize| whole.width_from(&stops[*at]) <= room(lines);
     let candidates = (0..stops.len().saturating_sub(2)).filter(fits);
     let mut at = candidates.min_by(|&a, &b| costs[a].total_cmp(&costs[b]))?;
-    if !costs[at].is_finite() {
+    if !costs[at].is_finite() || costs[at] > cost_now + ORPHAN_COST {
         return None;
     }
     let mut ends: Vec<usize> = plans.iter().map(|plan| plan.end).collect();

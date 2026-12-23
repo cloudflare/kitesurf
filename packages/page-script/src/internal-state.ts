@@ -332,6 +332,7 @@ export interface KitesurfInternals {
   // Report a style change that no DOM mutation caused, such as a moved `:target`: cached
   // computed styles are dropped, waiting frame loops wake and transition events are watched.
   noteStyleChange?: () => void;
+  noteFormChange?: () => void;
 
   // Installed by page-script for the wasm core (core/src/js/internals.rs). Close a small V8
   // function over a boa trampoline shim and its pin handle(s), so a crossing costs no closure.

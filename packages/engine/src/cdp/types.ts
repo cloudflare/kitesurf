@@ -359,6 +359,7 @@ export interface TargetState {
   docCspReportOnly?: string | null;
   docCharset?: string | null;
   docContentType?: string | null;
+  docDefaultStyle?: string | null;
   // Whether the committed document's COOP/COEP headers make it cross-origin isolated. Reset on
   // every new navigation.
   crossOriginIsolated?: boolean;

@@ -6,6 +6,26 @@
 
 use crate::DomHandle;
 
+#[test]
+fn a_meter_does_not_lay_out_its_children() {
+    for tag in ["meter", "progress"] {
+        let dom = DomHandle::new(
+            &format!(
+                "<!DOCTYPE html><div><{tag} style='display:block;height:auto'>\
+                 <b style='display:block;height:50px'>text</b></{tag}></div>"
+            ),
+            "https://test.example/",
+        );
+        dom.set_viewport(800, 600);
+        dom.resolve_layout();
+        for selector in ["b", "div"] {
+            let id = dom.query_selector(selector).expect("valid selector");
+            let height = dom.test_get_inline_aware_rect(id as u32).3;
+            assert_eq!(height, 0.0, "{selector} around or in a {tag}");
+        }
+    }
+}
+
 fn document(html: &str) -> DomHandle {
     let dom = DomHandle::new(
         &format!("<!DOCTYPE html><body style='margin:0'>{html}"),

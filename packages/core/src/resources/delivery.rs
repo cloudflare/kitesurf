@@ -272,6 +272,17 @@ impl DomHandle {
         }
     }
 
+    #[wasm_bindgen(js_name = "loadDeferredLazyImages")]
+    pub fn load_deferred_lazy_images(&self) -> u32 {
+        match self.doc.try_borrow_mut() {
+            Ok(mut d) => {
+                d.load_all_deferred_lazy_images();
+                d.pending_images_count() as u32
+            }
+            Err(_) => 0,
+        }
+    }
+
     #[wasm_bindgen(js_name = "pendingImagesCount")]
     pub fn pending_images_count(&self) -> u32 {
         match self.doc.try_borrow() {

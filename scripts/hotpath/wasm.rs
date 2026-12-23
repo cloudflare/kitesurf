@@ -9,7 +9,8 @@ use wasm_bindgen::prelude::wasm_bindgen;
 
 pub use hotpath_macros::measure;
 
-const CAPACITY: usize = 4096;
+const INITIAL_CAPACITY: usize = 4096;
+const CAPACITY: usize = 65_536;
 
 /// Allocator totals since startup: requests, requested bytes and bytes live now.
 pub type AllocCounters = fn() -> [u64; 3];
@@ -37,7 +38,8 @@ struct Profile {
 }
 
 thread_local! {
-    static SAMPLES: RefCell<Vec<(&'static str, u64)>> = RefCell::new(Vec::with_capacity(CAPACITY));
+    static SAMPLES: RefCell<Vec<(&'static str, u64)>> =
+        RefCell::new(Vec::with_capacity(INITIAL_CAPACITY));
     static DROPPED: Cell<u64> = const { Cell::new(0) };
     static PROFILE: RefCell<Profile> = RefCell::default();
 }
