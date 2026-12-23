@@ -359,6 +359,14 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
+    pub fn changed_scroll_pieces(
+        self,
+        before: &ScrollState,
+    ) -> impl Iterator<Item = Piece> + 'static {
+        self.scroll.changed_since(before).into_iter().map(Piece)
+    }
+
+    #[inline]
     pub fn clamped_root_scroll(self, width: f32, height: f32) -> ScrollState {
         let mut scroll = self.scroll.clone();
         let Some(root) = self.fragments.root() else {

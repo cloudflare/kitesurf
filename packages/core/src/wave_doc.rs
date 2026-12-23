@@ -35,6 +35,7 @@ use wave_layout::restyle::RestyleEffect;
 use wave_layout::style_extract::{
     extract_box_style, BoxStyle, ContentPiece, DisplayMode, FontFamilyEntry,
 };
+use wave_layout::view::Rounded;
 use wave_layout::LayoutEngine;
 use wave_paint::{DisplayListBuilder, Rgba8};
 use wave_text::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, GenericFamily, UnicodeRange};
@@ -929,18 +930,25 @@ impl WaveDoc {
 
     fn record_changed_scrolls(&mut self) {
         let scroll = self.layout.scroll();
-        let moved = scroll.changed_since(&self.seen_scroll);
-        if moved.is_empty() {
+        let mut moved = self
+            .layout
+            .view()
+            .changed_scroll_pieces(&self.seen_scroll)
+            .peekable();
+        if moved.peek().is_none() {
             return;
         }
         self.seen_scroll = scroll.clone();
-        let tree = self.layout.fragments();
-        for id in moved {
-            let fragment = tree.get(id).filter(|fragment| fragment.clips_overflow());
-            let Some(node) = fragment.and_then(|fragment| fragment.node_id) else {
+        let view = self.layout.view();
+        let root = view.root_piece();
+        for piece in moved {
+            if !view.clips_overflow(piece) {
+                continue;
+            }
+            let Some(node) = view.node(piece) else {
                 continue;
             };
-            if tree.root() != Some(id) && !self.repainted_nodes.contains(&node) {
+            if root != Some(piece) && !self.repainted_nodes.contains(&node) {
                 self.repainted_nodes.push(node);
             }
         }
@@ -1321,15 +1329,14 @@ impl WaveDoc {
             let nodes = self.dom.size_container_nodes();
             let mut entries = Vec::with_capacity(nodes.len());
             {
-                let tree = self.layout.fragments();
+                let view = self.layout.view();
                 for node in nodes {
-                    let Some(&frag_id) = tree.fragments_for_node(node).first() else {
+                    let Some(piece) = view.own_pieces(node).next() else {
                         continue;
                     };
-                    let Some(fragment) = tree.get(frag_id) else {
+                    let Some(Rounded(rect)) = view.content_box(piece) else {
                         continue;
                     };
-                    let rect = fragment.content_rect(tree);
                     entries.push((node, rect.width.max(0.0), rect.height.max(0.0)));
                 }
             }
@@ -3275,13 +3282,10 @@ impl WaveDoc {
     ) {
         self.layout.shape_visible_fields(&self.dom, &mut self.text);
         let viewport = self.dom.viewport();
-        let root_scroll = self
-            .layout
-            .fragments()
-            .root()
-            .map_or(PhysicalPoint::default(), |root| {
-                self.layout.scroll().get(root)
-            });
+        let view = self.layout.view();
+        let root_scroll = view
+            .root_piece()
+            .map_or(PhysicalPoint::default(), |root| view.scroll_offset(root));
         scene.set_viewport(
             to_u32(viewport.width),
             to_u32(viewport.height),
