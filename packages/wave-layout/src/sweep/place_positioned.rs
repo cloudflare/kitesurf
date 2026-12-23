@@ -18,7 +18,7 @@ use super::record::{
 };
 use super::replaced;
 use super::styles::Role;
-use super::walk::{Records, Sweep};
+use super::walk::Sweep;
 use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, OofStaticPosition};
 use crate::fc::replaced_oof::child_constraint_space;
@@ -27,39 +27,6 @@ use crate::fragment::{FragmentTree, LayoutCache};
 use crate::geometry::{Direction, LogicalPoint, PhysicalRect, PhysicalSize, WritingMode};
 use crate::style_extract::{BoxStyle, DisplayMode, PositionKind, TextAlign};
 use crate::BoxId;
-
-#[derive(Clone, Copy)]
-struct Mark {
-    block: u32,
-    paragraph: u32,
-    atomics: usize,
-    atomic_ranges: usize,
-    exclusions: usize,
-    exclusion_ranges: usize,
-    positioned: usize,
-}
-
-fn mark(records: &Records) -> Mark {
-    Mark {
-        block: records.blocks.len(),
-        paragraph: records.paragraphs.len(),
-        atomics: records.atomics.len(),
-        atomic_ranges: records.atomic_ranges.len(),
-        exclusions: records.exclusions.len(),
-        exclusion_ranges: records.exclusion_ranges.len(),
-        positioned: records.positioned.len(),
-    }
-}
-
-fn rollback(records: &mut Records, mark: Mark) {
-    records.blocks.truncate(mark.block);
-    records.paragraphs.truncate(mark.paragraph);
-    records.atomics.truncate(mark.atomics);
-    records.atomic_ranges.truncate(mark.atomic_ranges);
-    records.exclusions.truncate(mark.exclusions);
-    records.exclusion_ranges.truncate(mark.exclusion_ranges);
-    records.positioned.truncate(mark.positioned);
-}
 
 fn refusal_key(reason: Refusal) -> &'static str {
     match reason {
@@ -151,7 +118,8 @@ impl Sizes for Answers<'_, '_, '_> {
 
     fn at(&mut self, inline: f32, block: Option<f32>) -> PhysicalSize {
         let used = used_for(self.style, self.cb, inline, block);
-        let start = mark(self.sweep.records);
+        let start = self.sweep.records.mark();
+        let paragraphs = self.sweep.records.paragraphs.len();
         let (trial, incomplete) = (self.sweep.work.trial, self.sweep.work.incomplete);
         self.sweep.work.trial = true;
         self.sweep.work.incomplete = false;
@@ -174,13 +142,13 @@ impl Sizes for Answers<'_, '_, '_> {
                     height: root.height,
                 })
                 .unwrap_or_default();
-            let has_lines = self.sweep.records.paragraphs.len() > start.paragraph;
-            rollback(self.sweep.records, start);
+            let has_lines = self.sweep.records.paragraphs.len() > paragraphs;
+            self.sweep.records.rollback(start);
             if !has_lines {
                 return size;
             }
         } else {
-            rollback(self.sweep.records, start);
+            self.sweep.records.rollback(start);
         }
         let space = positioned_space(self.cb, self.style, inline, block);
         let Some(id) = self.sweep.islands.layout.box_id(self.node) else {
@@ -625,14 +593,23 @@ impl Sweep<'_, '_> {
                     return;
                 }
                 let used = used_for(&style, cb, output.inline, output.block);
-                let start = mark(self.records);
+                let start = self.records.mark();
+                let out_of_flow = self.records.positioned.len();
                 let result = if self.depth >= 63 {
                     Err("depth".to_string())
                 } else {
                     self.nested(node, style_id, cb_record, used)
                 };
+                let refused = self.records.positioned.len() != out_of_flow;
                 match result {
-                    Ok(record) if self.records.paragraphs.len() == start.paragraph => {
+                    Ok(_) if refused => {
+                        self.records.rollback(start);
+                        self.records
+                            .stats
+                            .leaf("positioned:innards:positioned".to_string());
+                        self.push_leaf_positioned(cb_record, node, &style, cb, output);
+                    }
+                    Ok(record) => {
                         if let Some(root) = self.records.blocks.get_mut(record) {
                             root.x = x;
                             root.y = y;
@@ -640,13 +617,6 @@ impl Sweep<'_, '_> {
                             root.margin_bottom = output.margins[2];
                             root.flags |= RECORD_POSITIONED;
                         }
-                    }
-                    Ok(_) => {
-                        rollback(self.records, start);
-                        self.records
-                            .stats
-                            .leaf("positioned:innards:text".to_string());
-                        self.push_leaf_positioned(cb_record, node, &style, cb, output);
                     }
                     Err(reason) => {
                         self.records
