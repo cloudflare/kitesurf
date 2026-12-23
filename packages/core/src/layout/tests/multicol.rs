@@ -1525,6 +1525,211 @@ fn orphans_and_widows_avoid_short_column_fragments() {
     );
 }
 
+/// A page with columns 100px wide.
+fn narrow_columns(body: &str) -> String {
+    format!(
+        "<!DOCTYPE html><style>body{{margin:0}}\
+         .m{{columns:2;column-gap:0;width:200px;column-fill:auto}}\
+         .k{{box-decoration-break:clone;border:5px solid}}</style>{body}"
+    )
+}
+
+#[test]
+fn cloned_edges_come_back_in_each_column() {
+    let split = narrow_columns(
+        "<div class=m style='height:100px'><div style='height:80px'></div>\
+         <div id=a class=k><div id=a1 style='height:50px'></div></div></div>",
+    );
+    assert_rects(
+        &doc_client_rects(&split, "#a"),
+        &[(0.0, 80.0, 100.0, 20.0), (100.0, 0.0, 100.0, 50.0)],
+        &["box first", "box second"],
+    );
+    assert_rects(
+        &doc_client_rects(&split, "#a1"),
+        &[(5.0, 85.0, 90.0, 10.0), (105.0, 5.0, 90.0, 40.0)],
+        &["content first", "content second"],
+    );
+    let nested = narrow_columns(
+        "<div class=m style='height:100px'><div id=d class=k><div id=e class=k>\
+         <div id=f style='height:150px'></div></div></div></div>",
+    );
+    for (id, first, second) in [("#d", 100.0, 90.0), ("#e", 90.0, 80.0), ("#f", 80.0, 70.0)] {
+        let heights: Vec<f32> = doc_client_rects(&nested, id).iter().map(|r| r.3).collect();
+        assert_eq!(heights, [first, second], "{id}");
+    }
+    let no_room = narrow_columns(
+        "<div class=m style='height:100px'><div style='height:90px'></div>\
+         <div id=a class=k><div style='height:50px'></div></div></div>",
+    );
+    assert_rects(
+        &doc_client_rects(&no_room, "#a"),
+        &[(100.0, 0.0, 100.0, 60.0)],
+        &["box without room"],
+    );
+}
+
+#[test]
+fn cloned_edges_count_in_balanced_and_in_low_columns() {
+    let balanced = narrow_columns(
+        "<div class=m style='column-fill:balance'>\
+         <div id=a class=k><div style='height:100px'></div></div></div>",
+    );
+    assert_rects(
+        &doc_client_rects(&balanced, "#a"),
+        &[(0.0, 0.0, 100.0, 65.0), (100.0, 0.0, 100.0, 55.0)],
+        &["balanced first", "balanced second"],
+    );
+    let low = narrow_columns(
+        "<div class=m style='height:8px'><div id=a class=k><div style='height:3px'></div></div></div>",
+    );
+    assert_rects(
+        &doc_client_rects(&low, "#a"),
+        &[
+            (0.0, 0.0, 100.0, 11.0),
+            (100.0, 0.0, 100.0, 11.0),
+            (200.0, 0.0, 100.0, 11.0),
+        ],
+        &["low first", "low second", "low third"],
+    );
+}
+
+#[test]
+fn end_padding_moves_to_the_next_column_as_a_whole() {
+    let html = narrow_columns(
+        "<div class=m style='height:100px'><div id=a style='padding:60px 0;height:30px'></div>\
+         <div id=b style='height:3px'></div></div>",
+    );
+    assert_rects(
+        &doc_client_rects(&html, "#a"),
+        &[(0.0, 0.0, 100.0, 90.0), (100.0, 0.0, 100.0, 60.0)],
+        &["padded first", "padded second"],
+    );
+    assert_rects(&doc_rects(&html, &["#b"]), &[(100.0, 60.0, 100.0, 3.0)], &["after"]);
+}
+
+#[test]
+fn table_spacing_does_not_continue_in_the_next_column() {
+    let table = |border: &str, rows: &str| {
+        narrow_columns(&format!(
+            "<style>td{{padding:0}}table{{width:100%;border-spacing:10px;{border}}}\
+             td div{{height:20px}}</style><div class=m style='height:35px'>\
+             <table id=t>{rows}</table><div id=n style='height:5px'></div></div>"
+        ))
+    };
+    let row = "<tr><td><div></div>";
+    let plain = table("", row);
+    assert_rects(
+        &doc_client_rects(&plain, "#t"),
+        &[(0.0, 0.0, 100.0, 35.0)],
+        &["table ends with the column"],
+    );
+    assert_rects(&doc_rects(&plain, &["#n"]), &[(100.0, 0.0, 100.0, 5.0)], &["next"]);
+    let bordered = table("border:3px solid", row);
+    assert_rects(
+        &doc_client_rects(&bordered, "#t"),
+        &[(0.0, 0.0, 100.0, 33.0), (100.0, 0.0, 100.0, 3.0)],
+        &["table", "end border"],
+    );
+    let two = table("", "<tr><td><div></div><tr><td><div id=second></div>");
+    assert_rects(
+        &doc_rects(&two, &["#second"]),
+        &[(110.0, 0.0, 80.0, 20.0)],
+        &["second row"],
+    );
+    assert_rects(
+        &doc_client_rects(&two, "#t"),
+        &[(0.0, 0.0, 100.0, 35.0), (100.0, 0.0, 100.0, 30.0)],
+        &["first rows", "other rows"],
+    );
+}
+
+#[test]
+fn a_table_moves_when_only_its_first_spacing_fits() {
+    let html = narrow_columns(
+        "<style>td{padding:0}table{width:100%;border-spacing:10px}</style>\
+         <div class=m style='height:40px'><div style='height:30px'></div>\
+         <table id=t><tr><td><div style='height:20px'></div></table></div>",
+    );
+    assert_rects(
+        &doc_client_rects(&html, "#t"),
+        &[(100.0, 0.0, 100.0, 40.0)],
+        &["whole table"],
+    );
+}
+
+#[test]
+fn wrapped_rows_count_from_the_outer_column() {
+    let page = |height: u32, content: &str| {
+        narrow_columns(&format!(
+            "<div class=m style='height:{height}px'>\
+             <div style='height:8px'></div><div style='columns:2;column-gap:0;row-gap:13px;\
+             column-fill:auto;column-height:60px;column-wrap:wrap'>{content}</div></div>"
+        ))
+    };
+    let content = "<div id=a style='height:100px'></div>\
+         <div id=s style='column-span:all;height:20px'></div><div id=b style='height:80px'></div>";
+    let low = page(100, content);
+    assert_rects(
+        &doc_rects(&low, &["#s"]),
+        &[(100.0, 0.0, 100.0, 20.0)],
+        &["spanner in the next outer column"],
+    );
+    assert_rects(
+        &doc_client_rects(&low, "#b"),
+        &[(100.0, 20.0, 50.0, 40.0), (150.0, 20.0, 50.0, 40.0)],
+        &["after first", "after second"],
+    );
+    // In an outer column with room for two rows, the spanner starts the second one.
+    let high = page(200, content);
+    assert_rects(
+        &doc_rects(&high, &["#s"]),
+        &[(0.0, 81.0, 100.0, 20.0)],
+        &["spanner in the second row"],
+    );
+}
+
+#[test]
+fn uncut_content_skips_a_first_row_that_is_too_low() {
+    let page = |second: &str| {
+        narrow_columns(&format!(
+            "<div class=m style='height:100px'><div style='height:8px'></div>\
+             <div id=i style='columns:2;column-gap:0;column-fill:auto'>\
+             <div id=a style='height:50px;break-inside:avoid'></div>\
+             <div id=b style='height:{second};break-inside:avoid'></div></div></div>"
+        ))
+    };
+    let tall = page("100px");
+    assert_rects(
+        &doc_rects(&tall, &["#a", "#b"]),
+        &[(0.0, 8.0, 50.0, 50.0), (100.0, 0.0, 50.0, 100.0)],
+        &["first", "tall"],
+    );
+    let fits = page("90px");
+    assert_rects(
+        &doc_rects(&fits, &["#b"]),
+        &[(50.0, 8.0, 50.0, 90.0)],
+        &["second that fits"],
+    );
+}
+
+#[test]
+fn a_line_overflows_a_column_that_is_too_low() {
+    let html = narrow_columns(
+        "<div class=m style='height:10px;line-height:20px;font-size:10px'>\
+         <div id=a>a<br>b<br>c</div></div>",
+    );
+    assert_rects(
+        &doc_client_rects(&html, "#a"),
+        &[
+            (0.0, 0.0, 100.0, 20.0),
+            (100.0, 0.0, 100.0, 20.0),
+            (200.0, 0.0, 100.0, 20.0),
+        ],
+        &["first line", "second line", "third line"],
+    );
+}
+
 #[test]
 fn many_boxes_that_avoid_breaks_stay_cheap() {
     let boxes = "<p>a</p>".repeat(6000);

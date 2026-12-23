@@ -257,6 +257,27 @@ fn table_captions_sit_outside_the_definite_height() {
 }
 
 #[test]
+fn captions_follow_the_writing_mode_of_the_table() {
+    let html = "<!DOCTYPE html><body style=\"margin:0\"><style>\
+        .t{display:table;border-spacing:5px;border:2px solid;inline-size:100px}\
+        .c{display:table-caption}.d{display:table-cell;block-size:10px}</style>\
+        <div id=\"t\" class=\"t\" style=\"writing-mode:vertical-lr\">\
+        <div id=\"cap\" class=\"c\" style=\"block-size:20px;margin:3px 4px 5px 6px\"></div>\
+        <div style=\"display:table-column;inline-size:15px\"></div>\
+        <div style=\"display:table-row\"><div id=\"d\" class=\"d\"></div><div class=\"d\"></div></div></div>";
+    assert_eq!(rects(html, "#t")[0], [0.0, 0.0, 54.0, 104.0]);
+    assert_eq!(rects(html, "#cap")[0], [6.0, 3.0, 20.0, 96.0]);
+    assert_eq!(rects(html, "#d")[0], [37.0, 7.0, 10.0, 15.0]);
+    let rtl = "<!DOCTYPE html><body style=\"margin:0\">\
+        <div dir=\"rtl\" style=\"display:table;width:200px\"><div id=\"cap\" \
+        style=\"display:table-caption;width:60px;height:10px;margin:3px 4px 5px 6px\"></div>\
+        <div style=\"display:table-cell;height:10px\"></div></div>";
+    // The body is as wide as the page, and the table is at its left edge.
+    let cap = rects(rtl, "#cap")[0];
+    assert_eq!(cap, [136.0, 3.0, 60.0, 10.0]);
+}
+
+#[test]
 fn collapsed_row_and_column_cells_keep_their_other_axis() {
     let html = "<!DOCTYPE html><body style=\"margin:0\"><style>table{display:table;border-collapse:separate;border-spacing:0}tr{display:table-row}td{display:table-cell;padding:0}</style>\
         <table id=\"t\"><tr id=\"r1\" style=\"visibility:collapse\"><td id=\"a\" style=\"height:50px;width:100px\"></td></tr>\
