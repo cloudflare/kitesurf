@@ -303,14 +303,12 @@ impl DictObject {
 
     fn rebuild_index(&mut self) {
         let entries = &self.entries;
+        let hash = |&position: &u32| hash_at(entries, position);
         self.index.clear();
-        self.index
-            .reserve(entries.len(), |&position| hash_at(entries, position));
+        self.index.reserve(entries.len(), hash);
         for (position, entry) in (0u32..).zip(entries) {
             self.index
-                .insert_unique(hash_atom(entry.atom), position, |&other| {
-                    hash_at(entries, other)
-                });
+                .insert_unique(hash_atom(entry.atom), position, hash);
         }
     }
 }

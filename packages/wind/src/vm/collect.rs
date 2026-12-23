@@ -11,6 +11,18 @@ use crate::gc::GcStats;
 use crate::host::HostHooks;
 use crate::value::Value;
 
+/// Collects roots for a young collection without checking each value at every call site.
+struct Roots<'a> {
+    values: &'a mut Vec<Value>,
+}
+
+impl Roots<'_> {
+    #[inline(never)]
+    fn add(&mut self, value: Value) {
+        self.values.push(value);
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -45,15 +57,10 @@ impl Vm {
         host.before_gc(self);
         self.drop_unused_registers();
         let mut roots = Vec::new();
-        let mut add = |value| {
-            // Test builds follow the old roots too, to check that nothing was freed too early.
-            // Otherwise they would only be queued to find out that they are old.
-            if cfg!(test) || !self.heap.is_settled(value) {
-                roots.push(value);
-            }
-        };
-        self.visit_data_roots(&mut add);
-        self.chunks.visit_new_constants(&mut add);
+        let mut sink = Roots { values: &mut roots };
+        self.visit_data_roots(&mut |value| sink.add(value));
+        self.chunks
+            .visit_new_constants(&mut |value| sink.add(value));
         #[cfg(test)]
         self.chunks.visit_marked_constants(&mut |value| {
             let is_old = crate::gc::is_old(&self.heap, value);
@@ -61,9 +68,15 @@ impl Vm {
                 is_old,
                 "the collector was not told of the constant {value:?}"
             );
-            add(value);
+            sink.add(value);
         });
         self.chunks.constants_are_marked();
+        // Test builds follow the old roots too, to check that nothing was freed too early.
+        // Otherwise they would only be queued to find out that they are old.
+        if !cfg!(test) {
+            let heap = &self.heap;
+            roots.retain(|value| !heap.is_settled(*value));
+        }
         crate::gc::collect_young(&mut self.heap, &roots, host)
     }
 

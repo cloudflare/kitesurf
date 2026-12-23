@@ -514,6 +514,7 @@ impl<T: BufferBytes> Arena<T> {
 
     /// Frees the slots that the collection did not reach, hands their values to `freed` and
     /// returns how many there were.
+    #[inline(never)]
     pub(crate) fn sweep(&mut self, full: bool, mut freed: impl FnMut(T)) -> usize {
         let Self { slots, meta } = self;
         let len = slots.len();
@@ -551,10 +552,13 @@ impl<T: BufferBytes> Arena<T> {
         let len = last.unwrap_or(0) + 1;
         self.slots.truncate(len);
         self.slots.shrink_to_fit();
-        self.meta.free = (1..len as u32)
-            .rev()
-            .filter(|&raw| self.get_raw(raw).is_none())
-            .collect();
+        self.meta.free.clear();
+        for raw in (1..len as u32).rev() {
+            if self.get_raw(raw).is_none() {
+                self.meta.free.push(raw);
+            }
+        }
+        self.meta.free.shrink_to_fit();
         self.meta.finish_trim(len);
     }
 

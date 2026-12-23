@@ -92,6 +92,11 @@ impl Work {
         }
     }
 
+    #[inline(never)]
+    fn push_root(&mut self, value: Value) {
+        self.value(value);
+    }
+
     fn note_weak(&mut self, id: ObjectId, header: &ObjHeader) {
         let payload = payload_index(header);
         match header.kind {
@@ -112,7 +117,7 @@ pub(super) fn add_roots(heap: &mut Heap, work: &mut Work, extra_roots: &[Value])
     }
     for roots in [heap.roots.values(), extra_roots, &heap.keep_during_job] {
         for &value in roots {
-            work.value(value);
+            work.push_root(value);
         }
     }
     hold_open_cells(heap, work);

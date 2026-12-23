@@ -36,10 +36,17 @@ impl Parts {
     /// Returns each part once, with the entries that belong to it.
     /// The container can have become shorter since.
     pub(super) fn take(&mut self) -> impl Iterator<Item = (u32, Range<usize>)> + use<> {
-        let mut noted = core::mem::take(&mut self.0);
-        noted.sort_unstable();
-        noted.dedup();
-        noted.into_iter().map(|(raw, part)| (raw, range_of(part)))
+        let noted = core::mem::take(&mut self.0);
+        let mut packed: Vec<u64> = noted
+            .into_iter()
+            .map(|(raw, part)| (u64::from(raw) << 32) | u64::from(part))
+            .collect();
+        packed.sort_unstable();
+        packed.dedup();
+        packed.into_iter().map(|packed| {
+            let raw = (packed >> 32) as u32;
+            (raw, range_of(packed as u32))
+        })
     }
 
     #[cfg(test)]

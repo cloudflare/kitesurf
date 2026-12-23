@@ -205,7 +205,7 @@ fn names_of(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> {
 /// all are its own. Returns `None` when something other than the names decides.
 fn collect_names(vm: &Vm, id: ObjectId) -> Option<(Names, bool)> {
     let mut names = Names::new();
-    let mut indices = SmallVec::<[(u32, Atom); 8]>::new();
+    let mut indices = SmallVec::<[u64; 8]>::new();
     let mut below = SmallVec::<[ObjectId; 4]>::new();
     let mut own = 0;
     let mut current = Some(id);
@@ -217,7 +217,9 @@ fn collect_names(vm: &Vm, id: ObjectId) -> Option<(Names, bool)> {
             let shown = property.flags.contains(PropertyFlags::ENUMERABLE) && !hidden(name);
             match property_cold::atom_index(vm, name) {
                 Some(_) if !below.is_empty() => return false,
-                Some(index) if shown => indices.push((index, name)),
+                Some(index) if shown => {
+                    indices.push((u64::from(index) << 32) | u64::from(name.0));
+                }
                 None if shown => names.push(name),
                 _ => {}
             }
@@ -234,8 +236,8 @@ fn collect_names(vm: &Vm, id: ObjectId) -> Option<(Names, bool)> {
         current = vm.heap.proto_of(id);
     }
     let all_own = own == names.len();
-    indices.sort_unstable_by_key(|&(index, _)| index);
-    names.insert_many(0, indices.into_iter().map(|(_, name)| name));
+    indices.sort_unstable();
+    names.insert_many(0, indices.into_iter().map(|packed| Atom(packed as u32)));
     Some((names, all_own))
 }
 

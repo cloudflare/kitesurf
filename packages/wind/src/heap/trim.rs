@@ -24,6 +24,7 @@ pub(crate) fn trim_list<T>(list: &mut Vec<T>) {
     }
 }
 
+#[inline(never)]
 pub(crate) fn trim_map<K: Eq + Hash, V, S: BuildHasher>(map: &mut HashMap<K, V, S>) {
     if is_mostly_unused(map.len(), map.capacity(), size_of::<(K, V)>()) {
         map.shrink_to_fit();
