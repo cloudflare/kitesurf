@@ -132,11 +132,14 @@ impl Sweep<'_, '_> {
         let reads = self.state.viewport_reads.get();
         let counters = self.records.counter_pieces.len();
         self.records.reuse.open.push((inputs, counters, reads));
-        let old = &self.kept.as_ref()?.records;
+        let kept = self.kept.as_ref()?;
+        let old = &kept.records;
         let saved = old.reuse.saved.get(id)?;
         let block = *old.blocks.get(id)?;
         // A change outside the range can still change a list ordinal or a counter.
         if inputs != saved.inputs
+            || !kept.live(id)
+            || !kept.available(inputs.start.paragraph, saved.end.paragraph)
             || block.node != node
             || self.marks.is_some_and(|m| {
                 m.bytes.get(id as usize) != Some(&0) || m.counters || !m.roots.is_empty()
@@ -255,6 +258,7 @@ impl Records {
     fn copy_range(&mut self, old: &Self, saved: &Saved) {
         let start = saved.inputs.start;
         let end = saved.end;
+        self.may_have_dead |= old.may_have_dead;
         self.blocks.append_until(&old.blocks, end.block);
         self.paragraphs.append_until(&old.paragraphs, end.paragraph);
         self.atomics

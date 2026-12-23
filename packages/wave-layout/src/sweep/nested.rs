@@ -530,6 +530,7 @@ impl Records {
             self.rollback(last.start);
         } else if let Some(root) = self.blocks.get_mut(last.start.block) {
             root.flags |= RECORD_DEAD;
+            self.may_have_dead = true;
         }
     }
 

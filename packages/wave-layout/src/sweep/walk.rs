@@ -80,6 +80,8 @@ pub(super) struct Records {
     pub(super) stats: nested::Stats,
     pub(super) reuse: nested::skip::Ranges,
     pub(super) skipped: u32,
+    /// Conservative after rollback: only a discard can leave a dead ancestor.
+    pub(super) may_have_dead: bool,
 }
 
 /// The top edge of a child that is about to get its place.

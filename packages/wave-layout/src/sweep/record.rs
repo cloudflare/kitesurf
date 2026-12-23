@@ -286,6 +286,10 @@ impl<T> Default for RecordList<T> {
 
 impl<T> RecordList<T> {
     pub(super) fn insert(&mut self, record: u32, value: T) {
+        if self.entries.last().is_none_or(|(last, _)| *last < record) {
+            self.entries.push((record, value));
+            return;
+        }
         match self.entries.binary_search_by_key(&record, |(id, _)| *id) {
             Ok(at) => self.entries[at].1 = value,
             Err(at) => self.entries.insert(at, (record, value)),
@@ -308,6 +312,9 @@ impl<T> RecordList<T> {
     }
 
     pub(super) fn truncate_from(&mut self, record: u32) {
+        if self.entries.last().is_none_or(|(last, _)| *last < record) {
+            return;
+        }
         let at = self.entries.partition_point(|(id, _)| *id < record);
         self.entries.truncate(at);
     }

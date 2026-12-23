@@ -16,24 +16,8 @@ const KEY_WIDTH: u64 = 0x9E37_79B9_7F4A_7C15;
 const AHEAD: u32 = 8;
 /// Paragraphs in a chunk, as `Chunks` builds them.
 const PER_CHUNK: usize = 64 * 1024 / std::mem::size_of::<ParagraphRecord>();
-/// Marks a paragraph whose old record was already taken.
-const TAKEN: u32 = 1 << 31;
 /// Pages with at most this many paragraph chunks keep every record for repeat hits.
 const FREE_CHUNKS: usize = 4;
-
-/// A 32-bit hash of the block node, its style hash and whether the block is live.
-fn block_hash(node: NodeId, hash: u64, live: bool) -> u32 {
-    let mut out = 0x811c_9dc5u32;
-    for value in [
-        node.raw(),
-        hash as u32,
-        (hash >> 32) as u32,
-        u32::from(live),
-    ] {
-        out = (out ^ value).wrapping_mul(0x0100_0193);
-    }
-    out
-}
 
 /// What a sweep knows of the paragraph it is about to lay out.
 pub(super) struct Ask<'a> {
@@ -58,6 +42,7 @@ pub(super) struct Kept {
     index: Vec<u32>,
     mask: usize,
     taken: Vec<u16>,
+    consumed: Vec<u64>,
     taken_total: u32,
     done: bool,
     pub(super) asked: u32,
@@ -66,33 +51,13 @@ pub(super) struct Kept {
 }
 
 impl Kept {
-    /// Take the records of the last layout for the next sweep, keeping only the paragraphs.
-    pub(super) fn start(&mut self, mut records: Records, generation: u32) {
-        let total = records.paragraphs.len();
-        for at in 0..total {
-            let Some(old) = records.paragraphs.get(at).copied() else {
-                continue;
-            };
-            let Some(block) = records.blocks.get(old.block) else {
-                continue;
-            };
-            let style = u64::from(block.key[0]) | (u64::from(block.key[1]) << 32);
-            let live = live(&records, old.block);
-            let hash = block_hash(block.node, style, live);
-            if let Some(slot) = records.paragraphs.get_mut(at) {
-                slot.y = f32::from_bits(hash);
-            }
+    /// Keep the original block links and geometry for clean subtree copies.
+    pub(super) fn start(&mut self, records: Records, generation: u32) {
+        self.consumed.clear();
+        if records.paragraphs.chunks_len() > FREE_CHUNKS {
+            self.consumed
+                .resize((records.paragraphs.len() as usize).div_ceil(64), 0);
         }
-        records.blocks = Default::default();
-        records.atomics.clear();
-        records.atomic_ranges.clear();
-        records.exclusions.clear();
-        records.exclusion_ranges.clear();
-        records.positioned.clear();
-        records.margins.clear();
-        records.captions.clear();
-        records.borders.clear();
-        records.counter_pieces.clear();
         self.taken.clear();
         self.taken.resize(records.paragraphs.chunks_len(), 0);
         self.records = records;
@@ -105,6 +70,20 @@ impl Kept {
         self.asked = 0;
         self.hits = 0;
         self.miss = [0; 10];
+    }
+
+    /// A previous trial may have consumed and freed a paragraph chunk already.
+    pub(super) fn available(&self, start: u32, end: u32) -> bool {
+        if start == end || self.consumed.is_empty() {
+            return true;
+        }
+        let chunks = start as usize / PER_CHUNK..(end as usize).div_ceil(PER_CHUNK);
+        chunks.into_iter().all(|i| {
+            self.records
+                .paragraphs
+                .get((i * PER_CHUNK) as u32)
+                .is_some()
+        })
     }
 
     /// The old paragraph that the new one at `ask` reproduces, if it is still the same.
@@ -197,13 +176,12 @@ impl Kept {
             return;
         }
         let chunk = at as usize / PER_CHUNK;
-        let Some(slot) = self.records.paragraphs.get_mut(at) else {
-            return;
-        };
-        if slot.block & TAKEN != 0 {
+        let word = &mut self.consumed[at as usize / 64];
+        let bit = 1 << (at % 64);
+        if *word & bit != 0 {
             return;
         }
-        slot.block |= TAKEN;
+        *word |= bit;
         let Some(count) = self.taken.get_mut(chunk) else {
             return;
         };
@@ -247,11 +225,33 @@ impl Kept {
         if ask.float && lo != hi {
             return 3;
         }
-        let want = block_hash(ask.block, ask.hash, true);
-        if old.y.to_bits() != want {
+        let Some(block) = self.records.blocks.get(old.block) else {
+            return 6;
+        };
+        let key = u64::from(block.key[0]) | (u64::from(block.key[1]) << 32);
+        if block.node != ask.block || key != ask.hash || !self.live(old.block) {
             return 6;
         }
         0
+    }
+
+    /// A dead range leaves its descendants in the chunks, so walk up to a live root.
+    pub(super) fn live(&self, mut at: u32) -> bool {
+        if !self.records.may_have_dead {
+            return true;
+        }
+        loop {
+            let Some(block) = self.records.blocks.get(at) else {
+                return false;
+            };
+            if block.flags & RECORD_DEAD != 0 {
+                return false;
+            }
+            if block.parent == NO_RECORD {
+                return true;
+            }
+            at = block.parent;
+        }
     }
 
     /// The old paragraph with the same first node, from a table built on the first out-of-order ask.
@@ -304,21 +304,5 @@ impl Kept {
     fn home(first: NodeId, mask: usize) -> usize {
         let key = u64::from(first.raw());
         ((key ^ (key >> 32)).wrapping_mul(KEY_WIDTH) as usize) & mask
-    }
-}
-
-/// A dead range leaves its descendants in the chunks, so walk up to a live root.
-fn live(records: &Records, mut at: u32) -> bool {
-    loop {
-        let Some(block) = records.blocks.get(at) else {
-            return false;
-        };
-        if block.flags & RECORD_DEAD != 0 {
-            return false;
-        }
-        if block.parent == NO_RECORD {
-            return true;
-        }
-        at = block.parent;
     }
 }
