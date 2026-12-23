@@ -10,7 +10,15 @@ const FIXTURE_HOST = "http://127.0.0.1:8787/__fixtures/worker-host.html";
 test("Window Performance interfaces match WebIDL descriptors and brand checks", async ({
   page,
 }) => {
-  await setContent(page, "<p>perf idl</p>");
+  await setContent(
+    page,
+    [
+      "<p>perf idl</p>",
+      "<script>",
+      "window.__supportedFrozen = Object.isFrozen(PerformanceObserver.supportedEntryTypes);",
+      "</script>",
+    ].join(""),
+  );
   const result = await page.evaluate(() => {
     const throwsTypeError = (fn: () => void): boolean => {
       try {
@@ -141,7 +149,7 @@ test("Window Performance interfaces match WebIDL descriptors and brand checks", 
         name: supportedDesc?.get?.name,
         sameObject:
           PerformanceObserver.supportedEntryTypes === PerformanceObserver.supportedEntryTypes,
-        frozen: Object.isFrozen(PerformanceObserver.supportedEntryTypes),
+        frozen: Reflect.get(window, "__supportedFrozen") === true,
       },
       entryToJsonKeys: {
         enumerable: perfToJsonDesc?.enumerable === true,
@@ -430,14 +438,16 @@ test("Window fetch() emits resource timing and tracks droppedEntriesCount", asyn
     });
 
     // 4. droppedEntriesCount is present on the first callback and omitted on the second.
-    const repeatDrops = await new Promise<Array<number | undefined>>((resolve) => {
-      const counts: Array<number | undefined> = [];
+    const repeatDrops = await new Promise<Array<number | string>>((resolve) => {
+      const counts: Array<number | string> = [];
       const callback = (
         _list: PerformanceObserverEntryList,
         _o: PerformanceObserver,
         options?: { droppedEntriesCount?: number },
       ) => {
-        counts.push(options?.droppedEntriesCount);
+        counts.push(
+          options?.droppedEntriesCount === undefined ? "unset" : options.droppedEntriesCount,
+        );
         if (counts.length === 1) {
           void fetch(`${resourceBase}?id=3`);
         } else {
@@ -492,7 +502,7 @@ test("Window fetch() emits resource timing and tracks droppedEntriesCount", asyn
     markOnlyDropped: 0,
     multiTypeDropped: 1,
     bufferedDropped: 1,
-    repeatDrops: [2, undefined],
+    repeatDrops: [2, "unset"],
     rearmedDrops: [4, 4],
   });
 });

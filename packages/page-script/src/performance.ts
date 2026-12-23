@@ -52,10 +52,11 @@ const NAVIGATION_TIMING_MARKS: ReadonlySet<string> = new Set([
 ]);
 
 /** The EventTarget surface `performance` inherits from the host realm. */
-export type PerformanceEventTarget = Pick<
-  EventTarget,
-  "addEventListener" | "removeEventListener" | "dispatchEvent"
->;
+export interface PerformanceEventTarget {
+  addEventListener(type: string, listener: never, options?: never): void;
+  removeEventListener(type: string, listener: never, options?: never): void;
+  dispatchEvent(event: never): boolean;
+}
 
 /** Options the installer needs from the host environment (page or worker). */
 export interface PerformanceTimelineHost {
@@ -1331,43 +1332,43 @@ export function installPerformanceTimeline(
       acceptedReceivers.add(proxyTarget);
     }
   }
-  const performanceAccessorHolder = {
-    get performance(this: unknown): Performance {
-      if (allowImplicitGlobal && (this === undefined || this === null)) return performance;
-      if (!acceptedReceivers.has(this)) throw new TypeError("Illegal invocation");
-      return performance;
-    },
-    set performance(this: unknown, value: unknown) {
-      if (!allowImplicitGlobal || (this !== undefined && this !== null)) {
-        if (!acceptedReceivers.has(this)) throw new TypeError("Illegal invocation");
-      }
-      const receiver = this && typeof this === "object" ? this : pageGlobal;
-      Object.defineProperty(receiver, "performance", {
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    },
+  const getPerformance = function (this: unknown): Performance {
+    if (allowImplicitGlobal && (this === undefined || this === null)) return performance;
+    if (!acceptedReceivers.has(this)) throw new TypeError("Illegal invocation");
+    return performance;
   };
-  const performanceDescriptor = Object.getOwnPropertyDescriptor(
-    performanceAccessorHolder,
-    "performance",
-  );
-  if (performanceDescriptor) {
-    if (host.performanceTarget) {
+  const setPerformance = function (this: unknown, value: unknown): void {
+    if (!allowImplicitGlobal || (this !== undefined && this !== null)) {
+      if (!acceptedReceivers.has(this)) throw new TypeError("Illegal invocation");
+    }
+    const receiver = this && typeof this === "object" ? this : pageGlobal;
+    Object.defineProperty(receiver, "performance", {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  };
+  Object.defineProperty(getPerformance, "name", { value: "get performance", configurable: true });
+  Object.defineProperty(setPerformance, "name", { value: "set performance", configurable: true });
+  const performanceDescriptor: PropertyDescriptor = {
+    get: getPerformance,
+    set: setPerformance,
+    enumerable: true,
+    configurable: true,
+  };
+  if (host.performanceTarget) {
+    try {
+      Reflect.deleteProperty(pageGlobal, "performance");
+    } catch {}
+    try {
+      Object.defineProperty(host.performanceTarget, "performance", performanceDescriptor);
+    } catch {}
+  } else {
+    for (const target of defineTargets) {
       try {
-        Reflect.deleteProperty(pageGlobal, "performance");
+        Object.defineProperty(target, "performance", performanceDescriptor);
       } catch {}
-      try {
-        Object.defineProperty(host.performanceTarget, "performance", performanceDescriptor);
-      } catch {}
-    } else {
-      for (const target of defineTargets) {
-        try {
-          Object.defineProperty(target, "performance", performanceDescriptor);
-        } catch {}
-      }
     }
   }
 }

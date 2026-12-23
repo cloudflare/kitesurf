@@ -19044,8 +19044,8 @@
     "reason": null
   },
   "/performance-timeline/idlharness.any.html": {
-    "expected": "FAIL",
-    "reason": "PerformanceEntry has no IDL attribute getters and no Performance interface object; the PerformanceObserver members pass."
+    "expected": "PASS",
+    "reason": null
   },
   "/performance-timeline/multiple-buffered-flag-observers.any.html": {
     "expected": "PASS",
@@ -41158,7 +41158,7 @@
     "reason": null
   },
   "/hr-time/basic.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/hr-time/idlharness.any.worker.html": {
@@ -41310,23 +41310,23 @@
     "reason": null
   },
   "/performance-timeline/buffered-flag-after-timeout.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/buffered-flag-observer.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/buffered-flag-with-entryTypes-observer.tentative.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/case-sensitivity.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/droppedentriescount.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/idlharness.any.worker.html": {
@@ -41334,63 +41334,63 @@
     "reason": null
   },
   "/performance-timeline/multiple-buffered-flag-observers.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/observer-buffered-false.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/performanceentry-tojson.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/po-callback-mutate.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/po-disconnect-removes-observed-types.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/po-disconnect.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/po-entries-sort.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/po-getentries.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/po-mark-measure.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/po-observe-repeated-type.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/po-observe-type.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/po-observe.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/po-takeRecords.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/supportedEntryTypes.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/performance-timeline/webtiming-resolution.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/resource-timing/idlharness.any.worker.html": {
@@ -41725,39 +41725,39 @@
     "reason": null
   },
   "/user-timing/buffered-flag.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/case-sensitivity.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/clear_all_marks.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/clear_all_measures.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/clear_non_existent_mark.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/clear_non_existent_measure.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/clear_one_mark.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/clear_one_measure.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/entry_type.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/idlharness.any.worker.html": {
@@ -41765,39 +41765,39 @@
     "reason": null
   },
   "/user-timing/mark-entry-constructor.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/mark-errors.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/mark-l3.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/mark-measure-return-objects.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/mark.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/measure-l3.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/measure_syntax_err.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/structured-serialize-detail.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/user_timing_exists.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/wasm/jsapi/constructor/compile.any.worker.html": {
