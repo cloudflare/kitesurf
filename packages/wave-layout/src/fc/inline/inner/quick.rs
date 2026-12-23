@@ -205,17 +205,17 @@ impl WordWidths {
     }
 
     #[inline]
-    fn lookup(&self, key: u64) -> Option<Slot> {
+    fn lookup(&self, key: u64) -> Option<(f32, f32)> {
         let mask = (self.slots.len() / 2).checked_sub(1)?;
         let mut bucket = Self::home(key, mask);
         loop {
             let low = self.slots[bucket * 2];
             let high = self.slots[bucket * 2 + 1];
             if low.key == key {
-                return Some(low);
+                return Some((low.width, low.trailing));
             }
             if high.key == key {
-                return Some(high);
+                return Some((high.width, high.trailing));
             }
             if low.key == 0 || high.key == 0 {
                 return None;
@@ -330,6 +330,8 @@ struct QuickStyle {
     ligatures: bool,
     white_space: WhiteSpaceMode,
     transform: bool,
+    anywhere: bool,
+    spacing_trim: bool,
     features: ShapeFeatures,
     /// Font choices by the first byte of a piece.
     picks: Vec<FontPick>,
@@ -365,6 +367,31 @@ pub(super) struct QItem {
 
 const Q_OPAQUE: u8 = 1;
 const _: () = assert!(std::mem::size_of::<QItem>() <= 41);
+
+#[derive(Clone, Copy)]
+struct RareFacts {
+    cluster_first: f32,
+    cluster_last: f32,
+    cluster_widest: f32,
+    punct_first: u8,
+    punct_last: u8,
+    trim_cap: f32,
+    trimmed: f32,
+}
+
+impl Default for RareFacts {
+    fn default() -> Self {
+        Self {
+            cluster_first: 0.0,
+            cluster_last: 0.0,
+            cluster_widest: -1.0,
+            punct_first: 0,
+            punct_last: 0,
+            trim_cap: 0.0,
+            trimmed: 0.0,
+        }
+    }
+}
 
 /// Facts that only rare items need: anywhere clusters and CJK punctuation trim.
 #[derive(Clone, Copy)]
@@ -427,6 +454,10 @@ pub(super) struct Quick {
     probe_breaks: Vec<BreakOpportunity>,
     pub(super) items: Vec<QItem>,
     pub(super) rare: Vec<RareItem>,
+    rare_para: bool,
+    punct_para: bool,
+    rare_facts: RareFacts,
+    has_punct: bool,
     saved: Vec<QItem>,
     saved_map: FxHashMap<(usize, u64), (u32, u32)>,
     saved_rare: Vec<RareItem>,
@@ -458,6 +489,10 @@ impl Quick {
             probe_breaks: Vec::new(),
             items: Vec::new(),
             rare: Vec::new(),
+            rare_para: false,
+            punct_para: false,
+            rare_facts: RareFacts::default(),
+            has_punct: false,
             saved: Vec::new(),
             saved_map: FxHashMap::default(),
             saved_rare: Vec::new(),
@@ -580,6 +615,8 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
             ligatures: false,
             white_space: WhiteSpaceMode::Normal,
             transform: false,
+            anywhere: false,
+            spacing_trim: false,
             features: ShapeFeatures {
                 small_caps: false,
                 caps: wave_text::shape::CapsMode::Normal,
@@ -641,6 +678,8 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
         transform: style.text_transform_uppercase()
             || style.text_transform_lowercase()
             || style.text_transform_capitalize(),
+        anywhere: style.overflow_wrap == OverflowWrap::Anywhere && style.white_space.allows_wrap(),
+        spacing_trim: style.text_spacing_trim(),
         features: shape_features_for(style),
         picks: vec![UNRESOLVED; 128],
         wide_picks: Vec::new(),
@@ -799,21 +838,34 @@ fn simple_non_ascii(ch: char) -> bool {
     ) && code != 0x00AD
 }
 
-fn simple_text(text: &str) -> bool {
-    text.chars().all(|ch| ch.is_ascii() || simple_non_ascii(ch))
-}
-
-#[derive(Clone, Copy)]
-struct Measured {
-    width: f32,
-    trailing: f32,
-    over: f32,
-    under: f32,
-    line_height: f32,
-    first: f32,
-    last: f32,
-    widest: f32,
-    trimmed: f32,
+/// Whether the text is simple to shape, whether it forms a trim pair with the text before,
+/// and the punctuation class of its last character.
+fn simple_text(text: &str, mut prev: Option<Punct>) -> (bool, bool, Option<Punct>) {
+    if text.is_ascii() {
+        return (true, false, None);
+    }
+    let bytes = text.as_bytes();
+    let (mut simple, mut pair, mut index) = (true, false, 0usize);
+    while index < bytes.len() {
+        if bytes[index] < 0x80 {
+            prev = None;
+            index += 1;
+            continue;
+        }
+        let Some(ch) = text[index..].chars().next() else {
+            break;
+        };
+        if !simple_non_ascii(ch) {
+            simple = false;
+        }
+        let current = punct_class(ch);
+        if let (Some(left), Some(right)) = (prev, current) {
+            pair |= trimmed_mark(left, right).is_some();
+        }
+        prev = current;
+        index += ch.len_utf8();
+    }
+    (simple, pair, prev)
 }
 
 fn punct_code(ch: char) -> u8 {
@@ -942,16 +994,19 @@ fn cluster_extents(runs: &[ShapedRun], glyphs: &[ShapedGlyph]) -> (f32, f32, f32
 }
 
 /// A segment width from the table, or from the same shaping call that the full path uses.
-fn measure_segment(
+fn measure_segment<const RARE: bool>(
     quick: &mut Quick,
     text: &mut TextContext,
     boxes: &BoxTree,
-    style_id: StyleId,
-    qs_index: u32,
+    style: (StyleId, u32),
     segment: &str,
     trim: usize,
     context: ShapeContext<'_>,
-) -> Option<Measured> {
+) -> Option<(f32, f32, f32, f32, f32)> {
+    let (style_id, qs_index) = style;
+    if RARE {
+        quick.rare_facts = RareFacts::default();
+    }
     let style = boxes.style_by_id(style_id);
     let first_char = segment.chars().next().unwrap_or(' ');
     let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs_index, first_char);
@@ -980,6 +1035,8 @@ fn measure_segment(
             (extents.over, extents.under, extents.line_height)
         }
     };
+    let anywhere = qs.anywhere;
+    let spacing_trim = qs.spacing_trim;
     let shape_key = qs.shape_key;
     let generation = text.fonts.generation();
     let mut key = wave_text::font_choice::fnv1a(
@@ -1012,43 +1069,33 @@ fn measure_segment(
     if key == 0 {
         key = 1;
     }
-    let clusters_wanted = style.overflow_wrap == OverflowWrap::Anywhere
-        && style.white_space.allows_wrap()
-        && multi_char(segment);
-    let (punct_first, punct_last, punct_pair) = if style.text_spacing_trim() {
+    let clusters_wanted = RARE && anywhere && multi_char(segment);
+    let (punct_first, punct_last, punct_pair) = if RARE && spacing_trim {
         segment_punct(segment)
     } else {
         (0, 0, false)
     };
     let needs_rare = clusters_wanted || punct_first != 0 || punct_last != 0 || punct_pair;
-    if let Some(slot) = quick.table.lookup(key) {
+    if let Some((width, trailing)) = quick.table.lookup(key) {
         if !needs_rare {
             quick.table_hits += 1;
-            return Some(Measured {
-                width: slot.width,
-                trailing: slot.trailing,
-                over,
-                under,
-                line_height,
-                first: 0.0,
-                last: 0.0,
-                widest: 0.0,
-                trimmed: 0.0,
-            });
+            return Some((width, trailing, over, under, line_height));
         }
         if let Some(rare) = quick.table.rare.lookup(key) {
             quick.table_hits += 1;
-            return Some(Measured {
-                width: slot.width,
-                trailing: slot.trailing,
-                over,
-                under,
-                line_height,
-                first: rare.first,
-                last: rare.last,
-                widest: rare.widest,
-                trimmed: rare.trimmed,
-            });
+            let facts = &mut quick.rare_facts;
+            facts.cluster_first = rare.first;
+            facts.cluster_last = rare.last;
+            facts.cluster_widest = if clusters_wanted { rare.widest } else { -1.0 };
+            facts.punct_first = punct_first;
+            facts.punct_last = punct_last;
+            facts.trim_cap = if punct_first != 0 || punct_last != 0 {
+                style.font_size * 0.5
+            } else {
+                0.0
+            };
+            facts.trimmed = rare.trimmed;
+            return Some((width, trailing, over, under, line_height));
         }
     }
     quick.table_misses += 1;
@@ -1140,18 +1187,20 @@ fn measure_segment(
             widest,
             trimmed,
         });
+        let facts = &mut quick.rare_facts;
+        facts.cluster_first = first;
+        facts.cluster_last = last;
+        facts.cluster_widest = if clusters_wanted { widest } else { -1.0 };
+        facts.punct_first = punct_first;
+        facts.punct_last = punct_last;
+        facts.trim_cap = if punct_first != 0 || punct_last != 0 {
+            style.font_size * 0.5
+        } else {
+            0.0
+        };
+        facts.trimmed = trimmed;
     }
-    Some(Measured {
-        width,
-        trailing,
-        over,
-        under,
-        line_height,
-        first,
-        last,
-        widest,
-        trimmed,
-    })
+    Some((width, trailing, over, under, line_height))
 }
 
 fn multi_char(text: &str) -> bool {
@@ -1181,65 +1230,55 @@ fn segment_punct(segment: &str) -> (u8, u8, bool) {
     (first, last, pair)
 }
 
-fn text_trim(style: &BoxStyle, segment: &str) -> (u8, u8, bool, f32) {
-    if segment.is_ascii() || !style.text_spacing_trim() {
-        return (0, 0, false, 0.0);
-    }
-    let (first, last, pair) = segment_punct(segment);
-    (first, last, pair, style.font_size * 0.5)
-}
-
 #[derive(Clone, Copy)]
 struct TextItem {
     trailing: f32,
+    kept_space: f32,
     visible: bool,
     break_after: bool,
     base: BaselineShift,
 }
 
-fn push_text_item(
+#[inline]
+fn push_text_item<const RARE: bool>(
     quick: &mut Quick,
-    style: &BoxStyle,
-    segment: &str,
-    m: Measured,
+    measured: (f32, f32, f32, f32, f32),
     item: TextItem,
-    has_punct: &mut bool,
 ) {
-    let index = quick.items.len() as u32;
-    let kept_space = if style.white_space == WhiteSpaceMode::PreWrap {
-        item.trailing
-    } else {
-        0.0
-    };
-    let clusters = style.overflow_wrap == OverflowWrap::Anywhere
-        && style.white_space.allows_wrap()
-        && multi_char(segment);
-    let (punct_first, punct_last, pair, trim_cap) = text_trim(style, segment);
-    if clusters || punct_first != 0 || punct_last != 0 || pair {
-        *has_punct |= trim_cap > 0.0 && (punct_first != 0 || punct_last != 0);
-        quick.rare.push(RareItem {
-            index,
-            cluster_first: m.first,
-            cluster_last: m.last,
-            cluster_widest: if clusters { m.widest } else { -1.0 },
-            punct_first,
-            punct_last,
-            trim_cap,
-            trimmed: m.trimmed,
-        });
+    let (width, _trailing, over, under, line_height) = measured;
+    if RARE {
+        let facts = quick.rare_facts;
+        if facts.cluster_widest >= 0.0
+            || facts.punct_first != 0
+            || facts.punct_last != 0
+            || facts.trimmed != 0.0
+        {
+            quick.has_punct |=
+                facts.trim_cap > 0.0 && (facts.punct_first != 0 || facts.punct_last != 0);
+            quick.rare.push(RareItem {
+                index: quick.items.len() as u32,
+                cluster_first: facts.cluster_first,
+                cluster_last: facts.cluster_last,
+                cluster_widest: facts.cluster_widest,
+                punct_first: facts.punct_first,
+                punct_last: facts.punct_last,
+                trim_cap: facts.trim_cap,
+                trimmed: facts.trimmed,
+            });
+        }
     }
     quick.items.push(QItem {
         kind: Kind::Text,
-        width: m.width,
+        width,
         trailing: item.trailing,
-        kept_space,
+        kept_space: item.kept_space,
         visible: item.visible,
         break_after: item.break_after,
         flags: 0,
         base: item.base,
-        over: m.over,
-        under: m.under,
-        line_height: m.line_height,
+        over,
+        under,
+        line_height,
     });
 }
 
@@ -1380,6 +1419,12 @@ pub(super) fn overflow_refused(quick: &Quick, style: &BoxStyle, inline: f32) -> 
     match style.overflow_wrap {
         OverflowWrap::Normal => false,
         OverflowWrap::Anywhere | OverflowWrap::BreakWord => {
+            if quick.rare.is_empty() {
+                return quick
+                    .items
+                    .iter()
+                    .any(|item| item.kind == Kind::Text && item.width > inline);
+            }
             let mut rare_index = 0usize;
             for (index, item) in quick.items.iter().enumerate() {
                 let mut trimmed = 0.0;
@@ -1490,8 +1535,11 @@ pub(super) fn collect_events(
     } = *walk;
     let mut bytes = 0u64;
     let (mut seen, mut prior_space) = (false, false);
+    let mut prev_punct = None;
     flow.clear();
     events.clear();
+    quick.rare_para = false;
+    quick.punct_para = false;
     quick.alignment.clear();
     let mut stack = std::mem::take(&mut quick.stack);
     stack.clear();
@@ -1585,10 +1633,15 @@ pub(super) fn collect_events(
                 if raw.is_empty() {
                     continue;
                 }
-                if !simple_text(raw) {
+                let (simple, pair, last_punct) = simple_text(raw, prev_punct);
+                prev_punct = last_punct;
+                if !simple {
                     quick.stack = stack;
                     return Err(R_WORD_NONASCII);
                 }
+                let qs_style = &quick.style_list[qs_index as usize];
+                quick.rare_para |= qs_style.anywhere;
+                quick.punct_para |= pair;
                 let trims = !seen || prior_space;
                 let start = flow.len();
                 let white_space = quick.style_list[qs_index as usize].white_space;
@@ -1624,10 +1677,15 @@ pub(super) fn collect_events(
                         if raw.is_empty() {
                             continue;
                         }
-                        if !simple_text(raw) {
+                        let (simple, pair, last_punct) = simple_text(raw, prev_punct);
+                        prev_punct = last_punct;
+                        if !simple {
                             quick.stack = stack;
                             return Err(R_WORD_NONASCII);
                         }
+                        let qs_style = &quick.style_list[parent_qs as usize];
+                        quick.rare_para |= qs_style.anywhere;
+                        quick.punct_para |= pair;
                         let trims = !seen || prior_space;
                         let start = flow.len();
                         let white_space = quick.style_list[parent_qs as usize].white_space;
@@ -1816,12 +1874,16 @@ pub(super) fn segment_events(
     breaks: &mut Vec<BreakOpportunity>,
 ) -> Result<(), u8> {
     let mut scratch = std::mem::take(&mut quick.scratch);
-    let result = segment_events_inner(quick, text, boxes, flow, events, breaks, &mut scratch);
+    let result = if quick.rare_para || quick.punct_para {
+        segment_events_inner::<true>(quick, text, boxes, flow, events, breaks, &mut scratch)
+    } else {
+        segment_events_inner::<false>(quick, text, boxes, flow, events, breaks, &mut scratch)
+    };
     quick.scratch = scratch;
     result
 }
 
-fn segment_events_inner(
+fn segment_events_inner<const RARE: bool>(
     quick: &mut Quick,
     text: &mut TextContext,
     boxes: &BoxTree,
@@ -1832,7 +1894,9 @@ fn segment_events_inner(
 ) -> Result<(), u8> {
     quick.items.clear();
     quick.rare.clear();
-    let mut has_punct = false;
+    if RARE {
+        quick.has_punct = false;
+    }
     let mut opaque_between = false;
     let mut prev_text: Option<PrevText> = None;
     for (index, event) in events.iter().enumerate() {
@@ -1922,6 +1986,7 @@ fn segment_events_inner(
                 let boundary = boundary_break(quick, flow, events, index, source, cfg);
                 let keep = !style.white_space.collapses_spaces();
                 let wrap = style.white_space.allows_wrap();
+                let prewrap = style.white_space == WhiteSpaceMode::PreWrap;
                 // Spaces hang before a break, and stay in the width only when nothing wraps.
                 let break_spaces = style.white_space == WhiteSpaceMode::BreakSpaces;
                 let trim_of = |segment: &str| {
@@ -1980,29 +2045,27 @@ fn segment_events_inner(
                                 },
                                 after: "",
                             };
-                            let m = measure_segment(
+                            let measured = measure_segment::<RARE>(
                                 quick,
                                 text,
                                 boxes,
-                                style_id,
-                                qs,
+                                (style_id, qs),
                                 shaped,
                                 trim_of(segment),
                                 context,
                             )
                             .ok_or(R_WORD_NONASCII)?;
-                            push_text_item(
+                            let trailing = measured.1;
+                            push_text_item::<RARE>(
                                 quick,
-                                style,
-                                segment,
-                                m,
+                                measured,
                                 TextItem {
-                                    trailing: m.trailing,
+                                    trailing,
+                                    kept_space: if prewrap { trailing } else { 0.0 },
                                     visible: keep,
                                     break_after: wrap,
                                     base,
                                 },
-                                &mut has_punct,
                             );
                             last_item = Some(quick.items.len() - 1);
                             last_char = ' ';
@@ -2046,29 +2109,27 @@ fn segment_events_inner(
                             },
                             after: after.unwrap_or(""),
                         };
-                        let m = measure_segment(
+                        let measured = measure_segment::<RARE>(
                             quick,
                             text,
                             boxes,
-                            style_id,
-                            qs,
+                            (style_id, qs),
                             shaped,
                             trim_of(segment),
                             context,
                         )
                         .ok_or(R_WORD_NONASCII)?;
-                        push_text_item(
+                        let trailing = measured.1;
+                        push_text_item::<RARE>(
                             quick,
-                            style,
-                            segment,
-                            m,
+                            measured,
                             TextItem {
-                                trailing: m.trailing,
+                                trailing,
+                                kept_space: if prewrap { trailing } else { 0.0 },
                                 visible: true,
                                 break_after: wrap,
                                 base,
                             },
-                            &mut has_punct,
                         );
                         last_item = Some(quick.items.len() - 1);
                         last_char = segment.chars().next().unwrap_or(' ');
@@ -2143,29 +2204,27 @@ fn segment_events_inner(
                                 },
                                 after: after.unwrap_or(""),
                             };
-                            let m = measure_segment(
+                            let measured = measure_segment::<RARE>(
                                 quick,
                                 text,
                                 boxes,
-                                style_id,
-                                qs,
+                                (style_id, qs),
                                 shaped,
                                 trim_of(segment),
                                 context,
                             )
                             .ok_or(R_WORD_NONASCII)?;
-                            push_text_item(
+                            let trailing = measured.1;
+                            push_text_item::<RARE>(
                                 quick,
-                                style,
-                                segment,
-                                m,
+                                measured,
                                 TextItem {
-                                    trailing: if br.mandatory { 0.0 } else { m.trailing },
+                                    trailing: if br.mandatory { 0.0 } else { trailing },
+                                    kept_space: if prewrap { trailing } else { 0.0 },
                                     visible: content(segment, style.white_space),
                                     break_after,
                                     base,
                                 },
-                                &mut has_punct,
                             );
                             last_char = segment.chars().next().unwrap_or(' ');
                             first_segment = false;
@@ -2190,7 +2249,7 @@ fn segment_events_inner(
             }
         }
     }
-    if has_punct {
+    if RARE && quick.has_punct {
         apply_boundary_trim(&mut quick.items, &mut quick.rare);
     }
     Ok(())
@@ -2501,10 +2560,12 @@ fn nodes_key(nodes: &[NodeId]) -> u64 {
 /// Keep the current items for a later width.
 pub(super) fn save_items(quick: &mut Quick) -> (u32, u32) {
     let start = quick.saved.len() as u32;
-    for entry in &quick.rare {
-        let mut saved = *entry;
-        saved.index = saved.index.saturating_add(start);
-        quick.saved_rare.push(saved);
+    if !quick.rare.is_empty() {
+        for entry in &quick.rare {
+            let mut saved = *entry;
+            saved.index = saved.index.saturating_add(start);
+            quick.saved_rare.push(saved);
+        }
     }
     quick.saved.extend_from_slice(&quick.items);
     (start, quick.items.len() as u32)

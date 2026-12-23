@@ -9,7 +9,7 @@ use wave_text::TextContext;
 
 use super::*;
 use super::plain::Lines;
-use super::quick::{self, Kind, Para, Quick};
+use super::quick::{self, Kind, Para, QItem, Quick, RareItem};
 use crate::fragment::{FragmentTree, LayoutCache};
 /// What `LineFinder::widths` is asked for one paragraph.
 pub(crate) type Answer<'a> = &'a mut dyn FnMut(NodeId, &ConstraintSpace) -> Option<(f32, f32)>;
@@ -149,20 +149,89 @@ fn quick_widths(
         LengthPct::Px(px) => px,
         _ => 0.0,
     };
+    let (min, max) = if quick.rare.is_empty() {
+        intrinsic_widths_plain(&quick.items, indent)
+    } else {
+        intrinsic_widths::<true>(&quick.items, &quick.rare, indent)
+    };
+    let sizes = IntrinsicSizes {
+        min_content: ceil_to_layout_unit(min),
+        max_content: ceil_to_layout_unit(max),
+    };
+    let line = (style.display == DisplayMode::TableCell)
+        .then(|| quick::line_from_items(quick, style, block_qs, f32::INFINITY));
+    Some((sizes, line))
+}
+
+fn intrinsic_widths_plain(items: &[QItem], indent: f32) -> (f32, f32) {
+    let (mut min, mut max) = (0.0f32, 0.0f32);
+    let (mut segment, mut line) = (0.0f32, indent);
+    let (mut trailing, mut kept) = (0.0f32, 0.0f32);
+    let mut first = true;
+    for item in items {
+        if item.kind == Kind::Break {
+            min = min.max((segment + if first { indent } else { 0.0 } - trailing - kept).max(0.0));
+            (segment, kept) = (0.0, 0.0);
+            max = max.max((line - trailing).max(0.0));
+            (line, trailing) = (0.0, 0.0);
+            first = false;
+            continue;
+        }
+        let width = if item.kind == Kind::Text {
+            (line + item.width) - line
+        } else {
+            item.width
+        };
+        line += width;
+        segment += width;
+        if item.kind != Kind::Text {
+            continue;
+        }
+        let kept_space = item.kept_space;
+        trailing = item.trailing;
+        let before = if width > 0.0 && kept_space >= width {
+            kept
+        } else {
+            0.0
+        };
+        kept = before + kept_space;
+        if kept > 0.0 {
+            trailing = 0.0;
+        }
+        if item.break_after {
+            min = min.max((segment + if first { indent } else { 0.0 } - trailing - kept).max(0.0));
+            (segment, kept) = (0.0, 0.0);
+            first = false;
+        }
+    }
+    min = min.max((segment + if first { indent } else { 0.0 } - trailing - kept).max(0.0));
+    let line = (line - trailing).max(0.0);
+    (min, max.max(line).max(min))
+}
+
+fn intrinsic_widths<const RARE: bool>(
+    items: &[QItem],
+    rare_items: &[RareItem],
+    indent: f32,
+) -> (f32, f32) {
     let (mut min, mut max) = (0.0f32, 0.0f32);
     let (mut segment, mut line) = (0.0f32, indent);
     let (mut trailing, mut kept) = (0.0f32, 0.0f32);
     let mut first = true;
     let mut rare_index = 0usize;
-    for (index, item) in quick.items.iter().enumerate() {
-        let rare = quick
-            .rare
-            .get(rare_index)
-            .filter(|entry| entry.index as usize == index)
-            .copied();
-        if rare.is_some() {
-            rare_index += 1;
-        }
+    for (index, item) in items.iter().enumerate() {
+        let rare = if RARE {
+            let entry = rare_items
+                .get(rare_index)
+                .filter(|entry| entry.index as usize == index)
+                .copied();
+            if entry.is_some() {
+                rare_index += 1;
+            }
+            entry
+        } else {
+            None
+        };
         if item.kind == Kind::Break {
             min = min.max((segment + if first { indent } else { 0.0 } - trailing - kept).max(0.0));
             (segment, kept) = (0.0, 0.0);
@@ -212,14 +281,7 @@ fn quick_widths(
     }
     min = min.max((segment + if first { indent } else { 0.0 } - trailing - kept).max(0.0));
     let line = (line - trailing).max(0.0);
-    let max = max.max(line).max(min);
-    let sizes = IntrinsicSizes {
-        min_content: ceil_to_layout_unit(min),
-        max_content: ceil_to_layout_unit(max),
-    };
-    let line = (style.display == DisplayMode::TableCell)
-        .then(|| quick::line_from_items(quick, style, block_qs, f32::INFINITY));
-    Some((sizes, line))
+    (min, max.max(line).max(min))
 }
 
 fn full_widths(
