@@ -749,6 +749,11 @@ pub struct SwappedChunk {
     pub(crate) roots: Box<[Value]>,
     pub(crate) atoms: Box<[Atom]>,
     pub(crate) children: Box<[ChunkId]>,
+    // What a closure reads before its name and length become own properties.
+    pub(crate) name: Atom,
+    pub(crate) inferred_name: Atom,
+    pub(crate) length: u16,
+    pub(crate) flags: u16,
 }
 
 impl SwappedChunk {
@@ -831,12 +836,44 @@ impl Chunk {
     }
 
     /// Returns the compiled function name, also while the chunk is evicted.
-    /// `referenced_atoms` puts it first in the atoms an eviction keeps.
     pub(crate) fn name(&self) -> Atom {
         match &self.storage {
             ChunkStorage::Resident(body) => body.name,
-            ChunkStorage::Swapped(meta) => meta.atoms.first().copied().unwrap_or(Atom::INVALID),
+            ChunkStorage::Swapped(meta) => meta.name,
             ChunkStorage::Freed(name) => *name,
+        }
+    }
+
+    /// What the property `name` of a function with this code starts with, also while evicted.
+    pub(crate) fn property_name(&self) -> Atom {
+        match &self.storage {
+            ChunkStorage::Resident(body) => body.property_name(),
+            ChunkStorage::Swapped(meta) => {
+                if meta.name.is_invalid() {
+                    meta.inferred_name
+                } else {
+                    meta.name
+                }
+            }
+            ChunkStorage::Freed(name) => *name,
+        }
+    }
+
+    /// Returns the parameter length of the code, also while the chunk is evicted.
+    pub(crate) fn length(&self) -> u16 {
+        match &self.storage {
+            ChunkStorage::Resident(body) => body.length,
+            ChunkStorage::Swapped(meta) => meta.length,
+            ChunkStorage::Freed(_) => 0,
+        }
+    }
+
+    /// Returns the flags of the code, or `None` when nothing of it is left.
+    pub(crate) fn flags(&self) -> Option<ChunkFlags> {
+        match &self.storage {
+            ChunkStorage::Resident(body) => Some(body.flags),
+            ChunkStorage::Swapped(meta) => Some(ChunkFlags(meta.flags)),
+            ChunkStorage::Freed(_) => None,
         }
     }
 

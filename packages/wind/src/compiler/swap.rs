@@ -472,6 +472,10 @@ pub fn evict_chunk(
             .collect(),
         atoms: body.referenced_atoms().collect(),
         children: body.child_chunks.as_slice().into(),
+        name: body.name,
+        inferred_name: body.inferred_name,
+        length: body.length,
+        flags: body.flags.0,
     }));
     Ok(true)
 }

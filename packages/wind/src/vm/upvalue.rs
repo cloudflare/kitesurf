@@ -462,29 +462,43 @@ impl InitialMeta {
             name: Atom::INVALID,
             bound: false,
         };
-        let Some((cells, mut body)) = closure_code(vm, header) else {
+        let Some(mut code) = closure_code(vm, header) else {
             return found;
         };
         let mut given = 0;
-        if body.flags.has(ChunkFlags::BOUND) {
+        if code.bound {
             found.bound = true;
-            given = cells.len().saturating_sub(BOUND_CELLS) as i32;
-            let target = cells.first().map(|&cell| read_cell(vm, cell));
+            given = code.cells.len().saturating_sub(BOUND_CELLS) as i32;
+            let target = code.cells.first().map(|&cell| read_cell(vm, cell));
             let target = target.and_then(Value::as_object);
-            let Some((_, code)) = target.and_then(|id| closure_code(vm, vm.heap.header(id))) else {
+            let Some(next) = target.and_then(|id| closure_code(vm, vm.heap.header(id))) else {
                 return found;
             };
-            body = code;
+            code = next;
         }
-        found.length = (i32::from(body.length) - given).max(0);
-        found.name = body.property_name();
+        found.length = (i32::from(code.length) - given).max(0);
+        found.name = code.name;
         found
     }
 }
 
-fn closure_code(vm: &Vm, header: ObjHeader) -> Option<(&[UpvalId], &ChunkBody)> {
+struct ClosureCode<'a> {
+    cells: &'a [UpvalId],
+    length: u16,
+    name: Atom,
+    bound: bool,
+}
+
+fn closure_code(vm: &Vm, header: ObjHeader) -> Option<ClosureCode<'_>> {
     let data = vm.heap.closures.get_raw(header.payload as u32)?;
-    Some((&data.upvalues, resident_body(vm, data.chunk?).ok()?))
+    let chunk = vm.chunks.get(data.chunk?)?;
+    let flags = chunk.flags()?;
+    Some(ClosureCode {
+        cells: &data.upvalues,
+        length: chunk.length(),
+        name: chunk.property_name(),
+        bound: flags.has(ChunkFlags::BOUND),
+    })
 }
 
 /// The `length` of a function that has no properties yet. Libraries read it to find out how many

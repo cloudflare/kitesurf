@@ -844,6 +844,49 @@ fn code_that_comes_back_can_be_called_again() {
 }
 
 #[test]
+fn name_and_length_survive_eviction() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "function target(a, b) { return a + b } target(1, 2); \
+             var bound = target.bind(null, 1); 0",
+        )
+        .expect("define");
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.intern("target");
+    let target = vm
+        .global_binding(atom)
+        .expect("target")
+        .value
+        .as_object()
+        .expect("function");
+    let header = vm.heap.header(target);
+    assert_eq!(header.flags & crate::builtins::object::CLOSURE_META_FLAG, 0);
+    let index = header.payload as u32;
+    let chunk = vm
+        .heap
+        .closures
+        .get_raw(index)
+        .expect("data")
+        .chunk
+        .expect("chunk");
+    let store = MemStore::new(1);
+    assert!(evict_chunk(&mut vm.chunks, &vm.frames, chunk, &store).expect("evict"));
+    assert_eq!(
+        engine
+            .eval_script("bound.name + '|' + bound.length")
+            .expect("bound"),
+        "bound target|1"
+    );
+    assert_eq!(
+        engine
+            .eval_script("target.name + '|' + target.length")
+            .expect("target"),
+        "target|2"
+    );
+}
+
+#[test]
 fn compiles_module_and_script_with_globals() {
     let (chunks, atoms, _) =
         compile_source("var g = 1 + 2; function h() { return g; } h();").expect("script");
