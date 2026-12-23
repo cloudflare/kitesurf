@@ -34,7 +34,7 @@ fn holds(vm: &Vm, owner: ObjectId, atom: Atom, expected: Option<ObjectId>) -> bo
 
 /// Whether `then`, `constructor` and the species getter are the ones the realm installed.
 /// Writes to both owners bump the prototype epoch, so one answer lasts until it changes.
-fn protocol_is_intact(vm: &mut Vm) -> bool {
+pub(super) fn protocol_is_intact(vm: &mut Vm) -> bool {
     let promise = vm.intrinsics.promise;
     let (Some(ctor), Some(proto)) = (promise.ctor, promise.proto) else {
         return false;
@@ -153,6 +153,11 @@ pub(super) fn capability_functions(vm: &mut Vm, capability: &Capability) -> (Val
     }
 }
 
+/// A capability's resolving pair starts unused, so the target settles the promise only once.
+fn claim_promise(vm: &mut Vm, promise: ObjectId) -> bool {
+    state::use_resolving_functions(vm, promise, 0)
+}
+
 pub(super) fn resolve_target(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -161,7 +166,11 @@ pub(super) fn resolve_target(
 ) -> R<()> {
     match target {
         ReactionTarget::Nothing => {}
-        ReactionTarget::Promise(promise) => state::resolve_promise(vm, host, promise, value),
+        ReactionTarget::Promise(promise) => {
+            if claim_promise(vm, promise) {
+                state::resolve_promise(vm, host, promise, value);
+            }
+        }
         ReactionTarget::Functions { resolve, .. } => {
             let resolve = Value::from_object(resolve);
             vm.call_value(resolve, Value::UNDEFINED, &[value], host)?;
@@ -178,7 +187,11 @@ pub(super) fn reject_target(
 ) -> R<()> {
     match target {
         ReactionTarget::Nothing => {}
-        ReactionTarget::Promise(promise) => state::reject_promise(vm, host, promise, reason),
+        ReactionTarget::Promise(promise) => {
+            if claim_promise(vm, promise) {
+                state::reject_promise(vm, host, promise, reason);
+            }
+        }
         ReactionTarget::Functions { reject, .. } => {
             let reject = Value::from_object(reject);
             vm.call_value(reject, Value::UNDEFINED, &[reason], host)?;

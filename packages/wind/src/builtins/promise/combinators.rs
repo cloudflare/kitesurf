@@ -17,22 +17,23 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{
-    NATIVE_WORK_PER_STEP, Vm, caught_value, define_data_property, get_element, get_iterator,
-    get_property, is_callable, protocol_step,
+    NATIVE_WORK_PER_STEP, Vm, advance_builtin, caught_value, define_data_property, get_element,
+    get_iterator, get_property, is_callable, protocol_step,
 };
 
+use super::jobs::{self, Job};
 use super::{functions, protocol, state};
 
 const HIDDEN: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 
 /// One call of a combinator. `record` is what its element functions share; `race` needs none,
-/// because the first outcome settles the result and nothing has to be counted.
+/// because the first outcome settles the result and nothing has to be counted. The capability
+/// functions exist only when page code can see them, and then settle in place of `target`.
 #[derive(Clone, Copy)]
 struct Combination {
     ctor: Value,
     resolve_method: Value,
-    resolve: Value,
-    reject: Value,
+    target: ReactionTarget,
     is_plain: bool,
     record: Option<(ObjectId, CombinatorKind)>,
 }
@@ -290,37 +291,91 @@ fn add_place(vm: &mut Vm, combinator: ObjectId) -> u32 {
     append(vm, values, Value::EMPTY)
 }
 
+/// Returns the capability functions, creating them for a plain promise only now. Once they
+/// exist they settle the promise in place of its target, which keeps the single-use guard.
+fn capability_functions(vm: &mut Vm, combination: &mut Combination) -> (Value, Value) {
+    match combination.target {
+        ReactionTarget::Functions { resolve, reject } => {
+            (Value::from_object(resolve), Value::from_object(reject))
+        }
+        ReactionTarget::Promise(promise) => {
+            let (resolve, reject) = state::resolving_functions(vm, promise);
+            let target = ReactionTarget::functions(resolve, reject);
+            combination.target = target;
+            if let Some((combinator, _)) = combination.record
+                && let Some(mut slots) = functions::slots_mut(vm, combinator)
+                && let NativeSlots::Combinator { target, .. } = &mut *slots
+            {
+                *target = combination.target;
+            }
+            (resolve, reject)
+        }
+        ReactionTarget::Nothing => (Value::UNDEFINED, Value::UNDEFINED),
+    }
+}
+
+fn element_function(
+    vm: &mut Vm,
+    combinator: ObjectId,
+    index: u32,
+    outcome: ElementOutcome,
+) -> Value {
+    let slots = NativeSlots::Element {
+        combinator,
+        index,
+        outcome,
+    };
+    let function = functions::alloc(vm, slots, 1);
+    vm.root_temp(function);
+    function
+}
+
 /// Adds a place for the next element and creates the two functions its promise gets.
 /// Both stay rooted in the frame of the caller.
-fn element_functions(vm: &mut Vm, combination: &Combination) -> (Value, Value) {
+fn element_functions(vm: &mut Vm, combination: &mut Combination) -> (Value, Value) {
     let Some((combinator, kind)) = combination.record else {
-        return (combination.resolve, combination.reject);
+        return capability_functions(vm, combination);
     };
     let index = add_place(vm, combinator);
-    let mut element = |outcome| {
-        let slots = NativeSlots::Element {
-            combinator,
-            index,
-            outcome,
-        };
-        let function = functions::alloc(vm, slots, 1);
-        vm.root_temp(function);
-        function
-    };
     match kind {
-        CombinatorKind::All => (element(ElementOutcome::Value), combination.reject),
-        CombinatorKind::Any => (combination.resolve, element(ElementOutcome::Value)),
-        CombinatorKind::AllSettled => (
-            element(ElementOutcome::Fulfilled),
-            element(ElementOutcome::Rejected),
-        ),
+        CombinatorKind::All => {
+            let (_, reject) = capability_functions(vm, combination);
+            let on_fulfilled = element_function(vm, combinator, index, ElementOutcome::Value);
+            (on_fulfilled, reject)
+        }
+        CombinatorKind::Any => {
+            let (resolve, _) = capability_functions(vm, combination);
+            let on_rejected = element_function(vm, combinator, index, ElementOutcome::Value);
+            (resolve, on_rejected)
+        }
+        CombinatorKind::AllSettled => {
+            let fulfilled = element_function(vm, combinator, index, ElementOutcome::Fulfilled);
+            let rejected = element_function(vm, combinator, index, ElementOutcome::Rejected);
+            (fulfilled, rejected)
+        }
+    }
+}
+
+/// Builds the reaction that holds one plain promise element. Only `race` settles the capability
+/// directly; the other kinds store the value in their shared record.
+fn plain_reaction(vm: &mut Vm, combination: &mut Combination) -> Reaction {
+    match combination.record {
+        Some((combinator, _)) => Reaction::Element {
+            combinator,
+            index: add_place(vm, combinator),
+        },
+        None => Reaction::Handlers {
+            on_fulfilled: None,
+            on_rejected: None,
+            target: combination.target,
+        },
     }
 }
 
 fn add_item(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    combination: &Combination,
+    combination: &mut Combination,
     item: Value,
 ) -> R<()> {
     with_roots(vm, |vm| {
@@ -332,7 +387,13 @@ fn add_item(
             ..
         } = *combination;
         let original = vm.intrinsics.promise.resolve;
-        let promise = if is_plain && resolve_method.as_object() == original {
+        let plain_resolve = is_plain && resolve_method.as_object() == original;
+        if plain_resolve && !item.is_object() && protocol::protocol_is_intact(vm) {
+            let reaction = plain_reaction(vm, combination);
+            jobs::enqueue(vm, host, Job::react(reaction, Ok(item)));
+            return Ok(());
+        }
+        let promise = if plain_resolve {
             protocol::promise_resolve(vm, host, ctor, item)?
         } else {
             vm.call_value(resolve_method, ctor, &[item], host)?
@@ -342,17 +403,7 @@ fn add_item(
             && let Some(id) = promise.as_object()
             && protocol::plain_then(vm, id).is_some()
         {
-            let reaction = match combination.record {
-                Some((combinator, _)) => Reaction::Element {
-                    combinator,
-                    index: add_place(vm, combinator),
-                },
-                None => Reaction::Handlers {
-                    on_fulfilled: combination.resolve.as_object(),
-                    on_rejected: combination.reject.as_object(),
-                    target: ReactionTarget::Nothing,
-                },
-            };
+            let reaction = plain_reaction(vm, combination);
             state::react_to(vm, host, id, reaction);
             return Ok(());
         }
@@ -378,7 +429,7 @@ fn close_after_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value)
 fn add_iterable(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    combination: &Combination,
+    combination: &mut Combination,
     iterable: Value,
 ) -> Result<(), Value> {
     let (iterator, next) =
@@ -386,9 +437,13 @@ fn add_iterable(
     vm.root_temp(iterator);
     vm.root_temp(next);
     loop {
-        let step = vm
-            .charge_work(NATIVE_WORK_PER_STEP)
-            .and_then(|()| protocol_step(vm, host, iterator, next));
+        let step = vm.charge_work(NATIVE_WORK_PER_STEP).and_then(|()| {
+            Ok(match advance_builtin(vm, host, iterator, next)? {
+                Some(Some(item)) => (item, false),
+                Some(None) => (Value::UNDEFINED, true),
+                None => protocol_step(vm, host, iterator, next)?,
+            })
+        });
         let (item, done) = step.map_err(|error| caught_value(vm, &error))?;
         if done {
             return Ok(());
@@ -405,7 +460,7 @@ fn add_iterable(
 fn add_properties(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    combination: &Combination,
+    combination: &mut Combination,
     promises: Value,
 ) -> R<()> {
     if !promises.is_object() {
@@ -461,34 +516,35 @@ fn combine(
         vm.root_temp(ctor);
         vm.root_temp(items);
         let capability = protocol::new_capability(vm, host, ctor)?;
-        let (resolve, reject) = protocol::capability_functions(vm, &capability);
-        let target = ReactionTarget::functions(resolve, reject);
+        let mut combination = Combination {
+            ctor,
+            resolve_method: Value::UNDEFINED,
+            target: capability.target,
+            is_plain: matches!(capability.target, ReactionTarget::Promise(_)),
+            record: None,
+        };
         let outcome = (|| -> Result<(), Value> {
-            let resolve_method =
+            let method =
                 resolve_method(vm, host, ctor).map_err(|error| caught_value(vm, &error))?;
-            let record = kind.map(|kind| (new_record(vm, kind, keyed, target), kind));
-            let combination = Combination {
-                ctor,
-                resolve_method,
-                resolve,
-                reject,
-                is_plain: matches!(capability.target, ReactionTarget::Promise(_)),
-                record,
-            };
+            combination.resolve_method = method;
+            if let Some(kind) = kind {
+                let record = new_record(vm, kind, keyed, combination.target);
+                combination.record = Some((record, kind));
+            }
             if keyed {
-                add_properties(vm, host, &combination, items)
+                add_properties(vm, host, &mut combination, items)
                     .map_err(|error| caught_value(vm, &error))?;
             } else {
-                add_iterable(vm, host, &combination, items)?;
+                add_iterable(vm, host, &mut combination, items)?;
             }
-            let Some((record, _)) = record else {
+            let Some((record, _)) = combination.record else {
                 return Ok(());
             };
             count_down(vm, host, record).map_err(|error| caught_value(vm, &error))
         })();
         if let Err(reason) = outcome {
             vm.root_temp(reason);
-            protocol::reject_target(vm, host, target, reason)?;
+            protocol::reject_target(vm, host, combination.target, reason)?;
         }
         Ok(capability.promise)
     })

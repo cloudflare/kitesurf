@@ -97,12 +97,12 @@ fn combinators_create_no_functions_that_nobody_can_see() {
     let setup = "const done = Promise.resolve(1), no = Promise.reject(1), \
                  own = Promise.resolve(1); own.then = own.then; no.catch(() => {});";
     for (body, expected) in [
-        ("Promise.all([done, i, done]);", 3),
-        ("Promise.allSettled([done, no, i]);", 3),
-        ("Promise.any([no, done]);", 3),
-        ("Promise.race([done, i]);", 2),
+        ("Promise.all([done, i, done]);", 1),
+        ("Promise.allSettled([done, no, i]);", 1),
+        ("Promise.any([no, done]);", 1),
+        ("Promise.race([done, i]);", 0),
         ("Promise.all([own, done]);", 4),
-        ("Promise.allSettled([own, done]);", 5),
+        ("Promise.allSettled([own, done]);", 3),
         ("Promise.any([own, done]);", 4),
         ("Promise.race([own, done]);", 2),
     ] {

@@ -299,3 +299,212 @@ fn standalone_microtask_queue_is_fifo_and_bounded() {
     let empty = fresh.drain_microtasks(&mut realm.vm, &mut host, 5);
     assert_eq!(empty.expect("empty"), 0);
 }
+
+#[test]
+fn combinators_cover_primitives_promises_and_rejections() {
+    let mut realm = make_realm();
+    let mut host = RecordingHost::default();
+    let setup = r#"
+        var results = {};
+        var settledLog = [];
+        Promise.all([1, 2, 3]).then(function(v) { results.all = v.join(','); });
+        Promise.allSettled([1]).then(function(v) {
+          results.settled = v[0].status + ':' + v[0].value;
+        });
+        Promise.race([9, 8]).then(function(v) { results.race = String(v); });
+        Promise.any([Promise.reject('no'), 7]).then(function(v) {
+          results.any = String(v);
+        });
+        Promise.all([Promise.resolve(4), Promise.reject('bad')]).catch(function(e) {
+          results.rejectAll = String(e);
+        });
+        Promise.allSettled([Promise.resolve(5), Promise.reject('why')]).then(function(v) {
+          settledLog.push(v[0].status + ':' + v[0].value,
+            v[1].status + ':' + v[1].reason);
+        });
+        Promise.race([Promise.reject('fast'), Promise.resolve('slow')]).catch(function(e) {
+          results.rejectRace = String(e);
+        });
+        Promise.any([Promise.reject('a'), Promise.reject('b')]).catch(function(e) {
+          results.rejectAny = e.errors.join('/');
+        });
+        "ok";
+    "#;
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, setup).expect("setup"),
+        "ok"
+    );
+    let check = r#"
+        [results.all, results.settled, results.race, results.any, results.rejectAll,
+          results.rejectRace, results.rejectAny, settledLog.join(',')].join('|');
+    "#;
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, check).expect("check"),
+        "1,2,3|fulfilled:1|9|7|bad|fast|a/b|fulfilled:5,rejected:why"
+    );
+}
+
+#[test]
+fn combinators_accept_thenables_and_overridden_resolve() {
+    let mut realm = make_realm();
+    let mut host = RecordingHost::default();
+    let setup = r#"
+        var log = [];
+        Promise.all([
+          { then: function(resolve) { log.push('then1'); resolve(3); } },
+          { then: function(resolve) { resolve(4); } }
+        ]).then(function(v) { log.push('all:' + v.join(',')); });
+        Promise.allSettled([
+          { then: function(_, reject) { reject('r'); } }
+        ]).then(function(v) {
+          log.push('settled:' + v[0].status + ':' + v[0].reason);
+        });
+        var originalResolve = Promise.resolve;
+        Promise.resolve = function(v) {
+          log.push('custom:' + v);
+          return v === 2
+            ? { then: function(resolve) { resolve(20); } }
+            : originalResolve.call(this, v);
+        };
+        Promise.all([1, 2]).then(function(v) { log.push('customAll:' + v.join(',')); });
+        Promise.resolve = originalResolve;
+        "ok";
+    "#;
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, setup).expect("setup"),
+        "ok"
+    );
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, "log.sort().join('|')").expect("log"),
+        "all:3,4|custom:1|custom:2|customAll:1,20|settled:rejected:r|then1"
+    );
+}
+
+#[test]
+fn combinators_interleave_with_promise_then_like_v8() {
+    let mut realm = make_realm();
+    let mut host = RecordingHost::default();
+    let setup = r#"
+        var log = [];
+        Promise.all([1, Promise.resolve(2)]).then(function() { log.push('all'); });
+        Promise.resolve()
+          .then(function() { log.push('a'); })
+          .then(function() { log.push('b'); });
+        Promise.race([Promise.resolve('r'), 9]).then(function(v) { log.push('race:' + v); });
+        "ok";
+    "#;
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, setup).expect("setup"),
+        "ok"
+    );
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, "log.join(',')").expect("log"),
+        "a,all,b,race:r"
+    );
+}
+
+#[test]
+fn combinators_work_for_a_promise_subclass() {
+    let mut realm = make_realm();
+    let mut host = RecordingHost::default();
+    let setup = r#"
+        var syncFlags = [];
+        var log = [];
+        class P extends Promise {}
+        var ap = P.all([1, P.resolve(2)]);
+        syncFlags.push(ap instanceof P);
+        ap.then(function(v) { log.push('all:' + v.join(',')); });
+        var sp = P.allSettled([P.resolve(3), P.reject(4)]);
+        syncFlags.push(sp instanceof P);
+        sp.then(function(v) {
+          log.push('settled:' + v.map(function(x) {
+            return x.status + (x.status === 'fulfilled' ? x.value : x.reason);
+          }).join('|'));
+        });
+        var rp = P.race([P.resolve(5)]);
+        syncFlags.push(rp instanceof P);
+        rp.then(function(v) { log.push('race:' + v); });
+        var yp = P.any([P.reject(6), P.resolve(7)]);
+        syncFlags.push(yp instanceof P);
+        yp.then(function(v) { log.push('any:' + v); });
+        "ok";
+    "#;
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, setup).expect("setup"),
+        "ok"
+    );
+    let check = "syncFlags.join(',') + '|' + log.sort().join(',')";
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, check).expect("check"),
+        "true,true,true,true|all:1,2,any:7,race:5,settled:fulfilled3|rejected4"
+    );
+}
+
+#[test]
+fn combinators_close_iterators_that_throw() {
+    let mut realm = make_realm();
+    let mut host = RecordingHost::default();
+    let setup = r#"
+        var log = [];
+        var make = function() {
+          return {
+            [Symbol.iterator]: function() {
+              var i = 0;
+              return {
+                next: function() {
+                  i += 1;
+                  if (i === 3) throw new Error('boom');
+                  return { value: i, done: false };
+                },
+                return: function() { log.push('closed'); return {}; }
+              };
+            }
+          };
+        };
+        Promise.all(make()).then(function() { log.push('resolved'); }, function(e) {
+          log.push('all:' + e.message);
+        });
+        Promise.race(make()).catch(function(e) { log.push('race:' + e.message); });
+        Promise.allSettled(make()).then(function() {}, function(e) {
+          log.push('settled:' + e.message);
+        });
+        Promise.any(make()).catch(function(e) { log.push('any:' + e.message); });
+        "ok";
+    "#;
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, setup).expect("setup"),
+        "ok"
+    );
+    let check = r#"
+        log.filter(function(x) { return x === 'closed'; }).length + '|' +
+          log.filter(function(x) { return x !== 'closed'; }).sort().join(',');
+    "#;
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, check).expect("check"),
+        "0|all:boom,any:boom,race:boom,settled:boom"
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_promise_combinators() {
+    use std::time::Instant;
+    let mut realm = make_realm();
+    let mut host = RecordingHost::default();
+    eval_value(
+        &mut realm,
+        &mut host,
+        "var prims = Array.from({ length: 100 }, function(_, i) { return i; }); \
+         var proms = Array.from({ length: 100 }, function(_, i) { \
+           return Promise.resolve(i); });",
+    )
+    .expect("setup");
+    let source = "Promise.all(prims); Promise.race(proms); Promise.allSettled(proms);";
+    let start = Instant::now();
+    for _ in 0..1_000 {
+        eval_value(&mut realm, &mut host, source).expect("combinators");
+        drain_microtasks(&mut realm.vm, &mut host, 4096).expect("drain");
+    }
+    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+    println!("bench_promise_combinators: {:.2} ms", elapsed);
+}

@@ -241,7 +241,12 @@ pub(super) fn promise_ctor(
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(executor);
-        let proto = new_target_prototype(vm, host, this, vm.intrinsics.promise.proto)?;
+        // The intrinsic constructor's prototype is fixed, so `new Promise` skips the lookup.
+        let proto = if this.as_object() == vm.intrinsics.promise.ctor {
+            vm.intrinsics.promise.proto
+        } else {
+            new_target_prototype(vm, host, this, vm.intrinsics.promise.proto)?
+        };
         if let Some(proto) = proto {
             vm.root_temp(Value::from_object(proto));
         }
