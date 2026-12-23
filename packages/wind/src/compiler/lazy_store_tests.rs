@@ -540,3 +540,46 @@ fn lazy_compiled_chunks_verify_and_stubs_are_untouched() {
         assert_eq!(body.source_span.end, end);
     }
 }
+
+#[test]
+fn immediate_call_apply_bind_and_sequence_compile_eagerly() {
+    let cases = [
+        (
+            "(function(a){ return [this.x, a, String(arguments.callee).startsWith('function(a)')].join('|') }).call({ x: 3 }, 4)",
+            "3|4|true",
+        ),
+        ("(function(a, b){ return a + b }).apply(null, [5, 6])", "11"),
+        ("(function(a, b){ return a + b }).bind(null, 2)(3)", "5"),
+        ("(0, function(a){ return a * 2 })(7)", "14"),
+        (
+            "(function(r, f){ return f(4) }).call(this, this, function(v){ return v + 3 })",
+            "7",
+        ),
+        (
+            "(function(r, f){ return f(4) }).bind(this, this, function(v){ return v + 3 })()",
+            "7",
+        ),
+    ];
+    for (source, expected) in cases {
+        let mut eager = crate::Engine::new().expect("eager");
+        assert_eq!(eager.eval_script(source).expect(source), expected);
+        let mut lazy = crate::Engine::new().expect("lazy");
+        lazy.realm_mut().vm.enable_lazy_compilation(0);
+        assert_eq!(lazy.eval_script(source).expect(source), expected);
+        assert_eq!(
+            lazy.realm().vm.lazy_run_stats(),
+            (0, 0, 0),
+            "source {source}"
+        );
+    }
+    for source in [
+        "var f = (function(){ return 1 }).bind(null); 0",
+        "var g = (function(){ return 1 }).toString(); 0",
+    ] {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.enable_lazy_compilation(0);
+        engine.eval_script(source).expect(source);
+        let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+        assert_eq!((created, compiled), (1, 0), "source {source}");
+    }
+}

@@ -4,9 +4,11 @@
 
 //! Parser-side lazy metadata: reference collection and function flags.
 
+use smallvec::SmallVec;
+
 use crate::atom::Atom;
 use crate::parser::Parser;
-use crate::parser::ast::{ExprId, ExprKind, LazyBits, Range};
+use crate::parser::ast::{ExprId, ExprKind, LazyBits, MemberProp, Range};
 
 /// The names that each function around the current place refers to, itself or in an inner one.
 /// The atom table remembers which function used a name last, so there is no set per function.
@@ -106,11 +108,11 @@ impl Parser<'_> {
         self.lazy_depth = depth;
     }
 
-    pub(crate) fn mark_immediate_callee(&mut self, mut callee: ExprId) -> bool {
-        while let ExprKind::Paren { inner } = self.arena.expr(callee).kind {
-            callee = inner;
+    pub(crate) fn mark_immediate_function(&mut self, mut expr: ExprId) -> bool {
+        while let ExprKind::Paren { inner } = self.arena.expr(expr).kind {
+            expr = inner;
         }
-        let func = match self.arena.expr(callee).kind {
+        let func = match self.arena.expr(expr).kind {
             ExprKind::Function(func) | ExprKind::Arrow(func) => func,
             _ => return false,
         };
@@ -118,6 +120,73 @@ impl Parser<'_> {
             .lazy
             .set(LazyBits::IMMEDIATE);
         true
+    }
+
+    pub(crate) fn mark_immediate_args(&mut self, args: Range) {
+        for offset in 0..args.len {
+            let arg = self.arena.expr_items(args)[offset as usize];
+            self.mark_immediate_function(arg);
+        }
+    }
+
+    fn bind_target(&self, mut callee: ExprId) -> Option<ExprId> {
+        loop {
+            match self.arena.expr(callee).kind {
+                ExprKind::Paren { inner } => callee = inner,
+                ExprKind::Sequence { items } => {
+                    callee = *self.arena.expr_items(items).last()?;
+                }
+                ExprKind::Member {
+                    object,
+                    property: MemberProp::Ident(atom),
+                    ..
+                } if self.atom_is(atom, "bind") => return Some(object),
+                _ => return None,
+            }
+        }
+    }
+
+    pub(crate) fn mark_immediate_callee(&mut self, mut callee: ExprId) -> bool {
+        let mut bind_args: SmallVec<[Range; 2]> = SmallVec::new();
+        loop {
+            match self.arena.expr(callee).kind {
+                ExprKind::Paren { inner } => callee = inner,
+                ExprKind::Sequence { items } => {
+                    let Some(&last) = self.arena.expr_items(items).last() else {
+                        return false;
+                    };
+                    callee = last;
+                }
+                ExprKind::Member {
+                    object,
+                    property: MemberProp::Ident(atom),
+                    ..
+                } if matches!(self.atom_text(atom), "call" | "apply") => {
+                    callee = object;
+                }
+                ExprKind::Call {
+                    callee: inner,
+                    args,
+                    ..
+                } => {
+                    let Some(object) = self.bind_target(inner) else {
+                        return false;
+                    };
+                    bind_args.push(args);
+                    callee = object;
+                }
+                ExprKind::Function(func) | ExprKind::Arrow(func) => {
+                    self.arena.functions[func.0 as usize]
+                        .lazy
+                        .set(LazyBits::IMMEDIATE);
+                    for args in bind_args {
+                        self.mark_immediate_args(args);
+                    }
+                    return true;
+                }
+                _ => return false,
+            }
+        }
     }
 
     pub(crate) fn function_lazy_bits(&self, allowed: bool) -> LazyBits {
