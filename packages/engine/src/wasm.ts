@@ -14,6 +14,7 @@ import { forEachUtf8ByteChunk, forEachUtf8Chunk } from "./utf8-chunks.ts";
 import {
   initSync,
   DomHandle,
+  DomParse,
   DocScanner,
   ZlibTextEncoder,
   ZlibTextDecoder,
@@ -82,8 +83,23 @@ function ensureInit(): void {
 
 // `scripting` is on for a document whose scripts run, so its <noscript> stays inert; it is off
 // for frames whose scripts were stripped, which keep their fallback content.
-export function createDom(html: string, baseUrl: string, scripting: boolean): DomHandle {
+export function createDom(
+  html: string,
+  baseUrl: string,
+  scripting: boolean,
+  defaultStyle?: string,
+): DomHandle {
   ensureInit();
+  if (defaultStyle) {
+    const parse = new DomParse(baseUrl, scripting, undefined, undefined);
+    try {
+      parse.setDefaultStyle(defaultStyle);
+      parse.feed(new TextEncoder().encode(html));
+      return parse.finish();
+    } finally {
+      parse.free();
+    }
+  }
   return scripting ? DomHandle.scripted(html, baseUrl) : new DomHandle(html, baseUrl);
 }
 
