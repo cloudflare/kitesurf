@@ -16,7 +16,7 @@ use crate::compiler::scope::{
 };
 use crate::error::Span;
 use crate::parser::PError as JsError;
-use crate::parser::ast::{FunctionAst, LazyBits, PatId, PatKind};
+use crate::parser::ast::{ExprId, ExprKind, FunctionAst, LazyBits, MemberProp, PatId, PatKind};
 
 /// Every call of the function clears these registers, so there should not be many of them.
 /// Longer argument lists are rare, and still work with an object.
@@ -191,7 +191,8 @@ impl<'a> Compiler<'a> {
                 0 => self.emit_ext(ExtOp::CreateArguments, u16::from(reg), payload, span),
                 kept => self.emit_abc(Opcode::KeepArguments, reg, kept, 0, span),
             }
-        } else if let Some(reg) = self.ctx().arguments_length_reg {
+        }
+        if let Some(reg) = self.ctx().arguments_length_reg {
             self.emit_ext(ExtOp::GetArgumentsLength, u16::from(reg), 0, span);
         }
         if let Some(reg) = new_target {
@@ -201,6 +202,81 @@ impl<'a> Compiler<'a> {
             let payload = 0xFFu32 | (u32::from(SCOPE_FROM_CLOSURE) << 8);
             self.emit_ext(ExtOp::PushScope, u16::from(reg), payload, span);
         }
+    }
+
+    pub(crate) fn is_arguments_length(&self, expr: ExprId) -> bool {
+        let ExprKind::Member {
+            object,
+            property: MemberProp::Ident(atom),
+            optional: false,
+        } = self.arena.expr(expr).kind
+        else {
+            return false;
+        };
+        let inner = crate::compiler::expr::unwrap_paren(self.arena, object);
+        self.ctx().arguments_length_reg.is_some()
+            && atom == Atom::LENGTH
+            && matches!(
+                self.arena.expr(inner).kind,
+                ExprKind::Identifier(name) if name == self.atom_arguments
+            )
+    }
+
+    pub(crate) fn indexed_arguments_reg(&self, object: ExprId) -> Option<u8> {
+        if self.ctx().kept_arguments == 0 || self.ctx().arguments_length_reg.is_none() {
+            return None;
+        }
+        let inner = crate::compiler::expr::unwrap_paren(self.arena, object);
+        let is_args = matches!(
+            self.arena.expr(inner).kind,
+            ExprKind::Identifier(name) if name == self.atom_arguments
+        );
+        let binding = self
+            .local_binding(self.atom_arguments)
+            .filter(|_| is_args)?;
+        (binding.kind == BindingKind::Arguments).then_some(binding.reg)
+    }
+
+    pub(crate) fn is_indexed_arguments(&self, expr: ExprId) -> bool {
+        let ExprKind::Member {
+            object,
+            property: MemberProp::Expr(_),
+            optional: false,
+        } = self.arena.expr(expr).kind
+        else {
+            return false;
+        };
+        self.indexed_arguments_reg(object).is_some()
+    }
+
+    pub(crate) fn emit_get_argument(
+        &mut self,
+        dst: u8,
+        list_reg: u8,
+        key_expr: ExprId,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let header = u16::from(dst) | (u16::from(list_reg) << 8);
+        if let Some(value) = self.const_expr_value(key_expr)
+            && let Some(index) = value.as_i32()
+            && (0..=i32::from(u16::MAX)).contains(&index)
+        {
+            let payload = crate::vm::arguments::ARG_INDEX_IMM | (index as u32);
+            self.emit_ext(ExtOp::GetArgument, header, payload, span);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let key_reg = match self.try_direct_local(key_expr)? {
+            Some(reg) => reg,
+            None => {
+                let tmp = self.alloc_temp(span)?;
+                self.compile_expr_to(key_expr, tmp)?;
+                tmp
+            }
+        };
+        self.emit_ext(ExtOp::GetArgument, header, u32::from(key_reg), span);
+        self.free_temps(mark);
+        Ok(())
     }
 
     pub(super) fn bind_pattern_names_param(

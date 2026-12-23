@@ -656,23 +656,6 @@ impl<'a> Compiler<'a> {
         Ok((dst, mark))
     }
 
-    pub(crate) fn is_arguments_length(&self, expr: ExprId) -> bool {
-        let ExprKind::Member {
-            object,
-            property: MemberProp::Ident(atom),
-            optional: false,
-        } = self.arena.expr(expr).kind
-        else {
-            return false;
-        };
-        self.ctx().arguments_length_reg.is_some()
-            && atom == Atom::LENGTH
-            && matches!(
-                self.arena.expr(unwrap_paren(self.arena, object)).kind,
-                ExprKind::Identifier(name) if name == self.atom_arguments
-            )
-    }
-
     pub(crate) fn try_direct_local(&mut self, expr: ExprId) -> Result<Option<u8>, JsError> {
         let mut id = expr;
         while let ExprKind::Paren { inner } = self.arena.expr(id).kind {
@@ -945,6 +928,9 @@ impl<'a> Compiler<'a> {
                 self.emit_private_get(dst, obj, atom, span)
             }
             MemberProp::Expr(key_expr) => {
+                if let Some(list_reg) = self.indexed_arguments_reg(object) {
+                    return self.emit_get_argument(dst, list_reg, key_expr, span);
+                }
                 self.emit_element(dst, (object, key_expr), false, span, span)
             }
         }

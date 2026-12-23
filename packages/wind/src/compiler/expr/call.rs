@@ -376,7 +376,10 @@ impl<'a> Compiler<'a> {
     /// Returns the register of the `arguments` object that `x.apply(y, arguments)` may have to
     /// make. `Scan` has to refuse every function with a use that this does not recognize.
     pub(crate) fn applied_arguments(&self, callee: ExprId, args: &[ExprId]) -> Option<u8> {
-        if self.ctx().kept_arguments == 0 || !self.is_method_call(callee) {
+        if self.ctx().kept_arguments == 0
+            || self.ctx().arguments_length_reg.is_some()
+            || !self.is_method_call(callee)
+        {
             return None;
         }
         let &[this, list] = args else { return None };

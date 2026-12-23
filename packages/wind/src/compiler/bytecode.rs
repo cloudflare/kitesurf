@@ -315,6 +315,7 @@ impl ExtOp {
             84 => Self::IterSkipClose,
             85 => Self::IterStepPair,
             86 => Self::GetArgumentsLength,
+            87 => Self::GetArgument,
             _ => return None,
         })
     }
@@ -493,6 +494,7 @@ pub enum ExtOp {
     IterSkipClose = 84,
     IterStepPair = 85,
     GetArgumentsLength = 86,
+    GetArgument = 87,
 }
 
 /// Operand of `CmpPrimJmp` that matches `undefined` and `null`, as `== null` does.

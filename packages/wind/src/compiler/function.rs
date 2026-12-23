@@ -691,12 +691,19 @@ impl<'a> Compiler<'a> {
             true => self.arguments_use(fn_id, &plans),
             false => ArgumentsUse::Object,
         };
+        let indexed_arguments =
+            uses_arguments && arguments_use == ArgumentsUse::Indexed && !is_generator && !is_async;
         let virtual_arguments_length = uses_arguments
-            && arguments_use == ArgumentsUse::LengthOnly
+            && matches!(
+                arguments_use,
+                ArgumentsUse::LengthOnly | ArgumentsUse::Indexed
+            )
             && !is_generator
             && !is_async;
         let kept_arguments = match arguments_use {
-            ArgumentsUse::Applied if !is_generator && !is_async => self.keep_arguments(span)?,
+            ArgumentsUse::Applied | ArgumentsUse::Indexed if !is_generator && !is_async => {
+                self.keep_arguments(span)?
+            }
             _ => 0,
         };
         let new_target_reg = self.bind_new_target(stores_new_target, span)?;
@@ -817,7 +824,11 @@ impl<'a> Compiler<'a> {
                     resets.push((reg, wide));
                 }
             }
-            let arguments_reg = if virtual_arguments_length {
+            let arguments_reg = if indexed_arguments {
+                let len_reg = self.alloc_hidden_local(span)?;
+                self.ctx_mut().arguments_length_reg = Some(len_reg);
+                self.bind_arguments_object(true, span)?
+            } else if virtual_arguments_length {
                 let reg = self.alloc_hidden_local(span)?;
                 self.ctx_mut().arguments_length_reg = Some(reg);
                 None

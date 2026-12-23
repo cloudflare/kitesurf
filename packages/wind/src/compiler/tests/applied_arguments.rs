@@ -97,8 +97,6 @@ fn only_functions_that_only_read_arguments_length_skip_the_object() {
         );
     }
     for source in [
-        "(function () { return arguments[0] })",
-        "(function () { return arguments[\"length\"] })",
         "(function () { return arguments.callee })",
         "(function () { return arguments })",
         "(function () { return arguments.length() })",
@@ -167,6 +165,136 @@ fn virtual_arguments_length_counts_real_caller_arguments_without_objects() {
         assert_eq!(result, "0|1|2|10|3|4|5|3|4|3,3|4|2:4|3", "mode {mode}");
         assert_eq!(made, 0, "arguments objects with mode {mode}");
     }
+}
+
+#[test]
+fn only_functions_that_only_index_arguments_use_get_argument() {
+    for source in [
+        "(function (a) { return arguments[0] })",
+        "(function (a) { 'use strict'; return arguments[0] })",
+        "(function (a, b) { return arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : 0 })",
+        "(function () { var out = []; for (var i = 0; i < arguments.length; i++) out.push(arguments[i]); return out })",
+        "(function () { return arguments[arguments.length - 1] })",
+        "(function () { return arguments[0] | 0 })",
+        "(function () { return arguments[0]?.x })",
+        "(function () { return arguments[\"length\"] })",
+    ] {
+        assert!(
+            count_ext(source, ExtOp::GetArgument) >= 1,
+            "GetArgument of {source}"
+        );
+        assert_eq!(
+            count_ext(source, ExtOp::CreateArguments),
+            0,
+            "CreateArguments of {source}"
+        );
+    }
+    for source in [
+        "(function (a) { a = 1; return arguments[0] })",
+        "(function (a) { 'use strict'; a = 1; return arguments[0] })",
+        "(function () { return arguments[0]() })",
+        "(function () { return arguments?.[0] })",
+        "(function () { return () => arguments[0] })",
+        "(function () { arguments[0] = 1; return arguments[0] })",
+        "(function () { delete arguments[0]; return arguments[0] })",
+        "(function () { g.apply(this, arguments); return arguments[0] })",
+        "(function () { return [].slice.call(arguments)[0] + arguments[0] })",
+        "(function () { eval(\"\"); return arguments[0] })",
+        "(function (o) { with (o) { return arguments[0] } })",
+        "(function (arguments) { return arguments[0] })",
+        "(function () { var arguments; return arguments[0] })",
+        "(function () { { let arguments = [9]; return arguments[0] } })",
+        "(function (a = 1) { return arguments[0] })",
+        "(function (...r) { return arguments[0] })",
+        "(function* () { yield arguments[0] })",
+        "(async function () { return arguments[0] })",
+    ] {
+        assert_eq!(
+            count_ext(source, ExtOp::GetArgument),
+            0,
+            "GetArgument of {source}"
+        );
+    }
+}
+
+#[test]
+fn indexed_arguments_read_kept_registers_and_fall_back_cleanly() {
+    for mode in ["", "'use strict';"] {
+        let source = format!(
+            "function def(a, b) {{ {mode} return arguments[0] + ':' + (arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : 9) }}
+             function sum() {{ {mode} var total = 0; for (var i = 0; i < arguments.length; i++) total += arguments[i]; return total }}
+             function last() {{ {mode} return arguments[arguments.length - 1] }}
+             function trunc() {{ {mode} return arguments[0] | 0 }}
+             function opt() {{ {mode} return arguments[0]?.x }}
+             function Box(a, b) {{ {mode} this.v = arguments[1] }}
+             function pick1() {{ {mode} return arguments[1] }}
+             [
+                 def(1), def(1, undefined), def(1, 2),
+                 sum(), sum(1, 2, 3), sum(1, 2, 3, 4, 5, 6, 7, 8),
+                 last(4, 5, 6), trunc(7.9), opt({{ x: 3 }}),
+                 sum.call(null, 2, 3), sum.apply(null, [4, 5]), sum.bind(null, 1, 2)(3),
+                 new Box(8, 9).v, Reflect.construct(Box, [2, 6]).v,
+                 [10, 20].map(pick1).join(','),
+             ].join('|')"
+        );
+        let (result, made) = run(&source);
+        assert_eq!(
+            result, "1:9|1:9|1:2|0|6|36|6|7|3|5|9|6|9|6|0,1",
+            "mode {mode}"
+        );
+        assert_eq!(made, 0, "arguments objects with mode {mode}");
+
+        let big = format!(
+            "function sum() {{ {mode} var total = 0; for (var i = 0; i < arguments.length; i++) total += arguments[i]; return total }}
+             String(sum(1, 2, 3, 4, 5, 6, 7, 8, 9, 10))"
+        );
+        let (result, made) = run(&big);
+        assert_eq!(result, "55", "mode {mode}");
+        assert_eq!(made, 1, "arguments objects with mode {mode}");
+
+        let keys = format!(
+            "function keys(a) {{ {mode} return arguments[\"0\"] + ':' + arguments[\"length\"] }}
+             keys(7, 8)"
+        );
+        let (result, _) = run(&keys);
+        assert_eq!(result, "7:2", "fallback keys with mode {mode}");
+
+        let oob = format!(
+            "function oob() {{ {mode} return arguments[5] }}
+             Object.prototype[5] = 'proto';
+             try {{ oob(1) }} finally {{ delete Object.prototype[5] }}"
+        );
+        let (result, _) = run(&oob);
+        assert_eq!(result, "proto", "oob with mode {mode}");
+
+        let by_key = format!(
+            "var log = [];
+             var key = {{ toString() {{ log.push('k'); return '1' }} }};
+             function byKey(a, b) {{ {mode} var v = arguments[key]; return v + ':' + log.join() }}
+             byKey(10, 20)"
+        );
+        let (result, _) = run(&by_key);
+        assert_eq!(result, "20:k", "dynamic key with mode {mode}");
+
+        let throws = format!(
+            "var badKey = {{ toString() {{ throw new Error('boom') }} }};
+             function boom() {{ {mode} try {{ arguments[badKey] }} catch (e) {{ return e.message }} }}
+             boom(1)"
+        );
+        let (result, _) = run(&throws);
+        assert_eq!(result, "boom", "throwing key with mode {mode}");
+    }
+    let (result, made) = run(
+        "function dup(a, a) { return arguments[0] + ':' + arguments[1] }
+dup(4, 5)",
+    );
+    assert_eq!(result, "4:5");
+    assert_eq!(made, 0);
+    let (result, _) = run(
+        "function callee() { 'use strict'; try { return arguments[\"callee\"] } catch (e) { return e.name } }
+         callee(1)",
+    );
+    assert_eq!(result, "TypeError");
 }
 
 #[test]

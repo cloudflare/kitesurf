@@ -454,6 +454,13 @@ fn verify_ext(
         | ExtOp::GetSuperBase => {
             check_reg(arg0 as u8, max)?;
         }
+        ExtOp::GetArgument => {
+            check_reg(arg0 as u8, max)?;
+            check_reg((arg0 >> 8) as u8, max)?;
+            if payload & crate::vm::arguments::ARG_INDEX_IMM == 0 {
+                check_reg(b0, max)?;
+            }
+        }
         ExtOp::RestParams | ExtOp::TemplateConcat => {
             check_reg(arg0 as u8, max)?;
             if op == ExtOp::TemplateConcat {
