@@ -38,6 +38,7 @@ pub static DEFAULT_META: BoxMetadata = BoxMetadata {
     row_span: 1,
     is_form_control: false,
     is_compressible: false,
+    is_color_input: false,
     has_natural_size: false,
 };
 
@@ -173,6 +174,8 @@ pub struct BoxMetadata {
     pub is_form_control: bool,
     /// A control that a percentage width can make narrower than its content.
     pub is_compressible: bool,
+    /// A color input, whose own content has the least width of its inner wrapper.
+    pub is_color_input: bool,
     pub has_natural_size: bool,
 }
 

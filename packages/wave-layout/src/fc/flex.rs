@@ -4,10 +4,11 @@
 
 //! CSS Flexbox sizing, wrapping, alignment, and fragment placement.
 
-use crate::box_tree::{BoxKind, BoxNode, BoxTree};
+use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
 use crate::fc::block::{intrinsic_block_basis, orthogonal_fit, solve_auto_margins};
 use crate::fc::probe::Trial;
+use crate::fc::replaced_oof::compressed_control;
 use crate::fc::LayoutCtx;
 use crate::fragment::FragmentInit;
 use crate::geometry::{
@@ -167,10 +168,15 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         let table_floor = if is_table { intrinsic.min_content.max(0.0) } else { 0.0 };
         let lo_min = min_w.unwrap_or(0.0).max(table_floor);
         let hi_max = max_w.unwrap_or(f32::INFINITY).max(lo_min);
-        let content_lo = compressed_control(boxes, node, child_inline, inline_pb, s.box_sizing)
-            .unwrap_or(intrinsic.min_content.max(0.0));
+        let compressed = compressed_control(boxes, node, child_inline, inline_pb, s.box_sizing);
+        let content_lo = compressed.unwrap_or(intrinsic.min_content.max(0.0));
+        let content_hi = if boxes.meta_of(node).is_color_input {
+            compressed.unwrap_or(intrinsic.max_content.max(0.0))
+        } else {
+            intrinsic.max_content.max(0.0)
+        };
         let lo = preferred.unwrap_or(content_lo).max(lo_min).min(hi_max);
-        let hi = preferred.unwrap_or(intrinsic.max_content.max(0.0)).max(lo).max(lo_min).min(hi_max);
+        let hi = preferred.unwrap_or(content_hi).max(lo).max(lo_min).min(hi_max);
         let (outer_lo, outer_hi) = (lo + inline_pb + inline_m, hi + inline_pb + inline_m);
         if is_row {
             min = if style.flex_wrap == FlexWrap::NoWrap { min + outer_lo } else { min.max(outer_lo) };
@@ -254,21 +260,6 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     min = min.max(min_w).min(max_w).max(0.0);
     max = max.max(min).max(min_w).min(max_w).max(min);
     IntrinsicSizes { min_content: min, max_content: max }
-}
-
-/// The least size of a control with a percentage size, which counts as zero there.
-fn compressed_control(
-    boxes: &BoxTree,
-    node: &BoxNode,
-    size: LengthPctAuto,
-    pb: f32,
-    sizing: BoxSizing,
-) -> Option<f32> {
-    let is_compressible = node.kind == BoxKind::Replaced && boxes.meta_of(node).is_compressible;
-    if !is_compressible || !size.has_percentage() {
-        return None;
-    }
-    Some(resolve_box(size, Some(0.0), pb, sizing)?.max(0.0))
 }
 
 #[rustfmt::skip]

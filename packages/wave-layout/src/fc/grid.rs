@@ -2283,9 +2283,52 @@ fn contribution(
                 inline_size = inline_size.max(inline_from_block(content_b, r, mode));
             }
         }
+        let (min_i, max_i) = if meta.is_form_control {
+            let natural = inline_size + mi;
+            let boxes = ctx.boxes;
+            let least = boxes.get(id).and_then(|node| {
+                let b = s.border.map(|v| v.max(0.0));
+                let pb = logical(add(p, b), mode, dir);
+                let pb_i = pb.inline_start + pb.inline_end;
+                let least = crate::fc::replaced_oof::compressed_control(
+                    boxes,
+                    node,
+                    axis_value(s, mode, Axis::Columns),
+                    pb_i,
+                    s.box_sizing,
+                )?;
+                let content = |value: LengthPctAuto| {
+                    value
+                        .resolve(Some(0.0))
+                        .filter(|v| v.is_finite())
+                        .map(|v| content_size(s, v.max(0.0), pb_i))
+                };
+                let min_w = content(axis_min(s, mode, Axis::Columns)).unwrap_or(0.0);
+                let max_value = axis_max(s, mode, Axis::Columns);
+                let max_w = if max_value.has_percentage() {
+                    f32::INFINITY
+                } else {
+                    content(max_value).unwrap_or(f32::INFINITY)
+                }
+                .max(min_w);
+                Some(least.max(min_w).min(max_w).max(0.0) + pb_i)
+            });
+            match least {
+                Some(least) => {
+                    let min_i = least + mi;
+                    let max_i = if meta.is_color_input { min_i } else { natural };
+                    (min_i, max_i)
+                }
+                None => (natural, natural),
+            }
+        } else if width_pct {
+            (mi, inline_size + mi)
+        } else {
+            (inline_size + mi, inline_size + mi)
+        };
         return Contribution {
-            min_i: if width_pct { mi } else { inline_size + mi },
-            max_i: inline_size + mi,
+            min_i,
+            max_i,
             min_b: if height_pct {
                 mb
             } else {

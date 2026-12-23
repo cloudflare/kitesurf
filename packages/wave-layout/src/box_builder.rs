@@ -2639,6 +2639,7 @@ fn populate_replaced_metadata(
     }
     apply_svg_view_box(doc, node, el, meta);
     meta.is_compressible = meta.is_form_control && is_compressible(doc, node, el);
+    meta.is_color_input = meta.is_form_control && is_color_input(doc, node, el);
     let ratio = if meta.is_form_control {
         None
     } else if (&*el.local_name == "object" && meta.aspect_ratio.is_none()) || image_no_picture {
@@ -2728,6 +2729,14 @@ fn is_compressible(doc: &Document, node: NodeId, el: &ElementData) -> bool {
             | "month"
             | "datetime-local"
     )
+}
+
+fn is_color_input(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    el.ns.is_html()
+        && el.local_name == local_name!("input")
+        && doc
+            .attr(node, &local_name!("type"))
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("color"))
 }
 
 fn is_checkable(doc: &Document, node: NodeId, el: &ElementData) -> bool {
@@ -3252,6 +3261,7 @@ pub fn form_control_metadata_changed(
             || old.has_natural_size != fresh.has_natural_size
             || old.is_form_control != fresh.is_form_control
             || old.is_compressible != fresh.is_compressible
+            || old.is_color_input != fresh.is_color_input
         {
             return true;
         }

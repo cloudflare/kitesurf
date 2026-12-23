@@ -43,6 +43,51 @@ fn a_percentage_width_lets_a_text_control_shrink_but_not_a_check_box() {
 }
 
 #[test]
+fn a_percentage_width_in_a_grid_compresses_controls_but_not_an_image() {
+    let row = |id: &str, item: &str| {
+        format!(
+            "<div style='display:grid;grid-template-columns:auto auto;width:min-content'>\
+             {item}<s id={id}s></s></div>"
+        )
+    };
+    assert_boxes(
+        &[
+            row(
+                "cb",
+                "<input id=cb type=checkbox style='width:100%;height:10px'>",
+            ),
+            row("txt", "<input id=txt style='width:100%;height:10px'>"),
+            row(
+                "mw",
+                "<input id=mw style='width:100%;min-width:50px;height:10px'>",
+            ),
+            row(
+                "calc",
+                "<input id=calc style='width:calc(100% + 1px);height:10px'>",
+            ),
+            row(
+                "color",
+                "<input id=color type=color style='width:100%;height:10px'>",
+            ),
+            row("img", "<img id=img style='width:100%;height:10px'>"),
+        ]
+        .concat(),
+        "cb: 0 0 13 10
+         cbs: 13 0 60 10
+         txt: 0 10 0 10
+         txts: 0 10 60 10
+         mw: 0 20 50 10
+         mws: 50 20 60 10
+         calc: 0 30 2 10
+         calcs: 1 30 60 10
+         color: 0 40 6 10
+         colors: 6 40 60 10
+         img: 0 50 0 10
+         imgs: 0 50 60 10",
+    );
+}
+
+#[test]
 fn negative_margins_of_a_flex_container_make_its_parent_narrower() {
     assert_boxes(
         "<div class=z><span style='display:inline-block' id=a>\

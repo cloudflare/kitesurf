@@ -382,6 +382,32 @@ pub fn measure_replaced(
     }
 }
 
+/// Inner wrapper padding of 2px and swatch border of 1px on each side of a color input.
+const COLOR_CONTROL_MIN_WIDTH: f32 = 6.0;
+
+/// The least content-box inline size of a control whose preferred size is a percentage, which
+/// counts as zero there. Returns None when the control keeps its natural width.
+pub(crate) fn compressed_control(
+    boxes: &crate::box_tree::BoxTree,
+    node: &crate::box_tree::BoxNode,
+    size: LengthPctAuto,
+    pb: f32,
+    sizing: BoxSizing,
+) -> Option<f32> {
+    if node.kind != BoxKind::Replaced || !size.has_percentage() {
+        return None;
+    }
+    let meta = boxes.meta_of(node);
+    if !meta.is_compressible {
+        return None;
+    }
+    let least = resolve_size(size, Some(0.0), pb, sizing)?.max(0.0);
+    if meta.is_color_input {
+        return Some(least.max(COLOR_CONTROL_MIN_WIDTH));
+    }
+    Some(least)
+}
+
 pub(crate) fn has_percent_inline_size(style: &BoxStyle, mode: WritingMode) -> bool {
     let (preferred, maximum) = if mode.is_vertical() {
         (style.height, style.max_height)
