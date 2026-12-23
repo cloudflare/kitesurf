@@ -23,6 +23,19 @@ use crate::parser::ast::{FunctionKind, LazyBits};
 use crate::parser::parse_script_rules;
 use crate::value::ChunkId;
 
+fn internal(message: &'static str) -> JsError {
+    JsError::new(ErrorKind::InternalError, message)
+}
+
+fn shifted_bounds(span: Span, origin: i64) -> Option<(u32, u32)> {
+    let start = i64::from(span.start) + origin;
+    let end = i64::from(span.end) + origin;
+    if start < 0 || end < start || end > i64::from(u32::MAX) {
+        return None;
+    }
+    Some((start as u32, end as u32))
+}
+
 /// Eval sources shorter than this compile eagerly. Deferred entries are not freed when a closure
 /// is collected, so a page that calls eval with many small sources would keep each source text.
 pub(crate) const MIN_LAZY_EVAL_SOURCE: usize = 4096;
@@ -135,25 +148,25 @@ pub struct LazyMemStats {
 impl LazyStore {
     /// Reserves a script slot for `source`.
     pub fn add_script(&mut self, source: Arc<str>) -> u32 {
+        let script = LazyScript { source, live: 0 };
         if let Some(index) = self.script_free.pop()
             && let Some(slot) = self.scripts.get_mut(index as usize)
         {
-            *slot = Some(LazyScript { source, live: 0 });
+            *slot = Some(script);
             return index;
         }
         let index = self.scripts.len() as u32;
-        self.scripts.push(Some(LazyScript { source, live: 0 }));
+        self.scripts.push(Some(script));
         index
     }
 
     /// Releases an empty script slot after compilation.
     pub fn drop_empty_script(&mut self, script: u32) {
-        let empty = self
+        if self
             .scripts
             .get(script as usize)
-            .and_then(|slot| slot.as_ref())
-            .is_some_and(|s| s.live == 0);
-        if empty {
+            .is_some_and(|slot| slot.as_ref().is_some_and(|s| s.live == 0))
+        {
             self.clear_script(script);
         }
     }
@@ -169,14 +182,19 @@ impl LazyStore {
     /// Forgets the entries of a compilation that failed.
     pub(crate) fn undo_pending(&mut self) {
         for id in std::mem::take(&mut self.pending) {
-            let Some(entry) = self.take_entry(id) else {
-                continue;
-            };
-            self.entry_free.push(id);
-            if let Some(Some(script)) = self.scripts.get_mut(entry.script as usize) {
-                script.live = script.live.saturating_sub(1);
+            if let Some(entry) = self.take_entry(id) {
+                self.entry_free.push(id);
+                self.dec_live(entry.script);
             }
         }
+    }
+
+    fn dec_live(&mut self, script: u32) -> bool {
+        let Some(Some(script)) = self.scripts.get_mut(script as usize) else {
+            return false;
+        };
+        script.live = script.live.saturating_sub(1);
+        script.live == 0
     }
 
     /// Starts a new compilation. The entries of the one before stay.
@@ -186,20 +204,20 @@ impl LazyStore {
 
     pub fn add_entry(&mut self, entry: LazyEntry) -> u32 {
         self.created = self.created.wrapping_add(1);
-        if let Some(slot) = self.scripts.get_mut(entry.script as usize)
-            && let Some(script) = slot.as_mut()
-        {
+        if let Some(Some(script)) = self.scripts.get_mut(entry.script as usize) {
             script.live = script.live.saturating_add(1);
         }
-        if let Some(id) = self.entry_free.pop()
-            && let Some(slot) = self.entries.get_mut(id as usize)
+        let slot = Some(Box::new(entry));
+        let id = if let Some(id) = self.entry_free.pop()
+            && let Some(target) = self.entries.get_mut(id as usize)
         {
-            *slot = Some(Box::new(entry));
-            self.pending.push(id);
-            return id;
-        }
-        let id = self.entries.len() as u32;
-        self.entries.push(Some(Box::new(entry)));
+            *target = slot;
+            id
+        } else {
+            let id = self.entries.len() as u32;
+            self.entries.push(slot);
+            id
+        };
         self.pending.push(id);
         id
     }
@@ -241,10 +259,11 @@ impl LazyStore {
     #[cfg(all(test, not(feature = "gc_zeal")))]
     pub(crate) fn capacity_bytes(&self) -> usize {
         let ids =
-            self.entry_free.capacity() + self.script_free.capacity() + self.pending.capacity();
+            (self.entry_free.capacity() + self.script_free.capacity() + self.pending.capacity())
+                * size_of::<u32>();
         self.entries.capacity() * size_of::<Option<Box<LazyEntry>>>()
             + self.scripts.capacity() * size_of::<Option<LazyScript>>()
-            + ids * size_of::<u32>()
+            + ids
     }
 
     /// Restores a taken entry so a failed first call can retry.
@@ -255,22 +274,12 @@ impl LazyStore {
     }
 
     pub fn script_source(&self, script: u32) -> Option<Arc<str>> {
-        self.scripts
-            .get(script as usize)
-            .and_then(|slot| slot.as_ref())
-            .map(|s| Arc::clone(&s.source))
+        let script = self.scripts.get(script as usize)?.as_ref()?;
+        Some(Arc::clone(&script.source))
     }
 
     pub fn release_script(&mut self, script: u32) {
-        let clear = if let Some(slot) = self.scripts.get_mut(script as usize)
-            && let Some(s) = slot.as_mut()
-        {
-            s.live = s.live.saturating_sub(1);
-            s.live == 0
-        } else {
-            false
-        };
-        if clear {
+        if self.dec_live(script) {
             self.clear_script(script);
         }
     }
@@ -286,16 +295,16 @@ impl LazyStore {
         }
         for entry in self.entries.iter().flatten() {
             stats.live_entries += 1;
-            stats.entry_bytes += std::mem::size_of::<LazyEntry>() as u64;
-            stats.entry_bytes += (entry.plan.pairs.capacity() * 6) as u64;
-            stats.entry_bytes += (entry.plan.descs.capacity() * 4) as u64;
-            stats.entry_bytes += (entry.span.context.privates.capacity() * 4) as u64;
-            if let Some(snapshot) = &entry.span.context.compiler {
-                let ptr = Arc::as_ptr(snapshot) as usize;
-                if seen.insert(ptr) {
-                    stats.snapshot_count += 1;
-                    stats.snapshot_bytes += snapshot_bytes(snapshot);
-                }
+            stats.entry_bytes += (std::mem::size_of::<LazyEntry>()
+                + entry.plan.pairs.capacity() * 6
+                + entry.plan.descs.capacity() * 4
+                + entry.span.context.privates.capacity() * 4)
+                as u64;
+            if let Some(snapshot) = &entry.span.context.compiler
+                && seen.insert(Arc::as_ptr(snapshot) as usize)
+            {
+                stats.snapshot_count += 1;
+                stats.snapshot_bytes += snapshot_bytes(snapshot);
             }
         }
         stats
@@ -307,7 +316,19 @@ impl LazyStore {
                 visit(atom);
             }
             if let Some(snapshot) = &entry.span.context.compiler {
-                visit_snapshot_atoms(snapshot, visit);
+                let frames = snapshot.parents.iter().flat_map(|parent| &parent.scopes);
+                for binding in frames.flat_map(|frame| &frame.bindings) {
+                    visit(binding.atom);
+                }
+                for frame in &snapshot.private_scopes {
+                    for &(raw, hidden) in frame {
+                        visit(raw);
+                        visit(hidden);
+                    }
+                }
+                for &atom in &snapshot.const_atoms {
+                    visit(atom);
+                }
             }
         }
     }
@@ -327,44 +348,23 @@ fn cut<T>(slots: &mut Vec<Option<T>>, free: &mut Vec<u32>) {
 }
 
 fn snapshot_bytes(snapshot: &LazyCompilerSnapshot) -> u64 {
-    let mut bytes = std::mem::size_of::<LazyCompilerSnapshot>() as u64;
+    let mut bytes = std::mem::size_of::<LazyCompilerSnapshot>();
     for parent in &snapshot.parents {
-        bytes += std::mem::size_of::<crate::compiler::lazy::LazyParentSnapshot>() as u64;
+        bytes += std::mem::size_of::<crate::compiler::lazy::LazyParentSnapshot>();
         for frame in &parent.scopes {
-            bytes += std::mem::size_of::<crate::compiler::scope::ScopeSnapshot>() as u64;
-            bytes += (frame.bindings.capacity()
-                * std::mem::size_of::<crate::compiler::scope::Binding>())
-                as u64;
+            bytes += std::mem::size_of::<crate::compiler::scope::ScopeSnapshot>()
+                + frame.bindings.capacity()
+                    * std::mem::size_of::<crate::compiler::scope::Binding>();
         }
-        bytes += (parent.dynamic_scopes.capacity() * 16) as u64;
-        bytes += (parent.eval.eval_vars.capacity() * 4) as u64;
-        bytes += (parent.const_regs.capacity() * 16) as u64;
+        bytes += parent.dynamic_scopes.capacity() * 16
+            + parent.eval.eval_vars.capacity() * 4
+            + parent.const_regs.capacity() * 16;
     }
     for frame in &snapshot.private_scopes {
-        bytes += (frame.capacity() * 8) as u64;
+        bytes += frame.capacity() * 8;
     }
-    bytes += (snapshot.private_scopes.capacity() * 24) as u64;
-    bytes += (snapshot.const_atoms.capacity() * 4) as u64;
-    bytes
-}
-
-fn visit_snapshot_atoms(snapshot: &LazyCompilerSnapshot, visit: &mut impl FnMut(Atom)) {
-    for parent in &snapshot.parents {
-        for frame in &parent.scopes {
-            for binding in &frame.bindings {
-                visit(binding.atom);
-            }
-        }
-    }
-    for frame in &snapshot.private_scopes {
-        for &(raw, hidden) in frame {
-            visit(raw);
-            visit(hidden);
-        }
-    }
-    for &atom in &snapshot.const_atoms {
-        visit(atom);
-    }
+    bytes += snapshot.private_scopes.capacity() * 24 + snapshot.const_atoms.capacity() * 4;
+    bytes as u64
 }
 
 impl LazyCompilerSnapshot {
@@ -373,11 +373,13 @@ impl LazyCompilerSnapshot {
             return;
         }
         for parent in &mut self.parents {
-            for frame in &mut parent.scopes {
-                for binding in &mut frame.bindings {
-                    let position = i64::from(binding.init_pos) + delta;
-                    binding.init_pos = position.clamp(0, i64::from(u32::MAX)) as u32;
-                }
+            for binding in parent
+                .scopes
+                .iter_mut()
+                .flat_map(|frame| &mut frame.bindings)
+            {
+                let position = i64::from(binding.init_pos) + delta;
+                binding.init_pos = position.clamp(0, i64::from(u32::MAX)) as u32;
             }
         }
     }
@@ -413,31 +415,30 @@ pub(crate) fn compile_script_source(
     let first = vm.chunks.mark();
     let program =
         crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
-    let mut store = std::mem::take(&mut vm.lazy_store);
-    store.proposals = vm.proposals;
-    let text: Arc<str> = Arc::from(source);
-    let script = store.add_script(Arc::clone(&text));
-    let result = crate::compiler::compile_script_in_vm(
-        &program,
-        &mut vm.heap,
-        &mut vm.atoms,
-        &mut vm.chunks,
-        false,
-        &mut store,
-        script,
-    );
-    if result.is_ok() {
-        vm.chunks.add_source(first, &text);
-    }
-    if result.is_err() {
-        // Stubs that stay behind would later free entries that belong to other functions.
-        // Those take over the numbers of the entries that go away here.
-        vm.chunks.truncate(first);
-        store.undo_pending();
-    }
-    store.drop_empty_script(script);
-    vm.lazy_store = store;
-    result
+    with_vm_store(vm, |vm, store| {
+        store.proposals = vm.proposals;
+        let text: Arc<str> = Arc::from(source);
+        let script = store.add_script(Arc::clone(&text));
+        let result = crate::compiler::compile_script_in_vm(
+            &program,
+            &mut vm.heap,
+            &mut vm.atoms,
+            &mut vm.chunks,
+            false,
+            store,
+            script,
+        );
+        if result.is_ok() {
+            vm.chunks.add_source(first, &text);
+        } else {
+            // Stubs that stay behind would later free entries that belong to other functions.
+            // Those take over the numbers of the entries that go away here.
+            vm.chunks.truncate(first);
+            store.undo_pending();
+        }
+        store.drop_empty_script(script);
+        result
+    })
 }
 
 /// Compiles one deferred function's source slice and returns the new root chunk id.
@@ -454,13 +455,9 @@ pub(crate) fn compile_lazy_entry(
     let span = &entry.span;
     let start = span.source_start as usize;
     let end = span.source_end as usize;
-    if start > end || end > source_all.len() {
-        return Err(JsError::new(
-            ErrorKind::InternalError,
-            "lazy function span out of bounds",
-        ));
-    }
-    let source = &source_all[start..end];
+    let source = source_all
+        .get(start..end)
+        .ok_or_else(|| internal("lazy function span out of bounds"))?;
     let strict = span.flags & FLAG_STRICT != 0;
     let context = &span.context;
     let origin_offset = match span.kind {
@@ -481,23 +478,16 @@ pub(crate) fn compile_lazy_entry(
         decode_surrogates: false,
         proposals: context.proposals,
     };
-    let wrapped;
     let parsed = if origin_offset == 0 {
         parse_script_rules(source, atoms, strict, rules)
     } else {
-        wrapped = format!("({source})");
-        parse_script_rules(&wrapped, atoms, strict, rules)
+        parse_script_rules(&format!("({source})"), atoms, strict, rules)
     }
     .map_err(|error| shift_error(error, delta))?;
-    let fn_id = find_function_id(&parsed).ok_or_else(|| {
-        JsError::new(
-            ErrorKind::InternalError,
-            "lazy source did not contain a function",
-        )
-    })?;
+    let fn_id = find_function_id(&parsed)
+        .ok_or_else(|| internal("lazy source did not contain a function"))?;
     let first_id = chunks.mark();
     let policy = store.policy;
-    let proposals = context.proposals;
     let result = crate::compiler::spill::compile_or_spill(
         heap,
         atoms,
@@ -515,7 +505,7 @@ pub(crate) fn compile_lazy_entry(
             compiler.lazy_script = entry.script;
             compiler.lazy_origin = delta;
             compiler.lazy_policy = policy;
-            compiler.proposals = proposals;
+            compiler.proposals = context.proposals;
             compiler.pending_lazy_plan = Some(Box::new(entry.plan.clone()));
             let parent = match &span.context.compiler {
                 Some(snapshot) => {
@@ -536,7 +526,7 @@ pub(crate) fn compile_lazy_entry(
     let chunk_id = result.map_err(|error| shift_error(error.into_inner(), delta))?;
     if let Some(body) = chunks
         .get_mut(chunk_id)
-        .and_then(|entry| entry.as_resident_mut())
+        .and_then(|chunk| chunk.as_resident_mut())
     {
         body.name = entry.name;
         body.length = entry.length;
@@ -558,65 +548,49 @@ pub(crate) fn compile_lazy_at(
 ) -> Result<(), JsError> {
     with_vm_store(vm, |vm, store| {
         let Some(entry) = store.take_entry(lazy_id) else {
-            return Err(JsError::new(
-                ErrorKind::InternalError,
-                "invalid lazy function id",
-            ));
+            return Err(internal("invalid lazy function id"));
         };
         let Some(source) = store.script_source(entry.script) else {
             store.restore_entry(lazy_id, entry);
-            return Err(JsError::new(
-                ErrorKind::InternalError,
-                "missing lazy script source",
-            ));
+            return Err(internal("missing lazy script source"));
         };
-        let script = entry.script;
         let url = vm
             .chunks
             .get(chunk_id)
             .and_then(|chunk| chunk.source_url.clone());
         let first_new = vm.chunks.mark();
-        // A page can call a function that does not compile again and again.
-        let undo = |vm: &mut crate::vm::Vm, store: &mut Box<LazyStore>, entry| {
-            store.undo_pending();
-            vm.chunks.truncate(first_new);
-            store.restore_entry(lazy_id, entry);
-        };
-        let compiled = compile_lazy_entry(
+        let outcome = compile_lazy_entry(
             store,
             entry.as_ref(),
             &source,
             &mut vm.heap,
             &mut vm.atoms,
             &mut vm.chunks,
-        );
-        let root = match compiled {
-            Ok(root) => root,
-            Err(error) => {
-                undo(vm, store, entry);
-                return Err(error);
+        )
+        .and_then(|root| {
+            if vm.chunks.replace_lazy_chunk(chunk_id, root) {
+                Ok(())
+            } else {
+                Err(internal("lazy chunk replacement failed"))
             }
-        };
-        if !vm.chunks.replace_lazy_chunk(chunk_id, root) {
-            undo(vm, store, entry);
-            return Err(JsError::new(
-                ErrorKind::InternalError,
-                "lazy chunk replacement failed",
-            ));
+        });
+        if let Err(error) = outcome {
+            // A page can call a function that does not compile again and again.
+            store.undo_pending();
+            vm.chunks.truncate(first_new);
+            store.restore_entry(lazy_id, entry);
+            return Err(error);
         }
         vm.lazy_compiled = vm.lazy_compiled.wrapping_add(1);
-        vm.lazy_compiled_bytes = vm.lazy_compiled_bytes.wrapping_add(u64::from(
-            entry
-                .span
-                .source_end
-                .saturating_sub(entry.span.source_start),
-        ));
+        vm.lazy_compiled_bytes = vm
+            .lazy_compiled_bytes
+            .wrapping_add(slice_len(entry.as_ref()));
         if let Some(url) = url {
             vm.chunks.set_source_url(first_new, url);
         }
         vm.chunks.set_source_text(first_new, &source);
         store.free_entry(lazy_id);
-        store.release_script(script);
+        store.release_script(entry.script);
         Ok(())
     })
 }
@@ -627,32 +601,22 @@ pub fn compile_all_lazy(vm: &mut crate::vm::Vm) -> Result<(usize, u64), JsError>
         let mut compiled = 0usize;
         let mut slice_bytes = 0u64;
         let mut cursor = 0usize;
-        while let Some(lazy_id) = store
-            .entries
-            .iter()
-            .enumerate()
-            .skip(cursor)
-            .find_map(|(index, slot)| slot.as_ref().map(|_| index as u32))
+        while let Some((lazy_id, entry)) =
+            store
+                .entries
+                .iter()
+                .enumerate()
+                .skip(cursor)
+                .find_map(|(index, slot)| {
+                    let entry = slot.as_ref()?;
+                    Some((index as u32, (**entry).clone()))
+                })
         {
             cursor = lazy_id as usize + 1;
-            let Some(entry) = store.entries[lazy_id as usize]
-                .as_ref()
-                .map(|entry| (**entry).clone())
-            else {
-                continue;
-            };
             let Some(source) = store.script_source(entry.script) else {
-                return Err(JsError::new(
-                    ErrorKind::InternalError,
-                    "missing lazy script source",
-                ));
+                return Err(internal("missing lazy script source"));
             };
-            slice_bytes += u64::from(
-                entry
-                    .span
-                    .source_end
-                    .saturating_sub(entry.span.source_start),
-            );
+            slice_bytes += slice_len(&entry);
             compile_lazy_entry(
                 store,
                 &entry,
@@ -667,21 +631,20 @@ pub fn compile_all_lazy(vm: &mut crate::vm::Vm) -> Result<(usize, u64), JsError>
     })
 }
 
+fn slice_len(entry: &LazyEntry) -> u64 {
+    u64::from(
+        entry
+            .span
+            .source_end
+            .saturating_sub(entry.span.source_start),
+    )
+}
+
 fn lazy_span_flags(func: &crate::parser::ast::FunctionAst, strict: bool) -> u16 {
-    let mut flags = 0u16;
-    if strict {
-        flags |= FLAG_STRICT;
-    }
-    if func.is_arrow {
-        flags |= FLAG_ARROW;
-    }
-    if func.is_generator {
-        flags |= FLAG_GENERATOR;
-    }
-    if func.is_async {
-        flags |= FLAG_ASYNC;
-    }
-    flags
+    (if strict { FLAG_STRICT } else { 0 })
+        | (if func.is_arrow { FLAG_ARROW } else { 0 })
+        | (if func.is_generator { FLAG_GENERATOR } else { 0 })
+        | (if func.is_async { FLAG_ASYNC } else { 0 })
 }
 
 impl<'a> Compiler<'a> {
@@ -691,24 +654,21 @@ impl<'a> Compiler<'a> {
         };
         let func = &self.arena.functions[fn_id.0 as usize];
         let bits = func.lazy;
-        if !bits.has(LazyBits::ALLOWED) || bits.has(LazyBits::DYNAMIC) {
-            return false;
-        }
-        if func.is_generator || func.is_async {
-            return false;
-        }
-        if extra_flags != 0 {
+        if !bits.has(LazyBits::ALLOWED)
+            || bits.has(LazyBits::DYNAMIC)
+            || func.is_generator
+            || func.is_async
+            || extra_flags != 0
+        {
             return false;
         }
         let policy = self.lazy_policy;
         if !policy.force && bits.has(LazyBits::IMMEDIATE) {
             return false;
         }
-        let full_start = i64::from(func.span.start) + self.lazy_origin;
-        let full_end = i64::from(func.span.end) + self.lazy_origin;
-        if full_start < 0 || full_end < full_start || full_end > i64::from(u32::MAX) {
+        let Some((full_start, full_end)) = shifted_bounds(func.span, self.lazy_origin) else {
             return false;
-        }
+        };
         let Some(script) = store
             .scripts
             .get(self.lazy_script as usize)
@@ -719,10 +679,7 @@ impl<'a> Compiler<'a> {
         if full_end as usize > script.source.len() {
             return false;
         }
-        if policy.force {
-            return true;
-        }
-        (full_end - full_start) as u32 >= policy.min_bytes
+        policy.force || full_end - full_start >= policy.min_bytes
     }
 
     #[cold]
@@ -745,10 +702,11 @@ impl<'a> Compiler<'a> {
         parent: usize,
         extra_flags: u16,
     ) -> Result<ChunkId, PError> {
-        if self.lazy_eligible(fn_id, extra_flags) {
-            return self.compile_lazy_child_function(fn_id, parent, extra_flags);
-        }
-        let result = self.compile_function_chunk(fn_id, parent, extra_flags);
+        let result = if self.lazy_eligible(fn_id, extra_flags) {
+            self.compile_lazy_child_function(fn_id, parent, extra_flags)
+        } else {
+            self.compile_function_chunk(fn_id, parent, extra_flags)
+        };
         if result.is_err() {
             self.funcs.truncate(parent + 1);
             self.cur = parent;
@@ -764,12 +722,7 @@ impl<'a> Compiler<'a> {
         parent: usize,
         extra_flags: u16,
     ) -> Result<ChunkId, PError> {
-        let result = self.make_lazy_stub(fn_id, parent, extra_flags);
-        if result.is_err() {
-            self.funcs.truncate(parent + 1);
-            self.cur = parent;
-        }
-        result
+        self.make_lazy_stub(fn_id, parent, extra_flags)
     }
 
     pub(crate) fn make_lazy_stub(
@@ -799,15 +752,9 @@ impl<'a> Compiler<'a> {
             },
         );
         let length = self.function_length(params) as u16;
-        let param_count = u16::try_from(params.len)
-            .map_err(|_| PError::new(ErrorKind::InternalError, "too many function parameters"))?;
-        let mut chunk_flags = extra_flags;
-        if strict {
-            chunk_flags |= ChunkFlags::STRICT;
-        }
-        if is_arrow {
-            chunk_flags |= ChunkFlags::ARROW;
-        }
+        let param_count =
+            u16::try_from(params.len).map_err(|_| internal("too many function parameters"))?;
+        let chunk_flags = extra_flags | (parse_flags & (FLAG_STRICT | FLAG_ARROW));
         let privates: Vec<Atom> = self
             .private_scopes
             .iter()
@@ -817,57 +764,38 @@ impl<'a> Compiler<'a> {
         self.push_func(Some(parent), strict, is_arrow, name);
         let child_idx = self.cur;
         let mut plan = LazyPlan::default();
-        let mut result: Result<(), PError> = Ok(());
-        let mut seen = FxHashSet::default();
-        for &atom in &refs {
-            if atom == Atom::INVALID || !seen.insert(atom) {
-                continue;
-            }
-            if !free_refs.contains(&atom) {
-                continue;
-            }
-            if !is_arrow
-                && (atom == self.atom_this
-                    || atom == self.atom_arguments
-                    || atom == self.atom_new_target)
-            {
-                continue;
-            }
-            let mut cursor = Some(parent);
-            let mut found = None;
-            while let Some(index) = cursor {
-                if let Some(binding) = self.find_in_func_scopes(index, atom) {
-                    found = Some(binding);
-                    break;
+        let result = (|| -> Result<(), PError> {
+            let mut seen = FxHashSet::default();
+            for &atom in &refs {
+                if atom == Atom::INVALID
+                    || !seen.insert(atom)
+                    || !free_refs.contains(&atom)
+                    || (!is_arrow
+                        && (atom == self.atom_this
+                            || atom == self.atom_arguments
+                            || atom == self.atom_new_target))
+                {
+                    continue;
                 }
-                cursor = self.funcs.get(index).and_then(|ctx| ctx.parent);
-            }
-            let Some(binding) = found else {
-                continue;
-            };
-            if binding.global {
-                continue;
-            }
-            if self.funcs[child_idx]
-                .upvalue_cache
-                .get(binding.id)
-                .is_some()
-            {
-                continue;
-            }
-            let slot = binding.wide_slot.unwrap_or(u16::from(binding.reg));
-            match self.ensure_upvalue(child_idx, binding.owner, binding.id, slot) {
-                Ok(index) => {
-                    let desc = self.funcs[child_idx].upvalues[index as usize];
-                    plan.pairs.push((binding.id, index));
-                    plan.descs.push(desc);
+                let Some(binding) = self.lookup_binding_info(atom) else {
+                    continue;
+                };
+                if binding.global
+                    || self.funcs[child_idx]
+                        .upvalue_cache
+                        .get(binding.id)
+                        .is_some()
+                {
+                    continue;
                 }
-                Err(error) => {
-                    result = Err(error);
-                    break;
-                }
+                let slot = binding.wide_slot.unwrap_or(u16::from(binding.reg));
+                let index = self.ensure_upvalue(child_idx, binding.owner, binding.id, slot)?;
+                let desc = self.funcs[child_idx].upvalues[index as usize];
+                plan.pairs.push((binding.id, index));
+                plan.descs.push(desc);
             }
-        }
+            Ok(())
+        })();
         if let Some(mut stub) = self.funcs.pop() {
             self.buffers.take_back(&mut stub);
         }
@@ -875,14 +803,8 @@ impl<'a> Compiler<'a> {
         result?;
         let mut snapshot = self.capture_lazy_snapshot(parent, &refs);
         snapshot.shift(self.lazy_origin);
-        let full_start = i64::from(span.start) + self.lazy_origin;
-        let full_end = i64::from(span.end) + self.lazy_origin;
-        if full_start < 0 || full_end < full_start || full_end > i64::from(u32::MAX) {
-            return Err(PError::new(
-                ErrorKind::InternalError,
-                "lazy span out of range",
-            ));
-        }
+        let (full_start, full_end) = shifted_bounds(span, self.lazy_origin)
+            .ok_or_else(|| internal("lazy span out of range"))?;
         let context = LazyContext {
             is_module: bits.has(LazyBits::IS_MODULE),
             allow_super: bits.has(LazyBits::ALLOW_SUPER),
@@ -896,8 +818,8 @@ impl<'a> Compiler<'a> {
             proposals: self.proposals,
         };
         let lazy_span = LazyFunctionSpan {
-            source_start: full_start as u32,
-            source_end: full_end as u32,
+            source_start: full_start,
+            source_end: full_end,
             flags: parse_flags,
             param_count,
             context,
@@ -915,7 +837,7 @@ impl<'a> Compiler<'a> {
         let lazy_id = self
             .lazy_store
             .as_mut()
-            .ok_or_else(|| PError::new(ErrorKind::InternalError, "missing lazy store"))?
+            .ok_or_else(|| internal("missing lazy store"))?
             .add_entry(entry);
         let body = ChunkBody {
             name,
@@ -934,7 +856,7 @@ impl<'a> Compiler<'a> {
             text_span: span,
             ..ChunkBody::default()
         };
-        verify_chunk(&body).map_err(|error| PError::new(error.kind, error.message))?;
+        verify_chunk(&body)?;
         Ok(self.chunks.push(body))
     }
 }

@@ -18,10 +18,6 @@ use crate::parser::PError as JsError;
 use crate::tuning;
 use crate::value::Value;
 
-pub(super) fn ext_op_from_byte(raw: u8) -> Option<ExtOp> {
-    ExtOp::from_byte(raw)
-}
-
 pub(crate) fn instruction_words(word: u32) -> usize {
     match decode_op(word) {
         Opcode::CompileLazy
@@ -45,6 +41,30 @@ pub(crate) fn instruction_words(word: u32) -> usize {
     }
 }
 
+fn fuse_op(word: u32, next: u32) -> Option<Opcode> {
+    let fused = match decode_op(word) {
+        Opcode::AddIntImm => Opcode::AddIntImmJmp,
+        Opcode::UpdateNumeric => Opcode::UpdateNumericJmp,
+        _ => return None,
+    };
+    (decode_op(next) == Opcode::Jmp).then_some(fused)
+}
+
+fn ext_jumps(raw: u8) -> bool {
+    matches!(
+        ExtOp::from_byte(raw),
+        Some(
+            ExtOp::IterNext
+                | ExtOp::ForInNext
+                | ExtOp::JmpIfNullish
+                | ExtOp::JmpIfNotNullish
+                | ExtOp::IterOpen
+                | ExtOp::IterStep
+                | ExtOp::IterSkipClose
+        )
+    )
+}
+
 pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec<bool>) {
     let len = body.code.len();
     if len < 2 {
@@ -54,9 +74,7 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
     let mut candidate = false;
     while scan + 1 < len {
         let word = body.code[scan];
-        if matches!(decode_op(word), Opcode::AddIntImm | Opcode::UpdateNumeric)
-            && decode_op(body.code[scan + 1]) == Opcode::Jmp
-        {
+        if fuse_op(word, body.code[scan + 1]).is_some() {
             candidate = true;
             break;
         }
@@ -71,17 +89,13 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
     while pc < len {
         let word = body.code[pc];
         let op = decode_op(word);
-        let words = instruction_words(word);
-        let mut target = None;
-        match op {
-            Opcode::Jmp => {
-                target = Some((pc as i64) + 1 + i64::from(decode_sjx(word)));
-            }
+        let target = match op {
+            Opcode::Jmp => Some((pc as i64) + 1 + i64::from(decode_sjx(word))),
             Opcode::JmpIfFalse | Opcode::JmpIfTrue => {
-                target = Some((pc as i64) + 1 + i64::from(decode_sbx(word)));
+                Some((pc as i64) + 1 + i64::from(decode_sbx(word)))
             }
             Opcode::LtJmpFalse | Opcode::LeJmpFalse | Opcode::EqJmpFalse => {
-                target = Some((pc as i64) + 1 + i64::from(decode_imm8(word)));
+                Some((pc as i64) + 1 + i64::from(decode_imm8(word)))
             }
             Opcode::LtJmpFalseImm
             | Opcode::LeJmpFalseImm
@@ -93,26 +107,21 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
             | Opcode::CmpPrimJmp
             | Opcode::CmpConstJmp => {
                 let payload = body.code.get(pc + 1).copied().unwrap_or(0);
-                let delta = i64::from((payload as i32) << 8 >> 8);
-                target = Some((pc as i64) + 2 + delta);
+                Some((pc as i64) + 2 + sign_extend_24(payload))
             }
-            Opcode::Ext => {
+            Opcode::Ext if ext_jumps(decode_a(word)) => {
                 let payload = body.code.get(pc + 1).copied().unwrap_or(0);
-                let raw = decode_a(word);
-                if matches!(raw, 26 | 29 | 57 | 58 | 82..=84) {
-                    let delta = i64::from((payload as i32) << 8 >> 8);
-                    target = Some((pc as i64) + 2 + delta);
-                }
+                Some((pc as i64) + 2 + sign_extend_24(payload))
             }
-            _ => {}
-        }
+            _ => None,
+        };
         if let Some(target) = target
             && target >= 0
             && (target as usize) <= len
         {
             jump_target[target as usize] = true;
         }
-        pc += words;
+        pc += instruction_words(word);
     }
     for handler in &body.handlers {
         for boundary in [
@@ -132,17 +141,11 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
     let mut pc = 0usize;
     while pc + 1 < len {
         let word = body.code[pc];
-        if matches!(decode_op(word), Opcode::AddIntImm | Opcode::UpdateNumeric)
+        if let Some(fused) = fuse_op(word, body.code[pc + 1])
             && !jump_target[pc + 1]
-            && decode_op(body.code[pc + 1]) == Opcode::Jmp
         {
-            let delta = body.code[pc + 1] >> 8;
-            let fused = match decode_op(word) {
-                Opcode::UpdateNumeric => Opcode::UpdateNumericJmp,
-                _ => Opcode::AddIntImmJmp,
-            };
             body.code[pc] = (word & !0xFF) | fused as u32;
-            body.code[pc + 1] = delta;
+            body.code[pc + 1] >>= 8;
             pc += 2;
             continue;
         }
@@ -159,7 +162,7 @@ fn check_reg(reg: u8, max_regs: u16) -> Result<(), JsError> {
     if u16::from(reg) < max_regs {
         return Ok(());
     }
-    Err(reg_oob_error(reg, max_regs))
+    Err(reg_oob_error(&[reg], max_regs))
 }
 
 #[inline]
@@ -167,14 +170,7 @@ fn check_reg2(a: u8, b: u8, max_regs: u16) -> Result<(), JsError> {
     if u16::from(a) < max_regs && u16::from(b) < max_regs {
         return Ok(());
     }
-    Err(regs_oob2_error(a, b, max_regs))
-}
-
-#[cold]
-#[inline(never)]
-fn regs_oob2_error(a: u8, b: u8, max_regs: u16) -> JsError {
-    let reg = if u16::from(a) >= max_regs { a } else { b };
-    reg_oob_error(reg, max_regs)
+    Err(reg_oob_error(&[a, b], max_regs))
 }
 
 #[inline]
@@ -182,25 +178,17 @@ fn check_reg3(a: u8, b: u8, c: u8, max_regs: u16) -> Result<(), JsError> {
     if u16::from(a) < max_regs && u16::from(b) < max_regs && u16::from(c) < max_regs {
         return Ok(());
     }
-    Err(regs_oob3_error(a, b, c, max_regs))
+    Err(reg_oob_error(&[a, b, c], max_regs))
 }
 
 #[cold]
 #[inline(never)]
-fn regs_oob3_error(a: u8, b: u8, c: u8, max_regs: u16) -> JsError {
-    let reg = if u16::from(a) >= max_regs {
-        a
-    } else if u16::from(b) >= max_regs {
-        b
-    } else {
-        c
-    };
-    reg_oob_error(reg, max_regs)
-}
-
-#[cold]
-#[inline(never)]
-fn reg_oob_error(reg: u8, max_regs: u16) -> JsError {
+fn reg_oob_error(regs: &[u8], max_regs: u16) -> JsError {
+    let reg = regs
+        .iter()
+        .copied()
+        .find(|&reg| u16::from(reg) >= max_regs)
+        .unwrap_or(0);
     invalid(format!(
         "register r{reg} out of bounds (max_regs={max_regs})"
     ))
@@ -235,6 +223,14 @@ fn index_oob_error(idx: u32, what: &str) -> JsError {
     invalid(format!("{what} index {idx} out of bounds"))
 }
 
+#[inline]
+fn second_word(body: &ChunkBody, pc: usize, missing: &str) -> Result<u32, JsError> {
+    body.code
+        .get(pc + 1)
+        .copied()
+        .ok_or_else(|| invalid(missing))
+}
+
 fn verify_ext(
     body: &ChunkBody,
     word: u32,
@@ -243,7 +239,7 @@ fn verify_ext(
     jumps: &mut SmallVec<[(usize, i64); 8]>,
 ) -> Result<(), JsError> {
     let raw = decode_a(word);
-    let op = ext_op_from_byte(raw)
+    let op = ExtOp::from_byte(raw)
         .ok_or_else(|| invalid(format!("unknown Ext sub-opcode {raw} at pc {pc}")))?;
     let arg0 = decode_bx(word);
     let max = body.max_regs;
@@ -253,6 +249,15 @@ fn verify_ext(
     let atom_idx = payload >> 8;
     match op {
         ExtOp::Nop | ExtOp::Debugger | ExtOp::InitFields => {}
+        ExtOp::ScopeThis
+        | ExtOp::Throw
+        | ExtOp::CheckTdz
+        | ExtOp::CheckObject
+        | ExtOp::CreatePrivateKey
+        | ExtOp::GetNewTarget
+        | ExtOp::GetImportMeta
+        | ExtOp::CreateArguments
+        | ExtOp::GetSuperBase => check_reg(arg0 as u8, max)?,
         ExtOp::PushScope => {
             check_reg(arg0 as u8, max)?;
             if b0 != 0xFF {
@@ -262,7 +267,7 @@ fn verify_ext(
                 check_reg(b1, max)?;
             }
         }
-        ExtOp::FindScope => {
+        ExtOp::FindScope | ExtOp::VariableScope => {
             check_reg(arg0 as u8, max)?;
             let source = (arg0 >> 8) as u8;
             if source != SCOPE_FROM_CLOSURE {
@@ -274,16 +279,16 @@ fn verify_ext(
             check_reg2(arg0 as u8, (arg0 >> 8) as u8, max)?;
             check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
         }
-        ExtOp::ScopeThis => check_reg(arg0 as u8, max)?,
-        ExtOp::GlobalDelete => {
-            check_reg(arg0 as u8, max)?;
-            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
-        }
-        ExtOp::VariableScope => {
-            check_reg(arg0 as u8, max)?;
-            let source = (arg0 >> 8) as u8;
-            if source != SCOPE_FROM_CLOSURE {
-                check_reg(source, max)?;
+        ExtOp::GlobalDelete
+        | ExtOp::TypeOfGlobal
+        | ExtOp::SetGlobalIc
+        | ExtOp::DeclareGlobalVar
+        | ExtOp::DeclareGlobalLex => {
+            if matches!(
+                op,
+                ExtOp::GlobalDelete | ExtOp::TypeOfGlobal | ExtOp::SetGlobalIc
+            ) {
+                check_reg(arg0 as u8, max)?;
             }
             check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
         }
@@ -294,20 +299,17 @@ fn verify_ext(
         | ExtOp::Gt
         | ExtOp::Ge
         | ExtOp::In
-        | ExtOp::InstanceOf => {
-            check_reg3(arg0 as u8, b0, b1, max)?;
-        }
+        | ExtOp::InstanceOf => check_reg3(arg0 as u8, b0, b1, max)?,
         ExtOp::BitNot
         | ExtOp::Pos
         | ExtOp::TypeOf
         | ExtOp::ToObject
         | ExtOp::ToPropertyKey
-        | ExtOp::SetHomeObject => {
-            check_reg2(arg0 as u8, b0, max)?;
-        }
-        ExtOp::Await => {
-            check_reg3(arg0 as u8, b0, b1.saturating_sub(1), max)?;
-        }
+        | ExtOp::SetHomeObject
+        | ExtOp::GetIter
+        | ExtOp::ForInStart
+        | ExtOp::IterClose => check_reg2(arg0 as u8, b0, max)?,
+        ExtOp::Await => check_reg3(arg0 as u8, b0, b1.saturating_sub(1), max)?,
         ExtOp::Yield | ExtOp::YieldStar => {
             check_reg2(arg0 as u8, b0, max)?;
             if arg0 & YIELD_RETURN_PATH != 0
@@ -316,42 +318,27 @@ fn verify_ext(
                 return Err(invalid("missing generator return path"));
             }
         }
-        ExtOp::TypeOfGlobal
-        | ExtOp::SetGlobalIc
-        | ExtOp::DeclareGlobalVar
-        | ExtOp::DeclareGlobalLex => {
-            if matches!(op, ExtOp::TypeOfGlobal | ExtOp::SetGlobalIc) {
-                check_reg(arg0 as u8, max)?;
-            }
-            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
-        }
         ExtOp::DeleteProp | ExtOp::GetSuperProp => {
             check_reg2(arg0 as u8, b0, max)?;
             check_index(atom_idx, body.atoms.len(), "atom")?;
-        }
-        ExtOp::CreatePrivateKey => {
-            check_reg(arg0 as u8, max)?;
         }
         ExtOp::HasPrivateKey if (payload >> 24) as u8 == HAS_THROUGH_CACHE => {
             check_reg2(arg0 as u8, b0, max)?;
             check_index(u32::from(b1), body.ics.len(), "ic")?;
         }
-        ExtOp::GetPrivateKey | ExtOp::HasPrivateKey => {
+        ExtOp::GetPrivateKey | ExtOp::HasPrivateKey => check_reg3(arg0 as u8, b0, b1, max)?,
+        ExtOp::SetPrivateKey | ExtOp::DefinePrivateKey => check_reg3(b0, b1, b2, max)?,
+        ExtOp::GetSuperElem
+        | ExtOp::SetSuperElem
+        | ExtOp::DeleteElem
+        | ExtOp::SetProto
+        | ExtOp::CopyDataProps
+        | ExtOp::DefineComputedProp => {
             check_reg3(arg0 as u8, b0, b1, max)?;
-        }
-        ExtOp::SetPrivateKey => {
-            check_reg3(b0, b1, b2, max)?;
-        }
-        ExtOp::DefinePrivateKey => {
-            check_reg3(b0, b1, b2, max)?;
-        }
-        ExtOp::GetSuperElem | ExtOp::SetSuperElem => {
-            check_reg3(arg0 as u8, b0, b1, max)?;
-            check_reg(b2, max)?;
-        }
-        ExtOp::DeleteElem | ExtOp::SetProto | ExtOp::CopyDataProps | ExtOp::DefineComputedProp => {
-            check_reg3(arg0 as u8, b0, b1, max)?;
-            if op == ExtOp::DefineComputedProp {
+            if matches!(
+                op,
+                ExtOp::GetSuperElem | ExtOp::SetSuperElem | ExtOp::DefineComputedProp
+            ) {
                 check_reg(b2, max)?;
             }
         }
@@ -365,9 +352,7 @@ fn verify_ext(
         }
         ExtOp::NewArray | ExtOp::NewArrayWithSpread => {
             check_reg(arg0 as u8, max)?;
-            let start = b0;
-            let count = payload >> 8;
-            check_window(start, count as u16, max)?;
+            check_window(b0, (payload >> 8) as u16, max)?;
         }
         ExtOp::NewRegExp => {
             check_reg(arg0 as u8, max)?;
@@ -381,23 +366,13 @@ fn verify_ext(
             check_reg(arg0 as u8, max)?;
             check_index(payload, body.consts.len(), "const")?;
         }
-        ExtOp::NewRegExpRegs => {
-            check_reg(arg0 as u8, max)?;
-            check_reg((arg0 >> 8) as u8, max)?;
-            check_reg(b0, max)?;
-        }
-        ExtOp::Throw | ExtOp::CheckTdz | ExtOp::CheckObject => {
-            check_reg(arg0 as u8, max)?;
-        }
+        ExtOp::NewRegExpRegs => check_reg3(arg0 as u8, (arg0 >> 8) as u8, b0, max)?,
         ExtOp::CloseUpvals => {
             check_reg(arg0 as u8, max)?;
             let wide = u32::from(WIDE_SLOT_BASE)..=u32::from(u16::MAX);
             if payload != 0 && !wide.contains(&payload) {
                 return Err(invalid("CloseUpvals wide start out of range"));
             }
-        }
-        ExtOp::GetIter | ExtOp::ForInStart | ExtOp::IterClose => {
-            check_reg2(arg0 as u8, b0, max)?;
         }
         ExtOp::IterNext | ExtOp::ForInNext => {
             check_reg2((arg0 & 0xFF) as u8, (arg0 >> 8) as u8, max)?;
@@ -420,9 +395,7 @@ fn verify_ext(
         | ExtOp::CallSpread
         | ExtOp::ConstructSpread => {
             check_reg2(arg0 as u8, (payload >> 24) as u8, max)?;
-            let start = b0;
-            let argc = b1;
-            check_window(start, u16::from(argc), max)?;
+            check_window(b0, u16::from(b1), max)?;
         }
         ExtOp::CallDirectEval => {
             check_reg(arg0 as u8, max)?;
@@ -440,12 +413,6 @@ fn verify_ext(
             if heritage != 0xFFFF {
                 check_reg(heritage as u8, max)?;
             }
-        }
-        ExtOp::GetNewTarget
-        | ExtOp::GetImportMeta
-        | ExtOp::CreateArguments
-        | ExtOp::GetSuperBase => {
-            check_reg(arg0 as u8, max)?;
         }
         ExtOp::RestParams | ExtOp::TemplateConcat => {
             check_reg(arg0 as u8, max)?;
@@ -513,7 +480,7 @@ fn verify_instruction(
             check_reg(a, max)?;
             check_index(u32::from(decode_bx(word)), body.consts.len(), "const")?;
         }
-        Opcode::LoadSmi => check_reg(a, max)?,
+        Opcode::LoadSmi | Opcode::GetGlobalSlot | Opcode::Return => check_reg(a, max)?,
         Opcode::LoadPrim => {
             check_reg(a, max)?;
             if decode_bx(word) > PrimKind::This as u16 {
@@ -533,9 +500,10 @@ fn verify_instruction(
         | Opcode::Ushr
         | Opcode::StrictEq
         | Opcode::Lt
-        | Opcode::Le => {
-            check_reg3(a, b, c, max)?;
-        }
+        | Opcode::Le
+        | Opcode::GetElem
+        | Opcode::GetElemRef
+        | Opcode::SetElem => check_reg3(a, b, c, max)?,
         Opcode::AddIntImm
         | Opcode::UpdateNumeric
         | Opcode::BitAndImm
@@ -544,22 +512,17 @@ fn verify_instruction(
         | Opcode::ShlImm
         | Opcode::ShrImm
         | Opcode::UshrImm
-        | Opcode::MulImm => {
-            check_reg2(a, b, max)?;
-        }
+        | Opcode::MulImm
+        | Opcode::Neg
+        | Opcode::Not => check_reg2(a, b, max)?,
         Opcode::BinaryConst => {
-            if pc + 1 >= body.code.len() {
-                return Err(invalid("truncated BinaryConst instruction"));
-            }
+            let payload = second_word(body, pc, "truncated BinaryConst instruction")?;
             check_reg2(a, b, max)?;
             if BinaryConstOp::from_u8(c & !BINARY_CONST_LEFT).is_none() {
                 return Err(invalid("invalid BinaryConst sub-opcode"));
             }
-            check_index(body.code[pc + 1], body.consts.len(), "const")?;
+            check_index(payload, body.consts.len(), "const")?;
             return Ok(pc + 2);
-        }
-        Opcode::Neg | Opcode::Not => {
-            check_reg2(a, decode_bx(word) as u8, max)?;
         }
         Opcode::Jmp => {
             let target = (pc as i64) + 1 + i64::from(decode_sjx(word));
@@ -579,18 +542,13 @@ fn verify_instruction(
             check_reg2(a, b, max)?;
             check_index(u32::from(c), body.ics.len(), "ic")?;
         }
-        Opcode::GetElem | Opcode::GetElemRef | Opcode::SetElem => {
-            check_reg3(a, b, c, max)?;
-        }
         // Stored code can come from a build that has this instruction. The interpreter loop would
         // end there without an error.
-        Opcode::AddWrap if !tuning::WRAPPED_SUMS => {
-            return Err(invalid("wrapped sums are switched off"));
-        }
         Opcode::GetElemAt | Opcode::SetElemAt | Opcode::AddWrap => {
-            if pc + 1 >= body.code.len() {
-                return Err(invalid("truncated instruction with a computed operand"));
+            if op == Opcode::AddWrap && !tuning::WRAPPED_SUMS {
+                return Err(invalid("wrapped sums are switched off"));
             }
+            second_word(body, pc, "truncated instruction with a computed operand")?;
             check_reg3(a, b, c, max)?;
             return Ok(pc + 2);
         }
@@ -598,11 +556,8 @@ fn verify_instruction(
             check_reg(a, max)?;
             check_index(u32::from(decode_bx(word)), body.atoms.len(), "atom")?;
         }
-        Opcode::GetGlobalSlot => check_reg(a, max)?,
         Opcode::SetGlobalSlot => {
-            let Some(&name) = body.code.get(pc + 1) else {
-                return Err(invalid("truncated SetGlobalSlot instruction"));
-            };
+            let name = second_word(body, pc, "truncated SetGlobalSlot instruction")?;
             check_reg(a, max)?;
             check_index(name & 0xFFFF, body.atoms.len(), "atom")?;
             return Ok(pc + 2);
@@ -611,21 +566,17 @@ fn verify_instruction(
             check_reg(a, max)?;
             check_index(u32::from(decode_bx(word)), body.upvalues.len(), "upvalue")?;
         }
-        Opcode::Call => {
+        Opcode::Call | Opcode::CallMethodIc => {
             check_window(a, u16::from(b) + 2, max)?;
+            if op == Opcode::CallMethodIc {
+                check_index(u32::from(c), body.ics.len(), "ic")?;
+            }
         }
-        Opcode::CallMethodIc => {
-            check_window(a, u16::from(b) + 2, max)?;
-            check_index(u32::from(c), body.ics.len(), "ic")?;
-        }
-        Opcode::Construct => {
-            check_window(a, u16::from(b) + 1, max)?;
-        }
+        Opcode::Construct => check_window(a, u16::from(b) + 1, max)?,
         Opcode::ApplyArguments => {
             check_window(a, 4, max)?;
             check_reg(b, max)?;
         }
-        Opcode::Return => check_reg(a, max)?,
         Opcode::NewObject => {
             check_reg(a, max)?;
             if decode_bx(word) >> 14 > 3 {
@@ -633,39 +584,29 @@ fn verify_instruction(
             }
         }
         Opcode::LtJmpFalseImm | Opcode::LeJmpFalseImm | Opcode::EqJmpFalseImm => {
-            if pc + 1 >= body.code.len() {
-                return Err(invalid("truncated fused immediate compare"));
-            }
+            let payload = second_word(body, pc, "truncated fused immediate compare")?;
             check_reg(a, max)?;
-            let delta = sign_extend_24(body.code[pc + 1]);
-            jumps.push((pc, (pc as i64) + 2 + delta));
-            return Ok(pc + 2);
-        }
-        Opcode::CmpJmp | Opcode::CmpImmJmp | Opcode::CmpPrimJmp => {
-            let Some(&payload) = body.code.get(pc + 1) else {
-                return Err(invalid("truncated compare-and-jump instruction"));
-            };
-            check_reg(a, max)?;
-            if op == Opcode::CmpJmp {
-                check_reg(b, max)?;
-            }
-            let prim = matches!(decode_bx(word), 0..=3 | PRIM_NULLISH | PRIM_TYPE..=PRIM_TYPE_LAST);
-            if CompareTest::from_payload(payload).is_none() || (op == Opcode::CmpPrimJmp && !prim) {
-                return Err(invalid("invalid comparison"));
-            }
             jumps.push((pc, (pc as i64) + 2 + sign_extend_24(payload)));
             return Ok(pc + 2);
         }
-        Opcode::CmpConstJmp => {
-            let Some(&payload) = body.code.get(pc + 1) else {
-                return Err(invalid("truncated compare-and-jump instruction"));
-            };
+        Opcode::CmpJmp | Opcode::CmpImmJmp | Opcode::CmpPrimJmp | Opcode::CmpConstJmp => {
+            let payload = second_word(body, pc, "truncated compare-and-jump instruction")?;
             check_reg(a, max)?;
-            check_index(u32::from(decode_bx(word)), body.consts.len(), "const")?;
-            let constant = body.consts[usize::from(decode_bx(word))];
-            // The interpreter adds the distance as it is, so it cannot be negative.
-            // Nothing else fits into the word besides the wanted result.
-            if payload & !JUMP_WHEN_TRUE >= 1 << 23 || !is_strict_key(constant) {
+            let valid = if op == Opcode::CmpConstJmp {
+                let index = usize::from(decode_bx(word));
+                check_index(u32::from(decode_bx(word)), body.consts.len(), "const")?;
+                // The interpreter adds the distance as it is, so it cannot be negative.
+                // Nothing else fits into the word besides the wanted result.
+                payload & !JUMP_WHEN_TRUE < 1 << 23 && is_strict_key(body.consts[index])
+            } else {
+                if op == Opcode::CmpJmp {
+                    check_reg(b, max)?;
+                }
+                let prim =
+                    matches!(decode_bx(word), 0..=3 | PRIM_NULLISH | PRIM_TYPE..=PRIM_TYPE_LAST);
+                CompareTest::from_payload(payload).is_some() && (op != Opcode::CmpPrimJmp || prim)
+            };
+            if !valid {
                 return Err(invalid("invalid comparison"));
             }
             jumps.push((pc, (pc as i64) + 2 + sign_extend_24(payload)));
@@ -683,26 +624,19 @@ fn verify_instruction(
             }
         }
         Opcode::AddIntImmJmp | Opcode::UpdateNumericJmp => {
-            if pc + 1 >= body.code.len() {
-                return Err(invalid("truncated AddIntImmJmp instruction"));
-            }
+            let payload = second_word(body, pc, "truncated AddIntImmJmp instruction")?;
             check_reg2(a, b, max)?;
-            let delta = sign_extend_24(body.code[pc + 1]);
-            jumps.push((pc, (pc as i64) + 2 + delta));
+            jumps.push((pc, (pc as i64) + 2 + sign_extend_24(payload)));
             return Ok(pc + 2);
         }
         Opcode::CompileLazy => {
-            if pc + 1 >= body.code.len() {
-                return Err(invalid("truncated CompileLazy instruction"));
-            }
+            second_word(body, pc, "truncated CompileLazy instruction")?;
             return Ok(pc + 2);
         }
         Opcode::Invalid => return Err(invalid("invalid opcode")),
         Opcode::Ext => {
-            if pc + 1 >= body.code.len() {
-                return Err(invalid("truncated Ext instruction"));
-            }
-            verify_ext(body, word, body.code[pc + 1], pc, jumps)?;
+            let payload = second_word(body, pc, "truncated Ext instruction")?;
+            verify_ext(body, word, payload, pc, jumps)?;
             return Ok(pc + 2);
         }
     }

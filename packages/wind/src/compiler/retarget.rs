@@ -11,7 +11,7 @@ use crate::compiler::expr::{TargetUse, unwrap_paren};
 use crate::compiler::scope::Resolved;
 use crate::error::Span;
 use crate::parser::PError as JsError;
-use crate::parser::ast::{AssignOp, BinaryOp, ExprId, ExprKind, LogicalOp, MemberProp};
+use crate::parser::ast::{AssignOp, BinaryOp, ExprId, ExprKind, MemberProp};
 use crate::value::ChunkId;
 
 impl FuncCtx {
@@ -51,61 +51,27 @@ impl FuncCtx {
         }
         if op == Opcode::Ext {
             let ext = decode_a(word);
-            let allowed = ext == ExtOp::Pow as u8
-                || ext == ExtOp::Eq as u8
-                || ext == ExtOp::NotEq as u8
-                || ext == ExtOp::StrictNotEq as u8
-                || ext == ExtOp::Gt as u8
-                || ext == ExtOp::Ge as u8
-                || ext == ExtOp::In as u8
-                || ext == ExtOp::InstanceOf as u8
-                || ext == ExtOp::Pos as u8
-                || ext == ExtOp::BitNot as u8;
-            if !allowed || decode_bx(word) != u16::from(from) {
+            let low = (ExtOp::Pow as u8..=ExtOp::Pos as u8).contains(&ext);
+            let high = (ExtOp::Eq as u8..=ExtOp::InstanceOf as u8).contains(&ext);
+            if !(low || high) || decode_bx(word) != u16::from(from) {
                 return false;
             }
             self.code[pc] = encode_abx(Opcode::Ext, ext, u16::from(to));
             return true;
         }
-        let allowed = matches!(
-            op,
-            Opcode::Mov
-                | Opcode::LoadConst
-                | Opcode::LoadSmi
-                | Opcode::LoadPrim
-                | Opcode::Add
-                | Opcode::Sub
-                | Opcode::Mul
-                | Opcode::Div
-                | Opcode::Mod
-                | Opcode::AddIntImm
-                | Opcode::BitAnd
-                | Opcode::BitOr
-                | Opcode::BitXor
-                | Opcode::Shl
-                | Opcode::Shr
-                | Opcode::Ushr
-                | Opcode::Neg
-                | Opcode::Not
-                | Opcode::StrictEq
-                | Opcode::Lt
-                | Opcode::Le
-                | Opcode::GetPropIc
-                | Opcode::GetElem
-                | Opcode::GetElemAt
-                | Opcode::AddWrap
-                | Opcode::GetGlobalIc
-                | Opcode::GetUpval
-                | Opcode::NewObject
-                | Opcode::BitAndImm
-                | Opcode::BitOrImm
-                | Opcode::BitXorImm
-                | Opcode::ShlImm
-                | Opcode::ShrImm
-                | Opcode::UshrImm
-                | Opcode::MulImm
-                | Opcode::BinaryConst
-        );
+        let numeric = op as u8;
+        let allowed = numeric <= Opcode::Le as u8
+            || matches!(
+                op,
+                Opcode::GetPropIc
+                    | Opcode::GetElem
+                    | Opcode::GetGlobalIc
+                    | Opcode::GetUpval
+                    | Opcode::NewObject
+                    | Opcode::GetElemAt
+                    | Opcode::AddWrap
+            )
+            || (Opcode::BitAndImm as u8..=Opcode::BinaryConst as u8).contains(&numeric);
         if !allowed || decode_a(word) != from {
             return false;
         }
@@ -156,13 +122,7 @@ impl Compiler<'_> {
             ExprKind::Logical { op, left, right } if self.is_inert_leaf(right, reg)? => {
                 let end_label = self.new_label();
                 self.compile_local_store(left, reg, None, span)?;
-                match op {
-                    LogicalOp::And => self.emit_jmp_if_false_label(reg, end_label, span),
-                    LogicalOp::Or => self.emit_jmp_if_true_label(reg, end_label, span),
-                    LogicalOp::Nullish => {
-                        self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, reg, end_label, span);
-                    }
-                }
+                self.emit_logical_jump(op, reg, end_label, span);
                 self.compile_expr_to(right, reg)?;
                 self.bind_label(end_label);
                 return Ok(());
