@@ -412,10 +412,23 @@ pub(crate) fn replaced_baselines(
     } else {
         resolve_replaced_size(style, meta, space)
     };
-    let (_, extra_h) = padding_border_extents(style, space.pct_inline);
+    replaced_baselines_at(doc, node_id, style, space.pct_inline, size, text)
+}
+
+/// First and last baseline of a replaced box with the border box `size`, as `layout_replaced`
+/// writes them.
+pub(crate) fn replaced_baselines_at(
+    doc: Option<&Document>,
+    node_id: Option<NodeId>,
+    style: &BoxStyle,
+    basis: Option<f32>,
+    size: PhysicalSize,
+    text: &mut wave_text::TextContext,
+) -> (Option<f32>, Option<f32>) {
+    let (_, extra_h) = padding_border_extents(style, basis);
     let height = (size.height - extra_h).max(0.0);
     let edge = resolved_border(style);
-    let pad = resolved_padding(style, space.pct_inline);
+    let pad = resolved_padding(style, basis);
     let baseline = control_baseline_of(doc, node_id, text, edge.top + pad.top, height, style)
         .map_or(size.height, |baseline| baseline.min(size.height));
     (Some(baseline), Some(size.height))

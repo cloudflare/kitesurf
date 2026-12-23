@@ -698,6 +698,9 @@ impl Items<'_, '_, '_> {
         if self.sweep.work.incomplete {
             return Some(false);
         }
+        let child = self.children[i];
+        let baselines = (child.node.kind == BoxKind::Replaced)
+            .then(|| self.sweep.replaced_baselines_at(child, rect, space));
         let range = self.live[i].as_ref()?;
         let root = self.sweep.records.blocks.get_mut(range.start.block)?;
         root.x = rect.x;
@@ -705,11 +708,37 @@ impl Items<'_, '_, '_> {
         root.width = rect.width;
         root.height = rect.height;
         root.reach_bottom = root.reach_bottom.max(rect.height);
+        if let Some((first, last)) = baselines {
+            root.first_baseline = first.unwrap_or(NO_BASELINE);
+            root.last_baseline = last.unwrap_or(NO_BASELINE);
+        }
         Some(true)
     }
 }
 
 impl<'a> Sweep<'a, '_> {
+    /// The baselines of a replaced item whose border box is `rect`, as `layout_replaced` writes
+    /// them for its final size.
+    fn replaced_baselines_at(
+        &mut self,
+        child: Child<'_>,
+        rect: PhysicalRect,
+        space: &ConstraintSpace,
+    ) -> (Option<f32>, Option<f32>) {
+        let size = crate::geometry::PhysicalSize {
+            width: rect.width,
+            height: rect.height,
+        };
+        crate::fc::replaced_oof::replaced_baselines_at(
+            Some(self.doc),
+            child.node.node_id,
+            child.style,
+            space.pct_inline,
+            size,
+            self.finder.text,
+        )
+    }
+
     fn item(
         &mut self,
         child: Child<'a>,
