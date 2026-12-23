@@ -13,7 +13,7 @@ use crate::fc::table::{
     spanned_size, specified_px, table_edges, width_is_definite, Cell, Collapsed, Columns,
     FixedColumn,
 };
-use crate::geometry::{Direction, PhysicalRect};
+use crate::geometry::{Direction, LogicalPoint, LogicalRect, LogicalSize, PhysicalRect, PhysicalSize};
 use crate::style_extract::{BorderCollapse, BoxStyle, LengthPctAuto, TableLayoutMode};
 use crate::BoxId;
 
@@ -82,7 +82,10 @@ pub(super) struct TableInput<'a> {
     /// The table's own box, which `cell_border` asks for a `Cell` to build.
     pub(super) table: BoxId,
     pub(super) imposed_width: bool,
-    pub(super) column_specs: bool,
+    /// The width that a `<col>` or `<colgroup>` gives each column, for automatic layout.
+    pub(super) col_auto: &'a [LengthPctAuto],
+    /// The same for fixed layout, which also takes a calc() width.
+    pub(super) col_fixed: &'a [LengthPctAuto],
     pub(super) collapsed_tracks: bool,
 }
 
@@ -107,31 +110,27 @@ pub(super) enum Refusal {
     ImposedWidth,
     CollapsedBorders,
     Captions,
-    ColumnSpec,
     CollapsedTrack,
     PercentPadding,
     PercentHeight,
     GroupHeight,
     DefiniteHeight,
     NotHorizontal,
-    Rtl,
 }
 
-pub(super) const REFUSALS: [(Refusal, &str); 14] = [
+pub(super) const REFUSALS: [(Refusal, &str); 12] = [
     (Refusal::Empty, "empty"),
     (Refusal::FixedLayout, "fixedLayout"),
     (Refusal::FixedGrow, "fixedGrow"),
     (Refusal::ImposedWidth, "imposedWidth"),
     (Refusal::CollapsedBorders, "collapsedBorders"),
     (Refusal::Captions, "captions"),
-    (Refusal::ColumnSpec, "columnSpec"),
     (Refusal::CollapsedTrack, "collapsedTrack"),
     (Refusal::PercentPadding, "percentPadding"),
     (Refusal::PercentHeight, "percentHeight"),
     (Refusal::GroupHeight, "groupHeight"),
     (Refusal::DefiniteHeight, "definiteHeight"),
     (Refusal::NotHorizontal, "notHorizontal"),
-    (Refusal::Rtl, "rtl"),
 ];
 
 /// The scratch of one kernel, kept between tables.
@@ -189,14 +188,8 @@ pub(super) fn layout(
     if style.writing_mode.is_vertical() {
         return Err(Refusal::NotHorizontal);
     }
-    if style.direction != Direction::Ltr {
-        return Err(Refusal::Rtl);
-    }
     if input.imposed_width {
         return Err(Refusal::ImposedWidth);
-    }
-    if input.column_specs {
-        return Err(Refusal::ColumnSpec);
     }
     if input.collapsed_tracks {
         return Err(Refusal::CollapsedTrack);
@@ -311,6 +304,25 @@ pub(super) fn layout(
     if fixed_layout {
         slots.clear();
         slots.resize(input.cols, None);
+        for (i, slot) in slots.iter_mut().enumerate() {
+            *slot = match input
+                .col_fixed
+                .get(i)
+                .copied()
+                .unwrap_or(LengthPctAuto::Auto)
+            {
+                LengthPctAuto::Px(v) => Some(FixedColumn::Length(v.max(0.0))),
+                LengthPctAuto::Percent(pct) => Some(FixedColumn::Percent {
+                    pct: pct.max(0.0),
+                    extra: 0.0,
+                }),
+                LengthPctAuto::Calc { px, pct } => Some(FixedColumn::Percent {
+                    pct: pct.max(0.0),
+                    extra: px.max(0.0),
+                }),
+                _ => None,
+            };
+        }
         for cell in input.cells {
             if cell.row != 0 {
                 continue;
@@ -357,6 +369,22 @@ pub(super) fn layout(
         columns.fixed.resize(input.cols, false);
         columns.percent.clear();
         columns.percent.resize(input.cols, None);
+        for i in 0..input.cols {
+            match input
+                .col_auto
+                .get(i)
+                .copied()
+                .unwrap_or(LengthPctAuto::Auto)
+            {
+                LengthPctAuto::Px(width) => {
+                    columns.min[i] = width.max(0.0);
+                    columns.max[i] = width.max(0.0);
+                    columns.fixed[i] = true;
+                }
+                LengthPctAuto::Percent(percent) => columns.ask_percent(i, percent),
+                _ => {}
+            }
+        }
         singles.clear();
         spanning.clear();
         for (idx, cell) in input.cells.iter().enumerate() {
@@ -520,6 +548,10 @@ pub(super) fn layout(
         );
     }
     let grid_border_h = pb_block + rows.iter().sum::<f32>() + sy * (nrows as f32 + 1.0);
+    let phys_table_size = PhysicalSize {
+        width: border_box_width,
+        height: grid_border_h,
+    };
     let grid_border_top = top_total;
     let grid_top = grid_border_top + border[0] + padding[0];
     let grid_x = border[3] + padding[3] + sx;
@@ -564,12 +596,17 @@ pub(super) fn layout(
             .get(cell.row)
             .and_then(|row| specified_px(sizes.style(row.item).height));
         let (rel_x, rel_y) = relative_offset_table(cs, Some(cell_width[idx]), row_block);
-        cell_rect.push(PhysicalRect {
-            x: x + rel_x,
-            y: y + rel_y,
-            width: cell_width[idx],
-            height: h,
-        });
+        let logical = LogicalRect {
+            origin: LogicalPoint {
+                inline: x + rel_x,
+                block: y + rel_y,
+            },
+            size: LogicalSize {
+                inline: cell_width[idx],
+                block: h,
+            },
+        };
+        cell_rect.push(logical.to_physical(phys_table_size, style.writing_mode, style.direction));
     }
 
     out.rects.clear();
@@ -598,12 +635,17 @@ pub(super) fn layout(
             relative_offset_dir(sizes.style(g), table_inline, None, style.direction)
         });
         let group_rect = if group.is_some() {
-            PhysicalRect {
-                x: grid_x + offset.0,
-                y: top + offset.1,
-                width: inline_width,
-                height: (bottom - top).max(0.0),
+            LogicalRect {
+                origin: LogicalPoint {
+                    inline: grid_x + offset.0,
+                    block: top + offset.1,
+                },
+                size: LogicalSize {
+                    inline: inline_width,
+                    block: (bottom - top).max(0.0),
+                },
             }
+            .to_physical(phys_table_size, style.writing_mode, style.direction)
         } else {
             PhysicalRect::default()
         };
@@ -611,12 +653,17 @@ pub(super) fn layout(
             let item = input.rows[r].item;
             if item < out.rects.len() {
                 // `part_rects` takes the height of a row as the difference of its edges.
-                out.rects[item] = PhysicalRect {
-                    x: grid_x + offsets[r].0,
-                    y: row_y[r] + offsets[r].1,
-                    width: inline_width,
-                    height: ((row_y[r] + rows[r]) - row_y[r]).max(0.0),
-                };
+                out.rects[item] = LogicalRect {
+                    origin: LogicalPoint {
+                        inline: grid_x + offsets[r].0,
+                        block: row_y[r] + offsets[r].1,
+                    },
+                    size: LogicalSize {
+                        inline: inline_width,
+                        block: ((row_y[r] + rows[r]) - row_y[r]).max(0.0),
+                    },
+                }
+                .to_physical(phys_table_size, style.writing_mode, style.direction);
             }
             if let Some(g) = group {
                 if g < out.rects.len() {

@@ -19,13 +19,13 @@ use super::table::{
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::ConstraintSpace;
 use crate::fc::table::{
-    collect_structure, edges, padding_edges, table_edges, table_is_flex_or_grid_item, CellPlan,
-    Collapsed, Run, Structure,
+    collect_structure, column_width, edges, padding_edges, table_edges, table_is_flex_or_grid_item,
+    CellPlan, Collapsed, Run, Structure,
 };
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentTree, LayoutCache};
 use crate::geometry::PhysicalRect;
-use crate::style_extract::BorderCollapse;
+use crate::style_extract::{BorderCollapse, LengthPctAuto};
 use crate::{BoxId, FragmentId, LayoutEngine};
 
 const MAX_LISTED: usize = 5;
@@ -66,6 +66,9 @@ struct Gathered {
     rows: Vec<RowPart>,
     captions: Vec<CaptionPart>,
     collapsed: Option<Collapsed>,
+    col_auto: Vec<LengthPctAuto>,
+    col_fixed: Vec<LengthPctAuto>,
+    case: Option<String>,
     imposed_width: bool,
     items: Vec<BoxId>,
     kinds: Vec<&'static str>,
@@ -133,6 +136,32 @@ fn gather(
         let structure = collect_structure(boxes, Some(doc), table, false);
         let collapsed = (style.border_collapse == BorderCollapse::Collapse)
             .then(|| Collapsed::build(boxes, Some(doc), table, &structure));
+        let mut col_auto = Vec::with_capacity(structure.cols);
+        let mut col_fixed = Vec::with_capacity(structure.cols);
+        for i in 0..structure.cols {
+            col_auto.push(column_width(boxes, &structure, i));
+            let fixed = structure
+                .col_specs
+                .iter()
+                .filter(|(col, _)| *col == i)
+                .filter_map(|(_, id)| boxes.style(*id))
+                .map(|s| s.width)
+                .find(|w| {
+                    matches!(
+                        w,
+                        LengthPctAuto::Px(_)
+                            | LengthPctAuto::Percent(_)
+                            | LengthPctAuto::Calc { .. }
+                    )
+                })
+                .unwrap_or(LengthPctAuto::Auto);
+            col_fixed.push(fixed);
+        }
+        let case = node.node_id.and_then(|n| {
+            doc.text_content(n)
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix("case:").map(str::to_string))
+        });
         let Some(&table_frag) = by_box.get(&table) else {
             continue;
         };
@@ -257,6 +286,9 @@ fn gather(
             rows,
             captions,
             collapsed,
+            col_auto,
+            col_fixed,
+            case,
             imposed_width: table_is_flex_or_grid_item(boxes, table),
             items,
             kinds,
@@ -334,6 +366,7 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
     let mut counts = [0u32; REFUSALS.len()];
     let (mut handled, mut equal, mut items, mut questions) = (0u32, 0u32, 0u32, 0u32);
     let mut differences: Vec<String> = Vec::new();
+    let mut cases: Vec<(String, String)> = Vec::new();
     let mut scratch = TableScratch::default();
     let mut out = TableOut::default();
     for table in tables {
@@ -368,7 +401,8 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
             collapsed: table.collapsed.as_ref(),
             table: table.table,
             imposed_width: table.imposed_width,
-            column_specs: !table.structure.col_specs.is_empty(),
+            col_auto: &table.col_auto,
+            col_fixed: &table.col_fixed,
             collapsed_tracks: table.structure.collapsed_rows.iter().any(|&v| v)
                 || table.structure.collapsed_cols.iter().any(|&v| v),
         };
@@ -396,6 +430,9 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
         if let Err(reason) = result {
             let index = REFUSALS.iter().position(|(r, _)| *r == reason).unwrap_or(0);
             counts[index] += 1;
+            if let Some(name) = &table.case {
+                cases.push((name.clone(), format!("refused:{}", REFUSALS[index].1)));
+            }
             continue;
         }
         handled += 1;
@@ -441,6 +478,12 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
                 )
             }));
         }
+        if let Some(name) = &table.case {
+            cases.push((
+                name.clone(),
+                if is_same { "ok" } else { "diff" }.to_string(),
+            ));
+        }
     }
     let mut report = String::from("{");
     let _ = write!(
@@ -468,7 +511,14 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
         }
         let _ = write!(report, "{line:?}");
     }
-    report.push_str("]}");
+    report.push_str("],\"cases\":{");
+    for (index, (name, status)) in cases.iter().enumerate() {
+        if index > 0 {
+            report.push(',');
+        }
+        let _ = write!(report, "{name:?}:{status:?}");
+    }
+    report.push_str("}}");
     report
 }
 

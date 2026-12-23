@@ -2206,7 +2206,7 @@ fn specs_of(st: &Structure, index: usize) -> &[(usize, BoxId)] {
     &own[..own.partition_point(|&(col, _)| col == index)]
 }
 /// The first length or percentage that a column's `<col>` or `<colgroup>` sets.
-fn column_width(boxes: &BoxTree, st: &Structure, index: usize) -> LengthPctAuto {
+pub(crate) fn column_width(boxes: &BoxTree, st: &Structure, index: usize) -> LengthPctAuto {
     let own = specs_of(st, index).iter();
     own.filter_map(|(_, id)| style_of(boxes, *id))
         .map(|style| style.width)
