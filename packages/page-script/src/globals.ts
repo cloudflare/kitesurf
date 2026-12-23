@@ -24,7 +24,11 @@ import { installWebSocketFacade } from "./websocket.ts";
 import { installEventSource } from "./event-source.ts";
 import { installWorker } from "./dedicated-worker.ts";
 import { installMessageChannel } from "./message-channel.ts";
-import { getCustomElementTagName, installCustomElements } from "./custom-elements.ts";
+import {
+  consumeCustomElementUpgrade,
+  getCustomElementTagName,
+  installCustomElements,
+} from "./custom-elements.ts";
 import {
   DEFAULT_VIEWPORT_HEIGHT_PX,
   DEFAULT_VIEWPORT_WIDTH_PX,
@@ -2995,7 +2999,6 @@ export function installGlobals(
     }
     if (typeof globalThis.HTMLElement === "function") {
       const Base = globalThis.HTMLElement;
-      const upgradeTargets: Array<{ target: any; consumed: boolean }> = [];
       const htmlInterfaces: readonly unknown[] = Object.values(built.htmlElementInterfaces ?? {});
       const shimElementClasses = new WeakSet<object>(
         htmlInterfaces.filter((cls): cls is object => typeof cls === "function"),
@@ -3006,11 +3009,12 @@ export function installGlobals(
             super(...args);
             return;
           }
-          const frame = upgradeTargets[upgradeTargets.length - 1];
-          if (frame && !frame.consumed) {
-            frame.consumed = true;
-            Object.setPrototypeOf(frame.target, new.target.prototype);
-            return frame.target;
+          if (new.target === Patched || new.target === Base) {
+            throw new TypeError("Illegal constructor");
+          }
+          const upgraded = consumeCustomElementUpgrade(new.target);
+          if (upgraded !== undefined) {
+            return upgraded;
           }
           const tag = getCustomElementTagName(new.target);
           const mint = ksInternals.createElementNoUpgrade;
@@ -3024,16 +3028,6 @@ export function installGlobals(
           super(-1, { nodeType: 1, nodeName: "DIV", localName: "div" });
         }
       };
-      Object.defineProperty(Patched, "_upgradeTarget", {
-        get() {
-          return upgradeTargets[upgradeTargets.length - 1]?.target ?? null;
-        },
-        set(value) {
-          if (value == null) upgradeTargets.pop();
-          else upgradeTargets.push({ target: value, consumed: false });
-        },
-        configurable: true,
-      });
       Object.defineProperty(Patched, "name", {
         value: "HTMLElement",
         writable: false,

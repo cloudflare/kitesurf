@@ -35,6 +35,11 @@ interface LifecycleCallbacks {
   formStateRestoreCallback?: Function;
 }
 
+interface ConstructionEntry {
+  target: object;
+  alreadyConstructed: boolean;
+}
+
 interface CustomElementDefinition {
   name: string;
   localName: string;
@@ -44,6 +49,7 @@ interface CustomElementDefinition {
   observedAttributes: Set<string>;
   disabledFeatures: Set<string>;
   formAssociated: boolean;
+  constructionStack: ConstructionEntry[];
 }
 
 interface PendingWhenDefined {
@@ -51,11 +57,28 @@ interface PendingWhenDefined {
   resolve: (ctor: Function) => void;
 }
 
-// Module-level reverse map so HTMLElement constructor re-wrapping still resolves defined tags.
+// Module-level maps so HTMLElement constructor re-wrapping still sees active definitions.
 const ctorTagNames = new WeakMap<object, string>();
+const ctorDefinitions = new WeakMap<object, CustomElementDefinition>();
 
 export function getCustomElementTagName(ctor: object): string | undefined {
   return ctorTagNames.get(ctor);
+}
+
+// HTML §4.13.2 (HTMLConstructor): return the pending upgrade target or throw if already used.
+export function consumeCustomElementUpgrade(newTarget: Function): object | undefined {
+  const def = ctorDefinitions.get(newTarget);
+  if (!def || def.constructionStack.length === 0) return undefined;
+  const top = def.constructionStack[def.constructionStack.length - 1];
+  if (top.alreadyConstructed) {
+    throw new TypeError(
+      "Failed to construct 'HTMLElement': The result must not have already been constructed.",
+    );
+  }
+  top.alreadyConstructed = true;
+  const proto: unknown = Reflect.get(newTarget, "prototype");
+  Object.setPrototypeOf(top.target, isObjectLike(proto) ? proto : def.prototype);
+  return top.target;
 }
 
 // HTML §4.13.3: ASCII lowercase start, contains '-', excludes uppercase, whitespace, '/', '>'.
@@ -262,6 +285,7 @@ function readLifecycleDefinition(
     observedAttributes,
     disabledFeatures,
     formAssociated,
+    constructionStack: [],
   };
 }
 
@@ -287,22 +311,6 @@ export function installCustomElements(doc: ShimDocument | null): void {
 
   const isInstanceOfDef = (def: CustomElementDefinition, element: unknown): boolean =>
     isObjectLike(element) && Object.prototype.isPrototypeOf.call(def.prototype, element);
-
-  const invokeFallbackConstructor = (element: object, def: CustomElementDefinition): boolean => {
-    Object.setPrototypeOf(element, def.prototype);
-    try {
-      def.constructor.call(element);
-      return true;
-    } catch {
-      try {
-        const protoCtor: unknown = Reflect.get(def.prototype, "constructor");
-        if (typeof protoCtor === "function") protoCtor.call(element);
-        return true;
-      } catch {
-        return false;
-      }
-    }
-  };
 
   const runInitialAttributeCallbacks = (
     element: object,
@@ -342,23 +350,23 @@ export function installCustomElements(doc: ShimDocument | null): void {
         value: String(attr.value),
         namespace: attr.namespaceURI ?? null,
       }));
-      const htmlElementConstructor = ksGlobalByKey.HTMLElement;
       let constructed = true;
       upgradingElements.add(element);
-      if (isObjectLike(htmlElementConstructor) && "_upgradeTarget" in htmlElementConstructor) {
-        Reflect.set(htmlElementConstructor, "_upgradeTarget", element);
-        try {
-          Reflect.construct(def.constructor, []);
-        } catch (error) {
-          constructed = false;
-          reportCallbackError("custom-element constructor", tagName, error);
-        } finally {
-          Reflect.set(htmlElementConstructor, "_upgradeTarget", null);
+      def.constructionStack.push({ target: element, alreadyConstructed: false });
+      try {
+        const constructResult: unknown = Reflect.construct(def.constructor, []);
+        if (!Object.is(constructResult, element)) {
+          throw new TypeError(
+            "Failed to upgrade custom element: constructor returned a different object.",
+          );
         }
-      } else {
-        constructed = invokeFallbackConstructor(element, def);
+      } catch (error) {
+        constructed = false;
+        reportCallbackError("custom-element constructor", tagName, error);
+      } finally {
+        def.constructionStack.pop();
+        upgradingElements.delete(element);
       }
-      upgradingElements.delete(element);
       if (!constructed) {
         failedElements.add(element);
         queuedAttributeChanges.delete(element);
@@ -576,6 +584,7 @@ export function installCustomElements(doc: ShimDocument | null): void {
     registry.set(name, def);
     ctorToName.set(constructor, name);
     ctorTagNames.set(constructor, name);
+    ctorDefinitions.set(constructor, def);
     ksInternals.upgradeParsedCustomElements = upgradeParsed;
 
     const currentDoc = activeDocument();
