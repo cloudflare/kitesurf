@@ -7,7 +7,6 @@
 import { traceSpan, type Tracer } from "../tracing.ts";
 import { stripFontForShaping } from "../wasm.ts";
 
-
 export const MAX_SHAPED_FONT_BYTES = 8 * 1024 * 1024;
 
 const MAX_CONCURRENT_TRANSFORMS = 4;
