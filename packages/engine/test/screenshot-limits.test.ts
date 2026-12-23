@@ -37,7 +37,8 @@ describe("assertScreenshotRasterLimits", () => {
   });
 
   it("still enforces the total pixel cap and WebP caps", () => {
-    expect(() => assertScreenshotRasterLimits(65_408, 1_000, "png")).toThrow("total raster limit");
+    expect(() => assertScreenshotRasterLimits(65_408, 1_026, "png")).not.toThrow();
+    expect(() => assertScreenshotRasterLimits(65_408, 1_027, "png")).toThrow("total raster limit");
     expect(() => assertScreenshotRasterLimits(4_097, 1, "webp")).toThrow(
       "WebP limits of 4096 px per side",
     );

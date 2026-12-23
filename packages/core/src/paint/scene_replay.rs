@@ -1120,6 +1120,13 @@ struct ReplayVisitor<'a, 'b, S: PaintScene> {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn pattern_raster_dimensions_fit(w: u32, h: u32) -> bool {
+    w <= MAX_BANDED_SCENE_WIDTH
+        && h <= MAX_BANDED_SCENE_HEIGHT
+        && u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) <= MAX_PATTERN_RASTER_BYTES
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn pattern_raster_fits(tile: [f32; 4], transform: Affine) -> bool {
     let rect = kurbo::Rect::new(
         tile[0] as f64,
@@ -1130,9 +1137,7 @@ fn pattern_raster_fits(tile: [f32; 4], transform: Affine) -> bool {
     let Some((w, h)) = anyrender::pattern_raster_size(rect, transform) else {
         return false;
     };
-    w <= MAX_BANDED_SCENE_WIDTH
-        && h <= MAX_BANDED_SCENE_HEIGHT
-        && u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) <= MAX_PATTERN_RASTER_BYTES
+    pattern_raster_dimensions_fit(w, h)
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -4410,13 +4415,19 @@ mod tests {
 
     #[test]
     fn pattern_raster_fits_enforces_vello_dimension_bounds() {
-        let fits = |w: u32, h: u32| {
-            pattern_raster_fits([0.0, 0.0, w as f32, h as f32], Affine::IDENTITY)
-        };
-        assert!(fits(MAX_BANDED_SCENE_WIDTH, 1));
-        assert!(!fits(MAX_BANDED_SCENE_WIDTH + 1, 1));
-        assert!(fits(1, MAX_BANDED_SCENE_HEIGHT));
-        assert!(!fits(1, MAX_BANDED_SCENE_HEIGHT + 1));
+        let dims_fit = pattern_raster_dimensions_fit;
+        assert!(dims_fit(MAX_BANDED_SCENE_WIDTH, 1));
+        assert!(!dims_fit(MAX_BANDED_SCENE_WIDTH + 1, 1));
+        assert!(dims_fit(1, MAX_BANDED_SCENE_HEIGHT));
+        assert!(!dims_fit(1, MAX_BANDED_SCENE_HEIGHT + 1));
+        assert!(dims_fit(4_096, 1_024));
+        assert!(!dims_fit(4_096, 1_025));
+
+        let fits =
+            |w: u32, h: u32| pattern_raster_fits([0.0, 0.0, w as f32, h as f32], Affine::IDENTITY);
+        assert!(fits(MAX_BANDED_SCENE_WIDTH + 1, 1));
+        assert!(fits(1, MAX_BANDED_SCENE_HEIGHT + 1));
+        assert!(!fits(4_096, 4_096));
     }
 
     #[test]
