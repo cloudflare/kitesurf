@@ -319,6 +319,22 @@ fn a_password_counts_the_letters_behind_its_marks() {
 }
 
 #[test]
+fn a_password_that_becomes_plain_text_counts_its_letters() {
+    let value = "Will iii mmm";
+    let mut page = Page::new("", "<input id=x type=password>", "<p id=ref></p>");
+    page.set_value(value);
+    let field = page.node("#x");
+    let name = markup5ever::LocalName::from("type");
+    let none = wave_dom::element::NamespaceId::None;
+    assert!(page.doc.set_attr(field, name, none, None, "text"));
+    page.layout();
+    let plain = Page::input("", value);
+    for x in [10.0, 30.0, 56.0, 75.0] {
+        assert_eq!(page.click(x, 15.0), plain.click(x, 15.0), "at {x}");
+    }
+}
+
+#[test]
 fn a_click_counts_from_the_right_in_rtl_text() {
     let text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} abc \u{5d9}\u{5d5}\u{5dd}";
     let is_rtl = |letter: char| !letter.is_ascii_alphabetic();
