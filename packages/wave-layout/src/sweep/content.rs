@@ -767,7 +767,8 @@ impl Sweep<'_, '_> {
             }
         };
         let style = &self.styles.get(style_id).style;
-        let mut used = super::flow::resolve_in(style, parent_width, parent_height, parent_dir, None);
+        let mut used =
+            super::flow::resolve_in(style, parent_width, parent_height, parent_dir, None);
         used.width = content_width;
         used.margin_left = ms;
         used.margin_top = mb_start;
