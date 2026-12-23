@@ -978,11 +978,14 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 }
             }
         }
-        for i in 0..self.records.paragraphs.len() {
-            if let Some(paragraph) = self.records.paragraphs.get_mut(i) {
-                if paragraph.block == record {
-                    paragraph.y += shift;
-                }
+        // Every paragraph in this block or below it comes after those of the blocks before it.
+        for i in (0..self.records.paragraphs.len()).rev() {
+            let paragraph = self.records.paragraphs.get_mut(i);
+            let Some(paragraph) = paragraph.filter(|paragraph| paragraph.block >= record) else {
+                break;
+            };
+            if paragraph.block == record {
+                paragraph.y += shift;
             }
         }
         let frame = &mut self.state.frames[index];
