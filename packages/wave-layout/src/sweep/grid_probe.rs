@@ -153,6 +153,7 @@ pub fn grid_report(engine: &LayoutEngine, doc: &Document, text: &mut TextContext
     };
     let mut grid = Grid::default();
     let mut refusals = std::collections::BTreeMap::new();
+    let mut named = std::collections::BTreeMap::new();
     let mut differences = Vec::new();
     let (mut containers, mut handled, mut equal, mut items, mut intrinsic, mut at) =
         (0, 0, 0, 0usize, 0usize, 0usize);
@@ -228,10 +229,19 @@ pub fn grid_report(engine: &LayoutEngine, doc: &Document, text: &mut TextContext
             q.children.sort_by_key(|c| c.1.order);
             grid.run(s, content_w, height, q.children.len(), &mut q)
         })();
+        let name = old
+            .boxes
+            .get(id)
+            .and_then(|b| b.node_id)
+            .and_then(|node| doc.attr(node, &markup5ever::local_name!("id")))
+            .map(str::to_string);
         let block = match result {
             Ok(b) => b,
             Err(reason) => {
                 *refusals.entry(format!("{reason:?}")).or_insert(0) += 1;
+                if let Some(name) = name {
+                    named.insert(name, format!("refused:{reason:?}"));
+                }
                 continue;
             }
         };
@@ -255,11 +265,14 @@ pub fn grid_report(engine: &LayoutEngine, doc: &Document, text: &mut TextContext
             grid.last.map(|v| v + oy),
         );
         let expected = (rect.height, f.first_baseline(), f.last_baseline());
-        if diff.is_none()
+        let same = diff.is_none()
             && (block + inset_b).to_bits() == rect.height.to_bits()
             && actual.1.map(f32::to_bits) == expected.1.map(f32::to_bits)
-            && actual.2.map(f32::to_bits) == expected.2.map(f32::to_bits)
-        {
+            && actual.2.map(f32::to_bits) == expected.2.map(f32::to_bits);
+        if let Some(name) = name {
+            named.insert(name, if same { "exact" } else { "diff" }.to_string());
+        }
+        if same {
             equal += 1
         } else if differences.len() < 5 {
             differences.push(format!(
@@ -277,5 +290,10 @@ pub fn grid_report(engine: &LayoutEngine, doc: &Document, text: &mut TextContext
         }
     }
     let divisor = items.max(1) as f64;
-    format!("{{\"containers\":{containers},\"handled\":{handled},\"equal\":{equal},\"items\":{items},\"intrinsicPerItem\":{},\"atPerItem\":{},\"refusals\":{refusals:?},\"differences\":{differences:?}}}",intrinsic as f64/divisor,at as f64/divisor)
+    let named_json = if named.is_empty() {
+        String::new()
+    } else {
+        format!(",\"named\":{named:?}")
+    };
+    format!("{{\"containers\":{containers},\"handled\":{handled},\"equal\":{equal},\"items\":{items},\"intrinsicPerItem\":{},\"atPerItem\":{},\"refusals\":{refusals:?},\"differences\":{differences:?}{named_json}}}",intrinsic as f64/divisor,at as f64/divisor)
 }
