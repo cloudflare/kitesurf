@@ -22,11 +22,6 @@ pub(crate) trait PageSource {
     // `pages` must fit the source's remaining capacity.
     unsafe fn grow(&mut self, pages: usize) -> *mut u8;
 }
-#[derive(Clone, Copy)]
-struct Region(*mut u8, usize);
-impl Region {
-    const EMPTY: Self = Self(null_mut(), 0);
-}
 fn align_up_by(addr: usize, align: usize) -> Option<usize> {
     if align == 0 || !align.is_power_of_two() {
         return None;
@@ -219,10 +214,10 @@ impl<P: PageSource> OomHandler for HeapOom<P> {
         Self::extend_heap(talc, layout)
     }
 }
-pub(crate) struct TalcHeap<P: PageSource>(Talc<HeapOom<P>>, Region);
+pub(crate) struct TalcHeap<P: PageSource>(Talc<HeapOom<P>>);
 impl<P: PageSource> TalcHeap<P> {
     pub(crate) const fn new(pages: P) -> Self {
-        Self(Talc::new(HeapOom::new(pages)), Region::EMPTY)
+        Self(Talc::new(HeapOom::new(pages)))
     }
     // SAFETY: `layout` has a nonzero size and the caller upholds `GlobalAlloc::alloc`.
     // The returned pointer is live for `layout` and must be freed with the same layout.
@@ -243,20 +238,15 @@ impl<P: PageSource> TalcHeap<P> {
         }
     }
     // SAFETY: `ptr` came from `alloc` or `realloc` with `layout` and is still live.
-    // Any oversized capacity is substituted before freeing it back to talc.
+    // It must be freed exactly once with the same layout.
     pub(crate) unsafe fn dealloc(&mut self, ptr: *mut u8, layout: Layout) {
         let Some(nn) = NonNull::new(ptr) else {
             return;
         };
-        let mut free_layout = layout;
-        if !self.1 .0.is_null() && ptr == self.1 .0 {
-            free_layout = Layout::from_size_align(self.1 .1, layout.align()).unwrap_or(layout);
-            self.1 = Region::EMPTY;
-        }
         // SAFETY: the layout matches the allocation talc handed out for this pointer.
         // The block is live and no other reference is handed to talc before this free.
         unsafe {
-            self.0.free(nn, free_layout);
+            self.0.free(nn, layout);
         }
     }
     fn is_last_in_heap(&self, ptr: *mut u8, size: usize) -> bool {
@@ -353,91 +343,44 @@ impl<P: PageSource> TalcHeap<P> {
         let Some(nn) = NonNull::new(ptr) else {
             return null_mut();
         };
-        let mut talc_layout = old_layout;
-        let mut was_oversized = false;
-        if !self.1 .0.is_null() && ptr == self.1 .0 {
-            if new_size <= self.1 .1 {
-                if new_size < old_layout.size() && self.is_last_in_heap(ptr, self.1 .1) {
-                    let cap_layout = Layout::from_size_align(self.1 .1, old_layout.align())
-                        .unwrap_or(old_layout);
-                    // SAFETY: the block was allocated with `cap_layout` and `new_size`
-                    // is smaller, so shrinking keeps the pointer and truncates its tail.
-                    unsafe {
-                        self.0.shrink(nn, cap_layout, new_size);
-                        self.truncate_tail();
-                    }
-                    self.1 = Region::EMPTY;
-                }
-                return ptr;
-            }
-            talc_layout =
-                Layout::from_size_align(self.1 .1, old_layout.align()).unwrap_or(old_layout);
-            was_oversized = true;
-        }
-        if new_size == talc_layout.size() {
+        if new_size == old_layout.size() {
             return ptr;
         }
-        if new_size < talc_layout.size() {
-            let was_last = self.is_last_in_heap(ptr, talc_layout.size());
-            // SAFETY: the block was allocated with `talc_layout` and `new_size`
+        if new_size < old_layout.size() {
+            let was_last = self.is_last_in_heap(ptr, old_layout.size());
+            // SAFETY: the block was allocated with `old_layout` and `new_size`
             // is smaller, so shrinking keeps the pointer and truncates its tail.
             unsafe {
-                self.0.shrink(nn, talc_layout, new_size);
+                self.0.shrink(nn, old_layout, new_size);
                 if was_last {
                     self.truncate_tail();
                 }
             }
             return ptr;
         }
-        // SAFETY: `ptr` is live with `talc_layout` and `new_size` is larger; growing either
+        // SAFETY: `ptr` is live with `old_layout` and `new_size` is larger; growing either
         // succeeds in place, extends at the heap end, or moves without freeing on failure.
         unsafe {
-            if self.0.grow_in_place(nn, talc_layout, new_size).is_ok() {
-                if was_oversized {
-                    self.1 = Region::EMPTY;
-                }
+            if self.0.grow_in_place(nn, old_layout, new_size).is_ok() {
                 return ptr;
             }
-            if self.is_last_in_heap(ptr, talc_layout.size())
-                && self.extend_for_in_place(ptr, talc_layout, new_size)
+            if self.is_last_in_heap(ptr, old_layout.size())
+                && self.extend_for_in_place(ptr, old_layout, new_size)
             {
-                if was_oversized {
-                    self.1 = Region::EMPTY;
-                }
                 return ptr;
             }
-            self.move_realloc(ptr, nn, old_layout, talc_layout, new_size, was_oversized)
+            self.move_realloc(ptr, nn, old_layout, new_size)
         }
     }
-    // SAFETY: `ptr` is live with `old_layout` and `talc_layout` is its talc size.
+    // SAFETY: `ptr` is live with `old_layout` and `new_size` is larger.
     // The new block copies `old_layout.size()` bytes before freeing `ptr`.
     unsafe fn move_realloc(
         &mut self,
         ptr: *mut u8,
         nn: NonNull<u8>,
         old_layout: Layout,
-        talc_layout: Layout,
         new_size: usize,
-        was_oversized: bool,
     ) -> *mut u8 {
-        let large = talc_layout.size() >= LARGE_MIN && (self.1 .0.is_null() || was_oversized);
-        if large {
-            let reserve = new_size.max(talc_layout.size().saturating_add(talc_layout.size() / 2));
-            if reserve > new_size && reserve <= isize::MAX as usize {
-                if let Ok(layout) = Layout::from_size_align(reserve, old_layout.align()) {
-                    // SAFETY: `layout` is a valid nonzero layout and talc owns the heap.
-                    // On success the old block is copied before it is freed back to talc.
-                    unsafe {
-                        if let Ok(dst) = self.0.malloc(layout) {
-                            std::ptr::copy_nonoverlapping(ptr, dst.as_ptr(), old_layout.size());
-                            self.0.free(nn, talc_layout);
-                            self.1 = Region(dst.as_ptr(), reserve);
-                            return dst.as_ptr();
-                        }
-                    }
-                }
-            }
-        }
         let Ok(layout) = Layout::from_size_align(new_size, old_layout.align()) else {
             return null_mut();
         };
@@ -448,12 +391,9 @@ impl<P: PageSource> TalcHeap<P> {
                 return null_mut();
             };
             std::ptr::copy_nonoverlapping(ptr, dst.as_ptr(), old_layout.size());
-            self.0.free(nn, talc_layout);
+            self.0.free(nn, old_layout);
             dst
         };
-        if was_oversized {
-            self.1 = Region::EMPTY;
-        }
         dst.as_ptr()
     }
 }
@@ -841,6 +781,43 @@ mod tests {
         for (p, l, _) in live {
             alloc.dealloc(p, l);
         }
+    }
+    #[test]
+    fn pinned_move_grows_in_place_without_extra_reserve() {
+        let mut alloc = TestAlloc::new(MockPages::new());
+        let tail_layout = layout(4 * 1024 * 1024, 8);
+        let tail = alloc.alloc(tail_layout);
+        assert!(!tail.is_null());
+        fill(tail, tail_layout.size(), 111);
+        let pin_layout = layout(2 * 1024 * 1024, 8);
+        let pin = alloc.alloc(pin_layout);
+        assert!(!pin.is_null() && (pin as usize) > (tail as usize));
+        fill(pin, pin_layout.size(), 112);
+        let before_bytes = alloc.heap.0.oom_handler.0.total_bytes();
+        let five = layout(5 * 1024 * 1024, 8);
+        let moved = alloc.realloc(tail, tail_layout, five.size());
+        let after_bytes = alloc.heap.0.oom_handler.0.total_bytes();
+        assert!(!moved.is_null() && moved != tail && (moved as usize) > (pin as usize));
+        assert!(after_bytes - before_bytes <= five.size() + WASM_PAGE);
+        assert_flush(&alloc);
+        check(moved, tail_layout.size(), 111);
+        fill(moved, five.size(), 111);
+        let calls = alloc.heap.0.oom_handler.0 .3;
+        let hole_layout = layout(3 * 1024 * 1024, 8);
+        let hole = alloc.alloc(hole_layout);
+        assert!(!hole.is_null() && (hole as usize) < (pin as usize));
+        assert_eq!(alloc.heap.0.oom_handler.0 .3, calls);
+        fill(hole, hole_layout.size(), 113);
+        let six = layout(6 * 1024 * 1024, 8);
+        let grown = alloc.realloc(moved, five, six.size());
+        assert_eq!(grown, moved);
+        assert_flush(&alloc);
+        check(grown, five.size(), 111);
+        check(pin, pin_layout.size(), 112);
+        check(hole, hole_layout.size(), 113);
+        alloc.dealloc(grown, six);
+        alloc.dealloc(hole, hole_layout);
+        alloc.dealloc(pin, pin_layout);
     }
     #[test]
     fn grow_failure_and_oversized_requests_keep_heap_usable() {
