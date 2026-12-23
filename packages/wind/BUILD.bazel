@@ -9,6 +9,26 @@ exports_files(
     visibility = ["//:__pkg__"],
 )
 
+# These tests look into the store of deferred functions, which is empty when every script is stored,
+# or count what compiling in the page does.
+_NOT_STORED = [
+    "--skip=builtins::array::concat::tests::joining_plain_arrays_looks_up_one_name",
+    "--skip=builtins::promise::async_fn_tests::a_function_that_is_compiled_late_can_start_async_functions",
+    "--skip=gc::young_job_tests::a_function_that_is_compiled_late_keeps_its_constants",
+    "--skip=realm::tests::lazy_option_controls_deferred_function_compilation",
+    "--skip=vm::code::tests::late_functions_compile_after_their_siblings_were_freed",
+    "--skip=vm::cold_ops::direct_eval::tests::lazy_new_function_compiles_on_first_call_and_keeps_metadata",
+    "--skip=vm::lazy::tests::a_failed_first_call_leaves_nothing_behind_and_can_be_repeated",
+    "--skip=vm::lazy::tests::a_first_call_and_a_string_agree_on_a_name_that_was_freed",
+    "--skip=vm::lazy::tests::a_string_forgets_a_name_that_only_a_dropped_chunk_mentioned",
+    "--skip=vm::lazy::tests::a_stub_promises_what_the_function_keeps",
+    "--skip=vm::lazy::tests::an_evicted_chunk_and_a_string_agree_on_a_name",
+    "--skip=vm::lazy::tests::compile_error_repeats_and_keeps_source",
+    "--skip=vm::lazy::tests::first_call_paths_compile_once",
+    "--skip=vm::lazy::tests::functions_in_array_named_and_constructed_arguments_stay_deferred",
+    "--skip=vm::lazy::tests::swap_skips_stubs_and_evicts_compiled_chunks",
+]
+
 cargo_toml_env_vars(
     name = "cargo_env",
     src = "Cargo.toml",
@@ -117,6 +137,30 @@ rust_test(
 )
 
 rust_test(
+    name = "wind_test_stored",
+    size = "medium",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    args = _NOT_STORED,
+    compile_data = ["//scripts/hotpath:boa-cases.mjs"],
+    crate_features = ["annex-b", "temporal"],
+    crate_name = "wind",
+    crate_root = "src/lib.rs",
+    data = ["//scripts/hotpath:boa-cases.mjs"],
+    edition = "2024",
+    env = {"WIND_STORE_SCRIPTS": "1"},
+    exec_properties = RUST,
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env_files = [":cargo_env"],
+    deps = all_crate_deps(normal = True, normal_dev = True),
+)
+
+rust_test(
     name = "wind_gc_zeal_test",
     size = "large",
     srcs = glob(["src/**/*.rs"]),
@@ -135,6 +179,31 @@ rust_test(
     exec_properties = RUST,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     rustc_env_files = [":cargo_env"],
+    deps = all_crate_deps(normal = True, normal_dev = True),
+)
+
+rust_test(
+    name = "wind_gc_zeal_test_stored",
+    size = "medium",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    args = _NOT_STORED,
+    compile_data = ["//scripts/hotpath:boa-cases.mjs"],
+    crate_features = ["annex-b", "gc_zeal", "temporal"],
+    crate_name = "wind",
+    crate_root = "src/lib.rs",
+    data = ["//scripts/hotpath:boa-cases.mjs"],
+    edition = "2024",
+    env = {"WIND_STORE_SCRIPTS": "1"},
+    exec_properties = RUST,
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env_files = [":cargo_env"],
+    tags = ["manual"],
     deps = all_crate_deps(normal = True, normal_dev = True),
 )
 

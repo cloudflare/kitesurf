@@ -92,6 +92,9 @@ pub(crate) fn collect_immutable(program: &Program) -> Vec<ImmutableBinding> {
 pub(crate) type CompiledModule = (ModuleStaticInfo, SourceChunks, Vec<ImmutableBinding>);
 
 pub(crate) fn compile_source(vm: &mut Vm, source: &str) -> Res<CompiledModule> {
+    if let Some(module) = stored::round_trip_module(vm, source) {
+        return Ok(module);
+    }
     let first = vm.chunks.mark();
     let program = parse_module_with_proposals(source, &mut vm.atoms, vm.proposals)?;
     let info = extract_module_info(&program, &mut vm.atoms)?;

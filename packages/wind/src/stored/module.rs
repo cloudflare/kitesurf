@@ -23,7 +23,7 @@ use crate::vm::Vm;
 use super::carrier::StoredFile;
 use super::format::{NO_NAME, Source, SourceHash};
 use super::load::{Script, check_source, place_of};
-use super::write::Writer;
+use super::write::{WriteOptions, Writer, write};
 
 /// Set for a binding that a `var` or a function declares.
 const IS_VAR: u32 = 1 << 31;
@@ -128,6 +128,27 @@ pub(crate) fn link_module(
     let linked: Vec<Atom> = bindings.chain([meta]).collect();
     script.link(&linked);
     true
+}
+
+/// In the test mode, writes a module and loads the result, see `round_trip`.
+pub(crate) fn round_trip_module(vm: &mut Vm, text: &str) -> Option<CompiledModule> {
+    if !vm.stored.round_trip {
+        return None;
+    }
+    let source = Source {
+        text,
+        hash: [7; 32],
+        module: true,
+    };
+    let options = WriteOptions {
+        proposals: vm.proposals,
+        only: None,
+    };
+    let file = StoredFile::from_bytes(write(&source, options).ok()?);
+    assert_eq!(vm.check_stored(&source, &file), Ok(()));
+    // SAFETY: `write` just returned this file.
+    let module = unsafe { StoredModule::new(text, source.hash, file) };
+    Some(module.load(vm).expect("the file fits"))
 }
 
 /// An atom that the code of the module cannot have.

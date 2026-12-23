@@ -20,5 +20,5 @@ pub use load::{Refused, StoredCounts};
 pub use module::StoredModule;
 pub use write::{WriteOptions, write};
 
-pub(crate) use module::{link_module, module_bindings};
-pub(crate) use load::{StoredScripts, ensure_loaded, is_stub, load_function};
+pub(crate) use module::{link_module, module_bindings, round_trip_module};
+pub(crate) use load::{StoredScripts, ensure_loaded, is_stub, load_function, round_trip};
