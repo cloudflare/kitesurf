@@ -415,6 +415,7 @@ pub(in crate::sweep) struct Work<'a> {
     fragments: FragmentTree,
     cache: LayoutCache,
     memo: FxHashMap<(BoxId, Given), Answer>,
+    intrinsic: FxHashMap<grid::IntrinsicKey, (f32, f32)>,
     widths: crate::sweep::intrinsic::Cache,
     depth: usize,
     pub(in crate::sweep) trial: bool,
@@ -928,6 +929,7 @@ impl<'a> Sweep<'a, '_> {
         if self.work.depth == 0 {
             self.records.stats.finish();
             self.work.memo.clear();
+            self.work.intrinsic.clear();
             self.work.widths.clear();
         }
         let record = result.ok()?;

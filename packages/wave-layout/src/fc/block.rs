@@ -30,6 +30,7 @@ use wave_dom::{Document, NodeId};
 use crate::{BoxId, FragmentId};
 
 pub use inner::{layout_block, measure_block};
+pub(crate) use inner::style_uses_room;
 
 pub(crate) use inner::{
     align_content_shift, beside_floats_of, bound_content, cell_block_sizing, establishes_bfc,
@@ -298,7 +299,7 @@ mod inner {
         explicit_block_size(style, space, pb_block, mode).or(from_space)
     }
 
-    fn style_uses_room(style: &BoxStyle) -> bool {
+    pub(crate) fn style_uses_room(style: &BoxStyle) -> bool {
         let room = |value: LengthPctAuto| {
             value.has_percentage() || matches!(value, LengthPctAuto::CalcSize { .. })
         };

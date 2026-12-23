@@ -5,12 +5,15 @@
 //! A grid keeps the last question per item: either the row trial the kernel kept or its
 //! final question. Rebuild that space at placement, not a guess from the rounded rectangle.
 
-use super::{Adapter, ItemSize, Items};
-use crate::box_tree::BoxKind;
+use super::{children, Adapter, Child, ItemSize, Items, Sweep};
+use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, OofStaticPosition};
+use crate::fc::block::style_uses_room;
 use crate::geometry::{Direction, LogicalSize, WritingMode};
 use crate::style_extract::{AlignValue, BoxStyle, PositionKind};
 use crate::sweep::grid::{align_of, Grid, ItemSize as GridSize, ItemSizes};
+use crate::sweep::{intrinsic, replaced};
+use crate::BoxId;
 
 pub(in crate::sweep) fn intrinsic_space(
     parent: &ConstraintSpace,
@@ -69,12 +72,193 @@ impl Question {
 pub(super) struct Scratch {
     kernel: Grid,
     last: Vec<Option<(Question, bool)>>,
+    grids: Vec<Grid>,
 }
 
 struct Questions<'s, 'i, 'a, 'r> {
     items: &'s mut Items<'i, 'a, 'r>,
     last: &'s mut [Option<(Question, bool)>],
     parent: ConstraintSpace,
+    grids: &'s mut Vec<Grid>,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(in crate::sweep) struct IntrinsicKey {
+    id: BoxId,
+    block: Option<u32>,
+    pct_block: Option<u32>,
+    fixed_block: Option<u32>,
+    available_block: u32,
+    flags: u32,
+}
+
+impl IntrinsicKey {
+    fn new(id: BoxId, block: Option<f32>, space: &ConstraintSpace) -> Self {
+        let flags = u32::from(space.definite_block)
+            | (u32::from(space.ignore_preferred_inline) << 1)
+            | (u32::from(space.quirks_mode) << 2)
+            | (u32::from(space.direction == Direction::Rtl) << 3)
+            | ((space.writing_mode as u32) << 4);
+        Self {
+            id,
+            block: block.map(f32::to_bits),
+            pct_block: space.pct_block.map(f32::to_bits),
+            fixed_block: space.fixed_block.map(f32::to_bits),
+            available_block: space.available.block.to_bits(),
+            flags,
+        }
+    }
+}
+
+fn room_free(boxes: &BoxTree, id: BoxId) -> bool {
+    let Some(node) = boxes.get(id) else {
+        return false;
+    };
+    if style_uses_room(boxes.style_by_id(node.style_id)) {
+        return false;
+    }
+    match node.kind {
+        BoxKind::Text => true,
+        BoxKind::Replaced => false,
+        _ => boxes.children(id).all(|child| room_free(boxes, child)),
+    }
+}
+
+fn widths_for<'a, 'r>(
+    sweep: &mut Sweep<'a, 'r>,
+    child: Child<'a>,
+    space: &ConstraintSpace,
+) -> Option<(f32, f32)> {
+    if let (BoxKind::Replaced, Some(node)) = (child.node.kind, child.node.node_id) {
+        if let Ok(meta) = replaced::meta(sweep.doc, node, child.style, sweep.finder.text) {
+            return Some(replaced::intrinsic(child.style, &meta, space));
+        }
+    }
+    if let (BoxKind::Block, Some(node)) = (child.node.kind, child.node.node_id) {
+        if let Ok(size) = intrinsic::widths(
+            sweep.doc,
+            sweep.styles,
+            sweep.finder,
+            &mut sweep.work.widths,
+            node,
+            space,
+        ) {
+            return Some((size.min_content, size.max_content));
+        }
+    }
+    None
+}
+
+fn grid_intrinsic<'a, 'r>(
+    sweep: &mut Sweep<'a, 'r>,
+    child: Child<'a>,
+    space: &ConstraintSpace,
+    grids: &mut Vec<Grid>,
+) -> Option<(f32, f32)> {
+    let boxes = sweep.islands.layout.boxes;
+    let mut kids = Vec::new();
+    let count = children(boxes, child.id, &mut kids)?;
+    let mut grid = grids.pop().unwrap_or_default();
+    let result = {
+        let mut q = GridWidths {
+            sweep,
+            children: &kids,
+            parent: space.clone(),
+            grids,
+        };
+        grid.intrinsic(child.style, count, &mut q)
+    };
+    grids.push(grid);
+    result.ok()
+}
+
+fn intrinsic_widths<'a, 'r>(
+    sweep: &mut Sweep<'a, 'r>,
+    child: Child<'a>,
+    block: Option<f32>,
+    parent: &ConstraintSpace,
+    grids: &mut Vec<Grid>,
+) -> (f32, f32) {
+    let space = intrinsic_space(parent, block);
+    let boxes: &'a BoxTree = sweep.islands.layout.boxes;
+    let key = (!space.quirks_mode && room_free(boxes, child.id))
+        .then(|| IntrinsicKey::new(child.id, block, &space));
+    if let Some(key) = key {
+        if let Some(&widths) = sweep.work.intrinsic.get(&key) {
+            return widths;
+        }
+    }
+    sweep.records.stats.intrinsic += 1;
+    let widths = if child.node.kind == BoxKind::Grid && block.is_none() {
+        grid_intrinsic(sweep, child, &space, grids)
+    } else {
+        None
+    };
+    let widths = match widths.or_else(|| widths_for(sweep, child, &space)) {
+        Some(widths) => widths,
+        None => {
+            sweep.records.stats.live_intrinsic += 1;
+            let sizes = sweep.context().measure_intrinsic(child.id, &space);
+            (sizes.min_content, sizes.max_content)
+        }
+    };
+    if let Some(key) = key {
+        sweep.work.intrinsic.insert(key, widths);
+    }
+    widths
+}
+
+struct GridWidths<'s, 'a, 'r> {
+    sweep: &'s mut Sweep<'a, 'r>,
+    children: &'s [Child<'a>],
+    parent: ConstraintSpace,
+    grids: &'s mut Vec<Grid>,
+}
+
+impl ItemSizes for GridWidths<'_, '_, '_> {
+    fn style(&self, n: usize) -> &BoxStyle {
+        self.children[n].style
+    }
+
+    fn is_replaced(&self, n: usize) -> bool {
+        self.children[n].node.kind == BoxKind::Replaced
+    }
+
+    fn is_table(&self, n: usize) -> bool {
+        matches!(
+            self.children[n].node.kind,
+            BoxKind::Table | BoxKind::AnonymousTableWrapper
+        )
+    }
+
+    fn is_grid(&self, n: usize) -> bool {
+        self.children[n].node.kind == BoxKind::Grid
+    }
+
+    fn reads_height(&self, _n: usize) -> bool {
+        false
+    }
+
+    fn intrinsic(&mut self, n: usize, block: Option<f32>) -> (f32, f32) {
+        intrinsic_widths(
+            self.sweep,
+            self.children[n],
+            block,
+            &self.parent,
+            self.grids,
+        )
+    }
+
+    fn at(
+        &mut self,
+        _n: usize,
+        _inline: f32,
+        _area: (f32, f32),
+        _block: Option<f32>,
+        _block_definite: bool,
+    ) -> Option<GridSize> {
+        None
+    }
 }
 
 impl ItemSizes for Questions<'_, '_, '_, '_> {
@@ -102,13 +286,13 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
     }
 
     fn intrinsic(&mut self, n: usize, block: Option<f32>) -> (f32, f32) {
-        let space = intrinsic_space(&self.parent, block);
-        if let Some(widths) = self.items.widths(n, &space) {
-            return widths;
-        }
-        let id = self.items.children[n].id;
-        let sizes = self.items.sweep.context().measure_intrinsic(id, &space);
-        (sizes.min_content, sizes.max_content)
+        intrinsic_widths(
+            self.items.sweep,
+            self.items.children[n],
+            block,
+            &self.parent,
+            self.grids,
+        )
     }
 
     fn at(
@@ -173,8 +357,13 @@ impl Adapter for Scratch {
             return None;
         }
         let used = items.used;
-        self.last.clear();
-        self.last.resize(count, None);
+        let Scratch {
+            kernel,
+            last,
+            grids,
+        } = self;
+        last.clear();
+        last.resize(count, None);
         let parent = ConstraintSpace::for_viewport(
             used.width,
             used.height.unwrap_or(0.0),
@@ -184,13 +373,11 @@ impl Adapter for Scratch {
         );
         let mut q = Questions {
             items,
-            last: &mut self.last,
+            last,
             parent,
+            grids,
         };
-        let block = self
-            .kernel
-            .run(style, used.width, used.height, count, &mut q)
-            .ok()?;
+        let block = kernel.run(style, used.width, used.height, count, &mut q).ok()?;
         for (i, &rect) in self.kernel.rects.iter().enumerate() {
             let (question, _) = q.last[i]?;
             let space = question.space(&q.parent, q.style(i));
