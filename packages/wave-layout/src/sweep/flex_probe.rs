@@ -10,7 +10,7 @@ use wave_text::TextContext;
 
 use super::flex::{Container, Refusal, Scratch};
 use super::walk::nested::{children, config, Answers, Child};
-use super::island::OldLayout;
+use super::probe::OldPage as OldLayout;
 use crate::box_tree::{BoxKind, BoxNode};
 use crate::context::{ConstraintSpace, OofStaticPosition};
 use crate::fc::flex::helpers::{effective_align, is_oof, oof_static_position};

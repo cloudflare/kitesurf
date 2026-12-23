@@ -129,16 +129,23 @@ impl Sweep<'_, '_> {
         Some(space)
     }
 
-    fn live_flow(&mut self, index: usize, id: BoxId, why: Reason) -> Option<Island> {
+    pub(in crate::sweep) fn live_flow(
+        &mut self,
+        index: usize,
+        id: BoxId,
+        why: Reason,
+        record: Option<u32>,
+    ) -> Option<Island> {
         let space = self.flow_space(index, id, None)?;
-        self.live_at(id, &space, why)
+        self.live_at(id, &space, why, record)
     }
 
-    pub(super) fn live_at(
+    pub(in crate::sweep) fn live_at(
         &mut self,
         id: BoxId,
         space: &ConstraintSpace,
         why: Reason,
+        record: Option<u32>,
     ) -> Option<Island> {
         let key = live_key(id, space);
         let prior = self.kept.as_ref().filter(|_| self.marks.is_none());
@@ -164,6 +171,9 @@ impl Sweep<'_, '_> {
         let stats = &mut self.records.stats;
         stats.live += 1;
         *stats.leaves.entry(why.key()).or_default() += 1;
+        if let (Some(record), Some(_)) = (record, result.as_ref()) {
+            self.records.note_leaf_space(record, id, space);
+        }
         result
     }
 
@@ -205,7 +215,8 @@ impl Sweep<'_, '_> {
             parent_style.direction,
             align,
         );
-        let mut old = self.live_flow(index, id, Reason::Generated)?;
+        let record = self.records.blocks.len() as u32;
+        let mut old = self.live_flow(index, id, Reason::Generated, Some(record))?;
         // An empty self-collapsing generated block has no collapsed margin to show that.
         let self_collapsing = !crate::fc::block::establishes_bfc(style, style.is_multicol())
             && old.rect.height <= 0.0
@@ -318,7 +329,8 @@ impl Sweep<'_, '_> {
         space.pct_block = parent_height;
         space.fixed_block = None;
         space.abs_block_y = block_y;
-        self.live_at(id, &space, why)
+        let record = self.records.blocks.len() as u32;
+        self.live_at(id, &space, why, Some(record))
     }
 
     pub(in crate::sweep) fn live_block(
@@ -383,9 +395,13 @@ impl Sweep<'_, '_> {
         let mut old = match &fit {
             Some(fit) => {
                 let space = self.flow_space(index, id, Some(fit.available))?;
-                self.live_at(id, &space, Reason::Block(key))?
+                let record = self.records.blocks.len() as u32;
+                self.live_at(id, &space, Reason::Block(key), Some(record))?
             }
-            None => self.live_flow(index, id, Reason::Block(key))?,
+            None => {
+                let record = self.records.blocks.len() as u32;
+                self.live_flow(index, id, Reason::Block(key), Some(record))?
+            }
         };
         let parent = &self.state.frames[index];
         let x = match &fit {
@@ -514,22 +530,45 @@ impl Sweep<'_, '_> {
         }
         let node = self.state.frames[index].node;
         let id = self.islands.layout.box_id(node)?;
+        let record = Some(self.state.frames[index].record);
         if all && index == 0 {
-            let space = self.work.roots.last()?.clone();
-            self.live_at(id, &space, why)
+            let space = self
+                .work
+                .roots
+                .last()
+                .cloned()
+                .or_else(|| self.page_space())?;
+            self.live_at(id, &space, why, record)
         } else if all {
-            self.live_flow(index - 1, id, why)
+            self.live_flow(index - 1, id, why, record)
         } else {
             let run = self.run_box(id, first)?;
-            self.live_flow(index, run, why)
+            self.live_flow(index, run, why, record)
         }
+    }
+
+    /// The space the old engine lays the root box out with, from its style and the viewport.
+    fn page_space(&self) -> Option<ConstraintSpace> {
+        let frame = self.state.frames.first()?;
+        let style = &self.styles.get(frame.style).style;
+        let viewport = self.doc.viewport();
+        let mut space = ConstraintSpace::for_viewport(
+            viewport.width,
+            viewport.height,
+            WritingMode::HorizontalTb,
+            style.direction,
+            self.doc.is_quirks_mode(),
+        );
+        let vh = viewport.height.max(1.0);
+        space.keep_inline_band = (-2.0 * vh, 3.0 * vh);
+        Some(space)
     }
 
     pub(in crate::sweep) fn live_cut(&mut self, index: usize, why: Reason) -> Option<Island> {
         let frame = &self.state.frames[index];
         let id = self.islands.layout.box_id(frame.node)?;
         let record = frame.record;
-        let old = self.live_flow(index.checked_sub(1)?, id, why)?;
+        let old = self.live_flow(index.checked_sub(1)?, id, why, Some(record))?;
         let start = self.work.open.last()?.start;
         self.records.rollback(start);
         self.records.blocks.get_mut(record)?.flags |= RECORD_ISLAND;

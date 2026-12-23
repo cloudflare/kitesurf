@@ -10,7 +10,8 @@ use std::fmt::Write as _;
 use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
 
-use super::island::{Islands, OldLayout};
+use super::island::{node_boxes, Islands, OldLayout};
+use super::probe::OldPage;
 use super::read::{NodeIndex, ReadStyles, RecordPiece, RecordView};
 use super::record::{RECORD_ANONYMOUS, RECORD_ISLAND};
 use super::styles::Styles;
@@ -170,12 +171,12 @@ fn own_blocks(records: &Records, index: &NodeIndex) -> Vec<(u32, NodeId)> {
 
 impl ReadProbe {
     pub fn new(engine: &mut LayoutEngine, doc: &Document, text: &mut TextContext) -> Self {
+        let box_ids = node_boxes(&engine.boxes);
         let old = OldLayout {
             boxes: &engine.boxes,
-            fragments: &engine.fragments,
-            backup: &engine.round_backup,
+            box_ids: &box_ids,
         };
-        let mut islands = Islands::record(old);
+        let mut islands = Islands::new(old);
         let (mut records, mut state) = (Records::default(), State::default());
         let (mut styles, mut finder) = (Styles::new(doc), LineFinder::new(text));
         let mut store = super::width_store::WidthStore::default();
@@ -192,7 +193,12 @@ impl ReadProbe {
         let index = NodeIndex::build(&records);
         let read_styles = ReadStyles::new(styles, doc, &records);
         let view = RecordView::new(doc, &read_styles, &records, &index, None);
-        let report = compare(engine, doc, &old, &records, &index, &view);
+        let page = OldPage {
+            boxes: &engine.boxes,
+            fragments: &engine.fragments,
+            backup: &engine.round_backup,
+        };
+        let report = compare(engine, doc, &page, &records, &index, &view);
         Self { report }
     }
 
@@ -209,7 +215,7 @@ impl ReadProbe {
 fn compare(
     engine: &LayoutEngine,
     doc: &Document,
-    old: &OldLayout<'_>,
+    old: &OldPage,
     records: &Records,
     index: &NodeIndex,
     view: &RecordView<'_>,

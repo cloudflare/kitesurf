@@ -13,7 +13,8 @@ use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
 use super::dirty::{self, Marks};
-use super::island::{Islands, OldLayout};
+use super::island::{node_boxes, Islands, OldLayout};
+use super::probe::OldPage;
 use super::probe::SweepProbe;
 use super::record::{RECORD_DEAD, NO_RECORD};
 use super::styles::Styles;
@@ -131,7 +132,7 @@ pub fn debug_update_check(
     let outcome = {
         let mut styles = Styles::new(doc);
         let mut finder = LineFinder::new(text);
-        let old = OldLayout {
+        let old = OldPage {
             boxes: &engine.boxes,
             fragments: &engine.fragments,
             backup: &engine.round_backup,
@@ -178,12 +179,12 @@ pub fn debug_update_check(
 }
 
 fn sweep_records(engine: &LayoutEngine, doc: &Document, text: &mut TextContext) -> Records {
+    let box_ids = node_boxes(&engine.boxes);
     let old = OldLayout {
         boxes: &engine.boxes,
-        fragments: &engine.fragments,
-        backup: &engine.round_backup,
+        box_ids: &box_ids,
     };
-    let mut islands = Islands::record(old);
+    let mut islands = Islands::new(old);
     let (mut records, mut state) = (Records::default(), State::default());
     let (mut styles, mut finder) = (Styles::new(doc), LineFinder::new(text));
     let mut store = super::width_store::WidthStore::default();

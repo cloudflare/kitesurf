@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use wave_dom::Document;
 use wave_text::TextContext;
 
-use super::island::{Islands, OldLayout};
+use super::island::{node_boxes, Islands, OldLayout};
 use super::read::{NodeIndex, ReadStyles, RecordPiece, RecordView};
 use super::read_scroll::ScrollView;
 use super::record::{RECORD_ANONYMOUS, RECORD_ISLAND};
@@ -409,12 +409,12 @@ fn own_blocks(records: &Records, index: &NodeIndex) -> Vec<(u32, wave_dom::NodeI
 
 impl ReadScrollProbe {
     pub fn new(engine: &mut LayoutEngine, doc: &Document, text: &mut TextContext) -> Self {
+        let box_ids = node_boxes(&engine.boxes);
         let old = OldLayout {
             boxes: &engine.boxes,
-            fragments: &engine.fragments,
-            backup: &engine.round_backup,
+            box_ids: &box_ids,
         };
-        let mut islands = Islands::record(old);
+        let mut islands = Islands::new(old);
         let (mut records, mut state) = (Records::default(), State::default());
         let (mut styles, mut finder) = (Styles::new(doc), LineFinder::new(text));
         let mut store = super::intrinsic::Cache::default();

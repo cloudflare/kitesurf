@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use wave_dom::Document;
 use wave_text::TextContext;
 
-use super::island::OldLayout;
+use super::probe::OldPage as OldLayout;
 use super::positioned::{place, Input, Refusal, Sizes};
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, OofStaticPosition};

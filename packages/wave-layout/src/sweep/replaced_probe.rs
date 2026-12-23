@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use wave_dom::Document;
 use wave_text::TextContext;
 
-use super::island::OldLayout;
+use super::probe::OldPage as OldLayout;
 use super::replaced::{self, Refusal};
 use crate::box_tree::{BoxKind, BoxNode};
 use crate::context::ConstraintSpace;

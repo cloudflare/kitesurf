@@ -86,6 +86,8 @@ pub(super) struct Records {
     /// Rolling back past the earliest hole makes all remaining records live.
     pub(super) first_dead: Option<u32>,
     pub(super) live_memo: rustc_hash::FxHashMap<(crate::BoxId, u64), super::island::Island>,
+    /// Every live leaf keeps the space it was laid out with, sorted by record.
+    pub(super) leaf_spaces: Vec<(u32, crate::BoxId, ConstraintSpace)>,
 }
 
 impl Records {
@@ -633,11 +635,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             return sizes;
         }
         let old = self.islands.layout;
-        let Some(box_id) = old
-            .fragment_of(node)
-            .and_then(|id| old.fragments.get(id))
-            .map(|fragment| fragment.box_id)
-        else {
+        let Some(box_id) = old.box_id(node) else {
             return IntrinsicSizes::default();
         };
         self.tally_old("widths", box_id, || "block".to_string());
@@ -1101,7 +1099,14 @@ impl<'a, 'r> Sweep<'a, 'r> {
             self.refusal = Some(Reason::Marker);
             return 0.0;
         }
-        let old = self.islands.block(node, Reason::Marker);
+        let Some(style) = self.doc.element(node).and_then(|el| self.styles.of(el)) else {
+            self.refusal = Some(Reason::Marker);
+            return 0.0;
+        };
+        let Some(old) = self.live_block(index, node, style, "marker") else {
+            self.refusal = Some(Reason::Marker);
+            return 0.0;
+        };
         (old.rect.y - edge_top - placed).max(0.0)
     }
 
@@ -1219,10 +1224,16 @@ impl<'a, 'r> Sweep<'a, 'r> {
         // A closed `details` hides content that still has baselines in the old engine, so its own
         // baselines come from there. Nested layouts refuse it before they get here.
         if flat::is_closed(self.doc, node) {
-            let old = self.islands.block(node, Reason::Cut);
+            let id = self.islands.layout.box_id(node);
+            let old = index
+                .checked_sub(1)
+                .zip(id)
+                .and_then(|(parent, id)| self.live_flow(parent, id, Reason::Cut, None));
             let frame = &mut self.state.frames[index];
-            frame.first_baseline = old.first_baseline;
-            frame.last_baseline = old.last_baseline;
+            if let Some(old) = old {
+                frame.first_baseline = old.first_baseline;
+                frame.last_baseline = old.last_baseline;
+            }
             if flat::has_hidden_box(self.doc, self.styles, node) {
                 frame.cursor += frame.pending.sum();
                 frame.pending = Strut::default();
