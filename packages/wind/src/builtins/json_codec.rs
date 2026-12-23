@@ -211,6 +211,7 @@ struct Parser<'a> {
     proto_obj: Option<ObjectId>,
     proto_arr: Option<ObjectId>,
     sources: Option<&'a mut JsonSources>,
+    reject_proto: Option<Atom>,
     entries: SmallVec<[(Atom, Value); 8]>,
     entry_sources: Vec<(usize, String)>,
     array_values: SmallVec<[Value; 8]>,
@@ -519,6 +520,9 @@ impl<'a> Parser<'a> {
             }
             is_first = false;
             let atom = self.parse_key_atom()?;
+            if self.reject_proto == Some(atom) {
+                return Err(fault(self.input, "__proto__ key", self.pos));
+            }
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(fault(self.input, "Expected ':' after property name", self.pos));
@@ -595,6 +599,9 @@ impl<'a> Parser<'a> {
                 return Ok(CacheOutcome::Continue { is_first: idx == 0 });
             };
             self.pos = after;
+            if self.reject_proto == Some(atom) {
+                return Err(fault(self.input, "__proto__ key", self.pos));
+            }
             if self.peek() == Some(b':') {
                 self.pos += 1;
             } else {
@@ -820,7 +827,27 @@ pub fn json_parse_into_heap(
     input: &str, heap: &mut Heap, atoms: &mut AtomTable,
     proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
 ) -> Result<Value, JsError> {
-    parse_impl(input, heap, atoms, proto_obj, proto_arr, None)
+    parse_impl(input, heap, atoms, proto_obj, proto_arr, None, None)
+}
+/// Parses a JSON-shaped JS literal directly into `heap`, failing on any decoded `__proto__`
+/// key so callers fall back to the JS compiler for prototype-mutation semantics.
+pub(crate) fn json_parse_js_literal(
+    input: &str,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    proto_obj: Option<ObjectId>,
+    proto_arr: Option<ObjectId>,
+) -> Result<Value, JsError> {
+    let proto_atom = atoms.intern("__proto__");
+    parse_impl(
+        input,
+        heap,
+        atoms,
+        proto_obj,
+        proto_arr,
+        None,
+        Some(proto_atom),
+    )
 }
 /// Parses JSON and records source text for every primitive value.
 #[rustfmt::skip]
@@ -829,7 +856,15 @@ pub fn json_parse_into_heap_with_sources(
     proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
 ) -> Result<(Value, JsonSources), JsError> {
     let mut sources = JsonSources::default();
-    let value = parse_impl(input, heap, atoms, proto_obj, proto_arr, Some(&mut sources))?;
+    let value = parse_impl(
+        input,
+        heap,
+        atoms,
+        proto_obj,
+        proto_arr,
+        Some(&mut sources),
+        None,
+    )?;
     Ok((value, sources))
 }
 
@@ -860,7 +895,7 @@ fn parse_string_impl(
     let base = heap.roots.push_frame();
     heap.roots.push(Value::from_string(id));
     let taken = heap.strings.take_parse_text(id);
-    let result = parse_impl(taken.as_str(), heap, atoms, proto_obj, proto_arr, sources);
+    let result = parse_impl(taken.as_str(), heap, atoms, proto_obj, proto_arr, sources, None);
     heap.strings.restore_parse_text(taken);
     heap.roots.pop_frame(base);
     result
@@ -871,10 +906,12 @@ fn parse_impl(
     input: &str, heap: &mut Heap, atoms: &mut AtomTable,
     proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
     sources: Option<&mut JsonSources>,
+    reject_proto: Option<Atom>,
 ) -> Result<Value, JsError> {
     let base = heap.roots.push_frame();
     let mut parser = Parser {
         input, bytes: input.as_bytes(), pos: 0, heap, atoms, proto_obj, proto_arr, sources,
+        reject_proto,
         entries: SmallVec::new(), entry_sources: Vec::new(), array_values: SmallVec::new(),
         shape_cache: None, objects_seen: 0,
     };
