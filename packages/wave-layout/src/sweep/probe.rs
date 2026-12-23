@@ -241,109 +241,173 @@ fn close_baseline(own: f32, old: Option<f32>) -> bool {
     old.is_none_or(|old| near(own, old))
 }
 
+struct Raw {
+    block: BlockRecord,
+    id: Option<FragmentId>,
+    own: bool,
+    rect_exact: bool,
+    base_exact: bool,
+    close_own: bool,
+    eligible: bool,
+    rounded_same: bool,
+    page_y: f32,
+    first: Option<f32>,
+    last: Option<f32>,
+    exact: PhysicalRect,
+}
+
 fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut String) {
     let mut origins: Vec<Origin> = Vec::new();
-    let mut tiny_origins: Vec<bool> = Vec::new();
-    let (mut own, mut own_exact, mut own_rounded) = (0, 0, 0);
-    let (mut others, mut others_rounded, mut baselines) = (0, 0, 0);
-    let (mut tiny, mut tiny_baselines) = (0, 0);
-    let mut tiny_listed = Vec::new();
-    let mut listed = Vec::new();
     let mut hidden = Vec::new();
+    let mut raws: Vec<Raw> = Vec::new();
+    let mut pos = vec![usize::MAX; records.blocks.len() as usize];
     for (index, block) in records.blocks.live() {
         origins.resize(index as usize, Origin::default());
         let parent = origins.get(block.parent as usize).copied();
         let (rounded, origin) = block.rounded(parent.unwrap_or_default());
         origins.push(origin);
-        tiny_origins.resize(index as usize, false);
-        let parent_tiny = block.parent != super::record::NO_RECORD
-            && tiny_origins
-                .get(block.parent as usize)
-                .copied()
-                .unwrap_or(false);
-        tiny_origins.push(parent_tiny);
         if block.flags & RECORD_ANONYMOUS != 0 {
             continue;
         }
-        let Some(id) = old.fragment_of(block.node) else {
+        let id = old.fragment_of(block.node);
+        let exact = id.and_then(|id| old.exact_rect(id)).unwrap_or_default();
+        let old_rounded = id
+            .and_then(|id| old.fragments.get(id))
+            .map(|fragment| fragment.border_rect)
+            .unwrap_or_default();
+        let rounded_same = bits(rounded) == bits(old_rounded);
+        let island = block.flags & RECORD_ISLAND != 0;
+        if island {
+            if let Some(id) = id {
+                hidden.push(hidden_below(doc, old, id, block.node));
+            }
+        }
+        let old_frag = id.and_then(|id| old.fragments.get(id));
+        let first = old_frag.and_then(|old| old.first_baseline());
+        let last = old_frag.and_then(|old| old.last_baseline());
+        let rect_exact = bits(block.rect()) == bits(exact);
+        let base_exact = (block.first_baseline + 0.0).to_bits()
+            == first
+                .map_or(block.first_baseline + 0.0, |v| v + 0.0)
+                .to_bits()
+            && (block.last_baseline + 0.0).to_bits()
+                == last
+                    .map_or(block.last_baseline + 0.0, |v| v + 0.0)
+                    .to_bits();
+        let page_y = origin.exact.1;
+        let eligible = !island && page_y > 65_536.0 && clears_or_avoids(old, records, block);
+        let close_own = (!rect_exact && close_rect(block.rect(), exact))
+            || (!base_exact
+                && close_baseline(block.first_baseline, first)
+                && close_baseline(block.last_baseline, last));
+        pos[index as usize] = raws.len();
+        raws.push(Raw {
+            block: *block,
+            id,
+            own: !island,
+            rect_exact,
+            base_exact,
+            close_own,
+            eligible,
+            rounded_same,
+            page_y,
+            first,
+            last,
+            exact,
+        });
+    }
+    let parent_pos = |raw: &Raw| {
+        if raw.block.parent == super::record::NO_RECORD {
+            return None;
+        }
+        let p = *pos.get(raw.block.parent as usize)?;
+        (p != usize::MAX).then_some(p)
+    };
+    let mut tiny = vec![false; raws.len()];
+    for (i, raw) in raws.iter().enumerate() {
+        tiny[i] = raw.own && raw.eligible && raw.close_own;
+    }
+    let mut child_tiny = vec![false; raws.len()];
+    for i in (0..raws.len()).rev() {
+        let raw = &raws[i];
+        if raw.own && raw.close_own && child_tiny[i] {
+            tiny[i] = true;
+        }
+        if tiny[i] {
+            if let Some(p) = parent_pos(raw) {
+                child_tiny[p] = true;
+            }
+        }
+    }
+    for i in 0..raws.len() {
+        let raw = &raws[i];
+        if let Some(p) = parent_pos(raw) {
+            if tiny[p] && raw.own && raw.rect_exact && raw.base_exact {
+                tiny[i] = true;
+            }
+        }
+    }
+    let (mut own, mut own_exact, mut own_rounded) = (0, 0, 0);
+    let (mut others, mut others_rounded, mut baselines) = (0, 0, 0);
+    let (mut tiny_count, mut tiny_baselines) = (0, 0);
+    let mut tiny_listed = Vec::new();
+    let mut listed = Vec::new();
+    for (i, raw) in raws.iter().enumerate() {
+        if !raw.own {
+            others += 1;
+            others_rounded += u32::from(raw.rounded_same);
+            continue;
+        }
+        own += 1;
+        let block = &raw.block;
+        let name = doc.element(block.node).map(|el| el.local_name.to_string());
+        if raw.id.is_none() {
             listed.push(format!("{:?} has no old fragment", block.node));
             continue;
-        };
-        let exact = old.exact_rect(id).unwrap_or_default();
-        let old_rounded = old.fragments.get(id).map(|fragment| fragment.border_rect);
-        let old_rounded = old_rounded.unwrap_or_default();
-        let rounded_same = bits(rounded) == bits(old_rounded);
-        if block.flags & RECORD_ISLAND != 0 {
-            others += 1;
-            others_rounded += u32::from(rounded_same);
-            hidden.push(hidden_below(doc, old, id, block.node));
-        } else {
-            own += 1;
-            let rect_exact = bits(block.rect()) == bits(exact);
-            let old_frag = old.fragments.get(id);
-            let first = old_frag.and_then(|old| old.first_baseline());
-            let last = old_frag.and_then(|old| old.last_baseline());
-            let base_exact = (block.first_baseline + 0.0).to_bits()
-                == first
-                    .map_or(block.first_baseline + 0.0, |v| v + 0.0)
-                    .to_bits()
-                && (block.last_baseline + 0.0).to_bits()
-                    == last
-                        .map_or(block.last_baseline + 0.0, |v| v + 0.0)
-                        .to_bits();
-            let page_y = origin.exact.1;
-            let eligible = page_y > 65_536.0 && clears_or_avoids(old, records, block);
-            let tiny_rect = !rect_exact && eligible && close_rect(block.rect(), exact);
-            let tiny_base = !base_exact
-                && eligible
-                && close_baseline(block.first_baseline, first)
-                && close_baseline(block.last_baseline, last);
-            let tiny_origin = eligible && parent_tiny && rect_exact && base_exact && !rounded_same;
-            let tiny_rect = tiny_rect || tiny_origin;
-            let tiny_base = tiny_base || tiny_origin;
-            own_exact += u32::from(rect_exact && !tiny_origin);
-            own_rounded += u32::from(rounded_same && !tiny_rect);
-            baselines += u32::from(base_exact && !tiny_origin);
-            tiny += u32::from(tiny_rect);
-            tiny_baselines += u32::from(tiny_base);
-            tiny_origins[index as usize] = tiny_rect || tiny_base;
-            let name = doc.element(block.node).map(|el| el.local_name.to_string());
-            if tiny_rect || tiny_base {
-                if tiny_listed.len() < 5 {
-                    tiny_listed.push(format!(
-                        "{} {} page {} rect {} instead of {} baselines {} {} expected {first:?} {last:?}",
-                        name.clone().unwrap_or_default(),
-                        block.node.raw(),
-                        page_y,
-                        show(block.rect()),
-                        show(exact),
-                        block.first_baseline,
-                        block.last_baseline,
-                    ));
-                }
-                continue;
-            }
-            let matches = rounded_same && rect_exact && base_exact;
-            if !base_exact && listed.len() < MAX_LISTED {
-                listed.push(format!(
-                    "{} baselines {} {} expected {first:?} {last:?}",
-                    block.node.raw(),
-                    block.first_baseline,
-                    block.last_baseline
-                ));
-            }
-            if !matches && listed.len() < MAX_LISTED {
-                listed.push(format!(
-                    "{} {} flags {} margins {} {}: {} instead of {}",
+        }
+        if tiny[i] {
+            tiny_count += 1;
+            tiny_baselines += 1;
+            if tiny_listed.len() < 5 {
+                tiny_listed.push(format!(
+                    "{} {} page {} rect {} instead of {} baselines {} {} expected {:?} {:?}",
                     name.unwrap_or_default(),
                     block.node.raw(),
-                    block.flags,
-                    block.margin_top,
-                    block.margin_bottom,
+                    raw.page_y,
                     show(block.rect()),
-                    show(exact),
+                    show(raw.exact),
+                    block.first_baseline,
+                    block.last_baseline,
+                    raw.first,
+                    raw.last,
                 ));
             }
+            continue;
+        }
+        own_exact += u32::from(raw.rect_exact);
+        own_rounded += u32::from(raw.rounded_same);
+        baselines += u32::from(raw.base_exact);
+        if !raw.base_exact && listed.len() < MAX_LISTED {
+            listed.push(format!(
+                "{} baselines {} {} expected {:?} {:?}",
+                block.node.raw(),
+                block.first_baseline,
+                block.last_baseline,
+                raw.first,
+                raw.last,
+            ));
+        }
+        if !(raw.rounded_same && raw.rect_exact && raw.base_exact) && listed.len() < MAX_LISTED {
+            listed.push(format!(
+                "{} {} flags {} margins {} {}: {} instead of {}",
+                name.unwrap_or_default(),
+                block.node.raw(),
+                block.flags,
+                block.margin_top,
+                block.margin_bottom,
+                show(block.rect()),
+                show(raw.exact),
+            ));
         }
     }
     hidden.sort_unstable_by(|a, b| b.cmp(a));
@@ -364,7 +428,7 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
     let _ = write!(
         report,
         ",\"own\":{own},\"ownExact\":{own_exact},\"ownRounded\":{own_rounded},\
-         \"baselines\":{baselines},\"tiny\":{tiny},\"tinyBaselines\":{tiny_baselines},\"tinyListed\":{tiny_listed:?},\
+         \"baselines\":{baselines},\"tiny\":{tiny_count},\"tinyBaselines\":{tiny_baselines},\"tinyListed\":{tiny_listed:?},\
          \"islandBlocks\":{others},\"islandRounded\":{others_rounded},\"oldBlocks\":{old_blocks},\
          \"oldBoxes\":{},\"differences\":{listed:?}",
         old.boxes.len(),
