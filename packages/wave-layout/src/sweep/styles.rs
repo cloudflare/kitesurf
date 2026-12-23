@@ -11,7 +11,7 @@ use wave_dom::element::ElementData;
 use wave_dom::{Document, NodeId};
 
 use crate::box_tree::StyleId;
-use crate::geometry::{Direction, WritingMode};
+use crate::geometry::WritingMode;
 use crate::style_extract::{
     extract_box_style, AlignValue, BoxStyle, ClearSide, DisplayMode, FloatSide, LengthPctAuto,
     ListStyleType, OverflowMode, PositionKind,
@@ -237,7 +237,6 @@ fn is_plain_block(style: &BoxStyle) -> bool {
         );
     sizes.into_iter().all(is_length)
         && has_plain_alignment
-        && style.direction == Direction::Ltr
         && style.writing_mode == WritingMode::HorizontalTb
         && style.aspect_ratio.is_none()
         && style.line_clamp.is_none()

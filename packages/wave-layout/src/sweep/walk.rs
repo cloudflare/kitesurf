@@ -12,7 +12,7 @@ use style::selector_parser::PseudoElement;
 use wave_dom::{Document, NodeId};
 
 use super::flow::{
-    resolve, Ending, Frame, Strut, FRAME_AUTO_HEIGHT, FRAME_BFC, FRAME_HAS_BLOCKS, FRAME_MARKER,
+    resolve_in, Ending, Frame, Strut, FRAME_AUTO_HEIGHT, FRAME_BFC, FRAME_HAS_BLOCKS, FRAME_MARKER,
     FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
 };
 use super::island::{Islands, Reason};
@@ -234,7 +234,11 @@ impl<'a, 'r> Sweep<'a, 'r> {
             .map_or((viewport.width, Some(viewport.height)), |parent| {
                 (parent.used.width, parent.used.height)
             });
-        let used = resolve(&entry.style, basis.max(0.0), height_basis);
+        // The containing block decides the inline start edge; the root box is its own container.
+        let dir = parent.map_or(entry.style.direction, |parent| {
+            self.styles.get(parent.style).style.direction
+        });
+        let used = resolve_in(&entry.style, basis.max(0.0), height_basis, dir);
         let is_bfc = is_root || self.is_bfc(node, entry.flags);
         let clears = entry.flags & STYLE_CLEARS != 0;
         let is_beside_float = (is_bfc || clears) && self.has_floats();

@@ -2,12 +2,14 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! The arithmetic of a block in horizontal, left-to-right flow. Every sum has the same order as in
-//! `fc/block.rs`, because the results have to be equal to the last bit.
+//! The arithmetic of a block in horizontal flow. Every sum has the same order as in `fc/block.rs`,
+//! because the results have to be equal to the last bit. The direction is that of the containing
+//! block: it decides which margin is the inline start one and which edge the box starts at.
 
 use wave_dom::NodeId;
 
 use crate::context::MarginStrut;
+use crate::geometry::Direction;
 use crate::style_extract::{BoxSizing, BoxStyle, LengthPctAuto, PositionKind};
 
 /// Adjoining margins. In standards mode no margin is quirky, so two numbers are enough.
@@ -66,6 +68,7 @@ pub(super) struct Used {
     pub(super) edges_y: f32,
     pub(super) has_top_edge: bool,
     pub(super) has_bottom_edge: bool,
+    /// The distance from the inline start edge of the content box to the border box.
     pub(super) margin_left: f32,
     pub(super) margin_top: f32,
     pub(super) margin_bottom: f32,
@@ -94,20 +97,33 @@ fn used_start_margin(start: Option<f32>, end: Option<f32>, free: f32) -> f32 {
 }
 
 pub(super) fn resolve(style: &BoxStyle, basis: f32, height_basis: Option<f32>) -> Used {
+    resolve_in(style, basis, height_basis, Direction::Ltr)
+}
+
+pub(super) fn resolve_in(
+    style: &BoxStyle,
+    basis: f32,
+    height_basis: Option<f32>,
+    dir: Direction,
+) -> Used {
     let padding = style
         .padding
         .map(|value| value.resolve_or_zero(Some(basis)).max(0.0));
     let border = style.border.map(|value| value.max(0.0));
     let margin = style.margin.map(|value| value.resolve(Some(basis)));
-    let edges_x = padding[3] + padding[1] + border[3] + border[1];
+    let (start_side, end_side) = match dir {
+        Direction::Ltr => (3, 1),
+        Direction::Rtl => (1, 3),
+    };
+    let edges_x = padding[start_side] + padding[end_side] + border[start_side] + border[end_side];
     let edges_y = padding[0] + padding[2] + border[0] + border[2];
     let sizing = style.box_sizing;
     let min = bound(style.min_width, Some(basis), edges_x, sizing).unwrap_or(0.0);
     let max = bound(style.max_width, Some(basis), edges_x, sizing).unwrap_or(f32::INFINITY);
     let max = max.max(min);
-    let (start, end) = (margin[3], margin[1]);
+    let (start, end) = (margin[start_side], margin[end_side]);
     let (start_or_zero, end_or_zero) = (start.unwrap_or(0.0), end.unwrap_or(0.0));
-    let (width, margin_left) = match bound(style.width, Some(basis), edges_x, sizing) {
+    let (width, start_margin) = match bound(style.width, Some(basis), edges_x, sizing) {
         Some(width) => {
             let width = width.max(min).min(max).max(0.0);
             let free = basis - (width + edges_x) - start_or_zero - end_or_zero;
@@ -119,6 +135,10 @@ pub(super) fn resolve(style: &BoxStyle, basis: f32, height_basis: Option<f32>) -
             let free = basis - (width + edges_x) - start_or_zero - end_or_zero;
             (width, used_start_margin(start, end, free.max(0.0)))
         }
+    };
+    let margin_left = match dir {
+        Direction::Ltr => start_margin,
+        Direction::Rtl => basis - start_margin - (width + edges_x),
     };
     let min_height = bound(style.min_height, height_basis, edges_y, sizing).unwrap_or(0.0);
     let max_height =
@@ -150,8 +170,11 @@ fn relative_shift(style: &BoxStyle, width: f32, height: Option<f32>) -> (f32, f3
         return (0.0, 0.0);
     }
     let [top, right, bottom, left] = style.inset;
-    let x = left.resolve(Some(width));
-    let x = x.or(right.resolve(Some(width)).map(|value| -value));
+    let (left, right) = (left.resolve(Some(width)), right.resolve(Some(width)));
+    let x = match style.direction {
+        Direction::Ltr => left.or(right.map(|value| -value)),
+        Direction::Rtl => right.map(|value| -value).or(left),
+    };
     let y = top.resolve(height);
     let y = y.or(bottom.resolve(height).map(|value| -value));
     (x.unwrap_or(0.0), y.unwrap_or(0.0))
