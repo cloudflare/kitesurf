@@ -872,6 +872,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
             .style
             .direction;
         let State { frames, floats, .. } = &mut *self.state;
+        let settles_top = !top.is_bfc
+            && top
+                .child
+                .is_some_and(|child| frames[child].used.has_top_edge);
         let parent = &mut frames[index];
         let mut pending = parent.pending;
         pending.append_start(self.doc, top.node, top.margin);
@@ -896,6 +900,23 @@ impl<'a, 'r> Sweep<'a, 'r> {
             before
         };
         open_moves(parent, &mut space, top, &edge, clears_open);
+        // A block with a top edge settles the floats its margins leave open, as fc/block.rs does.
+        if settles_top {
+            let top_margin = if clears_open {
+                parent.open.with(parent.pending)
+            } else {
+                edge.closed
+            };
+            let provisional = parent.cursor + top_margin.sum() - parent.open.sum();
+            let moved = top.clears
+                && space.as_deref().is_some_and(|space| {
+                    space.clears_below(top.clear, parent.bfc_top + provisional)
+                });
+            let margin = if moved { 0.0 } else { edge.closed.sum() };
+            if let Some(space) = space.as_deref_mut() {
+                space.settle(margin);
+            }
+        }
         let (mut placed, has_clearance) =
             clear_position(parent, space.as_deref(), top, pre, clears_open);
         let mut band_placed = None;
