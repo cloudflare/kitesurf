@@ -95,6 +95,7 @@ const _: () = assert!(std::mem::size_of::<Slot>() <= SLOT_BYTES);
 pub(crate) struct WordWidths {
     slots: Vec<Slot>,
     len: usize,
+    pub(super) evicted: u32,
 }
 
 impl WordWidths {
@@ -139,6 +140,7 @@ impl WordWidths {
                 } else if self.slots[high].key == key {
                     self.slots[high] = slot;
                 } else {
+                    self.evicted += 1;
                     self.slots[high] = self.slots[low];
                     self.slots[low] = slot;
                 }

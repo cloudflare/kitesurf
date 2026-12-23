@@ -144,6 +144,7 @@ impl Sweep<'_, '_> {
         let result = if let Some(island) = self.work.live_memo.get(&key).copied() {
             Some(island)
         } else {
+            self.tally_old("box", id, || why.key());
             let mut ctx = self.context();
             let mark = ctx.mark();
             ctx.suppress_cache = true;
@@ -477,6 +478,7 @@ impl Sweep<'_, '_> {
         }
         let full = (parent_width - margins.0 - margins.1).max(0.0);
         let probe = self.flow_space(index, id, Some(full))?;
+        self.tally_old("band", id, || "height".to_string());
         let height = {
             let mut ctx = self.context();
             ctx.probe(id, &probe)
@@ -621,6 +623,7 @@ impl Items<'_, '_, '_> {
             }
         }
         sweep.records.stats.live_intrinsic += 1;
+        sweep.tally_old("widths", child.id, || format!("{:?}", child.node.kind));
         None
     }
 }
@@ -665,6 +668,7 @@ impl Sweep<'_, '_> {
             .leaves
             .entry("text".to_string())
             .or_default() += 1;
+        self.tally_old("item", child.id, || "text".to_string());
         let answer = self.leaf(child, parent, space);
         if let Some(root) = self.records.blocks.get_mut(block) {
             if let Some(first) = child.node.node_id {

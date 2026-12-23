@@ -38,6 +38,8 @@ pub struct SweepProbe {
     stops: u32,
     state_bytes: usize,
     generation: u32,
+    /// What a counted run did, as JSON.
+    work: Option<String>,
 }
 
 fn bits(rect: PhysicalRect) -> [u32; 4] {
@@ -102,6 +104,7 @@ impl SweepProbe {
     }
 
     /// Replay outer islands and answer nested questions live, stopping every `step` pixels.
+    /// With `counted` the work is counted too, which makes the run slower.
     pub fn run(
         &mut self,
         engine: &LayoutEngine,
@@ -110,6 +113,7 @@ impl SweepProbe {
         step: f32,
         stops: u32,
         root_width: Option<f32>,
+        counted: bool,
     ) {
         let last = std::mem::take(&mut self.records);
         self.kept.start(last, self.generation);
@@ -122,6 +126,10 @@ impl SweepProbe {
         let mut islands = Islands::replay(old, std::mem::take(&mut self.islands), 0);
         let (mut styles, mut state) = (Styles::new(doc), State::default());
         let mut finder = LineFinder::with_widths(text, std::mem::take(&mut self.widths));
+        if counted {
+            self.records.count_work();
+            finder.count_work();
+        }
         let mut bottom = step;
         while self.stops < stops {
             let mut sweep = Sweep::new(
@@ -141,6 +149,10 @@ impl SweepProbe {
             self.state_bytes = self.state_bytes.max(state.bytes());
             bottom += step;
         }
+        self.work = counted.then(|| {
+            let (replayed, own) = (&islands.counts, self.records.tally_json(old));
+            format!("{{\"replayed\":{replayed:?}{own}{}}}", finder.stats_json())
+        });
         self.islands = islands.into_list();
         self.widths = finder.into_widths();
         self.generation = text.fonts.generation();
@@ -203,7 +215,7 @@ impl SweepProbe {
         format!(
             "{{\"hash\":\"{:016x}\",\"ownParagraphs\":{own},\"ownLines\":{lines},\"blocks\":{},\"paragraphs\":{},\"blockBytes\":{},\
              \"paragraphBytes\":{},\"keptHits\":{},\"keptAsked\":{},\"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\
-             \"sizes\":[{},{},{}]}}",
+             \"sizes\":[{},{},{}],\"work\":{}}}",
             hash,
             self.records.blocks.len(),
             self.records.paragraphs.len(),
@@ -217,6 +229,7 @@ impl SweepProbe {
             size_of::<BlockRecord>(),
             size_of::<ParagraphRecord>(),
             size_of::<Frame>(),
+            self.work.as_deref().unwrap_or("null"),
         )
     }
 }

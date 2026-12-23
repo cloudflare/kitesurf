@@ -371,6 +371,8 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
             })
         };
         let sizes = fast.unwrap_or_else(|| {
+            let sweep = &mut *self.items.sweep;
+            sweep.tally_old("widths", id, || "cell".to_string());
             let mut ctx = self.items.sweep.context();
             if item < self.cells {
                 ctx.measure_cell(id, &self.parent)

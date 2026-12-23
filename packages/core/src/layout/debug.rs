@@ -545,7 +545,14 @@ impl DomHandle {
         SweepHandle(SweepProbe::new(&doc.layout, &doc.dom, &mut doc.text))
     }
 
-    /// Repeat the sweep, `step` pixels at a time and with at most `stops` stops.
+    /// Only the styles. On a page with a size container `flushStyles` lays out too.
+    #[wasm_bindgen(js_name = "debugStyle")]
+    pub fn debug_style(&self) {
+        self.doc.borrow_mut().resolve_style_only(0.0);
+    }
+
+    /// Repeat the sweep, `step` pixels at a time and with at most `stops` stops. A `counted` run
+    /// has its work in the result.
     #[wasm_bindgen(js_name = "debugSweepRun")]
     pub fn debug_sweep_run(
         &self,
@@ -553,6 +560,7 @@ impl DomHandle {
         step: f32,
         stops: u32,
         root_width: Option<f32>,
+        counted: Option<bool>,
     ) {
         let mut doc = self.doc.borrow_mut();
         let doc = &mut *doc;
@@ -563,6 +571,7 @@ impl DomHandle {
             step,
             stops,
             root_width,
+            counted.unwrap_or(false),
         );
     }
 

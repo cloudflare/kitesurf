@@ -231,6 +231,9 @@ impl ItemSizes for Flex<'_, '_, '_, '_> {
         self.items.sweep.records.stats.at += 1;
         if is_oof(self.style(item)) {
             self.items.sweep.records.stats.live += 1;
+            let id = self.items.children[item].id;
+            let sweep = &mut *self.items.sweep;
+            sweep.tally_old("item", id, || "outOfFlow".to_string());
             return self.ask(|a| a.at(item, inline, block));
         }
         let space = self.ask(|a| a.item_space(item, inline, block));

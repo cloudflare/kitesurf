@@ -352,6 +352,7 @@ fn intrinsic_widths<'a, 'r>(
         Some(widths) => widths,
         None => {
             sweep.records.stats.live_intrinsic += 1;
+            sweep.tally_old("widths", child.id, || format!("{:?}", child.node.kind));
             let sizes = sweep.context().measure_intrinsic(child.id, &space);
             (sizes.min_content, sizes.max_content)
         }

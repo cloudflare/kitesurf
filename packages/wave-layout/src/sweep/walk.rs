@@ -76,6 +76,7 @@ pub(super) struct Records {
     pub(super) borders: RecordList<PhysicalEdges>,
     pub(super) counter_pieces: CounterPieces,
     pub(super) stats: nested::Stats,
+    pub(super) tally: Option<Box<nested::tally::Tally>>,
 }
 
 /// The top edge of a child that is about to get its place.
@@ -568,6 +569,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         else {
             return IntrinsicSizes::default();
         };
+        self.tally_old("widths", box_id, || "block".to_string());
         let mut fragments = FragmentTree::new();
         let mut cache = LayoutCache::new();
         let mut ctx = LayoutCtx::new(

@@ -12,6 +12,8 @@ mod flex;
 pub(in crate::sweep) mod grid;
 #[path = "nested_live.rs"]
 mod live;
+#[path = "nested_tally.rs"]
+pub(in crate::sweep) mod tally;
 #[path = "nested_stats.rs"]
 mod stats;
 #[path = "nested_table.rs"]
@@ -112,6 +114,7 @@ impl Records {
     }
 
     pub(in crate::sweep) fn rollback(&mut self, mark: Mark) {
+        self.tally_drop(mark.block);
         self.blocks.truncate(mark.block);
         self.paragraphs.truncate(mark.paragraph);
         self.atomics.truncate(mark.atomics);
@@ -532,7 +535,7 @@ impl Records {
 
     // Only when trials left holes or order differs, gather the live ranges in tree order.
     fn copy(
-        &self,
+        &mut self,
         item: &Nested,
         base: u32,
         paragraph_base: u32,
@@ -540,6 +543,7 @@ impl Records {
         exclusion_base: u32,
         sorted: &mut Sorted,
     ) -> Option<()> {
+        self.tally_copy(item.start, item.end);
         let shift = |id| base + (id - item.start.block);
         for index in item.start.block..item.end.block {
             let mut block = *self.blocks.get(index)?;
@@ -1050,6 +1054,7 @@ impl<'a> Sweep<'a, '_> {
                 }
                 Err(reason) => reason,
             };
+        self.tally_old("item", child.id, || reason.clone());
         *self.records.stats.leaves.entry(reason).or_default() += 1;
         self.leaf(child, parent, space)
     }
