@@ -18984,8 +18984,8 @@
     "reason": "Cross-realm iframe IntersectionObserver execution is outside the supported iframe model."
   },
   "/intersection-observer/animating.html": {
-    "expected": "FAIL",
-    "reason": "Animation-driven intersection updates are not wired into the observer update cycle."
+    "expected": "PASS",
+    "reason": null
   },
   "/intersection-observer/containing-block.html": {
     "expected": "PASS",
