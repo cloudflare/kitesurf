@@ -66,11 +66,22 @@ export async function compareRevisions(root, { aa, compare, remote }, measure) {
 }
 
 async function buildBaseline(root, commit, remote) {
-  const cache = join(homedir(), ".cache", "kitesurf", "bench-core", remote ? "bazelflare" : "");
+  const cache = join(
+    homedir(),
+    ".cache",
+    "kitesurf",
+    "bench-core",
+    remote ? "bazelflare-v2" : "v2",
+  );
   const dir = join(cache, commit);
-  if (existsSync(dir)) return dir;
+  if (existsSync(dir)) {
+    if (!existsSync(join(dir, "dom-shim.js"))) {
+      throw new Error(`cached baseline ${dir} is missing dom-shim.js; remove it and rerun`);
+    }
+    return dir;
+  }
 
-  // Only the two plain artifacts come from the baseline. Even an old revision
+  // Only the three plain artifacts come from the baseline. Even an old revision
   // without these benchmarks runs today's cases on today's workerd binary.
   mkdirSync(cache, { recursive: true });
   const tmp = mkdtempSync(join(cache, "build-"));
@@ -80,6 +91,9 @@ async function buildBaseline(root, commit, remote) {
     const archive = join(tmp, "source.tar");
     git(root, "archive", "--output=" + archive, commit);
     execFileSync("tar", ["-xf", archive], { cwd });
+    if (!existsSync(join(cwd, "packages/dom-shim/BUILD.bazel"))) {
+      throw new Error(`baseline ${commit} has no packages/dom-shim; cannot build dom-shim.js`);
+    }
     console.error(`Building baseline ${commit} in ${cwd}`);
     const flags = remote
       ? ["--config=bazelflare", "--remote_download_outputs=toplevel"]
@@ -92,6 +106,7 @@ async function buildBaseline(root, commit, remote) {
         "--lockfile_mode=error",
         ...flags,
         "//packages/core/pkg:pkg",
+        "//packages/dom-shim:dist",
       ]),
     ];
     if (remote)
@@ -101,6 +116,7 @@ async function buildBaseline(root, commit, remote) {
           "--config=bazelflare",
           "--remote_download_minimal",
           "//packages/core/pkg:wasm_pkg",
+          "//packages/dom-shim:dist",
         ]),
       );
     const codes = await Promise.all(jobs);
@@ -111,6 +127,11 @@ async function buildBaseline(root, commit, remote) {
     for (const file of ["kitesurf_core.glue.js", "kitesurf_core_bg.wasm"]) {
       copyFileSync(join(cwd, "bazel-bin/packages/core/pkg", file), join(built, file));
     }
+    const builtShim = join(cwd, "bazel-bin/packages/dom-shim/dist/dom-shim.js");
+    if (!existsSync(builtShim)) {
+      throw new Error(`baseline ${commit} did not produce packages/dom-shim/dist/dom-shim.js`);
+    }
+    copyFileSync(builtShim, join(built, "dom-shim.js"));
     if (remote) {
       writeFileSync(join(built, "REPO.bazel"), "");
       writeFileSync(
@@ -118,7 +139,7 @@ async function buildBaseline(root, commit, remote) {
         `filegroup(
     name = "core",
     srcs = ["kitesurf_core_bg.wasm"],
-    data = ["kitesurf_core.glue.js"],
+    data = ["kitesurf_core.glue.js", "dom-shim.js"],
     visibility = ["//visibility:public"],
 )
 `,

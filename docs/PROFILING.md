@@ -85,6 +85,7 @@ cases. Use `--quick` only to check that the cases work.
 | `paint.*`         | `paint.record` (clean scene), `paint.scroll`, `paint.dirty` (background change)                                                                                                                                                                                                                              |
 | `js.*`            | `js.execution` (Boa evaluation), `js.dom-read`, `js.dom-write` (Boa calling the Wasm DOM bindings), `js.str-out-*` (a Boa string to V8), `js.str-in-*` (a V8 string into Boa), each ASCII, Latin-1 or CJK                                                                                                    |
 | `boa.*`           | [Boa workloads](../scripts/hotpath/boa-cases.mjs), including `boa.numeric`, `boa.crypto`, `boa.compile`, `boa.regexp` and `boa.sort`                                                                                                                                                                         |
+| `shim.*`          | `shim.append-rows`, `shim.attributes`, `shim.by-class`, `shim.bytes`, `shim.children`, `shim.class-list`, `shim.options`, `shim.style` over a real `DomHandle`. `shim.bytes` reports retained JS bytes per element from Node `--expose-gc`                                                                   |
 | `memory.detached` | Clone, attach, detach and explicitly drop a subtree. Check that the node count returns to baseline.                                                                                                                                                                                                          |
 
 Paint cases record scenes, not pixels. The JS cases use the core's Boa
@@ -194,15 +195,17 @@ the runner never pools timings. With multiple refs, JSON wraps the
 individual reports in `comparisons`. A single ref keeps the original
 report shape. Both formats work with `--report`.
 
-Use a trusted local ref: the first run builds its plain Wasm and bindings
-with Bazel in a temporary source tree. No checkout or fetch is needed.
-The build cache under `~/.cache/kitesurf/bench-core` holds artifacts keyed
-by commit, **not timings**. Both versions use the current cases, fixtures
-and workerd. Comparisons and A/A runs build only plain Wasm. Pass one
-glob or several exact case names; each exact name runs in a separate
-workerd process. JSON `inputs` records SHA-256 hashes of the measured
-Wasm and glue on each side and the shared workload (config, cases and
-fixtures). A dirty Git revision alone does not identify the binary.
+Use a trusted local ref: the first run builds its plain Wasm, bindings and
+`dom-shim.js` with Bazel in a temporary source tree. No checkout or fetch
+is needed. The build cache under `~/.cache/kitesurf/bench-core` holds
+artifacts keyed by commit, **not timings**. Both versions use the current
+cases, fixtures and workerd. Baseline builds include `dom-shim.js`
+alongside the core. Comparisons and A/A runs build only plain Wasm and the
+DOM shim. Pass one glob or several exact case names; each exact name runs
+in a separate workerd process. JSON `inputs` records SHA-256 hashes of the
+measured Wasm, glue and DOM shim on each side and the shared workload
+(config, cases and fixtures). A dirty Git revision alone does not identify
+the binary.
 
 Each case runs in six pairs of fresh workerd processes. The baseline runs
 first in odd pairs and second in even pairs. The table shows the median
