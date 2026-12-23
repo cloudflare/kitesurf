@@ -3,7 +3,13 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import { afterEach, expect, it, vi } from "vitest";
-import { adoptedStyleSheets, CSSStyleSheetCtor } from "../src/collections.js";
+import {
+  adoptedStyleSheets,
+  CSSContainerRuleCls,
+  CSSNestedDeclarationsCls,
+  CSSRuleInterface,
+  CSSStyleSheetCtor,
+} from "../src/collections.js";
 import { Element } from "../src/element/index.js";
 import { buildDocument } from "../src/index.js";
 import { nodeFor, type RuleStyleDeclarationStore } from "../src/state.js";
@@ -25,7 +31,9 @@ class SheetDom extends FakeDom {
   styleTextEpoch(): number {
     return this.epoch;
   }
-  canonicalizeSelector(selector: string): string {
+  rejectSelector?: (selector: string) => boolean;
+  canonicalizeSelector(selector: string): string | undefined {
+    if (this.rejectSelector?.(selector)) return undefined;
     this.built.push(selector);
     return selector.replace(/\s+/g, " ");
   }
@@ -353,8 +361,12 @@ it("nested groups keep identity, parents and order", () => {
   expect(childRules(layer)[0]).toBe(media);
   expect(childRules(media)[1]).toBe(first);
   expect(selectors(childRules(media))).toEqual([".g", ".a"]);
-  expect(childRules(nesting)).toEqual([]);
-  expect(childRules(nesting)).toBe(childRules(nesting));
+  const nested = childRules(nesting);
+  expect(nested).toHaveLength(1);
+  expect(read(nested[0], "selectorText")).toBe("& .e");
+  expect(read(nested[0], "parentRule")).toBe(nesting);
+  expect(read(nested[0], "parentStyleSheet")).toBe(sheet);
+  expect(childRules(nesting)).toBe(nested);
   expect(styleText()).toBe(
     "@layer base {\n  @media print {\n  .g { top:0 }\n  .a { color:red }\n}\n}\n" +
       "@supports (display:grid) {\n  .b { color:red }\n}\n" +
@@ -792,4 +804,491 @@ it("a rule that the engine cannot parse still has the declarations of its text",
   expect(style.removeProperty("margin-top")).toBe("1px");
   expect(rule.cssText).toBe(".a { left: 2px; }");
   expect(styleText()).toBe(".a { left: 2px; }");
+});
+
+it("nested style rules expose cssRules, parents and cssText", () => {
+  const sheet = openSheet("div { .a { color: red } }");
+  const [outer] = sheet.cssRules;
+  const nested = childRules(outer);
+  expect(nested).toHaveLength(1);
+  const child = nested[0];
+  expect(read(child, "type")).toBe(1);
+  expect(read(child, "selectorText")).toBe("& .a");
+  expect(read(child, "parentRule")).toBe(outer);
+  expect(read(child, "parentStyleSheet")).toBe(sheet);
+  expect(read(child, "cssText")).toBe("& .a { color: red; }");
+  expect(read(outer, "cssText")).toBe("div {\n  & .a { color: red; }\n}");
+  expect(styleOf(outer).cssText).toBe("");
+  expect(childRules(outer)).toBe(nested);
+});
+
+it.each([
+  [".a", "& .a"],
+  ["> .a", "& > .a"],
+  ["+ .a", "& + .a"],
+  ["~ .a", "& ~ .a"],
+  ["> &", "& > &"],
+  ["&.a", "&.a"],
+  ["&", "&"],
+  [".x &", ".x &"],
+  [":is(& .a)", ":is(& .a)"],
+  [":is(.a, & .b)", ":is(.a, & .b)"],
+  [":has(&)", ":has(&)"],
+  ['[data-x="&"]', '& [data-x="&"]'],
+  [".\\&", "& .\\&"],
+  [".a, > .b, .c &, > &", "& .a, & > .b, .c &, & > &"],
+  ["width:is(.a0)", "& width:is(.a0)"],
+  ["not-a-property:is(.a0)", "& not-a-property:is(.a0)"],
+])("nested selector %s canonicalizes to %s", (selector, expected) => {
+  const sheet = openSheet(`div { ${selector} { color: red } }`);
+  const [outer] = sheet.cssRules;
+  const [child] = childRules(outer);
+  expect(read(child, "selectorText")).toBe(expected);
+});
+
+it("mixed nested declarations become CSSNestedDeclarations", () => {
+  const sheet = openSheet(
+    "div { color: blue; .a { top: 1px } margin: 1px; padding: 2px; .b { left: 2px } right: 3px; }",
+  );
+  const [outer] = sheet.cssRules;
+  expect(styleOf(outer).cssText).toBe("color: blue;");
+  const rules = childRules(outer);
+  expect(rules).toHaveLength(4);
+  expect(read(rules[0], "selectorText")).toBe("& .a");
+  const firstNd = rules[1];
+  expect(firstNd).toBeInstanceOf(CSSNestedDeclarationsCls);
+  expect(firstNd).toBeInstanceOf(CSSRuleInterface);
+  expect(read(firstNd, "type")).toBe(0);
+  expect(read(firstNd, "parentRule")).toBe(outer);
+  expect(read(firstNd, "parentStyleSheet")).toBe(sheet);
+  expect(styleOf(firstNd).parentRule).toBe(firstNd);
+  expect(read(firstNd, "cssText")).toBe("margin: 1px; padding: 2px;");
+  expect(read(rules[2], "selectorText")).toBe("& .b");
+  const secondNd = rules[3];
+  expect(secondNd).toBeInstanceOf(CSSNestedDeclarationsCls);
+  expect(read(secondNd, "cssText")).toBe("right: 3px;");
+  expect(read(outer, "cssText")).toBe(
+    "div {\n  color: blue;\n  & .a { top: 1px; }\n  margin: 1px; padding: 2px;\n" +
+      "  & .b { left: 2px; }\n  right: 3px;\n}",
+  );
+  expect(() => new CSSNestedDeclarationsCls()).toThrow(TypeError);
+});
+
+it("empty CSSNestedDeclarations are omitted from parent serialization", () => {
+  const sheet = openSheet("div { .a { top: 1px } margin: 1px; padding: 2px; }");
+  const [outer] = sheet.cssRules;
+  const [, nd] = childRules(outer);
+  expect(read(nd, "cssText")).toBe("margin: 1px; padding: 2px;");
+  styleOf(nd).removeProperty("margin");
+  styleOf(nd).removeProperty("padding");
+  expect(read(nd, "cssText")).toBe("");
+  expect(read(outer, "cssText")).toBe("div {\n  & .a { top: 1px; }\n}");
+
+  const groupSheet = openSheet("div { @media screen { color: blue } }");
+  const [wrapper] = groupSheet.cssRules;
+  const [media] = childRules(wrapper);
+  const [mediaNd] = childRules(media);
+  expect(read(media, "cssText")).toBe("@media screen {\n  color: blue;\n}");
+  styleOf(mediaNd).removeProperty("color");
+  expect(read(mediaNd, "cssText")).toBe("");
+  expect(read(media, "cssText")).toBe("@media screen {\n}");
+
+  const flatSheet = openSheet("div { color: blue; }");
+  const [flat] = flatSheet.cssRules;
+  expect(read(flat, "cssText")).toBe("div { color: blue; }");
+  styleOf(flat).removeProperty("color");
+  expect(read(flat, "cssText")).toBe("div { }");
+
+  const collapseSheet = openSheet("div { color: blue; .a { top: 1px } margin: 1px; }");
+  const [collapseOuter] = collapseSheet.cssRules;
+  expect(childRules(collapseOuter)).toHaveLength(2);
+  call(collapseOuter, "deleteRule", 0);
+  const collapseRules = childRules(collapseOuter);
+  expect(collapseRules).toHaveLength(1);
+  expect(collapseRules[0]).toBeInstanceOf(CSSNestedDeclarationsCls);
+  styleOf(collapseRules[0]).removeProperty("margin");
+  expect(childRules(collapseOuter)).toHaveLength(1);
+  expect(read(collapseOuter, "cssText")).toBe("div { color: blue; }");
+  styleOf(collapseOuter).removeProperty("color");
+  expect(read(collapseOuter, "cssText")).toBe("div { }");
+});
+
+it("nested media, supports, layer and container rules expose children", () => {
+  const sheet = openSheet(
+    "div {" +
+      " @media screen { color: blue; .a { top: 1px } }" +
+      " @supports (display: grid) { margin: 1px; & .b { left: 1px } }" +
+      " @layer base { padding: 2px; }" +
+      " @layer { right: 3px; }" +
+      " @container card (width > 1px) { bottom: 4px; .c { top: 2px } }" +
+      "}",
+  );
+  const [outer] = sheet.cssRules;
+  const rules = childRules(outer);
+  expect(rules).toHaveLength(5);
+  const [media, supports, layerNamed, layerAnon, container] = rules;
+  expect(read(media, "type")).toBe(4);
+  expect(read(media, "conditionText")).toBe("screen");
+  expect(read(media, "parentRule")).toBe(outer);
+  expect(read(media, "parentStyleSheet")).toBe(sheet);
+  expect(read(media, "cssText")).toBe("@media screen {\n  color: blue;\n  & .a { top: 1px; }\n}");
+  const mediaRules = childRules(media);
+  expect(mediaRules).toHaveLength(2);
+  expect(mediaRules[0]).toBeInstanceOf(CSSNestedDeclarationsCls);
+  expect(read(mediaRules[0], "parentRule")).toBe(media);
+  expect(read(mediaRules[1], "selectorText")).toBe("& .a");
+
+  expect(read(supports, "type")).toBe(12);
+  expect(read(supports, "conditionText")).toBe("(display: grid)");
+  expect(read(supports, "cssText")).toBe(
+    "@supports (display: grid) {\n  margin: 1px;\n  & .b { left: 1px; }\n}",
+  );
+  expect(read(supports, "parentRule")).toBe(outer);
+
+  expect(read(layerNamed, "type")).toBe(0);
+  expect(read(layerNamed, "name")).toBe("base");
+  expect(read(layerNamed, "cssText")).toBe("@layer base {\n  padding: 2px;\n}");
+  expect(read(layerAnon, "type")).toBe(0);
+  expect(read(layerAnon, "name")).toBe("");
+  expect(read(layerAnon, "cssText")).toBe("@layer {\n  right: 3px;\n}");
+
+  expect(container).toBeInstanceOf(CSSContainerRuleCls);
+  expect(read(container, "type")).toBe(0);
+  expect(read(container, "conditionText")).toBe("card (width > 1px)");
+  expect(read(container, "containerName")).toBe("card");
+  expect(read(container, "containerQuery")).toBe("(width > 1px)");
+  expect(read(container, "parentRule")).toBe(outer);
+  expect(read(container, "cssText")).toBe(
+    "@container card (width > 1px) {\n  bottom: 4px;\n  & .c { top: 2px; }\n}",
+  );
+  const containerRules = childRules(container);
+  expect(containerRules).toHaveLength(2);
+  expect(containerRules[0]).toBeInstanceOf(CSSNestedDeclarationsCls);
+  expect(read(containerRules[1], "selectorText")).toBe("& .c");
+  expect(read(outer, "cssText")).toBe(
+    "div {\n" +
+      "  @media screen {\n  color: blue;\n  & .a { top: 1px; }\n}\n" +
+      "  @supports (display: grid) {\n  margin: 1px;\n  & .b { left: 1px; }\n}\n" +
+      "  @layer base {\n  padding: 2px;\n}\n" +
+      "  @layer {\n  right: 3px;\n}\n" +
+      "  @container card (width > 1px) {\n  bottom: 4px;\n  & .c { top: 2px; }\n}\n" +
+      "}",
+  );
+});
+
+it("deeply nested rules, top-level groups and unclosed blocks parse", () => {
+  const deepSheet = openSheet(
+    "div { @media screen { @supports (display: grid) { .a { color: red } color: blue; } } }",
+  );
+  const [deepOuter] = deepSheet.cssRules;
+  const [deepMedia] = childRules(deepOuter);
+  const [deepSupports] = childRules(deepMedia);
+  const deepSupportsRules = childRules(deepSupports);
+  expect(deepSupportsRules).toHaveLength(2);
+  expect(read(deepSupportsRules[0], "selectorText")).toBe("& .a");
+  expect(deepSupportsRules[1]).toBeInstanceOf(CSSNestedDeclarationsCls);
+  expect(read(deepSupportsRules[1], "cssText")).toBe("color: blue;");
+  expect(read(deepSupports, "parentRule")).toBe(deepMedia);
+  expect(read(deepMedia, "parentRule")).toBe(deepOuter);
+  expect(read(deepSupports, "cssText")).toBe(
+    "@supports (display: grid) {\n  & .a { color: red; }\n  color: blue;\n}",
+  );
+  expect(read(deepMedia, "cssText")).toBe(
+    "@media screen {\n  @supports (display: grid) {\n  & .a { color: red; }\n  color: blue;\n}\n}",
+  );
+  expect(read(deepOuter, "cssText")).toBe(
+    "div {\n  @media screen {\n  @supports (display: grid) {\n  & .a { color: red; }\n  color: blue;\n}\n}\n}",
+  );
+
+  const groupSheet = openSheet("@media screen { div { .a { color: red } } }");
+  const [media] = groupSheet.cssRules;
+  const [div] = childRules(media);
+  const [nested] = childRules(div);
+  expect(read(div, "parentRule")).toBe(media);
+  expect(read(nested, "parentRule")).toBe(div);
+  expect(read(nested, "selectorText")).toBe("& .a");
+  expect(read(media, "cssText")).toBe("@media screen {\n  div {\n  & .a { color: red; }\n}\n}");
+
+  const openSheetCss = openSheet("div { @media screen { color: red; & { color: blue; }");
+  const [openOuter] = openSheetCss.cssRules;
+  const [openMedia] = childRules(openOuter);
+  const openMediaRules = childRules(openMedia);
+  expect(openMediaRules).toHaveLength(2);
+  expect(openMediaRules[0]).toBeInstanceOf(CSSNestedDeclarationsCls);
+  expect(read(openMediaRules[1], "selectorText")).toBe("&");
+  expect(read(openMedia, "cssText")).toBe(
+    "@media screen {\n  color: red;\n  & { color: blue; }\n}",
+  );
+});
+
+it("custom properties, strings and rejected items tokenize correctly", () => {
+  const plainSheet = openSheet("div { --custom: { foo: bar }; color: red; }");
+  expect(childRules(plainSheet.cssRules[0])).toHaveLength(0);
+
+  const mixedSheet = openSheet("div { .a { top: 1px } --custom: { foo: bar }; }");
+  const mixedRules = childRules(mixedSheet.cssRules[0]);
+  expect(mixedRules).toHaveLength(2);
+  expect(mixedRules[1]).toBeInstanceOf(CSSNestedDeclarationsCls);
+
+  const noSemiSheet = openSheet("div { --foo: { a: 1 } .a { top: 1px } }");
+  expect(childRules(noSemiSheet.cssRules[0])).toHaveLength(0);
+
+  const stringSheet = openSheet('div { content: "a;b{c}"; a[data-x="{}"] { color: red } }');
+  const [stringOuter] = stringSheet.cssRules;
+  const stringRules = childRules(stringOuter);
+  expect(stringRules).toHaveLength(1);
+  expect(read(stringRules[0], "selectorText")).toBe('& a[data-x="{}"]');
+});
+
+it("rejected selectors and disallowed at-rules stay out of cssRules", () => {
+  const reject = (s: string) => /:\s*$|\b123|foo:bar/.test(s);
+
+  const widthSheet = openSheet("div { width: {} $$$ foo0 foo1; }");
+  page.rejectSelector = reject;
+  expect(childRules(widthSheet.cssRules[0])).toHaveLength(0);
+  expect(read(widthSheet.cssRules[0], "cssText")).toBe("div { }");
+
+  const invalidSheet = openSheet("div { color: red; 123invalid { top: 1px } margin: 1px; }");
+  page.rejectSelector = reject;
+  const [invalidOuter] = invalidSheet.cssRules;
+  expect(childRules(invalidOuter)).toHaveLength(0);
+  expect(styleOf(invalidOuter).cssText).toBe("color: red; margin: 1px;");
+
+  const mixedSheet = openSheet(
+    "div { .a { top: 1px } color: blue; 123invalid { left: 2px } margin: 1px; }",
+  );
+  page.rejectSelector = reject;
+  const [mixedOuter] = mixedSheet.cssRules;
+  const mixedRules = childRules(mixedOuter);
+  expect(mixedRules).toHaveLength(2);
+  expect(read(mixedRules[1], "cssText")).toBe("color: blue; margin: 1px;");
+
+  const atSheet = openSheet(
+    "div { color: red; @keyframes k { from { top: 1px } } @layer a, b; " +
+      "@font-face { font-family: x } margin: 1px; }",
+  );
+  page.rejectSelector = reject;
+  expect(childRules(atSheet.cssRules[0])).toHaveLength(0);
+
+  const badDeclSheet = openSheet("div { .a { top: 1px } color: [bad; }");
+  page.rejectSelector = reject;
+  expect(childRules(badDeclSheet.cssRules[0])).toHaveLength(1);
+
+  const commentOnly = openSheet("div { /* c */ { color: red } }");
+  expect(childRules(commentOnly.cssRules[0])).toHaveLength(0);
+  const commentPart = openSheet("div { .a, /* c */ { color: red } }");
+  expect(childRules(commentPart.cssRules[0])).toHaveLength(0);
+});
+
+it("cascade text preserves unexposed at-rules and rejected items in place", () => {
+  const sheet = openSheet(
+    "div { color: red; @scope (.x) { top: 1px } .a { left: 1px } " +
+      "@starting-style { opacity: 0 } margin: 2px; } .other { color: blue; }",
+  );
+  const [outer, other] = sheet.cssRules;
+  expect(childRules(outer)).toHaveLength(2);
+  expect(read(outer, "cssText")).toContain("& .a { left: 1px; }");
+  styleOf(other).setProperty("color", "green");
+  const text = styleText();
+  const tokens = [
+    "color: red;",
+    "@scope (.x) { top: 1px }",
+    "& .a { left: 1px }",
+    "@starting-style { opacity: 0 }",
+    "margin: 2px;",
+  ];
+  let last = -1;
+  for (const token of tokens) {
+    const at = text.indexOf(token);
+    expect(at).toBeGreaterThan(last);
+    last = at;
+  }
+
+  const onlyUnexposed = openSheet("div { @scope (.x) { top: 1px } }");
+  const [onlyOuter] = onlyUnexposed.cssRules;
+  expect(childRules(onlyOuter)).toHaveLength(0);
+  styleOf(onlyOuter).setProperty("color", "blue");
+  expect(styleText()).toContain("color: blue;");
+  expect(styleText()).toContain("@scope (.x) { top: 1px }");
+  expect(styleText().indexOf("color: blue;")).toBeLessThan(
+    styleText().indexOf("@scope (.x) { top: 1px }"),
+  );
+
+  const nestedGroup = openSheet(
+    "div { @media screen { @scope (.x) { top: 1px } color: blue; } } .other { top: 0 }",
+  );
+  const [groupOuter, groupOther] = nestedGroup.cssRules;
+  const [groupMedia] = childRules(groupOuter);
+  expect(childRules(groupMedia)).toHaveLength(1);
+  styleOf(groupOther).setProperty("top", "1px");
+  expect(styleText()).toContain("@scope (.x) { top: 1px }");
+
+  const rejectedSheet = openSheet(
+    "div { color: red; 123invalid { top: 1px } margin: 1px; } .other { top: 0 }",
+  );
+  page.rejectSelector = (s) => /\b123/.test(s);
+  const [rejectedOuter, rejectedOther] = rejectedSheet.cssRules;
+  expect(childRules(rejectedOuter)).toHaveLength(0);
+  styleOf(rejectedOther).setProperty("top", "1px");
+  const rejectedText = styleText();
+  const redAt = rejectedText.indexOf("color: red;");
+  const invalidAt = rejectedText.indexOf("123invalid { top: 1px }");
+  const marginAt = rejectedText.indexOf("margin: 1px;");
+  expect(redAt).toBeGreaterThanOrEqual(0);
+  expect(invalidAt).toBeGreaterThan(redAt);
+  expect(marginAt).toBeGreaterThan(invalidAt);
+
+  const trailingSheet = openSheet(
+    "div { .a { top: 1px } color: blue; @starting-style { color: green; } } .other { top: 0 }",
+  );
+  const [trailingOuter, trailingOther] = trailingSheet.cssRules;
+  expect(childRules(trailingOuter)).toHaveLength(2);
+  styleOf(trailingOther).setProperty("top", "1px");
+  const trailingText = styleText();
+  const blueAt = trailingText.indexOf("color: blue;");
+  const startingAt = trailingText.indexOf("@starting-style { color: green; }");
+  expect(blueAt).toBeGreaterThanOrEqual(0);
+  expect(startingAt).toBeGreaterThan(blueAt);
+
+  const cases: Array<[string, string[]]> = [
+    [
+      "color: red; @scope (.x) { top: 1px } .a { left: 1px } @starting-style { opacity: 0 } margin: 2px;",
+      [
+        "color: red;",
+        "@scope (.x) { top: 1px }",
+        "& .a { left: 1px }",
+        "@starting-style { opacity: 0 }",
+        "margin: 2px;",
+      ],
+    ],
+    [
+      "color: blue; .a { top: 1px } margin: 1px; padding: 2px; .b { left: 2px } right: 3px;",
+      [
+        "color: blue;",
+        "& .a { top: 1px }",
+        "margin: 1px; padding: 2px;",
+        "& .b { left: 2px }",
+        "right: 3px;",
+      ],
+    ],
+    [
+      'content: "a;b{c}"; a[data-x="{}"] { color: red }',
+      ['content: "a;b{c}";', '& a[data-x="{}"] { color: red }'],
+    ],
+    [
+      "@media screen { @scope (.x) { top: 1px } color: blue; }",
+      ["@media screen {", "@scope (.x) { top: 1px }", "color: blue;"],
+    ],
+  ];
+  for (const [body, expected] of cases) {
+    const loopSheet = openSheet(`div { ${body} } .other { top: 0 }`);
+    const [loopOuter, loopOther] = loopSheet.cssRules;
+    void childRules(loopOuter);
+    void read(loopOuter, "cssText");
+    styleOf(loopOther).setProperty("color", "lime");
+    const mirrored = styleText();
+    let at = -1;
+    for (const token of expected) {
+      const next = mirrored.indexOf(token, at + 1);
+      expect(next).toBeGreaterThan(at);
+      at = next;
+    }
+  }
+});
+
+it("reading nested rules causes no core writes or restyles", () => {
+  const css = "div { color: red; .a { top: 1px } } @media screen { .b { left: 1px } }";
+  const styleSheet = openSheet(css);
+  const styleTexts = page.texts.length;
+  const styleEpoch = page.epoch;
+  const [styleOuter, styleMedia] = styleSheet.cssRules;
+  void childRules(styleOuter);
+  void read(styleOuter, "cssText");
+  void read(styleOuter, "selectorText");
+  expect(styleOf(styleOuter).cssText).toBe("color: red;");
+  void read(styleOuter, "parentRule");
+  void childRules(styleMedia);
+  expect(page.texts.length).toBe(styleTexts);
+  expect(page.epoch).toBe(styleEpoch);
+
+  const { sheet: linkSheet, link } = openLink(css);
+  const handovers = link.handovers;
+  const linkTexts = page.texts.length;
+  const linkEpoch = page.epoch;
+  const [linkOuter, linkMedia] = linkSheet.cssRules;
+  void childRules(linkOuter);
+  void read(linkOuter, "cssText");
+  void read(linkOuter, "selectorText");
+  expect(styleOf(linkOuter).cssText).toBe("color: red;");
+  void read(linkOuter, "parentRule");
+  void childRules(linkMedia);
+  expect(link.handovers).toBe(handovers);
+  expect(page.texts.length).toBe(linkTexts);
+  expect(page.epoch).toBe(linkEpoch);
+});
+
+it("nested style and selectorText edits reach the core", () => {
+  const css = "div { .a { color: blue } margin: 1px; } .other { top: 0 }";
+  const sheet = openSheet(css);
+  const [outer] = sheet.cssRules;
+  const [nested, nd] = childRules(outer);
+  Reflect.set(styleOf(nested), "color", "red");
+  expect(styleText()).toContain("& .a { color: red; }");
+  styleOf(nd).setProperty("margin", "5px");
+  expect(styleText()).toContain("margin: 5px;");
+  Reflect.set(nested, "selectorText", ".b");
+  expect(read(nested, "selectorText")).toBe("& .b");
+  expect(styleText()).toContain("& .b { color: red; }");
+  Reflect.set(nested, "selectorText", "> .c");
+  expect(read(nested, "selectorText")).toBe("& > .c");
+  expect(styleText()).toContain("& > .c { color: red; }");
+  page.rejectSelector = (s) => /:\s*$/.test(s);
+  const before = styleText();
+  Reflect.set(nested, "selectorText", "width:");
+  expect(read(nested, "selectorText")).toBe("& > .c");
+  expect(styleText()).toBe(before);
+
+  const { sheet: linkSheet, link } = openLink(css);
+  const [linkOuter] = linkSheet.cssRules;
+  const [linkNested, linkNd] = childRules(linkOuter);
+  Reflect.set(styleOf(linkNested), "color", "red");
+  expect(link.held?.[0]).toContain("& .a { color: red; }");
+  styleOf(linkNd).setProperty("margin", "5px");
+  expect(link.held?.[0]).toContain("margin: 5px;");
+  Reflect.set(linkNested, "selectorText", ".b");
+  expect(read(linkNested, "selectorText")).toBe("& .b");
+  expect(link.held?.[0]).toContain("& .b { color: red; }");
+  Reflect.set(linkNested, "selectorText", "> .c");
+  expect(read(linkNested, "selectorText")).toBe("& > .c");
+  expect(link.held?.[0]).toContain("& > .c { color: red; }");
+  page.rejectSelector = (s) => /:\s*$/.test(s);
+  const heldBefore = link.held?.[0];
+  Reflect.set(linkNested, "selectorText", "width:");
+  expect(read(linkNested, "selectorText")).toBe("& > .c");
+  expect(link.held?.[0]).toBe(heldBefore);
+});
+
+it("nested bodies stay lazy until cssRules is read", () => {
+  const sheet = openSheet("div { .a { color: red } }");
+  expect(sheet.cssRules.length).toBe(1);
+  expect(page.built).toEqual([]);
+  expect(stores.made).toBe(0);
+
+  const deepSheet = openSheet("div { .a { .b { color: red } } }");
+  const [outer] = deepSheet.cssRules;
+  const outerRules = childRules(outer);
+  expect(outerRules).toHaveLength(1);
+  expect(page.built).not.toContain("& .b");
+  expect(stores.made).toBe(0);
+  const nestedRules = childRules(outerRules[0]);
+  expect(nestedRules).toHaveLength(1);
+  expect(page.built).toContain("& .b");
+
+  const singleSheet = openSheet("div { .a { color: red } }");
+  const [singleOuter] = singleSheet.cssRules;
+  const singleRules = childRules(singleOuter);
+  const builtCount = page.built.length;
+  expect(read(singleRules[0], "selectorText")).toBe("& .a");
+  expect(read(singleRules[0], "cssText")).toBe("& .a { color: red; }");
+  expect(page.built.length).toBe(builtCount);
 });

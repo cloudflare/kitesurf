@@ -1834,8 +1834,8 @@ interface RuleState extends RuleOwner {
   // Work that waits until something looks inside the rule. Scripts often want only the length of
   // a large sheet, or a few of its rules.
   build?: ((rule: CSSRuleInterface, state: RuleState) => void) | null;
-  serialize(this: RuleState): string;
-  serializeForCascade?(this: RuleState): string;
+  serialize(this: RuleState, rule: CSSRuleInterface): string;
+  serializeForCascade?(this: RuleState, rule: CSSRuleInterface): string;
   selectorText?: string;
   conditionText?: string;
   containerName?: string;
@@ -1859,12 +1859,29 @@ interface RuleState extends RuleOwner {
   descriptors?: Map<string, string>;
 }
 const ruleState = new WeakMap<object, RuleState>();
+// Style rules whose declText still holds unsplit nested syntax; counter skips WeakSet probes.
+const unsplitStyleBodies = new WeakSet<RuleState>();
+let unsplitBodyCount = 0;
+
+// Ordered cascade entries kept only when a block holds unexposed at-rules or rejected items.
+type CascadeEntry = AnyCssRule | string | { readonly lead: string };
+const cascadeEntries = new WeakMap<RuleState, CascadeEntry[]>();
+
 const RULE_TOKEN = Symbol("ks-rule-internal");
 type RuleStateWith<K extends keyof RuleState> = RuleState & Required<Pick<RuleState, K>>;
 function unbuiltRuleState(self: object): RuleState {
   const s = ruleState.get(self);
   if (!s) throw new TypeError("Illegal invocation");
   return s;
+}
+function isNestedInStyleRule(s: RuleState): boolean {
+  let parent = s.parentRule;
+  while (parent) {
+    const ps = unbuiltRuleState(parent);
+    if (ps.kind === "style") return true;
+    parent = ps.parentRule;
+  }
+  return false;
 }
 function rs<K extends keyof RuleState = never>(self: object): RuleStateWith<K> {
   const s = unbuiltRuleState(self);
@@ -1976,6 +1993,295 @@ function canonicalizeSelectorOrNull(sel: unknown, sheet?: unknown): string | nul
   return s;
 }
 
+function skipWsAndComments(text: string, i: number, skipSemicolons: boolean): number {
+  let pos = i;
+  while (pos < text.length) {
+    const ch = text[pos];
+    if (
+      ch === " " ||
+      ch === "\t" ||
+      ch === "\n" ||
+      ch === "\r" ||
+      ch === "\f" ||
+      (skipSemicolons && ch === ";")
+    ) {
+      pos++;
+      continue;
+    }
+    if (ch === "/" && text[pos + 1] === "*") {
+      const close = text.indexOf("*/", pos + 2);
+      if (close < 0) return text.length;
+      pos = close + 2;
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
+
+function hasParentSelectorToken(selector: string): boolean {
+  let bracket = 0;
+  let quote = "";
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "/" && selector[i + 1] === "*") {
+      const close = selector.indexOf("*/", i + 2);
+      if (close < 0) return false;
+      i = close + 1;
+      continue;
+    }
+    if (ch === "[") bracket++;
+    else if (ch === "]" && bracket > 0) bracket--;
+    else if (ch === "&" && bracket === 0) return true;
+  }
+  return false;
+}
+
+function canonicalizeNestedSelectorOrNull(
+  sel: string,
+  sheet?: CSSStyleSheetCtor | null,
+): string | null {
+  const parts: string[] = [];
+  let start = 0;
+  let paren = 0;
+  let bracket = 0;
+  let quote = "";
+  for (let i = 0; i < sel.length; i++) {
+    const ch = sel[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "/" && sel[i + 1] === "*") {
+      const close = sel.indexOf("*/", i + 2);
+      if (close < 0) return null;
+      i = close + 1;
+      continue;
+    }
+    if (ch === "(") paren++;
+    else if (ch === ")") {
+      if (paren === 0) return null;
+      paren--;
+    } else if (ch === "[") bracket++;
+    else if (ch === "]") {
+      if (bracket === 0) return null;
+      bracket--;
+    } else if (ch === "," && paren === 0 && bracket === 0) {
+      parts.push(sel.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (quote || paren !== 0 || bracket !== 0) return null;
+  parts.push(sel.slice(start));
+  const rewritten: string[] = [];
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) return null;
+    const first = skipWsAndComments(trimmed, 0, false);
+    if (first >= trimmed.length) return null;
+    const ch = trimmed[first];
+    if (ch === ">" || ch === "+" || ch === "~" || !hasParentSelectorToken(trimmed)) {
+      rewritten.push("& " + trimmed);
+    } else {
+      rewritten.push(trimmed);
+    }
+  }
+  return canonicalizeSelectorOrNull(rewritten.join(", "), sheet);
+}
+
+type StyleBlockItem =
+  | { kind: "decl"; text: string }
+  | { kind: "at"; prelude: string; block: string; raw: string }
+  | { kind: "qualified"; prelude: string; block: string; raw: string };
+
+// Sticky regex tests at offset i without slicing the rest of the body.
+const CUSTOM_PROP_START = /--(?:\\.|[^\s:;{}()[\]"'/])+[\t\n\r\f ]*:/y;
+
+function scanBraceBlockEnd(text: string, braceOpen: number): number {
+  let depth = 0;
+  let quote = "";
+  for (let i = braceOpen; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      if (close < 0) return text.length;
+      i = close + 1;
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return text.length;
+}
+
+function scanCustomPropertyEnd(body: string, start: number): number {
+  let depth = 0;
+  let paren = 0;
+  let bracket = 0;
+  let quote = "";
+  for (let i = start; i < body.length; i++) {
+    const ch = body[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "/" && body[i + 1] === "*") {
+      const close = body.indexOf("*/", i + 2);
+      if (close < 0) return body.length;
+      i = close + 1;
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}" && depth > 0) depth--;
+    else if (ch === "(") paren++;
+    else if (ch === ")" && paren > 0) paren--;
+    else if (ch === "[") bracket++;
+    else if (ch === "]" && bracket > 0) bracket--;
+    else if (ch === ";" && depth === 0 && paren === 0 && bracket === 0) return i;
+  }
+  return body.length;
+}
+
+function scanStatementEnd(
+  body: string,
+  start: number,
+): { end: number; braceOpen: number; endedBySemi: boolean } {
+  let paren = 0;
+  let bracket = 0;
+  let quote = "";
+  for (let i = start; i < body.length; i++) {
+    const ch = body[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "/" && body[i + 1] === "*") {
+      const close = body.indexOf("*/", i + 2);
+      if (close < 0) return { end: body.length, braceOpen: -1, endedBySemi: false };
+      i = close + 1;
+      continue;
+    }
+    if (ch === "(") {
+      paren++;
+      continue;
+    }
+    if (ch === ")" && paren > 0) {
+      paren--;
+      continue;
+    }
+    if (ch === "[") {
+      bracket++;
+      continue;
+    }
+    if (ch === "]" && bracket > 0) {
+      bracket--;
+      continue;
+    }
+    if (paren === 0 && bracket === 0) {
+      if (ch === ";") return { end: i, braceOpen: -1, endedBySemi: true };
+      if (ch === "{") return { end: i, braceOpen: i, endedBySemi: false };
+    }
+  }
+  return { end: body.length, braceOpen: -1, endedBySemi: false };
+}
+
+function scanStyleBlockItems(body: string): StyleBlockItem[] {
+  const items: StyleBlockItem[] = [];
+  const n = body.length;
+  let i = 0;
+  while (i < n) {
+    i = skipWsAndComments(body, i, true);
+    if (i >= n) break;
+    const start = i;
+    if (body[i] === "-" && body[i + 1] === "-") {
+      CUSTOM_PROP_START.lastIndex = i;
+      const m = CUSTOM_PROP_START.exec(body);
+      if (m) {
+        const end = scanCustomPropertyEnd(body, CUSTOM_PROP_START.lastIndex);
+        const text = body.slice(start, end).trim();
+        if (text) items.push({ kind: "decl", text });
+        i = body[end] === ";" ? end + 1 : end;
+        continue;
+      }
+    }
+    const stmt = scanStatementEnd(body, start);
+    if (stmt.braceOpen >= 0) {
+      const braceClose = scanBraceBlockEnd(body, stmt.braceOpen);
+      const prelude = body.slice(start, stmt.braceOpen).trim();
+      const block = body.slice(stmt.braceOpen + 1, braceClose < n ? braceClose : n).trim();
+      const raw =
+        braceClose < n ? body.slice(start, braceClose + 1).trim() : body.slice(start).trim() + "}";
+      items.push({ kind: body[start] === "@" ? "at" : "qualified", prelude, block, raw });
+      i = braceClose < n ? braceClose + 1 : n;
+      continue;
+    }
+    const text = body.slice(start, stmt.end).trim();
+    if (body[start] === "@") {
+      items.push({ kind: "at", prelude: "", block: "", raw: stmt.endedBySemi ? text + ";" : text });
+    } else {
+      items.push({ kind: "decl", text });
+    }
+    i = stmt.endedBySemi ? stmt.end + 1 : stmt.end;
+  }
+  return items;
+}
+
 function canonicalizePageSelectorListOrNull(prelude: unknown): string | null {
   const s = String(prelude == null ? "" : prelude);
   const cap =
@@ -1999,7 +2305,7 @@ class CSSRuleInterface implements Idl.CSSRule {
     return unbuiltRuleState(this).typeNum;
   }
   get cssText() {
-    return rs(this).serialize();
+    return rs(this).serialize(this);
   }
   // https://drafts.csswg.org/cssom/#dom-cssrule-csstext: setting does nothing.
   set cssText(_v: string) {}
@@ -2138,6 +2444,7 @@ function makeRuleList(arr: AnyCssRule[]): RuleList {
 // it stays: `cssRules` is the same object on every read.
 function childRulesOf(rule: object): RuleList {
   const s = rs(rule);
+  ensureStyleBodyParsed(rule as CSSRuleInterface, s);
   return (s.childRules ??= makeRuleList([]));
 }
 
@@ -2373,11 +2680,11 @@ class CSSStyleRuleCls extends CSSGroupingRuleCls implements Idl.CSSStyleRule {
     return rs<"selectorText">(this).selectorText;
   }
   set selectorText(v: string) {
-    // CSSOM: parse the new selector; on failure leave the rule
-    // untouched (no throw). Canonical text comes from stylo.
-    const canon = canonicalizeSelectorOrNull(v, rs(this).parentSheet);
-    if (canon === null) return;
     const s = rs(this);
+    const canon = isNestedInStyleRule(s)
+      ? canonicalizeNestedSelectorOrNull(String(v), s.parentSheet)
+      : canonicalizeSelectorOrNull(v, s.parentSheet);
+    if (canon === null) return;
     s.selectorText = canon;
     if (s.onMutate) s.onMutate(this);
   }
@@ -2394,6 +2701,15 @@ class CSSStyleRuleCls extends CSSGroupingRuleCls implements Idl.CSSStyleRule {
   }
   // [PutForwards=cssText]: `rule.style = "a: b"` writes cssText.
   set style(v: Idl.CSSStyleProperties) {
+    ruleStyleOf(this).cssText = String(v == null ? "" : v);
+  }
+}
+
+class CSSNestedDeclarationsCls extends CSSRuleInterface {
+  get style(): RuleStyleDecl {
+    return ruleStyleOf(this);
+  }
+  set style(v: string) {
     ruleStyleOf(this).cssText = String(v == null ? "" : v);
   }
 }
@@ -2635,7 +2951,7 @@ defineCounterStyleAttribute(
   (self) => rs(self).name || "",
   (self, v) => {
     const st = rs(self);
-    const parsed = parseCounterStyle(st.serialize(), "name", String(v));
+    const parsed = parseCounterStyle(st.serialize(self), "name", String(v));
     if (!parsed) return;
     st.name = parsed.name;
     if (st.onMutate) st.onMutate(self);
@@ -2654,7 +2970,7 @@ for (const idlName of Object.keys(COUNTER_STYLE_IDL_TO_DESC)) {
       const st = rs(self);
       const descriptors = st.descriptors;
       if (!descriptors) throw new TypeError("Illegal invocation");
-      const parsed = parseCounterStyle(st.serialize(), descName, String(v));
+      const parsed = parseCounterStyle(st.serialize(self), descName, String(v));
       if (!parsed) return;
       const next = parsed.descriptors.find((descriptor) => descriptor.name === descName);
       if (!next) return;
@@ -2886,6 +3202,7 @@ function parsedBlock(s: RuleState): RuleStyleDeclarationStore | undefined {
 
 function ruleBlock(rule: CSSRuleInterface): RuleStyleDeclarationStore {
   const s = unbuiltRuleState(rule);
+  ensureStyleBodyParsed(rule, s);
   const parsed = parsedBlock(s);
   if (parsed) return parsed;
   if (openBlocks.size === 0) queueEngineMicrotask?.(closeBlocks);
@@ -2987,6 +3304,7 @@ function openRuleStyleStore(s: RuleState): RuleStyleDeclarationStore | null {
 function declarationCssText(s: RuleState): string {
   const parsed = parsedBlock(s);
   if (parsed) return parsed.cssText();
+  if (!s.declText) return "";
   const block = openRuleStyleStore(s) ?? new PlainBlock(s.declText || "");
   const text = block.cssText();
   block.free();
@@ -3017,6 +3335,88 @@ function serializeDeclarationRule(this: RuleState): string {
 }
 function serializeDeclarationRuleForCascade(this: RuleState): string {
   return declarationRuleText(this, declarationCascadeText(this));
+}
+
+function ensureTrailingSemicolon(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+  return trimmed.endsWith(";") ? trimmed : trimmed + ";";
+}
+
+function serializeNestedDeclarations(this: RuleState): string {
+  return declarationCssText(this);
+}
+function serializeNestedDeclarationsForCascade(this: RuleState): string {
+  return ensureTrailingSemicolon(declarationCascadeText(this));
+}
+
+function serializeStyleRule(this: RuleState, rule: CSSRuleInterface): string {
+  ensureStyleBodyParsed(rule, this);
+  const decls = declarationCssText(this);
+  const lines: string[] = [];
+  for (const c of this.childRules ?? []) {
+    const text = String(c.cssText);
+    if (text) lines.push(text);
+  }
+  const selector = this.selectorText || "";
+  if (lines.length > 0) {
+    const body = decls ? decls + "\n  " + lines.join("\n  ") : lines.join("\n  ");
+    return selector + " {\n  " + body + "\n}";
+  }
+  return selector + (decls ? " { " + decls + " }" : " { }");
+}
+
+function serializeStyleRuleForCascade(this: RuleState): string {
+  const selector = this.selectorText || "";
+  if (unsplitBodyCount > 0 && unsplitStyleBodies.has(this)) {
+    return selector + (this.declText ? " { " + this.declText + " }" : " { }");
+  }
+  const entries = cascadeEntries.get(this);
+  if (entries) return serializeCascadeBlock(selector, this, entries, false);
+  const decls = declarationCascadeText(this);
+  const lines: string[] = [];
+  for (const c of this.childRules ?? []) {
+    const text = ruleTextForCascade(c);
+    if (text) lines.push(text);
+  }
+  if (lines.length > 0) {
+    const lead = ensureTrailingSemicolon(decls);
+    const body = lead ? lead + "\n  " + lines.join("\n  ") : lines.join("\n  ");
+    return selector + " {\n  " + body + "\n}";
+  }
+  return selector + (decls ? " { " + decls + " }" : " { }");
+}
+
+function serializeCascadeBlock(
+  header: string,
+  s: RuleState,
+  entries: CascadeEntry[],
+  isGroup: boolean,
+): string {
+  const mutatedLead = !isGroup && changedBlocks.has(s);
+  let emittedLead = false;
+  const lines: string[] = [];
+  for (const entry of entries) {
+    let text = "";
+    if (typeof entry === "string") {
+      text = entry;
+    } else if ("lead" in entry) {
+      if (!mutatedLead) text = entry.lead;
+      else if (!emittedLead) {
+        emittedLead = true;
+        text = ensureTrailingSemicolon(declarationCascadeText(s));
+      }
+    } else {
+      text = ruleTextForCascade(entry);
+    }
+    if (text) lines.push(text);
+  }
+  if (mutatedLead && !emittedLead) {
+    const text = ensureTrailingSemicolon(declarationCascadeText(s));
+    if (text) lines.unshift(text);
+  }
+  if (lines.length === 0) return header + (isGroup ? " {\n}" : " { }");
+  return header + " {\n  " + lines.join("\n  ") + "\n}";
 }
 
 const KNOWN_AT_RULES = new Set([
@@ -3083,16 +3483,18 @@ function classifyRuleKind(parsed: ParsedRuleChunk): string {
 
 function ruleTextForCascade(rule: AnyCssRule): string {
   const state = rs(rule);
-  return state.serializeForCascade ? state.serializeForCascade() : state.serialize();
+  return state.serializeForCascade ? state.serializeForCascade(rule) : state.serialize(rule);
 }
 
 function serializeChildBlock(children: AnyCssRule[] | undefined, forCascade = false): string {
   if (!children || children.length === 0) return " {\n}";
-  return (
-    " {\n  " +
-    children.map((c) => (forCascade ? ruleTextForCascade(c) : String(c.cssText))).join("\n  ") +
-    "\n}"
-  );
+  const lines: string[] = [];
+  for (const c of children) {
+    const text = forCascade ? ruleTextForCascade(c) : String(c.cssText);
+    if (text) lines.push(text);
+  }
+  if (lines.length === 0) return " {\n}";
+  return " {\n  " + lines.join("\n  ") + "\n}";
 }
 
 function parseChildRules(declText: string | undefined, owner: RuleOwner): RuleList {
@@ -3103,6 +3505,98 @@ function parseChildRules(declText: string | undefined, owner: RuleOwner): RuleLi
     if (rule) out.push(rule);
   }
   return out;
+}
+
+function parseStyleBlockItems(
+  body: string,
+  childOwner: RuleOwner,
+  declarationsAsNestedRules: boolean,
+): { leadingDeclText: string; childRules: RuleList; cascade: CascadeEntry[] | null } {
+  const leadingDecls: string[] = [];
+  const pendingDecls: string[] = [];
+  const childRules = makeRuleList([]);
+  const cascade: CascadeEntry[] = [];
+  let hasNested = declarationsAsNestedRules;
+  let hasUnexposed = false;
+  let pendingCascadeAt = -1;
+  const flushLeading = () => {
+    if (pendingDecls.length === 0) return;
+    leadingDecls.push(...pendingDecls);
+    cascade.push({ lead: ensureTrailingSemicolon(pendingDecls.join("; ")) });
+    pendingDecls.length = 0;
+    pendingCascadeAt = -1;
+  };
+  const flushPending = () => {
+    if (pendingDecls.length === 0) return;
+    if (!hasNested) {
+      flushLeading();
+      return;
+    }
+    const joined = pendingDecls.join("; ");
+    pendingDecls.length = 0;
+    const nd = constructNestedDeclarations(joined, childOwner);
+    if (nd) childRules.push(nd);
+    else hasUnexposed = true;
+    const entry: CascadeEntry = nd ?? ensureTrailingSemicolon(joined);
+    if (pendingCascadeAt >= 0 && pendingCascadeAt < cascade.length) {
+      cascade.splice(pendingCascadeAt, 0, entry);
+    } else {
+      cascade.push(entry);
+    }
+    pendingCascadeAt = -1;
+  };
+  for (const item of scanStyleBlockItems(body)) {
+    if (item.kind === "decl") {
+      if (pendingDecls.length === 0) pendingCascadeAt = cascade.length;
+      pendingDecls.push(item.text);
+      continue;
+    }
+    let child: AnyCssRule | null = null;
+    if (item.kind === "qualified") {
+      const canon = canonicalizeNestedSelectorOrNull(item.prelude, childOwner.parentSheet);
+      if (canon !== null) child = constructNestedStyleRule(canon, item.block, childOwner);
+    } else {
+      const chunk: ParsedRuleChunk = {
+        cssText: item.raw,
+        selectorText: item.prelude,
+        declText: item.block,
+      };
+      const kind = classifyRuleKind(chunk);
+      const group = GROUP_RULES[kind];
+      if (group) child = constructGroupRule(group, chunk, { ...childOwner, kind });
+    }
+    if (!child) {
+      if (!hasNested) flushLeading();
+      hasUnexposed = true;
+      cascade.push(item.raw);
+      continue;
+    }
+    flushPending();
+    hasNested = true;
+    childRules.push(child);
+    cascade.push(child);
+  }
+  flushPending();
+  return {
+    leadingDeclText: leadingDecls.join("; "),
+    childRules,
+    cascade: hasUnexposed ? cascade : null,
+  };
+}
+
+function ensureStyleBodyParsed(rule: CSSRuleInterface, s: RuleState): void {
+  if (unsplitBodyCount === 0 || !unsplitStyleBodies.delete(s)) return;
+  unsplitBodyCount--;
+  const childOwner: RuleOwner = {
+    parentRule: rule,
+    parentSheet: s.parentSheet,
+    onMutate: s.onMutate,
+    baseUrl: s.baseUrl,
+  };
+  const parsed = parseStyleBlockItems(s.declText || "", childOwner, false);
+  s.declText = parsed.leadingDeclText;
+  if (parsed.childRules.length > 0) s.childRules = parsed.childRules;
+  if (parsed.cascade !== null) cascadeEntries.set(s, parsed.cascade);
 }
 
 function isConstructibleRuleKind(kind: string): boolean {
@@ -3291,11 +3785,37 @@ function canonicalizeRuleSelector(_rule: CSSRuleInterface, s: RuleState): void {
   s.selectorText = canonicalizeSelectorOrNull(s.selectorText) ?? s.selectorText;
 }
 
+function constructNestedDeclarations(
+  declText: string,
+  owner: RuleOwner,
+): CSSNestedDeclarationsCls | null {
+  const trimmed = declText.trim();
+  if (!trimmed) return null;
+  const st: RuleState = {
+    kind: "nested-declarations",
+    typeNum: 0,
+    ...owner,
+    declText: trimmed,
+    declContext: "style",
+    style: undefined,
+    serialize: serializeNestedDeclarations,
+    serializeForCascade: serializeNestedDeclarationsForCascade,
+  };
+  const block = openRuleStyleStore(st) ?? new PlainBlock(trimmed);
+  const count = block.length();
+  block.free();
+  if (count === 0) return null;
+  const rule: CSSNestedDeclarationsCls = Object.create(CSSNestedDeclarationsCls.prototype);
+  ruleState.set(rule, st);
+  return rule;
+}
+
 // Spelled out, not spread: a sheet has thousands of these, and an object made with a spread
 // keeps its fields in a second allocation.
 function constructStyleRule(parsed: ParsedRuleChunk, owner: RuleOwner): CSSStyleRuleCls {
   const rule: CSSStyleRuleCls = Object.create(CSSStyleRuleCls.prototype);
-  ruleState.set(rule, {
+  const body = parsed.declText || "";
+  const state: RuleState = {
     kind: "style",
     typeNum: 1,
     parentRule: owner.parentRule,
@@ -3304,13 +3824,48 @@ function constructStyleRule(parsed: ParsedRuleChunk, owner: RuleOwner): CSSStyle
     baseUrl: owner.baseUrl,
     build: canonicalizeRuleSelector,
     selectorText: parsed.selectorText || "",
-    declText: parsed.declText || "",
+    declText: body,
     declContext: "style",
     style: undefined,
     childRules: undefined,
-    serialize: serializeDeclarationRule,
-    serializeForCascade: serializeDeclarationRuleForCascade,
-  });
+    serialize: serializeStyleRule,
+    serializeForCascade: serializeStyleRuleForCascade,
+  };
+  ruleState.set(rule, state);
+  if (body.indexOf("{") >= 0) {
+    unsplitStyleBodies.add(state);
+    unsplitBodyCount++;
+  }
+  return rule;
+}
+
+function constructNestedStyleRule(
+  selector: string,
+  body: string,
+  owner: RuleOwner,
+): CSSStyleRuleCls {
+  const rule: CSSStyleRuleCls = Object.create(CSSStyleRuleCls.prototype);
+  const state: RuleState = {
+    kind: "style",
+    typeNum: 1,
+    parentRule: owner.parentRule,
+    parentSheet: owner.parentSheet,
+    onMutate: owner.onMutate,
+    baseUrl: owner.baseUrl,
+    build: null,
+    selectorText: selector,
+    declText: body,
+    declContext: "style",
+    style: undefined,
+    childRules: undefined,
+    serialize: serializeStyleRule,
+    serializeForCascade: serializeStyleRuleForCascade,
+  };
+  ruleState.set(rule, state);
+  if (body.indexOf("{") >= 0) {
+    unsplitStyleBodies.add(state);
+    unsplitBodyCount++;
+  }
   return rule;
 }
 
@@ -3328,6 +3883,17 @@ const GROUP_RULES: Partial<Record<string, GroupRuleClass>> = {
 function groupRuleText(s: RuleState, forCascade: boolean): string {
   const prelude = s.media ? s.media.mediaText : s.conditionText;
   const keyword = s.kind === "layer-block" ? "layer" : s.kind;
+  if (forCascade) {
+    const entries = cascadeEntries.get(s);
+    if (entries) {
+      return serializeCascadeBlock(
+        "@" + keyword + (prelude ? " " + prelude : ""),
+        s,
+        entries,
+        true,
+      );
+    }
+  }
   const children = serializeChildBlock(s.childRules, forCascade);
   return "@" + keyword + (prelude ? " " + prelude : "") + children;
 }
@@ -3349,7 +3915,14 @@ function buildGroupRule(rule: CSSRuleInterface, s: RuleState): void {
     s.containerName = named ? named[1] : "";
     s.containerQuery = named ? prelude.slice(named[0].length).trim() : prelude;
   }
-  s.childRules = parseChildRules(s.declText, { parentRule: rule, parentSheet, onMutate, baseUrl });
+  const childOwner = { parentRule: rule, parentSheet, onMutate, baseUrl };
+  if (isNestedInStyleRule(s)) {
+    const parsed = parseStyleBlockItems(s.declText || "", childOwner, true);
+    s.childRules = parsed.childRules;
+    if (parsed.cascade) cascadeEntries.set(s, parsed.cascade);
+  } else {
+    s.childRules = parseChildRules(s.declText, childOwner);
+  }
   s.declText = undefined;
 }
 
@@ -4558,6 +5131,7 @@ const CSSOM_GLOBALS = {
   CSSSupportsRule: CSSSupportsRuleCls,
   CSSContainerRule: CSSContainerRuleCls,
   CSSStyleRule: CSSStyleRuleCls,
+  CSSNestedDeclarations: CSSNestedDeclarationsCls,
   CSSImportRule: CSSImportRuleCls,
   CSSFontFaceRule: CSSFontFaceRuleCls,
   CSSFontPaletteValuesRule: CSSFontPaletteValuesRuleCls,
@@ -5226,6 +5800,7 @@ export {
   CSSRuleInterface,
   CSSStyleSheetCtor,
   CSSContainerRuleCls,
+  CSSNestedDeclarationsCls,
   styleSheetFields,
   CSSOM_GLOBALS,
   NamedNodeMapCls,
