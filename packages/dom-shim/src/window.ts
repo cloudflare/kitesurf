@@ -1180,6 +1180,9 @@ function buildWindow(document: DocumentImpl) {
         }
         ports.push(port);
       } else if (t instanceof ArrayBuffer) {
+        if ("detached" in t && (t as { detached?: boolean }).detached === true) {
+          throw pmDataCloneError("ArrayBuffer is already detached.");
+        }
         buffers.push(t);
       } else {
         throw pmDataCloneError("Value is not transferable.");
@@ -1188,7 +1191,11 @@ function buildWindow(document: DocumentImpl) {
     const SC = (globalThis as { structuredClone?: PmStructuredClone }).structuredClone;
     let cloned: unknown;
     if (typeof SC === "function") {
-      cloned = buffers.length ? SC(message, { transfer: buffers }) : SC(message);
+      try {
+        cloned = buffers.length ? SC(message, { transfer: buffers }) : SC(message);
+      } catch {
+        throw pmDataCloneError("The object could not be cloned.");
+      }
     } else {
       cloned = JSON.parse(pmSerialize(message)) as unknown;
     }
@@ -1205,13 +1212,12 @@ function buildWindow(document: DocumentImpl) {
         frames: [],
         postMessage(...args: unknown[]) {
           const { target, transfer } = pmParseArgs(args);
-          const dataJson = pmSerialize(args[0]);
-          pmSerializeWithTransfer(undefined, transfer);
+          const { cloned } = pmSerializeWithTransfer(args[0], transfer);
           sendUpstreamEvent({
             event: "kitesurf.postMessage",
             params: {
               toParent: true,
-              dataJson,
+              data: cloned,
               targetOrigin: target,
             },
           });

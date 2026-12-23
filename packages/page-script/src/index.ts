@@ -973,23 +973,18 @@ function __wireContentWindowPostMessage(contentWindow: any, iframeElement: any) 
     ) {
       return;
     }
-    let dataJson: string;
-    try {
-      dataJson = JSON.stringify(message === undefined ? null : message) ?? "null";
-    } catch {
-      const DOMExceptionConstructor: any = ksGlobal.DOMException;
-      throw DOMExceptionConstructor
-        ? new DOMExceptionConstructor("The object could not be cloned.", "DataCloneError")
-        : new Error("DataCloneError: the object could not be cloned.");
-    }
     const MessagePortConstructor: any = ksGlobal.MessagePort;
-    const dataCloneError = (message: string) => {
-      const DOMExceptionConstructor: any = ksGlobal.DOMException;
+    const dataCloneError = (errMessage: string) => {
+      const DOMExceptionConstructor: any =
+        (typeof contentWindow?.DOMException === "function" ? contentWindow.DOMException : null) ??
+        ksGlobal.DOMException;
       return typeof DOMExceptionConstructor === "function"
-        ? new DOMExceptionConstructor(message, "DataCloneError")
-        : Object.assign(new Error(message), { name: "DataCloneError" });
+        ? new DOMExceptionConstructor(errMessage, "DataCloneError")
+        : Object.assign(new Error(errMessage), { name: "DataCloneError" });
     };
     const seen = new Set();
+    const buffers: ArrayBuffer[] = [];
+    const ports: any[] = [];
     for (const transferable of transfer) {
       if (seen.has(transferable)) {
         throw dataCloneError("Duplicate transferable in transfer list.");
@@ -1002,29 +997,40 @@ function __wireContentWindowPostMessage(contentWindow: any, iframeElement: any) 
         if (transferable._closed || transferable._detached) {
           throw dataCloneError("MessagePort is already detached.");
         }
+        ports.push(transferable);
       } else if (transferable instanceof ArrayBuffer) {
         if (transferable.detached === true) {
           throw dataCloneError("ArrayBuffer is already detached.");
         }
+        buffers.push(transferable);
       } else {
         throw dataCloneError("Value is not transferable.");
       }
     }
-    for (const transferable of transfer) {
-      if (
-        typeof MessagePortConstructor === "function" &&
-        transferable instanceof MessagePortConstructor
-      ) {
-        if (typeof transferable.__ksTransfer === "function") transferable.__ksTransfer();
-      } else if (typeof transferable.transfer === "function") {
-        transferable.transfer();
+    const clone: ((value: unknown, options?: { transfer: ArrayBuffer[] }) => unknown) | null =
+      typeof ksGlobal.structuredClone === "function"
+        ? ksGlobal.structuredClone
+        : typeof globalThis.structuredClone === "function"
+          ? globalThis.structuredClone
+          : null;
+    let cloned: unknown;
+    try {
+      if (clone) {
+        cloned = buffers.length ? clone(message, { transfer: buffers }) : clone(message);
+      } else {
+        cloned = JSON.parse(JSON.stringify(message === undefined ? null : message) ?? "null");
       }
+    } catch {
+      throw dataCloneError("The object could not be cloned.");
+    }
+    for (const port of ports) {
+      if (typeof port.__ksTransfer === "function") port.__ksTransfer();
     }
     sendUpstreamEvent({
       event: "kitesurf.postMessage",
       params: {
         toFrameOwnerId: typeof iframeElement?._id === "number" ? iframeElement._id : -1,
-        dataJson,
+        data: cloned,
         targetOrigin: parsedTarget.wire,
       },
     });
@@ -5526,10 +5532,13 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
 
   async deliverMessage(params: DeliverMessageParams): Promise<{ ok: boolean; error?: string }> {
     const { dataJson, origin, sourceFrameOwnerId, fromParent, targetFrameId } = params ?? {};
-    let data: unknown = null;
-    try {
-      data = JSON.parse(String(dataJson ?? "null"));
-    } catch {}
+    const hasData = params !== null && typeof params === "object" && "data" in params;
+    let data: unknown = hasData ? params.data : null;
+    if (!hasData) {
+      try {
+        data = JSON.parse(String(dataJson ?? "null"));
+      } catch {}
+    }
     const pageGlobal: any = globalThis;
     const win = pageGlobal.window ?? pageGlobal;
     let target: any = win;
@@ -5559,6 +5568,15 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         origin: String(origin ?? ""),
         source,
       });
+      if (data === undefined) {
+        try {
+          Object.defineProperty(event, "data", {
+            value: undefined,
+            configurable: true,
+            enumerable: true,
+          });
+        } catch {}
+      }
       if (target !== win) {
         // A parent-hosted facade has no EventTarget machinery, so its onmessage property is the
         // handler the page set on the frame window.

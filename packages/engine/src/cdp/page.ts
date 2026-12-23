@@ -5158,6 +5158,13 @@ export function routePostMessageToChild(
   }
 }
 
+function postMessagePayload(
+  message: ReceivedUpstreamParams,
+): { data: unknown } | { dataJson: string } {
+  if ("data" in message) return { data: message.data };
+  return { dataJson: String(message.dataJson ?? "null") };
+}
+
 // A child that never gets an isolate (about:blank, javascript:, a script-disabled same-origin
 // document) keeps a facade in its parent's realm, so its message must be dispatched there: no
 // spawn will ever drain pendingPostMessages. Returns false when no parent realm owns the facade,
@@ -5184,7 +5191,7 @@ function deliverPostMessageToFacade(
   }
   void recipient
     .deliverMessage({
-      dataJson: String(message.dataJson ?? "null"),
+      ...postMessagePayload(message),
       origin: senderOrigin,
       fromParent: true,
       targetFrameId: f.frameId,
@@ -5224,7 +5231,7 @@ function deliverPostMessageToChild(f: FrameState, message: ReceivedUpstreamParam
   }
   void f.pageScript
     .deliverMessage({
-      dataJson: String(message.dataJson ?? "null"),
+      ...postMessagePayload(message),
       origin: senderOrigin,
       fromParent: true,
     })
@@ -5259,7 +5266,7 @@ export function routePostMessageToParent(
   }
   void recipient
     .deliverMessage({
-      dataJson: String(params.dataJson ?? "null"),
+      ...postMessagePayload(params),
       origin: senderOrigin,
       sourceFrameOwnerId: f.ownerBackendNodeId,
     })

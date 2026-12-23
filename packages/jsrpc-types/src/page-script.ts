@@ -263,7 +263,8 @@ export interface FrameBitmapReply {
 }
 
 export interface DeliverMessageParams {
-  dataJson: string;
+  data?: unknown;
+  dataJson?: string;
   origin: string;
   sourceFrameOwnerId?: number;
   fromParent?: boolean;
@@ -494,7 +495,8 @@ export interface UpstreamEvents {
   "kitesurf.postMessage": {
     toFrameOwnerId?: number;
     toParent?: true;
-    dataJson: string;
+    data?: unknown;
+    dataJson?: string;
     targetOrigin: string;
     // Set by the engine when it queues the message for a child frame, from the sender's
     // committed URL; page script never supplies it.

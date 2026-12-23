@@ -12,7 +12,7 @@ import {
 import type { FrameState, TargetState } from "../src/cdp/types.ts";
 import type { PageScriptStub } from "../src/eval/page-script.ts";
 
-type Delivered = { origin?: string; dataJson?: string; targetFrameId?: string };
+type Delivered = { origin?: string; data?: unknown; dataJson?: string; targetFrameId?: string };
 
 function recordingStub(log: Delivered[]): PageScriptStub {
   // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- only deliverMessage is stubbed.
@@ -203,5 +203,26 @@ describe("postMessage routing", () => {
     routePostMessageToChild(h.target, h.main, forged({ toFrameOwnerId: 5 }));
     await Promise.resolve();
     expect(toNested).toEqual([]);
+  });
+
+  it("forwards structured-cloned data directly without JSON serialization", async () => {
+    const h = setup("https://main.test/page", "https://child.test/x");
+    const when = new Date("2026-01-02T03:04:05.000Z");
+    const bytes = new Uint8Array([42, 222]).buffer;
+    routePostMessageToChild(h.target, h.main, {
+      toFrameOwnerId: 5,
+      data: when,
+      targetOrigin: "*",
+    });
+    routePostMessageToParent(h.target, "C", {
+      toParent: true,
+      data: bytes,
+      targetOrigin: "*",
+    });
+    await Promise.resolve();
+    expect(h.toChild[0]?.data).toBe(when);
+    expect(h.toChild[0]?.dataJson).toBeUndefined();
+    expect(h.toMain[0]?.data).toBe(bytes);
+    expect(h.toMain[0]?.dataJson).toBeUndefined();
   });
 });
