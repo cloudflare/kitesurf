@@ -4205,12 +4205,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       navigateOptions.viewportHeight > 0
         ? Math.floor(navigateOptions.viewportHeight)
         : undefined;
-    const navigateDom = parseScriptedUtf8(
-      source.utf8,
-      safeUrl,
-      initialViewportW,
-      initialViewportH,
-    );
+    const navigateDom = parseScriptedUtf8(source.utf8, safeUrl, initialViewportW, initialViewportH);
     const hasScriptObservers = startupScriptDescriptors.length > 0 || source.eventHandlerAttributes;
     // Free the source before scripts and first layout so it does not count against the isolate
     // limit at the Wasm peak.
