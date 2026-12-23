@@ -908,15 +908,14 @@ impl<'a, 'r> Sweep<'a, 'r> {
     fn close(&mut self) {
         let index = self.state.frames.len() - 1;
         let node = self.state.frames[index].node;
-        let style = self.state.frames[index].style;
         // A closed `details` hides content that still has baselines in the old engine, so its own
         // baselines come from there. Nested layouts refuse it before they get here.
-        if self.styles.get(style).flat && flat::is_closed(self.doc, node) {
+        if flat::is_closed(self.doc, node) {
             let old = self.islands.block(node, Reason::Cut);
             let frame = &mut self.state.frames[index];
             frame.first_baseline = old.first_baseline;
             frame.last_baseline = old.last_baseline;
-            if flat::has_hidden_box(self.doc, node) {
+            if flat::has_hidden_box(self.doc, self.styles, node) {
                 frame.cursor += frame.pending.sum();
                 frame.pending = Strut::default();
                 frame.flags |= FRAME_SOLID;

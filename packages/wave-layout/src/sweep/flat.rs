@@ -9,7 +9,9 @@ use wave_dom::element::ElementData;
 use wave_dom::flat_tree::{containing_shadow_root, flat_parent, for_each_flat_child};
 use wave_dom::{Document, NodeId, NodeKind};
 
+use super::styles::Styles;
 use crate::box_builder::is_closed_details;
+use crate::style_extract::DisplayMode;
 
 /// Whether the children of `el` need the flat tree: a `details`, a slot or a shadow host.
 pub(super) fn needs_flat(el: &ElementData) -> bool {
@@ -86,11 +88,11 @@ pub(super) fn is_closed(doc: &Document, node: NodeId) -> bool {
 /// Whether a closed `details` has content besides its summary that makes a box. The box builder
 /// puts it in an anonymous block that establishes a formatting context, which keeps the margin
 /// above it inside the element.
-pub(super) fn has_hidden_box(doc: &Document, details: NodeId) -> bool {
+pub(super) fn has_hidden_box(doc: &Document, styles: &mut Styles<'_>, details: NodeId) -> bool {
     let summary = summary(doc, details);
     let mut child = doc.links(details).and_then(|links| links.first_child());
     while let Some(id) = child {
-        if Some(id) != summary && makes_box(doc, id) {
+        if Some(id) != summary && makes_box(doc, styles, id) {
             return true;
         }
         child = doc.links(id).and_then(|links| links.next_sibling);
@@ -98,28 +100,30 @@ pub(super) fn has_hidden_box(doc: &Document, details: NodeId) -> bool {
     false
 }
 
-fn makes_box(doc: &Document, node: NodeId) -> bool {
+fn makes_box(doc: &Document, styles: &mut Styles<'_>, node: NodeId) -> bool {
     let Some(links) = doc.links(node) else {
         return false;
     };
     match links.kind {
         NodeKind::Text => doc.text(node).is_some_and(|text| !text.is_empty()),
         NodeKind::Element => {
-            let display = doc.with_computed_style(node, |cv| *cv.get_box().get_display());
+            let display = doc
+                .element(node)
+                .and_then(|el| styles.of(el))
+                .map(|id| styles.get(id).style.display);
             match display {
-                Some(style::values::computed::Display::None) => false,
-                Some(style::values::computed::Display::Contents) => {
+                Some(DisplayMode::None) => false,
+                Some(DisplayMode::Contents) => {
                     let mut child = links.first_child();
                     while let Some(id) = child {
-                        if makes_box(doc, id) {
+                        if makes_box(doc, styles, id) {
                             return true;
                         }
                         child = doc.links(id).and_then(|links| links.next_sibling);
                     }
                     false
                 }
-                Some(_) => true,
-                None => false,
+                Some(_) | None => true,
             }
         }
         _ => false,
