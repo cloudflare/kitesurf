@@ -167,6 +167,7 @@ impl Sweep<'_, '_> {
 pub(super) struct Work<'a> {
     levels: Vec<Level<'a>>,
     open: Vec<live::Open>,
+    roots: Vec<ConstraintSpace>,
     fragments: FragmentTree,
     cache: LayoutCache,
     memo: FxHashMap<(BoxId, Given), Answer>,
@@ -444,12 +445,15 @@ impl<'a> Sweep<'a, '_> {
         used: Used,
         space: &ConstraintSpace,
     ) -> Answer {
+        if child.node.kind == BoxKind::Text {
+            return self.text_item(child, parent, used, space);
+        }
         let result = (|| {
             let node = child.node.node_id.ok_or("anonymous")?;
             let el = self.doc.element(node).ok_or("text")?;
             let style = self.styles.of(el).ok_or("style")?;
             match child.node.kind {
-                BoxKind::Block => self.nested(node, style, parent, used),
+                BoxKind::Block => self.block_item(node, style, parent, used, space),
                 BoxKind::Replaced => Err("replaced"),
                 BoxKind::Flex | BoxKind::Grid => self.container(child.id, parent, used, space),
                 BoxKind::Table => Err("table"),

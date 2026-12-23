@@ -13,10 +13,10 @@ use crate::fc::flex::helpers::is_oof;
 use crate::fc::LayoutCtx;
 use crate::geometry::{Direction, WritingMode};
 use crate::style_extract::BoxStyle;
-use crate::sweep::flow::{resolve, Strut};
+use crate::sweep::flow::{resolve, Strut, Used};
 use crate::sweep::intrinsic;
 use crate::sweep::island::{Island, Reason, REASONS};
-use crate::sweep::record::{NO_BASELINE, RECORD_ANONYMOUS, RECORD_ISLAND};
+use crate::sweep::record::{ParagraphRecord, NO_BASELINE, RECORD_ANONYMOUS, RECORD_ISLAND};
 use crate::BoxId;
 
 pub(super) struct Open {
@@ -85,10 +85,14 @@ impl Sweep<'_, '_> {
 
     fn live_flow(&mut self, index: usize, id: BoxId, why: Reason) -> Option<Island> {
         let space = self.flow_space(index, id)?;
+        self.live_at(id, &space, why)
+    }
+
+    fn live_at(&mut self, id: BoxId, space: &ConstraintSpace, why: Reason) -> Option<Island> {
         let mut ctx = self.context();
         let mark = ctx.mark();
         ctx.suppress_cache = true;
-        let fragment = ctx.layout_child(id, &space, &mut ExclusionSpace::new());
+        let fragment = ctx.layout_child(id, space, &mut ExclusionSpace::new());
         let result = Island::from_fragment(ctx.fragments, fragment);
         ctx.take_back(mark);
         drop(ctx);
@@ -120,8 +124,11 @@ impl Sweep<'_, '_> {
         }
         let node = self.state.frames[index].node;
         let id = self.islands.layout.box_id(node)?;
-        if all {
-            self.live_flow(index.checked_sub(1)?, id, why)
+        if all && index == 0 {
+            let space = self.work.roots.last()?.clone();
+            self.live_at(id, &space, why)
+        } else if all {
+            self.live_flow(index - 1, id, why)
         } else {
             let run = self.run_box(id, first)?;
             self.live_flow(index, run, why)
@@ -200,6 +207,48 @@ impl Items<'_, '_, '_> {
 }
 
 impl Sweep<'_, '_> {
+    pub(super) fn block_item(
+        &mut self,
+        node: NodeId,
+        style: u32,
+        parent: u32,
+        used: Used,
+        space: &ConstraintSpace,
+    ) -> Result<u32, &'static str> {
+        self.work.roots.push(space.clone());
+        let result = self.nested(node, style, parent, used);
+        self.work.roots.pop();
+        result
+    }
+
+    pub(super) fn text_item(
+        &mut self,
+        child: Child<'_>,
+        parent: u32,
+        used: Used,
+        space: &ConstraintSpace,
+    ) -> Answer {
+        let block = self.records.blocks.len();
+        *self.records.stats.leaves.entry("text").or_default() += 1;
+        let answer = self.leaf(child, parent, space);
+        if let Some(root) = self.records.blocks.get_mut(block) {
+            if let Some(first) = child.node.node_id {
+                root.flags &= !RECORD_ISLAND;
+                self.records.paragraphs.push(ParagraphRecord {
+                    block,
+                    first,
+                    lines: 0,
+                    y: used.edge_top,
+                    height: (answer.size.block - used.edges_y).max(0.0),
+                    first_baseline: root.first_baseline,
+                    last_baseline: root.last_baseline,
+                    widths: [used.width; 2],
+                });
+            }
+        }
+        answer
+    }
+
     pub(super) fn leaf(
         &mut self,
         child: Child<'_>,
