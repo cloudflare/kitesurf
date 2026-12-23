@@ -608,7 +608,7 @@ impl StringArena {
     /// Reads one unit of a string that a script indexes. Text built by appending is a chain with
     /// a link for each piece, and a loop over it would otherwise follow that chain every time.
     pub(crate) fn code_unit_for_index(&mut self, id: StringId, index: u32) -> Option<u16> {
-        const DEEP: u32 = 64;
+        const DEEP: u32 = 24;
         self.find_unit(id, index, DEEP).unwrap_or_else(|| {
             self.flatten(id);
             self.code_unit_at(id, index)

@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ExtOp, SCOPE_FROM_CLOSURE};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ObjectKind, ObjHeader, SlabClass};
+use crate::heap::{FLAG_VAR_OBJECT, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ShapeId, Value};
@@ -25,28 +25,26 @@ fn frame_strict(vm: &Vm) -> bool {
 }
 
 pub(super) fn is_variable_object(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let h = vm.heap.header(id);
-    if h.kind != ObjectKind::Ordinary || h.shape != ShapeId::DICT || h.proto.is_some() {
-        return false;
-    }
-    vm.heap
-        .dicts
-        .get_raw(h.aux)
-        .is_some_and(|dict| dict.get(Atom::EVAL_VARS).is_some())
+    value.as_object().is_some_and(|id| {
+        let header = vm.heap.header(id);
+        header.kind == ObjectKind::Ordinary && header.flags & FLAG_VAR_OBJECT != 0
+    })
 }
 
-fn variable_object_has(vm: &Vm, value: Value, atom: Atom) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let h = vm.heap.header(id);
-    vm.heap
+/// Checks a variable object without rooting. `None` means `value` is a `with` object;
+/// `Some(false)` skips a variable object holding only `Atom::EVAL_VARS` without scanning.
+fn variable_object_lookup(vm: &Vm, value: Value, atom: Atom) -> Option<bool> {
+    let id = value.as_object()?;
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary || header.flags & FLAG_VAR_OBJECT == 0 {
+        return None;
+    }
+    let found = vm
+        .heap
         .dicts
-        .get_raw(h.aux)
-        .is_some_and(|dict| dict.get(atom).is_some())
+        .get_raw(header.aux)
+        .is_some_and(|dict| dict.len() > 1 && dict.get(atom).is_some());
+    Some(found)
 }
 
 fn new_variable_object(vm: &mut Vm) -> Value {
@@ -59,6 +57,7 @@ fn new_variable_object(vm: &mut Vm) -> Value {
     );
     let raw = vm.heap.alloc_dict(dict);
     let mut h = ObjHeader::new(ObjectKind::Ordinary);
+    h.flags |= FLAG_VAR_OBJECT;
     h.shape = ShapeId::DICT;
     h.aux = raw.raw();
     h.proto = None;
@@ -183,19 +182,19 @@ fn find_binding(
             break;
         }
         walked += 1;
-        vm.root_temp(value);
         let Some((obj, parent)) = scope_node(vm, value) else {
             break;
         };
-        vm.root_temp(obj);
-        vm.root_temp(parent);
-        if is_variable_object(vm, obj) {
-            if variable_object_has(vm, obj, atom) {
+        if let Some(found) = variable_object_lookup(vm, obj, atom) {
+            if found {
                 return Ok(Some(obj));
             }
             node = (!parent.is_undefined()).then_some(parent);
             continue;
         }
+        vm.root_temp(value);
+        vm.root_temp(obj);
+        vm.root_temp(parent);
         if property_cold::has_property_full(vm, host, obj, atom)? {
             let unc = property::get_property(vm, host, obj, unscopables)?;
             vm.root_temp(unc);
@@ -780,6 +779,53 @@ mod tests {
             )
             .expect("closure with assign"),
             "1,3"
+        );
+    }
+
+    #[test]
+    fn eval_variable_object_tracks_later_declarations_deletes_and_with() {
+        let source = "var x = 'outer', y = 'outerY', seen = [];
+            function f() {
+              var read;
+              eval(\"read = () => [x, y].join(',')\");
+              seen.push(read());
+              eval(\"var x = 'evalX'; var y = 'evalY';\");
+              seen.push(read());
+              eval('delete x');
+              seen.push(read());
+              eval('delete y');
+              seen.push(read());
+              eval('function declared() { return this; }');
+              seen.push(eval('declared()') === globalThis);
+              return seen.join('|');
+            }
+            f()";
+        assert_eq!(
+            eval_fresh(source).expect("eval variable object"),
+            "outer,outerY|evalX,evalY|outer,evalY|outer,outerY|true"
+        );
+        let with_source = "var z = 'g', out = [];
+            function h() {
+              eval('');
+              with ({ z: 'w' }) { out.push(z); }
+              var hidden = { z: 'hidden' };
+              hidden[Symbol.unscopables] = { z: true };
+              with (hidden) { out.push(z); }
+              var hits = 0;
+              var p = new Proxy({ z: 'proxy' }, {
+                has(t, k) { if (k === 'z') hits++; return Reflect.has(t, k); }
+              });
+              with (p) { out.push(z); }
+              out.push(hits > 0);
+              var ta = new Uint8Array(new ArrayBuffer(4, { maxByteLength: 8 }));
+              ta.z = 'ta';
+              with (ta) { out.push(z, byteLength); }
+              return out.join('|');
+            }
+            h()";
+        assert_eq!(
+            eval_fresh(with_source).expect("eval with variable object"),
+            "w|g|proxy|true|ta|4"
         );
     }
 }
