@@ -280,6 +280,7 @@ mod inner {
 
     /// Measure the content-box min-content and max-content inline sizes of a block.
     pub fn measure_block(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
+        ctx.reads_room = true;
         let boxes = ctx.boxes;
         let Some(node) = boxes.get(box_id) else { return IntrinsicSizes::default() };
         let node_style = boxes.style_by_id(node.style_id);

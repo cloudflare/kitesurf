@@ -910,6 +910,7 @@ fn cell_child_contribution(
 ) -> (f32, f32) {
     let margin = margin_edges(style.margin, basis);
     if style.writing_mode.is_vertical() != space.writing_mode.is_vertical() {
+        ctx.reads_room = true;
         let child_space =
             crate::fc::block::reproject_space(space, style.writing_mode, style.direction);
         let block = crate::fc::block::measure_orthogonal_block(ctx, child, style, &child_space);
@@ -937,8 +938,13 @@ fn measure_inline_unclamped(ctx: &mut Ctx<'_>, box_id: BoxId, style: &BoxStyle, 
     box_node.flags = crate::box_tree::BOX_FLAG_INLINE_DOM_DIRECT;
     let id = temp.alloc_box(box_node);
     let mut cache = LayoutCache::new();
-    let mut temp_ctx = LayoutCtx::new(ctx.doc, &temp, &mut *ctx.text, ctx.fragments, &mut cache);
-    crate::fc::inline::measure_inline(&mut temp_ctx, id, space)
+    let (sizes, read) = {
+        let mut temp_ctx = LayoutCtx::new(ctx.doc, &temp, &mut *ctx.text, ctx.fragments, &mut cache);
+        let sizes = crate::fc::inline::measure_inline(&mut temp_ctx, id, space);
+        (sizes, temp_ctx.reads_room)
+    };
+    ctx.reads_room |= read;
+    sizes
 }
 #[rustfmt::skip]
 fn collect_fixed_cols(boxes: &BoxTree, st: &Structure, slots: &mut [Option<FixedColumn>]) {
@@ -1060,6 +1066,7 @@ fn resolve_fixed_columns(slots: &[Option<FixedColumn>], grid_avail: f32) -> Vec<
 /// Measure the table's content-box min-content and max-content inline sizes.
 #[rustfmt::skip]
 pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
+    ctx.reads_room = true;
     let boxes = ctx.boxes;
     let doc = ctx.doc;
     let table_id = effective_table(boxes, box_id);
