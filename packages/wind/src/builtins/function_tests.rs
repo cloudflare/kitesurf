@@ -104,6 +104,166 @@ fn function_length_respects_deletion_and_redefinition() {
 }
 
 #[test]
+fn bind_shortcut_late_meta_ic_and_bailouts() {
+    assert_eq!(
+        eval(
+            r#"(() => {
+                function target(a, b, c) {
+                    return [this === globalThis ? 'g' : String(this), a, b, c,
+                        arguments.length].map(String).join();
+                }
+                const strict = function (a, b, c) {
+                    'use strict';
+                    return [String(this), a, b, c, arguments.length].map(String).join();
+                };
+                const b0 = strict.bind();
+                const bNull = strict.bind(null, 1);
+                const bObj = strict.bind({ toString() { return 'obj' } }, 1, 2);
+                const bPrim = strict.bind('s', 1, 2, 3);
+                const bSloppyNull = target.bind(null, 10);
+                const bSloppyUndef = target.bind(undefined, 10, 20);
+
+                function lateA(a, b) { return a + b }
+                const bLate1 = lateA.bind(null, 1);
+                Object.defineProperty(lateA, 'length', { value: 99 });
+                Object.defineProperty(lateA, 'name', { value: 'changed' });
+
+                function lateB(a, b, c) {}
+                const bLate2 = lateB.bind(null, 1, 2);
+                const lenBefore = bLate2.length;
+                delete lateB.length;
+                delete lateB.name;
+
+                function readLen(x) { return x.length }
+                function plain3(a, b, c) {}
+                let sum = 0;
+                for (let i = 0; i < 6; i++) sum += readLen(plain3.bind(null, i));
+                const mat = plain3.bind(null, 1);
+                Object.defineProperty(mat, 'length', { value: 7 });
+                const mixed = [
+                    readLen(plain3.bind(null, 1)),
+                    readLen(plain3),
+                    readLen(mat),
+                    readLen(new Int32Array(5)),
+                    readLen([1, 2, 3, 4]),
+                    readLen({ length: 11 }),
+                    String(readLen({})),
+                ].join(',');
+
+                const customProto = Object.create(Function.prototype);
+                function withProto(a) {}
+                Object.setPrototypeOf(withProto, customProto);
+                const bProto = withProto.bind(null);
+
+                function withOwn(a) {}
+                withOwn.extra = 1;
+                const bOwn = withOwn.bind(null, 1);
+
+                function prevented(a, b) {}
+                Object.preventExtensions(prevented);
+                const bPrev = prevented.bind(null, 1);
+
+                const bChained = strict.bind('x', 1).bind('y', 2);
+                const bGen = (function* g(a, b) { yield a + b }).bind(null, 3);
+                const bAsync = (async function af(a, b) { return a + b }).bind(null, 4);
+                const bArrow = ((a, b) => a + b).bind(null, 5);
+                const bDyn = new Function('a', 'b', 'return a + b').bind(null, 6);
+                class Base { constructor(a, b) { this.s = a + b } }
+                class Sub extends Base {}
+                const BBase = Base.bind(null, 7);
+                const BSub = Sub.bind(null, 8);
+                const inst = new BBase(2);
+                const bProxy = new Proxy(strict, {}).bind('p', 1);
+                const bNative = Math.max.bind(null, 10);
+
+                let nonCallErr = 'none';
+                try { Function.prototype.bind.call(1) } catch (e) { nonCallErr = e.name }
+                const origBind = Function.prototype.bind;
+                Function.prototype.bind = () => 'replaced';
+                const replaced = strict.bind(null);
+                Function.prototype.bind = origBind;
+
+                return [
+                    b0(9),
+                    bNull(2),
+                    bObj(3),
+                    bPrim(4),
+                    bSloppyNull(20),
+                    bSloppyUndef(30),
+                    bLate1.length + ':' + bLate1.name,
+                    lenBefore + ':' + bLate2.length + ':' + bLate2.name,
+                    sum,
+                    mixed,
+                    Object.getPrototypeOf(bProto) === customProto,
+                    bOwn.length + ':' + bOwn.name,
+                    bPrev.length + ':' + bPrev.name + ':' + Object.isExtensible(bPrev),
+                    bChained.length + ':' + bChained.name + ':' + bChained(3),
+                    bGen.length + ':' + bGen.name + ':' + bGen(4).next().value,
+                    bAsync.length + ':' + bAsync.name,
+                    bArrow.length + ':' + bArrow.name + ':' + bArrow(2),
+                    bDyn.length + ':' + bDyn.name + ':' + bDyn(3),
+                    inst.s + ':' + (inst instanceof Base) + ':' + (inst instanceof BBase),
+                    Object.getPrototypeOf(BSub) === Base,
+                    bProxy(2),
+                    bNative(3, 15),
+                    nonCallErr,
+                    replaced,
+                ].join('|');
+            })()"#
+        ),
+        "undefined,9,undefined,undefined,1|null,1,2,undefined,2|obj,1,2,3,3\
+        |s,1,2,3,4|g,10,20,undefined,2|g,10,20,30,3|1:bound lateA\
+        |1:1:bound lateB|12|2,3,7,5,4,11,undefined|true|0:bound withOwn\
+        |1:bound prevented:true|1:bound bound strict:x,1,2,3,3|1:bound g:7\
+        |1:bound af|1:bound :7|1:bound anonymous:9|9:true:true|true\
+        |p,1,2,undefined,2|15|TypeError|replaced"
+    );
+
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script("function f(a, b) { return a + b }")
+        .expect("setup");
+    let before_call = crate::counters::total(crate::counters::Event::BuiltinCall);
+    let before_miss = crate::counters::total(crate::counters::Event::ReadMiss);
+    assert_eq!(
+        engine
+            .eval_script("let s = 0; for (let i = 0; i < 40; i++) s += f.bind(null, i).length; s")
+            .expect("bind loop"),
+        "40"
+    );
+    assert_eq!(
+        crate::counters::total(crate::counters::Event::BuiltinCall) - before_call,
+        0
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert!(crate::counters::total(crate::counters::Event::ReadMiss) - before_miss <= 2);
+    }
+
+    let mut lazy = crate::Engine::new().expect("lazy");
+    lazy.realm_mut().vm.enable_lazy_compilation_forced();
+    assert_eq!(
+        lazy.eval_script(
+            "function add(a, b) { return a + b } const f = add.bind(null, 4); \
+             [f.length, f.name, f(5)].join()"
+        )
+        .expect("lazy bind"),
+        "1,bound add,9"
+    );
+
+    let mut evicted = crate::Engine::new().expect("evicted");
+    evicted
+        .eval_script("function add(a, b) { return a + b }")
+        .expect("setup");
+    evicted.realm_mut().vm.chunks.note_eviction();
+    assert_eq!(
+        evicted
+            .eval_script("const b = add.bind(null, 3); [b.length, b.name, b(4)].join()")
+            .expect("evicted bind"),
+        "1,bound add,7"
+    );
+}
+
+#[test]
 fn function_constructor_sets_length_and_name() {
     assert_eq!(
         eval("var f = new Function('a', 'b', 'return a'); [f.length, f.name].join(',')"),

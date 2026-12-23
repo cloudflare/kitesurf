@@ -99,6 +99,7 @@ impl Shortcut {
     const TO_UPPER_CASE: Self = Self(50);
     const REPLACE: Self = Self(51);
     const LAST_INDEX_OF: Self = Self(52);
+    const BIND: Self = Self(53);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -120,7 +121,11 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 17] = [
     (Owner::Global, &[("String", Shortcut::STRING_CALL)]),
     (
         Owner::Prototype("Function"),
-        &[("call", Shortcut::FORWARD), ("apply", Shortcut::FORWARD)],
+        &[
+            ("call", Shortcut::FORWARD),
+            ("apply", Shortcut::FORWARD),
+            ("bind", Shortcut::BIND),
+        ],
     ),
     (
         Owner::Object("Math"),
@@ -574,6 +579,12 @@ fn take_shortcut(
 ) -> u64 {
     if shortcut == Shortcut::NEXT {
         return call_next_packed(vm, host, window, argc, resume_pc);
+    }
+    if shortcut == Shortcut::BIND {
+        return crate::builtins::function::bind_plain_closure(
+            vm, window, argc, this, first, second,
+        )
+        .to_bits();
     }
     if let Some(method) = Method::of(shortcut.0) {
         return rounds::start(vm, host, method, window, a, argc, instr_pc, resume_pc);

@@ -67,9 +67,8 @@ pub(crate) fn closure_is_constructor(vm: &Vm, id: ObjectId) -> bool {
             .heap
             .closures
             .get_raw(header.payload as u32)
-            .and_then(|data| data.upvalues.first().copied())
-            .and_then(|upvalue| vm.heap.upvalues.get_raw(upvalue.raw()))
-            .map(|cell| cell.value);
+            .and_then(|data| data.env)
+            .map(Value::from_object);
         return target.is_some_and(|value| value_is_constructor(vm, value));
     }
     const NON_CTOR: u16 =

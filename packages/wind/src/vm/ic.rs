@@ -556,8 +556,14 @@ fn view_elsewhere(vm: &mut Vm, aux: u32, shape: ShapeId, atom: Atom, id: ObjectI
     let kind = aux & 0xFF;
     let current = vm.heap.shape_of(id);
     if kind == IcKind::TypedLength as u32 {
-        let length = (current == shape).then(|| typed_length(vm, id));
-        return length.flatten().unwrap_or(Value::EMPTY);
+        if current == shape {
+            let header = vm.heap.header(id);
+            if let Some(length) = super::upvalue::unasked_length(vm, header) {
+                return length;
+            }
+            return typed_length(vm, id).unwrap_or(Value::EMPTY);
+        }
+        return Value::EMPTY;
     }
     if kind == IcKind::Megamorphic as u32 && aux >> 8 != 0 {
         proto_cache::find_by_name(vm, id, atom)

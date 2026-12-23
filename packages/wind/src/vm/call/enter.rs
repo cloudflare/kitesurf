@@ -84,21 +84,9 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
     Some(Resume::at_code(vm, &frame, target.code))
 }
 
-/// Enters a bound plain closure with no bound arguments without leaving `run_u32`.
-/// Returns the new frame's loop state, or `None` when the call must take the slow path.
-#[inline(never)]
-fn push_bound_fast(
-    vm: &mut Vm,
-    index: u32,
-    caller_base: usize,
-    a: u8,
-    argc: u8,
-    resume_pc: u32,
-) -> Option<Resume> {
+#[inline(always)]
+fn resolve_bound_target(vm: &mut Vm, index: u32) -> Option<(Target, Value)> {
     let data = vm.heap.closures.get_raw(index)?;
-    if data.upvalues.len() != BOUND_CELLS {
-        return None;
-    }
     let target_id = data.env?;
     let this = match data.home {
         Some(object) => Value::from_object(object),
@@ -113,8 +101,32 @@ fn push_bound_fast(
         return None;
     }
     let this = bound_this(vm, target.entry, this)?;
+    Some((target, this))
+}
+
+/// Enters a bound plain closure with no bound arguments without leaving `run_u32`.
+/// Bound-argument calls split out so zero-arg calls keep a minimal frame.
+#[inline(never)]
+fn push_bound_fast(
+    vm: &mut Vm,
+    index: u32,
+    caller_base: usize,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+) -> Option<Resume> {
+    let own = vm
+        .heap
+        .closures
+        .get_raw(index)?
+        .upvalues
+        .len()
+        .checked_sub(BOUND_CELLS)?;
+    if own > 0 {
+        return push_bound_args(vm, index, caller_base, a, argc, resume_pc, own);
+    }
+    let (target, this) = resolve_bound_target(vm, index)?;
     let base = caller_base + usize::from(a) + 1;
-    *vm.regs.get_mut(base)? = this;
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = resume_pc;
     }
@@ -123,6 +135,66 @@ fn push_bound_fast(
         ..Place::new(base, usize::from(argc))
     };
     let frame = push(vm, &target, place);
+    vm.regs[base] = this;
+    Some(Resume::at_code(vm, &frame, target.code))
+}
+
+/// Enters a bound plain closure with 1 or 2 bound arguments without leaving `run_u32`.
+/// Writes receiver and shifted arguments after `push` so `regs_limit` is respected.
+#[inline(never)]
+fn push_bound_args(
+    vm: &mut Vm,
+    index: u32,
+    caller_base: usize,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+    own: usize,
+) -> Option<Resume> {
+    if own > 2 {
+        return None;
+    }
+    let (b0, b1) = {
+        let upvalues = &vm.heap.closures.get_raw(index)?.upvalues;
+        let b0 = vm.heap.upvalues.get_raw(upvalues[BOUND_CELLS].raw())?.value;
+        let b1 = if own == 2 {
+            vm.heap
+                .upvalues
+                .get_raw(upvalues[BOUND_CELLS + 1].raw())?
+                .value
+        } else {
+            Value::UNDEFINED
+        };
+        (b0, b1)
+    };
+    let (target, this) = resolve_bound_target(vm, index)?;
+    let base = caller_base + usize::from(a) + 1;
+    let argc = usize::from(argc);
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.pc = resume_pc;
+    }
+    let place = Place {
+        ret_dst: u16::from(a),
+        ..Place::new(base, own + argc)
+    };
+    let frame = push(vm, &target, place);
+    vm.regs[base] = this;
+    let given = base + 1;
+    match argc {
+        0 => {}
+        1 => vm.regs[given + own] = vm.regs[given],
+        2 => {
+            let a0 = vm.regs[given];
+            let a1 = vm.regs[given + 1];
+            vm.regs[given + own] = a0;
+            vm.regs[given + own + 1] = a1;
+        }
+        _ => vm.regs.copy_within(given..given + argc, given + own),
+    }
+    vm.regs[given] = b0;
+    if own == 2 {
+        vm.regs[given + 1] = b1;
+    }
     Some(Resume::at_code(vm, &frame, target.code))
 }
 
@@ -637,6 +709,87 @@ mod tests {
         );
         engine.realm_mut().vm.chunks.note_eviction();
         assert_eq!(engine.eval_script("f(5)").expect("after eviction"), "6");
+    }
+
+    #[test]
+    fn bound_fast_path_with_bound_args() {
+        check(&[(
+            "(() => {
+                const box = { v: 100 };
+                function sloppy(a, b, c) {
+                    const self = this === globalThis ? 'g' : this === box ? 'box'
+                        : typeof this + ':' + this;
+                    return [self, a, b, c, arguments.length].map(String).join();
+                }
+                const strict = function (a, b, c) {
+                    'use strict';
+                    return [this === box ? 'box' : String(this), a, b, c, arguments.length]
+                        .map(String).join();
+                };
+                const b1Obj = sloppy.bind(box, 1);
+                const b1Null = sloppy.bind(null, 1);
+                const b1Prim = sloppy.bind('p', 1);
+                const s1Null = strict.bind(null, 1);
+                const s1Prim = strict.bind(5, 1);
+                const b2Obj = sloppy.bind(box, 1, 2);
+                const s2Undef = strict.bind(undefined, 1, 2);
+                const b3Obj = sloppy.bind(box, 1, 2, 3);
+                let out;
+                for (let i = 0; i < 4; i++) {
+                    out = [
+                        b1Obj(), b1Obj(2), b1Obj(2, 3), b1Obj(2, 3, 4),
+                        b1Null(2), b1Prim(2), s1Null(2), s1Prim(2),
+                        b2Obj(), b2Obj(3), b2Obj(3, 4), s2Undef(3), b3Obj(4),
+                    ].join('|');
+                }
+                function sum(a, b, c) { return this.v + a + b + c }
+                const s1 = sum.bind(box, 10);
+                const s2 = sum.bind(box, 10, 20);
+                function* gen() { for (let k = 1; k <= 4; k++) yield k; }
+                let parked = 0;
+                for (const x of gen()) parked += s1(x, 1) + s2(x);
+                return out + '|' + parked;
+            })()",
+            "box,1,undefined,undefined,1|box,1,2,undefined,2|box,1,2,3,3\
+            |box,1,2,3,4|g,1,2,undefined,2|object:p,1,2,undefined,2\
+            |null,1,2,undefined,2|5,1,2,undefined,2|box,1,2,undefined,2\
+            |box,1,2,3,3|box,1,2,3,4|undefined,1,2,3,3|box,1,2,3,4|984",
+        )]);
+
+        let list: Vec<String> = (0..300).map(|n| format!("v{n} = {n}")).collect();
+        let wide = format!(
+            "(() => {{ const b1 = (function (a, b) {{ return a + b }}).bind(null, 15); \
+             const b2 = (function (a, b, c) {{ return a + b + c }}).bind(null, 1, 20); \
+             function wide() {{ let {}; let r = ''; \
+             for (let i = 0; i < 3; i++) r = [b1(v299), b2(v299)].join(); \
+             return [r, v298, v299].join(); }} return wide(); }})()",
+            list.join(", ")
+        );
+        check(&[(&wide, "314,320,298,299")]);
+
+        let mut engine = crate::Engine::new().expect("engine");
+        let before_runs = crate::counters::total(crate::counters::Event::NestedRun);
+        let before_slow = crate::counters::total(crate::counters::Event::SlowCall);
+        let sum = engine
+            .eval_script(
+                "function add(a, b, c) { return this.base + a + b + c } \
+                 var f1 = add.bind({ base: 1 }, 2); \
+                 var f2 = add.bind({ base: 1 }, 2, 3); \
+                 let s = 0; for (let i = 0; i < 40; i++) s += f1(i, 1) + f2(i); s",
+            )
+            .expect("bound args loop");
+        assert_eq!(sum, "1960");
+        let runs = crate::counters::total(crate::counters::Event::NestedRun) - before_runs;
+        let slow = crate::counters::total(crate::counters::Event::SlowCall) - before_slow;
+        assert_eq!(runs, 1);
+        assert_eq!(slow, 0);
+        engine.realm_mut().vm.chunks.note_eviction();
+        assert_eq!(
+            engine
+                .eval_script("f1(5, 1) + f2(5)")
+                .expect("after eviction"),
+            "20"
+        );
     }
 
     #[test]
