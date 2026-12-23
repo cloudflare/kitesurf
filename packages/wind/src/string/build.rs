@@ -95,6 +95,29 @@ impl TextBuilder {
         }
     }
 
+    #[inline]
+    pub(crate) fn push_byte(&mut self, byte: u8) {
+        match &mut self.units {
+            Units::Latin1(out) => out.push(byte),
+            Units::Utf16(out) => out.push(u16::from(byte)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_latin1(&mut self, bytes: &[u8]) {
+        let Units::Latin1(out) = &mut self.units else {
+            self.push_text(Text::Latin1(bytes));
+            return;
+        };
+        if bytes.len() <= FEW {
+            for &byte in bytes {
+                out.push(byte);
+            }
+        } else {
+            out.extend_from_slice(bytes);
+        }
+    }
+
     pub(crate) fn push_string(&mut self, strings: &StringArena, id: StringId) {
         if let Some(text) = strings.text(id) {
             return self.push_text(text);

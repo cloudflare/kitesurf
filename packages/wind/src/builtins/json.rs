@@ -21,10 +21,7 @@ use crate::vm::{
     Vm, delete_property, get_element, get_own_property_desc, get_property, ops, own_enumerable_keys,
 };
 
-#[path = "json_scan.rs"]
-mod scan;
-
-const RAW_JSON_TAG: u32 = 0x4b53_6a01;
+pub(super) const RAW_JSON_TAG: u32 = 0x4b53_6a01;
 const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
 const REVOKED_PROXY: &str = "Cannot perform 'isArray' on a proxy that has been revoked";
 
@@ -57,11 +54,6 @@ fn is_array_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<
 fn is_raw_json(vm: &Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
     header.kind == ObjectKind::Ordinary && header.aux_u32 == RAW_JSON_TAG
-}
-
-fn is_boxed_wrapper(vm: &Vm, id: ObjectId) -> bool {
-    let header = vm.heap.header(id);
-    super::number::may_be_boxed(header) && (0x4b53_6201..=0x4b53_6205).contains(&header.aux_u32)
 }
 
 fn boxed_bigint(vm: &Vm, id: ObjectId) -> Option<Value> {
@@ -653,6 +645,13 @@ fn stringify_native(
     args: &[Value],
 ) -> R<Value> {
     let value = arg(args, 0);
+    if args.len() <= 1 {
+        match super::json_codec::json_stringify_direct(vm, value, "")? {
+            super::json_codec::DirectResult::Value(id) => return Ok(Value::from_string(id)),
+            super::json_codec::DirectResult::Omitted => return Ok(Value::UNDEFINED),
+            super::json_codec::DirectResult::Fallback => {}
+        }
+    }
     let replacer = arg(args, 1);
     let space = arg(args, 2);
     let gap = compute_gap(vm, host, space)?;
@@ -667,20 +666,14 @@ fn stringify_native(
         } else {
             (None, build_property_list(vm, host, replacer)?)
         };
-        let fast = replacer_fn.is_none()
-            && property_list.is_none()
-            && !scan::needs_full_serializer(vm, value)?;
-        if fast {
-            let space = if gap.is_empty() {
-                None
-            } else {
-                Some(gap.as_str())
-            };
-            let text = json_stringify_value(value, &vm.heap, &vm.atoms, space)?;
-            return Ok(match text {
-                Some(text) => sval(vm, &text),
-                None => Value::UNDEFINED,
-            });
+        if replacer_fn.is_none() && property_list.is_none() {
+            match super::json_codec::json_stringify_direct(vm, value, &gap)? {
+                super::json_codec::DirectResult::Value(id) => {
+                    return Ok(Value::from_string(id));
+                }
+                super::json_codec::DirectResult::Omitted => return Ok(Value::UNDEFINED),
+                super::json_codec::DirectResult::Fallback => {}
+            }
         }
         let object_proto = vm.intrinsics.object_proto;
         let root = fresh_object(

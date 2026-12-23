@@ -8,17 +8,36 @@
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
-use super::{Ctx, Serializer, is_callable, write_json_key, write_utf16_json};
+use super::stringify::{
+    FastError, Serializer, control_escape, has_own, is_exotic, is_latin1_key, write_json_key,
+    write_utf16_json,
+};
+use super::{Ctx, is_callable};
 use crate::atom::Atom;
-use crate::error::JsError;
 use crate::heap::{ElementsKind, Heap, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 
-/// The quoted keys and slots of the objects with one shape, or `None` when a key is an integer.
-type Layout = Option<Rc<[(Box<str>, u16)]>>;
-pub(super) type Layouts = FxHashMap<ShapeId, Layout>;
+pub(super) struct PlainLayout {
+    bytes: Box<[u8]>,
+    entries: Box<[(u32, u32, u16)]>,
+}
+
+#[derive(Clone)]
+pub(super) enum ShapePlan {
+    Fallback,
+    Indexed,
+    Plain(Rc<PlainLayout>),
+}
+
+pub(super) type Layouts = FxHashMap<ShapeId, ShapePlan>;
+
+enum ShapeWalk {
+    Inline(SmallVec<[(Atom, u16); 16]>),
+    Indexed,
+}
 
 impl Serializer<'_> {
     pub(super) fn write_plain_object(
@@ -27,112 +46,348 @@ impl Serializer<'_> {
         header: &ObjHeader,
         ctx: &Ctx<'_>,
         depth: usize,
-    ) -> Result<(), JsError> {
-        self.out.push('{');
+    ) -> Result<(), FastError> {
+        self.out.push_byte(b'{');
         let mut first = true;
-        if header.elements.is_none()
-            && header.shape != ShapeId::DICT
-            && let Some(layout) = self.layout(header.shape, ctx)
-        {
-            for (key, offset) in layout.iter() {
-                let value = read_plain_property(ctx.heap, id, header, *offset);
-                self.write_quoted_entry(key, value, ctx, depth, &mut first)?;
-            }
-            if !first {
-                self.newline_indent(depth);
-            }
-            self.out.push('}');
-            return Ok(());
-        }
-        if header.kind == ObjectKind::BoxedString {
-            self.write_characters(id, ctx, depth, &mut first);
-        }
-        let named = named_members(ctx.heap, id, header);
-        for (index, value) in indexed_members(ctx, header, &named) {
-            self.write_entry(&index.to_string(), value, ctx, depth, &mut first)?;
-        }
-        for (atom, value) in named {
-            if let Some(key) = ctx.atoms.resolve(atom)
-                && array_index(key).is_none()
-            {
-                self.write_entry(key, value, ctx, depth, &mut first)?;
+        if header.elements.is_none() && header.shape != ShapeId::DICT {
+            self.objects_seen = self.objects_seen.saturating_add(1);
+            if self.objects_seen < 4 {
+                match self.walk_shape_direct(header.shape, ctx)? {
+                    ShapeWalk::Inline(slots) => {
+                        self.write_inline_slots(id, header, ctx, depth, &mut first, &slots)?;
+                        self.finish_object(first, depth);
+                        return Ok(());
+                    }
+                    ShapeWalk::Indexed => {}
+                }
+            } else {
+                match self.shape_plan(header.shape, ctx) {
+                    ShapePlan::Fallback => return Err(FastError::Fallback),
+                    ShapePlan::Plain(layout) => {
+                        self.write_layout(id, header, ctx, depth, &mut first, &layout)?;
+                        self.finish_object(first, depth);
+                        return Ok(());
+                    }
+                    ShapePlan::Indexed => {}
+                }
             }
         }
+        self.write_indexed_object(id, header, ctx, depth, &mut first)?;
+        self.finish_object(first, depth);
+        Ok(())
+    }
+
+    fn finish_object(&mut self, first: bool, depth: usize) {
         if !first {
             self.newline_indent(depth);
         }
-        self.out.push('}');
-        Ok(())
+        self.out.push_byte(b'}');
     }
 
-    fn layout(&mut self, shape: ShapeId, ctx: &Ctx<'_>) -> Layout {
-        let build = || {
-            let mut layout = Vec::new();
-            for (atom, offset) in named_slots(ctx.heap, shape) {
-                let Some(key) = ctx.atoms.resolve(atom) else {
-                    continue;
-                };
-                if array_index(key).is_some() {
-                    return None;
-                }
-                layout.push((quoted_key(key), offset));
+    fn walk_shape_direct(&self, shape: ShapeId, ctx: &Ctx<'_>) -> Result<ShapeWalk, FastError> {
+        let slots = collect_shape_slots(ctx.heap, shape, self.mode.is_direct())?;
+        for &(atom, _) in &slots {
+            if let Some(key) = ctx.atoms.resolve(atom)
+                && array_index(key).is_some()
+            {
+                return Ok(ShapeWalk::Indexed);
             }
-            Some(layout.into())
-        };
-        self.layouts.entry(shape).or_insert_with(build).clone()
+        }
+        Ok(ShapeWalk::Inline(slots))
     }
 
-    fn write_entry(
+    fn shape_plan(&mut self, shape: ShapeId, ctx: &Ctx<'_>) -> ShapePlan {
+        if let Some(plan) = self.layouts.get(&shape) {
+            return plan.clone();
+        }
+        let plan = build_shape_plan(shape, ctx, self.mode.is_direct());
+        self.layouts.insert(shape, plan.clone());
+        plan
+    }
+
+    fn write_inline_slots(
         &mut self,
-        key: &str,
-        value: Value,
+        id: ObjectId,
+        header: &ObjHeader,
         ctx: &Ctx<'_>,
         depth: usize,
         first: &mut bool,
-    ) -> Result<(), JsError> {
-        self.write_quoted_entry(&quoted_key(key), value, ctx, depth, first)
-    }
-
-    fn write_quoted_entry(
-        &mut self,
-        key: &str,
-        value: Value,
-        ctx: &Ctx<'_>,
-        depth: usize,
-        first: &mut bool,
-    ) -> Result<(), JsError> {
-        if value.is_undefined() || value.is_symbol() {
-            return Ok(());
+        slots: &[(Atom, u16)],
+    ) -> Result<(), FastError> {
+        for &(atom, offset) in slots {
+            let value = read_plain_property(ctx.heap, id, header, offset);
+            if self.is_omitted_property(value, ctx)? {
+                continue;
+            }
+            let Some(key) = ctx.atoms.resolve(atom) else {
+                continue;
+            };
+            self.write_member_separator(*first, depth);
+            *first = false;
+            write_json_key(&mut self.out, key);
+            self.write_colon();
+            self.write_value(value, ctx, depth + 1)?;
         }
-        if let Some(id) = value.as_object()
-            && is_callable(&ctx.heap.header(id))
-        {
-            return Ok(());
-        }
-        self.write_quoted_key(key, depth, first);
-        self.write_value(value, ctx, depth + 1)?;
         Ok(())
     }
 
-    fn write_quoted_key(&mut self, key: &str, depth: usize, first: &mut bool) {
-        self.write_member_separator(*first, depth);
-        *first = false;
-        self.out.push_str(key);
-        if !self.gap.is_empty() {
-            self.out.push(' ');
+    fn write_layout(
+        &mut self,
+        id: ObjectId,
+        header: &ObjHeader,
+        ctx: &Ctx<'_>,
+        depth: usize,
+        first: &mut bool,
+        layout: &PlainLayout,
+    ) -> Result<(), FastError> {
+        for &(start, end, offset) in layout.entries.iter() {
+            let value = read_plain_property(ctx.heap, id, header, offset);
+            if self.is_omitted_property(value, ctx)? {
+                continue;
+            }
+            self.write_member_separator(*first, depth);
+            *first = false;
+            self.out
+                .push_latin1(&layout.bytes[start as usize..end as usize]);
+            if !self.gap.is_empty() {
+                self.out.push_byte(b' ');
+            }
+            self.write_value(value, ctx, depth + 1)?;
         }
+        Ok(())
     }
 
-    /// The characters of a boxed string become properties when something lists them. Nothing
-    /// can be stored here, because this only reads the heap.
+    fn write_indexed_object(
+        &mut self,
+        id: ObjectId,
+        header: &ObjHeader,
+        ctx: &Ctx<'_>,
+        depth: usize,
+        first: &mut bool,
+    ) -> Result<(), FastError> {
+        if header.kind == ObjectKind::BoxedString {
+            self.write_characters(id, ctx, depth, first);
+        }
+        let named = self.named_members(id, header, ctx)?;
+        let indexed = indexed_members(ctx, header, &named);
+        for (index, value) in indexed {
+            if self.is_omitted_property(value, ctx)? {
+                continue;
+            }
+            self.write_member_separator(*first, depth);
+            *first = false;
+            self.push_index_key(index);
+            self.write_colon();
+            self.write_value(value, ctx, depth + 1)?;
+        }
+        for (atom, value) in named {
+            let Some(key) = ctx.atoms.resolve(atom) else {
+                continue;
+            };
+            if array_index(key).is_some() || self.is_omitted_property(value, ctx)? {
+                continue;
+            }
+            self.write_member_separator(*first, depth);
+            *first = false;
+            write_json_key(&mut self.out, key);
+            self.write_colon();
+            self.write_value(value, ctx, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn push_index_key(&mut self, index: u32) {
+        let mut buffer = [0u8; 10];
+        let mut value = index;
+        let mut position = buffer.len();
+        loop {
+            position -= 1;
+            buffer[position] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        self.out.push_byte(b'"');
+        self.out.push_latin1(&buffer[position..]);
+        self.out.push_byte(b'"');
+    }
+
     fn write_characters(&mut self, id: ObjectId, ctx: &Ctx<'_>, depth: usize, first: &mut bool) {
         let text = ctx.heap.get_inline(id, 0).and_then(Value::as_string);
         let units = text.map_or_else(Vec::new, |text| ctx.heap.strings.code_units(text));
         for (index, &unit) in units.iter().enumerate() {
-            self.write_quoted_key(&quoted_key(&index.to_string()), depth, first);
+            self.write_member_separator(*first, depth);
+            *first = false;
+            self.push_index_key(index as u32);
+            self.write_colon();
             write_utf16_json(&mut self.out, &[unit]);
         }
     }
+
+    fn named_members(
+        &self,
+        id: ObjectId,
+        header: &ObjHeader,
+        ctx: &Ctx<'_>,
+    ) -> Result<Vec<(Atom, Value)>, FastError> {
+        let direct = self.mode.is_direct();
+        if header.shape == ShapeId::DICT {
+            let dict = ctx
+                .heap
+                .dict_of(header)
+                .and_then(|dict| ctx.heap.dicts.get_raw(dict.raw()));
+            let Some(dict) = dict else {
+                return Ok(Vec::new());
+            };
+            if direct && dict.contains_key(Atom::TO_JSON) {
+                return Err(FastError::Fallback);
+            }
+            let mut members = Vec::new();
+            for entry in dict.iter() {
+                if entry.atom.is_symbol() || !entry.flags.contains(PropertyFlags::ENUMERABLE) {
+                    continue;
+                }
+                if entry.flags.is_accessor() {
+                    if direct {
+                        return Err(FastError::Fallback);
+                    }
+                    continue;
+                }
+                members.push((entry.atom, entry.value));
+            }
+            return Ok(members);
+        }
+        let slots = collect_shape_slots(ctx.heap, header.shape, direct)?;
+        Ok(slots
+            .into_iter()
+            .map(|(atom, offset)| (atom, read_plain_property(ctx.heap, id, header, offset)))
+            .collect())
+    }
+
+    fn is_omitted_property(&mut self, value: Value, ctx: &Ctx<'_>) -> Result<bool, FastError> {
+        if value.is_undefined() || value.is_symbol() {
+            return Ok(true);
+        }
+        let Some(id) = value.as_object() else {
+            return Ok(false);
+        };
+        let header = ctx.heap.header(id);
+        if !is_callable(&header) {
+            return Ok(false);
+        }
+        if self.mode.is_direct()
+            && (is_exotic(&header)
+                || has_own(ctx.heap, &header, Atom::TO_JSON)
+                || !self.is_plain_proto(ctx.heap, header.proto))
+        {
+            return Err(FastError::Fallback);
+        }
+        Ok(true)
+    }
+}
+
+fn collect_shape_slots(
+    heap: &Heap,
+    shape: ShapeId,
+    direct: bool,
+) -> Result<SmallVec<[(Atom, u16); 16]>, FastError> {
+    let mut slots: SmallVec<[(Atom, u16); 16]> = SmallVec::new();
+    let mut cursor = shape;
+    while cursor.is_dynamic()
+        && let Some(data) = heap.shapes.shape(cursor)
+    {
+        let atom = data.last_atom();
+        let slot = data.last_slot();
+        cursor = data.parent().unwrap_or(ShapeId::EMPTY);
+        if direct && atom == Atom::TO_JSON {
+            return Err(FastError::Fallback);
+        }
+        if atom.is_symbol() || !slot.flags.contains(PropertyFlags::ENUMERABLE) {
+            continue;
+        }
+        if slot.flags.is_accessor() {
+            if direct {
+                return Err(FastError::Fallback);
+            }
+            continue;
+        }
+        slots.push((atom, slot.offset));
+    }
+    slots.reverse();
+    Ok(slots)
+}
+
+fn build_shape_plan(shape: ShapeId, ctx: &Ctx<'_>, direct: bool) -> ShapePlan {
+    let Ok(slots) = collect_shape_slots(ctx.heap, shape, direct) else {
+        return ShapePlan::Fallback;
+    };
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut entries: Vec<(u32, u32, u16)> = Vec::with_capacity(slots.len());
+    for (atom, offset) in slots {
+        let Some(key) = ctx.atoms.resolve(atom) else {
+            continue;
+        };
+        if array_index(key).is_some() || !is_latin1_key(key) {
+            return ShapePlan::Indexed;
+        }
+        let start = bytes.len() as u32;
+        push_key_latin1(&mut bytes, key);
+        let end = bytes.len() as u32;
+        entries.push((start, end, offset));
+    }
+    ShapePlan::Plain(Rc::new(PlainLayout {
+        bytes: bytes.into_boxed_slice(),
+        entries: entries.into_boxed_slice(),
+    }))
+}
+
+fn push_key_latin1(bytes: &mut Vec<u8>, key: &str) {
+    bytes.push(b'"');
+    if key.is_ascii() {
+        push_latin1_json_bytes(bytes, key.as_bytes());
+    } else {
+        for character in key.chars() {
+            push_key_byte(bytes, character as u8);
+        }
+    }
+    bytes.push(b'"');
+    bytes.push(b':');
+}
+
+fn push_latin1_json_bytes(bytes: &mut Vec<u8>, raw: &[u8]) {
+    let mut index = 0;
+    while index < raw.len() {
+        let run = super::scan_ascii_stop::<false>(&raw[index..]);
+        if run > 0 {
+            bytes.extend_from_slice(&raw[index..index + run]);
+            index += run;
+        }
+        if index >= raw.len() {
+            break;
+        }
+        push_key_byte(bytes, raw[index]);
+        index += 1;
+    }
+}
+
+fn push_key_byte(bytes: &mut Vec<u8>, byte: u8) {
+    match byte {
+        b'"' => bytes.extend_from_slice(b"\\\""),
+        b'\\' => bytes.extend_from_slice(b"\\\\"),
+        0..=0x1F => push_control_bytes(bytes, byte),
+        _ => bytes.push(byte),
+    }
+}
+
+fn push_control_bytes(bytes: &mut Vec<u8>, byte: u8) {
+    if let Some(escape) = control_escape(byte) {
+        bytes.extend_from_slice(escape);
+        return;
+    }
+    bytes.extend_from_slice(b"\\u00");
+    bytes.push(super::HEX[usize::from(byte >> 4)]);
+    bytes.push(super::HEX[usize::from(byte & 0x0F)]);
 }
 
 // A typed array keeps its elements outside the object, and dictionary arrays can hold elements
@@ -178,49 +433,6 @@ fn indexed_members(
     members.sort_by_key(|&(index, _)| index);
     members.dedup_by_key(|&mut (index, _)| index);
     members
-}
-
-fn is_written(flags: PropertyFlags) -> bool {
-    flags.contains(PropertyFlags::ENUMERABLE) && !flags.is_accessor()
-}
-
-fn quoted_key(key: &str) -> Box<str> {
-    let mut quoted = String::with_capacity(key.len() + 3);
-    write_json_key(&mut quoted, key);
-    quoted.push(':');
-    quoted.into()
-}
-
-fn named_members(heap: &Heap, id: ObjectId, header: &ObjHeader) -> Vec<(Atom, Value)> {
-    if header.shape == ShapeId::DICT {
-        let dict = heap
-            .dict_of(header)
-            .and_then(|dict| heap.dicts.get_raw(dict.raw()));
-        return dict.map_or_else(Vec::new, |dict| {
-            let entries = dict.iter().filter(|entry| is_written(entry.flags));
-            entries.map(|entry| (entry.atom, entry.value)).collect()
-        });
-    }
-    named_slots(heap, header.shape)
-        .into_iter()
-        .map(|(atom, offset)| (atom, read_plain_property(heap, id, header, offset)))
-        .collect()
-}
-
-fn named_slots(heap: &Heap, shape: ShapeId) -> Vec<(Atom, u16)> {
-    let mut slots = Vec::new();
-    let mut cursor = shape;
-    while cursor.is_dynamic()
-        && let Some(shape) = heap.shapes.shape(cursor)
-    {
-        let slot = shape.last_slot();
-        if is_written(slot.flags) {
-            slots.push((shape.last_atom(), slot.offset));
-        }
-        cursor = shape.parent().unwrap_or(ShapeId::EMPTY);
-    }
-    slots.reverse();
-    slots
 }
 
 pub(crate) fn read_plain_property(
@@ -298,6 +510,95 @@ mod tests {
                  var bad = 0; others.forEach((o, i) => { \
                    for (var j = 0; j < 14; j++) if (o['p' + j] !== i * 100 + j) bad++; }); bad",
                 "0",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn direct_stringify_falls_back_for_to_json_on_objects_functions_prototypes_and_bigint() {
+        check(&[
+            (
+                "var o = {a: 1}; Object.defineProperty(o, 'toJSON', {value() { return 2; }}); JSON.stringify(o)",
+                "2",
+            ),
+            ("var a = [1]; a.toJSON = () => 3; JSON.stringify(a)", "3"),
+            ("var f = () => {}; f.toJSON = () => 4; JSON.stringify({f})", r#"{"f":4}"#),
+            (
+                "Function.prototype.toJSON = () => 5; var r = JSON.stringify({f: () => {}}); delete Function.prototype.toJSON; r",
+                r#"{"f":5}"#,
+            ),
+            (
+                "Object.prototype.toJSON = () => 6; var r1 = JSON.stringify({a: 1}); delete Object.prototype.toJSON; var r2 = JSON.stringify({a: 1}); r1 + '|' + r2",
+                r#"6|{"a":1}"#,
+            ),
+            (
+                "Object.defineProperty(Array.prototype, 'toJSON', {get() { return () => 7; }, configurable: true}); var r = JSON.stringify([1, 2]); delete Array.prototype.toJSON; r",
+                "7",
+            ),
+            (
+                "BigInt.prototype.toJSON = function() { return this.toString(); }; var r = JSON.stringify({a: 1n}); delete BigInt.prototype.toJSON; r",
+                r#"{"a":"1"}"#,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn direct_stringify_falls_back_for_getters_proxies_wrappers_and_array_holes() {
+        check(&[
+            (
+                "var o = {a: 1, get b() { this.c = 2; return 3; }}; JSON.stringify(o) + '|' + o.c",
+                r#"{"a":1,"b":3}|2"#,
+            ),
+            (
+                "var s = Symbol('s'); var o = {a: 1}; Object.defineProperty(o, 'h', {get() { throw 1; }, enumerable: false}); Object.defineProperty(o, s, {get() { throw 2; }, enumerable: true}); JSON.stringify(o)",
+                r#"{"a":1}"#,
+            ),
+            (
+                "JSON.stringify(new Proxy({a: 1}, {get() { return 9; }}))",
+                r#"{"a":9}"#,
+            ),
+            (
+                "var p = new Proxy({}, {get(t, k) { return k === 'toJSON' ? () => 8 : t[k]; }}); JSON.stringify(Object.create(p))",
+                "8",
+            ),
+            (
+                "Array.prototype[1] = 7; var r = JSON.stringify([1, , 3]); delete Array.prototype[1]; r",
+                "[1,7,3]",
+            ),
+            (
+                "JSON.stringify({n: new Number(2), s: new String('hi'), b: new Boolean(false)})",
+                r#"{"n":2,"s":"hi","b":false}"#,
+            ),
+            ("JSON.stringify({f: new Proxy(() => {}, {})})", "{}"),
+        ]);
+    }
+
+    #[test]
+    fn direct_stringify_handles_cycles_latin1_surrogates_and_repeated_shapes() {
+        check(&[
+            (
+                "var o = {}; o.self = o; o.toJSON = () => 'ok'; JSON.stringify(o)",
+                r#""ok""#,
+            ),
+            (
+                "var a = []; for (var i = 0; i < 10; i++) a.push({k: 'caf\\u00e9', u: '\\u2603', p: '\\ud83d\\ude00', l: '\\ud800'}); JSON.stringify(a[9])",
+                "{\"k\":\"caf\u{e9}\",\"u\":\"\u{2603}\",\"p\":\"\u{1f600}\",\"l\":\"\\ud800\"}",
+            ),
+            (
+                "JSON.stringify([-2147483648, -0, NaN, Infinity, -Infinity])",
+                "[-2147483648,0,null,null,null]",
+            ),
+            (
+                "JSON.stringify({a: 1}, null, '\\u00e9')",
+                "{\n\u{e9}\"a\": 1\n}",
+            ),
+            (
+                r#"var a = []; for (var i = 0; i < 8; i++) a.push(JSON.parse('{"__proto__":{"x":1},"b":2}')); JSON.stringify(a[7])"#,
+                r#"{"__proto__":{"x":1},"b":2}"#,
+            ),
+            (
+                "var a = []; for (var i = 0; i < 8; i++) a.push({b: i, 2: i, 0: i}); JSON.stringify(a[7])",
+                r#"{"0":7,"2":7,"b":7}"#,
             ),
         ]);
     }
