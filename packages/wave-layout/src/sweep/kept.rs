@@ -12,8 +12,6 @@ use super::walk::Records;
 
 /// The width part of a block record key, as `walk.rs` and `nested.rs` build it.
 const KEY_WIDTH: u64 = 0x9E37_79B9_7F4A_7C15;
-/// Turn the width range test off, for the negative control of the probe.
-const CHECK_WIDTHS: bool = true;
 /// Old paragraphs to try from the cursor before the index.
 const AHEAD: u32 = 4;
 
@@ -88,17 +86,15 @@ impl Kept {
         if old.first != ask.first || old.lines == 0 || old.height <= 0.0 {
             return false;
         }
-        if CHECK_WIDTHS {
-            let [lo, hi] = old.widths;
-            let inside = ask.width >= lo
-                && if lo == hi {
-                    ask.width == lo
-                } else {
-                    ask.width < hi
-                };
-            if !inside {
-                return false;
-            }
+        let [lo, hi] = old.widths;
+        let inside = ask.width >= lo
+            && if lo == hi {
+                ask.width == lo
+            } else {
+                ask.width < hi
+            };
+        if !inside {
+            return false;
         }
         if ask.marks.is_some_and(|marks| marks.any(old.block)) {
             return false;
