@@ -528,6 +528,8 @@ fn table_layout_space(
     out.orthogonal = false;
     out.ignore_preferred_inline = false;
     out.annotation_space = 0.0;
+    out.trim_start = false;
+    out.trim_end = false;
     out.available = LogicalSize {
         inline: ai,
         block: ab,
@@ -672,6 +674,8 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         child.ignore_preferred_inline = false;
         child.empties_scrollers = false;
         child.annotation_space = 0.0;
+        child.trim_start = false;
+        child.trim_end = false;
         let node = self.boxes.get(id);
         let style = style_of(self.boxes, id);
         self.refer_padding(style, &mut child, content);
@@ -817,6 +821,8 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         child.used_block = use_block.then_some(block);
         child.is_new_bfc = true;
         child.annotation_space = 0.0;
+        child.trim_start = false;
+        child.trim_end = false;
         self.refer_padding(style, &mut child, inline);
         child
     }

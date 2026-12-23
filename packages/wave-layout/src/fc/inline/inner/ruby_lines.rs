@@ -112,6 +112,8 @@ fn lay_out_again(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, at: usize, star
     column.used_block = None;
     column.definite_block = false;
     column.annotation_space = 0.0;
+    column.trim_start = false;
+    column.trim_end = false;
     let fragment = ctx.layout_child(id, &column, &mut ExclusionSpace::new());
     // A lookup of a box in the base would still find it where it was first.
     ctx.fragments.drop_subtree(before);

@@ -720,8 +720,24 @@ mod inner {
             Some(trial) if trial.box_id == box_id => Some(trial.height).filter(|height| height.is_finite()),
             _ => explicit_content,
         };
+        let doc = ctx.doc;
+        let (mut ask_start, mut ask_end) = crate::fc::text_box::asks(style, space);
+        if crate::fc::text_box::ignores(ctx, box_id) {
+            ask_start = false;
+            ask_end = false;
+        }
+        let start_receiver = ask_start
+            .then(|| crate::fc::text_box::receiver(ctx.boxes, doc, box_id, false))
+            .flatten();
+        let end_receiver = ask_end
+            .then(|| crate::fc::text_box::receiver(ctx.boxes, doc, box_id, true))
+            .flatten();
         let mut walker = Walker {
             marker: ctx.line_marker(box_id),
+            trim_start: ask_start,
+            trim_end: ask_end,
+            start_receiver,
+            end_receiver,
             ctx, exclusions, space, content_inline: layout_inline, content_phys: provisional_phys,
             span_inline: multicol_spec.map(|_| content_inline).or(space.span_inline.filter(|_| !establishes && !style.is_fixed_cb())),
             definite_content_block: percent_content.or(look_through).or(html_fill_content), child_pct_block,
@@ -944,7 +960,7 @@ mod inner {
         }
         let is_resumable = !vertical && multicol_spec.is_none() && rendered_legend.is_none() && align_shift == 0.0
             && exclusions.is_empty();
-        if is_resumable {
+        if is_resumable && !ask_end {
             ctx.keep_flow(box_id, fragment_id, space, flow_ends);
         }
         ctx.last_block_is_solid = has_solid_child;
@@ -999,6 +1015,10 @@ mod inner {
 
     struct Walker<'a, 'b> {
         marker: Option<BoxId>,
+        trim_start: bool,
+        trim_end: bool,
+        start_receiver: Option<BoxId>,
+        end_receiver: Option<BoxId>,
         ctx: &'a mut LayoutCtx<'b>, exclusions: &'a mut ExclusionSpace, space: &'a ConstraintSpace,
         content_inline: f32, content_phys: PhysicalSize, span_inline: Option<f32>, definite_content_block: Option<f32>, child_pct_block: Option<f32>,
         multicol_block: Option<f32>,
@@ -1101,6 +1121,35 @@ mod inner {
             }
             if matches!(style.float, FloatSide::Left | FloatSide::Right) { self.layout_float(child, style); return; }
             self.layout_in_flow(child, style, node.kind);
+            if self.start_receiver == Some(child) && node.kind == BoxKind::AnonymousBlock {
+                self.raise_leading_floats(child);
+            }
+        }
+
+        /// Move the floats before the first line up with that line when its start is trimmed. The
+        /// room they take from the lines stays where it was.
+        #[inline(never)]
+        fn raise_leading_floats(&mut self, holder: BoxId) {
+            let mut floats = Vec::new();
+            let mut trim = None;
+            for id in self.ctx.fragments.children(self.container_frag) {
+                let Some(fragment) = self.ctx.fragments.get(id) else { continue };
+                if fragment.box_id == holder {
+                    trim = crate::fc::text_box::start_trim_of(self.ctx, id, self.mode);
+                    break;
+                }
+                if fragment.is_float() { floats.push(id); }
+            }
+            let Some(trim) = trim.filter(|trim| *trim != 0.0) else { return };
+            let (dx, dy) = physical_shift(-trim, self.mode);
+            for id in floats {
+                let Some(margin) = self.ctx.fragments.get(id).map(|f| f.margin(self.ctx.fragments)) else { continue };
+                if let Some(fragment) = self.ctx.fragments.get_mut(id) {
+                    fragment.border_rect.x += dx;
+                    fragment.border_rect.y += dy;
+                }
+                self.include_child(id, margin, (0.0, 0.0));
+            }
         }
 
         #[inline(never)]
@@ -1200,6 +1249,8 @@ mod inner {
             space.subgrid_gaps = None;
             space.fragmentainer_block_size = None;
             space.annotation_space = 0.0;
+            space.trim_start = false;
+            space.trim_end = false;
             // Columns are cut from one long strip, and vertical text runs sideways, so the block
             // position says nothing about how far down it shows. Keep all of it if the box is near.
             let is_moved = self.span_inline.is_some() || self.mode.is_vertical();
@@ -1546,6 +1597,8 @@ mod inner {
             if mirrored {
                 self.mirror_child_space(child, style, &mut space, &edges);
             }
+            space.trim_start = self.start_receiver == Some(child);
+            space.trim_end = self.end_receiver == Some(child);
             InFlowPlan { edges, space, top_strut, avoid_floats, child_bfc, floats_before, mirrored }
         }
 
@@ -1897,7 +1950,19 @@ mod inner {
             let Some(marker) = self.marker else { return };
             if self.collapse_top_open { self.collapsed_top.combine(std::mem::take(&mut self.pending)); }
             let margin = if self.collapse_bottom_allowed { 0.0 } else { self.pending.sum() };
-            self.cursor = self.cursor.max(self.ctx.marker_line_size(marker) - margin);
+            let mut size = self.ctx.marker_line_size(marker);
+            if self.trim_start || self.trim_end {
+                let boxes = self.ctx.boxes;
+                let style = boxes.get(marker).and_then(|node| node.parent)
+                    .and_then(|parent| boxes.style(parent));
+                if let Some(style) = style {
+                    let (start, end) = crate::fc::text_box::marker_line_trims(
+                        self.ctx, marker, style, self.trim_start, self.trim_end,
+                    );
+                    size -= start + end;
+                }
+            }
+            self.cursor = self.cursor.max(size - margin);
         }
 
         fn update_baselines(&mut self, fragment_id: FragmentId, block_offset: f32) {

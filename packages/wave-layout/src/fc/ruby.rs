@@ -461,6 +461,8 @@ fn part_space(space: &ConstraintSpace, inline: f32) -> ConstraintSpace {
     space.used_block = None;
     space.definite_block = false;
     space.annotation_space = 0.0;
+    space.trim_start = false;
+    space.trim_end = false;
     space.ruby_extra = 0.0;
     space.ruby_grows = (false, false);
     // The parts are placed by their glyphs, so far from the screen they keep them as well.

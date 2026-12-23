@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -36,7 +37,7 @@ use style::values::computed::{
     Margin, MaxSize, NonNegativeLengthOrNumber, Overflow as StyloOverflow,
     OverflowWrap as StyloOverflowWrap, Perspective, PointerEvents, PositionProperty, Rotate, Scale,
     Size, TableLayout as StyloTableLayout, TextAlign as StyloTextAlign, TextAlignLast,
-    TextTransform, TextOrientation as StyloTextOrientation, TextWrapMode,
+    TextBoxEdge, TextBoxTrim, TextTransform, TextOrientation as StyloTextOrientation, TextWrapMode,
     TextSpacingTrim as StyloTextSpacingTrim, TextWrapStyle as StyloTextWrapStyle,
     TrackList as StyloTrackList, TransformOperation, Translate, Visibility, WhiteSpaceCollapse,
     WillChange, WordBreak as StyloWordBreak, WritingModeProperty, ZIndex,
@@ -58,7 +59,7 @@ use style::values::specified::position::{
     PositionAnchorKeyword, PositionAreaKeyword, PositionAreaTrack,
 };
 use style::values::DashedIdent;
-use style::values::specified::text::TextOverflowSide;
+use style::values::specified::text::{TextEdge, TextEdgeKeyword, TextOverflowSide};
 use style::values::CustomIdent;
 use style::OwnedSlice;
 use style::values::specified::box_::{DisplayInside, DisplayOutside, WillChangeBits};
@@ -112,6 +113,8 @@ simple_enums! {
     #[doc = "CSS `ruby-overhang` value."] RubyOverhang default Auto { Auto, Spaces, None };
     #[doc = "CSS `text-wrap-style` value."] TextWrapStyle default Auto { Auto, Balance, Pretty };
     #[doc = "The lines that `text-indent` applies to."] IndentedLines default First { First, EachFirst, Hanging, HangingEachFirst };
+    #[doc = "Over edge metric for `text-box-edge`."] OverEdge default Text { Text, Cap, Ex };
+    #[doc = "Under edge metric for `text-box-edge`."] UnderEdge default Text { Text, Alphabetic };
 }
 
 impl IndentedLines {
@@ -138,6 +141,61 @@ impl IndentedLines {
 impl BreakValue {
     pub(crate) fn is_forced_in_columns(self) -> bool {
         matches!(self, Self::Always | Self::Page | Self::Column)
+    }
+}
+
+/// `text-box-trim` flags and the `text-box-edge` metrics of a box, in one byte.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct TextBox(u8);
+
+impl TextBox {
+    const TRIM_START: u8 = 1;
+    const TRIM_END: u8 = 1 << 1;
+    const CAP: u8 = 1 << 2;
+    const EX: u8 = 1 << 3;
+    const ALPHABETIC: u8 = 1 << 4;
+
+    pub fn new(trim_start: bool, trim_end: bool, over: OverEdge, under: UnderEdge) -> Self {
+        let over = match over {
+            OverEdge::Text => 0,
+            OverEdge::Cap => Self::CAP,
+            OverEdge::Ex => Self::EX,
+        };
+        let under = match under {
+            UnderEdge::Text => 0,
+            UnderEdge::Alphabetic => Self::ALPHABETIC,
+        };
+        Self(u8::from(trim_start) | (u8::from(trim_end) << 1) | over | under)
+    }
+
+    pub fn trim_start(self) -> bool {
+        self.0 & Self::TRIM_START != 0
+    }
+
+    pub fn trim_end(self) -> bool {
+        self.0 & Self::TRIM_END != 0
+    }
+
+    pub fn over(self) -> OverEdge {
+        match self.0 & (Self::CAP | Self::EX) {
+            Self::CAP => OverEdge::Cap,
+            Self::EX => OverEdge::Ex,
+            _ => OverEdge::Text,
+        }
+    }
+
+    pub fn under(self) -> UnderEdge {
+        if self.0 & Self::ALPHABETIC != 0 {
+            UnderEdge::Alphabetic
+        } else {
+            UnderEdge::Text
+        }
+    }
+
+    /// The same edges without the trim flags, for a derived box.
+    #[inline]
+    pub fn without_trim(self) -> Self {
+        Self(self.0 & !(Self::TRIM_START | Self::TRIM_END))
     }
 }
 
@@ -874,7 +932,8 @@ pub struct BoxStyle {
     pub ruby_align: RubyAlign,
     pub ruby_overhang: RubyOverhang,
     pub rare: Option<Arc<RareBoxStyle>>,
-    pub line_clamp: Option<u32>,
+    pub line_clamp: Option<NonZeroU32>,
+    pub text_box: TextBox,
     pub break_before: BreakValue,
     pub break_after: BreakValue,
     pub break_inside: BreakValue,
@@ -968,6 +1027,7 @@ impl Default for BoxStyle {
             ruby_overhang: RubyOverhang::Auto,
             rare: None,
             line_clamp: None,
+            text_box: TextBox::default(),
             break_before: BreakValue::Auto,
             break_after: BreakValue::Auto,
             break_inside: BreakValue::Auto,
@@ -1726,7 +1786,8 @@ impl BoxStyle {
             }
             None => h.u8(0),
         }
-        h.opt_u32(self.line_clamp);
+        h.opt_u32(self.line_clamp.map(NonZeroU32::get));
+        h.hash(&self.text_box);
         h.hash(&self.break_before);
         h.hash(&self.break_after);
         h.hash(&self.break_inside);
@@ -1812,6 +1873,7 @@ impl BoxStyle {
             ruby_align: parent.ruby_align,
             ruby_overhang: parent.ruby_overhang,
             flags: parent.flags & INHERITED_TEXT_TRANSFORM_FLAGS,
+            text_box: parent.text_box.without_trim(),
             ..BoxStyle::default()
         }
     }
@@ -2975,7 +3037,11 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             style::values::computed::RubyAlign::SpaceAround => RubyAlign::SpaceAround,
         },
         rare,
-        line_clamp: line_clamp(&clamp),
+        // Other boxes than a vertical `-webkit-box` show all their lines.
+        line_clamp: line_clamp(&clamp).filter(|_| {
+            cv.flags.contains(style::computed_value_flags::ComputedValueFlags::IS_WEBKIT_LINE_CLAMP_CONTEXT)
+        }),
+        text_box: text_box_value(cv.get_text().text_box_trim, text.text_box_edge),
         break_before: break_between(box_style.break_before),
         break_after: break_between(box_style.break_after),
         break_inside: break_within(box_style.break_inside),
@@ -4697,6 +4763,34 @@ fn track_breadth(value: &TrackBreadth<LengthPercentage>) -> TrackSize {
 
 map_fn!(grid_line(value: &StyloGridLine) -> GridLine; _ if value.is_auto() => GridLine::Auto, _ if value.is_span => GridLine::Span(value.line_num.clamp(0, u16::MAX as i32) as u16), _ if value.line_num != 0 => GridLine::Line(value.line_num.clamp(i16::MIN as i32, i16::MAX as i32) as i16), _ => GridLine::Auto);
 
+fn text_box_value(trim: TextBoxTrim, edge: TextBoxEdge) -> TextBox {
+    let (over, under) = match edge {
+        TextBoxEdge::Auto => (OverEdge::Text, UnderEdge::Text),
+        TextBoxEdge::TextEdge(TextEdge { over, under }) => (over_edge(over), under_edge(under)),
+    };
+    TextBox::new(
+        trim.contains(TextBoxTrim::TRIM_START),
+        trim.contains(TextBoxTrim::TRIM_END),
+        over,
+        under,
+    )
+}
+
+fn over_edge(value: TextEdgeKeyword) -> OverEdge {
+    match value {
+        TextEdgeKeyword::Cap => OverEdge::Cap,
+        TextEdgeKeyword::Ex => OverEdge::Ex,
+        _ => OverEdge::Text,
+    }
+}
+
+fn under_edge(value: TextEdgeKeyword) -> UnderEdge {
+    match value {
+        TextEdgeKeyword::Alphabetic => UnderEdge::Alphabetic,
+        _ => UnderEdge::Text,
+    }
+}
+
 fn text_align_last(value: TextAlignLast) -> Option<TextAlign> {
     match value {
         TextAlignLast::Start => Some(TextAlign::Start),
@@ -4730,7 +4824,7 @@ fn white_space_mode(collapse: WhiteSpaceCollapse, wrap: TextWrapMode) -> WhiteSp
     }
 }
 
-map_fn!(line_clamp(value: &LineClamp) -> Option<u32>; _ => value.max_lines.lines_value().map(|lines| lines.0.max(1) as u32));
+map_fn!(line_clamp(value: &LineClamp) -> Option<NonZeroU32>; _ => value.max_lines.lines_value().and_then(|lines| NonZeroU32::new(lines.0.max(1) as u32)));
 
 #[cfg(test)]
 mod tests {

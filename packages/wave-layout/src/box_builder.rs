@@ -219,6 +219,7 @@ impl Builder<'_> {
         cloned.position = PositionKind::Static;
         cloned.float = FloatSide::None;
         cloned.vertical_align = VerticalAlign::Baseline;
+        cloned.text_box = cloned.text_box.without_trim();
         cloned.rare = None;
         cloned.margin = [LengthPctAuto::Px(0.0); 4];
         cloned.padding = [LengthPct::Px(0.0); 4];
@@ -376,6 +377,7 @@ impl Builder<'_> {
         plain.display = DisplayMode::Inline;
         plain.position = PositionKind::Static;
         plain.float = FloatSide::None;
+        plain.text_box = plain.text_box.without_trim();
         self.tree.push_style(plain)
     }
 
@@ -1322,6 +1324,7 @@ impl Builder<'_> {
         }
         let mut cloned = self.tree.style_by_id(style_id).clone();
         cloned.display = DisplayMode::Inline;
+        cloned.text_box = cloned.text_box.without_trim();
         let sid = self.tree.push_style(cloned);
         if let Some(node) = self.tree.get_mut(child) {
             node.style_id = sid;
@@ -2565,6 +2568,7 @@ pub(crate) fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> Styl
     cloned.position = PositionKind::Static;
     cloned.float = FloatSide::None;
     cloned.vertical_align = VerticalAlign::Baseline;
+    cloned.text_box = cloned.text_box.without_trim();
     cloned.rare = None;
     cloned.margin = [LengthPctAuto::Px(0.0); 4];
     cloned.padding = [LengthPct::Px(0.0); 4];

@@ -138,6 +138,7 @@ mod table_presentational_hints;
 mod table_row_extra;
 mod table_row_rect;
 mod table_valign_and_percent;
+mod text_box_trim;
 mod text_edits;
 mod text_field_size;
 mod text_layout_rules;

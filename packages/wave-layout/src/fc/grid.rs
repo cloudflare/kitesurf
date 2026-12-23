@@ -783,6 +783,8 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     item_space.orthogonal = false;
     item_space.ignore_preferred_inline = false;
     item_space.annotation_space = 0.0;
+    item_space.trim_start = false;
+    item_space.trim_end = false;
     let (mut items, mut oof) = collect(
         ctx,
         id,
@@ -1983,6 +1985,8 @@ fn probe_orthogonal_item(
     cs.writing_mode = s.writing_mode;
     cs.direction = s.direction;
     cs.annotation_space = 0.0;
+    cs.trim_start = false;
+    cs.trim_end = false;
     cs.available = LogicalSize {
         inline,
         block: block_available,
@@ -2017,6 +2021,8 @@ fn probe_orthogonal_block(
     cs.writing_mode = s.writing_mode;
     cs.direction = s.direction;
     cs.annotation_space = 0.0;
+    cs.trim_start = false;
+    cs.trim_end = false;
     cs.available = LogicalSize {
         inline,
         block: space.available.block.max(0.0),
@@ -2158,6 +2164,8 @@ fn contribution(
         measure_space.orthogonal = false;
         measure_space.ignore_preferred_inline = false;
         measure_space.annotation_space = 0.0;
+        measure_space.trim_start = false;
+        measure_space.trim_end = false;
         let meta = crate::fc::replaced_oof::metadata_in(ctx, id, &measure_space);
         let size = crate::fc::replaced_oof::natural_size_in(s, &meta, &measure_space);
         let logical_size = PhysicalSize {
@@ -2228,6 +2236,8 @@ fn contribution(
         measure_space.pct_block = block_basis;
     }
     measure_space.annotation_space = 0.0;
+    measure_space.trim_start = false;
+    measure_space.trim_end = false;
     let stretched = block_basis.filter(|_| {
         s.writing_mode.is_vertical() == mode.is_vertical()
             && axis_value(s, mode, Axis::Rows).is_auto()
@@ -4271,6 +4281,8 @@ fn trial_space(
     cs.writing_mode = style.writing_mode;
     cs.direction = style.direction;
     cs.annotation_space = 0.0;
+    cs.trim_start = false;
+    cs.trim_end = false;
     cs.available = LogicalSize {
         inline: wi,
         block: 0.0,
@@ -4529,6 +4541,8 @@ fn measure_auto_row_heights(
             && ratio.is_none()
             && !aligned
             && space.annotation_space == 0.0
+            && !space.trim_start
+            && !space.trim_end
             && !replaced
             && !known_reject;
         // The limit leaves items without a height. A trial that may stay has to come out as in
@@ -5063,7 +5077,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let has_other_edges = i.extra_b != 0.0 || margin_extra_b != [0.0, 0.0];
     let is_subgrid = sub_c.is_some() || sub_r.is_some();
     let keeps_height = auto_b
-        && !(has_other_edges || is_subgrid || ratio.is_some() || parent.annotation_space != 0.0)
+        && !(has_other_edges || is_subgrid || ratio.is_some() || parent.annotation_space != 0.0 || parent.trim_start || parent.trim_end)
         && i.tried.is_some_and(|tried| {
             (tried.area_inline, tried.inline) == (ai, wi)
                 && (!stretched_block
@@ -5074,6 +5088,8 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let mut cs = parent.clone();
     cs.writing_mode = s.writing_mode;
     cs.direction = s.direction;
+    cs.trim_start = false;
+    cs.trim_end = false;
     if orthogonal {
         cs.available = LogicalSize {
             inline: hb,

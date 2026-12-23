@@ -92,6 +92,8 @@ fn measure_space(
     child.available.inline = available_inline;
     child.orthogonal = false;
     child.ignore_preferred_inline = false;
+    child.trim_start = false;
+    child.trim_end = false;
     child
 }
 
@@ -129,6 +131,8 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         child_space.pct_inline = None;
         child_space.orthogonal = false;
         child_space.ignore_preferred_inline = false;
+        child_space.trim_start = false;
+        child_space.trim_end = false;
         let stretched = if is_row {
             let cross_pb = block_sides.map(|side| pad[side] + border[side]).iter().sum();
             let cross_margin = block_sides.map(|side| resolve_len(s.margin[side], Some(basis)));
@@ -1483,7 +1487,7 @@ mod helpers {
             writing_mode: mode, direction: dir, available: LogicalSize { inline, block }, pct_inline: Some(cfg.content_inline.max(0.0)),
             pct_block: block_known.then_some(block), fixed_inline: Some(inline), fixed_block: block_known.then_some(block),
             used_inline: Some(inline), used_block: block_known.then_some(block),
-            is_new_bfc: true, definite_block: false, stretch_collapses: (false, false), quirk_pct_block: false, orthogonal: false, ignore_preferred_inline: false, annotation_space: 0.0, subgrid_cols: None, subgrid_rows: None, subgrid_gaps: None, ..cfg.space.clone()
+            is_new_bfc: true, definite_block: false, stretch_collapses: (false, false), quirk_pct_block: false, orthogonal: false, ignore_preferred_inline: false, annotation_space: 0.0, trim_start: false, trim_end: false, subgrid_cols: None, subgrid_rows: None, subgrid_gaps: None, ..cfg.space.clone()
         }
     }
     pub(super) fn item_child_space(ctx: &Ctx<'_>, cfg: &Cfg<'_>, box_id: BoxId, inline: f32, block: f32, block_known: bool) -> ConstraintSpace {
@@ -1513,6 +1517,8 @@ mod helpers {
         cs.is_new_bfc = true;
         cs.orthogonal = false;
         cs.ignore_preferred_inline = false;
+        cs.trim_start = false;
+        cs.trim_end = false;
         ctx.probe(child, &cs).size
     }
     pub(super) fn probe_border_height(ctx: &mut Ctx<'_>, child: BoxId, cs: &ConstraintSpace) -> f32 {

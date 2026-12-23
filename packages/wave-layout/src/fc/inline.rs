@@ -604,6 +604,8 @@ struct PlanInput<'a> {
     holds_annotations: bool,
     /// Items at which the lines have to end, by line, or none to fill each line.
     line_ends: &'a [usize],
+    trim_start: bool,
+    trim_end: bool,
 }
 struct LineRenderInput<'a> {
     plan: Plan,
@@ -1087,6 +1089,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                 track_ruby: false,
                 holds_annotations: false,
                 line_ends: &[],
+                trim_start: false,
+                trim_end: false,
             },
             &mut s.alignment,
             &mut s.floats,
@@ -1174,6 +1178,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             atom_space.replaced_block = None;
         }
         atom_space.annotation_space = 0.0;
+        atom_space.trim_start = false;
+        atom_space.trim_end = false;
         if let Some(ruby) = &ruby {
             atom_space.tab_origin = ruby.tab_origin;
             atom_space.ruby_keeps_space = ruby.ruby_keeps_space;
@@ -1276,6 +1282,13 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     });
     let exclusion_block_origin = if establishes_bfc { 0.0 } else { space.fragmentainer_offset + edges.logical.block_start };
     let exclusion_inline_origin = if establishes_bfc { 0.0 } else { space.bfc_inline_offset + edges.logical.inline_start };
+    let (mut trim_start, mut trim_end) = crate::fc::text_box::asks(style, space);
+    if crate::fc::text_box::ignores(ctx, box_id)
+        || crate::fc::text_box::placeholder_line(ctx.boxes, box_id)
+    {
+        trim_start = false;
+        trim_end = false;
+    }
     let plan_input = PlanInput {
         items: &s.items,
         parts_pool: &s.parts_pool,
@@ -1295,6 +1308,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         track_ruby: ctx.boxes.has_ruby(),
         holds_annotations: space.fragmentainer_block_size.is_some() || space.span_inline.is_some(),
         line_ends: &[],
+        trim_start,
+        trim_end,
     };
     let mut cleared_block = make_plans(
         plan_input,
@@ -1317,9 +1332,35 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     if clamp(&mut s.plans, style.line_clamp) {
         cleared_block = 0.0;
     }
-    let marker_block = make_room_for_marker(ctx, box_id, &mut s, style, strut_quirks);
+    let mut end_trim = 0.0;
+    if trim_end {
+        if let Some((index, plan)) = s.plans.iter().enumerate().rev()
+            .find(|(_, plan)| plan.visible && !plan.hidden)
+        {
+            let is_first = s.plans[..index].iter().all(|plan| !(plan.visible && !plan.hidden));
+            let holder = if is_first { first_line_style.as_ref().unwrap_or(style) } else { style };
+            end_trim = crate::fc::text_box::line_trim(
+                &ctx.text.fonts, holder, plan.ascent, plan.descent, false, true,
+            );
+        }
+    }
+    let mut marker_block = make_room_for_marker(ctx, box_id, &mut s, style, strut_quirks);
+    let marker_only = marker_block > 0.0;
+    if marker_only {
+        if let Some(marker) = ctx.line_marker(box_id) {
+            let (start, end) = crate::fc::text_box::marker_line_trims(
+                ctx, marker, style, trim_start, trim_end,
+            );
+            marker_block -= start + end;
+        }
+    }
+    let marker_block = if marker_only { marker_block } else { marker_block - end_trim };
     let padding_end = edges.logical.block_end - edges.border_logical.block_end;
-    let lines_extent = lines_end(&s.plans, padding_end).max(marker_block).max(cleared_block);
+    let raw_lines_end = lines_end(&s.plans, padding_end);
+    let cleared_block = if cleared_block > raw_lines_end + 1e-4 { cleared_block } else { 0.0 };
+    let lines_extent = (raw_lines_end - end_trim)
+        .max(marker_block)
+        .max(cleared_block);
     let auto_content = lines_extent.max(root_block_size(style, space, pb_block, mode, block_sizing));
     let ratio_auto_min = if style.min_height.is_auto() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_content } else { 0.0 };
     let auto_content = if establishes_bfc && !s.floats.is_empty() { auto_content.max(exclusions.max_float_block_end()) } else { auto_content };
@@ -1523,7 +1564,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let can_lose_lines = !needs_lines && space.keep_inline_band.0 > f32::NEG_INFINITY;
     if can_lose_lines {
         let ends = s.plans.iter().filter(|plan| plan.visible && !plan.hidden).map(|plan| plan.block + plan.height);
-        let content_end = edges.logical.block_start + ends.fold(0.0, f32::max);
+        let content_end = edges.logical.block_start + ends.fold(0.0, f32::max) - end_trim;
         let lines_end = if retain_lines { 0.0 } else { content_end };
         ctx.fragments.keep_evicted_layout(fragment, space, lines_end);
     }
@@ -1790,11 +1831,15 @@ fn collect_root(ctx: &mut LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, r
                         })
                     })
                 });
+                let trimmed = crate::fc::text_box::inline_box_metrics(&ctx.text.fonts, node_style);
                 let (edge_ascent, edge_descent) = if line_box_height {
                     (extents.over, extents.under)
+                } else if let Some((over, under)) = trimmed {
+                    (over, under)
                 } else {
                     (metrics.ascent, metrics.descent)
                 };
+                let edge_central = central && trimmed.is_none();
                 let edge = |start| Edge {
                     is_ruby: is_ruby(node.style_id),
                     generated_by,
@@ -1804,7 +1849,7 @@ fn collect_root(ctx: &mut LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, r
                     counts_up: child_counts_up(&ctx.text.fonts, node.node_id, node_style, node.parent.and_then(|parent| boxes.get(parent)).map(|parent| boxes.style_by_id(parent.style_id)), quirks),
                     cut_start: start && piece_cut_start,
                     cut_end: !start && piece_cut_end,
-                    ..inline_edge(node.node_id, node_style, basis, start, cur_x, cur_y, edge_ascent, edge_descent, central)
+                    ..inline_edge(node.node_id, node_style, basis, start, cur_x, cur_y, edge_ascent, edge_descent, edge_central)
                 };
                 let (start, end) = (edge(true), edge(false));
                 let (open, close) = inline_bidi_wrap(ctx.doc, node.node_id, node_style.direction);
@@ -2166,12 +2211,16 @@ fn collect_direct_dom(
                     let line_box_height = doc.element(nid).is_some_and(|el| {
                         el.ns.is_html() && &*el.local_name == "img"
                     });
+                    let trimmed = crate::fc::text_box::inline_box_metrics(&ctx.text.fonts, st);
                     let (edge_ascent, edge_descent) = if line_box_height {
                         (extents.over, extents.under)
+                    } else if let Some((over, under)) = trimmed {
+                        (over, under)
                     } else {
                         (metrics.ascent, metrics.descent)
                     };
-                    let edge = |start| Edge { extents, base, plain: inline_is_plain(ctx, Some(nid), st), counts_up: child_counts_up(&ctx.text.fonts, Some(nid), st, Some(style_by_id(boxes, &s.dom_styles, parent_style)), quirks), ..inline_edge(Some(nid), st, basis, start, cur_x, cur_y, edge_ascent, edge_descent, central) };
+                    let edge_central = central && trimmed.is_none();
+                    let edge = |start| Edge { extents, base, plain: inline_is_plain(ctx, Some(nid), st), counts_up: child_counts_up(&ctx.text.fonts, Some(nid), st, Some(style_by_id(boxes, &s.dom_styles, parent_style)), quirks), ..inline_edge(Some(nid), st, basis, start, cur_x, cur_y, edge_ascent, edge_descent, edge_central) };
                     (st.display, st.direction, rx, ry, base, edge(true), edge(false), skip)
                 };
                 if display == DisplayMode::None || doc.element(nid).is_some_and(|el| crate::box_builder::is_unused_embed(doc, nid, el)) { continue; }
@@ -2229,6 +2278,7 @@ fn dom_inline_text_style(boxes: &BoxTree, s: &mut InlineScratch, base_style: Sty
     cloned.position = PositionKind::Static;
     cloned.float = FloatSide::None;
     cloned.vertical_align = VerticalAlign::Baseline;
+    cloned.text_box = cloned.text_box.without_trim();
     cloned.rare = None;
     let id = s.push_dom_style(boxes, cloned);
     s.dom_text_styles.push((base_style, id));
@@ -4023,7 +4073,7 @@ impl TailSpaces {
 }
 
 fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [LineFloat], exclusions: &mut ExclusionSpace, plans: &mut Vec<Plan>) -> f32 {
-    let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby, holds_annotations, line_ends } = input;
+    let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby, holds_annotations, line_ends, trim_start, trim_end: _ } = input;
     plans.clear();
     let (clone_start, clone_end) = clone_edge_widths(items);
     // From here on there are only the ends of boxes, floats and chances to break.
@@ -4266,6 +4316,16 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
                 held_below = if holds_annotations { (-gap).max(0.0) } else { 0.0 };
             }
         }
+        if visible && count == 0 && trim_start {
+            let trim = crate::fc::text_box::line_trim(
+                fonts, strut_style, plan.ascent, plan.descent, true, true,
+            );
+            plan.block -= trim;
+            line_end -= trim;
+            if track_ruby && visible { previous_end -= trim; }
+            // Floats at the start of the line come before the first item of its plan.
+            raise_floats(&items[..plan.end], floats, trim);
+        }
         plans.push(plan);
         if visible { count += 1; block = line_end; }
         if forced && index > 0 {
@@ -4350,6 +4410,13 @@ fn place_floats(items: &[Item], floats: &mut [LineFloat], frame: FloatFrame, exc
         float.place(frame, exclusions, block);
     }
 }
+/// Draw the floats among `items` higher, with their line.
+fn raise_floats(items: &[Item], floats: &mut [LineFloat], amount: f32) {
+    for item in items {
+        let Item::Float(index) = item else { continue };
+        if let Some(float) = floats.get_mut(*index as usize) { float.raise(amount); }
+    }
+}
 /// Take the floats among `items` off a line that broke before them, last one first. Returns
 /// whether any was on it.
 fn withdraw_floats(items: &[Item], floats: &mut [LineFloat], exclusions: &mut ExclusionSpace) -> bool {
@@ -4391,9 +4458,9 @@ fn clear_after_forced_break(items: &[Item], index: usize, exclusions: &Exclusion
     if cleared > block { cleared } else { block }
 }
 /// Hide the lines after `limit`, and report whether there were any.
-fn clamp(plans: &mut Vec<Plan>, limit: Option<u32>) -> bool {
+fn clamp(plans: &mut Vec<Plan>, limit: Option<std::num::NonZeroU32>) -> bool {
     let Some(limit) = limit else { return false };
-    let limit = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
+    let limit = usize::try_from(limit.get()).unwrap_or(usize::MAX);
     if plans.iter().filter(|p| p.visible).count() <= limit { return false; }
     let end = plans.iter().enumerate().filter(|(_, p)| p.visible).nth(limit - 1).map_or(plans.len(), |(i, _)| i + 1);
     // The lines after the limit still lay out, so inner boxes keep their full box; only the
@@ -6102,7 +6169,7 @@ mod tests {
         assert!(output.len() >= 3); assert!((output[0].rect.width - 40.0).abs() < 1e-3); assert!((output[1].rect.width - 40.0).abs() < 1e-3); assert!((output[2].rect.width - 60.0).abs() < 1e-3);
     }
     #[test] fn line_clamp_truncates_four_lines_to_two() {
-        let mut tree = BoxTree::new(); let ws = WhiteSpaceMode::PreLine; let root = root(&mut tree, BoxStyle { font_size: 10.0, line_height: Some(12.0), line_clamp: Some(2), white_space: ws, ..BoxStyle::default() });
+        let mut tree = BoxTree::new(); let ws = WhiteSpaceMode::PreLine; let root = root(&mut tree, BoxStyle { font_size: 10.0, line_height: Some(12.0), line_clamp: std::num::NonZeroU32::new(2), white_space: ws, ..BoxStyle::default() });
         text(&mut tree, root, "one\ntwo\nthree\nfour", BoxStyle { font_size: 10.0, white_space: ws, ..BoxStyle::default() });
         let (frags, id) = run(&tree, root, 200.0, &mut ExclusionSpace::new());
         // The lines after the limit stay for the boxes in them, but do not make the box taller.

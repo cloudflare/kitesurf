@@ -464,6 +464,10 @@ pub struct ConstraintSpace {
     pub(crate) content_sized: Option<BoxId>,
     /// Empty space above the first line of the block, for a ruby annotation that reaches up.
     pub annotation_space: f32,
+    /// Whether the first line is trimmed for `text-box-trim`.
+    pub trim_start: bool,
+    /// Whether the last line is trimmed for `text-box-trim`.
+    pub trim_end: bool,
     /// Inline offset of the start of the line that contains this box, for tab stops.
     pub tab_origin: f32,
     /// Whether the content before a ruby base lets the base keep its leading space.
@@ -525,6 +529,8 @@ impl ConstraintSpace {
             ignore_preferred_inline: false,
             content_sized: None,
             annotation_space: 0.0,
+            trim_start: false,
+            trim_end: false,
             tab_origin: 0.0,
             ruby_keeps_space: false,
             ruby_under: None,
@@ -616,6 +622,8 @@ impl ConstraintSpace {
         hasher.write_bool(self.content_sized.is_some());
         hasher.write_bool(self.grown_box.is_some());
         hasher.write_f32(self.annotation_space);
+        hasher.write_bool(self.trim_start);
+        hasher.write_bool(self.trim_end);
         hasher.write_f32(self.tab_origin);
         hasher.write_bool(self.ruby_keeps_space);
         hasher.write_byte(self.ruby_under.map_or(2, u8::from));
