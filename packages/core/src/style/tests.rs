@@ -19,6 +19,7 @@ mod display_none_computed;
 mod flat_tree_style;
 mod font_family_parse;
 mod focus_pseudoclass;
+mod form_validity;
 mod has_invalidation;
 mod inline_style_writes;
 mod insertion_invalidation;

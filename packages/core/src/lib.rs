@@ -1370,6 +1370,7 @@ impl DomHandle {
     fn flush_slot_assignments(&self) {
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
             doc.dom.flush_slot_assignments();
+            doc.dom.refresh_form_validity();
         }
     }
 
