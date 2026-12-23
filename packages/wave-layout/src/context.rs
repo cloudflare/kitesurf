@@ -454,6 +454,9 @@ pub struct ConstraintSpace {
     /// What percentage heights of images and other replaced children of a table cell refer to: the
     /// height that is set on the cell, even when the row makes it taller.
     pub replaced_block: Option<f32>,
+    /// The content of a table cell is measured that has a height to come. Its children that scroll
+    /// and have a percentage height take none until then.
+    pub(crate) empties_scrollers: bool,
     pub orthogonal: bool,
     /// Measure the content size without the root box's preferred inline size.
     pub ignore_preferred_inline: bool,
@@ -517,6 +520,7 @@ impl ConstraintSpace {
             grown_box: None,
             pct_block_from_cell: false,
             replaced_block: None,
+            empties_scrollers: false,
             orthogonal: false,
             ignore_preferred_inline: false,
             content_sized: None,
@@ -549,6 +553,7 @@ impl ConstraintSpace {
         } else {
             style.height = LengthPctAuto::Auto;
         }
+        crate::fc::keyword_limits::clear_block_limits(&mut style);
         space.content_sized = None;
         Some(Box::new((style, space)))
     }
@@ -605,6 +610,7 @@ impl ConstraintSpace {
         hasher.write_bool(self.stretch_collapses.1);
         hasher.write_bool(self.pct_block_from_cell);
         hasher.write_option_f32(self.replaced_block);
+        hasher.write_bool(self.empties_scrollers);
         hasher.write_bool(self.orthogonal);
         hasher.write_bool(self.ignore_preferred_inline);
         hasher.write_bool(self.content_sized.is_some());

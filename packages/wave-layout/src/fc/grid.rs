@@ -44,6 +44,7 @@ mod ratio_items;
 #[cfg(test)]
 mod subgrid_gaps;
 pub(crate) mod shared_baselines;
+use super::keyword_limits::has_block_limits;
 use lent_names::{lend_names, placed_tracks, unsized_tracks, Lines, ParentLines, ParentTracks};
 use ratio_items::{rowless_inline_size, stretches_explicitly, RatioItem, RowlessInline};
 use shared_baselines::{
@@ -548,6 +549,8 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let (style, space) = content_sized
         .as_deref()
         .map_or((style, space), |own| (&own.0, &own.1));
+    let limited = ctx.own_limits(id, style, space);
+    let style = limited.as_deref().unwrap_or(style);
     let (mode, dir) = (style.writing_mode, style.direction);
     let basis = space.pct_inline.or(Some(space.available.inline));
     let (padding, border, mut margin) = edges(style, basis);
@@ -2206,6 +2209,14 @@ fn contribution(
             zero_min_b: None,
         };
     }
+    let has_limits = ctx.has_keyword_limits(id, s);
+    let limited = has_limits.then(|| {
+        let mut room = space.clone();
+        room.available.inline = f32::INFINITY;
+        (room.pct_inline, room.fixed_inline) = (None, None);
+        ctx.with_inline_limits(id, s, &room)
+    });
+    let s = limited.as_deref().unwrap_or(s);
     let b = s.border.map(|v| v.max(0.0));
     let pb = logical(add(p, b), mode, dir);
     let m = logical_margins(s.margin, None, mode, dir);
@@ -2323,9 +2334,11 @@ fn contribution(
     let inset_b = pb.block_start + pb.block_end;
     let border_box = ratio_border_box(s);
     let block_value = axis_value(s, mode, Axis::Rows);
+    // The trial of its row finds the height of an item that its content limits.
+    let from_trial = has_limits && !orthogonal && has_block_limits(s);
     let preferred_b = block_value
         .resolve(block_basis)
-        .filter(|v| v.is_finite())
+        .filter(|v| v.is_finite() && !from_trial)
         .map(|v| content_size(s, v.max(0.0), inset_b));
     if let (Some(r), true, Some(b)) = (ratio, width_auto, preferred_b.or(stretched_b)) {
         let transferred =
@@ -4477,7 +4490,7 @@ fn measure_auto_row_heights(
             .is_some();
         // A percentage edge resolves against the column width, so the row still needs it.
         let pct_edges = has_percentage_edges(s);
-        if explicit_block && !aligned && !pct_edges {
+        if explicit_block && !aligned && !pct_edges && !has_block_limits(s) {
             continue;
         }
         let ratio = crate::fc::replaced_oof::effective_ratio(s, boxes.meta_of(node))
@@ -4485,6 +4498,10 @@ fn measure_auto_row_heights(
         let ratio = ratio.filter(|_| !replaced);
         let ai = (span_size(cols, item.x, item.col.span, gap_c) - item.inset_i).max(0.0);
         let ai = item.own_col.as_ref().map_or(ai, |column| column.width(ai));
+        let limited = ctx
+            .has_keyword_limits(item.id, s)
+            .then(|| ctx.with_inline_limits(item.id, s, &area_space(space, mode, dir, (ai, 0.0))));
+        let s = limited.as_deref().unwrap_or(s);
         let m = logical_margins(s.margin, Some(ai), mode, dir);
         let auto_inline = axis_value(s, mode, Axis::Columns).is_auto();
         let stretched_fixed = rows_are_fixed(item, rows)
@@ -4682,6 +4699,17 @@ fn measure_auto_row_heights(
     }
 }
 
+/// Constraints that measure an item in its grid area, for limits that name the size of its content.
+fn area_space(
+    space: &ConstraintSpace,
+    mode: WritingMode,
+    dir: Direction,
+    (inline, block): (f32, f32),
+) -> ConstraintSpace {
+    let size = LogicalSize { inline, block }.to_physical(mode);
+    ConstraintSpace::for_viewport(size.width, size.height, mode, dir, space.quirks_mode)
+}
+
 fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<Laid> {
     let ItemLayoutInput {
         item: i,
@@ -4712,6 +4740,17 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         area.size.block - margin_extra_b[0] - margin_extra_b[1],
     );
     let (si, sb) = (area.origin.inline, area.origin.block);
+    // The tracks that a subgrid takes over also decide the size of its content.
+    let is_subgrid = is_subgrid_in(s, Axis::Columns) || is_subgrid_in(s, Axis::Rows);
+    let limited = (!is_subgrid && ctx.has_keyword_limits(i.id, s)).then(|| {
+        let space = area_space(parent, mode, dir, (ai, ab));
+        let mut own = ctx.with_inline_limits(i.id, s, &space);
+        if s.writing_mode.is_vertical() == mode.is_vertical() {
+            ctx.set_block_limits(i.id, &mut own, &space);
+        }
+        own
+    });
+    let s = limited.as_deref().unwrap_or(s);
     let natural_b = i.contribution.natural_b.unwrap_or(i.contribution.max_b);
     let basis = Some(ai);
     let p = s.padding.map(|v| v.resolve_or_zero(basis).max(0.0));

@@ -15,6 +15,7 @@ pub(crate) mod given_height;
 pub mod grid;
 pub mod inline;
 mod inline_block_baseline;
+pub(crate) mod keyword_limits;
 pub(crate) mod measure_cache;
 pub mod multicol;
 mod probe;
@@ -294,6 +295,7 @@ impl<'a> LayoutCtx<'a> {
         let saved = self.reads_room;
         self.reads_room = false;
         let sizes = self.measure_intrinsic_uncached(box_id, space);
+        let sizes = self.limit_sizes(box_id, space, sizes);
         let read = self.reads_room;
         self.reads_room = saved || read;
         let key = if read { hash } else { free_hash };
@@ -618,7 +620,8 @@ impl<'a> LayoutCtx<'a> {
         let establishes = self
             .boxes
             .get(box_id)
-            .is_some_and(|node| inline_establishes_bfc(self.boxes.style_by_id(node.style_id)));
+            .is_some_and(|node| inline_establishes_bfc(self.boxes.style_by_id(node.style_id)))
+            || fieldset::is_fieldset(self, box_id);
         if establishes {
             let mut local_exclusions = ExclusionSpace::new();
             let mut local_space = space.clone();

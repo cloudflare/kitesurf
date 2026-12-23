@@ -417,6 +417,7 @@ fn fills_its_container(node: &BoxNode, style: &BoxStyle) -> bool {
         && [style.width, style.min_width, style.max_width]
             .into_iter()
             .all(is_outer)
+        && !crate::fc::keyword_limits::has_block_limits(style)
         && is_stretched(style.justify_self)
 }
 

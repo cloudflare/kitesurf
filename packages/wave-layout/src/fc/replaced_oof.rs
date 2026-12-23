@@ -23,6 +23,7 @@ use wave_dom::{Document, NodeId};
 mod align;
 mod order;
 
+pub(super) use align::{align_static, static_share};
 pub(crate) use order::{attach_in_tree_order, PlacedOof};
 
 const DEFAULT_REPLACED_WIDTH: f32 = 300.0;
@@ -572,6 +573,10 @@ pub(crate) fn place_oof_candidates(
             style,
         );
         let mode = style.writing_mode;
+        let limited = ctx
+            .has_keyword_limits(candidate.box_id, style)
+            .then(|| positioned_limits(ctx, candidate.box_id, style, (cb_w, cb_h)));
+        let style = limited.as_deref().unwrap_or(style);
         let basis = Some(if mode.is_vertical() { cb_h } else { cb_w });
         let padding = resolved_padding(style, basis);
         let border = resolved_border(style);
@@ -636,10 +641,15 @@ pub(crate) fn place_oof_candidates(
         let max_w = resolve_size(style.max_width, Some(cb_w), extra_w, style.box_sizing)
             .unwrap_or(f32::INFINITY)
             .max(min_w);
-        let min_h = resolve_size(style.min_height, Some(cb_h), extra_h, style.box_sizing)
-            .unwrap_or(0.0)
-            .max(0.0);
-        let max_h = resolve_size(style.max_height, Some(cb_h), extra_h, style.box_sizing)
+        let limit_h = |value: LengthPctAuto| {
+            if value == LengthPctAuto::Stretch {
+                let insets = v_insets.map(|inset| inset.or(Some(0.0)));
+                return stretch_content(cb_h, insets, margin[0], margin[2], extra_h);
+            }
+            resolve_size(value, Some(cb_h), extra_h, style.box_sizing)
+        };
+        let min_h = limit_h(style.min_height).unwrap_or(0.0).max(0.0);
+        let max_h = limit_h(style.max_height)
             .unwrap_or(f32::INFINITY)
             .max(min_h);
         let spec_w = resolve_size(width_lp, Some(cb_w), extra_w, style.box_sizing)
@@ -681,10 +691,9 @@ pub(crate) fn place_oof_candidates(
             content_h = Some((size.height - extra_h).max(0.0));
         }
         let can_stretch = |align: Option<align::Alignment>, own: AlignValue, horizontal: bool| {
-            !is_table
-                && align.is_none()
+            align.is_none()
                 && anchors.stretches(horizontal)
-                && (!is_replaced || own == AlignValue::Stretch)
+                && (!(is_table || is_replaced) || own == AlignValue::Stretch)
         };
         let (own_h, own_v) = if cb_mode.is_vertical() {
             (style.align_self, style.justify_self)
@@ -823,6 +832,14 @@ pub(crate) fn place_oof_candidates(
                     });
                 }
             }
+        }
+        // The box does not know its insets, so its height within such a limit is settled here.
+        let has_stretch_limit =
+            [style.min_height, style.max_height].contains(&LengthPctAuto::Stretch);
+        if has_stretch_limit && content_h.is_none() && !mode.is_vertical() && !is_table {
+            let space = child_constraint_space(cb, style, content_w, None, false);
+            let natural = ctx.content_height(candidate.box_id, style, &space) - extra_h;
+            content_h = Some(natural.max(0.0).clamp(eff_min_h, eff_max_h));
         }
         let border_w = content_w.map(|w| (w + extra_w).max(0.0));
         let border_h = content_h.map(|h| (h + extra_h).max(0.0));
@@ -1791,6 +1808,34 @@ fn apply_replaced_constraints(
         (false, false, _, true) => from_height(min_h),
         _ => clamped,
     }
+}
+
+/// The style of a positioned box with lengths for the limits that name the size of its content,
+/// which is laid out in the room between its insets.
+#[inline(never)]
+fn positioned_limits(
+    ctx: &mut LayoutCtx<'_>,
+    box_id: BoxId,
+    style: &BoxStyle,
+    (cb_w, cb_h): (f32, f32),
+) -> Box<BoxStyle> {
+    let mode = style.writing_mode;
+    let mut space = ConstraintSpace::for_viewport(cb_w, cb_h, mode, style.direction, false);
+    let [top, right, bottom, left] = style.inset;
+    let (start, end) = if mode.is_vertical() {
+        (top, bottom)
+    } else {
+        (left, right)
+    };
+    let cb_inline = space.available.inline;
+    let insets = [start, end].map(|inset| resolve_length(inset, Some(cb_inline)));
+    let room = room_between(cb_inline, insets);
+    space.available.inline = room;
+    space.fixed_inline = Some(room);
+    let mut own = ctx.with_inline_limits(box_id, style, &space);
+    space.pct_inline = Some(room);
+    ctx.set_block_limits(box_id, &mut own, &space);
+    own
 }
 
 pub(super) fn shrink_inline_size(

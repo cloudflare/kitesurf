@@ -721,6 +721,8 @@ pub struct RareBoxStyle {
     pub content_none: bool,
     pub content_image: bool,
     pub align_content_unsafe: bool,
+    pub align_self_unsafe: bool,
+    pub justify_self_unsafe: bool,
     pub grid: Option<Box<GridRareStyle>>,
     pub column_count: u16,
     pub column_width: Option<f32>,
@@ -1232,6 +1234,18 @@ impl BoxStyle {
         self.rare
             .as_ref()
             .is_some_and(|rare| rare.align_content_unsafe)
+    }
+
+    /// Whether `align-self` specified the `unsafe` overflow keyword.
+    #[inline]
+    pub fn align_self_unsafe(&self) -> bool {
+        self.rare.as_ref().is_some_and(|rare| rare.align_self_unsafe)
+    }
+
+    /// Whether `justify-self` specified the `unsafe` overflow keyword.
+    #[inline]
+    pub fn justify_self_unsafe(&self) -> bool {
+        self.rare.as_ref().is_some_and(|rare| rare.justify_self_unsafe)
     }
 
     /// Whether `justify-content` specified the `safe` overflow keyword.
@@ -2157,6 +2171,8 @@ impl StyleHasher {
         self.bool(rare.content_none);
         self.bool(rare.content_image);
         self.bool(rare.align_content_unsafe);
+        self.bool(rare.align_self_unsafe);
+        self.bool(rare.justify_self_unsafe);
         match &rare.grid {
             Some(grid) => {
                 self.u8(1);
@@ -2722,6 +2738,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         contain_intrinsic_length(pos.get_contain_intrinsic_height());
     let anchor_rare_value = anchor_rare(cv, &pos, align_self_flags, justify_self_flags);
     let align_content_unsafe = align_content_flags.contains(AlignFlags::UNSAFE);
+    let align_self_unsafe = align_self_flags.contains(AlignFlags::UNSAFE);
+    let justify_self_unsafe = justify_self_flags.contains(AlignFlags::UNSAFE);
     let block_align = match *cv.get_text_align() {
         StyloTextAlign::MozLeft => Some(AlignValue::Left),
         StyloTextAlign::MozCenter => Some(AlignValue::Center),
@@ -2737,6 +2755,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || content_none
         || content_image
         || align_content_unsafe
+        || align_self_unsafe
+        || justify_self_unsafe
         || grid_rare.is_some()
         || column_count > 0
         || column_width.is_some()
@@ -2762,6 +2782,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             content_none,
             content_image,
             align_content_unsafe,
+            align_self_unsafe,
+            justify_self_unsafe,
             grid: grid_rare,
             column_count,
             column_width,
@@ -3800,8 +3822,8 @@ fn calc_size_value(
     })
 }
 
-map_fn!(size_value(value: &Size) -> LengthPctAuto; Size::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), Size::Auto => LengthPctAuto::Auto, Size::Stretch | Size::WebkitFillAvailable => LengthPctAuto::Stretch, Size::MinContent => LengthPctAuto::MinContent, Size::MaxContent => LengthPctAuto::MaxContent, Size::FitContent | Size::FitContentFunction(_) => LengthPctAuto::FitContent, Size::CalcSizeFunction(f) => calc_size_value(f), Size::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, size_value), Size::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
-map_fn!(max_size_value(value: &MaxSize) -> LengthPctAuto; MaxSize::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), MaxSize::MinContent => LengthPctAuto::MinContent, MaxSize::MaxContent => LengthPctAuto::MaxContent, MaxSize::FitContent | MaxSize::FitContentFunction(_) => LengthPctAuto::FitContent, MaxSize::CalcSizeFunction(f) => calc_size_value(f), MaxSize::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, max_size_value), MaxSize::None | MaxSize::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto, MaxSize::Stretch | MaxSize::WebkitFillAvailable => LengthPctAuto::Stretch);
+map_fn!(size_value(value: &Size) -> LengthPctAuto; Size::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), Size::Auto => LengthPctAuto::Auto, Size::Stretch | Size::WebkitFillAvailable => LengthPctAuto::Stretch, Size::MinContent => LengthPctAuto::MinContent, Size::MaxContent => LengthPctAuto::MaxContent, Size::FitContent => LengthPctAuto::FitContent, Size::CalcSizeFunction(f) => calc_size_value(f), Size::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, size_value), Size::FitContentFunction(_) | Size::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
+map_fn!(max_size_value(value: &MaxSize) -> LengthPctAuto; MaxSize::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), MaxSize::MinContent => LengthPctAuto::MinContent, MaxSize::MaxContent => LengthPctAuto::MaxContent, MaxSize::FitContent => LengthPctAuto::FitContent, MaxSize::CalcSizeFunction(f) => calc_size_value(f), MaxSize::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, max_size_value), MaxSize::None | MaxSize::FitContentFunction(_) | MaxSize::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto, MaxSize::Stretch | MaxSize::WebkitFillAvailable => LengthPctAuto::Stretch);
 map_fn!(margin_value(value: &Margin) -> LengthPctAuto; Margin::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Margin::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Px(0.0), margin_value), Margin::Auto | Margin::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
 map_fn!(inset_value(value: &Inset) -> LengthPctAuto; Inset::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Inset::AnchorFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, inset_value), Inset::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, inset_value), Inset::Auto | Inset::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
 

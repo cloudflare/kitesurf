@@ -156,6 +156,12 @@ pub(super) fn range_of(gaps: &[Gap], key: (usize, Option<usize>)) -> std::ops::R
     start..end
 }
 
+/// How many gaps the text of one item has.
+pub(super) fn count_in_text(gaps: &[Gap], item: usize) -> usize {
+    let start = gaps.partition_point(|gap| gap.item < item);
+    gaps[start..].iter().take_while(|gap| gap.item == item).filter(|gap| gap.is_in_text()).count()
+}
+
 /// Share `extra` among the gaps of a run.
 pub(super) fn widen(glyphs: &mut [ShapedGlyph], gaps: &[Gap], run: &ShapedRun, extra: f32) {
     let share = extra / gaps.len().max(1) as f32;

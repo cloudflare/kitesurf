@@ -43,7 +43,7 @@ pub(crate) fn orthogonal_fit(ctx: &LayoutCtx<'_>, sizes: IntrinsicSizes, vertica
     sizes.max_content.min(room).max(sizes.min_content).max(0.0)
 }
 
-fn screen_extent(ctx: &LayoutCtx<'_>, vertical: bool) -> f32 {
+pub(crate) fn screen_extent(ctx: &LayoutCtx<'_>, vertical: bool) -> f32 {
     let screen = ctx.doc.map(|doc| doc.viewport());
     screen.map_or(f32::INFINITY, |size| if vertical { size.height } else { size.width })
 }
@@ -247,10 +247,10 @@ mod inner {
     #[derive(Clone, Copy)]
     enum BesideFloats { Line, Context, Overlap }
 
-    fn beside_floats(kind: BoxKind, style: &BoxStyle) -> BesideFloats {
+    fn beside_floats(ctx: &LayoutCtx<'_>, box_id: BoxId, kind: BoxKind, style: &BoxStyle) -> BesideFloats {
         match kind {
             BoxKind::AnonymousBlock => BesideFloats::Line,
-            BoxKind::Block if !establishes_bfc(style, style.is_multicol()) => BesideFloats::Overlap,
+            BoxKind::Block if !establishes_bfc(style, style.is_multicol()) && !crate::fc::fieldset::is_fieldset(ctx, box_id) => BesideFloats::Overlap,
             _ => BesideFloats::Context,
         }
     }
@@ -347,7 +347,8 @@ mod inner {
                 {
                     ctx.reads_room = true;
                 }
-                let child_edges = resolve_edges(child_style, basis, mode, dir);
+                // Their percentages count from the width that is being measured, so they add nothing.
+                let child_edges = resolve_edges(child_style, 0.0, mode, dir);
                 let outer_pb = logical_inline_extent(&child_edges);
                 let margin = child_edges.logical.margin;
                 let margins = [margin.inline_start.unwrap_or(0.0), margin.inline_end.unwrap_or(0.0)];
@@ -368,7 +369,7 @@ mod inner {
                         intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb,
                     )
                 };
-                accum.add(child_style, margins, min, max, beside_floats(child_node.kind, child_style), dir);
+                accum.add(child_style, margins, min, max, beside_floats(ctx, child, child_node.kind, child_style), dir);
             }
         }
         let inline_style = if mode.is_vertical() { node_style.height } else { node_style.width };
@@ -468,6 +469,8 @@ mod inner {
         let style = boxes.style_by_id(node.style_id);
         let content_sized = space.content_sized_box(box_id, style);
         let (style, space) = content_sized.as_deref().map_or((style, space), |own| (&own.0, &own.1));
+        let limited = ctx.own_limits(box_id, style, space);
+        let style = limited.as_deref().unwrap_or(style);
         let node_id = node.node_id;
         let is_root_box = ctx.boxes.root() == Some(box_id) || node.parent.is_none() || is_root_element_box(ctx, box_id, node_id);
         let ignore_table_internal = matches!(
@@ -912,7 +915,7 @@ mod inner {
             border_rect.y += dy;
         }
         // Only now is the size known that these positions are converted with.
-        resolve_static_positions(&mut ctx.oof_candidates[oof_mark..], align_shift, border_phys, mode, style.direction);
+        resolve_static_positions(ctx.boxes, &mut ctx.oof_candidates[oof_mark..], align_shift, border_phys, mode, style.direction);
         let border_local = PhysicalRect { x: 0.0, y: 0.0, width: border_phys.width, height: border_phys.height };
         // A scroll container shows nothing outside of its box, wherever its content ends. What gets
         // out of it belongs to a containing block further up.
@@ -965,11 +968,14 @@ mod inner {
     }
 
     #[inline(never)]
-    fn resolve_static_positions(candidates: &mut [OofCandidate], align_shift: f32, border_phys: PhysicalSize, mode: WritingMode, direction: Direction) {
+    fn resolve_static_positions(boxes: &BoxTree, candidates: &mut [OofCandidate], align_shift: f32, border_phys: PhysicalSize, mode: WritingMode, direction: Direction) {
         for candidate in candidates.iter_mut().filter(|candidate| candidate.origin.is_none()) {
             let OofStaticPosition { x: inline, y: block, .. } = candidate.static_pos;
             let point = LogicalPoint { inline, block: block + align_shift };
             candidate.static_pos = OofStaticPosition::at_start(point, border_phys, mode, direction);
+            if let Some(style) = boxes.style(candidate.box_id) {
+                crate::fc::replaced_oof::align_static(&mut candidate.static_pos, style, mode);
+            }
         }
     }
 
@@ -1134,6 +1140,8 @@ mod inner {
                     _ => 0.0,
                 };
                 inline_offset = self.logical_padding.inline_start + local_start + indent + align;
+            } else {
+                inline_offset += self.content_inline * crate::fc::replaced_oof::static_share(style);
             }
             // Logical until the size of this box is known.
             let static_pos = OofStaticPosition {
@@ -1178,6 +1186,10 @@ mod inner {
             space.used_inline = None;
             space.used_block = None;
             space.border_override = None;
+            space.empties_scrollers = false;
+            if self.space.empties_scrollers && self.pct_block_from_cell && child_style.writing_mode == self.mode && is_percent_scroller(child_style) {
+                space.used_block = Some(least_content_height(child_style));
+            }
             space.subgrid_cols = None;
             space.subgrid_rows = None;
             space.subgrid_gaps = None;
@@ -1244,6 +1256,11 @@ mod inner {
             let boxes = self.ctx.boxes;
             let Some(node) = boxes.get(child) else { return };
             let kind = node.kind;
+            let limited = self.ctx.has_keyword_limits(child, style).then(|| {
+                let space = self.child_space(style);
+                self.ctx.with_inline_limits(child, style, &space)
+            });
+            let style = limited.as_deref().unwrap_or(style);
             let edges = resolve_edges(style, self.content_inline, self.mode, self.dir);
             let margins = edges.logical.margin;
             let pb_inline = logical_inline_extent(&edges);
@@ -1333,7 +1350,7 @@ mod inner {
             let outer_m = [margins.inline_start.unwrap_or(0.0), margins.inline_end.unwrap_or(0.0)];
             let cmin = intrinsic.min_content.max(0.0) + pb_inline;
             let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + pb_inline;
-            self.intrinsic.add(style, outer_m, cmin, cmax, beside_floats(kind, style), self.dir);
+            self.intrinsic.add(style, outer_m, cmin, cmax, beside_floats(self.ctx, child, kind, style), self.dir);
             self.include_child(fragment, physical_margin, (rel_x, rel_y));
         }
 
@@ -1376,6 +1393,8 @@ mod inner {
 
         /// Where a child goes on the inline axis, before it is laid out.
         fn child_inline_plan(&mut self, child: BoxId, style: &BoxStyle, space: &ConstraintSpace, edges: &ResolvedEdges) -> InlinePlan {
+            let limited = self.ctx.has_keyword_limits(child, style).then(|| self.ctx.with_inline_limits(child, style, space));
+            let style = limited.as_deref().unwrap_or(style);
             let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
             let keyword = matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. });
             let (justify, justify_safe) = block_justify(self.ctx, child, style);
@@ -1540,6 +1559,8 @@ mod inner {
         #[inline(never)]
         fn layout_beside_floats(&mut self, child: BoxId, style: &BoxStyle, plan: &InFlowPlan, mark: LayoutMark, top: f32, mut block: f32) -> Option<((f32, f32, f32), FragmentId, IntrinsicSizes)> {
             const TRIES: usize = 4;
+            let limited = self.ctx.has_keyword_limits(child, style).then(|| self.ctx.with_inline_limits(child, style, &plan.space));
+            let style = limited.as_deref().unwrap_or(style);
             let margins = plan.edges.logical.margin;
             let margins = (margins.inline_start.unwrap_or(0.0), margins.inline_end.unwrap_or(0.0));
             let pb_inline = logical_inline_extent(&plan.edges);
@@ -1849,7 +1870,7 @@ mod inner {
             let outer_m = [margin_logical.inline_start.unwrap_or(0.0), margin_logical.inline_end.unwrap_or(0.0)];
             let cmin = intrinsic.min_content.max(0.0) + outer_pb;
             let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb;
-            self.intrinsic.add(style, outer_m, cmin, cmax, beside_floats(kind, style), self.dir);
+            self.intrinsic.add(style, outer_m, cmin, cmax, beside_floats(self.ctx, child, kind, style), self.dir);
         }
 
         /// How far a child moves so that the line of this item's marker, which shares the child's
@@ -2001,6 +2022,27 @@ mod inner {
         )
     }
 
+    /// Height of the content box that `min-height` asks for, without percentages.
+    fn least_content_height(style: &BoxStyle) -> f32 {
+        let least = style.min_height.resolve(None).unwrap_or(0.0);
+        let edges = match style.box_sizing {
+            BoxSizing::ContentBox => 0.0,
+            BoxSizing::BorderBox => {
+                let padding = style.padding.map(|value| value.resolve_or_zero(Some(0.0)).max(0.0));
+                padding[0] + padding[2] + style.border[0].max(0.0) + style.border[2].max(0.0)
+            }
+        };
+        (least - edges).max(0.0)
+    }
+
+    /// Whether a box scrolls and its height is a percentage of the block around it.
+    fn is_percent_scroller(style: &BoxStyle) -> bool {
+        let scrolls = |mode| matches!(mode, OverflowMode::Scroll | OverflowMode::Auto);
+        !style.writing_mode.is_vertical()
+            && style.height.has_percentage()
+            && (scrolls(style.overflow_x) || scrolls(style.overflow_y))
+    }
+
     fn overflow_establishes_bfc(mode: OverflowMode) -> bool {
         matches!(mode, OverflowMode::Hidden | OverflowMode::Scroll | OverflowMode::Auto)
     }
@@ -2033,7 +2075,7 @@ mod inner {
             effective.overflow_y = OverflowMode::Visible;
             return establishes_bfc(&effective, multicol);
         }
-        establishes_bfc(style, multicol)
+        establishes_bfc(style, multicol) || crate::fc::fieldset::is_fieldset(ctx, box_id)
     }
 
     fn clips_overflow_ctx(ctx: &LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle) -> bool {

@@ -77,6 +77,8 @@ struct Cfg<'a> {
     content_origin_block: f32, main_gap: f32,
     /// The container itself is only grown, so percentages of its items have no height to refer to.
     is_grown: bool,
+    /// The most the content box can be high, `INFINITY` without a limit.
+    max_block: f32,
 }
 
 fn measure_space(
@@ -278,6 +280,8 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let style = boxes.style_by_id(container.style_id);
     let content_sized = space.content_sized_box(box_id, style);
     let (style, space) = content_sized.as_deref().map_or((style, space), |own| (&own.0, &own.1));
+    let limited = ctx.own_limits(box_id, style, space);
+    let style = limited.as_deref().unwrap_or(style);
     let oof_mark = ctx.oof_candidates.len();
     let (is_row, main_reverse) = (
         matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse),
@@ -398,7 +402,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let cfg = Cfg {
         style, space, is_row, main_reverse, cross_reverse, content_inline,
         content_block: content_block_explicit, content_origin_block, main_gap,
-        is_grown: space.grown_box == Some(box_id),
+        is_grown: space.grown_box == Some(box_id), max_block: max_block_content,
     };
     let mut scratch = ctx.take_flex_scratch();
     let FlexScratch { child_ids, items, lines } = &mut scratch;
@@ -464,7 +468,10 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             let align = effective_align(item.align_self, style.align_items);
             let stretchable = align == AlignValue::Stretch && item.cross_auto
                 && item.cross_margin[0].is_some() && item.cross_margin[1].is_some();
-            if is_row { floor_table_cross(ctx, &cfg, item, stretchable, base_abs); }
+            if is_row {
+                floor_table_cross(ctx, &cfg, item, stretchable, base_abs);
+                limit_row_cross(ctx, &cfg, item, base_abs);
+            }
             let cross = if let Some(value) = item.cross_prop { value }
             else if let Some(value) = item.ortho_cross {
                 if stretchable { deferred_stretch = true; }
@@ -756,6 +763,8 @@ mod helpers {
         let boxes = ctx.boxes;
         let Some(node) = boxes.get(child) else { return };
         let style = boxes.style_by_id(node.style_id);
+        let limited = ctx.has_keyword_limits(child, style).then(|| ctx.with_inline_limits(child, style, &measure_space_cfg(cfg)));
+        let style = limited.as_deref().unwrap_or(style);
         let (mode, dir) = (cfg.style.writing_mode, cfg.style.direction);
         let pad_basis = cfg.content_inline;
         let (pad, border) = (style.padding.map(|v| v.resolve(pad_basis).max(0.0)), style.border.map(|v| v.max(0.0)));
@@ -813,6 +822,11 @@ mod helpers {
             let outer = pad[inline_phys.0] + pad[inline_phys.1] + border[inline_phys.0] + border[inline_phys.1]
                 + margin_phys[inline_phys.0].unwrap_or(0.0) + margin_phys[inline_phys.1].unwrap_or(0.0);
             let room = if cfg.is_row { cross_basis } else { main_basis };
+            // The screen still limits a line in a row whose maximum height is larger.
+            let room = room.or_else(|| {
+                let screen = crate::fc::block::screen_extent(ctx, style.writing_mode.is_vertical());
+                Some(cfg.max_block.min(screen)).filter(|_| cfg.is_row && cfg.max_block.is_finite())
+            });
             let inline_size = orthogonal_fit(ctx, sizes, style.writing_mode.is_vertical(), room, outer);
             let size = probe_orthogonal_size(ctx, child, cfg, inline_size);
             let main_axis_is_inline = cfg.is_row != mode.is_vertical();
@@ -827,11 +841,13 @@ mod helpers {
         let auto_min_main = min_main_style.is_auto() && main_overflow_visible;
         if auto_min_main && cfg.is_row {
             let has_content = node.kind == BoxKind::Replaced || ctx.has_only_inline_children(child) || ctx.boxes.children(child).next().is_some();
-            let pct_main = matches!(main_style, LengthPctAuto::Percent(_)) || matches!(main_style, LengthPctAuto::Calc { pct, .. } if pct != 0.0);
+            let has_pct = |size: LengthPctAuto| matches!(size, LengthPctAuto::Percent(_)) || matches!(size, LengthPctAuto::Calc { pct, .. } if pct != 0.0);
+            let pct_main = has_pct(main_style);
+            let is_natural = (pct_main || has_pct(max_main_style)) && !boxes.meta_of(node).is_form_control;
             let mut content_space = measure.clone();
             content_space.ignore_preferred_inline = true;
             let intrinsic_min = if ortho { ortho_main.max(0.0) } else if has_content {
-                if node.kind == BoxKind::Replaced && pct_main && !boxes.meta_of(node).is_form_control {
+                if node.kind == BoxKind::Replaced && is_natural {
                     // A cyclic percentage leaves the content size suggestion at the natural size.
                     let size = crate::fc::replaced_oof::natural_size_in(style, boxes.meta_of(node), &content_space);
                     let main = if mode.is_vertical() { size.height } else { size.width };
@@ -921,6 +937,9 @@ mod helpers {
             };
             min_main = min_main.max(content_h);
         }
+        let max_main = if !cfg.is_row && !ortho && crate::fc::keyword_limits::is_content_size(max_main_style) {
+            column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried).max(min_main)
+        } else { max_main };
         // No limit or shrinking makes a table shorter than its content.
         if is_table && !cfg.is_row && !ortho && ratio.is_none() {
             let content = column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried);
@@ -1013,6 +1032,25 @@ mod helpers {
         let mut cs = item_child_space(ctx, cfg, item.box_id, item.target, 0.0, false);
         cs.abs_block_y = abs_block_y;
         item.min_cross = item.min_cross.max(probe_border_height(ctx, item.box_id, &cs) - item.cross_pb);
+    }
+
+    /// Limits on the cross size of an item in a row that name the height of its content. That height
+    /// is known once the item has its width.
+    #[inline(never)]
+    pub(super) fn limit_row_cross(ctx: &mut Ctx<'_>, cfg: &Cfg<'_>, item: &mut Item, abs_block_y: f32) {
+        use crate::fc::keyword_limits::{has_block_limits, is_content_size};
+        let boxes = ctx.boxes;
+        let Some(node) = boxes.get(item.box_id).filter(|node| !is_table(node.kind)) else { return };
+        let style = boxes.style_by_id(node.style_id);
+        let vertical = cfg.style.writing_mode.is_vertical();
+        if !has_block_limits(style) || !ctx.has_keyword_limits(item.box_id, style) || style.writing_mode.is_vertical() != vertical { return; }
+        let (min, max) = if vertical { (style.min_width, style.max_width) } else { (style.min_height, style.max_height) };
+        let mut cs = item_child_space(ctx, cfg, item.box_id, item.target, 0.0, false);
+        cs.abs_block_y = abs_block_y;
+        let content = (ctx.content_height(item.box_id, style, &cs) - item.cross_pb).max(0.0);
+        if is_content_size(min) { item.min_cross = content; }
+        if is_content_size(max) { item.max_cross = content; }
+        item.max_cross = item.max_cross.max(item.min_cross);
     }
 
     /// The height of the content, which the item's own preferred height does not change. The trial

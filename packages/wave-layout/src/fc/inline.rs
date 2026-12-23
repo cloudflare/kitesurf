@@ -871,6 +871,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let base_style = boxes.style_by_id(root.style_id);
     let content_sized = space.content_sized_box(box_id, base_style);
     let (base_style, space) = content_sized.as_deref().map_or((base_style, space), |own| (&own.0, &own.1));
+    let limited = ctx.own_limits(box_id, base_style, space);
+    let base_style = limited.as_deref().unwrap_or(base_style);
     let (mode, direction) = root_effective_mode_dir(ctx, box_id, base_style);
     let effective_style;
     let style = if mode != base_style.writing_mode || direction != base_style.direction {
@@ -984,8 +986,10 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     } else {
         None
     };
-    child_space.pct_block = definite_block.or(quirks_block);
-    child_space.fixed_block = definite_block.or(quirks_block);
+    // The height of a cell ends at its children, and an anonymous block is not one of them.
+    let cell_block = space.pct_block.filter(|_| space.pct_block_from_cell && root.kind == BoxKind::AnonymousBlock);
+    child_space.pct_block = definite_block.or(cell_block).or(quirks_block);
+    child_space.fixed_block = child_space.pct_block;
     child_space.pct_block_from_cell = false;
     if !matches!(root.kind, BoxKind::TableCell | BoxKind::AnonymousBlock) {
         child_space.replaced_block = None;
@@ -3670,6 +3674,11 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
         local_space = ConstraintSpace { pct_inline: None, available: LogicalSize { inline: f32::INFINITY, ..space.available }, ..space.clone() };
         &local_space
     } else { space };
+    let limited = ctx.has_keyword_limits(id, style).then(|| {
+        let room = ConstraintSpace { fixed_inline: None, ..space.clone() };
+        ctx.with_inline_limits(id, style, &room)
+    });
+    let style = limited.as_deref().unwrap_or(style);
     let percent_basis = if measuring { None } else { Some(space.pct_inline.unwrap_or(space.available.inline).max(0.0)) };
     let basis = percent_basis.unwrap_or(0.0);
     let mut least_inline = None;
@@ -4663,7 +4672,7 @@ fn emit_line_items(
     record_relative_fragments(s, ctx.boxes, &ctx.text.fonts, block, line_ascent, line_descent, container, style);
     apply_line_span_decorations(s, plan, block, line_ascent, line_descent, container, style, tail_ellipsis);
     if has_atomic_or_oof {
-        collect_line_oofs(s, plan, origin, block, line_height, edges, container, style.writing_mode, style.direction, trims);
+        collect_line_oofs(s, ctx.boxes, plan, origin, block, line_height, edges, container, style.writing_mode, style.direction, (trims, share));
     }
     if retain_lines { ctx.fragments.push_line_items(&s.line_items) } else { (0, 0) }
 }
@@ -5257,7 +5266,7 @@ fn resolved_oof_level(before: Option<u8>, after: Option<u8>, base: u8) -> u8 {
     }
 }
 #[allow(clippy::too_many_arguments)]
-fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32, line_height: f32, edges: Edges, container: PhysicalSize, mode: WritingMode, dir: Direction, trims: bool) {
+fn collect_line_oofs(s: &mut InlineScratch, boxes: &BoxTree, plan: Plan, origin: f32, block: f32, line_height: f32, edges: Edges, container: PhysicalSize, mode: WritingMode, dir: Direction, (trims, share): (bool, f32)) {
     let count = plan.end.saturating_sub(plan.start);
     let has_oof = (plan.start..plan.end)
         .any(|i| matches!(s.items.get(i), Some(Item::Oof(..) | Item::OofBlock(..))));
@@ -5265,6 +5274,7 @@ fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32,
     let InlineScratch {
         items,
         parts_pool,
+        gaps,
         oofs,
         oof_levels,
         oof_widths,
@@ -5282,10 +5292,6 @@ fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32,
     oof_phys.reserve(count);
     oof_before.clear();
     oof_before.reserve(count);
-    // The space at the end of a line has no width, so a box behind it is where the text ends.
-    let last = (plan.start..plan.end).rev().find(|&i| {
-        !matches!(items[i], Item::Edge(_) | Item::Oof(..) | Item::OofBlock(..)) && !items[i].is_bidi_marker(parts_pool)
-    });
     let mut used = plan.indent;
     let mut before = None;
     for i in plan.start..plan.end {
@@ -5296,8 +5302,12 @@ fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32,
                 oof_before.push(before);
             }
             Some(item) => {
-                let hidden = if trims && last == Some(i) { item.trailing() } else { 0.0 };
-                let width = (item.width(used, parts_pool) - hidden).max(0.0);
+                // The space at the end of a line has no width, so a box behind it is where the text
+                // ends. Every other space is as wide as justification makes it.
+                let ends_line = trims && trailing_only_items(items, parts_pool, i + 1, plan.end);
+                let hidden = if ends_line { item.trailing() } else { 0.0 };
+                let extra = if share > 0.0 { share * justify::count_in_text(gaps, i) as f32 } else { 0.0 };
+                let width = (item.width(used, parts_pool) - hidden).max(0.0) + extra;
                 used += width;
                 oof_levels.push(line_item_level(&item, parts_pool, false).unwrap_or(base));
                 oof_widths.push(width);
@@ -5373,6 +5383,7 @@ fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32,
                 let rtl = oof_levels[vi] % 2 == 1;
                 pos.x_end = !mode.is_vertical() && rtl;
                 pos.y_end = mode.is_vertical() && rtl;
+                if let Some(own) = boxes.style(id) { crate::fc::replaced_oof::align_static(&mut pos, own, mode); }
                 let (dx, dy) = if mode.is_vertical() { (offset_y, offset_x) } else { (offset_x, offset_y) };
                 pos.x += dx;
                 pos.y += dy;
@@ -5386,6 +5397,7 @@ fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32,
                     mode,
                     dir,
                 );
+                if let Some(own) = boxes.style(id) { crate::fc::replaced_oof::align_static(&mut pos, own, mode); }
                 let (dx, dy) = if mode.is_vertical() { (offset_y, offset_x) } else { (offset_x, offset_y) };
                 pos.x += dx;
                 pos.y += dy;
@@ -5413,7 +5425,7 @@ fn trim_glyphs(glyphs: &mut [ShapedGlyph], start: u16, len: u16, vertical: bool)
 fn trailing_only_items(items: &[Item], pool: &[Part], mut index: usize, end: usize) -> bool {
     while index < end {
         match items.get(index) {
-            Some(Item::Edge(_) | Item::Oof(..) | Item::OofBlock(..)) => {}
+            Some(Item::Edge(_) | Item::Oof(..) | Item::OofBlock(..) | Item::PendingFloat(..) | Item::Float(_)) => {}
             Some(item) if item.is_bidi_marker(pool) || item.is_break_chance() => {}
             Some(item) if item.keeps_trailing(item.width(0.0, pool)) => {}
             _ => return false,

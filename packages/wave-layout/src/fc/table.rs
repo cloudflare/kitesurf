@@ -16,8 +16,8 @@ use crate::geometry::{
     WritingMode,
 };
 use crate::style_extract::{
-    BorderCollapse, BoxSizing, BoxStyle, CaptionSide, DisplayMode, FloatSide, LengthPctAuto,
-    OverflowMode, PositionKind, TableLayoutMode, VerticalAlign,
+    AlignValue, BorderCollapse, BoxSizing, BoxStyle, CaptionSide, DisplayMode, FloatSide,
+    LengthPctAuto, OverflowMode, PositionKind, TableLayoutMode, VerticalAlign,
 };
 use crate::{BoxId, FragmentId};
 use rustc_hash::FxHashMap;
@@ -659,6 +659,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         child.is_new_bfc = true;
         child.orthogonal = false;
         child.ignore_preferred_inline = false;
+        child.empties_scrollers = false;
         child.annotation_space = 0.0;
         let node = self.boxes.get(id);
         let style = style_of(self.boxes, id);
@@ -674,9 +675,10 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             child
         }
     }
-    fn probe_leaf_height(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, force_content: bool) -> f32 {
+    fn probe_leaf_height(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, force_content: bool, has_table_height: bool) -> f32 {
         let mut child = self.leaf_space(id, width, p, b, force_content);
         child.abs_block_y = abs_y;
+        child.empties_scrollers = has_table_height;
         let style = style_of(self.boxes, id).filter(|s| !s.writing_mode.is_vertical());
         let Some((style, own)) = style.and_then(|s| Some((s, specified_px(s.height)?.max(0.0)))) else {
             return self.ctx.probe(id, &child).size.height;
@@ -689,6 +691,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         };
         child.grown_box = Some(id);
         child.replaced_block = Some(own - inset);
+        child.empties_scrollers = true;
         self.ctx.probe(id, &child).size.height.max(own)
     }
     /// Whether an anonymous cell is laid out from a copy with the table's writing mode.
@@ -1201,6 +1204,11 @@ fn style_edges(style: &BoxStyle, basis: f32) -> [f32; 2] {
     [(1, 3), (0, 2)].map(|(start, end)| border[start] + border[end] + padding[start] + padding[end])
 }
 
+/// Whether `stretch` gives a positioned table the room between its insets. `normal` does not.
+fn stretches_between_insets(style: &BoxStyle) -> bool {
+    matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
+        && (style.align_self == AlignValue::Stretch || style.justify_self == AlignValue::Stretch)
+}
 #[rustfmt::skip]
 fn table_is_flex_or_grid_item(boxes: &BoxTree, box_id: BoxId) -> bool {
     let mut current = box_id;
@@ -1264,6 +1272,8 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         ConstraintSpace { content_sized: Some(table_id), ..space.clone() }.content_sized_box(table_id, raw_style)
     });
     let (raw_style, space) = content_sized.as_deref().map_or((raw_style, space), |own| (&own.0, &own.1));
+    let limited = ctx.own_limits(table_id, raw_style, space);
+    let raw_style = limited.as_deref().unwrap_or(raw_style);
     let is_root = ctx.boxes.root() == Some(box_id) || table.parent.is_none() || table.node_id.and_then(|id| ctx.doc.and_then(|d| d.element(id))).is_some_and(|el| &*el.local_name == "html");
     let (table_mode, table_dir) = if is_root {
         crate::fc::block::root_effective_mode_dir(ctx, box_id, raw_style)
@@ -1290,7 +1300,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let original_space = space;
     let owned_space = table_layout_space(original_space, table_mode, table_dir);
     let space = &owned_space;
-    let is_item = table_is_flex_or_grid_item(boxes, box_id);
+    let is_item = table_is_flex_or_grid_item(boxes, box_id) || stretches_between_insets(style);
     let imposed_width = space.used_inline.filter(|_| {
         matches!(style.width, LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }) || is_item
     });
@@ -1418,7 +1428,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let offsets = run.row_offsets(&st, style, table_block);
     run.percent_basis = content_width;
     let mut laid = run.plan_cells(&st, collapsed.as_ref(), &widths, sx);
-    let col_x = axis_positions(&widths, &st.collapsed_cols, grid_x, sx);
+    let col_x = axis_positions(&widths, &st.collapsed_cols, grid_x, sx, |_| false).0;
     let mut row_cells: Vec<Vec<usize>> = vec![Vec::new(); st.rows.len()];
     for (idx, lc) in laid.iter().enumerate() {
         if lc.cell.row < row_cells.len() { row_cells[lc.cell.row].push(idx); }
@@ -1448,7 +1458,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 child.abs_block_y = abs_y;
                 run.probe_cell_width(cell.box_id, &child)
             } else {
-                run.probe_leaf_height(cell.box_id, laid[idx].width, laid[idx].padding, laid[idx].border, abs_y, laid[idx].force_content)
+                run.probe_leaf_height(cell.box_id, laid[idx].width, laid[idx].padding, laid[idx].border, abs_y, laid[idx].force_content, !style.height.is_auto() && explicit_border_h.is_some())
             };
             let natural = raw.max(0.0);
             laid[idx].natural = natural;
@@ -1505,12 +1515,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
             row_definite[i] = true;
         }
     }
-    let base_grid_border = pb_block + if st.rows.is_empty() {
-        0.0
-    } else {
-        let visible_rows = visible_tracks(&st.collapsed_rows, st.rows.len());
-        rows.iter().sum::<f32>() + track_spacing(sy, visible_rows)
-    };
+    let base_grid_border = pb_block + if st.rows.is_empty() { 0.0 } else { row_positions(&st, &rows, 0.0, sy).1 + 2.0 * sy };
     let desired_grid = explicit_border_h.unwrap_or(base_grid_border);
     // A height or a maximum height never makes a table shorter than its rows.
     let target_grid_border = desired_grid.max(min_h).min(max_h.max(min_h)).max(base_grid_border);
@@ -1535,7 +1540,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         if st.collapsed_rows.get(i).copied().unwrap_or(false) { rows[i] = 0.0; }
     }
     let grid_border_h = target_grid_border;
-    let row_y_positions = axis_positions(&rows, &st.collapsed_rows, grid_top + sy, sy);
+    let row_y_positions = row_positions(&st, &rows, grid_top + sy, sy).0;
     let grid_border_bottom = grid_border_top + grid_border_h;
     let height = grid_border_bottom + bottom_total;
     // The rects of the parts count from the table box, which includes the captions.
@@ -1555,9 +1560,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         let x = col_x.get(cell.col).copied().unwrap_or(grid_x) + ox;
         let y = row_y_positions.get(cell.row).copied().unwrap_or(grid_top + sy) + oy;
         if !cell_visible(&st, &cell) {
-            let row_end = (cell.row + cell.row_span).min(st.rows.len());
-            let row_collapsed = (cell.row..row_end)
-                .all(|r| st.collapsed_rows.get(r).copied().unwrap_or(false));
+            let row_collapsed = st.collapsed_rows.get(cell.row).copied().unwrap_or(false);
             let col_collapsed = !cell_column_visible(&st, &cell);
             let spanned = spanned_size(&rows, &st.collapsed_rows, cell.row, cell.row_span, sy);
             let w = if col_collapsed { 0.0 } else { laid[idx].width };
@@ -2066,15 +2069,29 @@ fn visible_tracks(collapsed: &[bool], count: usize) -> usize {
 fn track_spacing(gap: f32, visible: usize) -> f32 {
     gap * if visible == 0 { 2.0 } else { visible as f32 + 1.0 }
 }
+/// Where each track starts, and where the last one ends. A collapsed track has no size and no gap,
+/// but every section keeps the gap to the one before it.
 #[rustfmt::skip]
-fn axis_positions(sizes: &[f32], collapsed: &[bool], origin: f32, gap: f32) -> Vec<f32> {
+fn axis_positions(sizes: &[f32], collapsed: &[bool], origin: f32, gap: f32, starts_section: impl Fn(usize) -> bool) -> (Vec<f32>, f32) {
     let (mut out, mut cursor) = (Vec::with_capacity(sizes.len()), origin);
+    let mut has_shown = false;
     for (i, &size) in sizes.iter().enumerate() {
+        if i > 0 && starts_section(i) {
+            cursor += gap;
+            has_shown = false;
+        }
+        let is_collapsed = collapsed.get(i).copied().unwrap_or(false);
+        if has_shown && !is_collapsed { cursor += gap; }
         out.push(cursor);
-        if collapsed.get(i).copied().unwrap_or(false) { continue; }
-        cursor += size + gap;
+        if is_collapsed { continue; }
+        cursor += size;
+        has_shown = true;
     }
-    out
+    (out, cursor)
+}
+#[rustfmt::skip]
+fn row_positions(st: &Structure, rows: &[f32], origin: f32, gap: f32) -> (Vec<f32>, f32) {
+    axis_positions(rows, &st.collapsed_rows, origin, gap, |row| st.rows[row].1 != st.rows[row - 1].1)
 }
 #[rustfmt::skip]
 fn spanned_size(sizes: &[f32], collapsed: &[bool], start: usize, span: usize, gap: f32) -> f32 {
@@ -2087,7 +2104,10 @@ fn spanned_size(sizes: &[f32], collapsed: &[bool], start: usize, span: usize, ga
         total += sizes[i];
         visible += 1;
     }
-    total + gap * visible.saturating_sub(1) as f32
+    // A cell that starts in a collapsed track also covers the gap behind it.
+    let starts_hidden = collapsed.get(start).copied().unwrap_or(false);
+    let gaps = if starts_hidden { visible } else { visible.saturating_sub(1) };
+    total + gap * gaps as f32
 }
 #[rustfmt::skip]
 fn distribute_row_extra(rows: &mut [f32], definite: &[bool], extra: f32) {
@@ -2179,13 +2199,13 @@ fn allocate_column_fragments(
 ) {
     if widths.is_empty() || rows.is_empty() { return; }
     if st.col_groups.is_empty() && st.col_ids.iter().all(Option::is_none) { return; }
-    let visible_rows = visible_tracks(&st.collapsed_rows, rows.len());
-    let height = rows.iter().sum::<f32>() + sy * visible_rows.saturating_sub(1) as f32;
-    let block = grid_top + sy;
-    let local_rect = |x: f32, width: f32| {
+    let height = row_positions(st, rows, 0.0, sy).1;
+    // A column without a width has no height, and a group without one is at the top of the table.
+    let mut is_in_empty_group = vec![false; widths.len()];
+    let local_rect = |x: f32, width: f32, in_empty_group: bool| {
         let logical = LogicalRect {
-            origin: crate::geometry::LogicalPoint { inline: x, block },
-            size: LogicalSize { inline: width, block: height },
+            origin: crate::geometry::LogicalPoint { inline: x, block: if in_empty_group { 0.0 } else { grid_top + sy } },
+            size: LogicalSize { inline: width, block: if width > 0.0 { height } else { 0.0 } },
         };
         let physical = logical.to_physical(phys_table_size, table_mode, table_dir);
         rect(physical.x - grid_origin.0, physical.y - grid_origin.1, physical.width, physical.height)
@@ -2194,14 +2214,16 @@ fn allocate_column_fragments(
         let end = end.min(widths.len());
         if end <= start { continue; }
         let (Some(&x), Some(&last), Some(&last_w)) = (col_x.get(start), col_x.get(end - 1), widths.get(end - 1)) else { continue; };
-        alloc_column_fragment(ctx, boxes, grid_frag, gid, local_rect(x, (last + last_w - x).max(0.0)));
+        let width = (last + last_w - x).max(0.0);
+        if width <= 0.0 { is_in_empty_group[start..end].fill(true); }
+        alloc_column_fragment(ctx, boxes, grid_frag, gid, local_rect(x, width, width <= 0.0));
     }
     let mut next = 0;
     for ids in st.col_ids[..st.col_ids.len().min(widths.len())].chunk_by(|a, b| a == b) {
         let (first, last) = (next, next + ids.len() - 1);
         next = last + 1;
         let (Some(id), Some(&x), Some(&last_x)) = (ids[0], col_x.get(first), col_x.get(last)) else { continue; };
-        alloc_column_fragment(ctx, boxes, grid_frag, id, local_rect(x, (last_x + widths[last] - x).max(0.0)));
+        alloc_column_fragment(ctx, boxes, grid_frag, id, local_rect(x, (last_x + widths[last] - x).max(0.0), is_in_empty_group[first]));
     }
 }
 #[rustfmt::skip]
@@ -3387,6 +3409,8 @@ mod tests {
             content_none: false,
             content_image: false,
             align_content_unsafe: false,
+            align_self_unsafe: false,
+            justify_self_unsafe: false,
             grid: None,
             column_count: 0,
             column_width: None,

@@ -635,8 +635,11 @@ fn place_segment_columns(
             continue;
         };
         let (_, inline_shift, block_shift) = column_shifts[index];
-        candidate.static_pos.x += inline_shift;
-        candidate.static_pos.y += block_shift;
+        let at = &mut candidate.static_pos;
+        at.x += inline_shift;
+        at.y += block_shift;
+        at.x_center = at.x_center.map(|center| center + inline_shift);
+        at.y_center = at.y_center.map(|center| center + block_shift);
     }
     ordered.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     let ordered_ids = ordered.into_iter().map(|(_, _, id)| id).collect();
