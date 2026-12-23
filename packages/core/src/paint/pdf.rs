@@ -13,7 +13,7 @@ use wave_layout::query::absolute_layout_rect;
 use wave_layout::FragmentId;
 
 use crate::paint::render::root_scroll;
-use crate::paint::scene_record::ImageInfo;
+use crate::paint::scene_record::{ImageInfo, RecordingScene};
 use crate::wave_doc::WaveDoc;
 
 const MAX_PAGES: u32 = 200;
@@ -62,21 +62,46 @@ pub(crate) fn record_doc_pdf_scenes(
     seen_images: &mut Vec<u64>,
 ) -> Vec<u8> {
     let bands = compute_page_bands(doc, content_h);
-    let mut out: Vec<u8> = Vec::new();
-    out.extend_from_slice(&(bands.len() as u32).to_le_bytes());
-    for (y_top, y_bot) in bands {
-        let framed = record_doc_pdf_page(
+    let total_pages = bands.len();
+    let mut out: Vec<u8> = Vec::with_capacity(4);
+    out.extend_from_slice(&(total_pages as u32).to_le_bytes());
+    let mut scene = RecordingScene::for_pdf();
+    let (mut page_bytes, mut pages_done) = (0usize, 0usize);
+    for (index, (y_top, y_bot)) in bands.into_iter().enumerate() {
+        if pages_done > 0 {
+            let remaining = total_pages - index;
+            let average = page_bytes.checked_div(pages_done).unwrap_or(0);
+            let estimate = average.saturating_mul(remaining);
+            let wanted = out.len().saturating_add(estimate);
+            if out.capacity() < wanted {
+                out.reserve_exact(wanted - out.len());
+            }
+        }
+        let start = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        record_doc_pdf_page(
             doc,
             content_w,
             (y_top, y_bot),
             fonts_ref,
             images_ref,
             seen_images,
+            PdfPageBuffer {
+                scene: &mut scene,
+                out: &mut out,
+            },
         );
-        out.extend_from_slice(&(framed.len() as u32).to_le_bytes());
-        out.extend_from_slice(&framed);
+        let len = out.len() - start - 4;
+        out[start..start + 4].copy_from_slice(&(len as u32).to_le_bytes());
+        page_bytes += len;
+        pages_done += 1;
     }
     out
+}
+
+pub(crate) struct PdfPageBuffer<'a> {
+    pub scene: &'a mut RecordingScene,
+    pub out: &'a mut Vec<u8>,
 }
 
 pub(crate) fn record_doc_pdf_page(
@@ -86,7 +111,8 @@ pub(crate) fn record_doc_pdf_page(
     fonts_ref: &mut HashMap<u64, (peniko::Blob<u8>, u32)>,
     images_ref: &mut HashMap<u64, ImageInfo>,
     seen_images: &mut Vec<u64>,
-) -> Vec<u8> {
+    page: PdfPageBuffer<'_>,
+) {
     let stripe_h = (y_bot - y_top).ceil().max(1.0) as u32;
     // A page band moves the viewport scroll and the keep extent. Restore both before returning,
     // or the last band's scroll leaks into hit testing and geometry after the PDF stream ends.
@@ -103,7 +129,8 @@ pub(crate) fn record_doc_pdf_page(
         } = doc;
         layout.ensure_visible_inline_shaped(dom, text);
     }
-    let mut scene = crate::paint::scene_record::RecordingScene::for_pdf();
+    let scene = page.scene;
+    scene.reset_page();
     scene.set_render_region(y_top as u32, stripe_h);
     let clip = PhysicalRect {
         x: 0.0,
@@ -112,16 +139,15 @@ pub(crate) fn record_doc_pdf_page(
         height: stripe_h as f32,
     };
     // The replay paints the page's white background unless the caller omits it.
-    doc.paint_into_recording_scene(&mut scene, clip, true);
+    doc.paint_into_recording_scene(scene, clip, true);
     scene.set_viewport(content_w, stripe_h, 0, y_top as u32);
     seen_images.extend(scene.image_hashes());
-    crate::paint::render::cache_recorded_resources(&mut scene, fonts_ref, images_ref);
-    let framed = scene.finish_framed();
+    crate::paint::render::cache_recorded_resources(scene, fonts_ref, images_ref);
+    scene.write_framed(page.out);
     evict_recorded_page_layouts(doc);
     doc.layout.set_inline_keep_extent(entry_keep);
     doc.layout.set_page_scroll(entry_scroll.x, entry_scroll.y);
     doc.dom.set_media_type(entry_print);
-    framed
 }
 
 /// Release text shaped only for the pages already recorded. Wave evicts inline layouts during

@@ -10,7 +10,9 @@ use wasm_bindgen::prelude::*;
 
 use crate::paint::pdf::{
     compute_page_bands, evict_recorded_page_layouts, max_printed_height, record_doc_pdf_page,
+    PdfPageBuffer,
 };
+use crate::paint::scene_record::RecordingScene;
 use crate::paint::scene_replay::content_box;
 use crate::wave_doc::WaveDoc;
 use crate::{emulated_color_scheme, DomHandle, LayoutMode};
@@ -21,6 +23,7 @@ pub struct PdfSceneStream {
     content_width: u32,
     next: usize,
     entry_print: bool,
+    scene: std::panic::AssertUnwindSafe<RecordingScene>,
 }
 
 #[wasm_bindgen]
@@ -37,7 +40,7 @@ impl PdfSceneStream {
             dom.restore_print_media(self.entry_print);
             return Ok(Vec::new());
         };
-        let page = record_stream_page(dom, self.content_width, band)?;
+        let page = record_stream_page(dom, self.content_width, band, &mut self.scene.0)?;
         self.next += 1;
         if self.next >= self.bands.len() {
             dom.release_inline_keep_extent();
@@ -53,6 +56,7 @@ fn record_stream_page(
     dom: &DomHandle,
     content_width: u32,
     band: (f64, f64),
+    scene: &mut RecordingScene,
 ) -> Result<Vec<u8>, JsError> {
     let mut doc = dom
         .doc
@@ -67,6 +71,7 @@ fn record_stream_page(
         .try_borrow_mut()
         .map_err(|_| JsError::new("PDF image cache busy"))?;
     let mut seen_images = Vec::new();
+    let mut out = Vec::new();
     let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         record_doc_pdf_page(
             &mut doc,
@@ -75,6 +80,10 @@ fn record_stream_page(
             &mut fonts,
             &mut images,
             &mut seen_images,
+            PdfPageBuffer {
+                scene,
+                out: &mut out,
+            },
         )
     }));
     drop(images);
@@ -85,9 +94,9 @@ fn record_stream_page(
     if let Ok(mut recency) = dom.rbi_image_recency.try_borrow_mut() {
         recency.note(seen_images);
     }
-    let page = recorded.map_err(|_| JsError::new("PDF page recording panicked"))?;
+    recorded.map_err(|_| JsError::new("PDF page recording panicked"))?;
     cleanup.map_err(|_| JsError::new("PDF page cleanup panicked"))?;
-    Ok(page)
+    Ok(out)
 }
 
 // Keep cleanup separate for the same pinned-toolchain WebAssemblyCFGStackify SIGBUS workaround.
@@ -157,6 +166,7 @@ impl DomHandle {
             content_width,
             next: 0,
             entry_print,
+            scene: std::panic::AssertUnwindSafe(RecordingScene::for_pdf()),
         })
     }
 

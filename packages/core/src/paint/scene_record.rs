@@ -328,8 +328,12 @@ impl RecordingScene {
     }
 
     pub fn finish_framed(self) -> Vec<u8> {
-        let has_resources = !self.images.is_empty() || !self.fonts.is_empty();
+        let mut out = Vec::with_capacity(self.framed_capacity());
+        self.write_framed(&mut out);
+        out
+    }
 
+    fn framed_capacity(&self) -> usize {
         let mut resource_bytes_estimate = 0usize;
         for info in self.images.values() {
             let payload_len = match info.format {
@@ -341,22 +345,25 @@ impl RecordingScene {
         }
         resource_bytes_estimate +=
             (RESOURCE_ENTRY_HEADER_BYTES + FONT_METADATA_BYTES) * self.fonts.len();
-
-        let emit_meta = self.op_count > 0;
-        let meta_len = if emit_meta { 5 } else { 0 };
-        let capacity = HEADER_SIZE
+        let meta_len = if self.op_count > 0 { 5 } else { 0 };
+        HEADER_SIZE
             + meta_len
             + self.buf.len()
             + SCENE_RESOURCE_COUNT_BYTES
-            + resource_bytes_estimate;
-        let mut out = Vec::with_capacity(capacity);
+            + resource_bytes_estimate
+    }
 
+    pub(crate) fn write_framed(&self, out: &mut Vec<u8>) {
+        let has_resources = !self.images.is_empty() || !self.fonts.is_empty();
+        let emit_meta = self.op_count > 0;
+        let meta_len = if emit_meta { 5 } else { 0 };
         let resource_offset: u32 = if has_resources {
             (HEADER_SIZE + meta_len + self.buf.len()) as u32
         } else {
             0
         };
 
+        let header_start = out.len();
         out.extend_from_slice(&HEADER_MAGIC);
         out.extend_from_slice(&WIRE_VERSION.to_le_bytes());
         out.extend_from_slice(&self.viewport_w.to_le_bytes());
@@ -367,7 +374,7 @@ impl RecordingScene {
         out.extend_from_slice(&resource_offset.to_le_bytes());
         out.extend_from_slice(&self.render_top_y.to_le_bytes());
         out.extend_from_slice(&self.render_h.to_le_bytes());
-        debug_assert_eq!(out.len(), HEADER_SIZE);
+        debug_assert_eq!(out.len(), header_start + HEADER_SIZE);
 
         if emit_meta {
             let rw = self.viewport_w as f64;
@@ -420,7 +427,7 @@ impl RecordingScene {
                     _ => &[],
                 };
                 write_resource_entry(
-                    &mut out,
+                    out,
                     *hash,
                     info.width,
                     info.height,
@@ -435,7 +442,7 @@ impl RecordingScene {
                 payload[8..16].copy_from_slice(&meta.blob_hash.to_le_bytes());
                 payload[16..20].copy_from_slice(&meta.face_index.to_le_bytes());
                 write_resource_entry(
-                    &mut out,
+                    out,
                     font_id as u64,
                     0,
                     meta.upem as u32,
@@ -445,7 +452,25 @@ impl RecordingScene {
                 );
             }
         }
-        out
+    }
+
+    /// Clear the per-page state so the scene's buffers can be reused for another page.
+    pub(crate) fn reset_page(&mut self) {
+        <Self as anyrender::PaintScene>::reset(self);
+        self.fonts.clear();
+        self.images.clear();
+        self.image_rgba_bytes_total = 0;
+        self.glyph_outlines.clear();
+        self.glyph_seen = GlyphSeen::default();
+        self.font_bytes.clear();
+        self.font_tables = FontTableCache::default();
+        self.viewport_w = 0;
+        self.viewport_h = 0;
+        self.scroll_x = 0;
+        self.scroll_y = 0;
+        self.render_top_y = 0;
+        self.render_h = 0;
+        self.raw_image_bytes = 0;
     }
 
     pub fn drain_image_needed(&mut self) -> Vec<(u64, u32, u32)> {
