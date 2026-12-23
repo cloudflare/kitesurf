@@ -2395,8 +2395,14 @@ fn offer_collapsed_column_edges(
         paint_horizontal_order(2),
         edges[2],
     );
-    let group_start = col_index == 0 || columns[col_index - 1].group != Some(group);
-    let group_end = col_index + 1 == cols || columns[col_index + 1].group != Some(group);
+    // The grid may have more columns than there are column elements.
+    let in_group = |index: usize| {
+        columns
+            .get(index)
+            .is_some_and(|col| col.group == Some(group))
+    };
+    let group_start = col_index == 0 || !in_group(col_index - 1);
+    let group_end = col_index + 1 == cols || !in_group(col_index + 1);
     if group_start {
         for r in 0..rows {
             offer_collapsed(

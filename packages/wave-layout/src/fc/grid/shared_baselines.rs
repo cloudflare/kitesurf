@@ -71,7 +71,7 @@ pub(super) fn has_inline_baseline(
             return false;
         }
         let s = ctx.boxes.style_by_id(node.style_id);
-        if s.grid_template_columns == GridTrackList::Subgrid {
+        if is_subgrid_in(s, Axis::Columns) {
             return false;
         }
         matches!(
@@ -105,7 +105,7 @@ pub(super) fn grow_columns_for_baselines(
                 continue;
             }
             let s = boxes.style_by_id(node.style_id);
-            if s.grid_template_columns == GridTrackList::Subgrid {
+            if is_subgrid_in(s, Axis::Columns) {
                 continue;
             }
             let align = effective(

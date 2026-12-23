@@ -2477,6 +2477,8 @@ fn paint_text_run<S: PaintSink>(
     // order starts, which is the one before it in a right-to-left run.
     let mut prev: Option<(u32, u32)> = None;
     let count = source.len();
+    // Glyphs sit at quarters of a pixel, so rounding in layout does not change how they look.
+    let snap = |x: f32| (x * 4.0).round() / 4.0;
     for index in 0..count {
         let glyph = if reverse_source {
             &source[count - 1 - index]
@@ -2496,7 +2498,7 @@ fn paint_text_run<S: PaintSink>(
         let (ox, oy) = if vert { (pen, 0.0) } else { (bx + pen, by) };
         glyph_scratch.push(PaintGlyph {
             glyph_id: glyph.glyph_id,
-            x: ox + glyph.x_offset,
+            x: snap(ox + glyph.x_offset),
             y: oy + glyph.y_offset,
             source_start: cluster,
             source_end: end,

@@ -39,6 +39,7 @@ use style::properties::generated::longhands::_moz_box_orient::computed_value::T 
 use style::values::specified::box_::DisplayInside;
 
 mod children;
+mod fieldset;
 mod first_letter;
 mod inline_split;
 mod ordinals;
@@ -133,6 +134,8 @@ struct Builder<'a> {
     first_letter: first_letter::FirstLetterState,
     inline_split: inline_split::InlineSplitState,
     has_first_line: bool,
+    /// The legend of the fieldset whose children are being built.
+    legend: Option<NodeId>,
     has_loose_items: bool,
     has_loose_numbers: bool,
     /// Counters that the elements so far change for those outside of the parent, which has not
@@ -170,6 +173,7 @@ impl<'a> Builder<'a> {
             first_letter: first_letter::FirstLetterState::new(doc),
             inline_split: inline_split::InlineSplitState::default(),
             has_first_line: doc.may_have_pseudo_rules(&PseudoElement::FirstLine),
+            legend: None,
             has_loose_items: false,
             has_loose_numbers: false,
             changed: Counters::default(),
@@ -327,6 +331,37 @@ impl Builder<'_> {
         (all, reset)
     }
 
+    /// Put the children from `mark` on in a block. Out of line to keep the recursive frames small.
+    #[inline(never)]
+    fn wrap_children(&mut self, mark: usize, style: StyleId) {
+        let parent = self.tree.style_by_id(style);
+        let block = BoxStyle::inherited_for_anonymous(parent, DisplayMode::Block);
+        let block = self.tree.push_style(block);
+        let node = BoxNode::new(BoxKind::Block, None, block);
+        let wrapper = self.tree.alloc_box(node);
+        for child in self.child_stack.drain(mark..) {
+            self.tree.append_child(wrapper, child);
+        }
+        self.child_stack.push(wrapper);
+    }
+
+    /// The style of a `<wbr>`, which is only a chance to break, whatever its own style says.
+    #[inline(never)]
+    fn break_chance_style(&mut self, style: StyleId) -> StyleId {
+        let own = self.tree.style_by_id(style);
+        let is_plain = own.display == DisplayMode::Inline
+            && own.position == PositionKind::Static
+            && own.float == FloatSide::None;
+        if is_plain {
+            return style;
+        }
+        let mut plain = own.clone();
+        plain.display = DisplayMode::Inline;
+        plain.position = PositionKind::Static;
+        plain.float = FloatSide::None;
+        self.tree.push_style(plain)
+    }
+
     fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
         let doc = self.doc;
         let inlinize = self.is_ruby_level_element(node, style);
@@ -387,12 +422,17 @@ impl Builder<'_> {
                 }
                 return;
             }
+            let mark = self.child_stack.len();
             for_each_flat_child(doc, node, |child| {
                 if Some(child) == summary {
                     return;
                 }
                 self.build_node(child, style, kind, inlinize);
             });
+            // The content of the element is one item of a flex or grid container.
+            if matches!(kind, BoxKind::Flex | BoxKind::Grid) && self.child_stack.len() > mark {
+                self.wrap_children(mark, style);
+            }
             return;
         }
         let optgroup = doc
@@ -600,9 +640,7 @@ impl Builder<'_> {
             return;
         };
         let mut style = self.element_style(node, el);
-        if shows_alt_text(self.doc, node, el)
-            && self.tree.style_by_id(style).display == DisplayMode::Inline
-        {
+        if shows_alt_text(self.doc, node, el) {
             style = self.alt_text_style(style);
         }
         let blockified_rt = matches!(&*el.local_name, "rt" | "rp") && {
@@ -615,6 +653,10 @@ impl Builder<'_> {
         if inlinize && !blockified_rt {
             style = self.inlinized_style(style);
         }
+        if self.legend == Some(node) {
+            style = self.legend_style(style);
+        }
+        style = self.fieldset_style(el, style);
         let rows = listbox_rows(self.doc, node, el);
         if let Some(rows) = rows {
             let base = self.tree.style_by_id(style);
@@ -629,9 +671,13 @@ impl Builder<'_> {
                 style = self.tree.push_style(listbox);
             }
         }
-        let display = self.tree.style_by_id(style).display;
+        let mut display = self.tree.style_by_id(style).display;
         if display == DisplayMode::None || is_unused_embed(self.doc, node, el) {
             return;
+        }
+        if &*el.local_name == "wbr" && el.ns.is_html() {
+            style = self.break_chance_style(style);
+            display = DisplayMode::Inline;
         }
         if self.tree.style_by_id(style).content_image()
             && box_kind_for_element(self.doc, node, el, display, rows.is_some())
@@ -695,8 +741,11 @@ impl Builder<'_> {
         is_list_item: bool,
     ) {
         let extra_idx = self.element_meta_idx(node, el, kind, style);
-        let needs_full =
-            is_list_item || self.has_generated_pseudo(node) || self.first_letter.is_searching();
+        let legend = self.rendered_legend(node, el);
+        let needs_full = is_list_item
+            || legend.is_some()
+            || self.has_generated_pseudo(node)
+            || self.first_letter.is_searching();
         if is_direct_inline_host(kind)
             && !needs_full
             && !is_editing_host(self.doc, node)
@@ -715,7 +764,12 @@ impl Builder<'_> {
         if is_list_item {
             self.push_list_marker(node, style);
         }
-        self.build_children(node, style, kind);
+        let outer_legend = std::mem::replace(&mut self.legend, legend);
+        // A text field shows its value, which is laid out apart from the boxes.
+        if el.local_name != local_name!("textarea") {
+            self.build_children(node, style, kind);
+        }
+        self.legend = outer_legend;
         self.push_pseudo(node, PseudoElement::After);
         if holds_placeholder_line(kind)
             && el.local_name != local_name!("fieldset")
@@ -730,6 +784,11 @@ impl Builder<'_> {
         if kind == BoxKind::Inline {
             self.push_inline_element(node, style, mark);
             return;
+        }
+        let (mut style, mut kind) = (style, kind);
+        if self.wraps_fieldset_content(el, legend, kind, style) {
+            self.wrap_fieldset_content(legend, style, kind, mark);
+            (style, kind) = self.fieldset_frame(style);
         }
         let mut box_node = BoxNode::new(kind, Some(node), style);
         box_node.extra_idx = extra_idx;
@@ -841,7 +900,10 @@ impl Builder<'_> {
                 return id;
             }
             let style = element_box_style(el, computed);
-            let id = self.tree.push_style(style);
+            // Elements that were styled one at a time have equal styles at other addresses.
+            let hash = style.hash64();
+            let known = self.tree.find_style_with_hash(&style, hash);
+            let id = known.unwrap_or_else(|| self.tree.push_style_hashed(style, hash));
             self.tree.cache_computed_style(key, id);
             id
         }) {
@@ -860,16 +922,25 @@ impl Builder<'_> {
     }
 
     /// An inline image that shows text is an inline-block so its icon can float beside the text,
-    /// and its width and height attributes no longer size the box.
+    /// and its width and height attributes no longer size the box. The text is never in columns.
     fn alt_text_style(&mut self, base: StyleId) -> StyleId {
         if let Some(&cached) = self.alt_text_style_cache.get(&base) {
             return cached;
         }
         let mut cloned = self.tree.style_by_id(base).clone();
-        cloned.display = DisplayMode::InlineBlock;
-        cloned.width = LengthPctAuto::Auto;
-        cloned.height = LengthPctAuto::Auto;
-        cloned.aspect_ratio = None;
+        if cloned.display == DisplayMode::Inline {
+            cloned.display = DisplayMode::InlineBlock;
+            cloned.width = LengthPctAuto::Auto;
+            cloned.height = LengthPctAuto::Auto;
+            cloned.aspect_ratio = None;
+        }
+        if cloned.is_multicol() {
+            if let Some(rare) = cloned.rare.as_mut().map(Arc::make_mut) {
+                rare.column_count = 0;
+                rare.column_width = None;
+                rare.column_height = None;
+            }
+        }
         let id = self.tree.push_style(cloned);
         self.alt_text_style_cache.insert(base, id);
         id
@@ -915,6 +986,17 @@ impl Builder<'_> {
         id
     }
 
+    fn with_display(&mut self, base: StyleId, display: DisplayMode) -> StyleId {
+        if let Some(&cached) = self.display_override_cache.get(&(base, display)) {
+            return cached;
+        }
+        let mut style = self.tree.style_by_id(base).clone();
+        style.display = display;
+        let id = self.tree.push_style(style);
+        self.display_override_cache.insert((base, display), id);
+        id
+    }
+
     fn makes_line_or_block(&self, id: BoxId) -> bool {
         let Some(node) = self.tree.get(id) else {
             return false;
@@ -936,12 +1018,12 @@ impl Builder<'_> {
     }
 
     fn inline_makes_line(&self, id: BoxId, node: &BoxNode) -> bool {
-        let is_br = node.node_id.is_some_and(|nid| {
+        let is_break = node.node_id.is_some_and(|nid| {
             self.doc
                 .element(nid)
-                .is_some_and(|el| &*el.local_name == "br")
+                .is_some_and(|el| matches!(&*el.local_name, "br" | "wbr"))
         });
-        is_br
+        is_break
             || self
                 .tree
                 .children(id)
@@ -2087,7 +2169,7 @@ fn listbox_row_height(base: &BoxStyle, fonts: Option<&FontRegistry>) -> f32 {
 }
 
 /// Date and time editors size their fields linearly in the control font size plus a fixed frame,
-/// and their inner field wrapper adds 2px of height.
+/// and their inner field wrapper adds 2px of height. The picker icon is a little taller than 1em.
 fn date_time_intrinsic(kind: &str, style: &BoxStyle, fonts: Option<&FontRegistry>) -> (f32, f32) {
     let (slope, offset) = match kind {
         "date" => (8.2, 10.0),
@@ -2097,13 +2179,15 @@ fn date_time_intrinsic(kind: &str, style: &BoxStyle, fonts: Option<&FontRegistry
         _ => (12.4, 14.0),
     };
     let (_, _, height) = crate::fc::inline::text_field_metrics(fonts, style);
-    (slope * style.font_size + offset, height + 2.0)
+    let line = style.line_height.unwrap_or(height);
+    let height = line.max(style.font_size + 2.0) + 2.0;
+    (slope * style.font_size + offset, height)
 }
 
 /// The file control's two labels and button frame scale with the control font size.
-fn file_input_intrinsic(style: &BoxStyle) -> (f32, f32) {
-    let (_, height) = crate::fc::inline::file_button_metrics(style.font_size);
-    ((19.45 * style.font_size).ceil(), height)
+fn file_input_intrinsic(style: &BoxStyle, fonts: Option<&FontRegistry>) -> (f32, f32) {
+    let (ascent, descent) = crate::fc::inline::file_line_metrics(fonts, style);
+    ((19.45 * style.font_size).ceil(), ascent + descent)
 }
 
 fn text_input_intrinsic(
@@ -2114,7 +2198,12 @@ fn text_input_intrinsic(
 ) -> (f32, f32) {
     let size = parse_html_integer(doc.attr(node, &LocalName::from("size")), 20);
     let (average, ascent, height) = crate::fc::inline::text_field_metrics(fonts, style);
-    (text_field_width(average, ascent, size), height)
+    // A line height below the font size counts as `normal`.
+    let own = style.line_height.filter(|&line| line > style.font_size);
+    (
+        text_field_width(average, ascent, size),
+        own.unwrap_or(height),
+    )
 }
 
 fn textarea_intrinsic(
@@ -2126,6 +2215,7 @@ fn textarea_intrinsic(
     let cols = parse_html_integer(doc.attr(node, &LocalName::from("cols")), 20);
     let rows = parse_html_integer(doc.attr(node, &LocalName::from("rows")), 2);
     let (average, _ascent, height) = crate::fc::inline::text_field_metrics(fonts, style);
+    let height = style.line_height.unwrap_or(height);
     let gutter = match style.overflow_y {
         crate::style_extract::OverflowMode::Auto | crate::style_extract::OverflowMode::Scroll => {
             16.0
@@ -2152,8 +2242,15 @@ fn populate_replaced_metadata(
             true
         }
         Some(ReplacedData::Image(image)) => {
-            set_u32_dimensions(meta, image.natural_width, image.natural_height);
-            image.natural_width > 0 && image.natural_height > 0
+            let zoom = doc
+                .with_computed_style(node, |cv| cv.effective_zoom.value())
+                .unwrap_or(1.0);
+            set_natural_dimensions(
+                meta,
+                image.natural_width * zoom,
+                image.natural_height * zoom,
+            );
+            image.natural_width > 0.0 && image.natural_height > 0.0
         }
         Some(ReplacedData::Svg(snapshot)) => {
             meta.natural_width = snapshot.natural_width.or(meta.natural_width);
@@ -2250,7 +2347,7 @@ fn apply_default_form_control(
         ("input", "date" | "time" | "week" | "month" | "datetime-local") => {
             date_time_intrinsic(input_type.as_str(), style, fonts)
         }
-        ("input", "file") => file_input_intrinsic(style),
+        ("input", "file") => file_input_intrinsic(style, fonts),
         ("input", "color") => COLOR_SIZE,
         ("input", _) => text_input_intrinsic(doc, node, style, fonts),
         ("textarea", _) => textarea_intrinsic(doc, node, style, fonts),
@@ -2829,6 +2926,8 @@ pub fn sync_dirty_styles(
                     let sid = inline_text_style_id(tree, base_id);
                     updates.push((id, sid));
                 }
+            } else if dirty && holds_fieldset_content(tree, id) {
+                return None;
             } else if dirty {
                 // Each piece of a split element has its own edges, and edges decide which pieces
                 // and lines exist at all.
@@ -2860,7 +2959,12 @@ pub fn sync_dirty_styles(
     Some(tree.restyle_boxes(updates))
 }
 
-fn parse_table_span(doc: &Document, node: NodeId, name: &str) -> u16 {
+/// Whether the box and its anonymous content share one style, of a flex or grid fieldset.
+fn holds_fieldset_content(tree: &BoxTree, id: BoxId) -> bool {
+    crate::fc::fieldset::content_container(tree, id).is_some()
+}
+
+pub(crate) fn parse_table_span(doc: &Document, node: NodeId, name: &str) -> u16 {
     let attr = LocalName::from(name);
     let raw = doc.attr(node, &attr);
     let parsed = raw.and_then(|raw| raw.trim().parse::<i64>().ok());
@@ -3026,6 +3130,14 @@ mod tests {
             while let Some(current) = stack.pop() {
                 text.extend(tree.text(current, &doc));
                 stack.extend(tree.children(current));
+                // The box of an element with only text has no boxes for it.
+                let own = tree.get(current).filter(|b| b.is_inline_dom_direct());
+                let texts = own.and_then(|b| b.node_id).into_iter();
+                text.extend(
+                    texts
+                        .flat_map(|node| doc.children(node))
+                        .filter_map(|id| doc.text(id)),
+                );
             }
             text
         };
@@ -3138,8 +3250,8 @@ mod tests {
             .replaced = Some(Box::new(ReplacedData::Image(
             wave_dom::element::ImageResourceState {
                 src: "".into(),
-                natural_width: 20,
-                natural_height: 50,
+                natural_width: 20.0,
+                natural_height: 50.0,
                 loaded: true,
                 dims_only: false,
                 request_id: 0,

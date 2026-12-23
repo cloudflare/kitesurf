@@ -273,6 +273,11 @@ impl PhysicalEdges {
     }
 }
 
+/// The next multiple of 1/64 px, so that a box holds its text once both are rounded.
+pub(crate) fn ceil_to_layout_unit(value: f32) -> f32 {
+    (value * 64.0 - 0.064).ceil() / 64.0
+}
+
 /// Intrinsic content widths on the inline axis.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct IntrinsicSizes {

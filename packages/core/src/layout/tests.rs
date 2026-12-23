@@ -154,3 +154,4 @@ mod multicol_rows;
 mod multicol_spanners;
 mod natural_sizes;
 mod percentage_heights;
+mod sizing_rules;

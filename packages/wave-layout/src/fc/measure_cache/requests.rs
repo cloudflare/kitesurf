@@ -64,6 +64,12 @@ impl Marks {
         self.0[index] = pass.max(1);
     }
 
+    pub(super) fn clear(&mut self, id: BoxId) {
+        if let Some(pass) = self.0.get_mut(id.index() as usize) {
+            *pass = 0;
+        }
+    }
+
     pub(super) fn is_set(&self, id: BoxId, valid_from: u32) -> bool {
         let pass = self.0.get(id.index() as usize).copied().unwrap_or(0);
         pass != 0 && pass >= valid_from
@@ -94,7 +100,7 @@ pub(super) struct Requests {
 
 impl Requests {
     pub(super) fn is_empty(&self) -> bool {
-        self.by_box.is_empty()
+        self.by_box.is_empty() && self.lost.0.is_empty()
     }
 
     pub(super) fn note(
@@ -126,6 +132,10 @@ impl Requests {
 
     pub(super) fn lose(&mut self, id: BoxId, pass: u32) {
         self.lost.set(id, pass);
+    }
+
+    pub(super) fn forget_lost(&mut self, id: BoxId) {
+        self.lost.clear(id);
     }
 
     pub(super) fn has_lost(&self, id: BoxId, valid_from: u32) -> bool {

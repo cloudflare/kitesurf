@@ -10,7 +10,7 @@ use crate::box_tree::{BoxKind, BoxTree};
 use crate::fragment::{
     ColumnInfo, Fragment, FragmentInit, FragmentPayload, FragmentTree, LineBox, LineItem,
 };
-use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, WritingMode};
+use crate::geometry::{ceil_to_layout_unit, Direction, PhysicalEdges, PhysicalRect, WritingMode};
 use crate::style_extract::{BoxStyle, BreakValue, OverflowMode, PositionKind};
 use crate::FragmentId;
 
@@ -24,8 +24,16 @@ pub(super) struct Breaks {
     pub(super) monolithic: Vec<(f32, f32)>,
     pub(super) avoid_before: Vec<f32>,
     pub(super) min_first: Vec<(f32, f32)>,
+    /// Block size of the tallest line, uncut box or box edge. Balanced columns are as tall.
+    pub(super) tallest: f32,
+    /// Where content touches the edges of its box. Balanced columns are not cut there.
+    glued: Vec<f32>,
+    /// Where lines, uncut boxes and box edges end.
+    bottoms: Vec<f32>,
     pub(super) first_top: Option<f32>,
     pub(super) end: f32,
+    /// The margin after the last box. It takes part in the height, but no column starts in it.
+    pub(super) end_margin: f32,
     pub(super) paragraphs: Vec<Paragraph>,
     pub(super) overflow: Overflow,
     /// Block margins between boxes. The rest of a margin does not continue in the next column.
@@ -178,6 +186,50 @@ impl Breaks {
         }
     }
 
+    fn is_glued(&self, cut: f32) -> bool {
+        let next = self.glued.partition_point(|&y| y < cut - EPS);
+        self.glued.get(next).is_some_and(|&y| y <= cut + EPS)
+    }
+
+    /// Height of `count` columns that share out the content from `start` to `end` with no regard
+    /// for what cannot be cut. Columns that no forced break asks for go where they help the most.
+    pub(super) fn even_height(&self, start: f32, end: f32, count: usize) -> f32 {
+        let first = self.forced.partition_point(|&y| y <= start + EPS);
+        let mut runs: Vec<(f32, u16)> = Vec::new();
+        let mut from = start;
+        for &forced in self.forced[first..].iter().take_while(|&&y| y <= end + EPS) {
+            runs.push((forced - from, 1));
+            from = forced;
+        }
+        runs.push((end - from, 1));
+        let share = |&(size, columns): &(f32, u16)| size / f32::from(columns);
+        for _ in runs.len()..count {
+            let largest = runs.iter_mut().max_by(|a, b| share(a).total_cmp(&share(b)));
+            let Some((_, columns)) = largest else { break };
+            *columns += 1;
+        }
+        ceil_to_layout_unit(runs.iter().map(share).fold(0.0, f32::max))
+    }
+
+    /// How much taller `count` columns of `height` from `start` have to be for more to fit in one
+    /// of them, or `None` when everything fits.
+    pub(super) fn shortage(&self, mut start: f32, height: f32, count: usize) -> Option<f32> {
+        let mut least: Option<f32> = None;
+        for _ in 0..count {
+            let end = start + height;
+            if end >= self.end - EPS {
+                break;
+            }
+            let cut = choose_cut(self, start, height).max(start + EPS);
+            let next = self.bottoms.partition_point(|&bottom| bottom <= end + EPS);
+            if let Some(bottom) = self.bottoms.get(next).filter(|_| !self.is_forced(cut)) {
+                least = Some(least.map_or(bottom - end, |least| least.min(bottom - end)));
+            }
+            start = self.after_margin(cut.min(self.end));
+        }
+        least
+    }
+
     fn note_margin(&mut self, start: Option<f32>, end: f32) {
         if let Some(start) = start.filter(|&start| end > start + EPS) {
             self.margins.push((start, end));
@@ -235,6 +287,8 @@ pub(super) fn sort_breaks(breaks: &mut Breaks) {
     breaks.avoid_before.sort_by(f32::total_cmp);
     breaks.avoid_before.dedup_by(|a, b| (*a - *b).abs() < EPS);
     breaks.min_first.sort_by(|a, b| a.0.total_cmp(&b.0));
+    breaks.glued.sort_by(f32::total_cmp);
+    breaks.bottoms.sort_by(f32::total_cmp);
     breaks.margins.sort_by(|a, b| a.0.total_cmp(&b.0));
 }
 
@@ -292,11 +346,11 @@ fn visit_breaks(
     let border = fragment.border(tree).to_logical(mode, dir);
     let padding = fragment.padding(tree).to_logical(mode, dir);
     let block_start_bp = border.block_start + padding.block_start;
+    let block_end_bp = border.block_end + padding.block_end;
     if height > EPS {
         if block_start_bp > EPS {
             breaks.min_first.push((top, top + block_start_bp));
         }
-        let block_end_bp = border.block_end + padding.block_end;
         if block_start_bp + block_end_bp > height - EPS && tree.children(id).next().is_none() {
             breaks.avoid.push((top, bottom));
         }
@@ -314,6 +368,7 @@ fn visit_breaks(
                 .push((top - margin.block_start, margin_bottom));
         }
     }
+    let mut is_uncut = false;
     if let Some(style) = style {
         if is_forced(style.break_before) {
             breaks.forced.push(top);
@@ -331,12 +386,16 @@ fn visit_breaks(
             breaks.avoid_before.push(bottom);
         }
         let monolithic = node.is_some_and(|n| is_monolithic(n.kind, style)) && height > EPS;
+        is_uncut = monolithic || style.break_inside == BreakValue::Avoid;
         if monolithic {
             breaks.monolithic.push((top, bottom));
         } else if style.break_inside == BreakValue::Avoid && height > EPS {
             breaks.avoid.push((top, bottom));
         }
     }
+    let bottoms_before = breaks.bottoms.len();
+    // Start of the first and end of the last piece of content.
+    let mut content: Option<(f32, f32)> = None;
     let mut tops = Vec::new();
     let mut lines_end = top;
     for line in tree.lines_for(fragment) {
@@ -348,6 +407,9 @@ fn visit_breaks(
             breaks.avoid.push((line_top, line_bottom));
             tops.push(line_top);
             lines_end = line_bottom;
+            breaks.bottoms.push(line_bottom);
+            breaks.tallest = breaks.tallest.max(line_bottom - line_top);
+            content = Some((content.map_or(line_top, |content| content.0), line_bottom));
         }
     }
     let holds_blocks = tops.is_empty()
@@ -378,6 +440,13 @@ fn visit_breaks(
             deepest = deepest.max(child_bottom);
         }
         let place = flow_place(boxes, child_fragment);
+        if holds_blocks
+            && place != FlowPlace::OutOfFlow
+            && axis.extent(child_fragment.border_rect) > EPS
+        {
+            let end = child_top + axis.extent(child_fragment.border_rect);
+            content = Some((content.map_or(child_top, |content| content.0), end));
+        }
         if place == FlowPlace::Moved {
             (previous, is_first) = (None, false);
         }
@@ -400,10 +469,27 @@ fn visit_breaks(
         size.is_auto() && min.is_auto()
     });
     if is_auto && tree.children(id).next().is_some() {
-        breaks.note_margin(previous, bottom - border.block_end - padding.block_end);
+        breaks.note_margin(previous, bottom - block_end_bp);
     }
     if deepest > bottom + EPS {
         breaks.overflow.0.insert(id, deepest);
+    }
+    let (content_top, content_end) = (top + block_start_bp, bottom - block_end_bp);
+    if is_uncut {
+        breaks.bottoms.truncate(bottoms_before);
+        breaks.tallest = breaks.tallest.max(height);
+    } else {
+        breaks.tallest = breaks.tallest.max(block_start_bp).max(block_end_bp);
+        if content.is_some_and(|content| block_start_bp > EPS && content.0 <= content_top + EPS) {
+            breaks.glued.push(content_top);
+        }
+        if content.is_some_and(|content| block_end_bp > EPS && content.1 >= content_end - EPS) {
+            breaks.glued.push(content_end);
+            breaks.avoid.push((content_end, bottom));
+        }
+    }
+    if height > EPS {
+        breaks.bottoms.push(bottom);
     }
     deepest
 }
@@ -587,6 +673,9 @@ pub(super) fn fill_strict(
             if candidate < breaks.end - EPS
                 && breaks.first_top.is_some_and(|top| candidate <= top + EPS)
             {
+                return None;
+            }
+            if breaks.is_glued(candidate) {
                 return None;
             }
             candidate

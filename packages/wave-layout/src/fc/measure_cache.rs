@@ -211,6 +211,10 @@ impl MeasureCache {
             let dirty = parent_invalid || node_id.is_some_and(|n| doc.is_layout_dirty(n));
             let below = node_id.is_some_and(|n| doc.has_dirty_layout_descendants(n));
             if dirty || below {
+                // A restyle carries these over to this pass, which asks everything again.
+                self.requests.forget_lost(box_id);
+                self.open_trials.clear(box_id);
+                self.probed_boxes.clear(box_id);
                 self.mark_valid(boxes, box_id);
             }
             if dirty || below || node_id.is_none() {

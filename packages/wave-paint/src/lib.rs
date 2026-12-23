@@ -2073,10 +2073,8 @@ fn paint_replaced_fallback<S: PaintSink>(
         return;
     }
     if let Some(ReplacedData::Image(state)) = replaced {
-        let natural_w = state.natural_width as f32;
-        let natural_h = state.natural_height as f32;
-        let (w, h) = if natural_w > 0.0 && natural_h > 0.0 {
-            (natural_w, natural_h)
+        let (w, h) = if state.natural_width > 0.0 && state.natural_height > 0.0 {
+            (state.natural_width, state.natural_height)
         } else {
             (content_box.width, content_box.height)
         };
@@ -3819,8 +3817,8 @@ mod tests {
         doc.element_mut(pic).unwrap().ensure_rare().replaced = Some(Box::new(ReplacedData::Image(
             wave_dom::element::ImageResourceState {
                 src: "a.png".into(),
-                natural_width: 40,
-                natural_height: 20,
+                natural_width: 40.0,
+                natural_height: 20.0,
                 loaded: true,
                 dims_only: false,
                 request_id: 0,
@@ -3904,8 +3902,8 @@ mod tests {
         doc.element_mut(pic).unwrap().ensure_rare().replaced = Some(Box::new(ReplacedData::Image(
             wave_dom::element::ImageResourceState {
                 src: "a.png".into(),
-                natural_width: 40,
-                natural_height: 20,
+                natural_width: 40.0,
+                natural_height: 20.0,
                 loaded: true,
                 dims_only: false,
                 request_id: 0,

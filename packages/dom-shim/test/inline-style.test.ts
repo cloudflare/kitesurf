@@ -113,8 +113,10 @@ it("the core is asked once what a name is, whichever element has it", () => {
   const styles = [make(), make(), make()].map(styleOf);
   calls = [];
   for (const style of styles) {
-    write(style, "someLibraryState", { of: style });
-    expect(read(style, "someLibraryState")).toEqual({ of: style });
+    const state = { of: style };
+    write(style, "someLibraryState", state);
+    // A deep comparison would read the names of the style itself.
+    expect(read(style, "someLibraryState")).toBe(state);
   }
   expect(calls).toEqual(["styleNameKinds"]);
 });
@@ -199,7 +201,8 @@ it("a record that needs no text before it does not make one", () => {
   style.top = "0";
   calls = [];
   style.top = "1px";
-  expect(calls).toEqual(["setInlineStyleProperty"]);
+  // The record needs the wrapper of the element, which asks for the parent. Nothing reads text.
+  expect(calls).toEqual(["setInlineStyleProperty", "parentId"]);
   expect(observer.takeRecords().map(({ oldValue }) => oldValue)).toEqual([null, null]);
 });
 

@@ -500,6 +500,8 @@ pub(crate) struct RareDocumentData {
     pub selectedcontent_elements: u32,
     pub has_has_selector: bool,
     pub has_sibling_selector: bool,
+    /// Shadow roots with a `+` or a `~` in one of their sheets.
+    pub shadow_sibling_roots: FxHashSet<NodeId>,
     pub end_reach: selector_features::EndReach,
     pub child_list_changes: FxHashMap<NodeId, child_lists::ChildListChange>,
     pub last_indexes: FxHashMap<NodeId, child_lists::LastIndex>,
@@ -575,6 +577,7 @@ impl Default for RareDocumentData {
             selectedcontent_elements: 0,
             has_has_selector: false,
             has_sibling_selector: false,
+            shadow_sibling_roots: FxHashSet::default(),
             end_reach: selector_features::EndReach::default(),
             child_list_changes: FxHashMap::default(),
             last_indexes: FxHashMap::default(),
@@ -2098,9 +2101,9 @@ impl Document {
         if let Some(&slot) = self.assigned_slot.get(&node) {
             self.mark_slot_style_path_dirty(slot);
         }
+        let mut tree = self.containing_shadow_root_for(node);
         self.mark_style_subtree_dirty(node);
-        let sibling_selector = self.has_sibling_selector();
-        if sibling_selector {
+        if self.tree_has_sibling_selector(tree) {
             self.mark_sibling_subtrees_dirty(node);
         }
         let mut ancestor = self.next_ancestor_for_dirty(node);
@@ -2112,7 +2115,10 @@ impl Document {
             if self.is_auto_dir_scope(id) {
                 self.mark_style_subtree_dirty(id);
             }
-            if sibling_selector {
+            if tree == Some(id) {
+                tree = self.containing_shadow_root_for(id);
+            }
+            if self.tree_has_sibling_selector(tree) {
                 self.mark_sibling_subtrees_dirty(id);
             }
             ancestor = self.next_ancestor_for_dirty(id);
@@ -2506,9 +2512,12 @@ impl Document {
             .iter()
             .any(|entry| entry.has_sibling_selector);
         if let Some(rare) = self.rare_doc.as_mut() {
-            for &(_, _, sheet_has, sheet_sibling) in &rare.shadow_sheet_features {
+            rare.shadow_sibling_roots.clear();
+            for &(shadow, _, sheet_has, sheet_sibling) in &rare.shadow_sheet_features {
                 has_has |= sheet_has;
-                has_sibling |= sheet_sibling;
+                if sheet_sibling {
+                    rare.shadow_sibling_roots.insert(shadow);
+                }
             }
             rare.has_has_selector = has_has;
             rare.has_sibling_selector = has_sibling;
@@ -2517,6 +2526,15 @@ impl Document {
             rare.has_has_selector = has_has;
             rare.has_sibling_selector = has_sibling;
         }
+    }
+
+    /// Whether a sheet of a tree has a `+` or a `~`. Those of a shadow tree match only in it.
+    fn tree_has_sibling_selector(&self, tree: Option<NodeId>) -> bool {
+        let Some(root) = tree else {
+            return self.has_sibling_selector();
+        };
+        let rare = self.rare_doc.as_deref();
+        rare.is_some_and(|rare| rare.shadow_sibling_roots.contains(&root))
     }
 
     #[inline]

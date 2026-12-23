@@ -2181,8 +2181,10 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
             LAST_INDEXES.with_borrow_mut(|indexes| indexes.push(last));
         }
         let bits = data.damage.bits();
+        // A first style makes construct damage, which gives the element its box. A layout mark on
+        // top of that would only make a later style pass walk every element.
         let layout_changed =
-            !had_style || (bits & !ServoRestyleDamage::RECALCULATE_OVERFLOW.bits()) != 0;
+            had_style && (bits & !ServoRestyleDamage::RECALCULATE_OVERFLOW.bits()) != 0;
         let overflow_changed = !layout_changed && (bits & !ServoRestyleDamage::REPAINT.bits()) != 0;
         let primary = data.styles.get_primary();
         let new_display = primary.map(|style| *style.get_box().get_display());
@@ -3819,7 +3821,7 @@ mod tests {
         assert_eq!(display(text_input), Display::InlineBlock);
         assert_eq!(display(slot), Display::Contents);
         assert_eq!(display(img), Display::Inline);
-        assert!(display(summary).is_list_item());
+        assert_eq!(display(summary), Display::Block);
         assert_eq!(display(until_found), Display::Block);
         assert_eq!(display(hidden), Display::None);
         assert_eq!(display(details_child), Display::Inline);
@@ -4181,6 +4183,12 @@ mod tests {
         doc.append_child(body, host);
         let shadow = doc.attach_shadow(host, ShadowRootMode::Open);
         let shadow = shadow.expect("shadow root");
+        let slot = create(&mut doc, "slot", &[]);
+        doc.append_child(shadow, slot);
+        for _ in 0..3 {
+            let item = create(&mut doc, "li", &[]);
+            doc.append_child(host, item);
+        }
         doc.add_shadow_stylesheet(shadow, "p::before{content:'x'}");
         assert_eq!(marker_probes(&mut doc), 0, "first style");
         set_class(&mut doc, items[30], "on");
@@ -4188,8 +4196,8 @@ mod tests {
         doc.add_shadow_stylesheet(shadow, "::slotted(li)::marker{color:red}");
         assert_eq!(
             marker_probes(&mut doc),
-            60,
-            "a rule in a shadow tree counts"
+            3,
+            "a rule in a shadow tree counts for the items in its slot"
         );
     }
 

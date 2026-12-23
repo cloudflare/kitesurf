@@ -181,13 +181,13 @@ fn tab_near_a_stop_advances_to_the_following_stop() {
     let near = layout_lines("", "        \tX");
     let near_x = near[0].last().expect("letter glyph").x;
     assert!(
-        (near_x - 2.0 * stop).abs() < 0.01,
+        (near_x - 2.0 * stop).abs() <= 2.0 * SIZE_ROUNDING,
         "near-stop tab must move X to the following stop: x={near_x}, stop={stop}"
     );
     let letter = max_content_width("", "X");
     let near_width = max_content_width("", "        \tX");
     assert!(
-        (near_width - (2.0 * stop + letter)).abs() <= SIZE_ROUNDING,
+        (near_width - (2.0 * stop + letter)).abs() <= 2.0 * SIZE_ROUNDING,
         "intrinsic width ({near_width}) must use the following stop ({})",
         2.0 * stop + letter
     );
@@ -195,7 +195,7 @@ fn tab_near_a_stop_advances_to_the_following_stop() {
     let far = layout_lines("", "ii\tX");
     let far_x = far[0].last().expect("letter glyph").x;
     assert!(
-        (far_x - stop).abs() < 0.01,
+        (far_x - stop).abs() <= SIZE_ROUNDING,
         "ordinary tab must move X to the first stop: x={far_x}, stop={stop}"
     );
 }

@@ -209,10 +209,9 @@ impl Document {
                 }
                 continue;
             }
-            let ancestors =
-                std::iter::successors(flat_parent(self, node), |&id| flat_parent(self, id));
-            let mut ancestors = ancestors;
-            if ancestors.any(|id| inside_known.contains(&id)) {
+            // An element is the container of its own `::before` and `::after`.
+            let mut containers = std::iter::successors(Some(node), |&id| flat_parent(self, id));
+            if containers.any(|id| inside_known.contains(&id)) {
                 self.restyle_element(node);
                 restyles = true;
             }

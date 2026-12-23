@@ -5516,12 +5516,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       ownNavigation,
     } = params ?? {};
     const iframeElement = state.resolveNodeId?.(ownerBackendNodeId);
-    if (!iframeElement || String(iframeElement.tagName || "").toLowerCase() !== "iframe") {
-      return { ok: true };
-    }
     // A script removed the iframe before the page learned the frame's id, with which it reports
-    // a removal.
-    if (Reflect.get(iframeElement, "isConnected") === false) return { ok: false };
+    // a removal. No other node gets the id of one that is gone.
+    if (!iframeElement || Reflect.get(iframeElement, "isConnected") === false) {
+      return { ok: false };
+    }
+    if (String(iframeElement.tagName || "").toLowerCase() !== "iframe") return { ok: true };
     if (crossOrigin === true) {
       installCrossOriginFacade(iframeElement, typeof url === "string" ? url : "");
       (iframeElement as any).__ks_iframeFrameId = frameId;

@@ -52,6 +52,9 @@ const fake = vi.hoisted(() => {
     createTextNode(text: string): number {
       return this.add(3, "#text", text);
     }
+    documentNodeId(): number {
+      return 0;
+    }
     nodeCount(): number {
       return this.nodes.size;
     }

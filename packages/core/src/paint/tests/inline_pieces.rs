@@ -459,3 +459,18 @@ fn an_outline_around_square_corners_is_square() {
          outline:6px solid red'></div>";
     assert!(is_red(render(html).at(14, 14)));
 }
+
+#[test]
+fn an_ellipsis_hides_the_boxes_behind_it_but_never_the_first() {
+    let image = render(
+        "<!DOCTYPE html><style>body{margin:0;font:10px/20px monospace;background:#fff}\
+         div{width:50px;height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
+         i{display:inline-block;width:20px;height:20px;background:#00f;vertical-align:top}\
+         i+i{background:#f00}</style>\
+         <div><i></i><i style=\"width:60px\"><b>x</b></i></div>\
+         <div><i style=\"width:60px\"></i><i></i></div>",
+    );
+    assert!(is_blue(image.at(10, 10)), "the box that fits shows");
+    assert!(!is_red(image.at(45, 3)), "the box that does not fit shows");
+    assert!(is_blue(image.at(45, 30)), "the first box is always there");
+}

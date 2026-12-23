@@ -66,18 +66,39 @@ fn svg_hint_css(doc: &Document, node: NodeId, el: &ElementData) -> Option<String
     if !el.ns.is_svg() {
         return None;
     }
-    let display = doc.attr(node, &LocalName::from("display"))?;
-    let value = display.trim();
-    if value.is_empty()
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b' ')
-    {
-        return None;
-    }
     let mut css = String::new();
-    push(&mut css, "display", value);
-    Some(css)
+    if &*el.local_name == "svg" {
+        for name in ["width", "height"] {
+            let value = doc.attr(node, &LocalName::from(name));
+            if let Some(value) = value.and_then(svg_length) {
+                push(&mut css, name, &value);
+            }
+        }
+    }
+    if let Some(display) = doc.attr(node, &LocalName::from("display")) {
+        let value = display.trim();
+        let is_keyword = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b' ';
+        if !value.is_empty() && value.bytes().all(is_keyword) {
+            push(&mut css, "display", value);
+        }
+    }
+    (!css.is_empty()).then_some(css)
+}
+
+/// A length or a percentage in SVG, where a bare number counts pixels.
+fn svg_length(value: &str) -> Option<String> {
+    let value = value.trim();
+    let digits = value
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(digits);
+    number.parse::<f32>().ok()?;
+    match unit {
+        "" => Some(format!("{number}px")),
+        "%" => Some(value.to_string()),
+        _ if unit.bytes().all(|b| b.is_ascii_alphabetic()) => Some(value.to_string()),
+        _ => None,
+    }
 }
 
 struct Hints<'a> {

@@ -50,7 +50,13 @@ h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, pre, hr, center, dir, menu, listing,
 optgroup, option, frame, frameset {
   display: block;
 }
-summary { display: list-item; }
+summary { display: block; }
+details > summary:first-of-type {
+  display: list-item;
+  counter-increment: list-item 0;
+  list-style: disclosure-closed inside;
+}
+details[open] > summary:first-of-type { list-style-type: disclosure-open; }
 body { display: block; margin: 8px; }
 p, blockquote, figure, ul, ol, dir, menu, dl, pre, listing, plaintext, xmp { margin-block: 1em; }
 :is(ul, ol, dir, menu, dl) :is(ul, ol, dir, menu, dl) { margin-block: 0; }
@@ -94,7 +100,8 @@ hr { color: gray; border: 1px inset; margin: 0.5em auto; overflow: hidden; }
 fieldset {
   margin-inline: 2px;
   border: 2px groove #efefef;
-  padding: 0.35em 0.75em 0.625em;
+  padding-block: 0.35em 0.625em;
+  padding-inline: 0.75em;
   min-inline-size: min-content;
 }
 legend { padding-inline: 2px; }
@@ -165,7 +172,8 @@ input, select, button, textarea {
 }
 input, select, textarea { text-align: initial; }
 input {
-    padding: 1px 2px;
+    padding-block: 1px;
+    padding-inline: 2px;
     border: 2px inset #767676;
     overflow: clip;
 }
@@ -210,7 +218,8 @@ input[type="range" i] {
 }
 input[type="button" i], input[type="submit" i], input[type="reset" i], button {
     box-sizing: border-box;
-    padding: 1px 6px;
+    padding-block: 1px;
+    padding-inline: 6px;
     border: 2px outset #000000;
     background-color: ButtonFace;
     color: ButtonText;
@@ -282,6 +291,7 @@ noscript { display: none !important; }
 /// Extra UA rules applied in quirks mode.
 pub const QUIRKS_UA_CSS: &str = r#"
 @namespace url(http://www.w3.org/1999/xhtml);
+input, textarea { box-sizing: border-box; }
 table {
   color: -moz-inherit-from-body;
   font-weight: initial;

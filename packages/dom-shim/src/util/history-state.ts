@@ -5,7 +5,17 @@
 // A history state as text. The engine keeps it between two documents, and text is what it can
 // measure and hold without ever running into a page's own objects.
 
-type Tagged = [tag: string, ...parts: any[]];
+type Members = Array<[key: string, at: number]>;
+type Tagged =
+  | [tag: "undefined"]
+  | [tag: "bigint" | "number" | "date", text: string]
+  | [tag: "regexp", source: string, flags: string]
+  | [tag: "buffer", bytes: number[]]
+  | [tag: "view", type: number, buffer: number, byteOffset: number, byteLength: number]
+  | [tag: "array", length: number, members: Members]
+  | [tag: "object", members: Members]
+  | [tag: "map", entries: Array<[key: number, value: number]>]
+  | [tag: "set", members: number[]];
 type Cell = null | boolean | number | string | Tagged;
 type Put = (value: unknown) => number;
 type Get = (at: number) => unknown;
@@ -60,9 +70,12 @@ function primitiveCell(value: unknown): Cell {
 }
 
 function objectCell(value: object, put: Put): Cell {
-  const members = () => Object.entries(value).map(([key, member]) => [key, put(member)]);
+  const members = (): Members =>
+    Object.entries(value).map(([key, member]) => [key, put(member)]);
   if (Array.isArray(value)) return ["array", value.length, members()];
-  if (value instanceof Map) return ["map", Array.from(value, ([k, v]) => [put(k), put(v)])];
+  if (value instanceof Map) {
+    return ["map", Array.from(value, ([k, v]): [number, number] => [put(k), put(v)])];
+  }
   if (value instanceof Set) return ["set", Array.from(value, (member) => put(member))];
   if (value instanceof Date) return ["date", String(value.getTime())];
   if (value instanceof RegExp) return ["regexp", value.source, value.flags];
@@ -99,34 +112,35 @@ export function decodeHistoryState(text: string | null): unknown {
 // `keep` runs before a container's members are read, because a member can refer back to it.
 // Members are defined, not assigned: one named __proto__ must stay a plain member.
 function decodeCell(cell: Tagged, get: Get, keep: (value: unknown) => void): void {
-  const [tag, first, second] = cell;
-  if (tag === "array" || tag === "object") {
-    const target: object = tag === "array" ? new Array(first) : {};
+  if (cell[0] === "array" || cell[0] === "object") {
+    const target: object = cell[0] === "array" ? new Array(cell[1]) : {};
     keep(target);
-    const members: Array<[string, number]> = tag === "array" ? second : first;
+    const members = cell[0] === "array" ? cell[2] : cell[1];
     for (const [key, at] of members) {
       const value = get(at);
       const flags = { writable: true, enumerable: true, configurable: true };
       Object.defineProperty(target, key, { value, ...flags });
     }
-  } else if (tag === "map") {
+  } else if (cell[0] === "map") {
     const map = new Map<unknown, unknown>();
     keep(map);
-    for (const [key, value] of first) map.set(get(key), get(value));
-  } else if (tag === "set") {
+    for (const [key, value] of cell[1]) map.set(get(key), get(value));
+  } else if (cell[0] === "set") {
     const set = new Set<unknown>();
     keep(set);
-    for (const at of first) set.add(get(at));
+    for (const at of cell[1]) set.add(get(at));
   } else keep(decodeLeaf(cell, get));
 }
 
-function decodeLeaf([tag, first, second, third, fourth]: Tagged, get: Get): unknown {
-  if (tag === "bigint") return BigInt(first);
-  if (tag === "number") return Number(first);
-  if (tag === "date") return new Date(Number(first));
-  if (tag === "regexp") return new RegExp(first, second);
-  if (tag === "buffer") return new Uint8Array(first).buffer;
-  if (tag !== "view") return undefined;
-  const View = VIEWS[first] as ViewConstructor;
-  return new View(get(second) as ArrayBuffer, third, fourth / (View.BYTES_PER_ELEMENT ?? 1));
+function decodeLeaf(cell: Tagged, get: Get): unknown {
+  if (cell[0] === "bigint") return BigInt(cell[1]);
+  if (cell[0] === "number") return Number(cell[1]);
+  if (cell[0] === "date") return new Date(Number(cell[1]));
+  if (cell[0] === "regexp") return new RegExp(cell[1], cell[2]);
+  if (cell[0] === "buffer") return new Uint8Array(cell[1]).buffer;
+  if (cell[0] !== "view") return undefined;
+  const [, type, buffer, byteOffset, byteLength] = cell;
+  const View = VIEWS[type] as ViewConstructor;
+  const length = byteLength / (View.BYTES_PER_ELEMENT ?? 1);
+  return new View(get(buffer) as ArrayBuffer, byteOffset, length);
 }

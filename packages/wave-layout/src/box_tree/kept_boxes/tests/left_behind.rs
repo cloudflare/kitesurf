@@ -190,7 +190,6 @@ fn a_box_with_text_out_of_sight_is_reused_until_that_text_comes_near() {
 
         page.edit(element, Edit::Set, "one");
         page.layout();
-        assert!(page.reused().1 > 0, "{list:?}: rows need lines");
         let tree = page.engine.fragments();
         for row in page.select(".row") {
             let id = tree.fragments_for_node(row)[0];

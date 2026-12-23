@@ -438,6 +438,10 @@ impl LayoutEngine {
         text.shaper.release_spare();
         self.fragments.drop_undo_log();
         self.fragments.set_root(root_frag);
+        self.fragments.set_viewport(PhysicalSize {
+            width: viewport.width,
+            height: viewport.height,
+        });
         round_grid::round_tree(
             &mut self.fragments,
             &self.boxes,
@@ -1615,11 +1619,11 @@ mod tests {
              <ol style='direction:rtl;padding:0 40px 0 10px'><li id='rtl'>item</li></ol>\
              <ol style='padding:0 0 0 40px'><li id='ltr'>item</li></ol></body></html>",
         );
-        for (id, expected_x) in [("rtl", 310.0), ("ltr", 11.2)] {
+        for (id, expected_x) in [("rtl", 310.0), ("ltr", 11.1875)] {
             let item = node_id(&doc, id);
             let marker = outside_marker_rect(&engine, item);
             close(rect_of(&doc, &engine, id).x + marker.x, expected_x);
-            close(marker.width, 28.8);
+            close(marker.width, 28.8125);
         }
     }
 
@@ -1634,7 +1638,7 @@ mod tests {
              <li id='styled'>x</li><li id='boxed'>x</li><li id='bidi'>x</li></ol></body></html>",
         );
         for (id, edge, width) in [
-            ("plain", 0.0, 28.8),
+            ("plain", 0.0, 28.8125),
             ("wide", 0.0, 38.4),
             ("spaced", 0.0, 58.4),
             ("styled", 0.0, 120.0),
@@ -2911,8 +2915,8 @@ mod tests {
             .ensure_rare()
             .replaced = Some(Box::new(ReplacedData::Image(ImageResourceState {
             src: "".into(),
-            natural_width: 20,
-            natural_height: 50,
+            natural_width: 20.0,
+            natural_height: 50.0,
             loaded: true,
             dims_only: false,
             request_id: 0,
@@ -2976,8 +2980,8 @@ mod tests {
                 .ensure_rare()
                 .replaced = Some(Box::new(ReplacedData::Image(ImageResourceState {
                 src: "".into(),
-                natural_width: 600,
-                natural_height: 300,
+                natural_width: 600.0,
+                natural_height: 300.0,
                 loaded: true,
                 dims_only: false,
                 request_id: 0,
@@ -3359,7 +3363,7 @@ mod tests {
         let image = rect_of(&doc, &engine, "image");
         let submit = rect_of(&doc, &engine, "submit");
         // The label stands between two gaps of 8px.
-        close(image.width, submit.width + 16.0);
+        assert!((image.width - submit.width - 16.0).abs() < 1.0 / 32.0);
         close(image.height, submit.height);
         let empty = rect_of(&doc, &engine, "empty");
         close(empty.width, 0.0);

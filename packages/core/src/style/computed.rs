@@ -221,6 +221,7 @@ fn auto_repeat_px(track: &TrackSize, basis: f32) -> Option<f32> {
         TrackSize::Px(px) => Some((*px).max(0.0)),
         TrackSize::Percent(pct) => Some((basis * pct).max(0.0)),
         TrackSize::Calc { px, pct } => Some((px + basis * pct).max(0.0)),
+        TrackSize::Math(math) => Some(math.resolve(basis).max(0.0)),
         TrackSize::MinMax(min, max) => {
             let min_px = auto_repeat_px(min, basis);
             match auto_repeat_px(max, basis) {

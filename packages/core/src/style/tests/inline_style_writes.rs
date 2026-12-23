@@ -119,11 +119,12 @@ fn svg_shapes_take_their_geometry_from_a_write() {
 #[test]
 fn names_are_told_apart_by_where_they_are_properties() {
     let (dom, _) = page("<p id=t></p>");
+    // A page rule keeps every property of a style rule.
     for (name, kinds) in [
-        ("color", 1),
-        ("-webkit-transform", 1),
+        ("color", 1 | 2),
+        ("-webkit-transform", 1 | 2),
         ("size", 2),
-        ("font-family", 1 | 4),
+        ("font-family", 1 | 2 | 4),
         ("src", 4),
         ("mark", 0),
         ("", 0),

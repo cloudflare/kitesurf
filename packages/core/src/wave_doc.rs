@@ -273,6 +273,8 @@ pub struct WaveDoc {
     /// the others is looked at when it goes.
     pub pending_images: FxHashMap<String, FxHashSet<NodeId>>,
     pub image_node_urls: FxHashMap<NodeId, Arc<str>>,
+    /// How many image pixels make one CSS pixel; only nodes where it is not 1 are listed.
+    image_densities: FxHashMap<NodeId, f64>,
     pub pending_background_images: FxHashSet<String>,
     pub pending_svg_images: FxHashSet<String>,
     pub(crate) svg_images: FxHashMap<String, SvgImage>,
@@ -533,6 +535,7 @@ impl WaveDoc {
             svgs: InlineSvgs::default(),
             pending_images: FxHashMap::default(),
             image_node_urls: FxHashMap::default(),
+            image_densities: FxHashMap::default(),
             pending_background_images: FxHashSet::default(),
             pending_svg_images: FxHashSet::default(),
             svg_images: FxHashMap::default(),
@@ -840,8 +843,12 @@ impl WaveDoc {
 
     /// Natural dimensions for a loaded image node.
     pub fn image_natural_size(&self, node: NodeId) -> Option<(u32, u32)> {
+        let density = self.image_density(node);
         match self.images.get(&node)? {
-            CoreImageData::Raster { width, height, .. } => Some((*width, *height)),
+            CoreImageData::Raster { width, height, .. } => Some((
+                (f64::from(*width) / density) as u32,
+                (f64::from(*height) / density) as u32,
+            )),
             CoreImageData::Svg {
                 natural_width,
                 natural_height,
@@ -853,7 +860,10 @@ impl WaveDoc {
                     *natural_height,
                     *aspect_ratio,
                 );
-                Some((to_u32(w), to_u32(h)))
+                Some((
+                    to_u32(per_css_px(w, density)),
+                    to_u32(per_css_px(h, density)),
+                ))
             }
         }
     }
@@ -1583,14 +1593,15 @@ impl WaveDoc {
             return;
         }
         let resolved = self
-            .select_image_url(node)
-            .and_then(|raw| self.resolve_url(&raw));
-        let Some(resolved) = resolved else {
+            .select_image_source(node)
+            .and_then(|source| Some((self.resolve_url(&source.url)?, source.density)));
+        let Some((resolved, density)) = resolved else {
             self.remove_pending_image_node(node);
             self.clear_image_for_node(node);
             return;
         };
-        let same_url = self.image_node_urls.get(&node).map(|url| &**url) == Some(&*resolved);
+        let same_url = self.image_node_urls.get(&node).map(|url| &**url) == Some(&*resolved)
+            && self.image_density(node) == density;
         let already_loaded = self.images.contains_key(&node);
         let already_pending = self
             .pending_images
@@ -1600,6 +1611,11 @@ impl WaveDoc {
             return;
         }
         self.remove_pending_image_node(node);
+        if density == 1.0 {
+            self.image_densities.remove(&node);
+        } else {
+            self.image_densities.insert(node, density);
+        }
         if let Some((url, cached)) = self.image_cache.get_key_value(&*resolved) {
             let (url, cached) = (url.clone(), cached.clone());
             self.apply_image_to_node(&url, node, cached, 0);
@@ -1660,8 +1676,13 @@ impl WaveDoc {
         }
     }
 
+    fn image_density(&self, node: NodeId) -> f64 {
+        self.image_densities.get(&node).copied().unwrap_or(1.0)
+    }
+
     fn clear_image_for_node(&mut self, node: NodeId) {
         self.image_node_urls.remove(&node);
+        self.image_densities.remove(&node);
         self.images.remove(&node);
         if let Some(slot) = self.dom.replaced_mut(node) {
             *slot = None;
@@ -1672,7 +1693,7 @@ impl WaveDoc {
             .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
     }
 
-    fn select_image_url(&self, target: NodeId) -> Option<String> {
+    fn select_image_source(&self, target: NodeId) -> Option<ImageSource> {
         let viewport = self.dom.viewport();
         let dpr = if viewport.hidpi_scale.is_finite() && viewport.hidpi_scale > 0.0 {
             viewport.hidpi_scale
@@ -1696,24 +1717,44 @@ impl WaveDoc {
         {
             return Some(candidate);
         }
-        if let Some(srcset) = self.dom.attr(target, &local_name!("srcset")) {
-            let sizes = self.dom.attr(target, &local_name!("sizes"));
-            if let Some(candidate) = pick_srcset_candidate_for_viewport(
-                srcset,
-                sizes,
-                width,
-                height,
-                print_media,
-                dark,
-                dpr,
-            ) {
-                return Some(candidate);
-            }
-        }
-        self.dom
+        let src = self
+            .dom
             .attr(target, &local_name!("src"))
-            .filter(|src| !src.is_empty())
-            .map(str::to_string)
+            .filter(|src| !src.is_empty());
+        if let Some(srcset) = self.dom.attr(target, &local_name!("srcset")) {
+            let source_size = || match self.dom.attr(target, &local_name!("sizes")) {
+                Some(sizes) => parse_sizes_attribute(sizes, width, height, print_media, dark),
+                None => width,
+            };
+            let candidates = srcset_candidates(srcset, src, source_size);
+            return self.pick_image_candidate(&candidates, dpr);
+        }
+        src.map(|url| ImageSource {
+            url: url.to_string(),
+            density: 1.0,
+        })
+    }
+
+    /// Pick from candidates sorted by density. A denser one costs nothing when it is here already.
+    fn pick_image_candidate(&self, candidates: &[(&str, f64)], dpr: f32) -> Option<ImageSource> {
+        let picked = pick_density(candidates, f64::from(dpr))?;
+        let at_hand = |url: &str| {
+            url.trim_start()
+                .get(..5)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+                || self
+                    .resolve_url(url)
+                    .is_some_and(|url| self.image_cache.contains_key(&*url))
+        };
+        let (url, density) = candidates[picked + 1..]
+            .iter()
+            .rev()
+            .find(|(url, _)| at_hand(url))
+            .unwrap_or(&candidates[picked]);
+        Some(ImageSource {
+            url: (*url).to_string(),
+            density: *density,
+        })
     }
 
     fn picture_source_candidate(
@@ -1724,7 +1765,7 @@ impl WaveDoc {
         print_media: bool,
         dark: bool,
         dpr: f32,
-    ) -> Option<String> {
+    ) -> Option<ImageSource> {
         let parent = self.dom.links(target)?.parent?;
         let is_picture = self
             .dom
@@ -1733,7 +1774,6 @@ impl WaveDoc {
         if !is_picture {
             return None;
         }
-        let img_sizes = self.dom.attr(target, &local_name!("sizes"));
         let mut child = self.dom.links(parent).and_then(|links| links.first_child());
         while let Some(id) = child {
             if id == target {
@@ -1760,17 +1800,13 @@ impl WaveDoc {
             let Some(srcset) = self.dom.attr(id, &local_name!("srcset")) else {
                 continue;
             };
-            let sizes = self.dom.attr(id, &local_name!("sizes")).or(img_sizes);
-            if let Some(candidate) = pick_srcset_candidate_for_viewport(
-                srcset,
-                sizes,
-                width,
-                height,
-                print_media,
-                dark,
-                dpr,
-            ) {
-                return Some(candidate);
+            let source_size = || match self.dom.attr(id, &local_name!("sizes")) {
+                Some(sizes) => parse_sizes_attribute(sizes, width, height, print_media, dark),
+                None => width,
+            };
+            let candidates = srcset_candidates(srcset, None, source_size);
+            if let Some(source) = self.pick_image_candidate(&candidates, dpr) {
+                return Some(source);
             }
         }
         None
@@ -2815,6 +2851,7 @@ impl WaveDoc {
             self.remove_pending_image_node(id);
             self.images.remove(&id);
             self.image_node_urls.remove(&id);
+            self.image_densities.remove(&id);
             self.canvas_images.remove(&id);
             self.filter_reaches.remove(&id);
             self.iframe_images.remove(&id);
@@ -3117,8 +3154,8 @@ impl WaveDoc {
     fn set_image_placeholder(&mut self, node: NodeId, url: Arc<str>) {
         let state = ImageResourceState {
             src: url,
-            natural_width: 0,
-            natural_height: 0,
+            natural_width: 0.0,
+            natural_height: 0.0,
             loaded: false,
             dims_only: self.dims_only_images,
             request_id: 0,
@@ -3139,12 +3176,12 @@ impl WaveDoc {
         resource_key: u64,
     ) {
         self.image_node_urls.insert(node, url.clone());
+        let density = self.image_density(node);
         let (natural_w, natural_h) = match &data {
-            CoreImageData::Raster { width, height, .. } => (*width, *height),
-            CoreImageData::Svg { width, height, .. } => (
-                width.round().max(0.0) as u32,
-                height.round().max(0.0) as u32,
-            ),
+            CoreImageData::Raster { width, height, .. } => (*width as f32, *height as f32),
+            CoreImageData::Svg { width, height, .. } => {
+                (width.round().max(0.0), height.round().max(0.0))
+            }
         };
         let svg_snapshot = match &data {
             CoreImageData::Svg {
@@ -3153,8 +3190,8 @@ impl WaveDoc {
                 aspect_ratio,
                 ..
             } => Some(SvgSnapshot {
-                natural_width: *natural_width,
-                natural_height: *natural_height,
+                natural_width: natural_width.map(|width| per_css_px(width, density)),
+                natural_height: natural_height.map(|height| per_css_px(height, density)),
                 aspect_ratio: *aspect_ratio,
             }),
             CoreImageData::Raster { .. } => None,
@@ -3167,8 +3204,8 @@ impl WaveDoc {
         } else {
             let state = ImageResourceState {
                 src: url.clone(),
-                natural_width: natural_w,
-                natural_height: natural_h,
+                natural_width: per_css_px(natural_w, density),
+                natural_height: per_css_px(natural_h, density),
                 loaded: true,
                 dims_only: self.dims_only_images,
                 request_id: resource_key as u32,
@@ -3211,8 +3248,8 @@ impl WaveDoc {
             }
             let state = ImageResourceState {
                 src: known,
-                natural_width: 0,
-                natural_height: 0,
+                natural_width: 0.0,
+                natural_height: 0.0,
                 loaded: false,
                 dims_only: self.dims_only_images,
                 request_id: 0,
@@ -3692,28 +3729,63 @@ fn parse_srcset_entries(srcset: &str) -> Vec<(&str, Option<SrcsetDescriptor<'_>>
     entries
 }
 
-fn pick_srcset_candidate(srcset: &str) -> Option<String> {
-    let mut best: Option<(&str, SrcsetDescriptor)> = None;
-    for (url, descriptor) in parse_srcset_entries(srcset) {
-        let Some(descriptor) = descriptor else {
-            continue;
-        };
-        let take = match (&best, descriptor) {
-            (None, _) => true,
-            (Some((_, SrcsetDescriptor::Density(_))), SrcsetDescriptor::Width(_)) => true,
-            (Some((_, SrcsetDescriptor::Width(_))), SrcsetDescriptor::Density(_)) => false,
-            (Some((_, SrcsetDescriptor::Width(previous))), SrcsetDescriptor::Width(value)) => {
-                (value.len(), value) > (previous.len(), *previous)
-            }
-            (Some((_, SrcsetDescriptor::Density(previous))), SrcsetDescriptor::Density(value)) => {
-                value > *previous
-            }
-        };
-        if take {
-            best = Some((url, descriptor));
-        }
+/// An image chosen for an `<img>`, with the number of its pixels in one CSS pixel.
+struct ImageSource {
+    url: String,
+    density: f64,
+}
+
+/// A size in image pixels as CSS pixels. A quotient such as 30 / 1.2 has to stay whole.
+fn per_css_px(size: f32, density: f64) -> f32 {
+    (f64::from(size) / density) as f32
+}
+
+/// The candidates of a `srcset` sorted by density, the first of each density only.
+/// `src` counts as a candidate of density 1 when no candidate states a width.
+fn srcset_candidates<'a>(
+    srcset: &'a str,
+    src: Option<&'a str>,
+    source_size: impl FnOnce() -> f32,
+) -> Vec<(&'a str, f64)> {
+    let entries = parse_srcset_entries(srcset);
+    let has_width = entries
+        .iter()
+        .any(|(_, descriptor)| matches!(descriptor, Some(SrcsetDescriptor::Width(_))));
+    let source_size = if has_width {
+        f64::from(source_size()).max(f64::MIN_POSITIVE)
+    } else {
+        1.0
+    };
+    let mut candidates: Vec<(&str, f64)> = entries
+        .into_iter()
+        .filter_map(|(url, descriptor)| {
+            let density = match descriptor? {
+                SrcsetDescriptor::Width(width) => width.parse::<f64>().ok()? / source_size,
+                SrcsetDescriptor::Density(density) => density,
+            };
+            Some((url, density))
+        })
+        .collect();
+    if !has_width {
+        candidates.extend(src.map(|src| (src, 1.0)));
     }
-    best.map(|(url, _)| url.to_string())
+    candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+    candidates.dedup_by(|later, earlier| later.1 == earlier.1);
+    candidates
+}
+
+/// Index of the candidate for a screen density: the next one up, unless the one below is closer
+/// by ratio.
+fn pick_density(candidates: &[(&str, f64)], dpr: f64) -> Option<usize> {
+    for (index, pair) in candidates.windows(2).enumerate() {
+        let (current, next) = (pair[0].1, pair[1].1);
+        if next < dpr {
+            continue;
+        }
+        let take_next = (dpr <= 1.0 && dpr > current) || dpr >= (current * next).sqrt();
+        return Some(index + usize::from(take_next));
+    }
+    candidates.len().checked_sub(1)
 }
 
 const MAX_CALC_NESTING: u32 = 8;
@@ -3829,45 +3901,6 @@ fn parse_sizes_attribute(
         }
     }
     width
-}
-
-fn pick_srcset_candidate_for_viewport(
-    srcset: &str,
-    sizes: Option<&str>,
-    width: f32,
-    height: f32,
-    print_media: bool,
-    dark: bool,
-    dpr: f32,
-) -> Option<String> {
-    let mut width_candidates: Vec<(&str, f64)> = Vec::new();
-    let mut has_width = false;
-    for (url, descriptor) in parse_srcset_entries(srcset) {
-        if let Some(SrcsetDescriptor::Width(width_str)) = descriptor {
-            has_width = true;
-            if let Ok(value) = width_str.parse::<f64>() {
-                width_candidates.push((url, value));
-            }
-        }
-    }
-    if !has_width || width_candidates.is_empty() {
-        return pick_srcset_candidate(srcset);
-    }
-    let source_size = sizes.map_or(width, |sizes| {
-        parse_sizes_attribute(sizes, width, height, print_media, dark)
-    });
-    let target_width = f64::from(source_size * dpr);
-    let best_ge = width_candidates
-        .iter()
-        .filter(|(_, value)| *value >= target_width)
-        .min_by(|a, b| a.1.total_cmp(&b.1));
-    if let Some((url, _)) = best_ge {
-        return Some((*url).to_string());
-    }
-    width_candidates
-        .iter()
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(url, _)| (*url).to_string())
 }
 
 fn pending_font_face_from_descriptors(

@@ -433,11 +433,16 @@ pub struct ConstraintSpace {
     /// Whether `pct_block` reaches past an auto-height parent. Quirks mode allows that for
     /// percentages only.
     pub quirk_pct_block: bool,
+    /// The box that `used_block` makes this high without giving percentages in it a height to
+    /// refer to.
+    pub(crate) grown_box: Option<BoxId>,
     /// `pct_block` came from a table cell's own height and stops at this box's children.
     pub pct_block_from_cell: bool,
     pub orthogonal: bool,
     /// Measure the content size without the root box's preferred inline size.
     pub ignore_preferred_inline: bool,
+    /// The box that is laid out as if its preferred block size were `auto`, to measure its content.
+    pub(crate) content_sized: Option<BoxId>,
     /// Empty space above the first line of the block, for a ruby annotation that reaches up.
     pub annotation_space: f32,
     pub subgrid_cols: Option<SubgridTracks>,
@@ -480,14 +485,36 @@ impl ConstraintSpace {
             definite_block: false,
             stretch_collapses: (false, false),
             quirk_pct_block: false,
+            grown_box: None,
             pct_block_from_cell: false,
             orthogonal: false,
             ignore_preferred_inline: false,
+            content_sized: None,
             annotation_space: 0.0,
             subgrid_cols: None,
             subgrid_rows: None,
             subgrid_gaps: None,
         }
+    }
+    /// The style and constraints of `box_id` when it is the box to measure without its own
+    /// preferred block size. Its children are laid out in the returned constraints.
+    pub(crate) fn content_sized_box(
+        &self,
+        box_id: BoxId,
+        style: &crate::style_extract::BoxStyle,
+    ) -> Option<Box<(crate::style_extract::BoxStyle, Self)>> {
+        use crate::style_extract::LengthPctAuto;
+        if self.content_sized != Some(box_id) {
+            return None;
+        }
+        let (mut style, mut space) = (style.clone(), self.clone());
+        if style.writing_mode.is_vertical() {
+            style.width = LengthPctAuto::Auto;
+        } else {
+            style.height = LengthPctAuto::Auto;
+        }
+        space.content_sized = None;
+        Some(Box::new((style, space)))
     }
     /// These constraints without those that only say where the box is. They do not change how its
     /// text is laid out, and text in many places can share the rest.
@@ -542,6 +569,8 @@ impl ConstraintSpace {
         hasher.write_bool(self.pct_block_from_cell);
         hasher.write_bool(self.orthogonal);
         hasher.write_bool(self.ignore_preferred_inline);
+        hasher.write_bool(self.content_sized.is_some());
+        hasher.write_bool(self.grown_box.is_some());
         hasher.write_f32(self.annotation_space);
         hasher.write_f32(self.bfc_inline_offset);
         hasher.write_f32(self.bfc_container_inline);
@@ -915,18 +944,25 @@ mod tests {
         space.add_float(exclusion(260.0, 10.0, 40.0, 60.0, FloatBandSide::Right));
         assert_eq!(space.len(), 2);
         assert!(!space.is_empty());
-        assert_eq!(space.available_band(0.0, 40.0, (0.0, 300.0)), (40.0, 260.0));
-        assert_eq!(space.available_band(80.0, 20.0, (0.0, 300.0)), (0.0, 300.0));
+        let all = (0.0, 300.0);
+        assert_eq!(space.available_band(0.0, 40.0, all), (40.0, 260.0));
+        assert_eq!(space.available_band(80.0, 20.0, all), all);
+        assert_eq!(space.available_band(0.0, 40.0, (60.0, 90.0)), (60.0, 90.0));
+        assert_eq!(space.available_band(0.0, 40.0, (-15.0, 20.0)), (20.0, 20.0));
+        assert_eq!(
+            space.available_band(80.0, 20.0, (-15.0, 20.0)),
+            (-15.0, 20.0)
+        );
 
         let mut left = ExclusionSpace::new();
         left.add_float(exclusion(0.0, 0.0, 100.0, 30.0, FloatBandSide::Left));
-        let band = left.find_band_for_box(0.0, 250.0, 20.0, (0.0, 300.0));
+        let band = left.find_band_for_box(0.0, 250.0, 20.0, all);
         assert_band(band, (30.0, 0.0, 300.0));
 
         let mut stacked = ExclusionSpace::new();
         stacked.add_float(exclusion(0.0, 0.0, 100.0, 30.0, FloatBandSide::Left));
         stacked.add_float(exclusion(200.0, 0.0, 100.0, 50.0, FloatBandSide::Right));
-        let band = stacked.find_band_for_box(0.0, 250.0, 20.0, (0.0, 300.0));
+        let band = stacked.find_band_for_box(0.0, 250.0, 20.0, all);
         assert_band(band, (50.0, 0.0, 300.0));
     }
 
@@ -968,21 +1004,19 @@ mod tests {
         space.add_open_float(float, 0.0);
         assert!(space.clears_open_float(false, true));
         assert!(!space.clears_open_float(true, false));
-        assert_eq!(space.available_band(0.0, 10.0, (0.0, 300.0)), (0.0, 220.0));
+        let all = (0.0, 300.0);
+        assert_eq!(space.available_band(0.0, 10.0, all), (0.0, 220.0));
 
         space.toggle_mirror(300.0);
         assert!(space.clears_open_float(true, false));
         assert!(!space.clears_open_float(false, true));
         assert!(space.settle(20.0));
-        assert_eq!(space.available_band(0.0, 10.0, (0.0, 300.0)), (0.0, 300.0));
-        assert_eq!(
-            space.available_band(50.0, 10.0, (0.0, 300.0)),
-            (80.0, 300.0)
-        );
+        assert_eq!(space.available_band(0.0, 10.0, all), all);
+        assert_eq!(space.available_band(50.0, 10.0, all), (80.0, 300.0));
         assert_eq!(space.clearance_offset(true, false, 0.0), 60.0);
 
         space.toggle_mirror(300.0);
-        assert_eq!(space.available_band(50.0, 10.0, (0.0, 300.0)), (0.0, 220.0));
+        assert_eq!(space.available_band(50.0, 10.0, all), (0.0, 220.0));
         assert_eq!(space.clearance_offset(false, true, 0.0), 60.0);
     }
 
