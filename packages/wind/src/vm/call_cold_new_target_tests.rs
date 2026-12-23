@@ -103,3 +103,29 @@ fn iterator_falls_back_to_its_prototype_when_new_target_prototype_is_not_object(
          Object.getPrototypeOf(bound) === Iterator.prototype].join('|')";
     assert_eq!(eval(source), "true|false|true");
 }
+
+#[test]
+fn reflect_construct_feature_test_observes_the_new_target_prototype() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "function M(){} \
+             var value = Reflect.construct(function(){}, [], M); \
+             [value instanceof M, Object.getPrototypeOf(value) === M.prototype].join()",
+            "true,true",
+        ),
+        (
+            "function M(){} \
+             var proxy = new Proxy(function(){}, { \
+               construct: function(target, args, newTarget) { \
+                 return Reflect.construct(target, args, newTarget); \
+               } \
+             }); \
+             var value = Reflect.construct(proxy, [], M); \
+             [value instanceof M, Object.getPrototypeOf(value) === M.prototype].join()",
+            "true,true",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}

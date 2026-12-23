@@ -574,6 +574,14 @@ where
     Closure::<dyn Fn(JsValue, JsValue) -> Result<JsValue, JsValue>>::own_aborting(f).into_js_value()
 }
 
+fn make_fallible_closure3<F>(f: F) -> JsValue
+where
+    F: Fn(JsValue, JsValue, JsValue) -> Result<JsValue, JsValue> + 'static,
+{
+    Closure::<dyn Fn(JsValue, JsValue, JsValue) -> Result<JsValue, JsValue>>::own_aborting(f)
+        .into_js_value()
+}
+
 pub(super) fn make_closure2<F>(f: F) -> JsValue
 where
     F: Fn(JsValue, JsValue) -> JsValue + 'static,
@@ -620,7 +628,9 @@ fn ensure_proxy_handler(shared: &SharedRef) -> JsValue {
     let s = shared.clone();
     let apply = make_fallible_closure(move |t, this, args| proxy_apply(&s, &t, &this, &args));
     let s = shared.clone();
-    let construct = make_fallible_closure2(move |t, args| proxy_construct(&s, &t, &args));
+    let construct = make_fallible_closure3(move |t, args, new_target| {
+        proxy_construct(&s, &t, &args, &new_target)
+    });
     set_trap(&handler, "get", &get);
     set_trap(&handler, "set", &set);
     set_trap(&handler, "has", &has);
@@ -799,13 +809,17 @@ fn proxy_construct(
     shared: &SharedRef,
     target: &JsValue,
     args: &JsValue,
+    new_target: &JsValue,
 ) -> Result<JsValue, JsValue> {
     let Some(value) = proxy_value_for_target(shared, target) else {
         return Ok(JsValue::UNDEFINED);
     };
     with_active_host(shared, Ok(JsValue::UNDEFINED), |vm, host| {
-        let args_wind = convert_args(vm, host, shared, args);
-        let outcome = vm.construct_value(host, value, &args_wind);
-        result_to_v8(vm, host, shared, outcome)
+        let new_target_wind = v8_to_wind_in(vm, host, shared, new_target, 0);
+        vm.with_rooted([new_target_wind], |vm| {
+            let args_wind = convert_args(vm, host, shared, args);
+            let outcome = vm.construct_value_with_target(host, value, &args_wind, new_target_wind);
+            result_to_v8(vm, host, shared, outcome)
+        })
     })
 }

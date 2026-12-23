@@ -109,3 +109,105 @@ test("window exposes the realm's JSON and Math intrinsics", async ({ page }) => 
     restored: true,
   });
 });
+
+const TRANSPILED_BUILTINS = `(function () {
+  var out = {};
+  var saved = window.Reflect.construct;
+  var fails = function (fn) {
+    try { return !!fn(); } catch (e) { return true; }
+  };
+  var featureTest = function (reflect) {
+    var construct = reflect.construct;
+    var failsNewTarget = fails(function () {
+      function M() {}
+      return !(construct(function () {}, [], M) instanceof M);
+    });
+    var failsMissingArgs = !fails(function () { construct(function () {}); });
+    return !(failsNewTarget || failsMissingArgs);
+  };
+  out.featureWind = featureTest(Reflect);
+  out.featureWindow = featureTest(window.Reflect);
+
+  var globalObject =
+    typeof window !== "undefined" && window.Math == Math
+      ? window
+      : typeof self !== "undefined" && self.Math == Math
+        ? self
+        : Function("return this")();
+  var globalReflect = globalObject.Reflect;
+  out.globalIsWindow = globalObject === window;
+  out.featureGlobal = featureTest(globalReflect);
+  if (!out.featureGlobal) {
+    globalReflect.construct = function (target, args, newTarget) {
+      var nt = arguments.length < 3 ? target : newTarget;
+      if (target === nt) {
+        var bound = Function.bind.apply(
+          target,
+          [null].concat(Array.prototype.slice.call(args))
+        );
+        return new bound();
+      }
+      var instance = Object.create(nt && nt.prototype ? nt.prototype : Object.prototype);
+      var result = Function.apply.call(target, instance, args);
+      return result && (typeof result === "object" || typeof result === "function")
+        ? result
+        : instance;
+    };
+  }
+
+  function createSuper(Super) {
+    return function () {
+      if (featureTest(globalReflect)) {
+        var newTarget = Object.getPrototypeOf(this).constructor;
+        return Reflect.construct(Super, arguments, newTarget);
+      }
+      return Super.apply(this, arguments);
+    };
+  }
+  function makeSub(Base, label, args) {
+    function Sub() {
+      var self = createSuper(Base).apply(this, arguments);
+      self.label = label;
+      return self;
+    }
+    Sub.prototype = Object.create(Base.prototype, {
+      constructor: { value: Sub, writable: true, configurable: true },
+    });
+    Object.setPrototypeOf(Sub, Base);
+    try {
+      var value = new Sub(...args);
+      return [value instanceof Sub, value instanceof Base, value.label].join();
+    } catch (e) {
+      return "ERR:" + e.name + ":" + e.message;
+    }
+  }
+  out.blobClass = makeSub(Blob, "blob", [["hello"]]);
+  out.headersClass = makeSub(Headers, "headers", [{ a: "b" }]);
+  try { out.blob = new Blob(["ok"]).size; } catch (e) { out.blob = "ERR:" + e.message; }
+  try {
+    out.headers = new Headers({ x: "y" }).get("x");
+  } catch (e) {
+    out.headers = "ERR:" + e.message;
+  }
+  globalReflect.construct = saved;
+  window.__out = JSON.stringify(out);
+})()`;
+
+test("transpiled Blob and Headers subclasses survive the Reflect.construct feature test", async ({
+  page,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><script>window.__out = (0, eval)(${JSON.stringify(TRANSPILED_BUILTINS)});</script>`,
+  );
+  expect(JSON.parse(String(await page.evaluate("window.__out")))).toEqual({
+    featureWind: true,
+    featureWindow: true,
+    globalIsWindow: true,
+    featureGlobal: true,
+    blobClass: "true,true,blob",
+    headersClass: "true,true,headers",
+    blob: 2,
+    headers: "y",
+  });
+});

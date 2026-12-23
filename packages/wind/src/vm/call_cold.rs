@@ -387,7 +387,7 @@ pub(crate) fn construct_value_with_target(
 }
 impl Vm {
     /// Constructs `callee` with `args` and an explicit `new_target`.
-    pub(crate) fn construct_value_with_target(
+    pub fn construct_value_with_target(
         &mut self,
         host: &mut dyn HostHooks<Vm>,
         callee: Value,
