@@ -17,10 +17,10 @@ use super::flow::{
 };
 use super::island::{Island, Reason};
 use super::record::{BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_ISLAND};
+use super::replaced;
 use super::styles::{block_key, inline_key, is_special, Role, Styles, STYLE_CLEARS};
 use super::walk::{Sweep, Top};
 use crate::context::ConstraintSpace;
-use crate::box_builder::{is_replaced_tag, shows_alt_text};
 use crate::fc::block::{bound_content, logical_inline_extent, resolve_edges};
 use crate::fc::inline::{computed_unicode_bidi, AtomicLayout, AtomicPos, AtomicSpec, Piece, Pieces};
 use crate::geometry::Direction;
@@ -189,12 +189,12 @@ impl Sweep<'_, '_> {
         if self.styles.has_first_styles(node) {
             return false;
         }
-        let replaced = is_replaced_tag(el) && !shows_alt_text(self.doc, node, el);
+        let own = &self.styles.get(style_id).style;
+        let replaced = replaced::is_replaced(self.doc, node, own);
         let button = el.ns.is_html() && &*el.local_name == "button";
         if is_special(el) && !replaced && !button {
             return false;
         }
-        let own = &self.styles.get(style_id).style;
         let display_ok = if replaced {
             matches!(
                 own.display,
